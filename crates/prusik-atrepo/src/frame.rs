@@ -1,0 +1,412 @@
+use cid::Cid;
+use ipld_core::ipld::Ipld;
+use prusik_ports::Signer;
+use serde::Deserialize;
+
+use crate::{AtrepoError, encode, fields, link, map};
+
+/// Record operation action in an ATProto `#commit` firehose event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpAction {
+    Create,
+    Update,
+    Delete,
+}
+
+impl OpAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Update => "update",
+            Self::Delete => "delete",
+        }
+    }
+}
+
+/// Single repository operation listed inside a `#commit` firehose event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameOp {
+    pub action: OpAction,
+    pub path: String,
+    pub cid: Option<Cid>,
+    pub prev: Option<Cid>,
+}
+
+/// Single Git ref edit inside an `org.tangled.git.pushEvent` firehose frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushEventEdit {
+    pub name: String,
+    pub old: Option<String>,
+    pub new: Option<String>,
+}
+
+/// Decoded binary `subscribeRepos` frame (two concatenated DAG-CBOR objects).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedFrame {
+    pub op: i64,
+    pub event_type: Option<String>,
+    pub body: Ipld,
+}
+
+fn framed(header: &Ipld, body: &Ipld) -> Result<Vec<u8>, AtrepoError> {
+    let mut out = encode(header)?;
+    out.extend(encode(body)?);
+    Ok(out)
+}
+
+fn message(event_type: &str, body: &Ipld) -> Result<Vec<u8>, AtrepoError> {
+    framed(
+        &map([
+            ("op", Ipld::Integer(1)),
+            ("t", Ipld::String(event_type.to_owned())),
+        ]),
+        body,
+    )
+}
+
+fn text(value: &str) -> Ipld {
+    Ipld::String(value.to_owned())
+}
+
+/// Encodes an ATProto `#commit` firehose frame.
+#[allow(clippy::too_many_arguments)]
+pub fn commit_frame(
+    seq: i64,
+    repo: &str,
+    commit: Cid,
+    rev: &str,
+    since: Option<&str>,
+    blocks: Vec<u8>,
+    ops: &[FrameOp],
+    prev_data: Option<Cid>,
+    time: &str,
+) -> Result<Vec<u8>, AtrepoError> {
+    let ops = ops
+        .iter()
+        .map(|op| {
+            let mut op_fields = fields([
+                ("action", text(op.action.as_str())),
+                ("path", text(&op.path)),
+                ("cid", link(op.cid)),
+            ]);
+            if let Some(prev) = op.prev {
+                op_fields.insert("prev".to_owned(), Ipld::Link(prev));
+            }
+            Ipld::Map(op_fields)
+        })
+        .collect();
+
+    let mut body = fields([
+        ("seq", Ipld::Integer(seq.into())),
+        ("rebase", Ipld::Bool(false)),
+        ("tooBig", Ipld::Bool(false)),
+        ("repo", text(repo)),
+        ("commit", Ipld::Link(commit)),
+        ("rev", text(rev)),
+        ("since", since.map(text).unwrap_or(Ipld::Null)),
+        ("blocks", Ipld::Bytes(blocks)),
+        ("ops", Ipld::List(ops)),
+        ("blobs", Ipld::List(Vec::new())),
+        ("time", text(time)),
+    ]);
+    if let Some(prev_data) = prev_data {
+        body.insert("prevData".to_owned(), Ipld::Link(prev_data));
+    }
+    message("#commit", &Ipld::Map(body))
+}
+
+/// Encodes an ATProto `#identity` firehose frame.
+pub fn identity_frame(seq: i64, did: &str, time: &str) -> Result<Vec<u8>, AtrepoError> {
+    message(
+        "#identity",
+        &map([
+            ("seq", Ipld::Integer(seq.into())),
+            ("did", text(did)),
+            ("time", text(time)),
+        ]),
+    )
+}
+
+/// Encodes an ATProto `#account` firehose frame.
+pub fn account_frame(
+    seq: i64,
+    did: &str,
+    active: bool,
+    status: Option<&str>,
+    time: &str,
+) -> Result<Vec<u8>, AtrepoError> {
+    let mut body = fields([
+        ("seq", Ipld::Integer(seq.into())),
+        ("did", text(did)),
+        ("time", text(time)),
+        ("active", Ipld::Bool(active)),
+    ]);
+    if let Some(status) = status {
+        body.insert("status".to_owned(), text(status));
+    }
+    message("#account", &Ipld::Map(body))
+}
+
+/// Encodes an ATProto `#sync` firehose frame.
+pub fn sync_frame(
+    seq: i64,
+    did: &str,
+    rev: &str,
+    blocks: Vec<u8>,
+    time: &str,
+) -> Result<Vec<u8>, AtrepoError> {
+    message(
+        "#sync",
+        &map([
+            ("seq", Ipld::Integer(seq.into())),
+            ("did", text(did)),
+            ("rev", text(rev)),
+            ("blocks", Ipld::Bytes(blocks)),
+            ("time", text(time)),
+        ]),
+    )
+}
+
+/// Encodes an ATProto `#info` firehose frame (e.g., `OutdatedCursor`).
+pub fn info_frame(name: &str, message_text: &str) -> Result<Vec<u8>, AtrepoError> {
+    message(
+        "#info",
+        &map([("name", text(name)), ("message", text(message_text))]),
+    )
+}
+
+/// Encodes an ATProto error firehose frame (`op = -1`, e.g., `FutureCursor`).
+pub fn error_frame(error: &str, message_text: &str) -> Result<Vec<u8>, AtrepoError> {
+    framed(
+        &map([("op", Ipld::Integer(-1))]),
+        &map([("error", text(error)), ("message", text(message_text))]),
+    )
+}
+
+/// Encodes and signs a Tangled `org.tangled.git.pushEvent` firehose frame.
+///
+/// The signature is computed over the unsigned payload `{repo, pusher, edits,
+/// time, options?}` (excluding `seq` and `sig`), with each edit always carrying
+/// `"name"`, `"old"`, and `"new"` (`Null` when absent), matching `knot2`'s
+/// `UnsignedPushEventMessage`.
+#[allow(clippy::too_many_arguments)]
+pub fn push_event_frame(
+    seq: i64,
+    repo: &str,
+    pusher: &str,
+    edits: &[PushEventEdit],
+    time: &str,
+    options: Option<&[String]>,
+    signer: &dyn Signer,
+) -> Result<Vec<u8>, AtrepoError> {
+    let encoded_edits: Vec<Ipld> = edits
+        .iter()
+        .map(|edit| {
+            map([
+                ("name", text(&edit.name)),
+                ("new", edit.new.as_deref().map(text).unwrap_or(Ipld::Null)),
+                ("old", edit.old.as_deref().map(text).unwrap_or(Ipld::Null)),
+            ])
+        })
+        .collect();
+
+    let mut body = fields([
+        ("repo", text(repo)),
+        ("pusher", text(pusher)),
+        ("edits", Ipld::List(encoded_edits)),
+        ("time", text(time)),
+    ]);
+    if let Some(opts) = options
+        && !opts.is_empty()
+    {
+        body.insert(
+            "options".to_owned(),
+            Ipld::List(opts.iter().map(|o| text(o)).collect()),
+        );
+    }
+
+    let unsigned = encode(&Ipld::Map(body.clone()))?;
+    let sig = signer.sign_secp256k1(&unsigned)?;
+    body.insert("seq".to_owned(), Ipld::Integer(seq.into()));
+    body.insert("sig".to_owned(), Ipld::Bytes(sig.to_vec()));
+    message("org.tangled.git.pushEvent", &Ipld::Map(body))
+}
+
+/// Decodes a binary `subscribeRepos` frame (header CBOR + body CBOR).
+pub fn decode_frame(bytes: &[u8]) -> Result<DecodedFrame, AtrepoError> {
+    let mut de = serde_ipld_dagcbor::de::Deserializer::from_slice(bytes);
+    let header = Ipld::deserialize(&mut de)
+        .map_err(|e| AtrepoError::Decode(format!("frame header: {e}")))?;
+    let body =
+        Ipld::deserialize(&mut de).map_err(|e| AtrepoError::Decode(format!("frame body: {e}")))?;
+    de.end()
+        .map_err(|e| AtrepoError::Decode(format!("trailing bytes after firehose frame: {e}")))?;
+
+    let Ipld::Map(header_map) = header else {
+        return Err(AtrepoError::Decode("frame header is not a map".into()));
+    };
+    let op = match header_map.get("op") {
+        Some(Ipld::Integer(n)) => {
+            i64::try_from(*n).map_err(|_| AtrepoError::Decode("frame op out of range".into()))?
+        }
+        _ => return Err(AtrepoError::Decode("frame header missing 'op'".into())),
+    };
+    let event_type = match header_map.get("t") {
+        Some(Ipld::String(t)) => Some(t.clone()),
+        None => None,
+        _ => {
+            return Err(AtrepoError::Decode(
+                "frame header 't' is not a string".into(),
+            ));
+        }
+    };
+    Ok(DecodedFrame {
+        op,
+        event_type,
+        body,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use k256::ecdsa::signature::{Signer as _, Verifier as _};
+    use k256::ecdsa::{Signature, SigningKey, VerifyingKey};
+    use prusik_ports::PortError;
+
+    use super::*;
+    use crate::cid_of;
+
+    struct TestSigner(SigningKey);
+    impl TestSigner {
+        fn new(seed: u8) -> Self {
+            Self(SigningKey::from_slice(&[seed; 32]).unwrap())
+        }
+    }
+    impl Signer for TestSigner {
+        fn sign_secp256k1(&self, message: &[u8]) -> Result<[u8; 64], PortError> {
+            let sig: Signature = self.0.sign(message);
+            let low_s = sig.normalize_s().unwrap_or(sig);
+            Ok(low_s.to_bytes().into())
+        }
+        fn public_key_compressed(&self) -> [u8; 33] {
+            self.0
+                .verifying_key()
+                .to_encoded_point(true)
+                .as_bytes()
+                .try_into()
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn all_firehose_frame_types_encode_and_decode_cleanly() {
+        let signer = TestSigner::new(42);
+        let cid = cid_of(&encode(&Ipld::String("x".into())).unwrap());
+
+        let commit = decode_frame(
+            &commit_frame(
+                10,
+                "did:plc:repo",
+                cid,
+                "3lubrptx57d22",
+                None,
+                vec![1, 2, 3],
+                &[FrameOp {
+                    action: OpAction::Create,
+                    path: "org.tangled.git.refs/self".into(),
+                    cid: Some(cid),
+                    prev: None,
+                }],
+                None,
+                "2026-12-28T00:00:00Z",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(commit.op, 1);
+        assert_eq!(commit.event_type.as_deref(), Some("#commit"));
+
+        let id = decode_frame(&identity_frame(11, "did:plc:repo", "2026-12-28T00:00:00Z").unwrap())
+            .unwrap();
+        assert_eq!(id.op, 1);
+        assert_eq!(id.event_type.as_deref(), Some("#identity"));
+
+        let acc = decode_frame(
+            &account_frame(
+                12,
+                "did:plc:repo",
+                false,
+                Some("deleted"),
+                "2026-12-28T00:00:00Z",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(acc.event_type.as_deref(), Some("#account"));
+
+        let sync = decode_frame(
+            &sync_frame(
+                13,
+                "did:plc:repo",
+                "3lubrptx57d22",
+                vec![9],
+                "2026-12-28T00:00:00Z",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sync.event_type.as_deref(), Some("#sync"));
+
+        let info = decode_frame(&info_frame("OutdatedCursor", "cursor too old").unwrap()).unwrap();
+        assert_eq!(info.op, 1);
+        assert_eq!(info.event_type.as_deref(), Some("#info"));
+
+        let err = decode_frame(&error_frame("FutureCursor", "cursor in future").unwrap()).unwrap();
+        assert_eq!(err.op, -1);
+        assert_eq!(err.event_type, None);
+
+        let push_bytes = push_event_frame(
+            14,
+            "did:plc:repo",
+            "did:plc:user",
+            &[PushEventEdit {
+                name: "refs/heads/main".into(),
+                old: None,
+                new: Some("a".repeat(40)),
+            }],
+            "2026-12-28T00:00:00Z",
+            None,
+            &signer,
+        )
+        .unwrap();
+        let push = decode_frame(&push_bytes).unwrap();
+        assert_eq!(push.op, 1);
+        assert_eq!(
+            push.event_type.as_deref(),
+            Some("org.tangled.git.pushEvent")
+        );
+
+        // Verify signature is over unsigned payload WITHOUT seq and sig, and
+        // edit keeps explicit old: Null
+        let Ipld::Map(mut body) = push.body else {
+            panic!("push body must be CBOR map");
+        };
+        assert_eq!(body.remove("seq"), Some(Ipld::Integer(14)));
+        let Ipld::Bytes(sig_bytes) = body.remove("sig").unwrap() else {
+            panic!("sig must be bytes");
+        };
+        let Ipld::List(edits) = body.get("edits").unwrap() else {
+            panic!("edits must be list");
+        };
+        let Ipld::Map(edit0) = &edits[0] else {
+            panic!("edit must be map");
+        };
+        assert_eq!(edit0.get("old"), Some(&Ipld::Null));
+        assert_eq!(edit0.get("new"), Some(&Ipld::String("a".repeat(40))));
+
+        let unsigned_cbor = encode(&Ipld::Map(body)).unwrap();
+        let vk = VerifyingKey::from_sec1_bytes(&signer.public_key_compressed()).unwrap();
+        let sig = Signature::from_slice(&sig_bytes).unwrap();
+        vk.verify(&unsigned_cbor, &sig).unwrap();
+    }
+}
