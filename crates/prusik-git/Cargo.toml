@@ -1,0 +1,26 @@
+[package]
+name = "prusik-git"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+flate2.workspace = true
+futures.workspace = true
+gix-actor.workspace = true
+gix-hash.workspace = true
+gix-object.workspace = true
+http.workspace = true
+prusik-ports.workspace = true
+prusik-types.workspace = true
+serde.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
+[lints]
+workspace = true
