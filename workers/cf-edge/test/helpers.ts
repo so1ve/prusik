@@ -1,0 +1,691 @@
+import { vi } from "vitest";
+import { bytesToHex, hexToBytes } from "../src/encoding.js";
+
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
+const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+export function base58Encode(bytes: Uint8Array): string {
+  if (bytes.length === 0) {
+    return "";
+  }
+  const digits = [0];
+  for (const byte of bytes) {
+    let carry = byte;
+    for (let i = 0; i < digits.length; i++) {
+      carry += digits[i]! << 8;
+      digits[i] = carry % 58;
+      carry = (carry / 58) | 0;
+    }
+    while (carry > 0) {
+      digits.push(carry % 58);
+      carry = (carry / 58) | 0;
+    }
+  }
+  let out = "";
+  for (const b of bytes) {
+    if (b === 0) {
+      out += BASE58_ALPHABET[0];
+    } else {
+      break;
+    }
+  }
+  for (let i = digits.length - 1; i >= 0; i--) {
+    out += BASE58_ALPHABET[digits[i]!]!;
+  }
+  return out;
+}
+
+export function base64UrlEncode(bytes: Uint8Array): string {
+  let binary = "";
+  for (const b of bytes) {
+    binary += String.fromCharCode(b);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+export function concatBytes(...parts: Uint8Array[]): Uint8Array {
+  const total = parts.reduce((sum, p) => sum + p.byteLength, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const p of parts) {
+    out.set(p, offset);
+    offset += p.byteLength;
+  }
+  return out;
+}
+
+export async function sha256(data: Uint8Array): Promise<Uint8Array> {
+  const digest = await crypto.subtle.digest("SHA-256", data);
+  return new Uint8Array(digest);
+}
+
+export async function sha1(data: Uint8Array): Promise<Uint8Array> {
+  const digest = await crypto.subtle.digest("SHA-1", data);
+  return new Uint8Array(digest);
+}
+
+// ---------------------------------------------------------------------------
+// Test ATProto Accounts (WebCrypto P-256 ES256) + Mock PLC / PDS
+// ---------------------------------------------------------------------------
+
+export interface TestAccount {
+  did: string;
+  handle: string;
+  multikey: string;
+  pdsUrl: string;
+  privateKey: CryptoKey;
+  didDocument: Record<string, unknown>;
+  mintJwt(aud: string, lxm: string, jti?: string): Promise<string>;
+}
+
+let jtiSeq = 0;
+
+export async function createTestAccount(
+  did: string,
+  handle: string,
+  pdsUrl = "https://pds.example.test",
+): Promise<TestAccount> {
+  const pair = (await crypto.subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-256" },
+    true,
+    ["sign", "verify"],
+  )) as CryptoKeyPair;
+
+  const rawPub = new Uint8Array(
+    (await crypto.subtle.exportKey("raw", pair.publicKey)) as ArrayBuffer,
+  );
+  if (rawPub.byteLength !== 65 || rawPub[0] !== 0x04) {
+    throw new Error("expected 65-byte uncompressed P-256 public key");
+  }
+  const x = rawPub.subarray(1, 33);
+  const y = rawPub.subarray(33, 65);
+  const compressed = new Uint8Array(33);
+  compressed[0] = (y[31]! & 1) === 1 ? 0x03 : 0x02;
+  compressed.set(x, 1);
+
+  // P-256 multicodec 0x1200 -> uvarint [0x80, 0x24]
+  const prefixed = concatBytes(new Uint8Array([0x80, 0x24]), compressed);
+  const multikey = `z${base58Encode(prefixed)}`;
+
+  const didDocument = {
+    "@context": [
+      "https://www.w3.org/ns/did/v1",
+      "https://w3id.org/security/multikey/v1",
+    ],
+    id: did,
+    alsoKnownAs: [`at://${handle}`],
+    verificationMethod: [
+      {
+        id: `${did}#atproto`,
+        type: "Multikey",
+        controller: did,
+        publicKeyMultibase: multikey,
+      },
+    ],
+    service: [
+      {
+        id: "#atproto_pds",
+        type: "AtprotoPersonalDataServer",
+        serviceEndpoint: pdsUrl,
+      },
+    ],
+  };
+
+  return {
+    did,
+    handle,
+    multikey,
+    pdsUrl,
+    privateKey: pair.privateKey,
+    didDocument,
+    async mintJwt(aud: string, lxm: string, jti?: string): Promise<string> {
+      const now = Math.floor(Date.now() / 1000);
+      const header = base64UrlEncode(TEXT_ENCODER.encode(JSON.stringify({ alg: "ES256", typ: "JWT" })));
+      const payload = base64UrlEncode(
+        TEXT_ENCODER.encode(
+          JSON.stringify({
+            iss: did,
+            aud,
+            lxm,
+            jti: jti ?? `jti-${++jtiSeq}-${Math.random().toString(36).slice(2)}`,
+            iat: now - 5,
+            exp: now + 120,
+          }),
+        ),
+      );
+      const signingInput = `${header}.${payload}`;
+      const sig = new Uint8Array(
+        await crypto.subtle.sign(
+          { name: "ECDSA", hash: "SHA-256" },
+          pair.privateKey,
+          TEXT_ENCODER.encode(signingInput),
+        ),
+      );
+      return `${signingInput}.${base64UrlEncode(sig)}`;
+    },
+  };
+}
+
+export function installMockPlc(
+  accounts: readonly TestAccount[],
+  opts: { declarationExists?: boolean } = {},
+): void {
+  const byDid = new Map<string, TestAccount>();
+  const pdsOrigins = new Set<string>();
+  for (const acct of accounts) {
+    byDid.set(acct.did, acct);
+    pdsOrigins.add(new URL(acct.pdsUrl).origin);
+  }
+
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const rawUrl =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    const url = new URL(rawUrl);
+
+    if (url.origin === "https://plc.directory") {
+      const did = decodeURIComponent(url.pathname.replace(/^\/+/, ""));
+      const acct = byDid.get(did);
+      if (acct) {
+        return new Response(JSON.stringify(acct.didDocument), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ message: `DID ${did} not found` }), {
+        status: 404,
+        headers: { "content-type": "application/json" },
+      });
+    }
+
+    if (pdsOrigins.has(url.origin) && url.pathname === "/xrpc/com.atproto.repo.getRecord") {
+      if (opts.declarationExists) {
+        return new Response(JSON.stringify({ uri: "at://exists", cid: "bafy", value: {} }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ error: "RecordNotFound", message: "not found" }), {
+        status: 400,
+        headers: { "content-type": "application/json" },
+      });
+    }
+
+    throw new Error(`unexpected outbound fetch in test: ${rawUrl}`);
+  });
+}
+
+export function basicAuth(user: string, password: string): string {
+  return `Basic ${btoa(`${user}:${password}`)}`;
+}
+
+// ---------------------------------------------------------------------------
+// Real Git Object, Packfile (SHA-1 & SHA-256), Thin-Pack (REF_DELTA) & Pkt-line
+// ---------------------------------------------------------------------------
+
+export type GitHashFormat = "sha1" | "sha256";
+export type GitObjType = "commit" | "tree" | "blob" | "tag";
+
+export interface BuiltGitObject {
+  type: GitObjType;
+  oidHex: string;
+  oidBytes: Uint8Array;
+  payload: Uint8Array;
+}
+
+export async function hashGitObject(
+  format: GitHashFormat,
+  type: GitObjType,
+  payload: Uint8Array,
+): Promise<BuiltGitObject> {
+  const header = TEXT_ENCODER.encode(`${type} ${payload.byteLength}\0`);
+  const full = concatBytes(header, payload);
+  const oidBytes = format === "sha256" ? await sha256(full) : await sha1(full);
+  return {
+    type,
+    oidHex: bytesToHex(oidBytes),
+    oidBytes,
+    payload,
+  };
+}
+
+export interface TreeEntryInput {
+  mode: string; // e.g. "100644" or "40000"
+  name: string;
+  oidBytes: Uint8Array;
+}
+
+export function buildTreePayload(entries: readonly TreeEntryInput[]): Uint8Array {
+  const sorted = [...entries].sort((a, b) => {
+    const ka = a.mode === "40000" ? `${a.name}/` : a.name;
+    const kb = b.mode === "40000" ? `${b.name}/` : b.name;
+    return ka < kb ? -1 : ka > kb ? 1 : 0;
+  });
+  const parts: Uint8Array[] = [];
+  for (const e of sorted) {
+    parts.push(TEXT_ENCODER.encode(`${e.mode} ${e.name}\0`));
+    parts.push(e.oidBytes);
+  }
+  return concatBytes(...parts);
+}
+
+export function buildCommitPayload(params: {
+  treeHex: string;
+  parentsHex?: string[];
+  authorName?: string;
+  authorEmail?: string;
+  timestampSecs?: number;
+  message: string;
+}): Uint8Array {
+  const name = params.authorName ?? "Alice";
+  const email = params.authorEmail ?? "alice@example.test";
+  const ts = params.timestampSecs ?? 1_700_000_000;
+  const lines: string[] = [`tree ${params.treeHex}`];
+  for (const p of params.parentsHex ?? []) {
+    lines.push(`parent ${p}`);
+  }
+  lines.push(`author ${name} <${email}> ${ts} +0000`);
+  lines.push(`committer ${name} <${email}> ${ts} +0000`);
+  lines.push("");
+  lines.push(params.message.endsWith("\n") ? params.message : `${params.message}\n`);
+  return TEXT_ENCODER.encode(lines.join("\n"));
+}
+
+async function zlibDeflate(data: Uint8Array): Promise<Uint8Array> {
+  const cs = new CompressionStream("deflate");
+  const writer = cs.writable.getWriter();
+  const writePromise = writer.write(data).then(() => writer.close());
+  const chunks: Uint8Array[] = [];
+  const reader = cs.readable.getReader();
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    if (value) {
+      chunks.push(value);
+    }
+  }
+  await writePromise;
+  return concatBytes(...chunks);
+}
+
+function encodePackEntryHeader(typeNum: number, size: number): Uint8Array {
+  const bytes: number[] = [];
+  let first = ((typeNum & 0x07) << 4) | (size & 0x0f);
+  let rem = size >>> 4;
+  if (rem > 0) {
+    first |= 0x80;
+  }
+  bytes.push(first);
+  while (rem > 0) {
+    let next = rem & 0x7f;
+    rem >>>= 7;
+    if (rem > 0) {
+      next |= 0x80;
+    }
+    bytes.push(next);
+  }
+  return new Uint8Array(bytes);
+}
+
+function encodeDeltaVarint(value: number): Uint8Array {
+  const out: number[] = [];
+  let rem = value;
+  do {
+    let b = rem & 0x7f;
+    rem >>>= 7;
+    if (rem > 0) {
+      b |= 0x80;
+    }
+    out.push(b);
+  } while (rem > 0);
+  return new Uint8Array(out);
+}
+
+/**
+ * Encodes a valid Git delta stream transforming a base object of length `baseLen`
+ * into `targetBytes` using copy (if prefix matches) + insert instructions.
+ */
+export function encodeGitDelta(baseBytes: Uint8Array, targetBytes: Uint8Array): Uint8Array {
+  const parts: Uint8Array[] = [
+    encodeDeltaVarint(baseBytes.byteLength),
+    encodeDeltaVarint(targetBytes.byteLength),
+  ];
+
+  // Find shared prefix length to exercise real COPY opcode as well as INSERT
+  let prefixLen = 0;
+  const maxPrefix = Math.min(baseBytes.byteLength, targetBytes.byteLength, 0xffff);
+  while (prefixLen < maxPrefix && baseBytes[prefixLen] === targetBytes[prefixLen]) {
+    prefixLen++;
+  }
+
+  let offset = 0;
+  if (prefixLen >= 4) {
+    // Copy from offset 0 of length prefixLen
+    let cmd = 0x80;
+    const extra: number[] = [];
+    if ((prefixLen & 0xff) !== 0) {
+      cmd |= 0x10;
+      extra.push(prefixLen & 0xff);
+    }
+    if (((prefixLen >> 8) & 0xff) !== 0) {
+      cmd |= 0x20;
+      extra.push((prefixLen >> 8) & 0xff);
+    }
+    parts.push(new Uint8Array([cmd, ...extra]));
+    offset = prefixLen;
+  }
+
+  while (offset < targetBytes.byteLength) {
+    const chunkLen = Math.min(127, targetBytes.byteLength - offset);
+    parts.push(new Uint8Array([chunkLen]));
+    parts.push(targetBytes.subarray(offset, offset + chunkLen));
+    offset += chunkLen;
+  }
+  return concatBytes(...parts);
+}
+
+export type PackInputEntry =
+  | { kind: "object"; obj: BuiltGitObject }
+  | { kind: "ref_delta"; baseOidBytes: Uint8Array; deltaBytes: Uint8Array };
+
+function gitObjTypeNum(t: GitObjType): number {
+  switch (t) {
+    case "commit":
+      return 1;
+    case "tree":
+      return 2;
+    case "blob":
+      return 3;
+    case "tag":
+      return 4;
+  }
+}
+
+export async function buildPackfile(
+  format: GitHashFormat,
+  entries: readonly PackInputEntry[],
+): Promise<Uint8Array> {
+  const header = new Uint8Array(12);
+  header.set(TEXT_ENCODER.encode("PACK"), 0);
+  const view = new DataView(header.buffer);
+  view.setUint32(4, 2, false); // version 2
+  view.setUint32(8, entries.length, false);
+
+  const bodyParts: Uint8Array[] = [header];
+  for (const entry of entries) {
+    if (entry.kind === "object") {
+      bodyParts.push(encodePackEntryHeader(gitObjTypeNum(entry.obj.type), entry.obj.payload.byteLength));
+      bodyParts.push(await zlibDeflate(entry.obj.payload));
+    } else {
+      bodyParts.push(encodePackEntryHeader(7, entry.deltaBytes.byteLength)); // OBJ_REF_DELTA = 7
+      bodyParts.push(entry.baseOidBytes);
+      bodyParts.push(await zlibDeflate(entry.deltaBytes));
+    }
+  }
+
+  const withoutTrailer = concatBytes(...bodyParts);
+  const checksum = format === "sha256" ? await sha256(withoutTrailer) : await sha1(withoutTrailer);
+  return concatBytes(withoutTrailer, checksum);
+}
+
+export function pktLine(data: string | Uint8Array): Uint8Array {
+  const bytes = typeof data === "string" ? TEXT_ENCODER.encode(data) : data;
+  const totalLen = bytes.byteLength + 4;
+  const prefix = TEXT_ENCODER.encode(totalLen.toString(16).padStart(4, "0"));
+  return concatBytes(prefix, bytes);
+}
+
+export const PKT_FLUSH = TEXT_ENCODER.encode("0000");
+export const PKT_DELIM = TEXT_ENCODER.encode("0001");
+
+export function buildReceivePackBody(commands: readonly string[], pack: Uint8Array): Uint8Array {
+  const parts: Uint8Array[] = [];
+  commands.forEach((cmd, idx) => {
+    const line = idx === 0 ? `${cmd}\0report-status\n` : `${cmd}\n`;
+    parts.push(pktLine(line));
+  });
+  parts.push(PKT_FLUSH);
+  parts.push(pack);
+  return concatBytes(...parts);
+}
+
+export function buildV2LsRefsBody(prefixes: readonly string[] = []): Uint8Array {
+  const parts: Uint8Array[] = [pktLine("command=ls-refs\n"), PKT_DELIM, pktLine("symrefs\n"), pktLine("peel\n")];
+  for (const p of prefixes) {
+    parts.push(pktLine(`ref-prefix ${p}\n`));
+  }
+  parts.push(PKT_FLUSH);
+  return concatBytes(...parts);
+}
+
+export function buildV2FetchBody(opts: {
+  wants: readonly string[];
+  haves?: readonly string[];
+  filter?: string;
+}): Uint8Array {
+  const parts: Uint8Array[] = [pktLine("command=fetch\n"), PKT_DELIM];
+  if (opts.filter) {
+    parts.push(pktLine(`filter ${opts.filter}\n`));
+  }
+  for (const w of opts.wants) {
+    parts.push(pktLine(`want ${w}\n`));
+  }
+  for (const h of opts.haves ?? []) {
+    parts.push(pktLine(`have ${h}\n`));
+  }
+  parts.push(pktLine("done\n"));
+  parts.push(PKT_FLUSH);
+  return concatBytes(...parts);
+}
+
+export interface ParsedPktItem {
+  kind: "flush" | "delim" | "response_end" | "data";
+  data?: Uint8Array;
+}
+
+export function parsePktLines(bytes: Uint8Array): ParsedPktItem[] {
+  const items: ParsedPktItem[] = [];
+  let pos = 0;
+  while (pos + 4 <= bytes.byteLength) {
+    const lenHex = TEXT_DECODER.decode(bytes.subarray(pos, pos + 4));
+    const len = Number.parseInt(lenHex, 16);
+    if (Number.isNaN(len)) {
+      break;
+    }
+    if (len === 0) {
+      items.push({ kind: "flush" });
+      pos += 4;
+    } else if (len === 1) {
+      items.push({ kind: "delim" });
+      pos += 4;
+    } else if (len === 2) {
+      items.push({ kind: "response_end" });
+      pos += 4;
+    } else {
+      items.push({ kind: "data", data: bytes.subarray(pos + 4, pos + len) });
+      pos += len;
+    }
+  }
+  return items;
+}
+
+/** Extracts the raw `PACK...` binary payload from a Git v2 sideband `fetch` response. */
+export function extractPackFromV2Fetch(responseBytes: Uint8Array): Uint8Array {
+  const lines = parsePktLines(responseBytes);
+  let inPackfile = false;
+  const chunks: Uint8Array[] = [];
+  for (const line of lines) {
+    if (line.kind !== "data" || !line.data) {
+      continue;
+    }
+    if (!inPackfile) {
+      if (TEXT_DECODER.decode(line.data) === "packfile\n") {
+        inPackfile = true;
+      }
+      continue;
+    }
+    // Sideband channel 1 carries packfile bytes
+    if (line.data.byteLength > 1 && line.data[0] === 1) {
+      chunks.push(line.data.subarray(1));
+    }
+  }
+  return concatBytes(...chunks);
+}
+
+export function readPackHeader(packBytes: Uint8Array): { magic: string; version: number; count: number } {
+  const view = new DataView(packBytes.buffer, packBytes.byteOffset, packBytes.byteLength);
+  return {
+    magic: TEXT_DECODER.decode(packBytes.subarray(0, 4)),
+    version: view.getUint32(4, false),
+    count: view.getUint32(8, false),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Minimal DAG-CBOR Decoder for Firehose Frame & CAR v1 Test Assertions
+// ---------------------------------------------------------------------------
+
+function readCborItem(bytes: Uint8Array, start: number): { value: unknown; next: number } {
+  const initial = bytes[start]!;
+  const major = initial >> 5;
+  const info = initial & 0x1f;
+  let pos = start + 1;
+
+  const readUint = (): number => {
+    if (info < 24) return info;
+    if (info === 24) {
+      const v = bytes[pos]!;
+      pos += 1;
+      return v;
+    }
+    if (info === 25) {
+      const v = (bytes[pos]! << 8) | bytes[pos + 1]!;
+      pos += 2;
+      return v;
+    }
+    if (info === 26) {
+      const view = new DataView(bytes.buffer, bytes.byteOffset + pos, 4);
+      pos += 4;
+      return view.getUint32(0, false);
+    }
+    if (info === 27) {
+      const view = new DataView(bytes.buffer, bytes.byteOffset + pos, 8);
+      pos += 8;
+      return Number(view.getBigUint64(0, false));
+    }
+    throw new Error(`unsupported CBOR additional info ${info}`);
+  };
+
+  switch (major) {
+    case 0:
+      return { value: readUint(), next: pos };
+    case 1:
+      return { value: -1 - readUint(), next: pos };
+    case 2: {
+      const len = readUint();
+      return { value: bytes.slice(pos, pos + len), next: pos + len };
+    }
+    case 3: {
+      const len = readUint();
+      return { value: TEXT_DECODER.decode(bytes.subarray(pos, pos + len)), next: pos + len };
+    }
+    case 4: {
+      const len = readUint();
+      const arr: unknown[] = [];
+      for (let i = 0; i < len; i++) {
+        const item = readCborItem(bytes, pos);
+        arr.push(item.value);
+        pos = item.next;
+      }
+      return { value: arr, next: pos };
+    }
+    case 5: {
+      const len = readUint();
+      const obj: Record<string, unknown> = {};
+      for (let i = 0; i < len; i++) {
+        const k = readCborItem(bytes, pos);
+        pos = k.next;
+        const v = readCborItem(bytes, pos);
+        pos = v.next;
+        obj[String(k.value)] = v.value;
+      }
+      return { value: obj, next: pos };
+    }
+    case 6: {
+      // Tag (e.g. tag 42 CID link)
+      const tag = readUint();
+      const inner = readCborItem(bytes, pos);
+      return { value: { $tag: tag, value: inner.value }, next: inner.next };
+    }
+    case 7: {
+      if (info === 20) return { value: false, next: pos };
+      if (info === 21) return { value: true, next: pos };
+      if (info === 22) return { value: null, next: pos };
+      throw new Error(`unsupported CBOR simple value ${info}`);
+    }
+    default:
+      throw new Error(`unsupported CBOR major type ${major}`);
+  }
+}
+
+export interface DecodedFirehoseFrame {
+  header: { op: number; t?: string };
+  body: Record<string, unknown>;
+}
+
+export function decodeFirehoseFrame(bytes: Uint8Array): DecodedFirehoseFrame {
+  const h = readCborItem(bytes, 0);
+  const b = readCborItem(bytes, h.next);
+  return {
+    header: h.value as { op: number; t?: string },
+    body: b.value as Record<string, unknown>,
+  };
+}
+
+function readUvarint(bytes: Uint8Array, start: number): { value: number; next: number } {
+  let value = 0;
+  let shift = 0;
+  let pos = start;
+  while (pos < bytes.byteLength) {
+    const b = bytes[pos++]!;
+    value |= (b & 0x7f) << shift;
+    if ((b & 0x80) === 0) {
+      return { value, next: pos };
+    }
+    shift += 7;
+  }
+  throw new Error("truncated varint");
+}
+
+export function inspectCarV1(bytes: Uint8Array): { version: number; rootCount: number; blockCount: number } {
+  const hdrLen = readUvarint(bytes, 0);
+  const hdrEnd = hdrLen.next + hdrLen.value;
+  const hdr = readCborItem(bytes.subarray(hdrLen.next, hdrEnd), 0).value as {
+    version: number;
+    roots: unknown[];
+  };
+  let pos = hdrEnd;
+  let blockCount = 0;
+  while (pos < bytes.byteLength) {
+    const blkLen = readUvarint(bytes, pos);
+    pos = blkLen.next + blkLen.value;
+    blockCount++;
+  }
+  return {
+    version: hdr.version,
+    rootCount: Array.isArray(hdr.roots) ? hdr.roots.length : 0,
+    blockCount,
+  };
+}
+
+export function nullOidHex(format: GitHashFormat): string {
+  return "0".repeat(format === "sha256" ? 64 : 40);
+}
+
+export { bytesToHex, hexToBytes };

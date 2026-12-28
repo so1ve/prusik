@@ -1,0 +1,61 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "prusik-edge",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-28",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "REPO_DO",
+        "class_name": "RepoDO"
+      },
+      {
+        "name": "FIREHOSE_DO",
+        "class_name": "FirehoseDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["RepoDO", "FirehoseDO"]
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "OBJECTS",
+      "bucket_name": "prusik-objects"
+    }
+  ],
+  // Non-secret runtime configuration.
+  // Set secrets via `wrangler secret put`:
+  //   - KNOT_SIGNING_KEY_HEX (required: 32-byte hex secp256k1 private key)
+  //   - KNOT_LEGACY_ADMIN_SECRET (optional: enables legacy Basic admin / foster endpoints)
+  //   - COMPUTE_OFFLOAD_SECRET (optional: Bearer token for external `/_internal/compute/*` worker)
+  //   - R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET_NAME (optional: enables direct R2 SigV4 presigned URLs for Git LFS)
+  "vars": {
+    "KNOT_HOSTNAME": "knot.example.com",
+    "KNOT_SERVICE_URL": "https://knot.example.com",
+    "KNOT_ADMINS": "",
+    "KNOT_PLC_URL": "https://plc.directory",
+    "KNOT_OBJECT_FORMAT": "sha256",
+    "KNOT_OPEN_ADMISSION": "false",
+    "KNOT_CRAWLERS": "",
+    "KNOT_CONTACT_EMAIL": "",
+    "KNOT_TRUSTED_INDEXERS": "",
+    "KNOT_QUOTA_REPO_BYTES": "",
+    "KNOT_QUOTA_OWNER_BYTES": ""
+  }
+}
