@@ -1,0 +1,32 @@
+[package]
+name = "prusik-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+cid.workspace = true
+flate2.workspace = true
+futures.workspace = true
+http.workspace = true
+httpdate.workspace = true
+percent-encoding.workspace = true
+prusik-atproto.workspace = true
+prusik-atrepo.workspace = true
+prusik-git.workspace = true
+prusik-lfs.workspace = true
+prusik-ports.workspace = true
+prusik-reads.workspace = true
+prusik-social.workspace = true
+prusik-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+url.workspace = true
+
+[lints]
+workspace = true

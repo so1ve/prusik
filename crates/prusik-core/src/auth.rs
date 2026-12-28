@@ -1,0 +1,578 @@
+//! Service JWT authentication, JTI replay enforcement, route repo resolution,
+//! and ACL checks.
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use http::header;
+use prusik_atproto::{CLOCK_SKEW_SECS, VerifiedServiceJwt, extract_auth_jwt, verify_service_jwt};
+use prusik_ports::{
+    Clock, Entropy, FirehoseHub, HostedRepo, HttpClient, ObjectStore, PortError, RegistryStore,
+    RepoMetaStore, Signer,
+};
+use prusik_types::{
+    AccountDid, AdmissionPolicy, ClonePath, Handle, RepoDid, ServiceDid, Visibility, WireError,
+};
+
+use crate::KnotService;
+use crate::governance::VerifiedLink;
+use crate::http_types::{CoreError, CoreRequest, CoreResponse, CoreResult};
+
+/// Constant-time byte-slice comparison avoiding early-return timing leaks.
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let ba = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(ba ^ bb);
+    }
+    diff == 0
+}
+
+/// JTI replay retention semantics for an authenticated request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplayMode {
+    /// Mutating XRPC endpoints: `(iss, aud, jti)` is admitted at most once
+    /// until `exp + 60s`.
+    SingleUse,
+    /// Authenticated XRPC reads, Git Smart HTTP, and Git LFS: reusable until
+    /// token expiry.
+    ReusableUntilExpiry,
+}
+
+/// Allowed `Authorization` header credential formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuthScheme {
+    /// XRPC endpoints accept `Bearer <jwt>` only.
+    BearerOnly,
+    /// Git Smart HTTP & LFS accept `Bearer <jwt>` OR `Basic
+    /// base64("<user>:<jwt>")`.
+    BearerOrBasic,
+}
+
+/// Permitted JWT `aud` values for an endpoint.
+#[derive(Debug, Clone)]
+pub(crate) enum AudienceScope<'a> {
+    /// Only the knot's own DID (`did:web:<hostname>`).
+    KnotOnly,
+    /// Only the target repository's DID.
+    RepoOnly(&'a RepoDid),
+    /// Either the knot DID or the target repository's DID.
+    KnotOrRepo(&'a RepoDid),
+}
+
+/// Resolved Git/LFS route target recording whether DID-addressed repo audience
+/// is permitted.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedGitTarget {
+    pub(crate) repo: HostedRepo,
+    /// `true` for `/{did}/...`, `false` for `/{owner}/{name}/...` (per #4 §2).
+    pub(crate) allow_repo_audience: bool,
+    /// Canonical path prefix used in LFS fallback hrefs (e.g. `did:plc:...` or
+    /// `owner/name`).
+    pub(crate) route_prefix: String,
+}
+
+impl<O, M, R, F, H, C, E, S> KnotService<O, M, R, F, H, C, E, S>
+where
+    O: ObjectStore,
+    M: RepoMetaStore,
+    R: RegistryStore,
+    F: FirehoseHub,
+    H: HttpClient,
+    C: Clock,
+    E: Entropy,
+    S: Signer,
+{
+    pub(crate) fn is_admin(&self, actor: &AccountDid) -> bool {
+        self.config.admins.iter().any(|admin| admin == actor)
+    }
+
+    pub(crate) async fn is_account_blocked(&self, actor: &AccountDid) -> CoreResult<bool> {
+        if self.is_admin(actor) {
+            return Ok(false);
+        }
+        match self.registry.is_blocked(actor).await {
+            Ok(flag) => Ok(flag),
+            Err(PortError::Unsupported(_)) => Ok(false),
+            Err(err) => Err(CoreError::from(err)),
+        }
+    }
+
+    pub(crate) async fn is_account_member(&self, actor: &AccountDid) -> CoreResult<bool> {
+        if self.is_admin(actor) {
+            return Ok(true);
+        }
+        match self.registry.is_member(actor).await {
+            Ok(flag) => Ok(flag),
+            Err(PortError::Unsupported(_)) => Ok(false),
+            Err(err) => Err(CoreError::from(err)),
+        }
+    }
+
+    pub(crate) async fn ensure_not_blocked(&self, actor: &AccountDid) -> CoreResult<()> {
+        if self.is_account_blocked(actor).await? {
+            return Err(CoreError::new(WireError::blocked(
+                "account is blocked on this knot",
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn require_can_create_repo(&self, actor: &AccountDid) -> CoreResult<()> {
+        self.ensure_not_blocked(actor).await?;
+        if self.config.admission == AdmissionPolicy::Closed
+            && !self.is_admin(actor)
+            && !self.is_account_member(actor).await?
+        {
+            return Err(CoreError::new(WireError::forbidden(
+                "repository creation is restricted to knot members on this knot",
+            )));
+        }
+        Ok(())
+    }
+
+    /// Verifies legacy HTTP Basic admin credentials (`Basic admin:<secret>`)
+    /// using constant-time secret comparison.
+    pub(crate) fn verify_legacy_admin_basic(&self, req: &CoreRequest) -> CoreResult<()> {
+        let Some(secret) = self
+            .config
+            .legacy_admin_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(CoreError::new(WireError::auth_required(
+                "legacy admin credentials are not enabled on this knot",
+            )));
+        };
+        let auth_hdr = req.header_str(&header::AUTHORIZATION).ok_or_else(|| {
+            CoreError::new(WireError::auth_required("missing Authorization header"))
+        })?;
+        let (scheme, encoded) = auth_hdr.trim().split_once(' ').ok_or_else(|| {
+            CoreError::new(WireError::auth_required("invalid Authorization header"))
+        })?;
+        if !scheme.eq_ignore_ascii_case("basic") {
+            return Err(CoreError::new(WireError::auth_required(
+                "expected Basic Authorization header",
+            )));
+        }
+        let decoded = BASE64_STANDARD
+            .decode(encoded.trim())
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .ok_or_else(|| CoreError::new(WireError::auth_required("invalid admin creds")))?;
+        let (user, pass) = decoded
+            .split_once(':')
+            .ok_or_else(|| CoreError::new(WireError::auth_required("invalid admin creds")))?;
+        if user == "admin" && constant_time_eq(pass.as_bytes(), secret.as_bytes()) {
+            Ok(())
+        } else {
+            Err(CoreError::new(WireError::auth_required(
+                "invalid admin creds",
+            )))
+        }
+    }
+
+    /// Authenticates an admin caller via either legacy Basic (`admin:<secret>`)
+    /// or a SingleUse Bearer Service JWT from a configured knot administrator.
+    pub(crate) async fn authenticate_admin_jwt_or_basic(
+        &self,
+        req: &CoreRequest,
+        nsid: &str,
+    ) -> CoreResult<AccountDid> {
+        if let Some(hdr) = req.header_str(&header::AUTHORIZATION)
+            && hdr
+                .trim()
+                .split_once(' ')
+                .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"))
+        {
+            self.verify_legacy_admin_basic(req)?;
+            if let Some(first) = self.config.admins.first() {
+                return Ok(first.clone());
+            }
+            return Ok(AccountDid::new(self.knot_id.as_str())?);
+        }
+
+        let auth = self
+            .authenticate_required(
+                req,
+                AuthScheme::BearerOnly,
+                AudienceScope::KnotOnly,
+                &[nsid],
+                ReplayMode::SingleUse,
+            )
+            .await?;
+        if !self.is_admin(&auth.issuer) {
+            return Err(CoreError::new(WireError::forbidden(
+                "only a knot administrator may perform this action",
+            )));
+        }
+        Ok(auth.issuer)
+    }
+
+    /// Authenticates an XRPC read caller via either `Authorization: Bearer` JWT
+    /// or a `?token=<tangled-link+jwt>` read link (invalid link degrades to
+    /// anonymous per `knot2`).
+    pub(crate) async fn authenticate_reader_for_repo(
+        &self,
+        req: &CoreRequest,
+        repo_did: &RepoDid,
+        nsid: &str,
+    ) -> CoreResult<(Option<AccountDid>, Option<VerifiedLink>)> {
+        if req.has_authorization() {
+            let auth = self
+                .authenticate_required(
+                    req,
+                    AuthScheme::BearerOnly,
+                    AudienceScope::KnotOrRepo(repo_did),
+                    &[nsid],
+                    ReplayMode::ReusableUntilExpiry,
+                )
+                .await?;
+            return Ok((Some(auth.issuer), None));
+        }
+        if let Some(link) = self.verify_xrpc_link(req, repo_did, nsid) {
+            let member = link.member.clone();
+            return Ok((Some(member), Some(link)));
+        }
+        Ok((None, None))
+    }
+
+    /// Applies security headers required on every response served via a
+    /// `mintLink` token.
+    pub(crate) fn apply_link_headers(mut resp: CoreResponse, link: &VerifiedLink) -> CoreResponse {
+        if resp.status.is_success()
+            && let Some(filename) = &link.download
+        {
+            let disposition = format!("attachment; filename=\"{filename}\"");
+            resp = resp.with_header(header::CONTENT_DISPOSITION, &disposition);
+        }
+        resp.with_static_header(header::CACHE_CONTROL, "no-store")
+            .with_static_header(header::REFERRER_POLICY, "no-referrer")
+            .with_static_header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+    }
+
+    pub(crate) async fn authenticate_optional(
+        &self,
+        req: &CoreRequest,
+        scheme: AuthScheme,
+        audience: AudienceScope<'_>,
+        allowed_methods: &[&str],
+        replay: ReplayMode,
+    ) -> CoreResult<Option<VerifiedServiceJwt>> {
+        let Some(auth_hdr) = req.header_str(&header::AUTHORIZATION) else {
+            return Ok(None);
+        };
+        let verified = self
+            .verify_auth_header(auth_hdr, scheme, audience, allowed_methods, replay)
+            .await?;
+        Ok(Some(verified))
+    }
+
+    pub(crate) async fn authenticate_required(
+        &self,
+        req: &CoreRequest,
+        scheme: AuthScheme,
+        audience: AudienceScope<'_>,
+        allowed_methods: &[&str],
+        replay: ReplayMode,
+    ) -> CoreResult<VerifiedServiceJwt> {
+        let auth_hdr = req.header_str(&header::AUTHORIZATION).ok_or_else(|| {
+            CoreError::new(WireError::auth_required("missing Authorization header"))
+        })?;
+        self.verify_auth_header(auth_hdr, scheme, audience, allowed_methods, replay)
+            .await
+    }
+
+    async fn verify_auth_header(
+        &self,
+        auth_hdr: &str,
+        scheme: AuthScheme,
+        audience: AudienceScope<'_>,
+        allowed_methods: &[&str],
+        replay: ReplayMode,
+    ) -> CoreResult<VerifiedServiceJwt> {
+        let allow_basic = matches!(scheme, AuthScheme::BearerOrBasic);
+        let token = extract_auth_jwt(auth_hdr, allow_basic).ok_or_else(|| {
+            CoreError::new(WireError::auth_required("invalid Authorization header"))
+        })?;
+
+        let knot_did = self.knot_id.as_str();
+        let expected_audiences: Vec<&str> = match &audience {
+            AudienceScope::KnotOnly => vec![knot_did],
+            AudienceScope::RepoOnly(repo) => vec![repo.as_str()],
+            AudienceScope::KnotOrRepo(repo) => vec![knot_did, repo.as_str()],
+        };
+
+        let verified = verify_service_jwt(
+            &self.http,
+            &self.identities,
+            &token,
+            &expected_audiences,
+            allowed_methods,
+        )
+        .await
+        .map_err(|err| CoreError::new(err.into_auth_wire_error()))?;
+
+        if replay == ReplayMode::SingleUse {
+            let expires_secs = verified.exp.saturating_add(CLOCK_SKEW_SECS).max(0) as u64;
+            let expires_micros = expires_secs.saturating_mul(1_000_000);
+            let admitted = if verified.aud_did == knot_did {
+                self.registry
+                    .admit_knot_jti(&verified.issuer, &verified.jti, expires_micros)
+                    .await?
+            } else {
+                let repo_aud = RepoDid::new(&verified.aud_did)
+                    .map_err(|e| CoreError::new(WireError::auth_required(e.to_string())))?;
+                self.meta
+                    .admit_jti(&repo_aud, &verified.issuer, &verified.jti, expires_micros)
+                    .await?
+            };
+            if !admitted {
+                return Err(CoreError::new(WireError::auth_required(
+                    "replayed service JWT jti",
+                )));
+            }
+        }
+
+        Ok(verified)
+    }
+
+    /// Resolves a repository from an XRPC `repo` or `did` parameter
+    /// (`did:plc:...` or `owner/rkey`).
+    pub(crate) async fn lookup_repo_xrpc(
+        &self,
+        raw: &str,
+        atproto_400: bool,
+    ) -> CoreResult<HostedRepo> {
+        let not_found = || {
+            if atproto_400 {
+                CoreError::new(WireError::named(
+                    http::StatusCode::BAD_REQUEST,
+                    "RepoNotFound",
+                    "repository not found on this knot",
+                ))
+            } else {
+                CoreError::new(WireError::repo_not_found(
+                    "repository not found on this knot",
+                ))
+            }
+        };
+
+        if let Some((owner_raw, rkey_raw)) = raw.split_once('/') {
+            let owner = AccountDid::new(owner_raw).map_err(|_| {
+                CoreError::new(WireError::invalid_request("invalid repo owner DID"))
+            })?;
+            return self
+                .registry
+                .get_repo_by_name(&owner, rkey_raw)
+                .await?
+                .ok_or_else(not_found);
+        }
+
+        let did = RepoDid::new(raw).map_err(|_| {
+            CoreError::new(WireError::invalid_request("invalid repo DID parameter"))
+        })?;
+        self.registry.get_repo(&did).await?.ok_or_else(not_found)
+    }
+
+    /// Resolves a Git Smart HTTP or LFS route prefix:
+    /// - `/{did}/...` (`seg2 == None`): exact `RepoDid` (`.git` NOT stripped);
+    ///   repo DID audience allowed.
+    /// - `/{owner}/{name}/...` (`seg2 == Some(name)`): `owner` is `AccountDid`
+    ///   or `Handle`; `name` strips optional `.git`; repo DID audience
+    ///   FORBIDDEN per #4 §2.
+    pub(crate) async fn resolve_git_route_repo(
+        &self,
+        seg1: &str,
+        seg2: Option<&str>,
+    ) -> CoreResult<ResolvedGitTarget> {
+        let repo_not_found = || {
+            CoreError::new(WireError::repo_not_found(
+                "repository not found on this knot",
+            ))
+        };
+
+        match seg2 {
+            None => {
+                // Exact RepoDid — `.git` is NOT stripped per #4 §5.
+                let did = RepoDid::new(seg1).map_err(|_| repo_not_found())?;
+                let repo = self
+                    .registry
+                    .get_repo(&did)
+                    .await?
+                    .ok_or_else(repo_not_found)?;
+                Ok(ResolvedGitTarget {
+                    route_prefix: repo.did.as_str().to_owned(),
+                    repo,
+                    allow_repo_audience: true,
+                })
+            }
+            Some(raw_name) => {
+                let owner = if let Ok(did) = AccountDid::new(seg1) {
+                    did
+                } else if let Ok(handle) = Handle::new(seg1) {
+                    self.identities
+                        .resolve_handle(&self.http, &handle)
+                        .await
+                        .map_err(|_| repo_not_found())?
+                        .did
+                } else {
+                    return Err(repo_not_found());
+                };
+
+                let clone_path = ClonePath::parse(raw_name).ok_or_else(repo_not_found)?;
+                let mut found = None;
+                for name in clone_path.names() {
+                    if let Some(repo) = self
+                        .registry
+                        .get_repo_by_name(&owner, name.as_str())
+                        .await?
+                    {
+                        found = Some(repo);
+                        break;
+                    }
+                }
+                if found.is_none() {
+                    for rkey in clone_path.rkeys() {
+                        if let Some(repo) = self
+                            .registry
+                            .get_repo_by_name(&owner, rkey.as_str())
+                            .await?
+                        {
+                            found = Some(repo);
+                            break;
+                        }
+                    }
+                }
+                let repo = found.ok_or_else(repo_not_found)?;
+                Ok(ResolvedGitTarget {
+                    route_prefix: format!("{seg1}/{raw_name}"),
+                    repo,
+                    allow_repo_audience: false,
+                })
+            }
+        }
+    }
+
+    /// Checks whether `actor` can read `repo` as a human member/owner/admin or
+    /// collaborator (excluding leased indexers and spindles).
+    pub(crate) async fn can_read_repo_as_member(
+        &self,
+        repo: &HostedRepo,
+        actor: Option<&AccountDid>,
+    ) -> CoreResult<bool> {
+        if repo.visibility == Visibility::Public {
+            return Ok(true);
+        }
+        let Some(actor) = actor else {
+            return Ok(false);
+        };
+        if self.is_admin(actor) {
+            return Ok(true);
+        }
+        if self.is_account_blocked(actor).await? {
+            return Ok(false);
+        }
+        if actor == &repo.owner {
+            return Ok(true);
+        }
+        let standing = self.meta.social_standing(&repo.did, actor).await?;
+        Ok(!standing.blocked && standing.role.can_push())
+    }
+
+    fn masked_repo_not_found(atproto_400: bool) -> CoreError {
+        if atproto_400 {
+            CoreError::new(WireError::named(
+                http::StatusCode::BAD_REQUEST,
+                "RepoNotFound",
+                "repository not found on this knot",
+            ))
+        } else {
+            CoreError::new(WireError::repo_not_found(
+                "repository not found on this knot",
+            ))
+        }
+    }
+
+    /// Checks whether `actor` is allowed to read `repo` for `lxm` (public repos
+    /// are readable by anyone; private repos allow owner, non-blocked
+    /// collaborator, knot admin, named spindle, or an actively leased listed
+    /// indexer permitted for `lxm`).
+    pub(crate) async fn can_read_repo_for_method(
+        &self,
+        repo: &HostedRepo,
+        actor: Option<&AccountDid>,
+        lxm: Option<&str>,
+    ) -> CoreResult<bool> {
+        if self.can_read_repo_as_member(repo, actor).await? {
+            return Ok(true);
+        }
+        let Some(actor) = actor else {
+            return Ok(false);
+        };
+        if self.is_account_blocked(actor).await? {
+            return Ok(false);
+        }
+        if let Some(spindle) = self.repo_spindle(&repo.did).await?
+            && (spindle == actor.as_str() || spindle.starts_with(&format!("{actor}#")))
+        {
+            return Ok(true);
+        }
+        let service = ServiceDid::from(actor);
+        Ok(self
+            .is_indexer_allowed_on_repo_for_method(&repo.did, &service, lxm)
+            .await?
+            && self.has_active_lease(&repo.did, &service).await?)
+    }
+
+    /// Enforces read visibility for XRPC read endpoints, honoring per-repo
+    /// `org.tangled.space.indexer.allow` `lxm` restrictions and masking private
+    /// repos as `RepoNotFound`.
+    pub(crate) async fn require_xrpc_read_for_method(
+        &self,
+        repo: &HostedRepo,
+        actor: Option<&AccountDid>,
+        lxm: Option<&str>,
+        atproto_400: bool,
+    ) -> CoreResult<()> {
+        if self.can_read_repo_for_method(repo, actor, lxm).await? {
+            return Ok(());
+        }
+        Err(Self::masked_repo_not_found(atproto_400))
+    }
+
+    /// Enforces member-level read visibility for XRPC mutations and token/link
+    /// minting, ensuring leased indexers and named spindles can never write to
+    /// or mint links for private repositories. Masks private repos as
+    /// `RepoNotFound`.
+    pub(crate) async fn require_xrpc_member_read(
+        &self,
+        repo: &HostedRepo,
+        actor: Option<&AccountDid>,
+        atproto_400: bool,
+    ) -> CoreResult<()> {
+        if self.can_read_repo_as_member(repo, actor).await? {
+            return Ok(());
+        }
+        Err(Self::masked_repo_not_found(atproto_400))
+    }
+
+    /// Checks whether `actor` has Git push / collaborator write authority
+    /// (non-blocked owner or collaborator).
+    pub(crate) async fn can_push_repo(
+        &self,
+        repo: &HostedRepo,
+        actor: &AccountDid,
+    ) -> CoreResult<bool> {
+        if self.is_account_blocked(actor).await? {
+            return Ok(false);
+        }
+        if actor == &repo.owner {
+            return Ok(true);
+        }
+        let standing = self.meta.social_standing(&repo.did, actor).await?;
+        Ok(!standing.blocked && standing.role.can_push())
+    }
+}
