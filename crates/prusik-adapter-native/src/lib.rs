@@ -1,0 +1,38 @@
+#![forbid(unsafe_code)]
+//! Native server adapter implementations for `prusik-ports` and Axum
+//! HTTP/WebSocket hosting:
+//! - [`ObjectStoreAdapter`] over Apache `object_store` (InMemory, LocalFS,
+//!   S3/R2)
+//! - [`SqliteRepoMetaStore`] (per-repo SQLite databases with strict
+//!   transactional CAS)
+//! - [`SqliteRegistryStore`] (knot-level repository directory & tombstones)
+//! - [`SqliteFirehoseHub`] (durable sequenced Firehose log + live broadcast
+//!   hub)
+//! - [`ReqwestHttpClient`], [`SystemClock`], [`OsEntropy`],
+//!   [`LocalComputeOffload`]
+//! - [`axum_server`] (`NativeKnot`, `router`, `serve`, `subscribeRepos`
+//!   WebSocket streaming)
+
+pub mod axum_server;
+pub mod compute_http;
+pub mod firehose;
+pub mod object_store_adapter;
+pub mod runtime;
+pub mod sqlite_registry;
+pub mod sqlite_repo;
+
+pub use axum_server::{
+    DEFAULT_COMPACTION_SWEEP_INTERVAL, DEFAULT_MAX_BODY_BYTES, DEFAULT_OUTBOX_FLUSH_INTERVAL,
+    NativeKnot, NativeKnotService, router, serve, serve_with_outbox_interval,
+};
+pub use compute_http::{
+    CompactRequest, ComputeServerState, DEFAULT_COMPUTE_INLINE_PACK_THRESHOLD_BYTES,
+    HttpComputeOffload, compute_router, constant_time_eq, execute_compact,
+};
+pub use firehose::SqliteFirehoseHub;
+pub use object_store_adapter::{ObjectStoreAdapter, S3Config};
+pub use runtime::{
+    HttpLimits, LocalComputeOffload, OsEntropy, ReqwestHttpClient, SystemClock, is_blocked_ip,
+};
+pub use sqlite_registry::SqliteRegistryStore;
+pub use sqlite_repo::SqliteRepoMetaStore;
