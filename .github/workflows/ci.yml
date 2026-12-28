@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust
+    uses: so1ve/workflows/.github/workflows/rust-ci.yml@v1
+    with:
+      toolchain: nightly
+      runs-on: ubuntu-26.04
+      runs-on-matrix: '"ubuntu-26.04"'
+      clippy-command: cargo clippy --workspace --all-targets -- -D warnings
+      test-command: cargo test --workspace --locked
+
+  wasm:
+    name: WASM
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: so1ve/workflows/setup-rust@v2
+        with:
+          toolchain: nightly
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - name: Check portable crates for wasm32-unknown-unknown
+        run: >-
+          cargo check --locked
+          -p prusik-types
+          -p prusik-ports
+          -p prusik-atrepo
+          -p prusik-atproto
+          -p prusik-git
+          -p prusik-reads
+          -p prusik-lfs
+          -p prusik-social
+          -p prusik-core
+          --target wasm32-unknown-unknown
+      - name: Clippy portable crates for wasm32-unknown-unknown
+        run: >-
+          cargo clippy --locked
+          -p prusik-types
+          -p prusik-ports
+          -p prusik-atrepo
+          -p prusik-atproto
+          -p prusik-git
+          -p prusik-reads
+          -p prusik-lfs
+          -p prusik-social
+          -p prusik-core
+          --target wasm32-unknown-unknown
+          -- -D warnings
+
+  nix:
+    name: Nix
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v31
+      - run: nix fmt -- --ci
+      - run: nix flake check --all-systems
+
+  build:
+    name: Build ${{ matrix.system }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: x86_64-linux
+            runner: ubuntu-24.04
+          - system: aarch64-linux
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v31
+      - run: nix build ".#packages.${{ matrix.system }}.default" --print-build-logs
