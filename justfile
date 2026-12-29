@@ -52,11 +52,11 @@ alias wasm-check := check-wasm
 # Build prusik-wasm for Cloudflare Workers (--target web + wasm-opt)
 build-wasm:
     cargo build -p prusik-wasm --target wasm32-unknown-unknown --release
-    mkdir -p workers/cf-edge/src/wasm-pkg
-    wasm-bindgen --target web --out-dir workers/cf-edge/src/wasm-pkg target/wasm32-unknown-unknown/release/prusik_wasm.wasm
-    if command -v wasm-opt >/dev/null 2>&1; then wasm-opt -Os --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-reference-types --enable-multivalue --enable-simd -o workers/cf-edge/src/wasm-pkg/prusik_wasm_bg.wasm workers/cf-edge/src/wasm-pkg/prusik_wasm_bg.wasm; fi
-    wc -c workers/cf-edge/src/wasm-pkg/prusik_wasm_bg.wasm
-    gzip -c workers/cf-edge/src/wasm-pkg/prusik_wasm_bg.wasm | wc -c
+    mkdir -p worker/src/wasm-pkg
+    wasm-bindgen --target web --out-dir worker/src/wasm-pkg target/wasm32-unknown-unknown/release/prusik_wasm.wasm
+    if command -v wasm-opt >/dev/null 2>&1; then wasm-opt -Os --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-reference-types --enable-multivalue --enable-simd -o worker/src/wasm-pkg/prusik_wasm_bg.wasm worker/src/wasm-pkg/prusik_wasm_bg.wasm; fi
+    wc -c worker/src/wasm-pkg/prusik_wasm_bg.wasm
+    gzip -c worker/src/wasm-pkg/prusik_wasm_bg.wasm | wc -c
 
 # Run workspace unit and integration tests
 test:

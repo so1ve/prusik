@@ -1,10 +1,9 @@
 # Google Cloud Run service manifest for the Prusik scale-to-zero compute
 # offload worker (`prusik-server`).
 #
-# Designed to pair with a Cloudflare Workers Free-tier edge deployment
-# (`workers/cf-edge/cloudflare.config.ts`, `--mode free`) for a $0/month
-# low-traffic split
-# architecture:
+# Pairs with the Cloudflare edge Worker (`worker/cloudflare.config.ts`) via
+# `COMPUTE_OFFLOAD_URL` for a $0/month low-traffic split deployment (Workers
+# Free + Cloud Run) or Workers Paid + Cloud Run:
 #   - Cloudflare Edge handles XRPC, ATProto PDS, Firehose WebSockets, Git LFS,
 #     and small Git pushes/reads inside WASM + SQLite Durable Objects + R2.
 #   - Cloud Run scales to zero (`minScale: 0`) and wakes on demand for
@@ -13,7 +12,7 @@
 #
 # Replace `<PROJECT_ID>`, `<REGION>`, `<CF_ACCOUNT_ID>`, and `knot.example.com`
 # before deploying with:
-#   gcloud run services replace deploy/cloud-run/service.yaml --region=<REGION>
+#   gcloud run services replace deploy/cloud-run.yaml --region=<REGION>
 apiVersion: serving.knative.dev/v1
 kind: Service
 metadata:

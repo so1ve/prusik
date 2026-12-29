@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
-# Compute-offload image for `prusik-server` (Cloudflare Containers & Cloud Run).
-# Build from repo root: docker build -f deploy/cloudflare/Dockerfile.compute -t prusik-compute .
+# Standalone and compute-offload image for `prusik-server` (Docker, Cloudflare Containers, Cloud Run).
+# Build from repo root: docker build -t prusik .
 
 ARG RUST_IMAGE=rustlang/rust:nightly-bookworm-slim
 ARG RUNTIME_IMAGE=gcr.io/distroless/cc-debian12:nonroot
@@ -10,7 +10,6 @@ FROM ${RUST_IMAGE} AS builder
 WORKDIR /src
 
 COPY Cargo.toml Cargo.lock ./
-COPY bins ./bins
 COPY crates ./crates
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
 members = [
-  "bins/prusik-server",
   "crates/prusik-adapter-native",
   "crates/prusik-atproto",
   "crates/prusik-atrepo",
@@ -10,6 +9,7 @@ members = [
   "crates/prusik-lfs",
   "crates/prusik-ports",
   "crates/prusik-reads",
+  "crates/prusik-server",
   "crates/prusik-social",
   "crates/prusik-types",
   "crates/prusik-wasm",

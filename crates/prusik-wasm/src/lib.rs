@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! WebAssembly bridge exposing `prusik-core` and `prusik-atrepo` to Cloudflare
-//! Workers (`workers/cf-edge`) via `wasm-bindgen --target web`.
+//! Workers (`worker/`) via `wasm-bindgen --target web`.
 //!
 //! Compiles as both `cdylib` (for `wasm32-unknown-unknown`) and `rlib` (so
 //! native unit & integration tests exercise the full bridge without a JS

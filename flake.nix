@@ -17,7 +17,7 @@
     }:
     let
       workspaceToml = fromTOML (builtins.readFile ./Cargo.toml);
-      cargoToml = fromTOML (builtins.readFile ./bins/prusik-server/Cargo.toml);
+      cargoToml = fromTOML (builtins.readFile ./crates/prusik-server/Cargo.toml);
       systems = [
         "x86_64-linux"
         "aarch64-linux"
@@ -43,7 +43,6 @@
               ./Cargo.toml
               ./LICENSE
               ./README.md
-              ./bins
               ./crates
               ./rust-toolchain.toml
             ];

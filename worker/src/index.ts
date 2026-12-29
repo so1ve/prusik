@@ -1,4 +1,3 @@
-import { Hono } from "hono";
 import { createHostBridge } from "./bridge.js";
 import { ComputeContainer } from "./compute-container.js";
 import { buildKnotConfig, requireSigningKeyHex } from "./config.js";
@@ -10,8 +9,6 @@ import type { R2StreamSpec, WasmHttpRequest } from "./types.js";
 import { wasmHandleHttp, wasmParseFirehoseCursor } from "./wasm-runtime.js";
 
 export { ComputeContainer, FirehoseDO, RepoDO };
-
-const app = new Hono<{ Bindings: Env }>();
 
 const MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024;
 
@@ -35,6 +32,14 @@ function isNullBodyStatus(status: number): boolean {
 
 function edgeCacheOrNull(): Cache | null {
   return typeof caches !== "undefined" ? caches.default : null;
+}
+
+function jsonError(status: number, error: string, message: string, hasAuth: boolean): Response {
+  const headers = new Headers({ "Access-Control-Allow-Origin": "*" });
+  if (hasAuth) {
+    headers.set("Cache-Control", "no-store");
+  }
+  return Response.json({ error, message }, { status, headers });
 }
 
 function safeDecodeSegment(segment: string): string {
@@ -119,93 +124,59 @@ function buildWasmResponseHeaders(headersJson: string): Headers {
   return respHeaders;
 }
 
-// Structured JSON request observability logging.
-app.use("*", async (c, next) => {
-  const startMs = Date.now();
-  const url = new URL(c.req.url);
-  try {
-    await next();
-    console.log(
-      JSON.stringify({
-        event: "http_request",
-        method: c.req.method,
-        path: url.pathname,
-        status: c.res.status,
-        duration_ms: Date.now() - startMs,
-      }),
-    );
-  } catch (err) {
-    console.error(
-      JSON.stringify({
-        event: "http_request_error",
-        method: c.req.method,
-        path: url.pathname,
-        duration_ms: Date.now() - startMs,
-        error: err instanceof Error ? err.message : String(err),
-      }),
-    );
-    return Response.json(
-      { error: "InternalServerError", message: "internal server error" },
-      {
-        status: 500,
-        headers: { "Access-Control-Allow-Origin": "*" },
-      },
-    );
-  }
-});
-
 // ATProto Firehose WebSocket endpoint: validate cursor via WASM and forward
 // WebSocket upgrade directly to global FirehoseDO (WebSocket Hibernation).
-app.get("/xrpc/com.atproto.sync.subscribeRepos", async (c) => {
-  const rawCursor = c.req.query("cursor");
+async function handleSubscribeRepos(
+  request: Request,
+  url: URL,
+  env: Env,
+): Promise<Response> {
+  const hasAuth = request.headers.has("Authorization");
+  const rawCursor = url.searchParams.get("cursor") ?? undefined;
   try {
     wasmParseFirehoseCursor(rawCursor);
   } catch (err) {
-    const hadAuth = c.req.raw.headers.has("Authorization");
-    const headers = new Headers({ "Access-Control-Allow-Origin": "*" });
-    if (hadAuth) {
-      headers.set("Cache-Control", "no-store");
-    }
-    return Response.json(
-      {
-        error: "InvalidRequest",
-        message: err instanceof Error ? err.message : "cursor must be a non-negative integer",
-      },
-      { status: 400, headers },
+    return jsonError(
+      400,
+      "InvalidRequest",
+      err instanceof Error ? err.message : "cursor must be a non-negative integer",
+      hasAuth,
     );
   }
 
-  const upgrade = c.req.raw.headers.get("Upgrade");
+  const upgrade = request.headers.get("Upgrade");
   if (!upgrade || upgrade.toLowerCase() !== "websocket") {
-    const hadAuth = c.req.raw.headers.has("Authorization");
-    const headers = new Headers({ "Access-Control-Allow-Origin": "*" });
-    if (hadAuth) {
-      headers.set("Cache-Control", "no-store");
-    }
-    return Response.json(
-      {
-        error: "InvalidRequest",
-        message: "com.atproto.sync.subscribeRepos requires a WebSocket upgrade",
-      },
-      { status: 400, headers },
+    return jsonError(
+      400,
+      "InvalidRequest",
+      "com.atproto.sync.subscribeRepos requires a WebSocket upgrade",
+      hasAuth,
     );
   }
 
-  const firehose = c.env.FIREHOSE_DO.getByName("global");
-  return firehose.fetch(c.req.raw);
-});
+  return env.FIREHOSE_DO.getByName("global").fetch(request);
+}
 
-// All HTTP routes delegate strictly to `prusik-wasm` (`prusik-core`).
-app.all("*", async (c) => {
-  const req = c.req.raw;
-  const method = req.method.toUpperCase();
-  const hasAuth = req.headers.has("Authorization");
-  const hasRange = req.headers.has("Range");
-  const hasIfNoneMatch = req.headers.has("If-None-Match");
+// All other HTTP routes delegate strictly to `prusik-wasm` (`prusik-core`).
+async function handleRequest(
+  request: Request,
+  url: URL,
+  env: Env,
+  ctx: ExecutionContext,
+): Promise<Response> {
+  const method = request.method.toUpperCase();
+
+  if (method === "GET" && url.pathname === "/xrpc/com.atproto.sync.subscribeRepos") {
+    return handleSubscribeRepos(request, url, env);
+  }
+
+  const hasAuth = request.headers.has("Authorization");
+  const hasRange = request.headers.has("Range");
+  const hasIfNoneMatch = request.headers.has("If-None-Match");
 
   const cache = edgeCacheOrNull();
   const cacheEligible = method === "GET" && !hasAuth && !hasRange;
-  const cacheKey = cacheEligible ? new Request(req.url, { method: "GET" }) : null;
+  const cacheKey = cacheEligible ? new Request(request.url, { method: "GET" }) : null;
 
   if (cache && cacheKey && !hasIfNoneMatch) {
     const cached = await cache.match(cacheKey);
@@ -214,23 +185,22 @@ app.all("*", async (c) => {
     }
   }
 
-  const url = new URL(req.url);
   const reqHeaders: [string, string][] = [];
-  req.headers.forEach((value, name) => {
+  request.headers.forEach((value, name) => {
     reqHeaders.push([name, value]);
   });
 
-  const configJson = JSON.stringify(buildKnotConfig(c.env));
-  const signingKeyHex = requireSigningKeyHex(c.env);
-  const bridge = createHostBridge(c.env);
+  const configJson = JSON.stringify(buildKnotConfig(env));
+  const signingKeyHex = requireSigningKeyHex(env);
+  const bridge = createHostBridge(env);
 
   // Giant `git-receive-pack` bodies exceeding Worker isolate RAM cap: verify
   // push authorization via WASM (`info/refs?service=git-receive-pack`, zero
   // duplicated auth in TS) and stream the body directly to the configured
   // compute offload backend (`COMPUTE_OFFLOAD_URL` or `COMPUTE_CONTAINER`).
-  if (method === "POST" && isComputeOffloadEnabled(c.env)) {
+  if (method === "POST" && isComputeOffloadEnabled(env)) {
     const receivePack = parseReceivePackRoute(url.pathname);
-    const declaredLen = parseContentLength(req);
+    const declaredLen = parseContentLength(request);
     if (receivePack !== null && declaredLen !== null && declaredLen > MAX_REQUEST_BODY_BYTES) {
       const authProbeReq: WasmHttpRequest = {
         method: "GET",
@@ -246,7 +216,7 @@ app.all("*", async (c) => {
         bridge,
       );
       if (authOutcome.status !== 200) {
-        await req.body?.cancel();
+        await request.body?.cancel();
         const authHeaders = buildWasmResponseHeaders(authOutcome.headersJson);
         const body =
           isNullBodyStatus(authOutcome.status) || authOutcome.body.byteLength === 0
@@ -254,7 +224,7 @@ app.all("*", async (c) => {
             : authOutcome.body;
         return new Response(body, { status: authOutcome.status, headers: authHeaders });
       }
-      return forwardStreamingReceivePack(c.env, req, receivePack.shardKey);
+      return forwardStreamingReceivePack(env, request, receivePack.shardKey);
     }
   }
 
@@ -269,18 +239,13 @@ app.all("*", async (c) => {
   if (method === "GET" || method === "HEAD" || method === "OPTIONS") {
     reqBody = new Uint8Array(0);
   } else {
-    const bounded = await readBoundedRequestBody(req, MAX_REQUEST_BODY_BYTES);
+    const bounded = await readBoundedRequestBody(request, MAX_REQUEST_BODY_BYTES);
     if (bounded === null) {
-      const headers = new Headers({ "Access-Control-Allow-Origin": "*" });
-      if (hasAuth) {
-        headers.set("Cache-Control", "no-store");
-      }
-      return Response.json(
-        {
-          error: "RequestTooLarge",
-          message: `request body exceeds limit of ${MAX_REQUEST_BODY_BYTES} bytes`,
-        },
-        { status: 413, headers },
+      return jsonError(
+        413,
+        "RequestTooLarge",
+        `request body exceeds limit of ${MAX_REQUEST_BODY_BYTES} bytes`,
+        hasAuth,
       );
     }
     reqBody = bounded;
@@ -301,10 +266,10 @@ app.all("*", async (c) => {
     const spec = JSON.parse(outcome.r2StreamJson) as R2StreamSpec;
     const obj =
       spec.offset !== undefined && spec.length !== undefined
-        ? await c.env.OBJECTS.get(spec.key, {
+        ? await env.OBJECTS.get(spec.key, {
             range: { offset: spec.offset, length: spec.length },
           })
-        : await c.env.OBJECTS.get(spec.key);
+        : await env.OBJECTS.get(spec.key);
     if (!obj) {
       return Response.json(
         { error: "NotFound", message: `object not found: ${spec.key}` },
@@ -332,15 +297,46 @@ app.all("*", async (c) => {
     response.status === 200 &&
     isPublicImmutableCacheControl(response.headers.get("Cache-Control"))
   ) {
-    c.executionCtx.waitUntil(cache.put(cacheKey, response.clone()));
+    ctx.waitUntil(cache.put(cacheKey, response.clone()));
   }
 
   return response;
-});
+}
 
 export default {
-  fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> | Response {
-    return app.fetch(request, env, ctx);
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const startMs = Date.now();
+    const url = new URL(request.url);
+    try {
+      const response = await handleRequest(request, url, env, ctx);
+      console.log(
+        JSON.stringify({
+          event: "http_request",
+          method: request.method,
+          path: url.pathname,
+          status: response.status,
+          duration_ms: Date.now() - startMs,
+        }),
+      );
+      return response;
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          event: "http_request_error",
+          method: request.method,
+          path: url.pathname,
+          duration_ms: Date.now() - startMs,
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+      return Response.json(
+        { error: "InternalServerError", message: "internal server error" },
+        {
+          status: 500,
+          headers: { "Access-Control-Allow-Origin": "*" },
+        },
+      );
+    }
   },
   queue(
     batch: MessageBatch<NotifyWriteQueueMessage>,

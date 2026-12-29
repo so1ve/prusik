@@ -10,7 +10,8 @@ devenv.local.nix
 node_modules/
 dist/
 .cloudflare/
-workers/cf-edge/node_modules/
-workers/cf-edge/.cloudflare/
-workers/cf-edge/src/wasm-pkg/
+worker/node_modules/
+worker/.wrangler/
+worker/.cloudflare/
+worker/src/wasm-pkg/
 prusik-data/

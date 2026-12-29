@@ -14,7 +14,7 @@ pub struct RawHttpFetchResponse {
 }
 
 /// Low-level async bridge matching the JS `HostBridge` interface passed from
-/// `workers/cf-edge`.
+/// `worker/`.
 pub trait HostBridge: MaybeSend + 'static {
     fn r2_head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<String>, PortError>>;
 
