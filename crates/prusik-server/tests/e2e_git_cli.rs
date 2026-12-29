@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! Comprehensive real-`git` CLI end-to-end integration test suite against the
-//! full `prusik` Milestone 1 stack (`prusik-adapter-native` SQLite + LocalFS +
+//! full `prusik` Milestone 1 stack (`prusik-server` SQLite + LocalFS +
 //! Axum HTTP/WS + `prusik-core` + `prusik-git` + `prusik-reads` +
 //! `prusik-social` + `prusik-lfs`).
 
@@ -19,10 +19,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
-use prusik_adapter_native::{
-    NativeKnot, ObjectStoreAdapter, OsEntropy, SqliteFirehoseHub, SqliteRegistryStore,
-    SqliteRepoMetaStore, SystemClock, router as native_router,
-};
 use prusik_atproto::{K256Signer, mint_service_jwt};
 use prusik_atrepo::{Ipld, decode_car, decode_frame};
 use prusik_core::{
@@ -31,6 +27,10 @@ use prusik_core::{
 };
 use prusik_ports::{
     BoxFuture, FirehoseHub, GitMetaReader, HttpClient, HttpRequest, HttpResponse, PortError,
+};
+use prusik_server::{
+    NativeKnot, ObjectStoreAdapter, OsEntropy, SqliteFirehoseHub, SqliteRegistryStore,
+    SqliteRepoMetaStore, SystemClock, router as native_router,
 };
 use prusik_types::{
     AccountDid, AdmissionPolicy, ObjectFormat, RepoDid, Sha256Digest, WireError, lowercase_hex,

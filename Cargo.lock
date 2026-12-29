@@ -1990,36 +1990,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "prusik-adapter-native"
-version = "0.1.0"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "bytes",
- "flate2",
- "futures",
- "getrandom 0.4.4",
- "http",
- "object_store",
- "prusik-atproto",
- "prusik-atrepo",
- "prusik-core",
- "prusik-git",
- "prusik-ports",
- "prusik-types",
- "reqwest 0.13.5",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tower",
- "tower-http",
- "tracing",
- "url",
-]
-
-[[package]]
 name = "prusik-atproto"
 version = "0.1.0"
 dependencies = [
@@ -2166,14 +2136,29 @@ dependencies = [
 name = "prusik-server"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "bytes",
  "clap",
- "prusik-adapter-native",
+ "flate2",
+ "futures",
+ "getrandom 0.4.4",
+ "http",
+ "object_store",
  "prusik-atproto",
+ "prusik-atrepo",
  "prusik-core",
+ "prusik-git",
  "prusik-ports",
  "prusik-types",
+ "reqwest 0.13.5",
+ "rusqlite",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
+ "tower",
+ "tower-http",
  "tracing",
  "tracing-subscriber",
  "url",

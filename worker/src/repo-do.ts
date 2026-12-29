@@ -270,7 +270,7 @@ const ALL_TABLES: readonly string[] = [
 /**
  * Per-repository SQLite Durable Object (`env.REPO_DO.getByName(repoDid)`).
  *
- * Mirrors `crates/prusik-adapter-native/src/sqlite_repo/` table-for-table
+ * Mirrors `crates/prusik-server/src/sqlite_repo/` table-for-table
  * with atomic `transactionSync` CAS for pushes, ATProto records, and LSM
  * compaction swaps; strict public-only outbox filtering; WASM-delegated CAR
  * export; and alarm-driven outbox retry, LSM compaction, and retired R2 pack

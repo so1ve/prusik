@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
 members = [
-  "crates/prusik-adapter-native",
   "crates/prusik-atproto",
   "crates/prusik-atrepo",
   "crates/prusik-core",
@@ -47,7 +46,6 @@ k256 = { version = "0.13", default-features = false, features = ["alloc", "ecdsa
 object_store = { version = "0.12", features = ["aws", "fs"] }
 p256 = { version = "0.13", default-features = false, features = ["alloc", "ecdsa"] }
 percent-encoding = "2"
-prusik-adapter-native = { path = "crates/prusik-adapter-native" }
 prusik-atproto = { path = "crates/prusik-atproto" }
 prusik-atrepo = { path = "crates/prusik-atrepo" }
 prusik-core = { path = "crates/prusik-core" }

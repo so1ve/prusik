@@ -54,6 +54,12 @@
             pkg-config
           ];
 
+          nativeCheckInputs = with pkgs; [
+            git
+            python3
+            unzip
+          ];
+
           postInstall = ''
             install -Dm644 LICENSE $out/share/doc/prusik/LICENSE
             install -Dm644 README.md $out/share/doc/prusik/README.md

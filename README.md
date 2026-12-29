@@ -11,7 +11,7 @@ Serverless-first, multi-cloud [Tangled](https://tangled.org) 1.0 Knot implementa
 
 ### Repository Layout
 
-- `crates/` — Portable Rust core (`prusik-types` through `prusik-wasm`), native adapter (`prusik-adapter-native`), and standalone CLI binary (`prusik-server`).
+- `crates/` — Portable Rust core (`prusik-types` through `prusik-wasm`) and unified native server library & CLI binary (`prusik-server`).
 - `worker/` — Zero-dependency native Cloudflare Worker (`prusik-wasm` + SQLite Durable Objects + R2 + optional compute offload).
 - `Dockerfile` — Multi-stage distroless image building `prusik-server` for standalone Docker, Cloudflare Containers, and Google Cloud Run.
 - `deploy/` — Production manifests: [`deploy/r2-lifecycle.json`](deploy/r2-lifecycle.json) (24h R2 `staging/` orphan cleanup) and [`deploy/cloud-run.yaml`](deploy/cloud-run.yaml) (scale-to-zero Cloud Run compute offload).
@@ -30,8 +30,7 @@ Serverless-first, multi-cloud [Tangled](https://tangled.org) 1.0 Knot implementa
 | `crates/prusik-social` | Yes | Tangled 1.0 social record validators, canonical DAG-CBOR encoders, blob MIME sniffing, `Opening`/`Permission` ACLs, `swapRecord` CAS, and `submitPatch` `refs/tngl/keep/*` pinning. |
 | `crates/prusik-core` | Yes | Transport-agnostic `KnotService` orchestrating XRPC, Git Smart HTTP, ATProto PDS sync/repo routes, Git LFS, private Spaces/Leases, Fork/Import, Handover/Foster, quotas, and Firehose cursor replay. |
 | `crates/prusik-wasm` | Yes | `wasm-bindgen` bridge exposing `prusik-core` and `prusik-atrepo` to `worker/`. |
-| `crates/prusik-adapter-native` | Native | Apache `object_store` (InMemory/LocalFS/S3/R2), per-repo WAL SQLite, registry and sequenced broadcast Firehose hub, SSRF-guarded `reqwest` client, `/_internal/compute/*` endpoints, and Axum HTTP/WebSocket server. |
-| `crates/prusik-server` | Native | Standalone CLI server binary with `clap`, `PRUSIK_*` env config, `tracing` logging, and graceful shutdown. |
+| `crates/prusik-server` | Native | Unified native server library & CLI binary: Apache `object_store` (InMemory/LocalFS/S3/R2), per-repo WAL SQLite, registry and sequenced broadcast Firehose hub, SSRF-guarded `reqwest` client, `/_internal/compute/*` endpoints, Axum HTTP/WebSocket server, `clap` / `PRUSIK_*` config, `tracing` logging, and graceful shutdown. |
 
 ## Quickstart (`prusik-server`)
 

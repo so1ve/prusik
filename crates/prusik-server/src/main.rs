@@ -8,13 +8,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
-use prusik_adapter_native::{
-    DEFAULT_COMPACTION_SWEEP_INTERVAL, DEFAULT_MAX_BODY_BYTES, HttpComputeOffload, HttpLimits,
-    NativeKnot, ObjectStoreAdapter, OsEntropy, S3Config, serve,
-};
 use prusik_atproto::K256Signer;
 use prusik_core::{DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES, KnotConfig};
 use prusik_ports::{ComputeOffload, Entropy};
+use prusik_server::{
+    DEFAULT_COMPACTION_SWEEP_INTERVAL, DEFAULT_MAX_BODY_BYTES, HttpComputeOffload, HttpLimits,
+    NativeKnot, ObjectStoreAdapter, OsEntropy, S3Config, serve,
+};
 use prusik_types::{
     AccountDid, AdmissionPolicy, ObjectFormat, ServiceDid, StorageQuota, lowercase_hex,
 };
@@ -197,9 +197,8 @@ struct Cli {
 }
 
 fn init_tracing(json: bool) {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        EnvFilter::new("prusik_server=info,prusik_adapter_native=info,tower_http=info")
-    });
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("prusik_server=info,tower_http=info"));
     if json {
         tracing_subscriber::fmt()
             .with_env_filter(filter)

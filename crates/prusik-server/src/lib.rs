@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
-//! Native server adapter implementations for `prusik-ports` and Axum
-//! HTTP/WebSocket hosting:
+//! Native Tangled 1.0 Knot server library (`prusik-server`): `prusik-ports`
+//! adapter implementations and Axum HTTP/WebSocket hosting:
 //! - [`ObjectStoreAdapter`] over Apache `object_store` (InMemory, LocalFS,
 //!   S3/R2)
 //! - [`SqliteRepoMetaStore`] (per-repo SQLite databases with strict

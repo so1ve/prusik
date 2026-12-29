@@ -36,14 +36,6 @@ use bytes::Bytes;
 use flate2::Compression;
 use flate2::write::{GzEncoder, ZlibEncoder};
 use http::{HeaderMap, StatusCode, header};
-use prusik_adapter_native::compute_server::{
-    HEADER_LIMITS, HEADER_OBJECT_FORMAT, HEADER_REPO_DID, HEADER_SNAPSHOT_KEY,
-};
-use prusik_adapter_native::{
-    ComputeServerState, HttpComputeOffload, HttpLimits, NativeKnot, ObjectStoreAdapter, OsEntropy,
-    ReqwestHttpClient, SqliteFirehoseHub, SqliteRegistryStore, SqliteRepoMetaStore, SystemClock,
-    compute_router, router as native_router,
-};
 use prusik_atproto::{K256Signer, mint_service_jwt};
 use prusik_core::compute::execute_compact;
 use prusik_core::{CoreRequest, CoreResponse, KnotConfig, KnotService};
@@ -57,6 +49,14 @@ use prusik_ports::{
     HeavyReadKind, HeavyReadRequest, HttpClient, HttpRequest, HttpResponse, ObjectStore,
     OffloadedReceivePackResult, PackMeta, PackState, PortError, PushCommitTx, PutOptions,
     RefUpdate, RegistryStore, RepoMetaStore,
+};
+use prusik_server::compute_server::{
+    HEADER_LIMITS, HEADER_OBJECT_FORMAT, HEADER_REPO_DID, HEADER_SNAPSHOT_KEY,
+};
+use prusik_server::{
+    ComputeServerState, HttpComputeOffload, HttpLimits, NativeKnot, ObjectStoreAdapter, OsEntropy,
+    ReqwestHttpClient, SqliteFirehoseHub, SqliteRegistryStore, SqliteRepoMetaStore, SystemClock,
+    compute_router, router as native_router,
 };
 use prusik_types::{
     AccountDid, AdmissionPolicy, ObjectFormat, ObjectKind, Oid, PackLimits, RefName, RefTransition,
