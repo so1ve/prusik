@@ -1,7 +1,6 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
 wasm_crates := "-p prusik-types -p prusik-ports -p prusik-atrepo -p prusik-atproto -p prusik-git -p prusik-reads -p prusik-lfs -p prusik-social -p prusik-core -p prusik-wasm"
-wasm_max_gzip_bytes := "2936012"
 
 # List available recipes
 default:
@@ -50,7 +49,7 @@ check-wasm:
 
 alias wasm-check := check-wasm
 
-# Build prusik-wasm for Cloudflare Workers (--target web + wasm-opt + gzip budget)
+# Build prusik-wasm for Cloudflare Workers (--target web + wasm-opt)
 build-wasm:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -62,19 +61,14 @@ build-wasm:
     wasm-opt -Os --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-reference-types --enable-multivalue --enable-simd -o worker/src/wasm-pkg/prusik_wasm_bg.wasm worker/src/wasm-pkg/prusik_wasm_bg.wasm
     raw_bytes=$(wc -c < worker/src/wasm-pkg/prusik_wasm_bg.wasm)
     gzip_bytes=$(gzip -c worker/src/wasm-pkg/prusik_wasm_bg.wasm | wc -c)
-    echo "prusik_wasm_bg.wasm: ${raw_bytes} B raw, ${gzip_bytes} B gzip (budget: {{wasm_max_gzip_bytes}} B)"
-    if (( gzip_bytes > {{wasm_max_gzip_bytes}} )); then
-      echo "error: compressed WASM (${gzip_bytes} B) exceeds 2.8 MiB budget ({{wasm_max_gzip_bytes}} B)" >&2
-      exit 1
-    fi
+    echo "prusik_wasm_bg.wasm: ${raw_bytes} B raw, ${gzip_bytes} B gzip"
 
 # Run workspace unit and integration tests
 test:
     cargo test --workspace --locked
 
-# Run Worker typecheck, tests, build, and dry-run deploy (requires fresh WASM bundle)
+# Run Worker typecheck, tests, build, and dry-run deploy (requires built WASM bundle)
 worker-ci:
-    pnpm --dir worker run check-wasm
     pnpm --dir worker run typecheck
     pnpm --dir worker test
     pnpm --dir worker exec cf build

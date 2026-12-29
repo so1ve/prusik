@@ -5,7 +5,6 @@
 !Cargo.toml
 !Cargo.lock
 !Dockerfile
-!deploy/Dockerfile.ssh
 !crates
 !crates/**
 !sql

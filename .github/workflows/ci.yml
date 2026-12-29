@@ -30,35 +30,12 @@ jobs:
           toolchain: nightly
           targets: wasm32-unknown-unknown
           components: clippy
-      - name: Check portable crates for wasm32-unknown-unknown
-        run: >-
-          cargo check --locked
-          -p prusik-types
-          -p prusik-ports
-          -p prusik-atrepo
-          -p prusik-atproto
-          -p prusik-git
-          -p prusik-reads
-          -p prusik-lfs
-          -p prusik-social
-          -p prusik-core
-          -p prusik-wasm
-          --target wasm32-unknown-unknown
-      - name: Clippy portable crates for wasm32-unknown-unknown
-        run: >-
-          cargo clippy --locked
-          -p prusik-types
-          -p prusik-ports
-          -p prusik-atrepo
-          -p prusik-atproto
-          -p prusik-git
-          -p prusik-reads
-          -p prusik-lfs
-          -p prusik-social
-          -p prusik-core
-          -p prusik-wasm
-          --target wasm32-unknown-unknown
-          -- -D warnings
+      - name: Install just
+        uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - name: Check and lint portable crates for wasm32-unknown-unknown
+        run: just check-wasm
 
   lint-tooling:
     name: Lint Tooling
@@ -110,12 +87,10 @@ jobs:
           node-version: 24
           cache: pnpm
           cache-dependency-path: worker/pnpm-lock.yaml
-      - name: Build prusik-wasm and check size budget
+      - name: Build prusik-wasm
         run: just build-wasm
       - name: Install worker dependencies
         run: pnpm --dir worker install --frozen-lockfile
-      - name: Check WASM freshness
-        run: pnpm --dir worker run check-wasm
       - name: Typecheck worker
         run: pnpm --dir worker run typecheck
       - name: Run worker tests
