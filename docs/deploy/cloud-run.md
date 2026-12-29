@@ -23,7 +23,7 @@ Install Worker dependencies, sign in with `pnpm --dir worker exec cf auth login`
 ```bash
 pnpm --dir worker install
 pnpm --dir worker exec cf r2 buckets create --name prusik-objects
-pnpm --dir worker exec cf r2 buckets lifecycle replace prusik-objects --body:file ../deploy/r2-lifecycle.json
+pnpm --dir worker exec cf r2 buckets lifecycle replace prusik-objects --body:file ../deploy/r2-lifecycle.json -f
 ```
 
 Generate the signing key and shared compute secret in your shell:
@@ -97,47 +97,79 @@ export CLOUD_RUN_URL="$(gcloud run services describe prusik-compute \
 echo "${CLOUD_RUN_URL}"
 ```
 
-## 5. Connect `worker/cloudflare.config.ts` and deploy the Worker
+## 5. Configure and deploy the Worker
 
-Edit [`worker/cloudflare.config.ts`](../../worker/cloudflare.config.ts) to set:
+[`worker/cloudflare.config.ts`](../../worker/cloudflare.config.ts) reads `PRUSIK_*` environment variables at deploy time so you do not have to hardcode personal config into tracked git files.
 
-- `PRUSIK_HOSTNAME`, `PRUSIK_SERVICE_URL`, and `PRUSIK_ADMINS` (or `PRUSIK_OPEN_ADMISSION: "true"`).
-- `PRUSIK_COMPUTE_OFFLOAD_URL` to the Cloud Run URL printed above.
+Export your knot settings and the Cloud Run URL from step 4. Including `PRUSIK_TRUSTED_INDEXERS` and `PRUSIK_CRAWLERS` enables public and private repo indexing on `tangled.org`, and `PRUSIK_DOMAINS` attaches your Custom Domain automatically:
+
+```bash
+export PRUSIK_HOSTNAME="knot.example.com"
+export PRUSIK_SERVICE_URL="https://knot.example.com"
+export PRUSIK_DOMAINS="knot.example.com"
+export PRUSIK_ADMINS="did:plc:youradminid"
+export PRUSIK_TRUSTED_INDEXERS="did:web:mirror.tangled.network"
+export PRUSIK_CRAWLERS="https://index.tangled.network"
+export PRUSIK_COMPUTE_OFFLOAD_URL="${CLOUD_RUN_URL}"
+```
 
 ### Threshold tuning: Workers Free vs Paid
 
-- **Workers Paid**: leave `PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES` empty to use the 8 MiB default. Small pushes stay inline on the edge, and larger packs offload to Cloud Run.
-- **Workers Free**: lower `PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES`, for example to `"262144"` (256 KiB), to keep edge CPU time within Free plan limits. The Worker still handles request routing and snapshot preparation on the edge, so Workers Paid is recommended for larger repositories or sustained traffic.
+- **Workers Paid**: leave `PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES` unset to use the 8 MiB default. Small pushes stay inline on the edge, and larger packs offload to Cloud Run.
+- **Workers Free**: set `export PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES="262144"` (256 KiB) to keep edge CPU time within Free plan limits. The Worker still handles request routing and snapshot preparation on the edge, so Workers Paid is recommended for larger repositories or sustained traffic.
 
-Build `prusik-wasm`, deploy `prusik-edge`, and upload the Worker secrets:
+Write the Worker secrets into a `chmod 600` JSON file inside git-ignored `prusik-data/` so code, domain, and secrets deploy atomically in one Worker version with no HTTP 500 window:
+
+```bash
+mkdir -p prusik-data
+cat > prusik-data/cf-secrets.json <<EOF
+{
+  "PRUSIK_SIGNING_KEY_HEX": "${PRUSIK_SIGNING_KEY_HEX}",
+  "PRUSIK_COMPUTE_SECRET": "${PRUSIK_COMPUTE_SECRET}"
+}
+EOF
+chmod 600 prusik-data/cf-secrets.json
+```
+
+To enable direct R2 presigned URLs for Git LFS as well, add the four `PRUSIK_S3_*` keys shown in [Cloudflare Workers](cloudflare-workers.md#optional-direct-r2-presigned-urls-for-git-lfs) to `prusik-data/cf-secrets.json`.
+
+Compile `prusik-wasm` and deploy `prusik-edge`:
 
 ```bash
 devenv shell -- just build-wasm
-pnpm --dir worker exec cf deploy
-
-printf '%s' "${PRUSIK_SIGNING_KEY_HEX}" | pnpm --dir worker exec cf workers secrets update PRUSIK_SIGNING_KEY_HEX --worker prusik-edge --type secret_text
-printf '%s' "${PRUSIK_COMPUTE_SECRET}" | pnpm --dir worker exec cf workers secrets update PRUSIK_COMPUTE_SECRET --worker prusik-edge --type secret_text
+pnpm --dir worker exec cf deploy --secrets-file ../prusik-data/cf-secrets.json
 ```
 
-To enable direct R2 presigned URLs for Git LFS as well, upload the four `PRUSIK_S3_*` secrets shown in [Cloudflare Workers](cloudflare-workers.md#optional-direct-r2-presigned-urls-for-git-lfs).
+Because `pnpm --dir worker exec` runs inside `worker/`, pass `../prusik-data/cf-secrets.json` relative to `worker/`.
 
-## 6. Verify
+## 6. Verify and register with Tangled
 
 Check the health endpoint on Cloud Run and the health and identity endpoints on the Worker:
 
 ```bash
-export KNOT_URL="https://knot.example.com"
-
 # Cloud Run compute backend: expects {"version":"knot ...","mode":"compute-only"}
 curl -fsS "${CLOUD_RUN_URL}/xrpc/_health"
 
 # Edge Worker: expects knot health, metadata, and DID document
-curl -fsS "${KNOT_URL}/xrpc/_health"
-curl -fsS "${KNOT_URL}/xrpc/org.tangled.knot.describeKnot"
-curl -fsS "${KNOT_URL}/.well-known/did.json"
+curl -fsS "${PRUSIK_SERVICE_URL}/xrpc/_health"
+curl -fsS "${PRUSIK_SERVICE_URL}/xrpc/org.tangled.knot.describeKnot"
+curl -fsS "${PRUSIK_SERVICE_URL}/.well-known/did.json"
 ```
+
+Then ask the Tangled relay to crawl your knot so `index.tangled.network` subscribes to your `subscribeRepos` Firehose:
+
+```bash
+curl -fsS -X POST "https://index.tangled.network/xrpc/com.atproto.sync.requestCrawl" \
+  -H "Content-Type: application/json" \
+  -d "{\"hostname\":\"${PRUSIK_HOSTNAME}\"}"
+
+curl -fsS "https://index.tangled.network/xrpc/com.atproto.sync.getHostStatus?hostname=${PRUSIK_HOSTNAME}"
+```
+
+`getHostStatus` should report `"status":"active"`.
 
 ## Related
 
 - [Deployment Guide](../deployment.md)
+- [SSH Gateway on Fly.io](fly-ssh.md)
 - [Configuration Reference](../configuration.md)

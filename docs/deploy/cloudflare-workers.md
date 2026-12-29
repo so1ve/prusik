@@ -26,54 +26,61 @@ Then create the `prusik-objects` bucket and apply [`deploy/r2-lifecycle.json`](.
 ```bash
 pnpm --dir worker install
 pnpm --dir worker exec cf r2 buckets create --name prusik-objects
-pnpm --dir worker exec cf r2 buckets lifecycle replace prusik-objects --body:file ../deploy/r2-lifecycle.json
+pnpm --dir worker exec cf r2 buckets lifecycle replace prusik-objects --body:file ../deploy/r2-lifecycle.json -f
 ```
 
-## 3. Configure `worker/cloudflare.config.ts`
+## 3. Configure deployment variables and secrets
 
-Edit [`worker/cloudflare.config.ts`](../../worker/cloudflare.config.ts) before your first deploy. The defaults point to `knot.example.com` with closed admission and zero admins, which blocks repository creation.
+[`worker/cloudflare.config.ts`](../../worker/cloudflare.config.ts) reads `PRUSIK_*` environment variables at build and deploy time so you do not have to hardcode personal settings into tracked git files.
 
-Set these fields in `worker.env`:
+Export your knot settings in your shell before building and deploying. Setting `PRUSIK_TRUSTED_INDEXERS` and `PRUSIK_CRAWLERS` lets `tangled.org` index both public and private repositories out of the box, and `PRUSIK_DOMAINS` attaches your Custom Domain automatically:
 
-- `PRUSIK_HOSTNAME`: your public knot hostname without scheme, such as `"knot.example.com"`.
-- `PRUSIK_SERVICE_URL`: your public base URL, such as `"https://knot.example.com"`.
-- `PRUSIK_ADMINS`: comma-separated admin account DIDs, or set `PRUSIK_OPEN_ADMISSION` to `"true"` to allow any authenticated ATProto account to create repositories.
+```bash
+export PRUSIK_HOSTNAME="knot.example.com"
+export PRUSIK_SERVICE_URL="https://knot.example.com"
+export PRUSIK_DOMAINS="knot.example.com"
+export PRUSIK_ADMINS="did:plc:youradminid"
+export PRUSIK_TRUSTED_INDEXERS="did:web:mirror.tangled.network"
+export PRUSIK_CRAWLERS="https://index.tangled.network"
+```
 
-Optional settings such as storage quotas, crawlers, `NOTIFY_QUEUE`, and compaction thresholds are typed in [`worker/src/env.d.ts`](../../worker/src/env.d.ts) and listed in the [Configuration Reference](../configuration.md).
+Set `PRUSIK_OPEN_ADMISSION="true"` if you want any authenticated ATProto account to create repositories. Other optional overrides such as storage quotas, `NOTIFY_QUEUE`, and compaction thresholds are listed in the [Configuration Reference](../configuration.md).
+
+Next, create a `chmod 600` JSON secrets file inside git-ignored `prusik-data/`:
+
+```bash
+mkdir -p prusik-data
+cat > prusik-data/cf-secrets.json <<EOF
+{
+  "PRUSIK_SIGNING_KEY_HEX": "${PRUSIK_SIGNING_KEY_HEX}"
+}
+EOF
+chmod 600 prusik-data/cf-secrets.json
+```
+
+Uploading secrets with `--secrets-file` applies code, domain, and secrets atomically in a single Worker version, avoiding extra Worker versions and the HTTP 500 window before secrets exist. To enable legacy HTTP Basic admin and foster routes, add `"PRUSIK_LEGACY_ADMIN_SECRET"` to the same JSON file.
 
 ## 4. Build and deploy
 
-Compile `prusik-wasm`, run a dry-run bundle check, and deploy `prusik-edge`:
+Compile `prusik-wasm`, run a dry-run bundle check, and deploy `prusik-edge` with your secrets file:
 
 ```bash
 devenv shell -- just build-wasm
 pnpm --dir worker exec cf build
 pnpm --dir worker exec cf deploy --prebuilt --dry-run
-pnpm --dir worker exec cf deploy
+pnpm --dir worker exec cf deploy --secrets-file ../prusik-data/cf-secrets.json
 ```
 
-## 5. Upload secrets
+Because `pnpm --dir worker exec` runs inside `worker/`, pass `../prusik-data/cf-secrets.json` relative to `worker/`.
 
-Upload `PRUSIK_SIGNING_KEY_HEX` to `prusik-edge`. Every Worker request requires this secret.
+## 5. Verify and register with Tangled
 
-```bash
-printf '%s' "${PRUSIK_SIGNING_KEY_HEX}" | \
-  pnpm --dir worker exec cf workers secrets update PRUSIK_SIGNING_KEY_HEX \
-    --worker prusik-edge --type secret_text
-```
-
-To enable legacy HTTP Basic admin and foster routes, upload `PRUSIK_LEGACY_ADMIN_SECRET` the same way.
-
-## 6. Verify
-
-Attach your custom domain to `prusik-edge` (or use your `workers.dev` URL) and check the health and identity endpoints:
+Check the health and identity endpoints on your custom domain:
 
 ```bash
-export KNOT_URL="https://knot.example.com"
-
-curl -fsS "${KNOT_URL}/xrpc/_health"
-curl -fsS "${KNOT_URL}/xrpc/org.tangled.knot.describeKnot"
-curl -fsS "${KNOT_URL}/.well-known/did.json"
+curl -fsS "${PRUSIK_SERVICE_URL}/xrpc/_health"
+curl -fsS "${PRUSIK_SERVICE_URL}/xrpc/org.tangled.knot.describeKnot"
+curl -fsS "${PRUSIK_SERVICE_URL}/.well-known/did.json"
 ```
 
 What each check confirms:
@@ -82,18 +89,36 @@ What each check confirms:
 - `/xrpc/org.tangled.knot.describeKnot` returns your `did:web:<hostname>` and advertised capabilities.
 - `/.well-known/did.json` returns the W3C DID document derived from your signing key.
 
-## Optional: Direct R2 presigned URLs for Git LFS
-
-Without S3 credentials, Git LFS transfers proxy through the Worker. To issue direct R2 SigV4 presigned URLs instead, create an R2 API token with Object Read and Write access to `prusik-objects` and upload four secrets:
+Then ask the Tangled relay to crawl your knot so `index.tangled.network` subscribes to your `subscribeRepos` Firehose:
 
 ```bash
-printf '%s' "${CF_ACCOUNT_ID}" | pnpm --dir worker exec cf workers secrets update PRUSIK_S3_ACCOUNT_ID --worker prusik-edge --type secret_text
-printf '%s' "${PRUSIK_S3_ACCESS_KEY_ID}" | pnpm --dir worker exec cf workers secrets update PRUSIK_S3_ACCESS_KEY_ID --worker prusik-edge --type secret_text
-printf '%s' "${PRUSIK_S3_SECRET_ACCESS_KEY}" | pnpm --dir worker exec cf workers secrets update PRUSIK_S3_SECRET_ACCESS_KEY --worker prusik-edge --type secret_text
-printf '%s' "prusik-objects" | pnpm --dir worker exec cf workers secrets update PRUSIK_S3_BUCKET --worker prusik-edge --type secret_text
+curl -fsS -X POST "https://index.tangled.network/xrpc/com.atproto.sync.requestCrawl" \
+  -H "Content-Type: application/json" \
+  -d "{\"hostname\":\"${PRUSIK_HOSTNAME}\"}"
+
+curl -fsS "https://index.tangled.network/xrpc/com.atproto.sync.getHostStatus?hostname=${PRUSIK_HOSTNAME}"
 ```
+
+`getHostStatus` should report `"status":"active"`.
+
+## Optional: Direct R2 presigned URLs for Git LFS
+
+Without S3 credentials, Git LFS transfers proxy through the Worker. To issue direct R2 SigV4 presigned URLs instead, create an R2 API token with Object Read and Write access to `prusik-objects`, add four keys to `prusik-data/cf-secrets.json`, and re-run `cf deploy --secrets-file ../prusik-data/cf-secrets.json`:
+
+```json
+{
+  "PRUSIK_SIGNING_KEY_HEX": "<your-signing-key-hex>",
+  "PRUSIK_S3_ACCOUNT_ID": "<CF_ACCOUNT_ID>",
+  "PRUSIK_S3_ACCESS_KEY_ID": "<your-r2-access-key-id>",
+  "PRUSIK_S3_SECRET_ACCESS_KEY": "<your-r2-secret-access-key>",
+  "PRUSIK_S3_BUCKET": "prusik-objects"
+}
+```
+
+Allow a few seconds for a newly created R2 API token to propagate before testing presigned LFS transfers. To rotate one secret later without redeploying, use `pnpm --dir worker exec cf workers secrets update <NAME> --worker prusik-edge --type secret_text`.
 
 ## Related
 
 - [Deployment Guide](../deployment.md)
+- [SSH Gateway on Fly.io](fly-ssh.md)
 - [Configuration Reference](../configuration.md)

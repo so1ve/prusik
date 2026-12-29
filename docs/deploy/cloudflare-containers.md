@@ -6,7 +6,7 @@ What `--mode containers` configures:
 
 - Builds `ComputeContainer` from [`Dockerfile`](../../Dockerfile) as a SQLite Durable Object (`instanceType: "standard-1"`, `maxInstances: 4`, 5-minute idle timeout).
 - Sets `PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES` to `8388608` (8 MiB).
-- Runs `prusik-server --compute-only` inside each container and intentionally omits `PRUSIK_SIGNING_KEY_HEX`.
+- Runs `prusik-server --compute-only` inside each container and omits `PRUSIK_SIGNING_KEY_HEX`.
 
 > **Warning:** `--mode containers` deploys under a separate Worker name (`prusik-edge-containers`), which creates separate `RepoDO`, `RegistryDO`, and `FirehoseDO` Durable Object namespaces against the same R2 bucket. Do not switch an existing `prusik-edge` production deployment to `--mode containers` without migrating Durable Object state.
 
@@ -15,7 +15,7 @@ Run all commands below from the repository root.
 ## 1. Prerequisites
 
 - A Cloudflare account on the **Workers Paid** plan with Cloudflare Containers enabled.
-- Docker running locally to build [`Dockerfile`](../../Dockerfile).
+- Docker or Podman running locally to build [`Dockerfile`](../../Dockerfile).
 - The Nix `devenv` shell for `just build-wasm` and `pnpm`.
 - Your Cloudflare account ID (`CF_ACCOUNT_ID`), public knot hostname, and at least one admin `did:plc:...` account.
 - An R2 S3 API token with Object Read and Write access to `prusik-objects` (`PRUSIK_S3_ACCESS_KEY_ID` and `PRUSIK_S3_SECRET_ACCESS_KEY`). `ComputeContainer` accesses R2 over its S3-compatible endpoint, and the Worker uses the same credentials for direct Git LFS presigned URLs.
@@ -37,56 +37,100 @@ Then create the `prusik-objects` bucket and apply [`deploy/r2-lifecycle.json`](.
 ```bash
 pnpm --dir worker install
 pnpm --dir worker exec cf r2 buckets create --name prusik-objects
-pnpm --dir worker exec cf r2 buckets lifecycle replace prusik-objects --body:file ../deploy/r2-lifecycle.json
+pnpm --dir worker exec cf r2 buckets lifecycle replace prusik-objects --body:file ../deploy/r2-lifecycle.json -f
 ```
 
-## 3. Configure `worker/cloudflare.config.ts`
+## 3. Configure deployment variables and secrets
 
-Edit [`worker/cloudflare.config.ts`](../../worker/cloudflare.config.ts) to set `PRUSIK_HOSTNAME`, `PRUSIK_SERVICE_URL`, and `PRUSIK_ADMINS` (or `PRUSIK_OPEN_ADMISSION: "true"`).
+[`worker/cloudflare.config.ts`](../../worker/cloudflare.config.ts) reads `PRUSIK_*` environment variables at build and deploy time so personal config stays out of tracked git files.
 
-Leave `PRUSIK_COMPUTE_OFFLOAD_URL` empty so compute offload routes to `COMPUTE_CONTAINER`. You can optionally set `PRUSIK_COMPUTE_POOL_SIZE` (default `4`) to control how many container slots offload requests shard across.
-
-## 4. Build and deploy
-
-Compile `prusik-wasm` and deploy `prusik-edge-containers`:
+Export your knot settings in your shell. Setting `PRUSIK_TRUSTED_INDEXERS` and `PRUSIK_CRAWLERS` enables public and private repository indexing on `tangled.org`, and `PRUSIK_DOMAINS` attaches your Custom Domain during deploy:
 
 ```bash
-devenv shell -- just build-wasm
-pnpm --dir worker exec cf deploy --mode containers
+export PRUSIK_HOSTNAME="knot.example.com"
+export PRUSIK_SERVICE_URL="https://knot.example.com"
+export PRUSIK_DOMAINS="knot.example.com"
+export PRUSIK_ADMINS="did:plc:youradminid"
+export PRUSIK_TRUSTED_INDEXERS="did:web:mirror.tangled.network"
+export PRUSIK_CRAWLERS="https://index.tangled.network"
 ```
 
-## 5. Upload required secrets
+Leave `PRUSIK_COMPUTE_OFFLOAD_URL` unset so compute offload routes to `COMPUTE_CONTAINER`. You can also set `PRUSIK_OPEN_ADMISSION="true"` or `PRUSIK_COMPUTE_POOL_SIZE` (default `4`).
 
-Upload all six required secrets to `prusik-edge-containers`:
+Next, write all six required secrets into a `chmod 600` JSON file inside git-ignored `prusik-data/`:
 
 - `PRUSIK_SIGNING_KEY_HEX`: signs ATProto commits and Service JWTs on the Worker only. `ComputeContainer` never receives this key.
 - `PRUSIK_COMPUTE_SECRET`: shared Bearer secret authenticating Worker calls to `ComputeContainer`.
 - `PRUSIK_S3_ACCOUNT_ID`, `PRUSIK_S3_ACCESS_KEY_ID`, `PRUSIK_S3_SECRET_ACCESS_KEY`, `PRUSIK_S3_BUCKET`: give `ComputeContainer` access to the shared R2 bucket and enable direct R2 presigned URLs for Git LFS.
 
 ```bash
-printf '%s' "${PRUSIK_SIGNING_KEY_HEX}" | pnpm --dir worker exec cf workers secrets update PRUSIK_SIGNING_KEY_HEX --worker prusik-edge-containers --type secret_text
-printf '%s' "${PRUSIK_COMPUTE_SECRET}" | pnpm --dir worker exec cf workers secrets update PRUSIK_COMPUTE_SECRET --worker prusik-edge-containers --type secret_text
-printf '%s' "${CF_ACCOUNT_ID}" | pnpm --dir worker exec cf workers secrets update PRUSIK_S3_ACCOUNT_ID --worker prusik-edge-containers --type secret_text
-printf '%s' "${PRUSIK_S3_ACCESS_KEY_ID}" | pnpm --dir worker exec cf workers secrets update PRUSIK_S3_ACCESS_KEY_ID --worker prusik-edge-containers --type secret_text
-printf '%s' "${PRUSIK_S3_SECRET_ACCESS_KEY}" | pnpm --dir worker exec cf workers secrets update PRUSIK_S3_SECRET_ACCESS_KEY --worker prusik-edge-containers --type secret_text
-printf '%s' "prusik-objects" | pnpm --dir worker exec cf workers secrets update PRUSIK_S3_BUCKET --worker prusik-edge-containers --type secret_text
+mkdir -p prusik-data
+cat > prusik-data/cf-secrets.json <<EOF
+{
+  "PRUSIK_SIGNING_KEY_HEX": "${PRUSIK_SIGNING_KEY_HEX}",
+  "PRUSIK_COMPUTE_SECRET": "${PRUSIK_COMPUTE_SECRET}",
+  "PRUSIK_S3_ACCOUNT_ID": "${CF_ACCOUNT_ID}",
+  "PRUSIK_S3_ACCESS_KEY_ID": "${PRUSIK_S3_ACCESS_KEY_ID}",
+  "PRUSIK_S3_SECRET_ACCESS_KEY": "${PRUSIK_S3_SECRET_ACCESS_KEY}",
+  "PRUSIK_S3_BUCKET": "prusik-objects"
+}
+EOF
+chmod 600 prusik-data/cf-secrets.json
 ```
 
-## 6. Verify
+Passing `--secrets-file` uploads all six secrets atomically with the Worker bundle, avoiding six extra Worker versions and the HTTP 500 window before secrets are set.
 
-Attach your custom domain to `prusik-edge-containers` (or use its `workers.dev` URL) and check the health and identity endpoints:
+## 4. Build and deploy
+
+### Podman note
+
+`cf v1.4.0` passes `--provenance=false` during Dockerfile builds, which Podman rejects. If you use Podman instead of Docker, build and push the `linux/amd64` image first and set `PRUSIK_CONTAINER_IMAGE_REF` so `cf deploy` skips its internal Dockerfile build:
 
 ```bash
-export KNOT_URL="https://knot.example.com"
+podman build --platform linux/amd64 -t prusik-compute:v1 -f Dockerfile .
+pnpm --dir worker exec cf containers push -t prusik-compute:v1
+export PRUSIK_CONTAINER_IMAGE_REF="registry.cloudflare.com/${CF_ACCOUNT_ID}/prusik-compute:v1"
+```
 
-curl -fsS "${KNOT_URL}/xrpc/_health"
-curl -fsS "${KNOT_URL}/xrpc/org.tangled.knot.describeKnot"
-curl -fsS "${KNOT_URL}/.well-known/did.json"
+### Deploy `prusik-edge-containers`
+
+Compile `prusik-wasm` and deploy `prusik-edge-containers` with your secrets file:
+
+```bash
+devenv shell -- just build-wasm
+pnpm --dir worker exec cf deploy --mode containers \
+  --secrets-file ../prusik-data/cf-secrets.json \
+  --containers-rollout immediate
+```
+
+Because `pnpm --dir worker exec` runs inside `worker/`, pass `../prusik-data/cf-secrets.json` relative to `worker/`. To rotate a single secret later without redeploying, use `pnpm --dir worker exec cf workers secrets update <NAME> --worker prusik-edge-containers --type secret_text`.
+
+## 5. Verify and register with Tangled
+
+Check the health and identity endpoints on your custom domain:
+
+```bash
+curl -fsS "${PRUSIK_SERVICE_URL}/xrpc/_health"
+curl -fsS "${PRUSIK_SERVICE_URL}/xrpc/org.tangled.knot.describeKnot"
+curl -fsS "${PRUSIK_SERVICE_URL}/.well-known/did.json"
 ```
 
 All three endpoints should return HTTP 200 JSON. `ComputeContainer` starts on demand when a push, compaction, or remote sync triggers compute offload and scales back to zero after 5 minutes of inactivity.
 
+Then ask the Tangled relay to crawl your knot so `index.tangled.network` subscribes to your `subscribeRepos` Firehose:
+
+```bash
+curl -fsS -X POST "https://index.tangled.network/xrpc/com.atproto.sync.requestCrawl" \
+  -H "Content-Type: application/json" \
+  -d "{\"hostname\":\"${PRUSIK_HOSTNAME}\"}"
+
+curl -fsS "https://index.tangled.network/xrpc/com.atproto.sync.getHostStatus?hostname=${PRUSIK_HOSTNAME}"
+```
+
+`getHostStatus` should report `"status":"active"`.
+
 ## Related
 
 - [Deployment Guide](../deployment.md)
+- [SSH Gateway on Fly.io](fly-ssh.md)
 - [Configuration Reference](../configuration.md)

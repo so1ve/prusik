@@ -1,9 +1,10 @@
 # Deployment Guide
 
-`prusik` deploys from two building blocks:
+`prusik` deploys from three building blocks:
 
 - **Cloudflare Edge Worker** (`worker/`): runs `prusik-wasm`, SQLite Durable Objects, and Cloudflare R2. It serves HTTP/XRPC, Git Smart HTTP, Git LFS, and ATProto Firehose WebSockets, configured in [`worker/cloudflare.config.ts`](../worker/cloudflare.config.ts).
-- **`prusik-server`** ([`Dockerfile`](../Dockerfile), Nix, or native binary): runs either as a standalone knot server or as a stateless `--compute-only` backend sharing the same R2 bucket.
+- **`prusik-server`** ([`Dockerfile`](../Dockerfile), Nix, or native binary): runs either as a standalone knot server with optional embedded SSH or as a stateless `--compute-only` backend sharing the same R2 bucket.
+- **`prusik-ssh-gateway`** ([`deploy/Dockerfile.ssh`](../deploy/Dockerfile.ssh), [`deploy/fly.toml`](../deploy/fly.toml), or Nix): optional stateless Tangled 1.0 SSH gateway for Cloudflare Workers deployments that need TCP port 22 access.
 
 ## Choose a deployment setup
 
@@ -13,6 +14,8 @@
 | **Workers Paid + CF Containers** | Large pushes inside Cloudflare | Workers Paid + scale-to-zero `ComputeContainer` (`prusik-edge-containers`) | Offloaded to `ComputeContainer` | [Cloudflare Containers](deploy/cloudflare-containers.md) |
 | **Workers Free/Paid + Cloud Run** | $0/month idle split setup | Workers Free or Paid (`prusik-edge`) + Cloud Run (`minScale: 0`) | Offloaded to Cloud Run | [Cloudflare Workers + Cloud Run](deploy/cloud-run.md) |
 | **Standalone `prusik-server`** | Self-hosting on a VM or local machine | Always-on Axum + SQLite + local disk or S3/R2 | Local in-process | [Standalone `prusik-server`](deploy/standalone.md) |
+
+Cloudflare Workers alone serves HTTPS only. If you want SSH clone and push support alongside any Cloudflare Workers setup, add `prusik-ssh-gateway` using the [SSH Gateway on Fly.io](deploy/fly-ssh.md) guide.
 
 ## Before you start (Cloudflare setups)
 
@@ -25,6 +28,7 @@ Every Cloudflare deployment shares these prerequisites:
 - **R2 bucket and lifecycle rule**: the `prusik-objects` bucket with [`deploy/r2-lifecycle.json`](../deploy/r2-lifecycle.json) applied so abandoned `staging/` uploads expire after 24 hours.
 - **Signing key (`PRUSIK_SIGNING_KEY_HEX`)**: a 32-byte hex secp256k1 private key for ATProto commits and Service JWTs. Keep an offline backup so hosted repository DIDs stay recoverable.
 - **Compute secret (`PRUSIK_COMPUTE_SECRET`)**: a shared Bearer secret, needed only when you enable Cloudflare Containers or Google Cloud Run compute offload.
+- **SSH gateway secret (`PRUSIK_SSH_GATEWAY_SECRET`)**: a shared HMAC-SHA256 secret, needed only if you attach `prusik-ssh-gateway`.
 
 Generate the keys in your shell:
 
@@ -51,5 +55,6 @@ Git read XRPC views and `git-upload-pack` run inline in `RepoDO` and WASM on the
 - [Cloudflare Workers Paid](deploy/cloudflare-workers.md) — default serverless deployment with R2.
 - [Cloudflare Workers + Cloudflare Containers](deploy/cloudflare-containers.md) — scale-to-zero containers inside Cloudflare (`--mode containers`).
 - [Cloudflare Workers + Google Cloud Run](deploy/cloud-run.md) — $0/month idle split deployment with Workers Free or Paid.
-- [Standalone `prusik-server`](deploy/standalone.md) — self-host with Docker, Nix, or local Cargo.
-- [Configuration Reference](configuration.md) — all `prusik-server` flags, `PRUSIK_*` variables, Worker bindings, and secrets.
+- [SSH Gateway on Fly.io](deploy/fly-ssh.md) — optional Tangled 1.0 SSH access on port 22 for Cloudflare Workers deployments.
+- [Standalone `prusik-server`](deploy/standalone.md) — self-host with Docker, Nix, or local Cargo, with optional embedded SSH.
+- [Configuration Reference](configuration.md) — all `prusik-server` and `prusik-ssh-gateway` flags, `PRUSIK_*` variables, Worker bindings, and secrets.

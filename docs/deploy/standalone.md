@@ -1,6 +1,6 @@
 # Deploy Standalone `prusik-server`
 
-`prusik-server` runs a complete Tangled 1.0 Knot as a single native binary backed by Axum, per-repository SQLite databases, and either local disk or S3/R2 object storage.
+`prusik-server` runs a complete Tangled 1.0 Knot as a single native binary backed by Axum, per-repository SQLite databases, optional embedded SSH, and either local disk or S3/R2 object storage.
 
 ## Data directory and signing keys
 
@@ -62,6 +62,25 @@ devenv shell -- cargo run -p prusik-server -- \
   --admins did:plc:youradminid
 ```
 
+## Enabling SSH
+
+Pass `--ssh-listen` (`PRUSIK_SSH_LISTEN`) to enable the embedded Tangled 1.0 SSH server alongside HTTP and WebSockets:
+
+```bash
+nix run . -- \
+  --listen 0.0.0.0:5556 \
+  --ssh-listen 0.0.0.0:2222 \
+  --hostname knot.example.com \
+  --service-url https://knot.example.com \
+  --admins did:plc:youradminid
+```
+
+- **Host key**: if neither `--ssh-host-key-pem` nor `--ssh-host-key-file` is set, `prusik-server` generates an Ed25519 host key at `<data-dir>/ssh_host_ed25519` (mode `0600` on Unix). Back it up alongside `signing.key` so clients do not see host-key mismatch warnings after redeploys.
+- **PROXY protocol v1**: if a TCP load balancer or proxy sits in front of SSH, pass its trusted IPs or CIDRs via `--ssh-proxy-protocol-from` (`PRUSIK_SSH_PROXY_PROTOCOL_FROM`).
+- **In-process execution**: embedded SSH calls `KnotService` directly without `--ssh-gateway-secret`, and is skipped when `--compute-only` is active.
+
+In Docker, publish the SSH port alongside HTTP (for example `-p 22:2222 -e PRUSIK_SSH_LISTEN=0.0.0.0:2222`).
+
 ## Using S3 or R2 object storage
 
 Set `--s3-bucket` (`PRUSIK_S3_BUCKET`) and the related `PRUSIK_S3_*` options to store Git packfiles, LFS objects, and ATProto blobs in S3 or Cloudflare R2 instead of `<data-dir>/objects`. SQLite databases and `signing.key` stay under `PRUSIK_DATA_DIR`.
@@ -86,6 +105,12 @@ Check the health, knot metadata, and DID document endpoints (use port `8080` for
 curl -fsS http://127.0.0.1:5556/xrpc/_health
 curl -fsS http://127.0.0.1:5556/xrpc/org.tangled.knot.describeKnot
 curl -fsS http://127.0.0.1:5556/.well-known/did.json
+```
+
+If you enabled `--ssh-listen`, confirm the SSH greeting:
+
+```bash
+ssh -p 2222 -T git@127.0.0.1
 ```
 
 ## Related
