@@ -14,6 +14,7 @@ use prusik_types::{
 use crate::KnotService;
 use crate::credentials::VerifiedLink;
 use crate::http_types::{CoreError, CoreRequest, CoreResponse, CoreResult};
+use crate::ssh_auth::{SshGatewayClaims, is_ssh_gateway_auth_header, verify_ssh_gateway_token};
 
 const RECEIVE_PACK_NSID: &str = "org.tangled.git.receivePack";
 const UPLOAD_PACK_NSID: &str = "org.tangled.git.uploadPack";
@@ -48,6 +49,17 @@ const SPINDLE_READS: &[&str] = &[
 pub enum TransferSurface {
     Git,
     Lfs,
+}
+
+/// Source of caller authentication for a Git Smart HTTP or Git LFS transfer.
+#[derive(Debug, Clone, Copy)]
+pub enum TransferAuth<'a> {
+    /// Authenticate from the HTTP `Authorization` header (Bearer JWT, Basic
+    /// JWT, `mintLink`, `PrusikSsh` gateway token, or anonymous).
+    Http,
+    /// Trusted in-process SSH session whose caller identity (if any) was
+    /// already verified by `prusik-ssh`.
+    InProcessSsh(Option<&'a AccountDid>),
 }
 
 impl TransferSurface {
@@ -139,6 +151,13 @@ impl ResolvedGitTarget {
 }
 
 impl KnotService {
+    pub(crate) fn ssh_gateway_secret(&self) -> Option<&str> {
+        self.config
+            .ssh_gateway_secret
+            .as_deref()
+            .filter(|s| !s.is_empty())
+    }
+
     pub(crate) fn is_admin(&self, actor: &AccountDid) -> bool {
         self.config.admins.iter().any(|admin| admin == actor)
     }
@@ -619,14 +638,46 @@ impl KnotService {
     }
 
     /// Authorizes a Git Smart HTTP or Git LFS read request, optionally
-    /// accepting short-lived `mintLink` git tokens when `surface` is
-    /// [`TransferSurface::Git`].
+    /// accepting `PrusikSsh` internal transfer tokens or short-lived
+    /// `mintLink` git tokens when `surface` is [`TransferSurface::Git`].
     pub(crate) async fn authorize_transfer_read(
         &self,
         req: &CoreRequest,
         target: &ResolvedGitTarget,
         surface: TransferSurface,
+        auth: TransferAuth<'_>,
     ) -> Result<Option<AccountDid>, CoreResponse> {
+        if let TransferAuth::InProcessSsh(actor) = auth {
+            return match self.can_read_repo_as_member(&target.repo, actor).await {
+                Ok(true) => Ok(actor.cloned()),
+                Ok(false) => Err(if actor.is_none() {
+                    surface.unauthorized("authentication required for private repository")
+                } else {
+                    surface.not_found()
+                }),
+                Err(err) => Err(CoreResponse::core_error(err)),
+            };
+        }
+
+        if let Some(auth_hdr) = req.header_str(&header::AUTHORIZATION)
+            && is_ssh_gateway_auth_header(auth_hdr)
+        {
+            let Some(secret) = self.ssh_gateway_secret() else {
+                return Err(surface.unauthorized("SSH gateway authentication is not configured"));
+            };
+            let now = self.clock.now_unix_seconds();
+            let Some(SshGatewayClaims::Transfer { sub, .. }) =
+                verify_ssh_gateway_token(secret, auth_hdr, now)
+            else {
+                return Err(surface.unauthorized("invalid SSH gateway authorization token"));
+            };
+            return match self.can_read_repo_as_member(&target.repo, Some(&sub)).await {
+                Ok(true) => Ok(Some(sub)),
+                Ok(false) => Err(surface.not_found()),
+                Err(err) => Err(CoreResponse::core_error(err)),
+            };
+        }
+
         if surface == TransferSurface::Git
             && let Some(auth_hdr) = req.header_str(&header::AUTHORIZATION)
             && let Some(token) = extract_auth_jwt(auth_hdr, true)
@@ -676,13 +727,64 @@ impl KnotService {
         }
     }
 
+    async fn authorize_verified_transfer_write(
+        &self,
+        actor: &AccountDid,
+        target: &ResolvedGitTarget,
+        surface: TransferSurface,
+    ) -> Result<AccountDid, CoreResponse> {
+        match self.can_push_repo(&target.repo, actor).await {
+            Ok(true) => Ok(actor.clone()),
+            Ok(false) => {
+                if target.repo.visibility == Visibility::Private
+                    && !matches!(
+                        self.can_read_repo_as_member(&target.repo, Some(actor))
+                            .await,
+                        Ok(true)
+                    )
+                {
+                    return Err(surface.not_found());
+                }
+                Err(surface.forbidden_write())
+            }
+            Err(err) => Err(CoreResponse::core_error(err)),
+        }
+    }
+
     /// Authorizes a Git Smart HTTP or Git LFS write request.
     pub(crate) async fn authorize_transfer_write(
         &self,
         req: &CoreRequest,
         target: &ResolvedGitTarget,
         surface: TransferSurface,
+        auth: TransferAuth<'_>,
     ) -> Result<AccountDid, CoreResponse> {
+        if let TransferAuth::InProcessSsh(actor) = auth {
+            let Some(sub) = actor else {
+                return Err(surface.unauthorized("authentication required"));
+            };
+            return self
+                .authorize_verified_transfer_write(sub, target, surface)
+                .await;
+        }
+
+        if let Some(auth_hdr) = req.header_str(&header::AUTHORIZATION)
+            && is_ssh_gateway_auth_header(auth_hdr)
+        {
+            let Some(secret) = self.ssh_gateway_secret() else {
+                return Err(surface.unauthorized("SSH gateway authentication is not configured"));
+            };
+            let now = self.clock.now_unix_seconds();
+            let Some(SshGatewayClaims::Transfer { sub, .. }) =
+                verify_ssh_gateway_token(secret, auth_hdr, now)
+            else {
+                return Err(surface.unauthorized("invalid SSH gateway authorization token"));
+            };
+            return self
+                .authorize_verified_transfer_write(&sub, target, surface)
+                .await;
+        }
+
         let verified = match self
             .authenticate_required(
                 req,
@@ -702,21 +804,7 @@ impl KnotService {
                 });
             }
         };
-        match self.can_push_repo(&target.repo, &verified.issuer).await {
-            Ok(true) => Ok(verified.issuer),
-            Ok(false) => {
-                if target.repo.visibility == Visibility::Private
-                    && !matches!(
-                        self.can_read_repo_as_member(&target.repo, Some(&verified.issuer))
-                            .await,
-                        Ok(true)
-                    )
-                {
-                    return Err(surface.not_found());
-                }
-                Err(surface.forbidden_write())
-            }
-            Err(err) => Err(CoreResponse::core_error(err)),
-        }
+        self.authorize_verified_transfer_write(&verified.issuer, target, surface)
+            .await
     }
 }

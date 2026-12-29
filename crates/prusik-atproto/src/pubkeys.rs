@@ -18,6 +18,7 @@ pub const SSH_KEY_COLLECTIONS: [&str; 3] = [
 
 const PUBKEY_PAGE_LIMIT: usize = 100;
 const PUBKEY_MAX_PAGES: usize = 8;
+const MAX_SSH_KEY_FIELDS: usize = 8;
 
 /// Parsed SSH public key from a PDS record.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -35,13 +36,69 @@ pub enum KeyParseError {
     Base64(String),
     #[error("SSH public key wire blob is truncated")]
     Truncated,
+    #[error("SSH public key wire blob is malformed: {0}")]
+    Malformed(&'static str),
     #[error("declared algorithm {declared:?} does not match wire blob algorithm {embedded:?}")]
     AlgorithmMismatch { declared: String, embedded: String },
 }
 
+fn is_valid_algorithm_name(name: &[u8]) -> bool {
+    !name.is_empty() && name.iter().all(|b| b.is_ascii_graphic() && *b != b',')
+}
+
+/// Strictly validates a decoded OpenSSH wire-format public key blob (matching
+/// `knot2`'s `OfferedKey::from_blob`):
+/// - Parses as `2..=8` non-empty `u32` big-endian length-prefixed fields
+///   consuming the exact byte length (no truncated fields or trailing garbage)
+/// - Field 0 (key algorithm name) consists solely of ASCII graphic characters
+///   excluding `,`.
+///
+/// Returns the embedded algorithm byte slice on success.
+pub fn validate_ssh_wire_blob(blob: &[u8]) -> Result<&[u8], KeyParseError> {
+    let mut cursor = blob;
+    let mut field_count = 0usize;
+    let mut algorithm: Option<&[u8]> = None;
+
+    while !cursor.is_empty() {
+        if field_count >= MAX_SSH_KEY_FIELDS {
+            return Err(KeyParseError::Malformed(
+                "wire blob exceeds maximum of 8 fields",
+            ));
+        }
+        let Some((head, rest)) = cursor.split_at_checked(4) else {
+            return Err(KeyParseError::Truncated);
+        };
+        let len = usize::try_from(u32::from_be_bytes([head[0], head[1], head[2], head[3]]))
+            .map_err(|_| KeyParseError::Truncated)?;
+        if len == 0 {
+            return Err(KeyParseError::Malformed("wire blob contains empty field"));
+        }
+        let Some((field, tail)) = rest.split_at_checked(len) else {
+            return Err(KeyParseError::Truncated);
+        };
+        if field_count == 0 {
+            if !is_valid_algorithm_name(field) {
+                return Err(KeyParseError::Malformed(
+                    "algorithm contains invalid characters",
+                ));
+            }
+            algorithm = Some(field);
+        }
+        field_count += 1;
+        cursor = tail;
+    }
+
+    match algorithm {
+        Some(algo) if field_count >= 2 => Ok(algo),
+        _ => Err(KeyParseError::Malformed(
+            "wire blob must contain algorithm and key material",
+        )),
+    }
+}
+
 /// Parses an OpenSSH `authorized_keys`-style single line (`<algo> <base64>
-/// [comment]`) and verifies that the embedded wire-format algorithm matches the
-/// declared algorithm.
+/// [comment]`), strictly validating the decoded SSH wire blob and verifying
+/// that the embedded wire-format algorithm matches the declared algorithm.
 pub fn parse_authorized_key(line: &str) -> Result<SshPublicKey, KeyParseError> {
     let parts: Vec<&str> = line.split_whitespace().take(2).collect();
     let [algo, blob_b64] = parts.as_slice() else {
@@ -50,7 +107,7 @@ pub fn parse_authorized_key(line: &str) -> Result<SshPublicKey, KeyParseError> {
     let blob = STANDARD
         .decode(blob_b64)
         .map_err(|e| KeyParseError::Base64(e.to_string()))?;
-    let embedded = embedded_algorithm(&blob)?;
+    let embedded = validate_ssh_wire_blob(&blob)?;
     if embedded != algo.as_bytes() {
         return Err(KeyParseError::AlgorithmMismatch {
             declared: (*algo).to_owned(),
@@ -62,13 +119,6 @@ pub fn parse_authorized_key(line: &str) -> Result<SshPublicKey, KeyParseError> {
         wire_blob: blob,
         raw_line: line.trim().to_owned(),
     })
-}
-
-fn embedded_algorithm(blob: &[u8]) -> Result<&[u8], KeyParseError> {
-    let head = blob.get(..4).ok_or(KeyParseError::Truncated)?;
-    let len = u32::from_be_bytes(head.try_into().unwrap()) as usize;
-    let end = len.checked_add(4).ok_or(KeyParseError::Truncated)?;
-    blob.get(4..end).ok_or(KeyParseError::Truncated)
 }
 
 #[derive(Deserialize)]
@@ -198,6 +248,132 @@ mod tests {
             parse_authorized_key("ssh-ed25519"),
             Err(KeyParseError::Incomplete)
         ));
+    }
+
+    #[test]
+    fn parse_authorized_key_accepts_valid_ed25519_ecdsa_rsa_and_sk_ed25519_keys() {
+        let make_line = |algo: &str, fields: &[&[u8]]| -> String {
+            let mut blob = ssh_field(algo.as_bytes());
+            for field in fields {
+                blob.extend(ssh_field(field));
+            }
+            format!("{algo} {} test@prusik", STANDARD.encode(blob))
+        };
+
+        let ed25519 = make_line("ssh-ed25519", &[&[0x11; 32]]);
+        assert_eq!(
+            parse_authorized_key(&ed25519).unwrap().algorithm,
+            "ssh-ed25519"
+        );
+
+        let ecdsa = make_line("ecdsa-sha2-nistp256", &[b"nistp256", &[0x04; 65]]);
+        assert_eq!(
+            parse_authorized_key(&ecdsa).unwrap().algorithm,
+            "ecdsa-sha2-nistp256"
+        );
+
+        let rsa = make_line("ssh-rsa", &[&[0x01, 0x00, 0x01], &[0xaa; 256]]);
+        assert_eq!(parse_authorized_key(&rsa).unwrap().algorithm, "ssh-rsa");
+
+        let sk_ed25519 = make_line("sk-ssh-ed25519@openssh.com", &[&[0x22; 32], b"ssh:"]);
+        assert_eq!(
+            parse_authorized_key(&sk_ed25519).unwrap().algorithm,
+            "sk-ssh-ed25519@openssh.com"
+        );
+
+        // Exactly 8 fields (algorithm + 7 data fields) is the maximum allowed.
+        let eight_fields = make_line("ssh-ed25519", &[&[1], &[2], &[3], &[4], &[5], &[6], &[7]]);
+        assert!(parse_authorized_key(&eight_fields).is_ok());
+    }
+
+    #[test]
+    fn parse_authorized_key_rejects_malformed_wire_blobs() {
+        let wrap = |algo: &str, blob: &[u8]| format!("{algo} {}", STANDARD.encode(blob));
+
+        // Empty blob
+        assert!(matches!(
+            validate_ssh_wire_blob(&[]),
+            Err(KeyParseError::Malformed(_))
+        ));
+        assert!(matches!(
+            parse_authorized_key(&wrap("ssh-ed25519", &[])),
+            Err(KeyParseError::Incomplete)
+        ));
+
+        // Algorithm-only (single field, missing key material)
+        let algo_only = ssh_field(b"ssh-ed25519");
+        assert!(matches!(
+            parse_authorized_key(&wrap("ssh-ed25519", &algo_only)),
+            Err(KeyParseError::Malformed(_))
+        ));
+
+        // Truncated header (< 4 bytes) and truncated field body
+        assert!(matches!(
+            parse_authorized_key(&wrap("ssh-ed25519", &[0, 0, 1])),
+            Err(KeyParseError::Truncated)
+        ));
+        let mut trunc_key = ssh_field(b"ssh-ed25519");
+        trunc_key.extend_from_slice(&32u32.to_be_bytes());
+        trunc_key.extend_from_slice(&[9u8; 16]);
+        assert!(matches!(
+            parse_authorized_key(&wrap("ssh-ed25519", &trunc_key)),
+            Err(KeyParseError::Truncated)
+        ));
+
+        // u32::MAX length prefix
+        let mut overlong = u32::MAX.to_be_bytes().to_vec();
+        overlong.extend_from_slice(b"short");
+        assert!(matches!(
+            parse_authorized_key(&wrap("ssh-ed25519", &overlong)),
+            Err(KeyParseError::Truncated)
+        ));
+
+        // Trailing garbage bytes after valid key
+        let mut trailing = ssh_field(b"ssh-ed25519");
+        trailing.extend(ssh_field(&[7u8; 32]));
+        trailing.extend_from_slice(&[0xde, 0xad]);
+        assert!(matches!(
+            parse_authorized_key(&wrap("ssh-ed25519", &trailing)),
+            Err(KeyParseError::Truncated)
+        ));
+
+        // Empty field (length 0)
+        let mut empty_field = ssh_field(b"ssh-ed25519");
+        empty_field.extend(ssh_field(&[]));
+        assert!(matches!(
+            parse_authorized_key(&wrap("ssh-ed25519", &empty_field)),
+            Err(KeyParseError::Malformed(_))
+        ));
+
+        // > 8 fields (9 fields total)
+        let mut nine_fields = ssh_field(b"ssh-ed25519");
+        for i in 1u8..=8 {
+            nine_fields.extend(ssh_field(&[i]));
+        }
+        assert!(matches!(
+            parse_authorized_key(&wrap("ssh-ed25519", &nine_fields)),
+            Err(KeyParseError::Malformed(_))
+        ));
+
+        // Algorithm containing comma or non-graphic ASCII
+        let mut comma_algo = ssh_field(b"ssh-ed25519,bad");
+        comma_algo.extend(ssh_field(&[1u8; 32]));
+        assert!(matches!(
+            parse_authorized_key(&wrap("ssh-ed25519,bad", &comma_algo)),
+            Err(KeyParseError::Malformed(_))
+        ));
+
+        let mut space_algo = ssh_field(b"ssh ed25519");
+        space_algo.extend(ssh_field(&[1u8; 32]));
+        assert!(matches!(
+            validate_ssh_wire_blob(&space_algo),
+            Err(KeyParseError::Malformed(_))
+        ));
+
+        // authorized_keys options prefix rejected
+        let valid_line = make_ed25519_line(7);
+        let with_opts = format!("command=\"true\",no-pty {valid_line}");
+        assert!(parse_authorized_key(&with_opts).is_err());
     }
 
     #[test]

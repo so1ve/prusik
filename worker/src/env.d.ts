@@ -9,6 +9,7 @@
 interface OptionalRuntimeSecrets {
   PRUSIK_SIGNING_KEY_HEX?: string;
   PRUSIK_LEGACY_ADMIN_SECRET?: string;
+  PRUSIK_SSH_GATEWAY_SECRET?: string;
   PRUSIK_PRIVACY_POLICY_URL?: string;
   PRUSIK_TERMS_OF_SERVICE_URL?: string;
   PRUSIK_S3_ACCOUNT_ID?: string;

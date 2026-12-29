@@ -5,8 +5,9 @@ use http::{Method, StatusCode};
 use prusik_social::{
     CREATE_RECORD_NSID, DELETE_RECORD_NSID, PUT_RECORD_NSID, SUBMIT_PATCH_NSID, UPLOAD_BLOB_NSID,
 };
-use prusik_types::WireError;
+use prusik_types::{AccountDid, WireError};
 
+use crate::auth::TransferAuth;
 use crate::http_types::{CoreError, CoreRequest, CoreResponse, CoreResult};
 use crate::{KnotService, credentials, governance, handover, http_types, imports, space};
 
@@ -20,12 +21,35 @@ impl KnotService {
         http_types::finalize_response(resp, had_auth)
     }
 
+    /// Executes a Git Smart HTTP or Git LFS transfer request on behalf of an
+    /// already-authenticated in-process SSH session (`prusik-ssh`).
+    ///
+    /// Strictly scopes dispatch to Git/LFS transfer routes (never XRPC) and
+    /// applies the exact same member read / push ACLs, private 404 masking,
+    /// storage quotas, and Firehose delivery as HTTP `PrusikSsh` requests
+    /// without requiring `ssh_gateway_secret` to be configured.
+    pub async fn handle_ssh_transfer(
+        &self,
+        actor: Option<&AccountDid>,
+        req: CoreRequest,
+    ) -> CoreResponse {
+        let resp = self
+            .route_git_or_lfs(&req, TransferAuth::InProcessSsh(actor))
+            .await;
+        http_types::finalize_response(resp, actor.is_some())
+    }
+
     async fn route_inner(&self, req: &CoreRequest) -> CoreResponse {
         let path = req.path.as_str();
 
         // CORS preflight for all XRPC endpoints.
         if req.method == Method::OPTIONS && path.starts_with("/xrpc/") {
             return CoreResponse::cors_preflight();
+        }
+
+        // Internal SSH gateway endpoint (`GET /_internal/ssh/repo-access`).
+        if path == "/_internal/ssh/repo-access" {
+            return self.handle_ssh_repo_access(req).await;
         }
 
         // Static / root / identity routes.
@@ -55,7 +79,7 @@ impl KnotService {
 
         // Git Smart HTTP and Git LFS routes (`/{did}/...` or
         // `/{owner}/{name}/...`).
-        self.route_git_or_lfs(req).await
+        self.route_git_or_lfs(req, TransferAuth::Http).await
     }
 
     async fn route_xrpc(&self, req: &CoreRequest, nsid: &str) -> CoreResult<CoreResponse> {
@@ -152,7 +176,7 @@ impl KnotService {
         }
     }
 
-    async fn route_git_or_lfs(&self, req: &CoreRequest) -> CoreResponse {
+    async fn route_git_or_lfs(&self, req: &CoreRequest, auth: TransferAuth<'_>) -> CoreResponse {
         // Match suffix patterns for both `/{did}/...` and
         // `/{owner}/{name}/...`.
         enum GitLfsRoute<'a> {
@@ -276,13 +300,18 @@ impl KnotService {
             return CoreResponse::empty(StatusCode::METHOD_NOT_ALLOWED);
         }
 
+        let has_caller_auth = match auth {
+            TransferAuth::Http => req.has_authorization(),
+            TransferAuth::InProcessSsh(actor) => actor.is_some(),
+        };
+
         let target = match self.resolve_git_route_repo(seg1, seg2).await {
             Ok(t) => t,
             Err(err) => {
                 // Anonymous requests to missing repos receive the same 401
                 // Basic challenge as private repos so callers cannot probe
                 // private-repo existence.
-                if !req.has_authorization() {
+                if !has_caller_auth {
                     return if is_lfs {
                         CoreResponse::lfs_unauthorized("authentication required")
                     } else {
@@ -298,12 +327,18 @@ impl KnotService {
         };
 
         match route {
-            GitLfsRoute::InfoRefs { .. } => self.handle_git_info_refs(req, target).await,
-            GitLfsRoute::UploadPack { .. } => self.handle_git_upload_pack(req, target).await,
-            GitLfsRoute::ReceivePack { .. } => self.handle_git_receive_pack(req, target).await,
-            GitLfsRoute::UploadArchive { .. } => self.handle_git_upload_archive(req, target).await,
-            GitLfsRoute::LfsBatch { .. } => self.handle_lfs_batch(req, target).await,
-            GitLfsRoute::LfsObject { oid, .. } => self.handle_lfs_object(req, target, oid).await,
+            GitLfsRoute::InfoRefs { .. } => self.handle_git_info_refs(req, target, auth).await,
+            GitLfsRoute::UploadPack { .. } => self.handle_git_upload_pack(req, target, auth).await,
+            GitLfsRoute::ReceivePack { .. } => {
+                self.handle_git_receive_pack(req, target, auth).await
+            }
+            GitLfsRoute::UploadArchive { .. } => {
+                self.handle_git_upload_archive(req, target, auth).await
+            }
+            GitLfsRoute::LfsBatch { .. } => self.handle_lfs_batch(req, target, auth).await,
+            GitLfsRoute::LfsObject { oid, .. } => {
+                self.handle_lfs_object(req, target, oid, auth).await
+            }
         }
     }
 }

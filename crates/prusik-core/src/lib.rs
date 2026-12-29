@@ -29,6 +29,7 @@ mod pds_repo;
 mod pds_sync;
 mod router;
 mod space;
+pub mod ssh_auth;
 
 use std::fmt;
 use std::ops::{Deref, DerefMut};
@@ -257,6 +258,7 @@ struct RawKnotSettings {
     compute_offload_threshold_bytes: Option<u64>,
     runtime_profile: Option<RuntimeProfile>,
     legacy_admin_secret: Option<String>,
+    ssh_gateway_secret: Option<String>,
 }
 
 impl RawKnotSettings {
@@ -305,6 +307,7 @@ impl RawKnotSettings {
                 .unwrap_or(DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES),
             runtime_profile,
             legacy_admin_secret: self.legacy_admin_secret.filter(|s| !s.is_empty()),
+            ssh_gateway_secret: self.ssh_gateway_secret.filter(|s| !s.is_empty()),
         }
     }
 }
@@ -352,6 +355,9 @@ pub struct KnotSettings {
     /// Optional legacy HTTP Basic admin password (`admin:<secret>`) enabling
     /// legacy admin and foster endpoints.
     pub legacy_admin_secret: Option<String>,
+    /// Optional shared HMAC-SHA256 secret authenticating internal transfer and
+    /// repo-access requests from `prusik-ssh-gateway`.
+    pub ssh_gateway_secret: Option<String>,
 }
 
 impl Default for KnotSettings {
@@ -377,6 +383,7 @@ impl Default for KnotSettings {
             compute_offload_threshold_bytes: DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES,
             runtime_profile: RuntimeProfile::Native,
             legacy_admin_secret: None,
+            ssh_gateway_secret: None,
         }
     }
 }
@@ -419,6 +426,10 @@ impl fmt::Debug for KnotSettings {
             .field(
                 "legacy_admin_secret",
                 &self.legacy_admin_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "ssh_gateway_secret",
+                &self.ssh_gateway_secret.as_ref().map(|_| "<redacted>"),
             )
             .finish()
     }
@@ -553,6 +564,12 @@ impl KnotConfig {
         self
     }
 
+    pub fn with_ssh_gateway_secret(mut self, secret: impl Into<String>) -> Self {
+        let secret = secret.into();
+        self.settings.ssh_gateway_secret = (!secret.is_empty()).then_some(secret);
+        self
+    }
+
     pub fn with_trusted_indexers(mut self, indexers: Vec<ServiceDid>) -> Self {
         self.settings.trusted_indexers = indexers;
         self
@@ -646,6 +663,18 @@ impl KnotService {
 
     pub fn identities(&self) -> &IdentityCache {
         &self.identities
+    }
+
+    pub fn identities_arc(&self) -> Arc<IdentityCache> {
+        Arc::clone(&self.identities)
+    }
+
+    pub fn http(&self) -> &Arc<dyn HttpClient> {
+        &self.http
+    }
+
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
     }
 
     pub fn firehose(&self) -> &Arc<dyn FirehoseHub> {

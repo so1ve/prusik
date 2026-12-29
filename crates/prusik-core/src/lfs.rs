@@ -11,7 +11,7 @@ use prusik_ports::ByteStream;
 use prusik_types::{Visibility, WireError};
 
 use crate::KnotService;
-use crate::auth::{ResolvedGitTarget, TransferSurface};
+use crate::auth::{ResolvedGitTarget, TransferAuth, TransferSurface};
 use crate::http_types::{CoreBody, CoreRequest, CoreResponse};
 
 fn lfs_cache_header(visibility: Visibility) -> HeaderValue {
@@ -27,6 +27,7 @@ impl KnotService {
         &self,
         req: &CoreRequest,
         target: ResolvedGitTarget,
+        auth: TransferAuth<'_>,
     ) -> CoreResponse {
         let batch_req = match parse_batch_request(&req.body) {
             Ok(r) => r,
@@ -36,7 +37,7 @@ impl KnotService {
         match batch_req.operation {
             BatchOperation::Upload => {
                 if let Err(resp) = self
-                    .authorize_transfer_write(req, &target, TransferSurface::Lfs)
+                    .authorize_transfer_write(req, &target, TransferSurface::Lfs, auth)
                     .await
                 {
                     return resp;
@@ -44,7 +45,7 @@ impl KnotService {
             }
             BatchOperation::Download => {
                 if let Err(resp) = self
-                    .authorize_transfer_read(req, &target, TransferSurface::Lfs)
+                    .authorize_transfer_read(req, &target, TransferSurface::Lfs, auth)
                     .await
                 {
                     return resp;
@@ -192,11 +193,12 @@ impl KnotService {
         req: &CoreRequest,
         target: ResolvedGitTarget,
         oid_raw: &str,
+        auth: TransferAuth<'_>,
     ) -> CoreResponse {
         match req.method {
             Method::GET | Method::HEAD => {
                 if let Err(resp) = self
-                    .authorize_transfer_read(req, &target, TransferSurface::Lfs)
+                    .authorize_transfer_read(req, &target, TransferSurface::Lfs, auth)
                     .await
                 {
                     return resp;
@@ -205,7 +207,7 @@ impl KnotService {
             }
             Method::PUT => {
                 if let Err(resp) = self
-                    .authorize_transfer_write(req, &target, TransferSurface::Lfs)
+                    .authorize_transfer_write(req, &target, TransferSurface::Lfs, auth)
                     .await
                 {
                     return resp;

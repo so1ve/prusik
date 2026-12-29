@@ -28,7 +28,7 @@ use prusik_types::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{ResolvedGitTarget, TransferSurface};
+use crate::auth::{ResolvedGitTarget, TransferAuth, TransferSurface};
 use crate::compute::classify_receive_commands;
 use crate::http_types::{
     CoreError, CoreRequest, CoreResponse, CoreResult, apply_git_no_cache_headers,
@@ -173,6 +173,7 @@ impl KnotService {
         &self,
         req: &CoreRequest,
         target: ResolvedGitTarget,
+        auth: TransferAuth<'_>,
     ) -> CoreResponse {
         let Some(service) = req.query_param("service") else {
             return CoreResponse::wire_error(&WireError::invalid_request(
@@ -183,7 +184,7 @@ impl KnotService {
         let (content_type, body) = match service.as_str() {
             "git-upload-pack" => {
                 if let Err(resp) = self
-                    .authorize_transfer_read(req, &target, TransferSurface::Git)
+                    .authorize_transfer_read(req, &target, TransferSurface::Git, auth)
                     .await
                 {
                     return resp;
@@ -204,7 +205,7 @@ impl KnotService {
             }
             "git-receive-pack" => {
                 if let Err(resp) = self
-                    .authorize_transfer_write(req, &target, TransferSurface::Git)
+                    .authorize_transfer_write(req, &target, TransferSurface::Git, auth)
                     .await
                 {
                     return resp;
@@ -233,9 +234,10 @@ impl KnotService {
         &self,
         req: &CoreRequest,
         target: ResolvedGitTarget,
+        auth: TransferAuth<'_>,
     ) -> CoreResponse {
         if let Err(resp) = self
-            .authorize_transfer_read(req, &target, TransferSurface::Git)
+            .authorize_transfer_read(req, &target, TransferSurface::Git, auth)
             .await
         {
             return resp;
@@ -430,7 +432,7 @@ impl KnotService {
             }
         };
         let pusher = self
-            .authorize_transfer_write(req, &target, TransferSurface::Git)
+            .authorize_transfer_write(req, &target, TransferSurface::Git, TransferAuth::Http)
             .await?;
         Ok((target, pusher))
     }
@@ -835,9 +837,10 @@ impl KnotService {
         &self,
         req: &CoreRequest,
         target: ResolvedGitTarget,
+        auth: TransferAuth<'_>,
     ) -> CoreResponse {
         let pusher = match self
-            .authorize_transfer_write(req, &target, TransferSurface::Git)
+            .authorize_transfer_write(req, &target, TransferSurface::Git, auth)
             .await
         {
             Ok(actor) => actor,
@@ -1069,9 +1072,10 @@ impl KnotService {
         &self,
         req: &CoreRequest,
         target: ResolvedGitTarget,
+        auth: TransferAuth<'_>,
     ) -> CoreResponse {
         if let Err(resp) = self
-            .authorize_transfer_read(req, &target, TransferSurface::Git)
+            .authorize_transfer_read(req, &target, TransferSurface::Git, auth)
             .await
         {
             return resp;

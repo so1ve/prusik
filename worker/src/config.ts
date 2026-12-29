@@ -34,6 +34,7 @@ export interface KnotSettingsDto {
   inline_pack_threshold_bytes?: number;
   storage_quota?: StorageQuotaDto;
   legacy_admin_secret?: string | null;
+  ssh_gateway_secret?: string | null;
   trusted_indexers?: string[];
   compute_offload_threshold_bytes?: number;
   compute_offload_enabled?: boolean;
@@ -163,6 +164,7 @@ export function buildKnotConfig(env: Env): KnotSettingsDto {
   const termsOfServiceUrl = env.PRUSIK_TERMS_OF_SERVICE_URL?.trim();
   const plcUrl = env.PRUSIK_PLC_URL?.trim();
   const legacyAdminSecret = env.PRUSIK_LEGACY_ADMIN_SECRET?.trim();
+  const sshGatewaySecret = env.PRUSIK_SSH_GATEWAY_SECRET?.trim();
   const trustedIndexers = splitCsv(env.PRUSIK_TRUSTED_INDEXERS);
 
   const maxRepoBytes = parseOptionalNonNegativeInt(
@@ -202,6 +204,9 @@ export function buildKnotConfig(env: Env): KnotSettingsDto {
 
   if (legacyAdminSecret && legacyAdminSecret.length > 0) {
     config.legacy_admin_secret = legacyAdminSecret;
+  }
+  if (sshGatewaySecret && sshGatewaySecret.length > 0) {
+    config.ssh_gateway_secret = sshGatewaySecret;
   }
   if (trustedIndexers.length > 0) {
     config.trusted_indexers = trustedIndexers;

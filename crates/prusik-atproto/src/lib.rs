@@ -29,10 +29,11 @@ use prusik_ports::PortError;
 use prusik_types::{AccountDid, Handle, ParseError, RepoDid, WireError};
 pub use pubkeys::{
     KeyParseError, SSH_KEY_COLLECTIONS, SshPublicKey, fetch_pds_ssh_keys, parse_authorized_key,
+    validate_ssh_wire_blob,
 };
 pub use resolve::{
-    IdentityCache, ResolvedIdentity, document_url, parse_did_document, resolve_did, resolve_handle,
-    resolve_handle_well_known,
+    DOH_ENDPOINT, IdentityCache, ResolvedIdentity, document_url, parse_did_document, resolve_did,
+    resolve_handle, resolve_handle_dns_txt, resolve_handle_well_known,
 };
 
 #[derive(Debug, thiserror::Error)]

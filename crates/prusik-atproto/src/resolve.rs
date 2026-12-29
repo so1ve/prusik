@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
+use http::{HeaderValue, header};
 use prusik_ports::{Clock, HttpClient, HttpRequest};
 use prusik_types::{AccountDid, Handle};
 use serde::Deserialize;
@@ -13,6 +14,13 @@ use crate::plc::{
     TANGLED_INDEXER_SERVICE, TANGLED_INDEXER_TYPE,
 };
 
+/// Cloudflare DNS-over-HTTPS JSON endpoint used for `_atproto.<handle>` TXT
+/// lookups across both native and `wasm32-unknown-unknown` runtimes.
+pub const DOH_ENDPOINT: &str = "https://cloudflare-dns.com/dns-query";
+
+const DNS_RR_TYPE_TXT: u16 = 16;
+const DNS_RCODE_NOERROR: u16 = 0;
+const DNS_RCODE_SERVFAIL: u16 = 2;
 const LEGACY_K256_KIND: &str = "EcdsaSecp256k1VerificationKey2019";
 const LEGACY_P256_KIND: &str = "EcdsaSecp256r1VerificationKey2019";
 const DEFAULT_POSITIVE_TTL_SECS: i64 = 300;
@@ -165,7 +173,10 @@ pub fn parse_did_document(
     let handles = doc
         .also_known_as
         .iter()
-        .filter_map(|aka| aka.strip_prefix("at://"))
+        .filter_map(|aka| {
+            let prefix = aka.get(..5)?;
+            prefix.eq_ignore_ascii_case("at://").then(|| &aka[5..])
+        })
         .filter_map(|h| Handle::new(h).ok())
         .collect();
 
@@ -233,6 +244,138 @@ pub async fn resolve_did(
     parse_did_document(did, &resp.body)
 }
 
+#[derive(Deserialize)]
+struct DohResponse {
+    #[serde(rename = "Status", default)]
+    status: Option<u16>,
+    #[serde(rename = "Answer", default)]
+    answer: Vec<DohAnswer>,
+}
+
+#[derive(Deserialize)]
+struct DohAnswer {
+    #[serde(rename = "type")]
+    rr_type: u16,
+    #[serde(default)]
+    data: String,
+}
+
+/// Unquotes an RFC 1035 / DNS-JSON TXT `data` string (handling single quoted
+/// strings, multi-chunk `"part1" "part2"` records, backslash escapes, and raw
+/// unquoted values).
+fn unquote_txt_record(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.starts_with('"') {
+        return Some(trimmed.to_owned());
+    }
+
+    let mut out = String::with_capacity(trimmed.len());
+    let mut chars = trimmed.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_ascii_whitespace() {
+            chars.next();
+            continue;
+        }
+        if ch != '"' {
+            return None;
+        }
+        chars.next();
+        let mut closed = false;
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => {
+                    closed = true;
+                    break;
+                }
+                '\\' => {
+                    let escaped = chars.next()?;
+                    out.push(escaped);
+                }
+                other => out.push(other),
+            }
+        }
+        if !closed {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Resolves an ATProto handle to its claimed DID via DNS-over-HTTPS TXT lookup
+/// of `_atproto.<handle>` (`application/dns-json`).
+///
+/// Returns `Ok(Some(did))` only when TXT answers contain a single unambiguous
+/// valid `did=<AccountDid>` entry per the ATProto Handle Resolution spec, and
+/// `Ok(None)` when no valid single `did=` TXT answer is present.
+pub async fn resolve_handle_dns_txt(
+    http: &dyn HttpClient,
+    handle: &Handle,
+) -> Result<Option<AccountDid>, AtprotoError> {
+    let mut url =
+        Url::parse(DOH_ENDPOINT).map_err(|_| AtprotoError::HandleUnresolvable(handle.clone()))?;
+    url.query_pairs_mut()
+        .append_pair("name", &format!("_atproto.{}", handle.as_str()))
+        .append_pair("type", "TXT");
+
+    let mut req = HttpRequest::get(url);
+    req.headers.insert(
+        header::ACCEPT,
+        HeaderValue::from_static("application/dns-json"),
+    );
+
+    let resp = http.execute(req).await?;
+    if !resp.status.is_success() {
+        let code = resp.status.as_u16();
+        return if code == 429 || (500..600).contains(&code) {
+            Err(AtprotoError::HttpStatus { status: code })
+        } else {
+            Ok(None)
+        };
+    }
+
+    let Ok(parsed) = serde_json::from_slice::<DohResponse>(&resp.body) else {
+        return Ok(None);
+    };
+    if let Some(rcode) = parsed.status
+        && rcode != DNS_RCODE_NOERROR
+    {
+        return if rcode == DNS_RCODE_SERVFAIL {
+            Err(AtprotoError::HttpStatus { status: 503 })
+        } else {
+            Ok(None)
+        };
+    }
+
+    let mut distinct = BTreeSet::new();
+    let mut first_did: Option<AccountDid> = None;
+    for ans in parsed.answer {
+        if ans.rr_type != DNS_RR_TYPE_TXT {
+            continue;
+        }
+        let Some(txt) = unquote_txt_record(&ans.data) else {
+            continue;
+        };
+        let Some(value) = txt.trim().strip_prefix("did=").map(str::trim) else {
+            continue;
+        };
+        let Ok(did) = AccountDid::new(value) else {
+            return Ok(None);
+        };
+        if distinct.insert(did.as_str().to_owned()) && first_did.is_none() {
+            first_did = Some(did);
+        }
+    }
+
+    if distinct.len() == 1 {
+        Ok(first_did)
+    } else {
+        Ok(None)
+    }
+}
+
 /// Resolves an ATProto handle to its claimed DID via `https://<handle>/.well-known/atproto-did`.
 pub async fn resolve_handle_well_known(
     http: &dyn HttpClient,
@@ -258,14 +401,30 @@ pub async fn resolve_handle_well_known(
     AccountDid::new(text).map_err(|_| AtprotoError::HandleUnresolvable(handle.clone()))
 }
 
-/// Resolves a handle and bidirectionally verifies that the resolved DID
-/// document claims `at://<handle>`.
+async fn resolve_handle_did(
+    http: &dyn HttpClient,
+    handle: &Handle,
+) -> Result<AccountDid, AtprotoError> {
+    match resolve_handle_dns_txt(http, handle).await {
+        Ok(Some(did)) => Ok(did),
+        Ok(None) => resolve_handle_well_known(http, handle).await,
+        Err(dns_err) => match resolve_handle_well_known(http, handle).await {
+            Ok(did) => Ok(did),
+            Err(_) if dns_err.is_transient() => Err(dns_err),
+            Err(wk_err) => Err(wk_err),
+        },
+    }
+}
+
+/// Resolves a handle via DNS `_atproto.<handle>` TXT (with fallback to
+/// `https://<handle>/.well-known/atproto-did`) and bidirectionally verifies
+/// that the resolved DID document claims `at://<handle>`.
 pub async fn resolve_handle(
     http: &dyn HttpClient,
     plc_directory: &Url,
     handle: &Handle,
 ) -> Result<ResolvedIdentity, AtprotoError> {
-    let did = resolve_handle_well_known(http, handle).await?;
+    let did = resolve_handle_did(http, handle).await?;
     let identity = resolve_did(http, plc_directory, &did).await?;
     if !identity.claims_handle(handle) {
         return Err(AtprotoError::HandleMismatch {
@@ -416,7 +575,7 @@ impl IdentityCache {
             Some(CachedOutcome::Negative) => {
                 return Err(AtprotoError::NegativelyCached(handle.as_str().to_owned()));
             }
-            None => match resolve_handle_well_known(http, handle).await {
+            None => match resolve_handle_did(http, handle).await {
                 Ok(did) => {
                     let mut guard = self.handles.lock().unwrap();
                     if guard.len() >= self.max_entries {
@@ -591,6 +750,191 @@ mod tests {
                 .unwrap_err();
             assert!(matches!(err, AtprotoError::HandleMismatch { .. }));
         });
+    }
+
+    #[test]
+    fn resolve_handle_uses_doh_txt_first_and_verifies_case_insensitive_also_known_as() {
+        let signer = K256Signer::from_slice(&[4u8; 32]).unwrap();
+        let doc = serde_json::to_vec(&json!({
+            "id": "did:plc:so1ve",
+            "alsoKnownAs": ["AT://So1ve.DEV"],
+            "verificationMethod": [{
+                "id": "did:plc:so1ve#atproto",
+                "type": "Multikey",
+                "controller": "did:plc:so1ve",
+                "publicKeyMultibase": signer.multikey()
+            }],
+            "service": [{
+                "id": "#atproto_pds",
+                "type": "AtprotoPersonalDataServer",
+                "serviceEndpoint": "https://pds.example.com"
+            }]
+        }))
+        .unwrap();
+
+        let http = MockHttpClient::with_handler(move |req| {
+            if req.url.host_str() == Some("cloudflare-dns.com") {
+                assert_eq!(req.url.path(), "/dns-query");
+                assert_eq!(
+                    req.headers
+                        .get(header::ACCEPT)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("application/dns-json")
+                );
+                let query = req.url.query().unwrap_or("");
+                assert!(query.contains("name=_atproto.so1ve.dev"));
+                assert!(query.contains("type=TXT"));
+                return Ok(prusik_testutil::ok_json_response(&json!({
+                    "Status": 0,
+                    "Answer": [
+                        { "name": "_atproto.so1ve.dev", "type": 5, "data": "target.example.com." },
+                        { "name": "_atproto.so1ve.dev", "type": 16, "data": "\"v=spf1 -all\"" },
+                        { "name": "_atproto.so1ve.dev", "type": 16, "data": "\"did=did:plc:\" \"so1ve\"" }
+                    ]
+                })));
+            }
+            if req.url.path() == "/.well-known/atproto-did" {
+                panic!("well-known must not be called when DoH TXT succeeds");
+            }
+            Ok(ok_bytes_response(doc.clone()))
+        });
+
+        let plc = Url::parse("https://plc.directory").unwrap();
+        let clock = Arc::new(ManualClock::new(2_000_000_000));
+        let cache = IdentityCache::new(plc.clone(), Arc::clone(&clock) as Arc<dyn Clock>);
+
+        futures::executor::block_on(async {
+            let id = resolve_handle(&http, &plc, &Handle::new("so1ve.dev").unwrap())
+                .await
+                .unwrap();
+            assert_eq!(id.did.as_str(), "did:plc:so1ve");
+            assert_eq!(id.handles, vec![Handle::new("so1ve.dev").unwrap()]);
+
+            http.clear_recorded();
+            let cached1 = cache
+                .resolve_handle(&http, &Handle::new("SO1VE.DEV").unwrap())
+                .await
+                .unwrap();
+            assert_eq!(cached1.did.as_str(), "did:plc:so1ve");
+            let count_after_first = http.recorded_requests().len();
+            assert_eq!(count_after_first, 2); // DoH + PLC
+
+            let cached2 = cache
+                .resolve_handle(&http, &Handle::new("so1ve.dev").unwrap())
+                .await
+                .unwrap();
+            assert_eq!(cached2.did.as_str(), "did:plc:so1ve");
+            assert_eq!(http.recorded_requests().len(), count_after_first);
+        });
+    }
+
+    #[test]
+    fn resolve_handle_falls_back_to_well_known_on_doh_failure_non_200_or_ambiguous_txt() {
+        let signer = K256Signer::from_slice(&[5u8; 32]).unwrap();
+        let doc = serde_json::to_vec(&json!({
+            "id": "did:plc:carol",
+            "alsoKnownAs": ["at://carol.example.com"],
+            "verificationMethod": [{
+                "id": "did:plc:carol#atproto",
+                "type": "Multikey",
+                "controller": "did:plc:carol",
+                "publicKeyMultibase": signer.multikey()
+            }],
+            "service": [{
+                "id": "#atproto_pds",
+                "type": "AtprotoPersonalDataServer",
+                "serviceEndpoint": "https://pds.example.com"
+            }]
+        }))
+        .unwrap();
+        let plc = Url::parse("https://plc.directory").unwrap();
+        let handle = Handle::new("carol.example.com").unwrap();
+
+        // 1. DoH returns HTTP 500 -> falls back to .well-known/atproto-did
+        let doc_500 = doc.clone();
+        let http_500 = MockHttpClient::with_handler(move |req| {
+            if req.url.host_str() == Some("cloudflare-dns.com") {
+                return Ok(prusik_ports::HttpResponse {
+                    status: http::StatusCode::INTERNAL_SERVER_ERROR,
+                    headers: http::HeaderMap::new(),
+                    body: bytes::Bytes::new(),
+                });
+            }
+            if req.url.path() == "/.well-known/atproto-did" {
+                return Ok(ok_bytes_response(b"did:plc:carol".to_vec()));
+            }
+            Ok(ok_bytes_response(doc_500.clone()))
+        });
+        let id = futures::executor::block_on(resolve_handle(&http_500, &plc, &handle)).unwrap();
+        assert_eq!(id.did.as_str(), "did:plc:carol");
+
+        // 2. DoH network error -> falls back to .well-known/atproto-did
+        let doc_err = doc.clone();
+        let http_err = MockHttpClient::with_handler(move |req| {
+            if req.url.host_str() == Some("cloudflare-dns.com") {
+                return Err(prusik_ports::PortError::Unavailable("dns offline".into()));
+            }
+            if req.url.path() == "/.well-known/atproto-did" {
+                return Ok(ok_bytes_response(b"did:plc:carol".to_vec()));
+            }
+            Ok(ok_bytes_response(doc_err.clone()))
+        });
+        let id = futures::executor::block_on(resolve_handle(&http_err, &plc, &handle)).unwrap();
+        assert_eq!(id.did.as_str(), "did:plc:carol");
+
+        // 3. Ambiguous DoH TXT (two distinct did= entries) -> rejected by
+        // resolve_handle_dns_txt and falls back to .well-known (or fails when
+        // .well-known is 404).
+        let http_ambiguous = MockHttpClient::with_handler(move |req| {
+            if req.url.host_str() == Some("cloudflare-dns.com") {
+                return Ok(prusik_testutil::ok_json_response(&json!({
+                    "Status": 0,
+                    "Answer": [
+                        { "type": 16, "data": "\"did=did:plc:carol\"" },
+                        { "type": 16, "data": "\"did=did:plc:other\"" }
+                    ]
+                })));
+            }
+            Ok(prusik_ports::HttpResponse {
+                status: http::StatusCode::NOT_FOUND,
+                headers: http::HeaderMap::new(),
+                body: bytes::Bytes::new(),
+            })
+        });
+        futures::executor::block_on(async {
+            assert_eq!(
+                resolve_handle_dns_txt(&http_ambiguous, &handle)
+                    .await
+                    .unwrap(),
+                None
+            );
+            let err = resolve_handle(&http_ambiguous, &plc, &handle)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, AtprotoError::HandleUnresolvable(_)));
+        });
+
+        // 4. Malformed did= TXT entry alongside a valid one -> rejected by DNS.
+        let http_bad_did = MockHttpClient::with_handler(move |req| {
+            if req.url.host_str() == Some("cloudflare-dns.com") {
+                return Ok(prusik_testutil::ok_json_response(&json!({
+                    "Status": 0,
+                    "Answer": [
+                        { "type": 16, "data": "\"did=did:plc:carol\"" },
+                        { "type": 16, "data": "\"did=not-a-valid-did\"" }
+                    ]
+                })));
+            }
+            Ok(prusik_ports::HttpResponse {
+                status: http::StatusCode::NOT_FOUND,
+                headers: http::HeaderMap::new(),
+                body: bytes::Bytes::new(),
+            })
+        });
+        assert_eq!(
+            futures::executor::block_on(resolve_handle_dns_txt(&http_bad_did, &handle)).unwrap(),
+            None
+        );
     }
 
     #[test]

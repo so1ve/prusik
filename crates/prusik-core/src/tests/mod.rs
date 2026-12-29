@@ -6,6 +6,7 @@ mod imports;
 mod pds;
 mod social;
 mod space;
+mod ssh_auth;
 
 use std::sync::atomic::Ordering;
 
@@ -41,7 +42,8 @@ fn knot_settings_defaults_to_sha256_and_resolves_runtime_profiles() {
         "hostname": "knot.example.com",
         "service_url": "https://knot.example.com",
         "runtime_profile": "wasm",
-        "legacy_admin_secret": "top-secret-password"
+        "legacy_admin_secret": "top-secret-password",
+        "ssh_gateway_secret": "top-secret-ssh-gateway"
     })
     .to_string();
     let wasm_settings: KnotSettings = serde_json::from_str(&wasm_json).unwrap();
@@ -53,7 +55,38 @@ fn knot_settings_defaults_to_sha256_and_resolves_runtime_profiles() {
         wasm_settings.read_budgets.max_archive_bytes,
         32 * 1024 * 1024
     );
-    assert!(!format!("{wasm_settings:?}").contains("top-secret-password"));
+    assert_eq!(
+        wasm_settings.ssh_gateway_secret.as_deref(),
+        Some("top-secret-ssh-gateway")
+    );
+    let debug_str = format!("{wasm_settings:?}");
+    assert!(!debug_str.contains("top-secret-password"));
+    assert!(!debug_str.contains("top-secret-ssh-gateway"));
+
+    // Empty ssh_gateway_secret filters to None
+    let empty_secret_json = serde_json::json!({
+        "hostname": "knot.example.com",
+        "service_url": "https://knot.example.com",
+        "ssh_gateway_secret": ""
+    })
+    .to_string();
+    let empty_secret_settings: KnotSettings = serde_json::from_str(&empty_secret_json).unwrap();
+    assert_eq!(empty_secret_settings.ssh_gateway_secret, None);
+    let cfg_with_empty = KnotConfig::new(
+        "knot.example.com",
+        Url::parse("https://knot.example.com").unwrap(),
+    )
+    .with_ssh_gateway_secret("");
+    assert_eq!(cfg_with_empty.ssh_gateway_secret, None);
+    let cfg_with_secret = KnotConfig::new(
+        "knot.example.com",
+        Url::parse("https://knot.example.com").unwrap(),
+    )
+    .with_ssh_gateway_secret("gw-secret");
+    assert_eq!(
+        cfg_with_secret.ssh_gateway_secret.as_deref(),
+        Some("gw-secret")
+    );
 
     let wasm_for_profile = KnotSettings::for_profile(
         "knot.example.com",
