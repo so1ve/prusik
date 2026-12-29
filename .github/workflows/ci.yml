@@ -18,7 +18,7 @@ jobs:
       toolchain: nightly
       runs-on: ubuntu-26.04
       runs-on-matrix: '"ubuntu-26.04"'
-      clippy-command: cargo clippy --workspace --all-targets -- -D warnings
+      clippy-command: cargo clippy --workspace --all-targets --locked -- -D warnings
       test-command: cargo test --workspace --locked
 
   wasm:
@@ -42,6 +42,7 @@ jobs:
           -p prusik-lfs
           -p prusik-social
           -p prusik-core
+          -p prusik-wasm
           --target wasm32-unknown-unknown
       - name: Clippy portable crates for wasm32-unknown-unknown
         run: >-
@@ -55,8 +56,74 @@ jobs:
           -p prusik-lfs
           -p prusik-social
           -p prusik-core
+          -p prusik-wasm
           --target wasm32-unknown-unknown
           -- -D warnings
+
+  lint-tooling:
+    name: Lint Tooling
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v31
+      - name: Run actionlint
+        run: nix run --inputs-from . nixpkgs#actionlint
+      - name: Check TOML formatting and lint
+        run: |
+          nix run --inputs-from . nixpkgs#tombi -- format --check
+          nix run --inputs-from . nixpkgs#tombi -- lint
+
+  worker:
+    name: Worker
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: so1ve/workflows/setup-rust@v2
+        with:
+          checkout: "false"
+          toolchain: nightly
+          targets: wasm32-unknown-unknown
+      - name: Install wasm-bindgen and just
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@0.2.130,just
+      - name: Install binaryen (wasm-opt)
+        run: |
+          set -euo pipefail
+          ver="version_133"
+          base="https://github.com/WebAssembly/binaryen/releases/download/${ver}"
+          tarball="binaryen-${ver}-x86_64-linux.tar.gz"
+          curl -fsSL -o "${RUNNER_TEMP}/${tarball}" "${base}/${tarball}"
+          curl -fsSL -o "${RUNNER_TEMP}/${tarball}.sha256" "${base}/${tarball}.sha256"
+          (cd "${RUNNER_TEMP}" && sha256sum -c "${tarball}.sha256")
+          mkdir -p "${RUNNER_TEMP}/binaryen"
+          tar -xzf "${RUNNER_TEMP}/${tarball}" -C "${RUNNER_TEMP}/binaryen" --strip-components=1
+          echo "${RUNNER_TEMP}/binaryen/bin" >> "${GITHUB_PATH}"
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 12
+          run_install: false
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: worker/pnpm-lock.yaml
+      - name: Build prusik-wasm and check size budget
+        run: just build-wasm
+      - name: Install worker dependencies
+        run: pnpm --dir worker install --frozen-lockfile
+      - name: Check WASM freshness
+        run: pnpm --dir worker run check-wasm
+      - name: Typecheck worker
+        run: pnpm --dir worker run typecheck
+      - name: Run worker tests
+        run: pnpm --dir worker test
+      - name: Build worker bundle
+        run: pnpm --dir worker exec cf build
+      - name: Dry-run worker deploy
+        run: pnpm --dir worker exec cf deploy --prebuilt --dry-run
 
   nix:
     name: Nix

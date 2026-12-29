@@ -11,15 +11,19 @@ WORKDIR /src
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY sql ./sql
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked --bin prusik-server \
-    && install -Dm755 /src/target/release/prusik-server /out/prusik-server
+    && install -Dm755 /src/target/release/prusik-server /out/prusik-server \
+    && mkdir -p /data \
+    && chown 65532:65532 /data
 
 FROM ${RUNTIME_IMAGE} AS runtime
 COPY --from=builder /out/prusik-server /usr/local/bin/prusik-server
+COPY --from=builder --chown=65532:65532 /data /data
 
 USER nonroot
 WORKDIR /tmp

@@ -70,7 +70,10 @@ On first launch without `--signing-key-hex` or an existing `--signing-key-file`,
 | `--s3-allow-http` | `PRUSIK_S3_ALLOW_HTTP` | `false` | Permit plain HTTP for local S3-compatible endpoints |
 | `--crawlers` | `PRUSIK_CRAWLERS` | — | Comma-separated relay/crawler hostnames to notify |
 | `--contact-email` | `PRUSIK_CONTACT_EMAIL` | — | Contact email for `org.tangled.knot.describeKnot` |
+| `--privacy-policy-url` | `PRUSIK_PRIVACY_POLICY_URL` | — | Privacy policy URL for `org.tangled.knot.describeKnot` |
+| `--terms-of-service-url` | `PRUSIK_TERMS_OF_SERVICE_URL` | — | Terms of service URL for `org.tangled.knot.describeKnot` |
 | `--max-body-bytes` | `PRUSIK_MAX_BODY_BYTES` | `268435456` | Maximum HTTP request body size (256 MiB) |
+| `--compute-only` | `PRUSIK_COMPUTE_ONLY` | `false` | Mount only `GET /xrpc/_health` and `POST /_internal/compute/*` (requires `--compute-secret`; no signing key or background sweepers) |
 | `--compute-secret` | `PRUSIK_COMPUTE_SECRET` | — | Shared Bearer secret for `/_internal/compute/*` and outbound offload |
 | `--compute-offload-url` | `PRUSIK_COMPUTE_OFFLOAD_URL` | — | External compute-offload base URL |
 | `--compute-offload-threshold-bytes` | `PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES` | `8388608` | Pack size threshold for compute offload (8 MiB) |
@@ -78,6 +81,7 @@ On first launch without `--signing-key-hex` or an existing `--signing-key-file`,
 | `--trusted-indexers` | `PRUSIK_TRUSTED_INDEXERS` | — | Comma-separated indexer DIDs for private space leases/webhooks |
 | `--quota-repo-bytes` | `PRUSIK_QUOTA_REPO_BYTES` | — | Per-repository storage quota in bytes |
 | `--quota-owner-bytes` | `PRUSIK_QUOTA_OWNER_BYTES` | — | Per-owner aggregate storage quota in bytes |
+| `--compaction-interval-secs` | `PRUSIK_COMPACTION_INTERVAL_SECS` | `60` | Periodic interval in seconds for background LSM pack compaction and retired-pack GC sweeps |
 | `--log-json` | `PRUSIK_LOG_JSON` | `false` | Emit structured JSON logs |
 
 ## Deployment
@@ -85,21 +89,24 @@ On first launch without `--signing-key-hex` or an existing `--signing-key-file`,
 `prusik` deploys from two orthogonal building blocks:
 
 1. **Cloudflare Edge Worker (`worker/`)**: runs `prusik-wasm`, SQLite Durable Objects (`RepoDO`, `RegistryDO`, `FirehoseDO`), and R2 (`prusik-objects`), configured in [`worker/cloudflare.config.ts`](worker/cloudflare.config.ts).
-2. **`prusik-server` (`Dockerfile` / Nix / binary)**: runs standalone or as a scale-to-zero compute-offload backend (`POST /_internal/compute/{ingest-pack,compact,read,remote-sync}`) sharing the same R2 bucket.
+2. **`prusik-server` (`Dockerfile` / Nix / binary)**: runs standalone or as a scale-to-zero compute-offload backend (`POST /_internal/compute/{ingest-pack,receive-pack,compact,read,remote-sync}`) sharing the same R2 bucket.
 
 | Deployment | Edge | Heavy Compute | Command / Config |
 | --- | --- | --- | --- |
 | **Workers Paid** | `prusik-edge` (WASM + DO + R2) | Inline in WASM | `cf deploy` |
 | **Workers Paid + CF Containers** | `prusik-edge-containers` | `ComputeContainer` (`Dockerfile`, scale-to-zero) | `cf deploy --mode containers` |
-| **Workers Free/Paid + Cloud Run** | `prusik-edge` | Cloud Run (`deploy/cloud-run.yaml`, `minScale: 0`) | Set `COMPUTE_OFFLOAD_URL` + `cf deploy` |
+| **Workers Free/Paid + Cloud Run** | `prusik-edge` | Cloud Run (`deploy/cloud-run.yaml`, `minScale: 0`) | Set `PRUSIK_COMPUTE_OFFLOAD_URL` + `cf deploy` |
 | **Standalone `prusik-server`** | Axum + SQLite + FS/S3/R2 | Local | `docker build -t prusik .` or `nix run` |
 
 ### 1. Cloudflare Workers Paid (Default)
 
-Build `prusik-wasm`, create the R2 bucket with 24-hour staging orphan cleanup, deploy `prusik-edge`, and set the signing key secret:
+Before your first deploy, edit [`worker/cloudflare.config.ts`](worker/cloudflare.config.ts) to set `PRUSIK_HOSTNAME`, `PRUSIK_SERVICE_URL`, and `PRUSIK_ADMINS` (or `PRUSIK_OPEN_ADMISSION: "true"`). Deploying the defaults leaves `knot.example.com` with closed admission and zero admins, which blocks repository creation.
+
+Then install Worker dependencies, build `prusik-wasm`, create the R2 bucket with 24-hour staging orphan cleanup, deploy `prusik-edge`, and set the signing key secret:
 
 ```bash
 devenv shell -- just build-wasm
+pnpm --dir worker install
 cd worker
 
 pnpm exec cf r2 buckets create --name prusik-objects
@@ -109,30 +116,36 @@ pnpm exec cf build
 pnpm exec cf deploy --prebuilt --dry-run
 pnpm exec cf deploy
 
-printf '%s' "${KNOT_SIGNING_KEY_HEX}" | pnpm exec cf workers secrets update KNOT_SIGNING_KEY_HEX --worker prusik-edge --type secret_text
+printf '%s' "${PRUSIK_SIGNING_KEY_HEX}" | pnpm exec cf workers secrets update PRUSIK_SIGNING_KEY_HEX --worker prusik-edge --type secret_text
 ```
 
-Optional secrets on `prusik-edge`: `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and `R2_BUCKET_NAME` enable direct R2 SigV4 presigned URLs for Git LFS; `KNOT_LEGACY_ADMIN_SECRET` enables legacy Basic admin/foster routes.
+Optional secrets on `prusik-edge`: `PRUSIK_S3_ACCOUNT_ID`, `PRUSIK_S3_ACCESS_KEY_ID`, `PRUSIK_S3_SECRET_ACCESS_KEY`, and `PRUSIK_S3_BUCKET` enable direct R2 SigV4 presigned URLs for Git LFS; `PRUSIK_LEGACY_ADMIN_SECRET` enables legacy Basic admin/foster routes. Additional optional Worker vars/bindings (`PRUSIK_PRIVACY_POLICY_URL`, `PRUSIK_TERMS_OF_SERVICE_URL`, `PRUSIK_COMPACTION_MIN_L0_PACKS`, `PRUSIK_COMPACTION_MAX_L0_BYTES`, `PRUSIK_COMPACTION_RETIRE_GRACE_SECS`, and `NOTIFY_QUEUE`) are typed in [`worker/src/env.d.ts`](worker/src/env.d.ts).
 
 ### 2. Cloudflare Workers Paid + Cloudflare Containers
 
-`--mode containers` overlays the `ComputeContainer` SQLite Durable Object (built from [`Dockerfile`](Dockerfile)) and defaults `COMPUTE_OFFLOAD_THRESHOLD_BYTES` to `8388608` (8 MiB):
+`--mode containers` overlays the `ComputeContainer` SQLite Durable Object (built from [`Dockerfile`](Dockerfile)) and defaults `PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES` to `8388608` (8 MiB).
+
+> **Note:** `--mode containers` deploys under a separate Worker name (`prusik-edge-containers`), which creates separate `RepoDO`, `RegistryDO`, and `FirehoseDO` Durable Object namespaces against the same R2 bucket. Do not switch an existing `prusik-edge` production deployment to `--mode containers` without migrating Durable Object state.
+
+After editing `PRUSIK_HOSTNAME`, `PRUSIK_SERVICE_URL`, and `PRUSIK_ADMINS` in [`worker/cloudflare.config.ts`](worker/cloudflare.config.ts), build WASM, install Worker dependencies, and deploy:
 
 ```bash
+devenv shell -- just build-wasm
+pnpm --dir worker install
 cd worker
 pnpm exec cf deploy --mode containers
 
-printf '%s' "${KNOT_SIGNING_KEY_HEX}" | pnpm exec cf workers secrets update KNOT_SIGNING_KEY_HEX --worker prusik-edge-containers --type secret_text
-printf '%s' "${COMPUTE_SECRET}" | pnpm exec cf workers secrets update COMPUTE_OFFLOAD_SECRET --worker prusik-edge-containers --type secret_text
-printf '%s' "${CF_ACCOUNT_ID}" | pnpm exec cf workers secrets update R2_ACCOUNT_ID --worker prusik-edge-containers --type secret_text
-printf '%s' "${R2_ACCESS_KEY_ID}" | pnpm exec cf workers secrets update R2_ACCESS_KEY_ID --worker prusik-edge-containers --type secret_text
-printf '%s' "${R2_SECRET_ACCESS_KEY}" | pnpm exec cf workers secrets update R2_SECRET_ACCESS_KEY --worker prusik-edge-containers --type secret_text
-printf '%s' "prusik-objects" | pnpm exec cf workers secrets update R2_BUCKET_NAME --worker prusik-edge-containers --type secret_text
+printf '%s' "${PRUSIK_SIGNING_KEY_HEX}" | pnpm exec cf workers secrets update PRUSIK_SIGNING_KEY_HEX --worker prusik-edge-containers --type secret_text
+printf '%s' "${PRUSIK_COMPUTE_SECRET}" | pnpm exec cf workers secrets update PRUSIK_COMPUTE_SECRET --worker prusik-edge-containers --type secret_text
+printf '%s' "${CF_ACCOUNT_ID}" | pnpm exec cf workers secrets update PRUSIK_S3_ACCOUNT_ID --worker prusik-edge-containers --type secret_text
+printf '%s' "${PRUSIK_S3_ACCESS_KEY_ID}" | pnpm exec cf workers secrets update PRUSIK_S3_ACCESS_KEY_ID --worker prusik-edge-containers --type secret_text
+printf '%s' "${PRUSIK_S3_SECRET_ACCESS_KEY}" | pnpm exec cf workers secrets update PRUSIK_S3_SECRET_ACCESS_KEY --worker prusik-edge-containers --type secret_text
+printf '%s' "prusik-objects" | pnpm exec cf workers secrets update PRUSIK_S3_BUCKET --worker prusik-edge-containers --type secret_text
 ```
 
 ### 3. Cloudflare Workers (Free or Paid) + Google Cloud Run
 
-Pair the default `prusik-edge` Worker with [`deploy/cloud-run.yaml`](deploy/cloud-run.yaml) for a $0/month idle split deployment sharing one Cloudflare R2 bucket. All internal compute calls authenticate with a constant-time Bearer secret (`COMPUTE_OFFLOAD_SECRET` matching `PRUSIK_COMPUTE_SECRET`).
+Pair the default `prusik-edge` Worker with [`deploy/cloud-run.yaml`](deploy/cloud-run.yaml) for a $0/month idle split deployment sharing one Cloudflare R2 bucket. The Cloud Run manifest runs `prusik-server` in `--compute-only` mode (`PRUSIK_COMPUTE_ONLY: "true"`) over HTTP/2 cleartext (`h2c`, required so Cloud Run accepts `> 32 MiB` streaming `POST /_internal/compute/receive-pack` payloads) with `containerConcurrency: 2`. It mounts only `GET /xrpc/_health` and `POST /_internal/compute/*`, does not expose public knot or Firehose WebSocket routes, and does not require `PRUSIK_SIGNING_KEY_HEX`. All internal compute calls authenticate with a constant-time Bearer secret (`PRUSIK_COMPUTE_SECRET` matching on both Worker and Cloud Run).
 
 1. **Build and push the image** from the repository root:
 
@@ -145,12 +158,12 @@ Pair the default `prusik-edge` Worker with [`deploy/cloud-run.yaml`](deploy/clou
    docker push "${IMAGE}"
    ```
 
-2. **Create the Cloud Run service account and Secret Manager secrets**:
+2. **Create the Cloud Run service account and Secret Manager secrets** (`PRUSIK_SIGNING_KEY_HEX` is not needed in `--compute-only` mode):
 
    ```bash
    gcloud iam service-accounts create prusik-compute --project="${PROJECT_ID}"
 
-   for secret in prusik-compute-secret prusik-signing-key-hex prusik-r2-access-key-id prusik-r2-secret-access-key; do
+   for secret in prusik-compute-secret prusik-r2-access-key-id prusik-r2-secret-access-key; do
      gcloud secrets create "${secret}" --project="${PROJECT_ID}" --replication-policy="automatic"
      gcloud secrets add-iam-policy-binding "${secret}" \
        --project="${PROJECT_ID}" \
@@ -158,10 +171,9 @@ Pair the default `prusik-edge` Worker with [`deploy/cloud-run.yaml`](deploy/clou
        --role="roles/secretmanager.secretAccessor"
    done
 
-   printf '%s' "${COMPUTE_SECRET}" | gcloud secrets versions add prusik-compute-secret --data-file=-
-   printf '%s' "${KNOT_SIGNING_KEY_HEX}" | gcloud secrets versions add prusik-signing-key-hex --data-file=-
-   printf '%s' "${R2_ACCESS_KEY_ID}" | gcloud secrets versions add prusik-r2-access-key-id --data-file=-
-   printf '%s' "${R2_SECRET_ACCESS_KEY}" | gcloud secrets versions add prusik-r2-secret-access-key --data-file=-
+   printf '%s' "${PRUSIK_COMPUTE_SECRET}" | gcloud secrets versions add prusik-compute-secret --data-file=-
+   printf '%s' "${PRUSIK_S3_ACCESS_KEY_ID}" | gcloud secrets versions add prusik-r2-access-key-id --data-file=-
+   printf '%s' "${PRUSIK_S3_SECRET_ACCESS_KEY}" | gcloud secrets versions add prusik-r2-secret-access-key --data-file=-
    ```
 
 3. **Deploy Cloud Run** after replacing `<PROJECT_ID>`, `<REGION>`, `<CF_ACCOUNT_ID>`, and `knot.example.com` in [`deploy/cloud-run.yaml`](deploy/cloud-run.yaml):
@@ -176,9 +188,19 @@ Pair the default `prusik-edge` Worker with [`deploy/cloud-run.yaml`](deploy/clou
      --project="${PROJECT_ID}" --region="${REGION}" --format='value(status.url)')
    ```
 
-4. **Point `worker/cloudflare.config.ts` at Cloud Run** by setting `COMPUTE_OFFLOAD_URL` to `${CLOUD_RUN_URL}` (and `COMPUTE_OFFLOAD_THRESHOLD_BYTES: "262144"` on Workers Free to stay inside the 10 ms CPU limit), then deploy `prusik-edge` with matching `KNOT_SIGNING_KEY_HEX` and `COMPUTE_OFFLOAD_SECRET` secrets.
+4. **Point `worker/cloudflare.config.ts` at Cloud Run** by setting `PRUSIK_HOSTNAME`, `PRUSIK_SERVICE_URL`, `PRUSIK_ADMINS`, and `PRUSIK_COMPUTE_OFFLOAD_URL` to `${CLOUD_RUN_URL}` (optionally lowering `PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES`, e.g. `"262144"`, though pushes still perform edge request/snapshot preparation—Workers Paid is recommended for larger repositories or sustained traffic), then deploy `prusik-edge` and set its secrets:
 
-Stateless offload calls (`ingest-pack` for self-contained packs and `remote-sync`) read and write directly against the shared R2 bucket and return indexes to `RepoDO`. Metadata-dependent operations (`compact`, `read`, or thin-pack delta resolution against historical packs) run inline in `RepoDO`/WASM unless the compute node also has repository metadata.
+   ```bash
+   devenv shell -- just build-wasm
+   pnpm --dir worker install
+   cd worker
+   pnpm exec cf deploy
+
+   printf '%s' "${PRUSIK_SIGNING_KEY_HEX}" | pnpm exec cf workers secrets update PRUSIK_SIGNING_KEY_HEX --worker prusik-edge --type secret_text
+   printf '%s' "${PRUSIK_COMPUTE_SECRET}" | pnpm exec cf workers secrets update PRUSIK_COMPUTE_SECRET --worker prusik-edge --type secret_text
+   ```
+
+When compute offload is enabled, heavy pack ingestion (`POST /_internal/compute/ingest-pack`, including thin-pack delta resolution using the exported repository git snapshot), streaming `> 64 MiB` pushes (`POST /_internal/compute/receive-pack`, using an R2-staged git snapshot), LSM packfile compaction (`POST /_internal/compute/compact`), and remote fork/import sync (`POST /_internal/compute/remote-sync`) execute on the compute node against the shared R2 bucket and return indexes/commit plans to `RepoDO`. Git read XRPC views and `git-upload-pack` currently run inline in `RepoDO`/WASM on the Worker (`POST /_internal/compute/read` is also exposed on `prusik-server`).
 
 ### 4. Standalone `prusik-server` (Docker / Nix)
 
@@ -201,12 +223,17 @@ nix run . -- --listen 127.0.0.1:5556 --hostname localhost --plc-url local
 All Rust, Nix, and Worker checks run inside the Nix `devenv` shell:
 
 ```bash
-devenv shell -- just ci                        # fmt, clippy, nixfmt, tombi, actionlint, wasm32 check+clippy (10 crates), cargo tests
-devenv shell -- just build-wasm                # compile prusik-wasm into worker/src/wasm-pkg/
+devenv shell -- pnpm --dir worker install      # install Worker dev dependencies (first run or after lockfile changes)
+devenv shell -- just ci                        # full CI: Rust/Nix/TOML/actionlint/wasm32 checks + build-wasm + worker-ci
+devenv shell -- just ci-rust                   # Rust fmt, clippy, nixfmt, tombi, actionlint, wasm32 check+clippy (10 crates), cargo tests
+devenv shell -- just build-wasm                # compile & optimize prusik-wasm into worker/src/wasm-pkg/ and check 2.8 MiB gzip budget
+devenv shell -- just worker-ci                 # check WASM freshness + Worker typecheck, vitest, cf build, cf deploy --prebuilt --dry-run
 devenv shell -- pnpm --dir worker run typecheck
-devenv shell -- pnpm --dir worker test         # workerd integration tests
+devenv shell -- pnpm --dir worker test         # workerd integration tests (verifies WASM freshness via worker/scripts/check-wasm.mjs)
 devenv shell -- just fmt                       # format Rust, Nix, and TOML files
 ```
+
+`worker` dev, build, test, and deploy scripts automatically check that `worker/src/wasm-pkg/prusik_wasm_bg.wasm` exists and is newer than portable Rust crate sources (set `PRUSIK_SKIP_WASM_CHECK=1` to bypass).
 
 ## Roadmap
 

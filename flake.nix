@@ -45,6 +45,7 @@
               ./README.md
               ./crates
               ./rust-toolchain.toml
+              ./sql
             ];
           };
 
