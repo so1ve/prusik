@@ -15,7 +15,7 @@ use prusik_types::WireError;
 use tokio::sync::{broadcast, watch};
 use tokio::time::{Interval, MissedTickBehavior};
 
-use crate::axum_server::{AxumAppState, NativeKnot, wire_error_axum};
+use super::server::{AxumAppState, NativeKnot, wire_error_axum};
 
 const WS_REPLAY_BATCH_SIZE: u32 = 1000;
 const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
@@ -307,7 +307,7 @@ mod tests {
     use url::Url;
 
     use super::*;
-    use crate::axum_server::serve;
+    use crate::http::server::serve;
 
     fn test_knot() -> Arc<NativeKnot> {
         let mut config = KnotConfig::new(

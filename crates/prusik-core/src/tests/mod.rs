@@ -379,3 +379,26 @@ fn list_records_orders_desc_by_default_and_asc_when_reversed() {
         assert_eq!(rkeys(&asc_p2), vec![minted[2].clone()]);
     });
 }
+
+#[test]
+fn homepage_returns_minimal_plain_text_banner() {
+    block_on(async {
+        let h = Harness::new();
+        let _pub_did = h.create_repo("public-proj", false, "home-pub").await;
+        let _priv_did = h.create_repo("secret-proj", true, "home-priv").await;
+
+        let resp = h.service.handle_http(CoreRequest::get("/")).await;
+        assert_eq!(resp.status, StatusCode::OK);
+        assert_eq!(
+            resp.header_str(&header::CONTENT_TYPE),
+            Some("text/plain; charset=utf-8")
+        );
+        let body = std::str::from_utf8(body_bytes(&resp)).unwrap();
+        assert_eq!(
+            body,
+            "Tangled knot powered by https://tangled.org/so1ve.dev/prusik v0.1.0\n"
+        );
+        assert!(!body.contains('<'));
+        assert!(!body.contains("secret-proj"));
+    });
+}

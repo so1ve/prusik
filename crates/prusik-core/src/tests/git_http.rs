@@ -140,13 +140,16 @@ fn end_to_end_git_push_fetch_reads_social_submit_patch_and_delete() {
         assert!(types.contains(&"#commit".to_owned()));
         assert!(types.contains(&"#sync".to_owned()));
 
-        // Homepage lists public repo
+        // Homepage returns minimal plain-text banner
         let home = h.service.handle_http(CoreRequest::get("/")).await;
         assert_eq!(home.status, StatusCode::OK);
-        assert!(
-            std::str::from_utf8(body_bytes(&home))
-                .unwrap()
-                .contains("prusik")
+        assert_eq!(
+            home.header_str(&header::CONTENT_TYPE),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(
+            std::str::from_utf8(body_bytes(&home)).unwrap(),
+            "Tangled knot powered by https://tangled.org/so1ve.dev/prusik v0.1.0\n"
         );
 
         // Missing auth on git-receive-pack info/refs -> 401 + WWW-Authenticate

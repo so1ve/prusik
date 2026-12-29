@@ -335,16 +335,16 @@ fn m3_audit_handover_empty_superseded_cbor_seed_record_alias_and_retired_shadow(
         let repo_did = RepoDid::new(&repo_did_str).unwrap();
 
         // 1. Canonical DAG-CBOR encoding MUST omit `superseded` when empty.
-        let cbor_none = crate::handover::encode_handover_ack_cbor(
-            crate::handover::HANDOVER_ACK_CONTEXT,
+        let cbor_none = crate::repo::handover::encode_handover_ack_cbor(
+            crate::repo::handover::HANDOVER_ACK_CONTEXT,
             &repo_did,
             1,
             origin.now_secs,
             None,
         )
         .unwrap();
-        let cbor_empty = crate::handover::encode_handover_ack_cbor(
-            crate::handover::HANDOVER_ACK_CONTEXT,
+        let cbor_empty = crate::repo::handover::encode_handover_ack_cbor(
+            crate::repo::handover::HANDOVER_ACK_CONTEXT,
             &repo_did,
             1,
             origin.now_secs,
@@ -352,8 +352,8 @@ fn m3_audit_handover_empty_superseded_cbor_seed_record_alias_and_retired_shadow(
         )
         .unwrap();
         let non_empty = vec![format!("at://{repo_did_str}/org.tangled.track.ticket/1")];
-        let cbor_non_empty = crate::handover::encode_handover_ack_cbor(
-            crate::handover::HANDOVER_ACK_CONTEXT,
+        let cbor_non_empty = crate::repo::handover::encode_handover_ack_cbor(
+            crate::repo::handover::HANDOVER_ACK_CONTEXT,
             &repo_did,
             1,
             origin.now_secs,
@@ -435,7 +435,7 @@ fn m3_audit_handover_empty_superseded_cbor_seed_record_alias_and_retired_shadow(
             .handle_http(CoreRequest::post(
                 "/xrpc/org.tangled.temp.server.ackHandover",
                 serde_json::to_vec(&json!({
-                    "context": crate::handover::HANDOVER_ACK_CONTEXT,
+                    "context": crate::repo::handover::HANDOVER_ACK_CONTEXT,
                     "repoDid": repo_did_str,
                     "records": 1,
                     "ackedAt": origin.now_secs,

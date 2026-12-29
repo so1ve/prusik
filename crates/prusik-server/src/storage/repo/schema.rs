@@ -4,9 +4,10 @@ use prusik_ports::{HostedRepo, PortError, RepoPatch};
 use prusik_types::RepoDid;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-use crate::sqlite_util::{map_sql, open_sqlite, parse_hosted_repo_row};
+use crate::storage::sqlite_util::{map_sql, open_sqlite, parse_hosted_repo_row};
 
-const REPO_MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../../../../sql/repo/0001_init.sql"))];
+const REPO_MIGRATIONS: &[(i64, &str)] =
+    &[(1, include_str!("../../../../../sql/repo/0001_init.sql"))];
 
 pub(super) fn sanitize_did(did: &RepoDid) -> String {
     let mut out = String::with_capacity(did.as_str().len());

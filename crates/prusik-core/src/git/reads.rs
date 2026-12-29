@@ -16,7 +16,7 @@ use prusik_reads::{
 use prusik_types::{Visibility, WireError};
 
 use crate::KnotService;
-use crate::credentials::VerifiedLink;
+use crate::auth::credentials::VerifiedLink;
 use crate::http_types::{CoreError, CoreRequest, CoreResponse, CoreResult};
 
 pub const RAW_BLOB_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";

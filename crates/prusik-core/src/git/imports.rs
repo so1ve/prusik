@@ -19,8 +19,8 @@ use prusik_types::{
 use serde_json::json;
 use url::Url;
 
+use super::compute::{RemoteFetchOptions, fetch_remote_pack_and_refs};
 use crate::KnotService;
-use crate::compute::{RemoteFetchOptions, fetch_remote_pack_and_refs};
 use crate::http_types::{
     CoreError, CoreRequest, CoreResponse, CoreResult, url_is_https_or_loopback,
 };

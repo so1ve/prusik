@@ -1,10 +1,8 @@
 //! Identity, health, discovery, and homepage endpoints.
 
-use std::fmt::Write;
-
 use http::StatusCode;
 use prusik_atproto::knot_did_document;
-use prusik_types::{Capability, Visibility, WireError};
+use prusik_types::{Capability, WireError};
 use serde::Serialize;
 
 use crate::KnotService;
@@ -34,60 +32,15 @@ struct DescribeKnotOut<'a> {
     contact: DescribeKnotContact<'a>,
 }
 
-fn html_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
 impl KnotService {
-    /// `GET /` — minimal HTML homepage listing public hosted repositories and
-    /// clone URLs.
-    pub(crate) async fn handle_homepage(&self) -> CoreResponse {
-        let base = self.config.service_url.as_str().trim_end_matches('/');
-        let host = html_escape(&self.config.hostname);
-        let did = html_escape(self.knot_id.as_str());
-
-        let repos = match self.registry.list_repos(None, 200).await {
-            Ok(page) => page.repos,
-            Err(_) => Vec::new(),
-        };
-
-        let mut items = String::new();
-        for repo in repos
-            .into_iter()
-            .filter(|r| r.visibility == Visibility::Public)
-        {
-            let owner = html_escape(repo.owner.as_str());
-            let name = html_escape(repo.name.as_str());
-            let clone_did = html_escape(&format!("{base}/{}", repo.did));
-            let clone_named = html_escape(&format!("{base}/{}/{}", repo.owner, repo.name));
-            let desc = repo
-                .description
-                .as_deref()
-                .map(|d| format!(" &mdash; {}", html_escape(d)))
-                .unwrap_or_default();
-            let _ = writeln!(
-                items,
-                "<li><strong>{owner}/{name}</strong>{desc}<br><code>{clone_named}</code> (<code>{clone_did}</code>)</li>"
-            );
-        }
-
-        let body = format!(
-            "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>{host}</title></head>\
-            <body><h1>{host}</h1><p>Tangled 1.0 Knot (<code>{did}</code>)</p>\
-            <h2>Repositories</h2><ul>{items}</ul></body></html>\n"
-        );
-        CoreResponse::html(StatusCode::OK, body)
+    /// `GET /` — minimal plain-text service banner.
+    pub(crate) fn handle_homepage() -> CoreResponse {
+        CoreResponse::text(
+            StatusCode::OK,
+            format!(
+                "Tangled knot powered by https://tangled.org/so1ve.dev/prusik v{KNOT_VERSION}\n"
+            ),
+        )
     }
 
     /// `GET /.well-known/did.json` — Tangled 1.0 Knot W3C DID document.

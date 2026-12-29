@@ -916,7 +916,7 @@ async fn m3_leases_import_handover_lfs_storage_and_atomic_compaction() {
 async fn schema_migrations_are_idempotent_and_create_canonical_tables_and_indexes() {
     use rusqlite::Connection;
 
-    use crate::sqlite_util::{apply_migrations, map_sql};
+    use crate::storage::sqlite_util::{apply_migrations, map_sql};
     use crate::{SqliteFirehoseHub, SqliteRegistryStore};
 
     // 1. `_schema_migrations` idempotency and incremental version application.
@@ -1545,7 +1545,7 @@ async fn schema_migrations_upgrades_legacy_tables_and_tracks_versions() {
     //    1 is skipped, version 2 runs once and persists, and a failing version
     //    3 rolls back atomically without recording version 3.
     let mut upgrade_conn = rusqlite::Connection::open_in_memory().unwrap();
-    crate::sqlite_util::apply_migrations(
+    crate::storage::sqlite_util::apply_migrations(
         &mut upgrade_conn,
         &[(1, "CREATE TABLE items (id INTEGER PRIMARY KEY);")],
     )
@@ -1555,7 +1555,7 @@ async fn schema_migrations_upgrades_legacy_tables_and_tracks_versions() {
         .unwrap();
 
     // Pass invalid SQL for v1 to prove already-applied versions are skipped.
-    crate::sqlite_util::apply_migrations(
+    crate::storage::sqlite_util::apply_migrations(
         &mut upgrade_conn,
         &[
             (1, "THIS SQL MUST NOT EXECUTE;"),
@@ -1571,7 +1571,7 @@ async fn schema_migrations_upgrades_legacy_tables_and_tracks_versions() {
         .unwrap();
     assert_eq!(label, "v2");
 
-    let err = crate::sqlite_util::apply_migrations(
+    let err = crate::storage::sqlite_util::apply_migrations(
         &mut upgrade_conn,
         &[
             (1, "THIS SQL MUST NOT EXECUTE;"),

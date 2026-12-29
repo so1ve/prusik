@@ -951,7 +951,7 @@ impl KnotService {
     /// Best-effort outbound `org.tangled.space.notifyWrite` delivery for
     /// private repositories to all actively leased indexers.
     ///
-    /// Strictly NEVER touches [`FirehoseHub`].
+    /// Strictly NEVER touches [`prusik_ports::FirehoseHub`].
     pub async fn notify_private_write(
         &self,
         repo: &RepoDid,

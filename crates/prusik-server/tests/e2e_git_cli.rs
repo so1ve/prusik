@@ -1663,7 +1663,7 @@ async fn git_lfs_range_sha256_mismatch_gzip_bomb_and_native_knot_router_smoke() 
         .unwrap();
     assert_eq!(bomb_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
-    // Smoke-test stock `axum_server::router(NativeKnot::open_local(...))`
+    // Smoke-test stock `http::server::router(NativeKnot::open_local(...))`
     // directly over real TCP
     let native_dir = TempDir::new().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

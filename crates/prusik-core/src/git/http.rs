@@ -28,13 +28,13 @@ use prusik_types::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::compute::classify_receive_commands;
 use crate::auth::{ResolvedGitTarget, TransferAuth, TransferSurface};
-use crate::compute::classify_receive_commands;
 use crate::http_types::{
     CoreError, CoreRequest, CoreResponse, CoreResult, apply_git_no_cache_headers,
     decode_path_segment, finalize_response,
 };
-use crate::lifecycle::apply_ref_updates_preview;
+use crate::repo::lifecycle::apply_ref_updates_preview;
 use crate::{KnotService, RuntimeProfile};
 
 const MAX_UPLOAD_PACK_REQUEST_BYTES: usize = 16 * 1024 * 1024;
@@ -42,7 +42,8 @@ const MAX_WASM_OFFLOAD_DECODE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Plan returned by [`KnotService::prepare_streaming_receive_pack`] after
 /// authenticating the pusher, resolving the target repository, and staging a
-/// consistent [`prusik_ports::RepoGitSnapshot`] to [`ObjectStore`].
+/// consistent [`prusik_ports::RepoGitSnapshot`] to
+/// [`prusik_ports::ObjectStore`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamingReceivePackPlan {
     pub repo_did: RepoDid,
@@ -439,7 +440,8 @@ impl KnotService {
 
     /// Authenticates a streaming `POST /{repo}/git-receive-pack` request,
     /// verifies push permission, exports a consistent
-    /// [`prusik_ports::RepoGitSnapshot`], and stages it to [`ObjectStore`] at
+    /// [`prusik_ports::RepoGitSnapshot`], and stages it to
+    /// [`prusik_ports::ObjectStore`] at
     /// `staging/snapshots/<repo_did>/<tid>.json`.
     ///
     /// Returns `Err(CoreResponse)` immediately on 401/403/404/405/400 without

@@ -11,42 +11,31 @@
 //! compiles cleanly on both native multi-threaded targets (`Send + Sync`) and
 //! `wasm32-unknown-unknown`.
 
-mod at_commit;
+mod atproto;
 mod auth;
-pub mod compute;
-mod credentials;
-mod firehose;
-mod git_http;
-mod git_reads;
-mod governance;
-mod handover;
+mod git;
 mod http_types;
-mod identity;
-mod imports;
-mod lfs;
-mod lifecycle;
-mod pds_repo;
-mod pds_sync;
+mod repo;
 mod router;
-mod space;
-pub mod ssh_auth;
 
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-pub use compute::{
+pub use atproto::firehose::{FirehoseReplayOutcome, parse_firehose_cursor, stamp_frame_seq};
+pub use atproto::identity::KNOT_VERSION;
+pub use auth::ssh_auth;
+pub use git::compute;
+pub use git::compute::{
     ComputeContext, SnapshotGitMetaReader, execute_compact, execute_heavy_read,
     execute_ingest_pack, execute_receive_pack, execute_remote_sync, paginate_commits,
     walk_commit_graph_from_tip,
 };
-pub use firehose::{FirehoseReplayOutcome, parse_firehose_cursor, stamp_frame_seq};
-pub use git_http::StreamingReceivePackPlan;
+pub use git::http::StreamingReceivePackPlan;
 pub use http_types::{
     CoreBody, CoreError, CoreRequest, CoreResponse, CoreResult, finalize_response,
 };
-pub use identity::KNOT_VERSION;
 use prusik_atproto::{DEFAULT_PLC_DIRECTORY, IdentityCache};
 use prusik_git::{CompactionPolicy, PackObjectReader, pack_object_key};
 use prusik_ports::{
@@ -59,8 +48,8 @@ use prusik_types::{
     AccountDid, AdmissionPolicy, KnotId, Nsid, ObjectFormat, PackLimits, RepoDid, ServiceDid,
     StorageQuota, TidClock, WireError,
 };
+pub use repo::space::sign_space_notify_jwt;
 use serde::{Deserialize, Deserializer, Serialize};
-pub use space::sign_space_notify_jwt;
 use url::Url;
 
 /// Default maximum packfile byte size stored inline in `RepoMetaStore`

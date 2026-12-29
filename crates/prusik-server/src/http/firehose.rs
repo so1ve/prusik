@@ -8,13 +8,13 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use tokio::sync::broadcast;
 
 use crate::SystemClock;
-use crate::sqlite_util::{map_sql, open_sqlite, spawn_db};
+use crate::storage::sqlite_util::{map_sql, open_sqlite, spawn_db};
 
 const DEFAULT_RETENTION_SECS: i64 = 72 * 60 * 60;
 const BROADCAST_CAPACITY: usize = 1024;
 
 const FIREHOSE_MIGRATIONS: &[(i64, &str)] =
-    &[(1, include_str!("../../../sql/firehose/0001_init.sql"))];
+    &[(1, include_str!("../../../../sql/firehose/0001_init.sql"))];
 
 /// Durable SQLite + `tokio::sync::broadcast` implementation of [`FirehoseHub`].
 ///

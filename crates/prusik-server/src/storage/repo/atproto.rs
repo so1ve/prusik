@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 
 use super::schema;
 use crate::SystemClock;
-use crate::sqlite_util::map_sql;
+use crate::storage::sqlite_util::map_sql;
 
 /// Maximum number of retained private outbox frames per repository (matching
 /// `EXPORT_FRAME_WINDOW` in `prusik-core` and Cloudflare Worker `RepoDO`).

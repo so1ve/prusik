@@ -28,8 +28,8 @@ use tokio::sync::{Semaphore, watch};
 use tokio::time::MissedTickBehavior;
 use tower_http::trace::TraceLayer;
 
-use crate::compute_server::{ComputeServerState, compute_router};
-use crate::firehose_ws::handle_subscribe_repos;
+use super::firehose_ws::handle_subscribe_repos;
+use crate::compute::{ComputeServerState, compute_router};
 use crate::{
     HttpLimits, ObjectStoreAdapter, OsEntropy, ReqwestHttpClient, SqliteFirehoseHub,
     SqliteRegistryStore, SqliteRepoMetaStore, SystemClock,
@@ -649,7 +649,7 @@ impl NativeKnot {
 }
 
 #[derive(Clone)]
-pub(crate) struct AxumAppState {
+pub(super) struct AxumAppState {
     pub knot: Arc<NativeKnot>,
     pub shutdown_rx: Option<watch::Receiver<bool>>,
     pub in_flight: Arc<Semaphore>,
@@ -963,7 +963,7 @@ fn body_limit_for_request(method: &Method, path: &str, max_body_bytes: usize) ->
     }
 }
 
-pub(crate) fn wire_error_axum(err: &WireError, had_auth: bool) -> Response {
+pub(super) fn wire_error_axum(err: &WireError, had_auth: bool) -> Response {
     core_bytes_response_to_axum(finalize_response(CoreResponse::wire_error(err), had_auth))
 }
 
@@ -1037,6 +1037,31 @@ mod tests {
     async fn axum_router_handles_http_xrpc_cors_and_body_limits() {
         let knot = test_knot();
         let app = router(Arc::clone(&knot));
+
+        // GET /
+        let home = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(home.status(), StatusCode::OK);
+        assert_eq!(
+            home.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(
+            home.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
+            "*"
+        );
+        let home_body = axum::body::to_bytes(home.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::str::from_utf8(&home_body).unwrap(),
+            "Tangled knot powered by https://tangled.org/so1ve.dev/prusik v0.1.0\n"
+        );
 
         // GET /.well-known/did.json
         let resp = app

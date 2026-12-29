@@ -137,7 +137,7 @@ impl RegistryStore for MemRegistry {
         owner: &'a AccountDid,
         name_or_rkey: &'a str,
     ) -> BoxFuture<'a, Result<Option<HostedRepo>, PortError>> {
-        // Priority matches SQLite (`sqlite_registry.rs`):
+        // Priority matches SQLite (`storage/registry.rs`):
         // 0 = exact rkey, 1 = case-insensitive rkey, 2 = exact name.
         let repo = self
             .repos
@@ -932,7 +932,7 @@ impl RepoMetaStore for MemMeta {
         repo: &'a RepoDid,
         query: ListRecordsQuery,
     ) -> BoxFuture<'a, Result<Vec<StoredRecord>, PortError>> {
-        // Matches SQLite (`sqlite_repo/atproto.rs`) & RepoDO:
+        // Matches SQLite (`storage/repo/atproto.rs`) & RepoDO:
         // - `reverse = false` (default): DESC by rkey, cursor filters `rkey <
         //   cursor`
         // - `reverse = true`:            ASC  by rkey, cursor filters `rkey >

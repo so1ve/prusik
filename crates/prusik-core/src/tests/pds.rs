@@ -56,9 +56,20 @@ fn private_repo_never_leaks_to_firehose_listings_or_unauthenticated_reads() {
             "private repo push MUST NOT emit to public FirehoseHub"
         );
 
-        // Homepage & sync.listRepos omit private repo
+        // Homepage returns minimal plain-text banner & sync.listRepos omits
+        // private repo
         let home = h.service.handle_http(CoreRequest::get("/")).await;
-        assert!(!String::from_utf8_lossy(body_bytes(&home)).contains("secret-proj"));
+        assert_eq!(home.status, StatusCode::OK);
+        assert_eq!(
+            home.header_str(&header::CONTENT_TYPE),
+            Some("text/plain; charset=utf-8")
+        );
+        let home_body = std::str::from_utf8(body_bytes(&home)).unwrap();
+        assert_eq!(
+            home_body,
+            "Tangled knot powered by https://tangled.org/so1ve.dev/prusik v0.1.0\n"
+        );
+        assert!(!home_body.contains("secret-proj"));
 
         let list = h
             .service

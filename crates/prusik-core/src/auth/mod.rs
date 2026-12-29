@@ -1,6 +1,9 @@
 //! Service JWT authentication, JTI replay enforcement, route repo resolution,
 //! and ACL checks.
 
+pub mod credentials;
+pub mod ssh_auth;
+
 use http::{StatusCode, header};
 use prusik_atproto::{
     CLOCK_SKEW_SECS, VerifiedServiceJwt, extract_auth_jwt, parse_basic_auth, verify_service_jwt,
@@ -11,10 +14,10 @@ use prusik_types::{
     constant_time_eq,
 };
 
+use self::credentials::VerifiedLink;
+use self::ssh_auth::{SshGatewayClaims, is_ssh_gateway_auth_header, verify_ssh_gateway_token};
 use crate::KnotService;
-use crate::credentials::VerifiedLink;
 use crate::http_types::{CoreError, CoreRequest, CoreResponse, CoreResult};
-use crate::ssh_auth::{SshGatewayClaims, is_ssh_gateway_auth_header, verify_ssh_gateway_token};
 
 const RECEIVE_PACK_NSID: &str = "org.tangled.git.receivePack";
 const UPLOAD_PACK_NSID: &str = "org.tangled.git.uploadPack";

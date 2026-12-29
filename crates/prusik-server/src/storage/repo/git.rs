@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 
 use super::{atproto, schema};
 use crate::SystemClock;
-use crate::sqlite_util::map_sql;
+use crate::storage::sqlite_util::map_sql;
 
 fn load_ref_snapshot(
     conn: &Connection,

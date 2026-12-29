@@ -20,10 +20,10 @@ use prusik_types::{
 };
 use serde_json::json;
 
+use super::sync::{atproto_repo_not_found, parse_u32_clamped};
 use crate::KnotService;
 use crate::auth::{AudienceScope, AuthScheme, ReplayMode};
 use crate::http_types::{CoreError, CoreRequest, CoreResponse, CoreResult, parse_json_body};
-use crate::pds_sync::{atproto_repo_not_found, parse_u32_clamped};
 
 const REPO_LIST_DEFAULT: u32 = 50;
 const REPO_LIST_MAX: u32 = 100;

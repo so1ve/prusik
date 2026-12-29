@@ -7,9 +7,11 @@ use prusik_social::{
 };
 use prusik_types::{AccountDid, WireError};
 
-use crate::auth::TransferAuth;
+use crate::auth::{TransferAuth, credentials};
+use crate::git::imports;
 use crate::http_types::{CoreError, CoreRequest, CoreResponse, CoreResult};
-use crate::{KnotService, credentials, governance, handover, http_types, imports, space};
+use crate::repo::{governance, handover, space};
+use crate::{KnotService, http_types};
 
 impl KnotService {
     /// Main framework-agnostic HTTP router handling all Tangled 1.0 endpoints,
@@ -54,7 +56,7 @@ impl KnotService {
 
         // Static / root / identity routes.
         match (&req.method, path) {
-            (&Method::GET, "/") => return self.handle_homepage().await,
+            (&Method::GET, "/") => return Self::handle_homepage(),
             (&Method::GET, "/.well-known/did.json") => return self.handle_did_json(),
             (&Method::GET, "/xrpc/_health") => return self.handle_health().await,
             (&Method::GET, "/xrpc/org.tangled.knot.describeKnot") => {

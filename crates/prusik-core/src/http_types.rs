@@ -369,10 +369,6 @@ impl CoreResponse {
         )
     }
 
-    pub fn html(status: StatusCode, body: impl Into<String>) -> Self {
-        Self::bytes(status, "text/html; charset=utf-8", body.into().into_bytes())
-    }
-
     pub fn json<T: Serialize>(status: StatusCode, value: &T) -> Self {
         match serde_json::to_vec(value) {
             Ok(bytes) => Self::bytes(status, "application/json", bytes),

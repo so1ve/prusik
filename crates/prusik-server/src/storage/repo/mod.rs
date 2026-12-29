@@ -24,7 +24,7 @@ use prusik_types::{
 };
 use rusqlite::Connection;
 
-use crate::sqlite_util::spawn_db;
+use super::sqlite_util::spawn_db;
 
 /// Default maximum number of per-repository SQLite connections held open
 /// concurrently by a disk-backed [`SqliteRepoMetaStore`].

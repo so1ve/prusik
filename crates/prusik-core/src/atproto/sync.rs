@@ -13,7 +13,7 @@ use prusik_types::{BlobCid, RecordCollection, RecordRkey, RepoDid, Tid, Visibili
 use serde_json::json;
 
 use crate::KnotService;
-use crate::credentials::VerifiedLink;
+use crate::auth::credentials::VerifiedLink;
 use crate::http_types::{CoreError, CoreRequest, CoreResponse, CoreResult};
 
 const SYNC_LIST_DEFAULT: u32 = 500;

@@ -19,10 +19,10 @@ use prusik_types::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::space::{DEFAULT_LEASE_TTL_SECS, MAX_LEASE_TTL_SECS, MIN_LEASE_TTL_SECS};
 use crate::KnotService;
 use crate::auth::{AudienceScope, AuthScheme, ReplayMode};
 use crate::http_types::{CoreError, CoreRequest, CoreResponse, CoreResult, parse_json_body};
-use crate::space::{DEFAULT_LEASE_TTL_SECS, MAX_LEASE_TTL_SECS, MIN_LEASE_TTL_SECS};
 
 pub const CREATE_INVITE_CODE_NSID: &str = "org.tangled.temp.server.createInviteCode";
 pub const REDEEM_INVITE_CODE_NSID: &str = "org.tangled.temp.server.redeemInviteCode";

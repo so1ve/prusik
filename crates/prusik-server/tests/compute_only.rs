@@ -8,7 +8,7 @@ use std::sync::Arc;
 use http::{StatusCode, Version, header};
 use prusik_git::{try_compute_object_oid, write_pack_from_objects};
 use prusik_ports::{HeavyIngestRequest, ObjectStore, PortError, PreparedPackSummary};
-use prusik_server::compute_server::{HEADER_OBJECT_FORMAT, HEADER_REPO_DID};
+use prusik_server::compute::server::{HEADER_OBJECT_FORMAT, HEADER_REPO_DID};
 use prusik_server::{
     ComputeServerState, DEFAULT_MAX_BODY_BYTES, HttpLimits, ObjectStoreAdapter, serve_compute_only,
 };

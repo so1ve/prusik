@@ -10,7 +10,7 @@ use crate::KnotService;
 use crate::http_types::{CoreError, CoreResult};
 
 /// Outcome of validating a subscriber's `cursor` against the global
-/// [`FirehoseHub`].
+/// [`prusik_ports::FirehoseHub`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FirehoseReplayOutcome {
     /// No cursor supplied — caller should stream only live frames from now on.

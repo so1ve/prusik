@@ -8,11 +8,11 @@ use prusik_ports::{
 use prusik_types::{AccountDid, RepoDid, RepoRkey, ServiceDid, UnixSeconds};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
+use super::sqlite_util::{map_sql, open_sqlite, parse_hosted_repo_row, spawn_db};
 use crate::SystemClock;
-use crate::sqlite_util::{map_sql, open_sqlite, parse_hosted_repo_row, spawn_db};
 
 const REGISTRY_MIGRATIONS: &[(i64, &str)] =
-    &[(1, include_str!("../../../sql/registry/0001_init.sql"))];
+    &[(1, include_str!("../../../../sql/registry/0001_init.sql"))];
 
 /// SQLite-backed implementation of [`RegistryStore`] for knot-wide repo
 /// directory & tombstones.

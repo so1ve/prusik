@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::schema;
 use crate::SystemClock;
-use crate::sqlite_util::map_sql;
+use crate::storage::sqlite_util::map_sql;
 
 pub(super) fn social_standing(
     conn: &Connection,

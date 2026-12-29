@@ -24,8 +24,8 @@ use url::Url;
 
 use crate::KnotService;
 use crate::auth::{AudienceScope, AuthScheme, ReplayMode};
+use crate::git::imports::PreparedSource;
 use crate::http_types::{CoreError, CoreRequest, CoreResponse, CoreResult, parse_json_body};
-use crate::imports::PreparedSource;
 
 const CREATE_REPO_NSID: &str = "org.tangled.repo.createRepo";
 const DELETE_REPO_NSID: &str = "org.tangled.repo.deleteRepo";

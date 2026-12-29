@@ -14,7 +14,7 @@
 //!    (`sourceExternal`) + `getImportStatus`.
 //! 5. Two-node Handover (`handoverRepo` -> signed `ackHandover` verification +
 //!    tampered signature rejection).
-//! 6. Real HTTP `HttpComputeOffload` client <-> `axum_server`
+//! 6. Real HTTP `HttpComputeOffload` client <-> `http::server`
 //!    `/_internal/compute/*` round-trip (heavy pack ingest, heavy reads, and
 //!    LSM compaction preserving `refs/tngl/keep/*`).
 
@@ -48,7 +48,7 @@ use prusik_ports::{
     PutOptions, RefUpdate, RegistryStore, RemoteSyncAuth, RemoteSyncKind, RemoteSyncRequest,
     RepoMetaStore, Signer,
 };
-use prusik_server::compute_server::{
+use prusik_server::compute::server::{
     HEADER_LIMITS, HEADER_OBJECT_FORMAT, HEADER_REPO_DID, HEADER_SNAPSHOT_KEY,
 };
 use prusik_server::{
