@@ -4,6 +4,8 @@ import { PortBridgeError } from "../errors.js";
 import type { ContributionPolicyStr, HostedRepoDto, VisibilityStr } from "../types.js";
 import { build_car } from "../wasm-runtime.js";
 
+const EXPORT_FRAME_WINDOW = 5_000;
+
 type RepoRoleStr = "owner" | "collaborator" | "member" | "stranger";
 
 export interface CommitHeadDto {
@@ -55,6 +57,12 @@ export interface StoredRecordDto {
   rkey: string;
   cid: string;
   body_b64: string;
+}
+
+export interface RecordCidEntryDto {
+  collection: string;
+  rkey: string;
+  cid: string;
 }
 
 export interface ListRecordsQueryDto {
@@ -135,6 +143,19 @@ export function loadAllRecords(sql: SqlStorage): StoredRecordDto[] {
   }));
 }
 
+export function listRecordCids(sql: SqlStorage): RecordCidEntryDto[] {
+  const rows = sql
+    .exec<{ collection: string; rkey: string; cid: string }>(
+      "SELECT collection, rkey, cid FROM at_records ORDER BY collection ASC, rkey ASC",
+    )
+    .toArray();
+  return rows.map((r) => ({
+    collection: r.collection,
+    rkey: r.rkey,
+    cid: r.cid,
+  }));
+}
+
 export function applyRecordWrites(
   sql: SqlStorage,
   repoDid: string,
@@ -151,38 +172,59 @@ export function applyRecordWrites(
     const currentCid = existingRows[0]?.cid ?? null;
     const uri = `at://${repoDid}/${write.collection}/${write.rkey}`;
 
-    if (write.swap.kind === "must_not_exist") {
-      if (currentCid !== null) {
-        throw PortBridgeError.invalidSwap(uri, currentCid, "record already exists");
-      }
-    } else if (write.swap.kind === "matches") {
-      if (currentCid === null) {
-        throw PortBridgeError.notFound(`record ${uri} not found`);
-      }
-      if (currentCid !== write.swap.cid) {
-        throw PortBridgeError.invalidSwap(
-          uri,
-          currentCid,
-          `expected swapRecord ${write.swap.cid}, current is ${currentCid}`,
+    switch (write.swap.kind) {
+      case "any":
+        break;
+      case "must_not_exist":
+        if (currentCid !== null) {
+          throw PortBridgeError.invalidSwap(uri, currentCid, "record already exists");
+        }
+        break;
+      case "matches":
+        if (currentCid === null) {
+          throw PortBridgeError.notFound(`record ${uri} not found`);
+        }
+        if (currentCid !== write.swap.cid) {
+          throw PortBridgeError.invalidSwap(
+            uri,
+            currentCid,
+            `expected swapRecord ${write.swap.cid}, current is ${currentCid}`,
+          );
+        }
+        break;
+      default: {
+        const unknownSwap: never = write.swap;
+        throw PortBridgeError.invalidInput(
+          `unknown SwapCondition kind: ${JSON.stringify(unknownSwap)}`,
         );
       }
     }
 
-    if (write.write.kind === "put") {
-      const body = base64ToBytes(write.write.body_b64);
-      sql.exec(
-        "INSERT OR REPLACE INTO at_records (collection, rkey, cid, body) VALUES (?, ?, ?, ?)",
-        write.collection,
-        write.rkey,
-        write.write.cid,
-        toSqlBlob(body),
-      );
-    } else {
-      sql.exec(
-        "DELETE FROM at_records WHERE collection = ? AND rkey = ?",
-        write.collection,
-        write.rkey,
-      );
+    switch (write.write.kind) {
+      case "put": {
+        const body = base64ToBytes(write.write.body_b64);
+        sql.exec(
+          "INSERT OR REPLACE INTO at_records (collection, rkey, cid, body) VALUES (?, ?, ?, ?)",
+          write.collection,
+          write.rkey,
+          write.write.cid,
+          toSqlBlob(body),
+        );
+        break;
+      }
+      case "delete":
+        sql.exec(
+          "DELETE FROM at_records WHERE collection = ? AND rkey = ?",
+          write.collection,
+          write.rkey,
+        );
+        break;
+      default: {
+        const unknownWrite: never = write.write;
+        throw PortBridgeError.invalidInput(
+          `unknown RecordWriteKind kind: ${JSON.stringify(unknownWrite)}`,
+        );
+      }
     }
 
     if (write.social !== null) {
@@ -209,6 +251,20 @@ export function upsertAtCommit(sql: SqlStorage, commit: SignedAtCommitDto): void
   );
 }
 
+function prunePrivateOutbox(sql: SqlStorage): void {
+  sql.exec(
+    `DELETE FROM outbox
+     WHERE visibility = 'private'
+       AND rev NOT IN (
+         SELECT rev FROM outbox
+         WHERE visibility = 'private'
+         ORDER BY rev DESC
+         LIMIT ?
+       )`,
+    EXPORT_FRAME_WINDOW,
+  );
+}
+
 export function insertOutbox(sql: SqlStorage, entry: OutboxEntryDto): void {
   const frame = base64ToBytes(entry.frame_b64);
   sql.exec(
@@ -221,6 +277,9 @@ export function insertOutbox(sql: SqlStorage, entry: OutboxEntryDto): void {
     entry.next_retry_at_secs,
     nowUnixSecs(),
   );
+  if (entry.visibility === "private") {
+    prunePrivateOutbox(sql);
+  }
 }
 
 export function getRecord(
@@ -472,5 +531,6 @@ export function outboxPending(sql: SqlStorage, repoDid: string, limit: number): 
 }
 
 export function markOutboxDelivered(sql: SqlStorage, rev: string): void {
-  sql.exec("UPDATE outbox SET delivered = 1 WHERE rev = ?", rev);
+  sql.exec("DELETE FROM outbox WHERE rev = ? AND visibility = 'public'", rev);
+  prunePrivateOutbox(sql);
 }

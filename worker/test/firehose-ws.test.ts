@@ -2,20 +2,21 @@ import { SELF, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test
 import { env } from "cloudflare:workers";
 import { beforeAll, describe, expect, it } from "vitest";
 import { bytesToBase64 } from "../src/encoding.js";
-import type { RpcEnvelope } from "../src/errors.js";
+import { planSyncReplayWindow, pruneRetainedFirehoseFrames } from "../src/firehose-do.js";
 import type { OutboxEntryDto } from "../src/repo/atproto-store.js";
 import type { PackMetaDto } from "../src/repo/git-store.js";
 import { make_info_frame } from "../src/wasm-runtime.js";
 import {
+  TEST_BASE,
+  createRepo,
   createTestAccount,
   decodeFirehoseFrame,
   installMockPlc,
+  parseEnvelope,
+  postSignedXrpc,
   type DecodedFirehoseFrame,
   type TestAccount,
 } from "./helpers.js";
-
-const BASE = "https://knot.test.local";
-const KNOT_DID = "did:web:knot.test.local";
 
 async function decodeWsBinary(data: unknown): Promise<DecodedFirehoseFrame> {
   if (data instanceof ArrayBuffer) {
@@ -119,38 +120,28 @@ describe("FirehoseDO WebSocket Hibernation & RepoDO Alarm", () => {
   });
 
   it("rejects invalid cursors and non-WebSocket calls pre-upgrade", async () => {
-    const negCursor = await SELF.fetch(`${BASE}/xrpc/com.atproto.sync.subscribeRepos?cursor=-5`);
+    const negCursor = await SELF.fetch(`${TEST_BASE}/xrpc/com.atproto.sync.subscribeRepos?cursor=-5`);
     expect(negCursor.status).toBe(400);
     expect(((await negCursor.json()) as { error: string }).error).toBe("InvalidRequest");
 
-    const badCursor = await SELF.fetch(`${BASE}/xrpc/com.atproto.sync.subscribeRepos?cursor=abc`);
+    const badCursor = await SELF.fetch(`${TEST_BASE}/xrpc/com.atproto.sync.subscribeRepos?cursor=abc`);
     expect(badCursor.status).toBe(400);
 
-    const noUpgrade = await SELF.fetch(`${BASE}/xrpc/com.atproto.sync.subscribeRepos?cursor=0`);
+    const noUpgrade = await SELF.fetch(`${TEST_BASE}/xrpc/com.atproto.sync.subscribeRepos?cursor=0`);
     expect(noUpgrade.status).toBe(400);
     expect(((await noUpgrade.json()) as { error: string }).error).toBe("InvalidRequest");
   });
 
   it("replays monotonic stamped frames, streams live updates, responds ping->pong, and handles FutureCursor 1008", async () => {
     // Seed a public repo -> emits onboarding frames (#identity, #account, #commit, #sync)
-    const createTok = await alice.mintJwt(KNOT_DID, "org.tangled.repo.createRepo");
-    const createResp = await SELF.fetch(`${BASE}/xrpc/org.tangled.repo.createRepo`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${createTok}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ name: "ws-repo" }),
-    });
-    expect(createResp.status).toBe(200);
-    const { did: repoDid } = (await createResp.json()) as { did: string };
+    const { did: repoDid } = await createRepo(alice, { name: "ws-repo" });
 
     const firehose = env.FIREHOSE_DO.getByName("global");
-    const seqAfterCreate = JSON.parse(await firehose.firehoseRpc("latestSeq", "{}")) as { ok: number };
-    expect(seqAfterCreate.ok).toBe(4);
+    const seqAfterCreate = parseEnvelope<number>(await firehose.firehoseRpc("latestSeq", "{}"));
+    expect(seqAfterCreate).toEqual({ ok: 4 });
 
     // 1. Connect with cursor=0 -> replays all onboarding frames with strictly monotonic seq
-    const wsResp = await SELF.fetch(`${BASE}/xrpc/com.atproto.sync.subscribeRepos?cursor=0`, {
+    const wsResp = await SELF.fetch(`${TEST_BASE}/xrpc/com.atproto.sync.subscribeRepos?cursor=0`, {
       headers: { Upgrade: "websocket" },
     });
     expect(wsResp.status).toBe(101);
@@ -172,14 +163,10 @@ describe("FirehoseDO WebSocket Hibernation & RepoDO Alarm", () => {
 
     // 2. Live event delivered while connected receives next monotonic seq=5
     const livePromise = collectWsFrames(ws, 1);
-    const ticketTok = await alice.mintJwt(repoDid, "com.atproto.repo.createRecord");
-    const ticketResp = await SELF.fetch(`${BASE}/xrpc/com.atproto.repo.createRecord`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${ticketTok}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
+    const ticketResp = await postSignedXrpc(
+      alice,
+      "com.atproto.repo.createRecord",
+      {
         repo: repoDid,
         collection: "org.tangled.track.ticket",
         record: {
@@ -187,8 +174,9 @@ describe("FirehoseDO WebSocket Hibernation & RepoDO Alarm", () => {
           title: "Live firehose ticket",
           state: "open",
         },
-      }),
-    });
+      },
+      { aud: repoDid },
+    );
     expect(ticketResp.status).toBe(200);
 
     const live = await livePromise;
@@ -206,7 +194,7 @@ describe("FirehoseDO WebSocket Hibernation & RepoDO Alarm", () => {
 
     // 4. FutureCursor -> emits op=-1 error frame + closes with code 1008
     const futureResp = await SELF.fetch(
-      `${BASE}/xrpc/com.atproto.sync.subscribeRepos?cursor=999999`,
+      `${TEST_BASE}/xrpc/com.atproto.sync.subscribeRepos?cursor=999999`,
       { headers: { Upgrade: "websocket" } },
     );
     expect(futureResp.status).toBe(101);
@@ -234,7 +222,7 @@ describe("FirehoseDO WebSocket Hibernation & RepoDO Alarm", () => {
       state.storage.sql.exec("DELETE FROM firehose_frames WHERE seq <= 2");
     });
     const outdatedResp = await SELF.fetch(
-      `${BASE}/xrpc/com.atproto.sync.subscribeRepos?cursor=0`,
+      `${TEST_BASE}/xrpc/com.atproto.sync.subscribeRepos?cursor=0`,
       { headers: { Upgrade: "websocket" } },
     );
     expect(outdatedResp.status).toBe(101);
@@ -249,20 +237,10 @@ describe("FirehoseDO WebSocket Hibernation & RepoDO Alarm", () => {
   });
 
   it("RepoDO alarm retries undelivered public outbox frames to FirehoseDO and deletes retired R2 packs", async () => {
-    const createTok = await alice.mintJwt(KNOT_DID, "org.tangled.repo.createRepo");
-    const createResp = await SELF.fetch(`${BASE}/xrpc/org.tangled.repo.createRepo`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${createTok}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ name: "alarm-repo" }),
-    });
-    expect(createResp.status).toBe(200);
-    const { did: repoDid } = (await createResp.json()) as { did: string };
+    const { did: repoDid } = await createRepo(alice, { name: "alarm-repo" });
 
     const firehose = env.FIREHOSE_DO.getByName("global");
-    const seqBefore = (JSON.parse(await firehose.firehoseRpc("latestSeq", "{}")) as { ok: number }).ok;
+    const seqBefore = (parseEnvelope<number>(await firehose.firehoseRpc("latestSeq", "{}")) as { ok: number }).ok;
 
     // Seed an undelivered public outbox entry and a retiring R2 pack directly in RepoDO
     const repoStub = env.REPO_DO.getByName(repoDid);
@@ -270,7 +248,7 @@ describe("FirehoseDO WebSocket Hibernation & RepoDO Alarm", () => {
     await env.OBJECTS.put(packKey, new Uint8Array([0x50, 0x41, 0x43, 0x4b]));
 
     const infoFrameBytes = make_info_frame("OutboxRetry", "alarm delivered frame");
-    const pushTxRes = JSON.parse(
+    const pushTxRes = parseEnvelope(
       await repoStub.rpc(
         "commitPush",
         JSON.stringify({
@@ -299,23 +277,74 @@ describe("FirehoseDO WebSocket Hibernation & RepoDO Alarm", () => {
           },
         }),
       ),
-    ) as RpcEnvelope<unknown>;
+    );
     expect("ok" in pushTxRes).toBe(true);
 
     // Trigger DO alarm -> delivers public outbox frame to FirehoseDO AND deletes retired R2 pack
     const ran = await runDurableObjectAlarm(repoStub);
     expect(ran).toBe(true);
 
-    const seqAfter = (JSON.parse(await firehose.firehoseRpc("latestSeq", "{}")) as { ok: number }).ok;
+    const seqAfter = (parseEnvelope<number>(await firehose.firehoseRpc("latestSeq", "{}")) as { ok: number }).ok;
     expect(seqAfter).toBe(seqBefore + 1);
 
-    const pendingAfter = JSON.parse(
+    const pendingAfter = parseEnvelope<OutboxEntryDto[]>(
       await repoStub.rpc("outboxPending", JSON.stringify({ limit: 10 })),
-    ) as RpcEnvelope<OutboxEntryDto[]>;
+    );
     expect(pendingAfter).toEqual({ ok: [] });
 
     expect(await env.OBJECTS.head(packKey)).toBeNull();
-    const packsAfter = JSON.parse(await repoStub.rpc("listPacks", "{}")) as RpcEnvelope<PackMetaDto[]>;
+    const packsAfter = parseEnvelope<PackMetaDto[]>(await repoStub.rpc("listPacks", "{}"));
     expect(packsAfter).toEqual({ ok: [] });
+  });
+
+  it("enforces FirehoseDO byte-size retention pruning and bounded per-connect replay window", async () => {
+    const firehose = env.FIREHOSE_DO.getByName("global");
+    await runInDurableObject(firehose, (_instance, state) => {
+      const sql = state.storage.sql;
+      sql.exec("DELETE FROM firehose_frames");
+      const now = Math.floor(Date.now() / 1000);
+      const payload = new Uint8Array(1024).fill(0x61);
+      const insertedSeqs: number[] = [];
+      for (let i = 0; i < 6; i++) {
+        const row = sql
+          .exec<{ seq: number }>(
+            "INSERT INTO firehose_frames (repo_did, rev, bytes, created_at) VALUES (?, ?, ?, ?) RETURNING seq",
+            "did:plc:firehosecap0000000000001",
+            `rev-cap-${i}`,
+            payload,
+            now,
+          )
+          .one();
+        insertedSeqs.push(row.seq);
+      }
+
+      // Bounded replay window truncates when backlog exceeds maxFrames or maxBytes
+      const frameBounded = planSyncReplayWindow(sql, 0, 3, 1024 * 1024);
+      expect(frameBounded).toEqual({
+        startAfterSeq: insertedSeqs[3]! - 1,
+        truncated: true,
+      });
+
+      const byteBounded = planSyncReplayWindow(sql, 0, 100, 2048);
+      expect(byteBounded).toEqual({
+        startAfterSeq: insertedSeqs[4]! - 1,
+        truncated: true,
+      });
+
+      const smallEnough = planSyncReplayWindow(sql, insertedSeqs[3]!, 100, 1024 * 1024);
+      expect(smallEnough).toEqual({
+        startAfterSeq: insertedSeqs[3]!,
+        truncated: false,
+      });
+
+      // Byte-size retention cap drops oldest frames while keeping newest keepSeq
+      const latestSeq = insertedSeqs[5]!;
+      pruneRetainedFirehoseFrames(sql, now, latestSeq, 72 * 60 * 60, 2500);
+      const surviving = sql
+        .exec<{ seq: number }>("SELECT seq FROM firehose_frames ORDER BY seq ASC")
+        .toArray()
+        .map((r) => r.seq);
+      expect(surviving).toEqual([insertedSeqs[4]!, insertedSeqs[5]!]);
+    });
   });
 });

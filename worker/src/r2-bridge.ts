@@ -99,14 +99,12 @@ export async function presignR2Url(
   now: Date = new Date(),
 ): Promise<PresignedUrlDto> {
   const method = req.method === "PUT" ? "PUT" : "GET";
-  const region = creds.region ?? "auto";
+  const region = "auto";
   const service = "s3";
   const expiresSecs = Math.min(Math.max(1, Math.floor(req.expires_secs)), MAX_SIGV4_EXPIRES_SECS);
   const { amzDate, dateStamp } = formatAmzDate(now);
 
-  const origin = creds.endpointOrigin
-    ? new URL(creds.endpointOrigin)
-    : new URL(`https://${creds.accountId}.r2.cloudflarestorage.com`);
+  const origin = new URL(`https://${creds.accountId}.r2.cloudflarestorage.com`);
   const host = origin.host;
   const canonicalUri = encodeS3Path(creds.bucketName, req.key);
   const credentialScope = `${dateStamp}/${region}/${service}/aws4_request`;

@@ -1,7 +1,13 @@
-import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
-import { vi } from "vitest";
-import { bytesToHex, hexToBytes } from "../src/encoding.js";
+import { SELF, createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
+import { expect, vi } from "vitest";
+import { base64ToBytes, bytesToHex, hexToBytes } from "../src/encoding.js";
+import type { RpcEnvelope } from "../src/errors.js";
+import type { HostedRepoDto } from "../src/types.js";
 import worker from "../src/index.js";
+
+export const TEST_BASE = "https://knot.test.local";
+export const TEST_KNOT_DID = "did:web:knot.test.local";
+export const TEST_ADMIN_DID = "did:plc:admin000000000000000000000";
 
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
@@ -747,6 +753,341 @@ export function inspectCarV1(bytes: Uint8Array): { version: number; rootCount: n
 
 export function nullOidHex(format: GitHashFormat): string {
   return "0".repeat(format === "sha256" ? 64 : 40);
+}
+
+// ---------------------------------------------------------------------------
+// Shared RPC, JWT, Repo Creation, Pack-Push, and Isolated-Knot Test Helpers
+// ---------------------------------------------------------------------------
+
+export function parseEnvelope<T>(raw: string): RpcEnvelope<T> {
+  return JSON.parse(raw) as RpcEnvelope<T>;
+}
+
+export function decodeJwtClaims(token: string): Record<string, unknown> {
+  const parts = token.split(".");
+  expect(parts).toHaveLength(3);
+  const b64 = parts[1]!.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = b64 + "===".slice((b64.length + 3) % 4);
+  return JSON.parse(TEXT_DECODER.decode(base64ToBytes(padded))) as Record<string, unknown>;
+}
+
+export function sampleHostedRepo(
+  did: string,
+  overrides: Partial<HostedRepoDto> = {},
+): HostedRepoDto {
+  return {
+    did,
+    owner: "did:plc:alice000000000000000000000",
+    rkey: "prusik",
+    name: "Prusik",
+    object_format: "sha256",
+    visibility: "public",
+    contribution_policy: "anyone",
+    default_branch: "main",
+    description: "test repo",
+    created_at_secs: 1_700_000_000,
+    ...overrides,
+  };
+}
+
+/**
+ * Generates deterministic high-entropy bytes that do not compress significantly
+ * under zlib, useful for creating packs that reliably exceed the 64 KiB inline
+ * pack threshold and spill to R2 naturally.
+ */
+export function incompressibleBytes(byteLength: number, seed = 0x12345678): Uint8Array {
+  const out = new Uint8Array(byteLength);
+  let state = seed >>> 0;
+  for (let i = 0; i < byteLength; i++) {
+    state ^= state << 13;
+    state ^= state >>> 17;
+    state ^= state << 5;
+    out[i] = state & 0xff;
+  }
+  return out;
+}
+
+function sendWorkerRequest(request: Request, envOverride?: Env): Promise<Response> {
+  return envOverride ? fetchWithEnv(request, envOverride) : SELF.fetch(request);
+}
+
+export async function postSignedXrpc(
+  account: TestAccount,
+  nsid: string,
+  body: Record<string, unknown>,
+  opts: {
+    aud?: string;
+    env?: Env;
+    base?: string;
+  } = {},
+): Promise<Response> {
+  const base = opts.base ?? TEST_BASE;
+  const tok = await account.mintJwt(opts.aud ?? TEST_KNOT_DID, nsid);
+  return sendWorkerRequest(
+    new Request(`${base}/xrpc/${nsid}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tok}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+    }),
+    opts.env,
+  );
+}
+
+export interface CreateRepoInput {
+  name: string;
+  description?: string;
+  private?: boolean;
+  did?: string;
+  spindle?: string;
+  source?: Record<string, unknown>;
+}
+
+export async function createRepo(
+  account: TestAccount,
+  input: CreateRepoInput,
+  opts: { env?: Env; base?: string } = {},
+): Promise<{ did: string; key: string; response: Response }> {
+  const response = await postSignedXrpc(
+    account,
+    "org.tangled.repo.createRepo",
+    input as unknown as Record<string, unknown>,
+    opts,
+  );
+  expect(response.status).toBe(200);
+  const created = (await response.json()) as { did: string; key: string };
+  return { did: created.did, key: created.key, response };
+}
+
+export interface SimpleCommitPackResult {
+  blobs: Record<string, BuiltGitObject>;
+  extraBlobs: BuiltGitObject[];
+  tree: BuiltGitObject;
+  commit: BuiltGitObject;
+  pack: Uint8Array;
+}
+
+export async function buildSimpleCommitPack(params: {
+  format?: GitHashFormat;
+  files: Record<string, string | Uint8Array>;
+  reusedTreeEntries?: readonly TreeEntryInput[];
+  extraBlobs?: readonly (string | Uint8Array)[];
+  parentsHex?: string[];
+  authorName?: string;
+  authorEmail?: string;
+  timestampSecs?: number;
+  message?: string;
+}): Promise<SimpleCommitPackResult> {
+  const format = params.format ?? "sha256";
+  const blobs: Record<string, BuiltGitObject> = {};
+  const treeEntries: TreeEntryInput[] = [...(params.reusedTreeEntries ?? [])];
+  const packEntries: PackInputEntry[] = [];
+
+  for (const [name, content] of Object.entries(params.files)) {
+    const raw = typeof content === "string" ? TEXT_ENCODER.encode(content) : content;
+    const blob = await hashGitObject(format, "blob", raw);
+    blobs[name] = blob;
+    treeEntries.push({ mode: "100644", name, oidBytes: blob.oidBytes });
+    packEntries.push({ kind: "object", obj: blob });
+  }
+
+  const extraBlobs: BuiltGitObject[] = [];
+  for (const content of params.extraBlobs ?? []) {
+    const raw = typeof content === "string" ? TEXT_ENCODER.encode(content) : content;
+    const blob = await hashGitObject(format, "blob", raw);
+    extraBlobs.push(blob);
+    packEntries.push({ kind: "object", obj: blob });
+  }
+
+  const tree = await hashGitObject(format, "tree", buildTreePayload(treeEntries));
+  const commit = await hashGitObject(
+    format,
+    "commit",
+    buildCommitPayload({
+      treeHex: tree.oidHex,
+      parentsHex: params.parentsHex,
+      authorName: params.authorName,
+      authorEmail: params.authorEmail,
+      timestampSecs: params.timestampSecs,
+      message: params.message ?? "commit",
+    }),
+  );
+
+  packEntries.push({ kind: "object", obj: tree }, { kind: "object", obj: commit });
+  const pack = await buildPackfile(format, packEntries);
+  return { blobs, extraBlobs, tree, commit, pack };
+}
+
+export async function pushPack(
+  account: TestAccount,
+  repoDid: string,
+  params: {
+    pack: Uint8Array;
+    ref?: string;
+    oldOid?: string;
+    newOid?: string;
+    commands?: readonly string[];
+    format?: GitHashFormat;
+    authMode?: "bearer" | "basic";
+    env?: Env;
+    base?: string;
+  },
+): Promise<Response> {
+  const format = params.format ?? "sha256";
+  const ref = params.ref ?? "refs/heads/main";
+  const commands =
+    params.commands ?? [`${params.oldOid ?? nullOidHex(format)} ${params.newOid!} ${ref}`];
+  const tok = await account.mintJwt(repoDid, "org.tangled.git.receivePack");
+  const authHeader = params.authMode === "basic" ? basicAuth("git", tok) : `Bearer ${tok}`;
+  const base = params.base ?? TEST_BASE;
+  return sendWorkerRequest(
+    new Request(`${base}/${repoDid}/git-receive-pack`, {
+      method: "POST",
+      headers: {
+        Authorization: authHeader,
+        "Content-Type": "application/x-git-receive-pack-request",
+      },
+      body: buildReceivePackBody(commands, params.pack),
+    }),
+    params.env,
+  );
+}
+
+export async function pushSimpleCommit(
+  account: TestAccount,
+  repoDid: string,
+  opts: {
+    files: Record<string, string | Uint8Array>;
+    reusedTreeEntries?: readonly TreeEntryInput[];
+    extraBlobs?: readonly (string | Uint8Array)[];
+    format?: GitHashFormat;
+    ref?: string;
+    oldOid?: string;
+    parentsHex?: string[];
+    authorName?: string;
+    authorEmail?: string;
+    timestampSecs?: number;
+    message?: string;
+    authMode?: "bearer" | "basic";
+    env?: Env;
+    base?: string;
+  },
+): Promise<SimpleCommitPackResult> {
+  const ref = opts.ref ?? "refs/heads/main";
+  const built = await buildSimpleCommitPack({
+    format: opts.format,
+    files: opts.files,
+    reusedTreeEntries: opts.reusedTreeEntries,
+    extraBlobs: opts.extraBlobs,
+    parentsHex: opts.parentsHex,
+    authorName: opts.authorName,
+    authorEmail: opts.authorEmail,
+    timestampSecs: opts.timestampSecs,
+    message: opts.message,
+  });
+  const pushResp = await pushPack(account, repoDid, {
+    pack: built.pack,
+    ref,
+    oldOid: opts.oldOid,
+    newOid: built.commit.oidHex,
+    format: opts.format,
+    authMode: opts.authMode,
+    env: opts.env,
+    base: opts.base,
+  });
+  expect(pushResp.status).toBe(200);
+  const report = await pushResp.text();
+  expect(report).toContain("unpack ok");
+  expect(report).toContain(`ok ${ref}`);
+  return built;
+}
+
+export interface CreateRepoAndPushResult extends SimpleCommitPackResult {
+  repoDid: string;
+  key: string;
+}
+
+export async function createRepoAndPush(
+  account: TestAccount,
+  opts: CreateRepoInput & {
+    files: Record<string, string | Uint8Array>;
+    extraBlobs?: readonly (string | Uint8Array)[];
+    format?: GitHashFormat;
+    ref?: string;
+    timestampSecs?: number;
+    message?: string;
+    authMode?: "bearer" | "basic";
+    env?: Env;
+    base?: string;
+  },
+): Promise<CreateRepoAndPushResult> {
+  const created = await createRepo(
+    account,
+    {
+      name: opts.name,
+      description: opts.description,
+      private: opts.private,
+      did: opts.did,
+      spindle: opts.spindle,
+      source: opts.source,
+    },
+    { env: opts.env, base: opts.base },
+  );
+  const pushed = await pushSimpleCommit(account, created.did, {
+    files: opts.files,
+    extraBlobs: opts.extraBlobs,
+    format: opts.format,
+    ref: opts.ref,
+    timestampSecs: opts.timestampSecs,
+    message: opts.message,
+    authMode: opts.authMode,
+    env: opts.env,
+    base: opts.base,
+  });
+  return {
+    repoDid: created.did,
+    key: created.key,
+    ...pushed,
+  };
+}
+
+function prefixDoNamespace<T extends Rpc.DurableObjectBranded | undefined>(
+  ns: DurableObjectNamespace<T>,
+  prefix: string,
+): DurableObjectNamespace<T> {
+  return {
+    getByName(name: string) {
+      return ns.getByName(`${prefix}:${name}`);
+    },
+    idFromName(name: string) {
+      return ns.idFromName(`${prefix}:${name}`);
+    },
+    idFromString: ns.idFromString.bind(ns),
+    newUniqueId: ns.newUniqueId.bind(ns),
+    get: ns.get.bind(ns),
+    jurisdiction: ns.jurisdiction.bind(ns),
+  } as unknown as DurableObjectNamespace<T>;
+}
+
+/**
+ * Creates a second logically isolated Knot `Env` backed by real Durable Objects
+ * under distinct DO names (`${prefix}:...`), useful for multi-knot tests (such
+ * as origin -> foster handover) without sharing DO state or mutating SQL.
+ */
+export function createIsolatedKnotEnv(
+  baseEnv: Env,
+  prefix: string,
+  overrides: Partial<Env> = {},
+): Env {
+  return {
+    ...baseEnv,
+    ...overrides,
+    REPO_DO: prefixDoNamespace(baseEnv.REPO_DO, prefix),
+    REGISTRY_DO: prefixDoNamespace(baseEnv.REGISTRY_DO, prefix),
+    FIREHOSE_DO: prefixDoNamespace(baseEnv.FIREHOSE_DO, prefix),
+  };
 }
 
 export { bytesToHex, hexToBytes };

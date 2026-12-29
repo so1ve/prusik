@@ -261,6 +261,16 @@ export function loadRefSnapshot(sql: SqlStorage, defaultBranch: string): RefSnap
   };
 }
 
+function decodePackState(state: string, retiringAt: number | null): PackStateDto {
+  if (state === "active") {
+    return "Active";
+  }
+  if (state === "retiring") {
+    return { Retiring: { retiring_at_secs: retiringAt ?? 0 } };
+  }
+  throw PortBridgeError.corrupt(`bad pack state ${state}`);
+}
+
 export function loadPacks(sql: SqlStorage): PackMetaDto[] {
   const rows = sql
     .exec<{
@@ -277,20 +287,12 @@ export function loadPacks(sql: SqlStorage): PackMetaDto[] {
     )
     .toArray();
   return rows.map((r) => {
-    let state: PackStateDto;
-    if (r.state === "active") {
-      state = "Active";
-    } else if (r.state === "retiring") {
-      state = { Retiring: { retiring_at_secs: r.retiring_at ?? 0 } };
-    } else {
-      throw PortBridgeError.corrupt(`bad pack state ${r.state}`);
-    }
     const entry: PackMetaDto = {
       pack_id: r.pack_id,
       level: r.level,
       byte_size: r.byte_size,
       object_count: r.object_count,
-      state,
+      state: decodePackState(r.state, r.retiring_at),
       created_at_secs: r.created_at,
     };
     if (r.inline_bytes !== null) {
@@ -300,12 +302,39 @@ export function loadPacks(sql: SqlStorage): PackMetaDto[] {
   });
 }
 
+export function loadPackHeaders(sql: SqlStorage): PackMetaDto[] {
+  const rows = sql
+    .exec<{
+      pack_id: string;
+      level: number;
+      byte_size: number;
+      object_count: number;
+      state: string;
+      retiring_at: number | null;
+      created_at: number;
+    }>(
+      "SELECT pack_id, level, byte_size, object_count, state, retiring_at, created_at FROM git_packs WHERE state != 'deleted' ORDER BY created_at ASC",
+    )
+    .toArray();
+  return rows.map((r) => ({
+    pack_id: r.pack_id,
+    level: r.level,
+    byte_size: r.byte_size,
+    object_count: r.object_count,
+    state: decodePackState(r.state, r.retiring_at),
+    created_at_secs: r.created_at,
+  }));
+}
+
 function upsertPack(sql: SqlStorage, pack: PackMetaDto): void {
   const retiringAt = isRetiringPackState(pack.state)
     ? pack.state.Retiring.retiring_at_secs
     : null;
   const stateStr = retiringAt !== null ? "retiring" : "active";
-  const inlineBlob = pack.inline_bytes ? toSqlBlob(base64ToBytes(pack.inline_bytes)) : null;
+  const inlineBlob =
+    pack.inline_bytes !== undefined && pack.inline_bytes !== null
+      ? toSqlBlob(base64ToBytes(pack.inline_bytes))
+      : null;
   sql.exec(
     "INSERT OR REPLACE INTO git_packs (pack_id, level, byte_size, object_count, inline_bytes, state, retiring_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     pack.pack_id,
@@ -354,41 +383,54 @@ export function applyGitPush(
       .toArray();
     const currentOid = rows[0] ? fromSqlBlob(rows[0].oid) : null;
 
-    if (update.transition.kind === "create") {
-      if (currentOid !== null) {
-        throw PortBridgeError.casConflict(
-          `ref ${update.name} already exists at ${bytesToHex(currentOid)}`,
+    switch (update.transition.kind) {
+      case "create": {
+        if (currentOid !== null) {
+          throw PortBridgeError.casConflict(
+            `ref ${update.name} already exists at ${bytesToHex(currentOid)}`,
+          );
+        }
+        const newOid = hexToBytes(update.transition.new);
+        sql.exec(
+          "INSERT INTO git_refs (name, oid, updated_at) VALUES (?, ?, ?)",
+          update.name,
+          toSqlBlob(newOid),
+          now,
+        );
+        break;
+      }
+      case "advance": {
+        const expectedOld = hexToBytes(update.transition.old);
+        if (currentOid === null || !bytesEqual(currentOid, expectedOld)) {
+          throw PortBridgeError.casConflict(
+            `ref ${update.name} expected ${update.transition.old}, found ${currentOid ? bytesToHex(currentOid) : "none"}`,
+          );
+        }
+        const newOid = hexToBytes(update.transition.new);
+        sql.exec(
+          "UPDATE git_refs SET oid = ?, updated_at = ? WHERE name = ?",
+          toSqlBlob(newOid),
+          now,
+          update.name,
+        );
+        break;
+      }
+      case "delete": {
+        const expectedOld = hexToBytes(update.transition.old);
+        if (currentOid === null || !bytesEqual(currentOid, expectedOld)) {
+          throw PortBridgeError.casConflict(
+            `ref ${update.name} delete expected ${update.transition.old}, found ${currentOid ? bytesToHex(currentOid) : "none"}`,
+          );
+        }
+        sql.exec("DELETE FROM git_refs WHERE name = ?", update.name);
+        break;
+      }
+      default: {
+        const unknownTransition: never = update.transition;
+        throw PortBridgeError.invalidInput(
+          `unknown RefTransition kind: ${JSON.stringify(unknownTransition)}`,
         );
       }
-      const newOid = hexToBytes(update.transition.new);
-      sql.exec(
-        "INSERT INTO git_refs (name, oid, updated_at) VALUES (?, ?, ?)",
-        update.name,
-        toSqlBlob(newOid),
-        now,
-      );
-    } else if (update.transition.kind === "advance") {
-      const expectedOld = hexToBytes(update.transition.old);
-      if (currentOid === null || !bytesEqual(currentOid, expectedOld)) {
-        throw PortBridgeError.casConflict(
-          `ref ${update.name} expected ${update.transition.old}, found ${currentOid ? bytesToHex(currentOid) : "none"}`,
-        );
-      }
-      const newOid = hexToBytes(update.transition.new);
-      sql.exec(
-        "UPDATE git_refs SET oid = ?, updated_at = ? WHERE name = ?",
-        toSqlBlob(newOid),
-        now,
-        update.name,
-      );
-    } else {
-      const expectedOld = hexToBytes(update.transition.old);
-      if (currentOid === null || !bytesEqual(currentOid, expectedOld)) {
-        throw PortBridgeError.casConflict(
-          `ref ${update.name} delete expected ${update.transition.old}, found ${currentOid ? bytesToHex(currentOid) : "none"}`,
-        );
-      }
-      sql.exec("DELETE FROM git_refs WHERE name = ?", update.name);
     }
   }
 
@@ -460,7 +502,7 @@ export function queryCommits(sql: SqlStorage, query: CommitGraphQueryDto): Commi
   const limit = Math.max(1, Math.floor(query.limit));
   const cursorHex = query.cursor ?? null;
 
-  if (query.tip !== null) {
+  if (query.tip !== null && query.tip !== undefined) {
     const heap = new CommitMaxHeap();
     const visited = new Set<string>();
     let arrival = 0;
@@ -501,28 +543,43 @@ export function queryCommits(sql: SqlStorage, query: CommitGraphQueryDto): Commi
     return { commits: page.items, next_cursor: page.nextCursor };
   }
 
-  const rows = sql
-    .exec<SqlCommitRow>(
-      "SELECT oid, tree_oid, parents, author_time, committer_time, author_line, summary FROM git_commits ORDER BY committer_time DESC, oid ASC",
-    )
-    .toArray();
-
-  let pastCursor = cursorHex === null;
-  const collected: CommitRowDto[] = [];
-  for (const raw of rows) {
-    const row = decodeCommitRow(raw);
-    if (!pastCursor) {
-      if (cursorHex === row.oid) {
-        pastCursor = true;
-      }
-      continue;
+  let rows: SqlCommitRow[];
+  if (cursorHex === null) {
+    rows = sql
+      .exec<SqlCommitRow>(
+        "SELECT oid, tree_oid, parents, author_time, committer_time, author_line, summary FROM git_commits ORDER BY committer_time DESC, oid ASC LIMIT ?",
+        limit + 1,
+      )
+      .toArray();
+  } else {
+    let cursorOidBytes: Uint8Array;
+    try {
+      cursorOidBytes = toSqlBlob(hexToBytes(cursorHex));
+    } catch {
+      return { commits: [], next_cursor: null };
     }
-    collected.push(row);
-    if (collected.length > limit) {
-      break;
+    const cursorRow = sql
+      .exec<{ committer_time: number }>(
+        "SELECT committer_time FROM git_commits WHERE oid = ?",
+        cursorOidBytes,
+      )
+      .toArray()[0];
+    if (!cursorRow) {
+      return { commits: [], next_cursor: null };
     }
+    rows = sql
+      .exec<SqlCommitRow>(
+        "SELECT oid, tree_oid, parents, author_time, committer_time, author_line, summary FROM git_commits WHERE (committer_time < ? OR (committer_time = ? AND oid > ?)) ORDER BY committer_time DESC, oid ASC LIMIT ?",
+        cursorRow.committer_time,
+        cursorRow.committer_time,
+        cursorOidBytes,
+        limit + 1,
+      )
+      .toArray();
   }
-  const page = paginateLimitPlusOne(collected, limit, (c) => c.oid);
+
+  const commits = rows.map(decodeCommitRow);
+  const page = paginateLimitPlusOne(commits, limit, (c) => c.oid);
   return { commits: page.items, next_cursor: page.nextCursor };
 }
 

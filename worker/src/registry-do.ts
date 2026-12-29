@@ -1,78 +1,20 @@
 import { DurableObject } from "cloudflare:workers";
+import registryInitSql from "../../sql/registry/0001_init.sql?raw";
 import {
   admitJtiInTable,
+  applyMigrationsInTransaction,
   mergeRepoPatch,
   nowUnixSecs,
   paginateLimitPlusOne,
   parseRepoRow,
   type RepoRow,
+  type SchemaMigration,
 } from "./do-util.js";
 import { PortBridgeError, errJson, okJson } from "./errors.js";
 import type { HostedRepoDto, RepoPatchDto } from "./types.js";
 
-const SCHEMA_STATEMENTS: readonly string[] = [
-  `CREATE TABLE IF NOT EXISTS repos (
-    did TEXT PRIMARY KEY,
-    owner TEXT NOT NULL,
-    rkey TEXT NOT NULL,
-    name TEXT NOT NULL,
-    object_format TEXT NOT NULL CHECK (object_format IN ('sha1', 'sha256')),
-    visibility TEXT NOT NULL DEFAULT 'public' CHECK (visibility IN ('public', 'private')),
-    contribution_policy TEXT NOT NULL DEFAULT 'anyone' CHECK (contribution_policy IN ('anyone', 'collaborators', 'members')),
-    default_branch TEXT NOT NULL DEFAULT 'main',
-    description TEXT,
-    created_at INTEGER NOT NULL,
-    UNIQUE(owner, rkey)
-  )`,
-  `CREATE INDEX IF NOT EXISTS repos_owner_name ON repos (owner, name)`,
-  `CREATE TABLE IF NOT EXISTS deleted_repos (
-    did TEXT PRIMARY KEY,
-    deleted_at INTEGER NOT NULL
-  )`,
-  `CREATE TABLE IF NOT EXISTS knot_jti (
-    issuer TEXT NOT NULL,
-    jti TEXT NOT NULL,
-    expires_micros INTEGER NOT NULL,
-    PRIMARY KEY (issuer, jti)
-  )`,
-  `CREATE TABLE IF NOT EXISTS invite_codes (
-    code TEXT PRIMARY KEY,
-    created_by TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    expires_at INTEGER,
-    max_uses INTEGER NOT NULL,
-    uses INTEGER NOT NULL DEFAULT 0,
-    revoked INTEGER NOT NULL DEFAULT 0
-  )`,
-  `CREATE TABLE IF NOT EXISTS members (
-    did TEXT PRIMARY KEY,
-    invited_by TEXT,
-    created_at INTEGER NOT NULL
-  )`,
-  `CREATE TABLE IF NOT EXISTS blocked_accounts (
-    did TEXT PRIMARY KEY,
-    reason TEXT,
-    created_at INTEGER NOT NULL
-  )`,
-  `CREATE TABLE IF NOT EXISTS key_reservations (
-    repo_did TEXT PRIMARY KEY,
-    owner TEXT NOT NULL,
-    rkey TEXT NOT NULL,
-    signing_key_multibase TEXT NOT NULL,
-    expires_at INTEGER NOT NULL
-  )`,
-  `CREATE TABLE IF NOT EXISTS notify_targets (
-    service TEXT NOT NULL,
-    endpoint TEXT NOT NULL,
-    token_hash TEXT,
-    registered_at INTEGER NOT NULL,
-    PRIMARY KEY (service, endpoint)
-  )`,
-  `CREATE TABLE IF NOT EXISTS repo_storage_usage (
-    repo_did TEXT PRIMARY KEY,
-    total_bytes INTEGER NOT NULL DEFAULT 0,
-    updated_at INTEGER NOT NULL
-  )`,
+export const REGISTRY_MIGRATIONS: readonly SchemaMigration[] = [
+  { version: 1, sql: registryInitSql },
 ];
 
 interface RepoListPageDto {
@@ -150,9 +92,7 @@ export class RegistryDO extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     void ctx.blockConcurrencyWhile(async () => {
-      for (const stmt of SCHEMA_STATEMENTS) {
-        this.ctx.storage.sql.exec(stmt);
-      }
+      applyMigrationsInTransaction(this.ctx.storage, REGISTRY_MIGRATIONS);
     });
   }
 
@@ -229,9 +169,11 @@ export class RegistryDO extends DurableObject<Env> {
           return okJson(this.handleIsBlocked((payload as { did: string }).did));
         case "listBlocked":
           return okJson(this.handleListBlocked());
-        case "putReservation":
-          this.handlePutReservation(payload as KeyReservationDto);
+        case "putReservation": {
+          const p = payload as { reservation: KeyReservationDto; now_secs: number };
+          this.handlePutReservation(p.reservation, p.now_secs);
           return okJson(null);
+        }
         case "takeReservation": {
           const p = payload as { repo_did: string; owner: string; now: number };
           return okJson(this.queryReservation(p.repo_did, p.now, p.owner));
@@ -482,8 +424,9 @@ export class RegistryDO extends DurableObject<Env> {
       .toArray();
   }
 
-  private handlePutReservation(reservation: KeyReservationDto): void {
+  private handlePutReservation(reservation: KeyReservationDto, nowSecs: number): void {
     this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec("DELETE FROM key_reservations WHERE expires_at <= ?", nowSecs);
       const existing = this.ctx.storage.sql
         .exec<{ owner: string; expires_at: number }>(
           "SELECT owner, expires_at FROM key_reservations WHERE repo_did = ?",
@@ -491,17 +434,10 @@ export class RegistryDO extends DurableObject<Env> {
         )
         .toArray()[0];
 
-      if (existing && existing.owner !== reservation.owner) {
-        const wallNow = nowUnixSecs();
-        const stillActive =
-          reservation.expires_at > wallNow
-            ? existing.expires_at > wallNow
-            : existing.expires_at > 0;
-        if (stillActive) {
-          throw PortBridgeError.alreadyExists(
-            `repository DID ${reservation.repo_did} is already reserved`,
-          );
-        }
+      if (existing && existing.owner !== reservation.owner && existing.expires_at > nowSecs) {
+        throw PortBridgeError.alreadyExists(
+          `repository DID ${reservation.repo_did} is already reserved`,
+        );
       }
 
       this.ctx.storage.sql.exec(

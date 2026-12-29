@@ -5,12 +5,46 @@ import { bytesToBase64, fromSqlBlob } from "../encoding.js";
 import type { RpcEnvelope } from "../errors.js";
 import type { HostedRepoDto } from "../types.js";
 import { wasmRunRepoCompaction } from "../wasm-runtime.js";
+import { markOutboxDelivered } from "./atproto-store.js";
 import { packObjectKey } from "./git-store.js";
 
 const MAX_OUTBOX_BACKOFF_SECS = 3600;
+const COMPACTION_BASE_BACKOFF_SECS = 30;
+const MAX_COMPACTION_BACKOFF_SECS = 3600;
 const RETIRED_PACK_RETRY_BACKOFF_SECS = 60;
 const OUTBOX_ALARM_BATCH = 64;
 const RETIRED_PACK_ALARM_BATCH = 128;
+
+export const COMPACTION_RETRY_KEY = "_compaction_retry_attempts";
+
+async function scheduleCompactionRetry(
+  storage: DurableObjectStorage,
+  now: number,
+  repoDid: string,
+  reason: string,
+): Promise<void> {
+  const prevAttempts = (await storage.get<number>(COMPACTION_RETRY_KEY)) ?? 0;
+  const nextAttempts = prevAttempts + 1;
+  const backoffSecs = Math.min(
+    MAX_COMPACTION_BACKOFF_SECS,
+    COMPACTION_BASE_BACKOFF_SECS * (1 << Math.min(nextAttempts - 1, 8)),
+  );
+  const nextRetryAt = now + backoffSecs;
+  await storage.put(COMPACTION_RETRY_KEY, nextAttempts);
+  storage.sql.exec(
+    "INSERT OR REPLACE INTO compaction_schedule (id, scheduled_at) VALUES (1, ?)",
+    nextRetryAt,
+  );
+  console.error(
+    JSON.stringify({
+      event: "repo_do_compaction_retry_scheduled",
+      repo: repoDid,
+      attempts: nextAttempts,
+      next_retry_at: nextRetryAt,
+      reason,
+    }),
+  );
+}
 
 export async function scheduleNextAlarm(storage: DurableObjectStorage): Promise<void> {
   const outboxMin = storage.sql
@@ -90,7 +124,7 @@ export async function runRepoAlarm(
         if ("err" in parsed) {
           throw new Error("message" in parsed.err ? parsed.err.message : parsed.err.code);
         }
-        storage.sql.exec("UPDATE outbox SET delivered = 1 WHERE rev = ?", entry.rev);
+        markOutboxDelivered(storage.sql, entry.rev);
       } catch (err) {
         const nextAttempts = entry.attempts + 1;
         const backoffSecs = Math.min(MAX_OUTBOX_BACKOFF_SECS, 1 << Math.min(nextAttempts, 12));
@@ -115,8 +149,10 @@ export async function runRepoAlarm(
     }
   }
 
-  // 2. Run due LSM packfile compaction via WASM (or offload.ts when configured)
-  //    BEFORE clearing the due schedule row, while preserving non-looping discipline.
+  // 2. Run due LSM packfile compaction via WASM (or offload.ts when configured).
+  //    Only clear `compaction_schedule` after compaction succeeds (or when no
+  //    active packs exist); on failure or missing signing key, reschedule with
+  //    exponential backoff instead of dropping compaction.
   const dueCompaction = storage.sql
     .exec<{ scheduled_at: number }>(
       "SELECT scheduled_at FROM compaction_schedule WHERE id = 1 AND scheduled_at <= ?",
@@ -129,50 +165,60 @@ export async function runRepoAlarm(
       storage.sql
         .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM git_packs WHERE state = 'active'")
         .toArray()[0]?.cnt ?? 0;
-    const signingKeyHex = env.KNOT_SIGNING_KEY_HEX?.trim();
 
-    if (activePackCount > 0 && signingKeyHex) {
-      try {
-        const configJson = JSON.stringify(buildKnotConfig(env));
-        const bridge = createHostBridge(env, {
-          localRepo: {
-            repoDid: meta.did,
-            rpc: localRpc,
-          },
-        });
-        const summary = await wasmRunRepoCompaction(meta.did, configJson, signingKeyHex, bridge);
-        console.log(
-          JSON.stringify({
-            event: "repo_do_compaction_completed",
-            repo: meta.did,
-            new_pack_id: summary.new_pack_id ?? null,
-            packs_merged: summary.packs_merged,
-            packs_retired: summary.packs_retired,
-            objects_kept: summary.objects_kept,
-            objects_pruned: summary.objects_pruned,
-            bytes_written: summary.bytes_written,
-            bytes_reclaimed: summary.bytes_reclaimed,
-          }),
+    if (activePackCount === 0) {
+      storage.sql.exec("DELETE FROM compaction_schedule WHERE scheduled_at <= ?", now);
+      await storage.delete(COMPACTION_RETRY_KEY);
+    } else {
+      const signingKeyHex = env.PRUSIK_SIGNING_KEY_HEX?.trim();
+      if (!signingKeyHex) {
+        await scheduleCompactionRetry(
+          storage,
+          now,
+          meta.did,
+          "PRUSIK_SIGNING_KEY_HEX secret is not configured",
         );
-      } catch (err) {
-        console.error(
-          JSON.stringify({
-            event: "repo_do_compaction_failed",
-            repo: meta.did,
-            error: err instanceof Error ? err.message : String(err),
-          }),
-        );
+      } else {
+        try {
+          const configJson = JSON.stringify(buildKnotConfig(env));
+          const bridge = createHostBridge(env, {
+            localRepo: {
+              repoDid: meta.did,
+              rpc: localRpc,
+            },
+          });
+          const summary = await wasmRunRepoCompaction(meta.did, configJson, signingKeyHex, bridge);
+          storage.sql.exec("DELETE FROM compaction_schedule WHERE scheduled_at <= ?", now);
+          await storage.delete(COMPACTION_RETRY_KEY);
+          console.log(
+            JSON.stringify({
+              event: "repo_do_compaction_completed",
+              repo: meta.did,
+              new_pack_id: summary.new_pack_id ?? null,
+              packs_merged: summary.packs_merged,
+              packs_retired: summary.packs_retired,
+              objects_kept: summary.objects_kept,
+              objects_pruned: summary.objects_pruned,
+              bytes_written: summary.bytes_written,
+              bytes_reclaimed: summary.bytes_reclaimed,
+            }),
+          );
+        } catch (err) {
+          await scheduleCompactionRetry(
+            storage,
+            now,
+            meta.did,
+            err instanceof Error ? err.message : String(err),
+          );
+        }
       }
     }
-
-    // Always clear due schedule rows so alarm() never loops on past schedules.
-    storage.sql.exec("DELETE FROM compaction_schedule WHERE scheduled_at <= ?", now);
   }
 
   // 3. Delete retired packs past `retiring_at <= now` from R2 and SQLite.
   const retiredPacks = storage.sql
     .exec<{ pack_id: string; inline_bytes: ArrayBuffer | null }>(
-      "SELECT pack_id, inline_bytes FROM git_packs WHERE state = 'retiring' AND retiring_at IS NOT NULL AND retiring_at <= ? ORDER BY retiring_at ASC LIMIT ?",
+      "SELECT pack_id, inline_bytes FROM git_packs WHERE state = 'retiring' AND retiring_at IS NOT NULL AND retiring_at <= ? ORDER BY retiring_at ASC, pack_id ASC LIMIT ?",
       now,
       RETIRED_PACK_ALARM_BATCH,
     )
@@ -189,8 +235,13 @@ export async function runRepoAlarm(
       }
       storage.transactionSync(() => {
         for (const pack of retiredPacks) {
-          storage.sql.exec("DELETE FROM git_packs WHERE pack_id = ?", pack.pack_id);
-          storage.sql.exec("DELETE FROM git_objects WHERE pack_id = ?", pack.pack_id);
+          const cursor = storage.sql.exec(
+            "DELETE FROM git_packs WHERE pack_id = ? AND state = 'retiring'",
+            pack.pack_id,
+          );
+          if (cursor.rowsWritten > 0) {
+            storage.sql.exec("DELETE FROM git_objects WHERE pack_id = ?", pack.pack_id);
+          }
         }
       });
     } catch (err) {

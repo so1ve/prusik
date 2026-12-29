@@ -2,8 +2,16 @@ import { BlockList, isIP } from "node:net";
 import { PortBridgeError } from "./errors.js";
 import { readBoundedBody } from "./streams.js";
 
-const DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+export const DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+export const MAX_WORKER_RESPONSE_BYTES = 64 * 1024 * 1024;
 const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
+
+export function resolveMaxResponseBytes(requested?: number | null): number {
+  if (typeof requested !== "number" || !Number.isFinite(requested) || requested < 0) {
+    return DEFAULT_MAX_RESPONSE_BYTES;
+  }
+  return Math.min(MAX_WORKER_RESPONSE_BYTES, Math.floor(requested));
+}
 
 interface SsrfGuardOptions {
   /**
@@ -137,7 +145,7 @@ export async function guardedHttpFetch(
   opts: GuardedFetchOptions = {},
 ): Promise<OutboundHttpResponse> {
   const url = assertAllowedOutboundUrl(req.url, opts);
-  const maxBytes = opts.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
+  const maxBytes = resolveMaxResponseBytes(opts.maxResponseBytes);
   const timeoutMs = opts.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
 
   const headers = new Headers();

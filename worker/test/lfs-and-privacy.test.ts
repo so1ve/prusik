@@ -1,26 +1,23 @@
 import { SELF } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { bytesToHex } from "../src/encoding.js";
-import type { RpcEnvelope } from "../src/errors.js";
 import type { OutboxEntryDto } from "../src/repo/atproto-store.js";
 import {
+  TEST_BASE,
+  TEST_KNOT_DID,
   basicAuth,
-  buildCommitPayload,
-  buildPackfile,
-  buildReceivePackBody,
-  buildTreePayload,
+  createRepo,
+  createRepoAndPush,
   createTestAccount,
   fetchWithEnv,
-  hashGitObject,
   installMockPlc,
-  nullOidHex,
+  parseEnvelope,
+  postSignedXrpc,
   sha256,
   type TestAccount,
 } from "./helpers.js";
 
-const BASE = "https://knot.test.local";
-const KNOT_DID = "did:web:knot.test.local";
 const LFS_MEDIA_TYPE = "application/vnd.git-lfs+json";
 const TEXT_ENCODER = new TextEncoder();
 
@@ -31,70 +28,35 @@ describe("Private Repo Zero-Leak, Existence Oracle Closure, and Git LFS", () => 
   beforeAll(async () => {
     alice = await createTestAccount("did:plc:privowner0000000000000001", "priv-owner.test");
     stranger = await createTestAccount("did:plc:stranger00000000000000002", "stranger.test");
+  });
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
     installMockPlc([alice, stranger]);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   it("enforces zero firehose leaks and closes 401/404 existence oracle for private repos", async () => {
     const firehose = env.FIREHOSE_DO.getByName("global");
-    const seqBefore = (JSON.parse(await firehose.firehoseRpc("latestSeq", "{}")) as { ok: number }).ok;
+    const seqBefore = (JSON.parse(await firehose.firehoseRpc("latestSeq", "{}")) as { ok: number })
+      .ok;
 
-    // Create private repository
-    const createTok = await alice.mintJwt(KNOT_DID, "org.tangled.repo.createRepo");
-    const createResp = await SELF.fetch(`${BASE}/xrpc/org.tangled.repo.createRepo`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${createTok}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        name: "secret-repo",
-        private: true,
-      }),
+    // Create private repository and push initial commit
+    const { repoDid: privDid } = await createRepoAndPush(alice, {
+      name: "secret-repo",
+      private: true,
+      files: { "secret.txt": "top secret\n" },
+      message: "secret commit",
     });
-    expect(createResp.status).toBe(200);
-    const { did: privDid } = (await createResp.json()) as { did: string };
-
-    // Push a commit to the private repo
-    const blob = await hashGitObject("sha256", "blob", TEXT_ENCODER.encode("top secret\n"));
-    const tree = await hashGitObject(
-      "sha256",
-      "tree",
-      buildTreePayload([{ mode: "100644", name: "secret.txt", oidBytes: blob.oidBytes }]),
-    );
-    const commit = await hashGitObject(
-      "sha256",
-      "commit",
-      buildCommitPayload({ treeHex: tree.oidHex, message: "secret commit" }),
-    );
-    const pack = await buildPackfile("sha256", [
-      { kind: "object", obj: blob },
-      { kind: "object", obj: tree },
-      { kind: "object", obj: commit },
-    ]);
-    const pushTok = await alice.mintJwt(privDid, "org.tangled.git.receivePack");
-    const pushResp = await SELF.fetch(`${BASE}/${privDid}/git-receive-pack`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${pushTok}`,
-        "Content-Type": "application/x-git-receive-pack-request",
-      },
-      body: buildReceivePackBody(
-        [`${nullOidHex("sha256")} ${commit.oidHex} refs/heads/main`],
-        pack,
-      ),
-    });
-    expect(pushResp.status).toBe(200);
-    expect(await pushResp.text()).toContain("ok refs/heads/main");
 
     // Create a ticket inside the private repo as owner
-    const ticketTok = await alice.mintJwt(privDid, "com.atproto.repo.createRecord");
-    const ticketResp = await SELF.fetch(`${BASE}/xrpc/com.atproto.repo.createRecord`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${ticketTok}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
+    const ticketResp = await postSignedXrpc(
+      alice,
+      "com.atproto.repo.createRecord",
+      {
         repo: privDid,
         collection: "org.tangled.track.ticket",
         record: {
@@ -102,23 +64,25 @@ describe("Private Repo Zero-Leak, Existence Oracle Closure, and Git LFS", () => 
           title: "Confidential issue",
           state: "open",
         },
-      }),
-    });
+      },
+      { aud: privDid },
+    );
     expect(ticketResp.status).toBe(200);
 
     // ZERO Firehose frames emitted for private repo!
-    const seqAfter = (JSON.parse(await firehose.firehoseRpc("latestSeq", "{}")) as { ok: number }).ok;
+    const seqAfter = (JSON.parse(await firehose.firehoseRpc("latestSeq", "{}")) as { ok: number })
+      .ok;
     expect(seqAfter).toBe(seqBefore);
 
     // Public outboxPending on private RepoDO is strictly empty
     const repoStub = env.REPO_DO.getByName(privDid);
-    const pending = JSON.parse(
+    const pending = parseEnvelope<OutboxEntryDto[]>(
       await repoStub.rpc("outboxPending", JSON.stringify({ limit: 50 })),
-    ) as RpcEnvelope<OutboxEntryDto[]>;
+    );
     expect(pending).toEqual({ ok: [] });
 
     // sync.listRepos omits private repo
-    const listReposResp = await SELF.fetch(`${BASE}/xrpc/com.atproto.sync.listRepos`);
+    const listReposResp = await SELF.fetch(`${TEST_BASE}/xrpc/com.atproto.sync.listRepos`);
     expect(listReposResp.status).toBe(200);
     const listed = (await listReposResp.json()) as { repos: { did: string }[] };
     expect(listed.repos.some((r) => r.did === privDid)).toBe(false);
@@ -126,22 +90,26 @@ describe("Private Repo Zero-Leak, Existence Oracle Closure, and Git LFS", () => 
     // Existence oracle closure on Git Smart HTTP:
     // Anonymous request to private repo and nonexistent repo BOTH return identical 401 Basic challenge
     const fakeDid = "did:plc:doesnotexist0000000000000";
-    const anonPrivGit = await SELF.fetch(`${BASE}/${privDid}/info/refs?service=git-upload-pack`);
-    const anonMissingGit = await SELF.fetch(`${BASE}/${fakeDid}/info/refs?service=git-upload-pack`);
+    const anonPrivGit = await SELF.fetch(
+      `${TEST_BASE}/${privDid}/info/refs?service=git-upload-pack`,
+    );
+    const anonMissingGit = await SELF.fetch(
+      `${TEST_BASE}/${fakeDid}/info/refs?service=git-upload-pack`,
+    );
     expect(anonPrivGit.status).toBe(401);
     expect(anonMissingGit.status).toBe(401);
     expect(anonPrivGit.headers.get("WWW-Authenticate")).toBe('Basic realm="knot"');
     expect(anonMissingGit.headers.get("WWW-Authenticate")).toBe('Basic realm="knot"');
 
     // Authenticated stranger receives 404 (not 403) for both private repo and nonexistent repo
-    const strangerPrivTok = await stranger.mintJwt(KNOT_DID, "org.tangled.git.uploadPack");
+    const strangerPrivTok = await stranger.mintJwt(TEST_KNOT_DID, "org.tangled.git.uploadPack");
     const strangerPrivGit = await SELF.fetch(
-      `${BASE}/${privDid}/info/refs?service=git-upload-pack`,
+      `${TEST_BASE}/${privDid}/info/refs?service=git-upload-pack`,
       { headers: { Authorization: basicAuth("git", strangerPrivTok) } },
     );
-    const strangerMissingTok = await stranger.mintJwt(KNOT_DID, "org.tangled.git.uploadPack");
+    const strangerMissingTok = await stranger.mintJwt(TEST_KNOT_DID, "org.tangled.git.uploadPack");
     const strangerMissingGit = await SELF.fetch(
-      `${BASE}/${fakeDid}/info/refs?service=git-upload-pack`,
+      `${TEST_BASE}/${fakeDid}/info/refs?service=git-upload-pack`,
       { headers: { Authorization: basicAuth("git", strangerMissingTok) } },
     );
     expect(strangerPrivGit.status).toBe(404);
@@ -149,16 +117,16 @@ describe("Private Repo Zero-Leak, Existence Oracle Closure, and Git LFS", () => 
 
     // XRPC reads by anonymous & unauthorized stranger return 404 RepoNotFound (indistinguishable)
     const anonPrivTree = await SELF.fetch(
-      `${BASE}/xrpc/org.tangled.git.getTree?repo=${encodeURIComponent(privDid)}`,
+      `${TEST_BASE}/xrpc/org.tangled.git.getTree?repo=${encodeURIComponent(privDid)}`,
     );
     const anonMissingTree = await SELF.fetch(
-      `${BASE}/xrpc/org.tangled.git.getTree?repo=${encodeURIComponent(fakeDid)}`,
+      `${TEST_BASE}/xrpc/org.tangled.git.getTree?repo=${encodeURIComponent(fakeDid)}`,
     );
     expect(anonPrivTree.status).toBe(404);
     expect(anonMissingTree.status).toBe(404);
 
     // Owner authenticated read succeeds with Cache-Control: no-store and is NEVER stored in Edge Cache
-    const privBlobUrl = `${BASE}/xrpc/org.tangled.git.getBlob?repo=${encodeURIComponent(privDid)}&ref=main&path=secret.txt`;
+    const privBlobUrl = `${TEST_BASE}/xrpc/org.tangled.git.getBlob?repo=${encodeURIComponent(privDid)}&ref=main&path=secret.txt`;
     const ownerReadTok = await alice.mintJwt(privDid, "org.tangled.git.getBlob");
     const ownerBlob = await SELF.fetch(privBlobUrl, {
       headers: { Authorization: `Bearer ${ownerReadTok}` },
@@ -174,24 +142,14 @@ describe("Private Repo Zero-Leak, Existence Oracle Closure, and Git LFS", () => 
   });
 
   it("handles Git LFS Batch (knot-hosted fallback, zero-copy R2 GET + Range + 304, 422 mismatch, and R2 SigV4 presign)", async () => {
-    const createTok = await alice.mintJwt(KNOT_DID, "org.tangled.repo.createRepo");
-    const createResp = await SELF.fetch(`${BASE}/xrpc/org.tangled.repo.createRepo`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${createTok}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ name: "lfs-repo" }),
-    });
-    expect(createResp.status).toBe(200);
-    const { did: repoDid } = (await createResp.json()) as { did: string };
+    const { did: repoDid } = await createRepo(alice, { name: "lfs-repo" });
 
     const lfsPayload = TEXT_ENCODER.encode("large binary asset content for git lfs testing");
     const lfsOid = bytesToHex(await sha256(lfsPayload));
 
     // 1. Knot-hosted fallback (no R2 S3 presign secrets set)
     const upTok = await alice.mintJwt(repoDid, "org.tangled.git.receivePack");
-    const batchUpResp = await SELF.fetch(`${BASE}/${repoDid}/info/lfs/objects/batch`, {
+    const batchUpResp = await SELF.fetch(`${TEST_BASE}/${repoDid}/info/lfs/objects/batch`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${upTok}`,
@@ -217,7 +175,7 @@ describe("Private Repo Zero-Leak, Existence Oracle Closure, and Git LFS", () => 
     expect(batchUp.transfer).toBe("basic");
     expect(batchUp.objects[0]?.authenticated).toBeUndefined();
     const uploadHref = batchUp.objects[0]?.actions?.upload?.href;
-    expect(uploadHref).toBe(`${BASE}/${repoDid}/info/lfs/objects/${lfsOid}`);
+    expect(uploadHref).toBe(`${TEST_BASE}/${repoDid}/info/lfs/objects/${lfsOid}`);
 
     // 2. SHA-256 mismatch on PUT returns 422
     const badPutResp = await SELF.fetch(uploadHref!, {
@@ -242,7 +200,7 @@ describe("Private Repo Zero-Leak, Existence Oracle Closure, and Git LFS", () => 
     expect(goodPutResp.status).toBe(200);
 
     // 4. Download batch + zero-copy R2 GET + Range 206 + If-None-Match 304
-    const batchDownResp = await SELF.fetch(`${BASE}/${repoDid}/info/lfs/objects/batch`, {
+    const batchDownResp = await SELF.fetch(`${TEST_BASE}/${repoDid}/info/lfs/objects/batch`, {
       method: "POST",
       headers: {
         Accept: LFS_MEDIA_TYPE,
@@ -260,7 +218,7 @@ describe("Private Repo Zero-Leak, Existence Oracle Closure, and Git LFS", () => 
     };
     expect(batchDown.objects[0]?.authenticated).toBe(true);
     const downloadHref = batchDown.objects[0]?.actions?.download?.href!;
-    expect(downloadHref).toBe(`${BASE}/${repoDid}/info/lfs/objects/${lfsOid}`);
+    expect(downloadHref).toBe(`${TEST_BASE}/${repoDid}/info/lfs/objects/${lfsOid}`);
 
     const getObjResp = await SELF.fetch(downloadHref);
     expect(getObjResp.status).toBe(200);
@@ -286,14 +244,14 @@ describe("Private Repo Zero-Leak, Existence Oracle Closure, and Git LFS", () => 
     // 5. R2 WebCrypto SigV4 presigned URL mode when S3 credentials are provided
     const presignEnv: Env = {
       ...env,
-      R2_ACCOUNT_ID: "abcdef0123456789abcdef0123456789",
-      R2_ACCESS_KEY_ID: "test-r2-access-key",
-      R2_SECRET_ACCESS_KEY: "test-r2-secret-key",
-      R2_BUCKET_NAME: "prusik-objects",
+      PRUSIK_S3_ACCOUNT_ID: "abcdef0123456789abcdef0123456789",
+      PRUSIK_S3_ACCESS_KEY_ID: "test-r2-access-key",
+      PRUSIK_S3_SECRET_ACCESS_KEY: "test-r2-secret-key",
+      PRUSIK_S3_BUCKET: "prusik-objects",
     };
 
     const presignDownResp = await fetchWithEnv(
-      new Request(`${BASE}/${repoDid}/info/lfs/objects/batch`, {
+      new Request(`${TEST_BASE}/${repoDid}/info/lfs/objects/batch`, {
         method: "POST",
         headers: {
           Accept: LFS_MEDIA_TYPE,

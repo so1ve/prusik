@@ -1,8 +1,16 @@
 import { DurableObject } from "cloudflare:workers";
-import { admitJtiInTable, mergeRepoPatch, parseRepoRow, type RepoRow } from "./do-util.js";
+import repoInitSql from "../../sql/repo/0001_init.sql?raw";
+import {
+  admitJtiInTable,
+  applyMigrationsInTransaction,
+  mergeRepoPatch,
+  parseRepoRow,
+  type RepoRow,
+  type SchemaMigration,
+} from "./do-util.js";
 import { hexToBytes } from "./encoding.js";
 import { PortBridgeError, errJson, okJson } from "./errors.js";
-import { runRepoAlarm, scheduleNextAlarm } from "./repo/alarm.js";
+import { COMPACTION_RETRY_KEY, runRepoAlarm, scheduleNextAlarm } from "./repo/alarm.js";
 import {
   applyRecordWrites,
   exportCar,
@@ -15,6 +23,7 @@ import {
   listBlobs,
   listCollections,
   listPrivateOps,
+  listRecordCids,
   listRecords,
   listSocialEntries,
   loadAllRecords,
@@ -36,6 +45,7 @@ import {
   exportGitSnapshot,
   getCommit,
   isRetiringPackState,
+  loadPackHeaders,
   loadPacks,
   loadRefSnapshot,
   lookupObjects,
@@ -118,192 +128,25 @@ interface StorageUsageDto {
   blob_bytes: number;
 }
 
-const SCHEMA_STATEMENTS: readonly string[] = [
-  `CREATE TABLE IF NOT EXISTS repo_meta (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    did TEXT NOT NULL,
-    owner TEXT NOT NULL,
-    rkey TEXT NOT NULL,
-    name TEXT NOT NULL,
-    object_format TEXT NOT NULL CHECK (object_format IN ('sha1', 'sha256')),
-    visibility TEXT NOT NULL DEFAULT 'public' CHECK (visibility IN ('public', 'private')),
-    contribution_policy TEXT NOT NULL DEFAULT 'anyone' CHECK (contribution_policy IN ('anyone', 'collaborators', 'members')),
-    default_branch TEXT NOT NULL DEFAULT 'main',
-    description TEXT,
-    created_at INTEGER NOT NULL
-  )`,
-  `CREATE TABLE IF NOT EXISTS git_refs (
-    name TEXT PRIMARY KEY,
-    oid BLOB NOT NULL,
-    updated_at INTEGER NOT NULL
-  )`,
-  `CREATE TABLE IF NOT EXISTS git_packs (
-    pack_id TEXT PRIMARY KEY,
-    level INTEGER NOT NULL DEFAULT 0,
-    byte_size INTEGER NOT NULL,
-    object_count INTEGER NOT NULL,
-    inline_bytes BLOB,
-    state TEXT NOT NULL CHECK (state IN ('active', 'retiring')),
-    retiring_at INTEGER,
-    created_at INTEGER NOT NULL
-  )`,
-  `CREATE TABLE IF NOT EXISTS git_objects (
-    oid BLOB PRIMARY KEY,
-    kind INTEGER NOT NULL,
-    pack_id TEXT NOT NULL,
-    pack_offset INTEGER NOT NULL,
-    compressed_len INTEGER NOT NULL,
-    uncompressed_len INTEGER NOT NULL,
-    delta_base BLOB
-  )`,
-  `CREATE INDEX IF NOT EXISTS git_objects_pack ON git_objects (pack_id)`,
-  `CREATE TABLE IF NOT EXISTS git_commits (
-    oid BLOB PRIMARY KEY,
-    tree_oid BLOB NOT NULL,
-    parents BLOB NOT NULL,
-    author_time INTEGER NOT NULL,
-    committer_time INTEGER NOT NULL,
-    author_line TEXT NOT NULL,
-    summary TEXT NOT NULL
-  )`,
-  `CREATE TABLE IF NOT EXISTS at_records (
-    collection TEXT NOT NULL,
-    rkey TEXT NOT NULL,
-    cid TEXT NOT NULL,
-    body BLOB NOT NULL,
-    PRIMARY KEY (collection, rkey)
-  )`,
-  `CREATE TABLE IF NOT EXISTS at_commit (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    cid TEXT NOT NULL,
-    rev TEXT NOT NULL,
-    data_cid TEXT NOT NULL,
-    body BLOB NOT NULL
-  )`,
-  `CREATE TABLE IF NOT EXISTS social_index (
-    collection TEXT NOT NULL,
-    rkey TEXT NOT NULL,
-    author TEXT NOT NULL,
-    parent TEXT,
-    erased INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (collection, rkey)
-  )`,
-  `CREATE TABLE IF NOT EXISTS private_leases (
-    indexer_did TEXT PRIMARY KEY,
-    expires_at INTEGER NOT NULL,
-    lease_seconds INTEGER NOT NULL DEFAULT 0,
-    notify_url TEXT,
-    lease_version INTEGER NOT NULL DEFAULT 1
-  )`,
-  `CREATE TABLE IF NOT EXISTS lease_counter (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    version INTEGER NOT NULL DEFAULT 0
-  )`,
-  `CREATE TABLE IF NOT EXISTS outbox (
-    rev TEXT PRIMARY KEY,
-    visibility TEXT NOT NULL,
-    frame BLOB NOT NULL,
-    delivered INTEGER NOT NULL DEFAULT 0,
-    attempts INTEGER NOT NULL DEFAULT 0,
-    next_retry_at INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL DEFAULT 0
-  )`,
-  `CREATE TABLE IF NOT EXISTS jti_seen (
-    issuer TEXT NOT NULL,
-    jti TEXT NOT NULL,
-    expires_micros INTEGER NOT NULL,
-    PRIMARY KEY (issuer, jti)
-  )`,
-  `CREATE TABLE IF NOT EXISTS blobs (
-    cid TEXT PRIMARY KEY,
-    mime_type TEXT NOT NULL,
-    size INTEGER NOT NULL,
-    rev TEXT,
-    created_at INTEGER NOT NULL
-  )`,
-  `CREATE TABLE IF NOT EXISTS lfs_objects (
-    oid TEXT PRIMARY KEY,
-    size INTEGER NOT NULL,
-    created_at INTEGER NOT NULL
-  )`,
-  `CREATE TABLE IF NOT EXISTS import_state (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    source_url TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('fetching', 'present', 'partial', 'failed')),
-    message TEXT,
-    updated_at INTEGER NOT NULL
-  )`,
-  `CREATE TABLE IF NOT EXISTS handover_state (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    target_knot TEXT NOT NULL,
-    target_url TEXT NOT NULL,
-    phase TEXT NOT NULL CHECK (phase IN ('none', 'pending', 'acked', 'completed', 'cancelled', 'quarantined')),
-    token_hash TEXT NOT NULL,
-    updated_at INTEGER NOT NULL
-  )`,
-  `CREATE TABLE IF NOT EXISTS compaction_schedule (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    scheduled_at INTEGER NOT NULL
-  )`,
-];
-
-const ALL_TABLES: readonly string[] = [
-  "repo_meta",
-  "git_refs",
-  "git_packs",
-  "git_objects",
-  "git_commits",
-  "at_records",
-  "at_commit",
-  "social_index",
-  "private_leases",
-  "lease_counter",
-  "outbox",
-  "jti_seen",
-  "blobs",
-  "lfs_objects",
-  "import_state",
-  "handover_state",
-  "compaction_schedule",
+export const REPO_MIGRATIONS: readonly SchemaMigration[] = [
+  { version: 1, sql: repoInitSql },
 ];
 
 /**
  * Per-repository SQLite Durable Object (`env.REPO_DO.getByName(repoDid)`).
  *
- * Mirrors `crates/prusik-server/src/sqlite_repo/` table-for-table
- * with atomic `transactionSync` CAS for pushes, ATProto records, and LSM
- * compaction swaps; strict public-only outbox filtering; WASM-delegated CAR
- * export; and alarm-driven outbox retry, LSM compaction, and retired R2 pack
- * garbage collection.
+ * Shares canonical SQL migrations (`sql/repo/0001_init.sql`) with
+ * `crates/prusik-server/src/sqlite_repo/`, with atomic `transactionSync` CAS
+ * for pushes, ATProto records, and LSM compaction swaps; strict public-only
+ * outbox filtering; WASM-delegated CAR export; and alarm-driven outbox retry,
+ * LSM compaction, and retired R2 pack garbage collection.
  */
 export class RepoDO extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     void ctx.blockConcurrencyWhile(async () => {
-      for (const stmt of SCHEMA_STATEMENTS) {
-        this.ctx.storage.sql.exec(stmt);
-      }
-      this.migrateSchema();
+      applyMigrationsInTransaction(this.ctx.storage, REPO_MIGRATIONS);
     });
-  }
-
-  private migrateSchema(): void {
-    const cols = new Set(
-      this.ctx.storage.sql
-        .exec<{ name: string }>("PRAGMA table_info(private_leases)")
-        .toArray()
-        .map((row) => row.name),
-    );
-    if (!cols.has("lease_seconds")) {
-      this.ctx.storage.sql.exec(
-        "ALTER TABLE private_leases ADD COLUMN lease_seconds INTEGER NOT NULL DEFAULT 0",
-      );
-    }
-    if (!cols.has("lease_version")) {
-      this.ctx.storage.sql.exec(
-        "ALTER TABLE private_leases ADD COLUMN lease_version INTEGER NOT NULL DEFAULT 1",
-      );
-    }
   }
 
   private loadRepoMeta(): HostedRepoDto | null {
@@ -353,6 +196,9 @@ export class RepoDO extends DurableObject<Env> {
         case "listPacks":
           this.requireRepoMeta();
           return okJson(loadPacks(sql));
+        case "listPackHeaders":
+          this.requireRepoMeta();
+          return okJson(loadPackHeaders(sql));
         case "getCommit":
           this.requireRepoMeta();
           return okJson(getCommit(sql, hexToBytes((payload as { oid: string }).oid)));
@@ -367,6 +213,8 @@ export class RepoDO extends DurableObject<Env> {
           return okJson(listRecords(sql, payload as ListRecordsQueryDto));
         case "allRecords":
           return okJson(loadAllRecords(sql));
+        case "listRecordCids":
+          return okJson(listRecordCids(sql));
         case "collections":
           return okJson(listCollections(sql));
         case "head":
@@ -510,10 +358,17 @@ export class RepoDO extends DurableObject<Env> {
 
   private async handleDeleteRepo(): Promise<void> {
     this.ctx.storage.transactionSync(() => {
-      for (const table of ALL_TABLES) {
-        this.ctx.storage.sql.exec(`DELETE FROM ${table}`);
+      const tables = this.ctx.storage.sql
+        .exec<{ name: string }>(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' AND name != '_schema_migrations'",
+        )
+        .toArray();
+      for (const { name } of tables) {
+        const quoted = `"${name.replace(/"/g, '""')}"`;
+        this.ctx.storage.sql.exec(`DELETE FROM ${quoted}`);
       }
     });
+    await this.ctx.storage.delete(COMPACTION_RETRY_KEY);
     await this.ctx.storage.deleteAlarm();
   }
 

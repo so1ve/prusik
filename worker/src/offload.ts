@@ -1,6 +1,7 @@
 import {
   isLoopbackFetchAllowed,
   resolveComputeOffloadUrl,
+  resolveComputePoolSize,
   resolveComputeSecret,
 } from "./config.js";
 import { bytesToBase64 } from "./encoding.js";
@@ -11,6 +12,7 @@ import type { ObjectFormatStr } from "./types.js";
 
 const DEFAULT_COMPUTE_TIMEOUT_MS = 290_000;
 const TEXT_DECODER = new TextDecoder();
+const TEXT_ENCODER = new TextEncoder();
 const STREAMING_RECEIVE_PACK_ENDPOINT = "/_internal/compute/receive-pack";
 
 const COMPUTE_ENDPOINTS: Record<string, string> = {
@@ -36,12 +38,66 @@ export interface StreamingReceivePackPlanDto {
   max_body_bytes: number;
 }
 
-function mapComputeHttpStatus(status: number, bodyBytes: Uint8Array): Error {
-  const preview = TEXT_DECODER.decode(bodyBytes).trim().slice(0, 256);
-  const message =
-    preview.length > 0
-      ? `compute endpoint returned HTTP ${status}: ${preview}`
-      : `compute endpoint returned HTTP ${status}`;
+/**
+ * Deterministically hashes `shardKey` into a bounded container pool slot
+ * (`compute-pool-0` .. `compute-pool-<poolSize-1>`) so bursts across many
+ * distinct repositories reuse warm `ComputeContainer` instances instead of
+ * exhausting `maxInstances`.
+ */
+export function computePoolShardName(shardKey: string, poolSize: number): string {
+  const boundedPool = Math.max(1, Math.floor(poolSize));
+  const bytes = TEXT_ENCODER.encode(shardKey);
+  let hash = 0x811c9dc5;
+  for (const byte of bytes) {
+    hash ^= byte;
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return `compute-pool-${hash % boundedPool}`;
+}
+
+export function extractComputeErrorDetails(
+  status: number,
+  bodyBytes: Uint8Array,
+): { message: string; limit: number | null } {
+  const rawText = TEXT_DECODER.decode(bodyBytes).trim();
+  if (rawText.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(rawText) as {
+        error?: unknown;
+        message?: unknown;
+        limit?: unknown;
+      };
+      const limit =
+        typeof parsed.limit === "number" && Number.isFinite(parsed.limit) && parsed.limit >= 0
+          ? Math.floor(parsed.limit)
+          : null;
+      if (typeof parsed.message === "string" && parsed.message.trim().length > 0) {
+        const msg = parsed.message.trim().slice(0, 256);
+        const errName =
+          typeof parsed.error === "string" && parsed.error.trim().length > 0
+            ? parsed.error.trim().slice(0, 64)
+            : null;
+        return {
+          message: errName ? `${errName}: ${msg}` : msg,
+          limit,
+        };
+      }
+    } catch {
+      // Fall back to raw text preview below.
+    }
+  }
+  const preview = rawText.slice(0, 256);
+  return {
+    message:
+      preview.length > 0
+        ? `compute endpoint returned HTTP ${status}: ${preview}`
+        : `compute endpoint returned HTTP ${status}`,
+    limit: null,
+  };
+}
+
+export function mapComputeHttpStatus(status: number, bodyBytes: Uint8Array): Error {
+  const { message, limit } = extractComputeErrorDetails(status, bodyBytes);
 
   if (status === 401 || status === 403) {
     return PortBridgeError.unauthorized(message);
@@ -56,6 +112,9 @@ function mapComputeHttpStatus(status: number, bodyBytes: Uint8Array): Error {
     return PortBridgeError.casConflict(message);
   }
   if (status === 413) {
+    return new PortBridgeError("too_large", message, { limit: limit ?? 0 });
+  }
+  if (status === 507) {
     return new PortBridgeError("quota_exceeded", message);
   }
   if (status === 503 || status === 504) {
@@ -99,7 +158,7 @@ async function postCompute(
     if (secret === null) {
       await cancelIfStream(body);
       throw PortBridgeError.unauthorized(
-        "COMPUTE_OFFLOAD_SECRET must be configured when COMPUTE_OFFLOAD_URL is set",
+        "PRUSIK_COMPUTE_SECRET must be configured when PRUSIK_COMPUTE_OFFLOAD_URL is set",
       );
     }
     const allowLoopback = isLoopbackFetchAllowed(env);
@@ -129,16 +188,38 @@ async function postCompute(
   }
 
   if (env.COMPUTE_CONTAINER !== undefined) {
-    const stub = env.COMPUTE_CONTAINER.getByName(shardKey);
+    if (secret === null) {
+      await cancelIfStream(body);
+      throw PortBridgeError.unauthorized(
+        "PRUSIK_COMPUTE_SECRET must be configured when COMPUTE_CONTAINER is bound",
+      );
+    }
+    let poolShard: string;
+    try {
+      poolShard = computePoolShardName(shardKey, resolveComputePoolSize(env));
+    } catch (err) {
+      await cancelIfStream(body);
+      throw err;
+    }
+    const stub = env.COMPUTE_CONTAINER.getByName(poolShard);
     try {
       return await stub.fetch(
         new Request(`http://container${endpointPath}`, {
           method: "POST",
           headers,
           body,
+          signal: AbortSignal.timeout(DEFAULT_COMPUTE_TIMEOUT_MS),
         }),
       );
     } catch (err) {
+      if (
+        err instanceof DOMException &&
+        (err.name === "TimeoutError" || err.name === "AbortError")
+      ) {
+        throw PortBridgeError.timeout(
+          `Cloudflare Container compute call timed out: ${err.message}`,
+        );
+      }
       throw PortBridgeError.unavailable(
         `Cloudflare Container compute call failed: ${err instanceof Error ? err.message : String(err)}`,
       );
@@ -151,7 +232,7 @@ async function postCompute(
 
 /**
  * Unified `HostBridge.computeRpc(method, payloadJson)` router supporting both:
- * - External HTTP compute offload (`COMPUTE_OFFLOAD_URL` + `COMPUTE_OFFLOAD_SECRET` Bearer,
+ * - External HTTP compute offload (`PRUSIK_COMPUTE_OFFLOAD_URL` + `PRUSIK_COMPUTE_SECRET` Bearer,
  *   enabling CF Free $0/mo + Google Cloud Run / AWS Lambda / self-hosted `prusik-server`), and
  * - Cloudflare Containers (`COMPUTE_CONTAINER` Durable Object binding, scale-to-zero).
  *
@@ -220,9 +301,9 @@ export async function handleComputeRpc(
 
 /**
  * Streams an incoming `git-receive-pack` body to the stateless compute endpoint
- * `POST /_internal/compute/receive-pack` on `COMPUTE_OFFLOAD_URL` (requiring
- * `COMPUTE_OFFLOAD_SECRET` Bearer auth + SSRF guard) or `COMPUTE_CONTAINER`
- * sharded by canonical `plan.repo_did`.
+ * `POST /_internal/compute/receive-pack` on `PRUSIK_COMPUTE_OFFLOAD_URL` (requiring
+ * `PRUSIK_COMPUTE_SECRET` Bearer auth + SSRF guard) or `COMPUTE_CONTAINER`
+ * sharded deterministically across the bounded `compute-pool-<0..poolSize-1>` pool.
  */
 export async function dispatchStreamingReceivePack(
   env: Env,

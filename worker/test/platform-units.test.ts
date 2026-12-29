@@ -4,7 +4,6 @@ import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { extractR2S3Credentials } from "../src/config.js";
 import { base64ToBytes, bytesToBase64, bytesToHex, hexToBytes } from "../src/encoding.js";
-import type { RpcEnvelope } from "../src/errors.js";
 import { R2ObjectStoreBridge, presignR2Url } from "../src/r2-bridge.js";
 import type { OutboxEntryDto } from "../src/repo/atproto-store.js";
 import type { PackMetaDto, RepoGitSnapshotDto } from "../src/repo/git-store.js";
@@ -15,26 +14,7 @@ import {
   readBoundedOrSpillStream,
 } from "../src/streams.js";
 import type { HostedRepoDto } from "../src/types.js";
-
-function parseEnvelope<T>(raw: string): RpcEnvelope<T> {
-  return JSON.parse(raw) as RpcEnvelope<T>;
-}
-
-function sampleRepo(did: string, overrides: Partial<HostedRepoDto> = {}): HostedRepoDto {
-  return {
-    did,
-    owner: "did:plc:alice000000000000000000000",
-    rkey: "prusik",
-    name: "Prusik",
-    object_format: "sha256",
-    visibility: "public",
-    contribution_policy: "anyone",
-    default_branch: "main",
-    description: "test repo",
-    created_at_secs: 1_700_000_000,
-    ...overrides,
-  };
-}
+import { parseEnvelope, sampleHostedRepo } from "./helpers.js";
 
 describe("Phase 1 platform drivers", () => {
   it("encoding helpers round-trip hex/base64 and strictly reject malformed hex", () => {
@@ -263,7 +243,7 @@ describe("Phase 1 platform drivers", () => {
     const repoDid = "did:plc:repodo00000000000000000001";
     const stub = env.REPO_DO.getByName(repoDid);
     const created = parseEnvelope<null>(
-      await stub.rpc("createRepo", JSON.stringify(sampleRepo(repoDid))),
+      await stub.rpc("createRepo", JSON.stringify(sampleHostedRepo(repoDid))),
     );
     expect("ok" in created).toBe(true);
 
@@ -409,12 +389,12 @@ describe("Phase 1 platform drivers", () => {
 
   it("RegistryDO enforces registry uniqueness, deleted tombstones, and JTI replay protection", async () => {
     const reg = env.REGISTRY_DO.getByName("global");
-    const r1 = sampleRepo("did:plc:reg00000000000000000000001");
+    const r1 = sampleHostedRepo("did:plc:reg00000000000000000000001");
     expect(parseEnvelope(await reg.registryRpc("registerRepo", JSON.stringify(r1)))).toEqual({
       ok: null,
     });
 
-    const dup = sampleRepo("did:plc:reg00000000000000000000002");
+    const dup = sampleHostedRepo("did:plc:reg00000000000000000000002");
     const dupRes = parseEnvelope(await reg.registryRpc("registerRepo", JSON.stringify(dup)));
     expect("err" in dupRes && dupRes.err.code).toBe("already_exists");
 
@@ -458,7 +438,7 @@ describe("Phase 1 platform drivers", () => {
     const repoDid = "did:plc:repodosnap0000000000000001";
     const stub = env.REPO_DO.getByName(repoDid);
     expect(
-      parseEnvelope(await stub.rpc("createRepo", JSON.stringify(sampleRepo(repoDid)))),
+      parseEnvelope(await stub.rpc("createRepo", JSON.stringify(sampleHostedRepo(repoDid)))),
     ).toEqual({ ok: null });
 
     const blobOid = "aa".repeat(32);

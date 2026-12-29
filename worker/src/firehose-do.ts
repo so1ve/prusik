@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
-import { nowUnixSecs } from "./do-util.js";
+import firehoseInitSql from "../../sql/firehose/0001_init.sql?raw";
+import { applyMigrationsInTransaction, nowUnixSecs, type SchemaMigration } from "./do-util.js";
 import { base64ToBytes, bytesToBase64, fromSqlBlob, toSqlBlob } from "./encoding.js";
 import { PortBridgeError, errJson, okJson } from "./errors.js";
 import {
@@ -9,25 +10,109 @@ import {
   stamp_firehose_frame,
 } from "./wasm-runtime.js";
 
-const SCHEMA_STATEMENTS: readonly string[] = [
-  `CREATE TABLE IF NOT EXISTS firehose_frames (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    repo_did TEXT NOT NULL,
-    rev TEXT NOT NULL,
-    bytes BLOB NOT NULL,
-    created_at INTEGER NOT NULL,
-    UNIQUE(repo_did, rev)
-  )`,
-  `CREATE INDEX IF NOT EXISTS firehose_created_at ON firehose_frames (created_at)`,
-  `CREATE TABLE IF NOT EXISTS firehose_meta (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    latest_seq INTEGER NOT NULL
-  )`,
+export const FIREHOSE_MIGRATIONS: readonly SchemaMigration[] = [
+  { version: 1, sql: firehoseInitSql },
 ];
 
 const DEFAULT_RETENTION_SECS = 72 * 60 * 60;
+export const MAX_RETAINED_BYTES = 128 * 1024 * 1024;
+export const MAX_SYNC_REPLAY_FRAMES = 2_000;
+export const MAX_SYNC_REPLAY_BYTES = 16 * 1024 * 1024;
+const PRUNE_BATCH_SIZE = 512;
 const WS_REPLAY_BATCH_SIZE = 1000;
 const WS_CLOSE_POLICY_VIOLATION = 1008;
+
+/**
+ * Enforces both age (`maxAgeSecs`) and total retained byte (`maxRetainedBytes`)
+ * caps on `firehose_frames`, pruning oldest frames first while always retaining
+ * `keepSeq`.
+ */
+export function pruneRetainedFirehoseFrames(
+  sql: SqlStorage,
+  nowSecs: number,
+  keepSeq: number,
+  maxAgeSecs = DEFAULT_RETENTION_SECS,
+  maxRetainedBytes = MAX_RETAINED_BYTES,
+): void {
+  const cutoff = Math.max(0, nowSecs - maxAgeSecs);
+  sql.exec("DELETE FROM firehose_frames WHERE created_at < ? AND seq < ?", cutoff, keepSeq);
+
+  let totalBytes =
+    sql
+      .exec<{ total: number }>(
+        "SELECT COALESCE(SUM(LENGTH(bytes)), 0) AS total FROM firehose_frames",
+      )
+      .toArray()[0]?.total ?? 0;
+
+  while (totalBytes > maxRetainedBytes) {
+    const batch = sql
+      .exec<{ seq: number; size: number }>(
+        "SELECT seq, LENGTH(bytes) AS size FROM firehose_frames WHERE seq < ? ORDER BY seq ASC LIMIT ?",
+        keepSeq,
+        PRUNE_BATCH_SIZE,
+      )
+      .toArray();
+    if (batch.length === 0) {
+      break;
+    }
+    let bytesToDrop = 0;
+    let cutoffSeq = batch[0]!.seq;
+    for (const row of batch) {
+      bytesToDrop += row.size;
+      cutoffSeq = row.seq;
+      if (totalBytes - bytesToDrop <= maxRetainedBytes) {
+        break;
+      }
+    }
+    sql.exec("DELETE FROM firehose_frames WHERE seq <= ?", cutoffSeq);
+    totalBytes -= bytesToDrop;
+  }
+}
+
+/**
+ * Computes a strictly bounded synchronous replay window ending at the latest
+ * retained frame so reconnecting with a deep backlog cannot lock `FirehoseDO`.
+ */
+export function planSyncReplayWindow(
+  sql: SqlStorage,
+  cursor: number,
+  maxFrames = MAX_SYNC_REPLAY_FRAMES,
+  maxBytes = MAX_SYNC_REPLAY_BYTES,
+): { startAfterSeq: number; truncated: boolean } {
+  const boundedFrames = Math.max(1, Math.floor(maxFrames));
+  const boundedBytes = Math.max(1, Math.floor(maxBytes));
+  const rows = sql
+    .exec<{ seq: number; size: number }>(
+      "SELECT seq, LENGTH(bytes) AS size FROM firehose_frames WHERE seq > ? ORDER BY seq DESC LIMIT ?",
+      cursor,
+      boundedFrames + 1,
+    )
+    .toArray();
+
+  if (rows.length === 0) {
+    return { startAfterSeq: cursor, truncated: false };
+  }
+
+  let truncated = rows.length > boundedFrames;
+  const scanCount = Math.min(rows.length, boundedFrames);
+  let accumBytes = 0;
+  let windowStartSeq = rows[0]!.seq;
+
+  for (let i = 0; i < scanCount; i++) {
+    const row = rows[i]!;
+    if (i > 0 && accumBytes + row.size > boundedBytes) {
+      truncated = true;
+      break;
+    }
+    accumBytes += row.size;
+    windowStartSeq = row.seq;
+  }
+
+  return {
+    startAfterSeq: truncated ? windowStartSeq - 1 : cursor,
+    truncated,
+  };
+}
 
 interface WsAttachment {
   lastSeq: number;
@@ -61,9 +146,7 @@ export class FirehoseDO extends DurableObject<Env> {
     super(ctx, env);
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
     void ctx.blockConcurrencyWhile(async () => {
-      for (const stmt of SCHEMA_STATEMENTS) {
-        this.ctx.storage.sql.exec(stmt);
-      }
+      applyMigrationsInTransaction(this.ctx.storage, FIREHOSE_MIGRATIONS);
     });
   }
 
@@ -167,15 +250,15 @@ export class FirehoseDO extends DurableObject<Env> {
         seq,
       );
 
-      const cutoff = Math.max(0, now - DEFAULT_RETENTION_SECS);
-      this.ctx.storage.sql.exec("DELETE FROM firehose_frames WHERE created_at < ?", cutoff);
-
       const stamped = stamp_firehose_frame(frameBytes, BigInt(seq));
       this.ctx.storage.sql.exec(
         "UPDATE firehose_frames SET bytes = ? WHERE seq = ?",
         toSqlBlob(stamped),
         seq,
       );
+
+      pruneRetainedFirehoseFrames(this.ctx.storage.sql, now, seq);
+
       return { seq, isNew: true as const, stamped };
     });
 
@@ -244,22 +327,27 @@ export class FirehoseDO extends DurableObject<Env> {
       }
 
       const oldest = this.oldestSeqSync();
-      if (oldest !== null && cursor < Math.max(0, oldest - 1)) {
-        const infoFrame = make_info_frame(
-          "OutdatedCursor",
-          `requested cursor ${cursor} is older than earliest retained sequence ${oldest}`,
-        );
+      const outdatedByRetention = oldest !== null && cursor < Math.max(0, oldest - 1);
+      const replayPlan = planSyncReplayWindow(this.ctx.storage.sql, cursor);
+      if (outdatedByRetention || replayPlan.truncated) {
+        const message = replayPlan.truncated
+          ? `requested cursor ${cursor} exceeds per-connect replay window; fast-forwarding to sequence ${replayPlan.startAfterSeq + 1}`
+          : `requested cursor ${cursor} is older than earliest retained sequence ${oldest}`;
+        const infoFrame = make_info_frame("OutdatedCursor", message);
         server.send(infoFrame);
       }
 
-      let lastSeq = cursor;
-      while (true) {
-        const batch = this.replayRawSync(lastSeq, WS_REPLAY_BATCH_SIZE);
+      let lastSeq = replayPlan.startAfterSeq;
+      let replayedCount = 0;
+      while (replayedCount < MAX_SYNC_REPLAY_FRAMES) {
+        const batchLimit = Math.min(WS_REPLAY_BATCH_SIZE, MAX_SYNC_REPLAY_FRAMES - replayedCount);
+        const batch = this.replayRawSync(lastSeq, batchLimit);
         for (const frame of batch) {
           server.send(frame.bytes);
           lastSeq = frame.seq;
+          replayedCount += 1;
         }
-        if (batch.length < WS_REPLAY_BATCH_SIZE) {
+        if (batch.length < batchLimit) {
           break;
         }
       }

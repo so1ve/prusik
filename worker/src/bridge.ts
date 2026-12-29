@@ -3,10 +3,11 @@ import {
   isComputeOffloadEnabled,
   isLoopbackFetchAllowed,
 } from "./config.js";
+import { nowUnixMicrosBigInt, randomBytes } from "./do-util.js";
 import { handleComputeRpc } from "./offload.js";
 import {
-  enqueueNotifyWriteRetry,
-  isNotifyWriteUrl,
+  enqueueSpaceNotifyRetry,
+  extractSpaceNotifyLxm,
   isRetryableStatus,
 } from "./queue.js";
 import {
@@ -16,13 +17,12 @@ import {
 } from "./r2-bridge.js";
 import { guardedHttpFetch } from "./ssrf.js";
 
-const MAX_GET_RANDOM_VALUES_BYTES = 65_536;
-
 interface RawHttpFetchRequest {
   method: string;
   url: string;
   headers: [string, string][];
   has_body: boolean;
+  max_response_bytes?: number | null;
 }
 
 /**
@@ -123,13 +123,11 @@ export function createHostBridge(env: Env, opts: HostBridgeOptions = {}): HostBr
       body: Uint8Array,
     ): Promise<{ status: number; headersJson: string; body: Uint8Array }> {
       const req = JSON.parse(reqJson) as RawHttpFetchRequest;
-      const notifyQueue =
-        env.NOTIFY_QUEUE !== undefined &&
-        req.method.toUpperCase() === "POST" &&
-        req.has_body &&
-        isNotifyWriteUrl(req.url)
-          ? env.NOTIFY_QUEUE
-          : undefined;
+      const notifyLxm =
+        env.NOTIFY_QUEUE !== undefined && req.method.toUpperCase() === "POST" && req.has_body
+          ? extractSpaceNotifyLxm(req.url)
+          : null;
+      const notifyQueue = notifyLxm !== null ? env.NOTIFY_QUEUE : undefined;
 
       try {
         const resp = await guardedHttpFetch(
@@ -139,10 +137,13 @@ export function createHostBridge(env: Env, opts: HostBridgeOptions = {}): HostBr
             headers: req.headers,
             body: req.has_body ? body : undefined,
           },
-          { allowLoopback },
+          {
+            allowLoopback,
+            maxResponseBytes: req.max_response_bytes ?? undefined,
+          },
         );
-        if (notifyQueue && isRetryableStatus(resp.status)) {
-          await enqueueNotifyWriteRetry(notifyQueue, req.url, req.headers, body);
+        if (notifyQueue && notifyLxm && isRetryableStatus(resp.status)) {
+          await enqueueSpaceNotifyRetry(notifyQueue, req.url, notifyLxm, req.headers, body);
         }
         return {
           status: resp.status,
@@ -150,25 +151,15 @@ export function createHostBridge(env: Env, opts: HostBridgeOptions = {}): HostBr
           body: resp.body,
         };
       } catch (err) {
-        if (notifyQueue) {
-          await enqueueNotifyWriteRetry(notifyQueue, req.url, req.headers, body);
+        if (notifyQueue && notifyLxm) {
+          await enqueueSpaceNotifyRetry(notifyQueue, req.url, notifyLxm, req.headers, body);
         }
         throw err;
       }
     },
 
-    nowUnixMicros(): bigint {
-      return BigInt(Date.now()) * 1000n;
-    },
-
-    randomBytes(len: number): Uint8Array {
-      const out = new Uint8Array(len);
-      for (let offset = 0; offset < len; offset += MAX_GET_RANDOM_VALUES_BYTES) {
-        const end = Math.min(offset + MAX_GET_RANDOM_VALUES_BYTES, len);
-        crypto.getRandomValues(out.subarray(offset, end));
-      }
-      return out;
-    },
+    nowUnixMicros: nowUnixMicrosBigInt,
+    randomBytes,
   };
 
   if (offloadEnabled) {

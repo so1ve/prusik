@@ -6,6 +6,7 @@ import {
   initSync,
   prepare_streaming_receive_pack,
   run_repo_compaction,
+  sign_service_jwt,
 } from "./wasm-pkg/prusik_wasm.js";
 import wasmModule from "./wasm-pkg/prusik_wasm_bg.wasm";
 
@@ -114,4 +115,14 @@ export async function wasmCommitStreamingReceivePack(
     signingKeyHex,
     bridge,
   )) as WasmHttpResponse;
+}
+
+export function wasmSignServiceJwt(
+  audience: string,
+  lxm: string,
+  configJson: string,
+  signingKeyHex: string,
+  bridge: Pick<HostBridge, "nowUnixMicros" | "randomBytes">,
+): string {
+  return sign_service_jwt(audience, lxm, configJson, signingKeyHex, bridge);
 }
