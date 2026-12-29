@@ -16,10 +16,15 @@ use prusik_server::{
     HttpComputeOffload, HttpLimits, NativeKnot, ObjectStoreAdapter, OsEntropy, S3Config, serve,
     serve_compute_only,
 };
+use prusik_ssh::{
+    HostKeySource, InProcessSshBackend, SshBackend, SshServerConfig, TrustedProxies,
+    load_or_generate_host_key, serve as serve_ssh,
+};
 use prusik_types::{
     AccountDid, AdmissionPolicy, ObjectFormat, ServiceDid, StorageQuota, lowercase_hex,
 };
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 use url::Url;
 
@@ -176,6 +181,32 @@ struct Cli {
     /// `createInviteCode`, `repairHandover`, and foster seed endpoints.
     #[arg(long, env = "PRUSIK_LEGACY_ADMIN_SECRET", hide_env_values = true)]
     legacy_admin_secret: Option<String>,
+
+    /// Optional shared HMAC-SHA256 secret authenticating internal transfer and
+    /// repo-access requests from `prusik-ssh-gateway`.
+    #[arg(long, env = "PRUSIK_SSH_GATEWAY_SECRET", hide_env_values = true)]
+    ssh_gateway_secret: Option<String>,
+
+    /// Optional address and port to bind the embedded Tangled 1.0 SSH listener
+    /// on (disabled when unset or when `--compute-only` is active).
+    #[arg(long, env = "PRUSIK_SSH_LISTEN")]
+    ssh_listen: Option<SocketAddr>,
+
+    /// OpenSSH/PEM-encoded SSH host private key string for the embedded SSH
+    /// server.
+    #[arg(long, env = "PRUSIK_SSH_HOST_KEY_PEM", hide_env_values = true)]
+    ssh_host_key_pem: Option<String>,
+
+    /// Path to the embedded SSH host private key file. Defaults to
+    /// `<data-dir>/ssh_host_ed25519` (auto-generated with mode `0600` when
+    /// missing) if `--ssh-listen` is set and `--ssh-host-key-pem` is unset.
+    #[arg(long, env = "PRUSIK_SSH_HOST_KEY_FILE")]
+    ssh_host_key_file: Option<PathBuf>,
+
+    /// Comma-separated list of trusted proxy IPs/CIDRs permitted to send PROXY
+    /// protocol v1 headers to the embedded SSH server.
+    #[arg(long, env = "PRUSIK_SSH_PROXY_PROTOCOL_FROM", value_delimiter = ',')]
+    ssh_proxy_protocol_from: Vec<String>,
 
     /// Comma-separated list of trusted indexer service DIDs allowed to hold
     /// private space read leases and register notify webhooks.
@@ -342,6 +373,11 @@ fn build_config(cli: &Cli) -> Result<KnotConfig, String> {
         .as_deref()
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    config.ssh_gateway_secret = cli
+        .ssh_gateway_secret
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     config.trusted_indexers = trusted_indexers;
     config.storage_quota = StorageQuota {
         max_repo_bytes: cli.quota_repo_bytes,
@@ -432,8 +468,34 @@ async fn shutdown_signal() {
     }
 }
 
+fn resolve_ssh_host_key_source(cli: &Cli) -> HostKeySource {
+    if let Some(pem) = cli
+        .ssh_host_key_pem
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        return HostKeySource::Pem(pem.to_owned());
+    }
+    let path = cli
+        .ssh_host_key_file
+        .clone()
+        .unwrap_or_else(|| cli.data_dir.join("ssh_host_ed25519"));
+    HostKeySource::File(path)
+}
+
+async fn wait_for_watch_shutdown(mut rx: watch::Receiver<bool>) {
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
 async fn run(cli: Cli) -> Result<(), String> {
     if cli.compute_only {
+        if cli.ssh_listen.is_some() {
+            tracing::warn!("ignoring --ssh-listen because --compute-only mode is active");
+        }
         let (state, storage_desc) = build_compute_only_state(&cli)?;
         let listener = TcpListener::bind(cli.listen)
             .await
@@ -493,11 +555,41 @@ async fn run(cli: Cli) -> Result<(), String> {
         .local_addr()
         .map_err(|e| format!("failed to inspect local bind addr: {e}"))?;
 
+    let ssh_setup = match cli.ssh_listen {
+        Some(ssh_addr) => {
+            let proxies = TrustedProxies::parse_entries(&cli.ssh_proxy_protocol_from)?;
+            let host_key_src = resolve_ssh_host_key_source(&cli);
+            let (host_key, ssh_key_source) =
+                load_or_generate_host_key(&host_key_src).map_err(|e| e.to_string())?;
+            let ssh_listener = TcpListener::bind(ssh_addr)
+                .await
+                .map_err(|e| format!("failed to bind SSH listener {ssh_addr}: {e}"))?;
+            let bound_ssh_addr = ssh_listener
+                .local_addr()
+                .map_err(|e| format!("failed to inspect SSH bind addr: {e}"))?;
+            let ssh_backend: Arc<dyn SshBackend> = Arc::new(
+                InProcessSshBackend::new(Arc::clone(&knot.service), cli.max_body_bytes)
+                    .map_err(|e| e.to_string())?,
+            );
+            let ssh_cfg = SshServerConfig::new(host_key).with_proxy_protocol_from(proxies);
+            Some((
+                ssh_listener,
+                bound_ssh_addr,
+                ssh_key_source,
+                ssh_backend,
+                ssh_cfg,
+            ))
+        }
+        None => None,
+    };
+
     tracing::info!(
         knot_did = %knot.service.knot_id(),
         public_key = %knot.signer.multikey(),
         key_source = %key_source,
         listen = %local_addr,
+        ssh_listen = ?ssh_setup.as_ref().map(|(_, addr, _, _, _)| *addr),
+        ssh_key_source = ?ssh_setup.as_ref().map(|(_, _, src, _, _)| src.as_str()),
         service_url = %knot.service.config().service_url,
         data_dir = %cli.data_dir.display(),
         storage = %storage_desc,
@@ -508,9 +600,45 @@ async fn run(cli: Cli) -> Result<(), String> {
         "prusik-server listening"
     );
 
-    serve(listener, knot, shutdown_signal())
-        .await
-        .map_err(|e| format!("server exited with error: {e}"))?;
+    match ssh_setup {
+        Some((ssh_listener, _, _, ssh_backend, ssh_cfg)) => {
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let signal_tx = shutdown_tx.clone();
+            let signal_task = tokio::spawn(async move {
+                shutdown_signal().await;
+                let _ = signal_tx.send(true);
+            });
+
+            let http_shutdown = shutdown_rx.clone();
+            let http_tx = shutdown_tx.clone();
+            let ssh_tx = shutdown_tx;
+
+            let http_fut = async move {
+                let res = serve(listener, knot, wait_for_watch_shutdown(http_shutdown))
+                    .await
+                    .map_err(|e| format!("HTTP server exited with error: {e}"));
+                let _ = http_tx.send(true);
+                res
+            };
+            let ssh_fut = async move {
+                let res = serve_ssh(ssh_listener, ssh_backend, ssh_cfg, shutdown_rx)
+                    .await
+                    .map_err(|e| format!("SSH server exited with error: {e}"));
+                let _ = ssh_tx.send(true);
+                res
+            };
+
+            let (http_res, ssh_res) = tokio::join!(http_fut, ssh_fut);
+            signal_task.abort();
+            http_res.and(ssh_res)?;
+        }
+        None => {
+            serve(listener, knot, shutdown_signal())
+                .await
+                .map_err(|e| format!("server exited with error: {e}"))?;
+        }
+    }
+
     tracing::info!("prusik-server stopped cleanly");
     Ok(())
 }
@@ -558,6 +686,12 @@ mod tests {
             "1048576",
             "--legacy-admin-secret",
             "admin-pw",
+            "--ssh-gateway-secret",
+            "ssh-gw-hmac-secret",
+            "--ssh-listen",
+            "0.0.0.0:2222",
+            "--ssh-proxy-protocol-from",
+            "127.0.0.1,10.0.0.0/8",
             "--trusted-indexers",
             "did:web:idx1.example.com,did:web:idx2.example.com",
             "--quota-repo-bytes",
@@ -580,6 +714,16 @@ mod tests {
         assert!(cfg.compute_offload.is_some());
         assert_eq!(cfg.compute_offload_threshold_bytes, 1_048_576);
         assert_eq!(cfg.legacy_admin_secret.as_deref(), Some("admin-pw"));
+        assert_eq!(
+            cfg.ssh_gateway_secret.as_deref(),
+            Some("ssh-gw-hmac-secret")
+        );
+        assert_eq!(cli.ssh_listen.unwrap().to_string(), "0.0.0.0:2222");
+        assert_eq!(cli.ssh_proxy_protocol_from, vec!["127.0.0.1", "10.0.0.0/8"]);
+        assert!(matches!(
+            resolve_ssh_host_key_source(&cli),
+            HostKeySource::File(path) if path.ends_with("ssh_host_ed25519")
+        ));
         assert_eq!(cfg.trusted_indexers.len(), 2);
         assert_eq!(cfg.storage_quota.max_repo_bytes, Some(536_870_912));
         assert_eq!(cfg.storage_quota.max_owner_bytes, Some(2_147_483_648));
@@ -590,6 +734,7 @@ mod tests {
         let default_cli = Cli::parse_from(["prusik-server"]);
         let default_cfg = build_config(&default_cli).unwrap();
         assert_eq!(default_cfg.default_object_format, ObjectFormat::Sha256);
+        assert_eq!(default_cfg.ssh_gateway_secret, None);
         assert_eq!(
             default_cfg.runtime_profile,
             prusik_core::RuntimeProfile::Native

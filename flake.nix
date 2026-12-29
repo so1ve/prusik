@@ -17,14 +17,15 @@
     }:
     let
       workspaceToml = fromTOML (builtins.readFile ./Cargo.toml);
-      cargoToml = fromTOML (builtins.readFile ./crates/prusik-server/Cargo.toml);
+      serverToml = fromTOML (builtins.readFile ./crates/prusik-server/Cargo.toml);
+      gatewayToml = fromTOML (builtins.readFile ./crates/prusik-ssh-gateway/Cargo.toml);
       systems = [
         "x86_64-linux"
         "aarch64-linux"
       ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
       mkPackage =
-        pkgs:
+        pkgs: cargoToml:
         let
           rustToolchain = (rust-overlay.lib.mkRustBin { } pkgs).fromRustupToolchainFile ./rust-toolchain.toml;
           rustPlatform = pkgs.makeRustPlatform {
@@ -89,10 +90,11 @@
         system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          prusik = mkPackage pkgs;
+          prusik = mkPackage pkgs serverToml;
+          prusik-ssh-gateway = mkPackage pkgs gatewayToml;
         in
         {
-          inherit prusik;
+          inherit prusik prusik-ssh-gateway;
           default = prusik;
         }
       );
@@ -100,22 +102,29 @@
       apps = forAllSystems (
         system:
         let
-          app = {
+          prusikApp = {
             type = "app";
             program = nixpkgs.lib.getExe self.packages.${system}.prusik;
-            meta.description = cargoToml.package.description;
+            meta.description = serverToml.package.description;
+          };
+          gatewayApp = {
+            type = "app";
+            program = nixpkgs.lib.getExe self.packages.${system}.prusik-ssh-gateway;
+            meta.description = gatewayToml.package.description;
           };
         in
         {
-          prusik = app;
-          default = app;
+          prusik = prusikApp;
+          prusik-ssh-gateway = gatewayApp;
+          default = prusikApp;
         }
       );
 
       formatter = forAllSystems (system: nixpkgs.legacyPackages.${system}.nixfmt-tree);
 
       overlays.default = final: _prev: {
-        prusik = mkPackage final;
+        prusik = mkPackage final serverToml;
+        prusik-ssh-gateway = mkPackage final gatewayToml;
       };
     };
 }

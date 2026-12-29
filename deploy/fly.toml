@@ -1,0 +1,62 @@
+# Fly.io manifest for `prusik-ssh-gateway` (Tangled 1.0 SSH gateway).
+#
+# Default configuration: **Topology B** (unified knot hostname -> Fly.io on
+# ports 22 + 80/443, proxying HTTPS + `subscribeRepos` WebSockets to the
+# Cloudflare Workers origin so `tangled.org` copy-paste clone URLs work
+# zero-config on port 22).
+#
+# Required Fly secrets:
+#   fly secrets set \
+#     PRUSIK_UPSTREAM_URL="https://prusik-edge-containers.<subdomain>.workers.dev" \
+#     PRUSIK_SSH_GATEWAY_SECRET="<same HMAC secret set on the Worker>" \
+#     PRUSIK_SSH_HOST_KEY_PEM="$(cat ssh_host_ed25519)"
+#
+# Networking note: Fly's free shared IPv4 only serves HTTP/HTTPS (80/443).
+# Raw TCP port 22 requires either a dedicated IPv4 (`fly ips allocate-v4`)
+# or IPv6-only (`fly ips allocate-v6`).
+#
+# ---------------------------------------------------------------------------
+# Topology A (split hostnames: `ssh.knot.example.com` -> Fly.io port 22 only,
+# scale-to-zero $0 compute while `knot.example.com` stays orange-cloud on CF):
+#   1. In `[[services]]` below, set `auto_stop_machines = "suspend"`
+#      and `min_machines_running = 0`.
+#   2. Remove `PRUSIK_HTTP_PROXY_LISTEN` from `[env]`.
+#   3. Remove the `[http_service]` block below.
+# ---------------------------------------------------------------------------
+
+app = "prusik-ssh-gateway"
+primary_region = "nrt"
+
+[build]
+dockerfile = "deploy/Dockerfile.ssh"
+
+[env]
+PRUSIK_HTTP_PROXY_LISTEN = "0.0.0.0:8080"
+PRUSIK_LOG_JSON = "true"
+PRUSIK_PLC_URL = "https://plc.directory"
+PRUSIK_SSH_LISTEN = "0.0.0.0:2222"
+# Fly Proxy connects to machines over Fly's private internal networks when
+# `handlers = ["proxy_proto"]` is enabled.
+PRUSIK_SSH_PROXY_PROTOCOL_FROM = "172.16.0.0/12,fdaa::/16"
+
+[http_service]
+auto_start_machines = true
+auto_stop_machines = "off"
+force_https = true
+internal_port = 8080
+min_machines_running = 1
+
+[[services]]
+auto_start_machines = true
+auto_stop_machines = "off"
+internal_port = 2222
+min_machines_running = 1
+protocol = "tcp"
+
+[[services.ports]]
+handlers = ["proxy_proto"]
+port = 22
+
+[[vm]]
+memory = "256mb"
+size = "shared-cpu-1x"

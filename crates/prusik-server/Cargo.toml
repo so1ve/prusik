@@ -20,6 +20,7 @@ prusik-atrepo.workspace = true
 prusik-core.workspace = true
 prusik-git.workspace = true
 prusik-ports.workspace = true
+prusik-ssh.workspace = true
 prusik-types.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
