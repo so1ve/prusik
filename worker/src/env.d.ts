@@ -21,7 +21,7 @@ interface OptionalRuntimeSecrets {
   PRUSIK_COMPACTION_MIN_L0_PACKS?: string;
   PRUSIK_COMPACTION_MAX_L0_BYTES?: string;
   PRUSIK_COMPACTION_RETIRE_GRACE_SECS?: string;
-  NOTIFY_QUEUE?: Queue<import("./queue.js").SpaceNotifyQueueMessage>;
+  NOTIFY_QUEUE?: Queue<import("./runtime/queue.js").SpaceNotifyQueueMessage>;
   PRUSIK_ALLOW_INSECURE_LOOPBACK_FETCH?: string;
 }
 

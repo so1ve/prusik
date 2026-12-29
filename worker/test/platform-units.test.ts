@@ -3,16 +3,16 @@ import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { extractR2S3Credentials } from "../src/config.js";
-import { base64ToBytes, bytesToBase64, bytesToHex, hexToBytes } from "../src/encoding.js";
-import { R2ObjectStoreBridge, presignR2Url } from "../src/r2-bridge.js";
-import type { OutboxEntryDto } from "../src/repo/atproto-store.js";
-import type { PackMetaDto, RepoGitSnapshotDto } from "../src/repo/git-store.js";
-import { assertAllowedOutboundUrl } from "../src/ssrf.js";
+import type { OutboxEntryDto } from "../src/do/repo/atproto-store.js";
+import type { PackMetaDto, RepoGitSnapshotDto } from "../src/do/repo/git-store.js";
+import { base64ToBytes, bytesToBase64, bytesToHex, hexToBytes } from "../src/lib/encoding.js";
+import { assertAllowedOutboundUrl } from "../src/lib/ssrf.js";
 import {
   parseContentLength,
   readBoundedBody,
   readBoundedOrSpillStream,
-} from "../src/streams.js";
+} from "../src/lib/streams.js";
+import { R2ObjectStoreBridge, presignR2Url } from "../src/runtime/r2.js";
 import type { HostedRepoDto } from "../src/types.js";
 import { parseEnvelope, sampleHostedRepo } from "./helpers.js";
 

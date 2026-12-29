@@ -1,10 +1,10 @@
-import { createHostBridge } from "../bridge.js";
-import { buildKnotConfig } from "../config.js";
-import { nowUnixSecs } from "../do-util.js";
-import { bytesToBase64, fromSqlBlob } from "../encoding.js";
-import type { RpcEnvelope } from "../errors.js";
-import type { HostedRepoDto } from "../types.js";
-import { wasmRunRepoCompaction } from "../wasm-runtime.js";
+import { buildKnotConfig } from "../../config.js";
+import { bytesToBase64, fromSqlBlob } from "../../lib/encoding.js";
+import type { RpcEnvelope } from "../../lib/errors.js";
+import { createHostBridge } from "../../runtime/bridge.js";
+import { wasmRunRepoCompaction } from "../../runtime/wasm.js";
+import type { HostedRepoDto } from "../../types.js";
+import { nowUnixSecs } from "../util.js";
 import { markOutboxDelivered } from "./atproto-store.js";
 import { packObjectKey } from "./git-store.js";
 

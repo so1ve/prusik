@@ -2,7 +2,7 @@ import { createHmac } from "node:crypto";
 import { SELF } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { bytesToHex } from "../src/encoding.js";
+import { bytesToHex } from "../src/lib/encoding.js";
 import {
   TEST_BASE,
   base64UrlEncode,

@@ -1,25 +1,25 @@
 import { SELF, createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createHostBridge } from "../src/bridge.js";
 import { buildKnotConfig } from "../src/config.js";
-import { bytesToBase64 } from "../src/encoding.js";
+import type {
+  PackLocationDto,
+  PackMetaDto,
+  RefSnapshotDto,
+  RepoGitSnapshotDto,
+} from "../src/do/repo/git-store.js";
 import { MAX_LARGE_BODY_BYTES } from "../src/index.js";
+import { bytesToBase64 } from "../src/lib/encoding.js";
+import { createHostBridge } from "../src/runtime/bridge.js";
 import {
   computePoolShardName,
   dispatchStreamingReceivePack,
   handleComputeRpc,
   mapComputeHttpStatus,
   type StreamingReceivePackPlanDto,
-} from "../src/offload.js";
-import { handleNotifyQueue, type SpaceNotifyQueueMessage } from "../src/queue.js";
-import type {
-  PackLocationDto,
-  PackMetaDto,
-  RefSnapshotDto,
-  RepoGitSnapshotDto,
-} from "../src/repo/git-store.js";
-import { wasmRunRepoCompaction, type CompactionSummaryDto } from "../src/wasm-runtime.js";
+} from "../src/runtime/offload.js";
+import { handleNotifyQueue, type SpaceNotifyQueueMessage } from "../src/runtime/queue.js";
+import { wasmRunRepoCompaction, type CompactionSummaryDto } from "../src/runtime/wasm.js";
 import {
   TEST_BASE,
   buildReceivePackBody,

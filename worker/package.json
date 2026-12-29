@@ -7,16 +7,11 @@
     "node": ">=22.18.0"
   },
   "scripts": {
-    "check-wasm": "node scripts/check-wasm.mjs",
-    "predev": "node scripts/check-wasm.mjs",
     "dev": "cf dev",
-    "prebuild": "node scripts/check-wasm.mjs",
     "build": "cf build",
     "types": "cf workers types",
     "typecheck": "cf workers types && tsc --noEmit",
-    "pretest": "node scripts/check-wasm.mjs",
     "test": "vitest run",
-    "predeploy": "node scripts/check-wasm.mjs",
     "deploy": "cf deploy"
   },
   "devDependencies": {

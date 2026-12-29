@@ -1,9 +1,9 @@
-import { buildKnotConfig, isLoopbackFetchAllowed, requireSigningKeyHex } from "./config.js";
-import { nowUnixMicrosBigInt, randomBytes } from "./do-util.js";
-import { base64ToBytes } from "./encoding.js";
-import { PortBridgeError } from "./errors.js";
-import { guardedHttpFetch } from "./ssrf.js";
-import { wasmSignServiceJwt } from "./wasm-runtime.js";
+import { buildKnotConfig, isLoopbackFetchAllowed, requireSigningKeyHex } from "../config.js";
+import { nowUnixMicrosBigInt, randomBytes } from "../do/util.js";
+import { base64ToBytes } from "../lib/encoding.js";
+import { PortBridgeError } from "../lib/errors.js";
+import { guardedHttpFetch } from "../lib/ssrf.js";
+import { wasmSignServiceJwt } from "./wasm.js";
 
 const NOTIFY_WEBHOOK_TIMEOUT_MS = 10_000;
 const MAX_RETRY_DELAY_SECS = 60;

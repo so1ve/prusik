@@ -1,5 +1,3 @@
-import type { HostBridge } from "./bridge.js";
-import type { StreamingReceivePackPlanDto } from "./offload.js";
 import {
   commit_streaming_receive_pack,
   handle_http,
@@ -7,8 +5,10 @@ import {
   prepare_streaming_receive_pack,
   run_repo_compaction,
   sign_service_jwt,
-} from "./wasm-pkg/prusik_wasm.js";
-import wasmModule from "./wasm-pkg/prusik_wasm_bg.wasm";
+} from "../wasm-pkg/prusik_wasm.js";
+import wasmModule from "../wasm-pkg/prusik_wasm_bg.wasm";
+import type { HostBridge } from "./bridge.js";
+import type { StreamingReceivePackPlanDto } from "./offload.js";
 
 // Statically instantiate the bundled WebAssembly module once per isolate.
 // Never uses `fetch()` to load `.wasm` at runtime.
@@ -20,7 +20,7 @@ export {
   make_info_frame,
   parse_firehose_cursor,
   stamp_firehose_frame,
-} from "./wasm-pkg/prusik_wasm.js";
+} from "../wasm-pkg/prusik_wasm.js";
 
 export interface WasmHttpResponse {
   status: number;

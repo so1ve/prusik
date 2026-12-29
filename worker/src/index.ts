@@ -1,28 +1,28 @@
-import { createHostBridge, type HostBridge } from "./bridge.js";
-import { ComputeContainer } from "./compute-container.js";
 import {
   buildKnotConfig,
   isComputeOffloadEnabled,
   requireSigningKeyHex,
 } from "./config.js";
-import { PortBridgeError } from "./errors.js";
-import { FirehoseDO } from "./firehose-do.js";
-import { dispatchStreamingReceivePack, extractComputeErrorDetails } from "./offload.js";
-import { handleNotifyQueue, type SpaceNotifyQueueMessage } from "./queue.js";
-import { RegistryDO } from "./registry-do.js";
-import { RepoDO } from "./repo-do.js";
+import { ComputeContainer } from "./do/compute-container.js";
+import { FirehoseDO } from "./do/firehose.js";
+import { RegistryDO } from "./do/registry.js";
+import { RepoDO } from "./do/repo/index.js";
+import { PortBridgeError } from "./lib/errors.js";
 import {
   parseContentLength,
   readBoundedBody,
   readBoundedOrSpillStream,
-} from "./streams.js";
+} from "./lib/streams.js";
+import { createHostBridge, type HostBridge } from "./runtime/bridge.js";
+import { dispatchStreamingReceivePack, extractComputeErrorDetails } from "./runtime/offload.js";
+import { handleNotifyQueue, type SpaceNotifyQueueMessage } from "./runtime/queue.js";
 import {
   parse_firehose_cursor,
   wasmCommitStreamingReceivePack,
   wasmHandleHttp,
   wasmPrepareStreamingReceivePack,
   type WasmHttpResponse,
-} from "./wasm-runtime.js";
+} from "./runtime/wasm.js";
 
 export { ComputeContainer, FirehoseDO, RegistryDO, RepoDO };
 

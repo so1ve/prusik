@@ -1,4 +1,3 @@
-import { nowUnixSecs, paginateLimitPlusOne } from "../do-util.js";
 import {
   base64ToBytes,
   bytesEqual,
@@ -7,9 +6,10 @@ import {
   fromSqlBlob,
   hexToBytes,
   toSqlBlob,
-} from "../encoding.js";
-import { PortBridgeError } from "../errors.js";
-import type { HostedRepoDto, ObjectFormatStr } from "../types.js";
+} from "../../lib/encoding.js";
+import { PortBridgeError } from "../../lib/errors.js";
+import type { HostedRepoDto, ObjectFormatStr } from "../../types.js";
+import { nowUnixSecs, paginateLimitPlusOne } from "../util.js";
 
 type ObjectKindStr = "commit" | "tree" | "blob" | "tag";
 
@@ -184,7 +184,7 @@ interface HeapItem {
   arrival: number;
 }
 
-/** Binary max-heap ordering by `(committerTime DESC, arrival ASC)` matching `sqlite_repo`. */
+/** Binary max-heap ordering by `(committerTime DESC, arrival ASC)` matching `storage/repo/`. */
 class CommitMaxHeap {
   private readonly items: HeapItem[] = [];
 

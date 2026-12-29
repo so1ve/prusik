@@ -1,11 +1,11 @@
 import { SELF, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { bytesToBase64 } from "../src/encoding.js";
-import { COMPACTION_RETRY_KEY, runRepoAlarm } from "../src/repo/alarm.js";
-import type { OutboxEntryDto } from "../src/repo/atproto-store.js";
-import type { PackLocationDto, PackMetaDto } from "../src/repo/git-store.js";
-import { make_info_frame } from "../src/wasm-runtime.js";
+import { COMPACTION_RETRY_KEY, runRepoAlarm } from "../src/do/repo/alarm.js";
+import type { OutboxEntryDto } from "../src/do/repo/atproto-store.js";
+import type { PackLocationDto, PackMetaDto } from "../src/do/repo/git-store.js";
+import { bytesToBase64 } from "../src/lib/encoding.js";
+import { make_info_frame } from "../src/runtime/wasm.js";
 import {
   TEST_BASE,
   createRepoAndPush,

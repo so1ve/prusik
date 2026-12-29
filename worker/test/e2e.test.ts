@@ -1,7 +1,7 @@
 import { SELF } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { RefSnapshotDto } from "../src/repo/git-store.js";
+import type { RefSnapshotDto } from "../src/do/repo/git-store.js";
 import {
   TEST_BASE,
   TEST_KNOT_DID,
@@ -49,7 +49,15 @@ describe("Cloudflare Worker + prusik-wasm E2E", () => {
     vi.restoreAllMocks();
   });
 
-  it("serves identity (/.well-known/did.json), _health, describeKnot, and CORS OPTIONS preflight", async () => {
+  it("serves homepage (/), identity (/.well-known/did.json), _health, describeKnot, and CORS OPTIONS preflight", async () => {
+    const homeResp = await SELF.fetch(`${TEST_BASE}/`);
+    expect(homeResp.status).toBe(200);
+    expect(homeResp.headers.get("Content-Type")).toBe("text/plain; charset=utf-8");
+    expect(homeResp.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    expect(await homeResp.text()).toBe(
+      "Tangled knot powered by https://tangled.org/so1ve.dev/prusik v0.1.0\n",
+    );
+
     const didResp = await SELF.fetch(`${TEST_BASE}/.well-known/did.json`);
     expect(didResp.status).toBe(200);
     expect(didResp.headers.get("Access-Control-Allow-Origin")).toBe("*");

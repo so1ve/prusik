@@ -1,8 +1,8 @@
 import { SELF, createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { bytesToHex } from "../src/encoding.js";
-import { handleNotifyQueue, type SpaceNotifyQueueMessage } from "../src/queue.js";
+import { bytesToHex } from "../src/lib/encoding.js";
+import { handleNotifyQueue, type SpaceNotifyQueueMessage } from "../src/runtime/queue.js";
 import {
   TEST_ADMIN_DID,
   TEST_BASE,

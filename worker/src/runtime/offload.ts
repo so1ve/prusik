@@ -3,12 +3,12 @@ import {
   resolveComputeOffloadUrl,
   resolveComputePoolSize,
   resolveComputeSecret,
-} from "./config.js";
-import { bytesToBase64 } from "./encoding.js";
-import { PortBridgeError, errJson, okJson } from "./errors.js";
-import { assertAllowedOutboundUrl } from "./ssrf.js";
-import { readBoundedBody } from "./streams.js";
-import type { ObjectFormatStr } from "./types.js";
+} from "../config.js";
+import { bytesToBase64 } from "../lib/encoding.js";
+import { PortBridgeError, errJson, okJson } from "../lib/errors.js";
+import { assertAllowedOutboundUrl } from "../lib/ssrf.js";
+import { readBoundedBody } from "../lib/streams.js";
+import type { ObjectFormatStr } from "../types.js";
 
 const DEFAULT_COMPUTE_TIMEOUT_MS = 290_000;
 const TEXT_DECODER = new TextDecoder();

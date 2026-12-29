@@ -1,14 +1,14 @@
 import { DurableObject } from "cloudflare:workers";
-import firehoseInitSql from "../../sql/firehose/0001_init.sql?raw";
-import { applyMigrationsInTransaction, nowUnixSecs, type SchemaMigration } from "./do-util.js";
-import { base64ToBytes, bytesToBase64, fromSqlBlob, toSqlBlob } from "./encoding.js";
-import { PortBridgeError, errJson, okJson } from "./errors.js";
+import firehoseInitSql from "../../../sql/firehose/0001_init.sql?raw";
+import { base64ToBytes, bytesToBase64, fromSqlBlob, toSqlBlob } from "../lib/encoding.js";
+import { PortBridgeError, errJson, okJson } from "../lib/errors.js";
 import {
   make_error_frame,
   make_info_frame,
   parse_firehose_cursor,
   stamp_firehose_frame,
-} from "./wasm-runtime.js";
+} from "../runtime/wasm.js";
+import { applyMigrationsInTransaction, nowUnixSecs, type SchemaMigration } from "./util.js";
 
 export const FIREHOSE_MIGRATIONS: readonly SchemaMigration[] = [
   { version: 1, sql: firehoseInitSql },

@@ -1,5 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
-import registryInitSql from "../../sql/registry/0001_init.sql?raw";
+import registryInitSql from "../../../sql/registry/0001_init.sql?raw";
+import { PortBridgeError, errJson, okJson } from "../lib/errors.js";
+import type { HostedRepoDto, RepoPatchDto } from "../types.js";
 import {
   admitJtiInTable,
   applyMigrationsInTransaction,
@@ -9,9 +11,7 @@ import {
   parseRepoRow,
   type RepoRow,
   type SchemaMigration,
-} from "./do-util.js";
-import { PortBridgeError, errJson, okJson } from "./errors.js";
-import type { HostedRepoDto, RepoPatchDto } from "./types.js";
+} from "./util.js";
 
 export const REGISTRY_MIGRATIONS: readonly SchemaMigration[] = [
   { version: 1, sql: registryInitSql },

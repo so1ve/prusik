@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { extractR2S3Credentials, resolveComputeSecret } from "./config.js";
+import { extractR2S3Credentials, resolveComputeSecret } from "../config.js";
 
 const CONTAINER_PORT = 8080;
 const DEFAULT_SLEEP_AFTER_MS = 5 * 60 * 1000; // 5 minutes scale-to-zero

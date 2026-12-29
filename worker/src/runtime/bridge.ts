@@ -2,8 +2,9 @@ import {
   extractR2S3Credentials,
   isComputeOffloadEnabled,
   isLoopbackFetchAllowed,
-} from "./config.js";
-import { nowUnixMicrosBigInt, randomBytes } from "./do-util.js";
+} from "../config.js";
+import { nowUnixMicrosBigInt, randomBytes } from "../do/util.js";
+import { guardedHttpFetch } from "../lib/ssrf.js";
 import { handleComputeRpc } from "./offload.js";
 import {
   enqueueSpaceNotifyRetry,
@@ -14,8 +15,7 @@ import {
   R2ObjectStoreBridge,
   type PresignRequestDto,
   type PutOptionsDto,
-} from "./r2-bridge.js";
-import { guardedHttpFetch } from "./ssrf.js";
+} from "./r2.js";
 
 interface RawHttpFetchRequest {
   method: string;

@@ -1,11 +1,11 @@
 import { SELF, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeAll, describe, expect, it } from "vitest";
-import { bytesToBase64 } from "../src/encoding.js";
-import { planSyncReplayWindow, pruneRetainedFirehoseFrames } from "../src/firehose-do.js";
-import type { OutboxEntryDto } from "../src/repo/atproto-store.js";
-import type { PackMetaDto } from "../src/repo/git-store.js";
-import { make_info_frame } from "../src/wasm-runtime.js";
+import { planSyncReplayWindow, pruneRetainedFirehoseFrames } from "../src/do/firehose.js";
+import type { OutboxEntryDto } from "../src/do/repo/atproto-store.js";
+import type { PackMetaDto } from "../src/do/repo/git-store.js";
+import { bytesToBase64 } from "../src/lib/encoding.js";
+import { make_info_frame } from "../src/runtime/wasm.js";
 import {
   TEST_BASE,
   createRepo,

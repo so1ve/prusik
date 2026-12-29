@@ -1,9 +1,9 @@
 import { SELF, createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
 import { expect, vi } from "vitest";
-import { base64ToBytes, bytesToHex, hexToBytes } from "../src/encoding.js";
-import type { RpcEnvelope } from "../src/errors.js";
-import type { HostedRepoDto } from "../src/types.js";
 import worker from "../src/index.js";
+import { base64ToBytes, bytesToHex, hexToBytes } from "../src/lib/encoding.js";
+import type { RpcEnvelope } from "../src/lib/errors.js";
+import type { HostedRepoDto } from "../src/types.js";
 
 export const TEST_BASE = "https://knot.test.local";
 export const TEST_KNOT_DID = "did:web:knot.test.local";

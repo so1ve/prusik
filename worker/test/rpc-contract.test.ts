@@ -5,44 +5,44 @@ import {
 } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createHostBridge } from "../src/bridge.js";
-import { buildContainerEnv, waitForContainerReady } from "../src/compute-container.js";
 import { buildKnotConfig, resolveComputePoolSize } from "../src/config.js";
-import { applyMigrationsInTransaction } from "../src/do-util.js";
-import { bytesToBase64 } from "../src/encoding.js";
-import { FIREHOSE_MIGRATIONS } from "../src/firehose-do.js";
+import { buildContainerEnv, waitForContainerReady } from "../src/do/compute-container.js";
+import { FIREHOSE_MIGRATIONS } from "../src/do/firehose.js";
+import { REGISTRY_MIGRATIONS } from "../src/do/registry.js";
+import { COMPACTION_RETRY_KEY, runRepoAlarm } from "../src/do/repo/alarm.js";
+import type {
+  BlobListPageDto,
+  PrivateOpsPageDto,
+  RecordCidEntryDto,
+  StoredRecordDto,
+} from "../src/do/repo/atproto-store.js";
+import type {
+  CommitGraphPageDto,
+  PackMetaDto,
+  RefSnapshotDto,
+} from "../src/do/repo/git-store.js";
+import { REPO_MIGRATIONS } from "../src/do/repo/index.js";
+import { applyMigrationsInTransaction } from "../src/do/util.js";
 import {
   MAX_DEFAULT_BODY_BYTES,
   MAX_LARGE_BODY_BYTES,
   isReceivePackRoute,
   requestBodyLimitBytes,
 } from "../src/index.js";
+import { bytesToBase64 } from "../src/lib/encoding.js";
+import {
+  DEFAULT_MAX_RESPONSE_BYTES,
+  MAX_WORKER_RESPONSE_BYTES,
+  resolveMaxResponseBytes,
+} from "../src/lib/ssrf.js";
+import { createHostBridge } from "../src/runtime/bridge.js";
 import {
   SPACE_NOTIFY_LXMS,
   extractSpaceNotifyLxm,
   handleNotifyQueue,
   type SpaceNotifyQueueMessage,
-} from "../src/queue.js";
-import { REGISTRY_MIGRATIONS } from "../src/registry-do.js";
-import { COMPACTION_RETRY_KEY, runRepoAlarm } from "../src/repo/alarm.js";
-import type {
-  BlobListPageDto,
-  PrivateOpsPageDto,
-  RecordCidEntryDto,
-  StoredRecordDto,
-} from "../src/repo/atproto-store.js";
-import type {
-  CommitGraphPageDto,
-  PackMetaDto,
-  RefSnapshotDto,
-} from "../src/repo/git-store.js";
-import { REPO_MIGRATIONS } from "../src/repo-do.js";
-import {
-  DEFAULT_MAX_RESPONSE_BYTES,
-  MAX_WORKER_RESPONSE_BYTES,
-  resolveMaxResponseBytes,
-} from "../src/ssrf.js";
-import { make_info_frame } from "../src/wasm-runtime.js";
+} from "../src/runtime/queue.js";
+import { make_info_frame } from "../src/runtime/wasm.js";
 import {
   TEST_BASE,
   TEST_KNOT_DID,

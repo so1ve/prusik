@@ -1,6 +1,6 @@
-import type { R2S3Credentials } from "./config.js";
-import { bytesToHex } from "./encoding.js";
-import { PortBridgeError } from "./errors.js";
+import type { R2S3Credentials } from "../config.js";
+import { bytesToHex } from "../lib/encoding.js";
+import { PortBridgeError } from "../lib/errors.js";
 
 interface ObjectMetaDto {
   key: string;

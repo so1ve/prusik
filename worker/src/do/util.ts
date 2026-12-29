@@ -4,7 +4,7 @@ import type {
   ObjectFormatStr,
   RepoPatchDto,
   VisibilityStr,
-} from "./types.js";
+} from "../types.js";
 
 const MAX_GET_RANDOM_VALUES_BYTES = 65_536;
 

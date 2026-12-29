@@ -1,8 +1,8 @@
 import { SELF } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { bytesToHex } from "../src/encoding.js";
-import type { OutboxEntryDto } from "../src/repo/atproto-store.js";
+import type { OutboxEntryDto } from "../src/do/repo/atproto-store.js";
+import { bytesToHex } from "../src/lib/encoding.js";
 import {
   TEST_BASE,
   TEST_KNOT_DID,

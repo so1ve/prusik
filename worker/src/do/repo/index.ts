@@ -1,5 +1,8 @@
 import { DurableObject } from "cloudflare:workers";
-import repoInitSql from "../../sql/repo/0001_init.sql?raw";
+import repoInitSql from "../../../../sql/repo/0001_init.sql?raw";
+import { hexToBytes } from "../../lib/encoding.js";
+import { PortBridgeError, errJson, okJson } from "../../lib/errors.js";
+import type { HostedRepoDto, RepoPatchDto } from "../../types.js";
 import {
   admitJtiInTable,
   applyMigrationsInTransaction,
@@ -7,10 +10,8 @@ import {
   parseRepoRow,
   type RepoRow,
   type SchemaMigration,
-} from "./do-util.js";
-import { hexToBytes } from "./encoding.js";
-import { PortBridgeError, errJson, okJson } from "./errors.js";
-import { COMPACTION_RETRY_KEY, runRepoAlarm, scheduleNextAlarm } from "./repo/alarm.js";
+} from "../util.js";
+import { COMPACTION_RETRY_KEY, runRepoAlarm, scheduleNextAlarm } from "./alarm.js";
 import {
   applyRecordWrites,
   exportCar,
@@ -37,7 +38,7 @@ import {
   type RecordWriteDto,
   type SignedAtCommitDto,
   type StoredBlobMetaDto,
-} from "./repo/atproto-store.js";
+} from "./atproto-store.js";
 import {
   applyCompaction,
   applyGitPush,
@@ -59,8 +60,7 @@ import {
   type PackMetaDto,
   type RefSnapshotDto,
   type RefUpdateDto,
-} from "./repo/git-store.js";
-import type { HostedRepoDto, RepoPatchDto } from "./types.js";
+} from "./git-store.js";
 
 type ImportStatusKindStr = "fetching" | "present" | "partial" | "failed";
 type HandoverPhaseStr =
@@ -136,7 +136,7 @@ export const REPO_MIGRATIONS: readonly SchemaMigration[] = [
  * Per-repository SQLite Durable Object (`env.REPO_DO.getByName(repoDid)`).
  *
  * Shares canonical SQL migrations (`sql/repo/0001_init.sql`) with
- * `crates/prusik-server/src/sqlite_repo/`, with atomic `transactionSync` CAS
+ * `crates/prusik-server/src/storage/repo/`, with atomic `transactionSync` CAS
  * for pushes, ATProto records, and LSM compaction swaps; strict public-only
  * outbox filtering; WASM-delegated CAR export; and alarm-driven outbox retry,
  * LSM compaction, and retired R2 pack garbage collection.
