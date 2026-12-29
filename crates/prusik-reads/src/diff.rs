@@ -1,18 +1,17 @@
 use std::cmp::Ordering;
 use std::fmt::Write as _;
 
-use gix_diff::blob::unified_diff::{ConsumeHunk, ContextSize, DiffLineKind, HunkHeader};
-use gix_diff::blob::{Algorithm, Diff, InternedInput, UnifiedDiff};
-use prusik_ports::RepoMetaStore;
+use gix_imara_diff::{Algorithm, Diff, InternedInput};
+use prusik_ports::{GitMetaReader, GitObjectReader};
 use prusik_types::{ObjectFormat, ObjectKind, Oid, RepoPath};
 
+use crate::GitReadEngine;
 use crate::error::ReadsError;
 use crate::objects::{EntryKind, MAX_TREE_DEPTH, Tree, TreeEntry, is_binary};
 use crate::wire::{
     ByteChangesOut, DiffHunkOut, DiffOut, DiffSrcOut, DiffStatOut, FileDiffOut, GetDiffParams,
     LinePairOut,
 };
-use crate::{GitObjectReader, GitReadEngine};
 
 /// Line operation in a unified diff hunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -337,62 +336,124 @@ pub fn subproject_line(oid: Oid) -> Vec<u8> {
     format!("Subproject commit {}\n", oid.to_hex()).into_bytes()
 }
 
-struct CollectHunks {
-    hunks: Vec<Hunk>,
-}
+const UNIFIED_CONTEXT_LINES: u32 = 3;
 
-impl ConsumeHunk for CollectHunks {
-    type Out = Vec<Hunk>;
-
-    fn consume_hunk(
-        &mut self,
-        header: HunkHeader,
-        lines: &[(DiffLineKind, &[u8])],
-    ) -> std::io::Result<()> {
-        let adjust = |start: u32, len: u32| {
-            if len == 0 {
-                start.saturating_sub(1)
-            } else {
-                start
-            }
-        };
-        self.hunks.push(Hunk {
-            old_start: adjust(header.before_hunk_start, header.before_hunk_len),
-            old_lines: header.before_hunk_len,
-            new_start: adjust(header.after_hunk_start, header.after_hunk_len),
-            new_lines: header.after_hunk_len,
-            lines: lines
-                .iter()
-                .map(|(kind, text)| HunkLine {
-                    op: match kind {
-                        DiffLineKind::Context => LineOp::Context,
-                        DiffLineKind::Remove => LineOp::Delete,
-                        DiffLineKind::Add => LineOp::Add,
-                    },
-                    text: text.to_vec(),
-                })
-                .collect(),
-        });
-        Ok(())
-    }
-
-    fn finish(self) -> Self::Out {
-        self.hunks
-    }
-}
-
-/// Computes unified text diff hunks with 3 lines of context using `gix-diff`.
+/// Computes unified text diff hunks with 3 lines of context using
+/// `gix-imara-diff`.
 pub fn text_hunks(old: &[u8], new: &[u8], algorithm: Algorithm) -> Result<Vec<Hunk>, ReadsError> {
     let input = InternedInput::new(old, new);
     let diff = Diff::compute(algorithm, &input);
-    UnifiedDiff::new(
-        &diff,
-        &input,
-        CollectHunks { hunks: Vec::new() },
-        ContextSize::symmetrical(3),
-    )
-    .consume()
-    .map_err(|err| ReadsError::Decode(err.to_string()))
+    let mut hunks = Vec::new();
+    let mut ctx_pos: Option<u32> = None;
+    let mut before_start = 0u32;
+    let mut before_len = 0u32;
+    let mut after_start = 0u32;
+    let mut after_len = 0u32;
+    let mut lines: Vec<HunkLine> = Vec::new();
+
+    let flush = |hunks: &mut Vec<Hunk>,
+                 lines: &mut Vec<HunkLine>,
+                 before_start: u32,
+                 before_len: &mut u32,
+                 after_start: u32,
+                 after_len: &mut u32,
+                 pos: u32| {
+        if *before_len == 0 && *after_len == 0 {
+            return;
+        }
+        let end = (pos + UNIFIED_CONTEXT_LINES).min(input.before.len() as u32);
+        for &token in &input.before[pos as usize..end as usize] {
+            lines.push(HunkLine {
+                op: LineOp::Context,
+                text: input.interner[token].to_vec(),
+            });
+        }
+        let trail = end - pos;
+        *before_len += trail;
+        *after_len += trail;
+        hunks.push(Hunk {
+            old_start: if *before_len == 0 {
+                before_start
+            } else {
+                before_start + 1
+            },
+            old_lines: *before_len,
+            new_start: if *after_len == 0 {
+                after_start
+            } else {
+                after_start + 1
+            },
+            new_lines: *after_len,
+            lines: std::mem::take(lines),
+        });
+        *before_len = 0;
+        *after_len = 0;
+    };
+
+    for change in diff.hunks() {
+        let pos = match ctx_pos {
+            Some(prev) if change.before.start - prev > 2 * UNIFIED_CONTEXT_LINES => {
+                flush(
+                    &mut hunks,
+                    &mut lines,
+                    before_start,
+                    &mut before_len,
+                    after_start,
+                    &mut after_len,
+                    prev,
+                );
+                let next = change.before.start - UNIFIED_CONTEXT_LINES;
+                before_start = next;
+                after_start = change.after.start - UNIFIED_CONTEXT_LINES;
+                next
+            }
+            Some(prev) => prev,
+            None => {
+                let next = change.before.start.saturating_sub(UNIFIED_CONTEXT_LINES);
+                before_start = next;
+                after_start = change.after.start.saturating_sub(UNIFIED_CONTEXT_LINES);
+                next
+            }
+        };
+
+        for &token in &input.before[pos as usize..change.before.start as usize] {
+            lines.push(HunkLine {
+                op: LineOp::Context,
+                text: input.interner[token].to_vec(),
+            });
+        }
+        let lead = change.before.start - pos;
+        before_len += lead + (change.before.end - change.before.start);
+        after_len += lead + (change.after.end - change.after.start);
+
+        for &token in &input.before[change.before.start as usize..change.before.end as usize] {
+            lines.push(HunkLine {
+                op: LineOp::Delete,
+                text: input.interner[token].to_vec(),
+            });
+        }
+        for &token in &input.after[change.after.start as usize..change.after.end as usize] {
+            lines.push(HunkLine {
+                op: LineOp::Add,
+                text: input.interner[token].to_vec(),
+            });
+        }
+        ctx_pos = Some(change.before.end);
+    }
+
+    if let Some(pos) = ctx_pos {
+        flush(
+            &mut hunks,
+            &mut lines,
+            before_start,
+            &mut before_len,
+            after_start,
+            &mut after_len,
+            pos,
+        );
+    }
+
+    Ok(hunks)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -491,7 +552,7 @@ fn join_path(prefix: &str, name: &str) -> String {
 impl<R, M> GitReadEngine<R, M>
 where
     R: GitObjectReader,
-    M: RepoMetaStore,
+    M: GitMetaReader,
 {
     /// Computes structured Tangled 1.0 diff between `base` and `head` revisions
     /// (`org.tangled.git.getDiff`).

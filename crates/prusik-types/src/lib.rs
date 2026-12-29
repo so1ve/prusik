@@ -5,6 +5,8 @@
 //! This crate is 100% portable and compiles cleanly to
 //! `wasm32-unknown-unknown`.
 
+use subtle::ConstantTimeEq;
+
 pub mod error;
 pub mod git;
 pub mod hex;
@@ -36,14 +38,7 @@ pub use tid::{Tid, TidClock, TidGenerator};
 
 /// Constant-time byte-slice comparison avoiding early-return timing leaks.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = a.len() ^ b.len();
-    let max_len = a.len().max(b.len());
-    for i in 0..max_len {
-        let ba = a.get(i).copied().unwrap_or(0);
-        let bb = b.get(i).copied().unwrap_or(0);
-        diff |= usize::from(ba ^ bb);
-    }
-    diff == 0
+    bool::from(a.ct_eq(b))
 }
 
 #[cfg(test)]

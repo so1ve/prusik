@@ -10,6 +10,7 @@ base64.workspace = true
 bytes.workspace = true
 futures.workspace = true
 http.workspace = true
+httpdate.workspace = true
 prusik-types.workspace = true
 serde.workspace = true
 thiserror.workspace = true

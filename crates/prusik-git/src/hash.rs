@@ -1,49 +1,58 @@
 use prusik_types::{ObjectFormat, ObjectKind, Oid};
-use sha1::Digest as _;
 
-/// Incremental packfile / Git object hasher supporting both SHA-1 and SHA-256.
-pub enum PackHasher {
-    Sha1(sha1::Sha1),
-    Sha256(sha2::Sha256),
-}
+use crate::error::GitError;
+
+/// Incremental packfile / Git object hasher supporting both SHA-1 (with
+/// collision-attack detection via `sha1dc`) and SHA-256.
+pub struct PackHasher(gix_hash::Hasher);
 
 impl PackHasher {
     pub fn new(format: ObjectFormat) -> Self {
-        match format {
-            ObjectFormat::Sha1 => Self::Sha1(sha1::Sha1::new()),
-            ObjectFormat::Sha256 => Self::Sha256(sha2::Sha256::new()),
-        }
+        Self(gix_hash::hasher(format.kind()))
     }
 
     pub fn update(&mut self, bytes: &[u8]) {
-        match self {
-            Self::Sha1(h) => h.update(bytes),
-            Self::Sha256(h) => h.update(bytes),
-        }
+        self.0.update(bytes);
+    }
+
+    /// Finalizes the digest, returning an error if SHA-1 collision detection
+    /// triggers.
+    pub fn try_finalize(self) -> Result<Oid, GitError> {
+        self.0
+            .try_finalize()
+            .map(Oid::from)
+            .map_err(|err| GitError::CorruptObject {
+                oid: None,
+                message: err.to_string(),
+            })
     }
 
     pub fn finalize(self) -> Oid {
-        match self {
-            Self::Sha1(h) => {
-                let digest = h.finalize();
-                Oid::from_bytes(&digest).expect("SHA-1 digest is always 20 bytes")
-            }
-            Self::Sha256(h) => {
-                let digest = h.finalize();
-                Oid::from_bytes(&digest).expect("SHA-256 digest is always 32 bytes")
-            }
-        }
+        self.try_finalize()
+            .expect("pack hashing detected SHA-1 collision attack")
     }
+}
+
+/// Computes the canonical Git object hash (`"<kind> <len>\0<data>"`) for
+/// `format`, returning an error if SHA-1 collision detection triggers.
+pub fn try_compute_object_oid(
+    format: ObjectFormat,
+    kind: ObjectKind,
+    data: &[u8],
+) -> Result<Oid, GitError> {
+    gix_object::compute_hash(format.kind(), kind_to_gix(kind), data)
+        .map(Oid::from)
+        .map_err(|err| GitError::CorruptObject {
+            oid: None,
+            message: err.to_string(),
+        })
 }
 
 /// Computes the canonical Git object hash (`"<kind> <len>\0<data>"`) for
 /// `format`.
 pub fn compute_object_oid(format: ObjectFormat, kind: ObjectKind, data: &[u8]) -> Oid {
-    let mut hasher = PackHasher::new(format);
-    let header = format!("{} {}\0", kind.as_str(), data.len());
-    hasher.update(header.as_bytes());
-    hasher.update(data);
-    hasher.finalize()
+    try_compute_object_oid(format, kind, data)
+        .expect("object hashing detected SHA-1 collision attack")
 }
 
 pub const fn kind_to_gix(kind: ObjectKind) -> gix_object::Kind {

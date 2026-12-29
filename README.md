@@ -85,7 +85,7 @@ On first launch without `--signing-key-hex` or an existing `--signing-key-file`,
 
 `prusik` deploys from two orthogonal building blocks:
 
-1. **Cloudflare Edge Worker (`worker/`)**: runs `prusik-wasm`, SQLite Durable Objects (`RepoDO`, `FirehoseDO`), and R2 (`prusik-objects`), configured in [`worker/cloudflare.config.ts`](worker/cloudflare.config.ts).
+1. **Cloudflare Edge Worker (`worker/`)**: runs `prusik-wasm`, SQLite Durable Objects (`RepoDO`, `RegistryDO`, `FirehoseDO`), and R2 (`prusik-objects`), configured in [`worker/cloudflare.config.ts`](worker/cloudflare.config.ts).
 2. **`prusik-server` (`Dockerfile` / Nix / binary)**: runs standalone or as a scale-to-zero compute-offload backend (`POST /_internal/compute/{ingest-pack,compact,read,remote-sync}`) sharing the same R2 bucket.
 
 | Deployment | Edge | Heavy Compute | Command / Config |
@@ -212,7 +212,7 @@ devenv shell -- just fmt                       # format Rust, Nix, and TOML file
 ## Roadmap
 
 - **Milestone 1 (Complete)**: Pure-Rust hexagonal core (`prusik-types` through `prusik-core`), SHA-1 & SHA-256 packfile engine with partial/shallow clone filters, all 13 `org.tangled.git.*` read XRPC endpoints, ATProto PDS/CAR/Firehose, Tangled 1.0 social records & `submitPatch`, Git LFS, and standalone native Axum/SQLite server (`prusik-server`).
-- **Milestone 2 (Complete)**: Cloudflare Serverless adapter (`prusik-wasm` + zero-dependency native TypeScript edge Worker, Per-Repo Durable Objects, Global Firehose DO with WebSocket Hibernation, R2 packfiles and presigned LFS).
+- **Milestone 2 (Complete)**: Cloudflare Serverless adapter (`prusik-wasm` + zero-dependency native TypeScript edge Worker, Per-Repo Durable Objects, Global Registry DO, Global Firehose DO with WebSocket Hibernation, R2 packfiles and presigned LFS).
 - **Milestone 3 (Complete)**: Private repository Spaces/Leases (`org.tangled.space.*`), Fork/Import, Handover/Foster, member admission/quotas, LSM packfile compaction, and `ComputeOffload` container escape hatch (Cloudflare Containers / Google Cloud Run / self-hosted `prusik-server`).
 - **Milestone 4 (Planned)**: Stateless Serverless SSH gateway (`prusik-ssh` / `prusik-ssh-gateway`) with PROXY protocol v1 and lazy PDS public-key authentication.
 

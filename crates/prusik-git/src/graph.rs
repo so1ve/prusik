@@ -1,7 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 
-use prusik_ports::RepoMetaStore;
+use prusik_ports::GitMetaReader;
 use prusik_types::{ObjectKind, Oid, RepoDid};
 
 use crate::error::GitError;
@@ -49,13 +49,13 @@ where
 }
 
 /// Returns `true` if `base` is an ancestor of `head` (including `base == head`)
-/// using the repository's SQLite commit-graph (`RepoMetaStore::get_commit`)
+/// using the repository's SQLite commit-graph (`GitMetaReader::get_commit`)
 /// with zero object-store reads.
 ///
 /// Returns `Ok(false)` if `head` does not exist in the commit-graph or `base`
 /// is not reachable.
 pub async fn ancestry_reaches(
-    meta: &dyn RepoMetaStore,
+    meta: &dyn GitMetaReader,
     repo: &RepoDid,
     base: Oid,
     head: Oid,
@@ -66,7 +66,7 @@ pub async fn ancestry_reaches(
     .await
 }
 
-/// Checks if `base` is an ancestor of `head`, consulting `RepoMetaStore`
+/// Checks if `base` is an ancestor of `head`, consulting `GitMetaReader`
 /// commit-graph first and falling back to [`PackObjectReader`] if a commit is
 /// not indexed yet.
 pub async fn ancestry_reaches_with_reader(

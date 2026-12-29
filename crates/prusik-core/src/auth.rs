@@ -1,10 +1,10 @@
 //! Service JWT authentication, JTI replay enforcement, route repo resolution,
 //! and ACL checks.
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use http::{StatusCode, header};
-use prusik_atproto::{CLOCK_SKEW_SECS, VerifiedServiceJwt, extract_auth_jwt, verify_service_jwt};
+use prusik_atproto::{
+    CLOCK_SKEW_SECS, VerifiedServiceJwt, extract_auth_jwt, parse_basic_auth, verify_service_jwt,
+};
 use prusik_ports::{
     Clock, Entropy, FirehoseHub, HostedRepo, HttpClient, ObjectStore, PortError, RegistryStore,
     RepoMetaStore, Signer,
@@ -15,7 +15,7 @@ use prusik_types::{
 };
 
 use crate::KnotService;
-use crate::governance::VerifiedLink;
+use crate::credentials::VerifiedLink;
 use crate::http_types::{CoreError, CoreRequest, CoreResponse, CoreResult};
 
 const RECEIVE_PACK_NSID: &str = "org.tangled.git.receivePack";
@@ -192,21 +192,7 @@ where
         let auth_hdr = req.header_str(&header::AUTHORIZATION).ok_or_else(|| {
             CoreError::new(WireError::auth_required("missing Authorization header"))
         })?;
-        let (scheme, encoded) = auth_hdr.trim().split_once(' ').ok_or_else(|| {
-            CoreError::new(WireError::auth_required("invalid Authorization header"))
-        })?;
-        if !scheme.eq_ignore_ascii_case("basic") {
-            return Err(CoreError::new(WireError::auth_required(
-                "expected Basic Authorization header",
-            )));
-        }
-        let decoded = BASE64_STANDARD
-            .decode(encoded.trim())
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .ok_or_else(|| CoreError::new(WireError::auth_required("invalid admin creds")))?;
-        let (user, pass) = decoded
-            .split_once(':')
+        let (user, pass) = parse_basic_auth(auth_hdr)
             .ok_or_else(|| CoreError::new(WireError::auth_required("invalid admin creds")))?;
         if user == "admin" && constant_time_eq(pass.as_bytes(), secret.as_bytes()) {
             Ok(())

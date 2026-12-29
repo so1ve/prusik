@@ -30,7 +30,7 @@ use prusik_core::{
     parse_firehose_cursor, stamp_frame_seq,
 };
 use prusik_ports::{
-    BoxFuture, FirehoseHub, HttpClient, HttpRequest, HttpResponse, PortError, RepoMetaStore,
+    BoxFuture, FirehoseHub, GitMetaReader, HttpClient, HttpRequest, HttpResponse, PortError,
 };
 use prusik_types::{
     AccountDid, AdmissionPolicy, ObjectFormat, RepoDid, Sha256Digest, WireError, lowercase_hex,

@@ -3,7 +3,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
-use prusik_ports::{Clock, CommitGraphQuery, RepoMetaStore};
+use prusik_ports::{Clock, CommitGraphQuery, GitMetaReader, GitObjectReader};
 use prusik_types::{Oid, RepoPath};
 
 use crate::error::ReadsError;
@@ -11,7 +11,7 @@ use crate::objects::{Commit, Tree, TreeEntry};
 use crate::wire::{
     CommitOut, ListCommitsOut, ListCommitsParams, TreeEntryOut, TreeOut, TreeParams, clamp_limit,
 };
-use crate::{DEFAULT_PAGE, GitObjectReader, GitReadEngine, MAX_PAGE};
+use crate::{DEFAULT_PAGE, GitReadEngine, MAX_PAGE};
 
 /// Portable step-count and optional wall-clock budget tracker (safe on
 /// `wasm32-unknown-unknown`).
@@ -208,7 +208,7 @@ impl HistoryCache {
         }
     }
 
-    pub(crate) async fn commit_lite<R: GitObjectReader, M: RepoMetaStore>(
+    pub(crate) async fn commit_lite<R: GitObjectReader, M: GitMetaReader>(
         &mut self,
         engine: &GitReadEngine<R, M>,
         oid: Oid,
@@ -237,7 +237,7 @@ impl HistoryCache {
         Ok(lite)
     }
 
-    pub(crate) async fn load_tree<R: GitObjectReader, M: RepoMetaStore>(
+    pub(crate) async fn load_tree<R: GitObjectReader, M: GitMetaReader>(
         &mut self,
         engine: &GitReadEngine<R, M>,
         oid: Oid,
@@ -252,7 +252,7 @@ impl HistoryCache {
         Ok(self.trees.get(&oid).expect("just inserted"))
     }
 
-    pub(crate) async fn resolve_dir<R: GitObjectReader, M: RepoMetaStore>(
+    pub(crate) async fn resolve_dir<R: GitObjectReader, M: GitMetaReader>(
         &mut self,
         engine: &GitReadEngine<R, M>,
         root: Oid,
@@ -305,7 +305,7 @@ fn stale_cursor_err() -> ReadsError {
 impl<R, M> GitReadEngine<R, M>
 where
     R: GitObjectReader,
-    M: RepoMetaStore,
+    M: GitMetaReader,
 {
     /// Lists directory entries at `(ref, path)` with modes, blob sizes, and
     /// budgeted `lastCommit` attribution for each entry and for the directory

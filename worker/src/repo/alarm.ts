@@ -1,0 +1,222 @@
+import { createHostBridge } from "../bridge.js";
+import { buildKnotConfig } from "../config.js";
+import { nowUnixSecs } from "../do-util.js";
+import { bytesToBase64, fromSqlBlob } from "../encoding.js";
+import type { RpcEnvelope } from "../errors.js";
+import type { HostedRepoDto } from "../types.js";
+import { wasmRunRepoCompaction } from "../wasm-runtime.js";
+import { packObjectKey } from "./git-store.js";
+
+const MAX_OUTBOX_BACKOFF_SECS = 3600;
+const RETIRED_PACK_RETRY_BACKOFF_SECS = 60;
+const OUTBOX_ALARM_BATCH = 64;
+const RETIRED_PACK_ALARM_BATCH = 128;
+
+export async function scheduleNextAlarm(storage: DurableObjectStorage): Promise<void> {
+  const outboxMin = storage.sql
+    .exec<{ next_at: number | null }>(
+      "SELECT MIN(next_retry_at) AS next_at FROM outbox WHERE delivered = 0 AND visibility = 'public'",
+    )
+    .toArray()[0]?.next_at;
+
+  const packMin = storage.sql
+    .exec<{ next_at: number | null }>(
+      "SELECT MIN(retiring_at) AS next_at FROM git_packs WHERE state = 'retiring' AND retiring_at IS NOT NULL",
+    )
+    .toArray()[0]?.next_at;
+
+  const compactAt = storage.sql
+    .exec<{ scheduled_at: number }>(
+      "SELECT scheduled_at FROM compaction_schedule WHERE id = 1",
+    )
+    .toArray()[0]?.scheduled_at;
+
+  const candidates: number[] = [];
+  if (typeof outboxMin === "number") {
+    candidates.push(outboxMin);
+  }
+  if (typeof packMin === "number") {
+    candidates.push(packMin);
+  }
+  if (typeof compactAt === "number") {
+    candidates.push(compactAt);
+  }
+
+  if (candidates.length === 0) {
+    const existing = await storage.getAlarm();
+    if (existing !== null) {
+      await storage.deleteAlarm();
+    }
+    return;
+  }
+  const earliestSecs = Math.min(...candidates);
+  const targetMs = Math.max(Date.now() + 1_000, earliestSecs * 1000);
+  const existing = await storage.getAlarm();
+  if (existing === null || targetMs < existing) {
+    await storage.setAlarm(targetMs);
+  }
+}
+
+export async function runRepoAlarm(
+  storage: DurableObjectStorage,
+  env: Env,
+  meta: HostedRepoDto,
+  localRpc: (method: string, payloadJson: string) => Promise<string>,
+): Promise<void> {
+  const now = nowUnixSecs();
+
+  // 1. Retry undelivered PUBLIC outbox frames to FIREHOSE_DO with exponential backoff.
+  const pendingOutbox = storage.sql
+    .exec<{ rev: string; frame: ArrayBuffer; attempts: number }>(
+      "SELECT rev, frame, attempts FROM outbox WHERE delivered = 0 AND visibility = 'public' AND next_retry_at <= ? ORDER BY rev ASC LIMIT ?",
+      now,
+      OUTBOX_ALARM_BATCH,
+    )
+    .toArray();
+
+  if (pendingOutbox.length > 0) {
+    const firehose = env.FIREHOSE_DO.getByName("global");
+    for (const entry of pendingOutbox) {
+      try {
+        const respRaw = await firehose.firehoseRpc(
+          "deliverPublicFrame",
+          JSON.stringify({
+            repo_did: meta.did,
+            rev: entry.rev,
+            frame_b64: bytesToBase64(fromSqlBlob(entry.frame)),
+          }),
+        );
+        const parsed = JSON.parse(respRaw) as RpcEnvelope<number>;
+        if ("err" in parsed) {
+          throw new Error("message" in parsed.err ? parsed.err.message : parsed.err.code);
+        }
+        storage.sql.exec("UPDATE outbox SET delivered = 1 WHERE rev = ?", entry.rev);
+      } catch (err) {
+        const nextAttempts = entry.attempts + 1;
+        const backoffSecs = Math.min(MAX_OUTBOX_BACKOFF_SECS, 1 << Math.min(nextAttempts, 12));
+        const nextRetryAt = now + backoffSecs;
+        storage.sql.exec(
+          "UPDATE outbox SET attempts = ?, next_retry_at = ? WHERE rev = ?",
+          nextAttempts,
+          nextRetryAt,
+          entry.rev,
+        );
+        console.error(
+          JSON.stringify({
+            event: "repo_do_outbox_retry_failed",
+            repo: meta.did,
+            rev: entry.rev,
+            attempts: nextAttempts,
+            next_retry_at: nextRetryAt,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      }
+    }
+  }
+
+  // 2. Run due LSM packfile compaction via WASM (or offload.ts when configured)
+  //    BEFORE clearing the due schedule row, while preserving non-looping discipline.
+  const dueCompaction = storage.sql
+    .exec<{ scheduled_at: number }>(
+      "SELECT scheduled_at FROM compaction_schedule WHERE id = 1 AND scheduled_at <= ?",
+      now,
+    )
+    .toArray()[0];
+
+  if (dueCompaction) {
+    const activePackCount =
+      storage.sql
+        .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM git_packs WHERE state = 'active'")
+        .toArray()[0]?.cnt ?? 0;
+    const signingKeyHex = env.KNOT_SIGNING_KEY_HEX?.trim();
+
+    if (activePackCount > 0 && signingKeyHex) {
+      try {
+        const configJson = JSON.stringify(buildKnotConfig(env));
+        const bridge = createHostBridge(env, {
+          localRepo: {
+            repoDid: meta.did,
+            rpc: localRpc,
+          },
+        });
+        const summary = await wasmRunRepoCompaction(meta.did, configJson, signingKeyHex, bridge);
+        console.log(
+          JSON.stringify({
+            event: "repo_do_compaction_completed",
+            repo: meta.did,
+            new_pack_id: summary.new_pack_id ?? null,
+            packs_merged: summary.packs_merged,
+            packs_retired: summary.packs_retired,
+            objects_kept: summary.objects_kept,
+            objects_pruned: summary.objects_pruned,
+            bytes_written: summary.bytes_written,
+            bytes_reclaimed: summary.bytes_reclaimed,
+          }),
+        );
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            event: "repo_do_compaction_failed",
+            repo: meta.did,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      }
+    }
+
+    // Always clear due schedule rows so alarm() never loops on past schedules.
+    storage.sql.exec("DELETE FROM compaction_schedule WHERE scheduled_at <= ?", now);
+  }
+
+  // 3. Delete retired packs past `retiring_at <= now` from R2 and SQLite.
+  const retiredPacks = storage.sql
+    .exec<{ pack_id: string; inline_bytes: ArrayBuffer | null }>(
+      "SELECT pack_id, inline_bytes FROM git_packs WHERE state = 'retiring' AND retiring_at IS NOT NULL AND retiring_at <= ? ORDER BY retiring_at ASC LIMIT ?",
+      now,
+      RETIRED_PACK_ALARM_BATCH,
+    )
+    .toArray();
+
+  if (retiredPacks.length > 0) {
+    const remoteKeys = retiredPacks
+      .filter((p) => p.inline_bytes === null)
+      .map((p) => packObjectKey(meta.did, p.pack_id));
+
+    try {
+      if (remoteKeys.length > 0) {
+        await env.OBJECTS.delete(remoteKeys);
+      }
+      storage.transactionSync(() => {
+        for (const pack of retiredPacks) {
+          storage.sql.exec("DELETE FROM git_packs WHERE pack_id = ?", pack.pack_id);
+          storage.sql.exec("DELETE FROM git_objects WHERE pack_id = ?", pack.pack_id);
+        }
+      });
+    } catch (err) {
+      const retryAt = now + RETIRED_PACK_RETRY_BACKOFF_SECS;
+      storage.transactionSync(() => {
+        for (const pack of retiredPacks) {
+          storage.sql.exec(
+            "UPDATE git_packs SET retiring_at = ? WHERE pack_id = ? AND state = 'retiring'",
+            retryAt,
+            pack.pack_id,
+          );
+        }
+      });
+      console.error(
+        JSON.stringify({
+          event: "repo_do_pack_gc_failed",
+          repo: meta.did,
+          pack_count: retiredPacks.length,
+          retry_at: retryAt,
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    }
+  }
+
+  // 4. Reschedule next alarm if pending outbox retries, future pack retirements,
+  //    or future compactions remain (and guarantee getAlarm() === null when idle).
+  await scheduleNextAlarm(storage);
+}

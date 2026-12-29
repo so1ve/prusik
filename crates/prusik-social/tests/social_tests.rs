@@ -6,11 +6,11 @@ use bytes::Bytes;
 use futures::executor::block_on;
 use http::StatusCode;
 use prusik_ports::{
-    BlobListPage, BoxFuture, CommitGraphPage, CommitGraphQuery, CommitHead, CommitRow, HostedRepo,
-    ListPage, ListRecordsQuery, ObjectMeta, ObjectStore, OutboxEntry, PackLocation, PackMeta,
-    PortError, PrivateOpsPage, PushCommitResult, PushCommitTx, PutOptions, RecordCommitResult,
-    RecordCommitTx, RefSnapshot, RepoMetaStore, RepoPatch, SignedAtCommit, SocialIndexEntry,
-    SocialStanding, StoredBlobMeta, StoredRecord,
+    BlobListPage, BoxFuture, CommitGraphPage, CommitGraphQuery, CommitRow, GitMetaReader,
+    HostedRepo, ListPage, ListRecordsQuery, ObjectMeta, ObjectStore, OutboxEntry, PackLocation,
+    PackMeta, PortError, PrivateOpsPage, PushCommitResult, PushCommitTx, PutOptions,
+    RecordCommitResult, RecordCommitTx, RefSnapshot, RepoMetaStore, RepoPatch, SignedAtCommit,
+    SocialIndexEntry, SocialStanding, StoredBlobMeta, StoredRecord,
 };
 use prusik_social::acl::{reject_swap_commit, require_swap_record, verify_swap_cid};
 use prusik_social::{
@@ -297,49 +297,7 @@ impl MemMeta {
     }
 }
 
-impl RepoMetaStore for MemMeta {
-    fn create_repo<'a>(&'a self, repo: HostedRepo) -> BoxFuture<'a, Result<(), PortError>> {
-        self.add_repo(repo);
-        Box::pin(async { Ok(()) })
-    }
-
-    fn get_repo<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Option<HostedRepo>, PortError>> {
-        let found = self.state.lock().unwrap().repos.get(repo).cloned();
-        Box::pin(async move { Ok(found) })
-    }
-
-    fn update_repo<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _patch: RepoPatch,
-    ) -> BoxFuture<'a, Result<HostedRepo, PortError>> {
-        Box::pin(async { Err(PortError::Unsupported("update_repo".into())) })
-    }
-
-    fn delete_repo<'a>(&'a self, repo: &'a RepoDid) -> BoxFuture<'a, Result<(), PortError>> {
-        self.state.lock().unwrap().repos.remove(repo);
-        Box::pin(async { Ok(()) })
-    }
-
-    fn commit_push<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _tx: PushCommitTx,
-    ) -> BoxFuture<'a, Result<PushCommitResult, PortError>> {
-        Box::pin(async { Err(PortError::Unsupported("commit_push".into())) })
-    }
-
-    fn commit_records<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _tx: RecordCommitTx,
-    ) -> BoxFuture<'a, Result<RecordCommitResult, PortError>> {
-        Box::pin(async { Err(PortError::Unsupported("commit_records".into())) })
-    }
-
+impl GitMetaReader for MemMeta {
     fn list_refs<'a>(&'a self, repo: &'a RepoDid) -> BoxFuture<'a, Result<RefSnapshot, PortError>> {
         let snap = self
             .state
@@ -390,6 +348,50 @@ impl RepoMetaStore for MemMeta {
     ) -> BoxFuture<'a, Result<CommitGraphPage, PortError>> {
         Box::pin(async { Ok(CommitGraphPage::default()) })
     }
+}
+
+impl RepoMetaStore for MemMeta {
+    fn create_repo<'a>(&'a self, repo: HostedRepo) -> BoxFuture<'a, Result<(), PortError>> {
+        self.add_repo(repo);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn get_repo<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+    ) -> BoxFuture<'a, Result<Option<HostedRepo>, PortError>> {
+        let found = self.state.lock().unwrap().repos.get(repo).cloned();
+        Box::pin(async move { Ok(found) })
+    }
+
+    fn update_repo<'a>(
+        &'a self,
+        _repo: &'a RepoDid,
+        _patch: RepoPatch,
+    ) -> BoxFuture<'a, Result<HostedRepo, PortError>> {
+        Box::pin(async { Err(PortError::Unsupported("update_repo".into())) })
+    }
+
+    fn delete_repo<'a>(&'a self, repo: &'a RepoDid) -> BoxFuture<'a, Result<(), PortError>> {
+        self.state.lock().unwrap().repos.remove(repo);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn commit_push<'a>(
+        &'a self,
+        _repo: &'a RepoDid,
+        _tx: PushCommitTx,
+    ) -> BoxFuture<'a, Result<PushCommitResult, PortError>> {
+        Box::pin(async { Err(PortError::Unsupported("commit_push".into())) })
+    }
+
+    fn commit_records<'a>(
+        &'a self,
+        _repo: &'a RepoDid,
+        _tx: RecordCommitTx,
+    ) -> BoxFuture<'a, Result<RecordCommitResult, PortError>> {
+        Box::pin(async { Err(PortError::Unsupported("commit_records".into())) })
+    }
 
     fn record<'a>(
         &'a self,
@@ -434,10 +436,6 @@ impl RepoMetaStore for MemMeta {
         _repo: &'a RepoDid,
     ) -> BoxFuture<'a, Result<Option<SignedAtCommit>, PortError>> {
         Box::pin(async { Ok(None) })
-    }
-
-    fn heads<'a>(&'a self) -> BoxFuture<'a, Result<Vec<(RepoDid, CommitHead)>, PortError>> {
-        Box::pin(async { Ok(Vec::new()) })
     }
 
     fn export_car<'a>(

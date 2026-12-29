@@ -14,31 +14,28 @@ pub struct DecodedCar {
     pub blocks: Vec<(Cid, Vec<u8>)>,
 }
 
-fn write_varint(mut value: u64, out: &mut Vec<u8>) {
-    while value >= 0x80 {
-        out.push((value as u8) | 0x80);
-        value >>= 7;
-    }
-    out.push(value as u8);
+fn write_varint(value: u64, out: &mut Vec<u8>) {
+    let mut buf = unsigned_varint::encode::u64_buffer();
+    out.extend_from_slice(unsigned_varint::encode::u64(value, &mut buf));
 }
 
 fn read_varint(input: &[u8], offset: &mut usize) -> Result<u64, AtrepoError> {
-    let mut value = 0u64;
-    let mut shift = 0u32;
-    loop {
-        let &byte = input
-            .get(*offset)
-            .ok_or_else(|| AtrepoError::Car("unexpected EOF reading varint".into()))?;
-        *offset += 1;
-        value |= u64::from(byte & 0x7f) << shift;
-        if (byte & 0x80) == 0 {
-            return Ok(value);
+    let slice = input
+        .get(*offset..)
+        .ok_or_else(|| AtrepoError::Car("unexpected EOF reading varint".into()))?;
+    let (value, rest) = unsigned_varint::decode::u64(slice).map_err(|err| match err {
+        unsigned_varint::decode::Error::Insufficient => {
+            AtrepoError::Car("unexpected EOF reading varint".into())
         }
-        shift += 7;
-        if shift >= 64 {
-            return Err(AtrepoError::Car("varint overflow".into()));
+        unsigned_varint::decode::Error::Overflow => AtrepoError::Car("varint overflow".into()),
+        unsigned_varint::decode::Error::NotMinimal => {
+            AtrepoError::Car("non-canonical varint encoding".into())
         }
-    }
+        _ => AtrepoError::Car(format!("invalid varint: {err}")),
+    })?;
+    *offset = input.len() - rest.len();
+
+    Ok(value)
 }
 
 /// Encodes a CAR v1 archive with one or more roots and deduplicated blocks.
@@ -248,5 +245,26 @@ mod tests {
         .unwrap();
         assert!(proof.blocks.iter().any(|(c, _)| *c == records[0].cid.cid()));
         assert!(!proof.blocks.iter().any(|(c, _)| *c == records[1].cid.cid()));
+    }
+
+    #[test]
+    fn decode_car_rejects_non_canonical_overlong_varints() {
+        // Non-canonical zero length (`0x80 0x00`) in CAR header length prefix.
+        let err = decode_car(&[0x80, 0x00]).unwrap_err();
+        assert!(matches!(err, AtrepoError::Car(_)));
+
+        // Non-canonical varint (`0x81 0x00` encoding 1) in block section
+        // prefix.
+        let b1 = encode(&Ipld::String("block".into())).unwrap();
+        let c1 = cid_of(&b1);
+        let mut valid = car(c1, [(&c1, b1.as_slice())]).unwrap();
+        // Truncate right after valid header and append an overlong section
+        // length.
+        let mut off = 0;
+        let hdr_len = read_varint(&valid, &mut off).unwrap() as usize;
+        valid.truncate(off + hdr_len);
+        valid.extend_from_slice(&[0x80, 0x00]);
+        let err = decode_car(&valid).unwrap_err();
+        assert!(matches!(err, AtrepoError::Car(_)));
     }
 }

@@ -15,6 +15,7 @@ const computeContainer = defineContainer({
 
 const baseExports = {
   RepoDO: exports.durableObject({ storage: "sqlite" }),
+  RegistryDO: exports.durableObject({ storage: "sqlite" }),
   FirehoseDO: exports.durableObject({ storage: "sqlite" }),
 };
 
@@ -73,6 +74,7 @@ export default defineConfig((ctx) => {
       env: {
         OBJECTS: bindings.r2({ name: "prusik-objects" }),
         REPO_DO: bindings.durableObject({ worker: self, exportName: "RepoDO" }),
+        REGISTRY_DO: bindings.durableObject({ worker: self, exportName: "RegistryDO" }),
         FIREHOSE_DO: bindings.durableObject({ worker: self, exportName: "FirehoseDO" }),
         COMPUTE_CONTAINER: containers
           ? bindings.durableObject({ worker: containerSelf, exportName: "ComputeContainer" })

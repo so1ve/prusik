@@ -1,16 +1,21 @@
 import { createHostBridge, type HostBridge } from "./bridge.js";
 import { ComputeContainer } from "./compute-container.js";
-import { buildKnotConfig, requireSigningKeyHex } from "./config.js";
+import {
+  buildKnotConfig,
+  isComputeOffloadEnabled,
+  requireSigningKeyHex,
+} from "./config.js";
 import { PortBridgeError } from "./errors.js";
 import { FirehoseDO } from "./firehose-do.js";
-import {
-  dispatchStreamingReceivePack,
-  isComputeOffloadEnabled,
-  readBoundedOrSpillStream,
-} from "./offload.js";
+import { dispatchStreamingReceivePack } from "./offload.js";
 import { handleNotifyQueue, type NotifyWriteQueueMessage } from "./queue.js";
+import { RegistryDO } from "./registry-do.js";
 import { RepoDO } from "./repo-do.js";
-import { readBoundedBody } from "./ssrf.js";
+import {
+  parseContentLength,
+  readBoundedBody,
+  readBoundedOrSpillStream,
+} from "./streams.js";
 import {
   parse_firehose_cursor,
   wasmCommitStreamingReceivePack,
@@ -19,7 +24,7 @@ import {
   type WasmHttpResponse,
 } from "./wasm-runtime.js";
 
-export { ComputeContainer, FirehoseDO, RepoDO };
+export { ComputeContainer, FirehoseDO, RegistryDO, RepoDO };
 
 interface WasmHttpRequest {
   method: string;
@@ -73,15 +78,6 @@ function isReceivePackRoute(pathname: string): boolean {
     (segs.length === 2 && Boolean(segs[0]) && segs[1] === "git-receive-pack") ||
     (segs.length === 3 && Boolean(segs[0]) && Boolean(segs[1]) && segs[2] === "git-receive-pack")
   );
-}
-
-function parseContentLength(req: Request): number | null {
-  const raw = req.headers.get("Content-Length");
-  if (raw === null) {
-    return null;
-  }
-  const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 }
 
 function buildWasmResponseHeaders(headersJson: string): Headers {
@@ -288,7 +284,7 @@ async function handleRequest(
   } else {
     let buffered: Uint8Array | null = null;
     if (method === "POST" && isComputeOffloadEnabled(env) && isReceivePackRoute(url.pathname)) {
-      const declaredLen = parseContentLength(request);
+      const declaredLen = parseContentLength(request.headers);
       if (declaredLen !== null && declaredLen > MAX_REQUEST_BODY_BYTES) {
         return handleStreamingReceivePack(
           env,

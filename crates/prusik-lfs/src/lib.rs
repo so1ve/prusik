@@ -16,9 +16,11 @@ pub mod types;
 pub use batch::{
     LfsConfig, handle_batch, object_href, parse_batch_request, plan_batch, validate_batch_request,
 };
+pub use prusik_ports::http_preconditions::{
+    ByteRange, RangeError, etag_matches, if_range_allows, parse_single_byte_range,
+};
 pub use transfer::{
-    LfsGetBody, LfsGetResponse, LfsPutOutcome, RangeError, etag_matches, get_object,
-    if_range_allows, parse_content_length, parse_single_byte_range, put_object,
+    LfsGetBody, LfsGetResponse, LfsPutOutcome, get_object, parse_content_length, put_object,
 };
 pub use types::{
     BASIC_TRANSFER, BATCH_MEDIA_TYPE, BatchAction, BatchActions, BatchObject, BatchObjectError,

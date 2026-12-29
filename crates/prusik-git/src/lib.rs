@@ -25,7 +25,7 @@ pub use delta::{apply_delta, encode_copy_insert_delta};
 pub use error::GitError;
 pub use filter::{FetchFilter, NormalizedFilter};
 pub use graph::{ancestry_reaches, ancestry_reaches_with_reader};
-pub use hash::{PackHasher, compute_object_oid};
+pub use hash::{PackHasher, compute_object_oid, try_compute_object_oid};
 pub use pack::{
     IngestedPack, PACK_MAGIC, PACK_VERSION, RawEntryKind, UnpackedObject, compress_entry,
     decode_entry_header, empty_pack, encode_entry_header, encode_ofs_delta_offset,

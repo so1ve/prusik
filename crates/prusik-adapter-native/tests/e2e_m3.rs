@@ -36,15 +36,16 @@ use bytes::Bytes;
 use flate2::Compression;
 use flate2::write::{GzEncoder, ZlibEncoder};
 use http::{HeaderMap, StatusCode, header};
-use prusik_adapter_native::compute_http::{
+use prusik_adapter_native::compute_server::{
     HEADER_LIMITS, HEADER_OBJECT_FORMAT, HEADER_REPO_DID, HEADER_SNAPSHOT_KEY,
 };
 use prusik_adapter_native::{
     ComputeServerState, HttpComputeOffload, HttpLimits, NativeKnot, ObjectStoreAdapter, OsEntropy,
     ReqwestHttpClient, SqliteFirehoseHub, SqliteRegistryStore, SqliteRepoMetaStore, SystemClock,
-    compute_router, execute_compact, router as native_router,
+    compute_router, router as native_router,
 };
 use prusik_atproto::{K256Signer, mint_service_jwt};
+use prusik_core::compute::execute_compact;
 use prusik_core::{CoreRequest, CoreResponse, KnotConfig, KnotService};
 use prusik_git::{
     CompactionPolicy, PACK_MAGIC, PACK_VERSION, PackHasher, PackObjectReader, compress_entry,
@@ -52,8 +53,8 @@ use prusik_git::{
     pack_object_key, unpack_pack, write_flush, write_pack_from_objects, write_str,
 };
 use prusik_ports::{
-    BoxFuture, CompactionRequest, ComputeOffload, FirehoseHub, HeavyIngestRequest, HeavyReadKind,
-    HeavyReadRequest, HttpClient, HttpRequest, HttpResponse, ObjectStore,
+    BoxFuture, CompactionRequest, ComputeOffload, FirehoseHub, GitMetaReader, HeavyIngestRequest,
+    HeavyReadKind, HeavyReadRequest, HttpClient, HttpRequest, HttpResponse, ObjectStore,
     OffloadedReceivePackResult, PackMeta, PackState, PortError, PushCommitTx, PutOptions,
     RefUpdate, RegistryStore, RepoMetaStore,
 };
@@ -579,7 +580,7 @@ async fn e2e_m3_sqlite_compaction_preserves_keep_refs_and_gcs_retired_packs_from
     let reader = PackObjectReader::new(
         repo.did.clone(),
         fmt,
-        Arc::clone(&knot.meta) as Arc<dyn RepoMetaStore>,
+        Arc::clone(&knot.meta) as Arc<dyn GitMetaReader>,
         Arc::clone(&knot.objects) as Arc<dyn ObjectStore>,
         PackLimits::native_default(),
     );
@@ -1745,6 +1746,7 @@ async fn e2e_m3_http_compute_offload_roundtrip_ingest_read_and_compaction_keep_r
     let summary = offload
         .run_compaction(CompactionRequest {
             repo_did: repo.did.clone(),
+            object_format: None,
             extra_roots: Vec::new(),
             inline_threshold_bytes: None,
             retire_grace_secs: None,
@@ -1765,7 +1767,7 @@ async fn e2e_m3_http_compute_offload_roundtrip_ingest_read_and_compaction_keep_r
     let reader = PackObjectReader::new(
         repo.did.clone(),
         fmt,
-        Arc::clone(&knot.meta) as Arc<dyn RepoMetaStore>,
+        Arc::clone(&knot.meta) as Arc<dyn GitMetaReader>,
         Arc::clone(&knot.objects) as Arc<dyn ObjectStore>,
         PackLimits::native_default(),
     );
@@ -1784,9 +1786,10 @@ async fn e2e_m3_http_compute_offload_roundtrip_ingest_read_and_compaction_keep_r
     // Also verify direct `execute_compact` helper is idempotent with 1 active
     // L1 pack.
     let res = execute_compact(
-        &knot.compute_state(),
+        &knot.compute_state().context(),
         CompactionRequest {
             repo_did: repo.did.clone(),
+            object_format: None,
             extra_roots: Vec::new(),
             inline_threshold_bytes: None,
             retire_grace_secs: Some(0),
@@ -2113,7 +2116,7 @@ async fn m3_e2e_stateless_compute_metadata_closure() {
     let primary_reader = PackObjectReader::new(
         repo_did.clone(),
         fmt,
-        Arc::clone(&primary_meta) as Arc<dyn RepoMetaStore>,
+        Arc::clone(&primary_meta) as Arc<dyn GitMetaReader>,
         Arc::clone(&shared_objects) as Arc<dyn ObjectStore>,
         PackLimits::native_default(),
     );
@@ -2239,7 +2242,7 @@ async fn m3_e2e_stateless_compute_metadata_closure() {
     let post_reader = PackObjectReader::new(
         repo_did.clone(),
         fmt,
-        Arc::clone(&primary_meta) as Arc<dyn RepoMetaStore>,
+        Arc::clone(&primary_meta) as Arc<dyn GitMetaReader>,
         Arc::clone(&shared_objects) as Arc<dyn ObjectStore>,
         PackLimits::native_default(),
     );
@@ -2556,7 +2559,7 @@ async fn m3_e2e_stateless_compute_metadata_closure() {
     let final_reader = PackObjectReader::new(
         repo_did.clone(),
         fmt,
-        Arc::clone(&primary_meta) as Arc<dyn RepoMetaStore>,
+        Arc::clone(&primary_meta) as Arc<dyn GitMetaReader>,
         Arc::clone(&shared_objects) as Arc<dyn ObjectStore>,
         PackLimits::native_default(),
     );

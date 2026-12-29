@@ -28,8 +28,9 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::KnotService;
-use crate::governance::url_is_https_or_loopback;
-use crate::http_types::{CoreError, CoreRequest, CoreResponse, CoreResult, parse_json_body};
+use crate::http_types::{
+    CoreError, CoreRequest, CoreResponse, CoreResult, parse_json_body, url_is_https_or_loopback,
+};
 
 pub const HANDOVER_REPO_NSID: &str = "org.tangled.temp.server.handoverRepo";
 pub const CANCEL_HANDOVER_NSID: &str = "org.tangled.temp.server.cancelHandover";

@@ -52,7 +52,7 @@ pub fn write_pack_from_objects(
     }
     let mut hasher = PackHasher::new(format);
     hasher.update(&out);
-    let checksum = hasher.finalize();
+    let checksum = hasher.try_finalize()?;
     out.extend_from_slice(checksum.as_bytes());
     Ok((Bytes::from(out), checksum))
 }
@@ -768,7 +768,7 @@ async fn emit_pack_for_oids(
 
     let mut hasher = PackHasher::new(format);
     hasher.update(&out);
-    let checksum = hasher.finalize();
+    let checksum = hasher.try_finalize()?;
     out.extend_from_slice(checksum.as_bytes());
 
     Ok((Bytes::from(out), checksum))

@@ -13,6 +13,8 @@ use bytes::Bytes;
 pub mod compute;
 pub mod error;
 pub mod firehose;
+pub mod git_meta;
+pub mod http_preconditions;
 pub mod object_store;
 pub mod registry;
 pub mod repo_meta;
@@ -65,6 +67,14 @@ pub use compute::{
 };
 pub use error::PortError;
 pub use firehose::{FirehoseFrame, FirehoseHub};
+pub use git_meta::{
+    CommitGraphPage, CommitGraphQuery, CommitHead, CommitRow, CompactionSwapTx, GitMetaReader,
+    GitObjectReader, PackLocation, PackMeta, PackState, RefSnapshot, RefTransition, RefUpdate,
+};
+pub use http_preconditions::{
+    ByteRange, RangeError, etag_matches, etag_matches_value, if_range_allows,
+    parse_single_byte_range,
+};
 pub use object_store::{
     ListPage, ObjectMeta, ObjectStore, PresignMethod, PresignRequest, PresignedUrl, PutOptions,
 };
@@ -73,12 +83,10 @@ pub use registry::{
     RepoListPage,
 };
 pub use repo_meta::{
-    BlobListPage, CommitGraphPage, CommitGraphQuery, CommitHead, CommitRow, CompactionSwapTx,
-    HandoverRecord, HostedRepo, ImportState, ListRecordsQuery, OutboxEntry, PackLocation, PackMeta,
-    PackState, PrivateOp, PrivateOpsPage, PushCommitResult, PushCommitTx, RecordCommitResult,
-    RecordCommitTx, RecordWrite, RecordWriteKind, RefSnapshot, RefUpdate, RepoMetaStore, RepoPatch,
-    SignedAtCommit, SocialIndexEntry, SocialRecordMeta, SocialStanding, SpaceLease, StoredBlobMeta,
-    StoredRecord, SwapCondition,
+    BlobListPage, HandoverRecord, HostedRepo, ImportState, ListRecordsQuery, OutboxEntry,
+    PrivateOp, PrivateOpsPage, PushCommitResult, PushCommitTx, RecordCommitResult, RecordCommitTx,
+    RecordWrite, RecordWriteKind, RepoMetaStore, RepoPatch, SignedAtCommit, SocialIndexEntry,
+    SocialRecordMeta, SocialStanding, SpaceLease, StoredBlobMeta, StoredRecord, SwapCondition,
 };
 pub use runtime::{
     Clock, Entropy, HttpClient, HttpRequest, HttpResponse, ManualClock, SeededEntropy, Signer,

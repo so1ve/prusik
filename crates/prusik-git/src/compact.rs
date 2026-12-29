@@ -528,7 +528,7 @@ pub async fn compact_packs(
 
     let mut hasher = PackHasher::new(format);
     hasher.update(&out);
-    let pack_checksum = hasher.finalize();
+    let pack_checksum = hasher.try_finalize()?;
     out.extend_from_slice(pack_checksum.as_bytes());
 
     let byte_size = out.len() as u64;

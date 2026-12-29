@@ -1,10 +1,9 @@
-import { SELF, createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
+import { SELF } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeAll, describe, expect, it } from "vitest";
 import { bytesToHex } from "../src/encoding.js";
-import worker from "../src/index.js";
 import type { RpcEnvelope } from "../src/errors.js";
-import type { OutboxEntryDto } from "../src/repo-do.js";
+import type { OutboxEntryDto } from "../src/repo/atproto-store.js";
 import {
   basicAuth,
   buildCommitPayload,
@@ -12,6 +11,7 @@ import {
   buildReceivePackBody,
   buildTreePayload,
   createTestAccount,
+  fetchWithEnv,
   hashGitObject,
   installMockPlc,
   nullOidHex,
@@ -23,13 +23,6 @@ const BASE = "https://knot.test.local";
 const KNOT_DID = "did:web:knot.test.local";
 const LFS_MEDIA_TYPE = "application/vnd.git-lfs+json";
 const TEXT_ENCODER = new TextEncoder();
-
-async function fetchWithEnv(request: Request, envOverride: Env): Promise<Response> {
-  const ctx = createExecutionContext();
-  const resp = await worker.fetch(request, envOverride, ctx);
-  await waitOnExecutionContext(ctx);
-  return resp;
-}
 
 describe("Private Repo Zero-Leak, Existence Oracle Closure, and Git LFS", () => {
   let alice: TestAccount;

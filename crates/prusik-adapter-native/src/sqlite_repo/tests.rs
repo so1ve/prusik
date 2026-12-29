@@ -1,0 +1,913 @@
+use std::collections::BTreeMap;
+
+use bytes::Bytes;
+use prusik_atproto::K256Signer;
+use prusik_atrepo::{Cid, Ipld, commit_records, decode_car, encode, read_tree};
+use prusik_ports::{
+    Clock, CommitGraphQuery, CommitHead, CommitRow, CompactionSwapTx, GitMetaReader,
+    HandoverRecord, HostedRepo, ImportState, OutboxEntry, PackLocation, PackMeta, PackState,
+    PortError, PushCommitTx, RecordCommitTx, RecordWrite, RecordWriteKind, RefUpdate,
+    RepoMetaStore, SignedAtCommit, SocialRecordMeta, SpaceLease, StoredBlobMeta, SwapCondition,
+};
+use prusik_types::{
+    AccountDid, BlobCid, BranchName, ContributionPolicy, HandoverPhase, ImportStatusKind, KnotId,
+    ObjectFormat, ObjectKind, Oid, RecordCid, RecordCollection, RecordRkey, RefName, RefTransition,
+    RepoDid, RepoName, RepoRkey, RepoRole, ServiceDid, Sha256Digest, Tid, UnixSeconds, Visibility,
+};
+
+use super::SqliteRepoMetaStore;
+use super::schema::sanitize_did;
+use crate::SystemClock;
+
+fn sample_repo(did: &str) -> HostedRepo {
+    HostedRepo {
+        did: RepoDid::new(did).unwrap(),
+        owner: AccountDid::new("did:plc:owner").unwrap(),
+        rkey: RepoRkey::new("prusik").unwrap(),
+        name: RepoName::new("prusik").unwrap(),
+        object_format: ObjectFormat::Sha1,
+        visibility: Visibility::Public,
+        contribution_policy: ContributionPolicy::Anyone,
+        default_branch: BranchName::new("main").unwrap(),
+        description: Some("test repo".into()),
+        created_at_secs: 1_700_000_000,
+    }
+}
+
+#[tokio::test]
+async fn concurrent_push_cas_allows_exactly_one_winner() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteRepoMetaStore::open(dir.path()).unwrap();
+    let repo = sample_repo("did:plc:concurrentrepo");
+    store.create_repo(repo.clone()).await.unwrap();
+
+    let ref_main = RefName::new("refs/heads/main").unwrap();
+    let oid_init = Oid::from_hex(&"1".repeat(40)).unwrap();
+    let oid_a = Oid::from_hex(&"a".repeat(40)).unwrap();
+    let oid_b = Oid::from_hex(&"b".repeat(40)).unwrap();
+
+    // Seed initial branch
+    store
+        .commit_push(
+            &repo.did,
+            PushCommitTx {
+                ref_updates: vec![RefUpdate {
+                    name: ref_main.clone(),
+                    transition: RefTransition::Create { new: oid_init },
+                }],
+                new_default_branch: None,
+                pack: Some(PackMeta {
+                    pack_id: "inline:1".into(),
+                    level: 0,
+                    byte_size: 16,
+                    object_count: 1,
+                    inline_bytes: Some(Bytes::from_static(b"PACK\0\0\0\x02")),
+                    state: PackState::Active,
+                    created_at_secs: 100,
+                }),
+                objects: vec![PackLocation {
+                    oid: oid_init,
+                    kind: ObjectKind::Commit,
+                    pack_id: "inline:1".into(),
+                    pack_offset: 12,
+                    compressed_len: 4,
+                    uncompressed_len: 10,
+                    delta_base: None,
+                }],
+                commits: vec![CommitRow {
+                    oid: oid_init,
+                    tree_oid: Oid::from_hex(&"2".repeat(40)).unwrap(),
+                    parents: vec![],
+                    author_time: 100,
+                    committer_time: 100,
+                    author_line: "Ray <ray@example.com>".into(),
+                    summary: "initial".into(),
+                }],
+                record_writes: vec![],
+                at_commit: None,
+                outbox: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Race two concurrent advances from oid_init -> oid_a and oid_init ->
+    // oid_b
+    let s1 = store.clone();
+    let s2 = store.clone();
+    let d1 = repo.did.clone();
+    let d2 = repo.did.clone();
+    let r1 = ref_main.clone();
+    let r2 = ref_main.clone();
+
+    let (res1, res2) = tokio::join!(
+        s1.commit_push(
+            &d1,
+            PushCommitTx {
+                ref_updates: vec![RefUpdate {
+                    name: r1,
+                    transition: RefTransition::Advance {
+                        old: oid_init,
+                        new: oid_a,
+                    },
+                }],
+                new_default_branch: None,
+                pack: None,
+                objects: vec![],
+                commits: vec![],
+                record_writes: vec![],
+                at_commit: None,
+                outbox: None,
+            },
+        ),
+        s2.commit_push(
+            &d2,
+            PushCommitTx {
+                ref_updates: vec![RefUpdate {
+                    name: r2,
+                    transition: RefTransition::Advance {
+                        old: oid_init,
+                        new: oid_b,
+                    },
+                }],
+                new_default_branch: None,
+                pack: None,
+                objects: vec![],
+                commits: vec![],
+                record_writes: vec![],
+                at_commit: None,
+                outbox: None,
+            },
+        ),
+    );
+
+    let wins = [res1.is_ok(), res2.is_ok()]
+        .into_iter()
+        .filter(|ok| *ok)
+        .count();
+    assert_eq!(wins, 1, "exactly one concurrent CAS push must win");
+    let loser = if res1.is_err() {
+        res1.unwrap_err()
+    } else {
+        res2.unwrap_err()
+    };
+    assert!(matches!(loser, PortError::CasConflict(_)));
+
+    let snap = store.list_refs(&repo.did).await.unwrap();
+    let winner_oid = snap.refs[&ref_main];
+    assert!(winner_oid == oid_a || winner_oid == oid_b);
+
+    // Verify pack inline bytes & object lookup persisted
+    let packs = store.list_packs(&repo.did).await.unwrap();
+    assert_eq!(packs.len(), 1);
+    assert_eq!(
+        packs[0].inline_bytes.as_deref(),
+        Some(&b"PACK\0\0\0\x02"[..])
+    );
+    let locs = store.lookup_objects(&repo.did, &[oid_init]).await.unwrap();
+    assert_eq!(locs[0].as_ref().unwrap().pack_id, "inline:1");
+}
+
+#[tokio::test]
+async fn commit_records_swap_cas_and_export_car_full_and_non_inclusion_proof() {
+    let store = SqliteRepoMetaStore::in_memory();
+    let repo = sample_repo("did:plc:carrepo");
+    store.create_repo(repo.clone()).await.unwrap();
+
+    let signer = K256Signer::from_slice(&[3u8; 32]).unwrap();
+    let col = RecordCollection::new("org.tangled.track.ticket").unwrap();
+    let rkey1 = RecordRkey::new("3lubrptx57d10").unwrap();
+    let rkey2 = RecordRkey::new("3lubrptx57d20").unwrap();
+
+    let body1 = encode(&Ipld::String("first".into())).unwrap();
+    let cid1 = RecordCid::from_dag_cbor(&body1);
+    let body2 = encode(&Ipld::String("second".into())).unwrap();
+    let cid2 = RecordCid::from_dag_cbor(&body2);
+
+    let mut records_map = BTreeMap::new();
+    records_map.insert(format!("{col}/{rkey1}"), cid1.cid());
+    records_map.insert(format!("{col}/{rkey2}"), cid2.cid());
+
+    let rev1 = Tid::from_parts(1_700_000_000_000_000, 1).unwrap();
+    let committed = commit_records(
+        repo.did.as_str(),
+        rev1.as_str(),
+        &records_map,
+        &[(&cid1.cid(), &body1), (&cid2.cid(), &body2)],
+        &signer,
+    )
+    .unwrap();
+
+    let at_commit = SignedAtCommit {
+        head: CommitHead {
+            cid: committed.commit.record_cid,
+            rev: rev1,
+            data_cid: RecordCid::new(committed.data).unwrap(),
+        },
+        commit_bytes: Bytes::from(committed.commit.bytes.clone()),
+    };
+
+    store
+        .commit_records(
+            &repo.did,
+            RecordCommitTx {
+                writes: vec![
+                    RecordWrite {
+                        collection: col.clone(),
+                        rkey: rkey1.clone(),
+                        swap: SwapCondition::MustNotExist,
+                        kind: RecordWriteKind::Put {
+                            cid: cid1,
+                            body: Bytes::from(body1.clone()),
+                        },
+                        social: Some(SocialRecordMeta {
+                            author: repo.owner.clone(),
+                            parent: None,
+                            erased: false,
+                        }),
+                    },
+                    RecordWrite {
+                        collection: col.clone(),
+                        rkey: rkey2.clone(),
+                        swap: SwapCondition::MustNotExist,
+                        kind: RecordWriteKind::Put {
+                            cid: cid2,
+                            body: Bytes::from(body2.clone()),
+                        },
+                        social: Some(SocialRecordMeta {
+                            author: repo.owner.clone(),
+                            parent: None,
+                            erased: false,
+                        }),
+                    },
+                ],
+                at_commit: at_commit.clone(),
+                outbox: Some(OutboxEntry {
+                    repo_did: repo.did.clone(),
+                    rev: rev1,
+                    visibility: Visibility::Public,
+                    frame: Bytes::from_static(b"frame1"),
+                    delivered: false,
+                    attempts: 0,
+                    next_retry_at_secs: 0,
+                }),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Stale swapRecord returns InvalidSwap with current CID
+    let stale_err = store
+        .commit_records(
+            &repo.did,
+            RecordCommitTx {
+                writes: vec![RecordWrite {
+                    collection: col.clone(),
+                    rkey: rkey1.clone(),
+                    swap: SwapCondition::Matches(cid2),
+                    kind: RecordWriteKind::Put {
+                        cid: cid2,
+                        body: Bytes::from(body2.clone()),
+                    },
+                    social: None,
+                }],
+                at_commit,
+                outbox: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        stale_err,
+        PortError::InvalidSwap { current_cid, .. } if current_cid == cid1
+    ));
+
+    // Full CAR export decodes cleanly to the exact MST
+    let full_car = store.export_car(&repo.did, None).await.unwrap().unwrap();
+    let decoded_full = decode_car(&full_car).unwrap();
+    assert_eq!(decoded_full.roots, vec![committed.commit.cid]);
+    let full_blocks: BTreeMap<Cid, Vec<u8>> = decoded_full.blocks.into_iter().collect();
+    assert_eq!(
+        read_tree(committed.data, &full_blocks).unwrap(),
+        records_map
+    );
+
+    // Single-record non-inclusion CAR export succeeds and excludes unrelated
+    // record bodies
+    let proof_car = store
+        .export_car(&repo.did, Some("org.tangled.track.ticket/3lubrptx57d15"))
+        .await
+        .unwrap()
+        .unwrap();
+    let decoded_proof = decode_car(&proof_car).unwrap();
+    assert_eq!(decoded_proof.roots, vec![committed.commit.cid]);
+    assert!(
+        !decoded_proof.blocks.iter().any(|(c, _)| *c == cid1.cid()),
+        "non-inclusion proof must not bundle unrelated record bodies"
+    );
+
+    // Outbox pending -> mark delivered
+    let pending = store.outbox_pending(&repo.did, 10).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    store.mark_outbox_delivered(&repo.did, &rev1).await.unwrap();
+    assert!(
+        store
+            .outbox_pending(&repo.did, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Blob listing with since TID filter
+    let b1 = BlobCid::from_bytes(b"blob-1");
+    let b2 = BlobCid::from_bytes(b"blob-2");
+    let rev2 = Tid::from_parts(1_700_000_001_000_000, 1).unwrap();
+    store
+        .register_blob(
+            &repo.did,
+            StoredBlobMeta {
+                cid: b1,
+                mime_type: "image/png".into(),
+                size: 6,
+                rev: Some(rev1),
+                created_at_secs: 100,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .register_blob(
+            &repo.did,
+            StoredBlobMeta {
+                cid: b2,
+                mime_type: "image/png".into(),
+                size: 6,
+                rev: Some(rev2),
+                created_at_secs: 101,
+            },
+        )
+        .await
+        .unwrap();
+    let since_page = store
+        .list_blobs(&repo.did, Some(&rev1), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(since_page.cids, vec![b2]);
+
+    // JTI single-use admission
+    assert!(
+        store
+            .admit_jti(&repo.did, &repo.owner, "jti-1", u64::MAX / 2)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .admit_jti(&repo.did, &repo.owner, "jti-1", u64::MAX / 2)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn commit_graph_social_standing_private_ops_pack_retirement_and_disk_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteRepoMetaStore::open(dir.path()).unwrap();
+    let mut repo = sample_repo("did:plc:graphrepo");
+    repo.visibility = Visibility::Private;
+    store.create_repo(repo.clone()).await.unwrap();
+
+    let c1 = Oid::from_hex(&"1".repeat(40)).unwrap();
+    let c2 = Oid::from_hex(&"2".repeat(40)).unwrap();
+    let c3 = Oid::from_hex(&"3".repeat(40)).unwrap();
+    let tree = Oid::from_hex(&"9".repeat(40)).unwrap();
+
+    let rev1 = Tid::from_parts(1_700_000_000_000_001, 1).unwrap();
+    let rev2 = Tid::from_parts(1_700_000_000_000_002, 1).unwrap();
+    let rev3 = Tid::from_parts(1_700_000_000_000_003, 1).unwrap();
+
+    let signer = K256Signer::from_slice(&[7u8; 32]).unwrap();
+    let collab = AccountDid::new("did:plc:collab").unwrap();
+    let stranger = AccountDid::new("did:plc:stranger").unwrap();
+    let collab_col = RecordCollection::new("org.tangled.graph.collaborator").unwrap();
+    let collab_rkey = RecordRkey::new(collab.as_str()).unwrap();
+    let collab_body = encode(&Ipld::String("grant".into())).unwrap();
+    let collab_cid = RecordCid::from_dag_cbor(&collab_body);
+
+    let mut map = BTreeMap::new();
+    map.insert(format!("{collab_col}/{collab_rkey}"), collab_cid.cid());
+    let committed = commit_records(
+        repo.did.as_str(),
+        rev1.as_str(),
+        &map,
+        &[(&collab_cid.cid(), &collab_body)],
+        &signer,
+    )
+    .unwrap();
+    let signed_commit = SignedAtCommit {
+        head: CommitHead {
+            cid: committed.commit.record_cid,
+            rev: rev1,
+            data_cid: RecordCid::new(committed.data).unwrap(),
+        },
+        commit_bytes: Bytes::from(committed.commit.bytes.clone()),
+    };
+
+    store
+        .commit_push(
+            &repo.did,
+            PushCommitTx {
+                ref_updates: vec![RefUpdate {
+                    name: RefName::new("refs/heads/main").unwrap(),
+                    transition: RefTransition::Create { new: c3 },
+                }],
+                new_default_branch: None,
+                pack: Some(PackMeta {
+                    pack_id: "packs/p1.pack".into(),
+                    level: 0,
+                    byte_size: 128,
+                    object_count: 3,
+                    inline_bytes: None,
+                    state: PackState::Active,
+                    created_at_secs: 100,
+                }),
+                objects: vec![],
+                commits: vec![
+                    CommitRow {
+                        oid: c1,
+                        tree_oid: tree,
+                        parents: vec![],
+                        author_time: 100,
+                        committer_time: 100,
+                        author_line: "Ray <ray@example.com>".into(),
+                        summary: "c1".into(),
+                    },
+                    CommitRow {
+                        oid: c2,
+                        tree_oid: tree,
+                        parents: vec![c1],
+                        author_time: 200,
+                        committer_time: 200,
+                        author_line: "Ray <ray@example.com>".into(),
+                        summary: "c2".into(),
+                    },
+                    CommitRow {
+                        oid: c3,
+                        tree_oid: tree,
+                        parents: vec![c2],
+                        author_time: 300,
+                        committer_time: 300,
+                        author_line: "Ray <ray@example.com>".into(),
+                        summary: "c3".into(),
+                    },
+                ],
+                record_writes: vec![RecordWrite {
+                    collection: collab_col.clone(),
+                    rkey: collab_rkey.clone(),
+                    swap: SwapCondition::MustNotExist,
+                    kind: RecordWriteKind::Put {
+                        cid: collab_cid,
+                        body: Bytes::from(collab_body),
+                    },
+                    social: None,
+                }],
+                at_commit: Some(signed_commit.clone()),
+                outbox: Some(OutboxEntry {
+                    repo_did: repo.did.clone(),
+                    rev: rev1,
+                    visibility: Visibility::Private,
+                    frame: Bytes::from_static(b"priv-1"),
+                    delivered: false,
+                    attempts: 0,
+                    next_retry_at_secs: 0,
+                }),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Commit-graph query with tip and exclusive cursor pagination
+    let page1 = store
+        .query_commits(
+            &repo.did,
+            CommitGraphQuery {
+                tip: Some(c3),
+                cursor: None,
+                limit: 2,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page1.commits.len(), 2);
+    assert_eq!(page1.commits[0].oid, c3);
+    assert_eq!(page1.commits[1].oid, c2);
+    assert_eq!(page1.next_cursor, Some(c2));
+
+    let page2 = store
+        .query_commits(
+            &repo.did,
+            CommitGraphQuery {
+                tip: Some(c3),
+                cursor: page1.next_cursor,
+                limit: 2,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page2.commits.len(), 1);
+    assert_eq!(page2.commits[0].oid, c1);
+    assert_eq!(page2.next_cursor, None);
+
+    // Social standing distinguishes owner, collaborator, and stranger
+    assert_eq!(
+        store
+            .social_standing(&repo.did, &repo.owner)
+            .await
+            .unwrap()
+            .role,
+        RepoRole::Owner
+    );
+    assert_eq!(
+        store
+            .social_standing(&repo.did, &collab)
+            .await
+            .unwrap()
+            .role,
+        RepoRole::Collaborator
+    );
+    assert_eq!(
+        store
+            .social_standing(&repo.did, &stranger)
+            .await
+            .unwrap()
+            .role,
+        RepoRole::Stranger
+    );
+
+    // Append two more private ops and verify cursor pagination
+    for (rev, payload) in [(rev2, &b"priv-2"[..]), (rev3, &b"priv-3"[..])] {
+        store
+            .commit_records(
+                &repo.did,
+                RecordCommitTx {
+                    writes: vec![],
+                    at_commit: signed_commit.clone(),
+                    outbox: Some(OutboxEntry {
+                        repo_did: repo.did.clone(),
+                        rev,
+                        visibility: Visibility::Private,
+                        frame: Bytes::copy_from_slice(payload),
+                        delivered: false,
+                        attempts: 0,
+                        next_retry_at_secs: 0,
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let ops1 = store.list_private_ops(&repo.did, None, 2).await.unwrap();
+    assert_eq!(ops1.ops.len(), 2);
+    assert_eq!(ops1.next_cursor, Some(rev2));
+    let ops2 = store
+        .list_private_ops(&repo.did, ops1.next_cursor.as_ref(), 2)
+        .await
+        .unwrap();
+    assert_eq!(ops2.ops.len(), 1);
+    assert_eq!(ops2.ops[0].rev, rev3);
+    assert_eq!(ops2.next_cursor, None);
+
+    // Append a public outbox entry after older private ops to verify
+    // outbox_pending excludes private ops and never head-of-line starves
+    // public entries.
+    let rev4 = Tid::from_parts(1_700_000_000_000_004, 1).unwrap();
+    store
+        .commit_records(
+            &repo.did,
+            RecordCommitTx {
+                writes: vec![],
+                at_commit: signed_commit.clone(),
+                outbox: Some(OutboxEntry {
+                    repo_did: repo.did.clone(),
+                    rev: rev4,
+                    visibility: Visibility::Public,
+                    frame: Bytes::from_static(b"pub-after-priv"),
+                    delivered: false,
+                    attempts: 0,
+                    next_retry_at_secs: 0,
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    let pending_pub = store.outbox_pending(&repo.did, 1).await.unwrap();
+    assert_eq!(pending_pub.len(), 1);
+    assert_eq!(pending_pub[0].rev, rev4);
+    assert_eq!(pending_pub[0].visibility, Visibility::Public);
+
+    // Retire packs and schedule compaction
+    let retired = store
+        .retire_packs(&repo.did, vec!["packs/p1.pack".into()], 999)
+        .await
+        .unwrap();
+    assert_eq!(retired, 1);
+    let packs = store.list_packs(&repo.did).await.unwrap();
+    assert_eq!(
+        packs[0].state,
+        PackState::Retiring {
+            retiring_at_secs: 999
+        }
+    );
+    store.schedule_compaction(&repo.did, 300).await.unwrap();
+
+    // Fresh disk handle reads persisted head without duplicating or corrupting
+    // the WAL-backed DB, and delete_repo removes the SQLite file cleanly.
+    let fresh = SqliteRepoMetaStore::open(dir.path()).unwrap();
+    let reloaded_head = fresh.head(&repo.did).await.unwrap().unwrap();
+    assert_eq!(reloaded_head.head.cid, signed_commit.head.cid);
+
+    let db_path = dir
+        .path()
+        .join("repos")
+        .join(format!("{}.sqlite", sanitize_did(&repo.did)));
+    assert!(db_path.exists());
+    store.delete_repo(&repo.did).await.unwrap();
+    fresh.delete_repo(&repo.did).await.unwrap();
+    assert!(!db_path.exists());
+    assert!(fresh.get_repo(&repo.did).await.unwrap().is_none());
+    assert!(fresh.head(&repo.did).await.unwrap().is_none());
+    assert!(!db_path.exists());
+}
+
+#[tokio::test]
+async fn m3_leases_import_handover_lfs_storage_and_atomic_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteRepoMetaStore::open(dir.path()).unwrap();
+    let repo = sample_repo("did:plc:m3repo");
+    store.create_repo(repo.clone()).await.unwrap();
+
+    // 1. Space leases: monotonic lease_version + expiry revocation.
+    let idx1 = ServiceDid::new("did:web:indexer1.example.com").unwrap();
+    let idx2 = ServiceDid::new("did:web:indexer2.example.com").unwrap();
+    let l1 = store
+        .upsert_lease(
+            &repo.did,
+            SpaceLease {
+                indexer: idx1.clone(),
+                expires_at: UnixSeconds::new(1_700_000_500),
+                lease_seconds: 500,
+                notify_url: Some("https://indexer1.example.com".into()),
+                lease_version: 0,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(l1.lease_version, 1);
+
+    let l2 = store
+        .upsert_lease(
+            &repo.did,
+            SpaceLease {
+                indexer: idx2.clone(),
+                expires_at: UnixSeconds::new(1_700_005_000),
+                lease_seconds: 5_000,
+                notify_url: None,
+                lease_version: 0,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(l2.lease_version, 2);
+    assert_eq!(store.list_leases(&repo.did).await.unwrap().len(), 2);
+
+    let revoked = store
+        .revoke_expired_leases(&repo.did, UnixSeconds::new(1_700_001_000))
+        .await
+        .unwrap();
+    assert_eq!(revoked, 1);
+    let remaining = store.list_leases(&repo.did).await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].indexer, idx2);
+
+    // Renewing after revocation strictly advances lease_version past revoked
+    // version.
+    let l2_renewed = store
+        .upsert_lease(
+            &repo.did,
+            SpaceLease {
+                indexer: idx2.clone(),
+                expires_at: UnixSeconds::new(1_700_009_000),
+                lease_seconds: 8_000,
+                notify_url: None,
+                lease_version: 0,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(l2_renewed.lease_version > l2.lease_version);
+
+    // 2. Import state & handover state persistence.
+    assert!(store.get_import_state(&repo.did).await.unwrap().is_none());
+    let imp = ImportState {
+        repo: repo.did.clone(),
+        source_url: "https://git.example.com/org/repo.git".into(),
+        status: ImportStatusKind::Fetching,
+        message: Some("cloning".into()),
+        updated_at: UnixSeconds::new(1_700_000_100),
+    };
+    store
+        .put_import_state(&repo.did, imp.clone())
+        .await
+        .unwrap();
+    assert_eq!(store.get_import_state(&repo.did).await.unwrap(), Some(imp));
+
+    assert!(store.get_handover(&repo.did).await.unwrap().is_none());
+    let ho = HandoverRecord {
+        repo: repo.did.clone(),
+        target_knot: KnotId::new("did:web:foster.example.com").unwrap(),
+        target_url: "https://foster.example.com".into(),
+        phase: HandoverPhase::Pending,
+        token_hash: "deadbeef".into(),
+        updated_at: UnixSeconds::new(1_700_000_200),
+    };
+    store.put_handover(&repo.did, ho.clone()).await.unwrap();
+    assert_eq!(store.get_handover(&repo.did).await.unwrap(), Some(ho));
+
+    // 3. Storage usage: active packs + ATProto blobs + LFS objects.
+    let oid_keep = Oid::from_hex(&"a".repeat(40)).unwrap();
+    let oid_orphan = Oid::from_hex(&"b".repeat(40)).unwrap();
+    store
+        .commit_push(
+            &repo.did,
+            PushCommitTx {
+                ref_updates: vec![RefUpdate {
+                    name: RefName::new("refs/heads/main").unwrap(),
+                    transition: RefTransition::Create { new: oid_keep },
+                }],
+                new_default_branch: None,
+                pack: Some(PackMeta {
+                    pack_id: "l0-a".into(),
+                    level: 0,
+                    byte_size: 1_000,
+                    object_count: 2,
+                    inline_bytes: None,
+                    state: PackState::Active,
+                    created_at_secs: 100,
+                }),
+                objects: vec![
+                    PackLocation {
+                        oid: oid_keep,
+                        kind: ObjectKind::Blob,
+                        pack_id: "l0-a".into(),
+                        pack_offset: 12,
+                        compressed_len: 50,
+                        uncompressed_len: 100,
+                        delta_base: None,
+                    },
+                    PackLocation {
+                        oid: oid_orphan,
+                        kind: ObjectKind::Blob,
+                        pack_id: "l0-a".into(),
+                        pack_offset: 62,
+                        compressed_len: 50,
+                        uncompressed_len: 100,
+                        delta_base: None,
+                    },
+                ],
+                commits: Vec::new(),
+                record_writes: Vec::new(),
+                at_commit: None,
+                outbox: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let blob_cid = BlobCid::from_bytes(b"atproto-blob");
+    store
+        .register_blob(
+            &repo.did,
+            StoredBlobMeta {
+                cid: blob_cid,
+                mime_type: "application/octet-stream".into(),
+                size: 250,
+                rev: None,
+                created_at_secs: 100,
+            },
+        )
+        .await
+        .unwrap();
+    let lfs_oid = Sha256Digest::from_hex(&"1".repeat(64)).unwrap();
+    store
+        .record_lfs_object(&repo.did, &lfs_oid, 4_000)
+        .await
+        .unwrap();
+    let usage = store.storage_usage(&repo.did).await.unwrap();
+    assert_eq!(usage.pack_bytes, 1_000);
+    assert_eq!(usage.blob_bytes, 250);
+    assert_eq!(usage.lfs_bytes, 4_000);
+    assert_eq!(usage.total_bytes(), 5_250);
+
+    store.delete_lfs_object(&repo.did, &lfs_oid).await.unwrap();
+    assert_eq!(store.storage_usage(&repo.did).await.unwrap().lfs_bytes, 0);
+
+    // 4. Atomic compaction swap + due schedule + retired pack GC helpers.
+    store.schedule_compaction(&repo.did, 0).await.unwrap();
+    assert!(
+        store
+            .take_due_compaction(&repo.did, SystemClock.now_unix_seconds() + 10)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .take_due_compaction(&repo.did, SystemClock.now_unix_seconds() + 10)
+            .await
+            .unwrap()
+    );
+
+    store
+        .apply_compaction(
+            &repo.did,
+            CompactionSwapTx {
+                new_pack: PackMeta {
+                    pack_id: "l1-compacted".into(),
+                    level: 1,
+                    byte_size: 400,
+                    object_count: 1,
+                    inline_bytes: Some(Bytes::from_static(b"PACK-L1")),
+                    state: PackState::Active,
+                    created_at_secs: 200,
+                },
+                new_objects: vec![PackLocation {
+                    oid: oid_keep,
+                    kind: ObjectKind::Blob,
+                    pack_id: "l1-compacted".into(),
+                    pack_offset: 12,
+                    compressed_len: 40,
+                    uncompressed_len: 100,
+                    delta_base: None,
+                }],
+                retire_pack_ids: vec!["l0-a".into()],
+                retiring_at: UnixSeconds::new(1_700_000_900),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Storage usage now reflects only active L1 pack (400), not retired L0.
+    assert_eq!(
+        store.storage_usage(&repo.did).await.unwrap().pack_bytes,
+        400
+    );
+    let locs = store
+        .lookup_objects(&repo.did, &[oid_keep, oid_orphan])
+        .await
+        .unwrap();
+    assert_eq!(locs[0].as_ref().unwrap().pack_id, "l1-compacted");
+    assert!(
+        locs[1].is_none(),
+        "pruned orphan must be removed from index"
+    );
+
+    // Expired retired pack discovery + permanent deletion.
+    assert!(
+        store
+            .expired_retiring_packs(&repo.did, 1_700_000_899)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let expired = store
+        .expired_retiring_packs(&repo.did, 1_700_000_900)
+        .await
+        .unwrap();
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].pack_id, "l0-a");
+    assert_eq!(
+        store
+            .delete_retired_packs(&repo.did, vec!["l0-a".into()])
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(store.list_packs(&repo.did).await.unwrap().len(), 1);
+
+    // Export consistent Git snapshot capturing format, default branch, refs,
+    // active inline pack, surviving object location, and commits.
+    let snapshot = store.export_git_snapshot(&repo.did).await.unwrap();
+    assert_eq!(snapshot.object_format, repo.object_format);
+    assert_eq!(snapshot.default_branch.as_ref(), Some(&repo.default_branch));
+    assert_eq!(snapshot.packs.len(), 1);
+    assert_eq!(snapshot.packs[0].pack_id, "l1-compacted");
+    assert_eq!(
+        snapshot.packs[0].inline_bytes.as_deref(),
+        Some(b"PACK-L1".as_slice())
+    );
+    assert_eq!(snapshot.objects.len(), 1);
+    assert_eq!(snapshot.objects[0].oid, oid_keep);
+    assert_eq!(
+        snapshot.refs.get(&RefName::new("refs/heads/main").unwrap()),
+        Some(&oid_keep)
+    );
+}

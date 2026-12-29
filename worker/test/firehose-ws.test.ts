@@ -3,7 +3,8 @@ import { env } from "cloudflare:workers";
 import { beforeAll, describe, expect, it } from "vitest";
 import { bytesToBase64 } from "../src/encoding.js";
 import type { RpcEnvelope } from "../src/errors.js";
-import type { OutboxEntryDto, PackMetaDto } from "../src/repo-do.js";
+import type { OutboxEntryDto } from "../src/repo/atproto-store.js";
+import type { PackMetaDto } from "../src/repo/git-store.js";
 import { make_info_frame } from "../src/wasm-runtime.js";
 import {
   createTestAccount,

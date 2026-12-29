@@ -1,3 +1,4 @@
+import type { R2S3Credentials } from "./config.js";
 import { bytesToHex } from "./encoding.js";
 import { PortBridgeError } from "./errors.js";
 
@@ -34,16 +35,6 @@ interface PresignedUrlDto {
   expires_at_secs: number;
 }
 
-interface R2PresignCredentials {
-  accountId: string;
-  accessKeyId: string;
-  secretAccessKey: string;
-  bucketName: string;
-  /** Optional custom S3 endpoint origin (defaults to `https://<accountId>.r2.cloudflarestorage.com`). */
-  endpointOrigin?: string;
-  region?: string;
-}
-
 const MAX_R2_DELETE_BATCH = 1000;
 const MAX_R2_LIST_LIMIT = 1000;
 const MAX_SIGV4_EXPIRES_SECS = 7 * 24 * 60 * 60; // 604800 seconds (7 days)
@@ -57,23 +48,6 @@ function toObjectMeta(obj: R2Object): ObjectMetaDto {
     content_type: obj.httpMetadata?.contentType ?? null,
     last_modified_secs: obj.uploaded ? Math.floor(obj.uploaded.getTime() / 1000) : null,
   };
-}
-
-export function extractR2PresignCredentials(env: {
-  R2_ACCOUNT_ID?: string;
-  R2_ACCESS_KEY_ID?: string;
-  R2_SECRET_ACCESS_KEY?: string;
-  R2_BUCKET_NAME?: string;
-}): R2PresignCredentials | null {
-  const accountId = env.R2_ACCOUNT_ID?.trim();
-  const accessKeyId = env.R2_ACCESS_KEY_ID?.trim();
-  const secretAccessKey = env.R2_SECRET_ACCESS_KEY?.trim();
-  const bucketName = env.R2_BUCKET_NAME?.trim();
-
-  if (!accountId || !accessKeyId || !secretAccessKey || !bucketName) {
-    return null;
-  }
-  return { accountId, accessKeyId, secretAccessKey, bucketName };
 }
 
 /** RFC 3986 URI encoding required by AWS SigV4 (unreserved: A-Z a-z 0-9 - _ . ~). */
@@ -120,7 +94,7 @@ function formatAmzDate(date: Date): { amzDate: string; dateStamp: string } {
  * Cloudflare R2 S3-compatible API.
  */
 export async function presignR2Url(
-  creds: R2PresignCredentials,
+  creds: R2S3Credentials,
   req: PresignRequestDto,
   now: Date = new Date(),
 ): Promise<PresignedUrlDto> {
@@ -189,9 +163,9 @@ export async function presignR2Url(
 
 export class R2ObjectStoreBridge {
   readonly bucket: R2Bucket;
-  readonly presignCreds: R2PresignCredentials | null;
+  readonly presignCreds: R2S3Credentials | null;
 
-  constructor(bucket: R2Bucket, presignCreds: R2PresignCredentials | null = null) {
+  constructor(bucket: R2Bucket, presignCreds: R2S3Credentials | null = null) {
     this.bucket = bucket;
     this.presignCreds = presignCreds;
   }

@@ -1,5 +1,7 @@
+import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
 import { vi } from "vitest";
 import { bytesToHex, hexToBytes } from "../src/encoding.js";
+import worker from "../src/index.js";
 
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
@@ -167,18 +169,38 @@ export async function createTestAccount(
   };
 }
 
+export async function fetchWithEnv(request: Request, envOverride: Env): Promise<Response> {
+  const ctx = createExecutionContext();
+  const resp = await worker.fetch(request, envOverride, ctx);
+  await waitOnExecutionContext(ctx);
+  return resp;
+}
+
+export type FetchInterceptor = (
+  url: URL,
+  init?: RequestInit,
+) => Promise<Response | null> | Response | null;
+
+export interface MockPlcOptions {
+  declarationExists?: boolean;
+  extraDidDocs?: Record<string, Record<string, unknown>>;
+  interceptors?: readonly FetchInterceptor[];
+}
+
 export function installMockPlc(
   accounts: readonly TestAccount[],
-  opts: { declarationExists?: boolean } = {},
+  opts: MockPlcOptions = {},
 ): void {
-  const byDid = new Map<string, TestAccount>();
+  const byDid = new Map<string, Record<string, unknown>>();
   const pdsOrigins = new Set<string>();
   for (const acct of accounts) {
-    byDid.set(acct.did, acct);
+    byDid.set(acct.did, acct.didDocument);
     pdsOrigins.add(new URL(acct.pdsUrl).origin);
   }
+  const extraDidDocs = opts.extraDidDocs ?? {};
+  const interceptors = opts.interceptors ?? [];
 
-  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const rawUrl =
       typeof input === "string"
         ? input
@@ -187,11 +209,18 @@ export function installMockPlc(
           : input.url;
     const url = new URL(rawUrl);
 
+    for (const handler of interceptors) {
+      const maybeResp = await handler(url, init);
+      if (maybeResp !== null) {
+        return maybeResp;
+      }
+    }
+
     if (url.origin === "https://plc.directory") {
       const did = decodeURIComponent(url.pathname.replace(/^\/+/, ""));
-      const acct = byDid.get(did);
-      if (acct) {
-        return new Response(JSON.stringify(acct.didDocument), {
+      const doc = extraDidDocs[did] ?? byDid.get(did);
+      if (doc) {
+        return new Response(JSON.stringify(doc), {
           status: 200,
           headers: { "content-type": "application/json" },
         });
@@ -200,6 +229,17 @@ export function installMockPlc(
         status: 404,
         headers: { "content-type": "application/json" },
       });
+    }
+
+    if (url.pathname === "/.well-known/did.json") {
+      const webDid = `did:web:${url.hostname}`;
+      const doc = extraDidDocs[webDid] ?? byDid.get(webDid);
+      if (doc) {
+        return new Response(JSON.stringify(doc), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
     }
 
     if (pdsOrigins.has(url.origin) && url.pathname === "/xrpc/com.atproto.repo.getRecord") {
@@ -217,6 +257,27 @@ export function installMockPlc(
 
     throw new Error(`unexpected outbound fetch in test: ${rawUrl}`);
   });
+}
+
+export function requestBodyToText(init?: RequestInit): string {
+  const body = init?.body;
+  if (typeof body === "string") {
+    return body;
+  }
+  if (body instanceof Uint8Array) {
+    return TEXT_DECODER.decode(body);
+  }
+  if (body instanceof ArrayBuffer) {
+    return TEXT_DECODER.decode(new Uint8Array(body));
+  }
+  return "";
+}
+
+export function getHeaderValue(init: RequestInit | undefined, name: string): string | null {
+  if (!init?.headers) {
+    return null;
+  }
+  return new Headers(init.headers).get(name);
 }
 
 export function basicAuth(user: string, password: string): string {

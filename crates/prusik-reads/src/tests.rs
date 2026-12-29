@@ -8,16 +8,12 @@ use bytes::Bytes;
 use flate2::read::GzDecoder;
 use futures::executor::block_on;
 use http::StatusCode;
+use prusik_ports::http_preconditions::etag_matches_value;
 use prusik_ports::{
-    BlobListPage, BoxFuture, CommitGraphPage, CommitGraphQuery, CommitHead, CommitRow, HostedRepo,
-    ListRecordsQuery, ManualClock, OutboxEntry, PackLocation, PackMeta, PortError, PrivateOpsPage,
-    PushCommitResult, PushCommitTx, RecordCommitResult, RecordCommitTx, RefSnapshot, RepoMetaStore,
-    RepoPatch, SignedAtCommit, SocialIndexEntry, SocialStanding, StoredBlobMeta, StoredRecord,
+    BoxFuture, CommitGraphPage, CommitGraphQuery, CommitRow, GitMetaReader, GitObjectReader,
+    ManualClock, PackLocation, PackMeta, PortError, RefSnapshot,
 };
-use prusik_types::{
-    AccountDid, BlobCid, BranchName, ObjectFormat, ObjectKind, Oid, RecordCollection, RecordRkey,
-    RefName, RepoDid, Tid, WireError,
-};
+use prusik_types::{BranchName, ObjectFormat, ObjectKind, Oid, RefName, RepoDid, WireError};
 
 use crate::*;
 
@@ -214,40 +210,7 @@ impl MockRepoMetaStore {
     }
 }
 
-impl RepoMetaStore for MockRepoMetaStore {
-    fn create_repo<'a>(&'a self, _repo: HostedRepo) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async { Err(PortError::Unsupported("mock".into())) })
-    }
-    fn get_repo<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Option<HostedRepo>, PortError>> {
-        Box::pin(async { Ok(None) })
-    }
-    fn update_repo<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _patch: RepoPatch,
-    ) -> BoxFuture<'a, Result<HostedRepo, PortError>> {
-        Box::pin(async { Err(PortError::Unsupported("mock".into())) })
-    }
-    fn delete_repo<'a>(&'a self, _repo: &'a RepoDid) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async { Err(PortError::Unsupported("mock".into())) })
-    }
-    fn commit_push<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _tx: PushCommitTx,
-    ) -> BoxFuture<'a, Result<PushCommitResult, PortError>> {
-        Box::pin(async { Err(PortError::Unsupported("mock".into())) })
-    }
-    fn commit_records<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _tx: RecordCommitTx,
-    ) -> BoxFuture<'a, Result<RecordCommitResult, PortError>> {
-        Box::pin(async { Err(PortError::Unsupported("mock".into())) })
-    }
+impl GitMetaReader for MockRepoMetaStore {
     fn list_refs<'a>(
         &'a self,
         _repo: &'a RepoDid,
@@ -306,132 +269,6 @@ impl RepoMetaStore for MockRepoMetaStore {
         })()
         .unwrap_or_default();
         Box::pin(async move { Ok(page) })
-    }
-    fn record<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _collection: &'a RecordCollection,
-        _rkey: &'a RecordRkey,
-    ) -> BoxFuture<'a, Result<Option<StoredRecord>, PortError>> {
-        Box::pin(async { Ok(None) })
-    }
-    fn list_records<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _query: ListRecordsQuery,
-    ) -> BoxFuture<'a, Result<Vec<StoredRecord>, PortError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-    fn all_records<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<StoredRecord>, PortError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-    fn collections<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<RecordCollection>, PortError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-    fn head<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Option<SignedAtCommit>, PortError>> {
-        Box::pin(async { Ok(None) })
-    }
-    fn heads<'a>(&'a self) -> BoxFuture<'a, Result<Vec<(RepoDid, CommitHead)>, PortError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-    fn export_car<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _path_filter: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
-        Box::pin(async { Ok(None) })
-    }
-    fn register_blob<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _blob: StoredBlobMeta,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async { Ok(()) })
-    }
-    fn get_blob_meta<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _cid: BlobCid,
-    ) -> BoxFuture<'a, Result<Option<StoredBlobMeta>, PortError>> {
-        Box::pin(async { Ok(None) })
-    }
-    fn list_blobs<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _since: Option<&'a Tid>,
-        _cursor: Option<&'a str>,
-        _limit: u32,
-    ) -> BoxFuture<'a, Result<BlobListPage, PortError>> {
-        Box::pin(async { Ok(BlobListPage::default()) })
-    }
-    fn admit_jti<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _issuer: &'a AccountDid,
-        _jti: &'a str,
-        _expires_micros: u64,
-    ) -> BoxFuture<'a, Result<bool, PortError>> {
-        Box::pin(async { Ok(true) })
-    }
-    fn social_standing<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _actor: &'a AccountDid,
-    ) -> BoxFuture<'a, Result<SocialStanding, PortError>> {
-        Box::pin(async { Ok(SocialStanding::default()) })
-    }
-    fn get_social_entry<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _collection: &'a RecordCollection,
-        _rkey: &'a RecordRkey,
-    ) -> BoxFuture<'a, Result<Option<SocialIndexEntry>, PortError>> {
-        Box::pin(async { Ok(None) })
-    }
-    fn list_social_entries<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _collection: &'a RecordCollection,
-    ) -> BoxFuture<'a, Result<Vec<SocialIndexEntry>, PortError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-    fn list_private_ops<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _since: Option<&'a Tid>,
-        _limit: u32,
-    ) -> BoxFuture<'a, Result<PrivateOpsPage, PortError>> {
-        Box::pin(async { Ok(PrivateOpsPage::default()) })
-    }
-    fn schedule_compaction<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _delay_secs: u64,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async { Ok(()) })
-    }
-    fn outbox_pending<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _limit: u32,
-    ) -> BoxFuture<'a, Result<Vec<OutboxEntry>, PortError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-    fn mark_outbox_delivered<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _rev: &'a Tid,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async { Ok(()) })
     }
 }
 
@@ -894,8 +731,8 @@ fn check_full_read_surface(format: ObjectFormat) {
         assert!(!blob.is_binary);
         assert!(blob.is_utf8);
         assert_eq!(blob.as_utf8(), Some("# coral\n\nhello reef\n"));
-        assert!(etag_matches(&blob.etag, &blob.etag));
-        assert!(etag_matches(&format!("W/{}", blob.etag), &blob.etag));
+        assert!(etag_matches_value(&blob.etag, &blob.etag));
+        assert!(etag_matches_value(&format!("W/{}", blob.etag), &blob.etag));
 
         let bin_blob = engine
             .get_blob(GetBlobParams {

@@ -399,6 +399,18 @@ impl RefName {
     pub fn is_reserved(&self) -> bool {
         self.reserved_namespace().is_some()
     }
+
+    /// Returns `true` if `name` is a `refs/*` reference outside all
+    /// knot-reserved internal namespaces.
+    pub fn is_public_str(name: &str) -> bool {
+        name.starts_with("refs/") && Self::reserved_namespace_str(name).is_none()
+    }
+
+    /// Returns `true` if this reference is outside all knot-reserved internal
+    /// namespaces and visible to public clients.
+    pub fn is_public(&self) -> bool {
+        !self.is_reserved()
+    }
 }
 
 impl BranchName {
@@ -657,16 +669,24 @@ mod tests {
             "refs/knot/internal",
             "refs/knot",
         ] {
-            assert!(RefName::new(reserved).unwrap().is_reserved(), "{reserved}");
+            let ref_name = RefName::new(reserved).unwrap();
+            assert!(ref_name.is_reserved(), "{reserved}");
+            assert!(!ref_name.is_public(), "{reserved}");
+            assert!(!RefName::is_public_str(reserved), "{reserved}");
         }
         for public in [
             "refs/heads/main",
             "refs/heads/knot",
             "refs/heads/hidden",
             "refs/tags/tngl",
+            "refs/tngl-other/foo",
         ] {
-            assert!(!RefName::new(public).unwrap().is_reserved(), "{public}");
+            let ref_name = RefName::new(public).unwrap();
+            assert!(!ref_name.is_reserved(), "{public}");
+            assert!(ref_name.is_public(), "{public}");
+            assert!(RefName::is_public_str(public), "{public}");
         }
+        assert!(!RefName::is_public_str("HEAD"));
 
         let oid = Oid::from_hex("0123456789abcdef0123456789abcdef01234567").unwrap();
         let tr = RefTransition::Create { new: oid };

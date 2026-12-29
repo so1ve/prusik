@@ -1,41 +1,17 @@
-import { Buffer } from "node:buffer";
-
 export function bytesToHex(bytes: Uint8Array): string {
-  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("hex");
+  return bytes.toHex();
 }
 
 export function hexToBytes(hex: string): Uint8Array {
-  if (hex.length % 2 !== 0) {
-    throw new Error(`invalid hex length: ${hex.length}`);
-  }
-  const out = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < out.length; i++) {
-    const byte = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-    if (Number.isNaN(byte)) {
-      throw new Error(`invalid hex character at offset ${i * 2}`);
-    }
-    out[i] = byte;
-  }
-  return out;
+  return Uint8Array.fromHex(hex);
 }
 
 export function bytesToBase64(bytes: Uint8Array): string {
-  if (bytes.byteLength === 0) {
-    return "";
-  }
-  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
+  return bytes.toBase64();
 }
 
 export function base64ToBytes(b64: string): Uint8Array {
-  if (b64.length === 0) {
-    return new Uint8Array(0);
-  }
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) {
-    out[i] = bin.charCodeAt(i);
-  }
-  return out;
+  return Uint8Array.fromBase64(b64);
 }
 
 export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {

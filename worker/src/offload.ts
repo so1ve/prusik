@@ -1,6 +1,12 @@
-import { bytesToBase64, concatChunks } from "./encoding.js";
+import {
+  isLoopbackFetchAllowed,
+  resolveComputeOffloadUrl,
+  resolveComputeSecret,
+} from "./config.js";
+import { bytesToBase64 } from "./encoding.js";
 import { PortBridgeError, errJson, okJson } from "./errors.js";
-import { assertAllowedOutboundUrl, readBoundedBody } from "./ssrf.js";
+import { assertAllowedOutboundUrl } from "./ssrf.js";
+import { readBoundedBody } from "./streams.js";
 import type { ObjectFormatStr } from "./types.js";
 
 const DEFAULT_COMPUTE_TIMEOUT_MS = 290_000;
@@ -28,29 +34,6 @@ export interface StreamingReceivePackPlanDto {
   snapshot_key: string;
   limits: PackLimitsDto;
   max_body_bytes: number;
-}
-
-type BoundedOrSpillBody =
-  | { kind: "buffered"; bytes: Uint8Array }
-  | { kind: "spilled"; stream: ReadableStream<Uint8Array> };
-
-export function resolveComputeSecret(env: Env): string | null {
-  const secret = env.COMPUTE_OFFLOAD_SECRET?.trim();
-  return secret && secret.length > 0 ? secret : null;
-}
-
-function resolveComputeOffloadUrl(env: Env): string | null {
-  const raw = env.COMPUTE_OFFLOAD_URL?.trim();
-  return raw && raw.length > 0 ? raw : null;
-}
-
-/**
- * Returns `true` when either an external HTTP compute offload backend
- * (`COMPUTE_OFFLOAD_URL`) or a Cloudflare Containers Durable Object binding
- * (`COMPUTE_CONTAINER`) is configured.
- */
-export function isComputeOffloadEnabled(env: Env): boolean {
-  return resolveComputeOffloadUrl(env) !== null || env.COMPUTE_CONTAINER !== undefined;
 }
 
 function mapComputeHttpStatus(status: number, bodyBytes: Uint8Array): Error {
@@ -119,7 +102,7 @@ async function postCompute(
         "COMPUTE_OFFLOAD_SECRET must be configured when COMPUTE_OFFLOAD_URL is set",
       );
     }
-    const allowLoopback = env.ALLOW_INSECURE_LOOPBACK_FETCH === "true";
+    const allowLoopback = isLoopbackFetchAllowed(env);
     let targetUrl: string;
     try {
       targetUrl = joinBaseUrlPath(externalUrl, endpointPath, allowLoopback);
@@ -172,7 +155,7 @@ async function postCompute(
  *   enabling CF Free $0/mo + Google Cloud Run / AWS Lambda / self-hosted `prusik-server`), and
  * - Cloudflare Containers (`COMPUTE_CONTAINER` Durable Object binding, scale-to-zero).
  *
- * Returns a JSON-encoded `RpcEnvelope<T>` matching `crates/prusik-wasm/src/adapters.rs`.
+ * Returns a JSON-encoded `RpcEnvelope<T>` matching `crates/prusik-wasm/src/adapters/runtime.rs`.
  */
 export async function handleComputeRpc(
   env: Env,
@@ -233,101 +216,6 @@ export async function handleComputeRpc(
   } catch (err) {
     return errJson(err);
   }
-}
-
-/**
- * Reads up to `maxBytes` from `body`. If the stream ends within `maxBytes`,
- * returns the concatenated `Uint8Array`. As soon as incoming bytes exceed
- * `maxBytes`, stops buffering and returns a `ReadableStream` that replays the
- * buffered prefix followed by the unread remainder of `body` without buffering
- * any further bytes in Worker memory.
- */
-export async function readBoundedOrSpillStream(
-  body: ReadableStream<Uint8Array> | null,
-  maxBytes: number,
-): Promise<BoundedOrSpillBody> {
-  if (!body) {
-    return { kind: "buffered", bytes: new Uint8Array(0) };
-  }
-  const reader = body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  let spilled = false;
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        break;
-      }
-      if (value && value.byteLength > 0) {
-        chunks.push(value);
-        total += value.byteLength;
-        if (total > maxBytes) {
-          spilled = true;
-          break;
-        }
-      }
-    }
-  } catch (err) {
-    reader.releaseLock();
-    throw err;
-  }
-
-  if (!spilled) {
-    reader.releaseLock();
-    return { kind: "buffered", bytes: concatChunks(chunks, total) };
-  }
-
-  let prefixIdx = 0;
-  let readerReleased = false;
-  const releaseReader = (): void => {
-    if (!readerReleased) {
-      readerReleased = true;
-      reader.releaseLock();
-    }
-  };
-
-  const stream = new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      if (prefixIdx < chunks.length) {
-        const chunk = chunks[prefixIdx]!;
-        chunks[prefixIdx] = new Uint8Array(0);
-        prefixIdx++;
-        controller.enqueue(chunk);
-        return;
-      }
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) {
-            releaseReader();
-            controller.close();
-            return;
-          }
-          if (value && value.byteLength > 0) {
-            controller.enqueue(value);
-            return;
-          }
-        }
-      } catch (err) {
-        releaseReader();
-        controller.error(err);
-      }
-    },
-    async cancel(reason) {
-      chunks.length = 0;
-      if (!readerReleased) {
-        try {
-          await reader.cancel(reason);
-        } finally {
-          releaseReader();
-        }
-      }
-    },
-  });
-
-  return { kind: "spilled", stream };
 }
 
 /**

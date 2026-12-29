@@ -139,6 +139,8 @@ pub struct OffloadedReceivePackResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionRequest {
     pub repo_did: RepoDid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_format: Option<ObjectFormat>,
     #[serde(default)]
     pub extra_roots: Vec<Oid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -548,6 +550,7 @@ mod tests {
 
         let compact_req = CompactionRequest {
             repo_did: repo_did.clone(),
+            object_format: Some(ObjectFormat::Sha1),
             extra_roots: vec![oid],
             inline_threshold_bytes: Some(65_536),
             retire_grace_secs: Some(900),

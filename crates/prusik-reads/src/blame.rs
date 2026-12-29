@@ -1,10 +1,11 @@
 use std::cmp::{Reverse, max, min};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 
-use gix_diff::blob::{Algorithm, Diff, InternedInput};
-use prusik_ports::RepoMetaStore;
+use gix_imara_diff::{Algorithm, Diff, InternedInput};
+use prusik_ports::{GitMetaReader, GitObjectReader};
 use prusik_types::{ObjectKind, Oid, RepoPath};
 
+use crate::GitReadEngine;
 use crate::error::ReadsError;
 use crate::history::{BudgetTracker, HistoryCache};
 use crate::objects::EntryKind;
@@ -12,7 +13,6 @@ use crate::wire::{
     BlameAuthorOut, BlameCommitOut, BlameOut, BlameRunOut, GetBlameParams, fold_subject,
     format_rfc3339,
 };
-use crate::{GitObjectReader, GitReadEngine};
 
 #[derive(Debug, Clone, Copy)]
 struct Span {
@@ -181,7 +181,7 @@ fn coalesce(mut attributed: Vec<Attributed>) -> Vec<BlameRunOut> {
 impl<R, M> GitReadEngine<R, M>
 where
     R: GitObjectReader,
-    M: RepoMetaStore,
+    M: GitMetaReader,
 {
     /// Computes line-by-line blame for `path` at `ref`
     /// (`org.tangled.git.getBlame`).

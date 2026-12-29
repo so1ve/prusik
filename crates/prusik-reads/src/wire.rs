@@ -42,14 +42,6 @@ pub fn content_etag(bytes: &[u8]) -> String {
     quoted_etag(&Sha256::digest(bytes))
 }
 
-/// Returns `true` if an `If-None-Match` header value matches `etag` (strong,
-/// weak `W/`, or `*`).
-pub fn etag_matches(if_none_match: &str, etag: &str) -> bool {
-    if_none_match.split(',').map(str::trim).any(|candidate| {
-        candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == etag
-    })
-}
-
 fn sanitize_filename(name: &str) -> String {
     name.replace(
         |c: char| c.is_ascii_control() || matches!(c, '"' | '\'' | '/' | '\\'),

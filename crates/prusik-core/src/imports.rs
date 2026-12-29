@@ -5,9 +5,7 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use percent_encoding::percent_decode_str;
-use prusik_git::{
-    RemoteDiscovery, discover_remote_refs, fetch_remote_pack, ingest_pack, pack_object_key,
-};
+use prusik_git::{RemoteDiscovery, discover_remote_refs, ingest_pack, pack_object_key};
 use prusik_ports::{
     Clock, CommitRow, Entropy, FirehoseHub, HostedRepo, HttpClient, ImportState, ObjectStore,
     PackLocation, PackMeta, PortError, PushCommitTx, PutOptions, RecordWrite, RecordWriteKind,
@@ -23,8 +21,10 @@ use serde_json::json;
 use url::Url;
 
 use crate::KnotService;
-use crate::governance::url_is_https_or_loopback;
-use crate::http_types::{CoreError, CoreRequest, CoreResponse, CoreResult};
+use crate::compute::{RemoteFetchOptions, fetch_remote_pack_and_refs};
+use crate::http_types::{
+    CoreError, CoreRequest, CoreResponse, CoreResult, url_is_https_or_loopback,
+};
 
 pub const GET_IMPORT_STATUS_NSID: &str = "org.tangled.repo.getImportStatus";
 
@@ -458,29 +458,22 @@ where
             }
         }
 
-        let discovery = match prefetched {
-            Some(disc) => disc,
-            None => discover_remote_refs(self.http.as_ref(), clean_url, auth).await?,
-        };
-        if discovery.object_format != dest.object_format {
-            return Err(CoreError::new(WireError::invalid_request(format!(
-                "remote repository object format ({}) does not match destination format ({})",
-                discovery.object_format, dest.object_format
-            ))));
-        }
-        let mut public_refs: BTreeMap<RefName, Oid> = BTreeMap::new();
-        for r in &discovery.refs {
-            if let Some(oid) = r.oid
-                && let Ok(name) = RefName::new(&r.name)
-                && (name.is_head() || name.is_tag())
-            {
-                public_refs.insert(name, oid);
-            }
-        }
+        let fetched = fetch_remote_pack_and_refs(
+            self.http.as_ref(),
+            clean_url,
+            auth,
+            RemoteFetchOptions {
+                expected_format: Some(dest.object_format),
+                ref_prefixes: &[],
+                public_heads_and_tags_only: true,
+                limits: &self.config.pack_limits,
+                prefetched,
+            },
+        )
+        .await?;
 
-        let default_branch = discovery.default_branch();
-        if public_refs.is_empty() {
-            if let Some(branch) = default_branch {
+        let Some(pack_bytes) = fetched.pack_bytes else {
+            if let Some(branch) = fetched.default_branch {
                 let patch = RepoPatch {
                     default_branch: Some(branch),
                     ..RepoPatch::default()
@@ -489,26 +482,14 @@ where
                 let _ = self.registry.update_repo(&dest.did, patch).await;
             }
             return Ok(());
-        }
-
-        let wants: Vec<Oid> = public_refs.values().copied().collect();
-        let pack_bytes = fetch_remote_pack(
-            self.http.as_ref(),
-            clean_url,
-            auth,
-            &discovery,
-            &wants,
-            &[],
-            &self.config.pack_limits,
-        )
-        .await?;
+        };
 
         self.install_imported_pack_and_refs(
             dest,
             pack_bytes,
-            discovery.object_format,
-            public_refs,
-            default_branch,
+            fetched.object_format,
+            fetched.refs,
+            fetched.default_branch,
         )
         .await
     }

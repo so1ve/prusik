@@ -1,4 +1,9 @@
-import { handleComputeRpc, isComputeOffloadEnabled } from "./offload.js";
+import {
+  extractR2S3Credentials,
+  isComputeOffloadEnabled,
+  isLoopbackFetchAllowed,
+} from "./config.js";
+import { handleComputeRpc } from "./offload.js";
 import {
   enqueueNotifyWriteRetry,
   isNotifyWriteUrl,
@@ -6,7 +11,6 @@ import {
 } from "./queue.js";
 import {
   R2ObjectStoreBridge,
-  extractR2PresignCredentials,
   type PresignRequestDto,
   type PutOptionsDto,
 } from "./r2-bridge.js";
@@ -57,8 +61,8 @@ interface HostBridgeOptions {
 }
 
 export function createHostBridge(env: Env, opts: HostBridgeOptions = {}): HostBridge {
-  const r2 = new R2ObjectStoreBridge(env.OBJECTS, extractR2PresignCredentials(env));
-  const allowLoopback = env.ALLOW_INSECURE_LOOPBACK_FETCH === "true";
+  const r2 = new R2ObjectStoreBridge(env.OBJECTS, extractR2S3Credentials(env));
+  const allowLoopback = isLoopbackFetchAllowed(env);
   const offloadEnabled = isComputeOffloadEnabled(env);
 
   const bridge: HostBridge = {
@@ -105,7 +109,7 @@ export function createHostBridge(env: Env, opts: HostBridgeOptions = {}): HostBr
     },
 
     async registryRpc(method: string, payloadJson: string): Promise<string> {
-      const stub = env.FIREHOSE_DO.getByName("global");
+      const stub = env.REGISTRY_DO.getByName("global");
       return stub.registryRpc(method, payloadJson);
     },
 

@@ -1,3 +1,4 @@
+import { isLoopbackFetchAllowed } from "./config.js";
 import { PortBridgeError } from "./errors.js";
 import { guardedHttpFetch } from "./ssrf.js";
 
@@ -102,7 +103,7 @@ export async function handleNotifyQueue(
   env: Env,
   _ctx: ExecutionContext,
 ): Promise<void> {
-  const allowLoopback = env.ALLOW_INSECURE_LOOPBACK_FETCH === "true";
+  const allowLoopback = isLoopbackFetchAllowed(env);
 
   for (const message of batch.messages) {
     const payload = message.body;

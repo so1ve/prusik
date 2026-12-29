@@ -145,10 +145,11 @@ where
                 )
                 .await
                 {
-                    Ok(_) => {
+                    Ok(outcome) => {
+                        let oid_digest = outcome.oid.digest();
                         let _ = self
                             .meta
-                            .record_lfs_object(&target.repo.did, oid_raw, incoming_size)
+                            .record_lfs_object(&target.repo.did, &oid_digest, incoming_size)
                             .await;
                         self.sync_repo_storage_bytes(&target.repo.did).await;
                         CoreResponse::empty(StatusCode::OK)

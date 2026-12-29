@@ -3,7 +3,9 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use prusik_ports::{ObjectStore, PackLocation, RepoMetaStore};
+use prusik_ports::{
+    BoxFuture, GitMetaReader, GitObjectReader, ObjectStore, PackLocation, PortError,
+};
 use prusik_types::{ObjectFormat, ObjectKind, Oid, PackLimitExceeded, PackLimits, RepoDid};
 
 use crate::delta::apply_delta;
@@ -59,7 +61,7 @@ struct PackCache {
     remote_packs: HashSet<String>,
 }
 
-/// Async Git object reader backed by [`RepoMetaStore`] + [`ObjectStore`].
+/// Async Git object reader backed by [`GitMetaReader`] + [`ObjectStore`].
 ///
 /// Supports:
 /// - Zero-object-store reads from inline hot packs
@@ -71,7 +73,7 @@ struct PackCache {
 pub struct PackObjectReader {
     repo: RepoDid,
     format: ObjectFormat,
-    meta: Arc<dyn RepoMetaStore>,
+    meta: Arc<dyn GitMetaReader>,
     objects: Arc<dyn ObjectStore>,
     limits: PackLimits,
     coalesce_gap_bytes: u64,
@@ -83,7 +85,7 @@ impl PackObjectReader {
     pub fn new(
         repo: RepoDid,
         format: ObjectFormat,
-        meta: Arc<dyn RepoMetaStore>,
+        meta: Arc<dyn GitMetaReader>,
         objects: Arc<dyn ObjectStore>,
         limits: PackLimits,
     ) -> Self {
@@ -117,7 +119,7 @@ impl PackObjectReader {
         self.format
     }
 
-    pub fn meta(&self) -> &Arc<dyn RepoMetaStore> {
+    pub fn meta(&self) -> &Arc<dyn GitMetaReader> {
         &self.meta
     }
 
@@ -674,5 +676,40 @@ impl PackObjectReader {
         }
 
         Ok(out)
+    }
+}
+
+fn map_git_read_error(err: GitError) -> PortError {
+    match err {
+        GitError::LimitExceeded(PackLimitExceeded::ObjectBytes { limit, .. }) => {
+            PortError::TooLarge { limit }
+        }
+        GitError::LimitExceeded(other) => PortError::InvalidInput(other.to_string()),
+        GitError::Port(port) => port,
+        GitError::CorruptObject { message, .. }
+        | GitError::Pack(message)
+        | GitError::Protocol(message) => PortError::Corrupt(message),
+        other => PortError::Internal(other.to_string()),
+    }
+}
+
+impl GitObjectReader for PackObjectReader {
+    fn header<'a>(
+        &'a self,
+        oid: &'a Oid,
+    ) -> BoxFuture<'a, Result<Option<(ObjectKind, u64)>, PortError>> {
+        Box::pin(async move { Self::header(self, oid).await.map_err(map_git_read_error) })
+    }
+
+    fn read<'a>(
+        &'a self,
+        oid: &'a Oid,
+        max_bytes: u64,
+    ) -> BoxFuture<'a, Result<Option<(ObjectKind, Bytes)>, PortError>> {
+        Box::pin(async move {
+            Self::read(self, oid, max_bytes)
+                .await
+                .map_err(map_git_read_error)
+        })
     }
 }

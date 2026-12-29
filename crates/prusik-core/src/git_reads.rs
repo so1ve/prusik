@@ -4,7 +4,9 @@
 use std::time::{Duration, UNIX_EPOCH};
 
 use http::{StatusCode, header};
-use prusik_lfs::{RangeError, if_range_allows, parse_single_byte_range};
+use prusik_ports::http_preconditions::{
+    RangeError, etag_matches, if_range_allows, parse_single_byte_range,
+};
 use prusik_ports::{
     Clock, Entropy, FirehoseHub, HostedRepo, HttpClient, ObjectStore, RegistryStore, RepoMetaStore,
     Signer,
@@ -12,12 +14,12 @@ use prusik_ports::{
 use prusik_reads::{
     ArchiveFormat, GetArchiveParams, GetBlameParams, GetBlobParams, GetBranchParams, GetDiffParams,
     GetEntryParams, GetTagParams, ListBranchesParams, ListCommitsParams, ListLanguagesParams,
-    ListRefsParams, ListTagsParams, TreeParams, etag_matches,
+    ListRefsParams, ListTagsParams, TreeParams,
 };
 use prusik_types::{Visibility, WireError};
 
 use crate::KnotService;
-use crate::governance::VerifiedLink;
+use crate::credentials::VerifiedLink;
 use crate::http_types::{CoreError, CoreRequest, CoreResponse, CoreResult};
 
 pub const RAW_BLOB_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
@@ -160,13 +162,7 @@ where
                     .await
                     .map_err(WireError::from)?;
                 let cache = cache_control_for(repo.visibility);
-                let matched = req
-                    .headers
-                    .get_all(header::IF_NONE_MATCH)
-                    .iter()
-                    .filter_map(|v| v.to_str().ok())
-                    .any(|v| etag_matches(v, &blob.etag));
-                if matched {
+                if etag_matches(&req.headers, &blob.etag) {
                     return Ok(CoreResponse::empty(StatusCode::NOT_MODIFIED)
                         .with_header(header::ETAG, &blob.etag)
                         .with_static_header(header::CACHE_CONTROL, cache));
@@ -246,13 +242,7 @@ where
                     "<{base}/xrpc/org.tangled.git.getArchive?{link_query}>; rel=\"immutable\""
                 );
 
-                let matched = req
-                    .headers
-                    .get_all(header::IF_NONE_MATCH)
-                    .iter()
-                    .filter_map(|v| v.to_str().ok())
-                    .any(|v| etag_matches(v, &archive.etag));
-                if matched {
+                if etag_matches(&req.headers, &archive.etag) {
                     return Ok(CoreResponse::empty(StatusCode::NOT_MODIFIED)
                         .with_header(header::ETAG, &archive.etag)
                         .with_header(header::LINK, &link)

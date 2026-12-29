@@ -7,8 +7,8 @@ use bytes::Bytes;
 use http::{Method, StatusCode, header};
 use prusik_atrepo::{PushEventEdit, push_event_frame};
 use prusik_git::{
-    PackBuildRequest, PackObjectReader, PktLine, RefClassification, RefStatus, SidebandChannel,
-    UploadPackRequest, V2FetchResponseOpts, advertise_receive_pack, advertise_upload_pack_v1,
+    PackBuildRequest, PackObjectReader, PktLine, RefStatus, SidebandChannel, UploadPackRequest,
+    V2FetchResponseOpts, advertise_receive_pack, advertise_upload_pack_v1,
     advertise_upload_pack_v2, build_pack, format_ls_refs_response, format_object_info_response,
     format_receive_pack_report, format_v1_upload_pack_acks_only, format_v1_upload_pack_response,
     format_v2_error, format_v2_fetch_acks_only, format_v2_fetch_response, gunzip_bounded,
@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::KnotService;
 use crate::auth::{ResolvedGitTarget, TransferSurface};
+use crate::compute::classify_receive_commands;
 use crate::http_types::{
     CoreError, CoreRequest, CoreResponse, CoreResult, apply_git_no_cache_headers,
     decode_path_segment, finalize_response,
@@ -527,6 +528,75 @@ where
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn check_receive_pack_preconditions(
+        &self,
+        repo_did: &RepoDid,
+        caps: &ReceivePackCaps,
+        statuses: Vec<RefStatus>,
+        valid_updates_empty: bool,
+        had_rejected_command: bool,
+        unpack_error: Option<&str>,
+        remote_pack_cleanup: Option<(String, String)>,
+    ) -> Result<Vec<RefStatus>, CoreResponse> {
+        if let Some(err_msg) = unpack_error {
+            self.cleanup_uncommitted_pack_best_effort(repo_did, remote_pack_cleanup)
+                .await;
+            let fail_statuses = mark_ok_statuses_ng(statuses, "unpack failed");
+            return Err(receive_pack_report_response(
+                Err(err_msg),
+                &fail_statuses,
+                caps,
+            ));
+        }
+
+        if caps.atomic && had_rejected_command {
+            self.cleanup_uncommitted_pack_best_effort(repo_did, remote_pack_cleanup)
+                .await;
+            let atomic_statuses = mark_ok_statuses_ng(statuses, "atomic push failed");
+            return Err(receive_pack_report_response(Ok(()), &atomic_statuses, caps));
+        }
+
+        if valid_updates_empty {
+            self.cleanup_uncommitted_pack_best_effort(repo_did, remote_pack_cleanup)
+                .await;
+            return Err(receive_pack_report_response(Ok(()), &statuses, caps));
+        }
+
+        Ok(statuses)
+    }
+
+    async fn prepare_offloaded_pack_for_commit(
+        &self,
+        repo: &prusik_ports::HostedRepo,
+        summary: PreparedPackSummary,
+        already_checked_bytes: u64,
+    ) -> Result<
+        (
+            PackMeta,
+            Vec<PackLocation>,
+            Vec<CommitRow>,
+            Option<(String, String)>,
+        ),
+        CoreResponse,
+    > {
+        let remote_cleanup = canonical_remote_pack_cleanup(&repo.did, &summary);
+        if summary.byte_size > already_checked_bytes
+            && let Err(err) = self.enforce_storage_quota(repo, summary.byte_size).await
+        {
+            self.cleanup_uncommitted_pack_best_effort(&repo.did, remote_cleanup)
+                .await;
+            return Err(CoreResponse::core_error(err));
+        }
+        let meta = self.make_active_pack_meta(
+            summary.pack_id,
+            summary.byte_size,
+            summary.object_count,
+            None,
+        );
+        Ok((meta, summary.objects, summary.commits, remote_cleanup))
+    }
+
     async fn commit_streaming_receive_pack_inner(
         &self,
         req: &CoreRequest,
@@ -587,49 +657,32 @@ where
             valid_updates.push(upd);
         }
 
-        if let Some(err_msg) = result.unpack_error.as_deref() {
-            self.cleanup_uncommitted_pack_best_effort(&target.repo.did, expected_pack_cleanup)
-                .await;
-            let fail_statuses = mark_ok_statuses_ng(statuses, "unpack failed");
-            return receive_pack_report_response(Err(err_msg), &fail_statuses, caps);
-        }
-
-        if caps.atomic && had_rejected_command {
-            self.cleanup_uncommitted_pack_best_effort(&target.repo.did, expected_pack_cleanup)
-                .await;
-            let atomic_statuses = mark_ok_statuses_ng(statuses, "atomic push failed");
-            return receive_pack_report_response(Ok(()), &atomic_statuses, caps);
-        }
-
-        if valid_updates.is_empty() {
-            self.cleanup_uncommitted_pack_best_effort(&target.repo.did, expected_pack_cleanup)
-                .await;
-            return receive_pack_report_response(Ok(()), &statuses, caps);
-        }
+        let mut statuses = match self
+            .check_receive_pack_preconditions(
+                &target.repo.did,
+                caps,
+                statuses,
+                valid_updates.is_empty(),
+                had_rejected_command,
+                result.unpack_error.as_deref(),
+                expected_pack_cleanup,
+            )
+            .await
+        {
+            Ok(s) => s,
+            Err(resp) => return resp,
+        };
 
         let (pack_meta, pack_objects, pack_commits, remote_pack_cleanup) = if let Some(summary) =
             result.pack
         {
-            if let Err(err) = self
-                .enforce_storage_quota(&target.repo, summary.byte_size)
+            match self
+                .prepare_offloaded_pack_for_commit(&target.repo, summary, 0)
                 .await
             {
-                self.cleanup_uncommitted_pack_best_effort(&target.repo.did, expected_pack_cleanup)
-                    .await;
-                return CoreResponse::core_error(err);
+                Ok((meta, objects, commits, cleanup)) => (Some(meta), objects, commits, cleanup),
+                Err(resp) => return resp,
             }
-            let meta = self.make_active_pack_meta(
-                summary.pack_id,
-                summary.byte_size,
-                summary.object_count,
-                None,
-            );
-            (
-                Some(meta),
-                summary.objects,
-                summary.commits,
-                expected_pack_cleanup,
-            )
         } else {
             statuses = match self
                 .verify_required_targets_exist(&target.repo.did, &required_targets, statuses, caps)
@@ -804,46 +857,24 @@ where
             Err(err) => return CoreResponse::wire_error(&WireError::from(err)),
         };
 
-        let mut statuses: Vec<RefStatus> = Vec::with_capacity(parsed.commands.len());
-        let mut valid_updates = Vec::new();
-        let mut required_targets: Vec<Oid> = Vec::new();
-        let mut had_rejected_command = false;
-
-        for cmd in &parsed.commands {
-            match &cmd.classification {
-                RefClassification::Reserved(_) => {
-                    had_rejected_command = true;
-                    statuses.push(RefStatus::ng(
-                        &cmd.raw_ref,
-                        "ref namespace is reserved by knot",
-                    ));
-                }
-                RefClassification::Invalid(_) => {
-                    had_rejected_command = true;
-                    statuses.push(RefStatus::ng(&cmd.raw_ref, "invalid ref name"));
-                }
-                RefClassification::Public(_) => {
-                    if let Some(upd) = cmd.to_ref_update() {
-                        if let Some(new_oid) = upd.transition.new_oid() {
-                            required_targets.push(new_oid);
-                        }
-                        valid_updates.push(upd);
-                        statuses.push(RefStatus::ok(&cmd.raw_ref));
-                    } else {
-                        statuses.push(RefStatus::ng(&cmd.raw_ref, "empty ref transition"));
-                    }
-                }
-            }
-        }
-
-        if parsed.caps.atomic && had_rejected_command {
-            let atomic_statuses = mark_ok_statuses_ng(statuses, "atomic push failed");
-            return receive_pack_report_response(Ok(()), &atomic_statuses, &parsed.caps);
-        }
-
-        if valid_updates.is_empty() {
-            return receive_pack_report_response(Ok(()), &statuses, &parsed.caps);
-        }
+        let classified = classify_receive_commands(&parsed.commands);
+        let valid_updates = classified.ref_updates;
+        let required_targets = classified.required_targets;
+        let mut statuses = match self
+            .check_receive_pack_preconditions(
+                &target.repo.did,
+                &parsed.caps,
+                classified.statuses,
+                valid_updates.is_empty(),
+                classified.had_rejected_command,
+                None,
+                None,
+            )
+            .await
+        {
+            Ok(s) => s,
+            Err(resp) => return resp,
+        };
 
         if !parsed.pack.is_empty()
             && let Err(err) = self
@@ -905,27 +936,19 @@ where
 
                 match ingest_res {
                     Ok(summary) => {
-                        let remote_cleanup =
-                            canonical_remote_pack_cleanup(&target.repo.did, &summary);
-                        if summary.byte_size > parsed.pack.len() as u64
-                            && let Err(err) = self
-                                .enforce_storage_quota(&target.repo, summary.byte_size)
-                                .await
-                        {
-                            self.cleanup_uncommitted_pack_best_effort(
-                                &target.repo.did,
-                                remote_cleanup,
+                        match self
+                            .prepare_offloaded_pack_for_commit(
+                                &target.repo,
+                                summary,
+                                parsed.pack.len() as u64,
                             )
-                            .await;
-                            return CoreResponse::core_error(err);
+                            .await
+                        {
+                            Ok((meta, objects, commits, cleanup)) => {
+                                (Some(meta), objects, commits, cleanup)
+                            }
+                            Err(resp) => return resp,
                         }
-                        let meta = self.make_active_pack_meta(
-                            summary.pack_id,
-                            summary.byte_size,
-                            summary.object_count,
-                            None,
-                        );
-                        (Some(meta), summary.objects, summary.commits, remote_cleanup)
                     }
                     Err(err) => {
                         let msg = err.to_string();

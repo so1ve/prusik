@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Async Tangled 1.0 Git read engine (`org.tangled.git.*`).
 //!
-//! Operates over [`GitObjectReader`] + [`prusik_ports::RepoMetaStore`],
+//! Operates over [`GitObjectReader`] + [`prusik_ports::GitMetaReader`],
 //! supports both SHA-1 and SHA-256 repositories, enforces strict resource/time
 //! budgets, and compiles cleanly on both native targets and
 //! `wasm32-unknown-unknown`.
@@ -18,7 +18,6 @@ pub mod wire;
 
 use std::sync::Arc;
 
-use bytes::Bytes;
 pub use diff::{
     BinaryDiff, BinarySizes, FilePatch, Hunk, HunkLine, LineOp, PatchBody, PatchStatus,
     format_unified_patch, patches_to_diff_out, subproject_line, text_hunks,
@@ -30,9 +29,8 @@ pub use objects::{
     PathEntry, Peeled, Submodule, Tree, TreeEntry, is_binary, parse_commit, parse_gitmodules,
     parse_tag, parse_tree,
 };
-use prusik_ports::{BoxFuture, Clock, MaybeSend, PortError, RefSnapshot, RepoMetaStore};
+use prusik_ports::{Clock, GitMetaReader, GitObjectReader, PortError, RefSnapshot};
 use prusik_types::{ObjectKind, Oid, RepoDid, RepoPath};
-pub use rev::is_public_ref;
 use serde::{Deserialize, Serialize};
 pub use wire::{
     AnnotationOut, ArchiveData, ArchiveFormat, ArchivePrefix, BlameAuthorOut, BlameCommitOut,
@@ -43,7 +41,7 @@ pub use wire::{
     ListBranchesParams, ListCommitsOut, ListCommitsParams, ListLanguagesParams, ListRefsOut,
     ListRefsParams, ListTagsOut, ListTagsParams, RefWireOut, SignatureOut, SubmoduleOut,
     TagInfoOut, TreeEntryOut, TreeOut, TreeParams, archive_etag, content_disposition, content_etag,
-    etag_matches, fold_subject, format_rfc3339, quoted_etag, rfc5987_encode,
+    fold_subject, format_rfc3339, quoted_etag, rfc5987_encode,
 };
 
 pub const DEFAULT_PAGE: usize = 50;
@@ -56,63 +54,6 @@ pub const MAX_BLAME_BYTES: u64 = 1024 * 1024;
 pub const MAX_BLAME_RUNS: usize = 50_000;
 pub const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
 pub(crate) const MAX_METADATA_OBJECT_BYTES: u64 = 16 * 1024 * 1024;
-
-/// Async read-only Git object store abstraction implemented by packfile/storage
-/// adapters.
-///
-/// Defined directly in `prusik-reads` so higher-level crates (`prusik-core`)
-/// can adapt `prusik-git`'s `PackObjectReader` without coupling `prusik-reads`
-/// to packfile storage.
-pub trait GitObjectReader: MaybeSend {
-    /// Returns the object kind and uncompressed byte size for `oid`, or `None`
-    /// if absent.
-    fn header<'a>(
-        &'a self,
-        oid: &'a Oid,
-    ) -> BoxFuture<'a, Result<Option<(ObjectKind, u64)>, PortError>>;
-
-    /// Reads the object kind and uncompressed bytes for `oid`, enforcing
-    /// `max_bytes`.
-    fn read<'a>(
-        &'a self,
-        oid: &'a Oid,
-        max_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<(ObjectKind, Bytes)>, PortError>>;
-}
-
-impl<T: GitObjectReader + ?Sized> GitObjectReader for Arc<T> {
-    fn header<'a>(
-        &'a self,
-        oid: &'a Oid,
-    ) -> BoxFuture<'a, Result<Option<(ObjectKind, u64)>, PortError>> {
-        (**self).header(oid)
-    }
-
-    fn read<'a>(
-        &'a self,
-        oid: &'a Oid,
-        max_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<(ObjectKind, Bytes)>, PortError>> {
-        (**self).read(oid, max_bytes)
-    }
-}
-
-impl<T: GitObjectReader + ?Sized> GitObjectReader for &T {
-    fn header<'a>(
-        &'a self,
-        oid: &'a Oid,
-    ) -> BoxFuture<'a, Result<Option<(ObjectKind, u64)>, PortError>> {
-        (**self).header(oid)
-    }
-
-    fn read<'a>(
-        &'a self,
-        oid: &'a Oid,
-        max_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<(ObjectKind, Bytes)>, PortError>> {
-        (**self).read(oid, max_bytes)
-    }
-}
 
 /// Resource and timeout limits applied by [`GitReadEngine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,7 +118,7 @@ pub struct GitReadEngine<R, M> {
 impl<R, M> GitReadEngine<R, M>
 where
     R: GitObjectReader,
-    M: RepoMetaStore,
+    M: GitMetaReader,
 {
     /// Constructs a new read engine for `repo` over `objects` and `meta`.
     pub fn new(repo: RepoDid, objects: R, meta: M) -> Self {

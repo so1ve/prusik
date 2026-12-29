@@ -383,6 +383,20 @@ pub fn mint_service_jwt(
     sign_es256k_jwt(signer, "JWT", &payload_json).map(ServiceJwt)
 }
 
+/// Decodes an HTTP `Authorization: Basic <base64(user:pass)>` header into its
+/// `(username, password)` pair.
+pub fn parse_basic_auth(auth_header: &str) -> Option<(String, String)> {
+    let (scheme, value) = auth_header.trim().split_once(' ')?;
+    let value = value.trim();
+    if !scheme.eq_ignore_ascii_case("basic") || value.is_empty() {
+        return None;
+    }
+    let decoded = STANDARD.decode(value).ok()?;
+    let creds = String::from_utf8(decoded).ok()?;
+    let (user, password) = creds.split_once(':')?;
+    Some((user.to_owned(), password.to_owned()))
+}
+
 /// Extracts a JWT string from an HTTP `Authorization` header.
 ///
 /// Always accepts `Bearer <jwt>`. When `allow_basic` is `true` (Git Smart HTTP
@@ -397,13 +411,11 @@ pub fn extract_auth_jwt(auth_header: &str, allow_basic: bool) -> Option<String> 
     if scheme.eq_ignore_ascii_case("bearer") {
         return Some(value.to_owned());
     }
-    if allow_basic && scheme.eq_ignore_ascii_case("basic") {
-        let decoded = STANDARD.decode(value).ok()?;
-        let creds = String::from_utf8(decoded).ok()?;
-        let (_, password) = creds.split_once(':')?;
-        if !password.is_empty() {
-            return Some(password.to_owned());
-        }
+    if allow_basic
+        && let Some((_, password)) = parse_basic_auth(auth_header)
+        && !password.is_empty()
+    {
+        return Some(password);
     }
     None
 }

@@ -421,3 +421,21 @@ pub fn parse_json_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> CoreResul
         )))
     })
 }
+
+/// Returns `true` if `url` uses `https://` or an explicit loopback `http://`
+/// address (`localhost`, `127.0.0.0/8`, `::1`).
+pub fn url_is_https_or_loopback(url: &url::Url) -> bool {
+    if !url.has_host() {
+        return false;
+    }
+    match url.scheme() {
+        "https" => true,
+        "http" => match url.host() {
+            Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        },
+        _ => false,
+    }
+}

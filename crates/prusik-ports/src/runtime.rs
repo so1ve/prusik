@@ -182,12 +182,17 @@ impl Entropy for SeededEntropy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ComputeOffload, FirehoseHub, ObjectStore, RegistryStore, RepoMetaStore};
+    use crate::{
+        ComputeOffload, FirehoseHub, GitMetaReader, GitObjectReader, ObjectStore, RegistryStore,
+        RepoMetaStore,
+    };
 
     #[test]
     fn traits_are_object_safe() {
         fn assert_obj_safe<T: ?Sized>() {}
         assert_obj_safe::<dyn ObjectStore>();
+        assert_obj_safe::<dyn GitMetaReader>();
+        assert_obj_safe::<dyn GitObjectReader>();
         assert_obj_safe::<dyn RepoMetaStore>();
         assert_obj_safe::<dyn RegistryStore>();
         assert_obj_safe::<dyn FirehoseHub>();

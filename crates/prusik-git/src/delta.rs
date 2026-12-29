@@ -7,26 +7,24 @@ const INITIAL_ALLOC_CAP: usize = 64 * 1024;
 /// Decodes a Git packfile delta header varint (7-bit little-endian
 /// continuation).
 fn read_varint(bytes: &[u8], pos: &mut usize) -> Result<u64, GitError> {
-    let mut value = 0u64;
-    let mut shift = 0u32;
-    loop {
-        let byte = *bytes
-            .get(*pos)
-            .ok_or_else(|| GitError::Pack("truncated delta size header".into()))?;
-        *pos += 1;
-        if shift >= 64 {
-            return Err(GitError::Pack("delta size varint overflow".into()));
+    let slice = bytes
+        .get(*pos..)
+        .ok_or_else(|| GitError::Pack("truncated delta size header".into()))?;
+    let (value, rest) = unsigned_varint::decode::u64(slice).map_err(|err| match err {
+        unsigned_varint::decode::Error::Insufficient => {
+            GitError::Pack("truncated delta size header".into())
         }
-        let low = u64::from(byte & 0x7f);
-        let shifted = low
-            .checked_shl(shift)
-            .ok_or_else(|| GitError::Pack("delta size varint overflow".into()))?;
-        value |= shifted;
-        if byte & 0x80 == 0 {
-            return Ok(value);
+        unsigned_varint::decode::Error::Overflow => {
+            GitError::Pack("delta size varint overflow".into())
         }
-        shift += 7;
-    }
+        unsigned_varint::decode::Error::NotMinimal => {
+            GitError::Pack("non-canonical delta size varint".into())
+        }
+        _ => GitError::Pack(format!("invalid delta size varint: {err}")),
+    })?;
+    *pos = bytes.len() - rest.len();
+
+    Ok(value)
 }
 
 /// Applies a Git binary delta instruction stream onto `base`, enforcing
@@ -116,18 +114,9 @@ pub fn apply_delta(base: &[u8], delta: &[u8], limits: PackLimits) -> Result<Vec<
 }
 
 /// Encodes a Git delta varint into `out`.
-pub fn encode_varint(mut value: u64, out: &mut Vec<u8>) {
-    loop {
-        let mut byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value != 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if value == 0 {
-            break;
-        }
-    }
+pub fn encode_varint(value: u64, out: &mut Vec<u8>) {
+    let mut buf = unsigned_varint::encode::u64_buffer();
+    out.extend_from_slice(unsigned_varint::encode::u64(value, &mut buf));
 }
 
 /// Encodes a valid Git binary delta that copies `base[copy_offset..copy_offset

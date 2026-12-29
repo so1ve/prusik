@@ -1251,12 +1251,11 @@ fn m3_repo_registry_compute_adapters_and_run_repo_compaction_work() {
         .await
         .unwrap();
         assert_eq!(meta.storage_usage(&repo).await.unwrap().total_bytes(), 600);
-        meta.record_lfs_object(&repo, &"0".repeat(64), 123)
+        let lfs_digest = Sha256Digest::from_hex(&"0".repeat(64)).unwrap();
+        meta.record_lfs_object(&repo, &lfs_digest, 123)
             .await
             .unwrap();
-        meta.delete_lfs_object(&repo, &"0".repeat(64))
-            .await
-            .unwrap();
+        meta.delete_lfs_object(&repo, &lfs_digest).await.unwrap();
 
         // All 18 RegistryStore M3 RPCs
         reg.create_invite_code(InviteCodeRecord {
@@ -1361,6 +1360,7 @@ fn m3_repo_registry_compute_adapters_and_run_repo_compaction_work() {
         let comp = compute
             .run_compaction(CompactionRequest {
                 repo_did: repo.clone(),
+                object_format: Some(ObjectFormat::Sha256),
                 extra_roots: Vec::new(),
                 inline_threshold_bytes: Some(65_536),
                 retire_grace_secs: Some(900),

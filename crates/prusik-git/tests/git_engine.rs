@@ -26,16 +26,13 @@ use prusik_git::{
     write_flush, write_pack_from_objects, write_response_end, write_str,
 };
 use prusik_ports::{
-    BlobListPage, BoxFuture, CommitGraphPage, CommitGraphQuery, CommitHead, CommitRow, HostedRepo,
-    HttpClient, HttpRequest, HttpResponse, ListPage, ListRecordsQuery, ObjectMeta, ObjectStore,
-    OutboxEntry, PackLocation, PackMeta, PackState, PortError, PrivateOpsPage, PushCommitResult,
-    PushCommitTx, PutOptions, ReceivePackCaps, RecordCommitResult, RecordCommitTx, RefSnapshot,
-    RemoteSyncAuth, RepoMetaStore, RepoPatch, SignedAtCommit, SocialIndexEntry, SocialStanding,
-    StoredBlobMeta, StoredRecord,
+    BoxFuture, CommitGraphPage, CommitGraphQuery, CommitRow, GitMetaReader, HttpClient,
+    HttpRequest, HttpResponse, ListPage, ObjectMeta, ObjectStore, PackLocation, PackMeta,
+    PackState, PortError, PutOptions, ReceivePackCaps, RefSnapshot, RemoteSyncAuth,
 };
 use prusik_types::{
-    AccountDid, BlobCid, BranchName, ObjectFormat, ObjectKind, Oid, PackLimitExceeded, PackLimits,
-    RecordCollection, RecordRkey, RefName, RepoDid, Tid, UnixSeconds,
+    BranchName, ObjectFormat, ObjectKind, Oid, PackLimitExceeded, PackLimits, RefName, RepoDid,
+    UnixSeconds,
 };
 
 // ---------------------------------------------------------------------------
@@ -203,46 +200,7 @@ impl MemRepoMetaStore {
     }
 }
 
-impl RepoMetaStore for MemRepoMetaStore {
-    fn create_repo<'a>(&'a self, _repo: HostedRepo) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn get_repo<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Option<HostedRepo>, PortError>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    fn update_repo<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _patch: RepoPatch,
-    ) -> BoxFuture<'a, Result<HostedRepo, PortError>> {
-        Box::pin(async { Err(PortError::Unsupported("unused in test".into())) })
-    }
-
-    fn delete_repo<'a>(&'a self, _repo: &'a RepoDid) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn commit_push<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _tx: PushCommitTx,
-    ) -> BoxFuture<'a, Result<PushCommitResult, PortError>> {
-        Box::pin(async { Err(PortError::Unsupported("unused in test".into())) })
-    }
-
-    fn commit_records<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _tx: RecordCommitTx,
-    ) -> BoxFuture<'a, Result<RecordCommitResult, PortError>> {
-        Box::pin(async { Err(PortError::Unsupported("unused in test".into())) })
-    }
-
+impl GitMetaReader for MemRepoMetaStore {
     fn list_refs<'a>(
         &'a self,
         _repo: &'a RepoDid,
@@ -291,150 +249,6 @@ impl RepoMetaStore for MemRepoMetaStore {
         _query: CommitGraphQuery,
     ) -> BoxFuture<'a, Result<CommitGraphPage, PortError>> {
         Box::pin(async { Ok(CommitGraphPage::default()) })
-    }
-
-    fn record<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _collection: &'a RecordCollection,
-        _rkey: &'a RecordRkey,
-    ) -> BoxFuture<'a, Result<Option<StoredRecord>, PortError>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    fn list_records<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _query: ListRecordsQuery,
-    ) -> BoxFuture<'a, Result<Vec<StoredRecord>, PortError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn all_records<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<StoredRecord>, PortError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn collections<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<RecordCollection>, PortError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn head<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Option<SignedAtCommit>, PortError>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    fn heads<'a>(&'a self) -> BoxFuture<'a, Result<Vec<(RepoDid, CommitHead)>, PortError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn export_car<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _path_filter: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    fn register_blob<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _blob: StoredBlobMeta,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn get_blob_meta<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _cid: BlobCid,
-    ) -> BoxFuture<'a, Result<Option<StoredBlobMeta>, PortError>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    fn list_blobs<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _since: Option<&'a Tid>,
-        _cursor: Option<&'a str>,
-        _limit: u32,
-    ) -> BoxFuture<'a, Result<BlobListPage, PortError>> {
-        Box::pin(async { Ok(BlobListPage::default()) })
-    }
-
-    fn admit_jti<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _issuer: &'a AccountDid,
-        _jti: &'a str,
-        _expires_micros: u64,
-    ) -> BoxFuture<'a, Result<bool, PortError>> {
-        Box::pin(async { Ok(true) })
-    }
-
-    fn social_standing<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _actor: &'a AccountDid,
-    ) -> BoxFuture<'a, Result<SocialStanding, PortError>> {
-        Box::pin(async { Ok(SocialStanding::default()) })
-    }
-
-    fn get_social_entry<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _collection: &'a RecordCollection,
-        _rkey: &'a RecordRkey,
-    ) -> BoxFuture<'a, Result<Option<SocialIndexEntry>, PortError>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    fn list_social_entries<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _collection: &'a RecordCollection,
-    ) -> BoxFuture<'a, Result<Vec<SocialIndexEntry>, PortError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn list_private_ops<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _since: Option<&'a Tid>,
-        _limit: u32,
-    ) -> BoxFuture<'a, Result<PrivateOpsPage, PortError>> {
-        Box::pin(async { Ok(PrivateOpsPage::default()) })
-    }
-
-    fn schedule_compaction<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _delay_secs: u64,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn outbox_pending<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _limit: u32,
-    ) -> BoxFuture<'a, Result<Vec<OutboxEntry>, PortError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn mark_outbox_delivered<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _rev: &'a Tid,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async { Ok(()) })
     }
 }
 
@@ -1245,7 +1059,7 @@ fn thin_pack_completion_emits_self_contained_pack_and_extracts_commits() {
             let reader = PackObjectReader::new(
                 repo.clone(),
                 format,
-                Arc::clone(&meta) as Arc<dyn RepoMetaStore>,
+                Arc::clone(&meta) as Arc<dyn GitMetaReader>,
                 Arc::clone(&objects) as Arc<dyn ObjectStore>,
                 PackLimits::native_default(),
             );
@@ -1455,7 +1269,7 @@ fn reader_inline_hot_packs_and_coalesced_range_reads() {
         let reader = PackObjectReader::new(
             repo.clone(),
             format,
-            Arc::clone(&meta) as Arc<dyn RepoMetaStore>,
+            Arc::clone(&meta) as Arc<dyn GitMetaReader>,
             Arc::clone(&objects) as Arc<dyn ObjectStore>,
             PackLimits::native_default(),
         );
@@ -1552,7 +1366,7 @@ fn build_pack_filters_haves_deepen_and_ancestry_reaches() {
             let reader = PackObjectReader::new(
                 repo.clone(),
                 format,
-                Arc::clone(&meta) as Arc<dyn RepoMetaStore>,
+                Arc::clone(&meta) as Arc<dyn GitMetaReader>,
                 Arc::clone(&objects) as Arc<dyn ObjectStore>,
                 PackLimits::native_default(),
             );
@@ -1954,7 +1768,7 @@ fn delta_expansion_bomb_and_ofs_fallback_reader_and_delta_build_pack() {
         let reader = PackObjectReader::new(
             repo.clone(),
             format,
-            Arc::clone(&meta) as Arc<dyn RepoMetaStore>,
+            Arc::clone(&meta) as Arc<dyn GitMetaReader>,
             Arc::clone(&objects) as Arc<dyn ObjectStore>,
             PackLimits::native_default(),
         );
@@ -2156,7 +1970,7 @@ fn reader_read_max_bytes_applies_to_target_not_larger_delta_base() {
         let reader = PackObjectReader::new(
             repo.clone(),
             format,
-            Arc::clone(&meta) as Arc<dyn RepoMetaStore>,
+            Arc::clone(&meta) as Arc<dyn GitMetaReader>,
             Arc::clone(&objects) as Arc<dyn ObjectStore>,
             PackLimits::native_default(),
         );
@@ -2220,7 +2034,7 @@ fn shallow_deepening_with_have_deepen_relative_and_deepen_not() {
         let reader = PackObjectReader::new(
             repo.clone(),
             format,
-            Arc::clone(&meta) as Arc<dyn RepoMetaStore>,
+            Arc::clone(&meta) as Arc<dyn GitMetaReader>,
             Arc::clone(&objects) as Arc<dyn ObjectStore>,
             PackLimits::native_default(),
         );
@@ -2563,7 +2377,7 @@ fn run_compaction_end_to_end(format: ObjectFormat) {
         let reader = PackObjectReader::new(
             repo.clone(),
             format,
-            Arc::clone(&meta) as Arc<dyn RepoMetaStore>,
+            Arc::clone(&meta) as Arc<dyn GitMetaReader>,
             Arc::clone(&objects) as Arc<dyn ObjectStore>,
             limits,
         );
@@ -2754,7 +2568,7 @@ fn run_compaction_end_to_end(format: ObjectFormat) {
         let post_reader = PackObjectReader::new(
             repo,
             format,
-            Arc::clone(&post_meta) as Arc<dyn RepoMetaStore>,
+            Arc::clone(&post_meta) as Arc<dyn GitMetaReader>,
             Arc::clone(&post_objects) as Arc<dyn ObjectStore>,
             limits,
         );
@@ -2814,7 +2628,7 @@ fn compaction_handles_zero_refs_and_rejects_pack_id_collision() {
         let reader = PackObjectReader::new(
             repo,
             format,
-            Arc::clone(&meta) as Arc<dyn RepoMetaStore>,
+            Arc::clone(&meta) as Arc<dyn GitMetaReader>,
             Arc::clone(&objects) as Arc<dyn ObjectStore>,
             limits,
         );

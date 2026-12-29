@@ -6,12 +6,12 @@ use flate2::read::GzDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::{Compression, Decompress, FlushDecompress, Status};
 use gix_object::tree::EntryKind;
-use prusik_ports::{CommitRow, PackLocation, RepoMetaStore};
+use prusik_ports::{CommitRow, GitMetaReader, PackLocation};
 use prusik_types::{ObjectFormat, ObjectKind, Oid, PackLimitExceeded, PackLimits, RepoDid};
 
 use crate::delta::apply_delta;
 use crate::error::GitError;
-use crate::hash::{PackHasher, compute_object_oid};
+use crate::hash::{PackHasher, try_compute_object_oid};
 use crate::reader::PackObjectReader;
 
 pub const PACK_MAGIC: &[u8; 4] = b"PACK";
@@ -401,7 +401,7 @@ fn parse_raw_pack(
         .map_err(|e| GitError::Pack(format!("invalid trailing checksum: {e}")))?;
     let mut hasher = PackHasher::new(format);
     hasher.update(&pack[..payload_end]);
-    let actual_checksum = hasher.finalize();
+    let actual_checksum = hasher.try_finalize()?;
     if actual_checksum != expected_checksum {
         return Err(GitError::ChecksumMismatch {
             expected: expected_checksum,
@@ -643,7 +643,7 @@ pub async fn ingest_pack(
 
         let mut hasher = PackHasher::new(format);
         hasher.update(&out);
-        let checksum = hasher.finalize();
+        let checksum = hasher.try_finalize()?;
         out.extend_from_slice(checksum.as_bytes());
         limits.check_pack_bytes(out.len() as u64)?;
         (Bytes::from(out), checksum, new_count as u64)
@@ -667,7 +667,7 @@ pub async fn ingest_pack(
 pub async fn verify_connectivity(
     targets: &[Oid],
     incoming: &HashMap<Oid, (ObjectKind, Bytes)>,
-    meta: &dyn RepoMetaStore,
+    meta: &dyn GitMetaReader,
     repo: &RepoDid,
     format: ObjectFormat,
 ) -> Result<(), GitError> {
@@ -886,7 +886,7 @@ fn resolve_entries_continue(
             match entries[idx].kind {
                 RawEntryKind::Base(kind) => {
                     let data = std::mem::take(&mut entries[idx].payload);
-                    let oid = compute_object_oid(format, kind, &data);
+                    let oid = try_compute_object_oid(format, kind, &data)?;
                     by_oid.insert(oid, idx);
                     resolved[idx] = Some(ResolvedEntry {
                         oid,
@@ -919,7 +919,7 @@ fn resolve_entries_continue(
                         *total_inflated = total_inflated.saturating_add(reconstructed.len() as u64);
                         limits.check_total_inflated_bytes(*total_inflated)?;
                         entries[idx].payload.clear();
-                        let oid = compute_object_oid(format, base_kind, &reconstructed);
+                        let oid = try_compute_object_oid(format, base_kind, &reconstructed)?;
                         by_oid.insert(oid, idx);
                         resolved[idx] = Some(ResolvedEntry {
                             oid,
@@ -948,7 +948,7 @@ fn resolve_entries_continue(
                         *total_inflated = total_inflated.saturating_add(reconstructed.len() as u64);
                         limits.check_total_inflated_bytes(*total_inflated)?;
                         entries[idx].payload.clear();
-                        let oid = compute_object_oid(format, base_kind, &reconstructed);
+                        let oid = try_compute_object_oid(format, base_kind, &reconstructed)?;
                         by_oid.insert(oid, idx);
                         resolved[idx] = Some(ResolvedEntry {
                             oid,

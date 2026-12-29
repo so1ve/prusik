@@ -2,16 +2,18 @@ import { createHash, createHmac } from "node:crypto";
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
-import { bytesToBase64 } from "../src/encoding.js";
+import { extractR2S3Credentials } from "../src/config.js";
+import { base64ToBytes, bytesToBase64, bytesToHex, hexToBytes } from "../src/encoding.js";
 import type { RpcEnvelope } from "../src/errors.js";
-import { readBoundedOrSpillStream } from "../src/offload.js";
-import {
-  R2ObjectStoreBridge,
-  extractR2PresignCredentials,
-  presignR2Url,
-} from "../src/r2-bridge.js";
-import type { OutboxEntryDto, PackMetaDto, RepoGitSnapshotDto } from "../src/repo-do.js";
+import { R2ObjectStoreBridge, presignR2Url } from "../src/r2-bridge.js";
+import type { OutboxEntryDto } from "../src/repo/atproto-store.js";
+import type { PackMetaDto, RepoGitSnapshotDto } from "../src/repo/git-store.js";
 import { assertAllowedOutboundUrl } from "../src/ssrf.js";
+import {
+  parseContentLength,
+  readBoundedBody,
+  readBoundedOrSpillStream,
+} from "../src/streams.js";
 import type { HostedRepoDto } from "../src/types.js";
 
 function parseEnvelope<T>(raw: string): RpcEnvelope<T> {
@@ -35,7 +37,51 @@ function sampleRepo(did: string, overrides: Partial<HostedRepoDto> = {}): Hosted
 }
 
 describe("Phase 1 platform drivers", () => {
-  it("SSRF guard rejects loopback, RFC1918, metadata, non-HTTP schemes, and allows public URLs", () => {
+  it("encoding helpers round-trip hex/base64 and strictly reject malformed hex", () => {
+    const sample = new Uint8Array([0x00, 0x0f, 0x1a, 0xde, 0xad, 0xbe, 0xef, 0xff]);
+    const hex = bytesToHex(sample);
+    expect(hex).toBe("000f1adeadbeefff");
+    expect(hexToBytes(hex)).toEqual(sample);
+    expect(bytesToHex(new Uint8Array(0))).toBe("");
+    expect(hexToBytes("")).toEqual(new Uint8Array(0));
+
+    const b64 = bytesToBase64(sample);
+    expect(base64ToBytes(b64)).toEqual(sample);
+    expect(bytesToBase64(new Uint8Array(0))).toBe("");
+    expect(base64ToBytes("")).toEqual(new Uint8Array(0));
+
+    for (const badHex of ["1g", " 1", "-1", "+1", "abc", "0x12", "zz"]) {
+      expect(() => hexToBytes(badHex), `hexToBytes(${JSON.stringify(badHex)})`).toThrow();
+    }
+  });
+
+  it("parseContentLength and readBoundedBody strictly validate Content-Length headers", async () => {
+    expect(parseContentLength(new Headers())).toBeNull();
+    for (const invalid of ["", "   ", "-1", "+1", "1.5", "1e5", "12abc", "NaN", "Infinity"]) {
+      expect(
+        parseContentLength(new Headers({ "Content-Length": invalid })),
+        `Content-Length=${JSON.stringify(invalid)}`,
+      ).toBeNull();
+    }
+    expect(parseContentLength(new Headers({ "Content-Length": "0" }))).toBe(0);
+    expect(parseContentLength(new Headers({ "Content-Length": " 4096 " }))).toBe(4096);
+
+    const enc = new TextEncoder();
+    const emptyHeaderStream = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(enc.encode("abc"));
+        c.close();
+      },
+    });
+    const read = await readBoundedBody(new Headers({ "Content-Length": "" }), emptyHeaderStream, 16);
+    expect(new TextDecoder().decode(read)).toBe("abc");
+
+    await expect(
+      readBoundedBody(new Headers({ "Content-Length": "100" }), null, 16),
+    ).rejects.toMatchObject({ code: "too_large" });
+  });
+
+  it("SSRF guard rejects loopback, RFC1918, metadata, IPv6 transition/reserved prefixes, non-HTTP schemes, and allows public URLs", () => {
     for (const blocked of [
       "127.0.0.1",
       "10.0.0.1",
@@ -43,17 +89,37 @@ describe("Phase 1 platform drivers", () => {
       "192.168.1.1",
       "169.254.169.254",
       "100.64.0.1",
+      "[::]",
       "[::1]",
       "[::ffff:127.0.0.1]",
+      "[::ffff:7f00:1]",
+      "[::ffff:169.254.169.254]",
+      "[::ffff:0:127.0.0.1]",
       "[::127.0.0.1]",
+      "[64:ff9b::127.0.0.1]",
+      "[64:ff9b:1::1]",
+      "[100::1]",
+      "[2001::1]",
+      "[2001:2::1]",
+      "[2001:10::1]",
+      "[2001:20::1]",
       "[2001:db8::1]",
+      "[2002:7f00:1::1]",
+      "[3fff::1]",
       "[fd00::1]",
       "[fe80::1]",
+      "[fec0::1]",
+      "[ff02::1]",
     ]) {
       expect(() => assertAllowedOutboundUrl(`http://${blocked}/`), blocked).toThrow(/blocked/i);
     }
 
-    for (const allowed of ["1.1.1.1", "8.8.8.8", "[2606:4700:4700::1111]"]) {
+    for (const allowed of [
+      "1.1.1.1",
+      "8.8.8.8",
+      "[2606:4700:4700::1111]",
+      "[2001:4860:4860::8888]",
+    ]) {
       expect(assertAllowedOutboundUrl(`https://${allowed}/`).hostname, allowed).toBe(allowed);
     }
 
@@ -68,9 +134,28 @@ describe("Phase 1 platform drivers", () => {
     expect(
       assertAllowedOutboundUrl("http://127.0.0.1:8080/xrpc/test", { allowLoopback: true }).hostname,
     ).toBe("127.0.0.1");
-    expect(() =>
-      assertAllowedOutboundUrl("http://169.254.169.254/", { allowLoopback: true }),
-    ).toThrow(/blocked/i);
+    expect(
+      assertAllowedOutboundUrl("http://[::1]:8080/xrpc/test", { allowLoopback: true }).hostname,
+    ).toBe("[::1]");
+    expect(
+      assertAllowedOutboundUrl("http://[::ffff:127.0.0.1]:8080/", { allowLoopback: true }).hostname,
+    ).toBe("[::ffff:7f00:1]");
+    expect(
+      assertAllowedOutboundUrl("http://[::ffff:7f00:1]:8080/", { allowLoopback: true }).hostname,
+    ).toBe("[::ffff:7f00:1]");
+    for (const stillBlocked of [
+      "169.254.169.254",
+      "[::ffff:169.254.169.254]",
+      "[::ffff:0:127.0.0.1]",
+      "[fec0::1]",
+      "[64:ff9b:1::1]",
+      "[3fff::1]",
+    ]) {
+      expect(
+        () => assertAllowedOutboundUrl(`http://${stillBlocked}/`, { allowLoopback: true }),
+        `allowLoopback still blocks ${stillBlocked}`,
+      ).toThrow(/blocked/i);
+    }
     expect(assertAllowedOutboundUrl("https://plc.directory/did:plc:abc").hostname).toBe(
       "plc.directory",
     );
@@ -99,7 +184,7 @@ describe("Phase 1 platform drivers", () => {
     const range = await store.getRange("packs/a.pack", 4, 10);
     expect(new TextDecoder().decode(range)).toBe("456789");
 
-    expect(extractR2PresignCredentials({})).toBeNull();
+    expect(extractR2S3Credentials({})).toBeNull();
     expect(
       await store.presign({
         method: "PUT",
@@ -322,8 +407,8 @@ describe("Phase 1 platform drivers", () => {
     expect(alarmAfterRetiringPush).toBeNull();
   });
 
-  it("FirehoseDO enforces registry uniqueness, deleted tombstones, and JTI replay protection", async () => {
-    const reg = env.FIREHOSE_DO.getByName("global");
+  it("RegistryDO enforces registry uniqueness, deleted tombstones, and JTI replay protection", async () => {
+    const reg = env.REGISTRY_DO.getByName("global");
     const r1 = sampleRepo("did:plc:reg00000000000000000000001");
     expect(parseEnvelope(await reg.registryRpc("registerRepo", JSON.stringify(r1)))).toEqual({
       ok: null,

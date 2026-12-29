@@ -1,4 +1,3 @@
-import { isComputeOffloadEnabled } from "./offload.js";
 import type { ObjectFormatStr } from "./types.js";
 
 type AdmissionPolicyStr = "closed" | "open";
@@ -12,6 +11,16 @@ interface CompactionPolicyDto {
   min_l0_packs: number;
   max_l0_bytes: number;
   retire_grace_secs: number;
+}
+
+export interface R2S3Credentials {
+  accountId: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  bucketName: string;
+  /** Optional custom S3 endpoint origin (defaults to `https://<accountId>.r2.cloudflarestorage.com`). */
+  endpointOrigin?: string;
+  region?: string;
 }
 
 export interface WasmKnotConfig {
@@ -58,6 +67,46 @@ function parseOptionalNonNegativeInt(raw: string | undefined): number | null {
     return null;
   }
   return parsed;
+}
+
+export function resolveComputeSecret(env: Env): string | null {
+  const secret = env.COMPUTE_OFFLOAD_SECRET?.trim();
+  return secret && secret.length > 0 ? secret : null;
+}
+
+export function resolveComputeOffloadUrl(env: Env): string | null {
+  const raw = env.COMPUTE_OFFLOAD_URL?.trim();
+  return raw && raw.length > 0 ? raw : null;
+}
+
+/**
+ * Returns `true` when either an external HTTP compute offload backend
+ * (`COMPUTE_OFFLOAD_URL`) or a Cloudflare Containers Durable Object binding
+ * (`COMPUTE_CONTAINER`) is configured.
+ */
+export function isComputeOffloadEnabled(env: Env): boolean {
+  return resolveComputeOffloadUrl(env) !== null || env.COMPUTE_CONTAINER !== undefined;
+}
+
+export function isLoopbackFetchAllowed(env: Env): boolean {
+  return env.ALLOW_INSECURE_LOOPBACK_FETCH === "true";
+}
+
+export function extractR2S3Credentials(env: {
+  R2_ACCOUNT_ID?: string;
+  R2_ACCESS_KEY_ID?: string;
+  R2_SECRET_ACCESS_KEY?: string;
+  R2_BUCKET_NAME?: string;
+}): R2S3Credentials | null {
+  const accountId = env.R2_ACCOUNT_ID?.trim();
+  const accessKeyId = env.R2_ACCESS_KEY_ID?.trim();
+  const secretAccessKey = env.R2_SECRET_ACCESS_KEY?.trim();
+  const bucketName = env.R2_BUCKET_NAME?.trim();
+
+  if (!accountId || !accessKeyId || !secretAccessKey || !bucketName) {
+    return null;
+  }
+  return { accountId, accessKeyId, secretAccessKey, bucketName };
 }
 
 export function buildKnotConfig(env: Env): WasmKnotConfig {

@@ -1,14 +1,17 @@
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use prusik_types::{
     AccountDid, BlobCid, BranchName, ContributionPolicy, HandoverPhase, ImportStatusKind, KnotId,
-    ObjectFormat, ObjectKind, Oid, RecordCid, RecordCollection, RecordRkey, RefName, RefTransition,
-    RepoDid, RepoName, RepoRkey, RepoRole, ServiceDid, StorageUsage, Tid, UnixSeconds, Visibility,
+    ObjectFormat, RecordCid, RecordCollection, RecordRkey, RepoDid, RepoName, RepoRkey, RepoRole,
+    ServiceDid, Sha256Digest, StorageUsage, Tid, UnixSeconds, Visibility,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::git_meta::{
+    CommitHead, CommitRow, CompactionSwapTx, GitMetaReader, PackLocation, PackMeta, RefSnapshot,
+    RefUpdate,
+};
 use crate::{BoxFuture, MaybeSend, PortError, RepoGitSnapshot};
 
 /// Core metadata for a repository hosted on this knot.
@@ -69,96 +72,6 @@ pub struct RepoPatch {
         with = "crate::serde_helpers::opt_nullable"
     )]
     pub description: Option<Option<String>>,
-}
-
-/// Lifecycle state of a stored packfile for tombstone grace-period cleanup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PackState {
-    Active,
-    Retiring { retiring_at_secs: i64 },
-}
-
-/// Metadata for a Git packfile tracked in the repository's SQLite index.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PackMeta {
-    pub pack_id: String,
-    pub level: u8,
-    pub byte_size: u64,
-    pub object_count: u64,
-    /// Optional raw bytes for small inline hot packs (<64 KiB).
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "crate::serde_helpers::opt_base64_bytes"
-    )]
-    pub inline_bytes: Option<Bytes>,
-    pub state: PackState,
-    pub created_at_secs: i64,
-}
-
-/// Byte location of a single Git object within a stored packfile.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PackLocation {
-    pub oid: Oid,
-    pub kind: ObjectKind,
-    pub pack_id: String,
-    pub pack_offset: u64,
-    pub compressed_len: u64,
-    pub uncompressed_len: u64,
-    pub delta_base: Option<Oid>,
-}
-
-/// Indexed commit-graph metadata row enabling zero-object-store log/ancestry
-/// queries.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommitRow {
-    pub oid: Oid,
-    pub tree_oid: Oid,
-    pub parents: Vec<Oid>,
-    pub author_time: i64,
-    pub committer_time: i64,
-    pub author_line: String,
-    pub summary: String,
-}
-
-/// Query parameters for paginated commit-graph traversal.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommitGraphQuery {
-    #[serde(default)]
-    pub tip: Option<Oid>,
-    #[serde(default)]
-    pub cursor: Option<Oid>,
-    pub limit: u32,
-}
-
-/// Paginated commit-graph query result.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommitGraphPage {
-    pub commits: Vec<CommitRow>,
-    #[serde(default)]
-    pub next_cursor: Option<Oid>,
-}
-
-/// Consistent point-in-time snapshot of all Git refs and the default branch.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RefSnapshot {
-    pub default_branch: BranchName,
-    pub refs: BTreeMap<RefName, Oid>,
-}
-
-/// A single ref compare-and-swap command inside a push transaction.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RefUpdate {
-    pub name: RefName,
-    pub transition: RefTransition,
-}
-
-/// Summary pointer to the repository's latest signed ATProto commit.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommitHead {
-    pub cid: RecordCid,
-    pub rev: Tid,
-    pub data_cid: RecordCid,
 }
 
 /// Full signed ATProto commit block persisted alongside its [`CommitHead`].
@@ -403,20 +316,9 @@ pub struct HandoverRecord {
     pub updated_at: UnixSeconds,
 }
 
-/// Atomic LSM packfile compaction swap: installs a consolidated L1 pack,
-/// re-indexes surviving object locations, and marks superseded L0 packs as
-/// [`PackState::Retiring`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CompactionSwapTx {
-    pub new_pack: PackMeta,
-    pub new_objects: Vec<PackLocation>,
-    pub retire_pack_ids: Vec<String>,
-    pub retiring_at: UnixSeconds,
-}
-
 /// Per-repository strongly consistent metadata and index store
 /// (Per-Repo Durable Object SQLite on Cloudflare; SQLite/Postgres on native).
-pub trait RepoMetaStore: MaybeSend + 'static {
+pub trait RepoMetaStore: GitMetaReader + MaybeSend + 'static {
     fn create_repo<'a>(&'a self, repo: HostedRepo) -> BoxFuture<'a, Result<(), PortError>>;
 
     fn get_repo<'a>(
@@ -443,31 +345,6 @@ pub trait RepoMetaStore: MaybeSend + 'static {
         repo: &'a RepoDid,
         tx: RecordCommitTx,
     ) -> BoxFuture<'a, Result<RecordCommitResult, PortError>>;
-
-    fn list_refs<'a>(&'a self, repo: &'a RepoDid) -> BoxFuture<'a, Result<RefSnapshot, PortError>>;
-
-    fn lookup_objects<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        oids: &'a [Oid],
-    ) -> BoxFuture<'a, Result<Vec<Option<PackLocation>>, PortError>>;
-
-    fn list_packs<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<PackMeta>, PortError>>;
-
-    fn get_commit<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        oid: Oid,
-    ) -> BoxFuture<'a, Result<Option<CommitRow>, PortError>>;
-
-    fn query_commits<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        query: CommitGraphQuery,
-    ) -> BoxFuture<'a, Result<CommitGraphPage, PortError>>;
 
     fn record<'a>(
         &'a self,
@@ -496,8 +373,6 @@ pub trait RepoMetaStore: MaybeSend + 'static {
         &'a self,
         repo: &'a RepoDid,
     ) -> BoxFuture<'a, Result<Option<SignedAtCommit>, PortError>>;
-
-    fn heads<'a>(&'a self) -> BoxFuture<'a, Result<Vec<(RepoDid, CommitHead)>, PortError>>;
 
     fn export_car<'a>(
         &'a self,
@@ -697,12 +572,12 @@ pub trait RepoMetaStore: MaybeSend + 'static {
         })
     }
 
-    /// Records or updates a Git LFS object's byte size (`oid` is lowercase
-    /// SHA-256 hex) for exact per-repo and per-owner quota accounting.
+    /// Records or updates a Git LFS object's byte size for exact per-repo and
+    /// per-owner quota accounting.
     fn record_lfs_object<'a>(
         &'a self,
         _repo: &'a RepoDid,
-        _oid: &'a str,
+        _oid: &'a Sha256Digest,
         _size: u64,
     ) -> BoxFuture<'a, Result<(), PortError>> {
         Box::pin(async {
@@ -717,7 +592,7 @@ pub trait RepoMetaStore: MaybeSend + 'static {
     fn delete_lfs_object<'a>(
         &'a self,
         _repo: &'a RepoDid,
-        _oid: &'a str,
+        _oid: &'a Sha256Digest,
     ) -> BoxFuture<'a, Result<(), PortError>> {
         Box::pin(async {
             Err(PortError::Unsupported(
@@ -781,41 +656,6 @@ impl<T: RepoMetaStore + ?Sized> RepoMetaStore for Arc<T> {
         (**self).commit_records(repo, tx)
     }
 
-    fn list_refs<'a>(&'a self, repo: &'a RepoDid) -> BoxFuture<'a, Result<RefSnapshot, PortError>> {
-        (**self).list_refs(repo)
-    }
-
-    fn lookup_objects<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        oids: &'a [Oid],
-    ) -> BoxFuture<'a, Result<Vec<Option<PackLocation>>, PortError>> {
-        (**self).lookup_objects(repo, oids)
-    }
-
-    fn list_packs<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<PackMeta>, PortError>> {
-        (**self).list_packs(repo)
-    }
-
-    fn get_commit<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        oid: Oid,
-    ) -> BoxFuture<'a, Result<Option<CommitRow>, PortError>> {
-        (**self).get_commit(repo, oid)
-    }
-
-    fn query_commits<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        query: CommitGraphQuery,
-    ) -> BoxFuture<'a, Result<CommitGraphPage, PortError>> {
-        (**self).query_commits(repo, query)
-    }
-
     fn record<'a>(
         &'a self,
         repo: &'a RepoDid,
@@ -852,10 +692,6 @@ impl<T: RepoMetaStore + ?Sized> RepoMetaStore for Arc<T> {
         repo: &'a RepoDid,
     ) -> BoxFuture<'a, Result<Option<SignedAtCommit>, PortError>> {
         (**self).head(repo)
-    }
-
-    fn heads<'a>(&'a self) -> BoxFuture<'a, Result<Vec<(RepoDid, CommitHead)>, PortError>> {
-        (**self).heads()
     }
 
     fn export_car<'a>(
@@ -1031,7 +867,7 @@ impl<T: RepoMetaStore + ?Sized> RepoMetaStore for Arc<T> {
     fn record_lfs_object<'a>(
         &'a self,
         repo: &'a RepoDid,
-        oid: &'a str,
+        oid: &'a Sha256Digest,
         size: u64,
     ) -> BoxFuture<'a, Result<(), PortError>> {
         (**self).record_lfs_object(repo, oid, size)
@@ -1040,7 +876,7 @@ impl<T: RepoMetaStore + ?Sized> RepoMetaStore for Arc<T> {
     fn delete_lfs_object<'a>(
         &'a self,
         repo: &'a RepoDid,
-        oid: &'a str,
+        oid: &'a Sha256Digest,
     ) -> BoxFuture<'a, Result<(), PortError>> {
         (**self).delete_lfs_object(repo, oid)
     }
@@ -1055,400 +891,228 @@ impl<T: RepoMetaStore + ?Sized> RepoMetaStore for Arc<T> {
 
 #[cfg(test)]
 mod tests {
+    use prusik_types::Oid;
+
     use super::*;
+    use crate::git_meta::{CommitGraphPage, CommitGraphQuery, PackState};
+
+    macro_rules! impl_stub_git_meta {
+        ($ty:ty) => {
+            impl GitMetaReader for $ty {
+                fn list_refs<'a>(
+                    &'a self,
+                    _repo: &'a RepoDid,
+                ) -> BoxFuture<'a, Result<RefSnapshot, PortError>> {
+                    Box::pin(async { Err(PortError::Unsupported("stub".into())) })
+                }
+                fn lookup_objects<'a>(
+                    &'a self,
+                    _repo: &'a RepoDid,
+                    _oids: &'a [Oid],
+                ) -> BoxFuture<'a, Result<Vec<Option<PackLocation>>, PortError>> {
+                    Box::pin(async { Ok(Vec::new()) })
+                }
+                fn list_packs<'a>(
+                    &'a self,
+                    _repo: &'a RepoDid,
+                ) -> BoxFuture<'a, Result<Vec<PackMeta>, PortError>> {
+                    Box::pin(async { Ok(Vec::new()) })
+                }
+                fn get_commit<'a>(
+                    &'a self,
+                    _repo: &'a RepoDid,
+                    _oid: Oid,
+                ) -> BoxFuture<'a, Result<Option<CommitRow>, PortError>> {
+                    Box::pin(async { Ok(None) })
+                }
+                fn query_commits<'a>(
+                    &'a self,
+                    _repo: &'a RepoDid,
+                    _query: CommitGraphQuery,
+                ) -> BoxFuture<'a, Result<CommitGraphPage, PortError>> {
+                    Box::pin(async { Ok(CommitGraphPage::default()) })
+                }
+            }
+        };
+    }
+
+    macro_rules! stub_core_repo_meta_methods {
+        () => {
+            fn create_repo<'a>(
+                &'a self,
+                _repo: HostedRepo,
+            ) -> BoxFuture<'a, Result<(), PortError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn get_repo<'a>(
+                &'a self,
+                _repo: &'a RepoDid,
+            ) -> BoxFuture<'a, Result<Option<HostedRepo>, PortError>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn update_repo<'a>(
+                &'a self,
+                _repo: &'a RepoDid,
+                _patch: RepoPatch,
+            ) -> BoxFuture<'a, Result<HostedRepo, PortError>> {
+                Box::pin(async { Err(PortError::NotFound("stub".into())) })
+            }
+            fn delete_repo<'a>(
+                &'a self,
+                _repo: &'a RepoDid,
+            ) -> BoxFuture<'a, Result<(), PortError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn commit_push<'a>(
+                &'a self,
+                _repo: &'a RepoDid,
+                _tx: PushCommitTx,
+            ) -> BoxFuture<'a, Result<PushCommitResult, PortError>> {
+                Box::pin(async { Err(PortError::Unsupported("stub".into())) })
+            }
+            fn commit_records<'a>(
+                &'a self,
+                _repo: &'a RepoDid,
+                _tx: RecordCommitTx,
+            ) -> BoxFuture<'a, Result<RecordCommitResult, PortError>> {
+                Box::pin(async { Err(PortError::Unsupported("stub".into())) })
+            }
+            fn record<'a>(
+                &'a self,
+                _repo: &'a RepoDid,
+                _collection: &'a RecordCollection,
+                _rkey: &'a RecordRkey,
+            ) -> BoxFuture<'a, Result<Option<StoredRecord>, PortError>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn list_records<'a>(
+                &'a self,
+                _repo: &'a RepoDid,
+                _query: ListRecordsQuery,
+            ) -> BoxFuture<'a, Result<Vec<StoredRecord>, PortError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn all_records<'a>(
+                &'a self,
+                _repo: &'a RepoDid,
+            ) -> BoxFuture<'a, Result<Vec<StoredRecord>, PortError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn collections<'a>(
+                &'a self,
+                _repo: &'a RepoDid,
+            ) -> BoxFuture<'a, Result<Vec<RecordCollection>, PortError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn head<'a>(
+                &'a self,
+                _repo: &'a RepoDid,
+            ) -> BoxFuture<'a, Result<Option<SignedAtCommit>, PortError>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn export_car<'a>(
+                &'a self,
+                _repo: &'a RepoDid,
+                _path_filter: Option<&'a str>,
+            ) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn register_blob<'a>(
+                &'a self,
+                _repo: &'a RepoDid,
+                _blob: StoredBlobMeta,
+            ) -> BoxFuture<'a, Result<(), PortError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn get_blob_meta<'a>(
+                &'a self,
+                _repo: &'a RepoDid,
+                _cid: BlobCid,
+            ) -> BoxFuture<'a, Result<Option<StoredBlobMeta>, PortError>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn list_blobs<'a>(
+                &'a self,
+                _repo: &'a RepoDid,
+                _since: Option<&'a Tid>,
+                _cursor: Option<&'a str>,
+                _limit: u32,
+            ) -> BoxFuture<'a, Result<BlobListPage, PortError>> {
+                Box::pin(async { Ok(BlobListPage::default()) })
+            }
+            fn admit_jti<'a>(
+                &'a self,
+                _repo: &'a RepoDid,
+                _issuer: &'a AccountDid,
+                _jti: &'a str,
+                _expires_micros: u64,
+            ) -> BoxFuture<'a, Result<bool, PortError>> {
+                Box::pin(async { Ok(true) })
+            }
+            fn social_standing<'a>(
+                &'a self,
+                _repo: &'a RepoDid,
+                _actor: &'a AccountDid,
+            ) -> BoxFuture<'a, Result<SocialStanding, PortError>> {
+                Box::pin(async { Ok(SocialStanding::default()) })
+            }
+            fn get_social_entry<'a>(
+                &'a self,
+                _repo: &'a RepoDid,
+                _collection: &'a RecordCollection,
+                _rkey: &'a RecordRkey,
+            ) -> BoxFuture<'a, Result<Option<SocialIndexEntry>, PortError>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn list_social_entries<'a>(
+                &'a self,
+                _repo: &'a RepoDid,
+                _collection: &'a RecordCollection,
+            ) -> BoxFuture<'a, Result<Vec<SocialIndexEntry>, PortError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn list_private_ops<'a>(
+                &'a self,
+                _repo: &'a RepoDid,
+                _since: Option<&'a Tid>,
+                _limit: u32,
+            ) -> BoxFuture<'a, Result<PrivateOpsPage, PortError>> {
+                Box::pin(async { Ok(PrivateOpsPage::default()) })
+            }
+            fn schedule_compaction<'a>(
+                &'a self,
+                _repo: &'a RepoDid,
+                _delay_secs: u64,
+            ) -> BoxFuture<'a, Result<(), PortError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn outbox_pending<'a>(
+                &'a self,
+                _repo: &'a RepoDid,
+                _limit: u32,
+            ) -> BoxFuture<'a, Result<Vec<OutboxEntry>, PortError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn mark_outbox_delivered<'a>(
+                &'a self,
+                _repo: &'a RepoDid,
+                _rev: &'a Tid,
+            ) -> BoxFuture<'a, Result<(), PortError>> {
+                Box::pin(async { Ok(()) })
+            }
+        };
+    }
 
     struct MinimalRepoMeta;
-
+    impl_stub_git_meta!(MinimalRepoMeta);
     impl RepoMetaStore for MinimalRepoMeta {
-        fn create_repo<'a>(&'a self, _repo: HostedRepo) -> BoxFuture<'a, Result<(), PortError>> {
-            Box::pin(async { Ok(()) })
-        }
-        fn get_repo<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-        ) -> BoxFuture<'a, Result<Option<HostedRepo>, PortError>> {
-            Box::pin(async { Ok(None) })
-        }
-        fn update_repo<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-            _patch: RepoPatch,
-        ) -> BoxFuture<'a, Result<HostedRepo, PortError>> {
-            Box::pin(async { Err(PortError::NotFound("stub".into())) })
-        }
-        fn delete_repo<'a>(&'a self, _repo: &'a RepoDid) -> BoxFuture<'a, Result<(), PortError>> {
-            Box::pin(async { Ok(()) })
-        }
-        fn commit_push<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-            _tx: PushCommitTx,
-        ) -> BoxFuture<'a, Result<PushCommitResult, PortError>> {
-            Box::pin(async { Err(PortError::Unsupported("stub".into())) })
-        }
-        fn commit_records<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-            _tx: RecordCommitTx,
-        ) -> BoxFuture<'a, Result<RecordCommitResult, PortError>> {
-            Box::pin(async { Err(PortError::Unsupported("stub".into())) })
-        }
-        fn list_refs<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-        ) -> BoxFuture<'a, Result<RefSnapshot, PortError>> {
-            Box::pin(async { Err(PortError::Unsupported("stub".into())) })
-        }
-        fn lookup_objects<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-            _oids: &'a [Oid],
-        ) -> BoxFuture<'a, Result<Vec<Option<PackLocation>>, PortError>> {
-            Box::pin(async { Ok(Vec::new()) })
-        }
-        fn list_packs<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-        ) -> BoxFuture<'a, Result<Vec<PackMeta>, PortError>> {
-            Box::pin(async { Ok(Vec::new()) })
-        }
-        fn get_commit<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-            _oid: Oid,
-        ) -> BoxFuture<'a, Result<Option<CommitRow>, PortError>> {
-            Box::pin(async { Ok(None) })
-        }
-        fn query_commits<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-            _query: CommitGraphQuery,
-        ) -> BoxFuture<'a, Result<CommitGraphPage, PortError>> {
-            Box::pin(async { Ok(CommitGraphPage::default()) })
-        }
-        fn record<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-            _collection: &'a RecordCollection,
-            _rkey: &'a RecordRkey,
-        ) -> BoxFuture<'a, Result<Option<StoredRecord>, PortError>> {
-            Box::pin(async { Ok(None) })
-        }
-        fn list_records<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-            _query: ListRecordsQuery,
-        ) -> BoxFuture<'a, Result<Vec<StoredRecord>, PortError>> {
-            Box::pin(async { Ok(Vec::new()) })
-        }
-        fn all_records<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-        ) -> BoxFuture<'a, Result<Vec<StoredRecord>, PortError>> {
-            Box::pin(async { Ok(Vec::new()) })
-        }
-        fn collections<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-        ) -> BoxFuture<'a, Result<Vec<RecordCollection>, PortError>> {
-            Box::pin(async { Ok(Vec::new()) })
-        }
-        fn head<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-        ) -> BoxFuture<'a, Result<Option<SignedAtCommit>, PortError>> {
-            Box::pin(async { Ok(None) })
-        }
-        fn heads<'a>(&'a self) -> BoxFuture<'a, Result<Vec<(RepoDid, CommitHead)>, PortError>> {
-            Box::pin(async { Ok(Vec::new()) })
-        }
-        fn export_car<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-            _path_filter: Option<&'a str>,
-        ) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
-            Box::pin(async { Ok(None) })
-        }
-        fn register_blob<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-            _blob: StoredBlobMeta,
-        ) -> BoxFuture<'a, Result<(), PortError>> {
-            Box::pin(async { Ok(()) })
-        }
-        fn get_blob_meta<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-            _cid: BlobCid,
-        ) -> BoxFuture<'a, Result<Option<StoredBlobMeta>, PortError>> {
-            Box::pin(async { Ok(None) })
-        }
-        fn list_blobs<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-            _since: Option<&'a Tid>,
-            _cursor: Option<&'a str>,
-            _limit: u32,
-        ) -> BoxFuture<'a, Result<BlobListPage, PortError>> {
-            Box::pin(async { Ok(BlobListPage::default()) })
-        }
-        fn admit_jti<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-            _issuer: &'a AccountDid,
-            _jti: &'a str,
-            _expires_micros: u64,
-        ) -> BoxFuture<'a, Result<bool, PortError>> {
-            Box::pin(async { Ok(true) })
-        }
-        fn social_standing<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-            _actor: &'a AccountDid,
-        ) -> BoxFuture<'a, Result<SocialStanding, PortError>> {
-            Box::pin(async { Ok(SocialStanding::default()) })
-        }
-        fn get_social_entry<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-            _collection: &'a RecordCollection,
-            _rkey: &'a RecordRkey,
-        ) -> BoxFuture<'a, Result<Option<SocialIndexEntry>, PortError>> {
-            Box::pin(async { Ok(None) })
-        }
-        fn list_social_entries<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-            _collection: &'a RecordCollection,
-        ) -> BoxFuture<'a, Result<Vec<SocialIndexEntry>, PortError>> {
-            Box::pin(async { Ok(Vec::new()) })
-        }
-        fn list_private_ops<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-            _since: Option<&'a Tid>,
-            _limit: u32,
-        ) -> BoxFuture<'a, Result<PrivateOpsPage, PortError>> {
-            Box::pin(async { Ok(PrivateOpsPage::default()) })
-        }
-        fn schedule_compaction<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-            _delay_secs: u64,
-        ) -> BoxFuture<'a, Result<(), PortError>> {
-            Box::pin(async { Ok(()) })
-        }
-        fn outbox_pending<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-            _limit: u32,
-        ) -> BoxFuture<'a, Result<Vec<OutboxEntry>, PortError>> {
-            Box::pin(async { Ok(Vec::new()) })
-        }
-        fn mark_outbox_delivered<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-            _rev: &'a Tid,
-        ) -> BoxFuture<'a, Result<(), PortError>> {
-            Box::pin(async { Ok(()) })
-        }
+        stub_core_repo_meta_methods!();
     }
 
     struct M3RepoMeta;
-
+    impl_stub_git_meta!(M3RepoMeta);
     impl RepoMetaStore for M3RepoMeta {
-        fn create_repo<'a>(&'a self, repo: HostedRepo) -> BoxFuture<'a, Result<(), PortError>> {
-            MinimalRepoMeta.create_repo(repo)
-        }
-        fn get_repo<'a>(
-            &'a self,
-            repo: &'a RepoDid,
-        ) -> BoxFuture<'a, Result<Option<HostedRepo>, PortError>> {
-            MinimalRepoMeta.get_repo(repo)
-        }
-        fn update_repo<'a>(
-            &'a self,
-            repo: &'a RepoDid,
-            patch: RepoPatch,
-        ) -> BoxFuture<'a, Result<HostedRepo, PortError>> {
-            MinimalRepoMeta.update_repo(repo, patch)
-        }
-        fn delete_repo<'a>(&'a self, repo: &'a RepoDid) -> BoxFuture<'a, Result<(), PortError>> {
-            MinimalRepoMeta.delete_repo(repo)
-        }
-        fn commit_push<'a>(
-            &'a self,
-            repo: &'a RepoDid,
-            tx: PushCommitTx,
-        ) -> BoxFuture<'a, Result<PushCommitResult, PortError>> {
-            MinimalRepoMeta.commit_push(repo, tx)
-        }
-        fn commit_records<'a>(
-            &'a self,
-            repo: &'a RepoDid,
-            tx: RecordCommitTx,
-        ) -> BoxFuture<'a, Result<RecordCommitResult, PortError>> {
-            MinimalRepoMeta.commit_records(repo, tx)
-        }
-        fn list_refs<'a>(
-            &'a self,
-            repo: &'a RepoDid,
-        ) -> BoxFuture<'a, Result<RefSnapshot, PortError>> {
-            MinimalRepoMeta.list_refs(repo)
-        }
-        fn lookup_objects<'a>(
-            &'a self,
-            repo: &'a RepoDid,
-            oids: &'a [Oid],
-        ) -> BoxFuture<'a, Result<Vec<Option<PackLocation>>, PortError>> {
-            MinimalRepoMeta.lookup_objects(repo, oids)
-        }
-        fn list_packs<'a>(
-            &'a self,
-            repo: &'a RepoDid,
-        ) -> BoxFuture<'a, Result<Vec<PackMeta>, PortError>> {
-            MinimalRepoMeta.list_packs(repo)
-        }
-        fn get_commit<'a>(
-            &'a self,
-            repo: &'a RepoDid,
-            oid: Oid,
-        ) -> BoxFuture<'a, Result<Option<CommitRow>, PortError>> {
-            MinimalRepoMeta.get_commit(repo, oid)
-        }
-        fn query_commits<'a>(
-            &'a self,
-            repo: &'a RepoDid,
-            query: CommitGraphQuery,
-        ) -> BoxFuture<'a, Result<CommitGraphPage, PortError>> {
-            MinimalRepoMeta.query_commits(repo, query)
-        }
-        fn record<'a>(
-            &'a self,
-            repo: &'a RepoDid,
-            collection: &'a RecordCollection,
-            rkey: &'a RecordRkey,
-        ) -> BoxFuture<'a, Result<Option<StoredRecord>, PortError>> {
-            MinimalRepoMeta.record(repo, collection, rkey)
-        }
-        fn list_records<'a>(
-            &'a self,
-            repo: &'a RepoDid,
-            query: ListRecordsQuery,
-        ) -> BoxFuture<'a, Result<Vec<StoredRecord>, PortError>> {
-            MinimalRepoMeta.list_records(repo, query)
-        }
-        fn all_records<'a>(
-            &'a self,
-            repo: &'a RepoDid,
-        ) -> BoxFuture<'a, Result<Vec<StoredRecord>, PortError>> {
-            MinimalRepoMeta.all_records(repo)
-        }
-        fn collections<'a>(
-            &'a self,
-            repo: &'a RepoDid,
-        ) -> BoxFuture<'a, Result<Vec<RecordCollection>, PortError>> {
-            MinimalRepoMeta.collections(repo)
-        }
-        fn head<'a>(
-            &'a self,
-            repo: &'a RepoDid,
-        ) -> BoxFuture<'a, Result<Option<SignedAtCommit>, PortError>> {
-            MinimalRepoMeta.head(repo)
-        }
-        fn heads<'a>(&'a self) -> BoxFuture<'a, Result<Vec<(RepoDid, CommitHead)>, PortError>> {
-            MinimalRepoMeta.heads()
-        }
-        fn export_car<'a>(
-            &'a self,
-            repo: &'a RepoDid,
-            path_filter: Option<&'a str>,
-        ) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
-            MinimalRepoMeta.export_car(repo, path_filter)
-        }
-        fn register_blob<'a>(
-            &'a self,
-            repo: &'a RepoDid,
-            blob: StoredBlobMeta,
-        ) -> BoxFuture<'a, Result<(), PortError>> {
-            MinimalRepoMeta.register_blob(repo, blob)
-        }
-        fn get_blob_meta<'a>(
-            &'a self,
-            repo: &'a RepoDid,
-            cid: BlobCid,
-        ) -> BoxFuture<'a, Result<Option<StoredBlobMeta>, PortError>> {
-            MinimalRepoMeta.get_blob_meta(repo, cid)
-        }
-        fn list_blobs<'a>(
-            &'a self,
-            repo: &'a RepoDid,
-            since: Option<&'a Tid>,
-            cursor: Option<&'a str>,
-            limit: u32,
-        ) -> BoxFuture<'a, Result<BlobListPage, PortError>> {
-            MinimalRepoMeta.list_blobs(repo, since, cursor, limit)
-        }
-        fn admit_jti<'a>(
-            &'a self,
-            repo: &'a RepoDid,
-            issuer: &'a AccountDid,
-            jti: &'a str,
-            expires_micros: u64,
-        ) -> BoxFuture<'a, Result<bool, PortError>> {
-            MinimalRepoMeta.admit_jti(repo, issuer, jti, expires_micros)
-        }
-        fn social_standing<'a>(
-            &'a self,
-            repo: &'a RepoDid,
-            actor: &'a AccountDid,
-        ) -> BoxFuture<'a, Result<SocialStanding, PortError>> {
-            MinimalRepoMeta.social_standing(repo, actor)
-        }
-        fn get_social_entry<'a>(
-            &'a self,
-            repo: &'a RepoDid,
-            collection: &'a RecordCollection,
-            rkey: &'a RecordRkey,
-        ) -> BoxFuture<'a, Result<Option<SocialIndexEntry>, PortError>> {
-            MinimalRepoMeta.get_social_entry(repo, collection, rkey)
-        }
-        fn list_social_entries<'a>(
-            &'a self,
-            repo: &'a RepoDid,
-            collection: &'a RecordCollection,
-        ) -> BoxFuture<'a, Result<Vec<SocialIndexEntry>, PortError>> {
-            MinimalRepoMeta.list_social_entries(repo, collection)
-        }
-        fn list_private_ops<'a>(
-            &'a self,
-            repo: &'a RepoDid,
-            since: Option<&'a Tid>,
-            limit: u32,
-        ) -> BoxFuture<'a, Result<PrivateOpsPage, PortError>> {
-            MinimalRepoMeta.list_private_ops(repo, since, limit)
-        }
-        fn schedule_compaction<'a>(
-            &'a self,
-            repo: &'a RepoDid,
-            delay_secs: u64,
-        ) -> BoxFuture<'a, Result<(), PortError>> {
-            MinimalRepoMeta.schedule_compaction(repo, delay_secs)
-        }
-        fn outbox_pending<'a>(
-            &'a self,
-            repo: &'a RepoDid,
-            limit: u32,
-        ) -> BoxFuture<'a, Result<Vec<OutboxEntry>, PortError>> {
-            MinimalRepoMeta.outbox_pending(repo, limit)
-        }
-        fn mark_outbox_delivered<'a>(
-            &'a self,
-            repo: &'a RepoDid,
-            rev: &'a Tid,
-        ) -> BoxFuture<'a, Result<(), PortError>> {
-            MinimalRepoMeta.mark_outbox_delivered(repo, rev)
-        }
+        stub_core_repo_meta_methods!();
 
         fn upsert_lease<'a>(
             &'a self,
@@ -1530,7 +1194,7 @@ mod tests {
         fn record_lfs_object<'a>(
             &'a self,
             _repo: &'a RepoDid,
-            _oid: &'a str,
+            _oid: &'a Sha256Digest,
             _size: u64,
         ) -> BoxFuture<'a, Result<(), PortError>> {
             Box::pin(async { Ok(()) })
@@ -1539,7 +1203,7 @@ mod tests {
         fn delete_lfs_object<'a>(
             &'a self,
             _repo: &'a RepoDid,
-            _oid: &'a str,
+            _oid: &'a Sha256Digest,
         ) -> BoxFuture<'a, Result<(), PortError>> {
             Box::pin(async { Ok(()) })
         }
@@ -1564,6 +1228,7 @@ mod tests {
         let indexer = ServiceDid::new("did:web:indexer.example.com").unwrap();
         let target_knot = KnotId::from_hostname("foster.example.com").unwrap();
         let now = UnixSeconds::new(1_700_000_000);
+        let lfs_oid = Sha256Digest::new([0xaa; 32]);
 
         let lease = SpaceLease {
             indexer,
@@ -1625,7 +1290,7 @@ mod tests {
             swap_tx
         );
 
-        // Minimal impl defaults to PortError::Unsupported on all 11 new methods
+        // Minimal impl defaults to PortError::Unsupported on all 12 M3 methods.
         let minimal = Arc::new(MinimalRepoMeta);
         assert!(matches!(
             futures::executor::block_on(minimal.upsert_lease(&repo, lease.clone())),
@@ -1664,11 +1329,11 @@ mod tests {
             Err(PortError::Unsupported(_))
         ));
         assert!(matches!(
-            futures::executor::block_on(minimal.record_lfs_object(&repo, "aa", 10)),
+            futures::executor::block_on(minimal.record_lfs_object(&repo, &lfs_oid, 10)),
             Err(PortError::Unsupported(_))
         ));
         assert!(matches!(
-            futures::executor::block_on(minimal.delete_lfs_object(&repo, "aa")),
+            futures::executor::block_on(minimal.delete_lfs_object(&repo, &lfs_oid)),
             Err(PortError::Unsupported(_))
         ));
         assert!(matches!(
@@ -1676,8 +1341,17 @@ mod tests {
             Err(PortError::Unsupported(_))
         ));
 
-        // Arc<T> must forward every single new method to the inner impl
+        // Arc<T> must forward every M3 method and upcast to Arc<dyn
+        // GitMetaReader>.
         let m3 = Arc::new(M3RepoMeta);
+        let dyn_repo: Arc<dyn RepoMetaStore> = Arc::clone(&m3) as Arc<dyn RepoMetaStore>;
+        let dyn_git: Arc<dyn GitMetaReader> = dyn_repo;
+        assert!(
+            futures::executor::block_on(dyn_git.list_packs(&repo))
+                .unwrap()
+                .is_empty()
+        );
+
         let updated = futures::executor::block_on(m3.upsert_lease(&repo, lease)).unwrap();
         assert_eq!(updated.lease_version, 4);
         assert!(
@@ -1708,8 +1382,8 @@ mod tests {
                 .total_bytes(),
             60
         );
-        futures::executor::block_on(m3.record_lfs_object(&repo, "aa", 10)).unwrap();
-        futures::executor::block_on(m3.delete_lfs_object(&repo, "aa")).unwrap();
+        futures::executor::block_on(m3.record_lfs_object(&repo, &lfs_oid, 10)).unwrap();
+        futures::executor::block_on(m3.delete_lfs_object(&repo, &lfs_oid)).unwrap();
         let snap = futures::executor::block_on(m3.export_git_snapshot(&repo)).unwrap();
         assert_eq!(snap.object_format, ObjectFormat::Sha256);
     }
@@ -1729,8 +1403,6 @@ mod tests {
             created_at_secs: 1_700_000_000,
         };
 
-        // Absent description -> None (no-op); null description -> Some(None)
-        // (clear); string description -> Some(Some(s)) (set).
         let noop: RepoPatch = serde_json::from_str("{}").unwrap();
         assert_eq!(noop.description, None);
         hosted.apply_patch(noop);
@@ -1752,8 +1424,6 @@ mod tests {
         assert_eq!(hosted.visibility, Visibility::Public);
         assert_eq!(hosted.description, None);
 
-        // Plain blob CID string (not {"$link"}) in StoredBlobMeta and
-        // BlobListPage.
         let blob_cid = BlobCid::from_bytes(b"hello blob");
         let meta = StoredBlobMeta {
             cid: blob_cid,
@@ -1780,7 +1450,6 @@ mod tests {
             page
         );
 
-        // Base64 Bytes + tagged SwapCondition/RecordWriteKind wire shapes.
         let rec_cid = prusik_types::RecordBody::from_cbor(&"rec").unwrap().cid();
         let write = RecordWrite {
             collection: RecordCollection::new("org.tangled.track.ticket").unwrap(),

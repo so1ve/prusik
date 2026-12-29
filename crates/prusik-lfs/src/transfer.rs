@@ -1,12 +1,12 @@
 //! Direct Git LFS object GET (ETag / If-None-Match / Range / If-Range) and PUT
 //! (Content-Length / max-size / streaming SHA-256 verification) handlers.
 
-use std::ops::Range;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
 use bytes::Bytes;
 use futures::StreamExt;
 use http::{HeaderMap, HeaderValue, StatusCode, header};
+use prusik_ports::http_preconditions::{
+    RangeError, etag_matches, if_range_allows, parse_single_byte_range,
+};
 use prusik_ports::{ByteStream, ObjectStore, PortError, PutOptions};
 use prusik_types::{RepoDid, Sha256Digest, Visibility};
 use sha2::{Digest, Sha256};
@@ -16,14 +16,6 @@ use crate::types::{
 };
 
 const INITIAL_UPLOAD_BUFFER_CAP: usize = 64 * 1024;
-
-/// Error returned when a `Range` header cannot be satisfied for the stored
-/// object length.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum RangeError {
-    #[error("requested range is not satisfiable for object of {total_size} bytes")]
-    Unsatisfiable { total_size: u64 },
-}
 
 /// Response body returned by [`get_object`].
 pub enum LfsGetBody {
@@ -64,116 +56,6 @@ pub struct LfsPutOutcome {
     pub oid: LfsOid,
     pub size: u64,
     pub already_existed: bool,
-}
-
-/// Evaluates HTTP `If-None-Match` weak comparison against a quoted strong
-/// `etag`.
-pub fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
-    headers
-        .get_all(header::IF_NONE_MATCH)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .map(str::trim)
-        .any(|candidate| {
-            candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == etag
-        })
-}
-
-fn pinned_modified(secs: i64) -> SystemTime {
-    UNIX_EPOCH + Duration::from_secs(secs.max(0) as u64)
-}
-
-/// Evaluates HTTP `If-Range` precondition (RFC 9110 §13.1.5).
-///
-/// Returns `true` when no `If-Range` header is present or when the precondition
-/// matches strongly (exact strong ETag match or exact HTTP-date match). Weak
-/// ETags never match `If-Range`.
-pub fn if_range_allows(headers: &HeaderMap, etag: &str, last_modified_secs: Option<i64>) -> bool {
-    let Some(value) = headers
-        .get(header::IF_RANGE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-    else {
-        return true;
-    };
-    if value.starts_with('"') || value.starts_with("W/") {
-        value.starts_with('"') && value == etag
-    } else if let Some(secs) = last_modified_secs {
-        httpdate::parse_http_date(value).is_ok_and(|client| client == pinned_modified(secs))
-    } else {
-        false
-    }
-}
-
-/// Parses a single HTTP `Range: bytes=...` byte range against `total_size`.
-///
-/// - Returns `Ok(Some(start..end_exclusive))` for a satisfiable single byte
-///   range.
-/// - Returns `Ok(None)` for non-`bytes` units or multi-range headers (serving
-///   full `200 OK`).
-/// - Returns `Err(RangeError::Unsatisfiable)` for invalid/out-of-bounds single
-///   byte ranges (`416`).
-pub fn parse_single_byte_range(
-    header_val: &str,
-    total_size: u64,
-) -> Result<Option<Range<u64>>, RangeError> {
-    let trimmed = header_val.trim();
-    let Some((unit, spec)) = trimmed.split_once('=') else {
-        return Ok(None);
-    };
-    if !unit.trim().eq_ignore_ascii_case("bytes") {
-        return Ok(None);
-    }
-    let spec = spec.trim();
-    if spec.contains(',') {
-        // Multi-range requests fall back to serving the complete representation
-        // per RFC 9110.
-        return Ok(None);
-    }
-    let Some((start_str, end_str)) = spec.split_once('-') else {
-        return Err(RangeError::Unsatisfiable { total_size });
-    };
-    let start_str = start_str.trim();
-    let end_str = end_str.trim();
-
-    if total_size == 0 {
-        return Err(RangeError::Unsatisfiable { total_size });
-    }
-
-    if start_str.is_empty() {
-        // Suffix range: bytes=-N
-        let suffix: u64 = end_str
-            .parse()
-            .map_err(|_| RangeError::Unsatisfiable { total_size })?;
-        if suffix == 0 {
-            return Err(RangeError::Unsatisfiable { total_size });
-        }
-        let start = total_size.saturating_sub(suffix);
-        return Ok(Some(start..total_size));
-    }
-
-    let start: u64 = start_str
-        .parse()
-        .map_err(|_| RangeError::Unsatisfiable { total_size })?;
-    if start >= total_size {
-        return Err(RangeError::Unsatisfiable { total_size });
-    }
-
-    let end_exclusive = if end_str.is_empty() {
-        // Open-ended range: bytes=N-
-        total_size
-    } else {
-        let end_inclusive: u64 = end_str
-            .parse()
-            .map_err(|_| RangeError::Unsatisfiable { total_size })?;
-        if end_inclusive < start {
-            return Err(RangeError::Unsatisfiable { total_size });
-        }
-        end_inclusive.min(total_size - 1) + 1
-    };
-
-    Ok(Some(start..end_exclusive))
 }
 
 fn cache_header(visibility: Visibility) -> HeaderValue {

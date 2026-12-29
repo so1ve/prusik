@@ -14,7 +14,7 @@ pub mod resolve;
 pub use jwt::{
     CLOCK_SKEW_SECS, JwtAlg, JwtClaims, JwtError, MAX_JTI_BYTES, MAX_TOKEN_LIFETIME_SECS,
     ParsedServiceJwt, ServiceJwt, VerifiedServiceJwt, extract_auth_jwt, mint_service_jwt,
-    parse_service_jwt, sign_es256k_jwt, verify_service_jwt,
+    parse_basic_auth, parse_service_jwt, sign_es256k_jwt, verify_service_jwt,
 };
 pub use keys::{
     K256Signer, KeyCodec, KeyError, PublicKey, decode_multikey, did_key_secp256k1, encode_multikey,

@@ -1,14 +1,14 @@
 use std::collections::HashMap;
 
 use gengo_language::{Category, Language};
-use prusik_ports::RepoMetaStore;
+use prusik_ports::{GitMetaReader, GitObjectReader};
 use prusik_types::{ObjectKind, Oid};
 
+use crate::GitReadEngine;
 use crate::error::ReadsError;
 use crate::history::BudgetTracker;
 use crate::objects::{EntryKind, MAX_TREE_DEPTH};
 use crate::wire::{LanguageOut, LanguagesOut, ListLanguagesParams};
-use crate::{GitObjectReader, GitReadEngine};
 
 const SAMPLE_READ_LIMIT: usize = 16 * 1024;
 const CONTENT_SIZE_LIMIT: u64 = 1024 * 1024;
@@ -255,7 +255,7 @@ fn category_of(name: &'static str, fallback: Category) -> Category {
 impl<R, M> GitReadEngine<R, M>
 where
     R: GitObjectReader,
-    M: RepoMetaStore,
+    M: GitMetaReader,
 {
     /// Computes repository language byte and file counts at `ref` using
     /// `gengo-language` (`org.tangled.git.listLanguages`).

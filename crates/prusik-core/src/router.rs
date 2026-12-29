@@ -1,0 +1,322 @@
+//! Framework-agnostic HTTP, XRPC, Git Smart HTTP, and Git LFS routing table
+//! for [`KnotService`].
+
+use http::{Method, StatusCode};
+use prusik_ports::{
+    Clock, Entropy, FirehoseHub, HttpClient, ObjectStore, RegistryStore, RepoMetaStore, Signer,
+};
+use prusik_social::{
+    CREATE_RECORD_NSID, DELETE_RECORD_NSID, PUT_RECORD_NSID, SUBMIT_PATCH_NSID, UPLOAD_BLOB_NSID,
+};
+use prusik_types::WireError;
+
+use crate::http_types::{CoreError, CoreRequest, CoreResponse, CoreResult};
+use crate::{KnotService, credentials, governance, handover, http_types, imports, space};
+
+impl<O, M, R, F, H, C, E, S> KnotService<O, M, R, F, H, C, E, S>
+where
+    O: ObjectStore,
+    M: RepoMetaStore,
+    R: RegistryStore,
+    F: FirehoseHub,
+    H: HttpClient,
+    C: Clock,
+    E: Entropy,
+    S: Signer,
+{
+    /// Main framework-agnostic HTTP router handling all Tangled 1.0 endpoints,
+    /// global CORS headers, `OPTIONS /xrpc/*` preflight, and
+    /// `Cache-Control: no-store` on authenticated responses.
+    pub async fn handle_http(&self, req: CoreRequest) -> CoreResponse {
+        let had_auth = req.has_authorization();
+        let resp = self.route_inner(&req).await;
+        http_types::finalize_response(resp, had_auth)
+    }
+
+    async fn route_inner(&self, req: &CoreRequest) -> CoreResponse {
+        let path = req.path.as_str();
+
+        // CORS preflight for all XRPC endpoints.
+        if req.method == Method::OPTIONS && path.starts_with("/xrpc/") {
+            return CoreResponse::cors_preflight();
+        }
+
+        // Static / root / identity routes.
+        match (&req.method, path) {
+            (&Method::GET, "/") => return self.handle_homepage().await,
+            (&Method::GET, "/.well-known/did.json") => return self.handle_did_json(),
+            (&Method::GET, "/xrpc/_health") => return self.handle_health().await,
+            (&Method::GET, "/xrpc/org.tangled.knot.describeKnot") => {
+                return self.handle_describe_knot();
+            }
+            (&Method::GET, "/xrpc/com.atproto.server.describeServer") => {
+                return self.handle_describe_server();
+            }
+            (&Method::GET, "/xrpc/com.atproto.identity.resolveHandle") => {
+                return self.handle_resolve_handle(req);
+            }
+            _ => {}
+        }
+
+        // XRPC endpoints (`/xrpc/<nsid>`).
+        if let Some(nsid) = path.strip_prefix("/xrpc/") {
+            return self
+                .route_xrpc(req, nsid)
+                .await
+                .unwrap_or_else(CoreResponse::core_error);
+        }
+
+        // Git Smart HTTP and Git LFS routes (`/{did}/...` or
+        // `/{owner}/{name}/...`).
+        self.route_git_or_lfs(req).await
+    }
+
+    async fn route_xrpc(&self, req: &CoreRequest, nsid: &str) -> CoreResult<CoreResponse> {
+        match (&req.method, nsid) {
+            // Repo lifecycle (POST)
+            (&Method::POST, "org.tangled.repo.createRepo") => self.create_repo(req).await,
+            (&Method::POST, "org.tangled.repo.deleteRepo") => self.delete_repo(req).await,
+            (&Method::POST, "org.tangled.git.setDefaultBranch") => {
+                self.set_default_branch(req).await
+            }
+            (&Method::POST, "org.tangled.git.deleteBranch") => self.delete_branch(req).await,
+            (&Method::POST, "org.tangled.git.receivePack") => self.git_auth_probe(req, true).await,
+            (&Method::POST, "org.tangled.git.uploadPack") => self.git_auth_probe(req, false).await,
+
+            // All 13 Git Read XRPC queries (GET)
+            (
+                &Method::GET,
+                "org.tangled.git.getTree"
+                | "org.tangled.git.listCommits"
+                | "org.tangled.git.listBranches"
+                | "org.tangled.git.getBranch"
+                | "org.tangled.git.listTags"
+                | "org.tangled.git.getTag"
+                | "org.tangled.git.getBlob"
+                | "org.tangled.git.getEntry"
+                | "org.tangled.git.getBlame"
+                | "org.tangled.git.getDiff"
+                | "org.tangled.git.getArchive"
+                | "org.tangled.git.listLanguages"
+                | "org.tangled.git.listRefs",
+            ) => self.dispatch_git_read(req, nsid).await,
+
+            // ATProto Sync queries (GET)
+            (&Method::GET, "com.atproto.sync.listRepos") => self.sync_list_repos(req).await,
+            (&Method::GET, "com.atproto.sync.getLatestCommit") => {
+                self.sync_get_latest_commit(req).await
+            }
+            (&Method::GET, "com.atproto.sync.getRepoStatus") => {
+                self.sync_get_repo_status(req).await
+            }
+            (&Method::GET, "com.atproto.sync.getRepo") => self.sync_get_repo(req).await,
+            (&Method::GET, "com.atproto.sync.getRecord") => self.sync_get_record(req).await,
+            (&Method::GET, "com.atproto.sync.getBlocks") => self.sync_get_blocks(req).await,
+            (&Method::GET, "com.atproto.sync.listBlobs") => self.sync_list_blobs(req).await,
+            (&Method::GET, "com.atproto.sync.getBlob") => self.sync_get_blob(req).await,
+
+            // ATProto Repo queries (GET)
+            (&Method::GET, "com.atproto.repo.getRecord") => self.repo_get_record(req).await,
+            (&Method::GET, "com.atproto.repo.listRecords") => self.repo_list_records(req).await,
+            (&Method::GET, "com.atproto.repo.describeRepo") => self.repo_describe_repo(req).await,
+
+            // ATProto Repo & Tangled Social mutations (POST)
+            (&Method::POST, CREATE_RECORD_NSID | PUT_RECORD_NSID | DELETE_RECORD_NSID) => {
+                self.social_record_write(req, nsid).await
+            }
+            (&Method::POST, UPLOAD_BLOB_NSID) => self.repo_upload_blob(req).await,
+            (&Method::POST, SUBMIT_PATCH_NSID) => self.submit_patch(req).await,
+
+            // Private Spaces, Leases & Notify (Milestone 3)
+            (&Method::GET, space::LIST_SPACES_NSID) => self.list_spaces(req).await,
+            (&Method::GET, space::LIST_REPO_OPS_NSID) => self.list_repo_ops(req).await,
+            (&Method::POST, space::REFRESH_LEASE_NSID) => self.refresh_lease(req).await,
+            (&Method::POST, space::REGISTER_NOTIFY_NSID) => self.register_notify(req).await,
+
+            // Credentials & Governance (Milestone 3)
+            (&Method::POST, credentials::RESERVE_KEY_NSID) => self.reserve_key(req).await,
+            (&Method::POST, credentials::MINT_TOKEN_NSID) => self.mint_token(req).await,
+            (&Method::POST, credentials::MINT_LINK_NSID) => self.mint_link(req).await,
+            (&Method::POST, governance::CREATE_INVITE_CODE_NSID) => {
+                self.create_invite_code(req).await
+            }
+            (&Method::POST, governance::REDEEM_INVITE_CODE_NSID) => {
+                self.redeem_invite_code(req).await
+            }
+
+            // Fork & Import status (Milestone 3)
+            (&Method::GET, imports::GET_IMPORT_STATUS_NSID) => self.get_import_status(req).await,
+
+            // Handover & Foster (Milestone 3)
+            (&Method::POST, handover::HANDOVER_REPO_NSID) => self.handover_repo(req).await,
+            (&Method::POST, handover::CANCEL_HANDOVER_NSID) => self.cancel_handover(req).await,
+            (&Method::POST, handover::REPAIR_HANDOVER_NSID) => self.repair_handover(req).await,
+            (&Method::POST, handover::ACK_HANDOVER_NSID) => self.ack_handover(req).await,
+            (&Method::POST, handover::SEED_REPO_NSID) => self.foster_seed_repo(req).await,
+            (&Method::POST, handover::FOSTER_UPLOAD_BLOB_NSID) => {
+                self.foster_upload_blob(req).await
+            }
+            (&Method::POST, handover::REMINT_SHADOW_NSID) => self.foster_remint_shadow(req).await,
+
+            _ => Err(CoreError::new(WireError::not_found(format!(
+                "unknown XRPC method: {} /xrpc/{nsid}",
+                req.method
+            )))),
+        }
+    }
+
+    async fn route_git_or_lfs(&self, req: &CoreRequest) -> CoreResponse {
+        // Match suffix patterns for both `/{did}/...` and
+        // `/{owner}/{name}/...`.
+        enum GitLfsRoute<'a> {
+            InfoRefs {
+                seg1: &'a str,
+                seg2: Option<&'a str>,
+            },
+            UploadPack {
+                seg1: &'a str,
+                seg2: Option<&'a str>,
+            },
+            ReceivePack {
+                seg1: &'a str,
+                seg2: Option<&'a str>,
+            },
+            UploadArchive {
+                seg1: &'a str,
+                seg2: Option<&'a str>,
+            },
+            LfsBatch {
+                seg1: &'a str,
+                seg2: Option<&'a str>,
+            },
+            LfsObject {
+                seg1: &'a str,
+                seg2: Option<&'a str>,
+                oid: &'a str,
+            },
+        }
+
+        let trimmed = req.path.trim_start_matches('/');
+        let raw_segments: Vec<&str> = trimmed.split('/').collect();
+        let mut segments = Vec::with_capacity(raw_segments.len());
+        for seg in raw_segments {
+            match http_types::decode_path_segment(seg) {
+                Ok(decoded) => segments.push(decoded),
+                Err(err) => return CoreResponse::core_error(err),
+            }
+        }
+        let segs: Vec<&str> = segments.iter().map(String::as_str).collect();
+
+        let matched = match segs.as_slice() {
+            [s1, "info", "refs"] => Some(GitLfsRoute::InfoRefs {
+                seg1: s1,
+                seg2: None,
+            }),
+            [s1, s2, "info", "refs"] => Some(GitLfsRoute::InfoRefs {
+                seg1: s1,
+                seg2: Some(s2),
+            }),
+            [s1, "git-upload-pack"] => Some(GitLfsRoute::UploadPack {
+                seg1: s1,
+                seg2: None,
+            }),
+            [s1, s2, "git-upload-pack"] => Some(GitLfsRoute::UploadPack {
+                seg1: s1,
+                seg2: Some(s2),
+            }),
+            [s1, "git-receive-pack"] => Some(GitLfsRoute::ReceivePack {
+                seg1: s1,
+                seg2: None,
+            }),
+            [s1, s2, "git-receive-pack"] => Some(GitLfsRoute::ReceivePack {
+                seg1: s1,
+                seg2: Some(s2),
+            }),
+            [s1, "git-upload-archive"] => Some(GitLfsRoute::UploadArchive {
+                seg1: s1,
+                seg2: None,
+            }),
+            [s1, s2, "git-upload-archive"] => Some(GitLfsRoute::UploadArchive {
+                seg1: s1,
+                seg2: Some(s2),
+            }),
+            [s1, "info", "lfs", "objects", "batch"] => Some(GitLfsRoute::LfsBatch {
+                seg1: s1,
+                seg2: None,
+            }),
+            [s1, s2, "info", "lfs", "objects", "batch"] => Some(GitLfsRoute::LfsBatch {
+                seg1: s1,
+                seg2: Some(s2),
+            }),
+            [s1, "info", "lfs", "objects", oid] => Some(GitLfsRoute::LfsObject {
+                seg1: s1,
+                seg2: None,
+                oid,
+            }),
+            [s1, s2, "info", "lfs", "objects", oid] => Some(GitLfsRoute::LfsObject {
+                seg1: s1,
+                seg2: Some(s2),
+                oid,
+            }),
+            _ => None,
+        };
+
+        let Some(route) = matched else {
+            return CoreResponse::wire_error(&WireError::not_found("route not found"));
+        };
+
+        let (seg1, seg2, is_lfs) = match &route {
+            GitLfsRoute::InfoRefs { seg1, seg2 }
+            | GitLfsRoute::UploadPack { seg1, seg2 }
+            | GitLfsRoute::ReceivePack { seg1, seg2 }
+            | GitLfsRoute::UploadArchive { seg1, seg2 } => (*seg1, *seg2, false),
+            GitLfsRoute::LfsBatch { seg1, seg2 } | GitLfsRoute::LfsObject { seg1, seg2, .. } => {
+                (*seg1, *seg2, true)
+            }
+        };
+
+        let method_ok = match &route {
+            GitLfsRoute::InfoRefs { .. } => req.method == Method::GET,
+            GitLfsRoute::UploadPack { .. }
+            | GitLfsRoute::ReceivePack { .. }
+            | GitLfsRoute::UploadArchive { .. }
+            | GitLfsRoute::LfsBatch { .. } => req.method == Method::POST,
+            GitLfsRoute::LfsObject { .. } => {
+                matches!(req.method, Method::GET | Method::HEAD | Method::PUT)
+            }
+        };
+        if !method_ok {
+            return CoreResponse::empty(StatusCode::METHOD_NOT_ALLOWED);
+        }
+
+        let target = match self.resolve_git_route_repo(seg1, seg2).await {
+            Ok(t) => t,
+            Err(err) => {
+                // Anonymous requests to missing repos receive the same 401
+                // Basic challenge as private repos so callers cannot probe
+                // private-repo existence.
+                if !req.has_authorization() {
+                    return if is_lfs {
+                        CoreResponse::lfs_unauthorized("authentication required")
+                    } else {
+                        CoreResponse::git_unauthorized("authentication required")
+                    };
+                }
+                return if is_lfs {
+                    CoreResponse::lfs_error(&prusik_lfs::LfsError::NotFound)
+                } else {
+                    CoreResponse::core_error(err)
+                };
+            }
+        };
+
+        match route {
+            GitLfsRoute::InfoRefs { .. } => self.handle_git_info_refs(req, target).await,
+            GitLfsRoute::UploadPack { .. } => self.handle_git_upload_pack(req, target).await,
+            GitLfsRoute::ReceivePack { .. } => self.handle_git_receive_pack(req, target).await,
+            GitLfsRoute::UploadArchive { .. } => self.handle_git_upload_archive(req, target).await,
+            GitLfsRoute::LfsBatch { .. } => self.handle_lfs_batch(req, target).await,
+            GitLfsRoute::LfsObject { oid, .. } => self.handle_lfs_object(req, target, oid).await,
+        }
+    }
+}

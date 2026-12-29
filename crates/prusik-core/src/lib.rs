@@ -3,14 +3,18 @@
 //!
 //! Wires `prusik-atrepo`, `prusik-atproto`, `prusik-git`, `prusik-reads`,
 //! `prusik-social`, and `prusik-lfs` behind a single framework-agnostic HTTP
-//! entrypoint (`KnotService::handle_http`) and firehose replay helper
+//! entrypoint (`KnotService::handle_http`), shared compute executors
+//! ([`compute`]), and firehose replay helper
 //! (`KnotService::subscribe_replay_frames`).
 //!
 //! Contains zero runtime/server dependencies (`axum`, `tokio`, `worker`) and
 //! compiles cleanly on both native multi-threaded targets (`Send + Sync`) and
 //! `wasm32-unknown-unknown`.
 
+mod at_commit;
 mod auth;
+pub mod compute;
+mod credentials;
 mod firehose;
 mod git_http;
 mod git_reads;
@@ -21,32 +25,34 @@ mod identity;
 mod imports;
 mod lfs;
 mod lifecycle;
-mod pds;
+mod pds_repo;
+mod pds_sync;
+mod router;
 mod space;
 
 use std::fmt;
 use std::sync::Arc;
 
-use bytes::Bytes;
+pub use compute::{
+    ComputeContext, SnapshotGitMetaReader, execute_compact, execute_heavy_read,
+    execute_ingest_pack, execute_receive_pack, execute_remote_sync, paginate_commits,
+    walk_commit_graph_from_tip,
+};
 pub use firehose::{FirehoseReplayOutcome, parse_firehose_cursor, stamp_frame_seq};
 pub use git_http::StreamingReceivePackPlan;
-use http::{Method, StatusCode};
 pub use http_types::{CoreError, CoreRequest, CoreResponse, CoreResult, finalize_response};
 pub use identity::KNOT_VERSION;
 use prusik_atproto::{DEFAULT_PLC_DIRECTORY, IdentityCache};
-use prusik_git::{CompactionPolicy, GitError, PackObjectReader, compact_packs, pack_object_key};
+use prusik_git::{CompactionPolicy, PackObjectReader, pack_object_key};
 use prusik_ports::{
-    BoxFuture, Clock, CompactionRequest, CompactionSummary, ComputeOffload, Entropy, FirehoseHub,
-    HostedRepo, HttpClient, ObjectStore, PackState, PortError, PutOptions, RegistryStore,
-    RepoMetaStore, Signer,
+    Clock, CompactionRequest, CompactionSummary, ComputeOffload, Entropy, FirehoseHub,
+    GitMetaReader, HostedRepo, HttpClient, ObjectStore, PortError, RegistryStore, RepoMetaStore,
+    Signer,
 };
-use prusik_reads::{GitObjectReader, GitReadEngine, ReadBudgets};
-use prusik_social::{
-    CREATE_RECORD_NSID, DELETE_RECORD_NSID, PUT_RECORD_NSID, SUBMIT_PATCH_NSID, UPLOAD_BLOB_NSID,
-};
+use prusik_reads::{GitReadEngine, ReadBudgets};
 use prusik_types::{
-    AccountDid, AdmissionPolicy, KnotId, ObjectFormat, ObjectKind, Oid, PackLimitExceeded,
-    PackLimits, RepoDid, ServiceDid, StorageQuota, TidClock, WireError,
+    AccountDid, AdmissionPolicy, KnotId, ObjectFormat, PackLimits, RepoDid, ServiceDid,
+    StorageQuota, TidClock, WireError,
 };
 use url::Url;
 
@@ -64,8 +70,9 @@ pub struct KnotConfig {
     pub hostname: String,
     pub service_url: Url,
     pub admins: Vec<AccountDid>,
-    /// PLC directory base URL (e.g. `https://plc.directory`), or `"local"` / `"offline"` to
-    /// skip external PLC HTTP submission in tests / air-gapped knots.
+    /// PLC directory base URL (e.g. `https://plc.directory`), or `"local"` /
+    /// `"offline"` to skip external PLC HTTP submission in tests / air-gapped
+    /// knots.
     pub plc_url: String,
     pub default_object_format: ObjectFormat,
     pub admission: AdmissionPolicy,
@@ -206,58 +213,6 @@ impl KnotConfig {
     }
 }
 
-/// Adapter bridging `prusik-git`'s [`PackObjectReader`] to `prusik-reads`'s
-/// [`GitObjectReader`].
-pub struct PackReaderAdapter {
-    inner: PackObjectReader,
-}
-
-impl PackReaderAdapter {
-    pub fn new(inner: PackObjectReader) -> Self {
-        Self { inner }
-    }
-
-    pub fn inner(&self) -> &PackObjectReader {
-        &self.inner
-    }
-}
-
-fn map_git_read_error(err: GitError) -> PortError {
-    match err {
-        GitError::LimitExceeded(PackLimitExceeded::ObjectBytes { limit, .. }) => {
-            PortError::TooLarge { limit }
-        }
-        GitError::LimitExceeded(other) => PortError::InvalidInput(other.to_string()),
-        GitError::Port(port) => port,
-        GitError::CorruptObject { message, .. }
-        | GitError::Pack(message)
-        | GitError::Protocol(message) => PortError::Corrupt(message),
-        other => PortError::Internal(other.to_string()),
-    }
-}
-
-impl GitObjectReader for PackReaderAdapter {
-    fn header<'a>(
-        &'a self,
-        oid: &'a Oid,
-    ) -> BoxFuture<'a, Result<Option<(ObjectKind, u64)>, PortError>> {
-        Box::pin(async move { self.inner.header(oid).await.map_err(map_git_read_error) })
-    }
-
-    fn read<'a>(
-        &'a self,
-        oid: &'a Oid,
-        max_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<(ObjectKind, Bytes)>, PortError>> {
-        Box::pin(async move {
-            self.inner
-                .read(oid, max_bytes)
-                .await
-                .map_err(map_git_read_error)
-        })
-    }
-}
-
 /// Convenience type alias for a dynamically-dispatched [`KnotService`].
 pub type DynKnotService = KnotService<
     Arc<dyn ObjectStore>,
@@ -377,10 +332,25 @@ where
         &self.firehose
     }
 
+    /// Builds a [`ComputeContext`] backed by this service's port handles.
+    pub fn compute_context(&self) -> ComputeContext {
+        ComputeContext {
+            objects: Arc::clone(&self.objects) as Arc<dyn ObjectStore>,
+            meta: Arc::clone(&self.meta) as Arc<dyn RepoMetaStore>,
+            registry: Arc::clone(&self.registry) as Arc<dyn RegistryStore>,
+            http: Arc::clone(&self.http) as Arc<dyn HttpClient>,
+            clock: Arc::clone(&self.clock) as Arc<dyn Clock>,
+            entropy: Arc::clone(&self.entropy) as Arc<dyn Entropy>,
+            compaction_policy: self.config.compaction_policy,
+            inline_pack_threshold_bytes: self.config.inline_pack_threshold_bytes,
+            pack_limits: self.config.pack_limits,
+        }
+    }
+
     /// Runs LSM packfile compaction and reachability GC for `repo`.
     ///
     /// Delegates to [`ComputeOffload::run_compaction`] when configured (falling
-    /// back to inline execution if the offload port returns
+    /// back to [`compute::execute_compact`] if the offload port returns
     /// [`PortError::Unsupported`]). Preserves all refs including
     /// `refs/tngl/keep/*`, uploads consolidated L1 packs above the inline
     /// threshold to [`ObjectStore`], and commits the swap atomically via
@@ -400,6 +370,7 @@ where
             };
             let req = CompactionRequest {
                 repo_did: repo.clone(),
+                object_format: Some(hosted.object_format),
                 extra_roots: Vec::new(),
                 inline_threshold_bytes: Some(self.config.inline_pack_threshold_bytes),
                 retire_grace_secs: Some(self.config.compaction_policy.retire_grace_secs),
@@ -429,57 +400,24 @@ where
             }
         }
 
-        let packs = self.meta.list_packs(repo).await?;
-        let active_packs: Vec<_> = packs
-            .into_iter()
-            .filter(|p| p.state == PackState::Active)
-            .collect();
-        if active_packs.is_empty() {
-            return Ok(CompactionSummary::default());
-        }
-        let bytes_before: u64 = active_packs
-            .iter()
-            .fold(0u64, |acc, p| acc.saturating_add(p.byte_size));
-
-        let new_pack_id = format!("l1-{}", self.next_tid());
-        let reader = self.pack_reader(&hosted);
-        let compacted = compact_packs(&reader, &new_pack_id, &[]).await?;
-
-        let packs_retired = compacted.retire_pack_ids.len();
-        let objects_kept = compacted.object_count;
-        let objects_pruned = compacted.pruned_objects;
-        let bytes_written = compacted.byte_size;
-        let bytes_reclaimed = bytes_before.saturating_sub(bytes_written);
-
-        if bytes_written > self.config.inline_pack_threshold_bytes {
-            let key = pack_object_key(repo, &new_pack_id);
-            self.objects
-                .put(&key, compacted.pack_bytes.clone(), PutOptions::default())
-                .await?;
-        }
-
-        let swap_tx = compacted.into_swap_tx(
-            self.now_unix_seconds(),
-            &self.config.compaction_policy,
-            self.config.inline_pack_threshold_bytes,
-        );
-        self.meta.apply_compaction(repo, swap_tx).await?;
-        self.sync_repo_storage_bytes(repo).await;
-
-        Ok(CompactionSummary {
-            new_pack_id: Some(new_pack_id),
-            packs_merged: packs_retired,
-            packs_retired,
-            objects_kept,
-            objects_pruned,
-            bytes_written,
-            bytes_reclaimed,
-            swap_tx: None,
-        })
+        let ctx = self.compute_context();
+        execute_compact(
+            &ctx,
+            CompactionRequest {
+                repo_did: repo.clone(),
+                object_format: Some(hosted.object_format),
+                extra_roots: Vec::new(),
+                inline_threshold_bytes: Some(self.config.inline_pack_threshold_bytes),
+                retire_grace_secs: Some(self.config.compaction_policy.retire_grace_secs),
+                git_snapshot: None,
+                snapshot_key: None,
+            },
+        )
+        .await
     }
 
     pub(crate) fn pack_reader(&self, repo: &HostedRepo) -> PackObjectReader {
-        let dyn_meta: Arc<dyn RepoMetaStore> = Arc::clone(&self.meta) as Arc<dyn RepoMetaStore>;
+        let dyn_meta: Arc<dyn GitMetaReader> = Arc::clone(&self.meta) as Arc<dyn GitMetaReader>;
         let dyn_objects: Arc<dyn ObjectStore> = Arc::clone(&self.objects) as Arc<dyn ObjectStore>;
         PackObjectReader::new(
             repo.did.clone(),
@@ -490,311 +428,15 @@ where
         )
     }
 
-    pub(crate) fn read_engine(
-        &self,
-        repo: &HostedRepo,
-    ) -> GitReadEngine<PackReaderAdapter, Arc<M>> {
-        let adapter = PackReaderAdapter::new(self.pack_reader(repo));
+    pub(crate) fn read_engine(&self, repo: &HostedRepo) -> GitReadEngine<PackObjectReader, Arc<M>> {
         let dyn_clock: Arc<dyn Clock> = Arc::clone(&self.clock) as Arc<dyn Clock>;
-        GitReadEngine::new(repo.did.clone(), adapter, Arc::clone(&self.meta))
-            .with_clock(dyn_clock)
-            .with_budgets(self.config.read_budgets)
-    }
-
-    /// Main framework-agnostic HTTP router handling all Tangled 1.0 Milestone 1
-    /// endpoints, global CORS headers, `OPTIONS /xrpc/*` preflight, and
-    /// `Cache-Control: no-store` on authenticated responses.
-    pub async fn handle_http(&self, req: CoreRequest) -> CoreResponse {
-        let had_auth = req.has_authorization();
-        let resp = self.route_inner(&req).await;
-        http_types::finalize_response(resp, had_auth)
-    }
-
-    async fn route_inner(&self, req: &CoreRequest) -> CoreResponse {
-        let path = req.path.as_str();
-
-        // CORS preflight for all XRPC endpoints.
-        if req.method == Method::OPTIONS && path.starts_with("/xrpc/") {
-            return CoreResponse::cors_preflight();
-        }
-
-        // Static / root / identity routes.
-        match (&req.method, path) {
-            (&Method::GET, "/") => return self.handle_homepage().await,
-            (&Method::GET, "/.well-known/did.json") => return self.handle_did_json(),
-            (&Method::GET, "/xrpc/_health") => return self.handle_health().await,
-            (&Method::GET, "/xrpc/org.tangled.knot.describeKnot") => {
-                return self.handle_describe_knot();
-            }
-            (&Method::GET, "/xrpc/com.atproto.server.describeServer") => {
-                return self.handle_describe_server();
-            }
-            (&Method::GET, "/xrpc/com.atproto.identity.resolveHandle") => {
-                return self.handle_resolve_handle(req);
-            }
-            _ => {}
-        }
-
-        // XRPC endpoints (`/xrpc/<nsid>`).
-        if let Some(nsid) = path.strip_prefix("/xrpc/") {
-            return self
-                .route_xrpc(req, nsid)
-                .await
-                .unwrap_or_else(CoreResponse::core_error);
-        }
-
-        // Git Smart HTTP and Git LFS routes (`/{did}/...` or
-        // `/{owner}/{name}/...`).
-        self.route_git_or_lfs(req).await
-    }
-
-    async fn route_xrpc(&self, req: &CoreRequest, nsid: &str) -> CoreResult<CoreResponse> {
-        match (&req.method, nsid) {
-            // Repo lifecycle (POST)
-            (&Method::POST, "org.tangled.repo.createRepo") => self.create_repo(req).await,
-            (&Method::POST, "org.tangled.repo.deleteRepo") => self.delete_repo(req).await,
-            (&Method::POST, "org.tangled.git.setDefaultBranch") => {
-                self.set_default_branch(req).await
-            }
-            (&Method::POST, "org.tangled.git.deleteBranch") => self.delete_branch(req).await,
-            (&Method::POST, "org.tangled.git.receivePack") => self.git_auth_probe(req, true).await,
-            (&Method::POST, "org.tangled.git.uploadPack") => self.git_auth_probe(req, false).await,
-
-            // All 13 Git Read XRPC queries (GET)
-            (
-                &Method::GET,
-                "org.tangled.git.getTree"
-                | "org.tangled.git.listCommits"
-                | "org.tangled.git.listBranches"
-                | "org.tangled.git.getBranch"
-                | "org.tangled.git.listTags"
-                | "org.tangled.git.getTag"
-                | "org.tangled.git.getBlob"
-                | "org.tangled.git.getEntry"
-                | "org.tangled.git.getBlame"
-                | "org.tangled.git.getDiff"
-                | "org.tangled.git.getArchive"
-                | "org.tangled.git.listLanguages"
-                | "org.tangled.git.listRefs",
-            ) => self.dispatch_git_read(req, nsid).await,
-
-            // ATProto Sync queries (GET)
-            (&Method::GET, "com.atproto.sync.listRepos") => self.sync_list_repos(req).await,
-            (&Method::GET, "com.atproto.sync.getLatestCommit") => {
-                self.sync_get_latest_commit(req).await
-            }
-            (&Method::GET, "com.atproto.sync.getRepoStatus") => {
-                self.sync_get_repo_status(req).await
-            }
-            (&Method::GET, "com.atproto.sync.getRepo") => self.sync_get_repo(req).await,
-            (&Method::GET, "com.atproto.sync.getRecord") => self.sync_get_record(req).await,
-            (&Method::GET, "com.atproto.sync.getBlocks") => self.sync_get_blocks(req).await,
-            (&Method::GET, "com.atproto.sync.listBlobs") => self.sync_list_blobs(req).await,
-            (&Method::GET, "com.atproto.sync.getBlob") => self.sync_get_blob(req).await,
-
-            // ATProto Repo queries (GET)
-            (&Method::GET, "com.atproto.repo.getRecord") => self.repo_get_record(req).await,
-            (&Method::GET, "com.atproto.repo.listRecords") => self.repo_list_records(req).await,
-            (&Method::GET, "com.atproto.repo.describeRepo") => self.repo_describe_repo(req).await,
-
-            // ATProto Repo & Tangled Social mutations (POST)
-            (&Method::POST, CREATE_RECORD_NSID | PUT_RECORD_NSID | DELETE_RECORD_NSID) => {
-                self.social_record_write(req, nsid).await
-            }
-            (&Method::POST, UPLOAD_BLOB_NSID) => self.repo_upload_blob(req).await,
-            (&Method::POST, SUBMIT_PATCH_NSID) => self.submit_patch(req).await,
-
-            // Private Spaces, Leases & Notify (Milestone 3)
-            (&Method::GET, space::LIST_SPACES_NSID) => self.list_spaces(req).await,
-            (&Method::GET, space::LIST_REPO_OPS_NSID) => self.list_repo_ops(req).await,
-            (&Method::POST, space::REFRESH_LEASE_NSID) => self.refresh_lease(req).await,
-            (&Method::POST, space::REGISTER_NOTIFY_NSID) => self.register_notify(req).await,
-
-            // Governance, ACL, Credentials & Invites (Milestone 3)
-            (&Method::POST, governance::RESERVE_KEY_NSID) => self.reserve_key(req).await,
-            (&Method::POST, governance::MINT_TOKEN_NSID) => self.mint_token(req).await,
-            (&Method::POST, governance::MINT_LINK_NSID) => self.mint_link(req).await,
-            (&Method::POST, governance::CREATE_INVITE_CODE_NSID) => {
-                self.create_invite_code(req).await
-            }
-            (&Method::POST, governance::REDEEM_INVITE_CODE_NSID) => {
-                self.redeem_invite_code(req).await
-            }
-
-            // Fork & Import status (Milestone 3)
-            (&Method::GET, imports::GET_IMPORT_STATUS_NSID) => self.get_import_status(req).await,
-
-            // Handover & Foster (Milestone 3)
-            (&Method::POST, handover::HANDOVER_REPO_NSID) => self.handover_repo(req).await,
-            (&Method::POST, handover::CANCEL_HANDOVER_NSID) => self.cancel_handover(req).await,
-            (&Method::POST, handover::REPAIR_HANDOVER_NSID) => self.repair_handover(req).await,
-            (&Method::POST, handover::ACK_HANDOVER_NSID) => self.ack_handover(req).await,
-            (&Method::POST, handover::SEED_REPO_NSID) => self.foster_seed_repo(req).await,
-            (&Method::POST, handover::FOSTER_UPLOAD_BLOB_NSID) => {
-                self.foster_upload_blob(req).await
-            }
-            (&Method::POST, handover::REMINT_SHADOW_NSID) => self.foster_remint_shadow(req).await,
-
-            _ => Err(CoreError::new(WireError::not_found(format!(
-                "unknown XRPC method: {} /xrpc/{nsid}",
-                req.method
-            )))),
-        }
-    }
-
-    async fn route_git_or_lfs(&self, req: &CoreRequest) -> CoreResponse {
-        // Match suffix patterns for both `/{did}/...` and
-        // `/{owner}/{name}/...`.
-        enum GitLfsRoute<'a> {
-            InfoRefs {
-                seg1: &'a str,
-                seg2: Option<&'a str>,
-            },
-            UploadPack {
-                seg1: &'a str,
-                seg2: Option<&'a str>,
-            },
-            ReceivePack {
-                seg1: &'a str,
-                seg2: Option<&'a str>,
-            },
-            UploadArchive {
-                seg1: &'a str,
-                seg2: Option<&'a str>,
-            },
-            LfsBatch {
-                seg1: &'a str,
-                seg2: Option<&'a str>,
-            },
-            LfsObject {
-                seg1: &'a str,
-                seg2: Option<&'a str>,
-                oid: &'a str,
-            },
-        }
-
-        let trimmed = req.path.trim_start_matches('/');
-        let raw_segments: Vec<&str> = trimmed.split('/').collect();
-        let mut segments = Vec::with_capacity(raw_segments.len());
-        for seg in raw_segments {
-            match http_types::decode_path_segment(seg) {
-                Ok(decoded) => segments.push(decoded),
-                Err(err) => return CoreResponse::core_error(err),
-            }
-        }
-        let segs: Vec<&str> = segments.iter().map(String::as_str).collect();
-
-        let matched = match segs.as_slice() {
-            [s1, "info", "refs"] => Some(GitLfsRoute::InfoRefs {
-                seg1: s1,
-                seg2: None,
-            }),
-            [s1, s2, "info", "refs"] => Some(GitLfsRoute::InfoRefs {
-                seg1: s1,
-                seg2: Some(s2),
-            }),
-            [s1, "git-upload-pack"] => Some(GitLfsRoute::UploadPack {
-                seg1: s1,
-                seg2: None,
-            }),
-            [s1, s2, "git-upload-pack"] => Some(GitLfsRoute::UploadPack {
-                seg1: s1,
-                seg2: Some(s2),
-            }),
-            [s1, "git-receive-pack"] => Some(GitLfsRoute::ReceivePack {
-                seg1: s1,
-                seg2: None,
-            }),
-            [s1, s2, "git-receive-pack"] => Some(GitLfsRoute::ReceivePack {
-                seg1: s1,
-                seg2: Some(s2),
-            }),
-            [s1, "git-upload-archive"] => Some(GitLfsRoute::UploadArchive {
-                seg1: s1,
-                seg2: None,
-            }),
-            [s1, s2, "git-upload-archive"] => Some(GitLfsRoute::UploadArchive {
-                seg1: s1,
-                seg2: Some(s2),
-            }),
-            [s1, "info", "lfs", "objects", "batch"] => Some(GitLfsRoute::LfsBatch {
-                seg1: s1,
-                seg2: None,
-            }),
-            [s1, s2, "info", "lfs", "objects", "batch"] => Some(GitLfsRoute::LfsBatch {
-                seg1: s1,
-                seg2: Some(s2),
-            }),
-            [s1, "info", "lfs", "objects", oid] => Some(GitLfsRoute::LfsObject {
-                seg1: s1,
-                seg2: None,
-                oid,
-            }),
-            [s1, s2, "info", "lfs", "objects", oid] => Some(GitLfsRoute::LfsObject {
-                seg1: s1,
-                seg2: Some(s2),
-                oid,
-            }),
-            _ => None,
-        };
-
-        let Some(route) = matched else {
-            return CoreResponse::wire_error(&WireError::not_found("route not found"));
-        };
-
-        let (seg1, seg2, is_lfs) = match &route {
-            GitLfsRoute::InfoRefs { seg1, seg2 }
-            | GitLfsRoute::UploadPack { seg1, seg2 }
-            | GitLfsRoute::ReceivePack { seg1, seg2 }
-            | GitLfsRoute::UploadArchive { seg1, seg2 } => (*seg1, *seg2, false),
-            GitLfsRoute::LfsBatch { seg1, seg2 } | GitLfsRoute::LfsObject { seg1, seg2, .. } => {
-                (*seg1, *seg2, true)
-            }
-        };
-
-        let method_ok = match &route {
-            GitLfsRoute::InfoRefs { .. } => req.method == Method::GET,
-            GitLfsRoute::UploadPack { .. }
-            | GitLfsRoute::ReceivePack { .. }
-            | GitLfsRoute::UploadArchive { .. }
-            | GitLfsRoute::LfsBatch { .. } => req.method == Method::POST,
-            GitLfsRoute::LfsObject { .. } => {
-                matches!(req.method, Method::GET | Method::HEAD | Method::PUT)
-            }
-        };
-        if !method_ok {
-            return CoreResponse::empty(StatusCode::METHOD_NOT_ALLOWED);
-        }
-
-        let target = match self.resolve_git_route_repo(seg1, seg2).await {
-            Ok(t) => t,
-            Err(err) => {
-                // Anonymous requests to missing repos receive the same 401
-                // Basic challenge as private repos so callers cannot probe
-                // private-repo existence.
-                if !req.has_authorization() {
-                    return if is_lfs {
-                        CoreResponse::lfs_unauthorized("authentication required")
-                    } else {
-                        CoreResponse::git_unauthorized("authentication required")
-                    };
-                }
-                return if is_lfs {
-                    CoreResponse::lfs_error(&prusik_lfs::LfsError::NotFound)
-                } else {
-                    CoreResponse::core_error(err)
-                };
-            }
-        };
-
-        match route {
-            GitLfsRoute::InfoRefs { .. } => self.handle_git_info_refs(req, target).await,
-            GitLfsRoute::UploadPack { .. } => self.handle_git_upload_pack(req, target).await,
-            GitLfsRoute::ReceivePack { .. } => self.handle_git_receive_pack(req, target).await,
-            GitLfsRoute::UploadArchive { .. } => self.handle_git_upload_archive(req, target).await,
-            GitLfsRoute::LfsBatch { .. } => self.handle_lfs_batch(req, target).await,
-            GitLfsRoute::LfsObject { oid, .. } => self.handle_lfs_object(req, target, oid).await,
-        }
+        GitReadEngine::new(
+            repo.did.clone(),
+            self.pack_reader(repo),
+            Arc::clone(&self.meta),
+        )
+        .with_clock(dyn_clock)
+        .with_budgets(self.config.read_budgets)
     }
 }
 

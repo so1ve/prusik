@@ -1,11 +1,9 @@
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use prusik_ports::{CommitGraphPage, CommitRow, HostedRepo, PortError};
+use prusik_ports::{HostedRepo, PortError};
 use prusik_types::{
-    AccountDid, BranchName, ContributionPolicy, ObjectFormat, Oid, RepoDid, RepoName, RepoRkey,
+    AccountDid, BranchName, ContributionPolicy, ObjectFormat, RepoDid, RepoName, RepoRkey,
     Visibility,
 };
 use rusqlite::{Connection, Row};
@@ -90,127 +88,4 @@ pub fn parse_hosted_repo_row(row: &Row<'_>) -> Result<HostedRepo, PortError> {
         description,
         created_at_secs,
     })
-}
-
-struct HeapCommit {
-    committer_time: i64,
-    arrival: u64,
-    row: CommitRow,
-}
-
-impl PartialEq for HeapCommit {
-    fn eq(&self, other: &Self) -> bool {
-        self.committer_time == other.committer_time && self.arrival == other.arrival
-    }
-}
-
-impl Eq for HeapCommit {}
-
-impl PartialOrd for HeapCommit {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for HeapCommit {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.committer_time
-            .cmp(&other.committer_time)
-            .then_with(|| other.arrival.cmp(&self.arrival))
-    }
-}
-
-pub fn walk_commit_graph_from_tip(
-    tip: Oid,
-    cursor: Option<Oid>,
-    limit: u32,
-    mut load: impl FnMut(Oid) -> Result<Option<CommitRow>, PortError>,
-) -> Result<CommitGraphPage, PortError> {
-    let limit = limit.max(1) as usize;
-    let mut heap = BinaryHeap::new();
-    let mut visited = HashSet::new();
-    let mut arrival = 0u64;
-
-    if let Some(first) = load(tip)? {
-        visited.insert(first.oid);
-        arrival += 1;
-        heap.push(HeapCommit {
-            committer_time: first.committer_time,
-            arrival,
-            row: first,
-        });
-    }
-
-    let mut past_cursor = cursor.is_none();
-    let mut collected = Vec::new();
-    while let Some(HeapCommit { row, .. }) = heap.pop() {
-        for &parent in &row.parents {
-            if visited.insert(parent)
-                && let Some(p_row) = load(parent)?
-            {
-                arrival += 1;
-                heap.push(HeapCommit {
-                    committer_time: p_row.committer_time,
-                    arrival,
-                    row: p_row,
-                });
-            }
-        }
-        if !past_cursor {
-            if cursor == Some(row.oid) {
-                past_cursor = true;
-            }
-            continue;
-        }
-        collected.push(row);
-        if collected.len() > limit {
-            break;
-        }
-    }
-
-    Ok(finish_commit_page(collected, limit))
-}
-
-pub fn paginate_commits<T>(
-    cursor: Option<Oid>,
-    limit: u32,
-    rows: impl IntoIterator<Item = Result<T, PortError>>,
-    oid_of: impl Fn(&T) -> Oid,
-    into_row: impl Fn(T) -> CommitRow,
-) -> Result<CommitGraphPage, PortError> {
-    let limit = limit.max(1) as usize;
-    let mut past_cursor = cursor.is_none();
-    let mut collected = Vec::new();
-    for item in rows {
-        let item = item?;
-        if !past_cursor {
-            if cursor == Some(oid_of(&item)) {
-                past_cursor = true;
-            }
-            continue;
-        }
-        collected.push(into_row(item));
-        if collected.len() > limit {
-            break;
-        }
-    }
-
-    Ok(finish_commit_page(collected, limit))
-}
-
-fn finish_commit_page(mut commits: Vec<CommitRow>, limit: usize) -> CommitGraphPage {
-    let has_more = commits.len() > limit;
-    if has_more {
-        commits.truncate(limit);
-    }
-    let next_cursor = if has_more {
-        commits.last().map(|c| c.oid)
-    } else {
-        None
-    };
-
-    CommitGraphPage {
-        commits,
-        next_cursor,
-    }
 }

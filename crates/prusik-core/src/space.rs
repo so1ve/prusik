@@ -21,8 +21,9 @@ use url::Url;
 
 use crate::KnotService;
 use crate::auth::{AudienceScope, AuthScheme, ReplayMode};
-use crate::governance::{format_rfc3339, url_is_https_or_loopback};
-use crate::http_types::{CoreError, CoreRequest, CoreResponse, CoreResult, parse_json_body};
+use crate::http_types::{
+    CoreError, CoreRequest, CoreResponse, CoreResult, parse_json_body, url_is_https_or_loopback,
+};
 
 pub const LIST_SPACES_NSID: &str = "org.tangled.space.listSpaces";
 pub const LIST_REPO_OPS_NSID: &str = "org.tangled.space.listRepoOps";
@@ -374,7 +375,7 @@ where
             page_spaces.push(SpaceView {
                 uri: did,
                 rev,
-                expires_at: expiry.map(format_rfc3339),
+                expires_at: expiry.map(|ts| prusik_reads::format_rfc3339(ts, 0)),
                 lease_seconds: expiry.map(|e| remaining_lease_seconds(e, now)),
             });
         }
@@ -640,7 +641,7 @@ where
 
             views.push(LeaseView {
                 indexer: persisted.indexer,
-                expires_at: format_rfc3339(persisted.expires_at),
+                expires_at: prusik_reads::format_rfc3339(persisted.expires_at, 0),
                 lease_seconds: remaining_lease_seconds(persisted.expires_at, now),
             });
         }

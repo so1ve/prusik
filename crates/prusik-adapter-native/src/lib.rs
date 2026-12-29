@@ -9,12 +9,16 @@
 //! - [`SqliteFirehoseHub`] (durable sequenced Firehose log + live broadcast
 //!   hub)
 //! - [`ReqwestHttpClient`], [`SystemClock`], [`OsEntropy`]
+//! - [`compute_client`] (`HttpComputeOffload`) and [`compute_server`]
+//!   (`ComputeServerState`, `compute_router`)
 //! - [`axum_server`] (`NativeKnot`, `router`, `serve`, `subscribeRepos`
 //!   WebSocket streaming)
 
 pub mod axum_server;
-pub mod compute_http;
+pub mod compute_client;
+pub mod compute_server;
 pub mod firehose;
+mod firehose_ws;
 pub mod object_store_adapter;
 pub mod runtime;
 pub mod sqlite_registry;
@@ -25,9 +29,9 @@ pub use axum_server::{
     DEFAULT_COMPACTION_SWEEP_INTERVAL, DEFAULT_MAX_BODY_BYTES, DEFAULT_OUTBOX_FLUSH_INTERVAL,
     NativeKnot, NativeKnotService, router, serve, serve_with_outbox_interval,
 };
-pub use compute_http::{
-    ComputeServerState, DEFAULT_COMPUTE_INLINE_PACK_THRESHOLD_BYTES, HttpComputeOffload,
-    compute_router, execute_compact,
+pub use compute_client::HttpComputeOffload;
+pub use compute_server::{
+    ComputeServerState, DEFAULT_COMPUTE_INLINE_PACK_THRESHOLD_BYTES, compute_router,
 };
 pub use firehose::SqliteFirehoseHub;
 pub use object_store_adapter::{ObjectStoreAdapter, S3Config};

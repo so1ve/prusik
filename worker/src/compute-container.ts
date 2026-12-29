@@ -1,6 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { resolveComputeSecret } from "./offload.js";
-import { extractR2PresignCredentials } from "./r2-bridge.js";
+import { extractR2S3Credentials, resolveComputeSecret } from "./config.js";
 
 const CONTAINER_PORT = 8080;
 const DEFAULT_SLEEP_AFTER_MS = 5 * 60 * 1000; // 5 minutes scale-to-zero
@@ -36,7 +35,7 @@ function buildContainerEnv(env: Env): Record<string, string> {
     vars.PRUSIK_COMPUTE_SECRET = computeSecret;
   }
 
-  const r2Creds = extractR2PresignCredentials(env);
+  const r2Creds = extractR2S3Credentials(env);
   if (r2Creds) {
     vars.PRUSIK_S3_BUCKET = r2Creds.bucketName;
     vars.PRUSIK_S3_ENDPOINT = `https://${r2Creds.accountId}.r2.cloudflarestorage.com`;

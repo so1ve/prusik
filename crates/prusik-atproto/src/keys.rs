@@ -41,30 +41,13 @@ pub enum KeyError {
     VerificationFailed,
 }
 
-fn encode_uvarint(mut code: u64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4);
-    while code >= 0x80 {
-        out.push((code as u8) | 0x80);
-        code >>= 7;
-    }
-    out.push(code as u8);
-    out
+fn encode_uvarint(code: u64) -> Vec<u8> {
+    let mut buf = unsigned_varint::encode::u64_buffer();
+    unsigned_varint::encode::u64(code, &mut buf).to_vec()
 }
 
 fn decode_uvarint(bytes: &[u8]) -> Result<(u64, &[u8]), KeyError> {
-    let mut val = 0u64;
-    let mut shift = 0u32;
-    for (i, &b) in bytes.iter().enumerate() {
-        val |= u64::from(b & 0x7f) << shift;
-        if (b & 0x80) == 0 {
-            return Ok((val, &bytes[i + 1..]));
-        }
-        shift += 7;
-        if shift >= 64 {
-            return Err(KeyError::InvalidVarint);
-        }
-    }
-    Err(KeyError::InvalidVarint)
+    unsigned_varint::decode::u64(bytes).map_err(|_| KeyError::InvalidVarint)
 }
 
 /// Encodes a public key into a base58btc Multikey string (`z...`).
@@ -252,6 +235,22 @@ mod tests {
         assert!(ed_mk.starts_with("z6Mk"));
         let decoded_ed = decode_multikey(&ed_mk).unwrap();
         assert_eq!(decoded_ed.codec, KeyCodec::Ed25519);
+    }
+
+    #[test]
+    fn decode_multikey_rejects_non_canonical_overlong_varints() {
+        // Non-canonical zero varint (`0x80 0x00`) followed by 33 key bytes.
+        let mut overlong_zero = vec![0x80u8, 0x00];
+        overlong_zero.extend_from_slice(&[1u8; 33]);
+        let mk_zero = format!("z{}", bs58::encode(overlong_zero).into_string());
+        assert_eq!(decode_multikey(&mk_zero), Err(KeyError::InvalidVarint));
+
+        // Non-canonical overlong secp256k1 multicodec (`0xe7 0x81 0x00` instead
+        // of `0xe7 0x01`).
+        let mut overlong_k256 = vec![0xe7u8, 0x81, 0x00];
+        overlong_k256.extend_from_slice(&[2u8; 33]);
+        let mk_k256 = format!("z{}", bs58::encode(overlong_k256).into_string());
+        assert_eq!(decode_multikey(&mk_k256), Err(KeyError::InvalidVarint));
     }
 
     #[test]

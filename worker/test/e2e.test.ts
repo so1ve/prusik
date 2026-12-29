@@ -1,9 +1,8 @@
-import { SELF, createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
+import { SELF } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeAll, describe, expect, it } from "vitest";
-import worker from "../src/index.js";
 import type { RpcEnvelope } from "../src/errors.js";
-import type { RefSnapshotDto } from "../src/repo-do.js";
+import type { RefSnapshotDto } from "../src/repo/git-store.js";
 import {
   basicAuth,
   buildCommitPayload,
@@ -15,6 +14,7 @@ import {
   createTestAccount,
   encodeGitDelta,
   extractPackFromV2Fetch,
+  fetchWithEnv,
   hashGitObject,
   inspectCarV1,
   installMockPlc,
@@ -26,13 +26,6 @@ import {
 const BASE = "https://knot.test.local";
 const KNOT_DID = "did:web:knot.test.local";
 const TEXT_ENCODER = new TextEncoder();
-
-async function fetchWithEnv(request: Request, envOverride: Env): Promise<Response> {
-  const ctx = createExecutionContext();
-  const resp = await worker.fetch(request, envOverride, ctx);
-  await waitOnExecutionContext(ctx);
-  return resp;
-}
 
 describe("Cloudflare Worker + prusik-wasm E2E", () => {
   let alice: TestAccount;

@@ -1,6 +1,6 @@
 use std::collections::{HashSet, VecDeque};
 
-use prusik_ports::{RefSnapshot, RepoMetaStore};
+use prusik_ports::{GitMetaReader, GitObjectReader, RefSnapshot};
 use prusik_types::{BranchName, ObjectKind, Oid, RefName, RepoPath, TagName, UnixSeconds};
 
 use crate::error::ReadsError;
@@ -10,22 +10,10 @@ use crate::wire::{
     ListBranchesOut, ListBranchesParams, ListRefsOut, ListRefsParams, ListTagsOut, ListTagsParams,
     RefWireOut, SignatureOut, TagInfoOut, clamp_limit, next_offset_cursor, parse_offset_cursor,
 };
-use crate::{
-    DEFAULT_PAGE, GitObjectReader, GitReadEngine, LIST_REFS_DEFAULT, LIST_REFS_MAX, MAX_PAGE,
-};
+use crate::{DEFAULT_PAGE, GitReadEngine, LIST_REFS_DEFAULT, LIST_REFS_MAX, MAX_PAGE};
 
 const MAX_SUFFIX_OPS: usize = 64;
 const MAX_ANCESTOR_STEPS: usize = 4096;
-
-/// Returns `true` if `name` is a publicly visible Git reference (`refs/heads/*`
-/// or `refs/tags/*`).
-///
-/// Hidden/internal namespaces (`refs/tngl/*`, `refs/cobs/*`,
-/// `refs/cob-checkpoints/*`, `refs/atproto/*`, `refs/hidden/*`, `refs/knot/*`)
-/// are never public.
-pub fn is_public_ref(name: &RefName) -> bool {
-    name.is_head() || name.is_tag()
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResolvedOrigin {
@@ -53,7 +41,7 @@ fn is_valid_revspec_chars(raw: &str) -> bool {
 impl<R, M> GitReadEngine<R, M>
 where
     R: GitObjectReader,
-    M: RepoMetaStore,
+    M: GitMetaReader,
 {
     /// Lists public Git references (`refs/heads/*`, `refs/tags/*`) sorted
     /// lexicographically with offset cursor pagination and `defaultBranch`
@@ -66,7 +54,7 @@ where
         let public_refs: Vec<(&RefName, Oid)> = snapshot
             .refs
             .iter()
-            .filter(|(name, _)| is_public_ref(name))
+            .filter(|(name, _)| name.is_public())
             .map(|(name, &oid)| (name, oid))
             .collect();
 
@@ -347,7 +335,7 @@ where
 
         if atom.starts_with("refs/") {
             let ref_name = RefName::new(atom).map_err(|_| ReadsError::RefNotFound)?;
-            if ref_name.is_reserved() || !is_public_ref(&ref_name) {
+            if !ref_name.is_public() {
                 return Err(ReadsError::RefNotFound);
             }
             let oid = snapshot
@@ -557,7 +545,7 @@ where
         let mut seen: HashSet<Oid> = HashSet::new();
 
         for (ref_name, &tip_oid) in &snapshot.refs {
-            if !is_public_ref(ref_name) {
+            if !ref_name.is_public() {
                 continue;
             }
             let Ok(commit) = self.peel_to_commit(tip_oid).await else {
