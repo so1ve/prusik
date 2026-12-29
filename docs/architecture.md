@@ -9,11 +9,12 @@
 
 ## Repository Layout
 
-- `crates/` — Portable Rust core (`prusik-types` through `prusik-wasm`), native SSH transport and gateway (`prusik-ssh`, `prusik-ssh-gateway`), shared test support (`prusik-testutil`), and the native server library and CLI binary (`prusik-server`).
+- `crates/` — Portable Rust core (`prusik-types` through `prusik-core`, with `crates/prusik-core/src/` organized into `auth/`, `git/`, `atproto/`, and `repo/`), edge WASM bridge (`prusik-wasm`), native SSH transport and gateway (`prusik-ssh`, `prusik-ssh-gateway`), shared test support (`prusik-testutil`), and the native server (`prusik-server`, organized into `http/`, `compute/`, and `storage/` under `crates/prusik-server/src/`).
 - `sql/` — Shared SQLite schemas for per-repo (`sql/repo/`), registry (`sql/registry/`), and firehose (`sql/firehose/`) stores.
-- `worker/` — Zero-dependency native Cloudflare Worker (`prusik-wasm` + SQLite Durable Objects + R2 + optional compute offload).
-- [`Dockerfile`](../Dockerfile) — Multi-stage distroless image building `prusik-server` for standalone Docker, Cloudflare Containers, and Google Cloud Run.
-- `deploy/` — Production manifests and container builds: [`deploy/r2-lifecycle.json`](../deploy/r2-lifecycle.json) (24h R2 `staging/` orphan cleanup), [`deploy/cloud-run.yaml`](../deploy/cloud-run.yaml) (scale-to-zero Cloud Run compute offload), [`deploy/Dockerfile.ssh`](../deploy/Dockerfile.ssh) (distroless `prusik-ssh-gateway` image), and [`deploy/fly.toml`](../deploy/fly.toml) (Fly.io SSH gateway manifest).
+- `worker/` — Zero-dependency Cloudflare Worker organized under `worker/src/` into `do/` (Durable Objects), `runtime/` (WASM, R2, compute offload, and queue bridges), `lib/` (encoding, errors, SSRF, and stream helpers), and generated `wasm-pkg/`.
+- [`Dockerfile`](../Dockerfile) — Multi-stage distroless build producing `prusik-server` (default target `server` for standalone Docker, Cloudflare Containers, and Google Cloud Run) and `prusik-ssh-gateway` (`--target ssh-gateway` for Fly.io or container hosting).
+- `deploy/` — Production manifests: [`deploy/r2-lifecycle.json`](../deploy/r2-lifecycle.json) (24h R2 `staging/` orphan cleanup), [`deploy/cloud-run.yaml`](../deploy/cloud-run.yaml) (scale-to-zero Cloud Run compute offload), and [`deploy/fly.toml`](../deploy/fly.toml) (Fly.io SSH gateway manifest).
+- `docs/` — Architecture, configuration, and deployment guides (see [`docs/deploy/README.md`](deploy/README.md)).
 - [`flake.nix`](../flake.nix) and [`devenv.nix`](../devenv.nix) — Nix package flake (building `prusik` and `prusik-ssh-gateway`) and local development shell.
 - [`justfile`](../justfile) — Format, check, test, WASM build, and CI recipes.
 
@@ -44,16 +45,16 @@ All Rust, Nix, and Worker checks run inside the Nix `devenv` shell:
 devenv shell -- pnpm --dir worker install      # install Worker dev dependencies (first run or after lockfile changes)
 devenv shell -- just ci                        # full CI: Rust/Nix/TOML/actionlint/wasm32 checks + build-wasm + worker-ci
 devenv shell -- just ci-rust                   # Rust fmt, clippy, nixfmt, tombi, actionlint, wasm32 check+clippy (10 crates), cargo tests
-devenv shell -- just build-wasm                # compile and optimize prusik-wasm into worker/src/wasm-pkg/ and check 2.8 MiB gzip budget
-devenv shell -- just worker-ci                 # check WASM freshness + Worker typecheck, vitest, cf build, cf deploy --prebuilt --dry-run
+devenv shell -- just build-wasm                # compile and optimize prusik-wasm into worker/src/wasm-pkg/
+devenv shell -- just worker-ci                 # Worker typecheck, vitest, cf build, cf deploy --prebuilt --dry-run
 devenv shell -- pnpm --dir worker run typecheck
-devenv shell -- pnpm --dir worker test         # workerd integration tests (verifies WASM freshness via worker/scripts/check-wasm.mjs)
+devenv shell -- pnpm --dir worker test         # workerd integration tests
 devenv shell -- just fmt                       # format Rust, Nix, and TOML files
 ```
 
-The `worker` dev, build, test, and deploy scripts run [`worker/scripts/check-wasm.mjs`](../worker/scripts/check-wasm.mjs) to verify that `worker/src/wasm-pkg/prusik_wasm_bg.wasm` exists and is newer than portable Rust crate sources. Set `PRUSIK_SKIP_WASM_CHECK=1` to bypass this check.
+Run `just build-wasm` after changing portable Rust crates so `worker/src/wasm-pkg/` stays current before running Worker tests or builds.
 
 ## Related Documentation
 
-- [Deployment Guide](deployment.md)
+- [Deployment Guide](deploy/README.md)
 - [Configuration Reference](configuration.md)

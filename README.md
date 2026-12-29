@@ -32,11 +32,11 @@ nix run . -- \
 
 On first start, `prusik-server` generates a signing key automatically if you do not supply one. Pass `--ssh-listen 127.0.0.1:2222` to enable embedded SSH, or see [docs/deploy/standalone.md](docs/deploy/standalone.md) for Docker and Cargo commands.
 
-To deploy on Cloudflare Workers, export your `PRUSIK_*` variables at deploy time (or edit [`worker/cloudflare.config.ts`](worker/cloudflare.config.ts)), create the `prusik-objects` R2 bucket, build the WASM bundle, and run `cf deploy --secrets-file <path>`. Full guides for Workers, Cloudflare Containers, Google Cloud Run, and Fly.io SSH are in [docs/deployment.md](docs/deployment.md).
+To deploy on Cloudflare Workers, export your `PRUSIK_*` variables at deploy time (or edit [`worker/cloudflare.config.ts`](worker/cloudflare.config.ts)), create the `prusik-objects` R2 bucket, build the WASM bundle, and run `cf deploy --secrets-file <path>`. Full guides for Workers, Cloudflare Containers, Google Cloud Run, and Fly.io SSH are in [docs/deploy/README.md](docs/deploy/README.md).
 
 ## Documentation
 
-- [Deployment](docs/deployment.md): Cloudflare Workers, Cloudflare Containers, Google Cloud Run, Fly.io SSH gateway, R2 lifecycle rules, and standalone Docker/Nix setup.
+- [Deployment](docs/deploy/README.md): Cloudflare Workers, Cloudflare Containers, Google Cloud Run, Fly.io SSH gateway, R2 lifecycle rules, and standalone Docker/Nix setup.
 - [Configuration](docs/configuration.md): `prusik-server` and `prusik-ssh-gateway` flags, `PRUSIK_*` environment variables, Worker bindings and secrets, and `--compute-only` mode.
 - [Architecture and Development](docs/architecture.md): Storage model, repository layout, workspace crates, and local CI commands.
 

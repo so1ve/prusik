@@ -115,5 +115,5 @@ ssh -p 2222 -T git@127.0.0.1
 
 ## Related
 
-- [Deployment Guide](../deployment.md)
+- [Deployment Guide](README.md)
 - [Configuration Reference](../configuration.md)

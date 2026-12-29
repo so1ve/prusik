@@ -68,7 +68,7 @@ Passing `--compute-only` (`PRUSIK_COMPUTE_ONLY=true`) starts `prusik-server` as 
 | `--ssh-proxy-protocol-from` | `PRUSIK_SSH_PROXY_PROTOCOL_FROM` | — | Comma-separated trusted proxy IPs or CIDRs permitted to send PROXY protocol v1 headers |
 | `--http-proxy-listen` | `PRUSIK_HTTP_PROXY_LISTEN` | — | Optional Topology B HTTP and WebSocket reverse proxy bind address (e.g. `0.0.0.0:8080`) |
 | `--http-proxy-upstream` | `PRUSIK_HTTP_PROXY_UPSTREAM` | `--upstream-url` | Optional upstream base URL for the Topology B HTTP and WebSocket reverse proxy |
-| `--log-json` | `PRUSIK_LOG_JSON` | `false` | Emit structured JSON logs (`deploy/Dockerfile.ssh` sets `true`) |
+| `--log-json` | `PRUSIK_LOG_JSON` | `false` | Emit structured JSON logs (`Dockerfile` `ssh-gateway` target sets `true`) |
 
 For Fly.io setup instructions and Topology A vs Topology B routing, see [SSH Gateway on Fly.io](deploy/fly-ssh.md).
 
@@ -143,4 +143,4 @@ These optional vars are read at runtime when added to Worker config or secrets:
 | `PRUSIK_COMPACTION_RETIRE_GRACE_SECS` | Override grace period in seconds before deleting retired compacted packs |
 | `PRUSIK_ALLOW_INSECURE_LOOPBACK_FETCH` | Dev/test override (`"true"`) permitting outbound HTTP fetches to loopback addresses |
 
-For end-to-end Worker setup commands, see the [Deployment Guide](deployment.md).
+For end-to-end Worker setup commands, see the [Deployment Guide](deploy/README.md).

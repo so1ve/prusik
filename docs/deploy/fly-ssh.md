@@ -1,6 +1,6 @@
 # Deploy SSH Gateway on Fly.io
 
-This guide deploys the stateless `prusik-ssh-gateway` on Fly.io using [`deploy/Dockerfile.ssh`](../../deploy/Dockerfile.ssh) and [`deploy/fly.toml`](../../deploy/fly.toml). It adds Tangled 1.0 SSH access (`git-upload-pack`, `git-receive-pack`, `git-upload-archive`, and SSH `git-lfs-transfer`) in front of a Cloudflare Workers knot.
+This guide deploys the stateless `prusik-ssh-gateway` on Fly.io using the `ssh-gateway` target of [`Dockerfile`](../../Dockerfile) and [`deploy/fly.toml`](../../deploy/fly.toml). It adds Tangled 1.0 SSH access (`git-upload-pack`, `git-receive-pack`, `git-upload-archive`, and SSH `git-lfs-transfer`) in front of a Cloudflare Workers knot.
 
 ## When you need this
 
@@ -139,7 +139,7 @@ You can now clone and push repositories over SSH, for example `git clone git@kno
 
 ## Related
 
-- [Deployment Guide](../deployment.md)
+- [Deployment Guide](README.md)
 - [Cloudflare Workers](cloudflare-workers.md)
 - [Cloudflare Containers](cloudflare-containers.md)
 - [Configuration Reference](../configuration.md)

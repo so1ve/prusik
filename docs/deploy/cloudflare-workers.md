@@ -119,6 +119,6 @@ Allow a few seconds for a newly created R2 API token to propagate before testing
 
 ## Related
 
-- [Deployment Guide](../deployment.md)
+- [Deployment Guide](README.md)
 - [SSH Gateway on Fly.io](fly-ssh.md)
 - [Configuration Reference](../configuration.md)

@@ -170,6 +170,6 @@ curl -fsS "https://index.tangled.network/xrpc/com.atproto.sync.getHostStatus?hos
 
 ## Related
 
-- [Deployment Guide](../deployment.md)
+- [Deployment Guide](README.md)
 - [SSH Gateway on Fly.io](fly-ssh.md)
 - [Configuration Reference](../configuration.md)
