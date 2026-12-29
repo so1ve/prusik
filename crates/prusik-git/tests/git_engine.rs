@@ -1,35 +1,36 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, HashMap};
-use std::fmt::Write as _;
 use std::io::Write;
-use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use flate2::Compression;
 use flate2::write::{GzEncoder, ZlibEncoder};
 use prusik_git::{
-    CompactionPolicy, DeepenSpec, FetchFilter, GitError, PACK_MAGIC, PACK_VERSION,
-    PackBuildRequest, PackHasher, PackObjectReader, PktLine, RefClassification, RefStatus,
-    RemoteProtocol, SidebandChannel, UploadPackRequest, V2FetchResponseOpts,
-    advertise_receive_pack, advertise_upload_pack_v1, advertise_upload_pack_v2, ancestry_reaches,
-    ancestry_reaches_with_reader, build_pack, coalesce_ranges, compact_packs, compress_entry,
-    compute_object_oid, discover_remote_refs, empty_pack, encode_copy_insert_delta,
-    encode_entry_header, encode_ofs_delta_offset, fetch_remote_pack, format_ls_refs_response,
-    format_receive_pack_report, format_v1_upload_pack_acks_only, format_v1_upload_pack_response,
-    format_v2_error, format_v2_fetch_acks_only, format_v2_fetch_response, gunzip_bounded,
-    ingest_pack, is_protocol_v2, is_public_ref, is_reserved_ref, pack_object_key, parse_pkt_lines,
-    parse_receive_pack_request, parse_sideband, parse_upload_pack_request, should_compact,
-    unpack_pack, verify_connectivity, write_band, write_band_chunks, write_data, write_delim,
-    write_flush, write_pack_from_objects, write_response_end, write_str,
+    CompactionPolicy, DeepenSpec, FetchFilter, GitError, MAX_PKT_DATA, PackBuildRequest,
+    PackObjectReader, PktLine, RefClassification, RefStatus, RemoteProtocol, SidebandChannel,
+    UploadPackRequest, V2FetchResponseOpts, advertise_receive_pack, advertise_upload_pack_v1,
+    advertise_upload_pack_v2, ancestry_reaches, ancestry_reaches_with_reader, apply_delta,
+    build_pack, coalesce_ranges, compact_packs, compress_entry, discover_remote_refs, empty_pack,
+    encode_copy_insert_delta, encode_entry_header, encode_ofs_delta_offset, fetch_remote_pack,
+    format_ls_refs_response, format_receive_pack_report, format_v1_upload_pack_acks_only,
+    format_v1_upload_pack_response, format_v2_error, format_v2_fetch_acks_only,
+    format_v2_fetch_response, gunzip_bounded, ingest_pack, is_protocol_v2, is_public_ref,
+    is_reserved_ref, pack_object_key, parse_pkt_lines, parse_receive_pack_request, parse_sideband,
+    parse_upload_pack_request, should_compact, unpack_pack, verify_connectivity, write_band,
+    write_band_chunks, write_data, write_delim, write_flush, write_pack_from_objects,
+    write_response_end, write_str,
 };
 use prusik_ports::{
-    BoxFuture, CommitGraphPage, CommitGraphQuery, CommitRow, GitMetaReader, HttpClient,
-    HttpRequest, HttpResponse, ListPage, ObjectMeta, ObjectStore, PackLocation, PackMeta,
-    PackState, PortError, PutOptions, ReceivePackCaps, RefSnapshot, RemoteSyncAuth,
+    BoxFuture, CommitGraphPage, CommitGraphQuery, CommitRow, GitMetaReader, HttpResponse,
+    ObjectStore, PackLocation, PackMeta, PackState, PortError, ReceivePackCaps, RefSnapshot,
+    RemoteSyncAuth,
 };
+use prusik_testutil::git_fixtures::{
+    compute_object_oid, finalize_pack, make_commit, make_tag as build_tag, make_tree, zlib_compress,
+};
+use prusik_testutil::{MemObjectStore, MockHttpClient, ok_bytes_response};
 use prusik_types::{
     BranchName, ObjectFormat, ObjectKind, Oid, PackLimitExceeded, PackLimits, RefName, RepoDid,
     UnixSeconds,
@@ -39,123 +40,7 @@ use prusik_types::{
 // Shared in-memory test fixtures (ObjectStore + RepoMetaStore)
 // ---------------------------------------------------------------------------
 
-struct CountingObjectStore {
-    data: Mutex<BTreeMap<String, Bytes>>,
-    range_reads: AtomicUsize,
-}
-
-impl CountingObjectStore {
-    fn new() -> Self {
-        Self {
-            data: Mutex::new(BTreeMap::new()),
-            range_reads: AtomicUsize::new(0),
-        }
-    }
-
-    fn range_read_count(&self) -> usize {
-        self.range_reads.load(Ordering::SeqCst)
-    }
-
-    fn reset_counts(&self) {
-        self.range_reads.store(0, Ordering::SeqCst);
-    }
-
-    fn insert_raw(&self, key: impl Into<String>, bytes: Bytes) {
-        self.data.lock().unwrap().insert(key.into(), bytes);
-    }
-}
-
-impl ObjectStore for CountingObjectStore {
-    fn head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<ObjectMeta>, PortError>> {
-        let meta = self.data.lock().unwrap().get(key).map(|b| ObjectMeta {
-            key: key.to_owned(),
-            size: b.len() as u64,
-            etag: None,
-            content_type: None,
-            last_modified_secs: None,
-        });
-        Box::pin(async move { Ok(meta) })
-    }
-
-    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
-        let val = self.data.lock().unwrap().get(key).cloned();
-        Box::pin(async move { Ok(val) })
-    }
-
-    fn get_range<'a>(
-        &'a self,
-        key: &'a str,
-        range: Range<u64>,
-    ) -> BoxFuture<'a, Result<Bytes, PortError>> {
-        self.range_reads.fetch_add(1, Ordering::SeqCst);
-        let res = self
-            .data
-            .lock()
-            .unwrap()
-            .get(key)
-            .ok_or_else(|| PortError::NotFound(key.to_owned()))
-            .and_then(|b| {
-                let start = range.start as usize;
-                let end = range.end as usize;
-                if end > b.len() || start > end {
-                    Err(PortError::InvalidInput(format!(
-                        "range {start}..{end} out of bounds for len {}",
-                        b.len()
-                    )))
-                } else {
-                    Ok(b.slice(start..end))
-                }
-            });
-        Box::pin(async move { res })
-    }
-
-    fn put<'a>(
-        &'a self,
-        key: &'a str,
-        body: Bytes,
-        _opts: PutOptions,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        self.data.lock().unwrap().insert(key.to_owned(), body);
-        Box::pin(async { Ok(()) })
-    }
-
-    fn delete_batch<'a>(&'a self, keys: &'a [String]) -> BoxFuture<'a, Result<(), PortError>> {
-        let mut map = self.data.lock().unwrap();
-        for key in keys {
-            map.remove(key);
-        }
-        Box::pin(async { Ok(()) })
-    }
-
-    fn list<'a>(
-        &'a self,
-        prefix: &'a str,
-        _cursor: Option<&'a str>,
-        limit: u32,
-    ) -> BoxFuture<'a, Result<ListPage, PortError>> {
-        let objects = self
-            .data
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(k, _)| k.starts_with(prefix))
-            .take(limit as usize)
-            .map(|(k, v)| ObjectMeta {
-                key: k.clone(),
-                size: v.len() as u64,
-                etag: None,
-                content_type: None,
-                last_modified_secs: None,
-            })
-            .collect();
-        Box::pin(async move {
-            Ok(ListPage {
-                objects,
-                next_cursor: None,
-            })
-        })
-    }
-}
+type CountingObjectStore = MemObjectStore;
 
 #[derive(Default)]
 struct MemMetaState {
@@ -260,54 +145,21 @@ fn test_repo_did() -> RepoDid {
     RepoDid::new("did:plc:abcdefghijklmnopqrstuvwx").unwrap()
 }
 
-fn make_tree(entries: &[(&str, &str, Oid)]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for &(mode, name, oid) in entries {
-        out.extend_from_slice(mode.as_bytes());
-        out.push(b' ');
-        out.extend_from_slice(name.as_bytes());
-        out.push(0);
-        out.extend_from_slice(oid.as_bytes());
-    }
-    out
-}
-
-fn make_commit(tree: Oid, parents: &[Oid], timestamp: i64, message: &str) -> Vec<u8> {
-    let mut out = format!("tree {tree}\n");
-    for parent in parents {
-        let _ = writeln!(out, "parent {parent}");
-    }
-    let _ = writeln!(out, "author Alice <alice@example.com> {timestamp} +0000");
-    let _ = writeln!(out, "committer Alice <alice@example.com> {timestamp} +0000");
-    out.push('\n');
-    out.push_str(message);
-    out.into_bytes()
-}
-
 fn make_tag(target: Oid, target_type: &str, name: &str, message: &str) -> Vec<u8> {
-    format!(
-        "object {target}\ntype {target_type}\ntag {name}\ntagger Alice <alice@example.com> 1700000100 +0000\n\n{message}"
+    let kind = match target_type {
+        "commit" => ObjectKind::Commit,
+        "tree" => ObjectKind::Tree,
+        "blob" => ObjectKind::Blob,
+        "tag" => ObjectKind::Tag,
+        other => panic!("unexpected tag target type: {other}"),
+    };
+    build_tag(
+        target,
+        kind,
+        name,
+        Some(("Alice", "alice@example.com", 1_700_000_100, "+0000")),
+        message,
     )
-    .into_bytes()
-}
-
-fn zlib_compress(data: &[u8]) -> Vec<u8> {
-    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
-    enc.write_all(data).unwrap();
-    enc.finish().unwrap()
-}
-
-fn finalize_pack(format: ObjectFormat, count: u32, entries_body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(12 + entries_body.len() + format.hash_len());
-    out.extend_from_slice(PACK_MAGIC);
-    out.extend_from_slice(&PACK_VERSION.to_be_bytes());
-    out.extend_from_slice(&count.to_be_bytes());
-    out.extend_from_slice(entries_body);
-    let mut hasher = PackHasher::new(format);
-    hasher.update(&out);
-    let checksum = hasher.finalize();
-    out.extend_from_slice(checksum.as_bytes());
-    out
 }
 
 fn store_ingested_pack(
@@ -321,7 +173,7 @@ fn store_ingested_pack(
     let inline_bytes = if inline {
         Some(ingested.pack_bytes.clone())
     } else {
-        objects.insert_raw(pack_object_key(repo, pack_id), ingested.pack_bytes.clone());
+        objects.insert(pack_object_key(repo, pack_id), ingested.pack_bytes.clone());
         None
     };
     meta.add_pack(
@@ -805,6 +657,125 @@ fn receive_pack_request_parsing_push_options_reserved_refs_and_report_status() {
     assert!(!plain_str.contains("dropped"));
 }
 
+#[test]
+fn wire_formatters_truncate_oversized_messages_without_panicking() {
+    // 100 KB multi-byte UTF-8 payload (each '🦀' is 4 bytes -> 100,000 bytes).
+    let huge_utf8 = "🦀".repeat(25_000);
+    assert_eq!(huge_utf8.len(), 100_000);
+
+    // 1. format_v2_error must never panic and must emit a single valid UTF-8
+    //    `ERR ...\n` pkt-line followed by flush.
+    let v2_err = format_v2_error(&huge_utf8);
+    let v2_frames: Vec<PktLine<'_>> = parse_pkt_lines(&v2_err, None)
+        .map(|r| r.expect("valid v2 error pkt-line").0)
+        .collect();
+    assert_eq!(v2_frames.len(), 2);
+    let PktLine::Data(err_payload) = v2_frames[0] else {
+        panic!("expected data pkt-line for v2 error");
+    };
+    assert!(err_payload.len() <= MAX_PKT_DATA);
+    let err_str = std::str::from_utf8(err_payload).expect("truncated on UTF-8 boundary");
+    assert!(err_str.starts_with("ERR 🦀"));
+    assert!(err_str.ends_with('\n'));
+    assert_eq!(v2_frames[1], PktLine::Flush);
+
+    // 2. format_receive_pack_report with 100 KB unpack error, 100 KB ref_name,
+    //    and 100 KB ref status error must never panic (plain & sideband).
+    let huge_ref = format!("refs/heads/{}", "é".repeat(50_000));
+    let plain_caps = ReceivePackCaps {
+        report_status: true,
+        ..ReceivePackCaps::default()
+    };
+    let plain_report = format_receive_pack_report(
+        Err(&huge_utf8),
+        &[
+            RefStatus::ok(&huge_ref),
+            RefStatus::ng(&huge_ref, &huge_utf8),
+            RefStatus::ng("refs/heads/main", &huge_utf8),
+        ],
+        &plain_caps,
+        &[],
+    );
+    let plain_frames: Vec<PktLine<'_>> = parse_pkt_lines(&plain_report, None)
+        .map(|r| r.expect("valid receive-pack report pkt-line").0)
+        .collect();
+    assert_eq!(plain_frames.len(), 5);
+    assert_eq!(plain_frames[4], PktLine::Flush);
+    for (idx, prefix) in [
+        (0, "unpack "),
+        (1, "ok "),
+        (2, "ng "),
+        (3, "ng refs/heads/main "),
+    ] {
+        let PktLine::Data(payload) = plain_frames[idx] else {
+            panic!("expected data pkt-line at index {idx}");
+        };
+        assert!(payload.len() <= MAX_PKT_DATA);
+        let text = std::str::from_utf8(payload).expect("valid UTF-8 status line");
+        assert!(
+            text.starts_with(prefix),
+            "line {idx} missing prefix {prefix}"
+        );
+        assert!(text.ends_with('\n'));
+        if idx == 2 {
+            // Even with a 100 KB ref name, the rejection reason must survive.
+            assert!(text.contains(" 🦀"));
+        }
+    }
+
+    // 3. Sideband-64k receive-pack report with oversized errors produces valid
+    //    sideband frames whose channel-1 payload parses cleanly.
+    let sb_caps = ReceivePackCaps {
+        report_status: true,
+        side_band_64k: true,
+        ..ReceivePackCaps::default()
+    };
+    let sb_report = format_receive_pack_report(
+        Err(&huge_utf8),
+        &[RefStatus::ng(&huge_ref, &huge_utf8)],
+        &sb_caps,
+        std::slice::from_ref(&huge_utf8),
+    );
+    let mut band1 = Vec::new();
+    for frame in parse_pkt_lines(&sb_report, None) {
+        if let PktLine::Data(payload) = frame.expect("valid sideband frame").0 {
+            let (chan, chunk) = parse_sideband(payload).expect("valid sideband channel");
+            if chan == SidebandChannel::Data {
+                band1.extend_from_slice(chunk);
+            }
+        }
+    }
+    let inner_frames: Vec<PktLine<'_>> = parse_pkt_lines(&band1, None)
+        .map(|r| r.expect("valid inner report pkt-line").0)
+        .collect();
+    assert_eq!(inner_frames.len(), 3);
+    assert_eq!(inner_frames[2], PktLine::Flush);
+
+    // 4. Oversized agent in advertisements never panics and yields valid
+    //    pkt-lines.
+    let empty_refs = RefSnapshot {
+        default_branch: BranchName::new("main").unwrap(),
+        refs: BTreeMap::new(),
+    };
+    for advert in [
+        advertise_upload_pack_v2(ObjectFormat::Sha1, Some(&huge_utf8)),
+        advertise_upload_pack_v1(
+            ObjectFormat::Sha1,
+            &empty_refs,
+            &BTreeMap::new(),
+            Some(&huge_utf8),
+        ),
+        advertise_receive_pack(ObjectFormat::Sha1, &empty_refs, Some(&huge_utf8)),
+    ] {
+        for frame in parse_pkt_lines(&advert, None) {
+            if let PktLine::Data(payload) = frame.expect("valid advert pkt-line").0 {
+                assert!(payload.len() <= MAX_PKT_DATA);
+                assert!(std::str::from_utf8(payload).is_ok());
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 2. Packfile Round-Trip (SHA-1 & SHA-256), OFS_DELTA, REF_DELTA, Checksum
 // ---------------------------------------------------------------------------
@@ -908,7 +879,7 @@ fn packfile_roundtrip_sha1_and_sha256_with_ofs_and_ref_deltas() {
         assert_eq!(by_oid[&tag_oid], (ObjectKind::Tag, Bytes::from(tag_bytes)));
 
         // Corrupt trailing checksum byte -> ChecksumMismatch.
-        let mut bad_pack = pack.clone();
+        let mut bad_pack = pack.to_vec();
         let last = bad_pack.len() - 1;
         bad_pack[last] ^= 0xff;
         assert!(matches!(
@@ -1815,7 +1786,7 @@ fn delta_expansion_bomb_and_ofs_fallback_reader_and_delta_build_pack() {
                 loc.delta_base = None;
             }
         }
-        objects.insert_raw(
+        objects.insert(
             pack_object_key(&repo, "ofs-pack"),
             ingested.pack_bytes.clone(),
         );
@@ -2559,7 +2530,7 @@ fn run_compaction_end_to_end(format: ObjectFormat) {
         let l1_meta = compacted.to_pack_meta(1_700_000_200, 0);
         assert_eq!(l1_meta.level, 1);
         assert!(l1_meta.inline_bytes.is_none());
-        post_objects.insert_raw(
+        post_objects.insert(
             pack_object_key(&repo, &compacted.pack_id),
             compacted.pack_bytes.clone(),
         );
@@ -2671,42 +2642,8 @@ fn compaction_handles_zero_refs_and_rejects_pack_id_collision() {
 // Milestone 3: Remote Git Smart HTTP client (Protocol v2 + v1, SHA-1 + SHA-256)
 // ---------------------------------------------------------------------------
 
-type MockHttpHandler = Box<dyn Fn(&HttpRequest) -> Result<HttpResponse, PortError> + Send + Sync>;
-
-struct MockHttpClient {
-    requests: Mutex<Vec<HttpRequest>>,
-    handler: MockHttpHandler,
-}
-
-impl MockHttpClient {
-    fn new(
-        handler: impl Fn(&HttpRequest) -> Result<HttpResponse, PortError> + Send + Sync + 'static,
-    ) -> Self {
-        Self {
-            requests: Mutex::new(Vec::new()),
-            handler: Box::new(handler),
-        }
-    }
-
-    fn recorded_requests(&self) -> Vec<HttpRequest> {
-        self.requests.lock().unwrap().clone()
-    }
-}
-
-impl HttpClient for MockHttpClient {
-    fn execute<'a>(&'a self, req: HttpRequest) -> BoxFuture<'a, Result<HttpResponse, PortError>> {
-        self.requests.lock().unwrap().push(req.clone());
-        let res = (self.handler)(&req);
-        Box::pin(async move { res })
-    }
-}
-
 fn ok_response(body: impl Into<Bytes>) -> Result<HttpResponse, PortError> {
-    Ok(HttpResponse {
-        status: http::StatusCode::OK,
-        headers: http::HeaderMap::new(),
-        body: body.into(),
-    })
+    Ok(ok_bytes_response(body))
 }
 
 fn build_sample_repo_pack(
@@ -2754,7 +2691,7 @@ fn run_remote_v2_roundtrip(format: ObjectFormat) {
             build_sample_repo_pack(format);
         let expected_pack = pack_bytes.clone();
 
-        let client = MockHttpClient::new(move |req| {
+        let client = MockHttpClient::with_handler(move |req| {
             assert_eq!(
                 req.headers
                     .get("git-protocol")
@@ -2850,7 +2787,16 @@ fn run_remote_v2_roundtrip(format: ObjectFormat) {
                 .len(),
             5
         );
-        assert_eq!(client.recorded_requests().len(), 3);
+        let recorded = client.recorded_requests();
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(
+            recorded[2].max_response_bytes,
+            Some(
+                PackLimits::native_default()
+                    .max_pack_bytes
+                    .saturating_add(64 * 1024)
+            )
+        );
     });
 }
 
@@ -2870,7 +2816,7 @@ fn run_remote_v1_roundtrip(format: ObjectFormat, sideband: bool) {
             build_sample_repo_pack(format);
         let expected_pack = pack_bytes.clone();
 
-        let client = MockHttpClient::new(move |req| {
+        let client = MockHttpClient::with_handler(move |req| {
             // Basic auth header for `alice:s3cr3t` -> `YWxpY2U6czNjcjN0`.
             assert_eq!(
                 req.headers
@@ -2967,7 +2913,16 @@ fn run_remote_v1_roundtrip(format: ObjectFormat, sideband: bool) {
             5
         );
         // Only 2 HTTP calls for v1 (GET info/refs + POST git-upload-pack).
-        assert_eq!(client.recorded_requests().len(), 2);
+        let recorded = client.recorded_requests();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(
+            recorded[1].max_response_bytes,
+            Some(
+                PackLimits::native_default()
+                    .max_pack_bytes
+                    .saturating_add(64 * 1024)
+            )
+        );
     });
 }
 
@@ -2992,7 +2947,7 @@ fn remote_empty_repos_handled_cleanly_in_v2_and_v1() {
             // Protocol v2 empty repo with `unborn HEAD`.
             let v2_snap = empty_snapshot.clone();
             let v2_peeled = peeled.clone();
-            let v2_client = MockHttpClient::new(move |req| {
+            let v2_client = MockHttpClient::with_handler(move |req| {
                 if req.method == http::Method::GET {
                     return ok_response(advertise_upload_pack_v2(format, None));
                 }
@@ -3031,7 +2986,7 @@ fn remote_empty_repos_handled_cleanly_in_v2_and_v1() {
             assert_eq!(v2_client.recorded_requests().len(), 2);
 
             // Protocol v1 empty repo with `capabilities^{}` placeholder.
-            let v1_client = MockHttpClient::new(move |req| {
+            let v1_client = MockHttpClient::with_handler(move |req| {
                 assert_eq!(req.method, http::Method::GET);
                 ok_response(advertise_upload_pack_v1(
                     format,
@@ -3079,7 +3034,7 @@ fn remote_fetch_enforces_pack_limit_and_surfaces_errors_and_ssrf() {
         let big_pack = pack_bytes.clone();
         let v2_snap = snapshot.clone();
         let v2_peeled = peeled.clone();
-        let oversized_v2 = MockHttpClient::new(move |req| {
+        let oversized_v2 = MockHttpClient::with_handler(move |req| {
             if req.method == http::Method::GET {
                 return ok_response(advertise_upload_pack_v2(format, None));
             }
@@ -3121,7 +3076,7 @@ fn remote_fetch_enforces_pack_limit_and_surfaces_errors_and_ssrf() {
         let v1_big = pack_bytes.clone();
         let v1_snap = snapshot.clone();
         let v1_peeled = peeled.clone();
-        let oversized_v1 = MockHttpClient::new(move |req| {
+        let oversized_v1 = MockHttpClient::with_handler(move |req| {
             if req.method == http::Method::GET {
                 return ok_response(advertise_upload_pack_v1(format, &v1_snap, &v1_peeled, None));
             }
@@ -3159,7 +3114,7 @@ fn remote_fetch_enforces_pack_limit_and_surfaces_errors_and_ssrf() {
         ));
 
         // 3. Sideband channel 3 (Error) surfaced cleanly in v2 fetch.
-        let v2_sideband_err = MockHttpClient::new(move |_| {
+        let v2_sideband_err = MockHttpClient::with_handler(move |_| {
             let mut body = Vec::new();
             write_str(&mut body, "packfile\n").unwrap();
             write_band(&mut body, SidebandChannel::Progress, b"reading...\n").unwrap();
@@ -3190,7 +3145,7 @@ fn remote_fetch_enforces_pack_limit_and_surfaces_errors_and_ssrf() {
 
         // 4. Protocol v2 top-level `ERR` packet surfaced cleanly.
         let v2_err_pkt =
-            MockHttpClient::new(move |_| ok_response(format_v2_error("access denied")));
+            MockHttpClient::with_handler(move |_| ok_response(format_v2_error("access denied")));
         let err = fetch_remote_pack(
             &v2_err_pkt,
             &url,
@@ -3208,7 +3163,7 @@ fn remote_fetch_enforces_pack_limit_and_surfaces_errors_and_ssrf() {
         );
 
         // 5. Sideband channel 3 (Error) surfaced cleanly in v1 fetch.
-        let v1_sideband_err = MockHttpClient::new(move |_| {
+        let v1_sideband_err = MockHttpClient::with_handler(move |_| {
             let mut body = Vec::new();
             write_str(&mut body, "NAK\n").unwrap();
             write_band(
@@ -3239,7 +3194,7 @@ fn remote_fetch_enforces_pack_limit_and_surfaces_errors_and_ssrf() {
         // 6. SSRF `PortError::BlockedHost` from `HttpClient` propagates
         //    directly.
         let ssrf_client =
-            MockHttpClient::new(|req| Err(PortError::BlockedHost(req.url.to_string())));
+            MockHttpClient::with_handler(|req| Err(PortError::BlockedHost(req.url.to_string())));
         let blocked_url = url::Url::parse("http://169.254.169.254/latest/meta-data").unwrap();
         let err = discover_remote_refs(&ssrf_client, &blocked_url, &RemoteSyncAuth::None)
             .await
@@ -3279,4 +3234,164 @@ fn gunzip_bounded_decompresses_and_rejects_bombs_and_garbage() {
         gunzip_bounded(b"not-valid-gzip", 64),
         Err(GitError::Protocol(_))
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Parser Robustness: Truncated & Malformed Pack, Delta, and Pkt-Line Inputs
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pack_parser_rejects_every_truncation_and_malformed_entry_without_panicking() {
+    let format = ObjectFormat::Sha1;
+    let limits = PackLimits::native_default();
+
+    let base_blob = b"base blob content for pack parser robustness\n";
+    let base_oid = compute_object_oid(format, ObjectKind::Blob, base_blob);
+    let ofs_delta = encode_copy_insert_delta(base_blob.len(), 0, base_blob.len(), b"ofs\n");
+    let ref_delta = encode_copy_insert_delta(base_blob.len(), 0, base_blob.len(), b"ref\n");
+
+    let mut entries = Vec::new();
+    let base_off = 12 + entries.len() as u64;
+    compress_entry(ObjectKind::Blob, base_blob, &mut entries).unwrap();
+    let ofs_off = 12 + entries.len() as u64;
+    encode_entry_header(6, ofs_delta.len() as u64, &mut entries);
+    encode_ofs_delta_offset(ofs_off - base_off, &mut entries);
+    entries.extend_from_slice(&zlib_compress(&ofs_delta));
+    encode_entry_header(7, ref_delta.len() as u64, &mut entries);
+    entries.extend_from_slice(base_oid.as_bytes());
+    entries.extend_from_slice(&zlib_compress(&ref_delta));
+    let valid_pack = finalize_pack(format, 3, &entries);
+
+    assert_eq!(unpack_pack(&valid_pack, format, limits).unwrap().len(), 3);
+
+    // Every single prefix truncation must return Err cleanly (zero panics).
+    for len in 0..valid_pack.len() {
+        assert!(
+            unpack_pack(&valid_pack[..len], format, limits).is_err(),
+            "expected error on pack truncated to {len} of {} bytes",
+            valid_pack.len()
+        );
+    }
+
+    // Corrupted trailing checksum.
+    let mut bad_checksum = valid_pack.to_vec();
+    let last = bad_checksum.len() - 1;
+    bad_checksum[last] ^= 0xff;
+    assert!(unpack_pack(&bad_checksum, format, limits).is_err());
+
+    // Wrong magic & wrong version.
+    let mut bad_magic = valid_pack.to_vec();
+    bad_magic[0..4].copy_from_slice(b"NOPE");
+    assert!(unpack_pack(&bad_magic, format, limits).is_err());
+
+    let mut bad_version = valid_pack.to_vec();
+    bad_version[4..8].copy_from_slice(&3u32.to_be_bytes());
+    assert!(unpack_pack(&bad_version, format, limits).is_err());
+
+    // Invalid entry type codes (0 and 5) and corrupt zlib payload.
+    for bad_type in [0u8, 5u8] {
+        let mut raw = Vec::new();
+        encode_entry_header(bad_type, 4, &mut raw);
+        raw.extend_from_slice(&zlib_compress(b"abcd"));
+        let pack = finalize_pack(format, 1, &raw);
+        assert!(unpack_pack(&pack, format, limits).is_err());
+    }
+
+    let mut corrupt_zlib = Vec::new();
+    encode_entry_header(3, 5, &mut corrupt_zlib);
+    corrupt_zlib.extend_from_slice(&[0xff, 0x00, 0xde, 0xad, 0xbe, 0xef]);
+    let pack = finalize_pack(format, 1, &corrupt_zlib);
+    assert!(unpack_pack(&pack, format, limits).is_err());
+
+    // OFS_DELTA with offset exceeding current pack position (underflow).
+    let mut bad_ofs = Vec::new();
+    encode_entry_header(6, ofs_delta.len() as u64, &mut bad_ofs);
+    encode_ofs_delta_offset(999_999, &mut bad_ofs);
+    bad_ofs.extend_from_slice(&zlib_compress(&ofs_delta));
+    let pack = finalize_pack(format, 1, &bad_ofs);
+    assert!(unpack_pack(&pack, format, limits).is_err());
+}
+
+#[test]
+fn delta_parser_rejects_truncated_and_malformed_streams_without_panicking() {
+    let base = b"hello world from prusik delta parser";
+    let limits = PackLimits::native_default();
+    let valid = encode_copy_insert_delta(base.len(), 0, base.len(), b"!");
+    assert_eq!(
+        apply_delta(base, &valid, limits).unwrap(),
+        b"hello world from prusik delta parser!"
+    );
+
+    // Every strict prefix truncation of a valid delta fails cleanly.
+    for len in 0..valid.len() {
+        assert!(
+            apply_delta(base, &valid[..len], limits).is_err(),
+            "expected error on delta truncated to {len} bytes"
+        );
+    }
+
+    // Specific malformed cases: non-canonical varint, reserved 0x00 opcode,
+    // base size mismatch, out-of-bounds copy, truncated copy/insert,
+    // and result exceeding max_object_bytes.
+    let malformed: &[&[u8]] = &[
+        &[],
+        &[0x80, 0x00, 0x01, 0x01, b'a'], // non-canonical base varint
+        &[base.len() as u8, 0x01, 0x00], // reserved opcode 0x00
+        &[(base.len() as u8) + 1, 0x01, 0x01, b'a'], // base length mismatch
+        &[base.len() as u8, 0x05, 0x81], // truncated copy offset byte
+        &[base.len() as u8, 0x05, 0x90], // truncated copy size byte
+        &[base.len() as u8, 0x10, 0x91, 0xfe, 0x10], // copy offset out of bounds
+        &[base.len() as u8, 0x05, 0x05, b'a', b'b'], // truncated insert payload
+        &[base.len() as u8, 0x01, 0x02, b'a', b'b'], // insert exceeds declared result len
+    ];
+    for input in malformed {
+        assert!(apply_delta(base, input, limits).is_err());
+    }
+
+    let tight = PackLimits {
+        max_object_bytes: 8,
+        ..limits
+    };
+    assert!(apply_delta(base, &valid, tight).is_err());
+}
+
+#[test]
+fn pkt_line_and_wire_parsers_reject_truncated_and_malformed_inputs_without_panicking() {
+    let mut valid_pkts = Vec::new();
+    write_str(&mut valid_pkts, "command=ls-refs\n").unwrap();
+    write_delim(&mut valid_pkts);
+    write_str(&mut valid_pkts, "ref-prefix refs/heads/\n").unwrap();
+    write_flush(&mut valid_pkts);
+
+    let parsed: Vec<_> = parse_pkt_lines(&valid_pkts, None)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(parsed.len(), 4);
+
+    // Every strict prefix truncation of a pkt-line stream must either return
+    // Err or parse cleanly without panicking; malformed headers must always
+    // return Err.
+    for len in 1..valid_pkts.len() {
+        let _ = parse_pkt_lines(&valid_pkts[..len], None).collect::<Result<Vec<_>, _>>();
+        let _ = parse_receive_pack_request(&valid_pkts[..len], ObjectFormat::Sha1);
+        let _ = parse_upload_pack_request(&valid_pkts[..len], ObjectFormat::Sha1);
+    }
+
+    let malformed_pkts: &[&[u8]] = &[
+        b"0",
+        b"00",
+        b"000",
+        b"zzzz",
+        b"0003",
+        b"0010short",
+        b"ffffpayload",
+    ];
+    for input in malformed_pkts {
+        assert!(
+            parse_pkt_lines(input, None)
+                .collect::<Result<Vec<_>, _>>()
+                .is_err(),
+            "expected pkt-line error for {input:?}"
+        );
+    }
 }

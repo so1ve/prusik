@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use bytes::Bytes;
 pub use prusik_types::RefTransition;
@@ -125,6 +124,25 @@ pub trait GitMetaReader: MaybeSend + 'static {
         repo: &'a RepoDid,
     ) -> BoxFuture<'a, Result<Vec<PackMeta>, PortError>>;
 
+    /// Lists packfile metadata headers for `repo` without loading
+    /// `inline_bytes`.
+    ///
+    /// Storage backends should override this with a metadata-only projection
+    /// omitting `inline_bytes` to avoid reading inline pack payloads on
+    /// compaction/cleanup checks.
+    fn list_pack_headers<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+    ) -> BoxFuture<'a, Result<Vec<PackMeta>, PortError>> {
+        Box::pin(async move {
+            let mut packs = self.list_packs(repo).await?;
+            for pack in &mut packs {
+                pack.inline_bytes = None;
+            }
+            Ok(packs)
+        })
+    }
+
     fn get_commit<'a>(
         &'a self,
         repo: &'a RepoDid,
@@ -136,43 +154,6 @@ pub trait GitMetaReader: MaybeSend + 'static {
         repo: &'a RepoDid,
         query: CommitGraphQuery,
     ) -> BoxFuture<'a, Result<CommitGraphPage, PortError>>;
-}
-
-impl<T: GitMetaReader + ?Sized> GitMetaReader for Arc<T> {
-    fn list_refs<'a>(&'a self, repo: &'a RepoDid) -> BoxFuture<'a, Result<RefSnapshot, PortError>> {
-        (**self).list_refs(repo)
-    }
-
-    fn lookup_objects<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        oids: &'a [Oid],
-    ) -> BoxFuture<'a, Result<Vec<Option<PackLocation>>, PortError>> {
-        (**self).lookup_objects(repo, oids)
-    }
-
-    fn list_packs<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<PackMeta>, PortError>> {
-        (**self).list_packs(repo)
-    }
-
-    fn get_commit<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        oid: Oid,
-    ) -> BoxFuture<'a, Result<Option<CommitRow>, PortError>> {
-        (**self).get_commit(repo, oid)
-    }
-
-    fn query_commits<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        query: CommitGraphQuery,
-    ) -> BoxFuture<'a, Result<CommitGraphPage, PortError>> {
-        (**self).query_commits(repo, query)
-    }
 }
 
 /// Async read-only Git object store abstraction implemented by packfile/storage
@@ -193,139 +174,4 @@ pub trait GitObjectReader: MaybeSend + 'static {
         oid: &'a Oid,
         max_bytes: u64,
     ) -> BoxFuture<'a, Result<Option<(ObjectKind, Bytes)>, PortError>>;
-}
-
-impl<T: GitObjectReader + ?Sized> GitObjectReader for Arc<T> {
-    fn header<'a>(
-        &'a self,
-        oid: &'a Oid,
-    ) -> BoxFuture<'a, Result<Option<(ObjectKind, u64)>, PortError>> {
-        (**self).header(oid)
-    }
-
-    fn read<'a>(
-        &'a self,
-        oid: &'a Oid,
-        max_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<(ObjectKind, Bytes)>, PortError>> {
-        (**self).read(oid, max_bytes)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct StubGitMeta;
-
-    impl GitMetaReader for StubGitMeta {
-        fn list_refs<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-        ) -> BoxFuture<'a, Result<RefSnapshot, PortError>> {
-            Box::pin(async {
-                Ok(RefSnapshot {
-                    default_branch: BranchName::new("main").unwrap(),
-                    refs: BTreeMap::new(),
-                })
-            })
-        }
-
-        fn lookup_objects<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-            oids: &'a [Oid],
-        ) -> BoxFuture<'a, Result<Vec<Option<PackLocation>>, PortError>> {
-            let len = oids.len();
-            Box::pin(async move { Ok(vec![None; len]) })
-        }
-
-        fn list_packs<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-        ) -> BoxFuture<'a, Result<Vec<PackMeta>, PortError>> {
-            Box::pin(async { Ok(Vec::new()) })
-        }
-
-        fn get_commit<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-            _oid: Oid,
-        ) -> BoxFuture<'a, Result<Option<CommitRow>, PortError>> {
-            Box::pin(async { Ok(None) })
-        }
-
-        fn query_commits<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-            _query: CommitGraphQuery,
-        ) -> BoxFuture<'a, Result<CommitGraphPage, PortError>> {
-            Box::pin(async { Ok(CommitGraphPage::default()) })
-        }
-    }
-
-    struct StubObjectReader;
-
-    impl GitObjectReader for StubObjectReader {
-        fn header<'a>(
-            &'a self,
-            _oid: &'a Oid,
-        ) -> BoxFuture<'a, Result<Option<(ObjectKind, u64)>, PortError>> {
-            Box::pin(async { Ok(Some((ObjectKind::Blob, 5))) })
-        }
-
-        fn read<'a>(
-            &'a self,
-            _oid: &'a Oid,
-            _max_bytes: u64,
-        ) -> BoxFuture<'a, Result<Option<(ObjectKind, Bytes)>, PortError>> {
-            Box::pin(async { Ok(Some((ObjectKind::Blob, Bytes::from_static(b"hello")))) })
-        }
-    }
-
-    #[test]
-    fn arc_forwards_git_meta_and_object_readers() {
-        let repo = RepoDid::new("did:plc:squid").unwrap();
-        let oid = Oid::null_sha1();
-
-        let meta = Arc::new(StubGitMeta);
-        let dyn_meta: Arc<dyn GitMetaReader> = meta;
-        assert_eq!(
-            futures::executor::block_on(dyn_meta.list_refs(&repo))
-                .unwrap()
-                .default_branch
-                .as_str(),
-            "main"
-        );
-        assert_eq!(
-            futures::executor::block_on(dyn_meta.lookup_objects(&repo, &[oid])).unwrap(),
-            vec![None]
-        );
-        assert!(
-            futures::executor::block_on(dyn_meta.list_packs(&repo))
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            futures::executor::block_on(dyn_meta.get_commit(&repo, oid))
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            futures::executor::block_on(dyn_meta.query_commits(&repo, CommitGraphQuery::default()))
-                .unwrap()
-                .commits
-                .is_empty()
-        );
-
-        let reader: Arc<dyn GitObjectReader> = Arc::new(StubObjectReader);
-        assert_eq!(
-            futures::executor::block_on(reader.header(&oid)).unwrap(),
-            Some((ObjectKind::Blob, 5))
-        );
-        assert_eq!(
-            futures::executor::block_on(reader.read(&oid, 16)).unwrap(),
-            Some((ObjectKind::Blob, Bytes::from_static(b"hello")))
-        );
-    }
 }

@@ -53,6 +53,9 @@ pub const MAX_DIFF_BLOB_BYTES: u64 = 25 * 1024 * 1024;
 pub const MAX_BLAME_BYTES: u64 = 1024 * 1024;
 pub const MAX_BLAME_RUNS: usize = 50_000;
 pub const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
+pub const WASM_MAX_BLOB_BYTES: u64 = 16 * 1024 * 1024;
+pub const WASM_MAX_DIFF_BLOB_BYTES: u64 = 8 * 1024 * 1024;
+pub const WASM_MAX_ARCHIVE_BYTES: u64 = 32 * 1024 * 1024;
 pub(crate) const MAX_METADATA_OBJECT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Resource and timeout limits applied by [`GitReadEngine`].
@@ -75,8 +78,9 @@ pub struct ReadBudgets {
     pub max_object_cache_entries: usize,
 }
 
-impl Default for ReadBudgets {
-    fn default() -> Self {
+impl ReadBudgets {
+    /// Default read budgets for native server / container execution.
+    pub const fn native_default() -> Self {
         Self {
             max_blob_bytes: MAX_BLOB_BYTES,
             max_diff_blob_bytes: MAX_DIFF_BLOB_BYTES,
@@ -94,6 +98,33 @@ impl Default for ReadBudgets {
             max_object_cache_entries: 4_096,
         }
     }
+
+    /// Tighter read budgets for Cloudflare Workers WASM fast-path execution
+    /// (128 MB isolate memory cap).
+    pub const fn wasm_fast_path() -> Self {
+        Self {
+            max_blob_bytes: WASM_MAX_BLOB_BYTES,
+            max_diff_blob_bytes: WASM_MAX_DIFF_BLOB_BYTES,
+            max_blame_bytes: MAX_BLAME_BYTES,
+            max_blame_runs: MAX_BLAME_RUNS,
+            max_blame_steps: 10_000,
+            blame_timeout_micros: Some(5_000_000),
+            max_tree_last_commit_steps: 2_048,
+            tree_last_commit_timeout_micros: Some(2_000_000),
+            max_path_log_steps: 10_000,
+            path_log_timeout_micros: Some(5_000_000),
+            max_archive_bytes: WASM_MAX_ARCHIVE_BYTES,
+            max_language_files: 10_000,
+            language_timeout_micros: Some(5_000_000),
+            max_object_cache_entries: 1_024,
+        }
+    }
+}
+
+impl Default for ReadBudgets {
+    fn default() -> Self {
+        Self::native_default()
+    }
 }
 
 /// Tree entry paired with its resolved blob byte size (`0` for subtrees and
@@ -107,21 +138,21 @@ pub struct SizedEntry {
 }
 
 /// Async Tangled 1.0 Git read engine for a single repository.
-pub struct GitReadEngine<R, M> {
+pub struct GitReadEngine {
     pub(crate) repo: RepoDid,
-    pub(crate) objects: R,
-    pub(crate) meta: M,
+    pub(crate) objects: Arc<dyn GitObjectReader>,
+    pub(crate) meta: Arc<dyn GitMetaReader>,
     pub(crate) clock: Option<Arc<dyn Clock>>,
     pub(crate) budgets: ReadBudgets,
 }
 
-impl<R, M> GitReadEngine<R, M>
-where
-    R: GitObjectReader,
-    M: GitMetaReader,
-{
+impl GitReadEngine {
     /// Constructs a new read engine for `repo` over `objects` and `meta`.
-    pub fn new(repo: RepoDid, objects: R, meta: M) -> Self {
+    pub fn new(
+        repo: RepoDid,
+        objects: Arc<dyn GitObjectReader>,
+        meta: Arc<dyn GitMetaReader>,
+    ) -> Self {
         Self {
             repo,
             objects,
@@ -151,11 +182,11 @@ where
         self.budgets
     }
 
-    pub fn objects(&self) -> &R {
+    pub fn objects(&self) -> &Arc<dyn GitObjectReader> {
         &self.objects
     }
 
-    pub fn meta(&self) -> &M {
+    pub fn meta(&self) -> &Arc<dyn GitMetaReader> {
         &self.meta
     }
 

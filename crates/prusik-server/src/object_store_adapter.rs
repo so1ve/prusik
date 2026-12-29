@@ -10,7 +10,9 @@ use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::path::Path as StorePath;
 use object_store::signer::Signer as ObjectSigner;
-use object_store::{Attribute, Attributes, PutMode, PutOptions as OsPutOptions, PutPayload};
+use object_store::{
+    Attribute, Attributes, GetOptions, GetRange, PutMode, PutOptions as OsPutOptions, PutPayload,
+};
 use prusik_ports::{
     BoxFuture, ByteStream, Clock, ListPage, ObjectMeta, ObjectStore, PortError, PresignMethod,
     PresignRequest, PresignedUrl, PutOptions,
@@ -36,6 +38,7 @@ pub struct ObjectStoreAdapter {
     inner: Arc<dyn object_store::ObjectStore>,
     signer: Option<Arc<dyn ObjectSigner>>,
     supports_attributes: bool,
+    ordered_listing: bool,
 }
 
 impl ObjectStoreAdapter {
@@ -45,6 +48,7 @@ impl ObjectStoreAdapter {
             inner: Arc::new(InMemory::new()),
             signer: None,
             supports_attributes: true,
+            ordered_listing: true,
         }
     }
 
@@ -63,6 +67,7 @@ impl ObjectStoreAdapter {
             inner: Arc::new(fs),
             signer: None,
             supports_attributes: false,
+            ordered_listing: false,
         })
     }
 
@@ -89,7 +94,65 @@ impl ObjectStoreAdapter {
             inner,
             signer: Some(signer),
             supports_attributes: true,
+            ordered_listing: true,
         })
+    }
+
+    /// Streams an entire object or a byte range directly from the underlying
+    /// `object_store` backend without buffering the payload in RAM.
+    pub async fn get_range_stream(
+        &self,
+        key: &str,
+        offset: Option<u64>,
+        length: Option<u64>,
+    ) -> Result<Option<ByteStream>, PortError> {
+        match (offset, length) {
+            (None, None) | (Some(0), None) => self.get_stream(key).await,
+            (_, Some(0)) => {
+                let path = parse_path(key)?;
+                match self.inner.head(&path).await {
+                    Ok(_) => Ok(Some(Box::pin(futures::stream::empty()) as ByteStream)),
+                    Err(object_store::Error::NotFound { .. }) => Ok(None),
+                    Err(err) => Err(map_os_error(err)),
+                }
+            }
+            (Some(start), None) => {
+                let path = parse_path(key)?;
+                let opts = GetOptions {
+                    range: Some(GetRange::Offset(start)),
+                    ..GetOptions::default()
+                };
+                match self.inner.get_opts(&path, opts).await {
+                    Ok(result) => {
+                        let stream: ByteStream =
+                            Box::pin(result.into_stream().map_err(map_os_error));
+                        Ok(Some(stream))
+                    }
+                    Err(object_store::Error::NotFound { .. }) => Ok(None),
+                    Err(err) => Err(map_os_error(err)),
+                }
+            }
+            (offset, Some(len)) => {
+                let start = offset.unwrap_or(0);
+                let end = start
+                    .checked_add(len)
+                    .ok_or_else(|| PortError::InvalidInput("byte range overflow".into()))?;
+                let path = parse_path(key)?;
+                let opts = GetOptions {
+                    range: Some(GetRange::Bounded(start..end)),
+                    ..GetOptions::default()
+                };
+                match self.inner.get_opts(&path, opts).await {
+                    Ok(result) => {
+                        let stream: ByteStream =
+                            Box::pin(result.into_stream().map_err(map_os_error));
+                        Ok(Some(stream))
+                    }
+                    Err(object_store::Error::NotFound { .. }) => Ok(None),
+                    Err(err) => Err(map_os_error(err)),
+                }
+            }
+        }
     }
 }
 
@@ -126,6 +189,33 @@ fn to_object_meta(meta: object_store::ObjectMeta) -> ObjectMeta {
         content_type: None,
         last_modified_secs: Some(meta.last_modified.timestamp()),
     }
+}
+
+async fn collect_list_stream(
+    mut stream: futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>,
+    clean_prefix: &str,
+    cursor: Option<&str>,
+    stop_after: Option<usize>,
+) -> object_store::Result<Vec<ObjectMeta>> {
+    let mut out = Vec::new();
+    while let Some(item) = stream.next().await {
+        let meta = to_object_meta(item?);
+        if !clean_prefix.is_empty() && !meta.key.starts_with(clean_prefix) {
+            if stop_after.is_some() && meta.key.as_str() > clean_prefix {
+                break;
+            }
+            continue;
+        }
+        if cursor.is_some_and(|c| meta.key.as_str() <= c) {
+            continue;
+        }
+        out.push(meta);
+        if stop_after.is_some_and(|cap| out.len() >= cap) {
+            break;
+        }
+    }
+
+    Ok(out)
 }
 
 impl ObjectStore for ObjectStoreAdapter {
@@ -251,6 +341,7 @@ impl ObjectStore for ObjectStoreAdapter {
         limit: u32,
     ) -> BoxFuture<'a, Result<ListPage, PortError>> {
         let inner = Arc::clone(&self.inner);
+        let ordered_listing = self.ordered_listing;
         Box::pin(async move {
             if limit == 0 {
                 return Ok(ListPage {
@@ -278,31 +369,57 @@ impl ObjectStore for ObjectStoreAdapter {
             } else {
                 None
             };
-            let mut stream = inner.list(list_dir.as_ref());
-            let mut all = Vec::new();
-            while let Some(item) = stream.next().await {
-                let meta = to_object_meta(item.map_err(map_os_error)?);
-                if !clean_prefix.is_empty() && !meta.key.starts_with(clean_prefix) {
-                    continue;
+
+            let limit_usize = limit as usize;
+            let offset_path = cursor.and_then(|c| StorePath::parse(c).ok());
+            let mut objects = if let Some(offset) = offset_path.as_ref() {
+                match collect_list_stream(
+                    inner.list_with_offset(list_dir.as_ref(), offset),
+                    clean_prefix,
+                    cursor,
+                    ordered_listing.then_some(limit_usize + 1),
+                )
+                .await
+                {
+                    Ok(items) => items,
+                    Err(
+                        object_store::Error::NotSupported { .. }
+                        | object_store::Error::NotImplemented,
+                    ) => collect_list_stream(
+                        inner.list(list_dir.as_ref()),
+                        clean_prefix,
+                        cursor,
+                        ordered_listing.then_some(limit_usize + 1),
+                    )
+                    .await
+                    .map_err(map_os_error)?,
+                    Err(err) => return Err(map_os_error(err)),
                 }
-                if cursor.is_some_and(|c| meta.key.as_str() <= c) {
-                    continue;
-                }
-                all.push(meta);
+            } else {
+                collect_list_stream(
+                    inner.list(list_dir.as_ref()),
+                    clean_prefix,
+                    cursor,
+                    ordered_listing.then_some(limit_usize + 1),
+                )
+                .await
+                .map_err(map_os_error)?
+            };
+
+            if !ordered_listing {
+                objects.sort_by(|a, b| a.key.cmp(&b.key));
             }
-            all.sort_by(|a, b| a.key.cmp(&b.key));
-            let limit = limit as usize;
-            let has_more = all.len() > limit;
+            let has_more = objects.len() > limit_usize;
             if has_more {
-                all.truncate(limit);
+                objects.truncate(limit_usize);
             }
             let next_cursor = if has_more {
-                all.last().map(|m| m.key.clone())
+                objects.last().map(|m| m.key.clone())
             } else {
                 None
             };
             Ok(ListPage {
-                objects: all,
+                objects,
                 next_cursor,
             })
         })
@@ -421,6 +538,41 @@ mod tests {
             b"0123456789abcdef"
         );
 
+        let bounded_stream = store
+            .get_range_stream("packs/a.pack", Some(4), Some(6))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            collect_bounded(bounded_stream, 64).await.unwrap().as_ref(),
+            b"456789"
+        );
+
+        let offset_stream = store
+            .get_range_stream("packs/a.pack", Some(10), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            collect_bounded(offset_stream, 64).await.unwrap().as_ref(),
+            b"abcdef"
+        );
+
+        let zero_stream = store
+            .get_range_stream("packs/a.pack", Some(4), Some(0))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(collect_bounded(zero_stream, 64).await.unwrap().is_empty());
+
+        assert!(
+            store
+                .get_range_stream("packs/missing.pack", Some(0), Some(4))
+                .await
+                .unwrap()
+                .is_none()
+        );
+
         // Partial filename prefix works and does not treat "packs/a" as a
         // directory
         let partial = store.list("packs/a", None, 10).await.unwrap();
@@ -463,6 +615,42 @@ mod tests {
             .await
             .unwrap();
         assert!(store.head("packs/a.pack").await.unwrap().is_none());
+
+        // Multi-page prefix pagination via list_with_offset returns every key
+        // in strict lexicographic order without duplicates or omissions.
+        for i in 0..25u32 {
+            store
+                .put(
+                    &format!("paged/item-{i:02}.bin"),
+                    Bytes::from_static(b"v"),
+                    PutOptions::default(),
+                )
+                .await
+                .unwrap();
+        }
+        store
+            .put(
+                "paged_sibling/z.bin",
+                Bytes::from_static(b"z"),
+                PutOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        let mut collected = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = store.list("paged/", cursor.as_deref(), 6).await.unwrap();
+            collected.extend(page.objects.into_iter().map(|m| m.key));
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        let expected: Vec<String> = (0..25u32)
+            .map(|i| format!("paged/item-{i:02}.bin"))
+            .collect();
+        assert_eq!(collected, expected);
     }
 
     #[tokio::test]

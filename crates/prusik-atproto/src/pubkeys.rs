@@ -166,9 +166,6 @@ pub async fn fetch_pds_ssh_keys(
 
 #[cfg(test)]
 mod tests {
-    use bytes::Bytes;
-    use http::{HeaderMap, StatusCode};
-    use prusik_ports::{BoxFuture, HttpResponse, PortError};
     use serde_json::json;
 
     use super::*;
@@ -205,55 +202,35 @@ mod tests {
 
     #[test]
     fn fetch_pds_ssh_keys_merges_collections_filters_usages_and_deduplicates() {
-        struct MockPds {
-            k1: String,
-            k2: String,
-            k_sign_only: String,
-        }
-        impl HttpClient for MockPds {
-            fn execute<'a>(
-                &'a self,
-                req: HttpRequest,
-            ) -> BoxFuture<'a, Result<HttpResponse, PortError>> {
-                let query = req.url.query().unwrap_or("");
-                let body = if query.contains("org.tangled.key.sshKey") {
-                    json!({
-                        "records": [
-                            { "value": { "publicKey": self.k1, "usages": ["auth"] } },
-                            { "value": { "publicKey": self.k_sign_only, "usages": ["sign"] } },
-                            { "value": { "publicKey": "not-valid" } },
-                        ]
-                    })
-                } else if query.contains("sh.tangled.publicKey") {
-                    json!({
-                        "records": [
-                            { "value": { "key": self.k1 } }, // duplicate of k1
-                            { "value": { "key": self.k2 } },
-                        ]
-                    })
-                } else {
-                    json!({ "records": [] })
-                };
-                let bytes = serde_json::to_vec(&body).unwrap();
-                Box::pin(async move {
-                    Ok(HttpResponse {
-                        status: StatusCode::OK,
-                        headers: HeaderMap::new(),
-                        body: Bytes::from(bytes),
-                    })
-                })
-            }
-        }
-
         let k1 = make_ed25519_line(1);
         let k2 = make_ed25519_line(2);
         let k_sign_only = make_ed25519_line(3);
 
-        let pds = MockPds {
-            k1: k1.clone(),
-            k2: k2.clone(),
-            k_sign_only,
-        };
+        let k1_handler = k1.clone();
+        let k2_handler = k2.clone();
+        let pds = prusik_testutil::MockHttpClient::with_handler(move |req| {
+            let query = req.url.query().unwrap_or("");
+            let body = if query.contains("org.tangled.key.sshKey") {
+                json!({
+                    "records": [
+                        { "value": { "publicKey": k1_handler, "usages": ["auth"] } },
+                        { "value": { "publicKey": k_sign_only, "usages": ["sign"] } },
+                        { "value": { "publicKey": "not-valid" } },
+                    ]
+                })
+            } else if query.contains("sh.tangled.publicKey") {
+                json!({
+                    "records": [
+                        { "value": { "key": k1_handler } }, // duplicate of k1
+                        { "value": { "key": k2_handler } },
+                    ]
+                })
+            } else {
+                json!({ "records": [] })
+            };
+            Ok(prusik_testutil::ok_json_response(&body))
+        });
+
         let keys = futures::executor::block_on(fetch_pds_ssh_keys(
             &pds,
             &Url::parse("https://pds.example.com").unwrap(),

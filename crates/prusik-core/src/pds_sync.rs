@@ -7,10 +7,7 @@ use bytes::Bytes;
 use cid::Cid;
 use http::{HeaderValue, StatusCode, header};
 use prusik_atrepo::{build as build_mst, car, export_repo_car};
-use prusik_ports::{
-    Clock, Entropy, FirehoseHub, HostedRepo, HttpClient, ObjectStore, RegistryStore, RepoMetaStore,
-    Signer,
-};
+use prusik_ports::{HostedRepo, PortError};
 use prusik_social::blob_object_key;
 use prusik_types::{BlobCid, RecordCollection, RecordRkey, RepoDid, Tid, Visibility, WireError};
 use serde_json::json;
@@ -53,17 +50,7 @@ fn atproto_blob_not_found() -> CoreError {
     ))
 }
 
-impl<O, M, R, F, H, C, E, S> KnotService<O, M, R, F, H, C, E, S>
-where
-    O: ObjectStore,
-    M: RepoMetaStore,
-    R: RegistryStore,
-    F: FirehoseHub,
-    H: HttpClient,
-    C: Clock,
-    E: Entropy,
-    S: Signer,
-{
+impl KnotService {
     pub(crate) fn is_knot_subject(&self, raw: &str) -> bool {
         raw == self.knot_id.as_str() || raw.eq_ignore_ascii_case(&self.config.hostname)
     }
@@ -106,8 +93,7 @@ where
             head.commit_bytes.as_ref(),
             &records,
             path_filter,
-        )
-        .map_err(|err| CoreError::new(WireError::internal(format!("CAR export: {err}"))))?;
+        )?;
         Ok(Bytes::from(bytes))
     }
 
@@ -338,10 +324,7 @@ where
             }
         }
         let root_cid = head.head.cid.cid();
-        let bytes =
-            car(root_cid, selected.iter().map(|(c, b)| (c, b.as_ref()))).map_err(|err| {
-                CoreError::new(WireError::internal(format!("CAR encode failed: {err}")))
-            })?;
+        let bytes = car(root_cid, selected.iter().map(|(c, b)| (c, b.as_ref())))?;
         let resp = CoreResponse::bytes(StatusCode::OK, "application/vnd.ipld.car", bytes);
         Ok(match link {
             Some(l) => Self::apply_link_headers(resp, &l),
@@ -394,21 +377,51 @@ where
         let cid = BlobCid::parse(&cid_raw)
             .ok_or_else(|| CoreError::new(WireError::invalid_request("invalid raw blob cid")))?;
         let key = blob_object_key(&repo.did, cid);
-        let bytes = self
+        let obj_meta = self
             .objects
-            .get(&key)
+            .head(&key)
             .await?
             .ok_or_else(atproto_blob_not_found)?;
 
-        let (content_type, nosniff, csp, cache_control) =
-            prusik_social::blobs::blob_download_headers(&bytes, repo.visibility);
-        let len = bytes.len();
-        let mut resp = CoreResponse::bytes(StatusCode::OK, content_type, bytes)
-            .with_static_header(header::X_CONTENT_TYPE_OPTIONS, nosniff)
-            .with_static_header(header::CONTENT_SECURITY_POLICY, csp)
+        let stored_mime = self
+            .meta
+            .get_blob_meta(&repo.did, cid)
+            .await?
+            .map(|m| m.mime_type)
+            .filter(|m| !m.trim().is_empty() && !prusik_social::blobs::is_html_mime(m));
+
+        let content_type = match stored_mime {
+            Some(mime) => mime,
+            None => {
+                let sniff_len = obj_meta.size.min(prusik_social::blobs::SNIFF_BYTES as u64);
+                let prefix = if sniff_len > 0 {
+                    match self.objects.get_range(&key, 0..sniff_len).await {
+                        Ok(bytes) => bytes,
+                        Err(PortError::NotFound(_)) => return Err(atproto_blob_not_found()),
+                        Err(err) => return Err(CoreError::from(err)),
+                    }
+                } else {
+                    Bytes::new()
+                };
+                prusik_social::blobs::sniff_mime(&prefix)
+                    .unwrap_or(prusik_social::blobs::OCTET_STREAM)
+                    .to_owned()
+            }
+        };
+
+        let cache_control = match repo.visibility {
+            Visibility::Public => "public, max-age=31536000, immutable",
+            Visibility::Private => "private, no-store",
+        };
+        let mut resp = CoreResponse::object_range(StatusCode::OK, &content_type, key, None, None)
+            .with_static_header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+            .with_static_header(
+                header::CONTENT_SECURITY_POLICY,
+                prusik_social::blobs::BLOB_CSP,
+            )
             .with_static_header(header::CACHE_CONTROL, cache_control);
         resp.headers
-            .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(obj_meta.size));
         Ok(match link {
             Some(l) => Self::apply_link_headers(resp, &l),
             None => resp,

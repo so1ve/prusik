@@ -4,9 +4,6 @@ use std::fmt::Write;
 
 use http::StatusCode;
 use prusik_atproto::knot_did_document;
-use prusik_ports::{
-    Clock, Entropy, FirehoseHub, HttpClient, ObjectStore, RegistryStore, RepoMetaStore, Signer,
-};
 use prusik_types::{Capability, Visibility, WireError};
 use serde::Serialize;
 
@@ -52,17 +49,7 @@ fn html_escape(input: &str) -> String {
     out
 }
 
-impl<O, M, R, F, H, C, E, S> KnotService<O, M, R, F, H, C, E, S>
-where
-    O: ObjectStore,
-    M: RepoMetaStore,
-    R: RegistryStore,
-    F: FirehoseHub,
-    H: HttpClient,
-    C: Clock,
-    E: Entropy,
-    S: Signer,
-{
+impl KnotService {
     /// `GET /` — minimal HTML homepage listing public hosted repositories and
     /// clone URLs.
     pub(crate) async fn handle_homepage(&self) -> CoreResponse {

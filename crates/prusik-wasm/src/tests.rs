@@ -2,37 +2,32 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use prusik_atproto::{K256Signer, mint_service_jwt};
+use prusik_atproto::{IdentityCache, K256Signer, mint_service_jwt, parse_service_jwt};
 use prusik_atrepo::{Ipld, commit_records, decode_car, decode_frame, encode, identity_frame};
+use prusik_core::{KnotConfig, KnotSettings, RuntimeProfile};
 use prusik_git::CompactionPolicy;
 use prusik_ports::{
-    BlobListPage, BlockRecord, BoxFuture, CompactionRequest, CompactionSummary, CompactionSwapTx,
-    ComputeOffload, FirehoseHub, HandoverRecord, HeavyIngestRequest, HeavyReadKind,
-    HeavyReadRequest, HostedRepo, ImportState, InviteCodeRecord, KeyReservation, ListPage,
-    MemberRecord, NotifyRegistration, ObjectMeta, OffloadedReceivePackResult, OutboxEntry,
-    PackLocation, PackMeta, PackState, PortError, PreparedPackSummary, PushCommitResult,
-    ReceivePackCaps, RefSnapshot, RefUpdate, RegistryStore, RemoteSyncAuth, RemoteSyncKind,
-    RemoteSyncRequest, RemoteSyncSummary, RepoGitSnapshot, RepoListPage, RepoMetaStore, RepoPatch,
-    SpaceLease, StoredBlobMeta, StoredRecord,
+    BoxFuture, Clock, CompactionRequest, CompactionSummary, CompactionSwapTx, FirehoseHub,
+    HostedRepo, HttpClient, HttpRequest, ListPage, ObjectMeta, OffloadedReceivePackResult,
+    OutboxEntry, PackLocation, PackMeta, PackState, PortError, PreparedPackSummary,
+    PushCommitResult, ReceivePackCaps, RefSnapshot, RefUpdate, RepoGitSnapshot, RepoListPage,
+    RepoMetaStore, StoredBlobMeta, StoredRecord,
 };
+use prusik_reads::ReadBudgets;
 use prusik_types::{
-    AccountDid, BlobCid, BranchName, ContributionPolicy, HandoverPhase, ImportStatusKind, KnotId,
-    ObjectFormat, ObjectKind, Oid, PackLimits, RecordBody, RecordCid, RecordCollection, RecordRkey,
-    RefName, RefTransition, RepoDid, RepoName, RepoPath, RepoRkey, ServiceDid, Sha256Digest,
-    StorageQuota, StorageUsage, Tid, UnixSeconds, Visibility,
+    AccountDid, BlobCid, BranchName, ContributionPolicy, ObjectFormat, ObjectKind, Oid, PackLimits,
+    RecordBody, RecordCid, RecordCollection, RecordRkey, RefName, RefTransition, RepoDid, RepoName,
+    RepoRkey, Sha256Digest, StorageQuota, Tid, UnixSeconds, Visibility,
 };
 
-use crate::adapters::{
-    BridgeComputeOffload, BridgeFirehoseHub, BridgeRegistryStore, BridgeRepoMetaStore,
-};
+use crate::adapters::BridgePorts;
 use crate::bridge::{HostBridge, RawHttpFetchResponse, parse_js_error_message};
-use crate::dto::{
-    ComputeReadResultDto, R2StreamSpec, RpcEnvelope, WasmHttpRequest, WasmKnotConfig, encode_b64,
-};
+use crate::dto::{R2StreamSpec, RpcEnvelope, WasmHttpRequest};
 use crate::{
     WasmPrepareStreamingOutcome, build_car_bytes, execute_commit_streaming_receive_pack,
-    execute_http, execute_prepare_streaming_receive_pack, execute_run_compaction,
-    make_error_frame_bytes, make_info_frame_bytes, parse_firehose_cursor_str, parse_signing_key,
+    execute_http, execute_http_with_identity_cache, execute_prepare_streaming_receive_pack,
+    execute_run_compaction, execute_sign_service_jwt, make_error_frame_bytes,
+    make_info_frame_bytes, parse_firehose_cursor_str, parse_signing_key,
     stamp_firehose_frame_bytes,
 };
 
@@ -69,11 +64,17 @@ struct MockState {
     objects: BTreeMap<String, Bytes>,
     r2_get_calls: Vec<String>,
     r2_range_calls: Vec<(String, u64, u64)>,
+    r2_deletes: Vec<String>,
     repos: BTreeMap<String, HostedRepo>,
     outbox: BTreeMap<String, Vec<OutboxEntry>>,
     delivered_revs: Vec<(String, String)>,
     firehose_frames: Vec<(String, String, String)>,
     next_seq: i64,
+    plc_docs: BTreeMap<String, String>,
+    http_req_jsons: Vec<String>,
+    rpc_calls: Vec<(String, String)>,
+    rng_counter: u8,
+    compute_enabled: bool,
 }
 
 #[derive(Clone, Default)]
@@ -82,6 +83,12 @@ struct MockHostBridge {
 }
 
 impl MockHostBridge {
+    fn with_compute(enabled: bool) -> Self {
+        let bridge = Self::default();
+        bridge.state.lock().unwrap().compute_enabled = enabled;
+        bridge
+    }
+
     fn put_object(&self, key: &str, bytes: Bytes) {
         self.state
             .lock()
@@ -106,6 +113,30 @@ impl MockHostBridge {
             .entry(repo_did.to_owned())
             .or_default()
             .push(entry);
+    }
+
+    fn insert_plc_actor(&self, did: &str, handle: &str, signer: &K256Signer) {
+        let doc = serde_json::json!({
+            "id": did,
+            "alsoKnownAs": [format!("at://{handle}")],
+            "verificationMethod": [{
+                "id": format!("{did}#atproto"),
+                "type": "Multikey",
+                "controller": did,
+                "publicKeyMultibase": signer.multikey(),
+            }],
+            "service": [{
+                "id": "#atproto_pds",
+                "type": "AtprotoPersonalDataServer",
+                "serviceEndpoint": "https://pds.example.com",
+            }]
+        })
+        .to_string();
+        self.state
+            .lock()
+            .unwrap()
+            .plc_docs
+            .insert(did.to_owned(), doc);
     }
 }
 
@@ -169,6 +200,7 @@ impl HostBridge for MockHostBridge {
         let mut guard = self.state.lock().unwrap();
         for key in keys {
             guard.objects.remove(&key);
+            guard.r2_deletes.push(key);
         }
         Box::pin(async { Ok(()) })
     }
@@ -217,10 +249,66 @@ impl HostBridge for MockHostBridge {
         payload_json: String,
     ) -> BoxFuture<'a, Result<String, PortError>> {
         let mut guard = self.state.lock().unwrap();
+        guard
+            .rpc_calls
+            .push((format!("repo:{method}"), payload_json.clone()));
         let response = match method {
             "getRepo" => {
                 let repo = guard.repos.get(repo_did).cloned();
                 serde_json::to_string(&RpcEnvelope::Ok(repo)).unwrap()
+            }
+            "getBlobMeta" => {
+                let none: Option<StoredBlobMeta> = None;
+                serde_json::to_string(&RpcEnvelope::Ok(none)).unwrap()
+            }
+            "listRefs" => {
+                let snap = RefSnapshot {
+                    default_branch: BranchName::new("main").unwrap(),
+                    refs: BTreeMap::new(),
+                };
+                serde_json::to_string(&RpcEnvelope::Ok(snap)).unwrap()
+            }
+            "listPacks" | "listPackHeaders" | "listRecordCids" | "allRecords" => {
+                let empty: Vec<serde_json::Value> = Vec::new();
+                serde_json::to_string(&RpcEnvelope::Ok(empty)).unwrap()
+            }
+            "head" => {
+                let none: Option<serde_json::Value> = None;
+                serde_json::to_string(&RpcEnvelope::Ok(none)).unwrap()
+            }
+            "exportGitSnapshot" => {
+                let snap = RepoGitSnapshot {
+                    object_format: ObjectFormat::Sha256,
+                    default_branch: Some(BranchName::new("main").unwrap()),
+                    refs: BTreeMap::new(),
+                    packs: vec![PackMeta {
+                        pack_id: "l0-inline".to_owned(),
+                        level: 0,
+                        byte_size: 8,
+                        object_count: 1,
+                        inline_bytes: Some(Bytes::from_static(b"PACK\x00\x00\x00\x02")),
+                        state: PackState::Active,
+                        created_at_secs: 1_700_000_000,
+                    }],
+                    objects: Vec::new(),
+                    commits: Vec::new(),
+                };
+                serde_json::to_string(&RpcEnvelope::Ok(snap)).unwrap()
+            }
+            "commitPush" => {
+                let res = PushCommitResult {
+                    refs: RefSnapshot {
+                        default_branch: BranchName::new("main").unwrap(),
+                        refs: BTreeMap::new(),
+                    },
+                    commit_head: None,
+                };
+                serde_json::to_string(&RpcEnvelope::Ok(res)).unwrap()
+            }
+            "applyCompaction" => serde_json::to_string(&RpcEnvelope::Ok(())).unwrap(),
+            "storageUsage" => {
+                serde_json::to_string(&RpcEnvelope::Ok(prusik_types::StorageUsage::default()))
+                    .unwrap()
             }
             "outboxPending" => {
                 let entries: Vec<OutboxEntry> = guard
@@ -261,7 +349,10 @@ impl HostBridge for MockHostBridge {
         method: &'a str,
         payload_json: String,
     ) -> BoxFuture<'a, Result<String, PortError>> {
-        let guard = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap();
+        guard
+            .rpc_calls
+            .push((format!("registry:{method}"), payload_json.clone()));
         let response = match method {
             "getRepo" => {
                 let val: serde_json::Value = serde_json::from_str(&payload_json).unwrap();
@@ -277,6 +368,9 @@ impl HostBridge for MockHostBridge {
                 }))
                 .unwrap()
             }
+            "isBlocked" => serde_json::to_string(&RpcEnvelope::Ok(false)).unwrap(),
+            "updateRepoStorageBytes" => serde_json::to_string(&RpcEnvelope::Ok(())).unwrap(),
+            "ownerStorageBytes" => serde_json::to_string(&RpcEnvelope::Ok(0u64)).unwrap(),
             other => serde_json::to_string(&RpcEnvelope::<()>::Err(PortError::Unsupported(
                 format!("unhandled mock registryRpc: {other}"),
             )))
@@ -315,12 +409,76 @@ impl HostBridge for MockHostBridge {
         Box::pin(async move { Ok(response) })
     }
 
+    fn has_compute_rpc(&self) -> bool {
+        self.state.lock().unwrap().compute_enabled
+    }
+
+    fn compute_rpc<'a>(
+        &'a self,
+        method: &'a str,
+        payload_json: String,
+    ) -> BoxFuture<'a, Result<String, PortError>> {
+        let mut guard = self.state.lock().unwrap();
+        guard
+            .rpc_calls
+            .push((format!("compute:{method}"), payload_json));
+        let resp = match method {
+            "runCompaction" => serde_json::to_string(&RpcEnvelope::Ok(CompactionSummary {
+                new_pack_id: Some("l1-offload".to_owned()),
+                packs_merged: 1,
+                packs_retired: 1,
+                objects_kept: 1,
+                objects_pruned: 0,
+                bytes_written: 1_024,
+                bytes_reclaimed: 0,
+                swap_tx: Some(CompactionSwapTx {
+                    new_pack: PackMeta {
+                        pack_id: "l1-offload".to_owned(),
+                        level: 1,
+                        byte_size: 1_024,
+                        object_count: 1,
+                        inline_bytes: None,
+                        state: PackState::Active,
+                        created_at_secs: 1_700_000_000,
+                    },
+                    new_objects: Vec::new(),
+                    retire_pack_ids: vec!["l0-inline".to_owned()],
+                    retiring_at: UnixSeconds::new(1_700_000_900),
+                }),
+            }))
+            .unwrap(),
+            other => serde_json::to_string(&RpcEnvelope::<()>::Err(PortError::Unsupported(
+                format!("unhandled mock computeRpc: {other}"),
+            )))
+            .unwrap(),
+        };
+        Box::pin(async move { Ok(resp) })
+    }
+
     fn http_fetch<'a>(
         &'a self,
-        _req_json: String,
+        req_json: String,
         _body: Bytes,
     ) -> BoxFuture<'a, Result<RawHttpFetchResponse, PortError>> {
-        Box::pin(async { Err(PortError::Unsupported("no outbound HTTP in mock".into())) })
+        let mut guard = self.state.lock().unwrap();
+        guard.http_req_jsons.push(req_json.clone());
+        let req: serde_json::Value = serde_json::from_str(&req_json).unwrap();
+        let url = req["url"].as_str().unwrap_or("").to_owned();
+        let found = guard
+            .plc_docs
+            .iter()
+            .find(|(did, _)| url.ends_with(did.as_str()))
+            .map(|(_, doc)| doc.clone());
+        Box::pin(async move {
+            match found {
+                Some(body) => Ok(RawHttpFetchResponse {
+                    status: 200,
+                    headers_json: "[[\"content-type\",\"application/json\"]]".to_owned(),
+                    body: Bytes::from(body),
+                }),
+                None => Err(PortError::NotFound(url)),
+            }
+        })
     }
 
     fn now_unix_micros(&self) -> u64 {
@@ -328,8 +486,11 @@ impl HostBridge for MockHostBridge {
     }
 
     fn random_bytes(&self, dest: &mut [u8]) -> Result<(), PortError> {
+        let mut guard = self.state.lock().unwrap();
+        guard.rng_counter = guard.rng_counter.wrapping_add(1);
+        let seed = guard.rng_counter;
         for (i, slot) in dest.iter_mut().enumerate() {
-            *slot = (i as u8).wrapping_add(1);
+            *slot = seed.wrapping_add(i as u8);
         }
         Ok(())
     }
@@ -338,24 +499,37 @@ impl HostBridge for MockHostBridge {
 #[test]
 fn wasm_config_defaults_to_wasm_fast_path_and_supports_overrides() {
     let raw = test_config_json();
-    let cfg = serde_json::from_str::<WasmKnotConfig>(&raw)
-        .unwrap()
-        .into_knot_config()
-        .unwrap();
+    let settings = KnotSettings::from_json_for_profile(&raw, RuntimeProfile::Wasm).unwrap();
+    let cfg = KnotConfig::from_settings(settings).unwrap();
     assert_eq!(cfg.pack_limits, PackLimits::wasm_fast_path());
+    assert_eq!(cfg.read_budgets, ReadBudgets::wasm_fast_path());
+    assert_eq!(cfg.default_object_format, ObjectFormat::Sha256);
+    assert_eq!(cfg.runtime_profile, RuntimeProfile::Wasm);
     assert_eq!(cfg.hostname, "knot.example.com");
 
     let custom = serde_json::json!({
         "hostname": "knot.example.com",
         "service_url": "https://knot.example.com",
         "pack_limits": { "max_pack_bytes": 16777216 },
-        "read_budgets": { "blame_timeout_micros": null, "max_blame_steps": 500 }
+        "read_budgets": { "blame_timeout_micros": null, "max_blame_steps": 500 },
+        "storage_quota": {
+            "max_repo_bytes": 10_485_760,
+            "max_owner_bytes": 104_857_600
+        },
+        "legacy_admin_secret": "admin-secret",
+        "trusted_indexers": ["did:web:indexer.example.com"],
+        "compute_offload_threshold_bytes": 2_097_152,
+        "compute_offload_enabled": true,
+        "compaction_policy": {
+            "min_l0_packs": 8,
+            "max_l0_bytes": 16_777_216,
+            "retire_grace_secs": 600
+        }
     })
     .to_string();
-    let cfg2 = serde_json::from_str::<WasmKnotConfig>(&custom)
-        .unwrap()
-        .into_knot_config()
-        .unwrap();
+    let settings2 = KnotSettings::from_json_for_profile(&custom, RuntimeProfile::Wasm).unwrap();
+    assert!(settings2.compute_offload_enabled);
+    let cfg2 = KnotConfig::from_settings(settings2).unwrap();
     assert_eq!(cfg2.pack_limits.max_pack_bytes, 16 * 1024 * 1024);
     assert_eq!(
         cfg2.pack_limits.max_objects,
@@ -363,32 +537,38 @@ fn wasm_config_defaults_to_wasm_fast_path_and_supports_overrides() {
     );
     assert_eq!(cfg2.read_budgets.blame_timeout_micros, None);
     assert_eq!(cfg2.read_budgets.max_blame_steps, 500);
+    assert_eq!(
+        cfg2.storage_quota,
+        StorageQuota {
+            max_repo_bytes: Some(10_485_760),
+            max_owner_bytes: Some(104_857_600),
+        }
+    );
+    assert_eq!(cfg2.legacy_admin_secret.as_deref(), Some("admin-secret"));
+    assert_eq!(cfg2.trusted_indexers.len(), 1);
+    assert_eq!(cfg2.compute_offload_threshold_bytes, 2_097_152);
+    assert_eq!(
+        cfg2.compaction_policy,
+        CompactionPolicy {
+            min_l0_packs: 8,
+            max_l0_bytes: 16_777_216,
+            retire_grace_secs: 600,
+        }
+    );
 }
 
 #[test]
-fn port_error_dto_and_js_error_parser_round_trip() {
+fn rpc_envelope_and_js_error_parser_map_wire_errors() {
     let cid = RecordBody::from_cbor(&"v1").unwrap().cid();
-    let errors = [
+    for err in [
         PortError::NotFound("missing".into()),
-        PortError::AlreadyExists("dup".into()),
-        PortError::CasConflict("ref moved".into()),
         PortError::InvalidSwap {
             uri: "at://did:plc:repo/org.tangled.track.ticket/1".into(),
             current_cid: cid,
             message: "stale".into(),
         },
-        PortError::InvalidInput("bad".into()),
-        PortError::QuotaExceeded("full".into()),
-        PortError::Unauthorized("denied".into()),
-        PortError::Unavailable("down".into()),
-        PortError::Timeout("slow".into()),
-        PortError::BlockedHost("127.0.0.1".into()),
         PortError::TooLarge { limit: 1024 },
-        PortError::Unsupported("nope".into()),
-        PortError::Corrupt("broken".into()),
-        PortError::Internal("oops".into()),
-    ];
-    for err in errors {
+    ] {
         let env: RpcEnvelope<()> = RpcEnvelope::Err(err.clone());
         let json = serde_json::to_string(&env).unwrap();
         let parsed: RpcEnvelope<()> = serde_json::from_str(&json).unwrap();
@@ -406,44 +586,6 @@ fn port_error_dto_and_js_error_parser_round_trip() {
         parse_js_error_message("BLOCKED_HOST: private ip"),
         PortError::BlockedHost("private ip".into())
     );
-}
-
-#[test]
-fn repo_patch_and_blob_cid_dtos_serialize_cleanly() {
-    let keep: RepoPatch = serde_json::from_str(r#"{"visibility":"private"}"#).unwrap();
-    assert_eq!(keep.description, None);
-    assert_eq!(keep.visibility, Some(Visibility::Private));
-
-    let clear: RepoPatch = serde_json::from_str(r#"{"description":null}"#).unwrap();
-    assert_eq!(clear.description, Some(None));
-
-    let set: RepoPatch = serde_json::from_str(r#"{"description":"hello"}"#).unwrap();
-    assert_eq!(set.description, Some(Some("hello".to_owned())));
-
-    let patch_json = serde_json::to_string(&RepoPatch {
-        description: Some(None),
-        ..RepoPatch::default()
-    })
-    .unwrap();
-    assert_eq!(patch_json, r#"{"description":null}"#);
-
-    let blob_cid = BlobCid::from_bytes(b"hello blob");
-    let blob_meta = StoredBlobMeta {
-        cid: blob_cid,
-        mime_type: "text/plain".into(),
-        size: 10,
-        rev: None,
-        created_at_secs: 42,
-    };
-    let blob_val = serde_json::to_value(&blob_meta).unwrap();
-    assert_eq!(blob_val["cid"], serde_json::json!(blob_cid.to_string()));
-
-    let page_json = serde_json::json!({
-        "cids": [blob_cid.to_string()],
-        "next_cursor": null,
-    });
-    let page: BlobListPage = serde_json::from_value(page_json).unwrap();
-    assert_eq!(page.cids, vec![blob_cid]);
 }
 
 #[test]
@@ -471,13 +613,13 @@ fn build_car_produces_valid_full_and_proof_cars() {
             collection: RecordCollection::new("org.tangled.track.ticket").unwrap(),
             rkey: RecordRkey::new("1").unwrap(),
             cid: cid_a,
-            body: Bytes::from(rec_a.clone()),
+            body: Bytes::from(rec_a),
         },
         StoredRecord {
             collection: RecordCollection::new("org.tangled.track.ticket").unwrap(),
             rkey: RecordRkey::new("2").unwrap(),
             cid: cid_b,
-            body: Bytes::from(rec_b.clone()),
+            body: Bytes::from(rec_b),
         },
     ])
     .unwrap();
@@ -543,8 +685,6 @@ fn handle_http_streams_atproto_blobs_and_lfs_objects_zero_copy() {
     let repo = sample_hosted_repo("did:plc:repo1234567890abcdef", Visibility::Public);
     bridge.insert_repo(repo.clone());
 
-    // 1. ATProto sync.getBlob (> 512 bytes PNG) defers full download to R2
-    //    streaming while preserving sniffed image/png and true Content-Length.
     let mut png_blob = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     png_blob.resize(2048, 0xAB);
     let blob_cid = BlobCid::from_bytes(&png_blob);
@@ -564,16 +704,13 @@ fn handle_http_streams_atproto_blobs_and_lfs_objects_zero_copy() {
             Vec::new(),
             &test_config_json(),
             TEST_SIGNING_KEY_HEX,
-            Arc::clone(&bridge),
+            Arc::clone(&bridge) as Arc<dyn HostBridge>,
         )
         .await
         .unwrap();
 
         assert_eq!(outcome.status, 200);
-        assert!(
-            outcome.body.is_empty(),
-            "zero-copy R2 stream should not duplicate body bytes"
-        );
+        assert!(outcome.body.is_empty());
         let stream: R2StreamSpec =
             serde_json::from_str(outcome.r2_stream_json.as_deref().unwrap()).unwrap();
         assert_eq!(
@@ -602,15 +739,12 @@ fn handle_http_streams_atproto_blobs_and_lfs_objects_zero_copy() {
 
         {
             let state = bridge.state.lock().unwrap();
-            assert!(
-                state.r2_get_calls.is_empty(),
-                "full r2Get must not run for deferred blob downloads"
-            );
+            assert!(state.r2_get_calls.is_empty());
             assert_eq!(state.r2_range_calls, vec![(blob_key.clone(), 0, 512)]);
         }
 
-        // 2. Git LFS object: full GET (200), Range GET (206), If-None-Match
-        //    (304), and HEAD (no stream).
+        // Git LFS object: full GET (200), Range GET (206), If-None-Match
+        // (304), and HEAD (no stream).
         let lfs_bytes = Bytes::from(vec![0x5Au8; 100]);
         let lfs_oid = Sha256Digest::hash(&lfs_bytes).to_hex();
         let lfs_key = format!("lfs/{}/{lfs_oid}", repo.did);
@@ -628,16 +762,15 @@ fn handle_http_streams_atproto_blobs_and_lfs_objects_zero_copy() {
             Vec::new(),
             &test_config_json(),
             TEST_SIGNING_KEY_HEX,
-            Arc::clone(&bridge),
+            Arc::clone(&bridge) as Arc<dyn HostBridge>,
         )
         .await
         .unwrap();
         assert_eq!(lfs_get.status, 200);
         assert!(lfs_get.body.is_empty());
-        let lfs_stream: R2StreamSpec =
-            serde_json::from_str(lfs_get.r2_stream_json.as_deref().unwrap()).unwrap();
         assert_eq!(
-            lfs_stream,
+            serde_json::from_str::<R2StreamSpec>(lfs_get.r2_stream_json.as_deref().unwrap())
+                .unwrap(),
             R2StreamSpec {
                 key: lfs_key.clone(),
                 offset: None,
@@ -656,18 +789,17 @@ fn handle_http_streams_atproto_blobs_and_lfs_objects_zero_copy() {
             Vec::new(),
             &test_config_json(),
             TEST_SIGNING_KEY_HEX,
-            Arc::clone(&bridge),
+            Arc::clone(&bridge) as Arc<dyn HostBridge>,
         )
         .await
         .unwrap();
         assert_eq!(lfs_range.status, 206);
         assert!(lfs_range.body.is_empty());
-        let range_stream: R2StreamSpec =
-            serde_json::from_str(lfs_range.r2_stream_json.as_deref().unwrap()).unwrap();
         assert_eq!(
-            range_stream,
+            serde_json::from_str::<R2StreamSpec>(lfs_range.r2_stream_json.as_deref().unwrap())
+                .unwrap(),
             R2StreamSpec {
-                key: lfs_key.clone(),
+                key: lfs_key,
                 offset: Some(10),
                 length: Some(20),
             }
@@ -684,7 +816,7 @@ fn handle_http_streams_atproto_blobs_and_lfs_objects_zero_copy() {
             Vec::new(),
             &test_config_json(),
             TEST_SIGNING_KEY_HEX,
-            Arc::clone(&bridge),
+            Arc::clone(&bridge) as Arc<dyn HostBridge>,
         )
         .await
         .unwrap();
@@ -702,7 +834,7 @@ fn handle_http_streams_atproto_blobs_and_lfs_objects_zero_copy() {
             Vec::new(),
             &test_config_json(),
             TEST_SIGNING_KEY_HEX,
-            Arc::clone(&bridge),
+            Arc::clone(&bridge) as Arc<dyn HostBridge>,
         )
         .await
         .unwrap();
@@ -745,19 +877,19 @@ fn outbox_and_firehose_adapters_deliver_only_public_frames_and_mark_them_done() 
     );
 
     futures::executor::block_on(async {
-        let meta = BridgeRepoMetaStore::new(Arc::clone(&bridge));
-        let firehose = BridgeFirehoseHub::new(Arc::clone(&bridge));
-        let pending = meta.outbox_pending(&repo_did, 10).await.unwrap();
+        let ports = BridgePorts::new(Arc::clone(&bridge) as Arc<dyn HostBridge>);
+        let pending = ports.outbox_pending(&repo_did, 10).await.unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].rev, rev_pub);
 
         for entry in pending {
-            let seq = firehose
+            let seq = ports
                 .deliver_public_frame(&entry.repo_did, &entry.rev, entry.frame)
                 .await
                 .unwrap();
             assert_eq!(seq, 1);
-            meta.mark_outbox_delivered(&repo_did, &entry.rev)
+            ports
+                .mark_outbox_delivered(&repo_did, &entry.rev)
                 .await
                 .unwrap();
         }
@@ -773,677 +905,122 @@ fn outbox_and_firehose_adapters_deliver_only_public_frames_and_mark_them_done() 
 }
 
 #[test]
-fn wasm_config_m3_fields_and_compaction_swap_dto_round_trip() {
-    let raw = serde_json::json!({
-        "hostname": "knot.example.com",
-        "service_url": "https://knot.example.com",
-        "storage_quota": {
-            "max_repo_bytes": 10_485_760,
-            "max_owner_bytes": 104_857_600
-        },
-        "legacy_admin_secret": "admin-secret",
-        "trusted_indexers": ["did:web:indexer.example.com"],
-        "compute_offload_threshold_bytes": 2_097_152,
-        "compute_offload_enabled": true,
-        "compaction_policy": {
-            "min_l0_packs": 8,
-            "max_l0_bytes": 16_777_216,
-            "retire_grace_secs": 600
-        }
-    })
-    .to_string();
-    let parsed: WasmKnotConfig = serde_json::from_str(&raw).unwrap();
-    assert!(parsed.compute_offload_enabled);
-    let knot_cfg = parsed.into_knot_config().unwrap();
+fn http_client_adapter_forwards_optional_max_response_bytes() {
+    let bridge = Arc::new(MockHostBridge::default());
+    let ports = BridgePorts::new(Arc::clone(&bridge) as Arc<dyn HostBridge>);
+    let url = url::Url::parse("https://git.example.com/repo.git/git-upload-pack").unwrap();
+
+    futures::executor::block_on(async {
+        let _ = ports
+            .execute(HttpRequest::get(url.clone()).with_max_response_bytes(48 * 1024 * 1024))
+            .await;
+        let _ = ports.execute(HttpRequest::get(url)).await;
+    });
+
+    let recorded = &bridge.state.lock().unwrap().http_req_jsons;
+    let first: serde_json::Value = serde_json::from_str(&recorded[0]).unwrap();
+    let second: serde_json::Value = serde_json::from_str(&recorded[1]).unwrap();
     assert_eq!(
-        knot_cfg.storage_quota,
-        StorageQuota {
-            max_repo_bytes: Some(10_485_760),
-            max_owner_bytes: Some(104_857_600),
-        }
+        first["max_response_bytes"],
+        serde_json::json!(48 * 1024 * 1024)
     );
-    assert_eq!(
-        knot_cfg.legacy_admin_secret.as_deref(),
-        Some("admin-secret")
-    );
-    assert_eq!(knot_cfg.trusted_indexers.len(), 1);
-    assert_eq!(knot_cfg.compute_offload_threshold_bytes, 2_097_152);
-    assert_eq!(
-        knot_cfg.compaction_policy,
-        CompactionPolicy {
-            min_l0_packs: 8,
-            max_l0_bytes: 16_777_216,
-            retire_grace_secs: 600,
-        }
-    );
-
-    let oid = Oid::from_hex(&"a".repeat(40)).unwrap();
-    let swap = CompactionSwapTx {
-        new_pack: PackMeta {
-            pack_id: "l1-001".to_owned(),
-            level: 1,
-            byte_size: 16,
-            object_count: 1,
-            inline_bytes: Some(Bytes::from_static(b"PACK\x00\x00\x00\x02")),
-            state: PackState::Active,
-            created_at_secs: 1_700_000_000,
-        },
-        new_objects: vec![PackLocation {
-            oid,
-            kind: ObjectKind::Blob,
-            pack_id: "l1-001".to_owned(),
-            pack_offset: 12,
-            compressed_len: 4,
-            uncompressed_len: 10,
-            delta_base: None,
-        }],
-        retire_pack_ids: vec!["l0-1".to_owned(), "l0-2".to_owned()],
-        retiring_at: UnixSeconds::new(1_700_000_900),
-    };
-    let json = serde_json::to_string(&swap).unwrap();
-    assert!(json.contains("\"inline_bytes\":\"UEFDSwAAAAI=\""));
-    let back: CompactionSwapTx = serde_json::from_str(&json).unwrap();
-    assert_eq!(back, swap);
-}
-
-struct M3RpcRecorderBridge {
-    compute_enabled: bool,
-    calls: Arc<Mutex<Vec<(String, String)>>>,
-    r2_puts: Arc<Mutex<BTreeMap<String, Bytes>>>,
-    plc_docs: Arc<Mutex<BTreeMap<String, String>>>,
-}
-
-impl M3RpcRecorderBridge {
-    fn new(compute_enabled: bool) -> Self {
-        Self {
-            compute_enabled,
-            calls: Arc::new(Mutex::new(Vec::new())),
-            r2_puts: Arc::new(Mutex::new(BTreeMap::new())),
-            plc_docs: Arc::new(Mutex::new(BTreeMap::new())),
-        }
-    }
-}
-
-impl HostBridge for M3RpcRecorderBridge {
-    fn r2_head<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, Result<Option<String>, PortError>> {
-        Box::pin(async { Ok(None) })
-    }
-    fn r2_get<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
-        Box::pin(async { Ok(None) })
-    }
-    fn r2_get_range<'a>(
-        &'a self,
-        _key: &'a str,
-        _start: u64,
-        _end: u64,
-    ) -> BoxFuture<'a, Result<Bytes, PortError>> {
-        Box::pin(async { Ok(Bytes::new()) })
-    }
-    fn r2_put<'a>(
-        &'a self,
-        key: &'a str,
-        body: Bytes,
-        _opts_json: String,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        self.r2_puts.lock().unwrap().insert(key.to_owned(), body);
-        Box::pin(async { Ok(()) })
-    }
-    fn r2_delete_batch<'a>(&'a self, _keys_json: String) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async { Ok(()) })
-    }
-    fn r2_list<'a>(
-        &'a self,
-        _prefix: &'a str,
-        _cursor: Option<&'a str>,
-        _limit: u32,
-    ) -> BoxFuture<'a, Result<String, PortError>> {
-        Box::pin(async { Ok(serde_json::to_string(&ListPage::default()).unwrap()) })
-    }
-    fn r2_presign<'a>(
-        &'a self,
-        _req_json: String,
-    ) -> BoxFuture<'a, Result<Option<String>, PortError>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    fn repo_rpc<'a>(
-        &'a self,
-        repo_did: &'a str,
-        method: &'a str,
-        payload_json: String,
-    ) -> BoxFuture<'a, Result<String, PortError>> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((format!("repo:{method}"), payload_json.clone()));
-        let resp = match method {
-            "getRepo" => {
-                let repo = sample_hosted_repo(repo_did, Visibility::Public);
-                serde_json::to_string(&RpcEnvelope::Ok(Some(repo))).unwrap()
-            }
-            "listPacks" | "allRecords" => {
-                let empty: Vec<serde_json::Value> = Vec::new();
-                serde_json::to_string(&RpcEnvelope::Ok(empty)).unwrap()
-            }
-            "exportGitSnapshot" => {
-                let snap = RepoGitSnapshot {
-                    object_format: ObjectFormat::Sha256,
-                    default_branch: Some(BranchName::new("main").unwrap()),
-                    refs: BTreeMap::new(),
-                    packs: vec![PackMeta {
-                        pack_id: "l0-inline".to_owned(),
-                        level: 0,
-                        byte_size: 8,
-                        object_count: 1,
-                        inline_bytes: Some(Bytes::from_static(b"PACK\x00\x00\x00\x02")),
-                        state: PackState::Active,
-                        created_at_secs: 1_700_000_000,
-                    }],
-                    objects: Vec::new(),
-                    commits: Vec::new(),
-                };
-                serde_json::to_string(&RpcEnvelope::Ok(snap)).unwrap()
-            }
-            "listRefs" => {
-                let snap = RefSnapshot {
-                    default_branch: BranchName::new("main").unwrap(),
-                    refs: BTreeMap::new(),
-                };
-                serde_json::to_string(&RpcEnvelope::Ok(snap)).unwrap()
-            }
-            "head" => {
-                let none: Option<serde_json::Value> = None;
-                serde_json::to_string(&RpcEnvelope::Ok(none)).unwrap()
-            }
-            "commitPush" => {
-                let res = PushCommitResult {
-                    refs: RefSnapshot {
-                        default_branch: BranchName::new("main").unwrap(),
-                        refs: BTreeMap::new(),
-                    },
-                    commit_head: None,
-                };
-                serde_json::to_string(&RpcEnvelope::Ok(res)).unwrap()
-            }
-            "upsertLease" => {
-                let mut lease: SpaceLease = serde_json::from_str(&payload_json).unwrap();
-                lease.lease_version = 7;
-                serde_json::to_string(&RpcEnvelope::Ok(lease)).unwrap()
-            }
-            "listLeases" => {
-                let empty: Vec<SpaceLease> = Vec::new();
-                serde_json::to_string(&RpcEnvelope::Ok(empty)).unwrap()
-            }
-            "revokeExpiredLeases" => serde_json::to_string(&RpcEnvelope::Ok(2u64)).unwrap(),
-            "getImportState" => {
-                let none: Option<ImportState> = None;
-                serde_json::to_string(&RpcEnvelope::Ok(none)).unwrap()
-            }
-            "getHandover" => {
-                let none: Option<HandoverRecord> = None;
-                serde_json::to_string(&RpcEnvelope::Ok(none)).unwrap()
-            }
-            "storageUsage" => serde_json::to_string(&RpcEnvelope::Ok(StorageUsage {
-                pack_bytes: 100,
-                lfs_bytes: 200,
-                blob_bytes: 300,
-            }))
-            .unwrap(),
-            "putImportState"
-            | "putHandover"
-            | "applyCompaction"
-            | "recordLfsObject"
-            | "deleteLfsObject"
-            | "markOutboxDelivered" => serde_json::to_string(&RpcEnvelope::Ok(())).unwrap(),
-            other => panic!("unexpected repo_rpc: {other}"),
-        };
-        Box::pin(async move { Ok(resp) })
-    }
-
-    fn registry_rpc<'a>(
-        &'a self,
-        method: &'a str,
-        payload_json: String,
-    ) -> BoxFuture<'a, Result<String, PortError>> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((format!("registry:{method}"), payload_json.clone()));
-        let resp = match method {
-            "getRepo" => {
-                let val: serde_json::Value = serde_json::from_str(&payload_json).unwrap();
-                let did = val["did"].as_str().unwrap();
-                let repo = sample_hosted_repo(did, Visibility::Public);
-                serde_json::to_string(&RpcEnvelope::Ok(Some(repo))).unwrap()
-            }
-            "createInviteCode"
-            | "addMember"
-            | "removeMember"
-            | "blockAccount"
-            | "unblockAccount"
-            | "putReservation"
-            | "updateRepoStorageBytes" => serde_json::to_string(&RpcEnvelope::Ok(())).unwrap(),
-            "redeemInviteCode" => {
-                let val: serde_json::Value = serde_json::from_str(&payload_json).unwrap();
-                let rec = InviteCodeRecord {
-                    code: val["code"].as_str().unwrap().to_owned(),
-                    created_by: AccountDid::new("did:plc:admin").unwrap(),
-                    created_at: UnixSeconds::new(1_700_000_000),
-                    expires_at: None,
-                    max_uses: 1,
-                    uses: 1,
-                    revoked: false,
-                };
-                serde_json::to_string(&RpcEnvelope::Ok(rec)).unwrap()
-            }
-            "listInviteCodes" => {
-                let empty: Vec<InviteCodeRecord> = Vec::new();
-                serde_json::to_string(&RpcEnvelope::Ok(empty)).unwrap()
-            }
-            "isMember" | "registerNotify" => serde_json::to_string(&RpcEnvelope::Ok(true)).unwrap(),
-            "isBlocked" => serde_json::to_string(&RpcEnvelope::Ok(false)).unwrap(),
-            "listMembers" => {
-                let empty: Vec<MemberRecord> = Vec::new();
-                serde_json::to_string(&RpcEnvelope::Ok(empty)).unwrap()
-            }
-            "listBlocked" => {
-                let empty: Vec<BlockRecord> = Vec::new();
-                serde_json::to_string(&RpcEnvelope::Ok(empty)).unwrap()
-            }
-            "takeReservation" | "getReservation" => {
-                let none: Option<KeyReservation> = None;
-                serde_json::to_string(&RpcEnvelope::Ok(none)).unwrap()
-            }
-            "listNotifyTargets" => {
-                let empty: Vec<NotifyRegistration> = Vec::new();
-                serde_json::to_string(&RpcEnvelope::Ok(empty)).unwrap()
-            }
-            "ownerStorageBytes" => serde_json::to_string(&RpcEnvelope::Ok(4_096u64)).unwrap(),
-            other => panic!("unexpected registry_rpc: {other}"),
-        };
-        Box::pin(async move { Ok(resp) })
-    }
-
-    fn firehose_rpc<'a>(
-        &'a self,
-        _method: &'a str,
-        _payload_json: String,
-    ) -> BoxFuture<'a, Result<String, PortError>> {
-        Box::pin(async { Ok(serde_json::to_string(&RpcEnvelope::Ok(0i64)).unwrap()) })
-    }
-
-    fn http_fetch<'a>(
-        &'a self,
-        req_json: String,
-        _body: Bytes,
-    ) -> BoxFuture<'a, Result<RawHttpFetchResponse, PortError>> {
-        let req: serde_json::Value = serde_json::from_str(&req_json).unwrap();
-        let url = req["url"].as_str().unwrap_or("");
-        let doc = self
-            .plc_docs
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(did, _)| url.ends_with(did.as_str()))
-            .map(|(_, body)| body.clone());
-        Box::pin(async move {
-            match doc {
-                Some(body) => Ok(RawHttpFetchResponse {
-                    status: 200,
-                    headers_json: "[[\"content-type\",\"application/json\"]]".to_owned(),
-                    body: Bytes::from(body),
-                }),
-                None => Err(PortError::Unsupported("unused".into())),
-            }
-        })
-    }
-
-    fn has_compute_rpc(&self) -> bool {
-        self.compute_enabled
-    }
-
-    fn compute_rpc<'a>(
-        &'a self,
-        method: &'a str,
-        payload_json: String,
-    ) -> BoxFuture<'a, Result<String, PortError>> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((format!("compute:{method}"), payload_json));
-        let resp = match method {
-            "ingestHeavyPack" => serde_json::to_string(&RpcEnvelope::Ok(PreparedPackSummary {
-                pack_id: "offload-p1".to_owned(),
-                byte_size: 512,
-                object_count: 3,
-                pack_key: Some("packs/did:plc:r/offload-p1.pack".to_owned()),
-                objects: Vec::new(),
-                commits: Vec::new(),
-            }))
-            .unwrap(),
-            "runCompaction" => serde_json::to_string(&RpcEnvelope::Ok(CompactionSummary {
-                new_pack_id: Some("l1-offload".to_owned()),
-                packs_merged: 4,
-                packs_retired: 4,
-                objects_kept: 20,
-                objects_pruned: 3,
-                bytes_written: 1_024,
-                bytes_reclaimed: 512,
-                swap_tx: Some(CompactionSwapTx {
-                    new_pack: PackMeta {
-                        pack_id: "l1-offload".to_owned(),
-                        level: 1,
-                        byte_size: 1_024,
-                        object_count: 20,
-                        inline_bytes: None,
-                        state: PackState::Active,
-                        created_at_secs: 1_700_000_000,
-                    },
-                    new_objects: Vec::new(),
-                    retire_pack_ids: vec!["l0-inline".to_owned()],
-                    retiring_at: UnixSeconds::new(1_700_000_900),
-                }),
-            }))
-            .unwrap(),
-            "runHeavyRead" => serde_json::to_string(&RpcEnvelope::Ok(ComputeReadResultDto {
-                body_b64: encode_b64(b"archive-bytes"),
-            }))
-            .unwrap(),
-            "runRemoteSync" => serde_json::to_string(&RpcEnvelope::Ok(RemoteSyncSummary {
-                object_format: ObjectFormat::Sha256,
-                default_branch: Some(BranchName::new("main").unwrap()),
-                pack: None,
-                refs: BTreeMap::new(),
-            }))
-            .unwrap(),
-            other => panic!("unexpected compute_rpc: {other}"),
-        };
-        Box::pin(async move { Ok(resp) })
-    }
-
-    fn now_unix_micros(&self) -> u64 {
-        1_700_000_000_000_000
-    }
-
-    fn random_bytes(&self, dest: &mut [u8]) -> Result<(), PortError> {
-        for (i, b) in dest.iter_mut().enumerate() {
-            *b = (i as u8).wrapping_add(1);
-        }
-        Ok(())
-    }
+    assert!(second.get("max_response_bytes").is_none());
 }
 
 #[test]
-fn m3_repo_registry_compute_adapters_and_run_repo_compaction_work() {
-    let bridge = Arc::new(M3RpcRecorderBridge::new(true));
-    let meta = BridgeRepoMetaStore::new(Arc::clone(&bridge));
-    let reg = BridgeRegistryStore::new(Arc::clone(&bridge));
-    let compute = BridgeComputeOffload::new(Arc::clone(&bridge));
+fn run_compaction_offloads_with_staged_snapshot_or_runs_inline() {
+    let repo = sample_hosted_repo("did:plc:m3wasmrepo", Visibility::Public);
 
-    let repo = RepoDid::new("did:plc:m3wasmrepo").unwrap();
-    let actor = AccountDid::new("did:plc:alice").unwrap();
-    let service = ServiceDid::new("did:web:idx.example.com").unwrap();
-    let now = UnixSeconds::new(1_700_000_000);
-    let oid = Oid::from_hex(&"a".repeat(40)).unwrap();
+    let offload_bridge = Arc::new(MockHostBridge::with_compute(true));
+    offload_bridge.insert_repo(repo.clone());
+    let offload_cfg = serde_json::json!({
+        "hostname": "knot.example.com",
+        "service_url": "https://knot.example.com",
+        "plc_url": "local",
+        "compute_offload_enabled": true
+    })
+    .to_string();
 
     futures::executor::block_on(async {
-        // All 11 RepoMetaStore M3 RPCs
-        let lease = meta
-            .upsert_lease(
-                &repo,
-                SpaceLease {
-                    indexer: service.clone(),
-                    expires_at: now.saturating_add_secs(3600),
-                    lease_seconds: 3600,
-                    notify_url: None,
-                    lease_version: 0,
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(lease.lease_version, 7);
-        assert!(meta.list_leases(&repo).await.unwrap().is_empty());
-        assert_eq!(meta.revoke_expired_leases(&repo, now).await.unwrap(), 2);
-        assert!(meta.get_import_state(&repo).await.unwrap().is_none());
-        meta.put_import_state(
-            &repo,
-            ImportState {
-                repo: repo.clone(),
-                source_url: "https://git.example.com/a/b".to_owned(),
-                status: ImportStatusKind::Fetching,
-                message: None,
-                updated_at: now,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(meta.get_handover(&repo).await.unwrap().is_none());
-        meta.put_handover(
-            &repo,
-            HandoverRecord {
-                repo: repo.clone(),
-                target_knot: KnotId::new("did:web:foster.example.com").unwrap(),
-                target_url: "https://foster.example.com".to_owned(),
-                phase: HandoverPhase::Pending,
-                token_hash: "abc".to_owned(),
-                updated_at: now,
-            },
-        )
-        .await
-        .unwrap();
-        meta.apply_compaction(
-            &repo,
-            CompactionSwapTx {
-                new_pack: PackMeta {
-                    pack_id: "l1".to_owned(),
-                    level: 1,
-                    byte_size: 32,
-                    object_count: 0,
-                    inline_bytes: None,
-                    state: PackState::Active,
-                    created_at_secs: 100,
-                },
-                new_objects: Vec::new(),
-                retire_pack_ids: vec!["l0".to_owned()],
-                retiring_at: now.saturating_add_secs(900),
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(meta.storage_usage(&repo).await.unwrap().total_bytes(), 600);
-        let lfs_digest = Sha256Digest::from_hex(&"0".repeat(64)).unwrap();
-        meta.record_lfs_object(&repo, &lfs_digest, 123)
-            .await
-            .unwrap();
-        meta.delete_lfs_object(&repo, &lfs_digest).await.unwrap();
-
-        // All 18 RegistryStore M3 RPCs
-        reg.create_invite_code(InviteCodeRecord {
-            code: "CODE1".to_owned(),
-            created_by: actor.clone(),
-            created_at: now,
-            expires_at: None,
-            max_uses: 1,
-            uses: 0,
-            revoked: false,
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            reg.redeem_invite_code("CODE1", &actor, now)
-                .await
-                .unwrap()
-                .uses,
-            1
-        );
-        assert!(reg.list_invite_codes().await.unwrap().is_empty());
-        reg.add_member(MemberRecord {
-            did: actor.clone(),
-            invited_by: None,
-            created_at: now,
-        })
-        .await
-        .unwrap();
-        assert!(reg.is_member(&actor).await.unwrap());
-        assert!(reg.list_members().await.unwrap().is_empty());
-        reg.remove_member(&actor).await.unwrap();
-        reg.block_account(BlockRecord {
-            did: actor.clone(),
-            reason: None,
-            created_at: now,
-        })
-        .await
-        .unwrap();
-        assert!(!reg.is_blocked(&actor).await.unwrap());
-        assert!(reg.list_blocked().await.unwrap().is_empty());
-        reg.unblock_account(&actor).await.unwrap();
-        reg.put_reservation(KeyReservation {
-            repo_did: repo.clone(),
-            owner: actor.clone(),
-            rkey: RepoRkey::new("demo").unwrap(),
-            signing_key_multibase: "zQ3sh".to_owned(),
-            expires_at: now.saturating_add_secs(3600),
-        })
-        .await
-        .unwrap();
-        assert!(reg.get_reservation(&repo, now).await.unwrap().is_none());
-        assert!(
-            reg.take_reservation(&repo, &actor, now)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            reg.register_notify(NotifyRegistration {
-                service: service.clone(),
-                endpoint: "https://idx.example.com".to_owned(),
-                token_hash: None,
-                registered_at: now,
-            })
-            .await
-            .unwrap()
-        );
-        assert!(
-            reg.list_notify_targets(Some(&service))
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(reg.owner_storage_bytes(&actor).await.unwrap(), 4_096);
-        reg.update_repo_storage_bytes(&repo, 1_024).await.unwrap();
-
-        // Export Git snapshot RPC
-        let snap = meta.export_git_snapshot(&repo).await.unwrap();
-        assert_eq!(snap.object_format, ObjectFormat::Sha256);
-        assert_eq!(snap.packs.len(), 1);
-        assert_eq!(
-            snap.packs[0].inline_bytes.as_deref(),
-            Some(b"PACK\x00\x00\x00\x02".as_slice())
-        );
-
-        // All 4 ComputeOffload RPCs
-        let prep = compute
-            .ingest_heavy_pack(HeavyIngestRequest {
-                repo_did: repo.clone(),
-                object_format: ObjectFormat::Sha1,
-                staging_key: None,
-                pack_bytes: Some(Bytes::from_static(b"PACK")),
-                ref_commands: Vec::new(),
-                limits: PackLimits::wasm_fast_path(),
-                git_snapshot: Some(snap.clone()),
-                snapshot_key: None,
-            })
-            .await
-            .unwrap();
-        assert_eq!(prep.pack_id, "offload-p1");
-
-        let comp = compute
-            .run_compaction(CompactionRequest {
-                repo_did: repo.clone(),
-                object_format: Some(ObjectFormat::Sha256),
-                extra_roots: Vec::new(),
-                inline_threshold_bytes: Some(65_536),
-                retire_grace_secs: Some(900),
-                git_snapshot: Some(snap),
-                snapshot_key: None,
-            })
-            .await
-            .unwrap();
-        assert_eq!(comp.new_pack_id.as_deref(), Some("l1-offload"));
-        assert!(comp.swap_tx.is_some());
-
-        let stream = compute
-            .run_heavy_read(HeavyReadRequest {
-                repo_did: repo.clone(),
-                object_format: ObjectFormat::Sha1,
-                kind: HeavyReadKind::Blame {
-                    commit: oid,
-                    path: RepoPath::new("README.md").unwrap(),
-                },
-                max_response_bytes: None,
-                git_snapshot: None,
-                snapshot_key: None,
-            })
-            .await
-            .unwrap();
-        let read_bytes = prusik_ports::object_store::collect_bounded(stream, 1024)
-            .await
-            .unwrap();
-        assert_eq!(read_bytes.as_ref(), b"archive-bytes");
-
-        let sync = compute
-            .run_remote_sync(RemoteSyncRequest {
-                repo_did: repo.clone(),
-                source_url: "https://git.example.com/a/b".to_owned(),
-                kind: RemoteSyncKind::Import,
-                object_format: Some(ObjectFormat::Sha256),
-                auth: RemoteSyncAuth::None,
-                ref_prefixes: Vec::new(),
-                limits: PackLimits::wasm_fast_path(),
-            })
-            .await
-            .unwrap();
-        assert_eq!(sync.object_format, ObjectFormat::Sha256);
-
-        // `execute_run_compaction` exports snapshot, delegates to
-        // ComputeOffload, and applies returned `swap_tx` back to `RepoDO`.
-        bridge.calls.lock().unwrap().clear();
-        let offload_cfg = serde_json::json!({
-            "hostname": "knot.example.com",
-            "service_url": "https://knot.example.com",
-            "plc_url": "local",
-            "compute_offload_enabled": true
-        })
-        .to_string();
         let offload_json = execute_run_compaction(
-            repo.as_str(),
+            repo.did.as_str(),
             &offload_cfg,
             TEST_SIGNING_KEY_HEX,
-            Arc::clone(&bridge),
+            Arc::clone(&offload_bridge) as Arc<dyn HostBridge>,
         )
         .await
         .unwrap();
-        let offload_summary: CompactionSummary = serde_json::from_str(&offload_json).unwrap();
-        assert_eq!(offload_summary.new_pack_id.as_deref(), Some("l1-offload"));
-        assert!(offload_summary.swap_tx.is_none());
-        {
-            let recorded = bridge.calls.lock().unwrap();
-            assert!(recorded.iter().any(|(m, _)| m == "repo:exportGitSnapshot"));
-            let compact_payload = recorded
-                .iter()
-                .find(|(m, _)| m == "compute:runCompaction")
-                .map(|(_, p)| p.clone())
-                .expect("compute:runCompaction called");
-            let compact_req: CompactionRequest = serde_json::from_str(&compact_payload).unwrap();
-            assert!(compact_req.git_snapshot.is_some());
-            assert!(recorded.iter().any(|(m, _)| m == "repo:applyCompaction"));
-        }
+        let summary: CompactionSummary = serde_json::from_str(&offload_json).unwrap();
+        assert_eq!(summary.new_pack_id.as_deref(), Some("l1-offload"));
+        assert!(summary.swap_tx.is_none());
 
-        // `execute_prepare_streaming_receive_pack` rejects unauth without
-        // staging a snapshot to R2...
+        let state = offload_bridge.state.lock().unwrap();
+        let compact_payload = state
+            .rpc_calls
+            .iter()
+            .find(|(m, _)| m == "compute:runCompaction")
+            .map(|(_, p)| p.clone())
+            .expect("compute:runCompaction called");
+        let compact_req: CompactionRequest = serde_json::from_str(&compact_payload).unwrap();
+        assert!(compact_req.git_snapshot.is_none());
+        let staged_key = compact_req
+            .snapshot_key
+            .as_deref()
+            .expect("compaction stages snapshot_key in R2");
+        assert!(staged_key.starts_with(&format!("staging/snapshots/{}/", repo.did)));
+        assert!(state.r2_deletes.iter().any(|k| k == staged_key));
+        assert!(
+            state
+                .rpc_calls
+                .iter()
+                .any(|(m, _)| m == "repo:applyCompaction")
+        );
+    });
+
+    let inline_bridge = Arc::new(MockHostBridge::with_compute(false));
+    inline_bridge.insert_repo(repo.clone());
+    futures::executor::block_on(async {
+        let inline_json = execute_run_compaction(
+            repo.did.as_str(),
+            &test_config_json(),
+            TEST_SIGNING_KEY_HEX,
+            Arc::clone(&inline_bridge) as Arc<dyn HostBridge>,
+        )
+        .await
+        .unwrap();
+        let summary: CompactionSummary = serde_json::from_str(&inline_json).unwrap();
+        assert_eq!(summary.new_pack_id, None);
+        assert!(
+            !inline_bridge
+                .state
+                .lock()
+                .unwrap()
+                .rpc_calls
+                .iter()
+                .any(|(m, _)| m.starts_with("compute:"))
+        );
+    });
+}
+
+#[test]
+fn streaming_receive_pack_prepares_snapshot_and_commits_offloaded_result() {
+    let bridge = Arc::new(MockHostBridge::with_compute(true));
+    let repo = sample_hosted_repo("did:plc:m3wasmrepo", Visibility::Public);
+    bridge.insert_repo(repo.clone());
+
+    let offload_cfg = serde_json::json!({
+        "hostname": "knot.example.com",
+        "service_url": "https://knot.example.com",
+        "plc_url": "local",
+        "compute_offload_enabled": true
+    })
+    .to_string();
+
+    futures::executor::block_on(async {
+        // Unauthorized prepare rejects without staging a snapshot to R2.
         let unauth_req = serde_json::to_string(&WasmHttpRequest {
             method: "POST".to_owned(),
-            path: format!("/{repo}/git-receive-pack"),
+            path: format!("/{}/git-receive-pack", repo.did),
             query: None,
             headers: Vec::new(),
         })
@@ -1452,7 +1029,7 @@ fn m3_repo_registry_compute_adapters_and_run_repo_compaction_work() {
             &unauth_req,
             &offload_cfg,
             TEST_SIGNING_KEY_HEX,
-            Arc::clone(&bridge),
+            Arc::clone(&bridge) as Arc<dyn HostBridge>,
         )
         .await
         .unwrap();
@@ -1460,36 +1037,17 @@ fn m3_repo_registry_compute_adapters_and_run_repo_compaction_work() {
             WasmPrepareStreamingOutcome::Rejected(resp) => assert_eq!(resp.status, 401),
             WasmPrepareStreamingOutcome::Ready(_) => panic!("expected 401 rejection"),
         }
-        assert!(bridge.r2_puts.lock().unwrap().is_empty());
+        assert!(bridge.state.lock().unwrap().objects.is_empty());
 
-        // ...and when authorized, stages `RepoGitSnapshot` to R2 and commits
-        // the offloaded result atomically via
-        // `execute_commit_streaming_receive_pack`.
+        // Authorized prepare stages RepoGitSnapshot to R2 with native_default
+        // limits and commits the offloaded result atomically.
         let owner_signer = K256Signer::from_slice(&[7u8; 32]).unwrap();
         let owner_did = "did:plc:owner1234567890abcdef";
-        bridge.plc_docs.lock().unwrap().insert(
-            owner_did.to_owned(),
-            serde_json::json!({
-                "id": owner_did,
-                "alsoKnownAs": ["at://alice.example.com"],
-                "verificationMethod": [{
-                    "id": format!("{owner_did}#atproto"),
-                    "type": "Multikey",
-                    "controller": owner_did,
-                    "publicKeyMultibase": owner_signer.multikey(),
-                }],
-                "service": [{
-                    "id": "#atproto_pds",
-                    "type": "AtprotoPersonalDataServer",
-                    "serviceEndpoint": "https://pds.example.com",
-                }]
-            })
-            .to_string(),
-        );
+        bridge.insert_plc_actor(owner_did, "alice.example.com", &owner_signer);
         let push_jwt = mint_service_jwt(
             &owner_signer,
             owner_did,
-            repo.as_str(),
+            repo.did.as_str(),
             "org.tangled.git.receivePack",
             "wasm-stream-jti",
             1_700_000_000,
@@ -1498,7 +1056,7 @@ fn m3_repo_registry_compute_adapters_and_run_repo_compaction_work() {
         .unwrap();
         let auth_req = serde_json::to_string(&WasmHttpRequest {
             method: "POST".to_owned(),
-            path: format!("/{repo}/git-receive-pack"),
+            path: format!("/{}/git-receive-pack", repo.did),
             query: None,
             headers: vec![("authorization".to_owned(), format!("Bearer {push_jwt}"))],
         })
@@ -1507,7 +1065,7 @@ fn m3_repo_registry_compute_adapters_and_run_repo_compaction_work() {
             &auth_req,
             &offload_cfg,
             TEST_SIGNING_KEY_HEX,
-            Arc::clone(&bridge),
+            Arc::clone(&bridge) as Arc<dyn HostBridge>,
         )
         .await
         .unwrap();
@@ -1517,13 +1075,14 @@ fn m3_repo_registry_compute_adapters_and_run_repo_compaction_work() {
                 panic!("expected ready plan, got status {}", resp.status)
             }
         };
-        assert_eq!(plan.repo_did, repo);
+        assert_eq!(plan.repo_did, repo.did);
         assert_eq!(plan.object_format, ObjectFormat::Sha256);
         assert!(
             bridge
-                .r2_puts
+                .state
                 .lock()
                 .unwrap()
+                .objects
                 .contains_key(&plan.snapshot_key)
         );
         assert_eq!(plan.limits, PackLimits::native_default());
@@ -1544,7 +1103,7 @@ fn m3_repo_registry_compute_adapters_and_run_repo_compaction_work() {
                 pack_id: "stream-p1".to_owned(),
                 byte_size: 64,
                 object_count: 1,
-                pack_key: Some(format!("packs/{repo}/stream-p1.pack")),
+                pack_key: Some(format!("packs/{}/stream-p1.pack", repo.did)),
                 objects: vec![PackLocation {
                     oid: oid256,
                     kind: ObjectKind::Commit,
@@ -1564,32 +1123,141 @@ fn m3_repo_registry_compute_adapters_and_run_repo_compaction_work() {
             &offloaded_json,
             &offload_cfg,
             TEST_SIGNING_KEY_HEX,
-            Arc::clone(&bridge),
+            Arc::clone(&bridge) as Arc<dyn HostBridge>,
         )
         .await
         .unwrap();
         assert_eq!(commit_out.status, 200);
         assert!(String::from_utf8_lossy(&commit_out.body).contains("ok refs/heads/main"));
+    });
+}
 
-        // ...and runs inline cleanly when compute_offload_enabled is false.
-        let inline_bridge = Arc::new(M3RpcRecorderBridge::new(false));
-        let inline_json = execute_run_compaction(
-            repo.as_str(),
+#[test]
+fn sign_service_jwt_mints_fresh_60s_tokens_and_rejects_invalid_inputs() {
+    let bridge = Arc::new(MockHostBridge::default());
+
+    let tok1 = execute_sign_service_jwt(
+        "did:web:indexer.example.com",
+        "org.tangled.space.notifyWrite",
+        &test_config_json(),
+        TEST_SIGNING_KEY_HEX,
+        Arc::clone(&bridge) as Arc<dyn HostBridge>,
+    )
+    .unwrap();
+    let tok2 = execute_sign_service_jwt(
+        "did:web:indexer.example.com",
+        "org.tangled.knot.notifyLeaseChanged",
+        &test_config_json(),
+        TEST_SIGNING_KEY_HEX,
+        Arc::clone(&bridge) as Arc<dyn HostBridge>,
+    )
+    .unwrap();
+
+    let p1 = parse_service_jwt(&tok1).unwrap();
+    let p2 = parse_service_jwt(&tok2).unwrap();
+    assert_eq!(p1.claims.iss.as_str(), "did:web:knot.example.com");
+    assert_eq!(p1.claims.aud_did, "did:web:indexer.example.com");
+    assert_eq!(
+        p1.claims.lxm.as_ref().map(|n| n.as_str()),
+        Some("org.tangled.space.notifyWrite")
+    );
+    assert_eq!(p1.claims.iat, 1_700_000_000);
+    assert_eq!(p1.claims.exp, 1_700_000_060);
+    assert_eq!(
+        p2.claims.lxm.as_ref().map(|n| n.as_str()),
+        Some("org.tangled.knot.notifyLeaseChanged")
+    );
+    assert_ne!(p1.claims.jti, p2.claims.jti);
+
+    let pubkey = prusik_atproto::decode_multikey(
+        &parse_signing_key(TEST_SIGNING_KEY_HEX).unwrap().multikey(),
+    )
+    .unwrap();
+    p1.verify_signature(&pubkey).unwrap();
+    p2.verify_signature(&pubkey).unwrap();
+
+    assert!(
+        execute_sign_service_jwt(
+            "",
+            "org.tangled.space.notifyWrite",
             &test_config_json(),
             TEST_SIGNING_KEY_HEX,
-            Arc::clone(&inline_bridge),
+            Arc::clone(&bridge) as Arc<dyn HostBridge>,
+        )
+        .is_err()
+    );
+    assert!(
+        execute_sign_service_jwt(
+            "did:web:indexer.example.com",
+            "not-an-nsid",
+            &test_config_json(),
+            TEST_SIGNING_KEY_HEX,
+            bridge,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn shared_identity_cache_avoids_repeated_plc_lookups_across_requests() {
+    let owner_signer = K256Signer::from_slice(&[9u8; 32]).unwrap();
+    let owner_did = "did:plc:owner1234567890abcdef";
+    let repo_did = "did:plc:privcache00000000000001";
+
+    let bridge = Arc::new(MockHostBridge::default());
+    bridge.insert_repo(sample_hosted_repo(repo_did, Visibility::Private));
+    bridge.insert_plc_actor(owner_did, "alice.example.com", &owner_signer);
+
+    let clock: Arc<dyn Clock> =
+        Arc::new(BridgePorts::new(Arc::clone(&bridge) as Arc<dyn HostBridge>));
+    let shared_cache = Arc::new(IdentityCache::new(
+        url::Url::parse("https://plc.directory").unwrap(),
+        clock,
+    ));
+
+    let jwt = mint_service_jwt(
+        &owner_signer,
+        owner_did,
+        repo_did,
+        "org.tangled.git.listRefs",
+        "cache-jti-1",
+        1_700_000_000,
+        1_700_000_060,
+    )
+    .unwrap();
+    let req_json = serde_json::to_string(&WasmHttpRequest {
+        method: "GET".to_owned(),
+        path: "/xrpc/org.tangled.git.listRefs".to_owned(),
+        query: Some(format!("repo={repo_did}")),
+        headers: vec![("authorization".to_owned(), format!("Bearer {jwt}"))],
+    })
+    .unwrap();
+
+    futures::executor::block_on(async {
+        let r1 = execute_http_with_identity_cache(
+            &req_json,
+            Vec::new(),
+            &test_config_json(),
+            TEST_SIGNING_KEY_HEX,
+            Arc::clone(&bridge) as Arc<dyn HostBridge>,
+            Some(Arc::clone(&shared_cache)),
         )
         .await
         .unwrap();
-        let inline_summary: CompactionSummary = serde_json::from_str(&inline_json).unwrap();
-        assert_eq!(inline_summary.new_pack_id, None);
-        assert!(
-            !inline_bridge
-                .calls
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|(m, _)| m.starts_with("compute:"))
-        );
+        assert_eq!(r1.status, 200);
+
+        let r2 = execute_http_with_identity_cache(
+            &req_json,
+            Vec::new(),
+            &test_config_json(),
+            TEST_SIGNING_KEY_HEX,
+            Arc::clone(&bridge) as Arc<dyn HostBridge>,
+            Some(Arc::clone(&shared_cache)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r2.status, 200);
     });
+
+    assert_eq!(bridge.state.lock().unwrap().http_req_jsons.len(), 1);
 }

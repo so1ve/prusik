@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use bytes::Bytes;
 use prusik_types::{RepoDid, Tid};
 use serde::{Deserialize, Serialize};
@@ -40,31 +38,4 @@ pub trait FirehoseHub: MaybeSend + 'static {
         after_seq: i64,
         limit: u32,
     ) -> BoxFuture<'a, Result<Vec<FirehoseFrame>, PortError>>;
-}
-
-impl<T: FirehoseHub + ?Sized> FirehoseHub for Arc<T> {
-    fn deliver_public_frame<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        rev: &'a Tid,
-        frame: Bytes,
-    ) -> BoxFuture<'a, Result<i64, PortError>> {
-        (**self).deliver_public_frame(repo, rev, frame)
-    }
-
-    fn latest_seq<'a>(&'a self) -> BoxFuture<'a, Result<i64, PortError>> {
-        (**self).latest_seq()
-    }
-
-    fn oldest_seq<'a>(&'a self) -> BoxFuture<'a, Result<Option<i64>, PortError>> {
-        (**self).oldest_seq()
-    }
-
-    fn replay_frames<'a>(
-        &'a self,
-        after_seq: i64,
-        limit: u32,
-    ) -> BoxFuture<'a, Result<Vec<FirehoseFrame>, PortError>> {
-        (**self).replay_frames(after_seq, limit)
-    }
 }

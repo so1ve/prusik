@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, HashMap};
-use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -7,10 +6,10 @@ use futures::executor::block_on;
 use http::StatusCode;
 use prusik_ports::{
     BlobListPage, BoxFuture, CommitGraphPage, CommitGraphQuery, CommitRow, GitMetaReader,
-    HostedRepo, ListPage, ListRecordsQuery, ObjectMeta, ObjectStore, OutboxEntry, PackLocation,
-    PackMeta, PortError, PrivateOpsPage, PushCommitResult, PushCommitTx, PutOptions,
-    RecordCommitResult, RecordCommitTx, RefSnapshot, RepoMetaStore, RepoPatch, SignedAtCommit,
-    SocialIndexEntry, SocialStanding, StoredBlobMeta, StoredRecord,
+    HostedRepo, ListRecordsQuery, ObjectStore, OutboxEntry, PackLocation, PackMeta, PortError,
+    PrivateOpsPage, PushCommitResult, PushCommitTx, RecordCommitResult, RecordCommitTx,
+    RefSnapshot, RepoMetaStore, RepoPatch, SignedAtCommit, SocialIndexEntry, SocialStanding,
+    StoredBlobMeta, StoredRecord,
 };
 use prusik_social::acl::{reject_swap_commit, require_swap_record, verify_swap_cid};
 use prusik_social::{
@@ -25,6 +24,7 @@ use prusik_social::{
     reaction_collection, sniff_mime, ticket_collection, validate_upload_blob,
     verify_blob_admission,
 };
+use prusik_testutil::MemObjectStore;
 use prusik_types::{
     AccountDid, BlobCid, BranchName, ContributionPolicy, LabelKey, ObjectFormat, Oid,
     RecordAddress, RecordBody, RecordCid, RecordCollection, RecordRkey, RefName, RepoDid, RepoName,
@@ -78,96 +78,7 @@ async fn plan_submit_patch(
     prusik_social::plan_submit_patch(input, actor, standing, now, meta).await
 }
 
-#[derive(Default)]
-struct MemObjects {
-    data: Mutex<BTreeMap<String, Bytes>>,
-}
-
-impl MemObjects {
-    fn insert(&self, key: impl Into<String>, body: impl Into<Bytes>) {
-        self.data.lock().unwrap().insert(key.into(), body.into());
-    }
-}
-
-impl ObjectStore for MemObjects {
-    fn head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<ObjectMeta>, PortError>> {
-        let meta = self.data.lock().unwrap().get(key).map(|b| ObjectMeta {
-            key: key.to_owned(),
-            size: b.len() as u64,
-            etag: None,
-            content_type: None,
-            last_modified_secs: None,
-        });
-        Box::pin(async move { Ok(meta) })
-    }
-
-    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
-        let val = self.data.lock().unwrap().get(key).cloned();
-        Box::pin(async move { Ok(val) })
-    }
-
-    fn get_range<'a>(
-        &'a self,
-        key: &'a str,
-        range: Range<u64>,
-    ) -> BoxFuture<'a, Result<Bytes, PortError>> {
-        let res = self
-            .data
-            .lock()
-            .unwrap()
-            .get(key)
-            .map(|b| b.slice(range.start as usize..range.end as usize))
-            .ok_or_else(|| PortError::NotFound(key.to_owned()));
-        Box::pin(async move { res })
-    }
-
-    fn put<'a>(
-        &'a self,
-        key: &'a str,
-        body: Bytes,
-        _opts: PutOptions,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        self.data.lock().unwrap().insert(key.to_owned(), body);
-        Box::pin(async { Ok(()) })
-    }
-
-    fn delete_batch<'a>(&'a self, keys: &'a [String]) -> BoxFuture<'a, Result<(), PortError>> {
-        let mut map = self.data.lock().unwrap();
-        for key in keys {
-            map.remove(key);
-        }
-        Box::pin(async { Ok(()) })
-    }
-
-    fn list<'a>(
-        &'a self,
-        prefix: &'a str,
-        _cursor: Option<&'a str>,
-        limit: u32,
-    ) -> BoxFuture<'a, Result<ListPage, PortError>> {
-        let objects = self
-            .data
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(k, _)| k.starts_with(prefix))
-            .take(limit as usize)
-            .map(|(k, v)| ObjectMeta {
-                key: k.clone(),
-                size: v.len() as u64,
-                etag: None,
-                content_type: None,
-                last_modified_secs: None,
-            })
-            .collect();
-        Box::pin(async move {
-            Ok(ListPage {
-                objects,
-                next_cursor: None,
-            })
-        })
-    }
-}
+type MemObjects = MemObjectStore;
 
 #[derive(Default)]
 struct MemMetaState {

@@ -3,10 +3,7 @@
 
 use bytes::Bytes;
 use prusik_atrepo::{Ipld, decode_frame, encode, error_frame, info_frame};
-use prusik_ports::{
-    Clock, Entropy, FirehoseFrame, FirehoseHub, HttpClient, ObjectStore, RegistryStore,
-    RepoMetaStore, Signer,
-};
+use prusik_ports::FirehoseFrame;
 use prusik_types::WireError;
 
 use crate::KnotService;
@@ -58,11 +55,7 @@ pub fn parse_firehose_cursor(raw: Option<&str>) -> CoreResult<Option<i64>> {
 /// Useful for adapters / firehose sequencers stamping the assigned global `seq`
 /// onto pre-rendered outbox frames.
 pub fn stamp_frame_seq(frame_bytes: &[u8], seq: i64) -> CoreResult<Bytes> {
-    let mut decoded = decode_frame(frame_bytes).map_err(|err| {
-        CoreError::new(WireError::internal(format!(
-            "failed to decode firehose frame: {err}"
-        )))
-    })?;
+    let mut decoded = decode_frame(frame_bytes)?;
     if let Ipld::Map(ref mut body) = decoded.body {
         body.insert("seq".to_owned(), Ipld::Integer(seq.into()));
     }
@@ -71,31 +64,13 @@ pub fn stamp_frame_seq(frame_bytes: &[u8], seq: i64) -> CoreResult<Bytes> {
     if let Some(t) = decoded.event_type {
         header_map.insert("t".to_owned(), Ipld::String(t));
     }
-    let mut out = encode(&Ipld::Map(header_map)).map_err(|err| {
-        CoreError::new(WireError::internal(format!(
-            "failed to encode firehose header: {err}"
-        )))
-    })?;
-    let body_bytes = encode(&decoded.body).map_err(|err| {
-        CoreError::new(WireError::internal(format!(
-            "failed to encode firehose body: {err}"
-        )))
-    })?;
+    let mut out = encode(&Ipld::Map(header_map))?;
+    let body_bytes = encode(&decoded.body)?;
     out.extend_from_slice(&body_bytes);
     Ok(Bytes::from(out))
 }
 
-impl<O, M, R, F, H, C, E, S> KnotService<O, M, R, F, H, C, E, S>
-where
-    O: ObjectStore,
-    M: RepoMetaStore,
-    R: RegistryStore,
-    F: FirehoseHub,
-    H: HttpClient,
-    C: Clock,
-    E: Entropy,
-    S: Signer,
-{
+impl KnotService {
     /// Validates `cursor` against `FirehoseHub::{latest_seq, oldest_seq}` and
     /// fetches replay frames, returning exact `FutureCursor` (`op = -1`) or
     /// `OutdatedCursor` (`#info`) frames so Axum WebSockets and Cloudflare
@@ -119,8 +94,7 @@ where
             let frame = error_frame(
                 "FutureCursor",
                 &format!("cursor {cursor} is ahead of latest sequence {latest}"),
-            )
-            .map_err(|err| CoreError::new(WireError::internal(err.to_string())))?;
+            )?;
             return Ok(FirehoseReplayOutcome::FutureCursor(Bytes::from(frame)));
         }
 
@@ -133,8 +107,7 @@ where
                 &format!(
                     "requested cursor {cursor} is older than earliest retained sequence {oldest_seq}"
                 ),
-            )
-            .map_err(|err| CoreError::new(WireError::internal(err.to_string())))?;
+            )?;
             Some(Bytes::from(info))
         } else {
             None

@@ -15,7 +15,7 @@ const RECEIVE_CAPS_BASE: &str =
 /// service wrapper).
 pub fn advertise_upload_pack_v2(format: ObjectFormat, agent: Option<&str>) -> Vec<u8> {
     let mut out = Vec::new();
-    pkt::write_str(&mut out, "# service=git-upload-pack\n").expect("short pkt-line");
+    pkt::write_line_truncated(&mut out, "# service=git-upload-pack");
     pkt::write_flush(&mut out);
     write_upload_pack_v2_caps(&mut out, format, agent);
     out
@@ -32,16 +32,16 @@ pub fn advertise_upload_pack_v2_raw(format: ObjectFormat, agent: Option<&str>) -
 fn write_upload_pack_v2_caps(out: &mut Vec<u8>, format: ObjectFormat, agent: Option<&str>) {
     let agent = agent.unwrap_or(DEFAULT_AGENT);
     let lines = [
-        "version 2\n".to_string(),
-        format!("agent={agent}\n"),
-        "ls-refs=unborn\n".to_string(),
-        "fetch=shallow filter wait-for-done sideband-all\n".to_string(),
-        "object-info=size type\n".to_string(),
-        "server-option\n".to_string(),
-        format!("object-format={}\n", format.capability()),
+        "version 2".to_string(),
+        format!("agent={agent}"),
+        "ls-refs=unborn".to_string(),
+        "fetch=shallow filter wait-for-done sideband-all".to_string(),
+        "object-info=size type".to_string(),
+        "server-option".to_string(),
+        format!("object-format={}", format.capability()),
     ];
     for line in &lines {
-        pkt::write_str(out, line).expect("capability pkt-line fits");
+        pkt::write_line_truncated(out, line);
     }
     pkt::write_flush(out);
 }
@@ -55,7 +55,7 @@ pub fn advertise_upload_pack_v1(
     agent: Option<&str>,
 ) -> Vec<u8> {
     let mut out = Vec::new();
-    pkt::write_str(&mut out, "# service=git-upload-pack\n").expect("short pkt-line");
+    pkt::write_line_truncated(&mut out, "# service=git-upload-pack");
     pkt::write_flush(&mut out);
     write_upload_pack_v1_refs(&mut out, format, refs, peeled, agent);
     out
@@ -98,33 +98,32 @@ fn write_upload_pack_v1_refs(
 
     if let Some(oid) = head_oid {
         let caps = format!("{base_caps} symref=HEAD:{head_ref}");
-        let line = format!("{oid} HEAD\0{caps}\n");
-        pkt::write_str(out, &line).expect("ref line fits");
+        let line = format!("{oid} HEAD\0{caps}");
+        pkt::write_line_truncated(out, &line);
         for (name, target) in public_refs {
-            pkt::write_str(out, &format!("{target} {name}\n")).expect("ref line fits");
+            pkt::write_line_truncated(out, &format!("{target} {name}"));
             if let Some(peeled_oid) = peeled.get(name) {
-                pkt::write_str(out, &format!("{peeled_oid} {name}^{{}}\n")).expect("ref line fits");
+                pkt::write_line_truncated(out, &format!("{peeled_oid} {name}^{{}}"));
             }
         }
     } else if let Some(((first_name, first_oid), rest)) = public_refs.split_first() {
-        let line = format!("{first_oid} {first_name}\0{base_caps}\n");
-        pkt::write_str(out, &line).expect("ref line fits");
+        let line = format!("{first_oid} {first_name}\0{base_caps}");
+        pkt::write_line_truncated(out, &line);
         if let Some(peeled_oid) = peeled.get(*first_name) {
-            pkt::write_str(out, &format!("{peeled_oid} {first_name}^{{}}\n"))
-                .expect("ref line fits");
+            pkt::write_line_truncated(out, &format!("{peeled_oid} {first_name}^{{}}"));
         }
         for (name, target) in rest {
-            pkt::write_str(out, &format!("{target} {name}\n")).expect("ref line fits");
+            pkt::write_line_truncated(out, &format!("{target} {name}"));
             if let Some(peeled_oid) = peeled.get(*name) {
-                pkt::write_str(out, &format!("{peeled_oid} {name}^{{}}\n")).expect("ref line fits");
+                pkt::write_line_truncated(out, &format!("{peeled_oid} {name}^{{}}"));
             }
         }
     } else {
         let line = format!(
-            "{} capabilities^{{}}\0{base_caps} symref=HEAD:{head_ref}\n",
+            "{} capabilities^{{}}\0{base_caps} symref=HEAD:{head_ref}",
             format.null_oid()
         );
-        pkt::write_str(out, &line).expect("empty advert line fits");
+        pkt::write_line_truncated(out, &line);
     }
     pkt::write_flush(out);
 }
@@ -137,7 +136,7 @@ pub fn advertise_receive_pack(
     agent: Option<&str>,
 ) -> Vec<u8> {
     let mut out = Vec::new();
-    pkt::write_str(&mut out, "# service=git-receive-pack\n").expect("short pkt-line");
+    pkt::write_line_truncated(&mut out, "# service=git-receive-pack");
     pkt::write_flush(&mut out);
     write_receive_pack_refs(&mut out, format, refs, agent);
     out
@@ -175,16 +174,15 @@ fn write_receive_pack_refs(
         .collect();
 
     if let Some(((first_name, first_oid), rest)) = public_refs.split_first() {
-        pkt::write_str(out, &format!("{first_oid} {first_name}\0{caps}\n")).expect("ref line fits");
+        pkt::write_line_truncated(out, &format!("{first_oid} {first_name}\0{caps}"));
         for (name, target) in rest {
-            pkt::write_str(out, &format!("{target} {name}\n")).expect("ref line fits");
+            pkt::write_line_truncated(out, &format!("{target} {name}"));
         }
     } else {
-        pkt::write_str(
+        pkt::write_line_truncated(
             out,
-            &format!("{} capabilities^{{}}\0{caps}\n", format.null_oid()),
-        )
-        .expect("empty receive advert fits");
+            &format!("{} capabilities^{{}}\0{caps}", format.null_oid()),
+        );
     }
     pkt::write_flush(out);
 }

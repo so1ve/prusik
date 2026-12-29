@@ -26,15 +26,17 @@ pub mod sqlite_repo;
 mod sqlite_util;
 
 pub use axum_server::{
-    DEFAULT_COMPACTION_SWEEP_INTERVAL, DEFAULT_MAX_BODY_BYTES, DEFAULT_OUTBOX_FLUSH_INTERVAL,
-    NativeKnot, NativeKnotService, router, serve, serve_with_outbox_interval,
+    DEFAULT_COMPACTION_SWEEP_INTERVAL, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_CONCURRENT_REQUESTS,
+    DEFAULT_OUTBOX_FLUSH_INTERVAL, DEFAULT_REQUEST_TIMEOUT, DEFAULT_XRPC_MAX_BODY_BYTES,
+    NativeKnot, router, router_with_shutdown, serve, serve_with_outbox_interval,
 };
 pub use compute_client::HttpComputeOffload;
 pub use compute_server::{
-    ComputeServerState, DEFAULT_COMPUTE_INLINE_PACK_THRESHOLD_BYTES, compute_router,
+    ComputeServerState, DEFAULT_COMPUTE_INLINE_PACK_THRESHOLD_BYTES, compute_only_router,
+    compute_router, serve_compute_only,
 };
 pub use firehose::SqliteFirehoseHub;
 pub use object_store_adapter::{ObjectStoreAdapter, S3Config};
 pub use runtime::{HttpLimits, OsEntropy, ReqwestHttpClient, SystemClock, is_blocked_ip};
 pub use sqlite_registry::SqliteRegistryStore;
-pub use sqlite_repo::SqliteRepoMetaStore;
+pub use sqlite_repo::{DEFAULT_MAX_OPEN_REPOS, SqliteRepoMetaStore};

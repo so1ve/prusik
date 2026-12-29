@@ -1,139 +1,126 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use bytes::Bytes;
-use http::{HeaderMap, StatusCode, header};
+use http::{StatusCode, header};
 use prusik_atproto::{K256Signer, mint_service_jwt};
 use prusik_atrepo::decode_frame;
-use prusik_git::{compute_object_oid, write_pack_from_objects};
 use prusik_ports::{
-    BlobListPage, BlockRecord, BoxFuture, CommitGraphPage, CommitGraphQuery, CommitRow,
+    BlobListPage, BlockRecord, BoxFuture, Clock, CommitGraphPage, CommitGraphQuery, CommitRow,
     CompactionSwapTx, FirehoseFrame, FirehoseHub, GitMetaReader, HandoverRecord, HostedRepo,
-    HttpClient, HttpRequest, HttpResponse, ImportState, InviteCodeRecord, KeyReservation, ListPage,
-    ListRecordsQuery, ManualClock, MemberRecord, NotifyRegistration, ObjectMeta, ObjectStore,
-    OutboxEntry, PackLocation, PackMeta, PackState, PortError, PrivateOp, PrivateOpsPage,
-    PushCommitResult, PushCommitTx, PutOptions, RecordCommitResult, RecordCommitTx,
-    RecordWriteKind, RefSnapshot, RegistryStore, RepoGitSnapshot, RepoListPage, RepoMetaStore,
-    RepoPatch, SeededEntropy, SignedAtCommit, SocialIndexEntry, SocialStanding, SpaceLease,
-    StoredBlobMeta, StoredRecord, SwapCondition,
+    HttpClient, HttpRequest, HttpResponse, ImportState, InviteCodeRecord, KeyReservation,
+    ListRecordsQuery, ManualClock, MemberRecord, NotifyRegistration, ObjectStore, OutboxEntry,
+    PackLocation, PackMeta, PackState, PortError, PrivateOp, PrivateOpsPage, PushCommitResult,
+    PushCommitTx, RecordCidEntry, RecordCommitResult, RecordCommitTx, RecordWrite, RecordWriteKind,
+    RefSnapshot, RegistryStore, RepoGitSnapshot, RepoListPage, RepoMetaStore, RepoPatch,
+    SeededEntropy, SignedAtCommit, SocialIndexEntry, SocialStanding, SpaceLease, StoredBlobMeta,
+    StoredRecord, SwapCondition,
 };
+pub(super) use prusik_testutil::git_fixtures::{
+    build_receive_pack_body, build_two_commit_pack, compute_object_oid, make_commit, make_tree,
+};
+pub(super) use prusik_testutil::{MemObjectStore as MemObjects, MockHttpClient as MockHttp};
 use prusik_types::{
-    AccountDid, AdmissionPolicy, BlobCid, ObjectFormat, ObjectKind, Oid, RecordCollection,
+    AccountDid, AdmissionPolicy, BlobCid, ObjectFormat, Oid, RecordCid, RecordCollection,
     RecordRkey, RefName, RefTransition, RepoDid, RepoRole, ServiceDid, Sha256Digest, StorageUsage,
     Tid, UnixSeconds, Visibility,
 };
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::{CoreRequest, KnotConfig, KnotService};
+use crate::{CoreBody, CoreRequest, CoreResponse, KnotConfig, KnotPorts, KnotService};
 
 // ---------------------------------------------------------------------------
-// Minimal in-memory test fakes for all prusik-ports traits
+// Extension helpers over shared prusik-testutil::MockHttpClient
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
-pub(super) struct MemObjects(pub(super) Mutex<BTreeMap<String, Bytes>>);
+pub(super) trait MockHttpExt {
+    fn set_custom<F>(&self, handler: F)
+    where
+        F: Fn(&HttpRequest) -> Option<Result<HttpResponse, PortError>> + Send + Sync + 'static;
 
-impl ObjectStore for MemObjects {
-    fn head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<ObjectMeta>, PortError>> {
-        let meta = self.0.lock().unwrap().get(key).map(|b| ObjectMeta {
-            key: key.to_owned(),
-            size: b.len() as u64,
-            etag: None,
-            content_type: None,
-            last_modified_secs: Some(1_780_000_000),
-        });
-        Box::pin(async move { Ok(meta) })
+    fn register_actor(&self, did: &str, handle: &str, signer: &K256Signer);
+
+    fn register_actor_with_pds(
+        &self,
+        did: &str,
+        handle: &str,
+        signer: &K256Signer,
+        pds_endpoint: &str,
+        knot_endpoint: Option<&str>,
+    );
+}
+
+impl MockHttpExt for MockHttp {
+    fn set_custom<F>(&self, handler: F)
+    where
+        F: Fn(&HttpRequest) -> Option<Result<HttpResponse, PortError>> + Send + Sync + 'static,
+    {
+        self.set_handler(handler);
     }
 
-    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
-        let data = self.0.lock().unwrap().get(key).cloned();
-        Box::pin(async move { Ok(data) })
+    fn register_actor(&self, did: &str, handle: &str, signer: &K256Signer) {
+        self.register_did_actor(
+            did,
+            handle,
+            &signer.multikey(),
+            Some("https://pds.example.com"),
+            None,
+        );
     }
 
-    fn get_range<'a>(
-        &'a self,
-        key: &'a str,
-        range: Range<u64>,
-    ) -> BoxFuture<'a, Result<Bytes, PortError>> {
-        let res = self
-            .0
-            .lock()
-            .unwrap()
-            .get(key)
-            .map(|b| b.slice(range.start as usize..range.end as usize))
-            .ok_or_else(|| PortError::NotFound(key.to_owned()));
-        Box::pin(async move { res })
-    }
-
-    fn put<'a>(
-        &'a self,
-        key: &'a str,
-        body: Bytes,
-        opts: PutOptions,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        let mut map = self.0.lock().unwrap();
-        let res = if opts.if_not_exists && map.contains_key(key) {
-            Err(PortError::AlreadyExists(key.to_owned()))
-        } else {
-            map.insert(key.to_owned(), body);
-            Ok(())
-        };
-        Box::pin(async move { res })
-    }
-
-    fn delete_batch<'a>(&'a self, keys: &'a [String]) -> BoxFuture<'a, Result<(), PortError>> {
-        let mut map = self.0.lock().unwrap();
-        for k in keys {
-            map.remove(k);
-        }
-        Box::pin(async { Ok(()) })
-    }
-
-    fn list<'a>(
-        &'a self,
-        prefix: &'a str,
-        _cursor: Option<&'a str>,
-        limit: u32,
-    ) -> BoxFuture<'a, Result<ListPage, PortError>> {
-        let objects: Vec<ObjectMeta> = self
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(k, _)| k.starts_with(prefix))
-            .take(limit as usize)
-            .map(|(k, v)| ObjectMeta {
-                key: k.clone(),
-                size: v.len() as u64,
-                etag: None,
-                content_type: None,
-                last_modified_secs: Some(1_780_000_000),
-            })
-            .collect();
-        Box::pin(async move {
-            Ok(ListPage {
-                objects,
-                next_cursor: None,
-            })
-        })
+    fn register_actor_with_pds(
+        &self,
+        did: &str,
+        handle: &str,
+        signer: &K256Signer,
+        pds_endpoint: &str,
+        knot_endpoint: Option<&str>,
+    ) {
+        self.register_did_actor(
+            did,
+            handle,
+            &signer.multikey(),
+            Some(pds_endpoint),
+            knot_endpoint,
+        );
     }
 }
+
+// ---------------------------------------------------------------------------
+// In-memory RegistryStore, RepoMetaStore, and FirehoseHub test doubles
+// ---------------------------------------------------------------------------
 
 #[derive(Default)]
 pub(super) struct MemRegistry {
     pub(super) repos: Mutex<BTreeMap<RepoDid, HostedRepo>>,
     pub(super) deleted: Mutex<HashSet<RepoDid>>,
-    pub(super) jtis: Mutex<HashSet<(AccountDid, String)>>,
+    pub(super) jtis: Mutex<HashMap<(AccountDid, String), u64>>,
     pub(super) invites: Mutex<BTreeMap<String, InviteCodeRecord>>,
     pub(super) members: Mutex<BTreeMap<AccountDid, MemberRecord>>,
     pub(super) blocked: Mutex<BTreeMap<AccountDid, BlockRecord>>,
     pub(super) reservations: Mutex<BTreeMap<RepoDid, KeyReservation>>,
     pub(super) notify_targets: Mutex<Vec<NotifyRegistration>>,
     pub(super) repo_bytes: Mutex<BTreeMap<RepoDid, u64>>,
+    pub(super) is_blocked_calls: AtomicUsize,
+    pub(super) fail_is_blocked_from_call: Mutex<Option<usize>>,
+    pub(super) fail_is_member: AtomicBool,
+    clock: Option<Arc<dyn Clock>>,
+}
+
+impl MemRegistry {
+    fn with_clock(clock: Arc<dyn Clock>) -> Self {
+        Self {
+            clock: Some(clock),
+            ..Self::default()
+        }
+    }
+
+    fn now_micros(&self) -> Option<u64> {
+        self.clock.as_ref().map(|c| c.now_unix_micros())
+    }
 }
 
 impl RegistryStore for MemRegistry {
@@ -150,44 +137,81 @@ impl RegistryStore for MemRegistry {
         owner: &'a AccountDid,
         name_or_rkey: &'a str,
     ) -> BoxFuture<'a, Result<Option<HostedRepo>, PortError>> {
+        // Priority matches SQLite (`sqlite_registry.rs`):
+        // 0 = exact rkey, 1 = case-insensitive rkey, 2 = exact name.
         let repo = self
             .repos
             .lock()
             .unwrap()
             .values()
-            .find(|r| {
-                &r.owner == owner
-                    && (r.rkey.as_str() == name_or_rkey || r.name.as_str() == name_or_rkey)
+            .filter(|r| &r.owner == owner)
+            .filter_map(|r| {
+                let rank = if r.rkey.as_str() == name_or_rkey {
+                    0u8
+                } else if r.rkey.as_str().eq_ignore_ascii_case(name_or_rkey) {
+                    1u8
+                } else if r.name.as_str() == name_or_rkey {
+                    2u8
+                } else {
+                    return None;
+                };
+                Some((rank, r))
             })
-            .cloned();
+            .min_by_key(|(rank, _)| *rank)
+            .map(|(_, r)| r.clone());
         Box::pin(async move { Ok(repo) })
     }
 
     fn list_repos<'a>(
         &'a self,
-        _cursor: Option<&'a str>,
+        cursor: Option<&'a str>,
         limit: u32,
     ) -> BoxFuture<'a, Result<RepoListPage, PortError>> {
-        let repos = self
+        let limit_usize = limit.max(1) as usize;
+        let mut repos: Vec<HostedRepo> = self
             .repos
             .lock()
             .unwrap()
             .values()
-            .take(limit as usize)
+            .filter(|r| cursor.is_none_or(|c| r.did.as_str() > c))
+            .take(limit_usize + 1)
             .cloned()
             .collect();
-        Box::pin(async move {
-            Ok(RepoListPage {
-                repos,
-                next_cursor: None,
-            })
-        })
+        let has_more = repos.len() > limit_usize;
+        if has_more {
+            repos.truncate(limit_usize);
+        }
+        let next_cursor = if has_more {
+            repos.last().map(|r| r.did.as_str().to_owned())
+        } else {
+            None
+        };
+        Box::pin(async move { Ok(RepoListPage { repos, next_cursor }) })
     }
 
     fn register_repo<'a>(&'a self, repo: HostedRepo) -> BoxFuture<'a, Result<(), PortError>> {
+        let deleted = self.deleted.lock().unwrap();
+        if deleted.contains(&repo.did) {
+            return Box::pin(async move {
+                Err(PortError::AlreadyExists(format!(
+                    "repository DID {} was deleted and cannot be reused",
+                    repo.did
+                )))
+            });
+        }
+        drop(deleted);
+
         let mut map = self.repos.lock().unwrap();
         let res = if map.contains_key(&repo.did) {
             Err(PortError::AlreadyExists(repo.did.to_string()))
+        } else if map
+            .values()
+            .any(|existing| existing.owner == repo.owner && existing.rkey == repo.rkey)
+        {
+            Err(PortError::AlreadyExists(format!(
+                "repository ({}, {}) already exists",
+                repo.owner, repo.rkey
+            )))
         } else {
             map.insert(repo.did.clone(), repo);
             Ok(())
@@ -201,30 +225,34 @@ impl RegistryStore for MemRegistry {
         patch: RepoPatch,
     ) -> BoxFuture<'a, Result<HostedRepo, PortError>> {
         let mut map = self.repos.lock().unwrap();
-        let res = match map.get_mut(did) {
+        let res = match map.get(did).cloned() {
             None => Err(PortError::NotFound(did.to_string())),
-            Some(repo) => {
-                if let Some(branch) = patch.default_branch {
-                    repo.default_branch = branch;
+            Some(mut updated) => {
+                updated.apply_patch(patch);
+                let collides = map.values().any(|other| {
+                    other.did != updated.did
+                        && other.owner == updated.owner
+                        && other.rkey == updated.rkey
+                });
+                if collides {
+                    Err(PortError::AlreadyExists(format!(
+                        "repository ({}, {}) already exists",
+                        updated.owner, updated.rkey
+                    )))
+                } else {
+                    map.insert(did.clone(), updated.clone());
+                    Ok(updated)
                 }
-                if let Some(vis) = patch.visibility {
-                    repo.visibility = vis;
-                }
-                if let Some(pol) = patch.contribution_policy {
-                    repo.contribution_policy = pol;
-                }
-                if let Some(desc) = patch.description {
-                    repo.description = desc;
-                }
-                Ok(repo.clone())
             }
         };
         Box::pin(async move { res })
     }
 
     fn delete_repo<'a>(&'a self, did: &'a RepoDid) -> BoxFuture<'a, Result<(), PortError>> {
-        self.repos.lock().unwrap().remove(did);
-        self.deleted.lock().unwrap().insert(did.clone());
+        if self.repos.lock().unwrap().remove(did).is_some() {
+            self.deleted.lock().unwrap().insert(did.clone());
+        }
+        self.repo_bytes.lock().unwrap().remove(did);
         Box::pin(async { Ok(()) })
     }
 
@@ -237,14 +265,20 @@ impl RegistryStore for MemRegistry {
         &'a self,
         issuer: &'a AccountDid,
         jti: &'a str,
-        _expires_micros: u64,
+        expires_micros: u64,
     ) -> BoxFuture<'a, Result<bool, PortError>> {
-        let ok = self
-            .jtis
-            .lock()
-            .unwrap()
-            .insert((issuer.clone(), jti.to_owned()));
-        Box::pin(async move { Ok(ok) })
+        let mut jtis = self.jtis.lock().unwrap();
+        if let Some(now) = self.now_micros() {
+            jtis.retain(|_, exp| *exp > now);
+        }
+        let key = (issuer.clone(), jti.to_owned());
+        let admitted = if let std::collections::hash_map::Entry::Vacant(e) = jtis.entry(key) {
+            e.insert(expires_micros);
+            true
+        } else {
+            false
+        };
+        Box::pin(async move { Ok(admitted) })
     }
 
     fn create_invite_code<'a>(
@@ -309,6 +343,13 @@ impl RegistryStore for MemRegistry {
     }
 
     fn is_member<'a>(&'a self, did: &'a AccountDid) -> BoxFuture<'a, Result<bool, PortError>> {
+        if self.fail_is_member.load(Ordering::SeqCst) {
+            return Box::pin(async {
+                Err(PortError::Unavailable(
+                    "registry is_member temporarily unavailable".into(),
+                ))
+            });
+        }
         let flag = self.members.lock().unwrap().contains_key(did);
         Box::pin(async move { Ok(flag) })
     }
@@ -332,6 +373,16 @@ impl RegistryStore for MemRegistry {
     }
 
     fn is_blocked<'a>(&'a self, did: &'a AccountDid) -> BoxFuture<'a, Result<bool, PortError>> {
+        let call = self.is_blocked_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(threshold) = *self.fail_is_blocked_from_call.lock().unwrap()
+            && call >= threshold
+        {
+            return Box::pin(async {
+                Err(PortError::Unavailable(
+                    "registry is_blocked temporarily unavailable".into(),
+                ))
+            });
+        }
         let flag = self.blocked.lock().unwrap().contains_key(did);
         Box::pin(async move { Ok(flag) })
     }
@@ -344,11 +395,13 @@ impl RegistryStore for MemRegistry {
     fn put_reservation<'a>(
         &'a self,
         reservation: KeyReservation,
+        now: UnixSeconds,
     ) -> BoxFuture<'a, Result<(), PortError>> {
         let mut map = self.reservations.lock().unwrap();
+        map.retain(|_, r| r.expires_at > now);
         let res = if let Some(existing) = map.get(&reservation.repo_did)
             && existing.owner != reservation.owner
-            && existing.expires_at > UnixSeconds::new(0)
+            && existing.expires_at > now
         {
             Err(PortError::AlreadyExists("reserved by another owner".into()))
         } else {
@@ -365,6 +418,7 @@ impl RegistryStore for MemRegistry {
         now: UnixSeconds,
     ) -> BoxFuture<'a, Result<Option<KeyReservation>, PortError>> {
         let mut map = self.reservations.lock().unwrap();
+        map.retain(|_, r| r.expires_at > now);
         let matches = map
             .get(repo_did)
             .is_some_and(|r| &r.owner == owner && r.expires_at > now);
@@ -461,8 +515,9 @@ pub(super) struct RepoState {
     pub(super) blobs: BTreeMap<BlobCid, StoredBlobMeta>,
     pub(super) lfs_objects: BTreeMap<Sha256Digest, u64>,
     pub(super) outbox: Vec<OutboxEntry>,
-    pub(super) jtis: HashSet<(AccountDid, String)>,
+    pub(super) jtis: HashMap<(AccountDid, String), u64>,
     pub(super) leases: BTreeMap<ServiceDid, SpaceLease>,
+    pub(super) lease_counter: u64,
     pub(super) import_state: Option<ImportState>,
     pub(super) handover: Option<HandoverRecord>,
     pub(super) compaction_scheduled: u32,
@@ -471,32 +526,54 @@ pub(super) struct RepoState {
 #[derive(Default)]
 pub(super) struct MemMeta {
     pub(super) repos: Mutex<HashMap<RepoDid, RepoState>>,
+    pub(super) all_records_calls: AtomicUsize,
+    pub(super) list_record_cids_calls: AtomicUsize,
+    pub(super) list_packs_calls: AtomicUsize,
+    pub(super) list_pack_headers_calls: AtomicUsize,
+    pub(super) fail_delete_repo: AtomicBool,
+    clock: Option<Arc<dyn Clock>>,
 }
 
 impl MemMeta {
-    fn apply_writes(
-        state: &mut RepoState,
-        writes: Vec<prusik_ports::RecordWrite>,
-    ) -> Result<(), PortError> {
+    fn with_clock(clock: Arc<dyn Clock>) -> Self {
+        Self {
+            clock: Some(clock),
+            ..Self::default()
+        }
+    }
+
+    fn now_micros(&self) -> Option<u64> {
+        self.clock.as_ref().map(|c| c.now_unix_micros())
+    }
+
+    /// Validates all swap preconditions across a batch without mutating
+    /// `state`, so failed transactions leave zero partial state.
+    fn validate_writes(state: &RepoState, writes: &[RecordWrite]) -> Result<(), PortError> {
+        let mut simulated: HashMap<(RecordCollection, RecordRkey), Option<RecordCid>> =
+            HashMap::new();
         for w in writes {
             let key = (w.collection.clone(), w.rkey.clone());
+            let current = match simulated.get(&key) {
+                Some(v) => *v,
+                None => state.records.get(&key).map(|r| r.cid),
+            };
             match w.swap {
                 SwapCondition::Any => {}
                 SwapCondition::MustNotExist => {
-                    if let Some(cur) = state.records.get(&key) {
+                    if let Some(cur_cid) = current {
                         return Err(PortError::InvalidSwap {
                             uri: format!("at://{}/{}/{}", state.hosted.did, w.collection, w.rkey),
-                            current_cid: cur.cid,
+                            current_cid: cur_cid,
                             message: "record already exists".into(),
                         });
                     }
                 }
-                SwapCondition::Matches(expected) => match state.records.get(&key) {
-                    Some(cur) if cur.cid == expected => {}
-                    Some(cur) => {
+                SwapCondition::Matches(expected) => match current {
+                    Some(cur_cid) if cur_cid == expected => {}
+                    Some(cur_cid) => {
                         return Err(PortError::InvalidSwap {
                             uri: format!("at://{}/{}/{}", state.hosted.did, w.collection, w.rkey),
-                            current_cid: cur.cid,
+                            current_cid: cur_cid,
                             message: "swapRecord CID mismatch".into(),
                         });
                     }
@@ -505,6 +582,21 @@ impl MemMeta {
                     }
                 },
             }
+            match w.kind {
+                RecordWriteKind::Put { cid, .. } => {
+                    simulated.insert(key, Some(cid));
+                }
+                RecordWriteKind::Delete => {
+                    simulated.insert(key, None);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_validated_writes(state: &mut RepoState, writes: Vec<RecordWrite>) {
+        for w in writes {
+            let key = (w.collection.clone(), w.rkey.clone());
             match w.kind {
                 RecordWriteKind::Put { cid, body } => {
                     state.records.insert(
@@ -534,7 +626,6 @@ impl MemMeta {
                 );
             }
         }
-        Ok(())
     }
 }
 
@@ -572,12 +663,36 @@ impl GitMetaReader for MemMeta {
         &'a self,
         repo: &'a RepoDid,
     ) -> BoxFuture<'a, Result<Vec<PackMeta>, PortError>> {
+        self.list_packs_calls.fetch_add(1, Ordering::SeqCst);
         let res = self
             .repos
             .lock()
             .unwrap()
             .get(repo)
             .map(|s| s.packs.clone())
+            .ok_or_else(|| PortError::NotFound(repo.to_string()));
+        Box::pin(async move { res })
+    }
+
+    fn list_pack_headers<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+    ) -> BoxFuture<'a, Result<Vec<PackMeta>, PortError>> {
+        self.list_pack_headers_calls.fetch_add(1, Ordering::SeqCst);
+        let res = self
+            .repos
+            .lock()
+            .unwrap()
+            .get(repo)
+            .map(|s| {
+                s.packs
+                    .iter()
+                    .map(|p| PackMeta {
+                        inline_bytes: None,
+                        ..p.clone()
+                    })
+                    .collect()
+            })
             .ok_or_else(|| PortError::NotFound(repo.to_string()));
         Box::pin(async move { res })
     }
@@ -598,10 +713,22 @@ impl GitMetaReader for MemMeta {
 
     fn query_commits<'a>(
         &'a self,
-        _repo: &'a RepoDid,
-        _query: CommitGraphQuery,
+        repo: &'a RepoDid,
+        query: CommitGraphQuery,
     ) -> BoxFuture<'a, Result<CommitGraphPage, PortError>> {
-        Box::pin(async { Ok(CommitGraphPage::default()) })
+        let res = (|| {
+            let guard = self.repos.lock().unwrap();
+            let Some(state) = guard.get(repo) else {
+                return Ok(CommitGraphPage::default());
+            };
+            let Some(tip) = query.tip else {
+                return Ok(CommitGraphPage::default());
+            };
+            crate::compute::walk_commit_graph_from_tip(tip, query.cursor, query.limit, |oid| {
+                Ok(state.commits.get(&oid).cloned())
+            })
+        })();
+        Box::pin(async move { res })
     }
 }
 
@@ -623,8 +750,9 @@ impl RepoMetaStore for MemMeta {
                 blobs: BTreeMap::new(),
                 lfs_objects: BTreeMap::new(),
                 outbox: Vec::new(),
-                jtis: HashSet::new(),
+                jtis: HashMap::new(),
                 leases: BTreeMap::new(),
+                lease_counter: 0,
                 import_state: None,
                 handover: None,
                 compaction_scheduled: 0,
@@ -655,18 +783,7 @@ impl RepoMetaStore for MemMeta {
         let res = match map.get_mut(repo) {
             None => Err(PortError::NotFound(repo.to_string())),
             Some(state) => {
-                if let Some(b) = patch.default_branch {
-                    state.hosted.default_branch = b;
-                }
-                if let Some(v) = patch.visibility {
-                    state.hosted.visibility = v;
-                }
-                if let Some(p) = patch.contribution_policy {
-                    state.hosted.contribution_policy = p;
-                }
-                if let Some(d) = patch.description {
-                    state.hosted.description = d;
-                }
+                state.hosted.apply_patch(patch);
                 Ok(state.hosted.clone())
             }
         };
@@ -674,6 +791,13 @@ impl RepoMetaStore for MemMeta {
     }
 
     fn delete_repo<'a>(&'a self, repo: &'a RepoDid) -> BoxFuture<'a, Result<(), PortError>> {
+        if self.fail_delete_repo.load(Ordering::SeqCst) {
+            return Box::pin(async {
+                Err(PortError::Unavailable(
+                    "injected meta delete_repo failure".into(),
+                ))
+            });
+        }
         self.repos.lock().unwrap().remove(repo);
         Box::pin(async { Ok(()) })
     }
@@ -688,49 +812,63 @@ impl RepoMetaStore for MemMeta {
             let state = map
                 .get_mut(repo)
                 .ok_or_else(|| PortError::NotFound(repo.to_string()))?;
+
+            // Validate ALL ref CAS transitions and record swaps BEFORE mutating
+            // any field on `state`.
+            let mut simulated_refs = state.refs.clone();
             for upd in &tx.ref_updates {
-                let current = state.refs.get(&upd.name).copied();
+                let current = simulated_refs.get(&upd.name).copied();
                 match upd.transition {
-                    RefTransition::Create { .. } if current.is_some() => {
-                        return Err(PortError::CasConflict(format!(
-                            "ref {} already exists",
-                            upd.name
-                        )));
+                    RefTransition::Create { new } => {
+                        if current.is_some() {
+                            return Err(PortError::CasConflict(format!(
+                                "ref {} already exists",
+                                upd.name
+                            )));
+                        }
+                        simulated_refs.insert(upd.name.clone(), new);
                     }
-                    RefTransition::Advance { old, .. } | RefTransition::Delete { old }
-                        if current != Some(old) =>
-                    {
-                        return Err(PortError::CasConflict(format!(
-                            "ref {} CAS mismatch",
-                            upd.name
-                        )));
+                    RefTransition::Advance { old, new } => {
+                        if current != Some(old) {
+                            return Err(PortError::CasConflict(format!(
+                                "ref {} CAS mismatch",
+                                upd.name
+                            )));
+                        }
+                        simulated_refs.insert(upd.name.clone(), new);
                     }
-                    _ => {}
+                    RefTransition::Delete { old } => {
+                        if current != Some(old) {
+                            return Err(PortError::CasConflict(format!(
+                                "ref {} CAS mismatch",
+                                upd.name
+                            )));
+                        }
+                        simulated_refs.remove(&upd.name);
+                    }
                 }
             }
-            for upd in tx.ref_updates {
-                match upd.transition {
-                    RefTransition::Create { new } | RefTransition::Advance { new, .. } => {
-                        state.refs.insert(upd.name, new);
-                    }
-                    RefTransition::Delete { .. } => {
-                        state.refs.remove(&upd.name);
-                    }
-                }
-            }
+            Self::validate_writes(state, &tx.record_writes)?;
+
+            // All checks passed: commit mutations atomically.
+            state.refs = simulated_refs;
             if let Some(branch) = tx.new_default_branch {
                 state.hosted.default_branch = branch;
             }
             if let Some(pack) = tx.pack {
-                state.packs.push(pack);
+                if let Some(existing) = state.packs.iter_mut().find(|p| p.pack_id == pack.pack_id) {
+                    *existing = pack;
+                } else {
+                    state.packs.push(pack);
+                }
             }
             for loc in tx.objects {
                 state.objects.entry(loc.oid).or_insert(loc);
             }
             for row in tx.commits {
-                state.commits.insert(row.oid, row);
+                state.commits.entry(row.oid).or_insert(row);
             }
-            Self::apply_writes(state, tx.record_writes)?;
+            Self::apply_validated_writes(state, tx.record_writes);
             let commit_head = if let Some(at_commit) = tx.at_commit {
                 let h = at_commit.head.clone();
                 state.head = Some(at_commit);
@@ -762,7 +900,8 @@ impl RepoMetaStore for MemMeta {
             let state = map
                 .get_mut(repo)
                 .ok_or_else(|| PortError::NotFound(repo.to_string()))?;
-            Self::apply_writes(state, tx.writes)?;
+            Self::validate_writes(state, &tx.writes)?;
+            Self::apply_validated_writes(state, tx.writes);
             let head = tx.at_commit.head.clone();
             state.head = Some(tx.at_commit);
             if let Some(entry) = tx.outbox {
@@ -793,6 +932,11 @@ impl RepoMetaStore for MemMeta {
         repo: &'a RepoDid,
         query: ListRecordsQuery,
     ) -> BoxFuture<'a, Result<Vec<StoredRecord>, PortError>> {
+        // Matches SQLite (`sqlite_repo/atproto.rs`) & RepoDO:
+        // - `reverse = false` (default): DESC by rkey, cursor filters `rkey <
+        //   cursor`
+        // - `reverse = true`:            ASC  by rkey, cursor filters `rkey >
+        //   cursor`
         let mut out: Vec<StoredRecord> = self
             .repos
             .lock()
@@ -802,21 +946,21 @@ impl RepoMetaStore for MemMeta {
                 s.records
                     .values()
                     .filter(|r| r.collection == query.collection)
+                    .filter(|r| {
+                        query.cursor.as_deref().is_none_or(|cursor| {
+                            if query.reverse {
+                                r.rkey.as_str() > cursor
+                            } else {
+                                r.rkey.as_str() < cursor
+                            }
+                        })
+                    })
                     .cloned()
                     .collect()
             })
             .unwrap_or_default();
-        if query.reverse {
+        if !query.reverse {
             out.reverse();
-        }
-        if let Some(cursor) = query.cursor.as_deref() {
-            out.retain(|r| {
-                if query.reverse {
-                    r.rkey.as_str() < cursor
-                } else {
-                    r.rkey.as_str() > cursor
-                }
-            });
         }
         out.truncate(query.limit as usize);
         Box::pin(async move { Ok(out) })
@@ -826,12 +970,37 @@ impl RepoMetaStore for MemMeta {
         &'a self,
         repo: &'a RepoDid,
     ) -> BoxFuture<'a, Result<Vec<StoredRecord>, PortError>> {
+        self.all_records_calls.fetch_add(1, Ordering::SeqCst);
         let out = self
             .repos
             .lock()
             .unwrap()
             .get(repo)
             .map(|s| s.records.values().cloned().collect())
+            .unwrap_or_default();
+        Box::pin(async move { Ok(out) })
+    }
+
+    fn list_record_cids<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+    ) -> BoxFuture<'a, Result<Vec<RecordCidEntry>, PortError>> {
+        self.list_record_cids_calls.fetch_add(1, Ordering::SeqCst);
+        let out = self
+            .repos
+            .lock()
+            .unwrap()
+            .get(repo)
+            .map(|s| {
+                s.records
+                    .values()
+                    .map(|rec| RecordCidEntry {
+                        collection: rec.collection.clone(),
+                        rkey: rec.rkey.clone(),
+                        cid: rec.cid,
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
         Box::pin(async move { Ok(out) })
     }
@@ -869,10 +1038,28 @@ impl RepoMetaStore for MemMeta {
 
     fn export_car<'a>(
         &'a self,
-        _repo: &'a RepoDid,
-        _path_filter: Option<&'a str>,
+        repo: &'a RepoDid,
+        path_filter: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
-        Box::pin(async { Ok(None) })
+        let res = (|| {
+            let guard = self.repos.lock().unwrap();
+            let Some(state) = guard.get(repo) else {
+                return Ok(None);
+            };
+            let Some(head) = &state.head else {
+                return Ok(None);
+            };
+            let records: Vec<StoredRecord> = state.records.values().cloned().collect();
+            let car = prusik_atrepo::export_repo_car(
+                head.head.cid.cid(),
+                &head.commit_bytes,
+                &records,
+                path_filter,
+            )
+            .map_err(|e| PortError::Internal(e.to_string()))?;
+            Ok(Some(Bytes::from(car)))
+        })();
+        Box::pin(async move { res })
     }
 
     fn register_blob<'a>(
@@ -903,23 +1090,39 @@ impl RepoMetaStore for MemMeta {
     fn list_blobs<'a>(
         &'a self,
         repo: &'a RepoDid,
-        _since: Option<&'a Tid>,
-        _cursor: Option<&'a str>,
+        since: Option<&'a Tid>,
+        cursor: Option<&'a str>,
         limit: u32,
     ) -> BoxFuture<'a, Result<BlobListPage, PortError>> {
-        let cids: Vec<BlobCid> = self
+        let limit_usize = limit.max(1) as usize;
+        let mut entries: Vec<(String, BlobCid)> = self
             .repos
             .lock()
             .unwrap()
             .get(repo)
-            .map(|s| s.blobs.keys().copied().take(limit as usize).collect())
-            .unwrap_or_default();
-        Box::pin(async move {
-            Ok(BlobListPage {
-                cids,
-                next_cursor: None,
+            .map(|s| {
+                s.blobs
+                    .values()
+                    .filter(|b| {
+                        since.is_none_or(|rev| b.rev.is_some_and(|r| r > *rev))
+                            && cursor.is_none_or(|c| b.cid.to_string().as_str() > c)
+                    })
+                    .map(|b| (b.cid.to_string(), b.cid))
+                    .collect()
             })
-        })
+            .unwrap_or_default();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let has_more = entries.len() > limit_usize;
+        if has_more {
+            entries.truncate(limit_usize);
+        }
+        let next_cursor = if has_more {
+            entries.last().map(|(s, _)| s.clone())
+        } else {
+            None
+        };
+        let cids = entries.into_iter().map(|(_, cid)| cid).collect();
+        Box::pin(async move { Ok(BlobListPage { cids, next_cursor }) })
     }
 
     fn admit_jti<'a>(
@@ -927,15 +1130,25 @@ impl RepoMetaStore for MemMeta {
         repo: &'a RepoDid,
         issuer: &'a AccountDid,
         jti: &'a str,
-        _expires_micros: u64,
+        expires_micros: u64,
     ) -> BoxFuture<'a, Result<bool, PortError>> {
-        let ok = self
-            .repos
-            .lock()
-            .unwrap()
-            .get_mut(repo)
-            .is_none_or(|s| s.jtis.insert((issuer.clone(), jti.to_owned())));
-        Box::pin(async move { Ok(ok) })
+        let mut map = self.repos.lock().unwrap();
+        let res = match map.get_mut(repo) {
+            None => Err(PortError::NotFound(repo.to_string())),
+            Some(s) => {
+                if let Some(now) = self.now_micros() {
+                    s.jtis.retain(|_, exp| *exp > now);
+                }
+                let key = (issuer.clone(), jti.to_owned());
+                if let std::collections::hash_map::Entry::Vacant(e) = s.jtis.entry(key) {
+                    e.insert(expires_micros);
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+        };
+        Box::pin(async move { res })
     }
 
     fn social_standing<'a>(
@@ -1102,8 +1315,25 @@ impl RepoMetaStore for MemMeta {
         let res = match map.get_mut(repo) {
             None => Err(PortError::NotFound(repo.to_string())),
             Some(s) => {
-                s.leases.insert(lease.indexer.clone(), lease.clone());
-                Ok(lease)
+                let max_row_version = s
+                    .leases
+                    .values()
+                    .map(|l| l.lease_version)
+                    .max()
+                    .unwrap_or(0);
+                let base_version = s.lease_counter.max(max_row_version);
+                let next_version = if lease.lease_version > base_version {
+                    lease.lease_version
+                } else {
+                    base_version.saturating_add(1)
+                };
+                s.lease_counter = next_version;
+                let updated = SpaceLease {
+                    lease_version: next_version,
+                    ..lease
+                };
+                s.leases.insert(updated.indexer.clone(), updated.clone());
+                Ok(updated)
             }
         };
         Box::pin(async move { res })
@@ -1133,6 +1363,9 @@ impl RepoMetaStore for MemMeta {
             let before = s.leases.len();
             s.leases.retain(|_, l| l.expires_at > now);
             revoked = (before - s.leases.len()) as u64;
+            if revoked > 0 {
+                s.lease_counter = s.lease_counter.saturating_add(1);
+            }
         }
         Box::pin(async move { Ok(revoked) })
     }
@@ -1194,18 +1427,39 @@ impl RepoMetaStore for MemMeta {
         let res = match map.get_mut(repo) {
             None => Err(PortError::NotFound(repo.to_string())),
             Some(s) => {
-                for p in &mut s.packs {
-                    if tx.retire_pack_ids.contains(&p.pack_id) {
-                        p.state = PackState::Retiring {
-                            retiring_at_secs: tx.retiring_at.get(),
-                        };
-                    }
+                // 1. Upsert the new consolidated pack.
+                let new_pack_id = tx.new_pack.pack_id.clone();
+                if let Some(existing) = s.packs.iter_mut().find(|p| p.pack_id == new_pack_id) {
+                    *existing = tx.new_pack;
+                } else {
+                    s.packs.push(tx.new_pack);
                 }
-                s.packs.push(tx.new_pack);
-                s.objects.clear();
+
+                // 2. Re-point surviving objects to the new pack.
                 for loc in tx.new_objects {
                     s.objects.insert(loc.oid, loc);
                 }
+
+                // 3. Remove ONLY objects still pointing at retired packs and
+                //    mark those packs retiring (preserving objects from any
+                //    unretired concurrent packs).
+                for retire_id in &tx.retire_pack_ids {
+                    if retire_id == &new_pack_id {
+                        continue;
+                    }
+                    s.objects.retain(|_, loc| loc.pack_id != *retire_id);
+                    for p in &mut s.packs {
+                        if p.pack_id == *retire_id {
+                            p.state = PackState::Retiring {
+                                retiring_at_secs: tx.retiring_at.get(),
+                            };
+                        }
+                    }
+                }
+
+                // 4. Prune unreachable commits and clear pending schedule.
+                s.commits.retain(|oid, _| s.objects.contains_key(oid));
+                s.compaction_scheduled = 0;
                 Ok(())
             }
         };
@@ -1382,146 +1636,42 @@ impl FirehoseHub for MemFirehose {
     }
 }
 
-pub(super) type CustomHttpHandler =
-    Box<dyn Fn(&HttpRequest) -> Option<Result<HttpResponse, PortError>> + Send + Sync>;
-
-pub(super) struct MockHttp {
-    pub(super) did_docs: Mutex<HashMap<String, Vec<u8>>>,
-    pub(super) pds_declarations: Mutex<HashSet<String>>,
-    pub(super) recorded: Mutex<Vec<HttpRequest>>,
-    pub(super) custom: Mutex<Option<CustomHttpHandler>>,
+pub(super) fn body_bytes(resp: &CoreResponse) -> &[u8] {
+    resp.body
+        .as_bytes()
+        .expect("expected buffered CoreBody::Bytes response")
 }
 
-impl MockHttp {
-    pub(super) fn new() -> Self {
-        Self {
-            did_docs: Mutex::new(HashMap::new()),
-            pds_declarations: Mutex::new(HashSet::new()),
-            recorded: Mutex::new(Vec::new()),
-            custom: Mutex::new(None),
-        }
-    }
-
-    pub(super) fn set_custom<F>(&self, handler: F)
-    where
-        F: Fn(&HttpRequest) -> Option<Result<HttpResponse, PortError>> + Send + Sync + 'static,
-    {
-        *self.custom.lock().unwrap() = Some(Box::new(handler));
-    }
-
-    pub(super) fn register_actor(&self, did: &str, handle: &str, signer: &K256Signer) {
-        self.register_actor_with_pds(did, handle, signer, "https://pds.example.com", None);
-    }
-
-    pub(super) fn register_actor_with_pds(
-        &self,
-        did: &str,
-        handle: &str,
-        signer: &K256Signer,
-        pds_endpoint: &str,
-        knot_endpoint: Option<&str>,
-    ) {
-        let mut services = vec![json!({
-            "id": "#atproto_pds",
-            "type": "AtprotoPersonalDataServer",
-            "serviceEndpoint": pds_endpoint
-        })];
-        if let Some(knot_ep) = knot_endpoint {
-            services.push(json!({
-                "id": "#tangled_knot",
-                "type": "TangledKnot",
-                "serviceEndpoint": knot_ep
-            }));
-        }
-        let doc = serde_json::to_vec(&json!({
-            "id": did,
-            "alsoKnownAs": [format!("at://{handle}")],
-            "verificationMethod": [{
-                "id": format!("{did}#atproto"),
-                "type": "Multikey",
-                "controller": did,
-                "publicKeyMultibase": signer.multikey()
-            }],
-            "service": services
-        }))
-        .unwrap();
-        self.did_docs.lock().unwrap().insert(did.to_owned(), doc);
+pub(super) async fn resolve_body(body: &CoreBody, objects: &dyn ObjectStore) -> Bytes {
+    match body {
+        CoreBody::Bytes(bytes) => bytes.clone(),
+        CoreBody::ObjectRange {
+            key,
+            offset,
+            length,
+        } => match (*offset, *length) {
+            (Some(start), Some(len)) => objects
+                .get_range(key, start..start.saturating_add(len))
+                .await
+                .unwrap(),
+            (None, None) => objects.get(key).await.unwrap().unwrap(),
+            (Some(start), None) => {
+                let meta = objects.head(key).await.unwrap().unwrap();
+                objects.get_range(key, start..meta.size).await.unwrap()
+            }
+            (None, Some(len)) => objects.get_range(key, 0..len).await.unwrap(),
+        },
     }
 }
-
-impl HttpClient for MockHttp {
-    fn execute<'a>(&'a self, req: HttpRequest) -> BoxFuture<'a, Result<HttpResponse, PortError>> {
-        self.recorded.lock().unwrap().push(req.clone());
-        if let Some(res) = self
-            .custom
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|handler| handler(&req))
-        {
-            return Box::pin(async move { res });
-        }
-        let url_str = req.url.as_str().to_owned();
-        let path = req.url.path().to_owned();
-        let did_key = if path == "/.well-known/did.json" {
-            req.url
-                .host_str()
-                .map(|host| format!("did:web:{host}"))
-                .unwrap_or_default()
-        } else {
-            path.trim_start_matches('/').to_owned()
-        };
-        if let Some(doc) = self.did_docs.lock().unwrap().get(&did_key).cloned() {
-            return Box::pin(async move {
-                Ok(HttpResponse {
-                    status: StatusCode::OK,
-                    headers: HeaderMap::new(),
-                    body: Bytes::from(doc),
-                })
-            });
-        }
-        if path == "/xrpc/com.atproto.repo.getRecord" {
-            let exists = self.pds_declarations.lock().unwrap().contains(&url_str);
-            let status = if exists {
-                StatusCode::OK
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            return Box::pin(async move {
-                Ok(HttpResponse {
-                    status,
-                    headers: HeaderMap::new(),
-                    body: Bytes::from_static(b"{}"),
-                })
-            });
-        }
-        Box::pin(async {
-            Ok(HttpResponse {
-                status: StatusCode::NOT_FOUND,
-                headers: HeaderMap::new(),
-                body: Bytes::new(),
-            })
-        })
-    }
-}
-
-pub(super) type TestKnot = KnotService<
-    MemObjects,
-    MemMeta,
-    MemRegistry,
-    MemFirehose,
-    MockHttp,
-    ManualClock,
-    SeededEntropy,
-    K256Signer,
->;
 
 pub(super) struct Harness {
-    pub(super) service: TestKnot,
+    pub(super) service: KnotService,
+    pub(super) objects: Arc<MemObjects>,
     pub(super) firehose: Arc<MemFirehose>,
     pub(super) meta: Arc<MemMeta>,
     pub(super) registry: Arc<MemRegistry>,
     pub(super) http: Arc<MockHttp>,
+    pub(super) clock: Arc<ManualClock>,
     pub(super) knot_signer: Arc<K256Signer>,
     pub(super) alice: AccountDid,
     pub(super) alice_signer: K256Signer,
@@ -1549,9 +1699,9 @@ impl Harness {
         let now_secs = 1_780_309_900i64;
         let clock = Arc::new(ManualClock::new((now_secs as u64) * 1_000_000));
         let entropy = Arc::new(SeededEntropy::new(7));
-        let objects = Arc::new(MemObjects::default());
-        let meta = Arc::new(MemMeta::default());
-        let registry = Arc::new(MemRegistry::default());
+        let objects = Arc::new(MemObjects::new());
+        let meta = Arc::new(MemMeta::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
+        let registry = Arc::new(MemRegistry::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
         let firehose = Arc::new(MemFirehose::default());
 
         let mut config = KnotConfig::new(
@@ -1559,6 +1709,7 @@ impl Harness {
             Url::parse("https://knot.example.com").unwrap(),
         );
         config.plc_url = "local".to_owned();
+        config.default_object_format = ObjectFormat::Sha1;
         config.admission = AdmissionPolicy::Open;
         config.admins = vec![alice.clone()];
         config.contact_email = Some("ops@example.com".to_owned());
@@ -1566,23 +1717,27 @@ impl Harness {
 
         let service = KnotService::new(
             config,
-            objects,
-            Arc::clone(&meta),
-            Arc::clone(&registry),
-            Arc::clone(&firehose),
-            Arc::clone(&http),
-            clock,
-            entropy,
-            Arc::clone(&knot_signer),
+            KnotPorts {
+                objects: Arc::clone(&objects) as Arc<dyn ObjectStore>,
+                meta: Arc::clone(&meta) as Arc<dyn RepoMetaStore>,
+                registry: Arc::clone(&registry) as Arc<dyn RegistryStore>,
+                firehose: Arc::clone(&firehose) as Arc<dyn FirehoseHub>,
+                http: Arc::clone(&http) as Arc<dyn HttpClient>,
+                clock: Arc::clone(&clock) as Arc<dyn Clock>,
+                entropy,
+                signer: Arc::clone(&knot_signer) as Arc<dyn prusik_ports::Signer>,
+            },
         )
         .unwrap();
 
         Self {
             service,
+            objects,
             firehose,
             meta,
             registry,
             http,
+            clock,
             knot_signer,
             alice,
             alice_signer,
@@ -1590,6 +1745,10 @@ impl Harness {
             bob_signer,
             now_secs,
         }
+    }
+
+    pub(super) async fn resolve_body(&self, body: &CoreBody) -> Bytes {
+        resolve_body(body, self.objects.as_ref()).await
     }
 
     pub(super) fn jwt(
@@ -1600,17 +1759,10 @@ impl Harness {
         lxm: &str,
         jti: &str,
     ) -> String {
-        mint_service_jwt(
-            signer,
-            iss.as_str(),
-            aud,
-            lxm,
-            jti,
-            self.now_secs,
-            self.now_secs + 120,
-        )
-        .unwrap()
-        .to_string()
+        let now = self.clock.now_unix_seconds();
+        mint_service_jwt(signer, iss.as_str(), aud, lxm, jti, now, now + 120)
+            .unwrap()
+            .to_string()
     }
 
     pub(super) async fn create_repo(&self, name: &str, private: bool, jti: &str) -> String {
@@ -1636,54 +1788,9 @@ impl Harness {
             Some("no-store"),
             "authenticated responses must set Cache-Control: no-store"
         );
-        let val: Value = serde_json::from_slice(&resp.body).unwrap();
+        let val: Value = serde_json::from_slice(body_bytes(&resp)).unwrap();
         val["did"].as_str().unwrap().to_owned()
     }
-}
-
-pub(super) fn build_two_commit_pack(format: ObjectFormat) -> (Oid, Oid, Bytes) {
-    let readme1 = b"# prusik\nhello\n".to_vec();
-    let readme1_oid = compute_object_oid(format, ObjectKind::Blob, &readme1);
-    let mut t1 = Vec::new();
-    t1.extend_from_slice(b"100644 README.md\0");
-    t1.extend_from_slice(readme1_oid.as_bytes());
-    let t1_oid = compute_object_oid(format, ObjectKind::Tree, &t1);
-    let c1 = format!(
-        "tree {t1_oid}\nauthor alice <alice@example.com> 1780309800 +0000\ncommitter alice <alice@example.com> 1780309800 +0000\n\ninitial commit\n"
-    )
-    .into_bytes();
-    let c1_oid = compute_object_oid(format, ObjectKind::Commit, &c1);
-
-    let readme2 = b"# prusik\nhello tangled\n".to_vec();
-    let readme2_oid = compute_object_oid(format, ObjectKind::Blob, &readme2);
-    let lib_rs = b"pub fn answer() -> u32 { 42 }\n".to_vec();
-    let lib_rs_oid = compute_object_oid(format, ObjectKind::Blob, &lib_rs);
-    let mut t2 = Vec::new();
-    t2.extend_from_slice(b"100644 README.md\0");
-    t2.extend_from_slice(readme2_oid.as_bytes());
-    t2.extend_from_slice(b"100644 lib.rs\0");
-    t2.extend_from_slice(lib_rs_oid.as_bytes());
-    let t2_oid = compute_object_oid(format, ObjectKind::Tree, &t2);
-    let c2 = format!(
-        "tree {t2_oid}\nparent {c1_oid}\nauthor alice <alice@example.com> 1780309860 +0000\ncommitter alice <alice@example.com> 1780309860 +0000\n\nadd lib.rs\n"
-    )
-    .into_bytes();
-    let c2_oid = compute_object_oid(format, ObjectKind::Commit, &c2);
-
-    let (pack, _) = write_pack_from_objects(
-        format,
-        &[
-            (ObjectKind::Blob, &readme1),
-            (ObjectKind::Tree, &t1),
-            (ObjectKind::Commit, &c1),
-            (ObjectKind::Blob, &readme2),
-            (ObjectKind::Blob, &lib_rs),
-            (ObjectKind::Tree, &t2),
-            (ObjectKind::Commit, &c2),
-        ],
-    )
-    .unwrap();
-    (c1_oid, c2_oid, pack)
 }
 
 pub(super) fn basic_header(user: &str, pass: &str) -> String {

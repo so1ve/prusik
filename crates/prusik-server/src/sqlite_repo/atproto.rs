@@ -1,8 +1,8 @@
 use bytes::Bytes;
 use prusik_ports::{
     BlobListPage, Clock, CommitHead, ListRecordsQuery, OutboxEntry, PortError, PrivateOp,
-    PrivateOpsPage, RecordCommitResult, RecordCommitTx, RecordWrite, RecordWriteKind,
-    SignedAtCommit, StoredBlobMeta, StoredRecord, SwapCondition,
+    PrivateOpsPage, RecordCidEntry, RecordCommitResult, RecordCommitTx, RecordWrite,
+    RecordWriteKind, SignedAtCommit, StoredBlobMeta, StoredRecord, SwapCondition,
 };
 use prusik_types::{
     AccountDid, BlobCid, RecordCid, RecordCollection, RecordRkey, RepoDid, Tid, Visibility,
@@ -12,6 +12,14 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use super::schema;
 use crate::SystemClock;
 use crate::sqlite_util::map_sql;
+
+/// Maximum number of retained private outbox frames per repository (matching
+/// `EXPORT_FRAME_WINDOW` in `prusik-core` and Cloudflare Worker `RepoDO`).
+pub(super) const EXPORT_FRAME_WINDOW: usize = 5_000;
+
+/// Maximum exponential backoff delay in seconds for failed public outbox
+/// deliveries (matching `worker/src/repo/alarm.ts`).
+const MAX_OUTBOX_BACKOFF_SECS: i64 = 3_600;
 
 pub(super) fn apply_record_writes(
     tx: &Transaction<'_>,
@@ -132,8 +140,30 @@ pub(super) fn insert_outbox(tx: &Transaction<'_>, entry: &OutboxEntry) -> Result
         ],
     )
     .map_err(map_sql)?;
+    if entry.visibility == Visibility::Private {
+        prune_private_outbox(tx)?;
+    }
 
     Ok(())
+}
+
+pub(super) fn prune_private_outbox(conn: &Connection) -> Result<usize, PortError> {
+    let cutoff: Option<String> = conn
+        .query_row(
+            "SELECT rev FROM outbox WHERE visibility = 'private' ORDER BY rev DESC LIMIT 1 OFFSET ?1",
+            params![EXPORT_FRAME_WINDOW as i64],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_sql)?;
+    let Some(cutoff_rev) = cutoff else {
+        return Ok(0);
+    };
+    conn.execute(
+        "DELETE FROM outbox WHERE visibility = 'private' AND rev <= ?1",
+        params![cutoff_rev],
+    )
+    .map_err(map_sql)
 }
 
 pub(super) fn commit_records(
@@ -254,6 +284,43 @@ pub(super) fn load_all_records(conn: &Connection) -> Result<Vec<StoredRecord>, P
     }
 
     Ok(out)
+}
+
+pub(super) fn list_record_cids(conn: &Connection) -> Result<Vec<RecordCidEntry>, PortError> {
+    let mut stmt = conn
+        .prepare("SELECT collection, rkey, cid FROM at_records ORDER BY collection ASC, rkey ASC")
+        .map_err(map_sql)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(map_sql)?;
+    let mut out = Vec::new();
+    for item in rows {
+        let (col, rkey, cid_str) = item.map_err(map_sql)?;
+        out.push(RecordCidEntry {
+            collection: RecordCollection::new(col)
+                .map_err(|e| PortError::Corrupt(e.to_string()))?,
+            rkey: RecordRkey::new(rkey).map_err(|e| PortError::Corrupt(e.to_string()))?,
+            cid: RecordCid::parse(&cid_str)
+                .ok_or_else(|| PortError::Corrupt(format!("bad cid {cid_str}")))?,
+        });
+    }
+
+    Ok(out)
+}
+
+pub(super) fn has_pending_public_outbox(conn: &Connection) -> Result<bool, PortError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM outbox WHERE delivered = 0 AND visibility = 'public')",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(map_sql)
 }
 
 pub(super) fn collections(conn: &Connection) -> Result<Vec<RecordCollection>, PortError> {
@@ -489,13 +556,25 @@ pub(super) fn outbox_pending(
     repo_did: &RepoDid,
     limit: u32,
 ) -> Result<Vec<OutboxEntry>, PortError> {
+    outbox_pending_at(conn, repo_did, SystemClock.now_unix_seconds(), limit)
+}
+
+pub(super) fn outbox_pending_at(
+    conn: &Connection,
+    repo_did: &RepoDid,
+    now_secs: i64,
+    limit: u32,
+) -> Result<Vec<OutboxEntry>, PortError> {
     let mut stmt = conn
         .prepare(
-            "SELECT rev, visibility, frame, delivered, attempts, next_retry_at FROM outbox WHERE delivered = 0 AND visibility = 'public' ORDER BY rev ASC LIMIT ?1",
+            "SELECT rev, visibility, frame, delivered, attempts, next_retry_at \
+             FROM outbox \
+             WHERE delivered = 0 AND visibility = 'public' AND next_retry_at <= ?1 \
+             ORDER BY rev ASC LIMIT ?2",
         )
         .map_err(map_sql)?;
     let rows = stmt
-        .query_map(params![i64::from(limit)], |row| {
+        .query_map(params![now_secs, i64::from(limit)], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -526,12 +605,50 @@ pub(super) fn outbox_pending(
     Ok(out)
 }
 
-pub(super) fn mark_outbox_delivered(conn: &Connection, rev: Tid) -> Result<(), PortError> {
-    conn.execute(
-        "UPDATE outbox SET delivered = 1 WHERE rev = ?1",
+pub(super) fn record_outbox_failure(
+    conn: &mut Connection,
+    rev: Tid,
+    now_secs: i64,
+) -> Result<Option<(u32, i64)>, PortError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_sql)?;
+    let existing: Option<i64> = tx
+        .query_row(
+            "SELECT attempts FROM outbox WHERE rev = ?1 AND delivered = 0 AND visibility = 'public'",
+            params![rev.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_sql)?;
+    let Some(attempts) = existing else {
+        tx.commit().map_err(map_sql)?;
+        return Ok(None);
+    };
+    let next_attempts = (attempts.max(0) as u32).saturating_add(1);
+    let backoff_secs = (1i64 << next_attempts.min(12)).min(MAX_OUTBOX_BACKOFF_SECS);
+    let next_retry_at = now_secs.saturating_add(backoff_secs);
+    tx.execute(
+        "UPDATE outbox SET attempts = ?1, next_retry_at = ?2 WHERE rev = ?3 AND visibility = 'public'",
+        params![i64::from(next_attempts), next_retry_at, rev.as_str()],
+    )
+    .map_err(map_sql)?;
+    tx.commit().map_err(map_sql)?;
+
+    Ok(Some((next_attempts, next_retry_at)))
+}
+
+pub(super) fn mark_outbox_delivered(conn: &mut Connection, rev: Tid) -> Result<(), PortError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_sql)?;
+    tx.execute(
+        "DELETE FROM outbox WHERE rev = ?1 AND visibility = 'public'",
         params![rev.as_str()],
     )
     .map_err(map_sql)?;
+    prune_private_outbox(&tx)?;
+    tx.commit().map_err(map_sql)?;
 
     Ok(())
 }

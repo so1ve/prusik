@@ -187,7 +187,7 @@ fn m3_handover_foster_and_signed_ack() {
             .await;
         assert_eq!(ho_running.status, StatusCode::OK);
         assert_eq!(
-            serde_json::from_slice::<Value>(&ho_running.body).unwrap()["state"],
+            serde_json::from_slice::<Value>(body_bytes(&ho_running)).unwrap()["state"],
             "running"
         );
 
@@ -252,7 +252,7 @@ fn m3_handover_foster_and_signed_ack() {
             .await;
         assert_eq!(ho_conflict.status, StatusCode::CONFLICT);
         assert_eq!(
-            serde_json::from_slice::<Value>(&ho_conflict.body).unwrap()["error"],
+            serde_json::from_slice::<Value>(body_bytes(&ho_conflict)).unwrap()["error"],
             "HandoverConflict"
         );
 
@@ -311,7 +311,7 @@ fn m3_handover_foster_and_signed_ack() {
             .await;
         assert_eq!(ho_done.status, StatusCode::OK);
         assert_eq!(
-            serde_json::from_slice::<Value>(&ho_done.body).unwrap()["state"],
+            serde_json::from_slice::<Value>(body_bytes(&ho_done)).unwrap()["state"],
             "done"
         );
     });
@@ -474,7 +474,7 @@ fn m3_audit_handover_empty_superseded_cbor_seed_record_alias_and_retired_shadow(
             .await;
         assert_eq!(seed_after_ack.status, StatusCode::CONFLICT);
         assert_eq!(
-            serde_json::from_slice::<Value>(&seed_after_ack.body).unwrap()["error"],
+            serde_json::from_slice::<Value>(body_bytes(&seed_after_ack)).unwrap()["error"],
             "HandoverConflict"
         );
 

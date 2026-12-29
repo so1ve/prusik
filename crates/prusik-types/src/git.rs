@@ -242,8 +242,12 @@ impl RefTransition {
     }
 }
 
+/// Maximum byte length of a validated Git [`RefName`].
+pub const MAX_REF_NAME_BYTES: usize = 1024;
+
 fn is_valid_ref_name(value: &str) -> bool {
-    value.starts_with("refs/")
+    value.len() <= MAX_REF_NAME_BYTES
+        && value.starts_with("refs/")
         && !value.ends_with('.')
         && !value.contains("..")
         && !value.contains("@{")
@@ -640,6 +644,14 @@ mod tests {
         assert!(RefName::new("refs/heads/trailing/").is_err());
         assert!(RefName::new("HEAD").is_err());
         assert!(RefName::new("main").is_err());
+
+        let prefix = "refs/heads/";
+        let max_len_ref = format!("{prefix}{}", "a".repeat(MAX_REF_NAME_BYTES - prefix.len()));
+        assert_eq!(max_len_ref.len(), MAX_REF_NAME_BYTES);
+        assert!(RefName::new(&max_len_ref).is_ok());
+        let over_len_ref = format!("{max_len_ref}a");
+        assert_eq!(over_len_ref.len(), MAX_REF_NAME_BYTES + 1);
+        assert!(RefName::new(&over_len_ref).is_err());
 
         let branch = BranchName::new("main").unwrap();
         assert_eq!(branch.head_ref().as_str(), "refs/heads/main");

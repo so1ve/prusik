@@ -5,10 +5,7 @@ use http::{StatusCode, header};
 use prusik_atproto::{
     CLOCK_SKEW_SECS, VerifiedServiceJwt, extract_auth_jwt, parse_basic_auth, verify_service_jwt,
 };
-use prusik_ports::{
-    Clock, Entropy, FirehoseHub, HostedRepo, HttpClient, ObjectStore, PortError, RegistryStore,
-    RepoMetaStore, Signer,
-};
+use prusik_ports::{HostedRepo, PortError};
 use prusik_types::{
     AccountDid, AdmissionPolicy, ClonePath, Handle, RepoDid, ServiceDid, Visibility, WireError,
     constant_time_eq,
@@ -116,17 +113,7 @@ impl ResolvedGitTarget {
     }
 }
 
-impl<O, M, R, F, H, C, E, S> KnotService<O, M, R, F, H, C, E, S>
-where
-    O: ObjectStore,
-    M: RepoMetaStore,
-    R: RegistryStore,
-    F: FirehoseHub,
-    H: HttpClient,
-    C: Clock,
-    E: Entropy,
-    S: Signer,
-{
+impl KnotService {
     pub(crate) fn is_admin(&self, actor: &AccountDid) -> bool {
         self.config.admins.iter().any(|admin| admin == actor)
     }
@@ -335,7 +322,7 @@ where
         };
 
         let verified = verify_service_jwt(
-            &self.http,
+            self.http.as_ref(),
             &self.identities,
             &token,
             &expected_audiences,
@@ -443,7 +430,7 @@ where
                     did
                 } else if let Ok(handle) = Handle::new(seg1) {
                     self.identities
-                        .resolve_handle(&self.http, &handle)
+                        .resolve_handle(self.http.as_ref(), &handle)
                         .await
                         .map_err(|_| repo_not_found())?
                         .did

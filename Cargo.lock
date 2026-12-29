@@ -2002,6 +2002,7 @@ dependencies = [
  "k256",
  "p256",
  "prusik-ports",
+ "prusik-testutil",
  "prusik-types",
  "serde",
  "serde_ipld_dagcbor",
@@ -2049,10 +2050,12 @@ dependencies = [
  "prusik-ports",
  "prusik-reads",
  "prusik-social",
+ "prusik-testutil",
  "prusik-types",
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "tracing",
  "url",
 ]
 
@@ -2068,6 +2071,7 @@ dependencies = [
  "gix-object",
  "http",
  "prusik-ports",
+ "prusik-testutil",
  "prusik-types",
  "serde",
  "thiserror",
@@ -2084,6 +2088,7 @@ dependencies = [
  "http",
  "httpdate",
  "prusik-ports",
+ "prusik-testutil",
  "prusik-types",
  "serde",
  "serde_json",
@@ -2123,6 +2128,7 @@ dependencies = [
  "gix-object",
  "http",
  "prusik-ports",
+ "prusik-testutil",
  "prusik-types",
  "serde",
  "serde_json",
@@ -2150,6 +2156,7 @@ dependencies = [
  "prusik-core",
  "prusik-git",
  "prusik-ports",
+ "prusik-testutil",
  "prusik-types",
  "reqwest 0.13.5",
  "rusqlite",
@@ -2173,6 +2180,7 @@ dependencies = [
  "futures",
  "http",
  "prusik-ports",
+ "prusik-testutil",
  "prusik-types",
  "serde",
  "serde_bytes",
@@ -2180,6 +2188,20 @@ dependencies = [
  "serde_json",
  "unicode-segmentation",
  "url",
+]
+
+[[package]]
+name = "prusik-testutil"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "flate2",
+ "gix-hash",
+ "gix-object",
+ "http",
+ "prusik-ports",
+ "prusik-types",
+ "serde_json",
 ]
 
 [[package]]

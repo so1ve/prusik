@@ -22,7 +22,7 @@ pub use frame::{
 };
 pub use ipld_core::ipld::Ipld;
 pub use json::{ipld_to_json, json_to_ipld};
-pub use mst::{Tree, build, layer, proof, read_tree};
+pub use mst::{MAX_MST_DEPTH, MAX_MST_KEY_BYTES, Tree, build, layer, proof, read_tree};
 pub use prusik_types::dag_cbor_cid as cid_of;
 
 #[derive(Debug, thiserror::Error)]

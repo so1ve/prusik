@@ -1,6 +1,4 @@
-use std::collections::BTreeMap;
-use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use futures::executor::block_on;
@@ -11,10 +9,8 @@ use prusik_lfs::{
     etag_matches, get_object, handle_batch, if_range_allows, lfs_object_key, parse_batch_request,
     parse_single_byte_range, put_object,
 };
-use prusik_ports::{
-    BoxFuture, ByteStream, ListPage, ObjectMeta, ObjectStore, PortError, PresignMethod,
-    PresignRequest, PresignedUrl, PutOptions,
-};
+use prusik_ports::{ByteStream, PortError, PresignMethod, PresignRequest, PresignedUrl};
+use prusik_testutil::MemObjectStore;
 use prusik_types::{RepoDid, Sha256Digest, Visibility};
 use serde_json::{Value, json};
 use url::Url;
@@ -29,174 +25,33 @@ enum PresignMode {
     Enabled,
 }
 
-struct StoredItem {
-    bytes: Bytes,
-    last_modified_secs: Option<i64>,
-}
-
-struct MockObjectStore {
-    items: Mutex<BTreeMap<String, StoredItem>>,
-    presign_mode: PresignMode,
-    fail_quota: bool,
-}
-
-impl MockObjectStore {
-    fn new(presign_mode: PresignMode) -> Self {
-        Self {
-            items: Mutex::new(BTreeMap::new()),
-            presign_mode,
-            fail_quota: false,
+fn make_store(presign_mode: PresignMode) -> MemObjectStore {
+    let store = MemObjectStore::new();
+    match presign_mode {
+        PresignMode::Disabled => store,
+        PresignMode::Unsupported => {
+            store.with_presigner(|_| Err(PortError::Unsupported("no presigner".into())))
         }
-    }
-
-    fn insert(
-        &self,
-        key: impl Into<String>,
-        bytes: impl Into<Bytes>,
-        last_modified_secs: Option<i64>,
-    ) {
-        self.items.lock().unwrap().insert(
-            key.into(),
-            StoredItem {
-                bytes: bytes.into(),
-                last_modified_secs,
-            },
-        );
-    }
-
-    fn contains(&self, key: &str) -> bool {
-        self.items.lock().unwrap().contains_key(key)
-    }
-
-    fn get_sync(&self, key: &str) -> Option<Bytes> {
-        self.items.lock().unwrap().get(key).map(|i| i.bytes.clone())
-    }
-}
-
-impl ObjectStore for MockObjectStore {
-    fn head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<ObjectMeta>, PortError>> {
-        let meta = self.items.lock().unwrap().get(key).map(|item| ObjectMeta {
-            key: key.to_owned(),
-            size: item.bytes.len() as u64,
-            etag: None,
-            content_type: Some("application/octet-stream".into()),
-            last_modified_secs: item.last_modified_secs,
-        });
-        Box::pin(async move { Ok(meta) })
-    }
-
-    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
-        let val = self.items.lock().unwrap().get(key).map(|i| i.bytes.clone());
-        Box::pin(async move { Ok(val) })
-    }
-
-    fn get_range<'a>(
-        &'a self,
-        key: &'a str,
-        range: Range<u64>,
-    ) -> BoxFuture<'a, Result<Bytes, PortError>> {
-        let res = self
-            .items
-            .lock()
-            .unwrap()
-            .get(key)
-            .map(|i| i.bytes.slice(range.start as usize..range.end as usize))
-            .ok_or_else(|| PortError::NotFound(key.to_owned()));
-        Box::pin(async move { res })
-    }
-
-    fn put<'a>(
-        &'a self,
-        key: &'a str,
-        body: Bytes,
-        opts: PutOptions,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        if self.fail_quota {
-            return Box::pin(async { Err(PortError::QuotaExceeded("disk full".into())) });
-        }
-        let mut map = self.items.lock().unwrap();
-        if opts.if_not_exists && map.contains_key(key) {
-            return Box::pin(async move { Err(PortError::AlreadyExists(key.to_owned())) });
-        }
-        map.insert(
-            key.to_owned(),
-            StoredItem {
-                bytes: body,
-                last_modified_secs: Some(1_700_000_000),
-            },
-        );
-        Box::pin(async { Ok(()) })
-    }
-
-    fn delete_batch<'a>(&'a self, keys: &'a [String]) -> BoxFuture<'a, Result<(), PortError>> {
-        let mut map = self.items.lock().unwrap();
-        for key in keys {
-            map.remove(key);
-        }
-        Box::pin(async { Ok(()) })
-    }
-
-    fn list<'a>(
-        &'a self,
-        prefix: &'a str,
-        _cursor: Option<&'a str>,
-        limit: u32,
-    ) -> BoxFuture<'a, Result<ListPage, PortError>> {
-        let objects = self
-            .items
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(k, _)| k.starts_with(prefix))
-            .take(limit as usize)
-            .map(|(k, v)| ObjectMeta {
-                key: k.clone(),
-                size: v.bytes.len() as u64,
-                etag: None,
-                content_type: None,
-                last_modified_secs: v.last_modified_secs,
-            })
-            .collect();
-        Box::pin(async move {
-            Ok(ListPage {
-                objects,
-                next_cursor: None,
-            })
-        })
-    }
-
-    fn presign<'a>(
-        &'a self,
-        req: PresignRequest,
-    ) -> BoxFuture<'a, Result<Option<PresignedUrl>, PortError>> {
-        match self.presign_mode {
-            PresignMode::Disabled => Box::pin(async { Ok(None) }),
-            PresignMode::Unsupported => {
-                Box::pin(async { Err(PortError::Unsupported("no presigner".into())) })
+        PresignMode::Enabled => store.with_presigner(|req: PresignRequest| {
+            let verb = match req.method {
+                PresignMethod::Get => "get",
+                PresignMethod::Put => "put",
+            };
+            let url = Url::parse(&format!(
+                "https://r2.example.com/{}?X-Amz-Signature=sig&op={verb}",
+                req.key
+            ))
+            .unwrap();
+            let mut headers = Vec::new();
+            if let Some(ct) = req.content_type {
+                headers.push(("Content-Type".into(), ct));
             }
-            PresignMode::Enabled => {
-                let verb = match req.method {
-                    PresignMethod::Get => "get",
-                    PresignMethod::Put => "put",
-                };
-                let url = Url::parse(&format!(
-                    "https://r2.example.com/{}?X-Amz-Signature=sig&op={verb}",
-                    req.key
-                ))
-                .unwrap();
-                let mut headers = Vec::new();
-                if let Some(ct) = req.content_type {
-                    headers.push(("Content-Type".into(), ct));
-                }
-                Box::pin(async move {
-                    Ok(Some(PresignedUrl {
-                        url,
-                        headers,
-                        expires_at_secs: 1_700_003_600,
-                    }))
-                })
-            }
-        }
+            Ok(Some(PresignedUrl {
+                url,
+                headers,
+                expires_at_secs: 1_700_003_600,
+            }))
+        }),
     }
 }
 
@@ -319,8 +174,8 @@ fn batch_planner_presigned_vs_fallback_authenticated_semantics() {
         let cfg = config();
 
         // A. Presigned R2/S3 ObjectStore
-        let presign_store = Arc::new(MockObjectStore::new(PresignMode::Enabled));
-        presign_store.insert(
+        let presign_store = Arc::new(make_store(PresignMode::Enabled));
+        presign_store.insert_with_last_modified(
             lfs_object_key(&repo_did(), &present_oid),
             &present_bytes[..],
             Some(1_700_000_000),
@@ -418,8 +273,8 @@ fn batch_planner_presigned_vs_fallback_authenticated_semantics() {
 
         // B. Fallback store (presign returns Unsupported or None)
         for mode in [PresignMode::Disabled, PresignMode::Unsupported] {
-            let fallback_store = Arc::new(MockObjectStore::new(mode));
-            fallback_store.insert(
+            let fallback_store = Arc::new(make_store(mode));
+            fallback_store.insert_with_last_modified(
                 lfs_object_key(&repo_did(), &present_oid),
                 &present_bytes[..],
                 Some(1_700_000_000),
@@ -485,7 +340,7 @@ fn batch_planner_presigned_vs_fallback_authenticated_semantics() {
         // Oversized upload object gets per-object 413 error in batch
         let mut small_cfg = config();
         small_cfg.max_object_bytes = 10;
-        let store = Arc::new(MockObjectStore::new(PresignMode::Disabled));
+        let store = Arc::new(make_store(PresignMode::Disabled));
         let resp = handle_batch(
             &small_cfg,
             store.as_ref(),
@@ -514,8 +369,12 @@ fn direct_get_supports_etag_if_none_match_range_if_range_and_visibility_cache() 
         let data = b"0123456789ab"; // 12 bytes
         let oid = oid_of(data);
         let modified = 1_700_000_000i64;
-        let store = Arc::new(MockObjectStore::new(PresignMode::Disabled));
-        store.insert(lfs_object_key(&repo_did(), &oid), &data[..], Some(modified));
+        let store = Arc::new(make_store(PresignMode::Disabled));
+        store.insert_with_last_modified(
+            lfs_object_key(&repo_did(), &oid),
+            &data[..],
+            Some(modified),
+        );
 
         // Malformed OID -> 404
         let err = get_object(
@@ -717,7 +576,7 @@ fn direct_get_supports_etag_if_none_match_range_if_range_and_visibility_cache() 
 #[test]
 fn direct_put_enforces_content_length_max_size_and_streaming_sha256() {
     block_on(async {
-        let store = Arc::new(MockObjectStore::new(PresignMode::Disabled));
+        let store = Arc::new(make_store(PresignMode::Disabled));
         let payload = b"hello git lfs streaming world";
         let oid = oid_of(payload);
         let key = lfs_object_key(&repo_did(), &oid);
@@ -835,11 +694,8 @@ fn direct_put_enforces_content_length_max_size_and_streaming_sha256() {
         assert_eq!(err.status(), StatusCode::LENGTH_REQUIRED);
 
         // Storage QuotaExceeded maps to 507 Insufficient Storage
-        let full_store = MockObjectStore {
-            items: Mutex::new(BTreeMap::new()),
-            presign_mode: PresignMode::Disabled,
-            fail_quota: true,
-        };
+        let full_store =
+            MemObjectStore::new().with_put_error(PortError::QuotaExceeded("disk full".into()));
         let err = put_object(
             &full_store,
             &repo_did(),

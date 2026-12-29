@@ -17,8 +17,8 @@ pub mod tid;
 
 pub use error::{ParseError, WireError, WireErrorDetail};
 pub use git::{
-    BranchName, ObjectFormat, ObjectKind, Oid, PackLimitExceeded, PackLimits, RefName,
-    RefTransition, RepoName, RepoPath, TagName,
+    BranchName, MAX_REF_NAME_BYTES, ObjectFormat, ObjectKind, Oid, PackLimitExceeded, PackLimits,
+    RefName, RefTransition, RepoName, RepoPath, TagName,
 };
 pub use hex::{decode_hex, decode_hex_byte, lowercase_hex};
 pub use ids::{

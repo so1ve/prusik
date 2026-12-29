@@ -409,4 +409,58 @@ mod tests {
         let sig = Signature::from_slice(&sig_bytes).unwrap();
         vk.verify(&unsigned_cbor, &sig).unwrap();
     }
+
+    #[test]
+    fn decode_cbor_and_frame_reject_truncated_and_malformed_inputs_without_panicking() {
+        let valid_frame = identity_frame(7, "did:plc:repo", "2026-12-28T00:00:00Z").unwrap();
+        assert!(decode_frame(&valid_frame).is_ok());
+
+        // Every strict prefix truncation of a valid frame fails cleanly.
+        for len in 0..valid_frame.len() {
+            assert!(
+                decode_frame(&valid_frame[..len]).is_err(),
+                "expected frame decode error at truncated length {len} of {}",
+                valid_frame.len()
+            );
+        }
+
+        // Malformed CBOR inputs must fail cleanly in both `decode` and
+        // `decode_frame`.
+        let malformed: &[&[u8]] = &[
+            &[],
+            &[0xff],
+            &[0x1b, 0xff, 0xff],             // truncated uint64
+            &[0x7f, 0x61, b'a'],             // indefinite-length text without break
+            &[0xa1, 0x61, b'k'],             // map missing value
+            &[0xd8, 0x2a, 0x42, 0x00, 0x01], // malformed CID tag 42
+        ];
+        for bytes in malformed {
+            assert!(crate::decode(bytes).is_err());
+            assert!(decode_frame(bytes).is_err());
+        }
+
+        // Header without body, non-map header, and unsupported op code.
+        let header_only = encode(&map([
+            ("op", Ipld::Integer(1)),
+            ("t", Ipld::String("#identity".into())),
+        ]))
+        .unwrap();
+        assert!(decode_frame(&header_only).is_err());
+
+        let mut non_map_header = encode(&Ipld::Integer(1)).unwrap();
+        non_map_header.extend_from_slice(&encode(&map([])).unwrap());
+        assert!(decode_frame(&non_map_header).is_err());
+
+        let mut missing_op = encode(&map([("t", Ipld::String("#identity".into()))])).unwrap();
+        missing_op.extend_from_slice(&encode(&map([])).unwrap());
+        assert!(decode_frame(&missing_op).is_err());
+
+        let mut bad_t = encode(&map([("op", Ipld::Integer(1)), ("t", Ipld::Integer(42))])).unwrap();
+        bad_t.extend_from_slice(&encode(&map([])).unwrap());
+        assert!(decode_frame(&bad_t).is_err());
+
+        let mut trailing = valid_frame;
+        trailing.extend_from_slice(&encode(&Ipld::Integer(0)).unwrap());
+        assert!(decode_frame(&trailing).is_err());
+    }
 }

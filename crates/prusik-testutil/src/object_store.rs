@@ -1,0 +1,241 @@
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use bytes::Bytes;
+use prusik_ports::{
+    BoxFuture, ListPage, ObjectMeta, ObjectStore, PortError, PresignRequest, PresignedUrl,
+    PutOptions,
+};
+
+/// Programmable presign callback for [`MemObjectStore`].
+pub type Presigner =
+    Box<dyn Fn(PresignRequest) -> Result<Option<PresignedUrl>, PortError> + Send + Sync>;
+
+struct StoredObject {
+    bytes: Bytes,
+    content_type: Option<String>,
+    last_modified_secs: Option<i64>,
+}
+
+/// Real in-memory [`ObjectStore`] implementation for tests across the
+/// workspace.
+pub struct MemObjectStore {
+    items: Mutex<BTreeMap<String, StoredObject>>,
+    range_reads: AtomicUsize,
+    default_last_modified: Option<i64>,
+    put_error: Mutex<Option<PortError>>,
+    presigner: Option<Presigner>,
+}
+
+impl Default for MemObjectStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MemObjectStore {
+    pub fn new() -> Self {
+        Self {
+            items: Mutex::new(BTreeMap::new()),
+            range_reads: AtomicUsize::new(0),
+            default_last_modified: Some(1_700_000_000),
+            put_error: Mutex::new(None),
+            presigner: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_presigner(
+        mut self,
+        presigner: impl Fn(PresignRequest) -> Result<Option<PresignedUrl>, PortError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.presigner = Some(Box::new(presigner));
+        self
+    }
+
+    #[must_use]
+    pub fn with_put_error(self, err: PortError) -> Self {
+        *self.put_error.lock().unwrap() = Some(err);
+        self
+    }
+
+    pub fn set_put_error(&self, err: Option<PortError>) {
+        *self.put_error.lock().unwrap() = err;
+    }
+
+    pub fn insert(&self, key: impl Into<String>, body: impl Into<Bytes>) {
+        self.insert_with_last_modified(key, body, self.default_last_modified);
+    }
+
+    pub fn insert_with_last_modified(
+        &self,
+        key: impl Into<String>,
+        body: impl Into<Bytes>,
+        last_modified_secs: Option<i64>,
+    ) {
+        self.items.lock().unwrap().insert(
+            key.into(),
+            StoredObject {
+                bytes: body.into(),
+                content_type: Some("application/octet-stream".to_owned()),
+                last_modified_secs,
+            },
+        );
+    }
+
+    pub fn delete(&self, key: &str) -> bool {
+        self.items.lock().unwrap().remove(key).is_some()
+    }
+
+    pub fn contains(&self, key: &str) -> bool {
+        self.items.lock().unwrap().contains_key(key)
+    }
+
+    pub fn get_sync(&self, key: &str) -> Option<Bytes> {
+        self.items.lock().unwrap().get(key).map(|i| i.bytes.clone())
+    }
+
+    pub fn range_read_count(&self) -> usize {
+        self.range_reads.load(Ordering::SeqCst)
+    }
+
+    pub fn reset_counts(&self) {
+        self.range_reads.store(0, Ordering::SeqCst);
+    }
+}
+
+impl ObjectStore for MemObjectStore {
+    fn head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<ObjectMeta>, PortError>> {
+        let meta = self.items.lock().unwrap().get(key).map(|item| ObjectMeta {
+            key: key.to_owned(),
+            size: item.bytes.len() as u64,
+            etag: None,
+            content_type: item.content_type.clone(),
+            last_modified_secs: item.last_modified_secs,
+        });
+        Box::pin(async move { Ok(meta) })
+    }
+
+    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
+        let val = self.items.lock().unwrap().get(key).map(|i| i.bytes.clone());
+        Box::pin(async move { Ok(val) })
+    }
+
+    fn get_range<'a>(
+        &'a self,
+        key: &'a str,
+        range: Range<u64>,
+    ) -> BoxFuture<'a, Result<Bytes, PortError>> {
+        self.range_reads.fetch_add(1, Ordering::SeqCst);
+        let res = self
+            .items
+            .lock()
+            .unwrap()
+            .get(key)
+            .ok_or_else(|| PortError::NotFound(key.to_owned()))
+            .and_then(|item| {
+                let start = range.start as usize;
+                let end = range.end as usize;
+                if end > item.bytes.len() || start > end {
+                    Err(PortError::InvalidInput(format!(
+                        "range {start}..{end} out of bounds for len {}",
+                        item.bytes.len()
+                    )))
+                } else {
+                    Ok(item.bytes.slice(start..end))
+                }
+            });
+        Box::pin(async move { res })
+    }
+
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        body: Bytes,
+        opts: PutOptions,
+    ) -> BoxFuture<'a, Result<(), PortError>> {
+        if let Some(err) = self.put_error.lock().unwrap().clone() {
+            return Box::pin(async move { Err(err) });
+        }
+        let mut map = self.items.lock().unwrap();
+        let res = if opts.if_not_exists && map.contains_key(key) {
+            Err(PortError::AlreadyExists(key.to_owned()))
+        } else {
+            map.insert(
+                key.to_owned(),
+                StoredObject {
+                    bytes: body,
+                    content_type: opts
+                        .content_type
+                        .or_else(|| Some("application/octet-stream".to_owned())),
+                    last_modified_secs: self.default_last_modified,
+                },
+            );
+            Ok(())
+        };
+        Box::pin(async move { res })
+    }
+
+    fn delete_batch<'a>(&'a self, keys: &'a [String]) -> BoxFuture<'a, Result<(), PortError>> {
+        let mut map = self.items.lock().unwrap();
+        for key in keys {
+            map.remove(key);
+        }
+        Box::pin(async { Ok(()) })
+    }
+
+    fn list<'a>(
+        &'a self,
+        prefix: &'a str,
+        cursor: Option<&'a str>,
+        limit: u32,
+    ) -> BoxFuture<'a, Result<ListPage, PortError>> {
+        let limit_usize = limit.max(1) as usize;
+        let mut objects: Vec<ObjectMeta> = self
+            .items
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| k.starts_with(prefix) && cursor.is_none_or(|c| k.as_str() > c))
+            .take(limit_usize + 1)
+            .map(|(k, v)| ObjectMeta {
+                key: k.clone(),
+                size: v.bytes.len() as u64,
+                etag: None,
+                content_type: v.content_type.clone(),
+                last_modified_secs: v.last_modified_secs,
+            })
+            .collect();
+        let has_more = objects.len() > limit_usize;
+        if has_more {
+            objects.truncate(limit_usize);
+        }
+        let next_cursor = if has_more {
+            objects.last().map(|o| o.key.clone())
+        } else {
+            None
+        };
+        Box::pin(async move {
+            Ok(ListPage {
+                objects,
+                next_cursor,
+            })
+        })
+    }
+
+    fn presign<'a>(
+        &'a self,
+        req: PresignRequest,
+    ) -> BoxFuture<'a, Result<Option<PresignedUrl>, PortError>> {
+        let res = match &self.presigner {
+            Some(f) => f(req),
+            None => Ok(None),
+        };
+        Box::pin(async move { res })
+    }
+}

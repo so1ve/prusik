@@ -99,7 +99,7 @@ fn m3_spaces_leases_list_repo_ops_and_notify_handshake() {
             )
             .await;
         assert_eq!(resp.status, StatusCode::OK);
-        let v: Value = serde_json::from_slice(&resp.body).unwrap();
+        let v: Value = serde_json::from_slice(body_bytes(&resp)).unwrap();
         assert!(v.get("version").is_none());
         assert_eq!(v["spaces"].as_array().unwrap().len(), 1);
         assert_eq!(v["spaces"][0]["uri"], priv_did);
@@ -192,7 +192,7 @@ fn m3_spaces_leases_list_repo_ops_and_notify_handshake() {
             .await;
         assert_eq!(ok1.status, StatusCode::OK, "body: {:?}", ok1.body);
         assert_eq!(
-            serde_json::from_slice::<Value>(&ok1.body).unwrap()["created"],
+            serde_json::from_slice::<Value>(body_bytes(&ok1)).unwrap()["created"],
             true
         );
 
@@ -219,7 +219,7 @@ fn m3_spaces_leases_list_repo_ops_and_notify_handshake() {
             .await;
         assert_eq!(ok2.status, StatusCode::OK);
         assert_eq!(
-            serde_json::from_slice::<Value>(&ok2.body).unwrap()["created"],
+            serde_json::from_slice::<Value>(body_bytes(&ok2)).unwrap()["created"],
             false
         );
 
@@ -267,7 +267,7 @@ fn m3_spaces_leases_list_repo_ops_and_notify_handshake() {
             )
             .await;
         assert_eq!(rl_priv.status, StatusCode::OK, "body: {:?}", rl_priv.body);
-        let rl_val: Value = serde_json::from_slice(&rl_priv.body).unwrap();
+        let rl_val: Value = serde_json::from_slice(body_bytes(&rl_priv)).unwrap();
         assert_eq!(rl_val["leases"][0]["indexer"], indexer_did.as_str());
         assert_eq!(rl_val["leases"][0]["leaseSeconds"], 259_200);
         assert_eq!(lease_notices.lock().unwrap().len(), 1);
@@ -289,7 +289,7 @@ fn m3_spaces_leases_list_repo_ops_and_notify_handshake() {
             )
             .await;
         assert_eq!(idx_ls.status, StatusCode::OK);
-        let idx_val: Value = serde_json::from_slice(&idx_ls.body).unwrap();
+        let idx_val: Value = serde_json::from_slice(body_bytes(&idx_ls)).unwrap();
         assert_eq!(idx_val["version"], 1);
         assert_eq!(idx_val["spaces"][0]["uri"], priv_did);
         assert_eq!(idx_val["spaces"][0]["leaseSeconds"], 259_200);
@@ -348,7 +348,7 @@ fn m3_spaces_leases_list_repo_ops_and_notify_handshake() {
             )
             .await;
         assert_eq!(idx_ops.status, StatusCode::OK, "body: {:?}", idx_ops.body);
-        let ops_val: Value = serde_json::from_slice(&idx_ops.body).unwrap();
+        let ops_val: Value = serde_json::from_slice(body_bytes(&idx_ops)).unwrap();
         assert!(
             ops_val["ops"]
                 .as_array()
@@ -365,7 +365,7 @@ fn m3_spaces_leases_list_repo_ops_and_notify_handshake() {
             )
             .await;
         assert_eq!(anon_ops.status, StatusCode::BAD_REQUEST);
-        let anon_err: Value = serde_json::from_slice(&anon_ops.body).unwrap();
+        let anon_err: Value = serde_json::from_slice(body_bytes(&anon_ops)).unwrap();
         assert_eq!(anon_err["error"], "SpaceNotFound");
         assert!(!anon_err["message"].as_str().unwrap().contains(&priv_did));
 
@@ -389,8 +389,38 @@ fn m3_spaces_leases_list_repo_ops_and_notify_handshake() {
             .await;
         assert_eq!(old_ops.status, StatusCode::BAD_REQUEST);
         assert_eq!(
-            serde_json::from_slice::<Value>(&old_ops.body).unwrap()["error"],
+            serde_json::from_slice::<Value>(body_bytes(&old_ops)).unwrap()["error"],
             "SinceTooOld"
+        );
+
+        // 6. Expired leases are pruned via `revoke_expired_leases` on
+        //    subsequent lease listing/maintenance without resetting
+        //    `lease_version`.
+        let priv_repo_did = RepoDid::new(&priv_did).unwrap();
+        assert_eq!(h.meta.list_leases(&priv_repo_did).await.unwrap().len(), 1);
+        h.clock.advance_secs(259_201);
+        let idx_ls_after_expiry_tok = h.jwt(
+            &indexer_signer,
+            &indexer_acc,
+            h.service.knot_id().as_str(),
+            "org.tangled.space.listSpaces",
+            "ls-idx-expired",
+        );
+        let idx_ls_expired = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.space.listSpaces").with_header(
+                    header::AUTHORIZATION,
+                    &format!("Bearer {idx_ls_after_expiry_tok}"),
+                ),
+            )
+            .await;
+        assert_eq!(idx_ls_expired.status, StatusCode::OK);
+        let exp_val: Value = serde_json::from_slice(body_bytes(&idx_ls_expired)).unwrap();
+        assert!(exp_val["spaces"].as_array().unwrap().is_empty());
+        assert!(
+            h.meta.list_leases(&priv_repo_did).await.unwrap().is_empty(),
+            "expired lease rows must be revoked during listSpaces"
         );
     });
 }
@@ -453,7 +483,7 @@ fn m3_audit_private_repo_defaults_and_indexer_spindle_write_link_isolation() {
             )
             .await;
         assert_eq!(priv_resp.status, StatusCode::OK);
-        let priv_did_str = serde_json::from_slice::<Value>(&priv_resp.body).unwrap()["did"]
+        let priv_did_str = serde_json::from_slice::<Value>(body_bytes(&priv_resp)).unwrap()["did"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -684,7 +714,7 @@ fn m3_audit_private_repo_defaults_and_indexer_spindle_write_link_isolation() {
                 "{label} must not createRecord on private repo"
             );
             assert_eq!(
-                serde_json::from_slice::<Value>(&cr.body).unwrap()["error"],
+                serde_json::from_slice::<Value>(body_bytes(&cr)).unwrap()["error"],
                 "RepoNotFound"
             );
 
@@ -709,7 +739,7 @@ fn m3_audit_private_repo_defaults_and_indexer_spindle_write_link_isolation() {
                 "{label} must not uploadBlob on private repo"
             );
             assert_eq!(
-                serde_json::from_slice::<Value>(&up.body).unwrap()["error"],
+                serde_json::from_slice::<Value>(body_bytes(&up)).unwrap()["error"],
                 "RepoNotFound"
             );
 
@@ -804,7 +834,7 @@ fn m3_audit_private_repo_defaults_and_indexer_spindle_write_link_isolation() {
             .await;
         assert_eq!(narrow_sync.status, StatusCode::BAD_REQUEST);
         assert_eq!(
-            serde_json::from_slice::<Value>(&narrow_sync.body).unwrap()["error"],
+            serde_json::from_slice::<Value>(body_bytes(&narrow_sync)).unwrap()["error"],
             "RepoNotFound"
         );
 
@@ -896,7 +926,7 @@ fn m3_audit_list_repo_ops_hides_private_vs_missing_existence_oracle() {
         assert_eq!(unauth_missing.status, StatusCode::BAD_REQUEST);
         assert_eq!(unauth_priv.body, unauth_missing.body);
         assert_eq!(
-            serde_json::from_slice::<Value>(&unauth_priv.body).unwrap()["error"],
+            serde_json::from_slice::<Value>(body_bytes(&unauth_priv)).unwrap()["error"],
             "SpaceNotFound"
         );
     });

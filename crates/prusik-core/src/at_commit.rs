@@ -9,8 +9,7 @@ use prusik_atrepo::{
     FrameOp, account_frame, commit_frame, commit_records, diff, identity_frame, sync_frame,
 };
 use prusik_ports::{
-    Clock, CommitHead, Entropy, FirehoseHub, HttpClient, HttpRequest, ObjectStore, OutboxEntry,
-    RecordWrite, RecordWriteKind, RegistryStore, RepoMetaStore, SignedAtCommit, Signer,
+    CommitHead, HttpRequest, OutboxEntry, RecordWrite, RecordWriteKind, SignedAtCommit,
 };
 use prusik_types::{RecordCid, RepoDid, Tid, UnixSeconds, Visibility, WireError};
 use url::Url;
@@ -36,17 +35,7 @@ pub struct PreparedAtCommit {
     pub notify: CommitNotification,
 }
 
-impl<O, M, R, F, H, C, E, S> KnotService<O, M, R, F, H, C, E, S>
-where
-    O: ObjectStore,
-    M: RepoMetaStore,
-    R: RegistryStore,
-    F: FirehoseHub,
-    H: HttpClient,
-    C: Clock,
-    E: Entropy,
-    S: Signer,
-{
+impl KnotService {
     pub(crate) fn now_unix_seconds(&self) -> UnixSeconds {
         UnixSeconds::new(self.clock.now_unix_seconds())
     }
@@ -77,7 +66,7 @@ where
         visibility: Visibility,
         writes: &[RecordWrite],
     ) -> CoreResult<PreparedAtCommit> {
-        let existing = self.meta.all_records(repo).await?;
+        let existing = self.meta.list_record_cids(repo).await?;
         let prev_head = self.meta.head(repo).await?;
 
         let mut before: BTreeMap<String, Cid> = BTreeMap::new();
@@ -115,10 +104,7 @@ where
             &after,
             &fresh_refs,
             self.signer.as_ref(),
-        )
-        .map_err(|err| {
-            CoreError::new(WireError::internal(format!("ATProto commit failed: {err}")))
-        })?;
+        )?;
 
         let ops = diff(&before, &after);
         let data_cid = RecordCid::new(committed.data)
@@ -144,12 +130,7 @@ where
             &ops,
             prev_data,
             &time,
-        )
-        .map_err(|err| {
-            CoreError::new(WireError::internal(format!(
-                "commit frame encoding failed: {err}"
-            )))
-        })?;
+        )?;
         let outbox = Some(OutboxEntry {
             repo_did: repo.clone(),
             rev,
@@ -181,16 +162,33 @@ where
         if entry.visibility != Visibility::Public {
             return;
         }
-        if self
+        match self
             .firehose
             .deliver_public_frame(&entry.repo_did, &entry.rev, entry.frame.clone())
             .await
-            .is_ok()
         {
-            let _ = self
-                .meta
-                .mark_outbox_delivered(&entry.repo_did, &entry.rev)
-                .await;
+            Ok(_) => {
+                if let Err(err) = self
+                    .meta
+                    .mark_outbox_delivered(&entry.repo_did, &entry.rev)
+                    .await
+                {
+                    tracing::warn!(
+                        repo = %entry.repo_did,
+                        rev = %entry.rev,
+                        error = %err,
+                        "failed to mark public outbox entry delivered"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    repo = %entry.repo_did,
+                    rev = %entry.rev,
+                    error = %err,
+                    "best-effort public outbox delivery failed; will retry via outbox"
+                );
+            }
         }
     }
 
@@ -241,6 +239,43 @@ where
         Ok(delivered)
     }
 
+    /// Best-effort delivery of a standalone public firehose frame (`#identity`,
+    /// `#account`, `#sync`, `pushEvent`), logging a warning on failure.
+    pub(crate) async fn deliver_public_frame_best_effort(
+        &self,
+        repo: &RepoDid,
+        rev: &Tid,
+        kind: &'static str,
+        frame: Result<Vec<u8>, prusik_atrepo::AtrepoError>,
+    ) {
+        match frame {
+            Ok(bytes) => {
+                if let Err(err) = self
+                    .firehose
+                    .deliver_public_frame(repo, rev, Bytes::from(bytes))
+                    .await
+                {
+                    tracing::warn!(
+                        repo = %repo,
+                        rev = %rev,
+                        frame_kind = kind,
+                        error = %err,
+                        "best-effort public firehose frame delivery failed"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    repo = %repo,
+                    rev = %rev,
+                    frame_kind = kind,
+                    error = %err,
+                    "failed to encode public firehose frame"
+                );
+            }
+        }
+    }
+
     /// Emits `#identity`, `#account(active=true)`, `#commit`, and `#sync`
     /// public onboarding frames for a newly created or newly published public
     /// repository.
@@ -253,29 +288,32 @@ where
     ) {
         let time = self.now_rfc3339();
         let id_rev = self.next_tid();
-        if let Ok(frame) = identity_frame(0, repo.as_str(), &time) {
-            let _ = self
-                .firehose
-                .deliver_public_frame(repo, &id_rev, Bytes::from(frame))
-                .await;
-        }
+        self.deliver_public_frame_best_effort(
+            repo,
+            &id_rev,
+            "identity",
+            identity_frame(0, repo.as_str(), &time),
+        )
+        .await;
         let acc_rev = self.next_tid();
-        if let Ok(frame) = account_frame(0, repo.as_str(), true, None, &time) {
-            let _ = self
-                .firehose
-                .deliver_public_frame(repo, &acc_rev, Bytes::from(frame))
-                .await;
-        }
+        self.deliver_public_frame_best_effort(
+            repo,
+            &acc_rev,
+            "account",
+            account_frame(0, repo.as_str(), true, None, &time),
+        )
+        .await;
         if let Some(outbox) = commit_outbox {
             self.try_deliver_public_outbox(outbox).await;
         }
         let sync_rev = self.next_tid();
-        if let Ok(frame) = sync_frame(0, repo.as_str(), commit_rev.as_str(), car_bytes, &time) {
-            let _ = self
-                .firehose
-                .deliver_public_frame(repo, &sync_rev, Bytes::from(frame))
-                .await;
-        }
+        self.deliver_public_frame_best_effort(
+            repo,
+            &sync_rev,
+            "sync",
+            sync_frame(0, repo.as_str(), commit_rev.as_str(), car_bytes, &time),
+        )
+        .await;
         self.notify_crawlers_best_effort().await;
     }
 
@@ -283,21 +321,46 @@ where
         if self.config.crawlers.is_empty() {
             return;
         }
-        let body = serde_json::to_vec(&serde_json::json!({
+        let body = match serde_json::to_vec(&serde_json::json!({
             "hostname": self.config.hostname,
-        }))
-        .unwrap_or_default();
+        })) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to serialize requestCrawl payload");
+                return;
+            }
+        };
         for crawler in &self.config.crawlers {
             let base = crawler.trim_end_matches('/');
-            let Ok(url) = Url::parse(&format!("{base}/xrpc/com.atproto.sync.requestCrawl")) else {
-                continue;
+            let url = match Url::parse(&format!("{base}/xrpc/com.atproto.sync.requestCrawl")) {
+                Ok(url) => url,
+                Err(err) => {
+                    tracing::warn!(crawler = %crawler, error = %err, "ignoring invalid crawler URL");
+                    continue;
+                }
             };
             let mut req = HttpRequest::post(url, Bytes::from(body.clone()));
             req.headers.insert(
                 http::header::CONTENT_TYPE,
                 http::HeaderValue::from_static("application/json"),
             );
-            let _ = self.http.execute(req).await;
+            match self.http.execute(req).await {
+                Ok(resp) if !resp.status.is_success() => {
+                    tracing::warn!(
+                        crawler = %crawler,
+                        status = resp.status.as_u16(),
+                        "crawler requestCrawl returned non-success status"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        crawler = %crawler,
+                        error = %err,
+                        "best-effort crawler requestCrawl notification failed"
+                    );
+                }
+            }
         }
     }
 }

@@ -2,7 +2,6 @@ use std::cmp::{Reverse, max, min};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 
 use gix_imara_diff::{Algorithm, Diff, InternedInput};
-use prusik_ports::{GitMetaReader, GitObjectReader};
 use prusik_types::{ObjectKind, Oid, RepoPath};
 
 use crate::GitReadEngine;
@@ -178,11 +177,7 @@ fn coalesce(mut attributed: Vec<Attributed>) -> Vec<BlameRunOut> {
         .collect()
 }
 
-impl<R, M> GitReadEngine<R, M>
-where
-    R: GitObjectReader,
-    M: GitMetaReader,
-{
+impl GitReadEngine {
     /// Computes line-by-line blame for `path` at `ref`
     /// (`org.tangled.git.getBlame`).
     ///

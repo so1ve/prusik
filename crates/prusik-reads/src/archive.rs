@@ -6,7 +6,7 @@ use bytes::Bytes;
 use chrono::{DateTime, Datelike, Timelike};
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use prusik_ports::{GitMetaReader, GitObjectReader, PortError};
+use prusik_ports::PortError;
 use prusik_types::{ObjectKind, Oid};
 use zip::write::SimpleFileOptions;
 
@@ -102,11 +102,7 @@ fn map_archive_io(err: &std::io::Error, overflowed: bool, limit: u64) -> ReadsEr
     }
 }
 
-impl<R, M> GitReadEngine<R, M>
-where
-    R: GitObjectReader,
-    M: GitMetaReader,
-{
+impl GitReadEngine {
     /// Generates a deterministic `tar.gz`, `zip`, or `tar` archive for `ref`
     /// with root `prefix`, enforcing `max_archive_bytes` on both source size
     /// and output bytes (`org.tangled.git.getArchive`).

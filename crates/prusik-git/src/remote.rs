@@ -515,7 +515,8 @@ async fn fetch_v2_pack(
     pkt::write_str(&mut body, "done\n")?;
     pkt::write_flush(&mut body);
 
-    let mut req = HttpRequest::post(upload_url, Bytes::from(body));
+    let mut req = HttpRequest::post(upload_url, Bytes::from(body))
+        .with_max_response_bytes(limits.max_pack_bytes.saturating_add(64 * 1024));
     apply_common_headers(&mut req, auth, true)?;
     req.headers.insert(
         header::CONTENT_TYPE,
@@ -659,7 +660,8 @@ async fn fetch_v1_pack(
     }
     pkt::write_str(&mut body, "done\n")?;
 
-    let mut req = HttpRequest::post(upload_url, Bytes::from(body));
+    let mut req = HttpRequest::post(upload_url, Bytes::from(body))
+        .with_max_response_bytes(limits.max_pack_bytes.saturating_add(64 * 1024));
     apply_common_headers(&mut req, auth, false)?;
     req.headers.insert(
         header::CONTENT_TYPE,

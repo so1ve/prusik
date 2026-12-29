@@ -2,9 +2,6 @@
 //! for [`KnotService`].
 
 use http::{Method, StatusCode};
-use prusik_ports::{
-    Clock, Entropy, FirehoseHub, HttpClient, ObjectStore, RegistryStore, RepoMetaStore, Signer,
-};
 use prusik_social::{
     CREATE_RECORD_NSID, DELETE_RECORD_NSID, PUT_RECORD_NSID, SUBMIT_PATCH_NSID, UPLOAD_BLOB_NSID,
 };
@@ -13,17 +10,7 @@ use prusik_types::WireError;
 use crate::http_types::{CoreError, CoreRequest, CoreResponse, CoreResult};
 use crate::{KnotService, credentials, governance, handover, http_types, imports, space};
 
-impl<O, M, R, F, H, C, E, S> KnotService<O, M, R, F, H, C, E, S>
-where
-    O: ObjectStore,
-    M: RepoMetaStore,
-    R: RegistryStore,
-    F: FirehoseHub,
-    H: HttpClient,
-    C: Clock,
-    E: Entropy,
-    S: Signer,
-{
+impl KnotService {
     /// Main framework-agnostic HTTP router handling all Tangled 1.0 endpoints,
     /// global CORS headers, `OPTIONS /xrpc/*` preflight, and
     /// `Cache-Control: no-store` on authenticated responses.

@@ -166,9 +166,32 @@ pub fn write_data(out: &mut Vec<u8>, payload: &[u8]) -> Result<(), GitError> {
     Ok(())
 }
 
+/// Truncates `s` to at most `max_bytes` bytes on a UTF-8 character boundary.
+pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Writes a UTF-8 string as a single data pkt-line frame.
 pub fn write_str(out: &mut Vec<u8>, line: &str) -> Result<(), GitError> {
     write_data(out, line.as_bytes())
+}
+
+/// Writes a single UTF-8 pkt-line terminated by `'\n'`, truncating `content`
+/// on a UTF-8 character boundary if needed so the frame never exceeds
+/// [`MAX_PKT_DATA`].
+pub fn write_line_truncated(out: &mut Vec<u8>, content: &str) {
+    let body = content.strip_suffix('\n').unwrap_or(content);
+    let truncated = truncate_utf8(body, MAX_PKT_DATA - 1);
+    write_len_prefix(out, truncated.len() + 1 + 4);
+    out.extend_from_slice(truncated.as_bytes());
+    out.push(b'\n');
 }
 
 /// Writes a `0000` flush packet.

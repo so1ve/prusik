@@ -11,78 +11,8 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 use crate::SystemClock;
 use crate::sqlite_util::{map_sql, open_sqlite, parse_hosted_repo_row, spawn_db};
 
-const REGISTRY_SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS repos (
-    did TEXT PRIMARY KEY,
-    owner TEXT NOT NULL,
-    rkey TEXT NOT NULL,
-    name TEXT NOT NULL,
-    object_format TEXT NOT NULL CHECK (object_format IN ('sha1', 'sha256')),
-    visibility TEXT NOT NULL DEFAULT 'public' CHECK (visibility IN ('public', 'private')),
-    contribution_policy TEXT NOT NULL DEFAULT 'anyone' CHECK (contribution_policy IN ('anyone', 'collaborators', 'members')),
-    default_branch TEXT NOT NULL DEFAULT 'main',
-    description TEXT,
-    created_at INTEGER NOT NULL,
-    UNIQUE(owner, rkey)
-);
-CREATE INDEX IF NOT EXISTS repos_owner_name ON repos (owner, name);
-
-CREATE TABLE IF NOT EXISTS deleted_repos (
-    did TEXT PRIMARY KEY,
-    deleted_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS knot_jti_seen (
-    issuer TEXT NOT NULL,
-    jti TEXT NOT NULL,
-    expires_micros INTEGER NOT NULL,
-    PRIMARY KEY (issuer, jti)
-);
-
-CREATE TABLE IF NOT EXISTS invite_codes (
-    code TEXT PRIMARY KEY,
-    created_by TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    expires_at INTEGER,
-    max_uses INTEGER NOT NULL,
-    uses INTEGER NOT NULL DEFAULT 0,
-    revoked INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS members (
-    did TEXT PRIMARY KEY,
-    invited_by TEXT,
-    created_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS blocked_accounts (
-    did TEXT PRIMARY KEY,
-    reason TEXT,
-    created_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS key_reservations (
-    repo_did TEXT PRIMARY KEY,
-    owner TEXT NOT NULL,
-    rkey TEXT NOT NULL,
-    signing_key_multibase TEXT NOT NULL,
-    expires_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS notify_targets (
-    service TEXT NOT NULL,
-    endpoint TEXT NOT NULL,
-    token_hash TEXT,
-    registered_at INTEGER NOT NULL,
-    PRIMARY KEY (service, endpoint)
-);
-
-CREATE TABLE IF NOT EXISTS repo_storage_usage (
-    repo_did TEXT PRIMARY KEY,
-    total_bytes INTEGER NOT NULL DEFAULT 0,
-    updated_at INTEGER NOT NULL
-);
-"#;
+const REGISTRY_MIGRATIONS: &[(i64, &str)] =
+    &[(1, include_str!("../../../sql/registry/0001_init.sql"))];
 
 /// SQLite-backed implementation of [`RegistryStore`] for knot-wide repo
 /// directory & tombstones.
@@ -98,7 +28,11 @@ impl SqliteRegistryStore {
         let dir = data_dir.as_ref();
         std::fs::create_dir_all(dir)
             .map_err(|e| PortError::Internal(format!("create data dir {}: {e}", dir.display())))?;
-        let conn = open_sqlite(Some(&dir.join("registry.sqlite")), REGISTRY_SCHEMA, false)?;
+        let conn = open_sqlite(
+            Some(&dir.join("registry.sqlite")),
+            REGISTRY_MIGRATIONS,
+            false,
+        )?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -107,7 +41,7 @@ impl SqliteRegistryStore {
 
     /// Creates an in-memory registry store for tests.
     pub fn in_memory() -> Result<Self, PortError> {
-        let conn = open_sqlite(None, REGISTRY_SCHEMA, false)?;
+        let conn = open_sqlite(None, REGISTRY_MIGRATIONS, false)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -386,13 +320,13 @@ impl RegistryStore for SqliteRegistryStore {
                 .map_err(map_sql)?;
             let now = SystemClock.now_unix_micros() as i64;
             tx.execute(
-                "DELETE FROM knot_jti_seen WHERE expires_micros <= ?1",
+                "DELETE FROM knot_jti WHERE expires_micros <= ?1",
                 params![now],
             )
             .map_err(map_sql)?;
             let inserted = tx
                 .execute(
-                    "INSERT OR IGNORE INTO knot_jti_seen (issuer, jti, expires_micros) VALUES (?1, ?2, ?3)",
+                    "INSERT OR IGNORE INTO knot_jti (issuer, jti, expires_micros) VALUES (?1, ?2, ?3)",
                     params![issuer.as_str(), &jti, expires_micros as i64],
                 )
                 .map_err(map_sql)?;
@@ -639,34 +573,32 @@ impl RegistryStore for SqliteRegistryStore {
     fn put_reservation<'a>(
         &'a self,
         reservation: KeyReservation,
+        now: UnixSeconds,
     ) -> BoxFuture<'a, Result<(), PortError>> {
         self.with_db(move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql)?;
-            let existing: Option<(String, i64)> = tx
+            tx.execute(
+                "DELETE FROM key_reservations WHERE expires_at <= ?1",
+                params![now.get()],
+            )
+            .map_err(map_sql)?;
+            let existing_owner: Option<String> = tx
                 .query_row(
-                    "SELECT owner, expires_at FROM key_reservations WHERE repo_did = ?1",
+                    "SELECT owner FROM key_reservations WHERE repo_did = ?1",
                     params![reservation.repo_did.as_str()],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| row.get(0),
                 )
                 .optional()
                 .map_err(map_sql)?;
-            if let Some((existing_owner, existing_expires)) = existing
+            if let Some(existing_owner) = existing_owner
                 && existing_owner != reservation.owner.as_str()
             {
-                let wall_now = SystemClock.now_unix_seconds();
-                let still_active = if reservation.expires_at.get() > wall_now {
-                    existing_expires > wall_now
-                } else {
-                    existing_expires > 0
-                };
-                if still_active {
-                    return Err(PortError::AlreadyExists(format!(
-                        "repository DID {} is already reserved",
-                        reservation.repo_did
-                    )));
-                }
+                return Err(PortError::AlreadyExists(format!(
+                    "repository DID {} is already reserved",
+                    reservation.repo_did
+                )));
             }
             tx.execute(
                 "INSERT OR REPLACE INTO key_reservations (repo_did, owner, rkey, signing_key_multibase, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1047,13 +979,14 @@ mod tests {
             signing_key_multibase: "zQ3shokFTS3brHcDQrn82RUDfCZESWL1ZdCEJwekUDPQiYBme".into(),
             expires_at: now.saturating_add_secs(3600),
         };
-        reg.put_reservation(res_alice.clone()).await.unwrap();
+        reg.put_reservation(res_alice.clone(), now).await.unwrap();
         let res_bob = KeyReservation {
             owner: bob.clone(),
             ..res_alice.clone()
         };
         assert!(matches!(
-            reg.put_reservation(res_bob).await,
+            reg.put_reservation(res_bob.clone(), now.saturating_add_secs(10))
+                .await,
             Err(PortError::AlreadyExists(_))
         ));
         assert!(
@@ -1062,22 +995,41 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+        // Once past `expires_at`, another owner can claim the reservation
+        // using the caller-supplied `now` timestamp (without wall-clock drift).
+        let expired_now = now.saturating_add_secs(3601);
+        let res_bob_after_expiry = KeyReservation {
+            expires_at: expired_now.saturating_add_secs(600),
+            ..res_bob
+        };
+        reg.put_reservation(res_bob_after_expiry, expired_now)
+            .await
+            .unwrap();
+        // Reset back to Alice for ownership take check below.
+        let reset_now = expired_now.saturating_add_secs(601);
+        let res_alice_renewed = KeyReservation {
+            expires_at: reset_now.saturating_add_secs(3600),
+            ..res_alice
+        };
+        reg.put_reservation(res_alice_renewed, reset_now)
+            .await
+            .unwrap();
         // Wrong owner cannot take reservation.
         assert!(
-            reg.take_reservation(&repo_did, &bob, now.saturating_add_secs(10))
+            reg.take_reservation(&repo_did, &bob, reset_now.saturating_add_secs(10))
                 .await
                 .unwrap()
                 .is_none()
         );
         // Right owner consumes reservation atomically.
         let taken = reg
-            .take_reservation(&repo_did, &alice, now.saturating_add_secs(10))
+            .take_reservation(&repo_did, &alice, reset_now.saturating_add_secs(10))
             .await
             .unwrap()
             .unwrap();
         assert_eq!(taken.owner, alice);
         assert!(
-            reg.get_reservation(&repo_did, now.saturating_add_secs(10))
+            reg.get_reservation(&repo_did, reset_now.saturating_add_secs(10))
                 .await
                 .unwrap()
                 .is_none()

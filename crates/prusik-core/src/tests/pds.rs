@@ -10,7 +10,7 @@ use prusik_types::{BlobCid, ObjectFormat, RepoDid, Visibility};
 use serde_json::{Value, json};
 
 use super::harness::*;
-use crate::{CoreRequest, FirehoseReplayOutcome, parse_firehose_cursor};
+use crate::{CoreBody, CoreRequest, FirehoseReplayOutcome, parse_firehose_cursor};
 
 #[test]
 fn private_repo_never_leaks_to_firehose_listings_or_unauthenticated_reads() {
@@ -58,14 +58,14 @@ fn private_repo_never_leaks_to_firehose_listings_or_unauthenticated_reads() {
 
         // Homepage & sync.listRepos omit private repo
         let home = h.service.handle_http(CoreRequest::get("/")).await;
-        assert!(!String::from_utf8_lossy(&home.body).contains("secret-proj"));
+        assert!(!String::from_utf8_lossy(body_bytes(&home)).contains("secret-proj"));
 
         let list = h
             .service
             .handle_http(CoreRequest::get("/xrpc/com.atproto.sync.listRepos"))
             .await;
         assert_eq!(
-            serde_json::from_slice::<Value>(&list.body).unwrap()["repos"]
+            serde_json::from_slice::<Value>(body_bytes(&list)).unwrap()["repos"]
                 .as_array()
                 .unwrap()
                 .len(),
@@ -83,7 +83,7 @@ fn private_repo_never_leaks_to_firehose_listings_or_unauthenticated_reads() {
             .await;
         assert_eq!(unauth_tree.status, StatusCode::NOT_FOUND);
         assert_eq!(
-            serde_json::from_slice::<Value>(&unauth_tree.body).unwrap()["error"],
+            serde_json::from_slice::<Value>(body_bytes(&unauth_tree)).unwrap()["error"],
             "RepoNotFound"
         );
 
@@ -96,7 +96,7 @@ fn private_repo_never_leaks_to_firehose_listings_or_unauthenticated_reads() {
             .await;
         assert_eq!(unauth_sync.status, StatusCode::BAD_REQUEST);
         assert_eq!(
-            serde_json::from_slice::<Value>(&unauth_sync.body).unwrap()["error"],
+            serde_json::from_slice::<Value>(body_bytes(&unauth_sync)).unwrap()["error"],
             "RepoNotFound"
         );
 
@@ -216,7 +216,7 @@ fn pds_reads_writes_invalid_swap_private_write_isolation_and_flush_outbox() {
             )
             .await;
         assert_eq!(knot_desc.status, StatusCode::OK);
-        let knot_desc_json: Value = serde_json::from_slice(&knot_desc.body).unwrap();
+        let knot_desc_json: Value = serde_json::from_slice(body_bytes(&knot_desc)).unwrap();
         assert_eq!(knot_desc_json["did"], "did:web:knot.example.com");
         assert_eq!(knot_desc_json["handle"], "knot.example.com");
 
@@ -229,7 +229,7 @@ fn pds_reads_writes_invalid_swap_private_write_isolation_and_flush_outbox() {
             .await;
         assert_eq!(knot_status.status, StatusCode::OK);
         assert_eq!(
-            serde_json::from_slice::<Value>(&knot_status.body).unwrap()["active"],
+            serde_json::from_slice::<Value>(body_bytes(&knot_status)).unwrap()["active"],
             true
         );
 
@@ -272,7 +272,7 @@ fn pds_reads_writes_invalid_swap_private_write_isolation_and_flush_outbox() {
             before_count,
             "outbox delivery failed transiently"
         );
-        let created_json: Value = serde_json::from_slice(&created.body).unwrap();
+        let created_json: Value = serde_json::from_slice(body_bytes(&created)).unwrap();
         let ticket_cid = created_json["cid"].as_str().unwrap().to_owned();
         let ticket_rkey = created_json["uri"]
             .as_str()
@@ -328,7 +328,7 @@ fn pds_reads_writes_invalid_swap_private_write_isolation_and_flush_outbox() {
             .await;
         assert_eq!(get_rec.status, StatusCode::OK);
         assert_eq!(
-            serde_json::from_slice::<Value>(&get_rec.body).unwrap()["cid"],
+            serde_json::from_slice::<Value>(body_bytes(&get_rec)).unwrap()["cid"],
             ticket_cid
         );
 
@@ -342,7 +342,7 @@ fn pds_reads_writes_invalid_swap_private_write_isolation_and_flush_outbox() {
             .await;
         assert_eq!(missing_rec.status, StatusCode::BAD_REQUEST);
         assert_eq!(
-            serde_json::from_slice::<Value>(&missing_rec.body).unwrap()["error"],
+            serde_json::from_slice::<Value>(body_bytes(&missing_rec)).unwrap()["error"],
             "RecordNotFound"
         );
 
@@ -356,7 +356,7 @@ fn pds_reads_writes_invalid_swap_private_write_isolation_and_flush_outbox() {
             .await;
         assert_eq!(list_rec.status, StatusCode::OK);
         assert_eq!(
-            serde_json::from_slice::<Value>(&list_rec.body).unwrap()["records"]
+            serde_json::from_slice::<Value>(body_bytes(&list_rec)).unwrap()["records"]
                 .as_array()
                 .unwrap()
                 .len(),
@@ -371,7 +371,7 @@ fn pds_reads_writes_invalid_swap_private_write_isolation_and_flush_outbox() {
             )
             .await;
         assert_eq!(latest.status, StatusCode::OK);
-        let head_cid = serde_json::from_slice::<Value>(&latest.body).unwrap()["cid"]
+        let head_cid = serde_json::from_slice::<Value>(body_bytes(&latest)).unwrap()["cid"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -385,7 +385,12 @@ fn pds_reads_writes_invalid_swap_private_write_isolation_and_flush_outbox() {
             )
             .await;
         assert_eq!(proof_car.status, StatusCode::OK);
-        assert!(!decode_car(&proof_car.body).unwrap().blocks.is_empty());
+        assert!(
+            !decode_car(body_bytes(&proof_car))
+                .unwrap()
+                .blocks
+                .is_empty()
+        );
 
         let blocks_car = h
             .service
@@ -395,7 +400,7 @@ fn pds_reads_writes_invalid_swap_private_write_isolation_and_flush_outbox() {
             )
             .await;
         assert_eq!(blocks_car.status, StatusCode::OK);
-        assert_eq!(decode_car(&blocks_car.body).unwrap().blocks.len(), 2);
+        assert_eq!(decode_car(body_bytes(&blocks_car)).unwrap().blocks.len(), 2);
 
         // putRecord with wrong swapRecord -> 409 InvalidSwap; with right CID ->
         // 200 OK
@@ -427,7 +432,7 @@ fn pds_reads_writes_invalid_swap_private_write_isolation_and_flush_outbox() {
             )
             .await;
         assert_eq!(bad_put.status, StatusCode::CONFLICT);
-        let bad_put_json: Value = serde_json::from_slice(&bad_put.body).unwrap();
+        let bad_put_json: Value = serde_json::from_slice(body_bytes(&bad_put)).unwrap();
         assert_eq!(bad_put_json["error"], "InvalidSwap");
         assert_eq!(bad_put_json["cid"], ticket_cid);
 
@@ -459,7 +464,7 @@ fn pds_reads_writes_invalid_swap_private_write_isolation_and_flush_outbox() {
             )
             .await;
         assert_eq!(ok_put.status, StatusCode::OK);
-        let updated_cid = serde_json::from_slice::<Value>(&ok_put.body).unwrap()["cid"]
+        let updated_cid = serde_json::from_slice::<Value>(body_bytes(&ok_put)).unwrap()["cid"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -537,7 +542,7 @@ fn pds_reads_writes_invalid_swap_private_write_isolation_and_flush_outbox() {
             .await;
         assert_eq!(up_blob.status, StatusCode::OK);
         let blob_cid =
-            serde_json::from_slice::<Value>(&up_blob.body).unwrap()["blob"]["ref"]["$link"]
+            serde_json::from_slice::<Value>(body_bytes(&up_blob)).unwrap()["blob"]["ref"]["$link"]
                 .as_str()
                 .unwrap()
                 .to_owned();
@@ -551,7 +556,7 @@ fn pds_reads_writes_invalid_swap_private_write_isolation_and_flush_outbox() {
             .await;
         assert_eq!(list_blobs.status, StatusCode::OK);
         assert_eq!(
-            serde_json::from_slice::<Value>(&list_blobs.body).unwrap()["cids"][0],
+            serde_json::from_slice::<Value>(body_bytes(&list_blobs)).unwrap()["cids"][0],
             blob_cid
         );
 
@@ -563,7 +568,23 @@ fn pds_reads_writes_invalid_swap_private_write_isolation_and_flush_outbox() {
             )
             .await;
         assert_eq!(got_blob.status, StatusCode::OK);
-        assert_eq!(got_blob.body.as_ref(), b"plain blob bytes");
+        assert!(matches!(
+            &got_blob.body,
+            CoreBody::ObjectRange {
+                offset: None,
+                length: None,
+                ..
+            }
+        ));
+        assert_eq!(got_blob.header_str(&header::CONTENT_LENGTH), Some("16"));
+        assert_eq!(
+            got_blob.header_str(&header::CONTENT_TYPE),
+            Some("text/plain")
+        );
+        assert_eq!(
+            h.resolve_body(&got_blob.body).await.as_ref(),
+            b"plain blob bytes"
+        );
 
         let missing_cid = BlobCid::from_bytes(b"definitely-missing");
         let missing_blob = h
@@ -575,7 +596,7 @@ fn pds_reads_writes_invalid_swap_private_write_isolation_and_flush_outbox() {
             .await;
         assert_eq!(missing_blob.status, StatusCode::NOT_FOUND);
         assert_eq!(
-            serde_json::from_slice::<Value>(&missing_blob.body).unwrap()["error"],
+            serde_json::from_slice::<Value>(body_bytes(&missing_blob)).unwrap()["error"],
             "BlobNotFound"
         );
 
@@ -610,7 +631,7 @@ fn pds_reads_writes_invalid_swap_private_write_isolation_and_flush_outbox() {
             .await;
         assert_eq!(bob_priv_rec.status, StatusCode::BAD_REQUEST);
         assert_eq!(
-            serde_json::from_slice::<Value>(&bob_priv_rec.body).unwrap()["error"],
+            serde_json::from_slice::<Value>(body_bytes(&bob_priv_rec)).unwrap()["error"],
             "RepoNotFound"
         );
 
@@ -633,7 +654,7 @@ fn pds_reads_writes_invalid_swap_private_write_isolation_and_flush_outbox() {
             .await;
         assert_eq!(bob_priv_blob.status, StatusCode::BAD_REQUEST);
         assert_eq!(
-            serde_json::from_slice::<Value>(&bob_priv_blob.body).unwrap()["error"],
+            serde_json::from_slice::<Value>(body_bytes(&bob_priv_blob)).unwrap()["error"],
             "RepoNotFound"
         );
     });

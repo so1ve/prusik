@@ -10,9 +10,8 @@ use http::header;
 use prusik_atproto::{KeyCodec, multikey_secp256k1, verify_secp256k1};
 use prusik_atrepo::{Ipld, decode_car, encode as encode_cbor, json_to_ipld};
 use prusik_ports::{
-    Clock, Entropy, FirehoseHub, HandoverRecord, HostedRepo, HttpClient, HttpRequest, ObjectStore,
-    PortError, RecordCommitTx, RecordWrite, RecordWriteKind, RegistryStore, RepoMetaStore, Signer,
-    SwapCondition,
+    HandoverRecord, HostedRepo, HttpRequest, PortError, RecordCommitTx, RecordWrite,
+    RecordWriteKind, SwapCondition,
 };
 use prusik_social::{
     ManifestMeta, ManifestRecord, RefsRecord, git_refs_collection, manifest_collection,
@@ -144,21 +143,10 @@ pub fn encode_handover_ack_cbor(
             .collect::<Vec<_>>();
         map.insert("superseded".to_owned(), Ipld::List(list));
     }
-    encode_cbor(&Ipld::Map(map))
-        .map_err(|e| CoreError::new(WireError::internal(format!("handover CBOR encode: {e}"))))
+    Ok(encode_cbor(&Ipld::Map(map))?)
 }
 
-impl<O, M, R, F, H, C, E, S> KnotService<O, M, R, F, H, C, E, S>
-where
-    O: ObjectStore,
-    M: RepoMetaStore,
-    R: RegistryStore,
-    F: FirehoseHub,
-    H: HttpClient,
-    C: Clock,
-    E: Entropy,
-    S: Signer,
-{
+impl KnotService {
     // -----------------------------------------------------------------------
     // Origin handover endpoints
     // -----------------------------------------------------------------------
@@ -384,16 +372,34 @@ where
             let repos = self.list_all_hosted_repos().await?;
             let now = self.now_unix_seconds();
             for repo in repos {
-                if let Ok(Some(mut rec)) = self.meta.get_handover(&repo.did).await
-                    && rec.phase == HandoverPhase::Pending
-                    && self
-                        .drive_handover_transfer(&repo, &rec.target_url, now)
-                        .await
-                        .is_ok()
-                {
-                    rec.phase = HandoverPhase::Completed;
-                    rec.updated_at = now;
-                    let _ = self.meta.put_handover(&repo.did, rec).await;
+                match self.meta.get_handover(&repo.did).await {
+                    Ok(Some(mut rec)) if rec.phase == HandoverPhase::Pending => {
+                        match self
+                            .drive_handover_transfer(&repo, &rec.target_url, now)
+                            .await
+                        {
+                            Ok(()) => {
+                                rec.phase = HandoverPhase::Completed;
+                                rec.updated_at = now;
+                                self.meta.put_handover(&repo.did, rec).await?;
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    repo = %repo.did,
+                                    error = %err,
+                                    "repairHandover sweep transfer failed"
+                                );
+                            }
+                        }
+                    }
+                    Ok(_) | Err(PortError::Unsupported(_)) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            repo = %repo.did,
+                            error = %err,
+                            "failed to load handover state during repairHandover sweep"
+                        );
+                    }
                 }
             }
             return Ok(CoreResponse::ok_json(&json!({ "sweeping": true })));
@@ -404,17 +410,32 @@ where
                 "repository not found on this knot",
             ))
         })?;
-        let records = self.meta.all_records(&hosted.did).await?.len();
-        if let Ok(Some(mut rec)) = self.meta.get_handover(&hosted.did).await
+        let records = self.meta.list_record_cids(&hosted.did).await?.len();
+        let handover = match self.meta.get_handover(&hosted.did).await {
+            Ok(rec) => rec,
+            Err(PortError::Unsupported(_)) => None,
+            Err(err) => return Err(CoreError::from(err)),
+        };
+        if let Some(mut rec) = handover
             && rec.phase == HandoverPhase::Pending
-            && self
+        {
+            match self
                 .drive_handover_transfer(&hosted, &rec.target_url, self.now_unix_seconds())
                 .await
-                .is_ok()
-        {
-            rec.phase = HandoverPhase::Completed;
-            rec.updated_at = self.now_unix_seconds();
-            let _ = self.meta.put_handover(&hosted.did, rec).await;
+            {
+                Ok(()) => {
+                    rec.phase = HandoverPhase::Completed;
+                    rec.updated_at = self.now_unix_seconds();
+                    self.meta.put_handover(&hosted.did, rec).await?;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        repo = %hosted.did,
+                        error = %err,
+                        "repairHandover transfer failed"
+                    );
+                }
+            }
         }
         Ok(CoreResponse::ok_json(&json!({
             "repo": hosted.did.as_str(),
@@ -484,7 +505,7 @@ where
         // `#tangled_knot` host DID).
         let origin_identity = self
             .identities
-            .resolve(&self.http, &AccountDid::from(&hosted.did))
+            .resolve(self.http.as_ref(), &AccountDid::from(&hosted.did))
             .await
             .map_err(|_| {
                 CoreError::new(WireError::forbidden(
@@ -507,7 +528,7 @@ where
                 if !verified
                     && let Ok(knot_id_doc) = self
                         .identities
-                        .resolve(&self.http, &AccountDid::new(kid.as_str())?)
+                        .resolve(self.http.as_ref(), &AccountDid::new(kid.as_str())?)
                         .await
                 {
                     verified = knot_id_doc.signing_key.codec == KeyCodec::Secp256k1

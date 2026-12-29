@@ -5,9 +5,8 @@ use std::collections::BTreeMap;
 
 use prusik_atrepo::{Ipld, decode as decode_cbor};
 use prusik_ports::{
-    BlockRecord, Clock, Entropy, FirehoseHub, HttpClient, InviteCodeRecord, MemberRecord,
-    ObjectStore, PortError, RecordCommitTx, RecordWrite, RecordWriteKind, RegistryStore,
-    RepoMetaStore, Signer, SwapCondition,
+    BlockRecord, InviteCodeRecord, MemberRecord, PortError, RecordCommitTx, RecordWrite,
+    RecordWriteKind, SwapCondition,
 };
 use prusik_social::{
     CREATE_RECORD_NSID, DELETE_RECORD_NSID, WriteRecordInput, collaborator_collection,
@@ -48,17 +47,7 @@ fn indexer_allow_collection() -> RecordCollection {
     RecordCollection::new(INDEXER_ALLOW_COLLECTION).unwrap()
 }
 
-impl<O, M, R, F, H, C, E, S> KnotService<O, M, R, F, H, C, E, S>
-where
-    O: ObjectStore,
-    M: RepoMetaStore,
-    R: RegistryStore,
-    F: FirehoseHub,
-    H: HttpClient,
-    C: Clock,
-    E: Entropy,
-    S: Signer,
-{
+impl KnotService {
     /// Reads the `spindle` DID configured in a repository's manifest record, if
     /// present.
     pub(crate) async fn repo_spindle(&self, repo: &RepoDid) -> CoreResult<Option<String>> {
@@ -266,14 +255,18 @@ where
         // Ensure idempotent membership even if a custom store only consumes
         // `uses` inside `redeem_invite_code`.
         if !self.is_account_member(&auth.issuer).await? {
-            let _ = self
+            match self
                 .registry
                 .add_member(MemberRecord {
                     did: auth.issuer,
                     invited_by: Some(redeemed.created_by),
                     created_at: now,
                 })
-                .await;
+                .await
+            {
+                Ok(()) | Err(PortError::AlreadyExists(_)) => {}
+                Err(err) => return Err(CoreError::from(err)),
+            }
         }
 
         Ok(CoreResponse::ok_json(&json!({})))
@@ -391,19 +384,30 @@ where
             return;
         };
         let col = collaborator_collection();
-        let Ok(repos) = self.list_all_hosted_repos().await else {
-            return;
+        let repos = match self.list_all_hosted_repos().await {
+            Ok(repos) => repos,
+            Err(err) => {
+                tracing::warn!(
+                    subject = %subject,
+                    error = %err,
+                    "failed to list hosted repos for collaborator cascade removal"
+                );
+                return;
+            }
         };
         for repo in repos {
-            if self
-                .meta
-                .record(&repo.did, &col, &rkey)
-                .await
-                .ok()
-                .flatten()
-                .is_none()
-            {
-                continue;
+            match self.meta.record(&repo.did, &col, &rkey).await {
+                Ok(Some(_)) => {}
+                Ok(None) => continue,
+                Err(err) => {
+                    tracing::warn!(
+                        repo = %repo.did,
+                        subject = %subject,
+                        error = %err,
+                        "failed to inspect collaborator record during cascade removal"
+                    );
+                    continue;
+                }
             }
             let writes = vec![RecordWrite {
                 collection: col.clone(),
@@ -412,26 +416,45 @@ where
                 kind: RecordWriteKind::Delete,
                 social: None,
             }];
-            if let Ok(prepared) = self
+            let prepared = match self
                 .prepare_at_commit(&repo.did, repo.visibility, &writes)
                 .await
             {
-                let _ = self
-                    .meta
-                    .commit_records(
-                        &repo.did,
-                        RecordCommitTx {
-                            writes,
-                            at_commit: prepared.signed,
-                            outbox: prepared.notify.outbox.clone(),
-                        },
-                    )
-                    .await;
-                if repo.visibility == Visibility::Public
-                    && let Some(outbox) = prepared.notify.outbox.as_ref()
-                {
-                    self.try_deliver_public_outbox(outbox).await;
+                Ok(prepared) => prepared,
+                Err(err) => {
+                    tracing::warn!(
+                        repo = %repo.did,
+                        subject = %subject,
+                        error = %err,
+                        "failed to prepare commit for collaborator cascade removal"
+                    );
+                    continue;
                 }
+            };
+            if let Err(err) = self
+                .meta
+                .commit_records(
+                    &repo.did,
+                    RecordCommitTx {
+                        writes,
+                        at_commit: prepared.signed,
+                        outbox: prepared.notify.outbox.clone(),
+                    },
+                )
+                .await
+            {
+                tracing::warn!(
+                    repo = %repo.did,
+                    subject = %subject,
+                    error = %err,
+                    "failed to commit collaborator cascade removal"
+                );
+                continue;
+            }
+            if repo.visibility == Visibility::Public
+                && let Some(outbox) = prepared.notify.outbox.as_ref()
+            {
+                self.try_deliver_public_outbox(outbox).await;
             }
         }
     }

@@ -1,6 +1,6 @@
 use futures::executor::block_on;
 use http::{StatusCode, header};
-use prusik_git::{compute_object_oid, write_flush, write_pack_from_objects, write_str};
+use prusik_git::{write_flush, write_pack_from_objects, write_str};
 use prusik_ports::{RegistryStore, RepoMetaStore, SeededEntropy};
 use prusik_types::{
     AdmissionPolicy, ObjectFormat, ObjectKind, Oid, RecordRkey, RepoDid, StorageQuota, UnixSeconds,
@@ -43,7 +43,7 @@ fn m3_reserve_key_and_create_repo_with_reserved_did() {
             .await;
         assert_eq!(r0.status, StatusCode::BAD_REQUEST);
         assert_eq!(
-            serde_json::from_slice::<Value>(&r0.body).unwrap()["error"],
+            serde_json::from_slice::<Value>(body_bytes(&r0)).unwrap()["error"],
             "ReservationNotFound"
         );
 
@@ -66,7 +66,7 @@ fn m3_reserve_key_and_create_repo_with_reserved_did() {
             )
             .await;
         assert_eq!(res_resp.status, StatusCode::OK, "body: {:?}", res_resp.body);
-        let res_val: Value = serde_json::from_slice(&res_resp.body).unwrap();
+        let res_val: Value = serde_json::from_slice(body_bytes(&res_resp)).unwrap();
         assert_eq!(res_val["repo"], reserved_did);
         assert_eq!(res_val["key"], h.knot_signer.multikey());
 
@@ -125,7 +125,7 @@ fn m3_reserve_key_and_create_repo_with_reserved_did() {
             .await;
         assert_eq!(created.status, StatusCode::OK, "body: {:?}", created.body);
         assert_eq!(
-            serde_json::from_slice::<Value>(&created.body).unwrap()["did"],
+            serde_json::from_slice::<Value>(body_bytes(&created)).unwrap()["did"],
             reserved_did
         );
         assert!(
@@ -171,7 +171,7 @@ fn m3_mint_token_with_fragment_and_mint_link_read_access() {
             )
             .await;
         assert_eq!(created.status, StatusCode::OK);
-        let repo_did = serde_json::from_slice::<Value>(&created.body).unwrap()["did"]
+        let repo_did = serde_json::from_slice::<Value>(body_bytes(&created)).unwrap()["did"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -250,7 +250,7 @@ fn m3_mint_token_with_fragment_and_mint_link_read_access() {
             )
             .await;
         assert_eq!(minted.status, StatusCode::OK, "body: {:?}", minted.body);
-        let token_str = serde_json::from_slice::<Value>(&minted.body).unwrap()["token"]
+        let token_str = serde_json::from_slice::<Value>(body_bytes(&minted)).unwrap()["token"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -317,7 +317,7 @@ fn m3_mint_token_with_fragment_and_mint_link_read_access() {
             .await;
         assert_eq!(ml_resp.status, StatusCode::OK, "body: {:?}", ml_resp.body);
         let link_url = Url::parse(
-            serde_json::from_slice::<Value>(&ml_resp.body).unwrap()["url"]
+            serde_json::from_slice::<Value>(body_bytes(&ml_resp)).unwrap()["url"]
                 .as_str()
                 .unwrap(),
         )
@@ -330,7 +330,7 @@ fn m3_mint_token_with_fragment_and_mint_link_read_access() {
             .handle_http(CoreRequest::get(link_url.path()).with_query(link_url.query().unwrap()))
             .await;
         assert_eq!(blob_resp.status, StatusCode::OK);
-        assert_eq!(blob_resp.body.as_ref(), blob_bytes);
+        assert_eq!(body_bytes(&blob_resp), blob_bytes);
         assert_eq!(
             blob_resp.header_str(&header::CACHE_CONTROL),
             Some("no-store")
@@ -378,7 +378,7 @@ fn m3_mint_token_with_fragment_and_mint_link_read_access() {
             .await;
         assert_eq!(git_ml.status, StatusCode::OK);
         let git_url = Url::parse(
-            serde_json::from_slice::<Value>(&git_ml.body).unwrap()["url"]
+            serde_json::from_slice::<Value>(body_bytes(&git_ml)).unwrap()["url"]
                 .as_str()
                 .unwrap(),
         )
@@ -456,7 +456,7 @@ fn m3_invites_members_blocklist_and_closed_admission() {
             )
             .await;
         assert_eq!(ok_inv.status, StatusCode::OK);
-        let inv_val: Value = serde_json::from_slice(&ok_inv.body).unwrap();
+        let inv_val: Value = serde_json::from_slice(body_bytes(&ok_inv)).unwrap();
         let code = inv_val["code"].as_str().unwrap().to_owned();
         assert_eq!(code.len(), 32);
         assert!(inv_val["url"].as_str().unwrap().ends_with(&code));
@@ -481,7 +481,7 @@ fn m3_invites_members_blocklist_and_closed_admission() {
             .await;
         assert_eq!(bad_red.status, StatusCode::BAD_REQUEST);
         assert_eq!(
-            serde_json::from_slice::<Value>(&bad_red.body).unwrap()["error"],
+            serde_json::from_slice::<Value>(body_bytes(&bad_red)).unwrap()["error"],
             "InviteNotFound"
         );
 
@@ -525,7 +525,7 @@ fn m3_invites_members_blocklist_and_closed_admission() {
             .await;
         assert_eq!(red_spent.status, StatusCode::BAD_REQUEST);
         assert_eq!(
-            serde_json::from_slice::<Value>(&red_spent.body).unwrap()["error"],
+            serde_json::from_slice::<Value>(body_bytes(&red_spent)).unwrap()["error"],
             "InviteNotFound"
         );
 
@@ -605,7 +605,7 @@ fn m3_invites_members_blocklist_and_closed_admission() {
             .await;
         assert_eq!(grant_adm.status, StatusCode::BAD_REQUEST);
         assert_eq!(
-            serde_json::from_slice::<Value>(&grant_adm.body).unwrap()["error"],
+            serde_json::from_slice::<Value>(body_bytes(&grant_adm)).unwrap()["error"],
             "InvalidGrant"
         );
 
@@ -694,7 +694,7 @@ fn m3_invites_members_blocklist_and_closed_admission() {
             .await;
         assert_eq!(blocked_cr.status, StatusCode::FORBIDDEN);
         assert_eq!(
-            serde_json::from_slice::<Value>(&blocked_cr.body).unwrap()["error"],
+            serde_json::from_slice::<Value>(body_bytes(&blocked_cr)).unwrap()["error"],
             "Blocked"
         );
     });
@@ -748,7 +748,7 @@ fn m3_storage_quota_enforced_across_push_lfs_and_blobs() {
             .await;
         assert_eq!(over_blob.status, StatusCode::INSUFFICIENT_STORAGE);
         assert_eq!(
-            serde_json::from_slice::<Value>(&over_blob.body).unwrap()["error"],
+            serde_json::from_slice::<Value>(body_bytes(&over_blob)).unwrap()["error"],
             "QuotaExceeded"
         );
 

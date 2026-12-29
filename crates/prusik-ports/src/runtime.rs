@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
@@ -14,6 +13,10 @@ pub struct HttpRequest {
     pub url: Url,
     pub headers: HeaderMap,
     pub body: Option<Bytes>,
+    /// Optional override for the maximum HTTP response body size in bytes.
+    /// When `None`, the [`HttpClient`] implementation enforces its default cap
+    /// (typically 16 MiB).
+    pub max_response_bytes: Option<u64>,
 }
 
 impl HttpRequest {
@@ -23,6 +26,7 @@ impl HttpRequest {
             url,
             headers: HeaderMap::new(),
             body: None,
+            max_response_bytes: None,
         }
     }
 
@@ -32,7 +36,13 @@ impl HttpRequest {
             url,
             headers: HeaderMap::new(),
             body: Some(body),
+            max_response_bytes: None,
         }
+    }
+
+    pub const fn with_max_response_bytes(mut self, limit: u64) -> Self {
+        self.max_response_bytes = Some(limit);
+        self
     }
 }
 
@@ -50,12 +60,6 @@ pub trait HttpClient: MaybeSend + 'static {
     fn execute<'a>(&'a self, req: HttpRequest) -> BoxFuture<'a, Result<HttpResponse, PortError>>;
 }
 
-impl<T: HttpClient + ?Sized> HttpClient for Arc<T> {
-    fn execute<'a>(&'a self, req: HttpRequest) -> BoxFuture<'a, Result<HttpResponse, PortError>> {
-        (**self).execute(req)
-    }
-}
-
 /// Wall-clock time source.
 pub trait Clock: MaybeSend + 'static {
     fn now_unix_micros(&self) -> u64;
@@ -65,25 +69,9 @@ pub trait Clock: MaybeSend + 'static {
     }
 }
 
-impl<T: Clock + ?Sized> Clock for Arc<T> {
-    fn now_unix_micros(&self) -> u64 {
-        (**self).now_unix_micros()
-    }
-
-    fn now_unix_seconds(&self) -> i64 {
-        (**self).now_unix_seconds()
-    }
-}
-
 /// Cryptographic randomness source.
 pub trait Entropy: MaybeSend + 'static {
     fn fill_bytes(&self, dest: &mut [u8]) -> Result<(), PortError>;
-}
-
-impl<T: Entropy + ?Sized> Entropy for Arc<T> {
-    fn fill_bytes(&self, dest: &mut [u8]) -> Result<(), PortError> {
-        (**self).fill_bytes(dest)
-    }
 }
 
 /// secp256k1 ECDSA signing port used for ATProto repository commits and PLC
@@ -95,16 +83,6 @@ pub trait Signer: MaybeSend + 'static {
 
     /// Returns the 33-byte compressed SEC1 secp256k1 public key.
     fn public_key_compressed(&self) -> [u8; 33];
-}
-
-impl<T: Signer + ?Sized> Signer for Arc<T> {
-    fn sign_secp256k1(&self, message: &[u8]) -> Result<[u8; 64], PortError> {
-        (**self).sign_secp256k1(message)
-    }
-
-    fn public_key_compressed(&self) -> [u8; 33] {
-        (**self).public_key_compressed()
-    }
 }
 
 /// Deterministic controllable [`Clock`] for tests.
@@ -181,6 +159,8 @@ impl Entropy for SeededEntropy {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::{
         ComputeOffload, FirehoseHub, GitMetaReader, GitObjectReader, ObjectStore, RegistryStore,

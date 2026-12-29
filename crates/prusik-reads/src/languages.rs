@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 
 use gengo_language::{Category, Language};
-use prusik_ports::{GitMetaReader, GitObjectReader};
 use prusik_types::{ObjectKind, Oid};
 
 use crate::GitReadEngine;
@@ -252,11 +251,7 @@ fn category_of(name: &'static str, fallback: Category) -> Category {
         .unwrap_or(fallback)
 }
 
-impl<R, M> GitReadEngine<R, M>
-where
-    R: GitObjectReader,
-    M: GitMetaReader,
-{
+impl GitReadEngine {
     /// Computes repository language byte and file counts at `ref` using
     /// `gengo-language` (`org.tangled.git.listLanguages`).
     ///

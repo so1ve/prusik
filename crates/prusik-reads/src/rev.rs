@@ -1,6 +1,6 @@
 use std::collections::{HashSet, VecDeque};
 
-use prusik_ports::{GitMetaReader, GitObjectReader, RefSnapshot};
+use prusik_ports::RefSnapshot;
 use prusik_types::{BranchName, ObjectKind, Oid, RefName, RepoPath, TagName, UnixSeconds};
 
 use crate::error::ReadsError;
@@ -38,11 +38,7 @@ fn is_valid_revspec_chars(raw: &str) -> bool {
             .all(|c| !c.is_control() && !c.is_whitespace() && c != '\0')
 }
 
-impl<R, M> GitReadEngine<R, M>
-where
-    R: GitObjectReader,
-    M: GitMetaReader,
-{
+impl GitReadEngine {
     /// Lists public Git references (`refs/heads/*`, `refs/tags/*`) sorted
     /// lexicographically with offset cursor pagination and `defaultBranch`
     /// metadata.

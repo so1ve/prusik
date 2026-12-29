@@ -443,29 +443,12 @@ impl IdentityCache {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use bytes::Bytes;
-    use http::{HeaderMap, StatusCode};
-    use prusik_ports::{BoxFuture, HttpResponse, ManualClock, PortError};
+    use prusik_ports::ManualClock;
+    use prusik_testutil::{MockHttpClient, ok_bytes_response};
     use serde_json::json;
 
     use super::*;
     use crate::keys::K256Signer;
-
-    struct MockHttp<F>(F);
-    impl<F> HttpClient for MockHttp<F>
-    where
-        F: Fn(HttpRequest) -> Result<HttpResponse, PortError> + Send + Sync + 'static,
-    {
-        fn execute<'a>(
-            &'a self,
-            req: HttpRequest,
-        ) -> BoxFuture<'a, Result<HttpResponse, PortError>> {
-            let res = (self.0)(req);
-            Box::pin(async move { res })
-        }
-    }
 
     #[test]
     fn document_url_handles_did_plc_and_did_web_variants() {
@@ -520,16 +503,7 @@ mod tests {
         }))
         .unwrap();
 
-        let fetches = Arc::new(AtomicUsize::new(0));
-        let fetches_clone = Arc::clone(&fetches);
-        let http = MockHttp(move |_req| {
-            fetches_clone.fetch_add(1, Ordering::SeqCst);
-            Ok(HttpResponse {
-                status: StatusCode::OK,
-                headers: HeaderMap::new(),
-                body: Bytes::from(doc.clone()),
-            })
-        });
+        let http = MockHttpClient::with_handler(move |_req| Ok(ok_bytes_response(doc.clone())));
 
         let clock = Arc::new(ManualClock::new(1_000_000_000)); // 1000s
         let cache = IdentityCache::new(
@@ -540,20 +514,20 @@ mod tests {
         futures::executor::block_on(async {
             let id1 = cache.resolve(&http, &did).await.unwrap();
             assert_eq!(id1.handles, vec![Handle::new("alice.example.com").unwrap()]);
-            assert_eq!(fetches.load(Ordering::SeqCst), 1);
+            assert_eq!(http.recorded_requests().len(), 1);
 
             // Second resolve hits cache
             let _ = cache.resolve(&http, &did).await.unwrap();
-            assert_eq!(fetches.load(Ordering::SeqCst), 1);
+            assert_eq!(http.recorded_requests().len(), 1);
 
             // Refresh bypasses cache
             let _ = cache.refresh(&http, &did).await.unwrap();
-            assert_eq!(fetches.load(Ordering::SeqCst), 2);
+            assert_eq!(http.recorded_requests().len(), 2);
 
             // Advance past TTL -> re-fetches
             clock.advance_secs(301);
             let _ = cache.resolve(&http, &did).await.unwrap();
-            assert_eq!(fetches.load(Ordering::SeqCst), 3);
+            assert_eq!(http.recorded_requests().len(), 3);
         });
     }
 
@@ -576,17 +550,13 @@ mod tests {
         }))
         .unwrap();
 
-        let http = MockHttp(move |req: HttpRequest| {
+        let http = MockHttpClient::with_handler(move |req| {
             let body = if req.url.path() == "/.well-known/atproto-did" {
                 b"did:plc:bob\n".to_vec()
             } else {
                 doc.clone()
             };
-            Ok(HttpResponse {
-                status: StatusCode::OK,
-                headers: HeaderMap::new(),
-                body: Bytes::from(body),
-            })
+            Ok(ok_bytes_response(body))
         });
 
         let plc = Url::parse("https://plc.directory").unwrap();

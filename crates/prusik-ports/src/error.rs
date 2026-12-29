@@ -155,9 +155,8 @@ impl From<PortError> for WireError {
             PortError::InvalidInput(_) | PortError::BlockedHost(_) => {
                 Self::invalid_request(message)
             }
-            PortError::QuotaExceeded(_) | PortError::TooLarge { .. } => {
-                Self::request_too_large(message)
-            }
+            PortError::QuotaExceeded(_) => Self::quota_exceeded(message),
+            PortError::TooLarge { .. } => Self::request_too_large(message),
             PortError::Unauthorized(_) => Self::forbidden(message),
             PortError::Unavailable(_) | PortError::Timeout(_) => {
                 Self::upstream_unavailable(message)
@@ -186,10 +185,12 @@ mod tests {
             WireError::from(PortError::CasConflict("ref moved".into())).status,
             StatusCode::CONFLICT
         );
-        assert_eq!(
-            WireError::from(PortError::QuotaExceeded("full".into())).status,
-            StatusCode::PAYLOAD_TOO_LARGE
-        );
+        let quota = WireError::from(PortError::QuotaExceeded("full".into()));
+        assert_eq!(quota.status, StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(quota.error.as_ref(), "QuotaExceeded");
+        let too_large = WireError::from(PortError::TooLarge { limit: 1024 });
+        assert_eq!(too_large.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(too_large.error.as_ref(), "RequestTooLarge");
         assert_eq!(
             WireError::from(PortError::Unavailable("down".into())).status,
             StatusCode::SERVICE_UNAVAILABLE

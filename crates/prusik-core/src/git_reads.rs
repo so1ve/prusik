@@ -4,17 +4,14 @@
 use std::time::{Duration, UNIX_EPOCH};
 
 use http::{StatusCode, header};
+use prusik_ports::HostedRepo;
 use prusik_ports::http_preconditions::{
     RangeError, etag_matches, if_range_allows, parse_single_byte_range,
 };
-use prusik_ports::{
-    Clock, Entropy, FirehoseHub, HostedRepo, HttpClient, ObjectStore, RegistryStore, RepoMetaStore,
-    Signer,
-};
 use prusik_reads::{
     ArchiveFormat, GetArchiveParams, GetBlameParams, GetBlobParams, GetBranchParams, GetDiffParams,
-    GetEntryParams, GetTagParams, ListBranchesParams, ListCommitsParams, ListLanguagesParams,
-    ListRefsParams, ListTagsParams, TreeParams,
+    GetEntryParams, GetTagParams, GitReadEngine, ListBranchesParams, ListCommitsParams,
+    ListLanguagesParams, ListRefsParams, ListTagsParams, TreeParams,
 };
 use prusik_types::{Visibility, WireError};
 
@@ -42,17 +39,7 @@ fn cache_control_for(visibility: Visibility) -> &'static str {
     }
 }
 
-impl<O, M, R, F, H, C, E, S> KnotService<O, M, R, F, H, C, E, S>
-where
-    O: ObjectStore,
-    M: RepoMetaStore,
-    R: RegistryStore,
-    F: FirehoseHub,
-    H: HttpClient,
-    C: Clock,
-    E: Entropy,
-    S: Signer,
-{
+impl KnotService {
     async fn resolve_readable_git_repo(
         &self,
         req: &CoreRequest,
@@ -215,92 +202,7 @@ where
                     .map_err(WireError::from)?;
                 Ok(CoreResponse::ok_json(&out))
             }
-            "org.tangled.git.getArchive" => {
-                let format_raw = req.query_param("format").unwrap_or_default();
-                let format = ArchiveFormat::parse_xrpc(&format_raw).map_err(WireError::from)?;
-                let archive = engine
-                    .get_archive(GetArchiveParams {
-                        refspec: req.query_param("ref").unwrap_or_default(),
-                        prefix: req.query_param("prefix").unwrap_or_default(),
-                        format,
-                        max_archive_bytes: None,
-                    })
-                    .await
-                    .map_err(WireError::from)?;
-
-                let cache = cache_control_for(repo.visibility);
-                let link_query = {
-                    let mut link_q = url::form_urlencoded::Serializer::new(String::new());
-                    link_q.append_pair("format", archive.format.as_str());
-                    link_q.append_pair("prefix", archive.prefix.as_str());
-                    link_q.append_pair("ref", &archive.commit.to_hex());
-                    link_q.append_pair("repo", repo.did.as_str());
-                    link_q.finish()
-                };
-                let base = self.config.service_url.as_str().trim_end_matches('/');
-                let link = format!(
-                    "<{base}/xrpc/org.tangled.git.getArchive?{link_query}>; rel=\"immutable\""
-                );
-
-                if etag_matches(&req.headers, &archive.etag) {
-                    return Ok(CoreResponse::empty(StatusCode::NOT_MODIFIED)
-                        .with_header(header::ETAG, &archive.etag)
-                        .with_header(header::LINK, &link)
-                        .with_static_header(header::CACHE_CONTROL, cache));
-                }
-
-                let last_mod_sys =
-                    UNIX_EPOCH + Duration::from_secs(archive.modified_secs.max(0) as u64);
-                let last_modified = httpdate::fmt_http_date(last_mod_sys);
-                let total_len = archive.bytes.len() as u64;
-
-                if let Some(range_val) = req.header_str(&header::RANGE)
-                    && if_range_allows(&req.headers, &archive.etag, Some(archive.modified_secs))
-                {
-                    match parse_single_byte_range(range_val, total_len) {
-                        Ok(Some(range)) => {
-                            let content_range =
-                                format!("bytes {}-{}/{}", range.start, range.end - 1, total_len);
-                            let slice = archive
-                                .bytes
-                                .slice(range.start as usize..range.end as usize);
-                            return Ok(CoreResponse::bytes(
-                                StatusCode::PARTIAL_CONTENT,
-                                archive.content_type,
-                                slice,
-                            )
-                            .with_header(header::CONTENT_RANGE, &content_range)
-                            .with_static_header(header::ACCEPT_RANGES, "bytes")
-                            .with_header(header::CONTENT_DISPOSITION, &archive.content_disposition)
-                            .with_header(header::LINK, &link)
-                            .with_header(header::ETAG, &archive.etag)
-                            .with_header(header::LAST_MODIFIED, &last_modified)
-                            .with_static_header(header::CACHE_CONTROL, cache));
-                        }
-                        Ok(None) => {}
-                        Err(RangeError::Unsatisfiable { total_size }) => {
-                            return Ok(CoreResponse::empty(StatusCode::RANGE_NOT_SATISFIABLE)
-                                .with_header(
-                                    header::CONTENT_RANGE,
-                                    &format!("bytes */{total_size}"),
-                                )
-                                .with_static_header(header::ACCEPT_RANGES, "bytes")
-                                .with_header(header::ETAG, &archive.etag)
-                                .with_static_header(header::CACHE_CONTROL, cache));
-                        }
-                    }
-                }
-
-                Ok(
-                    CoreResponse::bytes(StatusCode::OK, archive.content_type, archive.bytes)
-                        .with_static_header(header::ACCEPT_RANGES, "bytes")
-                        .with_header(header::CONTENT_DISPOSITION, &archive.content_disposition)
-                        .with_header(header::LINK, &link)
-                        .with_header(header::ETAG, &archive.etag)
-                        .with_header(header::LAST_MODIFIED, &last_modified)
-                        .with_static_header(header::CACHE_CONTROL, cache),
-                )
-            }
+            "org.tangled.git.getArchive" => self.handle_get_archive(req, repo, &engine).await,
             "org.tangled.git.listLanguages" => {
                 let out = engine
                     .list_languages(ListLanguagesParams {
@@ -324,5 +226,91 @@ where
                 "unknown git read XRPC method",
             ))),
         }
+    }
+
+    async fn handle_get_archive(
+        &self,
+        req: &CoreRequest,
+        repo: &HostedRepo,
+        engine: &GitReadEngine,
+    ) -> CoreResult<CoreResponse> {
+        let format_raw = req.query_param("format").unwrap_or_default();
+        let format = ArchiveFormat::parse_xrpc(&format_raw)?;
+        let archive = engine
+            .get_archive(GetArchiveParams {
+                refspec: req.query_param("ref").unwrap_or_default(),
+                prefix: req.query_param("prefix").unwrap_or_default(),
+                format,
+                max_archive_bytes: None,
+            })
+            .await?;
+
+        let cache = cache_control_for(repo.visibility);
+        let link_query = {
+            let mut link_q = url::form_urlencoded::Serializer::new(String::new());
+            link_q.append_pair("format", archive.format.as_str());
+            link_q.append_pair("prefix", archive.prefix.as_str());
+            link_q.append_pair("ref", &archive.commit.to_hex());
+            link_q.append_pair("repo", repo.did.as_str());
+            link_q.finish()
+        };
+        let base = self.config.service_url.as_str().trim_end_matches('/');
+        let link =
+            format!("<{base}/xrpc/org.tangled.git.getArchive?{link_query}>; rel=\"immutable\"");
+
+        if etag_matches(&req.headers, &archive.etag) {
+            return Ok(CoreResponse::empty(StatusCode::NOT_MODIFIED)
+                .with_header(header::ETAG, &archive.etag)
+                .with_header(header::LINK, &link)
+                .with_static_header(header::CACHE_CONTROL, cache));
+        }
+
+        let last_mod_sys = UNIX_EPOCH + Duration::from_secs(archive.modified_secs.max(0) as u64);
+        let last_modified = httpdate::fmt_http_date(last_mod_sys);
+        let total_len = archive.bytes.len() as u64;
+
+        if let Some(range_val) = req.header_str(&header::RANGE)
+            && if_range_allows(&req.headers, &archive.etag, Some(archive.modified_secs))
+        {
+            match parse_single_byte_range(range_val, total_len) {
+                Ok(Some(range)) => {
+                    let content_range =
+                        format!("bytes {}-{}/{}", range.start, range.end - 1, total_len);
+                    let slice = archive
+                        .bytes
+                        .slice(range.start as usize..range.end as usize);
+                    return Ok(CoreResponse::bytes(
+                        StatusCode::PARTIAL_CONTENT,
+                        archive.content_type,
+                        slice,
+                    )
+                    .with_header(header::CONTENT_RANGE, &content_range)
+                    .with_static_header(header::ACCEPT_RANGES, "bytes")
+                    .with_header(header::CONTENT_DISPOSITION, &archive.content_disposition)
+                    .with_header(header::LINK, &link)
+                    .with_header(header::ETAG, &archive.etag)
+                    .with_header(header::LAST_MODIFIED, &last_modified)
+                    .with_static_header(header::CACHE_CONTROL, cache));
+                }
+                Ok(None) => {}
+                Err(RangeError::Unsatisfiable { total_size }) => {
+                    return Ok(CoreResponse::empty(StatusCode::RANGE_NOT_SATISFIABLE)
+                        .with_header(header::CONTENT_RANGE, &format!("bytes */{total_size}"))
+                        .with_static_header(header::ACCEPT_RANGES, "bytes")
+                        .with_header(header::ETAG, &archive.etag)
+                        .with_static_header(header::CACHE_CONTROL, cache));
+                }
+            }
+        }
+
+        Ok(
+            CoreResponse::bytes(StatusCode::OK, archive.content_type, archive.bytes)
+                .with_static_header(header::ACCEPT_RANGES, "bytes")
+                .with_header(header::CONTENT_DISPOSITION, &archive.content_disposition)
+                .with_header(header::LINK, &link)
+                .with_header(header::ETAG, &archive.etag)
+                .with_header(header::LAST_MODIFIED, &last_modified)
+                .with_static_header(header::CACHE_CONTROL, cache),
+        )
     }
 }

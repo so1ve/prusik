@@ -68,7 +68,7 @@ pub fn empty_pack(format: ObjectFormat) -> Bytes {
     out.extend_from_slice(&0u32.to_be_bytes());
     let mut hasher = PackHasher::new(format);
     hasher.update(&out);
-    let checksum = hasher.finalize();
+    let checksum = hasher.try_finalize().unwrap();
     out.extend_from_slice(checksum.as_bytes());
     Bytes::from(out)
 }
@@ -622,7 +622,9 @@ pub async fn ingest_pack(
         out.extend_from_slice(&pack[12..parsed.payload_end]);
 
         for &base_oid in &appended_order {
-            let (base_kind, base_bytes) = external_bases.get(&base_oid).unwrap();
+            let (base_kind, base_bytes) = external_bases
+                .get(&base_oid)
+                .ok_or(GitError::MissingObject(base_oid))?;
             let offset = out.len() as u64;
             compress_entry(*base_kind, base_bytes, &mut out)?;
             let compressed_len = (out.len() as u64) - offset;

@@ -11,7 +11,7 @@ use prusik_ports::{
     HeavyIngestRequest, HeavyReadRequest, PortError, PreparedPackSummary, RemoteSyncRequest,
     RemoteSyncSummary,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -184,7 +184,52 @@ fn map_compute_reqwest_err(err: &reqwest::Error) -> PortError {
     }
 }
 
-fn map_compute_http_status(status: StatusCode, body: &[u8]) -> PortError {
+#[derive(Deserialize)]
+struct ComputeErrorBody {
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    limit: Option<u64>,
+}
+
+fn extract_byte_limit(msg: &str) -> Option<u64> {
+    for marker in ["exceeds limit of ", "exceeds "] {
+        if let Some(rest) = msg.split_once(marker).map(|(_, tail)| tail) {
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            if let Ok(limit) = digits.parse::<u64>() {
+                return Some(limit);
+            }
+        }
+    }
+    None
+}
+
+fn parse_compute_error_body(status: StatusCode, body: &[u8]) -> (String, Option<u64>) {
+    if let Ok(parsed) = serde_json::from_slice::<ComputeErrorBody>(body) {
+        let err = parsed
+            .error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let msg = parsed
+            .message
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let formatted = match (err, msg) {
+            (Some(e), Some(m)) => Some(format!("{e}: {m}")),
+            (None, Some(m)) => Some(m.to_owned()),
+            (Some(e), None) => Some(e.to_owned()),
+            (None, None) => None,
+        };
+        if let Some(text) = formatted {
+            let limit = parsed.limit.or_else(|| extract_byte_limit(&text));
+            return (text, limit);
+        }
+    }
+
     let preview: String = String::from_utf8_lossy(body)
         .trim()
         .chars()
@@ -195,16 +240,78 @@ fn map_compute_http_status(status: StatusCode, body: &[u8]) -> PortError {
     } else {
         format!("compute endpoint returned HTTP {status}: {preview}")
     };
+    let limit = extract_byte_limit(&msg);
+
+    (msg, limit)
+}
+
+fn map_compute_http_status(status: StatusCode, body: &[u8]) -> PortError {
+    let (msg, parsed_limit) = parse_compute_error_body(status, body);
 
     match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => PortError::Unauthorized(msg),
         StatusCode::NOT_FOUND => PortError::NotFound(msg),
         StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => PortError::InvalidInput(msg),
         StatusCode::CONFLICT => PortError::CasConflict(msg),
-        StatusCode::PAYLOAD_TOO_LARGE => PortError::QuotaExceeded(msg),
+        StatusCode::PAYLOAD_TOO_LARGE => PortError::TooLarge {
+            limit: parsed_limit.unwrap_or(0),
+        },
+        StatusCode::INSUFFICIENT_STORAGE => PortError::QuotaExceeded(msg),
         StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT => {
             PortError::Unavailable(msg)
         }
         _ => PortError::Internal(msg),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_compute_http_status_maps_413_507_and_preserves_json_errors() {
+        let too_large = map_compute_http_status(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            br#"{"error":"RequestTooLarge","message":"compute request body exceeds 1048576 byte limit"}"#,
+        );
+        assert_eq!(too_large, PortError::TooLarge { limit: 1_048_576 });
+
+        let too_large_explicit = map_compute_http_status(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            br#"{"error":"RequestTooLarge","message":"too big","limit":4096}"#,
+        );
+        assert_eq!(too_large_explicit, PortError::TooLarge { limit: 4096 });
+
+        let too_large_no_limit = map_compute_http_status(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            br#"{"error":"ArchiveTooLarge","message":"archive exceeded cap"}"#,
+        );
+        assert_eq!(too_large_no_limit, PortError::TooLarge { limit: 0 });
+
+        let quota = map_compute_http_status(
+            StatusCode::INSUFFICIENT_STORAGE,
+            br#"{"error":"QuotaExceeded","message":"repository storage quota exceeded"}"#,
+        );
+        assert_eq!(
+            quota,
+            PortError::QuotaExceeded("QuotaExceeded: repository storage quota exceeded".into())
+        );
+
+        let conflict = map_compute_http_status(
+            StatusCode::CONFLICT,
+            br#"{"error":"Conflict","message":"ref moved"}"#,
+        );
+        assert_eq!(
+            conflict,
+            PortError::CasConflict("Conflict: ref moved".into())
+        );
+
+        let plain = map_compute_http_status(StatusCode::SERVICE_UNAVAILABLE, b"overloaded");
+        assert_eq!(
+            plain,
+            PortError::Unavailable(
+                "compute endpoint returned HTTP 503 Service Unavailable: overloaded".into()
+            )
+        );
     }
 }

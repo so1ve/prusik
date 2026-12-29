@@ -69,3 +69,7 @@ pub(super) fn trim_lf(s: &str) -> &str {
 pub(super) fn sanitize_report_text(s: &str) -> String {
     s.replace(['\r', '\n', '\0'], " ")
 }
+
+pub(super) fn sanitize_truncated(s: &str, max_bytes: usize) -> String {
+    sanitize_report_text(crate::pkt::truncate_utf8(s, max_bytes))
+}

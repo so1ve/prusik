@@ -41,6 +41,16 @@ fn load_ref_snapshot(
     })
 }
 
+fn parse_pack_state(state_str: &str, retiring_at: Option<i64>) -> Result<PackState, PortError> {
+    match state_str {
+        "active" => Ok(PackState::Active),
+        "retiring" => Ok(PackState::Retiring {
+            retiring_at_secs: retiring_at.unwrap_or(0),
+        }),
+        other => Err(PortError::Corrupt(format!("bad pack state {other}"))),
+    }
+}
+
 fn decode_pack_meta_row(row: &Row<'_>) -> Result<PackMeta, PortError> {
     let pack_id: String = row.get(0).map_err(map_sql)?;
     let level: i64 = row.get(1).map_err(map_sql)?;
@@ -51,13 +61,7 @@ fn decode_pack_meta_row(row: &Row<'_>) -> Result<PackMeta, PortError> {
     let retiring_at: Option<i64> = row.get(6).map_err(map_sql)?;
     let created_at_secs: i64 = row.get(7).map_err(map_sql)?;
 
-    let state = match state_str.as_str() {
-        "active" => PackState::Active,
-        "retiring" => PackState::Retiring {
-            retiring_at_secs: retiring_at.unwrap_or(0),
-        },
-        other => return Err(PortError::Corrupt(format!("bad pack state {other}"))),
-    };
+    let state = parse_pack_state(&state_str, retiring_at)?;
 
     Ok(PackMeta {
         pack_id,
@@ -65,6 +69,28 @@ fn decode_pack_meta_row(row: &Row<'_>) -> Result<PackMeta, PortError> {
         byte_size: byte_size as u64,
         object_count: object_count as u64,
         inline_bytes: inline_bytes.map(Bytes::from),
+        state,
+        created_at_secs,
+    })
+}
+
+fn decode_pack_header_row(row: &Row<'_>) -> Result<PackMeta, PortError> {
+    let pack_id: String = row.get(0).map_err(map_sql)?;
+    let level: i64 = row.get(1).map_err(map_sql)?;
+    let byte_size: i64 = row.get(2).map_err(map_sql)?;
+    let object_count: i64 = row.get(3).map_err(map_sql)?;
+    let state_str: String = row.get(4).map_err(map_sql)?;
+    let retiring_at: Option<i64> = row.get(5).map_err(map_sql)?;
+    let created_at_secs: i64 = row.get(6).map_err(map_sql)?;
+
+    let state = parse_pack_state(&state_str, retiring_at)?;
+
+    Ok(PackMeta {
+        pack_id,
+        level: level as u8,
+        byte_size: byte_size as u64,
+        object_count: object_count as u64,
+        inline_bytes: None,
         state,
         created_at_secs,
     })
@@ -236,6 +262,42 @@ pub(super) fn list_packs(conn: &Connection) -> Result<Vec<PackMeta>, PortError> 
     }
 
     Ok(out)
+}
+
+pub(super) fn list_pack_headers(conn: &Connection) -> Result<Vec<PackMeta>, PortError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT pack_id, level, byte_size, object_count, state, retiring_at, created_at \
+             FROM git_packs ORDER BY created_at ASC",
+        )
+        .map_err(map_sql)?;
+    let rows = stmt
+        .query_map([], |row| Ok(decode_pack_header_row(row)))
+        .map_err(map_sql)?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item.map_err(map_sql)??);
+    }
+
+    Ok(out)
+}
+
+pub(super) fn has_scheduled_compaction(conn: &Connection) -> Result<bool, PortError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM compaction_schedule WHERE id = 1)",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(map_sql)
+}
+
+pub(super) fn has_retiring_packs(conn: &Connection) -> Result<bool, PortError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM git_packs WHERE state = 'retiring')",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(map_sql)
 }
 
 pub(super) fn get_commit(conn: &Connection, oid: Oid) -> Result<Option<CommitRow>, PortError> {

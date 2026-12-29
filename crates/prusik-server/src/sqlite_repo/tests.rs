@@ -911,3 +911,698 @@ async fn m3_leases_import_handover_lfs_storage_and_atomic_compaction() {
         Some(&oid_keep)
     );
 }
+
+#[tokio::test]
+async fn schema_migrations_are_idempotent_and_create_canonical_tables_and_indexes() {
+    use rusqlite::Connection;
+
+    use crate::sqlite_util::{apply_migrations, map_sql};
+    use crate::{SqliteFirehoseHub, SqliteRegistryStore};
+
+    // 1. `_schema_migrations` idempotency and incremental version application.
+    let mut conn = Connection::open_in_memory().unwrap();
+    let v1 = "CREATE TABLE IF NOT EXISTS sample (id INTEGER PRIMARY KEY, val TEXT NOT NULL CHECK (val != 'bad'));";
+    let v2 = "CREATE TABLE sample_v2 (k TEXT PRIMARY KEY);";
+    apply_migrations(&mut conn, &[(1, v1)]).unwrap();
+    // Re-applying version 1 is a no-op and does not duplicate migration rows.
+    apply_migrations(&mut conn, &[(1, v1)]).unwrap();
+    let count_v1: i64 = conn
+        .query_row("SELECT COUNT(*) FROM _schema_migrations", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count_v1, 1);
+
+    // Applying [(1, v1), (2, v2)] skips 1 and runs 2 atomically.
+    apply_migrations(&mut conn, &[(1, v1), (2, v2)]).unwrap();
+    apply_migrations(&mut conn, &[(1, v1), (2, v2)]).unwrap();
+    let versions: Vec<i64> = {
+        let mut stmt = conn
+            .prepare("SELECT version FROM _schema_migrations ORDER BY version ASC")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(versions, vec![1, 2]);
+
+    // 2. `map_sql` distinguishes UNIQUE/PRIMARY KEY from CHECK/NOT NULL.
+    conn.execute("INSERT INTO sample (id, val) VALUES (1, 'ok')", [])
+        .unwrap();
+    let pk_err = conn
+        .execute("INSERT INTO sample (id, val) VALUES (1, 'dup')", [])
+        .unwrap_err();
+    assert!(matches!(map_sql(pk_err), PortError::AlreadyExists(_)));
+
+    let not_null_err = conn
+        .execute("INSERT INTO sample (id, val) VALUES (2, NULL)", [])
+        .unwrap_err();
+    assert!(matches!(map_sql(not_null_err), PortError::Internal(_)));
+
+    let check_err = conn
+        .execute("INSERT INTO sample (id, val) VALUES (3, 'bad')", [])
+        .unwrap_err();
+    assert!(matches!(map_sql(check_err), PortError::Internal(_)));
+
+    // 3. Canonical repo, registry (`knot_jti` + indexes), and firehose DBs all
+    //    record version 1 and create expected tables/indexes on disk.
+    let dir = tempfile::tempdir().unwrap();
+    let repo_store = SqliteRepoMetaStore::open(dir.path()).unwrap();
+    let repo = sample_repo("did:plc:schemacheck");
+    repo_store.create_repo(repo.clone()).await.unwrap();
+    let _registry = SqliteRegistryStore::open(dir.path()).unwrap();
+    let _firehose = SqliteFirehoseHub::open(dir.path()).unwrap();
+
+    // Registry DB: canonical `knot_jti` table (no `knot_jti_seen`) + indexes.
+    let reg_conn = Connection::open(dir.path().join("registry.sqlite")).unwrap();
+    let reg_tables: Vec<String> = {
+        let mut stmt = reg_conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name ASC")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert!(reg_tables.iter().any(|t| t == "knot_jti"));
+    assert!(!reg_tables.iter().any(|t| t == "knot_jti_seen"));
+    assert!(reg_tables.iter().any(|t| t == "_schema_migrations"));
+
+    let reg_indexes: Vec<String> = {
+        let mut stmt = reg_conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index' ORDER BY name ASC")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    for expected in [
+        "repos_owner_name",
+        "idx_knot_jti_expires",
+        "idx_key_reservations_expires",
+    ] {
+        assert!(
+            reg_indexes.iter().any(|idx| idx == expected),
+            "missing registry index {expected}; got {reg_indexes:?}"
+        );
+    }
+
+    // Firehose DB lives on its own `firehose.sqlite` file with its index.
+    let fh_conn = Connection::open(dir.path().join("firehose.sqlite")).unwrap();
+    let fh_indexes: Vec<String> = {
+        let mut stmt = fh_conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index' ORDER BY name ASC")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert!(
+        fh_indexes
+            .iter()
+            .any(|idx| idx == "idx_firehose_frames_created")
+    );
+
+    // Repo DB has all 8 secondary indexes from `sql/repo/0001_init.sql`.
+    let repo_db_path = dir
+        .path()
+        .join("repos")
+        .join(format!("{}.sqlite", sanitize_did(&repo.did)));
+    let repo_conn = Connection::open(&repo_db_path).unwrap();
+    let repo_indexes: Vec<String> = {
+        let mut stmt = repo_conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index' ORDER BY name ASC")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    for expected in [
+        "git_objects_pack",
+        "idx_outbox_pending",
+        "idx_jti_seen_expires",
+        "idx_git_packs_state_retiring",
+        "idx_git_packs_created",
+        "idx_git_commits_time_oid",
+        "idx_blobs_rev_cid",
+        "idx_private_leases_expires",
+    ] {
+        assert!(
+            repo_indexes.iter().any(|idx| idx == expected),
+            "missing repo index {expected}; got {repo_indexes:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn outbox_deletes_delivered_public_rows_backs_off_retries_and_prunes_private_window() {
+    use rusqlite::{Connection, params};
+
+    use super::atproto::{EXPORT_FRAME_WINDOW, outbox_pending_at};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteRepoMetaStore::open(dir.path()).unwrap();
+    let repo = sample_repo("did:plc:outboxbehavior");
+    store.create_repo(repo.clone()).await.unwrap();
+
+    let dummy_cid = RecordCid::from_dag_cbor(b"commit");
+    let rev1 = Tid::from_parts(1_700_000_000_000_001, 1).unwrap();
+    let rev2 = Tid::from_parts(1_700_000_000_000_002, 1).unwrap();
+    let mk_commit = |rev: Tid| SignedAtCommit {
+        head: CommitHead {
+            cid: dummy_cid,
+            rev,
+            data_cid: dummy_cid,
+        },
+        commit_bytes: Bytes::from_static(b"commit"),
+    };
+
+    for rev in [rev1, rev2] {
+        store
+            .commit_records(
+                &repo.did,
+                RecordCommitTx {
+                    writes: Vec::new(),
+                    at_commit: mk_commit(rev),
+                    outbox: Some(OutboxEntry {
+                        repo_did: repo.did.clone(),
+                        rev,
+                        visibility: Visibility::Public,
+                        frame: Bytes::from_static(b"car-blob-payload"),
+                        delivered: false,
+                        attempts: 0,
+                        next_retry_at_secs: 0,
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    // 1. Exponential backoff on delivery failure filters outbox_pending by
+    //    `next_retry_at <= now` and caps at 3,600s.
+    let now = SystemClock.now_unix_seconds();
+    let (a1, next1) = store
+        .record_outbox_failure(&repo.did, rev1, now)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(a1, 1);
+    assert_eq!(next1, now + 2);
+
+    // rev1 is deferred into the future so outbox_pending only returns rev2.
+    let pending_now = store.outbox_pending(&repo.did, 10).await.unwrap();
+    assert_eq!(pending_now.len(), 1);
+    assert_eq!(pending_now[0].rev, rev2);
+
+    // Further failures back off 4s, 8s, ..., capped at 3600s.
+    let (a2, next2) = store
+        .record_outbox_failure(&repo.did, rev1, now)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(a2, 2);
+    assert_eq!(next2, now + 4);
+
+    let mut last_next = next2;
+    for _ in 0..12 {
+        let (_, next_at) = store
+            .record_outbox_failure(&repo.did, rev1, now)
+            .await
+            .unwrap()
+            .unwrap();
+        last_next = next_at;
+    }
+    assert_eq!(last_next, now + 3_600);
+
+    // Once `now` reaches `next_retry_at`, rev1 becomes eligible again.
+    let repo_db_path = dir
+        .path()
+        .join("repos")
+        .join(format!("{}.sqlite", sanitize_did(&repo.did)));
+    {
+        let conn = Connection::open(&repo_db_path).unwrap();
+        let before = outbox_pending_at(&conn, &repo.did, now + 3_599, 10).unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].rev, rev2);
+
+        let at_due = outbox_pending_at(&conn, &repo.did, now + 3_600, 10).unwrap();
+        assert_eq!(at_due.len(), 2);
+        assert_eq!(at_due[0].rev, rev1);
+        assert_eq!(at_due[0].attempts, 14);
+        assert_eq!(at_due[1].rev, rev2);
+    }
+
+    // 2. `mark_outbox_delivered` physically DELETES delivered public rows.
+    store.mark_outbox_delivered(&repo.did, &rev1).await.unwrap();
+    store.mark_outbox_delivered(&repo.did, &rev2).await.unwrap();
+    {
+        let conn = Connection::open(&repo_db_path).unwrap();
+        let remaining_pub: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM outbox WHERE visibility = 'public'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            remaining_pub, 0,
+            "delivered public outbox rows must be physically deleted"
+        );
+    }
+
+    // 3. Private outbox rows exceeding `EXPORT_FRAME_WINDOW` (5,000) are pruned
+    //    to the newest 5,000 entries.
+    let overflow = 5usize;
+    let total_seed = EXPORT_FRAME_WINDOW + overflow;
+    let base_micros: u64 = 1_700_001_000_000_000;
+    {
+        let mut conn = Connection::open(&repo_db_path).unwrap();
+        let tx = conn.transaction().unwrap();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO outbox (rev, visibility, frame, delivered, attempts, next_retry_at, created_at) \
+                     VALUES (?1, 'private', ?2, 0, 0, 0, 100)",
+                )
+                .unwrap();
+            for i in 0..(total_seed - 1) {
+                let tid = Tid::from_parts(base_micros + i as u64, 1).unwrap();
+                stmt.execute(params![tid.as_str(), b"p".as_slice()])
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+
+    // Committing one more private op triggers pruning down to
+    // EXPORT_FRAME_WINDOW.
+    let newest_priv = Tid::from_parts(base_micros + (total_seed - 1) as u64, 1).unwrap();
+    store
+        .commit_records(
+            &repo.did,
+            RecordCommitTx {
+                writes: Vec::new(),
+                at_commit: mk_commit(newest_priv),
+                outbox: Some(OutboxEntry {
+                    repo_did: repo.did.clone(),
+                    rev: newest_priv,
+                    visibility: Visibility::Private,
+                    frame: Bytes::from_static(b"newest"),
+                    delivered: false,
+                    attempts: 0,
+                    next_retry_at_secs: 0,
+                }),
+            },
+        )
+        .await
+        .unwrap();
+
+    let expected_oldest = Tid::from_parts(base_micros + overflow as u64, 1).unwrap();
+    {
+        let conn = Connection::open(&repo_db_path).unwrap();
+        let (priv_count, min_rev, max_rev): (i64, String, String) = conn
+            .query_row(
+                "SELECT COUNT(*), MIN(rev), MAX(rev) FROM outbox WHERE visibility = 'private'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(priv_count as usize, EXPORT_FRAME_WINDOW);
+        assert_eq!(min_rev, expected_oldest.as_str());
+        assert_eq!(max_rev, newest_priv.as_str());
+    }
+}
+
+#[tokio::test]
+async fn lru_connection_pool_evicts_idle_repos_and_reopens_cleanly_from_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteRepoMetaStore::open(dir.path())
+        .unwrap()
+        .with_max_open_repos(2);
+
+    let repos: Vec<HostedRepo> = (1..=4)
+        .map(|i| sample_repo(&format!("did:plc:lrurepo{i}")))
+        .collect();
+
+    for repo in &repos {
+        store.create_repo(repo.clone()).await.unwrap();
+        assert!(
+            store.open_connection_count() <= 2,
+            "open connections must stay bounded at max_open_repos=2, got {}",
+            store.open_connection_count()
+        );
+    }
+    assert_eq!(store.open_connection_count(), 2);
+
+    // Re-reading evicted earlier repos seamlessly re-opens from disk with
+    // intact metadata while maintaining the LRU cap.
+    for repo in &repos {
+        let loaded = store.get_repo(&repo.did).await.unwrap().unwrap();
+        assert_eq!(loaded.did, repo.did);
+        assert_eq!(loaded.name, repo.name);
+        assert!(store.open_connection_count() <= 2);
+    }
+    assert_eq!(store.open_connection_count(), 2);
+}
+
+#[tokio::test]
+async fn list_record_cids_and_list_pack_headers_omit_payload_blobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteRepoMetaStore::open(dir.path()).unwrap();
+    let repo = sample_repo("did:plc:fastmeta");
+    store.create_repo(repo.clone()).await.unwrap();
+
+    // Missing repo returns empty Vec for list_record_cids.
+    let missing = RepoDid::new("did:plc:doesnotexist").unwrap();
+    assert!(store.list_record_cids(&missing).await.unwrap().is_empty());
+
+    let col_a = RecordCollection::new("org.tangled.repo.issue").unwrap();
+    let col_b = RecordCollection::new("org.tangled.repo.pull").unwrap();
+    let rk_1 = RecordRkey::new("3k2a111111111").unwrap();
+    let rk_2 = RecordRkey::new("3k2a222222222").unwrap();
+    let body_1 = Bytes::from(vec![0xAB; 4096]);
+    let body_2 = Bytes::from(vec![0xCD; 8192]);
+    let cid_1 = RecordCid::from_dag_cbor(&body_1);
+    let cid_2 = RecordCid::from_dag_cbor(&body_2);
+    let head_cid = RecordCid::from_dag_cbor(b"commit-head");
+    let rev = Tid::from_parts(1_700_000_000_123_456, 1).unwrap();
+
+    store
+        .commit_records(
+            &repo.did,
+            RecordCommitTx {
+                writes: vec![
+                    RecordWrite {
+                        collection: col_b.clone(),
+                        rkey: rk_2.clone(),
+                        swap: SwapCondition::MustNotExist,
+                        kind: RecordWriteKind::Put {
+                            cid: cid_2,
+                            body: body_2,
+                        },
+                        social: None,
+                    },
+                    RecordWrite {
+                        collection: col_a.clone(),
+                        rkey: rk_1.clone(),
+                        swap: SwapCondition::MustNotExist,
+                        kind: RecordWriteKind::Put {
+                            cid: cid_1,
+                            body: body_1,
+                        },
+                        social: None,
+                    },
+                ],
+                at_commit: SignedAtCommit {
+                    head: CommitHead {
+                        cid: head_cid,
+                        rev,
+                        data_cid: head_cid,
+                    },
+                    commit_bytes: Bytes::from_static(b"commit-head"),
+                },
+                outbox: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let cids = store.list_record_cids(&repo.did).await.unwrap();
+    assert_eq!(cids.len(), 2);
+    assert_eq!(cids[0].collection, col_a);
+    assert_eq!(cids[0].rkey, rk_1);
+    assert_eq!(cids[0].cid, cid_1);
+    assert_eq!(cids[1].collection, col_b);
+    assert_eq!(cids[1].rkey, rk_2);
+    assert_eq!(cids[1].cid, cid_2);
+
+    // Seed both an inline pack (with inline_bytes) and a remote retiring pack.
+    store
+        .commit_push(
+            &repo.did,
+            PushCommitTx {
+                ref_updates: Vec::new(),
+                new_default_branch: None,
+                pack: Some(PackMeta {
+                    pack_id: "inline-pack-1".into(),
+                    level: 0,
+                    byte_size: 128,
+                    object_count: 3,
+                    inline_bytes: Some(Bytes::from(vec![0x55; 128])),
+                    state: PackState::Active,
+                    created_at_secs: 100,
+                }),
+                objects: Vec::new(),
+                commits: Vec::new(),
+                record_writes: Vec::new(),
+                at_commit: None,
+                outbox: None,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .commit_push(
+            &repo.did,
+            PushCommitTx {
+                ref_updates: Vec::new(),
+                new_default_branch: None,
+                pack: Some(PackMeta {
+                    pack_id: "remote-pack-2".into(),
+                    level: 1,
+                    byte_size: 2048,
+                    object_count: 10,
+                    inline_bytes: None,
+                    state: PackState::Retiring {
+                        retiring_at_secs: 999,
+                    },
+                    created_at_secs: 200,
+                }),
+                objects: Vec::new(),
+                commits: Vec::new(),
+                record_writes: Vec::new(),
+                at_commit: None,
+                outbox: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let full_packs = store.list_packs(&repo.did).await.unwrap();
+    assert_eq!(full_packs.len(), 2);
+    assert!(full_packs[0].inline_bytes.is_some());
+
+    let headers = store.list_pack_headers(&repo.did).await.unwrap();
+    assert_eq!(headers.len(), 2);
+    assert_eq!(headers[0].pack_id, "inline-pack-1");
+    assert_eq!(headers[0].level, 0);
+    assert_eq!(headers[0].byte_size, 128);
+    assert_eq!(headers[0].object_count, 3);
+    assert_eq!(headers[0].state, PackState::Active);
+    assert_eq!(headers[0].created_at_secs, 100);
+    assert!(
+        headers[0].inline_bytes.is_none(),
+        "list_pack_headers must omit inline_bytes"
+    );
+
+    assert_eq!(headers[1].pack_id, "remote-pack-2");
+    assert_eq!(headers[1].level, 1);
+    assert_eq!(headers[1].byte_size, 2048);
+    assert_eq!(headers[1].object_count, 10);
+    assert_eq!(
+        headers[1].state,
+        PackState::Retiring {
+            retiring_at_secs: 999
+        }
+    );
+    assert_eq!(headers[1].created_at_secs, 200);
+    assert!(headers[1].inline_bytes.is_none());
+}
+
+#[tokio::test]
+async fn schema_migrations_upgrades_legacy_tables_and_tracks_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = sample_repo("did:plc:legacymigrepo");
+    let repos_dir = dir.path().join("repos");
+    std::fs::create_dir_all(&repos_dir).unwrap();
+    let db_path = repos_dir.join(format!("{}.sqlite", sanitize_did(&repo.did)));
+
+    // 1. Seed a legacy SQLite database with pre-existing `repo_meta` and
+    //    `git_refs` rows, NO `_schema_migrations` table, and missing newer
+    //    tables/indexes (such as `lease_counter` and secondary indexes).
+    let oid = Oid::from_hex(&"c".repeat(40)).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE repo_meta (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                did TEXT NOT NULL,
+                owner TEXT NOT NULL,
+                rkey TEXT NOT NULL,
+                name TEXT NOT NULL,
+                object_format TEXT NOT NULL,
+                visibility TEXT NOT NULL DEFAULT 'public',
+                contribution_policy TEXT NOT NULL DEFAULT 'anyone',
+                default_branch TEXT NOT NULL DEFAULT 'main',
+                description TEXT,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE git_refs (
+                name TEXT PRIMARY KEY,
+                oid BLOB NOT NULL,
+                updated_at INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO repo_meta (id, did, owner, rkey, name, object_format, visibility, contribution_policy, default_branch, description, created_at) \
+             VALUES (1, ?1, ?2, ?3, ?4, 'sha1', 'public', 'anyone', 'main', 'legacy repo', 1700000000)",
+            rusqlite::params![
+                repo.did.as_str(),
+                repo.owner.as_str(),
+                repo.rkey.as_str(),
+                repo.name.as_str(),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO git_refs (name, oid, updated_at) VALUES ('refs/heads/main', ?1, 1700000000)",
+            rusqlite::params![oid.as_bytes()],
+        )
+        .unwrap();
+    }
+
+    // Opening via `SqliteRepoMetaStore` runs migration 1 cleanly without
+    // losing legacy rows and creates all missing tables & indexes.
+    let store = SqliteRepoMetaStore::open(dir.path()).unwrap();
+    let loaded = store.get_repo(&repo.did).await.unwrap().unwrap();
+    assert_eq!(loaded.did, repo.did);
+    assert_eq!(loaded.description.as_deref(), Some("legacy repo"));
+    let refs = store.list_refs(&repo.did).await.unwrap();
+    assert_eq!(
+        refs.refs.get(&RefName::new("refs/heads/main").unwrap()),
+        Some(&oid)
+    );
+
+    // Upsert a lease to confirm newly created `private_leases` &
+    // `lease_counter` tables work on the upgraded database.
+    let lease = store
+        .upsert_lease(
+            &repo.did,
+            SpaceLease {
+                indexer: ServiceDid::new("did:web:idx.example.com").unwrap(),
+                expires_at: UnixSeconds::new(1_700_003_600),
+                lease_seconds: 3600,
+                notify_url: None,
+                lease_version: 0,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(lease.lease_version, 1);
+
+    // Verify `_schema_migrations` recorded version 1 and key secondary indexes
+    // exist on disk.
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let versions: Vec<i64> = {
+        let mut stmt = conn
+            .prepare("SELECT version FROM _schema_migrations ORDER BY version ASC")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(versions, vec![1]);
+
+    let indexes: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    for expected_idx in [
+        "idx_outbox_pending",
+        "idx_git_packs_state_retiring",
+        "idx_git_commits_time_oid",
+        "idx_blobs_rev_cid",
+        "idx_jti_seen_expires",
+        "idx_private_leases_expires",
+    ] {
+        assert!(
+            indexes.iter().any(|name| name == expected_idx),
+            "missing expected index {expected_idx}"
+        );
+    }
+
+    // 2. Multi-version upgrade via `apply_migrations`: already-applied version
+    //    1 is skipped, version 2 runs once and persists, and a failing version
+    //    3 rolls back atomically without recording version 3.
+    let mut upgrade_conn = rusqlite::Connection::open_in_memory().unwrap();
+    crate::sqlite_util::apply_migrations(
+        &mut upgrade_conn,
+        &[(1, "CREATE TABLE items (id INTEGER PRIMARY KEY);")],
+    )
+    .unwrap();
+    upgrade_conn
+        .execute("INSERT INTO items (id) VALUES (42)", [])
+        .unwrap();
+
+    // Pass invalid SQL for v1 to prove already-applied versions are skipped.
+    crate::sqlite_util::apply_migrations(
+        &mut upgrade_conn,
+        &[
+            (1, "THIS SQL MUST NOT EXECUTE;"),
+            (
+                2,
+                "ALTER TABLE items ADD COLUMN label TEXT NOT NULL DEFAULT 'v2';",
+            ),
+        ],
+    )
+    .unwrap();
+    let label: String = upgrade_conn
+        .query_row("SELECT label FROM items WHERE id = 42", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(label, "v2");
+
+    let err = crate::sqlite_util::apply_migrations(
+        &mut upgrade_conn,
+        &[
+            (1, "THIS SQL MUST NOT EXECUTE;"),
+            (2, "THIS SQL MUST NOT EXECUTE;"),
+            (
+                3,
+                "CREATE TABLE partial_table (id INTEGER); INVALID SYNTAX HERE;",
+            ),
+        ],
+    );
+    assert!(err.is_err());
+
+    let applied_versions: Vec<i64> = {
+        let mut stmt = upgrade_conn
+            .prepare("SELECT version FROM _schema_migrations ORDER BY version ASC")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(applied_versions, vec![1, 2]);
+    let partial_exists: bool = upgrade_conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'partial_table')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        !partial_exists,
+        "failed migration must roll back atomically"
+    );
+}

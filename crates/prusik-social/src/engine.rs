@@ -317,6 +317,223 @@ fn build_put_plan(
     }))
 }
 
+#[derive(Clone, Copy)]
+enum CreatableCollection {
+    Collaborator,
+    Ticket,
+    Comment,
+    Reaction,
+    LabelDef,
+    Artifact,
+}
+
+#[derive(Clone, Copy)]
+enum EditableCollection {
+    Manifest,
+    Ticket,
+    Comment,
+    LabelDef,
+}
+
+fn classify_creatable_collection(
+    collection: &str,
+    rkey_present: bool,
+) -> SocialResult<CreatableCollection> {
+    let kind = match collection {
+        MANIFEST_COLLECTION => {
+            return Err(SocialError::invalid_request(
+                "the repository manifest already exists at rkey self; edit it with putRecord",
+            ));
+        }
+        GIT_REFS_COLLECTION => {
+            return Err(SocialError::invalid_request(
+                "org.tangled.git.refs is knot-managed and cannot be created directly",
+            ));
+        }
+        PATCH_COLLECTION => {
+            return Err(SocialError::invalid_request(
+                "submitPatch makes a patch and deleteRecord removes it",
+            ));
+        }
+        TICKET_COLLECTION => CreatableCollection::Ticket,
+        COMMENT_COLLECTION => CreatableCollection::Comment,
+        REACTION_COLLECTION => CreatableCollection::Reaction,
+        ARTIFACT_COLLECTION => CreatableCollection::Artifact,
+        COLLABORATOR_COLLECTION => CreatableCollection::Collaborator,
+        LABEL_DEF_COLLECTION => CreatableCollection::LabelDef,
+        other => {
+            return Err(SocialError::invalid_request(format!(
+                "{other} isn't a collection this knot takes contributed records for"
+            )));
+        }
+    };
+    if rkey_present
+        && matches!(
+            kind,
+            CreatableCollection::Ticket
+                | CreatableCollection::Comment
+                | CreatableCollection::Reaction
+                | CreatableCollection::Artifact
+        )
+    {
+        return Err(SocialError::invalid_request(format!(
+            "this knot mints the record key for {collection}; please leave rkey out"
+        )));
+    }
+    Ok(kind)
+}
+
+fn classify_editable_collection(collection: &str) -> SocialResult<EditableCollection> {
+    match collection {
+        REACTION_COLLECTION => Err(SocialError::invalid_request(
+            "createRecord makes a reaction and deleteRecord removes it; a reaction is never edited",
+        )),
+        PATCH_COLLECTION => Err(SocialError::invalid_request(
+            "submitPatch makes a patch and deleteRecord removes it; a patch is immutable, so \
+             resubmit a new patch with submitPatch",
+        )),
+        COLLABORATOR_COLLECTION => Err(SocialError::invalid_request(
+            "a grant is never edited; delete and recreate",
+        )),
+        ARTIFACT_COLLECTION => Err(SocialError::invalid_request(
+            "an artifact is never edited; delete it and create a new one",
+        )),
+        GIT_REFS_COLLECTION => Err(SocialError::invalid_request(
+            "org.tangled.git.refs is knot-managed and cannot be edited directly",
+        )),
+        MANIFEST_COLLECTION => Ok(EditableCollection::Manifest),
+        TICKET_COLLECTION => Ok(EditableCollection::Ticket),
+        COMMENT_COLLECTION => Ok(EditableCollection::Comment),
+        LABEL_DEF_COLLECTION => Ok(EditableCollection::LabelDef),
+        other => Err(SocialError::invalid_request(format!(
+            "{other} isn't a collection this knot takes contributed records for"
+        ))),
+    }
+}
+
+struct AuthorizedSocialTarget {
+    address: RecordAddress,
+    current: StoredRecord,
+    entry: Option<SocialIndexEntry>,
+    is_author: bool,
+}
+
+async fn load_authorized_social_target(
+    meta: &dyn RepoMetaStore,
+    repo: &RepoDid,
+    address: RecordAddress,
+    actor: &AccountDid,
+    perm: Permission,
+    action: SocialAction,
+    expected_cid: RecordCid,
+) -> SocialResult<AuthorizedSocialTarget> {
+    let uri = address.at_uri(repo);
+    let (current, entry) =
+        load_live_social(meta, repo, address.collection(), address.rkey(), false).await?;
+    let is_author = entry.as_ref().is_some_and(|e| e.author == *actor);
+    perm.authorize(address.collection().as_str(), action, is_author)?;
+    verify_swap_cid(uri.as_str(), expected_cid, current.cid)?;
+    Ok(AuthorizedSocialTarget {
+        address,
+        current,
+        entry,
+        is_author,
+    })
+}
+
+fn finish_social_edit(
+    target: AuthorizedSocialTarget,
+    body: RecordBody,
+    from: RecordCid,
+) -> PreparedRecordWrite {
+    if body.cid() == target.current.cid {
+        return PreparedRecordWrite::NoOpExisting {
+            address: target.address,
+            cid: target.current.cid,
+        };
+    }
+    let social = target.entry.map(|e| SocialRecordMeta {
+        author: e.author,
+        parent: e.parent,
+        erased: false,
+    });
+    build_put_plan(
+        target.address,
+        body,
+        SwapCondition::Matches(from),
+        social,
+        None,
+        Vec::new(),
+    )
+}
+
+async fn find_existing_reaction(
+    meta: &dyn RepoMetaStore,
+    repo: &RepoDid,
+    actor: &AccountDid,
+    parent: &str,
+    reaction: &str,
+) -> SocialResult<Option<(RecordAddress, RecordCid)>> {
+    let col = reaction_collection();
+    let existing_entries = meta
+        .list_social_entries(repo, &col)
+        .await
+        .map_err(SocialError::from)?;
+    for entry in existing_entries {
+        if entry.erased || entry.author != *actor || entry.parent.as_deref() != Some(parent) {
+            continue;
+        }
+        let Some(stored) = meta
+            .record(repo, &col, &entry.rkey)
+            .await
+            .map_err(SocialError::from)?
+        else {
+            continue;
+        };
+        if let Ok(decoded) = serde_ipld_dagcbor::from_slice::<StoredReactionFields>(&stored.body)
+            && decoded.reaction == reaction
+        {
+            let address = RecordAddress::new(col, entry.rkey)
+                .map_err(|err| SocialError::internal(err.to_string()))?;
+            return Ok(Some((address, stored.cid)));
+        }
+    }
+    Ok(None)
+}
+
+async fn ensure_label_def_slot_available(
+    meta: &dyn RepoMetaStore,
+    repo: &RepoDid,
+    address: &RecordAddress,
+) -> SocialResult<()> {
+    let uri = address.at_uri(repo);
+    match meta
+        .get_social_entry(repo, address.collection(), address.rkey())
+        .await
+        .map_err(SocialError::from)?
+    {
+        Some(entry) if !entry.erased => Err(SocialError::conflict(format!(
+            "a label def already stands at {uri}"
+        ))),
+        Some(_) => Err(SocialError::conflict(format!(
+            "a label def was erased at {uri}, and an erased def's slug stays retired"
+        ))),
+        None => {
+            if meta
+                .record(repo, address.collection(), address.rkey())
+                .await
+                .map_err(SocialError::from)?
+                .is_some()
+            {
+                return Err(SocialError::conflict(format!(
+                    "a label def already stands at {uri}"
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
 // ── 1. createRecord
 // ───────────────────────────────────────────────────────────
 
@@ -333,49 +550,25 @@ pub async fn plan_create_record(
 ) -> SocialResult<PreparedRecordWrite> {
     reject_swap_commit(input.swap_commit.as_ref())?;
 
-    let collection = input.collection.as_str();
-    match collection {
-        MANIFEST_COLLECTION => {
-            return Err(SocialError::invalid_request(
-                "the repository manifest already exists at rkey self; edit it with putRecord",
-            ));
-        }
-        GIT_REFS_COLLECTION => {
-            return Err(SocialError::invalid_request(
-                "org.tangled.git.refs is knot-managed and cannot be created directly",
-            ));
-        }
-        PATCH_COLLECTION => {
-            return Err(SocialError::invalid_request(
-                "submitPatch makes a patch and deleteRecord removes it",
-            ));
-        }
-        TICKET_COLLECTION | COMMENT_COLLECTION | REACTION_COLLECTION | ARTIFACT_COLLECTION => {
-            if input.rkey.is_some() {
-                return Err(SocialError::invalid_request(format!(
-                    "this knot mints the record key for {collection}; please leave rkey out"
-                )));
-            }
-        }
-        COLLABORATOR_COLLECTION | LABEL_DEF_COLLECTION => {}
-        other => {
-            return Err(SocialError::invalid_request(format!(
-                "{other} isn't a collection this knot takes contributed records for"
-            )));
-        }
-    }
-
+    let kind = classify_creatable_collection(&input.collection, input.rkey.is_some())?;
     let record_val = input
         .record
         .ok_or_else(|| SocialError::invalid_request("missing record"))?;
     let hosted = load_repo(meta, &input.repo).await?;
     let perm = Permission::from_standing(&standing);
-    perm.authorize(collection, SocialAction::Open, true)?;
+    perm.authorize(&input.collection, SocialAction::Open, true)?;
 
     let created_at = format_created_at(now)?;
+    let new_social = |parent: Option<String>| {
+        Some(SocialRecordMeta {
+            author: actor.clone(),
+            parent,
+            erased: false,
+        })
+    };
 
-    match collection {
-        COLLABORATOR_COLLECTION => {
+    match kind {
+        CreatableCollection::Collaborator => {
             let (address, _subject, body) = CollaboratorRecord::validate_create(
                 &hosted.owner,
                 input.rkey.as_deref(),
@@ -391,7 +584,7 @@ pub async fn plan_create_record(
                 Vec::new(),
             ))
         }
-        TICKET_COLLECTION => {
+        CreatableCollection::Ticket => {
             let draft = TicketDraft::parse(&input.repo, record_val, true)?;
             if draft.assignees.is_some() && !perm.moderates() {
                 return Err(SocialError::forbidden(NOT_ASSIGN_AUTHORITY));
@@ -408,22 +601,17 @@ pub async fn plan_create_record(
             let address = RecordAddress::new(ticket_collection(), rkey)
                 .map_err(|err| SocialError::internal(err.to_string()))?;
             let state = draft.state.unwrap_or(TicketState::Open);
-            let record = TicketRecord::from_draft(draft, state, created_at, actor.clone());
-            let body = record.body()?;
+            let body = TicketRecord::from_draft(draft, state, created_at, actor.clone()).body()?;
             Ok(build_put_plan(
                 address,
                 body,
                 SwapCondition::MustNotExist,
-                Some(SocialRecordMeta {
-                    author: actor.clone(),
-                    parent: None,
-                    erased: false,
-                }),
+                new_social(None),
                 None,
                 Vec::new(),
             ))
         }
-        COMMENT_COLLECTION => {
+        CreatableCollection::Comment => {
             let draft = CommentDraft::parse(&input.repo, record_val)?;
             verify_blob_admission(&input.repo, &draft.claimed_blobs(), objects, meta).await?;
             verify_strong_ref_live(meta, &input.repo, &draft.subject, "subject").await?;
@@ -431,127 +619,65 @@ pub async fn plan_create_record(
                 verify_strong_ref_live(meta, &input.repo, reply, "reply").await?;
             }
             let parent = draft.subject.address.mst_key().as_str().to_owned();
-            let rkey = RecordRkey::minted(mint_tid());
-            let address = RecordAddress::new(comment_collection(), rkey)
+            let address = RecordAddress::new(comment_collection(), RecordRkey::minted(mint_tid()))
                 .map_err(|err| SocialError::internal(err.to_string()))?;
-            let record =
-                CommentRecord::from_draft(input.repo.clone(), draft, created_at, actor.clone());
-            let body = record.body()?;
+            let body =
+                CommentRecord::from_draft(input.repo.clone(), draft, created_at, actor.clone())
+                    .body()?;
             Ok(build_put_plan(
                 address,
                 body,
                 SwapCondition::MustNotExist,
-                Some(SocialRecordMeta {
-                    author: actor.clone(),
-                    parent: Some(parent),
-                    erased: false,
-                }),
+                new_social(Some(parent)),
                 None,
                 Vec::new(),
             ))
         }
-        REACTION_COLLECTION => {
+        CreatableCollection::Reaction => {
             let draft = ReactionDraft::parse(&input.repo, record_val)?;
             verify_strong_ref_live(meta, &input.repo, &draft.subject, "subject").await?;
             let parent = draft.subject.address.mst_key().as_str().to_owned();
 
             // Idempotency: same actor + same emoji on the same subject returns
             // existing record.
-            let existing_entries = meta
-                .list_social_entries(&input.repo, &reaction_collection())
-                .await
-                .map_err(SocialError::from)?;
-            for entry in existing_entries {
-                if !entry.erased
-                    && entry.author == *actor
-                    && entry.parent.as_deref() == Some(parent.as_str())
-                    && let Some(stored) = meta
-                        .record(&input.repo, &reaction_collection(), &entry.rkey)
-                        .await
-                        .map_err(SocialError::from)?
-                    && let Ok(decoded) =
-                        serde_ipld_dagcbor::from_slice::<StoredReactionFields>(&stored.body)
-                    && decoded.reaction == draft.reaction.as_str()
-                {
-                    let address = RecordAddress::new(reaction_collection(), entry.rkey)
-                        .map_err(|err| SocialError::internal(err.to_string()))?;
-                    return Ok(PreparedRecordWrite::NoOpExisting {
-                        address,
-                        cid: stored.cid,
-                    });
-                }
+            if let Some((address, cid)) =
+                find_existing_reaction(meta, &input.repo, actor, &parent, draft.reaction.as_str())
+                    .await?
+            {
+                return Ok(PreparedRecordWrite::NoOpExisting { address, cid });
             }
 
-            let rkey = RecordRkey::minted(mint_tid());
-            let address = RecordAddress::new(reaction_collection(), rkey)
+            let address = RecordAddress::new(reaction_collection(), RecordRkey::minted(mint_tid()))
                 .map_err(|err| SocialError::internal(err.to_string()))?;
-            let record =
-                ReactionRecord::from_draft(input.repo.clone(), draft, created_at, actor.clone());
-            let body = record.body()?;
+            let body =
+                ReactionRecord::from_draft(input.repo.clone(), draft, created_at, actor.clone())
+                    .body()?;
             Ok(build_put_plan(
                 address,
                 body,
                 SwapCondition::MustNotExist,
-                Some(SocialRecordMeta {
-                    author: actor.clone(),
-                    parent: Some(parent),
-                    erased: false,
-                }),
+                new_social(Some(parent)),
                 None,
                 Vec::new(),
             ))
         }
-        LABEL_DEF_COLLECTION => {
+        CreatableCollection::LabelDef => {
             let rkey = LabelDefDraft::parse_slug_rkey(input.rkey.as_deref())?;
             let draft = LabelDefDraft::parse(record_val)?;
-            let col = label_def_collection();
-            let address = RecordAddress::new(col.clone(), rkey.clone())
+            let address = RecordAddress::new(label_def_collection(), rkey)
                 .map_err(|err| SocialError::invalid_request(err.to_string()))?;
-            let uri = address.at_uri(&input.repo);
-            match meta
-                .get_social_entry(&input.repo, &col, &rkey)
-                .await
-                .map_err(SocialError::from)?
-            {
-                Some(entry) if !entry.erased => {
-                    return Err(SocialError::conflict(format!(
-                        "a label def already stands at {uri}"
-                    )));
-                }
-                Some(_) => {
-                    return Err(SocialError::conflict(format!(
-                        "a label def was erased at {uri}, and an erased def's slug stays retired"
-                    )));
-                }
-                None => {
-                    if meta
-                        .record(&input.repo, &col, &rkey)
-                        .await
-                        .map_err(SocialError::from)?
-                        .is_some()
-                    {
-                        return Err(SocialError::conflict(format!(
-                            "a label def already stands at {uri}"
-                        )));
-                    }
-                }
-            }
-            let record = LabelDefRecord::from_draft(draft, created_at, actor.clone());
-            let body = record.body()?;
+            ensure_label_def_slot_available(meta, &input.repo, &address).await?;
+            let body = LabelDefRecord::from_draft(draft, created_at, actor.clone()).body()?;
             Ok(build_put_plan(
                 address,
                 body,
                 SwapCondition::MustNotExist,
-                Some(SocialRecordMeta {
-                    author: actor.clone(),
-                    parent: None,
-                    erased: false,
-                }),
+                new_social(None),
                 None,
                 Vec::new(),
             ))
         }
-        ARTIFACT_COLLECTION => {
+        CreatableCollection::Artifact => {
             let draft = ArtifactDraft::parse(record_val)?;
             verify_blob_admission(
                 &input.repo,
@@ -560,25 +686,18 @@ pub async fn plan_create_record(
                 meta,
             )
             .await?;
-            let rkey = RecordRkey::minted(mint_tid());
-            let address = RecordAddress::new(artifact_collection(), rkey)
+            let address = RecordAddress::new(artifact_collection(), RecordRkey::minted(mint_tid()))
                 .map_err(|err| SocialError::internal(err.to_string()))?;
-            let record = ArtifactRecord::from_draft(draft, created_at, actor.clone());
-            let body = record.body()?;
+            let body = ArtifactRecord::from_draft(draft, created_at, actor.clone()).body()?;
             Ok(build_put_plan(
                 address,
                 body,
                 SwapCondition::MustNotExist,
-                Some(SocialRecordMeta {
-                    author: actor.clone(),
-                    parent: None,
-                    erased: false,
-                }),
+                new_social(None),
                 None,
                 Vec::new(),
             ))
         }
-        _ => unreachable!("checked above"),
     }
 }
 
@@ -597,42 +716,7 @@ pub async fn plan_put_record(
 ) -> SocialResult<PreparedRecordWrite> {
     reject_swap_commit(input.swap_commit.as_ref())?;
 
-    let collection = input.collection.as_str();
-    match collection {
-        REACTION_COLLECTION => {
-            return Err(SocialError::invalid_request(
-                "createRecord makes a reaction and deleteRecord removes it; a reaction is never edited",
-            ));
-        }
-        PATCH_COLLECTION => {
-            return Err(SocialError::invalid_request(
-                "submitPatch makes a patch and deleteRecord removes it; a patch is immutable, so \
-                 resubmit a new patch with submitPatch",
-            ));
-        }
-        COLLABORATOR_COLLECTION => {
-            return Err(SocialError::invalid_request(
-                "a grant is never edited; delete and recreate",
-            ));
-        }
-        ARTIFACT_COLLECTION => {
-            return Err(SocialError::invalid_request(
-                "an artifact is never edited; delete it and create a new one",
-            ));
-        }
-        GIT_REFS_COLLECTION => {
-            return Err(SocialError::invalid_request(
-                "org.tangled.git.refs is knot-managed and cannot be edited directly",
-            ));
-        }
-        MANIFEST_COLLECTION | TICKET_COLLECTION | COMMENT_COLLECTION | LABEL_DEF_COLLECTION => {}
-        other => {
-            return Err(SocialError::invalid_request(format!(
-                "{other} isn't a collection this knot takes contributed records for"
-            )));
-        }
-    }
-
+    let kind = classify_editable_collection(&input.collection)?;
     let rkey_raw = input
         .rkey
         .as_deref()
@@ -645,8 +729,8 @@ pub async fn plan_put_record(
     let hosted = load_repo(meta, &input.repo).await?;
     let perm = Permission::from_standing(&standing);
 
-    match collection {
-        MANIFEST_COLLECTION => {
+    match kind {
+        EditableCollection::Manifest => {
             if rkey_raw != SELF_RKEY {
                 return Err(SocialError::invalid_request(format!(
                     "the manifest's record key is `{SELF_RKEY}`, and this knot won't write it as \
@@ -679,14 +763,14 @@ pub async fn plan_put_record(
                 stored.description.as_deref(),
             )?;
 
-            let record = ManifestRecord::with_created_at(
+            let body = ManifestRecord::with_created_at(
                 stored.declaration.owner,
                 stored.declaration.name,
                 draft.meta,
                 stored.created_at,
                 actor.clone(),
-            )?;
-            let body = record.body()?;
+            )?
+            .body()?;
             if body.cid() == current.cid && !effects.publish {
                 return Ok(PreparedRecordWrite::NoOpExisting {
                     address,
@@ -702,26 +786,29 @@ pub async fn plan_put_record(
                 Vec::new(),
             ))
         }
-        TICKET_COLLECTION => {
+        EditableCollection::Ticket => {
             let rkey = RecordRkey::new(rkey_raw).map_err(SocialError::from)?;
-            let col = ticket_collection();
-            let address = RecordAddress::new(col.clone(), rkey.clone())
+            let address = RecordAddress::new(ticket_collection(), rkey)
                 .map_err(|err| SocialError::invalid_request(err.to_string()))?;
-            let uri = address.at_uri(&input.repo);
             let draft = TicketDraft::parse(&input.repo, record_val, false)?;
+            let target = load_authorized_social_target(
+                meta,
+                &input.repo,
+                address,
+                actor,
+                perm,
+                SocialAction::Edit,
+                from,
+            )
+            .await?;
 
-            let (current, entry) = load_live_social(meta, &input.repo, &col, &rkey, false).await?;
-            let is_author = entry.as_ref().is_some_and(|e| e.author == *actor);
-            perm.authorize(TICKET_COLLECTION, SocialAction::Edit, is_author)?;
-            verify_swap_cid(uri.as_str(), from, current.cid)?;
-
-            let stored: StoredTicketFields = serde_ipld_dagcbor::from_slice(&current.body)
+            let stored: StoredTicketFields = serde_ipld_dagcbor::from_slice(&target.current.body)
                 .map_err(|err| {
-                    SocialError::internal(format!("stored ticket failed to decode: {err}"))
-                })?;
+                SocialError::internal(format!("stored ticket failed to decode: {err}"))
+            })?;
             let wanted_state = draft.state.unwrap_or(stored.state);
             let state_changed = draft.state.is_some_and(|sent| sent != stored.state);
-            if state_changed && !(is_author && !perm.is_blocked()) && !perm.moderates() {
+            if state_changed && !(target.is_author && !perm.is_blocked()) && !perm.moderates() {
                 return Err(SocialError::forbidden(NOT_STATE_AUTHORITY));
             }
             if assignee_set(draft.assignees.as_deref()) != assignee_set(stored.assignees.as_deref())
@@ -739,48 +826,34 @@ pub async fn plan_put_record(
             .await?;
 
             let explicit_same_state = draft.state.is_some_and(|sent| sent == stored.state);
-            let record =
-                TicketRecord::from_draft(draft, wanted_state, stored.created_at, actor.clone());
-            let body = record.body()?;
-            if body.cid() == current.cid {
-                if explicit_same_state {
-                    return Err(SocialError::conflict(format!(
-                        "ticket at {uri} is already {wanted_state}"
-                    )));
-                }
-                return Ok(PreparedRecordWrite::NoOpExisting {
-                    address,
-                    cid: current.cid,
-                });
+            let body =
+                TicketRecord::from_draft(draft, wanted_state, stored.created_at, actor.clone())
+                    .body()?;
+            if body.cid() == target.current.cid && explicit_same_state {
+                return Err(SocialError::conflict(format!(
+                    "ticket at {} is already {wanted_state}",
+                    target.address.at_uri(&input.repo)
+                )));
             }
-            let social = entry.map(|e| SocialRecordMeta {
-                author: e.author,
-                parent: e.parent,
-                erased: false,
-            });
-            Ok(build_put_plan(
-                address,
-                body,
-                SwapCondition::Matches(from),
-                social,
-                None,
-                Vec::new(),
-            ))
+            Ok(finish_social_edit(target, body, from))
         }
-        COMMENT_COLLECTION => {
+        EditableCollection::Comment => {
             let rkey = RecordRkey::new(rkey_raw).map_err(SocialError::from)?;
-            let col = comment_collection();
-            let address = RecordAddress::new(col.clone(), rkey.clone())
+            let address = RecordAddress::new(comment_collection(), rkey)
                 .map_err(|err| SocialError::invalid_request(err.to_string()))?;
-            let uri = address.at_uri(&input.repo);
             let draft = CommentDraft::parse(&input.repo, record_val)?;
+            let target = load_authorized_social_target(
+                meta,
+                &input.repo,
+                address,
+                actor,
+                perm,
+                SocialAction::Edit,
+                from,
+            )
+            .await?;
 
-            let (current, entry) = load_live_social(meta, &input.repo, &col, &rkey, false).await?;
-            let is_author = entry.as_ref().is_some_and(|e| e.author == *actor);
-            perm.authorize(COMMENT_COLLECTION, SocialAction::Edit, is_author)?;
-            verify_swap_cid(uri.as_str(), from, current.cid)?;
-
-            let stored: StoredCommentFields = serde_ipld_dagcbor::from_slice(&current.body)
+            let stored: StoredCommentFields = serde_ipld_dagcbor::from_slice(&target.current.body)
                 .map_err(|err| {
                     SocialError::internal(format!("stored comment failed to decode: {err}"))
                 })?;
@@ -798,70 +871,35 @@ pub async fn plan_put_record(
             }
             verify_blob_admission(&input.repo, &draft.claimed_blobs(), objects, meta).await?;
 
-            let record = CommentRecord::from_draft(
+            let body = CommentRecord::from_draft(
                 input.repo.clone(),
                 draft,
                 stored.created_at,
                 actor.clone(),
-            );
-            let body = record.body()?;
-            if body.cid() == current.cid {
-                return Ok(PreparedRecordWrite::NoOpExisting {
-                    address,
-                    cid: current.cid,
-                });
-            }
-            let social = entry.map(|e| SocialRecordMeta {
-                author: e.author,
-                parent: e.parent,
-                erased: false,
-            });
-            Ok(build_put_plan(
-                address,
-                body,
-                SwapCondition::Matches(from),
-                social,
-                None,
-                Vec::new(),
-            ))
+            )
+            .body()?;
+            Ok(finish_social_edit(target, body, from))
         }
-        LABEL_DEF_COLLECTION => {
+        EditableCollection::LabelDef => {
             let rkey = LabelDefDraft::parse_slug_rkey(Some(rkey_raw))?;
-            let col = label_def_collection();
-            let address = RecordAddress::new(col.clone(), rkey.clone())
+            let address = RecordAddress::new(label_def_collection(), rkey)
                 .map_err(|err| SocialError::invalid_request(err.to_string()))?;
-            let uri = address.at_uri(&input.repo);
             let draft = LabelDefDraft::parse(record_val)?;
-
-            let (current, entry) = load_live_social(meta, &input.repo, &col, &rkey, false).await?;
-            let is_author = entry.as_ref().is_some_and(|e| e.author == *actor);
-            perm.authorize(LABEL_DEF_COLLECTION, SocialAction::Edit, is_author)?;
-            verify_swap_cid(uri.as_str(), from, current.cid)?;
-
-            let created_at = read_created_at(&current.body, now)?;
-            let record = LabelDefRecord::from_draft(draft, created_at, actor.clone());
-            let body = record.body()?;
-            if body.cid() == current.cid {
-                return Ok(PreparedRecordWrite::NoOpExisting {
-                    address,
-                    cid: current.cid,
-                });
-            }
-            let social = entry.map(|e| SocialRecordMeta {
-                author: e.author,
-                parent: e.parent,
-                erased: false,
-            });
-            Ok(build_put_plan(
+            let target = load_authorized_social_target(
+                meta,
+                &input.repo,
                 address,
-                body,
-                SwapCondition::Matches(from),
-                social,
-                None,
-                Vec::new(),
-            ))
+                actor,
+                perm,
+                SocialAction::Edit,
+                from,
+            )
+            .await?;
+
+            let created_at = read_created_at(&target.current.body, now)?;
+            let body = LabelDefRecord::from_draft(draft, created_at, actor.clone()).body()?;
+            Ok(finish_social_edit(target, body, from))
         }
-        _ => unreachable!("checked above"),
     }
 }
 
@@ -941,19 +979,24 @@ pub async fn plan_delete_record(
     let rkey = RecordRkey::new(rkey_raw).map_err(SocialError::from)?;
     let address = RecordAddress::new(collection.clone(), rkey.clone())
         .map_err(|err| SocialError::invalid_request(err.to_string()))?;
-    let uri = address.at_uri(&input.repo);
-
-    let (current, entry) = load_live_social(meta, &input.repo, &collection, &rkey, false).await?;
-    let is_author = entry.as_ref().is_some_and(|e| e.author == *actor);
-    perm.authorize(collection_str, SocialAction::Erase, is_author)?;
-    verify_swap_cid(uri.as_str(), from, current.cid)?;
+    let target = load_authorized_social_target(
+        meta,
+        &input.repo,
+        address,
+        actor,
+        perm,
+        SocialAction::Erase,
+        from,
+    )
+    .await?;
 
     let social = Some(SocialRecordMeta {
-        author: entry
+        author: target
+            .entry
             .as_ref()
             .map(|e| e.author.clone())
             .unwrap_or_else(|| actor.clone()),
-        parent: entry.and_then(|e| e.parent),
+        parent: target.entry.and_then(|e| e.parent),
         erased: true,
     });
 
@@ -965,7 +1008,7 @@ pub async fn plan_delete_record(
             kind: RecordWriteKind::Delete,
             social,
         },
-        address,
+        address: target.address,
         cid: None,
         manifest_effects: None,
         keep_refs: Vec::new(),

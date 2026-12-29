@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use bytes::Bytes;
 use futures::executor::block_on;
 use http::{HeaderMap, StatusCode, header};
-use prusik_git::{compute_object_oid, write_flush, write_pack_from_objects, write_str};
+use prusik_git::{write_flush, write_pack_from_objects, write_str};
 use prusik_ports::{HttpResponse, RegistryStore, RepoMetaStore};
 use prusik_types::{ObjectFormat, ObjectKind, Oid, RepoDid, UnixSeconds};
 use serde_json::{Value, json};
@@ -101,7 +101,7 @@ fn m3_local_fork_external_import_retry_and_import_status() {
             "body: {:?}",
             fork_resp.body
         );
-        let fork_did = serde_json::from_slice::<Value>(&fork_resp.body).unwrap()["did"]
+        let fork_did = serde_json::from_slice::<Value>(body_bytes(&fork_resp)).unwrap()["did"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -116,7 +116,7 @@ fn m3_local_fork_external_import_retry_and_import_status() {
             .await;
         assert_eq!(status_resp.status, StatusCode::OK);
         assert_eq!(
-            serde_json::from_slice::<Value>(&status_resp.body).unwrap()["status"],
+            serde_json::from_slice::<Value>(body_bytes(&status_resp)).unwrap()["status"],
             "present"
         );
         let blob_resp = h
@@ -127,7 +127,7 @@ fn m3_local_fork_external_import_retry_and_import_status() {
             )
             .await;
         assert_eq!(blob_resp.status, StatusCode::OK);
-        assert_eq!(blob_resp.body.as_ref(), readme);
+        assert_eq!(body_bytes(&blob_resp), readme);
 
         // 2. Private local fork into public -> 400 InvalidRequest
         let priv_src = h.create_repo("priv-src", true, "fk-priv-src").await;
@@ -290,7 +290,7 @@ fn m3_local_fork_external_import_retry_and_import_status() {
             )
             .await;
         assert_eq!(imp1.status, StatusCode::OK);
-        let imp_did = serde_json::from_slice::<Value>(&imp1.body).unwrap()["did"]
+        let imp_did = serde_json::from_slice::<Value>(body_bytes(&imp1)).unwrap()["did"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -313,7 +313,7 @@ fn m3_local_fork_external_import_retry_and_import_status() {
             )
             .await;
         assert_eq!(st_failed.status, StatusCode::OK);
-        let st_val: Value = serde_json::from_slice(&st_failed.body).unwrap();
+        let st_val: Value = serde_json::from_slice(body_bytes(&st_failed)).unwrap();
         assert_eq!(st_val["status"], "failed");
         assert!(st_val["reason"].as_str().is_some());
         let persisted_state = h
@@ -363,7 +363,7 @@ fn m3_local_fork_external_import_retry_and_import_status() {
             )
             .await;
         assert_eq!(
-            serde_json::from_slice::<Value>(&st_ok.body).unwrap()["status"],
+            serde_json::from_slice::<Value>(body_bytes(&st_ok)).unwrap()["status"],
             "present"
         );
     });
@@ -598,7 +598,7 @@ fn m3_audit_reservation_survives_did_fetch_error_and_sha256_fork_import() {
             )
             .await;
         assert_eq!(imp256.status, StatusCode::OK, "body: {:?}", imp256.body);
-        let imp256_did_str = serde_json::from_slice::<Value>(&imp256.body).unwrap()["did"]
+        let imp256_did_str = serde_json::from_slice::<Value>(body_bytes(&imp256)).unwrap()["did"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -620,7 +620,7 @@ fn m3_audit_reservation_survives_did_fetch_error_and_sha256_fork_import() {
             )
             .await;
         assert_eq!(imp256_blob.status, StatusCode::OK);
-        assert_eq!(imp256_blob.body.as_ref(), b"# prusik\nhello tangled\n");
+        assert_eq!(body_bytes(&imp256_blob), b"# prusik\nhello tangled\n");
 
         // Now local-fork the SHA-256 repo on the SAME default-SHA-1 knot ->
         // inherits ObjectFormat::Sha256 and reads back cleanly!
@@ -649,7 +649,7 @@ fn m3_audit_reservation_survives_did_fetch_error_and_sha256_fork_import() {
             )
             .await;
         assert_eq!(fork256.status, StatusCode::OK, "body: {:?}", fork256.body);
-        let fork256_did_str = serde_json::from_slice::<Value>(&fork256.body).unwrap()["did"]
+        let fork256_did_str = serde_json::from_slice::<Value>(body_bytes(&fork256)).unwrap()["did"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -671,7 +671,7 @@ fn m3_audit_reservation_survives_did_fetch_error_and_sha256_fork_import() {
             )
             .await;
         assert_eq!(fork256_blob.status, StatusCode::OK);
-        assert_eq!(fork256_blob.body.as_ref(), b"# prusik\nhello tangled\n");
+        assert_eq!(body_bytes(&fork256_blob), b"# prusik\nhello tangled\n");
 
         // Format mismatch on retryImport fails cleanly without corrupting a
         // SHA-1 destination repo.
@@ -702,7 +702,7 @@ fn m3_audit_reservation_survives_did_fetch_error_and_sha256_fork_import() {
             )
             .await;
         assert_eq!(mm1.status, StatusCode::OK);
-        let mm_did = serde_json::from_slice::<Value>(&mm1.body).unwrap()["did"]
+        let mm_did = serde_json::from_slice::<Value>(body_bytes(&mm1)).unwrap()["did"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -750,7 +750,7 @@ fn m3_audit_reservation_survives_did_fetch_error_and_sha256_fork_import() {
                     .with_header(header::AUTHORIZATION, &format!("Bearer {mm_st_tok}")),
             )
             .await;
-        let mm_val: Value = serde_json::from_slice(&mm_st.body).unwrap();
+        let mm_val: Value = serde_json::from_slice(body_bytes(&mm_st)).unwrap();
         assert_eq!(mm_val["status"], "failed");
         assert!(
             mm_val["reason"]

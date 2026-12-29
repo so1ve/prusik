@@ -5,9 +5,8 @@ use http::{StatusCode, header};
 use prusik_atproto::{did_document, extract_auth_jwt, knot_did_document, parse_service_jwt};
 use prusik_atrepo::{decode as decode_cbor, ipld_to_json};
 use prusik_ports::{
-    Clock, Entropy, FirehoseHub, HostedRepo, HttpClient, ListRecordsQuery, ObjectStore, PortError,
-    PushCommitTx, PutOptions, RecordCommitTx, RefUpdate, RegistryStore, RepoMetaStore, RepoPatch,
-    Signer, SocialStanding, StoredBlobMeta,
+    HostedRepo, ListRecordsQuery, PortError, PushCommitTx, PutOptions, RecordCommitTx, RefUpdate,
+    RepoPatch, SocialStanding, StoredBlobMeta,
 };
 use prusik_social::{
     COLLABORATOR_COLLECTION, CREATE_RECORD_NSID, DELETE_RECORD_NSID, PUT_RECORD_NSID,
@@ -37,17 +36,7 @@ fn atproto_record_not_found() -> CoreError {
     ))
 }
 
-impl<O, M, R, F, H, C, E, S> KnotService<O, M, R, F, H, C, E, S>
-where
-    O: ObjectStore,
-    M: RepoMetaStore,
-    R: RegistryStore,
-    F: FirehoseHub,
-    H: HttpClient,
-    C: Clock,
-    E: Entropy,
-    S: Signer,
-{
+impl KnotService {
     /// Resolves effective repository social standing by elevating configured
     /// knot administrators and blending knot-wide member/blocklist state from
     /// [`RegistryStore`].
@@ -63,12 +52,10 @@ where
                 standing.role = RepoRole::KnotAdmin { is_member: true };
             }
         } else {
-            if let Ok(true) = self.registry.is_blocked(actor).await {
+            if self.registry.is_blocked(actor).await? {
                 standing.blocked = true;
             }
-            if standing.role == RepoRole::Stranger
-                && let Ok(true) = self.registry.is_member(actor).await
-            {
+            if standing.role == RepoRole::Stranger && self.registry.is_member(actor).await? {
                 standing.role = RepoRole::Member;
             }
         }
@@ -169,11 +156,7 @@ where
             }
         }
 
-        let ipld = decode_cbor(&stored.body).map_err(|err| {
-            CoreError::new(WireError::internal(format!(
-                "stored record CBOR corrupt: {err}"
-            )))
-        })?;
+        let ipld = decode_cbor(&stored.body)?;
         let value = ipld_to_json(&ipld);
 
         let resp = CoreResponse::ok_json(&json!({
@@ -229,11 +212,7 @@ where
         let mut records = Vec::with_capacity(rows.len());
         let mut last_rkey: Option<String> = None;
         for row in rows {
-            let ipld = decode_cbor(&row.body).map_err(|err| {
-                CoreError::new(WireError::internal(format!(
-                    "stored record CBOR corrupt: {err}"
-                )))
-            })?;
+            let ipld = decode_cbor(&row.body)?;
             let value = ipld_to_json(&ipld);
             last_rkey = Some(row.rkey.as_str().to_owned());
             records.push(json!({

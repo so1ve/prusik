@@ -1,7 +1,7 @@
 use prusik_ports::{ReceivePackCaps, RefUpdate};
 use prusik_types::{ObjectFormat, Oid, RefName, RefTransition};
 
-use super::{parse_typed_oid, sanitize_report_text, trim_lf};
+use super::{parse_typed_oid, sanitize_report_text, sanitize_truncated, trim_lf};
 use crate::error::GitError;
 use crate::pkt::{self, PktLine, SidebandChannel};
 
@@ -275,22 +275,32 @@ pub fn format_receive_pack_report(
 ) -> Vec<u8> {
     let mut report = Vec::new();
     match unpack_result {
-        Ok(()) => pkt::write_str(&mut report, "unpack ok\n").expect("short line"),
+        Ok(()) => pkt::write_line_truncated(&mut report, "unpack ok"),
         Err(reason) => {
-            let line = format!("unpack {}\n", sanitize_report_text(reason));
-            pkt::write_str(&mut report, &line).expect("unpack error line fits");
+            let clean = sanitize_truncated(reason, pkt::MAX_PKT_DATA - "unpack \n".len());
+            pkt::write_line_truncated(&mut report, &format!("unpack {clean}"));
         }
     }
     for status in ref_statuses {
         let line = match &status.error {
-            None => format!("ok {}\n", sanitize_report_text(&status.ref_name)),
-            Some(reason) => format!(
-                "ng {} {}\n",
-                sanitize_report_text(&status.ref_name),
-                sanitize_report_text(reason)
-            ),
+            None => {
+                let clean_ref =
+                    sanitize_truncated(&status.ref_name, pkt::MAX_PKT_DATA - "ok \n".len());
+                format!("ok {clean_ref}")
+            }
+            Some(reason) => {
+                // Reserve space for `ng <ref> <reason>\n` so an oversized
+                // invalid ref name cannot crowd out the rejection reason.
+                let payload_budget = pkt::MAX_PKT_DATA - "ng  \n".len();
+                let reason_reserve = reason.len().min(1024);
+                let ref_budget = payload_budget.saturating_sub(reason_reserve);
+                let clean_ref = sanitize_truncated(&status.ref_name, ref_budget);
+                let reason_budget = payload_budget.saturating_sub(clean_ref.len());
+                let clean_reason = sanitize_truncated(reason, reason_budget);
+                format!("ng {clean_ref} {clean_reason}")
+            }
         };
-        pkt::write_str(&mut report, &line).expect("ref status line fits");
+        pkt::write_line_truncated(&mut report, &line);
     }
     pkt::write_flush(&mut report);
 

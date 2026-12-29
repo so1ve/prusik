@@ -7,10 +7,9 @@ use bytes::Bytes;
 use percent_encoding::percent_decode_str;
 use prusik_git::{RemoteDiscovery, discover_remote_refs, ingest_pack, pack_object_key};
 use prusik_ports::{
-    Clock, CommitRow, Entropy, FirehoseHub, HostedRepo, HttpClient, ImportState, ObjectStore,
-    PackLocation, PackMeta, PortError, PushCommitTx, PutOptions, RecordWrite, RecordWriteKind,
-    RefSnapshot, RefUpdate, RegistryStore, RemoteSyncAuth, RemoteSyncKind, RemoteSyncRequest,
-    RepoMetaStore, RepoPatch, Signer, SwapCondition,
+    CommitRow, HostedRepo, ImportState, PackLocation, PackMeta, PortError, PushCommitTx,
+    PutOptions, RecordWrite, RecordWriteKind, RefSnapshot, RefUpdate, RemoteSyncAuth,
+    RemoteSyncKind, RemoteSyncRequest, RepoPatch, SwapCondition,
 };
 use prusik_social::{ManifestSource, RefsRecord, git_refs_collection};
 use prusik_types::{
@@ -97,17 +96,7 @@ fn extract_external_credentials(uri: &Url) -> CoreResult<(Url, RemoteSyncAuth, b
     Ok((clean, RemoteSyncAuth::Basic { username, password }, true))
 }
 
-impl<O, M, R, F, H, C, E, S> KnotService<O, M, R, F, H, C, E, S>
-where
-    O: ObjectStore,
-    M: RepoMetaStore,
-    R: RegistryStore,
-    F: FirehoseHub,
-    H: HttpClient,
-    C: Clock,
-    E: Entropy,
-    S: Signer,
-{
+impl KnotService {
     /// Validates a `createRepo` `source` before creating the destination repo,
     /// returning both the execution plan and the sanitized [`ManifestSource`]
     /// to persist in `org.tangled.repo.manifest`.
@@ -143,7 +132,7 @@ where
                 } else {
                     let identity = self
                         .identities
-                        .resolve(&self.http, &AccountDid::from(did))
+                        .resolve(self.http.as_ref(), &AccountDid::from(did))
                         .await?;
                     let base_endpoint = identity
                         .knot_endpoint
@@ -252,7 +241,7 @@ where
                     ImportStatusKind::Fetching,
                     None,
                 )
-                .await;
+                .await?;
 
                 match self.copy_local_repo_data(&source_repo, dest_repo).await {
                     Ok(()) => {
@@ -262,7 +251,7 @@ where
                             ImportStatusKind::Present,
                             None,
                         )
-                        .await;
+                        .await?;
                         self.sync_repo_storage_bytes(&dest_repo.did).await;
                         Ok(())
                     }
@@ -272,13 +261,21 @@ where
                         } else {
                             err.to_string()
                         };
-                        self.set_import_state(
-                            &dest_repo.did,
-                            &source_url,
-                            ImportStatusKind::Failed,
-                            Some(reason),
-                        )
-                        .await;
+                        if let Err(state_err) = self
+                            .set_import_state(
+                                &dest_repo.did,
+                                &source_url,
+                                ImportStatusKind::Failed,
+                                Some(reason),
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                repo = %dest_repo.did,
+                                error = %state_err,
+                                "failed to record local fork failure state"
+                            );
+                        }
                         if is_private_source {
                             Err(CoreError::new(WireError::repo_not_found(
                                 "repository not found on this knot",
@@ -303,7 +300,7 @@ where
                     ImportStatusKind::Fetching,
                     None,
                 )
-                .await;
+                .await?;
 
                 let res = self
                     .fetch_and_apply_remote(dest_repo, &clean_url, &auth, kind, prefetched)
@@ -316,17 +313,23 @@ where
                             ImportStatusKind::Present,
                             None,
                         )
-                        .await;
+                        .await?;
                         self.sync_repo_storage_bytes(&dest_repo.did).await;
                     }
                     Err(err) => {
+                        tracing::warn!(
+                            repo = %dest_repo.did,
+                            source_url = %source_url,
+                            error = %err,
+                            "remote repository import failed"
+                        );
                         self.set_import_state(
                             &dest_repo.did,
                             &source_url,
                             ImportStatusKind::Failed,
                             Some(err.to_string()),
                         )
-                        .await;
+                        .await?;
                     }
                 }
                 Ok(())
@@ -340,8 +343,8 @@ where
         source_url: &str,
         status: ImportStatusKind,
         message: Option<String>,
-    ) {
-        let _ = self
+    ) -> CoreResult<()> {
+        match self
             .meta
             .put_import_state(
                 repo,
@@ -353,7 +356,11 @@ where
                     updated_at: self.now_unix_seconds(),
                 },
             )
-            .await;
+            .await
+        {
+            Ok(()) | Err(PortError::Unsupported(_)) => Ok(()),
+            Err(err) => Err(CoreError::from(err)),
+        }
     }
 
     async fn copy_local_repo_data(&self, source: &HostedRepo, dest: &HostedRepo) -> CoreResult<()> {
@@ -478,8 +485,8 @@ where
                     default_branch: Some(branch),
                     ..RepoPatch::default()
                 };
-                let _ = self.meta.update_repo(&dest.did, patch.clone()).await;
-                let _ = self.registry.update_repo(&dest.did, patch).await;
+                self.meta.update_repo(&dest.did, patch.clone()).await?;
+                self.registry.update_repo(&dest.did, patch).await?;
             }
             return Ok(());
         };
@@ -623,7 +630,7 @@ where
                 default_branch: Some(branch),
                 ..RepoPatch::default()
             };
-            let _ = self.registry.update_repo(&dest.did, patch).await;
+            self.registry.update_repo(&dest.did, patch).await?;
         }
 
         self.deliver_commit_notifications(&dest.did, dest.visibility, &prepared.notify)

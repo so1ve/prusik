@@ -1,17 +1,24 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use prusik_ports::{HostedRepo, PortError};
+use prusik_ports::{Clock, HostedRepo, PortError};
 use prusik_types::{
     AccountDid, BranchName, ContributionPolicy, ObjectFormat, RepoDid, RepoName, RepoRkey,
     Visibility,
 };
-use rusqlite::{Connection, Row};
+use rusqlite::{Connection, Row, TransactionBehavior, params};
+
+use crate::SystemClock;
 
 pub fn map_sql(err: rusqlite::Error) -> PortError {
     match err {
         rusqlite::Error::SqliteFailure(e, msg)
-            if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+            if e.code == rusqlite::ErrorCode::ConstraintViolation
+                && matches!(
+                    e.extended_code,
+                    rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                        | rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
+                ) =>
         {
             PortError::AlreadyExists(msg.unwrap_or_else(|| e.to_string()))
         }
@@ -19,12 +26,51 @@ pub fn map_sql(err: rusqlite::Error) -> PortError {
     }
 }
 
+pub fn apply_migrations(
+    conn: &mut Connection,
+    migrations: &[(i64, &str)],
+) -> Result<(), PortError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_sql)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS _schema_migrations (\
+             version INTEGER PRIMARY KEY,\
+             applied_at INTEGER NOT NULL\
+         );",
+    )
+    .map_err(map_sql)?;
+
+    for &(version, sql) in migrations {
+        let already_applied: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM _schema_migrations WHERE version = ?1)",
+                params![version],
+                |row| row.get(0),
+            )
+            .map_err(map_sql)?;
+        if already_applied {
+            continue;
+        }
+        tx.execute_batch(sql).map_err(map_sql)?;
+        let applied_at = SystemClock.now_unix_seconds();
+        tx.execute(
+            "INSERT INTO _schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            params![version, applied_at],
+        )
+        .map_err(map_sql)?;
+    }
+
+    tx.commit().map_err(map_sql)?;
+    Ok(())
+}
+
 pub fn open_sqlite(
     path: Option<&Path>,
-    schema: &str,
+    migrations: &[(i64, &str)],
     foreign_keys: bool,
 ) -> Result<Connection, PortError> {
-    let conn = match path {
+    let mut conn = match path {
         Some(p) => Connection::open(p).map_err(map_sql)?,
         None => Connection::open_in_memory().map_err(map_sql)?,
     };
@@ -40,7 +86,7 @@ pub fn open_sqlite(
     }
     conn.pragma_update(None, "busy_timeout", 5000i64)
         .map_err(map_sql)?;
-    conn.execute_batch(schema).map_err(map_sql)?;
+    apply_migrations(&mut conn, migrations)?;
 
     Ok(conn)
 }

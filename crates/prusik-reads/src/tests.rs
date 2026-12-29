@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, HashMap};
-use std::fmt::Write as _;
 use std::io::Read as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,6 +11,9 @@ use prusik_ports::http_preconditions::etag_matches_value;
 use prusik_ports::{
     BoxFuture, CommitGraphPage, CommitGraphQuery, CommitRow, GitMetaReader, GitObjectReader,
     ManualClock, PackLocation, PackMeta, PortError, RefSnapshot,
+};
+use prusik_testutil::git_fixtures::{
+    compute_object_oid, make_commit_with_author, make_tag, make_tree,
 };
 use prusik_types::{BranchName, ObjectFormat, ObjectKind, Oid, RefName, RepoDid, WireError};
 
@@ -33,15 +35,7 @@ impl MemoryObjectReader {
 
     fn put(&self, format: ObjectFormat, kind: ObjectKind, data: impl Into<Vec<u8>>) -> Oid {
         let data = data.into();
-        let gix_kind = match kind {
-            ObjectKind::Commit => gix_object::Kind::Commit,
-            ObjectKind::Tree => gix_object::Kind::Tree,
-            ObjectKind::Blob => gix_object::Kind::Blob,
-            ObjectKind::Tag => gix_object::Kind::Tag,
-        };
-        let hash = gix_object::compute_hash(format.kind(), gix_kind, &data)
-            .expect("hash computation succeeds");
-        let oid = Oid::from(hash);
+        let oid = compute_object_oid(format, kind, &data);
         self.objects
             .lock()
             .unwrap()
@@ -54,28 +48,7 @@ impl MemoryObjectReader {
     }
 
     fn put_tree(&self, format: ObjectFormat, entries: &[(&str, &str, Oid)]) -> Oid {
-        let mut sorted: Vec<(&str, &str, Oid)> = entries.to_vec();
-        sorted.sort_by(|(mode_a, name_a, _), (mode_b, name_b, _)| {
-            let is_dir_a = *mode_a == "40000" || *mode_a == "040000";
-            let is_dir_b = *mode_b == "40000" || *mode_b == "040000";
-            let ab = name_a.as_bytes();
-            let bb = name_b.as_bytes();
-            let common = ab.len().min(bb.len());
-            ab[..common].cmp(&bb[..common]).then_with(|| {
-                let na = ab.get(common).copied().or_else(|| is_dir_a.then_some(b'/'));
-                let nb = bb.get(common).copied().or_else(|| is_dir_b.then_some(b'/'));
-                na.cmp(&nb)
-            })
-        });
-        let mut raw = Vec::new();
-        for (mode, name, oid) in sorted {
-            raw.extend_from_slice(mode.as_bytes());
-            raw.push(b' ');
-            raw.extend_from_slice(name.as_bytes());
-            raw.push(0);
-            raw.extend_from_slice(oid.as_bytes());
-        }
-        self.put(format, ObjectKind::Tree, raw)
+        self.put(format, ObjectKind::Tree, make_tree(entries))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -90,21 +63,16 @@ impl MemoryObjectReader {
         tz: &str,
         message: &str,
     ) -> Oid {
-        let mut raw = format!("tree {}\n", tree.to_hex());
-        for parent in parents {
-            let _ = writeln!(raw, "parent {}", parent.to_hex());
-        }
-        let _ = writeln!(
-            raw,
-            "author {author_name} <{author_email}> {when_secs} {tz}"
+        let raw = make_commit_with_author(
+            tree,
+            parents,
+            author_name,
+            author_email,
+            when_secs,
+            tz,
+            message,
         );
-        let _ = writeln!(
-            raw,
-            "committer {author_name} <{author_email}> {when_secs} {tz}"
-        );
-        raw.push('\n');
-        raw.push_str(message);
-        self.put(format, ObjectKind::Commit, raw.into_bytes())
+        self.put(format, ObjectKind::Commit, raw)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -117,18 +85,8 @@ impl MemoryObjectReader {
         tagger: Option<(&str, &str, i64, &str)>,
         message: &str,
     ) -> Oid {
-        let mut raw = format!(
-            "object {}\ntype {}\ntag {}\n",
-            target.to_hex(),
-            target_kind.as_str(),
-            name
-        );
-        if let Some((t_name, t_email, secs, tz)) = tagger {
-            let _ = writeln!(raw, "tagger {t_name} <{t_email}> {secs} {tz}");
-        }
-        raw.push('\n');
-        raw.push_str(message);
-        self.put(format, ObjectKind::Tag, raw.into_bytes())
+        let raw = make_tag(target, target_kind, name, tagger, message);
+        self.put(format, ObjectKind::Tag, raw)
     }
 }
 
@@ -273,7 +231,7 @@ impl GitMetaReader for MockRepoMetaStore {
 }
 
 struct SeededRepo {
-    engine: GitReadEngine<Arc<MemoryObjectReader>, Arc<MockRepoMetaStore>>,
+    engine: GitReadEngine,
     objects: Arc<MemoryObjectReader>,
     meta: Arc<MockRepoMetaStore>,
     c1: Oid,
@@ -428,7 +386,11 @@ fn build_seeded_repo(format: ObjectFormat) -> SeededRepo {
     meta.set_ref("refs/hidden/secret", hidden_commit);
     meta.set_ref("refs/atproto/sync", hidden_commit);
 
-    let engine = GitReadEngine::new(repo_did, Arc::clone(&objects), Arc::clone(&meta));
+    let engine = GitReadEngine::new(
+        repo_did,
+        Arc::clone(&objects) as Arc<dyn GitObjectReader>,
+        Arc::clone(&meta) as Arc<dyn GitMetaReader>,
+    );
     SeededRepo {
         engine,
         objects,
@@ -1093,8 +1055,8 @@ fn size_limits_and_budgets_return_exact_tangled_errors() {
         };
         let engine = GitReadEngine::new(
             seeded.engine.repo().clone(),
-            Arc::clone(&seeded.objects),
-            Arc::clone(&seeded.meta),
+            Arc::clone(&seeded.objects) as Arc<dyn GitObjectReader>,
+            Arc::clone(&seeded.meta) as Arc<dyn GitMetaReader>,
         )
         .with_budgets(tight);
 
@@ -1180,8 +1142,8 @@ fn size_limits_and_budgets_return_exact_tangled_errors() {
         let clock = Arc::new(ManualClock::new(1_000_000));
         let timeout_engine = GitReadEngine::new(
             seeded.engine.repo().clone(),
-            Arc::clone(&seeded.objects),
-            Arc::clone(&seeded.meta),
+            Arc::clone(&seeded.objects) as Arc<dyn GitObjectReader>,
+            Arc::clone(&seeded.meta) as Arc<dyn GitMetaReader>,
         )
         .with_clock(clock)
         .with_budgets(ReadBudgets {
@@ -1242,7 +1204,11 @@ fn languages_group_tsx_fallback_typst_and_skip_vendor_and_empty_files() {
         let commit = objects.put_commit(format, root, &[], "a", "a@b", 100, "+0000", "init\n");
         meta.set_ref("refs/heads/main", commit);
 
-        let engine = GitReadEngine::new(repo_did.clone(), Arc::clone(&objects), Arc::clone(&meta));
+        let engine = GitReadEngine::new(
+            repo_did.clone(),
+            Arc::clone(&objects) as Arc<dyn GitObjectReader>,
+            Arc::clone(&meta) as Arc<dyn GitMetaReader>,
+        );
         let out = engine
             .list_languages(ListLanguagesParams {
                 refspec: Some("main".into()),
@@ -1536,4 +1502,10 @@ fn read_budgets_serde_defaults_and_null_timeouts() {
         cleared.tree_last_commit_timeout_micros,
         default.tree_last_commit_timeout_micros
     );
+
+    let wasm = ReadBudgets::wasm_fast_path();
+    assert_eq!(wasm.max_archive_bytes, 32 * 1024 * 1024);
+    assert!(wasm.max_blob_bytes <= default.max_blob_bytes);
+    assert!(wasm.max_diff_blob_bytes <= default.max_diff_blob_bytes);
+    assert!(wasm.max_object_cache_entries < default.max_object_cache_entries);
 }

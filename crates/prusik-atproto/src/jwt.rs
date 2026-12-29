@@ -241,13 +241,13 @@ impl ParsedServiceJwt {
     }
 
     /// Validates audience, time bounds (`skew=60s`, `exp-iat <= 300s`), `lxm`,
-    /// and `jti` (`1..=256` bytes), returning the validated `jti` string.
+    /// and `jti` (`1..=256` bytes), returning the validated `(jti, lxm)` pair.
     pub fn check_claims(
         &self,
         expected_audiences: &[&str],
         allowed_methods: &[&str],
         now_secs: i64,
-    ) -> Result<String, JwtError> {
+    ) -> Result<(String, Nsid), JwtError> {
         let aud_ok = expected_audiences.iter().any(|expected| {
             let expected_did = expected
                 .split_once('#')
@@ -278,13 +278,15 @@ impl ParsedServiceJwt {
             return Err(JwtError::IssuedInFuture { iat, now: now_secs });
         }
 
-        let lxm_str = self.claims.lxm.as_ref().map(Nsid::as_str);
-        if !lxm_str.is_some_and(|m| allowed_methods.contains(&m)) {
-            return Err(JwtError::MethodMismatch {
-                expected: allowed_methods.iter().map(|s| (*s).to_owned()).collect(),
-                actual: lxm_str.map(str::to_owned),
-            });
-        }
+        let lxm = match self.claims.lxm.as_ref() {
+            Some(nsid) if allowed_methods.contains(&nsid.as_str()) => nsid.clone(),
+            other => {
+                return Err(JwtError::MethodMismatch {
+                    expected: allowed_methods.iter().map(|s| (*s).to_owned()).collect(),
+                    actual: other.map(|m| m.as_str().to_owned()),
+                });
+            }
+        };
 
         let jti = self
             .claims
@@ -296,7 +298,7 @@ impl ParsedServiceJwt {
             return Err(JwtError::OversizedJti(jti.len()));
         }
 
-        Ok(jti.to_owned())
+        Ok((jti.to_owned(), lxm))
     }
 
     /// Cryptographically verifies the JWT signature against `key`.
@@ -328,7 +330,7 @@ pub async fn verify_service_jwt(
 ) -> Result<VerifiedServiceJwt, AtprotoError> {
     let parsed = parse_service_jwt(token)?;
     let now = cache.now_unix_seconds();
-    let jti = parsed.check_claims(expected_audiences, allowed_methods, now)?;
+    let (jti, lxm) = parsed.check_claims(expected_audiences, allowed_methods, now)?;
 
     let identity = cache.resolve(http, &parsed.claims.iss).await?;
     if parsed.verify_signature(&identity.signing_key).is_err() {
@@ -339,7 +341,7 @@ pub async fn verify_service_jwt(
     Ok(VerifiedServiceJwt {
         issuer: parsed.claims.iss,
         aud_did: parsed.claims.aud_did,
-        lxm: parsed.claims.lxm.unwrap(),
+        lxm,
         jti,
         exp: parsed.claims.exp,
     })
@@ -424,10 +426,8 @@ pub fn extract_auth_jwt(auth_header: &str, allow_basic: bool) -> Option<String> 
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use bytes::Bytes;
-    use http::{HeaderMap, StatusCode};
     use p256::ecdsa::signature::Signer as _;
-    use prusik_ports::{BoxFuture, HttpRequest, HttpResponse, ManualClock, PortError};
+    use prusik_ports::ManualClock;
     use serde_json::json;
     use url::Url;
 
@@ -453,8 +453,9 @@ mod tests {
         let jwt =
             mint_service_jwt(&k256_signer, ISS, KNOT, METHOD, "nonce-1", 1_000, 1_060).unwrap();
         let parsed = parse_service_jwt(jwt.as_str()).unwrap();
-        let jti = parsed.check_claims(&[KNOT], &[METHOD], 1_030).unwrap();
+        let (jti, lxm) = parsed.check_claims(&[KNOT], &[METHOD], 1_030).unwrap();
         assert_eq!(jti, "nonce-1");
+        assert_eq!(lxm.as_str(), METHOD);
 
         let k256_pub = PublicKey {
             codec: KeyCodec::Secp256k1,
@@ -622,46 +623,30 @@ mod tests {
 
     #[test]
     fn verify_service_jwt_refreshes_cache_once_on_key_rotation() {
-        struct RotatingHttp(Arc<Mutex<K256Signer>>);
-        impl HttpClient for RotatingHttp {
-            fn execute<'a>(
-                &'a self,
-                _req: HttpRequest,
-            ) -> BoxFuture<'a, Result<HttpResponse, PortError>> {
-                let mk = encode_multikey(
-                    KeyCodec::Secp256k1,
-                    &self.0.lock().unwrap().public_key_compressed(),
-                );
-                let body = serde_json::to_vec(&json!({
-                    "id": ISS,
-                    "verificationMethod": [{
-                        "id": format!("{ISS}#atproto"),
-                        "type": "Multikey",
-                        "publicKeyMultibase": mk
-                    }],
-                    "service": [{
-                        "id": "#atproto_pds",
-                        "type": "AtprotoPersonalDataServer",
-                        "serviceEndpoint": "https://pds.example.com"
-                    }]
-                }))
-                .unwrap();
-                Box::pin(async move {
-                    Ok(HttpResponse {
-                        status: StatusCode::OK,
-                        headers: HeaderMap::new(),
-                        body: Bytes::from(body),
-                    })
-                })
-            }
-        }
-
         let old_key = K256Signer::from_slice(&[20u8; 32]).unwrap();
         let new_key = K256Signer::from_slice(&[21u8; 32]).unwrap();
         let active_key = Arc::new(Mutex::new(old_key.clone()));
         let active_clone = Arc::clone(&active_key);
 
-        let http = RotatingHttp(active_clone);
+        let http = prusik_testutil::MockHttpClient::with_handler(move |_req| {
+            let mk = encode_multikey(
+                KeyCodec::Secp256k1,
+                &active_clone.lock().unwrap().public_key_compressed(),
+            );
+            Ok(prusik_testutil::ok_json_response(&json!({
+                "id": ISS,
+                "verificationMethod": [{
+                    "id": format!("{ISS}#atproto"),
+                    "type": "Multikey",
+                    "publicKeyMultibase": mk
+                }],
+                "service": [{
+                    "id": "#atproto_pds",
+                    "type": "AtprotoPersonalDataServer",
+                    "serviceEndpoint": "https://pds.example.com"
+                }]
+            })))
+        });
         let clock = Arc::new(ManualClock::new(1_030_000_000));
         let cache = IdentityCache::new(Url::parse("https://plc.directory").unwrap(), clock);
 

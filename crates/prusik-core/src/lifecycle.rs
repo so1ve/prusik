@@ -5,9 +5,8 @@ use bytes::Bytes;
 use prusik_atproto::{KeyCodec, multikey_secp256k1, prepare_repo_did, submit_plc_operation};
 use prusik_atrepo::{PushEventEdit, account_frame, push_event_frame};
 use prusik_ports::{
-    Clock, Entropy, FirehoseHub, HostedRepo, HttpClient, HttpRequest, ObjectStore, PortError,
-    PushCommitTx, RecordCommitTx, RecordWrite, RecordWriteKind, RefSnapshot, RefUpdate,
-    RegistryStore, RepoMetaStore, RepoPatch, Signer, SwapCondition,
+    HostedRepo, HttpRequest, PortError, PushCommitTx, RecordCommitTx, RecordWrite, RecordWriteKind,
+    RefSnapshot, RefUpdate, RepoPatch, SwapCondition,
 };
 use prusik_social::{
     ManifestMeta, ManifestRecord, ManifestSource, RefsRecord, git_refs_collection,
@@ -79,17 +78,7 @@ struct GitAuthProbeInput {
     repo: String,
 }
 
-impl<O, M, R, F, H, C, E, S> KnotService<O, M, R, F, H, C, E, S>
-where
-    O: ObjectStore,
-    M: RepoMetaStore,
-    R: RegistryStore,
-    F: FirehoseHub,
-    H: HttpClient,
-    C: Clock,
-    E: Entropy,
-    S: Signer,
-{
+impl KnotService {
     // -----------------------------------------------------------------------
     // Storage quota enforcement & usage sync
     // -----------------------------------------------------------------------
@@ -148,11 +137,29 @@ where
     /// Best-effort sync of a repository's exact [`StorageUsage::total_bytes`]
     /// into [`RegistryStore::update_repo_storage_bytes`].
     pub(crate) async fn sync_repo_storage_bytes(&self, repo: &RepoDid) {
-        if let Ok(usage) = self.meta.storage_usage(repo).await {
-            let _ = self
-                .registry
-                .update_repo_storage_bytes(repo, usage.total_bytes())
-                .await;
+        match self.meta.storage_usage(repo).await {
+            Ok(usage) => {
+                if let Err(err) = self
+                    .registry
+                    .update_repo_storage_bytes(repo, usage.total_bytes())
+                    .await
+                    && !matches!(err, PortError::Unsupported(_))
+                {
+                    tracing::warn!(
+                        repo = %repo,
+                        error = %err,
+                        "failed to sync repo storage bytes to registry"
+                    );
+                }
+            }
+            Err(PortError::Unsupported(_)) => {}
+            Err(err) => {
+                tracing::warn!(
+                    repo = %repo,
+                    error = %err,
+                    "failed to read repo storage usage for registry sync"
+                );
+            }
         }
     }
 
@@ -281,7 +288,7 @@ where
                     Ok(Some(reservation)) if reservation.owner == auth.issuer => {
                         let identity = self
                             .identities
-                            .refresh(&self.http, &AccountDid::from(&did))
+                            .refresh(self.http.as_ref(), &AccountDid::from(&did))
                             .await
                             .map_err(|err| {
                                 CoreError::new(WireError::invalid_request(format!(
@@ -379,7 +386,13 @@ where
 
         self.registry.register_repo(hosted.clone()).await?;
         if let Err(err) = self.meta.create_repo(hosted.clone()).await {
-            let _ = self.registry.delete_repo(&repo_did).await;
+            if let Err(rollback_err) = self.registry.delete_repo(&repo_did).await {
+                tracing::warn!(
+                    repo = %repo_did,
+                    error = %rollback_err,
+                    "failed to roll back registry entry after meta.create_repo error"
+                );
+            }
             return Err(CoreError::from(err));
         }
 
@@ -521,30 +534,45 @@ where
         if hosted.visibility == Visibility::Private {
             self.notify_space_deleted(&hosted.did).await;
         }
-        let _ = self.meta.delete_repo(&hosted.did).await;
-        let _ = self
+        match self.meta.delete_repo(&hosted.did).await {
+            Ok(()) | Err(PortError::NotFound(_)) => {}
+            Err(err) => return Err(CoreError::from(err)),
+        }
+        if let Err(err) = self
             .registry
             .update_repo_storage_bytes(&hosted.did, 0)
-            .await;
+            .await
+            && !matches!(err, PortError::Unsupported(_))
+        {
+            tracing::warn!(
+                repo = %hosted.did,
+                error = %err,
+                "failed to zero repo storage bytes before deleting registry entry"
+            );
+        }
         self.registry.delete_repo(&hosted.did).await?;
 
         if hosted.visibility == Visibility::Public {
             let time = self.now_rfc3339();
             let rev = self.next_tid_after(prev_rev);
-            if let Ok(frame) = account_frame(0, hosted.did.as_str(), false, Some("deleted"), &time)
-            {
-                let _ = self
-                    .firehose
-                    .deliver_public_frame(&hosted.did, &rev, Bytes::from(frame))
-                    .await;
-            }
+            self.deliver_public_frame_best_effort(
+                &hosted.did,
+                &rev,
+                "account(deleted)",
+                account_frame(0, hosted.did.as_str(), false, Some("deleted"), &time),
+            )
+            .await;
         }
 
         Ok(CoreResponse::ok_json(&serde_json::json!({})))
     }
 
     async fn ensure_owner_pds_declaration_absent(&self, repo: &HostedRepo) -> CoreResult<()> {
-        let Ok(identity) = self.identities.resolve(&self.http, &repo.owner).await else {
+        let Ok(identity) = self
+            .identities
+            .resolve(self.http.as_ref(), &repo.owner)
+            .await
+        else {
             // If owner DID cannot be resolved, allow deletion rather than
             // wedging permanently.
             return Ok(());
@@ -760,24 +788,25 @@ where
         if hosted.visibility == Visibility::Public {
             let push_rev = self.next_tid();
             let time = self.now_rfc3339();
-            if let Ok(frame) = push_event_frame(
-                0,
-                repo_did.as_str(),
-                auth.issuer.as_str(),
-                &[PushEventEdit {
-                    name: ref_name.into_string(),
-                    old: Some(old_oid.to_hex()),
-                    new: None,
-                }],
-                &time,
-                None,
-                self.signer.as_ref(),
-            ) {
-                let _ = self
-                    .firehose
-                    .deliver_public_frame(&repo_did, &push_rev, Bytes::from(frame))
-                    .await;
-            }
+            self.deliver_public_frame_best_effort(
+                &repo_did,
+                &push_rev,
+                "pushEvent",
+                push_event_frame(
+                    0,
+                    repo_did.as_str(),
+                    auth.issuer.as_str(),
+                    &[PushEventEdit {
+                        name: ref_name.into_string(),
+                        old: Some(old_oid.to_hex()),
+                        new: None,
+                    }],
+                    &time,
+                    None,
+                    self.signer.as_ref(),
+                ),
+            )
+            .await;
         }
 
         Ok(CoreResponse::ok_json(&serde_json::json!({})))

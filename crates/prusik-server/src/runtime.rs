@@ -10,25 +10,40 @@ use prusik_ports::{BoxFuture, Clock, Entropy, HttpClient, HttpRequest, HttpRespo
 use url::{Host, Url};
 
 /// Returns `true` if `ip` belongs to a non-public, loopback, link-local,
-/// RFC1918, CGNAT, documentation, multicast, or cloud metadata address range.
+/// RFC1918, CGNAT, documentation, multicast, transition, or cloud metadata
+/// address range (kept in prefix-for-prefix parity with `worker/src/ssrf.ts`).
 pub fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_blocked_v4(v4),
-        IpAddr::V6(v6) => match embedded_ipv4(v6) {
-            Some(v4) => is_blocked_v4(v4),
-            None => {
-                let seg = v6.segments();
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    || (seg[0] & 0xfe00) == 0xfc00
-                    || (seg[0] & 0xffc0) == 0xfe80
-                    || (seg[0] == 0x2001 && seg[1] == 0x0db8)
-                    || (seg[0] == 0x2001 && seg[1] == 0x0000)
-                    || (seg[0] == 0x0100 && seg[1..4] == [0, 0, 0])
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_blocked_v4(v4);
             }
-        },
+            is_non_public_v6(v6)
+        }
     }
+}
+
+fn is_non_public_v6(v6: Ipv6Addr) -> bool {
+    let seg = v6.segments();
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast() // ff00::/8
+        || seg[0..6] == [0, 0, 0, 0, 0, 0] // ::/96 (::, ::1, deprecated IPv4-compatible)
+        || seg[0..6] == [0, 0, 0, 0, 0xffff, 0] // ::ffff:0:0:0/96 (RFC 2765 SIIT IPv4-translated)
+        || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0]) // 64:ff9b::/96 (RFC 6052 NAT64 well-known)
+        || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001) // 64:ff9b:1::/48 (RFC 8215 NAT64 local-use)
+        || (seg[0] == 0x0100 && seg[1..4] == [0, 0, 0]) // 100::/64 (RFC 6666 discard-only)
+        || (seg[0] == 0x2001 && seg[1] == 0x0000) // 2001::/32 (RFC 4380 Teredo)
+        || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0x0000) // 2001:2::/48 (RFC 5180 benchmarking)
+        || (seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0010) // 2001:10::/28 (RFC 4843 ORCHID)
+        || (seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0020) // 2001:20::/28 (RFC 7343 ORCHIDv2)
+        || (seg[0] == 0x2001 && seg[1] == 0x0db8) // 2001:db8::/32 (RFC 3849 documentation)
+        || seg[0] == 0x2002 // 2002::/16 (RFC 3056 6to4)
+        || (seg[0] == 0x3fff && (seg[1] & 0xf000) == 0x0000) // 3fff::/20 (RFC 9637 documentation)
+        || (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 (RFC 4193 unique local)
+        || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 (RFC 4291 link-local)
+        || (seg[0] & 0xffc0) == 0xfec0 // fec0::/10 (RFC 3879 deprecated site-local)
 }
 
 fn is_blocked_v4(v4: Ipv4Addr) -> bool {
@@ -45,39 +60,6 @@ fn is_blocked_v4(v4: Ipv4Addr) -> bool {
         || (octets[0] == 100 && (64..=127).contains(&octets[1]))
         || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
         || (octets[0] == 198 && (18..=19).contains(&octets[1]))
-}
-
-fn embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
-    if let Some(mapped) = v6.to_ipv4_mapped() {
-        return Some(mapped);
-    }
-    let seg = v6.segments();
-    // Deprecated IPv4-compatible IPv6 (::a.b.c.d) excluding :: and ::1
-    if seg[0..6] == [0, 0, 0, 0, 0, 0] && (seg[6] != 0 || seg[7] > 1) {
-        return Some(Ipv4Addr::new(
-            (seg[6] >> 8) as u8,
-            seg[6] as u8,
-            (seg[7] >> 8) as u8,
-            seg[7] as u8,
-        ));
-    }
-    if seg[0] == 0x2002 {
-        return Some(Ipv4Addr::new(
-            (seg[1] >> 8) as u8,
-            seg[1] as u8,
-            (seg[2] >> 8) as u8,
-            seg[2] as u8,
-        ));
-    }
-    if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0] {
-        return Some(Ipv4Addr::new(
-            (seg[6] >> 8) as u8,
-            seg[6] as u8,
-            (seg[7] >> 8) as u8,
-            seg[7] as u8,
-        ));
-    }
-    None
 }
 
 #[derive(Debug)]
@@ -190,7 +172,7 @@ fn map_reqwest_err(err: &reqwest::Error) -> PortError {
 impl HttpClient for ReqwestHttpClient {
     fn execute<'a>(&'a self, req: HttpRequest) -> BoxFuture<'a, Result<HttpResponse, PortError>> {
         let client = self.client.clone();
-        let limit = self.max_response_bytes;
+        let limit = req.max_response_bytes.unwrap_or(self.max_response_bytes);
         let guard = self.block_private_addresses;
         Box::pin(async move {
             if !matches!(req.url.scheme(), "http" | "https") {
@@ -240,7 +222,7 @@ impl Clock for SystemClock {
     fn now_unix_micros(&self) -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_micros() as u64
     }
 }
@@ -271,15 +253,96 @@ mod tests {
             "::1",
             "::ffff:127.0.0.1",
             "::127.0.0.1",
-            "2001:db8::1",
-            "fd00::1",
-            "fe80::1",
+            "::1.1.1.1",
+            // Newly synced IPv6 prefixes matching worker/src/ssrf.ts:
+            "::ffff:0:0:1",      // ::ffff:0:0:0/96 (RFC 2765 SIIT)
+            "64:ff9b::1.1.1.1",  // 64:ff9b::/96 (RFC 6052 NAT64 well-known)
+            "64:ff9b:1::1",      // 64:ff9b:1::/48 (RFC 8215 NAT64 local-use)
+            "100::1",            // 100::/64 (RFC 6666 discard-only)
+            "2001::1",           // 2001::/32 (RFC 4380 Teredo)
+            "2001:2::1",         // 2001:2::/48 (RFC 5180 benchmarking)
+            "2001:2:0:ffff::1",  // 2001:2::/48 upper bound
+            "2001:10::1",        // 2001:10::/28 (RFC 4843 ORCHID)
+            "2001:1f:ffff::1",   // 2001:10::/28 upper bound
+            "2001:20::1",        // 2001:20::/28 (RFC 7343 ORCHIDv2)
+            "2001:2f:ffff::1",   // 2001:20::/28 upper bound
+            "2001:db8::1",       // 2001:db8::/32 (RFC 3849 documentation)
+            "2002:0101:0101::1", // 2002::/16 (RFC 3056 6to4)
+            "3fff::1",           // 3fff::/20 (RFC 9637 documentation)
+            "3fff:0fff:ffff::1", // 3fff::/20 upper bound
+            "fd00::1",           // fc00::/7 (ULA)
+            "fe80::1",           // fe80::/10 (link-local)
+            "fec0::1",           // fec0::/10 (RFC 3879 deprecated site-local)
+            "feff:ffff::1",      // fec0::/10 upper bound
+            "ff02::1",           // ff00::/8 (multicast)
         ] {
             assert!(is_blocked_ip(blocked.parse().unwrap()), "{blocked}");
         }
-        for allowed in ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"] {
+        for allowed in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "::ffff:1.1.1.1",
+            "2606:4700:4700::1111",
+            "2001:2:1::1",
+            "2001:30::1",
+            "3fff:1000::1",
+        ] {
             assert!(!is_blocked_ip(allowed.parse().unwrap()), "{allowed}");
         }
+    }
+
+    #[tokio::test]
+    async fn reqwest_client_honors_per_request_max_response_bytes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf).await;
+                let payload = "x".repeat(32);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = ReqwestHttpClient::new(HttpLimits {
+            max_response_bytes: 16,
+            block_private_addresses: false,
+            ..HttpLimits::default()
+        })
+        .unwrap();
+        let url = Url::parse(&format!("http://{addr}/pack")).unwrap();
+
+        // Default limit (16 bytes) rejects the 32-byte body.
+        let err_default = client
+            .execute(HttpRequest::get(url.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(err_default, PortError::TooLarge { limit: 16 });
+
+        // Per-request override raises the cap to 64 bytes -> succeeds.
+        let ok = client
+            .execute(HttpRequest::get(url.clone()).with_max_response_bytes(64))
+            .await
+            .unwrap();
+        assert_eq!(ok.body.len(), 32);
+
+        // Per-request override can also tighten the cap below default.
+        let err_tight = client
+            .execute(HttpRequest::get(url).with_max_response_bytes(8))
+            .await
+            .unwrap_err();
+        assert_eq!(err_tight, PortError::TooLarge { limit: 8 });
+
+        server.await.unwrap();
     }
 
     #[tokio::test]

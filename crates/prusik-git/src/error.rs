@@ -48,14 +48,42 @@ impl From<GitError> for WireError {
         match err {
             GitError::LimitExceeded(e) => Self::request_too_large(e.to_string()),
             GitError::Port(e) => e.into(),
-            GitError::Protocol(msg)
-            | GitError::Pack(msg)
-            | GitError::CorruptObject { message: msg, .. } => Self::invalid_request(msg),
+            GitError::Protocol(msg) | GitError::Pack(msg) => Self::invalid_request(msg),
+            e @ GitError::CorruptObject { .. } => Self::internal(e.to_string()),
             e @ (GitError::ChecksumMismatch { .. }
             | GitError::MissingDeltaBase(_)
             | GitError::MissingObject(_)
             | GitError::ObjectTypeMismatch { .. }
             | GitError::UnsupportedObjectFormat { .. }) => Self::invalid_request(e.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use http::StatusCode;
+
+    use super::*;
+
+    #[test]
+    fn corrupt_object_maps_to_internal_preserving_oid_while_protocol_stays_bad_request() {
+        let oid = Oid::from_hex("0123456789abcdef0123456789abcdef01234567").unwrap();
+        let corrupt = WireError::from(GitError::CorruptObject {
+            oid: Some(oid),
+            message: "bad tree header".into(),
+        });
+        assert_eq!(corrupt.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(corrupt.error.as_ref(), "InternalError");
+        assert!(corrupt.message.contains("corrupt git object"));
+        assert!(corrupt.message.contains(&oid.to_hex()));
+        assert!(corrupt.message.contains("bad tree header"));
+
+        let proto = WireError::from(GitError::Protocol("bad pkt".into()));
+        assert_eq!(proto.status, StatusCode::BAD_REQUEST);
+        assert_eq!(proto.error.as_ref(), "InvalidRequest");
+
+        let pack = WireError::from(GitError::Pack("truncated".into()));
+        assert_eq!(pack.status, StatusCode::BAD_REQUEST);
+        assert_eq!(pack.error.as_ref(), "InvalidRequest");
     }
 }

@@ -3,7 +3,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
-use prusik_ports::{Clock, CommitGraphQuery, GitMetaReader, GitObjectReader};
+use prusik_ports::{Clock, CommitGraphQuery};
 use prusik_types::{Oid, RepoPath};
 
 use crate::error::ReadsError;
@@ -208,9 +208,9 @@ impl HistoryCache {
         }
     }
 
-    pub(crate) async fn commit_lite<R: GitObjectReader, M: GitMetaReader>(
+    pub(crate) async fn commit_lite(
         &mut self,
-        engine: &GitReadEngine<R, M>,
+        engine: &GitReadEngine,
         oid: Oid,
     ) -> Result<CommitLite, ReadsError> {
         if let Some(cached) = self.commits.get(&oid) {
@@ -237,9 +237,9 @@ impl HistoryCache {
         Ok(lite)
     }
 
-    pub(crate) async fn load_tree<R: GitObjectReader, M: GitMetaReader>(
+    pub(crate) async fn load_tree(
         &mut self,
-        engine: &GitReadEngine<R, M>,
+        engine: &GitReadEngine,
         oid: Oid,
     ) -> Result<&Tree, ReadsError> {
         if !self.trees.contains_key(&oid) {
@@ -252,9 +252,9 @@ impl HistoryCache {
         Ok(self.trees.get(&oid).expect("just inserted"))
     }
 
-    pub(crate) async fn resolve_dir<R: GitObjectReader, M: GitMetaReader>(
+    pub(crate) async fn resolve_dir(
         &mut self,
-        engine: &GitReadEngine<R, M>,
+        engine: &GitReadEngine,
         root: Oid,
         dir: Option<&RepoPath>,
     ) -> Result<Option<Oid>, ReadsError> {
@@ -302,11 +302,7 @@ fn stale_cursor_err() -> ReadsError {
     )
 }
 
-impl<R, M> GitReadEngine<R, M>
-where
-    R: GitObjectReader,
-    M: GitMetaReader,
-{
+impl GitReadEngine {
     /// Lists directory entries at `(ref, path)` with modes, blob sizes, and
     /// budgeted `lastCommit` attribution for each entry and for the directory
     /// itself (`org.tangled.git.getTree`).

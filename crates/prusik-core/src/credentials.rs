@@ -6,10 +6,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use http::header;
 use prusik_atproto::{multikey_secp256k1, sign_es256k_jwt, verify_secp256k1};
-use prusik_ports::{
-    Clock, Entropy, FirehoseHub, HttpClient, KeyReservation, ObjectStore, PortError, RegistryStore,
-    RepoMetaStore, Signer,
-};
+use prusik_ports::{KeyReservation, PortError};
 use prusik_types::{AccountDid, Nsid, RepoDid, RepoRkey, ServiceDid, WireError, lowercase_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -222,17 +219,7 @@ fn parse_did_service(raw: &str) -> CoreResult<(ServiceDid, Option<String>)> {
     }
 }
 
-impl<O, M, R, F, H, C, E, S> KnotService<O, M, R, F, H, C, E, S>
-where
-    O: ObjectStore,
-    M: RepoMetaStore,
-    R: RegistryStore,
-    F: FirehoseHub,
-    H: HttpClient,
-    C: Clock,
-    E: Entropy,
-    S: Signer,
-{
+impl KnotService {
     /// `POST /xrpc/org.tangled.repo.reserveKey`
     pub(crate) async fn reserve_key(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let auth = self
@@ -286,7 +273,7 @@ where
             expires_at: now.saturating_add_secs(RESERVATION_TTL_SECS),
         };
         self.registry
-            .put_reservation(reservation)
+            .put_reservation(reservation, now)
             .await
             .map_err(|err| match err {
                 PortError::AlreadyExists(msg) => CoreError::new(WireError::conflict(msg)),

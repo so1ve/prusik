@@ -25,7 +25,7 @@ pub use delta::{apply_delta, encode_copy_insert_delta};
 pub use error::GitError;
 pub use filter::{FetchFilter, NormalizedFilter};
 pub use graph::{ancestry_reaches, ancestry_reaches_with_reader};
-pub use hash::{PackHasher, compute_object_oid, try_compute_object_oid};
+pub use hash::{PackHasher, try_compute_object_oid};
 pub use pack::{
     IngestedPack, PACK_MAGIC, PACK_VERSION, RawEntryKind, UnpackedObject, compress_entry,
     decode_entry_header, empty_pack, encode_entry_header, encode_ofs_delta_offset,
@@ -34,8 +34,8 @@ pub use pack::{
 };
 pub use pkt::{
     DELIM_PKT, FLUSH_PKT, MAX_PKT_DATA, MAX_PKT_LEN, MAX_SIDEBAND_DATA, PktLine, RESPONSE_END_PKT,
-    SidebandChannel, parse_pkt_lines, parse_sideband, write_band, write_band_chunks, write_data,
-    write_delim, write_flush, write_response_end, write_str,
+    SidebandChannel, parse_pkt_lines, parse_sideband, truncate_utf8, write_band, write_band_chunks,
+    write_data, write_delim, write_flush, write_line_truncated, write_response_end, write_str,
 };
 pub use reader::{
     DEFAULT_COALESCE_GAP_BYTES, DEFAULT_MAX_COALESCE_SPAN_BYTES, PackObjectReader, coalesce_ranges,

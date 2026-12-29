@@ -4,273 +4,39 @@
 //! Axum HTTP/WS + `prusik-core` + `prusik-git` + `prusik-reads` +
 //! `prusik-social` + `prusik-lfs`).
 
-use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::Router;
-use axum::body::Body;
-use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
-use axum::extract::{Request, State};
-use axum::response::{IntoResponse, Response};
-use axum::routing::get;
-use bytes::Bytes;
-use http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use http::{StatusCode, header};
 use prusik_atproto::{K256Signer, mint_service_jwt};
 use prusik_atrepo::{Ipld, decode_car, decode_frame};
-use prusik_core::{
-    CoreRequest, CoreResponse, FirehoseReplayOutcome, KnotConfig, KnotService,
-    parse_firehose_cursor, stamp_frame_seq,
-};
-use prusik_ports::{
-    BoxFuture, FirehoseHub, GitMetaReader, HttpClient, HttpRequest, HttpResponse, PortError,
-};
-use prusik_server::{
-    NativeKnot, ObjectStoreAdapter, OsEntropy, SqliteFirehoseHub, SqliteRegistryStore,
-    SqliteRepoMetaStore, SystemClock, router as native_router,
-};
+use prusik_core::KnotConfig;
+use prusik_ports::{FirehoseHub, GitMetaReader, HttpClient};
+use prusik_server::{NativeKnot, ObjectStoreAdapter, router as native_router};
+use prusik_testutil::MockHttpClient;
 use prusik_types::{
-    AccountDid, AdmissionPolicy, ObjectFormat, RepoDid, Sha256Digest, WireError, lowercase_hex,
+    AccountDid, AdmissionPolicy, ObjectFormat, RepoDid, Sha256Digest, lowercase_hex,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::oneshot;
 use url::Url;
 
 // ---------------------------------------------------------------------------
-// Test DID/PLC mock HttpClient + real SQLite/LocalFS/Axum test server harness
+// Real SQLite/LocalFS/Axum test server harness (with shared MockHttpClient)
 // ---------------------------------------------------------------------------
-
-#[derive(Default)]
-struct MockDidHttp {
-    did_docs: Mutex<HashMap<String, Vec<u8>>>,
-    pds_declarations: Mutex<HashSet<String>>,
-}
-
-impl MockDidHttp {
-    fn register_actor(&self, did: &str, handle: &str, signer: &K256Signer) {
-        let doc = serde_json::to_vec(&json!({
-            "id": did,
-            "alsoKnownAs": [format!("at://{handle}")],
-            "verificationMethod": [{
-                "id": format!("{did}#atproto"),
-                "type": "Multikey",
-                "controller": did,
-                "publicKeyMultibase": signer.multikey()
-            }],
-            "service": [{
-                "id": "#atproto_pds",
-                "type": "AtprotoPersonalDataServer",
-                "serviceEndpoint": "https://pds.example.test"
-            }]
-        }))
-        .unwrap();
-        self.did_docs.lock().unwrap().insert(did.to_owned(), doc);
-    }
-}
-
-impl HttpClient for MockDidHttp {
-    fn execute<'a>(&'a self, req: HttpRequest) -> BoxFuture<'a, Result<HttpResponse, PortError>> {
-        let url_str = req.url.as_str().to_owned();
-        let path = req.url.path().to_owned();
-        let did_key = path.trim_start_matches('/').to_owned();
-        if let Some(doc) = self.did_docs.lock().unwrap().get(&did_key).cloned() {
-            return Box::pin(async move {
-                Ok(HttpResponse {
-                    status: StatusCode::OK,
-                    headers: HeaderMap::new(),
-                    body: Bytes::from(doc),
-                })
-            });
-        }
-        if path == "/xrpc/com.atproto.repo.getRecord" {
-            let exists = self.pds_declarations.lock().unwrap().contains(&url_str);
-            let status = if exists {
-                StatusCode::OK
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            return Box::pin(async move {
-                Ok(HttpResponse {
-                    status,
-                    headers: HeaderMap::new(),
-                    body: Bytes::from_static(b"{}"),
-                })
-            });
-        }
-        Box::pin(async {
-            Ok(HttpResponse {
-                status: StatusCode::NOT_FOUND,
-                headers: HeaderMap::new(),
-                body: Bytes::new(),
-            })
-        })
-    }
-}
-
-type E2eKnotService = KnotService<
-    ObjectStoreAdapter,
-    SqliteRepoMetaStore,
-    SqliteRegistryStore,
-    SqliteFirehoseHub,
-    MockDidHttp,
-    SystemClock,
-    OsEntropy,
-    K256Signer,
->;
-
-struct E2eState {
-    service: Arc<E2eKnotService>,
-    meta: Arc<SqliteRepoMetaStore>,
-    firehose: Arc<SqliteFirehoseHub>,
-}
-
-fn build_e2e_router(state: Arc<E2eState>) -> Router {
-    Router::new()
-        .route(
-            "/xrpc/com.atproto.sync.subscribeRepos",
-            get(e2e_subscribe_repos).fallback(e2e_http_fallback),
-        )
-        .fallback(e2e_http_fallback)
-        .with_state(state)
-}
-
-fn to_axum_response(resp: CoreResponse) -> Response {
-    let mut builder = Response::builder().status(resp.status);
-    if let Some(headers) = builder.headers_mut() {
-        *headers = resp.headers;
-    }
-    builder
-        .body(Body::from(resp.body))
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-}
-
-async fn e2e_http_fallback(State(state): State<Arc<E2eState>>, req: Request) -> Response {
-    let (parts, body) = req.into_parts();
-    let body_bytes = match axum::body::to_bytes(body, 64 * 1024 * 1024).await {
-        Ok(b) => b,
-        Err(err) => {
-            let mut resp = CoreResponse::wire_error(&WireError::request_too_large(err.to_string()));
-            resp.headers.insert(
-                header::ACCESS_CONTROL_ALLOW_ORIGIN,
-                HeaderValue::from_static("*"),
-            );
-            return to_axum_response(resp);
-        }
-    };
-    let core_req = CoreRequest {
-        method: parts.method,
-        path: parts.uri.path().to_owned(),
-        query: parts.uri.query().map(str::to_owned),
-        headers: parts.headers,
-        body: body_bytes,
-    };
-    to_axum_response(state.service.handle_http(core_req).await)
-}
-
-async fn e2e_subscribe_repos(
-    State(state): State<Arc<E2eState>>,
-    uri: Uri,
-    ws: WebSocketUpgrade,
-) -> Response {
-    let raw_cursor = uri.query().and_then(|q| {
-        url::form_urlencoded::parse(q.as_bytes())
-            .find(|(k, _)| k == "cursor")
-            .map(|(_, v)| v.into_owned())
-    });
-    let cursor = match parse_firehose_cursor(raw_cursor.as_deref()) {
-        Ok(c) => c,
-        Err(err) => return to_axum_response(CoreResponse::core_error(err)),
-    };
-    let live_rx = state.firehose.subscribe();
-    ws.on_upgrade(move |socket| drive_ws(socket, state, cursor, live_rx))
-}
-
-async fn drive_ws(
-    mut socket: WebSocket,
-    state: Arc<E2eState>,
-    cursor: Option<i64>,
-    mut live_rx: broadcast::Receiver<prusik_ports::FirehoseFrame>,
-) {
-    let mut last_seq = cursor.unwrap_or(0);
-    if let Some(c) = cursor {
-        match state.service.subscribe_replay_frames(Some(c), 1000).await {
-            Ok(FirehoseReplayOutcome::FutureCursor(err_frame)) => {
-                let _ = socket.send(Message::Binary(err_frame)).await;
-                let _ = socket
-                    .send(Message::Close(Some(CloseFrame {
-                        code: 1008,
-                        reason: Utf8Bytes::from_static("FutureCursor"),
-                    })))
-                    .await;
-                return;
-            }
-            Ok(FirehoseReplayOutcome::LiveOnly) => {}
-            Ok(FirehoseReplayOutcome::Replay { info_frame, frames }) => {
-                if let Some(info) = info_frame
-                    && socket.send(Message::Binary(info)).await.is_err()
-                {
-                    return;
-                }
-                for frame in frames {
-                    last_seq = frame.seq;
-                    if socket.send(Message::Binary(frame.bytes)).await.is_err() {
-                        return;
-                    }
-                }
-            }
-            Err(_) => return,
-        }
-    }
-    loop {
-        tokio::select! {
-            recv = live_rx.recv() => {
-                match recv {
-                    Ok(frame) => {
-                        if frame.seq <= last_seq {
-                            continue;
-                        }
-                        if let Ok(stamped) = stamp_frame_seq(&frame.bytes, frame.seq) {
-                            last_seq = frame.seq;
-                            if socket.send(Message::Binary(stamped)).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            inbound = socket.recv() => {
-                match inbound {
-                    Some(Ok(Message::Ping(p))) => {
-                        if socket.send(Message::Pong(p)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Text(t))) if t.as_str() == "ping" => {
-                        if socket.send(Message::Text(Utf8Bytes::from_static("pong"))).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                    _ => {}
-                }
-            }
-        }
-    }
-}
 
 struct E2eServer {
     _data_dir: TempDir,
     addr: SocketAddr,
     base_url: String,
     knot_did: String,
-    state: Arc<E2eState>,
+    knot: Arc<NativeKnot>,
     http: reqwest::Client,
     alice: AccountDid,
     alice_signer: K256Signer,
@@ -298,11 +64,23 @@ impl E2eServer {
         let alice_signer = K256Signer::from_slice(&[0x11u8; 32]).unwrap();
         let bob = AccountDid::new("did:plc:bobe2e1234567890abcdefgh").unwrap();
         let bob_signer = K256Signer::from_slice(&[0x22u8; 32]).unwrap();
-        let knot_signer = Arc::new(K256Signer::from_slice(&[0x77u8; 32]).unwrap());
+        let knot_signer = K256Signer::from_slice(&[0x77u8; 32]).unwrap();
 
-        let mock_http = Arc::new(MockDidHttp::default());
-        mock_http.register_actor(alice.as_str(), "alice.example.test", &alice_signer);
-        mock_http.register_actor(bob.as_str(), "bob.example.test", &bob_signer);
+        let mock_http = Arc::new(MockHttpClient::new());
+        mock_http.register_did_actor(
+            alice.as_str(),
+            "alice.example.test",
+            &alice_signer.multikey(),
+            Some("https://pds.example.test"),
+            None,
+        );
+        mock_http.register_did_actor(
+            bob.as_str(),
+            "bob.example.test",
+            &bob_signer.multikey(),
+            Some("https://pds.example.test"),
+            None,
+        );
 
         let mut config = KnotConfig::new("knot.e2e.test", Url::parse(&base_url).unwrap());
         config.plc_url = "local".to_owned();
@@ -310,34 +88,21 @@ impl E2eServer {
         config.admission = AdmissionPolicy::Open;
         config.admins = vec![alice.clone()];
 
-        let objects =
-            Arc::new(ObjectStoreAdapter::local_fs(data_dir.path().join("objects")).unwrap());
-        let meta = Arc::new(SqliteRepoMetaStore::open(data_dir.path()).unwrap());
-        let registry = Arc::new(SqliteRegistryStore::open(data_dir.path()).unwrap());
-        let firehose = Arc::new(SqliteFirehoseHub::open(data_dir.path()).unwrap());
-
-        let service = Arc::new(
-            KnotService::new(
+        let objects = ObjectStoreAdapter::local_fs(data_dir.path().join("objects")).unwrap();
+        let knot = Arc::new(
+            NativeKnot::open_with_http(
                 config,
+                data_dir.path(),
                 objects,
-                Arc::clone(&meta),
-                registry,
-                Arc::clone(&firehose),
-                mock_http,
-                Arc::new(SystemClock),
-                Arc::new(OsEntropy),
+                mock_http as Arc<dyn HttpClient>,
                 knot_signer,
             )
-            .unwrap(),
+            .unwrap()
+            .with_max_body_bytes(64 * 1024 * 1024),
         );
-        let knot_did = service.knot_id().as_str().to_owned();
-        let state = Arc::new(E2eState {
-            service,
-            meta,
-            firehose,
-        });
+        let knot_did = knot.service.knot_id().as_str().to_owned();
 
-        let app = build_e2e_router(Arc::clone(&state));
+        let app = native_router(Arc::clone(&knot));
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
             let _ = axum::serve(listener, app)
@@ -352,7 +117,7 @@ impl E2eServer {
             addr,
             base_url,
             knot_did,
-            state,
+            knot,
             http: reqwest::Client::new(),
             alice,
             alice_signer,
@@ -1519,7 +1284,7 @@ async fn pds_social_submit_patch_and_live_ws_firehose_end_to_end() {
     // Verify keep refs are pinned in RepoMetaStore AND hidden from real `git
     // ls-remote`
     let did_typed = RepoDid::new(&repo_did).unwrap();
-    let snap = srv.state.meta.list_refs(&did_typed).await.unwrap();
+    let snap = srv.knot.meta.list_refs(&did_typed).await.unwrap();
     assert_eq!(snap.refs.keys().filter(|r| r.is_keep()).count(), 2);
     let ls_remote = git_ok(work.path(), &["ls-remote", &srv.anon_git_url(&repo_did)]);
     assert!(!ls_remote.contains("refs/tngl/"));
@@ -1563,7 +1328,7 @@ async fn pds_social_submit_patch_and_live_ws_firehose_end_to_end() {
     // body["seq"]!
     let mut live_seqs = Vec::new();
     let mut live_types = Vec::new();
-    let expected_latest = srv.state.firehose.latest_seq().await.unwrap();
+    let expected_latest = srv.knot.firehose.latest_seq().await.unwrap();
     assert!(
         expected_latest >= 10,
         "expected >=10 frames, got {expected_latest}"
@@ -1720,7 +1485,7 @@ async fn private_repo_zero_leak_with_real_git_and_ws_firehose() {
     let pub_did = srv
         .create_repo("public-sentinel", false, "pub-sentinel")
         .await;
-    let total_seq = srv.state.firehose.latest_seq().await.unwrap();
+    let total_seq = srv.knot.firehose.latest_seq().await.unwrap();
     assert!(total_seq >= 4);
 
     // Verify EVERY frame on live WS belongs strictly to pub_did — ZERO priv_did

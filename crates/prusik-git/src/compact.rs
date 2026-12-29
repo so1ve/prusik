@@ -176,7 +176,7 @@ pub async fn compact_packs(
     let format = reader.format();
     let limits = reader.limits();
 
-    let all_packs = reader.meta().list_packs(reader.repo()).await?;
+    let all_packs = reader.meta().list_pack_headers(reader.repo()).await?;
     let mut retire_pack_ids = Vec::new();
     let mut active_pack_objects = 0u64;
     for pack in all_packs {

@@ -4,7 +4,7 @@ use std::fmt::Write;
 use prusik_ports::RefSnapshot;
 use prusik_types::{ObjectFormat, ObjectKind, Oid, RefName};
 
-use super::{parse_typed_oid, sanitize_report_text, trim_lf};
+use super::{parse_typed_oid, sanitize_report_text, sanitize_truncated, trim_lf};
 use crate::error::GitError;
 use crate::filter::FetchFilter;
 use crate::pkt::{self, PktLine, SidebandChannel};
@@ -428,11 +428,10 @@ pub fn format_ls_refs_response(
             if req.symrefs {
                 let _ = write!(line, " symref-target:{head_ref}");
             }
-            line.push('\n');
-            pkt::write_str(&mut out, &line).expect("HEAD line fits");
+            pkt::write_line_truncated(&mut out, &line);
         } else if req.unborn {
-            let line = format!("unborn HEAD symref-target:{head_ref}\n");
-            pkt::write_str(&mut out, &line).expect("unborn HEAD line fits");
+            let line = format!("unborn HEAD symref-target:{head_ref}");
+            pkt::write_line_truncated(&mut out, &line);
         }
     }
 
@@ -461,8 +460,7 @@ pub fn format_ls_refs_response(
         {
             let _ = write!(line, " peeled:{peeled_oid}");
         }
-        line.push('\n');
-        pkt::write_str(&mut out, &line).expect("ref line fits");
+        pkt::write_line_truncated(&mut out, &line);
     }
 
     pkt::write_flush(&mut out);
@@ -473,12 +471,12 @@ pub fn format_ls_refs_response(
 /// negotiation continues).
 pub fn format_v2_fetch_acks_only(common_haves: &[Oid], sideband_all: bool) -> Vec<u8> {
     let mut out = Vec::new();
-    write_v2_section_line(&mut out, sideband_all, b"acknowledgments\n");
+    write_v2_section_line(&mut out, sideband_all, "acknowledgments");
     if common_haves.is_empty() {
-        write_v2_section_line(&mut out, sideband_all, b"NAK\n");
+        write_v2_section_line(&mut out, sideband_all, "NAK");
     } else {
         for oid in common_haves {
-            write_v2_section_line(&mut out, sideband_all, format!("ACK {oid}\n").as_bytes());
+            write_v2_section_line(&mut out, sideband_all, &format!("ACK {oid}"));
         }
     }
     pkt::write_flush(&mut out);
@@ -502,38 +500,26 @@ pub fn format_v2_fetch_response(opts: &V2FetchResponseOpts<'_>, pack_bytes: &[u8
     let mut out = Vec::new();
 
     if opts.emit_acks_ready {
-        write_v2_section_line(&mut out, opts.sideband_all, b"acknowledgments\n");
+        write_v2_section_line(&mut out, opts.sideband_all, "acknowledgments");
         for oid in opts.common_haves {
-            write_v2_section_line(
-                &mut out,
-                opts.sideband_all,
-                format!("ACK {oid}\n").as_bytes(),
-            );
+            write_v2_section_line(&mut out, opts.sideband_all, &format!("ACK {oid}"));
         }
-        write_v2_section_line(&mut out, opts.sideband_all, b"ready\n");
+        write_v2_section_line(&mut out, opts.sideband_all, "ready");
         pkt::write_delim(&mut out);
     }
 
     if !opts.shallow.is_empty() || !opts.unshallow.is_empty() {
-        write_v2_section_line(&mut out, opts.sideband_all, b"shallow-info\n");
+        write_v2_section_line(&mut out, opts.sideband_all, "shallow-info");
         for oid in opts.shallow {
-            write_v2_section_line(
-                &mut out,
-                opts.sideband_all,
-                format!("shallow {oid}\n").as_bytes(),
-            );
+            write_v2_section_line(&mut out, opts.sideband_all, &format!("shallow {oid}"));
         }
         for oid in opts.unshallow {
-            write_v2_section_line(
-                &mut out,
-                opts.sideband_all,
-                format!("unshallow {oid}\n").as_bytes(),
-            );
+            write_v2_section_line(&mut out, opts.sideband_all, &format!("unshallow {oid}"));
         }
         pkt::write_delim(&mut out);
     }
 
-    write_v2_section_line(&mut out, opts.sideband_all, b"packfile\n");
+    write_v2_section_line(&mut out, opts.sideband_all, "packfile");
     if !opts.no_progress {
         for msg in opts.progress_messages {
             let line = format!("{}\n", sanitize_report_text(msg));
@@ -548,8 +534,8 @@ pub fn format_v2_fetch_response(opts: &V2FetchResponseOpts<'_>, pack_bytes: &[u8
 /// Formats a protocol v2 `ERR <msg>\n` + flush packet.
 pub fn format_v2_error(message: &str) -> Vec<u8> {
     let mut out = Vec::new();
-    let line = format!("ERR {}\n", sanitize_report_text(message));
-    pkt::write_str(&mut out, &line).expect("error line fits");
+    let clean = sanitize_truncated(message, pkt::MAX_PKT_DATA - "ERR \n".len());
+    pkt::write_line_truncated(&mut out, &format!("ERR {clean}"));
     pkt::write_flush(&mut out);
     out
 }
@@ -561,10 +547,10 @@ pub fn format_object_info_response(
 ) -> Vec<u8> {
     let mut out = Vec::new();
     if req.size {
-        pkt::write_str(&mut out, "size\n").expect("short line");
+        pkt::write_line_truncated(&mut out, "size");
     }
     if req.object_type {
-        pkt::write_str(&mut out, "type\n").expect("short line");
+        pkt::write_line_truncated(&mut out, "type");
     }
     for &(oid, kind, size) in entries {
         let mut line = oid.to_hex();
@@ -574,8 +560,7 @@ pub fn format_object_info_response(
         if req.object_type {
             let _ = write!(line, " {}", kind.as_str());
         }
-        line.push('\n');
-        pkt::write_str(&mut out, &line).expect("object-info line fits");
+        pkt::write_line_truncated(&mut out, &line);
     }
     pkt::write_flush(&mut out);
     out
@@ -595,16 +580,16 @@ pub fn format_v1_upload_pack_acks_only(
 
     if caps.multi_ack_detailed {
         for oid in common_haves {
-            pkt::write_str(&mut out, &format!("ACK {oid} common\n")).expect("ack fits");
+            pkt::write_line_truncated(&mut out, &format!("ACK {oid} common"));
         }
         if ready && let Some(&last) = common_haves.last() {
-            pkt::write_str(&mut out, &format!("ACK {last} ready\n")).expect("ack fits");
+            pkt::write_line_truncated(&mut out, &format!("ACK {last} ready"));
         }
-        pkt::write_str(&mut out, "NAK\n").expect("nak fits");
+        pkt::write_line_truncated(&mut out, "NAK");
     } else if let Some(&first) = common_haves.first() {
-        pkt::write_str(&mut out, &format!("ACK {first}\n")).expect("ack fits");
+        pkt::write_line_truncated(&mut out, &format!("ACK {first}"));
     } else {
-        pkt::write_str(&mut out, "NAK\n").expect("nak fits");
+        pkt::write_line_truncated(&mut out, "NAK");
     }
     out
 }
@@ -633,25 +618,25 @@ pub fn format_v1_upload_pack_response(
 
     if caps.multi_ack_detailed {
         for oid in common_haves {
-            pkt::write_str(&mut out, &format!("ACK {oid} common\n")).expect("ack fits");
+            pkt::write_line_truncated(&mut out, &format!("ACK {oid} common"));
         }
         match (done, caps.no_done, common_haves.last().copied()) {
             (true, _, Some(last)) => {
-                pkt::write_str(&mut out, &format!("ACK {last}\n")).expect("ack fits");
+                pkt::write_line_truncated(&mut out, &format!("ACK {last}"));
             }
             (false, true, Some(last)) => {
-                pkt::write_str(&mut out, &format!("ACK {last} ready\n")).expect("ack fits");
-                pkt::write_str(&mut out, "NAK\n").expect("nak fits");
-                pkt::write_str(&mut out, &format!("ACK {last}\n")).expect("ack fits");
+                pkt::write_line_truncated(&mut out, &format!("ACK {last} ready"));
+                pkt::write_line_truncated(&mut out, "NAK");
+                pkt::write_line_truncated(&mut out, &format!("ACK {last}"));
             }
             _ => {
-                pkt::write_str(&mut out, "NAK\n").expect("nak fits");
+                pkt::write_line_truncated(&mut out, "NAK");
             }
         }
     } else if let Some(&first) = common_haves.first() {
-        pkt::write_str(&mut out, &format!("ACK {first}\n")).expect("ack fits");
+        pkt::write_line_truncated(&mut out, &format!("ACK {first}"));
     } else {
-        pkt::write_str(&mut out, "NAK\n").expect("nak fits");
+        pkt::write_line_truncated(&mut out, "NAK");
     }
 
     if caps.uses_sideband() {
@@ -666,20 +651,25 @@ pub fn format_v1_upload_pack_response(
 fn write_v1_shallow_preamble(out: &mut Vec<u8>, shallow: &[Oid], unshallow: &[Oid]) {
     if !shallow.is_empty() || !unshallow.is_empty() {
         for oid in shallow {
-            pkt::write_str(out, &format!("shallow {oid}\n")).expect("shallow line fits");
+            pkt::write_line_truncated(out, &format!("shallow {oid}"));
         }
         for oid in unshallow {
-            pkt::write_str(out, &format!("unshallow {oid}\n")).expect("unshallow line fits");
+            pkt::write_line_truncated(out, &format!("unshallow {oid}"));
         }
         pkt::write_flush(out);
     }
 }
 
-fn write_v2_section_line(out: &mut Vec<u8>, sideband_all: bool, line: &[u8]) {
+fn write_v2_section_line(out: &mut Vec<u8>, sideband_all: bool, line: &str) {
+    let body = line.strip_suffix('\n').unwrap_or(line);
     if sideband_all {
-        pkt::write_band(out, SidebandChannel::Data, line).expect("section line fits");
+        let truncated = pkt::truncate_utf8(body, pkt::MAX_SIDEBAND_DATA - 1);
+        let mut buf = Vec::with_capacity(truncated.len() + 1);
+        buf.extend_from_slice(truncated.as_bytes());
+        buf.push(b'\n');
+        pkt::write_band_chunks(out, SidebandChannel::Data, &buf);
     } else {
-        pkt::write_data(out, line).expect("section line fits");
+        pkt::write_line_truncated(out, body);
     }
 }
 

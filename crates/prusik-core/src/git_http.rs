@@ -7,19 +7,19 @@ use bytes::Bytes;
 use http::{Method, StatusCode, header};
 use prusik_atrepo::{PushEventEdit, push_event_frame};
 use prusik_git::{
-    PackBuildRequest, PackObjectReader, PktLine, RefStatus, SidebandChannel, UploadPackRequest,
-    V2FetchResponseOpts, advertise_receive_pack, advertise_upload_pack_v1,
+    MAX_PKT_DATA, PackBuildRequest, PackObjectReader, PktLine, RefStatus, SidebandChannel,
+    UploadPackRequest, V2FetchResponseOpts, advertise_receive_pack, advertise_upload_pack_v1,
     advertise_upload_pack_v2, build_pack, format_ls_refs_response, format_object_info_response,
     format_receive_pack_report, format_v1_upload_pack_acks_only, format_v1_upload_pack_response,
     format_v2_error, format_v2_fetch_acks_only, format_v2_fetch_response, gunzip_bounded,
     ingest_pack, is_protocol_v2, pack_object_key, parse_pkt_lines, parse_receive_pack_request,
-    parse_upload_pack_request, should_compact, write_band_chunks, write_flush, write_str,
+    parse_upload_pack_request, should_compact, truncate_utf8, write_band_chunks, write_flush,
+    write_line_truncated,
 };
 use prusik_ports::{
-    Clock, CommitRow, Entropy, FirehoseHub, HeavyIngestRequest, HttpClient, ObjectStore,
-    OffloadedReceivePackResult, PackLocation, PackMeta, PackState, PortError, PreparedPackSummary,
-    PushCommitTx, PutOptions, ReceivePackCaps, RecordWrite, RecordWriteKind, RefSnapshot,
-    RefUpdate, RegistryStore, RepoMetaStore, Signer, SwapCondition,
+    CommitRow, HeavyIngestRequest, OffloadedReceivePackResult, PackLocation, PackMeta, PackState,
+    PortError, PreparedPackSummary, PushCommitTx, PutOptions, ReceivePackCaps, RecordWrite,
+    RecordWriteKind, RefSnapshot, RefUpdate, SwapCondition,
 };
 use prusik_reads::{ArchiveFormat, GetArchiveParams};
 use prusik_social::{RefsRecord, git_refs_collection};
@@ -28,7 +28,6 @@ use prusik_types::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::KnotService;
 use crate::auth::{ResolvedGitTarget, TransferSurface};
 use crate::compute::classify_receive_commands;
 use crate::http_types::{
@@ -36,6 +35,7 @@ use crate::http_types::{
     decode_path_segment, finalize_response,
 };
 use crate::lifecycle::apply_ref_updates_preview;
+use crate::{KnotService, RuntimeProfile};
 
 const MAX_UPLOAD_PACK_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WASM_OFFLOAD_DECODE_BYTES: u64 = 64 * 1024 * 1024;
@@ -107,17 +107,7 @@ fn decode_git_request_body(req: &CoreRequest, limit: usize) -> CoreResult<Bytes>
     }
 }
 
-impl<O, M, R, F, H, C, E, S> KnotService<O, M, R, F, H, C, E, S>
-where
-    O: ObjectStore,
-    M: RepoMetaStore,
-    R: RegistryStore,
-    F: FirehoseHub,
-    H: HttpClient,
-    C: Clock,
-    E: Entropy,
-    S: Signer,
-{
+impl KnotService {
     pub(crate) fn make_active_pack_meta(
         &self,
         pack_id: String,
@@ -276,8 +266,18 @@ where
             UploadPackRequest::V2ObjectInfo(info_req) => {
                 let mut entries = Vec::with_capacity(info_req.oids.len());
                 for oid in &info_req.oids {
-                    if let Ok(Some((kind, size))) = reader.header(oid).await {
-                        entries.push((*oid, kind, size));
+                    match reader.header(oid).await {
+                        Ok(Some((kind, size))) => entries.push((*oid, kind, size)),
+                        Ok(None) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                repo = %target.repo.did,
+                                oid = %oid,
+                                error = %err,
+                                "failed to read object header for v2 object-info"
+                            );
+                            return CoreResponse::wire_error(&WireError::from(err));
+                        }
                     }
                 }
                 format_object_info_response(&info_req, &entries)
@@ -355,8 +355,16 @@ where
         if haves.is_empty() {
             return Vec::new();
         }
-        let Ok(locs) = self.meta.lookup_objects(reader.repo(), haves).await else {
-            return Vec::new();
+        let locs = match self.meta.lookup_objects(reader.repo(), haves).await {
+            Ok(locs) => locs,
+            Err(err) => {
+                tracing::warn!(
+                    repo = %reader.repo(),
+                    error = %err,
+                    "failed to look up common haves during upload-pack negotiation"
+                );
+                return Vec::new();
+            }
         };
         haves
             .iter()
@@ -366,7 +374,7 @@ where
     }
 
     fn offload_pack_limits(&self) -> PackLimits {
-        if self.config.pack_limits == PackLimits::wasm_fast_path() {
+        if self.config.runtime_profile == RuntimeProfile::Wasm {
             PackLimits::native_default()
         } else {
             self.config.pack_limits
@@ -375,7 +383,7 @@ where
 
     fn receive_pack_decode_limit_bytes(&self) -> u64 {
         if self.config.compute_offload.is_some() {
-            if self.config.pack_limits == PackLimits::wasm_fast_path() {
+            if self.config.runtime_profile == RuntimeProfile::Wasm {
                 MAX_WASM_OFFLOAD_DECODE_BYTES
             } else {
                 self.offload_pack_limits().max_pack_bytes
@@ -444,49 +452,10 @@ where
             Err(resp) => return Err(finalize_response(resp, had_auth)),
         };
 
-        let snapshot = match self.meta.export_git_snapshot(&target.repo.did).await {
-            Ok(s) => s,
-            Err(err) => {
-                return Err(finalize_response(
-                    CoreResponse::wire_error(&WireError::from(err)),
-                    had_auth,
-                ));
-            }
+        let snapshot_key = match self.stage_git_snapshot(&target.repo.did).await {
+            Ok(key) => key,
+            Err(err) => return Err(finalize_response(CoreResponse::core_error(err), had_auth)),
         };
-        let snapshot_bytes = match serde_json::to_vec(&snapshot) {
-            Ok(b) => Bytes::from(b),
-            Err(err) => {
-                return Err(finalize_response(
-                    CoreResponse::wire_error(&WireError::internal(format!(
-                        "failed to serialize git snapshot: {err}"
-                    ))),
-                    had_auth,
-                ));
-            }
-        };
-
-        let snapshot_key = format!(
-            "staging/snapshots/{}/{}.json",
-            target.repo.did,
-            self.next_tid()
-        );
-        if let Err(err) = self
-            .objects
-            .put(
-                &snapshot_key,
-                snapshot_bytes,
-                PutOptions {
-                    content_type: Some("application/json".to_owned()),
-                    ..PutOptions::default()
-                },
-            )
-            .await
-        {
-            return Err(finalize_response(
-                CoreResponse::wire_error(&WireError::from(err)),
-                had_auth,
-            ));
-        }
 
         let limits = self.offload_pack_limits();
         Ok(StreamingReceivePackPlan {
@@ -521,10 +490,21 @@ where
         let Some((pack_id, key)) = pack_id_and_key else {
             return;
         };
-        if let Ok(packs) = self.meta.list_packs(repo_did).await
-            && !packs.iter().any(|p| p.pack_id == pack_id)
-        {
-            let _ = self.objects.delete_batch(&[key]).await;
+        match self.meta.list_pack_headers(repo_did).await {
+            Ok(packs) => {
+                if !packs.iter().any(|p| p.pack_id == pack_id) {
+                    self.delete_staged_objects_best_effort(repo_did, &[key])
+                        .await;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    repo = %repo_did,
+                    pack_id = %pack_id,
+                    error = %err,
+                    "failed to check committed pack headers before cleaning up uncommitted pack"
+                );
+            }
         }
     }
 
@@ -788,10 +768,26 @@ where
         // Sync owner storage accounting and schedule LSM compaction when L0
         // thresholds are met.
         self.sync_repo_storage_bytes(&target.repo.did).await;
-        if let Ok(packs) = self.meta.list_packs(&target.repo.did).await
-            && should_compact(&packs, &self.config.compaction_policy)
-        {
-            let _ = self.meta.schedule_compaction(&target.repo.did, 300).await;
+        match self.meta.list_pack_headers(&target.repo.did).await {
+            Ok(packs) if should_compact(&packs, &self.config.compaction_policy) => {
+                if let Err(err) = self.meta.schedule_compaction(&target.repo.did, 300).await
+                    && !matches!(err, PortError::Unsupported(_))
+                {
+                    tracing::warn!(
+                        repo = %target.repo.did,
+                        error = %err,
+                        "failed to schedule pack compaction after push"
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(
+                    repo = %target.repo.did,
+                    error = %err,
+                    "failed to inspect pack headers for compaction scheduling after push"
+                );
+            }
         }
 
         // Public repos ONLY: emit ATProto `#commit` and signed
@@ -814,20 +810,21 @@ where
             let push_rev = self.next_tid();
             let time = self.now_rfc3339();
             let opts_slice = (!push_options.is_empty()).then_some(push_options);
-            if let Ok(frame) = push_event_frame(
-                0,
-                target.repo.did.as_str(),
-                pusher.as_str(),
-                &edits,
-                &time,
-                opts_slice,
-                self.signer.as_ref(),
-            ) {
-                let _ = self
-                    .firehose
-                    .deliver_public_frame(&target.repo.did, &push_rev, Bytes::from(frame))
-                    .await;
-            }
+            self.deliver_public_frame_best_effort(
+                &target.repo.did,
+                &push_rev,
+                "pushEvent",
+                push_event_frame(
+                    0,
+                    target.repo.did.as_str(),
+                    pusher.as_str(),
+                    &edits,
+                    &time,
+                    opts_slice,
+                    self.signer.as_ref(),
+                ),
+            )
+            .await;
         }
 
         receive_pack_report_response(Ok(()), &statuses, caps)
@@ -895,11 +892,11 @@ where
                 > self.config.compute_offload_threshold_bytes
                 && self.config.compute_offload.is_some();
             if should_offload && let Some(offload) = &self.config.compute_offload {
-                let git_snapshot = match self.meta.export_git_snapshot(&target.repo.did).await {
-                    Ok(snapshot) => Some(snapshot),
-                    Err(PortError::Unsupported(_)) => None,
-                    Err(err) => return CoreResponse::wire_error(&WireError::from(err)),
-                };
+                let snapshot_key =
+                    match self.stage_git_snapshot_if_supported(&target.repo.did).await {
+                        Ok(key) => key,
+                        Err(err) => return CoreResponse::core_error(err),
+                    };
                 let staging_key = format!("staging/packs/{}/{pack_id}.pack", target.repo.did);
                 if let Err(err) = self
                     .objects
@@ -910,6 +907,10 @@ where
                     )
                     .await
                 {
+                    if let Some(key) = snapshot_key {
+                        self.delete_staged_objects_best_effort(&target.repo.did, &[key])
+                            .await;
+                    }
                     let fail_statuses: Vec<RefStatus> = statuses
                         .into_iter()
                         .map(|s| RefStatus::ng(s.ref_name, format!("pack staging failed: {err}")))
@@ -928,11 +929,16 @@ where
                     pack_bytes: None,
                     ref_commands: valid_updates.clone(),
                     limits: self.offload_pack_limits(),
-                    git_snapshot,
-                    snapshot_key: None,
+                    git_snapshot: None,
+                    snapshot_key: snapshot_key.clone(),
                 };
                 let ingest_res = offload.ingest_heavy_pack(offload_req).await;
-                let _ = self.objects.delete_batch(&[staging_key]).await;
+                let mut cleanup_keys = vec![staging_key];
+                if let Some(key) = snapshot_key {
+                    cleanup_keys.push(key);
+                }
+                self.delete_staged_objects_best_effort(&target.repo.did, &cleanup_keys)
+                    .await;
 
                 match ingest_res {
                     Ok(summary) => {
@@ -1126,7 +1132,7 @@ where
         };
 
         let mut out = Vec::new();
-        write_str(&mut out, "ACK\n").unwrap();
+        write_line_truncated(&mut out, "ACK");
         write_flush(&mut out);
         write_band_chunks(&mut out, SidebandChannel::Data, &archive.bytes);
         write_flush(&mut out);
@@ -1143,8 +1149,9 @@ where
 
 fn archive_nack(reason: &str) -> CoreResponse {
     let mut out = Vec::new();
-    let clean = reason.replace(['\r', '\n', '\0'], " ");
-    let _ = write_str(&mut out, &format!("NACK {clean}\n"));
+    let clean =
+        truncate_utf8(reason, MAX_PKT_DATA - "NACK \n".len()).replace(['\r', '\n', '\0'], " ");
+    write_line_truncated(&mut out, &format!("NACK {clean}"));
     write_flush(&mut out);
     let mut resp = CoreResponse::bytes(
         StatusCode::OK,
@@ -1153,4 +1160,29 @@ fn archive_nack(reason: &str) -> CoreResponse {
     );
     apply_git_no_cache_headers(&mut resp.headers);
     resp
+}
+
+#[cfg(test)]
+mod archive_nack_tests {
+    use super::*;
+
+    #[test]
+    fn archive_nack_truncates_oversized_utf8_reason_instead_of_emitting_empty_flush() {
+        let huge_reason = "🦀".repeat(25_000);
+        let resp = archive_nack(&huge_reason);
+        assert_eq!(resp.status, StatusCode::OK);
+        let frames: Vec<PktLine<'_>> =
+            parse_pkt_lines(resp.body.as_bytes().expect("NACK body is bytes"), None)
+                .map(|r| r.expect("valid archive NACK pkt-line").0)
+                .collect();
+        assert_eq!(frames.len(), 2);
+        let PktLine::Data(payload) = frames[0] else {
+            panic!("expected NACK data pkt-line before flush");
+        };
+        assert!(payload.len() <= MAX_PKT_DATA);
+        let text = std::str::from_utf8(payload).expect("valid UTF-8 NACK line");
+        assert!(text.starts_with("NACK 🦀"));
+        assert!(text.ends_with('\n'));
+        assert_eq!(frames[1], PktLine::Flush);
+    }
 }

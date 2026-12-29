@@ -13,22 +13,8 @@ use crate::sqlite_util::{map_sql, open_sqlite, spawn_db};
 const DEFAULT_RETENTION_SECS: i64 = 72 * 60 * 60;
 const BROADCAST_CAPACITY: usize = 1024;
 
-const FIREHOSE_SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS firehose_frames (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    repo_did TEXT NOT NULL,
-    rev TEXT NOT NULL,
-    bytes BLOB NOT NULL,
-    created_at INTEGER NOT NULL,
-    UNIQUE(repo_did, rev)
-);
-CREATE INDEX IF NOT EXISTS firehose_created_at ON firehose_frames (created_at);
-
-CREATE TABLE IF NOT EXISTS firehose_meta (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    latest_seq INTEGER NOT NULL
-);
-"#;
+const FIREHOSE_MIGRATIONS: &[(i64, &str)] =
+    &[(1, include_str!("../../../sql/firehose/0001_init.sql"))];
 
 /// Durable SQLite + `tokio::sync::broadcast` implementation of [`FirehoseHub`].
 ///
@@ -43,20 +29,24 @@ pub struct SqliteFirehoseHub {
 }
 
 impl SqliteFirehoseHub {
-    /// Opens `<data_dir>/registry.sqlite` (storing the `firehose_frames` table
-    /// alongside the registry database) with 72h frame retention.
+    /// Opens `<data_dir>/firehose.sqlite` (isolated from `registry.sqlite` to
+    /// avoid SQLite write-lock contention) with 72h frame retention.
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, PortError> {
         let dir = data_dir.as_ref();
         std::fs::create_dir_all(dir)
             .map_err(|e| PortError::Internal(format!("create data dir {}: {e}", dir.display())))?;
-        let conn = open_sqlite(Some(&dir.join("registry.sqlite")), FIREHOSE_SCHEMA, false)?;
+        let conn = open_sqlite(
+            Some(&dir.join("firehose.sqlite")),
+            FIREHOSE_MIGRATIONS,
+            false,
+        )?;
 
         Ok(Self::from_conn(conn))
     }
 
     /// Creates an in-memory Firehose hub for tests.
     pub fn in_memory() -> Result<Self, PortError> {
-        let conn = open_sqlite(None, FIREHOSE_SCHEMA, false)?;
+        let conn = open_sqlite(None, FIREHOSE_MIGRATIONS, false)?;
 
         Ok(Self::from_conn(conn))
     }
@@ -284,6 +274,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let _registry = SqliteRegistryStore::open(dir.path()).unwrap();
         let hub = SqliteFirehoseHub::open(dir.path()).unwrap();
+        assert!(dir.path().join("registry.sqlite").exists());
+        assert!(dir.path().join("firehose.sqlite").exists());
 
         let repo = RepoDid::new("did:plc:persist1").unwrap();
         let rev1 = Tid::from_parts(1_700_000_000_000_001, 1).unwrap();

@@ -7,28 +7,176 @@ mod tests;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
 use prusik_ports::{
     BlobListPage, BoxFuture, CommitGraphPage, CommitGraphQuery, CommitRow, CompactionSwapTx,
     GitMetaReader, HandoverRecord, HostedRepo, ImportState, ListRecordsQuery, OutboxEntry,
-    PackLocation, PackMeta, PortError, PrivateOpsPage, PushCommitResult, PushCommitTx,
-    RecordCommitResult, RecordCommitTx, RefSnapshot, RepoGitSnapshot, RepoMetaStore, RepoPatch,
-    SignedAtCommit, SocialIndexEntry, SocialStanding, SpaceLease, StoredBlobMeta, StoredRecord,
+    PackLocation, PackMeta, PackState, PortError, PrivateOpsPage, PushCommitResult, PushCommitTx,
+    RecordCidEntry, RecordCommitResult, RecordCommitTx, RefSnapshot, RepoGitSnapshot,
+    RepoMetaStore, RepoPatch, SignedAtCommit, SocialIndexEntry, SocialStanding, SpaceLease,
+    StoredBlobMeta, StoredRecord,
 };
 use prusik_types::{
     AccountDid, BlobCid, Oid, RecordCollection, RecordRkey, RepoDid, Sha256Digest, StorageUsage,
-    Tid, UnixSeconds,
+    Tid, UnixSeconds, Visibility,
 };
 use rusqlite::Connection;
 
 use crate::sqlite_util::spawn_db;
 
+/// Default maximum number of per-repository SQLite connections held open
+/// concurrently by a disk-backed [`SqliteRepoMetaStore`].
+pub const DEFAULT_MAX_OPEN_REPOS: usize = 128;
+
 #[derive(Clone)]
 enum StorageMode {
     Disk(PathBuf),
     Memory,
+}
+
+struct RepoConnEntry {
+    conn: Arc<Mutex<Connection>>,
+    last_used: u64,
+}
+
+struct RepoConnPool {
+    entries: HashMap<RepoDid, RepoConnEntry>,
+    tick: u64,
+    max_open_repos: usize,
+    evict_on_overflow: bool,
+}
+
+impl RepoConnPool {
+    fn new(max_open_repos: usize, evict_on_overflow: bool) -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: 0,
+            max_open_repos: max_open_repos.max(1),
+            evict_on_overflow,
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn get(&mut self, repo: &RepoDid) -> Option<Arc<Mutex<Connection>>> {
+        let tick = self.next_tick();
+        let entry = self.entries.get_mut(repo)?;
+        entry.last_used = tick;
+        Some(Arc::clone(&entry.conn))
+    }
+
+    fn insert(
+        &mut self,
+        repo: &RepoDid,
+        conn: Arc<Mutex<Connection>>,
+    ) -> Vec<Arc<Mutex<Connection>>> {
+        let tick = self.next_tick();
+        self.entries.insert(
+            repo.clone(),
+            RepoConnEntry {
+                conn,
+                last_used: tick,
+            },
+        );
+        self.evict_excess(Some(repo))
+    }
+
+    fn set_max_open_repos(&mut self, max_open_repos: usize) -> Vec<Arc<Mutex<Connection>>> {
+        self.max_open_repos = max_open_repos.max(1);
+        self.evict_excess(None)
+    }
+
+    fn remove(&mut self, repo: &RepoDid) -> Option<Arc<Mutex<Connection>>> {
+        self.entries.remove(repo).map(|e| e.conn)
+    }
+
+    fn evict_excess(&mut self, protect: Option<&RepoDid>) -> Vec<Arc<Mutex<Connection>>> {
+        if !self.evict_on_overflow {
+            return Vec::new();
+        }
+        let mut evicted = Vec::new();
+        while self.entries.len() > self.max_open_repos {
+            // Prefer evicting the least-recently-used idle connection (not
+            // currently checked out by an in-flight DB task); fall back to the
+            // oldest non-protected entry if every slot is currently active.
+            let idle_victim = self
+                .entries
+                .iter()
+                .filter(|(k, e)| protect != Some(*k) && Arc::strong_count(&e.conn) == 1)
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone());
+            let victim = idle_victim.or_else(|| {
+                self.entries
+                    .iter()
+                    .filter(|(k, _)| protect != Some(*k))
+                    .min_by_key(|(_, e)| e.last_used)
+                    .map(|(k, _)| k.clone())
+            });
+            let Some(victim_key) = victim else {
+                break;
+            };
+            if let Some(entry) = self.entries.remove(&victim_key) {
+                evicted.push(entry.conn);
+            }
+        }
+
+        evicted
+    }
+}
+
+struct MaintenanceTracker {
+    generation: u64,
+    outbox: HashMap<RepoDid, u64>,
+    compaction: HashMap<RepoDid, u64>,
+    retired_packs: HashMap<RepoDid, u64>,
+    outbox_initialized: bool,
+    compaction_initialized: bool,
+    retired_packs_initialized: bool,
+}
+
+impl MaintenanceTracker {
+    fn new(initialized: bool) -> Self {
+        Self {
+            generation: 0,
+            outbox: HashMap::new(),
+            compaction: HashMap::new(),
+            retired_packs: HashMap::new(),
+            outbox_initialized: initialized,
+            compaction_initialized: initialized,
+            retired_packs_initialized: initialized,
+        }
+    }
+
+    fn next_gen(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    fn mark_outbox(&mut self, repo: &RepoDid) {
+        let gen_id = self.next_gen();
+        self.outbox.insert(repo.clone(), gen_id);
+    }
+
+    fn mark_compaction(&mut self, repo: &RepoDid) {
+        let gen_id = self.next_gen();
+        self.compaction.insert(repo.clone(), gen_id);
+    }
+
+    fn mark_retired_packs(&mut self, repo: &RepoDid) {
+        let gen_id = self.next_gen();
+        self.retired_packs.insert(repo.clone(), gen_id);
+    }
+
+    fn remove_repo(&mut self, repo: &RepoDid) {
+        self.outbox.remove(repo);
+        self.compaction.remove(repo);
+        self.retired_packs.remove(repo);
+    }
 }
 
 /// Per-repository SQLite implementation of [`GitMetaReader`] and
@@ -38,11 +186,15 @@ enum StorageMode {
 /// repository gets its own SQLite database file (or isolated in-memory
 /// database) guarded by an `Arc<Mutex<Connection>>` so concurrent pushes to the
 /// same repository serialize cleanly on SQLite CAS while distinct repositories
-/// proceed in parallel.
+/// proceed in parallel. Disk-backed stores bound open repository connections
+/// with an LRU cache (default [`DEFAULT_MAX_OPEN_REPOS`]) so hosting large
+/// numbers of repositories never leaks file descriptors or unbounded page
+/// cache.
 #[derive(Clone)]
 pub struct SqliteRepoMetaStore {
     mode: StorageMode,
-    conns: Arc<RwLock<HashMap<RepoDid, Arc<Mutex<Connection>>>>>,
+    pool: Arc<Mutex<RepoConnPool>>,
+    maintenance: Arc<Mutex<MaintenanceTracker>>,
 }
 
 impl SqliteRepoMetaStore {
@@ -59,7 +211,8 @@ impl SqliteRepoMetaStore {
 
         Ok(Self {
             mode: StorageMode::Disk(repos_dir),
-            conns: Arc::new(RwLock::new(HashMap::new())),
+            pool: Arc::new(Mutex::new(RepoConnPool::new(DEFAULT_MAX_OPEN_REPOS, true))),
+            maintenance: Arc::new(Mutex::new(MaintenanceTracker::new(false))),
         })
     }
 
@@ -67,7 +220,150 @@ impl SqliteRepoMetaStore {
     pub fn in_memory() -> Self {
         Self {
             mode: StorageMode::Memory,
-            conns: Arc::new(RwLock::new(HashMap::new())),
+            pool: Arc::new(Mutex::new(RepoConnPool::new(DEFAULT_MAX_OPEN_REPOS, false))),
+            maintenance: Arc::new(Mutex::new(MaintenanceTracker::new(true))),
+        }
+    }
+
+    /// Configures the maximum number of open per-repository SQLite connections
+    /// retained in the LRU cache for disk-backed stores (clamped to at least
+    /// `1`). In-memory stores retain connections because dropping an in-memory
+    /// connection discards its state.
+    pub fn with_max_open_repos(self, max_open_repos: usize) -> Self {
+        let evicted = {
+            let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
+            pool.set_max_open_repos(max_open_repos)
+        };
+        drop(evicted);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_connection_count(&self) -> usize {
+        let pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
+        pool.entries.len()
+    }
+
+    pub(crate) fn mark_outbox_dirty(&self, repo: &RepoDid) {
+        self.maintenance
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .mark_outbox(repo);
+    }
+
+    pub(crate) fn mark_compaction_dirty(&self, repo: &RepoDid) {
+        self.maintenance
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .mark_compaction(repo);
+    }
+
+    pub(crate) fn mark_retired_packs_dirty(&self, repo: &RepoDid) {
+        self.maintenance
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .mark_retired_packs(repo);
+    }
+
+    pub(crate) fn snapshot_dirty_outbox(&self) -> Option<Vec<(RepoDid, u64)>> {
+        let tracker = self
+            .maintenance
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !tracker.outbox_initialized {
+            return None;
+        }
+        Some(
+            tracker
+                .outbox
+                .iter()
+                .map(|(did, gen_id)| (did.clone(), *gen_id))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn finish_initial_outbox_scan(&self) {
+        self.maintenance
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .outbox_initialized = true;
+    }
+
+    pub(crate) fn clear_outbox_dirty_if_unchanged(&self, repo: &RepoDid, seen_gen: u64) {
+        let mut tracker = self
+            .maintenance
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if tracker.outbox.get(repo) == Some(&seen_gen) {
+            tracker.outbox.remove(repo);
+        }
+    }
+
+    pub(crate) fn snapshot_dirty_compaction(&self) -> Option<Vec<(RepoDid, u64)>> {
+        let tracker = self
+            .maintenance
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !tracker.compaction_initialized {
+            return None;
+        }
+        Some(
+            tracker
+                .compaction
+                .iter()
+                .map(|(did, gen_id)| (did.clone(), *gen_id))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn finish_initial_compaction_scan(&self) {
+        self.maintenance
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .compaction_initialized = true;
+    }
+
+    pub(crate) fn clear_compaction_dirty_if_unchanged(&self, repo: &RepoDid, seen_gen: u64) {
+        let mut tracker = self
+            .maintenance
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if tracker.compaction.get(repo) == Some(&seen_gen) {
+            tracker.compaction.remove(repo);
+        }
+    }
+
+    pub(crate) fn snapshot_dirty_retired_packs(&self) -> Option<Vec<(RepoDid, u64)>> {
+        let tracker = self
+            .maintenance
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !tracker.retired_packs_initialized {
+            return None;
+        }
+        Some(
+            tracker
+                .retired_packs
+                .iter()
+                .map(|(did, gen_id)| (did.clone(), *gen_id))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn finish_initial_retired_packs_scan(&self) {
+        self.maintenance
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retired_packs_initialized = true;
+    }
+
+    pub(crate) fn clear_retired_packs_dirty_if_unchanged(&self, repo: &RepoDid, seen_gen: u64) {
+        let mut tracker = self
+            .maintenance
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if tracker.retired_packs.get(repo) == Some(&seen_gen) {
+            tracker.retired_packs.remove(repo);
         }
     }
 
@@ -86,9 +382,9 @@ impl SqliteRepoMetaStore {
         create_if_missing: bool,
     ) -> Result<Option<Arc<Mutex<Connection>>>, PortError> {
         {
-            let map = self.conns.read().unwrap();
-            if let Some(conn) = map.get(repo) {
-                return Ok(Some(Arc::clone(conn)));
+            let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(conn) = pool.get(repo) {
+                return Ok(Some(conn));
             }
         }
 
@@ -104,40 +400,43 @@ impl SqliteRepoMetaStore {
         repo: &RepoDid,
         create_if_missing: bool,
     ) -> Result<Option<Arc<Mutex<Connection>>>, PortError> {
-        match &self.mode {
+        let (opened, evicted) = match &self.mode {
             StorageMode::Memory => {
                 if !create_if_missing {
                     return Ok(None);
                 }
-                let mut map = self.conns.write().unwrap();
-                if let Some(conn) = map.get(repo) {
-                    return Ok(Some(Arc::clone(conn)));
+                let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(conn) = pool.get(repo) {
+                    return Ok(Some(conn));
                 }
                 let conn = schema::open_connection(None)?;
                 let shared = Arc::new(Mutex::new(conn));
-                map.insert(repo.clone(), Arc::clone(&shared));
-
-                Ok(Some(shared))
+                let evicted = pool.insert(repo, Arc::clone(&shared));
+                (shared, evicted)
             }
             StorageMode::Disk(_) => {
                 let path = self.repo_path(repo).unwrap();
                 if !create_if_missing && !path.exists() {
                     return Ok(None);
                 }
-                let mut map = self.conns.write().unwrap();
-                if let Some(conn) = map.get(repo) {
-                    return Ok(Some(Arc::clone(conn)));
+                let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(conn) = pool.get(repo) {
+                    return Ok(Some(conn));
                 }
                 if !create_if_missing && !path.exists() {
                     return Ok(None);
                 }
                 let conn = schema::open_connection(Some(&path))?;
                 let shared = Arc::new(Mutex::new(conn));
-                map.insert(repo.clone(), Arc::clone(&shared));
-
-                Ok(Some(shared))
+                let evicted = pool.insert(repo, Arc::clone(&shared));
+                (shared, evicted)
             }
-        }
+        };
+        // Drop evicted connections after releasing the pool lock so SQLite
+        // close/checkpoint work does not stall other pool lookups.
+        drop(evicted);
+
+        Ok(Some(opened))
     }
 
     fn with_repo<'a, T, F>(&'a self, repo: &'a RepoDid, f: F) -> BoxFuture<'a, Result<T, PortError>>
@@ -180,10 +479,15 @@ impl SqliteRepoMetaStore {
         pack_ids: Vec<String>,
         retiring_at_secs: i64,
     ) -> Result<usize, PortError> {
-        self.with_repo(repo, move |conn| {
-            git::retire_packs(conn, &pack_ids, retiring_at_secs)
-        })
-        .await
+        let updated = self
+            .with_repo(repo, move |conn| {
+                git::retire_packs(conn, &pack_ids, retiring_at_secs)
+            })
+            .await?;
+        if updated > 0 {
+            self.mark_retired_packs_dirty(repo);
+        }
+        Ok(updated)
     }
 
     /// Returns `true` if a compaction schedule row exists and is due at or
@@ -198,6 +502,24 @@ impl SqliteRepoMetaStore {
             git::take_due_compaction(conn, now_secs)
         })
         .await
+    }
+
+    pub(crate) async fn has_pending_public_outbox(
+        &self,
+        repo: &RepoDid,
+    ) -> Result<bool, PortError> {
+        self.with_repo_opt(repo, false, |conn| atproto::has_pending_public_outbox(conn))
+            .await
+    }
+
+    pub(crate) async fn has_scheduled_compaction(&self, repo: &RepoDid) -> Result<bool, PortError> {
+        self.with_repo_opt(repo, false, |conn| git::has_scheduled_compaction(conn))
+            .await
+    }
+
+    pub(crate) async fn has_retiring_packs(&self, repo: &RepoDid) -> Result<bool, PortError> {
+        self.with_repo_opt(repo, false, |conn| git::has_retiring_packs(conn))
+            .await
     }
 
     /// Lists packs in `PackState::Retiring` whose `retiring_at <= now_secs`,
@@ -240,10 +562,35 @@ impl SqliteRepoMetaStore {
         if pack_ids.is_empty() {
             return Ok(0);
         }
-        self.with_repo_opt(repo, 0, move |conn| {
-            git::defer_retiring_packs(conn, &pack_ids, next_retiring_at_secs)
-        })
-        .await
+        let updated = self
+            .with_repo_opt(repo, 0, move |conn| {
+                git::defer_retiring_packs(conn, &pack_ids, next_retiring_at_secs)
+            })
+            .await?;
+        if updated > 0 {
+            self.mark_retired_packs_dirty(repo);
+        }
+        Ok(updated)
+    }
+
+    /// Records a failed public outbox delivery attempt for `rev`, incrementing
+    /// `attempts` and scheduling `next_retry_at` with exponential backoff
+    /// (capped at 3,600s, matching Cloudflare Worker `RepoDO` alarm retries).
+    pub async fn record_outbox_failure(
+        &self,
+        repo: &RepoDid,
+        rev: Tid,
+        now_secs: i64,
+    ) -> Result<Option<(u32, i64)>, PortError> {
+        let res = self
+            .with_repo_opt(repo, None, move |conn| {
+                atproto::record_outbox_failure(conn, rev, now_secs)
+            })
+            .await?;
+        if res.is_some() {
+            self.mark_outbox_dirty(repo);
+        }
+        Ok(res)
     }
 }
 
@@ -267,6 +614,13 @@ impl GitMetaReader for SqliteRepoMetaStore {
         repo: &'a RepoDid,
     ) -> BoxFuture<'a, Result<Vec<PackMeta>, PortError>> {
         self.with_repo(repo, |conn| git::list_packs(conn))
+    }
+
+    fn list_pack_headers<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+    ) -> BoxFuture<'a, Result<Vec<PackMeta>, PortError>> {
+        self.with_repo(repo, |conn| git::list_pack_headers(conn))
     }
 
     fn get_commit<'a>(
@@ -314,10 +668,15 @@ impl RepoMetaStore for SqliteRepoMetaStore {
 
     fn delete_repo<'a>(&'a self, repo: &'a RepoDid) -> BoxFuture<'a, Result<(), PortError>> {
         Box::pin(async move {
-            {
-                let mut map = self.conns.write().unwrap();
-                map.remove(repo);
-            }
+            let removed = {
+                let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
+                pool.remove(repo)
+            };
+            drop(removed);
+            self.maintenance
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove_repo(repo);
             if let Some(path) = self.repo_path(repo) {
                 tokio::task::spawn_blocking(move || {
                     for suffix in ["", "-wal", "-shm"] {
@@ -340,8 +699,31 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         repo: &'a RepoDid,
         tx_req: PushCommitTx,
     ) -> BoxFuture<'a, Result<PushCommitResult, PortError>> {
+        let has_public_outbox = tx_req
+            .outbox
+            .as_ref()
+            .is_some_and(|o| o.visibility == Visibility::Public);
+        let has_pack = tx_req.pack.is_some();
+        let has_retiring_pack = tx_req
+            .pack
+            .as_ref()
+            .is_some_and(|p| matches!(p.state, PackState::Retiring { .. }));
         let repo_did = repo.clone();
-        self.with_repo(repo, move |conn| git::commit_push(conn, &repo_did, tx_req))
+        Box::pin(async move {
+            let res = self
+                .with_repo(repo, move |conn| git::commit_push(conn, &repo_did, tx_req))
+                .await?;
+            if has_public_outbox {
+                self.mark_outbox_dirty(repo);
+            }
+            if has_pack {
+                self.mark_compaction_dirty(repo);
+            }
+            if has_retiring_pack {
+                self.mark_retired_packs_dirty(repo);
+            }
+            Ok(res)
+        })
     }
 
     fn commit_records<'a>(
@@ -349,9 +731,21 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         repo: &'a RepoDid,
         tx_req: RecordCommitTx,
     ) -> BoxFuture<'a, Result<RecordCommitResult, PortError>> {
+        let has_public_outbox = tx_req
+            .outbox
+            .as_ref()
+            .is_some_and(|o| o.visibility == Visibility::Public);
         let repo_did = repo.clone();
-        self.with_repo(repo, move |conn| {
-            atproto::commit_records(conn, &repo_did, tx_req)
+        Box::pin(async move {
+            let res = self
+                .with_repo(repo, move |conn| {
+                    atproto::commit_records(conn, &repo_did, tx_req)
+                })
+                .await?;
+            if has_public_outbox {
+                self.mark_outbox_dirty(repo);
+            }
+            Ok(res)
         })
     }
 
@@ -383,6 +777,13 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         repo: &'a RepoDid,
     ) -> BoxFuture<'a, Result<Vec<StoredRecord>, PortError>> {
         self.with_repo_opt(repo, Vec::new(), |conn| atproto::load_all_records(conn))
+    }
+
+    fn list_record_cids<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+    ) -> BoxFuture<'a, Result<Vec<RecordCidEntry>, PortError>> {
+        self.with_repo_opt(repo, Vec::new(), |conn| atproto::list_record_cids(conn))
     }
 
     fn collections<'a>(
@@ -507,7 +908,12 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         repo: &'a RepoDid,
         delay_secs: u64,
     ) -> BoxFuture<'a, Result<(), PortError>> {
-        self.with_repo(repo, move |conn| git::schedule_compaction(conn, delay_secs))
+        Box::pin(async move {
+            self.with_repo(repo, move |conn| git::schedule_compaction(conn, delay_secs))
+                .await?;
+            self.mark_compaction_dirty(repo);
+            Ok(())
+        })
     }
 
     fn outbox_pending<'a>(
@@ -594,7 +1000,15 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         repo: &'a RepoDid,
         swap_tx: CompactionSwapTx,
     ) -> BoxFuture<'a, Result<(), PortError>> {
-        self.with_repo(repo, move |conn| git::apply_compaction(conn, &swap_tx))
+        let retires_packs = !swap_tx.retire_pack_ids.is_empty();
+        Box::pin(async move {
+            self.with_repo(repo, move |conn| git::apply_compaction(conn, &swap_tx))
+                .await?;
+            if retires_packs {
+                self.mark_retired_packs_dirty(repo);
+            }
+            Ok(())
+        })
     }
 
     fn storage_usage<'a>(

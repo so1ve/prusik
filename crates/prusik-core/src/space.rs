@@ -10,10 +10,11 @@ use http::header;
 use prusik_atproto::mint_service_jwt;
 use prusik_atrepo::{FrameOp, Ipld, decode_frame};
 use prusik_ports::{
-    Clock, Entropy, FirehoseHub, HostedRepo, HttpClient, HttpRequest, NotifyRegistration,
-    ObjectStore, PortError, RegistryStore, RepoMetaStore, Signer, SpaceLease,
+    Clock, Entropy, HostedRepo, HttpRequest, NotifyRegistration, PortError, Signer, SpaceLease,
 };
-use prusik_types::{RepoDid, ServiceDid, Tid, UnixSeconds, Visibility, WireError, lowercase_hex};
+use prusik_types::{
+    KnotId, Nsid, RepoDid, ServiceDid, Tid, UnixSeconds, Visibility, WireError, lowercase_hex,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -254,17 +255,39 @@ fn extract_frame_ops(rev: &Tid, frame: &[u8]) -> Option<(Vec<OpEntry>, bool)> {
     Some((entries, has_prev))
 }
 
-impl<O, M, R, F, H, C, E, S> KnotService<O, M, R, F, H, C, E, S>
-where
-    O: ObjectStore,
-    M: RepoMetaStore,
-    R: RegistryStore,
-    F: FirehoseHub,
-    H: HttpClient,
-    C: Clock,
-    E: Entropy,
-    S: Signer,
-{
+/// Mints a short-lived (60s) knot-signed ATProto Service JWT (`iss = knot_did`,
+/// `aud = audience`, `lxm = lxm`, fresh 16-byte random hex `jti`) for outbound
+/// service-to-service XRPC calls such as private-space notify webhooks.
+pub fn sign_space_notify_jwt(
+    signer: &dyn Signer,
+    knot_did: &KnotId,
+    clock: &dyn Clock,
+    entropy: &dyn Entropy,
+    audience: &str,
+    lxm: &Nsid,
+) -> CoreResult<String> {
+    if audience.trim().is_empty() {
+        return Err(CoreError::new(WireError::invalid_request(
+            "audience must not be empty",
+        )));
+    }
+    let now = clock.now_unix_seconds();
+    let mut nonce = [0u8; 16];
+    entropy.fill_bytes(&mut nonce)?;
+    let jti = lowercase_hex(&nonce);
+    let jwt = mint_service_jwt(
+        signer,
+        knot_did.as_str(),
+        audience,
+        lxm.as_str(),
+        &jti,
+        now,
+        now.saturating_add(60),
+    )?;
+    Ok(jwt.as_str().to_owned())
+}
+
+impl KnotService {
     pub(crate) async fn list_all_hosted_repos(&self) -> CoreResult<Vec<HostedRepo>> {
         let mut all = Vec::new();
         let mut cursor: Option<String> = None;
@@ -291,6 +314,19 @@ where
         }
     }
 
+    async fn prune_expired_leases_best_effort(&self, repo: &RepoDid, now: UnixSeconds) {
+        match self.meta.revoke_expired_leases(repo, now).await {
+            Ok(_) | Err(PortError::Unsupported(_)) => {}
+            Err(err) => {
+                tracing::warn!(
+                    repo = %repo,
+                    error = %err,
+                    "failed to revoke expired space leases"
+                );
+            }
+        }
+    }
+
     pub(crate) async fn has_active_lease(
         &self,
         repo: &RepoDid,
@@ -298,6 +334,9 @@ where
     ) -> CoreResult<bool> {
         let now = self.now_unix_seconds();
         let leases = self.list_repo_leases_or_empty(repo).await?;
+        if leases.iter().any(|lease| lease.expires_at <= now) {
+            self.prune_expired_leases_best_effort(repo, now).await;
+        }
         Ok(leases
             .iter()
             .any(|lease| &lease.indexer == service && lease.expires_at > now))
@@ -341,13 +380,19 @@ where
 
             if is_indexer {
                 let leases = self.list_repo_leases_or_empty(&repo.did).await?;
+                let mut has_expired = false;
                 for lease in leases {
                     if lease.lease_version > max_version {
                         max_version = lease.lease_version;
                     }
-                    if lease.indexer == caller_service && lease.expires_at > now {
+                    if lease.expires_at <= now {
+                        has_expired = true;
+                    } else if lease.indexer == caller_service {
                         candidates.insert(repo.did.clone(), Some(lease.expires_at));
                     }
+                }
+                if has_expired {
+                    self.prune_expired_leases_best_effort(&repo.did, now).await;
                 }
             } else if self
                 .can_read_repo_as_member(&repo, Some(&auth.issuer))
@@ -530,7 +575,7 @@ where
             && let Some(head) = self.meta.head(&repo.did).await?
             && after.is_none_or(|a| head.head.rev > *a)
         {
-            let records = self.meta.all_records(&repo.did).await?;
+            let records = self.meta.list_record_cids(&repo.did).await?;
             for rec in records.into_iter().take(limit) {
                 ops.push(OpEntry {
                     rev: head.head.rev.as_str().to_owned(),
@@ -644,6 +689,11 @@ where
                 expires_at: prusik_reads::format_rfc3339(persisted.expires_at, 0),
                 lease_seconds: remaining_lease_seconds(persisted.expires_at, now),
             });
+        }
+
+        if existing.iter().any(|l| l.expires_at <= now) {
+            self.prune_expired_leases_best_effort(&hosted.did, now)
+                .await;
         }
 
         for (indexer, version) in newly_granted {
@@ -790,26 +840,15 @@ where
         lxm: &str,
         body: Bytes,
     ) -> CoreResult<prusik_ports::HttpResponse> {
-        let now = self.clock.now_unix_seconds();
-        let mut nonce = [0u8; 16];
-        self.entropy.fill_bytes(&mut nonce)?;
-        let jti = lowercase_hex(&nonce);
-        let jwt = mint_service_jwt(
-            self.signer.as_ref(),
-            self.knot_id.as_str(),
-            audience.as_str(),
-            lxm,
-            &jti,
-            now,
-            now.saturating_add(60),
-        )?;
+        let lxm_nsid = Nsid::new(lxm)?;
+        let jwt = self.sign_service_jwt(audience.as_str(), &lxm_nsid)?;
 
         let mut req = HttpRequest::post(url, body);
         req.headers.insert(
             header::CONTENT_TYPE,
             http::HeaderValue::from_static("application/json"),
         );
-        if let Ok(auth_val) = http::HeaderValue::from_str(&format!("Bearer {}", jwt.as_str())) {
+        if let Ok(auth_val) = http::HeaderValue::from_str(&format!("Bearer {jwt}")) {
             req.headers.insert(header::AUTHORIZATION, auth_val);
         }
         self.http.execute(req).await.map_err(CoreError::from)
@@ -818,7 +857,59 @@ where
     async fn notify_endpoints_for_service(&self, service: &ServiceDid) -> Vec<String> {
         match self.registry.list_notify_targets(Some(service)).await {
             Ok(targets) => targets.into_iter().map(|t| t.endpoint).collect(),
-            Err(_) => Vec::new(),
+            Err(PortError::Unsupported(_)) => Vec::new(),
+            Err(err) => {
+                tracing::warn!(
+                    indexer = %service,
+                    error = %err,
+                    "failed to list notify targets for indexer"
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    async fn deliver_notify_webhook_best_effort(
+        &self,
+        indexer: &ServiceDid,
+        endpoint: &str,
+        lxm: &'static str,
+        body: Bytes,
+    ) {
+        let base = endpoint.trim_end_matches('/');
+        let url = match Url::parse(&format!("{base}/xrpc/{lxm}")) {
+            Ok(url) => url,
+            Err(err) => {
+                tracing::warn!(
+                    indexer = %indexer,
+                    endpoint = %endpoint,
+                    lxm,
+                    error = %err,
+                    "skipping invalid private-space notify endpoint URL"
+                );
+                return;
+            }
+        };
+        match self.post_knot_signed_json(indexer, url, lxm, body).await {
+            Ok(resp) if !resp.status.is_success() => {
+                tracing::warn!(
+                    indexer = %indexer,
+                    endpoint = %endpoint,
+                    lxm,
+                    status = resp.status.as_u16(),
+                    "private-space notify webhook returned non-success status"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(
+                    indexer = %indexer,
+                    endpoint = %endpoint,
+                    lxm,
+                    error = %err,
+                    "best-effort private-space notify webhook delivery failed"
+                );
+            }
         }
     }
 
@@ -835,9 +926,20 @@ where
         car_bytes: &[u8],
     ) {
         let now = self.now_unix_seconds();
-        let Ok(leases) = self.list_repo_leases_or_empty(repo).await else {
-            return;
+        let leases = match self.list_repo_leases_or_empty(repo).await {
+            Ok(leases) => leases,
+            Err(err) => {
+                tracing::warn!(
+                    repo = %repo,
+                    error = %err,
+                    "failed to list repo leases for notifyWrite"
+                );
+                return;
+            }
         };
+        if leases.iter().any(|l| l.expires_at <= now) {
+            self.prune_expired_leases_best_effort(repo, now).await;
+        }
         let active_leases: Vec<SpaceLease> =
             leases.into_iter().filter(|l| l.expires_at > now).collect();
         if active_leases.is_empty() {
@@ -894,18 +996,13 @@ where
                 endpoints.push(url);
             }
             for endpoint in endpoints {
-                let base = endpoint.trim_end_matches('/');
-                let Ok(url) = Url::parse(&format!("{base}/xrpc/{NOTIFY_WRITE_NSID}")) else {
-                    continue;
-                };
-                let _ = self
-                    .post_knot_signed_json(
-                        &lease.indexer,
-                        url,
-                        NOTIFY_WRITE_NSID,
-                        payload_bytes.clone(),
-                    )
-                    .await;
+                self.deliver_notify_webhook_best_effort(
+                    &lease.indexer,
+                    &endpoint,
+                    NOTIFY_WRITE_NSID,
+                    payload_bytes.clone(),
+                )
+                .await;
             }
         }
     }
@@ -931,21 +1028,32 @@ where
             Err(_) => return,
         };
         for endpoint in endpoints {
-            let base = endpoint.trim_end_matches('/');
-            let Ok(url) = Url::parse(&format!("{base}/xrpc/{NOTIFY_LEASE_CHANGED_NSID}")) else {
-                continue;
-            };
-            let _ = self
-                .post_knot_signed_json(indexer, url, NOTIFY_LEASE_CHANGED_NSID, body.clone())
-                .await;
+            self.deliver_notify_webhook_best_effort(
+                indexer,
+                &endpoint,
+                NOTIFY_LEASE_CHANGED_NSID,
+                body.clone(),
+            )
+            .await;
         }
     }
 
     pub(crate) async fn notify_space_deleted(&self, repo: &RepoDid) {
         let now = self.now_unix_seconds();
-        let Ok(leases) = self.list_repo_leases_or_empty(repo).await else {
-            return;
+        let leases = match self.list_repo_leases_or_empty(repo).await {
+            Ok(leases) => leases,
+            Err(err) => {
+                tracing::warn!(
+                    repo = %repo,
+                    error = %err,
+                    "failed to list repo leases for notifySpaceDeleted"
+                );
+                return;
+            }
         };
+        if leases.iter().any(|l| l.expires_at <= now) {
+            self.prune_expired_leases_best_effort(repo, now).await;
+        }
         for lease in leases.into_iter().filter(|l| l.expires_at > now) {
             let body = match serde_json::to_vec(&json!({
                 "space": repo.as_str(),
@@ -961,19 +1069,13 @@ where
                 endpoints.push(url);
             }
             for endpoint in endpoints {
-                let base = endpoint.trim_end_matches('/');
-                let Ok(url) = Url::parse(&format!("{base}/xrpc/{NOTIFY_SPACE_DELETED_NSID}"))
-                else {
-                    continue;
-                };
-                let _ = self
-                    .post_knot_signed_json(
-                        &lease.indexer,
-                        url,
-                        NOTIFY_SPACE_DELETED_NSID,
-                        body.clone(),
-                    )
-                    .await;
+                self.deliver_notify_webhook_best_effort(
+                    &lease.indexer,
+                    &endpoint,
+                    NOTIFY_SPACE_DELETED_NSID,
+                    body.clone(),
+                )
+                .await;
             }
         }
     }

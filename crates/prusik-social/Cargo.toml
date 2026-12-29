@@ -20,6 +20,7 @@ url.workspace = true
 [dev-dependencies]
 futures.workspace = true
 http.workspace = true
+prusik-testutil.workspace = true
 
 [lints]
 workspace = true

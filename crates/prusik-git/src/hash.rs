@@ -26,11 +26,6 @@ impl PackHasher {
                 message: err.to_string(),
             })
     }
-
-    pub fn finalize(self) -> Oid {
-        self.try_finalize()
-            .expect("pack hashing detected SHA-1 collision attack")
-    }
 }
 
 /// Computes the canonical Git object hash (`"<kind> <len>\0<data>"`) for
@@ -46,13 +41,6 @@ pub fn try_compute_object_oid(
             oid: None,
             message: err.to_string(),
         })
-}
-
-/// Computes the canonical Git object hash (`"<kind> <len>\0<data>"`) for
-/// `format`.
-pub fn compute_object_oid(format: ObjectFormat, kind: ObjectKind, data: &[u8]) -> Oid {
-    try_compute_object_oid(format, kind, data)
-        .expect("object hashing detected SHA-1 collision attack")
 }
 
 pub const fn kind_to_gix(kind: ObjectKind) -> gix_object::Kind {

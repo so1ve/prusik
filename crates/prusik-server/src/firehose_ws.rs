@@ -12,10 +12,10 @@ use http::{Uri, header};
 use prusik_core::{FirehoseReplayOutcome, parse_firehose_cursor, stamp_frame_seq};
 use prusik_ports::FirehoseHub;
 use prusik_types::WireError;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio::time::{Interval, MissedTickBehavior};
 
-use crate::axum_server::{NativeKnot, wire_error_axum};
+use crate::axum_server::{AxumAppState, NativeKnot, wire_error_axum};
 
 const WS_REPLAY_BATCH_SIZE: u32 = 1000;
 const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
@@ -31,7 +31,7 @@ fn extract_cursor_param(uri: &Uri) -> Option<String> {
 }
 
 pub async fn handle_subscribe_repos(
-    State(knot): State<Arc<NativeKnot>>,
+    State(state): State<AxumAppState>,
     uri: Uri,
     headers: http::HeaderMap,
     ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
@@ -52,10 +52,13 @@ pub async fn handle_subscribe_repos(
         );
     };
 
+    let knot = state.knot;
+    let shutdown_rx = state.shutdown_rx;
+
     // Subscribe BEFORE upgrading/replaying so no frame committed during replay
     // is lost across the replay-to-live boundary.
     let live_rx = knot.firehose.subscribe();
-    ws.on_upgrade(move |socket| handle_firehose_socket(socket, knot, cursor, live_rx))
+    ws.on_upgrade(move |socket| handle_firehose_socket(socket, knot, cursor, live_rx, shutdown_rx))
 }
 
 async fn send_close(socket: &mut WebSocket, code: u16, reason: impl Into<Utf8Bytes>) {
@@ -67,13 +70,40 @@ async fn send_close(socket: &mut WebSocket, code: u16, reason: impl Into<Utf8Byt
         .await;
 }
 
+fn is_shutting_down(shutdown_rx: &Option<watch::Receiver<bool>>) -> bool {
+    shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow())
+}
+
+async fn wait_for_shutdown(shutdown_rx: &mut Option<watch::Receiver<bool>>) {
+    let Some(rx) = shutdown_rx.as_mut() else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
 async fn handle_firehose_socket(
     mut socket: WebSocket,
     knot: Arc<NativeKnot>,
     cursor: Option<i64>,
     mut live_rx: broadcast::Receiver<prusik_ports::FirehoseFrame>,
+    mut shutdown_rx: Option<watch::Receiver<bool>>,
 ) {
     let mut last_sent_seq: i64 = cursor.unwrap_or(0);
+
+    if is_shutting_down(&shutdown_rx) {
+        send_close(
+            &mut socket,
+            WS_CLOSE_GOING_AWAY,
+            Utf8Bytes::from_static("server shutting down"),
+        )
+        .await;
+        return;
+    }
 
     if let Some(requested_cursor) = cursor {
         match knot
@@ -100,6 +130,15 @@ async fn handle_firehose_socket(
                 }
                 let mut batch_len = frames.len();
                 for frame in frames {
+                    if is_shutting_down(&shutdown_rx) {
+                        send_close(
+                            &mut socket,
+                            WS_CLOSE_GOING_AWAY,
+                            Utf8Bytes::from_static("server shutting down"),
+                        )
+                        .await;
+                        return;
+                    }
                     last_sent_seq = frame.seq;
                     if socket.send(Message::Binary(frame.bytes)).await.is_err() {
                         return;
@@ -108,6 +147,15 @@ async fn handle_firehose_socket(
                 // Drain remaining retained history if more than one batch
                 // existed.
                 while batch_len == WS_REPLAY_BATCH_SIZE as usize {
+                    if is_shutting_down(&shutdown_rx) {
+                        send_close(
+                            &mut socket,
+                            WS_CLOSE_GOING_AWAY,
+                            Utf8Bytes::from_static("server shutting down"),
+                        )
+                        .await;
+                        return;
+                    }
                     let next_batch = match knot
                         .firehose
                         .replay_frames(last_sent_seq, WS_REPLAY_BATCH_SIZE)
@@ -127,6 +175,15 @@ async fn handle_firehose_socket(
                     };
                     batch_len = next_batch.len();
                     for frame in next_batch {
+                        if is_shutting_down(&shutdown_rx) {
+                            send_close(
+                                &mut socket,
+                                WS_CLOSE_GOING_AWAY,
+                                Utf8Bytes::from_static("server shutting down"),
+                            )
+                            .await;
+                            return;
+                        }
                         let stamped = match stamp_frame_seq(&frame.bytes, frame.seq) {
                             Ok(bytes) => bytes,
                             Err(err) => {
@@ -160,6 +217,15 @@ async fn handle_firehose_socket(
 
     loop {
         tokio::select! {
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                send_close(
+                    &mut socket,
+                    WS_CLOSE_GOING_AWAY,
+                    Utf8Bytes::from_static("server shutting down"),
+                )
+                .await;
+                break;
+            }
             recv = live_rx.recv() => {
                 match recv {
                     Ok(frame) => {
@@ -513,5 +579,43 @@ mod tests {
         assert_eq!(code, Some(WS_CLOSE_POLICY_VIOLATION));
 
         let _ = shutdown.send(());
+    }
+
+    #[tokio::test]
+    async fn ws_subscribe_repos_sends_clean_close_and_exits_on_graceful_shutdown() {
+        let knot = test_knot();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server_task = tokio::spawn(async move {
+            serve(listener, knot, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .unwrap();
+        });
+
+        let (headers, mut ws) =
+            TestWsClient::connect(addr, "/xrpc/com.atproto.sync.subscribeRepos").await;
+        assert!(headers.starts_with("HTTP/1.1 101"), "headers: {headers}");
+
+        // Trigger graceful shutdown while the WebSocket subscriber is idle.
+        shutdown_tx.send(()).unwrap();
+
+        let frame = tokio::time::timeout(Duration::from_secs(2), ws.next_frame())
+            .await
+            .expect("idle WebSocket did not receive Close frame on shutdown");
+        assert!(
+            matches!(frame, WsFrame::Close(Some(WS_CLOSE_GOING_AWAY))),
+            "expected Close(1001 Going Away) on graceful shutdown"
+        );
+        drop(ws);
+
+        // Server must complete graceful shutdown promptly without hanging.
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("axum::serve hung waiting for idle WebSocket on shutdown")
+            .unwrap();
     }
 }

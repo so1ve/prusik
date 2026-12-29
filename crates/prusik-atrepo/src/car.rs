@@ -267,4 +267,76 @@ mod tests {
         let err = decode_car(&valid).unwrap_err();
         assert!(matches!(err, AtrepoError::Car(_)));
     }
+
+    #[test]
+    fn decode_car_rejects_every_truncation_and_malformed_header_without_panicking() {
+        let b1 = encode(&Ipld::String("block-one".into())).unwrap();
+        let c1 = cid_of(&b1);
+        let valid = car(c1, [(&c1, b1.as_slice())]).unwrap();
+        let mut hdr_end = 0;
+        let hdr_len = read_varint(&valid, &mut hdr_end).unwrap() as usize;
+        hdr_end += hdr_len;
+
+        // Every strict prefix truncation except the exact header boundary (a
+        // valid 0-block CAR) must return Err cleanly (zero panics).
+        for len in 0..valid.len() {
+            let res = decode_car(&valid[..len]);
+            if len == hdr_end {
+                let dec = res.unwrap();
+                assert_eq!(dec.roots, vec![c1]);
+                assert!(dec.blocks.is_empty());
+            } else {
+                assert!(
+                    res.is_err(),
+                    "expected CAR decode error at truncated length {len} of {}",
+                    valid.len()
+                );
+            }
+        }
+
+        // Non-map CBOR header.
+        let non_map = encode(&Ipld::Integer(1)).unwrap();
+        let mut bad_non_map = Vec::new();
+        write_varint(non_map.len() as u64, &mut bad_non_map);
+        bad_non_map.extend_from_slice(&non_map);
+        assert!(decode_car(&bad_non_map).is_err());
+
+        // Unsupported CAR version 2.
+        let v2_hdr = encode(&map([
+            ("roots", Ipld::List(vec![Ipld::Link(c1)])),
+            ("version", Ipld::Integer(2)),
+        ]))
+        .unwrap();
+        let mut bad_v2 = Vec::new();
+        write_varint(v2_hdr.len() as u64, &mut bad_v2);
+        bad_v2.extend_from_slice(&v2_hdr);
+        assert!(decode_car(&bad_v2).is_err());
+
+        // Missing roots field and non-link root entry.
+        let missing_roots = encode(&map([("version", Ipld::Integer(1))])).unwrap();
+        let mut bad_missing = Vec::new();
+        write_varint(missing_roots.len() as u64, &mut bad_missing);
+        bad_missing.extend_from_slice(&missing_roots);
+        assert!(decode_car(&bad_missing).is_err());
+
+        let non_link_roots = encode(&map([
+            ("roots", Ipld::List(vec![Ipld::String("not-a-cid".into())])),
+            ("version", Ipld::Integer(1)),
+        ]))
+        .unwrap();
+        let mut bad_root_type = Vec::new();
+        write_varint(non_link_roots.len() as u64, &mut bad_root_type);
+        bad_root_type.extend_from_slice(&non_link_roots);
+        assert!(decode_car(&bad_root_type).is_err());
+
+        // Varint overflow (10 continuation bytes) and bogus block CID.
+        assert!(decode_car(&[0xff; 10]).is_err());
+        let mut bad_block_cid = valid.clone();
+        let mut off = 0;
+        let hdr_len = read_varint(&bad_block_cid, &mut off).unwrap() as usize;
+        bad_block_cid.truncate(off + hdr_len);
+        write_varint(2, &mut bad_block_cid);
+        bad_block_cid.extend_from_slice(&[0xff, 0xff]);
+        assert!(decode_car(&bad_block_cid).is_err());
+    }
 }

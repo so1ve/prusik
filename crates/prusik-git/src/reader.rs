@@ -61,6 +61,49 @@ struct PackCache {
     remote_packs: HashSet<String>,
 }
 
+fn inflate_and_apply_delta(
+    compressed_delta: &[u8],
+    declared_size: u64,
+    base_bytes: &[u8],
+    limits: PackLimits,
+    total_inflated: &mut u64,
+) -> Result<Bytes, GitError> {
+    let (delta, _) = inflate_bounded(compressed_delta, declared_size, limits, total_inflated)?;
+    let data = apply_delta(base_bytes, &delta, limits)?;
+    *total_inflated = total_inflated.saturating_add(data.len() as u64);
+    limits.check_total_inflated_bytes(*total_inflated)?;
+    Ok(Bytes::from(data))
+}
+
+fn unwind_ofs_delta_stack(
+    pack_id: &str,
+    mut current: (ObjectKind, Bytes),
+    stack: &mut Vec<(u64, Vec<u8>)>,
+    limits: PackLimits,
+    total_inflated: &mut u64,
+    resolved_by_pos: &mut HashMap<(String, u64), (ObjectKind, Bytes)>,
+) -> Result<(ObjectKind, Bytes), GitError> {
+    while let Some((entry_off, delta)) = stack.pop() {
+        let data = apply_delta(&current.1, &delta, limits)?;
+        *total_inflated = total_inflated.saturating_add(data.len() as u64);
+        limits.check_total_inflated_bytes(*total_inflated)?;
+        current = (current.0, Bytes::from(data));
+        resolved_by_pos.insert((pack_id.to_string(), entry_off), current.clone());
+    }
+    Ok(current)
+}
+
+fn record_resolved_object(
+    loc: &PackLocation,
+    kind: ObjectKind,
+    bytes: Bytes,
+    resolved: &mut HashMap<Oid, (ObjectKind, Bytes)>,
+    resolved_by_pos: &mut HashMap<(String, u64), (ObjectKind, Bytes)>,
+) {
+    resolved.insert(loc.oid, (kind, bytes.clone()));
+    resolved_by_pos.insert((loc.pack_id.clone(), loc.pack_offset), (kind, bytes));
+}
+
 /// Async Git object reader backed by [`GitMetaReader`] + [`ObjectStore`].
 ///
 /// Supports:
@@ -323,10 +366,13 @@ impl PackObjectReader {
                             limits,
                             &mut total_inflated,
                         )?;
-                        let bytes = Bytes::from(data);
-                        resolved.insert(loc.oid, (kind, bytes.clone()));
-                        resolved_by_pos
-                            .insert((loc.pack_id.clone(), loc.pack_offset), (kind, bytes));
+                        record_resolved_object(
+                            &loc,
+                            kind,
+                            Bytes::from(data),
+                            &mut resolved,
+                            &mut resolved_by_pos,
+                        );
                         progressed = true;
                     }
                     RawEntryKind::OfsDelta { back_offset } => {
@@ -340,19 +386,20 @@ impl PackObjectReader {
                             .or_else(|| loc.delta_base.and_then(|oid| resolved.get(&oid).cloned()));
 
                         if let Some((base_kind, base_bytes)) = base {
-                            let (delta, _) = inflate_bounded(
+                            let bytes = inflate_and_apply_delta(
                                 &raw[hdr_len..],
                                 declared_size,
+                                &base_bytes,
                                 limits,
                                 &mut total_inflated,
                             )?;
-                            let data = apply_delta(&base_bytes, &delta, limits)?;
-                            total_inflated = total_inflated.saturating_add(data.len() as u64);
-                            limits.check_total_inflated_bytes(total_inflated)?;
-                            let bytes = Bytes::from(data);
-                            resolved.insert(loc.oid, (base_kind, bytes.clone()));
-                            resolved_by_pos
-                                .insert((loc.pack_id.clone(), loc.pack_offset), (base_kind, bytes));
+                            record_resolved_object(
+                                &loc,
+                                base_kind,
+                                bytes,
+                                &mut resolved,
+                                &mut resolved_by_pos,
+                            );
                             progressed = true;
                         } else {
                             if let Some(base_oid) = loc.delta_base {
@@ -373,19 +420,20 @@ impl PackObjectReader {
                     }
                     RawEntryKind::RefDelta { base_oid } => {
                         if let Some((base_kind, base_bytes)) = resolved.get(&base_oid).cloned() {
-                            let (delta, _) = inflate_bounded(
+                            let bytes = inflate_and_apply_delta(
                                 &raw[hdr_len..],
                                 declared_size,
+                                &base_bytes,
                                 limits,
                                 &mut total_inflated,
                             )?;
-                            let data = apply_delta(&base_bytes, &delta, limits)?;
-                            total_inflated = total_inflated.saturating_add(data.len() as u64);
-                            limits.check_total_inflated_bytes(total_inflated)?;
-                            let bytes = Bytes::from(data);
-                            resolved.insert(loc.oid, (base_kind, bytes.clone()));
-                            resolved_by_pos
-                                .insert((loc.pack_id.clone(), loc.pack_offset), (base_kind, bytes));
+                            record_resolved_object(
+                                &loc,
+                                base_kind,
+                                bytes,
+                                &mut resolved,
+                                &mut resolved_by_pos,
+                            );
                             progressed = true;
                         } else {
                             if !locations.contains_key(&base_oid) {
@@ -489,15 +537,14 @@ impl PackObjectReader {
         loop {
             limits.check_delta_depth(stack.len())?;
             if let Some(existing) = resolved_by_pos.get(&(pack_id.to_string(), cur_offset)) {
-                let mut current = existing.clone();
-                while let Some((entry_off, delta)) = stack.pop() {
-                    let data = apply_delta(&current.1, &delta, limits)?;
-                    *total_inflated = total_inflated.saturating_add(data.len() as u64);
-                    limits.check_total_inflated_bytes(*total_inflated)?;
-                    current = (current.0, Bytes::from(data));
-                    resolved_by_pos.insert((pack_id.to_string(), entry_off), current.clone());
-                }
-                return Ok(current);
+                return unwind_ofs_delta_stack(
+                    pack_id,
+                    existing.clone(),
+                    &mut stack,
+                    limits,
+                    total_inflated,
+                    resolved_by_pos,
+                );
             }
 
             let slice = self
@@ -509,16 +556,16 @@ impl PackObjectReader {
 
             match entry_kind {
                 RawEntryKind::Base(kind) => {
-                    let mut current = (kind, Bytes::from(payload));
+                    let current = (kind, Bytes::from(payload));
                     resolved_by_pos.insert((pack_id.to_string(), cur_offset), current.clone());
-                    while let Some((entry_off, delta)) = stack.pop() {
-                        let data = apply_delta(&current.1, &delta, limits)?;
-                        *total_inflated = total_inflated.saturating_add(data.len() as u64);
-                        limits.check_total_inflated_bytes(*total_inflated)?;
-                        current = (current.0, Bytes::from(data));
-                        resolved_by_pos.insert((pack_id.to_string(), entry_off), current.clone());
-                    }
-                    return Ok(current);
+                    return unwind_ofs_delta_stack(
+                        pack_id,
+                        current,
+                        &mut stack,
+                        limits,
+                        total_inflated,
+                        resolved_by_pos,
+                    );
                 }
                 RawEntryKind::OfsDelta { back_offset } => {
                     let next_offset = cur_offset.checked_sub(back_offset).ok_or_else(|| {
@@ -537,7 +584,10 @@ impl PackObjectReader {
 
     async fn ensure_pack_cache(&self, needed_packs: &HashSet<&str>) -> Result<(), GitError> {
         let needs_refresh = {
-            let guard = self.cache.lock().unwrap();
+            let guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             !guard.loaded
                 || needed_packs.iter().any(|pack_id| {
                     !guard.inline_packs.contains_key(*pack_id)
@@ -549,7 +599,10 @@ impl PackObjectReader {
         }
 
         let packs = self.meta.list_packs(&self.repo).await?;
-        let mut guard = self.cache.lock().unwrap();
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.loaded = true;
         for pack in packs {
             if let Some(inline) = pack.inline_bytes {
@@ -564,7 +617,7 @@ impl PackObjectReader {
     fn inline_pack(&self, pack_id: &str) -> Option<Bytes> {
         self.cache
             .lock()
-            .expect("pack cache mutex poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .inline_packs
             .get(pack_id)
             .cloned()
@@ -686,9 +739,8 @@ fn map_git_read_error(err: GitError) -> PortError {
         }
         GitError::LimitExceeded(other) => PortError::InvalidInput(other.to_string()),
         GitError::Port(port) => port,
-        GitError::CorruptObject { message, .. }
-        | GitError::Pack(message)
-        | GitError::Protocol(message) => PortError::Corrupt(message),
+        e @ GitError::CorruptObject { .. } => PortError::Corrupt(e.to_string()),
+        GitError::Pack(message) | GitError::Protocol(message) => PortError::Corrupt(message),
         other => PortError::Internal(other.to_string()),
     }
 }

@@ -10,6 +10,7 @@ members = [
   "crates/prusik-reads",
   "crates/prusik-server",
   "crates/prusik-social",
+  "crates/prusik-testutil",
   "crates/prusik-types",
   "crates/prusik-wasm",
 ]
@@ -22,7 +23,7 @@ repository = "https://github.com/so1ve/prusik"
 license = "MIT"
 
 [workspace.dependencies]
-axum = { version = "0.8", features = ["ws"] }
+axum = { version = "0.8", features = ["http2", "ws"] }
 base32 = "0.5"
 base64 = "0.22"
 bs58 = "0.5"
@@ -54,6 +55,7 @@ prusik-lfs = { path = "crates/prusik-lfs" }
 prusik-ports = { path = "crates/prusik-ports" }
 prusik-reads = { path = "crates/prusik-reads" }
 prusik-social = { path = "crates/prusik-social" }
+prusik-testutil = { path = "crates/prusik-testutil" }
 prusik-types = { path = "crates/prusik-types" }
 reqwest = { version = "0.13", default-features = false, features = ["gzip", "http2", "json", "rustls", "stream"] }
 rusqlite = { version = "0.38", features = ["bundled"] }

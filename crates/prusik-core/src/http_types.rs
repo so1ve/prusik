@@ -6,6 +6,7 @@ use std::ops::Deref;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use prusik_atproto::AtprotoError;
+use prusik_atrepo::AtrepoError;
 use prusik_git::GitError;
 use prusik_lfs::LfsError;
 use prusik_ports::PortError;
@@ -97,6 +98,15 @@ impl From<GitError> for CoreError {
 impl From<AtprotoError> for CoreError {
     fn from(error: AtprotoError) -> Self {
         Self::new(WireError::from(error))
+    }
+}
+
+impl From<AtrepoError> for CoreError {
+    fn from(error: AtrepoError) -> Self {
+        match error {
+            AtrepoError::Sign(port) => Self::from(port),
+            other => Self::new(WireError::internal(other.to_string())),
+        }
     }
 }
 
@@ -215,13 +225,83 @@ impl CoreRequest {
     }
 }
 
+/// Framework-agnostic outbound HTTP response body.
+///
+/// Allows `prusik-core` to return either eager in-memory bytes or a zero-copy
+/// object-storage read descriptor (`ObjectRange`) that native Axum streams from
+/// [`prusik_ports::ObjectStore`] and Cloudflare Workers stream directly from
+/// R2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreBody {
+    /// Eagerly buffered response bytes.
+    Bytes(Bytes),
+    /// Direct object-storage read (full object when `offset` and `length` are
+    /// `None`, or a bounded byte range when specified).
+    ObjectRange {
+        key: String,
+        offset: Option<u64>,
+        length: Option<u64>,
+    },
+}
+
+impl CoreBody {
+    pub fn empty() -> Self {
+        Self::Bytes(Bytes::new())
+    }
+
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Bytes(bytes) => Some(bytes.as_ref()),
+            Self::ObjectRange { .. } => None,
+        }
+    }
+
+    pub fn into_bytes(self) -> Option<Bytes> {
+        match self {
+            Self::Bytes(bytes) => Some(bytes),
+            Self::ObjectRange { .. } => None,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Bytes(bytes) => bytes.is_empty(),
+            Self::ObjectRange { length, .. } => *length == Some(0),
+        }
+    }
+}
+
+impl Default for CoreBody {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl From<Bytes> for CoreBody {
+    fn from(bytes: Bytes) -> Self {
+        Self::Bytes(bytes)
+    }
+}
+
+impl From<Vec<u8>> for CoreBody {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Bytes(Bytes::from(bytes))
+    }
+}
+
+impl From<&'static [u8]> for CoreBody {
+    fn from(bytes: &'static [u8]) -> Self {
+        Self::Bytes(Bytes::from_static(bytes))
+    }
+}
+
 /// Framework-agnostic outbound HTTP response returned by
 /// [`crate::KnotService::handle_http`].
 #[derive(Debug, Clone)]
 pub struct CoreResponse {
     pub status: StatusCode,
     pub headers: HeaderMap,
-    pub body: Bytes,
+    pub body: CoreBody,
 }
 
 impl CoreResponse {
@@ -229,7 +309,7 @@ impl CoreResponse {
         Self {
             status,
             headers: HeaderMap::new(),
-            body: Bytes::new(),
+            body: CoreBody::empty(),
         }
     }
 
@@ -239,7 +319,7 @@ impl CoreResponse {
         Self {
             status,
             headers,
-            body: body.into(),
+            body: CoreBody::Bytes(body.into()),
         }
     }
 
@@ -255,7 +335,29 @@ impl CoreResponse {
         Self {
             status,
             headers,
-            body: body.into(),
+            body: CoreBody::Bytes(body.into()),
+        }
+    }
+
+    pub fn object_range(
+        status: StatusCode,
+        content_type: &str,
+        key: String,
+        offset: Option<u64>,
+        length: Option<u64>,
+    ) -> Self {
+        let mut headers = HeaderMap::new();
+        if let Ok(val) = HeaderValue::from_str(content_type) {
+            headers.insert(header::CONTENT_TYPE, val);
+        }
+        Self {
+            status,
+            headers,
+            body: CoreBody::ObjectRange {
+                key,
+                offset,
+                length,
+            },
         }
     }
 
@@ -296,7 +398,7 @@ impl CoreResponse {
         Self {
             status: err.status,
             headers,
-            body: Bytes::from(err.to_json_bytes()),
+            body: CoreBody::Bytes(Bytes::from(err.to_json_bytes())),
         }
     }
 

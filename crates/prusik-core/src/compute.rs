@@ -18,15 +18,13 @@ use prusik_git::{
 };
 use prusik_ports::{
     BoxFuture, Clock, CommitGraphPage, CommitGraphQuery, CommitRow, CompactionRequest,
-    CompactionSummary, Entropy, GitMetaReader, HeavyIngestRequest, HeavyReadKind, HeavyReadRequest,
-    HttpClient, ObjectStore, OffloadedReceivePackResult, PackLocation, PackMeta, PackState,
-    PortError, PreparedPackSummary, PutOptions, RefSnapshot, RefUpdate, RegistryStore,
+    CompactionSummary, Entropy, GitMetaReader, GitObjectReader, HeavyIngestRequest, HeavyReadKind,
+    HeavyReadRequest, HttpClient, ObjectStore, OffloadedReceivePackResult, PackLocation, PackMeta,
+    PackState, PortError, PreparedPackSummary, PutOptions, RefSnapshot, RefUpdate, RegistryStore,
     RejectedRefCommand, RemoteSyncAuth, RemoteSyncRequest, RemoteSyncSummary, RepoGitSnapshot,
     RepoMetaStore,
 };
-use prusik_reads::{
-    ArchiveFormat, GetArchiveParams, GetBlameParams, GetDiffParams, GitReadEngine, ReadsError,
-};
+use prusik_reads::{ArchiveFormat, GetArchiveParams, GetBlameParams, GetDiffParams, GitReadEngine};
 use prusik_types::{
     BranchName, ObjectFormat, Oid, PackLimits, RefName, RepoDid, Tid, UnixSeconds, WireError,
 };
@@ -251,6 +249,25 @@ impl GitMetaReader for SnapshotGitMetaReader {
         Box::pin(async move { Ok(packs) })
     }
 
+    fn list_pack_headers<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+    ) -> BoxFuture<'a, Result<Vec<PackMeta>, PortError>> {
+        if repo != &self.repo_did {
+            return Box::pin(async move { Err(PortError::NotFound(repo.as_str().to_owned())) });
+        }
+        let headers = self
+            .snapshot
+            .packs
+            .iter()
+            .map(|p| PackMeta {
+                inline_bytes: None,
+                ..p.clone()
+            })
+            .collect();
+        Box::pin(async move { Ok(headers) })
+    }
+
     fn get_commit<'a>(
         &'a self,
         repo: &'a RepoDid,
@@ -318,7 +335,13 @@ impl ComputeContext {
     /// packfiles.
     pub fn next_pack_id(&self) -> String {
         let mut rand_bytes = [0u8; 2];
-        let _ = self.entropy.fill_bytes(&mut rand_bytes);
+        if let Err(err) = self.entropy.fill_bytes(&mut rand_bytes) {
+            tracing::warn!(
+                error = %err,
+                "entropy source failed while generating pack ID; falling back to clock-derived seed"
+            );
+            rand_bytes = (self.clock.now_unix_micros() as u16).to_be_bytes();
+        }
         let clock_id = u16::from_be_bytes(rand_bytes) & 0x03ff;
         Tid::from_parts(self.clock.now_unix_micros(), clock_id)
             .map(|t| t.to_string())
@@ -737,7 +760,7 @@ pub async fn execute_compact(
         }
     };
 
-    let packs = meta.list_packs(&req.repo_did).await?;
+    let packs = meta.list_pack_headers(&req.repo_did).await?;
     let mut active_packs = 0usize;
     let mut old_active_bytes = 0u64;
     for pack in &packs {
@@ -796,16 +819,41 @@ pub async fn execute_compact(
         Some(swap_tx)
     } else {
         if let Err(err) = ctx.meta.apply_compaction(&req.repo_did, swap_tx).await {
-            if let Some(key) = remote_pack_key {
-                let _ = ctx.objects.delete_batch(&[key]).await;
+            if let Some(key) = remote_pack_key
+                && let Err(del_err) = ctx.objects.delete_batch(std::slice::from_ref(&key)).await
+            {
+                tracing::warn!(
+                    repo = %req.repo_did,
+                    key = %key,
+                    error = %del_err,
+                    "failed to delete uncommitted compacted pack after apply_compaction error"
+                );
             }
             return Err(CoreError::from(err));
         }
-        if let Ok(usage) = ctx.meta.storage_usage(&req.repo_did).await {
-            let _ = ctx
-                .registry
-                .update_repo_storage_bytes(&req.repo_did, usage.total_bytes())
-                .await;
+        match ctx.meta.storage_usage(&req.repo_did).await {
+            Ok(usage) => {
+                if let Err(err) = ctx
+                    .registry
+                    .update_repo_storage_bytes(&req.repo_did, usage.total_bytes())
+                    .await
+                    && !matches!(err, PortError::Unsupported(_))
+                {
+                    tracing::warn!(
+                        repo = %req.repo_did,
+                        error = %err,
+                        "failed to sync repo storage bytes after compaction"
+                    );
+                }
+            }
+            Err(PortError::Unsupported(_)) => {}
+            Err(err) => {
+                tracing::warn!(
+                    repo = %req.repo_did,
+                    error = %err,
+                    "failed to read repo storage usage after compaction"
+                );
+            }
         }
         None
     };
@@ -832,6 +880,11 @@ fn check_response_limit(bytes: &Bytes, max_bytes: Option<u64>) -> CoreResult<()>
         ))));
     }
     Ok(())
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
+fn boxed_object_reader(reader: PackObjectReader) -> Arc<dyn GitObjectReader> {
+    Arc::new(reader)
 }
 
 /// Executes a heavy Git read operation (`Archive`, `Blame`, `Diff`, or
@@ -865,9 +918,9 @@ pub async fn execute_heavy_read(
             format,
             prefix,
         } => {
-            let archive_fmt = ArchiveFormat::parse_xrpc(&format).map_err(WireError::from)?;
-            let engine =
-                GitReadEngine::new(req.repo_did, reader, meta).with_clock(Arc::clone(&ctx.clock));
+            let archive_fmt = ArchiveFormat::parse_xrpc(&format)?;
+            let engine = GitReadEngine::new(req.repo_did, boxed_object_reader(reader), meta)
+                .with_clock(Arc::clone(&ctx.clock));
             let archive = engine
                 .get_archive(GetArchiveParams {
                     refspec: commit.to_hex(),
@@ -875,21 +928,13 @@ pub async fn execute_heavy_read(
                     format: archive_fmt,
                     max_archive_bytes: req.max_response_bytes,
                 })
-                .await
-                .map_err(|err| match err {
-                    ReadsError::ArchiveTooLarge { limit } => {
-                        CoreError::new(WireError::request_too_large(format!(
-                            "archive exceeds limit of {limit} bytes"
-                        )))
-                    }
-                    other => CoreError::new(WireError::from(other)),
-                })?;
+                .await?;
             check_response_limit(&archive.bytes, req.max_response_bytes)?;
             Ok((archive.content_type, archive.bytes))
         }
         HeavyReadKind::Blame { commit, path } => {
-            let engine =
-                GitReadEngine::new(req.repo_did, reader, meta).with_clock(Arc::clone(&ctx.clock));
+            let engine = GitReadEngine::new(req.repo_did, boxed_object_reader(reader), meta)
+                .with_clock(Arc::clone(&ctx.clock));
             let blame = engine
                 .get_blame(GetBlameParams {
                     refspec: commit.to_hex(),
@@ -904,8 +949,8 @@ pub async fn execute_heavy_read(
             Ok(("application/json", bytes))
         }
         HeavyReadKind::Diff { base, head, path } => {
-            let engine =
-                GitReadEngine::new(req.repo_did, reader, meta).with_clock(Arc::clone(&ctx.clock));
+            let engine = GitReadEngine::new(req.repo_did, boxed_object_reader(reader), meta)
+                .with_clock(Arc::clone(&ctx.clock));
             let paths = path.map(|p| vec![p.into_string()]).unwrap_or_default();
             let diff = engine
                 .get_diff(GetDiffParams {

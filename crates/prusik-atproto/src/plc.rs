@@ -295,38 +295,6 @@ mod tests {
 
     #[test]
     fn submit_plc_operation_posts_json_to_did_path() {
-        use std::sync::{Arc, Mutex};
-
-        use http::{HeaderMap, StatusCode};
-        use prusik_ports::{BoxFuture, HttpResponse, PortError};
-
-        struct Captured {
-            url: String,
-            body: Vec<u8>,
-        }
-        struct RecordingHttp(Arc<Mutex<Option<Captured>>>);
-        impl HttpClient for RecordingHttp {
-            fn execute<'a>(
-                &'a self,
-                req: HttpRequest,
-            ) -> BoxFuture<'a, Result<HttpResponse, PortError>> {
-                *self.0.lock().unwrap() = Some(Captured {
-                    url: req.url.as_str().to_owned(),
-                    body: req.body.unwrap_or_default().to_vec(),
-                });
-                Box::pin(async {
-                    Ok(HttpResponse {
-                        status: StatusCode::OK,
-                        headers: HeaderMap::new(),
-                        body: Bytes::new(),
-                    })
-                })
-            }
-        }
-
-        let captured = Arc::new(Mutex::new(None::<Captured>));
-        let captured_clone = Arc::clone(&captured);
-
         let signer = K256Signer::from_slice(&[9u8; 32]).unwrap();
         let prepared = prepare_repo_did(
             &signer,
@@ -334,7 +302,9 @@ mod tests {
             &[1u8; 16],
         )
         .unwrap();
-        let http = RecordingHttp(captured_clone);
+        let http = prusik_testutil::MockHttpClient::with_handler(|_req| {
+            Ok(prusik_testutil::ok_bytes_response(Bytes::new()))
+        });
         futures::executor::block_on(submit_plc_operation(
             &http,
             &Url::parse("https://plc.directory").unwrap(),
@@ -343,9 +313,14 @@ mod tests {
         ))
         .unwrap();
 
-        let cap = captured.lock().unwrap().take().unwrap();
-        assert_eq!(cap.url, format!("https://plc.directory/{}", prepared.did));
-        let sent: Value = serde_json::from_slice(&cap.body).unwrap();
+        let recorded = http.recorded_requests();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].url.as_str(),
+            format!("https://plc.directory/{}", prepared.did)
+        );
+        let sent: Value =
+            serde_json::from_slice(recorded[0].body.as_deref().unwrap_or_default()).unwrap();
         assert_eq!(sent, prepared.operation);
     }
 }

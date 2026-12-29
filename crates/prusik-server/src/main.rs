@@ -12,8 +12,9 @@ use prusik_atproto::K256Signer;
 use prusik_core::{DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES, KnotConfig};
 use prusik_ports::{ComputeOffload, Entropy};
 use prusik_server::{
-    DEFAULT_COMPACTION_SWEEP_INTERVAL, DEFAULT_MAX_BODY_BYTES, HttpComputeOffload, HttpLimits,
-    NativeKnot, ObjectStoreAdapter, OsEntropy, S3Config, serve,
+    ComputeServerState, DEFAULT_COMPACTION_SWEEP_INTERVAL, DEFAULT_MAX_BODY_BYTES,
+    HttpComputeOffload, HttpLimits, NativeKnot, ObjectStoreAdapter, OsEntropy, S3Config, serve,
+    serve_compute_only,
 };
 use prusik_types::{
     AccountDid, AdmissionPolicy, ObjectFormat, ServiceDid, StorageQuota, lowercase_hex,
@@ -37,6 +38,7 @@ impl From<ObjectFormatArg> for ObjectFormat {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Parser)]
 #[command(
     name = "prusik-server",
@@ -148,6 +150,13 @@ struct Cli {
     /// authenticating outbound compute-offload requests.
     #[arg(long, env = "PRUSIK_COMPUTE_SECRET", hide_env_values = true)]
     compute_secret: Option<String>,
+
+    /// Run in stateless compute-only mode, mounting only `GET /xrpc/_health`
+    /// and `POST /_internal/compute/*` (requires `--compute-secret`, skips
+    /// signing key loading/generation, omits public knot routes and WebSockets,
+    /// and disables background outbox/compaction sweepers).
+    #[arg(long, env = "PRUSIK_COMPUTE_ONLY", default_value_t = false)]
+    compute_only: bool,
 
     /// Optional base URL of a dedicated external compute-offload service
     /// (Cloudflare Containers, Cloud Run, AWS Lambda, or split compute node).
@@ -376,6 +385,25 @@ fn build_object_store(cli: &Cli) -> Result<(ObjectStoreAdapter, String), String>
     Ok((adapter, format!("local-fs:{}", objects_dir.display())))
 }
 
+fn build_compute_only_state(cli: &Cli) -> Result<(Arc<ComputeServerState>, String), String> {
+    let secret = cli
+        .compute_secret
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            "--compute-only requires --compute-secret (PRUSIK_COMPUTE_SECRET)".to_owned()
+        })?;
+    let (objects, storage_desc) = build_object_store(cli)?;
+    let state = ComputeServerState::stateless(
+        Arc::new(objects),
+        HttpLimits::default(),
+        secret,
+        cli.max_body_bytes,
+    )
+    .map_err(|e| format!("failed to initialize compute server state: {e}"))?;
+    Ok((Arc::new(state), storage_desc))
+}
+
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -405,6 +433,30 @@ async fn shutdown_signal() {
 }
 
 async fn run(cli: Cli) -> Result<(), String> {
+    if cli.compute_only {
+        let (state, storage_desc) = build_compute_only_state(&cli)?;
+        let listener = TcpListener::bind(cli.listen)
+            .await
+            .map_err(|e| format!("failed to bind {}: {e}", cli.listen))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| format!("failed to inspect local bind addr: {e}"))?;
+
+        tracing::info!(
+            mode = "compute-only",
+            listen = %local_addr,
+            storage = %storage_desc,
+            max_body_bytes = cli.max_body_bytes,
+            "prusik-server listening in compute-only mode"
+        );
+
+        serve_compute_only(listener, state, shutdown_signal())
+            .await
+            .map_err(|e| format!("server exited with error: {e}"))?;
+        tracing::info!("prusik-server stopped cleanly");
+        return Ok(());
+    }
+
     std::fs::create_dir_all(&cli.data_dir).map_err(|e| {
         format!(
             "failed to create data directory {}: {e}",
@@ -531,7 +583,52 @@ mod tests {
         assert_eq!(cfg.trusted_indexers.len(), 2);
         assert_eq!(cfg.storage_quota.max_repo_bytes, Some(536_870_912));
         assert_eq!(cfg.storage_quota.max_owner_bytes, Some(2_147_483_648));
+        assert_eq!(cfg.runtime_profile, prusik_core::RuntimeProfile::Native);
         assert_eq!(cli.compaction_interval_secs, 120);
+        assert!(!cli.compute_only);
+
+        let default_cli = Cli::parse_from(["prusik-server"]);
+        let default_cfg = build_config(&default_cli).unwrap();
+        assert_eq!(default_cfg.default_object_format, ObjectFormat::Sha256);
+        assert_eq!(
+            default_cfg.runtime_profile,
+            prusik_core::RuntimeProfile::Native
+        );
+    }
+
+    #[test]
+    fn compute_only_mode_requires_secret_and_never_creates_signing_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_str().unwrap();
+
+        let missing_secret =
+            Cli::parse_from(["prusik-server", "--compute-only", "--data-dir", data_dir]);
+        assert!(missing_secret.compute_only);
+        assert!(build_compute_only_state(&missing_secret).is_err());
+        assert!(!dir.path().join("signing.key").exists());
+
+        let blank_secret = Cli::parse_from([
+            "prusik-server",
+            "--compute-only",
+            "--compute-secret",
+            "   ",
+            "--data-dir",
+            data_dir,
+        ]);
+        assert!(build_compute_only_state(&blank_secret).is_err());
+
+        let valid = Cli::parse_from([
+            "prusik-server",
+            "--compute-only",
+            "--compute-secret",
+            "compute-secret-token",
+            "--data-dir",
+            data_dir,
+        ]);
+        let (state, storage_desc) = build_compute_only_state(&valid).unwrap();
+        assert_eq!(state.shared_secret.as_deref(), Some("compute-secret-token"));
+        assert!(storage_desc.starts_with("local-fs:"));
+        assert!(!dir.path().join("signing.key").exists());
     }
 
     #[test]

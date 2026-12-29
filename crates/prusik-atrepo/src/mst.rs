@@ -7,6 +7,13 @@ use sha2::{Digest, Sha256};
 
 use crate::{AtrepoError, cid_of, decode, encode, link, map};
 
+/// Maximum MST traversal depth before rejecting a tree as cyclic or
+/// pathologically deep.
+pub const MAX_MST_DEPTH: usize = 64;
+
+/// Maximum decoded MST key byte length.
+pub const MAX_MST_KEY_BYTES: usize = 1024;
+
 /// Built ATProto Merkle Search Tree (MST) containing its root CID and all node
 /// blocks.
 #[derive(Debug, Clone)]
@@ -91,6 +98,91 @@ fn build_node(
     Ok(cid)
 }
 
+struct DecodedEntry {
+    key: String,
+    value: Cid,
+    right: Option<Cid>,
+}
+
+struct DecodedNode {
+    left: Option<Cid>,
+    entries: Vec<DecodedEntry>,
+}
+
+fn decode_optional_link(
+    fields: &BTreeMap<String, Ipld>,
+    field: &str,
+) -> Result<Option<Cid>, AtrepoError> {
+    match fields.get(field) {
+        None | Some(Ipld::Null) => Ok(None),
+        Some(Ipld::Link(c)) => Ok(Some(*c)),
+        Some(_) => Err(AtrepoError::Record(format!(
+            "MST field '{field}' is not a CID link or null"
+        ))),
+    }
+}
+
+fn decode_entry_key(
+    fields: &BTreeMap<String, Ipld>,
+    prev_key: &[u8],
+) -> Result<String, AtrepoError> {
+    let prefix_len = match fields.get("p") {
+        Some(Ipld::Integer(n)) => usize::try_from(*n)
+            .map_err(|_| AtrepoError::Record("invalid MST prefix length".into()))?,
+        _ => return Err(AtrepoError::Record("MST entry missing 'p'".into())),
+    };
+    let Some(Ipld::Bytes(suffix)) = fields.get("k") else {
+        return Err(AtrepoError::Record("MST entry missing 'k'".into()));
+    };
+    if prefix_len > prev_key.len() {
+        return Err(AtrepoError::Record(
+            "MST prefix length exceeds previous key".into(),
+        ));
+    }
+    let full_len = prefix_len
+        .checked_add(suffix.len())
+        .ok_or_else(|| AtrepoError::Record("MST key length overflow".into()))?;
+    if full_len > MAX_MST_KEY_BYTES {
+        return Err(AtrepoError::Record(format!(
+            "MST key length {full_len} exceeds limit of {MAX_MST_KEY_BYTES} bytes"
+        )));
+    }
+    let mut full_key = Vec::with_capacity(full_len);
+    full_key.extend_from_slice(&prev_key[..prefix_len]);
+    full_key.extend_from_slice(suffix);
+    String::from_utf8(full_key)
+        .map_err(|_| AtrepoError::Record("MST key is not valid UTF-8".into()))
+}
+
+fn decode_mst_node(bytes: &[u8]) -> Result<DecodedNode, AtrepoError> {
+    let Ipld::Map(node) = decode(bytes)? else {
+        return Err(AtrepoError::Record("MST node is not a CBOR map".into()));
+    };
+    let left = decode_optional_link(&node, "l")?;
+    let Ipld::List(raw_entries) = node
+        .get("e")
+        .ok_or_else(|| AtrepoError::Record("MST node missing 'e' entries".into()))?
+    else {
+        return Err(AtrepoError::Record("MST node 'e' is not a list".into()));
+    };
+
+    let mut entries: Vec<DecodedEntry> = Vec::with_capacity(raw_entries.len());
+    for entry in raw_entries {
+        let Ipld::Map(fields) = entry else {
+            return Err(AtrepoError::Record("MST entry is not a map".into()));
+        };
+        let prev_key = entries.last().map(|e| e.key.as_bytes()).unwrap_or(&[]);
+        let key = decode_entry_key(fields, prev_key)?;
+        let value = match fields.get("v") {
+            Some(Ipld::Link(c)) => *c,
+            _ => return Err(AtrepoError::Record("MST entry missing 'v'".into())),
+        };
+        let right = decode_optional_link(fields, "t")?;
+        entries.push(DecodedEntry { key, value, right });
+    }
+    Ok(DecodedNode { left, entries })
+}
+
 /// Decodes an MST from `root` and its block map back into sorted `(key ->
 /// value_cid)` entries.
 pub fn read_tree(
@@ -98,65 +190,40 @@ pub fn read_tree(
     blocks: &BTreeMap<Cid, Vec<u8>>,
 ) -> Result<BTreeMap<String, Cid>, AtrepoError> {
     let mut out = BTreeMap::new();
-    read_node(root, blocks, &mut out)?;
+    let mut visited = HashSet::new();
+    read_node(root, blocks, 0, &mut visited, &mut out)?;
     Ok(out)
 }
 
 fn read_node(
     cid: Cid,
     blocks: &BTreeMap<Cid, Vec<u8>>,
+    depth: usize,
+    visited: &mut HashSet<Cid>,
     out: &mut BTreeMap<String, Cid>,
 ) -> Result<(), AtrepoError> {
+    if depth > MAX_MST_DEPTH {
+        return Err(AtrepoError::Record(format!(
+            "MST depth exceeds maximum of {MAX_MST_DEPTH}"
+        )));
+    }
+    if !visited.insert(cid) {
+        return Err(AtrepoError::Record(format!(
+            "cyclic or duplicate MST node {cid}"
+        )));
+    }
     let bytes = blocks
         .get(&cid)
         .ok_or_else(|| AtrepoError::Record(format!("missing MST node block {cid}")))?;
-    let Ipld::Map(node) = decode(bytes)? else {
-        return Err(AtrepoError::Record("MST node is not a CBOR map".into()));
-    };
+    let node = decode_mst_node(bytes)?;
 
-    if let Some(Ipld::Link(left)) = node.get("l") {
-        read_node(*left, blocks, out)?;
+    if let Some(left) = node.left {
+        read_node(left, blocks, depth + 1, visited, out)?;
     }
-
-    let Ipld::List(entries) = node
-        .get("e")
-        .ok_or_else(|| AtrepoError::Record("MST node missing 'e' entries".into()))?
-    else {
-        return Err(AtrepoError::Record("MST node 'e' is not a list".into()));
-    };
-
-    let mut prev_key: Vec<u8> = Vec::new();
-    for entry in entries {
-        let Ipld::Map(fields) = entry else {
-            return Err(AtrepoError::Record("MST entry is not a map".into()));
-        };
-        let prefix_len = match fields.get("p") {
-            Some(Ipld::Integer(n)) => usize::try_from(*n)
-                .map_err(|_| AtrepoError::Record("invalid MST prefix length".into()))?,
-            _ => return Err(AtrepoError::Record("MST entry missing 'p'".into())),
-        };
-        let Some(Ipld::Bytes(suffix)) = fields.get("k") else {
-            return Err(AtrepoError::Record("MST entry missing 'k'".into()));
-        };
-        let value = match fields.get("v") {
-            Some(Ipld::Link(c)) => *c,
-            _ => return Err(AtrepoError::Record("MST entry missing 'v'".into())),
-        };
-        if prefix_len > prev_key.len() {
-            return Err(AtrepoError::Record(
-                "MST prefix length exceeds previous key".into(),
-            ));
-        }
-        let mut full_key = Vec::with_capacity(prefix_len + suffix.len());
-        full_key.extend_from_slice(&prev_key[..prefix_len]);
-        full_key.extend_from_slice(suffix);
-        let key_str = String::from_utf8(full_key.clone())
-            .map_err(|_| AtrepoError::Record("MST key is not valid UTF-8".into()))?;
-        out.insert(key_str, value);
-        prev_key = full_key;
-
-        if let Some(Ipld::Link(right)) = fields.get("t") {
-            read_node(*right, blocks, out)?;
+    for entry in node.entries {
+        out.insert(entry.key, entry.value);
+        if let Some(right) = entry.right {
+            read_node(right, blocks, depth + 1, visited, out)?;
         }
     }
     Ok(())
@@ -175,20 +242,44 @@ pub fn proof(records: &BTreeMap<String, Cid>, target_key: &str) -> Result<Tree, 
     let mut kept = Vec::new();
     let mut seen = HashSet::new();
 
-    collect_proof(tree.root, target_key, &block_map, &mut seen, &mut kept)?;
+    collect_proof(
+        tree.root,
+        target_key,
+        &block_map,
+        0,
+        &mut HashSet::new(),
+        &mut seen,
+        &mut kept,
+    )?;
 
     if !records.contains_key(target_key) {
         if let Some((prev_key, _)) = records
             .range::<str, _>((Bound::Unbounded, Bound::Excluded(target_key)))
             .next_back()
         {
-            collect_proof(tree.root, prev_key, &block_map, &mut seen, &mut kept)?;
+            collect_proof(
+                tree.root,
+                prev_key,
+                &block_map,
+                0,
+                &mut HashSet::new(),
+                &mut seen,
+                &mut kept,
+            )?;
         }
         if let Some((next_key, _)) = records
             .range::<str, _>((Bound::Excluded(target_key), Bound::Unbounded))
             .next()
         {
-            collect_proof(tree.root, next_key, &block_map, &mut seen, &mut kept)?;
+            collect_proof(
+                tree.root,
+                next_key,
+                &block_map,
+                0,
+                &mut HashSet::new(),
+                &mut seen,
+                &mut kept,
+            )?;
         }
     }
 
@@ -202,9 +293,19 @@ fn collect_proof(
     cid: Cid,
     target_key: &str,
     blocks: &BTreeMap<Cid, Vec<u8>>,
+    depth: usize,
+    path_visited: &mut HashSet<Cid>,
     seen: &mut HashSet<Cid>,
     kept: &mut Vec<(Cid, Vec<u8>)>,
 ) -> Result<(), AtrepoError> {
+    if depth > MAX_MST_DEPTH {
+        return Err(AtrepoError::Record(format!(
+            "MST depth exceeds maximum of {MAX_MST_DEPTH}"
+        )));
+    }
+    if !path_visited.insert(cid) {
+        return Err(AtrepoError::Record(format!("cyclic MST node {cid}")));
+    }
     let bytes = blocks
         .get(&cid)
         .ok_or_else(|| AtrepoError::Record(format!("missing MST node block {cid}")))?;
@@ -212,59 +313,41 @@ fn collect_proof(
         kept.push((cid, bytes.clone()));
     }
 
-    let Ipld::Map(node) = decode(bytes)? else {
-        return Err(AtrepoError::Record("MST node is not a CBOR map".into()));
-    };
-    let left = match node.get("l") {
-        Some(Ipld::Link(c)) => Some(*c),
-        _ => None,
-    };
-    let Ipld::List(entries) = node
-        .get("e")
-        .ok_or_else(|| AtrepoError::Record("MST node missing 'e'".into()))?
-    else {
-        return Err(AtrepoError::Record("MST node 'e' is not a list".into()));
-    };
-
-    let mut prev_key: Vec<u8> = Vec::new();
-    let mut next_subtree = left;
-    for entry in entries {
-        let Ipld::Map(fields) = entry else {
-            return Err(AtrepoError::Record("MST entry is not a map".into()));
-        };
-        let prefix_len = match fields.get("p") {
-            Some(Ipld::Integer(n)) => usize::try_from(*n).unwrap_or(0),
-            _ => return Err(AtrepoError::Record("MST entry missing 'p'".into())),
-        };
-        let Some(Ipld::Bytes(suffix)) = fields.get("k") else {
-            return Err(AtrepoError::Record("MST entry missing 'k'".into()));
-        };
-        let mut full_key = Vec::with_capacity(prefix_len + suffix.len());
-        full_key.extend_from_slice(&prev_key[..prefix_len]);
-        full_key.extend_from_slice(suffix);
-        let key_str = String::from_utf8(full_key.clone())
-            .map_err(|_| AtrepoError::Record("MST key is not valid UTF-8".into()))?;
-        prev_key = full_key;
-
-        match target_key.cmp(key_str.as_str()) {
+    let node = decode_mst_node(bytes)?;
+    let mut next_subtree = node.left;
+    for entry in node.entries {
+        match target_key.cmp(entry.key.as_str()) {
             std::cmp::Ordering::Equal => return Ok(()),
             std::cmp::Ordering::Less => {
                 if let Some(child) = next_subtree {
-                    collect_proof(child, target_key, blocks, seen, kept)?;
+                    collect_proof(
+                        child,
+                        target_key,
+                        blocks,
+                        depth + 1,
+                        path_visited,
+                        seen,
+                        kept,
+                    )?;
                 }
                 return Ok(());
             }
             std::cmp::Ordering::Greater => {
-                next_subtree = match fields.get("t") {
-                    Some(Ipld::Link(c)) => Some(*c),
-                    _ => None,
-                };
+                next_subtree = entry.right;
             }
         }
     }
 
     if let Some(child) = next_subtree {
-        collect_proof(child, target_key, blocks, seen, kept)?;
+        collect_proof(
+            child,
+            target_key,
+            blocks,
+            depth + 1,
+            path_visited,
+            seen,
+            kept,
+        )?;
     }
     Ok(())
 }
@@ -328,6 +411,8 @@ mod tests {
             tree.root,
             "org.tangled.track.ticket/3lubrptx57d10",
             &proof_map,
+            0,
+            &mut HashSet::new(),
             &mut check_seen,
             &mut check_kept,
         )
@@ -336,9 +421,197 @@ mod tests {
             tree.root,
             "org.tangled.track.ticket/3lubrptx57d11",
             &proof_map,
+            0,
+            &mut HashSet::new(),
             &mut check_seen,
             &mut check_kept,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn corrupt_prefix_len_and_oversized_key_return_err_without_panicking() {
+        let val_cid = cid_of(&encode(&Ipld::Integer(1)).unwrap());
+
+        // Entry with prefix_len > prev_key.len() (first entry has empty
+        // prev_key, p = 5).
+        let bad_prefix_node = encode(&map([
+            (
+                "e",
+                Ipld::List(vec![map([
+                    ("k", Ipld::Bytes(b"abc".to_vec())),
+                    ("p", Ipld::Integer(5)),
+                    ("t", Ipld::Null),
+                    ("v", Ipld::Link(val_cid)),
+                ])]),
+            ),
+            ("l", Ipld::Null),
+        ]))
+        .unwrap();
+        let bad_cid = cid_of(&bad_prefix_node);
+        let blocks = BTreeMap::from([(bad_cid, bad_prefix_node)]);
+
+        assert!(matches!(
+            read_tree(bad_cid, &blocks),
+            Err(AtrepoError::Record(_))
+        ));
+        let mut seen = HashSet::new();
+        let mut kept = Vec::new();
+        assert!(matches!(
+            collect_proof(
+                bad_cid,
+                "any/key",
+                &blocks,
+                0,
+                &mut HashSet::new(),
+                &mut seen,
+                &mut kept
+            ),
+            Err(AtrepoError::Record(_))
+        ));
+
+        // Negative prefix length must fail cleanly rather than defaulting to 0.
+        let neg_prefix_node = encode(&map([
+            (
+                "e",
+                Ipld::List(vec![map([
+                    ("k", Ipld::Bytes(b"abc".to_vec())),
+                    ("p", Ipld::Integer(-1)),
+                    ("t", Ipld::Null),
+                    ("v", Ipld::Link(val_cid)),
+                ])]),
+            ),
+            ("l", Ipld::Null),
+        ]))
+        .unwrap();
+        let neg_cid = cid_of(&neg_prefix_node);
+        let neg_blocks = BTreeMap::from([(neg_cid, neg_prefix_node)]);
+        assert!(matches!(
+            read_tree(neg_cid, &neg_blocks),
+            Err(AtrepoError::Record(_))
+        ));
+        assert!(matches!(
+            collect_proof(
+                neg_cid,
+                "any/key",
+                &neg_blocks,
+                0,
+                &mut HashSet::new(),
+                &mut HashSet::new(),
+                &mut Vec::new()
+            ),
+            Err(AtrepoError::Record(_))
+        ));
+
+        // Key exceeding MAX_MST_KEY_BYTES must be rejected cleanly.
+        let huge_key_node = encode(&map([
+            (
+                "e",
+                Ipld::List(vec![map([
+                    ("k", Ipld::Bytes(vec![b'a'; MAX_MST_KEY_BYTES + 1])),
+                    ("p", Ipld::Integer(0)),
+                    ("t", Ipld::Null),
+                    ("v", Ipld::Link(val_cid)),
+                ])]),
+            ),
+            ("l", Ipld::Null),
+        ]))
+        .unwrap();
+        let huge_cid = cid_of(&huge_key_node);
+        let huge_blocks = BTreeMap::from([(huge_cid, huge_key_node)]);
+        assert!(matches!(
+            read_tree(huge_cid, &huge_blocks),
+            Err(AtrepoError::Record(_))
+        ));
+        assert!(matches!(
+            collect_proof(
+                huge_cid,
+                "any/key",
+                &huge_blocks,
+                0,
+                &mut HashSet::new(),
+                &mut HashSet::new(),
+                &mut Vec::new()
+            ),
+            Err(AtrepoError::Record(_))
+        ));
+    }
+
+    #[test]
+    fn cyclic_and_over_deep_mst_blocks_return_err_cleanly() {
+        // 1. Direct self-cycle (CID A -> left = CID A).
+        let cid_a = cid_of(b"synthetic-cycle-a");
+        let self_cycle_bytes =
+            encode(&map([("e", Ipld::List(vec![])), ("l", Ipld::Link(cid_a))])).unwrap();
+        let self_blocks = BTreeMap::from([(cid_a, self_cycle_bytes)]);
+
+        assert!(matches!(
+            read_tree(cid_a, &self_blocks),
+            Err(AtrepoError::Record(_))
+        ));
+        assert!(matches!(
+            collect_proof(
+                cid_a,
+                "target/key",
+                &self_blocks,
+                0,
+                &mut HashSet::new(),
+                &mut HashSet::new(),
+                &mut Vec::new()
+            ),
+            Err(AtrepoError::Record(_))
+        ));
+
+        // 2. Two-node cycle (CID A -> CID B -> CID A).
+        let cid_b = cid_of(b"synthetic-cycle-b");
+        let node_a = encode(&map([("e", Ipld::List(vec![])), ("l", Ipld::Link(cid_b))])).unwrap();
+        let node_b = encode(&map([("e", Ipld::List(vec![])), ("l", Ipld::Link(cid_a))])).unwrap();
+        let cycle_blocks = BTreeMap::from([(cid_a, node_a), (cid_b, node_b)]);
+
+        assert!(matches!(
+            read_tree(cid_a, &cycle_blocks),
+            Err(AtrepoError::Record(_))
+        ));
+        assert!(matches!(
+            collect_proof(
+                cid_a,
+                "target/key",
+                &cycle_blocks,
+                0,
+                &mut HashSet::new(),
+                &mut HashSet::new(),
+                &mut Vec::new()
+            ),
+            Err(AtrepoError::Record(_))
+        ));
+
+        // 3. Acyclic chain deeper than MAX_MST_DEPTH.
+        let mut deep_blocks = BTreeMap::new();
+        let mut child: Option<Cid> = None;
+        for depth in 0..=(MAX_MST_DEPTH + 2) {
+            let tag = format!("deep-node-{depth}");
+            let cid = cid_of(tag.as_bytes());
+            let bytes = encode(&map([("e", Ipld::List(vec![])), ("l", link(child))])).unwrap();
+            deep_blocks.insert(cid, bytes);
+            child = Some(cid);
+        }
+        let deep_root = child.unwrap();
+
+        assert!(matches!(
+            read_tree(deep_root, &deep_blocks),
+            Err(AtrepoError::Record(_))
+        ));
+        assert!(matches!(
+            collect_proof(
+                deep_root,
+                "target/key",
+                &deep_blocks,
+                0,
+                &mut HashSet::new(),
+                &mut HashSet::new(),
+                &mut Vec::new()
+            ),
+            Err(AtrepoError::Record(_))
+        ));
     }
 }

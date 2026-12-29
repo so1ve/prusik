@@ -288,8 +288,10 @@ impl HostBridge for JsHostBridge {
         end: u64,
     ) -> BoxFuture<'a, Result<Bytes, PortError>> {
         Box::pin(async move {
-            if end <= start {
-                return Ok(Bytes::new());
+            if start > end {
+                return Err(PortError::InvalidInput(format!(
+                    "invalid byte range {start}..{end}"
+                )));
             }
             if start > MAX_SAFE_JS_INT || end > MAX_SAFE_JS_INT {
                 return Err(PortError::InvalidInput(format!(

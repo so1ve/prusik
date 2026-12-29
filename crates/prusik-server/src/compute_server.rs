@@ -4,6 +4,7 @@
 //! Powers split-compute topologies including Cloudflare Containers, Google
 //! Cloud Run, AWS Lambda, and self-hosted dedicated compute workers.
 
+use std::future::Future;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -11,9 +12,10 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, StatusCode, header};
+use prusik_core::KNOT_VERSION;
 use prusik_core::compute::{
     ComputeContext, execute_compact, execute_heavy_read, execute_ingest_pack, execute_receive_pack,
     execute_remote_sync,
@@ -21,10 +23,15 @@ use prusik_core::compute::{
 use prusik_git::{CompactionPolicy, gunzip_bounded};
 use prusik_ports::{
     Clock, CompactionRequest, Entropy, HeavyIngestRequest, HeavyReadRequest, HttpClient,
-    ObjectStore, RegistryStore, RemoteSyncRequest, RepoMetaStore,
+    ObjectStore, PortError, RegistryStore, RemoteSyncRequest, RepoMetaStore,
 };
 use prusik_types::{ObjectFormat, PackLimits, RepoDid, WireError, constant_time_eq};
 use serde::Serialize;
+use tower_http::trace::TraceLayer;
+
+use crate::{
+    HttpLimits, OsEntropy, ReqwestHttpClient, SqliteRegistryStore, SqliteRepoMetaStore, SystemClock,
+};
 
 const RECEIVE_PACK_PKT_HEADER_HEADROOM_BYTES: u64 = 64 * 1024;
 
@@ -61,6 +68,35 @@ pub struct ComputeServerState {
 }
 
 impl ComputeServerState {
+    /// Builds a stateless [`ComputeServerState`] for `--compute-only`
+    /// deployments backed by `objects` and ephemeral in-memory metadata stores,
+    /// without requiring a knot signing key or on-disk SQLite databases.
+    pub fn stateless(
+        objects: Arc<dyn ObjectStore>,
+        http_limits: HttpLimits,
+        shared_secret: impl Into<String>,
+        max_body_bytes: usize,
+    ) -> Result<Self, PortError> {
+        let shared_secret = shared_secret.into();
+        if shared_secret.trim().is_empty() {
+            return Err(PortError::InvalidInput(
+                "compute-only mode requires a non-empty compute secret".to_owned(),
+            ));
+        }
+        Ok(Self {
+            objects,
+            meta: Arc::new(SqliteRepoMetaStore::in_memory()),
+            registry: Arc::new(SqliteRegistryStore::in_memory()?),
+            http: Arc::new(ReqwestHttpClient::new(http_limits)?),
+            clock: Arc::new(SystemClock),
+            entropy: Arc::new(OsEntropy),
+            shared_secret: Some(shared_secret),
+            compaction_policy: CompactionPolicy::default(),
+            inline_pack_threshold_bytes: DEFAULT_COMPUTE_INLINE_PACK_THRESHOLD_BYTES,
+            max_body_bytes,
+        })
+    }
+
     /// Builds the core [`ComputeContext`] passed into [`prusik_core::compute`]
     /// executors.
     pub fn context(&self) -> ComputeContext {
@@ -149,6 +185,13 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
+async fn handle_compute_health() -> Response {
+    json_ok_response(&serde_json::json!({
+        "version": format!("knot {KNOT_VERSION}"),
+        "mode": "compute-only",
+    }))
+}
+
 /// Builds a standalone Axum [`Router`] exposing the `/_internal/compute/*`
 /// endpoints.
 pub fn compute_router(state: Arc<ComputeServerState>) -> Router {
@@ -159,6 +202,33 @@ pub fn compute_router(state: Arc<ComputeServerState>) -> Router {
         .route("/_internal/compute/read", post(handle_heavy_read))
         .route("/_internal/compute/remote-sync", post(handle_remote_sync))
         .with_state(state)
+}
+
+/// Builds an Axum [`Router`] for `--compute-only` deployments exposing ONLY
+/// `GET /xrpc/_health` and `POST /_internal/compute/*` (no public knot routes
+/// and no `subscribeRepos` WebSockets).
+pub fn compute_only_router(state: Arc<ComputeServerState>) -> Router {
+    Router::new()
+        .route("/xrpc/_health", get(handle_compute_health))
+        .merge(compute_router(state))
+        .layer(TraceLayer::new_for_http())
+}
+
+/// Serves `state` in `--compute-only` mode on `listener` until `shutdown`
+/// resolves, mounting only `GET /xrpc/_health` and `POST /_internal/compute/*`
+/// with no background outbox or compaction sweepers.
+pub async fn serve_compute_only<F>(
+    listener: tokio::net::TcpListener,
+    state: Arc<ComputeServerState>,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let app = compute_only_router(state);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await
 }
 
 /// Axum handler for `POST /_internal/compute/ingest-pack`.
@@ -335,28 +405,41 @@ pub async fn handle_remote_sync(
 
 #[cfg(test)]
 mod tests {
-    use prusik_git::{compute_object_oid, write_pack_from_objects};
-    use prusik_ports::{ComputeOffload, HostedRepo, PortError};
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    use prusik_git::{
+        UploadPackRequest, V2FetchResponseOpts, advertise_upload_pack_v2, format_ls_refs_response,
+        format_v2_fetch_response, parse_upload_pack_request, unpack_pack, write_pack_from_objects,
+    };
+    use prusik_ports::{
+        ComputeOffload, HeavyReadKind, HostedRepo, PackMeta, PackState, PortError, PushCommitTx,
+        RefSnapshot, RefUpdate, RemoteSyncAuth, RemoteSyncKind, RemoteSyncRequest,
+    };
+    use prusik_testutil::git_fixtures::{compute_object_oid, make_commit, make_tag, make_tree};
     use prusik_types::{
-        AccountDid, BranchName, ContributionPolicy, ObjectFormat, ObjectKind, RepoName, RepoRkey,
-        Visibility,
+        AccountDid, BranchName, ContributionPolicy, ObjectFormat, ObjectKind, RefName,
+        RefTransition, RepoName, RepoRkey, Visibility,
     };
     use tokio::net::TcpListener;
     use tower::ServiceExt;
     use url::Url;
 
     use super::*;
-    use crate::{
-        HttpComputeOffload, HttpLimits, ObjectStoreAdapter, OsEntropy, ReqwestHttpClient,
-        SqliteRegistryStore, SqliteRepoMetaStore, SystemClock,
-    };
+    use crate::{HttpComputeOffload, ObjectStoreAdapter};
 
     fn test_compute_state(secret: Option<&str>) -> Arc<ComputeServerState> {
         Arc::new(ComputeServerState {
             objects: Arc::new(ObjectStoreAdapter::in_memory()),
             meta: Arc::new(SqliteRepoMetaStore::in_memory()),
             registry: Arc::new(SqliteRegistryStore::in_memory().unwrap()),
-            http: Arc::new(ReqwestHttpClient::new(HttpLimits::default()).unwrap()),
+            http: Arc::new(
+                ReqwestHttpClient::new(HttpLimits {
+                    block_private_addresses: false,
+                    ..HttpLimits::default()
+                })
+                .unwrap(),
+            ),
             clock: Arc::new(SystemClock),
             entropy: Arc::new(OsEntropy),
             shared_secret: secret.map(str::to_owned),
@@ -411,7 +494,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_compute_offload_client_roundtrips_ingest_and_read() {
+    async fn http_compute_offload_client_roundtrips_ingest_read_and_remote_sync() {
         let state = test_compute_state(Some("top-secret-key"));
         let repo = HostedRepo {
             did: RepoDid::new("did:plc:computerepo").unwrap(),
@@ -439,19 +522,40 @@ mod tests {
         let client = HttpComputeOffload::new(base_url, "top-secret-key").unwrap();
         assert!(!format!("{client:?}").contains("top-secret-key"));
 
-        // Build a valid single-blob pack and offload ingestion.
+        // 1. Offloaded pack ingestion persists pack to shared ObjectStore and
+        //    returns indexed objects + commits.
+        let fmt = ObjectFormat::Sha1;
         let blob = b"hello offloaded compute!\n";
-        let blob_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, blob);
-        let (pack_bytes, _) =
-            write_pack_from_objects(ObjectFormat::Sha1, &[(ObjectKind::Blob, blob.as_slice())])
-                .unwrap();
+        let blob_oid = compute_object_oid(fmt, ObjectKind::Blob, blob);
+        let tree = make_tree(&[("100644", "README.md", blob_oid)]);
+        let tree_oid = compute_object_oid(fmt, ObjectKind::Tree, &tree);
+        let commit = make_commit(tree_oid, &[], 1_700_000_000, "initial compute commit\n");
+        let commit_oid = compute_object_oid(fmt, ObjectKind::Commit, &commit);
+        let tag = make_tag(
+            commit_oid,
+            ObjectKind::Commit,
+            "v1.0",
+            Some(("Alice", "alice@example.com", 1_700_000_050, "+0000")),
+            "release v1.0\n",
+        );
+        let tag_oid = compute_object_oid(fmt, ObjectKind::Tag, &tag);
+        let (pack_bytes, _) = write_pack_from_objects(
+            fmt,
+            &[
+                (ObjectKind::Blob, blob.as_slice()),
+                (ObjectKind::Tree, &tree),
+                (ObjectKind::Commit, &commit),
+                (ObjectKind::Tag, &tag),
+            ],
+        )
+        .unwrap();
 
         let summary = client
             .ingest_heavy_pack(HeavyIngestRequest {
                 repo_did: repo.did.clone(),
-                object_format: ObjectFormat::Sha1,
+                object_format: fmt,
                 staging_key: None,
-                pack_bytes: Some(pack_bytes),
+                pack_bytes: Some(pack_bytes.clone()),
                 ref_commands: Vec::new(),
                 limits: PackLimits::native_default(),
                 git_snapshot: None,
@@ -459,13 +563,212 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(summary.object_count, 1);
-        assert_eq!(summary.objects.len(), 1);
-        assert_eq!(summary.objects[0].oid, blob_oid);
+        assert_eq!(summary.object_count, 4);
+        assert_eq!(summary.objects.len(), 4);
+        assert_eq!(summary.commits.len(), 1);
+        assert_eq!(summary.commits[0].oid, commit_oid);
         let stored_key = summary.pack_key.as_deref().unwrap();
         assert!(state.objects.head(stored_key).await.unwrap().is_some());
 
-        // Bad client secret is rejected with PortError::Unauthorized.
+        // Commit ingested pack into repo meta so `run_heavy_read` resolves it.
+        state
+            .meta
+            .commit_push(
+                &repo.did,
+                PushCommitTx {
+                    ref_updates: vec![RefUpdate {
+                        name: RefName::new("refs/heads/main").unwrap(),
+                        transition: RefTransition::Create { new: commit_oid },
+                    }],
+                    new_default_branch: None,
+                    pack: Some(PackMeta {
+                        pack_id: summary.pack_id.clone(),
+                        level: 0,
+                        byte_size: summary.byte_size,
+                        object_count: summary.object_count,
+                        inline_bytes: None,
+                        state: PackState::Active,
+                        created_at_secs: 1_700_000_000,
+                    }),
+                    objects: summary.objects.clone(),
+                    commits: summary.commits.clone(),
+                    record_writes: Vec::new(),
+                    at_commit: None,
+                    outbox: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        // 2. `run_heavy_read` streams a valid gzipped archive and packfile.
+        let archive_stream = client
+            .run_heavy_read(HeavyReadRequest {
+                repo_did: repo.did.clone(),
+                object_format: fmt,
+                kind: HeavyReadKind::Archive {
+                    commit: commit_oid,
+                    format: "tar.gz".to_owned(),
+                    prefix: Some("demo/".to_owned()),
+                },
+                max_response_bytes: Some(1024 * 1024),
+                git_snapshot: None,
+                snapshot_key: None,
+            })
+            .await
+            .unwrap();
+        let archive_bytes =
+            prusik_ports::object_store::collect_bounded(archive_stream, 1024 * 1024)
+                .await
+                .unwrap();
+        assert!(archive_bytes.starts_with(&[0x1f, 0x8b]));
+
+        let upload_stream = client
+            .run_heavy_read(HeavyReadRequest {
+                repo_did: repo.did.clone(),
+                object_format: fmt,
+                kind: HeavyReadKind::UploadPack {
+                    wants: vec![commit_oid],
+                    haves: Vec::new(),
+                    filter: None,
+                    deepen: None,
+                },
+                max_response_bytes: Some(1024 * 1024),
+                git_snapshot: None,
+                snapshot_key: None,
+            })
+            .await
+            .unwrap();
+        let fetched_pack = prusik_ports::object_store::collect_bounded(upload_stream, 1024 * 1024)
+            .await
+            .unwrap();
+        let unpacked_read = unpack_pack(&fetched_pack, fmt, PackLimits::native_default()).unwrap();
+        assert!(unpacked_read.iter().any(|o| o.oid == blob_oid));
+
+        // 3. `run_remote_sync` fetches from a real local Git Smart HTTP v2
+        //    server, forwards Bearer auth, indexes commits/objects, and
+        //    persists the pack into the shared ObjectStore.
+        let mut remote_refs = BTreeMap::new();
+        remote_refs.insert(RefName::new("refs/heads/main").unwrap(), commit_oid);
+        remote_refs.insert(RefName::new("refs/tags/v1.0").unwrap(), tag_oid);
+        let mut peeled = BTreeMap::new();
+        peeled.insert(RefName::new("refs/tags/v1.0").unwrap(), commit_oid);
+        let remote_snapshot = Arc::new(RefSnapshot {
+            default_branch: BranchName::new("main").unwrap(),
+            refs: remote_refs,
+        });
+        let remote_peeled = Arc::new(peeled);
+        let remote_pack = pack_bytes;
+        let seen_auth = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+
+        let seen_auth_info = Arc::clone(&seen_auth);
+        let seen_auth_up = Arc::clone(&seen_auth);
+        let snap_up = Arc::clone(&remote_snapshot);
+        let peeled_up = Arc::clone(&remote_peeled);
+        let origin_app = Router::new()
+            .route(
+                "/origin.git/info/refs",
+                get(move |headers: HeaderMap| {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    seen_auth_info.lock().unwrap().push(auth);
+                    let body = advertise_upload_pack_v2(fmt, None);
+                    async move { (StatusCode::OK, body) }
+                }),
+            )
+            .route(
+                "/origin.git/git-upload-pack",
+                post(move |headers: HeaderMap, body: Bytes| {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    seen_auth_up.lock().unwrap().push(auth);
+                    let req = parse_upload_pack_request(&body, fmt).unwrap();
+                    let resp = match req {
+                        UploadPackRequest::V2LsRefs(ls) => {
+                            format_ls_refs_response(&ls, &snap_up, &peeled_up)
+                        }
+                        UploadPackRequest::V2Fetch(_) => {
+                            format_v2_fetch_response(&V2FetchResponseOpts::default(), &remote_pack)
+                        }
+                        UploadPackRequest::V2ObjectInfo(_) | UploadPackRequest::V1(_) => {
+                            panic!("expected protocol v2 ls-refs or fetch")
+                        }
+                    };
+                    async move { (StatusCode::OK, resp) }
+                }),
+            );
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        let origin_task = tokio::spawn(async move {
+            let _ = axum::serve(origin_listener, origin_app).await;
+        });
+
+        let sync_repo_did = RepoDid::new("did:plc:remotesyncrepo").unwrap();
+        let sync_summary = client
+            .run_remote_sync(RemoteSyncRequest {
+                repo_did: sync_repo_did,
+                source_url: format!("http://{origin_addr}/origin.git"),
+                kind: RemoteSyncKind::Import,
+                object_format: Some(fmt),
+                auth: RemoteSyncAuth::Bearer {
+                    token: "remote-sync-secret".to_owned(),
+                },
+                ref_prefixes: Vec::new(),
+                limits: PackLimits::native_default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(sync_summary.object_format, fmt);
+        assert_eq!(
+            sync_summary.default_branch,
+            Some(BranchName::new("main").unwrap())
+        );
+        assert_eq!(
+            sync_summary
+                .refs
+                .get(&RefName::new("refs/heads/main").unwrap()),
+            Some(&commit_oid)
+        );
+        assert_eq!(
+            sync_summary
+                .refs
+                .get(&RefName::new("refs/tags/v1.0").unwrap()),
+            Some(&tag_oid)
+        );
+        let synced_pack = sync_summary.pack.expect("remote sync produced pack");
+        assert_eq!(synced_pack.object_count, 4);
+        assert_eq!(synced_pack.commits.len(), 1);
+        assert_eq!(synced_pack.commits[0].oid, commit_oid);
+        let synced_key = synced_pack
+            .pack_key
+            .as_deref()
+            .expect("pack_key persisted in ObjectStore");
+        let stored_pack = state
+            .objects
+            .get(synced_key)
+            .await
+            .unwrap()
+            .expect("synced pack exists in shared ObjectStore");
+        let unpacked_sync = unpack_pack(&stored_pack, fmt, PackLimits::native_default()).unwrap();
+        assert_eq!(unpacked_sync.len(), 4);
+        assert!(unpacked_sync.iter().any(|o| o.oid == blob_oid));
+        assert!(unpacked_sync.iter().any(|o| o.oid == commit_oid));
+        assert!(unpacked_sync.iter().any(|o| o.oid == tag_oid));
+        {
+            let auth_headers = seen_auth.lock().unwrap();
+            assert!(!auth_headers.is_empty());
+            assert!(
+                auth_headers
+                    .iter()
+                    .all(|h| h.as_deref() == Some("Bearer remote-sync-secret"))
+            );
+        }
+
+        // 4. Bad client secret is rejected with PortError::Unauthorized and
+        //    unauthenticated `/_internal/compute/receive-pack` returns 401.
         let bad_client =
             HttpComputeOffload::new(Url::parse(&format!("http://{addr}")).unwrap(), "wrong")
                 .unwrap();
@@ -483,7 +786,6 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, PortError::Unauthorized(_)));
 
-        // `/_internal/compute/receive-pack` rejects unauthenticated calls.
         let http_client = reqwest::Client::new();
         let unauth_rp = http_client
             .post(format!("http://{addr}/_internal/compute/receive-pack"))
@@ -495,6 +797,7 @@ mod tests {
             .unwrap();
         assert_eq!(unauth_rp.status(), StatusCode::UNAUTHORIZED);
 
+        origin_task.abort();
         server_task.abort();
     }
 }

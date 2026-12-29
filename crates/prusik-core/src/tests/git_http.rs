@@ -9,7 +9,7 @@ use flate2::write::GzEncoder;
 use futures::executor::block_on;
 use http::{Method, StatusCode, header};
 use prusik_atrepo::decode_car;
-use prusik_git::{compute_object_oid, write_flush, write_pack_from_objects, write_str};
+use prusik_git::{write_flush, write_pack_from_objects, write_str};
 use prusik_ports::{
     BoxFuture, ByteStream, CommitGraphQuery, CommitRow, CompactionRequest, CompactionSummary,
     CompactionSwapTx, ComputeOffload, GitMetaReader, HeavyIngestRequest, HeavyReadKind,
@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::harness::*;
-use crate::{CoreRequest, KnotService, compute};
+use crate::{CoreBody, CoreRequest, KnotPorts, KnotService, RuntimeProfile, compute};
 
 #[test]
 fn identity_health_cors_and_single_use_jti_replay() {
@@ -55,7 +55,7 @@ fn identity_health_cors_and_single_use_jti_replay() {
             .handle_http(CoreRequest::get("/.well-known/did.json"))
             .await;
         assert_eq!(did_resp.status, StatusCode::OK);
-        let doc: Value = serde_json::from_slice(&did_resp.body).unwrap();
+        let doc: Value = serde_json::from_slice(body_bytes(&did_resp)).unwrap();
         assert_eq!(doc["id"], "did:web:knot.example.com");
 
         // _health, describeKnot, describeServer, resolveHandle
@@ -70,7 +70,7 @@ fn identity_health_cors_and_single_use_jti_replay() {
             .handle_http(CoreRequest::get("/xrpc/org.tangled.knot.describeKnot"))
             .await;
         assert_eq!(desc.status, StatusCode::OK);
-        let desc_json: Value = serde_json::from_slice(&desc.body).unwrap();
+        let desc_json: Value = serde_json::from_slice(body_bytes(&desc)).unwrap();
         assert_eq!(desc_json["contact"]["email"], "ops@example.com");
         assert!(
             desc_json["capabilities"]
@@ -98,7 +98,7 @@ fn identity_health_cors_and_single_use_jti_replay() {
             .await;
         assert_eq!(bad_handle.status, StatusCode::BAD_REQUEST);
         assert_eq!(
-            serde_json::from_slice::<Value>(&bad_handle.body).unwrap()["error"],
+            serde_json::from_slice::<Value>(body_bytes(&bad_handle)).unwrap()["error"],
             "HandleNotFound"
         );
 
@@ -143,7 +143,11 @@ fn end_to_end_git_push_fetch_reads_social_submit_patch_and_delete() {
         // Homepage lists public repo
         let home = h.service.handle_http(CoreRequest::get("/")).await;
         assert_eq!(home.status, StatusCode::OK);
-        assert!(std::str::from_utf8(&home.body).unwrap().contains("prusik"));
+        assert!(
+            std::str::from_utf8(body_bytes(&home))
+                .unwrap()
+                .contains("prusik")
+        );
 
         // Missing auth on git-receive-pack info/refs -> 401 + WWW-Authenticate
         let unauth_recv = h
@@ -215,7 +219,7 @@ fn end_to_end_git_push_fetch_reads_social_submit_patch_and_delete() {
             )
             .await;
         assert_eq!(push_resp.status, StatusCode::OK);
-        let report_str = String::from_utf8_lossy(&push_resp.body);
+        let report_str = String::from_utf8_lossy(body_bytes(&push_resp));
         assert!(report_str.contains("unpack ok"), "report: {report_str}");
         assert!(
             report_str.contains("ok refs/heads/main"),
@@ -245,7 +249,10 @@ fn end_to_end_git_push_fetch_reads_social_submit_patch_and_delete() {
             ))
             .await;
         assert_eq!(ls_resp.status, StatusCode::OK);
-        assert!(String::from_utf8_lossy(&ls_resp.body).contains(&format!("{c2} refs/heads/main")));
+        assert!(
+            String::from_utf8_lossy(body_bytes(&ls_resp))
+                .contains(&format!("{c2} refs/heads/main"))
+        );
 
         // Git Reads XRPC: getTree, getBlob (+ 304 ETag), getDiff, getBlame,
         // getArchive (+ Range), listLanguages
@@ -257,7 +264,7 @@ fn end_to_end_git_push_fetch_reads_social_submit_patch_and_delete() {
             )
             .await;
         assert_eq!(tree_resp.status, StatusCode::OK);
-        let tree_json: Value = serde_json::from_slice(&tree_resp.body).unwrap();
+        let tree_json: Value = serde_json::from_slice(body_bytes(&tree_resp)).unwrap();
         assert_eq!(tree_json["entries"].as_array().unwrap().len(), 2);
 
         let blob_resp = h
@@ -268,7 +275,7 @@ fn end_to_end_git_push_fetch_reads_social_submit_patch_and_delete() {
             )
             .await;
         assert_eq!(blob_resp.status, StatusCode::OK);
-        assert_eq!(blob_resp.body.as_ref(), b"# prusik\nhello tangled\n");
+        assert_eq!(body_bytes(&blob_resp), b"# prusik\nhello tangled\n");
         let etag = blob_resp.header_str(&header::ETAG).unwrap().to_owned();
         let not_mod = h
             .service
@@ -288,7 +295,7 @@ fn end_to_end_git_push_fetch_reads_social_submit_patch_and_delete() {
             )
             .await;
         assert_eq!(diff_resp.status, StatusCode::OK);
-        let diff_json: Value = serde_json::from_slice(&diff_resp.body).unwrap();
+        let diff_json: Value = serde_json::from_slice(body_bytes(&diff_resp)).unwrap();
         assert_eq!(diff_json["stats"]["filesChanged"], 2);
 
         let arch_resp = h
@@ -300,7 +307,7 @@ fn end_to_end_git_push_fetch_reads_social_submit_patch_and_delete() {
             )
             .await;
         assert_eq!(arch_resp.status, StatusCode::PARTIAL_CONTENT);
-        assert_eq!(arch_resp.body.len(), 4);
+        assert_eq!(body_bytes(&arch_resp).len(), 4);
 
         let lang_resp = h
             .service
@@ -310,7 +317,7 @@ fn end_to_end_git_push_fetch_reads_social_submit_patch_and_delete() {
             )
             .await;
         assert_eq!(lang_resp.status, StatusCode::OK);
-        let lang_json: Value = serde_json::from_slice(&lang_resp.body).unwrap();
+        let lang_json: Value = serde_json::from_slice(body_bytes(&lang_resp)).unwrap();
         assert_eq!(lang_json["languages"][0]["name"], "Rust");
 
         // Social: uploadBlob + createRecord (ticket) + submitPatch (pins
@@ -332,7 +339,7 @@ fn end_to_end_git_push_fetch_reads_social_submit_patch_and_delete() {
             .await;
         assert_eq!(up_resp.status, StatusCode::OK);
         let blob_cid =
-            serde_json::from_slice::<Value>(&up_resp.body).unwrap()["blob"]["ref"]["$link"]
+            serde_json::from_slice::<Value>(body_bytes(&up_resp)).unwrap()["blob"]["ref"]["$link"]
                 .as_str()
                 .unwrap()
                 .to_owned();
@@ -348,6 +355,18 @@ fn end_to_end_git_push_fetch_reads_social_submit_patch_and_delete() {
         assert_eq!(
             get_blob_sync.header_str(&header::CONTENT_TYPE),
             Some("image/png")
+        );
+        assert!(matches!(
+            &get_blob_sync.body,
+            CoreBody::ObjectRange {
+                offset: None,
+                length: None,
+                ..
+            }
+        ));
+        assert_eq!(
+            h.resolve_body(&get_blob_sync.body).await.as_ref(),
+            png.as_slice()
         );
 
         // Create ticket as bob (ContributionPolicy::Anyone)
@@ -383,7 +402,7 @@ fn end_to_end_git_push_fetch_reads_social_submit_patch_and_delete() {
             "body: {:?}",
             ticket_resp.body
         );
-        let ticket_uri = serde_json::from_slice::<Value>(&ticket_resp.body).unwrap()["uri"]
+        let ticket_uri = serde_json::from_slice::<Value>(body_bytes(&ticket_resp)).unwrap()["uri"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -441,7 +460,7 @@ fn end_to_end_git_push_fetch_reads_social_submit_patch_and_delete() {
                     .with_query(format!("repo={repo_did}")),
             )
             .await;
-        let refs_json: Value = serde_json::from_slice(&public_refs.body).unwrap();
+        let refs_json: Value = serde_json::from_slice(body_bytes(&public_refs)).unwrap();
         assert!(
             refs_json["refs"]
                 .as_array()
@@ -459,7 +478,7 @@ fn end_to_end_git_push_fetch_reads_social_submit_patch_and_delete() {
             )
             .await;
         assert_eq!(car_resp.status, StatusCode::OK);
-        assert!(!decode_car(&car_resp.body).unwrap().blocks.is_empty());
+        assert!(!decode_car(body_bytes(&car_resp)).unwrap().blocks.is_empty());
 
         // Delete repo (owner) -> tombstone + #account deleted + idempotent 2nd
         // delete
@@ -490,14 +509,16 @@ fn end_to_end_git_push_fetch_reads_social_submit_patch_and_delete() {
             )
             .await;
         assert_eq!(status.status, StatusCode::OK);
-        let status_json: Value = serde_json::from_slice(&status.body).unwrap();
+        let status_json: Value = serde_json::from_slice(body_bytes(&status)).unwrap();
         assert_eq!(status_json["active"], false);
         assert_eq!(status_json["status"], "deleted");
 
+        // Idempotent second deleteRepo with knot-scoped audience returns 200 {}
+        // after the per-repo metadata store has been removed.
         let del_tok2 = h.jwt(
             &h.alice_signer,
             &h.alice,
-            &repo_did,
+            h.service.knot_id().as_str(),
             "org.tangled.repo.deleteRepo",
             "del-2",
         );
@@ -553,7 +574,7 @@ fn git_lfs_batch_upload_and_range_download_flow() {
             batch_up.header_str(&header::CONTENT_TYPE),
             Some(prusik_lfs::BATCH_MEDIA_TYPE)
         );
-        let batch_json: Value = serde_json::from_slice(&batch_up.body).unwrap();
+        let batch_json: Value = serde_json::from_slice(body_bytes(&batch_up)).unwrap();
         assert!(batch_json["objects"][0].get("authenticated").is_none());
 
         // PUT object with Content-Length
@@ -570,7 +591,7 @@ fn git_lfs_batch_upload_and_range_download_flow() {
             .await;
         assert_eq!(put_resp.status, StatusCode::OK);
 
-        // GET object with Range -> 206 Partial Content
+        // GET object with Range -> 206 Partial Content (CoreBody::ObjectRange)
         let get_range = h
             .service
             .handle_http(
@@ -579,7 +600,80 @@ fn git_lfs_batch_upload_and_range_download_flow() {
             )
             .await;
         assert_eq!(get_range.status, StatusCode::PARTIAL_CONTENT);
-        assert_eq!(get_range.body.as_ref(), b"0123456789");
+        assert_eq!(get_range.header_str(&header::CONTENT_LENGTH), Some("10"));
+        assert_eq!(
+            get_range.header_str(&header::CONTENT_RANGE),
+            Some(&format!("bytes 0-9/{}", payload.len()) as &str)
+        );
+        assert_eq!(
+            get_range.body,
+            CoreBody::ObjectRange {
+                key: format!("lfs/{repo_did}/{oid}"),
+                offset: Some(0),
+                length: Some(10),
+            }
+        );
+        assert_eq!(
+            h.resolve_body(&get_range.body).await.as_ref(),
+            b"0123456789"
+        );
+
+        // Full GET -> 200 OK with unbounded ObjectRange; HEAD -> 200 OK with
+        // empty body
+        let get_full = h
+            .service
+            .handle_http(CoreRequest::get(format!(
+                "/{repo_did}/info/lfs/objects/{oid}"
+            )))
+            .await;
+        assert_eq!(get_full.status, StatusCode::OK);
+        assert_eq!(
+            get_full.body,
+            CoreBody::ObjectRange {
+                key: format!("lfs/{repo_did}/{oid}"),
+                offset: None,
+                length: None,
+            }
+        );
+        assert_eq!(
+            h.resolve_body(&get_full.body).await.as_ref(),
+            payload.as_slice()
+        );
+        let etag = get_full.header_str(&header::ETAG).unwrap().to_owned();
+
+        let head_resp = h
+            .service
+            .handle_http(CoreRequest::new(
+                Method::HEAD,
+                format!("/{repo_did}/info/lfs/objects/{oid}"),
+            ))
+            .await;
+        assert_eq!(head_resp.status, StatusCode::OK);
+        assert!(head_resp.body.is_empty());
+        assert_eq!(
+            head_resp.header_str(&header::CONTENT_LENGTH),
+            Some(payload.len().to_string().as_str())
+        );
+
+        let not_mod = h
+            .service
+            .handle_http(
+                CoreRequest::get(format!("/{repo_did}/info/lfs/objects/{oid}"))
+                    .with_header(header::IF_NONE_MATCH, &etag),
+            )
+            .await;
+        assert_eq!(not_mod.status, StatusCode::NOT_MODIFIED);
+        assert!(not_mod.body.is_empty());
+
+        let unsat = h
+            .service
+            .handle_http(
+                CoreRequest::get(format!("/{repo_did}/info/lfs/objects/{oid}"))
+                    .with_header(header::RANGE, "bytes=99999-100000"),
+            )
+            .await;
+        assert_eq!(unsat.status, StatusCode::RANGE_NOT_SATISFIABLE);
+        assert!(unsat.body.is_empty());
     });
 }
 
@@ -698,7 +792,7 @@ fn set_default_branch_delete_branch_and_git_auth_probes() {
             )
             .await;
         assert_eq!(set_dev.status, StatusCode::OK);
-        let set_dev_json: Value = serde_json::from_slice(&set_dev.body).unwrap();
+        let set_dev_json: Value = serde_json::from_slice(body_bytes(&set_dev)).unwrap();
         assert_eq!(
             set_dev_json["uri"],
             format!("at://{repo_did}/org.tangled.git.refs/self")
@@ -865,7 +959,7 @@ fn git_upload_pack_v2_fetch_object_info_gzip_and_upload_archive() {
             .await;
         assert_eq!(fetch_resp.status, StatusCode::OK);
         assert!(
-            fetch_resp.body.windows(4).any(|w| w == b"PACK"),
+            body_bytes(&fetch_resp).windows(4).any(|w| w == b"PACK"),
             "v2 fetch response must stream a PACK payload"
         );
 
@@ -884,7 +978,7 @@ fn git_upload_pack_v2_fetch_object_info_gzip_and_upload_archive() {
             ))
             .await;
         assert_eq!(info_resp.status, StatusCode::OK);
-        assert!(String::from_utf8_lossy(&info_resp.body).contains(&c2.to_hex()));
+        assert!(String::from_utf8_lossy(body_bytes(&info_resp)).contains(&c2.to_hex()));
 
         // git-upload-archive
         let mut arch_req = Vec::new();
@@ -904,7 +998,7 @@ fn git_upload_pack_v2_fetch_object_info_gzip_and_upload_archive() {
             arch_resp.header_str(&header::CONTENT_TYPE),
             Some("application/x-git-upload-archive-result")
         );
-        assert!(arch_resp.body.starts_with(b"0008ACK\n0000"));
+        assert!(body_bytes(&arch_resp).starts_with(b"0008ACK\n0000"));
     });
 }
 
@@ -914,7 +1008,7 @@ fn native_futures_and_service_are_send_and_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
     fn assert_send_fut<F: std::future::Future + Send>(_: F) {}
 
-    assert_send_sync::<crate::DynKnotService>();
+    assert_send_sync::<KnotService>();
     let h = Harness::new();
     let did = RepoDid::new("did:plc:aaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
     assert_send_fut(h.service.handle_http(CoreRequest::get("/xrpc/_health")));
@@ -1100,8 +1194,8 @@ fn git_upload_pack_v1_no_done_waits_for_common_haves_before_sending_pack() {
             ))
             .await;
         assert_eq!(r1_resp.status, StatusCode::OK);
-        assert_eq!(r1_resp.body.as_ref(), b"0008NAK\n");
-        assert!(!r1_resp.body.windows(4).any(|w| w == b"PACK"));
+        assert_eq!(body_bytes(&r1_resp), b"0008NAK\n");
+        assert!(!body_bytes(&r1_resp).windows(4).any(|w| w == b"PACK"));
 
         // Round 2: !done + multi_ack_detailed + no-done + common `have c1` ->
         // short-circuits with PACK!
@@ -1123,7 +1217,7 @@ fn git_upload_pack_v1_no_done_waits_for_common_haves_before_sending_pack() {
             .await;
         assert_eq!(r2_resp.status, StatusCode::OK);
         assert!(
-            r2_resp.body.windows(4).any(|w| w == b"PACK"),
+            body_bytes(&r2_resp).windows(4).any(|w| w == b"PACK"),
             "v1 multi_ack_detailed + no-done with common haves must short-circuit to PACK"
         );
     });
@@ -1132,9 +1226,11 @@ fn git_upload_pack_v1_no_done_waits_for_common_haves_before_sending_pack() {
 struct MockOffload {
     ingest_calls: AtomicI64,
     compact_calls: AtomicI64,
-    saw_ingest_snapshot: Mutex<bool>,
+    saw_ingest_snapshot_key: Mutex<Option<String>>,
+    saw_ingest_inline_snapshot: Mutex<bool>,
     saw_ingest_staging_key: Mutex<bool>,
-    saw_compact_snapshot: Mutex<bool>,
+    saw_compact_snapshot_key: Mutex<Option<String>>,
+    saw_compact_inline_snapshot: Mutex<bool>,
     expected_oid: Oid,
 }
 
@@ -1144,7 +1240,8 @@ impl ComputeOffload for MockOffload {
         req: HeavyIngestRequest,
     ) -> BoxFuture<'a, Result<PreparedPackSummary, PortError>> {
         self.ingest_calls.fetch_add(1, Ordering::SeqCst);
-        *self.saw_ingest_snapshot.lock().unwrap() = req.git_snapshot.is_some();
+        *self.saw_ingest_snapshot_key.lock().unwrap() = req.snapshot_key.clone();
+        *self.saw_ingest_inline_snapshot.lock().unwrap() = req.git_snapshot.is_some();
         *self.saw_ingest_staging_key.lock().unwrap() = req.staging_key.is_some();
         let byte_size = req
             .pack_bytes
@@ -1178,7 +1275,8 @@ impl ComputeOffload for MockOffload {
         req: CompactionRequest,
     ) -> BoxFuture<'a, Result<CompactionSummary, PortError>> {
         self.compact_calls.fetch_add(1, Ordering::SeqCst);
-        *self.saw_compact_snapshot.lock().unwrap() = req.git_snapshot.is_some();
+        *self.saw_compact_snapshot_key.lock().unwrap() = req.snapshot_key.clone();
+        *self.saw_compact_inline_snapshot.lock().unwrap() = req.git_snapshot.is_some();
         let oid = self.expected_oid;
         Box::pin(async move {
             Ok(CompactionSummary {
@@ -1280,11 +1378,40 @@ impl ComputeOffload for ExpandingOffload {
     }
 }
 
+fn make_single_file_commit(filename: &str, content: &[u8], msg: &str) -> (Oid, Bytes) {
+    let b_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, content);
+    let tree = make_tree(&[("100644", filename, b_oid)]);
+    let t_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tree, &tree);
+    let commit = make_commit(t_oid, &[], 1_780_000_000, &format!("{msg}\n"));
+    let c_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, &commit);
+    let (pack, _) = write_pack_from_objects(
+        ObjectFormat::Sha1,
+        &[
+            (ObjectKind::Blob, content),
+            (ObjectKind::Tree, &tree),
+            (ObjectKind::Commit, &commit),
+        ],
+    )
+    .unwrap();
+    (c_oid, pack)
+}
+
+fn new_mock_offload(expected_oid: Oid) -> Arc<MockOffload> {
+    Arc::new(MockOffload {
+        ingest_calls: AtomicI64::new(0),
+        compact_calls: AtomicI64::new(0),
+        saw_ingest_snapshot_key: Mutex::new(None),
+        saw_ingest_inline_snapshot: Mutex::new(true),
+        saw_ingest_staging_key: Mutex::new(false),
+        saw_compact_snapshot_key: Mutex::new(None),
+        saw_compact_inline_snapshot: Mutex::new(true),
+        expected_oid,
+    })
+}
+
 #[test]
-fn m3_lsm_compaction_preserves_keep_refs_and_compute_offload() {
+fn inline_lsm_compaction_schedules_and_preserves_keep_refs() {
     block_on(async {
-        // Part 1: Inline LSM compaction triggers scheduling and strictly
-        // preserves `refs/tngl/keep/*`
         let h = Harness::with_config(|cfg| {
             cfg.compaction_policy = prusik_git::CompactionPolicy {
                 min_l0_packs: 2,
@@ -1295,32 +1422,10 @@ fn m3_lsm_compaction_preserves_keep_refs_and_compute_offload() {
         let repo_did_str = h.create_repo("compact-repo", false, "cmp-cr").await;
         let repo_did = RepoDid::new(&repo_did_str).unwrap();
 
-        let mk_commit = |filename: &str, content: &[u8], msg: &str| {
-            let b_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, content);
-            let mut tree = Vec::new();
-            tree.extend_from_slice(format!("100644 {filename}\0").as_bytes());
-            tree.extend_from_slice(b_oid.as_bytes());
-            let t_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tree, &tree);
-            let commit = format!(
-                "tree {t_oid}\nauthor Alice <a@example.com> 1780000000 +0000\ncommitter Alice <a@example.com> 1780000000 +0000\n\n{msg}\n"
-            )
-            .into_bytes();
-            let c_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, &commit);
-            let (pack, _) = write_pack_from_objects(
-                ObjectFormat::Sha1,
-                &[
-                    (ObjectKind::Blob, content),
-                    (ObjectKind::Tree, &tree),
-                    (ObjectKind::Commit, &commit),
-                ],
-            )
-            .unwrap();
-            (c_oid, pack)
-        };
-
-        let (c1, pack1) = mk_commit("a.txt", b"v1", "c1");
-        let (c2, pack2) = mk_commit("b.txt", b"v2", "c2");
-        let (keep_c, pack_keep) = mk_commit("keep.txt", b"pinned-by-keep-ref", "keep");
+        let (c1, pack1) = make_single_file_commit("a.txt", b"v1", "c1");
+        let (c2, pack2) = make_single_file_commit("b.txt", b"v2", "c2");
+        let (keep_c, pack_keep) =
+            make_single_file_commit("keep.txt", b"pinned-by-keep-ref", "keep");
 
         let push_tok = h.jwt(
             &h.alice_signer,
@@ -1329,19 +1434,16 @@ fn m3_lsm_compaction_preserves_keep_refs_and_compute_offload() {
             "org.tangled.git.receivePack",
             "cmp-push",
         );
-        // Push 1 (main -> c1)
-        let mut body1 = Vec::new();
-        write_str(
-            &mut body1,
-            &format!(
-                "{} {} refs/heads/main\0report-status\n",
-                Oid::null_sha1(),
-                c1
-            ),
-        )
-        .unwrap();
-        write_flush(&mut body1);
-        body1.extend_from_slice(&pack1);
+
+        // Push 1 (main -> c1), then Push 2 (force-replace main c1 -> c2 so c1
+        // becomes an unreachable orphan).
+        let body1 = build_receive_pack_body(
+            Oid::null_sha1(),
+            c1,
+            "refs/heads/main",
+            "report-status",
+            &pack1,
+        );
         assert_eq!(
             h.service
                 .handle_http(
@@ -1353,16 +1455,7 @@ fn m3_lsm_compaction_preserves_keep_refs_and_compute_offload() {
             StatusCode::OK
         );
 
-        // Push 2 (force-replace main c1 -> c2 so c1 becomes an unreachable
-        // orphan!)
-        let mut body2 = Vec::new();
-        write_str(
-            &mut body2,
-            &format!("{c1} {c2} refs/heads/main\0report-status\n"),
-        )
-        .unwrap();
-        write_flush(&mut body2);
-        body2.extend_from_slice(&pack2);
+        let body2 = build_receive_pack_body(c1, c2, "refs/heads/main", "report-status", &pack2);
         assert_eq!(
             h.service
                 .handle_http(
@@ -1374,7 +1467,8 @@ fn m3_lsm_compaction_preserves_keep_refs_and_compute_offload() {
             StatusCode::OK
         );
 
-        // Verify min_l0_packs=2 scheduled compaction automatically after push 2
+        // Verify min_l0_packs=2 scheduled compaction automatically after push
+        // 2.
         assert!(
             h.meta
                 .repos
@@ -1386,7 +1480,7 @@ fn m3_lsm_compaction_preserves_keep_refs_and_compute_offload() {
                 >= 1
         );
 
-        // Also pin `keep_c` ONLY under `refs/tngl/keep/patch-1`
+        // Pin `keep_c` ONLY under `refs/tngl/keep/patch-1`.
         let keep_ingested = prusik_git::ingest_pack(
             &pack_keep,
             "keep-l0",
@@ -1437,8 +1531,6 @@ fn m3_lsm_compaction_preserves_keep_refs_and_compute_offload() {
             "c2 (3 objs) + keep_c (3 objs) must survive"
         );
 
-        // Verify `keep_c` commit & blob survived in the compacted L1 pack,
-        // orphan `c1` was pruned, and public `main` (`c2`) reads via getBlob!
         let hosted = h.registry.get_repo(&repo_did).await.unwrap().unwrap();
         let reader = h.service.pack_reader(&hosted);
         assert!(reader.read(&keep_c, 1024 * 1024).await.unwrap().is_some());
@@ -1464,17 +1556,15 @@ fn m3_lsm_compaction_preserves_keep_refs_and_compute_offload() {
             )
             .await;
         assert_eq!(main_blob.status, StatusCode::OK);
-        assert_eq!(main_blob.body.as_ref(), b"v2");
+        assert_eq!(body_bytes(&main_blob), b"v2");
+    });
+}
 
-        // Part 2: ComputeOffload delegation for heavy pack ingest & compaction
-        let offload = Arc::new(MockOffload {
-            ingest_calls: AtomicI64::new(0),
-            compact_calls: AtomicI64::new(0),
-            saw_ingest_snapshot: Mutex::new(false),
-            saw_ingest_staging_key: Mutex::new(false),
-            saw_compact_snapshot: Mutex::new(false),
-            expected_oid: c1,
-        });
+#[test]
+fn compute_offload_delegates_heavy_ingest_and_compaction_via_staged_snapshots() {
+    block_on(async {
+        let (c1, pack1) = make_single_file_commit("a.txt", b"v1", "c1");
+        let offload = new_mock_offload(c1);
         let offload_clone = Arc::clone(&offload);
         let h_off = Harness::with_config(move |cfg| {
             cfg.compute_offload = Some(offload_clone);
@@ -1489,18 +1579,14 @@ fn m3_lsm_compaction_preserves_keep_refs_and_compute_offload() {
             "org.tangled.git.receivePack",
             "off-push",
         );
-        let mut off_body = Vec::new();
-        write_str(
-            &mut off_body,
-            &format!(
-                "{} {} refs/heads/main\0report-status\n",
-                Oid::null_sha1(),
-                c1
-            ),
-        )
-        .unwrap();
-        write_flush(&mut off_body);
-        off_body.extend_from_slice(&pack1);
+
+        let off_body = build_receive_pack_body(
+            Oid::null_sha1(),
+            c1,
+            "refs/heads/main",
+            "report-status",
+            &pack1,
+        );
         let off_push = h_off
             .service
             .handle_http(
@@ -1510,9 +1596,19 @@ fn m3_lsm_compaction_preserves_keep_refs_and_compute_offload() {
             .await;
         assert_eq!(off_push.status, StatusCode::OK);
         assert_eq!(offload.ingest_calls.load(Ordering::SeqCst), 1);
-        assert!(*offload.saw_ingest_snapshot.lock().unwrap());
+        assert!(
+            !*offload.saw_ingest_inline_snapshot.lock().unwrap(),
+            "offloaded ingest_heavy_pack must stage snapshot via R2 instead of inlining git_snapshot"
+        );
+        assert!(
+            offload
+                .saw_ingest_snapshot_key
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|k| k.starts_with("staging/snapshots/"))
+        );
         assert!(*offload.saw_ingest_staging_key.lock().unwrap());
-        // Staging pack must be cleaned up immediately after ingest completes.
         assert!(
             h_off
                 .service
@@ -1523,10 +1619,42 @@ fn m3_lsm_compaction_preserves_keep_refs_and_compute_offload() {
                 .objects
                 .is_empty()
         );
+        assert!(
+            h_off
+                .service
+                .objects
+                .list("staging/snapshots/", None, 100)
+                .await
+                .unwrap()
+                .objects
+                .is_empty()
+        );
 
         let off_cmp = h_off.service.run_compaction(&off_did).await.unwrap();
         assert_eq!(offload.compact_calls.load(Ordering::SeqCst), 1);
-        assert!(*offload.saw_compact_snapshot.lock().unwrap());
+        assert!(
+            !*offload.saw_compact_inline_snapshot.lock().unwrap(),
+            "offloaded run_compaction must stage snapshot via R2 instead of inlining git_snapshot"
+        );
+        assert!(
+            offload
+                .saw_compact_snapshot_key
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|k| k.starts_with("staging/snapshots/"))
+        );
+        assert!(
+            h_off
+                .service
+                .objects
+                .list("staging/snapshots/", None, 100)
+                .await
+                .unwrap()
+                .objects
+                .is_empty(),
+            "staged compaction snapshot must be cleaned up after offload completes"
+        );
         assert_eq!(off_cmp.new_pack_id.as_deref(), Some("offload-l1"));
         assert!(
             off_cmp.swap_tx.is_none(),
@@ -1545,10 +1673,50 @@ fn m3_lsm_compaction_preserves_keep_refs_and_compute_offload() {
                 .any(|p| p.pack_id == "offload-pack-1" && p.state != PackState::Active),
             "apply_compaction must retire old L0 pack"
         );
+    });
+}
 
-        // Part 3: Streaming receive-pack prepare/commit helpers (unauth rejects
-        // without staging; valid commit updates refs, emits pushEvent, enforces
-        // reserved ref ACLs and CAS conflict safety).
+#[test]
+fn streaming_receive_pack_enforces_auth_reserved_refs_and_cas() {
+    block_on(async {
+        let (c1, pack1) = make_single_file_commit("a.txt", b"v1", "c1");
+        let (c2, _pack2) = make_single_file_commit("b.txt", b"v2", "c2");
+        let offload = new_mock_offload(c1);
+        let h_off = Harness::with_config(move |cfg| {
+            cfg.compute_offload = Some(offload);
+            cfg.compute_offload_threshold_bytes = 1;
+        });
+        let off_did_str = h_off.create_repo("stream-repo", false, "str-cr").await;
+        let off_did = RepoDid::new(&off_did_str).unwrap();
+        let off_tok = h_off.jwt(
+            &h_off.alice_signer,
+            &h_off.alice,
+            &off_did_str,
+            "org.tangled.git.receivePack",
+            "str-push",
+        );
+
+        // Seed `refs/heads/main -> c1`.
+        let seed_body = build_receive_pack_body(
+            Oid::null_sha1(),
+            c1,
+            "refs/heads/main",
+            "report-status",
+            &pack1,
+        );
+        assert_eq!(
+            h_off
+                .service
+                .handle_http(
+                    CoreRequest::post(format!("/{off_did_str}/git-receive-pack"), seed_body)
+                        .with_header(header::AUTHORIZATION, &format!("Bearer {off_tok}")),
+                )
+                .await
+                .status,
+            StatusCode::OK
+        );
+
+        // Unauthorized prepare rejects without staging any snapshot.
         let unauth_err = h_off
             .service
             .prepare_streaming_receive_pack(CoreRequest::post(
@@ -1570,6 +1738,8 @@ fn m3_lsm_compaction_preserves_keep_refs_and_compute_offload() {
             "unauthorized prepare must never stage a snapshot in ObjectStore"
         );
 
+        // Authorized prepare stages consistent snapshot containing
+        // `refs/heads/main -> c1`.
         let plan = h_off
             .service
             .prepare_streaming_receive_pack(
@@ -1598,8 +1768,7 @@ fn m3_lsm_compaction_preserves_keep_refs_and_compute_offload() {
             Some(&c1)
         );
 
-        // Unpack error produces standard Git pkt-line unpack report without
-        // mutating refs.
+        // Unpack error reports unpack failure without mutating refs.
         let unpack_err_resp = h_off
             .service
             .commit_streaming_receive_pack(
@@ -1622,7 +1791,7 @@ fn m3_lsm_compaction_preserves_keep_refs_and_compute_offload() {
             )
             .await;
         assert_eq!(unpack_err_resp.status, StatusCode::OK);
-        let unpack_err_text = String::from_utf8_lossy(&unpack_err_resp.body);
+        let unpack_err_text = String::from_utf8_lossy(body_bytes(&unpack_err_resp));
         assert!(unpack_err_text.contains("unpack missing delta base"));
         assert!(unpack_err_text.contains("ng refs/heads/main unpack failed"));
 
@@ -1673,7 +1842,7 @@ fn m3_lsm_compaction_preserves_keep_refs_and_compute_offload() {
             )
             .await;
         assert_eq!(commit_resp.status, StatusCode::OK);
-        let commit_text = String::from_utf8_lossy(&commit_resp.body);
+        let commit_text = String::from_utf8_lossy(body_bytes(&commit_resp));
         assert!(commit_text.contains("unpack ok"));
         assert!(commit_text.contains("ng refs/tngl/forged ref namespace is reserved by knot"));
         assert!(commit_text.contains("ng refs/heads/bad..name invalid ref name"));
@@ -1721,21 +1890,21 @@ fn m3_lsm_compaction_preserves_keep_refs_and_compute_offload() {
             )
             .await;
         assert_eq!(cas_resp.status, StatusCode::OK);
-        assert!(String::from_utf8_lossy(&cas_resp.body).contains("ng refs/heads/main"));
+        assert!(String::from_utf8_lossy(body_bytes(&cas_resp)).contains("ng refs/heads/main"));
+    });
+}
 
-        // Part 4: In-WASM gzip decompression ceiling (64 MiB cap on
-        // `wasm_fast_path` with compute offload) AND post-ingest storage quota
-        // check on thin-pack expansion (with uncommitted R2 pack cleanup).
-        let wasm_offload = Arc::new(MockOffload {
-            ingest_calls: AtomicI64::new(0),
-            compact_calls: AtomicI64::new(0),
-            saw_ingest_snapshot: Mutex::new(false),
-            saw_ingest_staging_key: Mutex::new(false),
-            saw_compact_snapshot: Mutex::new(false),
-            expected_oid: c1,
-        });
+#[test]
+fn wasm_profile_caps_receive_pack_gzip_decompression_at_64_mib() {
+    block_on(async {
+        let (c1, _pack1) = make_single_file_commit("a.txt", b"v1", "c1");
+        let wasm_offload = new_mock_offload(c1);
         let h_wasm = Harness::with_config(move |cfg| {
-            cfg.pack_limits = prusik_types::PackLimits::wasm_fast_path();
+            cfg.runtime_profile = RuntimeProfile::Wasm;
+            cfg.pack_limits = prusik_types::PackLimits {
+                max_objects: 1_500,
+                ..prusik_types::PackLimits::wasm_fast_path()
+            };
             cfg.compute_offload = Some(wasm_offload);
             cfg.compute_offload_threshold_bytes = 1;
         });
@@ -1748,9 +1917,6 @@ fn m3_lsm_compaction_preserves_keep_refs_and_compute_offload() {
             "wgz-push",
         );
 
-        // Compress 65 MiB of zeros (~65 KiB on the wire) to prove in-WASM
-        // `decode_git_request_body` stops at 64 MiB with 413 instead of
-        // inflating up to `native_default()` (1 GiB).
         let mut gz_bomb = GzEncoder::new(Vec::new(), Compression::fast());
         let zero_chunk = vec![0u8; 1024 * 1024];
         for _ in 0..65 {
@@ -1768,11 +1934,16 @@ fn m3_lsm_compaction_preserves_keep_refs_and_compute_offload() {
             )
             .await;
         assert_eq!(bomb_resp.status, StatusCode::PAYLOAD_TOO_LARGE);
+    });
+}
 
-        // Post-ingest quota enforcement on expanded offloaded pack: incoming
-        // raw pack fits within quota (2048 bytes), but expanded self-contained
-        // pack (4096 bytes) exceeds quota -> rejected and R2 pack cleaned up!
-        let quota_objects = Arc::new(MemObjects::default());
+#[test]
+fn post_ingest_quota_rejects_expanded_offload_pack_and_cleans_up_r2() {
+    block_on(async {
+        let (c1, pack1) = make_single_file_commit("a.txt", b"v1", "c1");
+        assert!(pack1.len() < 2048);
+
+        let quota_objects = Arc::new(MemObjects::new());
         let expanding = Arc::new(ExpandingOffload {
             oid: c1,
             reported_bytes: 4096,
@@ -1786,19 +1957,21 @@ fn m3_lsm_compaction_preserves_keep_refs_and_compute_offload() {
                 max_owner_bytes: None,
             };
         });
-        // Re-wire service to share `quota_objects` with `ExpandingOffload`.
         let quota_service = KnotService::new(
             h_quota.service.config().clone(),
-            Arc::clone(&quota_objects),
-            Arc::clone(&h_quota.meta),
-            Arc::clone(&h_quota.registry),
-            Arc::clone(&h_quota.firehose),
-            Arc::clone(&h_quota.http),
-            Arc::clone(&h_quota.service.clock),
-            Arc::new(SeededEntropy::new(99)),
-            Arc::clone(&h_quota.knot_signer),
+            KnotPorts {
+                objects: Arc::clone(&quota_objects) as Arc<dyn ObjectStore>,
+                meta: Arc::clone(&h_quota.meta) as Arc<dyn RepoMetaStore>,
+                registry: Arc::clone(&h_quota.registry) as Arc<dyn RegistryStore>,
+                firehose: Arc::clone(&h_quota.firehose) as Arc<dyn prusik_ports::FirehoseHub>,
+                http: Arc::clone(&h_quota.http) as Arc<dyn prusik_ports::HttpClient>,
+                clock: Arc::clone(&h_quota.service.clock),
+                entropy: Arc::new(SeededEntropy::new(99)),
+                signer: Arc::clone(&h_quota.knot_signer) as Arc<dyn prusik_ports::Signer>,
+            },
         )
         .unwrap();
+
         let q_create_tok = h_quota.jwt(
             &h_quota.alice_signer,
             &h_quota.alice,
@@ -1816,10 +1989,11 @@ fn m3_lsm_compaction_preserves_keep_refs_and_compute_offload() {
             )
             .await;
         assert_eq!(q_create.status, StatusCode::OK);
-        let q_did = serde_json::from_slice::<Value>(&q_create.body).unwrap()["did"]
+        let q_did = serde_json::from_slice::<Value>(body_bytes(&q_create)).unwrap()["did"]
             .as_str()
             .unwrap()
             .to_owned();
+
         let q_push_tok = h_quota.jwt(
             &h_quota.alice_signer,
             &h_quota.alice,
@@ -1827,20 +2001,13 @@ fn m3_lsm_compaction_preserves_keep_refs_and_compute_offload() {
             "org.tangled.git.receivePack",
             "qexp-push",
         );
-        let mut q_body = Vec::new();
-        write_str(
-            &mut q_body,
-            &format!(
-                "{} {} refs/heads/main\0report-status\n",
-                Oid::null_sha1(),
-                c1
-            ),
-        )
-        .unwrap();
-        write_flush(&mut q_body);
-        q_body.extend_from_slice(&pack1);
-        assert!(pack1.len() < 2048);
-
+        let q_body = build_receive_pack_body(
+            Oid::null_sha1(),
+            c1,
+            "refs/heads/main",
+            "report-status",
+            &pack1,
+        );
         let q_push = quota_service
             .handle_http(
                 CoreRequest::post(format!("/{q_did}/git-receive-pack"), q_body)
@@ -1848,7 +2015,6 @@ fn m3_lsm_compaction_preserves_keep_refs_and_compute_offload() {
             )
             .await;
         assert_eq!(q_push.status, StatusCode::INSUFFICIENT_STORAGE);
-        // Uncommitted expanded pack must be cleaned up from ObjectStore!
         assert!(
             quota_objects
                 .head(&format!("packs/{q_did}/expanded-p1.pack"))
@@ -2029,7 +2195,7 @@ fn compute_snapshot_reader_stateless_compaction_and_heavy_read() {
                     prefix: Some("compute-direct".into()),
                 },
                 max_response_bytes: None,
-                git_snapshot: Some(snapshot),
+                git_snapshot: Some(snapshot.clone()),
                 snapshot_key: None,
             },
         )
@@ -2040,6 +2206,28 @@ fn compute_snapshot_reader_stateless_compaction_and_heavy_read() {
             archive_bytes.len() > 2 && archive_bytes[0] == 0x1f && archive_bytes[1] == 0x8b,
             "stateless Archive heavy read must return valid gzip bytes"
         );
+
+        // Oversized Archive heavy read must preserve `413 ArchiveTooLarge`.
+        let too_large_err = compute::execute_heavy_read(
+            &ctx,
+            HeavyReadRequest {
+                repo_did: repo_did.clone(),
+                object_format: ObjectFormat::Sha1,
+                kind: HeavyReadKind::Archive {
+                    commit: c3_oid,
+                    format: "tar.gz".into(),
+                    prefix: Some("compute-direct".into()),
+                },
+                max_response_bytes: Some(8),
+                git_snapshot: Some(snapshot),
+                snapshot_key: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(too_large_err.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(too_large_err.error.as_ref(), "ArchiveTooLarge");
+
         // Also ensure CommitRow lookup works on SnapshotGitMetaReader.
         let got_c1: Option<CommitRow> = snap_reader.get_commit(&repo_did, c1).await.unwrap();
         assert_eq!(got_c1.map(|c| c.oid), Some(c1));

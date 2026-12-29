@@ -12,23 +12,21 @@ pub mod dto;
 
 use std::sync::Arc;
 
-use bytes::Bytes;
-use http::{HeaderValue, Method, StatusCode, header};
 use js_sys::Promise;
-use prusik_atproto::K256Signer;
-use prusik_core::{CoreRequest, KnotService, StreamingReceivePackPlan};
-use prusik_ports::{ComputeOffload, OffloadedReceivePackResult, StoredRecord};
-use prusik_types::{RecordCid, RepoDid};
+use prusik_atproto::{IdentityCache, K256Signer};
+use prusik_core::{
+    CoreBody, CoreResponse, KnotConfig, KnotService, KnotSettings, RuntimeProfile,
+    StreamingReceivePackPlan, sign_space_notify_jwt,
+};
+use prusik_ports::{ComputeOffload, OffloadedReceivePackResult, Signer, StoredRecord};
+use prusik_types::{KnotId, Nsid, RecordCid, RepoDid};
 use wasm_bindgen::JsValue;
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen_futures::future_to_promise;
 
-use crate::adapters::{
-    BridgeClock, BridgeComputeOffload, BridgeEntropy, BridgeFirehoseHub, BridgeHttpClient,
-    BridgeObjectStore, BridgeRegistryStore, BridgeRepoMetaStore, StreamDeferralMode,
-};
+use crate::adapters::BridgePorts;
 use crate::bridge::HostBridge;
-use crate::dto::{WasmHttpRequest, WasmKnotConfig, serialize_headers_json};
+use crate::dto::{R2StreamSpec, WasmHttpRequest, serialize_headers_json};
 
 /// Result produced by [`execute_http`] before JS object marshalling.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,120 +55,151 @@ pub fn parse_signing_key(signing_key_hex: &str) -> Result<K256Signer, String> {
     K256Signer::from_hex(signing_key_hex).map_err(|err| format!("invalid signing_key_hex: {err}"))
 }
 
-fn is_lfs_object_path(path: &str) -> bool {
-    let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-    matches!(
-        segs.as_slice(),
-        [_, "info", "lfs", "objects", oid] | [_, _, "info", "lfs", "objects", oid]
-            if !oid.is_empty() && *oid != "batch"
-    )
-}
+#[cfg(target_arch = "wasm32")]
+struct IsolateWallClock;
 
-fn deferral_mode_for_request(req: &CoreRequest) -> StreamDeferralMode {
-    if req.method != Method::GET {
-        return StreamDeferralMode::None;
-    }
-    if req.path == "/xrpc/com.atproto.sync.getBlob" {
-        return StreamDeferralMode::AtprotoBlob;
-    }
-    if is_lfs_object_path(&req.path) {
-        return StreamDeferralMode::LfsObject;
-    }
-
-    StreamDeferralMode::None
-}
-
-type BridgeService<B> = KnotService<
-    BridgeObjectStore<B>,
-    BridgeRepoMetaStore<B>,
-    BridgeRegistryStore<B>,
-    BridgeFirehoseHub<B>,
-    BridgeHttpClient<B>,
-    BridgeClock<B>,
-    BridgeEntropy<B>,
-    K256Signer,
->;
-
-fn build_service<B: HostBridge>(
-    config_json: &str,
-    signing_key_hex: &str,
-    bridge: Arc<B>,
-    deferral_mode: StreamDeferralMode,
-) -> Result<(BridgeService<B>, Arc<BridgeObjectStore<B>>), String> {
-    let wasm_cfg: WasmKnotConfig =
-        serde_json::from_str(config_json).map_err(|err| format!("invalid config_json: {err}"))?;
-    let enable_offload = wasm_cfg.compute_offload_enabled && bridge.has_compute_rpc();
-    let mut knot_cfg = wasm_cfg.into_knot_config()?;
-    if enable_offload {
-        knot_cfg.compute_offload = Some(
-            Arc::new(BridgeComputeOffload::new(Arc::clone(&bridge))) as Arc<dyn ComputeOffload>
-        );
-    }
-    let signer = Arc::new(parse_signing_key(signing_key_hex)?);
-
-    let objects = Arc::new(BridgeObjectStore::new(Arc::clone(&bridge), deferral_mode));
-    let meta = Arc::new(BridgeRepoMetaStore::new(Arc::clone(&bridge)));
-    let registry = Arc::new(BridgeRegistryStore::new(Arc::clone(&bridge)));
-    let firehose = Arc::new(BridgeFirehoseHub::new(Arc::clone(&bridge)));
-    let http = Arc::new(BridgeHttpClient::new(Arc::clone(&bridge)));
-    let clock = Arc::new(BridgeClock::new(Arc::clone(&bridge)));
-    let entropy = Arc::new(BridgeEntropy::new(bridge));
-
-    let service = KnotService::new(
-        knot_cfg,
-        Arc::clone(&objects),
-        meta,
-        registry,
-        firehose,
-        http,
-        clock,
-        entropy,
-        signer,
-    )
-    .map_err(|err| format!("failed to initialize KnotService: {err}"))?;
-
-    Ok((service, objects))
-}
-
-/// Pure-Rust HTTP entrypoint backing [`handle_http`].
-pub async fn execute_http<B: HostBridge>(
-    req_json: &str,
-    req_body: Vec<u8>,
-    config_json: &str,
-    signing_key_hex: &str,
-    bridge: Arc<B>,
-) -> Result<WasmHttpOutcome, String> {
-    let wasm_req: WasmHttpRequest =
-        serde_json::from_str(req_json).map_err(|err| format!("invalid req_json: {err}"))?;
-    let core_req = wasm_req.into_core_request(req_body)?;
-    let mode = deferral_mode_for_request(&core_req);
-
-    let (service, objects) = build_service(config_json, signing_key_hex, bridge, mode)?;
-    let mut resp = service.handle_http(core_req).await;
-
-    let mut r2_stream_json = None;
-    if let Some(deferred) = objects.take_deferred_stream()
-        && matches!(resp.status, StatusCode::OK | StatusCode::PARTIAL_CONTENT)
-    {
-        if let Some(size) = deferred.override_content_length {
-            resp.headers
-                .insert(header::CONTENT_LENGTH, HeaderValue::from(size));
+#[cfg(target_arch = "wasm32")]
+impl prusik_ports::Clock for IsolateWallClock {
+    fn now_unix_micros(&self) -> u64 {
+        let ms = js_sys::Date::now();
+        if ms.is_finite() && ms >= 0.0 {
+            (ms * 1000.0) as u64
+        } else {
+            0
         }
-        resp.body = Bytes::new();
-        r2_stream_json = Some(
-            serde_json::to_string(&deferred.spec)
-                .map_err(|err| format!("failed to serialize R2StreamSpec: {err}"))?,
-        );
+    }
+}
+
+/// Returns a warm isolate-level [`IdentityCache`] keyed by PLC directory URL so
+/// DID documents and handles survive across HTTP requests in Cloudflare Workers
+/// without retaining any per-request JS bridge object.
+#[cfg(target_arch = "wasm32")]
+fn isolate_identity_cache(plc_url: &url::Url) -> Arc<IdentityCache> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    const MAX_PLC_CACHES: usize = 16;
+
+    thread_local! {
+        static IDENTITY_CACHES: RefCell<HashMap<String, Arc<IdentityCache>>> =
+            RefCell::new(HashMap::new());
     }
 
+    IDENTITY_CACHES.with(|cell| {
+        let mut caches = cell.borrow_mut();
+        if let Some(existing) = caches.get(plc_url.as_str()) {
+            return Arc::clone(existing);
+        }
+        if caches.len() >= MAX_PLC_CACHES {
+            caches.clear();
+        }
+        #[allow(clippy::arc_with_non_send_sync)]
+        let cache = Arc::new(IdentityCache::new(
+            plc_url.clone(),
+            Arc::new(IsolateWallClock),
+        ));
+        caches.insert(plc_url.as_str().to_owned(), Arc::clone(&cache));
+        cache
+    })
+}
+
+fn build_service(
+    config_json: &str,
+    signing_key_hex: &str,
+    bridge: Arc<dyn HostBridge>,
+    identities: Option<Arc<IdentityCache>>,
+) -> Result<KnotService, String> {
+    let settings = KnotSettings::from_json_for_profile(config_json, RuntimeProfile::Wasm)
+        .map_err(|err| format!("invalid config_json: {err}"))?;
+    #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
+    let ports = Arc::new(BridgePorts::new(bridge));
+    let enable_offload = settings.compute_offload_enabled && ports.has_compute_rpc();
+    let mut knot_cfg = KnotConfig::from_settings(settings)?;
+    if enable_offload {
+        knot_cfg.compute_offload = Some(Arc::clone(&ports) as Arc<dyn ComputeOffload>);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    let identities = match identities {
+        Some(cache) => Some(cache),
+        None => Some(isolate_identity_cache(&knot_cfg.plc_directory_url())),
+    };
+
+    let signer = Arc::new(parse_signing_key(signing_key_hex)?) as Arc<dyn Signer>;
+    let knot_ports = ports.into_knot_ports(signer);
+    let mut service = KnotService::new(knot_cfg, knot_ports)
+        .map_err(|err| format!("failed to initialize KnotService: {err}"))?;
+    if let Some(cache) = identities {
+        service = service.with_identity_cache(cache);
+    }
+
+    Ok(service)
+}
+
+fn core_response_to_outcome(resp: CoreResponse) -> Result<WasmHttpOutcome, String> {
     let headers_json = serialize_headers_json(&resp.headers)?;
+    let (body, r2_stream_json) = match resp.body {
+        CoreBody::Bytes(bytes) => (bytes.to_vec(), None),
+        CoreBody::ObjectRange {
+            key,
+            offset,
+            length,
+        } => {
+            let spec = R2StreamSpec {
+                key,
+                offset,
+                length,
+            };
+            let stream_json = serde_json::to_string(&spec)
+                .map_err(|err| format!("failed to serialize R2StreamSpec: {err}"))?;
+            (Vec::new(), Some(stream_json))
+        }
+    };
 
     Ok(WasmHttpOutcome {
         status: resp.status.as_u16(),
         headers_json,
-        body: resp.body.to_vec(),
+        body,
         r2_stream_json,
     })
+}
+
+/// Pure-Rust HTTP entrypoint backing [`handle_http`] with an optional shared
+/// [`IdentityCache`].
+pub async fn execute_http_with_identity_cache(
+    req_json: &str,
+    req_body: Vec<u8>,
+    config_json: &str,
+    signing_key_hex: &str,
+    bridge: Arc<dyn HostBridge>,
+    identities: Option<Arc<IdentityCache>>,
+) -> Result<WasmHttpOutcome, String> {
+    let wasm_req: WasmHttpRequest =
+        serde_json::from_str(req_json).map_err(|err| format!("invalid req_json: {err}"))?;
+    let core_req = wasm_req.into_core_request(req_body)?;
+    let service = build_service(config_json, signing_key_hex, bridge, identities)?;
+    let resp = service.handle_http(core_req).await;
+
+    core_response_to_outcome(resp)
+}
+
+/// Pure-Rust HTTP entrypoint backing [`handle_http`].
+pub async fn execute_http(
+    req_json: &str,
+    req_body: Vec<u8>,
+    config_json: &str,
+    signing_key_hex: &str,
+    bridge: Arc<dyn HostBridge>,
+) -> Result<WasmHttpOutcome, String> {
+    execute_http_with_identity_cache(
+        req_json,
+        req_body,
+        config_json,
+        signing_key_hex,
+        bridge,
+        None,
+    )
+    .await
 }
 
 /// Pure-Rust LSM packfile compaction runner backing [`run_repo_compaction`].
@@ -179,19 +208,14 @@ pub async fn execute_http<B: HostBridge>(
 /// is true and `HostBridge.computeRpc` is provided; otherwise executes
 /// `prusik_git::compact_packs` inline inside WASM and commits via
 /// `repoRpc("applyCompaction", ...)`.
-pub async fn execute_run_compaction<B: HostBridge>(
+pub async fn execute_run_compaction(
     repo_did: &str,
     config_json: &str,
     signing_key_hex: &str,
-    bridge: Arc<B>,
+    bridge: Arc<dyn HostBridge>,
 ) -> Result<String, String> {
     let did = RepoDid::new(repo_did).map_err(|err| format!("invalid repo_did: {err}"))?;
-    let (service, _) = build_service(
-        config_json,
-        signing_key_hex,
-        bridge,
-        StreamDeferralMode::None,
-    )?;
+    let service = build_service(config_json, signing_key_hex, bridge, None)?;
     let summary = service
         .run_compaction(&did)
         .await
@@ -203,66 +227,69 @@ pub async fn execute_run_compaction<B: HostBridge>(
 
 /// Pure-Rust streaming receive-pack preflight backing
 /// [`prepare_streaming_receive_pack`].
-pub async fn execute_prepare_streaming_receive_pack<B: HostBridge>(
+pub async fn execute_prepare_streaming_receive_pack(
     req_json: &str,
     config_json: &str,
     signing_key_hex: &str,
-    bridge: Arc<B>,
+    bridge: Arc<dyn HostBridge>,
 ) -> Result<WasmPrepareStreamingOutcome, String> {
     let wasm_req: WasmHttpRequest =
         serde_json::from_str(req_json).map_err(|err| format!("invalid req_json: {err}"))?;
     let core_req = wasm_req.into_core_request(Vec::new())?;
-    let (service, _) = build_service(
-        config_json,
-        signing_key_hex,
-        bridge,
-        StreamDeferralMode::None,
-    )?;
+    let service = build_service(config_json, signing_key_hex, bridge, None)?;
     match service.prepare_streaming_receive_pack(core_req).await {
         Ok(plan) => Ok(WasmPrepareStreamingOutcome::Ready(plan)),
-        Err(resp) => {
-            let headers_json = serialize_headers_json(&resp.headers)?;
-            Ok(WasmPrepareStreamingOutcome::Rejected(WasmHttpOutcome {
-                status: resp.status.as_u16(),
-                headers_json,
-                body: resp.body.to_vec(),
-                r2_stream_json: None,
-            }))
-        }
+        Err(resp) => Ok(WasmPrepareStreamingOutcome::Rejected(
+            core_response_to_outcome(resp)?,
+        )),
     }
 }
 
 /// Pure-Rust streaming receive-pack atomic commit backing
 /// [`commit_streaming_receive_pack`].
-pub async fn execute_commit_streaming_receive_pack<B: HostBridge>(
+pub async fn execute_commit_streaming_receive_pack(
     req_json: &str,
     offloaded_json: &str,
     config_json: &str,
     signing_key_hex: &str,
-    bridge: Arc<B>,
+    bridge: Arc<dyn HostBridge>,
 ) -> Result<WasmHttpOutcome, String> {
     let wasm_req: WasmHttpRequest =
         serde_json::from_str(req_json).map_err(|err| format!("invalid req_json: {err}"))?;
     let core_req = wasm_req.into_core_request(Vec::new())?;
     let offloaded: OffloadedReceivePackResult = serde_json::from_str(offloaded_json)
         .map_err(|err| format!("invalid offloaded_json: {err}"))?;
-    let (service, _) = build_service(
-        config_json,
-        signing_key_hex,
-        bridge,
-        StreamDeferralMode::None,
-    )?;
+    let service = build_service(config_json, signing_key_hex, bridge, None)?;
     let resp = service
         .commit_streaming_receive_pack(core_req, offloaded)
         .await;
-    let headers_json = serialize_headers_json(&resp.headers)?;
 
-    Ok(WasmHttpOutcome {
-        status: resp.status.as_u16(),
-        headers_json,
-        body: resp.body.to_vec(),
-        r2_stream_json: None,
-    })
+    core_response_to_outcome(resp)
+}
+
+/// Pure-Rust knot Service JWT minter backing [`sign_service_jwt`].
+///
+/// Produces a fresh 60-second `ES256K` Service JWT (`iss = did:web:<hostname>`,
+/// `aud = audience`, `lxm = lxm`, random 16-byte hex `jti`) using the host
+/// bridge's clock and entropy.
+pub fn execute_sign_service_jwt(
+    audience: &str,
+    lxm: &str,
+    config_json: &str,
+    signing_key_hex: &str,
+    bridge: Arc<dyn HostBridge>,
+) -> Result<String, String> {
+    let settings = KnotSettings::from_json_for_profile(config_json, RuntimeProfile::Wasm)
+        .map_err(|err| format!("invalid config_json: {err}"))?;
+    let knot_cfg = KnotConfig::from_settings(settings)?;
+    let knot_id = KnotId::from_hostname(&knot_cfg.hostname)
+        .map_err(|err| format!("invalid hostname: {err}"))?;
+    let lxm_nsid = Nsid::new(lxm).map_err(|err| format!("invalid lxm {lxm:?}: {err}"))?;
+    let signer = parse_signing_key(signing_key_hex)?;
+    let ports = BridgePorts::new(bridge);
+
+    sign_space_notify_jwt(&signer, &knot_id, &ports, &ports, audience, &lxm_nsid)
+        .map_err(|err| err.to_string())
 }
 
 /// Pure-Rust CAR v1 MST builder backing [`build_car`].
@@ -310,6 +337,13 @@ fn to_js_error(msg: &str) -> JsValue {
 }
 
 #[cfg(target_arch = "wasm32")]
+fn js_bridge_arc(bridge: JsValue) -> Result<Arc<dyn HostBridge>, JsValue> {
+    #[allow(clippy::arc_with_non_send_sync)]
+    let arc = Arc::new(crate::bridge::JsHostBridge::new(bridge).map_err(|err| to_js_error(&err))?);
+    Ok(arc as Arc<dyn HostBridge>)
+}
+
+#[cfg(target_arch = "wasm32")]
 fn outcome_to_js(outcome: WasmHttpOutcome) -> Result<JsValue, JsValue> {
     let obj = js_sys::Object::new();
     js_sys::Reflect::set(
@@ -352,9 +386,7 @@ pub fn handle_http(
     #[cfg(target_arch = "wasm32")]
     {
         future_to_promise(async move {
-            let js_bridge = Arc::new(
-                crate::bridge::JsHostBridge::new(bridge).map_err(|err| to_js_error(&err))?,
-            );
+            let js_bridge = js_bridge_arc(bridge)?;
             let outcome = execute_http(
                 &req_json,
                 req_body,
@@ -393,9 +425,7 @@ pub fn run_repo_compaction(
     #[cfg(target_arch = "wasm32")]
     {
         future_to_promise(async move {
-            let js_bridge = Arc::new(
-                crate::bridge::JsHostBridge::new(bridge).map_err(|err| to_js_error(&err))?,
-            );
+            let js_bridge = js_bridge_arc(bridge)?;
             let summary_json =
                 execute_run_compaction(&repo_did, &config_json, &signing_key_hex, js_bridge)
                     .await
@@ -434,9 +464,7 @@ pub fn prepare_streaming_receive_pack(
     #[cfg(target_arch = "wasm32")]
     {
         future_to_promise(async move {
-            let js_bridge = Arc::new(
-                crate::bridge::JsHostBridge::new(bridge).map_err(|err| to_js_error(&err))?,
-            );
+            let js_bridge = js_bridge_arc(bridge)?;
             let outcome = execute_prepare_streaming_receive_pack(
                 &req_json,
                 &config_json,
@@ -498,9 +526,7 @@ pub fn commit_streaming_receive_pack(
     #[cfg(target_arch = "wasm32")]
     {
         future_to_promise(async move {
-            let js_bridge = Arc::new(
-                crate::bridge::JsHostBridge::new(bridge).map_err(|err| to_js_error(&err))?,
-            );
+            let js_bridge = js_bridge_arc(bridge)?;
             let outcome = execute_commit_streaming_receive_pack(
                 &req_json,
                 &offloaded_json,
@@ -528,6 +554,32 @@ pub fn commit_streaming_receive_pack(
                 "commit_streaming_receive_pack JS entrypoint is only supported on wasm32",
             ))
         })
+    }
+}
+
+/// Mints a fresh 60-second knot-signed ATProto Service JWT (`ES256K`) for
+/// outbound service-to-service XRPC retries (such as `NOTIFY_QUEUE`).
+#[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)]
+pub fn sign_service_jwt(
+    audience: String,
+    lxm: String,
+    config_json: String,
+    signing_key_hex: String,
+    bridge: JsValue,
+) -> Result<String, JsValue> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let js_bridge = js_bridge_arc(bridge)?;
+        execute_sign_service_jwt(&audience, &lxm, &config_json, &signing_key_hex, js_bridge)
+            .map_err(|err| to_js_error(&err))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (audience, lxm, config_json, signing_key_hex, bridge);
+        Err(JsValue::from_str(
+            "sign_service_jwt JS entrypoint is only supported on wasm32",
+        ))
     }
 }
 
