@@ -672,6 +672,104 @@ mod tests {
     }
 
     #[test]
+    fn verify_service_jwt_accepts_service_dids_without_atproto_pds() {
+        let p256_key = p256::ecdsa::SigningKey::from_slice(&[22u8; 32]).unwrap();
+        let p256_mk = encode_multikey(
+            KeyCodec::P256,
+            p256_key.verifying_key().to_encoded_point(true).as_bytes(),
+        );
+        let k256_key = K256Signer::from_slice(&[23u8; 32]).unwrap();
+        let k256_mk = k256_key.multikey();
+
+        let spindle_did = "did:web:spindle.tangled.network";
+        let mirror_did = "did:web:mirror.tangled.network";
+
+        let http = prusik_testutil::MockHttpClient::with_handler(move |req| {
+            let host = req.url.host_str().unwrap_or_default();
+            let doc = if host == "spindle.tangled.network" {
+                json!({
+                    "id": spindle_did,
+                    "verificationMethod": [{
+                        "id": format!("{spindle_did}#atproto"),
+                        "type": "Multikey",
+                        "controller": spindle_did,
+                        "publicKeyMultibase": p256_mk,
+                    }],
+                    "service": [{
+                        "id": "#tangled_spindle",
+                        "type": "TangledSpindle",
+                        "serviceEndpoint": "https://spindle.tangled.network",
+                    }]
+                })
+            } else {
+                json!({
+                    "id": mirror_did,
+                    "verificationMethod": [{
+                        "id": format!("{mirror_did}#atproto"),
+                        "type": "Multikey",
+                        "controller": mirror_did,
+                        "publicKeyMultibase": k256_mk,
+                    }],
+                    "service": [{
+                        "id": "#tangled_indexer",
+                        "type": "TangledIndexer",
+                        "serviceEndpoint": "https://mirror.tangled.network",
+                    }]
+                })
+            };
+            Ok(prusik_testutil::ok_json_response(&doc))
+        });
+
+        let clock = Arc::new(ManualClock::new(1_030_000_000));
+        let cache = IdentityCache::new(Url::parse("https://plc.directory").unwrap(), clock);
+
+        futures::executor::block_on(async {
+            let spindle_jwt = mint_p256_jwt(
+                &p256_key,
+                &json!({
+                    "iss": spindle_did,
+                    "aud": KNOT,
+                    "lxm": "com.atproto.repo.getRecord",
+                    "jti": "spindle-no-pds-1",
+                    "iat": 1_000,
+                    "exp": 1_060,
+                }),
+            );
+            let verified_spindle = verify_service_jwt(
+                &http,
+                &cache,
+                &spindle_jwt,
+                &[KNOT],
+                &["com.atproto.repo.getRecord"],
+            )
+            .await
+            .unwrap();
+            assert_eq!(verified_spindle.issuer.as_str(), spindle_did);
+
+            let mirror_jwt = mint_service_jwt(
+                &k256_key,
+                mirror_did,
+                KNOT,
+                "org.tangled.space.listSpaces",
+                "mirror-no-pds-1",
+                1_000,
+                1_060,
+            )
+            .unwrap();
+            let verified_mirror = verify_service_jwt(
+                &http,
+                &cache,
+                mirror_jwt.as_str(),
+                &[KNOT],
+                &["org.tangled.space.listSpaces"],
+            )
+            .await
+            .unwrap();
+            assert_eq!(verified_mirror.issuer.as_str(), mirror_did);
+        });
+    }
+
+    #[test]
     fn extract_auth_jwt_supports_bearer_and_optional_basic() {
         assert_eq!(
             extract_auth_jwt("Bearer a.b.c", false).as_deref(),

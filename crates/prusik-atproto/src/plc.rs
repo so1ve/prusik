@@ -18,6 +18,8 @@ pub const DEFAULT_PLC_DIRECTORY: &str = "https://plc.directory";
 pub const ATPROTO_METHOD: &str = "atproto";
 pub const KNOT_HOME_SERVICE: &str = "tangled_knot";
 pub const KNOT_HOME_TYPE: &str = "TangledKnot";
+pub const TANGLED_INDEXER_SERVICE: &str = "tangled_indexer";
+pub const TANGLED_INDEXER_TYPE: &str = "TangledIndexer";
 pub const ATPROTO_PDS_SERVICE: &str = "atproto_pds";
 pub const PDS_SERVICE_TYPE: &str = "AtprotoPersonalDataServer";
 

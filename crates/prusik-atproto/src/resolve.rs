@@ -10,6 +10,7 @@ use crate::AtprotoError;
 use crate::keys::{KeyCodec, KeyError, PublicKey, decode_multikey};
 use crate::plc::{
     ATPROTO_METHOD, ATPROTO_PDS_SERVICE, KNOT_HOME_SERVICE, KNOT_HOME_TYPE, PDS_SERVICE_TYPE,
+    TANGLED_INDEXER_SERVICE, TANGLED_INDEXER_TYPE,
 };
 
 const LEGACY_K256_KIND: &str = "EcdsaSecp256k1VerificationKey2019";
@@ -18,17 +19,27 @@ const DEFAULT_POSITIVE_TTL_SECS: i64 = 300;
 const DEFAULT_NEGATIVE_TTL_SECS: i64 = 30;
 const DEFAULT_MAX_ENTRIES: usize = 4096;
 
-/// Resolved ATProto account identity extracted from a W3C DID document.
+/// Resolved ATProto account or service identity extracted from a W3C DID
+/// document.
+///
+/// Service DIDs (such as Tangled Spindles and Indexers) publish `#atproto`
+/// verification keys without `#atproto_pds`, so `pds` is optional and callers
+/// that require a PDS endpoint should use [`Self::pds`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedIdentity {
     pub did: AccountDid,
     pub handles: Vec<Handle>,
     pub signing_key: PublicKey,
-    pub pds: Url,
+    pub pds: Option<Url>,
     pub knot_endpoint: Option<Url>,
+    pub indexer_endpoint: Option<Url>,
 }
 
 impl ResolvedIdentity {
+    pub fn pds(&self) -> Result<&Url, AtprotoError> {
+        self.pds.as_ref().ok_or(AtprotoError::MissingPds)
+    }
+
     pub fn primary_handle(&self) -> Option<&Handle> {
         self.handles.first()
     }
@@ -127,19 +138,27 @@ pub fn parse_did_document(
         .and_then(extract_method_key)?;
 
     let pds_fragment = format!("#{ATPROTO_PDS_SERVICE}");
-    let pds_raw = doc
+    let pds = doc
         .service
         .iter()
         .find(|s| s.id.ends_with(&pds_fragment) && s.kind == PDS_SERVICE_TYPE)
         .and_then(|s| s.service_endpoint.as_ref()?.as_str())
-        .ok_or(AtprotoError::MissingPds)?;
-    let pds = parse_http_url(pds_raw)?;
+        .map(parse_http_url)
+        .transpose()?;
 
     let knot_fragment = format!("#{KNOT_HOME_SERVICE}");
     let knot_endpoint = doc
         .service
         .iter()
         .find(|s| s.id.ends_with(&knot_fragment) && s.kind == KNOT_HOME_TYPE)
+        .and_then(|s| s.service_endpoint.as_ref()?.as_str())
+        .and_then(|s| parse_http_url(s).ok());
+
+    let indexer_fragment = format!("#{TANGLED_INDEXER_SERVICE}");
+    let indexer_endpoint = doc
+        .service
+        .iter()
+        .find(|s| s.id.ends_with(&indexer_fragment) && s.kind == TANGLED_INDEXER_TYPE)
         .and_then(|s| s.service_endpoint.as_ref()?.as_str())
         .and_then(|s| parse_http_url(s).ok());
 
@@ -156,6 +175,7 @@ pub fn parse_did_document(
         signing_key,
         pds,
         knot_endpoint,
+        indexer_endpoint,
     })
 }
 
@@ -571,5 +591,83 @@ mod tests {
                 .unwrap_err();
             assert!(matches!(err, AtprotoError::HandleMismatch { .. }));
         });
+    }
+
+    #[test]
+    fn parse_did_document_allows_service_dids_without_pds_and_extracts_indexer_endpoint() {
+        let p256_key = p256::ecdsa::SigningKey::from_slice(&[8u8; 32]).unwrap();
+        let p256_mk = crate::keys::encode_multikey(
+            KeyCodec::P256,
+            p256_key.verifying_key().to_encoded_point(true).as_bytes(),
+        );
+        let spindle_did = AccountDid::new("did:web:spindle.tangled.network").unwrap();
+        let spindle_doc = serde_json::to_vec(&json!({
+            "id": "did:web:spindle.tangled.network",
+            "verificationMethod": [{
+                "id": "did:web:spindle.tangled.network#atproto",
+                "type": "Multikey",
+                "controller": "did:web:spindle.tangled.network",
+                "publicKeyMultibase": p256_mk,
+            }],
+            "service": [{
+                "id": "#tangled_spindle",
+                "type": "TangledSpindle",
+                "serviceEndpoint": "https://spindle.tangled.network",
+            }]
+        }))
+        .unwrap();
+
+        let spindle_id = parse_did_document(&spindle_did, &spindle_doc).unwrap();
+        assert_eq!(spindle_id.signing_key.codec, KeyCodec::P256);
+        assert_eq!(spindle_id.pds, None);
+        assert!(matches!(spindle_id.pds(), Err(AtprotoError::MissingPds)));
+        assert_eq!(spindle_id.indexer_endpoint, None);
+
+        let k256_signer = K256Signer::from_slice(&[9u8; 32]).unwrap();
+        let mirror_did = AccountDid::new("did:web:mirror.tangled.network").unwrap();
+        let mirror_doc = serde_json::to_vec(&json!({
+            "id": "did:web:mirror.tangled.network",
+            "verificationMethod": [{
+                "id": "did:web:mirror.tangled.network#atproto",
+                "type": "Multikey",
+                "controller": "did:web:mirror.tangled.network",
+                "publicKeyMultibase": k256_signer.multikey(),
+            }],
+            "service": [{
+                "id": "#tangled_indexer",
+                "type": "TangledIndexer",
+                "serviceEndpoint": "https://mirror.tangled.network",
+            }]
+        }))
+        .unwrap();
+
+        let mirror_id = parse_did_document(&mirror_did, &mirror_doc).unwrap();
+        assert_eq!(mirror_id.signing_key.codec, KeyCodec::Secp256k1);
+        assert_eq!(mirror_id.pds, None);
+        assert!(matches!(mirror_id.pds(), Err(AtprotoError::MissingPds)));
+        assert_eq!(
+            mirror_id.indexer_endpoint.as_ref().map(Url::as_str),
+            Some("https://mirror.tangled.network/")
+        );
+
+        // Present but malformed #atproto_pds still fails with BadEndpoint.
+        let bad_pds_doc = serde_json::to_vec(&json!({
+            "id": "did:web:mirror.tangled.network",
+            "verificationMethod": [{
+                "id": "did:web:mirror.tangled.network#atproto",
+                "type": "Multikey",
+                "publicKeyMultibase": k256_signer.multikey(),
+            }],
+            "service": [{
+                "id": "#atproto_pds",
+                "type": "AtprotoPersonalDataServer",
+                "serviceEndpoint": "ftp://invalid.example.com",
+            }]
+        }))
+        .unwrap();
+        assert!(matches!(
+            parse_did_document(&mirror_did, &bad_pds_doc),
+            Err(AtprotoError::BadEndpoint(_))
+        ));
     }
 }

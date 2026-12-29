@@ -2200,3 +2200,405 @@ fn acl_standing_matrix_and_swap_helpers() {
         c1
     );
 }
+
+// ── 10. Private-space indexer allow & blocks records
+// ───────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn indexer_allow_and_blocks_validation_cbor_and_write_rules() {
+    block_on(async {
+        let (priv_meta, priv_objects) =
+            setup_repo(Visibility::Private, ContributionPolicy::Collaborators);
+        let (pub_meta, pub_objects) = setup_repo(Visibility::Public, ContributionPolicy::Anyone);
+        let now = UnixSeconds::new(1_755_090_096);
+        let mut tids = TidGenerator::new(10);
+
+        let mirror = prusik_types::ServiceDid::new("did:web:mirror.tangled.network").unwrap();
+        let other_idx = prusik_types::ServiceDid::new("did:web:idx2.example.com").unwrap();
+
+        // Seed initial blocks/self on private repo (mirrors createRepo
+        // seeding).
+        let blocks_init = prusik_social::IndexerBlocksRecord::empty(now, owner_did())
+            .unwrap()
+            .body()
+            .unwrap();
+        let blocks_init_cid = blocks_init.cid();
+        let blocks_cbor_val: Value =
+            serde_ipld_dagcbor::from_slice(blocks_init.as_bytes()).unwrap();
+        assert_eq!(
+            blocks_cbor_val["$type"],
+            prusik_social::INDEXER_BLOCKS_COLLECTION
+        );
+        assert_eq!(blocks_cbor_val["indexers"], json!([]));
+        assert_eq!(blocks_cbor_val["x-tngl-editor"], owner_did().as_str());
+        assert_eq!(blocks_cbor_val["createdAt"], "2025-08-13T13:01:36Z");
+        priv_meta.put_record(
+            &repo_did(),
+            StoredRecord {
+                collection: prusik_social::indexer_blocks_collection(),
+                rkey: RecordRkey::self_key(),
+                cid: blocks_init_cid,
+                body: Bytes::from(blocks_init.into_bytes()),
+            },
+            None,
+        );
+
+        // Seeded default allow record omits `ttl` in canonical DAG-CBOR and
+        // contains all 9 official DEFAULT_INDEXER_READ_LXMS.
+        let seeded_allow = prusik_social::IndexerAllowRecord::default_for_seeding(now, owner_did())
+            .unwrap()
+            .body()
+            .unwrap();
+        let seeded_val: Value = serde_ipld_dagcbor::from_slice(seeded_allow.as_bytes()).unwrap();
+        assert_eq!(seeded_val["$type"], prusik_social::INDEXER_ALLOW_COLLECTION);
+        assert!(seeded_val.get("ttl").is_none());
+        assert_eq!(
+            seeded_val["lxm"].as_array().unwrap().len(),
+            prusik_social::DEFAULT_INDEXER_READ_LXMS.len()
+        );
+        assert_eq!(seeded_val["lxm"].as_array().unwrap().len(), 9);
+        assert_eq!(seeded_val["x-tngl-editor"], owner_did().as_str());
+
+        // Public repo rejects both allow and blocks mutations with 400.
+        let err = plan_create_record(
+            write_input(
+                prusik_social::INDEXER_ALLOW_COLLECTION,
+                Some(mirror.as_str()),
+                Some(json!({
+                    "$type": prusik_social::INDEXER_ALLOW_COLLECTION,
+                    "lxm": ["com.atproto.sync.getRepo"],
+                })),
+                None,
+            ),
+            &owner_did(),
+            now,
+            || tids.next(1_000),
+            pub_meta.as_ref(),
+            pub_objects.as_ref(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+        // createRecord on blocks -> 400; deleteRecord on blocks/allow -> 400.
+        let err = plan_create_record(
+            write_input(
+                prusik_social::INDEXER_BLOCKS_COLLECTION,
+                Some(SELF_RKEY),
+                Some(json!({ "indexers": [] })),
+                None,
+            ),
+            &owner_did(),
+            now,
+            || tids.next(2_000),
+            priv_meta.as_ref(),
+            priv_objects.as_ref(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+        let err = plan_delete_record(
+            write_input(
+                prusik_social::INDEXER_ALLOW_COLLECTION,
+                Some(mirror.as_str()),
+                None,
+                None,
+            ),
+            &owner_did(),
+            priv_meta.as_ref(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("block the indexer instead"));
+
+        let err = plan_delete_record(
+            write_input(
+                prusik_social::INDEXER_BLOCKS_COLLECTION,
+                Some(SELF_RKEY),
+                None,
+                None,
+            ),
+            &owner_did(),
+            priv_meta.as_ref(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+        // Validation rejections on allow: empty lxm, write lxm, ttl out of
+        // range, ported did:web rkey.
+        for bad_record in [
+            json!({ "lxm": [] }),
+            json!({ "lxm": ["com.atproto.repo.createRecord"] }),
+            json!({ "lxm": ["org.tangled.git.receivePack"] }),
+            json!({ "lxm": ["org.tangled.space.refreshLease"] }),
+            json!({ "lxm": ["com.atproto.sync.getRepo"], "ttl": 0 }),
+            json!({ "lxm": ["com.atproto.sync.getRepo"], "ttl": 86_399 }),
+            json!({ "lxm": ["com.atproto.sync.getRepo"], "ttl": 2_592_001 }),
+        ] {
+            let err = plan_create_record(
+                write_input(
+                    prusik_social::INDEXER_ALLOW_COLLECTION,
+                    Some(mirror.as_str()),
+                    Some(bad_record),
+                    None,
+                ),
+                &owner_did(),
+                now,
+                || tids.next(3_000),
+                priv_meta.as_ref(),
+                priv_objects.as_ref(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        }
+
+        let err = plan_create_record(
+            write_input(
+                prusik_social::INDEXER_ALLOW_COLLECTION,
+                Some("did:web:localhost%3A3000"),
+                Some(json!({ "lxm": ["com.atproto.sync.getRepo"] })),
+                None,
+            ),
+            &owner_did(),
+            now,
+            || tids.next(3_100),
+            priv_meta.as_ref(),
+            priv_objects.as_ref(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+        // Stranger cannot create allow entry (403); collaborator CAN!
+        let err = plan_create_record(
+            write_input(
+                prusik_social::INDEXER_ALLOW_COLLECTION,
+                Some(mirror.as_str()),
+                Some(json!({
+                    "lxm": ["com.atproto.sync.getRepo", "com.atproto.sync.getRepo"],
+                    "ttl": 86_400,
+                })),
+                None,
+            ),
+            &stranger_did(),
+            now,
+            || tids.next(4_000),
+            priv_meta.as_ref(),
+            priv_objects.as_ref(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+
+        let PreparedRecordWrite::Write(allow_plan) = plan_create_record(
+            write_input(
+                prusik_social::INDEXER_ALLOW_COLLECTION,
+                Some(mirror.as_str()),
+                Some(json!({
+                    "lxm": ["com.atproto.sync.getRepo", "com.atproto.sync.getRepo"],
+                    "ttl": 86_400,
+                })),
+                None,
+            ),
+            &collab_did(),
+            now,
+            || tids.next(4_100),
+            priv_meta.as_ref(),
+            priv_objects.as_ref(),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Write");
+        };
+        let allow_cid = allow_plan.cid.unwrap();
+        priv_meta.apply_plan(&repo_did(), &allow_plan);
+
+        // Verify stored allow CBOR deduplicated lxm and preserved ttl.
+        let stored_allow = priv_meta
+            .record(
+                &repo_did(),
+                &prusik_social::indexer_allow_collection(),
+                &RecordRkey::new(mirror.as_str()).unwrap(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let stored_allow_val: Value = serde_ipld_dagcbor::from_slice(&stored_allow.body).unwrap();
+        assert_eq!(stored_allow_val["lxm"], json!(["com.atproto.sync.getRepo"]));
+        assert_eq!(stored_allow_val["ttl"], json!(86_400));
+        assert_eq!(stored_allow_val["x-tngl-editor"], collab_did().as_str());
+
+        // Duplicate createRecord -> 409 Conflict.
+        let err = plan_create_record(
+            write_input(
+                prusik_social::INDEXER_ALLOW_COLLECTION,
+                Some(mirror.as_str()),
+                Some(json!({ "lxm": ["com.atproto.sync.getRepo"] })),
+                None,
+            ),
+            &owner_did(),
+            now,
+            || tids.next(4_200),
+            priv_meta.as_ref(),
+            priv_objects.as_ref(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::CONFLICT);
+
+        // putRecord on allow: collaborator -> 403; owner with wrong swapRecord
+        // -> 409 InvalidSwap; owner with valid swapRecord -> succeeds &
+        // preserves createdAt.
+        let err = plan_put_record(
+            write_input(
+                prusik_social::INDEXER_ALLOW_COLLECTION,
+                Some(mirror.as_str()),
+                Some(json!({ "lxm": ["org.tangled.space.listSpaces"] })),
+                Some(allow_cid),
+            ),
+            &collab_did(),
+            UnixSeconds::new(now.get() + 60),
+            priv_meta.as_ref(),
+            priv_objects.as_ref(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+
+        let err = plan_put_record(
+            write_input(
+                prusik_social::INDEXER_ALLOW_COLLECTION,
+                Some(mirror.as_str()),
+                Some(json!({ "lxm": ["org.tangled.space.listSpaces"] })),
+                Some(blocks_init_cid),
+            ),
+            &owner_did(),
+            UnixSeconds::new(now.get() + 60),
+            priv_meta.as_ref(),
+            priv_objects.as_ref(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::CONFLICT);
+
+        let PreparedRecordWrite::Write(allow_edit) = plan_put_record(
+            write_input(
+                prusik_social::INDEXER_ALLOW_COLLECTION,
+                Some(mirror.as_str()),
+                Some(json!({ "lxm": ["org.tangled.space.listSpaces"] })),
+                Some(allow_cid),
+            ),
+            &owner_did(),
+            UnixSeconds::new(now.get() + 60),
+            priv_meta.as_ref(),
+            priv_objects.as_ref(),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Write");
+        };
+        priv_meta.apply_plan(&repo_did(), &allow_edit);
+        let edited_allow = priv_meta
+            .record(
+                &repo_did(),
+                &prusik_social::indexer_allow_collection(),
+                &RecordRkey::new(mirror.as_str()).unwrap(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let edited_val: Value = serde_ipld_dagcbor::from_slice(&edited_allow.body).unwrap();
+        assert!(edited_val.get("ttl").is_none());
+        assert_eq!(edited_val["createdAt"], "2025-08-13T13:01:36Z");
+        assert_eq!(edited_val["x-tngl-editor"], owner_did().as_str());
+
+        // putRecord on blocks/self: wrong rkey -> 400; collaborator -> 403;
+        // owner with valid swapRecord deduplicates indexers.
+        let err = plan_put_record(
+            write_input(
+                prusik_social::INDEXER_BLOCKS_COLLECTION,
+                Some("other"),
+                Some(json!({ "indexers": [other_idx.as_str()] })),
+                Some(blocks_init_cid),
+            ),
+            &owner_did(),
+            now,
+            priv_meta.as_ref(),
+            priv_objects.as_ref(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+        let err = plan_put_record(
+            write_input(
+                prusik_social::INDEXER_BLOCKS_COLLECTION,
+                Some(SELF_RKEY),
+                Some(json!({ "indexers": [other_idx.as_str()] })),
+                Some(blocks_init_cid),
+            ),
+            &collab_did(),
+            now,
+            priv_meta.as_ref(),
+            priv_objects.as_ref(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+
+        let PreparedRecordWrite::Write(blocks_edit) = plan_put_record(
+            write_input(
+                prusik_social::INDEXER_BLOCKS_COLLECTION,
+                Some(SELF_RKEY),
+                Some(json!({
+                    "indexers": [other_idx.as_str(), other_idx.as_str()]
+                })),
+                Some(blocks_init_cid),
+            ),
+            &owner_did(),
+            UnixSeconds::new(now.get() + 120),
+            priv_meta.as_ref(),
+            priv_objects.as_ref(),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Write");
+        };
+        priv_meta.apply_plan(&repo_did(), &blocks_edit);
+        let stored_blocks = priv_meta
+            .record(
+                &repo_did(),
+                &prusik_social::indexer_blocks_collection(),
+                &RecordRkey::self_key(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            prusik_social::decode_indexer_blocks(&stored_blocks.body).unwrap(),
+            vec![other_idx.clone()]
+        );
+
+        // Creating an allow entry for a blocked indexer -> 403 Forbidden.
+        let err = plan_create_record(
+            write_input(
+                prusik_social::INDEXER_ALLOW_COLLECTION,
+                Some(other_idx.as_str()),
+                Some(json!({ "lxm": ["com.atproto.sync.getRepo"] })),
+                None,
+            ),
+            &owner_did(),
+            now,
+            || tids.next(5_000),
+            priv_meta.as_ref(),
+            priv_objects.as_ref(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+    });
+}

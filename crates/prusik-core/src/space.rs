@@ -2,6 +2,7 @@
 //! (`org.tangled.space.*`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::Ordering;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
@@ -288,6 +289,29 @@ pub fn sign_space_notify_jwt(
 }
 
 impl KnotService {
+    /// Generates a knot-wide monotonic `lease_version` anchored to wall-clock
+    /// Unix microseconds (`max(repo_prev + 1, now_micros, last_seen + 1)`),
+    /// preventing stale listing versions across multi-repo targeted
+    /// `listSpaces?spaces=...` queries.
+    fn next_lease_version(&self, repo_prev_version: u64) -> u64 {
+        let floor = repo_prev_version
+            .saturating_add(1)
+            .max(self.clock.now_unix_micros());
+        let mut current = self.last_lease_version.load(Ordering::Relaxed);
+        loop {
+            let next = floor.max(current.saturating_add(1));
+            match self.last_lease_version.compare_exchange_weak(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return next,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
     pub(crate) async fn list_all_hosted_repos(&self) -> CoreResult<Vec<HostedRepo>> {
         let mut all = Vec::new();
         let mut cursor: Option<String> = None;
@@ -387,7 +411,15 @@ impl KnotService {
                     }
                     if lease.expires_at <= now {
                         has_expired = true;
-                    } else if lease.indexer == caller_service {
+                    } else if lease.indexer == caller_service
+                        && self
+                            .is_indexer_allowed_on_repo_for_method(
+                                &repo.did,
+                                &caller_service,
+                                Some(LIST_SPACES_NSID),
+                            )
+                            .await?
+                    {
                         candidates.insert(repo.did.clone(), Some(lease.expires_at));
                     }
                 }
@@ -648,7 +680,7 @@ impl KnotService {
 
         let now = self.now_unix_seconds();
         let existing = self.list_repo_leases_or_empty(&hosted.did).await?;
-        let mut next_version = existing.iter().map(|l| l.lease_version).max().unwrap_or(0);
+        let mut prev_version = existing.iter().map(|l| l.lease_version).max().unwrap_or(0);
 
         let mut views = Vec::with_capacity(chosen.len());
         let mut newly_granted: Vec<(ServiceDid, u64)> = Vec::new();
@@ -665,7 +697,7 @@ impl KnotService {
                 Err(_) => None,
             };
 
-            next_version = next_version.saturating_add(1);
+            let next_version = self.next_lease_version(prev_version);
             let persisted = self
                 .meta
                 .upsert_lease(
@@ -679,6 +711,9 @@ impl KnotService {
                     },
                 )
                 .await?;
+            prev_version = persisted.lease_version;
+            self.last_lease_version
+                .fetch_max(persisted.lease_version, Ordering::SeqCst);
 
             if !was_active {
                 newly_granted.push((indexer.clone(), persisted.lease_version));
@@ -988,7 +1023,15 @@ impl KnotService {
         };
         let payload_bytes = Bytes::from(payload);
 
+        let blocked = self
+            .blocked_indexers_for_repo(repo)
+            .await
+            .unwrap_or_default();
+
         for lease in active_leases {
+            if blocked.contains(&lease.indexer) {
+                continue;
+            }
             let mut endpoints = self.notify_endpoints_for_service(&lease.indexer).await;
             if let Some(url) = lease.notify_url
                 && !endpoints.iter().any(|e| e == &url)
@@ -1055,9 +1098,10 @@ impl KnotService {
             self.prune_expired_leases_best_effort(repo, now).await;
         }
         for lease in leases.into_iter().filter(|l| l.expires_at > now) {
+            let version = self.next_lease_version(lease.lease_version);
             let body = match serde_json::to_vec(&json!({
                 "space": repo.as_str(),
-                "version": lease.lease_version.saturating_add(1),
+                "version": version,
             })) {
                 Ok(b) => Bytes::from(b),
                 Err(_) => continue,

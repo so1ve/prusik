@@ -1,6 +1,8 @@
 //! Repository lifecycle endpoints, storage quota accounting, and Git auth
 //! probes.
 
+use std::collections::BTreeSet;
+
 use bytes::Bytes;
 use prusik_atproto::{KeyCodec, multikey_secp256k1, prepare_repo_did, submit_plc_operation};
 use prusik_atrepo::{PushEventEdit, account_frame, push_event_frame};
@@ -9,7 +11,8 @@ use prusik_ports::{
     RefSnapshot, RefUpdate, RepoPatch, SwapCondition,
 };
 use prusik_social::{
-    ManifestMeta, ManifestRecord, ManifestSource, RefsRecord, git_refs_collection,
+    IndexerAllowRecord, IndexerBlocksRecord, ManifestMeta, ManifestRecord, ManifestSource,
+    RefsRecord, git_refs_collection, indexer_allow_collection, indexer_blocks_collection,
     manifest_collection,
 };
 use prusik_types::{
@@ -302,7 +305,8 @@ impl KnotService {
                                 "reserved repo DID #atproto key does not match this knot's signing key",
                             )));
                         }
-                        if identity.pds.as_str().trim_end_matches('/')
+                        let pds = identity.pds()?;
+                        if pds.as_str().trim_end_matches('/')
                             != self.config.service_url.as_str().trim_end_matches('/')
                         {
                             return Err(CoreError::new(WireError::invalid_request(
@@ -407,7 +411,7 @@ impl KnotService {
         let refs_record = RefsRecord::new(default_branch, Vec::new());
         let refs_body = refs_record.to_record_body()?;
 
-        let writes = vec![
+        let mut writes = vec![
             RecordWrite {
                 collection: manifest_collection(),
                 rkey: RecordRkey::self_key(),
@@ -429,6 +433,46 @@ impl KnotService {
                 social: None,
             },
         ];
+
+        if visibility == Visibility::Private {
+            let blocks_body = IndexerBlocksRecord::empty(now, auth.issuer.clone())?.body()?;
+            writes.push(RecordWrite {
+                collection: indexer_blocks_collection(),
+                rkey: RecordRkey::self_key(),
+                swap: SwapCondition::MustNotExist,
+                kind: RecordWriteKind::Put {
+                    cid: blocks_body.cid(),
+                    body: Bytes::from(blocks_body.into_bytes()),
+                },
+                social: None,
+            });
+
+            let mut seen_indexers = BTreeSet::new();
+            for indexer in &self.config.trusted_indexers {
+                if !seen_indexers.insert(indexer.clone()) {
+                    continue;
+                }
+                let Ok(rkey) = IndexerAllowRecord::rkey_for_indexer(indexer) else {
+                    tracing::warn!(
+                        indexer = %indexer,
+                        "skipping trusted indexer whose DID cannot be encoded as an ATProto rkey"
+                    );
+                    continue;
+                };
+                let allow_body =
+                    IndexerAllowRecord::default_for_seeding(now, auth.issuer.clone())?.body()?;
+                writes.push(RecordWrite {
+                    collection: indexer_allow_collection(),
+                    rkey,
+                    swap: SwapCondition::MustNotExist,
+                    kind: RecordWriteKind::Put {
+                        cid: allow_body.cid(),
+                        body: Bytes::from(allow_body.into_bytes()),
+                    },
+                    social: None,
+                });
+            }
+        }
 
         let prepared = self
             .prepare_at_commit(&repo_did, visibility, &writes)
@@ -577,7 +621,10 @@ impl KnotService {
             // wedging permanently.
             return Ok(());
         };
-        let base = identity.pds.as_str().trim_end_matches('/');
+        let Some(pds) = identity.pds.as_ref() else {
+            return Ok(());
+        };
+        let base = pds.as_str().trim_end_matches('/');
         let query = {
             let mut serializer = url::form_urlencoded::Serializer::new(String::new());
             serializer.append_pair("repo", repo.owner.as_str());

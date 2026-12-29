@@ -708,4 +708,170 @@ describe("Governance, Private Spaces, and RegistryDO/RepoDO M3 RPCs", () => {
       ok: { pack_bytes: 0, lfs_bytes: 0, blob_bytes: 0 },
     });
   });
+
+  it("supports Tangled 1.0 service DIDs without #atproto_pds, SPINDLE_READS tightening, indexer.{allow,blocks} seeding/blocking, and knot-wide monotonic lease versions in workerd", async () => {
+    const owner = await createTestAccount("did:plc:m3interopowner0000000001", "interop-owner.test");
+    const spindle = await createTestAccount(
+      "did:web:spindle.tangled.network",
+      "spindle.tangled.network",
+    );
+    const mirror = await createTestAccount(
+      "did:web:mirror.tangled.network",
+      "mirror.tangled.network",
+    );
+
+    // Strip `#atproto_pds` from both service DID documents to match live Tangled 1.0.
+    spindle.didDocument = {
+      id: spindle.did,
+      verificationMethod: spindle.didDocument.verificationMethod,
+      service: [
+        {
+          id: "#tangled_spindle",
+          type: "TangledSpindle",
+          serviceEndpoint: "https://spindle.tangled.network",
+        },
+      ],
+    };
+    mirror.didDocument = {
+      id: mirror.did,
+      verificationMethod: mirror.didDocument.verificationMethod,
+      service: [
+        {
+          id: "#tangled_indexer",
+          type: "TangledIndexer",
+          serviceEndpoint: "https://mirror.tangled.network",
+        },
+      ],
+    };
+
+    installMockPlc([owner, spindle, mirror]);
+
+    const interopEnv: Env = {
+      ...env,
+      PRUSIK_TRUSTED_INDEXERS: mirror.did,
+    };
+
+    // 1. Create two private repos naming `spindle.tangled.network`.
+    const { did: repoA } = await createRepo(
+      owner,
+      { name: "interop-space-a", private: true, spindle: spindle.did },
+      { env: interopEnv },
+    );
+    const { did: repoB } = await createRepo(
+      owner,
+      { name: "interop-space-b", private: true, spindle: spindle.did },
+      { env: interopEnv },
+    );
+
+    // 2. Service DID without `#atproto_pds` (P-256 spindle) reads manifest via
+    //    `com.atproto.repo.getRecord` (in SPINDLE_READS), denied `com.atproto.sync.getRepo`.
+    const spindleGetRecTok = await spindle.mintJwt(repoA, "com.atproto.repo.getRecord");
+    const spindleGetRec = await fetchWithEnv(
+      new Request(
+        `${TEST_BASE}/xrpc/com.atproto.repo.getRecord?repo=${encodeURIComponent(repoA)}&collection=org.tangled.repo.manifest&rkey=self`,
+        { headers: { Authorization: `Bearer ${spindleGetRecTok}` } },
+      ),
+      interopEnv,
+    );
+    expect(spindleGetRec.status).toBe(200);
+
+    const spindleSyncTok = await spindle.mintJwt(repoA, "com.atproto.sync.getRepo");
+    const spindleSync = await fetchWithEnv(
+      new Request(
+        `${TEST_BASE}/xrpc/com.atproto.sync.getRepo?did=${encodeURIComponent(repoA)}`,
+        { headers: { Authorization: `Bearer ${spindleSyncTok}` } },
+      ),
+      interopEnv,
+    );
+    expect(spindleSync.status).toBe(400);
+
+    // 3. Standard `refreshLease` (no `indexer` field) grants leases on repoA (twice)
+    //    then repoB; targeted `?spaces=<repoB>` version stays monotonic >= earlier full scan.
+    for (let i = 0; i < 2; i += 1) {
+      const rlA = await postSignedXrpc(
+        owner,
+        "org.tangled.space.refreshLease",
+        { repo: repoA },
+        { aud: repoA, env: interopEnv },
+      );
+      expect(rlA.status).toBe(200);
+    }
+
+    const lsFullTok = await mirror.mintJwt(TEST_KNOT_DID, "org.tangled.space.listSpaces");
+    const lsFull = await fetchWithEnv(
+      new Request(`${TEST_BASE}/xrpc/org.tangled.space.listSpaces`, {
+        headers: { Authorization: `Bearer ${lsFullTok}` },
+      }),
+      interopEnv,
+    );
+    expect(lsFull.status).toBe(200);
+    const fullBody = (await lsFull.json()) as { version: number; spaces: { uri: string }[] };
+    expect(fullBody.version).toBeGreaterThan(1_000_000_000_000);
+    expect(fullBody.spaces.some((s) => s.uri === repoA)).toBe(true);
+
+    const rlB = await postSignedXrpc(
+      owner,
+      "org.tangled.space.refreshLease",
+      { repo: repoB },
+      { aud: repoB, env: interopEnv },
+    );
+    expect(rlB.status).toBe(200);
+
+    const lsTargetedTok = await mirror.mintJwt(TEST_KNOT_DID, "org.tangled.space.listSpaces");
+    const lsTargeted = await fetchWithEnv(
+      new Request(
+        `${TEST_BASE}/xrpc/org.tangled.space.listSpaces?spaces=${encodeURIComponent(repoB)}`,
+        { headers: { Authorization: `Bearer ${lsTargetedTok}` } },
+      ),
+      interopEnv,
+    );
+    expect(lsTargeted.status).toBe(200);
+    const targetedBody = (await lsTargeted.json()) as {
+      version: number;
+      spaces: { uri: string }[];
+    };
+    expect(targetedBody.version).toBeGreaterThanOrEqual(fullBody.version);
+    expect(targetedBody.spaces.map((s) => s.uri)).toEqual([repoB]);
+
+    // 4. Blocking `mirror.tangled.network` in `org.tangled.space.indexer.blocks/self`
+    //    immediately revokes its reads on repoA.
+    const ownerGetBlocksTok = await owner.mintJwt(repoA, "com.atproto.repo.getRecord");
+    const blocksRecResp = await fetchWithEnv(
+      new Request(
+        `${TEST_BASE}/xrpc/com.atproto.repo.getRecord?repo=${encodeURIComponent(repoA)}&collection=org.tangled.space.indexer.blocks&rkey=self`,
+        { headers: { Authorization: `Bearer ${ownerGetBlocksTok}` } },
+      ),
+      interopEnv,
+    );
+    expect(blocksRecResp.status).toBe(200);
+    const blocksRec = (await blocksRecResp.json()) as { cid: string; value: { indexers: string[] } };
+    expect(blocksRec.value.indexers).toEqual([]);
+
+    const blockResp = await postSignedXrpc(
+      owner,
+      "com.atproto.repo.putRecord",
+      {
+        repo: repoA,
+        collection: "org.tangled.space.indexer.blocks",
+        rkey: "self",
+        swapRecord: blocksRec.cid,
+        record: {
+          $type: "org.tangled.space.indexer.blocks",
+          indexers: [mirror.did],
+        },
+      },
+      { aud: repoA, env: interopEnv },
+    );
+    expect(blockResp.status).toBe(200);
+
+    const mirrorBlockedTok = await mirror.mintJwt(repoA, "com.atproto.sync.getRepo");
+    const mirrorBlocked = await fetchWithEnv(
+      new Request(
+        `${TEST_BASE}/xrpc/com.atproto.sync.getRepo?did=${encodeURIComponent(repoA)}`,
+        { headers: { Authorization: `Bearer ${mirrorBlockedTok}` } },
+      ),
+      interopEnv,
+    );
+    expect(mirrorBlocked.status).toBe(400);
+  });
 });

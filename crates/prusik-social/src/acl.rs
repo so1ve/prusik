@@ -6,9 +6,9 @@ use prusik_types::{ContributionPolicy, RecordCid, RepoRole};
 use serde_json::Value;
 
 use crate::{
-    ARTIFACT_COLLECTION, COLLABORATOR_COLLECTION, COMMENT_COLLECTION, LABEL_DEF_COLLECTION,
-    MANIFEST_COLLECTION, PATCH_COLLECTION, REACTION_COLLECTION, REMEDY, SocialError, SocialResult,
-    TICKET_COLLECTION,
+    ARTIFACT_COLLECTION, COLLABORATOR_COLLECTION, COMMENT_COLLECTION, INDEXER_ALLOW_COLLECTION,
+    INDEXER_BLOCKS_COLLECTION, LABEL_DEF_COLLECTION, MANIFEST_COLLECTION, PATCH_COLLECTION,
+    REACTION_COLLECTION, REMEDY, SocialError, SocialResult, TICKET_COLLECTION,
 };
 
 pub const NOT_STATE_AUTHORITY: &str = "State changes belong to the ticket's author or a maintainer";
@@ -35,6 +35,9 @@ pub enum Opening {
     /// Artifacts: owner and collaborators open; never edited; author or
     /// moderator erases.
     Triage,
+    /// Private-repo indexer allow entries: repo members with access open;
+    /// owner alone edits; never deleted directly.
+    IndexerAllow,
 }
 
 /// Lifecycle operation evaluated against an [`Opening`] and actor
@@ -52,9 +55,12 @@ impl Opening {
         match collection {
             TICKET_COLLECTION | COMMENT_COLLECTION | PATCH_COLLECTION => Some(Self::Contribution),
             REACTION_COLLECTION => Some(Self::Reaction),
-            MANIFEST_COLLECTION | COLLABORATOR_COLLECTION => Some(Self::Ownership),
+            MANIFEST_COLLECTION | COLLABORATOR_COLLECTION | INDEXER_BLOCKS_COLLECTION => {
+                Some(Self::Ownership)
+            }
             LABEL_DEF_COLLECTION => Some(Self::Collaboration),
             ARTIFACT_COLLECTION => Some(Self::Triage),
+            INDEXER_ALLOW_COLLECTION => Some(Self::IndexerAllow),
             _ => None,
         }
     }
@@ -64,6 +70,7 @@ impl Opening {
             Self::Contribution | Self::Reaction => perm.contributes(),
             Self::Ownership => perm.is_owner(),
             Self::Collaboration | Self::Triage => perm.is_collaborator_or_owner(),
+            Self::IndexerAllow => perm.moderates(),
         }
     }
 
@@ -71,7 +78,7 @@ impl Opening {
         let own = is_author && !perm.is_blocked();
         match self {
             Self::Contribution | Self::Reaction => (own && perm.contributes()) || perm.moderates(),
-            Self::Ownership => perm.is_owner(),
+            Self::Ownership | Self::IndexerAllow => perm.is_owner(),
             Self::Collaboration => perm.is_collaborator_or_owner(),
             Self::Triage => false,
         }
@@ -84,6 +91,7 @@ impl Opening {
             Self::Reaction | Self::Triage => own || perm.moderates(),
             Self::Ownership => perm.is_owner(),
             Self::Collaboration => perm.is_collaborator_or_owner(),
+            Self::IndexerAllow => false,
         }
     }
 
@@ -200,11 +208,20 @@ fn denial_error(
     };
     match (opening, action) {
         (Opening::Ownership, _) => {
-            if collection == MANIFEST_COLLECTION {
+            if matches!(collection, MANIFEST_COLLECTION | INDEXER_BLOCKS_COLLECTION) {
                 SocialError::forbidden(SETTINGS_DENIED)
             } else {
                 SocialError::forbidden("only the repository owner may manage collaborators")
             }
+        }
+        (Opening::IndexerAllow, SocialAction::Open) => {
+            SocialError::forbidden("only repository members may add an indexer allow entry")
+        }
+        (Opening::IndexerAllow, SocialAction::Edit) => {
+            SocialError::forbidden("only the repository owner may edit an indexer allow entry")
+        }
+        (Opening::IndexerAllow, SocialAction::Erase) => {
+            SocialError::invalid_request("block the indexer instead of deleting its entry")
         }
         (Opening::Collaboration, _) => SocialError::forbidden(NOT_LABEL_COLLABORATOR),
         (Opening::Triage, SocialAction::Open) => SocialError::forbidden(format!(
@@ -242,6 +259,8 @@ pub(crate) fn collection_noun(collection: &str) -> &'static str {
         LABEL_DEF_COLLECTION => "label def",
         ARTIFACT_COLLECTION => "artifact",
         PATCH_COLLECTION => "patch",
+        INDEXER_ALLOW_COLLECTION => "indexer allow entry",
+        INDEXER_BLOCKS_COLLECTION => "indexer blocks",
         _ => "record",
     }
 }

@@ -126,6 +126,8 @@ pub const REACTION_COLLECTION: &str = "org.tangled.feed.reaction";
 pub const LABEL_DEF_COLLECTION: &str = "org.tangled.label.definition";
 pub const ARTIFACT_COLLECTION: &str = "org.tangled.repo.artifact";
 pub const PATCH_COLLECTION: &str = "org.tangled.review.patch";
+pub const INDEXER_ALLOW_COLLECTION: &str = "org.tangled.space.indexer.allow";
+pub const INDEXER_BLOCKS_COLLECTION: &str = "org.tangled.space.indexer.blocks";
 
 pub const SELF_RKEY: &str = "self";
 
@@ -179,6 +181,8 @@ collection_fn!(reaction_collection, REACTION_COLLECTION);
 collection_fn!(label_def_collection, LABEL_DEF_COLLECTION);
 collection_fn!(artifact_collection, ARTIFACT_COLLECTION);
 collection_fn!(patch_collection, PATCH_COLLECTION);
+collection_fn!(indexer_allow_collection, INDEXER_ALLOW_COLLECTION);
+collection_fn!(indexer_blocks_collection, INDEXER_BLOCKS_COLLECTION);
 
 /// All repository social collections managed by `prusik-social`.
 pub fn social_collections() -> [RecordCollection; 7] {
@@ -221,10 +225,12 @@ pub use patch::{
     ValidatedSubmitPatch, encode_ref_component, keep_ref, patch_keep_ref, patch_keep_refs,
 };
 pub use records::{
-    ArtifactDraft, ArtifactRecord, CollaboratorRecord, CommentDraft, CommentRecord, LabelColor,
-    LabelDefDraft, LabelDefRecord, LabelName, LabelToken, ManifestEffects, ManifestMeta,
+    ArtifactDraft, ArtifactRecord, CollaboratorRecord, CommentDraft, CommentRecord,
+    DEFAULT_INDEXER_READ_LXMS, INDEXER_READ_LXMS, IndexerAllowDraft, IndexerAllowRecord,
+    IndexerBlocksDraft, IndexerBlocksRecord, LabelColor, LabelDefDraft, LabelDefRecord, LabelName,
+    LabelToken, MAX_INDEXER_TTL_SECS, MIN_INDEXER_TTL_SECS, ManifestEffects, ManifestMeta,
     ManifestRecord, ManifestSource, ManifestUpdateInput, MarkdownMarkup, Mention, MentionRef,
     ReactionDraft, ReactionKind, ReactionRecord, StrongRef, TargetBranch, TicketDraft,
-    TicketRecord, TicketState,
+    TicketRecord, TicketState, decode_indexer_blocks, is_indexer_read_lxm,
 };
 pub use refs::{RefsRecord, decode_refs_bytes, encode_refs_bytes};

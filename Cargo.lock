@@ -2042,6 +2042,7 @@ dependencies = [
  "futures",
  "http",
  "httpdate",
+ "p256",
  "percent-encoding",
  "prusik-atproto",
  "prusik-atrepo",

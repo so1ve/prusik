@@ -3,15 +3,21 @@ import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
 const COMPATIBILITY_DATE = "2026-12-28";
 
-const computeContainer = defineContainer({
-  name: "prusik-compute",
-  image: {
-    dockerfile: "../Dockerfile",
-    buildContext: "..",
-  },
-  instanceType: "standard-1",
-  maxInstances: 4,
-});
+function envText(name: string, fallback: string): string {
+  const raw = process.env[name]?.trim();
+  return raw && raw.length > 0 ? raw : fallback;
+}
+
+function envCsv(name: string): string[] {
+  const raw = process.env[name];
+  if (!raw) {
+    return [];
+  }
+  return raw
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+}
 
 const baseExports = {
   RepoDO: exports.durableObject({ storage: "sqlite" }),
@@ -29,6 +35,14 @@ const baseExports = {
  * - `containers` (`prusik-edge-containers`): Workers Paid + scale-to-zero
  *   Cloudflare Containers (`ComputeContainer` from `../Dockerfile`).
  *
+ * Optional build-time environment overrides (`process.env`):
+ * - `PRUSIK_HOSTNAME`, `PRUSIK_SERVICE_URL`, `PRUSIK_ADMINS`, `PRUSIK_OPEN_ADMISSION`,
+ *   `PRUSIK_TRUSTED_INDEXERS`, `PRUSIK_CRAWLERS`, `PRUSIK_CONTACT_EMAIL`,
+ *   `PRUSIK_QUOTA_REPO_BYTES`, `PRUSIK_QUOTA_OWNER_BYTES`,
+ *   `PRUSIK_COMPUTE_OFFLOAD_URL`, `PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES`
+ * - `PRUSIK_DOMAINS`: comma-separated Custom Domain hostnames (sets `worker.domains`)
+ * - `PRUSIK_CONTAINER_IMAGE_REF`: pre-pushed registry image reference for `containers` mode
+ *
  * Secrets (`cf workers secrets update <NAME> --worker <WORKER>` or
  * `cf deploy --secrets-file <PATH>`):
  * - `PRUSIK_SIGNING_KEY_HEX` (required): 32-byte hex secp256k1 private key
@@ -44,6 +58,21 @@ const baseExports = {
 export default defineConfig((ctx) => {
   const containers = ctx.mode === "containers";
   const name = containers ? "prusik-edge-containers" : "prusik-edge";
+  const domains = envCsv("PRUSIK_DOMAINS");
+  const containerImageRef = process.env.PRUSIK_CONTAINER_IMAGE_REF?.trim();
+
+  const computeContainer = defineContainer({
+    name: "prusik-compute",
+    image:
+      containerImageRef && containerImageRef.length > 0
+        ? { reference: containerImageRef }
+        : {
+            dockerfile: "../Dockerfile",
+            buildContext: "..",
+          },
+    instanceType: "standard-1",
+    maxInstances: 4,
+  });
 
   const containerSelf = defineWorker({
     name,
@@ -65,6 +94,7 @@ export default defineConfig((ctx) => {
       compatibilityDate: COMPATIBILITY_DATE,
       compatibilityFlags: ["nodejs_compat"],
       entrypoint,
+      ...(domains.length > 0 ? { domains } : {}),
       observability: {
         enabled: true,
         logs: { enabled: true, headSamplingRate: 1 },
@@ -79,19 +109,25 @@ export default defineConfig((ctx) => {
         COMPUTE_CONTAINER: containers
           ? bindings.durableObject({ worker: containerSelf, exportName: "ComputeContainer" })
           : false,
-        PRUSIK_HOSTNAME: bindings.text<string>("knot.example.com"),
-        PRUSIK_SERVICE_URL: bindings.text<string>("https://knot.example.com"),
-        PRUSIK_ADMINS: bindings.text<string>(""),
+        PRUSIK_HOSTNAME: bindings.text<string>(envText("PRUSIK_HOSTNAME", "knot.example.com")),
+        PRUSIK_SERVICE_URL: bindings.text<string>(
+          envText("PRUSIK_SERVICE_URL", "https://knot.example.com"),
+        ),
+        PRUSIK_ADMINS: bindings.text<string>(envText("PRUSIK_ADMINS", "")),
         PRUSIK_PLC_URL: bindings.text<string>("https://plc.directory"),
         PRUSIK_OBJECT_FORMAT: bindings.text<string>("sha256"),
-        PRUSIK_OPEN_ADMISSION: bindings.text<string>("false"),
-        PRUSIK_CRAWLERS: bindings.text<string>(""),
-        PRUSIK_CONTACT_EMAIL: bindings.text<string>(""),
-        PRUSIK_TRUSTED_INDEXERS: bindings.text<string>(""),
-        PRUSIK_QUOTA_REPO_BYTES: bindings.text<string>(""),
-        PRUSIK_QUOTA_OWNER_BYTES: bindings.text<string>(""),
-        PRUSIK_COMPUTE_OFFLOAD_URL: bindings.text<string>(""),
-        PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES: bindings.text<string>(containers ? "8388608" : ""),
+        PRUSIK_OPEN_ADMISSION: bindings.text<string>(envText("PRUSIK_OPEN_ADMISSION", "false")),
+        PRUSIK_CRAWLERS: bindings.text<string>(envText("PRUSIK_CRAWLERS", "")),
+        PRUSIK_CONTACT_EMAIL: bindings.text<string>(envText("PRUSIK_CONTACT_EMAIL", "")),
+        PRUSIK_TRUSTED_INDEXERS: bindings.text<string>(envText("PRUSIK_TRUSTED_INDEXERS", "")),
+        PRUSIK_QUOTA_REPO_BYTES: bindings.text<string>(envText("PRUSIK_QUOTA_REPO_BYTES", "")),
+        PRUSIK_QUOTA_OWNER_BYTES: bindings.text<string>(envText("PRUSIK_QUOTA_OWNER_BYTES", "")),
+        PRUSIK_COMPUTE_OFFLOAD_URL: bindings.text<string>(
+          envText("PRUSIK_COMPUTE_OFFLOAD_URL", ""),
+        ),
+        PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES: bindings.text<string>(
+          envText("PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES", containers ? "8388608" : ""),
+        ),
       },
     },
     ...(containers ? { containers: [computeContainer] } : {}),

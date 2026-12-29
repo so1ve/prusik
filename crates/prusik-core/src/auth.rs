@@ -18,6 +18,31 @@ use crate::http_types::{CoreError, CoreRequest, CoreResponse, CoreResult};
 const RECEIVE_PACK_NSID: &str = "org.tangled.git.receivePack";
 const UPLOAD_PACK_NSID: &str = "org.tangled.git.uploadPack";
 
+/// Exact read methods a repository's named spindle is authorized to call on a
+/// private repository (matching `knot2`'s `SPINDLE_READS`).
+const SPINDLE_READS: &[&str] = &[
+    UPLOAD_PACK_NSID,
+    "com.atproto.repo.getRecord",
+    "com.atproto.repo.listRecords",
+    "com.atproto.sync.getLatestCommit",
+    "com.atproto.sync.getRepoStatus",
+    "org.tangled.git.getArchive",
+    "org.tangled.git.getBlame",
+    "org.tangled.git.getBlob",
+    "org.tangled.git.getBranch",
+    "org.tangled.git.getDiff",
+    "org.tangled.git.getEntry",
+    "org.tangled.git.getTag",
+    "org.tangled.git.getTree",
+    "org.tangled.git.listBranches",
+    "org.tangled.git.listCommits",
+    "org.tangled.git.listLanguages",
+    "org.tangled.git.listRefs",
+    "org.tangled.git.listTags",
+    "org.tangled.repo.listRecordVersions",
+    "org.tangled.space.listRepoOps",
+];
+
 /// Transfer protocol surface sharing Git Smart HTTP and Git LFS auth checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferSurface {
@@ -531,7 +556,8 @@ impl KnotService {
         if self.is_account_blocked(actor).await? {
             return Ok(false);
         }
-        if let Some(spindle) = self.repo_spindle(&repo.did).await?
+        if lxm.is_some_and(|method| SPINDLE_READS.contains(&method))
+            && let Some(spindle) = self.repo_spindle(&repo.did).await?
             && (spindle == actor.as_str() || spindle.starts_with(&format!("{actor}#")))
         {
             return Ok(true);

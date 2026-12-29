@@ -29,6 +29,7 @@ url.workspace = true
 
 [dev-dependencies]
 flate2.workspace = true
+p256.workspace = true
 prusik-testutil.workspace = true
 
 [lints]

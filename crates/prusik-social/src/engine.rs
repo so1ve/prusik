@@ -11,6 +11,7 @@ use prusik_ports::{
 use prusik_types::{
     AccountDid, AtUri, ContributionPolicy, Oid, RecordAddress, RecordBody, RecordCid,
     RecordCollection, RecordRkey, RefName, RepoDid, RepoName, SubjectNumber, Tid, UnixSeconds,
+    Visibility,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -25,16 +26,18 @@ use crate::patch::{
     PatchRecord, PatchSource, SubmitPatchInput, ValidatedSubmitPatch, patch_keep_refs,
 };
 use crate::records::{
-    ArtifactDraft, ArtifactRecord, CollaboratorRecord, CommentDraft, CommentRecord, LabelDefDraft,
+    ArtifactDraft, ArtifactRecord, CollaboratorRecord, CommentDraft, CommentRecord,
+    IndexerAllowDraft, IndexerAllowRecord, IndexerBlocksDraft, IndexerBlocksRecord, LabelDefDraft,
     LabelDefRecord, LabelToken, ManifestEffects, ManifestRecord, ManifestUpdateInput,
     ReactionDraft, ReactionRecord, StrongRef, TargetBranch, TicketDraft, TicketRecord, TicketState,
+    decode_indexer_blocks,
 };
 use crate::{
     ARTIFACT_COLLECTION, COLLABORATOR_COLLECTION, COMMENT_COLLECTION, GIT_REFS_COLLECTION,
-    LABEL_DEF_COLLECTION, MANIFEST_COLLECTION, PATCH_COLLECTION, REACTION_COLLECTION, SELF_RKEY,
-    SocialError, SocialResult, TICKET_COLLECTION, artifact_collection, comment_collection,
-    format_created_at, label_def_collection, manifest_collection, reaction_collection,
-    ticket_collection,
+    INDEXER_ALLOW_COLLECTION, INDEXER_BLOCKS_COLLECTION, LABEL_DEF_COLLECTION, MANIFEST_COLLECTION,
+    PATCH_COLLECTION, REACTION_COLLECTION, SELF_RKEY, SocialError, SocialResult, TICKET_COLLECTION,
+    artifact_collection, comment_collection, format_created_at, indexer_blocks_collection,
+    label_def_collection, manifest_collection, reaction_collection, ticket_collection,
 };
 
 const MAX_ANCESTRY_WALK: usize = 100_000;
@@ -325,6 +328,7 @@ enum CreatableCollection {
     Reaction,
     LabelDef,
     Artifact,
+    IndexerAllow,
 }
 
 #[derive(Clone, Copy)]
@@ -333,6 +337,8 @@ enum EditableCollection {
     Ticket,
     Comment,
     LabelDef,
+    IndexerAllow,
+    IndexerBlocks,
 }
 
 fn classify_creatable_collection(
@@ -343,6 +349,11 @@ fn classify_creatable_collection(
         MANIFEST_COLLECTION => {
             return Err(SocialError::invalid_request(
                 "the repository manifest already exists at rkey self; edit it with putRecord",
+            ));
+        }
+        INDEXER_BLOCKS_COLLECTION => {
+            return Err(SocialError::invalid_request(
+                "a private repo already has its indexer blocks, edit them with putRecord",
             ));
         }
         GIT_REFS_COLLECTION => {
@@ -361,6 +372,7 @@ fn classify_creatable_collection(
         ARTIFACT_COLLECTION => CreatableCollection::Artifact,
         COLLABORATOR_COLLECTION => CreatableCollection::Collaborator,
         LABEL_DEF_COLLECTION => CreatableCollection::LabelDef,
+        INDEXER_ALLOW_COLLECTION => CreatableCollection::IndexerAllow,
         other => {
             return Err(SocialError::invalid_request(format!(
                 "{other} isn't a collection this knot takes contributed records for"
@@ -405,6 +417,8 @@ fn classify_editable_collection(collection: &str) -> SocialResult<EditableCollec
         TICKET_COLLECTION => Ok(EditableCollection::Ticket),
         COMMENT_COLLECTION => Ok(EditableCollection::Comment),
         LABEL_DEF_COLLECTION => Ok(EditableCollection::LabelDef),
+        INDEXER_ALLOW_COLLECTION => Ok(EditableCollection::IndexerAllow),
+        INDEXER_BLOCKS_COLLECTION => Ok(EditableCollection::IndexerBlocks),
         other => Err(SocialError::invalid_request(format!(
             "{other} isn't a collection this knot takes contributed records for"
         ))),
@@ -555,6 +569,12 @@ pub async fn plan_create_record(
         .record
         .ok_or_else(|| SocialError::invalid_request("missing record"))?;
     let hosted = load_repo(meta, &input.repo).await?;
+    if matches!(kind, CreatableCollection::IndexerAllow) && hosted.visibility != Visibility::Private
+    {
+        return Err(SocialError::invalid_request(
+            "only private repositories have indexer allow lists",
+        ));
+    }
     let perm = Permission::from_standing(&standing);
     perm.authorize(&input.collection, SocialAction::Open, true)?;
 
@@ -694,6 +714,47 @@ pub async fn plan_create_record(
                 body,
                 SwapCondition::MustNotExist,
                 new_social(None),
+                None,
+                Vec::new(),
+            ))
+        }
+        CreatableCollection::IndexerAllow => {
+            let (address, indexer_did) =
+                IndexerAllowRecord::parse_indexer_rkey(input.rkey.as_deref())?;
+            let draft = IndexerAllowDraft::parse(record_val)?;
+            if let Some(blocks_rec) = meta
+                .record(
+                    &input.repo,
+                    &indexer_blocks_collection(),
+                    &RecordRkey::self_key(),
+                )
+                .await
+                .map_err(SocialError::from)?
+            {
+                let blocked = decode_indexer_blocks(&blocks_rec.body)?;
+                if blocked.contains(&indexer_did) {
+                    return Err(SocialError::forbidden(format!(
+                        "{indexer_did} is blocked on this repository"
+                    )));
+                }
+            }
+            if meta
+                .record(&input.repo, address.collection(), address.rkey())
+                .await
+                .map_err(SocialError::from)?
+                .is_some()
+            {
+                return Err(SocialError::conflict(format!(
+                    "an indexer allow entry already exists at {}",
+                    address.at_uri(&input.repo)
+                )));
+            }
+            let body = IndexerAllowRecord::from_draft(draft, created_at, actor.clone()).body()?;
+            Ok(build_put_plan(
+                address,
+                body,
+                SwapCondition::MustNotExist,
+                None,
                 None,
                 Vec::new(),
             ))
@@ -900,6 +961,83 @@ pub async fn plan_put_record(
             let body = LabelDefRecord::from_draft(draft, created_at, actor.clone()).body()?;
             Ok(finish_social_edit(target, body, from))
         }
+        EditableCollection::IndexerAllow => {
+            if hosted.visibility != Visibility::Private {
+                return Err(SocialError::invalid_request(
+                    "only private repositories have indexer allow lists",
+                ));
+            }
+            let (address, _indexer_did) = IndexerAllowRecord::parse_indexer_rkey(Some(rkey_raw))?;
+            let draft = IndexerAllowDraft::parse(record_val)?;
+            perm.authorize(INDEXER_ALLOW_COLLECTION, SocialAction::Edit, true)?;
+            let uri = address.at_uri(&input.repo);
+            let current = meta
+                .record(&input.repo, address.collection(), address.rkey())
+                .await
+                .map_err(SocialError::from)?
+                .ok_or_else(|| SocialError::not_found(format!("no record at {uri}")))?;
+            verify_swap_cid(uri.as_str(), from, current.cid)?;
+
+            let created_at = read_created_at(&current.body, now)?;
+            let body = IndexerAllowRecord::from_draft(draft, created_at, actor.clone()).body()?;
+            if body.cid() == current.cid {
+                return Ok(PreparedRecordWrite::NoOpExisting {
+                    address,
+                    cid: current.cid,
+                });
+            }
+            Ok(build_put_plan(
+                address,
+                body,
+                SwapCondition::Matches(from),
+                None,
+                None,
+                Vec::new(),
+            ))
+        }
+        EditableCollection::IndexerBlocks => {
+            if hosted.visibility != Visibility::Private {
+                return Err(SocialError::invalid_request(
+                    "only private repositories have indexer blocks",
+                ));
+            }
+            if rkey_raw != SELF_RKEY {
+                return Err(SocialError::invalid_request(format!(
+                    "indexer blocks' record key is `{SELF_RKEY}`, and this knot won't write it as \
+                     {rkey_raw}"
+                )));
+            }
+            let draft = IndexerBlocksDraft::parse(record_val)?;
+            perm.authorize(INDEXER_BLOCKS_COLLECTION, SocialAction::Edit, true)?;
+            let col = indexer_blocks_collection();
+            let rkey = RecordRkey::self_key();
+            let address = RecordAddress::new(col.clone(), rkey.clone())
+                .map_err(|err| SocialError::internal(err.to_string()))?;
+            let uri = address.at_uri(&input.repo);
+            let current = meta
+                .record(&input.repo, &col, &rkey)
+                .await
+                .map_err(SocialError::from)?
+                .ok_or_else(|| SocialError::not_found(format!("no record at {uri}")))?;
+            verify_swap_cid(uri.as_str(), from, current.cid)?;
+
+            let created_at = read_created_at(&current.body, now)?;
+            let body = IndexerBlocksRecord::from_draft(draft, created_at, actor.clone()).body()?;
+            if body.cid() == current.cid {
+                return Ok(PreparedRecordWrite::NoOpExisting {
+                    address,
+                    cid: current.cid,
+                });
+            }
+            Ok(build_put_plan(
+                address,
+                body,
+                SwapCondition::Matches(from),
+                None,
+                None,
+                Vec::new(),
+            ))
+        }
     }
 }
 
@@ -921,6 +1059,17 @@ pub async fn plan_delete_record(
             return Err(SocialError::invalid_request(format!(
                 "{collection_str} cannot be deleted"
             )));
+        }
+        INDEXER_ALLOW_COLLECTION => {
+            return Err(SocialError::invalid_request(
+                "block the indexer instead of deleting its entry",
+            ));
+        }
+        INDEXER_BLOCKS_COLLECTION => {
+            return Err(SocialError::invalid_request(
+                "a private repo always has its indexer blocks, put an empty list to unblock every \
+                 indexer",
+            ));
         }
         COLLABORATOR_COLLECTION
         | TICKET_COLLECTION

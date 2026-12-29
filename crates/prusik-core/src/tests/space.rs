@@ -5,12 +5,13 @@ use base64::Engine as _;
 use bytes::Bytes;
 use futures::executor::block_on;
 use http::{HeaderMap, StatusCode, header};
-use prusik_atproto::K256Signer;
+use p256::ecdsa::signature::Signer as _;
+use prusik_atproto::{K256Signer, KeyCodec, encode_multikey};
 use prusik_atrepo::decode as decode_cbor;
 use prusik_git::{write_flush, write_str};
 use prusik_ports::{
-    HttpResponse, RecordCommitTx, RecordWrite, RecordWriteKind, RegistryStore, RepoMetaStore,
-    SwapCondition,
+    Clock, HttpResponse, RecordCommitTx, RecordWrite, RecordWriteKind, RegistryStore,
+    RepoMetaStore, SwapCondition,
 };
 use prusik_types::{
     AccountDid, ContributionPolicy, ObjectFormat, Oid, RecordCollection, RecordRkey, RepoDid,
@@ -290,7 +291,10 @@ fn m3_spaces_leases_list_repo_ops_and_notify_handshake() {
             .await;
         assert_eq!(idx_ls.status, StatusCode::OK);
         let idx_val: Value = serde_json::from_slice(body_bytes(&idx_ls)).unwrap();
-        assert_eq!(idx_val["version"], 1);
+        assert!(
+            idx_val["version"].as_u64().unwrap() >= h.clock.now_unix_micros(),
+            "lease_version must be anchored to knot-wide wall-clock microseconds"
+        );
         assert_eq!(idx_val["spaces"][0]["uri"], priv_did);
         assert_eq!(idx_val["spaces"][0]["leaseSeconds"], 259_200);
 
@@ -838,6 +842,30 @@ fn m3_audit_private_repo_defaults_and_indexer_spindle_write_link_isolation() {
             "RepoNotFound"
         );
 
+        // Trusted indexer was seeded with DEFAULT_INDEXER_READ_LXMS (9 read
+        // methods): sync.getRepo succeeds while non-seeded git.getTree is
+        // rejected.
+        let trusted_sync_tok = h.jwt(
+            &trusted_signer,
+            &trusted_acc,
+            &priv_did_str,
+            "com.atproto.sync.getRepo",
+            "audit1-t-sync",
+        );
+        let trusted_sync = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/com.atproto.sync.getRepo")
+                    .with_query(format!("did={priv_did_str}"))
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {trusted_sync_tok}")),
+            )
+            .await;
+        assert_eq!(
+            trusted_sync.status,
+            StatusCode::OK,
+            "trusted indexer seeded allow list permits default sync.getRepo"
+        );
+
         let trusted_tree_tok = h.jwt(
             &trusted_signer,
             &trusted_acc,
@@ -855,8 +883,8 @@ fn m3_audit_private_repo_defaults_and_indexer_spindle_write_link_isolation() {
             .await;
         assert_eq!(
             trusted_tree.status,
-            StatusCode::OK,
-            "trusted indexer keeps default read access"
+            StatusCode::NOT_FOUND,
+            "trusted indexer seeded allow list excludes org.tangled.git.getTree"
         );
     });
 }
@@ -929,5 +957,1027 @@ fn m3_audit_list_repo_ops_hides_private_vs_missing_existence_oracle() {
             serde_json::from_slice::<Value>(body_bytes(&unauth_priv)).unwrap()["error"],
             "SpaceNotFound"
         );
+    });
+}
+
+fn mint_p256_service_jwt(
+    key: &p256::ecdsa::SigningKey,
+    iss: &str,
+    aud: &str,
+    lxm: &str,
+    jti: &str,
+    now_secs: i64,
+) -> String {
+    let header_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(serde_json::to_vec(&json!({ "alg": "ES256", "typ": "JWT" })).unwrap());
+    let payload_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        serde_json::to_vec(&json!({
+            "iss": iss,
+            "aud": aud,
+            "lxm": lxm,
+            "jti": jti,
+            "iat": now_secs,
+            "exp": now_secs + 60,
+        }))
+        .unwrap(),
+    );
+    let input = format!("{header_b64}.{payload_b64}");
+    let sig: p256::ecdsa::Signature = key.sign(input.as_bytes());
+    format!(
+        "{input}.{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig.to_bytes())
+    )
+}
+
+#[test]
+fn tangled_interop_service_dids_without_pds_spindle_reads_and_mirror_indexer() {
+    block_on(async {
+        let spindle_did = "did:web:spindle.tangled.network";
+        let spindle_key = p256::ecdsa::SigningKey::from_slice(&[51u8; 32]).unwrap();
+        let spindle_mk = encode_multikey(
+            KeyCodec::P256,
+            spindle_key
+                .verifying_key()
+                .to_encoded_point(true)
+                .as_bytes(),
+        );
+
+        let mirror_did = ServiceDid::new("did:web:mirror.tangled.network").unwrap();
+        let mirror_acc = AccountDid::from(&mirror_did);
+        let mirror_signer = K256Signer::from_slice(&[52u8; 32]).unwrap();
+
+        let h = Harness::with_config(|cfg| {
+            cfg.trusted_indexers = vec![mirror_did.clone()];
+        });
+
+        // Register real Tangled 1.0 service DID shapes: NO `#atproto_pds`!
+        h.http.register_did_doc(
+            spindle_did,
+            serde_json::to_vec(&json!({
+                "id": spindle_did,
+                "verificationMethod": [{
+                    "id": format!("{spindle_did}#atproto"),
+                    "type": "Multikey",
+                    "controller": spindle_did,
+                    "publicKeyMultibase": spindle_mk,
+                }],
+                "service": [{
+                    "id": "#tangled_spindle",
+                    "type": "TangledSpindle",
+                    "serviceEndpoint": "https://spindle.tangled.network",
+                }]
+            }))
+            .unwrap(),
+        );
+        h.http.register_did_doc(
+            mirror_did.as_str(),
+            serde_json::to_vec(&json!({
+                "id": mirror_did.as_str(),
+                "verificationMethod": [{
+                    "id": format!("{}#atproto", mirror_did.as_str()),
+                    "type": "Multikey",
+                    "controller": mirror_did.as_str(),
+                    "publicKeyMultibase": mirror_signer.multikey(),
+                }],
+                "service": [{
+                    "id": "#tangled_indexer",
+                    "type": "TangledIndexer",
+                    "serviceEndpoint": "https://mirror.tangled.network",
+                }]
+            }))
+            .unwrap(),
+        );
+
+        // Create a private repo naming `spindle.tangled.network`.
+        let create_tok = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            h.service.knot_id().as_str(),
+            "org.tangled.repo.createRepo",
+            "interop-cr-1",
+        );
+        let create_resp = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    "/xrpc/org.tangled.repo.createRepo",
+                    serde_json::to_vec(&json!({
+                        "name": "prusik-private",
+                        "private": true,
+                        "spindle": spindle_did,
+                    }))
+                    .unwrap(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {create_tok}")),
+            )
+            .await;
+        assert_eq!(
+            create_resp.status,
+            StatusCode::OK,
+            "body: {:?}",
+            create_resp.body
+        );
+        let priv_did_str =
+            serde_json::from_slice::<Value>(body_bytes(&create_resp)).unwrap()["did"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        let priv_did = RepoDid::new(&priv_did_str).unwrap();
+
+        // Push a commit so git reads have real data.
+        let (_c1, c2, pack) = build_two_commit_pack(ObjectFormat::Sha1);
+        let mut push_body = Vec::new();
+        write_str(
+            &mut push_body,
+            &format!(
+                "{} {} refs/heads/main\0report-status\n",
+                Oid::null_sha1(),
+                c2
+            ),
+        )
+        .unwrap();
+        write_flush(&mut push_body);
+        push_body.extend_from_slice(&pack);
+        let push_tok = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            &priv_did_str,
+            "org.tangled.git.receivePack",
+            "interop-push-1",
+        );
+        assert_eq!(
+            h.service
+                .handle_http(
+                    CoreRequest::post(format!("/{priv_did_str}/git-receive-pack"), push_body)
+                        .with_header(header::AUTHORIZATION, &format!("Bearer {push_tok}")),
+                )
+                .await
+                .status,
+            StatusCode::OK
+        );
+
+        // Verify private repo seeded `blocks/self` and
+        // `allow/did:web:mirror.tangled.network`.
+        let seeded_blocks = h
+            .meta
+            .record(
+                &priv_did,
+                &prusik_social::indexer_blocks_collection(),
+                &RecordRkey::self_key(),
+            )
+            .await
+            .unwrap()
+            .expect("private createRepo must seed indexer.blocks/self");
+        assert!(
+            prusik_social::decode_indexer_blocks(&seeded_blocks.body)
+                .unwrap()
+                .is_empty()
+        );
+
+        let seeded_allow = h
+            .meta
+            .record(
+                &priv_did,
+                &prusik_social::indexer_allow_collection(),
+                &RecordRkey::new(mirror_did.as_str()).unwrap(),
+            )
+            .await
+            .unwrap()
+            .expect("private createRepo must seed indexer.allow for trusted_indexers");
+        let seeded_allow_json =
+            prusik_atrepo::ipld_to_json(&decode_cbor(&seeded_allow.body).unwrap());
+        assert_eq!(
+            seeded_allow_json["$type"],
+            prusik_social::INDEXER_ALLOW_COLLECTION
+        );
+        assert!(seeded_allow_json.get("ttl").is_none());
+        let seeded_lxms: Vec<&str> = seeded_allow_json["lxm"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(seeded_lxms, prusik_social::DEFAULT_INDEXER_READ_LXMS);
+
+        // 1. P-256 Spindle (no #atproto_pds) succeeds on SPINDLE_READS methods.
+        for (idx, (path, query, lxm)) in [
+            (
+                "/xrpc/com.atproto.repo.getRecord",
+                format!("repo={priv_did_str}&collection=org.tangled.repo.manifest&rkey=self"),
+                "com.atproto.repo.getRecord",
+            ),
+            (
+                "/xrpc/com.atproto.repo.listRecords",
+                format!("repo={priv_did_str}&collection=org.tangled.repo.manifest"),
+                "com.atproto.repo.listRecords",
+            ),
+            (
+                "/xrpc/com.atproto.sync.getLatestCommit",
+                format!("did={priv_did_str}"),
+                "com.atproto.sync.getLatestCommit",
+            ),
+            (
+                "/xrpc/com.atproto.sync.getRepoStatus",
+                format!("did={priv_did_str}"),
+                "com.atproto.sync.getRepoStatus",
+            ),
+            (
+                "/xrpc/org.tangled.git.getTree",
+                format!("repo={priv_did_str}"),
+                "org.tangled.git.getTree",
+            ),
+            (
+                "/xrpc/org.tangled.space.listRepoOps",
+                format!("space={priv_did_str}"),
+                "org.tangled.space.listRepoOps",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tok = mint_p256_service_jwt(
+                &spindle_key,
+                spindle_did,
+                &priv_did_str,
+                lxm,
+                &format!("spindle-ok-{idx}"),
+                h.now_secs,
+            );
+            let resp = h
+                .service
+                .handle_http(
+                    CoreRequest::get(path)
+                        .with_query(query)
+                        .with_header(header::AUTHORIZATION, &format!("Bearer {tok}")),
+                )
+                .await;
+            assert_eq!(
+                resp.status,
+                StatusCode::OK,
+                "spindle must be allowed on {lxm}, body: {:?}",
+                resp.body
+            );
+        }
+
+        // Spindle git-upload-pack (info/refs) also succeeds.
+        let spindle_git_tok = mint_p256_service_jwt(
+            &spindle_key,
+            spindle_did,
+            &priv_did_str,
+            "org.tangled.git.uploadPack",
+            "spindle-git-1",
+            h.now_secs,
+        );
+        let spindle_git = h
+            .service
+            .handle_http(
+                CoreRequest::get(format!("/{priv_did_str}/info/refs"))
+                    .with_query("service=git-upload-pack")
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {spindle_git_tok}")),
+            )
+            .await;
+        assert_eq!(spindle_git.status, StatusCode::OK);
+
+        // 2. P-256 Spindle is REJECTED on non-SPINDLE_READS methods.
+        for (idx, (path, query, lxm, expected_status)) in [
+            (
+                "/xrpc/com.atproto.repo.describeRepo",
+                format!("repo={priv_did_str}"),
+                "com.atproto.repo.describeRepo",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/xrpc/com.atproto.sync.getRepo",
+                format!("did={priv_did_str}"),
+                "com.atproto.sync.getRepo",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/xrpc/com.atproto.sync.listBlobs",
+                format!("did={priv_did_str}"),
+                "com.atproto.sync.listBlobs",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/xrpc/org.tangled.repo.getImportStatus",
+                format!("repo={priv_did_str}"),
+                "org.tangled.repo.getImportStatus",
+                StatusCode::NOT_FOUND,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tok = mint_p256_service_jwt(
+                &spindle_key,
+                spindle_did,
+                &priv_did_str,
+                lxm,
+                &format!("spindle-deny-{idx}"),
+                h.now_secs,
+            );
+            let resp = h
+                .service
+                .handle_http(
+                    CoreRequest::get(path)
+                        .with_query(query)
+                        .with_header(header::AUTHORIZATION, &format!("Bearer {tok}")),
+                )
+                .await;
+            assert_eq!(
+                resp.status, expected_status,
+                "spindle must be denied non-SPINDLE_READS method {lxm}"
+            );
+        }
+
+        // 3. Standard tangled.org `refreshLease` (no `indexer` field) grants a
+        //    lease to `did:web:mirror.tangled.network`, which authenticates
+        //    without `#atproto_pds` and reads the private space.
+        let rl_tok = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            &priv_did_str,
+            "org.tangled.space.refreshLease",
+            "interop-rl-1",
+        );
+        let rl_resp = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    "/xrpc/org.tangled.space.refreshLease",
+                    serde_json::to_vec(&json!({ "repo": priv_did_str })).unwrap(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {rl_tok}")),
+            )
+            .await;
+        assert_eq!(rl_resp.status, StatusCode::OK, "body: {:?}", rl_resp.body);
+        let rl_json: Value = serde_json::from_slice(body_bytes(&rl_resp)).unwrap();
+        assert_eq!(rl_json["leases"].as_array().unwrap().len(), 1);
+        assert_eq!(rl_json["leases"][0]["indexer"], mirror_did.as_str());
+
+        let mirror_ls_tok = h.jwt(
+            &mirror_signer,
+            &mirror_acc,
+            h.service.knot_id().as_str(),
+            "org.tangled.space.listSpaces",
+            "mirror-ls-1",
+        );
+        let mirror_ls = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.space.listSpaces")
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {mirror_ls_tok}")),
+            )
+            .await;
+        assert_eq!(
+            mirror_ls.status,
+            StatusCode::OK,
+            "body: {:?}",
+            mirror_ls.body
+        );
+        let ls_json: Value = serde_json::from_slice(body_bytes(&mirror_ls)).unwrap();
+        assert_eq!(ls_json["spaces"][0]["uri"], priv_did_str);
+
+        let mirror_car_tok = h.jwt(
+            &mirror_signer,
+            &mirror_acc,
+            &priv_did_str,
+            "com.atproto.sync.getRepo",
+            "mirror-car-1",
+        );
+        let mirror_car = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/com.atproto.sync.getRepo")
+                    .with_query(format!("did={priv_did_str}"))
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {mirror_car_tok}")),
+            )
+            .await;
+        assert_eq!(mirror_car.status, StatusCode::OK);
+    });
+}
+
+#[test]
+fn tangled_interop_indexer_allow_blocks_require_listening_and_legacy_fallback() {
+    block_on(async {
+        let mirror_did = ServiceDid::new("did:web:mirror.tangled.network").unwrap();
+        let mirror_acc = AccountDid::from(&mirror_did);
+        let mirror_signer = K256Signer::from_slice(&[61u8; 32]).unwrap();
+
+        let extra_did = ServiceDid::new("did:web:extra-idx.example.com").unwrap();
+        let extra_acc = AccountDid::from(&extra_did);
+        let extra_signer = K256Signer::from_slice(&[62u8; 32]).unwrap();
+
+        let deaf_did = ServiceDid::new("did:web:not-an-indexer.example.com").unwrap();
+        let deaf_signer = K256Signer::from_slice(&[63u8; 32]).unwrap();
+
+        let h = Harness::with_config(|cfg| {
+            cfg.trusted_indexers = vec![mirror_did.clone()];
+        });
+
+        let register_indexer_doc = |did: &str, signer: &K256Signer, with_service: bool| {
+            let services = if with_service {
+                json!([{
+                    "id": "#tangled_indexer",
+                    "type": "TangledIndexer",
+                    "serviceEndpoint": format!("https://{}", did.strip_prefix("did:web:").unwrap()),
+                }])
+            } else {
+                json!([])
+            };
+            h.http.register_did_doc(
+                did,
+                serde_json::to_vec(&json!({
+                    "id": did,
+                    "verificationMethod": [{
+                        "id": format!("{did}#atproto"),
+                        "type": "Multikey",
+                        "controller": did,
+                        "publicKeyMultibase": signer.multikey(),
+                    }],
+                    "service": services,
+                }))
+                .unwrap(),
+            );
+        };
+        register_indexer_doc(mirror_did.as_str(), &mirror_signer, true);
+        register_indexer_doc(extra_did.as_str(), &extra_signer, true);
+        register_indexer_doc(deaf_did.as_str(), &deaf_signer, false);
+
+        let priv_did_str = h.create_repo("idx-gov", true, "ig-cr-1").await;
+        let priv_did = RepoDid::new(&priv_did_str).unwrap();
+
+        // Add Bob as collaborator so we can verify member vs owner ACL.
+        let collab_tok = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            &priv_did_str,
+            "com.atproto.repo.createRecord",
+            "ig-add-bob",
+        );
+        assert_eq!(
+            h.service
+                .handle_http(
+                    CoreRequest::post(
+                        "/xrpc/com.atproto.repo.createRecord",
+                        serde_json::to_vec(&json!({
+                            "repo": priv_did_str,
+                            "collection": "org.tangled.graph.collaborator",
+                            "rkey": h.bob.as_str(),
+                            "record": { "$type": "org.tangled.graph.collaborator" }
+                        }))
+                        .unwrap(),
+                    )
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {collab_tok}")),
+                )
+                .await
+                .status,
+            StatusCode::OK
+        );
+
+        // 1. require_listening: creating allow for DID without #tangled_indexer
+        //    -> 400.
+        let deaf_tok = h.jwt(
+            &h.bob_signer,
+            &h.bob,
+            &priv_did_str,
+            "com.atproto.repo.createRecord",
+            "ig-deaf-create",
+        );
+        let deaf_resp = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    "/xrpc/com.atproto.repo.createRecord",
+                    serde_json::to_vec(&json!({
+                        "repo": priv_did_str,
+                        "collection": "org.tangled.space.indexer.allow",
+                        "rkey": deaf_did.as_str(),
+                        "record": {
+                            "$type": "org.tangled.space.indexer.allow",
+                            "lxm": ["com.atproto.sync.getRepo"],
+                        }
+                    }))
+                    .unwrap(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {deaf_tok}")),
+            )
+            .await;
+        assert_eq!(deaf_resp.status, StatusCode::BAD_REQUEST);
+
+        // 2. Collaborator creates allow entry for `extra_did` WITHOUT
+        //    `listSpaces`.
+        let extra_tok = h.jwt(
+            &h.bob_signer,
+            &h.bob,
+            &priv_did_str,
+            "com.atproto.repo.createRecord",
+            "ig-extra-create",
+        );
+        let extra_resp = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    "/xrpc/com.atproto.repo.createRecord",
+                    serde_json::to_vec(&json!({
+                        "repo": priv_did_str,
+                        "collection": "org.tangled.space.indexer.allow",
+                        "rkey": extra_did.as_str(),
+                        "record": {
+                            "$type": "org.tangled.space.indexer.allow",
+                            "lxm": ["com.atproto.sync.getRepo"],
+                            "ttl": 86_400,
+                        }
+                    }))
+                    .unwrap(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {extra_tok}")),
+            )
+            .await;
+        assert_eq!(
+            extra_resp.status,
+            StatusCode::OK,
+            "body: {:?}",
+            extra_resp.body
+        );
+        let extra_cid = serde_json::from_slice::<Value>(body_bytes(&extra_resp)).unwrap()["cid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Refresh leases for all allowed indexers -> both mirror & extra get
+        // leases.
+        let rl_tok1 = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            &priv_did_str,
+            "org.tangled.space.refreshLease",
+            "ig-rl-1",
+        );
+        let rl1 = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    "/xrpc/org.tangled.space.refreshLease",
+                    serde_json::to_vec(&json!({ "repo": priv_did_str })).unwrap(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {rl_tok1}")),
+            )
+            .await;
+        assert_eq!(rl1.status, StatusCode::OK);
+        let rl1_json: Value = serde_json::from_slice(body_bytes(&rl1)).unwrap();
+        assert_eq!(rl1_json["leases"].as_array().unwrap().len(), 2);
+
+        // `extra_did` omitted `org.tangled.space.listSpaces` -> listSpaces
+        // omits repo!
+        let extra_ls_tok = h.jwt(
+            &extra_signer,
+            &extra_acc,
+            h.service.knot_id().as_str(),
+            "org.tangled.space.listSpaces",
+            "ig-extra-ls",
+        );
+        let extra_ls = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.space.listSpaces")
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {extra_ls_tok}")),
+            )
+            .await;
+        assert_eq!(extra_ls.status, StatusCode::OK);
+        assert!(
+            serde_json::from_slice::<Value>(body_bytes(&extra_ls)).unwrap()["spaces"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "listSpaces must require org.tangled.space.listSpaces in explicit allow.lxm"
+        );
+
+        // Owner updates `extra_did` via putRecord; if #tangled_indexer
+        // disappears, putRecord re-checks require_listening and rejects with
+        // 400!
+        register_indexer_doc(extra_did.as_str(), &extra_signer, false);
+        h.clock.advance_secs(301); // expire DID cache
+        let put_deaf_tok = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            &priv_did_str,
+            "com.atproto.repo.putRecord",
+            "ig-extra-put-deaf",
+        );
+        let put_deaf = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    "/xrpc/com.atproto.repo.putRecord",
+                    serde_json::to_vec(&json!({
+                        "repo": priv_did_str,
+                        "collection": "org.tangled.space.indexer.allow",
+                        "rkey": extra_did.as_str(),
+                        "swapRecord": extra_cid,
+                        "record": {
+                            "$type": "org.tangled.space.indexer.allow",
+                            "lxm": ["com.atproto.sync.getRepo", "org.tangled.space.listSpaces"],
+                        }
+                    }))
+                    .unwrap(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {put_deaf_tok}")),
+            )
+            .await;
+        assert_eq!(put_deaf.status, StatusCode::BAD_REQUEST);
+
+        // Restore #tangled_indexer -> putRecord succeeds and listSpaces now
+        // includes repo.
+        register_indexer_doc(extra_did.as_str(), &extra_signer, true);
+        let put_ok_tok = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            &priv_did_str,
+            "com.atproto.repo.putRecord",
+            "ig-extra-put-ok",
+        );
+        let put_ok = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    "/xrpc/com.atproto.repo.putRecord",
+                    serde_json::to_vec(&json!({
+                        "repo": priv_did_str,
+                        "collection": "org.tangled.space.indexer.allow",
+                        "rkey": extra_did.as_str(),
+                        "swapRecord": extra_cid,
+                        "record": {
+                            "$type": "org.tangled.space.indexer.allow",
+                            "lxm": ["com.atproto.sync.getRepo", "org.tangled.space.listSpaces"],
+                        }
+                    }))
+                    .unwrap(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {put_ok_tok}")),
+            )
+            .await;
+        assert_eq!(put_ok.status, StatusCode::OK, "body: {:?}", put_ok.body);
+
+        let extra_ls2_tok = h.jwt(
+            &extra_signer,
+            &extra_acc,
+            h.service.knot_id().as_str(),
+            "org.tangled.space.listSpaces",
+            "ig-extra-ls-2",
+        );
+        let extra_ls2 = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.space.listSpaces")
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {extra_ls2_tok}")),
+            )
+            .await;
+        assert_eq!(extra_ls2.status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(body_bytes(&extra_ls2)).unwrap()["spaces"][0]["uri"],
+            priv_did_str
+        );
+
+        // 3. Block trusted `mirror_did` via putRecord on blocks/self ->
+        //    immediately revokes reads, hides from listSpaces, and blocks
+        //    refreshLease!
+        let blocks_rec = h
+            .meta
+            .record(
+                &priv_did,
+                &prusik_social::indexer_blocks_collection(),
+                &RecordRkey::self_key(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let block_tok = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            &priv_did_str,
+            "com.atproto.repo.putRecord",
+            "ig-block-mirror",
+        );
+        let block_resp = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    "/xrpc/com.atproto.repo.putRecord",
+                    serde_json::to_vec(&json!({
+                        "repo": priv_did_str,
+                        "collection": "org.tangled.space.indexer.blocks",
+                        "rkey": "self",
+                        "swapRecord": blocks_rec.cid.to_string(),
+                        "record": {
+                            "$type": "org.tangled.space.indexer.blocks",
+                            "indexers": [mirror_did.as_str()],
+                        }
+                    }))
+                    .unwrap(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {block_tok}")),
+            )
+            .await;
+        assert_eq!(
+            block_resp.status,
+            StatusCode::OK,
+            "body: {:?}",
+            block_resp.body
+        );
+
+        // Even with an unexpired lease, blocked `mirror_did` can NO LONGER read
+        // or list.
+        let mirror_read_tok = h.jwt(
+            &mirror_signer,
+            &mirror_acc,
+            &priv_did_str,
+            "com.atproto.sync.getRepo",
+            "ig-mirror-blocked-read",
+        );
+        let mirror_read = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/com.atproto.sync.getRepo")
+                    .with_query(format!("did={priv_did_str}"))
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {mirror_read_tok}")),
+            )
+            .await;
+        assert_eq!(mirror_read.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            serde_json::from_slice::<Value>(body_bytes(&mirror_read)).unwrap()["error"],
+            "RepoNotFound"
+        );
+
+        let mirror_ls_tok = h.jwt(
+            &mirror_signer,
+            &mirror_acc,
+            h.service.knot_id().as_str(),
+            "org.tangled.space.listSpaces",
+            "ig-mirror-blocked-ls",
+        );
+        let mirror_ls = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.space.listSpaces")
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {mirror_ls_tok}")),
+            )
+            .await;
+        assert_eq!(mirror_ls.status, StatusCode::OK);
+        assert!(
+            serde_json::from_slice::<Value>(body_bytes(&mirror_ls)).unwrap()["spaces"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        let rl_blocked_tok = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            &priv_did_str,
+            "org.tangled.space.refreshLease",
+            "ig-rl-blocked",
+        );
+        let rl_blocked = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    "/xrpc/org.tangled.space.refreshLease",
+                    serde_json::to_vec(&json!({
+                        "repo": priv_did_str,
+                        "indexer": mirror_did.as_str(),
+                    }))
+                    .unwrap(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {rl_blocked_tok}")),
+            )
+            .await;
+        assert_eq!(rl_blocked.status, StatusCode::BAD_REQUEST);
+
+        // 4. Legacy pre-seeding private repo fallback: delete seeded allow &
+        //    blocks directly from store (simulating an existing pre-seeding
+        //    repo) and verify `config.trusted_indexers` still leases and reads
+        //    cleanly!
+        let legacy_did_str = h.create_repo("legacy-priv", true, "ig-cr-legacy").await;
+        let legacy_did = RepoDid::new(&legacy_did_str).unwrap();
+        {
+            let mut guard = h.meta.repos.lock().unwrap();
+            let state = guard.get_mut(&legacy_did).unwrap();
+            state.records.remove(&(
+                prusik_social::indexer_blocks_collection(),
+                RecordRkey::self_key(),
+            ));
+            state.records.remove(&(
+                prusik_social::indexer_allow_collection(),
+                RecordRkey::new(mirror_did.as_str()).unwrap(),
+            ));
+        }
+
+        let rl_legacy_tok = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            &legacy_did_str,
+            "org.tangled.space.refreshLease",
+            "ig-rl-legacy",
+        );
+        let rl_legacy = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    "/xrpc/org.tangled.space.refreshLease",
+                    serde_json::to_vec(&json!({ "repo": legacy_did_str })).unwrap(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {rl_legacy_tok}")),
+            )
+            .await;
+        assert_eq!(rl_legacy.status, StatusCode::OK);
+        let rl_legacy_json: Value = serde_json::from_slice(body_bytes(&rl_legacy)).unwrap();
+        assert_eq!(rl_legacy_json["leases"][0]["indexer"], mirror_did.as_str());
+
+        let legacy_read_tok = h.jwt(
+            &mirror_signer,
+            &mirror_acc,
+            &legacy_did_str,
+            "com.atproto.sync.getRepo",
+            "ig-legacy-read",
+        );
+        let legacy_read = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/com.atproto.sync.getRepo")
+                    .with_query(format!("did={legacy_did_str}"))
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {legacy_read_tok}")),
+            )
+            .await;
+        assert_eq!(legacy_read.status, StatusCode::OK);
+    });
+}
+
+#[test]
+fn tangled_interop_knot_wide_monotonic_lease_version_across_multiple_repos() {
+    block_on(async {
+        let mirror_did = ServiceDid::new("did:web:mirror.tangled.network").unwrap();
+        let mirror_acc = AccountDid::from(&mirror_did);
+        let mirror_signer = K256Signer::from_slice(&[71u8; 32]).unwrap();
+
+        let h = Harness::with_config(|cfg| {
+            cfg.trusted_indexers = vec![mirror_did.clone()];
+        });
+        h.http.register_did_doc(
+            mirror_did.as_str(),
+            serde_json::to_vec(&json!({
+                "id": mirror_did.as_str(),
+                "verificationMethod": [{
+                    "id": format!("{}#atproto", mirror_did.as_str()),
+                    "type": "Multikey",
+                    "controller": mirror_did.as_str(),
+                    "publicKeyMultibase": mirror_signer.multikey(),
+                }],
+                "service": [{
+                    "id": "#tangled_indexer",
+                    "type": "TangledIndexer",
+                    "serviceEndpoint": "https://mirror.tangled.network",
+                }]
+            }))
+            .unwrap(),
+        );
+
+        let repo_a = h.create_repo("space-a", true, "mv-cr-a").await;
+        let repo_b = h.create_repo("space-b", true, "mv-cr-b").await;
+
+        // Refresh repoA twice (simulating multiple earlier renewals on repoA).
+        for i in 1..=2 {
+            let tok = h.jwt(
+                &h.alice_signer,
+                &h.alice,
+                &repo_a,
+                "org.tangled.space.refreshLease",
+                &format!("mv-rl-a-{i}"),
+            );
+            let resp = h
+                .service
+                .handle_http(
+                    CoreRequest::post(
+                        "/xrpc/org.tangled.space.refreshLease",
+                        serde_json::to_vec(&json!({ "repo": repo_a })).unwrap(),
+                    )
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {tok}")),
+                )
+                .await;
+            assert_eq!(resp.status, StatusCode::OK);
+        }
+
+        // Full listSpaces scan records version v_full.
+        let ls_full_tok = h.jwt(
+            &mirror_signer,
+            &mirror_acc,
+            h.service.knot_id().as_str(),
+            "org.tangled.space.listSpaces",
+            "mv-ls-full",
+        );
+        let ls_full = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.space.listSpaces")
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {ls_full_tok}")),
+            )
+            .await;
+        assert_eq!(ls_full.status, StatusCode::OK);
+        let v_full = serde_json::from_slice::<Value>(body_bytes(&ls_full)).unwrap()["version"]
+            .as_u64()
+            .unwrap();
+        assert!(v_full >= h.clock.now_unix_micros());
+
+        // Refresh repoB even within the same clock tick -> targeted query
+        // `?spaces=<repoB>` MUST return version >= v_full (never StaleListing)!
+        let tok_b1 = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            &repo_b,
+            "org.tangled.space.refreshLease",
+            "mv-rl-b-1",
+        );
+        assert_eq!(
+            h.service
+                .handle_http(
+                    CoreRequest::post(
+                        "/xrpc/org.tangled.space.refreshLease",
+                        serde_json::to_vec(&json!({ "repo": repo_b })).unwrap(),
+                    )
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {tok_b1}")),
+                )
+                .await
+                .status,
+            StatusCode::OK
+        );
+
+        let ls_b1_tok = h.jwt(
+            &mirror_signer,
+            &mirror_acc,
+            h.service.knot_id().as_str(),
+            "org.tangled.space.listSpaces",
+            "mv-ls-b1",
+        );
+        let ls_b1 = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.space.listSpaces")
+                    .with_query(format!("spaces={repo_b}"))
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {ls_b1_tok}")),
+            )
+            .await;
+        assert_eq!(ls_b1.status, StatusCode::OK);
+        let v_b1 = serde_json::from_slice::<Value>(body_bytes(&ls_b1)).unwrap()["version"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            v_b1 > v_full,
+            "targeted ?spaces=<repoB> version ({v_b1}) must advance past earlier full scan ({v_full})"
+        );
+
+        // Advance clock by 2s and refresh repoB again -> advances to new
+        // micros.
+        h.clock.advance_secs(2);
+        let tok_b2 = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            &repo_b,
+            "org.tangled.space.refreshLease",
+            "mv-rl-b-2",
+        );
+        assert_eq!(
+            h.service
+                .handle_http(
+                    CoreRequest::post(
+                        "/xrpc/org.tangled.space.refreshLease",
+                        serde_json::to_vec(&json!({ "repo": repo_b })).unwrap(),
+                    )
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {tok_b2}")),
+                )
+                .await
+                .status,
+            StatusCode::OK
+        );
+        let ls_b2_tok = h.jwt(
+            &mirror_signer,
+            &mirror_acc,
+            h.service.knot_id().as_str(),
+            "org.tangled.space.listSpaces",
+            "mv-ls-b2",
+        );
+        let ls_b2 = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.space.listSpaces")
+                    .with_query(format!("spaces={repo_b}"))
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {ls_b2_tok}")),
+            )
+            .await;
+        assert_eq!(ls_b2.status, StatusCode::OK);
+        let v_b2 = serde_json::from_slice::<Value>(body_bytes(&ls_b2)).unwrap()["version"]
+            .as_u64()
+            .unwrap();
+        assert!(v_b2 >= h.clock.now_unix_micros());
+        assert!(v_b2 > v_b1);
     });
 }

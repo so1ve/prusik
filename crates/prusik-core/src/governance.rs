@@ -1,7 +1,7 @@
 //! Knot governance: invite codes, membership & blocklist records, and
 //! repository spindle / indexer allow-list lookups.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use prusik_atrepo::{Ipld, decode as decode_cbor};
 use prusik_ports::{
@@ -10,11 +10,11 @@ use prusik_ports::{
 };
 use prusik_social::{
     CREATE_RECORD_NSID, DELETE_RECORD_NSID, WriteRecordInput, collaborator_collection,
+    decode_indexer_blocks, indexer_allow_collection, indexer_blocks_collection,
     manifest_collection,
 };
 use prusik_types::{
-    AccountDid, RecordBody, RecordCollection, RecordRkey, RepoDid, ServiceDid, Visibility,
-    WireError, lowercase_hex,
+    AccountDid, RecordBody, RecordRkey, RepoDid, ServiceDid, Visibility, WireError, lowercase_hex,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -28,7 +28,6 @@ pub const CREATE_INVITE_CODE_NSID: &str = "org.tangled.temp.server.createInviteC
 pub const REDEEM_INVITE_CODE_NSID: &str = "org.tangled.temp.server.redeemInviteCode";
 pub const KNOT_MEMBER_COLLECTION: &str = "org.tangled.knot.member";
 pub const KNOT_BLOCK_COLLECTION: &str = "org.tangled.knot.block";
-pub const INDEXER_ALLOW_COLLECTION: &str = "org.tangled.space.indexer.allow";
 
 const INVITE_TTL_SECS: i64 = 2 * 24 * 60 * 60;
 
@@ -41,10 +40,6 @@ struct CreateInviteInput {
 #[derive(Deserialize)]
 struct RedeemInviteInput {
     code: String,
-}
-
-fn indexer_allow_collection() -> RecordCollection {
-    RecordCollection::new(INDEXER_ALLOW_COLLECTION).unwrap()
 }
 
 impl KnotService {
@@ -67,16 +62,89 @@ impl KnotService {
         }
     }
 
+    /// Reads the set of blocked indexer DIDs stored in
+    /// `org.tangled.space.indexer.blocks/self` for `repo`.
+    pub(crate) async fn blocked_indexers_for_repo(
+        &self,
+        repo: &RepoDid,
+    ) -> CoreResult<BTreeSet<ServiceDid>> {
+        let Some(rec) = self
+            .meta
+            .record(repo, &indexer_blocks_collection(), &RecordRkey::self_key())
+            .await?
+        else {
+            return Ok(BTreeSet::new());
+        };
+        let blocked = decode_indexer_blocks(&rec.body).unwrap_or_default();
+        Ok(blocked.into_iter().collect())
+    }
+
+    /// Returns `true` if `service` is listed in `repo`'s
+    /// `org.tangled.space.indexer.blocks/self` record.
+    pub(crate) async fn is_indexer_blocked_on_repo(
+        &self,
+        repo: &RepoDid,
+        service: &ServiceDid,
+    ) -> CoreResult<bool> {
+        Ok(self
+            .blocked_indexers_for_repo(repo)
+            .await?
+            .contains(service))
+    }
+
+    /// Verifies that `indexer`'s DID document publishes a `#tangled_indexer`
+    /// (`TangledIndexer`) service endpoint (`knot2`'s `require_listening`).
+    pub(crate) async fn require_indexer_listening(&self, indexer: &ServiceDid) -> CoreResult<()> {
+        let account_did = AccountDid::from(indexer);
+        let map_err = |err: prusik_atproto::AtprotoError| {
+            if err.is_transient() {
+                CoreError::new(WireError::upstream_unavailable(format!(
+                    "failed to resolve indexer DID {indexer}: {err}"
+                )))
+            } else {
+                CoreError::new(WireError::invalid_request(format!(
+                    "indexer {indexer} DID document could not be resolved: {err}"
+                )))
+            }
+        };
+
+        let identity = self
+            .identities
+            .resolve(self.http.as_ref(), &account_did)
+            .await
+            .map_err(map_err)?;
+        if identity.indexer_endpoint.is_some() {
+            return Ok(());
+        }
+
+        let refreshed = self
+            .identities
+            .refresh(self.http.as_ref(), &account_did)
+            .await
+            .map_err(map_err)?;
+        if refreshed.indexer_endpoint.is_some() {
+            Ok(())
+        } else {
+            Err(CoreError::new(WireError::invalid_request(format!(
+                "indexer {indexer} does not publish a #tangled_indexer service endpoint"
+            ))))
+        }
+    }
+
     /// Returns all allowed `(ServiceDid, ttl_secs)` indexers for `repo`
     /// (combining `config.trusted_indexers` and any
-    /// `org.tangled.space.indexer.allow` records stored on `repo`).
+    /// `org.tangled.space.indexer.allow` records stored on `repo`, excluding
+    /// indexers blocked in `org.tangled.space.indexer.blocks/self`).
     pub(crate) async fn allowed_indexers_for_repo(
         &self,
         repo: &RepoDid,
     ) -> CoreResult<Vec<(ServiceDid, u64)>> {
+        let blocked = self.blocked_indexers_for_repo(repo).await?;
         let mut map: BTreeMap<ServiceDid, u64> = BTreeMap::new();
         for did in &self.config.trusted_indexers {
-            map.insert(did.clone(), DEFAULT_LEASE_TTL_SECS);
+            if !blocked.contains(did) {
+                map.insert(did.clone(), DEFAULT_LEASE_TTL_SECS);
+            }
         }
         let allow_col = indexer_allow_collection();
         let records = self
@@ -95,6 +163,9 @@ impl KnotService {
             let Ok(did) = ServiceDid::new(rec.rkey.as_str()) else {
                 continue;
             };
+            if blocked.contains(&did) {
+                continue;
+            }
             let mut ttl = DEFAULT_LEASE_TTL_SECS;
             if let Ok(Ipld::Map(fields)) = decode_cbor(&rec.body)
                 && let Some(Ipld::Integer(v)) = fields.get("ttl")
@@ -110,17 +181,21 @@ impl KnotService {
     /// Checks whether `service` is allowed as an indexer on `repo` for optional
     /// method `lxm`.
     ///
-    /// When the repository carries an explicit
+    /// Indexers listed in `org.tangled.space.indexer.blocks/self` are always
+    /// rejected. When the repository carries an explicit
     /// `org.tangled.space.indexer.allow` record for `service`, its `lxm` list
     /// is enforced whenever `lxm` is `Some`. Configured `trusted_indexers`
-    /// without a narrowing allow record retain default read access across
-    /// methods.
+    /// without an explicit allow record (such as pre-seeding private repos)
+    /// retain default read access unless blocked.
     pub(crate) async fn is_indexer_allowed_on_repo_for_method(
         &self,
         repo: &RepoDid,
         service: &ServiceDid,
         lxm: Option<&str>,
     ) -> CoreResult<bool> {
+        if self.is_indexer_blocked_on_repo(repo, service).await? {
+            return Ok(false);
+        }
         let allow_rec = match RecordRkey::new(service.as_str()) {
             Ok(rkey) => {
                 self.meta
@@ -165,6 +240,7 @@ impl KnotService {
         let allow_col = indexer_allow_collection();
         for repo in self.list_all_hosted_repos().await? {
             if repo.visibility == Visibility::Private
+                && !self.is_indexer_blocked_on_repo(&repo.did, service).await?
                 && self
                     .meta
                     .record(&repo.did, &allow_col, &rkey)

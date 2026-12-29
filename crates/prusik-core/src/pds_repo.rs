@@ -9,14 +9,14 @@ use prusik_ports::{
     RepoPatch, SocialStanding, StoredBlobMeta,
 };
 use prusik_social::{
-    COLLABORATOR_COLLECTION, CREATE_RECORD_NSID, DELETE_RECORD_NSID, PUT_RECORD_NSID,
-    PreparedRecordWrite, SUBMIT_PATCH_NSID, SubmitPatchInput, UPLOAD_BLOB_NSID, WriteRecordInput,
-    blob_object_key, plan_create_record, plan_delete_record, plan_put_record, plan_submit_patch,
-    validate_upload_blob,
+    COLLABORATOR_COLLECTION, CREATE_RECORD_NSID, DELETE_RECORD_NSID, INDEXER_ALLOW_COLLECTION,
+    PUT_RECORD_NSID, PreparedRecordWrite, SUBMIT_PATCH_NSID, SubmitPatchInput, UPLOAD_BLOB_NSID,
+    WriteRecordInput, blob_object_key, plan_create_record, plan_delete_record, plan_put_record,
+    plan_submit_patch, validate_upload_blob,
 };
 use prusik_types::{
     AccountDid, ContributionPolicy, RecordCid, RecordCollection, RecordRkey, RefTransition,
-    RepoDid, RepoRole, Visibility, WireError,
+    RepoDid, RepoRole, ServiceDid, Visibility, WireError,
 };
 use serde_json::json;
 
@@ -377,6 +377,20 @@ impl KnotService {
                 )));
             }
         };
+
+        // Verify `#tangled_indexer` on the resolved indexer DID document
+        // (`knot2`'s `require_listening`) only after all local authorization,
+        // schema, blocklist, and CAS checks have passed.
+        if collection_str == INDEXER_ALLOW_COLLECTION
+            && matches!(nsid, CREATE_RECORD_NSID | PUT_RECORD_NSID)
+        {
+            let target_rkey = match &prepared_write {
+                PreparedRecordWrite::Write(plan) => plan.address.rkey().as_str(),
+                PreparedRecordWrite::NoOpExisting { address, .. } => address.rkey().as_str(),
+            };
+            let indexer_did = ServiceDid::new(target_rkey)?;
+            self.require_indexer_listening(&indexer_did).await?;
+        }
 
         match prepared_write {
             PreparedRecordWrite::NoOpExisting { address, cid } => {

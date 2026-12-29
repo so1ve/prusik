@@ -137,7 +137,12 @@ impl KnotService {
                     let base_endpoint = identity
                         .knot_endpoint
                         .as_ref()
-                        .unwrap_or(&identity.pds)
+                        .or(identity.pds.as_ref())
+                        .ok_or_else(|| {
+                            CoreError::new(WireError::invalid_request(
+                                "resolved remote Tangled repository has neither #tangled_knot nor #atproto_pds endpoint",
+                            ))
+                        })?
                         .as_str()
                         .trim_end_matches('/');
                     let url =
