@@ -72,14 +72,14 @@ function parseOptionalNonNegativeInt(name: string, raw: string | undefined): num
 
 function parseObjectFormat(raw: string | undefined): ObjectFormatStr {
   const trimmed = raw?.trim().toLowerCase();
-  if (!trimmed || trimmed === "sha256") {
-    return "sha256";
-  }
-  if (trimmed === "sha1") {
+  if (!trimmed || trimmed === "sha1") {
     return "sha1";
   }
+  if (trimmed === "sha256") {
+    return "sha256";
+  }
   throw new Error(
-    `invalid PRUSIK_OBJECT_FORMAT: expected "sha256" or "sha1", got ${JSON.stringify(raw)}`,
+    `invalid PRUSIK_OBJECT_FORMAT: expected "sha1" or "sha256", got ${JSON.stringify(raw)}`,
   );
 }
 

@@ -91,7 +91,7 @@ struct Cli {
         long,
         env = "PRUSIK_OBJECT_FORMAT",
         value_enum,
-        default_value_t = ObjectFormatArg::Sha256
+        default_value_t = ObjectFormatArg::Sha1
     )]
     object_format: ObjectFormatArg,
 
@@ -672,7 +672,7 @@ mod tests {
             "--plc-url",
             "local",
             "--object-format",
-            "sha1",
+            "sha256",
             "--open-admission",
             "--crawlers",
             "bsky.network,relay.tangled.org",
@@ -707,7 +707,7 @@ mod tests {
         assert_eq!(cfg.service_url.as_str(), "https://knot.so1ve.dev/");
         assert_eq!(cfg.admins.len(), 2);
         assert_eq!(cfg.plc_url, "local");
-        assert_eq!(cfg.default_object_format, ObjectFormat::Sha1);
+        assert_eq!(cfg.default_object_format, ObjectFormat::Sha256);
         assert_eq!(cfg.admission, AdmissionPolicy::Open);
         assert_eq!(cfg.crawlers, vec!["bsky.network", "relay.tangled.org"]);
         assert_eq!(cfg.contact_email.as_deref(), Some("ops@so1ve.dev"));
@@ -733,7 +733,7 @@ mod tests {
 
         let default_cli = Cli::parse_from(["prusik-server"]);
         let default_cfg = build_config(&default_cli).unwrap();
-        assert_eq!(default_cfg.default_object_format, ObjectFormat::Sha256);
+        assert_eq!(default_cfg.default_object_format, ObjectFormat::Sha1);
         assert_eq!(default_cfg.ssh_gateway_secret, None);
         assert_eq!(
             default_cfg.runtime_profile,

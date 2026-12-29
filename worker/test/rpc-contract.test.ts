@@ -769,7 +769,12 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Queue Guarantees",
     ).toThrow(/PRUSIK_COMPACTION_MIN_L0_PACKS/);
 
     // Partial compaction override omits untouched defaults (Rust owns canonical defaults)
-    const partialCfg = buildKnotConfig({ ...env, PRUSIK_COMPACTION_MIN_L0_PACKS: "8" });
+    const partialCfg = buildKnotConfig({
+      ...env,
+      PRUSIK_OBJECT_FORMAT: "",
+      PRUSIK_COMPACTION_MIN_L0_PACKS: "8",
+    });
+    expect(partialCfg.default_object_format).toBe("sha1");
     expect(partialCfg.compaction_policy).toEqual({ min_l0_packs: 8 });
     expect(partialCfg.runtime_profile).toBe("wasm");
 

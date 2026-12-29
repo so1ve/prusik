@@ -79,7 +79,7 @@ export function buildContainerEnv(env: Env): Record<string, string> {
     PRUSIK_SERVICE_URL: env.PRUSIK_SERVICE_URL,
     PRUSIK_DATA_DIR: "/tmp/prusik-data",
     PRUSIK_LOG_JSON: "true",
-    PRUSIK_OBJECT_FORMAT: env.PRUSIK_OBJECT_FORMAT ?? "sha256",
+    PRUSIK_OBJECT_FORMAT: env.PRUSIK_OBJECT_FORMAT?.trim() || "sha1",
     PRUSIK_COMPUTE_SECRET: computeSecret,
     PRUSIK_S3_BUCKET: r2Creds.bucketName,
     PRUSIK_S3_ENDPOINT: `https://${r2Creds.accountId}.r2.cloudflarestorage.com`,

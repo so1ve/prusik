@@ -14,7 +14,7 @@ Every CLI flag on `prusik-server` can also be set via its `PRUSIK_*` environment
 | `--signing-key-file` | `PRUSIK_SIGNING_KEY_FILE` | `<data-dir>/signing.key` | File holding hex secp256k1 secret key (auto-generated with mode `0600` on Unix if missing) |
 | `--admins` | `PRUSIK_ADMINS` | — | Comma-separated admin `AccountDid`s |
 | `--plc-url` | `PRUSIK_PLC_URL` | `https://plc.directory` | PLC directory URL (or `local` for offline mode) |
-| `--object-format` | `PRUSIK_OBJECT_FORMAT` | `sha256` | Default Git hash format for new repositories (`sha256` or `sha1`) |
+| `--object-format` | `PRUSIK_OBJECT_FORMAT` | `sha1` | Default Git hash format for new repositories (`sha1` or `sha256`) |
 | `--open-admission` | `PRUSIK_OPEN_ADMISSION` | `false` | Allow any authenticated ATProto account to create repos (default: admins only) |
 | `--s3-bucket` | `PRUSIK_S3_BUCKET` | — | Enable S3/R2 object storage instead of local filesystem |
 | `--s3-endpoint` | `PRUSIK_S3_ENDPOINT` | — | Custom S3/R2 endpoint URL (e.g. `https://<account>.r2.cloudflarestorage.com`) |
@@ -97,7 +97,7 @@ Most fields in [`worker/cloudflare.config.ts`](../worker/cloudflare.config.ts) r
 | `PRUSIK_SERVICE_URL` | `https://knot.example.com` | Yes | Public base URL; set before deploying |
 | `PRUSIK_ADMINS` | `""` | Yes | Comma-separated admin account DIDs |
 | `PRUSIK_PLC_URL` | `https://plc.directory` | No | PLC directory URL |
-| `PRUSIK_OBJECT_FORMAT` | `sha256` | No | Default Git hash format (`sha256` or `sha1`) |
+| `PRUSIK_OBJECT_FORMAT` | `sha1` | Yes | Default Git hash format (`sha1` or `sha256`) |
 | `PRUSIK_OPEN_ADMISSION` | `false` | Yes | Set `"true"` to allow any authenticated ATProto account to create repos |
 | `PRUSIK_CRAWLERS` | `""` | Yes | Comma-separated relay/crawler URLs notified on repo creation (use `https://index.tangled.network` for Tangled) |
 | `PRUSIK_CONTACT_EMAIL` | `""` | Yes | Contact email for `org.tangled.knot.describeKnot` |

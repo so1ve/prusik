@@ -36,9 +36,9 @@ const baseExports = {
  *   Cloudflare Containers (`ComputeContainer` from `../Dockerfile`).
  *
  * Optional build-time environment overrides (`process.env`):
- * - `PRUSIK_HOSTNAME`, `PRUSIK_SERVICE_URL`, `PRUSIK_ADMINS`, `PRUSIK_OPEN_ADMISSION`,
- *   `PRUSIK_TRUSTED_INDEXERS`, `PRUSIK_CRAWLERS`, `PRUSIK_CONTACT_EMAIL`,
- *   `PRUSIK_QUOTA_REPO_BYTES`, `PRUSIK_QUOTA_OWNER_BYTES`,
+ * - `PRUSIK_HOSTNAME`, `PRUSIK_SERVICE_URL`, `PRUSIK_ADMINS`, `PRUSIK_OBJECT_FORMAT`,
+ *   `PRUSIK_OPEN_ADMISSION`, `PRUSIK_TRUSTED_INDEXERS`, `PRUSIK_CRAWLERS`,
+ *   `PRUSIK_CONTACT_EMAIL`, `PRUSIK_QUOTA_REPO_BYTES`, `PRUSIK_QUOTA_OWNER_BYTES`,
  *   `PRUSIK_COMPUTE_OFFLOAD_URL`, `PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES`
  * - `PRUSIK_DOMAINS`: comma-separated Custom Domain hostnames (sets `worker.domains`)
  * - `PRUSIK_CONTAINER_IMAGE_REF`: pre-pushed registry image reference for `containers` mode
@@ -115,7 +115,7 @@ export default defineConfig((ctx) => {
         ),
         PRUSIK_ADMINS: bindings.text<string>(envText("PRUSIK_ADMINS", "")),
         PRUSIK_PLC_URL: bindings.text<string>("https://plc.directory"),
-        PRUSIK_OBJECT_FORMAT: bindings.text<string>("sha256"),
+        PRUSIK_OBJECT_FORMAT: bindings.text<string>(envText("PRUSIK_OBJECT_FORMAT", "sha1")),
         PRUSIK_OPEN_ADMISSION: bindings.text<string>(envText("PRUSIK_OPEN_ADMISSION", "false")),
         PRUSIK_CRAWLERS: bindings.text<string>(envText("PRUSIK_CRAWLERS", "")),
         PRUSIK_CONTACT_EMAIL: bindings.text<string>(envText("PRUSIK_CONTACT_EMAIL", "")),

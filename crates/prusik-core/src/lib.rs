@@ -276,7 +276,7 @@ impl RawKnotSettings {
                 .plc_url
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| DEFAULT_PLC_DIRECTORY.to_owned()),
-            default_object_format: self.default_object_format.unwrap_or(ObjectFormat::Sha256),
+            default_object_format: self.default_object_format.unwrap_or(ObjectFormat::Sha1),
             admission: self.admission.unwrap_or_default(),
             crawlers: self.crawlers,
             contact_email: self.contact_email.filter(|s| !s.is_empty()),
@@ -304,7 +304,7 @@ impl RawKnotSettings {
 /// Canonical serializable configuration shared across native (`prusik-server`)
 /// and Workers (`prusik-wasm`) deployments.
 ///
-/// Defaults `default_object_format` to [`ObjectFormat::Sha256`]. When
+/// Defaults `default_object_format` to [`ObjectFormat::Sha1`]. When
 /// `runtime_profile` is [`RuntimeProfile::Wasm`] and `pack_limits` fields are
 /// omitted during deserialization, they default to
 /// [`PackLimits::wasm_fast_path`].
@@ -356,7 +356,7 @@ impl Default for KnotSettings {
             service_url: default_service_url(),
             admins: Vec::new(),
             plc_url: DEFAULT_PLC_DIRECTORY.to_owned(),
-            default_object_format: ObjectFormat::Sha256,
+            default_object_format: ObjectFormat::Sha1,
             admission: AdmissionPolicy::Closed,
             crawlers: Vec::new(),
             contact_email: None,

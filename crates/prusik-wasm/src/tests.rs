@@ -503,7 +503,7 @@ fn wasm_config_defaults_to_wasm_fast_path_and_supports_overrides() {
     let cfg = KnotConfig::from_settings(settings).unwrap();
     assert_eq!(cfg.pack_limits, PackLimits::wasm_fast_path());
     assert_eq!(cfg.read_budgets, ReadBudgets::wasm_fast_path());
-    assert_eq!(cfg.default_object_format, ObjectFormat::Sha256);
+    assert_eq!(cfg.default_object_format, ObjectFormat::Sha1);
     assert_eq!(cfg.runtime_profile, RuntimeProfile::Wasm);
     assert_eq!(cfg.hostname, "knot.example.com");
 

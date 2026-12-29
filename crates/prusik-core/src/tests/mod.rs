@@ -23,9 +23,9 @@ use crate::tests::harness::{Harness, body_bytes};
 use crate::{CoreBody, CoreRequest, CoreResponse, KnotConfig, KnotSettings, RuntimeProfile};
 
 #[test]
-fn knot_settings_defaults_to_sha256_and_resolves_runtime_profiles() {
+fn knot_settings_defaults_to_sha1_and_resolves_runtime_profiles() {
     let default_settings = KnotSettings::default();
-    assert_eq!(default_settings.default_object_format, ObjectFormat::Sha256);
+    assert_eq!(default_settings.default_object_format, ObjectFormat::Sha1);
     assert_eq!(default_settings.runtime_profile, RuntimeProfile::Native);
     assert_eq!(default_settings.pack_limits, PackLimits::native_default());
 
@@ -33,7 +33,7 @@ fn knot_settings_defaults_to_sha256_and_resolves_runtime_profiles() {
         "knot.example.com",
         Url::parse("https://knot.example.com").unwrap(),
     );
-    assert_eq!(cfg.default_object_format, ObjectFormat::Sha256);
+    assert_eq!(cfg.default_object_format, ObjectFormat::Sha1);
     assert_eq!(cfg.runtime_profile, RuntimeProfile::Native);
 
     // Explicit `"runtime_profile": "wasm"` defaults pack_limits and
@@ -47,7 +47,16 @@ fn knot_settings_defaults_to_sha256_and_resolves_runtime_profiles() {
     })
     .to_string();
     let wasm_settings: KnotSettings = serde_json::from_str(&wasm_json).unwrap();
-    assert_eq!(wasm_settings.default_object_format, ObjectFormat::Sha256);
+    assert_eq!(wasm_settings.default_object_format, ObjectFormat::Sha1);
+
+    let sha256_json = serde_json::json!({
+        "hostname": "knot.example.com",
+        "service_url": "https://knot.example.com",
+        "default_object_format": "sha256"
+    })
+    .to_string();
+    let sha256_settings: KnotSettings = serde_json::from_str(&sha256_json).unwrap();
+    assert_eq!(sha256_settings.default_object_format, ObjectFormat::Sha256);
     assert_eq!(wasm_settings.runtime_profile, RuntimeProfile::Wasm);
     assert_eq!(wasm_settings.pack_limits, PackLimits::wasm_fast_path());
     assert_eq!(wasm_settings.read_budgets, ReadBudgets::wasm_fast_path());
