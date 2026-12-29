@@ -1,0 +1,19 @@
+# Ignore everything by default so Docker/Cloudflare Containers only send
+# Rust build inputs instead of target/, workers/, .git/, .devenv/, etc.
+*
+
+!Cargo.toml
+!Cargo.lock
+!bins
+!bins/**
+!crates
+!crates/**
+!deploy
+deploy/*
+!deploy/cloudflare
+deploy/cloudflare/*
+!deploy/cloudflare/Dockerfile.compute
+
+# Exclude nested build artifacts or OS metadata inside allowlisted trees.
+**/target
+**/.DS_Store
