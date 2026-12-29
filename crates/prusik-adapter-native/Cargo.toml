@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 axum.workspace = true
 bytes.workspace = true
+flate2.workspace = true
 futures.workspace = true
 getrandom.workspace = true
 http.workspace = true

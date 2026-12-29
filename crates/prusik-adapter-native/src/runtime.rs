@@ -7,10 +7,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use futures::TryStreamExt;
 use prusik_ports::{
-    BoxFuture, ByteStream, Clock, CompactionSummary, ComputeOffload, Entropy, HeavyIngestRequest,
-    HeavyReadRequest, HttpClient, HttpRequest, HttpResponse, PortError, PreparedPackSummary,
+    BoxFuture, ByteStream, Clock, CompactionRequest, CompactionSummary, ComputeOffload, Entropy,
+    HeavyIngestRequest, HeavyReadRequest, HttpClient, HttpRequest, HttpResponse, PortError,
+    PreparedPackSummary,
 };
-use prusik_types::RepoDid;
 use url::{Host, Url};
 
 /// Returns `true` if `ip` belongs to a non-public, loopback, link-local,
@@ -278,7 +278,7 @@ impl ComputeOffload for LocalComputeOffload {
 
     fn run_compaction<'a>(
         &'a self,
-        _repo: &'a RepoDid,
+        _req: CompactionRequest,
     ) -> BoxFuture<'a, Result<CompactionSummary, PortError>> {
         Box::pin(async {
             Err(PortError::Unsupported(

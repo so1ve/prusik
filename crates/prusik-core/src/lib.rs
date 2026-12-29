@@ -29,15 +29,16 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 pub use firehose::{FirehoseReplayOutcome, parse_firehose_cursor, stamp_frame_seq};
+pub use git_http::StreamingReceivePackPlan;
 use http::{Method, StatusCode};
 pub use http_types::{CoreError, CoreRequest, CoreResponse, CoreResult};
 pub use identity::KNOT_VERSION;
 use prusik_atproto::{DEFAULT_PLC_DIRECTORY, IdentityCache};
 use prusik_git::{CompactionPolicy, GitError, PackObjectReader, compact_packs, pack_object_key};
 use prusik_ports::{
-    BoxFuture, Clock, CompactionSummary, ComputeOffload, Entropy, FirehoseHub, HostedRepo,
-    HttpClient, ObjectStore, PackState, PortError, PutOptions, RegistryStore, RepoMetaStore,
-    Signer,
+    BoxFuture, Clock, CompactionRequest, CompactionSummary, ComputeOffload, Entropy, FirehoseHub,
+    HostedRepo, HttpClient, ObjectStore, PackState, PortError, PutOptions, RegistryStore,
+    RepoMetaStore, Signer,
 };
 use prusik_reads::{GitObjectReader, GitReadEngine, ReadBudgets};
 use prusik_social::{
@@ -394,8 +395,34 @@ where
         })?;
 
         if let Some(offload) = &self.config.compute_offload {
-            match offload.run_compaction(repo).await {
-                Ok(summary) => {
+            let git_snapshot = match self.meta.export_git_snapshot(repo).await {
+                Ok(snapshot) => Some(snapshot),
+                Err(PortError::Unsupported(_)) => None,
+                Err(err) => return Err(CoreError::from(err)),
+            };
+            let req = CompactionRequest {
+                repo_did: repo.clone(),
+                extra_roots: Vec::new(),
+                inline_threshold_bytes: Some(self.config.inline_pack_threshold_bytes),
+                retire_grace_secs: Some(self.config.compaction_policy.retire_grace_secs),
+                git_snapshot,
+                snapshot_key: None,
+            };
+            match offload.run_compaction(req).await {
+                Ok(mut summary) => {
+                    if let Some(swap_tx) = summary.swap_tx.take() {
+                        let remote_key = swap_tx
+                            .new_pack
+                            .inline_bytes
+                            .is_none()
+                            .then(|| pack_object_key(repo, &swap_tx.new_pack.pack_id));
+                        if let Err(err) = self.meta.apply_compaction(repo, swap_tx).await {
+                            if let Some(key) = remote_key {
+                                let _ = self.objects.delete_batch(&[key]).await;
+                            }
+                            return Err(CoreError::from(err));
+                        }
+                    }
                     self.sync_repo_storage_bytes(repo).await;
                     return Ok(summary);
                 }
@@ -449,6 +476,7 @@ where
             objects_pruned,
             bytes_written,
             bytes_reclaimed,
+            swap_tx: None,
         })
     }
 

@@ -11,6 +11,8 @@ import type {
   CompactionSummaryDto,
   PackLocationDto,
   PackMetaDto,
+  RefSnapshotDto,
+  RepoGitSnapshotDto,
   RpcEnvelope,
   StorageUsageDto,
 } from "../src/types.js";
@@ -1286,38 +1288,219 @@ describe("Milestone 3 Cloudflare Edge & Multi-Cloud Offload E2E", () => {
     expect("ok" in usage && usage.ok.pack_bytes > 0).toBe(true);
   });
 
-  it("routes offload.ts HTTP compute offload (Bearer auth, ingest-pack, compact, heavy read, giant receive-pack) and Queue notify retries", async () => {
+  it("routes stateless compute offload (exportGitSnapshot, ingest-pack with snapshot+staging, compact with swap_tx, heavy read, streaming giant receive-pack) and Queue notify retries", async () => {
     const alice = await createTestAccount("did:plc:m3offloadalice0000000001", "offload.test");
 
-    const computeCalls: { path: string; auth: string | null; body: unknown }[] = [];
+    const computeCalls: {
+      path: string;
+      auth: string | null;
+      headers: Record<string, string>;
+      body: unknown;
+    }[] = [];
     const offloadSecret = "offload-bearer-secret-999";
 
-    const blob = await hashGitObject("sha256", "blob", TEXT_ENCODER.encode("offloaded pack content\n"));
-    const tree = await hashGitObject(
+    // Push 1 (inline WASM fast-path): seeds RepoDO with an inline pack, objects, commit, and refs
+    const baseBlob = await hashGitObject("sha256", "blob", TEXT_ENCODER.encode("base inline content\n"));
+    const orphanBlob = await hashGitObject("sha256", "blob", TEXT_ENCODER.encode("unreachable orphan\n"));
+    const baseTree = await hashGitObject(
       "sha256",
       "tree",
-      buildTreePayload([{ mode: "100644", name: "offload.txt", oidBytes: blob.oidBytes }]),
+      buildTreePayload([{ mode: "100644", name: "base.txt", oidBytes: baseBlob.oidBytes }]),
     );
-    const commit = await hashGitObject(
+    const baseCommit = await hashGitObject(
       "sha256",
       "commit",
-      buildCommitPayload({ treeHex: tree.oidHex, message: "offloaded push" }),
+      buildCommitPayload({ treeHex: baseTree.oidHex, message: "base inline push" }),
     );
-    const pack = await buildPackfile("sha256", [
-      { kind: "object", obj: blob },
-      { kind: "object", obj: tree },
-      { kind: "object", obj: commit },
+    const basePack = await buildPackfile("sha256", [
+      { kind: "object", obj: baseBlob },
+      { kind: "object", obj: orphanBlob },
+      { kind: "object", obj: baseTree },
+      { kind: "object", obj: baseCommit },
     ]);
+
+    // Push 2 (offloaded via `/_internal/compute/ingest-pack` with `git_snapshot` + `staging_key`)
+    const offloadBlob = await hashGitObject(
+      "sha256",
+      "blob",
+      TEXT_ENCODER.encode("offloaded pack content\n"),
+    );
+    const offloadTree = await hashGitObject(
+      "sha256",
+      "tree",
+      buildTreePayload([
+        { mode: "100644", name: "base.txt", oidBytes: baseBlob.oidBytes },
+        { mode: "100644", name: "offload.txt", oidBytes: offloadBlob.oidBytes },
+      ]),
+    );
+    const offloadCommit = await hashGitObject(
+      "sha256",
+      "commit",
+      buildCommitPayload({
+        treeHex: offloadTree.oidHex,
+        parentsHex: [baseCommit.oidHex],
+        timestampSecs: 1_700_000_100,
+        message: "offloaded push",
+      }),
+    );
+    const offloadPack = await buildPackfile("sha256", [
+      { kind: "object", obj: offloadBlob },
+      { kind: "object", obj: offloadTree },
+      { kind: "object", obj: offloadCommit },
+    ]);
+
+    // Consolidated L1 pack returned by stateless `/_internal/compute/compact` (keeps base + offload, prunes orphan)
+    const compactedL1Pack = await buildPackfile("sha256", [
+      { kind: "object", obj: baseBlob },
+      { kind: "object", obj: baseTree },
+      { kind: "object", obj: baseCommit },
+      { kind: "object", obj: offloadBlob },
+      { kind: "object", obj: offloadTree },
+      { kind: "object", obj: offloadCommit },
+    ]);
+
+    // Push 3 (giant streaming `POST /*/git-receive-pack` -> `prepare` -> `/_internal/compute/receive-pack` -> `commit`)
+    const streamBlob = await hashGitObject(
+      "sha256",
+      "blob",
+      TEXT_ENCODER.encode("giant streamed pack content\n"),
+    );
+    const streamTree = await hashGitObject(
+      "sha256",
+      "tree",
+      buildTreePayload([{ mode: "100644", name: "streamed.txt", oidBytes: streamBlob.oidBytes }]),
+    );
+    const streamCommit = await hashGitObject(
+      "sha256",
+      "commit",
+      buildCommitPayload({
+        treeHex: streamTree.oidHex,
+        parentsHex: [offloadCommit.oidHex],
+        timestampSecs: 1_700_000_200,
+        message: "giant streamed push",
+      }),
+    );
+    const streamPack = await buildPackfile("sha256", [
+      { kind: "object", obj: streamBlob },
+      { kind: "object", obj: streamTree },
+      { kind: "object", obj: streamCommit },
+    ]);
+
+    let capturedStagingKey: string | null = null;
+    let capturedSnapshotKey: string | null = null;
+    let capturedSnapshotInReceivePack: RepoGitSnapshotDto | null = null;
+    let capturedStreamBodyBytes = 0;
+    let failNextReceivePack = false;
 
     installRouterFetch([alice], {}, [
       async (url, init) => {
         if (url.origin !== "https://compute.example.test") {
           return null;
         }
-        const auth = getHeaderValue(init, "Authorization");
+        const reqHeaders = new Headers(init?.headers);
+        const headerObj: Record<string, string> = {};
+        reqHeaders.forEach((v, k) => {
+          headerObj[k.toLowerCase()] = v;
+        });
+        const auth = reqHeaders.get("Authorization");
+
+        if (url.pathname === "/_internal/compute/receive-pack") {
+          const snapshotKey = reqHeaders.get("X-Prusik-Snapshot-Key");
+          capturedSnapshotKey = snapshotKey;
+          if (snapshotKey) {
+            const snapObj = await env.OBJECTS.get(snapshotKey);
+            if (snapObj) {
+              capturedSnapshotInReceivePack = (await snapObj.json()) as RepoGitSnapshotDto;
+            }
+          }
+
+          // Consume streaming request body
+          if (init?.body instanceof ReadableStream) {
+            const buf = new Uint8Array(await new Response(init.body).arrayBuffer());
+            capturedStreamBodyBytes = buf.byteLength;
+          } else if (init?.body instanceof Uint8Array) {
+            capturedStreamBodyBytes = init.body.byteLength;
+          } else {
+            capturedStreamBodyBytes = 0;
+          }
+
+          computeCalls.push({
+            path: url.pathname,
+            auth,
+            headers: headerObj,
+            body: { streamed_bytes: capturedStreamBodyBytes },
+          });
+
+          if (auth !== `Bearer ${offloadSecret}`) {
+            return Response.json(
+              { error: "AuthenticationRequired", message: "bad compute bearer" },
+              { status: 401 },
+            );
+          }
+
+          if (failNextReceivePack) {
+            failNextReceivePack = false;
+            return Response.json(
+              { error: "InternalError", message: "simulated compute crash" },
+              { status: 500 },
+            );
+          }
+
+          const repoDid = reqHeaders.get("X-Prusik-Repo-Did")!;
+          const packId = "stream-pack-1";
+          const packKey = `packs/${repoDid}/${packId}.pack`;
+          await env.OBJECTS.put(packKey, streamPack);
+          const objects = locatePackEntriesForTest(streamPack, packId, [
+            streamBlob,
+            streamTree,
+            streamCommit,
+          ]);
+
+          return Response.json({
+            ref_updates: [
+              {
+                name: "refs/heads/stream-branch",
+                transition: { Create: { new: streamCommit.oidHex } },
+              },
+            ],
+            rejected_commands: [],
+            caps: {
+              report_status: true,
+              report_status_v2: false,
+              side_band: false,
+              side_band_64k: false,
+              quiet: false,
+              atomic: false,
+              push_options: false,
+              delete_refs: false,
+              ofs_delta: true,
+              object_format: "sha256",
+            },
+            push_options: [],
+            pack: {
+              pack_id: packId,
+              byte_size: streamPack.byteLength,
+              object_count: 3,
+              pack_key: packKey,
+              objects,
+              commits: [
+                {
+                  oid: streamCommit.oidHex,
+                  tree_oid: streamTree.oidHex,
+                  parents: [offloadCommit.oidHex],
+                  author_time: 1_700_000_200,
+                  committer_time: 1_700_000_200,
+                  author_line: "Alice <alice@example.test>",
+                  summary: "giant streamed push",
+                },
+              ],
+            },
+          });
+        }
+
         if (url.pathname.startsWith("/_internal/compute/")) {
           const parsed = JSON.parse(requestBodyToText(init)) as Record<string, unknown>;
-          computeCalls.push({ path: url.pathname, auth, body: parsed });
+          computeCalls.push({ path: url.pathname, auth, headers: headerObj, body: parsed });
           if (auth !== `Bearer ${offloadSecret}`) {
             return Response.json(
               { error: "AuthenticationRequired", message: "bad compute bearer" },
@@ -1329,12 +1512,32 @@ describe("Milestone 3 Cloudflare Edge & Multi-Cloud Offload E2E", () => {
             const packId = "offload-pack-1";
             const repoDid = parsed.repo_did as string;
             const packKey = `packs/${repoDid}/${packId}.pack`;
-            const rawPack = base64ToBytes(parsed.pack_bytes as string);
+            let rawPack: Uint8Array;
+            if (typeof parsed.pack_bytes === "string") {
+              rawPack = base64ToBytes(parsed.pack_bytes);
+            } else if (typeof parsed.staging_key === "string") {
+              capturedStagingKey = parsed.staging_key;
+              const staged = await env.OBJECTS.get(parsed.staging_key);
+              if (!staged) {
+                return Response.json(
+                  { error: "NotFound", message: "missing staged pack" },
+                  { status: 404 },
+                );
+              }
+              rawPack = new Uint8Array(await staged.arrayBuffer());
+            } else {
+              return Response.json(
+                { error: "InvalidRequest", message: "missing pack_bytes or staging_key" },
+                { status: 400 },
+              );
+            }
             await env.OBJECTS.put(packKey, rawPack);
 
-            // Compute exact object offsets inside the raw pack by locating headers or delegating to simple non-delta summary
-            // We can parse pack entries cleanly: 12-byte header followed by sequential zlib entries!
-            const objects = locatePackEntriesForTest(rawPack, packId, [blob, tree, commit]);
+            const objects = locatePackEntriesForTest(rawPack, packId, [
+              offloadBlob,
+              offloadTree,
+              offloadCommit,
+            ]);
             return Response.json({
               pack_id: packId,
               byte_size: rawPack.byteLength,
@@ -1343,11 +1546,11 @@ describe("Milestone 3 Cloudflare Edge & Multi-Cloud Offload E2E", () => {
               objects,
               commits: [
                 {
-                  oid: commit.oidHex,
-                  tree_oid: tree.oidHex,
-                  parents: [],
-                  author_time: 1_700_000_000,
-                  committer_time: 1_700_000_000,
+                  oid: offloadCommit.oidHex,
+                  tree_oid: offloadTree.oidHex,
+                  parents: [baseCommit.oidHex],
+                  author_time: 1_700_000_100,
+                  committer_time: 1_700_000_100,
                   author_line: "Alice <alice@example.test>",
                   summary: "offloaded push",
                 },
@@ -1356,14 +1559,46 @@ describe("Milestone 3 Cloudflare Edge & Multi-Cloud Offload E2E", () => {
           }
 
           if (url.pathname === "/_internal/compute/compact") {
+            const repoDid = parsed.repo_did as string;
+            const snap = parsed.git_snapshot as RepoGitSnapshotDto;
+            const l1PackId = "l1-offload-1";
+            const l1Key = `packs/${repoDid}/${l1PackId}.pack`;
+            await env.OBJECTS.put(l1Key, compactedL1Pack);
+
+            const l1Objects = locatePackEntriesForTest(compactedL1Pack, l1PackId, [
+              baseBlob,
+              baseTree,
+              baseCommit,
+              offloadBlob,
+              offloadTree,
+              offloadCommit,
+            ]);
+            const retirePackIds = snap.packs
+              .filter((p) => p.state === "Active")
+              .map((p) => p.pack_id);
+            const retiringAt = Math.floor(Date.now() / 1000) + 900;
+
             return Response.json({
-              new_pack_id: "l1-offload-1",
-              packs_merged: 2,
-              packs_retired: 2,
-              objects_kept: 3,
+              new_pack_id: l1PackId,
+              packs_merged: retirePackIds.length,
+              packs_retired: retirePackIds.length,
+              objects_kept: l1Objects.length,
               objects_pruned: 1,
-              bytes_written: 128,
+              bytes_written: compactedL1Pack.byteLength,
               bytes_reclaimed: 64,
+              swap_tx: {
+                new_pack: {
+                  pack_id: l1PackId,
+                  level: 1,
+                  byte_size: compactedL1Pack.byteLength,
+                  object_count: l1Objects.length,
+                  state: "Active",
+                  created_at_secs: Math.floor(Date.now() / 1000),
+                },
+                new_objects: l1Objects,
+                retire_pack_ids: retirePackIds,
+                retiring_at: retiringAt,
+              },
             } satisfies CompactionSummaryDto);
           }
 
@@ -1373,15 +1608,6 @@ describe("Milestone 3 Cloudflare Edge & Multi-Cloud Offload E2E", () => {
               headers: { "content-type": "application/octet-stream" },
             });
           }
-        }
-
-        // Giant streaming git-receive-pack direct forward target
-        if (url.pathname.endsWith("/git-receive-pack")) {
-          computeCalls.push({ path: url.pathname, auth, body: "streamed-giant-pack" });
-          return new Response("000eunpack ok\n0000", {
-            status: 200,
-            headers: { "content-type": "application/x-git-receive-pack-result" },
-          });
         }
         return null;
       },
@@ -1394,7 +1620,7 @@ describe("Milestone 3 Cloudflare Edge & Multi-Cloud Offload E2E", () => {
       COMPUTE_OFFLOAD_THRESHOLD_BYTES: "32",
     };
 
-    // 1. Create repo and push a pack exceeding 32-byte offload threshold -> delegates to `/_internal/compute/ingest-pack`!
+    // 1. Create repo and push an initial inline pack (without offload) to populate RepoDO state
     const createTok = await alice.mintJwt(KNOT_DID, "org.tangled.repo.createRepo");
     const createResp = await fetchWithEnv(
       new Request(`${BASE}/xrpc/org.tangled.repo.createRepo`, {
@@ -1405,11 +1631,71 @@ describe("Milestone 3 Cloudflare Edge & Multi-Cloud Offload E2E", () => {
         },
         body: JSON.stringify({ name: "offload-repo" }),
       }),
-      offloadEnv,
+      env,
     );
     expect(createResp.status).toBe(200);
     const { did: repoDid } = (await createResp.json()) as { did: string };
 
+    const basePushTok = await alice.mintJwt(repoDid, "org.tangled.git.receivePack");
+    const basePushResp = await fetchWithEnv(
+      new Request(`${BASE}/${repoDid}/git-receive-pack`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${basePushTok}`,
+          "Content-Type": "application/x-git-receive-pack-request",
+        },
+        body: buildReceivePackBody(
+          [`${nullOidHex("sha256")} ${baseCommit.oidHex} refs/heads/main`],
+          basePack,
+        ),
+      }),
+      env,
+    );
+    expect(basePushResp.status).toBe(200);
+    expect(await basePushResp.text()).toContain("ok refs/heads/main");
+
+    // Pin `refs/tngl/keep/pr-offload` to baseCommit and verify RepoDO `exportGitSnapshot`
+    const stub = env.REPO_DO.getByName(repoDid);
+    const pinKeepRes = JSON.parse(
+      await stub.rpc(
+        "commitPush",
+        JSON.stringify({
+          ref_updates: [
+            {
+              name: "refs/tngl/keep/pr-offload",
+              transition: { kind: "create", new: baseCommit.oidHex },
+            },
+          ],
+          new_default_branch: null,
+          pack: null,
+          objects: [],
+          commits: [],
+          record_writes: [],
+          at_commit: null,
+          outbox: null,
+        }),
+      ),
+    ) as RpcEnvelope<unknown>;
+    expect("ok" in pinKeepRes).toBe(true);
+
+    const snapshotRpc = JSON.parse(
+      await stub.rpc("exportGitSnapshot", "{}"),
+    ) as RpcEnvelope<RepoGitSnapshotDto>;
+    expect("ok" in snapshotRpc).toBe(true);
+    if ("ok" in snapshotRpc) {
+      expect(snapshotRpc.ok.object_format).toBe("sha256");
+      expect(snapshotRpc.ok.default_branch).toBe("main");
+      expect(snapshotRpc.ok.refs["refs/heads/main"]).toBe(baseCommit.oidHex);
+      expect(snapshotRpc.ok.refs["refs/tngl/keep/pr-offload"]).toBe(baseCommit.oidHex);
+      expect(snapshotRpc.ok.packs).toHaveLength(1);
+      expect(snapshotRpc.ok.packs[0]?.state).toBe("Active");
+      expect(snapshotRpc.ok.packs[0]?.inline_bytes).toBeTypeOf("string");
+      expect(snapshotRpc.ok.objects).toHaveLength(4);
+      expect(snapshotRpc.ok.commits.map((c) => c.oid)).toEqual([baseCommit.oidHex]);
+    }
+
+    // 2. Push second pack exceeding 32-byte offload threshold -> delegates to `/_internal/compute/ingest-pack`
+    //    with `git_snapshot` (including inline base pack) + R2 `staging_key`, commits to RepoDO, and deletes `staging_key`.
     const pushTok = await alice.mintJwt(repoDid, "org.tangled.git.receivePack");
     const pushResp = await fetchWithEnv(
       new Request(`${BASE}/${repoDid}/git-receive-pack`, {
@@ -1419,8 +1705,8 @@ describe("Milestone 3 Cloudflare Edge & Multi-Cloud Offload E2E", () => {
           "Content-Type": "application/x-git-receive-pack-request",
         },
         body: buildReceivePackBody(
-          [`${nullOidHex("sha256")} ${commit.oidHex} refs/heads/main`],
-          pack,
+          [`${baseCommit.oidHex} ${offloadCommit.oidHex} refs/heads/main`],
+          offloadPack,
         ),
       }),
       offloadEnv,
@@ -1431,15 +1717,31 @@ describe("Milestone 3 Cloudflare Edge & Multi-Cloud Offload E2E", () => {
     const ingestCall = computeCalls.find((c) => c.path === "/_internal/compute/ingest-pack");
     expect(ingestCall).toBeDefined();
     expect(ingestCall?.auth).toBe(`Bearer ${offloadSecret}`);
+    const ingestBody = ingestCall?.body as {
+      staging_key?: string;
+      pack_bytes?: string;
+      limits?: { max_pack_bytes: number };
+      git_snapshot?: RepoGitSnapshotDto;
+    };
+    expect(ingestBody.staging_key).toMatch(new RegExp(`^staging/packs/${repoDid}/.+\\.pack$`));
+    expect(ingestBody.pack_bytes).toBeUndefined();
+    expect(ingestBody.limits?.max_pack_bytes).toBeGreaterThan(64 * 1024 * 1024);
+    expect(ingestBody.git_snapshot?.refs["refs/heads/main"]).toBe(baseCommit.oidHex);
+    expect(ingestBody.git_snapshot?.packs[0]?.inline_bytes).toBeTypeOf("string");
+    expect(ingestBody.git_snapshot?.objects).toHaveLength(4);
+    expect(capturedStagingKey).toBe(ingestBody.staging_key);
+    // Staging pack must be cleaned up from R2 immediately after ingestHeavyPack returns!
+    expect(await env.OBJECTS.head(capturedStagingKey!)).toBeNull();
 
-    // Verify committed object is served cleanly from R2 via WASM git read
+    // Verify committed objects from both base and offloaded pack are readable via WASM git read
     const readOffloaded = await SELF.fetch(
       `${BASE}/xrpc/org.tangled.git.getBlob?repo=${encodeURIComponent(repoDid)}&ref=main&path=offload.txt`,
     );
     expect(readOffloaded.status).toBe(200);
     expect(await readOffloaded.text()).toBe("offloaded pack content\n");
 
-    // 2. Compaction delegation via `wasmRunRepoCompaction` -> calls `/_internal/compute/compact` with Bearer secret
+    // 3. Stateless compaction via `wasmRunRepoCompaction` -> sends `git_snapshot`, receives `swap_tx`,
+    //    and atomically swaps L0 -> L1 packs in RepoDO while preserving `refs/tngl/keep/pr-offload` & pruning orphan!
     const configJson = JSON.stringify(buildKnotConfig(offloadEnv));
     const bridge = createHostBridge(offloadEnv);
     const compactSummary = await wasmRunRepoCompaction(
@@ -1450,13 +1752,53 @@ describe("Milestone 3 Cloudflare Edge & Multi-Cloud Offload E2E", () => {
     );
     expect(compactSummary.new_pack_id).toBe("l1-offload-1");
     expect(compactSummary.objects_pruned).toBe(1);
-    expect(
-      computeCalls.some(
-        (c) => c.path === "/_internal/compute/compact" && c.auth === `Bearer ${offloadSecret}`,
-      ),
-    ).toBe(true);
+    expect(compactSummary.swap_tx).toBeUndefined();
 
-    // 3. Direct `handleComputeRpc` checks: runHeavyRead success, max_response_bytes too_large, bad secret 401 -> unauthorized
+    const compactCall = computeCalls.find((c) => c.path === "/_internal/compute/compact");
+    expect(compactCall).toBeDefined();
+    expect(compactCall?.auth).toBe(`Bearer ${offloadSecret}`);
+    const compactReqBody = compactCall?.body as {
+      repo_did: string;
+      git_snapshot?: RepoGitSnapshotDto;
+    };
+    expect(compactReqBody.repo_did).toBe(repoDid);
+    expect(compactReqBody.git_snapshot?.refs["refs/tngl/keep/pr-offload"]).toBe(baseCommit.oidHex);
+    expect(compactReqBody.git_snapshot?.packs).toHaveLength(2);
+
+    // RepoDO must have atomically committed the swap_tx: 1 active L1 + 2 retiring L0 packs
+    const packsAfterOffloadCompact = JSON.parse(
+      await stub.rpc("listPacks", "{}"),
+    ) as RpcEnvelope<PackMetaDto[]>;
+    expect("ok" in packsAfterOffloadCompact).toBe(true);
+    if ("ok" in packsAfterOffloadCompact) {
+      const activeL1 = packsAfterOffloadCompact.ok.filter(
+        (p) => p.state.status === "active" && p.level === 1,
+      );
+      const retiringL0 = packsAfterOffloadCompact.ok.filter((p) => p.state.status === "retiring");
+      expect(activeL1.map((p) => p.pack_id)).toEqual(["l1-offload-1"]);
+      expect(retiringL0).toHaveLength(2);
+    }
+
+    // Surviving objects now point to `l1-offload-1`; unreachable orphan pruned!
+    const lookupAfterOffloadCompact = JSON.parse(
+      await stub.rpc(
+        "lookupObjects",
+        JSON.stringify({ oids: [baseBlob.oidHex, offloadBlob.oidHex, orphanBlob.oidHex] }),
+      ),
+    ) as RpcEnvelope<(PackLocationDto | null)[]>;
+    expect("ok" in lookupAfterOffloadCompact).toBe(true);
+    if ("ok" in lookupAfterOffloadCompact) {
+      expect(lookupAfterOffloadCompact.ok[0]?.pack_id).toBe("l1-offload-1");
+      expect(lookupAfterOffloadCompact.ok[1]?.pack_id).toBe("l1-offload-1");
+      expect(lookupAfterOffloadCompact.ok[2]).toBeNull();
+    }
+    const readCompacted = await SELF.fetch(
+      `${BASE}/xrpc/org.tangled.git.getBlob?repo=${encodeURIComponent(repoDid)}&ref=main&path=base.txt`,
+    );
+    expect(readCompacted.status).toBe(200);
+    expect(await readCompacted.text()).toBe("base inline content\n");
+
+    // 4. Direct `handleComputeRpc` checks: runHeavyRead success, max_response_bytes too_large, bad secret 401 -> unauthorized
     const readRes = JSON.parse(
       await handleComputeRpc(
         offloadEnv,
@@ -1464,7 +1806,9 @@ describe("Milestone 3 Cloudflare Edge & Multi-Cloud Offload E2E", () => {
         JSON.stringify({ repo_did: repoDid, max_response_bytes: 16 }),
       ),
     ) as RpcEnvelope<{ body_b64: string }>;
-    expect(readRes).toEqual({ ok: { body_b64: bytesToBase64(new Uint8Array([0xde, 0xad, 0xbe, 0xef])) } });
+    expect(readRes).toEqual({
+      ok: { body_b64: bytesToBase64(new Uint8Array([0xde, 0xad, 0xbe, 0xef])) },
+    });
 
     const tooLargeRes = JSON.parse(
       await handleComputeRpc(
@@ -1484,7 +1828,9 @@ describe("Milestone 3 Cloudflare Edge & Multi-Cloud Offload E2E", () => {
     ) as RpcEnvelope<unknown>;
     expect("err" in badSecretRes && badSecretRes.err.code).toBe("unauthorized");
 
-    // 4. Giant `git-receive-pack` (> 64 MiB Content-Length): unauthenticated gets 401 BEFORE forwarding; authorized forwards cleanly
+    // 5. Giant streaming `git-receive-pack` (> 64 MiB Content-Length):
+    // 5a) Unauthenticated rejected with 401 BEFORE waking compute or staging snapshot in R2
+    const callsBeforeUnauth = computeCalls.length;
     const giantUnauth = await fetchWithEnv(
       new Request(`${BASE}/${repoDid}/git-receive-pack`, {
         method: "POST",
@@ -1497,7 +1843,63 @@ describe("Milestone 3 Cloudflare Edge & Multi-Cloud Offload E2E", () => {
       offloadEnv,
     );
     expect(giantUnauth.status).toBe(401);
+    expect(computeCalls.length).toBe(callsBeforeUnauth);
+    const stagedAfterUnauth = await env.OBJECTS.list({ prefix: `staging/snapshots/${repoDid}/` });
+    expect(stagedAfterUnauth.objects).toHaveLength(0);
 
+    // 5b) Missing COMPUTE_OFFLOAD_SECRET with external COMPUTE_OFFLOAD_URL fails closed (503) & cleans R2 snapshot
+    const giantNoSecretTok = await alice.mintJwt(repoDid, "org.tangled.git.receivePack");
+    const giantNoSecret = await fetchWithEnv(
+      new Request(`${BASE}/${repoDid}/git-receive-pack`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${giantNoSecretTok}`,
+          "Content-Type": "application/x-git-receive-pack-request",
+          "Content-Length": String(70 * 1024 * 1024),
+        },
+        body: new Uint8Array([1, 2, 3]),
+      }),
+      { ...offloadEnv, COMPUTE_OFFLOAD_SECRET: undefined, COMPUTE_OFFLOAD_TOKEN: undefined },
+    );
+    expect(giantNoSecret.status).toBe(503);
+    expect(computeCalls.length).toBe(callsBeforeUnauth);
+    const stagedAfterNoSecret = await env.OBJECTS.list({ prefix: `staging/snapshots/${repoDid}/` });
+    expect(stagedAfterNoSecret.objects).toHaveLength(0);
+
+    // 5c) Compute failure (HTTP 500) returns 502 AND still deletes staged snapshot in `finally`
+    failNextReceivePack = true;
+    const giantFailTok = await alice.mintJwt(repoDid, "org.tangled.git.receivePack");
+    const giantFail = await fetchWithEnv(
+      new Request(`${BASE}/${repoDid}/git-receive-pack`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${giantFailTok}`,
+          "Content-Type": "application/x-git-receive-pack-request",
+          "Content-Length": String(70 * 1024 * 1024),
+        },
+        body: new Uint8Array([4, 5, 6]),
+      }),
+      offloadEnv,
+    );
+    expect(giantFail.status).toBe(502);
+    expect(capturedSnapshotKey).toMatch(new RegExp(`^staging/snapshots/${repoDid}/.+\\.json$`));
+    expect(await env.OBJECTS.head(capturedSnapshotKey!)).toBeNull();
+
+    // 5d) Authorized giant streaming push: prepare -> R2 snapshot -> `/_internal/compute/receive-pack`
+    //     (with Bearer + X-Prusik-* + Content-Encoding) -> atomic commit into RepoDO & Firehose -> delete R2 snapshot!
+    const firehose = env.FIREHOSE_DO.getByName("global");
+    const seqBeforeStream = (
+      JSON.parse(await firehose.firehoseRpc("latestSeq", "{}")) as { ok: number }
+    ).ok;
+
+    capturedSnapshotKey = null;
+    capturedSnapshotInReceivePack = null;
+    capturedStreamBodyBytes = 0;
+
+    const giantStreamBody = buildReceivePackBody(
+      [`${nullOidHex("sha256")} ${streamCommit.oidHex} refs/heads/stream-branch`],
+      streamPack,
+    );
     const giantAuthTok = await alice.mintJwt(repoDid, "org.tangled.git.receivePack");
     const giantAuth = await fetchWithEnv(
       new Request(`${BASE}/${repoDid}/git-receive-pack`, {
@@ -1505,16 +1907,64 @@ describe("Milestone 3 Cloudflare Edge & Multi-Cloud Offload E2E", () => {
         headers: {
           Authorization: `Bearer ${giantAuthTok}`,
           "Content-Type": "application/x-git-receive-pack-request",
+          "Content-Encoding": "gzip",
           "Content-Length": String(70 * 1024 * 1024),
         },
-        body: new Uint8Array([1, 2, 3]),
+        body: giantStreamBody,
       }),
       offloadEnv,
     );
     expect(giantAuth.status).toBe(200);
-    expect(await giantAuth.text()).toContain("unpack ok");
+    expect(giantAuth.headers.get("Content-Type")).toBe("application/x-git-receive-pack-result");
+    const giantReport = await giantAuth.text();
+    expect(giantReport).toContain("unpack ok");
+    expect(giantReport).toContain("ok refs/heads/stream-branch");
 
-    // 5. Queue consumer (`handleNotifyQueue`): 200 -> ack, 503 -> retry with backoff, blocked host -> ack
+    const receivePackCall = computeCalls
+      .filter((c) => c.path === "/_internal/compute/receive-pack")
+      .at(-1);
+    expect(receivePackCall).toBeDefined();
+    expect(receivePackCall?.auth).toBe(`Bearer ${offloadSecret}`);
+    expect(receivePackCall?.headers["x-prusik-repo-did"]).toBe(repoDid);
+    expect(receivePackCall?.headers["x-prusik-object-format"]).toBe("sha256");
+    expect(receivePackCall?.headers["x-prusik-snapshot-key"]).toBe(capturedSnapshotKey);
+    expect(receivePackCall?.headers["content-encoding"]).toBe("gzip");
+    const forwardedLimits = JSON.parse(receivePackCall?.headers["x-prusik-limits"] ?? "{}") as {
+      max_pack_bytes?: number;
+    };
+    expect(forwardedLimits.max_pack_bytes).toBeGreaterThan(64 * 1024 * 1024);
+    expect(capturedStreamBodyBytes).toBe(giantStreamBody.byteLength);
+
+    // Snapshot existed in R2 during compute and carried compacted L1 metadata + refs
+    expect(capturedSnapshotInReceivePack).not.toBeNull();
+    expect(capturedSnapshotInReceivePack!.object_format).toBe("sha256");
+    expect(capturedSnapshotInReceivePack!.refs["refs/heads/main"]).toBe(offloadCommit.oidHex);
+    expect(
+      capturedSnapshotInReceivePack!.packs.some((p) => p.pack_id === "l1-offload-1"),
+    ).toBe(true);
+
+    // Snapshot key was deleted from R2 in `finally`!
+    expect(await env.OBJECTS.head(capturedSnapshotKey!)).toBeNull();
+
+    // RepoDO refs & readable blob & Firehose seq all updated atomically!
+    const refsAfterStream = JSON.parse(
+      await stub.rpc("listRefs", "{}"),
+    ) as RpcEnvelope<RefSnapshotDto>;
+    expect("ok" in refsAfterStream && refsAfterStream.ok.refs["refs/heads/stream-branch"]).toBe(
+      streamCommit.oidHex,
+    );
+    const readStreamed = await SELF.fetch(
+      `${BASE}/xrpc/org.tangled.git.getBlob?repo=${encodeURIComponent(repoDid)}&ref=stream-branch&path=streamed.txt`,
+    );
+    expect(readStreamed.status).toBe(200);
+    expect(await readStreamed.text()).toBe("giant streamed pack content\n");
+
+    const seqAfterStream = (
+      JSON.parse(await firehose.firehoseRpc("latestSeq", "{}")) as { ok: number }
+    ).ok;
+    expect(seqAfterStream).toBeGreaterThan(seqBeforeStream);
+
+    // 6. Queue consumer (`handleNotifyQueue`): 200 -> ack, 503 -> retry with backoff, blocked host -> ack
     const queueActions: string[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);

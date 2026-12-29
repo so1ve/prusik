@@ -26,8 +26,8 @@ pub use axum_server::{
     NativeKnot, NativeKnotService, router, serve, serve_with_outbox_interval,
 };
 pub use compute_http::{
-    CompactRequest, ComputeServerState, DEFAULT_COMPUTE_INLINE_PACK_THRESHOLD_BYTES,
-    HttpComputeOffload, compute_router, constant_time_eq, execute_compact,
+    ComputeServerState, DEFAULT_COMPUTE_INLINE_PACK_THRESHOLD_BYTES, HttpComputeOffload,
+    compute_router, constant_time_eq, execute_compact,
 };
 pub use firehose::SqliteFirehoseHub;
 pub use object_store_adapter::{ObjectStoreAdapter, S3Config};

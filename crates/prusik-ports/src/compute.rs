@@ -6,9 +6,12 @@ use bytes::Bytes;
 use prusik_types::{BranchName, ObjectFormat, Oid, PackLimits, RefName, RepoDid, RepoPath};
 use serde::{Deserialize, Serialize};
 
-use crate::{BoxFuture, ByteStream, CommitRow, MaybeSend, PackLocation, PortError, RefUpdate};
+use crate::{
+    BoxFuture, ByteStream, CommitRow, CompactionSwapTx, MaybeSend, PackLocation, PackMeta,
+    PortError, RefUpdate,
+};
 
-mod opt_base64_bytes {
+pub(crate) mod opt_base64_bytes {
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
     use bytes::Bytes;
@@ -49,6 +52,26 @@ mod opt_base64_bytes {
     }
 }
 
+/// Point-in-time read-only snapshot of a repository's Git metadata and
+/// pack/object/commit-graph index, enabling stateless remote compute workers
+/// (Cloudflare Containers, Cloud Run, AWS Lambda) to unpack thin packs,
+/// compact packs, and serve heavy reads directly against shared object storage
+/// without local SQLite state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoGitSnapshot {
+    pub object_format: ObjectFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<BranchName>,
+    #[serde(default)]
+    pub refs: BTreeMap<RefName, Oid>,
+    #[serde(default)]
+    pub packs: Vec<PackMeta>,
+    #[serde(default)]
+    pub objects: Vec<PackLocation>,
+    #[serde(default)]
+    pub commits: Vec<CommitRow>,
+}
+
 /// Offloaded heavy packfile ingestion request (e.g., packs exceeding Worker
 /// isolate memory), executable by Cloudflare Containers or external HTTP
 /// compute workers (Cloud Run / AWS Lambda).
@@ -72,6 +95,14 @@ pub struct HeavyIngestRequest {
     /// Resource limits enforced while unpacking and verifying the packfile.
     #[serde(default)]
     pub limits: PackLimits,
+    /// Optional inline Git metadata snapshot enabling stateless thin-pack
+    /// delta resolution and commit connectivity checks without local SQLite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_snapshot: Option<RepoGitSnapshot>,
+    /// Optional object-store key containing a JSON-encoded
+    /// [`RepoGitSnapshot`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_key: Option<String>,
 }
 
 /// Summary returned after an offloaded pack ingest writes a self-contained
@@ -92,6 +123,79 @@ pub struct PreparedPackSummary {
     pub commits: Vec<CommitRow>,
 }
 
+/// Negotiated capabilities parsed from a `git-receive-pack` request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct ReceivePackCapsDto {
+    #[serde(default)]
+    pub report_status: bool,
+    #[serde(default)]
+    pub report_status_v2: bool,
+    #[serde(default)]
+    pub side_band: bool,
+    #[serde(default)]
+    pub side_band_64k: bool,
+    #[serde(default)]
+    pub quiet: bool,
+    #[serde(default)]
+    pub atomic: bool,
+    #[serde(default)]
+    pub push_options: bool,
+    #[serde(default)]
+    pub delete_refs: bool,
+    #[serde(default)]
+    pub ofs_delta: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_format: Option<ObjectFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+}
+
+/// A ref command from a `git-receive-pack` request rejected during ref-name or
+/// reserved-namespace validation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejectedRefCommand {
+    pub raw_ref: String,
+    pub reason: String,
+}
+
+/// Result returned by `POST /_internal/compute/receive-pack` after parsing
+/// the streaming `git-receive-pack` body, unpacking/verifying any trailing
+/// packfile against a [`RepoGitSnapshot`], and persisting the self-contained
+/// packfile to shared object storage.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OffloadedReceivePackResult {
+    #[serde(default)]
+    pub ref_updates: Vec<RefUpdate>,
+    #[serde(default)]
+    pub rejected_commands: Vec<RejectedRefCommand>,
+    #[serde(default)]
+    pub caps: ReceivePackCapsDto,
+    #[serde(default)]
+    pub push_options: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack: Option<PreparedPackSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unpack_error: Option<String>,
+}
+
+/// Request dispatched to a compute worker/container for LSM packfile
+/// compaction and reachability GC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionRequest {
+    pub repo_did: RepoDid,
+    #[serde(default)]
+    pub extra_roots: Vec<Oid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_threshold_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retire_grace_secs: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_snapshot: Option<RepoGitSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_key: Option<String>,
+}
+
 /// Summary returned after LSM packfile compaction and reachability GC.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionSummary {
@@ -109,6 +213,11 @@ pub struct CompactionSummary {
     /// window.
     #[serde(default)]
     pub bytes_reclaimed: u64,
+    /// Atomic compaction swap returned when compaction ran statelessly against
+    /// a supplied [`RepoGitSnapshot`], allowing the authoritative metadata
+    /// store (`RepoDO` / primary knot) to commit the swap transactionally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_tx: Option<CompactionSwapTx>,
 }
 
 /// Heavy read operation eligible for compute offload.
@@ -153,6 +262,14 @@ pub struct HeavyReadRequest {
     pub kind: HeavyReadKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_response_bytes: Option<u64>,
+    /// Optional inline Git metadata snapshot enabling stateless heavy reads
+    /// without local SQLite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_snapshot: Option<RepoGitSnapshot>,
+    /// Optional object-store key containing a JSON-encoded
+    /// [`RepoGitSnapshot`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_key: Option<String>,
 }
 
 /// Whether a remote repository sync represents a fork or an external import.
@@ -235,7 +352,7 @@ pub trait ComputeOffload: MaybeSend + 'static {
 
     fn run_compaction<'a>(
         &'a self,
-        repo: &'a RepoDid,
+        req: CompactionRequest,
     ) -> BoxFuture<'a, Result<CompactionSummary, PortError>>;
 
     fn run_heavy_read<'a>(
@@ -267,9 +384,9 @@ impl<T: ComputeOffload + ?Sized> ComputeOffload for Arc<T> {
 
     fn run_compaction<'a>(
         &'a self,
-        repo: &'a RepoDid,
+        req: CompactionRequest,
     ) -> BoxFuture<'a, Result<CompactionSummary, PortError>> {
-        (**self).run_compaction(repo)
+        (**self).run_compaction(req)
     }
 
     fn run_heavy_read<'a>(
@@ -289,9 +406,10 @@ impl<T: ComputeOffload + ?Sized> ComputeOffload for Arc<T> {
 
 #[cfg(test)]
 mod tests {
-    use prusik_types::{ObjectKind, RefTransition};
+    use prusik_types::{ObjectKind, RefTransition, UnixSeconds};
 
     use super::*;
+    use crate::PackState;
 
     struct TestCompute;
 
@@ -314,7 +432,7 @@ mod tests {
 
         fn run_compaction<'a>(
             &'a self,
-            _repo: &'a RepoDid,
+            _req: CompactionRequest,
         ) -> BoxFuture<'a, Result<CompactionSummary, PortError>> {
             Box::pin(async { Ok(CompactionSummary::default()) })
         }
@@ -353,7 +471,7 @@ mod tests {
 
         fn run_compaction<'a>(
             &'a self,
-            _repo: &'a RepoDid,
+            _req: CompactionRequest,
         ) -> BoxFuture<'a, Result<CompactionSummary, PortError>> {
             Box::pin(async { Err(PortError::Unsupported("stub".into())) })
         }
@@ -372,6 +490,39 @@ mod tests {
         let oid = Oid::from_hex("0123456789abcdef0123456789abcdef01234567").unwrap();
         let ref_name = RefName::new("refs/heads/main").unwrap();
 
+        let mut snap_refs = BTreeMap::new();
+        snap_refs.insert(ref_name.clone(), oid);
+        let snapshot = RepoGitSnapshot {
+            object_format: ObjectFormat::Sha1,
+            default_branch: Some(BranchName::new("main").unwrap()),
+            refs: snap_refs,
+            packs: vec![PackMeta {
+                pack_id: "p0".into(),
+                level: 0,
+                byte_size: 8,
+                object_count: 1,
+                inline_bytes: Some(Bytes::from_static(b"PACK\x00\x00\x00\x02")),
+                state: PackState::Active,
+                created_at_secs: 1_700_000_000,
+            }],
+            objects: vec![PackLocation {
+                oid,
+                kind: ObjectKind::Commit,
+                pack_id: "p0".into(),
+                pack_offset: 12,
+                compressed_len: 100,
+                uncompressed_len: 180,
+                delta_base: None,
+            }],
+            commits: Vec::new(),
+        };
+        let snap_json = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(snap_json["packs"][0]["inline_bytes"], "UEFDSwAAAAI=");
+        assert_eq!(
+            serde_json::from_value::<RepoGitSnapshot>(snap_json).unwrap(),
+            snapshot
+        );
+
         let ingest = HeavyIngestRequest {
             repo_did: repo_did.clone(),
             object_format: ObjectFormat::Sha1,
@@ -382,10 +533,13 @@ mod tests {
                 transition: RefTransition::Create { new: oid },
             }],
             limits: PackLimits::wasm_fast_path(),
+            git_snapshot: Some(snapshot.clone()),
+            snapshot_key: None,
         };
         let ingest_json = serde_json::to_value(&ingest).unwrap();
         assert_eq!(ingest_json["pack_bytes"], "UEFDSwAAAAI=");
         assert!(ingest_json.get("staging_key").is_none());
+        assert!(ingest_json.get("snapshot_key").is_none());
         let decoded: HeavyIngestRequest = serde_json::from_value(ingest_json).unwrap();
         assert_eq!(decoded, ingest);
 
@@ -411,6 +565,46 @@ mod tests {
             prepared
         );
 
+        let offloaded = OffloadedReceivePackResult {
+            ref_updates: vec![RefUpdate {
+                name: ref_name.clone(),
+                transition: RefTransition::Create { new: oid },
+            }],
+            rejected_commands: vec![RejectedRefCommand {
+                raw_ref: "refs/tngl/bad".into(),
+                reason: "ref namespace is reserved by knot".into(),
+            }],
+            caps: ReceivePackCapsDto {
+                report_status: true,
+                side_band_64k: true,
+                atomic: false,
+                object_format: Some(ObjectFormat::Sha1),
+                ..ReceivePackCapsDto::default()
+            },
+            push_options: vec!["ci.skip".into()],
+            pack: Some(prepared.clone()),
+            unpack_error: None,
+        };
+        let offloaded_json = serde_json::to_string(&offloaded).unwrap();
+        assert_eq!(
+            serde_json::from_str::<OffloadedReceivePackResult>(&offloaded_json).unwrap(),
+            offloaded
+        );
+
+        let compact_req = CompactionRequest {
+            repo_did: repo_did.clone(),
+            extra_roots: vec![oid],
+            inline_threshold_bytes: Some(65_536),
+            retire_grace_secs: Some(900),
+            git_snapshot: Some(snapshot.clone()),
+            snapshot_key: None,
+        };
+        let compact_req_json = serde_json::to_string(&compact_req).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CompactionRequest>(&compact_req_json).unwrap(),
+            compact_req
+        );
+
         let compaction = CompactionSummary {
             new_pack_id: Some("l1-001".into()),
             packs_merged: 16,
@@ -419,10 +613,28 @@ mod tests {
             objects_pruned: 17,
             bytes_written: 1_048_576,
             bytes_reclaimed: 256_000,
+            swap_tx: Some(CompactionSwapTx {
+                new_pack: PackMeta {
+                    pack_id: "l1-001".into(),
+                    level: 1,
+                    byte_size: 16,
+                    object_count: 1,
+                    inline_bytes: Some(Bytes::from_static(b"PACK\x00\x00\x00\x02")),
+                    state: PackState::Active,
+                    created_at_secs: 1_700_000_000,
+                },
+                new_objects: Vec::new(),
+                retire_pack_ids: vec!["p0".into()],
+                retiring_at: UnixSeconds::new(1_700_000_900),
+            }),
         };
-        let compaction_json = serde_json::to_string(&compaction).unwrap();
+        let compaction_json = serde_json::to_value(&compaction).unwrap();
         assert_eq!(
-            serde_json::from_str::<CompactionSummary>(&compaction_json).unwrap(),
+            compaction_json["swap_tx"]["new_pack"]["inline_bytes"],
+            "UEFDSwAAAAI="
+        );
+        assert_eq!(
+            serde_json::from_value::<CompactionSummary>(compaction_json).unwrap(),
             compaction
         );
 
@@ -453,6 +665,8 @@ mod tests {
                 object_format: ObjectFormat::Sha1,
                 kind,
                 max_response_bytes: Some(16 * 1024 * 1024),
+                git_snapshot: Some(snapshot.clone()),
+                snapshot_key: None,
             };
             let json = serde_json::to_string(&read_req).unwrap();
             assert_eq!(

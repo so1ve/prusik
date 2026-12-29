@@ -57,8 +57,10 @@ pub type ByteStream =
     Pin<Box<dyn futures::Stream<Item = Result<Bytes, error::PortError>> + 'static>>;
 
 pub use compute::{
-    CompactionSummary, ComputeOffload, HeavyIngestRequest, HeavyReadKind, HeavyReadRequest,
-    PreparedPackSummary, RemoteSyncAuth, RemoteSyncKind, RemoteSyncRequest, RemoteSyncSummary,
+    CompactionRequest, CompactionSummary, ComputeOffload, HeavyIngestRequest, HeavyReadKind,
+    HeavyReadRequest, OffloadedReceivePackResult, PreparedPackSummary, ReceivePackCapsDto,
+    RejectedRefCommand, RemoteSyncAuth, RemoteSyncKind, RemoteSyncRequest, RemoteSyncSummary,
+    RepoGitSnapshot,
 };
 pub use error::PortError;
 pub use firehose::{FirehoseFrame, FirehoseHub};

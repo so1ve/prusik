@@ -34,6 +34,14 @@ export interface CompactionPolicyDto {
   retire_grace_secs: number;
 }
 
+export interface PackLimitsDto {
+  max_object_bytes: number;
+  max_total_inflated_bytes: number;
+  max_objects: number;
+  max_pack_bytes: number;
+  max_delta_depth: number;
+}
+
 export interface PackLimitsOverrideDto {
   max_object_bytes?: number;
   max_total_inflated_bytes?: number;
@@ -310,6 +318,42 @@ export interface HandoverRecordDto {
   updated_at: number;
 }
 
+export type SnapshotPackStateDto = "Active" | { Retiring: { retiring_at_secs: number } };
+
+export interface SnapshotPackMetaDto {
+  pack_id: string;
+  level: number;
+  byte_size: number;
+  object_count: number;
+  inline_bytes?: string | null;
+  state: SnapshotPackStateDto;
+  created_at_secs: number;
+}
+
+export interface RepoGitSnapshotDto {
+  object_format: ObjectFormatStr;
+  default_branch?: string | null;
+  refs: Record<string, string>;
+  packs: SnapshotPackMetaDto[];
+  objects: PackLocationDto[];
+  commits: CommitRowDto[];
+}
+
+export interface StreamingReceivePackPlanDto {
+  repo_did: string;
+  object_format: ObjectFormatStr;
+  snapshot_key: string;
+  limits: PackLimitsDto;
+  max_body_bytes: number;
+}
+
+export interface SnapshotCompactionSwapTxDto {
+  new_pack: SnapshotPackMetaDto;
+  new_objects: PackLocationDto[];
+  retire_pack_ids: string[];
+  retiring_at: number;
+}
+
 export interface CompactionSwapTxDto {
   new_pack: PackMetaDto;
   new_objects: PackLocationDto[];
@@ -325,6 +369,7 @@ export interface CompactionSummaryDto {
   objects_pruned: number;
   bytes_written: number;
   bytes_reclaimed: number;
+  swap_tx?: SnapshotCompactionSwapTxDto | null;
 }
 
 export interface InviteCodeRecordDto {

@@ -9,7 +9,7 @@ use prusik_types::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{BoxFuture, MaybeSend, PortError};
+use crate::{BoxFuture, MaybeSend, PortError, RepoGitSnapshot};
 
 /// Core metadata for a repository hosted on this knot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +52,11 @@ pub struct PackMeta {
     pub byte_size: u64,
     pub object_count: u64,
     /// Optional raw bytes for small inline hot packs (<64 KiB).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::compute::opt_base64_bytes"
+    )]
     pub inline_bytes: Option<Bytes>,
     pub state: PackState,
     pub created_at_secs: i64,
@@ -639,6 +644,20 @@ pub trait RepoMetaStore: MaybeSend + 'static {
             ))
         })
     }
+
+    /// Exports a consistent point-in-time snapshot of all Git metadata
+    /// (format, default branch, refs, packs including inline pack bytes,
+    /// object locations, and commit-graph rows) for stateless remote compute.
+    fn export_git_snapshot<'a>(
+        &'a self,
+        _repo: &'a RepoDid,
+    ) -> BoxFuture<'a, Result<RepoGitSnapshot, PortError>> {
+        Box::pin(async {
+            Err(PortError::Unsupported(
+                "RepoMetaStore::export_git_snapshot not supported".into(),
+            ))
+        })
+    }
 }
 
 impl<T: RepoMetaStore + ?Sized> RepoMetaStore for Arc<T> {
@@ -943,6 +962,13 @@ impl<T: RepoMetaStore + ?Sized> RepoMetaStore for Arc<T> {
         oid: &'a str,
     ) -> BoxFuture<'a, Result<(), PortError>> {
         (**self).delete_lfs_object(repo, oid)
+    }
+
+    fn export_git_snapshot<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+    ) -> BoxFuture<'a, Result<RepoGitSnapshot, PortError>> {
+        (**self).export_git_snapshot(repo)
     }
 }
 
@@ -1436,6 +1462,19 @@ mod tests {
         ) -> BoxFuture<'a, Result<(), PortError>> {
             Box::pin(async { Ok(()) })
         }
+
+        fn export_git_snapshot<'a>(
+            &'a self,
+            _repo: &'a RepoDid,
+        ) -> BoxFuture<'a, Result<RepoGitSnapshot, PortError>> {
+            Box::pin(async {
+                Ok(RepoGitSnapshot {
+                    object_format: ObjectFormat::Sha256,
+                    default_branch: Some(BranchName::new("main").unwrap()),
+                    ..RepoGitSnapshot::default()
+                })
+            })
+        }
     }
 
     #[test]
@@ -1551,6 +1590,10 @@ mod tests {
             futures::executor::block_on(minimal.delete_lfs_object(&repo, "aa")),
             Err(PortError::Unsupported(_))
         ));
+        assert!(matches!(
+            futures::executor::block_on(minimal.export_git_snapshot(&repo)),
+            Err(PortError::Unsupported(_))
+        ));
 
         // Arc<T> must forward every single new method to the inner impl
         let m3 = Arc::new(M3RepoMeta);
@@ -1586,5 +1629,7 @@ mod tests {
         );
         futures::executor::block_on(m3.record_lfs_object(&repo, "aa", 10)).unwrap();
         futures::executor::block_on(m3.delete_lfs_object(&repo, "aa")).unwrap();
+        let snap = futures::executor::block_on(m3.export_git_snapshot(&repo)).unwrap();
+        assert_eq!(snap.object_format, ObjectFormat::Sha256);
     }
 }

@@ -7,15 +7,15 @@ use bytes::Bytes;
 use http::StatusCode;
 use prusik_ports::{
     BlobListPage, BlockRecord, BoxFuture, ByteStream, Clock, CommitGraphPage, CommitGraphQuery,
-    CommitHead, CommitRow, CompactionSummary, CompactionSwapTx, ComputeOffload, Entropy,
-    FirehoseFrame, FirehoseHub, HandoverRecord, HeavyIngestRequest, HeavyReadRequest, HostedRepo,
-    HttpClient, HttpRequest, HttpResponse, ImportState, InviteCodeRecord, KeyReservation, ListPage,
-    ListRecordsQuery, MemberRecord, NotifyRegistration, ObjectMeta, ObjectStore, OutboxEntry,
-    PackLocation, PackMeta, PortError, PreparedPackSummary, PresignRequest, PresignedUrl,
-    PrivateOpsPage, PushCommitResult, PushCommitTx, PutOptions, RecordCommitResult, RecordCommitTx,
-    RefSnapshot, RegistryStore, RemoteSyncRequest, RemoteSyncSummary, RepoListPage, RepoMetaStore,
-    RepoPatch, SignedAtCommit, SocialIndexEntry, SocialStanding, SpaceLease, StoredBlobMeta,
-    StoredRecord,
+    CommitHead, CommitRow, CompactionRequest, CompactionSummary, CompactionSwapTx, ComputeOffload,
+    Entropy, FirehoseFrame, FirehoseHub, HandoverRecord, HeavyIngestRequest, HeavyReadRequest,
+    HostedRepo, HttpClient, HttpRequest, HttpResponse, ImportState, InviteCodeRecord,
+    KeyReservation, ListPage, ListRecordsQuery, MemberRecord, NotifyRegistration, ObjectMeta,
+    ObjectStore, OutboxEntry, PackLocation, PackMeta, PortError, PreparedPackSummary,
+    PresignRequest, PresignedUrl, PrivateOpsPage, PushCommitResult, PushCommitTx, PutOptions,
+    RecordCommitResult, RecordCommitTx, RefSnapshot, RegistryStore, RemoteSyncRequest,
+    RemoteSyncSummary, RepoGitSnapshot, RepoListPage, RepoMetaStore, RepoPatch, SignedAtCommit,
+    SocialIndexEntry, SocialStanding, SpaceLease, StoredBlobMeta, StoredRecord,
 };
 use prusik_types::{
     AccountDid, BlobCid, Oid, RecordCollection, RecordRkey, RepoDid, ServiceDid, StorageUsage, Tid,
@@ -27,13 +27,13 @@ use serde::de::DeserializeOwned;
 use crate::bridge::HostBridge;
 use crate::dto::{
     AccountDidReq, AdmitJtiReq, BlobListPageDto, CommitGraphPageDto, CommitGraphQueryDto,
-    CompactionSwapTxDto, ComputeCompactReq, ComputeReadResultDto, DeleteLfsObjectReq, EmptyPayload,
-    ExportCarReq, FirehoseDeliverReq, FirehoseFrameDto, FirehoseReplayReq, GetBlobMetaReq,
-    GetCommitReq, GetReservationReq, HttpFetchRequestDto, ListBlobsReq, ListNotifyTargetsReq,
-    ListPrivateOpsReq, ListRecordsQueryDto, ListSocialEntriesReq, LookupObjectsReq,
-    MarkOutboxDeliveredReq, OutboxEntryDto, OutboxPendingReq, OwnerStorageBytesReq, PackMetaDto,
-    PresignRequestDto, PrivateOpsPageDto, PushCommitResultDto, PushCommitTxDto, PutOptionsDto,
-    R2StreamSpec, RecordCommitResultDto, RecordCommitTxDto, RecordKeyReq, RecordLfsObjectReq,
+    CompactionSwapTxDto, ComputeReadResultDto, DeleteLfsObjectReq, EmptyPayload, ExportCarReq,
+    FirehoseDeliverReq, FirehoseFrameDto, FirehoseReplayReq, GetBlobMetaReq, GetCommitReq,
+    GetReservationReq, HttpFetchRequestDto, ListBlobsReq, ListNotifyTargetsReq, ListPrivateOpsReq,
+    ListRecordsQueryDto, ListSocialEntriesReq, LookupObjectsReq, MarkOutboxDeliveredReq,
+    OutboxEntryDto, OutboxPendingReq, OwnerStorageBytesReq, PackMetaDto, PresignRequestDto,
+    PrivateOpsPageDto, PushCommitResultDto, PushCommitTxDto, PutOptionsDto, R2StreamSpec,
+    RecordCommitResultDto, RecordCommitTxDto, RecordKeyReq, RecordLfsObjectReq,
     RedeemInviteCodeReq, RegistryDidReq, RegistryGetByNameReq, RegistryListReposReq,
     RegistryUpdateRepoReq, RepoPatchDto, RevokeExpiredLeasesReq, RpcEnvelope,
     ScheduleCompactionReq, SignedAtCommitDto, SocialStandingReq, StoredBlobMetaDto,
@@ -785,6 +785,13 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
             Ok(())
         })
     }
+
+    fn export_git_snapshot<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+    ) -> BoxFuture<'a, Result<RepoGitSnapshot, PortError>> {
+        Box::pin(async move { self.call(repo, "exportGitSnapshot", &EmptyPayload {}).await })
+    }
 }
 
 /// [`RegistryStore`] adapter dispatching calls over `HostBridge::registry_rpc`.
@@ -1090,12 +1097,9 @@ impl<B: HostBridge> ComputeOffload for BridgeComputeOffload<B> {
 
     fn run_compaction<'a>(
         &'a self,
-        repo: &'a RepoDid,
+        req: CompactionRequest,
     ) -> BoxFuture<'a, Result<CompactionSummary, PortError>> {
-        Box::pin(async move {
-            self.call("runCompaction", &ComputeCompactReq { repo_did: repo })
-                .await
-        })
+        Box::pin(async move { self.call("runCompaction", &req).await })
     }
 
     fn run_heavy_read<'a>(

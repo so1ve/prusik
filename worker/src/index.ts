@@ -1,16 +1,28 @@
 import { createHostBridge } from "./bridge.js";
 import { ComputeContainer } from "./compute-container.js";
 import { buildKnotConfig, requireSigningKeyHex } from "./config.js";
+import { PortBridgeError } from "./errors.js";
 import { FirehoseDO } from "./firehose-do.js";
-import { forwardStreamingReceivePack, isComputeOffloadEnabled } from "./offload.js";
+import {
+  dispatchStreamingReceivePack,
+  isComputeOffloadEnabled,
+  readBoundedOrSpillStream,
+} from "./offload.js";
 import { handleNotifyQueue, type NotifyWriteQueueMessage } from "./queue.js";
 import { RepoDO } from "./repo-do.js";
-import type { R2StreamSpec, WasmHttpRequest } from "./types.js";
-import { wasmHandleHttp, wasmParseFirehoseCursor } from "./wasm-runtime.js";
+import type { HostBridge, R2StreamSpec, WasmHttpRequest } from "./types.js";
+import {
+  wasmCommitStreamingReceivePack,
+  wasmHandleHttp,
+  wasmParseFirehoseCursor,
+  wasmPrepareStreamingReceivePack,
+  type WasmHttpResponse,
+} from "./wasm-runtime.js";
 
 export { ComputeContainer, FirehoseDO, RepoDO };
 
 const MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024;
+const TEXT_DECODER = new TextDecoder();
 
 function isPublicImmutableCacheControl(headerValue: string | null): boolean {
   if (!headerValue) {
@@ -42,26 +54,12 @@ function jsonError(status: number, error: string, message: string, hasAuth: bool
   return Response.json({ error, message }, { status, headers });
 }
 
-function safeDecodeSegment(segment: string): string {
-  try {
-    return decodeURIComponent(segment);
-  } catch {
-    return segment;
-  }
-}
-
-function parseReceivePackRoute(pathname: string): { prefix: string; shardKey: string } | null {
+function isReceivePackRoute(pathname: string): boolean {
   const segs = pathname.replace(/^\/+/, "").split("/");
-  if (segs.length === 2 && segs[0] && segs[1] === "git-receive-pack") {
-    return { prefix: `/${segs[0]}`, shardKey: safeDecodeSegment(segs[0]) };
-  }
-  if (segs.length === 3 && segs[0] && segs[1] && segs[2] === "git-receive-pack") {
-    return {
-      prefix: `/${segs[0]}/${segs[1]}`,
-      shardKey: `${safeDecodeSegment(segs[0])}/${safeDecodeSegment(segs[1])}`,
-    };
-  }
-  return null;
+  return (
+    (segs.length === 2 && Boolean(segs[0]) && segs[1] === "git-receive-pack") ||
+    (segs.length === 3 && Boolean(segs[0]) && Boolean(segs[1]) && segs[2] === "git-receive-pack")
+  );
 }
 
 function parseContentLength(req: Request): number | null {
@@ -122,6 +120,119 @@ function buildWasmResponseHeaders(headersJson: string): Headers {
     respHeaders.append(name, value);
   }
   return respHeaders;
+}
+
+function buildWasmResponse(outcome: WasmHttpResponse, omitBody = false): Response {
+  const respHeaders = buildWasmResponseHeaders(outcome.headersJson);
+  const body =
+    omitBody || isNullBodyStatus(outcome.status) || outcome.body.byteLength === 0
+      ? null
+      : outcome.body;
+  return new Response(body, {
+    status: outcome.status,
+    headers: respHeaders,
+  });
+}
+
+async function handleStreamingReceivePack(
+  env: Env,
+  wasmReq: WasmHttpRequest,
+  bodyStream: ReadableStream<Uint8Array> | null,
+  contentEncoding: string | null,
+  configJson: string,
+  signingKeyHex: string,
+  bridge: HostBridge,
+  hasAuth: boolean,
+): Promise<Response> {
+  const reqJson = JSON.stringify(wasmReq);
+
+  // 1. Authenticate & check push ACLs via WASM FIRST (zero container wakeup
+  //    or R2 writes on 401/403/404/405).
+  const prepared = await wasmPrepareStreamingReceivePack(
+    reqJson,
+    configJson,
+    signingKeyHex,
+    bridge,
+  );
+  if (!prepared.ok) {
+    await bodyStream?.cancel().catch(() => {});
+    return buildWasmResponse(prepared.response);
+  }
+
+  const { plan } = prepared;
+  try {
+    // 2. Stream packfile body directly to stateless `/_internal/compute/receive-pack`.
+    let computeResp: Response;
+    try {
+      computeResp = await dispatchStreamingReceivePack(env, plan, bodyStream, contentEncoding);
+    } catch (err) {
+      if (err instanceof PortBridgeError) {
+        if (err.code === "timeout") {
+          return jsonError(504, "GatewayTimeout", err.message, hasAuth);
+        }
+        if (err.code === "unavailable" || err.code === "unauthorized" || err.code === "unsupported") {
+          return jsonError(503, "Unavailable", err.message, hasAuth);
+        }
+        return jsonError(502, "BadGateway", err.message, hasAuth);
+      }
+      throw err;
+    }
+
+    if (!computeResp.ok) {
+      const errBytes = new Uint8Array(await computeResp.arrayBuffer());
+      const preview = TEXT_DECODER.decode(errBytes).trim().slice(0, 256);
+      if (computeResp.status === 413) {
+        return jsonError(
+          413,
+          "RequestTooLarge",
+          preview || "receive-pack body exceeds limit",
+          hasAuth,
+        );
+      }
+      if (computeResp.status === 400 || computeResp.status === 422) {
+        return jsonError(
+          400,
+          "InvalidRequest",
+          preview || "invalid receive-pack request",
+          hasAuth,
+        );
+      }
+      if (computeResp.status === 503 || computeResp.status === 504) {
+        return jsonError(503, "Unavailable", preview || "compute offload unavailable", hasAuth);
+      }
+      return jsonError(
+        502,
+        "ComputeOffloadError",
+        preview || `compute offload failed with HTTP ${computeResp.status}`,
+        hasAuth,
+      );
+    }
+
+    const offloadedJson = await computeResp.text();
+
+    // 3. Re-verify ACLs/quota and atomically commit refs/pack/objects/commits +
+    //    ATProto pushEvent/Firehose into authoritative RepoDO.
+    const commitOutcome = await wasmCommitStreamingReceivePack(
+      reqJson,
+      offloadedJson,
+      configJson,
+      signingKeyHex,
+      bridge,
+    );
+    return buildWasmResponse(commitOutcome);
+  } finally {
+    // Always best-effort delete the staged R2 snapshot regardless of outcome.
+    await env.OBJECTS.delete(plan.snapshot_key).catch((err) => {
+      console.error(
+        JSON.stringify({
+          event: "streaming_receive_pack_snapshot_cleanup_failed",
+          repo: plan.repo_did,
+          snapshot_key: plan.snapshot_key,
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    });
+  }
 }
 
 // ATProto Firehose WebSocket endpoint: validate cursor via WASM and forward
@@ -194,40 +305,6 @@ async function handleRequest(
   const signingKeyHex = requireSigningKeyHex(env);
   const bridge = createHostBridge(env);
 
-  // Giant `git-receive-pack` bodies exceeding Worker isolate RAM cap: verify
-  // push authorization via WASM (`info/refs?service=git-receive-pack`, zero
-  // duplicated auth in TS) and stream the body directly to the configured
-  // compute offload backend (`COMPUTE_OFFLOAD_URL` or `COMPUTE_CONTAINER`).
-  if (method === "POST" && isComputeOffloadEnabled(env)) {
-    const receivePack = parseReceivePackRoute(url.pathname);
-    const declaredLen = parseContentLength(request);
-    if (receivePack !== null && declaredLen !== null && declaredLen > MAX_REQUEST_BODY_BYTES) {
-      const authProbeReq: WasmHttpRequest = {
-        method: "GET",
-        path: `${receivePack.prefix}/info/refs`,
-        query: "service=git-receive-pack",
-        headers: reqHeaders,
-      };
-      const authOutcome = await wasmHandleHttp(
-        JSON.stringify(authProbeReq),
-        new Uint8Array(0),
-        configJson,
-        signingKeyHex,
-        bridge,
-      );
-      if (authOutcome.status !== 200) {
-        await request.body?.cancel();
-        const authHeaders = buildWasmResponseHeaders(authOutcome.headersJson);
-        const body =
-          isNullBodyStatus(authOutcome.status) || authOutcome.body.byteLength === 0
-            ? null
-            : authOutcome.body;
-        return new Response(body, { status: authOutcome.status, headers: authHeaders });
-      }
-      return forwardStreamingReceivePack(env, request, receivePack.shardKey);
-    }
-  }
-
   const wasmReq: WasmHttpRequest = {
     method,
     path: url.pathname,
@@ -238,6 +315,51 @@ async function handleRequest(
   let reqBody: Uint8Array;
   if (method === "GET" || method === "HEAD" || method === "OPTIONS") {
     reqBody = new Uint8Array(0);
+  } else if (method === "POST" && isComputeOffloadEnabled(env) && isReceivePackRoute(url.pathname)) {
+    const declaredLen = parseContentLength(request);
+    if (declaredLen !== null && declaredLen > MAX_REQUEST_BODY_BYTES) {
+      return handleStreamingReceivePack(
+        env,
+        wasmReq,
+        request.body,
+        request.headers.get("Content-Encoding"),
+        configJson,
+        signingKeyHex,
+        bridge,
+        hasAuth,
+      );
+    }
+    if (declaredLen === null) {
+      // Chunked Transfer-Encoding (used by real `git` for packs > 1 MiB):
+      // stay on the normal WASM path for bodies within `MAX_REQUEST_BODY_BYTES`
+      // so small pushes never wake compute; spill seamlessly to streaming
+      // compute if the body overflows `MAX_REQUEST_BODY_BYTES`.
+      const bodyResult = await readBoundedOrSpillStream(request.body, MAX_REQUEST_BODY_BYTES);
+      if (bodyResult.kind === "spilled") {
+        return handleStreamingReceivePack(
+          env,
+          wasmReq,
+          bodyResult.stream,
+          request.headers.get("Content-Encoding"),
+          configJson,
+          signingKeyHex,
+          bridge,
+          hasAuth,
+        );
+      }
+      reqBody = bodyResult.bytes;
+    } else {
+      const bounded = await readBoundedRequestBody(request, MAX_REQUEST_BODY_BYTES);
+      if (bounded === null) {
+        return jsonError(
+          413,
+          "RequestTooLarge",
+          `request body exceeds limit of ${MAX_REQUEST_BODY_BYTES} bytes`,
+          hasAuth,
+        );
+      }
+      reqBody = bounded;
+    }
   } else {
     const bounded = await readBoundedRequestBody(request, MAX_REQUEST_BODY_BYTES);
     if (bounded === null) {
@@ -259,10 +381,9 @@ async function handleRequest(
     bridge,
   );
 
-  const respHeaders = buildWasmResponseHeaders(outcome.headersJson);
-
   let response: Response;
   if (outcome.r2StreamJson && method !== "HEAD" && !isNullBodyStatus(outcome.status)) {
+    const respHeaders = buildWasmResponseHeaders(outcome.headersJson);
     const spec = JSON.parse(outcome.r2StreamJson) as R2StreamSpec;
     const obj =
       spec.offset !== undefined && spec.length !== undefined
@@ -281,14 +402,7 @@ async function handleRequest(
       headers: respHeaders,
     });
   } else {
-    const body =
-      method === "HEAD" || isNullBodyStatus(outcome.status) || outcome.body.byteLength === 0
-        ? null
-        : outcome.body;
-    response = new Response(body, {
-      status: outcome.status,
-      headers: respHeaders,
-    });
+    response = buildWasmResponse(outcome, method === "HEAD");
   }
 
   if (

@@ -1,12 +1,18 @@
-import type { CompactionSummaryDto, HostBridge } from "./types.js";
+import type {
+  CompactionSummaryDto,
+  HostBridge,
+  StreamingReceivePackPlanDto,
+} from "./types.js";
 import {
   build_car,
+  commit_streaming_receive_pack,
   flush_repo_outbox,
   handle_http,
   initSync,
   make_error_frame,
   make_info_frame,
   parse_firehose_cursor,
+  prepare_streaming_receive_pack,
   run_repo_compaction,
   stamp_firehose_frame,
 } from "./wasm-pkg/prusik_wasm.js";
@@ -22,6 +28,10 @@ export interface WasmHttpResponse {
   body: Uint8Array;
   r2StreamJson?: string;
 }
+
+export type WasmPrepareStreamingResult =
+  | { ok: true; plan: StreamingReceivePackPlanDto }
+  | { ok: false; response: WasmHttpResponse };
 
 export async function wasmHandleHttp(
   reqJson: string,
@@ -61,6 +71,48 @@ export async function wasmRunRepoCompaction(
     bridge,
   )) as string;
   return JSON.parse(json) as CompactionSummaryDto;
+}
+
+export async function wasmPrepareStreamingReceivePack(
+  reqJson: string,
+  configJson: string,
+  signingKeyHex: string,
+  bridge: HostBridge,
+): Promise<WasmPrepareStreamingResult> {
+  const raw = (await prepare_streaming_receive_pack(
+    reqJson,
+    configJson,
+    signingKeyHex,
+    bridge,
+  )) as
+    | { ok: true; planJson: string }
+    | { ok: false; response: WasmHttpResponse };
+  if (raw.ok) {
+    return {
+      ok: true,
+      plan: JSON.parse(raw.planJson) as StreamingReceivePackPlanDto,
+    };
+  }
+  return {
+    ok: false,
+    response: raw.response,
+  };
+}
+
+export async function wasmCommitStreamingReceivePack(
+  reqJson: string,
+  offloadedJson: string,
+  configJson: string,
+  signingKeyHex: string,
+  bridge: HostBridge,
+): Promise<WasmHttpResponse> {
+  return (await commit_streaming_receive_pack(
+    reqJson,
+    offloadedJson,
+    configJson,
+    signingKeyHex,
+    bridge,
+  )) as WasmHttpResponse;
 }
 
 export function wasmBuildCar(

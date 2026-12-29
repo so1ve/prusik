@@ -1385,11 +1385,6 @@ pub struct UpdateRepoStorageBytesReq<'a> {
     pub total_bytes: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct ComputeCompactReq<'a> {
-    pub repo_did: &'a RepoDid,
-}
-
 /// Base64-encoded binary payload returned by `computeRpc("runHeavyRead", ...)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComputeReadResultDto {

@@ -1,10 +1,11 @@
 import { bytesToBase64 } from "./encoding.js";
 import { PortBridgeError, errorToPortDto, type PortErrorDto } from "./errors.js";
 import { assertAllowedOutboundUrl } from "./ssrf.js";
-import type { RpcEnvelope } from "./types.js";
+import type { RpcEnvelope, StreamingReceivePackPlanDto } from "./types.js";
 
 const DEFAULT_COMPUTE_TIMEOUT_MS = 290_000;
 const TEXT_DECODER = new TextDecoder();
+const STREAMING_RECEIVE_PACK_ENDPOINT = "/_internal/compute/receive-pack";
 
 const COMPUTE_ENDPOINTS: Record<string, string> = {
   ingestHeavyPack: "/_internal/compute/ingest-pack",
@@ -267,61 +268,191 @@ export async function handleComputeRpc(
   }
 }
 
+export type BoundedOrSpillBody =
+  | { kind: "buffered"; bytes: Uint8Array }
+  | { kind: "spilled"; stream: ReadableStream<Uint8Array> };
+
 /**
- * Streams a giant, already-authorized HTTP `git-receive-pack` request directly
- * to the configured compute offload backend (`COMPUTE_OFFLOAD_URL` or
- * `COMPUTE_CONTAINER`) without buffering the full packfile in Worker memory.
+ * Reads up to `maxBytes` from `body`. If the stream ends within `maxBytes`,
+ * returns the concatenated `Uint8Array`. As soon as incoming bytes exceed
+ * `maxBytes`, stops buffering and returns a `ReadableStream` that replays the
+ * buffered prefix followed by the unread remainder of `body` without buffering
+ * any further bytes in Worker memory.
  */
-export async function forwardStreamingReceivePack(
-  env: Env,
-  request: Request,
-  shardKey: string,
-): Promise<Response> {
-  const incomingUrl = new URL(request.url);
-  const forwardHeaders = new Headers();
-  for (const name of [
-    "authorization",
-    "content-type",
-    "content-encoding",
-    "content-length",
-    "git-protocol",
-    "user-agent",
-  ]) {
-    const val = request.headers.get(name);
-    if (val !== null) {
-      forwardHeaders.set(name, val);
-    }
+export async function readBoundedOrSpillStream(
+  body: ReadableStream<Uint8Array> | null,
+  maxBytes: number,
+): Promise<BoundedOrSpillBody> {
+  if (!body) {
+    return { kind: "buffered", bytes: new Uint8Array(0) };
   }
-  forwardHeaders.set("X-Prusik-Compute-Offload", "1");
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let spilled = false;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (value && value.byteLength > 0) {
+        chunks.push(value);
+        total += value.byteLength;
+        if (total > maxBytes) {
+          spilled = true;
+          break;
+        }
+      }
+    }
+  } catch (err) {
+    reader.releaseLock();
+    throw err;
+  }
+
+  if (!spilled) {
+    reader.releaseLock();
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return { kind: "buffered", bytes: out };
+  }
+
+  let prefixIdx = 0;
+  let readerReleased = false;
+  const releaseReader = (): void => {
+    if (!readerReleased) {
+      readerReleased = true;
+      reader.releaseLock();
+    }
+  };
+
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (prefixIdx < chunks.length) {
+        const chunk = chunks[prefixIdx]!;
+        chunks[prefixIdx] = new Uint8Array(0);
+        prefixIdx++;
+        controller.enqueue(chunk);
+        return;
+      }
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) {
+            releaseReader();
+            controller.close();
+            return;
+          }
+          if (value && value.byteLength > 0) {
+            controller.enqueue(value);
+            return;
+          }
+        }
+      } catch (err) {
+        releaseReader();
+        controller.error(err);
+      }
+    },
+    async cancel(reason) {
+      chunks.length = 0;
+      if (!readerReleased) {
+        try {
+          await reader.cancel(reason);
+        } finally {
+          releaseReader();
+        }
+      }
+    },
+  });
+
+  return { kind: "spilled", stream };
+}
+
+/**
+ * Streams an incoming `git-receive-pack` body to the stateless compute endpoint
+ * `POST /_internal/compute/receive-pack` on `COMPUTE_OFFLOAD_URL` (requiring
+ * `COMPUTE_OFFLOAD_SECRET` Bearer auth + SSRF guard) or `COMPUTE_CONTAINER`
+ * sharded by canonical `plan.repo_did`.
+ */
+export async function dispatchStreamingReceivePack(
+  env: Env,
+  plan: StreamingReceivePackPlanDto,
+  bodyStream: ReadableStream<Uint8Array> | null,
+  contentEncoding: string | null,
+): Promise<Response> {
+  const secret = resolveComputeSecret(env);
+  const headers = new Headers({
+    "Content-Type": "application/x-git-receive-pack-request",
+    "X-Prusik-Repo-Did": plan.repo_did,
+    "X-Prusik-Object-Format": plan.object_format,
+    "X-Prusik-Snapshot-Key": plan.snapshot_key,
+    "X-Prusik-Limits": JSON.stringify(plan.limits),
+  });
+  if (secret !== null) {
+    headers.set("Authorization", `Bearer ${secret}`);
+  }
+  const trimmedEncoding = contentEncoding?.trim();
+  if (trimmedEncoding && trimmedEncoding.length > 0) {
+    headers.set("Content-Encoding", trimmedEncoding);
+  }
 
   const externalUrl = resolveComputeOffloadUrl(env);
   if (externalUrl !== null) {
+    if (secret === null) {
+      await bodyStream?.cancel().catch(() => {});
+      throw new PortBridgeError(
+        "unauthorized",
+        "COMPUTE_OFFLOAD_SECRET must be configured when COMPUTE_OFFLOAD_URL is set",
+      );
+    }
     const allowLoopback = env.ALLOW_INSECURE_LOOPBACK_FETCH === "true";
-    const targetUrl = joinBaseUrlPath(externalUrl, incomingUrl.pathname, allowLoopback);
-    const targetWithQuery = incomingUrl.search ? `${targetUrl}${incomingUrl.search}` : targetUrl;
-    return fetch(targetWithQuery, {
-      method: "POST",
-      headers: forwardHeaders,
-      body: request.body,
-      redirect: "manual",
-      signal: AbortSignal.timeout(DEFAULT_COMPUTE_TIMEOUT_MS),
-    });
+    let targetUrl: string;
+    try {
+      targetUrl = joinBaseUrlPath(externalUrl, STREAMING_RECEIVE_PACK_ENDPOINT, allowLoopback);
+    } catch (err) {
+      await bodyStream?.cancel().catch(() => {});
+      throw err;
+    }
+    try {
+      return await fetch(targetUrl, {
+        method: "POST",
+        headers,
+        body: bodyStream ?? new Uint8Array(0),
+        redirect: "manual",
+        signal: AbortSignal.timeout(DEFAULT_COMPUTE_TIMEOUT_MS),
+      });
+    } catch (err) {
+      if (err instanceof DOMException && (err.name === "TimeoutError" || err.name === "AbortError")) {
+        throw PortBridgeError.timeout(`compute receive-pack request timed out: ${err.message}`);
+      }
+      throw PortBridgeError.unavailable(
+        `compute receive-pack request failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   if (env.COMPUTE_CONTAINER !== undefined) {
-    const stub = env.COMPUTE_CONTAINER.getByName(shardKey);
-    const containerUrl = `http://container${incomingUrl.pathname}${incomingUrl.search}`;
-    return stub.fetch(
-      new Request(containerUrl, {
-        method: "POST",
-        headers: forwardHeaders,
-        body: request.body,
-      }),
-    );
+    const stub = env.COMPUTE_CONTAINER.getByName(plan.repo_did);
+    try {
+      return await stub.fetch(
+        new Request(`http://container${STREAMING_RECEIVE_PACK_ENDPOINT}`, {
+          method: "POST",
+          headers,
+          body: bodyStream ?? new Uint8Array(0),
+        }),
+      );
+    } catch (err) {
+      throw PortBridgeError.unavailable(
+        `Cloudflare Container receive-pack call failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
-  return Response.json(
-    { error: "Unavailable", message: "compute offload is not configured" },
-    { status: 503 },
-  );
+  await bodyStream?.cancel().catch(() => {});
+  throw PortBridgeError.unsupported("compute offload is not configured");
 }

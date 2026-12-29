@@ -7,7 +7,6 @@ import type {
   WasmKnotConfig,
 } from "./types.js";
 
-const OFFLOAD_MAX_PACK_BYTES = 64 * 1024 * 1024;
 const DEFAULT_MIN_L0_PACKS = 16;
 const DEFAULT_MAX_L0_BYTES = 32 * 1024 * 1024;
 const DEFAULT_RETIRE_GRACE_SECS = 900;
@@ -99,11 +98,6 @@ export function buildKnotConfig(env: Env): WasmKnotConfig {
       retire_grace_secs: retireGraceSecs ?? DEFAULT_RETIRE_GRACE_SECS,
     };
     config.compaction_policy = policy;
-  }
-  if (offloadEnabled) {
-    // Allow heavy packs above the 8 MiB WASM fast-path ceiling to reach
-    // `ComputeOffload::ingest_heavy_pack` up to the Worker request cap.
-    config.pack_limits = { max_pack_bytes: OFFLOAD_MAX_PACK_BYTES };
   }
 
   return config;

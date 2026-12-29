@@ -18,8 +18,8 @@ use cid::Cid;
 use http::{HeaderValue, Method, StatusCode, header};
 use js_sys::Promise;
 use prusik_atproto::K256Signer;
-use prusik_core::{CoreRequest, KnotService};
-use prusik_ports::ComputeOffload;
+use prusik_core::{CoreRequest, KnotService, StreamingReceivePackPlan};
+use prusik_ports::{ComputeOffload, OffloadedReceivePackResult};
 use prusik_types::{RecordCid, RepoDid, decode_hex};
 use wasm_bindgen::JsValue;
 use wasm_bindgen::prelude::wasm_bindgen;
@@ -42,6 +42,19 @@ pub struct WasmHttpOutcome {
     pub headers_json: String,
     pub body: Vec<u8>,
     pub r2_stream_json: Option<String>,
+}
+
+/// Result produced by [`execute_prepare_streaming_receive_pack`] before JS
+/// object marshalling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WasmPrepareStreamingOutcome {
+    /// Pusher is authorized and a consistent `RepoGitSnapshot` has been staged
+    /// in R2; ready to stream the request body to
+    /// `POST /_internal/compute/receive-pack`.
+    Ready(StreamingReceivePackPlan),
+    /// Request was rejected before waking compute or writing to R2; return this
+    /// HTTP response directly to the client.
+    Rejected(WasmHttpOutcome),
 }
 
 /// Parses a 32-byte lowercase/uppercase hex secp256k1 private key into a
@@ -219,6 +232,69 @@ pub async fn execute_run_compaction<B: HostBridge>(
         .map_err(|err| err.to_string())?;
     serde_json::to_string(&summary)
         .map_err(|err| format!("failed to serialize CompactionSummary: {err}"))
+}
+
+/// Pure-Rust streaming receive-pack preflight backing
+/// [`prepare_streaming_receive_pack`].
+pub async fn execute_prepare_streaming_receive_pack<B: HostBridge>(
+    req_json: &str,
+    config_json: &str,
+    signing_key_hex: &str,
+    bridge: Arc<B>,
+) -> Result<WasmPrepareStreamingOutcome, String> {
+    let wasm_req: WasmHttpRequest =
+        serde_json::from_str(req_json).map_err(|err| format!("invalid req_json: {err}"))?;
+    let core_req = wasm_req.into_core_request(Vec::new())?;
+    let (service, _) = build_service(
+        config_json,
+        signing_key_hex,
+        bridge,
+        StreamDeferralMode::None,
+    )?;
+    match service.prepare_streaming_receive_pack(core_req).await {
+        Ok(plan) => Ok(WasmPrepareStreamingOutcome::Ready(plan)),
+        Err(resp) => {
+            let headers_json = serialize_headers_json(&resp.headers)?;
+            Ok(WasmPrepareStreamingOutcome::Rejected(WasmHttpOutcome {
+                status: resp.status.as_u16(),
+                headers_json,
+                body: resp.body.to_vec(),
+                r2_stream_json: None,
+            }))
+        }
+    }
+}
+
+/// Pure-Rust streaming receive-pack atomic commit backing
+/// [`commit_streaming_receive_pack`].
+pub async fn execute_commit_streaming_receive_pack<B: HostBridge>(
+    req_json: &str,
+    offloaded_json: &str,
+    config_json: &str,
+    signing_key_hex: &str,
+    bridge: Arc<B>,
+) -> Result<WasmHttpOutcome, String> {
+    let wasm_req: WasmHttpRequest =
+        serde_json::from_str(req_json).map_err(|err| format!("invalid req_json: {err}"))?;
+    let core_req = wasm_req.into_core_request(Vec::new())?;
+    let offloaded: OffloadedReceivePackResult = serde_json::from_str(offloaded_json)
+        .map_err(|err| format!("invalid offloaded_json: {err}"))?;
+    let (service, _) = build_service(
+        config_json,
+        signing_key_hex,
+        bridge,
+        StreamDeferralMode::None,
+    )?;
+    let resp = service
+        .commit_streaming_receive_pack(core_req, offloaded)
+        .await;
+    let headers_json = serialize_headers_json(&resp.headers)?;
+    Ok(WasmHttpOutcome {
+        status: resp.status.as_u16(),
+        headers_json,
+        body: resp.body.to_vec(),
+        r2_stream_json: None,
+    })
 }
 
 /// Pure-Rust CAR v1 MST builder backing [`build_car`].
@@ -441,6 +517,120 @@ pub fn run_repo_compaction(
         future_to_promise(async {
             Err(JsValue::from_str(
                 "run_repo_compaction JS entrypoint is only supported on wasm32",
+            ))
+        })
+    }
+}
+
+/// Authenticates a streaming `POST /{repo}/git-receive-pack` request, verifies
+/// push authorization, exports `RepoGitSnapshot` from `RepoDO`, and stages it
+/// to R2 at `staging/snapshots/<repo_did>/<tid>.json`.
+///
+/// Resolves to either:
+/// - `{ ok: true, planJson: string }` (JSON-encoded
+///   `StreamingReceivePackPlan`), or
+/// - `{ ok: false, response: { status, headersJson, body } }` (when rejected).
+#[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)]
+pub fn prepare_streaming_receive_pack(
+    req_json: String,
+    config_json: String,
+    signing_key_hex: String,
+    bridge: JsValue,
+) -> Promise {
+    #[cfg(target_arch = "wasm32")]
+    {
+        future_to_promise(async move {
+            let js_bridge = Arc::new(
+                crate::bridge::JsHostBridge::new(bridge).map_err(|err| to_js_error(&err))?,
+            );
+            let outcome = execute_prepare_streaming_receive_pack(
+                &req_json,
+                &config_json,
+                &signing_key_hex,
+                js_bridge,
+            )
+            .await
+            .map_err(|err| to_js_error(&err))?;
+            let obj = js_sys::Object::new();
+            match outcome {
+                WasmPrepareStreamingOutcome::Ready(plan) => {
+                    let plan_json = serde_json::to_string(&plan)
+                        .map_err(|err| to_js_error(&format!("failed to serialize plan: {err}")))?;
+                    js_sys::Reflect::set(&obj, &JsValue::from_str("ok"), &JsValue::TRUE)?;
+                    js_sys::Reflect::set(
+                        &obj,
+                        &JsValue::from_str("planJson"),
+                        &JsValue::from_str(&plan_json),
+                    )?;
+                }
+                WasmPrepareStreamingOutcome::Rejected(resp) => {
+                    js_sys::Reflect::set(&obj, &JsValue::from_str("ok"), &JsValue::FALSE)?;
+                    js_sys::Reflect::set(
+                        &obj,
+                        &JsValue::from_str("response"),
+                        &outcome_to_js(resp)?,
+                    )?;
+                }
+            }
+            Ok(obj.into())
+        })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (req_json, config_json, signing_key_hex, bridge);
+        future_to_promise(async {
+            Err(JsValue::from_str(
+                "prepare_streaming_receive_pack JS entrypoint is only supported on wasm32",
+            ))
+        })
+    }
+}
+
+/// Atomically commits an offloaded streaming `git-receive-pack` result
+/// (`OffloadedReceivePackResult` JSON) into `RepoDO` after re-verifying push
+/// authorization, ref ACLs, and storage quota.
+///
+/// Resolves to `{ status: number, headersJson: string, body: Uint8Array }`.
+#[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)]
+pub fn commit_streaming_receive_pack(
+    req_json: String,
+    offloaded_json: String,
+    config_json: String,
+    signing_key_hex: String,
+    bridge: JsValue,
+) -> Promise {
+    #[cfg(target_arch = "wasm32")]
+    {
+        future_to_promise(async move {
+            let js_bridge = Arc::new(
+                crate::bridge::JsHostBridge::new(bridge).map_err(|err| to_js_error(&err))?,
+            );
+            let outcome = execute_commit_streaming_receive_pack(
+                &req_json,
+                &offloaded_json,
+                &config_json,
+                &signing_key_hex,
+                js_bridge,
+            )
+            .await
+            .map_err(|err| to_js_error(&err))?;
+            outcome_to_js(outcome)
+        })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (
+            req_json,
+            offloaded_json,
+            config_json,
+            signing_key_hex,
+            bridge,
+        );
+        future_to_promise(async {
+            Err(JsValue::from_str(
+                "commit_streaming_receive_pack JS entrypoint is only supported on wasm32",
             ))
         })
     }

@@ -11,8 +11,8 @@ use prusik_ports::{
     CompactionSwapTx, HandoverRecord, HostedRepo, ImportState, ListRecordsQuery, OutboxEntry,
     PackLocation, PackMeta, PackState, PortError, PrivateOp, PrivateOpsPage, PushCommitResult,
     PushCommitTx, RecordCommitResult, RecordCommitTx, RecordWrite, RecordWriteKind, RefSnapshot,
-    RefUpdate, RepoMetaStore, RepoPatch, SignedAtCommit, SocialIndexEntry, SocialStanding,
-    SpaceLease, StoredBlobMeta, StoredRecord, SwapCondition,
+    RefUpdate, RepoGitSnapshot, RepoMetaStore, RepoPatch, SignedAtCommit, SocialIndexEntry,
+    SocialStanding, SpaceLease, StoredBlobMeta, StoredRecord, SwapCondition,
 };
 use prusik_types::{
     AccountDid, BlobCid, BranchName, ContributionPolicy, HandoverPhase, ImportStatusKind, KnotId,
@@ -2724,6 +2724,156 @@ impl RepoMetaStore for SqliteRepoMetaStore {
             .await
         })
     }
+
+    fn export_git_snapshot<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+    ) -> BoxFuture<'a, Result<RepoGitSnapshot, PortError>> {
+        let this = self.clone();
+        let repo = repo.clone();
+        Box::pin(async move {
+            let Some(conn) = this.get_or_open(&repo, false).await? else {
+                return Err(PortError::NotFound(repo.as_str().to_owned()));
+            };
+            spawn_db(conn, move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Deferred)
+                    .map_err(map_sql)?;
+                let meta = load_repo_meta_tx(&tx)?
+                    .ok_or_else(|| PortError::NotFound(repo.as_str().to_owned()))?;
+                let ref_snapshot = load_ref_snapshot_tx(&tx, meta.default_branch.clone())?;
+
+                let packs = {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT pack_id, level, byte_size, object_count, inline_bytes, state, retiring_at, created_at \
+                             FROM git_packs ORDER BY created_at ASC",
+                        )
+                        .map_err(map_sql)?;
+                    let rows = stmt
+                        .query_map([], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, i64>(1)?,
+                                row.get::<_, i64>(2)?,
+                                row.get::<_, i64>(3)?,
+                                row.get::<_, Option<Vec<u8>>>(4)?,
+                                row.get::<_, String>(5)?,
+                                row.get::<_, Option<i64>>(6)?,
+                                row.get::<_, i64>(7)?,
+                            ))
+                        })
+                        .map_err(map_sql)?;
+                    let mut out = Vec::new();
+                    for item in rows {
+                        let (
+                            pack_id,
+                            level,
+                            size,
+                            count,
+                            inline,
+                            state_str,
+                            retiring_at,
+                            created_at,
+                        ) = item.map_err(map_sql)?;
+                        let state = match state_str.as_str() {
+                            "active" => PackState::Active,
+                            "retiring" => PackState::Retiring {
+                                retiring_at_secs: retiring_at.unwrap_or(0),
+                            },
+                            other => {
+                                return Err(PortError::Corrupt(format!("bad pack state {other}")));
+                            }
+                        };
+                        out.push(PackMeta {
+                            pack_id,
+                            level: level as u8,
+                            byte_size: size as u64,
+                            object_count: count as u64,
+                            inline_bytes: inline.map(Bytes::from),
+                            state,
+                            created_at_secs: created_at,
+                        });
+                    }
+                    out
+                };
+
+                let objects = {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base \
+                             FROM git_objects ORDER BY pack_id ASC, pack_offset ASC",
+                        )
+                        .map_err(map_sql)?;
+                    let rows = stmt
+                        .query_map([], |row| {
+                            Ok((
+                                row.get::<_, Vec<u8>>(0)?,
+                                row.get::<_, i64>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, i64>(3)?,
+                                row.get::<_, i64>(4)?,
+                                row.get::<_, i64>(5)?,
+                                row.get::<_, Option<Vec<u8>>>(6)?,
+                            ))
+                        })
+                        .map_err(map_sql)?;
+                    let mut out = Vec::new();
+                    for item in rows {
+                        let (oid_bytes, kind_num, pack_id, offset, clen, ulen, base_bytes) =
+                            item.map_err(map_sql)?;
+                        let oid = Oid::from_bytes(&oid_bytes)
+                            .map_err(|e| PortError::Corrupt(e.to_string()))?;
+                        let kind = ObjectKind::from_u8(kind_num as u8).ok_or_else(|| {
+                            PortError::Corrupt(format!("bad object kind {kind_num}"))
+                        })?;
+                        let delta_base = base_bytes
+                            .as_deref()
+                            .map(Oid::from_bytes)
+                            .transpose()
+                            .map_err(|e| PortError::Corrupt(e.to_string()))?;
+                        out.push(PackLocation {
+                            oid,
+                            kind,
+                            pack_id,
+                            pack_offset: offset as u64,
+                            compressed_len: clen as u64,
+                            uncompressed_len: ulen as u64,
+                            delta_base,
+                        });
+                    }
+                    out
+                };
+
+                let commits = {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT oid, tree_oid, parents, author_time, committer_time, author_line, summary \
+                             FROM git_commits ORDER BY committer_time DESC, oid ASC",
+                        )
+                        .map_err(map_sql)?;
+                    let rows = stmt
+                        .query_map([], |row| Ok(decode_commit_row(row)))
+                        .map_err(map_sql)?;
+                    let mut out = Vec::new();
+                    for item in rows {
+                        out.push(item.map_err(map_sql)??);
+                    }
+                    out
+                };
+
+                Ok(RepoGitSnapshot {
+                    object_format: meta.object_format,
+                    default_branch: Some(meta.default_branch),
+                    refs: ref_snapshot.refs,
+                    packs,
+                    objects,
+                    commits,
+                })
+            })
+            .await
+        })
+    }
 }
 
 #[cfg(test)]
@@ -3614,5 +3764,23 @@ mod tests {
             1
         );
         assert_eq!(store.list_packs(&repo.did).await.unwrap().len(), 1);
+
+        // Export consistent Git snapshot capturing format, default branch,
+        // refs, active inline pack, surviving object location, and commits.
+        let snapshot = store.export_git_snapshot(&repo.did).await.unwrap();
+        assert_eq!(snapshot.object_format, repo.object_format);
+        assert_eq!(snapshot.default_branch.as_ref(), Some(&repo.default_branch));
+        assert_eq!(snapshot.packs.len(), 1);
+        assert_eq!(snapshot.packs[0].pack_id, "l1-compacted");
+        assert_eq!(
+            snapshot.packs[0].inline_bytes.as_deref(),
+            Some(b"PACK-L1".as_slice())
+        );
+        assert_eq!(snapshot.objects.len(), 1);
+        assert_eq!(snapshot.objects[0].oid, oid_keep);
+        assert_eq!(
+            snapshot.refs.get(&RefName::new("refs/heads/main").unwrap()),
+            Some(&oid_keep)
+        );
     }
 }

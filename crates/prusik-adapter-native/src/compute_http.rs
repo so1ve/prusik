@@ -1,12 +1,15 @@
 //! Internal HTTP compute-offload client ([`HttpComputeOffload`]) and Axum
 //! server handlers
-//! (`/_internal/compute/{ingest-pack,compact,read,remote-sync}`).
+//! (`/_internal/compute/{ingest-pack,receive-pack,compact,read,remote-sync}`).
 //!
 //! Powers split-compute topologies including Cloudflare Containers, Google
 //! Cloud Run, AWS Lambda, and self-hosted dedicated compute workers.
 
-use std::collections::{BTreeMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::fmt;
+use std::io::Read as _;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,25 +19,35 @@ use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use bytes::Bytes;
+use flate2::read::GzDecoder;
 use futures::TryStreamExt;
 use http::{HeaderMap, HeaderValue, StatusCode, header};
 use prusik_git::{
     CompactionPolicy, DeepenSpec, FetchFilter, GitError, PackBuildRequest, PackObjectReader,
-    RemoteAuth, build_pack, compact_packs, discover_remote_refs, fetch_remote_pack, ingest_pack,
-    pack_object_key,
+    ReceiveCaps, RefClassification, RemoteAuth, build_pack, compact_packs, discover_remote_refs,
+    fetch_remote_pack, ingest_pack, pack_object_key, parse_receive_pack_request,
 };
 use prusik_ports::{
-    BoxFuture, ByteStream, Clock, CompactionSummary, ComputeOffload, Entropy, HeavyIngestRequest,
-    HeavyReadKind, HeavyReadRequest, HttpClient, ObjectStore, PackState, PortError,
-    PreparedPackSummary, PutOptions, RegistryStore, RemoteSyncAuth, RemoteSyncRequest,
-    RemoteSyncSummary, RepoMetaStore,
+    BlobListPage, BoxFuture, ByteStream, Clock, CommitGraphPage, CommitGraphQuery, CommitHead,
+    CommitRow, CompactionRequest, CompactionSummary, ComputeOffload, Entropy, HeavyIngestRequest,
+    HeavyReadKind, HeavyReadRequest, HostedRepo, HttpClient, ListRecordsQuery, ObjectStore,
+    OffloadedReceivePackResult, OutboxEntry, PackLocation, PackMeta, PackState, PortError,
+    PreparedPackSummary, PrivateOpsPage, PushCommitResult, PushCommitTx, PutOptions,
+    ReceivePackCapsDto, RecordCommitResult, RecordCommitTx, RefSnapshot, RegistryStore,
+    RejectedRefCommand, RemoteSyncAuth, RemoteSyncRequest, RemoteSyncSummary, RepoGitSnapshot,
+    RepoMetaStore, RepoPatch, SignedAtCommit, SocialIndexEntry, SocialStanding, StoredBlobMeta,
+    StoredRecord,
 };
 use prusik_reads::{
     ArchiveFormat, GetArchiveParams, GetBlameParams, GetDiffParams, GitObjectReader, GitReadEngine,
     ReadsError,
 };
-use prusik_types::{ObjectKind, Oid, PackLimits, RefName, RepoDid, Tid, UnixSeconds, WireError};
-use serde::{Deserialize, Serialize};
+use prusik_types::{
+    AccountDid, BlobCid, BranchName, ContributionPolicy, ObjectFormat, ObjectKind, Oid, PackLimits,
+    RecordCollection, RecordRkey, RefName, RepoDid, RepoName, RepoRkey, Tid, UnixSeconds,
+    Visibility, WireError,
+};
+use serde::Serialize;
 use url::Url;
 
 type ComputeResult<T> = Result<T, Box<WireError>>;
@@ -46,17 +59,517 @@ fn map_wire<E: Into<WireError>>(err: E) -> Box<WireError> {
 const DEFAULT_INLINE_PACK_THRESHOLD_BYTES: u64 = 64 * 1024;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+const RECEIVE_PACK_PKT_HEADER_HEADROOM_BYTES: u64 = 64 * 1024;
 
-/// Request body accepted by `POST /_internal/compute/compact`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CompactRequest {
-    pub repo_did: RepoDid,
-    #[serde(default)]
-    pub extra_roots: Vec<Oid>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inline_threshold_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retire_grace_secs: Option<i64>,
+/// Header carrying the target repository DID on
+/// `POST /_internal/compute/receive-pack`.
+pub const HEADER_REPO_DID: &str = "x-prusik-repo-did";
+/// Header carrying the repository Git object format (`sha1` or `sha256`) on
+/// `POST /_internal/compute/receive-pack`.
+pub const HEADER_OBJECT_FORMAT: &str = "x-prusik-object-format";
+/// Optional header carrying the shared object-store key of a JSON-encoded
+/// [`RepoGitSnapshot`] on `POST /_internal/compute/receive-pack`.
+pub const HEADER_SNAPSHOT_KEY: &str = "x-prusik-snapshot-key";
+/// Optional header carrying JSON-encoded [`PackLimits`] on
+/// `POST /_internal/compute/receive-pack`.
+pub const HEADER_LIMITS: &str = "x-prusik-limits";
+
+/// Read-only in-memory [`RepoMetaStore`] constructed from a
+/// [`RepoGitSnapshot`], allowing compute workers to execute pack ingestion,
+/// compaction, and heavy reads statelessly against shared object storage with
+/// zero local SQLite state.
+struct SnapshotRepoMetaStore {
+    repo_did: RepoDid,
+    snapshot: RepoGitSnapshot,
+    default_branch: BranchName,
+    objects: HashMap<Oid, PackLocation>,
+    commits: HashMap<Oid, CommitRow>,
+}
+
+impl SnapshotRepoMetaStore {
+    fn new(repo_did: RepoDid, snapshot: RepoGitSnapshot) -> Self {
+        let default_branch = snapshot
+            .default_branch
+            .clone()
+            .unwrap_or_else(|| BranchName::new("main").expect("valid default branch"));
+        let mut objects = HashMap::with_capacity(snapshot.objects.len());
+        for loc in &snapshot.objects {
+            objects.insert(loc.oid, loc.clone());
+        }
+        let mut commits = HashMap::with_capacity(snapshot.commits.len());
+        for row in &snapshot.commits {
+            commits.insert(row.oid, row.clone());
+        }
+        Self {
+            repo_did,
+            snapshot,
+            default_branch,
+            objects,
+            commits,
+        }
+    }
+
+    fn readonly_unsupported() -> PortError {
+        PortError::Unsupported("SnapshotRepoMetaStore is read-only".into())
+    }
+}
+
+impl RepoMetaStore for SnapshotRepoMetaStore {
+    fn create_repo<'a>(&'a self, _repo: HostedRepo) -> BoxFuture<'a, Result<(), PortError>> {
+        Box::pin(async { Err(Self::readonly_unsupported()) })
+    }
+
+    fn get_repo<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+    ) -> BoxFuture<'a, Result<Option<HostedRepo>, PortError>> {
+        if repo != &self.repo_did {
+            return Box::pin(async { Ok(None) });
+        }
+        let synthetic = HostedRepo {
+            did: self.repo_did.clone(),
+            owner: AccountDid::new("did:plc:snapshot").expect("valid synthetic account did"),
+            rkey: RepoRkey::new("snapshot").expect("valid synthetic repo rkey"),
+            name: RepoName::new("snapshot").expect("valid synthetic repo name"),
+            object_format: self.snapshot.object_format,
+            visibility: Visibility::Public,
+            contribution_policy: ContributionPolicy::Anyone,
+            default_branch: self.default_branch.clone(),
+            description: None,
+            created_at_secs: 0,
+        };
+        Box::pin(async move { Ok(Some(synthetic)) })
+    }
+
+    fn update_repo<'a>(
+        &'a self,
+        _repo: &'a RepoDid,
+        _patch: RepoPatch,
+    ) -> BoxFuture<'a, Result<HostedRepo, PortError>> {
+        Box::pin(async { Err(Self::readonly_unsupported()) })
+    }
+
+    fn delete_repo<'a>(&'a self, _repo: &'a RepoDid) -> BoxFuture<'a, Result<(), PortError>> {
+        Box::pin(async { Err(Self::readonly_unsupported()) })
+    }
+
+    fn commit_push<'a>(
+        &'a self,
+        _repo: &'a RepoDid,
+        _tx: PushCommitTx,
+    ) -> BoxFuture<'a, Result<PushCommitResult, PortError>> {
+        Box::pin(async { Err(Self::readonly_unsupported()) })
+    }
+
+    fn commit_records<'a>(
+        &'a self,
+        _repo: &'a RepoDid,
+        _tx: RecordCommitTx,
+    ) -> BoxFuture<'a, Result<RecordCommitResult, PortError>> {
+        Box::pin(async { Err(Self::readonly_unsupported()) })
+    }
+
+    fn list_refs<'a>(&'a self, repo: &'a RepoDid) -> BoxFuture<'a, Result<RefSnapshot, PortError>> {
+        if repo != &self.repo_did {
+            return Box::pin(async move { Err(PortError::NotFound(repo.as_str().to_owned())) });
+        }
+        let snapshot = RefSnapshot {
+            default_branch: self.default_branch.clone(),
+            refs: self.snapshot.refs.clone(),
+        };
+        Box::pin(async move { Ok(snapshot) })
+    }
+
+    fn lookup_objects<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+        oids: &'a [Oid],
+    ) -> BoxFuture<'a, Result<Vec<Option<PackLocation>>, PortError>> {
+        if repo != &self.repo_did {
+            return Box::pin(async move { Err(PortError::NotFound(repo.as_str().to_owned())) });
+        }
+        let found = oids
+            .iter()
+            .map(|oid| self.objects.get(oid).cloned())
+            .collect();
+        Box::pin(async move { Ok(found) })
+    }
+
+    fn list_packs<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+    ) -> BoxFuture<'a, Result<Vec<PackMeta>, PortError>> {
+        if repo != &self.repo_did {
+            return Box::pin(async move { Err(PortError::NotFound(repo.as_str().to_owned())) });
+        }
+        let packs = self.snapshot.packs.clone();
+        Box::pin(async move { Ok(packs) })
+    }
+
+    fn get_commit<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+        oid: Oid,
+    ) -> BoxFuture<'a, Result<Option<CommitRow>, PortError>> {
+        if repo != &self.repo_did {
+            return Box::pin(async { Ok(None) });
+        }
+        let row = self.commits.get(&oid).cloned();
+        Box::pin(async move { Ok(row) })
+    }
+
+    fn query_commits<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+        query: CommitGraphQuery,
+    ) -> BoxFuture<'a, Result<CommitGraphPage, PortError>> {
+        if repo != &self.repo_did {
+            return Box::pin(async move { Err(PortError::NotFound(repo.as_str().to_owned())) });
+        }
+        let limit = query.limit.max(1) as usize;
+        let page = if let Some(tip) = query.tip {
+            let mut heap: BinaryHeap<(i64, Reverse<u64>, Oid)> = BinaryHeap::new();
+            let mut visited = HashSet::new();
+            let mut arrival = 0u64;
+            if let Some(first) = self.commits.get(&tip) {
+                visited.insert(first.oid);
+                arrival += 1;
+                heap.push((first.committer_time, Reverse(arrival), first.oid));
+            }
+            let mut past_cursor = query.cursor.is_none();
+            let mut collected = Vec::new();
+            while let Some((_, _, oid)) = heap.pop() {
+                let Some(row) = self.commits.get(&oid) else {
+                    continue;
+                };
+                for &parent in &row.parents {
+                    if visited.insert(parent)
+                        && let Some(p_row) = self.commits.get(&parent)
+                    {
+                        arrival += 1;
+                        heap.push((p_row.committer_time, Reverse(arrival), p_row.oid));
+                    }
+                }
+                if !past_cursor {
+                    if query.cursor == Some(oid) {
+                        past_cursor = true;
+                    }
+                    continue;
+                }
+                collected.push(row.clone());
+                if collected.len() > limit {
+                    break;
+                }
+            }
+            let has_more = collected.len() > limit;
+            if has_more {
+                collected.truncate(limit);
+            }
+            let next_cursor = if has_more {
+                collected.last().map(|c| c.oid)
+            } else {
+                None
+            };
+            CommitGraphPage {
+                commits: collected,
+                next_cursor,
+            }
+        } else {
+            let mut all: Vec<&CommitRow> = self.commits.values().collect();
+            all.sort_by(|a, b| {
+                b.committer_time
+                    .cmp(&a.committer_time)
+                    .then_with(|| a.oid.cmp(&b.oid))
+            });
+            let mut past_cursor = query.cursor.is_none();
+            let mut collected = Vec::new();
+            for row in all {
+                if !past_cursor {
+                    if query.cursor == Some(row.oid) {
+                        past_cursor = true;
+                    }
+                    continue;
+                }
+                collected.push(row.clone());
+                if collected.len() > limit {
+                    break;
+                }
+            }
+            let has_more = collected.len() > limit;
+            if has_more {
+                collected.truncate(limit);
+            }
+            let next_cursor = if has_more {
+                collected.last().map(|c| c.oid)
+            } else {
+                None
+            };
+            CommitGraphPage {
+                commits: collected,
+                next_cursor,
+            }
+        };
+        Box::pin(async move { Ok(page) })
+    }
+
+    fn export_git_snapshot<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+    ) -> BoxFuture<'a, Result<RepoGitSnapshot, PortError>> {
+        if repo != &self.repo_did {
+            return Box::pin(async move { Err(PortError::NotFound(repo.as_str().to_owned())) });
+        }
+        let snapshot = self.snapshot.clone();
+        Box::pin(async move { Ok(snapshot) })
+    }
+
+    fn record<'a>(
+        &'a self,
+        _repo: &'a RepoDid,
+        _collection: &'a RecordCollection,
+        _rkey: &'a RecordRkey,
+    ) -> BoxFuture<'a, Result<Option<StoredRecord>, PortError>> {
+        Box::pin(async { Err(Self::readonly_unsupported()) })
+    }
+
+    fn list_records<'a>(
+        &'a self,
+        _repo: &'a RepoDid,
+        _query: ListRecordsQuery,
+    ) -> BoxFuture<'a, Result<Vec<StoredRecord>, PortError>> {
+        Box::pin(async { Err(Self::readonly_unsupported()) })
+    }
+
+    fn all_records<'a>(
+        &'a self,
+        _repo: &'a RepoDid,
+    ) -> BoxFuture<'a, Result<Vec<StoredRecord>, PortError>> {
+        Box::pin(async { Err(Self::readonly_unsupported()) })
+    }
+
+    fn collections<'a>(
+        &'a self,
+        _repo: &'a RepoDid,
+    ) -> BoxFuture<'a, Result<Vec<RecordCollection>, PortError>> {
+        Box::pin(async { Err(Self::readonly_unsupported()) })
+    }
+
+    fn head<'a>(
+        &'a self,
+        _repo: &'a RepoDid,
+    ) -> BoxFuture<'a, Result<Option<SignedAtCommit>, PortError>> {
+        Box::pin(async { Err(Self::readonly_unsupported()) })
+    }
+
+    fn heads<'a>(&'a self) -> BoxFuture<'a, Result<Vec<(RepoDid, CommitHead)>, PortError>> {
+        Box::pin(async { Err(Self::readonly_unsupported()) })
+    }
+
+    fn export_car<'a>(
+        &'a self,
+        _repo: &'a RepoDid,
+        _path_filter: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
+        Box::pin(async { Err(Self::readonly_unsupported()) })
+    }
+
+    fn register_blob<'a>(
+        &'a self,
+        _repo: &'a RepoDid,
+        _blob: StoredBlobMeta,
+    ) -> BoxFuture<'a, Result<(), PortError>> {
+        Box::pin(async { Err(Self::readonly_unsupported()) })
+    }
+
+    fn get_blob_meta<'a>(
+        &'a self,
+        _repo: &'a RepoDid,
+        _cid: BlobCid,
+    ) -> BoxFuture<'a, Result<Option<StoredBlobMeta>, PortError>> {
+        Box::pin(async { Err(Self::readonly_unsupported()) })
+    }
+
+    fn list_blobs<'a>(
+        &'a self,
+        _repo: &'a RepoDid,
+        _since: Option<&'a Tid>,
+        _cursor: Option<&'a str>,
+        _limit: u32,
+    ) -> BoxFuture<'a, Result<BlobListPage, PortError>> {
+        Box::pin(async { Err(Self::readonly_unsupported()) })
+    }
+
+    fn admit_jti<'a>(
+        &'a self,
+        _repo: &'a RepoDid,
+        _issuer: &'a AccountDid,
+        _jti: &'a str,
+        _expires_micros: u64,
+    ) -> BoxFuture<'a, Result<bool, PortError>> {
+        Box::pin(async { Err(Self::readonly_unsupported()) })
+    }
+
+    fn social_standing<'a>(
+        &'a self,
+        _repo: &'a RepoDid,
+        _actor: &'a AccountDid,
+    ) -> BoxFuture<'a, Result<SocialStanding, PortError>> {
+        Box::pin(async { Err(Self::readonly_unsupported()) })
+    }
+
+    fn get_social_entry<'a>(
+        &'a self,
+        _repo: &'a RepoDid,
+        _collection: &'a RecordCollection,
+        _rkey: &'a RecordRkey,
+    ) -> BoxFuture<'a, Result<Option<SocialIndexEntry>, PortError>> {
+        Box::pin(async { Err(Self::readonly_unsupported()) })
+    }
+
+    fn list_social_entries<'a>(
+        &'a self,
+        _repo: &'a RepoDid,
+        _collection: &'a RecordCollection,
+    ) -> BoxFuture<'a, Result<Vec<SocialIndexEntry>, PortError>> {
+        Box::pin(async { Err(Self::readonly_unsupported()) })
+    }
+
+    fn list_private_ops<'a>(
+        &'a self,
+        _repo: &'a RepoDid,
+        _since: Option<&'a Tid>,
+        _limit: u32,
+    ) -> BoxFuture<'a, Result<PrivateOpsPage, PortError>> {
+        Box::pin(async { Err(Self::readonly_unsupported()) })
+    }
+
+    fn schedule_compaction<'a>(
+        &'a self,
+        _repo: &'a RepoDid,
+        _delay_secs: u64,
+    ) -> BoxFuture<'a, Result<(), PortError>> {
+        Box::pin(async { Err(Self::readonly_unsupported()) })
+    }
+
+    fn outbox_pending<'a>(
+        &'a self,
+        _repo: &'a RepoDid,
+        _limit: u32,
+    ) -> BoxFuture<'a, Result<Vec<OutboxEntry>, PortError>> {
+        Box::pin(async { Err(Self::readonly_unsupported()) })
+    }
+
+    fn mark_outbox_delivered<'a>(
+        &'a self,
+        _repo: &'a RepoDid,
+        _rev: &'a Tid,
+    ) -> BoxFuture<'a, Result<(), PortError>> {
+        Box::pin(async { Err(Self::readonly_unsupported()) })
+    }
+}
+
+enum ResolvedComputeMeta {
+    Stateless(Arc<dyn RepoMetaStore>),
+    Local(Arc<dyn RepoMetaStore>),
+}
+
+impl ResolvedComputeMeta {
+    fn store(&self) -> Arc<dyn RepoMetaStore> {
+        match self {
+            Self::Stateless(store) | Self::Local(store) => Arc::clone(store),
+        }
+    }
+
+    const fn is_stateless(&self) -> bool {
+        matches!(self, Self::Stateless(_))
+    }
+}
+
+async fn resolve_compute_meta(
+    state: &ComputeServerState,
+    repo_did: &RepoDid,
+    inline_snapshot: Option<RepoGitSnapshot>,
+    snapshot_key: Option<String>,
+    expected_format: Option<ObjectFormat>,
+) -> ComputeResult<ResolvedComputeMeta> {
+    let maybe_snapshot = if let Some(snapshot) = inline_snapshot {
+        Some(snapshot)
+    } else if let Some(key) = snapshot_key {
+        let bytes = state
+            .objects
+            .get(&key)
+            .await
+            .map_err(map_wire)?
+            .ok_or_else(|| {
+                Box::new(WireError::not_found(format!(
+                    "git snapshot object {key:?} not found"
+                )))
+            })?;
+        let snapshot: RepoGitSnapshot = serde_json::from_slice(&bytes).map_err(|e| {
+            Box::new(WireError::invalid_request(format!(
+                "invalid git snapshot JSON at {key:?}: {e}"
+            )))
+        })?;
+        Some(snapshot)
+    } else {
+        None
+    };
+
+    match maybe_snapshot {
+        Some(snapshot) => {
+            if let Some(expected) = expected_format
+                && snapshot.object_format != expected
+            {
+                return Err(Box::new(WireError::invalid_request(format!(
+                    "git snapshot object_format {} does not match request format {expected}",
+                    snapshot.object_format
+                ))));
+            }
+            let store = Arc::new(SnapshotRepoMetaStore::new(repo_did.clone(), snapshot))
+                as Arc<dyn RepoMetaStore>;
+            Ok(ResolvedComputeMeta::Stateless(store))
+        }
+        None => Ok(ResolvedComputeMeta::Local(Arc::clone(&state.meta))),
+    }
+}
+
+fn receive_caps_to_dto(caps: &ReceiveCaps) -> ReceivePackCapsDto {
+    ReceivePackCapsDto {
+        report_status: caps.report_status,
+        report_status_v2: caps.report_status_v2,
+        side_band: caps.side_band,
+        side_band_64k: caps.side_band_64k,
+        quiet: caps.quiet,
+        atomic: caps.atomic,
+        push_options: caps.push_options,
+        delete_refs: caps.delete_refs,
+        ofs_delta: caps.ofs_delta,
+        object_format: caps.object_format,
+        agent: caps.agent.clone(),
+    }
+}
+
+fn gunzip_bounded(input: &[u8], limit: usize) -> ComputeResult<Vec<u8>> {
+    let mut decoder = GzDecoder::new(input);
+    let mut out = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = decoder.read(&mut buf).map_err(|err| {
+            Box::new(WireError::invalid_request(format!(
+                "invalid gzip body: {err}"
+            )))
+        })?;
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > limit {
+            return Err(Box::new(WireError::request_too_large(format!(
+                "decompressed receive-pack body exceeds {limit} byte limit"
+            ))));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
 }
 
 /// HTTP client implementation of [`ComputeOffload`] targeting an internal
@@ -154,14 +667,8 @@ impl ComputeOffload for HttpComputeOffload {
 
     fn run_compaction<'a>(
         &'a self,
-        repo: &'a RepoDid,
+        req: CompactionRequest,
     ) -> BoxFuture<'a, Result<CompactionSummary, PortError>> {
-        let req = CompactRequest {
-            repo_did: repo.clone(),
-            extra_roots: Vec::new(),
-            inline_threshold_bytes: None,
-            retire_grace_secs: None,
-        };
         Box::pin(async move { self.post_json("_internal/compute/compact", &req).await })
     }
 
@@ -359,6 +866,7 @@ async fn read_json_body<T: serde::de::DeserializeOwned>(
 pub fn compute_router(state: Arc<ComputeServerState>) -> Router {
     Router::new()
         .route("/_internal/compute/ingest-pack", post(handle_ingest_pack))
+        .route("/_internal/compute/receive-pack", post(handle_receive_pack))
         .route("/_internal/compute/compact", post(handle_compact))
         .route("/_internal/compute/read", post(handle_heavy_read))
         .route("/_internal/compute/remote-sync", post(handle_remote_sync))
@@ -380,12 +888,138 @@ pub async fn handle_ingest_pack(
     }
 }
 
+/// Axum handler for `POST /_internal/compute/receive-pack`.
+///
+/// Accepts a raw (or `Content-Encoding: gzip`) Git Smart HTTP
+/// `git-receive-pack` stream alongside `X-Prusik-Repo-Did`,
+/// `X-Prusik-Object-Format`, optional `X-Prusik-Snapshot-Key`, and optional
+/// `X-Prusik-Limits` headers.
+pub async fn handle_receive_pack(
+    State(state): State<Arc<ComputeServerState>>,
+    req: Request,
+) -> Response {
+    let (parts, body) = req.into_parts();
+    if let Err(resp) = verify_compute_auth(&parts.headers, state.shared_secret.as_deref()) {
+        return resp;
+    }
+
+    let Some(raw_repo_did) = parts
+        .headers
+        .get(HEADER_REPO_DID)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return wire_error_response(&WireError::invalid_request(format!(
+            "missing {HEADER_REPO_DID} header"
+        )));
+    };
+    let repo_did = match RepoDid::new(raw_repo_did) {
+        Ok(did) => did,
+        Err(err) => {
+            return wire_error_response(&WireError::invalid_request(format!(
+                "invalid {HEADER_REPO_DID} header: {err}"
+            )));
+        }
+    };
+
+    let Some(raw_format) = parts
+        .headers
+        .get(HEADER_OBJECT_FORMAT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return wire_error_response(&WireError::invalid_request(format!(
+            "missing {HEADER_OBJECT_FORMAT} header"
+        )));
+    };
+    let object_format = match ObjectFormat::from_str(raw_format) {
+        Ok(fmt) => fmt,
+        Err(err) => {
+            return wire_error_response(&WireError::invalid_request(format!(
+                "invalid {HEADER_OBJECT_FORMAT} header: {err}"
+            )));
+        }
+    };
+
+    let snapshot_key = parts
+        .headers
+        .get(HEADER_SNAPSHOT_KEY)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let limits = match parts
+        .headers
+        .get(HEADER_LIMITS)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match serde_json::from_str::<PackLimits>(raw) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return wire_error_response(&WireError::invalid_request(format!(
+                    "invalid {HEADER_LIMITS} JSON header: {err}"
+                )));
+            }
+        },
+        None => PackLimits::native_default(),
+    };
+
+    let is_gzip = parts
+        .headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|enc| enc.trim().eq_ignore_ascii_case("gzip"));
+
+    let Ok(raw_bytes) = axum::body::to_bytes(body, state.max_body_bytes).await else {
+        return wire_error_response(&WireError::request_too_large(format!(
+            "receive-pack body exceeds {} byte limit",
+            state.max_body_bytes
+        )));
+    };
+
+    let decoded_body = if is_gzip {
+        let max_decompressed = state.max_body_bytes.min(
+            usize::try_from(
+                limits
+                    .max_pack_bytes
+                    .saturating_add(RECEIVE_PACK_PKT_HEADER_HEADROOM_BYTES),
+            )
+            .unwrap_or(usize::MAX),
+        );
+        match gunzip_bounded(&raw_bytes, max_decompressed) {
+            Ok(vec) => Bytes::from(vec),
+            Err(err) => return wire_error_response(&err),
+        }
+    } else {
+        raw_bytes
+    };
+
+    match execute_receive_pack(
+        &state,
+        repo_did,
+        object_format,
+        snapshot_key,
+        limits,
+        &decoded_body,
+    )
+    .await
+    {
+        Ok(result) => json_ok_response(&result),
+        Err(err) => wire_error_response(&err),
+    }
+}
+
 /// Axum handler for `POST /_internal/compute/compact`.
 pub async fn handle_compact(
     State(state): State<Arc<ComputeServerState>>,
     req: Request,
 ) -> Response {
-    let payload: CompactRequest = match read_json_body(&state, req).await {
+    let payload: CompactionRequest = match read_json_body(&state, req).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -457,11 +1091,20 @@ async fn execute_ingest_pack(
         )));
     };
 
+    let resolved = resolve_compute_meta(
+        state,
+        &req.repo_did,
+        req.git_snapshot,
+        req.snapshot_key,
+        Some(req.object_format),
+    )
+    .await?;
+
     let pack_id = state.next_pack_id();
     let reader = PackObjectReader::new(
         req.repo_did.clone(),
         req.object_format,
-        Arc::clone(&state.meta),
+        resolved.store(),
         Arc::clone(&state.objects),
         req.limits,
     );
@@ -500,18 +1143,154 @@ async fn execute_ingest_pack(
     })
 }
 
+async fn execute_receive_pack(
+    state: &ComputeServerState,
+    repo_did: RepoDid,
+    object_format: ObjectFormat,
+    snapshot_key: Option<String>,
+    limits: PackLimits,
+    body: &[u8],
+) -> ComputeResult<OffloadedReceivePackResult> {
+    let resolved =
+        resolve_compute_meta(state, &repo_did, None, snapshot_key, Some(object_format)).await?;
+
+    let parsed = parse_receive_pack_request(body, object_format).map_err(map_wire)?;
+
+    let mut ref_updates = Vec::with_capacity(parsed.commands.len());
+    let mut rejected_commands = Vec::new();
+    let mut required_targets = Vec::new();
+
+    for cmd in &parsed.commands {
+        match &cmd.classification {
+            RefClassification::Reserved(_) => {
+                rejected_commands.push(RejectedRefCommand {
+                    raw_ref: cmd.raw_ref.clone(),
+                    reason: "ref namespace is reserved by knot".to_owned(),
+                });
+            }
+            RefClassification::Invalid(_) => {
+                rejected_commands.push(RejectedRefCommand {
+                    raw_ref: cmd.raw_ref.clone(),
+                    reason: "invalid ref name".to_owned(),
+                });
+            }
+            RefClassification::Public(_) => {
+                if let Some(upd) = cmd.to_ref_update() {
+                    if let Some(new_oid) = upd.transition.new_oid() {
+                        required_targets.push(new_oid);
+                    }
+                    ref_updates.push(upd);
+                } else {
+                    rejected_commands.push(RejectedRefCommand {
+                        raw_ref: cmd.raw_ref.clone(),
+                        reason: "empty ref transition".to_owned(),
+                    });
+                }
+            }
+        }
+    }
+
+    let caps = receive_caps_to_dto(&parsed.caps);
+    let push_options = parsed.push_options;
+
+    if (parsed.caps.atomic && !rejected_commands.is_empty())
+        || ref_updates.is_empty()
+        || parsed.pack.is_empty()
+    {
+        return Ok(OffloadedReceivePackResult {
+            ref_updates,
+            rejected_commands,
+            caps,
+            push_options,
+            pack: None,
+            unpack_error: None,
+        });
+    }
+
+    let pack_id = state.next_pack_id();
+    let reader = PackObjectReader::new(
+        repo_did.clone(),
+        object_format,
+        resolved.store(),
+        Arc::clone(&state.objects),
+        limits,
+    );
+
+    let ingested = match ingest_pack(
+        parsed.pack,
+        &pack_id,
+        object_format,
+        limits,
+        Some(&reader),
+        &required_targets,
+    )
+    .await
+    {
+        Ok(ok) => ok,
+        Err(err) => {
+            return Ok(OffloadedReceivePackResult {
+                ref_updates,
+                rejected_commands,
+                caps,
+                push_options,
+                pack: None,
+                unpack_error: Some(err.to_string()),
+            });
+        }
+    };
+
+    let byte_size = ingested.pack_bytes.len() as u64;
+    let pack_key = pack_object_key(&repo_did, &pack_id);
+    state
+        .objects
+        .put(&pack_key, ingested.pack_bytes, PutOptions::default())
+        .await
+        .map_err(map_wire)?;
+
+    Ok(OffloadedReceivePackResult {
+        ref_updates,
+        rejected_commands,
+        caps,
+        push_options,
+        pack: Some(PreparedPackSummary {
+            pack_id,
+            byte_size,
+            object_count: ingested.object_count,
+            pack_key: Some(pack_key),
+            objects: ingested.objects,
+            commits: ingested.commits,
+        }),
+        unpack_error: None,
+    })
+}
+
 /// Executes an LSM packfile compaction + reachability GC pass for a repository,
-/// uploading the consolidated L1 pack (when above `inline_threshold_bytes`) and
-/// atomically swapping metadata via `RepoMetaStore::apply_compaction`.
+/// uploading the consolidated L1 pack (when above `inline_threshold_bytes`).
+///
+/// When `req.git_snapshot` or `req.snapshot_key` is supplied, operates
+/// statelessly without touching `state.meta` and returns `swap_tx: Some(...)`
+/// so the authoritative caller (`RepoDO` / primary knot) can commit the swap
+/// atomically. When neither is supplied, applies compaction locally against
+/// `state.meta` and returns `swap_tx: None`.
 pub async fn execute_compact(
     state: &ComputeServerState,
-    req: CompactRequest,
+    req: CompactionRequest,
 ) -> ComputeResult<CompactionSummary> {
-    let Some(repo) = state.meta.get_repo(&req.repo_did).await.map_err(map_wire)? else {
+    let resolved = resolve_compute_meta(
+        state,
+        &req.repo_did,
+        req.git_snapshot,
+        req.snapshot_key,
+        None,
+    )
+    .await?;
+    let meta = resolved.store();
+
+    let Some(repo) = meta.get_repo(&req.repo_did).await.map_err(map_wire)? else {
         return Err(Box::new(WireError::repo_not_found("repository not found")));
     };
 
-    let packs = state.meta.list_packs(&repo.did).await.map_err(map_wire)?;
+    let packs = meta.list_packs(&repo.did).await.map_err(map_wire)?;
     let mut active_packs = 0usize;
     let mut old_active_bytes = 0u64;
     for pack in &packs {
@@ -528,7 +1307,7 @@ pub async fn execute_compact(
     let reader = PackObjectReader::new(
         repo.did.clone(),
         repo.object_format,
-        Arc::clone(&state.meta),
+        Arc::clone(&meta),
         Arc::clone(&state.objects),
         PackLimits::native_default(),
     );
@@ -566,18 +1345,24 @@ pub async fn execute_compact(
 
     let now = UnixSeconds::new(state.clock.now_unix_seconds());
     let swap_tx = compacted.into_swap_tx(now, &policy, inline_threshold);
-    state
-        .meta
-        .apply_compaction(&repo.did, swap_tx)
-        .await
-        .map_err(map_wire)?;
 
-    if let Ok(usage) = state.meta.storage_usage(&repo.did).await {
-        let _ = state
-            .registry
-            .update_repo_storage_bytes(&repo.did, usage.total_bytes())
-            .await;
-    }
+    let returned_swap_tx = if resolved.is_stateless() {
+        Some(swap_tx)
+    } else {
+        state
+            .meta
+            .apply_compaction(&repo.did, swap_tx)
+            .await
+            .map_err(map_wire)?;
+
+        if let Ok(usage) = state.meta.storage_usage(&repo.did).await {
+            let _ = state
+                .registry
+                .update_repo_storage_bytes(&repo.did, usage.total_bytes())
+                .await;
+        }
+        None
+    };
 
     Ok(CompactionSummary {
         new_pack_id: Some(new_pack_id),
@@ -587,6 +1372,7 @@ pub async fn execute_compact(
         objects_pruned,
         bytes_written,
         bytes_reclaimed,
+        swap_tx: returned_swap_tx,
     })
 }
 
@@ -646,10 +1432,20 @@ async fn execute_heavy_read(
     state: &ComputeServerState,
     req: HeavyReadRequest,
 ) -> ComputeResult<(&'static str, Bytes)> {
+    let resolved = resolve_compute_meta(
+        state,
+        &req.repo_did,
+        req.git_snapshot,
+        req.snapshot_key,
+        Some(req.object_format),
+    )
+    .await?;
+    let meta = resolved.store();
+
     let reader = PackObjectReader::new(
         req.repo_did.clone(),
         req.object_format,
-        Arc::clone(&state.meta),
+        Arc::clone(&meta),
         Arc::clone(&state.objects),
         PackLimits::native_default(),
     );
@@ -661,12 +1457,8 @@ async fn execute_heavy_read(
             prefix,
         } => {
             let archive_fmt = ArchiveFormat::parse_xrpc(&format).map_err(map_wire)?;
-            let engine = GitReadEngine::new(
-                req.repo_did,
-                PackReadAdapter(reader),
-                Arc::clone(&state.meta),
-            )
-            .with_clock(Arc::clone(&state.clock));
+            let engine = GitReadEngine::new(req.repo_did, PackReadAdapter(reader), meta)
+                .with_clock(Arc::clone(&state.clock));
             let archive = engine
                 .get_archive(GetArchiveParams {
                     refspec: commit.to_hex(),
@@ -687,12 +1479,8 @@ async fn execute_heavy_read(
             Ok((archive.content_type, archive.bytes))
         }
         HeavyReadKind::Blame { commit, path } => {
-            let engine = GitReadEngine::new(
-                req.repo_did,
-                PackReadAdapter(reader),
-                Arc::clone(&state.meta),
-            )
-            .with_clock(Arc::clone(&state.clock));
+            let engine = GitReadEngine::new(req.repo_did, PackReadAdapter(reader), meta)
+                .with_clock(Arc::clone(&state.clock));
             let blame = engine
                 .get_blame(GetBlameParams {
                     refspec: commit.to_hex(),
@@ -707,12 +1495,8 @@ async fn execute_heavy_read(
             Ok(("application/json", bytes))
         }
         HeavyReadKind::Diff { base, head, path } => {
-            let engine = GitReadEngine::new(
-                req.repo_did,
-                PackReadAdapter(reader),
-                Arc::clone(&state.meta),
-            )
-            .with_clock(Arc::clone(&state.clock));
+            let engine = GitReadEngine::new(req.repo_did, PackReadAdapter(reader), meta)
+                .with_clock(Arc::clone(&state.clock));
             let paths = path.map(|p| vec![p.into_string()]).unwrap_or_default();
             let diff = engine
                 .get_diff(GetDiffParams {
@@ -1000,6 +1784,8 @@ mod tests {
                 pack_bytes: Some(pack_bytes),
                 ref_commands: Vec::new(),
                 limits: PackLimits::native_default(),
+                git_snapshot: None,
+                snapshot_key: None,
             })
             .await
             .unwrap();
@@ -1013,8 +1799,30 @@ mod tests {
         let bad_client =
             HttpComputeOffload::new(Url::parse(&format!("http://{addr}")).unwrap(), "wrong")
                 .unwrap();
-        let err = bad_client.run_compaction(&repo.did).await.unwrap_err();
+        let err = bad_client
+            .run_compaction(CompactionRequest {
+                repo_did: repo.did.clone(),
+                extra_roots: Vec::new(),
+                inline_threshold_bytes: None,
+                retire_grace_secs: None,
+                git_snapshot: None,
+                snapshot_key: None,
+            })
+            .await
+            .unwrap_err();
         assert!(matches!(err, PortError::Unauthorized(_)));
+
+        // `/_internal/compute/receive-pack` rejects unauthenticated calls.
+        let http_client = reqwest::Client::new();
+        let unauth_rp = http_client
+            .post(format!("http://{addr}/_internal/compute/receive-pack"))
+            .header(HEADER_REPO_DID, repo.did.as_str())
+            .header(HEADER_OBJECT_FORMAT, "sha1")
+            .body(Vec::new())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_rp.status(), StatusCode::UNAUTHORIZED);
 
         server_task.abort();
     }

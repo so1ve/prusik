@@ -16,8 +16,8 @@ use prusik_ports::{
     CompactionSwapTx, Entropy, FirehoseHub, HandoverRecord, HostedRepo, HttpClient, ImportState,
     ListRecordsQuery, ObjectStore, OutboxEntry, PackLocation, PackMeta, PortError, PrivateOpsPage,
     PushCommitResult, PushCommitTx, PutOptions, RecordCommitResult, RecordCommitTx, RefSnapshot,
-    RefUpdate, RegistryStore, RepoMetaStore, RepoPatch, SignedAtCommit, Signer, SocialIndexEntry,
-    SocialStanding, SpaceLease, StoredBlobMeta, StoredRecord,
+    RefUpdate, RegistryStore, RepoGitSnapshot, RepoMetaStore, RepoPatch, SignedAtCommit, Signer,
+    SocialIndexEntry, SocialStanding, SpaceLease, StoredBlobMeta, StoredRecord,
 };
 use prusik_social::{
     COLLABORATOR_COLLECTION, CREATE_RECORD_NSID, DELETE_RECORD_NSID, PUT_RECORD_NSID,
@@ -412,6 +412,13 @@ impl<M: RepoMetaStore, R: RegistryStore> RepoMetaStore for AdminMetaView<M, R> {
         oid: &'a str,
     ) -> BoxFuture<'a, Result<(), PortError>> {
         self.inner.delete_lfs_object(repo, oid)
+    }
+
+    fn export_git_snapshot<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+    ) -> BoxFuture<'a, Result<RepoGitSnapshot, PortError>> {
+        self.inner.export_git_snapshot(repo)
     }
 }
 

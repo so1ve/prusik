@@ -40,10 +40,13 @@ import type {
   RecordCommitTxDto,
   RecordWriteDto,
   RefSnapshotDto,
+  RepoGitSnapshotDto,
   RepoPatchDto,
   RepoRoleStr,
   RpcEnvelope,
   SignedAtCommitDto,
+  SnapshotPackMetaDto,
+  SnapshotPackStateDto,
   SocialIndexEntryDto,
   SocialStandingDto,
   SpaceLeaseDto,
@@ -744,6 +747,8 @@ export class RepoDO extends DurableObject<Env> {
         case "deleteLfsObject":
           this.handleDeleteLfsObject((payload as { oid: string }).oid);
           return okJson(null);
+        case "exportGitSnapshot":
+          return okJson(this.handleExportGitSnapshot());
         default:
           return errJson(PortBridgeError.unsupported(`unknown RepoDO RPC method: ${method}`));
       }
@@ -1788,6 +1793,101 @@ export class RepoDO extends DurableObject<Env> {
       throw PortBridgeError.notFound("repository not found");
     }
     this.ctx.storage.sql.exec("DELETE FROM lfs_objects WHERE oid = ?", oid);
+  }
+
+  private handleExportGitSnapshot(): RepoGitSnapshotDto {
+    return this.ctx.storage.transactionSync(() => {
+      const meta = this.loadRepoMeta();
+      if (!meta) {
+        throw PortBridgeError.notFound("repository not found");
+      }
+
+      const refSnapshot = this.loadRefSnapshot(meta.default_branch);
+
+      const packRows = this.ctx.storage.sql
+        .exec<{
+          pack_id: string;
+          level: number;
+          byte_size: number;
+          object_count: number;
+          inline_bytes: ArrayBuffer | null;
+          state: string;
+          retiring_at: number | null;
+          created_at: number;
+        }>(
+          "SELECT pack_id, level, byte_size, object_count, inline_bytes, state, retiring_at, created_at FROM git_packs ORDER BY created_at ASC",
+        )
+        .toArray();
+      const packs: SnapshotPackMetaDto[] = packRows.map((r) => {
+        let state: SnapshotPackStateDto;
+        if (r.state === "active") {
+          state = "Active";
+        } else if (r.state === "retiring") {
+          state = { Retiring: { retiring_at_secs: r.retiring_at ?? 0 } };
+        } else {
+          throw PortBridgeError.corrupt(`bad pack state ${r.state}`);
+        }
+        const entry: SnapshotPackMetaDto = {
+          pack_id: r.pack_id,
+          level: r.level,
+          byte_size: r.byte_size,
+          object_count: r.object_count,
+          state,
+          created_at_secs: r.created_at,
+        };
+        if (r.inline_bytes !== null) {
+          entry.inline_bytes = bytesToBase64(fromSqlBlob(r.inline_bytes));
+        }
+        return entry;
+      });
+
+      const objectRows = this.ctx.storage.sql
+        .exec<{
+          oid: ArrayBuffer;
+          kind: number;
+          pack_id: string;
+          pack_offset: number;
+          compressed_len: number;
+          uncompressed_len: number;
+          delta_base: ArrayBuffer | null;
+        }>(
+          "SELECT oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base FROM git_objects ORDER BY pack_id ASC, pack_offset ASC",
+        )
+        .toArray();
+      const objects: PackLocationDto[] = objectRows.map((r) => ({
+        oid: bytesToHex(fromSqlBlob(r.oid)),
+        kind: objectKindFromInt(r.kind),
+        pack_id: r.pack_id,
+        pack_offset: r.pack_offset,
+        compressed_len: r.compressed_len,
+        uncompressed_len: r.uncompressed_len,
+        delta_base: r.delta_base !== null ? bytesToHex(fromSqlBlob(r.delta_base)) : null,
+      }));
+
+      const commitRows = this.ctx.storage.sql
+        .exec<{
+          oid: ArrayBuffer;
+          tree_oid: ArrayBuffer;
+          parents: ArrayBuffer;
+          author_time: number;
+          committer_time: number;
+          author_line: string;
+          summary: string;
+        }>(
+          "SELECT oid, tree_oid, parents, author_time, committer_time, author_line, summary FROM git_commits ORDER BY committer_time DESC, oid ASC",
+        )
+        .toArray();
+      const commits: CommitRowDto[] = commitRows.map((r) => this.decodeCommitRow(r));
+
+      return {
+        object_format: meta.object_format,
+        default_branch: meta.default_branch,
+        refs: refSnapshot.refs,
+        packs,
+        objects,
+        commits,
+      };
+    });
   }
 
   override async alarm(): Promise<void> {

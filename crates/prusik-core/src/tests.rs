@@ -15,13 +15,14 @@ use prusik_atrepo::{Ipld, decode as decode_cbor, decode_car, decode_frame};
 use prusik_git::{compute_object_oid, write_flush, write_pack_from_objects, write_str};
 use prusik_ports::{
     BlobListPage, BlockRecord, BoxFuture, ByteStream, CommitGraphPage, CommitGraphQuery,
-    CommitHead, CommitRow, CompactionSummary, CompactionSwapTx, ComputeOffload, FirehoseFrame,
-    FirehoseHub, HandoverRecord, HeavyIngestRequest, HeavyReadRequest, HostedRepo, HttpClient,
-    HttpRequest, HttpResponse, ImportState, InviteCodeRecord, KeyReservation, ListPage,
+    CommitHead, CommitRow, CompactionRequest, CompactionSummary, CompactionSwapTx, ComputeOffload,
+    FirehoseFrame, FirehoseHub, HandoverRecord, HeavyIngestRequest, HeavyReadRequest, HostedRepo,
+    HttpClient, HttpRequest, HttpResponse, ImportState, InviteCodeRecord, KeyReservation, ListPage,
     ListRecordsQuery, ManualClock, MemberRecord, NotifyRegistration, ObjectMeta, ObjectStore,
-    OutboxEntry, PackLocation, PackMeta, PackState, PortError, PreparedPackSummary, PrivateOp,
-    PrivateOpsPage, PushCommitResult, PushCommitTx, PutOptions, RecordCommitResult, RecordCommitTx,
-    RecordWrite, RecordWriteKind, RefSnapshot, RegistryStore, RepoListPage, RepoMetaStore,
+    OffloadedReceivePackResult, OutboxEntry, PackLocation, PackMeta, PackState, PortError,
+    PreparedPackSummary, PrivateOp, PrivateOpsPage, PushCommitResult, PushCommitTx, PutOptions,
+    ReceivePackCapsDto, RecordCommitResult, RecordCommitTx, RecordWrite, RecordWriteKind,
+    RefSnapshot, RegistryStore, RejectedRefCommand, RepoGitSnapshot, RepoListPage, RepoMetaStore,
     RepoPatch, SeededEntropy, SignedAtCommit, Signer, SocialIndexEntry, SocialStanding, SpaceLease,
     StoredBlobMeta, StoredRecord, SwapCondition,
 };
@@ -1276,6 +1277,27 @@ impl RepoMetaStore for MemMeta {
             s.lfs_objects.remove(oid);
         }
         Box::pin(async { Ok(()) })
+    }
+
+    fn export_git_snapshot<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+    ) -> BoxFuture<'a, Result<RepoGitSnapshot, PortError>> {
+        let res = self
+            .repos
+            .lock()
+            .unwrap()
+            .get(repo)
+            .map(|s| RepoGitSnapshot {
+                object_format: s.hosted.object_format,
+                default_branch: Some(s.hosted.default_branch.clone()),
+                refs: s.refs.clone(),
+                packs: s.packs.clone(),
+                objects: s.objects.values().cloned().collect(),
+                commits: s.commits.values().cloned().collect(),
+            })
+            .ok_or_else(|| PortError::NotFound(repo.to_string()));
+        Box::pin(async move { res })
     }
 }
 
@@ -5415,6 +5437,9 @@ fn m3_handover_foster_and_signed_ack() {
 struct MockOffload {
     ingest_calls: AtomicI64,
     compact_calls: AtomicI64,
+    saw_ingest_snapshot: Mutex<bool>,
+    saw_ingest_staging_key: Mutex<bool>,
+    saw_compact_snapshot: Mutex<bool>,
     expected_oid: Oid,
 }
 
@@ -5424,14 +5449,21 @@ impl ComputeOffload for MockOffload {
         req: HeavyIngestRequest,
     ) -> BoxFuture<'a, Result<PreparedPackSummary, PortError>> {
         self.ingest_calls.fetch_add(1, Ordering::SeqCst);
-        let byte_size = req.pack_bytes.as_ref().map(|b| b.len() as u64).unwrap_or(0);
+        *self.saw_ingest_snapshot.lock().unwrap() = req.git_snapshot.is_some();
+        *self.saw_ingest_staging_key.lock().unwrap() = req.staging_key.is_some();
+        let byte_size = req
+            .pack_bytes
+            .as_ref()
+            .map(|b| b.len() as u64)
+            .unwrap_or(128);
         let oid = self.expected_oid;
+        let repo_did = req.repo_did;
         Box::pin(async move {
             Ok(PreparedPackSummary {
                 pack_id: "offload-pack-1".into(),
                 byte_size,
                 object_count: 1,
-                pack_key: Some("packs/offload-pack-1.pack".into()),
+                pack_key: Some(format!("packs/{repo_did}/offload-pack-1.pack")),
                 objects: vec![PackLocation {
                     oid,
                     kind: ObjectKind::Commit,
@@ -5448,20 +5480,101 @@ impl ComputeOffload for MockOffload {
 
     fn run_compaction<'a>(
         &'a self,
-        _repo: &'a RepoDid,
+        req: CompactionRequest,
     ) -> BoxFuture<'a, Result<CompactionSummary, PortError>> {
         self.compact_calls.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async {
+        *self.saw_compact_snapshot.lock().unwrap() = req.git_snapshot.is_some();
+        let oid = self.expected_oid;
+        Box::pin(async move {
             Ok(CompactionSummary {
                 new_pack_id: Some("offload-l1".into()),
-                packs_merged: 4,
-                packs_retired: 4,
-                objects_kept: 10,
-                objects_pruned: 2,
+                packs_merged: 1,
+                packs_retired: 1,
+                objects_kept: 1,
+                objects_pruned: 0,
                 bytes_written: 1024,
-                bytes_reclaimed: 512,
+                bytes_reclaimed: 0,
+                swap_tx: Some(CompactionSwapTx {
+                    new_pack: PackMeta {
+                        pack_id: "offload-l1".into(),
+                        level: 1,
+                        byte_size: 1024,
+                        object_count: 1,
+                        inline_bytes: None,
+                        state: PackState::Active,
+                        created_at_secs: 1_780_000_000,
+                    },
+                    new_objects: vec![PackLocation {
+                        oid,
+                        kind: ObjectKind::Commit,
+                        pack_id: "offload-l1".into(),
+                        pack_offset: 12,
+                        compressed_len: 10,
+                        uncompressed_len: 20,
+                        delta_base: None,
+                    }],
+                    retire_pack_ids: vec!["offload-pack-1".into()],
+                    retiring_at: UnixSeconds::new(1_780_000_900),
+                }),
             })
         })
+    }
+
+    fn run_heavy_read<'a>(
+        &'a self,
+        _req: HeavyReadRequest,
+    ) -> BoxFuture<'a, Result<ByteStream, PortError>> {
+        Box::pin(async { Err(PortError::Unsupported("unused".into())) })
+    }
+}
+
+struct ExpandingOffload {
+    oid: Oid,
+    reported_bytes: u64,
+    objects: Arc<MemObjects>,
+}
+
+impl ComputeOffload for ExpandingOffload {
+    fn ingest_heavy_pack<'a>(
+        &'a self,
+        req: HeavyIngestRequest,
+    ) -> BoxFuture<'a, Result<PreparedPackSummary, PortError>> {
+        let oid = self.oid;
+        let byte_size = self.reported_bytes;
+        let pack_key = format!("packs/{}/expanded-p1.pack", req.repo_did);
+        let objects = Arc::clone(&self.objects);
+        Box::pin(async move {
+            objects
+                .put(
+                    &pack_key,
+                    Bytes::from_static(b"EXPANDED-PACK"),
+                    PutOptions::default(),
+                )
+                .await?;
+            Ok(PreparedPackSummary {
+                pack_id: "expanded-p1".into(),
+                byte_size,
+                object_count: 1,
+                pack_key: Some(pack_key),
+                objects: vec![PackLocation {
+                    oid,
+                    kind: ObjectKind::Commit,
+                    pack_id: "expanded-p1".into(),
+                    pack_offset: 12,
+                    compressed_len: 10,
+                    uncompressed_len: 20,
+                    delta_base: None,
+                }],
+                commits: Vec::new(),
+            })
+        })
+    }
+
+    fn run_compaction<'a>(
+        &'a self,
+        _req: CompactionRequest,
+    ) -> BoxFuture<'a, Result<CompactionSummary, PortError>> {
+        Box::pin(async { Err(PortError::Unsupported("unused".into())) })
     }
 
     fn run_heavy_read<'a>(
@@ -5662,6 +5775,9 @@ fn m3_lsm_compaction_preserves_keep_refs_and_compute_offload() {
         let offload = Arc::new(MockOffload {
             ingest_calls: AtomicI64::new(0),
             compact_calls: AtomicI64::new(0),
+            saw_ingest_snapshot: Mutex::new(false),
+            saw_ingest_staging_key: Mutex::new(false),
+            saw_compact_snapshot: Mutex::new(false),
             expected_oid: c1,
         });
         let offload_clone = Arc::clone(&offload);
@@ -5699,10 +5815,352 @@ fn m3_lsm_compaction_preserves_keep_refs_and_compute_offload() {
             .await;
         assert_eq!(off_push.status, StatusCode::OK);
         assert_eq!(offload.ingest_calls.load(Ordering::SeqCst), 1);
+        assert!(*offload.saw_ingest_snapshot.lock().unwrap());
+        assert!(*offload.saw_ingest_staging_key.lock().unwrap());
+        // Staging pack must be cleaned up immediately after ingest completes.
+        assert!(
+            h_off
+                .service
+                .objects
+                .list("staging/packs/", None, 100)
+                .await
+                .unwrap()
+                .objects
+                .is_empty()
+        );
 
         let off_cmp = h_off.service.run_compaction(&off_did).await.unwrap();
         assert_eq!(offload.compact_calls.load(Ordering::SeqCst), 1);
+        assert!(*offload.saw_compact_snapshot.lock().unwrap());
         assert_eq!(off_cmp.new_pack_id.as_deref(), Some("offload-l1"));
+        assert!(
+            off_cmp.swap_tx.is_none(),
+            "swap_tx must be applied and consumed by run_compaction"
+        );
+        let off_packs = h_off.meta.list_packs(&off_did).await.unwrap();
+        assert!(
+            off_packs
+                .iter()
+                .any(|p| p.pack_id == "offload-l1" && p.state == PackState::Active),
+            "apply_compaction must install offload-l1 into authoritative meta"
+        );
+        assert!(
+            off_packs
+                .iter()
+                .any(|p| p.pack_id == "offload-pack-1" && p.state != PackState::Active),
+            "apply_compaction must retire old L0 pack"
+        );
+
+        // Part 3: Streaming receive-pack prepare/commit helpers (unauth rejects
+        // without staging; valid commit updates refs, emits pushEvent, enforces
+        // reserved ref ACLs and CAS conflict safety).
+        let unauth_err = h_off
+            .service
+            .prepare_streaming_receive_pack(CoreRequest::post(
+                format!("/{off_did_str}/git-receive-pack"),
+                Vec::new(),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(unauth_err.status, StatusCode::UNAUTHORIZED);
+        assert!(
+            h_off
+                .service
+                .objects
+                .list("staging/snapshots/", None, 100)
+                .await
+                .unwrap()
+                .objects
+                .is_empty(),
+            "unauthorized prepare must never stage a snapshot in ObjectStore"
+        );
+
+        let plan = h_off
+            .service
+            .prepare_streaming_receive_pack(
+                CoreRequest::post(format!("/{off_did_str}/git-receive-pack"), Vec::new())
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {off_tok}")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan.repo_did, off_did);
+        assert!(
+            plan.snapshot_key
+                .starts_with(&format!("staging/snapshots/{off_did}/"))
+        );
+        let staged_json = h_off
+            .service
+            .objects
+            .get(&plan.snapshot_key)
+            .await
+            .unwrap()
+            .expect("snapshot written to ObjectStore");
+        let staged_snap: RepoGitSnapshot = serde_json::from_slice(&staged_json).unwrap();
+        assert_eq!(
+            staged_snap
+                .refs
+                .get(&RefName::new("refs/heads/main").unwrap()),
+            Some(&c1)
+        );
+
+        // Unpack error produces standard Git pkt-line unpack report without
+        // mutating refs.
+        let unpack_err_resp = h_off
+            .service
+            .commit_streaming_receive_pack(
+                CoreRequest::post(format!("/{off_did_str}/git-receive-pack"), Vec::new())
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {off_tok}")),
+                OffloadedReceivePackResult {
+                    ref_updates: vec![prusik_ports::RefUpdate {
+                        name: RefName::new("refs/heads/main").unwrap(),
+                        transition: RefTransition::Advance { old: c1, new: c2 },
+                    }],
+                    rejected_commands: Vec::new(),
+                    caps: ReceivePackCapsDto {
+                        report_status: true,
+                        ..ReceivePackCapsDto::default()
+                    },
+                    push_options: Vec::new(),
+                    pack: None,
+                    unpack_error: Some("missing delta base".into()),
+                },
+            )
+            .await;
+        assert_eq!(unpack_err_resp.status, StatusCode::OK);
+        let unpack_err_text = String::from_utf8_lossy(&unpack_err_resp.body);
+        assert!(unpack_err_text.contains("unpack missing delta base"));
+        assert!(unpack_err_text.contains("ng refs/heads/main unpack failed"));
+
+        // Reserved ref ACL enforcement + successful non-atomic commit.
+        let commit_resp = h_off
+            .service
+            .commit_streaming_receive_pack(
+                CoreRequest::post(format!("/{off_did_str}/git-receive-pack"), Vec::new())
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {off_tok}")),
+                OffloadedReceivePackResult {
+                    ref_updates: vec![
+                        prusik_ports::RefUpdate {
+                            name: RefName::new("refs/tngl/forged").unwrap(),
+                            transition: RefTransition::Create { new: c2 },
+                        },
+                        prusik_ports::RefUpdate {
+                            name: RefName::new("refs/heads/main").unwrap(),
+                            transition: RefTransition::Advance { old: c1, new: c2 },
+                        },
+                    ],
+                    rejected_commands: vec![RejectedRefCommand {
+                        raw_ref: "refs/heads/bad..name".into(),
+                        reason: "invalid ref name".into(),
+                    }],
+                    caps: ReceivePackCapsDto {
+                        report_status: true,
+                        ..ReceivePackCapsDto::default()
+                    },
+                    push_options: vec!["ci.skip".into()],
+                    pack: Some(PreparedPackSummary {
+                        pack_id: "stream-p1".into(),
+                        byte_size: 256,
+                        object_count: 1,
+                        pack_key: Some(format!("packs/{off_did}/stream-p1.pack")),
+                        objects: vec![PackLocation {
+                            oid: c2,
+                            kind: ObjectKind::Commit,
+                            pack_id: "stream-p1".into(),
+                            pack_offset: 12,
+                            compressed_len: 20,
+                            uncompressed_len: 40,
+                            delta_base: None,
+                        }],
+                        commits: Vec::new(),
+                    }),
+                    unpack_error: None,
+                },
+            )
+            .await;
+        assert_eq!(commit_resp.status, StatusCode::OK);
+        let commit_text = String::from_utf8_lossy(&commit_resp.body);
+        assert!(commit_text.contains("unpack ok"));
+        assert!(commit_text.contains("ng refs/tngl/forged ref namespace is reserved by knot"));
+        assert!(commit_text.contains("ng refs/heads/bad..name invalid ref name"));
+        assert!(commit_text.contains("ok refs/heads/main"));
+        assert_eq!(
+            h_off
+                .meta
+                .list_refs(&off_did)
+                .await
+                .unwrap()
+                .refs
+                .get(&RefName::new("refs/heads/main").unwrap()),
+            Some(&c2)
+        );
+        assert!(
+            !h_off
+                .meta
+                .list_refs(&off_did)
+                .await
+                .unwrap()
+                .refs
+                .contains_key(&RefName::new("refs/tngl/forged").unwrap())
+        );
+
+        // Stale CAS commit fails cleanly and reports ng.
+        let cas_resp = h_off
+            .service
+            .commit_streaming_receive_pack(
+                CoreRequest::post(format!("/{off_did_str}/git-receive-pack"), Vec::new())
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {off_tok}")),
+                OffloadedReceivePackResult {
+                    ref_updates: vec![prusik_ports::RefUpdate {
+                        name: RefName::new("refs/heads/main").unwrap(),
+                        transition: RefTransition::Advance { old: c1, new: c2 },
+                    }],
+                    rejected_commands: Vec::new(),
+                    caps: ReceivePackCapsDto {
+                        report_status: true,
+                        ..ReceivePackCapsDto::default()
+                    },
+                    push_options: Vec::new(),
+                    pack: None,
+                    unpack_error: None,
+                },
+            )
+            .await;
+        assert_eq!(cas_resp.status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&cas_resp.body).contains("ng refs/heads/main"));
+
+        // Part 4: In-WASM gzip decompression ceiling (64 MiB cap on
+        // `wasm_fast_path` with compute offload) AND post-ingest storage quota
+        // check on thin-pack expansion (with uncommitted R2 pack cleanup).
+        let wasm_offload = Arc::new(MockOffload {
+            ingest_calls: AtomicI64::new(0),
+            compact_calls: AtomicI64::new(0),
+            saw_ingest_snapshot: Mutex::new(false),
+            saw_ingest_staging_key: Mutex::new(false),
+            saw_compact_snapshot: Mutex::new(false),
+            expected_oid: c1,
+        });
+        let h_wasm = Harness::with_config(move |cfg| {
+            cfg.pack_limits = prusik_types::PackLimits::wasm_fast_path();
+            cfg.compute_offload = Some(wasm_offload);
+            cfg.compute_offload_threshold_bytes = 1;
+        });
+        let wasm_did_str = h_wasm.create_repo("wasm-gzip-cap", false, "wgz-cr").await;
+        let wasm_tok = h_wasm.jwt(
+            &h_wasm.alice_signer,
+            &h_wasm.alice,
+            &wasm_did_str,
+            "org.tangled.git.receivePack",
+            "wgz-push",
+        );
+
+        // Compress 65 MiB of zeros (~65 KiB on the wire) to prove in-WASM
+        // `decode_git_request_body` stops at 64 MiB with 413 instead of
+        // inflating up to `native_default()` (1 GiB).
+        let mut gz_bomb = GzEncoder::new(Vec::new(), Compression::fast());
+        let zero_chunk = vec![0u8; 1024 * 1024];
+        for _ in 0..65 {
+            gz_bomb.write_all(&zero_chunk).unwrap();
+        }
+        let gz_bomb_bytes = gz_bomb.finish().unwrap();
+        assert!(gz_bomb_bytes.len() < 1024 * 1024);
+
+        let bomb_resp = h_wasm
+            .service
+            .handle_http(
+                CoreRequest::post(format!("/{wasm_did_str}/git-receive-pack"), gz_bomb_bytes)
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {wasm_tok}"))
+                    .with_header(header::CONTENT_ENCODING, "gzip"),
+            )
+            .await;
+        assert_eq!(bomb_resp.status, StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Post-ingest quota enforcement on expanded offloaded pack: incoming
+        // raw pack fits within quota (2048 bytes), but expanded self-contained
+        // pack (4096 bytes) exceeds quota -> rejected and R2 pack cleaned up!
+        let quota_objects = Arc::new(MemObjects::default());
+        let expanding = Arc::new(ExpandingOffload {
+            oid: c1,
+            reported_bytes: 4096,
+            objects: Arc::clone(&quota_objects),
+        });
+        let h_quota = Harness::with_config(move |cfg| {
+            cfg.compute_offload = Some(expanding);
+            cfg.compute_offload_threshold_bytes = 1;
+            cfg.storage_quota = StorageQuota {
+                max_repo_bytes: Some(2048),
+                max_owner_bytes: None,
+            };
+        });
+        // Re-wire service to share `quota_objects` with `ExpandingOffload`.
+        let quota_service = KnotService::new(
+            h_quota.service.config().clone(),
+            Arc::clone(&quota_objects),
+            Arc::clone(&h_quota.meta),
+            Arc::clone(&h_quota.registry),
+            Arc::clone(&h_quota.firehose),
+            Arc::clone(&h_quota.http),
+            Arc::clone(&h_quota.service.clock),
+            Arc::new(SeededEntropy::new(99)),
+            Arc::clone(&h_quota.knot_signer),
+        )
+        .unwrap();
+        let q_create_tok = h_quota.jwt(
+            &h_quota.alice_signer,
+            &h_quota.alice,
+            quota_service.knot_id().as_str(),
+            "org.tangled.repo.createRepo",
+            "qexp-cr",
+        );
+        let q_create = quota_service
+            .handle_http(
+                CoreRequest::post(
+                    "/xrpc/org.tangled.repo.createRepo",
+                    serde_json::to_vec(&json!({ "name": "quota-expand" })).unwrap(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {q_create_tok}")),
+            )
+            .await;
+        assert_eq!(q_create.status, StatusCode::OK);
+        let q_did = serde_json::from_slice::<Value>(&q_create.body).unwrap()["did"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let q_push_tok = h_quota.jwt(
+            &h_quota.alice_signer,
+            &h_quota.alice,
+            &q_did,
+            "org.tangled.git.receivePack",
+            "qexp-push",
+        );
+        let mut q_body = Vec::new();
+        write_str(
+            &mut q_body,
+            &format!(
+                "{} {} refs/heads/main\0report-status\n",
+                Oid::null_sha1(),
+                c1
+            ),
+        )
+        .unwrap();
+        write_flush(&mut q_body);
+        q_body.extend_from_slice(&pack1);
+        assert!(pack1.len() < 2048);
+
+        let q_push = quota_service
+            .handle_http(
+                CoreRequest::post(format!("/{q_did}/git-receive-pack"), q_body)
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {q_push_tok}")),
+            )
+            .await;
+        assert_eq!(q_push.status, StatusCode::INSUFFICIENT_STORAGE);
+        // Uncommitted expanded pack must be cleaned up from ObjectStore!
+        assert!(
+            quota_objects
+                .head(&format!("packs/{q_did}/expanded-p1.pack"))
+                .await
+                .unwrap()
+                .is_none()
+        );
     });
 }
 
