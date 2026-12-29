@@ -6,17 +6,16 @@ use std::collections::BTreeMap;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
-use http::{StatusCode, header};
+use http::header;
 use prusik_atproto::{KeyCodec, multikey_secp256k1, verify_secp256k1};
 use prusik_atrepo::{Ipld, decode_car, encode as encode_cbor, json_to_ipld};
 use prusik_ports::{
     Clock, Entropy, FirehoseHub, HandoverRecord, HostedRepo, HttpClient, HttpRequest, ObjectStore,
-    PortError, PutOptions, RecordCommitTx, RecordWrite, RecordWriteKind, RegistryStore,
-    RepoMetaStore, Signer, StoredBlobMeta, SwapCondition,
+    PortError, RecordCommitTx, RecordWrite, RecordWriteKind, RegistryStore, RepoMetaStore, Signer,
+    SwapCondition,
 };
 use prusik_social::{
-    ManifestMeta, ManifestRecord, RefsRecord, blob_object_key, git_refs_collection,
-    manifest_collection, validate_upload_blob,
+    ManifestMeta, ManifestRecord, RefsRecord, git_refs_collection, manifest_collection,
 };
 use prusik_types::{
     AccountDid, BranchName, ContributionPolicy, HandoverPhase, KnotId, ObjectFormat, RecordBody,
@@ -32,15 +31,15 @@ use crate::KnotService;
 use crate::governance::url_is_https_or_loopback;
 use crate::http_types::{CoreError, CoreRequest, CoreResponse, CoreResult, parse_json_body};
 
-pub(crate) const HANDOVER_REPO_NSID: &str = "org.tangled.temp.server.handoverRepo";
-pub(crate) const CANCEL_HANDOVER_NSID: &str = "org.tangled.temp.server.cancelHandover";
-pub(crate) const REPAIR_HANDOVER_NSID: &str = "org.tangled.temp.server.repairHandover";
-pub(crate) const ACK_HANDOVER_NSID: &str = "org.tangled.temp.server.ackHandover";
-pub(crate) const SEED_REPO_NSID: &str = "org.tangled.temp.server.seedRepo";
-pub(crate) const FOSTER_UPLOAD_BLOB_NSID: &str = "org.tangled.temp.server.uploadBlob";
-pub(crate) const REMINT_SHADOW_NSID: &str = "org.tangled.temp.server.reMintShadow";
+pub const HANDOVER_REPO_NSID: &str = "org.tangled.temp.server.handoverRepo";
+pub const CANCEL_HANDOVER_NSID: &str = "org.tangled.temp.server.cancelHandover";
+pub const REPAIR_HANDOVER_NSID: &str = "org.tangled.temp.server.repairHandover";
+pub const ACK_HANDOVER_NSID: &str = "org.tangled.temp.server.ackHandover";
+pub const SEED_REPO_NSID: &str = "org.tangled.temp.server.seedRepo";
+pub const FOSTER_UPLOAD_BLOB_NSID: &str = "org.tangled.temp.server.uploadBlob";
+pub const REMINT_SHADOW_NSID: &str = "org.tangled.temp.server.reMintShadow";
 
-pub(crate) const HANDOVER_ACK_CONTEXT: &str = "org.tangled.temp.handover.ack.v1";
+pub const HANDOVER_ACK_CONTEXT: &str = "org.tangled.temp.handover.ack.v1";
 const MAX_SEED_RECORDS: usize = 200;
 
 #[derive(Deserialize)]
@@ -120,7 +119,7 @@ struct ReMintShadowInput {
 
 /// Encodes the canonical DAG-CBOR signing payload for
 /// `org.tangled.temp.server.ackHandover`.
-pub(crate) fn encode_handover_ack_cbor(
+pub fn encode_handover_ack_cbor(
     context: &str,
     repo_did: &RepoDid,
     records: usize,
@@ -164,14 +163,7 @@ where
     // -----------------------------------------------------------------------
 
     /// `POST /xrpc/org.tangled.temp.server.handoverRepo`
-    pub(crate) async fn handle_handover_repo(&self, req: &CoreRequest) -> CoreResponse {
-        match self.handover_repo_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn handover_repo_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn handover_repo(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let _admin = self
             .authenticate_admin_jwt_or_basic(req, HANDOVER_REPO_NSID)
             .await?;
@@ -338,14 +330,7 @@ where
     }
 
     /// `POST /xrpc/org.tangled.temp.server.cancelHandover`
-    pub(crate) async fn handle_cancel_handover(&self, req: &CoreRequest) -> CoreResponse {
-        match self.cancel_handover_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn cancel_handover_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn cancel_handover(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let _admin = self
             .authenticate_admin_jwt_or_basic(req, CANCEL_HANDOVER_NSID)
             .await?;
@@ -382,14 +367,7 @@ where
     }
 
     /// `POST /xrpc/org.tangled.temp.server.repairHandover`
-    pub(crate) async fn handle_repair_handover(&self, req: &CoreRequest) -> CoreResponse {
-        match self.repair_handover_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn repair_handover_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn repair_handover(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let _admin = self
             .authenticate_admin_jwt_or_basic(req, REPAIR_HANDOVER_NSID)
             .await?;
@@ -452,14 +430,7 @@ where
     /// Unauthenticated: verifies the origin knot's `#atproto` secp256k1
     /// signature over the canonical DAG-CBOR encoding of
     /// `{ context, repoDid, records, ackedAt, superseded? }`.
-    pub(crate) async fn handle_ack_handover(&self, req: &CoreRequest) -> CoreResponse {
-        match self.ack_handover_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn ack_handover_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn ack_handover(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let input: AckHandoverInput = parse_json_body(&req.body)?;
         if input.context != HANDOVER_ACK_CONTEXT {
             return Err(CoreError::new(WireError::invalid_request(
@@ -573,14 +544,6 @@ where
         Ok(CoreResponse::ok_json(&json!({})))
     }
 
-    /// `POST /xrpc/org.tangled.temp.server.seedRepo`
-    pub(crate) async fn handle_foster_seed_repo(&self, req: &CoreRequest) -> CoreResponse {
-        match self.foster_seed_repo_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
     async fn ensure_shadow_not_retired(&self, repo_did: &RepoDid) -> CoreResult<()> {
         match self.meta.get_handover(repo_did).await {
             Ok(Some(existing))
@@ -598,7 +561,8 @@ where
         }
     }
 
-    async fn foster_seed_repo_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    /// `POST /xrpc/org.tangled.temp.server.seedRepo`
+    pub(crate) async fn foster_seed_repo(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let _admin = self
             .authenticate_admin_jwt_or_basic(req, SEED_REPO_NSID)
             .await?;
@@ -757,11 +721,11 @@ where
                     RecordCommitTx {
                         writes,
                         at_commit: prepared.signed,
-                        outbox: prepared.outbox.clone(),
+                        outbox: prepared.notify.outbox.clone(),
                     },
                 )
                 .await?;
-            if let Some(outbox) = prepared.outbox.as_ref() {
+            if let Some(outbox) = prepared.notify.outbox.as_ref() {
                 self.try_deliver_public_outbox(outbox).await;
             }
         }
@@ -775,14 +739,7 @@ where
     }
 
     /// `POST /xrpc/org.tangled.temp.server.uploadBlob?repoDid=<did>`
-    pub(crate) async fn handle_foster_upload_blob(&self, req: &CoreRequest) -> CoreResponse {
-        match self.foster_upload_blob_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn foster_upload_blob_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn foster_upload_blob(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let _admin = self
             .authenticate_admin_jwt_or_basic(req, FOSTER_UPLOAD_BLOB_NSID)
             .await?;
@@ -801,64 +758,11 @@ where
             ))
         })?;
 
-        self.enforce_storage_quota(&hosted, req.body.len() as u64)
-            .await?;
-
-        let content_type_hint = req.header_str(&header::CONTENT_TYPE);
-        let claimed = validate_upload_blob(&req.body, content_type_hint)?;
-        let key = blob_object_key(&repo_did, claimed.cid);
-
-        match self
-            .objects
-            .put(
-                &key,
-                req.body.clone(),
-                PutOptions {
-                    content_type: Some(claimed.mime_type.clone()),
-                    cache_control: None,
-                    if_not_exists: true,
-                },
-            )
-            .await
-        {
-            Ok(()) | Err(PortError::AlreadyExists(_)) => {}
-            Err(PortError::QuotaExceeded(msg)) => {
-                return Err(CoreError::new(WireError::named(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "BlobStoreFull",
-                    msg,
-                )));
-            }
-            Err(err) => return Err(CoreError::from(err)),
-        }
-
-        let head = self.meta.head(&repo_did).await?;
-        self.meta
-            .register_blob(
-                &repo_did,
-                StoredBlobMeta {
-                    cid: claimed.cid,
-                    mime_type: claimed.mime_type.clone(),
-                    size: claimed.size,
-                    rev: head.map(|h| h.head.rev),
-                    created_at_secs: self.clock.now_unix_seconds(),
-                },
-            )
-            .await?;
-        self.sync_repo_storage_bytes(&repo_did).await;
-
-        Ok(CoreResponse::ok_json(&json!({ "blob": claimed })))
+        self.upload_and_register_blob(&hosted, req).await
     }
 
     /// `POST /xrpc/org.tangled.temp.server.reMintShadow`
-    pub(crate) async fn handle_foster_remint_shadow(&self, req: &CoreRequest) -> CoreResponse {
-        match self.foster_remint_shadow_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn foster_remint_shadow_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn foster_remint_shadow(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let _admin = self
             .authenticate_admin_jwt_or_basic(req, REMINT_SHADOW_NSID)
             .await?;
@@ -885,13 +789,13 @@ where
                 RecordCommitTx {
                     writes: Vec::new(),
                     at_commit: prepared.signed,
-                    outbox: prepared.outbox.clone(),
+                    outbox: prepared.notify.outbox.clone(),
                 },
             )
             .await?;
 
         if hosted.visibility == Visibility::Public
-            && let Some(outbox) = prepared.outbox.as_ref()
+            && let Some(outbox) = prepared.notify.outbox.as_ref()
         {
             self.try_deliver_public_outbox(outbox).await;
         }

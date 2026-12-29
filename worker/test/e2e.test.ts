@@ -2,7 +2,8 @@ import { SELF, createExecutionContext, waitOnExecutionContext } from "cloudflare
 import { env } from "cloudflare:workers";
 import { beforeAll, describe, expect, it } from "vitest";
 import worker from "../src/index.js";
-import type { RefSnapshotDto, RpcEnvelope } from "../src/types.js";
+import type { RpcEnvelope } from "../src/errors.js";
+import type { RefSnapshotDto } from "../src/repo-do.js";
 import {
   basicAuth,
   buildCommitPayload,

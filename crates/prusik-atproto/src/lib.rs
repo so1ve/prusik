@@ -14,7 +14,7 @@ pub mod resolve;
 pub use jwt::{
     CLOCK_SKEW_SECS, JwtAlg, JwtClaims, JwtError, MAX_JTI_BYTES, MAX_TOKEN_LIFETIME_SECS,
     ParsedServiceJwt, ServiceJwt, VerifiedServiceJwt, extract_auth_jwt, mint_service_jwt,
-    parse_service_jwt, verify_service_jwt,
+    parse_service_jwt, sign_es256k_jwt, verify_service_jwt,
 };
 pub use keys::{
     K256Signer, KeyCodec, KeyError, PublicKey, decode_multikey, did_key_secp256k1, encode_multikey,
@@ -22,8 +22,8 @@ pub use keys::{
 };
 pub use plc::{
     ATPROTO_METHOD, ATPROTO_PDS_SERVICE, DEFAULT_PLC_DIRECTORY, KNOT_HOME_SERVICE, KNOT_HOME_TYPE,
-    PDS_SERVICE_TYPE, PreparedRepoDid, knot_did_document, operation_cid, prepare_repo_did,
-    submit_plc_operation,
+    PDS_SERVICE_TYPE, PreparedRepoDid, did_document, knot_did_document, operation_cid,
+    prepare_repo_did, submit_plc_operation,
 };
 use prusik_ports::PortError;
 use prusik_types::{AccountDid, Handle, ParseError, RepoDid, WireError};

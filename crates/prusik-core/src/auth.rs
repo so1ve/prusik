@@ -3,7 +3,7 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use http::header;
+use http::{StatusCode, header};
 use prusik_atproto::{CLOCK_SKEW_SECS, VerifiedServiceJwt, extract_auth_jwt, verify_service_jwt};
 use prusik_ports::{
     Clock, Entropy, FirehoseHub, HostedRepo, HttpClient, ObjectStore, PortError, RegistryStore,
@@ -11,27 +11,60 @@ use prusik_ports::{
 };
 use prusik_types::{
     AccountDid, AdmissionPolicy, ClonePath, Handle, RepoDid, ServiceDid, Visibility, WireError,
+    constant_time_eq,
 };
 
 use crate::KnotService;
 use crate::governance::VerifiedLink;
 use crate::http_types::{CoreError, CoreRequest, CoreResponse, CoreResult};
 
-/// Constant-time byte-slice comparison avoiding early-return timing leaks.
-pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = a.len() ^ b.len();
-    let max_len = a.len().max(b.len());
-    for i in 0..max_len {
-        let ba = a.get(i).copied().unwrap_or(0);
-        let bb = b.get(i).copied().unwrap_or(0);
-        diff |= usize::from(ba ^ bb);
+const RECEIVE_PACK_NSID: &str = "org.tangled.git.receivePack";
+const UPLOAD_PACK_NSID: &str = "org.tangled.git.uploadPack";
+
+/// Transfer protocol surface sharing Git Smart HTTP and Git LFS auth checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferSurface {
+    Git,
+    Lfs,
+}
+
+impl TransferSurface {
+    fn unauthorized(self, message: &str) -> CoreResponse {
+        match self {
+            Self::Git => CoreResponse::git_unauthorized(message),
+            Self::Lfs => CoreResponse::lfs_unauthorized(message),
+        }
     }
-    diff == 0
+
+    fn not_found(self) -> CoreResponse {
+        match self {
+            Self::Git => CoreResponse::wire_error(&WireError::repo_not_found(
+                "repository not found on this knot",
+            )),
+            Self::Lfs => CoreResponse::lfs_error(&prusik_lfs::LfsError::NotFound),
+        }
+    }
+
+    fn forbidden_write(self) -> CoreResponse {
+        match self {
+            Self::Git => CoreResponse::wire_error(&WireError::forbidden(
+                "not authorized to push to this repository",
+            )),
+            Self::Lfs => CoreResponse::bytes(
+                StatusCode::FORBIDDEN,
+                prusik_lfs::BATCH_MEDIA_TYPE,
+                serde_json::to_vec(&serde_json::json!({
+                    "message": "not authorized to upload LFS objects to this repository"
+                }))
+                .unwrap_or_default(),
+            ),
+        }
+    }
 }
 
 /// JTI replay retention semantics for an authenticated request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReplayMode {
+pub enum ReplayMode {
     /// Mutating XRPC endpoints: `(iss, aud, jti)` is admitted at most once
     /// until `exp + 60s`.
     SingleUse,
@@ -42,7 +75,7 @@ pub(crate) enum ReplayMode {
 
 /// Allowed `Authorization` header credential formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AuthScheme {
+pub enum AuthScheme {
     /// XRPC endpoints accept `Bearer <jwt>` only.
     BearerOnly,
     /// Git Smart HTTP & LFS accept `Bearer <jwt>` OR `Basic
@@ -52,7 +85,7 @@ pub(crate) enum AuthScheme {
 
 /// Permitted JWT `aud` values for an endpoint.
 #[derive(Debug, Clone)]
-pub(crate) enum AudienceScope<'a> {
+pub enum AudienceScope<'a> {
     /// Only the knot's own DID (`did:web:<hostname>`).
     KnotOnly,
     /// Only the target repository's DID.
@@ -64,13 +97,23 @@ pub(crate) enum AudienceScope<'a> {
 /// Resolved Git/LFS route target recording whether DID-addressed repo audience
 /// is permitted.
 #[derive(Debug, Clone)]
-pub(crate) struct ResolvedGitTarget {
-    pub(crate) repo: HostedRepo,
+pub struct ResolvedGitTarget {
+    pub repo: HostedRepo,
     /// `true` for `/{did}/...`, `false` for `/{owner}/{name}/...` (per #4 §2).
-    pub(crate) allow_repo_audience: bool,
+    pub allow_repo_audience: bool,
     /// Canonical path prefix used in LFS fallback hrefs (e.g. `did:plc:...` or
     /// `owner/name`).
-    pub(crate) route_prefix: String,
+    pub route_prefix: String,
+}
+
+impl ResolvedGitTarget {
+    pub fn audience(&self) -> AudienceScope<'_> {
+        if self.allow_repo_audience {
+            AudienceScope::KnotOrRepo(&self.repo.did)
+        } else {
+            AudienceScope::KnotOnly
+        }
+    }
 }
 
 impl<O, M, R, F, H, C, E, S> KnotService<O, M, R, F, H, C, E, S>
@@ -574,5 +617,107 @@ where
         }
         let standing = self.meta.social_standing(&repo.did, actor).await?;
         Ok(!standing.blocked && standing.role.can_push())
+    }
+
+    /// Authorizes a Git Smart HTTP or Git LFS read request, optionally
+    /// accepting short-lived `mintLink` git tokens when `surface` is
+    /// [`TransferSurface::Git`].
+    pub(crate) async fn authorize_transfer_read(
+        &self,
+        req: &CoreRequest,
+        target: &ResolvedGitTarget,
+        surface: TransferSurface,
+    ) -> Result<Option<AccountDid>, CoreResponse> {
+        if surface == TransferSurface::Git
+            && let Some(auth_hdr) = req.header_str(&header::AUTHORIZATION)
+            && let Some(token) = extract_auth_jwt(auth_hdr, true)
+            && let Some(member) = self.verify_git_link(&token, &target.repo.did)
+        {
+            return match self
+                .can_read_repo_as_member(&target.repo, Some(&member))
+                .await
+            {
+                Ok(true) => Ok(Some(member)),
+                Ok(false) => Err(surface.not_found()),
+                Err(err) => Err(CoreResponse::core_error(err)),
+            };
+        }
+
+        let verified = match self
+            .authenticate_optional(
+                req,
+                AuthScheme::BearerOrBasic,
+                target.audience(),
+                &[UPLOAD_PACK_NSID, RECEIVE_PACK_NSID],
+                ReplayMode::ReusableUntilExpiry,
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                return Err(if err.status == StatusCode::UNAUTHORIZED {
+                    surface.unauthorized(&err.message)
+                } else {
+                    CoreResponse::core_error(err)
+                });
+            }
+        };
+        let actor = verified.map(|v| v.issuer);
+        match self
+            .can_read_repo_for_method(&target.repo, actor.as_ref(), Some(UPLOAD_PACK_NSID))
+            .await
+        {
+            Ok(true) => Ok(actor),
+            Ok(false) => Err(if actor.is_none() {
+                surface.unauthorized("authentication required for private repository")
+            } else {
+                surface.not_found()
+            }),
+            Err(err) => Err(CoreResponse::core_error(err)),
+        }
+    }
+
+    /// Authorizes a Git Smart HTTP or Git LFS write request.
+    pub(crate) async fn authorize_transfer_write(
+        &self,
+        req: &CoreRequest,
+        target: &ResolvedGitTarget,
+        surface: TransferSurface,
+    ) -> Result<AccountDid, CoreResponse> {
+        let verified = match self
+            .authenticate_required(
+                req,
+                AuthScheme::BearerOrBasic,
+                target.audience(),
+                &[RECEIVE_PACK_NSID],
+                ReplayMode::ReusableUntilExpiry,
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                return Err(if err.status == StatusCode::UNAUTHORIZED {
+                    surface.unauthorized(&err.message)
+                } else {
+                    CoreResponse::core_error(err)
+                });
+            }
+        };
+        match self.can_push_repo(&target.repo, &verified.issuer).await {
+            Ok(true) => Ok(verified.issuer),
+            Ok(false) => {
+                if target.repo.visibility == Visibility::Private
+                    && !matches!(
+                        self.can_read_repo_as_member(&target.repo, Some(&verified.issuer))
+                            .await,
+                        Ok(true)
+                    )
+                {
+                    return Err(surface.not_found());
+                }
+                Err(surface.forbidden_write())
+            }
+            Err(err) => Err(CoreResponse::core_error(err)),
+        }
     }
 }

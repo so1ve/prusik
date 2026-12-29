@@ -1,12 +1,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::Write;
+use std::io::{Read, Write};
 
 use bytes::Bytes;
+use flate2::read::GzDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::{Compression, Decompress, FlushDecompress, Status};
 use gix_object::tree::EntryKind;
 use prusik_ports::{CommitRow, PackLocation, RepoMetaStore};
-use prusik_types::{ObjectFormat, ObjectKind, Oid, PackLimits, RepoDid};
+use prusik_types::{ObjectFormat, ObjectKind, Oid, PackLimitExceeded, PackLimits, RepoDid};
 
 use crate::delta::apply_delta;
 use crate::error::GitError;
@@ -255,6 +256,34 @@ pub fn inflate_bounded(
     Ok((out, in_pos))
 }
 
+/// Stream-decompresses a gzip payload enforcing an exact `max_bytes` ceiling
+/// before buffering to defend against decompression bombs.
+///
+/// Returns [`GitError::LimitExceeded`] (`PackBytes`) when decompressed output
+/// exceeds `max_bytes` and [`GitError::Protocol`] on malformed gzip input.
+pub fn gunzip_bounded(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, GitError> {
+    let mut decoder = GzDecoder::new(input);
+    let mut out = Vec::new();
+    let mut buf = [0u8; INFLATE_CHUNK_BYTES];
+    loop {
+        let n = decoder
+            .read(&mut buf)
+            .map_err(|err| GitError::Protocol(format!("invalid gzip body: {err}")))?;
+        if n == 0 {
+            break;
+        }
+        let next_len = out.len().saturating_add(n);
+        if next_len > max_bytes {
+            return Err(GitError::LimitExceeded(PackLimitExceeded::PackBytes {
+                actual: next_len as u64,
+                limit: max_bytes as u64,
+            }));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}
+
 /// Writes a standalone non-delta PACK v2 entry (header + zlib compressed data)
 /// into `out`.
 pub fn compress_entry(kind: ObjectKind, data: &[u8], out: &mut Vec<u8>) -> Result<(), GitError> {
@@ -358,13 +387,13 @@ fn parse_raw_pack(
     if &pack[..4] != PACK_MAGIC {
         return Err(GitError::Pack("missing PACK magic header".into()));
     }
-    let version = u32::from_be_bytes(pack[4..8].try_into().expect("4 bytes"));
+    let version = u32::from_be_bytes(pack[4..8].try_into().unwrap());
     if version != PACK_VERSION {
         return Err(GitError::Pack(format!(
             "unsupported packfile version {version} (expected {PACK_VERSION})"
         )));
     }
-    let count = u32::from_be_bytes(pack[8..12].try_into().expect("4 bytes")) as usize;
+    let count = u32::from_be_bytes(pack[8..12].try_into().unwrap()) as usize;
     limits.check_objects(count)?;
 
     let payload_end = pack.len() - hash_len;
@@ -593,9 +622,7 @@ pub async fn ingest_pack(
         out.extend_from_slice(&pack[12..parsed.payload_end]);
 
         for &base_oid in &appended_order {
-            let (base_kind, base_bytes) = external_bases
-                .get(&base_oid)
-                .expect("appended base present in map");
+            let (base_kind, base_bytes) = external_bases.get(&base_oid).unwrap();
             let offset = out.len() as u64;
             compress_entry(*base_kind, base_bytes, &mut out)?;
             let compressed_len = (out.len() as u64) - offset;

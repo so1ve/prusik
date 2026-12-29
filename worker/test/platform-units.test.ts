@@ -3,20 +3,16 @@ import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { bytesToBase64 } from "../src/encoding.js";
+import type { RpcEnvelope } from "../src/errors.js";
 import { readBoundedOrSpillStream } from "../src/offload.js";
 import {
   R2ObjectStoreBridge,
   extractR2PresignCredentials,
   presignR2Url,
 } from "../src/r2-bridge.js";
-import { assertAllowedOutboundUrl, isBlockedIp } from "../src/ssrf.js";
-import type {
-  HostedRepoDto,
-  OutboxEntryDto,
-  PackMetaDto,
-  RepoGitSnapshotDto,
-  RpcEnvelope,
-} from "../src/types.js";
+import type { OutboxEntryDto, PackMetaDto, RepoGitSnapshotDto } from "../src/repo-do.js";
+import { assertAllowedOutboundUrl } from "../src/ssrf.js";
+import type { HostedRepoDto } from "../src/types.js";
 
 function parseEnvelope<T>(raw: string): RpcEnvelope<T> {
   return JSON.parse(raw) as RpcEnvelope<T>;
@@ -47,18 +43,18 @@ describe("Phase 1 platform drivers", () => {
       "192.168.1.1",
       "169.254.169.254",
       "100.64.0.1",
-      "::1",
-      "::ffff:127.0.0.1",
-      "::127.0.0.1",
-      "2001:db8::1",
-      "fd00::1",
-      "fe80::1",
+      "[::1]",
+      "[::ffff:127.0.0.1]",
+      "[::127.0.0.1]",
+      "[2001:db8::1]",
+      "[fd00::1]",
+      "[fe80::1]",
     ]) {
-      expect(isBlockedIp(blocked), blocked).toBe(true);
+      expect(() => assertAllowedOutboundUrl(`http://${blocked}/`), blocked).toThrow(/blocked/i);
     }
 
-    for (const allowed of ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"]) {
-      expect(isBlockedIp(allowed), allowed).toBe(false);
+    for (const allowed of ["1.1.1.1", "8.8.8.8", "[2606:4700:4700::1111]"]) {
+      expect(assertAllowedOutboundUrl(`https://${allowed}/`).hostname, allowed).toBe(allowed);
     }
 
     expect(() => assertAllowedOutboundUrl("http://127.0.0.1:8080/")).toThrow(/blocked/i);
@@ -202,8 +198,7 @@ describe("Phase 1 platform drivers", () => {
             level: 0,
             byte_size: 4,
             object_count: 1,
-            inline_bytes_b64: null,
-            state: { status: "active" },
+            state: "Active",
             created_at_secs: 100,
           },
           objects: [
@@ -264,8 +259,13 @@ describe("Phase 1 platform drivers", () => {
       expect(stale.err.code).toBe("cas_conflict");
     }
 
-    const retired = parseEnvelope<number>(await stub.retirePacks(["p-retire"], 1));
-    expect(retired).toEqual({ ok: 1 });
+    await runInDurableObject(stub, async (_instance, state) => {
+      state.storage.sql.exec(
+        "UPDATE git_packs SET state = 'retiring', retiring_at = 1 WHERE pack_id = ?",
+        "p-retire",
+      );
+      await state.storage.setAlarm(Date.now() + 1000);
+    });
     const ranAlarm = await runDurableObjectAlarm(stub);
     expect(ranAlarm).toBe(true);
     expect(await env.OBJECTS.head(`packs/${repoDid}/p-retire.pack`)).toBeNull();
@@ -302,8 +302,7 @@ describe("Phase 1 platform drivers", () => {
             level: 0,
             byte_size: 3,
             object_count: 1,
-            inline_bytes_b64: null,
-            state: { status: "retiring", retiring_at_secs: 1 },
+            state: { Retiring: { retiring_at_secs: 1 } },
             created_at_secs: 1,
           },
           objects: [],
@@ -399,8 +398,8 @@ describe("Phase 1 platform drivers", () => {
               level: 0,
               byte_size: inlineRaw.byteLength,
               object_count: 2,
-              inline_bytes_b64: bytesToBase64(inlineRaw),
-              state: { status: "active" },
+              inline_bytes: bytesToBase64(inlineRaw),
+              state: "Active",
               created_at_secs: 100,
             },
             objects: [
@@ -455,8 +454,7 @@ describe("Phase 1 platform drivers", () => {
               level: 0,
               byte_size: 4096,
               object_count: 2,
-              inline_bytes_b64: null,
-              state: { status: "retiring", retiring_at_secs: retiringAt },
+              state: { Retiring: { retiring_at_secs: retiringAt } },
               created_at_secs: 200,
             },
             objects: [

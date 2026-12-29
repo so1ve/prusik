@@ -20,7 +20,8 @@ pub struct ObjectMeta {
 
 /// Write options passed to [`ObjectStore::put`] and
 /// [`ObjectStore::put_stream`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PutOptions {
     pub content_type: Option<String>,
     pub cache_control: Option<String>,
@@ -44,7 +45,7 @@ pub enum PresignMethod {
 
 /// Parameters for generating a direct client upload/download URL (e.g., for Git
 /// LFS).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresignRequest {
     pub method: PresignMethod,
     pub key: String,

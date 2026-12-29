@@ -1,7 +1,7 @@
 use std::ops::Range;
 use std::path::Path as FsPath;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
@@ -12,9 +12,11 @@ use object_store::path::Path as StorePath;
 use object_store::signer::Signer as ObjectSigner;
 use object_store::{Attribute, Attributes, PutMode, PutOptions as OsPutOptions, PutPayload};
 use prusik_ports::{
-    BoxFuture, ByteStream, ListPage, ObjectMeta, ObjectStore, PortError, PresignMethod,
+    BoxFuture, ByteStream, Clock, ListPage, ObjectMeta, ObjectStore, PortError, PresignMethod,
     PresignRequest, PresignedUrl, PutOptions,
 };
+
+use crate::SystemClock;
 
 /// Configuration for S3- or Cloudflare R2-compatible object storage.
 #[derive(Debug, Clone)]
@@ -325,10 +327,7 @@ impl ObjectStore for ObjectStoreAdapter {
                 .signed_url(method, &path, expires)
                 .await
                 .map_err(map_os_error)?;
-            let now_secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
+            let now_secs = SystemClock.now_unix_seconds();
             let mut headers = Vec::new();
             if let Some(ct) = req.content_type {
                 headers.push(("content-type".to_owned(), ct));

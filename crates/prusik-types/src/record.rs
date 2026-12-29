@@ -27,7 +27,7 @@ const SHA2_256_CODE: u64 = 0x12;
 const SHA2_256_BYTES: usize = 32;
 
 fn sha2_256_multihash(digest: &[u8; SHA2_256_BYTES]) -> Multihash<64> {
-    Multihash::<64>::wrap(SHA2_256_CODE, digest).expect("SHA-256 digest fits in 64-byte multihash")
+    Multihash::<64>::wrap(SHA2_256_CODE, digest).unwrap()
 }
 
 /// Computes the CIDv1 (`dag-cbor`, `sha2-256`) of an encoded DAG-CBOR block.
@@ -398,8 +398,7 @@ impl RecordAddress {
     }
 
     pub fn at_uri(&self, repo: &RepoDid) -> AtUri {
-        AtUri::from_parts(repo.as_str(), self.collection.as_str(), self.rkey.as_str())
-            .expect("validated RepoDid, RecordCollection, and RecordRkey form a valid AtUri")
+        AtUri::from_parts(repo.as_str(), self.collection.as_str(), self.rkey.as_str()).unwrap()
     }
 
     pub fn parse_at_uri(uri: &AtUri) -> Result<(RepoDid, Self), AddressParseError> {

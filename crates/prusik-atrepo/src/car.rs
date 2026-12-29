@@ -1,8 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Cursor;
 
 use cid::Cid;
 use ipld_core::ipld::Ipld;
+use prusik_ports::StoredRecord;
 
 use crate::{AtrepoError, decode, encode, map};
 
@@ -75,6 +76,53 @@ pub fn car<'a>(
     blocks: impl IntoIterator<Item = (&'a Cid, &'a [u8])>,
 ) -> Result<Vec<u8>, AtrepoError> {
     encode_car(&[root], blocks)
+}
+
+/// Exports a repository's signed commit, MST nodes (full tree or single-path
+/// inclusion/exclusion proof when `path_filter` is `Some`), and record blocks
+/// into a CAR v1 archive.
+pub fn export_repo_car(
+    root_cid: Cid,
+    commit_bytes: &[u8],
+    records: &[StoredRecord],
+    path_filter: Option<&str>,
+) -> Result<Vec<u8>, AtrepoError> {
+    let filter = path_filter.filter(|s| !s.is_empty());
+    let mut record_cids: BTreeMap<String, Cid> = BTreeMap::new();
+    let mut target_block: Option<(Cid, &[u8])> = None;
+    let mut all_record_blocks: Vec<(Cid, &[u8])> = Vec::new();
+    if filter.is_none() {
+        all_record_blocks.reserve(records.len());
+    }
+
+    for rec in records {
+        let key = format!("{}/{}", rec.collection.as_str(), rec.rkey.as_str());
+        let cid = rec.cid.cid();
+        if let Some(target) = filter {
+            if key == target {
+                target_block = Some((cid, rec.body.as_ref()));
+            }
+        } else {
+            all_record_blocks.push((cid, rec.body.as_ref()));
+        }
+        record_cids.insert(key, cid);
+    }
+
+    let tree = match filter {
+        Some(target) => crate::mst::proof(&record_cids, target)?,
+        None => crate::mst::build(&record_cids)?,
+    };
+
+    let record_blocks: Vec<(Cid, &[u8])> = match filter {
+        Some(_) => target_block.into_iter().collect(),
+        None => all_record_blocks,
+    };
+
+    let blocks = std::iter::once((&root_cid, commit_bytes))
+        .chain(tree.nodes.iter().map(|(c, b)| (c, b.as_slice())))
+        .chain(record_blocks.iter().map(|(c, b)| (c, *b)));
+
+    car(root_cid, blocks)
 }
 
 /// Decodes a CAR v1 archive into its roots and block list.
@@ -157,5 +205,48 @@ mod tests {
         let decoded = decode_car(&bytes).unwrap();
         assert_eq!(decoded.roots, vec![c1]);
         assert_eq!(decoded.blocks, vec![(c1, b1), (c2, b2)]);
+    }
+
+    #[test]
+    fn export_repo_car_supports_full_and_filtered_proof_exports() {
+        use prusik_types::{RecordBody, RecordCollection, RecordRkey};
+
+        let commit_bytes = encode(&Ipld::String("commit".into())).unwrap();
+        let root_cid = cid_of(&commit_bytes);
+        let b1 = RecordBody::from_cbor(&"first").unwrap();
+        let b2 = RecordBody::from_cbor(&"second").unwrap();
+        let records = vec![
+            StoredRecord {
+                collection: RecordCollection::new("org.tangled.track.ticket").unwrap(),
+                rkey: RecordRkey::new("1").unwrap(),
+                cid: b1.cid(),
+                body: b1.into_bytes().into(),
+            },
+            StoredRecord {
+                collection: RecordCollection::new("org.tangled.track.ticket").unwrap(),
+                rkey: RecordRkey::new("2").unwrap(),
+                cid: b2.cid(),
+                body: b2.into_bytes().into(),
+            },
+        ];
+
+        let full =
+            decode_car(&export_repo_car(root_cid, &commit_bytes, &records, None).unwrap()).unwrap();
+        assert_eq!(full.roots, vec![root_cid]);
+        assert!(full.blocks.iter().any(|(c, _)| *c == records[0].cid.cid()));
+        assert!(full.blocks.iter().any(|(c, _)| *c == records[1].cid.cid()));
+
+        let proof = decode_car(
+            &export_repo_car(
+                root_cid,
+                &commit_bytes,
+                &records,
+                Some("org.tangled.track.ticket/1"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(proof.blocks.iter().any(|(c, _)| *c == records[0].cid.cid()));
+        assert!(!proof.blocks.iter().any(|(c, _)| *c == records[1].cid.cid()));
     }
 }

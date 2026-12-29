@@ -1,13 +1,10 @@
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use prusik_atrepo::Cid;
 use prusik_ports::{
-    BlobListPage, BoxFuture, CommitGraphPage, CommitGraphQuery, CommitHead, CommitRow,
+    BlobListPage, BoxFuture, Clock, CommitGraphPage, CommitGraphQuery, CommitHead, CommitRow,
     CompactionSwapTx, HandoverRecord, HostedRepo, ImportState, ListRecordsQuery, OutboxEntry,
     PackLocation, PackMeta, PackState, PortError, PrivateOp, PrivateOpsPage, PushCommitResult,
     PushCommitTx, RecordCommitResult, RecordCommitTx, RecordWrite, RecordWriteKind, RefSnapshot,
@@ -15,12 +12,18 @@ use prusik_ports::{
     SocialStanding, SpaceLease, StoredBlobMeta, StoredRecord, SwapCondition,
 };
 use prusik_types::{
-    AccountDid, BlobCid, BranchName, ContributionPolicy, HandoverPhase, ImportStatusKind, KnotId,
-    ObjectFormat, ObjectKind, Oid, RecordCid, RecordCollection, RecordRkey, RefName, RefTransition,
-    RepoDid, RepoName, RepoRkey, RepoRole, ServiceDid, StorageUsage, Tid, UnixSeconds, Visibility,
+    AccountDid, BlobCid, BranchName, HandoverPhase, ImportStatusKind, KnotId, ObjectKind, Oid,
+    RecordCid, RecordCollection, RecordRkey, RefName, RefTransition, RepoDid, RepoRole, ServiceDid,
+    StorageUsage, Tid, UnixSeconds, Visibility,
 };
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+    Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
+};
+
+use crate::SystemClock;
+use crate::sqlite_util::{
+    map_sql, open_sqlite, paginate_commits, parse_hosted_repo_row, spawn_db,
+    walk_commit_graph_from_tip,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -225,10 +228,7 @@ impl SqliteRepoMetaStore {
         create_if_missing: bool,
     ) -> Result<Option<Arc<Mutex<Connection>>>, PortError> {
         {
-            let map = self
-                .conns
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let map = self.conns.read().unwrap();
             if let Some(conn) = map.get(repo) {
                 return Ok(Some(Arc::clone(conn)));
             }
@@ -251,10 +251,7 @@ impl SqliteRepoMetaStore {
                 if !create_if_missing {
                     return Ok(None);
                 }
-                let mut map = self
-                    .conns
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut map = self.conns.write().unwrap();
                 if let Some(conn) = map.get(repo) {
                     return Ok(Some(Arc::clone(conn)));
                 }
@@ -264,14 +261,11 @@ impl SqliteRepoMetaStore {
                 Ok(Some(shared))
             }
             StorageMode::Disk(_) => {
-                let path = self.repo_path(repo).expect("disk mode has path");
+                let path = self.repo_path(repo).unwrap();
                 if !create_if_missing && !path.exists() {
                     return Ok(None);
                 }
-                let mut map = self
-                    .conns
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut map = self.conns.write().unwrap();
                 if let Some(conn) = map.get(repo) {
                     return Ok(Some(Arc::clone(conn)));
                 }
@@ -286,6 +280,37 @@ impl SqliteRepoMetaStore {
         }
     }
 
+    fn with_repo<'a, T, F>(&'a self, repo: &'a RepoDid, f: F) -> BoxFuture<'a, Result<T, PortError>>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, PortError> + Send + 'static,
+    {
+        Box::pin(async move {
+            let Some(conn) = self.get_or_open(repo, false).await? else {
+                return Err(PortError::NotFound(repo.as_str().to_owned()));
+            };
+            spawn_db(conn, f).await
+        })
+    }
+
+    fn with_repo_opt<'a, T, F>(
+        &'a self,
+        repo: &'a RepoDid,
+        default: T,
+        f: F,
+    ) -> BoxFuture<'a, Result<T, PortError>>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, PortError> + Send + 'static,
+    {
+        Box::pin(async move {
+            let Some(conn) = self.get_or_open(repo, false).await? else {
+                return Ok(default);
+            };
+            spawn_db(conn, f).await
+        })
+    }
+
     /// Marks the given pack IDs as retiring with the specified grace timestamp.
     pub async fn retire_packs(
         &self,
@@ -293,10 +318,7 @@ impl SqliteRepoMetaStore {
         pack_ids: Vec<String>,
         retiring_at_secs: i64,
     ) -> Result<usize, PortError> {
-        let Some(conn) = self.get_or_open(repo, false).await? else {
-            return Err(PortError::NotFound(repo.as_str().to_owned()));
-        };
-        spawn_db(conn, move |conn| {
+        self.with_repo(repo, move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql)?;
@@ -310,6 +332,7 @@ impl SqliteRepoMetaStore {
                     .map_err(map_sql)?;
             }
             tx.commit().map_err(map_sql)?;
+
             Ok(updated)
         })
         .await
@@ -323,16 +346,14 @@ impl SqliteRepoMetaStore {
         repo: &RepoDid,
         now_secs: i64,
     ) -> Result<bool, PortError> {
-        let Some(conn) = self.get_or_open(repo, false).await? else {
-            return Ok(false);
-        };
-        spawn_db(conn, move |conn| {
+        self.with_repo_opt(repo, false, move |conn| {
             let deleted = conn
                 .execute(
                     "DELETE FROM compaction_schedule WHERE id = 1 AND scheduled_at <= ?1",
                     params![now_secs],
                 )
                 .map_err(map_sql)?;
+
             Ok(deleted > 0)
         })
         .await
@@ -345,47 +366,23 @@ impl SqliteRepoMetaStore {
         repo: &RepoDid,
         now_secs: i64,
     ) -> Result<Vec<PackMeta>, PortError> {
-        let Some(conn) = self.get_or_open(repo, false).await? else {
-            return Ok(Vec::new());
-        };
-        spawn_db(conn, move |conn| {
+        self.with_repo_opt(repo, Vec::new(), move |conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT pack_id, level, byte_size, object_count, inline_bytes, retiring_at, created_at \
+                    "SELECT pack_id, level, byte_size, object_count, inline_bytes, state, retiring_at, created_at \
                      FROM git_packs \
                      WHERE state = 'retiring' AND retiring_at IS NOT NULL AND retiring_at <= ?1 \
                      ORDER BY retiring_at ASC, pack_id ASC",
                 )
                 .map_err(map_sql)?;
             let rows = stmt
-                .query_map(params![now_secs], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, Option<Vec<u8>>>(4)?,
-                        row.get::<_, i64>(5)?,
-                        row.get::<_, i64>(6)?,
-                    ))
-                })
+                .query_map(params![now_secs], |row| Ok(decode_pack_meta_row(row)))
                 .map_err(map_sql)?;
             let mut out = Vec::new();
             for item in rows {
-                let (pack_id, level, byte_size, object_count, inline, retiring_at, created_at) =
-                    item.map_err(map_sql)?;
-                out.push(PackMeta {
-                    pack_id,
-                    level: level as u8,
-                    byte_size: byte_size as u64,
-                    object_count: object_count as u64,
-                    inline_bytes: inline.map(Bytes::from),
-                    state: PackState::Retiring {
-                        retiring_at_secs: retiring_at,
-                    },
-                    created_at_secs: created_at,
-                });
+                out.push(item.map_err(map_sql)??);
             }
+
             Ok(out)
         })
         .await
@@ -401,10 +398,7 @@ impl SqliteRepoMetaStore {
         if pack_ids.is_empty() {
             return Ok(0);
         }
-        let Some(conn) = self.get_or_open(repo, false).await? else {
-            return Ok(0);
-        };
-        spawn_db(conn, move |conn| {
+        self.with_repo_opt(repo, 0, move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql)?;
@@ -418,6 +412,7 @@ impl SqliteRepoMetaStore {
                     .map_err(map_sql)?;
             }
             tx.commit().map_err(map_sql)?;
+
             Ok(deleted)
         })
         .await
@@ -434,10 +429,7 @@ impl SqliteRepoMetaStore {
         if pack_ids.is_empty() {
             return Ok(0);
         }
-        let Some(conn) = self.get_or_open(repo, false).await? else {
-            return Ok(0);
-        };
-        spawn_db(conn, move |conn| {
+        self.with_repo_opt(repo, 0, move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql)?;
@@ -451,6 +443,7 @@ impl SqliteRepoMetaStore {
                     .map_err(map_sql)?;
             }
             tx.commit().map_err(map_sql)?;
+
             Ok(updated)
         })
         .await
@@ -470,22 +463,9 @@ fn sanitize_did(did: &RepoDid) -> String {
 }
 
 fn open_connection(path: Option<&Path>) -> Result<Connection, PortError> {
-    let conn = match path {
-        Some(p) => Connection::open(p).map_err(map_sql)?,
-        None => Connection::open_in_memory().map_err(map_sql)?,
-    };
-    if path.is_some() {
-        conn.pragma_update(None, "journal_mode", "WAL")
-            .map_err(map_sql)?;
-        conn.pragma_update(None, "synchronous", "NORMAL")
-            .map_err(map_sql)?;
-    }
-    conn.pragma_update(None, "foreign_keys", "ON")
-        .map_err(map_sql)?;
-    conn.pragma_update(None, "busy_timeout", 5000i64)
-        .map_err(map_sql)?;
-    conn.execute_batch(SCHEMA_SQL).map_err(map_sql)?;
+    let conn = open_sqlite(path, SCHEMA_SQL, true)?;
     migrate_schema(&conn)?;
+
     Ok(conn)
 }
 
@@ -536,112 +516,22 @@ fn is_missing_table_err(err: &rusqlite::Error) -> bool {
     matches!(err, rusqlite::Error::SqliteFailure(_, Some(msg)) if msg.contains("no such table"))
 }
 
-fn map_sql(err: rusqlite::Error) -> PortError {
-    match err {
-        rusqlite::Error::SqliteFailure(e, msg)
-            if e.code == rusqlite::ErrorCode::ConstraintViolation =>
-        {
-            PortError::AlreadyExists(msg.unwrap_or_else(|| e.to_string()))
-        }
-        other => PortError::Internal(format!("sqlite error: {other}")),
-    }
-}
-
-async fn spawn_db<T, F>(conn: Arc<Mutex<Connection>>, f: F) -> Result<T, PortError>
-where
-    T: Send + 'static,
-    F: FnOnce(&mut Connection) -> Result<T, PortError> + Send + 'static,
-{
-    tokio::task::spawn_blocking(move || {
-        let mut guard = conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        f(&mut guard)
-    })
-    .await
-    .map_err(|e| PortError::Internal(format!("blocking db task panicked: {e}")))?
-}
-
-fn now_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
-
-fn now_unix_micros() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_micros() as u64)
-        .unwrap_or(0)
-}
-
-fn parse_hosted_repo(row: &rusqlite::Row<'_>) -> Result<HostedRepo, PortError> {
-    let did: String = row.get(0).map_err(map_sql)?;
-    let owner: String = row.get(1).map_err(map_sql)?;
-    let rkey: String = row.get(2).map_err(map_sql)?;
-    let name: String = row.get(3).map_err(map_sql)?;
-    let fmt: String = row.get(4).map_err(map_sql)?;
-    let vis: String = row.get(5).map_err(map_sql)?;
-    let policy: String = row.get(6).map_err(map_sql)?;
-    let branch: String = row.get(7).map_err(map_sql)?;
-    let description: Option<String> = row.get(8).map_err(map_sql)?;
-    let created_at_secs: i64 = row.get(9).map_err(map_sql)?;
-
-    Ok(HostedRepo {
-        did: RepoDid::new(did).map_err(|e| PortError::Corrupt(e.to_string()))?,
-        owner: AccountDid::new(owner).map_err(|e| PortError::Corrupt(e.to_string()))?,
-        rkey: RepoRkey::new(rkey).map_err(|e| PortError::Corrupt(e.to_string()))?,
-        name: RepoName::new(name).map_err(|e| PortError::Corrupt(e.to_string()))?,
-        object_format: fmt
-            .parse::<ObjectFormat>()
-            .map_err(|e| PortError::Corrupt(e.to_string()))?,
-        visibility: vis
-            .parse::<Visibility>()
-            .map_err(|e| PortError::Corrupt(e.to_string()))?,
-        contribution_policy: match policy.as_str() {
-            "anyone" => ContributionPolicy::Anyone,
-            "collaborators" => ContributionPolicy::Collaborators,
-            "members" => ContributionPolicy::Members,
-            other => {
-                return Err(PortError::Corrupt(format!(
-                    "bad contribution_policy {other}"
-                )));
-            }
-        },
-        default_branch: BranchName::new(branch).map_err(|e| PortError::Corrupt(e.to_string()))?,
-        description,
-        created_at_secs,
-    })
-}
-
-fn load_repo_meta_tx(tx: &Transaction<'_>) -> Result<Option<HostedRepo>, PortError> {
-    tx.query_row(
-        "SELECT did, owner, rkey, name, object_format, visibility, contribution_policy, default_branch, description, created_at FROM repo_meta WHERE id = 1",
-        [],
-        |row| Ok(parse_hosted_repo(row)),
-    )
-    .optional()
-    .map_err(map_sql)?
-    .transpose()
-}
-
 fn load_repo_meta_conn(conn: &Connection) -> Result<Option<HostedRepo>, PortError> {
     conn.query_row(
         "SELECT did, owner, rkey, name, object_format, visibility, contribution_policy, default_branch, description, created_at FROM repo_meta WHERE id = 1",
         [],
-        |row| Ok(parse_hosted_repo(row)),
+        |row| Ok(parse_hosted_repo_row(row)),
     )
     .optional()
     .map_err(map_sql)?
     .transpose()
 }
 
-fn load_ref_snapshot_tx(
-    tx: &Transaction<'_>,
+fn load_ref_snapshot_conn(
+    conn: &Connection,
     default_branch: BranchName,
 ) -> Result<RefSnapshot, PortError> {
-    let mut stmt = tx
+    let mut stmt = conn
         .prepare("SELECT name, oid FROM git_refs ORDER BY name ASC")
         .map_err(map_sql)?;
     let rows = stmt
@@ -658,10 +548,138 @@ fn load_ref_snapshot_tx(
         let oid = Oid::from_bytes(&oid_bytes).map_err(|e| PortError::Corrupt(e.to_string()))?;
         refs.insert(ref_name, oid);
     }
+
     Ok(RefSnapshot {
         default_branch,
         refs,
     })
+}
+
+fn decode_pack_meta_row(row: &Row<'_>) -> Result<PackMeta, PortError> {
+    let pack_id: String = row.get(0).map_err(map_sql)?;
+    let level: i64 = row.get(1).map_err(map_sql)?;
+    let byte_size: i64 = row.get(2).map_err(map_sql)?;
+    let object_count: i64 = row.get(3).map_err(map_sql)?;
+    let inline_bytes: Option<Vec<u8>> = row.get(4).map_err(map_sql)?;
+    let state_str: String = row.get(5).map_err(map_sql)?;
+    let retiring_at: Option<i64> = row.get(6).map_err(map_sql)?;
+    let created_at_secs: i64 = row.get(7).map_err(map_sql)?;
+
+    let state = match state_str.as_str() {
+        "active" => PackState::Active,
+        "retiring" => PackState::Retiring {
+            retiring_at_secs: retiring_at.unwrap_or(0),
+        },
+        other => return Err(PortError::Corrupt(format!("bad pack state {other}"))),
+    };
+
+    Ok(PackMeta {
+        pack_id,
+        level: level as u8,
+        byte_size: byte_size as u64,
+        object_count: object_count as u64,
+        inline_bytes: inline_bytes.map(Bytes::from),
+        state,
+        created_at_secs,
+    })
+}
+
+fn load_packs_conn(conn: &Connection) -> Result<Vec<PackMeta>, PortError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT pack_id, level, byte_size, object_count, inline_bytes, state, retiring_at, created_at \
+             FROM git_packs ORDER BY created_at ASC",
+        )
+        .map_err(map_sql)?;
+    let rows = stmt
+        .query_map([], |row| Ok(decode_pack_meta_row(row)))
+        .map_err(map_sql)?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item.map_err(map_sql)??);
+    }
+
+    Ok(out)
+}
+
+fn decode_pack_location_row(row: &Row<'_>) -> Result<PackLocation, PortError> {
+    let oid_bytes: Vec<u8> = row.get(0).map_err(map_sql)?;
+    let kind_num: i64 = row.get(1).map_err(map_sql)?;
+    let pack_id: String = row.get(2).map_err(map_sql)?;
+    let offset: i64 = row.get(3).map_err(map_sql)?;
+    let clen: i64 = row.get(4).map_err(map_sql)?;
+    let ulen: i64 = row.get(5).map_err(map_sql)?;
+    let base_bytes: Option<Vec<u8>> = row.get(6).map_err(map_sql)?;
+
+    let oid = Oid::from_bytes(&oid_bytes).map_err(|e| PortError::Corrupt(e.to_string()))?;
+    let kind = ObjectKind::from_u8(kind_num as u8)
+        .ok_or_else(|| PortError::Corrupt(format!("bad object kind {kind_num}")))?;
+    let delta_base = base_bytes
+        .as_deref()
+        .map(Oid::from_bytes)
+        .transpose()
+        .map_err(|e| PortError::Corrupt(e.to_string()))?;
+
+    Ok(PackLocation {
+        oid,
+        kind,
+        pack_id,
+        pack_offset: offset as u64,
+        compressed_len: clen as u64,
+        uncompressed_len: ulen as u64,
+        delta_base,
+    })
+}
+
+fn upsert_pack_tx(tx: &Transaction<'_>, pack: &PackMeta) -> Result<(), PortError> {
+    let (state_str, retiring_at) = match pack.state {
+        PackState::Active => ("active", None),
+        PackState::Retiring { retiring_at_secs } => ("retiring", Some(retiring_at_secs)),
+    };
+    tx.execute(
+        "INSERT OR REPLACE INTO git_packs (pack_id, level, byte_size, object_count, inline_bytes, state, retiring_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            &pack.pack_id,
+            i64::from(pack.level),
+            pack.byte_size as i64,
+            pack.object_count as i64,
+            pack.inline_bytes.as_deref(),
+            state_str,
+            retiring_at,
+            pack.created_at_secs,
+        ],
+    )
+    .map_err(map_sql)?;
+
+    Ok(())
+}
+
+fn insert_objects_tx(
+    tx: &Transaction<'_>,
+    objects: &[PackLocation],
+    replace: bool,
+) -> Result<(), PortError> {
+    let sql = if replace {
+        "INSERT OR REPLACE INTO git_objects (oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+    } else {
+        "INSERT OR IGNORE INTO git_objects (oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+    };
+    let mut stmt = tx.prepare(sql).map_err(map_sql)?;
+    for loc in objects {
+        let base_bytes = loc.delta_base.as_ref().map(Oid::as_bytes);
+        stmt.execute(params![
+            loc.oid.as_bytes(),
+            i64::from(loc.kind.as_u8()),
+            &loc.pack_id,
+            loc.pack_offset as i64,
+            loc.compressed_len as i64,
+            loc.uncompressed_len as i64,
+            base_bytes,
+        ])
+        .map_err(map_sql)?;
+    }
+
+    Ok(())
 }
 
 fn apply_record_writes_tx(
@@ -774,7 +792,7 @@ fn insert_outbox_tx(tx: &Transaction<'_>, entry: &OutboxEntry) -> Result<(), Por
             i64::from(entry.delivered),
             i64::from(entry.attempts),
             entry.next_retry_at_secs,
-            now_unix_secs(),
+            SystemClock.now_unix_seconds(),
         ],
     )
     .map_err(map_sql)?;
@@ -888,17 +906,13 @@ fn load_head_conn(conn: &Connection) -> Result<Option<SignedAtCommit>, PortError
 
 impl RepoMetaStore for SqliteRepoMetaStore {
     fn create_repo<'a>(&'a self, repo: HostedRepo) -> BoxFuture<'a, Result<(), PortError>> {
-        let this = self.clone();
         Box::pin(async move {
-            let conn = this
-                .get_or_open(&repo.did, true)
-                .await?
-                .expect("create_if_missing returns Some");
+            let conn = self.get_or_open(&repo.did, true).await?.unwrap();
             spawn_db(conn, move |conn| {
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(map_sql)?;
-                if load_repo_meta_tx(&tx)?.is_some() {
+                if load_repo_meta_conn(&tx)?.is_some() {
                     return Err(PortError::AlreadyExists(repo.did.as_str().to_owned()));
                 }
                 tx.execute(
@@ -918,6 +932,7 @@ impl RepoMetaStore for SqliteRepoMetaStore {
                 )
                 .map_err(map_sql)?;
                 tx.commit().map_err(map_sql)?;
+
                 Ok(())
             })
             .await
@@ -928,14 +943,7 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         &'a self,
         repo: &'a RepoDid,
     ) -> BoxFuture<'a, Result<Option<HostedRepo>, PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Ok(None);
-            };
-            spawn_db(conn, |conn| load_repo_meta_conn(conn)).await
-        })
+        self.with_repo_opt(repo, None, |conn| load_repo_meta_conn(conn))
     }
 
     fn update_repo<'a>(
@@ -943,67 +951,39 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         repo: &'a RepoDid,
         patch: RepoPatch,
     ) -> BoxFuture<'a, Result<HostedRepo, PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Err(PortError::NotFound(repo.as_str().to_owned()));
-            };
-            spawn_db(conn, move |conn| {
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(map_sql)?;
-                let mut current = load_repo_meta_tx(&tx)?
-                    .ok_or_else(|| PortError::NotFound(repo.as_str().to_owned()))?;
-                if let Some(name) = patch.name {
-                    current.name = name;
-                }
-                if let Some(rkey) = patch.rkey {
-                    current.rkey = rkey;
-                }
-                if let Some(branch) = patch.default_branch {
-                    current.default_branch = branch;
-                }
-                if let Some(vis) = patch.visibility {
-                    current.visibility = vis;
-                }
-                if let Some(policy) = patch.contribution_policy {
-                    current.contribution_policy = policy;
-                }
-                if let Some(desc) = patch.description {
-                    current.description = desc;
-                }
-                tx.execute(
-                    "UPDATE repo_meta SET name = ?1, rkey = ?2, default_branch = ?3, visibility = ?4, contribution_policy = ?5, description = ?6 WHERE id = 1",
-                    params![
-                        current.name.as_str(),
-                        current.rkey.as_str(),
-                        current.default_branch.as_str(),
-                        current.visibility.as_str(),
-                        current.contribution_policy.as_str(),
-                        current.description.as_deref(),
-                    ],
-                )
+        let repo_did = repo.clone();
+        self.with_repo(repo, move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql)?;
-                tx.commit().map_err(map_sql)?;
-                Ok(current)
-            })
-            .await
+            let mut current = load_repo_meta_conn(&tx)?
+                .ok_or_else(|| PortError::NotFound(repo_did.as_str().to_owned()))?;
+            current.apply_patch(patch);
+            tx.execute(
+                "UPDATE repo_meta SET name = ?1, rkey = ?2, default_branch = ?3, visibility = ?4, contribution_policy = ?5, description = ?6 WHERE id = 1",
+                params![
+                    current.name.as_str(),
+                    current.rkey.as_str(),
+                    current.default_branch.as_str(),
+                    current.visibility.as_str(),
+                    current.contribution_policy.as_str(),
+                    current.description.as_deref(),
+                ],
+            )
+            .map_err(map_sql)?;
+            tx.commit().map_err(map_sql)?;
+
+            Ok(current)
         })
     }
 
     fn delete_repo<'a>(&'a self, repo: &'a RepoDid) -> BoxFuture<'a, Result<(), PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
         Box::pin(async move {
             {
-                let mut map = this
-                    .conns
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                map.remove(&repo);
+                let mut map = self.conns.write().unwrap();
+                map.remove(repo);
             }
-            if let Some(path) = this.repo_path(&repo) {
+            if let Some(path) = self.repo_path(repo) {
                 tokio::task::spawn_blocking(move || {
                     for suffix in ["", "-wal", "-shm"] {
                         let candidate = PathBuf::from(format!("{}{suffix}", path.display()));
@@ -1015,6 +995,7 @@ impl RepoMetaStore for SqliteRepoMetaStore {
                 .await
                 .map_err(|e| PortError::Internal(format!("blocking delete task panicked: {e}")))?;
             }
+
             Ok(())
         })
     }
@@ -1024,171 +1005,125 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         repo: &'a RepoDid,
         tx_req: PushCommitTx,
     ) -> BoxFuture<'a, Result<PushCommitResult, PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Err(PortError::NotFound(repo.as_str().to_owned()));
+        let repo_did = repo.clone();
+        self.with_repo(repo, move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql)?;
+            let mut meta = load_repo_meta_conn(&tx)?
+                .ok_or_else(|| PortError::NotFound(repo_did.as_str().to_owned()))?;
+            let now = SystemClock.now_unix_seconds();
+
+            // 1. Atomic Ref CAS verification & mutation
+            for RefUpdate { name, transition } in &tx_req.ref_updates {
+                let current: Option<Vec<u8>> = tx
+                    .query_row(
+                        "SELECT oid FROM git_refs WHERE name = ?1",
+                        params![name.as_str()],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(map_sql)?;
+                let current_oid = current
+                    .as_deref()
+                    .map(Oid::from_bytes)
+                    .transpose()
+                    .map_err(|e| PortError::Corrupt(e.to_string()))?;
+
+                match *transition {
+                    RefTransition::Create { new } => {
+                        if let Some(actual) = current_oid {
+                            return Err(PortError::CasConflict(format!(
+                                "ref {name} already exists at {actual}"
+                            )));
+                        }
+                        tx.execute(
+                            "INSERT INTO git_refs (name, oid, updated_at) VALUES (?1, ?2, ?3)",
+                            params![name.as_str(), new.as_bytes(), now],
+                        )
+                        .map_err(map_sql)?;
+                    }
+                    RefTransition::Advance { old, new } => {
+                        if current_oid != Some(old) {
+                            return Err(PortError::CasConflict(format!(
+                                "ref {name} expected {old}, found {current_oid:?}"
+                            )));
+                        }
+                        tx.execute(
+                            "UPDATE git_refs SET oid = ?1, updated_at = ?2 WHERE name = ?3",
+                            params![new.as_bytes(), now, name.as_str()],
+                        )
+                        .map_err(map_sql)?;
+                    }
+                    RefTransition::Delete { old } => {
+                        if current_oid != Some(old) {
+                            return Err(PortError::CasConflict(format!(
+                                "ref {name} delete expected {old}, found {current_oid:?}"
+                            )));
+                        }
+                        tx.execute("DELETE FROM git_refs WHERE name = ?1", params![name.as_str()])
+                            .map_err(map_sql)?;
+                    }
+                }
+            }
+
+            // 2. Optional default branch update
+            if let Some(branch) = tx_req.new_default_branch {
+                tx.execute(
+                    "UPDATE repo_meta SET default_branch = ?1 WHERE id = 1",
+                    params![branch.as_str()],
+                )
+                .map_err(map_sql)?;
+                meta.default_branch = branch;
+            }
+
+            // 3. Packfile metadata & pack object locations
+            if let Some(pack) = &tx_req.pack {
+                upsert_pack_tx(&tx, pack)?;
+            }
+            insert_objects_tx(&tx, &tx_req.objects, false)?;
+
+            // 4. Commit-graph rows
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT OR IGNORE INTO git_commits (oid, tree_oid, parents, author_time, committer_time, author_line, summary) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    )
+                    .map_err(map_sql)?;
+                for c in &tx_req.commits {
+                    let mut parents_blob = Vec::new();
+                    for p in &c.parents {
+                        parents_blob.extend_from_slice(p.as_bytes());
+                    }
+                    stmt.execute(params![
+                        c.oid.as_bytes(),
+                        c.tree_oid.as_bytes(),
+                        &parents_blob,
+                        c.author_time,
+                        c.committer_time,
+                        &c.author_line,
+                        &c.summary,
+                    ])
+                    .map_err(map_sql)?;
+                }
+            }
+
+            // 5. ATProto records, commit, and transactional outbox
+            apply_record_writes_tx(&tx, &repo_did, &tx_req.record_writes)?;
+            let commit_head = if let Some(at_commit) = &tx_req.at_commit {
+                upsert_at_commit_tx(&tx, at_commit)?;
+                Some(at_commit.head.clone())
+            } else {
+                None
             };
-            spawn_db(conn, move |conn| {
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(map_sql)?;
-                let mut meta = load_repo_meta_tx(&tx)?
-                    .ok_or_else(|| PortError::NotFound(repo.as_str().to_owned()))?;
-                let now = now_unix_secs();
+            if let Some(outbox) = &tx_req.outbox {
+                insert_outbox_tx(&tx, outbox)?;
+            }
 
-                // 1. Atomic Ref CAS verification & mutation
-                for RefUpdate { name, transition } in &tx_req.ref_updates {
-                    let current: Option<Vec<u8>> = tx
-                        .query_row(
-                            "SELECT oid FROM git_refs WHERE name = ?1",
-                            params![name.as_str()],
-                            |row| row.get(0),
-                        )
-                        .optional()
-                        .map_err(map_sql)?;
-                    let current_oid = current
-                        .as_deref()
-                        .map(Oid::from_bytes)
-                        .transpose()
-                        .map_err(|e| PortError::Corrupt(e.to_string()))?;
+            let refs = load_ref_snapshot_conn(&tx, meta.default_branch)?;
+            tx.commit().map_err(map_sql)?;
 
-                    match *transition {
-                        RefTransition::Create { new } => {
-                            if let Some(actual) = current_oid {
-                                return Err(PortError::CasConflict(format!(
-                                    "ref {name} already exists at {actual}"
-                                )));
-                            }
-                            tx.execute(
-                                "INSERT INTO git_refs (name, oid, updated_at) VALUES (?1, ?2, ?3)",
-                                params![name.as_str(), new.as_bytes(), now],
-                            )
-                            .map_err(map_sql)?;
-                        }
-                        RefTransition::Advance { old, new } => {
-                            if current_oid != Some(old) {
-                                return Err(PortError::CasConflict(format!(
-                                    "ref {name} expected {old}, found {current_oid:?}"
-                                )));
-                            }
-                            tx.execute(
-                                "UPDATE git_refs SET oid = ?1, updated_at = ?2 WHERE name = ?3",
-                                params![new.as_bytes(), now, name.as_str()],
-                            )
-                            .map_err(map_sql)?;
-                        }
-                        RefTransition::Delete { old } => {
-                            if current_oid != Some(old) {
-                                return Err(PortError::CasConflict(format!(
-                                    "ref {name} delete expected {old}, found {current_oid:?}"
-                                )));
-                            }
-                            tx.execute("DELETE FROM git_refs WHERE name = ?1", params![name.as_str()])
-                                .map_err(map_sql)?;
-                        }
-                    }
-                }
-
-                // 2. Optional default branch update
-                if let Some(branch) = tx_req.new_default_branch {
-                    tx.execute(
-                        "UPDATE repo_meta SET default_branch = ?1 WHERE id = 1",
-                        params![branch.as_str()],
-                    )
-                    .map_err(map_sql)?;
-                    meta.default_branch = branch;
-                }
-
-                // 3. Packfile metadata
-                if let Some(pack) = &tx_req.pack {
-                    let (state_str, retiring_at) = match pack.state {
-                        PackState::Active => ("active", None),
-                        PackState::Retiring { retiring_at_secs } => {
-                            ("retiring", Some(retiring_at_secs))
-                        }
-                    };
-                    tx.execute(
-                        "INSERT OR REPLACE INTO git_packs (pack_id, level, byte_size, object_count, inline_bytes, state, retiring_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                        params![
-                            &pack.pack_id,
-                            i64::from(pack.level),
-                            pack.byte_size as i64,
-                            pack.object_count as i64,
-                            pack.inline_bytes.as_deref(),
-                            state_str,
-                            retiring_at,
-                            pack.created_at_secs,
-                        ],
-                    )
-                    .map_err(map_sql)?;
-                }
-
-                // 4. Pack object locations
-                {
-                    let mut stmt = tx
-                        .prepare(
-                            "INSERT OR IGNORE INTO git_objects (oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                        )
-                        .map_err(map_sql)?;
-                    for loc in &tx_req.objects {
-                        let base_bytes = loc.delta_base.as_ref().map(Oid::as_bytes);
-                        stmt.execute(params![
-                            loc.oid.as_bytes(),
-                            i64::from(loc.kind.as_u8()),
-                            &loc.pack_id,
-                            loc.pack_offset as i64,
-                            loc.compressed_len as i64,
-                            loc.uncompressed_len as i64,
-                            base_bytes,
-                        ])
-                        .map_err(map_sql)?;
-                    }
-                }
-
-                // 5. Commit-graph rows
-                {
-                    let mut stmt = tx
-                        .prepare(
-                            "INSERT OR IGNORE INTO git_commits (oid, tree_oid, parents, author_time, committer_time, author_line, summary) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                        )
-                        .map_err(map_sql)?;
-                    for c in &tx_req.commits {
-                        let mut parents_blob = Vec::new();
-                        for p in &c.parents {
-                            parents_blob.extend_from_slice(p.as_bytes());
-                        }
-                        stmt.execute(params![
-                            c.oid.as_bytes(),
-                            c.tree_oid.as_bytes(),
-                            &parents_blob,
-                            c.author_time,
-                            c.committer_time,
-                            &c.author_line,
-                            &c.summary,
-                        ])
-                        .map_err(map_sql)?;
-                    }
-                }
-
-                // 6. ATProto records, commit, and transactional outbox
-                apply_record_writes_tx(&tx, &repo, &tx_req.record_writes)?;
-                let commit_head = if let Some(at_commit) = &tx_req.at_commit {
-                    upsert_at_commit_tx(&tx, at_commit)?;
-                    Some(at_commit.head.clone())
-                } else {
-                    None
-                };
-                if let Some(outbox) = &tx_req.outbox {
-                    insert_outbox_tx(&tx, outbox)?;
-                }
-
-                let refs = load_ref_snapshot_tx(&tx, meta.default_branch)?;
-                tx.commit().map_err(map_sql)?;
-                Ok(PushCommitResult { refs, commit_head })
-            })
-            .await
+            Ok(PushCommitResult { refs, commit_head })
         })
     }
 
@@ -1197,49 +1132,37 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         repo: &'a RepoDid,
         tx_req: RecordCommitTx,
     ) -> BoxFuture<'a, Result<RecordCommitResult, PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Err(PortError::NotFound(repo.as_str().to_owned()));
-            };
-            spawn_db(conn, move |conn| {
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(map_sql)?;
-                if load_repo_meta_tx(&tx)?.is_none() {
-                    return Err(PortError::NotFound(repo.as_str().to_owned()));
-                }
-                apply_record_writes_tx(&tx, &repo, &tx_req.writes)?;
-                upsert_at_commit_tx(&tx, &tx_req.at_commit)?;
-                if let Some(outbox) = &tx_req.outbox {
-                    insert_outbox_tx(&tx, outbox)?;
-                }
-                tx.commit().map_err(map_sql)?;
-                Ok(RecordCommitResult {
-                    head: tx_req.at_commit.head,
-                })
+        let repo_did = repo.clone();
+        self.with_repo(repo, move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql)?;
+            if load_repo_meta_conn(&tx)?.is_none() {
+                return Err(PortError::NotFound(repo_did.as_str().to_owned()));
+            }
+            apply_record_writes_tx(&tx, &repo_did, &tx_req.writes)?;
+            upsert_at_commit_tx(&tx, &tx_req.at_commit)?;
+            if let Some(outbox) = &tx_req.outbox {
+                insert_outbox_tx(&tx, outbox)?;
+            }
+            tx.commit().map_err(map_sql)?;
+
+            Ok(RecordCommitResult {
+                head: tx_req.at_commit.head,
             })
-            .await
         })
     }
 
     fn list_refs<'a>(&'a self, repo: &'a RepoDid) -> BoxFuture<'a, Result<RefSnapshot, PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Err(PortError::NotFound(repo.as_str().to_owned()));
-            };
-            spawn_db(conn, move |conn| {
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Deferred)
-                    .map_err(map_sql)?;
-                let meta = load_repo_meta_tx(&tx)?
-                    .ok_or_else(|| PortError::NotFound(repo.as_str().to_owned()))?;
-                load_ref_snapshot_tx(&tx, meta.default_branch)
-            })
-            .await
+        let repo_did = repo.clone();
+        self.with_repo(repo, move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Deferred)
+                .map_err(map_sql)?;
+            let meta = load_repo_meta_conn(&tx)?
+                .ok_or_else(|| PortError::NotFound(repo_did.as_str().to_owned()))?;
+
+            load_ref_snapshot_conn(&tx, meta.default_branch)
         })
     }
 
@@ -1248,61 +1171,26 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         repo: &'a RepoDid,
         oids: &'a [Oid],
     ) -> BoxFuture<'a, Result<Vec<Option<PackLocation>>, PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
         let oids = oids.to_vec();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Err(PortError::NotFound(repo.as_str().to_owned()));
-            };
-            spawn_db(conn, move |conn| {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base FROM git_objects WHERE oid = ?1",
-                    )
-                    .map_err(map_sql)?;
-                let mut results = Vec::with_capacity(oids.len());
-                for oid in oids {
-                    let found = stmt
-                        .query_row(params![oid.as_bytes()], |row| {
-                            Ok((
-                                row.get::<_, i64>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, i64>(2)?,
-                                row.get::<_, i64>(3)?,
-                                row.get::<_, i64>(4)?,
-                                row.get::<_, Option<Vec<u8>>>(5)?,
-                            ))
-                        })
-                        .optional()
-                        .map_err(map_sql)?;
-                    let loc = match found {
-                        Some((kind_num, pack_id, offset, clen, ulen, base_bytes)) => {
-                            let kind = ObjectKind::from_u8(kind_num as u8).ok_or_else(|| {
-                                PortError::Corrupt(format!("bad object kind {kind_num}"))
-                            })?;
-                            let delta_base = base_bytes
-                                .as_deref()
-                                .map(Oid::from_bytes)
-                                .transpose()
-                                .map_err(|e| PortError::Corrupt(e.to_string()))?;
-                            Some(PackLocation {
-                                oid,
-                                kind,
-                                pack_id,
-                                pack_offset: offset as u64,
-                                compressed_len: clen as u64,
-                                uncompressed_len: ulen as u64,
-                                delta_base,
-                            })
-                        }
-                        None => None,
-                    };
-                    results.push(loc);
-                }
-                Ok(results)
-            })
-            .await
+        self.with_repo(repo, move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base FROM git_objects WHERE oid = ?1",
+                )
+                .map_err(map_sql)?;
+            let mut results = Vec::with_capacity(oids.len());
+            for oid in oids {
+                let loc = stmt
+                    .query_row(params![oid.as_bytes()], |row| {
+                        Ok(decode_pack_location_row(row))
+                    })
+                    .optional()
+                    .map_err(map_sql)?
+                    .transpose()?;
+                results.push(loc);
+            }
+
+            Ok(results)
         })
     }
 
@@ -1310,57 +1198,7 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         &'a self,
         repo: &'a RepoDid,
     ) -> BoxFuture<'a, Result<Vec<PackMeta>, PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Err(PortError::NotFound(repo.as_str().to_owned()));
-            };
-            spawn_db(conn, |conn| {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT pack_id, level, byte_size, object_count, inline_bytes, state, retiring_at, created_at FROM git_packs ORDER BY created_at ASC",
-                    )
-                    .map_err(map_sql)?;
-                let rows = stmt
-                    .query_map([], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, i64>(1)?,
-                            row.get::<_, i64>(2)?,
-                            row.get::<_, i64>(3)?,
-                            row.get::<_, Option<Vec<u8>>>(4)?,
-                            row.get::<_, String>(5)?,
-                            row.get::<_, Option<i64>>(6)?,
-                            row.get::<_, i64>(7)?,
-                        ))
-                    })
-                    .map_err(map_sql)?;
-                let mut out = Vec::new();
-                for item in rows {
-                    let (pack_id, level, size, count, inline, state_str, retiring_at, created_at) =
-                        item.map_err(map_sql)?;
-                    let state = match state_str.as_str() {
-                        "active" => PackState::Active,
-                        "retiring" => PackState::Retiring {
-                            retiring_at_secs: retiring_at.unwrap_or(0),
-                        },
-                        other => return Err(PortError::Corrupt(format!("bad pack state {other}"))),
-                    };
-                    out.push(PackMeta {
-                        pack_id,
-                        level: level as u8,
-                        byte_size: size as u64,
-                        object_count: count as u64,
-                        inline_bytes: inline.map(Bytes::from),
-                        state,
-                        created_at_secs: created_at,
-                    });
-                }
-                Ok(out)
-            })
-            .await
-        })
+        self.with_repo(repo, |conn| load_packs_conn(conn))
     }
 
     fn get_commit<'a>(
@@ -1368,14 +1206,7 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         repo: &'a RepoDid,
         oid: Oid,
     ) -> BoxFuture<'a, Result<Option<CommitRow>, PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Err(PortError::NotFound(repo.as_str().to_owned()));
-            };
-            spawn_db(conn, move |conn| get_commit_conn(conn, oid)).await
-        })
+        self.with_repo(repo, move |conn| get_commit_conn(conn, oid))
     }
 
     fn query_commits<'a>(
@@ -1383,101 +1214,29 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         repo: &'a RepoDid,
         query: CommitGraphQuery,
     ) -> BoxFuture<'a, Result<CommitGraphPage, PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Err(PortError::NotFound(repo.as_str().to_owned()));
-            };
-            spawn_db(conn, move |conn| {
-                let limit = (query.limit.max(1)) as usize;
-                if let Some(tip) = query.tip {
-                    let mut heap: BinaryHeap<(i64, Reverse<u64>, Oid)> = BinaryHeap::new();
-                    let mut visited = HashSet::new();
-                    let mut arrival = 0u64;
-                    if let Some(first) = get_commit_conn(conn, tip)? {
-                        visited.insert(first.oid);
-                        arrival += 1;
-                        heap.push((first.committer_time, Reverse(arrival), first.oid));
-                    }
-                    let mut past_cursor = query.cursor.is_none();
-                    let mut collected = Vec::new();
-                    while let Some((_, _, oid)) = heap.pop() {
-                        let Some(row) = get_commit_conn(conn, oid)? else {
-                            continue;
-                        };
-                        for &parent in &row.parents {
-                            if visited.insert(parent)
-                                && let Some(p_row) = get_commit_conn(conn, parent)?
-                            {
-                                arrival += 1;
-                                heap.push((p_row.committer_time, Reverse(arrival), p_row.oid));
-                            }
-                        }
-                        if !past_cursor {
-                            if query.cursor == Some(oid) {
-                                past_cursor = true;
-                            }
-                            continue;
-                        }
-                        collected.push(row);
-                        if collected.len() > limit {
-                            break;
-                        }
-                    }
-                    let has_more = collected.len() > limit;
-                    if has_more {
-                        collected.truncate(limit);
-                    }
-                    let next_cursor = if has_more {
-                        collected.last().map(|c| c.oid)
-                    } else {
-                        None
-                    };
-                    return Ok(CommitGraphPage {
-                        commits: collected,
-                        next_cursor,
-                    });
-                }
+        self.with_repo(repo, move |conn| {
+            if let Some(tip) = query.tip {
+                return walk_commit_graph_from_tip(tip, query.cursor, query.limit, |oid| {
+                    get_commit_conn(conn, oid)
+                });
+            }
 
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT oid, tree_oid, parents, author_time, committer_time, author_line, summary FROM git_commits ORDER BY committer_time DESC, oid ASC",
-                    )
-                    .map_err(map_sql)?;
-                let rows = stmt
-                    .query_map([], |row| Ok(decode_commit_row(row)))
-                    .map_err(map_sql)?;
-                let mut past_cursor = query.cursor.is_none();
-                let mut collected = Vec::new();
-                for item in rows {
-                    let row = item.map_err(map_sql)??;
-                    if !past_cursor {
-                        if query.cursor == Some(row.oid) {
-                            past_cursor = true;
-                        }
-                        continue;
-                    }
-                    collected.push(row);
-                    if collected.len() > limit {
-                        break;
-                    }
-                }
-                let has_more = collected.len() > limit;
-                if has_more {
-                    collected.truncate(limit);
-                }
-                let next_cursor = if has_more {
-                    collected.last().map(|c| c.oid)
-                } else {
-                    None
-                };
-                Ok(CommitGraphPage {
-                    commits: collected,
-                    next_cursor,
-                })
-            })
-            .await
+            let mut stmt = conn
+                .prepare(
+                    "SELECT oid, tree_oid, parents, author_time, committer_time, author_line, summary FROM git_commits ORDER BY committer_time DESC, oid ASC",
+                )
+                .map_err(map_sql)?;
+            let rows = stmt
+                .query_map([], |row| Ok(decode_commit_row(row)))
+                .map_err(map_sql)?;
+
+            paginate_commits(
+                query.cursor,
+                query.limit,
+                rows.map(|item| item.map_err(map_sql)?),
+                |row| row.oid,
+                |row| row,
+            )
         })
     }
 
@@ -1487,34 +1246,26 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         collection: &'a RecordCollection,
         rkey: &'a RecordRkey,
     ) -> BoxFuture<'a, Result<Option<StoredRecord>, PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
         let collection = collection.clone();
         let rkey = rkey.clone();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Ok(None);
-            };
-            spawn_db(conn, move |conn| {
-                conn.query_row(
-                    "SELECT cid, body FROM at_records WHERE collection = ?1 AND rkey = ?2",
-                    params![collection.as_str(), rkey.as_str()],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
-                )
-                .optional()
-                .map_err(map_sql)?
-                .map(|(cid_str, body)| {
-                    Ok(StoredRecord {
-                        collection,
-                        rkey,
-                        cid: RecordCid::parse(&cid_str)
-                            .ok_or_else(|| PortError::Corrupt(format!("bad cid {cid_str}")))?,
-                        body: Bytes::from(body),
-                    })
+        self.with_repo_opt(repo, None, move |conn| {
+            conn.query_row(
+                "SELECT cid, body FROM at_records WHERE collection = ?1 AND rkey = ?2",
+                params![collection.as_str(), rkey.as_str()],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()
+            .map_err(map_sql)?
+            .map(|(cid_str, body)| {
+                Ok(StoredRecord {
+                    collection,
+                    rkey,
+                    cid: RecordCid::parse(&cid_str)
+                        .ok_or_else(|| PortError::Corrupt(format!("bad cid {cid_str}")))?,
+                    body: Bytes::from(body),
                 })
-                .transpose()
             })
-            .await
+            .transpose()
         })
     }
 
@@ -1523,50 +1274,42 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         repo: &'a RepoDid,
         query: ListRecordsQuery,
     ) -> BoxFuture<'a, Result<Vec<StoredRecord>, PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Ok(Vec::new());
+        self.with_repo_opt(repo, Vec::new(), move |conn| {
+            let sql = if query.reverse {
+                "SELECT rkey, cid, body FROM at_records WHERE collection = ?1 AND (?2 IS NULL OR rkey > ?2) ORDER BY rkey ASC LIMIT ?3"
+            } else {
+                "SELECT rkey, cid, body FROM at_records WHERE collection = ?1 AND (?2 IS NULL OR rkey < ?2) ORDER BY rkey DESC LIMIT ?3"
             };
-            spawn_db(conn, move |conn| {
-                let sql = if query.reverse {
-                    "SELECT rkey, cid, body FROM at_records WHERE collection = ?1 AND (?2 IS NULL OR rkey > ?2) ORDER BY rkey ASC LIMIT ?3"
-                } else {
-                    "SELECT rkey, cid, body FROM at_records WHERE collection = ?1 AND (?2 IS NULL OR rkey < ?2) ORDER BY rkey DESC LIMIT ?3"
-                };
-                let mut stmt = conn.prepare(sql).map_err(map_sql)?;
-                let rows = stmt
-                    .query_map(
-                        params![
-                            query.collection.as_str(),
-                            query.cursor.as_deref(),
-                            i64::from(query.limit),
-                        ],
-                        |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, Vec<u8>>(2)?,
-                            ))
-                        },
-                    )
-                    .map_err(map_sql)?;
-                let mut out = Vec::new();
-                for item in rows {
-                    let (rkey, cid_str, body) = item.map_err(map_sql)?;
-                    out.push(StoredRecord {
-                        collection: query.collection.clone(),
-                        rkey: RecordRkey::new(rkey)
-                            .map_err(|e| PortError::Corrupt(e.to_string()))?,
-                        cid: RecordCid::parse(&cid_str)
-                            .ok_or_else(|| PortError::Corrupt(format!("bad cid {cid_str}")))?,
-                        body: Bytes::from(body),
-                    });
-                }
-                Ok(out)
-            })
-            .await
+            let mut stmt = conn.prepare(sql).map_err(map_sql)?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        query.collection.as_str(),
+                        query.cursor.as_deref(),
+                        i64::from(query.limit),
+                    ],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Vec<u8>>(2)?,
+                        ))
+                    },
+                )
+                .map_err(map_sql)?;
+            let mut out = Vec::new();
+            for item in rows {
+                let (rkey, cid_str, body) = item.map_err(map_sql)?;
+                out.push(StoredRecord {
+                    collection: query.collection.clone(),
+                    rkey: RecordRkey::new(rkey).map_err(|e| PortError::Corrupt(e.to_string()))?,
+                    cid: RecordCid::parse(&cid_str)
+                        .ok_or_else(|| PortError::Corrupt(format!("bad cid {cid_str}")))?,
+                    body: Bytes::from(body),
+                });
+            }
+
+            Ok(out)
         })
     }
 
@@ -1574,44 +1317,29 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         &'a self,
         repo: &'a RepoDid,
     ) -> BoxFuture<'a, Result<Vec<StoredRecord>, PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Ok(Vec::new());
-            };
-            spawn_db(conn, |conn| load_all_records_conn(conn)).await
-        })
+        self.with_repo_opt(repo, Vec::new(), |conn| load_all_records_conn(conn))
     }
 
     fn collections<'a>(
         &'a self,
         repo: &'a RepoDid,
     ) -> BoxFuture<'a, Result<Vec<RecordCollection>, PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Ok(Vec::new());
-            };
-            spawn_db(conn, |conn| {
-                let mut stmt = conn
-                    .prepare("SELECT DISTINCT collection FROM at_records ORDER BY collection ASC")
-                    .map_err(map_sql)?;
-                let rows = stmt
-                    .query_map([], |row| row.get::<_, String>(0))
-                    .map_err(map_sql)?;
-                let mut out = Vec::new();
-                for item in rows {
-                    let col = item.map_err(map_sql)?;
-                    out.push(
-                        RecordCollection::new(col)
-                            .map_err(|e| PortError::Corrupt(e.to_string()))?,
-                    );
-                }
-                Ok(out)
-            })
-            .await
+        self.with_repo_opt(repo, Vec::new(), |conn| {
+            let mut stmt = conn
+                .prepare("SELECT DISTINCT collection FROM at_records ORDER BY collection ASC")
+                .map_err(map_sql)?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(map_sql)?;
+            let mut out = Vec::new();
+            for item in rows {
+                let col = item.map_err(map_sql)?;
+                out.push(
+                    RecordCollection::new(col).map_err(|e| PortError::Corrupt(e.to_string()))?,
+                );
+            }
+
+            Ok(out)
         })
     }
 
@@ -1619,23 +1347,15 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         &'a self,
         repo: &'a RepoDid,
     ) -> BoxFuture<'a, Result<Option<SignedAtCommit>, PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Ok(None);
-            };
-            spawn_db(conn, |conn| load_head_conn(conn)).await
-        })
+        self.with_repo_opt(repo, None, |conn| load_head_conn(conn))
     }
 
     fn heads<'a>(&'a self) -> BoxFuture<'a, Result<Vec<(RepoDid, CommitHead)>, PortError>> {
-        let this = self.clone();
         Box::pin(async move {
             // In disk mode, discover any persisted repo DBs off the async
             // runtime thread using read-only handles (no write locks, no DDL,
             // never recreates deleted DBs).
-            if let StorageMode::Disk(dir) = this.mode.clone() {
+            if let StorageMode::Disk(dir) = self.mode.clone() {
                 return tokio::task::spawn_blocking(move || {
                     let entries = std::fs::read_dir(&dir)
                         .map_err(|e| PortError::Internal(format!("read repos dir: {e}")))?;
@@ -1654,7 +1374,7 @@ impl RepoMetaStore for SqliteRepoMetaStore {
                             .query_row(
                                 "SELECT did, owner, rkey, name, object_format, visibility, contribution_policy, default_branch, description, created_at FROM repo_meta WHERE id = 1",
                                 [],
-                                |row| Ok(parse_hosted_repo(row)),
+                                |row| Ok(parse_hosted_repo_row(row)),
                             )
                             .optional()
                         {
@@ -1698,6 +1418,7 @@ impl RepoMetaStore for SqliteRepoMetaStore {
                         }
                     }
                     out.sort_by(|a, b| a.0.cmp(&b.0));
+
                     Ok(out)
                 })
                 .await
@@ -1705,10 +1426,7 @@ impl RepoMetaStore for SqliteRepoMetaStore {
             }
 
             let pairs: Vec<(RepoDid, Arc<Mutex<Connection>>)> = {
-                let map = this
-                    .conns
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let map = self.conns.read().unwrap();
                 map.iter()
                     .map(|(k, v)| (k.clone(), Arc::clone(v)))
                     .collect()
@@ -1720,6 +1438,7 @@ impl RepoMetaStore for SqliteRepoMetaStore {
                 }
             }
             out.sort_by(|a, b| a.0.cmp(&b.0));
+
             Ok(out)
         })
     }
@@ -1729,59 +1448,21 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         repo: &'a RepoDid,
         path_filter: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
         let path_filter = path_filter.map(str::to_owned);
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
+        self.with_repo_opt(repo, None, move |conn| {
+            let Some(commit) = load_head_conn(conn)? else {
                 return Ok(None);
             };
-            spawn_db(conn, move |conn| {
-                let Some(commit) = load_head_conn(conn)? else {
-                    return Ok(None);
-                };
-                let records = load_all_records_conn(conn)?;
-                let mut record_cids: BTreeMap<String, Cid> = BTreeMap::new();
-                let mut record_bodies: BTreeMap<String, (Cid, Bytes)> = BTreeMap::new();
-                for rec in records {
-                    let key = format!("{}/{}", rec.collection, rec.rkey);
-                    let cid = rec.cid.cid();
-                    record_cids.insert(key.clone(), cid);
-                    record_bodies.insert(key, (cid, rec.body));
-                }
+            let records = load_all_records_conn(conn)?;
+            let car_bytes = prusik_atrepo::export_repo_car(
+                commit.head.cid.cid(),
+                &commit.commit_bytes,
+                &records,
+                path_filter.as_deref(),
+            )
+            .map_err(|e| PortError::Internal(e.to_string()))?;
 
-                let tree = match path_filter.as_deref() {
-                    Some(target) => prusik_atrepo::proof(&record_cids, target)
-                        .map_err(|e| PortError::Internal(e.to_string()))?,
-                    None => prusik_atrepo::build(&record_cids)
-                        .map_err(|e| PortError::Internal(e.to_string()))?,
-                };
-
-                let commit_cid = commit.head.cid.cid();
-                let mut blocks: Vec<(Cid, Vec<u8>)> =
-                    Vec::with_capacity(1 + tree.nodes.len() + record_bodies.len());
-                blocks.push((commit_cid, commit.commit_bytes.to_vec()));
-                blocks.extend(tree.nodes);
-
-                match path_filter.as_deref() {
-                    Some(target) => {
-                        if let Some((cid, body)) = record_bodies.get(target) {
-                            blocks.push((*cid, body.to_vec()));
-                        }
-                    }
-                    None => {
-                        for (_, (cid, body)) in record_bodies {
-                            blocks.push((cid, body.to_vec()));
-                        }
-                    }
-                }
-
-                let car_bytes =
-                    prusik_atrepo::car(commit_cid, blocks.iter().map(|(c, b)| (c, b.as_slice())))
-                        .map_err(|e| PortError::Internal(e.to_string()))?;
-                Ok(Some(Bytes::from(car_bytes)))
-            })
-            .await
+            Ok(Some(Bytes::from(car_bytes)))
         })
     }
 
@@ -1790,27 +1471,20 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         repo: &'a RepoDid,
         blob: StoredBlobMeta,
     ) -> BoxFuture<'a, Result<(), PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Err(PortError::NotFound(repo.as_str().to_owned()));
-            };
-            spawn_db(conn, move |conn| {
-                conn.execute(
-                    "INSERT OR REPLACE INTO blobs (cid, mime_type, size, rev, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        blob.cid.to_string(),
-                        &blob.mime_type,
-                        blob.size as i64,
-                        blob.rev.as_ref().map(Tid::as_str),
-                        blob.created_at_secs,
-                    ],
-                )
-                .map_err(map_sql)?;
-                Ok(())
-            })
-            .await
+        self.with_repo(repo, move |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO blobs (cid, mime_type, size, rev, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    blob.cid.to_string(),
+                    &blob.mime_type,
+                    blob.size as i64,
+                    blob.rev.as_ref().map(Tid::as_str),
+                    blob.created_at_secs,
+                ],
+            )
+            .map_err(map_sql)?;
+
+            Ok(())
         })
     }
 
@@ -1819,43 +1493,35 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         repo: &'a RepoDid,
         cid: BlobCid,
     ) -> BoxFuture<'a, Result<Option<StoredBlobMeta>, PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Ok(None);
-            };
-            spawn_db(conn, move |conn| {
-                conn.query_row(
-                    "SELECT mime_type, size, rev, created_at FROM blobs WHERE cid = ?1",
-                    params![cid.to_string()],
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, i64>(1)?,
-                            row.get::<_, Option<String>>(2)?,
-                            row.get::<_, i64>(3)?,
-                        ))
-                    },
-                )
-                .optional()
-                .map_err(map_sql)?
-                .map(|(mime_type, size, rev, created_at_secs)| {
-                    let rev = rev
-                        .map(Tid::new)
-                        .transpose()
-                        .map_err(|e| PortError::Corrupt(e.to_string()))?;
-                    Ok(StoredBlobMeta {
-                        cid,
-                        mime_type,
-                        size: size as u64,
-                        rev,
-                        created_at_secs,
-                    })
+        self.with_repo_opt(repo, None, move |conn| {
+            conn.query_row(
+                "SELECT mime_type, size, rev, created_at FROM blobs WHERE cid = ?1",
+                params![cid.to_string()],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(map_sql)?
+            .map(|(mime_type, size, rev, created_at_secs)| {
+                let rev = rev
+                    .map(Tid::new)
+                    .transpose()
+                    .map_err(|e| PortError::Corrupt(e.to_string()))?;
+                Ok(StoredBlobMeta {
+                    cid,
+                    mime_type,
+                    size: size as u64,
+                    rev,
+                    created_at_secs,
                 })
-                .transpose()
             })
-            .await
+            .transpose()
         })
     }
 
@@ -1866,50 +1532,43 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         cursor: Option<&'a str>,
         limit: u32,
     ) -> BoxFuture<'a, Result<BlobListPage, PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
         let since = since.copied();
         let cursor = cursor.map(str::to_owned);
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Err(PortError::NotFound(repo.as_str().to_owned()));
+        self.with_repo(repo, move |conn| {
+            let limit_usize = limit.max(1) as usize;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT cid FROM blobs WHERE (?1 IS NULL OR (rev IS NOT NULL AND rev > ?1)) AND (?2 IS NULL OR cid > ?2) ORDER BY cid ASC LIMIT ?3",
+                )
+                .map_err(map_sql)?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        since.as_ref().map(Tid::as_str),
+                        cursor.as_deref(),
+                        (limit_usize + 1) as i64,
+                    ],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(map_sql)?;
+            let mut cids = Vec::new();
+            for item in rows {
+                let s = item.map_err(map_sql)?;
+                let cid = BlobCid::parse(&s)
+                    .ok_or_else(|| PortError::Corrupt(format!("bad blob cid {s}")))?;
+                cids.push(cid);
+            }
+            let has_more = cids.len() > limit_usize;
+            if has_more {
+                cids.truncate(limit_usize);
+            }
+            let next_cursor = if has_more {
+                cids.last().map(ToString::to_string)
+            } else {
+                None
             };
-            spawn_db(conn, move |conn| {
-                let limit_usize = limit.max(1) as usize;
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT cid FROM blobs WHERE (?1 IS NULL OR (rev IS NOT NULL AND rev > ?1)) AND (?2 IS NULL OR cid > ?2) ORDER BY cid ASC LIMIT ?3",
-                    )
-                    .map_err(map_sql)?;
-                let rows = stmt
-                    .query_map(
-                        params![
-                            since.as_ref().map(Tid::as_str),
-                            cursor.as_deref(),
-                            (limit_usize + 1) as i64,
-                        ],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .map_err(map_sql)?;
-                let mut cids = Vec::new();
-                for item in rows {
-                    let s = item.map_err(map_sql)?;
-                    let cid = BlobCid::parse(&s)
-                        .ok_or_else(|| PortError::Corrupt(format!("bad blob cid {s}")))?;
-                    cids.push(cid);
-                }
-                let has_more = cids.len() > limit_usize;
-                if has_more {
-                    cids.truncate(limit_usize);
-                }
-                let next_cursor = if has_more {
-                    cids.last().map(ToString::to_string)
-                } else {
-                    None
-                };
-                Ok(BlobListPage { cids, next_cursor })
-            })
-            .await
+
+            Ok(BlobListPage { cids, next_cursor })
         })
     }
 
@@ -1920,31 +1579,24 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         jti: &'a str,
         expires_micros: u64,
     ) -> BoxFuture<'a, Result<bool, PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
         let issuer = issuer.clone();
         let jti = jti.to_owned();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Err(PortError::NotFound(repo.as_str().to_owned()));
-            };
-            spawn_db(conn, move |conn| {
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(map_sql)?;
-                let now = now_unix_micros() as i64;
-                tx.execute("DELETE FROM jti_seen WHERE expires_micros <= ?1", params![now])
-                    .map_err(map_sql)?;
-                let inserted = tx
-                    .execute(
-                        "INSERT OR IGNORE INTO jti_seen (issuer, jti, expires_micros) VALUES (?1, ?2, ?3)",
-                        params![issuer.as_str(), &jti, expires_micros as i64],
-                    )
-                    .map_err(map_sql)?;
-                tx.commit().map_err(map_sql)?;
-                Ok(inserted == 1)
-            })
-            .await
+        self.with_repo(repo, move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql)?;
+            let now = SystemClock.now_unix_micros() as i64;
+            tx.execute("DELETE FROM jti_seen WHERE expires_micros <= ?1", params![now])
+                .map_err(map_sql)?;
+            let inserted = tx
+                .execute(
+                    "INSERT OR IGNORE INTO jti_seen (issuer, jti, expires_micros) VALUES (?1, ?2, ?3)",
+                    params![issuer.as_str(), &jti, expires_micros as i64],
+                )
+                .map_err(map_sql)?;
+            tx.commit().map_err(map_sql)?;
+
+            Ok(inserted == 1)
         })
     }
 
@@ -1953,39 +1605,33 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         repo: &'a RepoDid,
         actor: &'a AccountDid,
     ) -> BoxFuture<'a, Result<SocialStanding, PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
+        let repo_did = repo.clone();
         let actor = actor.clone();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Err(PortError::NotFound(repo.as_str().to_owned()));
-            };
-            spawn_db(conn, move |conn| {
-                let meta = load_repo_meta_conn(conn)?
-                    .ok_or_else(|| PortError::NotFound(repo.as_str().to_owned()))?;
-                let role = if meta.owner == actor {
-                    RepoRole::Owner
+        self.with_repo(repo, move |conn| {
+            let meta = load_repo_meta_conn(conn)?
+                .ok_or_else(|| PortError::NotFound(repo_did.as_str().to_owned()))?;
+            let role = if meta.owner == actor {
+                RepoRole::Owner
+            } else {
+                let is_collab: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM at_records WHERE collection = 'org.tangled.graph.collaborator' AND rkey = ?1)",
+                        params![actor.as_str()],
+                        |row| row.get(0),
+                    )
+                    .map_err(map_sql)?;
+                if is_collab {
+                    RepoRole::Collaborator
                 } else {
-                    let is_collab: bool = conn
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM at_records WHERE collection = 'org.tangled.graph.collaborator' AND rkey = ?1)",
-                            params![actor.as_str()],
-                            |row| row.get(0),
-                        )
-                        .map_err(map_sql)?;
-                    if is_collab {
-                        RepoRole::Collaborator
-                    } else {
-                        RepoRole::Stranger
-                    }
-                };
-                Ok(SocialStanding {
-                    role,
-                    blocked: false,
-                    contribution_policy: meta.contribution_policy,
-                })
+                    RepoRole::Stranger
+                }
+            };
+
+            Ok(SocialStanding {
+                role,
+                blocked: false,
+                contribution_policy: meta.contribution_policy,
             })
-            .await
         })
     }
 
@@ -1995,41 +1641,33 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         collection: &'a RecordCollection,
         rkey: &'a RecordRkey,
     ) -> BoxFuture<'a, Result<Option<SocialIndexEntry>, PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
         let collection = collection.clone();
         let rkey = rkey.clone();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Ok(None);
-            };
-            spawn_db(conn, move |conn| {
-                conn.query_row(
-                    "SELECT author, parent, erased FROM social_index WHERE collection = ?1 AND rkey = ?2",
-                    params![collection.as_str(), rkey.as_str()],
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, Option<String>>(1)?,
-                            row.get::<_, i64>(2)?,
-                        ))
-                    },
-                )
-                .optional()
-                .map_err(map_sql)?
-                .map(|(author, parent, erased)| {
-                    Ok(SocialIndexEntry {
-                        collection,
-                        rkey,
-                        author: AccountDid::new(author)
-                            .map_err(|e| PortError::Corrupt(e.to_string()))?,
-                        parent,
-                        erased: erased != 0,
-                    })
+        self.with_repo_opt(repo, None, move |conn| {
+            conn.query_row(
+                "SELECT author, parent, erased FROM social_index WHERE collection = ?1 AND rkey = ?2",
+                params![collection.as_str(), rkey.as_str()],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(map_sql)?
+            .map(|(author, parent, erased)| {
+                Ok(SocialIndexEntry {
+                    collection,
+                    rkey,
+                    author: AccountDid::new(author)
+                        .map_err(|e| PortError::Corrupt(e.to_string()))?,
+                    parent,
+                    erased: erased != 0,
                 })
-                .transpose()
             })
-            .await
+            .transpose()
         })
     }
 
@@ -2038,45 +1676,37 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         repo: &'a RepoDid,
         collection: &'a RecordCollection,
     ) -> BoxFuture<'a, Result<Vec<SocialIndexEntry>, PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
         let collection = collection.clone();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Ok(Vec::new());
-            };
-            spawn_db(conn, move |conn| {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT rkey, author, parent, erased FROM social_index WHERE collection = ?1 ORDER BY rkey ASC",
-                    )
-                    .map_err(map_sql)?;
-                let rows = stmt
-                    .query_map(params![collection.as_str()], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, Option<String>>(2)?,
-                            row.get::<_, i64>(3)?,
-                        ))
-                    })
-                    .map_err(map_sql)?;
-                let mut out = Vec::new();
-                for item in rows {
-                    let (rkey, author, parent, erased) = item.map_err(map_sql)?;
-                    out.push(SocialIndexEntry {
-                        collection: collection.clone(),
-                        rkey: RecordRkey::new(rkey)
-                            .map_err(|e| PortError::Corrupt(e.to_string()))?,
-                        author: AccountDid::new(author)
-                            .map_err(|e| PortError::Corrupt(e.to_string()))?,
-                        parent,
-                        erased: erased != 0,
-                    });
-                }
-                Ok(out)
-            })
-            .await
+        self.with_repo_opt(repo, Vec::new(), move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT rkey, author, parent, erased FROM social_index WHERE collection = ?1 ORDER BY rkey ASC",
+                )
+                .map_err(map_sql)?;
+            let rows = stmt
+                .query_map(params![collection.as_str()], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(map_sql)?;
+            let mut out = Vec::new();
+            for item in rows {
+                let (rkey, author, parent, erased) = item.map_err(map_sql)?;
+                out.push(SocialIndexEntry {
+                    collection: collection.clone(),
+                    rkey: RecordRkey::new(rkey).map_err(|e| PortError::Corrupt(e.to_string()))?,
+                    author: AccountDid::new(author)
+                        .map_err(|e| PortError::Corrupt(e.to_string()))?,
+                    parent,
+                    erased: erased != 0,
+                });
+            }
+
+            Ok(out)
         })
     }
 
@@ -2086,53 +1716,46 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         since: Option<&'a Tid>,
         limit: u32,
     ) -> BoxFuture<'a, Result<PrivateOpsPage, PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
         let since = since.copied();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Err(PortError::NotFound(repo.as_str().to_owned()));
+        self.with_repo(repo, move |conn| {
+            let limit_usize = limit.max(1) as usize;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT rev, frame, created_at FROM outbox WHERE visibility = 'private' AND (?1 IS NULL OR rev > ?1) ORDER BY rev ASC LIMIT ?2",
+                )
+                .map_err(map_sql)?;
+            let rows = stmt
+                .query_map(
+                    params![since.as_ref().map(Tid::as_str), (limit_usize + 1) as i64],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Vec<u8>>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+                .map_err(map_sql)?;
+            let mut ops = Vec::new();
+            for item in rows {
+                let (rev_str, frame, created_at_secs) = item.map_err(map_sql)?;
+                ops.push(PrivateOp {
+                    rev: Tid::new(rev_str).map_err(|e| PortError::Corrupt(e.to_string()))?,
+                    frame: Bytes::from(frame),
+                    created_at_secs,
+                });
+            }
+            let has_more = ops.len() > limit_usize;
+            if has_more {
+                ops.truncate(limit_usize);
+            }
+            let next_cursor = if has_more {
+                ops.last().map(|o| o.rev)
+            } else {
+                None
             };
-            spawn_db(conn, move |conn| {
-                let limit_usize = limit.max(1) as usize;
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT rev, frame, created_at FROM outbox WHERE visibility = 'private' AND (?1 IS NULL OR rev > ?1) ORDER BY rev ASC LIMIT ?2",
-                    )
-                    .map_err(map_sql)?;
-                let rows = stmt
-                    .query_map(
-                        params![since.as_ref().map(Tid::as_str), (limit_usize + 1) as i64],
-                        |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, Vec<u8>>(1)?,
-                                row.get::<_, i64>(2)?,
-                            ))
-                        },
-                    )
-                    .map_err(map_sql)?;
-                let mut ops = Vec::new();
-                for item in rows {
-                    let (rev_str, frame, created_at_secs) = item.map_err(map_sql)?;
-                    ops.push(PrivateOp {
-                        rev: Tid::new(rev_str).map_err(|e| PortError::Corrupt(e.to_string()))?,
-                        frame: Bytes::from(frame),
-                        created_at_secs,
-                    });
-                }
-                let has_more = ops.len() > limit_usize;
-                if has_more {
-                    ops.truncate(limit_usize);
-                }
-                let next_cursor = if has_more {
-                    ops.last().map(|o| o.rev)
-                } else {
-                    None
-                };
-                Ok(PrivateOpsPage { ops, next_cursor })
-            })
-            .await
+
+            Ok(PrivateOpsPage { ops, next_cursor })
         })
     }
 
@@ -2141,22 +1764,17 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         repo: &'a RepoDid,
         delay_secs: u64,
     ) -> BoxFuture<'a, Result<(), PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Err(PortError::NotFound(repo.as_str().to_owned()));
-            };
-            spawn_db(conn, move |conn| {
-                let at = now_unix_secs().saturating_add(delay_secs as i64);
-                conn.execute(
-                    "INSERT OR REPLACE INTO compaction_schedule (id, scheduled_at) VALUES (1, ?1)",
-                    params![at],
-                )
-                .map_err(map_sql)?;
-                Ok(())
-            })
-            .await
+        self.with_repo(repo, move |conn| {
+            let at = SystemClock
+                .now_unix_seconds()
+                .saturating_add(delay_secs as i64);
+            conn.execute(
+                "INSERT OR REPLACE INTO compaction_schedule (id, scheduled_at) VALUES (1, ?1)",
+                params![at],
+            )
+            .map_err(map_sql)?;
+
+            Ok(())
         })
     }
 
@@ -2165,50 +1783,43 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         repo: &'a RepoDid,
         limit: u32,
     ) -> BoxFuture<'a, Result<Vec<OutboxEntry>, PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Ok(Vec::new());
-            };
-            let repo_did = repo.clone();
-            spawn_db(conn, move |conn| {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT rev, visibility, frame, delivered, attempts, next_retry_at FROM outbox WHERE delivered = 0 AND visibility = 'public' ORDER BY rev ASC LIMIT ?1",
-                    )
-                    .map_err(map_sql)?;
-                let rows = stmt
-                    .query_map(params![i64::from(limit)], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, Vec<u8>>(2)?,
-                            row.get::<_, i64>(3)?,
-                            row.get::<_, i64>(4)?,
-                            row.get::<_, i64>(5)?,
-                        ))
-                    })
-                    .map_err(map_sql)?;
-                let mut out = Vec::new();
-                for item in rows {
-                    let (rev_str, vis_str, frame, delivered, attempts, next_retry_at_secs) =
-                        item.map_err(map_sql)?;
-                    out.push(OutboxEntry {
-                        repo_did: repo_did.clone(),
-                        rev: Tid::new(rev_str).map_err(|e| PortError::Corrupt(e.to_string()))?,
-                        visibility: vis_str
-                            .parse::<Visibility>()
-                            .map_err(|e| PortError::Corrupt(e.to_string()))?,
-                        frame: Bytes::from(frame),
-                        delivered: delivered != 0,
-                        attempts: attempts as u32,
-                        next_retry_at_secs,
-                    });
-                }
-                Ok(out)
-            })
-            .await
+        let repo_did = repo.clone();
+        self.with_repo_opt(repo, Vec::new(), move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT rev, visibility, frame, delivered, attempts, next_retry_at FROM outbox WHERE delivered = 0 AND visibility = 'public' ORDER BY rev ASC LIMIT ?1",
+                )
+                .map_err(map_sql)?;
+            let rows = stmt
+                .query_map(params![i64::from(limit)], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                })
+                .map_err(map_sql)?;
+            let mut out = Vec::new();
+            for item in rows {
+                let (rev_str, vis_str, frame, delivered, attempts, next_retry_at_secs) =
+                    item.map_err(map_sql)?;
+                out.push(OutboxEntry {
+                    repo_did: repo_did.clone(),
+                    rev: Tid::new(rev_str).map_err(|e| PortError::Corrupt(e.to_string()))?,
+                    visibility: vis_str
+                        .parse::<Visibility>()
+                        .map_err(|e| PortError::Corrupt(e.to_string()))?,
+                    frame: Bytes::from(frame),
+                    delivered: delivered != 0,
+                    attempts: attempts as u32,
+                    next_retry_at_secs,
+                });
+            }
+
+            Ok(out)
         })
     }
 
@@ -2217,22 +1828,15 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         repo: &'a RepoDid,
         rev: &'a Tid,
     ) -> BoxFuture<'a, Result<(), PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
         let rev = *rev;
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Err(PortError::NotFound(repo.as_str().to_owned()));
-            };
-            spawn_db(conn, move |conn| {
-                conn.execute(
-                    "UPDATE outbox SET delivered = 1 WHERE rev = ?1",
-                    params![rev.as_str()],
-                )
-                .map_err(map_sql)?;
-                Ok(())
-            })
-            .await
+        self.with_repo(repo, move |conn| {
+            conn.execute(
+                "UPDATE outbox SET delivered = 1 WHERE rev = ?1",
+                params![rev.as_str()],
+            )
+            .map_err(map_sql)?;
+
+            Ok(())
         })
     }
 
@@ -2241,16 +1845,115 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         repo: &'a RepoDid,
         lease: SpaceLease,
     ) -> BoxFuture<'a, Result<SpaceLease, PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Err(PortError::NotFound(repo.as_str().to_owned()));
+        self.with_repo(repo, move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql)?;
+            let current_version: u64 = tx
+                .query_row(
+                    "SELECT version FROM lease_counter WHERE id = 1",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()
+                .map_err(map_sql)?
+                .map(|v| v.max(0) as u64)
+                .unwrap_or(0);
+            let max_row_version: u64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(lease_version), 0) FROM private_leases",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(map_sql)?
+                .max(0) as u64;
+            let base_version = current_version.max(max_row_version);
+            let next_version = if lease.lease_version > base_version {
+                lease.lease_version
+            } else {
+                base_version.saturating_add(1)
             };
-            spawn_db(conn, move |conn| {
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(map_sql)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO lease_counter (id, version) VALUES (1, ?1)",
+                params![next_version as i64],
+            )
+            .map_err(map_sql)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO private_leases (indexer_did, expires_at, lease_seconds, notify_url, lease_version) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    lease.indexer.as_str(),
+                    lease.expires_at.get(),
+                    lease.lease_seconds as i64,
+                    lease.notify_url.as_deref(),
+                    next_version as i64,
+                ],
+            )
+            .map_err(map_sql)?;
+            tx.commit().map_err(map_sql)?;
+
+            Ok(SpaceLease {
+                lease_version: next_version,
+                ..lease
+            })
+        })
+    }
+
+    fn list_leases<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+    ) -> BoxFuture<'a, Result<Vec<SpaceLease>, PortError>> {
+        self.with_repo(repo, |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT indexer_did, expires_at, lease_seconds, notify_url, lease_version \
+                     FROM private_leases ORDER BY indexer_did ASC",
+                )
+                .map_err(map_sql)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                })
+                .map_err(map_sql)?;
+            let mut out = Vec::new();
+            for item in rows {
+                let (indexer_str, expires_at, lease_seconds, notify_url, lease_version) =
+                    item.map_err(map_sql)?;
+                out.push(SpaceLease {
+                    indexer: ServiceDid::new(indexer_str)
+                        .map_err(|e| PortError::Corrupt(e.to_string()))?,
+                    expires_at: UnixSeconds::new(expires_at),
+                    lease_seconds: lease_seconds.max(0) as u64,
+                    notify_url,
+                    lease_version: lease_version.max(0) as u64,
+                });
+            }
+
+            Ok(out)
+        })
+    }
+
+    fn revoke_expired_leases<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+        now: UnixSeconds,
+    ) -> BoxFuture<'a, Result<u64, PortError>> {
+        self.with_repo(repo, move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql)?;
+            let deleted = tx
+                .execute(
+                    "DELETE FROM private_leases WHERE expires_at <= ?1",
+                    params![now.get()],
+                )
+                .map_err(map_sql)?;
+            if deleted > 0 {
                 let current_version: u64 = tx
                     .query_row(
                         "SELECT version FROM lease_counter WHERE id = 1",
@@ -2261,136 +1964,16 @@ impl RepoMetaStore for SqliteRepoMetaStore {
                     .map_err(map_sql)?
                     .map(|v| v.max(0) as u64)
                     .unwrap_or(0);
-                let max_row_version: u64 = tx
-                    .query_row(
-                        "SELECT COALESCE(MAX(lease_version), 0) FROM private_leases",
-                        [],
-                        |row| row.get::<_, i64>(0),
-                    )
-                    .map_err(map_sql)?
-                    .max(0) as u64;
-                let base_version = current_version.max(max_row_version);
-                let next_version = if lease.lease_version > base_version {
-                    lease.lease_version
-                } else {
-                    base_version.saturating_add(1)
-                };
+                let next_version = current_version.saturating_add(1);
                 tx.execute(
                     "INSERT OR REPLACE INTO lease_counter (id, version) VALUES (1, ?1)",
                     params![next_version as i64],
                 )
                 .map_err(map_sql)?;
-                tx.execute(
-                    "INSERT OR REPLACE INTO private_leases (indexer_did, expires_at, lease_seconds, notify_url, lease_version) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        lease.indexer.as_str(),
-                        lease.expires_at.get(),
-                        lease.lease_seconds as i64,
-                        lease.notify_url.as_deref(),
-                        next_version as i64,
-                    ],
-                )
-                .map_err(map_sql)?;
-                tx.commit().map_err(map_sql)?;
-                Ok(SpaceLease {
-                    lease_version: next_version,
-                    ..lease
-                })
-            })
-            .await
-        })
-    }
+            }
+            tx.commit().map_err(map_sql)?;
 
-    fn list_leases<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<SpaceLease>, PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Err(PortError::NotFound(repo.as_str().to_owned()));
-            };
-            spawn_db(conn, move |conn| {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT indexer_did, expires_at, lease_seconds, notify_url, lease_version \
-                         FROM private_leases ORDER BY indexer_did ASC",
-                    )
-                    .map_err(map_sql)?;
-                let rows = stmt
-                    .query_map([], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, i64>(1)?,
-                            row.get::<_, i64>(2)?,
-                            row.get::<_, Option<String>>(3)?,
-                            row.get::<_, i64>(4)?,
-                        ))
-                    })
-                    .map_err(map_sql)?;
-                let mut out = Vec::new();
-                for item in rows {
-                    let (indexer_str, expires_at, lease_seconds, notify_url, lease_version) =
-                        item.map_err(map_sql)?;
-                    out.push(SpaceLease {
-                        indexer: ServiceDid::new(indexer_str)
-                            .map_err(|e| PortError::Corrupt(e.to_string()))?,
-                        expires_at: UnixSeconds::new(expires_at),
-                        lease_seconds: lease_seconds.max(0) as u64,
-                        notify_url,
-                        lease_version: lease_version.max(0) as u64,
-                    });
-                }
-                Ok(out)
-            })
-            .await
-        })
-    }
-
-    fn revoke_expired_leases<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        now: UnixSeconds,
-    ) -> BoxFuture<'a, Result<u64, PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Err(PortError::NotFound(repo.as_str().to_owned()));
-            };
-            spawn_db(conn, move |conn| {
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(map_sql)?;
-                let deleted = tx
-                    .execute(
-                        "DELETE FROM private_leases WHERE expires_at <= ?1",
-                        params![now.get()],
-                    )
-                    .map_err(map_sql)?;
-                if deleted > 0 {
-                    let current_version: u64 = tx
-                        .query_row(
-                            "SELECT version FROM lease_counter WHERE id = 1",
-                            [],
-                            |row| row.get::<_, i64>(0),
-                        )
-                        .optional()
-                        .map_err(map_sql)?
-                        .map(|v| v.max(0) as u64)
-                        .unwrap_or(0);
-                    let next_version = current_version.saturating_add(1);
-                    tx.execute(
-                        "INSERT OR REPLACE INTO lease_counter (id, version) VALUES (1, ?1)",
-                        params![next_version as i64],
-                    )
-                    .map_err(map_sql)?;
-                }
-                tx.commit().map_err(map_sql)?;
-                Ok(deleted as u64)
-            })
-            .await
+            Ok(deleted as u64)
         })
     }
 
@@ -2398,43 +1981,36 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         &'a self,
         repo: &'a RepoDid,
     ) -> BoxFuture<'a, Result<Option<ImportState>, PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Err(PortError::NotFound(repo.as_str().to_owned()));
-            };
-            let repo_did = repo.clone();
-            spawn_db(conn, move |conn| {
-                let row = conn
-                    .query_row(
-                        "SELECT source_url, status, message, updated_at FROM import_state WHERE id = 1",
-                        [],
-                        |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, Option<String>>(2)?,
-                                row.get::<_, i64>(3)?,
-                            ))
-                        },
-                    )
-                    .optional()
-                    .map_err(map_sql)?;
-                match row {
-                    None => Ok(None),
-                    Some((source_url, status_str, message, updated_at)) => Ok(Some(ImportState {
-                        repo: repo_did,
-                        source_url,
-                        status: status_str
-                            .parse::<ImportStatusKind>()
-                            .map_err(|e| PortError::Corrupt(e.to_string()))?,
-                        message,
-                        updated_at: UnixSeconds::new(updated_at),
-                    })),
-                }
-            })
-            .await
+        let repo_did = repo.clone();
+        self.with_repo(repo, move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT source_url, status, message, updated_at FROM import_state WHERE id = 1",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                            row.get::<_, i64>(3)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(map_sql)?;
+
+            match row {
+                None => Ok(None),
+                Some((source_url, status_str, message, updated_at)) => Ok(Some(ImportState {
+                    repo: repo_did,
+                    source_url,
+                    status: status_str
+                        .parse::<ImportStatusKind>()
+                        .map_err(|e| PortError::Corrupt(e.to_string()))?,
+                    message,
+                    updated_at: UnixSeconds::new(updated_at),
+                })),
+            }
         })
     }
 
@@ -2443,26 +2019,19 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         repo: &'a RepoDid,
         state: ImportState,
     ) -> BoxFuture<'a, Result<(), PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Err(PortError::NotFound(repo.as_str().to_owned()));
-            };
-            spawn_db(conn, move |conn| {
-                conn.execute(
-                    "INSERT OR REPLACE INTO import_state (id, source_url, status, message, updated_at) VALUES (1, ?1, ?2, ?3, ?4)",
-                    params![
-                        &state.source_url,
-                        state.status.as_str(),
-                        state.message.as_deref(),
-                        state.updated_at.get(),
-                    ],
-                )
-                .map_err(map_sql)?;
-                Ok(())
-            })
-            .await
+        self.with_repo(repo, move |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO import_state (id, source_url, status, message, updated_at) VALUES (1, ?1, ?2, ?3, ?4)",
+                params![
+                    &state.source_url,
+                    state.status.as_str(),
+                    state.message.as_deref(),
+                    state.updated_at.get(),
+                ],
+            )
+            .map_err(map_sql)?;
+
+            Ok(())
         })
     }
 
@@ -2470,48 +2039,41 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         &'a self,
         repo: &'a RepoDid,
     ) -> BoxFuture<'a, Result<Option<HandoverRecord>, PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Err(PortError::NotFound(repo.as_str().to_owned()));
-            };
-            let repo_did = repo.clone();
-            spawn_db(conn, move |conn| {
-                let row = conn
-                    .query_row(
-                        "SELECT target_knot, target_url, phase, token_hash, updated_at FROM handover_state WHERE id = 1",
-                        [],
-                        |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, String>(2)?,
-                                row.get::<_, String>(3)?,
-                                row.get::<_, i64>(4)?,
-                            ))
-                        },
-                    )
-                    .optional()
-                    .map_err(map_sql)?;
-                match row {
-                    None => Ok(None),
-                    Some((target_knot, target_url, phase_str, token_hash, updated_at)) => {
-                        Ok(Some(HandoverRecord {
-                            repo: repo_did,
-                            target_knot: KnotId::new(target_knot)
-                                .map_err(|e| PortError::Corrupt(e.to_string()))?,
-                            target_url,
-                            phase: phase_str
-                                .parse::<HandoverPhase>()
-                                .map_err(|e| PortError::Corrupt(e.to_string()))?,
-                            token_hash,
-                            updated_at: UnixSeconds::new(updated_at),
-                        }))
-                    }
+        let repo_did = repo.clone();
+        self.with_repo(repo, move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT target_knot, target_url, phase, token_hash, updated_at FROM handover_state WHERE id = 1",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, i64>(4)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(map_sql)?;
+
+            match row {
+                None => Ok(None),
+                Some((target_knot, target_url, phase_str, token_hash, updated_at)) => {
+                    Ok(Some(HandoverRecord {
+                        repo: repo_did,
+                        target_knot: KnotId::new(target_knot)
+                            .map_err(|e| PortError::Corrupt(e.to_string()))?,
+                        target_url,
+                        phase: phase_str
+                            .parse::<HandoverPhase>()
+                            .map_err(|e| PortError::Corrupt(e.to_string()))?,
+                        token_hash,
+                        updated_at: UnixSeconds::new(updated_at),
+                    }))
                 }
-            })
-            .await
+            }
         })
     }
 
@@ -2520,27 +2082,20 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         repo: &'a RepoDid,
         record: HandoverRecord,
     ) -> BoxFuture<'a, Result<(), PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Err(PortError::NotFound(repo.as_str().to_owned()));
-            };
-            spawn_db(conn, move |conn| {
-                conn.execute(
-                    "INSERT OR REPLACE INTO handover_state (id, target_knot, target_url, phase, token_hash, updated_at) VALUES (1, ?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        record.target_knot.as_str(),
-                        &record.target_url,
-                        record.phase.as_str(),
-                        &record.token_hash,
-                        record.updated_at.get(),
-                    ],
-                )
-                .map_err(map_sql)?;
-                Ok(())
-            })
-            .await
+        self.with_repo(repo, move |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO handover_state (id, target_knot, target_url, phase, token_hash, updated_at) VALUES (1, ?1, ?2, ?3, ?4, ?5)",
+                params![
+                    record.target_knot.as_str(),
+                    &record.target_url,
+                    record.phase.as_str(),
+                    &record.token_hash,
+                    record.updated_at.get(),
+                ],
+            )
+            .map_err(map_sql)?;
+
+            Ok(())
         })
     }
 
@@ -2549,93 +2104,49 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         repo: &'a RepoDid,
         swap_tx: CompactionSwapTx,
     ) -> BoxFuture<'a, Result<(), PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Err(PortError::NotFound(repo.as_str().to_owned()));
-            };
-            spawn_db(conn, move |conn| {
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(map_sql)?;
-
-                // 1. Insert the new consolidated L1 pack metadata row.
-                let pack = &swap_tx.new_pack;
-                let (state_str, retiring_at) = match pack.state {
-                    PackState::Active => ("active", None),
-                    PackState::Retiring { retiring_at_secs } => ("retiring", Some(retiring_at_secs)),
-                };
-                tx.execute(
-                    "INSERT OR REPLACE INTO git_packs (pack_id, level, byte_size, object_count, inline_bytes, state, retiring_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    params![
-                        &pack.pack_id,
-                        i64::from(pack.level),
-                        pack.byte_size as i64,
-                        pack.object_count as i64,
-                        pack.inline_bytes.as_deref(),
-                        state_str,
-                        retiring_at,
-                        pack.created_at_secs,
-                    ],
-                )
+        self.with_repo(repo, move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql)?;
 
-                // 2. Re-point every surviving reachable object to the new L1 pack.
-                {
-                    let mut stmt = tx
-                        .prepare(
-                            "INSERT OR REPLACE INTO git_objects (oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                        )
-                        .map_err(map_sql)?;
-                    for loc in &swap_tx.new_objects {
-                        let base_bytes = loc.delta_base.as_ref().map(Oid::as_bytes);
-                        stmt.execute(params![
-                            loc.oid.as_bytes(),
-                            i64::from(loc.kind.as_u8()),
-                            &loc.pack_id,
-                            loc.pack_offset as i64,
-                            loc.compressed_len as i64,
-                            loc.uncompressed_len as i64,
-                            base_bytes,
-                        ])
-                        .map_err(map_sql)?;
-                    }
-                }
+            // 1. Insert the new consolidated L1 pack metadata row.
+            upsert_pack_tx(&tx, &swap_tx.new_pack)?;
 
-                // 3. Remove pruned/unreachable object rows that still point to
-                //    retired packs, and mark those packs retiring with grace.
-                let retire_at = swap_tx.retiring_at.get();
-                for retire_id in &swap_tx.retire_pack_ids {
-                    if retire_id == &pack.pack_id {
-                        continue;
-                    }
-                    tx.execute(
-                        "DELETE FROM git_objects WHERE pack_id = ?1",
-                        params![retire_id],
-                    )
-                    .map_err(map_sql)?;
-                    tx.execute(
-                        "UPDATE git_packs SET state = 'retiring', retiring_at = ?1 WHERE pack_id = ?2",
-                        params![retire_at, retire_id],
-                    )
-                    .map_err(map_sql)?;
-                }
+            // 2. Re-point every surviving reachable object to the new L1 pack.
+            insert_objects_tx(&tx, &swap_tx.new_objects, true)?;
 
-                // 4. Prune commit-graph rows for unreachable commits no longer
-                //    present in `git_objects`, and clear pending schedule.
+            // 3. Remove pruned/unreachable object rows that still point to
+            //    retired packs, and mark those packs retiring with grace.
+            let retire_at = swap_tx.retiring_at.get();
+            for retire_id in &swap_tx.retire_pack_ids {
+                if retire_id == &swap_tx.new_pack.pack_id {
+                    continue;
+                }
                 tx.execute(
-                    "DELETE FROM git_commits WHERE NOT EXISTS (SELECT 1 FROM git_objects WHERE git_objects.oid = git_commits.oid)",
-                    [],
+                    "DELETE FROM git_objects WHERE pack_id = ?1",
+                    params![retire_id],
                 )
                 .map_err(map_sql)?;
-                tx.execute("DELETE FROM compaction_schedule WHERE id = 1", [])
-                    .map_err(map_sql)?;
+                tx.execute(
+                    "UPDATE git_packs SET state = 'retiring', retiring_at = ?1 WHERE pack_id = ?2",
+                    params![retire_at, retire_id],
+                )
+                .map_err(map_sql)?;
+            }
 
-                tx.commit().map_err(map_sql)?;
-                Ok(())
-            })
-            .await
+            // 4. Prune commit-graph rows for unreachable commits no longer
+            //    present in `git_objects`, and clear pending schedule.
+            tx.execute(
+                "DELETE FROM git_commits WHERE NOT EXISTS (SELECT 1 FROM git_objects WHERE git_objects.oid = git_commits.oid)",
+                [],
+            )
+            .map_err(map_sql)?;
+            tx.execute("DELETE FROM compaction_schedule WHERE id = 1", [])
+                .map_err(map_sql)?;
+
+            tx.commit().map_err(map_sql)?;
+
+            Ok(())
         })
     }
 
@@ -2643,39 +2154,32 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         &'a self,
         repo: &'a RepoDid,
     ) -> BoxFuture<'a, Result<StorageUsage, PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Err(PortError::NotFound(repo.as_str().to_owned()));
-            };
-            spawn_db(conn, move |conn| {
-                let pack_bytes: i64 = conn
-                    .query_row(
-                        "SELECT COALESCE(SUM(byte_size), 0) FROM git_packs WHERE state = 'active'",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .map_err(map_sql)?;
-                let lfs_bytes: i64 = conn
-                    .query_row(
-                        "SELECT COALESCE(SUM(size), 0) FROM lfs_objects",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .map_err(map_sql)?;
-                let blob_bytes: i64 = conn
-                    .query_row("SELECT COALESCE(SUM(size), 0) FROM blobs", [], |row| {
-                        row.get(0)
-                    })
-                    .map_err(map_sql)?;
-                Ok(StorageUsage {
-                    pack_bytes: pack_bytes.max(0) as u64,
-                    lfs_bytes: lfs_bytes.max(0) as u64,
-                    blob_bytes: blob_bytes.max(0) as u64,
+        self.with_repo(repo, |conn| {
+            let pack_bytes: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(SUM(byte_size), 0) FROM git_packs WHERE state = 'active'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(map_sql)?;
+            let lfs_bytes: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(SUM(size), 0) FROM lfs_objects",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(map_sql)?;
+            let blob_bytes: i64 = conn
+                .query_row("SELECT COALESCE(SUM(size), 0) FROM blobs", [], |row| {
+                    row.get(0)
                 })
+                .map_err(map_sql)?;
+
+            Ok(StorageUsage {
+                pack_bytes: pack_bytes.max(0) as u64,
+                lfs_bytes: lfs_bytes.max(0) as u64,
+                blob_bytes: blob_bytes.max(0) as u64,
             })
-            .await
         })
     }
 
@@ -2685,22 +2189,15 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         oid: &'a str,
         size: u64,
     ) -> BoxFuture<'a, Result<(), PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
         let oid = oid.to_owned();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Err(PortError::NotFound(repo.as_str().to_owned()));
-            };
-            spawn_db(conn, move |conn| {
-                conn.execute(
-                    "INSERT OR REPLACE INTO lfs_objects (oid, size, created_at) VALUES (?1, ?2, ?3)",
-                    params![&oid, size as i64, now_unix_secs()],
-                )
-                .map_err(map_sql)?;
-                Ok(())
-            })
-            .await
+        self.with_repo(repo, move |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO lfs_objects (oid, size, created_at) VALUES (?1, ?2, ?3)",
+                params![&oid, size as i64, SystemClock.now_unix_seconds()],
+            )
+            .map_err(map_sql)?;
+
+            Ok(())
         })
     }
 
@@ -2709,19 +2206,12 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         repo: &'a RepoDid,
         oid: &'a str,
     ) -> BoxFuture<'a, Result<(), PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
         let oid = oid.to_owned();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Err(PortError::NotFound(repo.as_str().to_owned()));
-            };
-            spawn_db(conn, move |conn| {
-                conn.execute("DELETE FROM lfs_objects WHERE oid = ?1", params![&oid])
-                    .map_err(map_sql)?;
-                Ok(())
-            })
-            .await
+        self.with_repo(repo, move |conn| {
+            conn.execute("DELETE FROM lfs_objects WHERE oid = ?1", params![&oid])
+                .map_err(map_sql)?;
+
+            Ok(())
         })
     }
 
@@ -2729,149 +2219,58 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         &'a self,
         repo: &'a RepoDid,
     ) -> BoxFuture<'a, Result<RepoGitSnapshot, PortError>> {
-        let this = self.clone();
-        let repo = repo.clone();
-        Box::pin(async move {
-            let Some(conn) = this.get_or_open(&repo, false).await? else {
-                return Err(PortError::NotFound(repo.as_str().to_owned()));
-            };
-            spawn_db(conn, move |conn| {
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Deferred)
+        let repo_did = repo.clone();
+        self.with_repo(repo, move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Deferred)
+                .map_err(map_sql)?;
+            let meta = load_repo_meta_conn(&tx)?
+                .ok_or_else(|| PortError::NotFound(repo_did.as_str().to_owned()))?;
+            let ref_snapshot = load_ref_snapshot_conn(&tx, meta.default_branch.clone())?;
+            let packs = load_packs_conn(&tx)?;
+
+            let objects = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base \
+                         FROM git_objects ORDER BY pack_id ASC, pack_offset ASC",
+                    )
                     .map_err(map_sql)?;
-                let meta = load_repo_meta_tx(&tx)?
-                    .ok_or_else(|| PortError::NotFound(repo.as_str().to_owned()))?;
-                let ref_snapshot = load_ref_snapshot_tx(&tx, meta.default_branch.clone())?;
+                let rows = stmt
+                    .query_map([], |row| Ok(decode_pack_location_row(row)))
+                    .map_err(map_sql)?;
+                let mut out = Vec::new();
+                for item in rows {
+                    out.push(item.map_err(map_sql)??);
+                }
+                out
+            };
 
-                let packs = {
-                    let mut stmt = tx
-                        .prepare(
-                            "SELECT pack_id, level, byte_size, object_count, inline_bytes, state, retiring_at, created_at \
-                             FROM git_packs ORDER BY created_at ASC",
-                        )
-                        .map_err(map_sql)?;
-                    let rows = stmt
-                        .query_map([], |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, i64>(1)?,
-                                row.get::<_, i64>(2)?,
-                                row.get::<_, i64>(3)?,
-                                row.get::<_, Option<Vec<u8>>>(4)?,
-                                row.get::<_, String>(5)?,
-                                row.get::<_, Option<i64>>(6)?,
-                                row.get::<_, i64>(7)?,
-                            ))
-                        })
-                        .map_err(map_sql)?;
-                    let mut out = Vec::new();
-                    for item in rows {
-                        let (
-                            pack_id,
-                            level,
-                            size,
-                            count,
-                            inline,
-                            state_str,
-                            retiring_at,
-                            created_at,
-                        ) = item.map_err(map_sql)?;
-                        let state = match state_str.as_str() {
-                            "active" => PackState::Active,
-                            "retiring" => PackState::Retiring {
-                                retiring_at_secs: retiring_at.unwrap_or(0),
-                            },
-                            other => {
-                                return Err(PortError::Corrupt(format!("bad pack state {other}")));
-                            }
-                        };
-                        out.push(PackMeta {
-                            pack_id,
-                            level: level as u8,
-                            byte_size: size as u64,
-                            object_count: count as u64,
-                            inline_bytes: inline.map(Bytes::from),
-                            state,
-                            created_at_secs: created_at,
-                        });
-                    }
-                    out
-                };
+            let commits = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT oid, tree_oid, parents, author_time, committer_time, author_line, summary \
+                         FROM git_commits ORDER BY committer_time DESC, oid ASC",
+                    )
+                    .map_err(map_sql)?;
+                let rows = stmt
+                    .query_map([], |row| Ok(decode_commit_row(row)))
+                    .map_err(map_sql)?;
+                let mut out = Vec::new();
+                for item in rows {
+                    out.push(item.map_err(map_sql)??);
+                }
+                out
+            };
 
-                let objects = {
-                    let mut stmt = tx
-                        .prepare(
-                            "SELECT oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base \
-                             FROM git_objects ORDER BY pack_id ASC, pack_offset ASC",
-                        )
-                        .map_err(map_sql)?;
-                    let rows = stmt
-                        .query_map([], |row| {
-                            Ok((
-                                row.get::<_, Vec<u8>>(0)?,
-                                row.get::<_, i64>(1)?,
-                                row.get::<_, String>(2)?,
-                                row.get::<_, i64>(3)?,
-                                row.get::<_, i64>(4)?,
-                                row.get::<_, i64>(5)?,
-                                row.get::<_, Option<Vec<u8>>>(6)?,
-                            ))
-                        })
-                        .map_err(map_sql)?;
-                    let mut out = Vec::new();
-                    for item in rows {
-                        let (oid_bytes, kind_num, pack_id, offset, clen, ulen, base_bytes) =
-                            item.map_err(map_sql)?;
-                        let oid = Oid::from_bytes(&oid_bytes)
-                            .map_err(|e| PortError::Corrupt(e.to_string()))?;
-                        let kind = ObjectKind::from_u8(kind_num as u8).ok_or_else(|| {
-                            PortError::Corrupt(format!("bad object kind {kind_num}"))
-                        })?;
-                        let delta_base = base_bytes
-                            .as_deref()
-                            .map(Oid::from_bytes)
-                            .transpose()
-                            .map_err(|e| PortError::Corrupt(e.to_string()))?;
-                        out.push(PackLocation {
-                            oid,
-                            kind,
-                            pack_id,
-                            pack_offset: offset as u64,
-                            compressed_len: clen as u64,
-                            uncompressed_len: ulen as u64,
-                            delta_base,
-                        });
-                    }
-                    out
-                };
-
-                let commits = {
-                    let mut stmt = tx
-                        .prepare(
-                            "SELECT oid, tree_oid, parents, author_time, committer_time, author_line, summary \
-                             FROM git_commits ORDER BY committer_time DESC, oid ASC",
-                        )
-                        .map_err(map_sql)?;
-                    let rows = stmt
-                        .query_map([], |row| Ok(decode_commit_row(row)))
-                        .map_err(map_sql)?;
-                    let mut out = Vec::new();
-                    for item in rows {
-                        out.push(item.map_err(map_sql)??);
-                    }
-                    out
-                };
-
-                Ok(RepoGitSnapshot {
-                    object_format: meta.object_format,
-                    default_branch: Some(meta.default_branch),
-                    refs: ref_snapshot.refs,
-                    packs,
-                    objects,
-                    commits,
-                })
+            Ok(RepoGitSnapshot {
+                object_format: meta.object_format,
+                default_branch: Some(meta.default_branch),
+                refs: ref_snapshot.refs,
+                packs,
+                objects,
+                commits,
             })
-            .await
         })
     }
 }
@@ -2879,8 +2278,9 @@ impl RepoMetaStore for SqliteRepoMetaStore {
 #[cfg(test)]
 mod tests {
     use prusik_atproto::K256Signer;
-    use prusik_atrepo::{Ipld, commit_records, decode_car, encode, read_tree};
+    use prusik_atrepo::{Cid, Ipld, commit_records, decode_car, encode, read_tree};
     use prusik_ports::SocialRecordMeta;
+    use prusik_types::{ContributionPolicy, ObjectFormat, RepoName, RepoRkey};
 
     use super::*;
 
@@ -3687,13 +3087,13 @@ mod tests {
         store.schedule_compaction(&repo.did, 0).await.unwrap();
         assert!(
             store
-                .take_due_compaction(&repo.did, now_unix_secs() + 10)
+                .take_due_compaction(&repo.did, SystemClock.now_unix_seconds() + 10)
                 .await
                 .unwrap()
         );
         assert!(
             !store
-                .take_due_compaction(&repo.did, now_unix_secs() + 10)
+                .take_due_compaction(&repo.did, SystemClock.now_unix_seconds() + 10)
                 .await
                 .unwrap()
         );

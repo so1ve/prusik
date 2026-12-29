@@ -23,21 +23,11 @@ use prusik_types::{
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde_json::json;
 
 use crate::bridge::HostBridge;
 use crate::dto::{
-    AccountDidReq, AdmitJtiReq, BlobListPageDto, CommitGraphPageDto, CommitGraphQueryDto,
-    CompactionSwapTxDto, ComputeReadResultDto, DeleteLfsObjectReq, EmptyPayload, ExportCarReq,
-    FirehoseDeliverReq, FirehoseFrameDto, FirehoseReplayReq, GetBlobMetaReq, GetCommitReq,
-    GetReservationReq, HttpFetchRequestDto, ListBlobsReq, ListNotifyTargetsReq, ListPrivateOpsReq,
-    ListRecordsQueryDto, ListSocialEntriesReq, LookupObjectsReq, MarkOutboxDeliveredReq,
-    OutboxEntryDto, OutboxPendingReq, OwnerStorageBytesReq, PackMetaDto, PresignRequestDto,
-    PrivateOpsPageDto, PushCommitResultDto, PushCommitTxDto, PutOptionsDto, R2StreamSpec,
-    RecordCommitResultDto, RecordCommitTxDto, RecordKeyReq, RecordLfsObjectReq,
-    RedeemInviteCodeReq, RegistryDidReq, RegistryGetByNameReq, RegistryListReposReq,
-    RegistryUpdateRepoReq, RepoPatchDto, RevokeExpiredLeasesReq, RpcEnvelope,
-    ScheduleCompactionReq, SignedAtCommitDto, SocialStandingReq, StoredBlobMetaDto,
-    StoredRecordDto, TakeReservationReq, UpdateRepoStorageBytesReq, decode_b64,
+    ComputeReadResultDto, HttpFetchRequestDto, R2StreamSpec, RpcEnvelope, decode_b64,
     deserialize_headers_json, encode_b64,
 };
 
@@ -87,26 +77,15 @@ impl<B: HostBridge> BridgeObjectStore<B> {
     }
 
     pub fn take_deferred_stream(&self) -> Option<DeferredR2Stream> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .deferred
-            .take()
+        self.state.lock().unwrap().deferred.take()
     }
 
     fn record_head(&self, key: &str, size: u64) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.last_head = Some((key.to_owned(), size));
+        self.state.lock().unwrap().last_head = Some((key.to_owned(), size));
     }
 
     fn cached_head_size(&self, key: &str) -> Option<u64> {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = self.state.lock().unwrap();
         match &guard.last_head {
             Some((k, size)) if k == key => Some(*size),
             _ => None,
@@ -114,11 +93,7 @@ impl<B: HostBridge> BridgeObjectStore<B> {
     }
 
     fn record_deferred(&self, deferred: DeferredR2Stream) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.deferred = Some(deferred);
+        self.state.lock().unwrap().deferred = Some(deferred);
     }
 }
 
@@ -133,6 +108,7 @@ impl<B: HostBridge> ObjectStore for BridgeObjectStore<B> {
             if self.deferral_mode == StreamDeferralMode::LfsObject && key.starts_with("lfs/") {
                 self.record_head(key, meta.size);
             }
+
             Ok(Some(meta))
         })
     }
@@ -156,8 +132,10 @@ impl<B: HostBridge> ObjectStore for BridgeObjectStore<B> {
                     },
                     override_content_length: Some(meta.size),
                 });
+
                 return Ok(Some(prefix));
             }
+
             self.bridge.r2_get(key).await
         })
     }
@@ -186,12 +164,14 @@ impl<B: HostBridge> ObjectStore for BridgeObjectStore<B> {
                     });
                 }
                 let empty: ByteStream = Box::pin(futures::stream::empty());
+
                 return Ok(Some(empty));
             }
             let Some(bytes) = self.get(key).await? else {
                 return Ok(None);
             };
             let stream: ByteStream = Box::pin(futures::stream::once(async move { Ok(bytes) }));
+
             Ok(Some(stream))
         })
     }
@@ -214,8 +194,10 @@ impl<B: HostBridge> ObjectStore for BridgeObjectStore<B> {
                     },
                     override_content_length: None,
                 });
+
                 return Ok(Bytes::new());
             }
+
             self.bridge.r2_get_range(key, range.start, range.end).await
         })
     }
@@ -227,8 +209,9 @@ impl<B: HostBridge> ObjectStore for BridgeObjectStore<B> {
         opts: PutOptions,
     ) -> BoxFuture<'a, Result<(), PortError>> {
         Box::pin(async move {
-            let opts_json = serde_json::to_string(&PutOptionsDto::from(opts))
+            let opts_json = serde_json::to_string(&opts)
                 .map_err(|err| PortError::Internal(format!("serialize PutOptions: {err}")))?;
+
             self.bridge.r2_put(key, body, opts_json).await
         })
     }
@@ -240,6 +223,7 @@ impl<B: HostBridge> ObjectStore for BridgeObjectStore<B> {
             }
             let keys_json = serde_json::to_string(keys)
                 .map_err(|err| PortError::Internal(format!("serialize delete keys: {err}")))?;
+
             self.bridge.r2_delete_batch(keys_json).await
         })
     }
@@ -252,6 +236,7 @@ impl<B: HostBridge> ObjectStore for BridgeObjectStore<B> {
     ) -> BoxFuture<'a, Result<ListPage, PortError>> {
         Box::pin(async move {
             let json = self.bridge.r2_list(prefix, cursor, limit).await?;
+
             serde_json::from_str(&json)
                 .map_err(|err| PortError::Corrupt(format!("invalid ListPage JSON: {err}")))
         })
@@ -262,13 +247,14 @@ impl<B: HostBridge> ObjectStore for BridgeObjectStore<B> {
         req: PresignRequest,
     ) -> BoxFuture<'a, Result<Option<PresignedUrl>, PortError>> {
         Box::pin(async move {
-            let req_json = serde_json::to_string(&PresignRequestDto::from(req))
+            let req_json = serde_json::to_string(&req)
                 .map_err(|err| PortError::Internal(format!("serialize PresignRequest: {err}")))?;
             let Some(json) = self.bridge.r2_presign(req_json).await? else {
                 return Ok(None);
             };
             let presigned: PresignedUrl = serde_json::from_str(&json)
                 .map_err(|err| PortError::Corrupt(format!("invalid PresignedUrl JSON: {err}")))?;
+
             Ok(Some(presigned))
         })
     }
@@ -282,6 +268,7 @@ fn encode_payload<P: Serialize>(method: &str, payload: &P) -> Result<String, Por
 fn decode_envelope<T: DeserializeOwned>(method: &str, raw: &str) -> Result<T, PortError> {
     let envelope: RpcEnvelope<T> = serde_json::from_str(raw)
         .map_err(|err| PortError::Corrupt(format!("invalid RPC envelope from {method}: {err}")))?;
+
     envelope.into_result()
 }
 
@@ -306,6 +293,20 @@ impl<B: HostBridge> BridgeRepoMetaStore<B> {
             .bridge
             .repo_rpc(repo.as_str(), method, payload_json)
             .await?;
+
+        decode_envelope(method, &raw)
+    }
+
+    async fn call_empty<R: DeserializeOwned>(
+        &self,
+        repo: &RepoDid,
+        method: &str,
+    ) -> Result<R, PortError> {
+        let raw = self
+            .bridge
+            .repo_rpc(repo.as_str(), method, "{}".to_owned())
+            .await?;
+
         decode_envelope(method, &raw)
     }
 }
@@ -315,6 +316,7 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
         Box::pin(async move {
             let did = repo.did.clone();
             let _: () = self.call(&did, "createRepo", &repo).await?;
+
             Ok(())
         })
     }
@@ -323,7 +325,7 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
         &'a self,
         repo: &'a RepoDid,
     ) -> BoxFuture<'a, Result<Option<HostedRepo>, PortError>> {
-        Box::pin(async move { self.call(repo, "getRepo", &EmptyPayload {}).await })
+        Box::pin(async move { self.call_empty(repo, "getRepo").await })
     }
 
     fn update_repo<'a>(
@@ -331,15 +333,13 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
         repo: &'a RepoDid,
         patch: RepoPatch,
     ) -> BoxFuture<'a, Result<HostedRepo, PortError>> {
-        Box::pin(async move {
-            self.call(repo, "updateRepo", &RepoPatchDto::from(patch))
-                .await
-        })
+        Box::pin(async move { self.call(repo, "updateRepo", &patch).await })
     }
 
     fn delete_repo<'a>(&'a self, repo: &'a RepoDid) -> BoxFuture<'a, Result<(), PortError>> {
         Box::pin(async move {
-            let _: () = self.call(repo, "deleteRepo", &EmptyPayload {}).await?;
+            let _: () = self.call_empty(repo, "deleteRepo").await?;
+
             Ok(())
         })
     }
@@ -349,12 +349,7 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
         repo: &'a RepoDid,
         tx: PushCommitTx,
     ) -> BoxFuture<'a, Result<PushCommitResult, PortError>> {
-        Box::pin(async move {
-            let dto: PushCommitResultDto = self
-                .call(repo, "commitPush", &PushCommitTxDto::from(tx))
-                .await?;
-            Ok(dto.into())
-        })
+        Box::pin(async move { self.call(repo, "commitPush", &tx).await })
     }
 
     fn commit_records<'a>(
@@ -362,16 +357,11 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
         repo: &'a RepoDid,
         tx: RecordCommitTx,
     ) -> BoxFuture<'a, Result<RecordCommitResult, PortError>> {
-        Box::pin(async move {
-            let dto: RecordCommitResultDto = self
-                .call(repo, "commitRecords", &RecordCommitTxDto::from(tx))
-                .await?;
-            Ok(dto.into())
-        })
+        Box::pin(async move { self.call(repo, "commitRecords", &tx).await })
     }
 
     fn list_refs<'a>(&'a self, repo: &'a RepoDid) -> BoxFuture<'a, Result<RefSnapshot, PortError>> {
-        Box::pin(async move { self.call(repo, "listRefs", &EmptyPayload {}).await })
+        Box::pin(async move { self.call_empty(repo, "listRefs").await })
     }
 
     fn lookup_objects<'a>(
@@ -380,7 +370,7 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
         oids: &'a [Oid],
     ) -> BoxFuture<'a, Result<Vec<Option<PackLocation>>, PortError>> {
         Box::pin(async move {
-            self.call(repo, "lookupObjects", &LookupObjectsReq { oids })
+            self.call(repo, "lookupObjects", &json!({ "oids": oids }))
                 .await
         })
     }
@@ -389,10 +379,7 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
         &'a self,
         repo: &'a RepoDid,
     ) -> BoxFuture<'a, Result<Vec<PackMeta>, PortError>> {
-        Box::pin(async move {
-            let dtos: Vec<PackMetaDto> = self.call(repo, "listPacks", &EmptyPayload {}).await?;
-            dtos.into_iter().map(PackMeta::try_from).collect()
-        })
+        Box::pin(async move { self.call_empty(repo, "listPacks").await })
     }
 
     fn get_commit<'a>(
@@ -400,7 +387,7 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
         repo: &'a RepoDid,
         oid: Oid,
     ) -> BoxFuture<'a, Result<Option<CommitRow>, PortError>> {
-        Box::pin(async move { self.call(repo, "getCommit", &GetCommitReq { oid }).await })
+        Box::pin(async move { self.call(repo, "getCommit", &json!({ "oid": oid })).await })
     }
 
     fn query_commits<'a>(
@@ -408,12 +395,7 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
         repo: &'a RepoDid,
         query: CommitGraphQuery,
     ) -> BoxFuture<'a, Result<CommitGraphPage, PortError>> {
-        Box::pin(async move {
-            let dto: CommitGraphPageDto = self
-                .call(repo, "queryCommits", &CommitGraphQueryDto::from(query))
-                .await?;
-            Ok(dto.into())
-        })
+        Box::pin(async move { self.call(repo, "queryCommits", &query).await })
     }
 
     fn record<'a>(
@@ -423,10 +405,12 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
         rkey: &'a RecordRkey,
     ) -> BoxFuture<'a, Result<Option<StoredRecord>, PortError>> {
         Box::pin(async move {
-            let dto: Option<StoredRecordDto> = self
-                .call(repo, "getRecord", &RecordKeyReq { collection, rkey })
-                .await?;
-            dto.map(StoredRecord::try_from).transpose()
+            self.call(
+                repo,
+                "getRecord",
+                &json!({ "collection": collection, "rkey": rkey }),
+            )
+            .await
         })
     }
 
@@ -435,40 +419,28 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
         repo: &'a RepoDid,
         query: ListRecordsQuery,
     ) -> BoxFuture<'a, Result<Vec<StoredRecord>, PortError>> {
-        Box::pin(async move {
-            let dtos: Vec<StoredRecordDto> = self
-                .call(repo, "listRecords", &ListRecordsQueryDto::from(query))
-                .await?;
-            dtos.into_iter().map(StoredRecord::try_from).collect()
-        })
+        Box::pin(async move { self.call(repo, "listRecords", &query).await })
     }
 
     fn all_records<'a>(
         &'a self,
         repo: &'a RepoDid,
     ) -> BoxFuture<'a, Result<Vec<StoredRecord>, PortError>> {
-        Box::pin(async move {
-            let dtos: Vec<StoredRecordDto> =
-                self.call(repo, "allRecords", &EmptyPayload {}).await?;
-            dtos.into_iter().map(StoredRecord::try_from).collect()
-        })
+        Box::pin(async move { self.call_empty(repo, "allRecords").await })
     }
 
     fn collections<'a>(
         &'a self,
         repo: &'a RepoDid,
     ) -> BoxFuture<'a, Result<Vec<RecordCollection>, PortError>> {
-        Box::pin(async move { self.call(repo, "collections", &EmptyPayload {}).await })
+        Box::pin(async move { self.call_empty(repo, "collections").await })
     }
 
     fn head<'a>(
         &'a self,
         repo: &'a RepoDid,
     ) -> BoxFuture<'a, Result<Option<SignedAtCommit>, PortError>> {
-        Box::pin(async move {
-            let dto: Option<SignedAtCommitDto> = self.call(repo, "head", &EmptyPayload {}).await?;
-            dto.map(SignedAtCommit::try_from).transpose()
-        })
+        Box::pin(async move { self.call_empty(repo, "head").await })
     }
 
     fn heads<'a>(&'a self) -> BoxFuture<'a, Result<Vec<(RepoDid, CommitHead)>, PortError>> {
@@ -489,6 +461,7 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
                 }
             }
             out.sort_by(|a, b| a.0.cmp(&b.0));
+
             Ok(out)
         })
     }
@@ -500,8 +473,9 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
     ) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
         Box::pin(async move {
             let b64: Option<String> = self
-                .call(repo, "exportCar", &ExportCarReq { path_filter })
+                .call(repo, "exportCar", &json!({ "path_filter": path_filter }))
                 .await?;
+
             b64.as_deref().map(decode_b64).transpose()
         })
     }
@@ -512,9 +486,8 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
         blob: StoredBlobMeta,
     ) -> BoxFuture<'a, Result<(), PortError>> {
         Box::pin(async move {
-            let _: () = self
-                .call(repo, "registerBlob", &StoredBlobMetaDto::from(blob))
-                .await?;
+            let _: () = self.call(repo, "registerBlob", &blob).await?;
+
             Ok(())
         })
     }
@@ -525,16 +498,8 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
         cid: BlobCid,
     ) -> BoxFuture<'a, Result<Option<StoredBlobMeta>, PortError>> {
         Box::pin(async move {
-            let dto: Option<StoredBlobMetaDto> = self
-                .call(
-                    repo,
-                    "getBlobMeta",
-                    &GetBlobMetaReq {
-                        cid: cid.to_string(),
-                    },
-                )
-                .await?;
-            dto.map(StoredBlobMeta::try_from).transpose()
+            self.call(repo, "getBlobMeta", &json!({ "cid": cid.to_string() }))
+                .await
         })
     }
 
@@ -546,18 +511,12 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
         limit: u32,
     ) -> BoxFuture<'a, Result<BlobListPage, PortError>> {
         Box::pin(async move {
-            let dto: BlobListPageDto = self
-                .call(
-                    repo,
-                    "listBlobs",
-                    &ListBlobsReq {
-                        since,
-                        cursor,
-                        limit,
-                    },
-                )
-                .await?;
-            dto.try_into()
+            self.call(
+                repo,
+                "listBlobs",
+                &json!({ "since": since, "cursor": cursor, "limit": limit }),
+            )
+            .await
         })
     }
 
@@ -572,11 +531,7 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
             self.call(
                 repo,
                 "admitJti",
-                &AdmitJtiReq {
-                    issuer,
-                    jti,
-                    expires_micros,
-                },
+                &json!({ "issuer": issuer, "jti": jti, "expires_micros": expires_micros }),
             )
             .await
         })
@@ -588,7 +543,7 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
         actor: &'a AccountDid,
     ) -> BoxFuture<'a, Result<SocialStanding, PortError>> {
         Box::pin(async move {
-            self.call(repo, "socialStanding", &SocialStandingReq { actor })
+            self.call(repo, "socialStanding", &json!({ "actor": actor }))
                 .await
         })
     }
@@ -600,8 +555,12 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
         rkey: &'a RecordRkey,
     ) -> BoxFuture<'a, Result<Option<SocialIndexEntry>, PortError>> {
         Box::pin(async move {
-            self.call(repo, "getSocialEntry", &RecordKeyReq { collection, rkey })
-                .await
+            self.call(
+                repo,
+                "getSocialEntry",
+                &json!({ "collection": collection, "rkey": rkey }),
+            )
+            .await
         })
     }
 
@@ -614,7 +573,7 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
             self.call(
                 repo,
                 "listSocialEntries",
-                &ListSocialEntriesReq { collection },
+                &json!({ "collection": collection }),
             )
             .await
         })
@@ -627,10 +586,12 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
         limit: u32,
     ) -> BoxFuture<'a, Result<PrivateOpsPage, PortError>> {
         Box::pin(async move {
-            let dto: PrivateOpsPageDto = self
-                .call(repo, "listPrivateOps", &ListPrivateOpsReq { since, limit })
-                .await?;
-            dto.try_into()
+            self.call(
+                repo,
+                "listPrivateOps",
+                &json!({ "since": since, "limit": limit }),
+            )
+            .await
         })
     }
 
@@ -644,9 +605,10 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
                 .call(
                     repo,
                     "scheduleCompaction",
-                    &ScheduleCompactionReq { delay_secs },
+                    &json!({ "delay_secs": delay_secs }),
                 )
                 .await?;
+
             Ok(())
         })
     }
@@ -657,10 +619,8 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
         limit: u32,
     ) -> BoxFuture<'a, Result<Vec<OutboxEntry>, PortError>> {
         Box::pin(async move {
-            let dtos: Vec<OutboxEntryDto> = self
-                .call(repo, "outboxPending", &OutboxPendingReq { limit })
-                .await?;
-            dtos.into_iter().map(OutboxEntry::try_from).collect()
+            self.call(repo, "outboxPending", &json!({ "limit": limit }))
+                .await
         })
     }
 
@@ -671,8 +631,9 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
     ) -> BoxFuture<'a, Result<(), PortError>> {
         Box::pin(async move {
             let _: () = self
-                .call(repo, "markOutboxDelivered", &MarkOutboxDeliveredReq { rev })
+                .call(repo, "markOutboxDelivered", &json!({ "rev": rev }))
                 .await?;
+
             Ok(())
         })
     }
@@ -689,7 +650,7 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
         &'a self,
         repo: &'a RepoDid,
     ) -> BoxFuture<'a, Result<Vec<SpaceLease>, PortError>> {
-        Box::pin(async move { self.call(repo, "listLeases", &EmptyPayload {}).await })
+        Box::pin(async move { self.call_empty(repo, "listLeases").await })
     }
 
     fn revoke_expired_leases<'a>(
@@ -698,7 +659,7 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
         now: UnixSeconds,
     ) -> BoxFuture<'a, Result<u64, PortError>> {
         Box::pin(async move {
-            self.call(repo, "revokeExpiredLeases", &RevokeExpiredLeasesReq { now })
+            self.call(repo, "revokeExpiredLeases", &json!({ "now": now }))
                 .await
         })
     }
@@ -707,7 +668,7 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
         &'a self,
         repo: &'a RepoDid,
     ) -> BoxFuture<'a, Result<Option<ImportState>, PortError>> {
-        Box::pin(async move { self.call(repo, "getImportState", &EmptyPayload {}).await })
+        Box::pin(async move { self.call_empty(repo, "getImportState").await })
     }
 
     fn put_import_state<'a>(
@@ -717,6 +678,7 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
     ) -> BoxFuture<'a, Result<(), PortError>> {
         Box::pin(async move {
             let _: () = self.call(repo, "putImportState", &state).await?;
+
             Ok(())
         })
     }
@@ -725,7 +687,7 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
         &'a self,
         repo: &'a RepoDid,
     ) -> BoxFuture<'a, Result<Option<HandoverRecord>, PortError>> {
-        Box::pin(async move { self.call(repo, "getHandover", &EmptyPayload {}).await })
+        Box::pin(async move { self.call_empty(repo, "getHandover").await })
     }
 
     fn put_handover<'a>(
@@ -735,6 +697,7 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
     ) -> BoxFuture<'a, Result<(), PortError>> {
         Box::pin(async move {
             let _: () = self.call(repo, "putHandover", &record).await?;
+
             Ok(())
         })
     }
@@ -745,9 +708,8 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
         tx: CompactionSwapTx,
     ) -> BoxFuture<'a, Result<(), PortError>> {
         Box::pin(async move {
-            let _: () = self
-                .call(repo, "applyCompaction", &CompactionSwapTxDto::from(tx))
-                .await?;
+            let _: () = self.call(repo, "applyCompaction", &tx).await?;
+
             Ok(())
         })
     }
@@ -756,7 +718,7 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
         &'a self,
         repo: &'a RepoDid,
     ) -> BoxFuture<'a, Result<StorageUsage, PortError>> {
-        Box::pin(async move { self.call(repo, "storageUsage", &EmptyPayload {}).await })
+        Box::pin(async move { self.call_empty(repo, "storageUsage").await })
     }
 
     fn record_lfs_object<'a>(
@@ -767,8 +729,13 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
     ) -> BoxFuture<'a, Result<(), PortError>> {
         Box::pin(async move {
             let _: () = self
-                .call(repo, "recordLfsObject", &RecordLfsObjectReq { oid, size })
+                .call(
+                    repo,
+                    "recordLfsObject",
+                    &json!({ "oid": oid, "size": size }),
+                )
                 .await?;
+
             Ok(())
         })
     }
@@ -780,8 +747,9 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
     ) -> BoxFuture<'a, Result<(), PortError>> {
         Box::pin(async move {
             let _: () = self
-                .call(repo, "deleteLfsObject", &DeleteLfsObjectReq { oid })
+                .call(repo, "deleteLfsObject", &json!({ "oid": oid }))
                 .await?;
+
             Ok(())
         })
     }
@@ -790,7 +758,7 @@ impl<B: HostBridge> RepoMetaStore for BridgeRepoMetaStore<B> {
         &'a self,
         repo: &'a RepoDid,
     ) -> BoxFuture<'a, Result<RepoGitSnapshot, PortError>> {
-        Box::pin(async move { self.call(repo, "exportGitSnapshot", &EmptyPayload {}).await })
+        Box::pin(async move { self.call_empty(repo, "exportGitSnapshot").await })
     }
 }
 
@@ -811,6 +779,13 @@ impl<B: HostBridge> BridgeRegistryStore<B> {
     ) -> Result<R, PortError> {
         let payload_json = encode_payload(method, payload)?;
         let raw = self.bridge.registry_rpc(method, payload_json).await?;
+
+        decode_envelope(method, &raw)
+    }
+
+    async fn call_empty<R: DeserializeOwned>(&self, method: &str) -> Result<R, PortError> {
+        let raw = self.bridge.registry_rpc(method, "{}".to_owned()).await?;
+
         decode_envelope(method, &raw)
     }
 }
@@ -820,7 +795,7 @@ impl<B: HostBridge> RegistryStore for BridgeRegistryStore<B> {
         &'a self,
         did: &'a RepoDid,
     ) -> BoxFuture<'a, Result<Option<HostedRepo>, PortError>> {
-        Box::pin(async move { self.call("getRepo", &RegistryDidReq { did }).await })
+        Box::pin(async move { self.call("getRepo", &json!({ "did": did })).await })
     }
 
     fn get_repo_by_name<'a>(
@@ -831,10 +806,7 @@ impl<B: HostBridge> RegistryStore for BridgeRegistryStore<B> {
         Box::pin(async move {
             self.call(
                 "getRepoByName",
-                &RegistryGetByNameReq {
-                    owner,
-                    name_or_rkey,
-                },
+                &json!({ "owner": owner, "name_or_rkey": name_or_rkey }),
             )
             .await
         })
@@ -846,7 +818,7 @@ impl<B: HostBridge> RegistryStore for BridgeRegistryStore<B> {
         limit: u32,
     ) -> BoxFuture<'a, Result<RepoListPage, PortError>> {
         Box::pin(async move {
-            self.call("listRepos", &RegistryListReposReq { cursor, limit })
+            self.call("listRepos", &json!({ "cursor": cursor, "limit": limit }))
                 .await
         })
     }
@@ -854,6 +826,7 @@ impl<B: HostBridge> RegistryStore for BridgeRegistryStore<B> {
     fn register_repo<'a>(&'a self, repo: HostedRepo) -> BoxFuture<'a, Result<(), PortError>> {
         Box::pin(async move {
             let _: () = self.call("registerRepo", &repo).await?;
+
             Ok(())
         })
     }
@@ -864,26 +837,21 @@ impl<B: HostBridge> RegistryStore for BridgeRegistryStore<B> {
         patch: RepoPatch,
     ) -> BoxFuture<'a, Result<HostedRepo, PortError>> {
         Box::pin(async move {
-            self.call(
-                "updateRepo",
-                &RegistryUpdateRepoReq {
-                    did,
-                    patch: patch.into(),
-                },
-            )
-            .await
+            self.call("updateRepo", &json!({ "did": did, "patch": patch }))
+                .await
         })
     }
 
     fn delete_repo<'a>(&'a self, did: &'a RepoDid) -> BoxFuture<'a, Result<(), PortError>> {
         Box::pin(async move {
-            let _: () = self.call("deleteRepo", &RegistryDidReq { did }).await?;
+            let _: () = self.call("deleteRepo", &json!({ "did": did })).await?;
+
             Ok(())
         })
     }
 
     fn is_deleted<'a>(&'a self, did: &'a RepoDid) -> BoxFuture<'a, Result<bool, PortError>> {
-        Box::pin(async move { self.call("isDeleted", &RegistryDidReq { did }).await })
+        Box::pin(async move { self.call("isDeleted", &json!({ "did": did })).await })
     }
 
     fn admit_knot_jti<'a>(
@@ -895,11 +863,7 @@ impl<B: HostBridge> RegistryStore for BridgeRegistryStore<B> {
         Box::pin(async move {
             self.call(
                 "admitKnotJti",
-                &AdmitJtiReq {
-                    issuer,
-                    jti,
-                    expires_micros,
-                },
+                &json!({ "issuer": issuer, "jti": jti, "expires_micros": expires_micros }),
             )
             .await
         })
@@ -911,6 +875,7 @@ impl<B: HostBridge> RegistryStore for BridgeRegistryStore<B> {
     ) -> BoxFuture<'a, Result<(), PortError>> {
         Box::pin(async move {
             let _: () = self.call("createInviteCode", &record).await?;
+
             Ok(())
         })
     }
@@ -924,62 +889,62 @@ impl<B: HostBridge> RegistryStore for BridgeRegistryStore<B> {
         Box::pin(async move {
             self.call(
                 "redeemInviteCode",
-                &RedeemInviteCodeReq {
-                    code,
-                    redeemed_by,
-                    now,
-                },
+                &json!({ "code": code, "redeemed_by": redeemed_by, "now": now }),
             )
             .await
         })
     }
 
     fn list_invite_codes<'a>(&'a self) -> BoxFuture<'a, Result<Vec<InviteCodeRecord>, PortError>> {
-        Box::pin(async move { self.call("listInviteCodes", &EmptyPayload {}).await })
+        Box::pin(async move { self.call_empty("listInviteCodes").await })
     }
 
     fn add_member<'a>(&'a self, member: MemberRecord) -> BoxFuture<'a, Result<(), PortError>> {
         Box::pin(async move {
             let _: () = self.call("addMember", &member).await?;
+
             Ok(())
         })
     }
 
     fn remove_member<'a>(&'a self, did: &'a AccountDid) -> BoxFuture<'a, Result<(), PortError>> {
         Box::pin(async move {
-            let _: () = self.call("removeMember", &AccountDidReq { did }).await?;
+            let _: () = self.call("removeMember", &json!({ "did": did })).await?;
+
             Ok(())
         })
     }
 
     fn is_member<'a>(&'a self, did: &'a AccountDid) -> BoxFuture<'a, Result<bool, PortError>> {
-        Box::pin(async move { self.call("isMember", &AccountDidReq { did }).await })
+        Box::pin(async move { self.call("isMember", &json!({ "did": did })).await })
     }
 
     fn list_members<'a>(&'a self) -> BoxFuture<'a, Result<Vec<MemberRecord>, PortError>> {
-        Box::pin(async move { self.call("listMembers", &EmptyPayload {}).await })
+        Box::pin(async move { self.call_empty("listMembers").await })
     }
 
     fn block_account<'a>(&'a self, record: BlockRecord) -> BoxFuture<'a, Result<(), PortError>> {
         Box::pin(async move {
             let _: () = self.call("blockAccount", &record).await?;
+
             Ok(())
         })
     }
 
     fn unblock_account<'a>(&'a self, did: &'a AccountDid) -> BoxFuture<'a, Result<(), PortError>> {
         Box::pin(async move {
-            let _: () = self.call("unblockAccount", &AccountDidReq { did }).await?;
+            let _: () = self.call("unblockAccount", &json!({ "did": did })).await?;
+
             Ok(())
         })
     }
 
     fn is_blocked<'a>(&'a self, did: &'a AccountDid) -> BoxFuture<'a, Result<bool, PortError>> {
-        Box::pin(async move { self.call("isBlocked", &AccountDidReq { did }).await })
+        Box::pin(async move { self.call("isBlocked", &json!({ "did": did })).await })
     }
 
     fn list_blocked<'a>(&'a self) -> BoxFuture<'a, Result<Vec<BlockRecord>, PortError>> {
-        Box::pin(async move { self.call("listBlocked", &EmptyPayload {}).await })
+        Box::pin(async move { self.call_empty("listBlocked").await })
     }
 
     fn put_reservation<'a>(
@@ -988,6 +953,7 @@ impl<B: HostBridge> RegistryStore for BridgeRegistryStore<B> {
     ) -> BoxFuture<'a, Result<(), PortError>> {
         Box::pin(async move {
             let _: () = self.call("putReservation", &reservation).await?;
+
             Ok(())
         })
     }
@@ -1001,11 +967,7 @@ impl<B: HostBridge> RegistryStore for BridgeRegistryStore<B> {
         Box::pin(async move {
             self.call(
                 "takeReservation",
-                &TakeReservationReq {
-                    repo_did,
-                    owner,
-                    now,
-                },
+                &json!({ "repo_did": repo_did, "owner": owner, "now": now }),
             )
             .await
         })
@@ -1017,8 +979,11 @@ impl<B: HostBridge> RegistryStore for BridgeRegistryStore<B> {
         now: UnixSeconds,
     ) -> BoxFuture<'a, Result<Option<KeyReservation>, PortError>> {
         Box::pin(async move {
-            self.call("getReservation", &GetReservationReq { repo_did, now })
-                .await
+            self.call(
+                "getReservation",
+                &json!({ "repo_did": repo_did, "now": now }),
+            )
+            .await
         })
     }
 
@@ -1034,7 +999,7 @@ impl<B: HostBridge> RegistryStore for BridgeRegistryStore<B> {
         service: Option<&'a ServiceDid>,
     ) -> BoxFuture<'a, Result<Vec<NotifyRegistration>, PortError>> {
         Box::pin(async move {
-            self.call("listNotifyTargets", &ListNotifyTargetsReq { service })
+            self.call("listNotifyTargets", &json!({ "service": service }))
                 .await
         })
     }
@@ -1044,7 +1009,7 @@ impl<B: HostBridge> RegistryStore for BridgeRegistryStore<B> {
         owner: &'a AccountDid,
     ) -> BoxFuture<'a, Result<u64, PortError>> {
         Box::pin(async move {
-            self.call("ownerStorageBytes", &OwnerStorageBytesReq { owner })
+            self.call("ownerStorageBytes", &json!({ "owner": owner }))
                 .await
         })
     }
@@ -1058,9 +1023,10 @@ impl<B: HostBridge> RegistryStore for BridgeRegistryStore<B> {
             let _: () = self
                 .call(
                     "updateRepoStorageBytes",
-                    &UpdateRepoStorageBytesReq { repo, total_bytes },
+                    &json!({ "repo": repo, "total_bytes": total_bytes }),
                 )
                 .await?;
+
             Ok(())
         })
     }
@@ -1083,6 +1049,7 @@ impl<B: HostBridge> BridgeComputeOffload<B> {
     ) -> Result<R, PortError> {
         let payload_json = encode_payload(method, payload)?;
         let raw = self.bridge.compute_rpc(method, payload_json).await?;
+
         decode_envelope(method, &raw)
     }
 }
@@ -1110,6 +1077,7 @@ impl<B: HostBridge> ComputeOffload for BridgeComputeOffload<B> {
             let dto: ComputeReadResultDto = self.call("runHeavyRead", &req).await?;
             let bytes = decode_b64(&dto.body_b64)?;
             let stream: ByteStream = Box::pin(futures::stream::once(async move { Ok(bytes) }));
+
             Ok(stream)
         })
     }
@@ -1139,6 +1107,13 @@ impl<B: HostBridge> BridgeFirehoseHub<B> {
     ) -> Result<R, PortError> {
         let payload_json = encode_payload(method, payload)?;
         let raw = self.bridge.firehose_rpc(method, payload_json).await?;
+
+        decode_envelope(method, &raw)
+    }
+
+    async fn call_empty<R: DeserializeOwned>(&self, method: &str) -> Result<R, PortError> {
+        let raw = self.bridge.firehose_rpc(method, "{}".to_owned()).await?;
+
         decode_envelope(method, &raw)
     }
 }
@@ -1153,22 +1128,18 @@ impl<B: HostBridge> FirehoseHub for BridgeFirehoseHub<B> {
         Box::pin(async move {
             self.call(
                 "deliverPublicFrame",
-                &FirehoseDeliverReq {
-                    repo_did: repo,
-                    rev,
-                    frame_b64: encode_b64(&frame),
-                },
+                &json!({ "repo_did": repo, "rev": rev, "frame_b64": encode_b64(&frame) }),
             )
             .await
         })
     }
 
     fn latest_seq<'a>(&'a self) -> BoxFuture<'a, Result<i64, PortError>> {
-        Box::pin(async move { self.call("latestSeq", &EmptyPayload {}).await })
+        Box::pin(async move { self.call_empty("latestSeq").await })
     }
 
     fn oldest_seq<'a>(&'a self) -> BoxFuture<'a, Result<Option<i64>, PortError>> {
-        Box::pin(async move { self.call("oldestSeq", &EmptyPayload {}).await })
+        Box::pin(async move { self.call_empty("oldestSeq").await })
     }
 
     fn replay_frames<'a>(
@@ -1177,10 +1148,11 @@ impl<B: HostBridge> FirehoseHub for BridgeFirehoseHub<B> {
         limit: u32,
     ) -> BoxFuture<'a, Result<Vec<FirehoseFrame>, PortError>> {
         Box::pin(async move {
-            let dtos: Vec<FirehoseFrameDto> = self
-                .call("replayFrames", &FirehoseReplayReq { after_seq, limit })
-                .await?;
-            dtos.into_iter().map(FirehoseFrame::try_from).collect()
+            self.call(
+                "replayFrames",
+                &json!({ "after_seq": after_seq, "limit": limit }),
+            )
+            .await
         })
     }
 }
@@ -1224,6 +1196,7 @@ impl<B: HostBridge> HttpClient for BridgeHttpClient<B> {
                 PortError::Corrupt(format!("invalid HTTP status {}: {err}", raw.status))
             })?;
             let resp_headers = deserialize_headers_json(&raw.headers_json)?;
+
             Ok(HttpResponse {
                 status,
                 headers: resp_headers,

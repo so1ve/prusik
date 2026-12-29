@@ -2,22 +2,18 @@
 //! Tangled `org.tangled.review.submitPatch` endpoints.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use bytes::Bytes;
 use cid::Cid;
 use http::{HeaderValue, StatusCode, header};
-use prusik_atproto::{extract_auth_jwt, knot_did_document, parse_service_jwt};
+use prusik_atproto::{did_document, extract_auth_jwt, knot_did_document, parse_service_jwt};
 use prusik_atrepo::{
-    build as build_mst, car, decode as decode_cbor, ipld_to_json, proof as mst_proof,
+    build as build_mst, car, decode as decode_cbor, export_repo_car, ipld_to_json,
 };
 use prusik_ports::{
-    BlobListPage, BoxFuture, Clock, CommitGraphPage, CommitGraphQuery, CommitHead, CommitRow,
-    CompactionSwapTx, Entropy, FirehoseHub, HandoverRecord, HostedRepo, HttpClient, ImportState,
-    ListRecordsQuery, ObjectStore, OutboxEntry, PackLocation, PackMeta, PortError, PrivateOpsPage,
-    PushCommitResult, PushCommitTx, PutOptions, RecordCommitResult, RecordCommitTx, RefSnapshot,
-    RefUpdate, RegistryStore, RepoGitSnapshot, RepoMetaStore, RepoPatch, SignedAtCommit, Signer,
-    SocialIndexEntry, SocialStanding, SpaceLease, StoredBlobMeta, StoredRecord,
+    Clock, Entropy, FirehoseHub, HostedRepo, HttpClient, ListRecordsQuery, ObjectStore, PortError,
+    PushCommitTx, PutOptions, RecordCommitTx, RefUpdate, RegistryStore, RepoMetaStore, RepoPatch,
+    Signer, SocialStanding, StoredBlobMeta,
 };
 use prusik_social::{
     COLLABORATOR_COLLECTION, CREATE_RECORD_NSID, DELETE_RECORD_NSID, PUT_RECORD_NSID,
@@ -26,8 +22,8 @@ use prusik_social::{
     validate_upload_blob,
 };
 use prusik_types::{
-    AccountDid, BlobCid, ContributionPolicy, Oid, RecordCid, RecordCollection, RecordRkey,
-    RefTransition, RepoDid, RepoRole, StorageUsage, Tid, UnixSeconds, Visibility, WireError,
+    AccountDid, BlobCid, ContributionPolicy, RecordCid, RecordCollection, RecordRkey,
+    RefTransition, RepoDid, RepoRole, Tid, Visibility, WireError,
 };
 use serde_json::json;
 
@@ -80,348 +76,6 @@ fn atproto_blob_not_found() -> CoreError {
     ))
 }
 
-/// Thin [`RepoMetaStore`] view that elevates configured knot administrators
-/// and blends knot-wide member/blocklist state from [`RegistryStore`] into
-/// [`RepoMetaStore::social_standing`] for `prusik-social` planning.
-struct AdminMetaView<M, R> {
-    inner: Arc<M>,
-    registry: Arc<R>,
-    admins: Vec<AccountDid>,
-}
-
-impl<M: RepoMetaStore, R: RegistryStore> RepoMetaStore for AdminMetaView<M, R> {
-    fn create_repo<'a>(&'a self, repo: HostedRepo) -> BoxFuture<'a, Result<(), PortError>> {
-        self.inner.create_repo(repo)
-    }
-
-    fn get_repo<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Option<HostedRepo>, PortError>> {
-        self.inner.get_repo(repo)
-    }
-
-    fn update_repo<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        patch: RepoPatch,
-    ) -> BoxFuture<'a, Result<HostedRepo, PortError>> {
-        self.inner.update_repo(repo, patch)
-    }
-
-    fn delete_repo<'a>(&'a self, repo: &'a RepoDid) -> BoxFuture<'a, Result<(), PortError>> {
-        self.inner.delete_repo(repo)
-    }
-
-    fn commit_push<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        tx: PushCommitTx,
-    ) -> BoxFuture<'a, Result<PushCommitResult, PortError>> {
-        self.inner.commit_push(repo, tx)
-    }
-
-    fn commit_records<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        tx: RecordCommitTx,
-    ) -> BoxFuture<'a, Result<RecordCommitResult, PortError>> {
-        self.inner.commit_records(repo, tx)
-    }
-
-    fn list_refs<'a>(&'a self, repo: &'a RepoDid) -> BoxFuture<'a, Result<RefSnapshot, PortError>> {
-        self.inner.list_refs(repo)
-    }
-
-    fn lookup_objects<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        oids: &'a [Oid],
-    ) -> BoxFuture<'a, Result<Vec<Option<PackLocation>>, PortError>> {
-        self.inner.lookup_objects(repo, oids)
-    }
-
-    fn list_packs<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<PackMeta>, PortError>> {
-        self.inner.list_packs(repo)
-    }
-
-    fn get_commit<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        oid: Oid,
-    ) -> BoxFuture<'a, Result<Option<CommitRow>, PortError>> {
-        self.inner.get_commit(repo, oid)
-    }
-
-    fn query_commits<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        query: CommitGraphQuery,
-    ) -> BoxFuture<'a, Result<CommitGraphPage, PortError>> {
-        self.inner.query_commits(repo, query)
-    }
-
-    fn record<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        collection: &'a RecordCollection,
-        rkey: &'a RecordRkey,
-    ) -> BoxFuture<'a, Result<Option<StoredRecord>, PortError>> {
-        self.inner.record(repo, collection, rkey)
-    }
-
-    fn list_records<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        query: ListRecordsQuery,
-    ) -> BoxFuture<'a, Result<Vec<StoredRecord>, PortError>> {
-        self.inner.list_records(repo, query)
-    }
-
-    fn all_records<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<StoredRecord>, PortError>> {
-        self.inner.all_records(repo)
-    }
-
-    fn collections<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<RecordCollection>, PortError>> {
-        self.inner.collections(repo)
-    }
-
-    fn head<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Option<SignedAtCommit>, PortError>> {
-        self.inner.head(repo)
-    }
-
-    fn heads<'a>(&'a self) -> BoxFuture<'a, Result<Vec<(RepoDid, CommitHead)>, PortError>> {
-        self.inner.heads()
-    }
-
-    fn export_car<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        path_filter: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
-        self.inner.export_car(repo, path_filter)
-    }
-
-    fn register_blob<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        blob: StoredBlobMeta,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        self.inner.register_blob(repo, blob)
-    }
-
-    fn get_blob_meta<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        cid: BlobCid,
-    ) -> BoxFuture<'a, Result<Option<StoredBlobMeta>, PortError>> {
-        self.inner.get_blob_meta(repo, cid)
-    }
-
-    fn list_blobs<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        since: Option<&'a Tid>,
-        cursor: Option<&'a str>,
-        limit: u32,
-    ) -> BoxFuture<'a, Result<BlobListPage, PortError>> {
-        self.inner.list_blobs(repo, since, cursor, limit)
-    }
-
-    fn admit_jti<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        issuer: &'a AccountDid,
-        jti: &'a str,
-        expires_micros: u64,
-    ) -> BoxFuture<'a, Result<bool, PortError>> {
-        self.inner.admit_jti(repo, issuer, jti, expires_micros)
-    }
-
-    fn social_standing<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        actor: &'a AccountDid,
-    ) -> BoxFuture<'a, Result<SocialStanding, PortError>> {
-        let is_admin = self.admins.iter().any(|admin| admin == actor);
-        let inner = Arc::clone(&self.inner);
-        let registry = Arc::clone(&self.registry);
-        Box::pin(async move {
-            let mut standing = inner.social_standing(repo, actor).await?;
-            if is_admin {
-                standing.blocked = false;
-                if matches!(standing.role, RepoRole::Stranger | RepoRole::Member) {
-                    standing.role = RepoRole::KnotAdmin { is_member: true };
-                }
-            } else {
-                if let Ok(true) = registry.is_blocked(actor).await {
-                    standing.blocked = true;
-                }
-                if standing.role == RepoRole::Stranger
-                    && let Ok(true) = registry.is_member(actor).await
-                {
-                    standing.role = RepoRole::Member;
-                }
-            }
-            Ok(standing)
-        })
-    }
-
-    fn get_social_entry<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        collection: &'a RecordCollection,
-        rkey: &'a RecordRkey,
-    ) -> BoxFuture<'a, Result<Option<SocialIndexEntry>, PortError>> {
-        self.inner.get_social_entry(repo, collection, rkey)
-    }
-
-    fn list_social_entries<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        collection: &'a RecordCollection,
-    ) -> BoxFuture<'a, Result<Vec<SocialIndexEntry>, PortError>> {
-        self.inner.list_social_entries(repo, collection)
-    }
-
-    fn list_private_ops<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        since: Option<&'a Tid>,
-        limit: u32,
-    ) -> BoxFuture<'a, Result<PrivateOpsPage, PortError>> {
-        self.inner.list_private_ops(repo, since, limit)
-    }
-
-    fn schedule_compaction<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        delay_secs: u64,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        self.inner.schedule_compaction(repo, delay_secs)
-    }
-
-    fn outbox_pending<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        limit: u32,
-    ) -> BoxFuture<'a, Result<Vec<OutboxEntry>, PortError>> {
-        self.inner.outbox_pending(repo, limit)
-    }
-
-    fn mark_outbox_delivered<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        rev: &'a Tid,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        self.inner.mark_outbox_delivered(repo, rev)
-    }
-
-    fn upsert_lease<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        lease: SpaceLease,
-    ) -> BoxFuture<'a, Result<SpaceLease, PortError>> {
-        self.inner.upsert_lease(repo, lease)
-    }
-
-    fn list_leases<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<SpaceLease>, PortError>> {
-        self.inner.list_leases(repo)
-    }
-
-    fn revoke_expired_leases<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        now: UnixSeconds,
-    ) -> BoxFuture<'a, Result<u64, PortError>> {
-        self.inner.revoke_expired_leases(repo, now)
-    }
-
-    fn get_import_state<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Option<ImportState>, PortError>> {
-        self.inner.get_import_state(repo)
-    }
-
-    fn put_import_state<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        state: ImportState,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        self.inner.put_import_state(repo, state)
-    }
-
-    fn get_handover<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Option<HandoverRecord>, PortError>> {
-        self.inner.get_handover(repo)
-    }
-
-    fn put_handover<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        record: HandoverRecord,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        self.inner.put_handover(repo, record)
-    }
-
-    fn apply_compaction<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        tx: CompactionSwapTx,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        self.inner.apply_compaction(repo, tx)
-    }
-
-    fn storage_usage<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<StorageUsage, PortError>> {
-        self.inner.storage_usage(repo)
-    }
-
-    fn record_lfs_object<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        oid: &'a str,
-        size: u64,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        self.inner.record_lfs_object(repo, oid, size)
-    }
-
-    fn delete_lfs_object<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        oid: &'a str,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        self.inner.delete_lfs_object(repo, oid)
-    }
-
-    fn export_git_snapshot<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<RepoGitSnapshot, PortError>> {
-        self.inner.export_git_snapshot(repo)
-    }
-}
-
 impl<O, M, R, F, H, C, E, S> KnotService<O, M, R, F, H, C, E, S>
 where
     O: ObjectStore,
@@ -437,12 +91,31 @@ where
         raw == self.knot_id.as_str() || raw.eq_ignore_ascii_case(&self.config.hostname)
     }
 
-    fn admin_meta_view(&self) -> AdminMetaView<M, R> {
-        AdminMetaView {
-            inner: Arc::clone(&self.meta),
-            registry: Arc::clone(&self.registry),
-            admins: self.config.admins.clone(),
+    /// Resolves effective repository social standing by elevating configured
+    /// knot administrators and blending knot-wide member/blocklist state from
+    /// [`RegistryStore`].
+    async fn resolve_social_standing(
+        &self,
+        repo: &RepoDid,
+        actor: &AccountDid,
+    ) -> CoreResult<SocialStanding> {
+        let mut standing = self.meta.social_standing(repo, actor).await?;
+        if self.is_admin(actor) {
+            standing.blocked = false;
+            if matches!(standing.role, RepoRole::Stranger | RepoRole::Member) {
+                standing.role = RepoRole::KnotAdmin { is_member: true };
+            }
+        } else {
+            if let Ok(true) = self.registry.is_blocked(actor).await {
+                standing.blocked = true;
+            }
+            if standing.role == RepoRole::Stranger
+                && let Ok(true) = self.registry.is_member(actor).await
+            {
+                standing.role = RepoRole::Member;
+            }
         }
+        Ok(standing)
     }
 
     async fn resolve_readable_pds_repo(
@@ -468,8 +141,8 @@ where
         Ok((hosted, verified_link))
     }
 
-    async fn export_full_car(&self, repo: &RepoDid) -> CoreResult<Bytes> {
-        if let Some(exported) = self.meta.export_car(repo, None).await? {
+    async fn export_car(&self, repo: &RepoDid, path_filter: Option<&str>) -> CoreResult<Bytes> {
+        if let Some(exported) = self.meta.export_car(repo, path_filter).await? {
             return Ok(exported);
         }
         let head = self
@@ -478,64 +151,70 @@ where
             .await?
             .ok_or_else(atproto_repo_not_found)?;
         let records = self.meta.all_records(repo).await?;
-        let mut map: BTreeMap<String, Cid> = BTreeMap::new();
-        for rec in &records {
-            map.insert(
-                format!("{}/{}", rec.collection.as_str(), rec.rkey.as_str()),
-                rec.cid.cid(),
-            );
-        }
-        let tree = build_mst(&map).map_err(|err| {
-            CoreError::new(WireError::internal(format!("MST build failed: {err}")))
-        })?;
-        let root_cid = head.head.cid.cid();
-        let rec_blocks: Vec<(Cid, &[u8])> = records
-            .iter()
-            .map(|r| (r.cid.cid(), r.body.as_ref()))
-            .collect();
-        let blocks = std::iter::once((&root_cid, head.commit_bytes.as_ref()))
-            .chain(tree.nodes.iter().map(|(c, b)| (c, b.as_slice())))
-            .chain(rec_blocks.iter().map(|(c, b)| (c, *b)));
-        let bytes = car(root_cid, blocks)
-            .map_err(|err| CoreError::new(WireError::internal(format!("CAR export: {err}"))))?;
+        let bytes = export_repo_car(
+            head.head.cid.cid(),
+            head.commit_bytes.as_ref(),
+            &records,
+            path_filter,
+        )
+        .map_err(|err| CoreError::new(WireError::internal(format!("CAR export: {err}"))))?;
         Ok(Bytes::from(bytes))
     }
 
-    async fn export_record_proof_car(
+    /// Validates, stores, and registers an uploaded ATProto blob for `hosted`,
+    /// enforcing storage quotas and updating owner byte accounting.
+    pub(crate) async fn upload_and_register_blob(
         &self,
-        repo: &RepoDid,
-        collection: &RecordCollection,
-        rkey: &RecordRkey,
-    ) -> CoreResult<Bytes> {
-        let key = format!("{}/{}", collection.as_str(), rkey.as_str());
-        if let Some(exported) = self.meta.export_car(repo, Some(&key)).await? {
-            return Ok(exported);
-        }
-        let head = self
-            .meta
-            .head(repo)
-            .await?
-            .ok_or_else(atproto_repo_not_found)?;
-        let records = self.meta.all_records(repo).await?;
-        let mut map: BTreeMap<String, Cid> = BTreeMap::new();
-        let mut target_block: Option<(Cid, Bytes)> = None;
-        for rec in &records {
-            let path = format!("{}/{}", rec.collection.as_str(), rec.rkey.as_str());
-            if path == key {
-                target_block = Some((rec.cid.cid(), rec.body.clone()));
+        hosted: &HostedRepo,
+        req: &CoreRequest,
+    ) -> CoreResult<CoreResponse> {
+        self.enforce_storage_quota(hosted, req.body.len() as u64)
+            .await?;
+
+        let content_type_hint = req.header_str(&header::CONTENT_TYPE);
+        let claimed = validate_upload_blob(&req.body, content_type_hint)?;
+        let key = blob_object_key(&hosted.did, claimed.cid);
+
+        match self
+            .objects
+            .put(
+                &key,
+                req.body.clone(),
+                PutOptions {
+                    content_type: Some(claimed.mime_type.clone()),
+                    cache_control: None,
+                    if_not_exists: true,
+                },
+            )
+            .await
+        {
+            Ok(()) | Err(PortError::AlreadyExists(_)) => {}
+            Err(PortError::QuotaExceeded(msg)) => {
+                return Err(CoreError::new(WireError::named(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "BlobStoreFull",
+                    msg,
+                )));
             }
-            map.insert(path, rec.cid.cid());
+            Err(err) => return Err(CoreError::from(err)),
         }
-        let proof_nodes = mst_proof(&map, &key).map_err(|err| {
-            CoreError::new(WireError::internal(format!("MST proof failed: {err}")))
-        })?;
-        let root_cid = head.head.cid.cid();
-        let blocks = std::iter::once((&root_cid, head.commit_bytes.as_ref()))
-            .chain(proof_nodes.nodes.iter().map(|(c, b)| (c, b.as_slice())))
-            .chain(target_block.iter().map(|(c, b)| (c, b.as_ref())));
-        let bytes = car(root_cid, blocks)
-            .map_err(|err| CoreError::new(WireError::internal(format!("CAR proof: {err}"))))?;
-        Ok(Bytes::from(bytes))
+
+        let head = self.meta.head(&hosted.did).await?;
+        self.meta
+            .register_blob(
+                &hosted.did,
+                StoredBlobMeta {
+                    cid: claimed.cid,
+                    mime_type: claimed.mime_type.clone(),
+                    size: claimed.size,
+                    rev: head.map(|h| h.head.rev),
+                    created_at_secs: self.clock.now_unix_seconds(),
+                },
+            )
+            .await?;
+        self.sync_repo_storage_bytes(&hosted.did).await;
+
+        Ok(CoreResponse::ok_json(&json!({ "blob": claimed })))
     }
 
     // -----------------------------------------------------------------------
@@ -543,14 +222,7 @@ where
     // -----------------------------------------------------------------------
 
     /// `GET /xrpc/com.atproto.sync.listRepos`
-    pub(crate) async fn handle_sync_list_repos(&self, req: &CoreRequest) -> CoreResponse {
-        match self.sync_list_repos_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn sync_list_repos_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn sync_list_repos(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let limit = parse_u32_clamped(
             req.query_param("limit").as_deref(),
             SYNC_LIST_DEFAULT,
@@ -599,14 +271,10 @@ where
     }
 
     /// `GET /xrpc/com.atproto.sync.getLatestCommit?did=...`
-    pub(crate) async fn handle_sync_get_latest_commit(&self, req: &CoreRequest) -> CoreResponse {
-        match self.sync_get_latest_commit_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn sync_get_latest_commit_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn sync_get_latest_commit(
+        &self,
+        req: &CoreRequest,
+    ) -> CoreResult<CoreResponse> {
         let (repo, link) = self
             .resolve_readable_pds_repo(req, "did", "com.atproto.sync.getLatestCommit")
             .await?;
@@ -626,14 +294,7 @@ where
     }
 
     /// `GET /xrpc/com.atproto.sync.getRepoStatus?did=...`
-    pub(crate) async fn handle_sync_get_repo_status(&self, req: &CoreRequest) -> CoreResponse {
-        match self.sync_get_repo_status_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn sync_get_repo_status_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn sync_get_repo_status(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let raw = req
             .query_param("did")
             .filter(|s| !s.is_empty())
@@ -685,14 +346,7 @@ where
     }
 
     /// `GET /xrpc/com.atproto.sync.getRepo?did=...&since?`
-    pub(crate) async fn handle_sync_get_repo(&self, req: &CoreRequest) -> CoreResponse {
-        match self.sync_get_repo_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn sync_get_repo_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn sync_get_repo(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let (repo, link) = self
             .resolve_readable_pds_repo(req, "did", "com.atproto.sync.getRepo")
             .await?;
@@ -701,7 +355,7 @@ where
                 CoreError::new(WireError::invalid_request("since must be a valid TID"))
             })?;
         }
-        let car_bytes = self.export_full_car(&repo.did).await?;
+        let car_bytes = self.export_car(&repo.did, None).await?;
         let resp = CoreResponse::bytes(StatusCode::OK, "application/vnd.ipld.car", car_bytes);
         Ok(match link {
             Some(l) => Self::apply_link_headers(resp, &l),
@@ -710,14 +364,7 @@ where
     }
 
     /// `GET /xrpc/com.atproto.sync.getRecord?did=...&collection=...&rkey=...`
-    pub(crate) async fn handle_sync_get_record(&self, req: &CoreRequest) -> CoreResponse {
-        match self.sync_get_record_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn sync_get_record_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn sync_get_record(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let (repo, link) = self
             .resolve_readable_pds_repo(req, "did", "com.atproto.sync.getRecord")
             .await?;
@@ -733,9 +380,8 @@ where
             .ok_or_else(|| CoreError::new(WireError::invalid_request("missing rkey parameter")))?;
         let collection = RecordCollection::new(&col_raw)?;
         let rkey = RecordRkey::new(&rkey_raw)?;
-        let car_bytes = self
-            .export_record_proof_car(&repo.did, &collection, &rkey)
-            .await?;
+        let key = format!("{}/{}", collection.as_str(), rkey.as_str());
+        let car_bytes = self.export_car(&repo.did, Some(&key)).await?;
         let resp = CoreResponse::bytes(StatusCode::OK, "application/vnd.ipld.car", car_bytes);
         Ok(match link {
             Some(l) => Self::apply_link_headers(resp, &l),
@@ -744,14 +390,7 @@ where
     }
 
     /// `GET /xrpc/com.atproto.sync.getBlocks?did=...&cids=...`
-    pub(crate) async fn handle_sync_get_blocks(&self, req: &CoreRequest) -> CoreResponse {
-        match self.sync_get_blocks_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn sync_get_blocks_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn sync_get_blocks(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let (repo, link) = self
             .resolve_readable_pds_repo(req, "did", "com.atproto.sync.getBlocks")
             .await?;
@@ -821,14 +460,7 @@ where
     }
 
     /// `GET /xrpc/com.atproto.sync.listBlobs?did=...&since?&limit?&cursor?`
-    pub(crate) async fn handle_sync_list_blobs(&self, req: &CoreRequest) -> CoreResponse {
-        match self.sync_list_blobs_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn sync_list_blobs_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn sync_list_blobs(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let (repo, link) = self
             .resolve_readable_pds_repo(req, "did", "com.atproto.sync.listBlobs")
             .await?;
@@ -861,14 +493,7 @@ where
     }
 
     /// `GET /xrpc/com.atproto.sync.getBlob?did=...&cid=...`
-    pub(crate) async fn handle_sync_get_blob(&self, req: &CoreRequest) -> CoreResponse {
-        match self.sync_get_blob_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn sync_get_blob_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn sync_get_blob(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let (repo, link) = self
             .resolve_readable_pds_repo(req, "did", "com.atproto.sync.getBlob")
             .await?;
@@ -906,14 +531,7 @@ where
 
     /// `GET /xrpc/com.atproto.repo.getRecord?repo=...&collection=...&rkey=...&
     /// cid?`
-    pub(crate) async fn handle_repo_get_record(&self, req: &CoreRequest) -> CoreResponse {
-        match self.repo_get_record_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn repo_get_record_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn repo_get_record(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let (repo, link) = self
             .resolve_readable_pds_repo(req, "repo", "com.atproto.repo.getRecord")
             .await?;
@@ -965,14 +583,7 @@ where
 
     /// `GET /xrpc/com.atproto.repo.listRecords?repo=...&collection=...&limit?&
     /// cursor?&reverse?`
-    pub(crate) async fn handle_repo_list_records(&self, req: &CoreRequest) -> CoreResponse {
-        match self.repo_list_records_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn repo_list_records_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn repo_list_records(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let (repo, link) = self
             .resolve_readable_pds_repo(req, "repo", "com.atproto.repo.listRecords")
             .await?;
@@ -1038,14 +649,7 @@ where
     }
 
     /// `GET /xrpc/com.atproto.repo.describeRepo?repo=...`
-    pub(crate) async fn handle_repo_describe_repo(&self, req: &CoreRequest) -> CoreResponse {
-        match self.repo_describe_repo_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn repo_describe_repo_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn repo_describe_repo(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let raw = req
             .query_param("repo")
             .filter(|s| !s.is_empty())
@@ -1072,31 +676,11 @@ where
         let mut collections = self.meta.collections(&repo.did).await?;
         collections.sort();
         let col_names: Vec<&str> = collections.iter().map(RecordCollection::as_str).collect();
-        let base = self.config.service_url.as_str().trim_end_matches('/');
-        let multikey = prusik_atproto::multikey_secp256k1(&self.signer.public_key_compressed());
-        let did_doc = json!({
-            "@context": [
-                "https://www.w3.org/ns/did/v1",
-                "https://w3id.org/security/multikey/v1",
-                "https://w3id.org/security/suites/secp256k1-2019/v1"
-            ],
-            "id": repo.did.as_str(),
-            "verificationMethod": [{
-                "id": format!("{}#atproto", repo.did),
-                "type": "Multikey",
-                "controller": repo.did.as_str(),
-                "publicKeyMultibase": multikey,
-            }],
-            "service": [{
-                "id": "#tangled_knot",
-                "type": "TangledKnot",
-                "serviceEndpoint": base,
-            }, {
-                "id": "#atproto_pds",
-                "type": "AtprotoPersonalDataServer",
-                "serviceEndpoint": base,
-            }]
-        });
+        let did_doc = did_document(
+            repo.did.as_str(),
+            &self.signer.public_key_compressed(),
+            &self.config.service_url,
+        );
         let resp = CoreResponse::ok_json(&json!({
             "did": repo.did.as_str(),
             "handle": "handle.invalid",
@@ -1115,18 +699,7 @@ where
     // submitPatch
     // -----------------------------------------------------------------------
 
-    pub(crate) async fn handle_social_record_write(
-        &self,
-        req: &CoreRequest,
-        nsid: &str,
-    ) -> CoreResponse {
-        match self.social_record_write_inner(req, nsid).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn social_record_write_inner(
+    pub(crate) async fn social_record_write(
         &self,
         req: &CoreRequest,
         nsid: &str,
@@ -1183,15 +756,18 @@ where
         }
 
         let now = self.now_unix_seconds();
-        let social_meta = self.admin_meta_view();
+        let standing = self
+            .resolve_social_standing(&repo_did, &auth.issuer)
+            .await?;
         let prepared_write = match nsid {
             CREATE_RECORD_NSID => {
                 plan_create_record(
                     input,
                     &auth.issuer,
+                    standing,
                     now,
                     || self.next_tid(),
-                    &social_meta,
+                    self.meta.as_ref(),
                     self.objects.as_ref(),
                 )
                 .await?
@@ -1200,13 +776,16 @@ where
                 plan_put_record(
                     input,
                     &auth.issuer,
+                    standing,
                     now,
-                    &social_meta,
+                    self.meta.as_ref(),
                     self.objects.as_ref(),
                 )
                 .await?
             }
-            DELETE_RECORD_NSID => plan_delete_record(input, &auth.issuer, &social_meta).await?,
+            DELETE_RECORD_NSID => {
+                plan_delete_record(input, &auth.issuer, standing, self.meta.as_ref()).await?
+            }
             _ => {
                 return Err(CoreError::new(WireError::not_found(
                     "unknown record write procedure",
@@ -1245,7 +824,7 @@ where
                         RecordCommitTx {
                             writes,
                             at_commit: prepared_commit.signed,
-                            outbox: prepared_commit.outbox.clone(),
+                            outbox: prepared_commit.notify.outbox.clone(),
                         },
                     )
                     .await?;
@@ -1268,22 +847,16 @@ where
                 if publish {
                     self.emit_public_repo_onboarding(
                         &repo_did,
-                        prepared_commit.rev,
-                        prepared_commit.car_bytes,
-                        prepared_commit.outbox.as_ref(),
+                        prepared_commit.notify.rev,
+                        prepared_commit.notify.car_bytes,
+                        prepared_commit.notify.outbox.as_ref(),
                     )
                     .await;
-                } else if post_visibility == Visibility::Public
-                    && let Some(outbox) = prepared_commit.outbox.as_ref()
-                {
-                    self.try_deliver_public_outbox(outbox).await;
-                } else if post_visibility == Visibility::Private {
-                    self.notify_private_write(
+                } else {
+                    self.deliver_commit_notifications(
                         &repo_did,
-                        prepared_commit.rev,
-                        prepared_commit.prev_rev,
-                        &prepared_commit.ops,
-                        &prepared_commit.car_bytes,
+                        post_visibility,
+                        &prepared_commit.notify,
                     )
                     .await;
                 }
@@ -1319,14 +892,7 @@ where
 
     /// `POST /xrpc/com.atproto.repo.uploadBlob` (`SingleUse` JWT, `aud = repo`,
     /// contributor).
-    pub(crate) async fn handle_repo_upload_blob(&self, req: &CoreRequest) -> CoreResponse {
-        match self.repo_upload_blob_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn repo_upload_blob_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn repo_upload_blob(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let auth_hdr = req.header_str(&header::AUTHORIZATION).ok_or_else(|| {
             CoreError::new(WireError::auth_required("missing Authorization header"))
         })?;
@@ -1363,8 +929,7 @@ where
             .await?;
 
         let standing = self
-            .admin_meta_view()
-            .social_standing(&repo_did, &auth.issuer)
+            .resolve_social_standing(&repo_did, &auth.issuer)
             .await?;
         let allowed = !standing.blocked
             && (auth.issuer == hosted.owner
@@ -1379,65 +944,12 @@ where
             )));
         }
 
-        self.enforce_storage_quota(&hosted, req.body.len() as u64)
-            .await?;
-
-        let content_type_hint = req.header_str(&header::CONTENT_TYPE);
-        let claimed = validate_upload_blob(&req.body, content_type_hint)?;
-        let key = blob_object_key(&repo_did, claimed.cid);
-
-        match self
-            .objects
-            .put(
-                &key,
-                req.body.clone(),
-                PutOptions {
-                    content_type: Some(claimed.mime_type.clone()),
-                    cache_control: None,
-                    if_not_exists: true,
-                },
-            )
-            .await
-        {
-            Ok(()) | Err(PortError::AlreadyExists(_)) => {}
-            Err(PortError::QuotaExceeded(msg)) => {
-                return Err(CoreError::new(WireError::named(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "BlobStoreFull",
-                    msg,
-                )));
-            }
-            Err(err) => return Err(CoreError::from(err)),
-        }
-
-        let head = self.meta.head(&repo_did).await?;
-        self.meta
-            .register_blob(
-                &repo_did,
-                StoredBlobMeta {
-                    cid: claimed.cid,
-                    mime_type: claimed.mime_type.clone(),
-                    size: claimed.size,
-                    rev: head.map(|h| h.head.rev),
-                    created_at_secs: self.clock.now_unix_seconds(),
-                },
-            )
-            .await?;
-        self.sync_repo_storage_bytes(&repo_did).await;
-
-        Ok(CoreResponse::ok_json(&json!({ "blob": claimed })))
+        self.upload_and_register_blob(&hosted, req).await
     }
 
     /// `POST /xrpc/org.tangled.review.submitPatch` (`SingleUse` JWT, `aud =
     /// knot | repo`).
-    pub(crate) async fn handle_submit_patch(&self, req: &CoreRequest) -> CoreResponse {
-        match self.submit_patch_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn submit_patch_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn submit_patch(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let input: SubmitPatchInput = parse_json_body(&req.body)?;
         let repo_did = input.repo.clone();
 
@@ -1462,13 +974,15 @@ where
             .await?;
 
         let now = self.now_unix_seconds();
-        let base_oid = input.patch.base.oid;
-        let head_oid = input.patch.head.oid;
+        let standing = self
+            .resolve_social_standing(&repo_did, &auth.issuer)
+            .await?;
 
-        // Validate ACL, ticket authority, commit existence, sourceBranch, and
-        // keep-ref plan first so unauthorized callers never probe Git objects.
-        let social_meta = self.admin_meta_view();
-        let prepared = plan_submit_patch(input, &auth.issuer, now, &social_meta).await?;
+        // Validate ACL, ticket authority, commit existence, ancestry,
+        // sourceBranch, and keep-ref plan first so unauthorized callers never
+        // probe Git objects.
+        let prepared =
+            plan_submit_patch(input, &auth.issuer, standing, now, self.meta.as_ref()).await?;
 
         match prepared {
             PreparedRecordWrite::NoOpExisting { address, cid } => {
@@ -1479,17 +993,6 @@ where
                 })))
             }
             PreparedRecordWrite::Write(plan) => {
-                // Confirm base -> head ancestry via `prusik-git`'s pack-backed
-                // ancestry walker.
-                let reader = self.pack_reader(&hosted);
-                let reaches =
-                    prusik_git::ancestry_reaches_with_reader(&reader, base_oid, head_oid).await?;
-                if !reaches {
-                    return Err(CoreError::new(WireError::invalid_request(format!(
-                        "a patch is the range {base_oid}..{head_oid}, and its base isn't an ancestor of its head"
-                    ))));
-                }
-
                 let current_refs = self.meta.list_refs(&repo_did).await?;
                 let mut ref_updates: Vec<RefUpdate> = Vec::with_capacity(plan.keep_refs.len());
                 for (keep_ref, oid) in plan.keep_refs {
@@ -1526,25 +1029,17 @@ where
                             commits: Vec::new(),
                             record_writes: writes,
                             at_commit: Some(prepared_commit.signed),
-                            outbox: prepared_commit.outbox.clone(),
+                            outbox: prepared_commit.notify.outbox.clone(),
                         },
                     )
                     .await?;
 
-                if hosted.visibility == Visibility::Public
-                    && let Some(outbox) = prepared_commit.outbox.as_ref()
-                {
-                    self.try_deliver_public_outbox(outbox).await;
-                } else if hosted.visibility == Visibility::Private {
-                    self.notify_private_write(
-                        &repo_did,
-                        prepared_commit.rev,
-                        prepared_commit.prev_rev,
-                        &prepared_commit.ops,
-                        &prepared_commit.car_bytes,
-                    )
-                    .await;
-                }
+                self.deliver_commit_notifications(
+                    &repo_did,
+                    hosted.visibility,
+                    &prepared_commit.notify,
+                )
+                .await;
 
                 let cid = plan.cid.ok_or_else(|| {
                     CoreError::new(WireError::internal("missing patch record cid"))

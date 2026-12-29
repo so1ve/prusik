@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, VecDeque};
 use bytes::Bytes;
 use prusik_ports::{
     HostedRepo, ObjectStore, RecordWrite, RecordWriteKind, RepoMetaStore, SocialIndexEntry,
-    SocialRecordMeta, StoredRecord, SwapCondition,
+    SocialRecordMeta, SocialStanding, StoredRecord, SwapCondition,
 };
 use prusik_types::{
     AccountDid, AtUri, ContributionPolicy, Oid, RecordAddress, RecordBody, RecordCid,
@@ -159,18 +159,6 @@ async fn load_repo(meta: &dyn RepoMetaStore, repo: &RepoDid) -> SocialResult<Hos
         .await
         .map_err(SocialError::from)?
         .ok_or_else(|| SocialError::not_found("No such repository on this knot"))
-}
-
-async fn load_permission(
-    meta: &dyn RepoMetaStore,
-    repo: &RepoDid,
-    actor: &AccountDid,
-) -> SocialResult<Permission> {
-    let standing = meta
-        .social_standing(repo, actor)
-        .await
-        .map_err(SocialError::from)?;
-    Ok(Permission::from_standing(&standing))
 }
 
 async fn load_live_social(
@@ -337,6 +325,7 @@ fn build_put_plan(
 pub async fn plan_create_record(
     input: WriteRecordInput,
     actor: &AccountDid,
+    standing: SocialStanding,
     now: UnixSeconds,
     mint_tid: impl FnOnce() -> Tid,
     meta: &dyn RepoMetaStore,
@@ -380,7 +369,7 @@ pub async fn plan_create_record(
         .record
         .ok_or_else(|| SocialError::invalid_request("missing record"))?;
     let hosted = load_repo(meta, &input.repo).await?;
-    let perm = load_permission(meta, &input.repo, actor).await?;
+    let perm = Permission::from_standing(&standing);
     perm.authorize(collection, SocialAction::Open, true)?;
 
     let created_at = format_created_at(now)?;
@@ -601,6 +590,7 @@ pub async fn plan_create_record(
 pub async fn plan_put_record(
     input: WriteRecordInput,
     actor: &AccountDid,
+    standing: SocialStanding,
     now: UnixSeconds,
     meta: &dyn RepoMetaStore,
     objects: &dyn ObjectStore,
@@ -653,7 +643,7 @@ pub async fn plan_put_record(
         .ok_or_else(|| SocialError::invalid_request("missing record"))?;
 
     let hosted = load_repo(meta, &input.repo).await?;
-    let perm = load_permission(meta, &input.repo, actor).await?;
+    let perm = Permission::from_standing(&standing);
 
     match collection {
         MANIFEST_COLLECTION => {
@@ -882,6 +872,7 @@ pub async fn plan_put_record(
 pub async fn plan_delete_record(
     input: WriteRecordInput,
     actor: &AccountDid,
+    standing: SocialStanding,
     meta: &dyn RepoMetaStore,
 ) -> SocialResult<PreparedRecordWrite> {
     reject_swap_commit(input.swap_commit.as_ref())?;
@@ -908,7 +899,7 @@ pub async fn plan_delete_record(
     }
 
     let _hosted = load_repo(meta, &input.repo).await?;
-    let perm = load_permission(meta, &input.repo, actor).await?;
+    let perm = Permission::from_standing(&standing);
 
     if collection_str == COLLABORATOR_COLLECTION {
         perm.authorize(COLLABORATOR_COLLECTION, SocialAction::Erase, true)?;
@@ -1035,13 +1026,14 @@ pub async fn is_ancestor_in_meta(
 pub async fn plan_submit_patch(
     input: SubmitPatchInput,
     actor: &AccountDid,
+    standing: SocialStanding,
     now: UnixSeconds,
     meta: &dyn RepoMetaStore,
 ) -> SocialResult<PreparedRecordWrite> {
     let repo = input.repo;
     let validated: ValidatedSubmitPatch = input.patch.validate()?;
     let hosted = load_repo(meta, &repo).await?;
-    let perm = load_permission(meta, &repo, actor).await?;
+    let perm = Permission::from_standing(&standing);
     perm.authorize(PATCH_COLLECTION, SocialAction::Open, true)?;
 
     if validated.base.format() != hosted.object_format {

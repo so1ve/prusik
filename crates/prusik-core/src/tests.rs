@@ -21,9 +21,9 @@ use prusik_ports::{
     ListRecordsQuery, ManualClock, MemberRecord, NotifyRegistration, ObjectMeta, ObjectStore,
     OffloadedReceivePackResult, OutboxEntry, PackLocation, PackMeta, PackState, PortError,
     PreparedPackSummary, PrivateOp, PrivateOpsPage, PushCommitResult, PushCommitTx, PutOptions,
-    ReceivePackCapsDto, RecordCommitResult, RecordCommitTx, RecordWrite, RecordWriteKind,
-    RefSnapshot, RegistryStore, RejectedRefCommand, RepoGitSnapshot, RepoListPage, RepoMetaStore,
-    RepoPatch, SeededEntropy, SignedAtCommit, Signer, SocialIndexEntry, SocialStanding, SpaceLease,
+    ReceivePackCaps, RecordCommitResult, RecordCommitTx, RecordWrite, RecordWriteKind, RefSnapshot,
+    RegistryStore, RejectedRefCommand, RepoGitSnapshot, RepoListPage, RepoMetaStore, RepoPatch,
+    SeededEntropy, SignedAtCommit, Signer, SocialIndexEntry, SocialStanding, SpaceLease,
     StoredBlobMeta, StoredRecord, SwapCondition,
 };
 use prusik_types::{
@@ -5916,9 +5916,9 @@ fn m3_lsm_compaction_preserves_keep_refs_and_compute_offload() {
                         transition: RefTransition::Advance { old: c1, new: c2 },
                     }],
                     rejected_commands: Vec::new(),
-                    caps: ReceivePackCapsDto {
+                    caps: ReceivePackCaps {
                         report_status: true,
-                        ..ReceivePackCapsDto::default()
+                        ..ReceivePackCaps::default()
                     },
                     push_options: Vec::new(),
                     pack: None,
@@ -5952,9 +5952,9 @@ fn m3_lsm_compaction_preserves_keep_refs_and_compute_offload() {
                         raw_ref: "refs/heads/bad..name".into(),
                         reason: "invalid ref name".into(),
                     }],
-                    caps: ReceivePackCapsDto {
+                    caps: ReceivePackCaps {
                         report_status: true,
-                        ..ReceivePackCapsDto::default()
+                        ..ReceivePackCaps::default()
                     },
                     push_options: vec!["ci.skip".into()],
                     pack: Some(PreparedPackSummary {
@@ -6015,9 +6015,9 @@ fn m3_lsm_compaction_preserves_keep_refs_and_compute_offload() {
                         transition: RefTransition::Advance { old: c1, new: c2 },
                     }],
                     rejected_commands: Vec::new(),
-                    caps: ReceivePackCapsDto {
+                    caps: ReceivePackCaps {
                         report_status: true,
-                        ..ReceivePackCapsDto::default()
+                        ..ReceivePackCaps::default()
                     },
                     push_options: Vec::new(),
                     pack: None,
@@ -6332,7 +6332,7 @@ fn m3_audit_private_repo_defaults_and_indexer_spindle_write_link_isolation() {
                 RecordCommitTx {
                     writes: vec![allow_write],
                     at_commit: prepared.signed,
-                    outbox: prepared.outbox,
+                    outbox: prepared.notify.outbox,
                 },
             )
             .await

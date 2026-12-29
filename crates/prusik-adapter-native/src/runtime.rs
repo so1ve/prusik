@@ -6,11 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures::TryStreamExt;
-use prusik_ports::{
-    BoxFuture, ByteStream, Clock, CompactionRequest, CompactionSummary, ComputeOffload, Entropy,
-    HeavyIngestRequest, HeavyReadRequest, HttpClient, HttpRequest, HttpResponse, PortError,
-    PreparedPackSummary,
-};
+use prusik_ports::{BoxFuture, Clock, Entropy, HttpClient, HttpRequest, HttpResponse, PortError};
 use url::{Host, Url};
 
 /// Returns `true` if `ip` belongs to a non-public, loopback, link-local,
@@ -244,8 +240,8 @@ impl Clock for SystemClock {
     fn now_unix_micros(&self) -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_micros() as u64)
-            .unwrap_or(0)
+            .unwrap()
+            .as_micros() as u64
     }
 }
 
@@ -256,46 +252,6 @@ pub struct OsEntropy;
 impl Entropy for OsEntropy {
     fn fill_bytes(&self, dest: &mut [u8]) -> Result<(), PortError> {
         getrandom::fill(dest).map_err(|e| PortError::Internal(format!("OS entropy failed: {e}")))
-    }
-}
-
-/// Native placeholder [`ComputeOffload`] hook (native servers run Git work
-/// inline without offload).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct LocalComputeOffload;
-
-impl ComputeOffload for LocalComputeOffload {
-    fn ingest_heavy_pack<'a>(
-        &'a self,
-        _req: HeavyIngestRequest,
-    ) -> BoxFuture<'a, Result<PreparedPackSummary, PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "native server handles pack ingestion inline without remote offload".into(),
-            ))
-        })
-    }
-
-    fn run_compaction<'a>(
-        &'a self,
-        _req: CompactionRequest,
-    ) -> BoxFuture<'a, Result<CompactionSummary, PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "compaction offload not configured on local stub".into(),
-            ))
-        })
-    }
-
-    fn run_heavy_read<'a>(
-        &'a self,
-        _req: HeavyReadRequest,
-    ) -> BoxFuture<'a, Result<ByteStream, PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "native server handles reads inline without remote offload".into(),
-            ))
-        })
     }
 }
 

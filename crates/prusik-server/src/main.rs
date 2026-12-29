@@ -15,7 +15,9 @@ use prusik_adapter_native::{
 use prusik_atproto::K256Signer;
 use prusik_core::{DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES, KnotConfig};
 use prusik_ports::{ComputeOffload, Entropy};
-use prusik_types::{AccountDid, AdmissionPolicy, ObjectFormat, ServiceDid, StorageQuota};
+use prusik_types::{
+    AccountDid, AdmissionPolicy, ObjectFormat, ServiceDid, StorageQuota, lowercase_hex,
+};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 use url::Url;
@@ -208,52 +210,12 @@ fn init_tracing(json: bool) {
     }
 }
 
-fn decode_hex_32(raw: &str) -> Result<[u8; 32], String> {
-    let trimmed = raw.trim().strip_prefix("0x").unwrap_or(raw.trim());
-    if trimmed.len() != 64 {
-        return Err(format!(
-            "signing key hex must be 64 hex characters (32 bytes), got {} chars",
-            trimmed.len()
-        ));
-    }
-    let (chunks, rem) = trimmed.as_bytes().as_chunks::<2>();
-    if !rem.is_empty() {
-        return Err("signing key hex has odd length".to_owned());
-    }
-    let mut out = [0u8; 32];
-    for (slot, pair) in out.iter_mut().zip(chunks) {
-        let hi = hex_nibble(pair[0])?;
-        let lo = hex_nibble(pair[1])?;
-        *slot = (hi << 4) | lo;
-    }
-    Ok(out)
-}
-
-fn hex_nibble(byte: u8) -> Result<u8, String> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        other => Err(format!("invalid hex byte 0x{other:02x}")),
-    }
-}
-
-fn encode_hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(DIGITS[(b >> 4) as usize] as char);
-        out.push(DIGITS[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
 fn write_key_file(path: &Path, secret_bytes: &[u8; 32]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create key dir {}: {e}", parent.display()))?;
     }
-    let hex = format!("{}\n", encode_hex(secret_bytes));
+    let hex = format!("{}\n", lowercase_hex(secret_bytes));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -277,8 +239,7 @@ fn load_or_generate_signer(
     data_dir: &Path,
 ) -> Result<(K256Signer, String), String> {
     if let Some(hex) = hex_arg.filter(|s| !s.trim().is_empty()) {
-        let bytes = decode_hex_32(hex)?;
-        let signer = K256Signer::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let signer = K256Signer::from_hex(hex).map_err(|e| e.to_string())?;
         return Ok((signer, "env/flag".to_owned()));
     }
 
@@ -289,8 +250,7 @@ fn load_or_generate_signer(
     if key_path.exists() {
         let raw = std::fs::read_to_string(&key_path)
             .map_err(|e| format!("failed to read signing key {}: {e}", key_path.display()))?;
-        let bytes = decode_hex_32(&raw)?;
-        let signer = K256Signer::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let signer = K256Signer::from_hex(&raw).map_err(|e| e.to_string())?;
         return Ok((signer, format!("file:{}", key_path.display())));
     }
 

@@ -10,19 +10,19 @@
 //! compiles cleanly on both native multi-threaded targets (`Send + Sync`) and
 //! `wasm32-unknown-unknown`.
 
-pub mod auth;
-pub mod firehose;
-pub mod git_http;
-pub mod git_reads;
-pub mod governance;
-pub mod handover;
-pub mod http_types;
-pub mod identity;
-pub mod imports;
-pub mod lfs;
-pub mod lifecycle;
-pub mod pds;
-pub mod space;
+mod auth;
+mod firehose;
+mod git_http;
+mod git_reads;
+mod governance;
+mod handover;
+mod http_types;
+mod identity;
+mod imports;
+mod lfs;
+mod lifecycle;
+mod pds;
+mod space;
 
 use std::fmt;
 use std::sync::Arc;
@@ -31,7 +31,7 @@ use bytes::Bytes;
 pub use firehose::{FirehoseReplayOutcome, parse_firehose_cursor, stamp_frame_seq};
 pub use git_http::StreamingReceivePackPlan;
 use http::{Method, StatusCode};
-pub use http_types::{CoreError, CoreRequest, CoreResponse, CoreResult};
+pub use http_types::{CoreError, CoreRequest, CoreResponse, CoreResult, finalize_response};
 pub use identity::KNOT_VERSION;
 use prusik_atproto::{DEFAULT_PLC_DIRECTORY, IdentityCache};
 use prusik_git::{CompactionPolicy, GitError, PackObjectReader, compact_packs, pack_object_key};
@@ -189,9 +189,7 @@ impl KnotConfig {
 
     /// Returns the PLC directory URL used for identity resolution.
     pub(crate) fn plc_directory_url(&self) -> Url {
-        Url::parse(&self.plc_url).unwrap_or_else(|_| {
-            Url::parse(DEFAULT_PLC_DIRECTORY).expect("default PLC URL is valid")
-        })
+        Url::parse(&self.plc_url).unwrap_or_else(|_| Url::parse(DEFAULT_PLC_DIRECTORY).unwrap())
     }
 
     /// Returns `Some(url)` when external PLC genesis submission is enabled, or
@@ -539,7 +537,10 @@ where
 
         // XRPC endpoints (`/xrpc/<nsid>`).
         if let Some(nsid) = path.strip_prefix("/xrpc/") {
-            return self.route_xrpc(req, nsid).await;
+            return self
+                .route_xrpc(req, nsid)
+                .await
+                .unwrap_or_else(CoreResponse::core_error);
         }
 
         // Git Smart HTTP and Git LFS routes (`/{did}/...` or
@@ -547,21 +548,17 @@ where
         self.route_git_or_lfs(req).await
     }
 
-    async fn route_xrpc(&self, req: &CoreRequest, nsid: &str) -> CoreResponse {
+    async fn route_xrpc(&self, req: &CoreRequest, nsid: &str) -> CoreResult<CoreResponse> {
         match (&req.method, nsid) {
             // Repo lifecycle (POST)
-            (&Method::POST, "org.tangled.repo.createRepo") => self.handle_create_repo(req).await,
-            (&Method::POST, "org.tangled.repo.deleteRepo") => self.handle_delete_repo(req).await,
+            (&Method::POST, "org.tangled.repo.createRepo") => self.create_repo(req).await,
+            (&Method::POST, "org.tangled.repo.deleteRepo") => self.delete_repo(req).await,
             (&Method::POST, "org.tangled.git.setDefaultBranch") => {
-                self.handle_set_default_branch(req).await
+                self.set_default_branch(req).await
             }
-            (&Method::POST, "org.tangled.git.deleteBranch") => self.handle_delete_branch(req).await,
-            (&Method::POST, "org.tangled.git.receivePack") => {
-                self.handle_git_auth_probe(req, true).await
-            }
-            (&Method::POST, "org.tangled.git.uploadPack") => {
-                self.handle_git_auth_probe(req, false).await
-            }
+            (&Method::POST, "org.tangled.git.deleteBranch") => self.delete_branch(req).await,
+            (&Method::POST, "org.tangled.git.receivePack") => self.git_auth_probe(req, true).await,
+            (&Method::POST, "org.tangled.git.uploadPack") => self.git_auth_probe(req, false).await,
 
             // All 13 Git Read XRPC queries (GET)
             (
@@ -579,81 +576,69 @@ where
                 | "org.tangled.git.getArchive"
                 | "org.tangled.git.listLanguages"
                 | "org.tangled.git.listRefs",
-            ) => self.handle_git_read_xrpc(req, nsid).await,
+            ) => self.dispatch_git_read(req, nsid).await,
 
             // ATProto Sync queries (GET)
-            (&Method::GET, "com.atproto.sync.listRepos") => self.handle_sync_list_repos(req).await,
+            (&Method::GET, "com.atproto.sync.listRepos") => self.sync_list_repos(req).await,
             (&Method::GET, "com.atproto.sync.getLatestCommit") => {
-                self.handle_sync_get_latest_commit(req).await
+                self.sync_get_latest_commit(req).await
             }
             (&Method::GET, "com.atproto.sync.getRepoStatus") => {
-                self.handle_sync_get_repo_status(req).await
+                self.sync_get_repo_status(req).await
             }
-            (&Method::GET, "com.atproto.sync.getRepo") => self.handle_sync_get_repo(req).await,
-            (&Method::GET, "com.atproto.sync.getRecord") => self.handle_sync_get_record(req).await,
-            (&Method::GET, "com.atproto.sync.getBlocks") => self.handle_sync_get_blocks(req).await,
-            (&Method::GET, "com.atproto.sync.listBlobs") => self.handle_sync_list_blobs(req).await,
-            (&Method::GET, "com.atproto.sync.getBlob") => self.handle_sync_get_blob(req).await,
+            (&Method::GET, "com.atproto.sync.getRepo") => self.sync_get_repo(req).await,
+            (&Method::GET, "com.atproto.sync.getRecord") => self.sync_get_record(req).await,
+            (&Method::GET, "com.atproto.sync.getBlocks") => self.sync_get_blocks(req).await,
+            (&Method::GET, "com.atproto.sync.listBlobs") => self.sync_list_blobs(req).await,
+            (&Method::GET, "com.atproto.sync.getBlob") => self.sync_get_blob(req).await,
 
             // ATProto Repo queries (GET)
-            (&Method::GET, "com.atproto.repo.getRecord") => self.handle_repo_get_record(req).await,
-            (&Method::GET, "com.atproto.repo.listRecords") => {
-                self.handle_repo_list_records(req).await
-            }
-            (&Method::GET, "com.atproto.repo.describeRepo") => {
-                self.handle_repo_describe_repo(req).await
-            }
+            (&Method::GET, "com.atproto.repo.getRecord") => self.repo_get_record(req).await,
+            (&Method::GET, "com.atproto.repo.listRecords") => self.repo_list_records(req).await,
+            (&Method::GET, "com.atproto.repo.describeRepo") => self.repo_describe_repo(req).await,
 
             // ATProto Repo & Tangled Social mutations (POST)
             (&Method::POST, CREATE_RECORD_NSID | PUT_RECORD_NSID | DELETE_RECORD_NSID) => {
-                self.handle_social_record_write(req, nsid).await
+                self.social_record_write(req, nsid).await
             }
-            (&Method::POST, UPLOAD_BLOB_NSID) => self.handle_repo_upload_blob(req).await,
-            (&Method::POST, SUBMIT_PATCH_NSID) => self.handle_submit_patch(req).await,
+            (&Method::POST, UPLOAD_BLOB_NSID) => self.repo_upload_blob(req).await,
+            (&Method::POST, SUBMIT_PATCH_NSID) => self.submit_patch(req).await,
 
             // Private Spaces, Leases & Notify (Milestone 3)
-            (&Method::GET, space::LIST_SPACES_NSID) => self.handle_list_spaces(req).await,
-            (&Method::GET, space::LIST_REPO_OPS_NSID) => self.handle_list_repo_ops(req).await,
-            (&Method::POST, space::REFRESH_LEASE_NSID) => self.handle_refresh_lease(req).await,
-            (&Method::POST, space::REGISTER_NOTIFY_NSID) => self.handle_register_notify(req).await,
+            (&Method::GET, space::LIST_SPACES_NSID) => self.list_spaces(req).await,
+            (&Method::GET, space::LIST_REPO_OPS_NSID) => self.list_repo_ops(req).await,
+            (&Method::POST, space::REFRESH_LEASE_NSID) => self.refresh_lease(req).await,
+            (&Method::POST, space::REGISTER_NOTIFY_NSID) => self.register_notify(req).await,
 
             // Governance, ACL, Credentials & Invites (Milestone 3)
-            (&Method::POST, governance::RESERVE_KEY_NSID) => self.handle_reserve_key(req).await,
-            (&Method::POST, governance::MINT_TOKEN_NSID) => self.handle_mint_token(req).await,
-            (&Method::POST, governance::MINT_LINK_NSID) => self.handle_mint_link(req).await,
+            (&Method::POST, governance::RESERVE_KEY_NSID) => self.reserve_key(req).await,
+            (&Method::POST, governance::MINT_TOKEN_NSID) => self.mint_token(req).await,
+            (&Method::POST, governance::MINT_LINK_NSID) => self.mint_link(req).await,
             (&Method::POST, governance::CREATE_INVITE_CODE_NSID) => {
-                self.handle_create_invite_code(req).await
+                self.create_invite_code(req).await
             }
             (&Method::POST, governance::REDEEM_INVITE_CODE_NSID) => {
-                self.handle_redeem_invite_code(req).await
+                self.redeem_invite_code(req).await
             }
 
             // Fork & Import status (Milestone 3)
-            (&Method::GET, imports::GET_IMPORT_STATUS_NSID) => {
-                self.handle_get_import_status(req).await
-            }
+            (&Method::GET, imports::GET_IMPORT_STATUS_NSID) => self.get_import_status(req).await,
 
             // Handover & Foster (Milestone 3)
-            (&Method::POST, handover::HANDOVER_REPO_NSID) => self.handle_handover_repo(req).await,
-            (&Method::POST, handover::CANCEL_HANDOVER_NSID) => {
-                self.handle_cancel_handover(req).await
-            }
-            (&Method::POST, handover::REPAIR_HANDOVER_NSID) => {
-                self.handle_repair_handover(req).await
-            }
-            (&Method::POST, handover::ACK_HANDOVER_NSID) => self.handle_ack_handover(req).await,
-            (&Method::POST, handover::SEED_REPO_NSID) => self.handle_foster_seed_repo(req).await,
+            (&Method::POST, handover::HANDOVER_REPO_NSID) => self.handover_repo(req).await,
+            (&Method::POST, handover::CANCEL_HANDOVER_NSID) => self.cancel_handover(req).await,
+            (&Method::POST, handover::REPAIR_HANDOVER_NSID) => self.repair_handover(req).await,
+            (&Method::POST, handover::ACK_HANDOVER_NSID) => self.ack_handover(req).await,
+            (&Method::POST, handover::SEED_REPO_NSID) => self.foster_seed_repo(req).await,
             (&Method::POST, handover::FOSTER_UPLOAD_BLOB_NSID) => {
-                self.handle_foster_upload_blob(req).await
+                self.foster_upload_blob(req).await
             }
-            (&Method::POST, handover::REMINT_SHADOW_NSID) => {
-                self.handle_foster_remint_shadow(req).await
-            }
+            (&Method::POST, handover::REMINT_SHADOW_NSID) => self.foster_remint_shadow(req).await,
 
-            _ => CoreResponse::wire_error(&WireError::not_found(format!(
+            _ => Err(CoreError::new(WireError::not_found(format!(
                 "unknown XRPC method: {} /xrpc/{nsid}",
                 req.method
-            ))),
+            )))),
         }
     }
 

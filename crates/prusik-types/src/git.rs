@@ -219,6 +219,7 @@ impl<'de> Deserialize<'de> for Oid {
 
 /// Compare-and-swap transition for a Git reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RefTransition {
     Create { new: Oid },
     Advance { old: Oid, new: Oid },
@@ -371,6 +372,32 @@ impl RefName {
 
     pub fn is_keep(&self) -> bool {
         self.0.starts_with("refs/tngl/keep/")
+    }
+
+    /// Returns the knot-reserved namespace prefix (`"refs/tngl"`,
+    /// `"refs/cobs"`, `"refs/cob-checkpoints"`, `"refs/hidden"`,
+    /// `"refs/atproto"`, or `"refs/knot"`) if `name` targets a reserved
+    /// internal namespace, matching exact top-level segments after `refs/`.
+    pub fn reserved_namespace_str(name: &str) -> Option<&'static str> {
+        let rest = name.strip_prefix("refs/")?;
+        let segment = rest.split('/').next()?;
+        match segment {
+            "cobs" => Some("refs/cobs"),
+            "cob-checkpoints" => Some("refs/cob-checkpoints"),
+            "hidden" => Some("refs/hidden"),
+            "atproto" => Some("refs/atproto"),
+            "tngl" => Some("refs/tngl"),
+            "knot" => Some("refs/knot"),
+            _ => None,
+        }
+    }
+
+    pub fn reserved_namespace(&self) -> Option<&'static str> {
+        Self::reserved_namespace_str(&self.0)
+    }
+
+    pub fn is_reserved(&self) -> bool {
+        self.reserved_namespace().is_some()
     }
 }
 
@@ -620,6 +647,33 @@ mod tests {
         assert!(RepoName::new("..").is_err());
         assert!(RepoName::new("../escape").is_err());
         assert!(RepoName::new("a".repeat(101)).is_err());
+
+        for reserved in [
+            "refs/tngl/keep/pr-1",
+            "refs/cobs/item",
+            "refs/cob-checkpoints/cp",
+            "refs/hidden/secret",
+            "refs/atproto/head",
+            "refs/knot/internal",
+            "refs/knot",
+        ] {
+            assert!(RefName::new(reserved).unwrap().is_reserved(), "{reserved}");
+        }
+        for public in [
+            "refs/heads/main",
+            "refs/heads/knot",
+            "refs/heads/hidden",
+            "refs/tags/tngl",
+        ] {
+            assert!(!RefName::new(public).unwrap().is_reserved(), "{public}");
+        }
+
+        let oid = Oid::from_hex("0123456789abcdef0123456789abcdef01234567").unwrap();
+        let tr = RefTransition::Create { new: oid };
+        let val = serde_json::to_value(tr).unwrap();
+        assert_eq!(val["kind"], "create");
+        assert_eq!(val["new"], oid.to_hex());
+        assert_eq!(serde_json::from_value::<RefTransition>(val).unwrap(), tr);
     }
 
     #[test]

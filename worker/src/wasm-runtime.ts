@@ -1,26 +1,25 @@
-import type {
-  CompactionSummaryDto,
-  HostBridge,
-  StreamingReceivePackPlanDto,
-} from "./types.js";
+import type { HostBridge } from "./bridge.js";
+import type { StreamingReceivePackPlanDto } from "./offload.js";
 import {
-  build_car,
   commit_streaming_receive_pack,
-  flush_repo_outbox,
   handle_http,
   initSync,
-  make_error_frame,
-  make_info_frame,
-  parse_firehose_cursor,
   prepare_streaming_receive_pack,
   run_repo_compaction,
-  stamp_firehose_frame,
 } from "./wasm-pkg/prusik_wasm.js";
 import wasmModule from "./wasm-pkg/prusik_wasm_bg.wasm";
 
 // Statically instantiate the bundled WebAssembly module once per isolate.
 // Never uses `fetch()` to load `.wasm` at runtime.
 initSync({ module: wasmModule });
+
+export {
+  build_car,
+  make_error_frame,
+  make_info_frame,
+  parse_firehose_cursor,
+  stamp_firehose_frame,
+} from "./wasm-pkg/prusik_wasm.js";
 
 export interface WasmHttpResponse {
   status: number;
@@ -29,7 +28,18 @@ export interface WasmHttpResponse {
   r2StreamJson?: string;
 }
 
-export type WasmPrepareStreamingResult =
+export interface CompactionSummaryDto {
+  new_pack_id?: string | null;
+  packs_merged: number;
+  packs_retired: number;
+  objects_kept: number;
+  objects_pruned: number;
+  bytes_written: number;
+  bytes_reclaimed: number;
+  swap_tx?: unknown;
+}
+
+type WasmPrepareStreamingResult =
   | { ok: true; plan: StreamingReceivePackPlanDto }
   | { ok: false; response: WasmHttpResponse };
 
@@ -47,15 +57,6 @@ export async function wasmHandleHttp(
     signingKeyHex,
     bridge,
   )) as WasmHttpResponse;
-}
-
-export async function wasmFlushRepoOutbox(
-  repoDid: string,
-  configJson: string,
-  signingKeyHex: string,
-  bridge: HostBridge,
-): Promise<number> {
-  return (await flush_repo_outbox(repoDid, configJson, signingKeyHex, bridge)) as number;
 }
 
 export async function wasmRunRepoCompaction(
@@ -113,29 +114,4 @@ export async function wasmCommitStreamingReceivePack(
     signingKeyHex,
     bridge,
   )) as WasmHttpResponse;
-}
-
-export function wasmBuildCar(
-  commitCid: string,
-  commitBytes: Uint8Array,
-  recordsJson: string,
-  pathFilter?: string,
-): Uint8Array {
-  return build_car(commitCid, commitBytes, recordsJson, pathFilter ?? null);
-}
-
-export function wasmStampFirehoseFrame(frameBytes: Uint8Array, seq: bigint): Uint8Array {
-  return stamp_firehose_frame(frameBytes, seq);
-}
-
-export function wasmMakeInfoFrame(name: string, message: string): Uint8Array {
-  return make_info_frame(name, message);
-}
-
-export function wasmMakeErrorFrame(error: string, message: string): Uint8Array {
-  return make_error_frame(error, message);
-}
-
-export function wasmParseFirehoseCursor(raw?: string): bigint | undefined {
-  return parse_firehose_cursor(raw ?? null);
 }

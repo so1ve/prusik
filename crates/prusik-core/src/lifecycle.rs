@@ -86,15 +86,22 @@ struct GitAuthProbeInput {
     repo: String,
 }
 
-/// Prepared signed ATProto commit + transactional outbox entry (tagged with
-/// repository visibility so private ops stay strictly off the public firehose).
-pub(crate) struct PreparedAtCommit {
-    pub(crate) rev: Tid,
-    pub(crate) prev_rev: Option<Tid>,
-    pub(crate) ops: Vec<FrameOp>,
-    pub(crate) signed: SignedAtCommit,
-    pub(crate) car_bytes: Vec<u8>,
-    pub(crate) outbox: Option<OutboxEntry>,
+/// Post-commit notification payload (public outbox entry or private
+/// `notifyWrite` fields).
+pub struct CommitNotification {
+    pub rev: Tid,
+    pub prev_rev: Option<Tid>,
+    pub ops: Vec<FrameOp>,
+    pub car_bytes: Vec<u8>,
+    pub outbox: Option<OutboxEntry>,
+}
+
+/// Prepared signed ATProto commit + post-commit notification payload (tagged
+/// with repository visibility so private ops stay strictly off the public
+/// firehose).
+pub struct PreparedAtCommit {
+    pub signed: SignedAtCommit,
+    pub notify: CommitNotification,
 }
 
 impl<O, M, R, F, H, C, E, S> KnotService<O, M, R, F, H, C, E, S>
@@ -113,9 +120,7 @@ where
     }
 
     pub(crate) fn now_rfc3339(&self) -> String {
-        chrono::DateTime::from_timestamp(self.clock.now_unix_seconds(), 0)
-            .unwrap_or_default()
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        crate::governance::format_rfc3339(self.now_unix_seconds())
     }
 
     pub(crate) fn next_tid(&self) -> Tid {
@@ -224,12 +229,14 @@ where
         });
 
         Ok(PreparedAtCommit {
-            rev,
-            prev_rev,
-            ops,
             signed,
-            car_bytes: committed.car,
-            outbox,
+            notify: CommitNotification {
+                rev,
+                prev_rev,
+                ops,
+                car_bytes: committed.car,
+                outbox,
+            },
         })
     }
 
@@ -252,6 +259,31 @@ where
                 .meta
                 .mark_outbox_delivered(&entry.repo_did, &entry.rev)
                 .await;
+        }
+    }
+
+    /// Delivers post-commit notifications according to repository visibility:
+    /// public repos emit to [`FirehoseHub`] via outbox; private repos deliver
+    /// `notifyWrite` to actively leased indexers and never touch Firehose.
+    pub(crate) async fn deliver_commit_notifications(
+        &self,
+        repo: &RepoDid,
+        visibility: Visibility,
+        notify: &CommitNotification,
+    ) {
+        if visibility == Visibility::Public {
+            if let Some(outbox) = notify.outbox.as_ref() {
+                self.try_deliver_public_outbox(outbox).await;
+            }
+        } else {
+            self.notify_private_write(
+                repo,
+                notify.rev,
+                notify.prev_rev,
+                &notify.ops,
+                &notify.car_bytes,
+            )
+            .await;
         }
     }
 
@@ -339,14 +371,7 @@ where
 
     /// `POST /xrpc/org.tangled.repo.createRepo` (`SingleUse` JWT, `aud =
     /// knot`).
-    pub(crate) async fn handle_create_repo(&self, req: &CoreRequest) -> CoreResponse {
-        match self.create_repo_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn create_repo_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn create_repo(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let auth = self
             .authenticate_required(
                 req,
@@ -615,7 +640,7 @@ where
                 RecordCommitTx {
                     writes,
                     at_commit: prepared.signed,
-                    outbox: prepared.outbox.clone(),
+                    outbox: prepared.notify.outbox.clone(),
                 },
             )
             .await?;
@@ -623,18 +648,18 @@ where
         if visibility == Visibility::Public {
             self.emit_public_repo_onboarding(
                 &repo_did,
-                prepared.rev,
-                prepared.car_bytes,
-                prepared.outbox.as_ref(),
+                prepared.notify.rev,
+                prepared.notify.car_bytes,
+                prepared.notify.outbox.as_ref(),
             )
             .await;
         } else {
             self.notify_private_write(
                 &repo_did,
-                prepared.rev,
-                prepared.prev_rev,
-                &prepared.ops,
-                &prepared.car_bytes,
+                prepared.notify.rev,
+                prepared.notify.prev_rev,
+                &prepared.notify.ops,
+                &prepared.notify.car_bytes,
             )
             .await;
         }
@@ -652,14 +677,7 @@ where
 
     /// `POST /xrpc/org.tangled.repo.deleteRepo` (`SingleUse` JWT, `aud = knot |
     /// repo`).
-    pub(crate) async fn handle_delete_repo(&self, req: &CoreRequest) -> CoreResponse {
-        match self.delete_repo_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn delete_repo_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn delete_repo(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let input: DeleteRepoInput = parse_json_body(&req.body)?;
         let repo_did = RepoDid::new(&input.repo)?;
         let force = input.force.unwrap_or(false);
@@ -782,14 +800,7 @@ where
 
     /// `POST /xrpc/org.tangled.git.setDefaultBranch` (`SingleUse` JWT, `aud =
     /// repo`).
-    pub(crate) async fn handle_set_default_branch(&self, req: &CoreRequest) -> CoreResponse {
-        match self.set_default_branch_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn set_default_branch_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn set_default_branch(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let input: SetDefaultBranchInput = parse_json_body(&req.body)?;
         let repo_did = RepoDid::new(&input.repo)?;
         let branch = BranchName::new(&input.branch)?;
@@ -856,7 +867,7 @@ where
                     commits: Vec::new(),
                     record_writes: writes,
                     at_commit: Some(prepared.signed),
-                    outbox: prepared.outbox.clone(),
+                    outbox: prepared.notify.outbox.clone(),
                 },
             )
             .await?;
@@ -867,20 +878,8 @@ where
         };
         self.registry.update_repo(&repo_did, patch).await?;
 
-        if hosted.visibility == Visibility::Public
-            && let Some(outbox) = prepared.outbox.as_ref()
-        {
-            self.try_deliver_public_outbox(outbox).await;
-        } else if hosted.visibility == Visibility::Private {
-            self.notify_private_write(
-                &repo_did,
-                prepared.rev,
-                prepared.prev_rev,
-                &prepared.ops,
-                &prepared.car_bytes,
-            )
+        self.deliver_commit_notifications(&repo_did, hosted.visibility, &prepared.notify)
             .await;
-        }
 
         Ok(CoreResponse::ok_json(&serde_json::json!({
             "uri": format!("at://{repo_did}/org.tangled.git.refs/self"),
@@ -890,14 +889,7 @@ where
 
     /// `POST /xrpc/org.tangled.git.deleteBranch` (`SingleUse` JWT, `aud = knot
     /// | repo`).
-    pub(crate) async fn handle_delete_branch(&self, req: &CoreRequest) -> CoreResponse {
-        match self.delete_branch_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn delete_branch_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn delete_branch(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let input: DeleteBranchInput = parse_json_body(&req.body)?;
         let repo_did = RepoDid::new(&input.repo)?;
         let branch = BranchName::new(&input.branch)?;
@@ -965,7 +957,7 @@ where
             commits: Vec::new(),
             record_writes: writes,
             at_commit: Some(prepared.signed),
-            outbox: prepared.outbox.clone(),
+            outbox: prepared.notify.outbox.clone(),
         };
 
         self.meta
@@ -976,10 +968,9 @@ where
                 other => CoreError::from(other),
             })?;
 
+        self.deliver_commit_notifications(&repo_did, hosted.visibility, &prepared.notify)
+            .await;
         if hosted.visibility == Visibility::Public {
-            if let Some(outbox) = prepared.outbox.as_ref() {
-                self.try_deliver_public_outbox(outbox).await;
-            }
             let push_rev = self.next_tid();
             let time = self.now_rfc3339();
             if let Ok(frame) = push_event_frame(
@@ -1000,15 +991,6 @@ where
                     .deliver_public_frame(&repo_did, &push_rev, Bytes::from(frame))
                     .await;
             }
-        } else {
-            self.notify_private_write(
-                &repo_did,
-                prepared.rev,
-                prepared.prev_rev,
-                &prepared.ops,
-                &prepared.car_bytes,
-            )
-            .await;
         }
 
         Ok(CoreResponse::ok_json(&serde_json::json!({})))
@@ -1017,18 +999,7 @@ where
     /// `POST /xrpc/org.tangled.git.receivePack` & `POST
     /// /xrpc/org.tangled.git.uploadPack` (`SingleUse` JWT auth probe endpoints
     /// per #4 §5).
-    pub(crate) async fn handle_git_auth_probe(
-        &self,
-        req: &CoreRequest,
-        is_receive: bool,
-    ) -> CoreResponse {
-        match self.git_auth_probe_inner(req, is_receive).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn git_auth_probe_inner(
+    pub(crate) async fn git_auth_probe(
         &self,
         req: &CoreRequest,
         is_receive: bool,
@@ -1078,10 +1049,7 @@ where
 
 /// Applies `ref_updates` in-memory to a [`RefSnapshot`] to compute the
 /// post-push ref state.
-pub(crate) fn apply_ref_updates_preview(
-    snapshot: &RefSnapshot,
-    updates: &[RefUpdate],
-) -> RefSnapshot {
+pub fn apply_ref_updates_preview(snapshot: &RefSnapshot, updates: &[RefUpdate]) -> RefSnapshot {
     let mut next = snapshot.clone();
     for upd in updates {
         match upd.transition {

@@ -4,19 +4,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHostBridge } from "../src/bridge.js";
 import { buildKnotConfig } from "../src/config.js";
 import { base64ToBytes, bytesToBase64 } from "../src/encoding.js";
+import type { RpcEnvelope } from "../src/errors.js";
 import worker from "../src/index.js";
 import { handleComputeRpc } from "../src/offload.js";
 import { handleNotifyQueue, type NotifyWriteQueueMessage } from "../src/queue.js";
 import type {
-  CompactionSummaryDto,
   PackLocationDto,
   PackMetaDto,
   RefSnapshotDto,
   RepoGitSnapshotDto,
-  RpcEnvelope,
   StorageUsageDto,
-} from "../src/types.js";
-import { wasmRunRepoCompaction } from "../src/wasm-runtime.js";
+} from "../src/repo-do.js";
+import { wasmRunRepoCompaction, type CompactionSummaryDto } from "../src/wasm-runtime.js";
 import {
   PKT_FLUSH,
   basicAuth,
@@ -1160,8 +1159,8 @@ describe("Milestone 3 Cloudflare Edge & Multi-Cloud Offload E2E", () => {
     const l0Ids = "ok" in packsBefore ? packsBefore.ok.map((p) => p.pack_id) : [];
 
     for (const p of "ok" in packsBefore ? packsBefore.ok : []) {
-      if (p.inline_bytes_b64) {
-        await env.OBJECTS.put(`packs/${repoDid}/${p.pack_id}.pack`, base64ToBytes(p.inline_bytes_b64));
+      if (p.inline_bytes) {
+        await env.OBJECTS.put(`packs/${repoDid}/${p.pack_id}.pack`, base64ToBytes(p.inline_bytes));
       }
     }
     await runInDurableObject(stub, (_instance, state) => {
@@ -1212,9 +1211,11 @@ describe("Milestone 3 Cloudflare Edge & Multi-Cloud Offload E2E", () => {
     expect("ok" in packsAfterCompact).toBe(true);
     if ("ok" in packsAfterCompact) {
       const activeL1 = packsAfterCompact.ok.filter(
-        (p) => p.state.status === "active" && p.level === 1,
+        (p) => p.state === "Active" && p.level === 1,
       );
-      const retiringL0 = packsAfterCompact.ok.filter((p) => p.state.status === "retiring");
+      const retiringL0 = packsAfterCompact.ok.filter(
+        (p) => typeof p.state === "object" && "Retiring" in p.state,
+      );
       expect(activeL1).toHaveLength(1);
       expect(retiringL0).toHaveLength(2);
     }
@@ -1234,8 +1235,10 @@ describe("Milestone 3 Cloudflare Edge & Multi-Cloud Offload E2E", () => {
     }
 
     // Expire retiring L0 packs and trigger alarm -> R2 objects & SQLite rows deleted, getAlarm() === null!
-    const retiredRes = JSON.parse(await stub.retirePacks(l0Ids, 1)) as RpcEnvelope<number>;
-    expect(retiredRes).toEqual({ ok: 2 });
+    await runInDurableObject(stub, async (_instance, state) => {
+      state.storage.sql.exec("UPDATE git_packs SET retiring_at = 1 WHERE state = 'retiring'");
+      await state.storage.setAlarm(Date.now() + 1000);
+    });
     expect(await runDurableObjectAlarm(stub)).toBe(true);
 
     for (const id of l0Ids) {
@@ -1460,7 +1463,7 @@ describe("Milestone 3 Cloudflare Edge & Multi-Cloud Offload E2E", () => {
             ref_updates: [
               {
                 name: "refs/heads/stream-branch",
-                transition: { Create: { new: streamCommit.oidHex } },
+                transition: { kind: "create", new: streamCommit.oidHex },
               },
             ],
             rejected_commands: [],
@@ -1772,9 +1775,11 @@ describe("Milestone 3 Cloudflare Edge & Multi-Cloud Offload E2E", () => {
     expect("ok" in packsAfterOffloadCompact).toBe(true);
     if ("ok" in packsAfterOffloadCompact) {
       const activeL1 = packsAfterOffloadCompact.ok.filter(
-        (p) => p.state.status === "active" && p.level === 1,
+        (p) => p.state === "Active" && p.level === 1,
       );
-      const retiringL0 = packsAfterOffloadCompact.ok.filter((p) => p.state.status === "retiring");
+      const retiringL0 = packsAfterOffloadCompact.ok.filter(
+        (p) => typeof p.state === "object" && "Retiring" in p.state,
+      );
       expect(activeL1.map((p) => p.pack_id)).toEqual(["l1-offload-1"]);
       expect(retiringL0).toHaveLength(2);
     }
@@ -1859,7 +1864,7 @@ describe("Milestone 3 Cloudflare Edge & Multi-Cloud Offload E2E", () => {
         },
         body: new Uint8Array([1, 2, 3]),
       }),
-      { ...offloadEnv, COMPUTE_OFFLOAD_SECRET: undefined, COMPUTE_OFFLOAD_TOKEN: undefined },
+      { ...offloadEnv, COMPUTE_OFFLOAD_SECRET: undefined },
     );
     expect(giantNoSecret.status).toBe(503);
     expect(computeCalls.length).toBe(callsBeforeUnauth);

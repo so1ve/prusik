@@ -66,7 +66,7 @@ pub fn parse_authorized_key(line: &str) -> Result<SshPublicKey, KeyParseError> {
 
 fn embedded_algorithm(blob: &[u8]) -> Result<&[u8], KeyParseError> {
     let head = blob.get(..4).ok_or(KeyParseError::Truncated)?;
-    let len = u32::from_be_bytes(head.try_into().expect("4 bytes")) as usize;
+    let len = u32::from_be_bytes(head.try_into().unwrap()) as usize;
     let end = len.checked_add(4).ok_or(KeyParseError::Truncated)?;
     blob.get(4..end).ok_or(KeyParseError::Truncated)
 }

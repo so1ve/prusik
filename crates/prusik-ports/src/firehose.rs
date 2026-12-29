@@ -12,6 +12,7 @@ pub struct FirehoseFrame {
     pub seq: i64,
     pub repo_did: RepoDid,
     pub rev: Tid,
+    #[serde(rename = "bytes_b64", with = "crate::serde_helpers::base64_bytes")]
     pub bytes: Bytes,
 }
 

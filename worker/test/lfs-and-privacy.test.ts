@@ -3,7 +3,8 @@ import { env } from "cloudflare:workers";
 import { beforeAll, describe, expect, it } from "vitest";
 import { bytesToHex } from "../src/encoding.js";
 import worker from "../src/index.js";
-import type { OutboxEntryDto, RpcEnvelope } from "../src/types.js";
+import type { RpcEnvelope } from "../src/errors.js";
+import type { OutboxEntryDto } from "../src/repo-do.js";
 import {
   basicAuth,
   buildCommitPayload,

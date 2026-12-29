@@ -12,18 +12,18 @@ use prusik_ports::{
     RecordCommitTx, RefSnapshot, RepoMetaStore, RepoPatch, SignedAtCommit, SocialIndexEntry,
     SocialStanding, StoredBlobMeta, StoredRecord,
 };
-use prusik_social::acl::{evaluate_swap, reject_swap_commit, verify_swap_cid};
+use prusik_social::acl::{reject_swap_commit, require_swap_record, verify_swap_cid};
 use prusik_social::{
     ARTIFACT_COLLECTION, COLLABORATOR_COLLECTION, COMMENT_COLLECTION, GIT_REFS_COLLECTION,
     IMAGE_EMBED_TYPE, LABEL_DEF_COLLECTION, MANIFEST_COLLECTION, MarkupEmbed, Opening,
     PATCH_COLLECTION, PatchRecord, PatchSource, Permission, PreparedRecordWrite,
     REACTION_COLLECTION, ReactionKind, ReactionRecord, RefsRecord, SELF_RKEY, SocialAction,
-    StrongRef, SubmitPatchInput, TICKET_COLLECTION, TicketRecord, TicketState, VIDEO_EMBED_TYPE,
-    WriteRecordInput, blob_object_key, comment_collection, decode_refs_bytes, detect_mime,
-    encode_ref_component, encode_refs_bytes, is_html_mime, keep_ref, label_def_collection,
-    manifest_collection, patch_collection, patch_keep_refs, plan_create_record, plan_delete_record,
-    plan_put_record, plan_submit_patch, reaction_collection, sniff_mime, ticket_collection,
-    validate_upload_blob, verify_blob_admission,
+    SocialResult, StrongRef, SubmitPatchInput, TICKET_COLLECTION, TicketRecord, TicketState,
+    VIDEO_EMBED_TYPE, WriteRecordInput, blob_object_key, comment_collection, decode_refs_bytes,
+    detect_mime, encode_ref_component, encode_refs_bytes, is_html_mime, keep_ref,
+    label_def_collection, manifest_collection, patch_collection, patch_keep_refs,
+    reaction_collection, sniff_mime, ticket_collection, validate_upload_blob,
+    verify_blob_admission,
 };
 use prusik_types::{
     AccountDid, BlobCid, BranchName, ContributionPolicy, LabelKey, ObjectFormat, Oid,
@@ -35,6 +35,48 @@ use serde_json::{Value, json};
 
 // ── In-memory test doubles for ObjectStore and RepoMetaStore
 // ──────────────────
+
+async fn plan_create_record(
+    input: WriteRecordInput,
+    actor: &AccountDid,
+    now: UnixSeconds,
+    mint_tid: impl FnOnce() -> Tid,
+    meta: &dyn RepoMetaStore,
+    objects: &dyn ObjectStore,
+) -> SocialResult<PreparedRecordWrite> {
+    let standing = meta.social_standing(&input.repo, actor).await?;
+    prusik_social::plan_create_record(input, actor, standing, now, mint_tid, meta, objects).await
+}
+
+async fn plan_put_record(
+    input: WriteRecordInput,
+    actor: &AccountDid,
+    now: UnixSeconds,
+    meta: &dyn RepoMetaStore,
+    objects: &dyn ObjectStore,
+) -> SocialResult<PreparedRecordWrite> {
+    let standing = meta.social_standing(&input.repo, actor).await?;
+    prusik_social::plan_put_record(input, actor, standing, now, meta, objects).await
+}
+
+async fn plan_delete_record(
+    input: WriteRecordInput,
+    actor: &AccountDid,
+    meta: &dyn RepoMetaStore,
+) -> SocialResult<PreparedRecordWrite> {
+    let standing = meta.social_standing(&input.repo, actor).await?;
+    prusik_social::plan_delete_record(input, actor, standing, meta).await
+}
+
+async fn plan_submit_patch(
+    input: SubmitPatchInput,
+    actor: &AccountDid,
+    now: UnixSeconds,
+    meta: &dyn RepoMetaStore,
+) -> SocialResult<PreparedRecordWrite> {
+    let standing = meta.social_standing(&input.repo, actor).await?;
+    prusik_social::plan_submit_patch(input, actor, standing, now, meta).await
+}
 
 #[derive(Default)]
 struct MemObjects {
@@ -2245,7 +2287,7 @@ fn acl_standing_matrix_and_swap_helpers() {
     let mismatch = verify_swap_cid(uri, c1, c2).unwrap_err();
     assert_eq!(mismatch.status, StatusCode::CONFLICT);
     assert_eq!(
-        evaluate_swap(uri, Some(&json!(c1.to_string())), None, c1).unwrap(),
+        require_swap_record(Some(&json!(c1.to_string()))).unwrap(),
         c1
     );
 }

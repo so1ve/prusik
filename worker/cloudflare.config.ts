@@ -1,6 +1,8 @@
 import { bindings, defineConfig, defineContainer, defineWorker, exports } from "cf/config";
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
+const COMPATIBILITY_DATE = "2026-12-28";
+
 const computeContainer = defineContainer({
   name: "prusik-compute",
   image: {
@@ -44,7 +46,7 @@ export default defineConfig((ctx) => {
 
   const containerSelf = defineWorker({
     name,
-    compatibilityDate: "2026-12-28",
+    compatibilityDate: COMPATIBILITY_DATE,
     entrypoint,
     exports: {
       ...baseExports,
@@ -54,12 +56,12 @@ export default defineConfig((ctx) => {
 
   const self = containers
     ? containerSelf
-    : defineWorker({ name, compatibilityDate: "2026-12-28", entrypoint, exports: baseExports });
+    : defineWorker({ name, compatibilityDate: COMPATIBILITY_DATE, entrypoint, exports: baseExports });
 
   return {
     worker: {
       name,
-      compatibilityDate: "2026-12-28",
+      compatibilityDate: COMPATIBILITY_DATE,
       compatibilityFlags: ["nodejs_compat"],
       entrypoint,
       observability: {

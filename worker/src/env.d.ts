@@ -18,7 +18,6 @@ interface OptionalRuntimeSecrets {
   R2_SECRET_ACCESS_KEY?: string;
   R2_BUCKET_NAME?: string;
   COMPUTE_OFFLOAD_SECRET?: string;
-  COMPUTE_OFFLOAD_TOKEN?: string;
   KNOT_COMPACTION_MIN_L0_PACKS?: string;
   KNOT_COMPACTION_MAX_L0_BYTES?: string;
   KNOT_COMPACTION_RETIRE_GRACE_SECS?: string;
@@ -30,16 +29,9 @@ declare global {
   namespace Cloudflare {
     interface Env extends OptionalRuntimeSecrets {}
   }
-
-  interface Env extends OptionalRuntimeSecrets {}
 }
 
 declare module "*.wasm" {
-  const value: WebAssembly.Module;
-  export default value;
-}
-
-declare module "*.wasm?module" {
   const value: WebAssembly.Module;
   export default value;
 }

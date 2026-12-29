@@ -69,14 +69,11 @@ where
         Ok((hosted, verified_link))
     }
 
-    pub(crate) async fn handle_git_read_xrpc(&self, req: &CoreRequest, nsid: &str) -> CoreResponse {
-        match self.dispatch_git_read(req, nsid).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn dispatch_git_read(&self, req: &CoreRequest, nsid: &str) -> CoreResult<CoreResponse> {
+    pub(crate) async fn dispatch_git_read(
+        &self,
+        req: &CoreRequest,
+        nsid: &str,
+    ) -> CoreResult<CoreResponse> {
         let (repo, verified_link) = self.resolve_readable_git_repo(req, nsid).await?;
         let resp = self.dispatch_git_read_for_repo(req, nsid, &repo).await?;
         Ok(match verified_link {

@@ -24,10 +24,10 @@ use crate::auth::{AudienceScope, AuthScheme, ReplayMode};
 use crate::governance::{format_rfc3339, url_is_https_or_loopback};
 use crate::http_types::{CoreError, CoreRequest, CoreResponse, CoreResult, parse_json_body};
 
-pub(crate) const LIST_SPACES_NSID: &str = "org.tangled.space.listSpaces";
-pub(crate) const LIST_REPO_OPS_NSID: &str = "org.tangled.space.listRepoOps";
-pub(crate) const REFRESH_LEASE_NSID: &str = "org.tangled.space.refreshLease";
-pub(crate) const REGISTER_NOTIFY_NSID: &str = "org.tangled.space.registerNotify";
+pub const LIST_SPACES_NSID: &str = "org.tangled.space.listSpaces";
+pub const LIST_REPO_OPS_NSID: &str = "org.tangled.space.listRepoOps";
+pub const REFRESH_LEASE_NSID: &str = "org.tangled.space.refreshLease";
+pub const REGISTER_NOTIFY_NSID: &str = "org.tangled.space.registerNotify";
 const CONFIRM_NOTIFY_NSID: &str = "org.tangled.space.confirmNotify";
 const NOTIFY_WRITE_NSID: &str = "org.tangled.space.notifyWrite";
 const NOTIFY_LEASE_CHANGED_NSID: &str = "org.tangled.knot.notifyLeaseChanged";
@@ -303,14 +303,7 @@ where
     }
 
     /// `GET /xrpc/org.tangled.space.listSpaces`
-    pub(crate) async fn handle_list_spaces(&self, req: &CoreRequest) -> CoreResponse {
-        match self.list_spaces_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn list_spaces_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn list_spaces(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let selection = parse_list_spaces_query(req)?;
         let auth = self
             .authenticate_required(
@@ -401,14 +394,7 @@ where
     }
 
     /// `GET /xrpc/org.tangled.space.listRepoOps`
-    pub(crate) async fn handle_list_repo_ops(&self, req: &CoreRequest) -> CoreResponse {
-        match self.list_repo_ops_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn list_repo_ops_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn list_repo_ops(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let space_raw = req
             .query_param("space")
             .filter(|s| !s.is_empty())
@@ -560,14 +546,7 @@ where
     }
 
     /// `POST /xrpc/org.tangled.space.refreshLease`
-    pub(crate) async fn handle_refresh_lease(&self, req: &CoreRequest) -> CoreResponse {
-        match self.refresh_lease_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn refresh_lease_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn refresh_lease(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let input: RefreshLeaseInput = parse_json_body(&req.body)?;
         let auth = self
             .authenticate_required(
@@ -675,14 +654,7 @@ where
     }
 
     /// `POST /xrpc/org.tangled.space.registerNotify`
-    pub(crate) async fn handle_register_notify(&self, req: &CoreRequest) -> CoreResponse {
-        match self.register_notify_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn register_notify_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn register_notify(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let auth = self
             .authenticate_required(
                 req,

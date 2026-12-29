@@ -372,7 +372,7 @@ impl CoreResponse {
 /// - `Access-Control-Allow-Origin: *`
 /// - `Cache-Control: no-store` whenever the incoming request carried
 ///   `Authorization`.
-pub(crate) fn finalize_response(mut resp: CoreResponse, had_authorization: bool) -> CoreResponse {
+pub fn finalize_response(mut resp: CoreResponse, had_authorization: bool) -> CoreResponse {
     if !resp
         .headers
         .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
@@ -391,7 +391,7 @@ pub(crate) fn finalize_response(mut resp: CoreResponse, had_authorization: bool)
 
 /// Inserts standard non-caching Git Smart HTTP headers (`Cache-Control`,
 /// `Pragma`, `Expires`).
-pub(crate) fn apply_git_no_cache_headers(headers: &mut HeaderMap) {
+pub fn apply_git_no_cache_headers(headers: &mut HeaderMap) {
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     headers.insert(
@@ -401,7 +401,7 @@ pub(crate) fn apply_git_no_cache_headers(headers: &mut HeaderMap) {
 }
 
 /// Decodes a single percent-encoded URL path segment.
-pub(crate) fn decode_path_segment(segment: &str) -> CoreResult<String> {
+pub fn decode_path_segment(segment: &str) -> CoreResult<String> {
     percent_encoding::percent_decode_str(segment)
         .decode_utf8()
         .map(|s| s.into_owned())
@@ -414,7 +414,7 @@ pub(crate) fn decode_path_segment(segment: &str) -> CoreResult<String> {
 
 /// Parses a JSON request body cleanly, returning `400 InvalidRequest` on
 /// malformed JSON.
-pub(crate) fn parse_json_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> CoreResult<T> {
+pub fn parse_json_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> CoreResult<T> {
     serde_json::from_slice(body).map_err(|err| {
         CoreError::new(WireError::invalid_request(format!(
             "invalid JSON body: {err}"

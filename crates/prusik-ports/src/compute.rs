@@ -11,64 +11,20 @@ use crate::{
     PortError, RefUpdate,
 };
 
-pub(crate) mod opt_base64_bytes {
-    use base64::Engine;
-    use base64::engine::general_purpose::STANDARD;
-    use bytes::Bytes;
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S>(value: &Option<Bytes>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        match value {
-            Some(bytes) => {
-                if serializer.is_human_readable() {
-                    serializer.serialize_some(&STANDARD.encode(bytes))
-                } else {
-                    serializer.serialize_some(bytes)
-                }
-            }
-            None => serializer.serialize_none(),
-        }
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Bytes>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        if deserializer.is_human_readable() {
-            let encoded = Option::<String>::deserialize(deserializer)?;
-            match encoded {
-                Some(raw) => STANDARD
-                    .decode(raw)
-                    .map(|vec| Some(Bytes::from(vec)))
-                    .map_err(serde::de::Error::custom),
-                None => Ok(None),
-            }
-        } else {
-            Option::<Bytes>::deserialize(deserializer)
-        }
-    }
-}
-
 /// Point-in-time read-only snapshot of a repository's Git metadata and
 /// pack/object/commit-graph index, enabling stateless remote compute workers
 /// (Cloudflare Containers, Cloud Run, AWS Lambda) to unpack thin packs,
 /// compact packs, and serve heavy reads directly against shared object storage
 /// without local SQLite state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RepoGitSnapshot {
     pub object_format: ObjectFormat,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub default_branch: Option<BranchName>,
-    #[serde(default)]
     pub refs: BTreeMap<RefName, Oid>,
-    #[serde(default)]
     pub packs: Vec<PackMeta>,
-    #[serde(default)]
     pub objects: Vec<PackLocation>,
-    #[serde(default)]
     pub commits: Vec<CommitRow>,
 }
 
@@ -86,7 +42,7 @@ pub struct HeavyIngestRequest {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        with = "opt_base64_bytes"
+        with = "crate::serde_helpers::opt_base64_bytes"
     )]
     pub pack_bytes: Option<Bytes>,
     /// Ref compare-and-swap commands accompanying this push.
@@ -125,30 +81,32 @@ pub struct PreparedPackSummary {
 
 /// Negotiated capabilities parsed from a `git-receive-pack` request.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 #[allow(clippy::struct_excessive_bools)]
-pub struct ReceivePackCapsDto {
-    #[serde(default)]
+pub struct ReceivePackCaps {
     pub report_status: bool,
-    #[serde(default)]
     pub report_status_v2: bool,
-    #[serde(default)]
     pub side_band: bool,
-    #[serde(default)]
     pub side_band_64k: bool,
-    #[serde(default)]
     pub quiet: bool,
-    #[serde(default)]
     pub atomic: bool,
-    #[serde(default)]
     pub push_options: bool,
-    #[serde(default)]
     pub delete_refs: bool,
-    #[serde(default)]
     pub ofs_delta: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub object_format: Option<ObjectFormat>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+}
+
+impl ReceivePackCaps {
+    pub const fn uses_sideband(&self) -> bool {
+        self.side_band_64k || self.side_band
+    }
+
+    pub const fn wants_report(&self) -> bool {
+        self.report_status || self.report_status_v2
+    }
 }
 
 /// A ref command from a `git-receive-pack` request rejected during ref-name or
@@ -164,18 +122,15 @@ pub struct RejectedRefCommand {
 /// packfile against a [`RepoGitSnapshot`], and persisting the self-contained
 /// packfile to shared object storage.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct OffloadedReceivePackResult {
-    #[serde(default)]
     pub ref_updates: Vec<RefUpdate>,
-    #[serde(default)]
     pub rejected_commands: Vec<RejectedRefCommand>,
-    #[serde(default)]
-    pub caps: ReceivePackCapsDto,
-    #[serde(default)]
+    pub caps: ReceivePackCaps,
     pub push_options: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pack: Option<PreparedPackSummary>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub unpack_error: Option<String>,
 }
 
@@ -574,12 +529,12 @@ mod tests {
                 raw_ref: "refs/tngl/bad".into(),
                 reason: "ref namespace is reserved by knot".into(),
             }],
-            caps: ReceivePackCapsDto {
+            caps: ReceivePackCaps {
                 report_status: true,
                 side_band_64k: true,
                 atomic: false,
                 object_format: Some(ObjectFormat::Sha1),
-                ..ReceivePackCapsDto::default()
+                ..ReceivePackCaps::default()
             },
             push_options: vec!["ci.skip".into()],
             pack: Some(prepared.clone()),

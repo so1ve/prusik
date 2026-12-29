@@ -10,6 +10,13 @@ pub fn lowercase_hex(data: &[u8]) -> String {
     out
 }
 
+/// Decodes two ASCII hexadecimal digits into a single byte.
+pub fn decode_hex_byte(hi: u8, lo: u8) -> Option<u8> {
+    let hi = (hi as char).to_digit(16)?;
+    let lo = (lo as char).to_digit(16)?;
+    Some(((hi << 4) | lo) as u8)
+}
+
 /// Decodes a hexadecimal string (case-insensitive) into bytes.
 pub fn decode_hex(text: impl AsRef<[u8]>) -> Option<Vec<u8>> {
     let bytes = text.as_ref();
@@ -19,9 +26,7 @@ pub fn decode_hex(text: impl AsRef<[u8]>) -> Option<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(chunks.len());
     for pair in chunks {
-        let hi = (pair[0] as char).to_digit(16)?;
-        let lo = (pair[1] as char).to_digit(16)?;
-        out.push(((hi << 4) | lo) as u8);
+        out.push(decode_hex_byte(pair[0], pair[1])?);
     }
     Some(out)
 }

@@ -2,6 +2,14 @@ import { DurableObject } from "cloudflare:workers";
 import { createHostBridge } from "./bridge.js";
 import { buildKnotConfig } from "./config.js";
 import {
+  admitJtiInTable,
+  mergeRepoPatch,
+  nowUnixSecs,
+  paginateLimitPlusOne,
+  parseRepoRow,
+  type RepoRow,
+} from "./do-util.js";
+import {
   base64ToBytes,
   bytesEqual,
   bytesToBase64,
@@ -10,52 +18,272 @@ import {
   hexToBytes,
   toSqlBlob,
 } from "./encoding.js";
-import { PortBridgeError, errorToPortDto } from "./errors.js";
+import { PortBridgeError, errJson, okJson, type RpcEnvelope } from "./errors.js";
 import type {
-  BlobListPageDto,
-  CarRecordInput,
-  CommitGraphPageDto,
-  CommitGraphQueryDto,
-  CommitHeadDto,
-  CommitRowDto,
-  CompactionSwapTxDto,
   ContributionPolicyStr,
-  HandoverPhaseStr,
-  HandoverRecordDto,
   HostedRepoDto,
-  ImportStateDto,
-  ImportStatusKindStr,
-  ListRecordsQueryDto,
   ObjectFormatStr,
-  ObjectKindStr,
-  OutboxEntryDto,
-  PackLocationDto,
-  PackMetaDto,
-  PackStateDto,
-  PrivateOpDto,
-  PrivateOpsPageDto,
-  PushCommitResultDto,
-  PushCommitTxDto,
-  RecordCommitResultDto,
-  RecordCommitTxDto,
-  RecordWriteDto,
-  RefSnapshotDto,
-  RepoGitSnapshotDto,
   RepoPatchDto,
-  RepoRoleStr,
-  RpcEnvelope,
-  SignedAtCommitDto,
-  SnapshotPackMetaDto,
-  SnapshotPackStateDto,
-  SocialIndexEntryDto,
-  SocialStandingDto,
-  SpaceLeaseDto,
-  StorageUsageDto,
-  StoredBlobMetaDto,
-  StoredRecordDto,
   VisibilityStr,
 } from "./types.js";
-import { wasmBuildCar, wasmRunRepoCompaction } from "./wasm-runtime.js";
+import { build_car, wasmRunRepoCompaction } from "./wasm-runtime.js";
+
+type ObjectKindStr = "commit" | "tree" | "blob" | "tag";
+type RepoRoleStr = "owner" | "collaborator" | "member" | "stranger";
+type ImportStatusKindStr = "fetching" | "present" | "partial" | "failed";
+type HandoverPhaseStr =
+  | "none"
+  | "pending"
+  | "acked"
+  | "completed"
+  | "cancelled"
+  | "quarantined";
+
+export type PackStateDto = "Active" | { Retiring: { retiring_at_secs: number } };
+
+export interface PackMetaDto {
+  pack_id: string;
+  level: number;
+  byte_size: number;
+  object_count: number;
+  inline_bytes?: string | null;
+  state: PackStateDto;
+  created_at_secs: number;
+}
+
+export interface PackLocationDto {
+  oid: string;
+  kind: ObjectKindStr;
+  pack_id: string;
+  pack_offset: number;
+  compressed_len: number;
+  uncompressed_len: number;
+  delta_base: string | null;
+}
+
+interface CommitRowDto {
+  oid: string;
+  tree_oid: string;
+  parents: string[];
+  author_time: number;
+  committer_time: number;
+  author_line: string;
+  summary: string;
+}
+
+interface CommitGraphQueryDto {
+  tip: string | null;
+  cursor: string | null;
+  limit: number;
+}
+
+interface CommitGraphPageDto {
+  commits: CommitRowDto[];
+  next_cursor: string | null;
+}
+
+export interface RefSnapshotDto {
+  default_branch: string;
+  refs: Record<string, string>;
+}
+
+type RefTransitionDto =
+  | { kind: "create"; new: string }
+  | { kind: "advance"; old: string; new: string }
+  | { kind: "delete"; old: string };
+
+interface RefUpdateDto {
+  name: string;
+  transition: RefTransitionDto;
+}
+
+interface CommitHeadDto {
+  cid: string;
+  rev: string;
+  data_cid: string;
+}
+
+interface SignedAtCommitDto {
+  head: CommitHeadDto;
+  commit_bytes_b64: string;
+}
+
+export interface OutboxEntryDto {
+  repo_did: string;
+  rev: string;
+  visibility: VisibilityStr;
+  frame_b64: string;
+  delivered: boolean;
+  attempts: number;
+  next_retry_at_secs: number;
+}
+
+type SwapConditionDto =
+  | { kind: "any" }
+  | { kind: "must_not_exist" }
+  | { kind: "matches"; cid: string };
+
+type RecordWriteKindDto =
+  | { kind: "put"; cid: string; body_b64: string }
+  | { kind: "delete" };
+
+interface SocialRecordMetaDto {
+  author: string;
+  parent: string | null;
+  erased: boolean;
+}
+
+interface RecordWriteDto {
+  collection: string;
+  rkey: string;
+  swap: SwapConditionDto;
+  write: RecordWriteKindDto;
+  social: SocialRecordMetaDto | null;
+}
+
+interface PushCommitTxDto {
+  ref_updates: RefUpdateDto[];
+  new_default_branch: string | null;
+  pack: PackMetaDto | null;
+  objects: PackLocationDto[];
+  commits: CommitRowDto[];
+  record_writes: RecordWriteDto[];
+  at_commit: SignedAtCommitDto | null;
+  outbox: OutboxEntryDto | null;
+}
+
+interface PushCommitResultDto {
+  refs: RefSnapshotDto;
+  commit_head: CommitHeadDto | null;
+}
+
+interface RecordCommitTxDto {
+  writes: RecordWriteDto[];
+  at_commit: SignedAtCommitDto;
+  outbox: OutboxEntryDto | null;
+}
+
+interface RecordCommitResultDto {
+  head: CommitHeadDto;
+}
+
+interface StoredRecordDto {
+  collection: string;
+  rkey: string;
+  cid: string;
+  body_b64: string;
+}
+
+interface ListRecordsQueryDto {
+  collection: string;
+  limit: number;
+  cursor: string | null;
+  reverse: boolean;
+}
+
+interface StoredBlobMetaDto {
+  cid: string;
+  mime_type: string;
+  size: number;
+  rev: string | null;
+  created_at_secs: number;
+}
+
+interface BlobListPageDto {
+  cids: string[];
+  next_cursor: string | null;
+}
+
+interface SocialIndexEntryDto {
+  collection: string;
+  rkey: string;
+  author: string;
+  parent: string | null;
+  erased: boolean;
+}
+
+interface SocialStandingDto {
+  role: RepoRoleStr;
+  blocked: boolean;
+  contribution_policy: ContributionPolicyStr;
+}
+
+interface PrivateOpDto {
+  rev: string;
+  frame_b64: string;
+  created_at_secs: number;
+}
+
+interface PrivateOpsPageDto {
+  ops: PrivateOpDto[];
+  next_cursor: string | null;
+}
+
+interface SpaceLeaseDto {
+  indexer: string;
+  expires_at: number;
+  lease_seconds: number;
+  notify_url: string | null;
+  lease_version: number;
+}
+
+interface ImportStateDto {
+  repo: string;
+  source_url: string;
+  status: ImportStatusKindStr;
+  message: string | null;
+  updated_at: number;
+}
+
+interface HandoverRecordDto {
+  repo: string;
+  target_knot: string;
+  target_url: string;
+  phase: HandoverPhaseStr;
+  token_hash: string;
+  updated_at: number;
+}
+
+export interface StorageUsageDto {
+  pack_bytes: number;
+  lfs_bytes: number;
+  blob_bytes: number;
+}
+
+export interface RepoGitSnapshotDto {
+  object_format: ObjectFormatStr;
+  default_branch?: string | null;
+  refs: Record<string, string>;
+  packs: PackMetaDto[];
+  objects: PackLocationDto[];
+  commits: CommitRowDto[];
+}
+
+interface CompactionSwapTxDto {
+  new_pack: PackMetaDto;
+  new_objects: PackLocationDto[];
+  retire_pack_ids: string[];
+  retiring_at: number;
+}
+
+type SqlCommitRow = {
+  oid: ArrayBuffer;
+  tree_oid: ArrayBuffer;
+  parents: ArrayBuffer;
+  author_time: number;
+  committer_time: number;
+  author_line: string;
+  summary: string;
+};
+
+type SqlPackObjectRow = {
+  kind: number;
+  pack_id: string;
+  pack_offset: number;
+  compressed_len: number;
+  uncompressed_len: number;
+  delta_base: ArrayBuffer | null;
+};
 
 const SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS repo_meta (
@@ -211,16 +439,14 @@ const RETIRED_PACK_RETRY_BACKOFF_SECS = 60;
 const OUTBOX_ALARM_BATCH = 64;
 const RETIRED_PACK_ALARM_BATCH = 128;
 
-function nowUnixSecs(): number {
-  return Math.floor(Date.now() / 1000);
-}
-
-function nowUnixMicros(): number {
-  return Date.now() * 1000;
-}
-
 function packObjectKey(repoDid: string, packId: string): string {
   return `packs/${repoDid}/${packId}.pack`;
+}
+
+function isRetiringPackState(
+  state: PackStateDto,
+): state is { Retiring: { retiring_at_secs: number } } {
+  return typeof state === "object" && "Retiring" in state;
 }
 
 function objectKindToInt(kind: ObjectKindStr): number {
@@ -251,21 +477,21 @@ function objectKindFromInt(kind: number): ObjectKindStr {
   }
 }
 
-function okJson<T>(value: T): string {
-  const envelope: RpcEnvelope<T> = { ok: value };
-  return JSON.stringify(envelope);
-}
-
-function errJson(err: unknown): string {
-  const envelope: RpcEnvelope<never> = { err: errorToPortDto(err) };
-  return JSON.stringify(envelope);
+function decodePackLocation(oidHex: string, row: SqlPackObjectRow): PackLocationDto {
+  return {
+    oid: oidHex,
+    kind: objectKindFromInt(row.kind),
+    pack_id: row.pack_id,
+    pack_offset: row.pack_offset,
+    compressed_len: row.compressed_len,
+    uncompressed_len: row.uncompressed_len,
+    delta_base: row.delta_base !== null ? bytesToHex(fromSqlBlob(row.delta_base)) : null,
+  };
 }
 
 interface HeapItem {
-  committerTime: number;
+  row: CommitRowDto;
   arrival: number;
-  oidHex: string;
-  oidBytes: Uint8Array;
 }
 
 /** Binary max-heap ordering by `(committerTime DESC, arrival ASC)` matching `sqlite_repo.rs`. */
@@ -277,8 +503,8 @@ class CommitMaxHeap {
   }
 
   private higherPriority(a: HeapItem, b: HeapItem): boolean {
-    if (a.committerTime !== b.committerTime) {
-      return a.committerTime > b.committerTime;
+    if (a.row.committer_time !== b.row.committer_time) {
+      return a.row.committer_time > b.row.committer_time;
     }
     return a.arrival < b.arrival;
   }
@@ -371,38 +597,20 @@ export class RepoDO extends DurableObject<Env> {
   }
 
   private loadRepoMeta(): HostedRepoDto | null {
-    const rows = this.ctx.storage.sql
-      .exec<{
-        did: string;
-        owner: string;
-        rkey: string;
-        name: string;
-        object_format: string;
-        visibility: string;
-        contribution_policy: string;
-        default_branch: string;
-        description: string | null;
-        created_at: number;
-      }>(
+    const row = this.ctx.storage.sql
+      .exec<RepoRow>(
         "SELECT did, owner, rkey, name, object_format, visibility, contribution_policy, default_branch, description, created_at FROM repo_meta WHERE id = 1",
       )
-      .toArray();
-    const row = rows[0];
-    if (!row) {
-      return null;
+      .toArray()[0];
+    return row ? parseRepoRow(row) : null;
+  }
+
+  private requireRepoMeta(): HostedRepoDto {
+    const meta = this.loadRepoMeta();
+    if (!meta) {
+      throw PortBridgeError.notFound("repository not found");
     }
-    return {
-      did: row.did,
-      owner: row.owner,
-      rkey: row.rkey,
-      name: row.name,
-      object_format: row.object_format as ObjectFormatStr,
-      visibility: row.visibility as VisibilityStr,
-      contribution_policy: row.contribution_policy as ContributionPolicyStr,
-      default_branch: row.default_branch,
-      description: row.description,
-      created_at_secs: row.created_at,
-    };
+    return meta;
   }
 
   private loadRefSnapshot(defaultBranch: string): RefSnapshotDto {
@@ -421,13 +629,83 @@ export class RepoDO extends DurableObject<Env> {
     };
   }
 
-  private loadHeadRaw(): { head: CommitHeadDto; commitBytes: Uint8Array } | null {
+  private loadPacks(): PackMetaDto[] {
     const rows = this.ctx.storage.sql
+      .exec<{
+        pack_id: string;
+        level: number;
+        byte_size: number;
+        object_count: number;
+        inline_bytes: ArrayBuffer | null;
+        state: string;
+        retiring_at: number | null;
+        created_at: number;
+      }>(
+        "SELECT pack_id, level, byte_size, object_count, inline_bytes, state, retiring_at, created_at FROM git_packs ORDER BY created_at ASC",
+      )
+      .toArray();
+    return rows.map((r) => {
+      let state: PackStateDto;
+      if (r.state === "active") {
+        state = "Active";
+      } else if (r.state === "retiring") {
+        state = { Retiring: { retiring_at_secs: r.retiring_at ?? 0 } };
+      } else {
+        throw PortBridgeError.corrupt(`bad pack state ${r.state}`);
+      }
+      const entry: PackMetaDto = {
+        pack_id: r.pack_id,
+        level: r.level,
+        byte_size: r.byte_size,
+        object_count: r.object_count,
+        state,
+        created_at_secs: r.created_at,
+      };
+      if (r.inline_bytes !== null) {
+        entry.inline_bytes = bytesToBase64(fromSqlBlob(r.inline_bytes));
+      }
+      return entry;
+    });
+  }
+
+  private upsertPack(pack: PackMetaDto): void {
+    const retiringAt = isRetiringPackState(pack.state)
+      ? pack.state.Retiring.retiring_at_secs
+      : null;
+    const stateStr = retiringAt !== null ? "retiring" : "active";
+    const inlineBlob = pack.inline_bytes ? toSqlBlob(base64ToBytes(pack.inline_bytes)) : null;
+    this.ctx.storage.sql.exec(
+      "INSERT OR REPLACE INTO git_packs (pack_id, level, byte_size, object_count, inline_bytes, state, retiring_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      pack.pack_id,
+      pack.level,
+      pack.byte_size,
+      pack.object_count,
+      inlineBlob,
+      stateStr,
+      retiringAt,
+      pack.created_at_secs,
+    );
+  }
+
+  private insertGitObject(loc: PackLocationDto, conflictMode: "IGNORE" | "REPLACE"): void {
+    this.ctx.storage.sql.exec(
+      `INSERT OR ${conflictMode} INTO git_objects (oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      toSqlBlob(hexToBytes(loc.oid)),
+      objectKindToInt(loc.kind),
+      loc.pack_id,
+      loc.pack_offset,
+      loc.compressed_len,
+      loc.uncompressed_len,
+      loc.delta_base !== null ? toSqlBlob(hexToBytes(loc.delta_base)) : null,
+    );
+  }
+
+  private loadHeadRaw(): { head: CommitHeadDto; commitBytes: Uint8Array } | null {
+    const row = this.ctx.storage.sql
       .exec<{ cid: string; rev: string; data_cid: string; body: ArrayBuffer }>(
         "SELECT cid, rev, data_cid, body FROM at_commit WHERE id = 1",
       )
-      .toArray();
-    const row = rows[0];
+      .toArray()[0];
     if (!row) {
       return null;
     }
@@ -455,15 +733,7 @@ export class RepoDO extends DurableObject<Env> {
     }));
   }
 
-  private decodeCommitRow(row: {
-    oid: ArrayBuffer;
-    tree_oid: ArrayBuffer;
-    parents: ArrayBuffer;
-    author_time: number;
-    committer_time: number;
-    author_line: string;
-    summary: string;
-  }): CommitRowDto {
+  private decodeCommitRow(row: SqlCommitRow): CommitRowDto {
     const oid = fromSqlBlob(row.oid);
     const treeOid = fromSqlBlob(row.tree_oid);
     const parentsBlob = fromSqlBlob(row.parents);
@@ -487,21 +757,12 @@ export class RepoDO extends DurableObject<Env> {
   }
 
   private getCommitSync(oidBytes: Uint8Array): CommitRowDto | null {
-    const rows = this.ctx.storage.sql
-      .exec<{
-        oid: ArrayBuffer;
-        tree_oid: ArrayBuffer;
-        parents: ArrayBuffer;
-        author_time: number;
-        committer_time: number;
-        author_line: string;
-        summary: string;
-      }>(
+    const row = this.ctx.storage.sql
+      .exec<SqlCommitRow>(
         "SELECT oid, tree_oid, parents, author_time, committer_time, author_line, summary FROM git_commits WHERE oid = ?",
         toSqlBlob(oidBytes),
       )
-      .toArray();
-    const row = rows[0];
+      .toArray()[0];
     return row ? this.decodeCommitRow(row) : null;
   }
 
@@ -757,33 +1018,6 @@ export class RepoDO extends DurableObject<Env> {
     }
   }
 
-  /** Marks packs as `retiring` and schedules the GC alarm. */
-  async retirePacks(packIds: string[], retiringAtSecs: number): Promise<string> {
-    try {
-      const updated = this.ctx.storage.transactionSync(() => {
-        if (!this.loadRepoMeta()) {
-          throw PortBridgeError.notFound("repository not found");
-        }
-        let count = 0;
-        for (const packId of packIds) {
-          const cursor = this.ctx.storage.sql.exec(
-            "UPDATE git_packs SET state = 'retiring', retiring_at = ? WHERE pack_id = ?",
-            retiringAtSecs,
-            packId,
-          );
-          count += cursor.rowsWritten;
-        }
-        return count;
-      });
-      if (updated > 0) {
-        await this.scheduleNextAlarm();
-      }
-      return okJson(updated);
-    } catch (err) {
-      return errJson(err);
-    }
-  }
-
   private handleCreateRepo(repo: HostedRepoDto): null {
     this.ctx.storage.transactionSync(() => {
       if (this.loadRepoMeta() !== null) {
@@ -807,21 +1041,8 @@ export class RepoDO extends DurableObject<Env> {
   }
 
   private handleUpdateRepo(patch: RepoPatchDto): HostedRepoDto {
-    const hasDescription = Object.prototype.hasOwnProperty.call(patch, "description");
     return this.ctx.storage.transactionSync(() => {
-      const current = this.loadRepoMeta();
-      if (!current) {
-        throw PortBridgeError.notFound("repository not found");
-      }
-      const next: HostedRepoDto = {
-        ...current,
-        name: patch.name ?? current.name,
-        rkey: patch.rkey ?? current.rkey,
-        default_branch: patch.default_branch ?? current.default_branch,
-        visibility: patch.visibility ?? current.visibility,
-        contribution_policy: patch.contribution_policy ?? current.contribution_policy,
-        description: hasDescription ? (patch.description ?? null) : current.description,
-      };
+      const next = mergeRepoPatch(this.requireRepoMeta(), patch);
       this.ctx.storage.sql.exec(
         "UPDATE repo_meta SET name = ?, rkey = ?, default_branch = ?, visibility = ?, contribution_policy = ?, description = ? WHERE id = 1",
         next.name,
@@ -846,10 +1067,7 @@ export class RepoDO extends DurableObject<Env> {
 
   private async handleCommitPush(txReq: PushCommitTxDto): Promise<PushCommitResultDto> {
     const result = this.ctx.storage.transactionSync(() => {
-      const meta = this.loadRepoMeta();
-      if (!meta) {
-        throw PortBridgeError.notFound("repository not found");
-      }
+      const meta = this.requireRepoMeta();
       const now = nowUnixSecs();
 
       // 1. Atomic Ref CAS verification & mutation
@@ -909,37 +1127,12 @@ export class RepoDO extends DurableObject<Env> {
 
       // 3. Packfile metadata
       if (txReq.pack !== null) {
-        const stateStr = txReq.pack.state.status === "retiring" ? "retiring" : "active";
-        const retiringAt =
-          txReq.pack.state.status === "retiring" ? txReq.pack.state.retiring_at_secs : null;
-        const inlineBlob = txReq.pack.inline_bytes_b64
-          ? toSqlBlob(base64ToBytes(txReq.pack.inline_bytes_b64))
-          : null;
-        this.ctx.storage.sql.exec(
-          "INSERT OR REPLACE INTO git_packs (pack_id, level, byte_size, object_count, inline_bytes, state, retiring_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-          txReq.pack.pack_id,
-          txReq.pack.level,
-          txReq.pack.byte_size,
-          txReq.pack.object_count,
-          inlineBlob,
-          stateStr,
-          retiringAt,
-          txReq.pack.created_at_secs,
-        );
+        this.upsertPack(txReq.pack);
       }
 
       // 4. Pack object locations
       for (const loc of txReq.objects) {
-        this.ctx.storage.sql.exec(
-          "INSERT OR IGNORE INTO git_objects (oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base) VALUES (?, ?, ?, ?, ?, ?, ?)",
-          toSqlBlob(hexToBytes(loc.oid)),
-          objectKindToInt(loc.kind),
-          loc.pack_id,
-          loc.pack_offset,
-          loc.compressed_len,
-          loc.uncompressed_len,
-          loc.delta_base !== null ? toSqlBlob(hexToBytes(loc.delta_base)) : null,
-        );
+        this.insertGitObject(loc, "IGNORE");
       }
 
       // 5. Commit-graph rows
@@ -983,7 +1176,7 @@ export class RepoDO extends DurableObject<Env> {
 
     const hasPendingPublicOutbox =
       txReq.outbox !== null && txReq.outbox.visibility === "public" && !txReq.outbox.delivered;
-    const hasRetiringPack = txReq.pack !== null && txReq.pack.state.status === "retiring";
+    const hasRetiringPack = txReq.pack !== null && isRetiringPackState(txReq.pack.state);
     if (hasPendingPublicOutbox || hasRetiringPack) {
       await this.scheduleNextAlarm();
     }
@@ -992,10 +1185,7 @@ export class RepoDO extends DurableObject<Env> {
 
   private async handleCommitRecords(txReq: RecordCommitTxDto): Promise<RecordCommitResultDto> {
     const result = this.ctx.storage.transactionSync(() => {
-      const meta = this.loadRepoMeta();
-      if (!meta) {
-        throw PortBridgeError.notFound("repository not found");
-      }
+      const meta = this.requireRepoMeta();
       this.applyRecordWrites(meta.did, txReq.writes);
       this.upsertAtCommit(txReq.at_commit);
       if (txReq.outbox !== null) {
@@ -1011,97 +1201,34 @@ export class RepoDO extends DurableObject<Env> {
   }
 
   private handleListRefs(): RefSnapshotDto {
-    const meta = this.loadRepoMeta();
-    if (!meta) {
-      throw PortBridgeError.notFound("repository not found");
-    }
-    return this.loadRefSnapshot(meta.default_branch);
+    return this.loadRefSnapshot(this.requireRepoMeta().default_branch);
   }
 
   private handleLookupObjects(oids: string[]): (PackLocationDto | null)[] {
-    if (!this.loadRepoMeta()) {
-      throw PortBridgeError.notFound("repository not found");
-    }
-    const out: (PackLocationDto | null)[] = [];
-    for (const oidHex of oids) {
-      const oidBytes = hexToBytes(oidHex);
-      const rows = this.ctx.storage.sql
-        .exec<{
-          kind: number;
-          pack_id: string;
-          pack_offset: number;
-          compressed_len: number;
-          uncompressed_len: number;
-          delta_base: ArrayBuffer | null;
-        }>(
+    this.requireRepoMeta();
+    return oids.map((oidHex) => {
+      const row = this.ctx.storage.sql
+        .exec<SqlPackObjectRow>(
           "SELECT kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base FROM git_objects WHERE oid = ?",
-          toSqlBlob(oidBytes),
+          toSqlBlob(hexToBytes(oidHex)),
         )
-        .toArray();
-      const row = rows[0];
-      if (!row) {
-        out.push(null);
-      } else {
-        out.push({
-          oid: oidHex,
-          kind: objectKindFromInt(row.kind),
-          pack_id: row.pack_id,
-          pack_offset: row.pack_offset,
-          compressed_len: row.compressed_len,
-          uncompressed_len: row.uncompressed_len,
-          delta_base: row.delta_base !== null ? bytesToHex(fromSqlBlob(row.delta_base)) : null,
-        });
-      }
-    }
-    return out;
-  }
-
-  private handleListPacks(): PackMetaDto[] {
-    if (!this.loadRepoMeta()) {
-      throw PortBridgeError.notFound("repository not found");
-    }
-    const rows = this.ctx.storage.sql
-      .exec<{
-        pack_id: string;
-        level: number;
-        byte_size: number;
-        object_count: number;
-        inline_bytes: ArrayBuffer | null;
-        state: string;
-        retiring_at: number | null;
-        created_at: number;
-      }>(
-        "SELECT pack_id, level, byte_size, object_count, inline_bytes, state, retiring_at, created_at FROM git_packs ORDER BY created_at ASC",
-      )
-      .toArray();
-    return rows.map((r) => {
-      const state: PackStateDto =
-        r.state === "retiring"
-          ? { status: "retiring", retiring_at_secs: r.retiring_at ?? 0 }
-          : { status: "active" };
-      return {
-        pack_id: r.pack_id,
-        level: r.level,
-        byte_size: r.byte_size,
-        object_count: r.object_count,
-        inline_bytes_b64: r.inline_bytes !== null ? bytesToBase64(fromSqlBlob(r.inline_bytes)) : null,
-        state,
-        created_at_secs: r.created_at,
-      };
+        .toArray()[0];
+      return row ? decodePackLocation(oidHex, row) : null;
     });
   }
 
+  private handleListPacks(): PackMetaDto[] {
+    this.requireRepoMeta();
+    return this.loadPacks();
+  }
+
   private handleGetCommit(oidHex: string): CommitRowDto | null {
-    if (!this.loadRepoMeta()) {
-      throw PortBridgeError.notFound("repository not found");
-    }
+    this.requireRepoMeta();
     return this.getCommitSync(hexToBytes(oidHex));
   }
 
   private handleQueryCommits(query: CommitGraphQueryDto): CommitGraphPageDto {
-    if (!this.loadRepoMeta()) {
-      throw PortBridgeError.notFound("repository not found");
-    }
+    this.requireRepoMeta();
     const limit = Math.max(1, Math.floor(query.limit));
     const cursorHex = query.cursor ?? null;
 
@@ -1109,45 +1236,29 @@ export class RepoDO extends DurableObject<Env> {
       const heap = new CommitMaxHeap();
       const visited = new Set<string>();
       let arrival = 0;
-      const tipBytes = hexToBytes(query.tip);
-      const first = this.getCommitSync(tipBytes);
+      const first = this.getCommitSync(hexToBytes(query.tip));
       if (first !== null) {
         visited.add(first.oid);
         arrival += 1;
-        heap.push({
-          committerTime: first.committer_time,
-          arrival,
-          oidHex: first.oid,
-          oidBytes: tipBytes,
-        });
+        heap.push({ row: first, arrival });
       }
 
       let pastCursor = cursorHex === null;
       const collected: CommitRowDto[] = [];
       while (heap.size > 0) {
-        const next = heap.pop()!;
-        const row = this.getCommitSync(next.oidBytes);
-        if (!row) {
-          continue;
-        }
+        const { row } = heap.pop()!;
         for (const pHex of row.parents) {
           if (!visited.has(pHex)) {
             visited.add(pHex);
-            const pBytes = hexToBytes(pHex);
-            const pRow = this.getCommitSync(pBytes);
+            const pRow = this.getCommitSync(hexToBytes(pHex));
             if (pRow) {
               arrival += 1;
-              heap.push({
-                committerTime: pRow.committer_time,
-                arrival,
-                oidHex: pRow.oid,
-                oidBytes: pBytes,
-              });
+              heap.push({ row: pRow, arrival });
             }
           }
         }
         if (!pastCursor) {
-          if (cursorHex === next.oidHex) {
+          if (cursorHex === row.oid) {
             pastCursor = true;
           }
           continue;
@@ -1158,26 +1269,12 @@ export class RepoDO extends DurableObject<Env> {
         }
       }
 
-      const hasMore = collected.length > limit;
-      if (hasMore) {
-        collected.length = limit;
-      }
-      return {
-        commits: collected,
-        next_cursor: hasMore ? (collected[collected.length - 1]?.oid ?? null) : null,
-      };
+      const page = paginateLimitPlusOne(collected, limit, (c) => c.oid);
+      return { commits: page.items, next_cursor: page.nextCursor };
     }
 
     const rows = this.ctx.storage.sql
-      .exec<{
-        oid: ArrayBuffer;
-        tree_oid: ArrayBuffer;
-        parents: ArrayBuffer;
-        author_time: number;
-        committer_time: number;
-        author_line: string;
-        summary: string;
-      }>(
+      .exec<SqlCommitRow>(
         "SELECT oid, tree_oid, parents, author_time, committer_time, author_line, summary FROM git_commits ORDER BY committer_time DESC, oid ASC",
       )
       .toArray();
@@ -1197,25 +1294,18 @@ export class RepoDO extends DurableObject<Env> {
         break;
       }
     }
-    const hasMore = collected.length > limit;
-    if (hasMore) {
-      collected.length = limit;
-    }
-    return {
-      commits: collected,
-      next_cursor: hasMore ? (collected[collected.length - 1]?.oid ?? null) : null,
-    };
+    const page = paginateLimitPlusOne(collected, limit, (c) => c.oid);
+    return { commits: page.items, next_cursor: page.nextCursor };
   }
 
   private handleGetRecord(collection: string, rkey: string): StoredRecordDto | null {
-    const rows = this.ctx.storage.sql
+    const row = this.ctx.storage.sql
       .exec<{ cid: string; body: ArrayBuffer }>(
         "SELECT cid, body FROM at_records WHERE collection = ? AND rkey = ?",
         collection,
         rkey,
       )
-      .toArray();
-    const row = rows[0];
+      .toArray()[0];
     if (!row) {
       return null;
     }
@@ -1249,12 +1339,12 @@ export class RepoDO extends DurableObject<Env> {
   }
 
   private handleCollections(): string[] {
-    const rows = this.ctx.storage.sql
+    return this.ctx.storage.sql
       .exec<{ collection: string }>(
         "SELECT DISTINCT collection FROM at_records ORDER BY collection ASC",
       )
-      .toArray();
-    return rows.map((r) => r.collection);
+      .toArray()
+      .map((r) => r.collection);
   }
 
   private handleHead(): SignedAtCommitDto | null {
@@ -1273,20 +1363,17 @@ export class RepoDO extends DurableObject<Env> {
     if (!raw) {
       return null;
     }
-    const records: CarRecordInput[] = this.loadAllRecords();
-    const carBytes = wasmBuildCar(
+    const carBytes = build_car(
       raw.head.cid,
       raw.commitBytes,
-      JSON.stringify(records),
-      pathFilter ?? undefined,
+      JSON.stringify(this.loadAllRecords()),
+      pathFilter,
     );
     return bytesToBase64(carBytes);
   }
 
   private handleRegisterBlob(blob: StoredBlobMetaDto): void {
-    if (!this.loadRepoMeta()) {
-      throw PortBridgeError.notFound("repository not found");
-    }
+    this.requireRepoMeta();
     this.ctx.storage.sql.exec(
       "INSERT OR REPLACE INTO blobs (cid, mime_type, size, rev, created_at) VALUES (?, ?, ?, ?, ?)",
       blob.cid,
@@ -1298,13 +1385,12 @@ export class RepoDO extends DurableObject<Env> {
   }
 
   private handleGetBlobMeta(cid: string): StoredBlobMetaDto | null {
-    const rows = this.ctx.storage.sql
+    const row = this.ctx.storage.sql
       .exec<{ mime_type: string; size: number; rev: string | null; created_at: number }>(
         "SELECT mime_type, size, rev, created_at FROM blobs WHERE cid = ?",
         cid,
       )
-      .toArray();
-    const row = rows[0];
+      .toArray()[0];
     if (!row) {
       return null;
     }
@@ -1322,9 +1408,7 @@ export class RepoDO extends DurableObject<Env> {
     cursor: string | null,
     limit: number,
   ): BlobListPageDto {
-    if (!this.loadRepoMeta()) {
-      throw PortBridgeError.notFound("repository not found");
-    }
+    this.requireRepoMeta();
     const limitN = Math.max(1, Math.floor(limit));
     const rows = this.ctx.storage.sql
       .exec<{ cid: string }>(
@@ -1336,49 +1420,23 @@ export class RepoDO extends DurableObject<Env> {
         limitN + 1,
       )
       .toArray();
-    const cids = rows.map((r) => r.cid);
-    const hasMore = cids.length > limitN;
-    if (hasMore) {
-      cids.length = limitN;
-    }
-    return {
-      cids,
-      next_cursor: hasMore ? (cids[cids.length - 1] ?? null) : null,
-    };
+    const page = paginateLimitPlusOne(
+      rows.map((r) => r.cid),
+      limitN,
+      (cid) => cid,
+    );
+    return { cids: page.items, next_cursor: page.nextCursor };
   }
 
   private handleAdmitJti(issuer: string, jti: string, expiresMicros: number): boolean {
     return this.ctx.storage.transactionSync(() => {
-      if (!this.loadRepoMeta()) {
-        throw PortBridgeError.notFound("repository not found");
-      }
-      const now = nowUnixMicros();
-      this.ctx.storage.sql.exec("DELETE FROM jti_seen WHERE expires_micros <= ?", now);
-      const existing = this.ctx.storage.sql
-        .exec<{ one: number }>(
-          "SELECT 1 AS one FROM jti_seen WHERE issuer = ? AND jti = ?",
-          issuer,
-          jti,
-        )
-        .toArray();
-      if (existing.length > 0) {
-        return false;
-      }
-      this.ctx.storage.sql.exec(
-        "INSERT INTO jti_seen (issuer, jti, expires_micros) VALUES (?, ?, ?)",
-        issuer,
-        jti,
-        expiresMicros,
-      );
-      return true;
+      this.requireRepoMeta();
+      return admitJtiInTable(this.ctx.storage.sql, "jti_seen", issuer, jti, expiresMicros);
     });
   }
 
   private handleSocialStanding(actor: string): SocialStandingDto {
-    const meta = this.loadRepoMeta();
-    if (!meta) {
-      throw PortBridgeError.notFound("repository not found");
-    }
+    const meta = this.requireRepoMeta();
     let role: RepoRoleStr = "stranger";
     if (meta.owner === actor) {
       role = "owner";
@@ -1401,14 +1459,13 @@ export class RepoDO extends DurableObject<Env> {
   }
 
   private handleGetSocialEntry(collection: string, rkey: string): SocialIndexEntryDto | null {
-    const rows = this.ctx.storage.sql
+    const row = this.ctx.storage.sql
       .exec<{ author: string; parent: string | null; erased: number }>(
         "SELECT author, parent, erased FROM social_index WHERE collection = ? AND rkey = ?",
         collection,
         rkey,
       )
-      .toArray();
-    const row = rows[0];
+      .toArray()[0];
     if (!row) {
       return null;
     }
@@ -1438,9 +1495,7 @@ export class RepoDO extends DurableObject<Env> {
   }
 
   private handleListPrivateOps(since: string | null, limit: number): PrivateOpsPageDto {
-    if (!this.loadRepoMeta()) {
-      throw PortBridgeError.notFound("repository not found");
-    }
+    this.requireRepoMeta();
     const limitN = Math.max(1, Math.floor(limit));
     const rows = this.ctx.storage.sql
       .exec<{ rev: string; frame: ArrayBuffer; created_at: number }>(
@@ -1455,20 +1510,12 @@ export class RepoDO extends DurableObject<Env> {
       frame_b64: bytesToBase64(fromSqlBlob(r.frame)),
       created_at_secs: r.created_at,
     }));
-    const hasMore = ops.length > limitN;
-    if (hasMore) {
-      ops.length = limitN;
-    }
-    return {
-      ops,
-      next_cursor: hasMore ? (ops[ops.length - 1]?.rev ?? null) : null,
-    };
+    const page = paginateLimitPlusOne(ops, limitN, (op) => op.rev);
+    return { ops: page.items, next_cursor: page.nextCursor };
   }
 
   private async handleScheduleCompaction(delaySecs: number): Promise<void> {
-    if (!this.loadRepoMeta()) {
-      throw PortBridgeError.notFound("repository not found");
-    }
+    this.requireRepoMeta();
     const at = nowUnixSecs() + Math.max(0, Math.floor(delaySecs));
     this.ctx.storage.sql.exec(
       "INSERT OR REPLACE INTO compaction_schedule (id, scheduled_at) VALUES (1, ?)",
@@ -1508,9 +1555,7 @@ export class RepoDO extends DurableObject<Env> {
   }
 
   private handleMarkOutboxDelivered(rev: string): void {
-    if (!this.loadRepoMeta()) {
-      throw PortBridgeError.notFound("repository not found");
-    }
+    this.requireRepoMeta();
     this.ctx.storage.sql.exec("UPDATE outbox SET delivered = 1 WHERE rev = ?", rev);
   }
 
@@ -1520,9 +1565,7 @@ export class RepoDO extends DurableObject<Env> {
 
   private handleUpsertLease(lease: SpaceLeaseDto): SpaceLeaseDto {
     return this.ctx.storage.transactionSync(() => {
-      if (!this.loadRepoMeta()) {
-        throw PortBridgeError.notFound("repository not found");
-      }
+      this.requireRepoMeta();
       const counterRow = this.ctx.storage.sql
         .exec<{ version: number }>("SELECT version FROM lease_counter WHERE id = 1")
         .toArray()[0];
@@ -1557,9 +1600,7 @@ export class RepoDO extends DurableObject<Env> {
   }
 
   private handleListLeases(): SpaceLeaseDto[] {
-    if (!this.loadRepoMeta()) {
-      throw PortBridgeError.notFound("repository not found");
-    }
+    this.requireRepoMeta();
     const rows = this.ctx.storage.sql
       .exec<{
         indexer_did: string;
@@ -1582,9 +1623,7 @@ export class RepoDO extends DurableObject<Env> {
 
   private handleRevokeExpiredLeases(nowSecs: number): number {
     return this.ctx.storage.transactionSync(() => {
-      if (!this.loadRepoMeta()) {
-        throw PortBridgeError.notFound("repository not found");
-      }
+      this.requireRepoMeta();
       const cursor = this.ctx.storage.sql.exec(
         "DELETE FROM private_leases WHERE expires_at <= ?",
         nowSecs,
@@ -1605,10 +1644,7 @@ export class RepoDO extends DurableObject<Env> {
   }
 
   private handleGetImportState(): ImportStateDto | null {
-    const meta = this.loadRepoMeta();
-    if (!meta) {
-      throw PortBridgeError.notFound("repository not found");
-    }
+    const meta = this.requireRepoMeta();
     const row = this.ctx.storage.sql
       .exec<{
         source_url: string;
@@ -1630,9 +1666,7 @@ export class RepoDO extends DurableObject<Env> {
   }
 
   private handlePutImportState(state: ImportStateDto): void {
-    if (!this.loadRepoMeta()) {
-      throw PortBridgeError.notFound("repository not found");
-    }
+    this.requireRepoMeta();
     this.ctx.storage.sql.exec(
       "INSERT OR REPLACE INTO import_state (id, source_url, status, message, updated_at) VALUES (1, ?, ?, ?, ?)",
       state.source_url,
@@ -1643,10 +1677,7 @@ export class RepoDO extends DurableObject<Env> {
   }
 
   private handleGetHandover(): HandoverRecordDto | null {
-    const meta = this.loadRepoMeta();
-    if (!meta) {
-      throw PortBridgeError.notFound("repository not found");
-    }
+    const meta = this.requireRepoMeta();
     const row = this.ctx.storage.sql
       .exec<{
         target_knot: string;
@@ -1672,9 +1703,7 @@ export class RepoDO extends DurableObject<Env> {
   }
 
   private handlePutHandover(record: HandoverRecordDto): void {
-    if (!this.loadRepoMeta()) {
-      throw PortBridgeError.notFound("repository not found");
-    }
+    this.requireRepoMeta();
     this.ctx.storage.sql.exec(
       "INSERT OR REPLACE INTO handover_state (id, target_knot, target_url, phase, token_hash, updated_at) VALUES (1, ?, ?, ?, ?, ?)",
       record.target_knot,
@@ -1687,48 +1716,20 @@ export class RepoDO extends DurableObject<Env> {
 
   private async handleApplyCompaction(swapTx: CompactionSwapTxDto): Promise<void> {
     this.ctx.storage.transactionSync(() => {
-      if (!this.loadRepoMeta()) {
-        throw PortBridgeError.notFound("repository not found");
-      }
+      this.requireRepoMeta();
 
       // 1. Insert the new consolidated L1 pack metadata row.
-      const pack = swapTx.new_pack;
-      const stateStr = pack.state.status === "retiring" ? "retiring" : "active";
-      const packRetiringAt =
-        pack.state.status === "retiring" ? pack.state.retiring_at_secs : null;
-      const inlineBlob = pack.inline_bytes_b64
-        ? toSqlBlob(base64ToBytes(pack.inline_bytes_b64))
-        : null;
-      this.ctx.storage.sql.exec(
-        "INSERT OR REPLACE INTO git_packs (pack_id, level, byte_size, object_count, inline_bytes, state, retiring_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        pack.pack_id,
-        pack.level,
-        pack.byte_size,
-        pack.object_count,
-        inlineBlob,
-        stateStr,
-        packRetiringAt,
-        pack.created_at_secs,
-      );
+      this.upsertPack(swapTx.new_pack);
 
       // 2. Re-point every surviving reachable object to the new L1 pack.
       for (const loc of swapTx.new_objects) {
-        this.ctx.storage.sql.exec(
-          "INSERT OR REPLACE INTO git_objects (oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base) VALUES (?, ?, ?, ?, ?, ?, ?)",
-          toSqlBlob(hexToBytes(loc.oid)),
-          objectKindToInt(loc.kind),
-          loc.pack_id,
-          loc.pack_offset,
-          loc.compressed_len,
-          loc.uncompressed_len,
-          loc.delta_base !== null ? toSqlBlob(hexToBytes(loc.delta_base)) : null,
-        );
+        this.insertGitObject(loc, "REPLACE");
       }
 
       // 3. Prune unreachable object rows still pointing to retired packs, and
       //    mark superseded packs `retiring` with grace timestamp.
       for (const retireId of swapTx.retire_pack_ids) {
-        if (retireId === pack.pack_id) {
+        if (retireId === swapTx.new_pack.pack_id) {
           continue;
         }
         this.ctx.storage.sql.exec("DELETE FROM git_objects WHERE pack_id = ?", retireId);
@@ -1746,15 +1747,13 @@ export class RepoDO extends DurableObject<Env> {
       this.ctx.storage.sql.exec("DELETE FROM compaction_schedule WHERE id = 1");
     });
 
-    if (swapTx.retire_pack_ids.length > 0 || swapTx.new_pack.state.status === "retiring") {
+    if (swapTx.retire_pack_ids.length > 0 || isRetiringPackState(swapTx.new_pack.state)) {
       await this.scheduleNextAlarm();
     }
   }
 
   private handleStorageUsage(): StorageUsageDto {
-    if (!this.loadRepoMeta()) {
-      throw PortBridgeError.notFound("repository not found");
-    }
+    this.requireRepoMeta();
     const packBytes =
       this.ctx.storage.sql
         .exec<{ total: number }>(
@@ -1777,9 +1776,7 @@ export class RepoDO extends DurableObject<Env> {
   }
 
   private handleRecordLfsObject(oid: string, size: number): void {
-    if (!this.loadRepoMeta()) {
-      throw PortBridgeError.notFound("repository not found");
-    }
+    this.requireRepoMeta();
     this.ctx.storage.sql.exec(
       "INSERT OR REPLACE INTO lfs_objects (oid, size, created_at) VALUES (?, ?, ?)",
       oid,
@@ -1789,95 +1786,29 @@ export class RepoDO extends DurableObject<Env> {
   }
 
   private handleDeleteLfsObject(oid: string): void {
-    if (!this.loadRepoMeta()) {
-      throw PortBridgeError.notFound("repository not found");
-    }
+    this.requireRepoMeta();
     this.ctx.storage.sql.exec("DELETE FROM lfs_objects WHERE oid = ?", oid);
   }
 
   private handleExportGitSnapshot(): RepoGitSnapshotDto {
     return this.ctx.storage.transactionSync(() => {
-      const meta = this.loadRepoMeta();
-      if (!meta) {
-        throw PortBridgeError.notFound("repository not found");
-      }
-
+      const meta = this.requireRepoMeta();
       const refSnapshot = this.loadRefSnapshot(meta.default_branch);
-
-      const packRows = this.ctx.storage.sql
-        .exec<{
-          pack_id: string;
-          level: number;
-          byte_size: number;
-          object_count: number;
-          inline_bytes: ArrayBuffer | null;
-          state: string;
-          retiring_at: number | null;
-          created_at: number;
-        }>(
-          "SELECT pack_id, level, byte_size, object_count, inline_bytes, state, retiring_at, created_at FROM git_packs ORDER BY created_at ASC",
-        )
-        .toArray();
-      const packs: SnapshotPackMetaDto[] = packRows.map((r) => {
-        let state: SnapshotPackStateDto;
-        if (r.state === "active") {
-          state = "Active";
-        } else if (r.state === "retiring") {
-          state = { Retiring: { retiring_at_secs: r.retiring_at ?? 0 } };
-        } else {
-          throw PortBridgeError.corrupt(`bad pack state ${r.state}`);
-        }
-        const entry: SnapshotPackMetaDto = {
-          pack_id: r.pack_id,
-          level: r.level,
-          byte_size: r.byte_size,
-          object_count: r.object_count,
-          state,
-          created_at_secs: r.created_at,
-        };
-        if (r.inline_bytes !== null) {
-          entry.inline_bytes = bytesToBase64(fromSqlBlob(r.inline_bytes));
-        }
-        return entry;
-      });
+      const packs = this.loadPacks();
 
       const objectRows = this.ctx.storage.sql
-        .exec<{
-          oid: ArrayBuffer;
-          kind: number;
-          pack_id: string;
-          pack_offset: number;
-          compressed_len: number;
-          uncompressed_len: number;
-          delta_base: ArrayBuffer | null;
-        }>(
+        .exec<SqlPackObjectRow & { oid: ArrayBuffer }>(
           "SELECT oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base FROM git_objects ORDER BY pack_id ASC, pack_offset ASC",
         )
         .toArray();
-      const objects: PackLocationDto[] = objectRows.map((r) => ({
-        oid: bytesToHex(fromSqlBlob(r.oid)),
-        kind: objectKindFromInt(r.kind),
-        pack_id: r.pack_id,
-        pack_offset: r.pack_offset,
-        compressed_len: r.compressed_len,
-        uncompressed_len: r.uncompressed_len,
-        delta_base: r.delta_base !== null ? bytesToHex(fromSqlBlob(r.delta_base)) : null,
-      }));
+      const objects = objectRows.map((r) => decodePackLocation(bytesToHex(fromSqlBlob(r.oid)), r));
 
       const commitRows = this.ctx.storage.sql
-        .exec<{
-          oid: ArrayBuffer;
-          tree_oid: ArrayBuffer;
-          parents: ArrayBuffer;
-          author_time: number;
-          committer_time: number;
-          author_line: string;
-          summary: string;
-        }>(
+        .exec<SqlCommitRow>(
           "SELECT oid, tree_oid, parents, author_time, committer_time, author_line, summary FROM git_commits ORDER BY committer_time DESC, oid ASC",
         )
         .toArray();
-      const commits: CommitRowDto[] = commitRows.map((r) => this.decodeCommitRow(r));
+      const commits = commitRows.map((r) => this.decodeCommitRow(r));
 
       return {
         object_format: meta.object_format,

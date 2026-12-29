@@ -1,26 +1,20 @@
 import { DurableObject } from "cloudflare:workers";
-import { base64ToBytes, bytesToBase64, fromSqlBlob, toSqlBlob } from "./encoding.js";
-import { PortBridgeError, errorToPortDto } from "./errors.js";
-import type {
-  BlockRecordDto,
-  ContributionPolicyStr,
-  FirehoseFrameDto,
-  HostedRepoDto,
-  InviteCodeRecordDto,
-  KeyReservationDto,
-  MemberRecordDto,
-  NotifyRegistrationDto,
-  ObjectFormatStr,
-  RepoListPageDto,
-  RepoPatchDto,
-  RpcEnvelope,
-  VisibilityStr,
-} from "./types.js";
 import {
-  wasmMakeErrorFrame,
-  wasmMakeInfoFrame,
-  wasmParseFirehoseCursor,
-  wasmStampFirehoseFrame,
+  admitJtiInTable,
+  mergeRepoPatch,
+  nowUnixSecs,
+  paginateLimitPlusOne,
+  parseRepoRow,
+  type RepoRow,
+} from "./do-util.js";
+import { base64ToBytes, bytesToBase64, fromSqlBlob, toSqlBlob } from "./encoding.js";
+import { PortBridgeError, errJson, okJson } from "./errors.js";
+import type { HostedRepoDto, RepoPatchDto } from "./types.js";
+import {
+  make_error_frame,
+  make_info_frame,
+  parse_firehose_cursor,
+  stamp_firehose_frame,
 } from "./wasm-runtime.js";
 
 const SCHEMA_STATEMENTS: readonly string[] = [
@@ -109,50 +103,82 @@ interface WsAttachment {
   lastSeq: number;
 }
 
-type RepoRow = {
+interface RepoListPageDto {
+  repos: HostedRepoDto[];
+  next_cursor: string | null;
+}
+
+interface InviteCodeRecordDto {
+  code: string;
+  created_by: string;
+  created_at: number;
+  expires_at?: number | null;
+  max_uses: number;
+  uses: number;
+  revoked: boolean;
+}
+
+type InviteCodeRow = {
+  code: string;
+  created_by: string;
+  created_at: number;
+  expires_at: number | null;
+  max_uses: number;
+  uses: number;
+  revoked: number;
+};
+
+type MemberRecordDto = {
   did: string;
-  owner: string;
-  rkey: string;
-  name: string;
-  object_format: string;
-  visibility: string;
-  contribution_policy: string;
-  default_branch: string;
-  description: string | null;
+  invited_by: string | null;
   created_at: number;
 };
 
-function parseRepoRow(row: RepoRow): HostedRepoDto {
+type BlockRecordDto = {
+  did: string;
+  reason: string | null;
+  created_at: number;
+};
+
+type KeyReservationDto = {
+  repo_did: string;
+  owner: string;
+  rkey: string;
+  signing_key_multibase: string;
+  expires_at: number;
+};
+
+type NotifyRegistrationDto = {
+  service: string;
+  endpoint: string;
+  token_hash?: string | null;
+  registered_at: number;
+};
+
+interface FirehoseFrameDto {
+  seq: number;
+  repo_did: string;
+  rev: string;
+  bytes_b64: string;
+}
+
+function parseInviteCodeRow(row: InviteCodeRow): InviteCodeRecordDto {
   return {
-    did: row.did,
-    owner: row.owner,
-    rkey: row.rkey,
-    name: row.name,
-    object_format: row.object_format as ObjectFormatStr,
-    visibility: row.visibility as VisibilityStr,
-    contribution_policy: row.contribution_policy as ContributionPolicyStr,
-    default_branch: row.default_branch,
-    description: row.description,
-    created_at_secs: row.created_at,
+    code: row.code,
+    created_by: row.created_by,
+    created_at: row.created_at,
+    expires_at: row.expires_at,
+    max_uses: Math.max(0, row.max_uses),
+    uses: Math.max(0, row.uses),
+    revoked: row.revoked !== 0,
   };
 }
 
-function nowUnixSecs(): number {
-  return Math.floor(Date.now() / 1000);
-}
-
-function nowUnixMicros(): number {
-  return Date.now() * 1000;
-}
-
-function okJson<T>(value: T): string {
-  const envelope: RpcEnvelope<T> = { ok: value };
-  return JSON.stringify(envelope);
-}
-
-function errJson(err: unknown): string {
-  const envelope: RpcEnvelope<never> = { err: errorToPortDto(err) };
-  return JSON.stringify(envelope);
+function badRequest(message: string): Response {
+  return Response.json(
+    { error: "InvalidRequest", message },
+    { status: 400, headers: { "Access-Control-Allow-Origin": "*" } },
+  );
 }
 
 /**
@@ -253,7 +279,11 @@ export class FirehoseDO extends DurableObject<Env> {
           return okJson(this.handleIsDeleted((payload as { did: string }).did));
         case "admitKnotJti": {
           const p = payload as { issuer: string; jti: string; expires_micros: number };
-          return okJson(this.handleAdmitKnotJti(p.issuer, p.jti, p.expires_micros));
+          return okJson(
+            this.ctx.storage.transactionSync(() =>
+              admitJtiInTable(this.ctx.storage.sql, "knot_jti", p.issuer, p.jti, p.expires_micros),
+            ),
+          );
         }
         case "createInviteCode":
           this.handleCreateInviteCode(payload as InviteCodeRecordDto);
@@ -289,11 +319,11 @@ export class FirehoseDO extends DurableObject<Env> {
           return okJson(null);
         case "takeReservation": {
           const p = payload as { repo_did: string; owner: string; now: number };
-          return okJson(this.handleTakeReservation(p.repo_did, p.owner, p.now));
+          return okJson(this.queryReservation(p.repo_did, p.now, p.owner));
         }
         case "getReservation": {
           const p = payload as { repo_did: string; now: number };
-          return okJson(this.handleGetReservation(p.repo_did, p.now));
+          return okJson(this.queryReservation(p.repo_did, p.now));
         }
         case "registerNotify":
           return okJson(this.handleRegisterNotify(payload as NotifyRegistrationDto));
@@ -385,15 +415,8 @@ export class FirehoseDO extends DurableObject<Env> {
         limitN + 1,
       )
       .toArray();
-    const repos = rows.map(parseRepoRow);
-    const hasMore = repos.length > limitN;
-    if (hasMore) {
-      repos.length = limitN;
-    }
-    return {
-      repos,
-      next_cursor: hasMore ? (repos[repos.length - 1]?.did ?? null) : null,
-    };
+    const page = paginateLimitPlusOne(rows.map(parseRepoRow), limitN, (r) => r.did);
+    return { repos: page.items, next_cursor: page.nextCursor };
   }
 
   private handleRegisterRepo(repo: HostedRepoDto): void {
@@ -423,21 +446,12 @@ export class FirehoseDO extends DurableObject<Env> {
   }
 
   private handleUpdateRepo(did: string, patch: RepoPatchDto): HostedRepoDto {
-    const hasDescription = Object.prototype.hasOwnProperty.call(patch, "description");
     return this.ctx.storage.transactionSync(() => {
       const current = this.getRepoSync(did);
       if (!current) {
         throw PortBridgeError.notFound(did);
       }
-      const next: HostedRepoDto = {
-        ...current,
-        name: patch.name ?? current.name,
-        rkey: patch.rkey ?? current.rkey,
-        default_branch: patch.default_branch ?? current.default_branch,
-        visibility: patch.visibility ?? current.visibility,
-        contribution_policy: patch.contribution_policy ?? current.contribution_policy,
-        description: hasDescription ? (patch.description ?? null) : current.description,
-      };
+      const next = mergeRepoPatch(current, patch);
       this.ctx.storage.sql.exec(
         "UPDATE repos SET name = ?, rkey = ?, default_branch = ?, visibility = ?, contribution_policy = ?, description = ? WHERE did = ?",
         next.name,
@@ -473,30 +487,6 @@ export class FirehoseDO extends DurableObject<Env> {
     return rows.length > 0;
   }
 
-  private handleAdmitKnotJti(issuer: string, jti: string, expiresMicros: number): boolean {
-    return this.ctx.storage.transactionSync(() => {
-      const now = nowUnixMicros();
-      this.ctx.storage.sql.exec("DELETE FROM knot_jti WHERE expires_micros <= ?", now);
-      const existing = this.ctx.storage.sql
-        .exec<{ one: number }>(
-          "SELECT 1 AS one FROM knot_jti WHERE issuer = ? AND jti = ?",
-          issuer,
-          jti,
-        )
-        .toArray();
-      if (existing.length > 0) {
-        return false;
-      }
-      this.ctx.storage.sql.exec(
-        "INSERT INTO knot_jti (issuer, jti, expires_micros) VALUES (?, ?, ?)",
-        issuer,
-        jti,
-        expiresMicros,
-      );
-      return true;
-    });
-  }
-
   // -------------------------------------------------------------------------
   // Milestone 3 RegistryStore RPC methods
   // -------------------------------------------------------------------------
@@ -521,15 +511,7 @@ export class FirehoseDO extends DurableObject<Env> {
   ): InviteCodeRecordDto {
     return this.ctx.storage.transactionSync(() => {
       const row = this.ctx.storage.sql
-        .exec<{
-          code: string;
-          created_by: string;
-          created_at: number;
-          expires_at: number | null;
-          max_uses: number;
-          uses: number;
-          revoked: number;
-        }>(
+        .exec<InviteCodeRow>(
           "SELECT code, created_by, created_at, expires_at, max_uses, uses, revoked FROM invite_codes WHERE code = ?",
           code,
         )
@@ -539,62 +521,36 @@ export class FirehoseDO extends DurableObject<Env> {
         throw PortBridgeError.notFound("invite code not found");
       }
 
-      const maxUses = Math.max(0, row.max_uses);
-      const uses = Math.max(0, row.uses);
-      const revoked = row.revoked !== 0;
-      const expired = row.expires_at !== null && row.expires_at <= nowSecs;
-      if (revoked || expired || uses >= maxUses) {
+      const invite = parseInviteCodeRow(row);
+      const expired = invite.expires_at != null && invite.expires_at <= nowSecs;
+      if (invite.revoked || expired || invite.uses >= invite.max_uses) {
         throw PortBridgeError.notFound("invite code expired, revoked, or exhausted");
       }
 
-      const newUses = uses + 1;
+      const newUses = invite.uses + 1;
       this.ctx.storage.sql.exec(
         "UPDATE invite_codes SET uses = ? WHERE code = ?",
         newUses,
-        row.code,
+        invite.code,
       );
       this.ctx.storage.sql.exec(
         "INSERT OR IGNORE INTO members (did, invited_by, created_at) VALUES (?, ?, ?)",
         redeemedBy,
-        row.created_by,
+        invite.created_by,
         nowSecs,
       );
 
-      return {
-        code: row.code,
-        created_by: row.created_by,
-        created_at: row.created_at,
-        expires_at: row.expires_at,
-        max_uses: maxUses,
-        uses: newUses,
-        revoked,
-      };
+      return { ...invite, uses: newUses };
     });
   }
 
   private handleListInviteCodes(): InviteCodeRecordDto[] {
-    const rows = this.ctx.storage.sql
-      .exec<{
-        code: string;
-        created_by: string;
-        created_at: number;
-        expires_at: number | null;
-        max_uses: number;
-        uses: number;
-        revoked: number;
-      }>(
+    return this.ctx.storage.sql
+      .exec<InviteCodeRow>(
         "SELECT code, created_by, created_at, expires_at, max_uses, uses, revoked FROM invite_codes ORDER BY created_at DESC, code ASC",
       )
-      .toArray();
-    return rows.map((r) => ({
-      code: r.code,
-      created_by: r.created_by,
-      created_at: r.created_at,
-      expires_at: r.expires_at,
-      max_uses: Math.max(0, r.max_uses),
-      uses: Math.max(0, r.uses),
-      revoked: r.revoked !== 0,
-    }));
+      .toArray()
+      .map(parseInviteCodeRow);
   }
 
   private handleAddMember(member: MemberRecordDto): void {
@@ -618,16 +574,11 @@ export class FirehoseDO extends DurableObject<Env> {
   }
 
   private handleListMembers(): MemberRecordDto[] {
-    const rows = this.ctx.storage.sql
-      .exec<{ did: string; invited_by: string | null; created_at: number }>(
+    return this.ctx.storage.sql
+      .exec<MemberRecordDto>(
         "SELECT did, invited_by, created_at FROM members ORDER BY created_at ASC, did ASC",
       )
       .toArray();
-    return rows.map((r) => ({
-      did: r.did,
-      invited_by: r.invited_by,
-      created_at: r.created_at,
-    }));
   }
 
   private handleBlockAccount(record: BlockRecordDto): void {
@@ -651,16 +602,11 @@ export class FirehoseDO extends DurableObject<Env> {
   }
 
   private handleListBlocked(): BlockRecordDto[] {
-    const rows = this.ctx.storage.sql
-      .exec<{ did: string; reason: string | null; created_at: number }>(
+    return this.ctx.storage.sql
+      .exec<BlockRecordDto>(
         "SELECT did, reason, created_at FROM blocked_accounts ORDER BY created_at DESC, did ASC",
       )
       .toArray();
-    return rows.map((r) => ({
-      did: r.did,
-      reason: r.reason,
-      created_at: r.created_at,
-    }));
   }
 
   private handlePutReservation(reservation: KeyReservationDto): void {
@@ -696,50 +642,15 @@ export class FirehoseDO extends DurableObject<Env> {
     });
   }
 
-  private handleTakeReservation(
+  private queryReservation(
     repoDid: string,
-    owner: string,
     nowSecs: number,
+    takeOwner?: string,
   ): KeyReservationDto | null {
     return this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec("DELETE FROM key_reservations WHERE expires_at <= ?", nowSecs);
       const row = this.ctx.storage.sql
-        .exec<{
-          repo_did: string;
-          owner: string;
-          rkey: string;
-          signing_key_multibase: string;
-          expires_at: number;
-        }>(
-          "SELECT repo_did, owner, rkey, signing_key_multibase, expires_at FROM key_reservations WHERE repo_did = ?",
-          repoDid,
-        )
-        .toArray()[0];
-      if (!row || row.owner !== owner) {
-        return null;
-      }
-      this.ctx.storage.sql.exec("DELETE FROM key_reservations WHERE repo_did = ?", repoDid);
-      return {
-        repo_did: row.repo_did,
-        owner: row.owner,
-        rkey: row.rkey,
-        signing_key_multibase: row.signing_key_multibase,
-        expires_at: row.expires_at,
-      };
-    });
-  }
-
-  private handleGetReservation(repoDid: string, nowSecs: number): KeyReservationDto | null {
-    return this.ctx.storage.transactionSync(() => {
-      this.ctx.storage.sql.exec("DELETE FROM key_reservations WHERE expires_at <= ?", nowSecs);
-      const row = this.ctx.storage.sql
-        .exec<{
-          repo_did: string;
-          owner: string;
-          rkey: string;
-          signing_key_multibase: string;
-          expires_at: number;
-        }>(
+        .exec<KeyReservationDto>(
           "SELECT repo_did, owner, rkey, signing_key_multibase, expires_at FROM key_reservations WHERE repo_did = ?",
           repoDid,
         )
@@ -747,13 +658,13 @@ export class FirehoseDO extends DurableObject<Env> {
       if (!row) {
         return null;
       }
-      return {
-        repo_did: row.repo_did,
-        owner: row.owner,
-        rkey: row.rkey,
-        signing_key_multibase: row.signing_key_multibase,
-        expires_at: row.expires_at,
-      };
+      if (takeOwner !== undefined) {
+        if (row.owner !== takeOwner) {
+          return null;
+        }
+        this.ctx.storage.sql.exec("DELETE FROM key_reservations WHERE repo_did = ?", repoDid);
+      }
+      return row;
     });
   }
 
@@ -784,35 +695,13 @@ export class FirehoseDO extends DurableObject<Env> {
   }
 
   private handleListNotifyTargets(service: string | null): NotifyRegistrationDto[] {
-    const rows =
-      service !== null
-        ? this.ctx.storage.sql
-            .exec<{
-              service: string;
-              endpoint: string;
-              token_hash: string | null;
-              registered_at: number;
-            }>(
-              "SELECT service, endpoint, token_hash, registered_at FROM notify_targets WHERE service = ? ORDER BY registered_at ASC, endpoint ASC",
-              service,
-            )
-            .toArray()
-        : this.ctx.storage.sql
-            .exec<{
-              service: string;
-              endpoint: string;
-              token_hash: string | null;
-              registered_at: number;
-            }>(
-              "SELECT service, endpoint, token_hash, registered_at FROM notify_targets ORDER BY service ASC, registered_at ASC, endpoint ASC",
-            )
-            .toArray();
-    return rows.map((r) => ({
-      service: r.service,
-      endpoint: r.endpoint,
-      token_hash: r.token_hash,
-      registered_at: r.registered_at,
-    }));
+    return this.ctx.storage.sql
+      .exec<NotifyRegistrationDto>(
+        "SELECT service, endpoint, token_hash, registered_at FROM notify_targets WHERE (? IS NULL OR service = ?) ORDER BY service ASC, registered_at ASC, endpoint ASC",
+        service,
+        service,
+      )
+      .toArray();
   }
 
   private handleOwnerStorageBytes(owner: string): number {
@@ -871,7 +760,7 @@ export class FirehoseDO extends DurableObject<Env> {
       const cutoff = Math.max(0, now - DEFAULT_RETENTION_SECS);
       this.ctx.storage.sql.exec("DELETE FROM firehose_frames WHERE created_at < ?", cutoff);
 
-      const stamped = wasmStampFirehoseFrame(frameBytes, BigInt(seq));
+      const stamped = stamp_firehose_frame(frameBytes, BigInt(seq));
       this.ctx.storage.sql.exec(
         "UPDATE firehose_frames SET bytes = ? WHERE seq = ?",
         toSqlBlob(stamped),
@@ -910,33 +799,16 @@ export class FirehoseDO extends DurableObject<Env> {
     const url = new URL(request.url);
     const upgradeHeader = request.headers.get("Upgrade");
     if (!upgradeHeader || upgradeHeader.toLowerCase() !== "websocket") {
-      return Response.json(
-        {
-          error: "InvalidRequest",
-          message: "com.atproto.sync.subscribeRepos requires a WebSocket upgrade",
-        },
-        {
-          status: 400,
-          headers: { "Access-Control-Allow-Origin": "*" },
-        },
-      );
+      return badRequest("com.atproto.sync.subscribeRepos requires a WebSocket upgrade");
     }
 
-    const rawCursor = url.searchParams.get("cursor") ?? undefined;
     let cursor: number | null = null;
     try {
-      const parsed = wasmParseFirehoseCursor(rawCursor);
+      const parsed = parse_firehose_cursor(url.searchParams.get("cursor"));
       cursor = parsed !== undefined ? Number(parsed) : null;
     } catch (err) {
-      return Response.json(
-        {
-          error: "InvalidRequest",
-          message: err instanceof Error ? err.message : "cursor must be a non-negative integer",
-        },
-        {
-          status: 400,
-          headers: { "Access-Control-Allow-Origin": "*" },
-        },
+      return badRequest(
+        err instanceof Error ? err.message : "cursor must be a non-negative integer",
       );
     }
 
@@ -951,7 +823,7 @@ export class FirehoseDO extends DurableObject<Env> {
     const latest = this.latestSeqSync();
     if (cursor !== null) {
       if (cursor > latest) {
-        const errFrame = wasmMakeErrorFrame(
+        const errFrame = make_error_frame(
           "FutureCursor",
           `cursor ${cursor} is ahead of latest sequence ${latest}`,
         );
@@ -963,7 +835,7 @@ export class FirehoseDO extends DurableObject<Env> {
 
       const oldest = this.oldestSeqSync();
       if (oldest !== null && cursor < Math.max(0, oldest - 1)) {
-        const infoFrame = wasmMakeInfoFrame(
+        const infoFrame = make_info_frame(
           "OutdatedCursor",
           `requested cursor ${cursor} is older than earliest retained sequence ${oldest}`,
         );
@@ -974,8 +846,7 @@ export class FirehoseDO extends DurableObject<Env> {
       while (true) {
         const batch = this.replayRawSync(lastSeq, WS_REPLAY_BATCH_SIZE);
         for (const frame of batch) {
-          const stamped = wasmStampFirehoseFrame(frame.bytes, BigInt(frame.seq));
-          server.send(stamped);
+          server.send(frame.bytes);
           lastSeq = frame.seq;
         }
         if (batch.length < WS_REPLAY_BATCH_SIZE) {
@@ -991,15 +862,6 @@ export class FirehoseDO extends DurableObject<Env> {
       status: 101,
       webSocket: client,
     });
-  }
-
-  override async webSocketMessage(
-    ws: WebSocket,
-    message: string | ArrayBuffer,
-  ): Promise<void> {
-    if (typeof message === "string" && message === "ping") {
-      ws.send("pong");
-    }
   }
 
   override async webSocketClose(

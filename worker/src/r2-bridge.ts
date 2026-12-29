@@ -1,6 +1,7 @@
+import { bytesToHex } from "./encoding.js";
 import { PortBridgeError } from "./errors.js";
 
-export interface ObjectMetaDto {
+interface ObjectMetaDto {
   key: string;
   size: number;
   etag: string | null;
@@ -14,7 +15,7 @@ export interface PutOptionsDto {
   if_not_exists?: boolean;
 }
 
-export interface ListPageDto {
+interface ListPageDto {
   objects: ObjectMetaDto[];
   next_cursor: string | null;
 }
@@ -27,13 +28,13 @@ export interface PresignRequestDto {
   content_length?: number | null;
 }
 
-export interface PresignedUrlDto {
+interface PresignedUrlDto {
   url: string;
   headers: [string, string][];
   expires_at_secs: number;
 }
 
-export interface R2PresignCredentials {
+interface R2PresignCredentials {
   accountId: string;
   accessKeyId: string;
   secretAccessKey: string;
@@ -76,7 +77,7 @@ export function extractR2PresignCredentials(env: {
 }
 
 /** RFC 3986 URI encoding required by AWS SigV4 (unreserved: A-Z a-z 0-9 - _ . ~). */
-export function encodeRfc3986(value: string): string {
+function encodeRfc3986(value: string): string {
   return encodeURIComponent(value).replace(
     /[!'()*]/g,
     (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
@@ -92,17 +93,9 @@ function encodeS3Path(bucket: string, key: string): string {
   return `/${encodeRfc3986(bucket)}/${encodedKey}`;
 }
 
-function toHex(bytes: Uint8Array): string {
-  let out = "";
-  for (const b of bytes) {
-    out += b.toString(16).padStart(2, "0");
-  }
-  return out;
-}
-
 async function sha256Hex(input: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", TEXT_ENCODER.encode(input));
-  return toHex(new Uint8Array(digest));
+  return bytesToHex(new Uint8Array(digest));
 }
 
 async function hmacSha256(key: BufferSource, message: string): Promise<Uint8Array> {
@@ -118,17 +111,8 @@ async function hmacSha256(key: BufferSource, message: string): Promise<Uint8Arra
 }
 
 function formatAmzDate(date: Date): { amzDate: string; dateStamp: string } {
-  const yyyy = date.getUTCFullYear().toString().padStart(4, "0");
-  const mm = (date.getUTCMonth() + 1).toString().padStart(2, "0");
-  const dd = date.getUTCDate().toString().padStart(2, "0");
-  const hh = date.getUTCHours().toString().padStart(2, "0");
-  const min = date.getUTCMinutes().toString().padStart(2, "0");
-  const ss = date.getUTCSeconds().toString().padStart(2, "0");
-  const dateStamp = `${yyyy}${mm}${dd}`;
-  return {
-    dateStamp,
-    amzDate: `${dateStamp}T${hh}${min}${ss}Z`,
-  };
+  const amzDate = date.toISOString().replace(/[:-]|\.\d{3}/g, "");
+  return { amzDate, dateStamp: amzDate.slice(0, 8) };
 }
 
 /**
@@ -188,7 +172,7 @@ export async function presignR2Url(
   const kRegion = await hmacSha256(kDate, region);
   const kService = await hmacSha256(kRegion, service);
   const kSigning = await hmacSha256(kService, "aws4_request");
-  const signature = toHex(await hmacSha256(kSigning, stringToSign));
+  const signature = bytesToHex(await hmacSha256(kSigning, stringToSign));
 
   const url = `${origin.protocol}//${host}${canonicalUri}?${canonicalQueryString}&X-Amz-Signature=${signature}`;
   const headers: [string, string][] = [];

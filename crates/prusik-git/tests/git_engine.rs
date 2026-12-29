@@ -9,18 +9,18 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use flate2::Compression;
-use flate2::write::ZlibEncoder;
+use flate2::write::{GzEncoder, ZlibEncoder};
 use prusik_git::{
     CompactionPolicy, DeepenSpec, FetchFilter, GitError, PACK_MAGIC, PACK_VERSION,
-    PackBuildRequest, PackHasher, PackObjectReader, PktLine, ReceiveCaps, RefClassification,
-    RefStatus, RemoteAuth, RemoteProtocol, SidebandChannel, UploadPackRequest, V2FetchResponseOpts,
+    PackBuildRequest, PackHasher, PackObjectReader, PktLine, RefClassification, RefStatus,
+    RemoteProtocol, SidebandChannel, UploadPackRequest, V2FetchResponseOpts,
     advertise_receive_pack, advertise_upload_pack_v1, advertise_upload_pack_v2, ancestry_reaches,
     ancestry_reaches_with_reader, build_pack, coalesce_ranges, compact_packs, compress_entry,
     compute_object_oid, discover_remote_refs, empty_pack, encode_copy_insert_delta,
     encode_entry_header, encode_ofs_delta_offset, fetch_remote_pack, format_ls_refs_response,
     format_receive_pack_report, format_v1_upload_pack_acks_only, format_v1_upload_pack_response,
-    format_v2_error, format_v2_fetch_acks_only, format_v2_fetch_response, ingest_pack,
-    is_protocol_v2, is_public_ref, is_reserved_ref, pack_object_key, parse_pkt_lines,
+    format_v2_error, format_v2_fetch_acks_only, format_v2_fetch_response, gunzip_bounded,
+    ingest_pack, is_protocol_v2, is_public_ref, is_reserved_ref, pack_object_key, parse_pkt_lines,
     parse_receive_pack_request, parse_sideband, parse_upload_pack_request, should_compact,
     unpack_pack, verify_connectivity, write_band, write_band_chunks, write_data, write_delim,
     write_flush, write_pack_from_objects, write_response_end, write_str,
@@ -29,8 +29,9 @@ use prusik_ports::{
     BlobListPage, BoxFuture, CommitGraphPage, CommitGraphQuery, CommitHead, CommitRow, HostedRepo,
     HttpClient, HttpRequest, HttpResponse, ListPage, ListRecordsQuery, ObjectMeta, ObjectStore,
     OutboxEntry, PackLocation, PackMeta, PackState, PortError, PrivateOpsPage, PushCommitResult,
-    PushCommitTx, PutOptions, RecordCommitResult, RecordCommitTx, RefSnapshot, RepoMetaStore,
-    RepoPatch, SignedAtCommit, SocialIndexEntry, SocialStanding, StoredBlobMeta, StoredRecord,
+    PushCommitTx, PutOptions, ReceivePackCaps, RecordCommitResult, RecordCommitTx, RefSnapshot,
+    RemoteSyncAuth, RepoMetaStore, RepoPatch, SignedAtCommit, SocialIndexEntry, SocialStanding,
+    StoredBlobMeta, StoredRecord,
 };
 use prusik_types::{
     AccountDid, BlobCid, BranchName, ObjectFormat, ObjectKind, Oid, PackLimitExceeded, PackLimits,
@@ -974,9 +975,9 @@ fn receive_pack_request_parsing_push_options_reserved_refs_and_report_status() {
     assert_eq!(band2, b"push accepted\n");
 
     // Plain non-sideband report-status formatting.
-    let plain_caps = ReceiveCaps {
+    let plain_caps = ReceivePackCaps {
         report_status: true,
-        ..ReceiveCaps::default()
+        ..ReceivePackCaps::default()
     };
     let plain = format_receive_pack_report(
         Err("checksum mismatch"),
@@ -2064,6 +2065,8 @@ fn reserved_ref_namespaces_and_explicit_ls_refs_keep_visibility() {
         "refs/hidden/secret",
         "refs/atproto",
         "refs/atproto/head",
+        "refs/knot",
+        "refs/knot/internal",
     ] {
         assert!(is_reserved_ref(reserved), "{reserved} must be reserved");
         assert!(!is_public_ref(reserved), "{reserved} must not be public");
@@ -2993,7 +2996,9 @@ fn run_remote_v2_roundtrip(format: ObjectFormat) {
         });
 
         let url = url::Url::parse("https://git.example.com/org/repo.git/").unwrap();
-        let auth = RemoteAuth::Bearer("secret-token-123".to_string());
+        let auth = RemoteSyncAuth::Bearer {
+            token: "secret-token-123".to_string(),
+        };
         assert!(!format!("{auth:?}").contains("secret-token-123"));
 
         let discovery = discover_remote_refs(&client, &url, &auth).await.unwrap();
@@ -3110,8 +3115,8 @@ fn run_remote_v1_roundtrip(format: ObjectFormat, sideband: bool) {
         });
 
         let url = url::Url::parse("https://alice:s3cr3t@legacy.example.com/team/app").unwrap();
-        let auth = RemoteAuth::Basic {
-            user: "alice".to_string(),
+        let auth = RemoteSyncAuth::Basic {
+            username: "alice".to_string(),
             password: "s3cr3t".to_string(),
         };
         assert!(!format!("{auth:?}").contains("s3cr3t"));
@@ -3186,7 +3191,7 @@ fn remote_empty_repos_handled_cleanly_in_v2_and_v1() {
             });
 
             let url = url::Url::parse("https://git.example.com/org/empty").unwrap();
-            let disc_v2 = discover_remote_refs(&v2_client, &url, &RemoteAuth::None)
+            let disc_v2 = discover_remote_refs(&v2_client, &url, &RemoteSyncAuth::None)
                 .await
                 .unwrap();
             assert_eq!(disc_v2.protocol, RemoteProtocol::V2);
@@ -3200,7 +3205,7 @@ fn remote_empty_repos_handled_cleanly_in_v2_and_v1() {
             let pack_v2 = fetch_remote_pack(
                 &v2_client,
                 &url,
-                &RemoteAuth::None,
+                &RemoteSyncAuth::None,
                 &disc_v2,
                 &disc_v2.want_oids(),
                 &[],
@@ -3221,7 +3226,7 @@ fn remote_empty_repos_handled_cleanly_in_v2_and_v1() {
                     None,
                 ))
             });
-            let disc_v1 = discover_remote_refs(&v1_client, &url, &RemoteAuth::None)
+            let disc_v1 = discover_remote_refs(&v1_client, &url, &RemoteSyncAuth::None)
                 .await
                 .unwrap();
             assert_eq!(disc_v1.protocol, RemoteProtocol::V1);
@@ -3235,7 +3240,7 @@ fn remote_empty_repos_handled_cleanly_in_v2_and_v1() {
             let pack_v1 = fetch_remote_pack(
                 &v1_client,
                 &url,
-                &RemoteAuth::None,
+                &RemoteSyncAuth::None,
                 &disc_v1,
                 &[],
                 &[],
@@ -3275,7 +3280,7 @@ fn remote_fetch_enforces_pack_limit_and_surfaces_errors_and_ssrf() {
                 other => panic!("unexpected {other:?}"),
             }
         });
-        let disc_v2 = discover_remote_refs(&oversized_v2, &url, &RemoteAuth::None)
+        let disc_v2 = discover_remote_refs(&oversized_v2, &url, &RemoteSyncAuth::None)
             .await
             .unwrap();
         let tiny_limits = PackLimits {
@@ -3285,7 +3290,7 @@ fn remote_fetch_enforces_pack_limit_and_surfaces_errors_and_ssrf() {
         let err = fetch_remote_pack(
             &oversized_v2,
             &url,
-            &RemoteAuth::None,
+            &RemoteSyncAuth::None,
             &disc_v2,
             &[commit2_oid],
             &[],
@@ -3320,13 +3325,13 @@ fn remote_fetch_enforces_pack_limit_and_surfaces_errors_and_ssrf() {
                 &v1_big,
             ))
         });
-        let disc_v1 = discover_remote_refs(&oversized_v1, &url, &RemoteAuth::None)
+        let disc_v1 = discover_remote_refs(&oversized_v1, &url, &RemoteSyncAuth::None)
             .await
             .unwrap();
         let err = fetch_remote_pack(
             &oversized_v1,
             &url,
-            &RemoteAuth::None,
+            &RemoteSyncAuth::None,
             &disc_v1,
             &[commit2_oid],
             &[],
@@ -3356,7 +3361,7 @@ fn remote_fetch_enforces_pack_limit_and_surfaces_errors_and_ssrf() {
         let err = fetch_remote_pack(
             &v2_sideband_err,
             &url,
-            &RemoteAuth::None,
+            &RemoteSyncAuth::None,
             &disc_v2,
             &[commit2_oid],
             &[],
@@ -3375,7 +3380,7 @@ fn remote_fetch_enforces_pack_limit_and_surfaces_errors_and_ssrf() {
         let err = fetch_remote_pack(
             &v2_err_pkt,
             &url,
-            &RemoteAuth::None,
+            &RemoteSyncAuth::None,
             &disc_v2,
             &[commit2_oid],
             &[],
@@ -3404,7 +3409,7 @@ fn remote_fetch_enforces_pack_limit_and_surfaces_errors_and_ssrf() {
         let err = fetch_remote_pack(
             &v1_sideband_err,
             &url,
-            &RemoteAuth::None,
+            &RemoteSyncAuth::None,
             &disc_v1,
             &[commit2_oid],
             &[],
@@ -3422,7 +3427,7 @@ fn remote_fetch_enforces_pack_limit_and_surfaces_errors_and_ssrf() {
         let ssrf_client =
             MockHttpClient::new(|req| Err(PortError::BlockedHost(req.url.to_string())));
         let blocked_url = url::Url::parse("http://169.254.169.254/latest/meta-data").unwrap();
-        let err = discover_remote_refs(&ssrf_client, &blocked_url, &RemoteAuth::None)
+        let err = discover_remote_refs(&ssrf_client, &blocked_url, &RemoteSyncAuth::None)
             .await
             .unwrap_err();
         assert!(matches!(err, GitError::Port(PortError::BlockedHost(_))));
@@ -3431,13 +3436,33 @@ fn remote_fetch_enforces_pack_limit_and_surfaces_errors_and_ssrf() {
         //    call.
         let file_url = url::Url::parse("file:///etc/passwd").unwrap();
         assert!(matches!(
-            discover_remote_refs(&ssrf_client, &file_url, &RemoteAuth::None).await,
+            discover_remote_refs(&ssrf_client, &file_url, &RemoteSyncAuth::None).await,
             Err(GitError::Protocol(_))
         ));
         let query_url = url::Url::parse("https://git.example.com/org/repo?foo=bar").unwrap();
         assert!(matches!(
-            discover_remote_refs(&ssrf_client, &query_url, &RemoteAuth::None).await,
+            discover_remote_refs(&ssrf_client, &query_url, &RemoteSyncAuth::None).await,
             Err(GitError::Protocol(_))
         ));
     });
+}
+
+#[test]
+fn gunzip_bounded_decompresses_and_rejects_bombs_and_garbage() {
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(b"hello prusik gzip").unwrap();
+    let gz = enc.finish().unwrap();
+
+    assert_eq!(gunzip_bounded(&gz, 64).unwrap(), b"hello prusik gzip");
+    assert!(matches!(
+        gunzip_bounded(&gz, 10),
+        Err(GitError::LimitExceeded(PackLimitExceeded::PackBytes {
+            limit: 10,
+            ..
+        }))
+    ));
+    assert!(matches!(
+        gunzip_bounded(b"not-valid-gzip", 64),
+        Err(GitError::Protocol(_))
+    ));
 }

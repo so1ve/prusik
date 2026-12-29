@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use prusik_ports::{RefSnapshot, RefUpdate};
+use prusik_ports::{ReceivePackCaps, RefSnapshot, RefUpdate};
 use prusik_types::{ObjectFormat, Oid, RefName, RefTransition};
 
 use crate::error::GitError;
@@ -25,26 +25,13 @@ pub fn is_protocol_v2(git_protocol_header: Option<&str>) -> bool {
     git_protocol_header.is_some_and(|hdr| hdr.split(':').any(|token| token.trim() == "version=2"))
 }
 
-fn reserved_namespace(name: &str) -> Option<&'static str> {
-    let rest = name.strip_prefix("refs/")?;
-    let segment = rest.split('/').next()?;
-    match segment {
-        "cobs" => Some("refs/cobs"),
-        "cob-checkpoints" => Some("refs/cob-checkpoints"),
-        "hidden" => Some("refs/hidden"),
-        "atproto" => Some("refs/atproto"),
-        "tngl" => Some("refs/tngl"),
-        _ => None,
-    }
-}
-
 /// Returns `true` for knot-reserved internal namespaces (`refs/tngl`,
-/// `refs/cobs`, `refs/cob-checkpoints`, `refs/hidden`, `refs/atproto`) matching
-/// exact top-level segments after `refs/` (both `refs/<ns>` and
-/// `refs/<ns>/...`), while permitting public branches such as
+/// `refs/cobs`, `refs/cob-checkpoints`, `refs/hidden`, `refs/atproto`,
+/// `refs/knot`) matching exact top-level segments after `refs/` (both
+/// `refs/<ns>` and `refs/<ns>/...`), while permitting public branches such as
 /// `refs/heads/hidden`.
 pub fn is_reserved_ref(name: &str) -> bool {
-    reserved_namespace(name).is_some()
+    RefName::reserved_namespace_str(name).is_some()
 }
 
 /// Returns `true` if `name` is a public ref visible in Smart HTTP
@@ -668,7 +655,7 @@ pub fn format_ls_refs_response(
         .any(|p| p == "refs/cobs" || p.starts_with("refs/cobs/"));
 
     for (name, &oid) in &refs.refs {
-        let visible = match reserved_namespace(name.as_str()) {
+        let visible = match name.reserved_namespace() {
             None => name.as_str().starts_with("refs/"),
             Some("refs/tngl") => allow_tngl,
             Some("refs/cobs") => allow_cobs,
@@ -897,33 +884,6 @@ fn write_v1_shallow_preamble(out: &mut Vec<u8>, shallow: &[Oid], unshallow: &[Oi
     }
 }
 
-/// Capabilities parsed from the first `git-receive-pack` command line.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[allow(clippy::struct_excessive_bools)]
-pub struct ReceiveCaps {
-    pub report_status: bool,
-    pub report_status_v2: bool,
-    pub side_band: bool,
-    pub side_band_64k: bool,
-    pub quiet: bool,
-    pub atomic: bool,
-    pub push_options: bool,
-    pub delete_refs: bool,
-    pub ofs_delta: bool,
-    pub object_format: Option<ObjectFormat>,
-    pub agent: Option<String>,
-}
-
-impl ReceiveCaps {
-    pub const fn uses_sideband(&self) -> bool {
-        self.side_band_64k || self.side_band
-    }
-
-    pub const fn wants_report(&self) -> bool {
-        self.report_status || self.report_status_v2
-    }
-}
-
 /// Classification of a target ref name in a `git-receive-pack` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefClassification {
@@ -983,7 +943,7 @@ impl ReceiveCommand {
 pub struct ReceivePackRequest<'a> {
     pub shallow: Vec<Oid>,
     pub commands: Vec<ReceiveCommand>,
-    pub caps: ReceiveCaps,
+    pub caps: ReceivePackCaps,
     pub push_options: Vec<String>,
     pub pack: &'a [u8],
 }
@@ -1025,7 +985,7 @@ pub fn parse_receive_pack_request(
         GitError::Protocol("missing flush packet after receive-pack commands".into())
     })?;
 
-    let mut caps = ReceiveCaps::default();
+    let mut caps = ReceivePackCaps::default();
     let mut commands = Vec::with_capacity(raw_commands.len());
 
     for (index, &line) in raw_commands.iter().enumerate() {
@@ -1065,7 +1025,7 @@ pub fn parse_receive_pack_request(
         let old = parse_typed_oid(old_hex, expected_format)?;
         let new = parse_typed_oid(new_hex, expected_format)?;
         let classification = match RefName::new(raw_ref) {
-            Ok(name) if is_reserved_ref(name.as_str()) => RefClassification::Reserved(name),
+            Ok(name) if name.is_reserved() => RefClassification::Reserved(name),
             Ok(name) => RefClassification::Public(name),
             Err(_) => RefClassification::Invalid(raw_ref.to_string()),
         };
@@ -1119,12 +1079,12 @@ pub fn parse_receive_pack_request(
 fn parse_receive_caps(
     cap_bytes: &[u8],
     expected_format: ObjectFormat,
-) -> Result<ReceiveCaps, GitError> {
+) -> Result<ReceivePackCaps, GitError> {
     let text = trim_lf(
         std::str::from_utf8(cap_bytes)
             .map_err(|_| GitError::Protocol("non-UTF-8 receive-pack capabilities".into()))?,
     );
-    let mut caps = ReceiveCaps::default();
+    let mut caps = ReceivePackCaps::default();
     for token in text.split_whitespace() {
         match token {
             "report-status" => caps.report_status = true,
@@ -1189,7 +1149,7 @@ impl RefStatus {
 pub fn format_receive_pack_report(
     unpack_result: Result<(), &str>,
     ref_statuses: &[RefStatus],
-    caps: &ReceiveCaps,
+    caps: &ReceivePackCaps,
     progress_messages: &[String],
 ) -> Vec<u8> {
     let mut report = Vec::new();

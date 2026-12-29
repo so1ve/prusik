@@ -6,14 +6,13 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use percent_encoding::percent_decode_str;
 use prusik_git::{
-    RemoteAuth, RemoteDiscovery, discover_remote_refs, fetch_remote_pack, ingest_pack,
-    pack_object_key,
+    RemoteDiscovery, discover_remote_refs, fetch_remote_pack, ingest_pack, pack_object_key,
 };
 use prusik_ports::{
     Clock, CommitRow, Entropy, FirehoseHub, HostedRepo, HttpClient, ImportState, ObjectStore,
-    PackLocation, PackMeta, PackState, PortError, PushCommitTx, PutOptions, RecordWrite,
-    RecordWriteKind, RefSnapshot, RefUpdate, RegistryStore, RemoteSyncAuth, RemoteSyncKind,
-    RemoteSyncRequest, RepoMetaStore, RepoPatch, Signer, SwapCondition,
+    PackLocation, PackMeta, PortError, PushCommitTx, PutOptions, RecordWrite, RecordWriteKind,
+    RefSnapshot, RefUpdate, RegistryStore, RemoteSyncAuth, RemoteSyncKind, RemoteSyncRequest,
+    RepoMetaStore, RepoPatch, Signer, SwapCondition,
 };
 use prusik_social::{ManifestSource, RefsRecord, git_refs_collection};
 use prusik_types::{
@@ -27,21 +26,21 @@ use crate::KnotService;
 use crate::governance::url_is_https_or_loopback;
 use crate::http_types::{CoreError, CoreRequest, CoreResponse, CoreResult};
 
-pub(crate) const GET_IMPORT_STATUS_NSID: &str = "org.tangled.repo.getImportStatus";
+pub const GET_IMPORT_STATUS_NSID: &str = "org.tangled.repo.getImportStatus";
 
 const GENERIC_IMPORT_REASON: &str =
     "the import from the source didn't finish; the repo owner can see details";
 const PRIVATE_FORK_SOURCE_PREFIX: &str = "private-fork:";
 
 /// Validated source plan prepared before creating a repository.
-pub(crate) enum PreparedSource {
+pub enum PreparedSource {
     LocalFork {
         source_repo: HostedRepo,
         is_private_source: bool,
     },
     RemoteGit {
         clean_url: Url,
-        auth: RemoteAuth,
+        auth: RemoteSyncAuth,
         kind: RemoteSyncKind,
         is_authenticated: bool,
         prefetched: Option<RemoteDiscovery>,
@@ -52,7 +51,7 @@ fn has_userinfo(url: &Url) -> bool {
     !url.username().is_empty() || url.password().is_some()
 }
 
-fn extract_external_credentials(uri: &Url) -> CoreResult<(Url, RemoteAuth, bool)> {
+fn extract_external_credentials(uri: &Url) -> CoreResult<(Url, RemoteSyncAuth, bool)> {
     if !url_is_https_or_loopback(uri) {
         return Err(CoreError::new(WireError::invalid_request(
             "external source must be an https URL",
@@ -66,10 +65,10 @@ fn extract_external_credentials(uri: &Url) -> CoreResult<(Url, RemoteAuth, bool)
 
     let mut clean = uri.clone();
     if !has_userinfo(uri) {
-        return Ok((clean, RemoteAuth::None, false));
+        return Ok((clean, RemoteSyncAuth::None, false));
     }
 
-    let user = percent_decode_str(uri.username())
+    let username = percent_decode_str(uri.username())
         .decode_utf8()
         .map_err(|_| {
             CoreError::new(WireError::invalid_request(
@@ -77,7 +76,7 @@ fn extract_external_credentials(uri: &Url) -> CoreResult<(Url, RemoteAuth, bool)
             ))
         })?
         .into_owned();
-    if user.contains(':') {
+    if username.contains(':') {
         return Err(CoreError::new(WireError::invalid_request(
             "external source Basic auth username cannot contain ':'",
         )));
@@ -95,20 +94,7 @@ fn extract_external_credentials(uri: &Url) -> CoreResult<(Url, RemoteAuth, bool)
     };
     let _ = clean.set_username("");
     let _ = clean.set_password(None);
-    Ok((clean, RemoteAuth::Basic { user, password }, true))
-}
-
-fn remote_auth_to_sync(auth: &RemoteAuth) -> RemoteSyncAuth {
-    match auth {
-        RemoteAuth::None => RemoteSyncAuth::None,
-        RemoteAuth::Bearer(token) => RemoteSyncAuth::Bearer {
-            token: token.clone(),
-        },
-        RemoteAuth::Basic { user, password } => RemoteSyncAuth::Basic {
-            username: user.clone(),
-            password: password.clone(),
-        },
-    }
+    Ok((clean, RemoteSyncAuth::Basic { username, password }, true))
 }
 
 impl<O, M, R, F, H, C, E, S> KnotService<O, M, R, F, H, C, E, S>
@@ -174,7 +160,7 @@ where
                     Ok((
                         PreparedSource::RemoteGit {
                             clean_url: url,
-                            auth: RemoteAuth::None,
+                            auth: RemoteSyncAuth::None,
                             kind: RemoteSyncKind::Fork,
                             is_authenticated: false,
                             prefetched: None,
@@ -410,7 +396,7 @@ where
         &self,
         dest: &HostedRepo,
         clean_url: &Url,
-        auth: &RemoteAuth,
+        auth: &RemoteSyncAuth,
         kind: RemoteSyncKind,
         prefetched: Option<RemoteDiscovery>,
     ) -> CoreResult<()> {
@@ -422,7 +408,7 @@ where
                 source_url: clean_url.as_str().to_owned(),
                 kind,
                 object_format: Some(dest.object_format),
-                auth: remote_auth_to_sync(auth),
+                auth: auth.clone(),
                 ref_prefixes: vec![
                     "HEAD".to_owned(),
                     "refs/heads/".to_owned(),
@@ -445,15 +431,12 @@ where
                         .collect();
                     let (pack_meta, objects, commits) = match summary.pack {
                         Some(p) => (
-                            Some(PackMeta {
-                                pack_id: p.pack_id,
-                                level: 0,
-                                byte_size: p.byte_size,
-                                object_count: p.object_count,
-                                inline_bytes: None,
-                                state: PackState::Active,
-                                created_at_secs: self.clock.now_unix_seconds(),
-                            }),
+                            Some(self.make_active_pack_meta(
+                                p.pack_id,
+                                p.byte_size,
+                                p.object_count,
+                                None,
+                            )),
                             p.objects,
                             p.commits,
                         ),
@@ -569,15 +552,8 @@ where
                 .await?;
             None
         };
-        let pack_meta = PackMeta {
-            pack_id,
-            level: 0,
-            byte_size,
-            object_count: ingested.object_count,
-            inline_bytes,
-            state: PackState::Active,
-            created_at_secs: self.clock.now_unix_seconds(),
-        };
+        let pack_meta =
+            self.make_active_pack_meta(pack_id, byte_size, ingested.object_count, inline_bytes);
 
         self.commit_imported_state(
             dest,
@@ -656,7 +632,7 @@ where
                     commits,
                     record_writes: writes,
                     at_commit: Some(prepared.signed),
-                    outbox: prepared.outbox.clone(),
+                    outbox: prepared.notify.outbox.clone(),
                 },
             )
             .await?;
@@ -669,32 +645,13 @@ where
             let _ = self.registry.update_repo(&dest.did, patch).await;
         }
 
-        if dest.visibility == Visibility::Public
-            && let Some(outbox) = prepared.outbox.as_ref()
-        {
-            self.try_deliver_public_outbox(outbox).await;
-        } else if dest.visibility == Visibility::Private {
-            self.notify_private_write(
-                &dest.did,
-                prepared.rev,
-                prepared.prev_rev,
-                &prepared.ops,
-                &prepared.car_bytes,
-            )
+        self.deliver_commit_notifications(&dest.did, dest.visibility, &prepared.notify)
             .await;
-        }
         Ok(())
     }
 
     /// `GET /xrpc/org.tangled.repo.getImportStatus?repo=<RepoDid>`
-    pub(crate) async fn handle_get_import_status(&self, req: &CoreRequest) -> CoreResponse {
-        match self.get_import_status_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn get_import_status_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn get_import_status(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let raw = req
             .query_param("repo")
             .filter(|s| !s.is_empty())

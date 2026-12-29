@@ -292,17 +292,3 @@ pub fn verify_swap_cid(uri: &str, expected: RecordCid, current: RecordCid) -> So
     }
     Ok(())
 }
-
-/// Combined validator rejecting `swapCommit`, parsing `swapRecord`, and
-/// verifying `current_cid`.
-pub fn evaluate_swap(
-    uri: &str,
-    swap_record: Option<&Value>,
-    swap_commit: Option<&Value>,
-    current_cid: RecordCid,
-) -> SocialResult<RecordCid> {
-    reject_swap_commit(swap_commit)?;
-    let expected = require_swap_record(swap_record)?;
-    verify_swap_cid(uri, expected, current_cid)?;
-    Ok(expected)
-}

@@ -15,25 +15,16 @@ export type PortErrorCode =
   | "internal";
 
 export type PortErrorDto =
-  | { code: "not_found"; message: string }
-  | { code: "already_exists"; message: string }
-  | { code: "cas_conflict"; message: string }
+  | { code: Exclude<PortErrorCode, "invalid_swap" | "too_large">; message: string }
   | { code: "invalid_swap"; uri: string; current_cid: string; message: string }
-  | { code: "invalid_input"; message: string }
-  | { code: "quota_exceeded"; message: string }
-  | { code: "unauthorized"; message: string }
-  | { code: "unavailable"; message: string }
-  | { code: "timeout"; message: string }
-  | { code: "blocked_host"; message: string }
-  | { code: "too_large"; limit: number }
-  | { code: "unsupported"; message: string }
-  | { code: "corrupt"; message: string }
-  | { code: "internal"; message: string };
+  | { code: "too_large"; limit: number };
+
+export type RpcEnvelope<T> = { ok: T } | { err: PortErrorDto };
 
 /**
  * Typed error whose own properties (`code`, `message`, `limit`, `uri`,
  * `current_cid`) match `crates/prusik-wasm/src/bridge.rs::js_to_port_error`
- * and `crates/prusik-wasm/src/dto.rs::PortErrorDto`.
+ * and `prusik_ports::PortError`.
  */
 export class PortBridgeError extends Error {
   readonly code: PortErrorCode;
@@ -98,6 +89,10 @@ export class PortBridgeError extends Error {
     return new PortBridgeError("invalid_input", message);
   }
 
+  static unauthorized(message: string): PortBridgeError {
+    return new PortBridgeError("unauthorized", message);
+  }
+
   static blockedHost(host: string): PortBridgeError {
     return new PortBridgeError("blocked_host", `blocked non-public host: ${host}`);
   }
@@ -121,10 +116,6 @@ export class PortBridgeError extends Error {
   static corrupt(message: string): PortBridgeError {
     return new PortBridgeError("corrupt", message);
   }
-
-  static internal(message: string): PortBridgeError {
-    return new PortBridgeError("internal", message);
-  }
 }
 
 export function errorToPortDto(err: unknown): PortErrorDto {
@@ -139,4 +130,14 @@ export function errorToPortDto(err: unknown): PortErrorDto {
     return { code: "already_exists", message };
   }
   return { code: "internal", message };
+}
+
+export function okJson<T>(value: T): string {
+  const envelope: RpcEnvelope<T> = { ok: value };
+  return JSON.stringify(envelope);
+}
+
+export function errJson(err: unknown): string {
+  const envelope: RpcEnvelope<never> = { err: errorToPortDto(err) };
+  return JSON.stringify(envelope);
 }

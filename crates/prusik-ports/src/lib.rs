@@ -17,6 +17,7 @@ pub mod object_store;
 pub mod registry;
 pub mod repo_meta;
 pub mod runtime;
+mod serde_helpers;
 
 /// Marker trait enforcing `Send + Sync` on native targets while relaxing it on
 /// `wasm32`.
@@ -58,7 +59,7 @@ pub type ByteStream =
 
 pub use compute::{
     CompactionRequest, CompactionSummary, ComputeOffload, HeavyIngestRequest, HeavyReadKind,
-    HeavyReadRequest, OffloadedReceivePackResult, PreparedPackSummary, ReceivePackCapsDto,
+    HeavyReadRequest, OffloadedReceivePackResult, PreparedPackSummary, ReceivePackCaps,
     RejectedRefCommand, RemoteSyncAuth, RemoteSyncKind, RemoteSyncRequest, RemoteSyncSummary,
     RepoGitSnapshot,
 };

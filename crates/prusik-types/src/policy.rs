@@ -95,6 +95,19 @@ impl fmt::Display for ContributionPolicy {
     }
 }
 
+impl FromStr for ContributionPolicy {
+    type Err = ParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "anyone" => Ok(Self::Anyone),
+            "collaborators" => Ok(Self::Collaborators),
+            "members" => Ok(Self::Members),
+            _ => Err(ParseError::invalid("contribution policy", s)),
+        }
+    }
+}
+
 /// Effective role of an actor with respect to a repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -176,17 +189,6 @@ impl Capability {
         }
     }
 
-    /// Capabilities advertised by the Milestone 1 core implementation.
-    pub fn milestone1_defaults() -> Vec<Self> {
-        vec![
-            Self::Tangled1_0,
-            Self::KnotAcl,
-            Self::KnotKeepCommit,
-            Self::AtprotoFirehose,
-            Self::KnotSocialWrites,
-        ]
-    }
-
     /// Capabilities advertised by the Milestone 3 full Tangled 1.0
     /// implementation (matching `knot2`'s served set including `tfm` and
     /// `knot-foster`, while retaining `knot-keepcommit` for Milestone 1
@@ -206,27 +208,6 @@ impl Capability {
             Self::KnotRepoWriteTokens,
             Self::KnotFoster,
         ]
-    }
-
-    /// Full standard Tangled 1.0 capability list (optionally including
-    /// `knot-foster`).
-    pub fn all_standard(foster: bool) -> Vec<Self> {
-        let mut caps = vec![
-            Self::Tangled1_0,
-            Self::KnotAcl,
-            Self::RepoDidInput,
-            Self::AtprotoFirehose,
-            Self::KnotRepoTokenMint,
-            Self::KnotLink,
-            Self::KnotSocialWrites,
-            Self::Tfm,
-            Self::KnotPrivateRepos,
-            Self::KnotRepoWriteTokens,
-        ];
-        if foster {
-            caps.push(Self::KnotFoster);
-        }
-        caps
     }
 }
 
@@ -425,46 +406,6 @@ impl StorageUsage {
     }
 }
 
-/// Access scope granted by a minted repository token.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TokenScope {
-    #[default]
-    Read,
-    Write,
-}
-
-impl TokenScope {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Read => "read",
-            Self::Write => "write",
-        }
-    }
-
-    pub const fn allows_write(self) -> bool {
-        matches!(self, Self::Write)
-    }
-}
-
-impl fmt::Display for TokenScope {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for TokenScope {
-    type Err = ParseError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "read" => Ok(Self::Read),
-            "write" => Ok(Self::Write),
-            _ => Err(ParseError::invalid("token scope", s)),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,27 +427,13 @@ mod tests {
 
     #[test]
     fn capability_tokens_round_trip() {
-        for cap in Capability::all_standard(true) {
+        for cap in Capability::milestone3_defaults() {
             let token = cap.token();
             assert_eq!(Capability::from_token(token), Some(cap));
             let json = serde_json::to_string(&cap).unwrap();
             assert_eq!(serde_json::from_str::<Capability>(&json).unwrap(), cap);
         }
         assert_eq!(Capability::from_token("unknown-cap"), None);
-        let m1: Vec<&str> = Capability::milestone1_defaults()
-            .into_iter()
-            .map(Capability::token)
-            .collect();
-        assert_eq!(
-            m1,
-            vec![
-                "tangled1.0",
-                "knot-acl",
-                "knot-keepcommit",
-                "atproto-firehose",
-                "knot-social-writes",
-            ]
-        );
         let m3: Vec<&str> = Capability::milestone3_defaults()
             .into_iter()
             .map(Capability::token)
@@ -578,14 +505,17 @@ mod tests {
         assert!(HandoverPhase::Quarantined.is_terminal());
         assert!("unknown".parse::<HandoverPhase>().is_err());
 
-        for scope in [TokenScope::Read, TokenScope::Write] {
-            let json = serde_json::to_string(&scope).unwrap();
-            assert_eq!(serde_json::from_str::<TokenScope>(&json).unwrap(), scope);
-            assert_eq!(scope.to_string().parse::<TokenScope>().unwrap(), scope);
+        for policy in [
+            ContributionPolicy::Anyone,
+            ContributionPolicy::Collaborators,
+            ContributionPolicy::Members,
+        ] {
+            assert_eq!(
+                policy.to_string().parse::<ContributionPolicy>().unwrap(),
+                policy
+            );
         }
-        assert!(!TokenScope::Read.allows_write());
-        assert!(TokenScope::Write.allows_write());
-        assert!("admin".parse::<TokenScope>().is_err());
+        assert!("admins".parse::<ContributionPolicy>().is_err());
 
         let quota = StorageQuota {
             max_repo_bytes: Some(1_000),

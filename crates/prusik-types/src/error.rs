@@ -30,9 +30,6 @@ pub enum WireErrorDetail {
     /// Returned with 409 `InvalidSwap` so clients can rebase onto the current
     /// version.
     InvalidSwap { uri: String, cid: RecordCid },
-    /// Returned with 429 `RateLimitExceeded` identifying the bucket that shed
-    /// load.
-    RateLimitBucket(String),
 }
 
 /// Canonical ATProto / Tangled HTTP wire error (`status` + JSON `{"error",
@@ -93,14 +90,6 @@ impl WireError {
         Self::named(StatusCode::INSUFFICIENT_STORAGE, "QuotaExceeded", message)
     }
 
-    pub fn quota_exceeded_forbidden(message: impl Into<String>) -> Self {
-        Self::named(StatusCode::FORBIDDEN, "QuotaExceeded", message)
-    }
-
-    pub fn reservation_not_found(message: impl Into<String>) -> Self {
-        Self::named(StatusCode::NOT_FOUND, "ReservationNotFound", message)
-    }
-
     pub fn reservation_not_found_bad_request(message: impl Into<String>) -> Self {
         Self::named(StatusCode::BAD_REQUEST, "ReservationNotFound", message)
     }
@@ -115,10 +104,6 @@ impl WireError {
 
     pub fn blocked(message: impl Into<String>) -> Self {
         Self::named(StatusCode::FORBIDDEN, "Blocked", message)
-    }
-
-    pub fn import_not_found(message: impl Into<String>) -> Self {
-        Self::named(StatusCode::NOT_FOUND, "ImportNotFound", message)
     }
 
     pub fn handover_conflict(message: impl Into<String>) -> Self {
@@ -157,28 +142,6 @@ impl WireError {
             "UnsupportedMediaType",
             message,
         )
-    }
-
-    pub fn rate_limited(message: impl Into<String>) -> Self {
-        Self::named(StatusCode::TOO_MANY_REQUESTS, "RateLimitExceeded", message)
-    }
-
-    pub fn rate_limited_bucket(bucket: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            detail: Some(WireErrorDetail::RateLimitBucket(bucket.into())),
-            ..Self::rate_limited(message)
-        }
-    }
-
-    pub fn warming(message: impl Into<String>) -> Self {
-        Self {
-            retry_after_secs: Some(60),
-            ..Self::named(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "ProjectionWarming",
-                message,
-            )
-        }
     }
 
     pub fn upstream_unavailable(message: impl Into<String>) -> Self {
@@ -227,11 +190,11 @@ impl WireError {
     /// Serializes the ATProto JSON error payload (`{"error": ..., "message":
     /// ...}`).
     pub fn to_json_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(self).expect("WireError always serializes to JSON")
+        serde_json::to_vec(self).unwrap()
     }
 
     pub fn to_json_string(&self) -> String {
-        serde_json::to_string(self).expect("WireError always serializes to JSON")
+        serde_json::to_string(self).unwrap()
     }
 }
 
@@ -239,21 +202,14 @@ impl Serialize for WireError {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let extra = match &self.detail {
             Some(WireErrorDetail::InvalidSwap { .. }) => 2,
-            Some(WireErrorDetail::RateLimitBucket(_)) => 1,
             None => 0,
         };
         let mut map = serializer.serialize_map(Some(2 + extra))?;
         map.serialize_entry("error", self.error.as_ref())?;
         map.serialize_entry("message", &self.message)?;
-        match &self.detail {
-            Some(WireErrorDetail::InvalidSwap { uri, cid }) => {
-                map.serialize_entry("uri", uri)?;
-                map.serialize_entry("cid", &cid.to_string())?;
-            }
-            Some(WireErrorDetail::RateLimitBucket(bucket)) => {
-                map.serialize_entry("bucket", bucket)?;
-            }
-            None => {}
+        if let Some(WireErrorDetail::InvalidSwap { uri, cid }) = &self.detail {
+            map.serialize_entry("uri", uri)?;
+            map.serialize_entry("cid", &cid.to_string())?;
         }
         map.end()
     }
@@ -308,29 +264,6 @@ mod tests {
     }
 
     #[test]
-    fn warming_sets_retry_after() {
-        let err = WireError::warming("warming index");
-        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(err.error.as_ref(), "ProjectionWarming");
-        assert_eq!(err.retry_after_secs, Some(60));
-    }
-
-    #[test]
-    fn rate_limited_bucket_serializes_bucket_field() {
-        let err = WireError::rate_limited_bucket("push", "too many pushes");
-        assert_eq!(err.status, StatusCode::TOO_MANY_REQUESTS);
-        let value: serde_json::Value = serde_json::from_slice(&err.to_json_bytes()).unwrap();
-        assert_eq!(
-            value,
-            serde_json::json!({
-                "error": "RateLimitExceeded",
-                "message": "too many pushes",
-                "bucket": "push",
-            })
-        );
-    }
-
-    #[test]
     fn m3_wire_error_constructors_have_expected_codes_and_statuses() {
         let cases = [
             (
@@ -347,16 +280,6 @@ mod tests {
                 WireError::quota_exceeded("disk full"),
                 StatusCode::INSUFFICIENT_STORAGE,
                 "QuotaExceeded",
-            ),
-            (
-                WireError::quota_exceeded_forbidden("owner limit"),
-                StatusCode::FORBIDDEN,
-                "QuotaExceeded",
-            ),
-            (
-                WireError::reservation_not_found("missing"),
-                StatusCode::NOT_FOUND,
-                "ReservationNotFound",
             ),
             (
                 WireError::reservation_not_found_bad_request("expired"),
@@ -377,11 +300,6 @@ mod tests {
                 WireError::blocked("banned"),
                 StatusCode::FORBIDDEN,
                 "Blocked",
-            ),
-            (
-                WireError::import_not_found("no job"),
-                StatusCode::NOT_FOUND,
-                "ImportNotFound",
             ),
             (
                 WireError::handover_conflict("in progress"),

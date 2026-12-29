@@ -10,8 +10,8 @@ use crate::objects::{Commit, EntryKind, Identity};
 /// Formats a Unix timestamp with the commit's original timezone offset as RFC
 /// 3339 seconds (using `Z` for UTC, matching Tangled 1.0 `knot2`).
 pub fn format_rfc3339(at: UnixSeconds, offset_seconds: i32) -> String {
-    let offset = FixedOffset::east_opt(offset_seconds)
-        .unwrap_or_else(|| FixedOffset::east_opt(0).expect("UTC offset is valid"));
+    let offset =
+        FixedOffset::east_opt(offset_seconds).unwrap_or_else(|| FixedOffset::east_opt(0).unwrap());
     DateTime::from_timestamp(at.get(), 0)
         .unwrap_or_default()
         .with_timezone(&offset)

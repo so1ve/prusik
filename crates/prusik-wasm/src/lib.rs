@@ -10,17 +10,15 @@ pub mod adapters;
 pub mod bridge;
 pub mod dto;
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cid::Cid;
 use http::{HeaderValue, Method, StatusCode, header};
 use js_sys::Promise;
 use prusik_atproto::K256Signer;
 use prusik_core::{CoreRequest, KnotService, StreamingReceivePackPlan};
-use prusik_ports::{ComputeOffload, OffloadedReceivePackResult};
-use prusik_types::{RecordCid, RepoDid, decode_hex};
+use prusik_ports::{ComputeOffload, OffloadedReceivePackResult, StoredRecord};
+use prusik_types::{RecordCid, RepoDid};
 use wasm_bindgen::JsValue;
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen_futures::future_to_promise;
@@ -30,10 +28,7 @@ use crate::adapters::{
     BridgeObjectStore, BridgeRegistryStore, BridgeRepoMetaStore, StreamDeferralMode,
 };
 use crate::bridge::HostBridge;
-use crate::dto::{
-    CarRecordInput, R2StreamSpec, WasmHttpRequest, WasmKnotConfig, decode_b64,
-    serialize_headers_json,
-};
+use crate::dto::{WasmHttpRequest, WasmKnotConfig, serialize_headers_json};
 
 /// Result produced by [`execute_http`] before JS object marshalling.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,19 +52,9 @@ pub enum WasmPrepareStreamingOutcome {
     Rejected(WasmHttpOutcome),
 }
 
-/// Parses a 32-byte lowercase/uppercase hex secp256k1 private key into a
-/// [`K256Signer`].
+/// Parses a 32-byte hex secp256k1 private key into a [`K256Signer`].
 pub fn parse_signing_key(signing_key_hex: &str) -> Result<K256Signer, String> {
-    let trimmed = signing_key_hex.trim();
-    let raw = decode_hex(trimmed)
-        .ok_or_else(|| "signing_key_hex must be valid hexadecimal".to_owned())?;
-    if raw.len() != 32 {
-        return Err(format!(
-            "signing_key_hex must decode to 32 bytes, got {}",
-            raw.len()
-        ));
-    }
-    K256Signer::from_slice(&raw).map_err(|err| format!("invalid secp256k1 signing key: {err}"))
+    K256Signer::from_hex(signing_key_hex).map_err(|err| format!("invalid signing_key_hex: {err}"))
 }
 
 fn is_lfs_object_path(path: &str) -> bool {
@@ -91,6 +76,7 @@ fn deferral_mode_for_request(req: &CoreRequest) -> StreamDeferralMode {
     if is_lfs_object_path(&req.path) {
         return StreamDeferralMode::LfsObject;
     }
+
     StreamDeferralMode::None
 }
 
@@ -178,33 +164,13 @@ pub async fn execute_http<B: HostBridge>(
     }
 
     let headers_json = serialize_headers_json(&resp.headers)?;
+
     Ok(WasmHttpOutcome {
         status: resp.status.as_u16(),
         headers_json,
         body: resp.body.to_vec(),
         r2_stream_json,
     })
-}
-
-/// Pure-Rust outbox flush backing [`flush_repo_outbox`].
-pub async fn execute_flush_outbox<B: HostBridge>(
-    repo_did: &str,
-    config_json: &str,
-    signing_key_hex: &str,
-    bridge: Arc<B>,
-) -> Result<u32, String> {
-    let did = RepoDid::new(repo_did).map_err(|err| format!("invalid repo_did: {err}"))?;
-    let (service, _) = build_service(
-        config_json,
-        signing_key_hex,
-        bridge,
-        StreamDeferralMode::None,
-    )?;
-    let delivered = service
-        .flush_outbox(&did)
-        .await
-        .map_err(|err| err.to_string())?;
-    Ok(u32::try_from(delivered).unwrap_or(u32::MAX))
 }
 
 /// Pure-Rust LSM packfile compaction runner backing [`run_repo_compaction`].
@@ -230,6 +196,7 @@ pub async fn execute_run_compaction<B: HostBridge>(
         .run_compaction(&did)
         .await
         .map_err(|err| err.to_string())?;
+
     serde_json::to_string(&summary)
         .map_err(|err| format!("failed to serialize CompactionSummary: {err}"))
 }
@@ -289,6 +256,7 @@ pub async fn execute_commit_streaming_receive_pack<B: HostBridge>(
         .commit_streaming_receive_pack(core_req, offloaded)
         .await;
     let headers_json = serialize_headers_json(&resp.headers)?;
+
     Ok(WasmHttpOutcome {
         status: resp.status.as_u16(),
         headers_json,
@@ -300,63 +268,18 @@ pub async fn execute_commit_streaming_receive_pack<B: HostBridge>(
 /// Pure-Rust CAR v1 MST builder backing [`build_car`].
 pub fn build_car_bytes(
     commit_cid: &str,
-    commit_bytes: Vec<u8>,
+    commit_bytes: &[u8],
     records_json: &str,
     path_filter: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    let root_record_cid = RecordCid::parse(commit_cid)
-        .ok_or_else(|| format!("invalid dag-cbor commit_cid: {commit_cid}"))?;
-    let root_cid = root_record_cid.cid();
-
-    let records: Vec<CarRecordInput> =
+    let root_cid = RecordCid::parse(commit_cid)
+        .ok_or_else(|| format!("invalid dag-cbor commit_cid: {commit_cid}"))?
+        .cid();
+    let records: Vec<StoredRecord> =
         serde_json::from_str(records_json).map_err(|err| format!("invalid records_json: {err}"))?;
 
-    let mut record_cids: BTreeMap<String, Cid> = BTreeMap::new();
-    let mut record_bodies: BTreeMap<String, (Cid, Bytes)> = BTreeMap::new();
-    for rec in records {
-        let rec_cid = RecordCid::parse(&rec.cid)
-            .ok_or_else(|| {
-                format!(
-                    "invalid record cid {:?}: must be dag-cbor sha2-256",
-                    rec.cid
-                )
-            })?
-            .cid();
-        let body = decode_b64(&rec.body_b64).map_err(|err| err.to_string())?;
-        let key = format!("{}/{}", rec.collection, rec.rkey);
-        record_cids.insert(key.clone(), rec_cid);
-        record_bodies.insert(key, (rec_cid, body));
-    }
-
-    let filter = path_filter.filter(|s| !s.is_empty());
-    let tree = match filter {
-        Some(target) => prusik_atrepo::proof(&record_cids, target)
-            .map_err(|err| format!("MST proof build failed: {err}"))?,
-        None => {
-            prusik_atrepo::build(&record_cids).map_err(|err| format!("MST build failed: {err}"))?
-        }
-    };
-
-    let mut blocks: Vec<(Cid, Vec<u8>)> =
-        Vec::with_capacity(1 + tree.nodes.len() + record_bodies.len());
-    blocks.push((root_cid, commit_bytes));
-    blocks.extend(tree.nodes);
-
-    match filter {
-        Some(target) => {
-            if let Some((cid, body)) = record_bodies.get(target) {
-                blocks.push((*cid, body.to_vec()));
-            }
-        }
-        None => {
-            for (_, (cid, body)) in record_bodies {
-                blocks.push((cid, body.to_vec()));
-            }
-        }
-    }
-
-    prusik_atrepo::car(root_cid, blocks.iter().map(|(c, b)| (c, b.as_slice())))
-        .map_err(|err| format!("CAR v1 encoding failed: {err}"))
+    prusik_atrepo::export_repo_car(root_cid, commit_bytes, &records, path_filter)
+        .map_err(|err| format!("CAR v1 export failed: {err}"))
 }
 
 /// Pure-Rust firehose sequence stamper backing [`stamp_firehose_frame`].
@@ -408,6 +331,7 @@ fn outcome_to_js(outcome: WasmHttpOutcome) -> Result<JsValue, JsValue> {
             &JsValue::from_str(&stream_json),
         )?;
     }
+
     Ok(obj.into())
 }
 
@@ -440,6 +364,7 @@ pub fn handle_http(
             )
             .await
             .map_err(|err| to_js_error(&err))?;
+
             outcome_to_js(outcome)
         })
     }
@@ -449,39 +374,6 @@ pub fn handle_http(
         future_to_promise(async {
             Err(JsValue::from_str(
                 "handle_http JS entrypoint is only supported on wasm32",
-            ))
-        })
-    }
-}
-
-/// Flushes pending public firehose outbox frames for `repo_did` to the global
-/// `FirehoseDO`, returning the count of delivered frames.
-#[wasm_bindgen]
-#[allow(clippy::needless_pass_by_value)]
-pub fn flush_repo_outbox(
-    repo_did: String,
-    config_json: String,
-    signing_key_hex: String,
-    bridge: JsValue,
-) -> Promise {
-    #[cfg(target_arch = "wasm32")]
-    {
-        future_to_promise(async move {
-            let js_bridge = Arc::new(
-                crate::bridge::JsHostBridge::new(bridge).map_err(|err| to_js_error(&err))?,
-            );
-            let count = execute_flush_outbox(&repo_did, &config_json, &signing_key_hex, js_bridge)
-                .await
-                .map_err(|err| to_js_error(&err))?;
-            Ok(JsValue::from_f64(f64::from(count)))
-        })
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = (repo_did, config_json, signing_key_hex, bridge);
-        future_to_promise(async {
-            Err(JsValue::from_str(
-                "flush_repo_outbox JS entrypoint is only supported on wasm32",
             ))
         })
     }
@@ -508,6 +400,7 @@ pub fn run_repo_compaction(
                 execute_run_compaction(&repo_did, &config_json, &signing_key_hex, js_bridge)
                     .await
                     .map_err(|err| to_js_error(&err))?;
+
             Ok(JsValue::from_str(&summary_json))
         })
     }
@@ -573,6 +466,7 @@ pub fn prepare_streaming_receive_pack(
                     )?;
                 }
             }
+
             Ok(obj.into())
         })
     }
@@ -616,6 +510,7 @@ pub fn commit_streaming_receive_pack(
             )
             .await
             .map_err(|err| to_js_error(&err))?;
+
             outcome_to_js(outcome)
         })
     }
@@ -648,7 +543,7 @@ pub fn build_car(
 ) -> Result<Vec<u8>, JsValue> {
     build_car_bytes(
         &commit_cid,
-        commit_bytes,
+        &commit_bytes,
         &records_json,
         path_filter.as_deref(),
     )
@@ -685,9 +580,6 @@ pub fn make_error_frame(error: String, message: String) -> Result<Vec<u8>, JsVal
 pub fn parse_firehose_cursor(raw: Option<String>) -> Result<Option<i64>, JsValue> {
     parse_firehose_cursor_str(raw.as_deref()).map_err(|err| to_js_error(&err))
 }
-
-/// Re-export [`R2StreamSpec`] for native callers and tests.
-pub type StreamSpec = R2StreamSpec;
 
 #[cfg(test)]
 mod tests;

@@ -5,10 +5,8 @@
 //! Powers split-compute topologies including Cloudflare Containers, Google
 //! Cloud Run, AWS Lambda, and self-hosted dedicated compute workers.
 
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::io::Read as _;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,13 +17,13 @@ use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use bytes::Bytes;
-use flate2::read::GzDecoder;
 use futures::TryStreamExt;
 use http::{HeaderMap, HeaderValue, StatusCode, header};
+use prusik_core::PackReaderAdapter;
 use prusik_git::{
-    CompactionPolicy, DeepenSpec, FetchFilter, GitError, PackBuildRequest, PackObjectReader,
-    ReceiveCaps, RefClassification, RemoteAuth, build_pack, compact_packs, discover_remote_refs,
-    fetch_remote_pack, ingest_pack, pack_object_key, parse_receive_pack_request,
+    CompactionPolicy, DeepenSpec, FetchFilter, PackBuildRequest, PackObjectReader,
+    RefClassification, build_pack, compact_packs, discover_remote_refs, fetch_remote_pack,
+    gunzip_bounded, ingest_pack, pack_object_key, parse_receive_pack_request,
 };
 use prusik_ports::{
     BlobListPage, BoxFuture, ByteStream, Clock, CommitGraphPage, CommitGraphQuery, CommitHead,
@@ -33,22 +31,22 @@ use prusik_ports::{
     HeavyReadKind, HeavyReadRequest, HostedRepo, HttpClient, ListRecordsQuery, ObjectStore,
     OffloadedReceivePackResult, OutboxEntry, PackLocation, PackMeta, PackState, PortError,
     PreparedPackSummary, PrivateOpsPage, PushCommitResult, PushCommitTx, PutOptions,
-    ReceivePackCapsDto, RecordCommitResult, RecordCommitTx, RefSnapshot, RegistryStore,
-    RejectedRefCommand, RemoteSyncAuth, RemoteSyncRequest, RemoteSyncSummary, RepoGitSnapshot,
-    RepoMetaStore, RepoPatch, SignedAtCommit, SocialIndexEntry, SocialStanding, StoredBlobMeta,
-    StoredRecord,
+    RecordCommitResult, RecordCommitTx, RefSnapshot, RegistryStore, RejectedRefCommand,
+    RemoteSyncRequest, RemoteSyncSummary, RepoGitSnapshot, RepoMetaStore, RepoPatch,
+    SignedAtCommit, SocialIndexEntry, SocialStanding, StoredBlobMeta, StoredRecord,
 };
 use prusik_reads::{
-    ArchiveFormat, GetArchiveParams, GetBlameParams, GetDiffParams, GitObjectReader, GitReadEngine,
-    ReadsError,
+    ArchiveFormat, GetArchiveParams, GetBlameParams, GetDiffParams, GitReadEngine, ReadsError,
 };
 use prusik_types::{
-    AccountDid, BlobCid, BranchName, ContributionPolicy, ObjectFormat, ObjectKind, Oid, PackLimits,
+    AccountDid, BlobCid, BranchName, ContributionPolicy, ObjectFormat, Oid, PackLimits,
     RecordCollection, RecordRkey, RefName, RepoDid, RepoName, RepoRkey, Tid, UnixSeconds,
-    Visibility, WireError,
+    Visibility, WireError, constant_time_eq,
 };
 use serde::Serialize;
 use url::Url;
+
+use crate::sqlite_util::{paginate_commits, walk_commit_graph_from_tip};
 
 type ComputeResult<T> = Result<T, Box<WireError>>;
 
@@ -91,7 +89,7 @@ impl SnapshotRepoMetaStore {
         let default_branch = snapshot
             .default_branch
             .clone()
-            .unwrap_or_else(|| BranchName::new("main").expect("valid default branch"));
+            .unwrap_or_else(|| BranchName::new("main").unwrap());
         let mut objects = HashMap::with_capacity(snapshot.objects.len());
         for loc in &snapshot.objects {
             objects.insert(loc.oid, loc.clone());
@@ -100,6 +98,7 @@ impl SnapshotRepoMetaStore {
         for row in &snapshot.commits {
             commits.insert(row.oid, row.clone());
         }
+
         Self {
             repo_did,
             snapshot,
@@ -114,11 +113,17 @@ impl SnapshotRepoMetaStore {
     }
 }
 
-impl RepoMetaStore for SnapshotRepoMetaStore {
-    fn create_repo<'a>(&'a self, _repo: HostedRepo) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async { Err(Self::readonly_unsupported()) })
-    }
+macro_rules! unsupported_readonly {
+    ($(fn $name:ident<'a>(&'a self $(, $arg:ident: $ty:ty)*) -> $ret:ty;)*) => {
+        $(
+            fn $name<'a>(&'a self $(, $arg: $ty)*) -> BoxFuture<'a, Result<$ret, PortError>> {
+                Box::pin(async { Err(Self::readonly_unsupported()) })
+            }
+        )*
+    };
+}
 
+impl RepoMetaStore for SnapshotRepoMetaStore {
     fn get_repo<'a>(
         &'a self,
         repo: &'a RepoDid,
@@ -128,9 +133,9 @@ impl RepoMetaStore for SnapshotRepoMetaStore {
         }
         let synthetic = HostedRepo {
             did: self.repo_did.clone(),
-            owner: AccountDid::new("did:plc:snapshot").expect("valid synthetic account did"),
-            rkey: RepoRkey::new("snapshot").expect("valid synthetic repo rkey"),
-            name: RepoName::new("snapshot").expect("valid synthetic repo name"),
+            owner: AccountDid::new("did:plc:snapshot").unwrap(),
+            rkey: RepoRkey::new("snapshot").unwrap(),
+            name: RepoName::new("snapshot").unwrap(),
             object_format: self.snapshot.object_format,
             visibility: Visibility::Public,
             contribution_policy: ContributionPolicy::Anyone,
@@ -139,34 +144,6 @@ impl RepoMetaStore for SnapshotRepoMetaStore {
             created_at_secs: 0,
         };
         Box::pin(async move { Ok(Some(synthetic)) })
-    }
-
-    fn update_repo<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _patch: RepoPatch,
-    ) -> BoxFuture<'a, Result<HostedRepo, PortError>> {
-        Box::pin(async { Err(Self::readonly_unsupported()) })
-    }
-
-    fn delete_repo<'a>(&'a self, _repo: &'a RepoDid) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async { Err(Self::readonly_unsupported()) })
-    }
-
-    fn commit_push<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _tx: PushCommitTx,
-    ) -> BoxFuture<'a, Result<PushCommitResult, PortError>> {
-        Box::pin(async { Err(Self::readonly_unsupported()) })
-    }
-
-    fn commit_records<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _tx: RecordCommitTx,
-    ) -> BoxFuture<'a, Result<RecordCommitResult, PortError>> {
-        Box::pin(async { Err(Self::readonly_unsupported()) })
     }
 
     fn list_refs<'a>(&'a self, repo: &'a RepoDid) -> BoxFuture<'a, Result<RefSnapshot, PortError>> {
@@ -226,54 +203,10 @@ impl RepoMetaStore for SnapshotRepoMetaStore {
         if repo != &self.repo_did {
             return Box::pin(async move { Err(PortError::NotFound(repo.as_str().to_owned())) });
         }
-        let limit = query.limit.max(1) as usize;
         let page = if let Some(tip) = query.tip {
-            let mut heap: BinaryHeap<(i64, Reverse<u64>, Oid)> = BinaryHeap::new();
-            let mut visited = HashSet::new();
-            let mut arrival = 0u64;
-            if let Some(first) = self.commits.get(&tip) {
-                visited.insert(first.oid);
-                arrival += 1;
-                heap.push((first.committer_time, Reverse(arrival), first.oid));
-            }
-            let mut past_cursor = query.cursor.is_none();
-            let mut collected = Vec::new();
-            while let Some((_, _, oid)) = heap.pop() {
-                let Some(row) = self.commits.get(&oid) else {
-                    continue;
-                };
-                for &parent in &row.parents {
-                    if visited.insert(parent)
-                        && let Some(p_row) = self.commits.get(&parent)
-                    {
-                        arrival += 1;
-                        heap.push((p_row.committer_time, Reverse(arrival), p_row.oid));
-                    }
-                }
-                if !past_cursor {
-                    if query.cursor == Some(oid) {
-                        past_cursor = true;
-                    }
-                    continue;
-                }
-                collected.push(row.clone());
-                if collected.len() > limit {
-                    break;
-                }
-            }
-            let has_more = collected.len() > limit;
-            if has_more {
-                collected.truncate(limit);
-            }
-            let next_cursor = if has_more {
-                collected.last().map(|c| c.oid)
-            } else {
-                None
-            };
-            CommitGraphPage {
-                commits: collected,
-                next_cursor,
-            }
+            walk_commit_graph_from_tip(tip, query.cursor, query.limit, |oid| {
+                Ok(self.commits.get(&oid).cloned())
+            })
         } else {
             let mut all: Vec<&CommitRow> = self.commits.values().collect();
             all.sort_by(|a, b| {
@@ -281,35 +214,15 @@ impl RepoMetaStore for SnapshotRepoMetaStore {
                     .cmp(&a.committer_time)
                     .then_with(|| a.oid.cmp(&b.oid))
             });
-            let mut past_cursor = query.cursor.is_none();
-            let mut collected = Vec::new();
-            for row in all {
-                if !past_cursor {
-                    if query.cursor == Some(row.oid) {
-                        past_cursor = true;
-                    }
-                    continue;
-                }
-                collected.push(row.clone());
-                if collected.len() > limit {
-                    break;
-                }
-            }
-            let has_more = collected.len() > limit;
-            if has_more {
-                collected.truncate(limit);
-            }
-            let next_cursor = if has_more {
-                collected.last().map(|c| c.oid)
-            } else {
-                None
-            };
-            CommitGraphPage {
-                commits: collected,
-                next_cursor,
-            }
+            paginate_commits(
+                query.cursor,
+                query.limit,
+                all.into_iter().map(Ok),
+                |row| row.oid,
+                Clone::clone,
+            )
         };
-        Box::pin(async move { Ok(page) })
+        Box::pin(async move { page })
     }
 
     fn export_git_snapshot<'a>(
@@ -323,148 +236,30 @@ impl RepoMetaStore for SnapshotRepoMetaStore {
         Box::pin(async move { Ok(snapshot) })
     }
 
-    fn record<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _collection: &'a RecordCollection,
-        _rkey: &'a RecordRkey,
-    ) -> BoxFuture<'a, Result<Option<StoredRecord>, PortError>> {
-        Box::pin(async { Err(Self::readonly_unsupported()) })
-    }
-
-    fn list_records<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _query: ListRecordsQuery,
-    ) -> BoxFuture<'a, Result<Vec<StoredRecord>, PortError>> {
-        Box::pin(async { Err(Self::readonly_unsupported()) })
-    }
-
-    fn all_records<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<StoredRecord>, PortError>> {
-        Box::pin(async { Err(Self::readonly_unsupported()) })
-    }
-
-    fn collections<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<RecordCollection>, PortError>> {
-        Box::pin(async { Err(Self::readonly_unsupported()) })
-    }
-
-    fn head<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Option<SignedAtCommit>, PortError>> {
-        Box::pin(async { Err(Self::readonly_unsupported()) })
-    }
-
-    fn heads<'a>(&'a self) -> BoxFuture<'a, Result<Vec<(RepoDid, CommitHead)>, PortError>> {
-        Box::pin(async { Err(Self::readonly_unsupported()) })
-    }
-
-    fn export_car<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _path_filter: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
-        Box::pin(async { Err(Self::readonly_unsupported()) })
-    }
-
-    fn register_blob<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _blob: StoredBlobMeta,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async { Err(Self::readonly_unsupported()) })
-    }
-
-    fn get_blob_meta<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _cid: BlobCid,
-    ) -> BoxFuture<'a, Result<Option<StoredBlobMeta>, PortError>> {
-        Box::pin(async { Err(Self::readonly_unsupported()) })
-    }
-
-    fn list_blobs<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _since: Option<&'a Tid>,
-        _cursor: Option<&'a str>,
-        _limit: u32,
-    ) -> BoxFuture<'a, Result<BlobListPage, PortError>> {
-        Box::pin(async { Err(Self::readonly_unsupported()) })
-    }
-
-    fn admit_jti<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _issuer: &'a AccountDid,
-        _jti: &'a str,
-        _expires_micros: u64,
-    ) -> BoxFuture<'a, Result<bool, PortError>> {
-        Box::pin(async { Err(Self::readonly_unsupported()) })
-    }
-
-    fn social_standing<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _actor: &'a AccountDid,
-    ) -> BoxFuture<'a, Result<SocialStanding, PortError>> {
-        Box::pin(async { Err(Self::readonly_unsupported()) })
-    }
-
-    fn get_social_entry<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _collection: &'a RecordCollection,
-        _rkey: &'a RecordRkey,
-    ) -> BoxFuture<'a, Result<Option<SocialIndexEntry>, PortError>> {
-        Box::pin(async { Err(Self::readonly_unsupported()) })
-    }
-
-    fn list_social_entries<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _collection: &'a RecordCollection,
-    ) -> BoxFuture<'a, Result<Vec<SocialIndexEntry>, PortError>> {
-        Box::pin(async { Err(Self::readonly_unsupported()) })
-    }
-
-    fn list_private_ops<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _since: Option<&'a Tid>,
-        _limit: u32,
-    ) -> BoxFuture<'a, Result<PrivateOpsPage, PortError>> {
-        Box::pin(async { Err(Self::readonly_unsupported()) })
-    }
-
-    fn schedule_compaction<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _delay_secs: u64,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async { Err(Self::readonly_unsupported()) })
-    }
-
-    fn outbox_pending<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _limit: u32,
-    ) -> BoxFuture<'a, Result<Vec<OutboxEntry>, PortError>> {
-        Box::pin(async { Err(Self::readonly_unsupported()) })
-    }
-
-    fn mark_outbox_delivered<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _rev: &'a Tid,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async { Err(Self::readonly_unsupported()) })
+    unsupported_readonly! {
+        fn create_repo<'a>(&'a self, _repo: HostedRepo) -> ();
+        fn update_repo<'a>(&'a self, _repo: &'a RepoDid, _patch: RepoPatch) -> HostedRepo;
+        fn delete_repo<'a>(&'a self, _repo: &'a RepoDid) -> ();
+        fn commit_push<'a>(&'a self, _repo: &'a RepoDid, _tx: PushCommitTx) -> PushCommitResult;
+        fn commit_records<'a>(&'a self, _repo: &'a RepoDid, _tx: RecordCommitTx) -> RecordCommitResult;
+        fn record<'a>(&'a self, _repo: &'a RepoDid, _collection: &'a RecordCollection, _rkey: &'a RecordRkey) -> Option<StoredRecord>;
+        fn list_records<'a>(&'a self, _repo: &'a RepoDid, _query: ListRecordsQuery) -> Vec<StoredRecord>;
+        fn all_records<'a>(&'a self, _repo: &'a RepoDid) -> Vec<StoredRecord>;
+        fn collections<'a>(&'a self, _repo: &'a RepoDid) -> Vec<RecordCollection>;
+        fn head<'a>(&'a self, _repo: &'a RepoDid) -> Option<SignedAtCommit>;
+        fn heads<'a>(&'a self) -> Vec<(RepoDid, CommitHead)>;
+        fn export_car<'a>(&'a self, _repo: &'a RepoDid, _path_filter: Option<&'a str>) -> Option<Bytes>;
+        fn register_blob<'a>(&'a self, _repo: &'a RepoDid, _blob: StoredBlobMeta) -> ();
+        fn get_blob_meta<'a>(&'a self, _repo: &'a RepoDid, _cid: BlobCid) -> Option<StoredBlobMeta>;
+        fn list_blobs<'a>(&'a self, _repo: &'a RepoDid, _since: Option<&'a Tid>, _cursor: Option<&'a str>, _limit: u32) -> BlobListPage;
+        fn admit_jti<'a>(&'a self, _repo: &'a RepoDid, _issuer: &'a AccountDid, _jti: &'a str, _expires_micros: u64) -> bool;
+        fn social_standing<'a>(&'a self, _repo: &'a RepoDid, _actor: &'a AccountDid) -> SocialStanding;
+        fn get_social_entry<'a>(&'a self, _repo: &'a RepoDid, _collection: &'a RecordCollection, _rkey: &'a RecordRkey) -> Option<SocialIndexEntry>;
+        fn list_social_entries<'a>(&'a self, _repo: &'a RepoDid, _collection: &'a RecordCollection) -> Vec<SocialIndexEntry>;
+        fn list_private_ops<'a>(&'a self, _repo: &'a RepoDid, _since: Option<&'a Tid>, _limit: u32) -> PrivateOpsPage;
+        fn schedule_compaction<'a>(&'a self, _repo: &'a RepoDid, _delay_secs: u64) -> ();
+        fn outbox_pending<'a>(&'a self, _repo: &'a RepoDid, _limit: u32) -> Vec<OutboxEntry>;
+        fn mark_outbox_delivered<'a>(&'a self, _repo: &'a RepoDid, _rev: &'a Tid) -> ();
     }
 }
 
@@ -531,45 +326,6 @@ async fn resolve_compute_meta(
         }
         None => Ok(ResolvedComputeMeta::Local(Arc::clone(&state.meta))),
     }
-}
-
-fn receive_caps_to_dto(caps: &ReceiveCaps) -> ReceivePackCapsDto {
-    ReceivePackCapsDto {
-        report_status: caps.report_status,
-        report_status_v2: caps.report_status_v2,
-        side_band: caps.side_band,
-        side_band_64k: caps.side_band_64k,
-        quiet: caps.quiet,
-        atomic: caps.atomic,
-        push_options: caps.push_options,
-        delete_refs: caps.delete_refs,
-        ofs_delta: caps.ofs_delta,
-        object_format: caps.object_format,
-        agent: caps.agent.clone(),
-    }
-}
-
-fn gunzip_bounded(input: &[u8], limit: usize) -> ComputeResult<Vec<u8>> {
-    let mut decoder = GzDecoder::new(input);
-    let mut out = Vec::new();
-    let mut buf = [0u8; 16 * 1024];
-    loop {
-        let n = decoder.read(&mut buf).map_err(|err| {
-            Box::new(WireError::invalid_request(format!(
-                "invalid gzip body: {err}"
-            )))
-        })?;
-        if n == 0 {
-            break;
-        }
-        if out.len().saturating_add(n) > limit {
-            return Err(Box::new(WireError::request_too_large(format!(
-                "decompressed receive-pack body exceeds {limit} byte limit"
-            ))));
-        }
-        out.extend_from_slice(&buf[..n]);
-    }
-    Ok(out)
 }
 
 /// HTTP client implementation of [`ComputeOffload`] targeting an internal
@@ -787,18 +543,6 @@ impl ComputeServerState {
     }
 }
 
-/// Constant-time byte slice equality (no early exit on mismatch).
-pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = a.len() ^ b.len();
-    let len = a.len().max(b.len());
-    for i in 0..len {
-        let x = a.get(i).copied().unwrap_or(0);
-        let y = b.get(i).copied().unwrap_or(0);
-        diff |= usize::from(x ^ y);
-    }
-    diff == 0
-}
-
 fn verify_compute_auth(headers: &HeaderMap, expected: Option<&str>) -> Result<(), Response> {
     let Some(secret) = expected.filter(|s| !s.is_empty()) else {
         return Err(wire_error_response(&WireError::not_found(
@@ -818,15 +562,14 @@ fn verify_compute_auth(headers: &HeaderMap, expected: Option<&str>) -> Result<()
 }
 
 fn wire_error_response(err: &WireError) -> Response {
-    let body = serde_json::to_vec(&serde_json::json!({
-        "error": err.error.as_ref(),
-        "message": err.message,
-    }))
-    .unwrap_or_default();
-    Response::builder()
+    let mut builder = Response::builder()
         .status(err.status)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body))
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(secs) = err.retry_after_secs {
+        builder = builder.header(header::RETRY_AFTER, secs);
+    }
+    builder
+        .body(Body::from(err.to_json_bytes()))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
@@ -993,7 +736,7 @@ pub async fn handle_receive_pack(
         );
         match gunzip_bounded(&raw_bytes, max_decompressed) {
             Ok(vec) => Bytes::from(vec),
-            Err(err) => return wire_error_response(&err),
+            Err(err) => return wire_error_response(&WireError::from(err)),
         }
     } else {
         raw_bytes
@@ -1190,10 +933,10 @@ async fn execute_receive_pack(
         }
     }
 
-    let caps = receive_caps_to_dto(&parsed.caps);
+    let caps = parsed.caps;
     let push_options = parsed.push_options;
 
-    if (parsed.caps.atomic && !rejected_commands.is_empty())
+    if (caps.atomic && !rejected_commands.is_empty())
         || ref_updates.is_empty()
         || parsed.pack.is_empty()
     {
@@ -1376,46 +1119,6 @@ pub async fn execute_compact(
     })
 }
 
-struct PackReadAdapter(PackObjectReader);
-
-impl GitObjectReader for PackReadAdapter {
-    fn header<'a>(
-        &'a self,
-        oid: &'a Oid,
-    ) -> BoxFuture<'a, Result<Option<(ObjectKind, u64)>, PortError>> {
-        Box::pin(async move { self.0.header(oid).await.map_err(map_git_err_to_port) })
-    }
-
-    fn read<'a>(
-        &'a self,
-        oid: &'a Oid,
-        max_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<(ObjectKind, Bytes)>, PortError>> {
-        Box::pin(async move {
-            self.0
-                .read(oid, max_bytes)
-                .await
-                .map_err(map_git_err_to_port)
-        })
-    }
-}
-
-fn map_git_err_to_port(err: GitError) -> PortError {
-    match err {
-        GitError::Port(e) => e,
-        GitError::LimitExceeded(e) => PortError::TooLarge {
-            limit: match e {
-                prusik_types::PackLimitExceeded::PackBytes { limit, .. }
-                | prusik_types::PackLimitExceeded::ObjectBytes { limit, .. }
-                | prusik_types::PackLimitExceeded::TotalInflatedBytes { limit, .. } => limit,
-                prusik_types::PackLimitExceeded::Objects { limit, .. }
-                | prusik_types::PackLimitExceeded::DeltaDepth { limit, .. } => limit as u64,
-            },
-        },
-        other => PortError::Corrupt(other.to_string()),
-    }
-}
-
 fn check_response_limit(bytes: &Bytes, max_bytes: Option<u64>) -> ComputeResult<()> {
     if let Some(limit) = max_bytes
         && bytes.len() as u64 > limit
@@ -1457,7 +1160,7 @@ async fn execute_heavy_read(
             prefix,
         } => {
             let archive_fmt = ArchiveFormat::parse_xrpc(&format).map_err(map_wire)?;
-            let engine = GitReadEngine::new(req.repo_did, PackReadAdapter(reader), meta)
+            let engine = GitReadEngine::new(req.repo_did, PackReaderAdapter::new(reader), meta)
                 .with_clock(Arc::clone(&state.clock));
             let archive = engine
                 .get_archive(GetArchiveParams {
@@ -1479,7 +1182,7 @@ async fn execute_heavy_read(
             Ok((archive.content_type, archive.bytes))
         }
         HeavyReadKind::Blame { commit, path } => {
-            let engine = GitReadEngine::new(req.repo_did, PackReadAdapter(reader), meta)
+            let engine = GitReadEngine::new(req.repo_did, PackReaderAdapter::new(reader), meta)
                 .with_clock(Arc::clone(&state.clock));
             let blame = engine
                 .get_blame(GetBlameParams {
@@ -1495,7 +1198,7 @@ async fn execute_heavy_read(
             Ok(("application/json", bytes))
         }
         HeavyReadKind::Diff { base, head, path } => {
-            let engine = GitReadEngine::new(req.repo_did, PackReadAdapter(reader), meta)
+            let engine = GitReadEngine::new(req.repo_did, PackReaderAdapter::new(reader), meta)
                 .with_clock(Arc::clone(&state.clock));
             let paths = path.map(|p| vec![p.into_string()]).unwrap_or_default();
             let diff = engine
@@ -1552,16 +1255,8 @@ async fn execute_remote_sync(
             "invalid remote source URL: {e}"
         )))
     })?;
-    let auth = match req.auth {
-        RemoteSyncAuth::None => RemoteAuth::None,
-        RemoteSyncAuth::Bearer { token } => RemoteAuth::Bearer(token),
-        RemoteSyncAuth::Basic { username, password } => RemoteAuth::Basic {
-            user: username,
-            password,
-        },
-    };
 
-    let discovery = discover_remote_refs(state.http.as_ref(), &url, &auth)
+    let discovery = discover_remote_refs(state.http.as_ref(), &url, &req.auth)
         .await
         .map_err(map_wire)?;
     if let Some(expected) = req.object_format
@@ -1609,7 +1304,7 @@ async fn execute_remote_sync(
     let pack_bytes = fetch_remote_pack(
         state.http.as_ref(),
         &url,
-        &auth,
+        &req.auth,
         &discovery,
         &wants,
         &[],
@@ -1662,7 +1357,8 @@ mod tests {
     use prusik_git::{compute_object_oid, write_pack_from_objects};
     use prusik_ports::HostedRepo;
     use prusik_types::{
-        AccountDid, BranchName, ContributionPolicy, ObjectFormat, RepoName, RepoRkey, Visibility,
+        AccountDid, BranchName, ContributionPolicy, ObjectFormat, ObjectKind, RepoName, RepoRkey,
+        Visibility,
     };
     use tokio::net::TcpListener;
     use tower::ServiceExt;
@@ -1686,14 +1382,6 @@ mod tests {
             inline_pack_threshold_bytes: DEFAULT_COMPUTE_INLINE_PACK_THRESHOLD_BYTES,
             max_body_bytes: crate::DEFAULT_MAX_BODY_BYTES,
         })
-    }
-
-    #[test]
-    fn constant_time_eq_compares_lengths_and_bytes() {
-        assert!(constant_time_eq(b"secret-token", b"secret-token"));
-        assert!(!constant_time_eq(b"secret-token", b"secret-tokeN"));
-        assert!(!constant_time_eq(b"secret", b"secret-longer"));
-        assert!(constant_time_eq(b"", b""));
     }
 
     #[tokio::test]

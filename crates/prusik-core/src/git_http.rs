@@ -2,28 +2,24 @@
 //! `git-receive-pack`, `git-upload-archive`).
 
 use std::collections::BTreeMap;
-use std::io::Read as _;
 
 use bytes::Bytes;
-use flate2::read::GzDecoder;
 use http::{Method, StatusCode, header};
-use prusik_atproto::extract_auth_jwt;
 use prusik_atrepo::{PushEventEdit, push_event_frame};
 use prusik_git::{
-    PackBuildRequest, PackObjectReader, PktLine, ReceiveCaps, RefClassification, RefStatus,
-    SidebandChannel, UploadPackRequest, V2FetchResponseOpts, advertise_receive_pack,
-    advertise_upload_pack_v1, advertise_upload_pack_v2, build_pack, format_ls_refs_response,
-    format_object_info_response, format_receive_pack_report, format_v1_upload_pack_acks_only,
-    format_v1_upload_pack_response, format_v2_error, format_v2_fetch_acks_only,
-    format_v2_fetch_response, ingest_pack, is_protocol_v2, is_reserved_ref, pack_object_key,
-    parse_pkt_lines, parse_receive_pack_request, parse_upload_pack_request, should_compact,
-    write_band_chunks, write_flush, write_str,
+    PackBuildRequest, PackObjectReader, PktLine, RefClassification, RefStatus, SidebandChannel,
+    UploadPackRequest, V2FetchResponseOpts, advertise_receive_pack, advertise_upload_pack_v1,
+    advertise_upload_pack_v2, build_pack, format_ls_refs_response, format_object_info_response,
+    format_receive_pack_report, format_v1_upload_pack_acks_only, format_v1_upload_pack_response,
+    format_v2_error, format_v2_fetch_acks_only, format_v2_fetch_response, gunzip_bounded,
+    ingest_pack, is_protocol_v2, pack_object_key, parse_pkt_lines, parse_receive_pack_request,
+    parse_upload_pack_request, should_compact, write_band_chunks, write_flush, write_str,
 };
 use prusik_ports::{
     Clock, CommitRow, Entropy, FirehoseHub, HeavyIngestRequest, HttpClient, ObjectStore,
-    OffloadedReceivePackResult, PackLocation, PackMeta, PackState, PortError, PushCommitTx,
-    PutOptions, ReceivePackCapsDto, RecordWrite, RecordWriteKind, RefSnapshot, RefUpdate,
-    RegistryStore, RepoMetaStore, Signer, SwapCondition,
+    OffloadedReceivePackResult, PackLocation, PackMeta, PackState, PortError, PreparedPackSummary,
+    PushCommitTx, PutOptions, ReceivePackCaps, RecordWrite, RecordWriteKind, RefSnapshot,
+    RefUpdate, RegistryStore, RepoMetaStore, Signer, SwapCondition,
 };
 use prusik_reads::{ArchiveFormat, GetArchiveParams};
 use prusik_social::{RefsRecord, git_refs_collection};
@@ -33,7 +29,7 @@ use prusik_types::{
 use serde::{Deserialize, Serialize};
 
 use crate::KnotService;
-use crate::auth::{AudienceScope, AuthScheme, ReplayMode, ResolvedGitTarget};
+use crate::auth::{ResolvedGitTarget, TransferSurface};
 use crate::http_types::{
     CoreError, CoreRequest, CoreResponse, CoreResult, apply_git_no_cache_headers,
     decode_path_segment, finalize_response,
@@ -42,8 +38,6 @@ use crate::lifecycle::apply_ref_updates_preview;
 
 const MAX_UPLOAD_PACK_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WASM_OFFLOAD_DECODE_BYTES: u64 = 64 * 1024 * 1024;
-const RECEIVE_PACK_NSID: &str = "org.tangled.git.receivePack";
-const UPLOAD_PACK_NSID: &str = "org.tangled.git.uploadPack";
 
 /// Plan returned by [`KnotService::prepare_streaming_receive_pack`] after
 /// authenticating the pusher, resolving the target repository, and staging a
@@ -57,26 +51,10 @@ pub struct StreamingReceivePackPlan {
     pub max_body_bytes: u64,
 }
 
-fn receive_caps_from_dto(dto: &ReceivePackCapsDto) -> ReceiveCaps {
-    ReceiveCaps {
-        report_status: dto.report_status,
-        report_status_v2: dto.report_status_v2,
-        side_band: dto.side_band,
-        side_band_64k: dto.side_band_64k,
-        quiet: dto.quiet,
-        atomic: dto.atomic,
-        push_options: dto.push_options,
-        delete_refs: dto.delete_refs,
-        ofs_delta: dto.ofs_delta,
-        object_format: dto.object_format,
-        agent: dto.agent.clone(),
-    }
-}
-
 fn receive_pack_report_response(
     unpack_result: Result<(), &str>,
     statuses: &[RefStatus],
-    caps: &ReceiveCaps,
+    caps: &ReceivePackCaps,
 ) -> CoreResponse {
     let report = format_receive_pack_report(unpack_result, statuses, caps, &[]);
     let mut resp = CoreResponse::bytes(
@@ -101,27 +79,16 @@ fn mark_ok_statuses_ng(statuses: Vec<RefStatus>, reason: &str) -> Vec<RefStatus>
         .collect()
 }
 
-fn gunzip_bounded(input: &[u8], limit: usize) -> CoreResult<Vec<u8>> {
-    let mut decoder = GzDecoder::new(input);
-    let mut out = Vec::new();
-    let mut buf = [0u8; 16 * 1024];
-    loop {
-        let n = decoder.read(&mut buf).map_err(|err| {
-            CoreError::new(WireError::invalid_request(format!(
-                "invalid gzip body: {err}"
-            )))
-        })?;
-        if n == 0 {
-            break;
-        }
-        if out.len().saturating_add(n) > limit {
-            return Err(CoreError::new(WireError::request_too_large(format!(
-                "decompressed request exceeds {limit} byte limit"
-            ))));
-        }
-        out.extend_from_slice(&buf[..n]);
-    }
-    Ok(out)
+fn canonical_remote_pack_cleanup(
+    repo_did: &RepoDid,
+    summary: &PreparedPackSummary,
+) -> Option<(String, String)> {
+    let canonical = pack_object_key(repo_did, &summary.pack_id);
+    summary
+        .pack_key
+        .as_deref()
+        .filter(|k| *k == canonical)
+        .map(|_| (summary.pack_id.clone(), canonical))
 }
 
 fn decode_git_request_body(req: &CoreRequest, limit: usize) -> CoreResult<Bytes> {
@@ -150,122 +117,47 @@ where
     E: Entropy,
     S: Signer,
 {
-    fn git_audience<'a>(&self, target: &'a ResolvedGitTarget) -> AudienceScope<'a> {
-        if target.allow_repo_audience {
-            AudienceScope::KnotOrRepo(&target.repo.did)
-        } else {
-            AudienceScope::KnotOnly
+    pub(crate) fn make_active_pack_meta(
+        &self,
+        pack_id: String,
+        byte_size: u64,
+        object_count: u64,
+        inline_bytes: Option<Bytes>,
+    ) -> PackMeta {
+        PackMeta {
+            pack_id,
+            level: 0,
+            byte_size,
+            object_count,
+            inline_bytes,
+            state: PackState::Active,
+            created_at_secs: self.clock.now_unix_seconds(),
         }
     }
 
-    async fn authorize_git_read(
+    async fn verify_required_targets_exist(
         &self,
-        req: &CoreRequest,
-        target: &ResolvedGitTarget,
-    ) -> Result<Option<AccountDid>, CoreResponse> {
-        // Support short-lived `mintLink` git read tokens
-        // (`x-access-token:<jwt>` or Bearer).
-        if let Some(auth_hdr) = req.header_str(&header::AUTHORIZATION)
-            && let Some(token) = extract_auth_jwt(auth_hdr, true)
-            && let Some(member) = self.verify_git_link(&token, &target.repo.did)
-        {
-            match self
-                .can_read_repo_as_member(&target.repo, Some(&member))
-                .await
-            {
-                Ok(true) => return Ok(Some(member)),
-                Ok(false) => {
-                    return Err(CoreResponse::wire_error(&WireError::repo_not_found(
-                        "repository not found on this knot",
-                    )));
-                }
-                Err(err) => return Err(CoreResponse::core_error(err)),
-            }
+        repo_did: &RepoDid,
+        required_targets: &[Oid],
+        statuses: Vec<RefStatus>,
+        caps: &ReceivePackCaps,
+    ) -> Result<Vec<RefStatus>, CoreResponse> {
+        if required_targets.is_empty() {
+            return Ok(statuses);
         }
-
-        let audience = self.git_audience(target);
-        let verified = match self
-            .authenticate_optional(
-                req,
-                AuthScheme::BearerOrBasic,
-                audience,
-                &[UPLOAD_PACK_NSID, RECEIVE_PACK_NSID],
-                ReplayMode::ReusableUntilExpiry,
-            )
-            .await
-        {
-            Ok(v) => v,
-            Err(err) => {
-                if err.status == StatusCode::UNAUTHORIZED {
-                    return Err(CoreResponse::git_unauthorized(&err.message));
-                }
-                return Err(CoreResponse::core_error(err));
+        match self.meta.lookup_objects(repo_did, required_targets).await {
+            Ok(found) if found.iter().all(Option::is_some) => Ok(statuses),
+            _ => {
+                let fail_statuses: Vec<RefStatus> = statuses
+                    .into_iter()
+                    .map(|s| RefStatus::ng(s.ref_name, "missing target object"))
+                    .collect();
+                Err(receive_pack_report_response(
+                    Err("missing object"),
+                    &fail_statuses,
+                    caps,
+                ))
             }
-        };
-        let actor = verified.map(|v| v.issuer);
-        match self
-            .can_read_repo_for_method(&target.repo, actor.as_ref(), Some(UPLOAD_PACK_NSID))
-            .await
-        {
-            Ok(true) => Ok(actor),
-            Ok(false) => {
-                if actor.is_none() {
-                    Err(CoreResponse::git_unauthorized(
-                        "authentication required for private repository",
-                    ))
-                } else {
-                    Err(CoreResponse::wire_error(&WireError::repo_not_found(
-                        "repository not found on this knot",
-                    )))
-                }
-            }
-            Err(err) => Err(CoreResponse::core_error(err)),
-        }
-    }
-
-    async fn authorize_git_write(
-        &self,
-        req: &CoreRequest,
-        target: &ResolvedGitTarget,
-    ) -> Result<AccountDid, CoreResponse> {
-        let audience = self.git_audience(target);
-        let verified = match self
-            .authenticate_required(
-                req,
-                AuthScheme::BearerOrBasic,
-                audience,
-                &[RECEIVE_PACK_NSID],
-                ReplayMode::ReusableUntilExpiry,
-            )
-            .await
-        {
-            Ok(v) => v,
-            Err(err) => {
-                if err.status == StatusCode::UNAUTHORIZED {
-                    return Err(CoreResponse::git_unauthorized(&err.message));
-                }
-                return Err(CoreResponse::core_error(err));
-            }
-        };
-        match self.can_push_repo(&target.repo, &verified.issuer).await {
-            Ok(true) => Ok(verified.issuer),
-            Ok(false) => {
-                if target.repo.visibility == Visibility::Private
-                    && !matches!(
-                        self.can_read_repo_as_member(&target.repo, Some(&verified.issuer))
-                            .await,
-                        Ok(true)
-                    )
-                {
-                    return Err(CoreResponse::wire_error(&WireError::repo_not_found(
-                        "repository not found on this knot",
-                    )));
-                }
-                Err(CoreResponse::wire_error(&WireError::forbidden(
-                    "not authorized to push to this repository",
-                )))
-            }
-            Err(err) => Err(CoreResponse::core_error(err)),
         }
     }
 
@@ -299,7 +191,10 @@ where
 
         let (content_type, body) = match service.as_str() {
             "git-upload-pack" => {
-                if let Err(resp) = self.authorize_git_read(req, &target).await {
+                if let Err(resp) = self
+                    .authorize_transfer_read(req, &target, TransferSurface::Git)
+                    .await
+                {
                     return resp;
                 }
                 let git_proto = req.header_str(&http::HeaderName::from_static("git-protocol"));
@@ -317,7 +212,10 @@ where
                 ("application/x-git-upload-pack-advertisement", bytes)
             }
             "git-receive-pack" => {
-                if let Err(resp) = self.authorize_git_write(req, &target).await {
+                if let Err(resp) = self
+                    .authorize_transfer_write(req, &target, TransferSurface::Git)
+                    .await
+                {
                     return resp;
                 }
                 let refs = match self.meta.list_refs(&target.repo.did).await {
@@ -345,7 +243,10 @@ where
         req: &CoreRequest,
         target: ResolvedGitTarget,
     ) -> CoreResponse {
-        if let Err(resp) = self.authorize_git_read(req, &target).await {
+        if let Err(resp) = self
+            .authorize_transfer_read(req, &target, TransferSurface::Git)
+            .await
+        {
             return resp;
         }
         let body = match decode_git_request_body(req, MAX_UPLOAD_PACK_REQUEST_BYTES) {
@@ -519,7 +420,9 @@ where
                 return Err(CoreResponse::core_error(err));
             }
         };
-        let pusher = self.authorize_git_write(req, &target).await?;
+        let pusher = self
+            .authorize_transfer_write(req, &target, TransferSurface::Git)
+            .await?;
         Ok((target, pusher))
     }
 
@@ -634,16 +537,12 @@ where
             Err(resp) => return resp,
         };
 
-        let expected_pack_cleanup = result.pack.as_ref().and_then(|summary| {
-            let canonical = pack_object_key(&target.repo.did, &summary.pack_id);
-            summary
-                .pack_key
-                .as_deref()
-                .filter(|k| *k == canonical)
-                .map(|_| (summary.pack_id.clone(), canonical))
-        });
+        let expected_pack_cleanup = result
+            .pack
+            .as_ref()
+            .and_then(|summary| canonical_remote_pack_cleanup(&target.repo.did, summary));
 
-        let caps = receive_caps_from_dto(&result.caps);
+        let caps = &result.caps;
         let mut statuses = Vec::with_capacity(
             result
                 .rejected_commands
@@ -660,7 +559,7 @@ where
         }
 
         for upd in result.ref_updates {
-            if is_reserved_ref(upd.name.as_str()) {
+            if upd.name.is_reserved() {
                 had_rejected_command = true;
                 statuses.push(RefStatus::ng(
                     upd.name.as_str(),
@@ -692,20 +591,20 @@ where
             self.cleanup_uncommitted_pack_best_effort(&target.repo.did, expected_pack_cleanup)
                 .await;
             let fail_statuses = mark_ok_statuses_ng(statuses, "unpack failed");
-            return receive_pack_report_response(Err(err_msg), &fail_statuses, &caps);
+            return receive_pack_report_response(Err(err_msg), &fail_statuses, caps);
         }
 
         if caps.atomic && had_rejected_command {
             self.cleanup_uncommitted_pack_best_effort(&target.repo.did, expected_pack_cleanup)
                 .await;
             let atomic_statuses = mark_ok_statuses_ng(statuses, "atomic push failed");
-            return receive_pack_report_response(Ok(()), &atomic_statuses, &caps);
+            return receive_pack_report_response(Ok(()), &atomic_statuses, caps);
         }
 
         if valid_updates.is_empty() {
             self.cleanup_uncommitted_pack_best_effort(&target.repo.did, expected_pack_cleanup)
                 .await;
-            return receive_pack_report_response(Ok(()), &statuses, &caps);
+            return receive_pack_report_response(Ok(()), &statuses, caps);
         }
 
         let (pack_meta, pack_objects, pack_commits, remote_pack_cleanup) = if let Some(summary) =
@@ -719,15 +618,12 @@ where
                     .await;
                 return CoreResponse::core_error(err);
             }
-            let meta = PackMeta {
-                pack_id: summary.pack_id,
-                level: 0,
-                byte_size: summary.byte_size,
-                object_count: summary.object_count,
-                inline_bytes: None,
-                state: PackState::Active,
-                created_at_secs: self.clock.now_unix_seconds(),
-            };
+            let meta = self.make_active_pack_meta(
+                summary.pack_id,
+                summary.byte_size,
+                summary.object_count,
+                None,
+            );
             (
                 Some(meta),
                 summary.objects,
@@ -735,26 +631,13 @@ where
                 expected_pack_cleanup,
             )
         } else {
-            if !required_targets.is_empty() {
-                match self
-                    .meta
-                    .lookup_objects(&target.repo.did, &required_targets)
-                    .await
-                {
-                    Ok(found) if found.iter().all(Option::is_some) => {}
-                    _ => {
-                        let fail_statuses: Vec<RefStatus> = statuses
-                            .into_iter()
-                            .map(|s| RefStatus::ng(s.ref_name, "missing target object"))
-                            .collect();
-                        return receive_pack_report_response(
-                            Err("missing object"),
-                            &fail_statuses,
-                            &caps,
-                        );
-                    }
-                }
-            }
+            statuses = match self
+                .verify_required_targets_exist(&target.repo.did, &required_targets, statuses, caps)
+                .await
+            {
+                Ok(s) => s,
+                Err(resp) => return resp,
+            };
             (None, Vec::new(), Vec::new(), None)
         };
 
@@ -763,7 +646,7 @@ where
             &pusher,
             valid_updates,
             statuses,
-            &caps,
+            caps,
             &result.push_options,
             pack_meta,
             pack_objects,
@@ -780,7 +663,7 @@ where
         pusher: &AccountDid,
         valid_updates: Vec<RefUpdate>,
         statuses: Vec<RefStatus>,
-        caps: &ReceiveCaps,
+        caps: &ReceivePackCaps,
         push_options: &[String],
         pack_meta: Option<PackMeta>,
         pack_objects: Vec<PackLocation>,
@@ -835,7 +718,7 @@ where
             commits: pack_commits,
             record_writes: writes,
             at_commit: Some(prepared.signed),
-            outbox: prepared.outbox.clone(),
+            outbox: prepared.notify.outbox.clone(),
         };
 
         if let Err(err) = self.meta.commit_push(&target.repo.did, tx).await {
@@ -860,10 +743,13 @@ where
 
         // Public repos ONLY: emit ATProto `#commit` and signed
         // `org.tangled.git.pushEvent`. Private repos emit notifyWrite only.
+        self.deliver_commit_notifications(
+            &target.repo.did,
+            target.repo.visibility,
+            &prepared.notify,
+        )
+        .await;
         if target.repo.visibility == Visibility::Public {
-            if let Some(outbox) = prepared.outbox.as_ref() {
-                self.try_deliver_public_outbox(outbox).await;
-            }
             let edits: Vec<PushEventEdit> = valid_updates
                 .iter()
                 .map(|upd| PushEventEdit {
@@ -889,15 +775,6 @@ where
                     .deliver_public_frame(&target.repo.did, &push_rev, Bytes::from(frame))
                     .await;
             }
-        } else {
-            self.notify_private_write(
-                &target.repo.did,
-                prepared.rev,
-                prepared.prev_rev,
-                &prepared.ops,
-                &prepared.car_bytes,
-            )
-            .await;
         }
 
         receive_pack_report_response(Ok(()), &statuses, caps)
@@ -909,7 +786,10 @@ where
         req: &CoreRequest,
         target: ResolvedGitTarget,
     ) -> CoreResponse {
-        let pusher = match self.authorize_git_write(req, &target).await {
+        let pusher = match self
+            .authorize_transfer_write(req, &target, TransferSurface::Git)
+            .await
+        {
             Ok(actor) => actor,
             Err(resp) => return resp,
         };
@@ -1025,12 +905,8 @@ where
 
                 match ingest_res {
                     Ok(summary) => {
-                        let canonical_key = pack_object_key(&target.repo.did, &summary.pack_id);
-                        let remote_cleanup = summary
-                            .pack_key
-                            .as_deref()
-                            .filter(|k| *k == canonical_key)
-                            .map(|_| (summary.pack_id.clone(), canonical_key));
+                        let remote_cleanup =
+                            canonical_remote_pack_cleanup(&target.repo.did, &summary);
                         if summary.byte_size > parsed.pack.len() as u64
                             && let Err(err) = self
                                 .enforce_storage_quota(&target.repo, summary.byte_size)
@@ -1043,15 +919,12 @@ where
                             .await;
                             return CoreResponse::core_error(err);
                         }
-                        let meta = PackMeta {
-                            pack_id: summary.pack_id,
-                            level: 0,
-                            byte_size: summary.byte_size,
-                            object_count: summary.object_count,
-                            inline_bytes: None,
-                            state: PackState::Active,
-                            created_at_secs: self.clock.now_unix_seconds(),
-                        };
+                        let meta = self.make_active_pack_meta(
+                            summary.pack_id,
+                            summary.byte_size,
+                            summary.object_count,
+                            None,
+                        );
                         (Some(meta), summary.objects, summary.commits, remote_cleanup)
                     }
                     Err(err) => {
@@ -1110,15 +983,12 @@ where
                                 }
                                 (None, Some((pack_id.clone(), key)))
                             };
-                        let meta = PackMeta {
-                            pack_id: pack_id.clone(),
-                            level: 0,
+                        let meta = self.make_active_pack_meta(
+                            pack_id.clone(),
                             byte_size,
-                            object_count: ingested.object_count,
+                            ingested.object_count,
                             inline_bytes,
-                            state: PackState::Active,
-                            created_at_secs: self.clock.now_unix_seconds(),
-                        };
+                        );
                         (Some(meta), ingested.objects, ingested.commits, remote_key)
                     }
                     Err(err) => {
@@ -1135,26 +1005,18 @@ where
         } else {
             // Pure delete / ref-move push with no trailing pack: verify target
             // objects exist.
-            if !required_targets.is_empty() {
-                match self
-                    .meta
-                    .lookup_objects(&target.repo.did, &required_targets)
-                    .await
-                {
-                    Ok(found) if found.iter().all(Option::is_some) => {}
-                    _ => {
-                        let fail_statuses: Vec<RefStatus> = statuses
-                            .into_iter()
-                            .map(|s| RefStatus::ng(s.ref_name, "missing target object"))
-                            .collect();
-                        return receive_pack_report_response(
-                            Err("missing object"),
-                            &fail_statuses,
-                            &parsed.caps,
-                        );
-                    }
-                }
-            }
+            statuses = match self
+                .verify_required_targets_exist(
+                    &target.repo.did,
+                    &required_targets,
+                    statuses,
+                    &parsed.caps,
+                )
+                .await
+            {
+                Ok(s) => s,
+                Err(resp) => return resp,
+            };
             (None, Vec::new(), Vec::new(), None)
         };
 
@@ -1179,7 +1041,10 @@ where
         req: &CoreRequest,
         target: ResolvedGitTarget,
     ) -> CoreResponse {
-        if let Err(resp) = self.authorize_git_read(req, &target).await {
+        if let Err(resp) = self
+            .authorize_transfer_read(req, &target, TransferSurface::Git)
+            .await
+        {
             return resp;
         }
 
@@ -1238,7 +1103,7 @@ where
         };
 
         let mut out = Vec::new();
-        write_str(&mut out, "ACK\n").expect("short pkt-line");
+        write_str(&mut out, "ACK\n").unwrap();
         write_flush(&mut out);
         write_band_chunks(&mut out, SidebandChannel::Data, &archive.bytes);
         write_flush(&mut out);

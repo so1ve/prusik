@@ -318,10 +318,7 @@ impl IdentityCache {
     ) -> Result<ResolvedIdentity, AtprotoError> {
         let now = self.clock.now_unix_seconds();
         {
-            let guard = self
-                .dids
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let guard = self.dids.lock().unwrap();
             if let Some(entry) = guard.get(did)
                 && entry.expires_at_secs > now
             {
@@ -346,10 +343,7 @@ impl IdentityCache {
         let now = self.clock.now_unix_seconds();
         match resolve_did(http, &self.plc_directory, did).await {
             Ok(identity) => {
-                let mut guard = self
-                    .dids
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut guard = self.dids.lock().unwrap();
                 if guard.len() >= self.max_entries {
                     guard.retain(|_, v| v.expires_at_secs > now);
                     if guard.len() >= self.max_entries {
@@ -367,10 +361,7 @@ impl IdentityCache {
             }
             Err(err) => {
                 if err.warrants_negative_cache() {
-                    let mut guard = self
-                        .dids
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut guard = self.dids.lock().unwrap();
                     guard.insert(
                         did.clone(),
                         CacheEntry {
@@ -393,10 +384,7 @@ impl IdentityCache {
     ) -> Result<ResolvedIdentity, AtprotoError> {
         let now = self.clock.now_unix_seconds();
         let cached_did = {
-            let guard = self
-                .handles
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let guard = self.handles.lock().unwrap();
             guard
                 .get(handle)
                 .filter(|entry| entry.expires_at_secs > now)
@@ -410,10 +398,7 @@ impl IdentityCache {
             }
             None => match resolve_handle_well_known(http, handle).await {
                 Ok(did) => {
-                    let mut guard = self
-                        .handles
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut guard = self.handles.lock().unwrap();
                     if guard.len() >= self.max_entries {
                         guard.retain(|_, v| v.expires_at_secs > now);
                         if guard.len() >= self.max_entries {
@@ -431,10 +416,7 @@ impl IdentityCache {
                 }
                 Err(err) => {
                     if err.warrants_negative_cache() {
-                        let mut guard = self
-                            .handles
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let mut guard = self.handles.lock().unwrap();
                         guard.insert(
                             handle.clone(),
                             CacheEntry {

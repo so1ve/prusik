@@ -2,8 +2,9 @@ import { SELF, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test
 import { env } from "cloudflare:workers";
 import { beforeAll, describe, expect, it } from "vitest";
 import { bytesToBase64 } from "../src/encoding.js";
-import type { OutboxEntryDto, PackMetaDto, RpcEnvelope } from "../src/types.js";
-import { wasmMakeInfoFrame } from "../src/wasm-runtime.js";
+import type { RpcEnvelope } from "../src/errors.js";
+import type { OutboxEntryDto, PackMetaDto } from "../src/repo-do.js";
+import { make_info_frame } from "../src/wasm-runtime.js";
 import {
   createTestAccount,
   decodeFirehoseFrame,
@@ -267,7 +268,7 @@ describe("FirehoseDO WebSocket Hibernation & RepoDO Alarm", () => {
     const packKey = `packs/${repoDid}/retired-pack-1.pack`;
     await env.OBJECTS.put(packKey, new Uint8Array([0x50, 0x41, 0x43, 0x4b]));
 
-    const infoFrameBytes = wasmMakeInfoFrame("OutboxRetry", "alarm delivered frame");
+    const infoFrameBytes = make_info_frame("OutboxRetry", "alarm delivered frame");
     const pushTxRes = JSON.parse(
       await repoStub.rpc(
         "commitPush",
@@ -279,8 +280,7 @@ describe("FirehoseDO WebSocket Hibernation & RepoDO Alarm", () => {
             level: 0,
             byte_size: 4,
             object_count: 1,
-            inline_bytes_b64: null,
-            state: { status: "retiring", retiring_at_secs: 1 },
+            state: { Retiring: { retiring_at_secs: 1 } },
             created_at_secs: 1,
           },
           objects: [],

@@ -1,4 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
+import { resolveComputeSecret } from "./offload.js";
+import { extractR2PresignCredentials } from "./r2-bridge.js";
 
 const CONTAINER_PORT = 8080;
 const DEFAULT_SLEEP_AFTER_MS = 5 * 60 * 1000; // 5 minutes scale-to-zero
@@ -29,21 +31,18 @@ function buildContainerEnv(env: Env): Record<string, string> {
     vars.PRUSIK_SIGNING_KEY_HEX = env.KNOT_SIGNING_KEY_HEX;
   }
 
-  const computeSecret = env.COMPUTE_OFFLOAD_SECRET?.trim() || env.COMPUTE_OFFLOAD_TOKEN?.trim();
+  const computeSecret = resolveComputeSecret(env);
   if (computeSecret) {
     vars.PRUSIK_COMPUTE_SECRET = computeSecret;
   }
 
-  const r2Account = env.R2_ACCOUNT_ID?.trim();
-  const r2Bucket = env.R2_BUCKET_NAME?.trim();
-  const r2Access = env.R2_ACCESS_KEY_ID?.trim();
-  const r2Secret = env.R2_SECRET_ACCESS_KEY?.trim();
-  if (r2Account && r2Bucket && r2Access && r2Secret) {
-    vars.PRUSIK_S3_BUCKET = r2Bucket;
-    vars.PRUSIK_S3_ENDPOINT = `https://${r2Account}.r2.cloudflarestorage.com`;
+  const r2Creds = extractR2PresignCredentials(env);
+  if (r2Creds) {
+    vars.PRUSIK_S3_BUCKET = r2Creds.bucketName;
+    vars.PRUSIK_S3_ENDPOINT = `https://${r2Creds.accountId}.r2.cloudflarestorage.com`;
     vars.PRUSIK_S3_REGION = "auto";
-    vars.PRUSIK_S3_ACCESS_KEY_ID = r2Access;
-    vars.PRUSIK_S3_SECRET_ACCESS_KEY = r2Secret;
+    vars.PRUSIK_S3_ACCESS_KEY_ID = r2Creds.accessKeyId;
+    vars.PRUSIK_S3_SECRET_ACCESS_KEY = r2Creds.secretAccessKey;
   }
 
   return vars;
@@ -60,8 +59,6 @@ function buildContainerEnv(env: Env): Record<string, string> {
  * `cloudflare.config.ts`) on Workers Paid plans with Containers enabled.
  */
 export class ComputeContainer extends DurableObject<Env> {
-  private readonly sleepAfterMs = DEFAULT_SLEEP_AFTER_MS;
-
   private async ensureReady(container: Container): Promise<Fetcher> {
     const port = container.getTcpPort(CONTAINER_PORT);
     if (!container.running) {
@@ -87,7 +84,7 @@ export class ComputeContainer extends DurableObject<Env> {
       }
     }
 
-    await container.setInactivityTimeout(this.sleepAfterMs);
+    await container.setInactivityTimeout(DEFAULT_SLEEP_AFTER_MS);
     return port;
   }
 

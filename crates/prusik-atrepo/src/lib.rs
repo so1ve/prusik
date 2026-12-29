@@ -13,7 +13,7 @@ mod mst;
 
 use std::collections::BTreeMap;
 
-pub use car::{DecodedCar, car, decode_car, encode_car};
+pub use car::{DecodedCar, car, decode_car, encode_car, export_repo_car};
 pub use cid::Cid;
 pub use commit::{Committed, SignedCommit, commit_records, diff, sign_commit};
 pub use frame::{

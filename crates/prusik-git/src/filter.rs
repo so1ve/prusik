@@ -207,15 +207,6 @@ fn parse_size(text: &str) -> Option<u64> {
     digits.parse::<u64>().ok()?.checked_mul(multiplier)
 }
 
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 fn percent_decode(input: &str) -> Result<String, GitError> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -227,13 +218,10 @@ fn percent_decode(input: &str) -> Result<String, GitError> {
                     "truncated percent escape in filter: {input}"
                 )));
             }
-            let hi = hex_nibble(bytes[i + 1]).ok_or_else(|| {
-                GitError::Protocol(format!("malformed percent escape in filter: {input}"))
-            })?;
-            let lo = hex_nibble(bytes[i + 2]).ok_or_else(|| {
-                GitError::Protocol(format!("malformed percent escape in filter: {input}"))
-            })?;
-            let decoded = (hi << 4) | lo;
+            let decoded =
+                prusik_types::decode_hex_byte(bytes[i + 1], bytes[i + 2]).ok_or_else(|| {
+                    GitError::Protocol(format!("malformed percent escape in filter: {input}"))
+                })?;
             if decoded == 0 {
                 return Err(GitError::Protocol(
                     "NUL byte forbidden in filter specification".into(),

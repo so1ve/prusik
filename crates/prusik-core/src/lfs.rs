@@ -10,14 +10,11 @@ use prusik_ports::{
     ByteStream, Clock, Entropy, FirehoseHub, HttpClient, ObjectStore, RegistryStore, RepoMetaStore,
     Signer,
 };
-use prusik_types::{Visibility, WireError};
+use prusik_types::WireError;
 
 use crate::KnotService;
-use crate::auth::{AudienceScope, AuthScheme, ReplayMode, ResolvedGitTarget};
+use crate::auth::{ResolvedGitTarget, TransferSurface};
 use crate::http_types::{CoreRequest, CoreResponse};
-
-const RECEIVE_PACK_NSID: &str = "org.tangled.git.receivePack";
-const UPLOAD_PACK_NSID: &str = "org.tangled.git.uploadPack";
 
 impl<O, M, R, F, H, C, E, S> KnotService<O, M, R, F, H, C, E, S>
 where
@@ -30,104 +27,6 @@ where
     E: Entropy,
     S: Signer,
 {
-    fn lfs_audience<'a>(&self, target: &'a ResolvedGitTarget) -> AudienceScope<'a> {
-        if target.allow_repo_audience {
-            AudienceScope::KnotOrRepo(&target.repo.did)
-        } else {
-            AudienceScope::KnotOnly
-        }
-    }
-
-    async fn authorize_lfs_read(
-        &self,
-        req: &CoreRequest,
-        target: &ResolvedGitTarget,
-    ) -> Result<(), CoreResponse> {
-        let verified = match self
-            .authenticate_optional(
-                req,
-                AuthScheme::BearerOrBasic,
-                self.lfs_audience(target),
-                &[UPLOAD_PACK_NSID, RECEIVE_PACK_NSID],
-                ReplayMode::ReusableUntilExpiry,
-            )
-            .await
-        {
-            Ok(v) => v,
-            Err(err) => {
-                if err.status == StatusCode::UNAUTHORIZED {
-                    return Err(CoreResponse::lfs_unauthorized(&err.message));
-                }
-                return Err(CoreResponse::core_error(err));
-            }
-        };
-        let actor = verified.map(|v| v.issuer);
-        match self
-            .can_read_repo_for_method(&target.repo, actor.as_ref(), Some(UPLOAD_PACK_NSID))
-            .await
-        {
-            Ok(true) => Ok(()),
-            Ok(false) => {
-                if actor.is_none() {
-                    Err(CoreResponse::lfs_unauthorized(
-                        "authentication required for private repository",
-                    ))
-                } else {
-                    Err(CoreResponse::lfs_error(&prusik_lfs::LfsError::NotFound))
-                }
-            }
-            Err(err) => Err(CoreResponse::core_error(err)),
-        }
-    }
-
-    async fn authorize_lfs_write(
-        &self,
-        req: &CoreRequest,
-        target: &ResolvedGitTarget,
-    ) -> Result<(), CoreResponse> {
-        let verified = match self
-            .authenticate_required(
-                req,
-                AuthScheme::BearerOrBasic,
-                self.lfs_audience(target),
-                &[RECEIVE_PACK_NSID],
-                ReplayMode::ReusableUntilExpiry,
-            )
-            .await
-        {
-            Ok(v) => v,
-            Err(err) => {
-                if err.status == StatusCode::UNAUTHORIZED {
-                    return Err(CoreResponse::lfs_unauthorized(&err.message));
-                }
-                return Err(CoreResponse::core_error(err));
-            }
-        };
-        match self.can_push_repo(&target.repo, &verified.issuer).await {
-            Ok(true) => Ok(()),
-            Ok(false) => {
-                if target.repo.visibility == Visibility::Private
-                    && !matches!(
-                        self.can_read_repo_as_member(&target.repo, Some(&verified.issuer))
-                            .await,
-                        Ok(true)
-                    )
-                {
-                    return Err(CoreResponse::lfs_error(&prusik_lfs::LfsError::NotFound));
-                }
-                Err(CoreResponse::bytes(
-                    StatusCode::FORBIDDEN,
-                    BATCH_MEDIA_TYPE,
-                    serde_json::to_vec(&serde_json::json!({
-                        "message": "not authorized to upload LFS objects to this repository"
-                    }))
-                    .unwrap_or_default(),
-                ))
-            }
-            Err(err) => Err(CoreResponse::core_error(err)),
-        }
-    }
-
     /// `POST /{did}[/{name}]/info/lfs/objects/batch`
     pub(crate) async fn handle_lfs_batch(
         &self,
@@ -141,12 +40,18 @@ where
 
         match batch_req.operation {
             BatchOperation::Upload => {
-                if let Err(resp) = self.authorize_lfs_write(req, &target).await {
+                if let Err(resp) = self
+                    .authorize_transfer_write(req, &target, TransferSurface::Lfs)
+                    .await
+                {
                     return resp;
                 }
             }
             BatchOperation::Download => {
-                if let Err(resp) = self.authorize_lfs_read(req, &target).await {
+                if let Err(resp) = self
+                    .authorize_transfer_read(req, &target, TransferSurface::Lfs)
+                    .await
+                {
                     return resp;
                 }
             }
@@ -180,7 +85,10 @@ where
     ) -> CoreResponse {
         match req.method {
             Method::GET | Method::HEAD => {
-                if let Err(resp) = self.authorize_lfs_read(req, &target).await {
+                if let Err(resp) = self
+                    .authorize_transfer_read(req, &target, TransferSurface::Lfs)
+                    .await
+                {
                     return resp;
                 }
                 match get_object(
@@ -211,7 +119,10 @@ where
                 }
             }
             Method::PUT => {
-                if let Err(resp) = self.authorize_lfs_write(req, &target).await {
+                if let Err(resp) = self
+                    .authorize_transfer_write(req, &target, TransferSurface::Lfs)
+                    .await
+                {
                     return resp;
                 }
                 let incoming_size = req.body.len() as u64;

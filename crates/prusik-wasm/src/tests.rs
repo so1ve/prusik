@@ -6,33 +6,34 @@ use prusik_atproto::{K256Signer, mint_service_jwt};
 use prusik_atrepo::{Ipld, commit_records, decode_car, decode_frame, encode, identity_frame};
 use prusik_git::CompactionPolicy;
 use prusik_ports::{
-    BlockRecord, BoxFuture, CompactionRequest, CompactionSummary, CompactionSwapTx, ComputeOffload,
-    HandoverRecord, HeavyIngestRequest, HeavyReadKind, HeavyReadRequest, HostedRepo, ImportState,
-    InviteCodeRecord, KeyReservation, ListPage, MemberRecord, NotifyRegistration, ObjectMeta,
-    OffloadedReceivePackResult, OutboxEntry, PackLocation, PackMeta, PackState, PortError,
-    PreparedPackSummary, ReceivePackCapsDto, RefSnapshot, RefUpdate, RegistryStore, RemoteSyncAuth,
-    RemoteSyncKind, RemoteSyncRequest, RemoteSyncSummary, RepoGitSnapshot, RepoListPage,
-    RepoMetaStore, RepoPatch, SpaceLease,
+    BlobListPage, BlockRecord, BoxFuture, CompactionRequest, CompactionSummary, CompactionSwapTx,
+    ComputeOffload, FirehoseHub, HandoverRecord, HeavyIngestRequest, HeavyReadKind,
+    HeavyReadRequest, HostedRepo, ImportState, InviteCodeRecord, KeyReservation, ListPage,
+    MemberRecord, NotifyRegistration, ObjectMeta, OffloadedReceivePackResult, OutboxEntry,
+    PackLocation, PackMeta, PackState, PortError, PreparedPackSummary, PushCommitResult,
+    ReceivePackCaps, RefSnapshot, RefUpdate, RegistryStore, RemoteSyncAuth, RemoteSyncKind,
+    RemoteSyncRequest, RemoteSyncSummary, RepoGitSnapshot, RepoListPage, RepoMetaStore, RepoPatch,
+    SpaceLease, StoredBlobMeta, StoredRecord,
 };
 use prusik_types::{
     AccountDid, BlobCid, BranchName, ContributionPolicy, HandoverPhase, ImportStatusKind, KnotId,
-    ObjectFormat, ObjectKind, Oid, PackLimits, RecordBody, RecordCid, RefName, RefTransition,
-    RepoDid, RepoName, RepoPath, RepoRkey, ServiceDid, Sha256Digest, StorageQuota, StorageUsage,
-    Tid, UnixSeconds, Visibility,
+    ObjectFormat, ObjectKind, Oid, PackLimits, RecordBody, RecordCid, RecordCollection, RecordRkey,
+    RefName, RefTransition, RepoDid, RepoName, RepoPath, RepoRkey, ServiceDid, Sha256Digest,
+    StorageQuota, StorageUsage, Tid, UnixSeconds, Visibility,
 };
 
-use crate::adapters::{BridgeComputeOffload, BridgeRegistryStore, BridgeRepoMetaStore};
+use crate::adapters::{
+    BridgeComputeOffload, BridgeFirehoseHub, BridgeRegistryStore, BridgeRepoMetaStore,
+};
 use crate::bridge::{HostBridge, RawHttpFetchResponse, parse_js_error_message};
 use crate::dto::{
-    BlobListPageDto, CarRecordInput, CompactionSwapTxDto, ComputeReadResultDto, OutboxEntryDto,
-    PortErrorDto, PushCommitResultDto, R2StreamSpec, RepoPatchDto, RpcEnvelope, StoredBlobMetaDto,
-    WasmHttpRequest, WasmKnotConfig, encode_b64,
+    ComputeReadResultDto, R2StreamSpec, RpcEnvelope, WasmHttpRequest, WasmKnotConfig, encode_b64,
 };
 use crate::{
     WasmPrepareStreamingOutcome, build_car_bytes, execute_commit_streaming_receive_pack,
-    execute_flush_outbox, execute_http, execute_prepare_streaming_receive_pack,
-    execute_run_compaction, make_error_frame_bytes, make_info_frame_bytes,
-    parse_firehose_cursor_str, parse_signing_key, stamp_firehose_frame_bytes,
+    execute_http, execute_prepare_streaming_receive_pack, execute_run_compaction,
+    make_error_frame_bytes, make_info_frame_bytes, parse_firehose_cursor_str, parse_signing_key,
+    stamp_firehose_frame_bytes,
 };
 
 const TEST_SIGNING_KEY_HEX: &str =
@@ -69,7 +70,7 @@ struct MockState {
     r2_get_calls: Vec<String>,
     r2_range_calls: Vec<(String, u64, u64)>,
     repos: BTreeMap<String, HostedRepo>,
-    outbox: BTreeMap<String, Vec<OutboxEntryDto>>,
+    outbox: BTreeMap<String, Vec<OutboxEntry>>,
     delivered_revs: Vec<(String, String)>,
     firehose_frames: Vec<(String, String, String)>,
     next_seq: i64,
@@ -104,7 +105,7 @@ impl MockHostBridge {
             .outbox
             .entry(repo_did.to_owned())
             .or_default()
-            .push(OutboxEntryDto::from(entry));
+            .push(entry);
     }
 }
 
@@ -222,7 +223,7 @@ impl HostBridge for MockHostBridge {
                 serde_json::to_string(&RpcEnvelope::Ok(repo)).unwrap()
             }
             "outboxPending" => {
-                let entries: Vec<OutboxEntryDto> = guard
+                let entries: Vec<OutboxEntry> = guard
                     .outbox
                     .get(repo_did)
                     .cloned()
@@ -247,9 +248,9 @@ impl HostBridge for MockHostBridge {
                 }
                 serde_json::to_string(&RpcEnvelope::Ok(())).unwrap()
             }
-            other => serde_json::to_string(&RpcEnvelope::<()>::Err(PortErrorDto::Unsupported {
-                message: format!("unhandled mock repoRpc: {other}"),
-            }))
+            other => serde_json::to_string(&RpcEnvelope::<()>::Err(PortError::Unsupported(
+                format!("unhandled mock repoRpc: {other}"),
+            )))
             .unwrap(),
         };
         Box::pin(async move { Ok(response) })
@@ -276,9 +277,9 @@ impl HostBridge for MockHostBridge {
                 }))
                 .unwrap()
             }
-            other => serde_json::to_string(&RpcEnvelope::<()>::Err(PortErrorDto::Unsupported {
-                message: format!("unhandled mock registryRpc: {other}"),
-            }))
+            other => serde_json::to_string(&RpcEnvelope::<()>::Err(PortError::Unsupported(
+                format!("unhandled mock registryRpc: {other}"),
+            )))
             .unwrap(),
         };
         Box::pin(async move { Ok(response) })
@@ -306,9 +307,9 @@ impl HostBridge for MockHostBridge {
                 let oldest = if guard.next_seq > 0 { Some(1i64) } else { None };
                 serde_json::to_string(&RpcEnvelope::Ok(oldest)).unwrap()
             }
-            other => serde_json::to_string(&RpcEnvelope::<()>::Err(PortErrorDto::Unsupported {
-                message: format!("unhandled mock firehoseRpc: {other}"),
-            }))
+            other => serde_json::to_string(&RpcEnvelope::<()>::Err(PortError::Unsupported(
+                format!("unhandled mock firehoseRpc: {other}"),
+            )))
             .unwrap(),
         };
         Box::pin(async move { Ok(response) })
@@ -388,14 +389,13 @@ fn port_error_dto_and_js_error_parser_round_trip() {
         PortError::Internal("oops".into()),
     ];
     for err in errors {
-        let dto = PortErrorDto::from_port_error(&err);
-        let env: RpcEnvelope<()> = RpcEnvelope::Err(dto.clone());
+        let env: RpcEnvelope<()> = RpcEnvelope::Err(err.clone());
         let json = serde_json::to_string(&env).unwrap();
         let parsed: RpcEnvelope<()> = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.into_result().unwrap_err(), err);
 
-        let dto_json = serde_json::to_string(&dto).unwrap();
-        assert_eq!(parse_js_error_message(&dto_json), err);
+        let err_json = serde_json::to_string(&err).unwrap();
+        assert_eq!(parse_js_error_message(&err_json), err);
     }
 
     assert_eq!(
@@ -410,39 +410,39 @@ fn port_error_dto_and_js_error_parser_round_trip() {
 
 #[test]
 fn repo_patch_and_blob_cid_dtos_serialize_cleanly() {
-    let keep: RepoPatchDto = serde_json::from_str(r#"{"visibility":"private"}"#).unwrap();
+    let keep: RepoPatch = serde_json::from_str(r#"{"visibility":"private"}"#).unwrap();
     assert_eq!(keep.description, None);
     assert_eq!(keep.visibility, Some(Visibility::Private));
 
-    let clear: RepoPatchDto = serde_json::from_str(r#"{"description":null}"#).unwrap();
+    let clear: RepoPatch = serde_json::from_str(r#"{"description":null}"#).unwrap();
     assert_eq!(clear.description, Some(None));
 
-    let set: RepoPatchDto = serde_json::from_str(r#"{"description":"hello"}"#).unwrap();
+    let set: RepoPatch = serde_json::from_str(r#"{"description":"hello"}"#).unwrap();
     assert_eq!(set.description, Some(Some("hello".to_owned())));
 
-    let patch_json = serde_json::to_string(&RepoPatchDto::from(RepoPatch {
+    let patch_json = serde_json::to_string(&RepoPatch {
         description: Some(None),
         ..RepoPatch::default()
-    }))
+    })
     .unwrap();
     assert_eq!(patch_json, r#"{"description":null}"#);
 
     let blob_cid = BlobCid::from_bytes(b"hello blob");
-    let blob_dto = StoredBlobMetaDto {
-        cid: blob_cid.to_string(),
+    let blob_meta = StoredBlobMeta {
+        cid: blob_cid,
         mime_type: "text/plain".into(),
         size: 10,
         rev: None,
         created_at_secs: 42,
     };
-    let blob_val = serde_json::to_value(&blob_dto).unwrap();
+    let blob_val = serde_json::to_value(&blob_meta).unwrap();
     assert_eq!(blob_val["cid"], serde_json::json!(blob_cid.to_string()));
 
-    let page_dto = BlobListPageDto {
-        cids: vec![blob_cid.to_string()],
-        next_cursor: None,
-    };
-    let page = prusik_ports::BlobListPage::try_from(page_dto).unwrap();
+    let page_json = serde_json::json!({
+        "cids": [blob_cid.to_string()],
+        "next_cursor": null,
+    });
+    let page: BlobListPage = serde_json::from_value(page_json).unwrap();
     assert_eq!(page.cids, vec![blob_cid]);
 }
 
@@ -467,24 +467,24 @@ fn build_car_produces_valid_full_and_proof_cars() {
     .unwrap();
 
     let records_json = serde_json::to_string(&vec![
-        CarRecordInput {
-            collection: "org.tangled.track.ticket".into(),
-            rkey: "1".into(),
-            cid: cid_a.to_string(),
-            body_b64: encode_b64(&rec_a),
+        StoredRecord {
+            collection: RecordCollection::new("org.tangled.track.ticket").unwrap(),
+            rkey: RecordRkey::new("1").unwrap(),
+            cid: cid_a,
+            body: Bytes::from(rec_a.clone()),
         },
-        CarRecordInput {
-            collection: "org.tangled.track.ticket".into(),
-            rkey: "2".into(),
-            cid: cid_b.to_string(),
-            body_b64: encode_b64(&rec_b),
+        StoredRecord {
+            collection: RecordCollection::new("org.tangled.track.ticket").unwrap(),
+            rkey: RecordRkey::new("2").unwrap(),
+            cid: cid_b,
+            body: Bytes::from(rec_b.clone()),
         },
     ])
     .unwrap();
 
     let full_car = build_car_bytes(
         &committed.commit.record_cid.to_string(),
-        committed.commit.bytes.clone(),
+        &committed.commit.bytes,
         &records_json,
         None,
     )
@@ -496,7 +496,7 @@ fn build_car_produces_valid_full_and_proof_cars() {
 
     let proof_car = build_car_bytes(
         &committed.commit.record_cid.to_string(),
-        committed.commit.bytes,
+        &committed.commit.bytes,
         &records_json,
         Some("org.tangled.track.ticket/1"),
     )
@@ -713,7 +713,7 @@ fn handle_http_streams_atproto_blobs_and_lfs_objects_zero_copy() {
 }
 
 #[test]
-fn flush_repo_outbox_delivers_only_public_frames_and_marks_them_done() {
+fn outbox_and_firehose_adapters_deliver_only_public_frames_and_mark_them_done() {
     let bridge = Arc::new(MockHostBridge::default());
     let repo_did = RepoDid::new("did:plc:repo1234567890abcdef").unwrap();
     let rev_pub = Tid::from_parts(1_700_000_000_000_001, 1).unwrap();
@@ -745,15 +745,22 @@ fn flush_repo_outbox_delivers_only_public_frames_and_marks_them_done() {
     );
 
     futures::executor::block_on(async {
-        let count = execute_flush_outbox(
-            repo_did.as_str(),
-            &test_config_json(),
-            TEST_SIGNING_KEY_HEX,
-            Arc::clone(&bridge),
-        )
-        .await
-        .unwrap();
-        assert_eq!(count, 1);
+        let meta = BridgeRepoMetaStore::new(Arc::clone(&bridge));
+        let firehose = BridgeFirehoseHub::new(Arc::clone(&bridge));
+        let pending = meta.outbox_pending(&repo_did, 10).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].rev, rev_pub);
+
+        for entry in pending {
+            let seq = firehose
+                .deliver_public_frame(&entry.repo_did, &entry.rev, entry.frame)
+                .await
+                .unwrap();
+            assert_eq!(seq, 1);
+            meta.mark_outbox_delivered(&repo_did, &entry.rev)
+                .await
+                .unwrap();
+        }
 
         let state = bridge.state.lock().unwrap();
         assert_eq!(state.firehose_frames.len(), 1);
@@ -833,11 +840,10 @@ fn wasm_config_m3_fields_and_compaction_swap_dto_round_trip() {
         retire_pack_ids: vec!["l0-1".to_owned(), "l0-2".to_owned()],
         retiring_at: UnixSeconds::new(1_700_000_900),
     };
-    let dto = CompactionSwapTxDto::from(swap.clone());
-    let json = serde_json::to_string(&dto).unwrap();
-    assert!(json.contains("\"inline_bytes_b64\":\"UEFDSwAAAAI=\""));
-    let back: CompactionSwapTxDto = serde_json::from_str(&json).unwrap();
-    assert_eq!(CompactionSwapTx::try_from(back).unwrap(), swap);
+    let json = serde_json::to_string(&swap).unwrap();
+    assert!(json.contains("\"inline_bytes\":\"UEFDSwAAAAI=\""));
+    let back: CompactionSwapTx = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, swap);
 }
 
 struct M3RpcRecorderBridge {
@@ -950,7 +956,7 @@ impl HostBridge for M3RpcRecorderBridge {
                 serde_json::to_string(&RpcEnvelope::Ok(none)).unwrap()
             }
             "commitPush" => {
-                let res = PushCommitResultDto {
+                let res = PushCommitResult {
                     refs: RefSnapshot {
                         default_branch: BranchName::new("main").unwrap(),
                         refs: BTreeMap::new(),
@@ -1529,9 +1535,9 @@ fn m3_repo_registry_compute_adapters_and_run_repo_compaction_work() {
                 transition: RefTransition::Create { new: oid256 },
             }],
             rejected_commands: Vec::new(),
-            caps: ReceivePackCapsDto {
+            caps: ReceivePackCaps {
                 report_status: true,
-                ..ReceivePackCapsDto::default()
+                ..ReceivePackCaps::default()
             },
             push_options: Vec::new(),
             pack: Some(PreparedPackSummary {

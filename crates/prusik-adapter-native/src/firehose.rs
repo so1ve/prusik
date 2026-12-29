@@ -1,12 +1,14 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use prusik_ports::{BoxFuture, FirehoseFrame, FirehoseHub, PortError};
+use prusik_ports::{BoxFuture, Clock, FirehoseFrame, FirehoseHub, PortError};
 use prusik_types::{RepoDid, Tid};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use tokio::sync::broadcast;
+
+use crate::SystemClock;
+use crate::sqlite_util::{map_sql, open_sqlite, spawn_db};
 
 const DEFAULT_RETENTION_SECS: i64 = 72 * 60 * 60;
 const BROADCAST_CAPACITY: usize = 1024;
@@ -47,35 +49,25 @@ impl SqliteFirehoseHub {
         let dir = data_dir.as_ref();
         std::fs::create_dir_all(dir)
             .map_err(|e| PortError::Internal(format!("create data dir {}: {e}", dir.display())))?;
-        let path = dir.join("registry.sqlite");
-        let conn = Connection::open(&path).map_err(|e| map_sql(&e))?;
-        conn.pragma_update(None, "journal_mode", "WAL")
-            .map_err(|e| map_sql(&e))?;
-        conn.pragma_update(None, "synchronous", "NORMAL")
-            .map_err(|e| map_sql(&e))?;
-        conn.pragma_update(None, "busy_timeout", 5000i64)
-            .map_err(|e| map_sql(&e))?;
-        conn.execute_batch(FIREHOSE_SCHEMA)
-            .map_err(|e| map_sql(&e))?;
-        let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-            tx,
-            retention_secs: DEFAULT_RETENTION_SECS,
-        })
+        let conn = open_sqlite(Some(&dir.join("registry.sqlite")), FIREHOSE_SCHEMA, false)?;
+
+        Ok(Self::from_conn(conn))
     }
 
     /// Creates an in-memory Firehose hub for tests.
     pub fn in_memory() -> Result<Self, PortError> {
-        let conn = Connection::open_in_memory().map_err(|e| map_sql(&e))?;
-        conn.execute_batch(FIREHOSE_SCHEMA)
-            .map_err(|e| map_sql(&e))?;
+        let conn = open_sqlite(None, FIREHOSE_SCHEMA, false)?;
+
+        Ok(Self::from_conn(conn))
+    }
+
+    fn from_conn(conn: Connection) -> Self {
         let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
-        Ok(Self {
+        Self {
             conn: Arc::new(Mutex::new(conn)),
             tx,
             retention_secs: DEFAULT_RETENTION_SECS,
-        })
+        }
     }
 
     pub fn with_retention_secs(mut self, secs: i64) -> Self {
@@ -88,32 +80,6 @@ impl SqliteFirehoseHub {
     pub fn subscribe(&self) -> broadcast::Receiver<FirehoseFrame> {
         self.tx.subscribe()
     }
-}
-
-fn map_sql(err: &rusqlite::Error) -> PortError {
-    PortError::Internal(format!("sqlite firehose error: {err}"))
-}
-
-async fn spawn_db<T, F>(conn: Arc<Mutex<Connection>>, f: F) -> Result<T, PortError>
-where
-    T: Send + 'static,
-    F: FnOnce(&mut Connection) -> Result<T, PortError> + Send + 'static,
-{
-    tokio::task::spawn_blocking(move || {
-        let mut guard = conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        f(&mut guard)
-    })
-    .await
-    .map_err(|e| PortError::Internal(format!("blocking firehose task panicked: {e}")))?
-}
-
-fn now_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 impl FirehoseHub for SqliteFirehoseHub {
@@ -132,7 +98,7 @@ impl FirehoseHub for SqliteFirehoseHub {
             spawn_db(conn, move |conn| {
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(|e| map_sql(&e))?;
+                    .map_err(map_sql)?;
                 if let Some(existing) = tx
                     .query_row(
                         "SELECT seq FROM firehose_frames WHERE repo_did = ?1 AND rev = ?2",
@@ -140,31 +106,31 @@ impl FirehoseHub for SqliteFirehoseHub {
                         |row| row.get::<_, i64>(0),
                     )
                     .optional()
-                    .map_err(|e| map_sql(&e))?
+                    .map_err(map_sql)?
                 {
                     return Ok(existing);
                 }
 
-                let now = now_unix_secs();
+                let now = SystemClock.now_unix_seconds();
                 tx.execute(
                     "INSERT INTO firehose_frames (repo_did, rev, bytes, created_at) VALUES (?1, ?2, ?3, ?4)",
                     params![repo.as_str(), rev.as_str(), frame.as_ref(), now],
                 )
-                .map_err(|e| map_sql(&e))?;
+                .map_err(map_sql)?;
                 let seq = tx.last_insert_rowid();
                 tx.execute(
                     "INSERT INTO firehose_meta (id, latest_seq) VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET latest_seq = MAX(latest_seq, excluded.latest_seq)",
                     params![seq],
                 )
-                .map_err(|e| map_sql(&e))?;
+                .map_err(map_sql)?;
 
                 let cutoff = now.saturating_sub(retention);
                 tx.execute(
                     "DELETE FROM firehose_frames WHERE created_at < ?1",
                     params![cutoff],
                 )
-                .map_err(|e| map_sql(&e))?;
-                tx.commit().map_err(|e| map_sql(&e))?;
+                .map_err(map_sql)?;
+                tx.commit().map_err(map_sql)?;
 
                 // Broadcast while still holding the serialized SQLite mutex so live
                 // subscribers always observe strictly monotonic `seq` ordering.
@@ -191,7 +157,7 @@ impl FirehoseHub for SqliteFirehoseHub {
                         |row| row.get::<_, i64>(0),
                     )
                     .optional()
-                    .map_err(|e| map_sql(&e))?
+                    .map_err(map_sql)?
                     .unwrap_or(0);
                 let from_frames: i64 = conn
                     .query_row(
@@ -199,7 +165,7 @@ impl FirehoseHub for SqliteFirehoseHub {
                         [],
                         |row| row.get::<_, i64>(0),
                     )
-                    .map_err(|e| map_sql(&e))?;
+                    .map_err(map_sql)?;
                 Ok(from_meta.max(from_frames))
             })
             .await
@@ -213,7 +179,7 @@ impl FirehoseHub for SqliteFirehoseHub {
                 conn.query_row("SELECT MIN(seq) FROM firehose_frames", [], |row| {
                     row.get::<_, Option<i64>>(0)
                 })
-                .map_err(|e| map_sql(&e))
+                .map_err(map_sql)
             })
             .await
         })
@@ -231,7 +197,7 @@ impl FirehoseHub for SqliteFirehoseHub {
                     .prepare(
                         "SELECT seq, repo_did, rev, bytes FROM firehose_frames WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
                     )
-                    .map_err(|e| map_sql(&e))?;
+                    .map_err(map_sql)?;
                 let rows = stmt
                     .query_map(params![after_seq, i64::from(limit)], |row| {
                         Ok((
@@ -241,10 +207,10 @@ impl FirehoseHub for SqliteFirehoseHub {
                             row.get::<_, Vec<u8>>(3)?,
                         ))
                     })
-                    .map_err(|e| map_sql(&e))?;
+                    .map_err(map_sql)?;
                 let mut out = Vec::new();
                 for item in rows {
-                    let (seq, repo_str, rev_str, bytes) = item.map_err(|e| map_sql(&e))?;
+                    let (seq, repo_str, rev_str, bytes) = item.map_err(map_sql)?;
                     out.push(FirehoseFrame {
                         seq,
                         repo_did: RepoDid::new(repo_str)

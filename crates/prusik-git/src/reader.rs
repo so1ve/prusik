@@ -535,7 +535,7 @@ impl PackObjectReader {
 
     async fn ensure_pack_cache(&self, needed_packs: &HashSet<&str>) -> Result<(), GitError> {
         let needs_refresh = {
-            let guard = self.cache.lock().expect("pack cache mutex poisoned");
+            let guard = self.cache.lock().unwrap();
             !guard.loaded
                 || needed_packs.iter().any(|pack_id| {
                     !guard.inline_packs.contains_key(*pack_id)
@@ -547,7 +547,7 @@ impl PackObjectReader {
         }
 
         let packs = self.meta.list_packs(&self.repo).await?;
-        let mut guard = self.cache.lock().expect("pack cache mutex poisoned");
+        let mut guard = self.cache.lock().unwrap();
         guard.loaded = true;
         for pack in packs {
             if let Some(inline) = pack.inline_bytes {

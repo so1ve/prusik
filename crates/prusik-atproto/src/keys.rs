@@ -170,6 +170,21 @@ impl K256Signer {
         Ok(Self { key })
     }
 
+    /// Parses a 64-character hexadecimal (optional `0x` prefix) secp256k1
+    /// private scalar into a [`K256Signer`].
+    pub fn from_hex(hex: &str) -> Result<Self, KeyError> {
+        let trimmed = hex.trim();
+        let stripped = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+            .unwrap_or(trimmed);
+        let bytes = prusik_types::decode_hex(stripped).ok_or(KeyError::InvalidSigningKey)?;
+        if bytes.len() != 32 {
+            return Err(KeyError::InvalidSigningKey);
+        }
+        Self::from_slice(&bytes)
+    }
+
     pub fn generate(entropy: &dyn Entropy) -> Result<Self, PortError> {
         for _ in 0..MAX_SCALAR_ATTEMPTS {
             let mut bytes = [0u8; 32];
@@ -205,7 +220,7 @@ impl Signer for K256Signer {
             .to_encoded_point(true)
             .as_bytes()
             .try_into()
-            .expect("compressed secp256k1 point is 33 bytes")
+            .unwrap()
     }
 }
 
@@ -247,5 +262,19 @@ mod tests {
         assert!(parsed.normalize_s().is_none(), "must be low-S");
         verify_secp256k1(&signer.public_key_compressed(), b"prusik", &sig).unwrap();
         assert!(verify_secp256k1(&signer.public_key_compressed(), b"other", &sig).is_err());
+
+        let hex = prusik_types::lowercase_hex(&[3u8; 32]);
+        assert_eq!(
+            K256Signer::from_hex(&hex).unwrap().public_key_compressed(),
+            signer.public_key_compressed()
+        );
+        assert_eq!(
+            K256Signer::from_hex(&format!("  0x{hex}\n"))
+                .unwrap()
+                .public_key_compressed(),
+            signer.public_key_compressed()
+        );
+        assert!(K256Signer::from_hex("abcd").is_err());
+        assert!(K256Signer::from_hex("zz").is_err());
     }
 }

@@ -152,12 +152,9 @@ pub async fn submit_plc_operation(
     }
 }
 
-/// Builds the knot's `/.well-known/did.json` DID document per Tangled 1.0.
-pub fn knot_did_document(
-    id: &KnotId,
-    public_key_compressed: &[u8; 33],
-    service_url: &Url,
-) -> Value {
+/// Builds a Tangled 1.0 W3C DID document for any DID (`KnotId` or `RepoDid`)
+/// hosted on `service_url`.
+pub fn did_document(did: &str, public_key_compressed: &[u8; 33], service_url: &Url) -> Value {
     let base = service_url.as_str().trim_end_matches('/');
     json!({
         "@context": [
@@ -165,11 +162,11 @@ pub fn knot_did_document(
             "https://w3id.org/security/multikey/v1",
             "https://w3id.org/security/suites/secp256k1-2019/v1"
         ],
-        "id": id.as_str(),
+        "id": did,
         "verificationMethod": [{
-            "id": format!("{id}#{ATPROTO_METHOD}"),
+            "id": format!("{did}#{ATPROTO_METHOD}"),
             "type": "Multikey",
-            "controller": id.as_str(),
+            "controller": did,
             "publicKeyMultibase": multikey_secp256k1(public_key_compressed)
         }],
         "service": [{
@@ -182,6 +179,15 @@ pub fn knot_did_document(
             "serviceEndpoint": base
         }]
     })
+}
+
+/// Builds the knot's `/.well-known/did.json` DID document per Tangled 1.0.
+pub fn knot_did_document(
+    id: &KnotId,
+    public_key_compressed: &[u8; 33],
+    service_url: &Url,
+) -> Value {
+    did_document(id.as_str(), public_key_compressed, service_url)
 }
 
 #[cfg(test)]

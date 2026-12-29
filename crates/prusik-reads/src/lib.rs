@@ -32,7 +32,8 @@ pub use objects::{
 };
 use prusik_ports::{BoxFuture, Clock, MaybeSend, PortError, RefSnapshot, RepoMetaStore};
 use prusik_types::{ObjectKind, Oid, RepoDid, RepoPath};
-pub use rev::{is_public_ref, is_reserved_ref};
+pub use rev::is_public_ref;
+use serde::{Deserialize, Serialize};
 pub use wire::{
     AnnotationOut, ArchiveData, ArchiveFormat, ArchivePrefix, BlameAuthorOut, BlameCommitOut,
     BlameOut, BlameRunOut, BlobData, BranchInfoOut, BranchOut, ByteChangesOut, CommitOut,
@@ -114,7 +115,8 @@ impl<T: GitObjectReader + ?Sized> GitObjectReader for &T {
 }
 
 /// Resource and timeout limits applied by [`GitReadEngine`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ReadBudgets {
     pub max_blob_bytes: u64,
     pub max_diff_blob_bytes: u64,
@@ -340,7 +342,7 @@ where
     /// Parses `.gitmodules` at `commit`, returning an empty list if absent or
     /// non-file.
     pub async fn submodules(&self, commit: Oid) -> Result<Vec<Submodule>, ReadsError> {
-        let gitmodules_path = RepoPath::new(".gitmodules").expect("literal path is valid");
+        let gitmodules_path = RepoPath::new(".gitmodules").unwrap();
         let Some(entry) = self.entry_at(commit, &gitmodules_path).await? else {
             return Ok(Vec::new());
         };

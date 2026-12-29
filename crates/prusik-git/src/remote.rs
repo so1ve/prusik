@@ -1,11 +1,10 @@
 use std::collections::HashSet;
-use std::fmt;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use http::header::{self, HeaderName, HeaderValue};
-use prusik_ports::{HttpClient, HttpRequest};
+use prusik_ports::{HttpClient, HttpRequest, RemoteSyncAuth};
 use prusik_types::{BranchName, ObjectFormat, Oid, PackLimits};
 use url::Url;
 
@@ -18,35 +17,6 @@ const GIT_PROTOCOL_HEADER: HeaderName = HeaderName::from_static("git-protocol");
 const UPLOAD_PACK_REQUEST_MIME: &str = "application/x-git-upload-pack-request";
 const UPLOAD_PACK_RESULT_MIME: &str = "application/x-git-upload-pack-result";
 const UPLOAD_PACK_ADVERT_MIME: &str = "application/x-git-upload-pack-advertisement";
-
-/// Authentication credentials attached to outbound Git Smart HTTP requests.
-#[derive(Clone, Default, PartialEq, Eq)]
-pub enum RemoteAuth {
-    #[default]
-    None,
-    Bearer(String),
-    Basic {
-        user: String,
-        password: String,
-    },
-}
-
-impl fmt::Debug for RemoteAuth {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::None => f.write_str("RemoteAuth::None"),
-            Self::Bearer(_) => f
-                .debug_tuple("RemoteAuth::Bearer")
-                .field(&"<redacted>")
-                .finish(),
-            Self::Basic { user, .. } => f
-                .debug_struct("RemoteAuth::Basic")
-                .field("user", user)
-                .field("password", &"<redacted>")
-                .finish(),
-        }
-    }
-}
 
 /// Git Smart HTTP wire protocol version negotiated with a remote server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -172,7 +142,7 @@ impl RemoteDiscovery {
 pub async fn discover_remote_refs(
     http: &dyn HttpClient,
     url: &Url,
-    auth: &RemoteAuth,
+    auth: &RemoteSyncAuth,
 ) -> Result<RemoteDiscovery, GitError> {
     let info_url = endpoint_url(url, "info/refs", Some("service=git-upload-pack"))?;
     let mut req = HttpRequest::get(info_url);
@@ -211,7 +181,7 @@ pub async fn discover_remote_refs(
 pub async fn fetch_remote_pack(
     http: &dyn HttpClient,
     url: &Url,
-    auth: &RemoteAuth,
+    auth: &RemoteSyncAuth,
     discovery: &RemoteDiscovery,
     wants: &[Oid],
     haves: &[Oid],
@@ -294,7 +264,7 @@ pub async fn fetch_remote_pack(
 async fn discover_v2_ls_refs(
     http: &dyn HttpClient,
     url: &Url,
-    auth: &RemoteAuth,
+    auth: &RemoteSyncAuth,
     cap_lines: &[&[u8]],
 ) -> Result<RemoteDiscovery, GitError> {
     let mut capabilities = Vec::with_capacity(cap_lines.len());
@@ -518,7 +488,7 @@ fn parse_v1_discovery(lines: &[&[u8]]) -> Result<RemoteDiscovery, GitError> {
 async fn fetch_v2_pack(
     http: &dyn HttpClient,
     upload_url: Url,
-    auth: &RemoteAuth,
+    auth: &RemoteSyncAuth,
     discovery: &RemoteDiscovery,
     wants: &[Oid],
     haves: &[Oid],
@@ -643,7 +613,7 @@ fn parse_v2_fetch_response(body: &[u8], limits: &PackLimits) -> Result<Bytes, Gi
 async fn fetch_v1_pack(
     http: &dyn HttpClient,
     upload_url: Url,
-    auth: &RemoteAuth,
+    auth: &RemoteSyncAuth,
     discovery: &RemoteDiscovery,
     wants: &[Oid],
     haves: &[Oid],
@@ -879,7 +849,7 @@ fn endpoint_url(base: &Url, suffix: &str, query: Option<&str>) -> Result<Url, Gi
 
 fn apply_common_headers(
     req: &mut HttpRequest,
-    auth: &RemoteAuth,
+    auth: &RemoteSyncAuth,
     protocol_v2: bool,
 ) -> Result<(), GitError> {
     req.headers
@@ -889,14 +859,14 @@ fn apply_common_headers(
             .insert(GIT_PROTOCOL_HEADER, HeaderValue::from_static("version=2"));
     }
     match auth {
-        RemoteAuth::None => {}
-        RemoteAuth::Bearer(token) => {
+        RemoteSyncAuth::None => {}
+        RemoteSyncAuth::Bearer { token } => {
             let val = HeaderValue::from_str(&format!("Bearer {token}"))
                 .map_err(|_| GitError::Protocol("invalid Bearer authorization token".into()))?;
             req.headers.insert(header::AUTHORIZATION, val);
         }
-        RemoteAuth::Basic { user, password } => {
-            let encoded = BASE64_STANDARD.encode(format!("{user}:{password}"));
+        RemoteSyncAuth::Basic { username, password } => {
+            let encoded = BASE64_STANDARD.encode(format!("{username}:{password}"));
             let val = HeaderValue::from_str(&format!("Basic {encoded}"))
                 .map_err(|_| GitError::Protocol("invalid Basic authorization header".into()))?;
             req.headers.insert(header::AUTHORIZATION, val);

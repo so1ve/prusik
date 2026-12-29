@@ -1,4 +1,4 @@
-import { createHostBridge } from "./bridge.js";
+import { createHostBridge, type HostBridge } from "./bridge.js";
 import { ComputeContainer } from "./compute-container.js";
 import { buildKnotConfig, requireSigningKeyHex } from "./config.js";
 import { PortBridgeError } from "./errors.js";
@@ -10,16 +10,29 @@ import {
 } from "./offload.js";
 import { handleNotifyQueue, type NotifyWriteQueueMessage } from "./queue.js";
 import { RepoDO } from "./repo-do.js";
-import type { HostBridge, R2StreamSpec, WasmHttpRequest } from "./types.js";
+import { readBoundedBody } from "./ssrf.js";
 import {
+  parse_firehose_cursor,
   wasmCommitStreamingReceivePack,
   wasmHandleHttp,
-  wasmParseFirehoseCursor,
   wasmPrepareStreamingReceivePack,
   type WasmHttpResponse,
 } from "./wasm-runtime.js";
 
 export { ComputeContainer, FirehoseDO, RepoDO };
+
+interface WasmHttpRequest {
+  method: string;
+  path: string;
+  query: string | null;
+  headers: [string, string][];
+}
+
+interface R2StreamSpec {
+  key: string;
+  offset?: number;
+  length?: number;
+}
 
 const MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024;
 const TEXT_DECODER = new TextDecoder();
@@ -69,48 +82,6 @@ function parseContentLength(req: Request): number | null {
   }
   const parsed = Number(raw);
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
-}
-
-async function readBoundedRequestBody(
-  req: Request,
-  maxBytes: number,
-): Promise<Uint8Array | null> {
-  const declaredLen = parseContentLength(req);
-  if (declaredLen !== null && declaredLen > maxBytes) {
-    await req.body?.cancel();
-    return null;
-  }
-  if (!req.body) {
-    return new Uint8Array(0);
-  }
-  const reader = req.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        break;
-      }
-      if (value) {
-        total += value.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel();
-          return null;
-        }
-        chunks.push(value);
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return out;
 }
 
 function buildWasmResponseHeaders(headersJson: string): Headers {
@@ -243,9 +214,8 @@ async function handleSubscribeRepos(
   env: Env,
 ): Promise<Response> {
   const hasAuth = request.headers.has("Authorization");
-  const rawCursor = url.searchParams.get("cursor") ?? undefined;
   try {
-    wasmParseFirehoseCursor(rawCursor);
+    parse_firehose_cursor(url.searchParams.get("cursor"));
   } catch (err) {
     return jsonError(
       400,
@@ -315,31 +285,15 @@ async function handleRequest(
   let reqBody: Uint8Array;
   if (method === "GET" || method === "HEAD" || method === "OPTIONS") {
     reqBody = new Uint8Array(0);
-  } else if (method === "POST" && isComputeOffloadEnabled(env) && isReceivePackRoute(url.pathname)) {
-    const declaredLen = parseContentLength(request);
-    if (declaredLen !== null && declaredLen > MAX_REQUEST_BODY_BYTES) {
-      return handleStreamingReceivePack(
-        env,
-        wasmReq,
-        request.body,
-        request.headers.get("Content-Encoding"),
-        configJson,
-        signingKeyHex,
-        bridge,
-        hasAuth,
-      );
-    }
-    if (declaredLen === null) {
-      // Chunked Transfer-Encoding (used by real `git` for packs > 1 MiB):
-      // stay on the normal WASM path for bodies within `MAX_REQUEST_BODY_BYTES`
-      // so small pushes never wake compute; spill seamlessly to streaming
-      // compute if the body overflows `MAX_REQUEST_BODY_BYTES`.
-      const bodyResult = await readBoundedOrSpillStream(request.body, MAX_REQUEST_BODY_BYTES);
-      if (bodyResult.kind === "spilled") {
+  } else {
+    let buffered: Uint8Array | null = null;
+    if (method === "POST" && isComputeOffloadEnabled(env) && isReceivePackRoute(url.pathname)) {
+      const declaredLen = parseContentLength(request);
+      if (declaredLen !== null && declaredLen > MAX_REQUEST_BODY_BYTES) {
         return handleStreamingReceivePack(
           env,
           wasmReq,
-          bodyResult.stream,
+          request.body,
           request.headers.get("Content-Encoding"),
           configJson,
           signingKeyHex,
@@ -347,30 +301,45 @@ async function handleRequest(
           hasAuth,
         );
       }
-      reqBody = bodyResult.bytes;
-    } else {
-      const bounded = await readBoundedRequestBody(request, MAX_REQUEST_BODY_BYTES);
-      if (bounded === null) {
-        return jsonError(
-          413,
-          "RequestTooLarge",
-          `request body exceeds limit of ${MAX_REQUEST_BODY_BYTES} bytes`,
-          hasAuth,
-        );
+      if (declaredLen === null) {
+        // Chunked Transfer-Encoding (used by real `git` for packs > 1 MiB):
+        // stay on the normal WASM path for bodies within `MAX_REQUEST_BODY_BYTES`
+        // so small pushes never wake compute; spill seamlessly to streaming
+        // compute if the body overflows `MAX_REQUEST_BODY_BYTES`.
+        const bodyResult = await readBoundedOrSpillStream(request.body, MAX_REQUEST_BODY_BYTES);
+        if (bodyResult.kind === "spilled") {
+          return handleStreamingReceivePack(
+            env,
+            wasmReq,
+            bodyResult.stream,
+            request.headers.get("Content-Encoding"),
+            configJson,
+            signingKeyHex,
+            bridge,
+            hasAuth,
+          );
+        }
+        buffered = bodyResult.bytes;
       }
-      reqBody = bounded;
     }
-  } else {
-    const bounded = await readBoundedRequestBody(request, MAX_REQUEST_BODY_BYTES);
-    if (bounded === null) {
-      return jsonError(
-        413,
-        "RequestTooLarge",
-        `request body exceeds limit of ${MAX_REQUEST_BODY_BYTES} bytes`,
-        hasAuth,
-      );
+
+    if (buffered !== null) {
+      reqBody = buffered;
+    } else {
+      try {
+        reqBody = await readBoundedBody(request.headers, request.body, MAX_REQUEST_BODY_BYTES);
+      } catch (err) {
+        if (err instanceof PortBridgeError && err.code === "too_large") {
+          return jsonError(
+            413,
+            "RequestTooLarge",
+            `request body exceeds limit of ${MAX_REQUEST_BODY_BYTES} bytes`,
+            hasAuth,
+          );
+        }
+        throw err;
+      }
     }
-    reqBody = bounded;
   }
 
   const outcome = await wasmHandleHttp(

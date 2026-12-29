@@ -1,11 +1,38 @@
 import { isComputeOffloadEnabled } from "./offload.js";
-import type {
-  AdmissionPolicyStr,
-  CompactionPolicyDto,
-  ObjectFormatStr,
-  StorageQuotaDto,
-  WasmKnotConfig,
-} from "./types.js";
+import type { ObjectFormatStr } from "./types.js";
+
+type AdmissionPolicyStr = "closed" | "open";
+
+interface StorageQuotaDto {
+  max_repo_bytes: number | null;
+  max_owner_bytes: number | null;
+}
+
+interface CompactionPolicyDto {
+  min_l0_packs: number;
+  max_l0_bytes: number;
+  retire_grace_secs: number;
+}
+
+export interface WasmKnotConfig {
+  hostname: string;
+  service_url: string;
+  admins: string[];
+  plc_url?: string;
+  default_object_format?: ObjectFormatStr;
+  admission?: AdmissionPolicyStr;
+  crawlers: string[];
+  contact_email?: string | null;
+  privacy_policy_url?: string | null;
+  terms_of_service_url?: string | null;
+  inline_pack_threshold_bytes?: number;
+  storage_quota?: StorageQuotaDto;
+  legacy_admin_secret?: string | null;
+  trusted_indexers?: string[];
+  compute_offload_threshold_bytes?: number;
+  compute_offload_enabled?: boolean;
+  compaction_policy?: CompactionPolicyDto;
+}
 
 const DEFAULT_MIN_L0_PACKS = 16;
 const DEFAULT_MAX_L0_BYTES = 32 * 1024 * 1024;
@@ -33,11 +60,6 @@ function parseOptionalNonNegativeInt(raw: string | undefined): number | null {
   return parsed;
 }
 
-export function resolveComputeOffloadThresholdBytes(env: Env): number | undefined {
-  const parsed = parseOptionalNonNegativeInt(env.COMPUTE_OFFLOAD_THRESHOLD_BYTES);
-  return parsed !== null ? parsed : undefined;
-}
-
 export function buildKnotConfig(env: Env): WasmKnotConfig {
   const formatRaw = (env.KNOT_OBJECT_FORMAT ?? "sha256").trim().toLowerCase();
   const defaultObjectFormat: ObjectFormatStr = formatRaw === "sha1" ? "sha1" : "sha256";
@@ -57,8 +79,7 @@ export function buildKnotConfig(env: Env): WasmKnotConfig {
       ? { max_repo_bytes: maxRepoBytes, max_owner_bytes: maxOwnerBytes }
       : undefined;
 
-  const offloadEnabled = isComputeOffloadEnabled(env);
-  const offloadThreshold = resolveComputeOffloadThresholdBytes(env);
+  const offloadThreshold = parseOptionalNonNegativeInt(env.COMPUTE_OFFLOAD_THRESHOLD_BYTES);
 
   const config: WasmKnotConfig = {
     hostname: env.KNOT_HOSTNAME,
@@ -73,7 +94,7 @@ export function buildKnotConfig(env: Env): WasmKnotConfig {
       privacyPolicyUrl && privacyPolicyUrl.length > 0 ? privacyPolicyUrl : null,
     terms_of_service_url:
       termsOfServiceUrl && termsOfServiceUrl.length > 0 ? termsOfServiceUrl : null,
-    compute_offload_enabled: offloadEnabled,
+    compute_offload_enabled: isComputeOffloadEnabled(env),
   };
 
   if (legacyAdminSecret && legacyAdminSecret.length > 0) {
@@ -85,19 +106,18 @@ export function buildKnotConfig(env: Env): WasmKnotConfig {
   if (storageQuota !== undefined) {
     config.storage_quota = storageQuota;
   }
-  if (offloadThreshold !== undefined) {
+  if (offloadThreshold !== null) {
     config.compute_offload_threshold_bytes = offloadThreshold;
   }
   const minL0Packs = parseOptionalNonNegativeInt(env.KNOT_COMPACTION_MIN_L0_PACKS);
   const maxL0Bytes = parseOptionalNonNegativeInt(env.KNOT_COMPACTION_MAX_L0_BYTES);
   const retireGraceSecs = parseOptionalNonNegativeInt(env.KNOT_COMPACTION_RETIRE_GRACE_SECS);
   if (minL0Packs !== null || maxL0Bytes !== null || retireGraceSecs !== null) {
-    const policy: CompactionPolicyDto = {
+    config.compaction_policy = {
       min_l0_packs: minL0Packs ?? DEFAULT_MIN_L0_PACKS,
       max_l0_bytes: maxL0Bytes ?? DEFAULT_MAX_L0_BYTES,
       retire_grace_secs: retireGraceSecs ?? DEFAULT_RETIRE_GRACE_SECS,
     };
-    config.compaction_policy = policy;
   }
 
   return config;

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use http::header;
-use prusik_atproto::{multikey_secp256k1, verify_secp256k1};
+use prusik_atproto::{multikey_secp256k1, sign_es256k_jwt, verify_secp256k1};
 use prusik_atrepo::{Ipld, decode as decode_cbor};
 use prusik_ports::{
     BlockRecord, Clock, Entropy, FirehoseHub, HostedRepo, HttpClient, InviteCodeRecord,
@@ -31,14 +31,14 @@ use crate::auth::{AudienceScope, AuthScheme, ReplayMode};
 use crate::http_types::{CoreError, CoreRequest, CoreResponse, CoreResult, parse_json_body};
 use crate::space::{DEFAULT_LEASE_TTL_SECS, MAX_LEASE_TTL_SECS, MIN_LEASE_TTL_SECS};
 
-pub(crate) const RESERVE_KEY_NSID: &str = "org.tangled.repo.reserveKey";
-pub(crate) const MINT_TOKEN_NSID: &str = "org.tangled.repo.mintToken";
-pub(crate) const MINT_LINK_NSID: &str = "org.tangled.repo.mintLink";
-pub(crate) const CREATE_INVITE_CODE_NSID: &str = "org.tangled.temp.server.createInviteCode";
-pub(crate) const REDEEM_INVITE_CODE_NSID: &str = "org.tangled.temp.server.redeemInviteCode";
-pub(crate) const KNOT_MEMBER_COLLECTION: &str = "org.tangled.knot.member";
-pub(crate) const KNOT_BLOCK_COLLECTION: &str = "org.tangled.knot.block";
-pub(crate) const INDEXER_ALLOW_COLLECTION: &str = "org.tangled.space.indexer.allow";
+pub const RESERVE_KEY_NSID: &str = "org.tangled.repo.reserveKey";
+pub const MINT_TOKEN_NSID: &str = "org.tangled.repo.mintToken";
+pub const MINT_LINK_NSID: &str = "org.tangled.repo.mintLink";
+pub const CREATE_INVITE_CODE_NSID: &str = "org.tangled.temp.server.createInviteCode";
+pub const REDEEM_INVITE_CODE_NSID: &str = "org.tangled.temp.server.redeemInviteCode";
+pub const KNOT_MEMBER_COLLECTION: &str = "org.tangled.knot.member";
+pub const KNOT_BLOCK_COLLECTION: &str = "org.tangled.knot.block";
+pub const INDEXER_ALLOW_COLLECTION: &str = "org.tangled.space.indexer.allow";
 
 const INVITE_TTL_SECS: i64 = 2 * 24 * 60 * 60;
 const RESERVATION_TTL_SECS: i64 = 3_600;
@@ -77,7 +77,7 @@ const SPINDLE_REPO_PUSH_METHODS: &[&str] = &[
 ];
 
 /// Read XRPC methods eligible for `org.tangled.repo.mintLink` signed URLs.
-pub(crate) const LINKABLE: &[&str] = &[
+pub const LINKABLE: &[&str] = &[
     "org.tangled.git.getArchive",
     "org.tangled.git.getBlame",
     "org.tangled.git.getBlob",
@@ -108,9 +108,9 @@ pub(crate) const LINKABLE: &[&str] = &[
 /// Verified compact read link token extracted from `?token=...` or Git Basic
 /// `x-access-token:<token>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct VerifiedLink {
-    pub(crate) member: AccountDid,
-    pub(crate) download: Option<String>,
+pub struct VerifiedLink {
+    pub member: AccountDid,
+    pub download: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -169,13 +169,11 @@ struct LinkJwtClaims {
     download: Option<String>,
 }
 
-pub(crate) fn format_rfc3339(ts: UnixSeconds) -> String {
-    chrono::DateTime::from_timestamp(ts.get(), 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+pub fn format_rfc3339(ts: UnixSeconds) -> String {
+    prusik_reads::format_rfc3339(ts, 0)
 }
 
-pub(crate) fn url_is_https_or_loopback(url: &Url) -> bool {
+pub fn url_is_https_or_loopback(url: &Url) -> bool {
     if !url.has_host() {
         return false;
     }
@@ -274,7 +272,7 @@ fn parse_did_service(raw: &str) -> CoreResult<(ServiceDid, Option<String>)> {
 }
 
 fn indexer_allow_collection() -> RecordCollection {
-    RecordCollection::new(INDEXER_ALLOW_COLLECTION).expect("valid NSID")
+    RecordCollection::new(INDEXER_ALLOW_COLLECTION).unwrap()
 }
 
 impl<O, M, R, F, H, C, E, S> KnotService<O, M, R, F, H, C, E, S>
@@ -488,14 +486,7 @@ where
     // -----------------------------------------------------------------------
 
     /// `POST /xrpc/org.tangled.repo.reserveKey`
-    pub(crate) async fn handle_reserve_key(&self, req: &CoreRequest) -> CoreResponse {
-        match self.reserve_key_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn reserve_key_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn reserve_key(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let auth = self
             .authenticate_required(
                 req,
@@ -565,14 +556,7 @@ where
     // -----------------------------------------------------------------------
 
     /// `POST /xrpc/org.tangled.repo.mintToken`
-    pub(crate) async fn handle_mint_token(&self, req: &CoreRequest) -> CoreResponse {
-        match self.mint_token_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn mint_token_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn mint_token(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let input: MintTokenInput = parse_json_body(&req.body)?;
         let (aud_did, _fragment) = parse_did_service(&input.aud)?;
 
@@ -639,7 +623,6 @@ where
         self.entropy.fill_bytes(&mut nonce)?;
         let jti = lowercase_hex(&nonce);
 
-        let header_json = json!({ "alg": "ES256K", "typ": "JWT" });
         let payload_json = json!({
             "iss": hosted.did.as_str(),
             "aud": input.aud,
@@ -649,17 +632,7 @@ where
             "jti": jti,
             "act": { "sub": auth.issuer.as_str() },
         });
-        let header_b64 = URL_SAFE_NO_PAD.encode(
-            serde_json::to_vec(&header_json)
-                .map_err(|e| CoreError::new(WireError::internal(e.to_string())))?,
-        );
-        let payload_b64 = URL_SAFE_NO_PAD.encode(
-            serde_json::to_vec(&payload_json)
-                .map_err(|e| CoreError::new(WireError::internal(e.to_string())))?,
-        );
-        let signing_input = format!("{header_b64}.{payload_b64}");
-        let sig = self.signer.sign_secp256k1(signing_input.as_bytes())?;
-        let token = format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig));
+        let token = sign_es256k_jwt(self.signer.as_ref(), "JWT", &payload_json)?;
 
         Ok(CoreResponse::ok_json(&json!({ "token": token })))
     }
@@ -670,14 +643,7 @@ where
     // -----------------------------------------------------------------------
 
     /// `POST /xrpc/org.tangled.repo.mintLink`
-    pub(crate) async fn handle_mint_link(&self, req: &CoreRequest) -> CoreResponse {
-        match self.mint_link_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn mint_link_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn mint_link(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let input: MintLinkInput = parse_json_body(&req.body)?;
         let is_git = input.method.as_str() == GIT_UPLOAD_PACK_METHOD;
         if is_git && (!input.params.is_empty() || input.download.is_some()) {
@@ -728,10 +694,6 @@ where
         let expires_at = now.saturating_add_secs(ttl);
         let q = URL_SAFE_NO_PAD.encode(Sha256::digest(canonical_query.as_bytes()));
 
-        let header = LinkJwtHeader {
-            alg: "ES256K".to_owned(),
-            typ: LINK_JWT_TYP.to_owned(),
-        };
         let claims = LinkJwtClaims {
             iss: self.knot_id.as_str().to_owned(),
             aud: self.knot_id.as_str().to_owned(),
@@ -743,17 +705,7 @@ where
             q,
             download,
         };
-        let header_b64 = URL_SAFE_NO_PAD.encode(
-            serde_json::to_vec(&header)
-                .map_err(|e| CoreError::new(WireError::internal(e.to_string())))?,
-        );
-        let payload_b64 = URL_SAFE_NO_PAD.encode(
-            serde_json::to_vec(&claims)
-                .map_err(|e| CoreError::new(WireError::internal(e.to_string())))?,
-        );
-        let signing_input = format!("{header_b64}.{payload_b64}");
-        let sig = self.signer.sign_secp256k1(signing_input.as_bytes())?;
-        let token = format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig));
+        let token = sign_es256k_jwt(self.signer.as_ref(), LINK_JWT_TYP, &claims)?;
 
         let url = if is_git {
             let mut git_url = self.config.service_url.clone();
@@ -867,14 +819,7 @@ where
     // -----------------------------------------------------------------------
 
     /// `POST /xrpc/org.tangled.temp.server.createInviteCode`
-    pub(crate) async fn handle_create_invite_code(&self, req: &CoreRequest) -> CoreResponse {
-        match self.create_invite_code_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn create_invite_code_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn create_invite_code(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let admin = self
             .authenticate_admin_jwt_or_basic(req, CREATE_INVITE_CODE_NSID)
             .await?;
@@ -915,14 +860,7 @@ where
     }
 
     /// `POST /xrpc/org.tangled.temp.server.redeemInviteCode`
-    pub(crate) async fn handle_redeem_invite_code(&self, req: &CoreRequest) -> CoreResponse {
-        match self.redeem_invite_code_inner(req).await {
-            Ok(resp) => resp,
-            Err(err) => CoreResponse::core_error(err),
-        }
-    }
-
-    async fn redeem_invite_code_inner(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
+    pub(crate) async fn redeem_invite_code(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
         let auth = self
             .authenticate_required(
                 req,
@@ -1111,12 +1049,12 @@ where
                         RecordCommitTx {
                             writes,
                             at_commit: prepared.signed,
-                            outbox: prepared.outbox.clone(),
+                            outbox: prepared.notify.outbox.clone(),
                         },
                     )
                     .await;
                 if repo.visibility == Visibility::Public
-                    && let Some(outbox) = prepared.outbox.as_ref()
+                    && let Some(outbox) = prepared.notify.outbox.as_ref()
                 {
                     self.try_deliver_public_outbox(outbox).await;
                 }

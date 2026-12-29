@@ -1,11 +1,7 @@
-const BASE64_CHUNK_SIZE = 0x8000;
+import { Buffer } from "node:buffer";
 
 export function bytesToHex(bytes: Uint8Array): string {
-  let out = "";
-  for (let i = 0; i < bytes.length; i++) {
-    out += bytes[i]!.toString(16).padStart(2, "0");
-  }
-  return out;
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("hex");
 }
 
 export function hexToBytes(hex: string): Uint8Array {
@@ -24,15 +20,10 @@ export function hexToBytes(hex: string): Uint8Array {
 }
 
 export function bytesToBase64(bytes: Uint8Array): string {
-  if (bytes.length === 0) {
+  if (bytes.byteLength === 0) {
     return "";
   }
-  const parts: string[] = [];
-  for (let i = 0; i < bytes.length; i += BASE64_CHUNK_SIZE) {
-    const slice = bytes.subarray(i, Math.min(i + BASE64_CHUNK_SIZE, bytes.length));
-    parts.push(String.fromCharCode(...slice));
-  }
-  return btoa(parts.join(""));
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
 }
 
 export function base64ToBytes(b64: string): Uint8Array {
@@ -57,6 +48,16 @@ export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
     }
   }
   return true;
+}
+
+export function concatChunks(chunks: readonly Uint8Array[], total: number): Uint8Array {
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
 }
 
 /**

@@ -1681,3 +1681,22 @@ fn engine_futures_are_send_on_native_targets() {
     assert_send(e.list_languages(ListLanguagesParams::default()));
     assert_send(e.list_refs(ListRefsParams::default()));
 }
+
+#[test]
+fn read_budgets_serde_defaults_and_null_timeouts() {
+    let default = ReadBudgets::default();
+    let empty: ReadBudgets = serde_json::from_str("{}").unwrap();
+    assert_eq!(empty, default);
+
+    let cleared: ReadBudgets = serde_json::from_str(
+        r#"{"max_blob_bytes": 1024, "blame_timeout_micros": null, "language_timeout_micros": 99}"#,
+    )
+    .unwrap();
+    assert_eq!(cleared.max_blob_bytes, 1024);
+    assert_eq!(cleared.blame_timeout_micros, None);
+    assert_eq!(cleared.language_timeout_micros, Some(99));
+    assert_eq!(
+        cleared.tree_last_commit_timeout_micros,
+        default.tree_last_commit_timeout_micros
+    );
+}

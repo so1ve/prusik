@@ -62,8 +62,8 @@ impl LfsOid {
     }
 
     pub fn digest(&self) -> Sha256Digest {
-        let bytes = decode_hex(&self.0).expect("validated LfsOid is lowercase hex");
-        let arr: [u8; 32] = bytes.try_into().expect("validated LfsOid is 32 bytes");
+        let bytes = decode_hex(&self.0).unwrap();
+        let arr: [u8; 32] = bytes.try_into().unwrap();
         Sha256Digest::new(arr)
     }
 
@@ -118,8 +118,9 @@ impl<'de> Deserialize<'de> for LfsOid {
 
 macro_rules! string_enum {
     ($name:ident, $known:ident, $predicate:ident, $value:expr) => {
-        #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+        #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
         pub enum $name {
+            #[default]
             $known,
             Other(String),
         }
@@ -224,13 +225,9 @@ pub struct BatchResponseObject {
     pub error: Option<BatchObjectError>,
 }
 
-fn default_basic_transfer() -> TransferAdapter {
-    TransferAdapter::Basic
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchResponse {
-    #[serde(default = "default_basic_transfer")]
+    #[serde(default)]
     pub transfer: TransferAdapter,
     pub objects: Vec<BatchResponseObject>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -300,7 +297,6 @@ impl LfsError {
 
     /// Serializes the Git LFS JSON error payload (`{"message": "..."}`).
     pub fn to_json_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(&serde_json::json!({ "message": self.to_string() }))
-            .expect("LFS error message always serializes to JSON")
+        serde_json::to_vec(&serde_json::json!({ "message": self.to_string() })).unwrap()
     }
 }

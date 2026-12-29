@@ -4,6 +4,7 @@ import { guardedHttpFetch } from "./ssrf.js";
 const NOTIFY_WEBHOOK_TIMEOUT_MS = 10_000;
 const MAX_RETRY_DELAY_SECS = 60;
 const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
 
 export interface NotifyWriteQueueMessage {
   kind: "notify_write";
@@ -14,8 +15,59 @@ export interface NotifyWriteQueueMessage {
   rev?: string;
 }
 
-function isRetryableStatus(status: number): boolean {
+export function isRetryableStatus(status: number): boolean {
   return status === 408 || status === 429 || status >= 500;
+}
+
+export function isNotifyWriteUrl(rawUrl: string): boolean {
+  try {
+    return new URL(rawUrl).pathname.endsWith("/xrpc/org.tangled.space.notifyWrite");
+  } catch {
+    return false;
+  }
+}
+
+export async function enqueueNotifyWriteRetry(
+  queue: Queue<NotifyWriteQueueMessage>,
+  url: string,
+  headers: [string, string][],
+  body: Uint8Array,
+): Promise<void> {
+  const bodyText = TEXT_DECODER.decode(body);
+  let repoDid: string | undefined;
+  let rev: string | undefined;
+  try {
+    const parsed = JSON.parse(bodyText) as { space?: unknown; rev?: unknown };
+    if (typeof parsed.space === "string") {
+      repoDid = parsed.space;
+    }
+    if (typeof parsed.rev === "string") {
+      rev = parsed.rev;
+    }
+  } catch {
+    // Non-JSON body; still preserve raw payload for retry.
+  }
+
+  try {
+    await queue.send({
+      kind: "notify_write",
+      url,
+      headers,
+      body: bodyText,
+      repo_did: repoDid,
+      rev,
+    });
+  } catch (err) {
+    console.error(
+      JSON.stringify({
+        event: "notify_queue_enqueue_failed",
+        url,
+        repo_did: repoDid ?? null,
+        rev: rev ?? null,
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
+  }
 }
 
 function retryDelaySeconds(attempts: number): number {

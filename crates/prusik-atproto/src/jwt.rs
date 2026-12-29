@@ -339,10 +339,27 @@ pub async fn verify_service_jwt(
     Ok(VerifiedServiceJwt {
         issuer: parsed.claims.iss,
         aud_did: parsed.claims.aud_did,
-        lxm: parsed.claims.lxm.expect("check_claims verified lxm"),
+        lxm: parsed.claims.lxm.unwrap(),
         jti,
         exp: parsed.claims.exp,
     })
+}
+
+/// Signs an `ES256K` JWT with the given `typ` header and JSON claims payload.
+pub fn sign_es256k_jwt<T: Serialize>(
+    signer: &dyn Signer,
+    typ: &str,
+    claims: &T,
+) -> Result<String, AtprotoError> {
+    let header_json = serde_json::json!({ "alg": "ES256K", "typ": typ });
+    let header_b64 = URL_SAFE_NO_PAD
+        .encode(serde_json::to_vec(&header_json).map_err(|e| AtprotoError::Encode(e.to_string()))?);
+    let payload_b64 = URL_SAFE_NO_PAD
+        .encode(serde_json::to_vec(claims).map_err(|e| AtprotoError::Encode(e.to_string()))?);
+    let signing_input = format!("{header_b64}.{payload_b64}");
+    let sig = signer.sign_secp256k1(signing_input.as_bytes())?;
+    let sig_b64 = URL_SAFE_NO_PAD.encode(sig);
+    Ok(format!("{signing_input}.{sig_b64}"))
 }
 
 /// Mints an `ES256K`-signed ATProto Service JWT using `signer`.
@@ -355,7 +372,6 @@ pub fn mint_service_jwt(
     iat: i64,
     exp: i64,
 ) -> Result<ServiceJwt, AtprotoError> {
-    let header_json = serde_json::json!({ "alg": "ES256K", "typ": "JWT" });
     let payload_json = serde_json::json!({
         "iss": iss,
         "aud": aud,
@@ -364,15 +380,7 @@ pub fn mint_service_jwt(
         "iat": iat,
         "exp": exp,
     });
-    let header_b64 = URL_SAFE_NO_PAD
-        .encode(serde_json::to_vec(&header_json).map_err(|e| AtprotoError::Encode(e.to_string()))?);
-    let payload_b64 = URL_SAFE_NO_PAD.encode(
-        serde_json::to_vec(&payload_json).map_err(|e| AtprotoError::Encode(e.to_string()))?,
-    );
-    let signing_input = format!("{header_b64}.{payload_b64}");
-    let sig = signer.sign_secp256k1(signing_input.as_bytes())?;
-    let sig_b64 = URL_SAFE_NO_PAD.encode(sig);
-    Ok(ServiceJwt(format!("{signing_input}.{sig_b64}")))
+    sign_es256k_jwt(signer, "JWT", &payload_json).map(ServiceJwt)
 }
 
 /// Extracts a JWT string from an HTTP `Authorization` header.

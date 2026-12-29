@@ -27,20 +27,6 @@ pub fn is_public_ref(name: &RefName) -> bool {
     name.is_head() || name.is_tag()
 }
 
-/// Returns `true` if a raw ref or revspec explicitly targets a reserved/hidden
-/// namespace.
-pub fn is_reserved_ref(raw: &str) -> bool {
-    let trimmed = raw.trim_start_matches('/');
-    let rest = trimmed
-        .strip_prefix("refs/")
-        .unwrap_or(trimmed)
-        .trim_start_matches('/');
-    matches!(
-        rest.split(['/', '^', '~', ':', '@']).next(),
-        Some("tngl" | "cobs" | "cob-checkpoints" | "hidden" | "atproto" | "knot")
-    )
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResolvedOrigin {
     PublicRef,
@@ -360,11 +346,8 @@ where
         }
 
         if atom.starts_with("refs/") {
-            if is_reserved_ref(atom) {
-                return Err(ReadsError::RefNotFound);
-            }
             let ref_name = RefName::new(atom).map_err(|_| ReadsError::RefNotFound)?;
-            if !is_public_ref(&ref_name) {
+            if ref_name.is_reserved() || !is_public_ref(&ref_name) {
                 return Err(ReadsError::RefNotFound);
             }
             let oid = snapshot

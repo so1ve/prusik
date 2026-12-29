@@ -3,6 +3,8 @@
 use bytes::Bytes;
 use prusik_ports::{BoxFuture, MaybeSend, PortError};
 #[cfg(target_arch = "wasm32")]
+use prusik_types::RecordCid;
+#[cfg(target_arch = "wasm32")]
 use wasm_bindgen::{JsCast, JsValue};
 
 /// Raw HTTP response returned by `HostBridge::http_fetch`.
@@ -95,70 +97,47 @@ pub trait HostBridge: MaybeSend + 'static {
     fn random_bytes(&self, dest: &mut [u8]) -> Result<(), PortError>;
 }
 
-/// Maps a `(code, message, limit)` triple extracted from a JS error object or
-/// string prefix into a typed [`PortError`].
-pub fn map_error_code(code: &str, message: String, limit: Option<u64>) -> PortError {
-    match code {
-        "not_found" | "NOT_FOUND" => PortError::NotFound(message),
-        "already_exists" | "ALREADY_EXISTS" => PortError::AlreadyExists(message),
-        "cas_conflict" | "CAS_CONFLICT" => PortError::CasConflict(message),
-        "invalid_input" | "INVALID_INPUT" => PortError::InvalidInput(message),
-        "quota_exceeded" | "QUOTA_EXCEEDED" => PortError::QuotaExceeded(message),
-        "unauthorized" | "UNAUTHORIZED" => PortError::Unauthorized(message),
-        "unavailable" | "UNAVAILABLE" => PortError::Unavailable(message),
-        "timeout" | "TIMEOUT" => PortError::Timeout(message),
-        "blocked_host" | "BLOCKED_HOST" => PortError::BlockedHost(message),
-        "too_large" | "TOO_LARGE" => PortError::TooLarge {
+fn parse_error_code(code: &str, message: String, limit: Option<u64>) -> Result<PortError, String> {
+    match code.to_ascii_lowercase().as_str() {
+        "not_found" => Ok(PortError::NotFound(message)),
+        "already_exists" => Ok(PortError::AlreadyExists(message)),
+        "cas_conflict" => Ok(PortError::CasConflict(message)),
+        "invalid_input" => Ok(PortError::InvalidInput(message)),
+        "quota_exceeded" => Ok(PortError::QuotaExceeded(message)),
+        "unauthorized" => Ok(PortError::Unauthorized(message)),
+        "unavailable" => Ok(PortError::Unavailable(message)),
+        "timeout" => Ok(PortError::Timeout(message)),
+        "blocked_host" => Ok(PortError::BlockedHost(message)),
+        "too_large" => Ok(PortError::TooLarge {
             limit: limit.unwrap_or(0),
-        },
-        "unsupported" | "UNSUPPORTED" => PortError::Unsupported(message),
-        "corrupt" | "CORRUPT" => PortError::Corrupt(message),
-        _ => PortError::Internal(message),
+        }),
+        "unsupported" => Ok(PortError::Unsupported(message)),
+        "corrupt" => Ok(PortError::Corrupt(message)),
+        _ => Err(message),
     }
 }
 
-/// Parses a JS error message that may encode a [`crate::dto::PortErrorDto`]
-/// JSON object or a `"CODE: message"` prefix.
+/// Maps a `(code, message, limit)` triple extracted from a JS error object or
+/// string prefix into a typed [`PortError`].
+pub fn map_error_code(code: &str, message: String, limit: Option<u64>) -> PortError {
+    parse_error_code(code, message, limit).unwrap_or_else(PortError::Internal)
+}
+
+/// Parses a JS error message that may encode a [`PortError`] JSON object or a
+/// `"CODE: message"` prefix.
 pub fn parse_js_error_message(raw: &str) -> PortError {
     let trimmed = raw.trim();
     if trimmed.starts_with('{')
-        && let Ok(dto) = serde_json::from_str::<crate::dto::PortErrorDto>(trimmed)
+        && let Ok(err) = serde_json::from_str::<PortError>(trimmed)
     {
-        return dto.into_port_error();
+        return err;
     }
-    if let Some((prefix, rest)) = trimmed.split_once(':') {
-        let p = prefix.trim();
-        let msg = rest.trim().to_owned();
-        if matches!(
-            p,
-            "not_found"
-                | "NOT_FOUND"
-                | "already_exists"
-                | "ALREADY_EXISTS"
-                | "cas_conflict"
-                | "CAS_CONFLICT"
-                | "invalid_input"
-                | "INVALID_INPUT"
-                | "quota_exceeded"
-                | "QUOTA_EXCEEDED"
-                | "unauthorized"
-                | "UNAUTHORIZED"
-                | "unavailable"
-                | "UNAVAILABLE"
-                | "timeout"
-                | "TIMEOUT"
-                | "blocked_host"
-                | "BLOCKED_HOST"
-                | "too_large"
-                | "TOO_LARGE"
-                | "unsupported"
-                | "UNSUPPORTED"
-                | "corrupt"
-                | "CORRUPT"
-        ) {
-            return map_error_code(p, msg, None);
-        }
+    if let Some((prefix, rest)) = trimmed.split_once(':')
+        && let Ok(err) = parse_error_code(prefix.trim(), rest.trim().to_owned(), None)
+    {
+        return err;
     }
+
     PortError::Internal(trimmed.to_owned())
 }
 
@@ -195,12 +174,16 @@ fn js_to_port_error(val: &JsValue) -> PortError {
                     .and_then(|v| v.as_string())
                     .unwrap_or_default();
                 let msg = message.unwrap_or_else(|| "invalid swap".to_owned());
-                return crate::dto::PortErrorDto::InvalidSwap {
-                    uri,
-                    current_cid,
-                    message: msg,
-                }
-                .into_port_error();
+                return match RecordCid::parse(&current_cid) {
+                    Some(cid) => PortError::InvalidSwap {
+                        uri,
+                        current_cid: cid,
+                        message: msg,
+                    },
+                    None => PortError::Corrupt(format!(
+                        "invalid current_cid in invalid_swap error: {current_cid}"
+                    )),
+                };
             }
             return map_error_code(
                 &code_str,
@@ -248,6 +231,7 @@ fn js_value_to_bytes(val: JsValue, label: &str) -> Result<Bytes, PortError> {
     let arr: js_sys::Uint8Array = val
         .dyn_into::<js_sys::Uint8Array>()
         .map_err(|_| PortError::Corrupt(format!("expected Uint8Array for {label}")))?;
+
     Ok(Bytes::from(arr.to_vec()))
 }
 
@@ -263,6 +247,7 @@ impl JsHostBridge {
         if !bridge.is_object() {
             return Err("HostBridge must be a non-null JavaScript object".to_owned());
         }
+
         Ok(Self { bridge })
     }
 }
@@ -279,6 +264,7 @@ impl HostBridge for JsHostBridge {
             let json = res
                 .as_string()
                 .ok_or_else(|| PortError::Corrupt("r2Head must resolve to string | null".into()))?;
+
             Ok(Some(json))
         })
     }
@@ -290,6 +276,7 @@ impl HostBridge for JsHostBridge {
             if res.is_null() || res.is_undefined() {
                 return Ok(None);
             }
+
             js_value_to_bytes(res, "r2Get").map(Some)
         })
     }
@@ -315,6 +302,7 @@ impl HostBridge for JsHostBridge {
                 &JsValue::from_f64(end as f64),
             );
             let res = call_async(&self.bridge, "r2GetRange", &args).await?;
+
             js_value_to_bytes(res, "r2GetRange")
         })
     }
@@ -333,6 +321,7 @@ impl HostBridge for JsHostBridge {
                 &JsValue::from_str(&opts_json),
             );
             let _ = call_async(&self.bridge, "r2Put", &args).await?;
+
             Ok(())
         })
     }
@@ -341,6 +330,7 @@ impl HostBridge for JsHostBridge {
         Box::pin(async move {
             let args = js_sys::Array::of1(&JsValue::from_str(&keys_json));
             let _ = call_async(&self.bridge, "r2DeleteBatch", &args).await?;
+
             Ok(())
         })
     }
@@ -362,6 +352,7 @@ impl HostBridge for JsHostBridge {
                 &JsValue::from_f64(f64::from(limit)),
             );
             let res = call_async(&self.bridge, "r2List", &args).await?;
+
             res.as_string()
                 .ok_or_else(|| PortError::Corrupt("r2List must resolve to JSON string".into()))
         })
@@ -380,6 +371,7 @@ impl HostBridge for JsHostBridge {
             let json = res.as_string().ok_or_else(|| {
                 PortError::Corrupt("r2Presign must resolve to string | null".into())
             })?;
+
             Ok(Some(json))
         })
     }
@@ -397,6 +389,7 @@ impl HostBridge for JsHostBridge {
                 &JsValue::from_str(&payload_json),
             );
             let res = call_async(&self.bridge, "repoRpc", &args).await?;
+
             res.as_string()
                 .ok_or_else(|| PortError::Corrupt("repoRpc must resolve to JSON string".into()))
         })
@@ -413,6 +406,7 @@ impl HostBridge for JsHostBridge {
                 &JsValue::from_str(&payload_json),
             );
             let res = call_async(&self.bridge, "registryRpc", &args).await?;
+
             res.as_string()
                 .ok_or_else(|| PortError::Corrupt("registryRpc must resolve to JSON string".into()))
         })
@@ -429,6 +423,7 @@ impl HostBridge for JsHostBridge {
                 &JsValue::from_str(&payload_json),
             );
             let res = call_async(&self.bridge, "firehoseRpc", &args).await?;
+
             res.as_string()
                 .ok_or_else(|| PortError::Corrupt("firehoseRpc must resolve to JSON string".into()))
         })
@@ -472,6 +467,7 @@ impl HostBridge for JsHostBridge {
             } else {
                 js_value_to_bytes(body_val, "httpFetch.body")?
             };
+
             Ok(RawHttpFetchResponse {
                 status: status_num as u16,
                 headers_json,
@@ -497,6 +493,7 @@ impl HostBridge for JsHostBridge {
                 &JsValue::from_str(&payload_json),
             );
             let res = call_async(&self.bridge, "computeRpc", &args).await?;
+
             res.as_string()
                 .ok_or_else(|| PortError::Corrupt("computeRpc must resolve to JSON string".into()))
         })
@@ -516,6 +513,7 @@ impl HostBridge for JsHostBridge {
         {
             return n as u64;
         }
+
         0
     }
 
@@ -536,6 +534,7 @@ impl HostBridge for JsHostBridge {
             )));
         }
         arr.copy_to(dest);
+
         Ok(())
     }
 }

@@ -1,9 +1,10 @@
+import { concatChunks } from "./encoding.js";
 import { PortBridgeError } from "./errors.js";
 
-export const DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
-export const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
+const DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
 
-export interface SsrfGuardOptions {
+interface SsrfGuardOptions {
   /**
    * Explicitly allow literal loopback addresses (`127.0.0.0/8`, `::1`, `localhost`)
    * in local dev/test environments. Defaults to `false` (strict production mode).
@@ -11,19 +12,19 @@ export interface SsrfGuardOptions {
   allowLoopback?: boolean;
 }
 
-export interface GuardedFetchOptions extends SsrfGuardOptions {
+interface GuardedFetchOptions extends SsrfGuardOptions {
   maxResponseBytes?: number;
   timeoutMs?: number;
 }
 
-export interface OutboundHttpRequest {
+interface OutboundHttpRequest {
   method: string;
   url: string;
   headers: [string, string][];
   body?: Uint8Array;
 }
 
-export interface OutboundHttpResponse {
+interface OutboundHttpResponse {
   status: number;
   headers: [string, string][];
   body: Uint8Array;
@@ -199,19 +200,6 @@ function isBlockedIpv6Segments(seg: readonly number[]): boolean {
   return false;
 }
 
-export function isBlockedIp(ip: string): boolean {
-  const trimmed = ip.trim().replace(/^\[|\]$/g, "");
-  const v4 = parseIpv4Octets(trimmed);
-  if (v4 !== null) {
-    return isBlockedIpv4Octets(v4);
-  }
-  const v6 = parseIpv6Segments(trimmed);
-  if (v6 !== null) {
-    return isBlockedIpv6Segments(v6);
-  }
-  return false;
-}
-
 export function assertAllowedOutboundUrl(rawUrl: string, opts: SsrfGuardOptions = {}): URL {
   let parsed: URL;
   try {
@@ -276,6 +264,48 @@ export function assertAllowedOutboundUrl(rawUrl: string, opts: SsrfGuardOptions 
   return parsed;
 }
 
+export async function readBoundedBody(
+  headers: Headers,
+  body: ReadableStream<Uint8Array> | null,
+  maxBytes: number | null,
+): Promise<Uint8Array> {
+  if (maxBytes !== null) {
+    const declared = headers.get("content-length");
+    if (declared !== null) {
+      const len = Number(declared);
+      if (Number.isFinite(len) && len > maxBytes) {
+        await body?.cancel();
+        throw PortBridgeError.tooLarge(maxBytes);
+      }
+    }
+  }
+  if (!body) {
+    return new Uint8Array(0);
+  }
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (value) {
+        total += value.byteLength;
+        if (maxBytes !== null && total > maxBytes) {
+          await reader.cancel();
+          throw PortBridgeError.tooLarge(maxBytes);
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return concatChunks(chunks, total);
+}
+
 export async function guardedHttpFetch(
   req: OutboundHttpRequest,
   opts: GuardedFetchOptions = {},
@@ -314,45 +344,7 @@ export async function guardedHttpFetch(
     );
   }
 
-  const contentLengthHeader = resp.headers.get("content-length");
-  if (contentLengthHeader !== null) {
-    const declared = Number(contentLengthHeader);
-    if (Number.isFinite(declared) && declared > maxBytes) {
-      await resp.body?.cancel();
-      throw PortBridgeError.tooLarge(maxBytes);
-    }
-  }
-
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  if (resp.body) {
-    const reader = resp.body.getReader();
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) {
-          break;
-        }
-        if (value) {
-          total += value.byteLength;
-          if (total > maxBytes) {
-            await reader.cancel();
-            throw PortBridgeError.tooLarge(maxBytes);
-          }
-          chunks.push(value);
-        }
-      }
-    } finally {
-      reader.releaseLock();
-    }
-  }
-
-  const body = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    body.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
+  const body = await readBoundedBody(resp.headers, resp.body, maxBytes);
 
   const responseHeaders: [string, string][] = [];
   resp.headers.forEach((value, name) => {

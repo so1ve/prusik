@@ -1,5 +1,9 @@
 import { handleComputeRpc, isComputeOffloadEnabled } from "./offload.js";
-import type { NotifyWriteQueueMessage } from "./queue.js";
+import {
+  enqueueNotifyWriteRetry,
+  isNotifyWriteUrl,
+  isRetryableStatus,
+} from "./queue.js";
 import {
   R2ObjectStoreBridge,
   extractR2PresignCredentials,
@@ -7,10 +11,8 @@ import {
   type PutOptionsDto,
 } from "./r2-bridge.js";
 import { guardedHttpFetch } from "./ssrf.js";
-import type { HostBridge } from "./types.js";
 
 const MAX_GET_RANDOM_VALUES_BYTES = 65_536;
-const TEXT_DECODER = new TextDecoder();
 
 interface RawHttpFetchRequest {
   method: string;
@@ -19,7 +21,30 @@ interface RawHttpFetchRequest {
   has_body: boolean;
 }
 
-export interface HostBridgeOptions {
+/**
+ * JavaScript `HostBridge` contract consumed by `crates/prusik-wasm/src/bridge.rs`.
+ */
+export interface HostBridge {
+  r2Head(key: string): Promise<string | null>;
+  r2Get(key: string): Promise<Uint8Array | null>;
+  r2GetRange(key: string, start: number, end: number): Promise<Uint8Array>;
+  r2Put(key: string, body: Uint8Array, optsJson: string): Promise<void>;
+  r2DeleteBatch(keysJson: string): Promise<void>;
+  r2List(prefix: string, cursor: string | null, limit: number): Promise<string>;
+  r2Presign(reqJson: string): Promise<string | null>;
+  repoRpc(repoDid: string, method: string, payloadJson: string): Promise<string>;
+  registryRpc(method: string, payloadJson: string): Promise<string>;
+  firehoseRpc(method: string, payloadJson: string): Promise<string>;
+  computeRpc?(method: string, payloadJson: string): Promise<string>;
+  httpFetch(
+    reqJson: string,
+    body: Uint8Array,
+  ): Promise<{ status: number; headersJson: string; body: Uint8Array }>;
+  nowUnixMicros(): bigint;
+  randomBytes(len: number): Uint8Array;
+}
+
+interface HostBridgeOptions {
   /**
    * Optional in-process RepoDO RPC callback used by `RepoDO.alarm()` so
    * compaction calls against the current repository execute directly without
@@ -29,56 +54,6 @@ export interface HostBridgeOptions {
     repoDid: string;
     rpc(method: string, payloadJson: string): Promise<string>;
   };
-}
-
-function isNotifyWriteUrl(rawUrl: string): boolean {
-  try {
-    return new URL(rawUrl).pathname.endsWith("/xrpc/org.tangled.space.notifyWrite");
-  } catch {
-    return false;
-  }
-}
-
-async function enqueueNotifyWriteRetry(
-  queue: Queue<NotifyWriteQueueMessage>,
-  req: RawHttpFetchRequest,
-  body: Uint8Array,
-): Promise<void> {
-  const bodyText = TEXT_DECODER.decode(body);
-  let repoDid: string | undefined;
-  let rev: string | undefined;
-  try {
-    const parsed = JSON.parse(bodyText) as { space?: unknown; rev?: unknown };
-    if (typeof parsed.space === "string") {
-      repoDid = parsed.space;
-    }
-    if (typeof parsed.rev === "string") {
-      rev = parsed.rev;
-    }
-  } catch {
-    // Non-JSON body; still preserve raw payload for retry.
-  }
-
-  try {
-    await queue.send({
-      kind: "notify_write",
-      url: req.url,
-      headers: req.headers,
-      body: bodyText,
-      repo_did: repoDid,
-      rev,
-    });
-  } catch (err) {
-    console.error(
-      JSON.stringify({
-        event: "notify_queue_enqueue_failed",
-        url: req.url,
-        repo_did: repoDid ?? null,
-        rev: rev ?? null,
-        error: err instanceof Error ? err.message : String(err),
-      }),
-    );
-  }
 }
 
 export function createHostBridge(env: Env, opts: HostBridgeOptions = {}): HostBridge {
@@ -144,11 +119,13 @@ export function createHostBridge(env: Env, opts: HostBridgeOptions = {}): HostBr
       body: Uint8Array,
     ): Promise<{ status: number; headersJson: string; body: Uint8Array }> {
       const req = JSON.parse(reqJson) as RawHttpFetchRequest;
-      const shouldQueueNotifyRetry =
+      const notifyQueue =
         env.NOTIFY_QUEUE !== undefined &&
         req.method.toUpperCase() === "POST" &&
         req.has_body &&
-        isNotifyWriteUrl(req.url);
+        isNotifyWriteUrl(req.url)
+          ? env.NOTIFY_QUEUE
+          : undefined;
 
       try {
         const resp = await guardedHttpFetch(
@@ -160,12 +137,8 @@ export function createHostBridge(env: Env, opts: HostBridgeOptions = {}): HostBr
           },
           { allowLoopback },
         );
-        if (
-          shouldQueueNotifyRetry &&
-          env.NOTIFY_QUEUE &&
-          (resp.status === 408 || resp.status === 429 || resp.status >= 500)
-        ) {
-          await enqueueNotifyWriteRetry(env.NOTIFY_QUEUE, req, body);
+        if (notifyQueue && isRetryableStatus(resp.status)) {
+          await enqueueNotifyWriteRetry(notifyQueue, req.url, req.headers, body);
         }
         return {
           status: resp.status,
@@ -173,8 +146,8 @@ export function createHostBridge(env: Env, opts: HostBridgeOptions = {}): HostBr
           body: resp.body,
         };
       } catch (err) {
-        if (shouldQueueNotifyRetry && env.NOTIFY_QUEUE) {
-          await enqueueNotifyWriteRetry(env.NOTIFY_QUEUE, req, body);
+        if (notifyQueue) {
+          await enqueueNotifyWriteRetry(notifyQueue, req.url, req.headers, body);
         }
         throw err;
       }

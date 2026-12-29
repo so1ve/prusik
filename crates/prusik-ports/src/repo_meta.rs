@@ -26,14 +26,48 @@ pub struct HostedRepo {
     pub created_at_secs: i64,
 }
 
+impl HostedRepo {
+    /// Applies every present field in `patch` to this repository record.
+    pub fn apply_patch(&mut self, patch: RepoPatch) {
+        if let Some(name) = patch.name {
+            self.name = name;
+        }
+        if let Some(rkey) = patch.rkey {
+            self.rkey = rkey;
+        }
+        if let Some(branch) = patch.default_branch {
+            self.default_branch = branch;
+        }
+        if let Some(vis) = patch.visibility {
+            self.visibility = vis;
+        }
+        if let Some(policy) = patch.contribution_policy {
+            self.contribution_policy = policy;
+        }
+        if let Some(desc) = patch.description {
+            self.description = desc;
+        }
+    }
+}
+
 /// Partial update applied to a repository's mutable metadata.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<RepoName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rkey: Option<RepoRkey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_branch: Option<BranchName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visibility: Option<Visibility>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contribution_policy: Option<ContributionPolicy>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::serde_helpers::opt_nullable"
+    )]
     pub description: Option<Option<String>>,
 }
 
@@ -55,7 +89,7 @@ pub struct PackMeta {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        with = "crate::compute::opt_base64_bytes"
+        with = "crate::serde_helpers::opt_base64_bytes"
     )]
     pub inline_bytes: Option<Bytes>,
     pub state: PackState,
@@ -88,17 +122,20 @@ pub struct CommitRow {
 }
 
 /// Query parameters for paginated commit-graph traversal.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitGraphQuery {
+    #[serde(default)]
     pub tip: Option<Oid>,
+    #[serde(default)]
     pub cursor: Option<Oid>,
     pub limit: u32,
 }
 
 /// Paginated commit-graph query result.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitGraphPage {
     pub commits: Vec<CommitRow>,
+    #[serde(default)]
     pub next_cursor: Option<Oid>,
 }
 
@@ -128,6 +165,10 @@ pub struct CommitHead {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedAtCommit {
     pub head: CommitHead,
+    #[serde(
+        rename = "commit_bytes_b64",
+        with = "crate::serde_helpers::base64_bytes"
+    )]
     pub commit_bytes: Bytes,
 }
 
@@ -138,14 +179,44 @@ pub struct OutboxEntry {
     pub repo_did: RepoDid,
     pub rev: Tid,
     pub visibility: Visibility,
+    #[serde(rename = "frame_b64", with = "crate::serde_helpers::base64_bytes")]
     pub frame: Bytes,
     pub delivered: bool,
     pub attempts: u32,
     pub next_retry_at_secs: i64,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum SwapConditionWire {
+    Any,
+    MustNotExist,
+    Matches { cid: RecordCid },
+}
+
+impl From<SwapCondition> for SwapConditionWire {
+    fn from(value: SwapCondition) -> Self {
+        match value {
+            SwapCondition::Any => Self::Any,
+            SwapCondition::MustNotExist => Self::MustNotExist,
+            SwapCondition::Matches(cid) => Self::Matches { cid },
+        }
+    }
+}
+
+impl From<SwapConditionWire> for SwapCondition {
+    fn from(value: SwapConditionWire) -> Self {
+        match value {
+            SwapConditionWire::Any => Self::Any,
+            SwapConditionWire::MustNotExist => Self::MustNotExist,
+            SwapConditionWire::Matches { cid } => Self::Matches(cid),
+        }
+    }
+}
+
 /// Optimistic concurrency precondition for a record mutation (`swapRecord`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "SwapConditionWire", into = "SwapConditionWire")]
 pub enum SwapCondition {
     /// Apply unconditionally regardless of prior record state.
     Any,
@@ -156,9 +227,14 @@ pub enum SwapCondition {
 }
 
 /// Payload for an ATProto record create/put or delete operation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RecordWriteKind {
-    Put { cid: RecordCid, body: Bytes },
+    Put {
+        cid: RecordCid,
+        #[serde(rename = "body_b64", with = "crate::serde_helpers::base64_bytes")]
+        body: Bytes,
+    },
     Delete,
 }
 
@@ -172,18 +248,19 @@ pub struct SocialRecordMeta {
 
 /// Single ATProto record mutation with optional CID CAS and social index
 /// projection.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordWrite {
     pub collection: RecordCollection,
     pub rkey: RecordRkey,
     pub swap: SwapCondition,
+    #[serde(rename = "write")]
     pub kind: RecordWriteKind,
     pub social: Option<SocialRecordMeta>,
 }
 
 /// Atomic Git push transaction: ref CAS + pack/object/commit-graph index +
 /// ATProto commit + outbox.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushCommitTx {
     pub ref_updates: Vec<RefUpdate>,
     pub new_default_branch: Option<BranchName>,
@@ -196,7 +273,7 @@ pub struct PushCommitTx {
 }
 
 /// Result of a committed Git push transaction.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushCommitResult {
     pub refs: RefSnapshot,
     pub commit_head: Option<CommitHead>,
@@ -204,7 +281,7 @@ pub struct PushCommitResult {
 
 /// Atomic ATProto record write transaction with `swapRecord` CAS, signed
 /// commit, and outbox.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordCommitTx {
     pub writes: Vec<RecordWrite>,
     pub at_commit: SignedAtCommit,
@@ -212,7 +289,7 @@ pub struct RecordCommitTx {
 }
 
 /// Result of a committed ATProto record write transaction.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordCommitResult {
     pub head: CommitHead,
 }
@@ -223,11 +300,12 @@ pub struct StoredRecord {
     pub collection: RecordCollection,
     pub rkey: RecordRkey,
     pub cid: RecordCid,
+    #[serde(rename = "body_b64", with = "crate::serde_helpers::base64_bytes")]
     pub body: Bytes,
 }
 
 /// Paginated record listing query.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListRecordsQuery {
     pub collection: RecordCollection,
     pub limit: u32,
@@ -238,6 +316,7 @@ pub struct ListRecordsQuery {
 /// Stored metadata for an ATProto blob uploaded to a repository.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredBlobMeta {
+    #[serde(with = "crate::serde_helpers::plain_blob_cid")]
     pub cid: BlobCid,
     pub mime_type: String,
     pub size: u64,
@@ -250,6 +329,7 @@ pub struct StoredBlobMeta {
 /// Paginated list of blob CIDs stored in a repository.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobListPage {
+    #[serde(with = "crate::serde_helpers::plain_blob_cid_vec")]
     pub cids: Vec<BlobCid>,
     pub next_cursor: Option<String>,
 }
@@ -266,7 +346,7 @@ pub struct SocialIndexEntry {
 }
 
 /// Resolved authorization standing for an actor on a repository.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SocialStanding {
     pub role: RepoRole,
     pub blocked: bool,
@@ -278,12 +358,13 @@ pub struct SocialStanding {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrivateOp {
     pub rev: Tid,
+    #[serde(rename = "frame_b64", with = "crate::serde_helpers::base64_bytes")]
     pub frame: Bytes,
     pub created_at_secs: i64,
 }
 
 /// Paginated private repository operation stream response.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrivateOpsPage {
     pub ops: Vec<PrivateOp>,
     pub next_cursor: Option<Tid>,
@@ -1631,5 +1712,94 @@ mod tests {
         futures::executor::block_on(m3.delete_lfs_object(&repo, "aa")).unwrap();
         let snap = futures::executor::block_on(m3.export_git_snapshot(&repo)).unwrap();
         assert_eq!(snap.object_format, ObjectFormat::Sha256);
+    }
+
+    #[test]
+    fn repo_patch_and_rpc_wire_dtos_round_trip() {
+        let mut hosted = HostedRepo {
+            did: RepoDid::new("did:plc:squid").unwrap(),
+            owner: AccountDid::new("did:plc:alice").unwrap(),
+            rkey: RepoRkey::new("prusik").unwrap(),
+            name: RepoName::new("prusik").unwrap(),
+            object_format: ObjectFormat::Sha1,
+            visibility: Visibility::Private,
+            contribution_policy: ContributionPolicy::Collaborators,
+            default_branch: BranchName::new("main").unwrap(),
+            description: Some("initial".into()),
+            created_at_secs: 1_700_000_000,
+        };
+
+        // Absent description -> None (no-op); null description -> Some(None)
+        // (clear); string description -> Some(Some(s)) (set).
+        let noop: RepoPatch = serde_json::from_str("{}").unwrap();
+        assert_eq!(noop.description, None);
+        hosted.apply_patch(noop);
+        assert_eq!(hosted.description.as_deref(), Some("initial"));
+
+        let clear = RepoPatch {
+            visibility: Some(Visibility::Public),
+            description: Some(None),
+            ..RepoPatch::default()
+        };
+        let clear_json = serde_json::to_value(&clear).unwrap();
+        assert_eq!(
+            clear_json,
+            serde_json::json!({ "visibility": "public", "description": null })
+        );
+        let decoded_clear: RepoPatch = serde_json::from_value(clear_json).unwrap();
+        assert_eq!(decoded_clear, clear);
+        hosted.apply_patch(decoded_clear);
+        assert_eq!(hosted.visibility, Visibility::Public);
+        assert_eq!(hosted.description, None);
+
+        // Plain blob CID string (not {"$link"}) in StoredBlobMeta and
+        // BlobListPage.
+        let blob_cid = BlobCid::from_bytes(b"hello blob");
+        let meta = StoredBlobMeta {
+            cid: blob_cid,
+            mime_type: "text/plain".into(),
+            size: 10,
+            rev: None,
+            created_at_secs: 1_700_000_000,
+        };
+        let meta_json = serde_json::to_value(&meta).unwrap();
+        assert_eq!(meta_json["cid"], blob_cid.to_string());
+        assert_eq!(
+            serde_json::from_value::<StoredBlobMeta>(meta_json).unwrap(),
+            meta
+        );
+
+        let page = BlobListPage {
+            cids: vec![blob_cid],
+            next_cursor: None,
+        };
+        let page_json = serde_json::to_value(&page).unwrap();
+        assert_eq!(page_json["cids"][0], blob_cid.to_string());
+        assert_eq!(
+            serde_json::from_value::<BlobListPage>(page_json).unwrap(),
+            page
+        );
+
+        // Base64 Bytes + tagged SwapCondition/RecordWriteKind wire shapes.
+        let rec_cid = prusik_types::RecordBody::from_cbor(&"rec").unwrap().cid();
+        let write = RecordWrite {
+            collection: RecordCollection::new("org.tangled.track.ticket").unwrap(),
+            rkey: RecordRkey::new("1").unwrap(),
+            swap: SwapCondition::Matches(rec_cid),
+            kind: RecordWriteKind::Put {
+                cid: rec_cid,
+                body: Bytes::from_static(b"\x01\x02\x03"),
+            },
+            social: None,
+        };
+        let write_json = serde_json::to_value(&write).unwrap();
+        assert_eq!(write_json["swap"]["kind"], "matches");
+        assert_eq!(write_json["swap"]["cid"], rec_cid.to_string());
+        assert_eq!(write_json["write"]["kind"], "put");
+        assert_eq!(write_json["write"]["body_b64"], "AQID");
+        assert_eq!(
+            serde_json::from_value::<RecordWrite>(write_json).unwrap(),
+            write
+        );
     }
 }

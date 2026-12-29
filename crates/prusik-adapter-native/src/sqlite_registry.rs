@@ -1,16 +1,15 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use prusik_ports::{
-    BlockRecord, BoxFuture, HostedRepo, InviteCodeRecord, KeyReservation, MemberRecord,
+    BlockRecord, BoxFuture, Clock, HostedRepo, InviteCodeRecord, KeyReservation, MemberRecord,
     NotifyRegistration, PortError, RegistryStore, RepoListPage, RepoPatch,
 };
-use prusik_types::{
-    AccountDid, BranchName, ContributionPolicy, ObjectFormat, RepoDid, RepoName, RepoRkey,
-    ServiceDid, UnixSeconds, Visibility,
-};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use prusik_types::{AccountDid, RepoDid, RepoRkey, ServiceDid, UnixSeconds};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+
+use crate::SystemClock;
+use crate::sqlite_util::{map_sql, open_sqlite, parse_hosted_repo_row, spawn_db};
 
 const REGISTRY_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS repos (
@@ -99,15 +98,8 @@ impl SqliteRegistryStore {
         let dir = data_dir.as_ref();
         std::fs::create_dir_all(dir)
             .map_err(|e| PortError::Internal(format!("create data dir {}: {e}", dir.display())))?;
-        let path = dir.join("registry.sqlite");
-        let conn = Connection::open(&path).map_err(map_sql)?;
-        conn.pragma_update(None, "journal_mode", "WAL")
-            .map_err(map_sql)?;
-        conn.pragma_update(None, "synchronous", "NORMAL")
-            .map_err(map_sql)?;
-        conn.pragma_update(None, "busy_timeout", 5000i64)
-            .map_err(map_sql)?;
-        conn.execute_batch(REGISTRY_SCHEMA).map_err(map_sql)?;
+        let conn = open_sqlite(Some(&dir.join("registry.sqlite")), REGISTRY_SCHEMA, false)?;
+
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -115,101 +107,92 @@ impl SqliteRegistryStore {
 
     /// Creates an in-memory registry store for tests.
     pub fn in_memory() -> Result<Self, PortError> {
-        let conn = Connection::open_in_memory().map_err(map_sql)?;
-        conn.execute_batch(REGISTRY_SCHEMA).map_err(map_sql)?;
+        let conn = open_sqlite(None, REGISTRY_SCHEMA, false)?;
+
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
     }
-}
 
-fn map_sql(err: rusqlite::Error) -> PortError {
-    match err {
-        rusqlite::Error::SqliteFailure(e, msg)
-            if e.code == rusqlite::ErrorCode::ConstraintViolation =>
-        {
-            PortError::AlreadyExists(msg.unwrap_or_else(|| e.to_string()))
-        }
-        other => PortError::Internal(format!("sqlite registry error: {other}")),
+    fn with_db<'a, T, F>(&'a self, f: F) -> BoxFuture<'a, Result<T, PortError>>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, PortError> + Send + 'static,
+    {
+        let conn = Arc::clone(&self.conn);
+        Box::pin(async move { spawn_db(conn, f).await })
     }
 }
 
-async fn spawn_db<T, F>(conn: Arc<Mutex<Connection>>, f: F) -> Result<T, PortError>
-where
-    T: Send + 'static,
-    F: FnOnce(&mut Connection) -> Result<T, PortError> + Send + 'static,
-{
-    tokio::task::spawn_blocking(move || {
-        let mut guard = conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        f(&mut guard)
-    })
-    .await
-    .map_err(|e| PortError::Internal(format!("blocking registry task panicked: {e}")))?
-}
-
-fn now_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
-
-fn now_unix_micros() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_micros() as u64)
-        .unwrap_or(0)
-}
-
-fn parse_repo_row(row: &rusqlite::Row<'_>) -> Result<HostedRepo, PortError> {
-    let did: String = row.get(0).map_err(map_sql)?;
-    let owner: String = row.get(1).map_err(map_sql)?;
-    let rkey: String = row.get(2).map_err(map_sql)?;
-    let name: String = row.get(3).map_err(map_sql)?;
-    let fmt: String = row.get(4).map_err(map_sql)?;
-    let vis: String = row.get(5).map_err(map_sql)?;
-    let policy: String = row.get(6).map_err(map_sql)?;
-    let branch: String = row.get(7).map_err(map_sql)?;
-    let description: Option<String> = row.get(8).map_err(map_sql)?;
-    let created_at_secs: i64 = row.get(9).map_err(map_sql)?;
-
-    Ok(HostedRepo {
-        did: RepoDid::new(did).map_err(|e| PortError::Corrupt(e.to_string()))?,
-        owner: AccountDid::new(owner).map_err(|e| PortError::Corrupt(e.to_string()))?,
-        rkey: RepoRkey::new(rkey).map_err(|e| PortError::Corrupt(e.to_string()))?,
-        name: RepoName::new(name).map_err(|e| PortError::Corrupt(e.to_string()))?,
-        object_format: fmt
-            .parse::<ObjectFormat>()
-            .map_err(|e| PortError::Corrupt(e.to_string()))?,
-        visibility: vis
-            .parse::<Visibility>()
-            .map_err(|e| PortError::Corrupt(e.to_string()))?,
-        contribution_policy: match policy.as_str() {
-            "anyone" => ContributionPolicy::Anyone,
-            "collaborators" => ContributionPolicy::Collaborators,
-            "members" => ContributionPolicy::Members,
-            other => {
-                return Err(PortError::Corrupt(format!(
-                    "bad contribution_policy {other}"
-                )));
-            }
-        },
-        default_branch: BranchName::new(branch).map_err(|e| PortError::Corrupt(e.to_string()))?,
-        description,
-        created_at_secs,
-    })
-}
-
-fn get_repo_tx(tx: &Transaction<'_>, did: &RepoDid) -> Result<Option<HostedRepo>, PortError> {
-    tx.query_row(
+fn get_repo_conn(conn: &Connection, did: &RepoDid) -> Result<Option<HostedRepo>, PortError> {
+    conn.query_row(
         "SELECT did, owner, rkey, name, object_format, visibility, contribution_policy, default_branch, description, created_at FROM repos WHERE did = ?1",
         params![did.as_str()],
-        |row| Ok(parse_repo_row(row)),
+        |row| Ok(parse_hosted_repo_row(row)),
     )
     .optional()
     .map_err(map_sql)?
+    .transpose()
+}
+
+fn decode_invite_code_row(row: &Row<'_>) -> Result<InviteCodeRecord, PortError> {
+    let code: String = row.get(0).map_err(map_sql)?;
+    let created_by: String = row.get(1).map_err(map_sql)?;
+    let created_at: i64 = row.get(2).map_err(map_sql)?;
+    let expires_at: Option<i64> = row.get(3).map_err(map_sql)?;
+    let max_uses: i64 = row.get(4).map_err(map_sql)?;
+    let uses: i64 = row.get(5).map_err(map_sql)?;
+    let revoked: i64 = row.get(6).map_err(map_sql)?;
+
+    Ok(InviteCodeRecord {
+        code,
+        created_by: AccountDid::new(created_by).map_err(|e| PortError::Corrupt(e.to_string()))?,
+        created_at: UnixSeconds::new(created_at),
+        expires_at: expires_at.map(UnixSeconds::new),
+        max_uses: max_uses.max(0) as u32,
+        uses: uses.max(0) as u32,
+        revoked: revoked != 0,
+    })
+}
+
+fn purge_and_get_reservation_tx(
+    tx: &Transaction<'_>,
+    repo_did: &RepoDid,
+    now: UnixSeconds,
+) -> Result<Option<KeyReservation>, PortError> {
+    tx.execute(
+        "DELETE FROM key_reservations WHERE expires_at <= ?1",
+        params![now.get()],
+    )
+    .map_err(map_sql)?;
+    let row = tx
+        .query_row(
+            "SELECT repo_did, owner, rkey, signing_key_multibase, expires_at FROM key_reservations WHERE repo_did = ?1",
+            params![repo_did.as_str()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(map_sql)?;
+
+    row.map(
+        |(did_str, row_owner, rkey_str, signing_key_multibase, expires_at)| {
+            Ok(KeyReservation {
+                repo_did: RepoDid::new(did_str).map_err(|e| PortError::Corrupt(e.to_string()))?,
+                owner: AccountDid::new(row_owner).map_err(|e| PortError::Corrupt(e.to_string()))?,
+                rkey: RepoRkey::new(rkey_str).map_err(|e| PortError::Corrupt(e.to_string()))?,
+                signing_key_multibase,
+                expires_at: UnixSeconds::new(expires_at),
+            })
+        },
+    )
     .transpose()
 }
 
@@ -218,21 +201,8 @@ impl RegistryStore for SqliteRegistryStore {
         &'a self,
         did: &'a RepoDid,
     ) -> BoxFuture<'a, Result<Option<HostedRepo>, PortError>> {
-        let conn = Arc::clone(&self.conn);
         let did = did.clone();
-        Box::pin(async move {
-            spawn_db(conn, move |conn| {
-                conn.query_row(
-                    "SELECT did, owner, rkey, name, object_format, visibility, contribution_policy, default_branch, description, created_at FROM repos WHERE did = ?1",
-                    params![did.as_str()],
-                    |row| Ok(parse_repo_row(row)),
-                )
-                .optional()
-                .map_err(map_sql)?
-                .transpose()
-            })
-            .await
-        })
+        self.with_db(move |conn| get_repo_conn(conn, &did))
     }
 
     fn get_repo_by_name<'a>(
@@ -240,24 +210,18 @@ impl RegistryStore for SqliteRegistryStore {
         owner: &'a AccountDid,
         name_or_rkey: &'a str,
     ) -> BoxFuture<'a, Result<Option<HostedRepo>, PortError>> {
-        let conn = Arc::clone(&self.conn);
         let owner = owner.clone();
         let needle = name_or_rkey.to_owned();
-        Box::pin(async move {
-            spawn_db(conn, move |conn| {
-                // Exact rkey first, then case-insensitive rkey, then exact repo name
-                let found = conn
-                    .query_row(
-                        "SELECT did, owner, rkey, name, object_format, visibility, contribution_policy, default_branch, description, created_at FROM repos WHERE owner = ?1 AND (rkey = ?2 OR lower(rkey) = lower(?2) OR name = ?2) ORDER BY CASE WHEN rkey = ?2 THEN 0 WHEN lower(rkey) = lower(?2) THEN 1 ELSE 2 END LIMIT 1",
-                        params![owner.as_str(), &needle],
-                        |row| Ok(parse_repo_row(row)),
-                    )
-                    .optional()
-                    .map_err(map_sql)?
-                    .transpose()?;
-                Ok(found)
-            })
-            .await
+        self.with_db(move |conn| {
+            // Exact rkey first, then case-insensitive rkey, then exact repo name
+            conn.query_row(
+                "SELECT did, owner, rkey, name, object_format, visibility, contribution_policy, default_branch, description, created_at FROM repos WHERE owner = ?1 AND (rkey = ?2 OR lower(rkey) = lower(?2) OR name = ?2) ORDER BY CASE WHEN rkey = ?2 THEN 0 WHEN lower(rkey) = lower(?2) THEN 1 ELSE 2 END LIMIT 1",
+                params![owner.as_str(), &needle],
+                |row| Ok(parse_hosted_repo_row(row)),
+            )
+            .optional()
+            .map_err(map_sql)?
+            .transpose()
         })
     }
 
@@ -266,80 +230,74 @@ impl RegistryStore for SqliteRegistryStore {
         cursor: Option<&'a str>,
         limit: u32,
     ) -> BoxFuture<'a, Result<RepoListPage, PortError>> {
-        let conn = Arc::clone(&self.conn);
         let cursor = cursor.map(str::to_owned);
-        Box::pin(async move {
-            spawn_db(conn, move |conn| {
-                let limit_usize = limit.max(1) as usize;
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT did, owner, rkey, name, object_format, visibility, contribution_policy, default_branch, description, created_at FROM repos WHERE (?1 IS NULL OR did > ?1) ORDER BY did ASC LIMIT ?2",
-                    )
-                    .map_err(map_sql)?;
-                let rows = stmt
-                    .query_map(params![cursor.as_deref(), (limit_usize + 1) as i64], |row| {
-                        Ok(parse_repo_row(row))
-                    })
-                    .map_err(map_sql)?;
-                let mut repos = Vec::new();
-                for item in rows {
-                    repos.push(item.map_err(map_sql)??);
-                }
-                let has_more = repos.len() > limit_usize;
-                if has_more {
-                    repos.truncate(limit_usize);
-                }
-                let next_cursor = if has_more {
-                    repos.last().map(|r| r.did.as_str().to_owned())
-                } else {
-                    None
-                };
-                Ok(RepoListPage { repos, next_cursor })
-            })
-            .await
+        self.with_db(move |conn| {
+            let limit_usize = limit.max(1) as usize;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT did, owner, rkey, name, object_format, visibility, contribution_policy, default_branch, description, created_at FROM repos WHERE (?1 IS NULL OR did > ?1) ORDER BY did ASC LIMIT ?2",
+                )
+                .map_err(map_sql)?;
+            let rows = stmt
+                .query_map(params![cursor.as_deref(), (limit_usize + 1) as i64], |row| {
+                    Ok(parse_hosted_repo_row(row))
+                })
+                .map_err(map_sql)?;
+            let mut repos = Vec::new();
+            for item in rows {
+                repos.push(item.map_err(map_sql)??);
+            }
+            let has_more = repos.len() > limit_usize;
+            if has_more {
+                repos.truncate(limit_usize);
+            }
+            let next_cursor = if has_more {
+                repos.last().map(|r| r.did.as_str().to_owned())
+            } else {
+                None
+            };
+
+            Ok(RepoListPage { repos, next_cursor })
         })
     }
 
     fn register_repo<'a>(&'a self, repo: HostedRepo) -> BoxFuture<'a, Result<(), PortError>> {
-        let conn = Arc::clone(&self.conn);
-        Box::pin(async move {
-            spawn_db(conn, move |conn| {
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(map_sql)?;
-                let was_deleted: bool = tx
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM deleted_repos WHERE did = ?1)",
-                        params![repo.did.as_str()],
-                        |row| row.get(0),
-                    )
-                    .map_err(map_sql)?;
-                if was_deleted {
-                    return Err(PortError::AlreadyExists(format!(
-                        "repository DID {} was deleted and cannot be reused",
-                        repo.did
-                    )));
-                }
-                tx.execute(
-                    "INSERT INTO repos (did, owner, rkey, name, object_format, visibility, contribution_policy, default_branch, description, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                    params![
-                        repo.did.as_str(),
-                        repo.owner.as_str(),
-                        repo.rkey.as_str(),
-                        repo.name.as_str(),
-                        repo.object_format.as_str(),
-                        repo.visibility.as_str(),
-                        repo.contribution_policy.as_str(),
-                        repo.default_branch.as_str(),
-                        repo.description.as_deref(),
-                        repo.created_at_secs,
-                    ],
+        self.with_db(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql)?;
+            let was_deleted: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM deleted_repos WHERE did = ?1)",
+                    params![repo.did.as_str()],
+                    |row| row.get(0),
                 )
                 .map_err(map_sql)?;
-                tx.commit().map_err(map_sql)?;
-                Ok(())
-            })
-            .await
+            if was_deleted {
+                return Err(PortError::AlreadyExists(format!(
+                    "repository DID {} was deleted and cannot be reused",
+                    repo.did
+                )));
+            }
+            tx.execute(
+                "INSERT INTO repos (did, owner, rkey, name, object_format, visibility, contribution_policy, default_branch, description, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    repo.did.as_str(),
+                    repo.owner.as_str(),
+                    repo.rkey.as_str(),
+                    repo.name.as_str(),
+                    repo.object_format.as_str(),
+                    repo.visibility.as_str(),
+                    repo.contribution_policy.as_str(),
+                    repo.default_branch.as_str(),
+                    repo.description.as_deref(),
+                    repo.created_at_secs,
+                ],
+            )
+            .map_err(map_sql)?;
+            tx.commit().map_err(map_sql)?;
+
+            Ok(())
         })
     }
 
@@ -348,96 +306,69 @@ impl RegistryStore for SqliteRegistryStore {
         did: &'a RepoDid,
         patch: RepoPatch,
     ) -> BoxFuture<'a, Result<HostedRepo, PortError>> {
-        let conn = Arc::clone(&self.conn);
         let did = did.clone();
-        Box::pin(async move {
-            spawn_db(conn, move |conn| {
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(map_sql)?;
-                let mut current = get_repo_tx(&tx, &did)?
-                    .ok_or_else(|| PortError::NotFound(did.as_str().to_owned()))?;
-                if let Some(name) = patch.name {
-                    current.name = name;
-                }
-                if let Some(rkey) = patch.rkey {
-                    current.rkey = rkey;
-                }
-                if let Some(branch) = patch.default_branch {
-                    current.default_branch = branch;
-                }
-                if let Some(vis) = patch.visibility {
-                    current.visibility = vis;
-                }
-                if let Some(policy) = patch.contribution_policy {
-                    current.contribution_policy = policy;
-                }
-                if let Some(desc) = patch.description {
-                    current.description = desc;
-                }
-                tx.execute(
-                    "UPDATE repos SET name = ?1, rkey = ?2, default_branch = ?3, visibility = ?4, contribution_policy = ?5, description = ?6 WHERE did = ?7",
-                    params![
-                        current.name.as_str(),
-                        current.rkey.as_str(),
-                        current.default_branch.as_str(),
-                        current.visibility.as_str(),
-                        current.contribution_policy.as_str(),
-                        current.description.as_deref(),
-                        did.as_str(),
-                    ],
-                )
+        self.with_db(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql)?;
-                tx.commit().map_err(map_sql)?;
-                Ok(current)
-            })
-            .await
+            let mut current = get_repo_conn(&tx, &did)?
+                .ok_or_else(|| PortError::NotFound(did.as_str().to_owned()))?;
+            current.apply_patch(patch);
+            tx.execute(
+                "UPDATE repos SET name = ?1, rkey = ?2, default_branch = ?3, visibility = ?4, contribution_policy = ?5, description = ?6 WHERE did = ?7",
+                params![
+                    current.name.as_str(),
+                    current.rkey.as_str(),
+                    current.default_branch.as_str(),
+                    current.visibility.as_str(),
+                    current.contribution_policy.as_str(),
+                    current.description.as_deref(),
+                    did.as_str(),
+                ],
+            )
+            .map_err(map_sql)?;
+            tx.commit().map_err(map_sql)?;
+
+            Ok(current)
         })
     }
 
     fn delete_repo<'a>(&'a self, did: &'a RepoDid) -> BoxFuture<'a, Result<(), PortError>> {
-        let conn = Arc::clone(&self.conn);
         let did = did.clone();
-        Box::pin(async move {
-            spawn_db(conn, move |conn| {
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(map_sql)?;
-                let deleted = tx
-                    .execute("DELETE FROM repos WHERE did = ?1", params![did.as_str()])
-                    .map_err(map_sql)?;
-                if deleted > 0 {
-                    tx.execute(
-                        "INSERT OR REPLACE INTO deleted_repos (did, deleted_at) VALUES (?1, ?2)",
-                        params![did.as_str(), now_unix_secs()],
-                    )
-                    .map_err(map_sql)?;
-                }
+        self.with_db(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql)?;
+            let deleted = tx
+                .execute("DELETE FROM repos WHERE did = ?1", params![did.as_str()])
+                .map_err(map_sql)?;
+            if deleted > 0 {
                 tx.execute(
-                    "DELETE FROM repo_storage_usage WHERE repo_did = ?1",
-                    params![did.as_str()],
+                    "INSERT OR REPLACE INTO deleted_repos (did, deleted_at) VALUES (?1, ?2)",
+                    params![did.as_str(), SystemClock.now_unix_seconds()],
                 )
                 .map_err(map_sql)?;
-                tx.commit().map_err(map_sql)?;
-                Ok(())
-            })
-            .await
+            }
+            tx.execute(
+                "DELETE FROM repo_storage_usage WHERE repo_did = ?1",
+                params![did.as_str()],
+            )
+            .map_err(map_sql)?;
+            tx.commit().map_err(map_sql)?;
+
+            Ok(())
         })
     }
 
     fn is_deleted<'a>(&'a self, did: &'a RepoDid) -> BoxFuture<'a, Result<bool, PortError>> {
-        let conn = Arc::clone(&self.conn);
         let did = did.clone();
-        Box::pin(async move {
-            spawn_db(conn, move |conn| {
-                conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM deleted_repos WHERE did = ?1)",
-                    params![did.as_str()],
-                    |row| row.get(0),
-                )
-                .map_err(map_sql)
-            })
-            .await
+        self.with_db(move |conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM deleted_repos WHERE did = ?1)",
+                params![did.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(map_sql)
         })
     }
 
@@ -447,30 +378,27 @@ impl RegistryStore for SqliteRegistryStore {
         jti: &'a str,
         expires_micros: u64,
     ) -> BoxFuture<'a, Result<bool, PortError>> {
-        let conn = Arc::clone(&self.conn);
         let issuer = issuer.clone();
         let jti = jti.to_owned();
-        Box::pin(async move {
-            spawn_db(conn, move |conn| {
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(map_sql)?;
-                let now = now_unix_micros() as i64;
-                tx.execute(
-                    "DELETE FROM knot_jti_seen WHERE expires_micros <= ?1",
-                    params![now],
+        self.with_db(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql)?;
+            let now = SystemClock.now_unix_micros() as i64;
+            tx.execute(
+                "DELETE FROM knot_jti_seen WHERE expires_micros <= ?1",
+                params![now],
+            )
+            .map_err(map_sql)?;
+            let inserted = tx
+                .execute(
+                    "INSERT OR IGNORE INTO knot_jti_seen (issuer, jti, expires_micros) VALUES (?1, ?2, ?3)",
+                    params![issuer.as_str(), &jti, expires_micros as i64],
                 )
                 .map_err(map_sql)?;
-                let inserted = tx
-                    .execute(
-                        "INSERT OR IGNORE INTO knot_jti_seen (issuer, jti, expires_micros) VALUES (?1, ?2, ?3)",
-                        params![issuer.as_str(), &jti, expires_micros as i64],
-                    )
-                    .map_err(map_sql)?;
-                tx.commit().map_err(map_sql)?;
-                Ok(inserted == 1)
-            })
-            .await
+            tx.commit().map_err(map_sql)?;
+
+            Ok(inserted == 1)
         })
     }
 
@@ -478,25 +406,22 @@ impl RegistryStore for SqliteRegistryStore {
         &'a self,
         record: InviteCodeRecord,
     ) -> BoxFuture<'a, Result<(), PortError>> {
-        let conn = Arc::clone(&self.conn);
-        Box::pin(async move {
-            spawn_db(conn, move |conn| {
-                conn.execute(
-                    "INSERT INTO invite_codes (code, created_by, created_at, expires_at, max_uses, uses, revoked) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![
-                        &record.code,
-                        record.created_by.as_str(),
-                        record.created_at.get(),
-                        record.expires_at.map(UnixSeconds::get),
-                        i64::from(record.max_uses),
-                        i64::from(record.uses),
-                        i64::from(record.revoked),
-                    ],
-                )
-                .map_err(map_sql)?;
-                Ok(())
-            })
-            .await
+        self.with_db(move |conn| {
+            conn.execute(
+                "INSERT INTO invite_codes (code, created_by, created_at, expires_at, max_uses, uses, revoked) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    &record.code,
+                    record.created_by.as_str(),
+                    record.created_at.get(),
+                    record.expires_at.map(UnixSeconds::get),
+                    i64::from(record.max_uses),
+                    i64::from(record.uses),
+                    i64::from(record.revoked),
+                ],
+            )
+            .map_err(map_sql)?;
+
+            Ok(())
         })
     }
 
@@ -506,287 +431,208 @@ impl RegistryStore for SqliteRegistryStore {
         redeemed_by: &'a AccountDid,
         now: UnixSeconds,
     ) -> BoxFuture<'a, Result<InviteCodeRecord, PortError>> {
-        let conn = Arc::clone(&self.conn);
         let code = code.to_owned();
         let redeemed_by = redeemed_by.clone();
-        Box::pin(async move {
-            spawn_db(conn, move |conn| {
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(map_sql)?;
-                let row = tx
-                    .query_row(
-                        "SELECT code, created_by, created_at, expires_at, max_uses, uses, revoked FROM invite_codes WHERE code = ?1",
-                        params![&code],
-                        |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, i64>(2)?,
-                                row.get::<_, Option<i64>>(3)?,
-                                row.get::<_, i64>(4)?,
-                                row.get::<_, i64>(5)?,
-                                row.get::<_, i64>(6)?,
-                            ))
-                        },
-                    )
-                    .optional()
-                    .map_err(map_sql)?;
-                let Some((code, created_by_str, created_at, expires_at, max_uses, uses, revoked)) =
-                    row
-                else {
-                    return Err(PortError::NotFound("invite code not found".into()));
-                };
-                let max_uses = max_uses.max(0) as u32;
-                let uses = uses.max(0) as u32;
-                let revoked = revoked != 0;
-                let expired = expires_at.is_some_and(|exp| exp <= now.get());
-                if revoked || expired || uses >= max_uses {
-                    return Err(PortError::NotFound(
-                        "invite code expired, revoked, or exhausted".into(),
-                    ));
-                }
-
-                let new_uses = uses.saturating_add(1);
-                tx.execute(
-                    "UPDATE invite_codes SET uses = ?1 WHERE code = ?2",
-                    params![i64::from(new_uses), &code],
-                )
+        self.with_db(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql)?;
-                tx.execute(
-                    "INSERT OR IGNORE INTO members (did, invited_by, created_at) VALUES (?1, ?2, ?3)",
-                    params![redeemed_by.as_str(), &created_by_str, now.get()],
+            let Some(mut record) = tx
+                .query_row(
+                    "SELECT code, created_by, created_at, expires_at, max_uses, uses, revoked FROM invite_codes WHERE code = ?1",
+                    params![&code],
+                    |row| Ok(decode_invite_code_row(row)),
                 )
-                .map_err(map_sql)?;
-                tx.commit().map_err(map_sql)?;
+                .optional()
+                .map_err(map_sql)?
+                .transpose()?
+            else {
+                return Err(PortError::NotFound("invite code not found".into()));
+            };
+            let expired = record.expires_at.is_some_and(|exp| exp.get() <= now.get());
+            if record.revoked || expired || record.uses >= record.max_uses {
+                return Err(PortError::NotFound(
+                    "invite code expired, revoked, or exhausted".into(),
+                ));
+            }
 
-                Ok(InviteCodeRecord {
-                    code,
-                    created_by: AccountDid::new(created_by_str)
-                        .map_err(|e| PortError::Corrupt(e.to_string()))?,
-                    created_at: UnixSeconds::new(created_at),
-                    expires_at: expires_at.map(UnixSeconds::new),
-                    max_uses,
-                    uses: new_uses,
-                    revoked,
-                })
-            })
-            .await
+            record.uses = record.uses.saturating_add(1);
+            tx.execute(
+                "UPDATE invite_codes SET uses = ?1 WHERE code = ?2",
+                params![i64::from(record.uses), &record.code],
+            )
+            .map_err(map_sql)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO members (did, invited_by, created_at) VALUES (?1, ?2, ?3)",
+                params![redeemed_by.as_str(), record.created_by.as_str(), now.get()],
+            )
+            .map_err(map_sql)?;
+            tx.commit().map_err(map_sql)?;
+
+            Ok(record)
         })
     }
 
     fn list_invite_codes<'a>(&'a self) -> BoxFuture<'a, Result<Vec<InviteCodeRecord>, PortError>> {
-        let conn = Arc::clone(&self.conn);
-        Box::pin(async move {
-            spawn_db(conn, move |conn| {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT code, created_by, created_at, expires_at, max_uses, uses, revoked \
-                         FROM invite_codes ORDER BY created_at DESC, code ASC",
-                    )
-                    .map_err(map_sql)?;
-                let rows = stmt
-                    .query_map([], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, i64>(2)?,
-                            row.get::<_, Option<i64>>(3)?,
-                            row.get::<_, i64>(4)?,
-                            row.get::<_, i64>(5)?,
-                            row.get::<_, i64>(6)?,
-                        ))
-                    })
-                    .map_err(map_sql)?;
-                let mut out = Vec::new();
-                for item in rows {
-                    let (code, created_by, created_at, expires_at, max_uses, uses, revoked) =
-                        item.map_err(map_sql)?;
-                    out.push(InviteCodeRecord {
-                        code,
-                        created_by: AccountDid::new(created_by)
-                            .map_err(|e| PortError::Corrupt(e.to_string()))?,
-                        created_at: UnixSeconds::new(created_at),
-                        expires_at: expires_at.map(UnixSeconds::new),
-                        max_uses: max_uses.max(0) as u32,
-                        uses: uses.max(0) as u32,
-                        revoked: revoked != 0,
-                    });
-                }
-                Ok(out)
-            })
-            .await
+        self.with_db(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT code, created_by, created_at, expires_at, max_uses, uses, revoked \
+                     FROM invite_codes ORDER BY created_at DESC, code ASC",
+                )
+                .map_err(map_sql)?;
+            let rows = stmt
+                .query_map([], |row| Ok(decode_invite_code_row(row)))
+                .map_err(map_sql)?;
+            let mut out = Vec::new();
+            for item in rows {
+                out.push(item.map_err(map_sql)??);
+            }
+
+            Ok(out)
         })
     }
 
     fn add_member<'a>(&'a self, member: MemberRecord) -> BoxFuture<'a, Result<(), PortError>> {
-        let conn = Arc::clone(&self.conn);
-        Box::pin(async move {
-            spawn_db(conn, move |conn| {
-                conn.execute(
-                    "INSERT OR IGNORE INTO members (did, invited_by, created_at) VALUES (?1, ?2, ?3)",
-                    params![
-                        member.did.as_str(),
-                        member.invited_by.as_ref().map(AccountDid::as_str),
-                        member.created_at.get(),
-                    ],
-                )
-                .map_err(map_sql)?;
-                Ok(())
-            })
-            .await
+        self.with_db(move |conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO members (did, invited_by, created_at) VALUES (?1, ?2, ?3)",
+                params![
+                    member.did.as_str(),
+                    member.invited_by.as_ref().map(AccountDid::as_str),
+                    member.created_at.get(),
+                ],
+            )
+            .map_err(map_sql)?;
+
+            Ok(())
         })
     }
 
     fn remove_member<'a>(&'a self, did: &'a AccountDid) -> BoxFuture<'a, Result<(), PortError>> {
-        let conn = Arc::clone(&self.conn);
         let did = did.clone();
-        Box::pin(async move {
-            spawn_db(conn, move |conn| {
-                conn.execute("DELETE FROM members WHERE did = ?1", params![did.as_str()])
-                    .map_err(map_sql)?;
-                Ok(())
-            })
-            .await
+        self.with_db(move |conn| {
+            conn.execute("DELETE FROM members WHERE did = ?1", params![did.as_str()])
+                .map_err(map_sql)?;
+
+            Ok(())
         })
     }
 
     fn is_member<'a>(&'a self, did: &'a AccountDid) -> BoxFuture<'a, Result<bool, PortError>> {
-        let conn = Arc::clone(&self.conn);
         let did = did.clone();
-        Box::pin(async move {
-            spawn_db(conn, move |conn| {
-                conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM members WHERE did = ?1)",
-                    params![did.as_str()],
-                    |row| row.get(0),
-                )
-                .map_err(map_sql)
-            })
-            .await
+        self.with_db(move |conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM members WHERE did = ?1)",
+                params![did.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(map_sql)
         })
     }
 
     fn list_members<'a>(&'a self) -> BoxFuture<'a, Result<Vec<MemberRecord>, PortError>> {
-        let conn = Arc::clone(&self.conn);
-        Box::pin(async move {
-            spawn_db(conn, move |conn| {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT did, invited_by, created_at FROM members ORDER BY created_at ASC, did ASC",
-                    )
-                    .map_err(map_sql)?;
-                let rows = stmt
-                    .query_map([], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, Option<String>>(1)?,
-                            row.get::<_, i64>(2)?,
-                        ))
-                    })
-                    .map_err(map_sql)?;
-                let mut out = Vec::new();
-                for item in rows {
-                    let (did, invited_by, created_at) = item.map_err(map_sql)?;
-                    let invited_by = invited_by
-                        .map(AccountDid::new)
-                        .transpose()
-                        .map_err(|e| PortError::Corrupt(e.to_string()))?;
-                    out.push(MemberRecord {
-                        did: AccountDid::new(did)
-                            .map_err(|e| PortError::Corrupt(e.to_string()))?,
-                        invited_by,
-                        created_at: UnixSeconds::new(created_at),
-                    });
-                }
-                Ok(out)
-            })
-            .await
+        self.with_db(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT did, invited_by, created_at FROM members ORDER BY created_at ASC, did ASC",
+                )
+                .map_err(map_sql)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })
+                .map_err(map_sql)?;
+            let mut out = Vec::new();
+            for item in rows {
+                let (did, invited_by, created_at) = item.map_err(map_sql)?;
+                let invited_by = invited_by
+                    .map(AccountDid::new)
+                    .transpose()
+                    .map_err(|e| PortError::Corrupt(e.to_string()))?;
+                out.push(MemberRecord {
+                    did: AccountDid::new(did).map_err(|e| PortError::Corrupt(e.to_string()))?,
+                    invited_by,
+                    created_at: UnixSeconds::new(created_at),
+                });
+            }
+
+            Ok(out)
         })
     }
 
     fn block_account<'a>(&'a self, record: BlockRecord) -> BoxFuture<'a, Result<(), PortError>> {
-        let conn = Arc::clone(&self.conn);
-        Box::pin(async move {
-            spawn_db(conn, move |conn| {
-                conn.execute(
-                    "INSERT OR REPLACE INTO blocked_accounts (did, reason, created_at) VALUES (?1, ?2, ?3)",
-                    params![
-                        record.did.as_str(),
-                        record.reason.as_deref(),
-                        record.created_at.get(),
-                    ],
-                )
-                .map_err(map_sql)?;
-                Ok(())
-            })
-            .await
+        self.with_db(move |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO blocked_accounts (did, reason, created_at) VALUES (?1, ?2, ?3)",
+                params![
+                    record.did.as_str(),
+                    record.reason.as_deref(),
+                    record.created_at.get(),
+                ],
+            )
+            .map_err(map_sql)?;
+
+            Ok(())
         })
     }
 
     fn unblock_account<'a>(&'a self, did: &'a AccountDid) -> BoxFuture<'a, Result<(), PortError>> {
-        let conn = Arc::clone(&self.conn);
         let did = did.clone();
-        Box::pin(async move {
-            spawn_db(conn, move |conn| {
-                conn.execute(
-                    "DELETE FROM blocked_accounts WHERE did = ?1",
-                    params![did.as_str()],
-                )
-                .map_err(map_sql)?;
-                Ok(())
-            })
-            .await
+        self.with_db(move |conn| {
+            conn.execute(
+                "DELETE FROM blocked_accounts WHERE did = ?1",
+                params![did.as_str()],
+            )
+            .map_err(map_sql)?;
+
+            Ok(())
         })
     }
 
     fn is_blocked<'a>(&'a self, did: &'a AccountDid) -> BoxFuture<'a, Result<bool, PortError>> {
-        let conn = Arc::clone(&self.conn);
         let did = did.clone();
-        Box::pin(async move {
-            spawn_db(conn, move |conn| {
-                conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM blocked_accounts WHERE did = ?1)",
-                    params![did.as_str()],
-                    |row| row.get(0),
-                )
-                .map_err(map_sql)
-            })
-            .await
+        self.with_db(move |conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM blocked_accounts WHERE did = ?1)",
+                params![did.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(map_sql)
         })
     }
 
     fn list_blocked<'a>(&'a self) -> BoxFuture<'a, Result<Vec<BlockRecord>, PortError>> {
-        let conn = Arc::clone(&self.conn);
-        Box::pin(async move {
-            spawn_db(conn, move |conn| {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT did, reason, created_at FROM blocked_accounts ORDER BY created_at DESC, did ASC",
-                    )
-                    .map_err(map_sql)?;
-                let rows = stmt
-                    .query_map([], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, Option<String>>(1)?,
-                            row.get::<_, i64>(2)?,
-                        ))
-                    })
-                    .map_err(map_sql)?;
-                let mut out = Vec::new();
-                for item in rows {
-                    let (did, reason, created_at) = item.map_err(map_sql)?;
-                    out.push(BlockRecord {
-                        did: AccountDid::new(did)
-                            .map_err(|e| PortError::Corrupt(e.to_string()))?,
-                        reason,
-                        created_at: UnixSeconds::new(created_at),
-                    });
-                }
-                Ok(out)
-            })
-            .await
+        self.with_db(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT did, reason, created_at FROM blocked_accounts ORDER BY created_at DESC, did ASC",
+                )
+                .map_err(map_sql)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })
+                .map_err(map_sql)?;
+            let mut out = Vec::new();
+            for item in rows {
+                let (did, reason, created_at) = item.map_err(map_sql)?;
+                out.push(BlockRecord {
+                    did: AccountDid::new(did).map_err(|e| PortError::Corrupt(e.to_string()))?,
+                    reason,
+                    created_at: UnixSeconds::new(created_at),
+                });
+            }
+
+            Ok(out)
         })
     }
 
@@ -794,51 +640,48 @@ impl RegistryStore for SqliteRegistryStore {
         &'a self,
         reservation: KeyReservation,
     ) -> BoxFuture<'a, Result<(), PortError>> {
-        let conn = Arc::clone(&self.conn);
-        Box::pin(async move {
-            spawn_db(conn, move |conn| {
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(map_sql)?;
-                let existing: Option<(String, i64)> = tx
-                    .query_row(
-                        "SELECT owner, expires_at FROM key_reservations WHERE repo_did = ?1",
-                        params![reservation.repo_did.as_str()],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(map_sql)?;
-                if let Some((existing_owner, existing_expires)) = existing
-                    && existing_owner != reservation.owner.as_str()
-                {
-                    let wall_now = now_unix_secs();
-                    let still_active = if reservation.expires_at.get() > wall_now {
-                        existing_expires > wall_now
-                    } else {
-                        existing_expires > 0
-                    };
-                    if still_active {
-                        return Err(PortError::AlreadyExists(format!(
-                            "repository DID {} is already reserved",
-                            reservation.repo_did
-                        )));
-                    }
-                }
-                tx.execute(
-                    "INSERT OR REPLACE INTO key_reservations (repo_did, owner, rkey, signing_key_multibase, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        reservation.repo_did.as_str(),
-                        reservation.owner.as_str(),
-                        reservation.rkey.as_str(),
-                        &reservation.signing_key_multibase,
-                        reservation.expires_at.get(),
-                    ],
-                )
+        self.with_db(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql)?;
-                tx.commit().map_err(map_sql)?;
-                Ok(())
-            })
-            .await
+            let existing: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT owner, expires_at FROM key_reservations WHERE repo_did = ?1",
+                    params![reservation.repo_did.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(map_sql)?;
+            if let Some((existing_owner, existing_expires)) = existing
+                && existing_owner != reservation.owner.as_str()
+            {
+                let wall_now = SystemClock.now_unix_seconds();
+                let still_active = if reservation.expires_at.get() > wall_now {
+                    existing_expires > wall_now
+                } else {
+                    existing_expires > 0
+                };
+                if still_active {
+                    return Err(PortError::AlreadyExists(format!(
+                        "repository DID {} is already reserved",
+                        reservation.repo_did
+                    )));
+                }
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO key_reservations (repo_did, owner, rkey, signing_key_multibase, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    reservation.repo_did.as_str(),
+                    reservation.owner.as_str(),
+                    reservation.rkey.as_str(),
+                    &reservation.signing_key_multibase,
+                    reservation.expires_at.get(),
+                ],
+            )
+            .map_err(map_sql)?;
+            tx.commit().map_err(map_sql)?;
+
+            Ok(())
         })
     }
 
@@ -848,62 +691,27 @@ impl RegistryStore for SqliteRegistryStore {
         owner: &'a AccountDid,
         now: UnixSeconds,
     ) -> BoxFuture<'a, Result<Option<KeyReservation>, PortError>> {
-        let conn = Arc::clone(&self.conn);
         let repo_did = repo_did.clone();
         let owner = owner.clone();
-        Box::pin(async move {
-            spawn_db(conn, move |conn| {
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(map_sql)?;
-                tx.execute(
-                    "DELETE FROM key_reservations WHERE expires_at <= ?1",
-                    params![now.get()],
-                )
+        self.with_db(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql)?;
-                let row = tx
-                    .query_row(
-                        "SELECT repo_did, owner, rkey, signing_key_multibase, expires_at FROM key_reservations WHERE repo_did = ?1",
+            let reservation = purge_and_get_reservation_tx(&tx, &repo_did, now)?;
+            let taken = match reservation {
+                Some(res) if res.owner == owner => {
+                    tx.execute(
+                        "DELETE FROM key_reservations WHERE repo_did = ?1",
                         params![repo_did.as_str()],
-                        |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, String>(2)?,
-                                row.get::<_, String>(3)?,
-                                row.get::<_, i64>(4)?,
-                            ))
-                        },
                     )
-                    .optional()
                     .map_err(map_sql)?;
-                let Some((did_str, row_owner, rkey_str, signing_key_multibase, expires_at)) = row
-                else {
-                    tx.commit().map_err(map_sql)?;
-                    return Ok(None);
-                };
-                if row_owner != owner.as_str() {
-                    tx.commit().map_err(map_sql)?;
-                    return Ok(None);
+                    Some(res)
                 }
-                tx.execute(
-                    "DELETE FROM key_reservations WHERE repo_did = ?1",
-                    params![repo_did.as_str()],
-                )
-                .map_err(map_sql)?;
-                tx.commit().map_err(map_sql)?;
-                Ok(Some(KeyReservation {
-                    repo_did: RepoDid::new(did_str)
-                        .map_err(|e| PortError::Corrupt(e.to_string()))?,
-                    owner: AccountDid::new(row_owner)
-                        .map_err(|e| PortError::Corrupt(e.to_string()))?,
-                    rkey: RepoRkey::new(rkey_str)
-                        .map_err(|e| PortError::Corrupt(e.to_string()))?,
-                    signing_key_multibase,
-                    expires_at: UnixSeconds::new(expires_at),
-                }))
-            })
-            .await
+                _ => None,
+            };
+            tx.commit().map_err(map_sql)?;
+
+            Ok(taken)
         })
     }
 
@@ -912,52 +720,15 @@ impl RegistryStore for SqliteRegistryStore {
         repo_did: &'a RepoDid,
         now: UnixSeconds,
     ) -> BoxFuture<'a, Result<Option<KeyReservation>, PortError>> {
-        let conn = Arc::clone(&self.conn);
         let repo_did = repo_did.clone();
-        Box::pin(async move {
-            spawn_db(conn, move |conn| {
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(map_sql)?;
-                tx.execute(
-                    "DELETE FROM key_reservations WHERE expires_at <= ?1",
-                    params![now.get()],
-                )
+        self.with_db(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql)?;
-                let row = tx
-                    .query_row(
-                        "SELECT repo_did, owner, rkey, signing_key_multibase, expires_at FROM key_reservations WHERE repo_did = ?1",
-                        params![repo_did.as_str()],
-                        |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, String>(2)?,
-                                row.get::<_, String>(3)?,
-                                row.get::<_, i64>(4)?,
-                            ))
-                        },
-                    )
-                    .optional()
-                    .map_err(map_sql)?;
-                tx.commit().map_err(map_sql)?;
-                match row {
-                    None => Ok(None),
-                    Some((did_str, row_owner, rkey_str, signing_key_multibase, expires_at)) => {
-                        Ok(Some(KeyReservation {
-                            repo_did: RepoDid::new(did_str)
-                                .map_err(|e| PortError::Corrupt(e.to_string()))?,
-                            owner: AccountDid::new(row_owner)
-                                .map_err(|e| PortError::Corrupt(e.to_string()))?,
-                            rkey: RepoRkey::new(rkey_str)
-                                .map_err(|e| PortError::Corrupt(e.to_string()))?,
-                            signing_key_multibase,
-                            expires_at: UnixSeconds::new(expires_at),
-                        }))
-                    }
-                }
-            })
-            .await
+            let reservation = purge_and_get_reservation_tx(&tx, &repo_did, now)?;
+            tx.commit().map_err(map_sql)?;
+
+            Ok(reservation)
         })
     }
 
@@ -965,40 +736,37 @@ impl RegistryStore for SqliteRegistryStore {
         &'a self,
         registration: NotifyRegistration,
     ) -> BoxFuture<'a, Result<bool, PortError>> {
-        let conn = Arc::clone(&self.conn);
-        Box::pin(async move {
-            spawn_db(conn, move |conn| {
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(map_sql)?;
-                let existing: Option<Option<String>> = tx
-                    .query_row(
-                        "SELECT token_hash FROM notify_targets WHERE service = ?1 AND endpoint = ?2",
-                        params![registration.service.as_str(), &registration.endpoint],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(map_sql)?;
-                if let Some(prev_hash) = existing
-                    && prev_hash == registration.token_hash
-                {
-                    tx.commit().map_err(map_sql)?;
-                    return Ok(false);
-                }
-                tx.execute(
-                    "INSERT OR REPLACE INTO notify_targets (service, endpoint, token_hash, registered_at) VALUES (?1, ?2, ?3, ?4)",
-                    params![
-                        registration.service.as_str(),
-                        &registration.endpoint,
-                        registration.token_hash.as_deref(),
-                        registration.registered_at.get(),
-                    ],
-                )
+        self.with_db(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql)?;
+            let existing: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT token_hash FROM notify_targets WHERE service = ?1 AND endpoint = ?2",
+                    params![registration.service.as_str(), &registration.endpoint],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(map_sql)?;
+            if let Some(prev_hash) = existing
+                && prev_hash == registration.token_hash
+            {
                 tx.commit().map_err(map_sql)?;
-                Ok(true)
-            })
-            .await
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO notify_targets (service, endpoint, token_hash, registered_at) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    registration.service.as_str(),
+                    &registration.endpoint,
+                    registration.token_hash.as_deref(),
+                    registration.registered_at.get(),
+                ],
+            )
+            .map_err(map_sql)?;
+            tx.commit().map_err(map_sql)?;
+
+            Ok(true)
         })
     }
 
@@ -1006,73 +774,39 @@ impl RegistryStore for SqliteRegistryStore {
         &'a self,
         service: Option<&'a ServiceDid>,
     ) -> BoxFuture<'a, Result<Vec<NotifyRegistration>, PortError>> {
-        let conn = Arc::clone(&self.conn);
         let service = service.cloned();
-        Box::pin(async move {
-            spawn_db(conn, move |conn| {
-                let mut out = Vec::new();
-                if let Some(svc) = service {
-                    let mut stmt = conn
-                        .prepare(
-                            "SELECT service, endpoint, token_hash, registered_at \
-                             FROM notify_targets WHERE service = ?1 \
-                             ORDER BY registered_at ASC, endpoint ASC",
-                        )
-                        .map_err(map_sql)?;
-                    let rows = stmt
-                        .query_map(params![svc.as_str()], |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, Option<String>>(2)?,
-                                row.get::<_, i64>(3)?,
-                            ))
-                        })
-                        .map_err(map_sql)?;
-                    for item in rows {
-                        let (service_str, endpoint, token_hash, registered_at) =
-                            item.map_err(map_sql)?;
-                        out.push(NotifyRegistration {
-                            service: ServiceDid::new(service_str)
-                                .map_err(|e| PortError::Corrupt(e.to_string()))?,
-                            endpoint,
-                            token_hash,
-                            registered_at: UnixSeconds::new(registered_at),
-                        });
-                    }
-                } else {
-                    let mut stmt = conn
-                        .prepare(
-                            "SELECT service, endpoint, token_hash, registered_at \
-                             FROM notify_targets \
-                             ORDER BY service ASC, registered_at ASC, endpoint ASC",
-                        )
-                        .map_err(map_sql)?;
-                    let rows = stmt
-                        .query_map([], |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, Option<String>>(2)?,
-                                row.get::<_, i64>(3)?,
-                            ))
-                        })
-                        .map_err(map_sql)?;
-                    for item in rows {
-                        let (service_str, endpoint, token_hash, registered_at) =
-                            item.map_err(map_sql)?;
-                        out.push(NotifyRegistration {
-                            service: ServiceDid::new(service_str)
-                                .map_err(|e| PortError::Corrupt(e.to_string()))?,
-                            endpoint,
-                            token_hash,
-                            registered_at: UnixSeconds::new(registered_at),
-                        });
-                    }
-                }
-                Ok(out)
-            })
-            .await
+        self.with_db(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT service, endpoint, token_hash, registered_at \
+                     FROM notify_targets \
+                     WHERE (?1 IS NULL OR service = ?1) \
+                     ORDER BY service ASC, registered_at ASC, endpoint ASC",
+                )
+                .map_err(map_sql)?;
+            let rows = stmt
+                .query_map(params![service.as_ref().map(ServiceDid::as_str)], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(map_sql)?;
+            let mut out = Vec::new();
+            for item in rows {
+                let (service_str, endpoint, token_hash, registered_at) = item.map_err(map_sql)?;
+                out.push(NotifyRegistration {
+                    service: ServiceDid::new(service_str)
+                        .map_err(|e| PortError::Corrupt(e.to_string()))?,
+                    endpoint,
+                    token_hash,
+                    registered_at: UnixSeconds::new(registered_at),
+                });
+            }
+
+            Ok(out)
         })
     }
 
@@ -1080,23 +814,20 @@ impl RegistryStore for SqliteRegistryStore {
         &'a self,
         owner: &'a AccountDid,
     ) -> BoxFuture<'a, Result<u64, PortError>> {
-        let conn = Arc::clone(&self.conn);
         let owner = owner.clone();
-        Box::pin(async move {
-            spawn_db(conn, move |conn| {
-                let total: i64 = conn
-                    .query_row(
-                        "SELECT COALESCE(SUM(u.total_bytes), 0) \
-                         FROM repos r \
-                         JOIN repo_storage_usage u ON u.repo_did = r.did \
-                         WHERE r.owner = ?1",
-                        params![owner.as_str()],
-                        |row| row.get(0),
-                    )
-                    .map_err(map_sql)?;
-                Ok(total.max(0) as u64)
-            })
-            .await
+        self.with_db(move |conn| {
+            let total: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(SUM(u.total_bytes), 0) \
+                     FROM repos r \
+                     JOIN repo_storage_usage u ON u.repo_did = r.did \
+                     WHERE r.owner = ?1",
+                    params![owner.as_str()],
+                    |row| row.get(0),
+                )
+                .map_err(map_sql)?;
+
+            Ok(total.max(0) as u64)
         })
     }
 
@@ -1105,24 +836,27 @@ impl RegistryStore for SqliteRegistryStore {
         repo: &'a RepoDid,
         total_bytes: u64,
     ) -> BoxFuture<'a, Result<(), PortError>> {
-        let conn = Arc::clone(&self.conn);
         let repo = repo.clone();
-        Box::pin(async move {
-            spawn_db(conn, move |conn| {
-                conn.execute(
-                    "INSERT OR REPLACE INTO repo_storage_usage (repo_did, total_bytes, updated_at) VALUES (?1, ?2, ?3)",
-                    params![repo.as_str(), total_bytes as i64, now_unix_secs()],
-                )
-                .map_err(map_sql)?;
-                Ok(())
-            })
-            .await
+        self.with_db(move |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO repo_storage_usage (repo_did, total_bytes, updated_at) VALUES (?1, ?2, ?3)",
+                params![
+                    repo.as_str(),
+                    total_bytes as i64,
+                    SystemClock.now_unix_seconds()
+                ],
+            )
+            .map_err(map_sql)?;
+
+            Ok(())
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use prusik_types::{BranchName, ContributionPolicy, ObjectFormat, RepoName, Visibility};
+
     use super::*;
 
     fn mk_repo(did: &str, owner: &str, rkey: &str, name: &str) -> HostedRepo {

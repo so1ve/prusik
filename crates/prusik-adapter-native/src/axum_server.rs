@@ -13,14 +13,14 @@ use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bytes::Bytes;
-use http::{HeaderValue, StatusCode, Uri, header};
+use http::{StatusCode, Uri, header};
 use prusik_atproto::K256Signer;
 use prusik_core::{
     CoreRequest, CoreResponse, CoreResult, FirehoseReplayOutcome, KnotConfig, KnotService,
-    parse_firehose_cursor, stamp_frame_seq,
+    finalize_response, parse_firehose_cursor, stamp_frame_seq,
 };
 use prusik_git::{CompactionPolicy, pack_object_key, should_compact};
-use prusik_ports::{Clock, FirehoseHub, ObjectStore, RegistryStore, RepoMetaStore};
+use prusik_ports::{Clock, FirehoseHub, HostedRepo, ObjectStore, RegistryStore, RepoMetaStore};
 use prusik_types::{Visibility, WireError};
 use tokio::sync::{broadcast, watch};
 use tokio::time::{Interval, MissedTickBehavior};
@@ -82,20 +82,19 @@ pub struct NativeKnot {
 }
 
 impl NativeKnot {
-    /// Opens a disk-backed native knot under `data_dir` with a caller-supplied
-    /// [`ObjectStoreAdapter`] (local filesystem or S3/R2) and [`HttpLimits`].
-    pub fn open(
+    fn from_parts(
         config: KnotConfig,
-        data_dir: impl AsRef<Path>,
         objects: ObjectStoreAdapter,
+        meta: SqliteRepoMetaStore,
+        registry: SqliteRegistryStore,
+        firehose: SqliteFirehoseHub,
         http_limits: HttpLimits,
         signer: K256Signer,
     ) -> CoreResult<Self> {
-        let dir = data_dir.as_ref();
         let objects = Arc::new(objects);
-        let meta = Arc::new(SqliteRepoMetaStore::open(dir)?);
-        let registry = Arc::new(SqliteRegistryStore::open(dir)?);
-        let firehose = Arc::new(SqliteFirehoseHub::open(dir)?);
+        let meta = Arc::new(meta);
+        let registry = Arc::new(registry);
+        let firehose = Arc::new(firehose);
         let http = Arc::new(ReqwestHttpClient::new(http_limits)?);
         let clock = Arc::new(SystemClock);
         let entropy = Arc::new(OsEntropy);
@@ -112,6 +111,7 @@ impl NativeKnot {
             entropy,
             Arc::clone(&signer),
         )?);
+
         Ok(Self {
             service,
             objects,
@@ -125,6 +125,27 @@ impl NativeKnot {
             compaction_policy,
             compaction_interval: DEFAULT_COMPACTION_SWEEP_INTERVAL,
         })
+    }
+
+    /// Opens a disk-backed native knot under `data_dir` with a caller-supplied
+    /// [`ObjectStoreAdapter`] (local filesystem or S3/R2) and [`HttpLimits`].
+    pub fn open(
+        config: KnotConfig,
+        data_dir: impl AsRef<Path>,
+        objects: ObjectStoreAdapter,
+        http_limits: HttpLimits,
+        signer: K256Signer,
+    ) -> CoreResult<Self> {
+        let dir = data_dir.as_ref();
+        Self::from_parts(
+            config,
+            objects,
+            SqliteRepoMetaStore::open(dir)?,
+            SqliteRegistryStore::open(dir)?,
+            SqliteFirehoseHub::open(dir)?,
+            http_limits,
+            signer,
+        )
     }
 
     /// Opens a disk-backed native knot using local filesystem object storage at
@@ -141,39 +162,15 @@ impl NativeKnot {
 
     /// Builds an ephemeral in-memory native knot for fast end-to-end tests.
     pub fn in_memory(config: KnotConfig, signer: K256Signer) -> CoreResult<Self> {
-        let objects = Arc::new(ObjectStoreAdapter::in_memory());
-        let meta = Arc::new(SqliteRepoMetaStore::in_memory());
-        let registry = Arc::new(SqliteRegistryStore::in_memory()?);
-        let firehose = Arc::new(SqliteFirehoseHub::in_memory()?);
-        let http = Arc::new(ReqwestHttpClient::new(HttpLimits::default())?);
-        let clock = Arc::new(SystemClock);
-        let entropy = Arc::new(OsEntropy);
-        let signer = Arc::new(signer);
-        let compaction_policy = config.compaction_policy;
-        let service = Arc::new(KnotService::new(
+        Self::from_parts(
             config,
-            Arc::clone(&objects),
-            Arc::clone(&meta),
-            Arc::clone(&registry),
-            Arc::clone(&firehose),
-            Arc::clone(&http),
-            clock,
-            entropy,
-            Arc::clone(&signer),
-        )?);
-        Ok(Self {
-            service,
-            objects,
-            meta,
-            registry,
-            firehose,
-            http,
+            ObjectStoreAdapter::in_memory(),
+            SqliteRepoMetaStore::in_memory(),
+            SqliteRegistryStore::in_memory()?,
+            SqliteFirehoseHub::in_memory()?,
+            HttpLimits::default(),
             signer,
-            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
-            compute_secret: None,
-            compaction_policy,
-            compaction_interval: DEFAULT_COMPACTION_SWEEP_INTERVAL,
-        })
+        )
     }
 
     /// Overrides the maximum HTTP request body size accepted by [`router`].
@@ -220,80 +217,93 @@ impl NativeKnot {
         })
     }
 
+    async fn sweep_repos<F, Fut>(&self, task: &'static str, mut on_repo: F) -> usize
+    where
+        F: FnMut(HostedRepo) -> Fut,
+        Fut: Future<Output = usize>,
+    {
+        let mut cursor: Option<String> = None;
+        let mut total = 0usize;
+        loop {
+            let page = match self.registry.list_repos(cursor.as_deref(), 200).await {
+                Ok(page) => page,
+                Err(err) => {
+                    tracing::warn!(error = %err, "{task} failed to list repositories");
+                    break;
+                }
+            };
+            for repo in page.repos {
+                total += on_repo(repo).await;
+            }
+            let Some(next) = page.next_cursor else {
+                break;
+            };
+            cursor = Some(next);
+        }
+
+        total
+    }
+
     /// Deletes expired `PackState::Retiring` packs across all hosted
     /// repositories from object storage and SQLite metadata.
     ///
     /// Returns the total number of retired pack rows permanently removed.
     pub async fn sweep_retired_packs(&self) -> usize {
         let now_secs = SystemClock.now_unix_seconds();
-        let mut cursor: Option<String> = None;
-        let mut total_deleted = 0usize;
-        loop {
-            let page = match self.registry.list_repos(cursor.as_deref(), 200).await {
-                Ok(page) => page,
+        self.sweep_repos("retired pack GC", |repo| async move {
+            let expired = match self.meta.expired_retiring_packs(&repo.did, now_secs).await {
+                Ok(packs) => packs,
                 Err(err) => {
-                    tracing::warn!(error = %err, "retired pack GC failed to list repositories");
-                    break;
-                }
-            };
-            for repo in page.repos {
-                let expired = match self.meta.expired_retiring_packs(&repo.did, now_secs).await {
-                    Ok(packs) => packs,
-                    Err(err) => {
-                        tracing::warn!(
-                            repo = %repo.did,
-                            error = %err,
-                            "retired pack GC failed to query expired packs"
-                        );
-                        continue;
-                    }
-                };
-                if expired.is_empty() {
-                    continue;
-                }
-                let pack_ids: Vec<String> = expired.iter().map(|p| p.pack_id.clone()).collect();
-                let remote_keys: Vec<String> = expired
-                    .iter()
-                    .filter(|p| p.inline_bytes.is_none())
-                    .map(|p| pack_object_key(&repo.did, &p.pack_id))
-                    .collect();
-
-                if !remote_keys.is_empty()
-                    && let Err(err) = self.objects.delete_batch(&remote_keys).await
-                {
                     tracing::warn!(
                         repo = %repo.did,
                         error = %err,
-                        "retired pack GC failed to delete objects; backing off"
+                        "retired pack GC failed to query expired packs"
                     );
-                    let _ = self
-                        .meta
-                        .defer_retiring_packs(
-                            &repo.did,
-                            pack_ids,
-                            now_secs.saturating_add(RETIRED_PACK_RETRY_BACKOFF_SECS),
-                        )
-                        .await;
-                    continue;
+                    return 0;
                 }
+            };
+            if expired.is_empty() {
+                return 0;
+            }
+            let pack_ids: Vec<String> = expired.iter().map(|p| p.pack_id.clone()).collect();
+            let remote_keys: Vec<String> = expired
+                .iter()
+                .filter(|p| p.inline_bytes.is_none())
+                .map(|p| pack_object_key(&repo.did, &p.pack_id))
+                .collect();
 
-                match self.meta.delete_retired_packs(&repo.did, pack_ids).await {
-                    Ok(deleted) => total_deleted += deleted,
-                    Err(err) => {
-                        tracing::warn!(
-                            repo = %repo.did,
-                            error = %err,
-                            "retired pack GC failed to delete SQLite pack rows"
-                        );
-                    }
+            if !remote_keys.is_empty()
+                && let Err(err) = self.objects.delete_batch(&remote_keys).await
+            {
+                tracing::warn!(
+                    repo = %repo.did,
+                    error = %err,
+                    "retired pack GC failed to delete objects; backing off"
+                );
+                let _ = self
+                    .meta
+                    .defer_retiring_packs(
+                        &repo.did,
+                        pack_ids,
+                        now_secs.saturating_add(RETIRED_PACK_RETRY_BACKOFF_SECS),
+                    )
+                    .await;
+                return 0;
+            }
+
+            match self.meta.delete_retired_packs(&repo.did, pack_ids).await {
+                Ok(deleted) => deleted,
+                Err(err) => {
+                    tracing::warn!(
+                        repo = %repo.did,
+                        error = %err,
+                        "retired pack GC failed to delete SQLite pack rows"
+                    );
+                    0
                 }
             }
-            match page.next_cursor {
-                Some(next) => cursor = Some(next),
-                None => break,
-            }
-        }
-        total_deleted
+        })
+        .await
     }
 
     /// Runs due scheduled compactions and L0 threshold-triggered compactions
@@ -302,61 +312,46 @@ impl NativeKnot {
     /// Returns the number of repositories compacted.
     pub async fn sweep_compactions(&self) -> usize {
         let now_secs = SystemClock.now_unix_seconds();
-        let mut cursor: Option<String> = None;
-        let mut compacted_repos = 0usize;
-        loop {
-            let page = match self.registry.list_repos(cursor.as_deref(), 200).await {
-                Ok(page) => page,
-                Err(err) => {
-                    tracing::warn!(error = %err, "compaction sweep failed to list repositories");
-                    break;
+        self.sweep_repos("compaction sweep", |repo| async move {
+            let due = self
+                .meta
+                .take_due_compaction(&repo.did, now_secs)
+                .await
+                .unwrap_or(false);
+            let needs_compact = if due {
+                true
+            } else {
+                match self.meta.list_packs(&repo.did).await {
+                    Ok(packs) => should_compact(&packs, &self.compaction_policy),
+                    Err(_) => false,
                 }
             };
-            for repo in page.repos {
-                let due = self
-                    .meta
-                    .take_due_compaction(&repo.did, now_secs)
-                    .await
-                    .unwrap_or(false);
-                let needs_compact = if due {
-                    true
-                } else {
-                    match self.meta.list_packs(&repo.did).await {
-                        Ok(packs) => should_compact(&packs, &self.compaction_policy),
-                        Err(_) => false,
-                    }
-                };
-                if !needs_compact {
-                    continue;
+            if !needs_compact {
+                return 0;
+            }
+            match self.service.run_compaction(&repo.did).await {
+                Ok(summary) if summary.new_pack_id.is_some() => {
+                    tracing::info!(
+                        repo = %repo.did,
+                        packs_merged = summary.packs_merged,
+                        objects_kept = summary.objects_kept,
+                        objects_pruned = summary.objects_pruned,
+                        "compacted repository packfiles"
+                    );
+                    1
                 }
-                match self.service.run_compaction(&repo.did).await {
-                    Ok(summary) => {
-                        if summary.new_pack_id.is_some() {
-                            compacted_repos += 1;
-                            tracing::info!(
-                                repo = %repo.did,
-                                packs_merged = summary.packs_merged,
-                                objects_kept = summary.objects_kept,
-                                objects_pruned = summary.objects_pruned,
-                                "compacted repository packfiles"
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            repo = %repo.did,
-                            error = %err,
-                            "background pack compaction failed"
-                        );
-                    }
+                Ok(_) => 0,
+                Err(err) => {
+                    tracing::warn!(
+                        repo = %repo.did,
+                        error = %err,
+                        "background pack compaction failed"
+                    );
+                    0
                 }
             }
-            match page.next_cursor {
-                Some(next) => cursor = Some(next),
-                None => break,
-            }
-        }
-        compacted_repos
+        })
+        .await
     }
 
     /// Flushes any pending public outbox frames across all hosted public
@@ -365,37 +360,23 @@ impl NativeKnot {
     /// Returns the total number of outbox entries delivered across all
     /// repositories.
     pub async fn flush_all_outboxes(&self) -> usize {
-        let mut cursor: Option<String> = None;
-        let mut total = 0usize;
-        loop {
-            let page = match self.registry.list_repos(cursor.as_deref(), 200).await {
-                Ok(page) => page,
+        self.sweep_repos("outbox sweep", |repo| async move {
+            if repo.visibility != Visibility::Public {
+                return 0;
+            }
+            match self.service.flush_outbox(&repo.did).await {
+                Ok(delivered) => delivered,
                 Err(err) => {
-                    tracing::warn!(error = %err, "outbox sweep failed to list repositories");
-                    break;
-                }
-            };
-            for repo in page.repos {
-                if repo.visibility != Visibility::Public {
-                    continue;
-                }
-                match self.service.flush_outbox(&repo.did).await {
-                    Ok(delivered) => total += delivered,
-                    Err(err) => {
-                        tracing::warn!(
-                            repo = %repo.did,
-                            error = %err,
-                            "outbox flush failed for repository"
-                        );
-                    }
+                    tracing::warn!(
+                        repo = %repo.did,
+                        error = %err,
+                        "outbox flush failed for repository"
+                    );
+                    0
                 }
             }
-            match page.next_cursor {
-                Some(next) => cursor = Some(next),
-                None => break,
-            }
-        }
-        total
+        })
+        .await
     }
 }
 
@@ -523,16 +504,7 @@ fn core_response_to_axum(resp: CoreResponse) -> Response {
 }
 
 fn wire_error_axum(err: &WireError, had_auth: bool) -> Response {
-    let mut resp = CoreResponse::wire_error(err);
-    resp.headers.insert(
-        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_static("*"),
-    );
-    if had_auth {
-        resp.headers
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    }
-    core_response_to_axum(resp)
+    core_response_to_axum(finalize_response(CoreResponse::wire_error(err), had_auth))
 }
 
 async fn handle_http_fallback(State(knot): State<Arc<NativeKnot>>, req: Request) -> Response {
