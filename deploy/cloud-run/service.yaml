@@ -2,7 +2,8 @@
 # offload worker (`prusik-server`).
 #
 # Designed to pair with a Cloudflare Workers Free-tier edge deployment
-# (`workers/cf-edge/wrangler.free.jsonc`) for a $0/month low-traffic split
+# (`workers/cf-edge/cloudflare.config.ts`, `--mode free`) for a $0/month
+# low-traffic split
 # architecture:
 #   - Cloudflare Edge handles XRPC, ATProto PDS, Firehose WebSockets, Git LFS,
 #     and small Git pushes/reads inside WASM + SQLite Durable Objects + R2.

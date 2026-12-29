@@ -66,6 +66,46 @@ On first launch without `--signing-key-hex` or an existing `--signing-key-file`,
 | `--max-body-bytes` | `PRUSIK_MAX_BODY_BYTES` | `268435456` | Maximum HTTP request body size (256 MiB) |
 | `--log-json` | `PRUSIK_LOG_JSON` | `false` | Emit structured JSON logs |
 
+## Cloudflare Workers (`workers/cf-edge`)
+
+The Cloudflare edge Worker (`workers/cf-edge/`) runs `prusik-wasm` with SQLite Durable Objects (`RepoDO`, `FirehoseDO`), Cloudflare R2 (`prusik-objects`), and typed Cloudflare CLI (`cf`) configuration in [`workers/cf-edge/cloudflare.config.ts`](workers/cf-edge/cloudflare.config.ts).
+
+Build the WASM artifact, typecheck, and run the `workerd` integration suite:
+
+```bash
+devenv shell -- just build-wasm
+devenv shell -- pnpm --dir workers/cf-edge run typecheck
+devenv shell -- pnpm --dir workers/cf-edge test
+```
+
+### Deployment Modes (`cf` CLI)
+
+`workers/cf-edge/cloudflare.config.ts` selects between three deployment profiles via `--mode`:
+
+- **Default (`prusik-edge`)**: Workers Paid with SQLite Durable Objects + R2.
+- **`--mode free` (`prusik-edge-free`)**: Workers Free paired with an external compute-offload backend via `COMPUTE_OFFLOAD_URL` (see [`deploy/cloud-run/README.md`](deploy/cloud-run/README.md)).
+- **`--mode containers` (`prusik-edge-containers`)**: Workers Paid + Cloudflare Containers (`ComputeContainer` built from [`deploy/cloudflare/Dockerfile.compute`](deploy/cloudflare/Dockerfile.compute)).
+
+```bash
+cd workers/cf-edge
+
+# Local development and type generation
+pnpm exec cf dev
+pnpm exec cf workers types
+
+# Create R2 bucket and apply 24h staging cleanup lifecycle rules
+pnpm exec cf r2 buckets create --name prusik-objects
+pnpm exec cf r2 buckets lifecycle replace prusik-objects --body:file ../../deploy/cloudflare/r2-lifecycle.json
+
+# Build and dry-run / deploy (default Paid mode; add `--mode free` or `--mode containers` for other profiles)
+pnpm exec cf build
+pnpm exec cf deploy --prebuilt --dry-run
+pnpm exec cf deploy
+
+# Set Worker secrets (or pass `--secrets-file <PATH>` to `cf deploy`)
+printf '%s' "${KNOT_SIGNING_KEY_HEX}" | pnpm exec cf workers secrets update KNOT_SIGNING_KEY_HEX --worker prusik-edge --type secret_text
+```
+
 ## Development
 
 All recipes run inside the Nix `devenv` shell (Rust `nightly` + `wasm32-unknown-unknown`):

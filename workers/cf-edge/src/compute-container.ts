@@ -55,9 +55,10 @@ function buildContainerEnv(env: Env): Record<string, string> {
  * and large archive/blame/diff reads.
  *
  * Uses the native Workers `ctx.container` runtime API (zero external npm
- * runtime dependency) so standard `wrangler.jsonc`, `wrangler.free.jsonc`, and
- * Miniflare tests stay 100% functional without Docker. Bind via
- * `wrangler.containers.jsonc` on Workers Paid plans with Containers enabled.
+ * runtime dependency) so default mode, `--mode free`, and Miniflare tests stay
+ * 100% functional without Docker. Enable via `cf deploy --mode containers`
+ * (configured in `cloudflare.config.ts`) on Workers Paid plans with Containers
+ * enabled.
  */
 export class ComputeContainer extends DurableObject<Env> {
   private readonly sleepAfterMs = DEFAULT_SLEEP_AFTER_MS;

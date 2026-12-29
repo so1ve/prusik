@@ -1,6 +1,6 @@
 # Prusik $0/month Split Deployment: Cloudflare Free + Google Cloud Run
 
-This deployment pairs the **Cloudflare Workers Free tier** (`workers/cf-edge/wrangler.free.jsonc`) with a **scale-to-zero Google Cloud Run** compute offload service (`deploy/cloud-run/service.yaml`) sharing a single **Cloudflare R2** bucket.
+This deployment pairs the **Cloudflare Workers Free tier** (`workers/cf-edge/cloudflare.config.ts`, `--mode free`) with a **scale-to-zero Google Cloud Run** compute offload service (`deploy/cloud-run/service.yaml`) sharing a single **Cloudflare R2** bucket.
 
 ## Architecture
 
@@ -122,29 +122,34 @@ curl -i -X POST "${CLOUD_RUN_URL}/_internal/compute/compact" \
 
 ## 4. Configure and Deploy the Cloudflare Free Edge Worker
 
-In `workers/cf-edge/wrangler.free.jsonc`, set:
+In `workers/cf-edge/cloudflare.config.ts` (under the `free` mode configuration), set:
 
 - `KNOT_HOSTNAME` / `KNOT_SERVICE_URL` / `KNOT_ADMINS`
 - `COMPUTE_OFFLOAD_URL` to `${CLOUD_RUN_URL}`
 - `COMPUTE_OFFLOAD_THRESHOLD_BYTES` (default `"262144"` = 256 KiB on CF Free so the Worker stays well inside the 10 ms CPU limit)
 
-Set the matching secrets and deploy:
+Set the matching secrets and deploy with `cf` (or pass `--secrets-file <PATH>` to `cf deploy --mode free` to upload all secrets in one version):
 
 ```bash
 cd workers/cf-edge
 
-printf '%s' "${KNOT_SIGNING_KEY_HEX}" | npx wrangler secret put KNOT_SIGNING_KEY_HEX --config wrangler.free.jsonc
-printf '%s' "${COMPUTE_SECRET}" | npx wrangler secret put COMPUTE_OFFLOAD_SECRET --config wrangler.free.jsonc
+pnpm exec cf deploy --mode free
+
+printf '%s' "${KNOT_SIGNING_KEY_HEX}" | pnpm exec cf workers secrets update KNOT_SIGNING_KEY_HEX --worker prusik-edge-free --type secret_text
+printf '%s' "${COMPUTE_SECRET}" | pnpm exec cf workers secrets update COMPUTE_OFFLOAD_SECRET --worker prusik-edge-free --type secret_text
 
 # Optional: enable direct R2 SigV4 presigned URLs for Git LFS
-printf '%s' "${CF_ACCOUNT_ID}" | npx wrangler secret put R2_ACCOUNT_ID --config wrangler.free.jsonc
-printf '%s' "${R2_ACCESS_KEY_ID}" | npx wrangler secret put R2_ACCESS_KEY_ID --config wrangler.free.jsonc
-printf '%s' "${R2_SECRET_ACCESS_KEY}" | npx wrangler secret put R2_SECRET_ACCESS_KEY --config wrangler.free.jsonc
-printf '%s' "prusik-objects" | npx wrangler secret put R2_BUCKET_NAME --config wrangler.free.jsonc
-
-npx wrangler deploy --config wrangler.free.jsonc
+printf '%s' "${CF_ACCOUNT_ID}" | pnpm exec cf workers secrets update R2_ACCOUNT_ID --worker prusik-edge-free --type secret_text
+printf '%s' "${R2_ACCESS_KEY_ID}" | pnpm exec cf workers secrets update R2_ACCESS_KEY_ID --worker prusik-edge-free --type secret_text
+printf '%s' "${R2_SECRET_ACCESS_KEY}" | pnpm exec cf workers secrets update R2_SECRET_ACCESS_KEY --worker prusik-edge-free --type secret_text
+printf '%s' "prusik-objects" | pnpm exec cf workers secrets update R2_BUCKET_NAME --worker prusik-edge-free --type secret_text
 ```
 
 ## 5. R2 Staging Orphan Cleanup
 
-Apply `deploy/cloudflare/r2-lifecycle.json` to your `prusik-objects` bucket so abandoned `staging/` uploads expire automatically after 24 hours.
+Apply `deploy/cloudflare/r2-lifecycle.json` to your `prusik-objects` bucket so abandoned `staging/` uploads expire automatically after 24 hours:
+
+```bash
+cd workers/cf-edge
+pnpm exec cf r2 buckets lifecycle replace prusik-objects --body:file ../../deploy/cloudflare/r2-lifecycle.json
+```
