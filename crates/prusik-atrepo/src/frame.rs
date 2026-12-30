@@ -68,20 +68,24 @@ fn text(value: &str) -> Ipld {
     Ipld::String(value.to_owned())
 }
 
+/// Parameters for encoding an ATProto `#commit` firehose frame.
+#[derive(Debug, Clone, Copy)]
+pub struct CommitFrameParams<'a> {
+    pub seq: i64,
+    pub repo: &'a str,
+    pub commit: Cid,
+    pub rev: &'a str,
+    pub since: Option<&'a str>,
+    pub blocks: &'a [u8],
+    pub ops: &'a [FrameOp],
+    pub prev_data: Option<Cid>,
+    pub time: &'a str,
+}
+
 /// Encodes an ATProto `#commit` firehose frame.
-#[allow(clippy::too_many_arguments)]
-pub fn commit_frame(
-    seq: i64,
-    repo: &str,
-    commit: Cid,
-    rev: &str,
-    since: Option<&str>,
-    blocks: Vec<u8>,
-    ops: &[FrameOp],
-    prev_data: Option<Cid>,
-    time: &str,
-) -> Result<Vec<u8>, AtrepoError> {
-    let ops = ops
+pub fn commit_frame(params: CommitFrameParams<'_>) -> Result<Vec<u8>, AtrepoError> {
+    let ops = params
+        .ops
         .iter()
         .map(|op| {
             let mut op_fields = fields([
@@ -97,21 +101,22 @@ pub fn commit_frame(
         .collect();
 
     let mut body = fields([
-        ("seq", Ipld::Integer(seq.into())),
+        ("seq", Ipld::Integer(params.seq.into())),
         ("rebase", Ipld::Bool(false)),
         ("tooBig", Ipld::Bool(false)),
-        ("repo", text(repo)),
-        ("commit", Ipld::Link(commit)),
-        ("rev", text(rev)),
-        ("since", since.map(text).unwrap_or(Ipld::Null)),
-        ("blocks", Ipld::Bytes(blocks)),
+        ("repo", text(params.repo)),
+        ("commit", Ipld::Link(params.commit)),
+        ("rev", text(params.rev)),
+        ("since", params.since.map(text).unwrap_or(Ipld::Null)),
+        ("blocks", Ipld::Bytes(params.blocks.to_vec())),
         ("ops", Ipld::List(ops)),
         ("blobs", Ipld::List(Vec::new())),
-        ("time", text(time)),
+        ("time", text(params.time)),
     ]);
-    if let Some(prev_data) = prev_data {
+    if let Some(prev_data) = params.prev_data {
         body.insert("prevData".to_owned(), Ipld::Link(prev_data));
     }
+
     message("#commit", &Ipld::Map(body))
 }
 
@@ -183,23 +188,30 @@ pub fn error_frame(error: &str, message_text: &str) -> Result<Vec<u8>, AtrepoErr
     )
 }
 
+/// Parameters for encoding and signing a Tangled `org.tangled.git.pushEvent`
+/// firehose frame.
+#[derive(Debug, Clone, Copy)]
+pub struct PushEventFrameParams<'a> {
+    pub seq: i64,
+    pub repo: &'a str,
+    pub pusher: &'a str,
+    pub edits: &'a [PushEventEdit],
+    pub time: &'a str,
+    pub options: &'a [String],
+}
+
 /// Encodes and signs a Tangled `org.tangled.git.pushEvent` firehose frame.
 ///
 /// The signature is computed over the unsigned payload `{repo, pusher, edits,
 /// time, options?}` (excluding `seq` and `sig`), with each edit always carrying
 /// `"name"`, `"old"`, and `"new"` (`Null` when absent), matching `knot2`'s
 /// `UnsignedPushEventMessage`.
-#[allow(clippy::too_many_arguments)]
 pub fn push_event_frame(
-    seq: i64,
-    repo: &str,
-    pusher: &str,
-    edits: &[PushEventEdit],
-    time: &str,
-    options: Option<&[String]>,
+    params: PushEventFrameParams<'_>,
     signer: &dyn Signer,
 ) -> Result<Vec<u8>, AtrepoError> {
-    let encoded_edits: Vec<Ipld> = edits
+    let encoded_edits: Vec<Ipld> = params
+        .edits
         .iter()
         .map(|edit| {
             map([
@@ -211,24 +223,23 @@ pub fn push_event_frame(
         .collect();
 
     let mut body = fields([
-        ("repo", text(repo)),
-        ("pusher", text(pusher)),
+        ("repo", text(params.repo)),
+        ("pusher", text(params.pusher)),
         ("edits", Ipld::List(encoded_edits)),
-        ("time", text(time)),
+        ("time", text(params.time)),
     ]);
-    if let Some(opts) = options
-        && !opts.is_empty()
-    {
+    if !params.options.is_empty() {
         body.insert(
             "options".to_owned(),
-            Ipld::List(opts.iter().map(|o| text(o)).collect()),
+            Ipld::List(params.options.iter().map(|o| text(o)).collect()),
         );
     }
 
     let unsigned = encode(&Ipld::Map(body.clone()))?;
     let sig = signer.sign_secp256k1(&unsigned)?;
-    body.insert("seq".to_owned(), Ipld::Integer(seq.into()));
+    body.insert("seq".to_owned(), Ipld::Integer(params.seq.into()));
     body.insert("sig".to_owned(), Ipld::Bytes(sig.to_vec()));
+
     message("org.tangled.git.pushEvent", &Ipld::Map(body))
 }
 
@@ -258,7 +269,7 @@ pub fn decode_frame(bytes: &[u8]) -> Result<DecodedFrame, AtrepoError> {
 
 #[cfg(test)]
 mod tests {
-    use k256::ecdsa::signature::Verifier as _;
+    use k256::ecdsa::signature::Verifier;
     use k256::ecdsa::{Signature, VerifyingKey};
     use prusik_types::dag_cbor_cid;
 
@@ -278,22 +289,22 @@ mod tests {
         let cid = dag_cbor_cid(&encode(&Ipld::String("x".into())).unwrap());
 
         let commit = decode_frame(
-            &commit_frame(
-                10,
-                "did:plc:repo",
-                cid,
-                "3lubrptx57d22",
-                None,
-                vec![1, 2, 3],
-                &[FrameOp {
+            &commit_frame(CommitFrameParams {
+                seq: 10,
+                repo: "did:plc:repo",
+                commit: cid,
+                rev: "3lubrptx57d22",
+                since: None,
+                blocks: &[1, 2, 3],
+                ops: &[FrameOp {
                     action: OpAction::Create,
                     path: "org.tangled.git.refs/self".into(),
                     cid: Some(cid),
                     prev: None,
                 }],
-                None,
-                "2026-12-28T00:00:00Z",
-            )
+                prev_data: None,
+                time: "2026-12-28T00:00:00Z",
+            })
             .unwrap(),
         )
         .unwrap();
@@ -407,16 +418,18 @@ mod tests {
         );
 
         let push_bytes = push_event_frame(
-            14,
-            "did:plc:repo",
-            "did:plc:user",
-            &[PushEventEdit {
-                name: "refs/heads/main".into(),
-                old: None,
-                new: Some("a".repeat(40)),
-            }],
-            "2026-12-28T00:00:00Z",
-            None,
+            PushEventFrameParams {
+                seq: 14,
+                repo: "did:plc:repo",
+                pusher: "did:plc:user",
+                edits: &[PushEventEdit {
+                    name: "refs/heads/main".into(),
+                    old: None,
+                    new: Some("a".repeat(40)),
+                }],
+                time: "2026-12-28T00:00:00Z",
+                options: &[],
+            },
             &signer,
         )
         .unwrap();
@@ -447,6 +460,28 @@ mod tests {
         let vk = VerifyingKey::from_sec1_bytes(&signer.public_key_compressed()).unwrap();
         let sig = Signature::from_slice(&sig_bytes).unwrap();
         vk.verify(&unsigned_cbor, &sig).unwrap();
+
+        let opts = ["ci.skip".to_owned()];
+        let push_with_opts = decode_frame(
+            &push_event_frame(
+                PushEventFrameParams {
+                    seq: 15,
+                    repo: "did:plc:repo",
+                    pusher: "did:plc:user",
+                    edits: &[],
+                    time: "2026-12-28T00:00:00Z",
+                    options: &opts,
+                },
+                &signer,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let opts_body = body_map(push_with_opts);
+        assert_eq!(
+            opts_body.get("options"),
+            Some(&Ipld::List(vec![Ipld::String("ci.skip".into())]))
+        );
     }
 
     #[test]

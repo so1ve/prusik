@@ -7,6 +7,7 @@ pub fn lowercase_hex(data: &[u8]) -> String {
         out.push(HEX_DIGITS[usize::from(byte >> 4)] as char);
         out.push(HEX_DIGITS[usize::from(byte & 0x0f)] as char);
     }
+
     out
 }
 
@@ -28,6 +29,7 @@ pub fn decode_hex(text: impl AsRef<[u8]>) -> Option<Vec<u8>> {
     for pair in chunks {
         out.push(decode_hex_byte(pair[0], pair[1])?);
     }
+
     Some(out)
 }
 

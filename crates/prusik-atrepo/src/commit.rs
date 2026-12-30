@@ -39,6 +39,7 @@ fn sign_commit(
     commit.insert("sig".to_owned(), Ipld::Bytes(sig.to_vec()));
     let bytes = encode(&Ipld::Map(commit))?;
     let record_cid = RecordCid::from_dag_cbor(&bytes);
+
     Ok(SignedCommit { record_cid, bytes })
 }
 
@@ -69,6 +70,7 @@ pub fn diff(before: &BTreeMap<String, Cid>, after: &BTreeMap<String, Cid>) -> Ve
         });
     let mut ops: Vec<FrameOp> = created_or_updated.chain(deleted).collect();
     ops.sort_by(|a, b| a.path.cmp(&b.path));
+
     ops
 }
 
@@ -97,6 +99,7 @@ pub fn commit_records(
         .chain(tree.nodes.iter().map(|(c, b)| (c, b.as_slice())))
         .chain(fresh.iter().copied());
     let car_bytes = car(commit_cid, blocks)?;
+
     Ok(Committed {
         commit,
         data: tree.root,
@@ -106,7 +109,7 @@ pub fn commit_records(
 
 #[cfg(test)]
 mod tests {
-    use k256::ecdsa::signature::Verifier as _;
+    use k256::ecdsa::signature::Verifier;
     use k256::ecdsa::{Signature, VerifyingKey};
     use prusik_types::dag_cbor_cid;
 

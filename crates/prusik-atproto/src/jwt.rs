@@ -360,6 +360,7 @@ pub fn sign_es256k_jwt<T: Serialize>(
     let signing_input = format!("{header_b64}.{payload_b64}");
     let sig = signer.sign_secp256k1(signing_input.as_bytes())?;
     let sig_b64 = URL_SAFE_NO_PAD.encode(sig);
+
     Ok(format!("{signing_input}.{sig_b64}"))
 }
 
@@ -395,6 +396,7 @@ pub fn parse_basic_auth(auth_header: &str) -> Option<(String, String)> {
     let decoded = STANDARD.decode(value).ok()?;
     let creds = String::from_utf8(decoded).ok()?;
     let (user, password) = creds.split_once(':')?;
+
     Some((user.to_owned(), password.to_owned()))
 }
 
@@ -418,6 +420,7 @@ pub fn extract_auth_jwt(auth_header: &str, allow_basic: bool) -> Option<String> 
     {
         return Some(password);
     }
+
     None
 }
 

@@ -5,7 +5,8 @@ use prusik_types::{BranchName, ObjectFormat, Oid, PackLimits, RefName, RepoDid};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BoxFuture, CommitRow, CompactionSwapTx, MaybeSend, PackLocation, PackMeta, PortError, RefUpdate,
+    CommitRow, CompactionSwapTx, MaybeSend, PackLocation, PackMeta, PortError, RefUpdate,
+    portable_async_trait,
 };
 
 /// Point-in-time read-only snapshot of a repository's Git metadata and
@@ -65,20 +66,35 @@ pub struct PreparedPackSummary {
     pub commits: Vec<CommitRow>,
 }
 
+/// Negotiated `report-status` capability mode in `git-receive-pack`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportStatusMode {
+    #[default]
+    None,
+    V1,
+    V2,
+}
+
+/// Negotiated `side-band` framing mode in `git-receive-pack`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SideBandMode {
+    #[default]
+    None,
+    Standard,
+    Large64k,
+}
+
 /// Negotiated capabilities parsed from a `git-receive-pack` request.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-#[allow(clippy::struct_excessive_bools)]
 pub struct ReceivePackCaps {
-    pub report_status: bool,
-    pub report_status_v2: bool,
-    pub side_band: bool,
-    pub side_band_64k: bool,
+    pub report_status: ReportStatusMode,
+    pub side_band: SideBandMode,
     pub quiet: bool,
     pub atomic: bool,
     pub push_options: bool,
-    pub delete_refs: bool,
-    pub ofs_delta: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub object_format: Option<ObjectFormat>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -87,7 +103,7 @@ pub struct ReceivePackCaps {
 
 impl ReceivePackCaps {
     pub const fn uses_sideband(&self) -> bool {
-        self.side_band_64k || self.side_band
+        !matches!(self.side_band, SideBandMode::None)
     }
 }
 
@@ -215,23 +231,19 @@ pub struct RemoteSyncSummary {
 /// Optional escape-hatch port for offloading memory- or CPU-intensive Git
 /// workloads (Cloudflare Containers, Cloud Run, AWS Lambda, or local native
 /// execution).
+#[portable_async_trait]
 pub trait ComputeOffload: MaybeSend + 'static {
-    fn ingest_heavy_pack<'a>(
-        &'a self,
+    async fn ingest_heavy_pack(
+        &self,
         req: HeavyIngestRequest,
-    ) -> BoxFuture<'a, Result<PreparedPackSummary, PortError>>;
+    ) -> Result<PreparedPackSummary, PortError>;
 
-    fn run_compaction<'a>(
-        &'a self,
-        req: CompactionRequest,
-    ) -> BoxFuture<'a, Result<CompactionSummary, PortError>>;
+    async fn run_compaction(&self, req: CompactionRequest) -> Result<CompactionSummary, PortError>;
 
     /// Offloads a remote Git smart-HTTP fetch and pack indexing job for fork or
     /// import workflows.
-    fn run_remote_sync<'a>(
-        &'a self,
-        req: RemoteSyncRequest,
-    ) -> BoxFuture<'a, Result<RemoteSyncSummary, PortError>>;
+    async fn run_remote_sync(&self, req: RemoteSyncRequest)
+    -> Result<RemoteSyncSummary, PortError>;
 }
 
 #[cfg(test)]
@@ -254,5 +266,38 @@ mod tests {
         let bearer_dbg = format!("{bearer:?}");
         assert!(!bearer_dbg.contains("secret-jwt-token"));
         assert!(bearer_dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn receive_pack_caps_modes_round_trip_and_report_sideband() {
+        let default = ReceivePackCaps::default();
+        assert_eq!(default.report_status, ReportStatusMode::None);
+        assert_eq!(default.side_band, SideBandMode::None);
+        assert!(!default.uses_sideband());
+
+        let caps = ReceivePackCaps {
+            report_status: ReportStatusMode::V2,
+            side_band: SideBandMode::Large64k,
+            quiet: false,
+            atomic: true,
+            push_options: true,
+            object_format: Some(ObjectFormat::Sha256),
+            agent: Some("git/2.47".into()),
+        };
+        assert!(caps.uses_sideband());
+
+        let json = serde_json::to_value(&caps).unwrap();
+        assert_eq!(json["report_status"], "v2");
+        assert_eq!(json["side_band"], "large64k");
+        assert_eq!(
+            serde_json::from_value::<ReceivePackCaps>(json).unwrap(),
+            caps
+        );
+
+        let standard = ReceivePackCaps {
+            side_band: SideBandMode::Standard,
+            ..ReceivePackCaps::default()
+        };
+        assert!(standard.uses_sideband());
     }
 }

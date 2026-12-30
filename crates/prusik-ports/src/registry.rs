@@ -1,7 +1,7 @@
 use prusik_types::{AccountDid, RepoDid, RepoRkey, ServiceDid, UnixSeconds};
 use serde::{Deserialize, Serialize};
 
-use crate::{BoxFuture, HostedRepo, MaybeSend, PortError, RepoPatch};
+use crate::{HostedRepo, MaybeSend, PortError, RepoPatch, portable_async_trait};
 
 /// Paginated directory listing of hosted repositories.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,138 +65,120 @@ pub struct KeyReservation {
 
 /// Knot-wide repository directory, ACL governance rosters, invite codes, key
 /// reservations, notify targets, and knot-scoped JWT replay guard.
+#[portable_async_trait]
 pub trait RegistryStore: MaybeSend + 'static {
-    fn get_repo<'a>(
-        &'a self,
-        did: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Option<HostedRepo>, PortError>>;
+    async fn get_repo(&self, did: &RepoDid) -> Result<Option<HostedRepo>, PortError>;
 
-    fn get_repo_by_name<'a>(
-        &'a self,
-        owner: &'a AccountDid,
-        name_or_rkey: &'a str,
-    ) -> BoxFuture<'a, Result<Option<HostedRepo>, PortError>>;
+    async fn get_repo_by_name(
+        &self,
+        owner: &AccountDid,
+        name_or_rkey: &str,
+    ) -> Result<Option<HostedRepo>, PortError>;
 
-    fn list_repos<'a>(
-        &'a self,
-        cursor: Option<&'a str>,
-        limit: u32,
-    ) -> BoxFuture<'a, Result<RepoListPage, PortError>>;
+    async fn list_repos(&self, cursor: Option<&str>, limit: u32)
+    -> Result<RepoListPage, PortError>;
 
-    fn register_repo<'a>(&'a self, repo: HostedRepo) -> BoxFuture<'a, Result<(), PortError>>;
+    async fn register_repo(&self, repo: HostedRepo) -> Result<(), PortError>;
 
-    fn update_repo<'a>(
-        &'a self,
-        did: &'a RepoDid,
-        patch: RepoPatch,
-    ) -> BoxFuture<'a, Result<HostedRepo, PortError>>;
+    async fn update_repo(&self, did: &RepoDid, patch: RepoPatch) -> Result<HostedRepo, PortError>;
 
-    fn delete_repo<'a>(&'a self, did: &'a RepoDid) -> BoxFuture<'a, Result<(), PortError>>;
+    async fn delete_repo(&self, did: &RepoDid) -> Result<(), PortError>;
 
     /// Returns `true` if this repository DID was previously hosted and deleted
     /// on this knot.
-    fn is_deleted<'a>(&'a self, did: &'a RepoDid) -> BoxFuture<'a, Result<bool, PortError>>;
+    async fn is_deleted(&self, did: &RepoDid) -> Result<bool, PortError>;
 
     /// Records a knot-level single-use JWT `jti` (e.g., `createRepo`,
     /// `deleteRepo`). Returns `Ok(true)` if newly admitted, or `Ok(false)` on
     /// replay.
-    fn admit_knot_jti<'a>(
-        &'a self,
-        issuer: &'a AccountDid,
-        jti: &'a str,
+    async fn admit_knot_jti(
+        &self,
+        issuer: &AccountDid,
+        jti: &str,
         expires_micros: u64,
-    ) -> BoxFuture<'a, Result<bool, PortError>>;
+    ) -> Result<bool, PortError>;
 
     /// Persists a newly created invite code record.
-    fn create_invite_code<'a>(
-        &'a self,
-        record: InviteCodeRecord,
-    ) -> BoxFuture<'a, Result<(), PortError>>;
+    async fn create_invite_code(&self, record: InviteCodeRecord) -> Result<(), PortError>;
 
     /// Atomically validates an invite code (exists, not revoked, not expired at
     /// `now`, `uses < max_uses`), increments `uses`, admits `redeemed_by` as a
     /// member if not already one, and returns the updated record.
-    fn redeem_invite_code<'a>(
-        &'a self,
-        code: &'a str,
-        redeemed_by: &'a AccountDid,
+    async fn redeem_invite_code(
+        &self,
+        code: &str,
+        redeemed_by: &AccountDid,
         now: UnixSeconds,
-    ) -> BoxFuture<'a, Result<InviteCodeRecord, PortError>>;
+    ) -> Result<InviteCodeRecord, PortError>;
 
     /// Adds (or idempotently retains) an account in the knot member roster.
-    fn add_member<'a>(&'a self, member: MemberRecord) -> BoxFuture<'a, Result<(), PortError>>;
+    async fn add_member(&self, member: MemberRecord) -> Result<(), PortError>;
 
     /// Removes an account from the knot member roster (idempotent if absent).
-    fn remove_member<'a>(&'a self, did: &'a AccountDid) -> BoxFuture<'a, Result<(), PortError>>;
+    async fn remove_member(&self, did: &AccountDid) -> Result<(), PortError>;
 
     /// Returns `true` if `did` is currently a member of this knot.
-    fn is_member<'a>(&'a self, did: &'a AccountDid) -> BoxFuture<'a, Result<bool, PortError>>;
+    async fn is_member(&self, did: &AccountDid) -> Result<bool, PortError>;
 
     /// Adds or updates an account on the knot-wide blocklist.
-    fn block_account<'a>(&'a self, record: BlockRecord) -> BoxFuture<'a, Result<(), PortError>>;
+    async fn block_account(&self, record: BlockRecord) -> Result<(), PortError>;
 
     /// Removes an account from the knot-wide blocklist (idempotent if absent).
-    fn unblock_account<'a>(&'a self, did: &'a AccountDid) -> BoxFuture<'a, Result<(), PortError>>;
+    async fn unblock_account(&self, did: &AccountDid) -> Result<(), PortError>;
 
     /// Returns `true` if `did` is currently blocked on this knot.
-    fn is_blocked<'a>(&'a self, did: &'a AccountDid) -> BoxFuture<'a, Result<bool, PortError>>;
+    async fn is_blocked(&self, did: &AccountDid) -> Result<bool, PortError>;
 
     /// Stores or renews a key reservation for `reservation.repo_did` as of
     /// `now`. Rejects with [`PortError::AlreadyExists`] if a non-expired
     /// reservation is held by another owner.
-    fn put_reservation<'a>(
-        &'a self,
+    async fn put_reservation(
+        &self,
         reservation: KeyReservation,
         now: UnixSeconds,
-    ) -> BoxFuture<'a, Result<(), PortError>>;
+    ) -> Result<(), PortError>;
 
     /// Atomically consumes and returns a non-expired reservation for `repo_did`
     /// held by `owner` as of `now` (`Ok(None)` if missing, expired, or held by
     /// another owner).
-    fn take_reservation<'a>(
-        &'a self,
-        repo_did: &'a RepoDid,
-        owner: &'a AccountDid,
+    async fn take_reservation(
+        &self,
+        repo_did: &RepoDid,
+        owner: &AccountDid,
         now: UnixSeconds,
-    ) -> BoxFuture<'a, Result<Option<KeyReservation>, PortError>>;
+    ) -> Result<Option<KeyReservation>, PortError>;
 
     /// Looks up a non-expired key reservation for `repo_did` as of `now`.
-    fn get_reservation<'a>(
-        &'a self,
-        repo_did: &'a RepoDid,
+    async fn get_reservation(
+        &self,
+        repo_did: &RepoDid,
         now: UnixSeconds,
-    ) -> BoxFuture<'a, Result<Option<KeyReservation>, PortError>>;
+    ) -> Result<Option<KeyReservation>, PortError>;
 
     /// Registers or updates a notify webhook endpoint for a service. Returns
     /// `Ok(true)` if created/updated or `Ok(false)` if an identical
     /// registration already existed.
-    fn register_notify<'a>(
-        &'a self,
-        registration: NotifyRegistration,
-    ) -> BoxFuture<'a, Result<bool, PortError>>;
+    async fn register_notify(&self, registration: NotifyRegistration) -> Result<bool, PortError>;
 
     /// Lists registered notify endpoints, optionally filtered to a single
     /// `service` DID (`None` returns all registered targets).
-    fn list_notify_targets<'a>(
-        &'a self,
-        service: Option<&'a ServiceDid>,
-    ) -> BoxFuture<'a, Result<Vec<NotifyRegistration>, PortError>>;
+    async fn list_notify_targets(
+        &self,
+        service: Option<&ServiceDid>,
+    ) -> Result<Vec<NotifyRegistration>, PortError>;
 
     /// Returns the total storage bytes attributed to `owner` across all
     /// repositories they own on this knot.
-    fn owner_storage_bytes<'a>(
-        &'a self,
-        owner: &'a AccountDid,
-    ) -> BoxFuture<'a, Result<u64, PortError>>;
+    async fn owner_storage_bytes(&self, owner: &AccountDid) -> Result<u64, PortError>;
 
     /// Updates the tracked total storage bytes for `repo` so
     /// [`Self::owner_storage_bytes`] stays accurate without cross-repository
     /// fan-out.
-    fn update_repo_storage_bytes<'a>(
-        &'a self,
-        repo: &'a RepoDid,
+    async fn update_repo_storage_bytes(
+        &self,
+        repo: &RepoDid,
         total_bytes: u64,
-    ) -> BoxFuture<'a, Result<(), PortError>>;
+    ) -> Result<(), PortError>;
 
     /// Returns the persisted knot-wide `lease_version`.
     ///
@@ -204,16 +186,13 @@ pub trait RegistryStore: MaybeSend + 'static {
     /// When present and lower than `min_floor` (e.g. upgrading a knot whose
     /// repo leases already hold higher versions), raises and persists it to
     /// `min_floor`. Otherwise returns the persisted version unchanged.
-    fn current_lease_version<'a>(
-        &'a self,
+    async fn current_lease_version(
+        &self,
         min_floor: u64,
         initial_floor: u64,
-    ) -> BoxFuture<'a, Result<u64, PortError>>;
+    ) -> Result<u64, PortError>;
 
     /// Atomically advances and persists the knot-wide `lease_version` to
     /// `max(current + 1, min_version, 1)` and returns the new version.
-    fn advance_lease_version<'a>(
-        &'a self,
-        min_version: u64,
-    ) -> BoxFuture<'a, Result<u64, PortError>>;
+    async fn advance_lease_version(&self, min_version: u64) -> Result<u64, PortError>;
 }

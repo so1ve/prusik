@@ -79,6 +79,7 @@ fn lowercase_preserving_percent(authority: &str) -> String {
             out.push(ch.to_ascii_lowercase());
         }
     }
+
     out
 }
 
@@ -99,58 +100,61 @@ fn is_valid_nsid(value: &str) -> bool {
     if value.is_empty() || value.len() > MAX_NSID_BYTES {
         return false;
     }
-    let segments: Vec<&str> = value.split('.').collect();
-    if segments.len() < 3 {
+    let Some((authority, name)) = value.rsplit_once('.') else {
+        return false;
+    };
+    if authority.len() > MAX_AUTHORITY_BYTES {
         return false;
     }
-    let (name, authority_segments) = segments.split_last().expect("at least 3 segments");
-    let authority_len = value.len() - name.len() - 1;
-    if authority_len > MAX_AUTHORITY_BYTES {
-        return false;
-    }
-    for (idx, seg) in authority_segments.iter().enumerate() {
-        if seg.is_empty() || seg.len() > 63 || seg.starts_with('-') || seg.ends_with('-') {
-            return false;
-        }
-        if idx == 0 && seg.as_bytes()[0].is_ascii_digit() {
-            return false;
-        }
-        if !seg
-            .bytes()
-            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+
+    let mut auth_segments = 0usize;
+    for (idx, seg) in authority.split('.').enumerate() {
+        if seg.is_empty()
+            || seg.len() > 63
+            || seg.starts_with('-')
+            || seg.ends_with('-')
+            || (idx == 0 && seg.as_bytes()[0].is_ascii_digit())
+            || !seg
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
         {
             return false;
         }
+        auth_segments += 1;
     }
-    if name.is_empty() || name.len() > 63 {
+    if auth_segments < 2 || name.is_empty() || name.len() > 63 {
         return false;
     }
+
     let name_bytes = name.as_bytes();
-    name_bytes[0].is_ascii_alphabetic() && name_bytes[1..].iter().all(|b| b.is_ascii_alphanumeric())
+    name_bytes[0].is_ascii_alphabetic() && name_bytes[1..].iter().all(u8::is_ascii_alphanumeric)
 }
 
 fn validate_handle(value: &str) -> Option<String> {
     if value.is_empty() || value.len() > MAX_AUTHORITY_BYTES {
         return None;
     }
-    let labels: Vec<&str> = value.split('.').collect();
-    if labels.len() < 2 {
-        return None;
-    }
-    for (idx, label) in labels.iter().enumerate() {
-        if label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-') {
-            return None;
-        }
-        if idx + 1 == labels.len() && label.as_bytes()[0].is_ascii_digit() {
-            return None;
-        }
-        if !label
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+
+    let mut count = 0usize;
+    let mut last_label = "";
+    for label in value.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         {
             return None;
         }
+        last_label = label;
+        count += 1;
     }
+    if count < 2 || last_label.as_bytes()[0].is_ascii_digit() {
+        return None;
+    }
+
     Some(value.to_ascii_lowercase())
 }
 
@@ -171,42 +175,8 @@ fn is_ported_did_web(value: &str) -> bool {
     matches!(value.strip_prefix("did:web:"), Some(rest) if rest.contains(':'))
 }
 
-macro_rules! impl_string_id_traits {
+macro_rules! impl_string_wire_traits {
     ($name:ident) => {
-        impl PartialEq for $name {
-            fn eq(&self, other: &Self) -> bool {
-                self.as_str() == other.as_str()
-            }
-        }
-
-        impl Eq for $name {}
-
-        impl PartialOrd for $name {
-            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-
-        impl Ord for $name {
-            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-                self.as_str().cmp(other.as_str())
-            }
-        }
-
-        impl std::hash::Hash for $name {
-            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-                self.as_str().hash(state);
-            }
-        }
-
-        impl fmt::Debug for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.debug_tuple(stringify!($name))
-                    .field(&self.as_str())
-                    .finish()
-            }
-        }
-
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.pad(self.as_str())
@@ -243,41 +213,24 @@ macro_rules! impl_string_id_traits {
 }
 
 macro_rules! validated_id {
-    ($name:ident, $label:literal,transform $f:expr) => {
-        #[derive(Clone)]
-        pub struct $name(String);
-
-        impl $name {
-            pub fn new(value: impl Into<String>) -> Result<Self, ParseError> {
-                let raw = value.into();
-                ($f)(&raw)
-                    .map(Self)
-                    .ok_or_else(|| ParseError::invalid($label, raw))
-            }
-
-            pub fn as_str(&self) -> &str {
-                &self.0
-            }
-
-            pub fn into_string(self) -> String {
-                self.0
-            }
-        }
-
-        impl_string_id_traits!($name);
+    ($name:ident, $label:literal, check $f:expr) => {
+        validated_id!(@define $name, $label, |raw: String| {
+            if ($f)(&raw) { Ok(raw) } else { Err(raw) }
+        });
     };
-    ($name:ident, $label:literal,check $f:expr) => {
-        #[derive(Clone)]
+    ($name:ident, $label:literal, transform $f:expr) => {
+        validated_id!(@define $name, $label, |raw: String| ($f)(&raw).ok_or(raw));
+    };
+    (@define $name:ident, $label:literal, $validate:expr) => {
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(String);
 
         impl $name {
             pub fn new(value: impl Into<String>) -> Result<Self, ParseError> {
                 let raw = value.into();
-                if $f(&raw) {
-                    Ok(Self(raw))
-                } else {
-                    Err(ParseError::invalid($label, raw))
-                }
+                ($validate)(raw)
+                    .map(Self)
+                    .map_err(|bad| ParseError::invalid($label, bad))
             }
 
             pub fn as_str(&self) -> &str {
@@ -289,7 +242,7 @@ macro_rules! validated_id {
             }
         }
 
-        impl_string_id_traits!($name);
+        impl_string_wire_traits!($name);
     };
 }
 
@@ -404,7 +357,11 @@ impl From<RecordCollection> for Nsid {
 
 /// ATProto record key within a repository collection: a minted TID, a
 /// label/slug key, or a DID.
-#[derive(Clone)]
+///
+/// Equality, ordering, and hashing compare by canonical string value
+/// ([`Self::as_str`]) rather than variant discriminant so `RecordAddress`
+/// ordering matches ATProto MST key order.
+#[derive(Debug, Clone)]
 pub enum RecordRkey {
     Minted(Tid),
     Composed(LabelKey),
@@ -459,10 +416,36 @@ impl RecordRkey {
     }
 }
 
-impl_string_id_traits!(RecordRkey);
+impl PartialEq for RecordRkey {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for RecordRkey {}
+
+impl PartialOrd for RecordRkey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for RecordRkey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl std::hash::Hash for RecordRkey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl_string_wire_traits!(RecordRkey);
 
 /// Validated `at://<authority>[/<collection>[/<rkey>]]` URI.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AtUri {
     raw: String,
     authority_end: usize,
@@ -541,7 +524,13 @@ impl AtUri {
     }
 }
 
-impl_string_id_traits!(AtUri);
+impl fmt::Debug for AtUri {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("AtUri").field(&self.raw).finish()
+    }
+}
+
+impl_string_wire_traits!(AtUri);
 
 /// Candidate repo rkeys and names extracted from a clone URL segment (with
 /// optional `.git`).
@@ -560,6 +549,7 @@ impl ClonePath {
         let names: Vec<RepoName> = segments()
             .filter_map(|seg| RepoName::new(seg).ok())
             .collect();
+
         (!rkeys.is_empty() || !names.is_empty()).then_some(Self { rkeys, names })
     }
 
@@ -706,6 +696,35 @@ mod tests {
     }
 
     #[test]
+    fn handle_validation_and_canonicalization() {
+        assert_eq!(
+            Handle::new("Alice.Example.COM").unwrap().as_str(),
+            "alice.example.com"
+        );
+        assert_eq!(Handle::new("123.example").unwrap().as_str(), "123.example");
+
+        for bad in [
+            "",
+            "localhost",
+            "a.123",
+            "a.",
+            ".a",
+            "a..b",
+            "-a.example",
+            "a-.example",
+            "a.-example",
+            "a.example-",
+            "a_b.example",
+            &format!("{}.com", "a".repeat(64)),
+        ] {
+            assert!(
+                Handle::new(bad).is_err(),
+                "expected invalid handle: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
     fn nsid_and_record_collection_validation() {
         assert!(Nsid::new("org.tangled.repo.manifest").is_ok());
         assert!(Nsid::new("com.atproto.sync.subscribeRepos").is_ok());
@@ -713,6 +732,9 @@ mod tests {
         assert!(Nsid::new("1org.tangled.foo").is_err()); // TLD starts with digit
         assert!(Nsid::new("org.Tangled.foo").is_err()); // uppercase in authority
         assert!(Nsid::new("org.tangled.1foo").is_err()); // name starts with digit
+        assert!(Nsid::new("org.tangled.").is_err()); // empty name
+        assert!(Nsid::new(".org.tangled.foo").is_err()); // empty leading segment
+        assert!(Nsid::new("org..tangled.foo").is_err()); // empty middle segment
 
         assert!(RecordCollection::new("org.tangled.track.ticket").is_ok());
         // Overruns MST key when paired with a 13-byte TID

@@ -17,12 +17,14 @@ pub use car::{DecodedCar, car, decode_car, export_repo_car};
 pub use cid::Cid;
 pub use commit::{Committed, SignedCommit, commit_records, diff};
 pub use frame::{
-    DecodedFrame, FrameOp, OpAction, PushEventEdit, account_frame, commit_frame, decode_frame,
-    error_frame, identity_frame, info_frame, push_event_frame, sync_frame,
+    CommitFrameParams, DecodedFrame, FrameOp, OpAction, PushEventEdit, PushEventFrameParams,
+    account_frame, commit_frame, decode_frame, error_frame, identity_frame, info_frame,
+    push_event_frame, sync_frame,
 };
 pub use ipld_core::ipld::Ipld;
 pub use json::{ipld_to_json, json_to_ipld};
 pub use mst::{Tree, build, read_tree};
+use prusik_types::WireError;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AtrepoError {
@@ -36,6 +38,15 @@ pub enum AtrepoError {
     Car(String),
     #[error("signing failed: {0}")]
     Sign(#[from] prusik_ports::PortError),
+}
+
+impl From<AtrepoError> for WireError {
+    fn from(error: AtrepoError) -> Self {
+        match error {
+            AtrepoError::Sign(port) => Self::from(port),
+            other => Self::internal(other.to_string()),
+        }
+    }
 }
 
 /// Encodes an [`Ipld`] value into canonical DAG-CBOR bytes.
@@ -76,8 +87,10 @@ impl TestSigner {
 #[cfg(test)]
 impl prusik_ports::Signer for TestSigner {
     fn sign_secp256k1(&self, message: &[u8]) -> Result<[u8; 64], prusik_ports::PortError> {
-        use k256::ecdsa::signature::Signer as _;
+        use k256::ecdsa::signature::Signer;
+
         let sig: k256::ecdsa::Signature = self.0.sign(message);
+
         Ok(sig.normalize_s().to_bytes().into())
     }
 
@@ -88,5 +101,24 @@ impl prusik_ports::Signer for TestSigner {
             .as_bytes()
             .try_into()
             .unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use prusik_ports::PortError;
+
+    use super::*;
+
+    #[test]
+    fn atrepo_error_maps_to_wire_error() {
+        let transient =
+            WireError::from(AtrepoError::Sign(PortError::Unavailable("kms down".into())));
+        assert_eq!(transient.status().as_u16(), 503);
+        assert_eq!(transient.code(), "UpstreamUnavailable");
+
+        let car_err = WireError::from(AtrepoError::Car("truncated".into()));
+        assert_eq!(car_err.status().as_u16(), 500);
+        assert_eq!(car_err.code(), "InternalError");
     }
 }

@@ -53,6 +53,7 @@ pub fn if_range_allows(headers: &HeaderMap, etag: &str, last_modified_secs: Opti
     else {
         return true;
     };
+
     if value.starts_with('"') || value.starts_with("W/") {
         value.starts_with('"') && value == etag
     } else if let Some(secs) = last_modified_secs {
@@ -106,6 +107,7 @@ pub fn parse_single_byte_range(
             return Err(RangeError::Unsatisfiable { total_size });
         }
         let start = total_size.saturating_sub(suffix);
+
         return Ok(Some(start..total_size));
     }
 

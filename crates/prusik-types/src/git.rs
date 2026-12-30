@@ -264,7 +264,7 @@ fn is_valid_repo_path(value: &str) -> bool {
 
 macro_rules! validated_git_string {
     ($name:ident, $label:literal, $validate:expr) => {
-        #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(String);
 
         impl $name {
@@ -283,12 +283,6 @@ macro_rules! validated_git_string {
 
             pub fn into_string(self) -> String {
                 self.0
-            }
-        }
-
-        impl fmt::Debug for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.debug_tuple(stringify!($name)).field(&self.0).finish()
             }
         }
 

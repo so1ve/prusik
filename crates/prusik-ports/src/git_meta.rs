@@ -1,11 +1,14 @@
 use std::collections::{BTreeMap, HashMap};
 
 use bytes::Bytes;
-pub use prusik_types::RefTransition;
-use prusik_types::{BranchName, ObjectKind, Oid, RecordCid, RefName, RepoDid, Tid, UnixSeconds};
+use prusik_types::{
+    BranchName, ObjectKind, Oid, RecordCid, RefName, RefTransition, RepoDid, Tid, UnixSeconds,
+};
 use serde::{Deserialize, Serialize};
+use serde_with::base64::Base64;
+use serde_with::{IfIsHumanReadable, serde_as};
 
-use crate::{BoxFuture, MaybeSend, PortError};
+use crate::{MaybeSend, PortError, portable_async_trait};
 
 /// Lifecycle state of a stored packfile for tombstone grace-period cleanup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,6 +18,7 @@ pub enum PackState {
 }
 
 /// Metadata for a Git packfile tracked in the repository's SQLite index.
+#[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackMeta {
     pub pack_id: String,
@@ -22,11 +26,8 @@ pub struct PackMeta {
     pub byte_size: u64,
     pub object_count: u64,
     /// Optional raw bytes for small inline hot packs (<64 KiB).
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "crate::serde_helpers::opt_base64_bytes"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde_as(as = "Option<IfIsHumanReadable<Base64>>")]
     pub inline_bytes: Option<Bytes>,
     pub state: PackState,
     pub created_at_secs: i64,
@@ -110,8 +111,9 @@ pub struct CompactionSwapTx {
 
 /// Read-only Git metadata index port consumed by pack readers, read engines,
 /// and stateless compute workers.
+#[portable_async_trait]
 pub trait GitMetaReader: MaybeSend + 'static {
-    fn list_refs<'a>(&'a self, repo: &'a RepoDid) -> BoxFuture<'a, Result<RefSnapshot, PortError>>;
+    async fn list_refs(&self, repo: &RepoDid) -> Result<RefSnapshot, PortError>;
 
     /// Resolves `oids` and (when `max_delta_depth > 0`) their transitive
     /// `delta_base` chains up to `max_delta_depth` hops in a single round trip,
@@ -120,17 +122,14 @@ pub trait GitMetaReader: MaybeSend + 'static {
     /// - `max_delta_depth == 0`: fetches direct locations for `oids` only.
     /// - `max_delta_depth > 0`: follows transitive `delta_base` chains up to
     ///   `max_delta_depth` delta hops.
-    fn lookup_objects<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        oids: &'a [Oid],
+    async fn lookup_objects(
+        &self,
+        repo: &RepoDid,
+        oids: &[Oid],
         max_delta_depth: usize,
-    ) -> BoxFuture<'a, Result<Vec<PackLocation>, PortError>>;
+    ) -> Result<Vec<PackLocation>, PortError>;
 
-    fn list_packs<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<PackMeta>, PortError>>;
+    async fn list_packs(&self, repo: &RepoDid) -> Result<Vec<PackMeta>, PortError>;
 
     /// Lists packfile metadata headers for `repo` without loading
     /// `inline_bytes`.
@@ -138,53 +137,42 @@ pub trait GitMetaReader: MaybeSend + 'static {
     /// Storage backends should override this with a metadata-only projection
     /// omitting `inline_bytes` to avoid reading inline pack payloads on
     /// compaction/cleanup checks.
-    fn list_pack_headers<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<PackMeta>, PortError>> {
-        Box::pin(async move {
-            let mut packs = self.list_packs(repo).await?;
-            for pack in &mut packs {
-                pack.inline_bytes = None;
-            }
-            Ok(packs)
-        })
+    async fn list_pack_headers(&self, repo: &RepoDid) -> Result<Vec<PackMeta>, PortError> {
+        let mut packs = self.list_packs(repo).await?;
+        for pack in &mut packs {
+            pack.inline_bytes = None;
+        }
+        Ok(packs)
     }
 
     /// Walks the commit graph inside the metadata store starting at `starts`,
     /// stopping parent expansion at any commit in `stop_at` (still returning
     /// `stop_at` commits themselves when present) and capping the returned set
     /// at `limit` rows.
-    fn prefetch_commit_graph<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        starts: &'a [Oid],
-        stop_at: &'a [Oid],
+    async fn prefetch_commit_graph(
+        &self,
+        repo: &RepoDid,
+        starts: &[Oid],
+        stop_at: &[Oid],
         limit: usize,
-    ) -> BoxFuture<'a, Result<Vec<CommitRow>, PortError>>;
+    ) -> Result<Vec<CommitRow>, PortError>;
 
     /// Convenience lookup for a single indexed commit row via
     /// [`Self::prefetch_commit_graph`].
-    fn get_commit<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        oid: Oid,
-    ) -> BoxFuture<'a, Result<Option<CommitRow>, PortError>> {
-        Box::pin(async move {
-            let oids = [oid];
-            Ok(self
-                .prefetch_commit_graph(repo, &oids, &oids, 1)
-                .await?
-                .into_iter()
-                .next())
-        })
+    async fn get_commit(&self, repo: &RepoDid, oid: Oid) -> Result<Option<CommitRow>, PortError> {
+        let oids = [oid];
+        Ok(self
+            .prefetch_commit_graph(repo, &oids, &oids, 1)
+            .await?
+            .into_iter()
+            .next())
     }
 
-    fn query_commits<'a>(
-        &'a self,
-        repo: &'a RepoDid,
+    async fn query_commits(
+        &self,
+        repo: &RepoDid,
         query: CommitGraphQuery,
-    ) -> BoxFuture<'a, Result<CommitGraphPage, PortError>>;
+    ) -> Result<CommitGraphPage, PortError>;
 }
 
 /// Object kind and uncompressed byte size returned by
@@ -198,59 +186,48 @@ pub type ObjectData = (ObjectKind, Bytes);
 /// Async read-only Git object store abstraction implemented by packfile/storage
 /// readers (such as `prusik_git::PackObjectReader`) and consumed by
 /// `prusik-reads`.
+#[portable_async_trait]
 pub trait GitObjectReader: MaybeSend + 'static {
     /// Returns the object kind and uncompressed byte size for `oid`, or `None`
     /// if absent.
-    fn header<'a>(&'a self, oid: &'a Oid)
-    -> BoxFuture<'a, Result<Option<ObjectHeader>, PortError>>;
+    async fn header(&self, oid: &Oid) -> Result<Option<ObjectHeader>, PortError>;
 
     /// Returns object headers (`(kind, uncompressed_size)`) for all present
     /// OIDs in `oids`. Missing OIDs are omitted from the returned map.
-    fn headers<'a>(
-        &'a self,
-        oids: &'a [Oid],
-    ) -> BoxFuture<'a, Result<HashMap<Oid, ObjectHeader>, PortError>> {
-        Box::pin(async move {
-            let mut out = HashMap::with_capacity(oids.len());
-            for oid in oids {
-                if out.contains_key(oid) {
-                    continue;
-                }
-                if let Some(hdr) = self.header(oid).await? {
-                    out.insert(*oid, hdr);
-                }
+    async fn headers(&self, oids: &[Oid]) -> Result<HashMap<Oid, ObjectHeader>, PortError> {
+        let mut out = HashMap::with_capacity(oids.len());
+        for oid in oids {
+            if out.contains_key(oid) {
+                continue;
             }
-            Ok(out)
-        })
+            if let Some(hdr) = self.header(oid).await? {
+                out.insert(*oid, hdr);
+            }
+        }
+        Ok(out)
     }
 
     /// Reads the object kind and uncompressed bytes for `oid`, enforcing
     /// `max_bytes`.
-    fn read<'a>(
-        &'a self,
-        oid: &'a Oid,
-        max_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<ObjectData>, PortError>>;
+    async fn read(&self, oid: &Oid, max_bytes: u64) -> Result<Option<ObjectData>, PortError>;
 
     /// Reads and reconstructs a batch of Git objects, enforcing `max_bytes`
     /// per object. Missing OIDs are omitted from the returned map.
-    fn read_batch<'a>(
-        &'a self,
-        oids: &'a [Oid],
+    async fn read_batch(
+        &self,
+        oids: &[Oid],
         max_bytes: u64,
-    ) -> BoxFuture<'a, Result<HashMap<Oid, ObjectData>, PortError>> {
-        Box::pin(async move {
-            let mut out = HashMap::with_capacity(oids.len());
-            for oid in oids {
-                if out.contains_key(oid) {
-                    continue;
-                }
-                if let Some(obj) = self.read(oid, max_bytes).await? {
-                    out.insert(*oid, obj);
-                }
+    ) -> Result<HashMap<Oid, ObjectData>, PortError> {
+        let mut out = HashMap::with_capacity(oids.len());
+        for oid in oids {
+            if out.contains_key(oid) {
+                continue;
             }
-            Ok(out)
-        })
+            if let Some(obj) = self.read(oid, max_bytes).await? {
+                out.insert(*oid, obj);
+            }
+        }
+        Ok(out)
     }
 
     /// Hints that this reader will scan many objects across packs, allowing

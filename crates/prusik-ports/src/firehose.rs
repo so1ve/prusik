@@ -1,33 +1,38 @@
 use bytes::Bytes;
 use prusik_types::{RepoDid, Tid};
 use serde::{Deserialize, Serialize};
+use serde_with::base64::Base64;
+use serde_with::{IfIsHumanReadable, serde_as};
 
-use crate::{BoxFuture, MaybeSend, PortError};
+use crate::{MaybeSend, PortError, portable_async_trait};
 
 /// A sequenced ATProto Firehose frame stored for subscriber replay.
+#[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FirehoseFrame {
     pub seq: i64,
     pub repo_did: RepoDid,
     pub rev: Tid,
-    #[serde(rename = "bytes_b64", with = "crate::serde_helpers::base64_bytes")]
+    #[serde(rename = "bytes_b64")]
+    #[serde_as(as = "IfIsHumanReadable<Base64>")]
     pub bytes: Bytes,
 }
 
 /// Global public ATProto Firehose publish sink.
 ///
 /// Private repositories must never call [`FirehoseHub::deliver_public_frame`].
+#[portable_async_trait]
 pub trait FirehoseHub: MaybeSend + 'static {
     /// Sequentially assigns a monotonic `seq` and persists/broadcasts a public
     /// event frame. Must be idempotent by `(repo, rev)`: re-delivering the same
     /// `(repo, rev)` returns the originally assigned sequence number without
     /// duplicating the frame.
-    fn deliver_public_frame<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        rev: &'a Tid,
+    async fn deliver_public_frame(
+        &self,
+        repo: &RepoDid,
+        rev: &Tid,
         frame: Bytes,
-    ) -> BoxFuture<'a, Result<i64, PortError>>;
+    ) -> Result<i64, PortError>;
 }
 
 /// Read/replay side of a public ATProto Firehose hub, consumed by native
@@ -36,14 +41,15 @@ pub trait FirehoseHub: MaybeSend + 'static {
 /// Separated from [`FirehoseHub`] so write-only publishers (such as Cloudflare
 /// Workers WASM calling `FirehoseDO`) do not need to implement or route replay
 /// RPCs.
+#[portable_async_trait]
 pub trait FirehoseReplay: FirehoseHub {
-    fn latest_seq<'a>(&'a self) -> BoxFuture<'a, Result<i64, PortError>>;
+    async fn latest_seq(&self) -> Result<i64, PortError>;
 
-    fn oldest_seq<'a>(&'a self) -> BoxFuture<'a, Result<Option<i64>, PortError>>;
+    async fn oldest_seq(&self) -> Result<Option<i64>, PortError>;
 
-    fn replay_frames<'a>(
-        &'a self,
+    async fn replay_frames(
+        &self,
         after_seq: i64,
         limit: u32,
-    ) -> BoxFuture<'a, Result<Vec<FirehoseFrame>, PortError>>;
+    ) -> Result<Vec<FirehoseFrame>, PortError>;
 }

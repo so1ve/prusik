@@ -1,4 +1,4 @@
-use k256::ecdsa::signature::{Signer as _, Verifier as _};
+use k256::ecdsa::signature::{Signer as _, Verifier};
 use prusik_ports::{Entropy, PortError, Signer};
 
 const SECP256K1_MULTICODEC: u64 = 0xe7;
@@ -59,6 +59,7 @@ pub fn encode_multikey(codec: KeyCodec, raw_bytes: &[u8]) -> String {
     };
     let mut prefixed = encode_uvarint(code);
     prefixed.extend_from_slice(raw_bytes);
+
     format!("z{}", bs58::encode(prefixed).into_string())
 }
 
@@ -77,6 +78,7 @@ pub fn decode_multikey(multibase: &str) -> Result<PublicKey, KeyError> {
         ED25519_MULTICODEC => KeyCodec::Ed25519,
         other => return Err(KeyError::UnsupportedCodec(other)),
     };
+
     Ok(PublicKey {
         codec,
         bytes: key_bytes.to_vec(),
@@ -109,6 +111,7 @@ pub fn verify_secp256k1(
     // Normalize S so valid ECDSA signatures verify even if produced without
     // low-S normalization, while invalid signatures are still rejected.
     let normalized = sig.normalize_s();
+
     vk.verify(message, &normalized)
         .map_err(|_| KeyError::VerificationFailed)
 }
@@ -124,6 +127,7 @@ pub fn verify_p256(
     let sig = p256::ecdsa::Signature::from_slice(signature)
         .map_err(|_| KeyError::InvalidSignatureEncoding)?;
     let normalized = sig.normalize_s();
+
     vk.verify(message, &normalized)
         .map_err(|_| KeyError::VerificationFailed)
 }
@@ -165,6 +169,7 @@ impl K256Signer {
         if bytes.len() != 32 {
             return Err(KeyError::InvalidSigningKey);
         }
+
         Self::from_slice(&bytes)
     }
 
@@ -176,6 +181,7 @@ impl K256Signer {
                 return Ok(Self { key });
             }
         }
+
         Err(PortError::Internal(
             "entropy failed to yield valid secp256k1 scalar".into(),
         ))
@@ -190,6 +196,7 @@ impl Signer for K256Signer {
     fn sign_secp256k1(&self, message: &[u8]) -> Result<[u8; 64], PortError> {
         let sig: k256::ecdsa::Signature = self.key.sign(message);
         let low_s = sig.normalize_s();
+
         Ok(low_s.to_bytes().into())
     }
 

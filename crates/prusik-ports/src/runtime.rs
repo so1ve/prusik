@@ -4,7 +4,7 @@ use prusik_types::{RepoDid, ServiceDid};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::{BoxFuture, MaybeSend, PortError};
+use crate::{MaybeSend, PortError, portable_async_trait};
 
 /// Outbound HTTP request dispatched through [`HttpClient`].
 #[derive(Debug, Clone)]
@@ -56,8 +56,9 @@ pub struct HttpResponse {
 
 /// Outbound HTTP client port (Cloudflare `fetch` in WASM; SSRF-guarded
 /// `reqwest` on native).
+#[portable_async_trait]
 pub trait HttpClient: MaybeSend + 'static {
-    fn execute<'a>(&'a self, req: HttpRequest) -> BoxFuture<'a, Result<HttpResponse, PortError>>;
+    async fn execute(&self, req: HttpRequest) -> Result<HttpResponse, PortError>;
 }
 
 /// Structured private-space notify webhook job enqueued for asynchronous retry
@@ -75,8 +76,9 @@ pub struct NotifyRetryJob {
 
 /// Asynchronous retry queue for failed private-space notify webhooks
 /// (Cloudflare Queues on Workers; optional background queue on native).
+#[portable_async_trait]
 pub trait NotifyRetryQueue: MaybeSend + 'static {
-    fn enqueue<'a>(&'a self, job: NotifyRetryJob) -> BoxFuture<'a, Result<(), PortError>>;
+    async fn enqueue(&self, job: NotifyRetryJob) -> Result<(), PortError>;
 }
 
 /// Wall-clock time source.

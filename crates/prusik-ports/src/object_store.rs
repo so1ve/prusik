@@ -4,7 +4,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::{BoxFuture, ByteStream, MaybeSend, PortError};
+use crate::{ByteStream, MaybeSend, PortError, portable_async_trait};
 
 /// Metadata returned for an object in blob/object storage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,97 +79,78 @@ pub struct PresignedUrl {
 
 /// Unified asynchronous object storage port (Cloudflare R2, S3, GCS, local
 /// filesystem).
+#[portable_async_trait]
 pub trait ObjectStore: MaybeSend + 'static {
-    fn head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<ObjectMeta>, PortError>>;
+    async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, PortError>;
 
-    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Bytes>, PortError>>;
+    async fn get(&self, key: &str) -> Result<Option<Bytes>, PortError>;
 
-    fn get_stream<'a>(
-        &'a self,
-        key: &'a str,
-    ) -> BoxFuture<'a, Result<Option<ByteStream>, PortError>> {
-        Box::pin(async move {
-            let Some(bytes) = self.get(key).await? else {
-                return Ok(None);
-            };
-            let stream: ByteStream = Box::pin(futures::stream::once(async move { Ok(bytes) }));
-            Ok(Some(stream))
-        })
+    async fn get_stream(&self, key: &str) -> Result<Option<ByteStream>, PortError> {
+        let Some(bytes) = self.get(key).await? else {
+            return Ok(None);
+        };
+        let stream: ByteStream = Box::pin(futures::stream::once(async move { Ok(bytes) }));
+        Ok(Some(stream))
     }
 
-    fn get_range<'a>(
-        &'a self,
-        key: &'a str,
-        range: Range<u64>,
-    ) -> BoxFuture<'a, Result<Bytes, PortError>>;
+    async fn get_range(&self, key: &str, range: Range<u64>) -> Result<Bytes, PortError>;
 
     /// Streams a byte range `[start, end_exclusive)` (or `[start, EOF)` when
     /// `end_exclusive` is `None`) from the stored object, returning `Ok(None)`
     /// if the object does not exist.
-    fn get_range_stream<'a>(
-        &'a self,
-        key: &'a str,
+    async fn get_range_stream(
+        &self,
+        key: &str,
         start: u64,
         end_exclusive: Option<u64>,
-    ) -> BoxFuture<'a, Result<Option<ByteStream>, PortError>> {
-        Box::pin(async move {
-            let range = match end_exclusive {
-                None if start == 0 => return self.get_stream(key).await,
-                Some(end) if end < start => {
-                    return Err(PortError::InvalidInput(format!(
-                        "invalid byte range {start}..{end}"
-                    )));
-                }
-                Some(end) if end == start => {
-                    return Ok(self
-                        .head(key)
-                        .await?
-                        .map(|_| Box::pin(futures::stream::empty()) as ByteStream));
-                }
-                Some(end) => start..end,
-                None => {
-                    let Some(meta) = self.head(key).await? else {
-                        return Ok(None);
-                    };
-                    if start >= meta.size {
-                        return Ok(Some(Box::pin(futures::stream::empty()) as ByteStream));
-                    }
-                    start..meta.size
-                }
-            };
-            match self.get_range(key, range).await {
-                Ok(bytes) => {
-                    let stream: ByteStream =
-                        Box::pin(futures::stream::once(async move { Ok(bytes) }));
-                    Ok(Some(stream))
-                }
-                Err(PortError::NotFound(_)) => Ok(None),
-                Err(err) => Err(err),
+    ) -> Result<Option<ByteStream>, PortError> {
+        let range = match end_exclusive {
+            None if start == 0 => return self.get_stream(key).await,
+            Some(end) if end < start => {
+                return Err(PortError::InvalidInput(format!(
+                    "invalid byte range {start}..{end}"
+                )));
             }
-        })
+            Some(end) if end == start => {
+                return Ok(self
+                    .head(key)
+                    .await?
+                    .map(|_| Box::pin(futures::stream::empty()) as ByteStream));
+            }
+            Some(end) => start..end,
+            None => {
+                let Some(meta) = self.head(key).await? else {
+                    return Ok(None);
+                };
+                if start >= meta.size {
+                    return Ok(Some(Box::pin(futures::stream::empty()) as ByteStream));
+                }
+                start..meta.size
+            }
+        };
+        match self.get_range(key, range).await {
+            Ok(bytes) => {
+                let stream: ByteStream = Box::pin(futures::stream::once(async move { Ok(bytes) }));
+                Ok(Some(stream))
+            }
+            Err(PortError::NotFound(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
-    fn put<'a>(
-        &'a self,
-        key: &'a str,
-        body: Bytes,
-        opts: PutOptions,
-    ) -> BoxFuture<'a, Result<(), PortError>>;
+    async fn put(&self, key: &str, body: Bytes, opts: PutOptions) -> Result<(), PortError>;
 
-    fn delete_batch<'a>(&'a self, keys: &'a [String]) -> BoxFuture<'a, Result<(), PortError>>;
+    async fn delete_batch(&self, keys: &[String]) -> Result<(), PortError>;
 
-    fn list<'a>(
-        &'a self,
-        prefix: &'a str,
-        cursor: Option<&'a str>,
+    async fn list(
+        &self,
+        prefix: &str,
+        cursor: Option<&str>,
         limit: u32,
-    ) -> BoxFuture<'a, Result<ListPage, PortError>>;
+    ) -> Result<ListPage, PortError>;
 
-    fn presign<'a>(
-        &'a self,
-        _req: PresignRequest,
-    ) -> BoxFuture<'a, Result<Option<PresignedUrl>, PortError>> {
-        Box::pin(async { Ok(None) })
+    async fn presign(&self, _req: PresignRequest) -> Result<Option<PresignedUrl>, PortError> {
+        Ok(None)
     }
 }
 

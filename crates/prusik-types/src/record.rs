@@ -64,6 +64,7 @@ impl Sha256Digest {
         let arr: [u8; SHA2_256_BYTES] = bytes
             .try_into()
             .map_err(|_| ParseError::invalid("sha256 hex", hex))?;
+
         Ok(Self(arr))
     }
 }
@@ -71,6 +72,35 @@ impl Sha256Digest {
 impl fmt::Display for Sha256Digest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.to_hex())
+    }
+}
+
+impl FromStr for Sha256Digest {
+    type Err = ParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_hex(s)
+    }
+}
+
+impl Serialize for Sha256Digest {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            serializer.serialize_str(&self.to_hex())
+        } else {
+            self.0.serialize(serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Sha256Digest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            let raw = String::deserialize(deserializer)?;
+            Self::from_hex(&raw).map_err(serde::de::Error::custom)
+        } else {
+            <[u8; SHA2_256_BYTES]>::deserialize(deserializer).map(Self)
+        }
     }
 }
 
@@ -86,6 +116,7 @@ impl RecordCid {
             return None;
         }
         let digest: [u8; SHA2_256_BYTES] = hash.digest().try_into().ok()?;
+
         Some(Self(digest))
     }
 
@@ -163,6 +194,7 @@ impl BlobCid {
             return None;
         }
         let digest: [u8; SHA2_256_BYTES] = hash.digest().try_into().ok()?;
+
         Some(Self(Sha256Digest::new(digest)))
     }
 
@@ -291,6 +323,7 @@ impl RecordBody {
         if encoded.len() > MAX_RECORD_LEN {
             return Err(RecordBodyError::Oversized(encoded.len()));
         }
+
         Ok(Self(encoded))
     }
 
@@ -410,6 +443,7 @@ impl RecordAddress {
             .and_then(|r| RecordRkey::new(r).ok())
             .ok_or(AddressParseError::RecordKey)?;
         let addr = Self::new(collection, rkey).map_err(|_| AddressParseError::RecordKey)?;
+
         Ok((repo, addr))
     }
 }
@@ -459,6 +493,28 @@ impl fmt::Display for SubjectNumber {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sha256_digest_from_str_and_serde_round_trips() {
+        let digest = Sha256Digest::hash(b"prusik-sha256");
+        let hex = digest.to_hex();
+        assert_eq!(digest.to_string(), hex);
+        assert_eq!(hex.parse::<Sha256Digest>().unwrap(), digest);
+        assert!("not-hex".parse::<Sha256Digest>().is_err());
+
+        let json = serde_json::to_value(digest).unwrap();
+        assert_eq!(json, serde_json::Value::String(hex));
+        assert_eq!(
+            serde_json::from_value::<Sha256Digest>(json).unwrap(),
+            digest
+        );
+
+        let cbor = serde_ipld_dagcbor::to_vec(&digest).unwrap();
+        assert_eq!(
+            serde_ipld_dagcbor::from_slice::<Sha256Digest>(&cbor).unwrap(),
+            digest
+        );
+    }
 
     #[test]
     fn record_and_blob_cids_enforce_codecs() {

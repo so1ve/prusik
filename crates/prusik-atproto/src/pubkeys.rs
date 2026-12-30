@@ -112,6 +112,7 @@ pub fn parse_authorized_key(line: &str) -> Result<SshPublicKey, KeyParseError> {
             embedded: String::from_utf8_lossy(embedded).into_owned(),
         });
     }
+
     Ok(SshPublicKey { wire_blob: blob })
 }
 
@@ -128,8 +129,9 @@ struct RecordEnvelope {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SshKeyRecord {
-    #[serde(rename = "publicKey", alias = "key", default)]
+    #[serde(alias = "key", default)]
     public_key: Option<String>,
     #[serde(default)]
     usages: Option<Vec<String>>,

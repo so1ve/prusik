@@ -35,14 +35,12 @@ struct PlcService {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct PlcOperation {
     #[serde(rename = "type")]
     op_type: &'static str,
-    #[serde(rename = "rotationKeys")]
     rotation_keys: Vec<String>,
-    #[serde(rename = "verificationMethods")]
     verification_methods: BTreeMap<&'static str, String>,
-    #[serde(rename = "alsoKnownAs")]
     also_known_as: Vec<String>,
     services: BTreeMap<&'static str, PlcService>,
     prev: Option<String>,
@@ -110,6 +108,7 @@ pub fn prepare_repo_did(
 
     let did = derive_did_plc(&signed)?;
     let operation = serde_json::to_value(op).map_err(|e| AtprotoError::Encode(e.to_string()))?;
+
     Ok(PreparedRepoDid { did, operation })
 }
 
@@ -117,6 +116,7 @@ fn derive_did_plc(signed_cbor: &[u8]) -> Result<RepoDid, AtprotoError> {
     let digest = Sha256::digest(signed_cbor);
     let encoded = base32::RFC4648_LOWER_NOPAD.encode(&digest);
     let suffix: String = encoded.chars().take(DID_SUFFIX_LEN).collect();
+
     Ok(RepoDid::new(format!("{DID_PLC_PREFIX}{suffix}"))?)
 }
 
@@ -136,6 +136,7 @@ pub async fn submit_plc_operation(
         http::HeaderValue::from_static("application/json"),
     );
     let resp = http.execute(req).await?;
+
     if resp.status.is_success() {
         Ok(())
     } else {

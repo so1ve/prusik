@@ -150,6 +150,7 @@ impl WireError {
             uri: uri.into(),
             cid,
         });
+
         err
     }
 
@@ -206,6 +207,7 @@ impl Serialize for WireError {
             map.serialize_entry("uri", uri)?;
             map.serialize_entry("cid", &cid.to_string())?;
         }
+
         map.end()
     }
 }

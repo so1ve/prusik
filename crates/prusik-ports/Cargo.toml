@@ -6,13 +6,14 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-base64.workspace = true
+async-trait.workspace = true
 bytes.workspace = true
 futures.workspace = true
 http.workspace = true
-httpdate.workspace = true
+prusik-macros.workspace = true
 prusik-types.workspace = true
 serde.workspace = true
+serde_with.workspace = true
 thiserror.workspace = true
 url.workspace = true
 

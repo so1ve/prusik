@@ -5,21 +5,25 @@
 //! multi-threaded executors (`Send + Sync`), and compile cleanly to
 //! single-threaded `wasm32-unknown-unknown`.
 
-use std::future::Future;
+extern crate self as prusik_ports;
+
 use std::pin::Pin;
 
 use bytes::Bytes;
+
+#[doc(hidden)]
+pub mod __private {
+    pub use async_trait::async_trait;
+}
 
 pub mod compute;
 pub mod error;
 pub mod firehose;
 pub mod git_meta;
-pub mod http_preconditions;
 pub mod object_store;
 pub mod registry;
 pub mod repo_meta;
 pub mod runtime;
-mod serde_helpers;
 
 /// Marker trait enforcing `Send + Sync` on native targets while relaxing it on
 /// `wasm32`.
@@ -37,16 +41,6 @@ pub trait MaybeSend {}
 #[cfg(target_arch = "wasm32")]
 impl<T: ?Sized> MaybeSend for T {}
 
-/// Portable boxed future: `Send` on native targets, single-threaded on
-/// `wasm32`.
-#[cfg(not(target_arch = "wasm32"))]
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
-/// Portable boxed future: `Send` on native targets, single-threaded on
-/// `wasm32`.
-#[cfg(target_arch = "wasm32")]
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
-
 /// Portable boxed byte stream: `Send` on native targets, single-threaded on
 /// `wasm32`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -62,22 +56,20 @@ pub type ByteStream =
 pub use compute::{
     CompactionRequest, CompactionSummary, ComputeOffload, HeavyIngestRequest,
     OffloadedReceivePackResult, PreparedPackSummary, ReceivePackCaps, RejectedRefCommand,
-    RemoteSyncAuth, RemoteSyncRequest, RemoteSyncSummary, RepoGitSnapshot,
+    RemoteSyncAuth, RemoteSyncRequest, RemoteSyncSummary, RepoGitSnapshot, ReportStatusMode,
+    SideBandMode,
 };
 pub use error::PortError;
 pub use firehose::{FirehoseFrame, FirehoseHub, FirehoseReplay};
 pub use git_meta::{
     CommitGraphPage, CommitGraphQuery, CommitHead, CommitRow, CompactionSwapTx, GitMetaReader,
     GitObjectReader, ObjectData, ObjectHeader, PackLocation, PackMeta, PackState, RefSnapshot,
-    RefTransition, RefUpdate,
-};
-pub use http_preconditions::{
-    ByteRange, RangeError, etag_matches, etag_matches_value, if_range_allows,
-    parse_single_byte_range,
+    RefUpdate,
 };
 pub use object_store::{
     ListPage, ObjectMeta, ObjectStore, PresignMethod, PresignRequest, PresignedUrl, PutOptions,
 };
+pub use prusik_macros::portable_async_trait;
 pub use registry::{
     BlockRecord, InviteCodeRecord, KeyReservation, MemberRecord, NotifyRegistration, RegistryStore,
     RepoListPage,
@@ -93,3 +85,69 @@ pub use repo_meta::{
 pub use runtime::{
     Clock, Entropy, HttpClient, HttpRequest, HttpResponse, NotifyRetryJob, NotifyRetryQueue, Signer,
 };
+
+#[cfg(test)]
+mod tests {
+    use prusik_types::RepoDid;
+
+    use super::*;
+
+    #[portable_async_trait]
+    trait EchoPort: MaybeSend + 'static {
+        async fn echo(&self, repo: &RepoDid) -> Result<String, PortError>;
+    }
+
+    struct EchoImpl {
+        prefix: String,
+    }
+
+    #[portable_async_trait]
+    impl EchoPort for EchoImpl {
+        async fn echo(&self, repo: &RepoDid) -> Result<String, PortError> {
+            Ok(format!("{}:{}", self.prefix, repo.as_str()))
+        }
+    }
+
+    #[test]
+    fn portable_async_trait_is_object_safe_and_handles_borrowed_params() {
+        let port: std::sync::Arc<dyn EchoPort> = std::sync::Arc::new(EchoImpl {
+            prefix: "ok".to_owned(),
+        });
+        let repo = RepoDid::new("did:plc:repo11111111111111111111").unwrap();
+        let fut = port.echo(&repo);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            fn assert_send<F: std::future::Future + Send>(_f: &F) {}
+            assert_send(&fut);
+        }
+
+        let out = futures::executor::block_on(fut).unwrap();
+        assert_eq!(out, "ok:did:plc:repo11111111111111111111");
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[test]
+    fn portable_async_trait_allows_non_send_futures_on_wasm32() {
+        #[portable_async_trait]
+        trait LocalPort: MaybeSend + 'static {
+            async fn read_local(&self, repo: &RepoDid) -> Result<String, PortError>;
+        }
+
+        struct LocalImpl(std::rc::Rc<String>);
+
+        #[portable_async_trait]
+        impl LocalPort for LocalImpl {
+            async fn read_local(&self, repo: &RepoDid) -> Result<String, PortError> {
+                let kept = std::rc::Rc::clone(&self.0);
+                Ok(format!("{kept}:{}", repo.as_str()))
+            }
+        }
+
+        let local = std::rc::Rc::new("wasm-local".to_owned());
+        let port: std::rc::Rc<dyn LocalPort> = std::rc::Rc::new(LocalImpl(local));
+        let repo = RepoDid::new("did:plc:repo11111111111111111111").unwrap();
+        let out = futures::executor::block_on(port.read_local(&repo)).unwrap();
+        assert_eq!(out, "wasm-local:did:plc:repo11111111111111111111");
+    }
+}

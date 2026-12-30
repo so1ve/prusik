@@ -7,12 +7,14 @@ use prusik_types::{
     ServiceDid, Sha256Digest, StorageUsage, Tid, UnixSeconds, Visibility,
 };
 use serde::{Deserialize, Serialize};
+use serde_with::base64::Base64;
+use serde_with::{DisplayFromStr, IfIsHumanReadable, serde_as};
 
 use crate::git_meta::{
     CommitHead, CommitRow, CompactionSwapTx, GitMetaReader, PackLocation, PackMeta, RefSnapshot,
     RefUpdate,
 };
-use crate::{BoxFuture, MaybeSend, PortError, RepoGitSnapshot};
+use crate::{MaybeSend, PortError, RepoGitSnapshot, portable_async_trait};
 
 /// Core metadata for a repository hosted on this knot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,30 +71,31 @@ pub struct RepoPatch {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        with = "crate::serde_helpers::opt_nullable"
+        with = "serde_with::rust::double_option"
     )]
     pub description: Option<Option<String>>,
 }
 
 /// Full signed ATProto commit block persisted alongside its [`CommitHead`].
+#[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedAtCommit {
     pub head: CommitHead,
-    #[serde(
-        rename = "commit_bytes_b64",
-        with = "crate::serde_helpers::base64_bytes"
-    )]
+    #[serde(rename = "commit_bytes_b64")]
+    #[serde_as(as = "IfIsHumanReadable<Base64>")]
     pub commit_bytes: Bytes,
 }
 
 /// Transactional outbox entry for reliable delivery to the Firehose hub or
 /// private notify queue.
+#[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboxEntry {
     pub repo_did: RepoDid,
     pub rev: Tid,
     pub visibility: Visibility,
-    #[serde(rename = "frame_b64", with = "crate::serde_helpers::base64_bytes")]
+    #[serde(rename = "frame_b64")]
+    #[serde_as(as = "IfIsHumanReadable<Base64>")]
     pub frame: Bytes,
     pub delivered: bool,
     pub attempts: u32,
@@ -140,12 +143,14 @@ pub enum SwapCondition {
 }
 
 /// Payload for an ATProto record create/put or delete operation.
+#[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RecordWriteKind {
     Put {
         cid: RecordCid,
-        #[serde(rename = "body_b64", with = "crate::serde_helpers::base64_bytes")]
+        #[serde(rename = "body_b64")]
+        #[serde_as(as = "IfIsHumanReadable<Base64>")]
         body: Bytes,
     },
     Delete,
@@ -219,12 +224,14 @@ pub struct RecordCommitResult {
 }
 
 /// Stored canonical DAG-CBOR ATProto record.
+#[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredRecord {
     pub collection: RecordCollection,
     pub rkey: RecordRkey,
     pub cid: RecordCid,
-    #[serde(rename = "body_b64", with = "crate::serde_helpers::base64_bytes")]
+    #[serde(rename = "body_b64")]
+    #[serde_as(as = "IfIsHumanReadable<Base64>")]
     pub body: Bytes,
 }
 
@@ -276,17 +283,20 @@ pub struct RecordVersionsPage {
 
 /// Historical CBOR record block retained in `record_versions` for
 /// `com.atproto.sync.getBlocks`.
+#[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoricalRecordBlock {
     pub cid: RecordCid,
-    #[serde(rename = "body_b64", with = "crate::serde_helpers::base64_bytes")]
+    #[serde(rename = "body_b64")]
+    #[serde_as(as = "IfIsHumanReadable<Base64>")]
     pub body: Bytes,
 }
 
 /// Stored metadata for an ATProto blob uploaded to a repository.
+#[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredBlobMeta {
-    #[serde(with = "crate::serde_helpers::plain_blob_cid")]
+    #[serde_as(as = "IfIsHumanReadable<DisplayFromStr>")]
     pub cid: BlobCid,
     pub mime_type: String,
     pub size: u64,
@@ -297,9 +307,10 @@ pub struct StoredBlobMeta {
 }
 
 /// Paginated list of blob CIDs stored in a repository.
+#[serde_as]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobListPage {
-    #[serde(with = "crate::serde_helpers::plain_blob_cid_vec")]
+    #[serde_as(as = "Vec<IfIsHumanReadable<DisplayFromStr>>")]
     pub cids: Vec<BlobCid>,
     pub next_cursor: Option<String>,
 }
@@ -325,10 +336,12 @@ pub struct SocialStanding {
 
 /// Single private repository operation persisted for authorized indexer
 /// polling.
+#[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrivateOp {
     pub rev: Tid,
-    #[serde(rename = "frame_b64", with = "crate::serde_helpers::base64_bytes")]
+    #[serde(rename = "frame_b64")]
+    #[serde_as(as = "IfIsHumanReadable<Base64>")]
     pub frame: Bytes,
     pub created_at_secs: i64,
 }
@@ -362,9 +375,10 @@ pub struct ImportState {
 }
 
 /// Persisted metadata for a Git LFS object tracked in a repository.
+#[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredLfsObject {
-    #[serde(with = "crate::serde_helpers::sha256_hex")]
+    #[serde_as(as = "IfIsHumanReadable<DisplayFromStr>")]
     pub oid: Sha256Digest,
     pub size: u64,
     pub created_at: UnixSeconds,
@@ -383,267 +397,209 @@ pub struct HandoverRecord {
 
 /// Per-repository strongly consistent metadata and index store
 /// (Per-Repo Durable Object SQLite on Cloudflare; SQLite/Postgres on native).
+#[portable_async_trait]
 pub trait RepoMetaStore: GitMetaReader + MaybeSend + 'static {
-    fn create_repo<'a>(&'a self, repo: HostedRepo) -> BoxFuture<'a, Result<(), PortError>>;
+    async fn create_repo(&self, repo: HostedRepo) -> Result<(), PortError>;
 
-    fn get_repo<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Option<HostedRepo>, PortError>>;
+    async fn get_repo(&self, repo: &RepoDid) -> Result<Option<HostedRepo>, PortError>;
 
-    fn update_repo<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        patch: RepoPatch,
-    ) -> BoxFuture<'a, Result<HostedRepo, PortError>>;
+    async fn update_repo(&self, repo: &RepoDid, patch: RepoPatch) -> Result<HostedRepo, PortError>;
 
-    fn delete_repo<'a>(&'a self, repo: &'a RepoDid) -> BoxFuture<'a, Result<(), PortError>>;
+    async fn delete_repo(&self, repo: &RepoDid) -> Result<(), PortError>;
 
-    fn commit_push<'a>(
-        &'a self,
-        repo: &'a RepoDid,
+    async fn commit_push(
+        &self,
+        repo: &RepoDid,
         tx: PushCommitTx,
-    ) -> BoxFuture<'a, Result<PushCommitResult, PortError>>;
+    ) -> Result<PushCommitResult, PortError>;
 
-    fn commit_records<'a>(
-        &'a self,
-        repo: &'a RepoDid,
+    async fn commit_records(
+        &self,
+        repo: &RepoDid,
         tx: RecordCommitTx,
-    ) -> BoxFuture<'a, Result<RecordCommitResult, PortError>>;
+    ) -> Result<RecordCommitResult, PortError>;
 
-    fn record<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        collection: &'a RecordCollection,
-        rkey: &'a RecordRkey,
-    ) -> BoxFuture<'a, Result<Option<StoredRecord>, PortError>>;
+    async fn record(
+        &self,
+        repo: &RepoDid,
+        collection: &RecordCollection,
+        rkey: &RecordRkey,
+    ) -> Result<Option<StoredRecord>, PortError>;
 
-    fn list_records<'a>(
-        &'a self,
-        repo: &'a RepoDid,
+    async fn list_records(
+        &self,
+        repo: &RepoDid,
         query: ListRecordsQuery,
-    ) -> BoxFuture<'a, Result<Vec<StoredRecord>, PortError>>;
+    ) -> Result<Vec<StoredRecord>, PortError>;
 
-    fn all_records<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<StoredRecord>, PortError>>;
+    async fn all_records(&self, repo: &RepoDid) -> Result<Vec<StoredRecord>, PortError>;
 
     /// Lists `(collection, rkey, cid)` for every record in `repo` without
     /// loading full CBOR record bodies.
-    fn list_record_cids<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<RecordCidEntry>, PortError>>;
+    async fn list_record_cids(&self, repo: &RepoDid) -> Result<Vec<RecordCidEntry>, PortError>;
 
     /// Lists persisted version-chain entries for `(collection, rkey)` in
     /// `repo`.
-    fn list_record_versions<'a>(
-        &'a self,
-        repo: &'a RepoDid,
+    async fn list_record_versions(
+        &self,
+        repo: &RepoDid,
         query: ListRecordVersionsQuery,
-    ) -> BoxFuture<'a, Result<RecordVersionsPage, PortError>>;
+    ) -> Result<RecordVersionsPage, PortError>;
 
     /// Loads historical record CBOR blocks by CID (for
     /// `com.atproto.sync.getBlocks` queries targeting superseded or erased
     /// versions).
-    fn historical_record_blocks<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        cids: &'a [RecordCid],
-    ) -> BoxFuture<'a, Result<Vec<HistoricalRecordBlock>, PortError>>;
+    async fn historical_record_blocks(
+        &self,
+        repo: &RepoDid,
+        cids: &[RecordCid],
+    ) -> Result<Vec<HistoricalRecordBlock>, PortError>;
 
-    fn collections<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<RecordCollection>, PortError>>;
+    async fn collections(&self, repo: &RepoDid) -> Result<Vec<RecordCollection>, PortError>;
 
-    fn head<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Option<SignedAtCommit>, PortError>>;
+    async fn head(&self, repo: &RepoDid) -> Result<Option<SignedAtCommit>, PortError>;
 
-    fn export_car<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        path_filter: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Option<Bytes>, PortError>>;
+    async fn export_car(
+        &self,
+        repo: &RepoDid,
+        path_filter: Option<&str>,
+    ) -> Result<Option<Bytes>, PortError>;
 
-    fn register_blob<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        blob: StoredBlobMeta,
-    ) -> BoxFuture<'a, Result<(), PortError>>;
+    async fn register_blob(&self, repo: &RepoDid, blob: StoredBlobMeta) -> Result<(), PortError>;
 
-    fn get_blob_meta<'a>(
-        &'a self,
-        repo: &'a RepoDid,
+    async fn get_blob_meta(
+        &self,
+        repo: &RepoDid,
         cid: BlobCid,
-    ) -> BoxFuture<'a, Result<Option<StoredBlobMeta>, PortError>>;
+    ) -> Result<Option<StoredBlobMeta>, PortError>;
 
-    fn list_blobs<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        since: Option<&'a Tid>,
-        cursor: Option<&'a str>,
+    async fn list_blobs(
+        &self,
+        repo: &RepoDid,
+        since: Option<&Tid>,
+        cursor: Option<&str>,
         limit: u32,
-    ) -> BoxFuture<'a, Result<BlobListPage, PortError>>;
+    ) -> Result<BlobListPage, PortError>;
 
     /// Records a single-use JWT `jti` for replay protection. Returns `Ok(true)`
     /// if newly admitted, or `Ok(false)` if this `(issuer, jti)` was already
     /// seen and has not expired.
-    fn admit_jti<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        issuer: &'a AccountDid,
-        jti: &'a str,
+    async fn admit_jti(
+        &self,
+        repo: &RepoDid,
+        issuer: &AccountDid,
+        jti: &str,
         expires_micros: u64,
-    ) -> BoxFuture<'a, Result<bool, PortError>>;
+    ) -> Result<bool, PortError>;
 
-    fn social_standing<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        actor: &'a AccountDid,
-    ) -> BoxFuture<'a, Result<SocialStanding, PortError>>;
+    async fn social_standing(
+        &self,
+        repo: &RepoDid,
+        actor: &AccountDid,
+    ) -> Result<SocialStanding, PortError>;
 
-    fn get_social_entry<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        collection: &'a RecordCollection,
-        rkey: &'a RecordRkey,
-    ) -> BoxFuture<'a, Result<Option<SocialIndexEntry>, PortError>>;
+    async fn get_social_entry(
+        &self,
+        repo: &RepoDid,
+        collection: &RecordCollection,
+        rkey: &RecordRkey,
+    ) -> Result<Option<SocialIndexEntry>, PortError>;
 
-    fn list_social_entries<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        collection: &'a RecordCollection,
-    ) -> BoxFuture<'a, Result<Vec<SocialIndexEntry>, PortError>>;
+    async fn list_social_entries(
+        &self,
+        repo: &RepoDid,
+        collection: &RecordCollection,
+    ) -> Result<Vec<SocialIndexEntry>, PortError>;
 
-    fn list_private_ops<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        since: Option<&'a Tid>,
+    async fn list_private_ops(
+        &self,
+        repo: &RepoDid,
+        since: Option<&Tid>,
         limit: u32,
-    ) -> BoxFuture<'a, Result<PrivateOpsPage, PortError>>;
+    ) -> Result<PrivateOpsPage, PortError>;
 
-    fn schedule_compaction<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        delay_secs: u64,
-    ) -> BoxFuture<'a, Result<(), PortError>>;
+    async fn schedule_compaction(&self, repo: &RepoDid, delay_secs: u64) -> Result<(), PortError>;
 
-    fn mark_outbox_delivered<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        rev: &'a Tid,
-    ) -> BoxFuture<'a, Result<(), PortError>>;
+    async fn mark_outbox_delivered(&self, repo: &RepoDid, rev: &Tid) -> Result<(), PortError>;
 
     /// Creates or renews a private-space read lease for an indexer, returning
     /// the persisted lease (including its authoritative `lease_version`).
-    fn upsert_lease<'a>(
-        &'a self,
-        repo: &'a RepoDid,
+    async fn upsert_lease(
+        &self,
+        repo: &RepoDid,
         lease: SpaceLease,
-    ) -> BoxFuture<'a, Result<SpaceLease, PortError>>;
+    ) -> Result<SpaceLease, PortError>;
 
     /// Lists all leases recorded for `repo`.
-    fn list_leases<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<SpaceLease>, PortError>>;
+    async fn list_leases(&self, repo: &RepoDid) -> Result<Vec<SpaceLease>, PortError>;
 
     /// Removes leases on `repo` whose `expires_at <= now` and returns the
     /// number of revoked leases.
-    fn revoke_expired_leases<'a>(
-        &'a self,
-        repo: &'a RepoDid,
+    async fn revoke_expired_leases(
+        &self,
+        repo: &RepoDid,
         now: UnixSeconds,
-    ) -> BoxFuture<'a, Result<u64, PortError>>;
+    ) -> Result<u64, PortError>;
 
     /// Returns the persisted import/fork job state for `repo`, if any.
-    fn get_import_state<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Option<ImportState>, PortError>>;
+    async fn get_import_state(&self, repo: &RepoDid) -> Result<Option<ImportState>, PortError>;
 
     /// Persists or updates the import/fork job state for `repo`.
-    fn put_import_state<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        state: ImportState,
-    ) -> BoxFuture<'a, Result<(), PortError>>;
+    async fn put_import_state(&self, repo: &RepoDid, state: ImportState) -> Result<(), PortError>;
 
     /// Returns the persisted foster-knot handover record for `repo`, if any.
-    fn get_handover<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Option<HandoverRecord>, PortError>>;
+    async fn get_handover(&self, repo: &RepoDid) -> Result<Option<HandoverRecord>, PortError>;
 
     /// Persists or updates the foster-knot handover record for `repo`.
-    fn put_handover<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        record: HandoverRecord,
-    ) -> BoxFuture<'a, Result<(), PortError>>;
+    async fn put_handover(&self, repo: &RepoDid, record: HandoverRecord) -> Result<(), PortError>;
 
     /// Atomically installs a compacted L1 packfile, updates object locations,
     /// and transitions retired L0 packs to [`PackState::Retiring`].
-    fn apply_compaction<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        tx: CompactionSwapTx,
-    ) -> BoxFuture<'a, Result<(), PortError>>;
+    async fn apply_compaction(&self, repo: &RepoDid, tx: CompactionSwapTx)
+    -> Result<(), PortError>;
 
     /// Computes exact repository byte usage across active Git packfiles, Git
     /// LFS objects, and ATProto blobs.
-    fn storage_usage<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<StorageUsage, PortError>>;
+    async fn storage_usage(&self, repo: &RepoDid) -> Result<StorageUsage, PortError>;
 
     /// Records or updates a Git LFS object's byte size for exact per-repo and
     /// per-owner quota accounting.
-    fn record_lfs_object<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        oid: &'a Sha256Digest,
+    async fn record_lfs_object(
+        &self,
+        repo: &RepoDid,
+        oid: &Sha256Digest,
         size: u64,
-    ) -> BoxFuture<'a, Result<(), PortError>>;
+    ) -> Result<(), PortError>;
 
     /// Looks up recorded Git LFS object byte sizes by SHA-256 OID, returning
     /// only the OIDs present in `repo`.
-    fn lookup_lfs_objects<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        oids: &'a [Sha256Digest],
-    ) -> BoxFuture<'a, Result<HashMap<Sha256Digest, u64>, PortError>>;
+    async fn lookup_lfs_objects(
+        &self,
+        repo: &RepoDid,
+        oids: &[Sha256Digest],
+    ) -> Result<HashMap<Sha256Digest, u64>, PortError>;
 
     /// Lists all Git LFS objects recorded for `repo`.
-    fn list_lfs_objects<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<StoredLfsObject>, PortError>>;
+    async fn list_lfs_objects(&self, repo: &RepoDid) -> Result<Vec<StoredLfsObject>, PortError>;
 
     /// Deletes the specified Git LFS object metadata records from `repo` and
     /// returns the number of rows removed.
-    fn delete_lfs_objects<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        oids: &'a [Sha256Digest],
-    ) -> BoxFuture<'a, Result<u64, PortError>>;
+    async fn delete_lfs_objects(
+        &self,
+        repo: &RepoDid,
+        oids: &[Sha256Digest],
+    ) -> Result<u64, PortError>;
 
     /// Exports a consistent point-in-time snapshot of all Git metadata
     /// (format, default branch, refs, packs including inline pack bytes,
     /// object locations, and commit-graph rows) for stateless remote compute.
-    fn export_git_snapshot<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<RepoGitSnapshot, PortError>>;
+    async fn export_git_snapshot(&self, repo: &RepoDid) -> Result<RepoGitSnapshot, PortError>;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{FirehoseFrame, PackState};
 
     #[test]
     fn repo_patch_opt_nullable_and_apply_patch() {
@@ -728,6 +684,82 @@ mod tests {
                 "created_at": 1_700_000_000
             }))
             .is_err()
+        );
+    }
+
+    #[test]
+    fn serde_with_dto_json_wire_shapes_round_trip() {
+        let repo = RepoDid::new("did:plc:squid").unwrap();
+        let rev = Tid::from_parts(1_700_000_000_000_000, 1).unwrap();
+        let blob1 = BlobCid::from_bytes(b"blob-1");
+        let blob2 = BlobCid::from_bytes(b"blob-2");
+
+        let frame = FirehoseFrame {
+            seq: 42,
+            repo_did: repo,
+            rev,
+            bytes: Bytes::from_static(b"hello"),
+        };
+        let frame_json = serde_json::to_value(&frame).unwrap();
+        assert_eq!(frame_json["bytes_b64"], "aGVsbG8=");
+        assert_eq!(
+            serde_json::from_value::<FirehoseFrame>(frame_json).unwrap(),
+            frame
+        );
+
+        let pack_with_inline = PackMeta {
+            pack_id: "p1".to_owned(),
+            level: 0,
+            byte_size: 5,
+            object_count: 1,
+            inline_bytes: Some(Bytes::from_static(b"world")),
+            state: PackState::Active,
+            created_at_secs: 1_700_000_000,
+        };
+        let pack_json = serde_json::to_value(&pack_with_inline).unwrap();
+        assert_eq!(pack_json["inline_bytes"], "d29ybGQ=");
+        assert_eq!(
+            serde_json::from_value::<PackMeta>(pack_json).unwrap(),
+            pack_with_inline
+        );
+
+        let pack_without_inline = PackMeta {
+            inline_bytes: None,
+            ..pack_with_inline
+        };
+        let pack_absent_json = serde_json::to_value(&pack_without_inline).unwrap();
+        assert!(pack_absent_json.get("inline_bytes").is_none());
+        assert_eq!(
+            serde_json::from_value::<PackMeta>(pack_absent_json).unwrap(),
+            pack_without_inline
+        );
+
+        let blob_meta = StoredBlobMeta {
+            cid: blob1,
+            mime_type: "image/png".to_owned(),
+            size: 6,
+            rev: Some(rev),
+            created_at_secs: 1_700_000_000,
+        };
+        let blob_json = serde_json::to_value(&blob_meta).unwrap();
+        assert_eq!(blob_json["cid"], blob1.to_string());
+        assert_eq!(
+            serde_json::from_value::<StoredBlobMeta>(blob_json).unwrap(),
+            blob_meta
+        );
+
+        let blob_page = BlobListPage {
+            cids: vec![blob1, blob2],
+            next_cursor: None,
+        };
+        let page_json = serde_json::to_value(&blob_page).unwrap();
+        assert_eq!(
+            page_json["cids"],
+            serde_json::json!([blob1.to_string(), blob2.to_string()])
+        );
+        assert_eq!(
+            serde_json::from_value::<BlobListPage>(page_json).unwrap(),
+            blob_page
         );
     }
 }

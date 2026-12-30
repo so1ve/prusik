@@ -54,6 +54,7 @@ impl Tid {
         }
         let mut out = [0u8; TID_LEN];
         out.copy_from_slice(bytes);
+
         Ok(Self(out))
     }
 
@@ -70,6 +71,7 @@ impl Tid {
             return Err(ParseError::invalid("TID clock_id", clock_id.to_string()));
         }
         let raw = (timestamp_micros << 10) | u64::from(clock_id);
+
         Ok(Self::from_u64(raw))
     }
 
@@ -81,6 +83,7 @@ impl Tid {
             buf[i] = ALPHABET[(value & 0x1f) as usize];
             value >>= 5;
         }
+
         Self(buf)
     }
 
@@ -91,6 +94,7 @@ impl Tid {
             let digit = u64::from(decode_char(b).expect("validated TID byte"));
             val = (val << 5) | digit;
         }
+
         val
     }
 
