@@ -1060,7 +1060,14 @@ mod tests {
             .unwrap();
         assert_eq!(
             std::str::from_utf8(&home_body).unwrap(),
-            "Tangled knot powered by https://tangled.org/so1ve.dev/prusik v0.1.0\n"
+            concat!(
+                "     │\n",
+                "   ╭─┼─╮   prusik v0.1.0\n",
+                "   │═╪═│   Tangled 1.0 Knot\n",
+                "   │═╪═│\n",
+                "   ╰─┼─╯   did:web:knot.example.test\n",
+                "     │     https://tangled.org/so1ve.dev/prusik\n",
+            )
         );
 
         // GET /.well-known/did.json

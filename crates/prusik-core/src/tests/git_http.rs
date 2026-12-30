@@ -149,7 +149,14 @@ fn end_to_end_git_push_fetch_reads_social_submit_patch_and_delete() {
         );
         assert_eq!(
             std::str::from_utf8(body_bytes(&home)).unwrap(),
-            "Tangled knot powered by https://tangled.org/so1ve.dev/prusik v0.1.0\n"
+            concat!(
+                "     │\n",
+                "   ╭─┼─╮   prusik v0.1.0\n",
+                "   │═╪═│   Tangled 1.0 Knot\n",
+                "   │═╪═│\n",
+                "   ╰─┼─╯   did:web:knot.example.com\n",
+                "     │     https://tangled.org/so1ve.dev/prusik\n",
+            )
         );
 
         // Missing auth on git-receive-pack info/refs -> 401 + WWW-Authenticate

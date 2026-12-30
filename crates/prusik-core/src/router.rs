@@ -56,7 +56,7 @@ impl KnotService {
 
         // Static / root / identity routes.
         match (&req.method, path) {
-            (&Method::GET, "/") => return Self::handle_homepage(),
+            (&Method::GET, "/") => return self.handle_homepage(),
             (&Method::GET, "/.well-known/did.json") => return self.handle_did_json(),
             (&Method::GET, "/xrpc/_health") => return self.handle_health().await,
             (&Method::GET, "/xrpc/org.tangled.knot.describeKnot") => {

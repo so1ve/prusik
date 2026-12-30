@@ -34,11 +34,19 @@ struct DescribeKnotOut<'a> {
 
 impl KnotService {
     /// `GET /` — minimal plain-text service banner.
-    pub(crate) fn handle_homepage() -> CoreResponse {
+    pub(crate) fn handle_homepage(&self) -> CoreResponse {
         CoreResponse::text(
             StatusCode::OK,
             format!(
-                "Tangled knot powered by https://tangled.org/so1ve.dev/prusik v{KNOT_VERSION}\n"
+                concat!(
+                    "     │\n",
+                    "   ╭─┼─╮   prusik v{}\n",
+                    "   │═╪═│   Tangled 1.0 Knot\n",
+                    "   │═╪═│\n",
+                    "   ╰─┼─╯   {}\n",
+                    "     │     https://tangled.org/so1ve.dev/prusik\n",
+                ),
+                KNOT_VERSION, self.knot_id,
             ),
         )
     }

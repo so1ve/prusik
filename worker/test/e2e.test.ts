@@ -55,7 +55,15 @@ describe("Cloudflare Worker + prusik-wasm E2E", () => {
     expect(homeResp.headers.get("Content-Type")).toBe("text/plain; charset=utf-8");
     expect(homeResp.headers.get("Access-Control-Allow-Origin")).toBe("*");
     expect(await homeResp.text()).toBe(
-      "Tangled knot powered by https://tangled.org/so1ve.dev/prusik v0.1.0\n",
+      [
+        "     │",
+        "   ╭─┼─╮   prusik v0.1.0",
+        "   │═╪═│   Tangled 1.0 Knot",
+        "   │═╪═│",
+        `   ╰─┼─╯   ${TEST_KNOT_DID}`,
+        "     │     https://tangled.org/so1ve.dev/prusik",
+        "",
+      ].join("\n"),
     );
 
     const didResp = await SELF.fetch(`${TEST_BASE}/.well-known/did.json`);

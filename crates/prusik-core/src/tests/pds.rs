@@ -67,7 +67,14 @@ fn private_repo_never_leaks_to_firehose_listings_or_unauthenticated_reads() {
         let home_body = std::str::from_utf8(body_bytes(&home)).unwrap();
         assert_eq!(
             home_body,
-            "Tangled knot powered by https://tangled.org/so1ve.dev/prusik v0.1.0\n"
+            concat!(
+                "     │\n",
+                "   ╭─┼─╮   prusik v0.1.0\n",
+                "   │═╪═│   Tangled 1.0 Knot\n",
+                "   │═╪═│\n",
+                "   ╰─┼─╯   did:web:knot.example.com\n",
+                "     │     https://tangled.org/so1ve.dev/prusik\n",
+            )
         );
         assert!(!home_body.contains("secret-proj"));
 

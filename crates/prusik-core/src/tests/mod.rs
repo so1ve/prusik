@@ -409,7 +409,14 @@ fn homepage_returns_minimal_plain_text_banner() {
         let body = std::str::from_utf8(body_bytes(&resp)).unwrap();
         assert_eq!(
             body,
-            "Tangled knot powered by https://tangled.org/so1ve.dev/prusik v0.1.0\n"
+            concat!(
+                "     │\n",
+                "   ╭─┼─╮   prusik v0.1.0\n",
+                "   │═╪═│   Tangled 1.0 Knot\n",
+                "   │═╪═│\n",
+                "   ╰─┼─╯   did:web:knot.example.com\n",
+                "     │     https://tangled.org/so1ve.dev/prusik\n",
+            )
         );
         assert!(!body.contains('<'));
         assert!(!body.contains("secret-proj"));
