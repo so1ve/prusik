@@ -172,6 +172,7 @@ fn decode_err(error: impl std::fmt::Display) -> ReadsError {
 fn parse_identity(signature: SignatureRef<'_>) -> Result<Identity, ReadsError> {
     let signature = signature.trim();
     let time = signature.time().map_err(decode_err)?;
+
     Ok(Identity {
         name: signature.name.to_str_lossy().into_owned(),
         email: signature.email.to_str_lossy().into_owned(),
@@ -198,6 +199,7 @@ pub fn parse_commit(id: Oid, data: &[u8]) -> Result<Commit, ReadsError> {
         .collect::<Result<Vec<_>, _>>()?;
     let author = parse_identity(decoded.author().map_err(decode_err)?)?;
     let committer = parse_identity(decoded.committer().map_err(decode_err)?)?;
+
     Ok(Commit {
         id,
         tree,
@@ -220,6 +222,7 @@ pub fn parse_tree(id: Oid, data: &[u8]) -> Result<Tree, ReadsError> {
             kind: entry.mode.kind().into(),
         })
         .collect();
+
     Ok(Tree { entries })
 }
 
@@ -231,6 +234,7 @@ pub fn parse_tag(format: ObjectFormat, data: &[u8]) -> Result<ParsedTag, ReadsEr
         .map_err(decode_err)?
         .map(parse_identity)
         .transpose()?;
+
     Ok(ParsedTag {
         target: Oid::from(decoded.target()),
         target_kind: map_gix_kind(decoded.target_kind),
@@ -354,5 +358,6 @@ pub fn parse_gitmodules(content: &str) -> Vec<Submodule> {
     if let Some(last) = current.and_then(finish) {
         sections.push(last);
     }
+
     sections
 }

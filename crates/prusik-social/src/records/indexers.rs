@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 
+use prusik_protocol::xrpc::{default_indexer_read_lxms, is_indexer_read};
 use prusik_types::{
     AccountDid, DidRkey, Nsid, RecordAddress, RecordBody, RecordRkey, ServiceDid, UnixSeconds,
     WireError,
@@ -21,58 +22,6 @@ pub const MIN_INDEXER_TTL_SECS: u64 = 24 * 60 * 60;
 /// Maximum allowed per-indexer lease TTL in seconds (30 days).
 pub const MAX_INDEXER_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 
-/// The 9 official Tangled 1.0 (`knot2`) default read `lxm` NSIDs seeded into
-/// `org.tangled.space.indexer.allow/<indexer>` for new private repositories.
-pub const DEFAULT_INDEXER_READ_LXMS: &[&str] = &[
-    "com.atproto.repo.describeRepo",
-    "com.atproto.repo.getRecord",
-    "com.atproto.repo.listRecords",
-    "com.atproto.sync.getBlocks",
-    "com.atproto.sync.getLatestCommit",
-    "com.atproto.sync.getRepo",
-    "org.tangled.space.listRepoOps",
-    "org.tangled.space.listSpaces",
-    "org.tangled.git.uploadPack",
-];
-
-/// Complete allowlist of read-only XRPC NSIDs an indexer may be granted in
-/// `org.tangled.space.indexer.allow` (`knot2`'s `indexer_may_call`).
-pub const INDEXER_READ_LXMS: &[&str] = &[
-    "com.atproto.repo.describeRepo",
-    "com.atproto.repo.getRecord",
-    "com.atproto.repo.listRecords",
-    "com.atproto.sync.getBlob",
-    "com.atproto.sync.getBlocks",
-    "com.atproto.sync.getLatestCommit",
-    "com.atproto.sync.getRecord",
-    "com.atproto.sync.getRepo",
-    "com.atproto.sync.getRepoStatus",
-    "com.atproto.sync.listBlobs",
-    "org.tangled.git.getArchive",
-    "org.tangled.git.getBlame",
-    "org.tangled.git.getBlob",
-    "org.tangled.git.getBranch",
-    "org.tangled.git.getDiff",
-    "org.tangled.git.getEntry",
-    "org.tangled.git.getTag",
-    "org.tangled.git.getTree",
-    "org.tangled.git.listBranches",
-    "org.tangled.git.listCommits",
-    "org.tangled.git.listLanguages",
-    "org.tangled.git.listRefs",
-    "org.tangled.git.listTags",
-    "org.tangled.git.uploadPack",
-    "org.tangled.repo.listRecordVersions",
-    "org.tangled.space.listRepoOps",
-    "org.tangled.space.listSpaces",
-];
-
-/// Returns `true` if `method` is a read-only XRPC method permitted in an
-/// `org.tangled.space.indexer.allow` record's `lxm` list.
-pub fn is_indexer_read_lxm(method: &str) -> bool {
-    INDEXER_READ_LXMS.contains(&method)
-}
-
 fn dedup_preserving_order<T: Ord + Clone>(items: Vec<T>) -> Vec<T> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::with_capacity(items.len());
@@ -81,20 +30,21 @@ fn dedup_preserving_order<T: Ord + Clone>(items: Vec<T>) -> Vec<T> {
             out.push(item);
         }
     }
+
     out
 }
 
-// ── org.tangled.space.indexer.allow ─────────────────────────────────────────
+// org.tangled.space.indexer.allow
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct IndexerAllowIn {
     #[serde(rename = "$type", default)]
     kind: Option<String>,
     lxm: Vec<Nsid>,
     #[serde(default)]
     ttl: Option<u64>,
-    #[serde(rename = "createdAt", default)]
+    #[serde(default)]
     _created_at: Option<IgnoredAny>,
     #[serde(rename = "x-tngl-editor", default)]
     _editor: Option<IgnoredAny>,
@@ -117,7 +67,7 @@ impl IndexerAllowDraft {
             ));
         }
         for method in &raw.lxm {
-            if !is_indexer_read_lxm(method.as_str()) {
+            if !is_indexer_read(method.as_str()) {
                 return Err(WireError::invalid_request(format!(
                     "{method} is not a read-only method an indexer may call"
                 )));
@@ -130,6 +80,7 @@ impl IndexerAllowDraft {
                 "indexer lease ttl {ttl} must be between {MIN_INDEXER_TTL_SECS} and {MAX_INDEXER_TTL_SECS} seconds"
             )));
         }
+
         Ok(Self {
             lxm: dedup_preserving_order(raw.lxm),
             ttl: raw.ttl,
@@ -148,13 +99,13 @@ pub struct IndexerAllowRecord {
 }
 
 impl IndexerAllowRecord {
-    /// Builds the default seeded allow record carrying
-    /// [`DEFAULT_INDEXER_READ_LXMS`] and `ttl: None`.
+    /// Builds the default seeded allow record carrying the 9 default read LXMs
+    /// from [`prusik_protocol::xrpc::default_indexer_read_lxms`] and
+    /// `ttl: None`.
     pub fn default_for_seeding(created_at: UnixSeconds, editor: AccountDid) -> Self {
-        let lxm = DEFAULT_INDEXER_READ_LXMS
-            .iter()
+        let lxm = default_indexer_read_lxms()
             .map(|method| {
-                Nsid::new(*method).expect("DEFAULT_INDEXER_READ_LXMS constant is a valid NSID")
+                Nsid::new(method).expect("default_indexer_read_lxms constant is a valid NSID")
             })
             .collect();
         Self {
@@ -192,6 +143,7 @@ impl IndexerAllowRecord {
         let indexer = ServiceDid::new(did_rkey.as_str())?;
         let address = RecordAddress::new(indexer_allow_collection(), RecordRkey::subject(did_rkey))
             .map_err(|err| WireError::invalid_request(err.to_string()))?;
+
         Ok((address, indexer))
     }
 
@@ -213,13 +165,13 @@ impl IndexerAllowRecord {
 impl Serialize for IndexerAllowRecord {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
         struct Raw<'a> {
             #[serde(rename = "$type")]
             record_type: &'static str,
             lxm: &'a [Nsid],
             #[serde(skip_serializing_if = "Option::is_none")]
             ttl: Option<u64>,
-            #[serde(rename = "createdAt")]
             created_at: &'a str,
             #[serde(rename = "x-tngl-editor")]
             editor: &'a AccountDid,
@@ -235,15 +187,15 @@ impl Serialize for IndexerAllowRecord {
     }
 }
 
-// ── org.tangled.space.indexer.blocks ────────────────────────────────────────
+// org.tangled.space.indexer.blocks
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct IndexerBlocksIn {
     #[serde(rename = "$type", default)]
     kind: Option<String>,
     indexers: Vec<ServiceDid>,
-    #[serde(rename = "createdAt", default)]
+    #[serde(default)]
     _created_at: Option<IgnoredAny>,
     #[serde(rename = "x-tngl-editor", default)]
     _editor: Option<IgnoredAny>,
@@ -259,6 +211,7 @@ impl IndexerBlocksDraft {
     pub fn parse(value: Value) -> SocialResult<Self> {
         let raw: IndexerBlocksIn = decode_record(value, INDEXER_BLOCKS_COLLECTION)?;
         kind_matches(raw.kind.as_deref(), INDEXER_BLOCKS_COLLECTION)?;
+
         Ok(Self {
             indexers: dedup_preserving_order(raw.indexers),
         })
@@ -299,11 +252,11 @@ impl IndexerBlocksRecord {
 impl Serialize for IndexerBlocksRecord {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
         struct Raw<'a> {
             #[serde(rename = "$type")]
             record_type: &'static str,
             indexers: &'a [ServiceDid],
-            #[serde(rename = "createdAt")]
             created_at: &'a str,
             #[serde(rename = "x-tngl-editor")]
             editor: &'a AccountDid,
@@ -330,5 +283,39 @@ pub fn decode_indexer_blocks(cbor_body: &[u8]) -> SocialResult<Vec<ServiceDid>> 
     let stored: StoredIndexerBlocks = serde_ipld_dagcbor::from_slice(cbor_body).map_err(|err| {
         WireError::internal(format!("stored indexer blocks failed to decode: {err}"))
     })?;
+
     Ok(dedup_preserving_order(stored.indexers))
+}
+
+#[cfg(test)]
+mod tests {
+    use prusik_protocol::xrpc::{
+        DescribeRepo, GetRecord, ListRecords, ListRepoOps, ListSpaces, SyncGetBlocks,
+        SyncGetLatestCommit, SyncGetRepo, UploadPackProbe, XrpcEndpoint, default_indexer_read_lxms,
+    };
+    use prusik_types::{AccountDid, Nsid, UnixSeconds};
+
+    use super::IndexerAllowRecord;
+
+    #[test]
+    fn default_for_seeding_matches_protocol_registry_in_order() {
+        let editor = AccountDid::new("did:plc:owner1111111111111111111").unwrap();
+        let seeded = IndexerAllowRecord::default_for_seeding(UnixSeconds::new(1), editor);
+        let seeded_lxms: Vec<&str> = seeded.lxm.iter().map(Nsid::as_str).collect();
+        let from_protocol: Vec<&str> = default_indexer_read_lxms().collect();
+        let expected = [
+            SyncGetLatestCommit::NSID,
+            SyncGetRepo::NSID,
+            SyncGetBlocks::NSID,
+            GetRecord::NSID,
+            ListRecords::NSID,
+            DescribeRepo::NSID,
+            UploadPackProbe::NSID,
+            ListSpaces::NSID,
+            ListRepoOps::NSID,
+        ];
+
+        assert_eq!(seeded_lxms.as_slice(), from_protocol.as_slice());
+        assert_eq!(seeded_lxms.as_slice(), expected.as_slice());
+    }
 }

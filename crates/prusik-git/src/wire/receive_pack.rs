@@ -1,4 +1,4 @@
-use prusik_ports::{ReceivePackCaps, RefUpdate};
+use prusik_ports::{ReceivePackCaps, RefUpdate, ReportStatusMode, SideBandMode};
 use prusik_types::{ObjectFormat, Oid, RefName, RefTransition};
 
 use super::{
@@ -198,15 +198,21 @@ fn parse_receive_caps(
     let mut caps = ReceivePackCaps::default();
     for token in text.split_whitespace() {
         match token {
-            "report-status" => caps.report_status = true,
-            "report-status-v2" => caps.report_status_v2 = true,
-            "side-band" => caps.side_band = true,
-            "side-band-64k" => caps.side_band_64k = true,
+            "report-status" => {
+                if caps.report_status == ReportStatusMode::None {
+                    caps.report_status = ReportStatusMode::V1;
+                }
+            }
+            "report-status-v2" => caps.report_status = ReportStatusMode::V2,
+            "side-band" => {
+                if caps.side_band == SideBandMode::None {
+                    caps.side_band = SideBandMode::Standard;
+                }
+            }
+            "side-band-64k" => caps.side_band = SideBandMode::Large64k,
             "quiet" => caps.quiet = true,
             "atomic" => caps.atomic = true,
             "push-options" => caps.push_options = true,
-            "delete-refs" => caps.delete_refs = true,
-            "ofs-delta" => caps.ofs_delta = true,
             other => {
                 if let Some(val) = other.strip_prefix("object-format=") {
                     caps.object_format = Some(parse_object_format_cap(val, expected_format)?);
@@ -216,6 +222,7 @@ fn parse_receive_caps(
             }
         }
     }
+
     Ok(caps)
 }
 

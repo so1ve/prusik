@@ -6,7 +6,7 @@ use prusik_types::{ObjectKind, Oid};
 
 use crate::error::ReadsError;
 use crate::history::BudgetTracker;
-use crate::objects::{EntryKind, MAX_TREE_DEPTH};
+use crate::objects::{EntryKind, MAX_TREE_DEPTH, TreeEntry};
 use crate::wire::{LanguageOut, LanguagesOut, ListLanguagesParams};
 use crate::{GitReadEngine, dedup_oids};
 
@@ -284,6 +284,13 @@ fn tally_language(
     *total_files += 1;
 }
 
+struct LanguageScan {
+    budget: BudgetTracker,
+    sizes: HashMap<&'static str, u64>,
+    total_files: usize,
+    pending_files: Vec<(String, Oid)>,
+}
+
 impl GitReadEngine {
     /// Computes repository language byte and file counts at `ref` using
     /// `gengo-language` (`org.tangled.git.listLanguages`).
@@ -299,98 +306,42 @@ impl GitReadEngine {
 
         let commit_oid = self.resolve_commit(params.refspec.as_deref()).await?;
         let root_tree = self.commit_tree(commit_oid).await?;
-        let format = root_tree.format();
 
-        let mut budget = BudgetTracker::new(
-            self.clock.clone(),
-            self.budgets.language_timeout_micros,
-            self.budgets.max_language_files,
-        );
-
-        let mut sizes: HashMap<&'static str, u64> = HashMap::new();
-        let mut total_files: usize = 0;
+        let mut scan = LanguageScan {
+            budget: BudgetTracker::new(
+                self.clock.clone(),
+                self.budgets.language_timeout_micros,
+                self.budgets.max_language_files,
+            ),
+            sizes: HashMap::new(),
+            total_files: 0,
+            pending_files: Vec::new(),
+        };
 
         let mut level: Vec<(String, Oid)> = vec![(String::new(), root_tree)];
         let mut depth = 0usize;
-        let mut pending_files: Vec<(String, Oid)> = Vec::new();
 
-        while !level.is_empty() && depth <= MAX_TREE_DEPTH && !budget.is_exhausted() {
+        while !level.is_empty() && depth <= MAX_TREE_DEPTH && !scan.budget.is_exhausted() {
             let mut next_level: Vec<(String, Oid)> = Vec::new();
-
             for tree_chunk in level.chunks(LANG_TREE_BATCH) {
-                if budget.is_exhausted() {
+                if scan.budget.is_exhausted() {
                     break;
                 }
-                let tree_oids: Vec<Oid> = dedup_oids(
-                    &tree_chunk
-                        .iter()
-                        .map(|(_, oid)| *oid)
-                        .filter(|&oid| oid != format.empty_tree())
-                        .collect::<Vec<_>>(),
-                );
-                let loaded_trees = self.load_trees_batch(&tree_oids).await?;
-
-                for (dir, tree_oid) in tree_chunk {
-                    if budget.is_exhausted() {
-                        break;
-                    }
-                    if *tree_oid == format.empty_tree() {
-                        continue;
-                    }
-                    let tree = loaded_trees
-                        .get(tree_oid)
-                        .expect("validated in load_trees_batch");
-                    for entry in &tree.entries {
-                        if budget.is_exhausted() {
-                            break;
-                        }
-                        let path = if dir.is_empty() {
-                            entry.name.clone()
-                        } else {
-                            format!("{dir}/{}", entry.name)
-                        };
-                        match entry.kind {
-                            EntryKind::Tree => {
-                                if !is_vendor_dir(&path) && !is_dotfile(&path) {
-                                    next_level.push((path, entry.oid));
-                                }
-                            }
-                            EntryKind::Blob | EntryKind::BlobExecutable => {
-                                if is_skipped_path(&path) {
-                                    continue;
-                                }
-                                if !budget.tick() {
-                                    break;
-                                }
-                                pending_files.push((path, entry.oid));
-                                if pending_files.len() >= LANG_FILE_BATCH {
-                                    let batch = std::mem::take(&mut pending_files);
-                                    self.flush_language_batch(
-                                        &batch,
-                                        &budget,
-                                        &mut sizes,
-                                        &mut total_files,
-                                    )
-                                    .await?;
-                                }
-                            }
-                            EntryKind::Link | EntryKind::Commit => {}
-                        }
-                    }
-                }
+                self.scan_language_tree_chunk(tree_chunk, &mut next_level, &mut scan)
+                    .await?;
             }
-
             level = next_level;
             depth += 1;
         }
 
-        if !pending_files.is_empty() && !budget.is_timed_out() {
-            self.flush_language_batch(&pending_files, &budget, &mut sizes, &mut total_files)
-                .await?;
+        if !scan.pending_files.is_empty() && !scan.budget.is_timed_out() {
+            let remaining = std::mem::take(&mut scan.pending_files);
+            self.flush_language_batch(&remaining, &mut scan).await?;
         }
 
-        let total_size: u64 = sizes.values().copied().sum();
-        let mut languages: Vec<LanguageOut> = sizes
+        let total_size: u64 = scan.sizes.values().copied().sum();
+        let mut languages: Vec<LanguageOut> = scan
+            .sizes
             .into_iter()
             .filter(|&(_, size)| size > 0)
             .map(|(name, size)| LanguageOut {
@@ -405,18 +356,79 @@ impl GitReadEngine {
             refspec: params.refspec.unwrap_or_default(),
             languages,
             total_size: (total_size > 0).then_some(total_size),
-            total_files: (total_size > 0).then_some(total_files as i64),
+            total_files: (total_size > 0).then_some(scan.total_files as i64),
         })
+    }
+
+    async fn scan_language_tree_chunk(
+        &self,
+        tree_chunk: &[(String, Oid)],
+        next_level: &mut Vec<(String, Oid)>,
+        scan: &mut LanguageScan,
+    ) -> Result<(), ReadsError> {
+        let chunk_oids: Vec<Oid> = tree_chunk.iter().map(|(_, oid)| *oid).collect();
+        let loaded_trees = self.load_trees_batch(&chunk_oids).await?;
+
+        for ((dir, _), (_, tree)) in tree_chunk.iter().zip(loaded_trees) {
+            if scan.budget.is_exhausted() {
+                break;
+            }
+            self.scan_language_tree_entries(dir, &tree.entries, next_level, scan)
+                .await?;
+        }
+
+        Ok(())
+    }
+
+    async fn scan_language_tree_entries(
+        &self,
+        dir: &str,
+        entries: &[TreeEntry],
+        next_level: &mut Vec<(String, Oid)>,
+        scan: &mut LanguageScan,
+    ) -> Result<(), ReadsError> {
+        for entry in entries {
+            if scan.budget.is_exhausted() {
+                break;
+            }
+            let path = if dir.is_empty() {
+                entry.name.clone()
+            } else {
+                format!("{dir}/{}", entry.name)
+            };
+
+            match entry.kind {
+                EntryKind::Tree => {
+                    if !is_vendor_dir(&path) && !is_dotfile(&path) {
+                        next_level.push((path, entry.oid));
+                    }
+                }
+                EntryKind::Blob | EntryKind::BlobExecutable => {
+                    if is_skipped_path(&path) {
+                        continue;
+                    }
+                    if !scan.budget.tick() {
+                        break;
+                    }
+                    scan.pending_files.push((path, entry.oid));
+                    if scan.pending_files.len() >= LANG_FILE_BATCH {
+                        let batch = std::mem::take(&mut scan.pending_files);
+                        self.flush_language_batch(&batch, scan).await?;
+                    }
+                }
+                EntryKind::Link | EntryKind::Commit => {}
+            }
+        }
+
+        Ok(())
     }
 
     async fn flush_language_batch(
         &self,
         batch: &[(String, Oid)],
-        budget: &BudgetTracker,
-        sizes: &mut HashMap<&'static str, u64>,
-        total_files: &mut usize,
+        scan: &mut LanguageScan,
     ) -> Result<(), ReadsError> {
-        if batch.is_empty() || budget.is_timed_out() {
+        if batch.is_empty() || scan.budget.is_timed_out() {
             return Ok(());
         }
 
@@ -433,12 +445,37 @@ impl GitReadEngine {
             }
         }
 
-        let mut samples: HashMap<Oid, Bytes> = HashMap::with_capacity(to_read.len());
-        let mut idx = 0usize;
-        while idx < to_read.len() {
-            if budget.is_timed_out() {
-                break;
+        let samples = self.read_language_samples(&to_read, &scan.budget).await?;
+
+        for (path, oid) in batch {
+            let Some(&(ObjectKind::Blob, size)) = headers.get(oid) else {
+                continue;
+            };
+            if size == 0 {
+                continue;
             }
+            if size <= CONTENT_SIZE_LIMIT {
+                let Some(bytes) = samples.get(oid) else {
+                    continue;
+                };
+                tally_language(path, size, bytes, &mut scan.sizes, &mut scan.total_files);
+            } else {
+                tally_language(path, size, &[], &mut scan.sizes, &mut scan.total_files);
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn read_language_samples(
+        &self,
+        to_read: &[(Oid, u64)],
+        budget: &BudgetTracker,
+    ) -> Result<HashMap<Oid, Bytes>, ReadsError> {
+        let mut samples = HashMap::with_capacity(to_read.len());
+        let mut idx = 0usize;
+
+        while idx < to_read.len() && !budget.is_timed_out() {
             let mut chunk_oids = Vec::new();
             let mut chunk_bytes = 0u64;
             while idx < to_read.len() {
@@ -453,6 +490,7 @@ impl GitReadEngine {
                 chunk_bytes = chunk_bytes.saturating_add(size);
                 idx += 1;
             }
+
             let raw = self
                 .objects
                 .read_batch(&chunk_oids, CONTENT_SIZE_LIMIT)
@@ -464,23 +502,6 @@ impl GitReadEngine {
             }
         }
 
-        for (path, oid) in batch {
-            let Some(&(ObjectKind::Blob, size)) = headers.get(oid) else {
-                continue;
-            };
-            if size == 0 {
-                continue;
-            }
-            if size <= CONTENT_SIZE_LIMIT {
-                let Some(bytes) = samples.get(oid) else {
-                    continue;
-                };
-                tally_language(path, size, bytes, sizes, total_files);
-            } else {
-                tally_language(path, size, &[], sizes, total_files);
-            }
-        }
-
-        Ok(())
+        Ok(samples)
     }
 }

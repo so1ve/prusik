@@ -16,8 +16,7 @@ use prusik_types::{RecordCollection, WireError};
 
 pub type SocialResult<T> = Result<T, WireError>;
 
-// ── Tangled 1.0 collection NSIDs
-// ──────────────────────────────────────────────
+// Tangled 1.0 collection NSIDs
 
 pub const MANIFEST_COLLECTION: &str = "org.tangled.repo.manifest";
 pub const GIT_REFS_COLLECTION: &str = "org.tangled.git.refs";
@@ -33,8 +32,7 @@ pub const INDEXER_BLOCKS_COLLECTION: &str = "org.tangled.space.indexer.blocks";
 
 pub const SELF_RKEY: &str = "self";
 
-// ── Tangled 1.0 lexicon $type identifiers
-// ─────────────────────────────────────
+// Tangled 1.0 lexicon $type identifiers
 
 pub const MANIFEST_DECLARATION_TYPE: &str = "org.tangled.repo.manifest#declaration";
 pub const SOURCE_TANGLED_TYPE: &str = "org.tangled.repo.defs#sourceTangled";
@@ -51,21 +49,10 @@ pub const LABEL_TOKEN_TYPE: &str = "org.tangled.label.defs#labelToken";
 pub const PATCH_SOURCE_TYPE: &str = "org.tangled.review.patch#source";
 pub const STRONG_REF_TYPE: &str = "com.atproto.repo.strongRef";
 
-// ── XRPC procedure NSIDs
-// ──────────────────────────────────────────────────────
-
-pub const CREATE_RECORD_NSID: &str = "com.atproto.repo.createRecord";
-pub const PUT_RECORD_NSID: &str = "com.atproto.repo.putRecord";
-pub const DELETE_RECORD_NSID: &str = "com.atproto.repo.deleteRecord";
-pub const UPLOAD_BLOB_NSID: &str = "com.atproto.repo.uploadBlob";
-pub const SUBMIT_PATCH_NSID: &str = "org.tangled.review.submitPatch";
-pub const LIST_RECORD_VERSIONS_NSID: &str = "org.tangled.repo.listRecordVersions";
-
 /// Standard guidance appended to contribution-policy denials.
 pub const REMEDY: &str = "Please ask the repo owner to add you as a collaborator, or to open the contribution policy to members or anyone, thanks.";
 
-// ── Typed RecordCollection helpers
-// ────────────────────────────────────────────
+// Typed RecordCollection helpers
 
 macro_rules! collection_fn {
     ($fn_name:ident, $const_name:ident) => {
@@ -120,11 +107,11 @@ pub use patch::{
 };
 pub use records::{
     ArtifactDraft, ArtifactRecord, CollaboratorRecord, CommentDraft, CommentRecord,
-    DEFAULT_INDEXER_READ_LXMS, INDEXER_READ_LXMS, IndexerAllowDraft, IndexerAllowRecord,
-    IndexerBlocksDraft, IndexerBlocksRecord, LabelColor, LabelDefDraft, LabelDefRecord, LabelName,
-    LabelToken, MAX_INDEXER_TTL_SECS, MIN_INDEXER_TTL_SECS, ManifestEffects, ManifestMeta,
-    ManifestRecord, ManifestSource, ManifestUpdateInput, MarkdownMarkup, Mention, MentionRef,
-    ReactionDraft, ReactionKind, ReactionRecord, StrongRef, TargetBranch, TicketDraft,
-    TicketRecord, TicketState, decode_indexer_blocks, is_indexer_read_lxm,
+    IndexerAllowDraft, IndexerAllowRecord, IndexerBlocksDraft, IndexerBlocksRecord, LabelColor,
+    LabelDefDraft, LabelDefRecord, LabelName, LabelToken, MAX_INDEXER_TTL_SECS,
+    MIN_INDEXER_TTL_SECS, ManifestEffects, ManifestMeta, ManifestRecord, ManifestSource,
+    ManifestUpdateInput, MarkdownMarkup, Mention, MentionRef, ReactionDraft, ReactionKind,
+    ReactionRecord, StrongRef, TargetBranch, TicketDraft, TicketRecord, TicketState,
+    decode_indexer_blocks,
 };
 pub use refs::{RefsRecord, encode_refs_bytes};

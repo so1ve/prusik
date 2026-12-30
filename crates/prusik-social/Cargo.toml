@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 bytes.workspace = true
 prusik-ports.workspace = true
+prusik-protocol.workspace = true
 prusik-types.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true

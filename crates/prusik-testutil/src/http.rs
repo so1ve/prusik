@@ -3,7 +3,7 @@ use std::sync::Mutex;
 
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
-use prusik_ports::{BoxFuture, HttpClient, HttpRequest, HttpResponse, PortError};
+use prusik_ports::{HttpClient, HttpRequest, HttpResponse, PortError, portable_async_trait};
 use serde_json::{Value, json};
 
 type MockHttpHandler =
@@ -117,8 +117,9 @@ impl MockHttpClient {
     }
 }
 
+#[portable_async_trait]
 impl HttpClient for MockHttpClient {
-    fn execute<'a>(&'a self, req: HttpRequest) -> BoxFuture<'a, Result<HttpResponse, PortError>> {
+    async fn execute(&self, req: HttpRequest) -> Result<HttpResponse, PortError> {
         self.recorded.lock().unwrap().push(req.clone());
         if let Some(res) = self
             .handler
@@ -127,19 +128,17 @@ impl HttpClient for MockHttpClient {
             .as_ref()
             .and_then(|handler| handler(&req))
         {
-            return Box::pin(async move { res });
+            return res;
         }
 
         if let Some(resp) = self.resolve_did_doc(&req) {
-            return Box::pin(async move { Ok(resp) });
+            return Ok(resp);
         }
 
-        Box::pin(async {
-            Ok(HttpResponse {
-                status: StatusCode::NOT_FOUND,
-                headers: HeaderMap::new(),
-                body: Bytes::new(),
-            })
+        Ok(HttpResponse {
+            status: StatusCode::NOT_FOUND,
+            headers: HeaderMap::new(),
+            body: Bytes::new(),
         })
     }
 }

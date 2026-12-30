@@ -25,6 +25,7 @@ pub fn encode_ref_component(raw: &str) -> String {
             other => out.push(other),
         }
     }
+
     out
 }
 
@@ -63,6 +64,7 @@ pub fn patch_keep_refs(
     if head != base {
         pins.push((patch_keep_ref(repo, rkey, head)?, head));
     }
+
     Ok(pins)
 }
 
@@ -107,6 +109,7 @@ impl SubmitPatchDraft {
                 head.format()
             )));
         }
+
         Ok(ValidatedSubmitPatch {
             ticket: self.ticket,
             base,
@@ -171,6 +174,7 @@ impl PatchRecord {
         })?;
         let address = RecordAddress::new(patch_collection(), rkey)
             .map_err(|err| WireError::internal(err.to_string()))?;
+
         Ok((address, body, cid))
     }
 }
@@ -185,6 +189,7 @@ impl Serialize for PatchRecord {
             branch: &'a BranchName,
         }
         #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
         struct PatchEncoding<'a> {
             #[serde(rename = "$type")]
             record_type: &'static str,
@@ -193,7 +198,6 @@ impl Serialize for PatchRecord {
             head: OidEncoding<'a>,
             #[serde(skip_serializing_if = "Option::is_none")]
             source: Option<PatchSourceEncoding<'a>>,
-            #[serde(rename = "createdAt")]
             created_at: &'a str,
             #[serde(rename = "x-tngl-editor")]
             editor: &'a AccountDid,

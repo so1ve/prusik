@@ -17,7 +17,7 @@ use crate::{
     SocialResult, comment_collection, patch_collection, ticket_collection,
 };
 
-// ── org.tangled.feed.comment ────────────────────────────────────────────────
+// org.tangled.feed.comment
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,17 +29,17 @@ struct CommitEmbedIn {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct CommentIn {
     #[serde(rename = "$type", default)]
     kind: Option<String>,
     subject: StrongRefIn,
-    #[serde(rename = "replyTo", default)]
+    #[serde(default)]
     reply_to: Option<StrongRefIn>,
     body: MarkupIn,
     #[serde(default)]
     embed: Option<CommitEmbedIn>,
-    #[serde(rename = "createdAt", default)]
+    #[serde(default)]
     _created_at: Option<IgnoredAny>,
     #[serde(rename = "x-tngl-editor", default)]
     _editor: Option<IgnoredAny>,
@@ -80,6 +80,7 @@ impl CommentDraft {
                 embed.commit.validate()
             })
             .transpose()?;
+
         Ok(Self {
             subject,
             reply_to,
@@ -138,14 +139,14 @@ impl Serialize for CommentRecord {
             commit: OidEncoding<'a>,
         }
         #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
         struct CommentEncoding<'a> {
             #[serde(rename = "$type")]
             record_type: &'static str,
             subject: StrongRefEncoding,
             body: MarkdownEncoding<'a>,
-            #[serde(rename = "createdAt")]
             created_at: &'a str,
-            #[serde(rename = "replyTo", skip_serializing_if = "Option::is_none")]
+            #[serde(skip_serializing_if = "Option::is_none")]
             reply_to: Option<StrongRefEncoding>,
             #[serde(skip_serializing_if = "Option::is_none")]
             embed: Option<CommitEmbedEncoding<'a>>,
@@ -180,7 +181,7 @@ impl Serialize for CommentRecord {
     }
 }
 
-// ── org.tangled.feed.reaction ───────────────────────────────────────────────
+// org.tangled.feed.reaction
 
 /// Validated reaction value: non-empty, `<= 1` extended grapheme cluster, `<=
 /// 64` bytes.
@@ -201,6 +202,7 @@ impl ReactionKind {
                 "reaction {value:?} is longer than one grapheme"
             )));
         }
+
         Ok(Self(value))
     }
 
@@ -217,13 +219,13 @@ impl<'de> Deserialize<'de> for ReactionKind {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct ReactionIn {
     #[serde(rename = "$type", default)]
     kind: Option<String>,
     subject: StrongRefIn,
     reaction: ReactionKind,
-    #[serde(rename = "createdAt", default)]
+    #[serde(default)]
     _created_at: Option<IgnoredAny>,
 }
 
@@ -239,6 +241,7 @@ impl ReactionDraft {
         let raw: ReactionIn = decode_record(value, REACTION_COLLECTION)?;
         kind_matches(raw.kind.as_deref(), REACTION_COLLECTION)?;
         let subject = StrongRef::parse_in(raw.subject, repo, "subject", &[])?;
+
         Ok(Self {
             subject,
             reaction: raw.reaction,
@@ -280,12 +283,12 @@ impl ReactionRecord {
 impl Serialize for ReactionRecord {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
         struct Raw<'a> {
             #[serde(rename = "$type")]
             record_type: &'static str,
             subject: StrongRefEncoding,
             reaction: &'a ReactionKind,
-            #[serde(rename = "createdAt")]
             created_at: &'a str,
             #[serde(rename = "x-tngl-editor")]
             editor: &'a AccountDid,

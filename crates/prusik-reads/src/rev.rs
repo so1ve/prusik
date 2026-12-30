@@ -210,6 +210,7 @@ impl GitReadEngine {
             .await
             .map_err(|err| err.map_domain_miss(|| ReadsError::BranchNotFound))?;
         let total_commits = self.count_reachable_commits(tip).await?;
+
         Ok(BranchOut {
             name: branch,
             hash: target,
@@ -271,7 +272,8 @@ impl GitReadEngine {
             .await?
             .into_iter()
             .next()
-            .expect("single tag input yields single output");
+            .ok_or(ReadsError::RefNotFound)?;
+
         Ok(info)
     }
 
@@ -310,6 +312,7 @@ impl GitReadEngine {
         {
             return Err(ReadsError::RefNotFound);
         }
+
         Ok(commit)
     }
 
@@ -335,6 +338,7 @@ impl GitReadEngine {
             current = next;
             remaining_steps = rem;
         }
+
         Ok((current, origin))
     }
 
@@ -432,6 +436,7 @@ impl GitReadEngine {
                     .await?
                     .ok_or(ReadsError::RefNotFound)?;
             }
+
             return Ok((commit, rem));
         }
 
@@ -487,6 +492,7 @@ impl GitReadEngine {
                     .commit_parent(commit, n - 1)
                     .await?
                     .ok_or(ReadsError::RefNotFound)?;
+
                 Ok((parent, rem))
             }
         }
@@ -497,6 +503,7 @@ impl GitReadEngine {
         let Some(&parent) = parents.get(index) else {
             return Ok(None);
         };
+
         Ok(matches!(
             self.objects.header(&parent).await?,
             Some((ObjectKind::Commit, _))
@@ -609,58 +616,73 @@ impl GitReadEngine {
             }
         }
 
-        if !pending_tags.is_empty() {
-            let mut loaded = HashMap::new();
-            for _ in 0..MAX_TAG_DEPTH {
-                if pending_tags.is_empty() {
-                    break;
-                }
-                let needed: Vec<Oid> = dedup_oids(
-                    &pending_tags
-                        .iter()
-                        .map(|(oid, _)| *oid)
-                        .filter(|oid| !loaded.contains_key(oid))
-                        .collect::<Vec<_>>(),
-                );
-                if !needed.is_empty() {
-                    let more = self
-                        .objects
-                        .read_batch(&needed, crate::MAX_METADATA_OBJECT_BYTES)
-                        .await?;
-                    loaded.extend(more);
-                }
-
-                let mut next_tags = Vec::new();
-                for (oid, expected) in pending_tags {
-                    let Some((kind, bytes)) = loaded.get(&oid) else {
-                        continue;
-                    };
-                    if let Some(want) = expected
-                        && *kind != want
-                    {
-                        continue;
-                    }
-                    match *kind {
-                        ObjectKind::Commit => {
-                            if oid == target {
-                                return Ok(true);
-                            }
-                            starts.push(oid);
-                        }
-                        ObjectKind::Tag => {
-                            let tag = parse_tag(oid.format(), bytes)?;
-                            if matches!(tag.target_kind, ObjectKind::Commit | ObjectKind::Tag) {
-                                next_tags.push((tag.target, Some(tag.target_kind)));
-                            }
-                        }
-                        ObjectKind::Tree | ObjectKind::Blob => {}
-                    }
-                }
-                pending_tags = next_tags;
-            }
+        if !pending_tags.is_empty()
+            && self
+                .peel_public_tag_starts(pending_tags, target, &mut starts)
+                .await?
+        {
+            return Ok(true);
         }
 
         self.is_reachable_from(&starts, target).await
+    }
+
+    async fn peel_public_tag_starts(
+        &self,
+        mut pending_tags: Vec<(Oid, Option<ObjectKind>)>,
+        target: Oid,
+        starts: &mut Vec<Oid>,
+    ) -> Result<bool, ReadsError> {
+        let mut loaded = HashMap::new();
+        for _ in 0..MAX_TAG_DEPTH {
+            if pending_tags.is_empty() {
+                break;
+            }
+            let needed: Vec<Oid> = dedup_oids(
+                &pending_tags
+                    .iter()
+                    .map(|(oid, _)| *oid)
+                    .filter(|oid| !loaded.contains_key(oid))
+                    .collect::<Vec<_>>(),
+            );
+            if !needed.is_empty() {
+                let more = self
+                    .objects
+                    .read_batch(&needed, crate::MAX_METADATA_OBJECT_BYTES)
+                    .await?;
+                loaded.extend(more);
+            }
+
+            let mut next_tags = Vec::new();
+            for (oid, expected) in pending_tags {
+                let Some((kind, bytes)) = loaded.get(&oid) else {
+                    continue;
+                };
+                if let Some(want) = expected
+                    && *kind != want
+                {
+                    continue;
+                }
+                match *kind {
+                    ObjectKind::Commit => {
+                        if oid == target {
+                            return Ok(true);
+                        }
+                        starts.push(oid);
+                    }
+                    ObjectKind::Tag => {
+                        let tag = parse_tag(oid.format(), bytes)?;
+                        if matches!(tag.target_kind, ObjectKind::Commit | ObjectKind::Tag) {
+                            next_tags.push((tag.target, Some(tag.target_kind)));
+                        }
+                    }
+                    ObjectKind::Tree | ObjectKind::Blob => {}
+                }
+            }
+            pending_tags = next_tags;
+        }
+
+        Ok(false)
     }
 
     pub(crate) async fn is_reachable_from(
@@ -702,11 +724,11 @@ impl GitReadEngine {
                 .collect();
             if !still_missing.is_empty() {
                 let commits = self.load_commits_batch(&still_missing).await?;
-                for (oid, commit) in commits {
+                for commit in commits {
                     if commit.parents.contains(&target) {
                         return Ok(true);
                     }
-                    parents_map.insert(oid, commit.parents);
+                    parents_map.insert(commit.id, commit.parents);
                 }
             }
 
@@ -754,8 +776,8 @@ impl GitReadEngine {
                 .collect();
             if !still_missing.is_empty() {
                 let commits = self.load_commits_batch(&still_missing).await?;
-                for (oid, commit) in commits {
-                    parents_map.insert(oid, commit.parents);
+                for commit in commits {
+                    parents_map.insert(commit.id, commit.parents);
                 }
             }
 
@@ -829,6 +851,7 @@ impl GitReadEngine {
                     } else {
                         Some((target, tag.message.clone(), SignatureOut::zero()))
                     };
+
                     slots.push(TagSlot::Annotated {
                         name,
                         target,
@@ -840,6 +863,7 @@ impl GitReadEngine {
                         peeled,
                     });
                 }
+
                 ObjectKind::Commit => {
                     let commit = parse_commit(target, bytes)?;
                     let created_at = commit.committer.time;
@@ -854,6 +878,7 @@ impl GitReadEngine {
                         },
                     ));
                 }
+
                 _ => {
                     slots.push(TagSlot::Resolved(
                         UnixSeconds::new(0),
@@ -972,6 +997,7 @@ impl GitReadEngine {
                 }
             })
             .collect();
+
         Ok(out)
     }
 }

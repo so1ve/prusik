@@ -92,6 +92,7 @@ impl Bookmark {
             .map_err(|_| stale_cursor_err())?;
         let last = Oid::from_hex(parts.next().ok_or_else(stale_cursor_err)?)
             .map_err(|_| stale_cursor_err())?;
+
         Ok(Self {
             start,
             visits,
@@ -254,6 +255,7 @@ impl HistoryCache {
                 );
             }
         }
+
         Ok(())
     }
 
@@ -284,9 +286,9 @@ impl HistoryCache {
             if self.commits.len().saturating_add(loaded.len()) > self.max_entries {
                 self.commits.clear();
             }
-            for (oid, commit) in loaded {
+            for commit in loaded {
                 self.commits.insert(
-                    oid,
+                    commit.id,
                     CommitLite {
                         tree: commit.tree,
                         parents: commit.parents,
@@ -295,6 +297,7 @@ impl HistoryCache {
                 );
             }
         }
+
         Ok(())
     }
 
@@ -307,7 +310,11 @@ impl HistoryCache {
             return Ok(cached.clone());
         }
         self.ensure_commits(engine, &[oid]).await?;
-        Ok(self.commits.get(&oid).expect("just inserted").clone())
+
+        self.commits
+            .get(&oid)
+            .cloned()
+            .ok_or(ReadsError::ObjectNotFound(oid))
     }
 
     pub async fn ensure_trees(
@@ -330,6 +337,7 @@ impl HistoryCache {
             self.trees.clear();
         }
         self.trees.extend(loaded);
+
         Ok(())
     }
 
@@ -345,7 +353,8 @@ impl HistoryCache {
         if !self.trees.contains_key(&oid) {
             self.ensure_trees(engine, &[oid]).await?;
         }
-        Ok(self.trees.get(&oid).expect("just inserted"))
+
+        self.trees.get(&oid).ok_or(ReadsError::ObjectNotFound(oid))
     }
 
     pub async fn resolve_dir(
@@ -384,6 +393,7 @@ impl HistoryCache {
             self.dir_resolutions.clear();
         }
         self.dir_resolutions.insert(root, resolved);
+
         Ok(resolved)
     }
 }
@@ -468,7 +478,54 @@ impl<'a> PathLogWalker<'a> {
                 }
             }
         }
+
         Ok(touched)
+    }
+
+    fn cached_entry_in_dir(&self, dir_oid: Option<Oid>) -> Option<TreeEntry> {
+        dir_oid.and_then(|oid| {
+            self.cache
+                .cached_tree(&oid)
+                .and_then(|tree| find_entry_in_tree(tree, self.entry_name))
+                .cloned()
+        })
+    }
+
+    async fn is_parent_treesame(
+        &mut self,
+        engine: &GitReadEngine,
+        lite_tree: Oid,
+        here_dir: Option<Oid>,
+        parent_tree: Oid,
+        here_entry_loaded: &mut Option<Option<TreeEntry>>,
+    ) -> Result<bool, ReadsError> {
+        if parent_tree == lite_tree {
+            return Ok(true);
+        }
+        let there_dir = self
+            .cache
+            .resolve_dir(engine, parent_tree, self.dir.as_ref())
+            .await?;
+        if here_dir == there_dir {
+            return Ok(true);
+        }
+
+        let mut to_load = Vec::with_capacity(2);
+        if here_entry_loaded.is_none()
+            && let Some(oid) = here_dir
+        {
+            to_load.push(oid);
+        }
+        if let Some(oid) = there_dir {
+            to_load.push(oid);
+        }
+        self.cache.ensure_trees(engine, &to_load).await?;
+
+        let here_entry =
+            here_entry_loaded.get_or_insert_with(|| self.cached_entry_in_dir(here_dir));
+        let there_entry = self.cached_entry_in_dir(there_dir);
+
+        Ok(*here_entry == there_entry)
     }
 
     /// Compares `entry_name` in `dir` against each parent of `lite` (TREESAME
@@ -503,43 +560,15 @@ impl<'a> PathLogWalker<'a> {
 
         for &parent_oid in &lite.parents {
             let parent_lite = self.cache.commit_lite(engine, parent_oid).await?;
-            let is_same = if parent_lite.tree == lite.tree {
-                true
-            } else {
-                let there_dir = self
-                    .cache
-                    .resolve_dir(engine, parent_lite.tree, self.dir.as_ref())
-                    .await?;
-                if here_dir == there_dir {
-                    true
-                } else {
-                    let mut to_load = Vec::with_capacity(2);
-                    if here_entry_loaded.is_none()
-                        && let Some(oid) = here_dir
-                    {
-                        to_load.push(oid);
-                    }
-                    if let Some(oid) = there_dir {
-                        to_load.push(oid);
-                    }
-                    self.cache.ensure_trees(engine, &to_load).await?;
-                    if here_entry_loaded.is_none() {
-                        here_entry_loaded = Some(here_dir.and_then(|oid| {
-                            self.cache
-                                .cached_tree(&oid)
-                                .and_then(|t| find_entry_in_tree(t, self.entry_name))
-                                .cloned()
-                        }));
-                    }
-                    let there_entry = there_dir.and_then(|oid| {
-                        self.cache
-                            .cached_tree(&oid)
-                            .and_then(|t| find_entry_in_tree(t, self.entry_name))
-                            .cloned()
-                    });
-                    here_entry_loaded.as_ref().expect("just loaded") == &there_entry
-                }
-            };
+            let is_same = self
+                .is_parent_treesame(
+                    engine,
+                    lite.tree,
+                    here_dir,
+                    parent_lite.tree,
+                    &mut here_entry_loaded,
+                )
+                .await?;
             if is_same {
                 if self.seen.insert(parent_oid) {
                     self.arrival += 1;
@@ -772,6 +801,7 @@ impl GitReadEngine {
                 same.insert(idx);
             }
         }
+
         Ok(same)
     }
 
@@ -854,13 +884,11 @@ impl GitReadEngine {
                 .map(|row| row.oid)
                 .collect();
             let loaded = self.load_commits_batch(&page_oids).await?;
-            let commits: Vec<CommitOut> = page_oids
-                .iter()
-                .map(|oid| CommitOut::of(loaded.get(oid).expect("validated in load_commits_batch")))
-                .collect();
+            let commits: Vec<CommitOut> = loaded.iter().map(CommitOut::of).collect();
             let next_cursor = has_more
                 .then(|| commits.last().map(|c| c.hash.to_hex()))
                 .flatten();
+
             return Ok(ListCommitsOut {
                 commits,
                 cursor: next_cursor,
@@ -939,10 +967,7 @@ impl GitReadEngine {
         let has_more = collected.len() > limit;
         let page_oids: Vec<Oid> = collected.into_iter().take(limit).collect();
         let loaded = self.load_commits_batch(&page_oids).await?;
-        let commits: Vec<CommitOut> = page_oids
-            .iter()
-            .map(|oid| CommitOut::of(loaded.get(oid).expect("validated in load_commits_batch")))
-            .collect();
+        let commits: Vec<CommitOut> = loaded.iter().map(CommitOut::of).collect();
         let next_cursor = has_more
             .then(|| commits.last().map(|c| c.hash.to_hex()))
             .flatten();
@@ -1019,10 +1044,7 @@ impl GitReadEngine {
         }
 
         let loaded = self.load_commits_batch(&commit_oids).await?;
-        let commits: Vec<CommitOut> = commit_oids
-            .iter()
-            .map(|oid| CommitOut::of(loaded.get(oid).expect("validated in load_commits_batch")))
-            .collect();
+        let commits: Vec<CommitOut> = loaded.iter().map(CommitOut::of).collect();
 
         Ok(ListCommitsOut {
             commits,

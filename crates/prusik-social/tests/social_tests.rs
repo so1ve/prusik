@@ -29,7 +29,7 @@ use prusik_types::{
 };
 use serde_json::{Value, json};
 
-// ── Shared test fixtures ─────────────────────────────────────────────────────
+// Shared test fixtures
 
 fn repo_did() -> RepoDid {
     RepoDid::new("did:plc:squid").unwrap()
@@ -219,7 +219,7 @@ impl TestEnv {
     }
 }
 
-// ── 1. Frozen DAG-CBOR byte parity with Tangled 1.0 knot2 ───────────────────
+// Frozen DAG-CBOR byte parity with Tangled 1.0 knot2
 
 #[test]
 fn frozen_dag_cbor_vectors_match_knot2_byte_for_byte() {
@@ -334,7 +334,7 @@ fn frozen_dag_cbor_vectors_match_knot2_byte_for_byte() {
     assert_eq!(sourced_val["source"]["branch"], "feat/kelp");
 }
 
-// ── 2. Manifest rules ────────────────────────────────────────────────────────
+// Manifest rules
 
 #[test]
 fn manifest_enforces_owner_self_rkey_immutable_declaration_and_visibility() {
@@ -489,7 +489,7 @@ fn manifest_enforces_owner_self_rkey_immutable_declaration_and_visibility() {
     });
 }
 
-// ── 3. org.tangled.git.refs encoding ─────────────────────────────────────────
+// org.tangled.git.refs encoding
 
 #[test]
 fn git_refs_encode_filters_internal_supports_sha1_sha256_and_blocks_direct_writes() {
@@ -531,7 +531,7 @@ fn git_refs_encode_filters_internal_supports_sha1_sha256_and_blocks_direct_write
     });
 }
 
-// ── 4. Collaborator grants ───────────────────────────────────────────────────
+// Collaborator grants
 
 #[test]
 fn collaborator_owner_only_and_rejects_self() {
@@ -596,7 +596,7 @@ fn collaborator_owner_only_and_rejects_self() {
     });
 }
 
-// ── 5. Label definitions & retired slugs ─────────────────────────────────────
+// Label definitions & retired slugs
 
 #[test]
 fn label_def_normalizes_color_allows_collaborators_and_retires_erased_slug() {
@@ -674,7 +674,7 @@ fn label_def_normalizes_color_allows_collaborators_and_retires_erased_slug() {
     });
 }
 
-// ── 6. Tickets, Comments, Reactions, swapRecord, swapCommit ──────────────────
+// Tickets, Comments, Reactions, swapRecord, swapCommit
 
 #[test]
 fn ticket_lifecycle_labels_branches_assignees_and_swap_errors() {
@@ -1092,7 +1092,7 @@ fn comment_immutability_and_reaction_idempotency() {
     });
 }
 
-// ── 7. Patch keep_ref, submitPatch & batched commit-graph ancestry ───────────
+// Patch keep_ref, submitPatch & batched commit-graph ancestry
 
 #[test]
 fn keep_ref_encoding_submit_patch_and_batched_ancestry() {
@@ -1264,7 +1264,7 @@ fn keep_ref_encoding_submit_patch_and_batched_ancestry() {
     });
 }
 
-// ── 8. Blob MIME sniffing (incl. ISO BMFF), HTML rejection & admission ───────
+// Blob MIME sniffing (incl. ISO BMFF), HTML rejection & admission
 
 #[test]
 fn sniff_bmff_detects_avif_heic_heif_and_64bit_boxes() {
@@ -1498,7 +1498,7 @@ fn blob_sniffing_html_rejection_and_admission_verifier() {
     });
 }
 
-// ── 9. ACL Opening Matrix ────────────────────────────────────────────────────
+// ACL Opening Matrix
 
 #[test]
 fn acl_opening_matrix() {
@@ -1740,7 +1740,7 @@ fn acl_opening_matrix() {
     }
 }
 
-// ── 10. Private-space indexer allow & blocks records ─────────────────────────
+// Private-space indexer allow & blocks records
 
 #[test]
 fn indexer_allow_and_blocks_validation_cbor_and_write_rules() {

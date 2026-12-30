@@ -62,6 +62,7 @@ impl TargetBranch {
         let branch = BranchName::new(&value).map_err(|err| {
             WireError::invalid_request(format!("target branch isn't a valid branch name: {err}"))
         })?;
+
         Ok(Self(branch))
     }
 
@@ -130,6 +131,7 @@ impl<'de> Deserialize<'de> for LabelToken {
                 "label token `$type` is {kind}, expected {LABEL_TOKEN_TYPE}"
             )));
         }
+
         Ok(Self { key: raw.key })
     }
 }
@@ -157,7 +159,7 @@ enum BodyIn {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct TicketIn {
     #[serde(rename = "$type", default)]
     kind: Option<String>,
@@ -168,15 +170,15 @@ struct TicketIn {
     body: Option<BodyIn>,
     #[serde(default)]
     state: Option<String>,
-    #[serde(rename = "tangledLabels", default)]
+    #[serde(default)]
     tangled_labels: Option<Vec<LabelToken>>,
     #[serde(default)]
     assignees: Option<Vec<AccountDid>>,
-    #[serde(rename = "targetBranch", default)]
+    #[serde(default)]
     target_branch: Option<TargetBranch>,
     #[serde(default)]
     labels: Option<IgnoredAny>,
-    #[serde(rename = "createdAt", default)]
+    #[serde(default)]
     _created_at: Option<IgnoredAny>,
     #[serde(rename = "x-tngl-editor", default)]
     _editor: Option<IgnoredAny>,
@@ -304,6 +306,7 @@ fn validate_title(text: &str) -> SocialResult<()> {
              grapheme limit"
         )));
     }
+
     Ok(())
 }
 
@@ -353,6 +356,7 @@ impl Serialize for TicketRecord {
             text: &'a str,
         }
         #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
         struct TicketEncoding<'a> {
             #[serde(skip_serializing_if = "Option::is_none")]
             body: Option<MarkdownEncoding<'a>>,
@@ -360,13 +364,12 @@ impl Serialize for TicketRecord {
             record_type: &'static str,
             title: InlineTitleEncoding<'a>,
             state: TicketState,
-            #[serde(rename = "tangledLabels", skip_serializing_if = "Option::is_none")]
+            #[serde(skip_serializing_if = "Option::is_none")]
             tangled_labels: &'a Option<Vec<LabelToken>>,
             #[serde(skip_serializing_if = "Option::is_none")]
             assignees: &'a Option<Vec<AccountDid>>,
-            #[serde(rename = "targetBranch", skip_serializing_if = "Option::is_none")]
+            #[serde(skip_serializing_if = "Option::is_none")]
             target_branch: &'a Option<TargetBranch>,
-            #[serde(rename = "createdAt")]
             created_at: &'a str,
             #[serde(rename = "x-tngl-editor")]
             editor: &'a AccountDid,

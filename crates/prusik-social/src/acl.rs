@@ -142,6 +142,7 @@ pub fn authorize(
     if opening.admits(standing, action, is_author) {
         return Ok(());
     }
+
     Err(denial_error(opening, action, collection, standing))
 }
 
@@ -157,6 +158,7 @@ fn denial_error(
         SocialAction::Edit => "edit",
         SocialAction::Erase => "erase",
     };
+
     match (opening, action) {
         (Opening::Ownership, _) => {
             if matches!(collection, MANIFEST_COLLECTION | INDEXER_BLOCKS_COLLECTION) {
@@ -226,6 +228,7 @@ pub(crate) fn reject_swap_commit(swap_commit: Option<&Value>) -> SocialResult<()
             "this knot compares the record version in swapRecord and never the commit in swapCommit",
         ));
     }
+
     Ok(())
 }
 
@@ -267,5 +270,6 @@ pub(crate) fn verify_swap_cid(
             format!("{uri} is at version {current}, not {expected}"),
         ));
     }
+
     Ok(())
 }

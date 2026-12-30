@@ -3,10 +3,10 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::Bytes;
-use futures::stream::{self, StreamExt as _, TryStreamExt as _};
+use futures::stream::{self, StreamExt, TryStreamExt};
 use prusik_ports::{
-    BoxFuture, GitMetaReader, GitObjectReader, ObjectData, ObjectHeader, ObjectStore, PackLocation,
-    PortError,
+    GitMetaReader, GitObjectReader, ObjectData, ObjectHeader, ObjectStore, PackLocation, PortError,
+    portable_async_trait,
 };
 use prusik_types::{ObjectFormat, ObjectKind, Oid, PackLimitExceeded, PackLimits, RepoDid};
 
@@ -118,6 +118,7 @@ async fn fetch_remote_job(
             let Some(bytes) = objects.get(&key).await? else {
                 return Err(GitError::Port(PortError::NotFound(key)));
             };
+
             Ok(RemoteFetchResult::WholePack { pack_id, bytes })
         }
         RemoteFetchJob::Window {
@@ -133,6 +134,7 @@ async fn fetch_remote_job(
                     bytes.len()
                 )));
             }
+
             Ok(RemoteFetchResult::Window {
                 pack_id,
                 window,
@@ -153,6 +155,7 @@ fn inflate_and_apply_delta(
     let data = apply_delta(base_bytes, &delta, limits)?;
     *total_inflated = total_inflated.saturating_add(data.len() as u64);
     limits.check_total_inflated_bytes(*total_inflated)?;
+
     Ok(Bytes::from(data))
 }
 
@@ -257,6 +260,7 @@ impl PackObjectReader {
         }
 
         let guard = self.lock_cache();
+
         Ok(oids
             .iter()
             .map(|oid| guard.locations.get(oid).cloned())
@@ -346,6 +350,7 @@ impl PackObjectReader {
     /// touching object storage.
     pub async fn header(&self, oid: &Oid) -> Result<Option<ObjectHeader>, GitError> {
         let locs = self.lookup_locations(&[*oid]).await?;
+
         Ok(locs
             .into_iter()
             .next()
@@ -361,6 +366,7 @@ impl PackObjectReader {
         for loc in locs.into_iter().flatten() {
             out.insert(loc.oid, (loc.kind, loc.uncompressed_len));
         }
+
         Ok(out)
     }
 
@@ -374,6 +380,7 @@ impl PackObjectReader {
     /// bases succeed.
     pub async fn read(&self, oid: &Oid, max_bytes: u64) -> Result<Option<ObjectData>, GitError> {
         let mut map = self.read_batch_bounded(&[*oid], max_bytes).await?;
+
         Ok(map.remove(oid))
     }
 
@@ -400,6 +407,7 @@ impl PackObjectReader {
                 out.insert(loc.oid, bytes.clone());
             }
         }
+
         Ok(out)
     }
 
@@ -491,9 +499,33 @@ impl PackObjectReader {
 
         // Step 3: Decode and inflate entries, resolving intra-pack OFS_DELTA /
         // REF_DELTA chains strictly against indexed `delta_base` metadata.
+        let resolved = self.resolve_pack_entries(all_locs, &locations, &raw_slices)?;
+
+        let mut out = HashMap::with_capacity(oids.len());
+        for &oid in oids {
+            let Some((kind, data)) = resolved.get(&oid) else {
+                continue;
+            };
+            if data.len() as u64 > max_bytes {
+                return Err(GitError::LimitExceeded(PackLimitExceeded::ObjectBytes {
+                    actual: data.len() as u64,
+                    limit: max_bytes,
+                }));
+            }
+            out.insert(oid, (*kind, data.clone()));
+        }
+
+        Ok(out)
+    }
+
+    fn resolve_pack_entries(
+        &self,
+        mut pending: Vec<PackLocation>,
+        locations: &HashMap<Oid, PackLocation>,
+        raw_slices: &HashMap<(String, u64), Bytes>,
+    ) -> Result<HashMap<Oid, ObjectData>, GitError> {
         let mut resolved: HashMap<Oid, ObjectData> = HashMap::with_capacity(locations.len());
         let mut total_inflated = 0u64;
-        let mut pending: Vec<PackLocation> = all_locs;
 
         for _pass in 0..=self.limits.max_delta_depth {
             if pending.is_empty() {
@@ -514,56 +546,15 @@ impl PackObjectReader {
                             loc.oid, loc.pack_id
                         ))
                     })?;
-                let (entry_kind, declared_size, hdr_len) = decode_entry_header(raw, self.format)?;
 
-                let base_oid = match entry_kind {
-                    RawEntryKind::Base(kind) => {
-                        let (data, _) = inflate_bounded(
-                            &raw[hdr_len..],
-                            declared_size,
-                            self.limits,
-                            &mut total_inflated,
-                        )?;
-                        resolved.insert(loc.oid, (kind, Bytes::from(data)));
-                        progressed = true;
-                        continue;
-                    }
-                    RawEntryKind::OfsDelta { back_offset } => {
-                        loc.pack_offset.checked_sub(back_offset).ok_or_else(|| {
-                            GitError::Pack("OFS_DELTA base offset underflow".into())
-                        })?;
-                        loc.delta_base.ok_or_else(|| GitError::CorruptObject {
-                            oid: Some(loc.oid),
-                            message: "on-disk OFS_DELTA entry contradicts metadata delta_base=None"
-                                .into(),
-                        })?
-                    }
-                    RawEntryKind::RefDelta { base_oid } => {
-                        if loc.delta_base != Some(base_oid) {
-                            return Err(GitError::CorruptObject {
-                                oid: Some(loc.oid),
-                                message: format!(
-                                    "on-disk REF_DELTA base {base_oid} contradicts metadata {:?}",
-                                    loc.delta_base
-                                ),
-                            });
-                        }
-                        base_oid
-                    }
-                };
-
-                if let Some((base_kind, base_bytes)) = resolved.get(&base_oid).cloned() {
-                    let bytes = inflate_and_apply_delta(
-                        &raw[hdr_len..],
-                        declared_size,
-                        &base_bytes,
-                        self.limits,
-                        &mut total_inflated,
-                    )?;
-                    resolved.insert(loc.oid, (base_kind, bytes));
+                if self.try_resolve_entry(
+                    &loc,
+                    raw,
+                    locations,
+                    &mut resolved,
+                    &mut total_inflated,
+                )? {
                     progressed = true;
-                } else if !locations.contains_key(&base_oid) {
-                    return Err(GitError::MissingDeltaBase(base_oid));
                 } else {
                     next_pending.push(loc);
                 }
@@ -585,19 +576,68 @@ impl PackObjectReader {
             }));
         }
 
-        let mut out = HashMap::with_capacity(oids.len());
-        for &oid in oids {
-            if let Some((kind, data)) = resolved.get(&oid) {
-                if data.len() as u64 > max_bytes {
-                    return Err(GitError::LimitExceeded(PackLimitExceeded::ObjectBytes {
-                        actual: data.len() as u64,
-                        limit: max_bytes,
-                    }));
-                }
-                out.insert(oid, (*kind, data.clone()));
+        Ok(resolved)
+    }
+
+    fn try_resolve_entry(
+        &self,
+        loc: &PackLocation,
+        raw: &[u8],
+        locations: &HashMap<Oid, PackLocation>,
+        resolved: &mut HashMap<Oid, ObjectData>,
+        total_inflated: &mut u64,
+    ) -> Result<bool, GitError> {
+        let (entry_kind, declared_size, hdr_len) = decode_entry_header(raw, self.format)?;
+
+        let base_oid = match entry_kind {
+            RawEntryKind::Base(kind) => {
+                let (data, _) =
+                    inflate_bounded(&raw[hdr_len..], declared_size, self.limits, total_inflated)?;
+                resolved.insert(loc.oid, (kind, Bytes::from(data)));
+
+                return Ok(true);
             }
-        }
-        Ok(out)
+            RawEntryKind::OfsDelta { back_offset } => {
+                loc.pack_offset
+                    .checked_sub(back_offset)
+                    .ok_or_else(|| GitError::Pack("OFS_DELTA base offset underflow".into()))?;
+                loc.delta_base.ok_or_else(|| GitError::CorruptObject {
+                    oid: Some(loc.oid),
+                    message: "on-disk OFS_DELTA entry contradicts metadata delta_base=None".into(),
+                })?
+            }
+            RawEntryKind::RefDelta { base_oid } => {
+                if loc.delta_base != Some(base_oid) {
+                    return Err(GitError::CorruptObject {
+                        oid: Some(loc.oid),
+                        message: format!(
+                            "on-disk REF_DELTA base {base_oid} contradicts metadata {:?}",
+                            loc.delta_base
+                        ),
+                    });
+                }
+                base_oid
+            }
+        };
+
+        let Some((base_kind, base_bytes)) = resolved.get(&base_oid).cloned() else {
+            if !locations.contains_key(&base_oid) {
+                return Err(GitError::MissingDeltaBase(base_oid));
+            }
+
+            return Ok(false);
+        };
+
+        let bytes = inflate_and_apply_delta(
+            &raw[hdr_len..],
+            declared_size,
+            &base_bytes,
+            self.limits,
+            total_inflated,
+        )?;
+        resolved.insert(loc.oid, (base_kind, bytes));
+
+        Ok(true)
     }
 
     async fn ensure_pack_cache(&self, needed_packs: &HashSet<&str>) -> Result<(), GitError> {
@@ -629,6 +669,7 @@ impl PackObjectReader {
                     });
             }
         }
+
         Ok(())
     }
 
@@ -727,6 +768,7 @@ impl PackObjectReader {
                 pack_bytes.slice(start..end),
             );
         }
+
         Ok(())
     }
 
@@ -861,43 +903,30 @@ fn map_git_read_error(err: GitError) -> PortError {
     }
 }
 
+#[portable_async_trait]
 impl GitObjectReader for PackObjectReader {
-    fn header<'a>(
-        &'a self,
-        oid: &'a Oid,
-    ) -> BoxFuture<'a, Result<Option<ObjectHeader>, PortError>> {
-        Box::pin(async move { Self::header(self, oid).await.map_err(map_git_read_error) })
+    async fn header(&self, oid: &Oid) -> Result<Option<ObjectHeader>, PortError> {
+        Self::header(self, oid).await.map_err(map_git_read_error)
     }
 
-    fn headers<'a>(
-        &'a self,
-        oids: &'a [Oid],
-    ) -> BoxFuture<'a, Result<HashMap<Oid, ObjectHeader>, PortError>> {
-        Box::pin(async move { Self::headers(self, oids).await.map_err(map_git_read_error) })
+    async fn headers(&self, oids: &[Oid]) -> Result<HashMap<Oid, ObjectHeader>, PortError> {
+        Self::headers(self, oids).await.map_err(map_git_read_error)
     }
 
-    fn read<'a>(
-        &'a self,
-        oid: &'a Oid,
+    async fn read(&self, oid: &Oid, max_bytes: u64) -> Result<Option<ObjectData>, PortError> {
+        Self::read(self, oid, max_bytes)
+            .await
+            .map_err(map_git_read_error)
+    }
+
+    async fn read_batch(
+        &self,
+        oids: &[Oid],
         max_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<ObjectData>, PortError>> {
-        Box::pin(async move {
-            Self::read(self, oid, max_bytes)
-                .await
-                .map_err(map_git_read_error)
-        })
-    }
-
-    fn read_batch<'a>(
-        &'a self,
-        oids: &'a [Oid],
-        max_bytes: u64,
-    ) -> BoxFuture<'a, Result<HashMap<Oid, ObjectData>, PortError>> {
-        Box::pin(async move {
-            self.read_batch_bounded(oids, max_bytes)
-                .await
-                .map_err(map_git_read_error)
-        })
+    ) -> Result<HashMap<Oid, ObjectData>, PortError> {
+        self.read_batch_bounded(oids, max_bytes)
+            .await
+            .map_err(map_git_read_error)
     }
 
     fn prefer_whole_pack_cache(&self) {

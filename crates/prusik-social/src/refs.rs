@@ -22,15 +22,16 @@ pub fn encode_refs_bytes(refs: &BTreeMap<RefName, Oid>) -> Vec<u8> {
             out.push('\n');
         }
     }
+
     out.into_bytes()
 }
 
 /// Canonical `org.tangled.git.refs` record stored at `rkey = "self"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RefsRecord {
     #[serde(rename = "$type")]
     record_type: String,
-    #[serde(rename = "defaultBranch")]
     default_branch: BranchName,
     #[serde(with = "serde_bytes")]
     refs: Vec<u8>,

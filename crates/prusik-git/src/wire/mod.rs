@@ -12,8 +12,9 @@ pub use receive_pack::{
     parse_receive_pack_request,
 };
 pub use upload_pack::{
-    DeepenSpec, FetchRequest, LsRefsRequest, ObjectInfoRequest, UploadPackRequest, V1UploadCaps,
-    V1UploadPackRequest, V2FetchResponseOpts, format_ls_refs_response, format_object_info_response,
+    DeepenSpec, FetchNegotiation, FetchRequest, LsRefsRequest, MultiAckMode, ObjectInfoRequest,
+    PackTransferOptions, SideBandMode, UploadPackRequest, V1UploadCaps, V1UploadPackRequest,
+    V2FetchResponseOpts, format_ls_refs_response, format_object_info_response,
     format_v1_upload_pack_acks_only, format_v1_upload_pack_response, format_v2_error,
     format_v2_fetch_acks_only, format_v2_fetch_response, parse_upload_pack_request,
 };
@@ -41,6 +42,7 @@ pub(crate) fn parse_typed_oid(hex: &str, expected_format: ObjectFormat) -> Resul
             actual: oid.format(),
         });
     }
+
     Ok(oid)
 }
 
@@ -56,6 +58,7 @@ pub(super) fn parse_object_format_cap(
             actual: fmt,
         });
     }
+
     Ok(fmt)
 }
 

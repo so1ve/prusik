@@ -175,248 +175,19 @@ pub async fn compact_packs(
     let limits = reader.limits();
     reader.prefer_whole_pack_cache();
 
-    let all_packs = reader.meta().list_pack_headers(reader.repo()).await?;
-    let mut retire_pack_ids = Vec::new();
-    let mut active_pack_objects = 0u64;
-    for pack in all_packs {
-        if pack.state == PackState::Active {
-            if pack.pack_id == new_pack_id {
-                return Err(GitError::Pack(format!(
-                    "compaction pack_id {new_pack_id:?} collides with an active pack"
-                )));
-            }
-            active_pack_objects = active_pack_objects.saturating_add(pack.object_count);
-            retire_pack_ids.push(pack.pack_id);
-        }
-    }
+    let (retire_pack_ids, active_pack_objects) = collect_active_packs(reader, new_pack_id).await?;
+    let reachable = ReachabilityWalker::new(format)
+        .walk(reader, extra_roots)
+        .await?;
 
-    // Collect EVERY ref in the repository — intentionally NOT filtering out
-    // reserved namespaces so `refs/tngl/keep/*` and internal refs always pin
-    // their reachable subgraphs against GC.
-    let ref_snapshot = reader.meta().list_refs(reader.repo()).await?;
-    let mut visited: HashSet<Oid> = HashSet::new();
-    let mut expected_kinds: HashMap<Oid, ObjectKind> = HashMap::new();
-    let mut frontier: Vec<Oid> = Vec::new();
-
-    for &oid in ref_snapshot.refs.values().chain(extra_roots.iter()) {
-        if oid.is_null() {
-            continue;
-        }
-        if oid.format() != format {
-            return Err(GitError::UnsupportedObjectFormat {
-                expected: format,
-                actual: oid.format(),
-            });
-        }
-        if visited.insert(oid) {
-            frontier.push(oid);
-        }
-    }
-
-    let mut reachable_commits: Vec<Oid> = Vec::new();
-    let mut reachable_tags: Vec<Oid> = Vec::new();
-    let mut reachable_trees: Vec<Oid> = Vec::new();
-    let mut reachable_blobs: Vec<Oid> = Vec::new();
-    let mut locations: HashMap<Oid, PackLocation> = HashMap::new();
-    let mut commit_cache: HashMap<Oid, CommitRow> = HashMap::new();
-
-    // Iterative BFS reachability walk (no recursion, safe on WASM stacks).
-    while !frontier.is_empty() {
-        let mut commits_to_expand = Vec::new();
-        let mut tags_to_expand = Vec::new();
-        let mut trees_to_expand = Vec::new();
-
-        for chunk in frontier.chunks(LOOKUP_BATCH_SIZE) {
-            let found = reader.lookup_locations(chunk).await?;
-            for (&oid, maybe_loc) in chunk.iter().zip(found) {
-                let Some(loc) = maybe_loc else {
-                    return Err(GitError::MissingObject(oid));
-                };
-                if let Some(&expected) = expected_kinds.get(&oid)
-                    && loc.kind != expected
-                {
-                    return Err(GitError::ObjectTypeMismatch {
-                        oid,
-                        expected,
-                        actual: loc.kind,
-                    });
-                }
-                match loc.kind {
-                    ObjectKind::Commit => {
-                        reachable_commits.push(oid);
-                        commits_to_expand.push(oid);
-                    }
-                    ObjectKind::Tag => {
-                        reachable_tags.push(oid);
-                        tags_to_expand.push(oid);
-                    }
-                    ObjectKind::Tree => {
-                        reachable_trees.push(oid);
-                        trees_to_expand.push(oid);
-                    }
-                    ObjectKind::Blob => {
-                        reachable_blobs.push(oid);
-                    }
-                }
-                locations.insert(oid, loc);
-            }
-        }
-
-        let mut next_frontier = Vec::new();
-
-        // Expand commits via batched commit-graph prefetch first (zero
-        // ObjectStore reads), falling back to pack reads only for unindexed
-        // commits.
-        if !commits_to_expand.is_empty() {
-            let uncached: Vec<Oid> = commits_to_expand
-                .iter()
-                .copied()
-                .filter(|oid| !commit_cache.contains_key(oid))
-                .collect();
-            if !uncached.is_empty() {
-                let limit = COMMIT_PREFETCH_LIMIT.max(uncached.len());
-                let rows = reader
-                    .meta()
-                    .prefetch_commit_graph(reader.repo(), &uncached, &[], limit)
-                    .await?;
-                for row in rows {
-                    commit_cache.entry(row.oid).or_insert(row);
-                }
-            }
-
-            let mut unindexed_commits = Vec::new();
-            for commit_oid in commits_to_expand {
-                if let Some(row) = commit_cache.get(&commit_oid) {
-                    enqueue_commit_children(
-                        row,
-                        format,
-                        &locations,
-                        &mut visited,
-                        &mut expected_kinds,
-                        &mut next_frontier,
-                    )?;
-                } else {
-                    unindexed_commits.push(commit_oid);
-                }
-            }
-
-            if !unindexed_commits.is_empty() {
-                let fetched = reader.read_batch(&unindexed_commits).await?;
-                for commit_oid in unindexed_commits {
-                    let Some((kind, bytes)) = fetched.get(&commit_oid) else {
-                        return Err(GitError::MissingObject(commit_oid));
-                    };
-                    if *kind != ObjectKind::Commit {
-                        return Err(GitError::ObjectTypeMismatch {
-                            oid: commit_oid,
-                            expected: ObjectKind::Commit,
-                            actual: *kind,
-                        });
-                    }
-                    let row = extract_commit_row(commit_oid, bytes, format)?;
-                    enqueue_commit_children(
-                        &row,
-                        format,
-                        &locations,
-                        &mut visited,
-                        &mut expected_kinds,
-                        &mut next_frontier,
-                    )?;
-                    commit_cache.insert(commit_oid, row);
-                }
-            }
-        }
-
-        // Expand annotated tags (including chained tags).
-        if !tags_to_expand.is_empty() {
-            let fetched = reader.read_batch(&tags_to_expand).await?;
-            for tag_oid in tags_to_expand {
-                let Some((kind, bytes)) = fetched.get(&tag_oid) else {
-                    return Err(GitError::MissingObject(tag_oid));
-                };
-                if *kind != ObjectKind::Tag {
-                    return Err(GitError::ObjectTypeMismatch {
-                        oid: tag_oid,
-                        expected: ObjectKind::Tag,
-                        actual: *kind,
-                    });
-                }
-                let tag = gix_object::TagRef::from_bytes(bytes, format.kind()).map_err(|e| {
-                    GitError::CorruptObject {
-                        oid: Some(tag_oid),
-                        message: format!("invalid tag object: {e}"),
-                    }
-                })?;
-                let target = Oid::from(tag.target());
-                let target_kind = kind_from_gix(tag.target_kind);
-                enqueue_child(
-                    target,
-                    target_kind,
-                    format,
-                    &locations,
-                    &mut visited,
-                    &mut expected_kinds,
-                    &mut next_frontier,
-                )?;
-            }
-        }
-
-        // Expand trees -> subtrees + blobs, skipping submodule gitlinks
-        // (160000).
-        if !trees_to_expand.is_empty() {
-            let fetched = reader.read_batch(&trees_to_expand).await?;
-            for tree_oid in trees_to_expand {
-                let Some((kind, bytes)) = fetched.get(&tree_oid) else {
-                    return Err(GitError::MissingObject(tree_oid));
-                };
-                if *kind != ObjectKind::Tree {
-                    return Err(GitError::ObjectTypeMismatch {
-                        oid: tree_oid,
-                        expected: ObjectKind::Tree,
-                        actual: *kind,
-                    });
-                }
-                for entry in gix_object::TreeRefIter::from_bytes(bytes, format.kind()) {
-                    let entry = entry.map_err(|e| GitError::CorruptObject {
-                        oid: Some(tree_oid),
-                        message: format!("invalid tree entry: {e}"),
-                    })?;
-                    let child_kind = match entry.mode.kind() {
-                        EntryKind::Commit => continue, // Submodule gitlink (160000)
-                        EntryKind::Tree => ObjectKind::Tree,
-                        EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => {
-                            ObjectKind::Blob
-                        }
-                    };
-                    let child_oid = Oid::from(entry.oid.to_owned());
-                    enqueue_child(
-                        child_oid,
-                        child_kind,
-                        format,
-                        &locations,
-                        &mut visited,
-                        &mut expected_kinds,
-                        &mut next_frontier,
-                    )?;
-                }
-            }
-        }
-
-        frontier = next_frontier;
-    }
-
-    // Group emitted objects by kind (commits -> tags -> trees -> blobs) to
-    // maximize coalesced range-read locality on subsequent reads and clones.
-    let total_objects = reachable_commits.len()
-        + reachable_tags.len()
-        + reachable_trees.len()
-        + reachable_blobs.len();
+    let total_objects = reachable.emit_order.len();
     limits.check_objects(total_objects)?;
 
     if total_objects == 0 {
         let (pack_bytes, _) = empty_pack(format);
         let byte_size = pack_bytes.len() as u64;
         limits.check_pack_bytes(byte_size)?;
+
         return Ok(CompactedPack {
             pack_id: new_pack_id.to_string(),
             pack_bytes,
@@ -428,14 +199,415 @@ pub async fn compact_packs(
         });
     }
 
+    let (pack_bytes, new_locations) = emit_compacted_pack(
+        reader,
+        new_pack_id,
+        reachable.emit_order,
+        &reachable.locations,
+    )
+    .await?;
+    let byte_size = pack_bytes.len() as u64;
+    limits.check_pack_bytes(byte_size)?;
+
+    let object_count = total_objects as u64;
+    let pruned_objects = active_pack_objects.saturating_sub(object_count);
+
+    Ok(CompactedPack {
+        pack_id: new_pack_id.to_string(),
+        pack_bytes,
+        objects: new_locations,
+        object_count,
+        byte_size,
+        pruned_objects,
+        retire_pack_ids,
+    })
+}
+
+async fn collect_active_packs(
+    reader: &PackObjectReader,
+    new_pack_id: &str,
+) -> Result<(Vec<String>, u64), GitError> {
+    let all_packs = reader.meta().list_pack_headers(reader.repo()).await?;
+    let mut retire_pack_ids = Vec::new();
+    let mut active_pack_objects = 0u64;
+
+    for pack in all_packs {
+        if pack.state != PackState::Active {
+            continue;
+        }
+        if pack.pack_id == new_pack_id {
+            return Err(GitError::Pack(format!(
+                "compaction pack_id {new_pack_id:?} collides with an active pack"
+            )));
+        }
+        active_pack_objects = active_pack_objects.saturating_add(pack.object_count);
+        retire_pack_ids.push(pack.pack_id);
+    }
+
+    Ok((retire_pack_ids, active_pack_objects))
+}
+
+struct ReachableObjects {
+    emit_order: Vec<Oid>,
+    locations: HashMap<Oid, PackLocation>,
+}
+
+#[derive(Default)]
+struct FrontierBatch {
+    commits: Vec<Oid>,
+    tags: Vec<Oid>,
+    trees: Vec<Oid>,
+}
+
+struct ReachabilityWalker {
+    format: ObjectFormat,
+    visited: HashSet<Oid>,
+    expected_kinds: HashMap<Oid, ObjectKind>,
+    locations: HashMap<Oid, PackLocation>,
+    commit_cache: HashMap<Oid, CommitRow>,
+    commits: Vec<Oid>,
+    tags: Vec<Oid>,
+    trees: Vec<Oid>,
+    blobs: Vec<Oid>,
+}
+
+impl ReachabilityWalker {
+    fn new(format: ObjectFormat) -> Self {
+        Self {
+            format,
+            visited: HashSet::new(),
+            expected_kinds: HashMap::new(),
+            locations: HashMap::new(),
+            commit_cache: HashMap::new(),
+            commits: Vec::new(),
+            tags: Vec::new(),
+            trees: Vec::new(),
+            blobs: Vec::new(),
+        }
+    }
+
+    async fn walk(
+        mut self,
+        reader: &PackObjectReader,
+        extra_roots: &[Oid],
+    ) -> Result<ReachableObjects, GitError> {
+        let mut frontier = self.collect_initial_frontier(reader, extra_roots).await?;
+
+        // Iterative BFS reachability walk (no recursion, safe on WASM stacks).
+        while !frontier.is_empty() {
+            let batch = self.classify_frontier(reader, &frontier).await?;
+            let mut next_frontier = Vec::new();
+
+            self.expand_commits(reader, batch.commits, &mut next_frontier)
+                .await?;
+            self.expand_tags(reader, batch.tags, &mut next_frontier)
+                .await?;
+            self.expand_trees(reader, batch.trees, &mut next_frontier)
+                .await?;
+
+            frontier = next_frontier;
+        }
+
+        // Group emitted objects by kind (commits -> tags -> trees -> blobs) to
+        // maximize coalesced range-read locality on subsequent reads and
+        // clones.
+        let total = self.commits.len() + self.tags.len() + self.trees.len() + self.blobs.len();
+        let mut emit_order = Vec::with_capacity(total);
+        emit_order.extend(self.commits);
+        emit_order.extend(self.tags);
+        emit_order.extend(self.trees);
+        emit_order.extend(self.blobs);
+
+        Ok(ReachableObjects {
+            emit_order,
+            locations: self.locations,
+        })
+    }
+
+    async fn collect_initial_frontier(
+        &mut self,
+        reader: &PackObjectReader,
+        extra_roots: &[Oid],
+    ) -> Result<Vec<Oid>, GitError> {
+        // Collect EVERY ref in the repository — intentionally NOT filtering out
+        // reserved namespaces so `refs/tngl/keep/*` and internal refs always
+        // pin their reachable subgraphs against GC.
+        let ref_snapshot = reader.meta().list_refs(reader.repo()).await?;
+        let mut frontier = Vec::new();
+
+        for &oid in ref_snapshot.refs.values().chain(extra_roots.iter()) {
+            if oid.is_null() {
+                continue;
+            }
+            if oid.format() != self.format {
+                return Err(GitError::UnsupportedObjectFormat {
+                    expected: self.format,
+                    actual: oid.format(),
+                });
+            }
+            if self.visited.insert(oid) {
+                frontier.push(oid);
+            }
+        }
+
+        Ok(frontier)
+    }
+
+    async fn classify_frontier(
+        &mut self,
+        reader: &PackObjectReader,
+        frontier: &[Oid],
+    ) -> Result<FrontierBatch, GitError> {
+        let mut batch = FrontierBatch::default();
+
+        for chunk in frontier.chunks(LOOKUP_BATCH_SIZE) {
+            let found = reader.lookup_locations(chunk).await?;
+            for (&oid, maybe_loc) in chunk.iter().zip(found) {
+                let Some(loc) = maybe_loc else {
+                    return Err(GitError::MissingObject(oid));
+                };
+                if let Some(&expected) = self.expected_kinds.get(&oid)
+                    && loc.kind != expected
+                {
+                    return Err(GitError::ObjectTypeMismatch {
+                        oid,
+                        expected,
+                        actual: loc.kind,
+                    });
+                }
+
+                match loc.kind {
+                    ObjectKind::Commit => {
+                        self.commits.push(oid);
+                        batch.commits.push(oid);
+                    }
+                    ObjectKind::Tag => {
+                        self.tags.push(oid);
+                        batch.tags.push(oid);
+                    }
+                    ObjectKind::Tree => {
+                        self.trees.push(oid);
+                        batch.trees.push(oid);
+                    }
+                    ObjectKind::Blob => {
+                        self.blobs.push(oid);
+                    }
+                }
+                self.locations.insert(oid, loc);
+            }
+        }
+
+        Ok(batch)
+    }
+
+    /// Expands commits via batched commit-graph prefetch first (zero
+    /// ObjectStore reads), falling back to pack reads only for unindexed
+    /// commits.
+    async fn expand_commits(
+        &mut self,
+        reader: &PackObjectReader,
+        commits: Vec<Oid>,
+        next_frontier: &mut Vec<Oid>,
+    ) -> Result<(), GitError> {
+        if commits.is_empty() {
+            return Ok(());
+        }
+
+        let uncached: Vec<Oid> = commits
+            .iter()
+            .copied()
+            .filter(|oid| !self.commit_cache.contains_key(oid))
+            .collect();
+        if !uncached.is_empty() {
+            let limit = COMMIT_PREFETCH_LIMIT.max(uncached.len());
+            let rows = reader
+                .meta()
+                .prefetch_commit_graph(reader.repo(), &uncached, &[], limit)
+                .await?;
+            for row in rows {
+                self.commit_cache.entry(row.oid).or_insert(row);
+            }
+        }
+
+        let mut unindexed_commits = Vec::new();
+        for commit_oid in commits {
+            if let Some(row) = self.commit_cache.get(&commit_oid).cloned() {
+                self.enqueue_commit_children(&row, next_frontier)?;
+            } else {
+                unindexed_commits.push(commit_oid);
+            }
+        }
+
+        if unindexed_commits.is_empty() {
+            return Ok(());
+        }
+
+        let fetched = reader.read_batch(&unindexed_commits).await?;
+        for commit_oid in unindexed_commits {
+            let Some((kind, bytes)) = fetched.get(&commit_oid) else {
+                return Err(GitError::MissingObject(commit_oid));
+            };
+            if *kind != ObjectKind::Commit {
+                return Err(GitError::ObjectTypeMismatch {
+                    oid: commit_oid,
+                    expected: ObjectKind::Commit,
+                    actual: *kind,
+                });
+            }
+            let row = extract_commit_row(commit_oid, bytes, self.format)?;
+            self.enqueue_commit_children(&row, next_frontier)?;
+            self.commit_cache.insert(commit_oid, row);
+        }
+
+        Ok(())
+    }
+
+    /// Expands annotated tags (including chained tags).
+    async fn expand_tags(
+        &mut self,
+        reader: &PackObjectReader,
+        tags: Vec<Oid>,
+        next_frontier: &mut Vec<Oid>,
+    ) -> Result<(), GitError> {
+        if tags.is_empty() {
+            return Ok(());
+        }
+
+        let fetched = reader.read_batch(&tags).await?;
+        for tag_oid in tags {
+            let Some((kind, bytes)) = fetched.get(&tag_oid) else {
+                return Err(GitError::MissingObject(tag_oid));
+            };
+            if *kind != ObjectKind::Tag {
+                return Err(GitError::ObjectTypeMismatch {
+                    oid: tag_oid,
+                    expected: ObjectKind::Tag,
+                    actual: *kind,
+                });
+            }
+            let tag = gix_object::TagRef::from_bytes(bytes, self.format.kind()).map_err(|e| {
+                GitError::CorruptObject {
+                    oid: Some(tag_oid),
+                    message: format!("invalid tag object: {e}"),
+                }
+            })?;
+            let target = Oid::from(tag.target());
+            let target_kind = kind_from_gix(tag.target_kind);
+            self.enqueue_child(target, target_kind, next_frontier)?;
+        }
+
+        Ok(())
+    }
+
+    /// Expands trees into subtrees and blobs, skipping submodule gitlinks
+    /// (160000).
+    async fn expand_trees(
+        &mut self,
+        reader: &PackObjectReader,
+        trees: Vec<Oid>,
+        next_frontier: &mut Vec<Oid>,
+    ) -> Result<(), GitError> {
+        if trees.is_empty() {
+            return Ok(());
+        }
+
+        let fetched = reader.read_batch(&trees).await?;
+        for tree_oid in trees {
+            let Some((kind, bytes)) = fetched.get(&tree_oid) else {
+                return Err(GitError::MissingObject(tree_oid));
+            };
+            if *kind != ObjectKind::Tree {
+                return Err(GitError::ObjectTypeMismatch {
+                    oid: tree_oid,
+                    expected: ObjectKind::Tree,
+                    actual: *kind,
+                });
+            }
+            for entry in gix_object::TreeRefIter::from_bytes(bytes, self.format.kind()) {
+                let entry = entry.map_err(|e| GitError::CorruptObject {
+                    oid: Some(tree_oid),
+                    message: format!("invalid tree entry: {e}"),
+                })?;
+                let child_kind = match entry.mode.kind() {
+                    EntryKind::Commit => continue, // Submodule gitlink (160000)
+                    EntryKind::Tree => ObjectKind::Tree,
+                    EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => {
+                        ObjectKind::Blob
+                    }
+                };
+                let child_oid = Oid::from(entry.oid.to_owned());
+                self.enqueue_child(child_oid, child_kind, next_frontier)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn enqueue_commit_children(
+        &mut self,
+        row: &CommitRow,
+        next_frontier: &mut Vec<Oid>,
+    ) -> Result<(), GitError> {
+        self.enqueue_child(row.tree_oid, ObjectKind::Tree, next_frontier)?;
+        for &parent in &row.parents {
+            self.enqueue_child(parent, ObjectKind::Commit, next_frontier)?;
+        }
+
+        Ok(())
+    }
+
+    fn enqueue_child(
+        &mut self,
+        oid: Oid,
+        expected: ObjectKind,
+        next_frontier: &mut Vec<Oid>,
+    ) -> Result<(), GitError> {
+        if oid.format() != self.format {
+            return Err(GitError::UnsupportedObjectFormat {
+                expected: self.format,
+                actual: oid.format(),
+            });
+        }
+        if let Some(loc) = self.locations.get(&oid) {
+            if loc.kind != expected {
+                return Err(GitError::ObjectTypeMismatch {
+                    oid,
+                    expected,
+                    actual: loc.kind,
+                });
+            }
+
+            return Ok(());
+        }
+        if let Some(&prev_expected) = self.expected_kinds.get(&oid)
+            && prev_expected != expected
+        {
+            return Err(GitError::ObjectTypeMismatch {
+                oid,
+                expected,
+                actual: prev_expected,
+            });
+        }
+        self.expected_kinds.insert(oid, expected);
+        if self.visited.insert(oid) {
+            next_frontier.push(oid);
+        }
+
+        Ok(())
+    }
+}
+
+async fn emit_compacted_pack(
+    reader: &PackObjectReader,
+    new_pack_id: &str,
+    emit_order: Vec<Oid>,
+    locations: &HashMap<Oid, PackLocation>,
+) -> Result<(Bytes, Vec<PackLocation>), GitError> {
+    let format = reader.format();
+    let limits = reader.limits();
+    let total_objects = emit_order.len();
     let count_u32 = u32::try_from(total_objects)
         .map_err(|_| GitError::Pack("compacted pack object count overflows u32".into()))?;
-
-    let mut emit_order = Vec::with_capacity(total_objects);
-    emit_order.extend(reachable_commits);
-    emit_order.extend(reachable_tags);
-    emit_order.extend(reachable_trees);
-    emit_order.extend(reachable_blobs);
 
     let mut raw_copy_locs = Vec::new();
     let mut delta_oids = Vec::new();
@@ -465,8 +637,8 @@ pub async fn compact_packs(
         format,
     );
     let mut out = begin_pack(count_u32, capacity);
-
     let mut new_locations = Vec::with_capacity(total_objects);
+
     for oid in emit_order {
         let loc = locations.get(&oid).ok_or(GitError::MissingObject(oid))?;
         let offset = out.len() as u64;
@@ -497,91 +669,6 @@ pub async fn compact_packs(
     }
 
     let (pack_bytes, _) = finish_pack(format, out)?;
-    let byte_size = pack_bytes.len() as u64;
-    limits.check_pack_bytes(byte_size)?;
 
-    let object_count = total_objects as u64;
-    let pruned_objects = active_pack_objects.saturating_sub(object_count);
-
-    Ok(CompactedPack {
-        pack_id: new_pack_id.to_string(),
-        pack_bytes,
-        objects: new_locations,
-        object_count,
-        byte_size,
-        pruned_objects,
-        retire_pack_ids,
-    })
-}
-
-fn enqueue_commit_children(
-    row: &CommitRow,
-    format: ObjectFormat,
-    locations: &HashMap<Oid, PackLocation>,
-    visited: &mut HashSet<Oid>,
-    expected_kinds: &mut HashMap<Oid, ObjectKind>,
-    next_frontier: &mut Vec<Oid>,
-) -> Result<(), GitError> {
-    enqueue_child(
-        row.tree_oid,
-        ObjectKind::Tree,
-        format,
-        locations,
-        visited,
-        expected_kinds,
-        next_frontier,
-    )?;
-    for &parent in &row.parents {
-        enqueue_child(
-            parent,
-            ObjectKind::Commit,
-            format,
-            locations,
-            visited,
-            expected_kinds,
-            next_frontier,
-        )?;
-    }
-    Ok(())
-}
-
-fn enqueue_child(
-    oid: Oid,
-    expected: ObjectKind,
-    format: ObjectFormat,
-    locations: &HashMap<Oid, PackLocation>,
-    visited: &mut HashSet<Oid>,
-    expected_kinds: &mut HashMap<Oid, ObjectKind>,
-    next_frontier: &mut Vec<Oid>,
-) -> Result<(), GitError> {
-    if oid.format() != format {
-        return Err(GitError::UnsupportedObjectFormat {
-            expected: format,
-            actual: oid.format(),
-        });
-    }
-    if let Some(loc) = locations.get(&oid) {
-        if loc.kind != expected {
-            return Err(GitError::ObjectTypeMismatch {
-                oid,
-                expected,
-                actual: loc.kind,
-            });
-        }
-        return Ok(());
-    }
-    if let Some(&prev_expected) = expected_kinds.get(&oid)
-        && prev_expected != expected
-    {
-        return Err(GitError::ObjectTypeMismatch {
-            oid,
-            expected,
-            actual: prev_expected,
-        });
-    }
-    expected_kinds.insert(oid, expected);
-    if visited.insert(oid) {
-        next_frontier.push(oid);
-    }
-    Ok(())
+    Ok((pack_bytes, new_locations))
 }

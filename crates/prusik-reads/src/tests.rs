@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::io::Read as _;
+use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -7,10 +7,11 @@ use bytes::Bytes;
 use flate2::read::GzDecoder;
 use futures::executor::block_on;
 use http::StatusCode;
-use prusik_ports::http_preconditions::etag_matches_value;
 use prusik_ports::{
-    BoxFuture, CommitRow, GitMetaReader, GitObjectReader, ObjectData, ObjectHeader, PortError,
+    CommitRow, GitMetaReader, GitObjectReader, ObjectData, ObjectHeader, PortError,
+    portable_async_trait,
 };
+use prusik_protocol::http_preconditions::etag_matches_value;
 use prusik_testutil::git_fixtures::{
     compute_object_oid, make_commit_with_author, make_tag, make_tree,
 };
@@ -29,10 +30,7 @@ use crate::{
 
 const TEST_REPO_DID: &str = "did:plc:7iza6de2dwap2sbkpav7c6c6";
 
-// ---------------------------------------------------------------------------
-// In-memory GitObjectReader fixture with call counting & fault injection
-// ---------------------------------------------------------------------------
-
+/// In-memory `GitObjectReader` fixture with call counting and fault injection.
 #[derive(Default)]
 struct MemoryObjectReader {
     objects: Mutex<HashMap<Oid, (ObjectKind, Bytes)>>,
@@ -68,18 +66,15 @@ impl MemoryObjectReader {
         self.put(format, ObjectKind::Tree, make_tree(entries))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn put_commit(
         &self,
         format: ObjectFormat,
         tree: Oid,
         parents: &[Oid],
-        author_name: &str,
-        author_email: &str,
-        when_secs: i64,
-        tz: &str,
+        author: (&str, &str, i64, &str),
         message: &str,
     ) -> Oid {
+        let (author_name, author_email, when_secs, tz) = author;
         let raw = make_commit_with_author(
             tree,
             parents,
@@ -92,17 +87,15 @@ impl MemoryObjectReader {
         self.put(format, ObjectKind::Commit, raw)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn put_tag(
         &self,
         format: ObjectFormat,
-        target: Oid,
-        target_kind: ObjectKind,
+        target: (Oid, ObjectKind),
         name: &str,
         tagger: Option<(&str, &str, i64, &str)>,
         message: &str,
     ) -> Oid {
-        let raw = make_tag(target, target_kind, name, tagger, message);
+        let raw = make_tag(target.0, target.1, name, tagger, message);
         self.put(format, ObjectKind::Tag, raw)
     }
 
@@ -157,14 +150,12 @@ impl MemoryObjectReader {
     }
 }
 
+#[portable_async_trait]
 impl GitObjectReader for MemoryObjectReader {
-    fn header<'a>(
-        &'a self,
-        oid: &'a Oid,
-    ) -> BoxFuture<'a, Result<Option<ObjectHeader>, PortError>> {
+    async fn header(&self, oid: &Oid) -> Result<Option<ObjectHeader>, PortError> {
         self.header_calls.fetch_add(1, Ordering::SeqCst);
         let failed = self.fail_oids.lock().unwrap().contains(oid);
-        let res = if failed {
+        if failed {
             Err(PortError::Unavailable(format!(
                 "injected failure for {oid}"
             )))
@@ -175,20 +166,17 @@ impl GitObjectReader for MemoryObjectReader {
                 .unwrap()
                 .get(oid)
                 .map(|(k, b)| (*k, b.len() as u64)))
-        };
-        Box::pin(async move { res })
+        }
     }
 
-    fn headers<'a>(
-        &'a self,
-        oids: &'a [Oid],
-    ) -> BoxFuture<'a, Result<HashMap<Oid, ObjectHeader>, PortError>> {
+    async fn headers(&self, oids: &[Oid]) -> Result<HashMap<Oid, ObjectHeader>, PortError> {
         self.headers_calls.fetch_add(1, Ordering::SeqCst);
         let fail_oids = self.fail_oids.lock().unwrap();
         for oid in oids {
             if fail_oids.contains(oid) {
-                let msg = format!("injected failure for {oid}");
-                return Box::pin(async move { Err(PortError::Unavailable(msg)) });
+                return Err(PortError::Unavailable(format!(
+                    "injected failure for {oid}"
+                )));
             }
         }
         drop(fail_oids);
@@ -199,19 +187,14 @@ impl GitObjectReader for MemoryObjectReader {
                 out.insert(oid, (*k, b.len() as u64));
             }
         }
-        drop(guard);
-        Box::pin(async move { Ok(out) })
+        Ok(out)
     }
 
-    fn read<'a>(
-        &'a self,
-        oid: &'a Oid,
-        max_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<ObjectData>, PortError>> {
+    async fn read(&self, oid: &Oid, max_bytes: u64) -> Result<Option<ObjectData>, PortError> {
         self.read_calls.fetch_add(1, Ordering::SeqCst);
         self.read_oids.lock().unwrap().push(*oid);
         let failed = self.fail_oids.lock().unwrap().contains(oid);
-        let res = if failed {
+        if failed {
             Err(PortError::Unavailable(format!(
                 "injected failure for {oid}"
             )))
@@ -226,21 +209,21 @@ impl GitObjectReader for MemoryObjectReader {
                     }
                 }
             }
-        };
-        Box::pin(async move { res })
+        }
     }
 
-    fn read_batch<'a>(
-        &'a self,
-        oids: &'a [Oid],
+    async fn read_batch(
+        &self,
+        oids: &[Oid],
         max_bytes: u64,
-    ) -> BoxFuture<'a, Result<HashMap<Oid, ObjectData>, PortError>> {
+    ) -> Result<HashMap<Oid, ObjectData>, PortError> {
         self.read_batch_calls.fetch_add(1, Ordering::SeqCst);
         let fail_oids = self.fail_oids.lock().unwrap();
         for oid in oids {
             if fail_oids.contains(oid) {
-                let msg = format!("injected failure for {oid}");
-                return Box::pin(async move { Err(PortError::Unavailable(msg)) });
+                return Err(PortError::Unavailable(format!(
+                    "injected failure for {oid}"
+                )));
             }
         }
         drop(fail_oids);
@@ -254,14 +237,12 @@ impl GitObjectReader for MemoryObjectReader {
             recorded.push(oid);
             if let Some((k, b)) = guard.get(&oid) {
                 if b.len() as u64 > max_bytes {
-                    return Box::pin(async move { Err(PortError::TooLarge { limit: max_bytes }) });
+                    return Err(PortError::TooLarge { limit: max_bytes });
                 }
                 out.insert(oid, (*k, b.clone()));
             }
         }
-        drop(recorded);
-        drop(guard);
-        Box::pin(async move { Ok(out) })
+        Ok(out)
     }
 
     fn prefer_whole_pack_cache(&self) {
@@ -336,10 +317,7 @@ fn build_seeded_repo(format: ObjectFormat) -> SeededRepo {
         format,
         t1,
         &[],
-        "nel",
-        "nel@oyster.cafe",
-        1_780_309_800,
-        "+0200",
+        ("nel", "nel@oyster.cafe", 1_780_309_800, "+0200"),
         "first\n\ninitial commit body\n",
     );
 
@@ -371,10 +349,7 @@ fn build_seeded_repo(format: ObjectFormat) -> SeededRepo {
         format,
         t2,
         &[c1],
-        "nel",
-        "nel@oyster.cafe",
-        1_780_309_860,
-        "+0200",
+        ("nel", "nel@oyster.cafe", 1_780_309_860, "+0200"),
         "add src and deps\n",
     );
 
@@ -396,10 +371,7 @@ fn build_seeded_repo(format: ObjectFormat) -> SeededRepo {
         format,
         t3,
         &[c2],
-        "nel",
-        "nel@oyster.cafe",
-        1_780_309_920,
-        "+0200",
+        ("nel", "nel@oyster.cafe", 1_780_309_920, "+0200"),
         "add logo\n",
     );
 
@@ -421,10 +393,7 @@ fn build_seeded_repo(format: ObjectFormat) -> SeededRepo {
         format,
         t4,
         &[c3],
-        "nel",
-        "nel@oyster.cafe",
-        1_780_309_980,
-        "+0200",
+        ("nel", "nel@oyster.cafe", 1_780_309_980, "+0200"),
         "update readme\n",
     );
 
@@ -435,17 +404,13 @@ fn build_seeded_repo(format: ObjectFormat) -> SeededRepo {
         format,
         t_hidden,
         &[c4],
-        "nel",
-        "nel@oyster.cafe",
-        1_780_310_040,
-        "+0200",
+        ("nel", "nel@oyster.cafe", 1_780_310_040, "+0200"),
         "hidden cob commit\n",
     );
 
     let annotated_tag_oid = objects.put_tag(
         format,
-        c3,
-        ObjectKind::Commit,
+        (c3, ObjectKind::Commit),
         "v1.0.0",
         Some(("nel", "nel@oyster.cafe", 1_780_310_000, "+0000")),
         "release one\n",
@@ -1512,7 +1477,7 @@ fn languages_group_tsx_fallback_typst_and_skip_vendor_and_empty_files() {
                 ("40000", "node_modules", nm_tree),
             ],
         );
-        let commit = objects.put_commit(format, root, &[], "a", "a@b", 100, "+0000", "init\n");
+        let commit = objects.put_commit(format, root, &[], ("a", "a@b", 100, "+0000"), "init\n");
         set_ref(&meta, &repo_did, "refs/heads/main", commit);
 
         let engine = GitReadEngine::new(
@@ -1536,8 +1501,13 @@ fn languages_group_tsx_fallback_typst_and_skip_vendor_and_empty_files() {
 
         // Blank-only repo omits totalSize and totalFiles (never NaN).
         let blank_root = objects.put_tree(format, &[("100644", "empty.rs", empty_rs)]);
-        let blank_commit =
-            objects.put_commit(format, blank_root, &[], "a", "a@b", 200, "+0000", "blank\n");
+        let blank_commit = objects.put_commit(
+            format,
+            blank_root,
+            &[],
+            ("a", "a@b", 200, "+0000"),
+            "blank\n",
+        );
         set_ref(&meta, &repo_did, "refs/heads/blank", blank_commit);
         let blank_out = engine
             .list_languages(ListLanguagesParams {
@@ -1588,8 +1558,8 @@ fn diff_filters_paths_submodules_oversized_blobs_and_binary_mode_changes() {
                 ("100644", "top.txt", b2),
             ],
         );
-        let c1 = objects.put_commit(format, t1, &[], "a", "a@b", 10, "+0000", "c1\n");
-        let c2 = objects.put_commit(format, t2, &[c1], "a", "a@b", 20, "+0000", "c2\n");
+        let c1 = objects.put_commit(format, t1, &[], ("a", "a@b", 10, "+0000"), "c1\n");
+        let c2 = objects.put_commit(format, t2, &[c1], ("a", "a@b", 20, "+0000"), "c2\n");
         set_ref(&meta, &repo_did, "refs/heads/main", c2);
 
         let engine = GitReadEngine::new(
@@ -1682,21 +1652,22 @@ fn blame_follows_merges_renames_run_caps_and_rejects_deep_tag_chains() {
         // 1. Exact rename history: old.txt -> new.txt -> append line3
         let v1 = objects.put_blob(format, b"line1\nline2\n");
         let t1 = objects.put_tree(format, &[("100644", "old.txt", v1)]);
-        let c1 = objects.put_commit(format, t1, &[], "alice", "a@b", 10, "+0000", "orig\n");
+        let c1 = objects.put_commit(format, t1, &[], ("alice", "a@b", 10, "+0000"), "orig\n");
 
         let t2 = objects.put_tree(format, &[("100644", "new.txt", v1)]);
-        let c2 = objects.put_commit(format, t2, &[c1], "bob", "b@b", 20, "+0000", "rename\n");
+        let c2 = objects.put_commit(format, t2, &[c1], ("bob", "b@b", 20, "+0000"), "rename\n");
 
         let v3 = objects.put_blob(format, b"line1\nline2\nline3\n");
         let t3 = objects.put_tree(format, &[("100644", "new.txt", v3)]);
-        let c3 = objects.put_commit(format, t3, &[c2], "carol", "c@b", 30, "+0000", "append\n");
+        let c3 = objects.put_commit(format, t3, &[c2], ("carol", "c@b", 30, "+0000"), "append\n");
         set_ref(&meta, &repo_did, "refs/heads/main", c3);
 
         // 2. Real 2-parent merge commit diamond: base -> left (edits line 1) &
         //    right (edits line 3) -> merge (combines + adds line 4)
         let b_base = objects.put_blob(format, b"one\ntwo\nthree\n");
         let t_base = objects.put_tree(format, &[("100644", "merged.txt", b_base)]);
-        let c_base = objects.put_commit(format, t_base, &[], "base", "b@x", 100, "+0000", "base\n");
+        let c_base =
+            objects.put_commit(format, t_base, &[], ("base", "b@x", 100, "+0000"), "base\n");
 
         let b_left = objects.put_blob(format, b"one-left\ntwo\nthree\n");
         let t_left = objects.put_tree(format, &[("100644", "merged.txt", b_left)]);
@@ -1704,10 +1675,7 @@ fn blame_follows_merges_renames_run_caps_and_rejects_deep_tag_chains() {
             format,
             t_left,
             &[c_base],
-            "left",
-            "l@x",
-            110,
-            "+0000",
+            ("left", "l@x", 110, "+0000"),
             "left edit\n",
         );
 
@@ -1717,10 +1685,7 @@ fn blame_follows_merges_renames_run_caps_and_rejects_deep_tag_chains() {
             format,
             t_right,
             &[c_base],
-            "right",
-            "r@x",
-            120,
-            "+0000",
+            ("right", "r@x", 120, "+0000"),
             "right edit\n",
         );
 
@@ -1730,10 +1695,7 @@ fn blame_follows_merges_renames_run_caps_and_rejects_deep_tag_chains() {
             format,
             t_merge,
             &[c_left, c_right],
-            "merger",
-            "m@x",
-            130,
-            "+0000",
+            ("merger", "m@x", 130, "+0000"),
             "merge left and right\n",
         );
         set_ref(&meta, &repo_did, "refs/heads/merged", c_merge);
@@ -1742,7 +1704,7 @@ fn blame_follows_merges_renames_run_caps_and_rejects_deep_tag_chains() {
         let mut target = c1;
         let mut kind = ObjectKind::Commit;
         for i in 0..=MAX_TAG_DEPTH {
-            target = objects.put_tag(format, target, kind, &format!("t{i}"), None, "nest\n");
+            target = objects.put_tag(format, (target, kind), &format!("t{i}"), None, "nest\n");
             kind = ObjectKind::Tag;
         }
         set_ref(&meta, &repo_did, "refs/tags/too-deep", target);

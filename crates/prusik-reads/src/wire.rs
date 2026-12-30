@@ -88,12 +88,9 @@ pub fn archive_etag(repo: &RepoDid, commit: Oid, format: ArchiveFormat, prefix: 
     hasher.update(format.as_str().as_bytes());
     hasher.update(b"\0");
     hasher.update(prefix.as_bytes());
+
     quoted_etag(&hasher.finalize())
 }
-
-// ---------------------------------------------------------------------------
-// Shared Tangled 1.0 Git wire types
-// ---------------------------------------------------------------------------
 
 /// `org.tangled.git.defs#signature`
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,10 +140,6 @@ impl CommitOut {
     }
 }
 
-// ---------------------------------------------------------------------------
-// getTree
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TreeParams {
     pub refspec: Option<String>,
@@ -154,24 +147,22 @@ pub struct TreeParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TreeEntryOut {
     pub name: String,
     pub mode: String,
     pub size: i64,
-    #[serde(rename = "lastCommit", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_commit: Option<CommitOut>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TreeOut {
     pub entries: Vec<TreeEntryOut>,
-    #[serde(rename = "lastCommit", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_commit: Option<CommitOut>,
 }
-
-// ---------------------------------------------------------------------------
-// listCommits
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ListCommitsParams {
@@ -187,10 +178,6 @@ pub struct ListCommitsOut {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
 }
-
-// ---------------------------------------------------------------------------
-// listBranches / getBranch
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ListBranchesParams {
@@ -208,12 +195,13 @@ pub struct BranchInfoOut {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ListBranchesOut {
     pub branches: Vec<BranchInfoOut>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
     pub total: usize,
-    #[serde(rename = "defaultBranch", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub default_branch: Option<BranchName>,
 }
 
@@ -223,18 +211,14 @@ pub struct GetBranchParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BranchOut {
     pub name: BranchName,
     pub hash: Oid,
     pub message: String,
     pub author: SignatureOut,
-    #[serde(rename = "totalCommits")]
     pub total_commits: usize,
 }
-
-// ---------------------------------------------------------------------------
-// listTags / getTag
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ListTagsParams {
@@ -272,10 +256,6 @@ pub struct GetTagParams {
     pub tag: String,
 }
 
-// ---------------------------------------------------------------------------
-// getBlob / getEntry
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GetBlobParams {
     pub refspec: Option<String>,
@@ -305,20 +285,17 @@ pub struct SubmoduleOut {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EntryOut {
     pub name: String,
     pub mode: String,
     pub oid: Oid,
     pub size: i64,
-    #[serde(rename = "lastCommit", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_commit: Option<CommitOut>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub submodule: Option<SubmoduleOut>,
 }
-
-// ---------------------------------------------------------------------------
-// getBlame
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GetBlameParams {
@@ -333,10 +310,10 @@ pub struct BlameAuthorOut {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BlameCommitOut {
     pub sha: Oid,
     pub subject: String,
-    #[serde(rename = "authoredAt")]
     pub authored_at: String,
     pub author: BlameAuthorOut,
 }
@@ -356,10 +333,6 @@ pub struct BlameOut {
     pub runs: Vec<BlameRunOut>,
 }
 
-// ---------------------------------------------------------------------------
-// getDiff
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GetDiffParams {
     pub base: String,
@@ -369,13 +342,12 @@ pub struct GetDiffParams {
 
 /// `org.tangled.git.defs#diffSrc`
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DiffSrcOut {
     pub path: String,
     pub oid: Oid,
     pub size: i64,
-    #[serde(rename = "isBinary")]
     pub is_binary: bool,
-    #[serde(rename = "isSubmodule")]
     pub is_submodule: bool,
 }
 
@@ -390,10 +362,9 @@ pub struct LinePairOut {
 
 /// `org.tangled.git.defs#diffHunk`
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DiffHunkOut {
-    #[serde(rename = "novelLhs")]
     pub novel_lhs: Vec<u32>,
-    #[serde(rename = "novelRhs")]
     pub novel_rhs: Vec<u32>,
     pub lines: Vec<LinePairOut>,
 }
@@ -407,24 +378,22 @@ pub struct ByteChangesOut {
 
 /// `org.tangled.git.defs#fileDiff`
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FileDiffOut {
-    #[serde(rename = "lhsSrc")]
     pub lhs_src: DiffSrcOut,
-    #[serde(rename = "rhsSrc")]
     pub rhs_src: DiffSrcOut,
     pub hunks: Vec<DiffHunkOut>,
-    #[serde(rename = "hasByteChanges", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub has_byte_changes: Option<ByteChangesOut>,
-    #[serde(rename = "hasSyntacticChanges")]
     pub has_syntactic_changes: bool,
 }
 
 /// `org.tangled.git.defs#diffStat`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DiffStatOut {
     pub insertions: i64,
     pub deletions: i64,
-    #[serde(rename = "filesChanged")]
     pub files_changed: i64,
 }
 
@@ -434,10 +403,6 @@ pub struct DiffOut {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stats: Option<DiffStatOut>,
 }
-
-// ---------------------------------------------------------------------------
-// getArchive
-// ---------------------------------------------------------------------------
 
 /// Supported repository archive formats.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -554,10 +519,6 @@ pub struct ArchiveData {
     pub bytes: Bytes,
 }
 
-// ---------------------------------------------------------------------------
-// listLanguages
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ListLanguagesParams {
     pub refspec: Option<String>,
@@ -571,19 +532,16 @@ pub struct LanguageOut {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LanguagesOut {
     #[serde(rename = "ref")]
     pub refspec: String,
     pub languages: Vec<LanguageOut>,
-    #[serde(rename = "totalSize", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub total_size: Option<u64>,
-    #[serde(rename = "totalFiles", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub total_files: Option<i64>,
 }
-
-// ---------------------------------------------------------------------------
-// listRefs
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ListRefsParams {
@@ -607,17 +565,14 @@ pub struct DefaultBranchOut {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ListRefsOut {
     pub refs: Vec<RefWireOut>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
-    #[serde(rename = "defaultBranch", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub default_branch: Option<DefaultBranchOut>,
 }
-
-// ---------------------------------------------------------------------------
-// Pagination helpers
-// ---------------------------------------------------------------------------
 
 pub fn clamp_limit(limit: Option<usize>, default: usize, max: usize) -> usize {
     match limit {

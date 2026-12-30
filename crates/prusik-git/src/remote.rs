@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use base64::Engine as _;
+use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use http::header::{self, HeaderName, HeaderValue};
@@ -202,6 +202,7 @@ pub async fn fetch_remote_pack(
     if unique_wants.is_empty() {
         let (pack, _) = empty_pack(format);
         limits.check_pack_bytes(pack.len() as u64)?;
+
         return Ok(pack);
     }
 
@@ -240,6 +241,7 @@ pub async fn fetch_remote_pack(
         ));
     }
     limits.check_pack_bytes(pack.len() as u64)?;
+
     Ok(pack)
 }
 
@@ -313,54 +315,71 @@ async fn discover_v2_ls_refs(
             PktLine::Flush | PktLine::ResponseEnd => break,
             PktLine::Delim => continue,
             PktLine::Data(raw) => {
-                let line = trim_lf_str(raw)?;
-                if let Some(err_msg) = line.strip_prefix("ERR ") {
-                    return Err(GitError::Protocol(format!(
-                        "remote ls-refs error: {}",
-                        err_msg.trim()
-                    )));
-                }
-                if line.is_empty() {
-                    continue;
-                }
-                let mut parts = line.split(' ');
-                let oid_or_unborn = parts
-                    .next()
-                    .ok_or_else(|| GitError::Protocol("malformed ls-refs response line".into()))?;
-                let ref_name = parts
-                    .next()
-                    .ok_or_else(|| GitError::Protocol("missing ref name in ls-refs line".into()))?;
-                if ref_name.is_empty() {
-                    return Err(GitError::Protocol("empty ref name in ls-refs line".into()));
-                }
-
-                let oid = if oid_or_unborn == "unborn" {
-                    None
-                } else {
-                    Some(parse_typed_oid(oid_or_unborn, object_format)?)
-                };
-
-                let mut peeled = None;
-                for attr in parts {
-                    if let Some(target) = attr.strip_prefix("symref-target:") {
-                        if ref_name == "HEAD" {
-                            discovery.head_symref = Some(target.to_string());
-                        }
-                    } else if let Some(peel_hex) = attr.strip_prefix("peeled:") {
-                        peeled = Some(parse_typed_oid(peel_hex, object_format)?);
+                if let Some((remote_ref, head_symref)) = parse_ls_refs_line(raw, object_format)? {
+                    if let Some(symref) = head_symref {
+                        discovery.head_symref = Some(symref);
                     }
+                    discovery.refs.push(remote_ref);
                 }
-
-                discovery.refs.push(RemoteRef {
-                    name: ref_name.to_string(),
-                    oid,
-                    peeled,
-                });
             }
         }
     }
 
     Ok(discovery)
+}
+
+fn parse_ls_refs_line(
+    raw: &[u8],
+    object_format: ObjectFormat,
+) -> Result<Option<(RemoteRef, Option<String>)>, GitError> {
+    let line = trim_lf_str(raw)?;
+    if let Some(err_msg) = line.strip_prefix("ERR ") {
+        return Err(GitError::Protocol(format!(
+            "remote ls-refs error: {}",
+            err_msg.trim()
+        )));
+    }
+    if line.is_empty() {
+        return Ok(None);
+    }
+
+    let mut parts = line.split(' ');
+    let oid_or_unborn = parts
+        .next()
+        .ok_or_else(|| GitError::Protocol("malformed ls-refs response line".into()))?;
+    let ref_name = parts
+        .next()
+        .ok_or_else(|| GitError::Protocol("missing ref name in ls-refs line".into()))?;
+    if ref_name.is_empty() {
+        return Err(GitError::Protocol("empty ref name in ls-refs line".into()));
+    }
+
+    let oid = if oid_or_unborn == "unborn" {
+        None
+    } else {
+        Some(parse_typed_oid(oid_or_unborn, object_format)?)
+    };
+
+    let mut peeled = None;
+    let mut head_symref = None;
+    for attr in parts {
+        if let Some(target) = attr.strip_prefix("symref-target:") {
+            if ref_name == "HEAD" {
+                head_symref = Some(target.to_string());
+            }
+        } else if let Some(peel_hex) = attr.strip_prefix("peeled:") {
+            peeled = Some(parse_typed_oid(peel_hex, object_format)?);
+        }
+    }
+
+    Ok(Some((
+        RemoteRef {
+            name: ref_name.to_string(),
+            oid,
+            peeled,
+        },
+        head_symref,
+    )))
 }
 
 fn parse_v1_discovery(lines: &[&[u8]]) -> Result<RemoteDiscovery, GitError> {
@@ -532,6 +551,7 @@ fn parse_v2_fetch_response(body: &[u8], limits: &PackLimits) -> Result<Bytes, Gi
                     Some(SidebandChannel::Progress) => continue,
                     Some(SidebandChannel::Error) => {
                         let msg = String::from_utf8_lossy(&raw[1..]).trim().to_string();
+
                         return Err(GitError::Protocol(format!("remote error: {msg}")));
                     }
                     None => raw,
@@ -539,6 +559,7 @@ fn parse_v2_fetch_response(body: &[u8], limits: &PackLimits) -> Result<Bytes, Gi
 
                 if let Some(err_bytes) = inner.strip_prefix(b"ERR ") {
                     let msg = String::from_utf8_lossy(err_bytes).trim().to_string();
+
                     return Err(GitError::Protocol(format!("remote error: {msg}")));
                 }
 
@@ -647,6 +668,7 @@ fn parse_v1_upload_pack_response(
         if !in_sideband && body[pos..].starts_with(PACK_MAGIC) {
             let raw_pack = body.slice(pos..);
             limits.check_pack_bytes(raw_pack.len() as u64)?;
+
             return Ok(raw_pack);
         }
 
@@ -685,6 +707,7 @@ fn parse_v1_upload_pack_response(
                 let line = trim_lf(raw);
                 if let Some(err_bytes) = line.strip_prefix(b"ERR ") {
                     let msg = String::from_utf8_lossy(err_bytes).trim().to_string();
+
                     return Err(GitError::Protocol(format!("remote error: {msg}")));
                 }
                 // Consume standard v1 negotiation lines (`NAK`, `ACK ...`,
@@ -696,6 +719,7 @@ fn parse_v1_upload_pack_response(
                 {
                     continue;
                 }
+
                 return Err(GitError::Protocol(format!(
                     "unexpected v1 upload-pack line: {}",
                     String::from_utf8_lossy(line)
@@ -750,6 +774,7 @@ fn parse_info_refs_lines(body: &[u8]) -> Result<Vec<&[u8]>, GitError> {
             PktLine::Data(payload) => lines.push(payload),
         }
     }
+
     Ok(lines)
 }
 
@@ -776,6 +801,7 @@ fn endpoint_url(base: &Url, suffix: &str, query: Option<&str>) -> Result<Url, Gi
     let new_path = format!("{trimmed}/{suffix}");
     url.set_path(&new_path);
     url.set_query(query);
+
     Ok(url)
 }
 
@@ -804,6 +830,7 @@ fn apply_common_headers(
             req.headers.insert(header::AUTHORIZATION, val);
         }
     }
+
     Ok(())
 }
 
@@ -827,6 +854,7 @@ fn split_v1_ref_line(line: &str) -> Result<(&str, &str), GitError> {
     if ref_name.is_empty() {
         return Err(GitError::Protocol("empty ref name in v1 ref line".into()));
     }
+
     Ok((oid_hex, ref_name))
 }
 
@@ -841,6 +869,7 @@ fn handle_sideband_frame(
             let new_len = (pack_buf.len() as u64).saturating_add(data.len() as u64);
             limits.check_pack_bytes(new_len)?;
             pack_buf.extend_from_slice(data);
+
             Ok(())
         }
         SidebandChannel::Progress => Ok(()),
@@ -858,5 +887,6 @@ fn trim_lf(bytes: &[u8]) -> &[u8] {
 fn trim_lf_str(bytes: &[u8]) -> Result<&str, GitError> {
     let s = std::str::from_utf8(trim_lf(bytes))
         .map_err(|_| GitError::Protocol("non-UTF-8 line in remote Git response".into()))?;
+
     Ok(s)
 }

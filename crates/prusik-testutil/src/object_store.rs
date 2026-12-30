@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use bytes::Bytes;
 use futures::StreamExt;
 use prusik_ports::{
-    BoxFuture, ByteStream, ListPage, ObjectMeta, ObjectStore, PortError, PresignRequest,
-    PresignedUrl, PutOptions,
+    ByteStream, ListPage, ObjectMeta, ObjectStore, PortError, PresignRequest, PresignedUrl,
+    PutOptions, portable_async_trait,
 };
 
 type Presigner =
@@ -108,8 +108,9 @@ impl MemObjectStore {
     }
 }
 
+#[portable_async_trait]
 impl ObjectStore for MemObjectStore {
-    fn head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<ObjectMeta>, PortError>> {
+    async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, PortError> {
         let meta = self.items.lock().unwrap().get(key).map(|item| ObjectMeta {
             key: key.to_owned(),
             size: item.bytes.len() as u64,
@@ -117,23 +118,18 @@ impl ObjectStore for MemObjectStore {
             content_type: item.content_type.clone(),
             last_modified_secs: item.last_modified_secs,
         });
-        Box::pin(async move { Ok(meta) })
+        Ok(meta)
     }
 
-    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
+    async fn get(&self, key: &str) -> Result<Option<Bytes>, PortError> {
         self.gets.fetch_add(1, Ordering::SeqCst);
         let val = self.items.lock().unwrap().get(key).map(|i| i.bytes.clone());
-        Box::pin(async move { Ok(val) })
+        Ok(val)
     }
 
-    fn get_range<'a>(
-        &'a self,
-        key: &'a str,
-        range: Range<u64>,
-    ) -> BoxFuture<'a, Result<Bytes, PortError>> {
+    async fn get_range(&self, key: &str, range: Range<u64>) -> Result<Bytes, PortError> {
         self.range_reads.fetch_add(1, Ordering::SeqCst);
-        let res = self
-            .items
+        self.items
             .lock()
             .unwrap()
             .get(key)
@@ -149,52 +145,44 @@ impl ObjectStore for MemObjectStore {
                 } else {
                     Ok(item.bytes.slice(start..end))
                 }
-            });
-        Box::pin(async move { res })
+            })
     }
 
-    fn put<'a>(
-        &'a self,
-        key: &'a str,
-        body: Bytes,
-        opts: PutOptions,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
+    async fn put(&self, key: &str, body: Bytes, opts: PutOptions) -> Result<(), PortError> {
         if let Some(err) = self.put_error.clone() {
-            return Box::pin(async move { Err(err) });
+            return Err(err);
         }
         let mut map = self.items.lock().unwrap();
-        let res = if opts.if_not_exists && map.contains_key(key) {
-            Err(PortError::AlreadyExists(key.to_owned()))
-        } else {
-            map.insert(
-                key.to_owned(),
-                StoredObject {
-                    bytes: body,
-                    content_type: opts
-                        .content_type
-                        .or_else(|| Some("application/octet-stream".to_owned())),
-                    last_modified_secs: self.default_last_modified,
-                },
-            );
-            Ok(())
-        };
-        Box::pin(async move { res })
+        if opts.if_not_exists && map.contains_key(key) {
+            return Err(PortError::AlreadyExists(key.to_owned()));
+        }
+        map.insert(
+            key.to_owned(),
+            StoredObject {
+                bytes: body,
+                content_type: opts
+                    .content_type
+                    .or_else(|| Some("application/octet-stream".to_owned())),
+                last_modified_secs: self.default_last_modified,
+            },
+        );
+        Ok(())
     }
 
-    fn delete_batch<'a>(&'a self, keys: &'a [String]) -> BoxFuture<'a, Result<(), PortError>> {
+    async fn delete_batch(&self, keys: &[String]) -> Result<(), PortError> {
         let mut map = self.items.lock().unwrap();
         for key in keys {
             map.remove(key);
         }
-        Box::pin(async { Ok(()) })
+        Ok(())
     }
 
-    fn list<'a>(
-        &'a self,
-        prefix: &'a str,
-        cursor: Option<&'a str>,
+    async fn list(
+        &self,
+        prefix: &str,
+        cursor: Option<&str>,
         limit: u32,
-    ) -> BoxFuture<'a, Result<ListPage, PortError>> {
+    ) -> Result<ListPage, PortError> {
         let limit_usize = limit.max(1) as usize;
         let mut objects: Vec<ObjectMeta> = self
             .items
@@ -220,23 +208,17 @@ impl ObjectStore for MemObjectStore {
         } else {
             None
         };
-        Box::pin(async move {
-            Ok(ListPage {
-                objects,
-                next_cursor,
-            })
+        Ok(ListPage {
+            objects,
+            next_cursor,
         })
     }
 
-    fn presign<'a>(
-        &'a self,
-        req: PresignRequest,
-    ) -> BoxFuture<'a, Result<Option<PresignedUrl>, PortError>> {
-        let res = match &self.presigner {
+    async fn presign(&self, req: PresignRequest) -> Result<Option<PresignedUrl>, PortError> {
+        match &self.presigner {
             Some(f) => f(req),
             None => Ok(None),
-        };
-        Box::pin(async move { res })
+        }
     }
 }
 

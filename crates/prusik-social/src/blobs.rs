@@ -97,6 +97,7 @@ fn sniff_bmff(prefix: &[u8]) -> Option<&'static str> {
             _ => {}
         }
     }
+
     heif.or(mp4.then_some("video/mp4"))
 }
 
@@ -116,6 +117,7 @@ pub fn detect_mime(bytes: &[u8], hint: Option<&str>) -> String {
     if let Some(mime) = sniff_mime(bytes) {
         return mime.to_owned();
     }
+
     match hint.map(str::trim) {
         None | Some("") | Some("*/*") => OCTET_STREAM.to_owned(),
         Some(h) if is_html_mime(h) => OCTET_STREAM.to_owned(),
@@ -137,6 +139,7 @@ pub fn validate_blob_mime(mime: &str, what: &str) -> SocialResult<()> {
              `application/octet-stream` instead."
         )));
     }
+
     Ok(())
 }
 
@@ -154,6 +157,7 @@ pub fn validate_upload_blob(bytes: &[u8], content_type: Option<&str>) -> SocialR
             "An attachment is at most {MAX_UPLOAD_BYTES} bytes, and this upload sends {size}."
         )));
     }
+
     Ok(ClaimedBlob {
         cid: BlobCid::from_bytes(bytes),
         mime_type: detect_mime(bytes, content_type),
@@ -174,23 +178,23 @@ pub struct ClaimedBlob {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct BlobInputRaw {
     #[serde(rename = "$type", default)]
     kind: Option<String>,
     #[serde(rename = "ref")]
     cid: BlobCid,
-    #[serde(rename = "mimeType")]
     mime_type: String,
     size: u64,
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct BlobEncoding<'a> {
     #[serde(rename = "$type")]
     kind: &'static str,
     #[serde(rename = "ref")]
     cid: BlobCid,
-    #[serde(rename = "mimeType")]
     mime_type: &'a str,
     size: u64,
 }
@@ -217,6 +221,7 @@ impl<'de> Deserialize<'de> for ClaimedBlob {
                 "expected blob `$type` to be \"blob\", got \"{kind}\""
             )));
         }
+
         Ok(Self {
             cid: raw.cid,
             mime_type: raw.mime_type,
@@ -261,6 +266,7 @@ impl MarkupEmbed {
                         blob.size
                     )));
                 }
+
                 Ok(Self::Image(blob))
             }
             (VIDEO_EMBED_TYPE, None, Some(blob)) => {
@@ -278,6 +284,7 @@ impl MarkupEmbed {
                         blob.size
                     )));
                 }
+
                 Ok(Self::Video(blob))
             }
             (other, ..) => Err(WireError::invalid_request(format!(
@@ -388,5 +395,6 @@ pub async fn verify_blob_admission(
             }
         }
     }
+
     Ok(())
 }

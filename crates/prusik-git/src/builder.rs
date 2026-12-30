@@ -55,6 +55,7 @@ pub async fn build_pack(
     let format = reader.format();
     if req.wants.is_empty() {
         let (pack_bytes, checksum) = empty_pack(format);
+
         return Ok(BuiltPack {
             pack_bytes,
             object_count: 0,
@@ -283,6 +284,7 @@ impl CommitCache {
                 self.unindexed.insert(oid);
             }
         }
+
         Ok(())
     }
 
@@ -311,6 +313,7 @@ impl CommitCache {
         }
         let row = extract_commit_row(oid, &bytes, reader.format())?;
         self.rows.insert(oid, row.clone());
+
         Ok(Some(row))
     }
 }
@@ -321,6 +324,97 @@ enum Paint {
     Uninteresting,
 }
 
+#[derive(Default)]
+struct StandardCommitWalk {
+    paint: HashMap<Oid, Paint>,
+    in_heap: HashSet<Oid>,
+    heap: BinaryHeap<(i64, Oid)>,
+    interesting_in_heap: usize,
+    boundary_haves: Vec<Oid>,
+    boundary_seen: HashSet<Oid>,
+}
+
+impl StandardCommitWalk {
+    fn mark_boundary(&mut self, oid: Oid) {
+        if self.boundary_seen.insert(oid) {
+            self.boundary_haves.push(oid);
+        }
+    }
+
+    fn enqueue(&mut self, oid: Oid, committer_time: i64, state: Paint) {
+        self.paint.insert(oid, state);
+        self.in_heap.insert(oid);
+        self.heap.push((committer_time, oid));
+        if state == Paint::Interesting {
+            self.interesting_in_heap += 1;
+        }
+    }
+
+    async fn expand_interesting(
+        &mut self,
+        reader: &PackObjectReader,
+        parents: Vec<Oid>,
+        stops: &[Oid],
+        cache: &mut CommitCache,
+    ) -> Result<(), GitError> {
+        for parent in parents {
+            match self.paint.get(&parent).copied() {
+                Some(Paint::Uninteresting) => self.mark_boundary(parent),
+                Some(Paint::Interesting) => {}
+                None => {
+                    if let Some(parent_row) = cache
+                        .load(reader, parent, stops, COMMIT_PREFETCH_LIMIT)
+                        .await?
+                    {
+                        self.enqueue(parent, parent_row.committer_time, Paint::Interesting);
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn expand_uninteresting(
+        &mut self,
+        reader: &PackObjectReader,
+        parents: Vec<Oid>,
+        stops: &[Oid],
+        cache: &mut CommitCache,
+    ) -> Result<(), GitError> {
+        for parent in parents {
+            match self.paint.get(&parent).copied() {
+                Some(Paint::Uninteresting) => {}
+                Some(Paint::Interesting) => {
+                    self.paint.insert(parent, Paint::Uninteresting);
+                    if self.in_heap.contains(&parent) {
+                        self.interesting_in_heap = self.interesting_in_heap.saturating_sub(1);
+                    } else if let Some(parent_row) = cache
+                        .load(reader, parent, stops, COMMIT_PREFETCH_LIMIT)
+                        .await?
+                    {
+                        // Re-queue already-popped skewed commit so its parents
+                        // are painted too.
+                        self.in_heap.insert(parent);
+                        self.heap.push((parent_row.committer_time, parent));
+                    }
+                    self.mark_boundary(parent);
+                }
+                None => {
+                    if let Some(parent_row) = cache
+                        .load(reader, parent, stops, COMMIT_PREFETCH_LIMIT)
+                        .await?
+                    {
+                        self.enqueue(parent, parent_row.committer_time, Paint::Uninteresting);
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
 async fn walk_commits_standard(
     reader: &PackObjectReader,
     wants: &[Oid],
@@ -328,11 +422,6 @@ async fn walk_commits_standard(
     client_shallow: &HashSet<Oid>,
     cache: &mut CommitCache,
 ) -> Result<(Vec<Oid>, Vec<Oid>), GitError> {
-    let mut paint: HashMap<Oid, Paint> = HashMap::new();
-    let mut in_heap: HashSet<Oid> = HashSet::new();
-    let mut heap: BinaryHeap<(i64, Oid)> = BinaryHeap::new();
-    let mut interesting_in_heap = 0usize;
-
     let shallow_stops: Vec<Oid> = client_shallow.iter().copied().collect();
     let mut interesting_stops: Vec<Oid> =
         Vec::with_capacity(have_commits.len() + shallow_stops.len());
@@ -351,24 +440,28 @@ async fn walk_commits_standard(
         )
         .await?;
 
-    let mut boundary_haves: Vec<Oid> = Vec::with_capacity(have_commits.len());
-    let mut boundary_seen: HashSet<Oid> = HashSet::with_capacity(have_commits.len());
+    let mut walk = StandardCommitWalk {
+        boundary_haves: Vec::with_capacity(have_commits.len()),
+        boundary_seen: HashSet::with_capacity(have_commits.len()),
+        ..StandardCommitWalk::default()
+    };
 
     for &oid in have_commits {
-        if let Some(row) = cache
+        let Some(row) = cache
             .load(reader, oid, &shallow_stops, COMMIT_PREFETCH_LIMIT)
             .await?
-            && paint.insert(oid, Paint::Uninteresting).is_none()
-        {
-            if boundary_seen.insert(oid) {
-                boundary_haves.push(oid);
-            }
-            in_heap.insert(oid);
-            heap.push((row.committer_time, oid));
+        else {
+            continue;
+        };
+        if walk.paint.contains_key(&oid) {
+            continue;
         }
+        walk.mark_boundary(oid);
+        walk.enqueue(oid, row.committer_time, Paint::Uninteresting);
     }
+
     for &oid in wants {
-        if paint.contains_key(&oid) {
+        if walk.paint.contains_key(&oid) {
             continue;
         }
         let Some(row) = cache
@@ -377,102 +470,47 @@ async fn walk_commits_standard(
         else {
             return Err(GitError::MissingObject(oid));
         };
-        paint.insert(oid, Paint::Interesting);
-        in_heap.insert(oid);
-        heap.push((row.committer_time, oid));
-        interesting_in_heap += 1;
+        walk.enqueue(oid, row.committer_time, Paint::Interesting);
     }
 
     let mut selected = Vec::new();
 
-    while interesting_in_heap > 0 {
-        let Some((_, oid)) = heap.pop() else {
+    while walk.interesting_in_heap > 0 {
+        let Some((_, oid)) = walk.heap.pop() else {
             break;
         };
-        if !in_heap.remove(&oid) {
+        if !walk.in_heap.remove(&oid) {
             continue;
         }
-        let state = *paint.get(&oid).expect("queued commit is painted");
+        let state = *walk.paint.get(&oid).expect("queued commit is painted");
+        let parents = cache
+            .rows
+            .get(&oid)
+            .map(|r| r.parents.clone())
+            .unwrap_or_default();
+
         match state {
             Paint::Interesting => {
-                interesting_in_heap -= 1;
+                walk.interesting_in_heap -= 1;
                 selected.push(oid);
                 if client_shallow.contains(&oid) {
                     continue;
                 }
-                let parents = cache
-                    .rows
-                    .get(&oid)
-                    .map(|r| r.parents.clone())
-                    .unwrap_or_default();
-                for parent in parents {
-                    match paint.get(&parent).copied() {
-                        Some(Paint::Uninteresting) => {
-                            if boundary_seen.insert(parent) {
-                                boundary_haves.push(parent);
-                            }
-                        }
-                        Some(Paint::Interesting) => {}
-                        None => {
-                            if let Some(parent_row) = cache
-                                .load(reader, parent, &interesting_stops, COMMIT_PREFETCH_LIMIT)
-                                .await?
-                            {
-                                paint.insert(parent, Paint::Interesting);
-                                in_heap.insert(parent);
-                                heap.push((parent_row.committer_time, parent));
-                                interesting_in_heap += 1;
-                            }
-                        }
-                    }
-                }
+                walk.expand_interesting(reader, parents, &interesting_stops, cache)
+                    .await?;
             }
             Paint::Uninteresting => {
-                let parents = cache
-                    .rows
-                    .get(&oid)
-                    .map(|r| r.parents.clone())
-                    .unwrap_or_default();
-                for parent in parents {
-                    match paint.get(&parent).copied() {
-                        Some(Paint::Uninteresting) => {}
-                        Some(Paint::Interesting) => {
-                            paint.insert(parent, Paint::Uninteresting);
-                            if in_heap.contains(&parent) {
-                                interesting_in_heap = interesting_in_heap.saturating_sub(1);
-                            } else if let Some(parent_row) = cache
-                                .load(reader, parent, &shallow_stops, COMMIT_PREFETCH_LIMIT)
-                                .await?
-                            {
-                                // Re-queue already-popped skewed commit so its
-                                // parents are painted too.
-                                in_heap.insert(parent);
-                                heap.push((parent_row.committer_time, parent));
-                            }
-                            if boundary_seen.insert(parent) {
-                                boundary_haves.push(parent);
-                            }
-                        }
-                        None => {
-                            if let Some(parent_row) = cache
-                                .load(reader, parent, &shallow_stops, COMMIT_PREFETCH_LIMIT)
-                                .await?
-                            {
-                                paint.insert(parent, Paint::Uninteresting);
-                                in_heap.insert(parent);
-                                heap.push((parent_row.committer_time, parent));
-                            }
-                        }
-                    }
-                }
+                walk.expand_uninteresting(reader, parents, &shallow_stops, cache)
+                    .await?;
             }
         }
     }
 
     // Filter out any commits that were re-painted uninteresting after being
     // selected (rare skew).
-    selected.retain(|oid| paint.get(oid) == Some(&Paint::Interesting));
-    Ok((selected, boundary_haves))
+    selected.retain(|oid| walk.paint.get(oid) == Some(&Paint::Interesting));
+
+    Ok((selected, walk.boundary_haves))
 }
 
 async fn walk_commits_shallow(
@@ -650,6 +688,7 @@ async fn walk_commits_shallow(
         .filter(|oid| !client_held.contains(oid))
         .collect();
     let boundary_haves: Vec<Oid> = client_held.into_iter().collect();
+
     Ok((selected, boundary_haves, shallow_out, unshallow))
 }
 
@@ -698,6 +737,7 @@ async fn collect_excluded_tree_objects(
         }
         frontier = next;
     }
+
     Ok(())
 }
 
@@ -783,14 +823,15 @@ async fn walk_filtered_trees(
                         next_frontier.push((child, next_rem));
                     }
                     EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => {
-                        if takes_blobs && !selected_set.contains(&child) && blob_seen.insert(child)
+                        if !takes_blobs || selected_set.contains(&child) || !blob_seen.insert(child)
                         {
-                            if filter.blob_limit.is_some() {
-                                blob_candidates.push(child);
-                            } else {
-                                selected_set.insert(child);
-                                selected_oids.push(child);
-                            }
+                            continue;
+                        }
+                        if filter.blob_limit.is_some() {
+                            blob_candidates.push(child);
+                        } else {
+                            selected_set.insert(child);
+                            selected_oids.push(child);
                         }
                     }
                 }
@@ -899,6 +940,128 @@ fn order_oids_base_first(
     (ordered, cycle_breaks, depth_breaks)
 }
 
+struct UnwoundDeltaChain {
+    base: (ObjectKind, Bytes),
+    deltas: Vec<(Oid, Vec<u8>)>,
+}
+
+struct DepthBreakMaterializer<'a> {
+    loc_by_oid: &'a HashMap<Oid, PackLocation>,
+    raw_entries: &'a HashMap<Oid, Bytes>,
+    reconstructed: &'a mut HashMap<Oid, (ObjectKind, Bytes)>,
+    materialized: HashMap<Oid, (ObjectKind, Bytes)>,
+    total_inflated: u64,
+    format: ObjectFormat,
+    limits: PackLimits,
+}
+
+impl DepthBreakMaterializer<'_> {
+    fn materialize_all(
+        &mut self,
+        ordered: &[Oid],
+        depth_breaks: &HashSet<Oid>,
+    ) -> Result<(), GitError> {
+        for &target in ordered {
+            if !depth_breaks.contains(&target) || self.reconstructed.contains_key(&target) {
+                continue;
+            }
+            let UnwoundDeltaChain {
+                base: mut current_obj,
+                deltas: mut delta_stack,
+            } = self.unwind_delta_chain(target)?;
+            while let Some((oid, delta)) = delta_stack.pop() {
+                let data = apply_delta(&current_obj.1, &delta, self.limits)?;
+                self.total_inflated = self.total_inflated.saturating_add(data.len() as u64);
+                self.limits
+                    .check_total_inflated_bytes(self.total_inflated)?;
+                current_obj = (current_obj.0, Bytes::from(data));
+                self.materialized.insert(oid, current_obj.clone());
+            }
+            self.reconstructed.insert(target, current_obj);
+        }
+
+        Ok(())
+    }
+
+    /// Walks backwards from `target` to the nearest already-materialized or
+    /// raw base object.
+    fn unwind_delta_chain(&mut self, target: Oid) -> Result<UnwoundDeltaChain, GitError> {
+        let max_hops = self.limits.max_delta_depth.saturating_add(1);
+        let mut delta_stack: Vec<(Oid, Vec<u8>)> = Vec::new();
+        let mut cur = target;
+
+        loop {
+            if let Some(obj) = self
+                .reconstructed
+                .get(&cur)
+                .or_else(|| self.materialized.get(&cur))
+                .cloned()
+            {
+                return Ok(UnwoundDeltaChain {
+                    base: obj,
+                    deltas: delta_stack,
+                });
+            }
+
+            let raw = self
+                .raw_entries
+                .get(&cur)
+                .ok_or(GitError::MissingObject(cur))?;
+            let (entry_kind, declared_size, hdr_len) = decode_entry_header(raw, self.format)?;
+            let (payload, _) = inflate_bounded(
+                &raw[hdr_len..],
+                declared_size,
+                self.limits,
+                &mut self.total_inflated,
+            )?;
+
+            if let RawEntryKind::Base(kind) = entry_kind {
+                let obj = (kind, Bytes::from(payload));
+                self.materialized.insert(cur, obj.clone());
+
+                return Ok(UnwoundDeltaChain {
+                    base: obj,
+                    deltas: delta_stack,
+                });
+            }
+
+            let base_oid = validate_delta_base(cur, entry_kind, self.loc_by_oid)?;
+            delta_stack.push((cur, payload));
+            if delta_stack.len() > max_hops {
+                return Err(GitError::CorruptObject {
+                    oid: Some(target),
+                    message: "in-pack delta chain exceeded depth-break bound".into(),
+                });
+            }
+            cur = base_oid;
+        }
+    }
+}
+
+fn validate_delta_base(
+    oid: Oid,
+    entry_kind: RawEntryKind,
+    loc_by_oid: &HashMap<Oid, PackLocation>,
+) -> Result<Oid, GitError> {
+    let base_oid = loc_by_oid
+        .get(&oid)
+        .and_then(|l| l.delta_base)
+        .ok_or_else(|| GitError::CorruptObject {
+            oid: Some(oid),
+            message: "on-disk delta contradicts metadata delta_base=None".into(),
+        })?;
+    if let RawEntryKind::RefDelta { base_oid: raw_base } = entry_kind
+        && raw_base != base_oid
+    {
+        return Err(GitError::CorruptObject {
+            oid: Some(oid),
+            message: format!("on-disk REF_DELTA base {raw_base} contradicts metadata {base_oid}"),
+        });
+    }
+
+    Ok(base_oid)
+}
+
 /// Reconstructs `depth_breaks` objects from already-fetched `raw_entries` and
 /// `reconstructed` objects in base-first `ordered` sequence.
 ///
@@ -915,81 +1078,17 @@ fn materialize_depth_breaks(
     format: ObjectFormat,
     limits: PackLimits,
 ) -> Result<(), GitError> {
-    let mut materialized: HashMap<Oid, (ObjectKind, Bytes)> = HashMap::new();
-    let mut total_inflated = 0u64;
-    let max_hops = limits.max_delta_depth.saturating_add(1);
+    let mut materializer = DepthBreakMaterializer {
+        loc_by_oid,
+        raw_entries,
+        reconstructed,
+        materialized: HashMap::new(),
+        total_inflated: 0,
+        format,
+        limits,
+    };
 
-    for &target in ordered {
-        if !depth_breaks.contains(&target) || reconstructed.contains_key(&target) {
-            continue;
-        }
-
-        // Walk backwards from `target` to the nearest already-materialized or
-        // raw base object.
-        let mut delta_stack: Vec<(Oid, Vec<u8>)> = Vec::new();
-        let mut cur = target;
-        let mut current_obj = loop {
-            if let Some(obj) = reconstructed
-                .get(&cur)
-                .or_else(|| materialized.get(&cur))
-                .cloned()
-            {
-                break obj;
-            }
-            let raw = raw_entries.get(&cur).ok_or(GitError::MissingObject(cur))?;
-            let (entry_kind, declared_size, hdr_len) = decode_entry_header(raw, format)?;
-            let (payload, _) =
-                inflate_bounded(&raw[hdr_len..], declared_size, limits, &mut total_inflated)?;
-            match entry_kind {
-                RawEntryKind::Base(kind) => {
-                    let obj = (kind, Bytes::from(payload));
-                    materialized.insert(cur, obj.clone());
-                    break obj;
-                }
-                RawEntryKind::OfsDelta { .. } | RawEntryKind::RefDelta { .. } => {
-                    let base_oid =
-                        loc_by_oid
-                            .get(&cur)
-                            .and_then(|l| l.delta_base)
-                            .ok_or_else(|| GitError::CorruptObject {
-                                oid: Some(cur),
-                                message: "on-disk delta contradicts metadata delta_base=None"
-                                    .into(),
-                            })?;
-                    if let RawEntryKind::RefDelta { base_oid: raw_base } = entry_kind
-                        && raw_base != base_oid
-                    {
-                        return Err(GitError::CorruptObject {
-                            oid: Some(cur),
-                            message: format!(
-                                "on-disk REF_DELTA base {raw_base} contradicts metadata {base_oid}"
-                            ),
-                        });
-                    }
-                    delta_stack.push((cur, payload));
-                    if delta_stack.len() > max_hops {
-                        return Err(GitError::CorruptObject {
-                            oid: Some(target),
-                            message: "in-pack delta chain exceeded depth-break bound".into(),
-                        });
-                    }
-                    cur = base_oid;
-                }
-            }
-        };
-
-        while let Some((oid, delta)) = delta_stack.pop() {
-            let data = apply_delta(&current_obj.1, &delta, limits)?;
-            total_inflated = total_inflated.saturating_add(data.len() as u64);
-            limits.check_total_inflated_bytes(total_inflated)?;
-            current_obj = (current_obj.0, Bytes::from(data));
-            materialized.insert(oid, current_obj.clone());
-        }
-
-        reconstructed.insert(target, current_obj);
-    }
-
-    Ok(())
+    materializer.materialize_all(ordered, depth_breaks)
 }
 
 async fn emit_pack_for_oids(

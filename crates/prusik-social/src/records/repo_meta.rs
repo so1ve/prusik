@@ -18,14 +18,14 @@ use crate::{
     collaborator_collection,
 };
 
-// ── org.tangled.graph.collaborator ──────────────────────────────────────────
+// org.tangled.graph.collaborator
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct CollaboratorIn {
     #[serde(rename = "$type", default)]
     kind: Option<String>,
-    #[serde(rename = "createdAt", default)]
+    #[serde(default)]
     _created_at: Option<IgnoredAny>,
 }
 
@@ -64,6 +64,7 @@ impl CollaboratorRecord {
             ));
         }
         let body = Self::new(created_at).body()?;
+
         Ok((address, subject, body))
     }
 
@@ -83,6 +84,7 @@ impl CollaboratorRecord {
         let subject = AccountDid::new(did_rkey.as_str())?;
         let address = RecordAddress::new(collaborator_collection(), RecordRkey::subject(did_rkey))
             .map_err(|err| WireError::invalid_request(err.to_string()))?;
+
         Ok((address, subject))
     }
 }
@@ -90,10 +92,10 @@ impl CollaboratorRecord {
 impl Serialize for CollaboratorRecord {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
         struct Raw<'a> {
             #[serde(rename = "$type")]
             record_type: &'static str,
-            #[serde(rename = "createdAt")]
             created_at: &'a str,
         }
         Raw {
@@ -104,7 +106,7 @@ impl Serialize for CollaboratorRecord {
     }
 }
 
-// ── org.tangled.label.definition ────────────────────────────────────────────
+// org.tangled.label.definition
 
 /// Validated label display name (`1..=64` graphemes, `<= 640` bytes).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
@@ -129,6 +131,7 @@ impl LabelName {
                 "Label name of {count} graphemes is over the {MAX_LABEL_GRAPHEMES} grapheme limit"
             )));
         }
+
         Ok(Self(value))
     }
 
@@ -160,6 +163,7 @@ impl LabelColor {
                 "Color must read as a hex value like #79FFE1, of three, four, six or eight digits",
             ));
         }
+
         Ok(Self(value.to_ascii_uppercase()))
     }
 
@@ -176,14 +180,14 @@ impl<'de> Deserialize<'de> for LabelColor {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct LabelDefIn {
     #[serde(rename = "$type", default)]
     kind: Option<String>,
     name: LabelName,
     #[serde(default)]
     color: Option<LabelColor>,
-    #[serde(rename = "createdAt", default)]
+    #[serde(default)]
     _created_at: Option<IgnoredAny>,
     #[serde(rename = "x-tngl-editor", default)]
     _editor: Option<IgnoredAny>,
@@ -200,6 +204,7 @@ impl LabelDefDraft {
     pub fn parse(value: Value) -> SocialResult<Self> {
         let raw: LabelDefIn = decode_record(value, LABEL_DEF_COLLECTION)?;
         kind_matches(raw.kind.as_deref(), LABEL_DEF_COLLECTION)?;
+
         Ok(Self {
             name: raw.name,
             color: raw.color,
@@ -248,13 +253,13 @@ impl LabelDefRecord {
 impl Serialize for LabelDefRecord {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
         struct Raw<'a> {
             name: &'a LabelName,
             #[serde(skip_serializing_if = "Option::is_none")]
             color: &'a Option<LabelColor>,
             #[serde(rename = "$type")]
             record_type: &'static str,
-            #[serde(rename = "createdAt")]
             created_at: &'a str,
             #[serde(rename = "x-tngl-editor")]
             editor: &'a AccountDid,
@@ -270,17 +275,17 @@ impl Serialize for LabelDefRecord {
     }
 }
 
-// ── org.tangled.repo.artifact ───────────────────────────────────────────────
+// org.tangled.repo.artifact
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct ArtifactIn {
     #[serde(rename = "$type", default)]
     kind: Option<String>,
     subject: OidInput,
     name: String,
     artifact: ClaimedBlob,
-    #[serde(rename = "createdAt", default)]
+    #[serde(default)]
     _created_at: Option<IgnoredAny>,
 }
 
@@ -304,6 +309,7 @@ impl ArtifactDraft {
             )));
         }
         validate_blob_mime(&raw.artifact.mime_type, "artifact")?;
+
         Ok(Self {
             subject,
             name: raw.name,
@@ -341,13 +347,13 @@ impl ArtifactRecord {
 impl Serialize for ArtifactRecord {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
         struct Raw<'a> {
             #[serde(rename = "$type")]
             record_type: &'static str,
             subject: OidEncoding<'a>,
             name: &'a str,
             artifact: &'a ClaimedBlob,
-            #[serde(rename = "createdAt")]
             created_at: &'a str,
             #[serde(rename = "x-tngl-editor")]
             editor: &'a AccountDid,

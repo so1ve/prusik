@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use prusik_ports::{
-    BlobListPage, BlockRecord, BoxFuture, Clock, CommitGraphPage, CommitGraphQuery, CommitRow,
+    BlobListPage, BlockRecord, Clock, CommitGraphPage, CommitGraphQuery, CommitRow,
     CompactionSwapTx, GitMetaReader, HandoverRecord, HistoricalRecordBlock, HostedRepo,
     ImportState, InviteCodeRecord, KeyReservation, ListRecordVersionsQuery, ListRecordsQuery,
     MemberRecord, NotifyRegistration, OutboxEntry, PackLocation, PackMeta, PackState, PortError,
@@ -13,7 +13,7 @@ use prusik_ports::{
     RecordCommitTx, RecordVersionEntry, RecordVersionsPage, RecordWrite, RecordWriteKind,
     RefSnapshot, RegistryStore, RepoGitSnapshot, RepoListPage, RepoMetaStore, RepoPatch,
     SignedAtCommit, SocialIndexEntry, SocialStanding, SpaceLease, StoredBlobMeta, StoredLfsObject,
-    StoredRecord, SwapCondition,
+    StoredRecord, SwapCondition, portable_async_trait,
 };
 use prusik_types::{
     AccountDid, BlobCid, BranchName, ContributionPolicy, ObjectFormat, Oid, RecordCid,
@@ -486,10 +486,10 @@ fn walk_commits_from_tip(
     finish_commit_page(collected, limit)
 }
 
+#[portable_async_trait]
 impl GitMetaReader for MemRepoMetaStore {
-    fn list_refs<'a>(&'a self, repo: &'a RepoDid) -> BoxFuture<'a, Result<RefSnapshot, PortError>> {
-        let res = self
-            .repos
+    async fn list_refs(&self, repo: &RepoDid) -> Result<RefSnapshot, PortError> {
+        self.repos
             .lock()
             .unwrap()
             .get(repo)
@@ -497,78 +497,64 @@ impl GitMetaReader for MemRepoMetaStore {
                 default_branch: s.hosted.default_branch.clone(),
                 refs: s.refs.clone(),
             })
-            .ok_or_else(|| PortError::NotFound(repo.to_string()));
-        Box::pin(async move { res })
+            .ok_or_else(|| PortError::NotFound(repo.to_string()))
     }
 
-    fn lookup_objects<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        oids: &'a [Oid],
+    async fn lookup_objects(
+        &self,
+        repo: &RepoDid,
+        oids: &[Oid],
         max_delta_depth: usize,
-    ) -> BoxFuture<'a, Result<Vec<PackLocation>, PortError>> {
+    ) -> Result<Vec<PackLocation>, PortError> {
         self.lookup_calls.fetch_add(1, Ordering::SeqCst);
         if max_delta_depth > 0 {
             self.lookup_with_bases_calls.fetch_add(1, Ordering::SeqCst);
         }
         let guard = self.repos.lock().unwrap();
-        let res = match guard.get(repo) {
-            None => Err(PortError::NotFound(repo.to_string())),
-            Some(state) => {
-                let mut found = Vec::new();
-                let mut seen = HashSet::new();
-                let mut frontier = Vec::new();
-                for &oid in oids {
-                    if seen.insert(oid) {
-                        frontier.push(oid);
-                    }
-                }
-                for depth in 0..=max_delta_depth {
-                    if frontier.is_empty() {
-                        break;
-                    }
-                    let mut next = Vec::new();
-                    for oid in frontier {
-                        let Some(loc) = state.objects.get(&oid) else {
-                            continue;
-                        };
-                        if depth < max_delta_depth
-                            && let Some(base) = loc.delta_base
-                            && seen.insert(base)
-                        {
-                            next.push(base);
-                        }
-                        found.push(loc.clone());
-                    }
-                    frontier = next;
-                }
-                Ok(found)
-            }
+        let Some(state) = guard.get(repo) else {
+            return Err(PortError::NotFound(repo.to_string()));
         };
-        drop(guard);
-        Box::pin(async move { res })
+        let mut found = Vec::new();
+        let mut seen = HashSet::new();
+        let mut frontier = Vec::new();
+        for &oid in oids {
+            if seen.insert(oid) {
+                frontier.push(oid);
+            }
+        }
+        for depth in 0..=max_delta_depth {
+            if frontier.is_empty() {
+                break;
+            }
+            let mut next = Vec::new();
+            for oid in frontier {
+                let Some(loc) = state.objects.get(&oid) else {
+                    continue;
+                };
+                if depth < max_delta_depth
+                    && let Some(base) = loc.delta_base
+                    && seen.insert(base)
+                {
+                    next.push(base);
+                }
+                found.push(loc.clone());
+            }
+            frontier = next;
+        }
+        Ok(found)
     }
 
-    fn list_packs<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<PackMeta>, PortError>> {
-        let res = self
-            .repos
+    async fn list_packs(&self, repo: &RepoDid) -> Result<Vec<PackMeta>, PortError> {
+        self.repos
             .lock()
             .unwrap()
             .get(repo)
             .map(|s| s.packs.clone())
-            .ok_or_else(|| PortError::NotFound(repo.to_string()));
-        Box::pin(async move { res })
+            .ok_or_else(|| PortError::NotFound(repo.to_string()))
     }
 
-    fn list_pack_headers<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<PackMeta>, PortError>> {
-        let res = self
-            .repos
+    async fn list_pack_headers(&self, repo: &RepoDid) -> Result<Vec<PackMeta>, PortError> {
+        self.repos
             .lock()
             .unwrap()
             .get(repo)
@@ -581,283 +567,252 @@ impl GitMetaReader for MemRepoMetaStore {
                     })
                     .collect()
             })
-            .ok_or_else(|| PortError::NotFound(repo.to_string()));
-        Box::pin(async move { res })
+            .ok_or_else(|| PortError::NotFound(repo.to_string()))
     }
 
-    fn prefetch_commit_graph<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        starts: &'a [Oid],
-        stop_at: &'a [Oid],
+    async fn prefetch_commit_graph(
+        &self,
+        repo: &RepoDid,
+        starts: &[Oid],
+        stop_at: &[Oid],
         limit: usize,
-    ) -> BoxFuture<'a, Result<Vec<CommitRow>, PortError>> {
+    ) -> Result<Vec<CommitRow>, PortError> {
         self.prefetch_calls.fetch_add(1, Ordering::SeqCst);
         let guard = self.repos.lock().unwrap();
-        let res = match guard.get(repo) {
-            None => Err(PortError::NotFound(repo.to_string())),
-            Some(state) => {
-                if starts.is_empty() || limit == 0 {
-                    Ok(Vec::new())
-                } else {
-                    let stop_set: HashSet<Oid> = stop_at.iter().copied().collect();
-                    let mut seen: HashSet<Oid> = HashSet::new();
-                    let mut queue: VecDeque<Oid> = VecDeque::new();
-                    for &oid in starts {
-                        if seen.insert(oid) {
-                            queue.push_back(oid);
-                        }
+        let Some(state) = guard.get(repo) else {
+            return Err(PortError::NotFound(repo.to_string()));
+        };
+        if starts.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let stop_set: HashSet<Oid> = stop_at.iter().copied().collect();
+        let mut seen: HashSet<Oid> = HashSet::new();
+        let mut queue: VecDeque<Oid> = VecDeque::new();
+        for &oid in starts {
+            if seen.insert(oid) {
+                queue.push_back(oid);
+            }
+        }
+        let mut out = Vec::new();
+        while let Some(oid) = queue.pop_front() {
+            if out.len() >= limit {
+                break;
+            }
+            let Some(row) = state.commits.get(&oid).cloned() else {
+                continue;
+            };
+            if !stop_set.contains(&oid) {
+                for &parent in &row.parents {
+                    if seen.insert(parent) {
+                        queue.push_back(parent);
                     }
-                    let mut out = Vec::new();
-                    while let Some(oid) = queue.pop_front() {
-                        if out.len() >= limit {
-                            break;
-                        }
-                        let Some(row) = state.commits.get(&oid).cloned() else {
-                            continue;
-                        };
-                        if !stop_set.contains(&oid) {
-                            for &parent in &row.parents {
-                                if seen.insert(parent) {
-                                    queue.push_back(parent);
-                                }
-                            }
-                        }
-                        out.push(row);
-                    }
-                    Ok(out)
                 }
             }
-        };
-        drop(guard);
-        Box::pin(async move { res })
+            out.push(row);
+        }
+        Ok(out)
     }
 
-    fn query_commits<'a>(
-        &'a self,
-        repo: &'a RepoDid,
+    async fn query_commits(
+        &self,
+        repo: &RepoDid,
         query: CommitGraphQuery,
-    ) -> BoxFuture<'a, Result<CommitGraphPage, PortError>> {
+    ) -> Result<CommitGraphPage, PortError> {
         self.query_commits_calls.fetch_add(1, Ordering::SeqCst);
         let guard = self.repos.lock().unwrap();
-        let res = match guard.get(repo) {
-            None => Err(PortError::NotFound(repo.to_string())),
-            Some(state) => {
-                if let Some(tip) = query.tip {
-                    Ok(walk_commits_from_tip(
-                        &state.commits,
-                        tip,
-                        query.cursor,
-                        query.limit,
-                    ))
-                } else {
-                    let mut all: Vec<CommitRow> = state.commits.values().cloned().collect();
-                    all.sort_by(|a, b| {
-                        b.committer_time
-                            .cmp(&a.committer_time)
-                            .then_with(|| a.oid.cmp(&b.oid))
-                    });
-                    let limit = query.limit.max(1) as usize;
-                    let mut past_cursor = query.cursor.is_none();
-                    let mut collected = Vec::new();
-                    for row in all {
-                        if !past_cursor {
-                            if query.cursor == Some(row.oid) {
-                                past_cursor = true;
-                            }
-                            continue;
-                        }
-                        collected.push(row);
-                        if collected.len() > limit {
-                            break;
-                        }
-                    }
-                    Ok(finish_commit_page(collected, limit))
-                }
-            }
+        let Some(state) = guard.get(repo) else {
+            return Err(PortError::NotFound(repo.to_string()));
         };
-        drop(guard);
-        Box::pin(async move { res })
+        if let Some(tip) = query.tip {
+            return Ok(walk_commits_from_tip(
+                &state.commits,
+                tip,
+                query.cursor,
+                query.limit,
+            ));
+        }
+        let mut all: Vec<CommitRow> = state.commits.values().cloned().collect();
+        all.sort_by(|a, b| {
+            b.committer_time
+                .cmp(&a.committer_time)
+                .then_with(|| a.oid.cmp(&b.oid))
+        });
+        let limit = query.limit.max(1) as usize;
+        let mut past_cursor = query.cursor.is_none();
+        let mut collected = Vec::new();
+        for row in all {
+            if !past_cursor {
+                if query.cursor == Some(row.oid) {
+                    past_cursor = true;
+                }
+                continue;
+            }
+            collected.push(row);
+            if collected.len() > limit {
+                break;
+            }
+        }
+        Ok(finish_commit_page(collected, limit))
     }
 }
 
+#[portable_async_trait]
 impl RepoMetaStore for MemRepoMetaStore {
-    fn create_repo<'a>(&'a self, repo: HostedRepo) -> BoxFuture<'a, Result<(), PortError>> {
+    async fn create_repo(&self, repo: HostedRepo) -> Result<(), PortError> {
         self.add_repo(repo);
-        Box::pin(async { Ok(()) })
+        Ok(())
     }
 
-    fn get_repo<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Option<HostedRepo>, PortError>> {
+    async fn get_repo(&self, repo: &RepoDid) -> Result<Option<HostedRepo>, PortError> {
         let out = self
             .repos
             .lock()
             .unwrap()
             .get(repo)
             .map(|s| s.hosted.clone());
-        Box::pin(async move { Ok(out) })
+        Ok(out)
     }
 
-    fn update_repo<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        patch: RepoPatch,
-    ) -> BoxFuture<'a, Result<HostedRepo, PortError>> {
+    async fn update_repo(&self, repo: &RepoDid, patch: RepoPatch) -> Result<HostedRepo, PortError> {
         let mut map = self.repos.lock().unwrap();
-        let res = match map.get_mut(repo) {
-            None => Err(PortError::NotFound(repo.to_string())),
-            Some(state) => {
-                state.hosted.apply_patch(patch);
-                Ok(state.hosted.clone())
-            }
+        let Some(state) = map.get_mut(repo) else {
+            return Err(PortError::NotFound(repo.to_string()));
         };
-        drop(map);
-        Box::pin(async move { res })
+        state.hosted.apply_patch(patch);
+        Ok(state.hosted.clone())
     }
 
-    fn delete_repo<'a>(&'a self, repo: &'a RepoDid) -> BoxFuture<'a, Result<(), PortError>> {
+    async fn delete_repo(&self, repo: &RepoDid) -> Result<(), PortError> {
         if self.fail_delete_repo.load(Ordering::SeqCst) {
-            return Box::pin(async {
-                Err(PortError::Unavailable(
-                    "injected meta delete_repo failure".into(),
-                ))
-            });
+            return Err(PortError::Unavailable(
+                "injected meta delete_repo failure".into(),
+            ));
         }
         self.repos.lock().unwrap().remove(repo);
-        Box::pin(async { Ok(()) })
+        Ok(())
     }
 
-    fn commit_push<'a>(
-        &'a self,
-        repo: &'a RepoDid,
+    async fn commit_push(
+        &self,
+        repo: &RepoDid,
         tx: PushCommitTx,
-    ) -> BoxFuture<'a, Result<PushCommitResult, PortError>> {
+    ) -> Result<PushCommitResult, PortError> {
         let mut map = self.repos.lock().unwrap();
-        let res = (|| {
-            let state = map
-                .get_mut(repo)
-                .ok_or_else(|| PortError::NotFound(repo.to_string()))?;
+        let state = map
+            .get_mut(repo)
+            .ok_or_else(|| PortError::NotFound(repo.to_string()))?;
 
-            let mut simulated_refs = state.refs.clone();
-            for upd in &tx.ref_updates {
-                let current = simulated_refs.get(&upd.name).copied();
-                match upd.transition {
-                    RefTransition::Create { new } => {
-                        if current.is_some() {
-                            return Err(PortError::CasConflict(format!(
-                                "ref {} already exists",
-                                upd.name
-                            )));
-                        }
-                        simulated_refs.insert(upd.name.clone(), new);
+        let mut simulated_refs = state.refs.clone();
+        for upd in &tx.ref_updates {
+            let current = simulated_refs.get(&upd.name).copied();
+            match upd.transition {
+                RefTransition::Create { new } => {
+                    if current.is_some() {
+                        return Err(PortError::CasConflict(format!(
+                            "ref {} already exists",
+                            upd.name
+                        )));
                     }
-                    RefTransition::Advance { old, new } => {
-                        if current != Some(old) {
-                            return Err(PortError::CasConflict(format!(
-                                "ref {} CAS mismatch",
-                                upd.name
-                            )));
-                        }
-                        simulated_refs.insert(upd.name.clone(), new);
+                    simulated_refs.insert(upd.name.clone(), new);
+                }
+                RefTransition::Advance { old, new } => {
+                    if current != Some(old) {
+                        return Err(PortError::CasConflict(format!(
+                            "ref {} CAS mismatch",
+                            upd.name
+                        )));
                     }
-                    RefTransition::Delete { old } => {
-                        if current != Some(old) {
-                            return Err(PortError::CasConflict(format!(
-                                "ref {} CAS mismatch",
-                                upd.name
-                            )));
-                        }
-                        simulated_refs.remove(&upd.name);
+                    simulated_refs.insert(upd.name.clone(), new);
+                }
+                RefTransition::Delete { old } => {
+                    if current != Some(old) {
+                        return Err(PortError::CasConflict(format!(
+                            "ref {} CAS mismatch",
+                            upd.name
+                        )));
                     }
+                    simulated_refs.remove(&upd.name);
                 }
             }
-            Self::validate_writes(state, &tx.record_writes)?;
+        }
+        Self::validate_writes(state, &tx.record_writes)?;
 
-            state.refs = simulated_refs;
-            if let Some(branch) = tx.new_default_branch {
-                state.hosted.default_branch = branch;
-            }
-            if let Some(pack) = tx.pack {
-                if let Some(existing) = state.packs.iter_mut().find(|p| p.pack_id == pack.pack_id) {
-                    *existing = pack;
-                } else {
-                    state.packs.push(pack);
-                }
-            }
-            for loc in tx.objects {
-                state.objects.entry(loc.oid).or_insert(loc);
-            }
-            for row in tx.commits {
-                state.commits.entry(row.oid).or_insert(row);
-            }
-            Self::apply_validated_writes(state, tx.record_writes);
-            let commit_head = if let Some(at_commit) = tx.at_commit {
-                let h = at_commit.head.clone();
-                state.head = Some(at_commit);
-                Some(h)
+        state.refs = simulated_refs;
+        if let Some(branch) = tx.new_default_branch {
+            state.hosted.default_branch = branch;
+        }
+        if let Some(pack) = tx.pack {
+            if let Some(existing) = state.packs.iter_mut().find(|p| p.pack_id == pack.pack_id) {
+                *existing = pack;
             } else {
-                None
-            };
-            if let Some(entry) = tx.outbox {
-                state.outbox.push(entry);
+                state.packs.push(pack);
             }
-            Ok(PushCommitResult {
-                refs: RefSnapshot {
-                    default_branch: state.hosted.default_branch.clone(),
-                    refs: state.refs.clone(),
-                },
-                commit_head,
-            })
-        })();
-        drop(map);
-        Box::pin(async move { res })
+        }
+        for loc in tx.objects {
+            state.objects.entry(loc.oid).or_insert(loc);
+        }
+        for row in tx.commits {
+            state.commits.entry(row.oid).or_insert(row);
+        }
+        Self::apply_validated_writes(state, tx.record_writes);
+        let commit_head = if let Some(at_commit) = tx.at_commit {
+            let h = at_commit.head.clone();
+            state.head = Some(at_commit);
+            Some(h)
+        } else {
+            None
+        };
+        if let Some(entry) = tx.outbox {
+            state.outbox.push(entry);
+        }
+        Ok(PushCommitResult {
+            refs: RefSnapshot {
+                default_branch: state.hosted.default_branch.clone(),
+                refs: state.refs.clone(),
+            },
+            commit_head,
+        })
     }
 
-    fn commit_records<'a>(
-        &'a self,
-        repo: &'a RepoDid,
+    async fn commit_records(
+        &self,
+        repo: &RepoDid,
         tx: RecordCommitTx,
-    ) -> BoxFuture<'a, Result<RecordCommitResult, PortError>> {
+    ) -> Result<RecordCommitResult, PortError> {
         let mut map = self.repos.lock().unwrap();
-        let res = (|| {
-            let state = map
-                .get_mut(repo)
-                .ok_or_else(|| PortError::NotFound(repo.to_string()))?;
-            Self::validate_writes(state, &tx.writes)?;
-            Self::apply_validated_writes(state, tx.writes);
-            let head = tx.at_commit.head.clone();
-            state.head = Some(tx.at_commit);
-            if let Some(entry) = tx.outbox {
-                state.outbox.push(entry);
-            }
-            Ok(RecordCommitResult { head })
-        })();
-        drop(map);
-        Box::pin(async move { res })
+        let state = map
+            .get_mut(repo)
+            .ok_or_else(|| PortError::NotFound(repo.to_string()))?;
+        Self::validate_writes(state, &tx.writes)?;
+        Self::apply_validated_writes(state, tx.writes);
+        let head = tx.at_commit.head.clone();
+        state.head = Some(tx.at_commit);
+        if let Some(entry) = tx.outbox {
+            state.outbox.push(entry);
+        }
+        Ok(RecordCommitResult { head })
     }
 
-    fn record<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        collection: &'a RecordCollection,
-        rkey: &'a RecordRkey,
-    ) -> BoxFuture<'a, Result<Option<StoredRecord>, PortError>> {
+    async fn record(
+        &self,
+        repo: &RepoDid,
+        collection: &RecordCollection,
+        rkey: &RecordRkey,
+    ) -> Result<Option<StoredRecord>, PortError> {
         let out = self
             .repos
             .lock()
             .unwrap()
             .get(repo)
             .and_then(|s| s.records.get(&(collection.clone(), rkey.clone())).cloned());
-        Box::pin(async move { Ok(out) })
+        Ok(out)
     }
 
-    fn list_records<'a>(
-        &'a self,
-        repo: &'a RepoDid,
+    async fn list_records(
+        &self,
+        repo: &RepoDid,
         query: ListRecordsQuery,
-    ) -> BoxFuture<'a, Result<Vec<StoredRecord>, PortError>> {
+    ) -> Result<Vec<StoredRecord>, PortError> {
         let mut out: Vec<StoredRecord> = self
             .repos
             .lock()
@@ -884,13 +839,10 @@ impl RepoMetaStore for MemRepoMetaStore {
             out.reverse();
         }
         out.truncate(query.limit as usize);
-        Box::pin(async move { Ok(out) })
+        Ok(out)
     }
 
-    fn all_records<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<StoredRecord>, PortError>> {
+    async fn all_records(&self, repo: &RepoDid) -> Result<Vec<StoredRecord>, PortError> {
         self.all_records_calls.fetch_add(1, Ordering::SeqCst);
         let out = self
             .repos
@@ -899,13 +851,10 @@ impl RepoMetaStore for MemRepoMetaStore {
             .get(repo)
             .map(|s| s.records.values().cloned().collect())
             .unwrap_or_default();
-        Box::pin(async move { Ok(out) })
+        Ok(out)
     }
 
-    fn list_record_cids<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<RecordCidEntry>, PortError>> {
+    async fn list_record_cids(&self, repo: &RepoDid) -> Result<Vec<RecordCidEntry>, PortError> {
         self.list_record_cids_calls.fetch_add(1, Ordering::SeqCst);
         let out = self
             .repos
@@ -923,14 +872,14 @@ impl RepoMetaStore for MemRepoMetaStore {
                     .collect()
             })
             .unwrap_or_default();
-        Box::pin(async move { Ok(out) })
+        Ok(out)
     }
 
-    fn list_record_versions<'a>(
-        &'a self,
-        repo: &'a RepoDid,
+    async fn list_record_versions(
+        &self,
+        repo: &RepoDid,
         query: ListRecordVersionsQuery,
-    ) -> BoxFuture<'a, Result<RecordVersionsPage, PortError>> {
+    ) -> Result<RecordVersionsPage, PortError> {
         let out = self
             .repos
             .lock()
@@ -957,14 +906,14 @@ impl RepoMetaStore for MemRepoMetaStore {
                 RecordVersionsPage { total, versions }
             })
             .unwrap_or_default();
-        Box::pin(async move { Ok(out) })
+        Ok(out)
     }
 
-    fn historical_record_blocks<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        cids: &'a [RecordCid],
-    ) -> BoxFuture<'a, Result<Vec<HistoricalRecordBlock>, PortError>> {
+    async fn historical_record_blocks(
+        &self,
+        repo: &RepoDid,
+        cids: &[RecordCid],
+    ) -> Result<Vec<HistoricalRecordBlock>, PortError> {
         let wanted: HashSet<RecordCid> = cids.iter().copied().collect();
         let mut seen: HashSet<RecordCid> = HashSet::new();
         let mut out = Vec::new();
@@ -983,13 +932,10 @@ impl RepoMetaStore for MemRepoMetaStore {
                 }
             }
         }
-        Box::pin(async move { Ok(out) })
+        Ok(out)
     }
 
-    fn collections<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<RecordCollection>, PortError>> {
+    async fn collections(&self, repo: &RepoDid) -> Result<Vec<RecordCollection>, PortError> {
         let cols: Vec<RecordCollection> = self
             .repos
             .lock()
@@ -1001,62 +947,55 @@ impl RepoMetaStore for MemRepoMetaStore {
                 set.into_iter().collect()
             })
             .unwrap_or_default();
-        Box::pin(async move { Ok(cols) })
+        Ok(cols)
     }
 
-    fn head<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Option<SignedAtCommit>, PortError>> {
+    async fn head(&self, repo: &RepoDid) -> Result<Option<SignedAtCommit>, PortError> {
         let out = self
             .repos
             .lock()
             .unwrap()
             .get(repo)
             .and_then(|s| s.head.clone());
-        Box::pin(async move { Ok(out) })
+        Ok(out)
     }
 
-    fn export_car<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _path_filter: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
-        Box::pin(async { Ok(None) })
+    async fn export_car(
+        &self,
+        _repo: &RepoDid,
+        _path_filter: Option<&str>,
+    ) -> Result<Option<Bytes>, PortError> {
+        Ok(None)
     }
 
-    fn register_blob<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        blob: StoredBlobMeta,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
+    async fn register_blob(&self, repo: &RepoDid, blob: StoredBlobMeta) -> Result<(), PortError> {
         if let Some(s) = self.repos.lock().unwrap().get_mut(repo) {
             s.blobs.insert(blob.cid, blob);
         }
-        Box::pin(async { Ok(()) })
+        Ok(())
     }
 
-    fn get_blob_meta<'a>(
-        &'a self,
-        repo: &'a RepoDid,
+    async fn get_blob_meta(
+        &self,
+        repo: &RepoDid,
         cid: BlobCid,
-    ) -> BoxFuture<'a, Result<Option<StoredBlobMeta>, PortError>> {
+    ) -> Result<Option<StoredBlobMeta>, PortError> {
         let out = self
             .repos
             .lock()
             .unwrap()
             .get(repo)
             .and_then(|s| s.blobs.get(&cid).cloned());
-        Box::pin(async move { Ok(out) })
+        Ok(out)
     }
 
-    fn list_blobs<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        since: Option<&'a Tid>,
-        cursor: Option<&'a str>,
+    async fn list_blobs(
+        &self,
+        repo: &RepoDid,
+        since: Option<&Tid>,
+        cursor: Option<&str>,
         limit: u32,
-    ) -> BoxFuture<'a, Result<BlobListPage, PortError>> {
+    ) -> Result<BlobListPage, PortError> {
         let limit_usize = limit.max(1) as usize;
         let mut entries: Vec<(String, BlobCid)> = self
             .repos
@@ -1085,41 +1024,37 @@ impl RepoMetaStore for MemRepoMetaStore {
             None
         };
         let cids = entries.into_iter().map(|(_, cid)| cid).collect();
-        Box::pin(async move { Ok(BlobListPage { cids, next_cursor }) })
+        Ok(BlobListPage { cids, next_cursor })
     }
 
-    fn admit_jti<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        issuer: &'a AccountDid,
-        jti: &'a str,
+    async fn admit_jti(
+        &self,
+        repo: &RepoDid,
+        issuer: &AccountDid,
+        jti: &str,
         expires_micros: u64,
-    ) -> BoxFuture<'a, Result<bool, PortError>> {
+    ) -> Result<bool, PortError> {
         let mut map = self.repos.lock().unwrap();
-        let res = match map.get_mut(repo) {
-            None => Err(PortError::NotFound(repo.to_string())),
-            Some(s) => {
-                if let Some(now) = self.now_micros() {
-                    s.jtis.retain(|_, exp| *exp > now);
-                }
-                let key = (issuer.clone(), jti.to_owned());
-                if let std::collections::hash_map::Entry::Vacant(e) = s.jtis.entry(key) {
-                    e.insert(expires_micros);
-                    Ok(true)
-                } else {
-                    Ok(false)
-                }
-            }
+        let Some(s) = map.get_mut(repo) else {
+            return Err(PortError::NotFound(repo.to_string()));
         };
-        drop(map);
-        Box::pin(async move { res })
+        if let Some(now) = self.now_micros() {
+            s.jtis.retain(|_, exp| *exp > now);
+        }
+        let key = (issuer.clone(), jti.to_owned());
+        if let std::collections::hash_map::Entry::Vacant(e) = s.jtis.entry(key) {
+            e.insert(expires_micros);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
-    fn social_standing<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        actor: &'a AccountDid,
-    ) -> BoxFuture<'a, Result<SocialStanding, PortError>> {
+    async fn social_standing(
+        &self,
+        repo: &RepoDid,
+        actor: &AccountDid,
+    ) -> Result<SocialStanding, PortError> {
         let standing = self
             .repos
             .lock()
@@ -1150,29 +1085,29 @@ impl RepoMetaStore for MemRepoMetaStore {
                 }
             })
             .unwrap_or_default();
-        Box::pin(async move { Ok(standing) })
+        Ok(standing)
     }
 
-    fn get_social_entry<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        collection: &'a RecordCollection,
-        rkey: &'a RecordRkey,
-    ) -> BoxFuture<'a, Result<Option<SocialIndexEntry>, PortError>> {
+    async fn get_social_entry(
+        &self,
+        repo: &RepoDid,
+        collection: &RecordCollection,
+        rkey: &RecordRkey,
+    ) -> Result<Option<SocialIndexEntry>, PortError> {
         let out = self
             .repos
             .lock()
             .unwrap()
             .get(repo)
             .and_then(|s| s.social.get(&(collection.clone(), rkey.clone())).cloned());
-        Box::pin(async move { Ok(out) })
+        Ok(out)
     }
 
-    fn list_social_entries<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        collection: &'a RecordCollection,
-    ) -> BoxFuture<'a, Result<Vec<SocialIndexEntry>, PortError>> {
+    async fn list_social_entries(
+        &self,
+        repo: &RepoDid,
+        collection: &RecordCollection,
+    ) -> Result<Vec<SocialIndexEntry>, PortError> {
         let out = self
             .repos
             .lock()
@@ -1186,15 +1121,15 @@ impl RepoMetaStore for MemRepoMetaStore {
                     .collect()
             })
             .unwrap_or_default();
-        Box::pin(async move { Ok(out) })
+        Ok(out)
     }
 
-    fn list_private_ops<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        since: Option<&'a Tid>,
+    async fn list_private_ops(
+        &self,
+        repo: &RepoDid,
+        since: Option<&Tid>,
         limit: u32,
-    ) -> BoxFuture<'a, Result<PrivateOpsPage, PortError>> {
+    ) -> Result<PrivateOpsPage, PortError> {
         let mut ops: Vec<PrivateOp> = self
             .repos
             .lock()
@@ -1223,25 +1158,17 @@ impl RepoMetaStore for MemRepoMetaStore {
         } else {
             None
         };
-        Box::pin(async move { Ok(PrivateOpsPage { ops, next_cursor }) })
+        Ok(PrivateOpsPage { ops, next_cursor })
     }
 
-    fn schedule_compaction<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        _delay_secs: u64,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
+    async fn schedule_compaction(&self, repo: &RepoDid, _delay_secs: u64) -> Result<(), PortError> {
         if let Some(s) = self.repos.lock().unwrap().get_mut(repo) {
             s.compaction_scheduled += 1;
         }
-        Box::pin(async { Ok(()) })
+        Ok(())
     }
 
-    fn mark_outbox_delivered<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        rev: &'a Tid,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
+    async fn mark_outbox_delivered(&self, repo: &RepoDid, rev: &Tid) -> Result<(), PortError> {
         if let Some(s) = self.repos.lock().unwrap().get_mut(repo) {
             for e in &mut s.outbox {
                 if &e.rev == rev {
@@ -1249,30 +1176,23 @@ impl RepoMetaStore for MemRepoMetaStore {
                 }
             }
         }
-        Box::pin(async { Ok(()) })
+        Ok(())
     }
 
-    fn upsert_lease<'a>(
-        &'a self,
-        repo: &'a RepoDid,
+    async fn upsert_lease(
+        &self,
+        repo: &RepoDid,
         lease: SpaceLease,
-    ) -> BoxFuture<'a, Result<SpaceLease, PortError>> {
+    ) -> Result<SpaceLease, PortError> {
         let mut map = self.repos.lock().unwrap();
-        let res = match map.get_mut(repo) {
-            None => Err(PortError::NotFound(repo.to_string())),
-            Some(s) => {
-                s.leases.insert(lease.indexer.clone(), lease.clone());
-                Ok(lease)
-            }
+        let Some(s) = map.get_mut(repo) else {
+            return Err(PortError::NotFound(repo.to_string()));
         };
-        drop(map);
-        Box::pin(async move { res })
+        s.leases.insert(lease.indexer.clone(), lease.clone());
+        Ok(lease)
     }
 
-    fn list_leases<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<SpaceLease>, PortError>> {
+    async fn list_leases(&self, repo: &RepoDid) -> Result<Vec<SpaceLease>, PortError> {
         let out = self
             .repos
             .lock()
@@ -1280,118 +1200,97 @@ impl RepoMetaStore for MemRepoMetaStore {
             .get(repo)
             .map(|s| s.leases.values().cloned().collect())
             .unwrap_or_default();
-        Box::pin(async move { Ok(out) })
+        Ok(out)
     }
 
-    fn revoke_expired_leases<'a>(
-        &'a self,
-        repo: &'a RepoDid,
+    async fn revoke_expired_leases(
+        &self,
+        repo: &RepoDid,
         now: UnixSeconds,
-    ) -> BoxFuture<'a, Result<u64, PortError>> {
+    ) -> Result<u64, PortError> {
         let mut revoked = 0u64;
         if let Some(s) = self.repos.lock().unwrap().get_mut(repo) {
             let before = s.leases.len();
             s.leases.retain(|_, l| l.expires_at > now);
             revoked = (before - s.leases.len()) as u64;
         }
-        Box::pin(async move { Ok(revoked) })
+        Ok(revoked)
     }
 
-    fn get_import_state<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Option<ImportState>, PortError>> {
+    async fn get_import_state(&self, repo: &RepoDid) -> Result<Option<ImportState>, PortError> {
         let out = self
             .repos
             .lock()
             .unwrap()
             .get(repo)
             .and_then(|s| s.import_state.clone());
-        Box::pin(async move { Ok(out) })
+        Ok(out)
     }
 
-    fn put_import_state<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        state: ImportState,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
+    async fn put_import_state(&self, repo: &RepoDid, state: ImportState) -> Result<(), PortError> {
         if let Some(s) = self.repos.lock().unwrap().get_mut(repo) {
             s.import_state = Some(state);
         }
-        Box::pin(async { Ok(()) })
+        Ok(())
     }
 
-    fn get_handover<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Option<HandoverRecord>, PortError>> {
+    async fn get_handover(&self, repo: &RepoDid) -> Result<Option<HandoverRecord>, PortError> {
         let out = self
             .repos
             .lock()
             .unwrap()
             .get(repo)
             .and_then(|s| s.handover.clone());
-        Box::pin(async move { Ok(out) })
+        Ok(out)
     }
 
-    fn put_handover<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        record: HandoverRecord,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
+    async fn put_handover(&self, repo: &RepoDid, record: HandoverRecord) -> Result<(), PortError> {
         if let Some(s) = self.repos.lock().unwrap().get_mut(repo) {
             s.handover = Some(record);
         }
-        Box::pin(async { Ok(()) })
+        Ok(())
     }
 
-    fn apply_compaction<'a>(
-        &'a self,
-        repo: &'a RepoDid,
+    async fn apply_compaction(
+        &self,
+        repo: &RepoDid,
         tx: CompactionSwapTx,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
+    ) -> Result<(), PortError> {
         let mut map = self.repos.lock().unwrap();
-        let res = match map.get_mut(repo) {
-            None => Err(PortError::NotFound(repo.to_string())),
-            Some(s) => {
-                let new_pack_id = tx.new_pack.pack_id.clone();
-                if let Some(existing) = s.packs.iter_mut().find(|p| p.pack_id == new_pack_id) {
-                    *existing = tx.new_pack;
-                } else {
-                    s.packs.push(tx.new_pack);
-                }
-
-                for loc in tx.new_objects {
-                    s.objects.insert(loc.oid, loc);
-                }
-
-                for retire_id in &tx.retire_pack_ids {
-                    if retire_id == &new_pack_id {
-                        continue;
-                    }
-                    s.objects.retain(|_, loc| loc.pack_id != *retire_id);
-                    for p in &mut s.packs {
-                        if p.pack_id == *retire_id {
-                            p.state = PackState::Retiring {
-                                retiring_at_secs: tx.retiring_at.get(),
-                            };
-                        }
-                    }
-                }
-
-                s.commits.retain(|oid, _| s.objects.contains_key(oid));
-                s.compaction_scheduled = 0;
-                Ok(())
-            }
+        let Some(s) = map.get_mut(repo) else {
+            return Err(PortError::NotFound(repo.to_string()));
         };
-        drop(map);
-        Box::pin(async move { res })
+        let new_pack_id = tx.new_pack.pack_id.clone();
+        if let Some(existing) = s.packs.iter_mut().find(|p| p.pack_id == new_pack_id) {
+            *existing = tx.new_pack;
+        } else {
+            s.packs.push(tx.new_pack);
+        }
+
+        for loc in tx.new_objects {
+            s.objects.insert(loc.oid, loc);
+        }
+
+        for retire_id in &tx.retire_pack_ids {
+            if retire_id == &new_pack_id {
+                continue;
+            }
+            s.objects.retain(|_, loc| loc.pack_id != *retire_id);
+            for p in &mut s.packs {
+                if p.pack_id == *retire_id {
+                    p.state = PackState::Retiring {
+                        retiring_at_secs: tx.retiring_at.get(),
+                    };
+                }
+            }
+        }
+
+        s.commits.retain(|oid, _| s.objects.contains_key(oid));
+        s.compaction_scheduled = 0;
+        Ok(())
     }
 
-    fn storage_usage<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<StorageUsage, PortError>> {
+    async fn storage_usage(&self, repo: &RepoDid) -> Result<StorageUsage, PortError> {
         let out = self
             .repos
             .lock()
@@ -1413,35 +1312,30 @@ impl RepoMetaStore for MemRepoMetaStore {
                     .fold(0u64, |acc, b| acc.saturating_add(b.size)),
             })
             .unwrap_or_default();
-        Box::pin(async move { Ok(out) })
+        Ok(out)
     }
 
-    fn record_lfs_object<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        oid: &'a Sha256Digest,
+    async fn record_lfs_object(
+        &self,
+        repo: &RepoDid,
+        oid: &Sha256Digest,
         size: u64,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
+    ) -> Result<(), PortError> {
         let now = self.now_unix_secs();
         let mut map = self.repos.lock().unwrap();
-        let res = match map.get_mut(repo) {
-            None => Err(PortError::NotFound(repo.to_string())),
-            Some(s) => {
-                s.lfs_objects.insert(*oid, (size, now));
-                Ok(())
-            }
+        let Some(s) = map.get_mut(repo) else {
+            return Err(PortError::NotFound(repo.to_string()));
         };
-        drop(map);
-        Box::pin(async move { res })
+        s.lfs_objects.insert(*oid, (size, now));
+        Ok(())
     }
 
-    fn lookup_lfs_objects<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        oids: &'a [Sha256Digest],
-    ) -> BoxFuture<'a, Result<HashMap<Sha256Digest, u64>, PortError>> {
-        let res = self
-            .repos
+    async fn lookup_lfs_objects(
+        &self,
+        repo: &RepoDid,
+        oids: &[Sha256Digest],
+    ) -> Result<HashMap<Sha256Digest, u64>, PortError> {
+        self.repos
             .lock()
             .unwrap()
             .get(repo)
@@ -1454,16 +1348,11 @@ impl RepoMetaStore for MemRepoMetaStore {
                 }
                 found
             })
-            .ok_or_else(|| PortError::NotFound(repo.to_string()));
-        Box::pin(async move { res })
+            .ok_or_else(|| PortError::NotFound(repo.to_string()))
     }
 
-    fn list_lfs_objects<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<StoredLfsObject>, PortError>> {
-        let res = self
-            .repos
+    async fn list_lfs_objects(&self, repo: &RepoDid) -> Result<Vec<StoredLfsObject>, PortError> {
+        self.repos
             .lock()
             .unwrap()
             .get(repo)
@@ -1477,38 +1366,29 @@ impl RepoMetaStore for MemRepoMetaStore {
                     })
                     .collect()
             })
-            .ok_or_else(|| PortError::NotFound(repo.to_string()));
-        Box::pin(async move { res })
+            .ok_or_else(|| PortError::NotFound(repo.to_string()))
     }
 
-    fn delete_lfs_objects<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        oids: &'a [Sha256Digest],
-    ) -> BoxFuture<'a, Result<u64, PortError>> {
+    async fn delete_lfs_objects(
+        &self,
+        repo: &RepoDid,
+        oids: &[Sha256Digest],
+    ) -> Result<u64, PortError> {
         let mut map = self.repos.lock().unwrap();
-        let res = match map.get_mut(repo) {
-            None => Err(PortError::NotFound(repo.to_string())),
-            Some(s) => {
-                let mut deleted = 0u64;
-                for oid in oids {
-                    if s.lfs_objects.remove(oid).is_some() {
-                        deleted += 1;
-                    }
-                }
-                Ok(deleted)
-            }
+        let Some(s) = map.get_mut(repo) else {
+            return Err(PortError::NotFound(repo.to_string()));
         };
-        drop(map);
-        Box::pin(async move { res })
+        let mut deleted = 0u64;
+        for oid in oids {
+            if s.lfs_objects.remove(oid).is_some() {
+                deleted += 1;
+            }
+        }
+        Ok(deleted)
     }
 
-    fn export_git_snapshot<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<RepoGitSnapshot, PortError>> {
-        let res = self
-            .repos
+    async fn export_git_snapshot(&self, repo: &RepoDid) -> Result<RepoGitSnapshot, PortError> {
+        self.repos
             .lock()
             .unwrap()
             .get(repo)
@@ -1520,8 +1400,7 @@ impl RepoMetaStore for MemRepoMetaStore {
                 objects: s.objects.values().cloned().collect(),
                 commits: s.commits.values().cloned().collect(),
             })
-            .ok_or_else(|| PortError::NotFound(repo.to_string()));
-        Box::pin(async move { res })
+            .ok_or_else(|| PortError::NotFound(repo.to_string()))
     }
 }
 
@@ -1577,20 +1456,17 @@ impl MemRegistry {
     }
 }
 
+#[portable_async_trait]
 impl RegistryStore for MemRegistry {
-    fn get_repo<'a>(
-        &'a self,
-        did: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Option<HostedRepo>, PortError>> {
-        let repo = self.repos.lock().unwrap().get(did).cloned();
-        Box::pin(async move { Ok(repo) })
+    async fn get_repo(&self, did: &RepoDid) -> Result<Option<HostedRepo>, PortError> {
+        Ok(self.repos.lock().unwrap().get(did).cloned())
     }
 
-    fn get_repo_by_name<'a>(
-        &'a self,
-        owner: &'a AccountDid,
-        name_or_rkey: &'a str,
-    ) -> BoxFuture<'a, Result<Option<HostedRepo>, PortError>> {
+    async fn get_repo_by_name(
+        &self,
+        owner: &AccountDid,
+        name_or_rkey: &str,
+    ) -> Result<Option<HostedRepo>, PortError> {
         let repo = self
             .repos
             .lock()
@@ -1611,14 +1487,14 @@ impl RegistryStore for MemRegistry {
             })
             .min_by_key(|(rank, _)| *rank)
             .map(|(_, r)| r.clone());
-        Box::pin(async move { Ok(repo) })
+        Ok(repo)
     }
 
-    fn list_repos<'a>(
-        &'a self,
-        cursor: Option<&'a str>,
+    async fn list_repos(
+        &self,
+        cursor: Option<&str>,
         limit: u32,
-    ) -> BoxFuture<'a, Result<RepoListPage, PortError>> {
+    ) -> Result<RepoListPage, PortError> {
         let limit_usize = limit.max(1) as usize;
         let mut repos: Vec<HostedRepo> = self
             .repos
@@ -1638,87 +1514,71 @@ impl RegistryStore for MemRegistry {
         } else {
             None
         };
-        Box::pin(async move { Ok(RepoListPage { repos, next_cursor }) })
+        Ok(RepoListPage { repos, next_cursor })
     }
 
-    fn register_repo<'a>(&'a self, repo: HostedRepo) -> BoxFuture<'a, Result<(), PortError>> {
+    async fn register_repo(&self, repo: HostedRepo) -> Result<(), PortError> {
         if self.deleted.lock().unwrap().contains(&repo.did) {
-            return Box::pin(async move {
-                Err(PortError::AlreadyExists(format!(
-                    "repository DID {} was deleted and cannot be reused",
-                    repo.did
-                )))
-            });
+            return Err(PortError::AlreadyExists(format!(
+                "repository DID {} was deleted and cannot be reused",
+                repo.did
+            )));
         }
 
         let mut map = self.repos.lock().unwrap();
-        let res = if map.contains_key(&repo.did) {
-            Err(PortError::AlreadyExists(repo.did.to_string()))
-        } else if map
+        if map.contains_key(&repo.did) {
+            return Err(PortError::AlreadyExists(repo.did.to_string()));
+        }
+        if map
             .values()
             .any(|existing| existing.owner == repo.owner && existing.rkey == repo.rkey)
         {
-            Err(PortError::AlreadyExists(format!(
+            return Err(PortError::AlreadyExists(format!(
                 "repository ({}, {}) already exists",
                 repo.owner, repo.rkey
-            )))
-        } else {
-            map.insert(repo.did.clone(), repo);
-            Ok(())
-        };
-        drop(map);
-        Box::pin(async move { res })
+            )));
+        }
+        map.insert(repo.did.clone(), repo);
+        Ok(())
     }
 
-    fn update_repo<'a>(
-        &'a self,
-        did: &'a RepoDid,
-        patch: RepoPatch,
-    ) -> BoxFuture<'a, Result<HostedRepo, PortError>> {
+    async fn update_repo(&self, did: &RepoDid, patch: RepoPatch) -> Result<HostedRepo, PortError> {
         let mut map = self.repos.lock().unwrap();
-        let res = match map.get(did).cloned() {
-            None => Err(PortError::NotFound(did.to_string())),
-            Some(mut updated) => {
-                updated.apply_patch(patch);
-                let collides = map.values().any(|other| {
-                    other.did != updated.did
-                        && other.owner == updated.owner
-                        && other.rkey == updated.rkey
-                });
-                if collides {
-                    Err(PortError::AlreadyExists(format!(
-                        "repository ({}, {}) already exists",
-                        updated.owner, updated.rkey
-                    )))
-                } else {
-                    map.insert(did.clone(), updated.clone());
-                    Ok(updated)
-                }
-            }
+        let Some(mut updated) = map.get(did).cloned() else {
+            return Err(PortError::NotFound(did.to_string()));
         };
-        drop(map);
-        Box::pin(async move { res })
+        updated.apply_patch(patch);
+        let collides = map.values().any(|other| {
+            other.did != updated.did && other.owner == updated.owner && other.rkey == updated.rkey
+        });
+        if collides {
+            return Err(PortError::AlreadyExists(format!(
+                "repository ({}, {}) already exists",
+                updated.owner, updated.rkey
+            )));
+        }
+        map.insert(did.clone(), updated.clone());
+        Ok(updated)
     }
 
-    fn delete_repo<'a>(&'a self, did: &'a RepoDid) -> BoxFuture<'a, Result<(), PortError>> {
+    async fn delete_repo(&self, did: &RepoDid) -> Result<(), PortError> {
         if self.repos.lock().unwrap().remove(did).is_some() {
             self.deleted.lock().unwrap().insert(did.clone());
         }
         self.repo_bytes.lock().unwrap().remove(did);
-        Box::pin(async { Ok(()) })
+        Ok(())
     }
 
-    fn is_deleted<'a>(&'a self, did: &'a RepoDid) -> BoxFuture<'a, Result<bool, PortError>> {
-        let flag = self.deleted.lock().unwrap().contains(did);
-        Box::pin(async move { Ok(flag) })
+    async fn is_deleted(&self, did: &RepoDid) -> Result<bool, PortError> {
+        Ok(self.deleted.lock().unwrap().contains(did))
     }
 
-    fn admit_knot_jti<'a>(
-        &'a self,
-        issuer: &'a AccountDid,
-        jti: &'a str,
+    async fn admit_knot_jti(
+        &self,
+        issuer: &AccountDid,
+        jti: &str,
         expires_micros: u64,
-    ) -> BoxFuture<'a, Result<bool, PortError>> {
+    ) -> Result<bool, PortError> {
         let mut jtis = self.jtis.lock().unwrap();
         if let Some(now) = self.now_micros() {
             jtis.retain(|_, exp| *exp > now);
@@ -1730,148 +1590,129 @@ impl RegistryStore for MemRegistry {
         } else {
             false
         };
-        drop(jtis);
-        Box::pin(async move { Ok(admitted) })
+        Ok(admitted)
     }
 
-    fn create_invite_code<'a>(
-        &'a self,
-        record: InviteCodeRecord,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
+    async fn create_invite_code(&self, record: InviteCodeRecord) -> Result<(), PortError> {
         self.invites
             .lock()
             .unwrap()
             .insert(record.code.clone(), record);
-        Box::pin(async { Ok(()) })
+        Ok(())
     }
 
-    fn redeem_invite_code<'a>(
-        &'a self,
-        code: &'a str,
-        redeemed_by: &'a AccountDid,
+    async fn redeem_invite_code(
+        &self,
+        code: &str,
+        redeemed_by: &AccountDid,
         now: UnixSeconds,
-    ) -> BoxFuture<'a, Result<InviteCodeRecord, PortError>> {
+    ) -> Result<InviteCodeRecord, PortError> {
         let mut invites = self.invites.lock().unwrap();
-        let res = match invites.get_mut(code) {
-            None => Err(PortError::NotFound("invite not found".into())),
-            Some(rec) => {
-                let expired = rec.expires_at.is_some_and(|e| e <= now);
-                if rec.revoked || expired || rec.uses >= rec.max_uses {
-                    Err(PortError::InvalidInput("invite invalid".into()))
-                } else {
-                    rec.uses += 1;
-                    let out = rec.clone();
-                    let mut members = self.members.lock().unwrap();
-                    members
-                        .entry(redeemed_by.clone())
-                        .or_insert_with(|| MemberRecord {
-                            did: redeemed_by.clone(),
-                            invited_by: Some(out.created_by.clone()),
-                            created_at: now,
-                        });
-                    Ok(out)
-                }
-            }
+        let Some(rec) = invites.get_mut(code) else {
+            return Err(PortError::NotFound("invite not found".into()));
         };
-        drop(invites);
-        Box::pin(async move { res })
+        let expired = rec.expires_at.is_some_and(|e| e <= now);
+        if rec.revoked || expired || rec.uses >= rec.max_uses {
+            return Err(PortError::InvalidInput("invite invalid".into()));
+        }
+        rec.uses += 1;
+        let out = rec.clone();
+        let mut members = self.members.lock().unwrap();
+        members
+            .entry(redeemed_by.clone())
+            .or_insert_with(|| MemberRecord {
+                did: redeemed_by.clone(),
+                invited_by: Some(out.created_by.clone()),
+                created_at: now,
+            });
+        Ok(out)
     }
 
-    fn add_member<'a>(&'a self, member: MemberRecord) -> BoxFuture<'a, Result<(), PortError>> {
+    async fn add_member(&self, member: MemberRecord) -> Result<(), PortError> {
         self.members
             .lock()
             .unwrap()
             .entry(member.did.clone())
             .or_insert(member);
-        Box::pin(async { Ok(()) })
+        Ok(())
     }
 
-    fn remove_member<'a>(&'a self, did: &'a AccountDid) -> BoxFuture<'a, Result<(), PortError>> {
+    async fn remove_member(&self, did: &AccountDid) -> Result<(), PortError> {
         self.members.lock().unwrap().remove(did);
-        Box::pin(async { Ok(()) })
+        Ok(())
     }
 
-    fn is_member<'a>(&'a self, did: &'a AccountDid) -> BoxFuture<'a, Result<bool, PortError>> {
+    async fn is_member(&self, did: &AccountDid) -> Result<bool, PortError> {
         if self.fail_is_member.load(Ordering::SeqCst) {
-            return Box::pin(async {
-                Err(PortError::Unavailable(
-                    "registry is_member temporarily unavailable".into(),
-                ))
-            });
+            return Err(PortError::Unavailable(
+                "registry is_member temporarily unavailable".into(),
+            ));
         }
-        let flag = self.members.lock().unwrap().contains_key(did);
-        Box::pin(async move { Ok(flag) })
+        Ok(self.members.lock().unwrap().contains_key(did))
     }
 
-    fn block_account<'a>(&'a self, record: BlockRecord) -> BoxFuture<'a, Result<(), PortError>> {
+    async fn block_account(&self, record: BlockRecord) -> Result<(), PortError> {
         self.blocked
             .lock()
             .unwrap()
             .insert(record.did.clone(), record);
-        Box::pin(async { Ok(()) })
+        Ok(())
     }
 
-    fn unblock_account<'a>(&'a self, did: &'a AccountDid) -> BoxFuture<'a, Result<(), PortError>> {
+    async fn unblock_account(&self, did: &AccountDid) -> Result<(), PortError> {
         self.blocked.lock().unwrap().remove(did);
-        Box::pin(async { Ok(()) })
+        Ok(())
     }
 
-    fn is_blocked<'a>(&'a self, did: &'a AccountDid) -> BoxFuture<'a, Result<bool, PortError>> {
+    async fn is_blocked(&self, did: &AccountDid) -> Result<bool, PortError> {
         let call = self.is_blocked_calls.fetch_add(1, Ordering::SeqCst) + 1;
         if let Some(threshold) = *self.fail_is_blocked_from_call.lock().unwrap()
             && call >= threshold
         {
-            return Box::pin(async {
-                Err(PortError::Unavailable(
-                    "registry is_blocked temporarily unavailable".into(),
-                ))
-            });
+            return Err(PortError::Unavailable(
+                "registry is_blocked temporarily unavailable".into(),
+            ));
         }
-        let flag = self.blocked.lock().unwrap().contains_key(did);
-        Box::pin(async move { Ok(flag) })
+        Ok(self.blocked.lock().unwrap().contains_key(did))
     }
 
-    fn put_reservation<'a>(
-        &'a self,
+    async fn put_reservation(
+        &self,
         reservation: KeyReservation,
         now: UnixSeconds,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
+    ) -> Result<(), PortError> {
         let mut map = self.reservations.lock().unwrap();
         map.retain(|_, r| r.expires_at > now);
-        let res = if let Some(existing) = map.get(&reservation.repo_did)
+        if let Some(existing) = map.get(&reservation.repo_did)
             && existing.owner != reservation.owner
             && existing.expires_at > now
         {
-            Err(PortError::AlreadyExists("reserved by another owner".into()))
-        } else {
-            map.insert(reservation.repo_did.clone(), reservation);
-            Ok(())
-        };
-        drop(map);
-        Box::pin(async move { res })
+            return Err(PortError::AlreadyExists("reserved by another owner".into()));
+        }
+        map.insert(reservation.repo_did.clone(), reservation);
+        Ok(())
     }
 
-    fn take_reservation<'a>(
-        &'a self,
-        repo_did: &'a RepoDid,
-        owner: &'a AccountDid,
+    async fn take_reservation(
+        &self,
+        repo_did: &RepoDid,
+        owner: &AccountDid,
         now: UnixSeconds,
-    ) -> BoxFuture<'a, Result<Option<KeyReservation>, PortError>> {
+    ) -> Result<Option<KeyReservation>, PortError> {
         let mut map = self.reservations.lock().unwrap();
         map.retain(|_, r| r.expires_at > now);
         let matches = map
             .get(repo_did)
             .is_some_and(|r| &r.owner == owner && r.expires_at > now);
         let out = if matches { map.remove(repo_did) } else { None };
-        drop(map);
-        Box::pin(async move { Ok(out) })
+        Ok(out)
     }
 
-    fn get_reservation<'a>(
-        &'a self,
-        repo_did: &'a RepoDid,
+    async fn get_reservation(
+        &self,
+        repo_did: &RepoDid,
         now: UnixSeconds,
-    ) -> BoxFuture<'a, Result<Option<KeyReservation>, PortError>> {
+    ) -> Result<Option<KeyReservation>, PortError> {
         let out = self
             .reservations
             .lock()
@@ -1879,33 +1720,29 @@ impl RegistryStore for MemRegistry {
             .get(repo_did)
             .filter(|r| r.expires_at > now)
             .cloned();
-        Box::pin(async move { Ok(out) })
+        Ok(out)
     }
 
-    fn register_notify<'a>(
-        &'a self,
-        registration: NotifyRegistration,
-    ) -> BoxFuture<'a, Result<bool, PortError>> {
+    async fn register_notify(&self, registration: NotifyRegistration) -> Result<bool, PortError> {
         let mut targets = self.notify_targets.lock().unwrap();
         if let Some(existing) = targets
             .iter_mut()
             .find(|t| t.service == registration.service && t.endpoint == registration.endpoint)
         {
             if existing.token_hash == registration.token_hash {
-                return Box::pin(async { Ok(false) });
+                return Ok(false);
             }
             *existing = registration;
-            return Box::pin(async { Ok(true) });
+            return Ok(true);
         }
         targets.push(registration);
-        drop(targets);
-        Box::pin(async { Ok(true) })
+        Ok(true)
     }
 
-    fn list_notify_targets<'a>(
-        &'a self,
-        service: Option<&'a ServiceDid>,
-    ) -> BoxFuture<'a, Result<Vec<NotifyRegistration>, PortError>> {
+    async fn list_notify_targets(
+        &self,
+        service: Option<&ServiceDid>,
+    ) -> Result<Vec<NotifyRegistration>, PortError> {
         let out = self
             .notify_targets
             .lock()
@@ -1914,13 +1751,10 @@ impl RegistryStore for MemRegistry {
             .filter(|t| service.is_none_or(|s| &t.service == s))
             .cloned()
             .collect();
-        Box::pin(async move { Ok(out) })
+        Ok(out)
     }
 
-    fn owner_storage_bytes<'a>(
-        &'a self,
-        owner: &'a AccountDid,
-    ) -> BoxFuture<'a, Result<u64, PortError>> {
+    async fn owner_storage_bytes(&self, owner: &AccountDid) -> Result<u64, PortError> {
         let repos = self.repos.lock().unwrap();
         let bytes = self.repo_bytes.lock().unwrap();
         let total = repos
@@ -1929,28 +1763,26 @@ impl RegistryStore for MemRegistry {
             .fold(0u64, |acc, r| {
                 acc.saturating_add(bytes.get(&r.did).copied().unwrap_or(0))
             });
-        drop(bytes);
-        drop(repos);
-        Box::pin(async move { Ok(total) })
+        Ok(total)
     }
 
-    fn update_repo_storage_bytes<'a>(
-        &'a self,
-        repo: &'a RepoDid,
+    async fn update_repo_storage_bytes(
+        &self,
+        repo: &RepoDid,
         total_bytes: u64,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
+    ) -> Result<(), PortError> {
         self.repo_bytes
             .lock()
             .unwrap()
             .insert(repo.clone(), total_bytes);
-        Box::pin(async { Ok(()) })
+        Ok(())
     }
 
-    fn current_lease_version<'a>(
-        &'a self,
+    async fn current_lease_version(
+        &self,
         min_floor: u64,
         initial_floor: u64,
-    ) -> BoxFuture<'a, Result<u64, PortError>> {
+    ) -> Result<u64, PortError> {
         let mut guard = self.lease_version.lock().unwrap();
         let out = match *guard {
             None => {
@@ -1964,20 +1796,15 @@ impl RegistryStore for MemRegistry {
             }
             Some(current) => current,
         };
-        drop(guard);
-        Box::pin(async move { Ok(out) })
+        Ok(out)
     }
 
-    fn advance_lease_version<'a>(
-        &'a self,
-        min_version: u64,
-    ) -> BoxFuture<'a, Result<u64, PortError>> {
+    async fn advance_lease_version(&self, min_version: u64) -> Result<u64, PortError> {
         let mut guard = self.lease_version.lock().unwrap();
         let current = guard.unwrap_or(0);
         let next = current.saturating_add(1).max(min_version).max(1);
         *guard = Some(next);
-        drop(guard);
-        Box::pin(async move { Ok(next) })
+        Ok(next)
     }
 }
 

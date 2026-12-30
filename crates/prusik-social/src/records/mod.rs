@@ -17,9 +17,8 @@ pub use common::{
 pub(crate) use common::{OidEncoding, StrongRefIn, encode_cbor};
 pub use feed::{CommentDraft, CommentRecord, ReactionDraft, ReactionKind, ReactionRecord};
 pub use indexers::{
-    DEFAULT_INDEXER_READ_LXMS, INDEXER_READ_LXMS, IndexerAllowDraft, IndexerAllowRecord,
-    IndexerBlocksDraft, IndexerBlocksRecord, MAX_INDEXER_TTL_SECS, MIN_INDEXER_TTL_SECS,
-    decode_indexer_blocks, is_indexer_read_lxm,
+    IndexerAllowDraft, IndexerAllowRecord, IndexerBlocksDraft, IndexerBlocksRecord,
+    MAX_INDEXER_TTL_SECS, MIN_INDEXER_TTL_SECS, decode_indexer_blocks,
 };
 pub use manifest::{
     ManifestEffects, ManifestMeta, ManifestRecord, ManifestSource, ManifestUpdateInput,

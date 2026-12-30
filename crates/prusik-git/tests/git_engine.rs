@@ -8,22 +8,23 @@ use bytes::Bytes;
 use flate2::Compression;
 use flate2::write::{GzEncoder, ZlibEncoder};
 use prusik_git::{
-    CompactionPolicy, DeepenSpec, FetchFilter, GitError, MAX_PKT_DATA, PackBuildRequest,
-    PackObjectReader, PktLine, RESPONSE_END_PKT, RawEntryKind, RefClassification, RefStatus,
-    RemoteProtocol, SidebandChannel, UploadPackRequest, V2FetchResponseOpts,
-    advertise_receive_pack, advertise_upload_pack_v1, advertise_upload_pack_v2, apply_delta,
-    build_pack, coalesce_ranges, compact_packs, compress_entry, decode_entry_header,
-    discover_remote_refs, empty_pack, encode_entry_header, fetch_remote_pack,
-    format_ls_refs_response, format_receive_pack_report, format_v1_upload_pack_acks_only,
-    format_v1_upload_pack_response, format_v2_error, format_v2_fetch_acks_only,
-    format_v2_fetch_response, gunzip_bounded, inflate_bounded, ingest_pack, is_protocol_v2,
-    pack_object_key, parse_hex_len, parse_pkt_lines, parse_receive_pack_request, parse_sideband,
-    parse_upload_pack_request, push_hex_len, should_compact, verify_connectivity,
-    write_band_chunks, write_data, write_delim, write_flush, write_str,
+    CompactionPolicy, DeepenSpec, FetchFilter, FetchNegotiation, GitError, MAX_PKT_DATA,
+    MultiAckMode, PackBuildRequest, PackObjectReader, PktLine, RESPONSE_END_PKT, RawEntryKind,
+    RefClassification, RefStatus, RemoteProtocol, SidebandChannel, UploadPackRequest,
+    V2FetchResponseOpts, advertise_receive_pack, advertise_upload_pack_v1,
+    advertise_upload_pack_v2, apply_delta, build_pack, coalesce_ranges, compact_packs,
+    compress_entry, decode_entry_header, discover_remote_refs, empty_pack, encode_entry_header,
+    fetch_remote_pack, format_ls_refs_response, format_receive_pack_report,
+    format_v1_upload_pack_acks_only, format_v1_upload_pack_response, format_v2_error,
+    format_v2_fetch_acks_only, format_v2_fetch_response, gunzip_bounded, inflate_bounded,
+    ingest_pack, is_protocol_v2, pack_object_key, parse_hex_len, parse_pkt_lines,
+    parse_receive_pack_request, parse_sideband, parse_upload_pack_request, push_hex_len,
+    should_compact, verify_connectivity, write_band_chunks, write_data, write_delim, write_flush,
+    write_str,
 };
 use prusik_ports::{
     GitMetaReader, GitObjectReader, HttpResponse, ObjectStore, PackLocation, PackMeta, PackState,
-    PortError, ReceivePackCaps, RefSnapshot, RefTransition, RemoteSyncAuth,
+    PortError, ReceivePackCaps, RefSnapshot, RemoteSyncAuth, ReportStatusMode, SideBandMode,
 };
 use prusik_testutil::git_fixtures::{
     compute_object_oid, finalize_pack, make_commit, make_tag as build_tag, make_tree, zlib_compress,
@@ -34,13 +35,11 @@ use prusik_testutil::{
     write_pack_from_objects,
 };
 use prusik_types::{
-    BranchName, ObjectFormat, ObjectKind, Oid, PackLimitExceeded, PackLimits, RefName, RepoDid,
-    UnixSeconds,
+    BranchName, ObjectFormat, ObjectKind, Oid, PackLimitExceeded, PackLimits, RefName,
+    RefTransition, RepoDid, UnixSeconds,
 };
 
-// ---------------------------------------------------------------------------
 // Shared test helpers
-// ---------------------------------------------------------------------------
 
 fn test_repo_did() -> RepoDid {
     RepoDid::new("did:plc:abcdefghijklmnopqrstuvwx").unwrap()
@@ -122,9 +121,7 @@ fn scan_pack_entry_kinds(
     (base_count, ref_delta_count, ofs_delta_count)
 }
 
-// ---------------------------------------------------------------------------
 // 1. Pkt-line & Wire Codec Tests
-// ---------------------------------------------------------------------------
 
 #[test]
 fn pkt_line_roundtrip_sideband_hex_and_malformed_termination() {
@@ -425,7 +422,8 @@ fn fetch_request_filters_shallow_v1_and_v2_responses() {
     };
     assert_eq!(req.wants, vec![want_oid]);
     assert_eq!(req.haves, vec![have_oid]);
-    assert!(req.done && req.ofs_delta && req.thin_pack && req.no_progress);
+    assert_eq!(req.negotiation, FetchNegotiation::Done);
+    assert!(req.pack_options.ofs_delta && req.pack_options.thin_pack && req.no_progress);
     assert_eq!(req.deepen.depth, Some(3));
     let norm = req.filter.normalize();
     assert_eq!(norm.blob_limit, Some(2048));
@@ -481,7 +479,11 @@ fn fetch_request_filters_shallow_v1_and_v2_responses() {
     };
     assert_eq!(v1_req.wants, vec![want_oid]);
     assert_eq!(v1_req.haves, vec![have_oid]);
-    assert!(v1_req.done && v1_req.caps.side_band_64k && v1_req.caps.multi_ack_detailed);
+    assert!(v1_req.done);
+    assert_eq!(v1_req.caps.side_band, SideBandMode::Large64k);
+    assert_eq!(v1_req.caps.multi_ack, MultiAckMode::Detailed);
+    assert!(v1_req.caps.pack_options.ofs_delta);
+    assert!(v1_req.caps.filter);
     assert_eq!(v1_req.filter, FetchFilter::BlobNone);
 
     let v1_resp_done =
@@ -534,6 +536,50 @@ fn fetch_request_filters_shallow_v1_and_v2_responses() {
     assert!(v1_acks_str.contains(&format!("ACK {have_oid} common\n")));
     assert!(v1_acks_str.contains(&format!("ACK {have_oid} ready\n")));
     assert!(v1_acks_str.ends_with("NAK\n"));
+
+    // Verify FetchNegotiation states (Continue, WaitForDone, Done dominating
+    // wait-for-done regardless of order) and v1 cap mode precedence.
+    let mut wait_only = Vec::new();
+    write_str(&mut wait_only, "command=fetch\n").unwrap();
+    write_delim(&mut wait_only);
+    write_str(&mut wait_only, "wait-for-done\n").unwrap();
+    write_str(&mut wait_only, &format!("want {want_oid}\n")).unwrap();
+    write_flush(&mut wait_only);
+    let UploadPackRequest::V2Fetch(wait_req) =
+        parse_upload_pack_request(&wait_only, format).unwrap()
+    else {
+        panic!("expected v2 fetch");
+    };
+    assert_eq!(wait_req.negotiation, FetchNegotiation::WaitForDone);
+
+    let mut done_before_wait = Vec::new();
+    write_str(&mut done_before_wait, "command=fetch\n").unwrap();
+    write_delim(&mut done_before_wait);
+    write_str(&mut done_before_wait, "done\n").unwrap();
+    write_str(&mut done_before_wait, "wait-for-done\n").unwrap();
+    write_str(&mut done_before_wait, &format!("want {want_oid}\n")).unwrap();
+    write_flush(&mut done_before_wait);
+    let UploadPackRequest::V2Fetch(done_wait_req) =
+        parse_upload_pack_request(&done_before_wait, format).unwrap()
+    else {
+        panic!("expected v2 fetch");
+    };
+    assert_eq!(done_wait_req.negotiation, FetchNegotiation::Done);
+
+    let mut v1_precedence = Vec::new();
+    write_str(
+        &mut v1_precedence,
+        &format!("want {want_oid} multi_ack_detailed multi_ack side-band-64k side-band\n"),
+    )
+    .unwrap();
+    write_flush(&mut v1_precedence);
+    let UploadPackRequest::V1(v1_prec_req) =
+        parse_upload_pack_request(&v1_precedence, format).unwrap()
+    else {
+        panic!("expected v1 upload-pack");
+    };
+    assert_eq!(v1_prec_req.caps.multi_ack, MultiAckMode::Detailed);
+    assert_eq!(v1_prec_req.caps.side_band, SideBandMode::Large64k);
 }
 
 #[test]
@@ -572,8 +618,8 @@ fn receive_pack_request_parsing_push_options_reserved_refs_and_report_status() {
 
     let parsed = parse_receive_pack_request(&body, format).unwrap();
     assert_eq!(parsed.shallow, vec![old_oid]);
-    assert!(parsed.caps.report_status_v2);
-    assert!(parsed.caps.side_band_64k);
+    assert_eq!(parsed.caps.report_status, ReportStatusMode::V2);
+    assert_eq!(parsed.caps.side_band, SideBandMode::Large64k);
     assert!(parsed.caps.atomic);
     assert!(parsed.caps.push_options);
     assert_eq!(parsed.push_options, vec!["ci-skip", "merge=fast"]);
@@ -632,7 +678,7 @@ fn receive_pack_request_parsing_push_options_reserved_refs_and_report_status() {
 
     // Plain non-sideband report-status formatting.
     let plain_caps = ReceivePackCaps {
-        report_status: true,
+        report_status: ReportStatusMode::V1,
         ..ReceivePackCaps::default()
     };
     let plain = format_receive_pack_report(
@@ -645,6 +691,20 @@ fn receive_pack_request_parsing_push_options_reserved_refs_and_report_status() {
     assert!(plain_str.contains("unpack checksum mismatch\n"));
     assert!(plain_str.contains("ng refs/heads/main unpack failed\n"));
     assert!(!plain_str.contains("dropped"));
+
+    // Verify receive-pack mode precedence and ignored delete-refs / ofs-delta.
+    let mut prec_body = Vec::new();
+    write_str(
+        &mut prec_body,
+        &format!(
+            "{null} {new_oid} refs/heads/main\0report-status-v2 report-status side-band-64k side-band delete-refs ofs-delta\n"
+        ),
+    )
+    .unwrap();
+    write_flush(&mut prec_body);
+    let prec_parsed = parse_receive_pack_request(&prec_body, format).unwrap();
+    assert_eq!(prec_parsed.caps.report_status, ReportStatusMode::V2);
+    assert_eq!(prec_parsed.caps.side_band, SideBandMode::Large64k);
 }
 
 #[test]
@@ -670,7 +730,7 @@ fn wire_formatters_truncate_oversized_messages_without_panicking() {
     // 2. format_receive_pack_report with 100 KB inputs (plain & sideband).
     let huge_ref = format!("refs/heads/{}", "é".repeat(50_000));
     let plain_caps = ReceivePackCaps {
-        report_status: true,
+        report_status: ReportStatusMode::V1,
         ..ReceivePackCaps::default()
     };
     let plain_report = format_receive_pack_report(
@@ -707,8 +767,8 @@ fn wire_formatters_truncate_oversized_messages_without_panicking() {
     }
 
     let sb_caps = ReceivePackCaps {
-        report_status: true,
-        side_band_64k: true,
+        report_status: ReportStatusMode::V1,
+        side_band: SideBandMode::Large64k,
         ..ReceivePackCaps::default()
     };
     let sb_report = format_receive_pack_report(
@@ -756,9 +816,7 @@ fn wire_formatters_truncate_oversized_messages_without_panicking() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 2. Packfile Ingestion (SHA-1 & SHA-256), OFS_DELTA, REF_DELTA, Limits
-// ---------------------------------------------------------------------------
 
 #[test]
 fn packfile_ingest_sha1_and_sha256_with_ofs_and_ref_deltas() {
@@ -965,9 +1023,7 @@ fn decompression_bomb_and_limit_guards_abort_immediately() {
     });
 }
 
-// ---------------------------------------------------------------------------
 // 3. Thin-Pack Completion (fix_thin), CommitRow Extraction, & Connectivity
-// ---------------------------------------------------------------------------
 
 #[test]
 fn thin_pack_completion_emits_self_contained_pack_and_extracts_commits() {
@@ -1215,10 +1271,8 @@ fn connectivity_rejects_dangling_refs_type_confusion_and_allows_gitlinks() {
     });
 }
 
-// ---------------------------------------------------------------------------
 // 4. PackObjectReader: Inline Packs, Coalesced Reads, Trait Batching &
 //    Fail-Fast
-// ---------------------------------------------------------------------------
 
 #[test]
 fn reader_inline_hot_packs_coalesced_reads_and_git_object_reader_trait() {
@@ -1423,10 +1477,8 @@ fn reader_read_max_bytes_applies_to_target_not_larger_delta_base_and_fails_fast_
     });
 }
 
-// ---------------------------------------------------------------------------
 // 5. build_pack: Filters, Haves, Deepen, Tag Peeling, Prefetch & Delta Fast
 //    Path
-// ---------------------------------------------------------------------------
 
 #[test]
 fn build_pack_filters_haves_deepen_and_tag_peeling() {
@@ -2358,9 +2410,7 @@ fn build_pack_breaks_cross_pack_ref_delta_chains_exceeding_max_delta_depth() {
     });
 }
 
-// ---------------------------------------------------------------------------
 // 6. LSM Packfile Compaction & Reachability GC
-// ---------------------------------------------------------------------------
 
 #[test]
 fn compaction_policy_defaults_and_should_compact_rules() {
@@ -2802,9 +2852,7 @@ fn compaction_handles_zero_refs_and_rejects_pack_id_collision_sha256() {
     });
 }
 
-// ---------------------------------------------------------------------------
 // 7. Remote Git Smart HTTP Client (Protocol v2 + v1, SHA-1 + SHA-256)
-// ---------------------------------------------------------------------------
 
 fn ok_response(body: impl Into<Bytes>) -> Result<HttpResponse, PortError> {
     Ok(ok_bytes_response(body))
@@ -2885,7 +2933,8 @@ fn remote_v2_discover_and_fetch_sha256() {
                     ok_response(format_ls_refs_response(&ls_req, &snapshot, &peeled))
                 }
                 UploadPackRequest::V2Fetch(fetch_req) => {
-                    assert!(fetch_req.ofs_delta && fetch_req.no_progress && fetch_req.done);
+                    assert_eq!(fetch_req.negotiation, FetchNegotiation::Done);
+                    assert!(fetch_req.pack_options.ofs_delta && fetch_req.no_progress);
                     assert_eq!(fetch_req.wants, vec![commit2_oid, tag_oid]);
                     assert_eq!(fetch_req.haves, vec![commit1_oid]);
                     let progress = vec!["Counting objects: 5, done.".to_string()];
@@ -3340,9 +3389,7 @@ fn gunzip_bounded_decompresses_and_rejects_bombs_and_garbage() {
     ));
 }
 
-// ---------------------------------------------------------------------------
 // 8. Parser Robustness: Truncated & Malformed Pack and Delta Inputs
-// ---------------------------------------------------------------------------
 
 #[test]
 fn pack_parser_rejects_every_truncation_and_malformed_entry_without_panicking() {

@@ -147,6 +147,7 @@ impl FilePatch {
             .hunks()
             .iter()
             .any(|hunk| hunk.added() > 0 || hunk.deleted() > 0);
+
         FileDiffOut {
             lhs_src,
             rhs_src,
@@ -191,6 +192,7 @@ fn hunk_to_wire(hunk: &Hunk) -> DiffHunkOut {
             }
         }
     }
+
     DiffHunkOut {
         novel_lhs,
         novel_rhs,
@@ -212,6 +214,7 @@ fn patches_to_diff_out(patches: &[FilePatch]) -> DiffOut {
         .map(|hunk| i64::from(hunk.deleted()))
         .sum();
     let diffs: Vec<FileDiffOut> = patches.iter().map(FilePatch::to_wire).collect();
+
     DiffOut {
         stats: Some(DiffStatOut {
             insertions,
@@ -330,6 +333,13 @@ enum Side {
 }
 
 impl Side {
+    fn present(entry: &TreeEntry) -> Self {
+        Self::Present {
+            oid: entry.oid,
+            kind: entry.kind,
+        }
+    }
+
     fn oid(self, null: Oid) -> Oid {
         match self {
             Self::Absent => null,
@@ -423,70 +433,99 @@ fn join_path(prefix: &str, name: &str) -> String {
     }
 }
 
-fn side_content_from_map<'a>(side: Side, blobs: &'a HashMap<Oid, Bytes>) -> (u64, Cow<'a, [u8]>) {
+fn validate_blob_batch(
+    oids: &[Oid],
+    raw: &HashMap<Oid, (ObjectKind, Bytes)>,
+) -> Result<HashMap<Oid, Bytes>, ReadsError> {
+    let mut blobs = HashMap::with_capacity(oids.len());
+    for &oid in oids {
+        match raw.get(&oid) {
+            Some((ObjectKind::Blob, bytes)) => {
+                blobs.insert(oid, bytes.clone());
+            }
+            Some((actual, _)) => {
+                return Err(ReadsError::ObjectType {
+                    oid,
+                    expected: ObjectKind::Blob,
+                    actual: *actual,
+                });
+            }
+            None => return Err(ReadsError::ObjectNotFound(oid)),
+        }
+    }
+
+    Ok(blobs)
+}
+
+fn validate_blob_sizes(
+    oids: &[Oid],
+    headers: &HashMap<Oid, (ObjectKind, u64)>,
+) -> Result<HashMap<Oid, u64>, ReadsError> {
+    let mut sizes = HashMap::with_capacity(oids.len());
+    for &oid in oids {
+        match headers.get(&oid) {
+            Some(&(ObjectKind::Blob, size)) => {
+                sizes.insert(oid, size);
+            }
+            Some(&(actual, _)) => {
+                return Err(ReadsError::ObjectType {
+                    oid,
+                    expected: ObjectKind::Blob,
+                    actual,
+                });
+            }
+            None => return Err(ReadsError::ObjectNotFound(oid)),
+        }
+    }
+
+    Ok(sizes)
+}
+
+fn side_size_from_map(side: Side, sizes: &HashMap<Oid, u64>) -> Result<u64, ReadsError> {
+    match side.blob_oid() {
+        Some(oid) => sizes
+            .get(&oid)
+            .copied()
+            .ok_or(ReadsError::ObjectNotFound(oid)),
+        None => Ok(0),
+    }
+}
+
+fn side_content_from_map<'a>(
+    side: Side,
+    blobs: &'a HashMap<Oid, Bytes>,
+) -> Result<(u64, Cow<'a, [u8]>), ReadsError> {
     match side {
         Side::Absent
         | Side::Present {
             kind: EntryKind::Tree,
             ..
-        } => (0, Cow::Borrowed(&[])),
+        } => Ok((0, Cow::Borrowed(&[]))),
         Side::Present {
             oid,
             kind: EntryKind::Commit,
-        } => (0, Cow::Owned(subproject_line(oid))),
+        } => Ok((0, Cow::Owned(subproject_line(oid)))),
         Side::Present { oid, .. } => {
-            let bytes = blobs.get(&oid).expect("validated in blob batch");
-            (bytes.len() as u64, Cow::Borrowed(bytes.as_ref()))
+            let bytes = blobs.get(&oid).ok_or(ReadsError::ObjectNotFound(oid))?;
+            Ok((bytes.len() as u64, Cow::Borrowed(bytes.as_ref())))
         }
     }
 }
 
-fn build_file_patch_from_loaded(
+fn build_file_patch_from_blobs(
     changed: ChangedFile,
     null: Oid,
-    cap: u64,
-    sizes: Option<&HashMap<Oid, u64>>,
     blobs: &HashMap<Oid, Bytes>,
-) -> FilePatch {
+) -> Result<FilePatch, ReadsError> {
     let same_oid = matches!(
         (changed.old, changed.new),
         (Side::Present { oid: a, .. }, Side::Present { oid: b, .. }) if a == b
     );
+    let (old_size, old_content) = side_content_from_map(changed.old, blobs)?;
+    let (new_size, new_content) = side_content_from_map(changed.new, blobs)?;
+    let body = build_patch_body(&old_content, &new_content, same_oid);
 
-    let (old_size, new_size, body) = if let Some(sizes_map) = sizes {
-        let old_size = changed
-            .old
-            .blob_oid()
-            .map(|oid| *sizes_map.get(&oid).expect("validated in header batch"))
-            .unwrap_or(0);
-        let new_size = changed
-            .new
-            .blob_oid()
-            .map(|oid| *sizes_map.get(&oid).expect("validated in header batch"))
-            .unwrap_or(0);
-        if old_size > cap || new_size > cap {
-            (
-                old_size,
-                new_size,
-                PatchBody::Binary(BinaryDiff::Omitted(BinarySizes {
-                    old: old_size,
-                    new: new_size,
-                })),
-            )
-        } else {
-            let (_, old_content) = side_content_from_map(changed.old, blobs);
-            let (_, new_content) = side_content_from_map(changed.new, blobs);
-            let body = build_patch_body(&old_content, &new_content, same_oid);
-            (old_size, new_size, body)
-        }
-    } else {
-        let (old_size, old_content) = side_content_from_map(changed.old, blobs);
-        let (new_size, new_content) = side_content_from_map(changed.new, blobs);
-        let body = build_patch_body(&old_content, &new_content, same_oid);
-        (old_size, new_size, body)
-    };
-
-    FilePatch {
+    Ok(FilePatch {
         status: changed.status,
         path: changed.path,
         old_oid: changed.old.oid(null),
@@ -496,7 +535,160 @@ fn build_file_patch_from_loaded(
         old_size,
         new_size,
         body,
+    })
+}
+
+fn build_oversized_file_patch(
+    changed: ChangedFile,
+    null: Oid,
+    old_size: u64,
+    new_size: u64,
+) -> FilePatch {
+    FilePatch {
+        status: changed.status,
+        path: changed.path,
+        old_oid: changed.old.oid(null),
+        new_oid: changed.new.oid(null),
+        old_kind: changed.old.kind(),
+        new_kind: changed.new.kind(),
+        old_size,
+        new_size,
+        body: PatchBody::Binary(BinaryDiff::Omitted(BinarySizes {
+            old: old_size,
+            new: new_size,
+        })),
     }
+}
+
+enum DiffWorkItem {
+    File(ChangedFile),
+    Subtree {
+        prefix: String,
+        old_tree: Option<Oid>,
+        new_tree: Option<Oid>,
+        depth: usize,
+    },
+}
+
+struct DiffTreeBatch<'a> {
+    depth: usize,
+    filters: &'a [String],
+    items: Vec<DiffWorkItem>,
+    child_trees: Vec<Oid>,
+}
+
+impl<'a> DiffTreeBatch<'a> {
+    fn new(depth: usize, filters: &'a [String]) -> Self {
+        Self {
+            depth,
+            filters,
+            items: Vec::new(),
+            child_trees: Vec::new(),
+        }
+    }
+
+    fn push_subtree(&mut self, path: String, old_tree: Option<Oid>, new_tree: Option<Oid>) {
+        if !dir_may_match_filters(&path, self.filters) {
+            return;
+        }
+        if self.depth < MAX_TREE_DEPTH {
+            if let Some(oid) = old_tree {
+                self.child_trees.push(oid);
+            }
+            if let Some(oid) = new_tree {
+                self.child_trees.push(oid);
+            }
+        }
+        self.items.push(DiffWorkItem::Subtree {
+            prefix: path,
+            old_tree,
+            new_tree,
+            depth: self.depth + 1,
+        });
+    }
+
+    fn push_file(&mut self, status: PatchStatus, path: String, old: Side, new: Side) {
+        if !path_matches_filters(&path, self.filters) {
+            return;
+        }
+        if let Ok(repo_path) = RepoPath::new(path) {
+            self.items.push(DiffWorkItem::File(ChangedFile {
+                status,
+                path: repo_path,
+                old,
+                new,
+            }));
+        }
+    }
+}
+
+fn diff_tree_pair<'a>(
+    prefix: &str,
+    old: &Tree,
+    new: &Tree,
+    depth: usize,
+    filters: &'a [String],
+) -> DiffTreeBatch<'a> {
+    let mut batch = DiffTreeBatch::new(depth, filters);
+    let mut i = 0usize;
+    let mut j = 0usize;
+
+    while i < old.entries.len() || j < new.entries.len() {
+        let cmp = match (old.entries.get(i), new.entries.get(j)) {
+            (Some(a), Some(b)) => git_tree_entry_cmp(a, b),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => break,
+        };
+
+        match cmp {
+            Ordering::Equal => {
+                let a = &old.entries[i];
+                let b = &new.entries[j];
+                i += 1;
+                j += 1;
+                if a.oid == b.oid && a.kind == b.kind {
+                    continue;
+                }
+
+                let path = join_path(prefix, &a.name);
+                if a.kind.is_tree() && b.kind.is_tree() {
+                    batch.push_subtree(path, Some(a.oid), Some(b.oid));
+                } else {
+                    batch.push_file(
+                        PatchStatus::Modified,
+                        path,
+                        Side::present(a),
+                        Side::present(b),
+                    );
+                }
+            }
+            Ordering::Less => {
+                let a = &old.entries[i];
+                i += 1;
+
+                let path = join_path(prefix, &a.name);
+                if a.kind.is_tree() {
+                    batch.push_subtree(path, Some(a.oid), None);
+                } else {
+                    batch.push_file(PatchStatus::Deleted, path, Side::present(a), Side::Absent);
+                }
+            }
+            Ordering::Greater => {
+                let b = &new.entries[j];
+                j += 1;
+
+                let path = join_path(prefix, &b.name);
+                if b.kind.is_tree() {
+                    batch.push_subtree(path, None, Some(b.oid));
+                } else {
+                    batch.push_file(PatchStatus::Added, path, Side::Absent, Side::present(b));
+                }
+            }
+        }
+    }
+
+    batch
 }
 
 fn build_patch_body(old_content: &[u8], new_content: &[u8], same_oid: bool) -> PatchBody {
@@ -538,6 +730,7 @@ impl GitReadEngine {
         let patches = self
             .diff_commit_patches(Some(base), head, &params.paths)
             .await?;
+
         Ok(patches_to_diff_out(&patches))
     }
 
@@ -584,6 +777,7 @@ impl GitReadEngine {
             self.build_chunk_patches(chunk, null, cap, &mut patches)
                 .await?;
         }
+
         Ok(patches)
     }
 
@@ -605,115 +799,95 @@ impl GitReadEngine {
         if blob_oids.is_empty() {
             let empty = HashMap::new();
             for change in chunk {
-                out.push(build_file_patch_from_loaded(
-                    change, null, cap, None, &empty,
-                ));
+                out.push(build_file_patch_from_blobs(change, null, &empty)?);
             }
             return Ok(());
         }
 
         match self.objects.read_batch(&blob_oids, cap).await {
             Ok(raw) => {
-                let mut blobs = HashMap::with_capacity(blob_oids.len());
-                for oid in blob_oids {
-                    match raw.get(&oid) {
-                        Some((ObjectKind::Blob, bytes)) => {
-                            blobs.insert(oid, bytes.clone());
-                        }
-                        Some((actual, _)) => {
-                            return Err(ReadsError::ObjectType {
-                                oid,
-                                expected: ObjectKind::Blob,
-                                actual: *actual,
-                            });
-                        }
-                        None => return Err(ReadsError::ObjectNotFound(oid)),
-                    }
-                }
+                let blobs = validate_blob_batch(&blob_oids, &raw)?;
                 for change in chunk {
-                    out.push(build_file_patch_from_loaded(
-                        change, null, cap, None, &blobs,
-                    ));
+                    out.push(build_file_patch_from_blobs(change, null, &blobs)?);
                 }
+
                 Ok(())
             }
             Err(PortError::TooLarge { .. }) => {
-                // At least one blob in this chunk exceeds `cap`. Inspect
-                // headers once so oversized files are omitted cleanly and only
-                // in-budget file pairs are read.
-                let headers = self.objects.headers(&blob_oids).await?;
-                let mut sizes = HashMap::with_capacity(blob_oids.len());
-                for oid in blob_oids {
-                    match headers.get(&oid) {
-                        Some(&(ObjectKind::Blob, size)) => {
-                            sizes.insert(oid, size);
-                        }
-                        Some(&(actual, _)) => {
-                            return Err(ReadsError::ObjectType {
-                                oid,
-                                expected: ObjectKind::Blob,
-                                actual,
-                            });
-                        }
-                        None => return Err(ReadsError::ObjectNotFound(oid)),
-                    }
-                }
-
-                let mut small_oids = Vec::new();
-                for change in &chunk {
-                    let old_size = change
-                        .old
-                        .blob_oid()
-                        .and_then(|oid| sizes.get(&oid).copied())
-                        .unwrap_or(0);
-                    let new_size = change
-                        .new
-                        .blob_oid()
-                        .and_then(|oid| sizes.get(&oid).copied())
-                        .unwrap_or(0);
-                    if old_size <= cap && new_size <= cap {
-                        if let Some(oid) = change.old.blob_oid() {
-                            small_oids.push(oid);
-                        }
-                        if let Some(oid) = change.new.blob_oid() {
-                            small_oids.push(oid);
-                        }
-                    }
-                }
-                let small_oids = dedup_oids(&small_oids);
-                let mut blobs = HashMap::with_capacity(small_oids.len());
-                if !small_oids.is_empty() {
-                    let raw = self.objects.read_batch(&small_oids, cap).await?;
-                    for oid in small_oids {
-                        match raw.get(&oid) {
-                            Some((ObjectKind::Blob, bytes)) => {
-                                blobs.insert(oid, bytes.clone());
-                            }
-                            Some((actual, _)) => {
-                                return Err(ReadsError::ObjectType {
-                                    oid,
-                                    expected: ObjectKind::Blob,
-                                    actual: *actual,
-                                });
-                            }
-                            None => return Err(ReadsError::ObjectNotFound(oid)),
-                        }
-                    }
-                }
-
-                for change in chunk {
-                    out.push(build_file_patch_from_loaded(
-                        change,
-                        null,
-                        cap,
-                        Some(&sizes),
-                        &blobs,
-                    ));
-                }
-                Ok(())
+                self.build_chunk_patches_with_oversized(chunk, &blob_oids, null, cap, out)
+                    .await
             }
             Err(err) => Err(ReadsError::Port(err)),
         }
+    }
+
+    /// Fallback when at least one blob in `chunk` exceeds `cap`: inspects
+    /// headers once so oversized files are omitted cleanly and only in-budget
+    /// file pairs are read.
+    async fn build_chunk_patches_with_oversized(
+        &self,
+        chunk: Vec<ChangedFile>,
+        blob_oids: &[Oid],
+        null: Oid,
+        cap: u64,
+        out: &mut Vec<FilePatch>,
+    ) -> Result<(), ReadsError> {
+        enum SizedChange {
+            Oversized {
+                change: ChangedFile,
+                old_size: u64,
+                new_size: u64,
+            },
+            InBudget(ChangedFile),
+        }
+
+        let headers = self.objects.headers(blob_oids).await?;
+        let sizes = validate_blob_sizes(blob_oids, &headers)?;
+
+        let mut classified = Vec::with_capacity(chunk.len());
+        let mut small_oids = Vec::new();
+        for change in chunk {
+            let old_size = side_size_from_map(change.old, &sizes)?;
+            let new_size = side_size_from_map(change.new, &sizes)?;
+            if old_size > cap || new_size > cap {
+                classified.push(SizedChange::Oversized {
+                    change,
+                    old_size,
+                    new_size,
+                });
+            } else {
+                if let Some(oid) = change.old.blob_oid() {
+                    small_oids.push(oid);
+                }
+                if let Some(oid) = change.new.blob_oid() {
+                    small_oids.push(oid);
+                }
+                classified.push(SizedChange::InBudget(change));
+            }
+        }
+
+        let small_oids = dedup_oids(&small_oids);
+        let blobs = if small_oids.is_empty() {
+            HashMap::new()
+        } else {
+            let raw = self.objects.read_batch(&small_oids, cap).await?;
+            validate_blob_batch(&small_oids, &raw)?
+        };
+
+        for item in classified {
+            match item {
+                SizedChange::Oversized {
+                    change,
+                    old_size,
+                    new_size,
+                } => out.push(build_oversized_file_patch(change, null, old_size, new_size)),
+                SizedChange::InBudget(change) => {
+                    out.push(build_file_patch_from_blobs(change, null, &blobs)?);
+                }
+            }
+        }
+
+        Ok(())
     }
 
     async fn load_tree_or_empty(
@@ -735,6 +909,7 @@ impl GitReadEngine {
         if let Some(tree) = cache.get(&oid) {
             return Ok(tree.clone());
         }
+
         self.load_tree(oid).await
     }
 
@@ -760,6 +935,7 @@ impl GitReadEngine {
             cache.clear();
         }
         cache.extend(loaded);
+
         Ok(())
     }
 
@@ -770,23 +946,13 @@ impl GitReadEngine {
         format: ObjectFormat,
         filters: &[String],
     ) -> Result<Vec<ChangedFile>, ReadsError> {
-        enum WorkItem {
-            File(ChangedFile),
-            Subtree {
-                prefix: String,
-                old_tree: Option<Oid>,
-                new_tree: Option<Oid>,
-                depth: usize,
-            },
-        }
-
         let max_cache = self.budgets.max_object_cache_entries.max(64);
         let mut tree_cache: HashMap<Oid, Tree> = HashMap::new();
         let initial_oids: Vec<Oid> = [old_root, new_root].into_iter().flatten().collect();
         self.preload_trees(&initial_oids, format, &mut tree_cache, max_cache)
             .await?;
 
-        let mut stack = vec![WorkItem::Subtree {
+        let mut stack = vec![DiffWorkItem::Subtree {
             prefix: String::new(),
             old_tree: old_root,
             new_tree: new_root,
@@ -796,11 +962,11 @@ impl GitReadEngine {
 
         while let Some(item) = stack.pop() {
             let (prefix, old_tree, new_tree, depth) = match item {
-                WorkItem::File(file) => {
+                DiffWorkItem::File(file) => {
                     results.push(file);
                     continue;
                 }
-                WorkItem::Subtree {
+                DiffWorkItem::Subtree {
                     prefix,
                     old_tree,
                     new_tree,
@@ -814,135 +980,22 @@ impl GitReadEngine {
             if old_tree == new_tree {
                 continue;
             }
+
             let old = self
                 .load_tree_or_empty(old_tree, format, &mut tree_cache)
                 .await?;
             let new = self
                 .load_tree_or_empty(new_tree, format, &mut tree_cache)
                 .await?;
+            let batch = diff_tree_pair(&prefix, &old, &new, depth, filters);
 
-            let mut i = 0usize;
-            let mut j = 0usize;
-            let mut batch: Vec<WorkItem> = Vec::new();
-            let mut child_trees: Vec<Oid> = Vec::new();
-
-            while i < old.entries.len() || j < new.entries.len() {
-                let cmp = match (old.entries.get(i), new.entries.get(j)) {
-                    (Some(a), Some(b)) => git_tree_entry_cmp(a, b),
-                    (Some(_), None) => Ordering::Less,
-                    (None, Some(_)) => Ordering::Greater,
-                    (None, None) => break,
-                };
-
-                match cmp {
-                    Ordering::Equal => {
-                        let a = &old.entries[i];
-                        let b = &new.entries[j];
-                        i += 1;
-                        j += 1;
-                        if a.oid == b.oid && a.kind == b.kind {
-                            continue;
-                        }
-                        let path_str = join_path(&prefix, &a.name);
-                        if a.kind.is_tree() && b.kind.is_tree() {
-                            if dir_may_match_filters(&path_str, filters) {
-                                if depth < MAX_TREE_DEPTH {
-                                    child_trees.push(a.oid);
-                                    child_trees.push(b.oid);
-                                }
-                                batch.push(WorkItem::Subtree {
-                                    prefix: path_str,
-                                    old_tree: Some(a.oid),
-                                    new_tree: Some(b.oid),
-                                    depth: depth + 1,
-                                });
-                            }
-                        } else if path_matches_filters(&path_str, filters)
-                            && let Ok(repo_path) = RepoPath::new(path_str)
-                        {
-                            batch.push(WorkItem::File(ChangedFile {
-                                status: PatchStatus::Modified,
-                                path: repo_path,
-                                old: Side::Present {
-                                    oid: a.oid,
-                                    kind: a.kind,
-                                },
-                                new: Side::Present {
-                                    oid: b.oid,
-                                    kind: b.kind,
-                                },
-                            }));
-                        }
-                    }
-                    Ordering::Less => {
-                        let a = &old.entries[i];
-                        i += 1;
-                        let path_str = join_path(&prefix, &a.name);
-                        if a.kind.is_tree() {
-                            if dir_may_match_filters(&path_str, filters) {
-                                if depth < MAX_TREE_DEPTH {
-                                    child_trees.push(a.oid);
-                                }
-                                batch.push(WorkItem::Subtree {
-                                    prefix: path_str,
-                                    old_tree: Some(a.oid),
-                                    new_tree: None,
-                                    depth: depth + 1,
-                                });
-                            }
-                        } else if path_matches_filters(&path_str, filters)
-                            && let Ok(repo_path) = RepoPath::new(path_str)
-                        {
-                            batch.push(WorkItem::File(ChangedFile {
-                                status: PatchStatus::Deleted,
-                                path: repo_path,
-                                old: Side::Present {
-                                    oid: a.oid,
-                                    kind: a.kind,
-                                },
-                                new: Side::Absent,
-                            }));
-                        }
-                    }
-                    Ordering::Greater => {
-                        let b = &new.entries[j];
-                        j += 1;
-                        let path_str = join_path(&prefix, &b.name);
-                        if b.kind.is_tree() {
-                            if dir_may_match_filters(&path_str, filters) {
-                                if depth < MAX_TREE_DEPTH {
-                                    child_trees.push(b.oid);
-                                }
-                                batch.push(WorkItem::Subtree {
-                                    prefix: path_str,
-                                    old_tree: None,
-                                    new_tree: Some(b.oid),
-                                    depth: depth + 1,
-                                });
-                            }
-                        } else if path_matches_filters(&path_str, filters)
-                            && let Ok(repo_path) = RepoPath::new(path_str)
-                        {
-                            batch.push(WorkItem::File(ChangedFile {
-                                status: PatchStatus::Added,
-                                path: repo_path,
-                                old: Side::Absent,
-                                new: Side::Present {
-                                    oid: b.oid,
-                                    kind: b.kind,
-                                },
-                            }));
-                        }
-                    }
-                }
-            }
-
-            if !child_trees.is_empty() {
-                self.preload_trees(&child_trees, format, &mut tree_cache, max_cache)
+            if !batch.child_trees.is_empty() {
+                self.preload_trees(&batch.child_trees, format, &mut tree_cache, max_cache)
                     .await?;
             }
-            stack.extend(batch.into_iter().rev());
+            stack.extend(batch.items.into_iter().rev());
         }
+
         Ok(results)
     }
 }

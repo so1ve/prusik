@@ -6,7 +6,7 @@ use gix_imara_diff::{Algorithm, Diff, InternedInput};
 use prusik_types::{ObjectKind, Oid, RepoPath};
 
 use crate::error::ReadsError;
-use crate::history::{BudgetTracker, HistoryCache};
+use crate::history::{BudgetTracker, CommitLite, HistoryCache};
 use crate::objects::EntryKind;
 use crate::wire::{
     BlameAuthorOut, BlameCommitOut, BlameOut, BlameRunOut, GetBlameParams, fold_subject,
@@ -80,6 +80,92 @@ impl Origin {
     }
 }
 
+struct BlamePath<'a> {
+    dir: Option<RepoPath>,
+    file_name: &'a str,
+}
+
+struct BlameStep {
+    commit: Oid,
+    spans: Vec<Span>,
+}
+
+#[derive(Default)]
+struct BlameQueue {
+    pending: HashMap<Oid, Vec<Span>>,
+    queue: BinaryHeap<(i64, Reverse<u64>, Oid)>,
+    arrival: u64,
+}
+
+impl BlameQueue {
+    fn push(&mut self, commit: Oid, committer_time: i64, spans: Vec<Span>) {
+        if spans.is_empty() {
+            return;
+        }
+        if let Some(existing) = self.pending.get_mut(&commit) {
+            existing.extend(spans);
+        } else {
+            self.arrival += 1;
+            self.queue
+                .push((committer_time, Reverse(self.arrival), commit));
+            self.pending.insert(commit, spans);
+        }
+    }
+
+    fn pop(&mut self) -> Option<BlameStep> {
+        while let Some((_, _, commit)) = self.queue.pop() {
+            if let Some(spans) = self.pending.remove(&commit)
+                && !spans.is_empty()
+            {
+                return Some(BlameStep { commit, spans });
+            }
+        }
+
+        None
+    }
+}
+
+struct BlameTraceCtx {
+    initial_oid: Oid,
+    initial_bytes: Bytes,
+    cache: HistoryCache,
+    budget: BudgetTracker,
+    attributed: Vec<Attributed>,
+    renamed: BTreeMap<RepoPath, Vec<(Oid, Vec<Span>)>>,
+}
+
+impl BlameTraceCtx {
+    fn attribute(&mut self, commit: Oid, spans: Vec<Span>) {
+        for span in spans {
+            self.attributed.push(Attributed {
+                blamed: span.blamed,
+                source: span.source,
+                lines: span.lines,
+                commit,
+            });
+        }
+    }
+
+    fn pass_to_origin(&mut self, queue: &mut BlameQueue, origin: &Origin, spans: Vec<Span>) {
+        if spans.is_empty() {
+            return;
+        }
+        match origin {
+            Origin::SamePath {
+                commit,
+                committer_time,
+                ..
+            } => queue.push(*commit, *committer_time, spans),
+            Origin::Renamed { commit, path, .. } => {
+                self.renamed
+                    .entry(path.clone())
+                    .or_default()
+                    .push((*commit, spans));
+            }
+        }
+    }
+}
+
 fn kept_lines(parent: &[u8], suspect: &[u8]) -> Vec<Kept> {
     let input = InternedInput::new(parent, suspect);
     let mut diff = Diff::compute(Algorithm::Myers, &input);
@@ -106,6 +192,7 @@ fn kept_lines(parent: &[u8], suspect: &[u8]) -> Vec<Kept> {
             lines: after_len - suspect_at,
         });
     }
+
     kept
 }
 
@@ -133,6 +220,7 @@ fn carve(span: Span, kept: &[Kept]) -> (Vec<Span>, Vec<Span>) {
     if cursor < end {
         rest.push(span.slice(cursor, end));
     }
+
     (passed, rest)
 }
 
@@ -144,12 +232,14 @@ fn carve_all(spans: Vec<Span>, kept: &[Kept]) -> (Vec<Span>, Vec<Span>) {
         passed.extend(more);
         rest.extend(left);
     }
+
     (passed, rest)
 }
 
 fn count_lines(blob: &[u8]) -> u32 {
     let newlines = blob.iter().filter(|&&b| b == b'\n').count();
     let unterminated = usize::from(blob.last().is_some_and(|&b| b != b'\n'));
+
     u32::try_from(newlines + unterminated).unwrap_or(u32::MAX)
 }
 
@@ -167,6 +257,7 @@ fn coalesce(mut attributed: Vec<Attributed>) -> Vec<BlameRunOut> {
         }
         merged.push(piece);
     }
+
     merged
         .into_iter()
         .map(|piece| BlameRunOut {
@@ -199,7 +290,7 @@ impl GitReadEngine {
         let target = self.resolve_commit(Some(&params.refspec)).await?;
         let file_path = RepoPath::new(&params.path).map_err(|_| ReadsError::FileNotFound)?;
 
-        let mut budget = BudgetTracker::new(
+        let budget = BudgetTracker::new(
             self.clock.clone(),
             self.budgets.blame_timeout_micros,
             self.budgets.max_blame_steps,
@@ -234,38 +325,33 @@ impl GitReadEngine {
             .prefetch_commits(self, &[target], &[], prefetch_limit)
             .await?;
 
-        let initial_blob = (entry.oid, initial_bytes);
-        let mut seeds: BTreeMap<RepoPath, Vec<(Oid, Vec<Span>)>> = BTreeMap::new();
-        seeds.insert(
-            file_path,
-            vec![(
-                target,
-                vec![Span {
-                    source: 0,
-                    blamed: 0,
-                    lines: line_total,
-                }],
-            )],
-        );
+        let mut ctx = BlameTraceCtx {
+            initial_oid: entry.oid,
+            initial_bytes,
+            cache,
+            budget,
+            attributed: Vec::new(),
+            renamed: BTreeMap::from([(
+                file_path,
+                vec![(
+                    target,
+                    vec![Span {
+                        source: 0,
+                        blamed: 0,
+                        lines: line_total,
+                    }],
+                )],
+            )]),
+        };
 
-        let mut attributed: Vec<Attributed> = Vec::new();
-        while !seeds.is_empty() {
-            let round = std::mem::take(&mut seeds);
+        while !ctx.renamed.is_empty() {
+            let round = std::mem::take(&mut ctx.renamed);
             for (path, starts) in round {
-                self.trace_blame_path(
-                    &path,
-                    starts,
-                    &initial_blob,
-                    &mut cache,
-                    &mut budget,
-                    &mut attributed,
-                    &mut seeds,
-                )
-                .await?;
+                self.trace_blame_path(&path, starts, &mut ctx).await?;
             }
         }
 
-        let runs = coalesce(attributed);
+        let runs = coalesce(ctx.attributed);
         if runs.len() > self.budgets.max_blame_runs {
             return Err(ReadsError::BlameTooLarge(format!(
                 "blame produced {} runs exceeding limit {}",
@@ -274,7 +360,7 @@ impl GitReadEngine {
             )));
         }
 
-        if budget.is_exhausted() {
+        if ctx.budget.is_exhausted() {
             return Err(ReadsError::BlameTimeout);
         }
 
@@ -285,19 +371,16 @@ impl GitReadEngine {
             .into_iter()
             .collect();
         let loaded = self.load_commits_batch(&unique_commits).await?;
-        let commits = unique_commits
+        let commits = loaded
             .into_iter()
-            .map(|cid| {
-                let parsed = loaded.get(&cid).expect("validated in load_commits_batch");
-                BlameCommitOut {
-                    sha: parsed.id,
-                    subject: fold_subject(&parsed.message),
-                    authored_at: parsed.author.time.to_rfc3339(parsed.author.offset_seconds),
-                    author: BlameAuthorOut {
-                        name: parsed.author.name.clone(),
-                        email: parsed.author.email.clone(),
-                    },
-                }
+            .map(|parsed| BlameCommitOut {
+                sha: parsed.id,
+                subject: fold_subject(&parsed.message),
+                authored_at: parsed.author.time.to_rfc3339(parsed.author.offset_seconds),
+                author: BlameAuthorOut {
+                    name: parsed.author.name,
+                    email: parsed.author.email,
+                },
             })
             .collect();
 
@@ -338,6 +421,7 @@ impl GitReadEngine {
             }
             Err(err) => return Err(ReadsError::Port(err)),
         };
+
         let mut out = HashMap::with_capacity(unique.len());
         for oid in unique {
             match raw.get(&oid) {
@@ -347,6 +431,7 @@ impl GitReadEngine {
                 _ => return Err(ReadsError::FileNotFound),
             }
         }
+
         Ok(out)
     }
 
@@ -361,6 +446,7 @@ impl GitReadEngine {
             return Ok(None);
         };
         let tree = cache.load_tree(self, dir_oid).await?;
+
         Ok(tree
             .entries
             .iter()
@@ -397,270 +483,251 @@ impl GitReadEngine {
                 }
             }
         }
+
         Ok(None)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn trace_blame_path(
         &self,
         path: &RepoPath,
         starts: Vec<(Oid, Vec<Span>)>,
-        initial_blob: &(Oid, Bytes),
-        cache: &mut HistoryCache,
-        budget: &mut BudgetTracker,
-        attributed: &mut Vec<Attributed>,
-        renamed: &mut BTreeMap<RepoPath, Vec<(Oid, Vec<Span>)>>,
+        ctx: &mut BlameTraceCtx,
     ) -> Result<(), ReadsError> {
-        let dir = path.parent();
-        let file_name = path.file_name();
-        let mut pending: HashMap<Oid, Vec<Span>> = HashMap::new();
-        let mut queue: BinaryHeap<(i64, Reverse<u64>, Oid)> = BinaryHeap::new();
-        let mut arrival = 0u64;
+        let target_path = BlamePath {
+            dir: path.parent(),
+            file_name: path.file_name(),
+        };
+        let mut queue = self.seed_blame_queue(starts, &mut ctx.cache).await?;
 
-        let start_commits: Vec<Oid> = starts.iter().map(|(c, _)| *c).collect();
-        cache.ensure_commits(self, &start_commits).await?;
-
-        for (commit, spans) in starts {
-            if spans.is_empty() {
-                continue;
-            }
-            if let Some(existing) = pending.get_mut(&commit) {
-                existing.extend(spans);
-            } else {
-                let lite = cache.commit_lite(self, commit).await?;
-                arrival += 1;
-                queue.push((lite.committer_time, Reverse(arrival), commit));
-                pending.insert(commit, spans);
-            }
-        }
-
-        while let Some((_, _, commit)) = queue.pop() {
-            if !budget.tick() {
+        while let Some(step) = queue.pop() {
+            if !ctx.budget.tick() {
                 return Err(ReadsError::BlameTimeout);
             }
-            let Some(spans) = pending.remove(&commit) else {
-                continue;
-            };
-            if spans.is_empty() {
-                continue;
-            }
-
-            let lite = cache.commit_lite(self, commit).await?;
-            let Some(suspect_blob) = self
-                .file_blob_at(cache, lite.tree, dir.as_ref(), file_name)
-                .await?
-            else {
-                for span in spans {
-                    attributed.push(Attributed {
-                        blamed: span.blamed,
-                        source: span.source,
-                        lines: span.lines,
-                        commit,
-                    });
-                }
-                continue;
-            };
-
-            cache.ensure_commits(self, &lite.parents).await?;
-
-            // Fast path: first-parent TREESAME check without reading blobs.
-            if let Some(&first_parent) = lite.parents.first() {
-                let parent_lite = cache.commit_lite(self, first_parent).await?;
-                if parent_lite.tree == lite.tree
-                    || cache
-                        .resolve_dir(self, parent_lite.tree, dir.as_ref())
-                        .await?
-                        == cache.resolve_dir(self, lite.tree, dir.as_ref()).await?
-                {
-                    push_blame_spans(
-                        &mut pending,
-                        &mut queue,
-                        &mut arrival,
-                        first_parent,
-                        parent_lite.committer_time,
-                        spans,
-                    );
-                    continue;
-                }
-            }
-
-            if lite.parents.len() > 1 {
-                let mut parent_trees = Vec::with_capacity(lite.parents.len());
-                for &parent_oid in &lite.parents {
-                    let parent_lite = cache.commit_lite(self, parent_oid).await?;
-                    parent_trees.push(parent_lite.tree);
-                }
-                cache.ensure_trees(self, &parent_trees).await?;
-            }
-
-            let mut origins: Vec<Origin> = Vec::with_capacity(lite.parents.len());
-            for &parent_oid in &lite.parents {
-                let parent_lite = cache.commit_lite(self, parent_oid).await?;
-                if let Some(blob) = self
-                    .file_blob_at(cache, parent_lite.tree, dir.as_ref(), file_name)
-                    .await?
-                {
-                    origins.push(Origin::SamePath {
-                        commit: parent_oid,
-                        committer_time: parent_lite.committer_time,
-                        blob,
-                    });
-                } else if let Some(old_path) = self
-                    .find_exact_rename_in_dir(
-                        cache,
-                        parent_lite.tree,
-                        dir.as_ref(),
-                        suspect_blob,
-                        file_name,
-                    )
-                    .await?
-                {
-                    origins.push(Origin::Renamed {
-                        commit: parent_oid,
-                        path: old_path,
-                        blob: suspect_blob,
-                    });
-                }
-            }
-
-            // If any parent has the exact same blob OID, pass all spans
-            // directly to it.
-            if let Some(whole) = origins.iter().find(|o| o.blob() == suspect_blob) {
-                pass_origin_spans(
-                    whole,
-                    spans,
-                    &mut pending,
-                    &mut queue,
-                    &mut arrival,
-                    renamed,
-                );
-                continue;
-            }
-
-            if origins.is_empty() {
-                for span in spans {
-                    attributed.push(Attributed {
-                        blamed: span.blamed,
-                        source: span.source,
-                        lines: span.lines,
-                        commit,
-                    });
-                }
-                continue;
-            }
-
-            if budget.is_exhausted() {
-                return Err(ReadsError::BlameTimeout);
-            }
-
-            let mut to_read = Vec::with_capacity(origins.len() + 1);
-            if suspect_blob != initial_blob.0 {
-                to_read.push(suspect_blob);
-            }
-            for origin in &origins {
-                let blob_oid = origin.blob();
-                if blob_oid != initial_blob.0 {
-                    to_read.push(blob_oid);
-                }
-            }
-            let step_blobs = self.read_blame_blobs_batch(&to_read).await?;
-            let blob_bytes = |oid: Oid| -> &[u8] {
-                if oid == initial_blob.0 {
-                    &initial_blob.1
-                } else {
-                    step_blobs
-                        .get(&oid)
-                        .expect("validated in read_blame_blobs_batch")
-                }
-            };
-
-            let suspect_bytes = blob_bytes(suspect_blob);
-            let mut remaining = spans;
-            let mut seen_blobs: Vec<Oid> = Vec::new();
-
-            for origin in &origins {
-                if remaining.is_empty() {
-                    break;
-                }
-                if seen_blobs.contains(&origin.blob()) {
-                    continue;
-                }
-                seen_blobs.push(origin.blob());
-                if budget.is_exhausted() {
-                    return Err(ReadsError::BlameTimeout);
-                }
-                let parent_bytes = blob_bytes(origin.blob());
-                let kept = kept_lines(parent_bytes, suspect_bytes);
-                let (passed, rest) = carve_all(remaining, &kept);
-                remaining = rest;
-                if !passed.is_empty() {
-                    pass_origin_spans(
-                        origin,
-                        passed,
-                        &mut pending,
-                        &mut queue,
-                        &mut arrival,
-                        renamed,
-                    );
-                }
-            }
-
-            for span in remaining {
-                attributed.push(Attributed {
-                    blamed: span.blamed,
-                    source: span.source,
-                    lines: span.lines,
-                    commit,
-                });
-            }
+            self.blame_commit_step(&target_path, step, &mut queue, ctx)
+                .await?;
         }
 
         Ok(())
     }
-}
 
-fn push_blame_spans(
-    pending: &mut HashMap<Oid, Vec<Span>>,
-    queue: &mut BinaryHeap<(i64, Reverse<u64>, Oid)>,
-    arrival: &mut u64,
-    commit: Oid,
-    committer_time: i64,
-    spans: Vec<Span>,
-) {
-    if spans.is_empty() {
-        return;
-    }
-    if let Some(existing) = pending.get_mut(&commit) {
-        existing.extend(spans);
-    } else {
-        *arrival += 1;
-        queue.push((committer_time, Reverse(*arrival), commit));
-        pending.insert(commit, spans);
-    }
-}
+    async fn seed_blame_queue(
+        &self,
+        starts: Vec<(Oid, Vec<Span>)>,
+        cache: &mut HistoryCache,
+    ) -> Result<BlameQueue, ReadsError> {
+        let start_commits: Vec<Oid> = starts.iter().map(|(c, _)| *c).collect();
+        cache.ensure_commits(self, &start_commits).await?;
 
-fn pass_origin_spans(
-    origin: &Origin,
-    spans: Vec<Span>,
-    pending: &mut HashMap<Oid, Vec<Span>>,
-    queue: &mut BinaryHeap<(i64, Reverse<u64>, Oid)>,
-    arrival: &mut u64,
-    renamed: &mut BTreeMap<RepoPath, Vec<(Oid, Vec<Span>)>>,
-) {
-    if spans.is_empty() {
-        return;
-    }
-    match origin {
-        Origin::SamePath {
-            commit,
-            committer_time,
-            ..
-        } => push_blame_spans(pending, queue, arrival, *commit, *committer_time, spans),
-        Origin::Renamed { commit, path, .. } => {
-            renamed
-                .entry(path.clone())
-                .or_default()
-                .push((*commit, spans));
+        let mut queue = BlameQueue::default();
+        for (commit, spans) in starts {
+            if spans.is_empty() {
+                continue;
+            }
+            if let Some(existing) = queue.pending.get_mut(&commit) {
+                existing.extend(spans);
+            } else {
+                let lite = cache.commit_lite(self, commit).await?;
+                queue.push(commit, lite.committer_time, spans);
+            }
         }
+
+        Ok(queue)
+    }
+
+    async fn blame_commit_step(
+        &self,
+        target_path: &BlamePath<'_>,
+        step: BlameStep,
+        queue: &mut BlameQueue,
+        ctx: &mut BlameTraceCtx,
+    ) -> Result<(), ReadsError> {
+        let lite = ctx.cache.commit_lite(self, step.commit).await?;
+        let dir = target_path.dir.as_ref();
+        let Some(suspect_blob) = self
+            .file_blob_at(&mut ctx.cache, lite.tree, dir, target_path.file_name)
+            .await?
+        else {
+            ctx.attribute(step.commit, step.spans);
+            return Ok(());
+        };
+
+        ctx.cache.ensure_commits(self, &lite.parents).await?;
+
+        // Fast path: first-parent TREESAME check without reading blobs.
+        if let Some((first_parent, committer_time)) = self
+            .try_first_parent_treesame(&mut ctx.cache, &lite, dir)
+            .await?
+        {
+            queue.push(first_parent, committer_time, step.spans);
+            return Ok(());
+        }
+
+        let origins = self
+            .collect_parent_origins(&mut ctx.cache, &lite, target_path, suspect_blob)
+            .await?;
+
+        // If any parent has the exact same blob OID, pass all spans directly
+        // to it.
+        if let Some(whole) = origins.iter().find(|o| o.blob() == suspect_blob) {
+            ctx.pass_to_origin(queue, whole, step.spans);
+            return Ok(());
+        }
+
+        if origins.is_empty() {
+            ctx.attribute(step.commit, step.spans);
+            return Ok(());
+        }
+
+        self.diff_and_carve_origins(step, suspect_blob, &origins, queue, ctx)
+            .await
+    }
+
+    async fn try_first_parent_treesame(
+        &self,
+        cache: &mut HistoryCache,
+        lite: &CommitLite,
+        dir: Option<&RepoPath>,
+    ) -> Result<Option<(Oid, i64)>, ReadsError> {
+        let Some(&first_parent) = lite.parents.first() else {
+            return Ok(None);
+        };
+        let parent_lite = cache.commit_lite(self, first_parent).await?;
+        let same = parent_lite.tree == lite.tree
+            || cache.resolve_dir(self, parent_lite.tree, dir).await?
+                == cache.resolve_dir(self, lite.tree, dir).await?;
+
+        Ok(same.then_some((first_parent, parent_lite.committer_time)))
+    }
+
+    async fn collect_parent_origins(
+        &self,
+        cache: &mut HistoryCache,
+        lite: &CommitLite,
+        target_path: &BlamePath<'_>,
+        suspect_blob: Oid,
+    ) -> Result<Vec<Origin>, ReadsError> {
+        if lite.parents.len() > 1 {
+            let mut parent_trees = Vec::with_capacity(lite.parents.len());
+            for &parent_oid in &lite.parents {
+                let parent_lite = cache.commit_lite(self, parent_oid).await?;
+                parent_trees.push(parent_lite.tree);
+            }
+            cache.ensure_trees(self, &parent_trees).await?;
+        }
+
+        let dir = target_path.dir.as_ref();
+        let mut origins = Vec::with_capacity(lite.parents.len());
+        for &parent_oid in &lite.parents {
+            let parent_lite = cache.commit_lite(self, parent_oid).await?;
+            if let Some(blob) = self
+                .file_blob_at(cache, parent_lite.tree, dir, target_path.file_name)
+                .await?
+            {
+                origins.push(Origin::SamePath {
+                    commit: parent_oid,
+                    committer_time: parent_lite.committer_time,
+                    blob,
+                });
+            } else if let Some(old_path) = self
+                .find_exact_rename_in_dir(
+                    cache,
+                    parent_lite.tree,
+                    dir,
+                    suspect_blob,
+                    target_path.file_name,
+                )
+                .await?
+            {
+                origins.push(Origin::Renamed {
+                    commit: parent_oid,
+                    path: old_path,
+                    blob: suspect_blob,
+                });
+            }
+        }
+
+        Ok(origins)
+    }
+
+    async fn load_blame_step_blobs(
+        &self,
+        suspect_blob: Oid,
+        origins: &[Origin],
+        initial_oid: Oid,
+        initial_bytes: &Bytes,
+    ) -> Result<(Bytes, Vec<Bytes>), ReadsError> {
+        let mut to_read = Vec::with_capacity(origins.len() + 1);
+        if suspect_blob != initial_oid {
+            to_read.push(suspect_blob);
+        }
+        for origin in origins {
+            let blob_oid = origin.blob();
+            if blob_oid != initial_oid {
+                to_read.push(blob_oid);
+            }
+        }
+
+        let step_blobs = self.read_blame_blobs_batch(&to_read).await?;
+        let resolve = |oid: Oid| -> Result<Bytes, ReadsError> {
+            if oid == initial_oid {
+                Ok(initial_bytes.clone())
+            } else {
+                step_blobs
+                    .get(&oid)
+                    .cloned()
+                    .ok_or(ReadsError::FileNotFound)
+            }
+        };
+
+        let suspect = resolve(suspect_blob)?;
+        let parents = origins
+            .iter()
+            .map(|origin| resolve(origin.blob()))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok((suspect, parents))
+    }
+
+    async fn diff_and_carve_origins(
+        &self,
+        step: BlameStep,
+        suspect_blob: Oid,
+        origins: &[Origin],
+        queue: &mut BlameQueue,
+        ctx: &mut BlameTraceCtx,
+    ) -> Result<(), ReadsError> {
+        if ctx.budget.is_exhausted() {
+            return Err(ReadsError::BlameTimeout);
+        }
+
+        let (suspect_bytes, parent_blobs) = self
+            .load_blame_step_blobs(suspect_blob, origins, ctx.initial_oid, &ctx.initial_bytes)
+            .await?;
+        let mut remaining = step.spans;
+        let mut seen_blobs: Vec<Oid> = Vec::new();
+
+        for (origin, parent_bytes) in origins.iter().zip(&parent_blobs) {
+            if remaining.is_empty() {
+                break;
+            }
+            if seen_blobs.contains(&origin.blob()) {
+                continue;
+            }
+            seen_blobs.push(origin.blob());
+            if ctx.budget.is_exhausted() {
+                return Err(ReadsError::BlameTimeout);
+            }
+
+            let kept = kept_lines(parent_bytes, &suspect_bytes);
+            let (passed, rest) = carve_all(remaining, &kept);
+            remaining = rest;
+            if !passed.is_empty() {
+                ctx.pass_to_origin(queue, origin, passed);
+            }
+        }
+
+        ctx.attribute(step.commit, remaining);
+
+        Ok(())
     }
 }

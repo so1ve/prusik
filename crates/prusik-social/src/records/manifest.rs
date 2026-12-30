@@ -68,6 +68,7 @@ impl ManifestMeta {
                 }
             }
         }
+
         Ok(())
     }
 }
@@ -94,7 +95,7 @@ struct ManifestDeclarationIn {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct ManifestDraftIn {
     #[serde(rename = "$type", default)]
     kind: Option<String>,
@@ -109,11 +110,11 @@ struct ManifestDraftIn {
     topics: Option<Vec<String>>,
     #[serde(default)]
     source: Option<ManifestSource>,
-    #[serde(rename = "contributionPolicy", default)]
+    #[serde(default)]
     contribution_policy: Option<ContributionPolicy>,
     #[serde(default)]
     visibility: Option<Visibility>,
-    #[serde(rename = "createdAt", default)]
+    #[serde(default)]
     _created_at: Option<IgnoredAny>,
     #[serde(rename = "x-tngl-editor", default)]
     _editor: Option<IgnoredAny>,
@@ -149,6 +150,7 @@ impl ManifestUpdateInput {
             visibility: draft.visibility,
         };
         meta.validate()?;
+
         Ok(Self {
             owner: draft.declaration.owner,
             name: draft.declaration.name,
@@ -209,6 +211,7 @@ impl ManifestUpdateInput {
         if self.meta.description.as_deref() != current_description {
             effects.description = Some(self.meta.description.clone());
         }
+
         Ok(effects)
     }
 }
@@ -272,6 +275,7 @@ struct DeclarationEncoding<'a> {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ManifestEncoding<'a> {
     #[serde(rename = "$type")]
     record_type: &'static str,
@@ -286,11 +290,10 @@ struct ManifestEncoding<'a> {
     topics: &'a Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     source: &'a Option<ManifestSource>,
-    #[serde(rename = "contributionPolicy", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     contribution_policy: Option<ContributionPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     visibility: Option<Visibility>,
-    #[serde(rename = "createdAt")]
     created_at: &'a str,
     #[serde(rename = "x-tngl-editor")]
     editor: &'a AccountDid,

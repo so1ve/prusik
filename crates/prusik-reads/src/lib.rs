@@ -203,6 +203,7 @@ impl GitReadEngine {
         };
 
         let etag = content_etag(&bytes);
+
         Ok(BlobData { bytes, etag })
     }
 
@@ -280,7 +281,9 @@ impl GitReadEngine {
     /// Parses `.gitmodules` at `commit`, returning an empty list if absent or
     /// non-file.
     async fn submodules(&self, commit: Oid) -> Result<Vec<Submodule>, ReadsError> {
-        let gitmodules_path = RepoPath::new(".gitmodules").unwrap();
+        let Ok(gitmodules_path) = RepoPath::new(".gitmodules") else {
+            return Ok(Vec::new());
+        };
         let Some(entry) = self.entry_at(commit, &gitmodules_path).await? else {
             return Ok(Vec::new());
         };
@@ -294,6 +297,7 @@ impl GitReadEngine {
         else {
             return Ok(Vec::new());
         };
+
         Ok(parse_gitmodules(&String::from_utf8_lossy(&raw)))
     }
 
@@ -340,6 +344,7 @@ impl GitReadEngine {
                 }));
             }
         }
+
         Ok(None)
     }
 
@@ -376,6 +381,7 @@ impl GitReadEngine {
                 }
             })
             .collect();
+
         Ok(out)
     }
 
@@ -421,35 +427,52 @@ impl GitReadEngine {
                 actual: kind,
             });
         }
+
         parse_commit(oid, &bytes)
     }
 
-    pub(crate) async fn load_commits_batch(
-        &self,
-        oids: &[Oid],
-    ) -> Result<HashMap<Oid, Commit>, ReadsError> {
+    pub(crate) async fn load_commits_batch(&self, oids: &[Oid]) -> Result<Vec<Commit>, ReadsError> {
         if oids.is_empty() {
-            return Ok(HashMap::new());
+            return Ok(Vec::new());
         }
         let unique = dedup_oids(oids);
-        let raw = self
+        let mut raw = self
             .objects
             .read_batch(&unique, MAX_METADATA_OBJECT_BYTES)
             .await?;
-        let mut out = HashMap::with_capacity(unique.len());
+
+        let mut parsed = HashMap::with_capacity(unique.len());
         for oid in unique {
-            let Some((kind, bytes)) = raw.get(&oid) else {
+            let Some((kind, bytes)) = raw.remove(&oid) else {
                 return Err(ReadsError::ObjectNotFound(oid));
             };
-            if *kind != ObjectKind::Commit {
+            if kind != ObjectKind::Commit {
                 return Err(ReadsError::ObjectType {
                     oid,
                     expected: ObjectKind::Commit,
-                    actual: *kind,
+                    actual: kind,
                 });
             }
-            out.insert(oid, parse_commit(oid, bytes)?);
+            parsed.insert(oid, parse_commit(oid, &bytes)?);
         }
+
+        let mut out = Vec::with_capacity(oids.len());
+        if parsed.len() == oids.len() {
+            for &oid in oids {
+                let Some(commit) = parsed.remove(&oid) else {
+                    return Err(ReadsError::ObjectNotFound(oid));
+                };
+                out.push(commit);
+            }
+        } else {
+            for &oid in oids {
+                let Some(commit) = parsed.get(&oid) else {
+                    return Err(ReadsError::ObjectNotFound(oid));
+                };
+                out.push(commit.clone());
+            }
+        }
+
         Ok(out)
     }
 
@@ -469,22 +492,23 @@ impl GitReadEngine {
                 actual: kind,
             });
         }
+
         parse_tree(oid, &bytes)
     }
 
     pub(crate) async fn load_trees_batch(
         &self,
         oids: &[Oid],
-    ) -> Result<HashMap<Oid, Tree>, ReadsError> {
+    ) -> Result<Vec<(Oid, Tree)>, ReadsError> {
         if oids.is_empty() {
-            return Ok(HashMap::new());
+            return Ok(Vec::new());
         }
         let unique = dedup_oids(oids);
-        let mut out = HashMap::with_capacity(unique.len());
+        let mut parsed = HashMap::with_capacity(unique.len());
         let mut to_read = Vec::with_capacity(unique.len());
         for oid in unique {
             if oid == oid.format().empty_tree() {
-                out.insert(
+                parsed.insert(
                     oid,
                     Tree {
                         entries: Vec::new(),
@@ -494,25 +518,44 @@ impl GitReadEngine {
                 to_read.push(oid);
             }
         }
+
         if !to_read.is_empty() {
-            let raw = self
+            let mut raw = self
                 .objects
                 .read_batch(&to_read, MAX_METADATA_OBJECT_BYTES)
                 .await?;
             for oid in to_read {
-                let Some((kind, bytes)) = raw.get(&oid) else {
+                let Some((kind, bytes)) = raw.remove(&oid) else {
                     return Err(ReadsError::ObjectNotFound(oid));
                 };
-                if *kind != ObjectKind::Tree {
+                if kind != ObjectKind::Tree {
                     return Err(ReadsError::ObjectType {
                         oid,
                         expected: ObjectKind::Tree,
-                        actual: *kind,
+                        actual: kind,
                     });
                 }
-                out.insert(oid, parse_tree(oid, bytes)?);
+                parsed.insert(oid, parse_tree(oid, &bytes)?);
             }
         }
+
+        let mut out = Vec::with_capacity(oids.len());
+        if parsed.len() == oids.len() {
+            for &oid in oids {
+                let Some(tree) = parsed.remove(&oid) else {
+                    return Err(ReadsError::ObjectNotFound(oid));
+                };
+                out.push((oid, tree));
+            }
+        } else {
+            for &oid in oids {
+                let Some(tree) = parsed.get(&oid) else {
+                    return Err(ReadsError::ObjectNotFound(oid));
+                };
+                out.push((oid, tree.clone()));
+            }
+        }
+
         Ok(out)
     }
 
@@ -520,6 +563,7 @@ impl GitReadEngine {
         if let Some(row) = self.meta.get_commit(&self.repo, commit).await? {
             return Ok(row.tree_oid);
         }
+
         Ok(self.load_commit(commit).await?.tree)
     }
 
@@ -527,6 +571,7 @@ impl GitReadEngine {
         if let Some(row) = self.meta.get_commit(&self.repo, commit).await? {
             return Ok(row.parents);
         }
+
         Ok(self.load_commit(commit).await?.parents)
     }
 }

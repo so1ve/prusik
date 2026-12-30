@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use prusik_ports::RefSnapshot;
+pub use prusik_ports::SideBandMode;
 use prusik_types::{ObjectFormat, ObjectKind, Oid, RefName};
 
 use super::{
@@ -46,19 +47,39 @@ impl DeepenSpec {
     }
 }
 
+/// Negotiation termination state for a protocol v2 `fetch` request.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FetchNegotiation {
+    /// Client has not sent `done`; server may reply with `ready` + packfile
+    /// once common haves are found.
+    #[default]
+    Continue,
+    /// Client sent `wait-for-done` (without `done`); server must only send
+    /// `acknowledgments` until a subsequent request sends `done`.
+    WaitForDone,
+    /// Client sent `done`; server must finish negotiation and send the
+    /// packfile immediately.
+    Done,
+}
+
+/// Packfile encoding preferences shared by protocol v1 and v2 `upload-pack`
+/// requests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PackTransferOptions {
+    pub ofs_delta: bool,
+    pub thin_pack: bool,
+    pub include_tag: bool,
+}
+
 /// Parsed protocol v2 `command=fetch` request.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[allow(clippy::struct_excessive_bools)]
 pub struct FetchRequest {
     pub wants: Vec<Oid>,
     pub haves: Vec<Oid>,
-    pub done: bool,
-    pub wait_for_done: bool,
-    pub ofs_delta: bool,
-    pub thin_pack: bool,
+    pub negotiation: FetchNegotiation,
+    pub pack_options: PackTransferOptions,
     pub no_progress: bool,
     pub sideband_all: bool,
-    pub include_tag: bool,
     pub filter: FetchFilter,
     pub shallow: Vec<Oid>,
     pub deepen: DeepenSpec,
@@ -76,19 +97,24 @@ pub struct ObjectInfoRequest {
     pub object_format: Option<ObjectFormat>,
 }
 
+/// Negotiated `multi_ack` capability mode in a protocol v1 `upload-pack`
+/// request.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MultiAckMode {
+    #[default]
+    None,
+    Basic,
+    Detailed,
+}
+
 /// Negotiated capabilities from a protocol v1 `upload-pack` request.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[allow(clippy::struct_excessive_bools)]
 pub struct V1UploadCaps {
-    pub multi_ack: bool,
-    pub multi_ack_detailed: bool,
+    pub multi_ack: MultiAckMode,
+    pub side_band: SideBandMode,
+    pub pack_options: PackTransferOptions,
     pub no_done: bool,
-    pub side_band: bool,
-    pub side_band_64k: bool,
-    pub ofs_delta: bool,
-    pub thin_pack: bool,
     pub no_progress: bool,
-    pub include_tag: bool,
     pub filter: bool,
     pub object_format: Option<ObjectFormat>,
     pub agent: Option<String>,
@@ -96,7 +122,7 @@ pub struct V1UploadCaps {
 
 impl V1UploadCaps {
     pub const fn uses_sideband(&self) -> bool {
-        self.side_band_64k || self.side_band
+        !matches!(self.side_band, SideBandMode::None)
     }
 }
 
@@ -173,104 +199,13 @@ fn parse_v2_request(
 
     match command {
         Some("ls-refs") => {
-            let mut req = LsRefsRequest {
-                agent,
-                object_format,
-                ..LsRefsRequest::default()
-            };
-            for raw in args {
-                let line = trim_lf(
-                    std::str::from_utf8(raw)
-                        .map_err(|_| GitError::Protocol("non-UTF-8 ls-refs argument".into()))?,
-                );
-                if line == "symrefs" {
-                    req.symrefs = true;
-                } else if line == "peel" {
-                    req.peel = true;
-                } else if line == "unborn" {
-                    req.unborn = true;
-                } else if let Some(prefix) = line.strip_prefix("ref-prefix ") {
-                    req.ref_prefixes.push(prefix.to_string());
-                } else {
-                    return Err(GitError::Protocol(format!(
-                        "unsupported ls-refs argument: {line}"
-                    )));
-                }
-            }
-            Ok(UploadPackRequest::V2LsRefs(req))
+            parse_v2_ls_refs_args(args, agent, object_format).map(UploadPackRequest::V2LsRefs)
         }
-        Some("fetch") => {
-            let mut req = FetchRequest {
-                agent,
-                object_format,
-                ..FetchRequest::default()
-            };
-            let mut seen_filter = false;
-            for raw in args {
-                let line = trim_lf(
-                    std::str::from_utf8(raw)
-                        .map_err(|_| GitError::Protocol("non-UTF-8 fetch argument".into()))?,
-                );
-                if let Some(hex) = line.strip_prefix("want ") {
-                    req.wants.push(parse_typed_oid(hex, expected_format)?);
-                } else if line == "wait-for-done" {
-                    req.wait_for_done = true;
-                } else if line == "ofs-delta" {
-                    req.ofs_delta = true;
-                } else if line == "thin-pack" {
-                    req.thin_pack = true;
-                } else if line == "no-progress" {
-                    req.no_progress = true;
-                } else if line == "sideband-all" {
-                    req.sideband_all = true;
-                } else if line == "include-tag" {
-                    req.include_tag = true;
-                } else if try_parse_common_fetch_arg(
-                    line,
-                    expected_format,
-                    &mut req.haves,
-                    &mut req.done,
-                    &mut req.filter,
-                    &mut seen_filter,
-                    &mut req.shallow,
-                    &mut req.deepen,
-                )? {
-                } else if line.starts_with("want-ref ") || line.starts_with("packfile-uris ") {
-                    return Err(GitError::Protocol(format!(
-                        "unsupported fetch argument: {line}"
-                    )));
-                } else {
-                    return Err(GitError::Protocol(format!(
-                        "unknown fetch argument: {line}"
-                    )));
-                }
-            }
-            Ok(UploadPackRequest::V2Fetch(req))
-        }
+        Some("fetch") => parse_v2_fetch_args(args, expected_format, agent, object_format)
+            .map(UploadPackRequest::V2Fetch),
         Some("object-info") => {
-            let mut req = ObjectInfoRequest {
-                agent,
-                object_format,
-                ..ObjectInfoRequest::default()
-            };
-            for raw in args {
-                let line =
-                    trim_lf(std::str::from_utf8(raw).map_err(|_| {
-                        GitError::Protocol("non-UTF-8 object-info argument".into())
-                    })?);
-                if line == "size" {
-                    req.size = true;
-                } else if line == "type" {
-                    req.object_type = true;
-                } else if let Some(hex) = line.strip_prefix("oid ") {
-                    req.oids.push(parse_typed_oid(hex, expected_format)?);
-                } else {
-                    return Err(GitError::Protocol(format!(
-                        "unsupported object-info argument: {line}"
-                    )));
-                }
-            }
-            Ok(UploadPackRequest::V2ObjectInfo(req))
+            parse_v2_object_info_args(args, expected_format, agent, object_format)
+                .map(UploadPackRequest::V2ObjectInfo)
         }
         Some(other) => Err(GitError::Protocol(format!(
             "unsupported protocol v2 command: {other}"
@@ -281,13 +216,148 @@ fn parse_v2_request(
     }
 }
 
+fn parse_v2_ls_refs_args(
+    args: &[&[u8]],
+    agent: Option<String>,
+    object_format: Option<ObjectFormat>,
+) -> Result<LsRefsRequest, GitError> {
+    let mut req = LsRefsRequest {
+        agent,
+        object_format,
+        ..LsRefsRequest::default()
+    };
+
+    for raw in args {
+        let line = trim_lf(
+            std::str::from_utf8(raw)
+                .map_err(|_| GitError::Protocol("non-UTF-8 ls-refs argument".into()))?,
+        );
+        if line == "symrefs" {
+            req.symrefs = true;
+        } else if line == "peel" {
+            req.peel = true;
+        } else if line == "unborn" {
+            req.unborn = true;
+        } else if let Some(prefix) = line.strip_prefix("ref-prefix ") {
+            req.ref_prefixes.push(prefix.to_string());
+        } else {
+            return Err(GitError::Protocol(format!(
+                "unsupported ls-refs argument: {line}"
+            )));
+        }
+    }
+
+    Ok(req)
+}
+
+fn parse_v2_fetch_args(
+    args: &[&[u8]],
+    expected_format: ObjectFormat,
+    agent: Option<String>,
+    object_format: Option<ObjectFormat>,
+) -> Result<FetchRequest, GitError> {
+    let mut wants = Vec::new();
+    let mut pack_options = PackTransferOptions::default();
+    let mut wait_for_done = false;
+    let mut no_progress = false;
+    let mut sideband_all = false;
+    let mut common = CommonFetchArgs::default();
+
+    for raw in args {
+        let line = trim_lf(
+            std::str::from_utf8(raw)
+                .map_err(|_| GitError::Protocol("non-UTF-8 fetch argument".into()))?,
+        );
+        if let Some(hex) = line.strip_prefix("want ") {
+            wants.push(parse_typed_oid(hex, expected_format)?);
+        } else if line == "wait-for-done" {
+            wait_for_done = true;
+        } else if line == "ofs-delta" {
+            pack_options.ofs_delta = true;
+        } else if line == "thin-pack" {
+            pack_options.thin_pack = true;
+        } else if line == "no-progress" {
+            no_progress = true;
+        } else if line == "sideband-all" {
+            sideband_all = true;
+        } else if line == "include-tag" {
+            pack_options.include_tag = true;
+        } else if common.try_parse_line(line, expected_format)? {
+        } else if line.starts_with("want-ref ") || line.starts_with("packfile-uris ") {
+            return Err(GitError::Protocol(format!(
+                "unsupported fetch argument: {line}"
+            )));
+        } else {
+            return Err(GitError::Protocol(format!(
+                "unknown fetch argument: {line}"
+            )));
+        }
+    }
+
+    let negotiation = if common.done {
+        FetchNegotiation::Done
+    } else if wait_for_done {
+        FetchNegotiation::WaitForDone
+    } else {
+        FetchNegotiation::Continue
+    };
+
+    Ok(FetchRequest {
+        wants,
+        haves: common.haves,
+        negotiation,
+        pack_options,
+        no_progress,
+        sideband_all,
+        filter: common.filter,
+        shallow: common.shallow,
+        deepen: common.deepen,
+        agent,
+        object_format,
+    })
+}
+
+fn parse_v2_object_info_args(
+    args: &[&[u8]],
+    expected_format: ObjectFormat,
+    agent: Option<String>,
+    object_format: Option<ObjectFormat>,
+) -> Result<ObjectInfoRequest, GitError> {
+    let mut req = ObjectInfoRequest {
+        agent,
+        object_format,
+        ..ObjectInfoRequest::default()
+    };
+
+    for raw in args {
+        let line = trim_lf(
+            std::str::from_utf8(raw)
+                .map_err(|_| GitError::Protocol("non-UTF-8 object-info argument".into()))?,
+        );
+        if line == "size" {
+            req.size = true;
+        } else if line == "type" {
+            req.object_type = true;
+        } else if let Some(hex) = line.strip_prefix("oid ") {
+            req.oids.push(parse_typed_oid(hex, expected_format)?);
+        } else {
+            return Err(GitError::Protocol(format!(
+                "unsupported object-info argument: {line}"
+            )));
+        }
+    }
+
+    Ok(req)
+}
+
 fn parse_v1_upload_pack(
     body: &[u8],
     expected_format: ObjectFormat,
 ) -> Result<V1UploadPackRequest, GitError> {
-    let mut req = V1UploadPackRequest::default();
+    let mut wants = Vec::new();
+    let mut caps = V1UploadCaps::default();
     let mut seen_first_want = false;
-    let mut seen_filter = false;
+    let mut common = CommonFetchArgs::default();
 
     for frame in pkt::parse_pkt_lines(body, None) {
         let (pkt, _) = frame?;
@@ -305,97 +375,122 @@ fn parse_v1_upload_pack(
                 let oid_hex = tokens
                     .next()
                     .ok_or_else(|| GitError::Protocol("empty want line".into()))?;
-                req.wants.push(parse_typed_oid(oid_hex, expected_format)?);
-                for cap in tokens {
-                    match cap {
-                        "multi_ack" => req.caps.multi_ack = true,
-                        "multi_ack_detailed" => req.caps.multi_ack_detailed = true,
-                        "no-done" => req.caps.no_done = true,
-                        "side-band" => req.caps.side_band = true,
-                        "side-band-64k" => req.caps.side_band_64k = true,
-                        "ofs-delta" => req.caps.ofs_delta = true,
-                        "thin-pack" => req.caps.thin_pack = true,
-                        "no-progress" => req.caps.no_progress = true,
-                        "include-tag" => req.caps.include_tag = true,
-                        "filter" => req.caps.filter = true,
-                        other => {
-                            if let Some(val) = other.strip_prefix("object-format=") {
-                                req.caps.object_format =
-                                    Some(parse_object_format_cap(val, expected_format)?);
-                            } else if let Some(val) = other.strip_prefix("agent=") {
-                                req.caps.agent = Some(val.to_string());
-                            }
-                        }
-                    }
-                }
+                wants.push(parse_typed_oid(oid_hex, expected_format)?);
+                caps = parse_v1_caps(tokens, expected_format)?;
             } else {
-                req.wants.push(parse_typed_oid(rest, expected_format)?);
+                wants.push(parse_typed_oid(rest, expected_format)?);
             }
-        } else if try_parse_common_fetch_arg(
-            line,
-            expected_format,
-            &mut req.haves,
-            &mut req.done,
-            &mut req.filter,
-            &mut seen_filter,
-            &mut req.shallow,
-            &mut req.deepen,
-        )? {
+        } else if common.try_parse_line(line, expected_format)? {
         } else {
             return Err(GitError::Protocol(format!(
                 "unknown v1 upload-pack line: {line}"
             )));
         }
     }
-    Ok(req)
+
+    Ok(V1UploadPackRequest {
+        wants,
+        haves: common.haves,
+        done: common.done,
+        caps,
+        filter: common.filter,
+        shallow: common.shallow,
+        deepen: common.deepen,
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn try_parse_common_fetch_arg(
-    line: &str,
+fn parse_v1_caps<'a>(
+    tokens: impl Iterator<Item = &'a str>,
     expected_format: ObjectFormat,
-    haves: &mut Vec<Oid>,
-    done: &mut bool,
-    filter: &mut FetchFilter,
-    seen_filter: &mut bool,
-    shallow: &mut Vec<Oid>,
-    deepen: &mut DeepenSpec,
-) -> Result<bool, GitError> {
-    if let Some(hex) = line.strip_prefix("have ") {
-        haves.push(parse_typed_oid(hex, expected_format)?);
-    } else if line == "done" {
-        *done = true;
-    } else if let Some(spec) = line.strip_prefix("filter ") {
-        if *seen_filter {
-            return Err(GitError::Protocol(
-                "multiple filter arguments in upload-pack request".into(),
-            ));
+) -> Result<V1UploadCaps, GitError> {
+    let mut caps = V1UploadCaps::default();
+
+    for cap in tokens {
+        match cap {
+            "multi_ack" => {
+                if caps.multi_ack == MultiAckMode::None {
+                    caps.multi_ack = MultiAckMode::Basic;
+                }
+            }
+            "multi_ack_detailed" => caps.multi_ack = MultiAckMode::Detailed,
+            "no-done" => caps.no_done = true,
+            "side-band" => {
+                if caps.side_band == SideBandMode::None {
+                    caps.side_band = SideBandMode::Standard;
+                }
+            }
+            "side-band-64k" => caps.side_band = SideBandMode::Large64k,
+            "ofs-delta" => caps.pack_options.ofs_delta = true,
+            "thin-pack" => caps.pack_options.thin_pack = true,
+            "no-progress" => caps.no_progress = true,
+            "include-tag" => caps.pack_options.include_tag = true,
+            "filter" => caps.filter = true,
+            other => {
+                if let Some(val) = other.strip_prefix("object-format=") {
+                    caps.object_format = Some(parse_object_format_cap(val, expected_format)?);
+                } else if let Some(val) = other.strip_prefix("agent=") {
+                    caps.agent = Some(val.to_string());
+                }
+            }
         }
-        *seen_filter = true;
-        *filter = FetchFilter::parse(spec)?;
-    } else if let Some(hex) = line.strip_prefix("shallow ") {
-        shallow.push(parse_typed_oid(hex, expected_format)?);
-    } else if let Some(depth) = line.strip_prefix("deepen ") {
-        let n: u32 = depth
-            .parse()
-            .map_err(|_| GitError::Protocol(format!("invalid deepen value: {depth}")))?;
-        if n == 0 {
-            return Err(GitError::Protocol("deepen depth must be positive".into()));
-        }
-        deepen.depth = Some(n);
-    } else if line == "deepen-relative" {
-        deepen.relative = true;
-    } else if let Some(ts) = line.strip_prefix("deepen-since ") {
-        let secs: i64 = ts
-            .parse()
-            .map_err(|_| GitError::Protocol(format!("invalid deepen-since value: {ts}")))?;
-        deepen.since = Some(secs);
-    } else if let Some(not_ref) = line.strip_prefix("deepen-not ") {
-        deepen.not.push(not_ref.to_string());
-    } else {
-        return Ok(false);
     }
-    Ok(true)
+
+    Ok(caps)
+}
+
+#[derive(Default)]
+struct CommonFetchArgs {
+    haves: Vec<Oid>,
+    done: bool,
+    filter: FetchFilter,
+    seen_filter: bool,
+    shallow: Vec<Oid>,
+    deepen: DeepenSpec,
+}
+
+impl CommonFetchArgs {
+    fn try_parse_line(
+        &mut self,
+        line: &str,
+        expected_format: ObjectFormat,
+    ) -> Result<bool, GitError> {
+        if let Some(hex) = line.strip_prefix("have ") {
+            self.haves.push(parse_typed_oid(hex, expected_format)?);
+        } else if line == "done" {
+            self.done = true;
+        } else if let Some(spec) = line.strip_prefix("filter ") {
+            if self.seen_filter {
+                return Err(GitError::Protocol(
+                    "multiple filter arguments in upload-pack request".into(),
+                ));
+            }
+            self.seen_filter = true;
+            self.filter = FetchFilter::parse(spec)?;
+        } else if let Some(hex) = line.strip_prefix("shallow ") {
+            self.shallow.push(parse_typed_oid(hex, expected_format)?);
+        } else if let Some(depth) = line.strip_prefix("deepen ") {
+            let n: u32 = depth
+                .parse()
+                .map_err(|_| GitError::Protocol(format!("invalid deepen value: {depth}")))?;
+            if n == 0 {
+                return Err(GitError::Protocol("deepen depth must be positive".into()));
+            }
+            self.deepen.depth = Some(n);
+        } else if line == "deepen-relative" {
+            self.deepen.relative = true;
+        } else if let Some(ts) = line.strip_prefix("deepen-since ") {
+            let secs: i64 = ts
+                .parse()
+                .map_err(|_| GitError::Protocol(format!("invalid deepen-since value: {ts}")))?;
+            self.deepen.since = Some(secs);
+        } else if let Some(not_ref) = line.strip_prefix("deepen-not ") {
+            self.deepen.not.push(not_ref.to_string());
+        } else {
+            return Ok(false);
+        }
+
+        Ok(true)
+    }
 }
 
 /// Formats a protocol v2 `ls-refs` response.
@@ -569,7 +664,7 @@ pub fn format_v1_upload_pack_acks_only(
     let mut out = Vec::new();
     write_v1_shallow_preamble(&mut out, shallow, unshallow);
 
-    if caps.multi_ack_detailed {
+    if caps.multi_ack == MultiAckMode::Detailed {
         for oid in common_haves {
             pkt::write_line_truncated(&mut out, &format!("ACK {oid} common"));
         }
@@ -582,6 +677,7 @@ pub fn format_v1_upload_pack_acks_only(
     } else {
         pkt::write_line_truncated(&mut out, "NAK");
     }
+
     out
 }
 
@@ -607,7 +703,7 @@ pub fn format_v1_upload_pack_response(
     let mut out = Vec::new();
     write_v1_shallow_preamble(&mut out, shallow, unshallow);
 
-    if caps.multi_ack_detailed {
+    if caps.multi_ack == MultiAckMode::Detailed {
         for oid in common_haves {
             pkt::write_line_truncated(&mut out, &format!("ACK {oid} common"));
         }
@@ -636,6 +732,7 @@ pub fn format_v1_upload_pack_response(
     } else {
         out.extend_from_slice(pack_bytes);
     }
+
     out
 }
 

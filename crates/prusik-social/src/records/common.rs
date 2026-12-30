@@ -117,6 +117,7 @@ impl StrongRefIn {
             .cid
             .into_cid("stored")
             .map_err(|_| WireError::internal("stored strongRef CID invalid"))?;
+
         Ok(StrongRef { address, cid })
     }
 }
@@ -163,6 +164,7 @@ impl StrongRef {
             )));
         }
         let cid = raw.cid.into_cid(what)?;
+
         Ok(Self { address, cid })
     }
 }
@@ -200,6 +202,7 @@ impl OidInput {
                 "expected `$type` {GIT_OID_TYPE}, got {kind}"
             )));
         }
+
         Ok(self.oid)
     }
 }
@@ -245,6 +248,7 @@ impl<'de> Deserialize<'de> for MentionRef {
         let cid = RecordCid::parse(&raw.cid).ok_or_else(|| {
             serde::de::Error::custom("mention record CID must be dag-cbor sha2-256")
         })?;
+
         Ok(Self { uri: raw.uri, cid })
     }
 }
@@ -272,6 +276,7 @@ fn deserialize_mention_label<'de, D: Deserializer<'de>>(
             "mention label is over the {MAX_MENTION_LABEL_BYTES}-byte limit"
         )));
     }
+
     Ok(label)
 }
 
@@ -326,6 +331,7 @@ impl MarkdownMarkup {
         }
         let blobs = raw.blobs.filter(|b| !b.is_empty());
         let mentions = raw.mentions.filter(|m| !m.is_empty());
+
         Ok(Self {
             text: raw.text,
             blobs,
@@ -359,5 +365,6 @@ pub(super) fn validate_markdown_text(text: &str, whose: &str) -> SocialResult<()
              grapheme limit"
         )));
     }
+
     Ok(())
 }

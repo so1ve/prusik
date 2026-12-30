@@ -44,9 +44,10 @@ pub use remote::{
     RemoteDiscovery, RemoteProtocol, RemoteRef, discover_remote_refs, fetch_remote_pack,
 };
 pub use wire::{
-    DEFAULT_AGENT, DeepenSpec, FetchRequest, LsRefsRequest, ObjectInfoRequest, ReceiveCommand,
-    ReceivePackRequest, RefClassification, RefStatus, UploadPackRequest, V1UploadCaps,
-    V1UploadPackRequest, V2FetchResponseOpts, advertise_receive_pack, advertise_upload_pack_v1,
+    DEFAULT_AGENT, DeepenSpec, FetchNegotiation, FetchRequest, LsRefsRequest, MultiAckMode,
+    ObjectInfoRequest, PackTransferOptions, ReceiveCommand, ReceivePackRequest, RefClassification,
+    RefStatus, SideBandMode, UploadPackRequest, V1UploadCaps, V1UploadPackRequest,
+    V2FetchResponseOpts, advertise_receive_pack, advertise_upload_pack_v1,
     advertise_upload_pack_v2, format_ls_refs_response, format_object_info_response,
     format_receive_pack_report, format_v1_upload_pack_acks_only, format_v1_upload_pack_response,
     format_v2_error, format_v2_fetch_acks_only, format_v2_fetch_response, is_protocol_v2,

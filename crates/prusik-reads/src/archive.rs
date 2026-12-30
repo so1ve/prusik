@@ -8,11 +8,11 @@ use chrono::{DateTime, Datelike, Timelike};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use prusik_ports::PortError;
-use prusik_types::{ObjectKind, Oid};
+use prusik_types::{ObjectFormat, ObjectKind, Oid};
 use zip::write::SimpleFileOptions;
 
 use crate::error::ReadsError;
-use crate::objects::{EntryKind, MAX_TREE_DEPTH, Tree};
+use crate::objects::{EntryKind, MAX_TREE_DEPTH, Tree, TreeEntry};
 use crate::wire::{
     ArchiveData, ArchiveFormat, ArchivePrefix, GetArchiveParams, archive_etag, content_disposition,
 };
@@ -39,6 +39,7 @@ impl BoundedCursor {
             limit,
             overflowed: Arc::clone(&overflowed),
         };
+
         (cursor, overflowed)
     }
 
@@ -82,6 +83,121 @@ struct ArchiveEntry {
     size: u64,
 }
 
+enum ArchiveWorkItem {
+    Entry(ArchiveEntry),
+    Tree { dir: String, oid: Oid, depth: usize },
+}
+
+enum LoadedArchiveEntry<'a> {
+    Dir(&'a str),
+    File {
+        path: &'a str,
+        executable: bool,
+        bytes: Bytes,
+    },
+    Link {
+        path: &'a str,
+        bytes: Bytes,
+    },
+}
+
+struct ExpandedArchiveTree {
+    items: Vec<ArchiveWorkItem>,
+    child_trees: Vec<Oid>,
+}
+
+struct ArchiveWalkState {
+    format: ObjectFormat,
+    limit: u64,
+    remaining: u64,
+    max_cache: usize,
+    tree_cache: HashMap<Oid, Tree>,
+}
+
+impl ArchiveWalkState {
+    fn consume_bytes(&mut self, bytes: u64) -> Result<(), ReadsError> {
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes)
+            .ok_or(ReadsError::ArchiveTooLarge { limit: self.limit })?;
+
+        Ok(())
+    }
+
+    fn expand_entry(
+        &mut self,
+        dir: &str,
+        depth: usize,
+        entry: &TreeEntry,
+        headers: &HashMap<Oid, (ObjectKind, u64)>,
+        expanded: &mut ExpandedArchiveTree,
+    ) -> Result<(), ReadsError> {
+        let full_path = format!("{dir}/{}", entry.name);
+        // Account for header overhead in source bound.
+        self.consume_bytes(TAR_BLOCK)?;
+
+        match entry.kind {
+            EntryKind::Tree => {
+                if depth < MAX_TREE_DEPTH
+                    && entry.oid != self.format.empty_tree()
+                    && !self.tree_cache.contains_key(&entry.oid)
+                {
+                    expanded.child_trees.push(entry.oid);
+                }
+                expanded.items.push(ArchiveWorkItem::Entry(ArchiveEntry {
+                    path: full_path.clone(),
+                    kind: EntryKind::Tree,
+                    oid: entry.oid,
+                    size: 0,
+                }));
+                expanded.items.push(ArchiveWorkItem::Tree {
+                    dir: full_path,
+                    oid: entry.oid,
+                    depth: depth + 1,
+                });
+            }
+            EntryKind::Commit => {
+                expanded.items.push(ArchiveWorkItem::Entry(ArchiveEntry {
+                    path: full_path,
+                    kind: EntryKind::Commit,
+                    oid: entry.oid,
+                    size: 0,
+                }));
+            }
+            EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => {
+                let size = validated_blob_size(headers, entry.oid)?;
+                let padded = size
+                    .checked_next_multiple_of(TAR_BLOCK)
+                    .ok_or(ReadsError::ArchiveTooLarge { limit: self.limit })?;
+                self.consume_bytes(padded)?;
+                expanded.items.push(ArchiveWorkItem::Entry(ArchiveEntry {
+                    path: full_path,
+                    kind: entry.kind,
+                    oid: entry.oid,
+                    size,
+                }));
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn validated_blob_size(
+    headers: &HashMap<Oid, (ObjectKind, u64)>,
+    oid: Oid,
+) -> Result<u64, ReadsError> {
+    match headers.get(&oid) {
+        Some(&(ObjectKind::Blob, size)) => Ok(size),
+        Some(&(actual, _)) => Err(ReadsError::ObjectType {
+            oid,
+            expected: ObjectKind::Blob,
+            actual,
+        }),
+        None => Err(ReadsError::ObjectNotFound(oid)),
+    }
+}
+
 fn next_archive_batch(entries: &[ArchiveEntry]) -> &[ArchiveEntry] {
     let mut blobs = 0usize;
     let mut bytes = 0u64;
@@ -100,6 +216,7 @@ fn next_archive_batch(entries: &[ArchiveEntry]) -> &[ArchiveEntry] {
         }
         end += 1;
     }
+
     &entries[..end]
 }
 
@@ -190,163 +307,172 @@ impl GitReadEngine {
         prefix: &str,
         limit: u64,
     ) -> Result<Vec<ArchiveEntry>, ReadsError> {
-        enum WorkItem {
-            Entry(ArchiveEntry),
-            Tree { dir: String, oid: Oid, depth: usize },
-        }
-
-        let format = root_tree.format();
-        let max_cache = self.budgets.max_object_cache_entries.max(64);
-        let mut tree_cache: HashMap<Oid, Tree> = HashMap::new();
-        let mut remaining = limit;
+        let mut state = ArchiveWalkState {
+            format: root_tree.format(),
+            limit,
+            remaining: limit,
+            max_cache: self.budgets.max_object_cache_entries.max(64),
+            tree_cache: HashMap::new(),
+        };
         let mut entries = Vec::new();
-        let mut stack = vec![WorkItem::Tree {
+        let mut stack = vec![ArchiveWorkItem::Tree {
             dir: prefix.to_string(),
             oid: root_tree,
             depth: 0,
         }];
 
         while let Some(item) = stack.pop() {
-            match item {
-                WorkItem::Entry(entry) => entries.push(entry),
-                WorkItem::Tree { dir, oid, depth } => {
-                    if depth > MAX_TREE_DEPTH {
-                        return Err(ReadsError::DepthExceeded("tree nesting"));
-                    }
-                    if oid == format.empty_tree() {
-                        continue;
-                    }
-                    let tree = match tree_cache.get(&oid) {
-                        Some(cached) => cached.clone(),
-                        None => self.load_tree(oid).await?,
-                    };
-
-                    let blob_oids = dedup_oids(
-                        &tree
-                            .entries
-                            .iter()
-                            .filter(|e| e.kind.is_blob_or_link())
-                            .map(|e| e.oid)
-                            .collect::<Vec<_>>(),
-                    );
-                    let headers = if blob_oids.is_empty() {
-                        HashMap::new()
-                    } else {
-                        self.objects.headers(&blob_oids).await?
-                    };
-
-                    let mut batch = Vec::with_capacity(tree.entries.len());
-                    let mut child_trees = Vec::new();
-                    for entry in tree.entries {
-                        let full_path = format!("{dir}/{}", entry.name);
-                        // Account for header overhead in source bound.
-                        remaining = remaining
-                            .checked_sub(TAR_BLOCK)
-                            .ok_or(ReadsError::ArchiveTooLarge { limit })?;
-                        match entry.kind {
-                            EntryKind::Tree => {
-                                if depth < MAX_TREE_DEPTH
-                                    && entry.oid != format.empty_tree()
-                                    && !tree_cache.contains_key(&entry.oid)
-                                {
-                                    child_trees.push(entry.oid);
-                                }
-                                batch.push(WorkItem::Entry(ArchiveEntry {
-                                    path: full_path.clone(),
-                                    kind: EntryKind::Tree,
-                                    oid: entry.oid,
-                                    size: 0,
-                                }));
-                                batch.push(WorkItem::Tree {
-                                    dir: full_path,
-                                    oid: entry.oid,
-                                    depth: depth + 1,
-                                });
-                            }
-                            EntryKind::Commit => {
-                                batch.push(WorkItem::Entry(ArchiveEntry {
-                                    path: full_path,
-                                    kind: EntryKind::Commit,
-                                    oid: entry.oid,
-                                    size: 0,
-                                }));
-                            }
-                            EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => {
-                                let Some(&(kind, size)) = headers.get(&entry.oid) else {
-                                    return Err(ReadsError::ObjectNotFound(entry.oid));
-                                };
-                                if kind != ObjectKind::Blob {
-                                    return Err(ReadsError::ObjectType {
-                                        oid: entry.oid,
-                                        expected: ObjectKind::Blob,
-                                        actual: kind,
-                                    });
-                                }
-                                let padded = size
-                                    .checked_next_multiple_of(TAR_BLOCK)
-                                    .ok_or(ReadsError::ArchiveTooLarge { limit })?;
-                                remaining = remaining
-                                    .checked_sub(padded)
-                                    .ok_or(ReadsError::ArchiveTooLarge { limit })?;
-                                batch.push(WorkItem::Entry(ArchiveEntry {
-                                    path: full_path,
-                                    kind: entry.kind,
-                                    oid: entry.oid,
-                                    size,
-                                }));
-                            }
-                        }
-                    }
-
-                    if !child_trees.is_empty() {
-                        let unique_children = dedup_oids(&child_trees);
-                        for chunk in unique_children.chunks(ARCHIVE_TREE_BATCH) {
-                            let loaded = self.load_trees_batch(chunk).await?;
-                            if tree_cache.len().saturating_add(loaded.len()) > max_cache {
-                                tree_cache.clear();
-                            }
-                            tree_cache.extend(loaded);
-                        }
-                    }
-                    stack.extend(batch.into_iter().rev());
+            let (dir, oid, depth) = match item {
+                ArchiveWorkItem::Entry(entry) => {
+                    entries.push(entry);
+                    continue;
                 }
-            }
+                ArchiveWorkItem::Tree { dir, oid, depth } => (dir, oid, depth),
+            };
+            let expanded = self
+                .expand_archive_tree(&dir, oid, depth, &mut state)
+                .await?;
+            stack.extend(expanded.into_iter().rev());
         }
 
         Ok(entries)
     }
 
-    async fn read_archive_blobs_batch(
+    async fn expand_archive_tree(
         &self,
-        oids: &[Oid],
-        limit: u64,
-    ) -> Result<HashMap<Oid, Bytes>, ReadsError> {
-        if oids.is_empty() {
-            return Ok(HashMap::new());
+        dir: &str,
+        oid: Oid,
+        depth: usize,
+        state: &mut ArchiveWalkState,
+    ) -> Result<Vec<ArchiveWorkItem>, ReadsError> {
+        if depth > MAX_TREE_DEPTH {
+            return Err(ReadsError::DepthExceeded("tree nesting"));
         }
-        let unique = dedup_oids(oids);
-        let raw = match self.objects.read_batch(&unique, limit).await {
-            Ok(map) => map,
-            Err(PortError::TooLarge { .. }) => return Err(ReadsError::ArchiveTooLarge { limit }),
-            Err(err) => return Err(ReadsError::Port(err)),
+        if oid == state.format.empty_tree() {
+            return Ok(Vec::new());
+        }
+
+        let tree = match state.tree_cache.get(&oid) {
+            Some(cached) => cached.clone(),
+            None => self.load_tree(oid).await?,
         };
-        let mut out = HashMap::with_capacity(unique.len());
-        for oid in unique {
-            match raw.get(&oid) {
-                Some((ObjectKind::Blob, bytes)) => {
-                    out.insert(oid, bytes.clone());
+        let blob_oids = dedup_oids(
+            &tree
+                .entries
+                .iter()
+                .filter(|e| e.kind.is_blob_or_link())
+                .map(|e| e.oid)
+                .collect::<Vec<_>>(),
+        );
+        let headers = if blob_oids.is_empty() {
+            HashMap::new()
+        } else {
+            self.objects.headers(&blob_oids).await?
+        };
+
+        let mut expanded = ExpandedArchiveTree {
+            items: Vec::with_capacity(tree.entries.len()),
+            child_trees: Vec::new(),
+        };
+        for entry in &tree.entries {
+            state.expand_entry(dir, depth, entry, &headers, &mut expanded)?;
+        }
+
+        self.preload_archive_trees(&expanded.child_trees, state)
+            .await?;
+
+        Ok(expanded.items)
+    }
+
+    async fn preload_archive_trees(
+        &self,
+        child_trees: &[Oid],
+        state: &mut ArchiveWalkState,
+    ) -> Result<(), ReadsError> {
+        if child_trees.is_empty() {
+            return Ok(());
+        }
+
+        let unique_children = dedup_oids(child_trees);
+        for chunk in unique_children.chunks(ARCHIVE_TREE_BATCH) {
+            let loaded = self.load_trees_batch(chunk).await?;
+            if state.tree_cache.len().saturating_add(loaded.len()) > state.max_cache {
+                state.tree_cache.clear();
+            }
+            state.tree_cache.extend(loaded);
+        }
+
+        Ok(())
+    }
+
+    async fn load_archive_batch<'a>(
+        &self,
+        batch: &'a [ArchiveEntry],
+        limit: u64,
+    ) -> Result<Vec<LoadedArchiveEntry<'a>>, ReadsError> {
+        let unique = dedup_oids(
+            &batch
+                .iter()
+                .filter(|e| e.kind.is_blob_or_link())
+                .map(|e| e.oid)
+                .collect::<Vec<_>>(),
+        );
+        let mut blobs = HashMap::with_capacity(unique.len());
+        if !unique.is_empty() {
+            let raw = match self.objects.read_batch(&unique, limit).await {
+                Ok(map) => map,
+                Err(PortError::TooLarge { .. }) => {
+                    return Err(ReadsError::ArchiveTooLarge { limit });
                 }
-                Some((actual, _)) => {
-                    return Err(ReadsError::ObjectType {
-                        oid,
-                        expected: ObjectKind::Blob,
-                        actual: *actual,
-                    });
+                Err(err) => return Err(ReadsError::Port(err)),
+            };
+            for oid in unique {
+                match raw.get(&oid) {
+                    Some((ObjectKind::Blob, bytes)) => {
+                        blobs.insert(oid, bytes.clone());
+                    }
+                    Some((actual, _)) => {
+                        return Err(ReadsError::ObjectType {
+                            oid,
+                            expected: ObjectKind::Blob,
+                            actual: *actual,
+                        });
+                    }
+                    None => return Err(ReadsError::ObjectNotFound(oid)),
                 }
-                None => return Err(ReadsError::ObjectNotFound(oid)),
             }
         }
-        Ok(out)
+
+        let mut loaded = Vec::with_capacity(batch.len());
+        for entry in batch {
+            let item = match entry.kind {
+                EntryKind::Tree | EntryKind::Commit => LoadedArchiveEntry::Dir(&entry.path),
+                EntryKind::Blob | EntryKind::BlobExecutable => {
+                    let bytes = blobs
+                        .get(&entry.oid)
+                        .ok_or(ReadsError::ObjectNotFound(entry.oid))?
+                        .clone();
+                    LoadedArchiveEntry::File {
+                        path: &entry.path,
+                        executable: entry.kind == EntryKind::BlobExecutable,
+                        bytes,
+                    }
+                }
+                EntryKind::Link => {
+                    let bytes = blobs
+                        .get(&entry.oid)
+                        .ok_or(ReadsError::ObjectNotFound(entry.oid))?
+                        .clone();
+                    LoadedArchiveEntry::Link {
+                        path: &entry.path,
+                        bytes,
+                    }
+                }
+            };
+            loaded.push(item);
+        }
+
+        Ok(loaded)
     }
 
     async fn write_tar_entries<W: Write>(
@@ -375,57 +501,45 @@ impl GitReadEngine {
             let batch = next_archive_batch(rest);
             rest = &rest[batch.len()..];
 
-            let blob_oids: Vec<Oid> = batch
-                .iter()
-                .filter(|e| e.kind.is_blob_or_link())
-                .map(|e| e.oid)
-                .collect();
-            let blobs = self.read_archive_blobs_batch(&blob_oids, limit).await?;
-
-            for entry in batch {
+            for entry in self.load_archive_batch(batch, limit).await? {
                 let mut header = tar::Header::new_gnu();
                 header.set_mtime(mtime);
                 header.set_uid(0);
                 header.set_gid(0);
-                match entry.kind {
-                    EntryKind::Tree | EntryKind::Commit => {
+                match entry {
+                    LoadedArchiveEntry::Dir(path) => {
                         header.set_entry_type(tar::EntryType::Directory);
                         header.set_mode(0o755);
                         header.set_size(0);
                         builder
-                            .append_data(&mut header, format!("{}/", entry.path), &[][..])
+                            .append_data(&mut header, format!("{path}/"), &[][..])
                             .map_err(|err| ReadsError::ArchiveError(err.to_string()))?;
                     }
-                    EntryKind::Blob | EntryKind::BlobExecutable => {
-                        let bytes = blobs
-                            .get(&entry.oid)
-                            .expect("validated in read_archive_blobs_batch");
+                    LoadedArchiveEntry::File {
+                        path,
+                        executable,
+                        bytes,
+                    } => {
                         header.set_entry_type(tar::EntryType::Regular);
-                        header.set_mode(if entry.kind == EntryKind::BlobExecutable {
-                            0o755
-                        } else {
-                            0o644
-                        });
+                        header.set_mode(if executable { 0o755 } else { 0o644 });
                         header.set_size(bytes.len() as u64);
                         builder
-                            .append_data(&mut header, &entry.path, &bytes[..])
+                            .append_data(&mut header, path, &bytes[..])
                             .map_err(|err| ReadsError::ArchiveError(err.to_string()))?;
                     }
-                    EntryKind::Link => {
-                        let bytes = blobs
-                            .get(&entry.oid)
-                            .expect("validated in read_archive_blobs_batch");
-                        let target = String::from_utf8_lossy(bytes);
+                    LoadedArchiveEntry::Link { path, bytes } => {
+                        let target = String::from_utf8_lossy(&bytes);
                         header.set_entry_type(tar::EntryType::Symlink);
                         header.set_mode(0o777);
                         header.set_size(0);
                         builder
-                            .append_link(&mut header, &entry.path, target.as_ref())
+                            .append_link(&mut header, path, target.as_ref())
                             .map_err(|err| ReadsError::ArchiveError(err.to_string()))?;
                     }
                 }
             }
         }
+
         Ok(())
     }
 
@@ -448,6 +562,7 @@ impl GitReadEngine {
         let sink = builder
             .into_inner()
             .map_err(|io_err| map_archive_io(&io_err, overflowed.load(Ordering::SeqCst), limit))?;
+
         sink.finish()
     }
 
@@ -474,6 +589,7 @@ impl GitReadEngine {
         let sink = encoder
             .finish()
             .map_err(|io_err| map_archive_io(&io_err, overflowed.load(Ordering::SeqCst), limit))?;
+
         sink.finish()
     }
 
@@ -502,57 +618,37 @@ impl GitReadEngine {
             let batch = next_archive_batch(rest);
             rest = &rest[batch.len()..];
 
-            let blob_oids: Vec<Oid> = batch
-                .iter()
-                .filter(|e| e.kind.is_blob_or_link())
-                .map(|e| e.oid)
-                .collect();
-            let blobs = self.read_archive_blobs_batch(&blob_oids, limit).await?;
-
-            for entry in batch {
-                match entry.kind {
-                    EntryKind::Tree | EntryKind::Commit => {
-                        if let Err(err) = writer.add_directory(format!("{}/", entry.path), dir_opts)
-                        {
+            for entry in self.load_archive_batch(batch, limit).await? {
+                match entry {
+                    LoadedArchiveEntry::Dir(path) => {
+                        if let Err(err) = writer.add_directory(format!("{path}/"), dir_opts) {
                             return Err(map_zip_err(err, overflowed.load(Ordering::SeqCst), limit));
                         }
                     }
-                    EntryKind::Blob | EntryKind::BlobExecutable => {
-                        let bytes = blobs
-                            .get(&entry.oid)
-                            .expect("validated in read_archive_blobs_batch");
-                        let mode = if entry.kind == EntryKind::BlobExecutable {
-                            0o100755
-                        } else {
-                            0o100644
-                        };
-                        let opts = base_opts.unix_permissions(mode);
-                        if let Err(err) = writer.start_file(&entry.path, opts) {
-                            return Err(map_zip_err(err, overflowed.load(Ordering::SeqCst), limit));
-                        }
-                        if let Err(err) = writer.write_all(bytes) {
-                            return Err(map_archive_io(
-                                &err,
-                                overflowed.load(Ordering::SeqCst),
-                                limit,
-                            ));
-                        }
+                    LoadedArchiveEntry::File {
+                        path,
+                        executable,
+                        bytes,
+                    } => {
+                        let mode = if executable { 0o100755 } else { 0o100644 };
+                        write_zip_file(
+                            &mut writer,
+                            path,
+                            &bytes,
+                            base_opts.unix_permissions(mode),
+                            &overflowed,
+                            limit,
+                        )?;
                     }
-                    EntryKind::Link => {
-                        let bytes = blobs
-                            .get(&entry.oid)
-                            .expect("validated in read_archive_blobs_batch");
-                        let opts = base_opts.unix_permissions(0o120777);
-                        if let Err(err) = writer.start_file(&entry.path, opts) {
-                            return Err(map_zip_err(err, overflowed.load(Ordering::SeqCst), limit));
-                        }
-                        if let Err(err) = writer.write_all(bytes) {
-                            return Err(map_archive_io(
-                                &err,
-                                overflowed.load(Ordering::SeqCst),
-                                limit,
-                            ));
-                        }
+                    LoadedArchiveEntry::Link { path, bytes } => {
+                        write_zip_file(
+                            &mut writer,
+                            path,
+                            &bytes,
+                            base_opts.unix_permissions(0o120777),
+                            &overflowed,
+                            limit,
+                        )?;
                     }
                 }
             }
@@ -561,8 +657,31 @@ impl GitReadEngine {
         let sink = writer
             .finish()
             .map_err(|err| map_zip_err(err, overflowed.load(Ordering::SeqCst), limit))?;
+
         sink.finish()
     }
+}
+
+fn write_zip_file<W: Write + Seek>(
+    writer: &mut zip::ZipWriter<W>,
+    path: &str,
+    bytes: &[u8],
+    opts: SimpleFileOptions,
+    overflowed: &AtomicBool,
+    limit: u64,
+) -> Result<(), ReadsError> {
+    if let Err(err) = writer.start_file(path, opts) {
+        return Err(map_zip_err(err, overflowed.load(Ordering::SeqCst), limit));
+    }
+    if let Err(err) = writer.write_all(bytes) {
+        return Err(map_archive_io(
+            &err,
+            overflowed.load(Ordering::SeqCst),
+            limit,
+        ));
+    }
+
+    Ok(())
 }
 
 fn map_zip_err(err: zip::result::ZipError, overflowed: bool, limit: u64) -> ReadsError {
