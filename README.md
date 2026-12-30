@@ -36,7 +36,7 @@ To deploy the `prusik-knot` Worker on Cloudflare Workers, export your `PRUSIK_*`
 
 ## Admin CLI
 
-Manage any running knot, whether deployed on Cloudflare Workers or running via `prusik serve`, with `prusik admin`. Pass `--service-url` (`PRUSIK_SERVICE_URL`, alias `--url`), authenticate with `--admin-secret` (`PRUSIK_ADMIN_SECRET`) or `--token` (`PRUSIK_ADMIN_TOKEN`), and pass `--json` for raw JSON output:
+Manage any running knot, whether deployed on Cloudflare Workers or running via `prusik serve`, with `prusik admin`. Pass `--service-url` (`PRUSIK_SERVICE_URL`), authenticate with `--admin-secret` (`PRUSIK_ADMIN_SECRET`) or `--token` (`PRUSIK_ADMIN_TOKEN`), and pass `--json` for raw JSON output:
 
 ```bash
 export PRUSIK_SERVICE_URL="https://knot.example.com"

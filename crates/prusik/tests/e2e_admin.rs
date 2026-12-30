@@ -408,8 +408,8 @@ async fn admin_cli_full_lifecycle_against_live_server() {
         "unexpected error: {missing_creds_err}"
     );
 
-    // 7. Real `prusik` binary CLI smoke check for `--service-url`, `--url`
-    //    alias, `--admin-secret`, stdout/stderr, and exit status.
+    // 7. Real `prusik` binary CLI smoke check for `--service-url`,
+    //    `--admin-secret`, stdout/stderr, and exit status.
     let base_url_str = live.base_url.as_str().to_owned();
     let bin_ok = tokio::task::spawn_blocking(move || {
         Command::new(env!("CARGO_BIN_EXE_prusik"))
@@ -437,32 +437,6 @@ async fn admin_cli_full_lifecycle_against_live_server() {
     );
     let cli_json: Value = serde_json::from_slice(&bin_ok.stdout).unwrap();
     assert_eq!(cli_json["code"].as_str().unwrap().len(), 32);
-
-    let base_url_str = live.base_url.as_str().to_owned();
-    let bin_alias_ok = tokio::task::spawn_blocking(move || {
-        Command::new(env!("CARGO_BIN_EXE_prusik"))
-            .args([
-                "admin",
-                "--url",
-                &base_url_str,
-                "--admin-secret",
-                ADMIN_SECRET,
-                "--json",
-                "create-invite-code",
-            ])
-            .env_remove("PRUSIK_SERVICE_URL")
-            .env_remove("PRUSIK_ADMIN_SECRET")
-            .env_remove("PRUSIK_ADMIN_TOKEN")
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
-    assert!(
-        bin_alias_ok.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&bin_alias_ok.stderr)
-    );
 
     let base_url_str = live.base_url.as_str().to_owned();
     let bin_err = tokio::task::spawn_blocking(move || {

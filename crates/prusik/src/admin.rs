@@ -23,14 +23,8 @@ const ADMIN_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone, Args)]
 pub struct AdminArgs {
     /// Base URL of the running knot (for example `https://knot.example.com`).
-    /// Required via `--service-url` / `--url` or `PRUSIK_SERVICE_URL`.
-    #[arg(
-        long,
-        visible_alias = "url",
-        env = "PRUSIK_SERVICE_URL",
-        value_name = "URL",
-        global = true
-    )]
+    /// Required via `--service-url` or `PRUSIK_SERVICE_URL`.
+    #[arg(long, env = "PRUSIK_SERVICE_URL", value_name = "URL", global = true)]
     pub service_url: Option<Url>,
 
     /// HTTP Basic admin secret (`admin:<secret>`).

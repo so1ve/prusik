@@ -75,7 +75,7 @@ Every CLI flag on `prusik serve` can also be set via its `PRUSIK_*` environment 
 
 | Flag | Env Var | Default | Description |
 | --- | --- | --- | --- |
-| `--service-url` (alias `--url`) | `PRUSIK_SERVICE_URL` | Required | Base URL of the running knot, for example `https://knot.example.com` |
+| `--service-url` | `PRUSIK_SERVICE_URL` | Required | Base URL of the running knot, for example `https://knot.example.com` |
 | `--admin-secret` | `PRUSIK_ADMIN_SECRET` | — | HTTP Basic admin secret (`admin:<secret>`); conflicts with `--token` |
 | `--token` | `PRUSIK_ADMIN_TOKEN` | — | Admin ATProto Service JWT (`Authorization: Bearer <jwt>`); conflicts with `--admin-secret` |
 | `--json` | — | `false` | Print the raw JSON response from the knot |

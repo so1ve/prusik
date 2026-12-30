@@ -1005,15 +1005,14 @@ mod tests {
             AdminCommand::CreateInviteCode { max_uses: Some(5) }
         ));
 
-        // Shared flags also work after the subcommand, and `--url` is a visible
-        // alias for `--service-url`.
+        // Shared flags also work after the subcommand.
         let member_add = parse_admin(&[
             "prusik",
             "admin",
             "member",
             "add",
             "did:plc:alice123",
-            "--url",
+            "--service-url",
             "https://knot.so1ve.dev",
             "--token",
             "jwt-token",
@@ -1149,6 +1148,20 @@ mod tests {
                 "create-invite-code",
                 "--max-uses",
                 "0",
+            ])
+            .is_err()
+        );
+
+        // Removed --url alias is rejected cleanly.
+        assert!(
+            Cli::try_parse_from([
+                "prusik",
+                "admin",
+                "--url",
+                "https://knot.so1ve.dev",
+                "--admin-secret",
+                "s3cr3t",
+                "create-invite-code",
             ])
             .is_err()
         );
