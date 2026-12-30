@@ -2,15 +2,23 @@ use std::sync::atomic::Ordering;
 
 use futures::executor::block_on;
 use http::{StatusCode, header};
-use prusik_atrepo::{Ipld, decode_car, decode_frame};
+use prusik_atrepo::{decode_car, decode_frame};
 use prusik_ports::FirehoseReplay;
 use prusik_types::{BlobCid, ObjectFormat, Oid};
+use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::json;
 
 use super::harness::*;
-use crate::{
-    CoreBody, CoreRequest, FirehoseReplayOutcome, parse_firehose_cursor, subscribe_replay_frames,
+use crate::store::firehose::{
+    FirehoseReplayOutcome, parse_firehose_cursor, subscribe_replay_frames,
 };
+use crate::{CoreBody, CoreRequest};
+
+#[derive(Deserialize)]
+struct FrameSeq {
+    seq: i64,
+}
 
 #[test]
 fn private_repo_never_leaks_to_firehose_listings_or_unauthenticated_reads() {
@@ -31,7 +39,6 @@ fn private_repo_never_leaks_to_firehose_listings_or_unauthenticated_reads() {
                 Oid::null(ObjectFormat::Sha1),
                 c2,
                 "refs/heads/main",
-                "report-status",
                 &pack,
                 "priv-push-1",
             )
@@ -119,13 +126,12 @@ fn firehose_replay_helper_handles_live_normal_outdated_and_future_cursors() {
                 assert!(info_frame.is_none());
                 assert_eq!(frames.len() as i64, latest - 1);
                 for frame in &frames {
-                    let decoded = decode_frame(&frame.bytes).unwrap();
-                    let Ipld::Map(body) = decoded.body else {
-                        panic!("expected CBOR map body");
-                    };
+                    let mut de = serde_ipld_dagcbor::de::Deserializer::from_slice(&frame.bytes);
+                    let _header = IgnoredAny::deserialize(&mut de).unwrap();
+                    let body = FrameSeq::deserialize(&mut de).unwrap();
+                    de.end().unwrap();
                     assert_eq!(
-                        body.get("seq"),
-                        Some(&Ipld::Integer(i128::from(frame.seq))),
+                        body.seq, frame.seq,
                         "replayed frame CBOR body must carry stamped seq == frame.seq"
                     );
                 }

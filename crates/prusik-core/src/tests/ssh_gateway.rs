@@ -2,6 +2,10 @@ use futures::executor::block_on;
 use http::{Method, StatusCode, header};
 use prusik_atproto::K256Signer;
 use prusik_ports::{BlockRecord, RegistryStore, RepoMetaStore, SpaceLease};
+use prusik_protocol::ssh::{
+    SSH_REPO_ACCESS_TOKEN_TTL_SECS, SSH_TRANSFER_TOKEN_TTL_SECS, SshGatewayClaims,
+    SshRepoAccessResponse, sign_ssh_gateway_token,
+};
 use prusik_types::{
     AccountDid, ObjectFormat, Oid, RepoDid, ServiceDid, UnixSeconds, Visibility, lowercase_hex,
 };
@@ -10,10 +14,6 @@ use sha2::{Digest, Sha256};
 
 use super::harness::*;
 use crate::CoreRequest;
-use crate::ssh_auth::{
-    SSH_REPO_ACCESS_TOKEN_TTL_SECS, SSH_TRANSFER_TOKEN_TTL_SECS, SshGatewayClaims,
-    SshRepoAccessResponse, sign_ssh_gateway_token,
-};
 
 const TEST_SSH_SECRET: &str = "prusik-ssh-gateway-shared-hmac-secret";
 

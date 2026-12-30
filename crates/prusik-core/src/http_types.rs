@@ -1,116 +1,21 @@
 //! Framework-agnostic HTTP request/response envelopes, global header policy,
 //! and shared conditional GET / Range response builder.
 
-use std::fmt;
-use std::ops::{Deref, Range};
+use std::ops::Range;
 use std::time::{Duration, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
-use prusik_atproto::AtprotoError;
-use prusik_atrepo::AtrepoError;
-use prusik_git::GitError;
-use prusik_ports::PortError;
-use prusik_ports::http_preconditions::{
+use prusik_protocol::http_preconditions::{
     RangeError, etag_matches, if_range_allows, parse_single_byte_range,
 };
-use prusik_reads::ReadsError;
-use prusik_types::{ParseError, WireError};
+use prusik_protocol::lfs::{BATCH_MEDIA_TYPE, LfsError, LfsErrorBody};
+use prusik_types::WireError;
 use serde::Serialize;
 
-use crate::auth::credentials::VerifiedLink;
-use crate::git::lfs::{BATCH_MEDIA_TYPE, LfsError};
+use crate::access::links::VerifiedLink;
 
-/// Thin wrapper around the heap-boxed [`WireError`] keeping `Result<T,
-/// CoreError>` pointer-sized while converting seamlessly from domain and port
-/// errors.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CoreError(WireError);
-
-impl CoreError {
-    pub fn new(error: WireError) -> Self {
-        Self(error)
-    }
-
-    pub fn into_wire(self) -> WireError {
-        self.0
-    }
-}
-
-impl Deref for CoreError {
-    type Target = WireError;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl AsRef<WireError> for CoreError {
-    fn as_ref(&self) -> &WireError {
-        &self.0
-    }
-}
-
-impl fmt::Display for CoreError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, f)
-    }
-}
-
-impl std::error::Error for CoreError {}
-
-impl From<WireError> for CoreError {
-    fn from(error: WireError) -> Self {
-        Self::new(error)
-    }
-}
-
-impl From<CoreError> for WireError {
-    fn from(error: CoreError) -> Self {
-        error.0
-    }
-}
-
-impl From<PortError> for CoreError {
-    fn from(error: PortError) -> Self {
-        Self::new(WireError::from(error))
-    }
-}
-
-impl From<ParseError> for CoreError {
-    fn from(error: ParseError) -> Self {
-        Self::new(WireError::from(error))
-    }
-}
-
-impl From<ReadsError> for CoreError {
-    fn from(error: ReadsError) -> Self {
-        Self::new(WireError::from(error))
-    }
-}
-
-impl From<GitError> for CoreError {
-    fn from(error: GitError) -> Self {
-        Self::new(WireError::from(error))
-    }
-}
-
-impl From<AtprotoError> for CoreError {
-    fn from(error: AtprotoError) -> Self {
-        Self::new(WireError::from(error))
-    }
-}
-
-impl From<AtrepoError> for CoreError {
-    fn from(error: AtrepoError) -> Self {
-        match error {
-            AtrepoError::Sign(port) => Self::from(port),
-            other => Self::new(WireError::internal(other.to_string())),
-        }
-    }
-}
-
-pub type CoreResult<T> = Result<T, CoreError>;
+pub type CoreResult<T> = Result<T, WireError>;
 
 pub const CORS_ALLOW_METHODS: &str = "GET, POST, OPTIONS";
 pub const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type";
@@ -182,6 +87,11 @@ impl CoreRequest {
             .filter(|(k, _)| k == key)
             .map(|(_, v)| v.into_owned())
             .collect()
+    }
+
+    /// Decodes typed XRPC query parameters from this request's query string.
+    pub fn parse_query<T: prusik_protocol::xrpc::DecodeQuery>(&self) -> CoreResult<T> {
+        prusik_protocol::xrpc::decode_query_str(self.query.as_deref().unwrap_or(""))
     }
 }
 
@@ -385,10 +295,6 @@ impl CoreResponse {
         }
     }
 
-    pub fn core_error(err: CoreError) -> Self {
-        Self::wire_error(&err.into_wire())
-    }
-
     pub(crate) fn lfs_error(err: &LfsError) -> Self {
         Self::bytes(err.status(), err.content_type(), err.to_json_bytes())
     }
@@ -406,7 +312,7 @@ impl CoreResponse {
         let mut resp = Self::bytes(
             StatusCode::UNAUTHORIZED,
             BATCH_MEDIA_TYPE,
-            serde_json::to_vec(&serde_json::json!({ "message": message })).unwrap_or_default(),
+            LfsErrorBody::new(message).to_json_bytes(),
         );
         resp.headers.insert(
             header::WWW_AUTHENTICATE,
@@ -449,21 +355,22 @@ impl CoreResponse {
     }
 
     /// Applies security headers required on every response served via a
-    /// `mintLink` token when `link` is `Some`.
+    /// `mintLink` token when `link` is `Some` (`Cache-Control: no-store`,
+    /// `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, and
+    /// optional `Content-Disposition: attachment` on 2xx responses).
     pub(crate) fn with_verified_link(mut self, link: Option<&VerifiedLink>) -> Self {
-        if let Some(link) = link {
-            if self.status.is_success()
-                && let Some(filename) = &link.download
-            {
-                let disposition = format!("attachment; filename=\"{filename}\"");
-                self = self.with_header(header::CONTENT_DISPOSITION, &disposition);
-            }
-            self = self
-                .with_static_header(header::CACHE_CONTROL, "no-store")
-                .with_static_header(header::REFERRER_POLICY, "no-referrer")
-                .with_static_header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+        let Some(link) = link else {
+            return self;
+        };
+        if self.status.is_success()
+            && let Some(filename) = link.download.as_deref()
+        {
+            let disposition = format!("attachment; filename=\"{filename}\"");
+            self = self.with_header(header::CONTENT_DISPOSITION, &disposition);
         }
-        self
+        self.with_static_header(header::CACHE_CONTROL, "no-store")
+            .with_static_header(header::REFERRER_POLICY, "no-referrer")
+            .with_static_header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
     }
 
     pub fn header_str(&self, name: &HeaderName) -> Option<&str> {
@@ -614,21 +521,26 @@ pub fn decode_path_segment(segment: &str) -> CoreResult<String> {
     percent_encoding::percent_decode_str(segment)
         .decode_utf8()
         .map(|s| s.into_owned())
-        .map_err(|_| {
-            CoreError::new(WireError::invalid_request(
-                "invalid UTF-8 in URL path segment",
-            ))
-        })
+        .map_err(|_| WireError::invalid_request("invalid UTF-8 in URL path segment"))
 }
 
 /// Parses a JSON request body cleanly, returning `400 InvalidRequest` on
 /// malformed JSON.
 pub fn parse_json_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> CoreResult<T> {
-    serde_json::from_slice(body).map_err(|err| {
-        CoreError::new(WireError::invalid_request(format!(
-            "invalid JSON body: {err}"
-        )))
-    })
+    serde_json::from_slice(body)
+        .map_err(|err| WireError::invalid_request(format!("invalid JSON body: {err}")))
+}
+
+/// Parses an optional JSON request body, returning `T::default()` when `body`
+/// is empty or ASCII whitespace, or `400 InvalidRequest` on malformed JSON.
+pub fn parse_optional_json_body<T: Default + serde::de::DeserializeOwned>(
+    body: &[u8],
+) -> CoreResult<T> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(T::default());
+    }
+
+    parse_json_body(body)
 }
 
 /// Returns `true` if `url` uses `https://` or an explicit loopback `http://`

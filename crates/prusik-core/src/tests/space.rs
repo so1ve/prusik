@@ -1,12 +1,12 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use base64::Engine as _;
+use base64::Engine;
 use bytes::Bytes;
-use futures::FutureExt as _;
+use futures::FutureExt;
 use futures::executor::block_on;
 use http::{HeaderMap, StatusCode, header};
-use p256::ecdsa::signature::Signer as _;
+use p256::ecdsa::signature::Signer;
 use prusik_atproto::{K256Signer, KeyCodec, encode_multikey};
 use prusik_atrepo::decode as decode_cbor;
 use prusik_ports::{HttpResponse, PortError, RegistryStore, RepoMetaStore};
@@ -49,7 +49,7 @@ fn mint_p256_service_jwt(
 }
 
 #[test]
-fn m3_spaces_leases_list_repo_ops_and_notify_handshake() {
+fn spaces_leases_list_repo_ops_and_notify_handshake() {
     block_on(async {
         let indexer_did = ServiceDid::new("did:web:indexer.example.com").unwrap();
         let indexer_acc = AccountDid::from(&indexer_did);
@@ -96,7 +96,7 @@ fn m3_spaces_leases_list_repo_ops_and_notify_handshake() {
             None
         });
 
-        let knot_id = h.service.knot_id().as_str().to_owned();
+        let knot_id = h.service.knot_id.as_str().to_owned();
         let priv_did = h.create_repo("secret-space", true, "m3-sp-1").await;
         let pub_did = h.create_repo("open-repo", false, "m3-sp-2").await;
         let pub_firehose_before = h.firehose.count();
@@ -422,7 +422,7 @@ fn notify_retry_queue_enqueues_retryable_failures_only() {
             None
         });
 
-        let knot_id = h.service.knot_id().as_str().to_owned();
+        let knot_id = h.service.knot_id.as_str().to_owned();
         let notify_token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([12u8; 24]);
         assert_eq!(
             h.post_xrpc_authed(
@@ -522,7 +522,7 @@ fn notify_retry_queue_enqueues_retryable_failures_only() {
 }
 
 #[test]
-fn m3_audit_private_repo_defaults_and_indexer_spindle_write_link_isolation() {
+fn private_repo_defaults_and_indexer_spindle_write_link_isolation() {
     block_on(async {
         let trusted_idx = ServiceDid::new("did:web:trusted-idx.example.com").unwrap();
         let trusted_acc = AccountDid::from(&trusted_idx);
@@ -547,7 +547,7 @@ fn m3_audit_private_repo_defaults_and_indexer_spindle_write_link_isolation() {
             &spindle_signer,
         );
 
-        let knot_id = h.service.knot_id().as_str().to_owned();
+        let knot_id = h.service.knot_id.as_str().to_owned();
         let priv_resp = h
             .post_xrpc_authed(
                 "org.tangled.repo.createRepo",
@@ -609,7 +609,6 @@ fn m3_audit_private_repo_defaults_and_indexer_spindle_write_link_isolation() {
                 Oid::null(ObjectFormat::Sha1),
                 c2,
                 "refs/heads/main",
-                "report-status",
                 &pack,
                 "audit1-push",
             )
@@ -825,7 +824,7 @@ fn m3_audit_private_repo_defaults_and_indexer_spindle_write_link_isolation() {
 }
 
 #[test]
-fn m3_audit_list_repo_ops_hides_private_vs_missing_existence_oracle() {
+fn list_repo_ops_hides_private_vs_missing_existence_oracle() {
     block_on(async {
         let h = Harness::new();
         let priv_did = h.create_repo("oracle-priv", true, "audit2-cr").await;
@@ -915,7 +914,7 @@ fn tangled_interop_service_dids_without_pds_spindle_reads_and_mirror_indexer() {
         );
         h.register_indexer(mirror_did.as_str(), &mirror_signer, true);
 
-        let knot_id = h.service.knot_id().as_str().to_owned();
+        let knot_id = h.service.knot_id.as_str().to_owned();
         let create_resp = h
             .post_xrpc_authed(
                 "org.tangled.repo.createRepo",
@@ -941,7 +940,6 @@ fn tangled_interop_service_dids_without_pds_spindle_reads_and_mirror_indexer() {
                 Oid::null(ObjectFormat::Sha1),
                 c2,
                 "refs/heads/main",
-                "report-status",
                 &pack,
                 "interop-push-1",
             )
@@ -984,10 +982,13 @@ fn tangled_interop_service_dids_without_pds_spindle_reads_and_mirror_indexer() {
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-        assert_eq!(seeded_lxms, prusik_social::DEFAULT_INDEXER_READ_LXMS);
+        assert_eq!(
+            seeded_lxms,
+            prusik_protocol::xrpc::default_indexer_read_lxms().collect::<Vec<_>>()
+        );
 
-        // 1. P-256 Spindle (no #atproto_pds) succeeds on SPINDLE_READS + git
-        //    upload-pack.
+        // 1. P-256 Spindle (no #atproto_pds) succeeds on endpoints carrying
+        //    `AccessFlags::SPINDLE_READ` + git upload-pack.
         for (idx, (path, query, lxm)) in [
             (
                 "/xrpc/com.atproto.repo.getRecord",
@@ -1052,7 +1053,8 @@ fn tangled_interop_service_dids_without_pds_spindle_reads_and_mirror_indexer() {
             StatusCode::OK
         );
 
-        // 2. P-256 Spindle is REJECTED on non-SPINDLE_READS methods.
+        // 2. P-256 Spindle is REJECTED on endpoints without
+        //    `AccessFlags::SPINDLE_READ`.
         for (idx, (path, query, lxm, expected)) in [
             (
                 "/xrpc/com.atproto.sync.getRepo",
@@ -1152,7 +1154,7 @@ fn tangled_interop_indexer_allow_blocks_require_listening_and_legacy_fallback() 
         h.register_indexer(extra_did.as_str(), &extra_signer, true);
         h.register_indexer(deaf_did.as_str(), &deaf_signer, false);
 
-        let knot_id = h.service.knot_id().as_str().to_owned();
+        let knot_id = h.service.knot_id.as_str().to_owned();
         let priv_did_str = h.create_repo("idx-gov", true, "ig-cr-1").await;
         let priv_did = RepoDid::new(&priv_did_str).unwrap();
         h.add_collaborator(&priv_did_str, &h.bob, "ig-add-bob")
@@ -1490,7 +1492,7 @@ fn lease_version_monotonicity_across_repos_skewed_isolates_throttle_and_deletes(
             None
         });
 
-        let knot_id = h.service.knot_id().as_str().to_owned();
+        let knot_id = h.service.knot_id.as_str().to_owned();
 
         // 1. Empty knot & absent targeted query both return version >=
         //    now_micros.
@@ -1623,7 +1625,7 @@ fn lease_version_monotonicity_across_repos_skewed_isolates_throttle_and_deletes(
             h.clock.now_unix_micros().saturating_sub(5_000_000),
         ));
         let peer_service = crate::KnotService::new(
-            h.service.config().clone(),
+            h.service.config.clone(),
             crate::KnotPorts {
                 objects: Arc::clone(&h.objects) as Arc<dyn prusik_ports::ObjectStore>,
                 meta: Arc::clone(&h.meta) as Arc<dyn RepoMetaStore>,

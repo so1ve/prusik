@@ -12,7 +12,7 @@ use super::harness::*;
 use crate::CoreRequest;
 
 #[test]
-fn m3_reserve_key_survives_did_fetch_errors_and_creates_repo() {
+fn reserve_key_survives_did_fetch_errors_and_creates_repo() {
     block_on(async {
         let h = Harness::new();
         let reserved_did = "did:plc:reservedrepo1234567890ab";
@@ -26,7 +26,7 @@ fn m3_reserve_key_survives_did_fetch_errors_and_creates_repo() {
                 &json!({ "name": "prealloc", "did": reserved_did }),
                 &h.alice_signer,
                 &h.alice,
-                h.service.knot_id().as_str(),
+                h.service.knot_id.as_str(),
                 "cr-no-res",
             )
             .await;
@@ -40,7 +40,7 @@ fn m3_reserve_key_survives_did_fetch_errors_and_creates_repo() {
                 &json!({ "repo": reserved_did }),
                 &h.alice_signer,
                 &h.alice,
-                h.service.knot_id().as_str(),
+                h.service.knot_id.as_str(),
                 "rk-1",
             )
             .await;
@@ -56,7 +56,7 @@ fn m3_reserve_key_survives_did_fetch_errors_and_creates_repo() {
                 &json!({ "repo": reserved_did }),
                 &h.bob_signer,
                 &h.bob,
-                h.service.knot_id().as_str(),
+                h.service.knot_id.as_str(),
                 "rk-bob",
             )
             .await;
@@ -69,7 +69,7 @@ fn m3_reserve_key_survives_did_fetch_errors_and_creates_repo() {
                 &json!({ "name": "prealloc", "did": reserved_did }),
                 &h.alice_signer,
                 &h.alice,
-                h.service.knot_id().as_str(),
+                h.service.knot_id.as_str(),
                 "cr-did-missing",
             )
             .await;
@@ -97,7 +97,7 @@ fn m3_reserve_key_survives_did_fetch_errors_and_creates_repo() {
                 &json!({ "name": "prealloc", "did": reserved_did }),
                 &h.alice_signer,
                 &h.alice,
-                h.service.knot_id().as_str(),
+                h.service.knot_id.as_str(),
                 "cr-did-wrong-key",
             )
             .await;
@@ -126,7 +126,7 @@ fn m3_reserve_key_survives_did_fetch_errors_and_creates_repo() {
                 &json!({ "name": "prealloc", "did": reserved_did }),
                 &h.alice_signer,
                 &h.alice,
-                h.service.knot_id().as_str(),
+                h.service.knot_id.as_str(),
                 "cr-ok-res",
             )
             .await;
@@ -143,7 +143,7 @@ fn m3_reserve_key_survives_did_fetch_errors_and_creates_repo() {
 }
 
 #[test]
-fn m3_mint_token_with_fragment_and_mint_link_read_access() {
+fn mint_token_with_fragment_and_mint_link_read_access() {
     block_on(async {
         let h = Harness::new();
         let spindle_did = "did:web:spindle.example.com";
@@ -158,7 +158,7 @@ fn m3_mint_token_with_fragment_and_mint_link_read_access() {
                 }),
                 &h.alice_signer,
                 &h.alice,
-                h.service.knot_id().as_str(),
+                h.service.knot_id.as_str(),
                 "mt-cr",
             )
             .await;
@@ -185,7 +185,6 @@ fn m3_mint_token_with_fragment_and_mint_link_read_access() {
                 Oid::null(ObjectFormat::Sha1),
                 commit_oid,
                 "refs/heads/main",
-                "report-status",
                 &pack,
                 "mt-push",
             )
@@ -317,14 +316,14 @@ fn m3_mint_token_with_fragment_and_mint_link_read_access() {
 }
 
 #[test]
-fn m3_invites_members_blocklist_and_closed_admission() {
+fn invites_members_blocklist_and_closed_admission() {
     block_on(async {
         let h = Harness::with_config(|cfg| {
             cfg.admission = AdmissionPolicy::Closed;
             cfg.admin_secret = Some("s3cr3t-admin".to_owned());
         });
 
-        let knot_id = h.service.knot_id().as_str().to_owned();
+        let knot_id = h.service.knot_id.as_str().to_owned();
 
         // Under Closed admission, non-member Bob cannot createRepo -> 403
         let denied = h
@@ -511,7 +510,7 @@ fn m3_invites_members_blocklist_and_closed_admission() {
 }
 
 #[test]
-fn m3_storage_quota_enforced_across_push_lfs_and_blobs() {
+fn storage_quota_enforced_across_push_lfs_and_blobs() {
     block_on(async {
         let h = Harness::with_config(|cfg| {
             cfg.storage_quota = StorageQuota {
@@ -600,7 +599,7 @@ fn m3_storage_quota_enforced_across_push_lfs_and_blobs() {
         assert_eq!(lfs_over.status, StatusCode::INSUFFICIENT_STORAGE);
         assert_eq!(
             lfs_over.header_str(&header::CONTENT_TYPE),
-            Some(crate::lfs::BATCH_MEDIA_TYPE)
+            Some(prusik_protocol::lfs::BATCH_MEDIA_TYPE)
         );
         assert!(json_body(&lfs_over)["message"].as_str().is_some());
 
@@ -616,7 +615,6 @@ fn m3_storage_quota_enforced_across_push_lfs_and_blobs() {
                 Oid::null(ObjectFormat::Sha1),
                 big_oid,
                 "refs/heads/main",
-                "report-status",
                 &pack,
                 "q-push",
             )

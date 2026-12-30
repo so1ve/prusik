@@ -77,10 +77,10 @@ fn install_mock_git_v2_remote(
 }
 
 #[test]
-fn m3_local_fork_external_import_retry_and_import_status() {
+fn local_fork_external_import_retry_and_import_status() {
     block_on(async {
         let h = Harness::new();
-        let knot_id = h.service.knot_id().as_str().to_owned();
+        let knot_id = h.service.knot_id.as_str().to_owned();
 
         let readme = b"hello from upstream\n";
         let blob_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, readme);
@@ -105,7 +105,6 @@ fn m3_local_fork_external_import_retry_and_import_status() {
                 Oid::null(ObjectFormat::Sha1),
                 commit_oid,
                 "refs/heads/main",
-                "report-status",
                 &pack,
                 "fk-push",
             )
@@ -302,11 +301,11 @@ fn m3_local_fork_external_import_retry_and_import_status() {
 }
 
 #[test]
-fn m3_sha256_external_import_local_fork_and_format_mismatch() {
+fn sha256_external_import_local_fork_and_format_mismatch() {
     block_on(async {
         let h = Harness::new();
-        let knot_id = h.service.knot_id().as_str().to_owned();
-        assert_eq!(h.service.config().default_object_format, ObjectFormat::Sha1);
+        let knot_id = h.service.knot_id.as_str().to_owned();
+        assert_eq!(h.service.config.default_object_format, ObjectFormat::Sha1);
 
         let (_, c2_sha256, pack_sha256) = build_two_commit_pack(ObjectFormat::Sha256);
         let fail_remote = Arc::new(AtomicBool::new(false));

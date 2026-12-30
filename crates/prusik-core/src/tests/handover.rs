@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use base64::Engine as _;
+use base64::Engine;
 use bytes::Bytes;
 use futures::executor::block_on;
 use http::{HeaderMap, StatusCode, header};
@@ -16,7 +16,7 @@ use super::harness::*;
 use crate::CoreRequest;
 
 #[test]
-fn m3_handover_foster_and_signed_ack() {
+fn handover_foster_and_signed_ack() {
     block_on(async {
         let origin = Harness::with_config(|cfg| {
             cfg.admin_secret = Some("origin-secret".to_owned());
@@ -167,7 +167,7 @@ fn m3_handover_foster_and_signed_ack() {
                 }),
                 &origin.alice_signer,
                 &origin.alice,
-                origin.service.knot_id().as_str(),
+                origin.service.knot_id.as_str(),
                 "ho-1",
             )
             .await;
@@ -223,7 +223,7 @@ fn m3_handover_foster_and_signed_ack() {
                 }),
                 &origin.alice_signer,
                 &origin.alice,
-                origin.service.knot_id().as_str(),
+                origin.service.knot_id.as_str(),
                 "ho-2",
             )
             .await;
@@ -237,7 +237,7 @@ fn m3_handover_foster_and_signed_ack() {
                 &json!({ "repoDid": repo_did_str }),
                 &origin.alice_signer,
                 &origin.alice,
-                origin.service.knot_id().as_str(),
+                origin.service.knot_id.as_str(),
                 "ho-cancel",
             )
             .await;
@@ -264,7 +264,7 @@ fn m3_handover_foster_and_signed_ack() {
                 }),
                 &origin.alice_signer,
                 &origin.alice,
-                origin.service.knot_id().as_str(),
+                origin.service.knot_id.as_str(),
                 "ho-3",
             )
             .await;

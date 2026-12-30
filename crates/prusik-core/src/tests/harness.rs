@@ -2,14 +2,14 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use base64::Engine as _;
+use base64::Engine;
 use bytes::Bytes;
 use http::{StatusCode, header};
 use prusik_atproto::{K256Signer, mint_service_jwt};
 use prusik_atrepo::decode_frame;
 use prusik_ports::{
-    BoxFuture, Clock, FirehoseFrame, FirehoseHub, FirehoseReplay, HttpClient, NotifyRetryJob,
-    NotifyRetryQueue, ObjectStore, PortError, RegistryStore, RepoMetaStore,
+    Clock, FirehoseFrame, FirehoseHub, FirehoseReplay, HttpClient, NotifyRetryJob,
+    NotifyRetryQueue, ObjectStore, PortError, RegistryStore, RepoMetaStore, portable_async_trait,
 };
 use prusik_social::COLLABORATOR_COLLECTION;
 pub(super) use prusik_testutil::git_fixtures::{
@@ -48,13 +48,14 @@ impl MemFirehose {
     }
 }
 
+#[portable_async_trait]
 impl FirehoseHub for MemFirehose {
-    fn deliver_public_frame<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        rev: &'a Tid,
+    async fn deliver_public_frame(
+        &self,
+        repo: &RepoDid,
+        rev: &Tid,
         frame: Bytes,
-    ) -> BoxFuture<'a, Result<i64, PortError>> {
+    ) -> Result<i64, PortError> {
         let mut seen = self.seen.lock().unwrap();
         let seq = if let Some(&existing) = seen.get(&(repo.clone(), *rev)) {
             existing
@@ -72,32 +73,30 @@ impl FirehoseHub for MemFirehose {
             });
             next
         };
-        drop(seen);
-        Box::pin(async move { Ok(seq) })
+        Ok(seq)
     }
 }
 
+#[portable_async_trait]
 impl FirehoseReplay for MemFirehose {
-    fn latest_seq<'a>(&'a self) -> BoxFuture<'a, Result<i64, PortError>> {
-        let s = self.seq.load(Ordering::SeqCst);
-        Box::pin(async move { Ok(s) })
+    async fn latest_seq(&self) -> Result<i64, PortError> {
+        Ok(self.seq.load(Ordering::SeqCst))
     }
 
-    fn oldest_seq<'a>(&'a self) -> BoxFuture<'a, Result<Option<i64>, PortError>> {
-        let out = self
+    async fn oldest_seq(&self) -> Result<Option<i64>, PortError> {
+        Ok(self
             .oldest_override
             .lock()
             .unwrap()
-            .or_else(|| self.frames.lock().unwrap().first().map(|f| f.seq));
-        Box::pin(async move { Ok(out) })
+            .or_else(|| self.frames.lock().unwrap().first().map(|f| f.seq)))
     }
 
-    fn replay_frames<'a>(
-        &'a self,
+    async fn replay_frames(
+        &self,
         after_seq: i64,
         limit: u32,
-    ) -> BoxFuture<'a, Result<Vec<FirehoseFrame>, PortError>> {
-        let out: Vec<FirehoseFrame> = self
+    ) -> Result<Vec<FirehoseFrame>, PortError> {
+        Ok(self
             .frames
             .lock()
             .unwrap()
@@ -105,8 +104,7 @@ impl FirehoseReplay for MemFirehose {
             .filter(|f| f.seq > after_seq)
             .take(limit as usize)
             .cloned()
-            .collect();
-        Box::pin(async move { Ok(out) })
+            .collect())
     }
 }
 
@@ -125,10 +123,11 @@ impl MemNotifyRetryQueue {
     }
 }
 
+#[portable_async_trait]
 impl NotifyRetryQueue for MemNotifyRetryQueue {
-    fn enqueue<'a>(&'a self, job: NotifyRetryJob) -> BoxFuture<'a, Result<(), PortError>> {
+    async fn enqueue(&self, job: NotifyRetryJob) -> Result<(), PortError> {
         self.jobs.lock().unwrap().push(job);
-        Box::pin(async { Ok(()) })
+        Ok(())
     }
 }
 
@@ -395,7 +394,7 @@ impl Harness {
                 }),
                 &self.alice_signer,
                 &self.alice,
-                self.service.knot_id().as_str(),
+                self.service.knot_id.as_str(),
                 jti,
             )
             .await;
@@ -427,18 +426,16 @@ impl Harness {
         assert_eq!(resp.status, StatusCode::OK, "body: {:?}", resp.body);
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn push_pack(
         &self,
         repo_did: &str,
         old: Oid,
         new: Oid,
         ref_name: &str,
-        caps: &str,
         pack: &[u8],
         jti: &str,
     ) -> CoreResponse {
-        let body = build_receive_pack_body(old, new, ref_name, caps, pack);
+        let body = build_receive_pack_body(old, new, ref_name, "report-status", pack);
         let tok = self.jwt(
             &self.alice_signer,
             &self.alice,

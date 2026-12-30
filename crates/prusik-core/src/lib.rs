@@ -3,63 +3,37 @@
 //!
 //! Wires `prusik-atrepo`, `prusik-atproto`, `prusik-git`, `prusik-reads`,
 //! `prusik-social`, and built-in Git LFS support behind a single
-//! framework-agnostic HTTP entrypoint (`KnotService::handle_http`), shared
-//! compute executors ([`compute`]), and firehose replay helper
-//! ([`subscribe_replay_frames`]).
+//! framework-agnostic HTTP entrypoint ([`KnotService::handle_http`]), shared
+//! compute executors ([`domain::compute`]), firehose replay helpers
+//! ([`store::firehose`]), and thin transport entrypoints ([`transport`]).
 //!
 //! Contains zero runtime/server dependencies (`axum`, `tokio`, `worker`) and
 //! compiles cleanly on both native multi-threaded targets (`Send + Sync`) and
 //! `wasm32-unknown-unknown`.
 
-mod atproto;
-mod auth;
+mod access;
 mod config;
-mod git;
+pub mod domain;
 mod http_types;
-mod repo;
-mod router;
+pub mod store;
+pub mod transport;
 
 use std::sync::Arc;
 
-pub use atproto::firehose::{
-    FirehoseReplayOutcome, parse_firehose_cursor, stamp_frame_seq, subscribe_replay_frames,
-};
-pub use atproto::identity::KNOT_VERSION;
-pub use auth::ssh_auth;
 pub use config::{
     DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES, KnotConfig, KnotSettings, RuntimeProfile,
 };
-pub use git::compute;
-pub use git::compute::{
-    ComputeContext, execute_compact, execute_ingest_pack, execute_receive_pack,
-    execute_remote_sync, paginate_commits, walk_commit_graph_from_tip,
-};
-pub use git::http::StreamingReceivePackPlan;
-pub use git::lfs::LfsSweepOutcome;
-pub use http_types::{
-    CoreBody, CoreError, CoreRequest, CoreResponse, CoreResult, finalize_response,
-};
+pub use http_types::{CoreBody, CoreRequest, CoreResponse, CoreResult, finalize_response};
 use prusik_atproto::IdentityCache;
 use prusik_git::PackObjectReader;
 use prusik_ports::{
     Clock, Entropy, FirehoseHub, GitMetaReader, GitObjectReader, HostedRepo, HttpClient,
     ObjectStore, RegistryStore, RepoMetaStore, Signer,
 };
+use prusik_protocol::xrpc::{XrpcAuth, XrpcClient, XrpcError};
 use prusik_reads::GitReadEngine;
-use prusik_types::{KnotId, Nsid, TidClock};
-pub use repo::space::sign_space_notify_jwt;
-pub use router::is_large_body_route;
-
-/// Git LFS Batch API v1 wire DTOs and constants shared with `prusik-ssh`.
-pub mod lfs {
-    pub use crate::git::lfs::{
-        BATCH_MEDIA_TYPE, BatchAction, BatchActions, BatchObject, BatchObjectError, BatchOperation,
-        BatchRef, BatchRequest, BatchResponse, BatchResponseObject, DEFAULT_MAX_OBJECT_BYTES,
-        DEFAULT_PRESIGN_EXPIRES_SECS, HASH_ALGO_SHA256, HashAlgo, LFS_GC_GRACE_SECS,
-        LFS_UNVERIFIED_GRACE_SECS, LfsOid, LfsSweepOutcome, LfsVerifyRequest, MAX_BATCH_OBJECTS,
-        TransferAdapter, VERIFY_TOKEN_EXPIRES_SECS,
-    };
-}
+use prusik_types::{AccountDid, KnotId, RepoDid, Tid, TidClock, UnixSeconds, WireError};
+use url::Url;
 
 /// Shared port handles wired into a [`KnotService`].
 #[derive(Clone)]
@@ -76,17 +50,17 @@ pub struct KnotPorts {
 
 /// Complete, cloud-agnostic Tangled 1.0 Knot service orchestrator.
 pub struct KnotService {
-    pub(crate) config: KnotConfig,
-    pub(crate) knot_id: KnotId,
-    pub(crate) objects: Arc<dyn ObjectStore>,
-    pub(crate) meta: Arc<dyn RepoMetaStore>,
-    pub(crate) registry: Arc<dyn RegistryStore>,
-    pub(crate) firehose: Arc<dyn FirehoseHub>,
-    pub(crate) http: Arc<dyn HttpClient>,
-    pub(crate) clock: Arc<dyn Clock>,
-    pub(crate) entropy: Arc<dyn Entropy>,
-    pub(crate) signer: Arc<dyn Signer>,
-    pub(crate) identities: Arc<IdentityCache>,
+    pub config: KnotConfig,
+    pub knot_id: KnotId,
+    pub objects: Arc<dyn ObjectStore>,
+    pub meta: Arc<dyn RepoMetaStore>,
+    pub registry: Arc<dyn RegistryStore>,
+    pub firehose: Arc<dyn FirehoseHub>,
+    pub http: Arc<dyn HttpClient>,
+    pub clock: Arc<dyn Clock>,
+    pub entropy: Arc<dyn Entropy>,
+    pub signer: Arc<dyn Signer>,
+    pub identities: Arc<IdentityCache>,
     pub(crate) tid_clock: TidClock,
 }
 
@@ -126,45 +100,152 @@ impl KnotService {
         self
     }
 
-    pub fn config(&self) -> &KnotConfig {
-        &self.config
+    /// Main framework-agnostic HTTP router handling all Tangled 1.0 endpoints,
+    /// global CORS headers, `OPTIONS /xrpc/*` preflight, and
+    /// `Cache-Control: no-store` on authenticated responses.
+    pub async fn handle_http(&self, req: CoreRequest) -> CoreResponse {
+        transport::handle_http(self, req).await
     }
 
-    pub fn knot_id(&self) -> &KnotId {
-        &self.knot_id
+    /// Executes a Git Smart HTTP or Git LFS transfer request on behalf of an
+    /// already-authenticated in-process SSH session (`prusik-ssh`).
+    ///
+    /// Strictly scopes dispatch to Git/LFS transfer routes (never XRPC) and
+    /// applies the exact same member read / push ACLs, private 404 masking,
+    /// storage quotas, and Firehose delivery as HTTP `PrusikSsh` requests
+    /// without requiring `ssh_gateway_secret` to be configured.
+    pub async fn handle_ssh_transfer(
+        &self,
+        actor: Option<&AccountDid>,
+        req: CoreRequest,
+    ) -> CoreResponse {
+        transport::handle_ssh_transfer(self, actor, req).await
     }
 
-    pub fn identities_arc(&self) -> Arc<IdentityCache> {
-        Arc::clone(&self.identities)
+    /// Constructs a portable [`XrpcClient`] bound to this knot's [`HttpClient`]
+    /// and targeting `base_url`.
+    pub fn xrpc(&self, base_url: Url) -> Result<XrpcClient<'_>, XrpcError> {
+        XrpcClient::new(self.http.as_ref(), base_url)
     }
 
-    pub fn http(&self) -> &Arc<dyn HttpClient> {
-        &self.http
-    }
-
-    pub fn clock(&self) -> &Arc<dyn Clock> {
-        &self.clock
-    }
-
-    pub fn firehose(&self) -> &Arc<dyn FirehoseHub> {
-        &self.firehose
-    }
-
-    pub fn objects(&self) -> &Arc<dyn ObjectStore> {
-        &self.objects
-    }
-
-    /// Mints a short-lived (60s) knot-signed ATProto Service JWT for outbound
-    /// service-to-service XRPC calls (such as private-space notify webhooks).
-    pub(crate) fn sign_service_jwt(&self, audience: &str, lxm: &Nsid) -> CoreResult<String> {
-        sign_space_notify_jwt(
-            self.signer.as_ref(),
-            &self.knot_id,
-            self.clock.as_ref(),
-            self.entropy.as_ref(),
+    /// Builds an [`XrpcAuth::KnotServiceJwt`] authenticator backed by this
+    /// knot's signing key, identity, clock, and entropy for `audience`.
+    pub fn knot_jwt_auth<'a>(&'a self, audience: &'a str) -> XrpcAuth<'a> {
+        XrpcAuth::KnotServiceJwt {
+            signer: self.signer.as_ref(),
+            knot_id: &self.knot_id,
+            clock: self.clock.as_ref(),
+            entropy: self.entropy.as_ref(),
             audience,
-            lxm,
-        )
+        }
+    }
+
+    pub(crate) fn now_unix_seconds(&self) -> UnixSeconds {
+        UnixSeconds::new(self.clock.now_unix_seconds())
+    }
+
+    pub(crate) fn now_rfc3339(&self) -> String {
+        self.now_unix_seconds().to_rfc3339_utc()
+    }
+
+    pub(crate) fn next_tid(&self) -> Tid {
+        self.tid_clock.next(self.clock.now_unix_micros())
+    }
+
+    pub(crate) fn next_tid_after(&self, prev: Option<Tid>) -> Tid {
+        let now = self.clock.now_unix_micros();
+        let floor = match prev {
+            Some(p) => now.max(p.timestamp_micros().saturating_add(1)),
+            None => now,
+        };
+        self.tid_clock.next(floor)
+    }
+
+    pub(crate) fn is_admin(&self, actor: &AccountDid) -> bool {
+        self.config.admins.iter().any(|admin| admin == actor)
+    }
+
+    pub(crate) fn ssh_gateway_secret(&self) -> Option<&str> {
+        self.config
+            .ssh_gateway_secret
+            .as_deref()
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Enforces configured per-repository and per-owner storage byte quotas
+    /// before accepting incoming pack, LFS, or blob writes.
+    pub(crate) async fn enforce_storage_quota(
+        &self,
+        repo: &HostedRepo,
+        incoming_bytes: u64,
+    ) -> CoreResult<()> {
+        let quota = self.config.storage_quota;
+        if quota.max_repo_bytes.is_none() && quota.max_owner_bytes.is_none() {
+            return Ok(());
+        }
+        if quota.max_repo_bytes.is_some() {
+            let current = self.meta.storage_usage(&repo.did).await?;
+            let projected = current.total_bytes().saturating_add(incoming_bytes);
+            if !quota.allows_repo_bytes(projected) {
+                return Err(WireError::quota_exceeded(format!(
+                    "repository storage quota exceeded ({projected} bytes)"
+                )));
+            }
+        }
+        if quota.max_owner_bytes.is_some() {
+            let current_owner = self.registry.owner_storage_bytes(&repo.owner).await?;
+            let projected = current_owner.saturating_add(incoming_bytes);
+            if !quota.allows_owner_bytes(projected) {
+                return Err(WireError::quota_exceeded(format!(
+                    "owner storage quota exceeded ({projected} bytes)"
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Best-effort sync of a repository's exact `StorageUsage::total_bytes`
+    /// into [`RegistryStore::update_repo_storage_bytes`].
+    pub(crate) async fn sync_repo_storage_bytes(&self, repo: &RepoDid) {
+        match self.meta.storage_usage(repo).await {
+            Ok(usage) => {
+                if let Err(err) = self
+                    .registry
+                    .update_repo_storage_bytes(repo, usage.total_bytes())
+                    .await
+                {
+                    tracing::warn!(
+                        repo = %repo,
+                        error = %err,
+                        "failed to sync repo storage bytes to registry"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    repo = %repo,
+                    error = %err,
+                    "failed to read repo storage usage for registry sync"
+                );
+            }
+        }
+    }
+
+    pub(crate) async fn list_all_hosted_repos(&self) -> CoreResult<Vec<HostedRepo>> {
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = self.registry.list_repos(cursor.as_deref(), 500).await?;
+            let empty = page.repos.is_empty();
+            all.extend(page.repos);
+            match page.next_cursor {
+                Some(next) if !empty && Some(&next) != cursor.as_ref() => cursor = Some(next),
+                _ => break,
+            }
+        }
+
+        Ok(all)
     }
 
     pub(crate) fn pack_reader(&self, repo: &HostedRepo) -> PackObjectReader {

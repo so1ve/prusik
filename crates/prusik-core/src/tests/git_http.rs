@@ -1,34 +1,45 @@
-use std::io::Write as _;
+use std::io::Write;
 use std::ops::Range;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use base64::Engine as _;
+use base64::Engine;
 use bytes::Bytes;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use futures::executor::block_on;
 use http::{Method, StatusCode, header};
-use prusik_atrepo::{Ipld, decode as decode_cbor, decode_car};
+use prusik_atrepo::decode_car;
 use prusik_git::{write_flush, write_str};
 use prusik_ports::{
-    BoxFuture, Clock, CompactionRequest, CompactionSummary, CompactionSwapTx, ComputeOffload,
-    GitMetaReader, HeavyIngestRequest, ListPage, ObjectMeta, ObjectStore,
-    OffloadedReceivePackResult, PackLocation, PackMeta, PackState, PortError, PreparedPackSummary,
-    PresignMethod, PresignRequest, PresignedUrl, PushCommitTx, PutOptions, ReceivePackCaps,
-    RegistryStore, RejectedRefCommand, RemoteSyncRequest, RemoteSyncSummary, RepoGitSnapshot,
-    RepoMetaStore,
+    Clock, CompactionRequest, CompactionSummary, CompactionSwapTx, ComputeOffload, GitMetaReader,
+    HeavyIngestRequest, ListPage, ObjectMeta, ObjectStore, OffloadedReceivePackResult,
+    PackLocation, PackMeta, PackState, PortError, PreparedPackSummary, PresignMethod,
+    PresignRequest, PresignedUrl, PushCommitTx, PutOptions, ReceivePackCaps, RegistryStore,
+    RejectedRefCommand, RemoteSyncRequest, RemoteSyncSummary, RepoGitSnapshot, RepoMetaStore,
+    ReportStatusMode, portable_async_trait,
 };
+use prusik_protocol::lfs::{self, LfsSweepOutcome};
 use prusik_types::{
     ObjectFormat, ObjectKind, Oid, RefName, RefTransition, RepoDid, Sha256Digest, StorageQuota,
     UnixSeconds,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use url::Url;
 
 use super::harness::*;
-use crate::{CoreBody, CoreRequest, LfsSweepOutcome, compute, lfs};
+use crate::domain::{compute, lfs as domain_lfs};
+use crate::transport::transfer;
+use crate::{CoreBody, CoreRequest};
+
+#[derive(Deserialize)]
+struct RefsRecordBlock {
+    #[serde(rename = "$type")]
+    kind: String,
+    refs: Bytes,
+}
 
 #[test]
 fn identity_health_cors_and_single_use_jti_replay() {
@@ -109,7 +120,7 @@ fn identity_health_cors_and_single_use_jti_replay() {
         let token = h.jwt(
             &h.alice_signer,
             &h.alice,
-            h.service.knot_id().as_str(),
+            h.service.knot_id.as_str(),
             "org.tangled.repo.createRepo",
             "replay-jti-1",
         );
@@ -377,23 +388,13 @@ fn end_to_end_git_push_fetch_reads_submit_patch_car_refs_and_delete() {
         assert_eq!(car_resp.status, StatusCode::OK);
         let car = decode_car(body_bytes(&car_resp)).unwrap();
         let has_refs_record = car.blocks.iter().any(|(_, raw)| {
-            decode_cbor(raw)
+            serde_ipld_dagcbor::from_slice::<RefsRecordBlock>(raw)
                 .ok()
-                .and_then(|ipld| match ipld {
-                    Ipld::Map(m) => {
-                        let is_refs =
-                            m.get("$type") == Some(&Ipld::String("org.tangled.git.refs".into()));
-                        let has_main = matches!(
-                            m.get("refs"),
-                            Some(Ipld::Bytes(b))
-                                if std::str::from_utf8(b)
-                                    .is_ok_and(|s| s.contains(&format!("{} refs/heads/main", c2.to_hex())))
-                        );
-                        Some(is_refs && has_main)
-                    }
-                    _ => None,
+                .is_some_and(|block| {
+                    block.kind == "org.tangled.git.refs"
+                        && std::str::from_utf8(&block.refs)
+                            .is_ok_and(|s| s.contains(&format!("{} refs/heads/main", c2.to_hex())))
                 })
-                .unwrap_or(false)
         });
         assert!(
             has_refs_record,
@@ -431,7 +432,7 @@ fn end_to_end_git_push_fetch_reads_submit_patch_car_refs_and_delete() {
                 &json!({ "repo": repo_did }),
                 &h.alice_signer,
                 &h.alice,
-                h.service.knot_id().as_str(),
+                h.service.knot_id.as_str(),
                 "del-2",
             )
             .await;
@@ -1201,7 +1202,6 @@ fn git_upload_pack_v2_fetch_object_info_gzip_and_upload_archive() {
                 Oid::null(ObjectFormat::Sha1),
                 c2,
                 "refs/heads/main",
-                "report-status",
                 &pack,
                 "fetch-push",
             )
@@ -1379,7 +1379,6 @@ fn git_upload_pack_v1_no_done_waits_for_common_haves_before_sending_pack() {
                 Oid::null(ObjectFormat::Sha1),
                 c2,
                 "refs/heads/main",
-                "report-status",
                 &pack,
                 "v1-push",
             )
@@ -1460,91 +1459,87 @@ impl StubOffload {
     }
 }
 
+#[portable_async_trait]
 impl ComputeOffload for StubOffload {
-    fn ingest_heavy_pack<'a>(
-        &'a self,
+    async fn ingest_heavy_pack(
+        &self,
         req: HeavyIngestRequest,
-    ) -> BoxFuture<'a, Result<PreparedPackSummary, PortError>> {
+    ) -> Result<PreparedPackSummary, PortError> {
         self.ingest_calls.fetch_add(1, Ordering::SeqCst);
         let oid = self.expected_oid;
         let byte_size = self.reported_bytes;
         let pack_key = format!("packs/{}/offload-pack-1.pack", req.repo_did);
-        let objects = self.write_pack_to.clone();
-        Box::pin(async move {
-            if let Some(store) = objects {
-                store
-                    .put(
-                        &pack_key,
-                        Bytes::from_static(b"OFFLOAD-PACK"),
-                        PutOptions::default(),
-                    )
-                    .await?;
-            }
-            Ok(PreparedPackSummary {
+        if let Some(store) = &self.write_pack_to {
+            store
+                .put(
+                    &pack_key,
+                    Bytes::from_static(b"OFFLOAD-PACK"),
+                    PutOptions::default(),
+                )
+                .await?;
+        }
+        Ok(PreparedPackSummary {
+            pack_id: "offload-pack-1".into(),
+            byte_size,
+            object_count: 1,
+            pack_key: Some(pack_key),
+            objects: vec![PackLocation {
+                oid,
+                kind: ObjectKind::Commit,
                 pack_id: "offload-pack-1".into(),
-                byte_size,
-                object_count: 1,
-                pack_key: Some(pack_key),
-                objects: vec![PackLocation {
+                pack_offset: 12,
+                compressed_len: 10,
+                uncompressed_len: 20,
+                delta_base: None,
+            }],
+            commits: Vec::new(),
+        })
+    }
+
+    async fn run_compaction(
+        &self,
+        _req: CompactionRequest,
+    ) -> Result<CompactionSummary, PortError> {
+        self.compact_calls.fetch_add(1, Ordering::SeqCst);
+        let oid = self.expected_oid;
+        Ok(CompactionSummary {
+            new_pack_id: Some("offload-l1".into()),
+            packs_merged: 1,
+            packs_retired: 1,
+            objects_kept: 1,
+            objects_pruned: 0,
+            bytes_written: 1024,
+            bytes_reclaimed: 0,
+            swap_tx: Some(CompactionSwapTx {
+                new_pack: PackMeta {
+                    pack_id: "offload-l1".into(),
+                    level: 1,
+                    byte_size: 1024,
+                    object_count: 1,
+                    inline_bytes: None,
+                    state: PackState::Active,
+                    created_at_secs: 1_780_000_000,
+                },
+                new_objects: vec![PackLocation {
                     oid,
                     kind: ObjectKind::Commit,
-                    pack_id: "offload-pack-1".into(),
+                    pack_id: "offload-l1".into(),
                     pack_offset: 12,
                     compressed_len: 10,
                     uncompressed_len: 20,
                     delta_base: None,
                 }],
-                commits: Vec::new(),
-            })
+                retire_pack_ids: vec!["offload-pack-1".into()],
+                retiring_at: UnixSeconds::new(1_780_000_900),
+            }),
         })
     }
 
-    fn run_compaction<'a>(
-        &'a self,
-        _req: CompactionRequest,
-    ) -> BoxFuture<'a, Result<CompactionSummary, PortError>> {
-        self.compact_calls.fetch_add(1, Ordering::SeqCst);
-        let oid = self.expected_oid;
-        Box::pin(async move {
-            Ok(CompactionSummary {
-                new_pack_id: Some("offload-l1".into()),
-                packs_merged: 1,
-                packs_retired: 1,
-                objects_kept: 1,
-                objects_pruned: 0,
-                bytes_written: 1024,
-                bytes_reclaimed: 0,
-                swap_tx: Some(CompactionSwapTx {
-                    new_pack: PackMeta {
-                        pack_id: "offload-l1".into(),
-                        level: 1,
-                        byte_size: 1024,
-                        object_count: 1,
-                        inline_bytes: None,
-                        state: PackState::Active,
-                        created_at_secs: 1_780_000_000,
-                    },
-                    new_objects: vec![PackLocation {
-                        oid,
-                        kind: ObjectKind::Commit,
-                        pack_id: "offload-l1".into(),
-                        pack_offset: 12,
-                        compressed_len: 10,
-                        uncompressed_len: 20,
-                        delta_base: None,
-                    }],
-                    retire_pack_ids: vec!["offload-pack-1".into()],
-                    retiring_at: UnixSeconds::new(1_780_000_900),
-                }),
-            })
-        })
-    }
-
-    fn run_remote_sync<'a>(
-        &'a self,
+    async fn run_remote_sync(
+        &self,
         _req: RemoteSyncRequest,
-    ) -> BoxFuture<'a, Result<RemoteSyncSummary, PortError>> {
-        Box::pin(async { Err(PortError::Unsupported("unused".into())) })
+    ) -> Result<RemoteSyncSummary, PortError> {
+        Err(PortError::Unsupported("unused".into()))
     }
 }
 
@@ -1589,7 +1584,6 @@ fn inline_lsm_compaction_schedules_and_preserves_keep_refs() {
                 Oid::null(ObjectFormat::Sha1),
                 c1,
                 "refs/heads/main",
-                "report-status",
                 &pack1,
                 "cmp-push-1",
             )
@@ -1603,7 +1597,6 @@ fn inline_lsm_compaction_schedules_and_preserves_keep_refs() {
                 c1,
                 c2,
                 "refs/heads/main",
-                "report-status",
                 &pack2,
                 "cmp-push-2",
             )
@@ -1623,7 +1616,7 @@ fn inline_lsm_compaction_schedules_and_preserves_keep_refs() {
             &pack_keep,
             "keep-l0",
             ObjectFormat::Sha1,
-            h.service.config().pack_limits,
+            h.service.config.pack_limits,
             None,
             &[keep_c],
         )
@@ -1657,7 +1650,9 @@ fn inline_lsm_compaction_schedules_and_preserves_keep_refs() {
             .await
             .unwrap();
 
-        let summary = h.service.run_compaction(&repo_did).await.unwrap();
+        let summary = compute::run_compaction(&h.service, &repo_did)
+            .await
+            .unwrap();
         assert!(summary.new_pack_id.is_some());
         assert_eq!(summary.packs_retired, 3);
         assert!(summary.objects_pruned >= 3);
@@ -1707,7 +1702,6 @@ fn compute_offload_delegates_ingest_compaction_and_cleans_staging() {
                 Oid::null(ObjectFormat::Sha1),
                 c1,
                 "refs/heads/main",
-                "report-status",
                 &pack1,
                 "off-push",
             )
@@ -1724,7 +1718,9 @@ fn compute_offload_delegates_ingest_compaction_and_cleans_staging() {
                 .is_empty()
         );
 
-        let off_cmp = h_off.service.run_compaction(&off_did).await.unwrap();
+        let off_cmp = compute::run_compaction(&h_off.service, &off_did)
+            .await
+            .unwrap();
         assert_eq!(offload.compact_calls.load(Ordering::SeqCst), 1);
         assert!(
             h_off
@@ -1779,7 +1775,6 @@ fn streaming_receive_pack_enforces_auth_reserved_refs_cas_and_atomic_rollback() 
                     Oid::null(ObjectFormat::Sha1),
                     c1,
                     "refs/heads/main",
-                    "report-status",
                     &pack1,
                     "str-seed",
                 )
@@ -1789,14 +1784,12 @@ fn streaming_receive_pack_enforces_auth_reserved_refs_cas_and_atomic_rollback() 
         );
 
         // Unauthorized prepare rejects without staging any snapshot.
-        let unauth_err = h_off
-            .service
-            .prepare_streaming_receive_pack(CoreRequest::post(
-                format!("/{off_did_str}/git-receive-pack"),
-                Vec::new(),
-            ))
-            .await
-            .unwrap_err();
+        let unauth_err = transfer::prepare_streaming_receive_pack(
+            &h_off.service,
+            CoreRequest::post(format!("/{off_did_str}/git-receive-pack"), Vec::new()),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(unauth_err.status, StatusCode::UNAUTHORIZED);
         assert!(
             h_off
@@ -1809,14 +1802,13 @@ fn streaming_receive_pack_enforces_auth_reserved_refs_cas_and_atomic_rollback() 
         );
 
         // Authorized prepare stages consistent snapshot.
-        let plan = h_off
-            .service
-            .prepare_streaming_receive_pack(
-                CoreRequest::post(format!("/{off_did_str}/git-receive-pack"), Vec::new())
-                    .with_header(header::AUTHORIZATION, &format!("Bearer {off_tok}")),
-            )
-            .await
-            .unwrap();
+        let plan = transfer::prepare_streaming_receive_pack(
+            &h_off.service,
+            CoreRequest::post(format!("/{off_did_str}/git-receive-pack"), Vec::new())
+                .with_header(header::AUTHORIZATION, &format!("Bearer {off_tok}")),
+        )
+        .await
+        .unwrap();
         assert_eq!(plan.repo_did, off_did);
         let staged_json = h_off
             .objects
@@ -1844,46 +1836,45 @@ fn streaming_receive_pack_enforces_auth_reserved_refs_cas_and_atomic_rollback() 
             )
             .await
             .unwrap();
-        let atomic_resp = h_off
-            .service
-            .commit_streaming_receive_pack(
-                CoreRequest::post(format!("/{off_did_str}/git-receive-pack"), Vec::new())
-                    .with_header(header::AUTHORIZATION, &format!("Bearer {off_tok}")),
-                OffloadedReceivePackResult {
-                    ref_updates: vec![prusik_ports::RefUpdate {
-                        name: RefName::new("refs/heads/main").unwrap(),
-                        transition: RefTransition::Advance { old: c1, new: c2 },
-                    }],
-                    rejected_commands: vec![RejectedRefCommand {
-                        raw_ref: "refs/tngl/forged".into(),
-                        reason: "ref namespace is reserved by knot".into(),
-                    }],
-                    caps: ReceivePackCaps {
-                        report_status: true,
-                        atomic: true,
-                        ..ReceivePackCaps::default()
-                    },
-                    push_options: Vec::new(),
-                    pack: Some(PreparedPackSummary {
-                        pack_id: "atomic-abort-p1".into(),
-                        byte_size: 11,
-                        object_count: 1,
-                        pack_key: Some(atomic_pack_key.clone()),
-                        objects: vec![PackLocation {
-                            oid: c2,
-                            kind: ObjectKind::Commit,
-                            pack_id: "atomic-abort-p1".into(),
-                            pack_offset: 12,
-                            compressed_len: 10,
-                            uncompressed_len: 20,
-                            delta_base: None,
-                        }],
-                        commits: Vec::new(),
-                    }),
-                    unpack_error: None,
+        let atomic_resp = transfer::commit_streaming_receive_pack(
+            &h_off.service,
+            CoreRequest::post(format!("/{off_did_str}/git-receive-pack"), Vec::new())
+                .with_header(header::AUTHORIZATION, &format!("Bearer {off_tok}")),
+            OffloadedReceivePackResult {
+                ref_updates: vec![prusik_ports::RefUpdate {
+                    name: RefName::new("refs/heads/main").unwrap(),
+                    transition: RefTransition::Advance { old: c1, new: c2 },
+                }],
+                rejected_commands: vec![RejectedRefCommand {
+                    raw_ref: "refs/tngl/forged".into(),
+                    reason: "ref namespace is reserved by knot".into(),
+                }],
+                caps: ReceivePackCaps {
+                    report_status: ReportStatusMode::V1,
+                    atomic: true,
+                    ..ReceivePackCaps::default()
                 },
-            )
-            .await;
+                push_options: Vec::new(),
+                pack: Some(PreparedPackSummary {
+                    pack_id: "atomic-abort-p1".into(),
+                    byte_size: 11,
+                    object_count: 1,
+                    pack_key: Some(atomic_pack_key.clone()),
+                    objects: vec![PackLocation {
+                        oid: c2,
+                        kind: ObjectKind::Commit,
+                        pack_id: "atomic-abort-p1".into(),
+                        pack_offset: 12,
+                        compressed_len: 10,
+                        uncompressed_len: 20,
+                        delta_base: None,
+                    }],
+                    commits: Vec::new(),
+                }),
+                unpack_error: None,
+            },
+        )
+        .await;
         assert_eq!(atomic_resp.status, StatusCode::OK);
         let atomic_text = String::from_utf8_lossy(body_bytes(&atomic_resp));
         assert!(atomic_text.contains("ng refs/tngl/forged ref namespace is reserved by knot"));
@@ -1910,78 +1901,76 @@ fn streaming_receive_pack_enforces_auth_reserved_refs_cas_and_atomic_rollback() 
         );
 
         // Unpack error reports failure without mutating refs.
-        let unpack_err_resp = h_off
-            .service
-            .commit_streaming_receive_pack(
-                CoreRequest::post(format!("/{off_did_str}/git-receive-pack"), Vec::new())
-                    .with_header(header::AUTHORIZATION, &format!("Bearer {off_tok}")),
-                OffloadedReceivePackResult {
-                    ref_updates: vec![prusik_ports::RefUpdate {
-                        name: RefName::new("refs/heads/main").unwrap(),
-                        transition: RefTransition::Advance { old: c1, new: c2 },
-                    }],
-                    rejected_commands: Vec::new(),
-                    caps: ReceivePackCaps {
-                        report_status: true,
-                        ..ReceivePackCaps::default()
-                    },
-                    push_options: Vec::new(),
-                    pack: None,
-                    unpack_error: Some("missing delta base".into()),
+        let unpack_err_resp = transfer::commit_streaming_receive_pack(
+            &h_off.service,
+            CoreRequest::post(format!("/{off_did_str}/git-receive-pack"), Vec::new())
+                .with_header(header::AUTHORIZATION, &format!("Bearer {off_tok}")),
+            OffloadedReceivePackResult {
+                ref_updates: vec![prusik_ports::RefUpdate {
+                    name: RefName::new("refs/heads/main").unwrap(),
+                    transition: RefTransition::Advance { old: c1, new: c2 },
+                }],
+                rejected_commands: Vec::new(),
+                caps: ReceivePackCaps {
+                    report_status: ReportStatusMode::V1,
+                    ..ReceivePackCaps::default()
                 },
-            )
-            .await;
+                push_options: Vec::new(),
+                pack: None,
+                unpack_error: Some("missing delta base".into()),
+            },
+        )
+        .await;
         let unpack_err_text = String::from_utf8_lossy(body_bytes(&unpack_err_resp));
         assert!(unpack_err_text.contains("unpack missing delta base"));
         assert!(unpack_err_text.contains("ng refs/heads/main unpack failed"));
 
         // Non-atomic commit: reports rejected commands while applying valid
         // ref.
-        let commit_resp = h_off
-            .service
-            .commit_streaming_receive_pack(
-                CoreRequest::post(format!("/{off_did_str}/git-receive-pack"), Vec::new())
-                    .with_header(header::AUTHORIZATION, &format!("Bearer {off_tok}")),
-                OffloadedReceivePackResult {
-                    ref_updates: vec![prusik_ports::RefUpdate {
-                        name: RefName::new("refs/heads/main").unwrap(),
-                        transition: RefTransition::Advance { old: c1, new: c2 },
-                    }],
-                    rejected_commands: vec![
-                        RejectedRefCommand {
-                            raw_ref: "refs/tngl/forged".into(),
-                            reason: "ref namespace is reserved by knot".into(),
-                        },
-                        RejectedRefCommand {
-                            raw_ref: "refs/heads/bad..name".into(),
-                            reason: "invalid ref name".into(),
-                        },
-                    ],
-                    caps: ReceivePackCaps {
-                        report_status: true,
-                        ..ReceivePackCaps::default()
+        let commit_resp = transfer::commit_streaming_receive_pack(
+            &h_off.service,
+            CoreRequest::post(format!("/{off_did_str}/git-receive-pack"), Vec::new())
+                .with_header(header::AUTHORIZATION, &format!("Bearer {off_tok}")),
+            OffloadedReceivePackResult {
+                ref_updates: vec![prusik_ports::RefUpdate {
+                    name: RefName::new("refs/heads/main").unwrap(),
+                    transition: RefTransition::Advance { old: c1, new: c2 },
+                }],
+                rejected_commands: vec![
+                    RejectedRefCommand {
+                        raw_ref: "refs/tngl/forged".into(),
+                        reason: "ref namespace is reserved by knot".into(),
                     },
-                    push_options: vec!["ci.skip".into()],
-                    pack: Some(PreparedPackSummary {
-                        pack_id: "stream-p1".into(),
-                        byte_size: 256,
-                        object_count: 1,
-                        pack_key: Some(format!("packs/{off_did}/stream-p1.pack")),
-                        objects: vec![PackLocation {
-                            oid: c2,
-                            kind: ObjectKind::Commit,
-                            pack_id: "stream-p1".into(),
-                            pack_offset: 12,
-                            compressed_len: 20,
-                            uncompressed_len: 40,
-                            delta_base: None,
-                        }],
-                        commits: Vec::new(),
-                    }),
-                    unpack_error: None,
+                    RejectedRefCommand {
+                        raw_ref: "refs/heads/bad..name".into(),
+                        reason: "invalid ref name".into(),
+                    },
+                ],
+                caps: ReceivePackCaps {
+                    report_status: ReportStatusMode::V1,
+                    ..ReceivePackCaps::default()
                 },
-            )
-            .await;
+                push_options: vec!["ci.skip".into()],
+                pack: Some(PreparedPackSummary {
+                    pack_id: "stream-p1".into(),
+                    byte_size: 256,
+                    object_count: 1,
+                    pack_key: Some(format!("packs/{off_did}/stream-p1.pack")),
+                    objects: vec![PackLocation {
+                        oid: c2,
+                        kind: ObjectKind::Commit,
+                        pack_id: "stream-p1".into(),
+                        pack_offset: 12,
+                        compressed_len: 20,
+                        uncompressed_len: 40,
+                        delta_base: None,
+                    }],
+                    commits: Vec::new(),
+                }),
+                unpack_error: None,
+            },
+        )
+        .await;
         let commit_text = String::from_utf8_lossy(body_bytes(&commit_resp));
         assert!(commit_text.contains("unpack ok"));
         assert!(commit_text.contains("ng refs/tngl/forged ref namespace is reserved by knot"));
@@ -1989,27 +1978,26 @@ fn streaming_receive_pack_enforces_auth_reserved_refs_cas_and_atomic_rollback() 
         assert!(commit_text.contains("ok refs/heads/main"));
 
         // Stale CAS commit reports ng.
-        let cas_resp = h_off
-            .service
-            .commit_streaming_receive_pack(
-                CoreRequest::post(format!("/{off_did_str}/git-receive-pack"), Vec::new())
-                    .with_header(header::AUTHORIZATION, &format!("Bearer {off_tok}")),
-                OffloadedReceivePackResult {
-                    ref_updates: vec![prusik_ports::RefUpdate {
-                        name: RefName::new("refs/heads/main").unwrap(),
-                        transition: RefTransition::Advance { old: c1, new: c2 },
-                    }],
-                    rejected_commands: Vec::new(),
-                    caps: ReceivePackCaps {
-                        report_status: true,
-                        ..ReceivePackCaps::default()
-                    },
-                    push_options: Vec::new(),
-                    pack: None,
-                    unpack_error: None,
+        let cas_resp = transfer::commit_streaming_receive_pack(
+            &h_off.service,
+            CoreRequest::post(format!("/{off_did_str}/git-receive-pack"), Vec::new())
+                .with_header(header::AUTHORIZATION, &format!("Bearer {off_tok}")),
+            OffloadedReceivePackResult {
+                ref_updates: vec![prusik_ports::RefUpdate {
+                    name: RefName::new("refs/heads/main").unwrap(),
+                    transition: RefTransition::Advance { old: c1, new: c2 },
+                }],
+                rejected_commands: Vec::new(),
+                caps: ReceivePackCaps {
+                    report_status: ReportStatusMode::V1,
+                    ..ReceivePackCaps::default()
                 },
-            )
-            .await;
+                push_options: Vec::new(),
+                pack: None,
+                unpack_error: None,
+            },
+        )
+        .await;
         assert!(String::from_utf8_lossy(body_bytes(&cas_resp)).contains("ng refs/heads/main"));
     });
 }
@@ -2038,7 +2026,6 @@ fn post_ingest_quota_rejects_expanded_offload_pack_and_cleans_up_r2() {
                 Oid::null(ObjectFormat::Sha1),
                 c1,
                 "refs/heads/main",
-                "report-status",
                 &pack1,
                 "qexp-push",
             )
@@ -2075,7 +2062,6 @@ fn stateless_compute_compact_requires_snapshot_and_returns_swap_tx() {
                 Oid::null(ObjectFormat::Sha1),
                 c1,
                 "refs/heads/main",
-                "report-status",
                 &pack1,
                 "cs-p1",
             )
@@ -2089,7 +2075,6 @@ fn stateless_compute_compact_requires_snapshot_and_returns_swap_tx() {
                 Oid::null(ObjectFormat::Sha1),
                 c2,
                 "refs/heads/dev",
-                "report-status",
                 &pack2,
                 "cs-p2",
             )
@@ -2098,7 +2083,7 @@ fn stateless_compute_compact_requires_snapshot_and_returns_swap_tx() {
             StatusCode::OK
         );
 
-        let mut stateless_ctx = h.service.compute_context();
+        let mut stateless_ctx = compute::compute_context(&h.service);
         stateless_ctx.meta = None;
         stateless_ctx.registry = None;
 
@@ -2118,7 +2103,9 @@ fn stateless_compute_compact_requires_snapshot_and_returns_swap_tx() {
 
         // Stage snapshot in ObjectStore -> stateless compaction succeeds and
         // returns populated swap_tx.
-        let snap_key = h.service.stage_git_snapshot(&repo_did).await.unwrap();
+        let snap_key = compute::stage_git_snapshot(&h.service, &repo_did)
+            .await
+            .unwrap();
         let summary = compute::execute_compact(
             &stateless_ctx,
             CompactionRequest {
@@ -2170,51 +2157,40 @@ impl CountingObjectStore {
     }
 }
 
+#[portable_async_trait]
 impl ObjectStore for CountingObjectStore {
-    fn head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<ObjectMeta>, PortError>> {
+    async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, PortError> {
         self.heads.fetch_add(1, Ordering::SeqCst);
-        self.inner.head(key)
+        self.inner.head(key).await
     }
 
-    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
-        self.inner.get(key)
+    async fn get(&self, key: &str) -> Result<Option<Bytes>, PortError> {
+        self.inner.get(key).await
     }
 
-    fn get_range<'a>(
-        &'a self,
-        key: &'a str,
-        range: Range<u64>,
-    ) -> BoxFuture<'a, Result<Bytes, PortError>> {
-        self.inner.get_range(key, range)
+    async fn get_range(&self, key: &str, range: Range<u64>) -> Result<Bytes, PortError> {
+        self.inner.get_range(key, range).await
     }
 
-    fn put<'a>(
-        &'a self,
-        key: &'a str,
-        body: Bytes,
-        opts: PutOptions,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        self.inner.put(key, body, opts)
+    async fn put(&self, key: &str, body: Bytes, opts: PutOptions) -> Result<(), PortError> {
+        self.inner.put(key, body, opts).await
     }
 
-    fn delete_batch<'a>(&'a self, keys: &'a [String]) -> BoxFuture<'a, Result<(), PortError>> {
-        self.inner.delete_batch(keys)
+    async fn delete_batch(&self, keys: &[String]) -> Result<(), PortError> {
+        self.inner.delete_batch(keys).await
     }
 
-    fn list<'a>(
-        &'a self,
-        prefix: &'a str,
-        cursor: Option<&'a str>,
+    async fn list(
+        &self,
+        prefix: &str,
+        cursor: Option<&str>,
         limit: u32,
-    ) -> BoxFuture<'a, Result<ListPage, PortError>> {
-        self.inner.list(prefix, cursor, limit)
+    ) -> Result<ListPage, PortError> {
+        self.inner.list(prefix, cursor, limit).await
     }
 
-    fn presign<'a>(
-        &'a self,
-        req: PresignRequest,
-    ) -> BoxFuture<'a, Result<Option<PresignedUrl>, PortError>> {
-        self.inner.presign(req)
+    async fn presign(&self, req: PresignRequest) -> Result<Option<PresignedUrl>, PortError> {
+        self.inner.presign(req).await
     }
 }
 
@@ -2939,7 +2915,9 @@ fn git_lfs_orphan_gc_sweeps_unverified_and_unreferenced_objects_in_compaction() 
         h.objects
             .insert_with_last_modified(&no_ts_unverified_key, b"nots".as_slice(), None);
 
-        let swept_unverified = h.service.sweep_unverified_lfs(&repo_did).await.unwrap();
+        let swept_unverified = domain_lfs::sweep_unverified_lfs(&h.service, &repo_did)
+            .await
+            .unwrap();
         assert_eq!(
             swept_unverified,
             LfsSweepOutcome {
@@ -3019,7 +2997,6 @@ fn git_lfs_orphan_gc_sweeps_unverified_and_unreferenced_objects_in_compaction() 
                 Oid::null(ObjectFormat::Sha1),
                 commit_oid,
                 "refs/heads/main",
-                "report-status",
                 &main_pack,
                 "lfs-gc-push-main",
             )
@@ -3039,7 +3016,7 @@ fn git_lfs_orphan_gc_sweeps_unverified_and_unreferenced_objects_in_compaction() 
             &keep_pack,
             "keep-lfs-l0",
             ObjectFormat::Sha1,
-            h.service.config().pack_limits,
+            h.service.config.pack_limits,
             None,
             &[keep_commit],
         )
@@ -3077,7 +3054,9 @@ fn git_lfs_orphan_gc_sweeps_unverified_and_unreferenced_objects_in_compaction() 
         // and `next_due_at` reports the exact eligibility timestamp.
         h.clock.advance_secs((lfs::LFS_GC_GRACE_SECS - 1) as u64);
         assert_eq!(
-            h.service.sweep_unreferenced_lfs(&repo_did).await.unwrap(),
+            domain_lfs::sweep_unreferenced_lfs(&h.service, &repo_did)
+                .await
+                .unwrap(),
             LfsSweepOutcome {
                 deleted: 0,
                 next_due_at: Some(UnixSeconds::new(h.now_secs + lfs::LFS_GC_GRACE_SECS)),
@@ -3108,7 +3087,9 @@ fn git_lfs_orphan_gc_sweeps_unverified_and_unreferenced_objects_in_compaction() 
 
         // `run_compaction` automatically runs both `sweep_unverified_lfs` and
         // `sweep_unreferenced_lfs` best-effort and updates storage usage!
-        let summary = h.service.run_compaction(&repo_did).await.unwrap();
+        let summary = compute::run_compaction(&h.service, &repo_did)
+            .await
+            .unwrap();
         assert!(summary.new_pack_id.is_some());
 
         // Stale unverified object swept during compaction:
@@ -3468,7 +3449,7 @@ fn git_lfs_presigned_verify_capability_token_roundtrip_and_rejections() {
         let knot_tok = h.jwt(
             &h.alice_signer,
             &h.alice,
-            h.service.knot_id().as_str(),
+            h.service.knot_id.as_str(),
             "org.tangled.git.receivePack",
             "vcap-named-batch",
         );
@@ -3537,14 +3518,18 @@ fn git_lfs_sweep_outcomes_report_exact_next_due_at_and_truncation() {
         // 1. Empty repo returns zero deleted and `next_due_at: None` for both
         //    sweeps.
         assert_eq!(
-            h.service.sweep_unverified_lfs(&repo_did).await.unwrap(),
+            domain_lfs::sweep_unverified_lfs(&h.service, &repo_did)
+                .await
+                .unwrap(),
             LfsSweepOutcome {
                 deleted: 0,
                 next_due_at: None,
             }
         );
         assert_eq!(
-            h.service.sweep_unreferenced_lfs(&repo_did).await.unwrap(),
+            domain_lfs::sweep_unreferenced_lfs(&h.service, &repo_did)
+                .await
+                .unwrap(),
             LfsSweepOutcome {
                 deleted: 0,
                 next_due_at: None,
@@ -3577,7 +3562,9 @@ fn git_lfs_sweep_outcomes_report_exact_next_due_at_and_truncation() {
         h.objects
             .insert_with_last_modified(&later_key, b"l".as_slice(), Some(ts_later));
 
-        let pass1 = h.service.sweep_unverified_lfs(&repo_did).await.unwrap();
+        let pass1 = domain_lfs::sweep_unverified_lfs(&h.service, &repo_did)
+            .await
+            .unwrap();
         assert_eq!(
             pass1,
             LfsSweepOutcome {
@@ -3592,7 +3579,9 @@ fn git_lfs_sweep_outcomes_report_exact_next_due_at_and_truncation() {
         h.clock.advance_secs(
             (ts_earlier + lfs::LFS_UNVERIFIED_GRACE_SECS - h.clock.now_unix_seconds()) as u64,
         );
-        let pass2 = h.service.sweep_unverified_lfs(&repo_did).await.unwrap();
+        let pass2 = domain_lfs::sweep_unverified_lfs(&h.service, &repo_did)
+            .await
+            .unwrap();
         assert_eq!(
             pass2,
             LfsSweepOutcome {
@@ -3606,7 +3595,9 @@ fn git_lfs_sweep_outcomes_report_exact_next_due_at_and_truncation() {
         h.clock.advance_secs(
             (ts_later + lfs::LFS_UNVERIFIED_GRACE_SECS - h.clock.now_unix_seconds()) as u64,
         );
-        let pass3 = h.service.sweep_unverified_lfs(&repo_did).await.unwrap();
+        let pass3 = domain_lfs::sweep_unverified_lfs(&h.service, &repo_did)
+            .await
+            .unwrap();
         assert_eq!(
             pass3,
             LfsSweepOutcome {
@@ -3627,7 +3618,9 @@ fn git_lfs_sweep_outcomes_report_exact_next_due_at_and_truncation() {
                 Some(cap_now - lfs::LFS_UNVERIFIED_GRACE_SECS - 1),
             );
         }
-        let capped = h.service.sweep_unverified_lfs(&repo_did).await.unwrap();
+        let capped = domain_lfs::sweep_unverified_lfs(&h.service, &repo_did)
+            .await
+            .unwrap();
         assert_eq!(
             capped,
             LfsSweepOutcome {
@@ -3635,7 +3628,9 @@ fn git_lfs_sweep_outcomes_report_exact_next_due_at_and_truncation() {
                 next_due_at: Some(UnixSeconds::new(cap_now + 60)),
             }
         );
-        let drained = h.service.sweep_unverified_lfs(&repo_did).await.unwrap();
+        let drained = domain_lfs::sweep_unverified_lfs(&h.service, &repo_did)
+            .await
+            .unwrap();
         assert_eq!(
             drained,
             LfsSweepOutcome {
@@ -3683,7 +3678,6 @@ fn git_lfs_sweep_outcomes_report_exact_next_due_at_and_truncation() {
                 Oid::null(ObjectFormat::Sha1),
                 c_ref,
                 "refs/heads/main",
-                "report-status",
                 &pack_ref,
                 "lfs-due-push",
             )
@@ -3707,7 +3701,9 @@ fn git_lfs_sweep_outcomes_report_exact_next_due_at_and_truncation() {
         // Before `gc_t0 + 24h`: 0 eligible, `next_due_at = gc_t0 + 24h`.
         h.clock.advance_secs(80);
         assert_eq!(
-            h.service.sweep_unreferenced_lfs(&repo_did).await.unwrap(),
+            domain_lfs::sweep_unreferenced_lfs(&h.service, &repo_did)
+                .await
+                .unwrap(),
             LfsSweepOutcome {
                 deleted: 0,
                 next_due_at: Some(UnixSeconds::new(gc_t0 + lfs::LFS_GC_GRACE_SECS)),
@@ -3719,7 +3715,9 @@ fn git_lfs_sweep_outcomes_report_exact_next_due_at_and_truncation() {
         h.clock
             .advance_secs((gc_t0 + lfs::LFS_GC_GRACE_SECS - h.clock.now_unix_seconds()) as u64);
         assert_eq!(
-            h.service.sweep_unreferenced_lfs(&repo_did).await.unwrap(),
+            domain_lfs::sweep_unreferenced_lfs(&h.service, &repo_did)
+                .await
+                .unwrap(),
             LfsSweepOutcome {
                 deleted: 1,
                 next_due_at: Some(UnixSeconds::new(gc_t1 + lfs::LFS_GC_GRACE_SECS)),
@@ -3730,7 +3728,9 @@ fn git_lfs_sweep_outcomes_report_exact_next_due_at_and_truncation() {
         // deleted), while `d_second` is still under grace -> preserves
         // `next_due_at = gc_t1 + 24h`.
         assert_eq!(
-            h.service.sweep_unreferenced_lfs(&repo_did).await.unwrap(),
+            domain_lfs::sweep_unreferenced_lfs(&h.service, &repo_did)
+                .await
+                .unwrap(),
             LfsSweepOutcome {
                 deleted: 0,
                 next_due_at: Some(UnixSeconds::new(gc_t1 + lfs::LFS_GC_GRACE_SECS)),
@@ -3742,7 +3742,9 @@ fn git_lfs_sweep_outcomes_report_exact_next_due_at_and_truncation() {
         h.clock
             .advance_secs((gc_t1 + lfs::LFS_GC_GRACE_SECS - h.clock.now_unix_seconds()) as u64);
         assert_eq!(
-            h.service.sweep_unreferenced_lfs(&repo_did).await.unwrap(),
+            domain_lfs::sweep_unreferenced_lfs(&h.service, &repo_did)
+                .await
+                .unwrap(),
             LfsSweepOutcome {
                 deleted: 1,
                 next_due_at: None,
@@ -3752,7 +3754,9 @@ fn git_lfs_sweep_outcomes_report_exact_next_due_at_and_truncation() {
         // Subsequent sweep with only old referenced object -> `deleted: 0,
         // next_due_at: None`.
         assert_eq!(
-            h.service.sweep_unreferenced_lfs(&repo_did).await.unwrap(),
+            domain_lfs::sweep_unreferenced_lfs(&h.service, &repo_did)
+                .await
+                .unwrap(),
             LfsSweepOutcome {
                 deleted: 0,
                 next_due_at: None,

@@ -1,3 +1,5 @@
+mod access;
+mod commit;
 mod git_http;
 mod governance;
 mod handover;
@@ -6,22 +8,22 @@ mod imports;
 mod pds;
 mod social;
 mod space;
-mod ssh_auth;
+mod ssh_gateway;
 
 use bytes::Bytes;
 use futures::executor::block_on;
 use http::{Method, StatusCode, header};
 use prusik_ports::{ObjectStore, PutOptions, RegistryStore};
+use prusik_protocol::xrpc::{INBOUND_ENDPOINTS, XrpcMethod};
 use prusik_reads::ReadBudgets;
 use prusik_types::{BlobCid, ObjectFormat, PackLimits, RepoDid};
 use serde_json::json;
 use url::Url;
 
+use crate::domain::identity::KNOT_VERSION;
 use crate::tests::harness::{Harness, body_bytes, json_body};
-use crate::{
-    CoreBody, CoreRequest, CoreResponse, KNOT_VERSION, KnotConfig, KnotSettings, RuntimeProfile,
-    is_large_body_route,
-};
+use crate::transport::is_large_body_route;
+use crate::{CoreBody, CoreRequest, CoreResponse, KnotConfig, KnotSettings, RuntimeProfile};
 
 #[test]
 fn knot_settings_defaults_runtime_profiles_secrets_and_partial_compaction_policy() {
@@ -190,7 +192,7 @@ fn sync_get_blob_sniffs_unregistered_object_and_streams_range() {
 fn delete_repo_propagates_meta_errors_and_admin_force_overrides_pds_declaration() {
     block_on(async {
         let h = Harness::new();
-        let knot_id = h.service.knot_id().as_str().to_owned();
+        let knot_id = h.service.knot_id.as_str().to_owned();
         let repo_did_str = h.create_repo("del-meta-err", false, "dme-cr").await;
         let repo_did = RepoDid::new(&repo_did_str).unwrap();
 
@@ -413,5 +415,80 @@ fn homepage_returns_minimal_plain_text_banner() {
         assert!(body.contains("did:web:knot.example.com"));
         assert!(!body.contains('<'));
         assert!(!body.contains("secret-proj"));
+    });
+}
+
+#[test]
+fn xrpc_dispatcher_bijects_all_56_inbound_endpoints_and_rejects_wrong_methods() {
+    block_on(async {
+        assert_eq!(INBOUND_ENDPOINTS.len(), 56);
+        let h = Harness::new();
+
+        for spec in INBOUND_ENDPOINTS {
+            let path = format!("/xrpc/{}", spec.nsid);
+            let (good_method, wrong_method) = match spec.method {
+                XrpcMethod::Get => (Method::GET, Method::POST),
+                XrpcMethod::Post => (Method::POST, Method::GET),
+            };
+
+            let good_resp = h
+                .service
+                .handle_http(CoreRequest::new(good_method, path.clone()))
+                .await;
+            let good_msg = json_body(&good_resp)
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            assert!(
+                !good_msg.contains("unknown XRPC method"),
+                "inbound endpoint {} ({:?}) fell through to unknown XRPC method: {good_msg}",
+                spec.nsid,
+                spec.method
+            );
+
+            for bad_method in [wrong_method, Method::PUT] {
+                let bad_resp = h
+                    .service
+                    .handle_http(CoreRequest::new(bad_method.clone(), path.clone()))
+                    .await;
+                assert_eq!(
+                    bad_resp.status,
+                    StatusCode::NOT_FOUND,
+                    "wrong method {bad_method} on {} must return 404",
+                    spec.nsid
+                );
+                let bad_json = json_body(&bad_resp);
+                assert_eq!(bad_json["error"], "NotFound");
+                assert!(
+                    bad_json["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("unknown XRPC method")),
+                    "wrong method {bad_method} on {} must report unknown XRPC method, got {bad_json}",
+                    spec.nsid
+                );
+            }
+
+            let preflight = h
+                .service
+                .handle_http(CoreRequest::new(Method::OPTIONS, path))
+                .await;
+            assert_eq!(preflight.status, StatusCode::NO_CONTENT);
+            assert_eq!(
+                preflight.header_str(&header::ACCESS_CONTROL_ALLOW_ORIGIN),
+                Some("*")
+            );
+        }
+
+        let unknown = h
+            .service
+            .handle_http(CoreRequest::get("/xrpc/org.example.notARealEndpoint"))
+            .await;
+        assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+        assert!(
+            json_body(&unknown)["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("unknown XRPC method"))
+        );
     });
 }
