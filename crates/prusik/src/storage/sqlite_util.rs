@@ -1,12 +1,15 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use prusik_ports::{Clock, HostedRepo, PortError};
+use prusik_macros::FromRow;
+pub use prusik_ports::PortError;
+use prusik_ports::{Clock, HostedRepo};
 use prusik_types::{
     AccountDid, BranchName, ContributionPolicy, ObjectFormat, RepoDid, RepoName, RepoRkey,
     Visibility,
 };
-use rusqlite::{Connection, Row, TransactionBehavior, params};
+pub use rusqlite::Row;
+use rusqlite::{Connection, OptionalExtension, Params, TransactionBehavior, params};
 
 use crate::SystemClock;
 
@@ -26,6 +29,89 @@ pub fn map_sql(err: rusqlite::Error) -> PortError {
     }
 }
 
+pub trait FromRow: Sized {
+    fn from_row(row: &Row<'_>) -> Result<Self, PortError>;
+}
+
+macro_rules! impl_scalar_from_row {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl FromRow for $ty {
+                fn from_row(row: &Row<'_>) -> Result<Self, PortError> {
+                    row.get(0).map_err(map_sql)
+                }
+            }
+        )+
+    };
+}
+
+impl_scalar_from_row!(bool, i64, String, Vec<u8>, Option<String>, Option<i64>);
+
+impl FromRow for u64 {
+    fn from_row(row: &Row<'_>) -> Result<Self, PortError> {
+        let raw = i64::from_row(row)?;
+        Self::try_from(raw)
+            .map_err(|_| PortError::Corrupt(format!("negative integer column value: {raw}")))
+    }
+}
+
+pub trait SqliteExt {
+    fn fetch_one<T: FromRow>(&self, sql: &str, params: impl Params) -> Result<T, PortError>;
+
+    fn fetch_opt<T: FromRow>(&self, sql: &str, params: impl Params)
+    -> Result<Option<T>, PortError>;
+
+    fn fetch_all<T: FromRow>(&self, sql: &str, params: impl Params) -> Result<Vec<T>, PortError>;
+
+    fn exec(&self, sql: &str, params: impl Params) -> Result<usize, PortError>;
+}
+
+impl SqliteExt for Connection {
+    fn fetch_one<T: FromRow>(&self, sql: &str, params: impl Params) -> Result<T, PortError> {
+        let mut stmt = self.prepare_cached(sql).map_err(map_sql)?;
+        stmt.query_row(params, |row| Ok(T::from_row(row)))
+            .map_err(map_sql)?
+    }
+
+    fn fetch_opt<T: FromRow>(
+        &self,
+        sql: &str,
+        params: impl Params,
+    ) -> Result<Option<T>, PortError> {
+        let mut stmt = self.prepare_cached(sql).map_err(map_sql)?;
+        stmt.query_row(params, |row| Ok(T::from_row(row)))
+            .optional()
+            .map_err(map_sql)?
+            .transpose()
+    }
+
+    fn fetch_all<T: FromRow>(&self, sql: &str, params: impl Params) -> Result<Vec<T>, PortError> {
+        let mut stmt = self.prepare_cached(sql).map_err(map_sql)?;
+        let rows = stmt
+            .query_map(params, |row| Ok(T::from_row(row)))
+            .map_err(map_sql)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(map_sql)??);
+        }
+
+        Ok(out)
+    }
+
+    fn exec(&self, sql: &str, params: impl Params) -> Result<usize, PortError> {
+        let mut stmt = self.prepare_cached(sql).map_err(map_sql)?;
+        stmt.execute(params).map_err(map_sql)
+    }
+}
+
+pub fn clamping_u32(v: i64) -> u32 {
+    v.max(0) as u32
+}
+
+pub fn clamping_u64(v: i64) -> u64 {
+    v.max(0) as u64
+}
+
 pub fn apply_migrations(
     conn: &mut Connection,
     migrations: &[(i64, &str)],
@@ -42,23 +128,19 @@ pub fn apply_migrations(
     .map_err(map_sql)?;
 
     for &(version, sql) in migrations {
-        let already_applied: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM _schema_migrations WHERE version = ?1)",
-                params![version],
-                |row| row.get(0),
-            )
-            .map_err(map_sql)?;
+        let already_applied = tx.fetch_one::<bool>(
+            "SELECT EXISTS(SELECT 1 FROM _schema_migrations WHERE version = ?1)",
+            params![version],
+        )?;
         if already_applied {
             continue;
         }
         tx.execute_batch(sql).map_err(map_sql)?;
         let applied_at = SystemClock.now_unix_seconds();
-        tx.execute(
+        tx.exec(
             "INSERT INTO _schema_migrations (version, applied_at) VALUES (?1, ?2)",
             params![version, applied_at],
-        )
-        .map_err(map_sql)?;
+        )?;
     }
 
     tx.commit().map_err(map_sql)?;
@@ -104,34 +186,47 @@ where
     .map_err(|e| PortError::Internal(format!("blocking db task panicked: {e}")))?
 }
 
-pub fn parse_hosted_repo_row(row: &Row<'_>) -> Result<HostedRepo, PortError> {
-    let did: String = row.get(0).map_err(map_sql)?;
-    let owner: String = row.get(1).map_err(map_sql)?;
-    let rkey: String = row.get(2).map_err(map_sql)?;
-    let name: String = row.get(3).map_err(map_sql)?;
-    let fmt: String = row.get(4).map_err(map_sql)?;
-    let vis: String = row.get(5).map_err(map_sql)?;
-    let policy: String = row.get(6).map_err(map_sql)?;
-    let branch: String = row.get(7).map_err(map_sql)?;
-    let description: Option<String> = row.get(8).map_err(map_sql)?;
-    let created_at_secs: i64 = row.get(9).map_err(map_sql)?;
+#[derive(FromRow)]
+struct HostedRepoRow {
+    #[row(from_str)]
+    did: RepoDid,
+    #[row(from_str)]
+    owner: AccountDid,
+    #[row(from_str)]
+    rkey: RepoRkey,
+    #[row(from_str)]
+    name: RepoName,
+    #[row(from_str)]
+    object_format: ObjectFormat,
+    #[row(from_str)]
+    visibility: Visibility,
+    #[row(from_str)]
+    contribution_policy: ContributionPolicy,
+    #[row(from_str)]
+    default_branch: BranchName,
+    description: Option<String>,
+    created_at_secs: i64,
+}
 
-    Ok(HostedRepo {
-        did: RepoDid::new(did).map_err(|e| PortError::Corrupt(e.to_string()))?,
-        owner: AccountDid::new(owner).map_err(|e| PortError::Corrupt(e.to_string()))?,
-        rkey: RepoRkey::new(rkey).map_err(|e| PortError::Corrupt(e.to_string()))?,
-        name: RepoName::new(name).map_err(|e| PortError::Corrupt(e.to_string()))?,
-        object_format: fmt
-            .parse::<ObjectFormat>()
-            .map_err(|e| PortError::Corrupt(e.to_string()))?,
-        visibility: vis
-            .parse::<Visibility>()
-            .map_err(|e| PortError::Corrupt(e.to_string()))?,
-        contribution_policy: policy
-            .parse::<ContributionPolicy>()
-            .map_err(|e| PortError::Corrupt(e.to_string()))?,
-        default_branch: BranchName::new(branch).map_err(|e| PortError::Corrupt(e.to_string()))?,
-        description,
-        created_at_secs,
-    })
+impl From<HostedRepoRow> for HostedRepo {
+    fn from(row: HostedRepoRow) -> Self {
+        Self {
+            did: row.did,
+            owner: row.owner,
+            rkey: row.rkey,
+            name: row.name,
+            object_format: row.object_format,
+            visibility: row.visibility,
+            contribution_policy: row.contribution_policy,
+            default_branch: row.default_branch,
+            description: row.description,
+            created_at_secs: row.created_at_secs,
+        }
+    }
+}
+
+impl FromRow for HostedRepo {
+    fn from_row(row: &Row<'_>) -> Result<Self, PortError> {
+        HostedRepoRow::from_row(row).map(Self::from)
+    }
 }

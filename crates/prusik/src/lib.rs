@@ -19,6 +19,7 @@
 //!   and [`admin`] (`AdminArgs`, `run`)
 
 pub mod admin;
+mod bootstrap;
 pub mod cli;
 pub mod compute;
 pub mod http;

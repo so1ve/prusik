@@ -15,7 +15,8 @@ use prusik_ssh::{
 use tokio::net::TcpListener;
 use url::Url;
 
-use crate::cli::{SshHostArgs, run_dual_listeners, run_until_shutdown};
+use crate::bootstrap::{run_dual_listeners, run_until_shutdown};
+use crate::cli::SshHostArgs;
 use crate::http_proxy::serve_http_proxy;
 use crate::{HttpLimits, ReqwestHttpClient, SystemClock};
 
@@ -149,5 +150,6 @@ where
     }
 
     tracing::info!("prusik ssh-gateway stopped cleanly");
+
     Ok(())
 }

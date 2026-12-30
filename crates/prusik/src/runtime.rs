@@ -6,7 +6,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures::TryStreamExt;
-use prusik_ports::{BoxFuture, Clock, Entropy, HttpClient, HttpRequest, HttpResponse, PortError};
+use prusik_ports::{
+    Clock, Entropy, HttpClient, HttpRequest, HttpResponse, PortError, portable_async_trait,
+};
 use url::{Host, Url};
 
 /// Returns `true` if `ip` belongs to a non-public, loopback, link-local,
@@ -75,22 +77,25 @@ impl Error for BlockedDnsError {}
 
 struct GuardedResolver;
 
+async fn resolve_guarded(
+    name: reqwest::dns::Name,
+) -> Result<reqwest::dns::Addrs, Box<dyn Error + Send + Sync>> {
+    let host = name.as_str().to_owned();
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+    if resolved.is_empty() {
+        return Err(Box::<dyn Error + Send + Sync>::from(format!(
+            "{host} resolved to no addresses"
+        )));
+    }
+    if resolved.iter().any(|addr| is_blocked_ip(addr.ip())) {
+        return Err(Box::new(BlockedDnsError(host)));
+    }
+    Ok(Box::new(resolved.into_iter()) as reqwest::dns::Addrs)
+}
+
 impl reqwest::dns::Resolve for GuardedResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        Box::pin(async move {
-            let host = name.as_str().to_owned();
-            let resolved: Vec<SocketAddr> =
-                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
-            if resolved.is_empty() {
-                return Err(Box::<dyn Error + Send + Sync>::from(format!(
-                    "{host} resolved to no addresses"
-                )));
-            }
-            if resolved.iter().any(|addr| is_blocked_ip(addr.ip())) {
-                return Err(Box::new(BlockedDnsError(host)));
-            }
-            Ok(Box::new(resolved.into_iter()) as reqwest::dns::Addrs)
-        })
+        Box::pin(resolve_guarded(name))
     }
 }
 
@@ -169,47 +174,49 @@ fn map_reqwest_err(err: &reqwest::Error) -> PortError {
     }
 }
 
+#[portable_async_trait]
 impl HttpClient for ReqwestHttpClient {
-    fn execute<'a>(&'a self, req: HttpRequest) -> BoxFuture<'a, Result<HttpResponse, PortError>> {
-        let client = self.client.clone();
+    async fn execute(&self, req: HttpRequest) -> Result<HttpResponse, PortError> {
         let limit = req.max_response_bytes.unwrap_or(self.max_response_bytes);
-        let guard = self.block_private_addresses;
-        Box::pin(async move {
-            if !matches!(req.url.scheme(), "http" | "https") {
-                return Err(PortError::InvalidInput(format!(
-                    "unsupported URL scheme {:?}",
-                    req.url.scheme()
-                )));
-            }
-            if guard && let Some(host) = blocked_literal(&req.url) {
-                return Err(PortError::BlockedHost(host));
-            }
-            let mut builder = client.request(req.method, req.url).headers(req.headers);
-            if let Some(body) = req.body {
-                builder = builder.body(body);
-            }
-            let resp = builder.send().await.map_err(|e| map_reqwest_err(&e))?;
-            let status = resp.status();
-            let headers = resp.headers().clone();
-            if resp.content_length().is_some_and(|len| len > limit) {
-                return Err(PortError::TooLarge { limit });
-            }
-            let body = resp
-                .bytes_stream()
-                .map_err(|e| map_reqwest_err(&e))
-                .try_fold(Vec::new(), |mut acc, chunk| async move {
-                    if (acc.len() as u64).saturating_add(chunk.len() as u64) > limit {
-                        return Err(PortError::TooLarge { limit });
-                    }
-                    acc.extend_from_slice(&chunk);
-                    Ok(acc)
-                })
-                .await?;
-            Ok(HttpResponse {
-                status,
-                headers,
-                body: Bytes::from(body),
+        if !matches!(req.url.scheme(), "http" | "https") {
+            return Err(PortError::InvalidInput(format!(
+                "unsupported URL scheme {:?}",
+                req.url.scheme()
+            )));
+        }
+        if self.block_private_addresses
+            && let Some(host) = blocked_literal(&req.url)
+        {
+            return Err(PortError::BlockedHost(host));
+        }
+        let mut builder = self
+            .client
+            .request(req.method, req.url)
+            .headers(req.headers);
+        if let Some(body) = req.body {
+            builder = builder.body(body);
+        }
+        let resp = builder.send().await.map_err(|e| map_reqwest_err(&e))?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        if resp.content_length().is_some_and(|len| len > limit) {
+            return Err(PortError::TooLarge { limit });
+        }
+        let body = resp
+            .bytes_stream()
+            .map_err(|e| map_reqwest_err(&e))
+            .try_fold(Vec::new(), |mut acc, chunk| async move {
+                if (acc.len() as u64).saturating_add(chunk.len() as u64) > limit {
+                    return Err(PortError::TooLarge { limit });
+                }
+                acc.extend_from_slice(&chunk);
+                Ok(acc)
             })
+            .await?;
+        Ok(HttpResponse {
+            status,
+            headers,
+            body: Bytes::from(body),
         })
     }
 }

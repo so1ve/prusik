@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use http::StatusCode;
 use prusik_ports::{
-    BoxFuture, CompactionRequest, CompactionSummary, ComputeOffload, HeavyIngestRequest, PortError,
-    PreparedPackSummary, RemoteSyncRequest, RemoteSyncSummary,
+    CompactionRequest, CompactionSummary, ComputeOffload, HeavyIngestRequest, PortError,
+    PreparedPackSummary, RemoteSyncRequest, RemoteSyncSummary, portable_async_trait,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -101,26 +101,24 @@ impl HttpComputeOffload {
     }
 }
 
+#[portable_async_trait]
 impl ComputeOffload for HttpComputeOffload {
-    fn ingest_heavy_pack<'a>(
-        &'a self,
+    async fn ingest_heavy_pack(
+        &self,
         req: HeavyIngestRequest,
-    ) -> BoxFuture<'a, Result<PreparedPackSummary, PortError>> {
-        Box::pin(async move { self.post_json("_internal/compute/ingest-pack", &req).await })
+    ) -> Result<PreparedPackSummary, PortError> {
+        self.post_json("_internal/compute/ingest-pack", &req).await
     }
 
-    fn run_compaction<'a>(
-        &'a self,
-        req: CompactionRequest,
-    ) -> BoxFuture<'a, Result<CompactionSummary, PortError>> {
-        Box::pin(async move { self.post_json("_internal/compute/compact", &req).await })
+    async fn run_compaction(&self, req: CompactionRequest) -> Result<CompactionSummary, PortError> {
+        self.post_json("_internal/compute/compact", &req).await
     }
 
-    fn run_remote_sync<'a>(
-        &'a self,
+    async fn run_remote_sync(
+        &self,
         req: RemoteSyncRequest,
-    ) -> BoxFuture<'a, Result<RemoteSyncSummary, PortError>> {
-        Box::pin(async move { self.post_json("_internal/compute/remote-sync", &req).await })
+    ) -> Result<RemoteSyncSummary, PortError> {
+        self.post_json("_internal/compute/remote-sync", &req).await
     }
 }
 

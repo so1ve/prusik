@@ -130,6 +130,7 @@ pub async fn read_pkt_line<R: AsyncRead + Unpin>(
                     WireBridgeError::Io(err)
                 }
             })?;
+
             Ok(OwnedPktLine::Data(payload))
         }
     }
@@ -175,6 +176,7 @@ pub fn strip_http_service_preamble<'a>(
             "expected 0000 flush after Smart HTTP service preamble".to_owned(),
         ));
     }
+
     Ok(&body[second.1..])
 }
 
@@ -207,6 +209,7 @@ async fn stream_response_to_writer<W: AsyncWrite + Unpin>(
         writer.write_all(&chunk).await?;
     }
     writer.flush().await?;
+
     Ok(())
 }
 
@@ -227,7 +230,8 @@ where
     let mut advert_req =
         BackendHttpRequest::get(target.http_path("info/refs?service=git-upload-pack"));
     if protocol_v2 {
-        advert_req = advert_req.with_header(HeaderName::from_static("git-protocol"), "version=2");
+        advert_req =
+            advert_req.with_static_header(HeaderName::from_static("git-protocol"), "version=2");
     }
     let advert_resp = backend.git_http_request(actor, advert_req).await?;
     if !advert_resp.status.is_success() {
@@ -291,11 +295,11 @@ where
 
         let req =
             BackendHttpRequest::post(&post_path, BackendHttpBody::Bytes(Bytes::from(cmd_buf)))
-                .with_header(
+                .with_static_header(
                     header::CONTENT_TYPE,
                     "application/x-git-upload-pack-request",
                 )
-                .with_header(HeaderName::from_static("git-protocol"), "version=2");
+                .with_static_header(HeaderName::from_static("git-protocol"), "version=2");
         let resp = backend.git_http_request(actor, req).await?;
         if !resp.status.is_success() {
             return Err(map_http_status_error(resp.status, false));
@@ -492,7 +496,7 @@ where
         }
 
         let req = BackendHttpRequest::post(&post_path, BackendHttpBody::Bytes(Bytes::from(body)))
-            .with_header(
+            .with_static_header(
                 header::CONTENT_TYPE,
                 "application/x-git-upload-pack-request",
             );
@@ -669,7 +673,7 @@ where
             &post_path,
             BackendHttpBody::Bytes(Bytes::from(header_bytes)),
         )
-        .with_header(
+        .with_static_header(
             header::CONTENT_TYPE,
             "application/x-git-receive-pack-request",
         );
@@ -684,7 +688,7 @@ where
         }));
 
         let req = BackendHttpRequest::post(&post_path, BackendHttpBody::Stream(body_stream))
-            .with_header(
+            .with_static_header(
                 header::CONTENT_TYPE,
                 "application/x-git-receive-pack-request",
             );
@@ -795,7 +799,7 @@ where
         target.http_path("git-upload-archive"),
         BackendHttpBody::Bytes(Bytes::from(req_bytes)),
     )
-    .with_header(
+    .with_static_header(
         header::CONTENT_TYPE,
         "application/x-git-upload-archive-request",
     );
@@ -823,6 +827,7 @@ pub async fn write_raw_pkt_data<W: AsyncWrite + Unpin>(
     push_hex_len(&mut header, payload.len() + 4);
     writer.write_all(&header).await?;
     writer.write_all(payload).await?;
+
     Ok(())
 }
 

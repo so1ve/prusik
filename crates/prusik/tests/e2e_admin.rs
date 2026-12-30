@@ -11,7 +11,7 @@ use common::{LiveKnot, sign_jwt};
 use http::{StatusCode, header};
 use prusik::admin::{AdminArgs, AdminCommand, MemberCommand, UserCommand, run as run_admin};
 use prusik_atproto::K256Signer;
-use prusik_ports::{HttpClient, RegistryStore};
+use prusik_ports::HttpClient;
 use prusik_testutil::MockHttpClient;
 use prusik_types::{AccountDid, AdmissionPolicy, RepoDid};
 use serde_json::Value;
@@ -125,7 +125,7 @@ async fn admin_cli_full_lifecycle_against_live_server() {
     let jwt = sign_jwt(
         &admin_signer,
         admin_did.as_str(),
-        live.knot.service.knot_id().as_str(),
+        &live.knot_did,
         "org.tangled.temp.server.createInviteCode",
         "admin-inv-jwt-1",
     );
@@ -148,7 +148,15 @@ async fn admin_cli_full_lifecycle_against_live_server() {
     );
 
     // 3. member add + member remove.
-    assert!(!live.knot.registry.is_member(&bob_did).await.unwrap());
+    assert!(
+        !live
+            .knot
+            .service
+            .registry
+            .is_member(&bob_did)
+            .await
+            .unwrap()
+    );
     let add_out = run_admin(&admin_args(
         AdminCommand::Member {
             command: MemberCommand::Add {
@@ -161,7 +169,14 @@ async fn admin_cli_full_lifecycle_against_live_server() {
     .unwrap();
     assert!(add_out.contains(bob_did.as_str()));
     assert!(add_out.contains("org.tangled.knot.member"));
-    assert!(live.knot.registry.is_member(&bob_did).await.unwrap());
+    assert!(
+        live.knot
+            .service
+            .registry
+            .is_member(&bob_did)
+            .await
+            .unwrap()
+    );
 
     let admin_grant_err = run_admin(&admin_args(
         AdminCommand::Member {
@@ -189,10 +204,26 @@ async fn admin_cli_full_lifecycle_against_live_server() {
     .await
     .unwrap();
     assert!(remove_out.contains(bob_did.as_str()));
-    assert!(!live.knot.registry.is_member(&bob_did).await.unwrap());
+    assert!(
+        !live
+            .knot
+            .service
+            .registry
+            .is_member(&bob_did)
+            .await
+            .unwrap()
+    );
 
     // 4. user ban + user unban.
-    assert!(!live.knot.registry.is_blocked(&bob_did).await.unwrap());
+    assert!(
+        !live
+            .knot
+            .service
+            .registry
+            .is_blocked(&bob_did)
+            .await
+            .unwrap()
+    );
     let ban_out = run_admin(&admin_args(
         AdminCommand::User {
             command: UserCommand::Ban {
@@ -209,7 +240,14 @@ async fn admin_cli_full_lifecycle_against_live_server() {
         ban_json["uri"],
         format!("at://did:web:{KNOT_HOST}/org.tangled.knot.block/{bob_did}")
     );
-    assert!(live.knot.registry.is_blocked(&bob_did).await.unwrap());
+    assert!(
+        live.knot
+            .service
+            .registry
+            .is_blocked(&bob_did)
+            .await
+            .unwrap()
+    );
 
     let ban_admin_err = run_admin(&admin_args(
         AdminCommand::User {
@@ -238,7 +276,15 @@ async fn admin_cli_full_lifecycle_against_live_server() {
     .await
     .unwrap();
     assert!(unban_out.contains(bob_did.as_str()));
-    assert!(!live.knot.registry.is_blocked(&bob_did).await.unwrap());
+    assert!(
+        !live
+            .knot
+            .service
+            .registry
+            .is_blocked(&bob_did)
+            .await
+            .unwrap()
+    );
 
     // 5. repair-handover: missing repo -> 404 RepoNotFound; existing repo ->
     //    returns repo + records; sweep mode -> sweeping: true.
@@ -383,5 +429,5 @@ async fn admin_cli_full_lifecycle_against_live_server() {
     let stderr = String::from_utf8_lossy(&bin_err.stderr);
     assert!(stderr.contains("401") && stderr.contains("AuthenticationRequired"));
 
-    live.stop().await;
+    drop(live);
 }

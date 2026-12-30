@@ -636,7 +636,7 @@ async fn commit_graph_social_standing_private_ops_pack_retirement_and_disk_reloa
 }
 
 #[tokio::test]
-async fn m3_leases_import_handover_lfs_storage_and_atomic_compaction() {
+async fn leases_import_handover_lfs_storage_and_atomic_compaction() {
     let dir = tempfile::tempdir().unwrap();
     let store = SqliteRepoMetaStore::open(dir.path()).unwrap();
     let repo = sample_repo("did:plc:m3repo");

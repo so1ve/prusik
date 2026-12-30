@@ -31,7 +31,7 @@ pub use host_key::{HostKeySource, load_or_generate_host_key, write_secret_file};
 pub use identity::OwnerClaim;
 pub use proxy::TrustedProxies;
 use russh::keys::PrivateKey;
-use russh::server::{Config, Server as _};
+use russh::server::{Config, Server};
 use russh::{MethodKind, MethodSet, Preferred, SshId, compression, kex};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -114,6 +114,7 @@ fn build_russh_config(cfg: &SshServerConfig) -> Arc<Config> {
         compression: Cow::Borrowed(&[compression::NONE]),
         ..Preferred::DEFAULT
     };
+
     Arc::new(russh_cfg)
 }
 
@@ -191,5 +192,6 @@ pub async fn serve(
     drop(listener);
     tracker.close();
     let _ = tokio::time::timeout(drain_grace, tracker.wait()).await;
+
     Ok(())
 }

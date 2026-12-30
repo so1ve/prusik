@@ -48,6 +48,7 @@ impl TrustedProxies {
             };
             nets.push(net);
         }
+
         Ok(Self { nets })
     }
 
@@ -89,6 +90,7 @@ pub async fn read_v1(stream: &mut TcpStream) -> Result<Option<IpAddr>, Malformed
     tokio::time::timeout(HEADER_TIMEOUT, read)
         .await
         .map_err(|_| MalformedProxyHeader)??;
+
     parse_v1(&line)
 }
 
@@ -125,6 +127,7 @@ pub fn parse_v1(line: &[u8]) -> Result<Option<IpAddr>, MalformedProxyHeader> {
             if fields.next().is_some() {
                 return Err(MalformedProxyHeader);
             }
+
             Ok(Some(IpAddr::V4(src)))
         }
         (Some("PROXY"), Some("TCP6")) => {
@@ -147,6 +150,7 @@ pub fn parse_v1(line: &[u8]) -> Result<Option<IpAddr>, MalformedProxyHeader> {
             if fields.next().is_some() {
                 return Err(MalformedProxyHeader);
             }
+
             Ok(Some(IpAddr::V6(src).to_canonical()))
         }
         _ => Err(MalformedProxyHeader),

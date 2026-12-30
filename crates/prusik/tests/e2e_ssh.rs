@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Comprehensive end-to-end integration tests for Milestone 4 Wave 2:
+//! Comprehensive end-to-end SSH integration tests:
 //! - `InProcessSshBackend` (embedded `prusik serve --ssh-listen`)
 //! - `HttpSshBackend` (stateless `prusik ssh-gateway` -> live Axum `prusik
 //!   serve`)
@@ -23,7 +23,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use base64::Engine as _;
+use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use common::{LiveKnot, sign_jwt};
@@ -37,7 +37,7 @@ use prusik_git::{
     FLUSH_PKT, PktLine, parse_pkt_lines, write_data, write_delim, write_flush,
     write_line_truncated, write_str,
 };
-use prusik_ports::{FirehoseHub, HttpClient};
+use prusik_ports::HttpClient;
 use prusik_ssh::{
     HostKeySource, HttpSshBackend, InProcessSshBackend, SshBackend, SshServerConfig,
     TrustedProxies, load_or_generate_host_key, serve as serve_ssh,
@@ -202,7 +202,7 @@ impl SshE2eHarness {
 
         mock_http.set_handler(move |req| {
             // Serve Alice via DoH `_atproto.alice.example.test` TXT to test
-            // Wave 1's DNS handle resolution path end-to-end.
+            // the DNS handle resolution path end-to-end.
             if req.url.host_str() == Some("cloudflare-dns.com")
                 && req
                     .url
@@ -469,9 +469,7 @@ fn pkt_line(out: &mut Vec<u8>, text: &str) {
     write_line_truncated(out, text);
 }
 
-// ---------------------------------------------------------------------------
 // 1. Auth, shell greeting, unknown command, and indexer checks (both backends)
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn ssh_auth_greeting_and_indexer_rules_http_gateway() {
@@ -635,10 +633,8 @@ async fn ssh_auth_greeting_and_indexer_rules_http_gateway() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // 2. Git wire transfer matrix (push, delete, v2 fetch, stateful v1 fetch,
 //    archive, git@ private/public ACLs) — HttpGateway
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn ssh_git_wire_transfer_matrix_http_gateway() {
@@ -963,9 +959,7 @@ async fn ssh_git_wire_transfer_matrix_http_gateway() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // 3. Pure SSH `git-lfs-transfer` v1 (upload, verify, download, ACL masking)
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn ssh_lfs_transfer_v1_http_gateway() {
@@ -1178,9 +1172,7 @@ fn split_pkt_turns(raw: &[u8]) -> Vec<Vec<PktItem>> {
     turns
 }
 
-// ---------------------------------------------------------------------------
 // 4. Focused `InProcessSshBackend` parity smoke test (no gateway secret)
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn ssh_in_process_backend_parity_smoke() {
@@ -1190,7 +1182,7 @@ async fn ssh_in_process_backend_parity_smoke() {
         ObjectFormat::Sha1,
     )
     .await;
-    assert_eq!(h.knot.service.config().ssh_gateway_secret, None);
+    assert_eq!(h.knot.service.config.ssh_gateway_secret, None);
 
     let pub_did = h.create_repo("inproc-pub", false, "inproc-pub-1").await;
     let priv_did = h.create_repo("inproc-priv", true, "inproc-priv-1").await;
@@ -1307,9 +1299,7 @@ async fn ssh_in_process_backend_parity_smoke() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // 5. PROXY protocol v1 trust enforcement
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn ssh_proxy_protocol_v1_accepted_only_from_trusted_peers_and_rejects_malformed() {
@@ -1381,9 +1371,7 @@ async fn ssh_proxy_protocol_v1_accepted_only_from_trusted_peers_and_rejects_malf
     );
 }
 
-// ---------------------------------------------------------------------------
-// 5. Topology B HTTP/1.1 + HTTP/2 + `subscribeRepos` WebSocket reverse proxy
-// ---------------------------------------------------------------------------
+// 6. Topology B HTTP/1.1 + HTTP/2 + `subscribeRepos` WebSocket reverse proxy
 
 #[tokio::test]
 async fn topology_b_http_and_websocket_reverse_proxy_forwards_knot_and_firehose() {
@@ -1413,6 +1401,7 @@ async fn topology_b_http_and_websocket_reverse_proxy_forwards_knot_and_firehose(
     let f1 = identity_frame(0, repo_did.as_str(), "2026-01-01T00:00:01Z").unwrap();
     assert_eq!(
         h.knot
+            .service
             .firehose
             .deliver_public_frame(&repo_did, &rev1, Bytes::from(f1))
             .await
@@ -1472,6 +1461,7 @@ async fn topology_b_http_and_websocket_reverse_proxy_forwards_knot_and_firehose(
     let f2 = identity_frame(0, repo_did.as_str(), "2026-01-01T00:00:02Z").unwrap();
     assert_eq!(
         h.knot
+            .service
             .firehose
             .deliver_public_frame(&repo_did, &rev2, Bytes::from(f2))
             .await
@@ -1507,9 +1497,7 @@ async fn topology_b_http_and_websocket_reverse_proxy_forwards_knot_and_firehose(
         .unwrap();
 }
 
-// ---------------------------------------------------------------------------
-// 6. Real `git` CLI + `ssh` CLI over loopback against HttpGateway
-// ---------------------------------------------------------------------------
+// 7. Real `git` CLI + `ssh` CLI over loopback against HttpGateway
 
 fn ssh_binary_available() -> bool {
     Command::new("ssh")
@@ -1756,9 +1744,7 @@ async fn real_git_and_openssh_cli_end_to_end_http_gateway() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 7. SHA-256 repository push + protocol v2 fetch over SSH
-// ---------------------------------------------------------------------------
+// 8. SHA-256 repository push + protocol v2 fetch over SSH
 
 #[tokio::test]
 async fn ssh_sha256_repository_push_and_v2_fetch_end_to_end() {

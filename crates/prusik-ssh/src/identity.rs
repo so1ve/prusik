@@ -122,6 +122,7 @@ impl IdentityKeyResolver {
     ) -> Result<(ResolvedIdentity, Vec<SshPublicKey>), AtprotoError> {
         let identity = self.resolve_identity(claim).await?;
         let keys = self.keys_for_identity(&identity).await?;
+
         Ok((identity, keys))
     }
 
@@ -167,7 +168,7 @@ impl IdentityKeyResolver {
 
 #[cfg(test)]
 mod tests {
-    use base64::Engine as _;
+    use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
     use prusik_atproto::K256Signer;
     use prusik_testutil::{ManualClock, MockHttpClient, ok_json_response};

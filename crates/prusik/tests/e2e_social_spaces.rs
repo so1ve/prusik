@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
-//! Milestone 3 end-to-end native integration tests:
-//! 1. Disk-backed SQLite M3 tables, atomic `apply_compaction`,
-//!    `refs/tngl/keep/*` retention, and expired retired-pack GC from LocalFS
-//!    object storage.
+//! End-to-end native integration tests for compaction, private spaces,
+//! governance, import/fork, handover, and stateless compute:
+//! 1. Disk-backed SQLite compaction, `refs/tngl/keep/*` retention, and expired
+//!    retired-pack GC from LocalFS object storage.
 //! 2. Private spaces (`listSpaces`, `listRepoOps`, `refreshLease`,
 //!    `registerNotify` live HTTP `confirmNotify` handshake + outbound
 //!    `notifyWrite` webhook + zero public Firehose leakage).
@@ -20,7 +20,7 @@
 
 mod common;
 
-use std::io::Write as _;
+use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
@@ -28,34 +28,43 @@ use axum::Router;
 use axum::extract::Request;
 use axum::response::IntoResponse;
 use axum::routing::post;
-use base64::Engine as _;
+use base64::Engine;
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD};
-use common::{HybridHttpClient, LiveKnot, core_post, now_secs, sign_jwt as common_sign_jwt};
+use bytes::Bytes;
+use common::{LiveKnot, now_secs, sign_jwt as common_sign_jwt};
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use http::{StatusCode, header};
+use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use prusik::compute::server::{
     HEADER_LIMITS, HEADER_OBJECT_FORMAT, HEADER_REPO_DID, HEADER_SNAPSHOT_KEY,
 };
 use prusik::{
     ComputeServerState, HttpComputeOffload, HttpLimits, NativeKnot, ObjectStoreAdapter, OsEntropy,
-    SqliteFirehoseHub, SqliteRegistryStore, SqliteRepoMetaStore, SystemClock, compute_router,
+    ReqwestHttpClient, SqliteFirehoseHub, SqliteRegistryStore, SqliteRepoMetaStore, SystemClock,
+    compute_router,
 };
 use prusik_atproto::{K256Signer, mint_service_jwt};
-use prusik_core::{KnotConfig, KnotPorts, KnotService};
+use prusik_core::domain::compute::run_compaction;
+use prusik_core::transport::transfer::{
+    commit_streaming_receive_pack, prepare_streaming_receive_pack,
+};
+use prusik_core::{CoreRequest, KnotConfig, KnotPorts, KnotService};
 use prusik_git::{
     CompactionPolicy, PackObjectReader, ingest_pack, pack_object_key, write_flush, write_str,
 };
 use prusik_ports::{
     Clock, ComputeOffload, Entropy, FirehoseHub, FirehoseReplay, GitMetaReader, HttpClient,
-    ObjectStore, OffloadedReceivePackResult, PackMeta, PackState, PushCommitTx, PutOptions,
-    RefUpdate, RegistryStore, RemoteSyncAuth, RemoteSyncRequest, RepoMetaStore, Signer,
+    HttpRequest, HttpResponse, ObjectStore, OffloadedReceivePackResult, PackMeta, PackState,
+    PortError, PushCommitTx, PutOptions, RefUpdate, RegistryStore, RemoteSyncAuth,
+    RemoteSyncRequest, RepoMetaStore, Signer, portable_async_trait,
 };
 use prusik_testutil::git_fixtures::{
     build_receive_pack_body as build_rp_body, build_thin_ref_delta_pack, compute_object_oid,
     make_commit, make_tree,
 };
-use prusik_testutil::{encode_copy_insert_delta, unpack_pack, write_pack_from_objects};
+use prusik_testutil::{
+    MockHttpClient, encode_copy_insert_delta, unpack_pack, write_pack_from_objects,
+};
 use prusik_types::{
     AccountDid, AdmissionPolicy, BranchName, ObjectFormat, ObjectKind, Oid, PackLimits, RefName,
     RefTransition, RepoDid, ServiceDid, StorageQuota,
@@ -64,13 +73,65 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use url::Url;
 
+fn core_post(path: impl Into<String>, body: impl Into<Bytes>, bearer: Option<&str>) -> CoreRequest {
+    let mut headers = HeaderMap::new();
+    if let Some(token) = bearer {
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+    }
+
+    CoreRequest {
+        method: Method::POST,
+        path: path.into(),
+        query: None,
+        headers,
+        body: body.into(),
+    }
+}
+
+/// Hybrid HTTP client: serves registered DID docs via [`MockHttpClient`] while
+/// forwarding real loopback HTTP requests through [`ReqwestHttpClient`].
+struct HybridHttpClient {
+    did_mock: MockHttpClient,
+    reqwest: ReqwestHttpClient,
+}
+
+impl HybridHttpClient {
+    fn new() -> Self {
+        let reqwest = ReqwestHttpClient::new(HttpLimits {
+            block_private_addresses: false,
+            ..HttpLimits::default()
+        })
+        .unwrap();
+        Self {
+            did_mock: MockHttpClient::new(),
+            reqwest,
+        }
+    }
+
+    fn register_did(&self, did: &str, signer: &K256Signer, pds_endpoint: Option<&str>) {
+        self.did_mock
+            .register_did_actor(did, did, &signer.multikey(), pds_endpoint, None);
+    }
+}
+
+#[portable_async_trait]
+impl HttpClient for HybridHttpClient {
+    async fn execute(&self, req: HttpRequest) -> Result<HttpResponse, PortError> {
+        if let Some(resp) = self.did_mock.resolve_did_doc(&req) {
+            return Ok(resp);
+        }
+        self.reqwest.execute(req).await
+    }
+}
+
 struct TestServer {
-    _live: LiveKnot,
-    addr: SocketAddr,
+    live: LiveKnot,
     base_url: Url,
     knot_did: String,
-    meta: Arc<SqliteRepoMetaStore>,
-    firehose: Arc<SqliteFirehoseHub>,
+    meta: Arc<dyn RepoMetaStore>,
     signer: Arc<K256Signer>,
 }
 
@@ -81,6 +142,7 @@ async fn spawn_test_knot(
     configure: impl FnOnce(&mut KnotConfig),
     compute_secret: Option<String>,
 ) -> TestServer {
+    let saved_signer = Arc::new(signer.clone());
     let live = LiveKnot::start(
         hostname,
         signer,
@@ -93,20 +155,16 @@ async fn spawn_test_knot(
         Some(64 * 1024 * 1024),
     )
     .await;
-    let addr = live.addr;
     let base_url = live.base_url.clone();
     let knot_did = live.knot_did.clone();
-    let meta = Arc::clone(&live.knot.meta);
-    let firehose = Arc::clone(&live.knot.firehose);
-    let signer = Arc::clone(&live.knot.signer);
+    let meta = Arc::clone(&live.knot.service.meta);
+
     TestServer {
-        _live: live,
-        addr,
+        live,
         base_url,
         knot_did,
         meta,
-        firehose,
-        signer,
+        signer: saved_signer,
     }
 }
 
@@ -168,12 +226,10 @@ async fn push_commit_http(client: &reqwest::Client, base_url: &Url, spec: &PushR
     );
 }
 
-// ---------------------------------------------------------------------------
-// 1. Disk-backed SQLite M3 compaction + LocalFS retired-pack GC
-// ---------------------------------------------------------------------------
+// 1. Disk-backed SQLite compaction + LocalFS retired-pack GC
 
 #[tokio::test]
-async fn e2e_m3_sqlite_compaction_preserves_keep_refs_and_gcs_retired_packs_from_disk() {
+async fn e2e_sqlite_compaction_preserves_keep_refs_and_gcs_retired_packs_from_disk() {
     let dir = tempfile::tempdir().unwrap();
     let admin = AccountDid::new("did:plc:alice").unwrap();
     let mut config = KnotConfig::new(
@@ -207,8 +263,12 @@ async fn e2e_m3_sqlite_compaction_preserves_keep_refs_and_gcs_retired_packs_from
         description: None,
         created_at_secs: now_secs(),
     };
-    knot.meta.create_repo(repo.clone()).await.unwrap();
-    knot.registry.register_repo(repo.clone()).await.unwrap();
+    knot.service.meta.create_repo(repo.clone()).await.unwrap();
+    knot.service
+        .registry
+        .register_repo(repo.clone())
+        .await
+        .unwrap();
 
     let fmt = ObjectFormat::Sha1;
     // Pack 1 (L0): initial commit + unreachable orphaned commit/blob.
@@ -240,7 +300,8 @@ async fn e2e_m3_sqlite_compaction_preserves_keep_refs_and_gcs_retired_packs_from
     )
     .await
     .unwrap();
-    knot.objects
+    knot.service
+        .objects
         .put(
             &pack_object_key(&repo.did, "l0-1"),
             ing1.pack_bytes.clone(),
@@ -248,7 +309,8 @@ async fn e2e_m3_sqlite_compaction_preserves_keep_refs_and_gcs_retired_packs_from
         )
         .await
         .unwrap();
-    knot.meta
+    knot.service
+        .meta
         .commit_push(
             &repo.did,
             PushCommitTx {
@@ -301,7 +363,8 @@ async fn e2e_m3_sqlite_compaction_preserves_keep_refs_and_gcs_retired_packs_from
     )
     .await
     .unwrap();
-    knot.objects
+    knot.service
+        .objects
         .put(
             &pack_object_key(&repo.did, "l0-2"),
             ing2.pack_bytes.clone(),
@@ -309,7 +372,8 @@ async fn e2e_m3_sqlite_compaction_preserves_keep_refs_and_gcs_retired_packs_from
         )
         .await
         .unwrap();
-    knot.meta
+    knot.service
+        .meta
         .commit_push(
             &repo.did,
             PushCommitTx {
@@ -340,7 +404,7 @@ async fn e2e_m3_sqlite_compaction_preserves_keep_refs_and_gcs_retired_packs_from
     // Background compaction merges both L0 packs into 1 L1 pack and marks L0s
     // retiring.
     assert_eq!(knot.sweep_compactions().await, 1);
-    let packs_after = knot.meta.list_packs(&repo.did).await.unwrap();
+    let packs_after = knot.service.meta.list_packs(&repo.did).await.unwrap();
     assert_eq!(packs_after.len(), 3);
     assert_eq!(
         packs_after
@@ -353,28 +417,33 @@ async fn e2e_m3_sqlite_compaction_preserves_keep_refs_and_gcs_retired_packs_from
     // Retired-pack GC deletes expired L0 `.pack` files from LocalFS & SQLite.
     assert_eq!(knot.sweep_retired_packs().await, 2);
     assert!(
-        knot.objects
+        knot.service
+            .objects
             .head(&pack_object_key(&repo.did, "l0-1"))
             .await
             .unwrap()
             .is_none()
     );
     assert!(
-        knot.objects
+        knot.service
+            .objects
             .head(&pack_object_key(&repo.did, "l0-2"))
             .await
             .unwrap()
             .is_none()
     );
-    assert_eq!(knot.meta.list_packs(&repo.did).await.unwrap().len(), 1);
+    assert_eq!(
+        knot.service.meta.list_packs(&repo.did).await.unwrap().len(),
+        1
+    );
 
     // Surviving branch + `refs/tngl/keep/pr-1` objects read back cleanly;
     // unreachable orphan is gone.
     let reader = PackObjectReader::new(
         repo.did.clone(),
         fmt,
-        Arc::clone(&knot.meta) as Arc<dyn GitMetaReader>,
-        Arc::clone(&knot.objects) as Arc<dyn ObjectStore>,
+        Arc::clone(&knot.service.meta) as Arc<dyn GitMetaReader>,
+        Arc::clone(&knot.service.objects),
         PackLimits::native_default(),
     );
     assert_eq!(
@@ -400,13 +469,11 @@ async fn e2e_m3_sqlite_compaction_preserves_keep_refs_and_gcs_retired_packs_from
     assert!(reader.read(&orphan_b_oid, 4096).await.unwrap().is_none());
 }
 
-// ---------------------------------------------------------------------------
 // 2. Private spaces, leases, registerNotify confirm handshake + outbound
 //    webhook
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn e2e_m3_private_space_leases_notify_handshake_and_outbound_webhook() {
+async fn e2e_private_space_leases_notify_handshake_and_outbound_webhook() {
     let http = Arc::new(HybridHttpClient::new());
     let alice_did = "did:plc:spacealice";
     let alice_signer = K256Signer::from_slice(&[21u8; 32]).unwrap();
@@ -620,7 +687,10 @@ async fn e2e_m3_private_space_leases_notify_handshake_and_outbound_webhook() {
     assert_eq!(ticket_resp.status(), StatusCode::OK);
 
     // Verify zero frames leaked onto public FirehoseHub.
-    assert_eq!(knot.firehose.latest_seq().await.unwrap(), 0);
+    assert_eq!(
+        knot.live.knot.firehose_replay().latest_seq().await.unwrap(),
+        0
+    );
 
     // Verify outbound `notifyWrite` webhook arrived at the live indexer server.
     let hooks = received_webhooks.lock().unwrap().clone();
@@ -676,12 +746,10 @@ async fn e2e_m3_private_space_leases_notify_handshake_and_outbound_webhook() {
     idx_task.abort();
 }
 
-// ---------------------------------------------------------------------------
 // 3. Governance, credentials, invite codes, blocklist & storage quota
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn e2e_m3_governance_credentials_invites_blocklist_and_quota() {
+async fn e2e_governance_credentials_invites_blocklist_and_quota() {
     let http = Arc::new(HybridHttpClient::new());
     let admin_did = "did:plc:govadmin";
     let admin_signer = K256Signer::from_slice(&[31u8; 32]).unwrap();
@@ -983,12 +1051,10 @@ async fn e2e_m3_governance_credentials_invites_blocklist_and_quota() {
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
 }
 
-// ---------------------------------------------------------------------------
 // 4. Local Fork + Real Loopback HTTP Remote Git Import + getImportStatus
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn e2e_m3_local_fork_and_real_http_remote_git_import() {
+async fn e2e_local_fork_and_real_http_remote_git_import() {
     let http = Arc::new(HybridHttpClient::new());
     let alice_did = "did:plc:forkalice";
     let alice_signer = K256Signer::from_slice(&[41u8; 32]).unwrap();
@@ -1109,7 +1175,7 @@ async fn e2e_m3_local_fork_and_real_http_remote_git_import() {
         "create-import",
         &alice_signer,
     );
-    let import_url = format!("http://{}/{src_did}", knot.addr);
+    let import_url = format!("{}{src_did}", knot.base_url);
     let import_resp = client
         .post(format!("{}xrpc/org.tangled.repo.createRepo", knot.base_url))
         .bearer_auth(&import_jwt)
@@ -1155,12 +1221,10 @@ async fn e2e_m3_local_fork_and_real_http_remote_git_import() {
     assert_eq!(imported_blob.bytes().await.unwrap().as_ref(), readme);
 }
 
-// ---------------------------------------------------------------------------
 // 5. Two-node Handover (`handoverRepo` -> signed `ackHandover`)
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn e2e_m3_two_node_handover_and_signature_verification() {
+async fn e2e_two_node_handover_and_signature_verification() {
     let shared_http = Arc::new(HybridHttpClient::new());
     let admin_did = "did:plc:hoadmin";
     let admin_signer = K256Signer::from_slice(&[51u8; 32]).unwrap();
@@ -1316,9 +1380,7 @@ async fn e2e_m3_two_node_handover_and_signature_verification() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // 6. Stateless compute metadata closure (decomposed into focused tests)
-// ---------------------------------------------------------------------------
 
 struct StatelessComputeFixture {
     secret: String,
@@ -1417,7 +1479,7 @@ impl StatelessComputeFixture {
         let create_jwt = mint_service_jwt(
             &alice_signer,
             alice.as_str(),
-            primary_inline.knot_id().as_str(),
+            primary_inline.knot_id.as_str(),
             "org.tangled.repo.createRepo",
             "stateless-create-1",
             now_secs(),
@@ -1724,7 +1786,9 @@ async fn stateless_compute_compaction_preserves_keep_refs_and_prunes_orphans() {
         .await
         .unwrap();
 
-    let comp_summary = f.primary_offload.run_compaction(&f.repo_did).await.unwrap();
+    let comp_summary = run_compaction(&f.primary_offload, &f.repo_did)
+        .await
+        .unwrap();
     let l1_id = comp_summary
         .new_pack_id
         .clone()
@@ -1774,20 +1838,23 @@ async fn stateless_compute_streaming_receive_pack_handles_gzip_errors_and_cas_re
     let f = StatelessComputeFixture::start().await;
     let (c3_oid, derived_inline_oid, _derived_inline_blob, derived_r2_oid, derived_r2_blob) =
         f.push_thin_delta_commit().await;
-    f.primary_offload.run_compaction(&f.repo_did).await.unwrap();
+    run_compaction(&f.primary_offload, &f.repo_did)
+        .await
+        .unwrap();
 
     let fmt = ObjectFormat::Sha1;
 
     // 1. Unauthorized prepare rejects without staging snapshot.
-    let unauth_prep = f
-        .primary_offload
-        .prepare_streaming_receive_pack(core_post(
+    let unauth_prep = prepare_streaming_receive_pack(
+        &f.primary_offload,
+        core_post(
             format!("/{}/git-receive-pack", f.repo_did_str),
             Vec::new(),
             None,
-        ))
-        .await
-        .unwrap_err();
+        ),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(unauth_prep.status, StatusCode::UNAUTHORIZED);
     assert!(
         f.shared_objects
@@ -1806,9 +1873,7 @@ async fn stateless_compute_streaming_receive_pack_handles_gzip_errors_and_cas_re
             Some(&f.push_jwt),
         )
     };
-    let plan = f
-        .primary_offload
-        .prepare_streaming_receive_pack(auth_stream_req())
+    let plan = prepare_streaming_receive_pack(&f.primary_offload, auth_stream_req())
         .await
         .unwrap();
     assert_eq!(plan.repo_did, f.repo_did);
@@ -1942,10 +2007,9 @@ async fn stateless_compute_streaming_receive_pack_handles_gzip_errors_and_cas_re
         .await
         .unwrap();
 
-    let commit_resp = f
-        .primary_offload
-        .commit_streaming_receive_pack(auth_stream_req(), offloaded.clone())
-        .await;
+    let commit_resp =
+        commit_streaming_receive_pack(&f.primary_offload, auth_stream_req(), offloaded.clone())
+            .await;
     assert_eq!(commit_resp.status, StatusCode::OK);
     let commit_body = String::from_utf8_lossy(commit_resp.body.as_bytes().unwrap());
     assert!(commit_body.contains("unpack ok"));
@@ -1975,10 +2039,8 @@ async fn stateless_compute_streaming_receive_pack_handles_gzip_errors_and_cas_re
 
     // 7. Replaying stale c3 -> c4 offloaded result fails safely with CAS ng
     //    without deleting the already-committed live pack.
-    let cas_resp = f
-        .primary_offload
-        .commit_streaming_receive_pack(auth_stream_req(), offloaded)
-        .await;
+    let cas_resp =
+        commit_streaming_receive_pack(&f.primary_offload, auth_stream_req(), offloaded).await;
     assert_eq!(cas_resp.status, StatusCode::OK);
     assert!(
         String::from_utf8_lossy(cas_resp.body.as_bytes().unwrap()).contains("ng refs/heads/main")
@@ -2020,28 +2082,16 @@ async fn stateless_compute_remote_sync_fetches_from_live_knot_and_persists_pack(
     .await;
 
     let http = reqwest::Client::new();
-    let create_jwt = sign_jwt(
-        origin_owner.as_str(),
-        &origin_srv.knot_did,
-        "org.tangled.repo.createRepo",
-        "rs-create",
-        &origin_owner_signer,
-    );
-    let create_resp = http
-        .post(format!(
-            "{}xrpc/org.tangled.repo.createRepo",
-            origin_srv.base_url
-        ))
-        .bearer_auth(&create_jwt)
-        .json(&json!({ "name": "upstream-repo", "private": false }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(create_resp.status(), StatusCode::OK);
-    let origin_repo_did = create_resp.json::<Value>().await.unwrap()["did"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let origin_repo_did = origin_srv
+        .live
+        .create_repo(
+            &origin_owner,
+            &origin_owner_signer,
+            "upstream-repo",
+            false,
+            "rs-create",
+        )
+        .await;
 
     let fmt = ObjectFormat::Sha1;
     let blob = b"upstream content synced via /_internal/compute/remote-sync\n";

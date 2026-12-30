@@ -18,6 +18,7 @@ prusik-atproto.workspace = true
 prusik-core.workspace = true
 prusik-git.workspace = true
 prusik-ports.workspace = true
+prusik-protocol.workspace = true
 prusik-types.workspace = true
 reqwest.workspace = true
 russh.workspace = true

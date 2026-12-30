@@ -129,6 +129,7 @@ pub fn parse_repo_path(raw: &str) -> Option<RepoPathTarget> {
             }
             let owner = OwnerClaim::parse(owner_raw)?;
             let _ = ClonePath::parse(name_raw)?;
+
             Some(RepoPathTarget {
                 seg1: owner.as_str().to_owned(),
                 seg2: Some(name_raw.to_owned()),
@@ -137,6 +138,7 @@ pub fn parse_repo_path(raw: &str) -> Option<RepoPathTarget> {
         None => {
             // Exact RepoDid only — do NOT strip `.git`.
             let did = RepoDid::new(path).ok()?;
+
             Some(RepoPathTarget {
                 seg1: did.into_string(),
                 seg2: None,

@@ -2,13 +2,16 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use prusik_ports::{BoxFuture, Clock, FirehoseFrame, FirehoseHub, FirehoseReplay, PortError};
+use prusik_macros::FromRow;
+use prusik_ports::{
+    Clock, FirehoseFrame, FirehoseHub, FirehoseReplay, PortError, portable_async_trait,
+};
 use prusik_types::{RepoDid, Tid};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 use tokio::sync::broadcast;
 
 use crate::SystemClock;
-use crate::storage::sqlite_util::{map_sql, open_sqlite, spawn_db};
+use crate::storage::sqlite_util::{SqliteExt, map_sql, open_sqlite, spawn_db};
 
 const DEFAULT_RETENTION_SECS: i64 = 72 * 60 * 60;
 const BROADCAST_CAPACITY: usize = 1024;
@@ -67,149 +70,118 @@ impl SqliteFirehoseHub {
     }
 }
 
+#[derive(FromRow)]
+struct FirehoseFrameRow {
+    seq: i64,
+    #[row(from_str)]
+    repo_did: RepoDid,
+    #[row(from_str)]
+    rev: Tid,
+    #[row(bytes)]
+    bytes: Bytes,
+}
+
+impl From<FirehoseFrameRow> for FirehoseFrame {
+    fn from(row: FirehoseFrameRow) -> Self {
+        Self {
+            seq: row.seq,
+            repo_did: row.repo_did,
+            rev: row.rev,
+            bytes: row.bytes,
+        }
+    }
+}
+
+#[portable_async_trait]
 impl FirehoseHub for SqliteFirehoseHub {
-    fn deliver_public_frame<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        rev: &'a Tid,
+    async fn deliver_public_frame(
+        &self,
+        repo: &RepoDid,
+        rev: &Tid,
         frame: Bytes,
-    ) -> BoxFuture<'a, Result<i64, PortError>> {
+    ) -> Result<i64, PortError> {
         let conn = Arc::clone(&self.conn);
         let tx_chan = self.tx.clone();
         let retention = self.retention_secs;
         let repo = repo.clone();
         let rev = *rev;
-        Box::pin(async move {
-            spawn_db(conn, move |conn| {
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(map_sql)?;
-                if let Some(existing) = tx
-                    .query_row(
-                        "SELECT seq FROM firehose_frames WHERE repo_did = ?1 AND rev = ?2",
-                        params![repo.as_str(), rev.as_str()],
-                        |row| row.get::<_, i64>(0),
-                    )
-                    .optional()
-                    .map_err(map_sql)?
-                {
-                    return Ok(existing);
-                }
-
-                let now = SystemClock.now_unix_seconds();
-                tx.execute(
-                    "INSERT INTO firehose_frames (repo_did, rev, bytes, created_at) VALUES (?1, ?2, ?3, ?4)",
-                    params![repo.as_str(), rev.as_str(), frame.as_ref(), now],
-                )
+        spawn_db(conn, move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql)?;
-                let seq = tx.last_insert_rowid();
-                tx.execute(
-                    "INSERT INTO firehose_meta (id, latest_seq) VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET latest_seq = MAX(latest_seq, excluded.latest_seq)",
-                    params![seq],
-                )
-                .map_err(map_sql)?;
+            if let Some(existing) = tx.fetch_opt::<i64>(
+                "SELECT seq FROM firehose_frames WHERE repo_did = ?1 AND rev = ?2",
+                params![repo.as_str(), rev.as_str()],
+            )? {
+                return Ok(existing);
+            }
 
-                let cutoff = now.saturating_sub(retention);
-                tx.execute(
-                    "DELETE FROM firehose_frames WHERE created_at < ?1",
-                    params![cutoff],
-                )
-                .map_err(map_sql)?;
-                tx.commit().map_err(map_sql)?;
+            let now = SystemClock.now_unix_seconds();
+            tx.exec(
+                "INSERT INTO firehose_frames (repo_did, rev, bytes, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![repo.as_str(), rev.as_str(), frame.as_ref(), now],
+            )?;
+            let seq = tx.last_insert_rowid();
+            tx.exec(
+                "INSERT INTO firehose_meta (id, latest_seq) VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET latest_seq = MAX(latest_seq, excluded.latest_seq)",
+                params![seq],
+            )?;
 
-                // Broadcast while still holding the serialized SQLite mutex so live
-                // subscribers always observe strictly monotonic `seq` ordering.
-                let _ = tx_chan.send(FirehoseFrame {
-                    seq,
-                    repo_did: repo,
-                    rev,
-                    bytes: frame,
-                });
-                Ok(seq)
-            })
-            .await
+            let cutoff = now.saturating_sub(retention);
+            tx.exec(
+                "DELETE FROM firehose_frames WHERE created_at < ?1",
+                params![cutoff],
+            )?;
+            tx.commit().map_err(map_sql)?;
+
+            // Broadcast while still holding the serialized SQLite mutex so live
+            // subscribers always observe strictly monotonic `seq` ordering.
+            let _ = tx_chan.send(FirehoseFrame {
+                seq,
+                repo_did: repo,
+                rev,
+                bytes: frame,
+            });
+            Ok(seq)
         })
+        .await
     }
 }
 
+#[portable_async_trait]
 impl FirehoseReplay for SqliteFirehoseHub {
-    fn latest_seq<'a>(&'a self) -> BoxFuture<'a, Result<i64, PortError>> {
-        let conn = Arc::clone(&self.conn);
-        Box::pin(async move {
-            spawn_db(conn, |conn| {
-                let from_meta: i64 = conn
-                    .query_row(
-                        "SELECT latest_seq FROM firehose_meta WHERE id = 1",
-                        [],
-                        |row| row.get::<_, i64>(0),
-                    )
-                    .optional()
-                    .map_err(map_sql)?
-                    .unwrap_or(0);
-                let from_frames: i64 = conn
-                    .query_row(
-                        "SELECT COALESCE(MAX(seq), 0) FROM firehose_frames",
-                        [],
-                        |row| row.get::<_, i64>(0),
-                    )
-                    .map_err(map_sql)?;
-                Ok(from_meta.max(from_frames))
-            })
-            .await
+    async fn latest_seq(&self) -> Result<i64, PortError> {
+        spawn_db(Arc::clone(&self.conn), |conn| {
+            let from_meta = conn
+                .fetch_opt::<i64>("SELECT latest_seq FROM firehose_meta WHERE id = 1", [])?
+                .unwrap_or(0);
+            let from_frames =
+                conn.fetch_one::<i64>("SELECT COALESCE(MAX(seq), 0) FROM firehose_frames", [])?;
+            Ok(from_meta.max(from_frames))
         })
+        .await
     }
 
-    fn oldest_seq<'a>(&'a self) -> BoxFuture<'a, Result<Option<i64>, PortError>> {
-        let conn = Arc::clone(&self.conn);
-        Box::pin(async move {
-            spawn_db(conn, |conn| {
-                conn.query_row("SELECT MIN(seq) FROM firehose_frames", [], |row| {
-                    row.get::<_, Option<i64>>(0)
-                })
-                .map_err(map_sql)
-            })
-            .await
+    async fn oldest_seq(&self) -> Result<Option<i64>, PortError> {
+        spawn_db(Arc::clone(&self.conn), |conn| {
+            conn.fetch_one::<Option<i64>>("SELECT MIN(seq) FROM firehose_frames", [])
         })
+        .await
     }
 
-    fn replay_frames<'a>(
-        &'a self,
+    async fn replay_frames(
+        &self,
         after_seq: i64,
         limit: u32,
-    ) -> BoxFuture<'a, Result<Vec<FirehoseFrame>, PortError>> {
-        let conn = Arc::clone(&self.conn);
-        Box::pin(async move {
-            spawn_db(conn, move |conn| {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT seq, repo_did, rev, bytes FROM firehose_frames WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
-                    )
-                    .map_err(map_sql)?;
-                let rows = stmt
-                    .query_map(params![after_seq, i64::from(limit)], |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                            row.get::<_, Vec<u8>>(3)?,
-                        ))
-                    })
-                    .map_err(map_sql)?;
-                let mut out = Vec::new();
-                for item in rows {
-                    let (seq, repo_str, rev_str, bytes) = item.map_err(map_sql)?;
-                    out.push(FirehoseFrame {
-                        seq,
-                        repo_did: RepoDid::new(repo_str)
-                            .map_err(|e| PortError::Corrupt(e.to_string()))?,
-                        rev: Tid::new(rev_str).map_err(|e| PortError::Corrupt(e.to_string()))?,
-                        bytes: Bytes::from(bytes),
-                    });
-                }
-                Ok(out)
-            })
-            .await
+    ) -> Result<Vec<FirehoseFrame>, PortError> {
+        spawn_db(Arc::clone(&self.conn), move |conn| {
+            let rows = conn.fetch_all::<FirehoseFrameRow>(
+                "SELECT seq, repo_did, rev, bytes FROM firehose_frames WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
+                params![after_seq, i64::from(limit)],
+            )?;
+            Ok(rows.into_iter().map(FirehoseFrame::from).collect())
         })
+        .await
     }
 }
 

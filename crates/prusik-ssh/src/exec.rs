@@ -6,7 +6,9 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures::StreamExt;
 use http::{StatusCode, header};
-use prusik_core::lfs::{BATCH_MEDIA_TYPE, BatchOperation, BatchRequest, HashAlgo, TransferAdapter};
+use prusik_protocol::lfs::{
+    BATCH_MEDIA_TYPE, BatchOperation, BatchRequest, HashAlgo, TransferAdapter,
+};
 use prusik_types::{AccountDid, Visibility};
 use russh::Channel;
 use russh::server::Msg;
@@ -252,13 +254,14 @@ async fn probe_lfs_access(
         target.http_path("info/lfs/objects/batch"),
         BackendHttpBody::Bytes(Bytes::from(probe_body)),
     )
-    .with_header(header::CONTENT_TYPE, BATCH_MEDIA_TYPE)
-    .with_header(header::ACCEPT, BATCH_MEDIA_TYPE);
+    .with_static_header(header::CONTENT_TYPE, BATCH_MEDIA_TYPE)
+    .with_static_header(header::ACCEPT, BATCH_MEDIA_TYPE);
 
     let resp = backend.git_http_request(actor, req).await?;
     if resp.status.is_success() {
         return Ok(());
     }
+
     match resp.status {
         StatusCode::NOT_FOUND => Err(WireBridgeError::RepoNotFound),
         StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => {

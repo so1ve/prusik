@@ -4,20 +4,20 @@
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
-use http::StatusCode;
-use prusik_social::{CREATE_RECORD_NSID, DELETE_RECORD_NSID};
+use prusik_protocol::xrpc::types::{
+    CreateInviteCodeInput, CreateRecordInput, DeleteRecordInput, KnotBlockRecord, KnotMemberRecord,
+    RepairHandoverInput, RepairHandoverOut,
+};
+use prusik_protocol::xrpc::{
+    CreateInviteCode, CreateRecord, DeleteRecord, DescribeKnot, KNOT_BLOCK_COLLECTION,
+    KNOT_MEMBER_COLLECTION, RepairHandover, XrpcAuth, XrpcClient, XrpcEndpoint, XrpcProcedure,
+};
 use prusik_types::{AccountDid, KnotId, RepoDid};
-use serde::Deserialize;
-use serde_json::{Value, json};
 use url::Url;
 
-use crate::http_util::{join_url_path_and_query, validate_http_base_url};
+use crate::http_util::join_url_path_and_query;
+use crate::runtime::{HttpLimits, ReqwestHttpClient};
 
-const DESCRIBE_KNOT_NSID: &str = "org.tangled.knot.describeKnot";
-const CREATE_INVITE_CODE_NSID: &str = "org.tangled.temp.server.createInviteCode";
-const REPAIR_HANDOVER_NSID: &str = "org.tangled.temp.server.repairHandover";
-const KNOT_MEMBER_COLLECTION: &str = "org.tangled.knot.member";
-const KNOT_BLOCK_COLLECTION: &str = "org.tangled.knot.block";
 const ADMIN_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Arguments for `prusik admin`.
@@ -120,58 +120,21 @@ pub enum UserCommand {
     },
 }
 
-enum AdminAuth<'a> {
-    Basic(&'a str),
-    Bearer(&'a str),
-}
-
-#[derive(Deserialize)]
-struct XrpcErrorBody {
-    error: Option<String>,
-    message: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct DescribeKnotOut {
-    did: KnotId,
-}
-
-#[derive(Deserialize)]
-struct CreateInviteOut {
-    code: String,
-    url: Option<String>,
-    uri: Option<String>,
-    #[serde(rename = "expiresAt")]
-    expires_at: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct RecordWriteOut {
-    uri: String,
-}
-
-#[derive(Deserialize)]
-struct RepairHandoverRepoOut {
-    repo: String,
-    records: usize,
-}
-
-#[derive(Deserialize)]
-struct RepairHandoverSweepOut {
-    sweeping: bool,
-}
-
-fn resolve_auth(args: &AdminArgs) -> Result<AdminAuth<'_>, String> {
+fn resolve_auth(args: &AdminArgs) -> Result<XrpcAuth<'_>, String> {
     let secret = args.admin_secret.as_deref().filter(|s| !s.is_empty());
     let token = args
         .token
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+
     match (secret, token) {
         (Some(_), Some(_)) => Err("pass either --admin-secret or --token, not both".to_owned()),
-        (Some(secret), None) => Ok(AdminAuth::Basic(secret)),
-        (None, Some(token)) => Ok(AdminAuth::Bearer(token)),
+        (Some(password), None) => Ok(XrpcAuth::Basic {
+            username: "admin",
+            password,
+        }),
+        (None, Some(token)) => Ok(XrpcAuth::Bearer(token)),
         (None, None) => Err(
             "missing admin credentials: pass --admin-secret (PRUSIK_ADMIN_SECRET) or --token (PRUSIK_ADMIN_TOKEN)"
                 .to_owned(),
@@ -179,39 +142,9 @@ fn resolve_auth(args: &AdminArgs) -> Result<AdminAuth<'_>, String> {
     }
 }
 
-fn validate_admin_base_url(url: &Url) -> Result<(), String> {
-    validate_http_base_url(url, "knot URL")?;
-    if url.query().is_some() || url.fragment().is_some() {
-        return Err(format!(
-            "invalid knot URL {url:?}: query strings and fragments are not allowed"
-        ));
-    }
-    Ok(())
-}
-
-fn format_http_error(status: StatusCode, body: &str) -> String {
-    if let Ok(parsed) = serde_json::from_str::<XrpcErrorBody>(body) {
-        match (
-            parsed.error.as_deref().filter(|s| !s.is_empty()),
-            parsed.message.as_deref().filter(|s| !s.is_empty()),
-        ) {
-            (Some(err), Some(msg)) => return format!("HTTP {status} {err}: {msg}"),
-            (Some(err), None) => return format!("HTTP {status} {err}"),
-            (None, Some(msg)) => return format!("HTTP {status}: {msg}"),
-            (None, None) => {}
-        }
-    }
-
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
-        format!("HTTP {status}")
-    } else {
-        format!("HTTP {status}: {trimmed}")
-    }
-}
-
-fn raw_json_output(body: &str) -> String {
-    let trimmed = body.trim();
+fn raw_json_output(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    let trimmed = text.trim();
     if trimmed.is_empty() {
         "{}".to_owned()
     } else {
@@ -219,55 +152,38 @@ fn raw_json_output(body: &str) -> String {
     }
 }
 
-async fn resolve_knot_did(client: &reqwest::Client, base_url: &Url) -> Result<KnotId, String> {
-    let url = join_url_path_and_query(base_url, &format!("xrpc/{DESCRIBE_KNOT_NSID}"));
-    let resp = client
-        .get(url.clone())
-        .send()
+async fn resolve_knot_did(client: &XrpcClient<'_>) -> Result<KnotId, String> {
+    client
+        .query::<DescribeKnot>(&(), XrpcAuth::None)
         .await
-        .map_err(|e| format!("GET {url} failed: {e}"))?;
-    let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| format!("failed to read {DESCRIBE_KNOT_NSID} response: {e}"))?;
-    if !status.is_success() {
-        return Err(format!(
-            "{DESCRIBE_KNOT_NSID} failed: {}",
-            format_http_error(status, &body)
-        ));
-    }
-    let parsed: DescribeKnotOut = serde_json::from_str(&body)
-        .map_err(|e| format!("invalid {DESCRIBE_KNOT_NSID} response: {e}"))?;
-    Ok(parsed.did)
+        .map(|out| out.did)
+        .map_err(|e| format!("{} failed: {e}", DescribeKnot::NSID))
 }
 
-async fn post_xrpc(
-    client: &reqwest::Client,
-    base_url: &Url,
-    nsid: &str,
-    auth: &AdminAuth<'_>,
-    payload: &Value,
+async fn call_admin<P: XrpcProcedure>(
+    client: &XrpcClient<'_>,
+    input: &P::Input,
+    auth: XrpcAuth<'_>,
+    raw_json: bool,
+    format_human: impl FnOnce(P::Output) -> Result<String, String>,
 ) -> Result<String, String> {
-    let url = join_url_path_and_query(base_url, &format!("xrpc/{nsid}"));
-    let req = client.post(url.clone()).json(payload);
-    let req = match auth {
-        AdminAuth::Basic(secret) => req.basic_auth("admin", Some(secret)),
-        AdminAuth::Bearer(token) => req.bearer_auth(token),
-    };
-    let resp = req
-        .send()
+    let resp = client
+        .call_raw::<P>(input, auth)
         .await
-        .map_err(|e| format!("POST {url} failed: {e}"))?;
-    let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| format!("failed to read response from POST {url}: {e}"))?;
-    if !status.is_success() {
-        return Err(format_http_error(status, &body));
+        .map_err(|e| e.to_string())?;
+    if raw_json {
+        return Ok(raw_json_output(&resp.body));
     }
-    Ok(body)
+
+    let slice = if resp.body.iter().all(u8::is_ascii_whitespace) {
+        b"{}".as_slice()
+    } else {
+        &resp.body
+    };
+    let parsed: P::Output =
+        serde_json::from_slice(slice).map_err(|e| format!("invalid {} response: {e}", P::NSID))?;
+
+    format_human(parsed)
 }
 
 /// Executes a `prusik admin` command against a remote knot and returns the
@@ -277,144 +193,128 @@ pub async fn run(args: &AdminArgs) -> Result<String, String> {
     let base_url = args.service_url.as_ref().ok_or_else(|| {
         "missing knot URL: pass --service-url <URL> (PRUSIK_SERVICE_URL)".to_owned()
     })?;
-    validate_admin_base_url(base_url)?;
     let auth = resolve_auth(args)?;
 
-    let client = reqwest::Client::builder()
-        .timeout(ADMIN_HTTP_TIMEOUT)
-        .user_agent(format!("prusik/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| format!("failed to initialize HTTP client: {e}"))?;
+    let http = ReqwestHttpClient::new(HttpLimits {
+        read_timeout: ADMIN_HTTP_TIMEOUT,
+        request_timeout: ADMIN_HTTP_TIMEOUT,
+        block_private_addresses: false,
+        ..HttpLimits::default()
+    })
+    .map_err(|e| format!("failed to initialize HTTP client: {e}"))?;
+    let client = XrpcClient::new(&http, base_url.clone())
+        .map_err(|e| e.to_string())?
+        .with_user_agent(format!("prusik/{}", env!("CARGO_PKG_VERSION")));
 
     match &args.command {
         AdminCommand::CreateInviteCode { max_uses } => {
-            let payload = match max_uses {
-                Some(n) => json!({ "maxUses": n }),
-                None => json!({}),
+            let input = CreateInviteCodeInput {
+                max_uses: *max_uses,
             };
-            let body =
-                post_xrpc(&client, base_url, CREATE_INVITE_CODE_NSID, &auth, &payload).await?;
-            if args.json {
-                return Ok(raw_json_output(&body));
-            }
-            let parsed: CreateInviteOut = serde_json::from_str(&body)
-                .map_err(|e| format!("invalid {CREATE_INVITE_CODE_NSID} response: {e}"))?;
-            let invite_url = parsed.url.or(parsed.uri).unwrap_or_else(|| {
-                join_url_path_and_query(base_url, &format!("invite/{}", parsed.code)).into()
-            });
-            let expires_at = parsed.expires_at.unwrap_or_else(|| "-".to_owned());
-            Ok(format!(
-                "code: {}\nurl: {invite_url}\nexpiresAt: {expires_at}",
-                parsed.code
-            ))
+            call_admin::<CreateInviteCode>(&client, &input, auth, args.json, |out| {
+                let invite_url = out.url.or(out.uri).unwrap_or_else(|| {
+                    join_url_path_and_query(base_url, &format!("invite/{}", out.code)).into()
+                });
+                let expires_at = out.expires_at.unwrap_or_else(|| "-".to_owned());
+
+                Ok(format!(
+                    "code: {}\nurl: {invite_url}\nexpiresAt: {expires_at}",
+                    out.code
+                ))
+            })
+            .await
         }
 
         AdminCommand::Member { command } => {
-            let knot_did = resolve_knot_did(&client, base_url).await?;
+            let knot_did = resolve_knot_did(&client).await?;
             match command {
                 MemberCommand::Add { account_did } => {
-                    let payload = json!({
-                        "repo": knot_did.as_str(),
-                        "collection": KNOT_MEMBER_COLLECTION,
-                        "rkey": account_did.as_str(),
-                        "record": {
-                            "$type": KNOT_MEMBER_COLLECTION,
-                            "subject": account_did.as_str(),
-                        },
-                    });
-                    let body =
-                        post_xrpc(&client, base_url, CREATE_RECORD_NSID, &auth, &payload).await?;
-                    if args.json {
-                        return Ok(raw_json_output(&body));
-                    }
-                    let parsed: RecordWriteOut = serde_json::from_str(&body)
-                        .map_err(|e| format!("invalid {CREATE_RECORD_NSID} response: {e}"))?;
-                    Ok(format!("added member {account_did} ({})", parsed.uri))
+                    let record = serde_json::to_value(KnotMemberRecord::new(account_did.clone()))
+                        .map_err(|e| format!("failed to serialize member record: {e}"))?;
+                    let input = CreateRecordInput {
+                        repo: knot_did.as_str().to_owned(),
+                        collection: KNOT_MEMBER_COLLECTION.to_owned(),
+                        rkey: Some(account_did.as_str().to_owned()),
+                        record,
+                        swap_commit: None,
+                    };
+                    call_admin::<CreateRecord>(&client, &input, auth, args.json, |out| {
+                        Ok(format!("added member {account_did} ({})", out.uri))
+                    })
+                    .await
                 }
                 MemberCommand::Remove { account_did } => {
-                    let payload = json!({
-                        "repo": knot_did.as_str(),
-                        "collection": KNOT_MEMBER_COLLECTION,
-                        "rkey": account_did.as_str(),
-                    });
-                    let body =
-                        post_xrpc(&client, base_url, DELETE_RECORD_NSID, &auth, &payload).await?;
-                    if args.json {
-                        return Ok(raw_json_output(&body));
-                    }
-                    Ok(format!("removed member {account_did}"))
+                    let input = DeleteRecordInput {
+                        repo: knot_did.as_str().to_owned(),
+                        collection: KNOT_MEMBER_COLLECTION.to_owned(),
+                        rkey: account_did.as_str().to_owned(),
+                        swap_record: None,
+                        swap_commit: None,
+                    };
+                    call_admin::<DeleteRecord>(&client, &input, auth, args.json, |_| {
+                        Ok(format!("removed member {account_did}"))
+                    })
+                    .await
                 }
             }
         }
 
         AdminCommand::User { command } => {
-            let knot_did = resolve_knot_did(&client, base_url).await?;
+            let knot_did = resolve_knot_did(&client).await?;
             match command {
                 UserCommand::Ban {
                     account_did,
                     reason,
                 } => {
-                    let mut record = json!({
-                        "$type": KNOT_BLOCK_COLLECTION,
-                        "subject": account_did.as_str(),
-                    });
-                    if let Some(reason) = reason.as_deref().filter(|s| !s.is_empty())
-                        && let Some(map) = record.as_object_mut()
-                    {
-                        map.insert("reason".to_owned(), Value::String(reason.to_owned()));
-                    }
-                    let payload = json!({
-                        "repo": knot_did.as_str(),
-                        "collection": KNOT_BLOCK_COLLECTION,
-                        "rkey": account_did.as_str(),
-                        "record": record,
-                    });
-                    let body =
-                        post_xrpc(&client, base_url, CREATE_RECORD_NSID, &auth, &payload).await?;
-                    if args.json {
-                        return Ok(raw_json_output(&body));
-                    }
-                    let parsed: RecordWriteOut = serde_json::from_str(&body)
-                        .map_err(|e| format!("invalid {CREATE_RECORD_NSID} response: {e}"))?;
-                    Ok(format!("banned user {account_did} ({})", parsed.uri))
+                    let record = serde_json::to_value(KnotBlockRecord::new(
+                        account_did.clone(),
+                        reason.clone(),
+                    ))
+                    .map_err(|e| format!("failed to serialize block record: {e}"))?;
+                    let input = CreateRecordInput {
+                        repo: knot_did.as_str().to_owned(),
+                        collection: KNOT_BLOCK_COLLECTION.to_owned(),
+                        rkey: Some(account_did.as_str().to_owned()),
+                        record,
+                        swap_commit: None,
+                    };
+                    call_admin::<CreateRecord>(&client, &input, auth, args.json, |out| {
+                        Ok(format!("banned user {account_did} ({})", out.uri))
+                    })
+                    .await
                 }
                 UserCommand::Unban { account_did } => {
-                    let payload = json!({
-                        "repo": knot_did.as_str(),
-                        "collection": KNOT_BLOCK_COLLECTION,
-                        "rkey": account_did.as_str(),
-                    });
-                    let body =
-                        post_xrpc(&client, base_url, DELETE_RECORD_NSID, &auth, &payload).await?;
-                    if args.json {
-                        return Ok(raw_json_output(&body));
-                    }
-                    Ok(format!("unbanned user {account_did}"))
+                    let input = DeleteRecordInput {
+                        repo: knot_did.as_str().to_owned(),
+                        collection: KNOT_BLOCK_COLLECTION.to_owned(),
+                        rkey: account_did.as_str().to_owned(),
+                        swap_record: None,
+                        swap_commit: None,
+                    };
+                    call_admin::<DeleteRecord>(&client, &input, auth, args.json, |_| {
+                        Ok(format!("unbanned user {account_did}"))
+                    })
+                    .await
                 }
             }
         }
 
         AdminCommand::RepairHandover { repo_did } => {
-            let payload = match repo_did {
-                Some(did) => json!({ "repo": did.as_str() }),
-                None => json!({}),
+            let input = RepairHandoverInput {
+                repo: repo_did.clone(),
             };
-            let body = post_xrpc(&client, base_url, REPAIR_HANDOVER_NSID, &auth, &payload).await?;
-            if args.json {
-                return Ok(raw_json_output(&body));
-            }
-            if repo_did.is_some() {
-                let parsed: RepairHandoverRepoOut = serde_json::from_str(&body)
-                    .map_err(|e| format!("invalid {REPAIR_HANDOVER_NSID} response: {e}"))?;
-                Ok(format!(
-                    "repo: {}\nrecords: {}",
-                    parsed.repo, parsed.records
-                ))
-            } else {
-                let parsed: RepairHandoverSweepOut = serde_json::from_str(&body)
-                    .map_err(|e| format!("invalid {REPAIR_HANDOVER_NSID} response: {e}"))?;
-                Ok(format!("sweeping: {}", parsed.sweeping))
-            }
+            call_admin::<RepairHandover>(&client, &input, auth, args.json, |out| {
+                match (repo_did, out) {
+                    (Some(_), RepairHandoverOut::Repo { repo, records }) => {
+                        Ok(format!("repo: {repo}\nrecords: {records}"))
+                    }
+                    (None, RepairHandoverOut::Sweep { sweeping }) => {
+                        Ok(format!("sweeping: {sweeping}"))
+                    }
+                    _ => Err(format!("invalid {} response", RepairHandover::NSID)),
+                }
+            })
+            .await
         }
     }
 }

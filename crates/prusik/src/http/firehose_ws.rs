@@ -9,15 +9,16 @@ use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgr
 use axum::response::Response;
 use bytes::Bytes;
 use http::{Uri, header};
-use prusik_core::{
+use prusik_core::store::firehose::{
     FirehoseReplayOutcome, parse_firehose_cursor, stamp_frame_seq, subscribe_replay_frames,
 };
-use prusik_ports::FirehoseReplay;
+use prusik_ports::{FirehoseFrame, FirehoseReplay};
 use prusik_types::WireError;
 use tokio::sync::broadcast;
 use tokio::time::{Interval, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
+use super::firehose::SqliteFirehoseHub;
 use super::server::{AxumAppState, NativeKnot};
 use crate::http_util::finalized_wire_error_response;
 
@@ -44,7 +45,7 @@ pub async fn handle_subscribe_repos(
     let raw_cursor = extract_cursor_param(&uri);
     let cursor = match parse_firehose_cursor(raw_cursor.as_deref()) {
         Ok(c) => c,
-        Err(err) => return finalized_wire_error_response(&err.into_wire(), had_auth),
+        Err(err) => return finalized_wire_error_response(&err, had_auth),
     };
 
     let Ok(ws) = ws else {
@@ -61,7 +62,8 @@ pub async fn handle_subscribe_repos(
 
     // Subscribe BEFORE upgrading/replaying so no frame committed during replay
     // is lost across the replay-to-live boundary.
-    let live_rx = knot.firehose.subscribe();
+    let live_rx = knot.firehose_hub.subscribe();
+
     ws.on_upgrade(move |socket| handle_firehose_socket(socket, knot, cursor, live_rx, shutdown))
 }
 
@@ -74,133 +76,141 @@ async fn send_close(socket: &mut WebSocket, code: u16, reason: impl Into<Utf8Byt
         .await;
 }
 
-async fn handle_firehose_socket(
-    mut socket: WebSocket,
-    knot: Arc<NativeKnot>,
-    cursor: Option<i64>,
-    mut live_rx: broadcast::Receiver<prusik_ports::FirehoseFrame>,
-    shutdown: CancellationToken,
-) {
-    let mut last_sent_seq: i64 = cursor.unwrap_or(0);
+async fn close_for_shutdown(socket: &mut WebSocket) {
+    send_close(
+        socket,
+        WS_CLOSE_GOING_AWAY,
+        Utf8Bytes::from_static("server shutting down"),
+    )
+    .await;
+}
 
-    if shutdown.is_cancelled() {
-        send_close(
-            &mut socket,
-            WS_CLOSE_GOING_AWAY,
-            Utf8Bytes::from_static("server shutting down"),
-        )
-        .await;
-        return;
+async fn send_replay_batch(
+    socket: &mut WebSocket,
+    shutdown: &CancellationToken,
+    frames: Vec<FirehoseFrame>,
+    stamp_seq: bool,
+    last_sent_seq: &mut i64,
+) -> bool {
+    for frame in frames {
+        if shutdown.is_cancelled() {
+            close_for_shutdown(socket).await;
+            return false;
+        }
+
+        let bytes = if stamp_seq {
+            match stamp_frame_seq(&frame.bytes, frame.seq) {
+                Ok(stamped) => stamped,
+                Err(err) => {
+                    tracing::error!(
+                        error = %err,
+                        seq = frame.seq,
+                        "failed to stamp replay frame"
+                    );
+                    return false;
+                }
+            }
+        } else {
+            frame.bytes
+        };
+
+        *last_sent_seq = frame.seq;
+        if socket.send(Message::Binary(bytes)).await.is_err() {
+            return false;
+        }
     }
 
-    if let Some(requested_cursor) = cursor {
-        match subscribe_replay_frames(
-            knot.firehose.as_ref(),
-            Some(requested_cursor),
-            WS_REPLAY_BATCH_SIZE,
-        )
-        .await
+    true
+}
+
+async fn replay_history(
+    socket: &mut WebSocket,
+    firehose: &SqliteFirehoseHub,
+    requested_cursor: i64,
+    shutdown: &CancellationToken,
+    last_sent_seq: &mut i64,
+) -> bool {
+    let outcome =
+        match subscribe_replay_frames(firehose, Some(requested_cursor), WS_REPLAY_BATCH_SIZE).await
         {
-            Ok(FirehoseReplayOutcome::FutureCursor(err_frame)) => {
-                let _ = socket.send(Message::Binary(err_frame)).await;
-                send_close(
-                    &mut socket,
-                    WS_CLOSE_POLICY_VIOLATION,
-                    Utf8Bytes::from_static("FutureCursor"),
-                )
-                .await;
-                return;
-            }
-            Ok(FirehoseReplayOutcome::LiveOnly) => {}
-            Ok(FirehoseReplayOutcome::Replay { info_frame, frames }) => {
-                if let Some(info) = info_frame
-                    && socket.send(Message::Binary(info)).await.is_err()
-                {
-                    return;
-                }
-                let mut batch_len = frames.len();
-                for frame in frames {
-                    if shutdown.is_cancelled() {
-                        send_close(
-                            &mut socket,
-                            WS_CLOSE_GOING_AWAY,
-                            Utf8Bytes::from_static("server shutting down"),
-                        )
-                        .await;
-                        return;
-                    }
-                    last_sent_seq = frame.seq;
-                    if socket.send(Message::Binary(frame.bytes)).await.is_err() {
-                        return;
-                    }
-                }
-                // Drain remaining retained history if more than one batch
-                // existed.
-                while batch_len == WS_REPLAY_BATCH_SIZE as usize {
-                    if shutdown.is_cancelled() {
-                        send_close(
-                            &mut socket,
-                            WS_CLOSE_GOING_AWAY,
-                            Utf8Bytes::from_static("server shutting down"),
-                        )
-                        .await;
-                        return;
-                    }
-                    let next_batch = match knot
-                        .firehose
-                        .replay_frames(last_sent_seq, WS_REPLAY_BATCH_SIZE)
-                        .await
-                    {
-                        Ok(batch) => batch,
-                        Err(err) => {
-                            tracing::warn!(error = %err, "firehose replay batch failed");
-                            send_close(
-                                &mut socket,
-                                WS_CLOSE_TRY_AGAIN_LATER,
-                                Utf8Bytes::from_static("replay error"),
-                            )
-                            .await;
-                            return;
-                        }
-                    };
-                    batch_len = next_batch.len();
-                    for frame in next_batch {
-                        if shutdown.is_cancelled() {
-                            send_close(
-                                &mut socket,
-                                WS_CLOSE_GOING_AWAY,
-                                Utf8Bytes::from_static("server shutting down"),
-                            )
-                            .await;
-                            return;
-                        }
-                        let stamped = match stamp_frame_seq(&frame.bytes, frame.seq) {
-                            Ok(bytes) => bytes,
-                            Err(err) => {
-                                tracing::error!(error = %err, seq = frame.seq, "failed to stamp replay frame");
-                                return;
-                            }
-                        };
-                        last_sent_seq = frame.seq;
-                        if socket.send(Message::Binary(stamped)).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-            }
+            Ok(outcome) => outcome,
             Err(err) => {
                 tracing::warn!(error = %err, "firehose replay initialization failed");
                 send_close(
-                    &mut socket,
+                    socket,
                     WS_CLOSE_TRY_AGAIN_LATER,
                     Utf8Bytes::from_static("replay unavailable"),
                 )
                 .await;
-                return;
+                return false;
             }
+        };
+
+    match outcome {
+        FirehoseReplayOutcome::FutureCursor(err_frame) => {
+            let _ = socket.send(Message::Binary(err_frame)).await;
+            send_close(
+                socket,
+                WS_CLOSE_POLICY_VIOLATION,
+                Utf8Bytes::from_static("FutureCursor"),
+            )
+            .await;
+            false
+        }
+        FirehoseReplayOutcome::LiveOnly => true,
+        FirehoseReplayOutcome::Replay { info_frame, frames } => {
+            if let Some(info) = info_frame
+                && socket.send(Message::Binary(info)).await.is_err()
+            {
+                return false;
+            }
+
+            let mut batch_len = frames.len();
+            if !send_replay_batch(socket, shutdown, frames, false, last_sent_seq).await {
+                return false;
+            }
+
+            // Drain remaining retained history if more than one batch existed.
+            while batch_len == WS_REPLAY_BATCH_SIZE as usize {
+                if shutdown.is_cancelled() {
+                    close_for_shutdown(socket).await;
+                    return false;
+                }
+
+                let next_batch = match firehose
+                    .replay_frames(*last_sent_seq, WS_REPLAY_BATCH_SIZE)
+                    .await
+                {
+                    Ok(batch) => batch,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "firehose replay batch failed");
+                        send_close(
+                            socket,
+                            WS_CLOSE_TRY_AGAIN_LATER,
+                            Utf8Bytes::from_static("replay error"),
+                        )
+                        .await;
+                        return false;
+                    }
+                };
+                batch_len = next_batch.len();
+
+                if !send_replay_batch(socket, shutdown, next_batch, true, last_sent_seq).await {
+                    return false;
+                }
+            }
+
+            true
         }
     }
+}
 
+async fn stream_live(
+    socket: &mut WebSocket,
+    live_rx: &mut broadcast::Receiver<FirehoseFrame>,
+    shutdown: &CancellationToken,
+    last_sent_seq: &mut i64,
+) {
     let mut ping_interval: Interval = tokio::time::interval(WS_KEEPALIVE_INTERVAL);
     ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     ping_interval.tick().await;
@@ -208,36 +218,38 @@ async fn handle_firehose_socket(
     loop {
         tokio::select! {
             () = shutdown.cancelled() => {
-                send_close(
-                    &mut socket,
-                    WS_CLOSE_GOING_AWAY,
-                    Utf8Bytes::from_static("server shutting down"),
-                )
-                .await;
+                close_for_shutdown(socket).await;
                 break;
             }
             recv = live_rx.recv() => {
                 match recv {
                     Ok(frame) => {
-                        if frame.seq <= last_sent_seq {
+                        if frame.seq <= *last_sent_seq {
                             continue;
                         }
                         let stamped = match stamp_frame_seq(&frame.bytes, frame.seq) {
                             Ok(bytes) => bytes,
                             Err(err) => {
-                                tracing::error!(error = %err, seq = frame.seq, "failed to stamp live firehose frame");
+                                tracing::error!(
+                                    error = %err,
+                                    seq = frame.seq,
+                                    "failed to stamp live firehose frame"
+                                );
                                 continue;
                             }
                         };
-                        last_sent_seq = frame.seq;
+                        *last_sent_seq = frame.seq;
                         if socket.send(Message::Binary(stamped)).await.is_err() {
                             break;
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        tracing::debug!(skipped, "firehose subscriber lagged behind broadcast buffer");
+                        tracing::debug!(
+                            skipped,
+                            "firehose subscriber lagged behind broadcast buffer"
+                        );
                         send_close(
-                            &mut socket,
+                            socket,
                             WS_CLOSE_TRY_AGAIN_LATER,
                             format!("lagged by {skipped} frames"),
                         )
@@ -246,7 +258,7 @@ async fn handle_firehose_socket(
                     }
                     Err(broadcast::error::RecvError::Closed) => {
                         send_close(
-                            &mut socket,
+                            socket,
                             WS_CLOSE_GOING_AWAY,
                             Utf8Bytes::from_static("firehose closed"),
                         )
@@ -285,12 +297,40 @@ async fn handle_firehose_socket(
     }
 }
 
+async fn handle_firehose_socket(
+    mut socket: WebSocket,
+    knot: Arc<NativeKnot>,
+    cursor: Option<i64>,
+    mut live_rx: broadcast::Receiver<FirehoseFrame>,
+    shutdown: CancellationToken,
+) {
+    if shutdown.is_cancelled() {
+        close_for_shutdown(&mut socket).await;
+        return;
+    }
+
+    let mut last_sent_seq = cursor.unwrap_or(0);
+    if let Some(requested_cursor) = cursor
+        && !replay_history(
+            &mut socket,
+            &knot.firehose_hub,
+            requested_cursor,
+            &shutdown,
+            &mut last_sent_seq,
+        )
+        .await
+    {
+        return;
+    }
+
+    stream_live(&mut socket, &mut live_rx, &shutdown, &mut last_sent_seq).await;
+}
+
 #[cfg(test)]
 mod tests {
     use futures::{SinkExt, StreamExt};
     use http::StatusCode;
     use prusik_atrepo::{Ipld, decode_frame, identity_frame};
-    use prusik_ports::FirehoseHub;
     use prusik_types::{RepoDid, Tid};
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::Message as WsMsg;
@@ -328,14 +368,16 @@ mod tests {
         let f1 = identity_frame(0, repo.as_str(), "2026-01-01T00:00:01Z").unwrap();
         let f2 = identity_frame(0, repo.as_str(), "2026-01-01T00:00:02Z").unwrap();
         assert_eq!(
-            knot.firehose
+            knot.service
+                .firehose
                 .deliver_public_frame(&repo, &rev1, Bytes::from(f1))
                 .await
                 .unwrap(),
             1
         );
         assert_eq!(
-            knot.firehose
+            knot.service
+                .firehose
                 .deliver_public_frame(&repo, &rev2, Bytes::from(f2))
                 .await
                 .unwrap(),
@@ -385,7 +427,8 @@ mod tests {
         // emit live seq=3.
         let f2_dup = identity_frame(0, repo.as_str(), "2026-01-01T00:00:02Z").unwrap();
         assert_eq!(
-            knot.firehose
+            knot.service
+                .firehose
                 .deliver_public_frame(&repo, &rev2, Bytes::from(f2_dup))
                 .await
                 .unwrap(),
@@ -393,7 +436,8 @@ mod tests {
         );
         let f3 = identity_frame(0, repo.as_str(), "2026-01-01T00:00:03Z").unwrap();
         assert_eq!(
-            knot.firehose
+            knot.service
+                .firehose
                 .deliver_public_frame(&repo, &rev3, Bytes::from(f3))
                 .await
                 .unwrap(),

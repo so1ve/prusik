@@ -2,9 +2,9 @@ use std::path::Path;
 
 use prusik_ports::{HostedRepo, PortError, RepoPatch};
 use prusik_types::RepoDid;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 
-use crate::storage::sqlite_util::{map_sql, open_sqlite, parse_hosted_repo_row};
+use crate::storage::sqlite_util::{SqliteExt, map_sql, open_sqlite};
 
 pub(super) const REPO_MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../../../../sql/repo/0001_init.sql")),
@@ -32,14 +32,10 @@ pub(super) fn open_connection(path: Option<&Path>) -> Result<Connection, PortErr
 }
 
 pub(super) fn load_repo_meta(conn: &Connection) -> Result<Option<HostedRepo>, PortError> {
-    conn.query_row(
+    conn.fetch_opt(
         "SELECT did, owner, rkey, name, object_format, visibility, contribution_policy, default_branch, description, created_at FROM repo_meta WHERE id = 1",
         [],
-        |row| Ok(parse_hosted_repo_row(row)),
     )
-    .optional()
-    .map_err(map_sql)?
-    .transpose()
 }
 
 pub(super) fn create_repo(conn: &mut Connection, repo: &HostedRepo) -> Result<(), PortError> {
@@ -49,7 +45,7 @@ pub(super) fn create_repo(conn: &mut Connection, repo: &HostedRepo) -> Result<()
     if load_repo_meta(&tx)?.is_some() {
         return Err(PortError::AlreadyExists(repo.did.as_str().to_owned()));
     }
-    tx.execute(
+    tx.exec(
         "INSERT INTO repo_meta (id, did, owner, rkey, name, object_format, visibility, contribution_policy, default_branch, description, created_at) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             repo.did.as_str(),
@@ -63,8 +59,7 @@ pub(super) fn create_repo(conn: &mut Connection, repo: &HostedRepo) -> Result<()
             repo.description.as_deref(),
             repo.created_at_secs,
         ],
-    )
-    .map_err(map_sql)?;
+    )?;
     tx.commit().map_err(map_sql)?;
 
     Ok(())
@@ -81,7 +76,7 @@ pub(super) fn update_repo(
     let mut current =
         load_repo_meta(&tx)?.ok_or_else(|| PortError::NotFound(repo_did.as_str().to_owned()))?;
     current.apply_patch(patch);
-    tx.execute(
+    tx.exec(
         "UPDATE repo_meta SET name = ?1, rkey = ?2, default_branch = ?3, visibility = ?4, contribution_policy = ?5, description = ?6 WHERE id = 1",
         params![
             current.name.as_str(),
@@ -91,8 +86,7 @@ pub(super) fn update_repo(
             current.contribution_policy.as_str(),
             current.description.as_deref(),
         ],
-    )
-    .map_err(map_sql)?;
+    )?;
     tx.commit().map_err(map_sql)?;
 
     Ok(current)

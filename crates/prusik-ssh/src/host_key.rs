@@ -28,6 +28,7 @@ fn generate_ed25519_key() -> Result<PrivateKey, SshError> {
         message: format!("OS entropy failed: {err}"),
     })?;
     let keypair = ssh_key::private::Ed25519Keypair::from_seed(&seed);
+
     Ok(PrivateKey::from(keypair))
 }
 
@@ -79,11 +80,13 @@ pub fn load_or_generate_host_key(source: &HostKeySource) -> Result<(PrivateKey, 
                     path: "<env/pem>".to_owned(),
                     message: err.to_string(),
                 })?;
+
             Ok((key, "env/pem".to_owned()))
         }
         HostKeySource::File(path) => load_or_create_file(path),
         HostKeySource::Ephemeral => {
             let key = generate_ed25519_key()?;
+
             Ok((key, "ephemeral".to_owned()))
         }
     }
@@ -161,6 +164,7 @@ fn write_temp_secret(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(path);
         return Err(err);
     }
+
     Ok(())
 }
 

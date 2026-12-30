@@ -15,8 +15,8 @@ use object_store::{
     PutOptions as OsPutOptions, PutPayload,
 };
 use prusik_ports::{
-    BoxFuture, ByteStream, Clock, ListPage, ObjectMeta, ObjectStore, PortError, PresignMethod,
-    PresignRequest, PresignedUrl, PutOptions,
+    ByteStream, Clock, ListPage, ObjectMeta, ObjectStore, PortError, PresignMethod, PresignRequest,
+    PresignedUrl, PutOptions, portable_async_trait,
 };
 
 use crate::SystemClock;
@@ -89,8 +89,10 @@ impl ObjectStoreAdapter {
             builder = builder.with_secret_access_key(secret);
         }
         let s3 = Arc::new(builder.build().map_err(map_os_error)?);
-        let inner: Arc<dyn object_store::ObjectStore> = Arc::clone(&s3) as _;
+        let inner_s3 = Arc::clone(&s3);
+        let inner: Arc<dyn object_store::ObjectStore> = inner_s3;
         let signer: Arc<dyn ObjectSigner> = s3;
+
         Ok(Self {
             inner,
             signer: Some(signer),
@@ -162,320 +164,280 @@ async fn collect_list_stream(
     Ok(out)
 }
 
+#[portable_async_trait]
 impl ObjectStore for ObjectStoreAdapter {
-    fn head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<ObjectMeta>, PortError>> {
-        let inner = Arc::clone(&self.inner);
-        Box::pin(async move {
-            let path = parse_path(key)?;
-            match inner.head(&path).await {
-                Ok(meta) => Ok(Some(to_object_meta(meta))),
-                Err(object_store::Error::NotFound { .. }) => Ok(None),
-                Err(err) => Err(map_os_error(err)),
-            }
-        })
+    async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, PortError> {
+        let path = parse_path(key)?;
+        match self.inner.head(&path).await {
+            Ok(meta) => Ok(Some(to_object_meta(meta))),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(err) => Err(map_os_error(err)),
+        }
     }
 
-    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
-        let inner = Arc::clone(&self.inner);
-        Box::pin(async move {
-            let path = parse_path(key)?;
-            match inner.get(&path).await {
-                Ok(result) => result.bytes().await.map(Some).map_err(map_os_error),
-                Err(object_store::Error::NotFound { .. }) => Ok(None),
-                Err(err) => Err(map_os_error(err)),
-            }
-        })
+    async fn get(&self, key: &str) -> Result<Option<Bytes>, PortError> {
+        let path = parse_path(key)?;
+        match self.inner.get(&path).await {
+            Ok(result) => result.bytes().await.map(Some).map_err(map_os_error),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(err) => Err(map_os_error(err)),
+        }
     }
 
-    fn get_stream<'a>(
-        &'a self,
-        key: &'a str,
-    ) -> BoxFuture<'a, Result<Option<ByteStream>, PortError>> {
-        let inner = Arc::clone(&self.inner);
-        Box::pin(async move {
-            let path = parse_path(key)?;
-            match inner.get(&path).await {
-                Ok(result) => {
-                    let stream: ByteStream = Box::pin(result.into_stream().map_err(map_os_error));
-                    Ok(Some(stream))
-                }
-                Err(object_store::Error::NotFound { .. }) => Ok(None),
-                Err(err) => Err(map_os_error(err)),
+    async fn get_stream(&self, key: &str) -> Result<Option<ByteStream>, PortError> {
+        let path = parse_path(key)?;
+        match self.inner.get(&path).await {
+            Ok(result) => {
+                let stream: ByteStream = Box::pin(result.into_stream().map_err(map_os_error));
+                Ok(Some(stream))
             }
-        })
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(err) => Err(map_os_error(err)),
+        }
     }
 
-    fn get_range<'a>(
-        &'a self,
-        key: &'a str,
-        range: Range<u64>,
-    ) -> BoxFuture<'a, Result<Bytes, PortError>> {
-        let inner = Arc::clone(&self.inner);
-        Box::pin(async move {
-            if range.start > range.end {
-                return Err(PortError::InvalidInput(format!(
-                    "invalid byte range {}..{}",
-                    range.start, range.end
-                )));
-            }
-            let path = parse_path(key)?;
-            if range.start == range.end {
-                inner.head(&path).await.map_err(map_os_error)?;
-                return Ok(Bytes::new());
-            }
-            inner.get_range(&path, range).await.map_err(map_os_error)
-        })
+    async fn get_range(&self, key: &str, range: Range<u64>) -> Result<Bytes, PortError> {
+        if range.start > range.end {
+            return Err(PortError::InvalidInput(format!(
+                "invalid byte range {}..{}",
+                range.start, range.end
+            )));
+        }
+        let path = parse_path(key)?;
+        if range.start == range.end {
+            self.inner.head(&path).await.map_err(map_os_error)?;
+            return Ok(Bytes::new());
+        }
+        self.inner
+            .get_range(&path, range)
+            .await
+            .map_err(map_os_error)
     }
 
-    fn get_range_stream<'a>(
-        &'a self,
-        key: &'a str,
+    async fn get_range_stream(
+        &self,
+        key: &str,
         start: u64,
         end_exclusive: Option<u64>,
-    ) -> BoxFuture<'a, Result<Option<ByteStream>, PortError>> {
-        let inner = Arc::clone(&self.inner);
-        Box::pin(async move {
-            let range = match end_exclusive {
-                None if start == 0 => return self.get_stream(key).await,
-                Some(end) if end < start => {
-                    return Err(PortError::InvalidInput(format!(
-                        "invalid byte range {start}..{end}"
-                    )));
-                }
-                Some(end) if end == start => {
-                    let path = parse_path(key)?;
-                    return match inner.head(&path).await {
-                        Ok(_) => Ok(Some(Box::pin(futures::stream::empty()) as ByteStream)),
-                        Err(object_store::Error::NotFound { .. }) => Ok(None),
-                        Err(err) => Err(map_os_error(err)),
-                    };
-                }
-                Some(end) => GetRange::Bounded(start..end),
-                None => GetRange::Offset(start),
-            };
-            let path = parse_path(key)?;
-            let opts = GetOptions {
-                range: Some(range),
-                ..GetOptions::default()
-            };
-            match inner.get_opts(&path, opts).await {
-                Ok(result) => {
-                    let stream: ByteStream = Box::pin(result.into_stream().map_err(map_os_error));
-                    Ok(Some(stream))
-                }
-                Err(object_store::Error::NotFound { .. }) => Ok(None),
-                Err(err) => Err(map_os_error(err)),
+    ) -> Result<Option<ByteStream>, PortError> {
+        let range = match end_exclusive {
+            None if start == 0 => return self.get_stream(key).await,
+            Some(end) if end < start => {
+                return Err(PortError::InvalidInput(format!(
+                    "invalid byte range {start}..{end}"
+                )));
             }
-        })
-    }
-
-    fn put<'a>(
-        &'a self,
-        key: &'a str,
-        body: Bytes,
-        opts: PutOptions,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        let inner = Arc::clone(&self.inner);
-        let supports_attributes = self.supports_attributes;
-        Box::pin(async move {
-            let path = parse_path(key)?;
-            let mut attrs = Attributes::new();
-            if supports_attributes {
-                if let Some(ct) = opts.content_type {
-                    attrs.insert(Attribute::ContentType, ct.into());
-                }
-                if let Some(cc) = opts.cache_control {
-                    attrs.insert(Attribute::CacheControl, cc.into());
-                }
-            }
-            let mode = if opts.if_not_exists {
-                PutMode::Create
-            } else {
-                PutMode::Overwrite
-            };
-            let os_opts = OsPutOptions {
-                mode,
-                attributes: attrs,
-                ..OsPutOptions::default()
-            };
-            inner
-                .put_opts(&path, PutPayload::from_bytes(body), os_opts)
-                .await
-                .map(|_| ())
-                .map_err(map_os_error)
-        })
-    }
-
-    fn delete_batch<'a>(&'a self, keys: &'a [String]) -> BoxFuture<'a, Result<(), PortError>> {
-        let inner = Arc::clone(&self.inner);
-        Box::pin(async move {
-            for key in keys {
+            Some(end) if end == start => {
                 let path = parse_path(key)?;
-                match inner.delete(&path).await {
-                    Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                    Err(err) => return Err(map_os_error(err)),
-                }
+                return match self.inner.head(&path).await {
+                    Ok(_) => Ok(Some(Box::pin(futures::stream::empty()) as ByteStream)),
+                    Err(object_store::Error::NotFound { .. }) => Ok(None),
+                    Err(err) => Err(map_os_error(err)),
+                };
             }
-            Ok(())
+            Some(end) => GetRange::Bounded(start..end),
+            None => GetRange::Offset(start),
+        };
+        let path = parse_path(key)?;
+        let opts = GetOptions {
+            range: Some(range),
+            ..GetOptions::default()
+        };
+        match self.inner.get_opts(&path, opts).await {
+            Ok(result) => {
+                let stream: ByteStream = Box::pin(result.into_stream().map_err(map_os_error));
+                Ok(Some(stream))
+            }
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(err) => Err(map_os_error(err)),
+        }
+    }
+
+    async fn put(&self, key: &str, body: Bytes, opts: PutOptions) -> Result<(), PortError> {
+        let path = parse_path(key)?;
+        let mut attrs = Attributes::new();
+        if self.supports_attributes {
+            if let Some(ct) = opts.content_type {
+                attrs.insert(Attribute::ContentType, ct.into());
+            }
+            if let Some(cc) = opts.cache_control {
+                attrs.insert(Attribute::CacheControl, cc.into());
+            }
+        }
+        let mode = if opts.if_not_exists {
+            PutMode::Create
+        } else {
+            PutMode::Overwrite
+        };
+        let os_opts = OsPutOptions {
+            mode,
+            attributes: attrs,
+            ..OsPutOptions::default()
+        };
+        self.inner
+            .put_opts(&path, PutPayload::from_bytes(body), os_opts)
+            .await
+            .map(|_| ())
+            .map_err(map_os_error)
+    }
+
+    async fn delete_batch(&self, keys: &[String]) -> Result<(), PortError> {
+        for key in keys {
+            let path = parse_path(key)?;
+            match self.inner.delete(&path).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(err) => return Err(map_os_error(err)),
+            }
+        }
+        Ok(())
+    }
+
+    async fn list(
+        &self,
+        prefix: &str,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<ListPage, PortError> {
+        if limit == 0 {
+            return Ok(ListPage {
+                objects: Vec::new(),
+                next_cursor: None,
+            });
+        }
+        let clean_prefix = prefix.trim_start_matches('/');
+        let list_dir = if clean_prefix.is_empty() {
+            None
+        } else if let Some(dir) = clean_prefix.strip_suffix('/') {
+            let dir = dir.trim_end_matches('/');
+            if dir.is_empty() {
+                None
+            } else {
+                Some(parse_path(dir)?)
+            }
+        } else if let Some((dir, _)) = clean_prefix.rsplit_once('/') {
+            let dir = dir.trim_end_matches('/');
+            if dir.is_empty() {
+                None
+            } else {
+                Some(parse_path(dir)?)
+            }
+        } else {
+            None
+        };
+
+        let limit_usize = limit as usize;
+        let offset_path = cursor.and_then(|c| StorePath::parse(c).ok());
+        let mut objects = if let Some(offset) = offset_path.as_ref() {
+            match collect_list_stream(
+                self.inner.list_with_offset(list_dir.as_ref(), offset),
+                clean_prefix,
+                cursor,
+                self.ordered_listing.then_some(limit_usize + 1),
+            )
+            .await
+            {
+                Ok(items) => items,
+                Err(
+                    object_store::Error::NotSupported { .. }
+                    | object_store::Error::NotImplemented { .. },
+                ) => collect_list_stream(
+                    self.inner.list(list_dir.as_ref()),
+                    clean_prefix,
+                    cursor,
+                    self.ordered_listing.then_some(limit_usize + 1),
+                )
+                .await
+                .map_err(map_os_error)?,
+                Err(err) => return Err(map_os_error(err)),
+            }
+        } else {
+            collect_list_stream(
+                self.inner.list(list_dir.as_ref()),
+                clean_prefix,
+                cursor,
+                self.ordered_listing.then_some(limit_usize + 1),
+            )
+            .await
+            .map_err(map_os_error)?
+        };
+
+        if !self.ordered_listing {
+            objects.sort_by(|a, b| a.key.cmp(&b.key));
+        }
+        let has_more = objects.len() > limit_usize;
+        if has_more {
+            objects.truncate(limit_usize);
+        }
+        let next_cursor = if has_more {
+            objects.last().map(|m| m.key.clone())
+        } else {
+            None
+        };
+        Ok(ListPage {
+            objects,
+            next_cursor,
         })
     }
 
-    fn list<'a>(
-        &'a self,
-        prefix: &'a str,
-        cursor: Option<&'a str>,
-        limit: u32,
-    ) -> BoxFuture<'a, Result<ListPage, PortError>> {
-        let inner = Arc::clone(&self.inner);
-        let ordered_listing = self.ordered_listing;
-        Box::pin(async move {
-            if limit == 0 {
-                return Ok(ListPage {
-                    objects: Vec::new(),
-                    next_cursor: None,
-                });
-            }
-            let clean_prefix = prefix.trim_start_matches('/');
-            let list_dir = if clean_prefix.is_empty() {
-                None
-            } else if let Some(dir) = clean_prefix.strip_suffix('/') {
-                let dir = dir.trim_end_matches('/');
-                if dir.is_empty() {
-                    None
-                } else {
-                    Some(parse_path(dir)?)
-                }
-            } else if let Some((dir, _)) = clean_prefix.rsplit_once('/') {
-                let dir = dir.trim_end_matches('/');
-                if dir.is_empty() {
-                    None
-                } else {
-                    Some(parse_path(dir)?)
-                }
-            } else {
-                None
-            };
-
-            let limit_usize = limit as usize;
-            let offset_path = cursor.and_then(|c| StorePath::parse(c).ok());
-            let mut objects = if let Some(offset) = offset_path.as_ref() {
-                match collect_list_stream(
-                    inner.list_with_offset(list_dir.as_ref(), offset),
-                    clean_prefix,
-                    cursor,
-                    ordered_listing.then_some(limit_usize + 1),
-                )
-                .await
-                {
-                    Ok(items) => items,
-                    Err(
-                        object_store::Error::NotSupported { .. }
-                        | object_store::Error::NotImplemented { .. },
-                    ) => collect_list_stream(
-                        inner.list(list_dir.as_ref()),
-                        clean_prefix,
-                        cursor,
-                        ordered_listing.then_some(limit_usize + 1),
-                    )
-                    .await
-                    .map_err(map_os_error)?,
-                    Err(err) => return Err(map_os_error(err)),
-                }
-            } else {
-                collect_list_stream(
-                    inner.list(list_dir.as_ref()),
-                    clean_prefix,
-                    cursor,
-                    ordered_listing.then_some(limit_usize + 1),
-                )
+    async fn presign(&self, req: PresignRequest) -> Result<Option<PresignedUrl>, PortError> {
+        let Some(signer) = self.signer.as_ref() else {
+            return Ok(None);
+        };
+        let path = parse_path(&req.key)?;
+        let method = match req.method {
+            PresignMethod::Get => http::Method::GET,
+            PresignMethod::Put => http::Method::PUT,
+        };
+        let expires = Duration::from_secs(req.expires_secs);
+        let mut opts = SignedUrlOptions::default();
+        let mut headers = Vec::new();
+        if let Some(ct) = req.content_type {
+            let header_val = http::HeaderValue::from_str(&ct).map_err(|e| {
+                PortError::InvalidInput(format!("invalid presign content-type {ct:?}: {e}"))
+            })?;
+            opts = opts.with_signed_header(http::header::CONTENT_TYPE, header_val);
+            headers.push(("Content-Type".to_owned(), ct));
+        }
+        if let Some(checksum) = req.checksum_sha256_b64 {
+            let header_val = http::HeaderValue::from_str(&checksum).map_err(|e| {
+                PortError::InvalidInput(format!(
+                    "invalid presign x-amz-checksum-sha256 {checksum:?}: {e}"
+                ))
+            })?;
+            opts = opts.with_signed_header(
+                http::header::HeaderName::from_static("x-amz-checksum-sha256"),
+                header_val,
+            );
+            headers.push(("x-amz-checksum-sha256".to_owned(), checksum));
+        }
+        if req.if_none_match_star {
+            opts = opts.with_signed_header(
+                http::header::IF_NONE_MATCH,
+                http::HeaderValue::from_static("*"),
+            );
+            headers.push(("If-None-Match".to_owned(), "*".to_owned()));
+        }
+        // Note: `object_store 0.14.3` forbids `content-length` in
+        // `SignedUrlOptions::with_signed_header`
+        // (`RESERVED_SIGNED_HEADERS`); `x-amz-checksum-sha256` already
+        // cryptographically binds exact body content and length on S3/R2.
+        let url = if headers.is_empty() {
+            signer
+                .signed_url(method, &path, expires)
                 .await
                 .map_err(map_os_error)?
-            };
-
-            if !ordered_listing {
-                objects.sort_by(|a, b| a.key.cmp(&b.key));
-            }
-            let has_more = objects.len() > limit_usize;
-            if has_more {
-                objects.truncate(limit_usize);
-            }
-            let next_cursor = if has_more {
-                objects.last().map(|m| m.key.clone())
-            } else {
-                None
-            };
-            Ok(ListPage {
-                objects,
-                next_cursor,
-            })
-        })
-    }
-
-    fn presign<'a>(
-        &'a self,
-        req: PresignRequest,
-    ) -> BoxFuture<'a, Result<Option<PresignedUrl>, PortError>> {
-        let signer = self.signer.clone();
-        Box::pin(async move {
-            let Some(signer) = signer else {
-                return Ok(None);
-            };
-            let path = parse_path(&req.key)?;
-            let method = match req.method {
-                PresignMethod::Get => http::Method::GET,
-                PresignMethod::Put => http::Method::PUT,
-            };
-            let expires = Duration::from_secs(req.expires_secs);
-            let mut opts = SignedUrlOptions::default();
-            let mut headers = Vec::new();
-            if let Some(ct) = req.content_type {
-                let header_val = http::HeaderValue::from_str(&ct).map_err(|e| {
-                    PortError::InvalidInput(format!("invalid presign content-type {ct:?}: {e}"))
-                })?;
-                opts = opts.with_signed_header(http::header::CONTENT_TYPE, header_val);
-                headers.push(("Content-Type".to_owned(), ct));
-            }
-            if let Some(checksum) = req.checksum_sha256_b64 {
-                let header_val = http::HeaderValue::from_str(&checksum).map_err(|e| {
-                    PortError::InvalidInput(format!(
-                        "invalid presign x-amz-checksum-sha256 {checksum:?}: {e}"
-                    ))
-                })?;
-                opts = opts.with_signed_header(
-                    http::header::HeaderName::from_static("x-amz-checksum-sha256"),
-                    header_val,
-                );
-                headers.push(("x-amz-checksum-sha256".to_owned(), checksum));
-            }
-            if req.if_none_match_star {
-                opts = opts.with_signed_header(
-                    http::header::IF_NONE_MATCH,
-                    http::HeaderValue::from_static("*"),
-                );
-                headers.push(("If-None-Match".to_owned(), "*".to_owned()));
-            }
-            // Note: `object_store 0.14.3` forbids `content-length` in
-            // `SignedUrlOptions::with_signed_header`
-            // (`RESERVED_SIGNED_HEADERS`); `x-amz-checksum-sha256` already
-            // cryptographically binds exact body content and length on S3/R2.
-            let url = if headers.is_empty() {
-                signer
-                    .signed_url(method, &path, expires)
-                    .await
-                    .map_err(map_os_error)?
-            } else {
-                signer
-                    .signed_url_opts(method, &path, expires, &opts)
-                    .await
-                    .map_err(map_os_error)?
-            };
-            let now_secs = SystemClock.now_unix_seconds();
-            Ok(Some(PresignedUrl {
-                url,
-                headers,
-                expires_at_secs: now_secs.saturating_add(req.expires_secs as i64),
-            }))
-        })
+        } else {
+            signer
+                .signed_url_opts(method, &path, expires, &opts)
+                .await
+                .map_err(map_os_error)?
+        };
+        let now_secs = SystemClock.now_unix_seconds();
+        Ok(Some(PresignedUrl {
+            url,
+            headers,
+            expires_at_secs: now_secs.saturating_add(req.expires_secs as i64),
+        }))
     }
 }
 

@@ -1,5 +1,5 @@
 //! Thin Axum transport handlers for `/_internal/compute/*` delegating domain
-//! execution to [`prusik_core::compute`].
+//! execution to [`prusik_core::domain::compute`].
 //!
 //! Powers split-compute topologies including Cloudflare Containers, Google
 //! Cloud Run, AWS Lambda, and self-hosted dedicated compute workers.
@@ -15,10 +15,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
-use prusik_core::KNOT_VERSION;
-use prusik_core::compute::{
+use prusik_core::domain::compute::{
     ComputeContext, execute_compact, execute_ingest_pack, execute_receive_pack, execute_remote_sync,
 };
+use prusik_core::domain::identity::KNOT_VERSION;
 use prusik_git::{CompactionPolicy, gunzip_bounded};
 use prusik_ports::{
     Clock, CompactionRequest, Entropy, HeavyIngestRequest, HttpClient, ObjectStore, PortError,
@@ -78,6 +78,7 @@ impl ComputeServerState {
                 "compute mode requires a non-empty compute secret".to_owned(),
             ));
         }
+
         Ok(Self {
             objects,
             meta: None,
@@ -91,8 +92,8 @@ impl ComputeServerState {
         })
     }
 
-    /// Builds the core [`ComputeContext`] passed into [`prusik_core::compute`]
-    /// executors.
+    /// Builds the core [`ComputeContext`] passed into
+    /// [`prusik_core::domain::compute`] executors.
     pub fn context(&self) -> ComputeContext {
         ComputeContext {
             objects: Arc::clone(&self.objects),
@@ -135,6 +136,7 @@ fn wire_error_with_size_limit(err: &WireError, size_limit: Option<u64>) -> Respo
             HeaderValue::from(limit),
         );
     }
+
     resp
 }
 
@@ -237,7 +239,7 @@ async fn handle_ingest_pack(
     let limit = payload.limits.max_pack_bytes;
     match execute_ingest_pack(&state.context(), payload).await {
         Ok(summary) => json_ok_response(&summary),
-        Err(err) => wire_error_with_size_limit(&err.into_wire(), Some(limit)),
+        Err(err) => wire_error_with_size_limit(&err, Some(limit)),
     }
 }
 
@@ -341,7 +343,7 @@ async fn handle_receive_pack(
     .await
     {
         Ok(result) => json_ok_response(&result),
-        Err(err) => wire_error_with_size_limit(&err.into_wire(), Some(limits.max_pack_bytes)),
+        Err(err) => wire_error_with_size_limit(&err, Some(limits.max_pack_bytes)),
     }
 }
 
@@ -352,7 +354,7 @@ async fn handle_compact(State(state): State<Arc<ComputeServerState>>, req: Reque
     };
     match execute_compact(&state.context(), payload).await {
         Ok(summary) => json_ok_response(&summary),
-        Err(err) => wire_error_response(&err.into_wire()),
+        Err(err) => wire_error_response(&err),
     }
 }
 
@@ -367,7 +369,7 @@ async fn handle_remote_sync(
     let limit = payload.limits.max_pack_bytes;
     match execute_remote_sync(&state.context(), payload).await {
         Ok(summary) => json_ok_response(&summary),
-        Err(err) => wire_error_with_size_limit(&err.into_wire(), Some(limit)),
+        Err(err) => wire_error_with_size_limit(&err, Some(limit)),
     }
 }
 

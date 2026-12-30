@@ -94,6 +94,7 @@ impl PrusikSshSession {
             None => Verdict::Offered,
         };
         self.decided = Some((user.to_owned(), wire_blob.clone(), verdict.clone()));
+
         Some((verdict, wire_blob))
     }
 
@@ -145,6 +146,7 @@ impl PrusikSshSession {
             ClaimResolution::Unresolved => Verdict::Refused,
         };
         self.cached_claim = Some(resolved);
+
         verdict
     }
 }
@@ -232,7 +234,6 @@ impl Handler for PrusikSshSession {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn pty_request(
         &mut self,
         channel: ChannelId,
@@ -245,6 +246,7 @@ impl Handler for PrusikSshSession {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         session.channel_success(channel)?;
+
         Ok(())
     }
 

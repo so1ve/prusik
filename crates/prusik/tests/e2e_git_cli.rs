@@ -1,13 +1,11 @@
 #![forbid(unsafe_code)]
 //! Comprehensive real-`git` CLI end-to-end integration test suite against the
-//! full `prusik` Milestone 1 stack (`prusik` SQLite + LocalFS +
-//! Axum HTTP/WS + `prusik-core` + `prusik-git` + `prusik-reads` +
-//! `prusik-social`).
+//! full `prusik` stack (`prusik` SQLite + LocalFS + Axum HTTP/WS +
+//! `prusik-core` + `prusik-git` + `prusik-reads` + `prusik-social`).
 
 mod common;
 
-use std::io::Write as _;
-use std::net::SocketAddr;
+use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -22,7 +20,7 @@ use prusik::{HttpLimits, NativeKnot, ObjectStoreAdapter, router as native_router
 use prusik_atproto::K256Signer;
 use prusik_atrepo::{Ipld, decode_car, decode_frame};
 use prusik_core::KnotConfig;
-use prusik_ports::{FirehoseReplay, GitMetaReader, HttpClient};
+use prusik_ports::HttpClient;
 use prusik_testutil::MockHttpClient;
 use prusik_types::{
     AccountDid, AdmissionPolicy, ObjectFormat, RepoDid, Sha256Digest, lowercase_hex,
@@ -37,14 +35,12 @@ use url::Url;
 type TestWsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-// ---------------------------------------------------------------------------
 // Real SQLite/LocalFS/Axum test server harness (backed by shared
 // common::LiveKnot)
-// ---------------------------------------------------------------------------
 
 struct E2eServer {
     live: LiveKnot,
-    addr: SocketAddr,
+    authority: String,
     base_url: String,
     knot: Arc<NativeKnot>,
     http: reqwest::Client,
@@ -92,14 +88,14 @@ impl E2eServer {
             Some(64 * 1024 * 1024),
         )
         .await;
-        let addr = live.addr;
+        let authority = live.base_url.authority().to_owned();
         let base_url = live.base_url.as_str().trim_end_matches('/').to_owned();
         let knot = Arc::clone(&live.knot);
         let http = live.http.clone();
 
         Self {
             live,
-            addr,
+            authority,
             base_url,
             knot,
             http,
@@ -128,19 +124,20 @@ impl E2eServer {
     }
 
     fn auth_git_url(&self, repo_path: &str, jwt: &str) -> String {
-        format!("http://x:{jwt}@{}/{repo_path}", self.addr)
+        format!("http://x:{jwt}@{}/{repo_path}", self.authority)
     }
 
     fn anon_git_url(&self, repo_path: &str) -> String {
-        format!("http://{}/{repo_path}", self.addr)
+        format!("http://{}/{repo_path}", self.authority)
     }
 }
 
-async fn connect_ws(addr: SocketAddr, path_and_query: &str) -> TestWsStream {
-    let (ws, resp) = tokio_tungstenite::connect_async(format!("ws://{addr}{path_and_query}"))
+async fn connect_ws(authority: &str, path_and_query: &str) -> TestWsStream {
+    let (ws, resp) = tokio_tungstenite::connect_async(format!("ws://{authority}{path_and_query}"))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+
     ws
 }
 
@@ -161,9 +158,7 @@ async fn next_ws_binary(ws: &mut TestWsStream, timeout: Duration) -> Option<Vec<
     .flatten()
 }
 
-// ---------------------------------------------------------------------------
 // Real `git` subprocess helpers
-// ---------------------------------------------------------------------------
 
 fn git_cmd_with_env(cwd: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> std::process::Output {
     let mut cmd = Command::new("git");
@@ -253,10 +248,8 @@ fn init_commit_repo(dir: &Path, object_format: &str) {
     );
 }
 
-// ---------------------------------------------------------------------------
 // 1. Real git push & clone (BOTH SHA-256 and SHA-1, v2 + v0/v1, REF_DELTA,
 //    tags, deleteBranch)
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn real_git_push_and_clone_sha256_and_sha1_v2_v0_delta_tags_and_delete_branch() {
@@ -464,10 +457,8 @@ async fn real_git_push_and_clone_sha256_and_sha1_v2_v0_delta_tags_and_delete_bra
     );
 }
 
-// ---------------------------------------------------------------------------
 // 2. Partial clone (--filter=tree:0, --filter=blob:none) & Shallow +
 //    --unshallow
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn real_git_partial_clones_and_shallow_unshallow() {
@@ -555,9 +546,7 @@ async fn real_git_partial_clones_and_shallow_unshallow() {
     git_ok(&shallow_repo, &["fsck", "--full"]);
 }
 
-// ---------------------------------------------------------------------------
 // 3. All 13 `org.tangled.git.*` Read XRPC endpoints on a real pushed repo
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn all_13_git_read_xrpc_endpoints_over_real_pushed_repo() {
@@ -897,9 +886,7 @@ async fn all_13_git_read_xrpc_endpoints_over_real_pushed_repo() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // 4. Full ATProto PDS + Social + submitPatch + Live & Replay WS subscribeRepos
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pds_social_submit_patch_and_live_ws_firehose_end_to_end() {
@@ -907,7 +894,11 @@ async fn pds_social_submit_patch_and_live_ws_firehose_end_to_end() {
 
     // Connect live WebSocket BEFORE creating the repo so we observe live
     // stamped frames!
-    let mut live_ws = connect_ws(srv.addr, "/xrpc/com.atproto.sync.subscribeRepos?cursor=0").await;
+    let mut live_ws = connect_ws(
+        &srv.authority,
+        "/xrpc/com.atproto.sync.subscribeRepos?cursor=0",
+    )
+    .await;
 
     let repo_did = srv.create_repo("social-e2e", false, "soc-create").await;
 
@@ -1158,7 +1149,7 @@ async fn pds_social_submit_patch_and_live_ws_firehose_end_to_end() {
     // Verify keep refs are pinned in RepoMetaStore AND hidden from real `git
     // ls-remote`
     let did_typed = RepoDid::new(&repo_did).unwrap();
-    let snap = srv.knot.meta.list_refs(&did_typed).await.unwrap();
+    let snap = srv.knot.service.meta.list_refs(&did_typed).await.unwrap();
     assert_eq!(
         snap.refs
             .keys()
@@ -1208,7 +1199,7 @@ async fn pds_social_submit_patch_and_live_ws_firehose_end_to_end() {
     // body["seq"]!
     let mut live_seqs = Vec::new();
     let mut live_types = Vec::new();
-    let expected_latest = srv.knot.firehose.latest_seq().await.unwrap();
+    let expected_latest = srv.knot.firehose_replay().latest_seq().await.unwrap();
     assert!(
         expected_latest >= 10,
         "expected >=10 frames, got {expected_latest}"
@@ -1248,8 +1239,11 @@ async fn pds_social_submit_patch_and_live_ws_firehose_end_to_end() {
 
     // Verify fresh replay WS subscriber from cursor=0 receives identical
     // monotonic stamped seqs
-    let mut replay_ws =
-        connect_ws(srv.addr, "/xrpc/com.atproto.sync.subscribeRepos?cursor=0").await;
+    let mut replay_ws = connect_ws(
+        &srv.authority,
+        "/xrpc/com.atproto.sync.subscribeRepos?cursor=0",
+    )
+    .await;
     for expected_seq in 1..=expected_latest {
         let Some(bytes) = next_ws_binary(&mut replay_ws, Duration::from_secs(3)).await else {
             panic!("missing replayed frame {expected_seq}");
@@ -1262,14 +1256,16 @@ async fn pds_social_submit_patch_and_live_ws_firehose_end_to_end() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 5. Private Repo Zero-Leak End-to-End (real git + live/replay WS firehose)
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn private_repo_zero_leak_with_real_git_and_ws_firehose() {
     let srv = E2eServer::start(ObjectFormat::Sha1).await;
-    let mut live_ws = connect_ws(srv.addr, "/xrpc/com.atproto.sync.subscribeRepos?cursor=0").await;
+    let mut live_ws = connect_ws(
+        &srv.authority,
+        "/xrpc/com.atproto.sync.subscribeRepos?cursor=0",
+    )
+    .await;
 
     let priv_did = srv.create_repo("top-secret", true, "priv-create").await;
 
@@ -1364,7 +1360,7 @@ async fn private_repo_zero_leak_with_real_git_and_ws_firehose() {
     let pub_did = srv
         .create_repo("public-sentinel", false, "pub-sentinel")
         .await;
-    let total_seq = srv.knot.firehose.latest_seq().await.unwrap();
+    let total_seq = srv.knot.firehose_replay().latest_seq().await.unwrap();
     assert!(total_seq >= 4);
 
     // Verify EVERY frame on live WS belongs strictly to pub_did — ZERO priv_did
@@ -1393,10 +1389,8 @@ async fn private_repo_zero_leak_with_real_git_and_ws_firehose() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 6. Git LFS Batch + PUT/GET (206 Range + 422 SHA-256 mismatch) + Gzip Bomb +
 //    NativeKnot smoke
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn git_lfs_range_sha256_mismatch_gzip_bomb_and_native_knot_router_smoke() {

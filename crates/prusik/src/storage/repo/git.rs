@@ -1,39 +1,36 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use bytes::Bytes;
-use prusik_core::compute::{paginate_commits, walk_commit_graph_from_tip};
+use prusik_core::domain::compute::{paginate_commits, walk_commit_graph_from_tip};
+use prusik_macros::FromRow;
 use prusik_ports::{
     Clock, CommitGraphPage, CommitGraphQuery, CommitRow, CompactionSwapTx, PackLocation, PackMeta,
     PackState, PortError, PushCommitResult, PushCommitTx, RefSnapshot, RefUpdate, RepoGitSnapshot,
 };
 use prusik_types::{BranchName, ObjectKind, Oid, RefName, RefTransition, RepoDid};
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 use super::{atproto, schema};
 use crate::SystemClock;
-use crate::storage::sqlite_util::map_sql;
+use crate::storage::sqlite_util::{FromRow, Row, SqliteExt, map_sql};
+
+#[derive(FromRow)]
+struct GitRefRow {
+    #[row(from_str)]
+    name: RefName,
+    #[row(parse(from = "&[u8]", with = "Oid::from_bytes"))]
+    oid: Oid,
+}
 
 fn load_ref_snapshot(
     conn: &Connection,
     default_branch: BranchName,
 ) -> Result<RefSnapshot, PortError> {
-    let mut stmt = conn
-        .prepare("SELECT name, oid FROM git_refs ORDER BY name ASC")
-        .map_err(map_sql)?;
-    let rows = stmt
-        .query_map([], |row| {
-            let name: String = row.get(0)?;
-            let oid: Vec<u8> = row.get(1)?;
-            Ok((name, oid))
-        })
-        .map_err(map_sql)?;
-    let mut refs = BTreeMap::new();
-    for item in rows {
-        let (name, oid_bytes) = item.map_err(map_sql)?;
-        let ref_name = RefName::new(name).map_err(|e| PortError::Corrupt(e.to_string()))?;
-        let oid = Oid::from_bytes(&oid_bytes).map_err(|e| PortError::Corrupt(e.to_string()))?;
-        refs.insert(ref_name, oid);
-    }
+    let refs: BTreeMap<RefName, Oid> = conn
+        .fetch_all::<GitRefRow>("SELECT name, oid FROM git_refs ORDER BY name ASC", [])?
+        .into_iter()
+        .map(|row| (row.name, row.oid))
+        .collect();
 
     Ok(RefSnapshot {
         default_branch,
@@ -51,111 +48,152 @@ fn parse_pack_state(state_str: &str, retiring_at: Option<i64>) -> Result<PackSta
     }
 }
 
-fn decode_pack_meta_row(row: &Row<'_>) -> Result<PackMeta, PortError> {
-    let pack_id: String = row.get(0).map_err(map_sql)?;
-    let level: i64 = row.get(1).map_err(map_sql)?;
-    let byte_size: i64 = row.get(2).map_err(map_sql)?;
-    let object_count: i64 = row.get(3).map_err(map_sql)?;
-    let inline_bytes: Option<Vec<u8>> = row.get(4).map_err(map_sql)?;
-    let state_str: String = row.get(5).map_err(map_sql)?;
-    let retiring_at: Option<i64> = row.get(6).map_err(map_sql)?;
-    let created_at_secs: i64 = row.get(7).map_err(map_sql)?;
-
-    let state = parse_pack_state(&state_str, retiring_at)?;
-
-    Ok(PackMeta {
-        pack_id,
-        level: level as u8,
-        byte_size: byte_size as u64,
-        object_count: object_count as u64,
-        inline_bytes: inline_bytes.map(Bytes::from),
-        state,
-        created_at_secs,
-    })
+#[derive(FromRow)]
+struct PackMetaRow {
+    pack_id: String,
+    #[row(try_from = "i64")]
+    level: u8,
+    #[row(try_from = "i64")]
+    byte_size: u64,
+    #[row(try_from = "i64")]
+    object_count: u64,
+    #[row(bytes)]
+    inline_bytes: Option<Bytes>,
+    state: String,
+    retiring_at: Option<i64>,
+    created_at_secs: i64,
 }
 
-fn decode_pack_header_row(row: &Row<'_>) -> Result<PackMeta, PortError> {
-    let pack_id: String = row.get(0).map_err(map_sql)?;
-    let level: i64 = row.get(1).map_err(map_sql)?;
-    let byte_size: i64 = row.get(2).map_err(map_sql)?;
-    let object_count: i64 = row.get(3).map_err(map_sql)?;
-    let state_str: String = row.get(4).map_err(map_sql)?;
-    let retiring_at: Option<i64> = row.get(5).map_err(map_sql)?;
-    let created_at_secs: i64 = row.get(6).map_err(map_sql)?;
-
-    let state = parse_pack_state(&state_str, retiring_at)?;
-
-    Ok(PackMeta {
-        pack_id,
-        level: level as u8,
-        byte_size: byte_size as u64,
-        object_count: object_count as u64,
-        inline_bytes: None,
-        state,
-        created_at_secs,
-    })
-}
-
-fn decode_pack_location_row(row: &Row<'_>) -> Result<PackLocation, PortError> {
-    let oid_bytes: Vec<u8> = row.get(0).map_err(map_sql)?;
-    let kind_num: i64 = row.get(1).map_err(map_sql)?;
-    let pack_id: String = row.get(2).map_err(map_sql)?;
-    let offset: i64 = row.get(3).map_err(map_sql)?;
-    let clen: i64 = row.get(4).map_err(map_sql)?;
-    let ulen: i64 = row.get(5).map_err(map_sql)?;
-    let base_bytes: Option<Vec<u8>> = row.get(6).map_err(map_sql)?;
-
-    let oid = Oid::from_bytes(&oid_bytes).map_err(|e| PortError::Corrupt(e.to_string()))?;
-    let kind = ObjectKind::from_u8(kind_num as u8)
-        .ok_or_else(|| PortError::Corrupt(format!("bad object kind {kind_num}")))?;
-    let delta_base = base_bytes
-        .as_deref()
-        .map(Oid::from_bytes)
-        .transpose()
-        .map_err(|e| PortError::Corrupt(e.to_string()))?;
-
-    Ok(PackLocation {
-        oid,
-        kind,
-        pack_id,
-        pack_offset: offset as u64,
-        compressed_len: clen as u64,
-        uncompressed_len: ulen as u64,
-        delta_base,
-    })
-}
-
-fn decode_commit_row(row: &Row<'_>) -> Result<CommitRow, PortError> {
-    let oid_bytes: Vec<u8> = row.get(0).map_err(map_sql)?;
-    let tree_bytes: Vec<u8> = row.get(1).map_err(map_sql)?;
-    let parents_blob: Vec<u8> = row.get(2).map_err(map_sql)?;
-    let author_time: i64 = row.get(3).map_err(map_sql)?;
-    let committer_time: i64 = row.get(4).map_err(map_sql)?;
-    let author_line: String = row.get(5).map_err(map_sql)?;
-    let summary: String = row.get(6).map_err(map_sql)?;
-
-    let oid = Oid::from_bytes(&oid_bytes).map_err(|e| PortError::Corrupt(e.to_string()))?;
-    let tree_oid = Oid::from_bytes(&tree_bytes).map_err(|e| PortError::Corrupt(e.to_string()))?;
-    let hash_len = oid.format().hash_len();
-    if !parents_blob.len().is_multiple_of(hash_len) {
-        return Err(PortError::Corrupt(
-            "malformed parents blob in git_commits".into(),
-        ));
+impl PackMetaRow {
+    fn into_pack_meta(self) -> Result<PackMeta, PortError> {
+        let state = parse_pack_state(&self.state, self.retiring_at)?;
+        Ok(PackMeta {
+            pack_id: self.pack_id,
+            level: self.level,
+            byte_size: self.byte_size,
+            object_count: self.object_count,
+            inline_bytes: self.inline_bytes,
+            state,
+            created_at_secs: self.created_at_secs,
+        })
     }
-    let mut parents = Vec::with_capacity(parents_blob.len() / hash_len);
-    for chunk in parents_blob.chunks_exact(hash_len) {
-        parents.push(Oid::from_bytes(chunk).map_err(|e| PortError::Corrupt(e.to_string()))?);
-    }
+}
 
-    Ok(CommitRow {
-        oid,
-        tree_oid,
-        parents,
-        author_time,
-        committer_time,
-        author_line,
-        summary,
-    })
+#[derive(FromRow)]
+struct PackHeaderRow {
+    pack_id: String,
+    #[row(try_from = "i64")]
+    level: u8,
+    #[row(try_from = "i64")]
+    byte_size: u64,
+    #[row(try_from = "i64")]
+    object_count: u64,
+    state: String,
+    retiring_at: Option<i64>,
+    created_at_secs: i64,
+}
+
+impl PackHeaderRow {
+    fn into_pack_meta(self) -> Result<PackMeta, PortError> {
+        let state = parse_pack_state(&self.state, self.retiring_at)?;
+        Ok(PackMeta {
+            pack_id: self.pack_id,
+            level: self.level,
+            byte_size: self.byte_size,
+            object_count: self.object_count,
+            inline_bytes: None,
+            state,
+            created_at_secs: self.created_at_secs,
+        })
+    }
+}
+
+fn parse_object_kind(raw: i64) -> Result<ObjectKind, String> {
+    u8::try_from(raw)
+        .ok()
+        .and_then(ObjectKind::from_u8)
+        .ok_or_else(|| format!("bad object kind {raw}"))
+}
+
+#[derive(FromRow)]
+struct PackLocationRow {
+    #[row(parse(from = "&[u8]", with = "Oid::from_bytes"))]
+    oid: Oid,
+    #[row(parse(from = "i64", with = "parse_object_kind"))]
+    kind: ObjectKind,
+    pack_id: String,
+    #[row(try_from = "i64")]
+    pack_offset: u64,
+    #[row(try_from = "i64")]
+    compressed_len: u64,
+    #[row(try_from = "i64")]
+    uncompressed_len: u64,
+    #[row(parse(from = "&[u8]", with = "Oid::from_bytes"))]
+    delta_base: Option<Oid>,
+}
+
+impl From<PackLocationRow> for PackLocation {
+    fn from(row: PackLocationRow) -> Self {
+        Self {
+            oid: row.oid,
+            kind: row.kind,
+            pack_id: row.pack_id,
+            pack_offset: row.pack_offset,
+            compressed_len: row.compressed_len,
+            uncompressed_len: row.uncompressed_len,
+            delta_base: row.delta_base,
+        }
+    }
+}
+
+impl FromRow for PackLocation {
+    fn from_row(row: &Row<'_>) -> Result<Self, PortError> {
+        PackLocationRow::from_row(row).map(Self::from)
+    }
+}
+
+#[derive(FromRow)]
+struct CommitDbRow {
+    #[row(parse(from = "&[u8]", with = "Oid::from_bytes"))]
+    oid: Oid,
+    #[row(parse(from = "&[u8]", with = "Oid::from_bytes"))]
+    tree_oid: Oid,
+    parents_blob: Vec<u8>,
+    author_time: i64,
+    committer_time: i64,
+    author_line: String,
+    summary: String,
+}
+
+impl CommitDbRow {
+    fn into_commit_row(self) -> Result<CommitRow, PortError> {
+        let hash_len = self.oid.format().hash_len();
+        if !self.parents_blob.len().is_multiple_of(hash_len) {
+            return Err(PortError::Corrupt(
+                "malformed parents blob in git_commits".into(),
+            ));
+        }
+        let mut parents = Vec::with_capacity(self.parents_blob.len() / hash_len);
+        for chunk in self.parents_blob.chunks_exact(hash_len) {
+            parents.push(Oid::from_bytes(chunk).map_err(|e| PortError::Corrupt(e.to_string()))?);
+        }
+
+        Ok(CommitRow {
+            oid: self.oid,
+            tree_oid: self.tree_oid,
+            parents,
+            author_time: self.author_time,
+            committer_time: self.committer_time,
+            author_line: self.author_line,
+            summary: self.summary,
+        })
+    }
+}
+
+impl FromRow for CommitRow {
+    fn from_row(row: &Row<'_>) -> Result<Self, PortError> {
+        CommitDbRow::from_row(row)?.into_commit_row()
+    }
 }
 
 fn upsert_pack(tx: &Transaction<'_>, pack: &PackMeta) -> Result<(), PortError> {
@@ -163,7 +201,7 @@ fn upsert_pack(tx: &Transaction<'_>, pack: &PackMeta) -> Result<(), PortError> {
         PackState::Active => ("active", None),
         PackState::Retiring { retiring_at_secs } => ("retiring", Some(retiring_at_secs)),
     };
-    tx.execute(
+    tx.exec(
         "INSERT OR REPLACE INTO git_packs (pack_id, level, byte_size, object_count, inline_bytes, state, retiring_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             &pack.pack_id,
@@ -175,8 +213,7 @@ fn upsert_pack(tx: &Transaction<'_>, pack: &PackMeta) -> Result<(), PortError> {
             retiring_at,
             pack.created_at_secs,
         ],
-    )
-    .map_err(map_sql)?;
+    )?;
 
     Ok(())
 }
@@ -237,21 +274,11 @@ fn query_objects_batch(conn: &Connection, oids: &[Oid]) -> Result<Vec<PackLocati
     }
     let hex_json = serde_json::to_string(oids)
         .map_err(|e| PortError::Internal(format!("serialize oid batch: {e}")))?;
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base \
-             FROM git_objects WHERE oid IN (SELECT unhex(value) FROM json_each(?1))",
-        )
-        .map_err(map_sql)?;
-    let rows = stmt
-        .query_map(params![hex_json], |row| Ok(decode_pack_location_row(row)))
-        .map_err(map_sql)?;
-    let mut out = Vec::with_capacity(oids.len());
-    for item in rows {
-        out.push(item.map_err(map_sql)??);
-    }
-
-    Ok(out)
+    conn.fetch_all(
+        "SELECT oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base \
+         FROM git_objects WHERE oid IN (SELECT unhex(value) FROM json_each(?1))",
+        params![hex_json],
+    )
 }
 
 pub(super) fn lookup_objects(
@@ -259,8 +286,6 @@ pub(super) fn lookup_objects(
     oids: &[Oid],
     max_delta_depth: usize,
 ) -> Result<Vec<PackLocation>, PortError> {
-    use std::collections::{HashMap, HashSet};
-
     if oids.is_empty() {
         return Ok(Vec::new());
     }
@@ -295,68 +320,46 @@ pub(super) fn lookup_objects(
 }
 
 pub(super) fn list_packs(conn: &Connection) -> Result<Vec<PackMeta>, PortError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT pack_id, level, byte_size, object_count, inline_bytes, state, retiring_at, created_at \
-             FROM git_packs ORDER BY created_at ASC",
-        )
-        .map_err(map_sql)?;
-    let rows = stmt
-        .query_map([], |row| Ok(decode_pack_meta_row(row)))
-        .map_err(map_sql)?;
-    let mut out = Vec::new();
-    for item in rows {
-        out.push(item.map_err(map_sql)??);
-    }
-
-    Ok(out)
+    conn.fetch_all::<PackMetaRow>(
+        "SELECT pack_id, level, byte_size, object_count, inline_bytes, state, retiring_at, created_at \
+         FROM git_packs ORDER BY created_at ASC",
+        [],
+    )?
+    .into_iter()
+    .map(PackMetaRow::into_pack_meta)
+    .collect()
 }
 
 pub(super) fn list_pack_headers(conn: &Connection) -> Result<Vec<PackMeta>, PortError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT pack_id, level, byte_size, object_count, state, retiring_at, created_at \
-             FROM git_packs ORDER BY created_at ASC",
-        )
-        .map_err(map_sql)?;
-    let rows = stmt
-        .query_map([], |row| Ok(decode_pack_header_row(row)))
-        .map_err(map_sql)?;
-    let mut out = Vec::new();
-    for item in rows {
-        out.push(item.map_err(map_sql)??);
-    }
-
-    Ok(out)
+    conn.fetch_all::<PackHeaderRow>(
+        "SELECT pack_id, level, byte_size, object_count, state, retiring_at, created_at \
+         FROM git_packs ORDER BY created_at ASC",
+        [],
+    )?
+    .into_iter()
+    .map(PackHeaderRow::into_pack_meta)
+    .collect()
 }
 
 pub(super) fn has_scheduled_compaction(conn: &Connection) -> Result<bool, PortError> {
-    conn.query_row(
+    conn.fetch_one(
         "SELECT EXISTS(SELECT 1 FROM compaction_schedule WHERE id = 1)",
         [],
-        |row| row.get(0),
     )
-    .map_err(map_sql)
 }
 
 pub(super) fn has_retiring_packs(conn: &Connection) -> Result<bool, PortError> {
-    conn.query_row(
+    conn.fetch_one(
         "SELECT EXISTS(SELECT 1 FROM git_packs WHERE state = 'retiring')",
         [],
-        |row| row.get(0),
     )
-    .map_err(map_sql)
 }
 
 pub(super) fn get_commit(conn: &Connection, oid: Oid) -> Result<Option<CommitRow>, PortError> {
-    conn.query_row(
+    conn.fetch_opt(
         "SELECT oid, tree_oid, parents, author_time, committer_time, author_line, summary FROM git_commits WHERE oid = ?1",
         params![oid.as_bytes()],
-        |row| Ok(decode_commit_row(row)),
     )
-    .optional()
-    .map_err(map_sql)?
-    .transpose()
 }
 
 pub(super) fn prefetch_commit_graph(
@@ -365,8 +368,6 @@ pub(super) fn prefetch_commit_graph(
     stop_at: &[Oid],
     limit: usize,
 ) -> Result<Vec<CommitRow>, PortError> {
-    use std::collections::{HashSet, VecDeque};
-
     if starts.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
@@ -382,22 +383,12 @@ pub(super) fn prefetch_commit_graph(
         }
     }
 
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT oid, tree_oid, parents, author_time, committer_time, author_line, summary FROM git_commits WHERE oid = ?1",
-        )
-        .map_err(map_sql)?;
     let mut out = Vec::new();
     while let Some(oid) = queue.pop_front() {
         if out.len() >= limit {
             break;
         }
-        let Some(row) = stmt
-            .query_row(params![oid.as_bytes()], |row| Ok(decode_commit_row(row)))
-            .optional()
-            .map_err(map_sql)?
-            .transpose()?
-        else {
+        let Some(row) = get_commit(conn, oid)? else {
             continue;
         };
         if !stop_set.contains(&oid) {
@@ -409,6 +400,7 @@ pub(super) fn prefetch_commit_graph(
         }
         out.push(row);
     }
+
     Ok(out)
 }
 
@@ -423,12 +415,12 @@ pub(super) fn query_commits(
     }
 
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT oid, tree_oid, parents, author_time, committer_time, author_line, summary FROM git_commits ORDER BY committer_time DESC, oid ASC",
         )
         .map_err(map_sql)?;
     let rows = stmt
-        .query_map([], |row| Ok(decode_commit_row(row)))
+        .query_map([], |row| Ok(CommitRow::from_row(row)))
         .map_err(map_sql)?;
 
     paginate_commits(
@@ -454,14 +446,10 @@ pub(super) fn commit_push(
 
     // 1. Atomic Ref CAS verification & mutation
     for RefUpdate { name, transition } in &tx_req.ref_updates {
-        let current: Option<Vec<u8>> = tx
-            .query_row(
-                "SELECT oid FROM git_refs WHERE name = ?1",
-                params![name.as_str()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(map_sql)?;
+        let current = tx.fetch_opt::<Vec<u8>>(
+            "SELECT oid FROM git_refs WHERE name = ?1",
+            params![name.as_str()],
+        )?;
         let current_oid = current
             .as_deref()
             .map(Oid::from_bytes)
@@ -475,11 +463,10 @@ pub(super) fn commit_push(
                         "ref {name} already exists at {actual}"
                     )));
                 }
-                tx.execute(
+                tx.exec(
                     "INSERT INTO git_refs (name, oid, updated_at) VALUES (?1, ?2, ?3)",
                     params![name.as_str(), new.as_bytes(), now],
-                )
-                .map_err(map_sql)?;
+                )?;
             }
             RefTransition::Advance { old, new } => {
                 if current_oid != Some(old) {
@@ -487,11 +474,10 @@ pub(super) fn commit_push(
                         "ref {name} expected {old}, found {current_oid:?}"
                     )));
                 }
-                tx.execute(
+                tx.exec(
                     "UPDATE git_refs SET oid = ?1, updated_at = ?2 WHERE name = ?3",
                     params![new.as_bytes(), now, name.as_str()],
-                )
-                .map_err(map_sql)?;
+                )?;
             }
             RefTransition::Delete { old } => {
                 if current_oid != Some(old) {
@@ -499,22 +485,20 @@ pub(super) fn commit_push(
                         "ref {name} delete expected {old}, found {current_oid:?}"
                     )));
                 }
-                tx.execute(
+                tx.exec(
                     "DELETE FROM git_refs WHERE name = ?1",
                     params![name.as_str()],
-                )
-                .map_err(map_sql)?;
+                )?;
             }
         }
     }
 
     // 2. Optional default branch update
     if let Some(branch) = tx_req.new_default_branch {
-        tx.execute(
+        tx.exec(
             "UPDATE repo_meta SET default_branch = ?1 WHERE id = 1",
             params![branch.as_str()],
-        )
-        .map_err(map_sql)?;
+        )?;
         meta.default_branch = branch;
     }
 
@@ -588,27 +572,23 @@ pub(super) fn apply_compaction(
         if retire_id == &swap_tx.new_pack.pack_id {
             continue;
         }
-        tx.execute(
+        tx.exec(
             "DELETE FROM git_objects WHERE pack_id = ?1",
             params![retire_id],
-        )
-        .map_err(map_sql)?;
-        tx.execute(
+        )?;
+        tx.exec(
             "UPDATE git_packs SET state = 'retiring', retiring_at = ?1 WHERE pack_id = ?2",
             params![retire_at, retire_id],
-        )
-        .map_err(map_sql)?;
+        )?;
     }
 
     // 4. Prune commit-graph rows for unreachable commits no longer present in
     //    `git_objects`, and clear pending schedule.
-    tx.execute(
+    tx.exec(
         "DELETE FROM git_commits WHERE NOT EXISTS (SELECT 1 FROM git_objects WHERE git_objects.oid = git_commits.oid)",
         [],
-    )
-    .map_err(map_sql)?;
-    tx.execute("DELETE FROM compaction_schedule WHERE id = 1", [])
-        .map_err(map_sql)?;
+    )?;
+    tx.exec("DELETE FROM compaction_schedule WHERE id = 1", [])?;
 
     tx.commit().map_err(map_sql)?;
 
@@ -621,22 +601,19 @@ pub(super) fn schedule_compaction(
     delay_secs: u64,
 ) -> Result<(), PortError> {
     let at = now_secs.saturating_add(delay_secs as i64);
-    conn.execute(
+    conn.exec(
         "INSERT OR REPLACE INTO compaction_schedule (id, scheduled_at) VALUES (1, ?1)",
         params![at],
-    )
-    .map_err(map_sql)?;
+    )?;
 
     Ok(())
 }
 
 pub(super) fn take_due_compaction(conn: &Connection, now_secs: i64) -> Result<bool, PortError> {
-    let deleted = conn
-        .execute(
-            "DELETE FROM compaction_schedule WHERE id = 1 AND scheduled_at <= ?1",
-            params![now_secs],
-        )
-        .map_err(map_sql)?;
+    let deleted = conn.exec(
+        "DELETE FROM compaction_schedule WHERE id = 1 AND scheduled_at <= ?1",
+        params![now_secs],
+    )?;
 
     Ok(deleted > 0)
 }
@@ -645,23 +622,16 @@ pub(super) fn expired_retiring_packs(
     conn: &Connection,
     now_secs: i64,
 ) -> Result<Vec<PackMeta>, PortError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT pack_id, level, byte_size, object_count, inline_bytes, state, retiring_at, created_at \
-             FROM git_packs \
-             WHERE state = 'retiring' AND retiring_at IS NOT NULL AND retiring_at <= ?1 \
-             ORDER BY retiring_at ASC, pack_id ASC",
-        )
-        .map_err(map_sql)?;
-    let rows = stmt
-        .query_map(params![now_secs], |row| Ok(decode_pack_meta_row(row)))
-        .map_err(map_sql)?;
-    let mut out = Vec::new();
-    for item in rows {
-        out.push(item.map_err(map_sql)??);
-    }
-
-    Ok(out)
+    conn.fetch_all::<PackMetaRow>(
+        "SELECT pack_id, level, byte_size, object_count, inline_bytes, state, retiring_at, created_at \
+         FROM git_packs \
+         WHERE state = 'retiring' AND retiring_at IS NOT NULL AND retiring_at <= ?1 \
+         ORDER BY retiring_at ASC, pack_id ASC",
+        params![now_secs],
+    )?
+    .into_iter()
+    .map(PackMetaRow::into_pack_meta)
+    .collect()
 }
 
 pub(super) fn delete_retired_packs(
@@ -673,12 +643,10 @@ pub(super) fn delete_retired_packs(
         .map_err(map_sql)?;
     let mut deleted = 0usize;
     for pack_id in pack_ids {
-        deleted += tx
-            .execute(
-                "DELETE FROM git_packs WHERE pack_id = ?1 AND state = 'retiring'",
-                params![pack_id],
-            )
-            .map_err(map_sql)?;
+        deleted += tx.exec(
+            "DELETE FROM git_packs WHERE pack_id = ?1 AND state = 'retiring'",
+            params![pack_id],
+        )?;
     }
     tx.commit().map_err(map_sql)?;
 
@@ -695,12 +663,10 @@ pub(super) fn defer_retiring_packs(
         .map_err(map_sql)?;
     let mut updated = 0usize;
     for pack_id in pack_ids {
-        updated += tx
-            .execute(
-                "UPDATE git_packs SET retiring_at = ?1 WHERE pack_id = ?2 AND state = 'retiring'",
-                params![next_retiring_at_secs, pack_id],
-            )
-            .map_err(map_sql)?;
+        updated += tx.exec(
+            "UPDATE git_packs SET retiring_at = ?1 WHERE pack_id = ?2 AND state = 'retiring'",
+            params![next_retiring_at_secs, pack_id],
+        )?;
     }
     tx.commit().map_err(map_sql)?;
 
@@ -718,40 +684,16 @@ pub(super) fn export_git_snapshot(
         .ok_or_else(|| PortError::NotFound(repo_did.as_str().to_owned()))?;
     let ref_snapshot = load_ref_snapshot(&tx, meta.default_branch.clone())?;
     let packs = list_packs(&tx)?;
-
-    let objects = {
-        let mut stmt = tx
-            .prepare(
-                "SELECT oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base \
-                 FROM git_objects ORDER BY pack_id ASC, pack_offset ASC",
-            )
-            .map_err(map_sql)?;
-        let rows = stmt
-            .query_map([], |row| Ok(decode_pack_location_row(row)))
-            .map_err(map_sql)?;
-        let mut out = Vec::new();
-        for item in rows {
-            out.push(item.map_err(map_sql)??);
-        }
-        out
-    };
-
-    let commits = {
-        let mut stmt = tx
-            .prepare(
-                "SELECT oid, tree_oid, parents, author_time, committer_time, author_line, summary \
-                 FROM git_commits ORDER BY committer_time DESC, oid ASC",
-            )
-            .map_err(map_sql)?;
-        let rows = stmt
-            .query_map([], |row| Ok(decode_commit_row(row)))
-            .map_err(map_sql)?;
-        let mut out = Vec::new();
-        for item in rows {
-            out.push(item.map_err(map_sql)??);
-        }
-        out
-    };
+    let objects = tx.fetch_all::<PackLocation>(
+        "SELECT oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base \
+         FROM git_objects ORDER BY pack_id ASC, pack_offset ASC",
+        [],
+    )?;
+    let commits = tx.fetch_all::<CommitRow>(
+        "SELECT oid, tree_oid, parents, author_time, committer_time, author_line, summary \
+         FROM git_commits ORDER BY committer_time DESC, oid ASC",
+        [],
+    )?;
 
     Ok(RepoGitSnapshot {
         object_format: meta.object_format,

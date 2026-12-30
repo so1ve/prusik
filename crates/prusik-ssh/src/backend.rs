@@ -10,12 +10,13 @@ use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use prusik_atproto::{AtprotoError, IdentityCache, ResolvedIdentity, SshPublicKey};
-use prusik_core::ssh_auth::{
+use prusik_core::transport::ssh_gateway::resolve_ssh_repo_access;
+use prusik_core::{CoreBody, CoreRequest, KnotService};
+use prusik_ports::{ByteStream, Clock, HttpClient, PortError, portable_async_trait};
+use prusik_protocol::ssh::{
     SSH_REPO_ACCESS_TOKEN_TTL_SECS, SSH_TRANSFER_TOKEN_TTL_SECS, SshGatewayClaims,
     SshRepoAccessResponse, sign_ssh_gateway_token,
 };
-use prusik_core::{CoreBody, CoreRequest, KnotService};
-use prusik_ports::{BoxFuture, ByteStream, Clock, HttpClient, PortError};
 use prusik_types::AccountDid;
 use url::Url;
 
@@ -74,6 +75,7 @@ impl BackendHttpBody {
                 if bytes.len() > max_bytes {
                     return Err(SshBackendError::BodyTooLarge { limit: max_bytes });
                 }
+
                 Ok(bytes)
             }
             Self::Stream(mut stream) => {
@@ -85,6 +87,7 @@ impl BackendHttpBody {
                     }
                     buf.extend_from_slice(&chunk);
                 }
+
                 Ok(Bytes::from(buf))
             }
         }
@@ -144,10 +147,17 @@ impl BackendHttpRequest {
         }
     }
 
-    pub fn with_header(mut self, name: http::HeaderName, value: &str) -> Self {
-        if let Ok(val) = HeaderValue::from_str(value) {
-            self.headers.insert(name, val);
-        }
+    /// Sets an HTTP header with a validated [`HeaderValue`].
+    pub fn with_header(mut self, name: http::HeaderName, value: HeaderValue) -> Self {
+        self.headers.insert(name, value);
+        self
+    }
+
+    /// Sets an HTTP header from a compile-time static ASCII string.
+    ///
+    /// Panics if `value` is not a valid HTTP header value.
+    pub fn with_static_header(mut self, name: http::HeaderName, value: &'static str) -> Self {
+        self.headers.insert(name, HeaderValue::from_static(value));
         self
     }
 }
@@ -179,45 +189,46 @@ impl BackendHttpResponse {
 
 /// Backend abstraction shared by embedded `prusik serve` and standalone
 /// `prusik ssh-gateway`.
+#[portable_async_trait]
 pub trait SshBackend: Send + Sync + 'static {
     /// Public knot hostname shown in SSH greetings and diagnostics.
     fn knot_hostname(&self) -> &str;
 
     /// Resolves an ATProto DID or handle and returns its cached (30s TTL)
     /// authentication-capable PDS SSH public keys.
-    fn resolve_identity_and_keys<'a>(
-        &'a self,
-        claim: &'a OwnerClaim,
-    ) -> BoxFuture<'a, Result<(ResolvedIdentity, Vec<SshPublicKey>), SshBackendError>>;
+    async fn resolve_identity_and_keys(
+        &self,
+        claim: &OwnerClaim,
+    ) -> Result<(ResolvedIdentity, Vec<SshPublicKey>), SshBackendError>;
 
     /// Resolves a DID document from cache (used for shell greetings).
-    fn resolve_identity_by_did<'a>(
-        &'a self,
-        did: &'a AccountDid,
-    ) -> BoxFuture<'a, Result<ResolvedIdentity, SshBackendError>>;
+    async fn resolve_identity_by_did(
+        &self,
+        did: &AccountDid,
+    ) -> Result<ResolvedIdentity, SshBackendError>;
 
     /// Looks up repository visibility, owner, and active non-blocked
     /// collaborators for `git@` offered-key authorization.
-    fn repo_access<'a>(
-        &'a self,
-        seg1: &'a str,
-        seg2: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Option<SshRepoAccessResponse>, SshBackendError>>;
+    async fn repo_access(
+        &self,
+        seg1: &str,
+        seg2: Option<&str>,
+    ) -> Result<Option<SshRepoAccessResponse>, SshBackendError>;
 
     /// Executes a Git Smart HTTP or Git LFS transfer request against the knot,
     /// authenticating as `actor` when `Some`.
-    fn git_http_request<'a>(
-        &'a self,
-        actor: Option<&'a AccountDid>,
+    async fn git_http_request(
+        &self,
+        actor: Option<&AccountDid>,
         req: BackendHttpRequest,
-    ) -> BoxFuture<'a, Result<BackendHttpResponse, SshBackendError>>;
+    ) -> Result<BackendHttpResponse, SshBackendError>;
 
     /// Executes an external HTTP request (e.g. direct presigned R2/S3 LFS
     /// `PUT`/`GET`) without attaching any knot gateway credentials.
-    fn external_http_request<'a>(
-        &'a self,
+    async fn external_http_request(
+        &self,
         req: ExternalHttpRequest,
-    ) -> BoxFuture<'a, Result<BackendHttpResponse, SshBackendError>>;
+    ) -> Result<BackendHttpResponse, SshBackendError>;
 }
 
 fn build_streaming_reqwest_client() -> Result<reqwest::Client, SshBackendError> {
@@ -278,11 +289,12 @@ pub struct InProcessSshBackend {
 impl InProcessSshBackend {
     pub fn new(service: Arc<KnotService>, max_body_bytes: usize) -> Result<Self, SshBackendError> {
         let resolver = IdentityKeyResolver::new(
-            service.identities_arc(),
-            Arc::clone(service.http()),
-            Arc::clone(service.clock()),
+            Arc::clone(&service.identities),
+            Arc::clone(&service.http),
+            Arc::clone(&service.clock),
         );
         let external_client = build_streaming_reqwest_client()?;
+
         Ok(Self {
             service,
             resolver,
@@ -292,102 +304,96 @@ impl InProcessSshBackend {
     }
 }
 
+#[portable_async_trait]
 impl SshBackend for InProcessSshBackend {
     fn knot_hostname(&self) -> &str {
-        &self.service.config().hostname
+        &self.service.config.hostname
     }
 
-    fn resolve_identity_and_keys<'a>(
-        &'a self,
-        claim: &'a OwnerClaim,
-    ) -> BoxFuture<'a, Result<(ResolvedIdentity, Vec<SshPublicKey>), SshBackendError>> {
-        Box::pin(async move { Ok(self.resolver.resolve_identity_and_keys(claim).await?) })
+    async fn resolve_identity_and_keys(
+        &self,
+        claim: &OwnerClaim,
+    ) -> Result<(ResolvedIdentity, Vec<SshPublicKey>), SshBackendError> {
+        Ok(self.resolver.resolve_identity_and_keys(claim).await?)
     }
 
-    fn resolve_identity_by_did<'a>(
-        &'a self,
-        did: &'a AccountDid,
-    ) -> BoxFuture<'a, Result<ResolvedIdentity, SshBackendError>> {
-        Box::pin(async move { Ok(self.resolver.resolve_identity_by_did(did).await?) })
+    async fn resolve_identity_by_did(
+        &self,
+        did: &AccountDid,
+    ) -> Result<ResolvedIdentity, SshBackendError> {
+        Ok(self.resolver.resolve_identity_by_did(did).await?)
     }
 
-    fn repo_access<'a>(
-        &'a self,
-        seg1: &'a str,
-        seg2: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Option<SshRepoAccessResponse>, SshBackendError>> {
-        Box::pin(async move {
-            self.service
-                .resolve_ssh_repo_access(seg1, seg2)
-                .await
-                .map_err(|err| SshBackendError::UpstreamStatus {
-                    status: err.status().as_u16(),
-                    message: err.message().to_owned(),
-                })
-        })
+    async fn repo_access(
+        &self,
+        seg1: &str,
+        seg2: Option<&str>,
+    ) -> Result<Option<SshRepoAccessResponse>, SshBackendError> {
+        resolve_ssh_repo_access(&self.service, seg1, seg2)
+            .await
+            .map_err(|err| SshBackendError::UpstreamStatus {
+                status: err.status().as_u16(),
+                message: err.message().to_owned(),
+            })
     }
 
-    fn git_http_request<'a>(
-        &'a self,
-        actor: Option<&'a AccountDid>,
+    async fn git_http_request(
+        &self,
+        actor: Option<&AccountDid>,
         req: BackendHttpRequest,
-    ) -> BoxFuture<'a, Result<BackendHttpResponse, SshBackendError>> {
-        Box::pin(async move {
-            let body_bytes = req.body.into_bytes(self.max_body_bytes).await?;
-            let mut core_req =
-                CoreRequest::from_path_and_query(req.method, &req.path_and_query, body_bytes);
-            core_req.headers = req.headers;
+    ) -> Result<BackendHttpResponse, SshBackendError> {
+        let body_bytes = req.body.into_bytes(self.max_body_bytes).await?;
+        let mut core_req =
+            CoreRequest::from_path_and_query(req.method, &req.path_and_query, body_bytes);
+        core_req.headers = req.headers;
 
-            let resp = self.service.handle_ssh_transfer(actor, core_req).await;
-            let body = match resp.body {
-                CoreBody::Bytes(bytes) => BackendHttpBody::Bytes(bytes),
-                CoreBody::ObjectRange {
-                    key,
-                    offset,
-                    length,
-                } => {
-                    let start = offset.unwrap_or(0);
-                    let end_exclusive = length.map(|len| start.saturating_add(len));
-                    match self
-                        .service
-                        .objects()
-                        .get_range_stream(&key, start, end_exclusive)
-                        .await?
-                    {
-                        Some(stream) => BackendHttpBody::Stream(stream),
-                        None => {
-                            return Ok(BackendHttpResponse {
-                                status: StatusCode::NOT_FOUND,
-                                headers: HeaderMap::new(),
-                                body: BackendHttpBody::empty(),
-                            });
-                        }
+        let resp = self.service.handle_ssh_transfer(actor, core_req).await;
+        let body = match resp.body {
+            CoreBody::Bytes(bytes) => BackendHttpBody::Bytes(bytes),
+            CoreBody::ObjectRange {
+                key,
+                offset,
+                length,
+            } => {
+                let start = offset.unwrap_or(0);
+                let end_exclusive = length.map(|len| start.saturating_add(len));
+                match self
+                    .service
+                    .objects
+                    .get_range_stream(&key, start, end_exclusive)
+                    .await?
+                {
+                    Some(stream) => BackendHttpBody::Stream(stream),
+                    None => {
+                        return Ok(BackendHttpResponse {
+                            status: StatusCode::NOT_FOUND,
+                            headers: HeaderMap::new(),
+                            body: BackendHttpBody::empty(),
+                        });
                     }
                 }
-            };
+            }
+        };
 
-            Ok(BackendHttpResponse {
-                status: resp.status,
-                headers: resp.headers,
-                body,
-            })
+        Ok(BackendHttpResponse {
+            status: resp.status,
+            headers: resp.headers,
+            body,
         })
     }
 
-    fn external_http_request<'a>(
-        &'a self,
+    async fn external_http_request(
+        &self,
         req: ExternalHttpRequest,
-    ) -> BoxFuture<'a, Result<BackendHttpResponse, SshBackendError>> {
-        Box::pin(async move {
-            execute_reqwest(
-                &self.external_client,
-                req.method,
-                req.url,
-                req.headers,
-                req.body,
-            )
-            .await
-        })
+    ) -> Result<BackendHttpResponse, SshBackendError> {
+        execute_reqwest(
+            &self.external_client,
+            req.method,
+            req.url,
+            req.headers,
+            req.body,
+        )
+        .await
     }
 }
 
@@ -453,119 +459,116 @@ impl HttpSshBackend {
         url.set_path(&format!("{base_path}/{rel_path}"));
         url.set_query(query);
         url.set_fragment(None);
+
         Ok(url)
     }
 }
 
+#[portable_async_trait]
 impl SshBackend for HttpSshBackend {
     fn knot_hostname(&self) -> &str {
         &self.knot_hostname
     }
 
-    fn resolve_identity_and_keys<'a>(
-        &'a self,
-        claim: &'a OwnerClaim,
-    ) -> BoxFuture<'a, Result<(ResolvedIdentity, Vec<SshPublicKey>), SshBackendError>> {
-        Box::pin(async move { Ok(self.resolver.resolve_identity_and_keys(claim).await?) })
+    async fn resolve_identity_and_keys(
+        &self,
+        claim: &OwnerClaim,
+    ) -> Result<(ResolvedIdentity, Vec<SshPublicKey>), SshBackendError> {
+        Ok(self.resolver.resolve_identity_and_keys(claim).await?)
     }
 
-    fn resolve_identity_by_did<'a>(
-        &'a self,
-        did: &'a AccountDid,
-    ) -> BoxFuture<'a, Result<ResolvedIdentity, SshBackendError>> {
-        Box::pin(async move { Ok(self.resolver.resolve_identity_by_did(did).await?) })
+    async fn resolve_identity_by_did(
+        &self,
+        did: &AccountDid,
+    ) -> Result<ResolvedIdentity, SshBackendError> {
+        Ok(self.resolver.resolve_identity_by_did(did).await?)
     }
 
-    fn repo_access<'a>(
-        &'a self,
-        seg1: &'a str,
-        seg2: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Option<SshRepoAccessResponse>, SshBackendError>> {
-        Box::pin(async move {
-            let mut url = self.build_upstream_url("/_internal/ssh/repo-access")?;
-            {
-                let mut pairs = url.query_pairs_mut();
-                pairs.append_pair("seg1", seg1);
-                if let Some(seg2) = seg2 {
-                    pairs.append_pair("seg2", seg2);
-                }
+    async fn repo_access(
+        &self,
+        seg1: &str,
+        seg2: Option<&str>,
+    ) -> Result<Option<SshRepoAccessResponse>, SshBackendError> {
+        let mut url = self.build_upstream_url("/_internal/ssh/repo-access")?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("seg1", seg1);
+            if let Some(seg2) = seg2 {
+                pairs.append_pair("seg2", seg2);
             }
+        }
 
+        let exp = self
+            .clock
+            .now_unix_seconds()
+            .saturating_add(SSH_REPO_ACCESS_TOKEN_TTL_SECS);
+        let auth =
+            sign_ssh_gateway_token(&self.gateway_secret, &SshGatewayClaims::RepoAccess { exp });
+
+        let resp = self
+            .client
+            .get(url)
+            .header(header::AUTHORIZATION, auth)
+            .send()
+            .await
+            .map_err(|err| SshBackendError::Http(err.to_string()))?;
+
+        let status = resp.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|err| SshBackendError::Http(err.to_string()))?;
+        if !status.is_success() {
+            return Err(SshBackendError::UpstreamStatus {
+                status: status.as_u16(),
+                message: String::from_utf8_lossy(&bytes).into_owned(),
+            });
+        }
+
+        let parsed: SshRepoAccessResponse = serde_json::from_slice(&bytes)
+            .map_err(|err| SshBackendError::Decode(err.to_string()))?;
+
+        Ok(Some(parsed))
+    }
+
+    async fn git_http_request(
+        &self,
+        actor: Option<&AccountDid>,
+        req: BackendHttpRequest,
+    ) -> Result<BackendHttpResponse, SshBackendError> {
+        let url = self.build_upstream_url(&req.path_and_query)?;
+        let mut headers = req.headers;
+        headers.remove(header::AUTHORIZATION);
+        headers.remove(header::HOST);
+
+        if let Some(sub) = actor {
             let exp = self
                 .clock
                 .now_unix_seconds()
-                .saturating_add(SSH_REPO_ACCESS_TOKEN_TTL_SECS);
-            let auth =
-                sign_ssh_gateway_token(&self.gateway_secret, &SshGatewayClaims::RepoAccess { exp });
+                .saturating_add(SSH_TRANSFER_TOKEN_TTL_SECS);
+            let token = sign_ssh_gateway_token(
+                &self.gateway_secret,
+                &SshGatewayClaims::Transfer {
+                    sub: sub.clone(),
+                    exp,
+                },
+            );
+            let val = HeaderValue::from_str(&token)
+                .map_err(|err| SshBackendError::InvalidConfig(err.to_string()))?;
+            headers.insert(header::AUTHORIZATION, val);
+        }
 
-            let resp = self
-                .client
-                .get(url)
-                .header(header::AUTHORIZATION, auth)
-                .send()
-                .await
-                .map_err(|err| SshBackendError::Http(err.to_string()))?;
-
-            let status = resp.status();
-            if status == StatusCode::NOT_FOUND {
-                return Ok(None);
-            }
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|err| SshBackendError::Http(err.to_string()))?;
-            if !status.is_success() {
-                return Err(SshBackendError::UpstreamStatus {
-                    status: status.as_u16(),
-                    message: String::from_utf8_lossy(&bytes).into_owned(),
-                });
-            }
-
-            let parsed: SshRepoAccessResponse = serde_json::from_slice(&bytes)
-                .map_err(|err| SshBackendError::Decode(err.to_string()))?;
-            Ok(Some(parsed))
-        })
+        execute_reqwest(&self.client, req.method, url, headers, req.body).await
     }
 
-    fn git_http_request<'a>(
-        &'a self,
-        actor: Option<&'a AccountDid>,
-        req: BackendHttpRequest,
-    ) -> BoxFuture<'a, Result<BackendHttpResponse, SshBackendError>> {
-        Box::pin(async move {
-            let url = self.build_upstream_url(&req.path_and_query)?;
-            let mut headers = req.headers;
-            headers.remove(header::AUTHORIZATION);
-            headers.remove(header::HOST);
-
-            if let Some(sub) = actor {
-                let exp = self
-                    .clock
-                    .now_unix_seconds()
-                    .saturating_add(SSH_TRANSFER_TOKEN_TTL_SECS);
-                let token = sign_ssh_gateway_token(
-                    &self.gateway_secret,
-                    &SshGatewayClaims::Transfer {
-                        sub: sub.clone(),
-                        exp,
-                    },
-                );
-                let val = HeaderValue::from_str(&token)
-                    .map_err(|err| SshBackendError::InvalidConfig(err.to_string()))?;
-                headers.insert(header::AUTHORIZATION, val);
-            }
-
-            execute_reqwest(&self.client, req.method, url, headers, req.body).await
-        })
-    }
-
-    fn external_http_request<'a>(
-        &'a self,
+    async fn external_http_request(
+        &self,
         req: ExternalHttpRequest,
-    ) -> BoxFuture<'a, Result<BackendHttpResponse, SshBackendError>> {
-        Box::pin(async move {
-            execute_reqwest(&self.client, req.method, req.url, req.headers, req.body).await
-        })
+    ) -> Result<BackendHttpResponse, SshBackendError> {
+        execute_reqwest(&self.client, req.method, req.url, req.headers, req.body).await
     }
 }
 
@@ -588,14 +591,15 @@ mod tests {
 
     struct NoopFirehose;
 
+    #[portable_async_trait]
     impl FirehoseHub for NoopFirehose {
-        fn deliver_public_frame<'a>(
-            &'a self,
-            _repo: &'a RepoDid,
-            _rev: &'a Tid,
+        async fn deliver_public_frame(
+            &self,
+            _repo: &RepoDid,
+            _rev: &Tid,
             _frame_bytes: Bytes,
-        ) -> BoxFuture<'a, Result<i64, PortError>> {
-            Box::pin(async { Ok(1) })
+        ) -> Result<i64, PortError> {
+            Ok(1)
         }
     }
 
@@ -670,7 +674,7 @@ mod tests {
         let partial = backend
             .git_http_request(
                 None,
-                BackendHttpRequest::get(&path).with_header(header::RANGE, "bytes=4-9"),
+                BackendHttpRequest::get(&path).with_static_header(header::RANGE, "bytes=4-9"),
             )
             .await
             .unwrap();
@@ -685,7 +689,8 @@ mod tests {
         let suffix = backend
             .git_http_request(
                 None,
-                BackendHttpRequest::get(&path).with_header(header::RANGE, "bytes=10-"),
+                BackendHttpRequest::get(&path)
+                    .with_header(header::RANGE, HeaderValue::from_static("bytes=10-")),
             )
             .await
             .unwrap();
