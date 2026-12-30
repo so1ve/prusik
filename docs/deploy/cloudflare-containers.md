@@ -84,12 +84,13 @@ Passing `--secrets-file` uploads all six secrets atomically with the Worker bund
 
 ### Podman note
 
-`cf v1.4.0` passes `--provenance=false` during Dockerfile builds, which Podman rejects. If you use Podman instead of Docker, build and push the `linux/amd64` image first and set `PRUSIK_CONTAINER_IMAGE_REF` so `cf deploy` skips its internal Dockerfile build:
+`cf v1.4.0` passes `--provenance=false` during Dockerfile builds, which Podman rejects. If you use Podman instead of Docker, build and push the `linux/amd64` image first and set `PRUSIK_CONTAINER_IMAGE_REF` so `cf deploy` skips its internal Dockerfile build. Cloudflare Containers rejects `:latest` image tags (`Latest tags are not allowed on images`), so use an immutable tag such as the short git commit SHA:
 
 ```bash
-podman build --platform linux/amd64 -t prusik:latest -f Dockerfile .
-pnpm --dir worker exec cf containers push -t prusik:latest
-export PRUSIK_CONTAINER_IMAGE_REF="registry.cloudflare.com/${CF_ACCOUNT_ID}/prusik:latest"
+IMAGE_TAG="$(git rev-parse --short HEAD)"
+podman build --platform linux/amd64 -t "prusik:${IMAGE_TAG}" -f Dockerfile .
+pnpm --dir worker exec cf containers push -t "prusik:${IMAGE_TAG}"
+export PRUSIK_CONTAINER_IMAGE_REF="registry.cloudflare.com/${CF_ACCOUNT_ID}/prusik:${IMAGE_TAG}"
 ```
 
 ### Deploy `prusik-knot`
