@@ -1,5 +1,5 @@
 {
-  description = "Serverless-first, multi-cloud Tangled 1.0 Knot implementation in pure Rust";
+  description = "Serverless-first Tangled 1.0 Knot written in Rust";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";

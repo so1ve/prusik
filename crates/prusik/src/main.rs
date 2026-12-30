@@ -52,11 +52,7 @@ impl From<ObjectFormatArg> for ObjectFormat {
 }
 
 #[derive(Debug, Parser)]
-#[command(
-    name = "prusik",
-    version,
-    about = "Tangled 1.0 Knot server, compute worker, SSH gateway, and administration CLI"
-)]
+#[command(name = "prusik", version, about)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

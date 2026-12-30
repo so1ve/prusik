@@ -3,7 +3,7 @@ name = "prusik"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Serverless-first, multi-cloud Tangled 1.0 Knot server, compute worker, SSH gateway, and admin CLI"
+description = "Serverless-first Tangled 1.0 Knot written in Rust"
 repository.workspace = true
 license.workspace = true
 
