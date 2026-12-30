@@ -5,20 +5,23 @@ use http::{StatusCode, header};
 use prusik_atproto::{did_document, extract_auth_jwt, knot_did_document, parse_service_jwt};
 use prusik_atrepo::{decode as decode_cbor, ipld_to_json};
 use prusik_ports::{
-    HostedRepo, ListRecordsQuery, PortError, PushCommitTx, PutOptions, RecordCommitTx, RefUpdate,
-    RepoPatch, SocialStanding, StoredBlobMeta,
+    HostedRepo, ListRecordVersionsQuery, ListRecordsQuery, PortError, PushCommitTx, PutOptions,
+    RecordCommitTx, RecordVersionEntry, RecordVersionWrite, RecordWrite, RecordWriteKind,
+    RefUpdate, RepoPatch, SocialStanding, StoredBlobMeta,
 };
 use prusik_social::{
     COLLABORATOR_COLLECTION, CREATE_RECORD_NSID, DELETE_RECORD_NSID, INDEXER_ALLOW_COLLECTION,
-    INDEXER_BLOCKS_COLLECTION, PUT_RECORD_NSID, PreparedRecordWrite, SUBMIT_PATCH_NSID,
-    SubmitPatchInput, UPLOAD_BLOB_NSID, WriteRecordInput, blob_object_key, plan_create_record,
-    plan_delete_record, plan_put_record, plan_submit_patch, validate_upload_blob,
+    INDEXER_BLOCKS_COLLECTION, LIST_RECORD_VERSIONS_NSID, PUT_RECORD_NSID, PreparedRecordWrite,
+    SUBMIT_PATCH_NSID, SubmitPatchInput, UPLOAD_BLOB_NSID, WriteRecordInput, blob_object_key,
+    is_versioned_social_collection, plan_create_record, plan_delete_record, plan_put_record,
+    plan_submit_patch, validate_upload_blob,
 };
 use prusik_types::{
     AccountDid, ContributionPolicy, RecordCid, RecordCollection, RecordRkey, RefTransition,
-    RepoDid, RepoRole, ServiceDid, Visibility, WireError,
+    RepoDid, RepoRole, ServiceDid, Tid, UnixSeconds, Visibility, WireError, lowercase_hex,
 };
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
 
 use super::sync::{atproto_repo_not_found, parse_u32_clamped};
 use crate::KnotService;
@@ -27,6 +30,166 @@ use crate::http_types::{CoreError, CoreRequest, CoreResponse, CoreResult, parse_
 
 const REPO_LIST_DEFAULT: u32 = 50;
 const REPO_LIST_MAX: u32 = 100;
+const RECORD_VERSIONS_DEFAULT: u32 = 100;
+const RECORD_VERSIONS_MAX: u32 = 500;
+
+/// Computes a deterministic 40-char lowercase hex change ID matching Tangled
+/// 1.0 `ChangeId` formatting.
+fn compute_record_change_id(
+    repo: &RepoDid,
+    collection: &str,
+    rkey: &str,
+    rev: &str,
+    cid: Option<&RecordCid>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"prusik-change-v1\0");
+    hasher.update(repo.as_str().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(collection.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(rkey.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(rev.as_bytes());
+    hasher.update(b"\0");
+    match cid {
+        Some(cid) => hasher.update(cid.to_string().as_bytes()),
+        None => hasher.update(b"delete"),
+    }
+    let digest = hasher.finalize();
+    lowercase_hex(&digest[..20])
+}
+
+/// Stamps [`RecordVersionWrite`] onto every versioned social collection entry
+/// in `writes` and returns the last stamped `change_id` (if any).
+pub fn stamp_versioned_writes(
+    writes: &mut [RecordWrite],
+    repo: &RepoDid,
+    rev: &Tid,
+    editor: &AccountDid,
+    created_at: &str,
+) -> Option<String> {
+    let mut last_change_id = None;
+    for write in writes.iter_mut() {
+        if !is_versioned_social_collection(write.collection.as_str()) {
+            continue;
+        }
+        let cid = match &write.kind {
+            RecordWriteKind::Put { cid, .. } => Some(cid),
+            RecordWriteKind::Delete => None,
+        };
+        let change_id = compute_record_change_id(
+            repo,
+            write.collection.as_str(),
+            write.rkey.as_str(),
+            rev.as_str(),
+            cid,
+        );
+        write.version = Some(RecordVersionWrite {
+            change_id: change_id.clone(),
+            editor: editor.clone(),
+            created_at: created_at.to_owned(),
+        });
+        last_change_id = Some(change_id);
+    }
+    last_change_id
+}
+
+fn parse_record_at_uri(raw: &str) -> CoreResult<(RepoDid, RecordCollection, RecordRkey)> {
+    let rest = raw
+        .strip_prefix("at://")
+        .ok_or_else(|| CoreError::new(WireError::invalid_request("uri must start with at://")))?;
+    let mut parts = rest.split('/');
+    let (Some(repo_raw), Some(col_raw), Some(rkey_raw), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(CoreError::new(WireError::invalid_request(
+            "uri must have the form at://<repo>/<collection>/<rkey>",
+        )));
+    };
+    if repo_raw.is_empty() || col_raw.is_empty() || rkey_raw.is_empty() {
+        return Err(CoreError::new(WireError::invalid_request(
+            "uri must have the form at://<repo>/<collection>/<rkey>",
+        )));
+    }
+    let repo = RepoDid::new(repo_raw)?;
+    let collection = RecordCollection::new(col_raw)?;
+    let rkey = RecordRkey::new(rkey_raw)?;
+    Ok((repo, collection, rkey))
+}
+
+fn parse_versions_limit(raw: Option<&str>) -> CoreResult<u32> {
+    match raw {
+        None | Some("") => Ok(RECORD_VERSIONS_DEFAULT),
+        Some(s) => {
+            let value: i64 = s.parse().map_err(|_| {
+                CoreError::new(WireError::invalid_request("limit must be an integer"))
+            })?;
+            let clamped = usize::try_from(value)
+                .unwrap_or(0)
+                .clamp(1, RECORD_VERSIONS_MAX as usize);
+            Ok(clamped as u32)
+        }
+    }
+}
+
+fn parse_versions_offset(raw: Option<&str>) -> CoreResult<usize> {
+    match raw {
+        None | Some("") => Ok(0),
+        Some(s) => s
+            .parse::<usize>()
+            .map_err(|_| CoreError::new(WireError::invalid_request("cursor must be an integer"))),
+    }
+}
+
+fn parse_versions_order(raw: Option<&str>) -> CoreResult<bool> {
+    match raw {
+        None | Some("") | Some("asc") => Ok(false),
+        Some("desc") => Ok(true),
+        Some(_) => Err(CoreError::new(WireError::invalid_request(
+            "order must be 'asc' or 'desc'",
+        ))),
+    }
+}
+
+fn synthesize_legacy_version_entry(
+    hosted: &HostedRepo,
+    stored: &prusik_ports::StoredRecord,
+) -> RecordVersionEntry {
+    let decoded_json = decode_cbor(stored.body.as_ref())
+        .ok()
+        .map(|ipld| ipld_to_json(&ipld));
+    let editor = decoded_json
+        .as_ref()
+        .and_then(|v| {
+            v.get("x-tngl-editor")
+                .or_else(|| v.get("author"))
+                .and_then(|s| s.as_str())
+        })
+        .and_then(|s| AccountDid::new(s).ok())
+        .unwrap_or_else(|| hosted.owner.clone());
+    let created_at = decoded_json
+        .as_ref()
+        .and_then(|v| v.get("createdAt").and_then(|s| s.as_str()))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            prusik_reads::format_rfc3339(UnixSeconds::new(hosted.created_at_secs), 0)
+        });
+    let change_id = compute_record_change_id(
+        &hosted.did,
+        stored.collection.as_str(),
+        stored.rkey.as_str(),
+        "legacy",
+        Some(&stored.cid),
+    );
+    RecordVersionEntry {
+        cid: Some(stored.cid),
+        change_id,
+        editor,
+        created_at,
+    }
+}
 
 fn atproto_record_not_found() -> CoreError {
     CoreError::new(WireError::named(
@@ -279,6 +442,108 @@ impl KnotService {
         })
     }
 
+    /// `GET /xrpc/org.tangled.repo.listRecordVersions?uri=...&limit?&cursor?&
+    /// order?`
+    pub(crate) async fn repo_list_record_versions(
+        &self,
+        req: &CoreRequest,
+    ) -> CoreResult<CoreResponse> {
+        let uri_raw = req
+            .query_param("uri")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CoreError::new(WireError::invalid_request("missing uri parameter")))?;
+        let (repo_did, collection, rkey) = parse_record_at_uri(&uri_raw)?;
+        if !is_versioned_social_collection(collection.as_str()) {
+            return Err(CoreError::new(WireError::invalid_request(format!(
+                "{collection} isn't a collection this knot keeps version chains for"
+            ))));
+        }
+
+        let limit = parse_versions_limit(req.query_param("limit").as_deref())?;
+        let offset = parse_versions_offset(req.query_param("cursor").as_deref())?;
+        let newest_first = parse_versions_order(req.query_param("order").as_deref())?;
+
+        let hosted = self.lookup_repo_xrpc(repo_did.as_str(), false).await?;
+        let (actor, verified_link) = self
+            .authenticate_reader_for_repo(req, &hosted.did, LIST_RECORD_VERSIONS_NSID)
+            .await?;
+        self.require_xrpc_read_for_method(
+            &hosted,
+            actor.as_ref(),
+            Some(LIST_RECORD_VERSIONS_NSID),
+            false,
+        )
+        .await?;
+
+        let page = self
+            .meta
+            .list_record_versions(
+                &hosted.did,
+                ListRecordVersionsQuery {
+                    collection: collection.clone(),
+                    rkey: rkey.clone(),
+                    limit,
+                    offset,
+                    newest_first,
+                },
+            )
+            .await?;
+
+        let canonical_uri = format!(
+            "at://{}/{}/{}",
+            hosted.did.as_str(),
+            collection.as_str(),
+            rkey.as_str()
+        );
+        let (total, entries) = if page.total == 0 {
+            let Some(stored) = self.meta.record(&hosted.did, &collection, &rkey).await? else {
+                return Err(CoreError::new(WireError::not_found(format!(
+                    "no record at {canonical_uri}"
+                ))));
+            };
+            let entry = synthesize_legacy_version_entry(&hosted, &stored);
+            let slice = if offset == 0 { vec![entry] } else { Vec::new() };
+            (1usize, slice)
+        } else {
+            (page.total, page.versions)
+        };
+
+        let next_cursor = offset
+            .checked_add(limit as usize)
+            .filter(|&end| end < total)
+            .map(|end| end.to_string());
+
+        let versions_json: Vec<serde_json::Value> = entries
+            .into_iter()
+            .map(|v| {
+                let mut obj = json!({
+                    "changeId": v.change_id,
+                    "editor": v.editor.as_str(),
+                    "createdAt": v.created_at,
+                });
+                if let Some(cid) = v.cid {
+                    obj["cid"] = json!(cid.to_string());
+                }
+                obj
+            })
+            .collect();
+
+        let mut body = json!({
+            "uri": canonical_uri,
+            "total": total,
+            "versions": versions_json,
+        });
+        if let Some(cursor) = next_cursor {
+            body["cursor"] = json!(cursor);
+        }
+
+        let resp = CoreResponse::ok_json(&body);
+        Ok(match verified_link {
+            Some(l) => Self::apply_link_headers(resp, &l),
+            None => resp,
+        })
+    }
+
     // -----------------------------------------------------------------------
     // com.atproto.repo.{createRecord,putRecord,deleteRecord,uploadBlob} +
     // submitPatch
@@ -411,10 +676,18 @@ impl KnotService {
                     hosted.visibility
                 };
 
-                let writes = vec![plan.write];
+                let mut writes = vec![plan.write];
                 let prepared_commit = self
                     .prepare_at_commit(&repo_did, post_visibility, &writes)
                     .await?;
+                let created_at = prusik_reads::format_rfc3339(now, 0);
+                let change_id = stamp_versioned_writes(
+                    &mut writes,
+                    &repo_did,
+                    &prepared_commit.notify.rev,
+                    &auth.issuer,
+                    &created_at,
+                );
 
                 let result = self
                     .meta
@@ -481,18 +754,22 @@ impl KnotService {
                     if collection_str == COLLABORATOR_COLLECTION {
                         Ok(CoreResponse::ok_json(&json!({})))
                     } else {
-                        Ok(CoreResponse::ok_json(&json!({
+                        let mut out = json!({
                             "commit": {
                                 "cid": result.head.cid.to_string(),
                                 "rev": result.head.rev.as_str(),
                             }
-                        })))
+                        });
+                        if let Some(change_id) = change_id {
+                            out["x-tngl-change"] = json!(change_id);
+                        }
+                        Ok(CoreResponse::ok_json(&out))
                     }
                 } else {
                     let cid = plan.cid.ok_or_else(|| {
                         CoreError::new(WireError::internal("missing cid on put/create write"))
                     })?;
-                    Ok(CoreResponse::ok_json(&json!({
+                    let mut out = json!({
                         "uri": plan.address.at_uri(&repo_did).as_str(),
                         "cid": cid.to_string(),
                         "commit": {
@@ -500,7 +777,11 @@ impl KnotService {
                             "rev": result.head.rev.as_str(),
                         },
                         "validationStatus": "valid",
-                    })))
+                    });
+                    if let Some(change_id) = change_id {
+                        out["x-tngl-change"] = json!(change_id);
+                    }
+                    Ok(CoreResponse::ok_json(&out))
                 }
             }
         }
@@ -628,10 +909,18 @@ impl KnotService {
                     }
                 }
 
-                let writes = vec![plan.write];
+                let mut writes = vec![plan.write];
                 let prepared_commit = self
                     .prepare_at_commit(&repo_did, hosted.visibility, &writes)
                     .await?;
+                let created_at = prusik_reads::format_rfc3339(now, 0);
+                let change_id = stamp_versioned_writes(
+                    &mut writes,
+                    &repo_did,
+                    &prepared_commit.notify.rev,
+                    &auth.issuer,
+                    &created_at,
+                );
 
                 let result = self
                     .meta
@@ -670,6 +959,9 @@ impl KnotService {
                         "cid": head.cid.to_string(),
                         "rev": head.rev.as_str(),
                     });
+                }
+                if let Some(change_id) = change_id {
+                    out["x-tngl-change"] = json!(change_id);
                 }
                 Ok(CoreResponse::ok_json(&out))
             }

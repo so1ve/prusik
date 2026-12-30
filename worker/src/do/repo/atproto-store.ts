@@ -44,12 +44,44 @@ interface SocialRecordMetaDto {
   erased: boolean;
 }
 
+export interface RecordVersionWriteDto {
+  change_id: string;
+  editor: string;
+  created_at: string;
+}
+
 export interface RecordWriteDto {
   collection: string;
   rkey: string;
   swap: SwapConditionDto;
   write: RecordWriteKindDto;
   social: SocialRecordMetaDto | null;
+  version?: RecordVersionWriteDto | null;
+}
+
+export interface RecordVersionEntryDto {
+  cid?: string | null;
+  change_id: string;
+  editor: string;
+  created_at: string;
+}
+
+export interface ListRecordVersionsQueryDto {
+  collection: string;
+  rkey: string;
+  limit: number;
+  offset: number;
+  newest_first: boolean;
+}
+
+export interface RecordVersionsPageDto {
+  total: number;
+  versions: RecordVersionEntryDto[];
+}
+
+export interface HistoricalRecordBlockDto {
+  cid: string;
+  body_b64: string;
 }
 
 export interface StoredRecordDto {
@@ -200,16 +232,21 @@ export function applyRecordWrites(
       }
     }
 
+    let versionCid: string | null = null;
+    let versionBody: ReturnType<typeof toSqlBlob> | null = null;
     switch (write.write.kind) {
       case "put": {
         const body = base64ToBytes(write.write.body_b64);
+        const blob = toSqlBlob(body);
         sql.exec(
           "INSERT OR REPLACE INTO at_records (collection, rkey, cid, body) VALUES (?, ?, ?, ?)",
           write.collection,
           write.rkey,
           write.write.cid,
-          toSqlBlob(body),
+          blob,
         );
+        versionCid = write.write.cid;
+        versionBody = blob;
         break;
       }
       case "delete":
@@ -235,6 +272,19 @@ export function applyRecordWrites(
         write.social.author,
         write.social.parent,
         write.social.erased ? 1 : 0,
+      );
+    }
+
+    if (write.version != null) {
+      sql.exec(
+        "INSERT INTO record_versions (collection, rkey, cid, change_id, editor, created_at, body) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        write.collection,
+        write.rkey,
+        versionCid,
+        write.version.change_id,
+        write.version.editor,
+        write.version.created_at,
+        versionBody,
       );
     }
   }
@@ -324,6 +374,86 @@ export function listRecords(sql: SqlStorage, query: ListRecordsQueryDto): Stored
     cid: r.cid,
     body_b64: bytesToBase64(fromSqlBlob(r.body)),
   }));
+}
+
+export function listRecordVersions(
+  sql: SqlStorage,
+  query: ListRecordVersionsQueryDto,
+): RecordVersionsPageDto {
+  const countRow = sql
+    .exec<{ total: number }>(
+      "SELECT COUNT(*) AS total FROM record_versions WHERE collection = ? AND rkey = ?",
+      query.collection,
+      query.rkey,
+    )
+    .toArray()[0];
+  const total = Math.max(0, Math.floor(countRow?.total ?? 0));
+  const limit = Math.max(0, Math.floor(query.limit));
+  const offset = Math.max(0, Math.floor(query.offset));
+  if (total === 0 || offset >= total || limit === 0) {
+    return { total, versions: [] };
+  }
+
+  const stmt = query.newest_first
+    ? "SELECT cid, change_id, editor, created_at FROM record_versions WHERE collection = ? AND rkey = ? ORDER BY id DESC LIMIT ? OFFSET ?"
+    : "SELECT cid, change_id, editor, created_at FROM record_versions WHERE collection = ? AND rkey = ? ORDER BY id ASC LIMIT ? OFFSET ?";
+  const rows = sql
+    .exec<{ cid: string | null; change_id: string; editor: string; created_at: string }>(
+      stmt,
+      query.collection,
+      query.rkey,
+      limit,
+      offset,
+    )
+    .toArray();
+  return {
+    total,
+    versions: rows.map((r) => ({
+      ...(r.cid !== null ? { cid: r.cid } : {}),
+      change_id: r.change_id,
+      editor: r.editor,
+      created_at: r.created_at,
+    })),
+  };
+}
+
+const HISTORICAL_CID_CHUNK = 64;
+
+export function historicalRecordBlocks(
+  sql: SqlStorage,
+  cids: readonly string[],
+): HistoricalRecordBlockDto[] {
+  if (cids.length === 0) {
+    return [];
+  }
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const cid of cids) {
+    if (!seen.has(cid)) {
+      seen.add(cid);
+      unique.push(cid);
+    }
+  }
+  const out = new Map<string, HistoricalRecordBlockDto>();
+  for (let i = 0; i < unique.length; i += HISTORICAL_CID_CHUNK) {
+    const chunk = unique.slice(i, i + HISTORICAL_CID_CHUNK);
+    const placeholders = chunk.map(() => "?").join(", ");
+    const rows = sql
+      .exec<{ cid: string; body: ArrayBuffer }>(
+        `SELECT cid, body FROM record_versions WHERE cid IN (${placeholders}) AND body IS NOT NULL`,
+        ...chunk,
+      )
+      .toArray();
+    for (const row of rows) {
+      if (!out.has(row.cid)) {
+        out.set(row.cid, {
+          cid: row.cid,
+          body_b64: bytesToBase64(fromSqlBlob(row.body)),
+        });
+      }
+    }
+  }
+  return Array.from(out.values());
 }
 
 export function listCollections(sql: SqlStorage): string[] {

@@ -652,6 +652,7 @@ impl KnotService {
         }
 
         let mut writes = Vec::new();
+        let seed_editor = owner.clone();
         if !exists {
             let manifest = ManifestRecord::new(
                 owner.clone(),
@@ -674,6 +675,7 @@ impl KnotService {
                     body: Bytes::from(manifest_body.into_bytes()),
                 },
                 social: None,
+                version: None,
             });
             let refs_body = RefsRecord::new(default_branch, Vec::new()).to_record_body()?;
             writes.push(RecordWrite {
@@ -685,6 +687,7 @@ impl KnotService {
                     body: Bytes::from(refs_body.into_bytes()),
                 },
                 social: None,
+                version: None,
             });
         }
 
@@ -718,6 +721,7 @@ impl KnotService {
                     body: Bytes::from(body.into_bytes()),
                 },
                 social: None,
+                version: None,
             });
         }
 
@@ -730,6 +734,7 @@ impl KnotService {
                 swap: SwapCondition::Any,
                 kind: RecordWriteKind::Delete,
                 social: None,
+                version: None,
             });
         }
 
@@ -737,6 +742,14 @@ impl KnotService {
             let prepared = self
                 .prepare_at_commit(&input.repo_did, Visibility::Public, &writes)
                 .await?;
+            let created_at = prusik_reads::format_rfc3339(now, 0);
+            crate::atproto::repo::stamp_versioned_writes(
+                &mut writes,
+                &input.repo_did,
+                &prepared.notify.rev,
+                &seed_editor,
+                &created_at,
+            );
             self.meta
                 .commit_records(
                     &input.repo_did,

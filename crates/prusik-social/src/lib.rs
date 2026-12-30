@@ -157,6 +157,7 @@ pub const PUT_RECORD_NSID: &str = "com.atproto.repo.putRecord";
 pub const DELETE_RECORD_NSID: &str = "com.atproto.repo.deleteRecord";
 pub const UPLOAD_BLOB_NSID: &str = "com.atproto.repo.uploadBlob";
 pub const SUBMIT_PATCH_NSID: &str = "org.tangled.review.submitPatch";
+pub const LIST_RECORD_VERSIONS_NSID: &str = "org.tangled.repo.listRecordVersions";
 
 /// Standard guidance appended to contribution-policy denials.
 pub const REMEDY: &str = "Please ask the repo owner to add you as a collaborator, or to open the contribution policy to members or anyone, thanks.";
@@ -184,17 +185,37 @@ collection_fn!(patch_collection, PATCH_COLLECTION);
 collection_fn!(indexer_allow_collection, INDEXER_ALLOW_COLLECTION);
 collection_fn!(indexer_blocks_collection, INDEXER_BLOCKS_COLLECTION);
 
-/// All repository social collections managed by `prusik-social`.
-pub fn social_collections() -> [RecordCollection; 7] {
+/// All 9 repository social collections with version chains (matching
+/// Tangled 1.0 `knot_cobs::social_collections`).
+pub fn social_collections() -> [RecordCollection; 9] {
     [
-        manifest_collection(),
         ticket_collection(),
         comment_collection(),
         reaction_collection(),
         label_def_collection(),
-        artifact_collection(),
         patch_collection(),
+        manifest_collection(),
+        artifact_collection(),
+        indexer_allow_collection(),
+        indexer_blocks_collection(),
     ]
+}
+
+/// Returns `true` when `collection` is one of the 9 Tangled 1.0 social
+/// collections that maintains a `org.tangled.repo.listRecordVersions` chain.
+pub fn is_versioned_social_collection(collection: &str) -> bool {
+    matches!(
+        collection,
+        TICKET_COLLECTION
+            | COMMENT_COLLECTION
+            | REACTION_COLLECTION
+            | LABEL_DEF_COLLECTION
+            | PATCH_COLLECTION
+            | MANIFEST_COLLECTION
+            | ARTIFACT_COLLECTION
+            | INDEXER_ALLOW_COLLECTION
+            | INDEXER_BLOCKS_COLLECTION
+    )
 }
 
 /// Formats a [`UnixSeconds`] timestamp as canonical RFC 3339 whole-seconds UTC

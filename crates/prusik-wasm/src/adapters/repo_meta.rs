@@ -189,6 +189,25 @@ impl RepoMetaStore for BridgePorts {
         Box::pin(async move { self.call_repo_empty(repo, "listRecordCids").await })
     }
 
+    fn list_record_versions<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+        query: prusik_ports::ListRecordVersionsQuery,
+    ) -> BoxFuture<'a, Result<prusik_ports::RecordVersionsPage, PortError>> {
+        Box::pin(async move { self.call_repo(repo, "listRecordVersions", &query).await })
+    }
+
+    fn historical_record_blocks<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+        cids: &'a [prusik_types::RecordCid],
+    ) -> BoxFuture<'a, Result<Vec<prusik_ports::HistoricalRecordBlock>, PortError>> {
+        Box::pin(async move {
+            self.call_repo(repo, "historicalRecordBlocks", &json!({ "cids": cids }))
+                .await
+        })
+    }
+
     fn collections<'a>(
         &'a self,
         repo: &'a RepoDid,

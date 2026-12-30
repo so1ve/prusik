@@ -310,6 +310,7 @@ fn build_put_plan(
             body: Bytes::from(body.into_bytes()),
         },
         social,
+        version: None,
     };
     PreparedRecordWrite::Write(Box::new(RecordWritePlan {
         address,
@@ -1111,6 +1112,7 @@ pub async fn plan_delete_record(
                 swap,
                 kind: RecordWriteKind::Delete,
                 social: None,
+                version: None,
             },
             address,
             cid: None,
@@ -1156,6 +1158,7 @@ pub async fn plan_delete_record(
             swap: SwapCondition::Matches(from),
             kind: RecordWriteKind::Delete,
             social,
+            version: None,
         },
         address: target.address,
         cid: None,

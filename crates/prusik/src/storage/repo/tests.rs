@@ -225,6 +225,7 @@ async fn commit_records_swap_cas_and_export_car_full_and_non_inclusion_proof() {
                             parent: None,
                             erased: false,
                         }),
+                        version: None,
                     },
                     RecordWrite {
                         collection: col.clone(),
@@ -239,6 +240,7 @@ async fn commit_records_swap_cas_and_export_car_full_and_non_inclusion_proof() {
                             parent: None,
                             erased: false,
                         }),
+                        version: None,
                     },
                 ],
                 at_commit: at_commit.clone(),
@@ -270,6 +272,7 @@ async fn commit_records_swap_cas_and_export_car_full_and_non_inclusion_proof() {
                         body: Bytes::from(body2.clone()),
                     },
                     social: None,
+                    version: None,
                 }],
                 at_commit,
                 outbox: None,
@@ -470,6 +473,7 @@ async fn commit_graph_social_standing_private_ops_pack_retirement_and_disk_reloa
                         body: Bytes::from(collab_body),
                     },
                     social: None,
+                    version: None,
                 }],
                 at_commit: Some(signed_commit.clone()),
                 outbox: Some(OutboxEntry {
@@ -1304,6 +1308,7 @@ async fn list_record_cids_and_list_pack_headers_omit_payload_blobs() {
                             body: body_2,
                         },
                         social: None,
+                        version: None,
                     },
                     RecordWrite {
                         collection: col_a.clone(),
@@ -1314,6 +1319,7 @@ async fn list_record_cids_and_list_pack_headers_omit_payload_blobs() {
                             body: body_1,
                         },
                         social: None,
+                        version: None,
                     },
                 ],
                 at_commit: SignedAtCommit {
@@ -1504,8 +1510,8 @@ async fn schema_migrations_upgrades_legacy_tables_and_tracks_versions() {
         .unwrap();
     assert_eq!(lease.lease_version, 1);
 
-    // Verify `_schema_migrations` recorded version 1 and key secondary indexes
-    // exist on disk.
+    // Verify `_schema_migrations` recorded versions 1 and 2 and key secondary
+    // indexes exist on disk.
     let conn = rusqlite::Connection::open(&db_path).unwrap();
     let versions: Vec<i64> = {
         let mut stmt = conn
@@ -1516,7 +1522,7 @@ async fn schema_migrations_upgrades_legacy_tables_and_tracks_versions() {
             .map(Result::unwrap)
             .collect()
     };
-    assert_eq!(versions, vec![1]);
+    assert_eq!(versions, vec![1, 2]);
 
     let indexes: Vec<String> = {
         let mut stmt = conn
@@ -1534,6 +1540,8 @@ async fn schema_migrations_upgrades_legacy_tables_and_tracks_versions() {
         "idx_blobs_rev_cid",
         "idx_jti_seen_expires",
         "idx_private_leases_expires",
+        "idx_record_versions_lookup",
+        "idx_record_versions_cid",
     ] {
         assert!(
             indexes.iter().any(|name| name == expected_idx),
@@ -1741,4 +1749,123 @@ async fn sqlite_prefetch_commit_graph_and_lookup_objects_with_bases() {
     let mut capped_oids: Vec<Oid> = depth_capped.into_iter().map(|l| l.oid).collect();
     capped_oids.sort_unstable();
     assert_eq!(capped_oids, vec![oid_n(0x32), oid_n(0x33)]);
+
+    // 3. `list_record_versions` + `historical_record_blocks` on native SQLite.
+    let col = RecordCollection::new("org.tangled.repo.manifest").unwrap();
+    let rkey = RecordRkey::self_key();
+    let body_v1 = Bytes::from_static(b"cbor-v1");
+    let body_v2 = Bytes::from_static(b"cbor-v2");
+    let cid_v1 = RecordCid::from_dag_cbor(&body_v1);
+    let cid_v2 = RecordCid::from_dag_cbor(&body_v2);
+    let head_cid = RecordCid::from_dag_cbor(b"commit-head");
+    let commit_rev1 = Tid::from_parts(1_700_000_200_000_000, 1).unwrap();
+    let commit_rev2 = Tid::from_parts(1_700_000_201_000_000, 1).unwrap();
+    let commit_rev3 = Tid::from_parts(1_700_000_202_000_000, 1).unwrap();
+
+    for (rev, kind, cid_opt, change_id, ts) in [
+        (
+            commit_rev1,
+            RecordWriteKind::Put {
+                cid: cid_v1,
+                body: body_v1.clone(),
+            },
+            Some(cid_v1),
+            "1111111111111111111111111111111111111111",
+            "2026-12-30T10:00:00Z",
+        ),
+        (
+            commit_rev2,
+            RecordWriteKind::Put {
+                cid: cid_v2,
+                body: body_v2.clone(),
+            },
+            Some(cid_v2),
+            "2222222222222222222222222222222222222222",
+            "2026-12-30T10:01:00Z",
+        ),
+        (
+            commit_rev3,
+            RecordWriteKind::Delete,
+            None,
+            "3333333333333333333333333333333333333333",
+            "2026-12-30T10:02:00Z",
+        ),
+    ] {
+        let _ = cid_opt;
+        store
+            .commit_records(
+                &repo.did,
+                RecordCommitTx {
+                    writes: vec![RecordWrite {
+                        collection: col.clone(),
+                        rkey: rkey.clone(),
+                        swap: SwapCondition::Any,
+                        kind,
+                        social: None,
+                        version: Some(prusik_ports::RecordVersionWrite {
+                            change_id: change_id.into(),
+                            editor: repo.owner.clone(),
+                            created_at: ts.into(),
+                        }),
+                    }],
+                    at_commit: SignedAtCommit {
+                        head: CommitHead {
+                            cid: head_cid,
+                            rev,
+                            data_cid: head_cid,
+                        },
+                        commit_bytes: Bytes::from_static(b"head"),
+                    },
+                    outbox: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let page_asc = store
+        .list_record_versions(
+            &repo.did,
+            prusik_ports::ListRecordVersionsQuery {
+                collection: col.clone(),
+                rkey: rkey.clone(),
+                limit: 2,
+                offset: 0,
+                newest_first: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page_asc.total, 3);
+    assert_eq!(page_asc.versions.len(), 2);
+    assert_eq!(page_asc.versions[0].cid, Some(cid_v1));
+    assert_eq!(page_asc.versions[1].cid, Some(cid_v2));
+
+    let page_desc = store
+        .list_record_versions(
+            &repo.did,
+            prusik_ports::ListRecordVersionsQuery {
+                collection: col,
+                rkey,
+                limit: 1,
+                offset: 0,
+                newest_first: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page_desc.total, 3);
+    assert_eq!(page_desc.versions[0].cid, None);
+    assert_eq!(
+        page_desc.versions[0].change_id,
+        "3333333333333333333333333333333333333333"
+    );
+
+    let blocks = store
+        .historical_record_blocks(&repo.did, &[cid_v1, cid_v2])
+        .await
+        .unwrap();
+    assert_eq!(blocks.len(), 2);
+    assert!(blocks.iter().any(|b| b.cid == cid_v1 && b.body == body_v1));
+    assert!(blocks.iter().any(|b| b.cid == cid_v2 && b.body == body_v2));
 }

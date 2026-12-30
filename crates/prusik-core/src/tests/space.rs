@@ -581,6 +581,7 @@ fn m3_audit_private_repo_defaults_and_indexer_spindle_write_link_isolation() {
                 body: Bytes::from(allow_body.into_bytes()),
             },
             social: None,
+            version: None,
         };
         let prepared = h
             .service

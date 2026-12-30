@@ -536,6 +536,8 @@ impl RegistryStore for MemRegistry {
     }
 }
 
+pub(super) type StoredVersionChain = Vec<(prusik_ports::RecordVersionEntry, Option<Bytes>)>;
+
 pub(super) struct RepoState {
     pub(super) hosted: HostedRepo,
     pub(super) refs: BTreeMap<RefName, Oid>,
@@ -543,6 +545,7 @@ pub(super) struct RepoState {
     pub(super) objects: HashMap<Oid, PackLocation>,
     pub(super) commits: HashMap<Oid, CommitRow>,
     pub(super) records: BTreeMap<(RecordCollection, RecordRkey), StoredRecord>,
+    pub(super) record_versions: BTreeMap<(RecordCollection, RecordRkey), StoredVersionChain>,
     pub(super) social: BTreeMap<(RecordCollection, RecordRkey), SocialIndexEntry>,
     pub(super) head: Option<SignedAtCommit>,
     pub(super) blobs: BTreeMap<BlobCid, StoredBlobMeta>,
@@ -630,7 +633,7 @@ impl MemMeta {
     fn apply_validated_writes(state: &mut RepoState, writes: Vec<RecordWrite>) {
         for w in writes {
             let key = (w.collection.clone(), w.rkey.clone());
-            match w.kind {
+            let (version_cid, version_body) = match w.kind {
                 RecordWriteKind::Put { cid, body } => {
                     state.records.insert(
                         key.clone(),
@@ -638,13 +641,26 @@ impl MemMeta {
                             collection: w.collection.clone(),
                             rkey: w.rkey.clone(),
                             cid,
-                            body,
+                            body: body.clone(),
                         },
                     );
+                    (Some(cid), Some(body))
                 }
                 RecordWriteKind::Delete => {
                     state.records.remove(&key);
+                    (None, None)
                 }
+            };
+            if let Some(version) = w.version {
+                state.record_versions.entry(key.clone()).or_default().push((
+                    prusik_ports::RecordVersionEntry {
+                        cid: version_cid,
+                        change_id: version.change_id,
+                        editor: version.editor,
+                        created_at: version.created_at,
+                    },
+                    version_body,
+                ));
             }
             if let Some(meta) = w.social {
                 state.social.insert(
@@ -778,6 +794,7 @@ impl RepoMetaStore for MemMeta {
                 objects: HashMap::new(),
                 commits: HashMap::new(),
                 records: BTreeMap::new(),
+                record_versions: BTreeMap::new(),
                 social: BTreeMap::new(),
                 head: None,
                 blobs: BTreeMap::new(),
@@ -1035,6 +1052,68 @@ impl RepoMetaStore for MemMeta {
                     .collect()
             })
             .unwrap_or_default();
+        Box::pin(async move { Ok(out) })
+    }
+
+    fn list_record_versions<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+        query: prusik_ports::ListRecordVersionsQuery,
+    ) -> BoxFuture<'a, Result<prusik_ports::RecordVersionsPage, PortError>> {
+        let out = self
+            .repos
+            .lock()
+            .unwrap()
+            .get(repo)
+            .and_then(|s| {
+                s.record_versions
+                    .get(&(query.collection.clone(), query.rkey.clone()))
+            })
+            .map(|list| {
+                let total = list.len();
+                let limit = query.limit as usize;
+                let end = query.offset.saturating_add(limit).min(total);
+                let versions = if query.offset >= total || limit == 0 {
+                    Vec::new()
+                } else {
+                    (query.offset..end)
+                        .map(|i| {
+                            let idx = if query.newest_first { total - 1 - i } else { i };
+                            list[idx].0.clone()
+                        })
+                        .collect()
+                };
+                prusik_ports::RecordVersionsPage { total, versions }
+            })
+            .unwrap_or_default();
+        Box::pin(async move { Ok(out) })
+    }
+
+    fn historical_record_blocks<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+        cids: &'a [RecordCid],
+    ) -> BoxFuture<'a, Result<Vec<prusik_ports::HistoricalRecordBlock>, PortError>> {
+        use std::collections::HashSet;
+
+        let wanted: HashSet<RecordCid> = cids.iter().copied().collect();
+        let mut seen: HashSet<RecordCid> = HashSet::new();
+        let mut out = Vec::new();
+        if let Some(state) = self.repos.lock().unwrap().get(repo) {
+            for list in state.record_versions.values() {
+                for (entry, body) in list {
+                    if let (Some(cid), Some(body)) = (entry.cid, body.as_ref())
+                        && wanted.contains(&cid)
+                        && seen.insert(cid)
+                    {
+                        out.push(prusik_ports::HistoricalRecordBlock {
+                            cid,
+                            body: body.clone(),
+                        });
+                    }
+                }
+            }
+        }
         Box::pin(async move { Ok(out) })
     }
 

@@ -157,8 +157,17 @@ pub struct SocialRecordMeta {
     pub erased: bool,
 }
 
-/// Single ATProto record mutation with optional CID CAS and social index
-/// projection.
+/// Version history metadata recorded atomically with a social record write for
+/// `org.tangled.repo.listRecordVersions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordVersionWrite {
+    pub change_id: String,
+    pub editor: AccountDid,
+    pub created_at: String,
+}
+
+/// Single ATProto record mutation with optional CID CAS, social index
+/// projection, and version-chain entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordWrite {
     pub collection: RecordCollection,
@@ -167,6 +176,8 @@ pub struct RecordWrite {
     #[serde(rename = "write")]
     pub kind: RecordWriteKind,
     pub social: Option<SocialRecordMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<RecordVersionWrite>,
 }
 
 /// Atomic Git push transaction: ref CAS + pack/object/commit-graph index +
@@ -231,6 +242,43 @@ pub struct ListRecordsQuery {
     pub limit: u32,
     pub cursor: Option<String>,
     pub reverse: bool,
+}
+
+/// A single entry in a record's version chain
+/// (`org.tangled.repo.listRecordVersions`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordVersionEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cid: Option<RecordCid>,
+    pub change_id: String,
+    pub editor: AccountDid,
+    pub created_at: String,
+}
+
+/// Paginated version-chain query for [`RepoMetaStore::list_record_versions`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListRecordVersionsQuery {
+    pub collection: RecordCollection,
+    pub rkey: RecordRkey,
+    pub limit: u32,
+    pub offset: usize,
+    pub newest_first: bool,
+}
+
+/// Paginated slice returned by [`RepoMetaStore::list_record_versions`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordVersionsPage {
+    pub total: usize,
+    pub versions: Vec<RecordVersionEntry>,
+}
+
+/// Historical CBOR record block retained in `record_versions` for
+/// `com.atproto.sync.getBlocks`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoricalRecordBlock {
+    pub cid: RecordCid,
+    #[serde(rename = "body_b64", with = "crate::serde_helpers::base64_bytes")]
+    pub body: Bytes,
 }
 
 /// Stored metadata for an ATProto blob uploaded to a repository.
@@ -392,6 +440,27 @@ pub trait RepoMetaStore: GitMetaReader + MaybeSend + 'static {
                 })
                 .collect())
         })
+    }
+
+    /// Lists persisted version-chain entries for `(collection, rkey)` in
+    /// `repo`.
+    fn list_record_versions<'a>(
+        &'a self,
+        _repo: &'a RepoDid,
+        _query: ListRecordVersionsQuery,
+    ) -> BoxFuture<'a, Result<RecordVersionsPage, PortError>> {
+        Box::pin(async { Ok(RecordVersionsPage::default()) })
+    }
+
+    /// Loads historical record CBOR blocks by CID (for
+    /// `com.atproto.sync.getBlocks` queries targeting superseded or erased
+    /// versions).
+    fn historical_record_blocks<'a>(
+        &'a self,
+        _repo: &'a RepoDid,
+        _cids: &'a [RecordCid],
+    ) -> BoxFuture<'a, Result<Vec<HistoricalRecordBlock>, PortError>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 
     fn collections<'a>(

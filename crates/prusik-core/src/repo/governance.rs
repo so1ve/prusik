@@ -524,6 +524,7 @@ impl KnotService {
                 swap: SwapCondition::Any,
                 kind: RecordWriteKind::Delete,
                 social: None,
+                version: None,
             }];
             let prepared = match self
                 .prepare_at_commit(&repo.did, repo.visibility, &writes)

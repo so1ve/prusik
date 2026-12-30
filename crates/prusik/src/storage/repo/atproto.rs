@@ -1,7 +1,8 @@
 use bytes::Bytes;
 use prusik_ports::{
-    BlobListPage, Clock, CommitHead, ListRecordsQuery, OutboxEntry, PortError, PrivateOp,
-    PrivateOpsPage, RecordCidEntry, RecordCommitResult, RecordCommitTx, RecordWrite,
+    BlobListPage, Clock, CommitHead, HistoricalRecordBlock, ListRecordVersionsQuery,
+    ListRecordsQuery, OutboxEntry, PortError, PrivateOp, PrivateOpsPage, RecordCidEntry,
+    RecordCommitResult, RecordCommitTx, RecordVersionEntry, RecordVersionsPage, RecordWrite,
     RecordWriteKind, SignedAtCommit, StoredBlobMeta, StoredRecord, SwapCondition,
 };
 use prusik_types::{
@@ -99,6 +100,26 @@ pub(super) fn apply_record_writes(
                     social.author.as_str(),
                     social.parent.as_deref(),
                     i64::from(social.erased),
+                ],
+            )
+            .map_err(map_sql)?;
+        }
+
+        if let Some(version) = &write.version {
+            let (cid_str, body_slice): (Option<String>, Option<&[u8]>) = match &write.kind {
+                RecordWriteKind::Put { cid, body } => (Some(cid.to_string()), Some(body.as_ref())),
+                RecordWriteKind::Delete => (None, None),
+            };
+            tx.execute(
+                "INSERT INTO record_versions (collection, rkey, cid, change_id, editor, created_at, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    col,
+                    rkey,
+                    cid_str.as_deref(),
+                    version.change_id.as_str(),
+                    version.editor.as_str(),
+                    version.created_at.as_str(),
+                    body_slice,
                 ],
             )
             .map_err(map_sql)?;
@@ -251,6 +272,105 @@ pub(super) fn list_records(
         });
     }
 
+    Ok(out)
+}
+
+pub(super) fn list_record_versions(
+    conn: &Connection,
+    query: &ListRecordVersionsQuery,
+) -> Result<RecordVersionsPage, PortError> {
+    let total_i64: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM record_versions WHERE collection = ?1 AND rkey = ?2",
+            params![query.collection.as_str(), query.rkey.as_str()],
+            |row| row.get(0),
+        )
+        .map_err(map_sql)?;
+    let total = usize::try_from(total_i64.max(0)).unwrap_or(0);
+    if total == 0 || query.offset >= total || query.limit == 0 {
+        return Ok(RecordVersionsPage {
+            total,
+            versions: Vec::new(),
+        });
+    }
+
+    let order = if query.newest_first { "DESC" } else { "ASC" };
+    let sql = format!(
+        "SELECT cid, change_id, editor, created_at FROM record_versions \
+         WHERE collection = ?1 AND rkey = ?2 ORDER BY id {order} LIMIT ?3 OFFSET ?4"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(map_sql)?;
+    let rows = stmt
+        .query_map(
+            params![
+                query.collection.as_str(),
+                query.rkey.as_str(),
+                i64::from(query.limit),
+                i64::try_from(query.offset).unwrap_or(i64::MAX),
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .map_err(map_sql)?;
+
+    let mut versions = Vec::new();
+    for item in rows {
+        let (cid_opt, change_id, editor_raw, created_at) = item.map_err(map_sql)?;
+        let cid = match cid_opt {
+            Some(s) => Some(
+                RecordCid::parse(&s)
+                    .ok_or_else(|| PortError::Corrupt(format!("bad version cid {s}")))?,
+            ),
+            None => None,
+        };
+        let editor = AccountDid::new(editor_raw).map_err(|e| PortError::Corrupt(e.to_string()))?;
+        versions.push(RecordVersionEntry {
+            cid,
+            change_id,
+            editor,
+            created_at,
+        });
+    }
+    Ok(RecordVersionsPage { total, versions })
+}
+
+pub(super) fn historical_record_blocks(
+    conn: &Connection,
+    cids: &[RecordCid],
+) -> Result<Vec<HistoricalRecordBlock>, PortError> {
+    use std::collections::HashSet;
+
+    if cids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT body FROM record_versions WHERE cid = ?1 AND body IS NOT NULL LIMIT 1",
+        )
+        .map_err(map_sql)?;
+    let mut seen = HashSet::with_capacity(cids.len());
+    let mut out = Vec::new();
+    for &cid in cids {
+        if !seen.insert(cid) {
+            continue;
+        }
+        if let Some(body) = stmt
+            .query_row(params![cid.to_string()], |row| row.get::<_, Vec<u8>>(0))
+            .optional()
+            .map_err(map_sql)?
+        {
+            out.push(HistoricalRecordBlock {
+                cid,
+                body: Bytes::from(body),
+            });
+        }
+    }
     Ok(out)
 }
 

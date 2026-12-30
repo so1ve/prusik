@@ -317,6 +317,21 @@ impl KnotService {
             }
         }
 
+        let missing_record_cids: Vec<prusik_types::RecordCid> = wanted
+            .iter()
+            .filter(|cid| !all_blocks.contains_key(cid))
+            .filter_map(|cid| prusik_types::RecordCid::new(*cid))
+            .collect();
+        if !missing_record_cids.is_empty() {
+            let historical = self
+                .meta
+                .historical_record_blocks(&repo.did, &missing_record_cids)
+                .await?;
+            for block in historical {
+                all_blocks.entry(block.cid.cid()).or_insert(block.body);
+            }
+        }
+
         let mut selected: Vec<(Cid, Bytes)> = Vec::new();
         for cid in wanted {
             if let Some(bytes) = all_blocks.get(&cid) {

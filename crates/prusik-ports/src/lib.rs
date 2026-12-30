@@ -83,11 +83,12 @@ pub use registry::{
     RepoListPage,
 };
 pub use repo_meta::{
-    BlobListPage, HandoverRecord, HostedRepo, ImportState, ListRecordsQuery, OutboxEntry,
-    PrivateOp, PrivateOpsPage, PushCommitResult, PushCommitTx, RecordCidEntry, RecordCommitResult,
-    RecordCommitTx, RecordWrite, RecordWriteKind, RepoMetaStore, RepoPatch, SignedAtCommit,
-    SocialIndexEntry, SocialRecordMeta, SocialStanding, SpaceLease, StoredBlobMeta, StoredRecord,
-    SwapCondition,
+    BlobListPage, HandoverRecord, HistoricalRecordBlock, HostedRepo, ImportState,
+    ListRecordVersionsQuery, ListRecordsQuery, OutboxEntry, PrivateOp, PrivateOpsPage,
+    PushCommitResult, PushCommitTx, RecordCidEntry, RecordCommitResult, RecordCommitTx,
+    RecordVersionEntry, RecordVersionWrite, RecordVersionsPage, RecordWrite, RecordWriteKind,
+    RepoMetaStore, RepoPatch, SignedAtCommit, SocialIndexEntry, SocialRecordMeta, SocialStanding,
+    SpaceLease, StoredBlobMeta, StoredRecord, SwapCondition,
 };
 pub use runtime::{
     Clock, Entropy, HttpClient, HttpRequest, HttpResponse, ManualClock, SeededEntropy, Signer,

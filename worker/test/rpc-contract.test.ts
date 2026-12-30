@@ -471,7 +471,7 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Queue Guarantees",
     expect(postDelete.records).toBe(0);
     expect(postDelete.refs).toBe(0);
     expect(postDelete.blobs).toBe(0);
-    expect(postDelete.migrations).toEqual([{ version: 1 }]);
+    expect(postDelete.migrations).toEqual([{ version: 1 }, { version: 2 }]);
   });
 
   it("exercises RegistryDO unblockAccount, removeMember, listMembers, listBlocked, listInviteCodes, putReservation(now_secs) & getReservation", async () => {
@@ -641,7 +641,7 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Queue Guarantees",
         .map((r) => r.name);
       return { before, after, indexes };
     });
-    expect(repoCheck.before).toHaveLength(1);
+    expect(repoCheck.before).toHaveLength(2);
     expect(repoCheck.after).toEqual(repoCheck.before);
     for (const idx of [
       "git_objects_pack",
@@ -652,6 +652,8 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Queue Guarantees",
       "idx_git_commits_time_oid",
       "idx_blobs_rev_cid",
       "idx_private_leases_expires",
+      "idx_record_versions_lookup",
+      "idx_record_versions_cid",
     ]) {
       expect(repoCheck.indexes, `RepoDO index ${idx}`).toContain(idx);
     }
@@ -1485,5 +1487,97 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Queue Guarantees",
       await regStub.registryRpc("currentLeaseVersion", JSON.stringify({ min_floor: 0, initial_floor: 1 })),
     );
     expect(vReadAfter).toEqual({ ok: v0 + 500 });
+
+    // 4. RepoDO record_versions + historicalRecordBlocks contract.
+    const v1Cid = "bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const v2Cid = "bafyreibbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const headCid = "bafyreicccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    expect(
+      parseEnvelope(
+        await repoStub.rpc(
+          "commitRecords",
+          JSON.stringify({
+            writes: [
+              {
+                collection: "org.tangled.repo.manifest",
+                rkey: "self",
+                swap: { kind: "any" },
+                write: { kind: "put", cid: v1Cid, body_b64: btoa("v1-body") },
+                social: null,
+                version: {
+                  change_id: "a".repeat(40),
+                  editor: "did:plc:alice000000000000000001",
+                  created_at: "2026-12-30T10:00:00Z",
+                },
+              },
+            ],
+            at_commit: {
+              head: { cid: headCid, rev: "3n5u000000001", data_cid: headCid },
+              commit_bytes_b64: btoa("head"),
+            },
+            outbox: null,
+          }),
+        ),
+      ),
+    ).toHaveProperty("ok");
+
+    expect(
+      parseEnvelope(
+        await repoStub.rpc(
+          "commitRecords",
+          JSON.stringify({
+            writes: [
+              {
+                collection: "org.tangled.repo.manifest",
+                rkey: "self",
+                swap: { kind: "matches", cid: v1Cid },
+                write: { kind: "put", cid: v2Cid, body_b64: btoa("v2-body") },
+                social: null,
+                version: {
+                  change_id: "b".repeat(40),
+                  editor: "did:plc:alice000000000000000001",
+                  created_at: "2026-12-30T10:01:00Z",
+                },
+              },
+            ],
+            at_commit: {
+              head: { cid: headCid, rev: "3n5u000000002", data_cid: headCid },
+              commit_bytes_b64: btoa("head"),
+            },
+            outbox: null,
+          }),
+        ),
+      ),
+    ).toHaveProperty("ok");
+
+    const versionsDesc = parseEnvelope<{ total: number; versions: Array<{ cid?: string; change_id: string }> }>(
+      await repoStub.rpc(
+        "listRecordVersions",
+        JSON.stringify({
+          collection: "org.tangled.repo.manifest",
+          rkey: "self",
+          limit: 1,
+          offset: 0,
+          newest_first: true,
+        }),
+      ),
+    );
+    expect("ok" in versionsDesc).toBe(true);
+    if ("ok" in versionsDesc) {
+      expect(versionsDesc.ok.total).toBe(2);
+      expect(versionsDesc.ok.versions).toHaveLength(1);
+      expect(versionsDesc.ok.versions[0]?.cid).toBe(v2Cid);
+      expect(versionsDesc.ok.versions[0]?.change_id).toBe("b".repeat(40));
+    }
+
+    const histBlocks = parseEnvelope<Array<{ cid: string; body_b64: string }>>(
+      await repoStub.rpc("historicalRecordBlocks", JSON.stringify({ cids: [v1Cid, v2Cid] })),
+    );
+    expect("ok" in histBlocks).toBe(true);
+    if ("ok" in histBlocks) {
+      expect(histBlocks.ok).toHaveLength(2);
+      expect(histBlocks.ok.find((b) => b.cid === v1Cid)?.body_b64).toBe(btoa("v1-body"));
+      expect(histBlocks.ok.find((b) => b.cid === v2Cid)?.body_b64).toBe(btoa("v2-body"));
+    }
   });
 });

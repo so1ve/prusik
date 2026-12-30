@@ -421,6 +421,7 @@ impl KnotService {
                     body: Bytes::from(manifest_body.into_bytes()),
                 },
                 social: None,
+                version: None,
             },
             RecordWrite {
                 collection: git_refs_collection(),
@@ -431,6 +432,7 @@ impl KnotService {
                     body: Bytes::from(refs_body.into_bytes()),
                 },
                 social: None,
+                version: None,
             },
         ];
 
@@ -445,6 +447,7 @@ impl KnotService {
                     body: Bytes::from(blocks_body.into_bytes()),
                 },
                 social: None,
+                version: None,
             });
 
             let mut seen_indexers = BTreeSet::new();
@@ -470,6 +473,7 @@ impl KnotService {
                         body: Bytes::from(allow_body.into_bytes()),
                     },
                     social: None,
+                    version: None,
                 });
             }
         }
@@ -477,6 +481,14 @@ impl KnotService {
         let prepared = self
             .prepare_at_commit(&repo_did, visibility, &writes)
             .await?;
+        let created_at = prusik_reads::format_rfc3339(now, 0);
+        crate::atproto::repo::stamp_versioned_writes(
+            &mut writes,
+            &repo_did,
+            &prepared.notify.rev,
+            &auth.issuer,
+            &created_at,
+        );
 
         self.meta
             .commit_records(
@@ -716,6 +728,7 @@ impl KnotService {
                 body: Bytes::from(refs_body.into_bytes()),
             },
             social: None,
+            version: None,
         }];
         let prepared = self
             .prepare_at_commit(&repo_did, hosted.visibility, &writes)
@@ -807,6 +820,7 @@ impl KnotService {
                 body: Bytes::from(refs_body.into_bytes()),
             },
             social: None,
+            version: None,
         };
         let writes = vec![write];
         let prepared = self

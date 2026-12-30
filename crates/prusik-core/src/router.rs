@@ -141,6 +141,9 @@ impl KnotService {
             (&Method::GET, "com.atproto.repo.getRecord") => self.repo_get_record(req).await,
             (&Method::GET, "com.atproto.repo.listRecords") => self.repo_list_records(req).await,
             (&Method::GET, "com.atproto.repo.describeRepo") => self.repo_describe_repo(req).await,
+            (&Method::GET, prusik_social::LIST_RECORD_VERSIONS_NSID) => {
+                self.repo_list_record_versions(req).await
+            }
 
             // ATProto Repo & Tangled Social mutations (POST)
             (&Method::POST, CREATE_RECORD_NSID | PUT_RECORD_NSID | DELETE_RECORD_NSID) => {

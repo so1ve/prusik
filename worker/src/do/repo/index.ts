@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import repoInitSql from "../../../../sql/repo/0001_init.sql?raw";
+import repoRecordVersionsSql from "../../../../sql/repo/0002_record_versions.sql?raw";
 import { hexToBytes } from "../../lib/encoding.js";
 import { PortBridgeError, errJson, okJson } from "../../lib/errors.js";
 import type { HostedRepoDto, RepoPatchDto } from "../../types.js";
@@ -20,11 +21,13 @@ import {
   getRecord,
   getSocialEntry,
   getSocialStanding,
+  historicalRecordBlocks,
   insertOutbox,
   listBlobs,
   listCollections,
   listPrivateOps,
   listRecordCids,
+  listRecordVersions,
   listRecords,
   listSocialEntries,
   loadAllRecords,
@@ -33,6 +36,7 @@ import {
   registerBlob,
   upsertAtCommit,
   type CommitHeadDto,
+  type ListRecordVersionsQueryDto,
   type ListRecordsQueryDto,
   type OutboxEntryDto,
   type RecordWriteDto,
@@ -132,6 +136,7 @@ interface StorageUsageDto {
 
 export const REPO_MIGRATIONS: readonly SchemaMigration[] = [
   { version: 1, sql: repoInitSql },
+  { version: 2, sql: repoRecordVersionsSql },
 ];
 
 /**
@@ -227,6 +232,10 @@ export class RepoDO extends DurableObject<Env> {
           return okJson(loadAllRecords(sql));
         case "listRecordCids":
           return okJson(listRecordCids(sql));
+        case "listRecordVersions":
+          return okJson(listRecordVersions(sql, payload as ListRecordVersionsQueryDto));
+        case "historicalRecordBlocks":
+          return okJson(historicalRecordBlocks(sql, (payload as { cids: string[] }).cids));
         case "collections":
           return okJson(listCollections(sql));
         case "head":

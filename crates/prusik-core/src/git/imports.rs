@@ -609,6 +609,7 @@ impl KnotService {
                 body: Bytes::from(refs_body.into_bytes()),
             },
             social: None,
+            version: None,
         }];
         let prepared = self
             .prepare_at_commit(&dest.did, dest.visibility, &writes)

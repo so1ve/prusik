@@ -812,6 +812,29 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         self.with_repo_opt(repo, Vec::new(), |conn| atproto::list_record_cids(conn))
     }
 
+    fn list_record_versions<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+        query: prusik_ports::ListRecordVersionsQuery,
+    ) -> BoxFuture<'a, Result<prusik_ports::RecordVersionsPage, PortError>> {
+        self.with_repo_opt(
+            repo,
+            prusik_ports::RecordVersionsPage::default(),
+            move |conn| atproto::list_record_versions(conn, &query),
+        )
+    }
+
+    fn historical_record_blocks<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+        cids: &'a [prusik_types::RecordCid],
+    ) -> BoxFuture<'a, Result<Vec<prusik_ports::HistoricalRecordBlock>, PortError>> {
+        let cids = cids.to_vec();
+        self.with_repo_opt(repo, Vec::new(), move |conn| {
+            atproto::historical_record_blocks(conn, &cids)
+        })
+    }
+
     fn collections<'a>(
         &'a self,
         repo: &'a RepoDid,
