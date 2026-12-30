@@ -299,8 +299,8 @@ export async function handleComputeRpc(
     return errJson(PortBridgeError.unsupported(`unknown computeRpc method: ${method}`));
   }
 
+  let shardKey = "default";
   try {
-    let shardKey = "default";
     try {
       const parsedPayload = JSON.parse(payloadJson) as {
         repo_did?: string;
@@ -324,7 +324,18 @@ export async function handleComputeRpc(
     );
 
     if (!resp.ok) {
-      return errJson(mapComputeHttpStatus(resp.status, await resp.bytes(), resp.headers));
+      const mapped = mapComputeHttpStatus(resp.status, await resp.bytes(), resp.headers);
+      console.error(
+        JSON.stringify({
+          event: "compute_rpc_http_error",
+          method,
+          shard: shardKey,
+          status: resp.status,
+          code: mapped.code,
+          error: mapped.message,
+        }),
+      );
+      return errJson(mapped);
     }
 
     const bodyText = await resp.text();
@@ -332,14 +343,27 @@ export async function handleComputeRpc(
     try {
       parsed = JSON.parse(bodyText);
     } catch (err) {
-      return errJson(
-        new Error(
-          `invalid compute response JSON: ${err instanceof Error ? err.message : String(err)}`,
-        ),
+      const message = `invalid compute response JSON: ${err instanceof Error ? err.message : String(err)}`;
+      console.error(
+        JSON.stringify({
+          event: "compute_rpc_error",
+          method,
+          shard: shardKey,
+          error: message,
+        }),
       );
+      return errJson(new Error(message));
     }
     return okJson(parsed);
   } catch (err) {
+    console.error(
+      JSON.stringify({
+        event: "compute_rpc_error",
+        method,
+        shard: shardKey,
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
     return errJson(err);
   }
 }

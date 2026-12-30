@@ -112,6 +112,11 @@ struct LfsOidsReq {
     oids: Vec<String>,
 }
 
+#[derive(Serialize)]
+struct StageGitSnapshotReq<'a> {
+    snapshot_key: &'a str,
+}
+
 #[portable_async_trait]
 impl GitMetaReader for BridgePorts {
     async fn list_refs(&self, repo: &RepoDid) -> Result<RefSnapshot, PortError> {
@@ -493,5 +498,24 @@ impl RepoMetaStore for BridgePorts {
 
     async fn export_git_snapshot(&self, repo: &RepoDid) -> Result<RepoGitSnapshot, PortError> {
         self.call_repo_empty(repo, "exportGitSnapshot").await
+    }
+
+    fn supports_staged_indexes(&self) -> bool {
+        true
+    }
+
+    async fn stage_git_snapshot_direct(
+        &self,
+        repo: &RepoDid,
+        snapshot_key: &str,
+    ) -> Result<bool, PortError> {
+        self.call_repo::<_, ()>(
+            repo,
+            "stageGitSnapshot",
+            &StageGitSnapshotReq { snapshot_key },
+        )
+        .await?;
+
+        Ok(true)
     }
 }

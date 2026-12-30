@@ -1,5 +1,14 @@
 import { PortBridgeError, errJson, okJson } from "../lib/errors.js";
 
+const EXPECTED_RPC_ERROR_CODES = new Set([
+  "not_found",
+  "cas_conflict",
+  "invalid_swap",
+  "invalid_input",
+  "already_exists",
+  "unauthorized",
+]);
+
 export type RpcPayloads = Record<string, unknown>;
 
 export type RpcHandlers<S extends RpcPayloads> = {
@@ -28,6 +37,17 @@ export async function dispatchRpc<S extends RpcPayloads>(
     const result: unknown = await Reflect.apply(handler, handlers, [payload]);
     return okJson(result === undefined ? null : result);
   } catch (err) {
+    const isExpected = err instanceof PortBridgeError && EXPECTED_RPC_ERROR_CODES.has(err.code);
+    if (!isExpected) {
+      console.error(
+        JSON.stringify({
+          event: "do_rpc_error",
+          label: errorLabel,
+          method,
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    }
     return errJson(err);
   }
 }

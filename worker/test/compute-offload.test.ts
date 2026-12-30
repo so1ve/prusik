@@ -1,16 +1,22 @@
-import { SELF } from "cloudflare:test";
+import { SELF, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES,
   buildKnotConfig,
 } from "../src/config.js";
-import type {
-  PackLocationDto,
-  PackMetaDto,
-  RefSnapshotDto,
-  RepoGitSnapshotDto,
+import {
+  R2ChunkedWriter,
+  type CommitGraphPageDto,
+  type CommitRowDto,
+  type PackLocationDto,
+  type PackMetaDto,
+  type R2ChunkedWriterBucket,
+  type RefSnapshotDto,
+  type RepoGitSnapshotDto,
 } from "../src/do/repo/git-store.js";
+import { commitPush } from "../src/do/repo/index.js";
+import { PortBridgeError } from "../src/lib/errors.js";
 import { createHostBridge } from "../src/runtime/bridge.js";
 import {
   computePoolShardName,
@@ -27,6 +33,7 @@ import {
   buildSimpleCommitPack,
   buildV2FetchBody,
   concatBytes,
+  createRepo,
   createRepoAndPush,
   createTestAccount,
   fetchWithEnv,
@@ -1503,5 +1510,1020 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     for (const snapKey of seenSnapshotKeys) {
       expect(await env.OBJECTS.head(snapKey)).toBeNull();
     }
+  });
+
+  it("commitPush streams R2-spilled NDJSON index (>2,000 objects + 100 commits) in batched SQL inserts and cleans up on corrupt stream", async () => {
+    const alice = await createTestAccount("did:plc:m3spilledpush00000000001", "spilled-push.test");
+    installMockPlc([alice]);
+    const created = await createRepo(alice, { name: "spilled-push-repo" });
+    const repoDid = created.did;
+    const stub = env.REPO_DO.getByName(repoDid);
+
+    const built = await buildSimpleCommitPack({
+      files: { "spilled.txt": "spilled index blob content\n" },
+      timestampSecs: 1_700_005_000,
+      message: "real spilled head",
+    });
+    const realBlob = built.blobs["spilled.txt"]!;
+    const packId = "spilled-pack-2500";
+    const packKey = `packs/${repoDid}/${packId}.pack`;
+    await env.OBJECTS.put(packKey, built.pack);
+
+    const realObjects = locatePackEntriesForTest(built.pack, packId, [
+      realBlob,
+      built.tree,
+      built.commit,
+    ]);
+    const syntheticOid = (prefix: number, idx: number): string =>
+      `${prefix.toString(16).padStart(2, "0")}${idx.toString(16).padStart(62, "0")}`;
+    const kindInt = (kind: PackLocationDto["kind"]): number =>
+      kind === "commit" ? 1 : kind === "tree" ? 2 : kind === "blob" ? 3 : 4;
+
+    const kinds: PackLocationDto["kind"][] = ["commit", "tree", "blob", "tag"];
+    const syntheticObjects: PackLocationDto[] = [];
+    for (let i = 0; i < 2_497; i++) {
+      const oid = syntheticOid(0x10, i);
+      const deltaBase = i > 0 && i % 5 === 0 ? syntheticOid(0x10, i - 1) : null;
+      syntheticObjects.push({
+        oid,
+        kind: kinds[i % 4]!,
+        pack_id: packId,
+        pack_offset: 128 + i * 32,
+        compressed_len: 20,
+        uncompressed_len: 40,
+        delta_base: deltaBase,
+      });
+    }
+    const allObjects = [...realObjects, ...syntheticObjects];
+    expect(allObjects).toHaveLength(2_500);
+
+    const syntheticCommits: CommitRowDto[] = [];
+    for (let i = 0; i < 99; i++) {
+      const oid = syntheticOid(0x20, i);
+      const parents =
+        i === 0
+          ? []
+          : i === 50
+            ? [syntheticOid(0x20, i - 1), syntheticOid(0x20, i - 2)]
+            : [syntheticOid(0x20, i - 1)];
+      syntheticCommits.push({
+        oid,
+        tree_oid: built.tree.oidHex,
+        parents,
+        author_time: i === 0 ? -3_600 : 1_700_000_000 + i * 10,
+        committer_time: 1_700_000_000 + i * 10,
+        author_line: `Author ${i} <author${i}@example.test>`,
+        summary: i === 50 ? "merge commit 🦀\twith tabs" : `synthetic commit ${i}`,
+      });
+    }
+    const headCommitRow: CommitRowDto = {
+      oid: built.commit.oidHex,
+      tree_oid: built.tree.oidHex,
+      parents: [syntheticOid(0x20, 98)],
+      author_time: 1_700_005_000,
+      committer_time: 1_700_005_000,
+      author_line: "Alice <alice@example.test>",
+      summary: "real spilled head",
+    };
+    const allCommits = [...syntheticCommits, headCommitRow];
+    expect(allCommits).toHaveLength(100);
+
+    const ndjsonLines: string[] = [];
+    for (const o of allObjects) {
+      ndjsonLines.push(
+        JSON.stringify([
+          "o",
+          o.oid,
+          kindInt(o.kind),
+          o.pack_offset,
+          o.compressed_len,
+          o.uncompressed_len,
+          o.delta_base,
+        ]),
+      );
+    }
+    for (const c of allCommits) {
+      ndjsonLines.push(
+        JSON.stringify([
+          "c",
+          c.oid,
+          c.tree_oid,
+          c.parents,
+          c.author_time,
+          c.committer_time,
+          c.author_line,
+          c.summary,
+        ]),
+      );
+    }
+    const indexKey = `staging/indexes/${repoDid}/${packId}.ndjson`;
+    await env.OBJECTS.put(indexKey, `${ndjsonLines.join("\n")}\n`, {
+      httpMetadata: { contentType: "application/x-ndjson" },
+    });
+
+    const pushRes = await rpcCommitPush<{ refs: RefSnapshotDto }>(stub, {
+      ref_updates: [
+        { name: "refs/heads/main", transition: { kind: "create", new: built.commit.oidHex } },
+      ],
+      pack: {
+        pack_id: packId,
+        level: 0,
+        byte_size: built.pack.byteLength,
+        object_count: 2_500,
+        state: "Active",
+        created_at_secs: 1_700_005_000,
+      },
+      objects: [],
+      commits: [],
+      index_key: indexKey,
+    });
+    expect("ok" in pushRes).toBe(true);
+    if ("ok" in pushRes) {
+      expect(pushRes.ok.refs.refs["refs/heads/main"]).toBe(built.commit.oidHex);
+    }
+
+    // Verify objects across both flush batches (batch 1: 0..1999, batch 2: 2000..2499)
+    const sampleOids = [
+      realBlob.oidHex,
+      built.tree.oidHex,
+      built.commit.oidHex,
+      syntheticOid(0x10, 0),
+      syntheticOid(0x10, 2_000),
+      syntheticOid(0x10, 2_495),
+      syntheticOid(0x10, 2_496),
+    ];
+    const lookedUp = parseEnvelope<PackLocationDto[]>(
+      await stub.rpc("lookupObjects", JSON.stringify({ oids: sampleOids, max_delta_depth: 0 })),
+    );
+    expect("ok" in lookedUp).toBe(true);
+    if ("ok" in lookedUp) {
+      expect(lookedUp.ok).toHaveLength(sampleOids.length);
+      const deltaEntry = lookedUp.ok.find((o) => o.oid === syntheticOid(0x10, 2_495));
+      expect(deltaEntry?.delta_base).toBe(syntheticOid(0x10, 2_494));
+      expect(deltaEntry?.pack_id).toBe(packId);
+    }
+
+    // Verify all 100 commits + multi-parent BLOB round-trip + tip traversal
+    const allCommitPage = parseEnvelope<CommitGraphPageDto>(
+      await stub.rpc("queryCommits", JSON.stringify({ tip: null, cursor: null, limit: 150 })),
+    );
+    expect("ok" in allCommitPage).toBe(true);
+    if ("ok" in allCommitPage) {
+      expect(allCommitPage.ok.commits).toHaveLength(100);
+      expect(allCommitPage.ok.next_cursor).toBeNull();
+      const mergeRow = allCommitPage.ok.commits.find((c) => c.oid === syntheticOid(0x20, 50));
+      expect(mergeRow?.parents).toEqual([syntheticOid(0x20, 49), syntheticOid(0x20, 48)]);
+      expect(mergeRow?.summary).toBe("merge commit 🦀\twith tabs");
+    }
+
+    const tipPage = parseEnvelope<CommitGraphPageDto>(
+      await stub.rpc(
+        "queryCommits",
+        JSON.stringify({ tip: built.commit.oidHex, cursor: null, limit: 5 }),
+      ),
+    );
+    expect("ok" in tipPage).toBe(true);
+    if ("ok" in tipPage) {
+      expect(tipPage.ok.commits.map((c) => c.oid)).toEqual([
+        built.commit.oidHex,
+        syntheticOid(0x20, 98),
+        syntheticOid(0x20, 97),
+        syntheticOid(0x20, 96),
+        syntheticOid(0x20, 95),
+      ]);
+      expect(tipPage.ok.next_cursor).toBe(syntheticOid(0x20, 95));
+    }
+
+    // Verify real getBlob read through the spilled pack index
+    const blobResp = await SELF.fetch(
+      `${TEST_BASE}/xrpc/org.tangled.git.getBlob?repo=${encodeURIComponent(repoDid)}&ref=main&path=spilled.txt`,
+    );
+    expect(blobResp.status).toBe(200);
+    expect(await blobResp.text()).toBe("spilled index blob content\n");
+
+    // Verify corrupt NDJSON AFTER the first 2,000-object flush rolls back staged git_objects
+    const badPackId = "corrupt-after-flush-pack";
+    const badIndexKey = `staging/indexes/${repoDid}/${badPackId}.ndjson`;
+    const badLines: string[] = [];
+    for (let i = 0; i < 2_005; i++) {
+      badLines.push(JSON.stringify(["o", syntheticOid(0x30, i), 3, 12 + i, 10, 20, null]));
+    }
+    badLines.push(JSON.stringify(["o", syntheticOid(0x30, 9_999), 9, 12, 10, 20, null]));
+    await env.OBJECTS.put(badIndexKey, `${badLines.join("\n")}\n`);
+
+    const badRes = await rpcCommitPush(stub, {
+      pack: {
+        pack_id: badPackId,
+        level: 0,
+        byte_size: 1024,
+        object_count: 2_006,
+        state: "Active",
+        created_at_secs: 1_700_005_100,
+      },
+      index_key: badIndexKey,
+    });
+    expect(badRes).toMatchObject({ err: { code: "corrupt" } });
+    const badLookup = parseEnvelope<PackLocationDto[]>(
+      await stub.rpc(
+        "lookupObjects",
+        JSON.stringify({ oids: [syntheticOid(0x30, 0), syntheticOid(0x30, 1_999)], max_delta_depth: 0 }),
+      ),
+    );
+    expect(badLookup).toEqual({ ok: [] });
+
+    const stagedLeftovers = await runInDurableObject(stub, async (_instance, state) => ({
+      objects:
+        state.storage.sql
+          .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM _staged_git_objects")
+          .toArray()[0]?.cnt ?? -1,
+      commits:
+        state.storage.sql
+          .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM _staged_git_commits")
+          .toArray()[0]?.cnt ?? -1,
+    }));
+    expect(stagedLeftovers).toEqual({ objects: 0, commits: 0 });
+  });
+
+  it("commitPush with index_key hitting Ref CAS conflict (preflight and concurrent) preserves existing delta objects and cleans up staging tables", async () => {
+    const alice = await createTestAccount("did:plc:m3spilledcas000000000001", "spilled-cas.test");
+    installMockPlc([alice]);
+    const seeded = await seedRepoWithBasePack(alice, "spilled-cas-repo");
+    const stub = env.REPO_DO.getByName(seeded.repoDid);
+
+    const syntheticOid = (prefix: number, idx: number): string =>
+      `${prefix.toString(16).padStart(2, "0")}${idx.toString(16).padStart(62, "0")}`;
+
+    // Pre-seed an existing delta object in basePackId so we can prove a racing push
+    // carrying that same OID as a full object does not corrupt or delete it on CAS conflict.
+    const basePackId = "cas-base-delta-pack";
+    const existingDeltaOid = syntheticOid(0x40, 1);
+    expect(
+      await rpcCommitPush(stub, {
+        pack: {
+          pack_id: basePackId,
+          level: 0,
+          byte_size: 512,
+          object_count: 1,
+          state: "Active",
+          created_at_secs: 1_700_005_900,
+        },
+        objects: [
+          {
+            oid: existingDeltaOid,
+            kind: "blob",
+            pack_id: basePackId,
+            pack_offset: 777,
+            compressed_len: 16,
+            uncompressed_len: 32,
+            delta_base: seeded.baseBlob.oidHex,
+          },
+        ],
+      }),
+    ).toHaveProperty("ok");
+
+    // 1. Preflight CAS conflict fails fast without inserting any staged objects
+    const preflightPackId = "cas-preflight-pack";
+    const preflightIndexKey = `staging/indexes/${seeded.repoDid}/${preflightPackId}.ndjson`;
+    const preflightLines = Array.from({ length: 50 }, (_, i) =>
+      JSON.stringify(["o", syntheticOid(0x41, i), 3, 12 + i, 10, 20, null]),
+    );
+    await env.OBJECTS.put(preflightIndexKey, `${preflightLines.join("\n")}\n`);
+
+    const preflightRes = await rpcCommitPush(stub, {
+      ref_updates: [
+        {
+          name: "refs/heads/main",
+          transition: { kind: "advance", old: "00".repeat(32), new: "11".repeat(32) },
+        },
+      ],
+      pack: {
+        pack_id: preflightPackId,
+        level: 0,
+        byte_size: 256,
+        object_count: 50,
+        state: "Active",
+        created_at_secs: 1_700_006_000,
+      },
+      index_key: preflightIndexKey,
+    });
+    expect(preflightRes).toMatchObject({ err: { code: "cas_conflict" } });
+    expect(
+      parseEnvelope<PackLocationDto[]>(
+        await stub.rpc(
+          "lookupObjects",
+          JSON.stringify({ oids: [syntheticOid(0x41, 0), syntheticOid(0x41, 49)], max_delta_depth: 0 }),
+        ),
+      ),
+    ).toEqual({ ok: [] });
+
+    // 2. Concurrent Ref CAS conflict landing AFTER flushing >2,000 staged objects (including
+    //    a full object superseding existingDeltaOid) + commits preserves existingDeltaOid in
+    //    basePackId, exposes zero partial state mid-stream, and clears staging tables.
+    const racePackId = "cas-concurrent-pack";
+    const raceIndexKey = `staging/indexes/${seeded.repoDid}/${racePackId}.ndjson`;
+    const raceLines = [
+      JSON.stringify(["o", existingDeltaOid, 3, 999, 25, 32, null]),
+      ...Array.from({ length: 2_100 }, (_, i) =>
+        JSON.stringify(["o", syntheticOid(0x42, i), 3, 12 + i, 10, 20, null]),
+      ),
+      ...Array.from({ length: 20 }, (_, i) =>
+        JSON.stringify([
+          "c",
+          syntheticOid(0x43, i),
+          seeded.baseTree.oidHex,
+          [seeded.baseCommit.oidHex],
+          1_700_006_100 + i,
+          1_700_006_100 + i,
+          `Race Author ${i} <race${i}@example.test>`,
+          `racing commit ${i}`,
+        ]),
+      ),
+    ];
+    const raceChunk1Text = `${raceLines.slice(0, 2_050).join("\n")}\n`;
+    const raceChunk2Text = `${raceLines.slice(2_050).join("\n")}\n`;
+    await env.OBJECTS.put(raceIndexKey, `${raceChunk1Text}${raceChunk2Text}`);
+
+    const concurrentWinnerOid = "99".repeat(32);
+    const raceResult = await runInDurableObject(stub, async (_instance, state) => {
+      const enc = new TextEncoder();
+      const existingDeltaBlob = Uint8Array.fromHex(existingDeltaOid);
+      let midStreamStagedObjects = -1;
+      let midStreamLiveRaceObjects = -1;
+      let midStreamExistingDeltaPackId: string | null = null;
+
+      const racingBucket: Pick<R2Bucket, "get"> = {
+        get: (async (key: string) => {
+          const obj = await env.OBJECTS.get(key);
+          if (!obj) {
+            return null;
+          }
+          // Cancel unused body and serve the same NDJSON in two chunks so we can inspect
+          // SQLite state right after the first 2,000-object staging flush.
+          await obj.body.cancel();
+          // Simulate a concurrent push advancing refs/heads/main while R2 streams
+          state.storage.sql.exec(
+            "UPDATE git_refs SET oid = ? WHERE name = ?",
+            Uint8Array.fromHex(concurrentWinnerOid),
+            "refs/heads/main",
+          );
+          let step = 0;
+          const chunkedBody = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (step === 0) {
+                step++;
+                controller.enqueue(enc.encode(raceChunk1Text));
+                return;
+              }
+              if (step === 1) {
+                step++;
+                midStreamStagedObjects =
+                  state.storage.sql
+                    .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM _staged_git_objects")
+                    .toArray()[0]?.cnt ?? -1;
+                midStreamLiveRaceObjects =
+                  state.storage.sql
+                    .exec<{ cnt: number }>(
+                      "SELECT COUNT(*) AS cnt FROM git_objects WHERE pack_id = ?",
+                      racePackId,
+                    )
+                    .toArray()[0]?.cnt ?? -1;
+                midStreamExistingDeltaPackId =
+                  state.storage.sql
+                    .exec<{ pack_id: string }>(
+                      "SELECT pack_id FROM git_objects WHERE oid = ?",
+                      existingDeltaBlob,
+                    )
+                    .toArray()[0]?.pack_id ?? null;
+                controller.enqueue(enc.encode(raceChunk2Text));
+                return;
+              }
+              controller.close();
+            },
+          });
+          return { body: chunkedBody } as unknown as R2ObjectBody;
+        }) as R2Bucket["get"],
+      };
+
+      let caughtCode: string | null = null;
+      try {
+        await commitPush(state.storage, racingBucket, {
+          ref_updates: [
+            {
+              name: "refs/heads/main",
+              transition: {
+                kind: "advance",
+                old: seeded.baseCommit.oidHex,
+                new: "22".repeat(32),
+              },
+            },
+          ],
+          new_default_branch: null,
+          pack: {
+            pack_id: racePackId,
+            level: 0,
+            byte_size: 4096,
+            object_count: 2_101,
+            state: "Active",
+            created_at_secs: 1_700_006_100,
+          },
+          objects: [],
+          commits: [],
+          record_writes: [],
+          at_commit: null,
+          outbox: null,
+          index_key: raceIndexKey,
+        });
+      } catch (err) {
+        caughtCode = err instanceof PortBridgeError ? err.code : String(err);
+      }
+
+      const remainingObjects =
+        state.storage.sql
+          .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM git_objects WHERE pack_id = ?", racePackId)
+          .toArray()[0]?.cnt ?? -1;
+      const remainingPacks =
+        state.storage.sql
+          .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM git_packs WHERE pack_id = ?", racePackId)
+          .toArray()[0]?.cnt ?? -1;
+      const remainingRaceCommits =
+        state.storage.sql
+          .exec<{ cnt: number }>(
+            "SELECT COUNT(*) AS cnt FROM git_commits WHERE oid = ?",
+            Uint8Array.fromHex(syntheticOid(0x43, 0)),
+          )
+          .toArray()[0]?.cnt ?? -1;
+      const existingDeltaRow = state.storage.sql
+        .exec<{ pack_id: string; pack_offset: number; delta_base: ArrayBuffer | null }>(
+          "SELECT pack_id, pack_offset, delta_base FROM git_objects WHERE oid = ?",
+          existingDeltaBlob,
+        )
+        .toArray()[0];
+      const stagedObjects =
+        state.storage.sql
+          .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM _staged_git_objects")
+          .toArray()[0]?.cnt ?? -1;
+      const stagedCommits =
+        state.storage.sql
+          .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM _staged_git_commits")
+          .toArray()[0]?.cnt ?? -1;
+
+      return {
+        caughtCode,
+        midStreamStagedObjects,
+        midStreamLiveRaceObjects,
+        midStreamExistingDeltaPackId,
+        remainingObjects,
+        remainingPacks,
+        remainingRaceCommits,
+        existingDelta: existingDeltaRow
+          ? {
+              pack_id: existingDeltaRow.pack_id,
+              pack_offset: existingDeltaRow.pack_offset,
+              delta_base:
+                existingDeltaRow.delta_base !== null
+                  ? new Uint8Array(existingDeltaRow.delta_base).toHex()
+                  : null,
+            }
+          : null,
+        stagedObjects,
+        stagedCommits,
+      };
+    });
+
+    expect(raceResult).toEqual({
+      caughtCode: "cas_conflict",
+      midStreamStagedObjects: 2_000,
+      midStreamLiveRaceObjects: 0,
+      midStreamExistingDeltaPackId: basePackId,
+      remainingObjects: 0,
+      remainingPacks: 0,
+      remainingRaceCommits: 0,
+      existingDelta: {
+        pack_id: basePackId,
+        pack_offset: 777,
+        delta_base: seeded.baseBlob.oidHex,
+      },
+      stagedObjects: 0,
+      stagedCommits: 0,
+    });
+  });
+
+  it("applyCompaction with R2-spilled index_key updates git_objects, retires old packs, ignores commit rows, and rolls back on error", async () => {
+    const alice = await createTestAccount("did:plc:m3spilledcmpct0000000001", "spilled-cmpct.test");
+    installMockPlc([alice]);
+    const seeded = await seedRepoWithBasePack(alice, "spilled-compact-repo");
+    const stub = env.REPO_DO.getByName(seeded.repoDid);
+
+    const syntheticOid = (prefix: number, idx: number): string =>
+      `${prefix.toString(16).padStart(2, "0")}${idx.toString(16).padStart(62, "0")}`;
+
+    // Seed an extra L0 pack with 2,050 surviving objects + 1 unreachable orphan
+    const extraPackId = "l0-extra-for-compact";
+    const extraIndexKey = `staging/indexes/${seeded.repoDid}/${extraPackId}.ndjson`;
+    const orphan2Oid = syntheticOid(0x55, 99_999);
+    const extraLines = [
+      ...Array.from({ length: 2_050 }, (_, i) =>
+        JSON.stringify(["o", syntheticOid(0x51, i), 3, 12 + i * 20, 12, 24, null]),
+      ),
+      JSON.stringify(["o", orphan2Oid, 3, 99_000, 12, 24, null]),
+    ];
+    await env.OBJECTS.put(extraIndexKey, `${extraLines.join("\n")}\n`);
+    expect(
+      await rpcCommitPush(stub, {
+        pack: {
+          pack_id: extraPackId,
+          level: 0,
+          byte_size: 8192,
+          object_count: 2_051,
+          state: "Active",
+          created_at_secs: 1_700_007_000,
+        },
+        index_key: extraIndexKey,
+      }),
+    ).toHaveProperty("ok");
+
+    const packsBefore = parseEnvelope<PackMetaDto[]>(await stub.rpc("listPacks", "{}"));
+    expect("ok" in packsBefore).toBe(true);
+    const retirePackIds = "ok" in packsBefore ? packsBefore.ok.map((p) => p.pack_id) : [];
+    expect(retirePackIds.length).toBeGreaterThanOrEqual(2);
+
+    // Build real compacted L1 pack containing base.txt
+    const compacted = await buildSimpleCommitPack({
+      files: { "base.txt": "base inline content\n" },
+      message: "base inline push",
+    });
+    const l1PackId = "l1-spilled-compacted";
+    await env.OBJECTS.put(`packs/${seeded.repoDid}/${l1PackId}.pack`, compacted.pack);
+    const l1RealObjs = locatePackEntriesForTest(compacted.pack, l1PackId, [
+      seeded.baseBlob,
+      seeded.baseTree,
+      seeded.baseCommit,
+    ]);
+    const kindInt = (kind: PackLocationDto["kind"]): number =>
+      kind === "commit" ? 1 : kind === "tree" ? 2 : kind === "blob" ? 3 : 4;
+
+    const ignoredCommitOid = syntheticOid(0x59, 1);
+    const compactLines: string[] = [
+      ...l1RealObjs.map((o) =>
+        JSON.stringify([
+          "o",
+          o.oid,
+          kindInt(o.kind),
+          o.pack_offset,
+          o.compressed_len,
+          o.uncompressed_len,
+          o.delta_base,
+        ]),
+      ),
+      ...Array.from({ length: 2_050 }, (_, i) =>
+        JSON.stringify(["o", syntheticOid(0x51, i), 3, 500 + i * 16, 10, 20, null]),
+      ),
+      // Compaction (`replace === true`) must validate but ignore `"c"` rows
+      JSON.stringify([
+        "c",
+        ignoredCommitOid,
+        seeded.baseTree.oidHex,
+        [],
+        1_700_007_100,
+        1_700_007_100,
+        "Ignored <ignored@example.test>",
+        "should not be inserted by compaction",
+      ]),
+    ];
+    const compactIndexKey = `staging/indexes/${seeded.repoDid}/${l1PackId}.ndjson`;
+    await env.OBJECTS.put(compactIndexKey, `${compactLines.join("\n")}\n`, {
+      httpMetadata: { contentType: "application/x-ndjson" },
+    });
+
+    const retiringAt = Math.floor(Date.now() / 1000) + 1_800;
+    const compactRes = parseEnvelope<null>(
+      await stub.rpc(
+        "applyCompaction",
+        JSON.stringify({
+          new_pack: {
+            pack_id: l1PackId,
+            level: 1,
+            byte_size: compacted.pack.byteLength,
+            object_count: 2_053,
+            state: "Active",
+            created_at_secs: 1_700_007_200,
+          },
+          new_objects: [],
+          retire_pack_ids: retirePackIds,
+          retiring_at: retiringAt,
+          index_key: compactIndexKey,
+        }),
+      ),
+    );
+    expect(compactRes).toEqual({ ok: null });
+
+    const packsAfter = parseEnvelope<PackMetaDto[]>(await stub.rpc("listPacks", "{}"));
+    expect("ok" in packsAfter).toBe(true);
+    if ("ok" in packsAfter) {
+      expect(
+        packsAfter.ok.filter((p) => p.state === "Active").map((p) => p.pack_id),
+      ).toEqual([l1PackId]);
+      const retiredIds = packsAfter.ok
+        .filter((p) => typeof p.state === "object" && "Retiring" in p.state)
+        .map((p) => p.pack_id)
+        .sort();
+      expect(retiredIds).toEqual([...retirePackIds].sort());
+    }
+
+    const lookupAfter = parseEnvelope<PackLocationDto[]>(
+      await stub.rpc(
+        "lookupObjects",
+        JSON.stringify({
+          oids: [
+            seeded.baseBlob.oidHex,
+            syntheticOid(0x51, 0),
+            syntheticOid(0x51, 2_049),
+            seeded.orphanBlob.oidHex,
+            orphan2Oid,
+          ],
+          max_delta_depth: 0,
+        }),
+      ),
+    );
+    expect("ok" in lookupAfter).toBe(true);
+    if ("ok" in lookupAfter) {
+      expect(lookupAfter.ok.map((o) => o.oid).sort()).toEqual(
+        [seeded.baseBlob.oidHex, syntheticOid(0x51, 0), syntheticOid(0x51, 2_049)].sort(),
+      );
+      for (const loc of lookupAfter.ok) {
+        expect(loc.pack_id).toBe(l1PackId);
+      }
+    }
+
+    // Verify `"c"` row was NOT inserted during compaction
+    const commitsAfter = parseEnvelope<CommitGraphPageDto>(
+      await stub.rpc("queryCommits", JSON.stringify({ tip: null, cursor: null, limit: 20 })),
+    );
+    expect("ok" in commitsAfter).toBe(true);
+    if ("ok" in commitsAfter) {
+      expect(commitsAfter.ok.commits.map((c) => c.oid)).not.toContain(ignoredCommitOid);
+    }
+
+    // Verify compacted L1 pack serves getBlob cleanly
+    const readCompacted = await SELF.fetch(
+      `${TEST_BASE}/xrpc/org.tangled.git.getBlob?repo=${encodeURIComponent(seeded.repoDid)}&ref=main&path=base.txt`,
+    );
+    expect(readCompacted.status).toBe(200);
+    expect(await readCompacted.text()).toBe("base inline content\n");
+
+    // Verify missing index_key does not mutate git_packs or leak staging rows
+    const missingPackId = "l1-missing-index-pack";
+    const missingRes = parseEnvelope<null>(
+      await stub.rpc(
+        "applyCompaction",
+        JSON.stringify({
+          new_pack: {
+            pack_id: missingPackId,
+            level: 1,
+            byte_size: 100,
+            object_count: 1,
+            state: "Active",
+            created_at_secs: 1_700_007_300,
+          },
+          new_objects: [],
+          retire_pack_ids: [],
+          retiring_at: retiringAt,
+          index_key: `staging/indexes/${seeded.repoDid}/does-not-exist.ndjson`,
+        }),
+      ),
+    );
+    expect(missingRes).toMatchObject({ err: { code: "not_found" } });
+    const packsAfterErr = parseEnvelope<PackMetaDto[]>(await stub.rpc("listPacks", "{}"));
+    expect("ok" in packsAfterErr).toBe(true);
+    if ("ok" in packsAfterErr) {
+      expect(packsAfterErr.ok.map((p) => p.pack_id)).not.toContain(missingPackId);
+    }
+
+    // Verify mid-stream corrupt compaction NDJSON failing AFTER flushing >2,000 existing OIDs
+    // leaves ALL existing objects intact pointing to l1PackId, keeps getBlob working, and
+    // leaves 0 rows in _staged_git_objects.
+    const corruptCompactPackId = "l1-corrupt-midstream-pack";
+    const corruptCompactIndexKey = `staging/indexes/${seeded.repoDid}/${corruptCompactPackId}.ndjson`;
+    const corruptCompactLines: string[] = [
+      ...l1RealObjs.map((o) =>
+        JSON.stringify([
+          "o",
+          o.oid,
+          kindInt(o.kind),
+          o.pack_offset + 64,
+          o.compressed_len,
+          o.uncompressed_len,
+          o.delta_base,
+        ]),
+      ),
+      ...Array.from({ length: 2_010 }, (_, i) =>
+        JSON.stringify(["o", syntheticOid(0x51, i), 3, 9_000 + i * 16, 10, 20, null]),
+      ),
+      // Corrupt entry after the first 2,000-object staging flush
+      JSON.stringify(["o", syntheticOid(0x51, 2_010), 99, 12, 10, 20, null]),
+    ];
+    await env.OBJECTS.put(corruptCompactIndexKey, `${corruptCompactLines.join("\n")}\n`, {
+      httpMetadata: { contentType: "application/x-ndjson" },
+    });
+
+    const corruptCompactRes = parseEnvelope<null>(
+      await stub.rpc(
+        "applyCompaction",
+        JSON.stringify({
+          new_pack: {
+            pack_id: corruptCompactPackId,
+            level: 1,
+            byte_size: compacted.pack.byteLength,
+            object_count: 2_014,
+            state: "Active",
+            created_at_secs: 1_700_007_400,
+          },
+          new_objects: [],
+          retire_pack_ids: [l1PackId],
+          retiring_at: retiringAt + 60,
+          index_key: corruptCompactIndexKey,
+        }),
+      ),
+    );
+    expect(corruptCompactRes).toMatchObject({ err: { code: "corrupt" } });
+
+    const packsAfterCorrupt = parseEnvelope<PackMetaDto[]>(await stub.rpc("listPacks", "{}"));
+    expect("ok" in packsAfterCorrupt).toBe(true);
+    if ("ok" in packsAfterCorrupt) {
+      expect(
+        packsAfterCorrupt.ok.filter((p) => p.state === "Active").map((p) => p.pack_id),
+      ).toEqual([l1PackId]);
+      expect(packsAfterCorrupt.ok.map((p) => p.pack_id)).not.toContain(corruptCompactPackId);
+    }
+
+    const compactRecoveryState = await runInDurableObject(stub, async (_instance, state) => ({
+      totalObjects:
+        state.storage.sql
+          .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM git_objects")
+          .toArray()[0]?.cnt ?? -1,
+      l1PackObjects:
+        state.storage.sql
+          .exec<{ cnt: number }>(
+            "SELECT COUNT(*) AS cnt FROM git_objects WHERE pack_id = ?",
+            l1PackId,
+          )
+          .toArray()[0]?.cnt ?? -1,
+      corruptPackObjects:
+        state.storage.sql
+          .exec<{ cnt: number }>(
+            "SELECT COUNT(*) AS cnt FROM git_objects WHERE pack_id = ?",
+            corruptCompactPackId,
+          )
+          .toArray()[0]?.cnt ?? -1,
+      stagedObjects:
+        state.storage.sql
+          .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM _staged_git_objects")
+          .toArray()[0]?.cnt ?? -1,
+      stagedCommits:
+        state.storage.sql
+          .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM _staged_git_commits")
+          .toArray()[0]?.cnt ?? -1,
+    }));
+    expect(compactRecoveryState).toEqual({
+      totalObjects: 2_053,
+      l1PackObjects: 2_053,
+      corruptPackObjects: 0,
+      stagedObjects: 0,
+      stagedCommits: 0,
+    });
+
+    const lookupAfterCorrupt = parseEnvelope<PackLocationDto[]>(
+      await stub.rpc(
+        "lookupObjects",
+        JSON.stringify({
+          oids: [
+            seeded.baseBlob.oidHex,
+            seeded.baseTree.oidHex,
+            seeded.baseCommit.oidHex,
+            syntheticOid(0x51, 0),
+            syntheticOid(0x51, 1_999),
+            syntheticOid(0x51, 2_009),
+          ],
+          max_delta_depth: 0,
+        }),
+      ),
+    );
+    expect("ok" in lookupAfterCorrupt).toBe(true);
+    if ("ok" in lookupAfterCorrupt) {
+      expect(lookupAfterCorrupt.ok).toHaveLength(6);
+      for (const loc of lookupAfterCorrupt.ok) {
+        expect(loc.pack_id).toBe(l1PackId);
+      }
+      const baseBlobLoc = lookupAfterCorrupt.ok.find((o) => o.oid === seeded.baseBlob.oidHex);
+      expect(baseBlobLoc?.pack_offset).toBe(l1RealObjs[0]!.pack_offset);
+    }
+
+    const readAfterCorrupt = await SELF.fetch(
+      `${TEST_BASE}/xrpc/org.tangled.git.getBlob?repo=${encodeURIComponent(seeded.repoDid)}&ref=main&path=base.txt`,
+    );
+    expect(readAfterCorrupt.status).toBe(200);
+    expect(await readAfterCorrupt.text()).toBe("base inline content\n");
+  });
+
+  it("stageGitSnapshot paginates >2,000 objects directly into R2 and R2ChunkedWriter handles single-put, multipart, and abort", async () => {
+    const alice = await createTestAccount("did:plc:m3stagesnap0000000000001", "stage-snap.test");
+    installMockPlc([alice]);
+    const seeded = await seedRepoWithBasePack(alice, "stage-snap-repo");
+    const stub = env.REPO_DO.getByName(seeded.repoDid);
+
+    const syntheticOid = (prefix: number, idx: number): string =>
+      `${prefix.toString(16).padStart(2, "0")}${idx.toString(16).padStart(62, "0")}`;
+
+    // Populate >2,000 objects + 25 commits via spilled index
+    const packId = "snap-bulk-pack";
+    const indexKey = `staging/indexes/${seeded.repoDid}/${packId}.ndjson`;
+    const lines: string[] = [];
+    for (let i = 0; i < 2_250; i++) {
+      lines.push(JSON.stringify(["o", syntheticOid(0x61, i), 3, 12 + i * 8, 6, 12, null]));
+    }
+    for (let i = 0; i < 25; i++) {
+      lines.push(
+        JSON.stringify([
+          "c",
+          syntheticOid(0x62, i),
+          seeded.baseTree.oidHex,
+          i === 0 ? [seeded.baseCommit.oidHex] : [syntheticOid(0x62, i - 1)],
+          1_700_008_000 + i,
+          1_700_008_000 + i,
+          `Snap Author ${i} <snap${i}@example.test>`,
+          `snapshot commit ${i}`,
+        ]),
+      );
+    }
+    await env.OBJECTS.put(indexKey, `${lines.join("\n")}\n`);
+    expect(
+      await rpcCommitPush(stub, {
+        pack: {
+          pack_id: packId,
+          level: 0,
+          byte_size: 4096,
+          object_count: 2_250,
+          state: "Active",
+          created_at_secs: 1_700_008_100,
+        },
+        index_key: indexKey,
+      }),
+    ).toHaveProperty("ok");
+
+    // Stage snapshot directly from RepoDO SQLite to R2
+    const snapshotKey = `staging/snapshots/${seeded.repoDid}/direct-2250.json`;
+    const stageRes = parseEnvelope<null>(
+      await stub.rpc("stageGitSnapshot", JSON.stringify({ snapshot_key: snapshotKey })),
+    );
+    expect(stageRes).toEqual({ ok: null });
+
+    const stagedObj = await env.OBJECTS.get(snapshotKey);
+    expect(stagedObj).not.toBeNull();
+    expect(stagedObj!.httpMetadata?.contentType).toBe("application/json");
+    const stagedSnap = (await stagedObj!.json()) as RepoGitSnapshotDto;
+
+    const exportedRes = parseEnvelope<RepoGitSnapshotDto>(
+      await stub.rpc("exportGitSnapshot", "{}"),
+    );
+    expect("ok" in exportedRes).toBe(true);
+    if ("ok" in exportedRes) {
+      expect(stagedSnap.object_format).toBe(exportedRes.ok.object_format);
+      expect(stagedSnap.default_branch).toBe(exportedRes.ok.default_branch);
+      expect(stagedSnap.refs).toEqual(exportedRes.ok.refs);
+      expect(stagedSnap.packs).toEqual(exportedRes.ok.packs);
+      expect(stagedSnap.objects.length).toBeGreaterThan(2_250);
+      expect(stagedSnap.objects).toHaveLength(exportedRes.ok.objects.length);
+      expect(stagedSnap.commits).toHaveLength(exportedRes.ok.commits.length);
+      expect(stagedSnap.commits).toHaveLength(26);
+      const sortByOid = <T extends { oid: string }>(arr: readonly T[]): T[] =>
+        [...arr].sort((a, b) => (a.oid < b.oid ? -1 : a.oid > b.oid ? 1 : 0));
+      expect(sortByOid(stagedSnap.objects)).toEqual(sortByOid(exportedRes.ok.objects));
+      expect(sortByOid(stagedSnap.commits)).toEqual(sortByOid(exportedRes.ok.commits));
+    }
+
+    // Unit-test R2ChunkedWriter directly (single-put, multipart, exact-multiple, uploadPart abort, complete abort)
+    const makeMockBucket = (opts: {
+      failOnPart?: number;
+      failOnComplete?: boolean;
+    } = {}) => {
+      const puts: { key: string; bytes: Uint8Array; contentType?: string }[] = [];
+      const multipartCalls: { key: string; contentType?: string }[] = [];
+      const parts: { partNumber: number; bytes: Uint8Array }[] = [];
+      let completedParts: R2UploadedPart[] | null = null;
+      let abortCount = 0;
+
+      const bucket: R2ChunkedWriterBucket = {
+        async put(key, value, putOpts) {
+          const bytes =
+            value instanceof Uint8Array
+              ? value.slice()
+              : typeof value === "string"
+                ? new TextEncoder().encode(value)
+                : new Uint8Array(0);
+          puts.push({ key, bytes, contentType: putOpts?.httpMetadata && "contentType" in putOpts.httpMetadata ? putOpts.httpMetadata.contentType : undefined });
+          return null;
+        },
+        async createMultipartUpload(key, mpOpts) {
+          multipartCalls.push({
+            key,
+            contentType:
+              mpOpts?.httpMetadata && "contentType" in mpOpts.httpMetadata
+                ? mpOpts.httpMetadata.contentType
+                : undefined,
+          });
+          return {
+            async uploadPart(partNumber, value) {
+              if (opts.failOnPart === partNumber) {
+                throw new Error(`injected uploadPart failure on part ${partNumber}`);
+              }
+              const bytes =
+                value instanceof Uint8Array
+                  ? value.slice()
+                  : new Uint8Array(value as ArrayBuffer);
+              parts.push({ partNumber, bytes });
+              return { partNumber, etag: `etag-${partNumber}` };
+            },
+            async complete(uploadedParts) {
+              if (opts.failOnComplete) {
+                throw new Error("injected complete failure");
+              }
+              completedParts = [...uploadedParts];
+              return {} as R2Object;
+            },
+            async abort() {
+              abortCount++;
+            },
+          };
+        },
+      };
+
+      return {
+        bucket,
+        puts,
+        multipartCalls,
+        parts,
+        getCompletedParts: () => completedParts,
+        getAbortCount: () => abortCount,
+      };
+    };
+
+    // (a) Single-put path (< partSizeBytes)
+    const smallMock = makeMockBucket();
+    const smallWriter = new R2ChunkedWriter(smallMock.bucket, "k/small.json", 32);
+    await smallWriter.write('{"a":1,');
+    await smallWriter.write('"b":2}');
+    await smallWriter.finish();
+    expect(smallMock.puts).toHaveLength(1);
+    expect(smallMock.multipartCalls).toHaveLength(0);
+    expect(smallMock.puts[0]?.contentType).toBe("application/json");
+    expect(new TextDecoder().decode(smallMock.puts[0]!.bytes)).toBe('{"a":1,"b":2}');
+
+    // (b) Multipart path with multi-byte UTF-8 and multi-part single write
+    const mpMock = makeMockBucket();
+    const mpWriter = new R2ChunkedWriter(mpMock.bucket, "k/mp.json", 16);
+    const mpInput = ['{"emoji":"🦀",', '"long":"0123456789abcdef0123456789abcdef",', '"end":true}'];
+    for (const chunk of mpInput) {
+      await mpWriter.write(chunk);
+    }
+    await mpWriter.finish();
+    expect(mpMock.puts).toHaveLength(0);
+    expect(mpMock.multipartCalls).toEqual([{ key: "k/mp.json", contentType: "application/json" }]);
+    expect(mpMock.parts.length).toBeGreaterThanOrEqual(4);
+    for (let i = 0; i < mpMock.parts.length - 1; i++) {
+      expect(mpMock.parts[i]!.bytes.byteLength).toBe(16);
+      expect(mpMock.parts[i]!.partNumber).toBe(i + 1);
+    }
+    expect(mpMock.parts.at(-1)!.bytes.byteLength).toBeGreaterThan(0);
+    expect(mpMock.parts.at(-1)!.bytes.byteLength).toBeLessThan(16);
+    expect(mpMock.getCompletedParts()).toHaveLength(mpMock.parts.length);
+    expect(mpMock.getAbortCount()).toBe(0);
+    expect(new TextDecoder().decode(concatBytes(...mpMock.parts.map((p) => p.bytes)))).toBe(
+      mpInput.join(""),
+    );
+
+    // (c) Exact multiple of partSizeBytes uploads no trailing empty part
+    const exactMock = makeMockBucket();
+    const exactWriter = new R2ChunkedWriter(exactMock.bucket, "k/exact.json", 16);
+    await exactWriter.write("0123456789abcdef");
+    await exactWriter.write("fedcba9876543210");
+    await exactWriter.finish();
+    expect(exactMock.parts).toHaveLength(2);
+    expect(exactMock.parts.map((p) => p.bytes.byteLength)).toEqual([16, 16]);
+    expect(exactMock.getCompletedParts()).toHaveLength(2);
+
+    // (d) Error during uploadPart aborts multipart upload cleanly
+    const failPartMock = makeMockBucket({ failOnPart: 2 });
+    const failPartWriter = new R2ChunkedWriter(failPartMock.bucket, "k/fail-part.json", 16);
+    await expect(failPartWriter.write("a".repeat(40))).rejects.toThrow(
+      "injected uploadPart failure on part 2",
+    );
+    expect(failPartMock.getAbortCount()).toBe(1);
+
+    // (e) Error during complete aborts multipart upload cleanly
+    const failCompleteMock = makeMockBucket({ failOnComplete: true });
+    const failCompleteWriter = new R2ChunkedWriter(failCompleteMock.bucket, "k/fail-complete.json", 16);
+    await failCompleteWriter.write("b".repeat(20));
+    await expect(failCompleteWriter.finish()).rejects.toThrow("injected complete failure");
+    expect(failCompleteMock.getAbortCount()).toBe(1);
   });
 });

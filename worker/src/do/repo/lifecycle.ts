@@ -185,6 +185,16 @@ export function putImportState(sql: SqlStorage, state: ImportStateDto): void {
     state.message ?? null,
     state.updated_at,
   );
+  if (state.status === "failed") {
+    console.error(
+      JSON.stringify({
+        event: "repo_import_failed",
+        repo: state.repo,
+        source_url: state.source_url,
+        message: state.message ?? null,
+      }),
+    );
+  }
 }
 
 export function getHandover(sql: SqlStorage, repoDid: string): HandoverRecordDto | null {

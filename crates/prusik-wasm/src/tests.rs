@@ -796,3 +796,42 @@ fn run_unverified_lfs_sweep_marshals_outcome_and_deletes_stale_objects() {
         assert_eq!(deleted, vec![stale_key]);
     });
 }
+
+#[test]
+fn repo_meta_supports_staged_indexes_and_stage_git_snapshot_direct() {
+    let bridge = Arc::new(StubHostBridge::default());
+    let ports = BridgePorts::new(Arc::clone(&bridge) as Arc<dyn HostBridge>);
+    let repo = RepoDid::new("did:plc:wasmstaged00000000000001").unwrap();
+    let snapshot_key = "staging/snapshots/did:plc:wasmstaged00000000000001/snap.json";
+
+    assert!(ports.supports_staged_indexes());
+
+    futures::executor::block_on(async {
+        bridge.state.lock().unwrap().repo_rpc_response =
+            Some(serde_json::to_string(&RpcEnvelope::Ok(())).unwrap());
+        let staged = ports
+            .stage_git_snapshot_direct(&repo, snapshot_key)
+            .await
+            .unwrap();
+        assert!(staged);
+
+        bridge.state.lock().unwrap().repo_rpc_response = Some(
+            serde_json::to_string(&RpcEnvelope::<()>::Err(PortError::NotFound(
+                "repository not found".into(),
+            )))
+            .unwrap(),
+        );
+        let err = ports
+            .stage_git_snapshot_direct(&repo, snapshot_key)
+            .await
+            .unwrap_err();
+        assert_eq!(err, PortError::NotFound("repository not found".into()));
+    });
+
+    let state = bridge.state.lock().unwrap();
+    assert_eq!(state.repo_rpc_calls.len(), 2);
+    assert_eq!(state.repo_rpc_calls[0].0, repo.as_str());
+    assert_eq!(state.repo_rpc_calls[0].1, "stageGitSnapshot");
+    let payload: serde_json::Value = serde_json::from_str(&state.repo_rpc_calls[0].2).unwrap();
+    assert_eq!(payload, serde_json::json!({ "snapshot_key": snapshot_key }));
+}

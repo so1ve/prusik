@@ -780,6 +780,7 @@ export interface PartialCommitPushTx {
   record_writes?: RecordWriteDto[];
   at_commit?: SignedAtCommitDto | null;
   outbox?: OutboxEntryDto | null;
+  index_key?: string | null;
 }
 
 export async function rpcCommitPush<T = unknown>(
@@ -797,6 +798,7 @@ export async function rpcCommitPush<T = unknown>(
       record_writes: partial.record_writes ?? [],
       at_commit: partial.at_commit ?? null,
       outbox: partial.outbox ?? null,
+      ...(partial.index_key !== undefined ? { index_key: partial.index_key } : {}),
     }),
   );
   return parseEnvelope<T>(raw);
