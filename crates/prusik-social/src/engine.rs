@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 
 use bytes::Bytes;
+use futures::future::{try_join, try_join_all};
 use prusik_ports::{
     HostedRepo, ObjectStore, RecordWrite, RecordWriteKind, RepoMetaStore, SocialIndexEntry,
     SocialRecordMeta, SocialStanding, StoredRecord, SwapCondition,
@@ -221,9 +222,21 @@ async fn vet_ticket_scope(
     }
     if let Some(tokens) = tangled_labels {
         let col = label_def_collection();
-        for token in tokens {
-            let rkey = RecordRkey::composed(token.key.clone());
-            if let Some(entry) = meta.get_social_entry(repo, &col, &rkey).await?
+        let checked = try_join_all(tokens.iter().map(|token| {
+            let col = &col;
+            async move {
+                let rkey = RecordRkey::composed(token.key.clone());
+                try_join(
+                    meta.get_social_entry(repo, col, &rkey),
+                    meta.record(repo, col, &rkey),
+                )
+                .await
+            }
+        }))
+        .await?;
+
+        for (token, (entry, record)) in tokens.iter().zip(checked) {
+            if let Some(entry) = entry
                 && entry.erased
             {
                 return Err(WireError::invalid_request(format!(
@@ -231,7 +244,7 @@ async fn vet_ticket_scope(
                     token.key.as_str()
                 )));
             }
-            if meta.record(repo, &col, &rkey).await?.is_none() {
+            if record.is_none() {
                 return Err(WireError::invalid_request(format!(
                     "tangledLabels cites {}, which isn't a label def on this repository",
                     token.key.as_str()
@@ -244,12 +257,9 @@ async fn vet_ticket_scope(
 }
 
 async fn next_ticket_rkey(meta: &dyn RepoMetaStore, repo: &RepoDid) -> SocialResult<RecordRkey> {
-    let entries = meta.list_social_entries(repo, &ticket_collection()).await?;
-    let max_num = entries
-        .iter()
-        .filter_map(|e| e.rkey.as_str().parse::<u32>().ok())
-        .max()
-        .unwrap_or(0);
+    let max_num = meta
+        .max_numeric_social_rkey(repo, &ticket_collection())
+        .await?;
     let next = max_num
         .checked_add(1)
         .and_then(SubjectNumber::new)

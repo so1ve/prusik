@@ -2998,11 +2998,12 @@ fn remote_v2_discover_and_fetch_sha256() {
         );
         let recorded = client.recorded_requests();
         assert_eq!(recorded.len(), 3);
+        let max_pack = PackLimits::native_default().max_pack_bytes;
         assert_eq!(
             recorded[2].max_response_bytes,
             Some(
-                PackLimits::native_default()
-                    .max_pack_bytes
+                max_pack
+                    .saturating_add(max_pack.div_ceil(65_000).saturating_mul(16))
                     .saturating_add(64 * 1024)
             )
         );

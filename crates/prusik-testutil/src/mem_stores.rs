@@ -1,5 +1,4 @@
-use std::cmp::Ordering as CmpOrdering;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -13,7 +12,8 @@ use prusik_ports::{
     RecordCommitTx, RecordVersionEntry, RecordVersionsPage, RecordWrite, RecordWriteKind,
     RefSnapshot, RegistryStore, RepoGitSnapshot, RepoListPage, RepoMetaStore, RepoPatch,
     SignedAtCommit, SocialIndexEntry, SocialStanding, SpaceLease, StoredBlobMeta, StoredLfsObject,
-    StoredRecord, SwapCondition, portable_async_trait,
+    StoredRecord, SwapCondition, paginate_commits, portable_async_trait,
+    walk_commit_graph_from_tip,
 };
 use prusik_types::{
     AccountDid, BlobCid, BranchName, ContributionPolicy, ObjectFormat, Oid, RecordCid,
@@ -391,101 +391,6 @@ impl MemRepoMetaStore {
     }
 }
 
-struct HeapCommit {
-    committer_time: i64,
-    arrival: u64,
-    row: CommitRow,
-}
-
-impl PartialEq for HeapCommit {
-    fn eq(&self, other: &Self) -> bool {
-        self.committer_time == other.committer_time && self.arrival == other.arrival
-    }
-}
-
-impl Eq for HeapCommit {}
-
-impl PartialOrd for HeapCommit {
-    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for HeapCommit {
-    fn cmp(&self, other: &Self) -> CmpOrdering {
-        self.committer_time
-            .cmp(&other.committer_time)
-            .then_with(|| other.arrival.cmp(&self.arrival))
-    }
-}
-
-fn finish_commit_page(mut commits: Vec<CommitRow>, limit: usize) -> CommitGraphPage {
-    let has_more = commits.len() > limit;
-    if has_more {
-        commits.truncate(limit);
-    }
-    let next_cursor = if has_more {
-        commits.last().map(|c| c.oid)
-    } else {
-        None
-    };
-    CommitGraphPage {
-        commits,
-        next_cursor,
-    }
-}
-
-fn walk_commits_from_tip(
-    commits: &HashMap<Oid, CommitRow>,
-    tip: Oid,
-    cursor: Option<Oid>,
-    limit: u32,
-) -> CommitGraphPage {
-    let limit = limit.max(1) as usize;
-    let mut heap = BinaryHeap::new();
-    let mut visited = HashSet::new();
-    let mut arrival = 0u64;
-
-    if let Some(first) = commits.get(&tip).cloned() {
-        visited.insert(first.oid);
-        arrival += 1;
-        heap.push(HeapCommit {
-            committer_time: first.committer_time,
-            arrival,
-            row: first,
-        });
-    }
-
-    let mut past_cursor = cursor.is_none();
-    let mut collected = Vec::new();
-    while let Some(HeapCommit { row, .. }) = heap.pop() {
-        for &parent in &row.parents {
-            if visited.insert(parent)
-                && let Some(p_row) = commits.get(&parent).cloned()
-            {
-                arrival += 1;
-                heap.push(HeapCommit {
-                    committer_time: p_row.committer_time,
-                    arrival,
-                    row: p_row,
-                });
-            }
-        }
-        if !past_cursor {
-            if cursor == Some(row.oid) {
-                past_cursor = true;
-            }
-            continue;
-        }
-        collected.push(row);
-        if collected.len() > limit {
-            break;
-        }
-    }
-
-    finish_commit_page(collected, limit)
-}
-
 #[portable_async_trait]
 impl GitMetaReader for MemRepoMetaStore {
     async fn list_refs(&self, repo: &RepoDid) -> Result<RefSnapshot, PortError> {
@@ -624,35 +529,23 @@ impl GitMetaReader for MemRepoMetaStore {
             return Err(PortError::NotFound(repo.to_string()));
         };
         if let Some(tip) = query.tip {
-            return Ok(walk_commits_from_tip(
-                &state.commits,
-                tip,
-                query.cursor,
-                query.limit,
-            ));
+            return walk_commit_graph_from_tip(tip, query.cursor, query.limit, |oid| {
+                Ok(state.commits.get(&oid).cloned())
+            });
         }
-        let mut all: Vec<CommitRow> = state.commits.values().cloned().collect();
+        let mut all: Vec<&CommitRow> = state.commits.values().collect();
         all.sort_by(|a, b| {
             b.committer_time
                 .cmp(&a.committer_time)
                 .then_with(|| a.oid.cmp(&b.oid))
         });
-        let limit = query.limit.max(1) as usize;
-        let mut past_cursor = query.cursor.is_none();
-        let mut collected = Vec::new();
-        for row in all {
-            if !past_cursor {
-                if query.cursor == Some(row.oid) {
-                    past_cursor = true;
-                }
-                continue;
-            }
-            collected.push(row);
-            if collected.len() > limit {
-                break;
-            }
-        }
-        Ok(finish_commit_page(collected, limit))
+        paginate_commits(
+            query.cursor,
+            query.limit,
+            all.into_iter().map(Ok),
+            |row| row.oid,
+            Clone::clone,
+        )
     }
 }
 
@@ -1124,6 +1017,33 @@ impl RepoMetaStore for MemRepoMetaStore {
         Ok(out)
     }
 
+    async fn max_numeric_social_rkey(
+        &self,
+        repo: &RepoDid,
+        collection: &RecordCollection,
+    ) -> Result<u32, PortError> {
+        let max_num = self
+            .repos
+            .lock()
+            .unwrap()
+            .get(repo)
+            .and_then(|s| {
+                s.social
+                    .values()
+                    .filter(|e| &e.collection == collection)
+                    .filter_map(|e| {
+                        let raw = e.rkey.as_str();
+                        raw.bytes()
+                            .all(|b| b.is_ascii_digit())
+                            .then(|| raw.parse::<u32>().ok())
+                            .flatten()
+                    })
+                    .max()
+            })
+            .unwrap_or(0);
+        Ok(max_num)
+    }
+
     async fn list_private_ops(
         &self,
         repo: &RepoDid,
@@ -1565,6 +1485,12 @@ impl RegistryStore for MemRegistry {
         if self.repos.lock().unwrap().remove(did).is_some() {
             self.deleted.lock().unwrap().insert(did.clone());
         }
+        self.repo_bytes.lock().unwrap().remove(did);
+        Ok(())
+    }
+
+    async fn unregister_repo(&self, did: &RepoDid) -> Result<(), PortError> {
+        self.repos.lock().unwrap().remove(did);
         self.repo_bytes.lock().unwrap().remove(did);
         Ok(())
     }
@@ -2028,6 +1954,80 @@ mod tests {
                 meta.delete_lfs_objects(&missing, &[oid_a]).await,
                 Err(PortError::NotFound(_))
             ));
+        });
+    }
+
+    #[test]
+    fn mem_registry_unregister_repo_rolls_back_without_tombstone() {
+        futures::executor::block_on(async {
+            let reg = MemRegistry::new();
+            let did = RepoDid::new("did:plc:repo33333333333333333333").unwrap();
+            let repo = default_hosted_repo(did.clone(), "main");
+            let owner = repo.owner.clone();
+
+            reg.register_repo(repo.clone()).await.unwrap();
+            reg.update_repo_storage_bytes(&did, 4096).await.unwrap();
+            assert_eq!(reg.owner_storage_bytes(&owner).await.unwrap(), 4096);
+
+            // Rollback removes repo and usage without inserting a deleted
+            // tombstone.
+            reg.unregister_repo(&did).await.unwrap();
+            assert!(reg.get_repo(&did).await.unwrap().is_none());
+            assert_eq!(reg.owner_storage_bytes(&owner).await.unwrap(), 0);
+            assert!(!reg.is_deleted(&did).await.unwrap());
+
+            // Idempotent when already absent, and DID remains re-registerable.
+            reg.unregister_repo(&did).await.unwrap();
+            reg.register_repo(repo).await.unwrap();
+            assert!(reg.get_repo(&did).await.unwrap().is_some());
+        });
+    }
+
+    #[test]
+    fn mem_repo_meta_max_numeric_social_rkey_includes_erased_and_ignores_non_numeric() {
+        futures::executor::block_on(async {
+            let repo = RepoDid::new("did:plc:repo44444444444444444444").unwrap();
+            let meta = MemRepoMetaStore::with_repo(repo.clone(), "main");
+            let tickets = RecordCollection::new("org.tangled.track.ticket").unwrap();
+            let labels = RecordCollection::new("org.tangled.label.definition").unwrap();
+            let author = AccountDid::new("did:plc:alice1111111111111111111").unwrap();
+
+            assert_eq!(
+                meta.max_numeric_social_rkey(&repo, &tickets).await.unwrap(),
+                0
+            );
+
+            let insert_entry = |col: &RecordCollection, rkey: &str, erased: bool| {
+                let rk = RecordRkey::new(rkey).unwrap();
+                meta.with_repo_state_mut(&repo, |s| {
+                    s.social.insert(
+                        (col.clone(), rk.clone()),
+                        SocialIndexEntry {
+                            collection: col.clone(),
+                            rkey: rk,
+                            author: author.clone(),
+                            parent: None,
+                            erased,
+                        },
+                    );
+                });
+            };
+
+            insert_entry(&tickets, "non-numeric", false);
+            insert_entry(&tickets, "0", false);
+            insert_entry(&labels, "999", false);
+            assert_eq!(
+                meta.max_numeric_social_rkey(&repo, &tickets).await.unwrap(),
+                0
+            );
+
+            insert_entry(&tickets, "3", false);
+            insert_entry(&tickets, "12", true);
+            insert_entry(&tickets, "7", false);
+            assert_eq!(
+                meta.max_numeric_social_rkey(&repo, &tickets).await.unwrap(),
+                12
+            );
         });
     }
 }

@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 
 use bytes::Bytes;
 use prusik_types::{
@@ -233,4 +234,236 @@ pub trait GitObjectReader: MaybeSend + 'static {
     /// Hints that this reader will scan many objects across packs, allowing
     /// pack-backed readers to eagerly cache small remote packfiles.
     fn prefer_whole_pack_cache(&self) {}
+}
+
+struct HeapCommit {
+    committer_time: i64,
+    arrival: u64,
+    row: CommitRow,
+}
+
+impl PartialEq for HeapCommit {
+    fn eq(&self, other: &Self) -> bool {
+        self.committer_time == other.committer_time && self.arrival == other.arrival
+    }
+}
+
+impl Eq for HeapCommit {}
+
+impl PartialOrd for HeapCommit {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HeapCommit {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.committer_time
+            .cmp(&other.committer_time)
+            .then_with(|| other.arrival.cmp(&self.arrival))
+    }
+}
+
+/// Walks the commit graph backwards from `tip` in reverse committer-time order
+/// (`committer_time DESC, arrival ASC`), returning a single cursor-paginated
+/// [`CommitGraphPage`].
+pub fn walk_commit_graph_from_tip(
+    tip: Oid,
+    cursor: Option<Oid>,
+    limit: u32,
+    mut load: impl FnMut(Oid) -> Result<Option<CommitRow>, PortError>,
+) -> Result<CommitGraphPage, PortError> {
+    let limit = limit.max(1) as usize;
+    let mut heap = BinaryHeap::new();
+    let mut visited = HashSet::new();
+    let mut arrival = 0u64;
+
+    if let Some(first) = load(tip)? {
+        visited.insert(first.oid);
+        arrival += 1;
+        heap.push(HeapCommit {
+            committer_time: first.committer_time,
+            arrival,
+            row: first,
+        });
+    }
+
+    let mut past_cursor = cursor.is_none();
+    let mut collected = Vec::new();
+    while let Some(HeapCommit { row, .. }) = heap.pop() {
+        for &parent in &row.parents {
+            if visited.insert(parent)
+                && let Some(p_row) = load(parent)?
+            {
+                arrival += 1;
+                heap.push(HeapCommit {
+                    committer_time: p_row.committer_time,
+                    arrival,
+                    row: p_row,
+                });
+            }
+        }
+        if !past_cursor {
+            if cursor == Some(row.oid) {
+                past_cursor = true;
+            }
+            continue;
+        }
+        collected.push(row);
+        if collected.len() > limit {
+            break;
+        }
+    }
+
+    Ok(finish_commit_page(collected, limit))
+}
+
+/// Cursor-paginates a pre-ordered stream of commit rows.
+pub fn paginate_commits<T>(
+    cursor: Option<Oid>,
+    limit: u32,
+    rows: impl IntoIterator<Item = Result<T, PortError>>,
+    oid_of: impl Fn(&T) -> Oid,
+    into_row: impl Fn(T) -> CommitRow,
+) -> Result<CommitGraphPage, PortError> {
+    let limit = limit.max(1) as usize;
+    let mut past_cursor = cursor.is_none();
+    let mut collected = Vec::new();
+    for item in rows {
+        let item = item?;
+        if !past_cursor {
+            if cursor == Some(oid_of(&item)) {
+                past_cursor = true;
+            }
+            continue;
+        }
+        collected.push(into_row(item));
+        if collected.len() > limit {
+            break;
+        }
+    }
+
+    Ok(finish_commit_page(collected, limit))
+}
+
+fn finish_commit_page(mut commits: Vec<CommitRow>, limit: usize) -> CommitGraphPage {
+    let has_more = commits.len() > limit;
+    if has_more {
+        commits.truncate(limit);
+    }
+    let next_cursor = if has_more {
+        commits.last().map(|c| c.oid)
+    } else {
+        None
+    };
+
+    CommitGraphPage {
+        commits,
+        next_cursor,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use prusik_types::ObjectFormat;
+
+    use super::*;
+
+    fn oid(ch: &str) -> Oid {
+        Oid::from_hex(&ch.repeat(40)).unwrap()
+    }
+
+    fn commit(id: Oid, parents: Vec<Oid>, committer_time: i64) -> CommitRow {
+        CommitRow {
+            oid: id,
+            tree_oid: ObjectFormat::Sha1.empty_tree(),
+            parents,
+            author_time: committer_time,
+            committer_time,
+            author_line: "alice <a@example.com>".into(),
+            summary: "msg".into(),
+        }
+    }
+
+    #[test]
+    fn walk_commit_graph_orders_by_time_desc_then_arrival_asc_and_paginates() {
+        let base = oid("1");
+        let left = oid("2");
+        let right = oid("3");
+        let merge = oid("4");
+
+        // `left` and `right` share committer_time=20; `merge` lists `[left,
+        // right]` so `left` arrives first and must precede `right`.
+        let rows: HashMap<Oid, CommitRow> = [
+            (base, commit(base, vec![], 10)),
+            (left, commit(left, vec![base], 20)),
+            (right, commit(right, vec![base], 20)),
+            (merge, commit(merge, vec![left, right], 30)),
+        ]
+        .into_iter()
+        .collect();
+
+        let page1 =
+            walk_commit_graph_from_tip(merge, None, 2, |id| Ok(rows.get(&id).cloned())).unwrap();
+        let oids1: Vec<Oid> = page1.commits.iter().map(|c| c.oid).collect();
+        assert_eq!(oids1, vec![merge, left]);
+        assert_eq!(page1.next_cursor, Some(left));
+
+        let page2 = walk_commit_graph_from_tip(merge, page1.next_cursor, 2, |id| {
+            Ok(rows.get(&id).cloned())
+        })
+        .unwrap();
+        let oids2: Vec<Oid> = page2.commits.iter().map(|c| c.oid).collect();
+        assert_eq!(oids2, vec![right, base]);
+        assert_eq!(page2.next_cursor, None);
+
+        // Missing tip returns empty page; limit=0 clamps to 1.
+        let empty = walk_commit_graph_from_tip(oid("f"), None, 5, |_| Ok(None)).unwrap();
+        assert!(empty.commits.is_empty());
+        assert_eq!(empty.next_cursor, None);
+
+        let clamped =
+            walk_commit_graph_from_tip(merge, None, 0, |id| Ok(rows.get(&id).cloned())).unwrap();
+        assert_eq!(clamped.commits.len(), 1);
+        assert_eq!(clamped.next_cursor, Some(merge));
+    }
+
+    #[test]
+    fn paginate_commits_advances_cursor_and_propagates_errors() {
+        let c1 = commit(oid("a"), vec![], 30);
+        let c2 = commit(oid("b"), vec![], 20);
+        let c3 = commit(oid("c"), vec![], 10);
+
+        let p1 = paginate_commits(
+            None,
+            2,
+            [Ok(c1.clone()), Ok(c2.clone()), Ok(c3.clone())],
+            |r| r.oid,
+            |r| r,
+        )
+        .unwrap();
+        assert_eq!(p1.commits, vec![c1.clone(), c2.clone()]);
+        assert_eq!(p1.next_cursor, Some(c2.oid));
+
+        let p2 = paginate_commits(
+            p1.next_cursor,
+            2,
+            [Ok(c1.clone()), Ok(c2), Ok(c3.clone())],
+            |r| r.oid,
+            |r| r,
+        )
+        .unwrap();
+        assert_eq!(p2.commits, vec![c3]);
+        assert_eq!(p2.next_cursor, None);
+
+        let err = paginate_commits(
+            None,
+            2,
+            [Ok(c1), Err(PortError::Unavailable("boom".into()))],
+            |r| r.oid,
+            |r| r,
+        )
+        .unwrap_err();
+        assert!(matches!(err, PortError::Unavailable(_)));
+    }
 }

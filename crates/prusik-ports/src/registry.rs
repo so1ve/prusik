@@ -84,6 +84,11 @@ pub trait RegistryStore: MaybeSend + 'static {
 
     async fn delete_repo(&self, did: &RepoDid) -> Result<(), PortError>;
 
+    /// Removes an uncommitted repository entry (and its tracked storage usage)
+    /// without inserting a permanent tombstone into `deleted_repos` (for
+    /// rolling back a failed `createRepo`). Idempotent if absent.
+    async fn unregister_repo(&self, did: &RepoDid) -> Result<(), PortError>;
+
     /// Returns `true` if this repository DID was previously hosted and deleted
     /// on this knot.
     async fn is_deleted(&self, did: &RepoDid) -> Result<bool, PortError>;

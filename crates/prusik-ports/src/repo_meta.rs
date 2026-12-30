@@ -511,6 +511,15 @@ pub trait RepoMetaStore: GitMetaReader + MaybeSend + 'static {
         collection: &RecordCollection,
     ) -> Result<Vec<SocialIndexEntry>, PortError>;
 
+    /// Returns the maximum positive integer rkey recorded in `social_index` for
+    /// `collection` (including soft-erased rows so sequential IDs such as
+    /// ticket numbers are never reused), or `0` if none exist.
+    async fn max_numeric_social_rkey(
+        &self,
+        repo: &RepoDid,
+        collection: &RecordCollection,
+    ) -> Result<u32, PortError>;
+
     async fn list_private_ops(
         &self,
         repo: &RepoDid,

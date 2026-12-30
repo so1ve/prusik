@@ -182,6 +182,29 @@ impl EntryBitSet {
     }
 }
 
+/// Priority queue yielding commit OIDs in newest-first `committer_time` order,
+/// breaking ties by earliest insertion order (`arrival ASC`).
+#[derive(Default)]
+pub struct CommitTimeQueue {
+    heap: BinaryHeap<(i64, Reverse<u64>, Oid)>,
+    arrival: u64,
+}
+
+impl CommitTimeQueue {
+    pub fn push(&mut self, oid: Oid, committer_time: i64) {
+        self.arrival += 1;
+        self.heap.push((committer_time, Reverse(self.arrival), oid));
+    }
+
+    pub fn pop(&mut self) -> Option<Oid> {
+        self.heap.pop().map(|(_, _, oid)| oid)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.heap.is_empty()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CommitLite {
     pub tree: Oid,
@@ -413,8 +436,7 @@ struct PathLogWalker<'a> {
     entry_name: &'a str,
     cache: HistoryCache,
     seen: HashSet<Oid>,
-    queue: BinaryHeap<(i64, Reverse<u64>, Oid)>,
-    arrival: u64,
+    queue: CommitTimeQueue,
     bookmark: Bookmark,
 }
 
@@ -436,8 +458,8 @@ impl<'a> PathLogWalker<'a> {
 
         let resumed_lite = cache.commit_lite(engine, resumed).await?;
         let seen = HashSet::from([resumed]);
-        let mut queue = BinaryHeap::new();
-        queue.push((resumed_lite.committer_time, Reverse(1), resumed));
+        let mut queue = CommitTimeQueue::default();
+        queue.push(resumed, resumed_lite.committer_time);
 
         Ok(Self {
             dir: path.parent(),
@@ -445,13 +467,12 @@ impl<'a> PathLogWalker<'a> {
             cache,
             seen,
             queue,
-            arrival: 1,
             bookmark: Bookmark::origin(resumed),
         })
     }
 
     fn pop(&mut self) -> Option<Oid> {
-        self.queue.pop().map(|(_, _, oid)| oid)
+        self.queue.pop()
     }
 
     fn is_queue_empty(&self) -> bool {
@@ -472,9 +493,7 @@ impl<'a> PathLogWalker<'a> {
             for &parent in &lite.parents {
                 if self.seen.insert(parent) {
                     let parent_lite = self.cache.commit_lite(engine, parent).await?;
-                    self.arrival += 1;
-                    self.queue
-                        .push((parent_lite.committer_time, Reverse(self.arrival), parent));
+                    self.queue.push(parent, parent_lite.committer_time);
                 }
             }
         }
@@ -571,12 +590,7 @@ impl<'a> PathLogWalker<'a> {
                 .await?;
             if is_same {
                 if self.seen.insert(parent_oid) {
-                    self.arrival += 1;
-                    self.queue.push((
-                        parent_lite.committer_time,
-                        Reverse(self.arrival),
-                        parent_oid,
-                    ));
+                    self.queue.push(parent_oid, parent_lite.committer_time);
                 }
                 return Ok(false);
             }
@@ -688,18 +702,16 @@ impl GitReadEngine {
 
         let mut remaining = EntryBitSet::all(sorted.len());
         let mut pending: HashMap<Oid, EntryBitSet> = HashMap::new();
-        let mut queue: BinaryHeap<(i64, Reverse<u64>, Oid)> = BinaryHeap::new();
-        let mut arrival = 0u64;
+        let mut queue = CommitTimeQueue::default();
 
         let start_lite = cache.commit_lite(self, start).await?;
-        arrival += 1;
-        queue.push((start_lite.committer_time, Reverse(arrival), start));
+        queue.push(start, start_lite.committer_time);
         pending.insert(start, remaining.clone());
 
         let mut attributed: HashMap<String, Oid> = HashMap::new();
 
         while !remaining.is_empty() {
-            let Some((_, _, commit_oid)) = queue.pop() else {
+            let Some(commit_oid) = queue.pop() else {
                 break;
             };
             if !budget.tick() {
@@ -756,8 +768,7 @@ impl GitReadEngine {
                     if let Some(existing) = pending.get_mut(&parent_oid) {
                         existing.union_with(&passed);
                     } else {
-                        arrival += 1;
-                        queue.push((parent_lite.committer_time, Reverse(arrival), parent_oid));
+                        queue.push(parent_oid, parent_lite.committer_time);
                         pending.insert(parent_oid, passed);
                     }
                 }
@@ -920,18 +931,16 @@ impl GitReadEngine {
             .await?;
 
         let mut seen: HashSet<Oid> = HashSet::new();
-        let mut queue: BinaryHeap<(i64, Reverse<u64>, Oid)> = BinaryHeap::new();
-        let mut arrival = 0u64;
+        let mut queue = CommitTimeQueue::default();
 
         let start_lite = cache.commit_lite(self, start).await?;
         seen.insert(start);
-        arrival += 1;
-        queue.push((start_lite.committer_time, Reverse(arrival), start));
+        queue.push(start, start_lite.committer_time);
 
         let mut past_cursor = after.is_none();
         let mut collected: Vec<Oid> = Vec::with_capacity(limit + 1);
 
-        while let Some((_, _, oid)) = queue.pop() {
+        while let Some(oid) = queue.pop() {
             let lite = cache.commit_lite(self, oid).await?;
             let unvisited_parents: Vec<Oid> = lite
                 .parents
@@ -944,8 +953,7 @@ impl GitReadEngine {
                 for parent in unvisited_parents {
                     if seen.insert(parent) {
                         let parent_lite = cache.commit_lite(self, parent).await?;
-                        arrival += 1;
-                        queue.push((parent_lite.committer_time, Reverse(arrival), parent));
+                        queue.push(parent, parent_lite.committer_time);
                     }
                 }
             }

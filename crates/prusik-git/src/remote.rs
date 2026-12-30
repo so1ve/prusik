@@ -499,7 +499,7 @@ async fn fetch_v2_pack(
     pkt::write_flush(&mut body);
 
     let mut req = HttpRequest::post(upload_url, Bytes::from(body))
-        .with_max_response_bytes(limits.max_pack_bytes.saturating_add(64 * 1024));
+        .with_max_response_bytes(upload_pack_response_limit(limits.max_pack_bytes));
     apply_common_headers(&mut req, auth, true)?;
     req.headers.insert(
         header::CONTENT_TYPE,
@@ -635,7 +635,7 @@ async fn fetch_v1_pack(
     pkt::write_str(&mut body, "done\n")?;
 
     let mut req = HttpRequest::post(upload_url, Bytes::from(body))
-        .with_max_response_bytes(limits.max_pack_bytes.saturating_add(64 * 1024));
+        .with_max_response_bytes(upload_pack_response_limit(limits.max_pack_bytes));
     apply_common_headers(&mut req, auth, false)?;
     req.headers.insert(
         header::CONTENT_TYPE,
@@ -880,6 +880,12 @@ fn handle_sideband_frame(
     }
 }
 
+const fn upload_pack_response_limit(max_pack_bytes: u64) -> u64 {
+    max_pack_bytes
+        .saturating_add(max_pack_bytes.div_ceil(65_000).saturating_mul(16))
+        .saturating_add(64 * 1024)
+}
+
 fn trim_lf(bytes: &[u8]) -> &[u8] {
     bytes.strip_suffix(b"\n").unwrap_or(bytes)
 }
@@ -889,4 +895,20 @@ fn trim_lf_str(bytes: &[u8]) -> Result<&str, GitError> {
         .map_err(|_| GitError::Protocol("non-UTF-8 line in remote Git response".into()))?;
 
     Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_pack_response_limit_accounts_for_sideband_64k_framing_and_saturates() {
+        let one_gib = 1024 * 1024 * 1024;
+        let limit = upload_pack_response_limit(one_gib);
+        assert!(
+            limit > one_gib + 256 * 1024,
+            "expected > 1 GiB + 256 KiB framing headroom, got {limit}"
+        );
+        assert_eq!(upload_pack_response_limit(u64::MAX), u64::MAX);
+    }
 }

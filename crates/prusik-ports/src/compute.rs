@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use prusik_types::{BranchName, ObjectFormat, Oid, PackLimits, RefName, RepoDid};
+use prusik_types::{BranchName, ObjectFormat, Oid, RefName, RepoDid};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -39,9 +39,6 @@ pub struct HeavyIngestRequest {
     /// Ref compare-and-swap commands accompanying this push.
     #[serde(default)]
     pub ref_commands: Vec<RefUpdate>,
-    /// Resource limits enforced while unpacking and verifying the packfile.
-    #[serde(default)]
-    pub limits: PackLimits,
     /// Optional object-store key containing a JSON-encoded
     /// [`RepoGitSnapshot`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -140,8 +137,6 @@ pub struct CompactionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object_format: Option<ObjectFormat>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retire_grace_secs: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_key: Option<String>,
 }
 
@@ -211,8 +206,17 @@ pub struct RemoteSyncRequest {
     pub auth: RemoteSyncAuth,
     #[serde(default)]
     pub ref_prefixes: Vec<String>,
-    #[serde(default)]
-    pub limits: PackLimits,
+}
+
+/// Offloaded local repository fork request: builds a self-contained packfile
+/// for `dest_repo_did` from a staged [`RepoGitSnapshot`] of `source_repo_did`
+/// without performing a remote HTTP fetch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalForkRequest {
+    pub source_repo_did: RepoDid,
+    pub dest_repo_did: RepoDid,
+    pub object_format: ObjectFormat,
+    pub snapshot_key: String,
 }
 
 /// Result returned after fetching and indexing a remote repository for a fork
@@ -244,6 +248,9 @@ pub trait ComputeOffload: MaybeSend + 'static {
     /// import workflows.
     async fn run_remote_sync(&self, req: RemoteSyncRequest)
     -> Result<RemoteSyncSummary, PortError>;
+
+    /// Offloads a local repository fork from a staged source snapshot.
+    async fn run_local_fork(&self, req: LocalForkRequest) -> Result<RemoteSyncSummary, PortError>;
 }
 
 #[cfg(test)]
@@ -299,5 +306,20 @@ mod tests {
             ..ReceivePackCaps::default()
         };
         assert!(standard.uses_sideband());
+    }
+
+    #[test]
+    fn local_fork_request_round_trips_json() {
+        let req = LocalForkRequest {
+            source_repo_did: RepoDid::new("did:plc:src111111111111111111111").unwrap(),
+            dest_repo_did: RepoDid::new("did:plc:dst222222222222222222222").unwrap(),
+            object_format: ObjectFormat::Sha256,
+            snapshot_key: "snapshots/fork-1.json".into(),
+        };
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(
+            serde_json::from_value::<LocalForkRequest>(json).unwrap(),
+            req
+        );
     }
 }

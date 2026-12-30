@@ -54,7 +54,7 @@ pub type ByteStream =
     Pin<Box<dyn futures::Stream<Item = Result<Bytes, error::PortError>> + 'static>>;
 
 pub use compute::{
-    CompactionRequest, CompactionSummary, ComputeOffload, HeavyIngestRequest,
+    CompactionRequest, CompactionSummary, ComputeOffload, HeavyIngestRequest, LocalForkRequest,
     OffloadedReceivePackResult, PreparedPackSummary, ReceivePackCaps, RejectedRefCommand,
     RemoteSyncAuth, RemoteSyncRequest, RemoteSyncSummary, RepoGitSnapshot, ReportStatusMode,
     SideBandMode,
@@ -64,7 +64,7 @@ pub use firehose::{FirehoseFrame, FirehoseHub, FirehoseReplay};
 pub use git_meta::{
     CommitGraphPage, CommitGraphQuery, CommitHead, CommitRow, CompactionSwapTx, GitMetaReader,
     GitObjectReader, ObjectData, ObjectHeader, PackLocation, PackMeta, PackState, RefSnapshot,
-    RefUpdate,
+    RefUpdate, paginate_commits, walk_commit_graph_from_tip,
 };
 pub use object_store::{
     ListPage, ObjectMeta, ObjectStore, PresignMethod, PresignRequest, PresignedUrl, PutOptions,

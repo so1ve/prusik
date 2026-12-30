@@ -1,12 +1,12 @@
-use std::cmp::{Reverse, max, min};
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
+use std::cmp::{max, min};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bytes::Bytes;
 use gix_imara_diff::{Algorithm, Diff, InternedInput};
 use prusik_types::{ObjectKind, Oid, RepoPath};
 
 use crate::error::ReadsError;
-use crate::history::{BudgetTracker, CommitLite, HistoryCache};
+use crate::history::{BudgetTracker, CommitLite, CommitTimeQueue, HistoryCache};
 use crate::objects::EntryKind;
 use crate::wire::{
     BlameAuthorOut, BlameCommitOut, BlameOut, BlameRunOut, GetBlameParams, fold_subject,
@@ -93,8 +93,7 @@ struct BlameStep {
 #[derive(Default)]
 struct BlameQueue {
     pending: HashMap<Oid, Vec<Span>>,
-    queue: BinaryHeap<(i64, Reverse<u64>, Oid)>,
-    arrival: u64,
+    queue: CommitTimeQueue,
 }
 
 impl BlameQueue {
@@ -105,15 +104,13 @@ impl BlameQueue {
         if let Some(existing) = self.pending.get_mut(&commit) {
             existing.extend(spans);
         } else {
-            self.arrival += 1;
-            self.queue
-                .push((committer_time, Reverse(self.arrival), commit));
+            self.queue.push(commit, committer_time);
             self.pending.insert(commit, spans);
         }
     }
 
     fn pop(&mut self) -> Option<BlameStep> {
-        while let Some((_, _, commit)) = self.queue.pop() {
+        while let Some(commit) = self.queue.pop() {
             if let Some(spans) = self.pending.remove(&commit)
                 && !spans.is_empty()
             {

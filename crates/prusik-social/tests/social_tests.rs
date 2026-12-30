@@ -752,6 +752,43 @@ fn ticket_lifecycle_labels_branches_assignees_and_swap_errors() {
             assert_eq!(err.status(), status, "{case}");
         }
 
+        // Deterministic error ordering across concurrently checked
+        // tangledLabels: first offending token wins regardless of label check
+        // concurrency.
+        let err_erased_first = env
+            .create(
+                &stranger_did(),
+                TICKET_COLLECTION,
+                None,
+                json!({
+                    "title": "Order check 1",
+                    "tangledLabels": [{ "key": "good" }, { "key": "old" }, { "key": "nope" }]
+                }),
+                10,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_erased_first.status(), StatusCode::BAD_REQUEST);
+        assert!(err_erased_first.message().contains("old"));
+        assert!(err_erased_first.message().contains("deleted"));
+
+        let err_missing_first = env
+            .create(
+                &stranger_did(),
+                TICKET_COLLECTION,
+                None,
+                json!({
+                    "title": "Order check 2",
+                    "tangledLabels": [{ "key": "nope" }, { "key": "old" }]
+                }),
+                10,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_missing_first.status(), StatusCode::BAD_REQUEST);
+        assert!(err_missing_first.message().contains("nope"));
+        assert!(err_missing_first.message().contains("isn't a label def"));
+
         // Valid ticket creation mints rkey "1"
         let t1 = expect_write(
             env.create(
