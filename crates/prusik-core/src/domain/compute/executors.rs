@@ -18,9 +18,10 @@ use prusik_git::{
     parse_receive_pack_request, parse_upload_pack_request,
 };
 use prusik_ports::{
-    CompactionRequest, CompactionSummary, GitMetaReader, GitObjectReader, HeavyIngestRequest,
-    LocalForkRequest, OffloadedReceivePackResult, PackState, PreparedPackSummary, PutOptions,
-    RefSnapshot, RemoteSyncRequest, RemoteSyncSummary,
+    CommitRow, CompactionRequest, CompactionSummary, GitMetaReader, GitObjectReader,
+    HeavyIngestRequest, LocalForkRequest, OffloadedReceivePackResult, PackLocation, PackState,
+    PreparedPackSummary, PutOptions, RefSnapshot, RemoteSyncRequest, RemoteSyncSummary,
+    STAGED_INDEX_SPILL_THRESHOLD, encode_staged_pack_index_ndjson, staged_index_key,
 };
 use prusik_reads::{ArchiveData, GetArchiveParams, GitReadEngine, ReadBudgets};
 use prusik_types::{ObjectFormat, ObjectKind, Oid, RefName, RepoDid, UnixSeconds, WireError};
@@ -34,6 +35,43 @@ use super::{
 use crate::http_types::CoreResult;
 
 const MAX_TAG_PEEL_DEPTH: usize = 16;
+
+async fn delete_uploaded_pack_best_effort(ctx: &ComputeContext, repo_did: &RepoDid, key: &str) {
+    if let Err(err) = ctx.objects.delete_batch(&[key.to_owned()]).await {
+        tracing::warn!(
+            repo = %repo_did,
+            key = %key,
+            error = %err,
+            "failed to delete uploaded pack after staged index spill error"
+        );
+    }
+}
+
+async fn spill_pack_index_if_large(
+    ctx: &ComputeContext,
+    repo_did: &RepoDid,
+    pack_id: &str,
+    objects: Vec<PackLocation>,
+    commits: Vec<CommitRow>,
+) -> CoreResult<(Vec<PackLocation>, Vec<CommitRow>, Option<String>)> {
+    if objects.len().saturating_add(commits.len()) <= STAGED_INDEX_SPILL_THRESHOLD {
+        return Ok((objects, commits, None));
+    }
+    let key = staged_index_key(repo_did, pack_id);
+    let ndjson = encode_staged_pack_index_ndjson(&objects, &commits)?;
+    ctx.objects
+        .put(
+            &key,
+            ndjson,
+            PutOptions {
+                content_type: Some("application/x-ndjson".to_owned()),
+                ..PutOptions::default()
+            },
+        )
+        .await?;
+
+    Ok((Vec::new(), Vec::new(), Some(key)))
+}
 
 fn parse_tag_target_oid(bytes: &[u8], format: ObjectFormat) -> Option<Oid> {
     let rest = bytes.strip_prefix(b"object ")?;
@@ -290,14 +328,30 @@ pub async fn execute_ingest_pack(
     ctx.objects
         .put(&pack_key, ingested.pack_bytes, PutOptions::default())
         .await?;
+    let (objects, commits, index_key) = match spill_pack_index_if_large(
+        ctx,
+        &req.repo_did,
+        &pack_id,
+        ingested.objects,
+        ingested.commits,
+    )
+    .await
+    {
+        Ok(spilled) => spilled,
+        Err(err) => {
+            delete_uploaded_pack_best_effort(ctx, &req.repo_did, &pack_key).await;
+            return Err(err);
+        }
+    };
 
     Ok(PreparedPackSummary {
         pack_id,
         byte_size,
         object_count: ingested.object_count,
         pack_key: Some(pack_key),
-        objects: ingested.objects,
-        commits: ingested.commits,
+        objects,
+        commits,
+        index_key,
     })
 }
 
@@ -370,6 +424,21 @@ pub async fn execute_receive_pack(
     ctx.objects
         .put(&pack_key, ingested.pack_bytes, PutOptions::default())
         .await?;
+    let (objects, commits, index_key) = match spill_pack_index_if_large(
+        ctx,
+        &repo_did,
+        &pack_id,
+        ingested.objects,
+        ingested.commits,
+    )
+    .await
+    {
+        Ok(spilled) => spilled,
+        Err(err) => {
+            delete_uploaded_pack_best_effort(ctx, &repo_did, &pack_key).await;
+            return Err(err);
+        }
+    };
 
     Ok(OffloadedReceivePackResult {
         ref_updates: classified.ref_updates,
@@ -381,8 +450,9 @@ pub async fn execute_receive_pack(
             byte_size,
             object_count: ingested.object_count,
             pack_key: Some(pack_key),
-            objects: ingested.objects,
-            commits: ingested.commits,
+            objects,
+            commits,
+            index_key,
         }),
         unpack_error: None,
     })
@@ -442,7 +512,7 @@ pub async fn execute_compact(
 
     let compacted = compact_packs(&reader, &new_pack_id, &[]).await?;
 
-    if compacted.byte_size > DEFAULT_INLINE_PACK_THRESHOLD_BYTES {
+    let uploaded_pack_key = if compacted.byte_size > DEFAULT_INLINE_PACK_THRESHOLD_BYTES {
         let pack_key = pack_object_key(&req.repo_did, &new_pack_id);
         ctx.objects
             .put(
@@ -451,7 +521,10 @@ pub async fn execute_compact(
                 PutOptions::default(),
             )
             .await?;
-    }
+        Some(pack_key)
+    } else {
+        None
+    };
 
     let objects_kept = compacted.object_count;
     let objects_pruned = compacted.pruned_objects;
@@ -460,14 +533,39 @@ pub async fn execute_compact(
     let bytes_reclaimed = old_active_bytes.saturating_sub(bytes_written);
 
     let now = UnixSeconds::new(ctx.clock.now_unix_seconds());
-    let swap_tx = compacted.into_swap_tx(
+    let mut swap_tx = compacted.into_swap_tx(
         now,
         &ctx.compaction_policy,
         DEFAULT_INLINE_PACK_THRESHOLD_BYTES,
     );
 
     let returned_swap_tx = match &resolved {
-        ResolvedComputeMeta::Stateless { .. } => Some(swap_tx),
+        ResolvedComputeMeta::Stateless { .. } => {
+            if swap_tx.new_objects.len() > STAGED_INDEX_SPILL_THRESHOLD {
+                let index_key = staged_index_key(&req.repo_did, &new_pack_id);
+                let ndjson = encode_staged_pack_index_ndjson(&swap_tx.new_objects, &[])?;
+                if let Err(err) = ctx
+                    .objects
+                    .put(
+                        &index_key,
+                        ndjson,
+                        PutOptions {
+                            content_type: Some("application/x-ndjson".to_owned()),
+                            ..PutOptions::default()
+                        },
+                    )
+                    .await
+                {
+                    if let Some(pack_key) = uploaded_pack_key.as_deref() {
+                        delete_uploaded_pack_best_effort(ctx, &req.repo_did, pack_key).await;
+                    }
+                    return Err(WireError::from(err));
+                }
+                swap_tx.new_objects.clear();
+                swap_tx.index_key = Some(index_key);
+            }
+            Some(swap_tx)
+        }
         ResolvedComputeMeta::Local { meta: local_meta } => {
             apply_compaction_or_cleanup(
                 local_meta.as_ref(),
@@ -544,6 +642,21 @@ pub async fn execute_remote_sync(
     ctx.objects
         .put(&pack_key, ingested.pack_bytes, PutOptions::default())
         .await?;
+    let (objects, commits, index_key) = match spill_pack_index_if_large(
+        ctx,
+        &req.repo_did,
+        &pack_id,
+        ingested.objects,
+        ingested.commits,
+    )
+    .await
+    {
+        Ok(spilled) => spilled,
+        Err(err) => {
+            delete_uploaded_pack_best_effort(ctx, &req.repo_did, &pack_key).await;
+            return Err(err);
+        }
+    };
 
     Ok(RemoteSyncSummary {
         object_format: fetched.object_format,
@@ -553,8 +666,9 @@ pub async fn execute_remote_sync(
             byte_size,
             object_count: ingested.object_count,
             pack_key: Some(pack_key),
-            objects: ingested.objects,
-            commits: ingested.commits,
+            objects,
+            commits,
+            index_key,
         }),
         refs: fetched.refs,
     })
@@ -644,6 +758,21 @@ pub async fn execute_local_fork(
     ctx.objects
         .put(&pack_key, ingested.pack_bytes, PutOptions::default())
         .await?;
+    let (objects, commits, index_key) = match spill_pack_index_if_large(
+        ctx,
+        &req.dest_repo_did,
+        &pack_id,
+        ingested.objects,
+        ingested.commits,
+    )
+    .await
+    {
+        Ok(spilled) => spilled,
+        Err(err) => {
+            delete_uploaded_pack_best_effort(ctx, &req.dest_repo_did, &pack_key).await;
+            return Err(err);
+        }
+    };
 
     Ok(RemoteSyncSummary {
         object_format: req.object_format,
@@ -653,8 +782,9 @@ pub async fn execute_local_fork(
             byte_size,
             object_count: ingested.object_count,
             pack_key: Some(pack_key),
-            objects: ingested.objects,
-            commits: ingested.commits,
+            objects,
+            commits,
+            index_key,
         }),
         refs: public_refs,
     })

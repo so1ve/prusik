@@ -590,6 +590,11 @@ impl RepoMetaStore for MemRepoMetaStore {
         repo: &RepoDid,
         tx: PushCommitTx,
     ) -> Result<PushCommitResult, PortError> {
+        if tx.index_key.is_some() {
+            return Err(PortError::Unsupported(
+                "unresolved staged pack index_key is not supported by MemRepoMetaStore".into(),
+            ));
+        }
         let mut map = self.repos.lock().unwrap();
         let state = map
             .get_mut(repo)
@@ -1176,6 +1181,11 @@ impl RepoMetaStore for MemRepoMetaStore {
         repo: &RepoDid,
         tx: CompactionSwapTx,
     ) -> Result<(), PortError> {
+        if tx.index_key.is_some() {
+            return Err(PortError::Unsupported(
+                "unresolved staged pack index_key is not supported by MemRepoMetaStore".into(),
+            ));
+        }
         let mut map = self.repos.lock().unwrap();
         let Some(s) = map.get_mut(repo) else {
             return Err(PortError::NotFound(repo.to_string()));

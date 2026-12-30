@@ -437,6 +437,11 @@ pub(super) fn commit_push(
     repo_did: &RepoDid,
     tx_req: PushCommitTx,
 ) -> Result<PushCommitResult, PortError> {
+    if tx_req.index_key.is_some() {
+        return Err(PortError::Unsupported(
+            "unresolved staged pack index_key is not supported by native SQLite store".into(),
+        ));
+    }
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(map_sql)?;
@@ -555,6 +560,11 @@ pub(super) fn apply_compaction(
     conn: &mut Connection,
     swap_tx: &CompactionSwapTx,
 ) -> Result<(), PortError> {
+    if swap_tx.index_key.is_some() {
+        return Err(PortError::Unsupported(
+            "unresolved staged pack index_key is not supported by native SQLite store".into(),
+        ));
+    }
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(map_sql)?;

@@ -57,7 +57,8 @@ pub use compute::{
     CompactionRequest, CompactionSummary, ComputeOffload, HeavyIngestRequest, LocalForkRequest,
     OffloadedReceivePackResult, PreparedPackSummary, ReceivePackCaps, RejectedRefCommand,
     RemoteSyncAuth, RemoteSyncRequest, RemoteSyncSummary, RepoGitSnapshot, ReportStatusMode,
-    SideBandMode,
+    STAGED_INDEX_SPILL_THRESHOLD, SideBandMode, decode_staged_pack_index_ndjson,
+    encode_staged_pack_index_ndjson, staged_index_key,
 };
 pub use error::PortError;
 pub use firehose::{FirehoseFrame, FirehoseHub, FirehoseReplay};

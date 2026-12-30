@@ -868,6 +868,7 @@ fn local_fork_offloads_when_exceeding_budget_and_stays_inline_when_small() {
                     record_writes: Vec::new(),
                     at_commit: None,
                     outbox: None,
+                    index_key: None,
                 },
             )
             .await

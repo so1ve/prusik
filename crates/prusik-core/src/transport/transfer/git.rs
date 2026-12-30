@@ -82,6 +82,14 @@ struct PreparedPush {
     pack: Option<PackMeta>,
     objects: Vec<PackLocation>,
     commits: Vec<CommitRow>,
+    index_key: Option<String>,
+}
+
+struct PreparedOffloadedPack {
+    meta: PackMeta,
+    objects: Vec<PackLocation>,
+    commits: Vec<CommitRow>,
+    index_key: Option<String>,
 }
 
 // Streaming receive-pack offload entrypoints.
@@ -382,7 +390,7 @@ async fn prepare_offloaded_pack_for_commit(
     repo: &HostedRepo,
     summary: PreparedPackSummary,
     already_checked_bytes: u64,
-) -> Result<(PackMeta, Vec<PackLocation>, Vec<CommitRow>), CoreResponse> {
+) -> Result<PreparedOffloadedPack, CoreResponse> {
     if summary.byte_size > already_checked_bytes
         && let Err(err) = svc.enforce_storage_quota(repo, summary.byte_size).await
     {
@@ -395,7 +403,12 @@ async fn prepare_offloaded_pack_for_commit(
         summary.object_count,
         None,
     );
-    Ok((meta, summary.objects, summary.commits))
+    Ok(PreparedOffloadedPack {
+        meta,
+        objects: summary.objects,
+        commits: summary.commits,
+        index_key: summary.index_key,
+    })
 }
 
 async fn commit_receive_pack_push(
@@ -416,8 +429,12 @@ async fn commit_receive_pack_push(
         } => remote_pack_cleanup.clone(),
         ReceivePackSource::NoPack { .. } => None,
     };
+    let staged_index_cleanup = match &input.source {
+        ReceivePackSource::Offloaded { summary, .. } => summary.index_key.clone(),
+        ReceivePackSource::Local { .. } | ReceivePackSource::NoPack { .. } => None,
+    };
 
-    run_with_pack_cleanup(svc, &target.repo.did, remote_pack_cleanup, || async {
+    let resp = run_with_pack_cleanup(svc, &target.repo.did, remote_pack_cleanup, || async {
         let statuses = check_receive_pack_preconditions(
             caps,
             input.statuses,
@@ -426,26 +443,32 @@ async fn commit_receive_pack_push(
             input.unpack_error.as_deref(),
         )?;
 
-        let (statuses, pack, objects, commits) = match input.source {
+        let (statuses, pack, objects, commits, index_key) = match input.source {
             ReceivePackSource::Offloaded {
                 summary,
                 already_checked_bytes,
             } => {
-                let (meta, objects, commits) = prepare_offloaded_pack_for_commit(
+                let prepared = prepare_offloaded_pack_for_commit(
                     svc,
                     &target.repo,
                     summary,
                     already_checked_bytes,
                 )
                 .await?;
-                (statuses, Some(meta), objects, commits)
+                (
+                    statuses,
+                    Some(prepared.meta),
+                    prepared.objects,
+                    prepared.commits,
+                    prepared.index_key,
+                )
             }
             ReceivePackSource::Local {
                 meta,
                 objects,
                 commits,
                 ..
-            } => (statuses, Some(meta), objects, commits),
+            } => (statuses, Some(meta), objects, commits, None),
             ReceivePackSource::NoPack { required_targets } => {
                 let statuses = verify_required_targets_exist(
                     svc,
@@ -455,7 +478,7 @@ async fn commit_receive_pack_push(
                     caps,
                 )
                 .await?;
-                (statuses, None, Vec::new(), Vec::new())
+                (statuses, None, Vec::new(), Vec::new(), None)
             }
         };
 
@@ -465,10 +488,17 @@ async fn commit_receive_pack_push(
             pack,
             objects,
             commits,
+            index_key,
         };
         finish_receive_pack_commit(svc, target, pusher, caps, push_options, push).await
     })
-    .await
+    .await;
+
+    if let Some(index_key) = staged_index_cleanup {
+        compute::delete_staged_objects_best_effort(svc, &target.repo.did, &[index_key]).await;
+    }
+
+    resp
 }
 
 async fn commit_streaming_receive_pack_inner(
@@ -549,6 +579,7 @@ async fn finish_receive_pack_commit(
             pack: push.pack,
             objects: push.objects,
             commits: push.commits,
+            index_key: push.index_key,
         },
     )
     .await

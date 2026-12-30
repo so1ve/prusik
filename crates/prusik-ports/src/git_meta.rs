@@ -108,6 +108,10 @@ pub struct CompactionSwapTx {
     pub new_objects: Vec<PackLocation>,
     pub retire_pack_ids: Vec<String>,
     pub retiring_at: UnixSeconds,
+    /// Optional object-store key containing NDJSON-encoded object index rows
+    /// when `new_objects` was spilled out-of-band to shared object storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_key: Option<String>,
 }
 
 /// Read-only Git metadata index port consumed by pack readers, read engines,

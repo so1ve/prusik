@@ -331,6 +331,7 @@ async fn e2e_sqlite_compaction_preserves_keep_refs_and_gcs_retired_packs_from_di
                 record_writes: Vec::new(),
                 at_commit: None,
                 outbox: None,
+                index_key: None,
             },
         )
         .await
@@ -394,6 +395,7 @@ async fn e2e_sqlite_compaction_preserves_keep_refs_and_gcs_retired_packs_from_di
                 record_writes: Vec::new(),
                 at_commit: None,
                 outbox: None,
+                index_key: None,
             },
         )
         .await
@@ -1779,6 +1781,7 @@ async fn stateless_compute_compaction_preserves_keep_refs_and_prunes_orphans() {
                 record_writes: Vec::new(),
                 at_commit: None,
                 outbox: None,
+                index_key: None,
             },
         )
         .await

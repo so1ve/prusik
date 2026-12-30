@@ -25,8 +25,8 @@ use prusik_ports::{
     Clock, CommitGraphPage, CommitGraphQuery, CommitRow, CompactionRequest, CompactionSummary,
     CompactionSwapTx, Entropy, GitMetaReader, HttpClient, ObjectStore, PackLocation, PackMeta,
     PackState, PortError, PutOptions, RefSnapshot, RefUpdate, RegistryStore, RejectedRefCommand,
-    RemoteSyncAuth, RepoGitSnapshot, RepoMetaStore, paginate_commits, portable_async_trait,
-    walk_commit_graph_from_tip,
+    RemoteSyncAuth, RepoGitSnapshot, RepoMetaStore, decode_staged_pack_index_ndjson,
+    paginate_commits, portable_async_trait, walk_commit_graph_from_tip,
 };
 use prusik_types::{
     BranchName, ObjectFormat, Oid, PackLimits, RefName, RefTransition, RepoDid, Tid, UnixSeconds,
@@ -263,14 +263,31 @@ pub(super) async fn apply_compaction_or_cleanup(
     meta: &dyn RepoMetaStore,
     objects: &dyn ObjectStore,
     repo: &RepoDid,
-    swap_tx: CompactionSwapTx,
+    mut swap_tx: CompactionSwapTx,
 ) -> CoreResult<()> {
     let remote_key = swap_tx
         .new_pack
         .inline_bytes
         .is_none()
         .then(|| pack_object_key(repo, &swap_tx.new_pack.pack_id));
-    if let Err(err) = meta.apply_compaction(repo, swap_tx).await {
+
+    let res: CoreResult<()> = async {
+        if !meta.supports_staged_indexes()
+            && let Some(index_key) = swap_tx.index_key.take()
+        {
+            let bytes = objects.get(&index_key).await?.ok_or_else(|| {
+                WireError::not_found(format!("staged pack index object {index_key:?} not found"))
+            })?;
+            let (new_objects, _) =
+                decode_staged_pack_index_ndjson(&swap_tx.new_pack.pack_id, &bytes)?;
+            swap_tx.new_objects = new_objects;
+        }
+        meta.apply_compaction(repo, swap_tx).await?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = res {
         if let Some(key) = remote_key
             && let Err(del_err) = objects.delete_batch(std::slice::from_ref(&key)).await
         {
@@ -281,7 +298,7 @@ pub(super) async fn apply_compaction_or_cleanup(
                 "failed to delete uncommitted compacted pack after apply_compaction error"
             );
         }
-        return Err(WireError::from(err));
+        return Err(err);
     }
 
     Ok(())
@@ -564,12 +581,21 @@ pub(crate) async fn fetch_remote_pack_and_refs(
 // Service snapshot staging, local budget check & compaction orchestration.
 
 /// Exports a repository's Git metadata snapshot and uploads it to
-/// [`ObjectStore`] at `staging/snapshots/<repo>/<tid>.json`.
+/// [`ObjectStore`] at `staging/snapshots/<repo>/<tid>.json`, preferring
+/// [`RepoMetaStore::stage_git_snapshot_direct`] when the metadata backend can
+/// stream directly to object storage without crossing an RPC boundary.
 pub(crate) async fn stage_git_snapshot(svc: &KnotService, repo: &RepoDid) -> CoreResult<String> {
+    let snapshot_key = format!("staging/snapshots/{repo}/{}.json", svc.next_tid());
+    if svc
+        .meta
+        .stage_git_snapshot_direct(repo, &snapshot_key)
+        .await?
+    {
+        return Ok(snapshot_key);
+    }
     let snapshot = svc.meta.export_git_snapshot(repo).await?;
     let snapshot_bytes = serde_json::to_vec(&snapshot)
         .map_err(|err| WireError::internal(format!("failed to serialize git snapshot: {err}")))?;
-    let snapshot_key = format!("staging/snapshots/{repo}/{}.json", svc.next_tid());
     svc.objects
         .put(
             &snapshot_key,
@@ -655,8 +681,14 @@ pub async fn run_compaction(svc: &KnotService, repo: &RepoDid) -> CoreResult<Com
                     .now_unix_seconds()
                     .saturating_add(svc.config.compaction_policy.retire_grace_secs),
             );
-            apply_compaction_or_cleanup(svc.meta.as_ref(), svc.objects.as_ref(), repo, swap_tx)
-                .await?;
+            let index_key = swap_tx.index_key.clone();
+            let apply_res =
+                apply_compaction_or_cleanup(svc.meta.as_ref(), svc.objects.as_ref(), repo, swap_tx)
+                    .await;
+            if let Some(key) = index_key {
+                delete_staged_objects_best_effort(svc, repo, &[key]).await;
+            }
+            apply_res?;
         }
         svc.sync_repo_storage_bytes(repo).await;
         summary

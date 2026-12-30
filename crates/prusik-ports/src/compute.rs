@@ -1,13 +1,255 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use prusik_types::{BranchName, ObjectFormat, Oid, RefName, RepoDid};
+use bytes::Bytes;
+use prusik_types::{BranchName, ObjectFormat, ObjectKind, Oid, RefName, RepoDid};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     CommitRow, CompactionSwapTx, MaybeSend, PackLocation, PackMeta, PortError, RefUpdate,
     portable_async_trait,
 };
+
+/// Row count (`objects.len() + commits.len()` for pack ingestion/sync/fork, or
+/// `new_objects.len()` for stateless compaction) above which compute executors
+/// spill pack index rows out-of-band as NDJSON to shared object storage
+/// instead of returning them inline over RPC.
+pub const STAGED_INDEX_SPILL_THRESHOLD: usize = 2_000;
+
+/// Canonical object-store key for a spilled NDJSON pack index belonging to
+/// `repo` and `pack_id`.
+pub fn staged_index_key(repo: &RepoDid, pack_id: &str) -> String {
+    format!("staging/indexes/{repo}/{pack_id}.ndjson")
+}
+
+/// Encodes pack object locations and commit-graph rows into compact
+/// streaming-friendly NDJSON lines suitable for out-of-band staging in object
+/// storage.
+///
+/// Wire line format:
+/// - Object row: `["o","<oid_hex>",<kind_u8>,<pack_offset>,<compressed_len>,
+///   <uncompressed_len>,"<delta_base_hex>"|null]\n`
+/// - Commit row:
+///   `["c","<oid_hex>","<tree_oid_hex>",["<parent_hex>",...],<author_time>,
+///   <committer_time>,"<author_line>","<summary>"]\n`
+pub fn encode_staged_pack_index_ndjson(
+    objects: &[PackLocation],
+    commits: &[CommitRow],
+) -> Result<Bytes, PortError> {
+    let estimated_bytes = objects
+        .len()
+        .saturating_mul(96)
+        .saturating_add(commits.len().saturating_mul(192));
+    let mut out = Vec::with_capacity(estimated_bytes);
+
+    for loc in objects {
+        serde_json::to_writer(
+            &mut out,
+            &(
+                "o",
+                loc.oid,
+                loc.kind.as_u8(),
+                loc.pack_offset,
+                loc.compressed_len,
+                loc.uncompressed_len,
+                loc.delta_base,
+            ),
+        )
+        .map_err(|err| {
+            PortError::Internal(format!("failed to encode staged pack object row: {err}"))
+        })?;
+        out.push(b'\n');
+    }
+
+    for row in commits {
+        serde_json::to_writer(
+            &mut out,
+            &(
+                "c",
+                row.oid,
+                row.tree_oid,
+                &row.parents,
+                row.author_time,
+                row.committer_time,
+                row.author_line.as_str(),
+                row.summary.as_str(),
+            ),
+        )
+        .map_err(|err| {
+            PortError::Internal(format!("failed to encode staged pack commit row: {err}"))
+        })?;
+        out.push(b'\n');
+    }
+
+    Ok(Bytes::from(out))
+}
+
+#[derive(Deserialize)]
+enum StagedIndexRowTag {
+    #[serde(rename = "o")]
+    Object,
+    #[serde(rename = "c")]
+    Commit,
+}
+
+enum StagedIndexRow {
+    Object {
+        oid: Oid,
+        kind: ObjectKind,
+        pack_offset: u64,
+        compressed_len: u64,
+        uncompressed_len: u64,
+        delta_base: Option<Oid>,
+    },
+    Commit(CommitRow),
+}
+
+impl<'de> Deserialize<'de> for StagedIndexRow {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RowVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for RowVisitor {
+            type Value = StagedIndexRow;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a staged pack index NDJSON array row starting with \"o\" or \"c\"")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let tag: StagedIndexRowTag = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                match tag {
+                    StagedIndexRowTag::Object => {
+                        let oid: Oid = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+                        let kind_u8: u8 = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+                        let kind = ObjectKind::from_u8(kind_u8).ok_or_else(|| {
+                            serde::de::Error::custom(format!("invalid git object kind: {kind_u8}"))
+                        })?;
+                        let pack_offset: u64 = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(3, &self))?;
+                        let compressed_len: u64 = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(4, &self))?;
+                        let uncompressed_len: u64 = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(5, &self))?;
+                        let delta_base: Option<Oid> = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(6, &self))?;
+                        if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                            return Err(serde::de::Error::custom(
+                                "unexpected trailing element in staged object row",
+                            ));
+                        }
+                        Ok(StagedIndexRow::Object {
+                            oid,
+                            kind,
+                            pack_offset,
+                            compressed_len,
+                            uncompressed_len,
+                            delta_base,
+                        })
+                    }
+                    StagedIndexRowTag::Commit => {
+                        let oid: Oid = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+                        let tree_oid: Oid = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+                        let parents: Vec<Oid> = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(3, &self))?;
+                        let author_time: i64 = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(4, &self))?;
+                        let committer_time: i64 = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(5, &self))?;
+                        let author_line: String = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(6, &self))?;
+                        let summary: String = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(7, &self))?;
+                        if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                            return Err(serde::de::Error::custom(
+                                "unexpected trailing element in staged commit row",
+                            ));
+                        }
+                        Ok(StagedIndexRow::Commit(CommitRow {
+                            oid,
+                            tree_oid,
+                            parents,
+                            author_time,
+                            committer_time,
+                            author_line,
+                            summary,
+                        }))
+                    }
+                }
+            }
+        }
+
+        deserializer.deserialize_seq(RowVisitor)
+    }
+}
+
+/// Decodes NDJSON-encoded pack object locations and commit-graph rows staged
+/// for `pack_id`.
+pub fn decode_staged_pack_index_ndjson(
+    pack_id: &str,
+    bytes: &[u8],
+) -> Result<(Vec<PackLocation>, Vec<CommitRow>), PortError> {
+    let text = std::str::from_utf8(bytes).map_err(|err| {
+        PortError::Corrupt(format!("staged pack index is not valid UTF-8: {err}"))
+    })?;
+    let mut objects = Vec::new();
+    let mut commits = Vec::new();
+
+    for (idx, raw_line) in text.split('\n').enumerate() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            continue;
+        }
+        let row: StagedIndexRow = serde_json::from_str(line).map_err(|err| {
+            PortError::Corrupt(format!(
+                "malformed staged pack index line {}: {err}",
+                idx + 1
+            ))
+        })?;
+        match row {
+            StagedIndexRow::Object {
+                oid,
+                kind,
+                pack_offset,
+                compressed_len,
+                uncompressed_len,
+                delta_base,
+            } => objects.push(PackLocation {
+                oid,
+                kind,
+                pack_id: pack_id.to_owned(),
+                pack_offset,
+                compressed_len,
+                uncompressed_len,
+                delta_base,
+            }),
+            StagedIndexRow::Commit(commit) => commits.push(commit),
+        }
+    }
+
+    Ok((objects, commits))
+}
 
 /// Point-in-time read-only snapshot of a repository's Git metadata and
 /// pack/object/commit-graph index, enabling stateless remote compute workers
@@ -61,6 +303,11 @@ pub struct PreparedPackSummary {
     /// Indexed commit-graph rows parsed from commits in the packfile.
     #[serde(default)]
     pub commits: Vec<CommitRow>,
+    /// Optional object-store key containing NDJSON-encoded object and commit
+    /// index rows when the pack index exceeded [`STAGED_INDEX_SPILL_THRESHOLD`]
+    /// and was spilled out-of-band to shared object storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_key: Option<String>,
 }
 
 /// Negotiated `report-status` capability mode in `git-receive-pack`.
@@ -320,6 +567,255 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<LocalForkRequest>(json).unwrap(),
             req
+        );
+    }
+
+    #[test]
+    fn staged_index_key_uses_expected_prefix() {
+        let repo = RepoDid::new("did:plc:repo11111111111111111111").unwrap();
+        assert_eq!(
+            staged_index_key(&repo, "pack-42"),
+            "staging/indexes/did:plc:repo11111111111111111111/pack-42.ndjson"
+        );
+    }
+
+    #[test]
+    fn staged_pack_index_ndjson_round_trips_exact_wire_format() {
+        let sha1_a = Oid::from_hex(&"a".repeat(40)).unwrap();
+        let sha1_b = Oid::from_hex(&"b".repeat(40)).unwrap();
+        let sha1_c = Oid::from_hex(&"c".repeat(40)).unwrap();
+        let sha1_d = Oid::from_hex(&"d".repeat(40)).unwrap();
+        let sha256_x = Oid::from_hex(&"1".repeat(64)).unwrap();
+        let sha256_y = Oid::from_hex(&"2".repeat(64)).unwrap();
+
+        let objects = vec![
+            PackLocation {
+                oid: sha1_a,
+                kind: ObjectKind::Commit,
+                pack_id: "ignored-on-encode".into(),
+                pack_offset: 12,
+                compressed_len: 120,
+                uncompressed_len: 210,
+                delta_base: None,
+            },
+            PackLocation {
+                oid: sha1_b,
+                kind: ObjectKind::Tree,
+                pack_id: "ignored-on-encode".into(),
+                pack_offset: 132,
+                compressed_len: 44,
+                uncompressed_len: 88,
+                delta_base: Some(sha1_a),
+            },
+            PackLocation {
+                oid: sha1_c,
+                kind: ObjectKind::Blob,
+                pack_id: "ignored-on-encode".into(),
+                pack_offset: 176,
+                compressed_len: 10,
+                uncompressed_len: 15,
+                delta_base: None,
+            },
+            PackLocation {
+                oid: sha256_x,
+                kind: ObjectKind::Tag,
+                pack_id: "ignored-on-encode".into(),
+                pack_offset: 186,
+                compressed_len: 60,
+                uncompressed_len: 95,
+                delta_base: Some(sha256_y),
+            },
+        ];
+
+        let commits = vec![
+            CommitRow {
+                oid: sha1_a,
+                tree_oid: sha1_b,
+                parents: vec![],
+                author_time: -3_600,
+                committer_time: 0,
+                author_line: "Alice \"A\" \\ <alice@example.com>".into(),
+                summary: "init\tline1\nline2 🦀".into(),
+            },
+            CommitRow {
+                oid: sha1_d,
+                tree_oid: sha1_b,
+                parents: vec![sha1_a, sha1_c],
+                author_time: 1_700_000_000,
+                committer_time: 1_700_000_042,
+                author_line: "Bob <bob@example.com>".into(),
+                summary: "merge branch".into(),
+            },
+        ];
+
+        let encoded = encode_staged_pack_index_ndjson(&objects, &commits).unwrap();
+        let text = std::str::from_utf8(&encoded).unwrap();
+        assert!(text.ends_with('\n'));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 6);
+        assert_eq!(
+            lines[0],
+            format!(r#"["o","{}",1,12,120,210,null]"#, sha1_a.to_hex())
+        );
+        assert_eq!(
+            lines[1],
+            format!(
+                r#"["o","{}",2,132,44,88,"{}"]"#,
+                sha1_b.to_hex(),
+                sha1_a.to_hex()
+            )
+        );
+        assert_eq!(
+            lines[2],
+            format!(r#"["o","{}",3,176,10,15,null]"#, sha1_c.to_hex())
+        );
+        assert_eq!(
+            lines[3],
+            format!(
+                r#"["o","{}",4,186,60,95,"{}"]"#,
+                sha256_x.to_hex(),
+                sha256_y.to_hex()
+            )
+        );
+        assert_eq!(
+            lines[4],
+            format!(
+                r#"["c","{}","{}",[],-3600,0,"Alice \"A\" \\ <alice@example.com>","init\tline1\nline2 🦀"]"#,
+                sha1_a.to_hex(),
+                sha1_b.to_hex()
+            )
+        );
+        assert_eq!(
+            lines[5],
+            format!(
+                r#"["c","{}","{}",["{}","{}"],1700000000,1700000042,"Bob <bob@example.com>","merge branch"]"#,
+                sha1_d.to_hex(),
+                sha1_b.to_hex(),
+                sha1_a.to_hex(),
+                sha1_c.to_hex()
+            )
+        );
+
+        let (decoded_objects, decoded_commits) =
+            decode_staged_pack_index_ndjson("p-target", &encoded).unwrap();
+        let expected_objects: Vec<PackLocation> = objects
+            .into_iter()
+            .map(|mut loc| {
+                loc.pack_id = "p-target".into();
+                loc
+            })
+            .collect();
+        assert_eq!(decoded_objects, expected_objects);
+        assert_eq!(decoded_commits, commits);
+
+        // Empty payload and CRLF + trailing blank lines decode cleanly.
+        let empty = encode_staged_pack_index_ndjson(&[], &[]).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(
+            decode_staged_pack_index_ndjson("p-empty", &empty).unwrap(),
+            (Vec::new(), Vec::new())
+        );
+
+        let crlf = format!("{}\r\n\r\n{}\r\n", lines[0], lines[4]);
+        let (crlf_objs, crlf_commits) =
+            decode_staged_pack_index_ndjson("p-crlf", crlf.as_bytes()).unwrap();
+        assert_eq!(crlf_objs.len(), 1);
+        assert_eq!(crlf_objs[0].pack_id, "p-crlf");
+        assert_eq!(crlf_commits.len(), 1);
+    }
+
+    #[test]
+    fn staged_pack_index_ndjson_rejects_malformed_lines() {
+        let valid_oid = "a".repeat(40);
+        let invalid_cases: Vec<(&str, Vec<u8>)> = vec![
+            ("invalid utf-8", vec![0xff, 0xfe, b'\n']),
+            ("broken json", b"[\"o\"\n".to_vec()),
+            ("json object instead of array", b"{}\n".to_vec()),
+            ("empty array", b"[]\n".to_vec()),
+            (
+                "unknown tag",
+                format!(r#"["x","{valid_oid}",1,12,1,2,null]"#).into_bytes(),
+            ),
+            (
+                "invalid object kind 0",
+                format!(r#"["o","{valid_oid}",0,12,1,2,null]"#).into_bytes(),
+            ),
+            (
+                "invalid object kind 5",
+                format!(r#"["o","{valid_oid}",5,12,1,2,null]"#).into_bytes(),
+            ),
+            (
+                "missing delta_base field",
+                format!(r#"["o","{valid_oid}",3,12,1,2]"#).into_bytes(),
+            ),
+            (
+                "extra trailing element in object row",
+                format!(r#"["o","{valid_oid}",3,12,1,2,null,"extra"]"#).into_bytes(),
+            ),
+            (
+                "invalid oid hex",
+                b"[\"o\",\"not-a-valid-oid\",3,12,1,2,null]\n".to_vec(),
+            ),
+            (
+                "invalid delta_base hex",
+                format!(r#"["o","{valid_oid}",3,12,1,2,"bad-hex"]"#).into_bytes(),
+            ),
+            (
+                "missing summary in commit row",
+                format!(r#"["c","{valid_oid}","{valid_oid}",[],1,2,"author"]"#).into_bytes(),
+            ),
+            (
+                "extra trailing element in commit row",
+                format!(r#"["c","{valid_oid}","{valid_oid}",[],1,2,"author","msg","extra"]"#)
+                    .into_bytes(),
+            ),
+            (
+                "invalid parent oid in commit row",
+                format!(r#"["c","{valid_oid}","{valid_oid}",["bad"],1,2,"author","msg"]"#)
+                    .into_bytes(),
+            ),
+            (
+                "trailing garbage after json array",
+                format!(r#"["o","{valid_oid}",3,12,1,2,null] trailing"#).into_bytes(),
+            ),
+        ];
+
+        for (label, payload) in invalid_cases {
+            let err = decode_staged_pack_index_ndjson("p-bad", &payload).unwrap_err();
+            assert!(
+                matches!(err, PortError::Corrupt(_)),
+                "case {label:?} expected PortError::Corrupt, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prepared_pack_summary_index_key_serde_omits_none_and_defaults() {
+        let base = PreparedPackSummary {
+            pack_id: "p1".into(),
+            byte_size: 42,
+            object_count: 3,
+            pack_key: Some("packs/repo/p1.pack".into()),
+            objects: Vec::new(),
+            commits: Vec::new(),
+            index_key: None,
+        };
+        let without_key = serde_json::to_value(&base).unwrap();
+        assert!(without_key.get("index_key").is_none());
+        assert_eq!(
+            serde_json::from_value::<PreparedPackSummary>(without_key).unwrap(),
+            base
+        );
+
+        let spilled = PreparedPackSummary {
+            index_key: Some("staging/indexes/did:plc:r/p1.ndjson".into()),
+            ..base
+        };
+        let with_key = serde_json::to_value(&spilled).unwrap();
+        assert_eq!(with_key["index_key"], "staging/indexes/did:plc:r/p1.ndjson");
+        assert_eq!(
+            serde_json::from_value::<PreparedPackSummary>(with_key).unwrap(),
+            spilled
         );
     }
 }

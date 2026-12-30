@@ -199,6 +199,11 @@ pub struct PushCommitTx {
     pub record_writes: Vec<RecordWrite>,
     pub at_commit: Option<SignedAtCommit>,
     pub outbox: Option<OutboxEntry>,
+    /// Optional object-store key containing NDJSON-encoded object and commit
+    /// index rows when the pack index was spilled out-of-band to shared object
+    /// storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_key: Option<String>,
 }
 
 /// Result of a committed Git push transaction.
@@ -603,6 +608,27 @@ pub trait RepoMetaStore: GitMetaReader + MaybeSend + 'static {
     /// (format, default branch, refs, packs including inline pack bytes,
     /// object locations, and commit-graph rows) for stateless remote compute.
     async fn export_git_snapshot(&self, repo: &RepoDid) -> Result<RepoGitSnapshot, PortError>;
+
+    /// Returns `true` when this store can stream NDJSON-encoded staged pack
+    /// indexes (`index_key`) directly from shared object storage during
+    /// [`Self::commit_push`] and [`Self::apply_compaction`] instead of
+    /// requiring callers to decode them inline first.
+    fn supports_staged_indexes(&self) -> bool {
+        false
+    }
+
+    /// Streams a repository's [`RepoGitSnapshot`] directly to shared object
+    /// storage at `snapshot_key` without crossing an RPC boundary.
+    ///
+    /// Returns `Ok(true)` when staged directly, or `Ok(false)` when callers
+    /// should fall back to [`Self::export_git_snapshot`] + `ObjectStore::put`.
+    async fn stage_git_snapshot_direct(
+        &self,
+        _repo: &RepoDid,
+        _snapshot_key: &str,
+    ) -> Result<bool, PortError> {
+        Ok(false)
+    }
 }
 
 #[cfg(test)]

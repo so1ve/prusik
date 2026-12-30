@@ -1493,6 +1493,7 @@ impl ComputeOffload for StubOffload {
                 delta_base: None,
             }],
             commits: Vec::new(),
+            index_key: None,
         })
     }
 
@@ -1531,6 +1532,7 @@ impl ComputeOffload for StubOffload {
                 }],
                 retire_pack_ids: vec!["offload-pack-1".into()],
                 retiring_at: UnixSeconds::new(1_780_000_900),
+                index_key: None,
             }),
         })
     }
@@ -1649,6 +1651,7 @@ fn inline_lsm_compaction_schedules_and_preserves_keep_refs() {
                     record_writes: Vec::new(),
                     at_commit: None,
                     outbox: None,
+                    index_key: None,
                 },
             )
             .await
@@ -1874,6 +1877,7 @@ fn streaming_receive_pack_enforces_auth_reserved_refs_cas_and_atomic_rollback() 
                         delta_base: None,
                     }],
                     commits: Vec::new(),
+                    index_key: None,
                 }),
                 unpack_error: None,
             },
@@ -1970,6 +1974,7 @@ fn streaming_receive_pack_enforces_auth_reserved_refs_cas_and_atomic_rollback() 
                         delta_base: None,
                     }],
                     commits: Vec::new(),
+                    index_key: None,
                 }),
                 unpack_error: None,
             },
@@ -3047,6 +3052,7 @@ fn git_lfs_orphan_gc_sweeps_unverified_and_unreferenced_objects_in_compaction() 
                     record_writes: Vec::new(),
                     at_commit: None,
                     outbox: None,
+                    index_key: None,
                 },
             )
             .await
@@ -3920,6 +3926,7 @@ fn large_repo_upload_pack_and_archive_return_compute_stream_and_execute_stateles
                     record_writes: Vec::new(),
                     at_commit: None,
                     outbox: None,
+                    index_key: None,
                 },
             )
             .await

@@ -469,6 +469,13 @@ async fn copy_local_repo_data(
     .await
 }
 
+struct ImportedPack {
+    meta: PackMeta,
+    objects: Vec<PackLocation>,
+    commits: Vec<CommitRow>,
+    index_key: Option<String>,
+}
+
 async fn apply_offloaded_sync_summary(
     svc: &KnotService,
     dest: &HostedRepo,
@@ -481,6 +488,7 @@ async fn apply_offloaded_sync_summary(
             .filter(|k| *k == canonical)
             .map(|_| canonical)
     });
+    let index_key = summary.pack.as_ref().and_then(|p| p.index_key.clone());
 
     let res = async {
         if summary.object_format != dest.object_format {
@@ -497,26 +505,16 @@ async fn apply_offloaded_sync_summary(
             .into_iter()
             .filter(|(name, _)| name.is_head() || name.is_tag())
             .collect();
-        let (pack_meta, objects, commits) = match summary.pack {
-            Some(p) => (
-                Some(active_pack_meta(
-                    svc,
-                    p.pack_id,
-                    p.byte_size,
-                    p.object_count,
-                    None,
-                )),
-                p.objects,
-                p.commits,
-            ),
-            None => (None, Vec::new(), Vec::new()),
-        };
+        let imported_pack = summary.pack.map(|p| ImportedPack {
+            meta: active_pack_meta(svc, p.pack_id, p.byte_size, p.object_count, None),
+            objects: p.objects,
+            commits: p.commits,
+            index_key: p.index_key,
+        });
         commit_imported_state(
             svc,
             dest,
-            pack_meta,
-            objects,
-            commits,
+            imported_pack,
             public_refs,
             summary.default_branch,
         )
@@ -524,11 +522,16 @@ async fn apply_offloaded_sync_summary(
     }
     .await;
 
+    let mut cleanup_keys = Vec::new();
+    if let Some(key) = index_key {
+        cleanup_keys.push(key);
+    }
     if res.is_err()
         && let Some(key) = remote_pack_key
     {
-        compute::delete_staged_objects_best_effort(svc, &dest.did, &[key]).await;
+        cleanup_keys.push(key);
     }
+    compute::delete_staged_objects_best_effort(svc, &dest.did, &cleanup_keys).await;
 
     res
 }
@@ -637,9 +640,12 @@ async fn install_imported_pack_and_refs(
     let res = commit_imported_state(
         svc,
         dest,
-        Some(pack_meta),
-        ingested.objects,
-        ingested.commits,
+        Some(ImportedPack {
+            meta: pack_meta,
+            objects: ingested.objects,
+            commits: ingested.commits,
+            index_key: None,
+        }),
         public_refs,
         default_branch,
     )
@@ -656,9 +662,7 @@ async fn install_imported_pack_and_refs(
 async fn commit_imported_state(
     svc: &KnotService,
     dest: &HostedRepo,
-    pack: Option<PackMeta>,
-    objects: Vec<PackLocation>,
-    commits: Vec<CommitRow>,
+    imported_pack: Option<ImportedPack>,
     public_refs: BTreeMap<RefName, Oid>,
     default_branch: Option<BranchName>,
 ) -> CoreResult<()> {
@@ -693,6 +697,11 @@ async fn commit_imported_state(
         refs: next_refs,
     };
 
+    let (pack, objects, commits, index_key) = match imported_pack {
+        Some(p) => (Some(p.meta), p.objects, p.commits, p.index_key),
+        None => (None, Vec::new(), Vec::new(), None),
+    };
+
     spaces::commit_refs_push_and_notify(
         svc,
         &dest.did,
@@ -704,6 +713,7 @@ async fn commit_imported_state(
             pack,
             objects,
             commits,
+            index_key,
         },
     )
     .await?;

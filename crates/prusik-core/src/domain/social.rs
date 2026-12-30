@@ -549,6 +549,7 @@ pub async fn submit_patch(
                         record_writes: writes,
                         at_commit: Some(prepared_commit.signed),
                         outbox: Some(prepared_commit.notify.outbox.clone()),
+                        index_key: None,
                     },
                 )
                 .await?;

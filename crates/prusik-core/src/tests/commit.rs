@@ -235,6 +235,7 @@ fn public_onboarding_emits_ordered_frames_and_pings_crawlers_via_xrpc() {
                 pack: None,
                 objects: Vec::new(),
                 commits: Vec::new(),
+                index_key: None,
             },
         )
         .await
@@ -325,6 +326,7 @@ fn private_commits_and_pushes_never_touch_public_firehose() {
                 pack: None,
                 objects: Vec::new(),
                 commits: Vec::new(),
+                index_key: None,
             },
         )
         .await

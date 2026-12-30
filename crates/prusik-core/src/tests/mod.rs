@@ -9,6 +9,7 @@ mod pds;
 mod social;
 mod space;
 mod ssh_gateway;
+mod staged_index;
 
 use bytes::Bytes;
 use futures::executor::block_on;
@@ -624,6 +625,7 @@ fn delete_repo_checks_pds_http_status_deletes_registry_meta_before_objects_and_c
             format!("lfs/{repo1_str}/l1"),
             format!("staging/packs/{repo1_str}/sp1.pack"),
             format!("staging/snapshots/{repo1_str}/snap1.json"),
+            format!("staging/indexes/{repo1_str}/idx1.ndjson"),
         ];
         for key in &seeded_keys {
             objects.insert(key, b"payload".as_slice());

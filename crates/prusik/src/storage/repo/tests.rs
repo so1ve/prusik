@@ -86,6 +86,7 @@ async fn concurrent_push_cas_allows_exactly_one_winner() {
                 record_writes: vec![],
                 at_commit: None,
                 outbox: None,
+                index_key: None,
             },
         )
         .await
@@ -118,6 +119,7 @@ async fn concurrent_push_cas_allows_exactly_one_winner() {
                 record_writes: vec![],
                 at_commit: None,
                 outbox: None,
+                index_key: None,
             },
         ),
         s2.commit_push(
@@ -137,6 +139,7 @@ async fn concurrent_push_cas_allows_exactly_one_winner() {
                 record_writes: vec![],
                 at_commit: None,
                 outbox: None,
+                index_key: None,
             },
         ),
     );
@@ -489,6 +492,7 @@ async fn commit_graph_social_standing_private_ops_pack_retirement_and_disk_reloa
                     attempts: 0,
                     next_retry_at_secs: 0,
                 }),
+                index_key: None,
             },
         )
         .await
@@ -773,6 +777,7 @@ async fn leases_import_handover_lfs_storage_and_atomic_compaction() {
                 record_writes: Vec::new(),
                 at_commit: None,
                 outbox: None,
+                index_key: None,
             },
         )
         .await
@@ -842,6 +847,7 @@ async fn leases_import_handover_lfs_storage_and_atomic_compaction() {
                 }],
                 retire_pack_ids: vec!["l0-a".into()],
                 retiring_at: UnixSeconds::new(1_700_000_900),
+                index_key: None,
             },
         )
         .await
@@ -1236,6 +1242,7 @@ async fn list_record_cids_and_list_pack_headers_omit_payload_blobs() {
                 record_writes: Vec::new(),
                 at_commit: None,
                 outbox: None,
+                index_key: None,
             },
         )
         .await
@@ -1262,6 +1269,7 @@ async fn list_record_cids_and_list_pack_headers_omit_payload_blobs() {
                 record_writes: Vec::new(),
                 at_commit: None,
                 outbox: None,
+                index_key: None,
             },
         )
         .await
@@ -1572,6 +1580,7 @@ async fn sqlite_prefetch_commit_graph_and_lookup_objects() {
                 record_writes: vec![],
                 at_commit: None,
                 outbox: None,
+                index_key: None,
             },
         )
         .await
@@ -1675,6 +1684,7 @@ async fn sqlite_prefetch_commit_graph_and_lookup_objects() {
                 record_writes: vec![],
                 at_commit: None,
                 outbox: None,
+                index_key: None,
             },
         )
         .await

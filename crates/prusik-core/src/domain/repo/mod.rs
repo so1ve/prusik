@@ -451,6 +451,7 @@ pub async fn delete_repo(
         format!("lfs/{}/", hosted.did),
         format!("staging/packs/{}/", hosted.did),
         format!("staging/snapshots/{}/", hosted.did),
+        format!("staging/indexes/{}/", hosted.did),
     ] {
         if let Err(err) = delete_object_prefix(svc, &prefix).await {
             tracing::warn!(
@@ -626,6 +627,7 @@ pub async fn set_default_branch(
             pack: None,
             objects: Vec::new(),
             commits: Vec::new(),
+            index_key: None,
         },
     )
     .await?;
@@ -686,6 +688,7 @@ pub async fn delete_branch(
             pack: None,
             objects: Vec::new(),
             commits: Vec::new(),
+            index_key: None,
         },
     )
     .await?;

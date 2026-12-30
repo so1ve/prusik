@@ -126,6 +126,7 @@ impl CompactedPack {
             new_objects: self.objects,
             retire_pack_ids: self.retire_pack_ids,
             retiring_at,
+            index_key: None,
         }
     }
 }
