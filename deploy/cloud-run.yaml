@@ -1,5 +1,5 @@
 # Google Cloud Run service manifest for the Prusik scale-to-zero compute
-# offload worker (`prusik-server`).
+# offload worker (`prusik compute`).
 #
 # Pairs with the Cloudflare edge Worker (`worker/cloudflare.config.ts`) via
 # `PRUSIK_COMPUTE_OFFLOAD_URL` for a $0/month low-traffic split deployment (Workers
@@ -10,8 +10,7 @@
 #     `POST /_internal/compute/{ingest-pack,receive-pack,compact,read,remote-sync}`
 #     backed by the same Cloudflare R2 bucket via its S3-compatible endpoint.
 #
-# Replace `<PROJECT_ID>`, `<REGION>`, `<CF_ACCOUNT_ID>`, and `knot.example.com`
-# before deploying with:
+# Replace `<PROJECT_ID>`, `<REGION>`, and `<CF_ACCOUNT_ID>` before deploying with:
 #   gcloud run services replace deploy/cloud-run.yaml --region=<REGION>
 apiVersion: serving.knative.dev/v1
 kind: Service
@@ -39,8 +38,9 @@ spec:
       timeoutSeconds: 300
       serviceAccountName: prusik-compute@<PROJECT_ID>.iam.gserviceaccount.com
       containers:
-        - name: prusik-server
-          image: <REGION>-docker.pkg.dev/<PROJECT_ID>/prusik/prusik-compute:latest
+        - name: prusik-compute
+          image: <REGION>-docker.pkg.dev/<PROJECT_ID>/prusik/prusik:latest
+          args: ["compute"]
           ports:
             - name: h2c
               containerPort: 8080
@@ -51,18 +51,8 @@ spec:
           env:
             - name: PRUSIK_LISTEN
               value: "0.0.0.0:8080"
-            - name: PRUSIK_HOSTNAME
-              value: "knot.example.com"
-            - name: PRUSIK_SERVICE_URL
-              value: "https://knot.example.com"
-            - name: PRUSIK_COMPUTE_ONLY
-              value: "true"
             - name: PRUSIK_DATA_DIR
               value: "/tmp/prusik-data"
-            - name: PRUSIK_PLC_URL
-              value: "https://plc.directory"
-            - name: PRUSIK_OBJECT_FORMAT
-              value: "sha256"
             - name: PRUSIK_LOG_JSON
               value: "true"
             - name: PRUSIK_MAX_BODY_BYTES

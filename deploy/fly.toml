@@ -1,4 +1,4 @@
-# Fly.io manifest for `prusik-ssh-gateway` (Tangled 1.0 SSH gateway).
+# Fly.io manifest for `prusik ssh-gateway` (Tangled 1.0 SSH gateway).
 #
 # Default configuration: **Topology B** (unified knot hostname -> Fly.io on
 # ports 22 + 80/443, proxying HTTPS + `subscribeRepos` WebSockets to the
@@ -7,7 +7,7 @@
 #
 # Required Fly secrets:
 #   fly secrets set \
-#     PRUSIK_UPSTREAM_URL="https://prusik-edge-containers.<subdomain>.workers.dev" \
+#     PRUSIK_UPSTREAM_URL="https://prusik-knot.<subdomain>.workers.dev" \
 #     PRUSIK_SSH_GATEWAY_SECRET="<same HMAC secret set on the Worker>" \
 #     PRUSIK_SSH_HOST_KEY_PEM="$(cat ssh_host_ed25519)"
 #
@@ -28,8 +28,10 @@ app = "prusik-ssh-gateway"
 primary_region = "nrt"
 
 [build]
-build-target = "ssh-gateway"
 dockerfile = "../Dockerfile"
+
+[processes]
+app = "ssh-gateway"
 
 [env]
 PRUSIK_HTTP_PROXY_LISTEN = "0.0.0.0:8080"
@@ -46,12 +48,14 @@ auto_stop_machines = "off"
 force_https = true
 internal_port = 8080
 min_machines_running = 1
+processes = ["app"]
 
 [[services]]
 auto_start_machines = true
 auto_stop_machines = "off"
 internal_port = 2222
 min_machines_running = 1
+processes = ["app"]
 protocol = "tcp"
 
 [[services.ports]]

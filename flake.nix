@@ -17,15 +17,14 @@
     }:
     let
       workspaceToml = fromTOML (builtins.readFile ./Cargo.toml);
-      serverToml = fromTOML (builtins.readFile ./crates/prusik-server/Cargo.toml);
-      gatewayToml = fromTOML (builtins.readFile ./crates/prusik-ssh-gateway/Cargo.toml);
+      crateToml = fromTOML (builtins.readFile ./crates/prusik/Cargo.toml);
       systems = [
         "x86_64-linux"
         "aarch64-linux"
       ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
-      mkPackage =
-        pkgs: cargoToml:
+      mkPrusik =
+        pkgs:
         let
           rustToolchain = (rust-overlay.lib.mkRustBin { } pkgs).fromRustupToolchainFile ./rust-toolchain.toml;
           rustPlatform = pkgs.makeRustPlatform {
@@ -34,7 +33,7 @@
           };
         in
         rustPlatform.buildRustPackage {
-          pname = cargoToml.package.name;
+          pname = crateToml.package.name;
           inherit (workspaceToml.workspace.package) version;
 
           src = pkgs.lib.fileset.toSource {
@@ -69,18 +68,18 @@
 
           cargoBuildFlags = [
             "--package"
-            cargoToml.package.name
+            crateToml.package.name
           ];
           cargoTestFlags = [
             "--package"
-            cargoToml.package.name
+            crateToml.package.name
           ];
 
           meta = {
-            inherit (cargoToml.package) description;
+            inherit (crateToml.package) description;
             homepage = workspaceToml.workspace.package.repository;
             license = pkgs.lib.licenses.mit;
-            mainProgram = cargoToml.package.name;
+            mainProgram = "prusik";
             platforms = pkgs.lib.platforms.linux;
           };
         };
@@ -90,11 +89,10 @@
         system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          prusik = mkPackage pkgs serverToml;
-          prusik-ssh-gateway = mkPackage pkgs gatewayToml;
+          prusik = mkPrusik pkgs;
         in
         {
-          inherit prusik prusik-ssh-gateway;
+          inherit prusik;
           default = prusik;
         }
       );
@@ -105,17 +103,11 @@
           prusikApp = {
             type = "app";
             program = nixpkgs.lib.getExe self.packages.${system}.prusik;
-            meta.description = serverToml.package.description;
-          };
-          gatewayApp = {
-            type = "app";
-            program = nixpkgs.lib.getExe self.packages.${system}.prusik-ssh-gateway;
-            meta.description = gatewayToml.package.description;
+            meta.description = crateToml.package.description;
           };
         in
         {
           prusik = prusikApp;
-          prusik-ssh-gateway = gatewayApp;
           default = prusikApp;
         }
       );
@@ -123,8 +115,7 @@
       formatter = forAllSystems (system: nixpkgs.legacyPackages.${system}.nixfmt-tree);
 
       overlays.default = final: _prev: {
-        prusik = mkPackage final serverToml;
-        prusik-ssh-gateway = mkPackage final gatewayToml;
+        prusik = mkPrusik final;
       };
     };
 }
