@@ -70,7 +70,7 @@ impl KnotService {
             );
         }
         CoreResponse::ok_json(&serde_json::json!({
-            "version": format!("knot {KNOT_VERSION}"),
+            "version": format!("prusik {KNOT_VERSION}"),
         }))
     }
 

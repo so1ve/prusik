@@ -6,7 +6,7 @@ What `--mode containers` configures:
 
 - Builds `ComputeContainer` from the single [`Dockerfile`](../../Dockerfile) as a SQLite Durable Object (`instanceType: "standard-1"`, `maxInstances: 4`, 5-minute idle timeout).
 - Sets `PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES` to `8388608` (8 MiB).
-- Starts each container with `entrypoint: ["/usr/local/bin/prusik", "compute"]` (health response `{"version":"knot ...","mode":"compute"}`) and omits `PRUSIK_SIGNING_KEY_HEX`.
+- Starts each container with `entrypoint: ["/usr/local/bin/prusik", "compute"]` (health response `{"version":"prusik ...","mode":"compute"}`) and omits `PRUSIK_SIGNING_KEY_HEX`.
 
 > **Note:** Both default mode and `--mode containers` deploy to the same Worker name (`prusik-knot`). Adding `--mode containers` later attaches `ComputeContainer` alongside existing `RepoDO`, `RegistryDO`, and `FirehoseDO` namespaces; removing `--mode containers` from a deployment that already provisioned `ComputeContainer` requires declaring a Durable Object deletion tombstone.
 

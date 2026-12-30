@@ -183,7 +183,7 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 async fn handle_compute_health() -> Response {
     json_ok_response(&serde_json::json!({
-        "version": format!("knot {KNOT_VERSION}"),
+        "version": format!("prusik {KNOT_VERSION}"),
         "mode": "compute",
     }))
 }

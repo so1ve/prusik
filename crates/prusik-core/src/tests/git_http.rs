@@ -64,6 +64,12 @@ fn identity_health_cors_and_single_use_jti_replay() {
             .handle_http(CoreRequest::get("/xrpc/_health"))
             .await;
         assert_eq!(health.status, StatusCode::OK);
+        assert!(
+            json_body(&health)["version"]
+                .as_str()
+                .unwrap()
+                .starts_with("prusik ")
+        );
 
         let desc = h
             .service

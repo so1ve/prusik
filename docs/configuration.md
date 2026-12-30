@@ -48,7 +48,7 @@ Every CLI flag on `prusik serve` can also be set via its `PRUSIK_*` environment 
 
 `prusik compute` runs a stateless compute offload worker for Cloudflare Workers on Cloudflare Containers, Google Cloud Run, or another external host:
 
-- Mounts only `GET /xrpc/_health` (returning `{"version":"knot ...","mode":"compute"}`) and `POST /_internal/compute/*`.
+- Mounts only `GET /xrpc/_health` (returning `{"version":"prusik ...","mode":"compute"}`) and `POST /_internal/compute/*`.
 - Requires a non-empty `--compute-secret` (`PRUSIK_COMPUTE_SECRET`); startup fails without it, and incoming compute calls authenticate with constant-time Bearer token checks.
 - Never loads or generates a signing key. Do not provide `PRUSIK_SIGNING_KEY_HEX` to compute instances.
 - Omits public knot routes, embedded SSH, Firehose WebSockets, SQLite knot and repo databases, and background outbox or compaction sweepers.

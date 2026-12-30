@@ -85,7 +85,7 @@ curl -fsS "${PRUSIK_SERVICE_URL}/.well-known/did.json"
 
 What each check confirms:
 
-- `/xrpc/_health` returns `{"version":"knot ..."}`, verifying that `PRUSIK_SIGNING_KEY_HEX` is set and `RegistryDO` is reachable.
+- `/xrpc/_health` returns `{"version":"prusik ..."}`, verifying that `PRUSIK_SIGNING_KEY_HEX` is set and `RegistryDO` is reachable.
 - `/xrpc/org.tangled.knot.describeKnot` returns your `did:web:<hostname>` and advertised capabilities.
 - `/.well-known/did.json` returns the W3C DID document derived from your signing key.
 

@@ -76,7 +76,7 @@ async fn compute_serves_health_and_compute_over_http1_and_h2c_without_signing_ke
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.version(), expected_version);
         let body: Value = resp.json().await.unwrap();
-        assert!(body["version"].as_str().unwrap().starts_with("knot "));
+        assert!(body["version"].as_str().unwrap().starts_with("prusik "));
         assert_eq!(body["mode"], "compute");
     }
 

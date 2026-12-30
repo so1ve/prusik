@@ -146,7 +146,7 @@ Because `pnpm --dir worker exec` runs inside `worker/`, pass `../prusik-data/cf-
 Check the health endpoint on Cloud Run and the health and identity endpoints on the Worker:
 
 ```bash
-# Cloud Run compute backend: expects {"version":"knot ...","mode":"compute"}
+# Cloud Run compute backend: expects {"version":"prusik ...","mode":"compute"}
 curl -fsS "${CLOUD_RUN_URL}/xrpc/_health"
 
 # Edge Worker: expects knot health, metadata, and DID document

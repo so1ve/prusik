@@ -67,7 +67,7 @@ describe("Cloudflare Worker + prusik-wasm E2E", () => {
     const healthResp = await SELF.fetch(`${TEST_BASE}/xrpc/_health`);
     expect(healthResp.status).toBe(200);
     const health = (await healthResp.json()) as { version: string };
-    expect(health.version).toMatch(/^knot /);
+    expect(health.version).toMatch(/^prusik /);
 
     const descResp = await SELF.fetch(`${TEST_BASE}/xrpc/org.tangled.knot.describeKnot`);
     expect(descResp.status).toBe(200);
