@@ -35,6 +35,22 @@ impl GitMetaReader for BridgePorts {
         })
     }
 
+    fn lookup_objects_with_bases<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+        oids: &'a [Oid],
+        max_depth: usize,
+    ) -> BoxFuture<'a, Result<Vec<PackLocation>, PortError>> {
+        Box::pin(async move {
+            self.call_repo(
+                repo,
+                "lookupObjectsWithBases",
+                &json!({ "oids": oids, "max_depth": max_depth }),
+            )
+            .await
+        })
+    }
+
     fn list_packs<'a>(
         &'a self,
         repo: &'a RepoDid,

@@ -1352,7 +1352,8 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Queue Guarantees",
       pack_offset: 12 + idx * 16,
       compressed_len: 16,
       uncompressed_len: 12,
-      delta_base: null,
+      // Build a 3-hop delta chain at 103 -> 102 -> 101 -> 100 (base).
+      delta_base: idx >= 1 && idx <= 3 ? hexOid(100 + idx - 1) : null,
     }));
 
     expect(
@@ -1419,6 +1420,34 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Queue Guarantees",
       expect(lookedUp.ok[79]?.oid).toBe(hexOid(179));
       expect(lookedUp.ok[80]).toBeNull();
       expect(lookedUp.ok[81]?.oid).toBe(hexOid(100));
+    }
+
+    // 2b. lookupObjectsWithBases resolves multi-hop delta chains in one RPC and honors max_depth.
+    const fullDeltaChain = parseEnvelope<Array<{ oid: string }>>(
+      await repoStub.rpc(
+        "lookupObjectsWithBases",
+        JSON.stringify({ oids: [hexOid(103), hexOid(9999)], max_depth: 10 }),
+      ),
+    );
+    expect("ok" in fullDeltaChain).toBe(true);
+    if ("ok" in fullDeltaChain) {
+      expect(fullDeltaChain.ok.map((o) => o.oid).sort()).toEqual([
+        hexOid(100),
+        hexOid(101),
+        hexOid(102),
+        hexOid(103),
+      ]);
+    }
+
+    const cappedDeltaChain = parseEnvelope<Array<{ oid: string }>>(
+      await repoStub.rpc(
+        "lookupObjectsWithBases",
+        JSON.stringify({ oids: [hexOid(103)], max_depth: 1 }),
+      ),
+    );
+    expect("ok" in cappedDeltaChain).toBe(true);
+    if ("ok" in cappedDeltaChain) {
+      expect(cappedDeltaChain.ok.map((o) => o.oid).sort()).toEqual([hexOid(102), hexOid(103)]);
     }
 
     // 3. RegistryDO persisted knot-wide lease_version: stable on reads, strictly monotonic on advance.

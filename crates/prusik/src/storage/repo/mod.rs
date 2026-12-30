@@ -609,6 +609,18 @@ impl GitMetaReader for SqliteRepoMetaStore {
         self.with_repo(repo, move |conn| git::lookup_objects(conn, &oids))
     }
 
+    fn lookup_objects_with_bases<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+        oids: &'a [Oid],
+        max_depth: usize,
+    ) -> BoxFuture<'a, Result<Vec<PackLocation>, PortError>> {
+        let oids = oids.to_vec();
+        self.with_repo(repo, move |conn| {
+            git::lookup_objects_with_bases(conn, &oids, max_depth)
+        })
+    }
+
     fn list_packs<'a>(
         &'a self,
         repo: &'a RepoDid,

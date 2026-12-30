@@ -119,6 +119,54 @@ pub trait GitMetaReader: MaybeSend + 'static {
         oids: &'a [Oid],
     ) -> BoxFuture<'a, Result<Vec<Option<PackLocation>>, PortError>>;
 
+    /// Resolves `oids` and their transitive `delta_base` chains (up to
+    /// `max_depth` delta hops) in a single round trip, returning every found
+    /// [`PackLocation`] deduplicated by OID.
+    ///
+    /// Storage backends should override this to chase `delta_base` pointers
+    /// locally inside SQLite instead of issuing one RPC per delta hop.
+    fn lookup_objects_with_bases<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+        oids: &'a [Oid],
+        max_depth: usize,
+    ) -> BoxFuture<'a, Result<Vec<PackLocation>, PortError>> {
+        Box::pin(async move {
+            use std::collections::HashMap;
+
+            if oids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut found: HashMap<Oid, PackLocation> = HashMap::new();
+            let mut frontier: Vec<Oid> = oids.to_vec();
+            frontier.sort_unstable();
+            frontier.dedup();
+
+            for depth in 0..=max_depth {
+                if frontier.is_empty() {
+                    break;
+                }
+                let batch = self.lookup_objects(repo, &frontier).await?;
+                let mut next = Vec::new();
+                for loc in batch.into_iter().flatten() {
+                    if depth < max_depth
+                        && let Some(base_oid) = loc.delta_base
+                        && !found.contains_key(&base_oid)
+                    {
+                        next.push(base_oid);
+                    }
+                    found.insert(loc.oid, loc);
+                }
+                next.sort_unstable();
+                next.dedup();
+                next.retain(|oid| !found.contains_key(oid));
+                frontier = next;
+            }
+
+            Ok(found.into_values().collect())
+        })
+    }
+
     fn list_packs<'a>(
         &'a self,
         repo: &'a RepoDid,

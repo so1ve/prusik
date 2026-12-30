@@ -9,10 +9,11 @@ use flate2::Compression;
 use flate2::write::{GzEncoder, ZlibEncoder};
 use prusik_git::{
     CompactionPolicy, DeepenSpec, FetchFilter, GitError, MAX_PKT_DATA, PackBuildRequest,
-    PackObjectReader, PktLine, RefClassification, RefStatus, RemoteProtocol, SidebandChannel,
-    UploadPackRequest, V2FetchResponseOpts, advertise_receive_pack, advertise_upload_pack_v1,
-    advertise_upload_pack_v2, ancestry_reaches, ancestry_reaches_with_reader, apply_delta,
-    build_pack, coalesce_ranges, compact_packs, compress_entry, discover_remote_refs, empty_pack,
+    PackObjectReader, PktLine, RawEntryKind, RefClassification, RefStatus, RemoteProtocol,
+    SidebandChannel, UploadPackRequest, V2FetchResponseOpts, advertise_receive_pack,
+    advertise_upload_pack_v1, advertise_upload_pack_v2, ancestry_reaches,
+    ancestry_reaches_with_reader, apply_delta, build_pack, coalesce_ranges, compact_packs,
+    compress_entry, decode_entry_header, discover_remote_refs, empty_pack,
     encode_copy_insert_delta, encode_entry_header, encode_ofs_delta_offset, fetch_remote_pack,
     format_ls_refs_response, format_receive_pack_report, format_v1_upload_pack_acks_only,
     format_v1_upload_pack_response, format_v2_error, format_v2_fetch_acks_only,
@@ -52,6 +53,7 @@ struct MemMetaState {
     get_commit_calls: usize,
     prefetch_commit_graph_calls: usize,
     lookup_objects_calls: usize,
+    lookup_objects_with_bases_calls: usize,
 }
 
 struct MemRepoMetaStore {
@@ -73,14 +75,16 @@ impl MemRepoMetaStore {
         s.get_commit_calls = 0;
         s.prefetch_commit_graph_calls = 0;
         s.lookup_objects_calls = 0;
+        s.lookup_objects_with_bases_calls = 0;
     }
 
-    fn counts(&self) -> (usize, usize, usize) {
+    fn counts(&self) -> (usize, usize, usize, usize) {
         let s = self.state.lock().unwrap();
         (
             s.get_commit_calls,
             s.prefetch_commit_graph_calls,
             s.lookup_objects_calls,
+            s.lookup_objects_with_bases_calls,
         )
     }
 
@@ -129,6 +133,47 @@ impl GitMetaReader for MemRepoMetaStore {
         s.lookup_objects_calls += 1;
         let found = oids.iter().map(|oid| s.objects.get(oid).cloned()).collect();
         Box::pin(async move { Ok(found) })
+    }
+
+    fn lookup_objects_with_bases<'a>(
+        &'a self,
+        _repo: &'a RepoDid,
+        oids: &'a [Oid],
+        max_depth: usize,
+    ) -> BoxFuture<'a, Result<Vec<PackLocation>, PortError>> {
+        use std::collections::HashSet;
+
+        let mut s = self.state.lock().unwrap();
+        s.lookup_objects_with_bases_calls += 1;
+        let mut found: HashMap<Oid, PackLocation> = HashMap::new();
+        let mut seen: HashSet<Oid> = HashSet::new();
+        let mut frontier: Vec<Oid> = Vec::new();
+        for &oid in oids {
+            if seen.insert(oid) {
+                frontier.push(oid);
+            }
+        }
+        for depth in 0..=max_depth {
+            if frontier.is_empty() {
+                break;
+            }
+            let mut next = Vec::new();
+            for oid in frontier {
+                let Some(loc) = s.objects.get(&oid).cloned() else {
+                    continue;
+                };
+                if depth < max_depth
+                    && let Some(base) = loc.delta_base
+                    && seen.insert(base)
+                {
+                    next.push(base);
+                }
+                found.insert(loc.oid, loc);
+            }
+            frontier = next;
+        }
+        let out: Vec<PackLocation> = found.into_values().collect();
+        Box::pin(async move { Ok(out) })
     }
 
     fn list_packs<'a>(
@@ -3533,7 +3578,7 @@ fn build_pack_prefetches_commit_graph_and_caches_small_remote_pack() {
         .unwrap();
         assert_eq!(built.object_count, 50);
 
-        let (get_commit_calls, prefetch_calls, _) = meta.counts();
+        let (get_commit_calls, prefetch_calls, ..) = meta.counts();
         assert_eq!(
             get_commit_calls, 0,
             "build_pack must not issue per-commit get_commit RPCs"
@@ -3543,9 +3588,225 @@ fn build_pack_prefetches_commit_graph_and_caches_small_remote_pack() {
             "build_pack must fetch the entire 10-commit chain in 1 prefetch_commit_graph call"
         );
 
-        // Depth 0 reads 1 range window; depth 1 promotes the small pack into
-        // the per-request whole-pack cache via 1 GET; depth 2 and pack emission
-        // hit the cache with 0 further ObjectStore calls.
+        // `build_pack` enables eager whole-pack caching for small remote packs:
+        // 1 GET total and 0 range reads across all tree depths and pack
+        // emission.
+        assert_eq!(objects.get_count(), 1);
+        assert_eq!(objects.range_read_count(), 0);
+    });
+}
+
+#[test]
+fn delta_chain_uses_single_rpc_and_build_pack_preserves_in_pack_ref_deltas() {
+    futures::executor::block_on(async {
+        let format = ObjectFormat::Sha1;
+        let repo = test_repo_did();
+        let meta = Arc::new(MemRepoMetaStore::new());
+        let objects = Arc::new(CountingObjectStore::new());
+
+        // Construct a remote pack with a 3-hop delta chain:
+        // base_blob <- OFS_DELTA d1 <- OFS_DELTA d2 <- REF_DELTA d3.
+        let base_data = b"The quick brown fox jumps over the lazy dog.\n".repeat(16);
+        let base_oid = compute_object_oid(format, ObjectKind::Blob, &base_data);
+
+        let mut d1_data = base_data.clone();
+        d1_data.extend_from_slice(b"delta hop 1\n");
+        let d1_oid = compute_object_oid(format, ObjectKind::Blob, &d1_data);
+        let d1_delta =
+            encode_copy_insert_delta(base_data.len(), 0, base_data.len(), b"delta hop 1\n");
+
+        let mut d2_data = d1_data.clone();
+        d2_data.extend_from_slice(b"delta hop 2\n");
+        let d2_oid = compute_object_oid(format, ObjectKind::Blob, &d2_data);
+        let d2_delta = encode_copy_insert_delta(d1_data.len(), 0, d1_data.len(), b"delta hop 2\n");
+
+        let mut d3_data = d2_data.clone();
+        d3_data.extend_from_slice(b"delta hop 3\n");
+        let d3_oid = compute_object_oid(format, ObjectKind::Blob, &d3_data);
+        let d3_delta = encode_copy_insert_delta(d2_data.len(), 0, d2_data.len(), b"delta hop 3\n");
+
+        let tree_base = make_tree(&[("100644", "base.txt", base_oid)]);
+        let tree_base_oid = compute_object_oid(format, ObjectKind::Tree, &tree_base);
+        let c1 = make_commit(tree_base_oid, &[], 1_700_000_100, "c1 base\n");
+        let c1_oid = compute_object_oid(format, ObjectKind::Commit, &c1);
+
+        let tree_tip = make_tree(&[
+            ("100644", "base.txt", base_oid),
+            ("100644", "d1.txt", d1_oid),
+            ("100644", "d2.txt", d2_oid),
+            ("100644", "d3.txt", d3_oid),
+        ]);
+        let tree_tip_oid = compute_object_oid(format, ObjectKind::Tree, &tree_tip);
+        let c2 = make_commit(tree_tip_oid, &[c1_oid], 1_700_000_200, "c2 deltas\n");
+        let c2_oid = compute_object_oid(format, ObjectKind::Commit, &c2);
+
+        let mut body = Vec::new();
+        let base_off = 12u64 + body.len() as u64;
+        compress_entry(ObjectKind::Blob, &base_data, &mut body).unwrap();
+
+        let d1_off = 12u64 + body.len() as u64;
+        encode_entry_header(6, d1_delta.len() as u64, &mut body);
+        encode_ofs_delta_offset(d1_off - base_off, &mut body);
+        body.extend_from_slice(&zlib_compress(&d1_delta));
+
+        let d2_off = 12u64 + body.len() as u64;
+        encode_entry_header(6, d2_delta.len() as u64, &mut body);
+        encode_ofs_delta_offset(d2_off - d1_off, &mut body);
+        body.extend_from_slice(&zlib_compress(&d2_delta));
+
+        encode_entry_header(7, d3_delta.len() as u64, &mut body);
+        body.extend_from_slice(d2_oid.as_bytes());
+        body.extend_from_slice(&zlib_compress(&d3_delta));
+
+        compress_entry(ObjectKind::Tree, &tree_base, &mut body).unwrap();
+        compress_entry(ObjectKind::Commit, &c1, &mut body).unwrap();
+        compress_entry(ObjectKind::Tree, &tree_tip, &mut body).unwrap();
+        compress_entry(ObjectKind::Commit, &c2, &mut body).unwrap();
+
+        let raw_pack = finalize_pack(format, 8, &body);
+        let ingested = ingest_pack(
+            &raw_pack,
+            "delta-remote",
+            format,
+            PackLimits::native_default(),
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+        store_ingested_pack(&repo, "delta-remote", &ingested, &meta, &objects, false);
+
+        // 1. Single-object read resolves the full 3-hop delta chain in ONE
+        //    `lookup_objects_with_bases` RPC and uses range read (not whole
+        //    GET).
+        let single_reader = PackObjectReader::new(
+            repo.clone(),
+            format,
+            Arc::clone(&meta) as Arc<dyn GitMetaReader>,
+            Arc::clone(&objects) as Arc<dyn ObjectStore>,
+            PackLimits::native_default(),
+        );
+        meta.reset_counts();
+        objects.reset_counts();
+        let (kind, got_d3) = single_reader
+            .read(&d3_oid, PackLimits::native_default().max_object_bytes)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kind, ObjectKind::Blob);
+        assert_eq!(got_d3.as_ref(), d3_data.as_slice());
+        let (_, _, lookup_calls, with_bases_calls) = meta.counts();
+        assert_eq!(lookup_calls, 1, "header() performs 1 lookup_objects call");
+        assert_eq!(
+            with_bases_calls, 1,
+            "entire 3-hop delta chain resolves in 1 lookup_objects_with_bases RPC"
+        );
         assert_eq!(objects.range_read_count(), 1);
+        assert_eq!(objects.get_count(), 0);
+
+        // 2. Full-clone `build_pack` uses eager whole-pack cache (1 GET, 0
+        //    range reads), preserves all 3 in-pack deltas as REF_DELTA without
+        //    recompression, and produces a valid self-contained packfile.
+        let full_reader = PackObjectReader::new(
+            repo.clone(),
+            format,
+            Arc::clone(&meta) as Arc<dyn GitMetaReader>,
+            Arc::clone(&objects) as Arc<dyn ObjectStore>,
+            PackLimits::native_default(),
+        );
+        meta.reset_counts();
+        objects.reset_counts();
+        let full_pack = build_pack(
+            &full_reader,
+            &PackBuildRequest {
+                wants: vec![c2_oid],
+                ..PackBuildRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(full_pack.object_count, 8);
+        assert_eq!(objects.get_count(), 1);
+        assert_eq!(objects.range_read_count(), 0);
+        // Zero `lookup_objects_with_bases` needed for delta blobs because all
+        // 3 deltas stay raw REF_DELTA (trees use 1 call total).
+        let (_, prefetch_calls, _, with_bases_calls) = meta.counts();
+        assert_eq!(prefetch_calls, 1);
+        assert_eq!(
+            with_bases_calls, 1,
+            "only root trees call read_batch; in-pack delta blobs emit directly without read_batch"
+        );
+
+        // Scan emitted PACK v2 entry headers to confirm REF_DELTA preservation.
+        let mut pos = 12usize;
+        let payload_end = full_pack.pack_bytes.len() - format.hash_len();
+        let mut ref_delta_count = 0usize;
+        let mut ofs_delta_count = 0usize;
+        let mut base_count = 0usize;
+        let mut inflated_total = 0u64;
+        for _ in 0..full_pack.object_count {
+            let (entry_kind, declared, hdr_len) =
+                decode_entry_header(&full_pack.pack_bytes[pos..payload_end], format).unwrap();
+            match entry_kind {
+                RawEntryKind::Base(_) => base_count += 1,
+                RawEntryKind::RefDelta { .. } => ref_delta_count += 1,
+                RawEntryKind::OfsDelta { .. } => ofs_delta_count += 1,
+            }
+            let (_, consumed) = prusik_git::inflate_bounded(
+                &full_pack.pack_bytes[pos + hdr_len..payload_end],
+                declared,
+                PackLimits::native_default(),
+                &mut inflated_total,
+            )
+            .unwrap();
+            pos += hdr_len + consumed;
+        }
+        assert_eq!(pos, payload_end);
+        assert_eq!(ofs_delta_count, 0);
+        assert_eq!(ref_delta_count, 3, "d1, d2, d3 must emit as REF_DELTA");
+        assert_eq!(
+            base_count, 5,
+            "base blob + 2 trees + 2 commits emit as base"
+        );
+
+        // Re-ingest emitted pack standalone (no external bases) to verify it is
+        // 100% self-contained and reconstructs every exact blob byte-for-byte.
+        let unpacked =
+            unpack_pack(&full_pack.pack_bytes, format, PackLimits::native_default()).unwrap();
+        let by_oid: HashMap<Oid, Bytes> = unpacked.into_iter().map(|u| (u.oid, u.data)).collect();
+        assert_eq!(by_oid[&base_oid].as_ref(), base_data.as_slice());
+        assert_eq!(by_oid[&d1_oid].as_ref(), d1_data.as_slice());
+        assert_eq!(by_oid[&d2_oid].as_ref(), d2_data.as_slice());
+        assert_eq!(by_oid[&d3_oid].as_ref(), d3_data.as_slice());
+
+        // 3. Incremental fetch with `haves: [c1_oid]` excludes `base_blob`:
+        //    `d1` (whose base is excluded) must be reconstructed as a full Base
+        //    object while `d2` and `d3` (whose bases `d1` and `d2` ARE in the
+        //    incremental pack) still emit as REF_DELTA and unpack standalone!
+        let inc_reader = PackObjectReader::new(
+            repo.clone(),
+            format,
+            Arc::clone(&meta) as Arc<dyn GitMetaReader>,
+            Arc::clone(&objects) as Arc<dyn ObjectStore>,
+            PackLimits::native_default(),
+        );
+        let inc_pack = build_pack(
+            &inc_reader,
+            &PackBuildRequest {
+                wants: vec![c2_oid],
+                haves: vec![c1_oid],
+                ..PackBuildRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(inc_pack.object_count, 5); // c2, tree_tip, d1, d2, d3
+        let inc_unpacked =
+            unpack_pack(&inc_pack.pack_bytes, format, PackLimits::native_default()).unwrap();
+        let inc_by_oid: HashMap<Oid, Bytes> =
+            inc_unpacked.into_iter().map(|u| (u.oid, u.data)).collect();
+        assert_eq!(inc_by_oid[&d1_oid].as_ref(), d1_data.as_slice());
+        assert_eq!(inc_by_oid[&d2_oid].as_ref(), d2_data.as_slice());
+        assert_eq!(inc_by_oid[&d3_oid].as_ref(), d3_data.as_slice());
     });
 }

@@ -1606,3 +1606,139 @@ async fn schema_migrations_upgrades_legacy_tables_and_tracks_versions() {
         "failed migration must roll back atomically"
     );
 }
+
+#[tokio::test]
+async fn sqlite_prefetch_commit_graph_and_lookup_objects_with_bases() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteRepoMetaStore::open(dir.path()).unwrap();
+    let repo = sample_repo("did:plc:sqlitebatch0000000001");
+    store.create_repo(repo.clone()).await.unwrap();
+
+    let oid_n = |n: u8| Oid::from_bytes(&[n; 20]).unwrap();
+    let tree_oid = oid_n(0xaa);
+    let commits: Vec<CommitRow> = (1..=5u8)
+        .map(|i| CommitRow {
+            oid: oid_n(i),
+            tree_oid,
+            parents: if i == 1 { vec![] } else { vec![oid_n(i - 1)] },
+            author_time: 1_700_000_000 + i64::from(i) * 10,
+            committer_time: 1_700_000_000 + i64::from(i) * 10,
+            author_line: "Alice <alice@example.test>".into(),
+            summary: format!("commit {i}"),
+        })
+        .collect();
+
+    // 3-hop delta chain: 0x33 -> 0x32 -> 0x31 -> 0x30 (base)
+    let objects = vec![
+        PackLocation {
+            oid: oid_n(0x30),
+            kind: ObjectKind::Blob,
+            pack_id: "p1".into(),
+            pack_offset: 12,
+            compressed_len: 20,
+            uncompressed_len: 30,
+            delta_base: None,
+        },
+        PackLocation {
+            oid: oid_n(0x31),
+            kind: ObjectKind::Blob,
+            pack_id: "p1".into(),
+            pack_offset: 32,
+            compressed_len: 16,
+            uncompressed_len: 34,
+            delta_base: Some(oid_n(0x30)),
+        },
+        PackLocation {
+            oid: oid_n(0x32),
+            kind: ObjectKind::Blob,
+            pack_id: "p1".into(),
+            pack_offset: 48,
+            compressed_len: 16,
+            uncompressed_len: 38,
+            delta_base: Some(oid_n(0x31)),
+        },
+        PackLocation {
+            oid: oid_n(0x33),
+            kind: ObjectKind::Blob,
+            pack_id: "p1".into(),
+            pack_offset: 64,
+            compressed_len: 16,
+            uncompressed_len: 42,
+            delta_base: Some(oid_n(0x32)),
+        },
+    ];
+
+    store
+        .commit_push(
+            &repo.did,
+            PushCommitTx {
+                ref_updates: vec![RefUpdate {
+                    name: RefName::new("refs/heads/main").unwrap(),
+                    transition: RefTransition::Create { new: oid_n(5) },
+                }],
+                new_default_branch: None,
+                pack: Some(PackMeta {
+                    pack_id: "p1".into(),
+                    level: 0,
+                    byte_size: 256,
+                    object_count: 4,
+                    inline_bytes: None,
+                    state: PackState::Active,
+                    created_at_secs: 1_700_000_100,
+                }),
+                objects,
+                commits,
+                record_writes: vec![],
+                at_commit: None,
+                outbox: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // 1. `prefetch_commit_graph` walks the full chain and honors `stop_at` and
+    //    `limit`.
+    let full = store
+        .prefetch_commit_graph(&repo.did, &[oid_n(5)], &[], 100)
+        .await
+        .unwrap();
+    let full_oids: Vec<Oid> = full.into_iter().map(|c| c.oid).collect();
+    assert_eq!(
+        full_oids,
+        vec![oid_n(5), oid_n(4), oid_n(3), oid_n(2), oid_n(1)]
+    );
+
+    let stopped = store
+        .prefetch_commit_graph(&repo.did, &[oid_n(5)], &[oid_n(3)], 100)
+        .await
+        .unwrap();
+    let stopped_oids: Vec<Oid> = stopped.into_iter().map(|c| c.oid).collect();
+    assert_eq!(stopped_oids, vec![oid_n(5), oid_n(4), oid_n(3)]);
+
+    let capped = store
+        .prefetch_commit_graph(&repo.did, &[oid_n(5)], &[], 2)
+        .await
+        .unwrap();
+    assert_eq!(capped.len(), 2);
+
+    // 2. `lookup_objects_with_bases` follows transitive `delta_base` chains and
+    //    honors `max_depth` while ignoring missing OIDs.
+    let chain = store
+        .lookup_objects_with_bases(&repo.did, &[oid_n(0x33), oid_n(0xff)], 10)
+        .await
+        .unwrap();
+    let mut chain_oids: Vec<Oid> = chain.into_iter().map(|l| l.oid).collect();
+    chain_oids.sort_unstable();
+    assert_eq!(
+        chain_oids,
+        vec![oid_n(0x30), oid_n(0x31), oid_n(0x32), oid_n(0x33)]
+    );
+
+    let depth_capped = store
+        .lookup_objects_with_bases(&repo.did, &[oid_n(0x33)], 1)
+        .await
+        .unwrap();
+    let mut capped_oids: Vec<Oid> = depth_capped.into_iter().map(|l| l.oid).collect();
+    capped_oids.sort_unstable();
+    assert_eq!(capped_oids, vec![oid_n(0x32), oid_n(0x33)]);
+}

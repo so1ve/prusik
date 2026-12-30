@@ -69,11 +69,13 @@ pub fn coalesce_ranges(ranges: &[Range<u64>], max_gap: u64, max_span: u64) -> Ve
 
 struct PackCache {
     loaded: bool,
+    eager_whole_pack: bool,
     inline_packs: HashMap<String, Bytes>,
     remote_pack_sizes: HashMap<String, u64>,
     remote_pack_hits: HashMap<String, u32>,
     cached_remote_packs: HashMap<String, Bytes>,
     cached_remote_bytes: u64,
+    locations: HashMap<Oid, PackLocation>,
 }
 
 fn inflate_and_apply_delta(
@@ -157,13 +159,26 @@ impl PackObjectReader {
             max_coalesce_span_bytes: DEFAULT_MAX_COALESCE_SPAN_BYTES,
             cache: Mutex::new(PackCache {
                 loaded: false,
+                eager_whole_pack: false,
                 inline_packs: HashMap::new(),
                 remote_pack_sizes: HashMap::new(),
                 remote_pack_hits: HashMap::new(),
                 cached_remote_packs: HashMap::new(),
                 cached_remote_bytes: 0,
+                locations: HashMap::new(),
             }),
         }
+    }
+
+    /// Hints that this reader will scan many objects across packs (e.g.
+    /// `build_pack`), promoting small remote packfiles into the per-reader
+    /// cache on first access instead of issuing an initial range read first.
+    pub fn prefer_whole_pack_cache(&self) {
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.eager_whole_pack = true;
     }
 
     pub fn with_coalescing(mut self, max_gap_bytes: u64, max_span_bytes: u64) -> Self {
@@ -192,10 +207,144 @@ impl PackObjectReader {
         self.limits
     }
 
+    /// Resolves [`PackLocation`]s for `oids`, reusing per-reader cached
+    /// locations and querying `self.meta` only for uncached OIDs.
+    pub async fn lookup_locations(
+        &self,
+        oids: &[Oid],
+    ) -> Result<Vec<Option<PackLocation>>, GitError> {
+        if oids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let missing: Vec<Oid> = {
+            let guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut missing = Vec::new();
+            for &oid in oids {
+                if !guard.locations.contains_key(&oid) {
+                    missing.push(oid);
+                }
+            }
+            missing.sort_unstable();
+            missing.dedup();
+            missing
+        };
+
+        if !missing.is_empty() {
+            let found = self.meta.lookup_objects(&self.repo, &missing).await?;
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for loc in found.into_iter().flatten() {
+                guard.locations.insert(loc.oid, loc);
+            }
+        }
+
+        let guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(oids
+            .iter()
+            .map(|oid| guard.locations.get(oid).cloned())
+            .collect())
+    }
+
+    async fn resolve_locations_with_bases(
+        &self,
+        oids: &[Oid],
+        limits: PackLimits,
+    ) -> Result<HashMap<Oid, PackLocation>, GitError> {
+        let mut unique_oids: Vec<Oid> = oids.to_vec();
+        unique_oids.sort_unstable();
+        unique_oids.dedup();
+
+        // Phase 1: Walk any already-cached locations locally to find uncached
+        // OIDs or uncached delta bases.
+        let missing: Vec<Oid> = {
+            let guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut visited: HashSet<Oid> = HashSet::new();
+            let mut stack: Vec<Oid> = unique_oids.clone();
+            let mut missing = Vec::new();
+            while let Some(oid) = stack.pop() {
+                if !visited.insert(oid) {
+                    continue;
+                }
+                if let Some(loc) = guard.locations.get(&oid) {
+                    if let Some(base) = loc.delta_base
+                        && !visited.contains(&base)
+                    {
+                        stack.push(base);
+                    }
+                } else {
+                    missing.push(oid);
+                }
+            }
+            missing.sort_unstable();
+            missing.dedup();
+            missing
+        };
+
+        // Phase 2: Fetch every missing OID and its transitive `delta_base`
+        // chain in one metadata round trip.
+        if !missing.is_empty() {
+            let fetched = self
+                .meta
+                .lookup_objects_with_bases(&self.repo, &missing, limits.max_delta_depth)
+                .await?;
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for loc in fetched {
+                guard.locations.insert(loc.oid, loc);
+            }
+        }
+
+        // Phase 3: Collect the transitive location closure for `unique_oids`
+        // while enforcing `limits.max_delta_depth`.
+        let guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut locations: HashMap<Oid, PackLocation> = HashMap::new();
+        let mut frontier: Vec<Oid> = unique_oids;
+        let mut depth = 0usize;
+        while !frontier.is_empty() {
+            limits.check_delta_depth(depth)?;
+            let mut next = Vec::new();
+            for oid in frontier {
+                if let Some(loc) = guard.locations.get(&oid) {
+                    if let Some(base) = loc.delta_base
+                        && !locations.contains_key(&base)
+                    {
+                        next.push(base);
+                    }
+                    locations.insert(oid, loc.clone());
+                }
+            }
+            next.sort_unstable();
+            next.dedup();
+            next.retain(|oid| !locations.contains_key(oid));
+            frontier = next;
+            if !frontier.is_empty() {
+                depth += 1;
+            }
+        }
+
+        Ok(locations)
+    }
+
     /// Returns `(kind, uncompressed_size)` from the metadata index without
     /// touching object storage.
     pub async fn header(&self, oid: &Oid) -> Result<Option<(ObjectKind, u64)>, GitError> {
-        let locs = self.meta.lookup_objects(&self.repo, &[*oid]).await?;
+        let locs = self.lookup_locations(&[*oid]).await?;
         Ok(locs
             .into_iter()
             .next()
@@ -308,33 +457,8 @@ impl PackObjectReader {
         }
 
         // Step 1: Resolve all requested OIDs and their transitive `delta_base`
-        // chains from metadata.
-        let mut locations: HashMap<Oid, PackLocation> = HashMap::new();
-        let mut frontier: Vec<Oid> = oids.to_vec();
-        frontier.sort_unstable();
-        frontier.dedup();
-
-        let mut depth = 0usize;
-        while !frontier.is_empty() {
-            limits.check_delta_depth(depth)?;
-            let found = self.meta.lookup_objects(&self.repo, &frontier).await?;
-            let mut next_frontier = Vec::new();
-            for loc in found.into_iter().flatten() {
-                if let Some(base_oid) = loc.delta_base
-                    && !locations.contains_key(&base_oid)
-                {
-                    next_frontier.push(base_oid);
-                }
-                locations.insert(loc.oid, loc);
-            }
-            next_frontier.sort_unstable();
-            next_frontier.dedup();
-            next_frontier.retain(|oid| !locations.contains_key(oid));
-            frontier = next_frontier;
-            if !frontier.is_empty() {
-                depth += 1;
-            }
-        }
+        // chains from per-reader cache + a single metadata round trip.
+        let mut locations = self.resolve_locations_with_bases(oids, limits).await?;
 
         if locations.is_empty() {
             return Ok(HashMap::new());
@@ -466,10 +590,7 @@ impl PackObjectReader {
             if !extra_oid_lookups.is_empty() {
                 extra_oid_lookups.sort_unstable();
                 extra_oid_lookups.dedup();
-                let found = self
-                    .meta
-                    .lookup_objects(&self.repo, &extra_oid_lookups)
-                    .await?;
+                let found = self.lookup_locations(&extra_oid_lookups).await?;
                 let mut added_locs = Vec::new();
                 for (oid, maybe_loc) in extra_oid_lookups.into_iter().zip(found) {
                     let Some(loc) = maybe_loc else {
@@ -656,7 +777,7 @@ impl PackObjectReader {
         let prior_hits = *hits;
         *hits = hits.saturating_add(1);
 
-        if window_count < 2 && prior_hits == 0 {
+        if !guard.eager_whole_pack && window_count < 2 && prior_hits == 0 {
             return false;
         }
         let Some(&pack_size) = guard.remote_pack_sizes.get(pack_id) else {

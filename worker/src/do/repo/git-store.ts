@@ -479,22 +479,13 @@ export function applyGitPush(
 // Cloudflare DO SQLite caps bound parameters at 100 per statement.
 const SQL_IN_CHUNK_SIZE = 64;
 
-export function lookupObjects(sql: SqlStorage, oids: readonly string[]): (PackLocationDto | null)[] {
-  if (oids.length === 0) {
-    return [];
-  }
-  const uniqueOids: string[] = [];
-  const seen = new Set<string>();
-  for (const oid of oids) {
-    if (!seen.has(oid)) {
-      seen.add(oid);
-      uniqueOids.push(oid);
-    }
-  }
-
+function queryObjectsChunked(
+  sql: SqlStorage,
+  oids: readonly string[],
+): Map<string, PackLocationDto> {
   const found = new Map<string, PackLocationDto>();
-  for (let i = 0; i < uniqueOids.length; i += SQL_IN_CHUNK_SIZE) {
-    const chunk = uniqueOids.slice(i, i + SQL_IN_CHUNK_SIZE);
+  for (let i = 0; i < oids.length; i += SQL_IN_CHUNK_SIZE) {
+    const chunk = oids.slice(i, i + SQL_IN_CHUNK_SIZE);
     const placeholders = chunk.map(() => "?").join(", ");
     const params = chunk.map((hex) => toSqlBlob(hexToBytes(hex)));
     const rows = sql
@@ -508,8 +499,59 @@ export function lookupObjects(sql: SqlStorage, oids: readonly string[]): (PackLo
       found.set(hex, decodePackLocation(hex, row));
     }
   }
+  return found;
+}
 
+export function lookupObjects(sql: SqlStorage, oids: readonly string[]): (PackLocationDto | null)[] {
+  if (oids.length === 0) {
+    return [];
+  }
+  const uniqueOids: string[] = [];
+  const seen = new Set<string>();
+  for (const oid of oids) {
+    if (!seen.has(oid)) {
+      seen.add(oid);
+      uniqueOids.push(oid);
+    }
+  }
+
+  const found = queryObjectsChunked(sql, uniqueOids);
   return oids.map((oidHex) => found.get(oidHex) ?? null);
+}
+
+export function lookupObjectsWithBases(
+  sql: SqlStorage,
+  oids: readonly string[],
+  maxDepth: number,
+): PackLocationDto[] {
+  if (oids.length === 0) {
+    return [];
+  }
+  const depthCap = Math.max(0, Math.floor(maxDepth));
+  const seen = new Set<string>();
+  let frontier: string[] = [];
+  for (const oid of oids) {
+    if (!seen.has(oid)) {
+      seen.add(oid);
+      frontier.push(oid);
+    }
+  }
+
+  const out = new Map<string, PackLocationDto>();
+  for (let depth = 0; depth <= depthCap && frontier.length > 0; depth++) {
+    const batch = queryObjectsChunked(sql, frontier);
+    const next: string[] = [];
+    for (const [hex, loc] of batch) {
+      out.set(hex, loc);
+      if (depth < depthCap && loc.delta_base !== null && !seen.has(loc.delta_base)) {
+        seen.add(loc.delta_base);
+        next.push(loc.delta_base);
+      }
+    }
+    frontier = next;
+  }
+
+  return Array.from(out.values());
 }
 
 export function getCommit(sql: SqlStorage, oidBytes: Uint8Array): CommitRowDto | null {

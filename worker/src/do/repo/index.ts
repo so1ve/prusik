@@ -50,6 +50,7 @@ import {
   loadPacks,
   loadRefSnapshot,
   lookupObjects,
+  lookupObjectsWithBases,
   prefetchCommitGraph,
   queryCommits,
   recordLfsObject,
@@ -194,6 +195,11 @@ export class RepoDO extends DurableObject<Env> {
         case "lookupObjects":
           this.requireRepoMeta();
           return okJson(lookupObjects(sql, (payload as { oids: string[] }).oids));
+        case "lookupObjectsWithBases": {
+          this.requireRepoMeta();
+          const p = payload as { oids: string[]; max_depth: number };
+          return okJson(lookupObjectsWithBases(sql, p.oids, p.max_depth));
+        }
         case "listPacks":
           this.requireRepoMeta();
           return okJson(loadPacks(sql));

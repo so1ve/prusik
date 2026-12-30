@@ -1465,6 +1465,28 @@ fn tangled_interop_indexer_allow_blocks_require_listening_and_legacy_fallback() 
             .await;
         assert_eq!(deaf_resp.status, StatusCode::BAD_REQUEST);
 
+        let v_before_create_tok = h.jwt(
+            &mirror_signer,
+            &mirror_acc,
+            h.service.knot_id().as_str(),
+            "org.tangled.space.listSpaces",
+            "ig-ls-before-create",
+        );
+        let v_before_create_resp = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.space.listSpaces").with_header(
+                    header::AUTHORIZATION,
+                    &format!("Bearer {v_before_create_tok}"),
+                ),
+            )
+            .await;
+        assert_eq!(v_before_create_resp.status, StatusCode::OK);
+        let v_before_create = serde_json::from_slice::<Value>(body_bytes(&v_before_create_resp))
+            .unwrap()["version"]
+            .as_u64()
+            .unwrap();
+
         // 2. Collaborator creates allow entry for `extra_did` WITHOUT
         //    `listSpaces`.
         let extra_tok = h.jwt(
@@ -1504,6 +1526,32 @@ fn tangled_interop_indexer_allow_blocks_require_listening_and_legacy_fallback() 
             .as_str()
             .unwrap()
             .to_owned();
+
+        let v_after_create_tok = h.jwt(
+            &mirror_signer,
+            &mirror_acc,
+            h.service.knot_id().as_str(),
+            "org.tangled.space.listSpaces",
+            "ig-ls-after-create",
+        );
+        let v_after_create_resp = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.space.listSpaces").with_header(
+                    header::AUTHORIZATION,
+                    &format!("Bearer {v_after_create_tok}"),
+                ),
+            )
+            .await;
+        assert_eq!(v_after_create_resp.status, StatusCode::OK);
+        let v_after_create = serde_json::from_slice::<Value>(body_bytes(&v_after_create_resp))
+            .unwrap()["version"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            v_after_create > v_before_create,
+            "createRecord on org.tangled.space.indexer.allow must advance knot lease_version ({v_after_create} <= {v_before_create})"
+        );
 
         // Refresh leases for all allowed indexers -> both mirror & extra get
         // leases.
@@ -1587,8 +1635,32 @@ fn tangled_interop_indexer_allow_blocks_require_listening_and_legacy_fallback() 
             .await;
         assert_eq!(put_deaf.status, StatusCode::BAD_REQUEST);
 
+        // Capture persisted lease_version right before modifying
+        // `indexer.allow`.
+        let v_before_allow_tok = h.jwt(
+            &mirror_signer,
+            &mirror_acc,
+            h.service.knot_id().as_str(),
+            "org.tangled.space.listSpaces",
+            "ig-ls-before-allow",
+        );
+        let v_before_allow_resp = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.space.listSpaces").with_header(
+                    header::AUTHORIZATION,
+                    &format!("Bearer {v_before_allow_tok}"),
+                ),
+            )
+            .await;
+        assert_eq!(v_before_allow_resp.status, StatusCode::OK);
+        let v_before_allow = serde_json::from_slice::<Value>(body_bytes(&v_before_allow_resp))
+            .unwrap()["version"]
+            .as_u64()
+            .unwrap();
+
         // Restore #tangled_indexer -> putRecord succeeds and listSpaces now
-        // includes repo.
+        // includes repo and advances knot-wide lease_version.
         register_indexer_doc(extra_did.as_str(), &extra_signer, true);
         let put_ok_tok = h.jwt(
             &h.alice_signer,
@@ -1637,6 +1709,32 @@ fn tangled_interop_indexer_allow_blocks_require_listening_and_legacy_fallback() 
         assert_eq!(
             serde_json::from_slice::<Value>(body_bytes(&extra_ls2)).unwrap()["spaces"][0]["uri"],
             priv_did_str
+        );
+
+        let v_after_allow_tok = h.jwt(
+            &mirror_signer,
+            &mirror_acc,
+            h.service.knot_id().as_str(),
+            "org.tangled.space.listSpaces",
+            "ig-ls-after-allow",
+        );
+        let v_after_allow_resp = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.space.listSpaces").with_header(
+                    header::AUTHORIZATION,
+                    &format!("Bearer {v_after_allow_tok}"),
+                ),
+            )
+            .await;
+        assert_eq!(v_after_allow_resp.status, StatusCode::OK);
+        let v_after_allow = serde_json::from_slice::<Value>(body_bytes(&v_after_allow_resp))
+            .unwrap()["version"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            v_after_allow > v_before_allow,
+            "putRecord on org.tangled.space.indexer.allow must advance knot lease_version ({v_after_allow} <= {v_before_allow})"
         );
 
         // 3. Block trusted `mirror_did` via putRecord on blocks/self ->
@@ -1724,11 +1822,12 @@ fn tangled_interop_indexer_allow_blocks_require_listening_and_legacy_fallback() 
             )
             .await;
         assert_eq!(mirror_ls.status, StatusCode::OK);
+        let mirror_ls_json = serde_json::from_slice::<Value>(body_bytes(&mirror_ls)).unwrap();
+        assert!(mirror_ls_json["spaces"].as_array().unwrap().is_empty());
+        let v_after_block = mirror_ls_json["version"].as_u64().unwrap();
         assert!(
-            serde_json::from_slice::<Value>(body_bytes(&mirror_ls)).unwrap()["spaces"]
-                .as_array()
-                .unwrap()
-                .is_empty()
+            v_after_block > v_after_allow,
+            "putRecord on org.tangled.space.indexer.blocks must advance knot lease_version ({v_after_block} <= {v_after_allow})"
         );
 
         let rl_blocked_tok = h.jwt(

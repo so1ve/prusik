@@ -23,6 +23,7 @@ struct StoredObject {
 /// workspace.
 pub struct MemObjectStore {
     items: Mutex<BTreeMap<String, StoredObject>>,
+    gets: AtomicUsize,
     range_reads: AtomicUsize,
     default_last_modified: Option<i64>,
     put_error: Mutex<Option<PortError>>,
@@ -39,6 +40,7 @@ impl MemObjectStore {
     pub fn new() -> Self {
         Self {
             items: Mutex::new(BTreeMap::new()),
+            gets: AtomicUsize::new(0),
             range_reads: AtomicUsize::new(0),
             default_last_modified: Some(1_700_000_000),
             put_error: Mutex::new(None),
@@ -100,11 +102,16 @@ impl MemObjectStore {
         self.items.lock().unwrap().get(key).map(|i| i.bytes.clone())
     }
 
+    pub fn get_count(&self) -> usize {
+        self.gets.load(Ordering::SeqCst)
+    }
+
     pub fn range_read_count(&self) -> usize {
         self.range_reads.load(Ordering::SeqCst)
     }
 
     pub fn reset_counts(&self) {
+        self.gets.store(0, Ordering::SeqCst);
         self.range_reads.store(0, Ordering::SeqCst);
     }
 }
@@ -122,6 +129,7 @@ impl ObjectStore for MemObjectStore {
     }
 
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
+        self.gets.fetch_add(1, Ordering::SeqCst);
         let val = self.items.lock().unwrap().get(key).map(|i| i.bytes.clone());
         Box::pin(async move { Ok(val) })
     }

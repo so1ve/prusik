@@ -1167,4 +1167,40 @@ mod tests {
         reg.delete_repo(&r1.did).await.unwrap();
         assert_eq!(reg.owner_storage_bytes(&alice).await.unwrap(), 2_500);
     }
+
+    #[tokio::test]
+    async fn registry_persists_monotonic_lease_version_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = SqliteRegistryStore::open(dir.path()).unwrap();
+
+        // First read initializes from `initial_floor`.
+        let v0 = reg
+            .current_lease_version(0, 1_700_000_000_000_000)
+            .await
+            .unwrap();
+        assert_eq!(v0, 1_700_000_000_000_000);
+
+        // Steady-state reads ignore a higher `initial_floor` when `min_floor <=
+        // current`.
+        assert_eq!(
+            reg.current_lease_version(0, v0 + 999_999).await.unwrap(),
+            v0
+        );
+
+        // Upgrade path: higher `min_floor` raises and persists the version.
+        let v_raised = reg.current_lease_version(v0 + 50, 1).await.unwrap();
+        assert_eq!(v_raised, v0 + 50);
+
+        // Monotonic advance steps by at least +1 and honors `min_version`.
+        let v_step = reg.advance_lease_version(1).await.unwrap();
+        assert_eq!(v_step, v_raised + 1);
+        let v_jump = reg.advance_lease_version(v_step + 500).await.unwrap();
+        assert_eq!(v_jump, v_step + 500);
+
+        // Reopen from disk to confirm `knot_lease_version` persisted cleanly.
+        drop(reg);
+        let reopened = SqliteRegistryStore::open(dir.path()).unwrap();
+        assert_eq!(reopened.current_lease_version(0, 1).await.unwrap(), v_jump);
+        assert_eq!(reopened.advance_lease_version(1).await.unwrap(), v_jump + 1);
+    }
 }

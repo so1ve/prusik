@@ -227,7 +227,7 @@ pub(super) fn lookup_objects(
     oids: &[Oid],
 ) -> Result<Vec<Option<PackLocation>>, PortError> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base FROM git_objects WHERE oid = ?1",
         )
         .map_err(map_sql)?;
@@ -244,6 +244,60 @@ pub(super) fn lookup_objects(
     }
 
     Ok(results)
+}
+
+pub(super) fn lookup_objects_with_bases(
+    conn: &Connection,
+    oids: &[Oid],
+    max_depth: usize,
+) -> Result<Vec<PackLocation>, PortError> {
+    use std::collections::{HashMap, HashSet};
+
+    if oids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base FROM git_objects WHERE oid = ?1",
+        )
+        .map_err(map_sql)?;
+    let mut found: HashMap<Oid, PackLocation> = HashMap::new();
+    let mut seen: HashSet<Oid> = HashSet::new();
+    let mut frontier: Vec<Oid> = Vec::new();
+    for &oid in oids {
+        if seen.insert(oid) {
+            frontier.push(oid);
+        }
+    }
+
+    for depth in 0..=max_depth {
+        if frontier.is_empty() {
+            break;
+        }
+        let mut next = Vec::new();
+        for oid in frontier {
+            let Some(loc) = stmt
+                .query_row(params![oid.as_bytes()], |row| {
+                    Ok(decode_pack_location_row(row))
+                })
+                .optional()
+                .map_err(map_sql)?
+                .transpose()?
+            else {
+                continue;
+            };
+            if depth < max_depth
+                && let Some(base_oid) = loc.delta_base
+                && seen.insert(base_oid)
+            {
+                next.push(base_oid);
+            }
+            found.insert(loc.oid, loc);
+        }
+        frontier = next;
+    }
+
+    Ok(found.into_values().collect())
 }
 
 pub(super) fn list_packs(conn: &Connection) -> Result<Vec<PackMeta>, PortError> {

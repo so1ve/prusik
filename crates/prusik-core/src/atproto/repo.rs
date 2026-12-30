@@ -10,9 +10,9 @@ use prusik_ports::{
 };
 use prusik_social::{
     COLLABORATOR_COLLECTION, CREATE_RECORD_NSID, DELETE_RECORD_NSID, INDEXER_ALLOW_COLLECTION,
-    PUT_RECORD_NSID, PreparedRecordWrite, SUBMIT_PATCH_NSID, SubmitPatchInput, UPLOAD_BLOB_NSID,
-    WriteRecordInput, blob_object_key, plan_create_record, plan_delete_record, plan_put_record,
-    plan_submit_patch, validate_upload_blob,
+    INDEXER_BLOCKS_COLLECTION, PUT_RECORD_NSID, PreparedRecordWrite, SUBMIT_PATCH_NSID,
+    SubmitPatchInput, UPLOAD_BLOB_NSID, WriteRecordInput, blob_object_key, plan_create_record,
+    plan_delete_record, plan_put_record, plan_submit_patch, validate_upload_blob,
 };
 use prusik_types::{
     AccountDid, ContributionPolicy, RecordCid, RecordCollection, RecordRkey, RefTransition,
@@ -443,16 +443,24 @@ impl KnotService {
                     self.registry.update_repo(&repo_did, patch).await?;
                 }
 
+                if hosted.visibility == Visibility::Private
+                    && (publish
+                        || matches!(
+                            collection_str.as_str(),
+                            INDEXER_ALLOW_COLLECTION | INDEXER_BLOCKS_COLLECTION
+                        ))
+                    && let Err(err) = self.advance_lease_version(0).await
+                {
+                    tracing::warn!(
+                        repo = %repo_did,
+                        collection = collection_str.as_str(),
+                        publish,
+                        error = %err,
+                        "failed to advance knot lease_version after private space policy change"
+                    );
+                }
+
                 if publish {
-                    if hosted.visibility == Visibility::Private
-                        && let Err(err) = self.advance_lease_version(0).await
-                    {
-                        tracing::warn!(
-                            repo = %repo_did,
-                            error = %err,
-                            "failed to advance knot lease_version after publishing private repo"
-                        );
-                    }
                     self.emit_public_repo_onboarding(
                         &repo_did,
                         prepared_commit.notify.rev,

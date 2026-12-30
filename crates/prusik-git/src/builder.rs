@@ -8,7 +8,10 @@ use prusik_types::{ObjectFormat, ObjectKind, Oid};
 use crate::error::GitError;
 use crate::filter::{FetchFilter, NormalizedFilter};
 use crate::hash::PackHasher;
-use crate::pack::{PACK_MAGIC, PACK_VERSION, compress_entry, empty_pack, extract_commit_row};
+use crate::pack::{
+    PACK_MAGIC, PACK_VERSION, RawEntryKind, compress_entry, decode_entry_header, empty_pack,
+    encode_entry_header, extract_commit_row,
+};
 use crate::reader::PackObjectReader;
 use crate::wire::DeepenSpec;
 
@@ -84,6 +87,8 @@ pub async fn build_pack(
         });
     }
 
+    reader.prefer_whole_pack_cache();
+
     let filter = req.filter.normalize();
     let mut commit_cache: HashMap<Oid, CommitRow> = HashMap::new();
 
@@ -98,10 +103,7 @@ pub async fn build_pack(
     unique_wants.sort_unstable();
     unique_wants.dedup();
 
-    let want_locs = reader
-        .meta()
-        .lookup_objects(reader.repo(), &unique_wants)
-        .await?;
+    let want_locs = reader.lookup_locations(&unique_wants).await?;
     for (oid, loc) in unique_wants.into_iter().zip(want_locs) {
         let Some(loc) = loc else {
             return Err(GitError::MissingObject(oid));
@@ -148,10 +150,7 @@ pub async fn build_pack(
     // shallow boundaries.
     let mut valid_haves = Vec::new();
     if !req.haves.is_empty() {
-        let have_locs = reader
-            .meta()
-            .lookup_objects(reader.repo(), &req.haves)
-            .await?;
+        let have_locs = reader.lookup_locations(&req.haves).await?;
         for (oid, loc) in req.haves.iter().zip(have_locs) {
             if loc.is_some() {
                 valid_haves.push(*oid);
@@ -736,10 +735,7 @@ async fn walk_filtered_trees(
     // For `blob:limit=<N>`, batch-check uncompressed sizes from `RepoMetaStore`
     // (0 R2 reads!).
     if !blob_candidates.is_empty() {
-        let locs = reader
-            .meta()
-            .lookup_objects(reader.repo(), &blob_candidates)
-            .await?;
+        let locs = reader.lookup_locations(&blob_candidates).await?;
         for (oid, loc) in blob_candidates.into_iter().zip(locs) {
             let Some(loc) = loc else {
                 return Err(GitError::MissingObject(oid));
@@ -751,6 +747,68 @@ async fn walk_filtered_trees(
     }
 
     Ok(())
+}
+
+fn order_oids_base_first(
+    oids: &[Oid],
+    oid_set: &HashSet<Oid>,
+    loc_by_oid: &HashMap<Oid, PackLocation>,
+) -> (Vec<Oid>, HashSet<Oid>) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Visit {
+        Visiting,
+        Done,
+    }
+
+    let mut state: HashMap<Oid, Visit> = HashMap::with_capacity(oids.len());
+    let mut ordered: Vec<Oid> = Vec::with_capacity(oids.len());
+    let mut cycle_breaks: HashSet<Oid> = HashSet::new();
+
+    for &start in oids {
+        if state.contains_key(&start) {
+            continue;
+        }
+        let mut chain = Vec::new();
+        let mut cur = start;
+        loop {
+            match state.get(&cur) {
+                Some(Visit::Done) => break,
+                Some(Visit::Visiting) => {
+                    if let Some(&prev) = chain.last() {
+                        cycle_breaks.insert(prev);
+                    }
+                    break;
+                }
+                None => {
+                    state.insert(cur, Visit::Visiting);
+                    chain.push(cur);
+                    let next = loc_by_oid
+                        .get(&cur)
+                        .and_then(|l| l.delta_base)
+                        .filter(|base| *base != cur && oid_set.contains(base));
+                    match next {
+                        Some(base) => cur = base,
+                        None => break,
+                    }
+                }
+            }
+        }
+        while let Some(oid) = chain.pop() {
+            state.insert(oid, Visit::Done);
+            ordered.push(oid);
+        }
+    }
+
+    (ordered, cycle_breaks)
+}
+
+enum RawEmit {
+    Verbatim,
+    OfsAsRefDelta {
+        base_oid: Oid,
+        declared_size: u64,
+        hdr_len: usize,
+    },
 }
 
 async fn emit_pack_for_oids(
@@ -767,22 +825,32 @@ async fn emit_pack_for_oids(
 
     let count = u32::try_from(oids.len())
         .map_err(|_| GitError::Pack("pack object count overflows u32".into()))?;
-    let locs = reader.meta().lookup_objects(reader.repo(), oids).await?;
+    let locs = reader.lookup_locations(oids).await?;
 
-    let mut raw_copy_locs: Vec<PackLocation> = Vec::new();
-    let mut delta_oids: Vec<Oid> = Vec::new();
     let mut loc_by_oid: HashMap<Oid, PackLocation> = HashMap::with_capacity(oids.len());
-
+    let mut oid_set: HashSet<Oid> = HashSet::with_capacity(oids.len());
     for (&oid, maybe_loc) in oids.iter().zip(locs) {
         let Some(loc) = maybe_loc else {
             return Err(GitError::MissingObject(oid));
         };
-        if loc.delta_base.is_none() {
+        oid_set.insert(oid);
+        loc_by_oid.insert(oid, loc);
+    }
+
+    let (ordered, cycle_breaks) = order_oids_base_first(oids, &oid_set, &loc_by_oid);
+
+    let mut raw_copy_locs: Vec<PackLocation> = Vec::new();
+    let mut reconstruct_oids: Vec<Oid> = Vec::new();
+    for &oid in &ordered {
+        let loc = loc_by_oid.get(&oid).ok_or(GitError::MissingObject(oid))?;
+        let can_emit_raw_delta = loc.delta_base.is_some_and(|base| {
+            base != oid && oid_set.contains(&base) && !cycle_breaks.contains(&oid)
+        });
+        if loc.delta_base.is_none() || can_emit_raw_delta {
             raw_copy_locs.push(loc.clone());
         } else {
-            delta_oids.push(oid);
+            reconstruct_oids.push(oid);
         }
-        loc_by_oid.insert(oid, loc);
     }
 
     let raw_entries = if !raw_copy_locs.is_empty() {
@@ -790,8 +858,42 @@ async fn emit_pack_for_oids(
     } else {
         HashMap::new()
     };
-    let reconstructed = if !delta_oids.is_empty() {
-        reader.read_batch(&delta_oids).await?
+
+    let mut verified_raw: HashMap<Oid, RawEmit> = HashMap::with_capacity(raw_copy_locs.len());
+    for loc in &raw_copy_locs {
+        let oid = loc.oid;
+        let raw = raw_entries.get(&oid).ok_or(GitError::MissingObject(oid))?;
+        let (raw_kind, declared_size, hdr_len) = decode_entry_header(raw, format)?;
+        match (loc.delta_base, raw_kind) {
+            (_, RawEntryKind::Base(_)) => {
+                verified_raw.insert(oid, RawEmit::Verbatim);
+            }
+            (Some(base_oid), RawEntryKind::RefDelta { base_oid: raw_base })
+                if raw_base == base_oid =>
+            {
+                verified_raw.insert(oid, RawEmit::Verbatim);
+            }
+            (Some(base_oid), RawEntryKind::OfsDelta { .. }) => {
+                verified_raw.insert(
+                    oid,
+                    RawEmit::OfsAsRefDelta {
+                        base_oid,
+                        declared_size,
+                        hdr_len,
+                    },
+                );
+            }
+            // Metadata lacked `delta_base` (or disagreed with the on-disk delta
+            // header): fall back to full reconstruction so we never emit a
+            // dangling OFS_DELTA/REF_DELTA entry.
+            _ => {
+                reconstruct_oids.push(oid);
+            }
+        }
+    }
+
+    let reconstructed = if !reconstruct_oids.is_empty() {
+        reader.read_batch(&reconstruct_oids).await?
     } else {
         HashMap::new()
     };
@@ -801,18 +903,29 @@ async fn emit_pack_for_oids(
     out.extend_from_slice(&PACK_VERSION.to_be_bytes());
     out.extend_from_slice(&count.to_be_bytes());
 
-    for &oid in oids {
-        let loc = loc_by_oid.get(&oid).ok_or(GitError::MissingObject(oid))?;
-        if loc.delta_base.is_none() {
-            let raw = raw_entries.get(&oid).ok_or(GitError::MissingObject(oid))?;
-            // Fast-path: copy raw compressed PACK v2 entry bytes verbatim (0
-            // inflate/deflate).
-            out.extend_from_slice(raw);
-        } else {
-            let (kind, bytes) = reconstructed
-                .get(&oid)
-                .ok_or(GitError::MissingObject(oid))?;
+    for &oid in &ordered {
+        if let Some((kind, bytes)) = reconstructed.get(&oid) {
             compress_entry(*kind, bytes, &mut out)?;
+            continue;
+        }
+        let raw = raw_entries.get(&oid).ok_or(GitError::MissingObject(oid))?;
+        match verified_raw.get(&oid).ok_or(GitError::MissingObject(oid))? {
+            RawEmit::Verbatim => {
+                // Fast-path: copy raw compressed base or matching REF_DELTA
+                // PACK v2 entry bytes verbatim (0 inflate/deflate).
+                out.extend_from_slice(raw);
+            }
+            RawEmit::OfsAsRefDelta {
+                base_oid,
+                declared_size,
+                hdr_len,
+            } => {
+                // Fast-path: re-header in-pack OFS_DELTA as REF_DELTA reusing
+                // the raw compressed zlib delta stream (0 inflate/deflate).
+                encode_entry_header(7, *declared_size, &mut out);
+                out.extend_from_slice(base_oid.as_bytes());
+                out.extend_from_slice(&raw[*hdr_len..]);
+            }
         }
     }
 
