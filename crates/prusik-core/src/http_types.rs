@@ -10,8 +10,8 @@ use prusik_protocol::http_preconditions::{
     RangeError, etag_matches, if_range_allows, parse_single_byte_range,
 };
 use prusik_protocol::lfs::{BATCH_MEDIA_TYPE, LfsError, LfsErrorBody};
-use prusik_types::WireError;
-use serde::Serialize;
+use prusik_types::{ObjectFormat, RepoDid, Visibility, WireError};
+use serde::{Deserialize, Serialize};
 
 use crate::access::links::VerifiedLink;
 
@@ -77,18 +77,6 @@ impl CoreRequest {
             .map(|(_, v)| v.into_owned())
     }
 
-    /// Returns all decoded query values matching `key` (supports repeated
-    /// keys).
-    pub fn query_params(&self, key: &str) -> Vec<String> {
-        let Some(raw) = self.query.as_deref() else {
-            return Vec::new();
-        };
-        url::form_urlencoded::parse(raw.as_bytes())
-            .filter(|(k, _)| k == key)
-            .map(|(_, v)| v.into_owned())
-            .collect()
-    }
-
     /// Decodes typed XRPC query parameters from this request's query string.
     pub fn parse_query<T: prusik_protocol::xrpc::DecodeQuery>(&self) -> CoreResult<T> {
         prusik_protocol::xrpc::decode_query_str(self.query.as_deref().unwrap_or(""))
@@ -138,12 +126,62 @@ impl CoreRequest {
     }
 }
 
+/// Offloaded streaming compute specification returned via
+/// [`CoreBody::ComputeStream`] so host runtimes can stream large-repo
+/// `git-upload-pack` and archive responses directly from compute workers
+/// without buffering inside WASM isolates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ComputeStreamSpec {
+    UploadPack {
+        repo_did: RepoDid,
+        object_format: ObjectFormat,
+        snapshot_key: String,
+        request_body_b64: String,
+    },
+    Archive {
+        repo_did: RepoDid,
+        object_format: ObjectFormat,
+        snapshot_key: String,
+        refspec: String,
+        prefix: String,
+        format: String,
+        git_wire: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        visibility: Option<Visibility>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        if_none_match: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        if_range: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range: Option<String>,
+    },
+}
+
+impl ComputeStreamSpec {
+    pub fn snapshot_key(&self) -> &str {
+        match self {
+            Self::UploadPack { snapshot_key, .. } | Self::Archive { snapshot_key, .. } => {
+                snapshot_key
+            }
+        }
+    }
+
+    pub fn repo_did(&self) -> &RepoDid {
+        match self {
+            Self::UploadPack { repo_did, .. } | Self::Archive { repo_did, .. } => repo_did,
+        }
+    }
+}
+
 /// Framework-agnostic outbound HTTP response body.
 ///
-/// Allows `prusik-core` to return either eager in-memory bytes or a zero-copy
+/// Allows `prusik-core` to return eager in-memory bytes, a zero-copy
 /// object-storage read descriptor (`ObjectRange`) that native Axum streams from
 /// [`prusik_ports::ObjectStore`] and Cloudflare Workers stream directly from
-/// R2.
+/// R2, or a deferred compute-worker stream descriptor (`ComputeStream`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreBody {
     /// Eagerly buffered response bytes.
@@ -155,6 +193,10 @@ pub enum CoreBody {
         offset: Option<u64>,
         length: Option<u64>,
     },
+    /// Deferred compute-worker stream for heavy `git-upload-pack` and archive
+    /// responses (boxed so `CoreBody` and `CoreResponse` stay compact on WASM
+    /// stacks and inside `Result<_, CoreResponse>`).
+    ComputeStream(Box<ComputeStreamSpec>),
 }
 
 impl CoreBody {
@@ -162,17 +204,21 @@ impl CoreBody {
         Self::Bytes(Bytes::new())
     }
 
+    pub fn compute_stream(spec: ComputeStreamSpec) -> Self {
+        Self::ComputeStream(Box::new(spec))
+    }
+
     pub fn as_bytes(&self) -> Option<&[u8]> {
         match self {
             Self::Bytes(bytes) => Some(bytes.as_ref()),
-            Self::ObjectRange { .. } => None,
+            Self::ObjectRange { .. } | Self::ComputeStream(_) => None,
         }
     }
 
     pub fn into_bytes(self) -> Option<Bytes> {
         match self {
             Self::Bytes(bytes) => Some(bytes),
-            Self::ObjectRange { .. } => None,
+            Self::ObjectRange { .. } | Self::ComputeStream(_) => None,
         }
     }
 
@@ -180,6 +226,7 @@ impl CoreBody {
         match self {
             Self::Bytes(bytes) => bytes.is_empty(),
             Self::ObjectRange { length, .. } => *length == Some(0),
+            Self::ComputeStream(_) => false,
         }
     }
 }

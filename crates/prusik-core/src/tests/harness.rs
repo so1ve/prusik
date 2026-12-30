@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
@@ -8,8 +8,14 @@ use http::{StatusCode, header};
 use prusik_atproto::{K256Signer, mint_service_jwt};
 use prusik_atrepo::decode_frame;
 use prusik_ports::{
-    Clock, FirehoseFrame, FirehoseHub, FirehoseReplay, HttpClient, NotifyRetryJob,
-    NotifyRetryQueue, ObjectStore, PortError, RegistryStore, RepoMetaStore, portable_async_trait,
+    BlobListPage, Clock, CommitGraphPage, CommitGraphQuery, CommitRow, CompactionSwapTx,
+    FirehoseFrame, FirehoseHub, FirehoseReplay, GitMetaReader, HandoverRecord,
+    HistoricalRecordBlock, HostedRepo, HttpClient, ImportState, ListRecordVersionsQuery,
+    ListRecordsQuery, NotifyRetryJob, NotifyRetryQueue, ObjectStore, PackLocation, PackMeta,
+    PortError, PrivateOpsPage, PushCommitResult, PushCommitTx, RecordCidEntry, RecordCommitResult,
+    RecordCommitTx, RecordVersionsPage, RefSnapshot, RegistryStore, RepoGitSnapshot, RepoMetaStore,
+    RepoPatch, SignedAtCommit, SocialIndexEntry, SocialStanding, SpaceLease, StoredBlobMeta,
+    StoredLfsObject, StoredRecord, portable_async_trait,
 };
 use prusik_social::COLLABORATOR_COLLECTION;
 pub(super) use prusik_testutil::git_fixtures::{
@@ -19,7 +25,10 @@ pub(super) use prusik_testutil::{
     ManualClock, MemObjectStore as MemObjects, MemRegistry, MemRepoMetaStore as MemMeta,
     MockHttpClient as MockHttp, SeededEntropy, write_pack_from_objects,
 };
-use prusik_types::{AccountDid, AdmissionPolicy, ObjectFormat, Oid, RepoDid, Tid};
+use prusik_types::{
+    AccountDid, AdmissionPolicy, BlobCid, ObjectFormat, Oid, RecordCid, RecordCollection,
+    RecordRkey, RepoDid, Sha256Digest, StorageUsage, Tid, UnixSeconds,
+};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -160,7 +169,387 @@ pub(super) async fn resolve_body(body: &CoreBody, objects: &dyn ObjectStore) -> 
             }
             (None, Some(len)) => objects.get_range(key, 0..len).await.unwrap(),
         },
+        CoreBody::ComputeStream(_) => {
+            panic!("expected buffered or ObjectRange response, got ComputeStream")
+        }
     }
+}
+
+type CommitRecordsHook =
+    Box<dyn Fn(&MemMeta, &RepoDid, &RecordCommitTx) -> Option<PortError> + Send + Sync>;
+
+pub(super) struct FaultMetaStore {
+    inner: Arc<MemMeta>,
+    fail_create_repo: AtomicBool,
+    fail_commit_records: AtomicBool,
+    commit_records_calls: AtomicUsize,
+    commit_records_hook: Mutex<Option<CommitRecordsHook>>,
+}
+
+impl FaultMetaStore {
+    pub(super) fn new(inner: Arc<MemMeta>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            fail_create_repo: AtomicBool::new(false),
+            fail_commit_records: AtomicBool::new(false),
+            commit_records_calls: AtomicUsize::new(0),
+            commit_records_hook: Mutex::new(None),
+        })
+    }
+
+    pub(super) fn set_fail_create_repo(&self, fail: bool) {
+        self.fail_create_repo.store(fail, Ordering::SeqCst);
+    }
+
+    pub(super) fn set_fail_commit_records(&self, fail: bool) {
+        self.fail_commit_records.store(fail, Ordering::SeqCst);
+    }
+
+    pub(super) fn commit_records_calls(&self) -> usize {
+        self.commit_records_calls.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn reset_commit_records_calls(&self) {
+        self.commit_records_calls.store(0, Ordering::SeqCst);
+    }
+
+    pub(super) fn set_commit_records_hook(
+        &self,
+        hook: impl Fn(&MemMeta, &RepoDid, &RecordCommitTx) -> Option<PortError> + Send + Sync + 'static,
+    ) {
+        *self.commit_records_hook.lock().unwrap() = Some(Box::new(hook));
+    }
+}
+
+#[portable_async_trait]
+impl GitMetaReader for FaultMetaStore {
+    async fn list_refs(&self, repo: &RepoDid) -> Result<RefSnapshot, PortError> {
+        self.inner.list_refs(repo).await
+    }
+
+    async fn lookup_objects(
+        &self,
+        repo: &RepoDid,
+        oids: &[Oid],
+        max_delta_depth: usize,
+    ) -> Result<Vec<PackLocation>, PortError> {
+        self.inner.lookup_objects(repo, oids, max_delta_depth).await
+    }
+
+    async fn list_packs(&self, repo: &RepoDid) -> Result<Vec<PackMeta>, PortError> {
+        self.inner.list_packs(repo).await
+    }
+
+    async fn list_pack_headers(&self, repo: &RepoDid) -> Result<Vec<PackMeta>, PortError> {
+        self.inner.list_pack_headers(repo).await
+    }
+
+    async fn prefetch_commit_graph(
+        &self,
+        repo: &RepoDid,
+        starts: &[Oid],
+        stop_at: &[Oid],
+        limit: usize,
+    ) -> Result<Vec<CommitRow>, PortError> {
+        self.inner
+            .prefetch_commit_graph(repo, starts, stop_at, limit)
+            .await
+    }
+
+    async fn query_commits(
+        &self,
+        repo: &RepoDid,
+        query: CommitGraphQuery,
+    ) -> Result<CommitGraphPage, PortError> {
+        self.inner.query_commits(repo, query).await
+    }
+}
+
+#[portable_async_trait]
+impl RepoMetaStore for FaultMetaStore {
+    async fn create_repo(&self, repo: HostedRepo) -> Result<(), PortError> {
+        if self.fail_create_repo.load(Ordering::SeqCst) {
+            return Err(PortError::Unavailable(
+                "injected create_repo failure".into(),
+            ));
+        }
+        self.inner.create_repo(repo).await
+    }
+
+    async fn get_repo(&self, repo: &RepoDid) -> Result<Option<HostedRepo>, PortError> {
+        self.inner.get_repo(repo).await
+    }
+
+    async fn update_repo(&self, repo: &RepoDid, patch: RepoPatch) -> Result<HostedRepo, PortError> {
+        self.inner.update_repo(repo, patch).await
+    }
+
+    async fn delete_repo(&self, repo: &RepoDid) -> Result<(), PortError> {
+        self.inner.delete_repo(repo).await
+    }
+
+    async fn commit_push(
+        &self,
+        repo: &RepoDid,
+        tx: PushCommitTx,
+    ) -> Result<PushCommitResult, PortError> {
+        self.inner.commit_push(repo, tx).await
+    }
+
+    async fn commit_records(
+        &self,
+        repo: &RepoDid,
+        tx: RecordCommitTx,
+    ) -> Result<RecordCommitResult, PortError> {
+        self.commit_records_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_commit_records.load(Ordering::SeqCst) {
+            return Err(PortError::Unavailable(
+                "injected commit_records failure".into(),
+            ));
+        }
+        if let Some(err) = self
+            .commit_records_hook
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|hook| hook(self.inner.as_ref(), repo, &tx))
+        {
+            return Err(err);
+        }
+        self.inner.commit_records(repo, tx).await
+    }
+
+    async fn record(
+        &self,
+        repo: &RepoDid,
+        collection: &RecordCollection,
+        rkey: &RecordRkey,
+    ) -> Result<Option<StoredRecord>, PortError> {
+        self.inner.record(repo, collection, rkey).await
+    }
+
+    async fn list_records(
+        &self,
+        repo: &RepoDid,
+        query: ListRecordsQuery,
+    ) -> Result<Vec<StoredRecord>, PortError> {
+        self.inner.list_records(repo, query).await
+    }
+
+    async fn all_records(&self, repo: &RepoDid) -> Result<Vec<StoredRecord>, PortError> {
+        self.inner.all_records(repo).await
+    }
+
+    async fn list_record_cids(&self, repo: &RepoDid) -> Result<Vec<RecordCidEntry>, PortError> {
+        self.inner.list_record_cids(repo).await
+    }
+
+    async fn list_record_versions(
+        &self,
+        repo: &RepoDid,
+        query: ListRecordVersionsQuery,
+    ) -> Result<RecordVersionsPage, PortError> {
+        self.inner.list_record_versions(repo, query).await
+    }
+
+    async fn historical_record_blocks(
+        &self,
+        repo: &RepoDid,
+        cids: &[RecordCid],
+    ) -> Result<Vec<HistoricalRecordBlock>, PortError> {
+        self.inner.historical_record_blocks(repo, cids).await
+    }
+
+    async fn collections(&self, repo: &RepoDid) -> Result<Vec<RecordCollection>, PortError> {
+        self.inner.collections(repo).await
+    }
+
+    async fn head(&self, repo: &RepoDid) -> Result<Option<SignedAtCommit>, PortError> {
+        self.inner.head(repo).await
+    }
+
+    async fn export_car(
+        &self,
+        repo: &RepoDid,
+        path_filter: Option<&str>,
+    ) -> Result<Option<Bytes>, PortError> {
+        self.inner.export_car(repo, path_filter).await
+    }
+
+    async fn register_blob(&self, repo: &RepoDid, blob: StoredBlobMeta) -> Result<(), PortError> {
+        self.inner.register_blob(repo, blob).await
+    }
+
+    async fn get_blob_meta(
+        &self,
+        repo: &RepoDid,
+        cid: BlobCid,
+    ) -> Result<Option<StoredBlobMeta>, PortError> {
+        self.inner.get_blob_meta(repo, cid).await
+    }
+
+    async fn list_blobs(
+        &self,
+        repo: &RepoDid,
+        since: Option<&Tid>,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<BlobListPage, PortError> {
+        self.inner.list_blobs(repo, since, cursor, limit).await
+    }
+
+    async fn admit_jti(
+        &self,
+        repo: &RepoDid,
+        issuer: &AccountDid,
+        jti: &str,
+        expires_micros: u64,
+    ) -> Result<bool, PortError> {
+        self.inner
+            .admit_jti(repo, issuer, jti, expires_micros)
+            .await
+    }
+
+    async fn social_standing(
+        &self,
+        repo: &RepoDid,
+        actor: &AccountDid,
+    ) -> Result<SocialStanding, PortError> {
+        self.inner.social_standing(repo, actor).await
+    }
+
+    async fn get_social_entry(
+        &self,
+        repo: &RepoDid,
+        collection: &RecordCollection,
+        rkey: &RecordRkey,
+    ) -> Result<Option<SocialIndexEntry>, PortError> {
+        self.inner.get_social_entry(repo, collection, rkey).await
+    }
+
+    async fn list_social_entries(
+        &self,
+        repo: &RepoDid,
+        collection: &RecordCollection,
+    ) -> Result<Vec<SocialIndexEntry>, PortError> {
+        self.inner.list_social_entries(repo, collection).await
+    }
+
+    async fn max_numeric_social_rkey(
+        &self,
+        repo: &RepoDid,
+        collection: &RecordCollection,
+    ) -> Result<u32, PortError> {
+        self.inner.max_numeric_social_rkey(repo, collection).await
+    }
+
+    async fn list_private_ops(
+        &self,
+        repo: &RepoDid,
+        since: Option<&Tid>,
+        limit: u32,
+    ) -> Result<PrivateOpsPage, PortError> {
+        self.inner.list_private_ops(repo, since, limit).await
+    }
+
+    async fn schedule_compaction(&self, repo: &RepoDid, delay_secs: u64) -> Result<(), PortError> {
+        self.inner.schedule_compaction(repo, delay_secs).await
+    }
+
+    async fn mark_outbox_delivered(&self, repo: &RepoDid, rev: &Tid) -> Result<(), PortError> {
+        self.inner.mark_outbox_delivered(repo, rev).await
+    }
+
+    async fn upsert_lease(
+        &self,
+        repo: &RepoDid,
+        lease: SpaceLease,
+    ) -> Result<SpaceLease, PortError> {
+        self.inner.upsert_lease(repo, lease).await
+    }
+
+    async fn list_leases(&self, repo: &RepoDid) -> Result<Vec<SpaceLease>, PortError> {
+        self.inner.list_leases(repo).await
+    }
+
+    async fn revoke_expired_leases(
+        &self,
+        repo: &RepoDid,
+        now: UnixSeconds,
+    ) -> Result<u64, PortError> {
+        self.inner.revoke_expired_leases(repo, now).await
+    }
+
+    async fn get_import_state(&self, repo: &RepoDid) -> Result<Option<ImportState>, PortError> {
+        self.inner.get_import_state(repo).await
+    }
+
+    async fn put_import_state(&self, repo: &RepoDid, state: ImportState) -> Result<(), PortError> {
+        self.inner.put_import_state(repo, state).await
+    }
+
+    async fn get_handover(&self, repo: &RepoDid) -> Result<Option<HandoverRecord>, PortError> {
+        self.inner.get_handover(repo).await
+    }
+
+    async fn put_handover(&self, repo: &RepoDid, record: HandoverRecord) -> Result<(), PortError> {
+        self.inner.put_handover(repo, record).await
+    }
+
+    async fn apply_compaction(
+        &self,
+        repo: &RepoDid,
+        tx: CompactionSwapTx,
+    ) -> Result<(), PortError> {
+        self.inner.apply_compaction(repo, tx).await
+    }
+
+    async fn storage_usage(&self, repo: &RepoDid) -> Result<StorageUsage, PortError> {
+        self.inner.storage_usage(repo).await
+    }
+
+    async fn record_lfs_object(
+        &self,
+        repo: &RepoDid,
+        oid: &Sha256Digest,
+        size: u64,
+    ) -> Result<(), PortError> {
+        self.inner.record_lfs_object(repo, oid, size).await
+    }
+
+    async fn lookup_lfs_objects(
+        &self,
+        repo: &RepoDid,
+        oids: &[Sha256Digest],
+    ) -> Result<HashMap<Sha256Digest, u64>, PortError> {
+        self.inner.lookup_lfs_objects(repo, oids).await
+    }
+
+    async fn list_lfs_objects(&self, repo: &RepoDid) -> Result<Vec<StoredLfsObject>, PortError> {
+        self.inner.list_lfs_objects(repo).await
+    }
+
+    async fn delete_lfs_objects(
+        &self,
+        repo: &RepoDid,
+        oids: &[Sha256Digest],
+    ) -> Result<u64, PortError> {
+        self.inner.delete_lfs_objects(repo, oids).await
+    }
+
+    async fn export_git_snapshot(&self, repo: &RepoDid) -> Result<RepoGitSnapshot, PortError> {
+        self.inner.export_git_snapshot(repo).await
+    }
+}
+
+pub(super) struct CustomStores {
+    pub(super) clock: Arc<ManualClock>,
+    pub(super) now_secs: i64,
+    pub(super) objects: Arc<MemObjects>,
+    pub(super) object_store: Arc<dyn ObjectStore>,
+    pub(super) meta: Arc<MemMeta>,
+    pub(super) meta_store: Arc<dyn RepoMetaStore>,
+    pub(super) registry: Arc<MemRegistry>,
 }
 
 pub(super) struct Harness {
@@ -201,6 +590,64 @@ impl Harness {
         object_store: Arc<dyn ObjectStore>,
         configure: impl FnOnce(&mut KnotConfig),
     ) -> Self {
+        let now_secs = 1_780_309_900i64;
+        let clock = Arc::new(ManualClock::new((now_secs as u64) * 1_000_000));
+        let meta = Arc::new(MemMeta::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
+        let meta_store = Arc::clone(&meta) as Arc<dyn RepoMetaStore>;
+        let registry = Arc::new(MemRegistry::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
+        Self::with_custom_stores(
+            CustomStores {
+                clock,
+                now_secs,
+                objects,
+                object_store,
+                meta,
+                meta_store,
+                registry,
+            },
+            configure,
+        )
+    }
+
+    pub(super) fn with_fault_meta(
+        configure: impl FnOnce(&mut KnotConfig),
+    ) -> (Self, Arc<FaultMetaStore>) {
+        let now_secs = 1_780_309_900i64;
+        let clock = Arc::new(ManualClock::new((now_secs as u64) * 1_000_000));
+        let objects = Arc::new(MemObjects::new());
+        let object_store = Arc::clone(&objects) as Arc<dyn ObjectStore>;
+        let meta = Arc::new(MemMeta::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
+        let fault_meta = FaultMetaStore::new(Arc::clone(&meta));
+        let meta_store = Arc::clone(&fault_meta) as Arc<dyn RepoMetaStore>;
+        let registry = Arc::new(MemRegistry::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
+        let h = Self::with_custom_stores(
+            CustomStores {
+                clock,
+                now_secs,
+                objects,
+                object_store,
+                meta,
+                meta_store,
+                registry,
+            },
+            configure,
+        );
+        (h, fault_meta)
+    }
+
+    pub(super) fn with_custom_stores(
+        stores: CustomStores,
+        configure: impl FnOnce(&mut KnotConfig),
+    ) -> Self {
+        let CustomStores {
+            clock,
+            now_secs,
+            objects,
+            object_store,
+            meta,
+            meta_store,
+            registry,
+        } = stores;
         let alice = AccountDid::new("did:plc:aliceuser1234567890abcd").unwrap();
         let alice_signer = K256Signer::from_slice(&[11u8; 32]).unwrap();
         let bob = AccountDid::new("did:plc:bobuser1234567890abcdef").unwrap();
@@ -223,11 +670,7 @@ impl Harness {
             None,
         );
 
-        let now_secs = 1_780_309_900i64;
-        let clock = Arc::new(ManualClock::new((now_secs as u64) * 1_000_000));
         let entropy = Arc::new(SeededEntropy::new(7));
-        let meta = Arc::new(MemMeta::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
-        let registry = Arc::new(MemRegistry::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
         let firehose = Arc::new(MemFirehose::default());
 
         let mut config = KnotConfig::new(
@@ -245,7 +688,7 @@ impl Harness {
             config,
             KnotPorts {
                 objects: object_store,
-                meta: Arc::clone(&meta) as Arc<dyn RepoMetaStore>,
+                meta: meta_store,
                 registry: Arc::clone(&registry) as Arc<dyn RegistryStore>,
                 firehose: Arc::clone(&firehose) as Arc<dyn FirehoseHub>,
                 http: Arc::clone(&http) as Arc<dyn HttpClient>,

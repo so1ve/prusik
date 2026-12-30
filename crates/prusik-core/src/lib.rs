@@ -23,7 +23,9 @@ use std::sync::Arc;
 pub use config::{
     DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES, KnotConfig, KnotSettings, RuntimeProfile,
 };
-pub use http_types::{CoreBody, CoreRequest, CoreResponse, CoreResult, finalize_response};
+pub use http_types::{
+    ComputeStreamSpec, CoreBody, CoreRequest, CoreResponse, CoreResult, finalize_response,
+};
 use prusik_atproto::IdentityCache;
 use prusik_git::PackObjectReader;
 use prusik_ports::{

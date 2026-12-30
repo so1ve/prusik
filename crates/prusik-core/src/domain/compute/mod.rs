@@ -2,27 +2,31 @@
 //! stateless/native compute workers (`/_internal/compute/*`).
 //!
 //! Includes [`SnapshotGitMetaReader`] (implementing [`GitMetaReader`] over a
-//! [`RepoGitSnapshot`]), commit-graph pagination helpers, snapshot staging,
-//! compaction orchestration, ref-update previewing, and domain executors for
-//! pack ingestion, `git-receive-pack`, LSM compaction, and remote repository
-//! sync.
+//! [`RepoGitSnapshot`]), snapshot staging, local pack-budget checks,
+//! compaction orchestration, ref-update previewing, and domain executors in
+//! [`executors`].
 
-use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
+mod executors;
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use bytes::Bytes;
+pub(crate) use executors::{build_upload_pack_reply, find_common_haves, peel_public_tags};
+pub use executors::{
+    execute_archive, execute_compact, execute_ingest_pack, execute_local_fork,
+    execute_receive_pack, execute_remote_sync, execute_upload_pack,
+};
 use prusik_git::{
-    CompactionPolicy, DEFAULT_INLINE_PACK_THRESHOLD_BYTES, PackObjectReader, ReceiveCommand,
-    RefClassification, RefStatus, RemoteDiscovery, compact_packs, discover_remote_refs,
-    fetch_remote_pack, ingest_pack, pack_object_key, parse_receive_pack_request,
+    CompactionPolicy, ReceiveCommand, RefClassification, RefStatus, RemoteDiscovery,
+    discover_remote_refs, fetch_remote_pack, pack_object_key,
 };
 use prusik_ports::{
     Clock, CommitGraphPage, CommitGraphQuery, CommitRow, CompactionRequest, CompactionSummary,
-    CompactionSwapTx, Entropy, GitMetaReader, HeavyIngestRequest, HttpClient, ObjectStore,
-    OffloadedReceivePackResult, PackLocation, PackMeta, PackState, PortError, PreparedPackSummary,
-    PutOptions, RefSnapshot, RefUpdate, RegistryStore, RejectedRefCommand, RemoteSyncAuth,
-    RemoteSyncRequest, RemoteSyncSummary, RepoGitSnapshot, RepoMetaStore, portable_async_trait,
+    CompactionSwapTx, Entropy, GitMetaReader, HttpClient, ObjectStore, PackLocation, PackMeta,
+    PackState, PortError, PutOptions, RefSnapshot, RefUpdate, RegistryStore, RejectedRefCommand,
+    RemoteSyncAuth, RepoGitSnapshot, RepoMetaStore, paginate_commits, portable_async_trait,
+    walk_commit_graph_from_tip,
 };
 use prusik_types::{
     BranchName, ObjectFormat, Oid, PackLimits, RefName, RefTransition, RepoDid, Tid, UnixSeconds,
@@ -33,140 +37,12 @@ use url::Url;
 use crate::KnotService;
 use crate::http_types::CoreResult;
 
-// Commit-graph traversal & cursor pagination helpers.
-
-struct HeapCommit {
-    committer_time: i64,
-    arrival: u64,
-    row: CommitRow,
-}
-
-impl PartialEq for HeapCommit {
-    fn eq(&self, other: &Self) -> bool {
-        self.committer_time == other.committer_time && self.arrival == other.arrival
-    }
-}
-
-impl Eq for HeapCommit {}
-
-impl PartialOrd for HeapCommit {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for HeapCommit {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.committer_time
-            .cmp(&other.committer_time)
-            .then_with(|| other.arrival.cmp(&self.arrival))
-    }
-}
-
-/// Walks the commit graph backwards from `tip` in reverse committer-time order,
-/// returning a single cursor-paginated [`CommitGraphPage`].
-pub fn walk_commit_graph_from_tip(
-    tip: Oid,
-    cursor: Option<Oid>,
-    limit: u32,
-    mut load: impl FnMut(Oid) -> Result<Option<CommitRow>, PortError>,
-) -> Result<CommitGraphPage, PortError> {
-    let limit = limit.max(1) as usize;
-    let mut heap = BinaryHeap::new();
-    let mut visited = HashSet::new();
-    let mut arrival = 0u64;
-
-    if let Some(first) = load(tip)? {
-        visited.insert(first.oid);
-        arrival += 1;
-        heap.push(HeapCommit {
-            committer_time: first.committer_time,
-            arrival,
-            row: first,
-        });
-    }
-
-    let mut past_cursor = cursor.is_none();
-    let mut collected = Vec::new();
-    while let Some(HeapCommit { row, .. }) = heap.pop() {
-        for &parent in &row.parents {
-            if visited.insert(parent)
-                && let Some(p_row) = load(parent)?
-            {
-                arrival += 1;
-                heap.push(HeapCommit {
-                    committer_time: p_row.committer_time,
-                    arrival,
-                    row: p_row,
-                });
-            }
-        }
-        if !past_cursor {
-            if cursor == Some(row.oid) {
-                past_cursor = true;
-            }
-            continue;
-        }
-        collected.push(row);
-        if collected.len() > limit {
-            break;
-        }
-    }
-
-    Ok(finish_commit_page(collected, limit))
-}
-
-/// Cursor-paginates a pre-ordered stream of commit rows.
-pub fn paginate_commits<T>(
-    cursor: Option<Oid>,
-    limit: u32,
-    rows: impl IntoIterator<Item = Result<T, PortError>>,
-    oid_of: impl Fn(&T) -> Oid,
-    into_row: impl Fn(T) -> CommitRow,
-) -> Result<CommitGraphPage, PortError> {
-    let limit = limit.max(1) as usize;
-    let mut past_cursor = cursor.is_none();
-    let mut collected = Vec::new();
-    for item in rows {
-        let item = item?;
-        if !past_cursor {
-            if cursor == Some(oid_of(&item)) {
-                past_cursor = true;
-            }
-            continue;
-        }
-        collected.push(into_row(item));
-        if collected.len() > limit {
-            break;
-        }
-    }
-
-    Ok(finish_commit_page(collected, limit))
-}
-
-fn finish_commit_page(mut commits: Vec<CommitRow>, limit: usize) -> CommitGraphPage {
-    let has_more = commits.len() > limit;
-    if has_more {
-        commits.truncate(limit);
-    }
-    let next_cursor = if has_more {
-        commits.last().map(|c| c.oid)
-    } else {
-        None
-    };
-
-    CommitGraphPage {
-        commits,
-        next_cursor,
-    }
-}
-
 // Read-only GitMetaReader over RepoGitSnapshot.
 
 /// Read-only in-memory [`GitMetaReader`] constructed from a
-/// [`RepoGitSnapshot`], allowing compute workers to execute pack ingestion and
-/// compaction statelessly against shared object storage with zero local SQLite
-/// state.
+/// [`RepoGitSnapshot`], allowing compute workers to execute pack ingestion,
+/// compaction, forks, upload-pack, and archives statelessly against shared
+/// object storage with zero local SQLite state.
 pub struct SnapshotGitMetaReader {
     repo_did: RepoDid,
     snapshot: RepoGitSnapshot,
@@ -352,7 +228,7 @@ impl GitMetaReader for SnapshotGitMetaReader {
 
 /// Best-effort sync of a repository's exact `StorageUsage::total_bytes` into
 /// [`RegistryStore::update_repo_storage_bytes`].
-async fn sync_repo_storage_bytes(
+pub(super) async fn sync_repo_storage_bytes(
     meta: &dyn RepoMetaStore,
     registry: &dyn RegistryStore,
     repo: &RepoDid,
@@ -383,7 +259,7 @@ async fn sync_repo_storage_bytes(
 /// Applies `swap_tx` via [`RepoMetaStore::apply_compaction`], deleting any
 /// newly uploaded remote L1 pack object best-effort if the metadata commit
 /// fails.
-async fn apply_compaction_or_cleanup(
+pub(super) async fn apply_compaction_or_cleanup(
     meta: &dyn RepoMetaStore,
     objects: &dyn ObjectStore,
     repo: &RepoDid,
@@ -463,20 +339,20 @@ pub fn compute_context(svc: &KnotService) -> ComputeContext {
     }
 }
 
-enum ResolvedComputeMeta {
+pub(super) enum ResolvedComputeMeta {
     Stateless { reader: Arc<SnapshotGitMetaReader> },
     Local { meta: Arc<dyn RepoMetaStore> },
 }
 
 impl ResolvedComputeMeta {
-    fn reader(&self) -> Arc<dyn GitMetaReader> {
+    pub(super) fn reader(&self) -> Arc<dyn GitMetaReader> {
         match self {
             Self::Stateless { reader } => Arc::clone(reader) as Arc<dyn GitMetaReader>,
             Self::Local { meta } => Arc::clone(meta) as Arc<dyn GitMetaReader>,
         }
     }
 
-    fn snapshot_format(&self) -> Option<ObjectFormat> {
+    pub(super) fn snapshot_format(&self) -> Option<ObjectFormat> {
         match self {
             Self::Stateless { reader } => Some(reader.object_format()),
             Self::Local { .. } => None,
@@ -484,7 +360,7 @@ impl ResolvedComputeMeta {
     }
 }
 
-async fn resolve_compute_meta(
+pub(super) async fn resolve_compute_meta(
     ctx: &ComputeContext,
     repo_did: &RepoDid,
     snapshot_key: Option<String>,
@@ -685,332 +561,7 @@ pub(crate) async fn fetch_remote_pack_and_refs(
     })
 }
 
-// Unified domain executors.
-
-/// Unpacks, repairs (thin-pack resolution), verifies connectivity, and persists
-/// a heavy Git packfile to shared object storage.
-pub async fn execute_ingest_pack(
-    ctx: &ComputeContext,
-    req: HeavyIngestRequest,
-) -> CoreResult<PreparedPackSummary> {
-    let staging_key = req
-        .staging_key
-        .as_deref()
-        .ok_or_else(|| WireError::invalid_request("HeavyIngestRequest requires staging_key"))?;
-    let raw_pack = ctx.objects.get(staging_key).await?.ok_or_else(|| {
-        WireError::not_found(format!("staged pack object {staging_key:?} not found"))
-    })?;
-
-    let resolved = resolve_compute_meta(
-        ctx,
-        &req.repo_did,
-        req.snapshot_key,
-        Some(req.object_format),
-    )
-    .await?;
-
-    let pack_id = ctx.next_pack_id();
-    let reader = PackObjectReader::new(
-        req.repo_did.clone(),
-        req.object_format,
-        resolved.reader(),
-        Arc::clone(&ctx.objects),
-        req.limits,
-    );
-    let required_targets: Vec<Oid> = req
-        .ref_commands
-        .iter()
-        .filter_map(|u| u.transition.new_oid())
-        .collect();
-
-    let ingested = ingest_pack(
-        &raw_pack,
-        &pack_id,
-        req.object_format,
-        req.limits,
-        Some(&reader),
-        &required_targets,
-    )
-    .await?;
-
-    let byte_size = ingested.pack_bytes.len() as u64;
-    let pack_key = pack_object_key(&req.repo_did, &pack_id);
-    ctx.objects
-        .put(&pack_key, ingested.pack_bytes, PutOptions::default())
-        .await?;
-
-    Ok(PreparedPackSummary {
-        pack_id,
-        byte_size,
-        object_count: ingested.object_count,
-        pack_key: Some(pack_key),
-        objects: ingested.objects,
-        commits: ingested.commits,
-    })
-}
-
-/// Parses a `git-receive-pack` request stream, validates ref commands, unpacks
-/// and verifies any trailing packfile against a snapshot or local metadata, and
-/// persists the self-contained packfile to shared object storage.
-pub async fn execute_receive_pack(
-    ctx: &ComputeContext,
-    repo_did: RepoDid,
-    object_format: ObjectFormat,
-    snapshot_key: Option<String>,
-    limits: PackLimits,
-    body: &[u8],
-) -> CoreResult<OffloadedReceivePackResult> {
-    let resolved = resolve_compute_meta(ctx, &repo_did, snapshot_key, Some(object_format)).await?;
-
-    let parsed = parse_receive_pack_request(body, object_format)?;
-    let classified = classify_receive_commands(&parsed.commands);
-
-    let caps = parsed.caps;
-    let push_options = parsed.push_options;
-
-    if (caps.atomic && !classified.rejected_commands.is_empty())
-        || classified.ref_updates.is_empty()
-        || parsed.pack.is_empty()
-    {
-        return Ok(OffloadedReceivePackResult {
-            ref_updates: classified.ref_updates,
-            rejected_commands: classified.rejected_commands,
-            caps,
-            push_options,
-            pack: None,
-            unpack_error: None,
-        });
-    }
-
-    let pack_id = ctx.next_pack_id();
-    let reader = PackObjectReader::new(
-        repo_did.clone(),
-        object_format,
-        resolved.reader(),
-        Arc::clone(&ctx.objects),
-        limits,
-    );
-
-    let ingested = match ingest_pack(
-        parsed.pack,
-        &pack_id,
-        object_format,
-        limits,
-        Some(&reader),
-        &classified.required_targets,
-    )
-    .await
-    {
-        Ok(ok) => ok,
-        Err(err) => {
-            return Ok(OffloadedReceivePackResult {
-                ref_updates: classified.ref_updates,
-                rejected_commands: classified.rejected_commands,
-                caps,
-                push_options,
-                pack: None,
-                unpack_error: Some(err.to_string()),
-            });
-        }
-    };
-
-    let byte_size = ingested.pack_bytes.len() as u64;
-    let pack_key = pack_object_key(&repo_did, &pack_id);
-    ctx.objects
-        .put(&pack_key, ingested.pack_bytes, PutOptions::default())
-        .await?;
-
-    Ok(OffloadedReceivePackResult {
-        ref_updates: classified.ref_updates,
-        rejected_commands: classified.rejected_commands,
-        caps,
-        push_options,
-        pack: Some(PreparedPackSummary {
-            pack_id,
-            byte_size,
-            object_count: ingested.object_count,
-            pack_key: Some(pack_key),
-            objects: ingested.objects,
-            commits: ingested.commits,
-        }),
-        unpack_error: None,
-    })
-}
-
-/// Executes an LSM packfile compaction + reachability GC pass for a repository,
-/// uploading the consolidated L1 pack when above
-/// [`DEFAULT_INLINE_PACK_THRESHOLD_BYTES`].
-///
-/// When `req.snapshot_key` is supplied, operates statelessly over
-/// [`SnapshotGitMetaReader`] without touching `ctx.meta` and returns
-/// `swap_tx: Some(...)` so the authoritative caller (`RepoDO` / primary knot)
-/// can commit the swap atomically. Otherwise applies compaction locally against
-/// `ctx.meta` and returns `swap_tx: None`.
-pub async fn execute_compact(
-    ctx: &ComputeContext,
-    req: CompactionRequest,
-) -> CoreResult<CompactionSummary> {
-    let resolved =
-        resolve_compute_meta(ctx, &req.repo_did, req.snapshot_key, req.object_format).await?;
-    let meta = resolved.reader();
-
-    let object_format = match (resolved.snapshot_format(), req.object_format) {
-        (Some(fmt), _) | (None, Some(fmt)) => fmt,
-        (None, None) => {
-            let ResolvedComputeMeta::Local { meta: local_meta } = &resolved else {
-                unreachable!("snapshot_format() is Some for Stateless");
-            };
-            let Some(repo) = local_meta.get_repo(&req.repo_did).await? else {
-                return Err(WireError::repo_not_found("repository not found"));
-            };
-            repo.object_format
-        }
-    };
-
-    let packs = meta.list_pack_headers(&req.repo_did).await?;
-    let mut active_packs = 0usize;
-    let mut old_active_bytes = 0u64;
-    for pack in &packs {
-        if pack.state == PackState::Active {
-            active_packs += 1;
-            old_active_bytes = old_active_bytes.saturating_add(pack.byte_size);
-        }
-    }
-    if active_packs == 0 {
-        return Ok(CompactionSummary::default());
-    }
-
-    let new_pack_id = format!("l1-{}", ctx.next_pack_id());
-    let reader = PackObjectReader::new(
-        req.repo_did.clone(),
-        object_format,
-        Arc::clone(&meta),
-        Arc::clone(&ctx.objects),
-        ctx.pack_limits,
-    );
-
-    let compacted = compact_packs(&reader, &new_pack_id, &[]).await?;
-
-    if compacted.byte_size > DEFAULT_INLINE_PACK_THRESHOLD_BYTES {
-        let pack_key = pack_object_key(&req.repo_did, &new_pack_id);
-        ctx.objects
-            .put(
-                &pack_key,
-                compacted.pack_bytes.clone(),
-                PutOptions::default(),
-            )
-            .await?;
-    }
-
-    let mut policy = ctx.compaction_policy;
-    if let Some(grace) = req.retire_grace_secs {
-        policy.retire_grace_secs = grace;
-    }
-
-    let objects_kept = compacted.object_count;
-    let objects_pruned = compacted.pruned_objects;
-    let bytes_written = compacted.byte_size;
-    let packs_retired = compacted.retire_pack_ids.len();
-    let bytes_reclaimed = old_active_bytes.saturating_sub(bytes_written);
-
-    let now = UnixSeconds::new(ctx.clock.now_unix_seconds());
-    let swap_tx = compacted.into_swap_tx(now, &policy, DEFAULT_INLINE_PACK_THRESHOLD_BYTES);
-
-    let returned_swap_tx = match &resolved {
-        ResolvedComputeMeta::Stateless { .. } => Some(swap_tx),
-        ResolvedComputeMeta::Local { meta: local_meta } => {
-            apply_compaction_or_cleanup(
-                local_meta.as_ref(),
-                ctx.objects.as_ref(),
-                &req.repo_did,
-                swap_tx,
-            )
-            .await?;
-            if let Some(registry) = &ctx.registry {
-                sync_repo_storage_bytes(local_meta.as_ref(), registry.as_ref(), &req.repo_did)
-                    .await;
-            }
-            None
-        }
-    };
-
-    Ok(CompactionSummary {
-        new_pack_id: Some(new_pack_id),
-        packs_merged: packs_retired,
-        packs_retired,
-        objects_kept,
-        objects_pruned,
-        bytes_written,
-        bytes_reclaimed,
-        swap_tx: returned_swap_tx,
-    })
-}
-
-/// Discovers, fetches, unpacks, and persists a remote Git repository's
-/// packfile and refs for fork or external import offload.
-pub async fn execute_remote_sync(
-    ctx: &ComputeContext,
-    req: RemoteSyncRequest,
-) -> CoreResult<RemoteSyncSummary> {
-    let url = Url::parse(&req.source_url)
-        .map_err(|e| WireError::invalid_request(format!("invalid remote source URL: {e}")))?;
-
-    let fetched = fetch_remote_pack_and_refs(
-        ctx.http.as_ref(),
-        &url,
-        &req.auth,
-        RemoteFetchOptions {
-            expected_format: req.object_format,
-            ref_prefixes: &req.ref_prefixes,
-            public_heads_and_tags_only: false,
-            limits: &req.limits,
-            prefetched: None,
-        },
-    )
-    .await?;
-
-    let Some(pack_bytes) = fetched.pack_bytes else {
-        return Ok(RemoteSyncSummary {
-            object_format: fetched.object_format,
-            default_branch: fetched.default_branch,
-            pack: None,
-            refs: fetched.refs,
-        });
-    };
-
-    let pack_id = ctx.next_pack_id();
-    let ingested = ingest_pack(
-        &pack_bytes,
-        &pack_id,
-        fetched.object_format,
-        req.limits,
-        None,
-        &fetched.wants,
-    )
-    .await?;
-
-    let byte_size = ingested.pack_bytes.len() as u64;
-    let pack_key = pack_object_key(&req.repo_did, &pack_id);
-    ctx.objects
-        .put(&pack_key, ingested.pack_bytes, PutOptions::default())
-        .await?;
-
-    Ok(RemoteSyncSummary {
-        object_format: fetched.object_format,
-        default_branch: fetched.default_branch,
-        pack: Some(PreparedPackSummary {
-            pack_id,
-            byte_size,
-            object_count: ingested.object_count,
-            pack_key: Some(pack_key),
-            objects: ingested.objects,
-            commits: ingested.commits,
-        }),
-        refs: fetched.refs,
-    })
-}
-
-// Service snapshot staging & compaction orchestration.
+// Service snapshot staging, local budget check & compaction orchestration.
 
 /// Exports a repository's Git metadata snapshot and uploads it to
 /// [`ObjectStore`] at `staging/snapshots/<repo>/<tid>.json`.
@@ -1053,14 +604,34 @@ pub(crate) async fn delete_staged_objects_best_effort(
     }
 }
 
+/// Returns `true` when `repo`'s active packs exceed the local offload byte
+/// threshold or the configured local `pack_limits.max_objects` ceiling.
+pub(crate) async fn repo_exceeds_local_pack_budget(
+    svc: &KnotService,
+    repo: &RepoDid,
+) -> CoreResult<bool> {
+    let packs = svc.meta.list_pack_headers(repo).await?;
+    let mut active_bytes = 0u64;
+    let mut active_objects = 0u64;
+    for pack in &packs {
+        if pack.state == PackState::Active {
+            active_bytes = active_bytes.saturating_add(pack.byte_size);
+            active_objects = active_objects.saturating_add(pack.object_count);
+        }
+    }
+
+    Ok(active_bytes > svc.config.compute_offload_threshold_bytes
+        || active_objects > svc.config.pack_limits.max_objects as u64)
+}
+
 /// Runs LSM packfile compaction and reachability GC for `repo`.
 ///
 /// Delegates to [`prusik_ports::ComputeOffload::run_compaction`] when
 /// configured, or runs [`execute_compact`] locally otherwise. Preserves all
 /// refs including `refs/tngl/keep/*`, uploads consolidated L1 packs above
-/// [`DEFAULT_INLINE_PACK_THRESHOLD_BYTES`] to [`ObjectStore`], commits the swap
-/// atomically via [`RepoMetaStore::apply_compaction`], and runs best-effort
-/// unverified and unreferenced Git LFS cleanup sweeps.
+/// [`prusik_git::DEFAULT_INLINE_PACK_THRESHOLD_BYTES`] to [`ObjectStore`],
+/// commits the swap atomically via [`RepoMetaStore::apply_compaction`], and
+/// runs best-effort unverified and unreferenced Git LFS cleanup sweeps.
 pub async fn run_compaction(svc: &KnotService, repo: &RepoDid) -> CoreResult<CompactionSummary> {
     let hosted = svc
         .registry
@@ -1073,13 +644,17 @@ pub async fn run_compaction(svc: &KnotService, repo: &RepoDid) -> CoreResult<Com
         let req = CompactionRequest {
             repo_did: repo.clone(),
             object_format: Some(hosted.object_format),
-            retire_grace_secs: Some(svc.config.compaction_policy.retire_grace_secs),
             snapshot_key: Some(snapshot_key.clone()),
         };
         let offload_res = offload.run_compaction(req).await;
         delete_staged_objects_best_effort(svc, repo, &[snapshot_key]).await;
         let mut summary = offload_res?;
-        if let Some(swap_tx) = summary.swap_tx.take() {
+        if let Some(mut swap_tx) = summary.swap_tx.take() {
+            swap_tx.retiring_at = UnixSeconds::new(
+                svc.clock
+                    .now_unix_seconds()
+                    .saturating_add(svc.config.compaction_policy.retire_grace_secs),
+            );
             apply_compaction_or_cleanup(svc.meta.as_ref(), svc.objects.as_ref(), repo, swap_tx)
                 .await?;
         }
@@ -1092,7 +667,6 @@ pub async fn run_compaction(svc: &KnotService, repo: &RepoDid) -> CoreResult<Com
             CompactionRequest {
                 repo_did: repo.clone(),
                 object_format: Some(hosted.object_format),
-                retire_grace_secs: Some(svc.config.compaction_policy.retire_grace_secs),
                 snapshot_key: None,
             },
         )

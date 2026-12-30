@@ -243,23 +243,26 @@ fn masked_not_found_maps_all_styles() {
 }
 
 #[test]
-fn audience_for_spec_resolves_valid_scopes_and_panics_on_broken_invariants() {
+fn audience_for_spec_resolves_valid_scopes_and_errors_on_broken_invariants() {
     let repo = RepoDid::new("did:plc:repo1234567890abcdefghij").unwrap();
     assert_eq!(
-        audience_for_spec(&CreateRepo::SPEC, None),
+        audience_for_spec(&CreateRepo::SPEC, None).unwrap(),
         AudienceScope::KnotOnly
     );
     assert_eq!(
-        audience_for_spec(&SetDefaultBranch::SPEC, Some(&repo)),
+        audience_for_spec(&SetDefaultBranch::SPEC, Some(&repo)).unwrap(),
         AudienceScope::RepoOnly(&repo)
     );
     assert_eq!(
-        audience_for_spec(&GitGetBlob::SPEC, Some(&repo)),
+        audience_for_spec(&GitGetBlob::SPEC, Some(&repo)).unwrap(),
         AudienceScope::KnotOrRepo(&repo)
     );
 
-    assert!(std::panic::catch_unwind(|| audience_for_spec(&SetDefaultBranch::SPEC, None)).is_err());
-    assert!(std::panic::catch_unwind(|| audience_for_spec(&DescribeKnot::SPEC, None)).is_err());
+    let missing_repo = audience_for_spec(&SetDefaultBranch::SPEC, None).unwrap_err();
+    assert_eq!(missing_repo.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let unauthed = audience_for_spec(&DescribeKnot::SPEC, None).unwrap_err();
+    assert_eq!(unauthed.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }
 
 #[test]

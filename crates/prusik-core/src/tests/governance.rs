@@ -697,3 +697,109 @@ fn invite_redirect_redirects_valid_codes_and_rejects_invalid_paths() {
         assert_eq!(post_resp.status, StatusCode::NOT_FOUND);
     });
 }
+
+#[test]
+fn create_repo_rollback_on_meta_or_initial_commit_failure_does_not_tombstone_reserved_did() {
+    block_on(async {
+        let (h, fault_meta) = Harness::with_fault_meta(|_| {});
+        let reserved_did = "did:plc:rollbackrepo1234567890ab";
+        let reserved_typed = RepoDid::new(reserved_did).unwrap();
+
+        // Reserve key & publish matching DID document.
+        let res_resp = h
+            .post_xrpc_authed(
+                "org.tangled.repo.reserveKey",
+                &json!({ "repo": reserved_did }),
+                &h.alice_signer,
+                &h.alice,
+                h.service.knot_id.as_str(),
+                "rb-rk",
+            )
+            .await;
+        assert_eq!(res_resp.status, StatusCode::OK);
+        h.register_actor_with_pds(
+            reserved_did,
+            "rollback.example.com",
+            &h.knot_signer,
+            "https://knot.example.com",
+            Some("https://knot.example.com"),
+        );
+
+        // 1. Failure inside `meta.create_repo` rolls back via `unregister_repo`
+        //    (no tombstone!) and restores the reservation.
+        fault_meta.set_fail_create_repo(true);
+        let r_meta_fail = h
+            .post_xrpc_authed(
+                "org.tangled.repo.createRepo",
+                &json!({ "name": "rollback-proj", "did": reserved_did }),
+                &h.alice_signer,
+                &h.alice,
+                h.service.knot_id.as_str(),
+                "rb-cr-meta-fail",
+            )
+            .await;
+        assert_eq!(r_meta_fail.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            h.registry
+                .get_repo(&reserved_typed)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !h.registry.is_deleted(&reserved_typed).await.unwrap(),
+            "failed meta.create_repo must NOT tombstone the repo DID"
+        );
+        fault_meta.set_fail_create_repo(false);
+
+        // 2. Failure inside initial `commit_records_and_notify` rolls back BOTH
+        //    `meta.delete_repo` and `registry.unregister_repo` (no tombstone!).
+        fault_meta.set_fail_commit_records(true);
+        let r_commit_fail = h
+            .post_xrpc_authed(
+                "org.tangled.repo.createRepo",
+                &json!({ "name": "rollback-proj", "did": reserved_did }),
+                &h.alice_signer,
+                &h.alice,
+                h.service.knot_id.as_str(),
+                "rb-cr-commit-fail",
+            )
+            .await;
+        assert_eq!(r_commit_fail.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(h.meta.get_repo(&reserved_typed).await.unwrap().is_none());
+        assert!(
+            h.registry
+                .get_repo(&reserved_typed)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !h.registry.is_deleted(&reserved_typed).await.unwrap(),
+            "failed initial commit_records_and_notify must NOT tombstone the repo DID"
+        );
+        fault_meta.set_fail_commit_records(false);
+
+        // 3. Retry with the exact same reserved DID now succeeds cleanly!
+        let r_ok = h
+            .post_xrpc_authed(
+                "org.tangled.repo.createRepo",
+                &json!({ "name": "rollback-proj", "did": reserved_did }),
+                &h.alice_signer,
+                &h.alice,
+                h.service.knot_id.as_str(),
+                "rb-cr-ok",
+            )
+            .await;
+        assert_eq!(r_ok.status, StatusCode::OK, "body: {:?}", r_ok.body);
+        assert_eq!(json_body(&r_ok)["did"], reserved_did);
+        assert!(
+            h.registry
+                .get_repo(&reserved_typed)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(h.meta.get_repo(&reserved_typed).await.unwrap().is_some());
+    });
+}

@@ -1,16 +1,22 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use futures::executor::block_on;
 use http::{HeaderMap, StatusCode};
-use prusik_git::{write_flush, write_str};
-use prusik_ports::{HttpResponse, RegistryStore, RepoMetaStore};
-use prusik_types::{ObjectFormat, ObjectKind, Oid, RepoDid};
+use prusik_git::{CompactionPolicy, write_flush, write_str};
+use prusik_ports::{
+    Clock, CompactionRequest, CompactionSummary, ComputeOffload, HeavyIngestRequest, HttpClient,
+    HttpResponse, LocalForkRequest, ObjectStore, PortError, PreparedPackSummary, RegistryStore,
+    RemoteSyncRequest, RemoteSyncSummary, RepoMetaStore, portable_async_trait,
+};
+use prusik_reads::ReadBudgets;
+use prusik_types::{ObjectFormat, ObjectKind, Oid, PackLimits, RepoDid, StorageQuota};
 use serde_json::json;
 
 use super::harness::*;
-use crate::CoreRequest;
+use crate::domain::compute::{self, ComputeContext};
+use crate::{CoreRequest, RuntimeProfile};
 
 fn install_mock_git_v2_remote(
     http: &MockHttp,
@@ -456,6 +462,449 @@ fn sha256_external_import_local_fork_and_format_mismatch() {
                 .as_str()
                 .unwrap()
                 .contains("does not match")
+        );
+    });
+}
+
+struct StatelessComputeOffload {
+    objects: Arc<MemObjects>,
+    http: Arc<MockHttp>,
+    clock: Arc<ManualClock>,
+    remote_sync_calls: AtomicUsize,
+    local_fork_calls: AtomicUsize,
+}
+
+impl StatelessComputeOffload {
+    fn new(objects: Arc<MemObjects>, http: Arc<MockHttp>, clock: Arc<ManualClock>) -> Arc<Self> {
+        Arc::new(Self {
+            objects,
+            http,
+            clock,
+            remote_sync_calls: AtomicUsize::new(0),
+            local_fork_calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn context(&self) -> ComputeContext {
+        ComputeContext {
+            objects: Arc::clone(&self.objects) as Arc<dyn ObjectStore>,
+            meta: None,
+            registry: None,
+            http: Arc::clone(&self.http) as Arc<dyn HttpClient>,
+            clock: Arc::clone(&self.clock) as Arc<dyn Clock>,
+            entropy: Arc::new(SeededEntropy::new(41)),
+            compaction_policy: CompactionPolicy::default(),
+            pack_limits: PackLimits::native_default(),
+        }
+    }
+}
+
+#[portable_async_trait]
+impl ComputeOffload for StatelessComputeOffload {
+    async fn ingest_heavy_pack(
+        &self,
+        req: HeavyIngestRequest,
+    ) -> Result<PreparedPackSummary, PortError> {
+        compute::execute_ingest_pack(&self.context(), req)
+            .await
+            .map_err(|e| PortError::Internal(e.to_string()))
+    }
+
+    async fn run_compaction(&self, req: CompactionRequest) -> Result<CompactionSummary, PortError> {
+        compute::execute_compact(&self.context(), req)
+            .await
+            .map_err(|e| PortError::Internal(e.to_string()))
+    }
+
+    async fn run_remote_sync(
+        &self,
+        req: RemoteSyncRequest,
+    ) -> Result<RemoteSyncSummary, PortError> {
+        self.remote_sync_calls.fetch_add(1, Ordering::SeqCst);
+        compute::execute_remote_sync(&self.context(), req)
+            .await
+            .map_err(|e| PortError::Internal(e.to_string()))
+    }
+
+    async fn run_local_fork(&self, req: LocalForkRequest) -> Result<RemoteSyncSummary, PortError> {
+        self.local_fork_calls.fetch_add(1, Ordering::SeqCst);
+        compute::execute_local_fork(&self.context(), req)
+            .await
+            .map_err(|e| PortError::Internal(e.to_string()))
+    }
+}
+
+#[test]
+fn wasm_profile_with_compute_offload_discovers_sha256_and_uses_worker_limits() {
+    block_on(async {
+        let now_secs = 1_780_309_900i64;
+        let clock = Arc::new(ManualClock::new((now_secs as u64) * 1_000_000));
+        let objects = Arc::new(MemObjects::new());
+        let meta = Arc::new(MemMeta::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
+        let registry = Arc::new(MemRegistry::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
+        let worker_http = Arc::new(MockHttp::new());
+
+        let (_, c2_sha256, pack_sha256) = build_two_commit_pack(ObjectFormat::Sha256);
+        let fail_flag = Arc::new(AtomicBool::new(false));
+        install_mock_git_v2_remote(
+            &worker_http,
+            "sha256.wasm.example",
+            ObjectFormat::Sha256,
+            c2_sha256,
+            pack_sha256.clone(),
+            Arc::clone(&fail_flag),
+        );
+
+        let offload = StatelessComputeOffload::new(
+            Arc::clone(&objects),
+            Arc::clone(&worker_http),
+            Arc::clone(&clock),
+        );
+        let offload_clone = Arc::clone(&offload);
+        let h = Harness::with_custom_stores(
+            CustomStores {
+                clock,
+                now_secs,
+                objects,
+                object_store: Arc::clone(&offload.objects) as Arc<dyn ObjectStore>,
+                meta: Arc::clone(&meta),
+                meta_store: Arc::clone(&meta) as Arc<dyn RepoMetaStore>,
+                registry,
+            },
+            move |cfg| {
+                cfg.runtime_profile = RuntimeProfile::Wasm;
+                // Deliberately tiny control-plane pack limits (smaller than the
+                // 6-object remote pack) so leaking control-plane limits into
+                // `run_remote_sync` would fail ingestion!
+                cfg.pack_limits = PackLimits {
+                    max_objects: 1,
+                    ..PackLimits::wasm_fast_path()
+                };
+                cfg.read_budgets = ReadBudgets::wasm_fast_path();
+                cfg.compute_offload = Some(offload_clone);
+            },
+        );
+        install_mock_git_v2_remote(
+            &h.http,
+            "sha256.wasm.example",
+            ObjectFormat::Sha256,
+            c2_sha256,
+            pack_sha256,
+            fail_flag,
+        );
+
+        let knot_id = h.service.knot_id.as_str().to_owned();
+        let resp = h
+            .post_xrpc_authed(
+                "org.tangled.repo.createRepo",
+                &json!({
+                    "name": "wasm-sha256-import",
+                    "source": {
+                        "$type": "org.tangled.repo.defs#sourceExternal",
+                        "uri": "https://sha256.wasm.example/org/repo.git",
+                    }
+                }),
+                &h.alice_signer,
+                &h.alice,
+                &knot_id,
+                "wasm-imp-256",
+            )
+            .await;
+        assert_eq!(resp.status, StatusCode::OK, "body: {:?}", resp.body);
+        let did_str = json_body(&resp)["did"].as_str().unwrap().to_owned();
+        let did = RepoDid::new(&did_str).unwrap();
+
+        assert_eq!(
+            h.registry
+                .get_repo(&did)
+                .await
+                .unwrap()
+                .unwrap()
+                .object_format,
+            ObjectFormat::Sha256,
+            "resolve_source_object_format must probe remote SHA-256 even when compute_offload is configured"
+        );
+        assert_eq!(offload.remote_sync_calls.load(Ordering::SeqCst), 1);
+
+        let status = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.repo.getImportStatus")
+                    .with_query(format!("repo={did_str}")),
+            )
+            .await;
+        assert_eq!(json_body(&status)["status"], "present");
+
+        let blob = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.git.getBlob")
+                    .with_query(format!("repo={did_str}&ref=main&path=README.md")),
+            )
+            .await;
+        assert_eq!(blob.status, StatusCode::OK);
+        assert_eq!(body_bytes(&blob), b"# prusik\nhello tangled\n");
+    });
+}
+
+#[test]
+fn local_fork_offloads_when_exceeding_budget_and_stays_inline_when_small() {
+    block_on(async {
+        let (_, c2, pack) = build_two_commit_pack(ObjectFormat::Sha1);
+
+        // 1. Small source repo stays inline (0 `run_local_fork` calls).
+        let now_secs = 1_780_309_900i64;
+        let clock_small = Arc::new(ManualClock::new((now_secs as u64) * 1_000_000));
+        let objs_small = Arc::new(MemObjects::new());
+        let meta_small = Arc::new(MemMeta::with_clock(
+            Arc::clone(&clock_small) as Arc<dyn Clock>
+        ));
+        let reg_small = Arc::new(MemRegistry::with_clock(
+            Arc::clone(&clock_small) as Arc<dyn Clock>
+        ));
+        let offload_small = StatelessComputeOffload::new(
+            Arc::clone(&objs_small),
+            Arc::new(MockHttp::new()),
+            Arc::clone(&clock_small),
+        );
+        let offload_small_clone = Arc::clone(&offload_small);
+        let h_small = Harness::with_custom_stores(
+            CustomStores {
+                clock: clock_small,
+                now_secs,
+                objects: Arc::clone(&objs_small),
+                object_store: Arc::clone(&objs_small) as Arc<dyn ObjectStore>,
+                meta: Arc::clone(&meta_small),
+                meta_store: Arc::clone(&meta_small) as Arc<dyn RepoMetaStore>,
+                registry: reg_small,
+            },
+            move |cfg| {
+                cfg.compute_offload = Some(offload_small_clone);
+                cfg.compute_offload_threshold_bytes = 8 * 1024 * 1024;
+            },
+        );
+        let src_small = h_small.create_repo("src-small", false, "lf-sm-src").await;
+        assert_eq!(
+            h_small
+                .push_pack(
+                    &src_small,
+                    Oid::null(ObjectFormat::Sha1),
+                    c2,
+                    "refs/heads/main",
+                    &pack,
+                    "lf-sm-push",
+                )
+                .await
+                .status,
+            StatusCode::OK
+        );
+        let fork_small = h_small
+            .post_xrpc_authed(
+                "org.tangled.repo.createRepo",
+                &json!({
+                    "name": "fork-small",
+                    "source": {
+                        "$type": "org.tangled.repo.defs#sourceTangled",
+                        "did": src_small,
+                    }
+                }),
+                &h_small.bob_signer,
+                &h_small.bob,
+                h_small.service.knot_id.as_str(),
+                "lf-sm-fork",
+            )
+            .await;
+        assert_eq!(fork_small.status, StatusCode::OK);
+        assert_eq!(offload_small.local_fork_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Source repo exceeding threshold offloads via `run_local_fork` and
+        //    cleans up the staged snapshot!
+        let clock_big = Arc::new(ManualClock::new((now_secs as u64) * 1_000_000));
+        let objs_big = Arc::new(MemObjects::new());
+        let meta_big = Arc::new(MemMeta::with_clock(Arc::clone(&clock_big) as Arc<dyn Clock>));
+        let reg_big = Arc::new(MemRegistry::with_clock(
+            Arc::clone(&clock_big) as Arc<dyn Clock>
+        ));
+        let offload_big = StatelessComputeOffload::new(
+            Arc::clone(&objs_big),
+            Arc::new(MockHttp::new()),
+            Arc::clone(&clock_big),
+        );
+        let offload_big_clone = Arc::clone(&offload_big);
+        let h_big = Harness::with_custom_stores(
+            CustomStores {
+                clock: clock_big,
+                now_secs,
+                objects: Arc::clone(&objs_big),
+                object_store: Arc::clone(&objs_big) as Arc<dyn ObjectStore>,
+                meta: Arc::clone(&meta_big),
+                meta_store: Arc::clone(&meta_big) as Arc<dyn RepoMetaStore>,
+                registry: reg_big,
+            },
+            move |cfg| {
+                cfg.compute_offload = Some(offload_big_clone);
+                cfg.compute_offload_threshold_bytes = 1;
+            },
+        );
+        let src_big = h_big.create_repo("src-big", false, "lf-bg-src").await;
+        assert_eq!(
+            h_big
+                .push_pack(
+                    &src_big,
+                    Oid::null(ObjectFormat::Sha1),
+                    c2,
+                    "refs/heads/main",
+                    &pack,
+                    "lf-bg-push",
+                )
+                .await
+                .status,
+            StatusCode::OK
+        );
+
+        let fork_big = h_big
+            .post_xrpc_authed(
+                "org.tangled.repo.createRepo",
+                &json!({
+                    "name": "fork-big",
+                    "source": {
+                        "$type": "org.tangled.repo.defs#sourceTangled",
+                        "did": src_big,
+                    }
+                }),
+                &h_big.bob_signer,
+                &h_big.bob,
+                h_big.service.knot_id.as_str(),
+                "lf-bg-fork",
+            )
+            .await;
+        assert_eq!(fork_big.status, StatusCode::OK, "body: {:?}", fork_big.body);
+        assert_eq!(offload_big.local_fork_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            objs_big
+                .list("staging/snapshots/", None, 100)
+                .await
+                .unwrap()
+                .objects
+                .is_empty(),
+            "offloaded local fork must always clean up staged snapshot"
+        );
+        let fork_big_did = json_body(&fork_big)["did"].as_str().unwrap().to_owned();
+        let blob = h_big
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.git.getBlob")
+                    .with_query(format!("repo={fork_big_did}&ref=main&path=README.md")),
+            )
+            .await;
+        assert_eq!(blob.status, StatusCode::OK);
+        assert_eq!(body_bytes(&blob), b"# prusik\nhello tangled\n");
+
+        // 3. Offloaded local fork failing storage quota cleans up uncommitted
+        //    remote pack object!
+        let clock_q = Arc::new(ManualClock::new((now_secs as u64) * 1_000_000));
+        let objs_q = Arc::new(MemObjects::new());
+        let meta_q = Arc::new(MemMeta::with_clock(Arc::clone(&clock_q) as Arc<dyn Clock>));
+        let reg_q = Arc::new(MemRegistry::with_clock(
+            Arc::clone(&clock_q) as Arc<dyn Clock>
+        ));
+        let offload_q = StatelessComputeOffload::new(
+            Arc::clone(&objs_q),
+            Arc::new(MockHttp::new()),
+            Arc::clone(&clock_q),
+        );
+        let offload_q_clone = Arc::clone(&offload_q);
+        let h_q = Harness::with_custom_stores(
+            CustomStores {
+                clock: clock_q,
+                now_secs,
+                objects: Arc::clone(&objs_q),
+                object_store: Arc::clone(&objs_q) as Arc<dyn ObjectStore>,
+                meta: Arc::clone(&meta_q),
+                meta_store: Arc::clone(&meta_q) as Arc<dyn RepoMetaStore>,
+                registry: reg_q,
+            },
+            move |cfg| {
+                cfg.compute_offload = Some(offload_q_clone);
+                cfg.compute_offload_threshold_bytes = 1;
+                cfg.storage_quota = StorageQuota {
+                    max_repo_bytes: Some(10),
+                    max_owner_bytes: None,
+                };
+            },
+        );
+        let src_q = h_q.create_repo("src-quota", false, "lf-q-src").await;
+        let src_q_did = RepoDid::new(&src_q).unwrap();
+        let ingested = prusik_git::ingest_pack(
+            &pack,
+            "seed-q",
+            ObjectFormat::Sha1,
+            PackLimits::native_default(),
+            None,
+            &[c2],
+        )
+        .await
+        .unwrap();
+        h_q.meta
+            .commit_push(
+                &src_q_did,
+                prusik_ports::PushCommitTx {
+                    ref_updates: vec![prusik_ports::RefUpdate {
+                        name: prusik_types::RefName::new("refs/heads/main").unwrap(),
+                        transition: prusik_types::RefTransition::Create { new: c2 },
+                    }],
+                    new_default_branch: None,
+                    pack: Some(prusik_ports::PackMeta {
+                        pack_id: "seed-q".into(),
+                        level: 0,
+                        byte_size: pack.len() as u64,
+                        object_count: ingested.object_count,
+                        inline_bytes: Some(pack),
+                        state: prusik_ports::PackState::Active,
+                        created_at_secs: now_secs,
+                    }),
+                    objects: ingested.objects,
+                    commits: ingested.commits,
+                    record_writes: Vec::new(),
+                    at_commit: None,
+                    outbox: None,
+                },
+            )
+            .await
+            .unwrap();
+        let fork_q = h_q
+            .post_xrpc_authed(
+                "org.tangled.repo.createRepo",
+                &json!({
+                    "name": "fork-over-quota",
+                    "source": {
+                        "$type": "org.tangled.repo.defs#sourceTangled",
+                        "did": src_q,
+                    }
+                }),
+                &h_q.bob_signer,
+                &h_q.bob,
+                h_q.service.knot_id.as_str(),
+                "lf-q-fork",
+            )
+            .await;
+        assert_eq!(fork_q.status, StatusCode::INSUFFICIENT_STORAGE);
+        assert!(
+            objs_q
+                .list("packs/", None, 100)
+                .await
+                .unwrap()
+                .objects
+                .is_empty(),
+            "quota-rejected offloaded local fork must delete uncommitted pack"
+        );
+        assert!(
+            objs_q
+                .list("staging/snapshots/", None, 100)
+                .await
+                .unwrap()
+                .objects
+                .is_empty()
         );
     });
 }

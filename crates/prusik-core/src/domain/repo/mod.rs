@@ -7,9 +7,12 @@ pub mod imports;
 use std::collections::BTreeSet;
 
 use bytes::Bytes;
+use http::StatusCode;
 use prusik_atproto::{KeyCodec, multikey_secp256k1, prepare_repo_did, submit_plc_operation};
 use prusik_atrepo::account_frame;
-use prusik_ports::{HostedRepo, PortError, RefUpdate, RemoteSyncAuth, RepoPatch, SwapCondition};
+use prusik_ports::{
+    HostedRepo, KeyReservation, PortError, RefUpdate, RemoteSyncAuth, RepoPatch, SwapCondition,
+};
 use prusik_protocol::xrpc::types::{EmptyObject, GetRecordParams};
 use prusik_protocol::xrpc::{
     GetRecord, REPO_DECLARATION_COLLECTION, UploadPackProbe, XrpcAuth, XrpcEndpoint, XrpcError,
@@ -249,19 +252,14 @@ pub async fn create_repo(
         None => svc.config.default_object_format,
     };
 
-    let repo_did = match explicit_did {
+    let (repo_did, consumed_reservation) = match explicit_did {
         Some(did) => {
-            if svc
-                .registry
-                .take_reservation(&did, actor, now)
-                .await?
-                .is_none()
-            {
+            let Some(reservation) = svc.registry.take_reservation(&did, actor, now).await? else {
                 return Err(WireError::reservation_not_found(
                     "no active key reservation held by caller for this repo DID",
                 ));
-            }
-            did
+            };
+            (did, Some(reservation))
         }
         None => {
             let mut nonce = [0u8; 16];
@@ -277,7 +275,7 @@ pub async fn create_repo(
                 )
                 .await?;
             }
-            prepared.did
+            (prepared.did, None)
         }
     };
 
@@ -294,85 +292,92 @@ pub async fn create_repo(
         created_at_secs: now.get(),
     };
 
-    svc.registry.register_repo(hosted.clone()).await?;
+    if let Err(err) = svc.registry.register_repo(hosted.clone()).await {
+        restore_reservation_best_effort(svc, consumed_reservation, now).await;
+        return Err(WireError::from(err));
+    }
     if let Err(err) = svc.meta.create_repo(hosted.clone()).await {
-        if let Err(rollback_err) = svc.registry.delete_repo(&repo_did).await {
-            tracing::warn!(
-                repo = %repo_did,
-                error = %rollback_err,
-                "failed to roll back registry entry after meta.create_repo error"
-            );
-        }
-
+        rollback_uncommitted_repo(svc, &repo_did, false, consumed_reservation, now).await;
         return Err(WireError::from(err));
     }
 
-    let manifest_record =
-        ManifestRecord::new(actor.clone(), repo_name, manifest_meta, now, actor.clone())?;
-    let manifest_body = manifest_record.body()?;
-    let refs_record = RefsRecord::new(default_branch, Vec::new());
-    let refs_body = refs_record.to_record_body()?;
+    let init_res: CoreResult<()> = async {
+        let manifest_record =
+            ManifestRecord::new(actor.clone(), repo_name, manifest_meta, now, actor.clone())?;
+        let manifest_body = manifest_record.body()?;
+        let refs_record = RefsRecord::new(default_branch, Vec::new());
+        let refs_body = refs_record.to_record_body()?;
 
-    let mut writes = vec![
-        commit::put_record_write(
-            manifest_collection(),
-            RecordRkey::self_key(),
-            SwapCondition::MustNotExist,
-            manifest_body.cid(),
-            Bytes::from(manifest_body.into_bytes()),
-        ),
-        commit::put_record_write(
-            git_refs_collection(),
-            RecordRkey::self_key(),
-            SwapCondition::MustNotExist,
-            refs_body.cid(),
-            Bytes::from(refs_body.into_bytes()),
-        ),
-    ];
-
-    if visibility == Visibility::Private {
-        let blocks_body = IndexerBlocksRecord::empty(now, actor.clone()).body()?;
-        writes.push(commit::put_record_write(
-            indexer_blocks_collection(),
-            RecordRkey::self_key(),
-            SwapCondition::MustNotExist,
-            blocks_body.cid(),
-            Bytes::from(blocks_body.into_bytes()),
-        ));
-
-        let mut seen_indexers = BTreeSet::new();
-        for indexer in &svc.config.trusted_indexers {
-            if !seen_indexers.insert(indexer.clone()) {
-                continue;
-            }
-            let Ok(rkey) = IndexerAllowRecord::rkey_for_indexer(indexer) else {
-                tracing::warn!(
-                    indexer = %indexer,
-                    "skipping trusted indexer whose DID cannot be encoded as an ATProto rkey"
-                );
-                continue;
-            };
-            let allow_body = IndexerAllowRecord::default_for_seeding(now, actor.clone()).body()?;
-            writes.push(commit::put_record_write(
-                indexer_allow_collection(),
-                rkey,
+        let mut writes = vec![
+            commit::put_record_write(
+                manifest_collection(),
+                RecordRkey::self_key(),
                 SwapCondition::MustNotExist,
-                allow_body.cid(),
-                Bytes::from(allow_body.into_bytes()),
-            ));
-        }
-    }
+                manifest_body.cid(),
+                Bytes::from(manifest_body.into_bytes()),
+            ),
+            commit::put_record_write(
+                git_refs_collection(),
+                RecordRkey::self_key(),
+                SwapCondition::MustNotExist,
+                refs_body.cid(),
+                Bytes::from(refs_body.into_bytes()),
+            ),
+        ];
 
-    spaces::commit_records_and_notify(
-        svc,
-        &repo_did,
-        visibility,
-        writes,
-        Some((actor, now)),
-        None,
-        visibility == Visibility::Public,
-    )
-    .await?;
+        if visibility == Visibility::Private {
+            let blocks_body = IndexerBlocksRecord::empty(now, actor.clone()).body()?;
+            writes.push(commit::put_record_write(
+                indexer_blocks_collection(),
+                RecordRkey::self_key(),
+                SwapCondition::MustNotExist,
+                blocks_body.cid(),
+                Bytes::from(blocks_body.into_bytes()),
+            ));
+
+            let mut seen_indexers = BTreeSet::new();
+            for indexer in &svc.config.trusted_indexers {
+                if !seen_indexers.insert(indexer.clone()) {
+                    continue;
+                }
+                let Ok(rkey) = IndexerAllowRecord::rkey_for_indexer(indexer) else {
+                    tracing::warn!(
+                        indexer = %indexer,
+                        "skipping trusted indexer whose DID cannot be encoded as an ATProto rkey"
+                    );
+                    continue;
+                };
+                let allow_body =
+                    IndexerAllowRecord::default_for_seeding(now, actor.clone()).body()?;
+                writes.push(commit::put_record_write(
+                    indexer_allow_collection(),
+                    rkey,
+                    SwapCondition::MustNotExist,
+                    allow_body.cid(),
+                    Bytes::from(allow_body.into_bytes()),
+                ));
+            }
+        }
+
+        spaces::commit_records_and_notify(
+            svc,
+            &repo_did,
+            visibility,
+            writes,
+            Some((actor, now)),
+            None,
+            visibility == Visibility::Public,
+        )
+        .await?;
+
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = init_res {
+        rollback_uncommitted_repo(svc, &repo_did, true, consumed_reservation, now).await;
+        return Err(err);
+    }
 
     if let Some(plan) = prepared_source {
         execute_prepared_source(svc, &hosted, plan).await?;
@@ -410,15 +415,6 @@ pub async fn delete_repo(
         ensure_owner_pds_declaration_absent(svc, hosted).await?;
     }
 
-    // Clean up stored packs, ATProto blobs, and LFS objects for this repo.
-    for prefix in [
-        format!("packs/{}/", hosted.did),
-        format!("blobs/{}/", hosted.did),
-        format!("lfs/{}/", hosted.did),
-    ] {
-        delete_object_prefix(svc, &prefix).await?;
-    }
-
     let prev_rev = svc
         .meta
         .head(&hosted.did)
@@ -432,10 +428,6 @@ pub async fn delete_repo(
         (Vec::new(), 0)
     };
 
-    match svc.meta.delete_repo(&hosted.did).await {
-        Ok(()) | Err(PortError::NotFound(_)) => {}
-        Err(err) => return Err(WireError::from(err)),
-    }
     if let Err(err) = svc.registry.update_repo_storage_bytes(&hosted.did, 0).await {
         tracing::warn!(
             repo = %hosted.did,
@@ -444,6 +436,31 @@ pub async fn delete_repo(
         );
     }
     svc.registry.delete_repo(&hosted.did).await?;
+
+    match svc.meta.delete_repo(&hosted.did).await {
+        Ok(()) | Err(PortError::NotFound(_)) => {}
+        Err(err) => return Err(WireError::from(err)),
+    }
+
+    // Best-effort cleanup of stored packs, ATProto blobs, LFS objects, and
+    // temporary staging artifacts after metadata and registry removal so a
+    // transient object-store error never leaves a hollow live repository.
+    for prefix in [
+        format!("packs/{}/", hosted.did),
+        format!("blobs/{}/", hosted.did),
+        format!("lfs/{}/", hosted.did),
+        format!("staging/packs/{}/", hosted.did),
+        format!("staging/snapshots/{}/", hosted.did),
+    ] {
+        if let Err(err) = delete_object_prefix(svc, &prefix).await {
+            tracing::warn!(
+                repo = %hosted.did,
+                prefix = %prefix,
+                error = %err,
+                "failed to clean up repository objects during deleteRepo"
+            );
+        }
+    }
 
     if hosted.visibility == Visibility::Private {
         spaces::deliver_space_deleted_notices(
@@ -467,6 +484,51 @@ pub async fn delete_repo(
     }
 
     Ok(EmptyObject {})
+}
+
+async fn restore_reservation_best_effort(
+    svc: &KnotService,
+    reservation: Option<KeyReservation>,
+    now: prusik_types::UnixSeconds,
+) {
+    let Some(reservation) = reservation else {
+        return;
+    };
+    if let Err(err) = svc.registry.put_reservation(reservation, now).await {
+        tracing::warn!(
+            error = %err,
+            "failed to restore key reservation after createRepo rollback"
+        );
+    }
+}
+
+async fn rollback_uncommitted_repo(
+    svc: &KnotService,
+    repo_did: &RepoDid,
+    rollback_meta: bool,
+    consumed_reservation: Option<KeyReservation>,
+    now: prusik_types::UnixSeconds,
+) {
+    if rollback_meta {
+        match svc.meta.delete_repo(repo_did).await {
+            Ok(()) | Err(PortError::NotFound(_)) => {}
+            Err(err) => {
+                tracing::warn!(
+                    repo = %repo_did,
+                    error = %err,
+                    "failed to roll back repo metadata after createRepo error"
+                );
+            }
+        }
+    }
+    if let Err(err) = svc.registry.unregister_repo(repo_did).await {
+        tracing::warn!(
+            repo = %repo_did,
+            error = %err,
+            "failed to unregister repo from registry after createRepo error"
+        );
+    }
+    restore_reservation_best_effort(svc, consumed_reservation, now).await;
 }
 
 async fn ensure_owner_pds_declaration_absent(
@@ -500,12 +562,15 @@ async fn ensure_owner_pds_declaration_absent(
             "repository declaration still exists on owner's PDS; delete it first or use force",
         )),
         Err(XrpcError::Transport(err)) => Err(WireError::from(err)),
-        Err(
-            XrpcError::Http { .. }
-            | XrpcError::InvalidUrl(_)
-            | XrpcError::Serialize(_)
-            | XrpcError::Decode(_),
-        ) => Ok(()),
+        Err(XrpcError::Http { status, .. })
+            if status == StatusCode::BAD_REQUEST || status == StatusCode::NOT_FOUND =>
+        {
+            Ok(())
+        }
+        Err(err @ XrpcError::Http { .. }) => Err(WireError::upstream_unavailable(format!(
+            "failed to check repository declaration on owner's PDS: {err}"
+        ))),
+        Err(XrpcError::InvalidUrl(_) | XrpcError::Serialize(_) | XrpcError::Decode(_)) => Ok(()),
     }
 }
 

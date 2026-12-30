@@ -2,7 +2,7 @@
 //! [`prusik_protocol::xrpc::lookup_inbound`].
 
 use cid::Cid;
-use http::{HeaderValue, Method, StatusCode, header};
+use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use prusik_atproto::{VerifiedServiceJwt, extract_auth_jwt, parse_service_jwt};
 use prusik_ports::{HostedRepo, ListRecordVersionsQuery};
 use prusik_protocol::http_preconditions::etag_matches;
@@ -19,12 +19,13 @@ use prusik_protocol::xrpc::{
     ReMintShadow, ReceivePackProbe, RedeemInviteCode, RefreshLease, RegisterNotify, RepairHandover,
     ReserveKey, ResolveHandle, SeedRepo, SetDefaultBranch, SubmitPatch, SyncGetBlob, SyncGetBlocks,
     SyncGetLatestCommit, SyncGetRecord, SyncGetRepo, SyncGetRepoStatus, SyncListBlobs,
-    SyncListRepos, UploadBlob, UploadPackProbe, XrpcEndpoint, XrpcQuery, lookup_inbound,
+    SyncListRepos, UploadBlob, UploadPackProbe, XrpcEndpoint, XrpcMethod, XrpcQuery,
+    lookup_inbound,
 };
 use prusik_reads::{
-    ArchiveFormat, GetArchiveParams, GetBlameParams, GetBlobParams, GetBranchParams, GetDiffParams,
-    GetEntryParams, GetTagParams, GitReadEngine, ListBranchesParams, ListCommitsParams,
-    ListLanguagesParams, ListRefsParams, ListTagsParams, TreeParams,
+    ArchiveData, ArchiveFormat, GetArchiveParams, GetBlameParams, GetBlobParams, GetBranchParams,
+    GetDiffParams, GetEntryParams, GetTagParams, GitReadEngine, ListBranchesParams,
+    ListCommitsParams, ListLanguagesParams, ListRefsParams, ListTagsParams, TreeParams,
 };
 use prusik_social::{SubmitPatchInput, WriteRecordInput, is_versioned_social_collection};
 use prusik_types::{
@@ -38,9 +39,9 @@ use crate::access::links::VerifiedLink;
 use crate::access::policy;
 use crate::domain::governance::{self, KnotGovernanceOp};
 use crate::domain::social::{self, RecordWriteOp};
-use crate::domain::{handover, identity, repo, spaces, sync};
+use crate::domain::{compute, handover, identity, repo, spaces, sync};
 use crate::http_types::{
-    ConditionalRangeSpec, CoreBody, CoreRequest, CoreResponse, CoreResult,
+    ComputeStreamSpec, ConditionalRangeSpec, CoreBody, CoreRequest, CoreResponse, CoreResult,
     conditional_range_response, parse_json_body, parse_optional_json_body,
 };
 
@@ -57,26 +58,55 @@ enum PreAuth {
 }
 
 impl PreAuth {
-    fn into_repo_read(self, nsid: &str) -> (HostedRepo, Option<AccountDid>) {
+    fn into_repo_read(self, nsid: &str) -> CoreResult<(HostedRepo, Option<AccountDid>)> {
         match self {
-            Self::RepoRead { repo, actor } => (repo, actor),
-            _ => panic!("missing RepoRead pre-auth for {nsid}"),
+            Self::RepoRead { repo, actor } => Ok((repo, actor)),
+            _ => Err(WireError::internal(format!(
+                "missing RepoRead pre-auth for {nsid}"
+            ))),
         }
     }
 
-    fn into_knot_jwt(self, nsid: &str) -> VerifiedServiceJwt {
+    fn into_knot_jwt(self, nsid: &str) -> CoreResult<VerifiedServiceJwt> {
         match self {
-            Self::KnotJwt(jwt) => jwt,
-            _ => panic!("missing KnotJwt pre-auth for {nsid}"),
+            Self::KnotJwt(jwt) => Ok(jwt),
+            _ => Err(WireError::internal(format!(
+                "missing KnotJwt pre-auth for {nsid}"
+            ))),
         }
     }
 
-    fn into_admin(self, nsid: &str) -> AccountDid {
+    fn into_admin(self, nsid: &str) -> CoreResult<AccountDid> {
         match self {
-            Self::Admin(admin) => admin,
-            _ => panic!("missing Admin pre-auth for {nsid}"),
+            Self::Admin(admin) => Ok(admin),
+            _ => Err(WireError::internal(format!(
+                "missing Admin pre-auth for {nsid}"
+            ))),
         }
     }
+}
+
+/// Authenticates a repo-scoped XRPC procedure (optionally rejecting blocked
+/// callers up front) and resolves the target [`HostedRepo`] using
+/// `spec.not_found`.
+async fn auth_and_load_repo(
+    svc: &KnotService,
+    req: &CoreRequest,
+    spec: &EndpointSpec,
+    repo_did: &RepoDid,
+    check_blocked: bool,
+) -> CoreResult<(VerifiedServiceJwt, HostedRepo)> {
+    let auth = jwt::authenticate_for_spec(svc, req, spec, Some(repo_did)).await?;
+    if check_blocked {
+        policy::ensure_not_blocked(svc, &auth.issuer).await?;
+    }
+    let hosted = svc
+        .registry
+        .get_repo(repo_did)
+        .await?
+        .ok_or_else(|| jwt::masked_not_found(spec.not_found))?;
+
+    Ok((auth, hosted))
 }
 
 fn unknown_xrpc_method(req: &CoreRequest, nsid: &str) -> WireError {
@@ -395,75 +425,18 @@ async fn dispatch_xrpc(
 
     let (pre_auth, mut verified_link) = pre_authenticate(svc, req, spec).await?;
 
-    let resp = match spec.nsid {
-        SyncListRepos::NSID
-        | SyncGetLatestCommit::NSID
-        | SyncGetRepoStatus::NSID
-        | SyncGetRepo::NSID
-        | SyncGetRecord::NSID
-        | SyncGetBlocks::NSID
-        | SyncListBlobs::NSID
-        | SyncGetBlob::NSID => {
-            dispatch_atproto_sync(svc, req, spec, pre_auth, &mut verified_link).await?
-        }
-
-        GetRecord::NSID
-        | ListRecords::NSID
-        | DescribeRepo::NSID
-        | CreateRecord::NSID
-        | PutRecord::NSID
-        | DeleteRecord::NSID
-        | UploadBlob::NSID => {
-            dispatch_atproto_repo(svc, req, spec, pre_auth, &mut verified_link).await?
-        }
-
-        GitGetTree::NSID
-        | GitListCommits::NSID
-        | GitListBranches::NSID
-        | GitGetBranch::NSID
-        | GitListTags::NSID
-        | GitGetTag::NSID
-        | GitGetBlob::NSID
-        | GitGetEntry::NSID
-        | GitGetBlame::NSID
-        | GitGetDiff::NSID
-        | GitGetArchive::NSID
-        | GitListLanguages::NSID
-        | GitListRefs::NSID => dispatch_tangled_git_reads(svc, req, spec, pre_auth).await?,
-
-        ListSpaces::NSID | ListRepoOps::NSID | RefreshLease::NSID | RegisterNotify::NSID => {
-            dispatch_tangled_spaces(svc, req, spec, pre_auth, &mut verified_link).await?
-        }
-
-        CreateInviteCode::NSID
-        | RedeemInviteCode::NSID
-        | HandoverRepo::NSID
-        | CancelHandover::NSID
-        | RepairHandover::NSID
-        | AckHandover::NSID
-        | SeedRepo::NSID
-        | FosterUploadBlob::NSID
-        | ReMintShadow::NSID => dispatch_tangled_temp_server(svc, req, spec, pre_auth).await?,
-
-        DescribeKnot::NSID
-        | DescribeServer::NSID
-        | ResolveHandle::NSID
-        | CreateRepo::NSID
-        | DeleteRepo::NSID
-        | SetDefaultBranch::NSID
-        | DeleteBranch::NSID
-        | ReceivePackProbe::NSID
-        | UploadPackProbe::NSID
-        | GetImportStatus::NSID
-        | ListRecordVersions::NSID
-        | SubmitPatch::NSID
-        | ReserveKey::NSID
-        | MintToken::NSID
-        | MintLink::NSID => {
-            dispatch_tangled_misc(svc, req, spec, pre_auth, &mut verified_link).await?
-        }
-
-        other => return Err(unknown_xrpc_method(req, other)),
+    let resp = if spec.nsid.starts_with("com.atproto.sync.") {
+        dispatch_atproto_sync(svc, req, spec, pre_auth, &mut verified_link).await?
+    } else if spec.nsid.starts_with("com.atproto.repo.") {
+        dispatch_atproto_repo(svc, req, spec, pre_auth, &mut verified_link).await?
+    } else if spec.nsid.starts_with("org.tangled.git.") && spec.method == XrpcMethod::Get {
+        dispatch_tangled_git_reads(svc, req, spec, pre_auth).await?
+    } else if spec.nsid.starts_with("org.tangled.space.") {
+        dispatch_tangled_spaces(svc, req, spec, pre_auth, &mut verified_link).await?
+    } else if spec.nsid.starts_with("org.tangled.temp.server.") {
+        dispatch_tangled_temp_server(svc, req, spec, pre_auth).await?
+    } else {
+        dispatch_tangled_misc(svc, req, spec, pre_auth, &mut verified_link).await?
     };
 
     Ok(resp.with_verified_link(verified_link.as_ref()))
@@ -486,7 +459,7 @@ async fn dispatch_atproto_sync(
             Ok(CoreResponse::ok_json(&out))
         }
         SyncGetLatestCommit::NSID => {
-            let (repo, _) = pre_auth.into_repo_read(spec.nsid);
+            let (repo, _) = pre_auth.into_repo_read(spec.nsid)?;
             let out = sync::get_latest_commit(svc, &repo).await?;
 
             Ok(CoreResponse::ok_json(&out))
@@ -516,7 +489,7 @@ async fn dispatch_atproto_sync(
             Err(sync::atproto_repo_not_found())
         }
         SyncGetRepo::NSID => {
-            let (repo, _) = pre_auth.into_repo_read(spec.nsid);
+            let (repo, _) = pre_auth.into_repo_read(spec.nsid)?;
             let q: SyncGetRepoQuery = req.parse_query()?;
             let car_bytes = sync::export_repo_car(svc, &repo.did, q.since.as_deref()).await?;
 
@@ -527,7 +500,7 @@ async fn dispatch_atproto_sync(
             ))
         }
         SyncGetRecord::NSID => {
-            let (repo, _) = pre_auth.into_repo_read(spec.nsid);
+            let (repo, _) = pre_auth.into_repo_read(spec.nsid)?;
             let q: SyncGetRecordQuery = req.parse_query()?;
             let car_bytes = sync::get_record_car(svc, &repo.did, &q.collection, &q.rkey).await?;
 
@@ -538,7 +511,7 @@ async fn dispatch_atproto_sync(
             ))
         }
         SyncGetBlocks::NSID => {
-            let (repo, _) = pre_auth.into_repo_read(spec.nsid);
+            let (repo, _) = pre_auth.into_repo_read(spec.nsid)?;
             let q: SyncGetBlocksQuery = req.parse_query()?;
             let car_bytes = sync::get_blocks_car(svc, &repo.did, &q.cids).await?;
 
@@ -549,7 +522,7 @@ async fn dispatch_atproto_sync(
             ))
         }
         SyncListBlobs::NSID => {
-            let (repo, _) = pre_auth.into_repo_read(spec.nsid);
+            let (repo, _) = pre_auth.into_repo_read(spec.nsid)?;
             let q: SyncListBlobsQuery = req.parse_query()?;
             let out = sync::list_blobs(
                 svc,
@@ -563,7 +536,7 @@ async fn dispatch_atproto_sync(
             Ok(CoreResponse::ok_json(&out))
         }
         SyncGetBlob::NSID => {
-            let (repo, _) = pre_auth.into_repo_read(spec.nsid);
+            let (repo, _) = pre_auth.into_repo_read(spec.nsid)?;
             let q: SyncGetBlobQuery = req.parse_query()?;
             let blob = sync::resolve_blob_download(svc, &repo, &q.cid).await?;
             let cache_control = match blob.visibility {
@@ -598,14 +571,14 @@ async fn dispatch_atproto_repo(
 ) -> CoreResult<CoreResponse> {
     match spec.nsid {
         GetRecord::NSID => {
-            let (repo, _) = pre_auth.into_repo_read(spec.nsid);
+            let (repo, _) = pre_auth.into_repo_read(spec.nsid)?;
             let q: GetRecordQuery = req.parse_query()?;
             let out = sync::get_record(svc, &repo, &q.collection, &q.rkey, q.cid.as_ref()).await?;
 
             Ok(CoreResponse::ok_json(&out))
         }
         ListRecords::NSID => {
-            let (repo, _) = pre_auth.into_repo_read(spec.nsid);
+            let (repo, _) = pre_auth.into_repo_read(spec.nsid)?;
             let q: ListRecordsQuery = req.parse_query()?;
             let out =
                 sync::list_records(svc, &repo, &q.collection, q.limit, q.cursor, q.reverse).await?;
@@ -625,9 +598,8 @@ async fn dispatch_atproto_repo(
         }
         CreateRecord::NSID | PutRecord::NSID | DeleteRecord::NSID => {
             let input: WriteRecordInput = parse_json_body(&req.body)?;
-            let repo_did = input.repo.clone();
 
-            if repo_did.as_str() == svc.knot_id.as_str() {
+            if input.repo.as_str() == svc.knot_id.as_str() {
                 let _admin = jwt::authenticate_admin_jwt_or_basic(svc, req, spec).await?;
                 let gov_op = match spec.nsid {
                     CreateRecord::NSID => KnotGovernanceOp::Create,
@@ -644,13 +616,7 @@ async fn dispatch_atproto_repo(
                 return Ok(CoreResponse::ok_json(&out));
             }
 
-            let auth = jwt::authenticate_for_spec(svc, req, spec, Some(&repo_did)).await?;
-            policy::ensure_not_blocked(svc, &auth.issuer).await?;
-            let hosted = svc
-                .registry
-                .get_repo(&repo_did)
-                .await?
-                .ok_or_else(sync::atproto_repo_not_found)?;
+            let (auth, hosted) = auth_and_load_repo(svc, req, spec, &input.repo, true).await?;
             let op = match spec.nsid {
                 CreateRecord::NSID => RecordWriteOp::Create,
                 PutRecord::NSID => RecordWriteOp::Put,
@@ -706,7 +672,7 @@ async fn dispatch_tangled_git_reads(
     spec: &EndpointSpec,
     pre_auth: PreAuth,
 ) -> CoreResult<CoreResponse> {
-    let (repo, _) = pre_auth.into_repo_read(spec.nsid);
+    let (repo, _) = pre_auth.into_repo_read(spec.nsid)?;
     let engine = svc.read_engine(&repo);
 
     match spec.nsid {
@@ -837,32 +803,25 @@ async fn dispatch_tangled_git_reads(
     }
 }
 
-async fn handle_git_get_archive(
-    svc: &KnotService,
+/// Formats an already-built repository archive into a conditional/range-aware
+/// HTTP [`CoreResponse`] for `org.tangled.git.getArchive`.
+pub fn format_xrpc_archive_response(
     req: &CoreRequest,
-    repo: &HostedRepo,
-    engine: &GitReadEngine,
-) -> CoreResult<CoreResponse> {
-    let q: GitGetArchiveQuery = req.parse_query()?;
-    let archive = engine
-        .get_archive(GetArchiveParams {
-            refspec: q.refspec,
-            prefix: q.prefix,
-            format: q.format,
-            max_archive_bytes: None,
-        })
-        .await?;
-
-    let cache = git_read_cache_control(repo.visibility);
+    repo_did: &RepoDid,
+    visibility: Visibility,
+    service_url: &str,
+    archive: ArchiveData,
+) -> CoreResponse {
+    let cache = git_read_cache_control(visibility);
     let link_query = {
         let mut link_q = url::form_urlencoded::Serializer::new(String::new());
         link_q.append_pair("format", archive.format.as_str());
         link_q.append_pair("prefix", archive.prefix.as_str());
         link_q.append_pair("ref", &archive.commit.to_hex());
-        link_q.append_pair("repo", repo.did.as_str());
+        link_q.append_pair("repo", repo_did.as_str());
         link_q.finish()
     };
-    let base = svc.config.service_url.as_str().trim_end_matches('/');
+    let base = service_url.trim_end_matches('/');
     let link = format!(
         "<{base}/xrpc/{}?{link_query}>; rel=\"immutable\"",
         GitGetArchive::NSID
@@ -870,7 +829,7 @@ async fn handle_git_get_archive(
 
     let total_size = archive.bytes.len() as u64;
     let bytes = archive.bytes;
-    Ok(conditional_range_response(
+    conditional_range_response(
         req,
         ConditionalRangeSpec {
             content_type: archive.content_type,
@@ -887,6 +846,55 @@ async fn handle_git_get_archive(
             Some(r) => CoreBody::Bytes(bytes.slice(r.start as usize..r.end as usize)),
             None => CoreBody::Bytes(bytes),
         },
+    )
+}
+
+async fn handle_git_get_archive(
+    svc: &KnotService,
+    req: &CoreRequest,
+    repo: &HostedRepo,
+    engine: &GitReadEngine,
+) -> CoreResult<CoreResponse> {
+    let q: GitGetArchiveQuery = req.parse_query()?;
+    if svc.config.compute_offload.is_some()
+        && compute::repo_exceeds_local_pack_budget(svc, &repo.did).await?
+    {
+        let snapshot_key = compute::stage_git_snapshot(svc, &repo.did).await?;
+        return Ok(CoreResponse {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: CoreBody::compute_stream(ComputeStreamSpec::Archive {
+                repo_did: repo.did.clone(),
+                object_format: repo.object_format,
+                snapshot_key,
+                refspec: q.refspec,
+                prefix: q.prefix,
+                format: q.format.as_str().to_owned(),
+                git_wire: false,
+                visibility: Some(repo.visibility),
+                service_url: Some(svc.config.service_url.as_str().to_owned()),
+                if_none_match: req.header_str(&header::IF_NONE_MATCH).map(str::to_owned),
+                if_range: req.header_str(&header::IF_RANGE).map(str::to_owned),
+                range: req.header_str(&header::RANGE).map(str::to_owned),
+            }),
+        });
+    }
+
+    let archive = engine
+        .get_archive(GetArchiveParams {
+            refspec: q.refspec,
+            prefix: q.prefix,
+            format: q.format,
+            max_archive_bytes: None,
+        })
+        .await?;
+
+    Ok(format_xrpc_archive_response(
+        req,
+        &repo.did,
+        repo.visibility,
+        svc.config.service_url.as_str(),
+        archive,
     ))
 }
 
@@ -929,20 +937,14 @@ async fn dispatch_tangled_spaces(
         }
         RefreshLease::NSID => {
             let input: spaces::RefreshLeaseInput = parse_json_body(&req.body)?;
-            let auth = jwt::authenticate_for_spec(svc, req, spec, Some(&input.repo)).await?;
-            policy::ensure_not_blocked(svc, &auth.issuer).await?;
-            let hosted = svc
-                .registry
-                .get_repo(&input.repo)
-                .await?
-                .ok_or_else(|| jwt::masked_not_found(spec.not_found))?;
+            let (auth, hosted) = auth_and_load_repo(svc, req, spec, &input.repo, true).await?;
             let out =
                 spaces::refresh_lease(svc, &hosted, &auth.issuer, input.indexer.as_ref()).await?;
 
             Ok(CoreResponse::ok_json(&out))
         }
         RegisterNotify::NSID => {
-            let auth = pre_auth.into_knot_jwt(spec.nsid);
+            let auth = pre_auth.into_knot_jwt(spec.nsid)?;
             let input: spaces::RegisterNotifyInput = parse_json_body(&req.body)?;
             let out = spaces::register_notify(svc, &auth.issuer, input).await?;
 
@@ -962,35 +964,35 @@ async fn dispatch_tangled_temp_server(
 ) -> CoreResult<CoreResponse> {
     match spec.nsid {
         CreateInviteCode::NSID => {
-            let admin = pre_auth.into_admin(spec.nsid);
+            let admin = pre_auth.into_admin(spec.nsid)?;
             let input: CreateInviteCodeInput = parse_optional_json_body(&req.body)?;
             let out = governance::create_invite_code(svc, &admin, input).await?;
 
             Ok(CoreResponse::ok_json(&out))
         }
         RedeemInviteCode::NSID => {
-            let auth = pre_auth.into_knot_jwt(spec.nsid);
+            let auth = pre_auth.into_knot_jwt(spec.nsid)?;
             let input: governance::RedeemInviteInput = parse_json_body(&req.body)?;
             let out = governance::redeem_invite_code(svc, &auth.issuer, input).await?;
 
             Ok(CoreResponse::ok_json(&out))
         }
         HandoverRepo::NSID => {
-            let _admin = pre_auth.into_admin(spec.nsid);
+            let _admin = pre_auth.into_admin(spec.nsid)?;
             let input: handover::HandoverInput = parse_json_body(&req.body)?;
             let out = handover::handover_repo(svc, input).await?;
 
             Ok(CoreResponse::ok_json(&out))
         }
         CancelHandover::NSID => {
-            let _admin = pre_auth.into_admin(spec.nsid);
+            let _admin = pre_auth.into_admin(spec.nsid)?;
             let input: handover::CancelHandoverInput = parse_json_body(&req.body)?;
             let out = handover::cancel_handover(svc, input).await?;
 
             Ok(CoreResponse::ok_json(&out))
         }
         RepairHandover::NSID => {
-            let _admin = pre_auth.into_admin(spec.nsid);
+            let _admin = pre_auth.into_admin(spec.nsid)?;
             let input: RepairHandoverInput = parse_optional_json_body(&req.body)?;
             let out = handover::repair_handover(svc, input).await?;
 
@@ -1003,14 +1005,14 @@ async fn dispatch_tangled_temp_server(
             Ok(CoreResponse::ok_json(&out))
         }
         SeedRepo::NSID => {
-            let admin = pre_auth.into_admin(spec.nsid);
+            let admin = pre_auth.into_admin(spec.nsid)?;
             let input: handover::SeedRepoInput = parse_json_body(&req.body)?;
             let out = handover::foster_seed_repo(svc, &admin, input).await?;
 
             Ok(CoreResponse::ok_json(&out))
         }
         FosterUploadBlob::NSID => {
-            let _admin = pre_auth.into_admin(spec.nsid);
+            let _admin = pre_auth.into_admin(spec.nsid)?;
             let q: FosterUploadBlobQuery = req.parse_query()?;
             let out = handover::foster_upload_blob(
                 svc,
@@ -1023,7 +1025,7 @@ async fn dispatch_tangled_temp_server(
             Ok(CoreResponse::ok_json(&out))
         }
         ReMintShadow::NSID => {
-            let _admin = pre_auth.into_admin(spec.nsid);
+            let _admin = pre_auth.into_admin(spec.nsid)?;
             let input: handover::ReMintShadowInput = parse_json_body(&req.body)?;
             let out = handover::foster_remint_shadow(svc, input).await?;
 
@@ -1053,7 +1055,7 @@ async fn dispatch_tangled_misc(
             Ok(CoreResponse::ok_json(&out))
         }
         CreateRepo::NSID => {
-            let auth = pre_auth.into_knot_jwt(spec.nsid);
+            let auth = pre_auth.into_knot_jwt(spec.nsid)?;
             let input: repo::CreateRepoInput = parse_json_body(&req.body)?;
             let out = repo::create_repo(svc, &auth.issuer, input).await?;
 
@@ -1074,12 +1076,7 @@ async fn dispatch_tangled_misc(
         SetDefaultBranch::NSID => {
             let input: repo::SetDefaultBranchInput = parse_json_body(&req.body)?;
             let _ = BranchName::new(&input.branch)?;
-            let auth = jwt::authenticate_for_spec(svc, req, spec, Some(&input.repo)).await?;
-            let hosted = svc
-                .registry
-                .get_repo(&input.repo)
-                .await?
-                .ok_or_else(|| jwt::masked_not_found(spec.not_found))?;
+            let (auth, hosted) = auth_and_load_repo(svc, req, spec, &input.repo, false).await?;
             let out = repo::set_default_branch(svc, &auth.issuer, &hosted, &input.branch).await?;
 
             Ok(CoreResponse::ok_json(&out))
@@ -1087,24 +1084,14 @@ async fn dispatch_tangled_misc(
         DeleteBranch::NSID => {
             let input: repo::DeleteBranchInput = parse_json_body(&req.body)?;
             let _ = BranchName::new(&input.branch)?;
-            let auth = jwt::authenticate_for_spec(svc, req, spec, Some(&input.repo)).await?;
-            let hosted = svc
-                .registry
-                .get_repo(&input.repo)
-                .await?
-                .ok_or_else(|| jwt::masked_not_found(spec.not_found))?;
+            let (auth, hosted) = auth_and_load_repo(svc, req, spec, &input.repo, false).await?;
             let out = repo::delete_branch(svc, &auth.issuer, &hosted, &input.branch).await?;
 
             Ok(CoreResponse::ok_json(&out))
         }
         ReceivePackProbe::NSID => {
             let input: repo::GitAuthProbeInput = parse_json_body(&req.body)?;
-            let auth = jwt::authenticate_for_spec(svc, req, spec, Some(&input.repo)).await?;
-            let hosted = svc
-                .registry
-                .get_repo(&input.repo)
-                .await?
-                .ok_or_else(|| jwt::masked_not_found(spec.not_found))?;
+            let (auth, hosted) = auth_and_load_repo(svc, req, spec, &input.repo, false).await?;
             let out = repo::authorize_receive_pack_probe(svc, &hosted, &auth.issuer).await?;
 
             Ok(CoreResponse::ok_json(&out))
@@ -1115,7 +1102,7 @@ async fn dispatch_tangled_misc(
                 svc,
                 req,
                 AuthScheme::BearerOnly,
-                jwt::audience_for_spec(spec, Some(&input.repo)),
+                jwt::audience_for_spec(spec, Some(&input.repo))?,
                 &[UploadPackProbe::NSID, ReceivePackProbe::NSID],
                 spec.replay,
             )
@@ -1130,7 +1117,7 @@ async fn dispatch_tangled_misc(
             Ok(CoreResponse::ok_json(&out))
         }
         GetImportStatus::NSID => {
-            let (repo, actor) = pre_auth.into_repo_read(spec.nsid);
+            let (repo, actor) = pre_auth.into_repo_read(spec.nsid)?;
             let out = repo::imports::get_import_status(svc, &repo, actor.as_ref()).await?;
 
             Ok(CoreResponse::ok_json(&out))
@@ -1168,20 +1155,13 @@ async fn dispatch_tangled_misc(
         }
         SubmitPatch::NSID => {
             let input: SubmitPatchInput = parse_json_body(&req.body)?;
-            let repo_did = input.repo.clone();
-            let auth = jwt::authenticate_for_spec(svc, req, spec, Some(&repo_did)).await?;
-            policy::ensure_not_blocked(svc, &auth.issuer).await?;
-            let hosted = svc
-                .registry
-                .get_repo(&repo_did)
-                .await?
-                .ok_or_else(|| jwt::masked_not_found(spec.not_found))?;
+            let (auth, hosted) = auth_and_load_repo(svc, req, spec, &input.repo, true).await?;
             let out = social::submit_patch(svc, &hosted, &auth.issuer, input).await?;
 
             Ok(CoreResponse::ok_json(&out))
         }
         ReserveKey::NSID => {
-            let auth = pre_auth.into_knot_jwt(spec.nsid);
+            let auth = pre_auth.into_knot_jwt(spec.nsid)?;
             let input: governance::ReserveKeyInput = parse_json_body(&req.body)?;
             let out = governance::reserve_key(svc, &auth.issuer, input).await?;
 
@@ -1190,13 +1170,7 @@ async fn dispatch_tangled_misc(
         MintToken::NSID => {
             let input: governance::MintTokenInput = parse_json_body(&req.body)?;
             let _ = governance::parse_did_service(&input.aud)?;
-            let auth = jwt::authenticate_for_spec(svc, req, spec, Some(&input.repo)).await?;
-            policy::ensure_not_blocked(svc, &auth.issuer).await?;
-            let hosted = svc
-                .registry
-                .get_repo(&input.repo)
-                .await?
-                .ok_or_else(|| jwt::masked_not_found(spec.not_found))?;
+            let (auth, hosted) = auth_and_load_repo(svc, req, spec, &input.repo, true).await?;
             let out = governance::mint_token(svc, &hosted, &auth.issuer, input).await?;
 
             Ok(CoreResponse::ok_json(&out))
@@ -1204,13 +1178,7 @@ async fn dispatch_tangled_misc(
         MintLink::NSID => {
             let input: governance::MintLinkInput = parse_json_body(&req.body)?;
             governance::validate_mint_link_method(input.method.as_str())?;
-            let auth = jwt::authenticate_for_spec(svc, req, spec, Some(&input.repo)).await?;
-            policy::ensure_not_blocked(svc, &auth.issuer).await?;
-            let hosted = svc
-                .registry
-                .get_repo(&input.repo)
-                .await?
-                .ok_or_else(|| jwt::masked_not_found(spec.not_found))?;
+            let (auth, hosted) = auth_and_load_repo(svc, req, spec, &input.repo, true).await?;
             let out = governance::mint_link(svc, &hosted, &auth.issuer, input).await?;
 
             Ok(CoreResponse::ok_json(&out).with_static_header(header::CACHE_CONTROL, "no-store"))

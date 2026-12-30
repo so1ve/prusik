@@ -10,8 +10,9 @@ use prusik_git::{
     RemoteDiscovery, build_pack, discover_remote_refs, ingest_pack, pack_object_key,
 };
 use prusik_ports::{
-    CommitRow, HostedRepo, ImportState, PackLocation, PackMeta, PackState, PutOptions, RefSnapshot,
-    RefUpdate, RemoteSyncAuth, RemoteSyncRequest, RepoPatch,
+    CommitRow, HostedRepo, ImportState, LocalForkRequest, PackLocation, PackMeta, PackState,
+    PutOptions, RefSnapshot, RefUpdate, RemoteSyncAuth, RemoteSyncRequest, RemoteSyncSummary,
+    RepoPatch,
 };
 use prusik_social::ManifestSource;
 use prusik_types::{
@@ -23,7 +24,7 @@ use url::Url;
 
 use crate::KnotService;
 use crate::access::policy;
-use crate::domain::compute::{RemoteFetchOptions, fetch_remote_pack_and_refs};
+use crate::domain::compute::{self, RemoteFetchOptions, fetch_remote_pack_and_refs};
 use crate::domain::spaces;
 use crate::http_types::{CoreResult, url_is_https_or_loopback};
 use crate::store::commit::RefsPushCommit;
@@ -223,9 +224,7 @@ pub async fn resolve_source_object_format(
             if let Some(disc) = prefetched.as_ref() {
                 return disc.object_format;
             }
-            if svc.config.compute_offload.is_none()
-                && let Ok(disc) = discover_remote_refs(svc.http.as_ref(), clean_url, auth).await
-            {
+            if let Ok(disc) = discover_remote_refs(svc.http.as_ref(), clean_url, auth).await {
                 let fmt = disc.object_format;
                 *prefetched = Some(disc);
                 return fmt;
@@ -417,6 +416,23 @@ async fn copy_local_repo_data(
     source: &HostedRepo,
     dest: &HostedRepo,
 ) -> CoreResult<()> {
+    if let Some(offload) = &svc.config.compute_offload
+        && compute::repo_exceeds_local_pack_budget(svc, &source.did).await?
+    {
+        let snapshot_key = compute::stage_git_snapshot(svc, &source.did).await?;
+        let offload_res = offload
+            .run_local_fork(LocalForkRequest {
+                source_repo_did: source.did.clone(),
+                dest_repo_did: dest.did.clone(),
+                object_format: source.object_format,
+                snapshot_key: snapshot_key.clone(),
+            })
+            .await;
+        compute::delete_staged_objects_best_effort(svc, &source.did, &[snapshot_key]).await;
+        let summary = offload_res?;
+        return apply_offloaded_sync_summary(svc, dest, summary).await;
+    }
+
     let src_refs = svc.meta.list_refs(&source.did).await?;
     let public_refs: BTreeMap<RefName, Oid> = src_refs
         .refs
@@ -453,32 +469,28 @@ async fn copy_local_repo_data(
     .await
 }
 
-async fn fetch_and_apply_remote(
+async fn apply_offloaded_sync_summary(
     svc: &KnotService,
     dest: &HostedRepo,
-    clean_url: &Url,
-    auth: &RemoteSyncAuth,
-    prefetched: Option<RemoteDiscovery>,
+    summary: RemoteSyncSummary,
 ) -> CoreResult<()> {
-    if let Some(offload) = &svc.config.compute_offload {
-        let req = RemoteSyncRequest {
-            repo_did: dest.did.clone(),
-            source_url: clean_url.as_str().to_owned(),
-            object_format: Some(dest.object_format),
-            auth: auth.clone(),
-            ref_prefixes: vec![
-                "HEAD".to_owned(),
-                "refs/heads/".to_owned(),
-                "refs/tags/".to_owned(),
-            ],
-            limits: svc.config.pack_limits,
-        };
-        let summary = offload.run_remote_sync(req).await?;
+    let remote_pack_key = summary.pack.as_ref().and_then(|p| {
+        let canonical = pack_object_key(&dest.did, &p.pack_id);
+        p.pack_key
+            .as_deref()
+            .filter(|k| *k == canonical)
+            .map(|_| canonical)
+    });
+
+    let res = async {
         if summary.object_format != dest.object_format {
             return Err(WireError::invalid_request(format!(
                 "remote repository object format ({}) does not match destination format ({})",
                 summary.object_format, dest.object_format
             )));
+        }
+        if let Some(pack) = &summary.pack {
+            svc.enforce_storage_quota(dest, pack.byte_size).await?;
         }
         let public_refs: BTreeMap<RefName, Oid> = summary
             .refs
@@ -499,7 +511,7 @@ async fn fetch_and_apply_remote(
             ),
             None => (None, Vec::new(), Vec::new()),
         };
-        return commit_imported_state(
+        commit_imported_state(
             svc,
             dest,
             pack_meta,
@@ -508,7 +520,40 @@ async fn fetch_and_apply_remote(
             public_refs,
             summary.default_branch,
         )
-        .await;
+        .await
+    }
+    .await;
+
+    if res.is_err()
+        && let Some(key) = remote_pack_key
+    {
+        compute::delete_staged_objects_best_effort(svc, &dest.did, &[key]).await;
+    }
+
+    res
+}
+
+async fn fetch_and_apply_remote(
+    svc: &KnotService,
+    dest: &HostedRepo,
+    clean_url: &Url,
+    auth: &RemoteSyncAuth,
+    prefetched: Option<RemoteDiscovery>,
+) -> CoreResult<()> {
+    if let Some(offload) = &svc.config.compute_offload {
+        let req = RemoteSyncRequest {
+            repo_did: dest.did.clone(),
+            source_url: clean_url.as_str().to_owned(),
+            object_format: Some(dest.object_format),
+            auth: auth.clone(),
+            ref_prefixes: vec![
+                "HEAD".to_owned(),
+                "refs/heads/".to_owned(),
+                "refs/tags/".to_owned(),
+            ],
+        };
+        let summary = offload.run_remote_sync(req).await?;
+        return apply_offloaded_sync_summary(svc, dest, summary).await;
     }
 
     let fetched = fetch_remote_pack_and_refs(
@@ -578,18 +623,18 @@ async fn install_imported_pack_and_refs(
     .await?;
 
     let byte_size = ingested.pack_bytes.len() as u64;
-    let inline_bytes = if byte_size <= DEFAULT_INLINE_PACK_THRESHOLD_BYTES {
-        Some(ingested.pack_bytes)
+    let (inline_bytes, remote_pack_key) = if byte_size <= DEFAULT_INLINE_PACK_THRESHOLD_BYTES {
+        (Some(ingested.pack_bytes), None)
     } else {
         let key = pack_object_key(&dest.did, &pack_id);
         svc.objects
             .put(&key, ingested.pack_bytes, PutOptions::default())
             .await?;
-        None
+        (None, Some(key))
     };
     let pack_meta = active_pack_meta(svc, pack_id, byte_size, ingested.object_count, inline_bytes);
 
-    commit_imported_state(
+    let res = commit_imported_state(
         svc,
         dest,
         Some(pack_meta),
@@ -598,7 +643,14 @@ async fn install_imported_pack_and_refs(
         public_refs,
         default_branch,
     )
-    .await
+    .await;
+    if res.is_err()
+        && let Some(key) = remote_pack_key
+    {
+        compute::delete_staged_objects_best_effort(svc, &dest.did, &[key]).await;
+    }
+
+    res
 }
 
 async fn commit_imported_state(

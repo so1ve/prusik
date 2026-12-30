@@ -209,9 +209,10 @@ fn delete_repo_propagates_meta_errors_and_admin_force_overrides_pds_declaration(
             .await;
         assert_eq!(fail_resp.status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(
-            h.registry.get_repo(&repo_did).await.unwrap().is_some(),
-            "registry entry must remain when meta.delete_repo fails"
+            h.registry.get_repo(&repo_did).await.unwrap().is_none(),
+            "registry must be tombstoned before meta.delete_repo so a meta failure never leaves a hollow live repo"
         );
+        assert!(h.registry.is_deleted(&repo_did).await.unwrap());
         h.meta.set_fail_delete_repo(false);
 
         // Bob (non-admin) creates a public repo whose PDS still serves its
@@ -490,5 +491,223 @@ fn xrpc_dispatcher_bijects_all_56_inbound_endpoints_and_rejects_wrong_methods() 
                 .as_str()
                 .is_some_and(|m| m.contains("unknown XRPC method"))
         );
+    });
+}
+
+#[test]
+fn delete_repo_checks_pds_http_status_deletes_registry_meta_before_objects_and_cleans_staging() {
+    use std::ops::Range;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+
+    use http::HeaderMap;
+    use prusik_ports::{
+        Clock, HttpResponse, ListPage, ObjectMeta, PortError, PresignRequest, PresignedUrl,
+        RepoMetaStore, portable_async_trait,
+    };
+
+    use crate::tests::harness::{CustomStores, ManualClock, MemMeta, MemObjects, MemRegistry};
+
+    struct OrderCheckingObjects {
+        inner: Arc<MemObjects>,
+        registry: Arc<MemRegistry>,
+        meta: Arc<MemMeta>,
+        watched: std::sync::Mutex<Option<RepoDid>>,
+        saw_cleanup: AtomicBool,
+        registry_live_during_cleanup: AtomicBool,
+        meta_live_during_cleanup: AtomicBool,
+        fail_deletes: AtomicBool,
+    }
+
+    #[portable_async_trait]
+    impl ObjectStore for OrderCheckingObjects {
+        async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, PortError> {
+            self.inner.head(key).await
+        }
+
+        async fn get(&self, key: &str) -> Result<Option<Bytes>, PortError> {
+            self.inner.get(key).await
+        }
+
+        async fn get_range(&self, key: &str, range: Range<u64>) -> Result<Bytes, PortError> {
+            self.inner.get_range(key, range).await
+        }
+
+        async fn put(&self, key: &str, body: Bytes, opts: PutOptions) -> Result<(), PortError> {
+            self.inner.put(key, body, opts).await
+        }
+
+        async fn delete_batch(&self, keys: &[String]) -> Result<(), PortError> {
+            let watched = self.watched.lock().unwrap().clone();
+            if let Some(did) = watched {
+                self.saw_cleanup.store(true, Ordering::SeqCst);
+                if self.registry.get_repo(&did).await?.is_some() {
+                    self.registry_live_during_cleanup
+                        .store(true, Ordering::SeqCst);
+                }
+                if self.meta.get_repo(&did).await?.is_some() {
+                    self.meta_live_during_cleanup.store(true, Ordering::SeqCst);
+                }
+            }
+            if self.fail_deletes.load(Ordering::SeqCst) {
+                return Err(PortError::Unavailable(
+                    "injected object delete error".into(),
+                ));
+            }
+            self.inner.delete_batch(keys).await
+        }
+
+        async fn list(
+            &self,
+            prefix: &str,
+            cursor: Option<&str>,
+            limit: u32,
+        ) -> Result<ListPage, PortError> {
+            self.inner.list(prefix, cursor, limit).await
+        }
+
+        async fn presign(&self, req: PresignRequest) -> Result<Option<PresignedUrl>, PortError> {
+            self.inner.presign(req).await
+        }
+    }
+
+    block_on(async {
+        let now_secs = 1_780_309_900i64;
+        let clock = Arc::new(ManualClock::new((now_secs as u64) * 1_000_000));
+        let objects = Arc::new(MemObjects::new());
+        let meta = Arc::new(MemMeta::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
+        let registry = Arc::new(MemRegistry::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
+        let checker = Arc::new(OrderCheckingObjects {
+            inner: Arc::clone(&objects),
+            registry: Arc::clone(&registry),
+            meta: Arc::clone(&meta),
+            watched: std::sync::Mutex::new(None),
+            saw_cleanup: AtomicBool::new(false),
+            registry_live_during_cleanup: AtomicBool::new(false),
+            meta_live_during_cleanup: AtomicBool::new(false),
+            fail_deletes: AtomicBool::new(false),
+        });
+        let h = Harness::with_custom_stores(
+            CustomStores {
+                clock,
+                now_secs,
+                objects: Arc::clone(&objects),
+                object_store: Arc::clone(&checker) as Arc<dyn ObjectStore>,
+                meta: Arc::clone(&meta),
+                meta_store: Arc::clone(&meta) as Arc<dyn RepoMetaStore>,
+                registry: Arc::clone(&registry),
+            },
+            |_| {},
+        );
+
+        let pds_status = Arc::new(AtomicU16::new(503));
+        let pds_status_clone = Arc::clone(&pds_status);
+        h.http.set_handler(move |req| {
+            if req.url.host_str() == Some("pds.example.com")
+                && req.url.path() == "/xrpc/com.atproto.repo.getRecord"
+            {
+                let code = StatusCode::from_u16(pds_status_clone.load(Ordering::SeqCst)).unwrap();
+                return Some(Ok(HttpResponse {
+                    status: code,
+                    headers: HeaderMap::new(),
+                    body: Bytes::from_static(b"{\"error\":\"PdsStatus\"}"),
+                }));
+            }
+            None
+        });
+
+        let repo1_str = h.create_repo("del-pds-status", false, "dps-cr-1").await;
+        let repo1 = RepoDid::new(&repo1_str).unwrap();
+        let seeded_keys = [
+            format!("packs/{repo1_str}/p1.pack"),
+            format!("blobs/{repo1_str}/b1"),
+            format!("lfs/{repo1_str}/l1"),
+            format!("staging/packs/{repo1_str}/sp1.pack"),
+            format!("staging/snapshots/{repo1_str}/snap1.json"),
+        ];
+        for key in &seeded_keys {
+            objects.insert(key, b"payload".as_slice());
+        }
+
+        // 503, 500, and 429 from owner's PDS must REJECT deletion (never
+        // silently treat transient upstream errors as declaration absent!).
+        for (idx, code) in [503u16, 500, 429].into_iter().enumerate() {
+            pds_status.store(code, Ordering::SeqCst);
+            let resp = h
+                .post_xrpc_authed(
+                    "org.tangled.repo.deleteRepo",
+                    &json!({ "repo": repo1_str, "force": false }),
+                    &h.alice_signer,
+                    &h.alice,
+                    &repo1_str,
+                    &format!("dps-reject-{idx}"),
+                )
+                .await;
+            assert_eq!(
+                resp.status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "PDS HTTP {code} must block deleteRepo"
+            );
+            assert!(registry.get_repo(&repo1).await.unwrap().is_some());
+            assert!(objects.contains(&seeded_keys[0]));
+        }
+
+        // 404 Not Found -> proceeds, removes registry & meta BEFORE deleting
+        // all 5 prefixes.
+        *checker.watched.lock().unwrap() = Some(repo1.clone());
+        pds_status.store(404, Ordering::SeqCst);
+        let del1 = h
+            .post_xrpc_authed(
+                "org.tangled.repo.deleteRepo",
+                &json!({ "repo": repo1_str, "force": false }),
+                &h.alice_signer,
+                &h.alice,
+                &repo1_str,
+                "dps-allow-404",
+            )
+            .await;
+        assert_eq!(del1.status, StatusCode::OK);
+        assert!(checker.saw_cleanup.load(Ordering::SeqCst));
+        assert!(
+            !checker.registry_live_during_cleanup.load(Ordering::SeqCst),
+            "registry entry must be removed before object deletion"
+        );
+        assert!(
+            !checker.meta_live_during_cleanup.load(Ordering::SeqCst),
+            "meta entry must be removed before object deletion"
+        );
+        assert!(registry.is_deleted(&repo1).await.unwrap());
+        for key in &seeded_keys {
+            assert!(
+                !objects.contains(key),
+                "expected {key} to be deleted during deleteRepo"
+            );
+        }
+
+        // 400 Bad Request -> allows deletion even when best-effort object
+        // cleanup errors.
+        let repo2_str = h.create_repo("del-pds-400", false, "dps-cr-2").await;
+        let repo2 = RepoDid::new(&repo2_str).unwrap();
+        objects.insert(
+            format!("staging/packs/{repo2_str}/sp2.pack"),
+            b"x".as_slice(),
+        );
+        *checker.watched.lock().unwrap() = Some(repo2.clone());
+        checker.fail_deletes.store(true, Ordering::SeqCst);
+        pds_status.store(400, Ordering::SeqCst);
+        let del2 = h
+            .post_xrpc_authed(
+                "org.tangled.repo.deleteRepo",
+                &json!({ "repo": repo2_str, "force": false }),
+                &h.alice_signer,
+                &h.alice,
+                &repo2_str,
+                "dps-allow-400",
+            )
+            .await;
+        assert_eq!(del2.status, StatusCode::OK);
+        assert!(registry.get_repo(&repo2).await.unwrap().is_none());
+        assert!(registry.is_deleted(&repo2).await.unwrap());
+        assert!(meta.get_repo(&repo2).await.unwrap().is_none());
     });
 }

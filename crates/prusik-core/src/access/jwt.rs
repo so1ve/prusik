@@ -56,25 +56,25 @@ pub fn masked_not_found(style: NotFoundStyle) -> WireError {
 /// Resolves the permitted JWT `aud` scope from `spec.audience` and optional
 /// target repository DID.
 ///
-/// Panics if called in violation of `spec.audience` (an internal invariant bug
-/// rather than a recoverable request error).
-pub fn audience_for_spec<'a>(spec: &EndpointSpec, repo: Option<&'a RepoDid>) -> AudienceScope<'a> {
+/// Returns an internal error if called in violation of `spec.audience`.
+pub fn audience_for_spec<'a>(
+    spec: &EndpointSpec,
+    repo: Option<&'a RepoDid>,
+) -> CoreResult<AudienceScope<'a>> {
     match (spec.audience, repo) {
-        (AudiencePolicy::KnotOnly, _) => AudienceScope::KnotOnly,
-        (AudiencePolicy::RepoOnly, Some(did)) => AudienceScope::RepoOnly(did),
-        (AudiencePolicy::KnotOrRepo, Some(did)) => AudienceScope::KnotOrRepo(did),
+        (AudiencePolicy::KnotOnly, _) => Ok(AudienceScope::KnotOnly),
+        (AudiencePolicy::RepoOnly, Some(did)) => Ok(AudienceScope::RepoOnly(did)),
+        (AudiencePolicy::KnotOrRepo, Some(did)) => Ok(AudienceScope::KnotOrRepo(did)),
         (AudiencePolicy::RepoOnly | AudiencePolicy::KnotOrRepo, None) => {
-            panic!(
+            Err(WireError::internal(format!(
                 "endpoint {} requires a repository DID for audience verification",
                 spec.nsid
-            );
+            )))
         }
-        (AudiencePolicy::None, _) => {
-            panic!(
-                "endpoint {} does not specify a JWT audience policy",
-                spec.nsid
-            );
-        }
+        (AudiencePolicy::None, _) => Err(WireError::internal(format!(
+            "endpoint {} does not specify a JWT audience policy",
+            spec.nsid
+        ))),
     }
 }
 
@@ -203,7 +203,7 @@ pub async fn verify_parsed_jwt_for_spec(
     spec: &EndpointSpec,
     repo: Option<&RepoDid>,
 ) -> CoreResult<VerifiedServiceJwt> {
-    let audience = audience_for_spec(spec, repo);
+    let audience = audience_for_spec(spec, repo)?;
 
     verify_parsed_jwt(svc, parsed, audience, &[spec.nsid], spec.replay).await
 }
@@ -216,7 +216,7 @@ pub async fn authenticate_for_spec(
     spec: &EndpointSpec,
     repo: Option<&RepoDid>,
 ) -> CoreResult<VerifiedServiceJwt> {
-    let audience = audience_for_spec(spec, repo);
+    let audience = audience_for_spec(spec, repo)?;
 
     authenticate_required(
         svc,
@@ -350,12 +350,12 @@ pub async fn resolve_readable_xrpc_repo(
     req: &CoreRequest,
     spec: &EndpointSpec,
 ) -> CoreResult<(HostedRepo, Option<AccountDid>, Option<VerifiedLink>)> {
-    let param_name = spec.repo_param.unwrap_or_else(|| {
-        panic!(
+    let param_name = spec.repo_param.ok_or_else(|| {
+        WireError::internal(format!(
             "endpoint {} does not declare a repo query parameter",
             spec.nsid
-        )
-    });
+        ))
+    })?;
     let raw = req
         .query_param(param_name)
         .filter(|s| !s.is_empty())

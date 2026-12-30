@@ -13,11 +13,11 @@ use prusik_atrepo::decode_car;
 use prusik_git::{write_flush, write_str};
 use prusik_ports::{
     Clock, CompactionRequest, CompactionSummary, CompactionSwapTx, ComputeOffload, GitMetaReader,
-    HeavyIngestRequest, ListPage, ObjectMeta, ObjectStore, OffloadedReceivePackResult,
-    PackLocation, PackMeta, PackState, PortError, PreparedPackSummary, PresignMethod,
-    PresignRequest, PresignedUrl, PushCommitTx, PutOptions, ReceivePackCaps, RegistryStore,
-    RejectedRefCommand, RemoteSyncRequest, RemoteSyncSummary, RepoGitSnapshot, RepoMetaStore,
-    ReportStatusMode, portable_async_trait,
+    HeavyIngestRequest, ListPage, LocalForkRequest, ObjectMeta, ObjectStore,
+    OffloadedReceivePackResult, PackLocation, PackMeta, PackState, PortError, PreparedPackSummary,
+    PresignMethod, PresignRequest, PresignedUrl, PushCommitTx, PutOptions, ReceivePackCaps,
+    RegistryStore, RejectedRefCommand, RemoteSyncRequest, RemoteSyncSummary, RepoGitSnapshot,
+    RepoMetaStore, ReportStatusMode, portable_async_trait,
 };
 use prusik_protocol::lfs::{self, LfsSweepOutcome};
 use prusik_types::{
@@ -32,7 +32,7 @@ use url::Url;
 use super::harness::*;
 use crate::domain::{compute, lfs as domain_lfs};
 use crate::transport::transfer;
-use crate::{CoreBody, CoreRequest};
+use crate::{ComputeStreamSpec, CoreBody, CoreRequest};
 
 #[derive(Deserialize)]
 struct RefsRecordBlock {
@@ -1541,6 +1541,10 @@ impl ComputeOffload for StubOffload {
     ) -> Result<RemoteSyncSummary, PortError> {
         Err(PortError::Unsupported("unused".into()))
     }
+
+    async fn run_local_fork(&self, _req: LocalForkRequest) -> Result<RemoteSyncSummary, PortError> {
+        Err(PortError::Unsupported("unused".into()))
+    }
 }
 
 fn make_single_file_commit(filename: &str, content: &[u8], msg: &str) -> (Oid, Bytes) {
@@ -2093,7 +2097,6 @@ fn stateless_compute_compact_requires_snapshot_and_returns_swap_tx() {
             CompactionRequest {
                 repo_did: repo_did.clone(),
                 object_format: Some(ObjectFormat::Sha1),
-                retire_grace_secs: None,
                 snapshot_key: None,
             },
         )
@@ -2111,7 +2114,6 @@ fn stateless_compute_compact_requires_snapshot_and_returns_swap_tx() {
             CompactionRequest {
                 repo_did: repo_did.clone(),
                 object_format: Some(ObjectFormat::Sha1),
-                retire_grace_secs: None,
                 snapshot_key: Some(snap_key),
             },
         )
@@ -3761,6 +3763,401 @@ fn git_lfs_sweep_outcomes_report_exact_next_due_at_and_truncation() {
                 deleted: 0,
                 next_due_at: None,
             }
+        );
+    });
+}
+
+#[test]
+fn run_compaction_stateless_offload_stamps_control_plane_retiring_at() {
+    block_on(async {
+        let (c1, pack1) = make_single_file_commit("a.txt", b"v1", "c1");
+        let offload = StubOffload::new(c1);
+        let offload_clone = Arc::clone(&offload);
+        let grace_secs = 4321i64;
+        let h = Harness::with_config(move |cfg| {
+            cfg.compute_offload = Some(offload_clone);
+            cfg.compute_offload_threshold_bytes = 1;
+            cfg.compaction_policy.retire_grace_secs = grace_secs;
+        });
+        let did_str = h.create_repo("compact-grace", false, "cg-cr").await;
+        let repo_did = RepoDid::new(&did_str).unwrap();
+
+        assert_eq!(
+            h.push_pack(
+                &did_str,
+                Oid::null(ObjectFormat::Sha1),
+                c1,
+                "refs/heads/main",
+                &pack1,
+                "cg-push",
+            )
+            .await
+            .status,
+            StatusCode::OK
+        );
+
+        let expected_retiring_at = h.clock.now_unix_seconds() + grace_secs;
+        let summary = compute::run_compaction(&h.service, &repo_did)
+            .await
+            .unwrap();
+        assert_eq!(summary.new_pack_id.as_deref(), Some("offload-l1"));
+        assert!(summary.swap_tx.is_none());
+
+        let packs = h.meta.list_pack_headers(&repo_did).await.unwrap();
+        let retired = packs
+            .iter()
+            .find(|p| p.pack_id == "offload-pack-1")
+            .expect("retired pack must exist");
+        assert_eq!(
+            retired.state,
+            PackState::Retiring {
+                retiring_at_secs: expected_retiring_at,
+            },
+            "control-plane run_compaction must stamp retiring_at from compaction_policy.retire_grace_secs"
+        );
+    });
+}
+
+#[test]
+fn large_repo_upload_pack_and_archive_return_compute_stream_and_execute_statelessly() {
+    block_on(async {
+        let (_, c2, pack) = build_two_commit_pack(ObjectFormat::Sha1);
+
+        // 1. Small repo stays on the fast local path (CoreBody::Bytes) even
+        //    when compute_offload is configured.
+        let offload_small = StubOffload::new(c2);
+        let h_small = Harness::with_config(move |cfg| {
+            cfg.compute_offload = Some(offload_small);
+            cfg.compute_offload_threshold_bytes = 8 * 1024 * 1024;
+        });
+        let small_did = h_small.create_repo("stream-small", false, "ss-cr").await;
+        assert_eq!(
+            h_small
+                .push_pack(
+                    &small_did,
+                    Oid::null(ObjectFormat::Sha1),
+                    c2,
+                    "refs/heads/main",
+                    &pack,
+                    "ss-push",
+                )
+                .await
+                .status,
+            StatusCode::OK
+        );
+
+        let mut fetch_body = Vec::new();
+        write_str(&mut fetch_body, "command=fetch\n").unwrap();
+        prusik_git::write_delim(&mut fetch_body);
+        write_str(&mut fetch_body, &format!("want {c2}\n")).unwrap();
+        write_str(&mut fetch_body, "done\n").unwrap();
+        write_flush(&mut fetch_body);
+
+        let local_fetch = h_small
+            .service
+            .handle_http(CoreRequest::post(
+                format!("/{small_did}/git-upload-pack"),
+                fetch_body.clone(),
+            ))
+            .await;
+        assert_eq!(local_fetch.status, StatusCode::OK);
+        assert!(matches!(local_fetch.body, CoreBody::Bytes(_)));
+        assert!(body_bytes(&local_fetch).windows(4).any(|w| w == b"PACK"));
+
+        let local_archive = h_small
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.git.getArchive")
+                    .with_query(format!("repo={small_did}&ref=main&prefix=small")),
+            )
+            .await;
+        assert_eq!(local_archive.status, StatusCode::OK);
+        assert!(matches!(local_archive.body, CoreBody::Bytes(_)));
+
+        // 2. Repo exceeding threshold returns CoreBody::ComputeStream for
+        //    git-upload-pack fetch, XRPC getArchive, and git-upload-archive,
+        //    while keeping v2 ls-refs local!
+        let offload_big = StubOffload::new(c2);
+        let h_big = Harness::with_config(move |cfg| {
+            cfg.compute_offload = Some(offload_big);
+            cfg.compute_offload_threshold_bytes = 1;
+        });
+        let big_did_str = h_big.create_repo("stream-big", false, "sb-cr").await;
+        let big_did = RepoDid::new(&big_did_str).unwrap();
+        // Seed pack directly via `meta.commit_push` so it has real objects for
+        // stateless `execute_upload_pack` / `execute_archive`.
+        let ingested = prusik_git::ingest_pack(
+            &pack,
+            "big-p1",
+            ObjectFormat::Sha1,
+            h_big.service.config.pack_limits,
+            None,
+            &[c2],
+        )
+        .await
+        .unwrap();
+        h_big
+            .meta
+            .commit_push(
+                &big_did,
+                PushCommitTx {
+                    ref_updates: vec![prusik_ports::RefUpdate {
+                        name: RefName::new("refs/heads/main").unwrap(),
+                        transition: RefTransition::Create { new: c2 },
+                    }],
+                    new_default_branch: None,
+                    pack: Some(PackMeta {
+                        pack_id: "big-p1".into(),
+                        level: 0,
+                        byte_size: pack.len() as u64,
+                        object_count: ingested.object_count,
+                        inline_bytes: Some(pack.clone()),
+                        state: PackState::Active,
+                        created_at_secs: h_big.now_secs,
+                    }),
+                    objects: ingested.objects,
+                    commits: ingested.commits,
+                    record_writes: Vec::new(),
+                    at_commit: None,
+                    outbox: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        // v2 ls-refs stays local with zero snapshot staged!
+        let mut ls_body = Vec::new();
+        write_str(&mut ls_body, "command=ls-refs\n").unwrap();
+        prusik_git::write_delim(&mut ls_body);
+        write_flush(&mut ls_body);
+        let ls_resp = h_big
+            .service
+            .handle_http(CoreRequest::post(
+                format!("/{big_did_str}/git-upload-pack"),
+                ls_body,
+            ))
+            .await;
+        assert_eq!(ls_resp.status, StatusCode::OK);
+        assert!(matches!(ls_resp.body, CoreBody::Bytes(_)));
+        assert!(
+            h_big
+                .objects
+                .list("staging/snapshots/", None, 100)
+                .await
+                .unwrap()
+                .objects
+                .is_empty()
+        );
+
+        let mut stateless_ctx = compute::compute_context(&h_big.service);
+        stateless_ctx.meta = None;
+        stateless_ctx.registry = None;
+
+        // v2 fetch returns ComputeStreamSpec::UploadPack and executes
+        // statelessly!
+        let up_resp = h_big
+            .service
+            .handle_http(CoreRequest::post(
+                format!("/{big_did_str}/git-upload-pack"),
+                fetch_body.clone(),
+            ))
+            .await;
+        assert_eq!(up_resp.status, StatusCode::OK);
+        assert_eq!(
+            up_resp.header_str(&header::CONTENT_TYPE),
+            Some("application/x-git-upload-pack-result")
+        );
+        let CoreBody::ComputeStream(up_spec) = up_resp.body else {
+            panic!(
+                "expected CoreBody::ComputeStream(UploadPack), got {:?}",
+                up_resp.body
+            );
+        };
+        let ComputeStreamSpec::UploadPack {
+            repo_did: up_repo,
+            object_format: up_fmt,
+            snapshot_key: up_snap,
+            request_body_b64,
+        } = *up_spec
+        else {
+            panic!("expected UploadPack spec, got {up_spec:?}");
+        };
+        assert_eq!(up_repo, big_did);
+        assert_eq!(up_fmt, ObjectFormat::Sha1);
+        let decoded_req = base64::engine::general_purpose::STANDARD
+            .decode(&request_body_b64)
+            .unwrap();
+        assert_eq!(decoded_req, fetch_body);
+        let wire_reply = compute::execute_upload_pack(
+            &stateless_ctx,
+            up_repo,
+            up_fmt,
+            Some(up_snap),
+            &decoded_req,
+        )
+        .await
+        .unwrap();
+        assert!(wire_reply.windows(4).any(|w| w == b"PACK"));
+
+        // XRPC getArchive returns ComputeStreamSpec::Archive (git_wire: false)
+        // and executes statelessly via compute::execute_archive!
+        let xrpc_arch = h_big
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.git.getArchive")
+                    .with_query(format!(
+                        "repo={big_did_str}&ref=main&prefix=big-main&format=tar.gz"
+                    ))
+                    .with_header(header::RANGE, "bytes=0-15"),
+            )
+            .await;
+        assert_eq!(xrpc_arch.status, StatusCode::OK);
+        let CoreBody::ComputeStream(ar_spec) = xrpc_arch.body else {
+            panic!(
+                "expected CoreBody::ComputeStream(Archive), got {:?}",
+                xrpc_arch.body
+            );
+        };
+        let ComputeStreamSpec::Archive {
+            repo_did: ar_repo,
+            object_format: ar_fmt,
+            snapshot_key: ar_snap,
+            refspec,
+            prefix,
+            format,
+            git_wire,
+            range,
+            ..
+        } = *ar_spec
+        else {
+            panic!("expected Archive spec, got {ar_spec:?}");
+        };
+        assert_eq!(ar_repo, big_did);
+        assert_eq!(ar_fmt, ObjectFormat::Sha1);
+        assert!(!git_wire);
+        assert_eq!(refspec, "main");
+        assert_eq!(prefix, "big-main");
+        assert_eq!(format, "tar.gz");
+        assert_eq!(range.as_deref(), Some("bytes=0-15"));
+        let built_archive = compute::execute_archive(
+            &stateless_ctx,
+            ar_repo,
+            ar_fmt,
+            Some(ar_snap),
+            prusik_reads::GetArchiveParams {
+                refspec,
+                prefix,
+                format: prusik_reads::ArchiveFormat::TarGz,
+                max_archive_bytes: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!built_archive.bytes.is_empty());
+        assert_eq!(built_archive.commit, c2);
+
+        // git-upload-archive returns ComputeStreamSpec::Archive (git_wire:
+        // true)!
+        let mut git_arch_body = Vec::new();
+        write_str(&mut git_arch_body, "argument --format=tar\n").unwrap();
+        write_str(&mut git_arch_body, "argument --prefix=wire-root\n").unwrap();
+        write_str(&mut git_arch_body, "argument main\n").unwrap();
+        write_flush(&mut git_arch_body);
+        let git_arch = h_big
+            .service
+            .handle_http(CoreRequest::post(
+                format!("/{big_did_str}/git-upload-archive"),
+                git_arch_body,
+            ))
+            .await;
+        assert_eq!(git_arch.status, StatusCode::OK);
+        assert!(matches!(
+            git_arch.body,
+            CoreBody::ComputeStream(ref spec)
+                if matches!(spec.as_ref(), ComputeStreamSpec::Archive { git_wire: true, .. })
+        ));
+    });
+}
+
+#[test]
+fn git_lfs_direct_upload_enforces_direct_cap_while_presigned_allows_5gib() {
+    block_on(async {
+        let oid = Sha256Digest::hash(b"large-object").to_hex();
+        let over_direct = domain_lfs::DIRECT_UPLOAD_MAX_BYTES + 1;
+
+        // 1. Without presigner (direct fallback): batch upload rejects > 256
+        //    MiB with 413.
+        let h_direct = Harness::new();
+        let direct_did = h_direct
+            .create_repo("lfs-direct-cap", false, "ldc-cr")
+            .await;
+        let direct_tok = h_direct.jwt(
+            &h_direct.alice_signer,
+            &h_direct.alice,
+            &direct_did,
+            "org.tangled.git.receivePack",
+            "ldc-rw",
+        );
+        let direct_batch = h_direct
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    format!("/{direct_did}/info/lfs/objects/batch"),
+                    serde_json::to_vec(&json!({
+                        "operation": "upload",
+                        "objects": [{ "oid": oid, "size": over_direct }],
+                    }))
+                    .unwrap(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {direct_tok}")),
+            )
+            .await;
+        assert_eq!(direct_batch.status, StatusCode::OK);
+        let direct_json = json_body(&direct_batch);
+        assert_eq!(direct_json["objects"][0]["error"]["code"], 413);
+        assert!(direct_json["objects"][0].get("actions").is_none());
+
+        // 2. With presigner: batch upload STILL permits > 256 MiB (up to 5
+        //    GiB).
+        let presigned_objects = Arc::new(MemObjects::new().with_presigner(|req| {
+            Ok(Some(PresignedUrl {
+                url: Url::parse(&format!("https://r2.example.com/put/{}", req.key)).unwrap(),
+                headers: Vec::new(),
+                expires_at_secs: 1_780_309_900 + req.expires_secs as i64,
+            }))
+        }));
+        let h_presign = Harness::with_objects_and_config(presigned_objects, |_| {});
+        let presign_did = h_presign
+            .create_repo("lfs-presign-cap", false, "lpc-cr")
+            .await;
+        let presign_tok = h_presign.jwt(
+            &h_presign.alice_signer,
+            &h_presign.alice,
+            &presign_did,
+            "org.tangled.git.receivePack",
+            "lpc-rw",
+        );
+        let presign_batch = h_presign
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    format!("/{presign_did}/info/lfs/objects/batch"),
+                    serde_json::to_vec(&json!({
+                        "operation": "upload",
+                        "objects": [{ "oid": oid, "size": over_direct }],
+                    }))
+                    .unwrap(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {presign_tok}")),
+            )
+            .await;
+        assert_eq!(presign_batch.status, StatusCode::OK);
+        let presign_json = json_body(&presign_batch);
+        assert!(presign_json["objects"][0].get("error").is_none());
+        assert!(
+            presign_json["objects"][0]["actions"]["upload"]["href"]
+                .as_str()
+                .is_some()
         );
     });
 }

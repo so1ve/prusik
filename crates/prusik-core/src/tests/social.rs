@@ -438,3 +438,149 @@ fn list_record_versions_tracks_edits_tombstones_pagination_and_validation() {
         assert_eq!(empty_resp.status, StatusCode::NOT_FOUND);
     });
 }
+
+#[test]
+fn ticket_create_retries_on_concurrent_invalid_swap_without_masking_explicit_swap_errors() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use bytes::Bytes;
+    use prusik_ports::{PortError, SocialIndexEntry, StoredRecord};
+    use prusik_social::{TICKET_COLLECTION, ticket_collection};
+    use prusik_types::RecordBody;
+
+    block_on(async {
+        let (h, fault_meta) = Harness::with_fault_meta(|_| {});
+        let repo_did_str = h.create_repo("ticket-retry", false, "tr-cr").await;
+
+        let remaining_races = Arc::new(AtomicUsize::new(2));
+        let remaining_clone = Arc::clone(&remaining_races);
+        let alice = h.alice.clone();
+        fault_meta.set_commit_records_hook(move |inner, repo, tx| {
+            let write = tx.writes.first()?;
+            if write.collection.as_str() != TICKET_COLLECTION {
+                return None;
+            }
+            let prev = remaining_clone
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+            if prev.is_err() {
+                return None;
+            }
+
+            // Simulate a winning concurrent writer inserting this exact numeric
+            // rkey right before our commit lands.
+            let body = RecordBody::from_cbor(&format!("racer-{}", write.rkey)).unwrap();
+            let cid = body.cid();
+            let key = (ticket_collection(), write.rkey.clone());
+            inner.with_repo_state_mut(repo, |s| {
+                s.records.insert(
+                    key.clone(),
+                    StoredRecord {
+                        collection: ticket_collection(),
+                        rkey: write.rkey.clone(),
+                        cid,
+                        body: Bytes::from(body.into_bytes()),
+                    },
+                );
+                s.social.insert(
+                    key,
+                    SocialIndexEntry {
+                        collection: ticket_collection(),
+                        rkey: write.rkey.clone(),
+                        author: alice.clone(),
+                        parent: None,
+                        erased: false,
+                    },
+                );
+            });
+            Some(PortError::InvalidSwap {
+                uri: format!("at://{repo}/{TICKET_COLLECTION}/{}", write.rkey),
+                current_cid: cid,
+                message: "concurrent ticket insert".to_owned(),
+            })
+        });
+
+        fault_meta.reset_commit_records_calls();
+        let created = h
+            .post_xrpc_authed(
+                "com.atproto.repo.createRecord",
+                &json!({
+                    "repo": repo_did_str,
+                    "collection": TICKET_COLLECTION,
+                    "record": {
+                        "$type": TICKET_COLLECTION,
+                        "title": "Raced ticket",
+                    }
+                }),
+                &h.bob_signer,
+                &h.bob,
+                &repo_did_str,
+                "tr-race-ok",
+            )
+            .await;
+        assert_eq!(created.status, StatusCode::OK, "body: {:?}", created.body);
+        assert_eq!(fault_meta.commit_records_calls(), 3);
+        let created_json = json_body(&created);
+        assert!(
+            created_json["uri"].as_str().unwrap().ends_with("/3"),
+            "expected retry to allocate rkey 3, got {}",
+            created_json["uri"]
+        );
+
+        // Exhausting all 3 retries (4 consecutive collisions) returns 409
+        // InvalidSwap.
+        remaining_races.store(10, Ordering::SeqCst);
+        fault_meta.reset_commit_records_calls();
+        let exhausted = h
+            .post_xrpc_authed(
+                "com.atproto.repo.createRecord",
+                &json!({
+                    "repo": repo_did_str,
+                    "collection": TICKET_COLLECTION,
+                    "record": {
+                        "$type": TICKET_COLLECTION,
+                        "title": "Exhausted race",
+                    }
+                }),
+                &h.bob_signer,
+                &h.bob,
+                &repo_did_str,
+                "tr-race-exhaust",
+            )
+            .await;
+        assert_eq!(exhausted.status, StatusCode::CONFLICT);
+        assert_eq!(json_body(&exhausted)["error"], "InvalidSwap");
+        assert_eq!(fault_meta.commit_records_calls(), 4);
+
+        // putRecord with a stale swapRecord never retries and returns 409
+        // InvalidSwap.
+        remaining_races.store(0, Ordering::SeqCst);
+        fault_meta.reset_commit_records_calls();
+        let bad_cid = RecordBody::from_cbor(&"stale-cid")
+            .unwrap()
+            .cid()
+            .to_string();
+        let bad_put = h
+            .post_xrpc_authed(
+                "com.atproto.repo.putRecord",
+                &json!({
+                    "repo": repo_did_str,
+                    "collection": TICKET_COLLECTION,
+                    "rkey": "3",
+                    "swapRecord": bad_cid,
+                    "record": {
+                        "$type": TICKET_COLLECTION,
+                        "title": "Stale edit",
+                    }
+                }),
+                &h.bob_signer,
+                &h.bob,
+                &repo_did_str,
+                "tr-put-stale",
+            )
+            .await;
+        assert_eq!(bad_put.status, StatusCode::CONFLICT);
+        assert_eq!(json_body(&bad_put)["error"], "InvalidSwap");
+        assert_eq!(fault_meta.commit_records_calls(), 0);
+    });
+}

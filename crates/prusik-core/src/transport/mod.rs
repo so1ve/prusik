@@ -7,6 +7,7 @@ mod xrpc;
 
 use http::{Method, StatusCode, header};
 use prusik_types::{AccountDid, WireError};
+pub use xrpc::format_xrpc_archive_response;
 
 use crate::KnotService;
 use crate::access::transfer::TransferAuth;
