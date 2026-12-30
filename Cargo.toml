@@ -1,25 +1,6 @@
 [workspace]
 resolver = "3"
-# tombi: format.rules.array-values-order.disabled = true
-members = [
-  # Portable core (native + wasm32)
-  "crates/prusik-types",
-  "crates/prusik-ports",
-  "crates/prusik-atrepo",
-  "crates/prusik-atproto",
-  "crates/prusik-git",
-  "crates/prusik-reads",
-  "crates/prusik-lfs",
-  "crates/prusik-social",
-  "crates/prusik-core",
-  # Edge WASM bridge
-  "crates/prusik-wasm",
-  # Native CLI/server and SSH
-  "crates/prusik",
-  "crates/prusik-ssh",
-  # Shared dev-only test helpers
-  "crates/prusik-testutil",
-]
+members = ["crates/*"]
 
 [workspace.package]
 version = "0.1.0"
