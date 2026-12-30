@@ -362,3 +362,26 @@ async fn registry_live_v1_to_v2_migration_preserves_repos_and_enables_lease_vers
     };
     assert_eq!(versions, vec![1, 2]);
 }
+
+#[tokio::test]
+async fn unregister_repo_removes_entry_and_usage_without_tombstoning_did() {
+    let reg = SqliteRegistryStore::in_memory().unwrap();
+    let repo = mk_repo("did:plc:unreg1", "did:plc:alice", "draft", "Draft");
+    reg.register_repo(repo.clone()).await.unwrap();
+    reg.update_repo_storage_bytes(&repo.did, 4_096)
+        .await
+        .unwrap();
+    assert_eq!(reg.owner_storage_bytes(&repo.owner).await.unwrap(), 4_096);
+
+    reg.unregister_repo(&repo.did).await.unwrap();
+    assert!(reg.get_repo(&repo.did).await.unwrap().is_none());
+    assert!(!reg.is_deleted(&repo.did).await.unwrap());
+    assert_eq!(reg.owner_storage_bytes(&repo.owner).await.unwrap(), 0);
+
+    // Idempotent when already absent.
+    reg.unregister_repo(&repo.did).await.unwrap();
+
+    // DID remains reusable because `deleted_repos` was untouched.
+    reg.register_repo(repo.clone()).await.unwrap();
+    assert!(reg.get_repo(&repo.did).await.unwrap().is_some());
+}

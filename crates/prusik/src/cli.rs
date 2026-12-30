@@ -4,15 +4,22 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::Args;
 use prusik_core::DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES;
+use prusik_git::{
+    CompactionPolicy, DEFAULT_MAX_L0_BYTES, DEFAULT_MIN_L0_PACKS, DEFAULT_RETIRE_GRACE_SECS,
+};
 use prusik_ssh::HostKeySource;
 use prusik_types::ObjectFormat;
 use url::Url;
 
 use crate::bootstrap::{serve_compute_node, serve_knot_node};
-use crate::{DEFAULT_COMPACTION_SWEEP_INTERVAL, DEFAULT_MAX_BODY_BYTES};
+use crate::{
+    DEFAULT_COMPACTION_SWEEP_INTERVAL, DEFAULT_COMPUTE_MAX_BODY_BYTES, DEFAULT_MAX_BODY_BYTES,
+    DEFAULT_MAX_CONCURRENT_REQUESTS, DEFAULT_REQUEST_TIMEOUT, HttpLimits,
+};
 
 fn parse_object_format(raw: &str) -> Result<ObjectFormat, String> {
     raw.parse::<ObjectFormat>()
@@ -53,6 +60,113 @@ pub struct StorageArgs {
     /// testing).
     #[arg(long, env = "PRUSIK_S3_ALLOW_HTTP", default_value_t = false)]
     pub s3_allow_http: bool,
+}
+
+/// Shared LSM pack compaction policy flags flattened into both `prusik serve`
+/// and `prusik compute`.
+#[derive(Debug, Clone, Args)]
+pub struct CompactionArgs {
+    /// Minimum active L0 pack count triggering compaction.
+    #[arg(
+        long,
+        env = "PRUSIK_COMPACTION_MIN_L0_PACKS",
+        default_value_t = DEFAULT_MIN_L0_PACKS
+    )]
+    pub compaction_min_l0_packs: usize,
+
+    /// Aggregate active L0 pack byte threshold triggering compaction.
+    #[arg(
+        long,
+        env = "PRUSIK_COMPACTION_MAX_L0_BYTES",
+        default_value_t = DEFAULT_MAX_L0_BYTES
+    )]
+    pub compaction_max_l0_bytes: u64,
+
+    /// Tombstone grace window in seconds before retired packs are deleted from
+    /// object storage.
+    #[arg(
+        long,
+        env = "PRUSIK_COMPACTION_RETIRE_GRACE_SECS",
+        default_value_t = DEFAULT_RETIRE_GRACE_SECS as u64
+    )]
+    pub compaction_retire_grace_secs: u64,
+}
+
+impl CompactionArgs {
+    /// Builds a [`CompactionPolicy`] from these CLI / environment flags.
+    pub fn compaction_policy(&self) -> CompactionPolicy {
+        CompactionPolicy {
+            min_l0_packs: self.compaction_min_l0_packs,
+            max_l0_bytes: self.compaction_max_l0_bytes,
+            retire_grace_secs: i64::try_from(self.compaction_retire_grace_secs).unwrap_or(i64::MAX),
+        }
+    }
+}
+
+/// Shared inbound server guard and outbound HTTP timeout flags flattened into
+/// both `prusik serve` and `prusik compute`.
+#[derive(Debug, Clone, Args)]
+pub struct ServerRuntimeArgs {
+    /// Maximum wall-clock duration in seconds for inbound non-WebSocket HTTP
+    /// requests.
+    #[arg(
+        long,
+        env = "PRUSIK_REQUEST_TIMEOUT_SECS",
+        default_value_t = DEFAULT_REQUEST_TIMEOUT.as_secs()
+    )]
+    pub request_timeout_secs: u64,
+
+    /// Maximum number of concurrent in-flight non-WebSocket HTTP requests.
+    #[arg(
+        long,
+        env = "PRUSIK_MAX_CONCURRENT_REQUESTS",
+        default_value_t = DEFAULT_MAX_CONCURRENT_REQUESTS
+    )]
+    pub max_concurrent_requests: usize,
+
+    /// Optional override for outbound HTTP TCP/TLS connect timeout in seconds.
+    #[arg(long, env = "PRUSIK_HTTP_CONNECT_TIMEOUT_SECS")]
+    pub http_connect_timeout_secs: Option<u64>,
+
+    /// Optional override for outbound HTTP socket read timeout in seconds.
+    #[arg(long, env = "PRUSIK_HTTP_READ_TIMEOUT_SECS")]
+    pub http_read_timeout_secs: Option<u64>,
+
+    /// Optional override for outbound HTTP total request timeout in seconds.
+    #[arg(long, env = "PRUSIK_HTTP_REQUEST_TIMEOUT_SECS")]
+    pub http_request_timeout_secs: Option<u64>,
+}
+
+impl ServerRuntimeArgs {
+    /// Resolves outbound [`HttpLimits`] by applying any explicit timeout
+    /// overrides on top of `base`.
+    pub fn http_limits(&self, base: HttpLimits) -> HttpLimits {
+        HttpLimits {
+            connect_timeout: self
+                .http_connect_timeout_secs
+                .map(|secs| Duration::from_secs(secs.max(1)))
+                .unwrap_or(base.connect_timeout),
+            read_timeout: self
+                .http_read_timeout_secs
+                .map(|secs| Duration::from_secs(secs.max(1)))
+                .unwrap_or(base.read_timeout),
+            request_timeout: self
+                .http_request_timeout_secs
+                .map(|secs| Duration::from_secs(secs.max(1)))
+                .unwrap_or(base.request_timeout),
+            ..base
+        }
+    }
+
+    /// Resolves the inbound request wall-clock timeout (at least 1 second).
+    pub fn request_timeout(&self) -> Duration {
+        Duration::from_secs(self.request_timeout_secs.max(1))
+    }
+
+    /// Resolves the maximum concurrent inbound request capacity (at least 1).
+    pub fn max_concurrent_requests(&self) -> usize {
+        self.max_concurrent_requests.max(1)
+    }
 }
 
 /// Shared SSH host-key and PROXY-protocol flags flattened into both
@@ -220,6 +334,12 @@ pub struct ServeArgs {
     #[arg(long, env = "PRUSIK_QUOTA_OWNER_BYTES")]
     pub quota_owner_bytes: Option<u64>,
 
+    #[command(flatten)]
+    pub compaction: CompactionArgs,
+
+    #[command(flatten)]
+    pub runtime: ServerRuntimeArgs,
+
     /// Periodic interval in seconds for background LSM pack compaction and
     /// retired-pack GC sweeps.
     #[arg(
@@ -248,11 +368,19 @@ pub struct ComputeArgs {
     #[command(flatten)]
     pub storage: StorageArgs,
 
-    /// Maximum HTTP request body size in bytes.
+    #[command(flatten)]
+    pub compaction: CompactionArgs,
+
+    #[command(flatten)]
+    pub runtime: ServerRuntimeArgs,
+
+    /// Maximum HTTP request body size in bytes (defaults to 1 GiB + 1 MiB
+    /// framing headroom so streaming pushes reach
+    /// `PackLimits::native_default`).
     #[arg(
         long,
         env = "PRUSIK_MAX_BODY_BYTES",
-        default_value_t = DEFAULT_MAX_BODY_BYTES
+        default_value_t = DEFAULT_COMPUTE_MAX_BODY_BYTES
     )]
     pub max_body_bytes: usize,
 
@@ -302,10 +430,11 @@ mod tests {
     #[test]
     fn build_config_validates_dids_offload_secret_and_default_service_url() {
         let defaults = TestServeCli::try_parse_from(["serve"]).unwrap().args;
-        let cfg = build_config(&defaults).unwrap();
+        let (cfg, default_offload) = build_config(&defaults).unwrap();
         assert_eq!(cfg.service_url.as_str(), "http://localhost:5556/");
         assert_eq!(cfg.admission, AdmissionPolicy::Closed);
         assert_eq!(cfg.runtime_profile, prusik_core::RuntimeProfile::Native);
+        assert!(default_offload.is_none());
 
         // Invalid object format is rejected at CLI parse time.
         assert!(TestServeCli::try_parse_from(["serve", "--object-format", "md5"]).is_err());
@@ -347,10 +476,11 @@ mod tests {
         ])
         .unwrap()
         .args;
-        let full_cfg = build_config(&full).unwrap();
+        let (full_cfg, full_offload) = build_config(&full).unwrap();
         assert_eq!(full_cfg.admins.len(), 2);
         assert_eq!(full_cfg.trusted_indexers.len(), 1);
         assert!(full_cfg.compute_offload.is_some());
+        assert!(full_offload.is_some());
         assert_eq!(full_cfg.admission, AdmissionPolicy::Open);
         assert_eq!(full_cfg.default_object_format, ObjectFormat::Sha256);
     }
@@ -384,8 +514,104 @@ mod tests {
         assert_eq!(state.shared_secret.as_deref(), Some("compute-secret-token"));
         assert!(state.meta.is_none());
         assert!(state.registry.is_none());
+        assert_eq!(state.max_body_bytes, DEFAULT_COMPUTE_MAX_BODY_BYTES);
+        assert_eq!(state.request_timeout, DEFAULT_REQUEST_TIMEOUT);
+        assert_eq!(
+            state.max_concurrent_requests,
+            DEFAULT_MAX_CONCURRENT_REQUESTS
+        );
+        assert_eq!(state.compaction_policy, CompactionPolicy::default());
+        let default_http = valid.runtime.http_limits(HttpLimits::compute_default());
+        assert_eq!(default_http.connect_timeout, Duration::from_secs(10));
+        assert_eq!(default_http.read_timeout, Duration::from_secs(60));
+        assert_eq!(default_http.request_timeout, Duration::from_secs(285));
         assert!(storage_desc.starts_with("local-fs:"));
         assert!(!dir.path().join("signing.key").exists());
+
+        // Custom runtime, compaction, and HTTP timeout flags wire cleanly into
+        // compute state.
+        let custom = TestComputeCli::try_parse_from([
+            "compute",
+            "--compute-secret",
+            "compute-secret-token",
+            "--data-dir",
+            data_dir,
+            "--max-body-bytes",
+            "67108864",
+            "--request-timeout-secs",
+            "180",
+            "--max-concurrent-requests",
+            "64",
+            "--http-connect-timeout-secs",
+            "15",
+            "--http-read-timeout-secs",
+            "45",
+            "--http-request-timeout-secs",
+            "240",
+            "--compaction-min-l0-packs",
+            "4",
+            "--compaction-max-l0-bytes",
+            "1048576",
+            "--compaction-retire-grace-secs",
+            "120",
+        ])
+        .unwrap()
+        .args;
+        let (custom_state, _) = build_compute_state(&custom).unwrap();
+        assert_eq!(custom_state.max_body_bytes, 67_108_864);
+        assert_eq!(custom_state.request_timeout, Duration::from_secs(180));
+        assert_eq!(custom_state.max_concurrent_requests, 64);
+        assert_eq!(
+            custom_state.compaction_policy,
+            CompactionPolicy {
+                min_l0_packs: 4,
+                max_l0_bytes: 1_048_576,
+                retire_grace_secs: 120,
+            }
+        );
+        let custom_http = custom.runtime.http_limits(HttpLimits::compute_default());
+        assert_eq!(custom_http.connect_timeout, Duration::from_secs(15));
+        assert_eq!(custom_http.read_timeout, Duration::from_secs(45));
+        assert_eq!(custom_http.request_timeout, Duration::from_secs(240));
+
+        // ServeArgs also wires CompactionArgs and ServerRuntimeArgs (with serve
+        // default HttpLimits).
+        let custom_serve = TestServeCli::try_parse_from([
+            "serve",
+            "--compaction-min-l0-packs",
+            "8",
+            "--compaction-max-l0-bytes",
+            "2097152",
+            "--compaction-retire-grace-secs",
+            "300",
+            "--request-timeout-secs",
+            "120",
+            "--max-concurrent-requests",
+            "32",
+            "--http-connect-timeout-secs",
+            "7",
+        ])
+        .unwrap()
+        .args;
+        let (serve_cfg, _) = build_config(&custom_serve).unwrap();
+        assert_eq!(
+            serve_cfg.compaction_policy,
+            CompactionPolicy {
+                min_l0_packs: 8,
+                max_l0_bytes: 2_097_152,
+                retire_grace_secs: 300,
+            }
+        );
+        assert_eq!(custom_serve.max_body_bytes, DEFAULT_MAX_BODY_BYTES);
+        assert_eq!(
+            custom_serve.runtime.request_timeout(),
+            Duration::from_secs(120)
+        );
+        assert_eq!(custom_serve.runtime.max_concurrent_requests(), 32);
+        let serve_http = custom_serve.runtime.http_limits(HttpLimits::default());
+        assert_eq!(serve_http.connect_timeout, Duration::from_secs(7));
+        assert_eq!(serve_http.read_timeout, Duration::from_secs(30));
+        assert_eq!(serve_http.request_timeout, Duration::from_secs(60));
     }
 
     #[test]

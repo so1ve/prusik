@@ -6,7 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use prusik_atproto::{SshPublicKey, validate_ssh_wire_blob};
-use prusik_types::AccountDid;
+use prusik_types::{AccountDid, PackLimits};
 use russh::keys::ssh_key;
 use russh::server::{
     Auth, ChannelOpenHandle, Handler, Msg, PublicKeyOffer, Server, Session, VerifiedPublicKey,
@@ -43,6 +43,7 @@ struct CachedClaim {
 pub struct PrusikSshServer {
     pub backend: Arc<dyn SshBackend>,
     pub tracker: TaskTracker,
+    pub pack_limits: PackLimits,
 }
 
 impl Server for PrusikSshServer {
@@ -52,6 +53,7 @@ impl Server for PrusikSshServer {
         PrusikSshSession {
             backend: Arc::clone(&self.backend),
             tracker: self.tracker.clone(),
+            pack_limits: self.pack_limits,
             peer: peer.map(|addr| addr.ip()),
             credential: None,
             cached_claim: None,
@@ -65,6 +67,7 @@ impl Server for PrusikSshServer {
 pub struct PrusikSshSession {
     backend: Arc<dyn SshBackend>,
     tracker: TaskTracker,
+    pack_limits: PackLimits,
     peer: Option<IpAddr>,
     credential: Option<Credential>,
     cached_claim: Option<CachedClaim>,
@@ -284,9 +287,18 @@ impl Handler for PrusikSshSession {
         session.channel_success(channel)?;
         let protocol_v2 = self.protocol_v2_channels.remove(&channel);
         let backend = Arc::clone(&self.backend);
+        let pack_limits = self.pack_limits;
         let command = data.to_vec();
         self.tracker.spawn(async move {
-            run_exec(backend, credential, handle, &command, protocol_v2).await;
+            run_exec(
+                backend,
+                credential,
+                handle,
+                &command,
+                protocol_v2,
+                pack_limits,
+            )
+            .await;
         });
         Ok(())
     }

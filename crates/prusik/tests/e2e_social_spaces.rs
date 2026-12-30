@@ -35,9 +35,7 @@ use common::{LiveKnot, now_secs, sign_jwt as common_sign_jwt};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
-use prusik::compute::server::{
-    HEADER_LIMITS, HEADER_OBJECT_FORMAT, HEADER_REPO_DID, HEADER_SNAPSHOT_KEY,
-};
+use prusik::compute::server::{HEADER_OBJECT_FORMAT, HEADER_REPO_DID, HEADER_SNAPSHOT_KEY};
 use prusik::{
     ComputeServerState, HttpComputeOffload, HttpLimits, NativeKnot, ObjectStoreAdapter, OsEntropy,
     ReqwestHttpClient, SqliteFirehoseHub, SqliteRegistryStore, SqliteRepoMetaStore, SystemClock,
@@ -1954,13 +1952,11 @@ async fn stateless_compute_streaming_receive_pack_handles_gzip_errors_and_cas_re
     assert!(bad_result.unpack_error.is_some());
     assert!(bad_result.pack.is_none());
 
-    // 5. Gzip bomb exceeding `limits.max_pack_bytes + 64 KiB` returns 413.
-    let tight_limits = PackLimits {
-        max_pack_bytes: 1024,
-        ..PackLimits::native_default()
-    };
+    // 5. Gzip bomb expanding past compute server's 16 MiB body cap returns 413.
     let mut gz_over = GzEncoder::new(Vec::new(), Compression::fast());
-    gz_over.write_all(&vec![0u8; 128 * 1024]).unwrap();
+    gz_over
+        .write_all(&vec![0u8; 16 * 1024 * 1024 + 4096])
+        .unwrap();
     let gz_over_bytes = gz_over.finish().unwrap();
     let over_resp = raw_http
         .post(format!(
@@ -1971,7 +1967,6 @@ async fn stateless_compute_streaming_receive_pack_handles_gzip_errors_and_cas_re
         .header(HEADER_REPO_DID, plan.repo_did.as_str())
         .header(HEADER_OBJECT_FORMAT, plan.object_format.as_str())
         .header(HEADER_SNAPSHOT_KEY, &plan.snapshot_key)
-        .header(HEADER_LIMITS, serde_json::to_string(&tight_limits).unwrap())
         .header(header::CONTENT_ENCODING, "gzip")
         .body(gz_over_bytes)
         .send()
@@ -1990,7 +1985,6 @@ async fn stateless_compute_streaming_receive_pack_handles_gzip_errors_and_cas_re
         .header(HEADER_REPO_DID, plan.repo_did.as_str())
         .header(HEADER_OBJECT_FORMAT, plan.object_format.as_str())
         .header(HEADER_SNAPSHOT_KEY, &plan.snapshot_key)
-        .header(HEADER_LIMITS, serde_json::to_string(&plan.limits).unwrap())
         .header(header::CONTENT_ENCODING, "gzip")
         .body(gz_body)
         .send()
@@ -2135,7 +2129,6 @@ async fn stateless_compute_remote_sync_fetches_from_live_knot_and_persists_pack(
             object_format: Some(fmt),
             auth: RemoteSyncAuth::None,
             ref_prefixes: vec!["HEAD".to_owned(), "refs/heads/".to_owned()],
-            limits: PackLimits::native_default(),
         })
         .await
         .unwrap();

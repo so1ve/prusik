@@ -545,6 +545,7 @@ pub async fn serve_receive_pack<R, W>(
     backend: &Arc<dyn SshBackend>,
     actor: Option<&AccountDid>,
     target: &RepoPathTarget,
+    pack_limits: PackLimits,
     reader: &mut R,
     writer: &mut W,
 ) -> Result<(), WireBridgeError>
@@ -706,7 +707,7 @@ where
                 if tx.send(Ok(Bytes::from(header_bytes))).await.is_err() {
                     return Ok(());
                 }
-                let mut framer = PackStreamFramer::new(object_format, PackLimits::native_default());
+                let mut framer = PackStreamFramer::new(object_format, pack_limits);
                 let mut buf = vec![0u8; READ_CHUNK_BYTES];
                 loop {
                     let n = reader.read(&mut buf).await?;
@@ -891,5 +892,130 @@ mod tests {
             ready.feed(chunk);
         }
         assert!(ready.saw_ready_or_post_nak_data);
+    }
+
+    #[tokio::test]
+    async fn serve_receive_pack_enforces_configured_pack_limits() {
+        use std::io::Cursor;
+
+        use prusik_atproto::{ResolvedIdentity, SshPublicKey};
+        use prusik_ports::portable_async_trait;
+        use prusik_protocol::ssh::SshRepoAccessResponse;
+        use prusik_testutil::git_fixtures::{build_receive_pack_body, compute_object_oid};
+        use prusik_testutil::write_pack_from_objects;
+        use prusik_types::{ObjectKind, Oid};
+
+        use crate::backend::ExternalHttpRequest;
+        use crate::identity::OwnerClaim;
+
+        struct StubReceiveBackend {
+            advert: Bytes,
+        }
+
+        #[portable_async_trait]
+        impl SshBackend for StubReceiveBackend {
+            fn knot_hostname(&self) -> &'static str {
+                "stub.test"
+            }
+
+            async fn resolve_identity_and_keys(
+                &self,
+                _claim: &OwnerClaim,
+            ) -> Result<(ResolvedIdentity, Vec<SshPublicKey>), SshBackendError> {
+                unreachable!()
+            }
+
+            async fn resolve_identity_by_did(
+                &self,
+                _did: &AccountDid,
+            ) -> Result<ResolvedIdentity, SshBackendError> {
+                unreachable!()
+            }
+
+            async fn repo_access(
+                &self,
+                _seg1: &str,
+                _seg2: Option<&str>,
+            ) -> Result<Option<SshRepoAccessResponse>, SshBackendError> {
+                unreachable!()
+            }
+
+            async fn git_http_request(
+                &self,
+                _actor: Option<&AccountDid>,
+                req: BackendHttpRequest,
+            ) -> Result<BackendHttpResponse, SshBackendError> {
+                if req.path_and_query.contains("info/refs") {
+                    Ok(BackendHttpResponse {
+                        status: StatusCode::OK,
+                        headers: http::HeaderMap::new(),
+                        body: BackendHttpBody::Bytes(self.advert.clone()),
+                    })
+                } else {
+                    let _ = req.body.into_bytes(1024 * 1024).await;
+                    Ok(BackendHttpResponse {
+                        status: StatusCode::OK,
+                        headers: http::HeaderMap::new(),
+                        body: BackendHttpBody::Bytes(Bytes::from_static(b"000eunpack ok\n0000")),
+                    })
+                }
+            }
+
+            async fn external_http_request(
+                &self,
+                _req: ExternalHttpRequest,
+            ) -> Result<BackendHttpResponse, SshBackendError> {
+                unreachable!()
+            }
+        }
+
+        let refs = RefSnapshot {
+            default_branch: BranchName::new("main").unwrap(),
+            refs: std::collections::BTreeMap::new(),
+        };
+        let advert = Bytes::from(advertise_receive_pack(ObjectFormat::Sha1, &refs, None));
+        let backend: Arc<dyn SshBackend> = Arc::new(StubReceiveBackend { advert });
+        let target = RepoPathTarget {
+            seg1: "did:plc:limitstest01".to_owned(),
+            seg2: None,
+        };
+
+        let payload = vec![b'x'; 2048];
+        let oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, &payload);
+        let (pack, _) = write_pack_from_objects(
+            ObjectFormat::Sha1,
+            &[(ObjectKind::Blob, payload.as_slice())],
+        );
+        let wire = build_receive_pack_body(
+            Oid::null(ObjectFormat::Sha1),
+            oid,
+            "refs/heads/main",
+            "report-status",
+            &pack,
+        );
+
+        let tight = PackLimits {
+            max_pack_bytes: 32,
+            ..PackLimits::native_default()
+        };
+        let mut reader = Cursor::new(wire.clone());
+        let mut writer = Vec::new();
+        let err = serve_receive_pack(&backend, None, &target, tight, &mut reader, &mut writer)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WireBridgeError::TooLarge));
+
+        let mut reader_ok = Cursor::new(wire);
+        let mut writer_ok = Vec::new();
+        serve_receive_pack(
+            &backend,
+            None,
+            &target,
+            PackLimits::native_default(),
+            &mut reader_ok,
+            &mut writer_ok,
+        )
+        .await
+        .unwrap();
     }
 }

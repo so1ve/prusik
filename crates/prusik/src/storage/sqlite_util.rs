@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use prusik_macros::FromRow;
 pub use prusik_ports::PortError;
@@ -173,13 +173,19 @@ pub fn open_sqlite(
     Ok(conn)
 }
 
+pub fn lock_mutex<'a, T>(mutex: &'a Mutex<T>, label: &str) -> Result<MutexGuard<'a, T>, PortError> {
+    mutex
+        .lock()
+        .map_err(|_| PortError::Internal(format!("{label} mutex poisoned")))
+}
+
 pub async fn spawn_db<T, F>(conn: Arc<Mutex<Connection>>, f: F) -> Result<T, PortError>
 where
     T: Send + 'static,
     F: FnOnce(&mut Connection) -> Result<T, PortError> + Send + 'static,
 {
     tokio::task::spawn_blocking(move || {
-        let mut guard = conn.lock().unwrap();
+        let mut guard = lock_mutex(&conn, "sqlite connection")?;
         f(&mut guard)
     })
     .await

@@ -131,13 +131,11 @@ impl IdentityKeyResolver {
         identity: &ResolvedIdentity,
     ) -> Result<Vec<SshPublicKey>, AtprotoError> {
         let now = self.clock.now_unix_seconds();
+        if let Ok(guard) = self.key_cache.lock()
+            && let Some(entry) = guard.get(&identity.did)
+            && entry.expires_at_secs > now
         {
-            let guard = self.key_cache.lock().unwrap();
-            if let Some(entry) = guard.get(&identity.did)
-                && entry.expires_at_secs > now
-            {
-                return Ok(entry.keys.clone());
-            }
+            return Ok(entry.keys.clone());
         }
 
         let Some(pds) = identity.pds.as_ref() else {
@@ -146,7 +144,11 @@ impl IdentityKeyResolver {
         let keys = fetch_pds_ssh_keys(self.http.as_ref(), pds, &identity.did).await?;
 
         {
-            let mut guard = self.key_cache.lock().unwrap();
+            let mut guard = self.key_cache.lock().unwrap_or_else(|poisoned| {
+                let mut inner = poisoned.into_inner();
+                inner.clear();
+                inner
+            });
             if guard.len() >= MAX_CACHED_ACCOUNTS {
                 guard.retain(|_, v| v.expires_at_secs > now);
                 if guard.len() >= MAX_CACHED_ACCOUNTS {

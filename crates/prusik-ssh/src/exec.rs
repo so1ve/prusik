@@ -9,7 +9,7 @@ use http::{StatusCode, header};
 use prusik_protocol::lfs::{
     BATCH_MEDIA_TYPE, BatchOperation, BatchRequest, HashAlgo, TransferAdapter,
 };
-use prusik_types::{AccountDid, Visibility};
+use prusik_types::{AccountDid, PackLimits, Visibility};
 use russh::Channel;
 use russh::server::Msg;
 
@@ -61,6 +61,7 @@ pub async fn run_exec(
     channel: Channel<Msg>,
     command: &[u8],
     protocol_v2: bool,
+    pack_limits: PackLimits,
 ) {
     let Some((cmd, target)) = parse_exec_command(command) else {
         fail_channel(channel, "knot: unsupported command").await;
@@ -102,8 +103,15 @@ pub async fn run_exec(
                 .await
             }
             SshCommand::ReceivePack => {
-                serve_receive_pack(&backend, actor.as_ref(), &target, &mut reader, &mut writer)
-                    .await
+                serve_receive_pack(
+                    &backend,
+                    actor.as_ref(),
+                    &target,
+                    pack_limits,
+                    &mut reader,
+                    &mut writer,
+                )
+                .await
             }
             SshCommand::UploadArchive => {
                 serve_upload_archive(&backend, actor.as_ref(), &target, &mut reader, &mut writer)

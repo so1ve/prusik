@@ -16,8 +16,13 @@ use crate::storage::sqlite_util::{SqliteExt, map_sql, open_sqlite, spawn_db};
 const DEFAULT_RETENTION_SECS: i64 = 72 * 60 * 60;
 const BROADCAST_CAPACITY: usize = 1024;
 
-const FIREHOSE_MIGRATIONS: &[(i64, &str)] =
-    &[(1, include_str!("../../../../sql/firehose/0001_init.sql"))];
+const FIREHOSE_MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("../../../../sql/firehose/0001_init.sql")),
+    (
+        2,
+        include_str!("../../../../sql/firehose/0002_total_bytes.sql"),
+    ),
+];
 
 /// Durable SQLite + `tokio::sync::broadcast` implementation of [`FirehoseHub`].
 ///
@@ -117,21 +122,32 @@ impl FirehoseHub for SqliteFirehoseHub {
             }
 
             let now = SystemClock.now_unix_seconds();
+            let frame_len = frame.len() as i64;
             tx.exec(
                 "INSERT INTO firehose_frames (repo_did, rev, bytes, created_at) VALUES (?1, ?2, ?3, ?4)",
                 params![repo.as_str(), rev.as_str(), frame.as_ref(), now],
             )?;
             let seq = tx.last_insert_rowid();
             tx.exec(
-                "INSERT INTO firehose_meta (id, latest_seq) VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET latest_seq = MAX(latest_seq, excluded.latest_seq)",
-                params![seq],
+                "INSERT INTO firehose_meta (id, latest_seq, total_bytes) VALUES (1, ?1, ?2) \
+                 ON CONFLICT(id) DO UPDATE SET \
+                     latest_seq = MAX(latest_seq, excluded.latest_seq), \
+                     total_bytes = total_bytes + excluded.total_bytes",
+                params![seq, frame_len],
             )?;
 
             let cutoff = now.saturating_sub(retention);
-            tx.exec(
-                "DELETE FROM firehose_frames WHERE created_at < ?1",
+            let pruned_lengths = tx.fetch_all::<i64>(
+                "DELETE FROM firehose_frames WHERE created_at < ?1 RETURNING LENGTH(bytes)",
                 params![cutoff],
             )?;
+            let pruned_bytes = pruned_lengths.into_iter().fold(0i64, i64::saturating_add);
+            if pruned_bytes > 0 {
+                tx.exec(
+                    "UPDATE firehose_meta SET total_bytes = MAX(0, total_bytes - ?1) WHERE id = 1",
+                    params![pruned_bytes],
+                )?;
+            }
             tx.commit().map_err(map_sql)?;
 
             // Broadcast while still holding the serialized SQLite mutex so live
@@ -320,5 +336,72 @@ mod tests {
             );
         }
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn firehose_v2_migration_backfills_and_tracks_total_bytes_across_insert_and_prune() {
+        use crate::storage::sqlite_util::apply_migrations;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("firehose.sqlite");
+
+        // Seed a v1-only firehose database (`0001_init.sql` only) with two
+        // frames.
+        {
+            let mut conn = Connection::open(&db_path).unwrap();
+            apply_migrations(&mut conn, &[FIREHOSE_MIGRATIONS[0]]).unwrap();
+            let now = SystemClock.now_unix_seconds();
+            conn.execute(
+                "INSERT INTO firehose_frames (repo_did, rev, bytes, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params!["did:plc:mig1", "3lubrptx57d10", &b"hello"[..], 1i64],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO firehose_frames (repo_did, rev, bytes, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params!["did:plc:mig1", "3lubrptx57d20", &b"world!!"[..], now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO firehose_meta (id, latest_seq) VALUES (1, 2)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Opening via `SqliteFirehoseHub::open` applies v2 and backfills
+        // total_bytes = 5 + 7 = 12.
+        let hub = SqliteFirehoseHub::open(dir.path()).unwrap();
+        let read_total_bytes = |h: &SqliteFirehoseHub| -> i64 {
+            let conn = h.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT total_bytes FROM firehose_meta WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(read_total_bytes(&hub), 12);
+
+        let repo = RepoDid::new("did:plc:mig1").unwrap();
+        let rev3 = Tid::from_parts(1_700_000_000_000_003, 1).unwrap();
+
+        // Delivering frame 3 (+4 bytes) prunes aged frame 1 (-5 bytes): 12 + 4
+        // - 5 = 11.
+        assert_eq!(
+            hub.deliver_public_frame(&repo, &rev3, Bytes::from_static(b"four"))
+                .await
+                .unwrap(),
+            3
+        );
+        assert_eq!(read_total_bytes(&hub), 11);
+
+        // Idempotent redelivery of rev3 must not alter total_bytes.
+        assert_eq!(
+            hub.deliver_public_frame(&repo, &rev3, Bytes::from_static(b"four"))
+                .await
+                .unwrap(),
+            3
+        );
+        assert_eq!(read_total_bytes(&hub), 11);
     }
 }

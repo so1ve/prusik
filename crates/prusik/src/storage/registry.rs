@@ -307,6 +307,24 @@ impl RegistryStore for SqliteRegistryStore {
         .await
     }
 
+    async fn unregister_repo(&self, did: &RepoDid) -> Result<(), PortError> {
+        let did = did.clone();
+        self.with_db(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql)?;
+            tx.exec("DELETE FROM repos WHERE did = ?1", params![did.as_str()])?;
+            tx.exec(
+                "DELETE FROM repo_storage_usage WHERE repo_did = ?1",
+                params![did.as_str()],
+            )?;
+            tx.commit().map_err(map_sql)?;
+
+            Ok(())
+        })
+        .await
+    }
+
     async fn is_deleted(&self, did: &RepoDid) -> Result<bool, PortError> {
         let did = did.clone();
         self.with_db(move |conn| {

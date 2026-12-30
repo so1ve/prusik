@@ -217,7 +217,7 @@ async fn core_response_to_axum_streams_full_and_ranged_object_bodies() {
         None,
         None,
     );
-    let axum_full = core_response_to_axum(full_resp, &objects, false).await;
+    let axum_full = core_response_to_axum(full_resp, &objects, None, false).await;
     assert_eq!(axum_full.status(), StatusCode::OK);
     let full_bytes = axum::body::to_bytes(axum_full.into_body(), 1024)
         .await
@@ -231,7 +231,7 @@ async fn core_response_to_axum_streams_full_and_ranged_object_bodies() {
         Some(4),
         Some(6),
     );
-    let axum_range = core_response_to_axum(range_resp, &objects, false).await;
+    let axum_range = core_response_to_axum(range_resp, &objects, None, false).await;
     assert_eq!(axum_range.status(), StatusCode::PARTIAL_CONTENT);
     let range_bytes = axum::body::to_bytes(axum_range.into_body(), 1024)
         .await
@@ -245,7 +245,7 @@ async fn core_response_to_axum_streams_full_and_ranged_object_bodies() {
         None,
         None,
     );
-    let axum_missing = core_response_to_axum(missing_resp, &objects, true).await;
+    let axum_missing = core_response_to_axum(missing_resp, &objects, None, true).await;
     assert_eq!(axum_missing.status(), StatusCode::NOT_FOUND);
     assert_eq!(
         axum_missing
@@ -337,21 +337,7 @@ async fn pre_route_body_cap_limits_xrpc_to_4mib_but_allows_large_git_lfs_and_blo
 
 #[tokio::test]
 async fn inbound_request_guard_enforces_concurrency_limit_and_timeout() {
-    let mut config = KnotConfig::new(
-        "knot.example.test",
-        Url::parse("http://knot.example.test").unwrap(),
-    );
-    config.plc_url = "local".to_owned();
-    let mut knot_inner =
-        NativeKnot::in_memory(config, K256Signer::from_slice(&[7u8; 32]).unwrap()).unwrap();
-    knot_inner.max_concurrent_requests = 1;
-    knot_inner.request_timeout = Duration::from_millis(80);
-    let knot = Arc::new(knot_inner);
-    let state = AxumAppState {
-        knot: Arc::clone(&knot),
-        shutdown: CancellationToken::new(),
-        in_flight: Arc::new(Semaphore::new(knot.max_concurrent_requests)),
-    };
+    let guard = InboundRequestGuard::new(1, Duration::from_millis(80), GuardMode::PublicKnot);
 
     let gate = Arc::new(tokio::sync::Notify::new());
     let gate_for_route = Arc::clone(&gate);
@@ -366,7 +352,7 @@ async fn inbound_request_guard_enforces_concurrency_limit_and_timeout() {
                 }
             }),
         )
-        .layer(middleware::from_fn_with_state(state, inbound_request_guard));
+        .layer(middleware::from_fn_with_state(guard, inbound_request_guard));
 
     let first_app = app.clone();
     let first_task = tokio::spawn(async move {
@@ -1022,4 +1008,191 @@ async fn ref_delete_after_lfs_record_preserves_24h_unreferenced_gc_sweep() {
         knot.maintenance_meta.lfs_sweep_schedule(&repo.did),
         (None, None)
     );
+}
+
+#[tokio::test]
+async fn core_response_to_axum_streams_compute_spec_and_cleans_snapshot_on_success_and_error() {
+    use std::collections::BTreeMap;
+
+    use prusik_core::ComputeStreamSpec;
+    use prusik_git::{ingest_pack, pack_object_key};
+    use prusik_ports::{PackMeta, PackState, RepoGitSnapshot};
+    use prusik_testutil::git_fixtures::{compute_object_oid, make_commit, make_tree};
+    use prusik_testutil::write_pack_from_objects;
+    use prusik_types::{ObjectKind, PackLimits};
+    use tokio::net::TcpListener;
+
+    use crate::compute::{DEFAULT_COMPUTE_MAX_BODY_BYTES, compute_service_router};
+
+    let objects = Arc::new(ObjectStoreAdapter::in_memory());
+    let repo_did = RepoDid::new("did:plc:streamhttp01").unwrap();
+    let fmt = ObjectFormat::Sha1;
+
+    let blob = b"streamed archive file\n";
+    let blob_oid = compute_object_oid(fmt, ObjectKind::Blob, blob);
+    let tree = make_tree(&[("100644", "hello.txt", blob_oid)]);
+    let tree_oid = compute_object_oid(fmt, ObjectKind::Tree, &tree);
+    let commit = make_commit(tree_oid, &[], 1_700_000_000, "stream commit\n");
+    let commit_oid = compute_object_oid(fmt, ObjectKind::Commit, &commit);
+    let (pack_bytes, _) = write_pack_from_objects(
+        fmt,
+        &[
+            (ObjectKind::Blob, blob.as_slice()),
+            (ObjectKind::Tree, &tree),
+            (ObjectKind::Commit, &commit),
+        ],
+    );
+    let pack_id = "p-stream".to_owned();
+    let ingested = ingest_pack(
+        &pack_bytes,
+        &pack_id,
+        fmt,
+        PackLimits::native_default(),
+        None,
+        &[commit_oid],
+    )
+    .await
+    .unwrap();
+    objects
+        .put(
+            &pack_object_key(&repo_did, &pack_id),
+            ingested.pack_bytes.clone(),
+            PutOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    let mut refs = BTreeMap::new();
+    refs.insert(RefName::new("refs/heads/main").unwrap(), commit_oid);
+    let snap_bytes = Bytes::from(
+        serde_json::to_vec(&RepoGitSnapshot {
+            object_format: fmt,
+            default_branch: Some(BranchName::new("main").unwrap()),
+            refs,
+            packs: vec![PackMeta {
+                pack_id,
+                level: 0,
+                byte_size: ingested.pack_bytes.len() as u64,
+                object_count: ingested.object_count,
+                inline_bytes: None,
+                state: PackState::Active,
+                created_at_secs: 1_700_000_000,
+            }],
+            objects: ingested.objects,
+            commits: ingested.commits,
+        })
+        .unwrap(),
+    );
+
+    let ok_snap_key = format!("staging/snapshots/{repo_did}/ok.json");
+    objects
+        .put(&ok_snap_key, snap_bytes.clone(), PutOptions::default())
+        .await
+        .unwrap();
+
+    let compute_state = Arc::new(
+        ComputeServerState::stateless(
+            Arc::clone(&objects) as Arc<dyn ObjectStore>,
+            HttpLimits::compute_default(),
+            "stream-secret",
+            DEFAULT_COMPUTE_MAX_BODY_BYTES,
+        )
+        .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, compute_service_router(compute_state)).await;
+    });
+
+    let offload = HttpComputeOffload::new(
+        Url::parse(&format!("http://{addr}")).unwrap(),
+        "stream-secret",
+    )
+    .unwrap();
+
+    // 1. Success streams archive bytes, applies CORS/no-store on auth, and
+    //    deletes snapshot.
+    let core_resp = CoreResponse {
+        status: StatusCode::OK,
+        headers: http::HeaderMap::new(),
+        body: CoreBody::compute_stream(ComputeStreamSpec::Archive {
+            repo_did: repo_did.clone(),
+            object_format: fmt,
+            snapshot_key: ok_snap_key.clone(),
+            refspec: "main".into(),
+            prefix: "repo".into(),
+            format: "tar.gz".into(),
+            git_wire: false,
+            visibility: Some(Visibility::Public),
+            service_url: Some("https://knot.example.test".into()),
+            if_none_match: None,
+            if_range: None,
+            range: None,
+        }),
+    };
+    let axum_resp = core_response_to_axum(core_resp, objects.as_ref(), Some(&offload), true).await;
+    assert_eq!(axum_resp.status(), StatusCode::OK);
+    assert_eq!(
+        axum_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/gzip")
+    );
+    assert_eq!(
+        axum_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        axum_resp
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        Some("*")
+    );
+    let body = axum::body::to_bytes(axum_resp.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    assert!(body.starts_with(&[0x1f, 0x8b]));
+    assert!(objects.head(&ok_snap_key).await.unwrap().is_none());
+
+    // 2. Missing offload client (or transport error) still deletes snapshot
+    //    best-effort.
+    let err_snap_key = format!("staging/snapshots/{repo_did}/err.json");
+    objects
+        .put(&err_snap_key, snap_bytes, PutOptions::default())
+        .await
+        .unwrap();
+    let err_resp = core_response_to_axum(
+        CoreResponse {
+            status: StatusCode::OK,
+            headers: http::HeaderMap::new(),
+            body: CoreBody::compute_stream(ComputeStreamSpec::Archive {
+                repo_did,
+                object_format: fmt,
+                snapshot_key: err_snap_key.clone(),
+                refspec: "main".into(),
+                prefix: "repo".into(),
+                format: "tar.gz".into(),
+                git_wire: false,
+                visibility: Some(Visibility::Public),
+                service_url: Some("https://knot.example.test".into()),
+                if_none_match: None,
+                if_range: None,
+                range: None,
+            }),
+        },
+        objects.as_ref(),
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(err_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(objects.head(&err_snap_key).await.unwrap().is_none());
+
+    server.abort();
 }

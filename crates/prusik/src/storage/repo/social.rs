@@ -92,3 +92,20 @@ pub(super) fn list_social_entries(
         })
         .collect())
 }
+
+pub(super) fn max_numeric_social_rkey(
+    conn: &Connection,
+    collection: &RecordCollection,
+) -> Result<u32, PortError> {
+    let raw = conn.fetch_one::<i64>(
+        "SELECT COALESCE(MAX(CAST(rkey AS INTEGER)), 0) \
+         FROM social_index \
+         WHERE collection = ?1 \
+           AND length(rkey) > 0 \
+           AND rkey NOT GLOB '*[^0-9]*' \
+           AND CAST(rkey AS INTEGER) BETWEEN 1 AND 4294967295",
+        params![collection.as_str()],
+    )?;
+
+    Ok(u32::try_from(raw).unwrap_or(0))
+}

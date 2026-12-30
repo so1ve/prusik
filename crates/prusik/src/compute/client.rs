@@ -4,15 +4,21 @@
 use std::fmt;
 use std::time::Duration;
 
-use http::StatusCode;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use http::{StatusCode, header};
+use prusik_core::ComputeStreamSpec;
 use prusik_ports::{
-    CompactionRequest, CompactionSummary, ComputeOffload, HeavyIngestRequest, PortError,
-    PreparedPackSummary, RemoteSyncRequest, RemoteSyncSummary, portable_async_trait,
+    CompactionRequest, CompactionSummary, ComputeOffload, HeavyIngestRequest, LocalForkRequest,
+    PortError, PreparedPackSummary, RemoteSyncRequest, RemoteSyncSummary, portable_async_trait,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use super::server::HEADER_SIZE_LIMIT;
+use super::server::{
+    ArchiveComputeRequest, HEADER_OBJECT_FORMAT, HEADER_REPO_DID, HEADER_SIZE_LIMIT,
+    HEADER_SNAPSHOT_KEY,
+};
 use crate::http_util::{join_url_path_and_query, validate_http_base_url};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -52,6 +58,7 @@ impl HttpComputeOffload {
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
             .timeout(DEFAULT_REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
+            .no_gzip()
             .build()
             .map_err(|e| {
                 PortError::Internal(format!("failed to build compute reqwest client: {e}"))
@@ -99,6 +106,80 @@ impl HttpComputeOffload {
         serde_json::from_slice(&bytes)
             .map_err(|e| PortError::Internal(format!("invalid compute response JSON: {e}")))
     }
+
+    /// Streams a deferred [`ComputeStreamSpec`] (`git-upload-pack` or archive)
+    /// from the remote compute service, returning the live
+    /// [`reqwest::Response`] so callers can forward status, headers, and
+    /// chunked body bytes without buffering.
+    pub async fn stream_compute_spec(
+        &self,
+        spec: &ComputeStreamSpec,
+    ) -> Result<reqwest::Response, PortError> {
+        match spec {
+            ComputeStreamSpec::UploadPack {
+                repo_did,
+                object_format,
+                snapshot_key,
+                request_body_b64,
+            } => {
+                let body_bytes = BASE64_STANDARD.decode(request_body_b64).map_err(|err| {
+                    PortError::InvalidInput(format!("invalid upload-pack base64 body: {err}"))
+                })?;
+                let url = self.endpoint("_internal/compute/upload-pack");
+                self.client
+                    .post(url)
+                    .bearer_auth(&self.shared_secret)
+                    .header(HEADER_REPO_DID, repo_did.as_str())
+                    .header(HEADER_OBJECT_FORMAT, object_format.as_str())
+                    .header(HEADER_SNAPSHOT_KEY, snapshot_key)
+                    .header(
+                        header::CONTENT_TYPE,
+                        "application/x-git-upload-pack-request",
+                    )
+                    .body(body_bytes)
+                    .send()
+                    .await
+                    .map_err(|e| map_compute_reqwest_err(&e))
+            }
+            ComputeStreamSpec::Archive {
+                repo_did,
+                object_format,
+                snapshot_key,
+                refspec,
+                prefix,
+                format,
+                git_wire,
+                visibility,
+                service_url,
+                if_none_match,
+                if_range,
+                range,
+            } => {
+                let payload = ArchiveComputeRequest {
+                    repo_did: repo_did.clone(),
+                    object_format: *object_format,
+                    snapshot_key: Some(snapshot_key.clone()),
+                    refspec: refspec.clone(),
+                    prefix: prefix.clone(),
+                    format: format.clone(),
+                    git_wire: *git_wire,
+                    visibility: *visibility,
+                    service_url: service_url.clone(),
+                    if_none_match: if_none_match.clone(),
+                    if_range: if_range.clone(),
+                    range: range.clone(),
+                };
+                let url = self.endpoint("_internal/compute/archive");
+                self.client
+                    .post(url)
+                    .bearer_auth(&self.shared_secret)
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|e| map_compute_reqwest_err(&e))
+            }
+        }
+    }
 }
 
 #[portable_async_trait]
@@ -119,6 +200,10 @@ impl ComputeOffload for HttpComputeOffload {
         req: RemoteSyncRequest,
     ) -> Result<RemoteSyncSummary, PortError> {
         self.post_json("_internal/compute/remote-sync", &req).await
+    }
+
+    async fn run_local_fork(&self, req: LocalForkRequest) -> Result<RemoteSyncSummary, PortError> {
+        self.post_json("_internal/compute/local-fork", &req).await
     }
 }
 

@@ -7,7 +7,6 @@
 //! TLS SNI) while preserving client metadata via `X-Forwarded-For`,
 //! `X-Forwarded-Proto`, and `X-Forwarded-Host`.
 
-use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,16 +29,15 @@ use tokio_util::sync::CancellationToken;
 use tower_http::trace::TraceLayer;
 use url::Url;
 
-use crate::http_util::{join_url_path_and_query, validate_http_base_url};
+use crate::http_util::{
+    connection_listed_headers, is_hop_by_hop, join_url_path_and_query, validate_http_base_url,
+};
 
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
-const PROXY_AUTHENTICATE: HeaderName = HeaderName::from_static("proxy-authenticate");
-const PROXY_AUTHORIZATION: HeaderName = HeaderName::from_static("proxy-authorization");
-const KEEP_ALIVE: HeaderName = HeaderName::from_static("keep-alive");
 
 #[derive(Clone)]
 struct ProxyState {
@@ -86,33 +84,6 @@ pub async fn serve_http_proxy(
     .with_graceful_shutdown(shutdown.cancelled_owned())
     .await
     .map_err(|err| format!("HTTP reverse proxy exited with error: {err}"))
-}
-
-fn is_hop_by_hop(name: &HeaderName, connection_tokens: &HashSet<String>) -> bool {
-    *name == header::CONNECTION
-        || *name == KEEP_ALIVE
-        || *name == PROXY_AUTHENTICATE
-        || *name == PROXY_AUTHORIZATION
-        || *name == header::TE
-        || *name == header::TRAILER
-        || *name == header::TRANSFER_ENCODING
-        || *name == header::UPGRADE
-        || connection_tokens.contains(name.as_str())
-}
-
-fn connection_listed_headers(headers: &HeaderMap) -> HashSet<String> {
-    let mut set = HashSet::new();
-    for val in headers.get_all(header::CONNECTION) {
-        if let Ok(s) = val.to_str() {
-            for token in s.split(',') {
-                let trimmed = token.trim();
-                if !trimmed.is_empty() {
-                    set.insert(trimmed.to_ascii_lowercase());
-                }
-            }
-        }
-    }
-    set
 }
 
 fn build_upstream_url(base: &Url, path_and_query: &str, websocket: bool) -> Result<Url, String> {

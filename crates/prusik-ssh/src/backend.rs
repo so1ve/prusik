@@ -6,18 +6,24 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use prusik_atproto::{AtprotoError, IdentityCache, ResolvedIdentity, SshPublicKey};
+use prusik_core::domain::compute::{compute_context, execute_archive, execute_upload_pack};
+use prusik_core::transport::format_xrpc_archive_response;
 use prusik_core::transport::ssh_gateway::resolve_ssh_repo_access;
-use prusik_core::{CoreBody, CoreRequest, KnotService};
+use prusik_core::transport::transfer::format_git_upload_archive_response;
+use prusik_core::{ComputeStreamSpec, CoreBody, CoreRequest, CoreResponse, KnotService};
 use prusik_ports::{ByteStream, Clock, HttpClient, PortError, portable_async_trait};
 use prusik_protocol::ssh::{
     SSH_REPO_ACCESS_TOKEN_TTL_SECS, SSH_TRANSFER_TOKEN_TTL_SECS, SshGatewayClaims,
     SshRepoAccessResponse, sign_ssh_gateway_token,
 };
-use prusik_types::AccountDid;
+use prusik_reads::{ArchiveFormat, GetArchiveParams};
+use prusik_types::{AccountDid, PackLimits, Visibility, WireError};
 use url::Url;
 
 use crate::identity::{IdentityKeyResolver, OwnerClaim};
@@ -372,6 +378,134 @@ impl SshBackend for InProcessSshBackend {
                         });
                     }
                 }
+            }
+            CoreBody::ComputeStream(spec) => {
+                let snapshot_key = spec.snapshot_key().to_owned();
+                let mut ctx = compute_context(&self.service);
+                ctx.pack_limits = PackLimits::native_default();
+                let computed = match *spec {
+                    ComputeStreamSpec::UploadPack {
+                        repo_did,
+                        object_format,
+                        snapshot_key: snap,
+                        request_body_b64,
+                    } => {
+                        let req_bytes = BASE64_STANDARD
+                            .decode(&request_body_b64)
+                            .map_err(|err| SshBackendError::Decode(err.to_string()))?;
+                        execute_upload_pack(&ctx, repo_did, object_format, Some(snap), &req_bytes)
+                            .await
+                            .map(|reply| BackendHttpResponse {
+                                status: resp.status,
+                                headers: resp.headers,
+                                body: BackendHttpBody::Bytes(reply),
+                            })
+                    }
+                    ComputeStreamSpec::Archive {
+                        repo_did,
+                        object_format,
+                        snapshot_key: snap,
+                        refspec,
+                        prefix,
+                        format,
+                        git_wire,
+                        visibility,
+                        service_url,
+                        if_none_match,
+                        if_range,
+                        range,
+                    } => {
+                        let parsed_fmt = if git_wire {
+                            ArchiveFormat::parse_git(&format)
+                        } else {
+                            ArchiveFormat::parse_xrpc(&format)
+                        };
+                        match parsed_fmt {
+                            Ok(fmt) => execute_archive(
+                                &ctx,
+                                repo_did.clone(),
+                                object_format,
+                                Some(snap),
+                                GetArchiveParams {
+                                    refspec,
+                                    prefix,
+                                    format: fmt,
+                                    max_archive_bytes: None,
+                                },
+                            )
+                            .await
+                            .map(|archive| {
+                                let core_resp = if git_wire {
+                                    format_git_upload_archive_response(&archive.bytes)
+                                } else {
+                                    let mut synthetic_headers = HeaderMap::new();
+                                    if let Some(val) = if_none_match.as_deref()
+                                        && let Ok(hv) = HeaderValue::from_str(val)
+                                    {
+                                        synthetic_headers.insert(header::IF_NONE_MATCH, hv);
+                                    }
+                                    if let Some(val) = if_range.as_deref()
+                                        && let Ok(hv) = HeaderValue::from_str(val)
+                                    {
+                                        synthetic_headers.insert(header::IF_RANGE, hv);
+                                    }
+                                    if let Some(val) = range.as_deref()
+                                        && let Ok(hv) = HeaderValue::from_str(val)
+                                    {
+                                        synthetic_headers.insert(header::RANGE, hv);
+                                    }
+                                    let synthetic_req = CoreRequest {
+                                        method: Method::GET,
+                                        path: "/xrpc/org.tangled.git.getArchive".to_owned(),
+                                        query: None,
+                                        headers: synthetic_headers,
+                                        body: Bytes::new(),
+                                    };
+                                    format_xrpc_archive_response(
+                                        &synthetic_req,
+                                        &repo_did,
+                                        visibility.unwrap_or(Visibility::Private),
+                                        service_url.as_deref().unwrap_or(""),
+                                        archive,
+                                    )
+                                };
+                                BackendHttpResponse {
+                                    status: core_resp.status,
+                                    headers: core_resp.headers,
+                                    body: BackendHttpBody::Bytes(
+                                        core_resp.body.into_bytes().unwrap_or_default(),
+                                    ),
+                                }
+                            }),
+                            Err(err) => Err(WireError::from(err)),
+                        }
+                    }
+                };
+                if let Err(del_err) = self
+                    .service
+                    .objects
+                    .delete_batch(std::slice::from_ref(&snapshot_key))
+                    .await
+                {
+                    tracing::warn!(
+                        snapshot_key = %snapshot_key,
+                        error = %del_err,
+                        "failed to clean up staged compute snapshot after in-process SSH transfer"
+                    );
+                }
+                return match computed {
+                    Ok(response) => Ok(response),
+                    Err(err) => {
+                        let wire = CoreResponse::wire_error(&err);
+                        Ok(BackendHttpResponse {
+                            status: wire.status,
+                            headers: wire.headers,
+                            body: BackendHttpBody::Bytes(
+                                wire.body.into_bytes().unwrap_or_default(),
+                            ),
+                        })
+                    }
+                };
             }
         };
 

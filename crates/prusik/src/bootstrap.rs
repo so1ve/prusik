@@ -138,7 +138,25 @@ pub fn load_or_generate_signer(
     Err("failed to generate valid secp256k1 signing key".to_owned())
 }
 
-pub fn build_config(cli: &ServeArgs) -> Result<KnotConfig, String> {
+fn build_compute_offload(cli: &ServeArgs) -> Result<Option<HttpComputeOffload>, String> {
+    let Some(offload_url) = &cli.compute_offload_url else {
+        return Ok(None);
+    };
+    let secret = cli
+        .compute_secret
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "--compute-offload-url requires --compute-secret (PRUSIK_COMPUTE_SECRET)".to_owned()
+        })?;
+    let offload = HttpComputeOffload::new(offload_url.clone(), secret)
+        .map_err(|e| format!("invalid compute offload configuration: {e}"))?;
+
+    Ok(Some(offload))
+}
+
+pub fn build_config(cli: &ServeArgs) -> Result<(KnotConfig, Option<HttpComputeOffload>), String> {
+    let offload = build_compute_offload(cli)?;
     let service_url = match &cli.service_url {
         Some(url) => url.clone(),
         None => {
@@ -209,22 +227,13 @@ pub fn build_config(cli: &ServeArgs) -> Result<KnotConfig, String> {
         max_repo_bytes: cli.quota_repo_bytes,
         max_owner_bytes: cli.quota_owner_bytes,
     };
+    config.compaction_policy = cli.compaction.compaction_policy();
     config.compute_offload_threshold_bytes = cli.compute_offload_threshold_bytes;
+    config.compute_offload = offload
+        .clone()
+        .map(|client| Arc::new(client) as Arc<dyn ComputeOffload>);
 
-    if let Some(offload_url) = &cli.compute_offload_url {
-        let secret = cli
-            .compute_secret
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                "--compute-offload-url requires --compute-secret (PRUSIK_COMPUTE_SECRET)".to_owned()
-            })?;
-        let offload = HttpComputeOffload::new(offload_url.clone(), secret)
-            .map_err(|e| format!("invalid compute offload configuration: {e}"))?;
-        config.compute_offload = Some(Arc::new(offload) as Arc<dyn ComputeOffload>);
-    }
-
-    Ok(config)
+    Ok((config, offload))
 }
 
 pub fn build_object_store(storage: &StorageArgs) -> Result<(ObjectStoreAdapter, String), String> {
@@ -261,13 +270,17 @@ pub fn build_compute_state(cli: &ComputeArgs) -> Result<(Arc<ComputeServerState>
         );
     }
     let (objects, storage_desc) = build_object_store(&cli.storage)?;
+    let http_limits = cli.runtime.http_limits(HttpLimits::compute_default());
     let state = ComputeServerState::stateless(
         Arc::new(objects),
-        HttpLimits::default(),
+        http_limits,
         cli.compute_secret.clone(),
         cli.max_body_bytes,
     )
-    .map_err(|e| format!("failed to initialize compute server state: {e}"))?;
+    .map_err(|e| format!("failed to initialize compute server state: {e}"))?
+    .with_compaction_policy(cli.compaction.compaction_policy())
+    .with_request_timeout(cli.runtime.request_timeout())
+    .with_max_concurrent_requests(cli.runtime.max_concurrent_requests());
 
     Ok((Arc::new(state), storage_desc))
 }
@@ -311,26 +324,24 @@ where
         )
     })?;
 
-    let config = build_config(&cli)?;
+    let (config, offload_http) = build_config(&cli)?;
     let (signer, key_source) = load_or_generate_signer(
         cli.signing_key_hex.as_deref(),
         cli.signing_key_file.as_deref(),
         &cli.storage.data_dir,
     )?;
     let (objects, storage_desc) = build_object_store(&cli.storage)?;
+    let http_limits = cli.runtime.http_limits(HttpLimits::default());
 
     let knot = Arc::new(
-        NativeKnot::open(
-            config,
-            &cli.storage.data_dir,
-            objects,
-            HttpLimits::default(),
-            signer,
-        )
-        .map_err(|e| format!("failed to initialize knot service: {e}"))?
-        .with_max_body_bytes(cli.max_body_bytes)
-        .with_compute_secret(cli.compute_secret.clone())
-        .with_compaction_interval(Duration::from_secs(cli.compaction_interval_secs.max(1))),
+        NativeKnot::open(config, &cli.storage.data_dir, objects, http_limits, signer)
+            .map_err(|e| format!("failed to initialize knot service: {e}"))?
+            .with_max_body_bytes(cli.max_body_bytes)
+            .with_request_timeout(cli.runtime.request_timeout())
+            .with_max_concurrent_requests(cli.runtime.max_concurrent_requests())
+            .with_compute_secret(cli.compute_secret.clone())
+            .with_compute_offload_http(offload_http)
+            .with_compaction_interval(Duration::from_secs(cli.compaction_interval_secs.max(1))),
     );
 
     let listener = TcpListener::bind(cli.listen)

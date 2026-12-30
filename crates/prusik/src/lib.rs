@@ -30,7 +30,8 @@ pub mod ssh_gateway;
 pub mod storage;
 
 pub use self::compute::{
-    ComputeServerState, HttpComputeOffload, compute_router, compute_service_router, serve_compute,
+    ArchiveComputeRequest, ComputeServerState, DEFAULT_COMPUTE_MAX_BODY_BYTES, HttpComputeOffload,
+    compute_router, compute_service_router, serve_compute,
 };
 pub use self::http::{
     DEFAULT_COMPACTION_SWEEP_INTERVAL, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_CONCURRENT_REQUESTS,

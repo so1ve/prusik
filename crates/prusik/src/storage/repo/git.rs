@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use bytes::Bytes;
-use prusik_core::domain::compute::{paginate_commits, walk_commit_graph_from_tip};
 use prusik_macros::FromRow;
 use prusik_ports::{
     Clock, CommitGraphPage, CommitGraphQuery, CommitRow, CompactionSwapTx, PackLocation, PackMeta,
     PackState, PortError, PushCommitResult, PushCommitTx, RefSnapshot, RefUpdate, RepoGitSnapshot,
+    paginate_commits, walk_commit_graph_from_tip,
 };
 use prusik_types::{BranchName, ObjectKind, Oid, RefName, RefTransition, RepoDid};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};

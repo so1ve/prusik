@@ -6,13 +6,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use http::{Method, StatusCode, header};
+use axum::{Router, middleware};
+use http::{HeaderValue, Method, StatusCode, header};
 use prusik_atproto::K256Signer;
 use prusik_core::transport::is_large_body_route;
 use prusik_core::{
@@ -23,14 +22,16 @@ use prusik_ports::{
     Signer,
 };
 use prusik_types::WireError;
-use tokio::sync::Semaphore;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use tower_http::trace::TraceLayer;
 
 use super::firehose_ws::handle_subscribe_repos;
-use crate::compute::{ComputeServerState, compute_router};
-use crate::http_util::finalized_wire_error_response;
+use crate::compute::{ComputeServerState, HttpComputeOffload, compute_router};
+use crate::http_util::{
+    GuardMode, InboundRequestGuard, connection_listed_headers, finalized_wire_error_response,
+    inbound_request_guard, is_hop_by_hop,
+};
 use crate::{
     HttpLimits, ObjectStoreAdapter, OsEntropy, ReqwestHttpClient, SqliteFirehoseHub,
     SqliteRegistryStore, SqliteRepoMetaStore,
@@ -69,6 +70,7 @@ pub struct NativeKnot {
     pub request_timeout: Duration,
     pub max_concurrent_requests: usize,
     pub compute_secret: Option<String>,
+    pub compute_offload_http: Option<HttpComputeOffload>,
     pub compaction_interval: Duration,
 }
 
@@ -105,6 +107,7 @@ impl NativeKnot {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
             compute_secret: None,
+            compute_offload_http: None,
             compaction_interval: DEFAULT_COMPACTION_SWEEP_INTERVAL,
         })
     }
@@ -172,10 +175,31 @@ impl NativeKnot {
         self
     }
 
+    /// Overrides the inbound per-request wall-clock timeout enforced by
+    /// [`router`].
+    pub fn with_request_timeout(mut self, request_timeout: Duration) -> Self {
+        self.request_timeout = request_timeout;
+        self
+    }
+
+    /// Overrides the maximum concurrent in-flight non-WebSocket HTTP requests
+    /// admitted by [`router`].
+    pub fn with_max_concurrent_requests(mut self, max_concurrent_requests: usize) -> Self {
+        self.max_concurrent_requests = max_concurrent_requests.max(1);
+        self
+    }
+
     /// Configures the Bearer shared secret enabling `/_internal/compute/*`
     /// endpoints (`None` disables them with HTTP `404`).
     pub fn with_compute_secret(mut self, secret: Option<String>) -> Self {
         self.compute_secret = secret.filter(|s| !s.is_empty());
+        self
+    }
+
+    /// Configures the outbound HTTP compute-offload client used to stream
+    /// [`CoreBody::ComputeStream`] responses from a remote compute node.
+    pub fn with_compute_offload_http(mut self, offload: Option<HttpComputeOffload>) -> Self {
+        self.compute_offload_http = offload;
         self
     }
 
@@ -197,6 +221,8 @@ impl NativeKnot {
             shared_secret: self.compute_secret.clone(),
             compaction_policy: self.service.config.compaction_policy,
             max_body_bytes: self.max_body_bytes,
+            request_timeout: self.request_timeout,
+            max_concurrent_requests: self.max_concurrent_requests,
         })
     }
 }
@@ -205,17 +231,16 @@ impl NativeKnot {
 pub(super) struct AxumAppState {
     pub knot: Arc<NativeKnot>,
     pub shutdown: CancellationToken,
-    pub in_flight: Arc<Semaphore>,
 }
 
 fn router_inner(knot: Arc<NativeKnot>, shutdown: CancellationToken) -> Router {
-    let max_concurrent = knot.max_concurrent_requests.max(1);
+    let guard = InboundRequestGuard::new(
+        knot.max_concurrent_requests,
+        knot.request_timeout,
+        GuardMode::PublicKnot,
+    );
     let compute = compute_router(knot.compute_state());
-    let state = AxumAppState {
-        knot,
-        shutdown,
-        in_flight: Arc::new(Semaphore::new(max_concurrent)),
-    };
+    let state = AxumAppState { knot, shutdown };
 
     Router::new()
         .route(
@@ -223,9 +248,9 @@ fn router_inner(knot: Arc<NativeKnot>, shutdown: CancellationToken) -> Router {
             get(handle_subscribe_repos).fallback(handle_http_fallback),
         )
         .fallback(handle_http_fallback)
-        .with_state(state.clone())
+        .with_state(state)
         .merge(compute)
-        .layer(middleware::from_fn_with_state(state, inbound_request_guard))
+        .layer(middleware::from_fn_with_state(guard, inbound_request_guard))
         .layer(TraceLayer::new_for_http())
 }
 
@@ -318,9 +343,20 @@ where
     serve_res
 }
 
+async fn delete_snapshot_best_effort(objects: &(impl ObjectStore + ?Sized), key: String) {
+    if let Err(err) = objects.delete_batch(std::slice::from_ref(&key)).await {
+        tracing::warn!(
+            snapshot_key = %key,
+            error = %err,
+            "failed to delete staged compute stream snapshot"
+        );
+    }
+}
+
 async fn core_response_to_axum(
     resp: CoreResponse,
     objects: &(impl ObjectStore + ?Sized),
+    compute_offload: Option<&HttpComputeOffload>,
     had_auth: bool,
 ) -> Response {
     let CoreResponse {
@@ -361,6 +397,68 @@ async fn core_response_to_axum(
                 }
             }
         }
+        CoreBody::ComputeStream(spec) => {
+            let snapshot_key = spec.snapshot_key().to_owned();
+            let Some(offload) = compute_offload else {
+                delete_snapshot_best_effort(objects, snapshot_key).await;
+                return finalized_wire_error_response(
+                    &WireError::internal(
+                        "compute stream requested without HTTP compute offload client",
+                    ),
+                    had_auth,
+                );
+            };
+            let upstream = match offload.stream_compute_spec(&spec).await {
+                Ok(resp) => {
+                    delete_snapshot_best_effort(objects, snapshot_key).await;
+                    resp
+                }
+                Err(err) => {
+                    delete_snapshot_best_effort(objects, snapshot_key).await;
+                    return finalized_wire_error_response(&WireError::from(err), had_auth);
+                }
+            };
+
+            let upstream_status = upstream.status();
+            let mut builder = Response::builder().status(upstream_status);
+            if let Some(resp_headers) = builder.headers_mut() {
+                let conn_tokens = connection_listed_headers(upstream.headers());
+                for (name, value) in upstream.headers() {
+                    if is_hop_by_hop(name, &conn_tokens) {
+                        continue;
+                    }
+                    resp_headers.append(name.clone(), value.clone());
+                }
+                if !resp_headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN) {
+                    resp_headers.insert(
+                        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                        HeaderValue::from_static("*"),
+                    );
+                }
+                for security_hdr in [header::REFERRER_POLICY, header::X_CONTENT_TYPE_OPTIONS] {
+                    if let Some(val) = headers.get(&security_hdr) {
+                        resp_headers.insert(security_hdr, val.clone());
+                    }
+                }
+                if upstream_status.is_success()
+                    && let Some(disp) = headers.get(header::CONTENT_DISPOSITION)
+                {
+                    resp_headers.insert(header::CONTENT_DISPOSITION, disp.clone());
+                }
+                let core_forced_no_store = headers
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.eq_ignore_ascii_case("no-store"));
+                if had_auth || core_forced_no_store {
+                    resp_headers
+                        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                }
+            }
+
+            return builder
+                .body(Body::from_stream(upstream.bytes_stream()))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
     };
 
     let mut builder = Response::builder().status(status);
@@ -371,48 +469,6 @@ async fn core_response_to_axum(
     builder
         .body(axum_body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-}
-
-fn is_subscribe_repos_ws_upgrade(req: &Request) -> bool {
-    req.method() == Method::GET
-        && req.uri().path() == "/xrpc/com.atproto.sync.subscribeRepos"
-        && req
-            .headers()
-            .get(header::UPGRADE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
-}
-
-async fn inbound_request_guard(
-    State(state): State<AxumAppState>,
-    req: Request,
-    next: Next,
-) -> Response {
-    if is_subscribe_repos_ws_upgrade(&req) {
-        return next.run(req).await;
-    }
-
-    let had_auth = req.headers().contains_key(header::AUTHORIZATION);
-    let Ok(_permit) = Arc::clone(&state.in_flight).try_acquire_owned() else {
-        return finalized_wire_error_response(
-            &WireError::overloaded("server at maximum concurrent request capacity")
-                .with_retry_after(1),
-            had_auth,
-        );
-    };
-
-    let timeout = state.knot.request_timeout;
-    match tokio::time::timeout(timeout, next.run(req)).await {
-        Ok(resp) => resp,
-        Err(_) => finalized_wire_error_response(
-            &WireError::named(
-                StatusCode::GATEWAY_TIMEOUT,
-                "UpstreamUnavailable",
-                format!("request timed out after {}s", timeout.as_secs()),
-            ),
-            had_auth,
-        ),
-    }
 }
 
 fn body_limit_for_request(method: &Method, path: &str, max_body_bytes: usize) -> usize {
@@ -466,7 +522,13 @@ async fn handle_http_fallback(State(state): State<AxumAppState>, req: Request) -
     };
     let core_resp = knot.service.handle_http(core_req).await;
 
-    core_response_to_axum(core_resp, knot.service.objects.as_ref(), had_auth).await
+    core_response_to_axum(
+        core_resp,
+        knot.service.objects.as_ref(),
+        knot.compute_offload_http.as_ref(),
+        had_auth,
+    )
+    .await
 }
 
 #[cfg(test)]

@@ -30,6 +30,7 @@ pub use backend::{
 pub use host_key::{HostKeySource, load_or_generate_host_key, write_secret_file};
 pub use identity::OwnerClaim;
 pub use proxy::TrustedProxies;
+use prusik_types::PackLimits;
 use russh::keys::PrivateKey;
 use russh::server::{Config, Server};
 use russh::{MethodKind, MethodSet, Preferred, SshId, compression, kex};
@@ -73,6 +74,7 @@ pub struct SshServerConfig {
     pub keepalive_interval: Duration,
     pub auth_rejection_time: Duration,
     pub drain_grace: Duration,
+    pub pack_limits: PackLimits,
 }
 
 impl SshServerConfig {
@@ -84,11 +86,17 @@ impl SshServerConfig {
             keepalive_interval: DEFAULT_KEEPALIVE_INTERVAL,
             auth_rejection_time: DEFAULT_AUTH_REJECTION_TIME,
             drain_grace: DEFAULT_DRAIN_GRACE,
+            pack_limits: PackLimits::native_default(),
         }
     }
 
     pub fn with_proxy_protocol_from(mut self, proxies: TrustedProxies) -> Self {
         self.proxy_protocol_from = proxies;
+        self
+    }
+
+    pub fn with_pack_limits(mut self, pack_limits: PackLimits) -> Self {
+        self.pack_limits = pack_limits;
         self
     }
 }
@@ -139,6 +147,7 @@ pub async fn serve(
     let russh_cfg = build_russh_config(&config);
     let trusted_proxies = Arc::new(config.proxy_protocol_from);
     let drain_grace = config.drain_grace;
+    let pack_limits = config.pack_limits;
     let tracker = TaskTracker::new();
 
     loop {
@@ -181,6 +190,7 @@ pub async fn serve(
             let mut server = PrusikSshServer {
                 backend,
                 tracker: session_tracker,
+                pack_limits,
             };
             let handler = server.new_client(Some(peer));
             if let Ok(session) = russh::server::run_stream(russh_cfg, stream, handler).await {

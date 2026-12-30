@@ -17,8 +17,10 @@ path = "src/main.rs"
 
 [dependencies]
 axum.workspace = true
+base64.workspace = true
 bytes.workspace = true
 clap.workspace = true
+flate2.workspace = true
 futures.workspace = true
 getrandom.workspace = true
 http.workspace = true
@@ -30,6 +32,7 @@ prusik-git.workspace = true
 prusik-macros.workspace = true
 prusik-ports.workspace = true
 prusik-protocol.workspace = true
+prusik-reads.workspace = true
 prusik-ssh.workspace = true
 prusik-types.workspace = true
 reqwest.workspace = true
@@ -45,8 +48,6 @@ tracing-subscriber.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-base64.workspace = true
-flate2.workspace = true
 prusik-social.workspace = true
 prusik-testutil.workspace = true
 russh.workspace = true

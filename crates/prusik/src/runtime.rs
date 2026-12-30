@@ -121,6 +121,21 @@ impl Default for HttpLimits {
     }
 }
 
+impl HttpLimits {
+    /// Default outbound HTTP limits for `prusik compute` nodes (longer remote
+    /// fetch and pack-streaming timeouts fitting inside the 290s Worker / 300s
+    /// `HttpComputeOffload` wall-clock budget).
+    pub const fn compute_default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(10),
+            read_timeout: Duration::from_secs(60),
+            request_timeout: Duration::from_secs(285),
+            max_response_bytes: 16 * 1024 * 1024,
+            block_private_addresses: true,
+        }
+    }
+}
+
 /// Native [`HttpClient`] built on `reqwest` with SSRF protection and bounded
 /// response reads.
 #[derive(Clone, Debug)]
@@ -372,5 +387,15 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err_scheme, PortError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn http_limits_compute_default_has_extended_timeouts_and_ssrf_guard() {
+        let limits = HttpLimits::compute_default();
+        assert_eq!(limits.connect_timeout, Duration::from_secs(10));
+        assert_eq!(limits.read_timeout, Duration::from_secs(60));
+        assert_eq!(limits.request_timeout, Duration::from_secs(285));
+        assert_eq!(limits.max_response_bytes, 16 * 1024 * 1024);
+        assert!(limits.block_private_addresses);
     }
 }

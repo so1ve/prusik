@@ -282,10 +282,18 @@ impl ObjectStore for ObjectStoreAdapter {
     }
 
     async fn delete_batch(&self, keys: &[String]) -> Result<(), PortError> {
-        for key in keys {
-            let path = parse_path(key)?;
-            match self.inner.delete(&path).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let paths: Vec<object_store::Result<StorePath>> = keys
+            .iter()
+            .map(|key| parse_path(key).map(Ok))
+            .collect::<Result<Vec<_>, _>>()?;
+        let locations = futures::stream::iter(paths).boxed();
+        let mut results = self.inner.delete_stream(locations);
+        while let Some(res) = results.next().await {
+            match res {
+                Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
                 Err(err) => return Err(map_os_error(err)),
             }
         }
@@ -594,12 +602,24 @@ mod tests {
                 .is_none()
         );
 
-        // Idempotent batch delete
+        // Idempotent batch delete (empty, mixed existing/missing, and invalid
+        // key)
+        store.delete_batch(&[]).await.unwrap();
         store
-            .delete_batch(&["packs/a.pack".into(), "packs/does-not-exist".into()])
+            .delete_batch(&[
+                "packs/a.pack".into(),
+                "packs/does-not-exist".into(),
+                "packs/b.pack".into(),
+            ])
             .await
             .unwrap();
         assert!(store.head("packs/a.pack").await.unwrap().is_none());
+        assert!(store.head("packs/b.pack").await.unwrap().is_none());
+        assert!(store.head("packs/c.pack").await.unwrap().is_some());
+        assert!(matches!(
+            store.delete_batch(&["../escape".into()]).await,
+            Err(PortError::InvalidInput(_))
+        ));
 
         // Multi-page prefix pagination via list_with_offset returns every key
         // in strict lexicographic order without duplicates or omissions.

@@ -1947,3 +1947,147 @@ async fn sqlite_lfs_objects_lookup_list_delete_and_large_batch() {
         Err(PortError::NotFound(_))
     ));
 }
+
+#[tokio::test]
+async fn max_numeric_social_rkey_filters_numeric_range_and_retains_erased_rows() {
+    let store = SqliteRepoMetaStore::in_memory();
+    let repo = sample_repo("did:plc:socialmaxrkey");
+    store.create_repo(repo.clone()).await.unwrap();
+
+    let ticket_col = RecordCollection::new("org.tangled.track.ticket").unwrap();
+    let comment_col = RecordCollection::new("org.tangled.track.comment").unwrap();
+    let missing_repo = RepoDid::new("did:plc:missingrkeyrepo").unwrap();
+
+    // Empty collection and missing repo both return 0.
+    assert_eq!(
+        store
+            .max_numeric_social_rkey(&repo.did, &ticket_col)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .max_numeric_social_rkey(&missing_repo, &ticket_col)
+            .await
+            .unwrap(),
+        0
+    );
+
+    let mk_write = |col: &RecordCollection, rkey: &str, erased: bool| {
+        let body = encode(&Ipld::String(rkey.into())).unwrap();
+        let cid = RecordCid::from_dag_cbor(&body);
+        RecordWrite {
+            collection: col.clone(),
+            rkey: RecordRkey::new(rkey).unwrap(),
+            swap: SwapCondition::Any,
+            kind: RecordWriteKind::Put {
+                cid,
+                body: Bytes::from(body),
+            },
+            social: Some(SocialRecordMeta {
+                author: repo.owner.clone(),
+                parent: None,
+                erased,
+            }),
+            version: None,
+        }
+    };
+
+    let commit_with_writes = |writes: Vec<RecordWrite>, ts: u64| {
+        let rev = Tid::from_parts(ts, 1).unwrap();
+        let dummy = RecordCid::from_dag_cbor(format!("head-{ts}").as_bytes());
+        RecordCommitTx {
+            writes,
+            at_commit: SignedAtCommit {
+                head: CommitHead {
+                    cid: dummy,
+                    rev,
+                    data_cid: dummy,
+                },
+                commit_bytes: Bytes::from_static(b"c"),
+            },
+            outbox: None,
+        }
+    };
+
+    store
+        .commit_records(
+            &repo.did,
+            commit_with_writes(
+                vec![
+                    mk_write(&ticket_col, "0", false),
+                    mk_write(&ticket_col, "2", false),
+                    mk_write(&ticket_col, "10", false),
+                    mk_write(&ticket_col, "15", true), // soft-erased row still counts!
+                    mk_write(&ticket_col, "3lubrptx57d10", false), // non-numeric TID ignored
+                    mk_write(&ticket_col, "99abc", false), // mixed alphanumeric ignored
+                    mk_write(&ticket_col, "4294967296", false), // > u32::MAX ignored
+                    mk_write(&comment_col, "999", false), // other collection ignored
+                ],
+                1_700_000_000_000_001,
+            ),
+        )
+        .await
+        .unwrap();
+
+    // Numeric order (15 > 10 > 2), not lexicographic ("2" > "15"), and includes
+    // erased=true.
+    assert_eq!(
+        store
+            .max_numeric_social_rkey(&repo.did, &ticket_col)
+            .await
+            .unwrap(),
+        15
+    );
+    assert_eq!(
+        store
+            .max_numeric_social_rkey(&repo.did, &comment_col)
+            .await
+            .unwrap(),
+        999
+    );
+
+    // Exact u32::MAX (4294967295) is included.
+    store
+        .commit_records(
+            &repo.did,
+            commit_with_writes(
+                vec![mk_write(&ticket_col, "4294967295", false)],
+                1_700_000_000_000_002,
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .max_numeric_social_rkey(&repo.did, &ticket_col)
+            .await
+            .unwrap(),
+        u32::MAX
+    );
+}
+
+#[tokio::test]
+async fn concurrent_cold_disk_opens_share_single_pooled_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = sample_repo("did:plc:coldopenrace");
+    {
+        let writer = SqliteRepoMetaStore::open(dir.path()).unwrap();
+        writer.create_repo(repo.clone()).await.unwrap();
+    }
+
+    let fresh = SqliteRepoMetaStore::open(dir.path()).unwrap();
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let s = fresh.clone();
+        let did = repo.did.clone();
+        handles.push(tokio::spawn(async move {
+            s.get_repo(&did).await.unwrap().unwrap().name
+        }));
+    }
+    for h in handles {
+        assert_eq!(h.await.unwrap().as_str(), "prusik");
+    }
+    assert_eq!(fresh.open_connection_count(), 1);
+}

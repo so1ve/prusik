@@ -17,7 +17,7 @@ use prusik_ports::{
 };
 use prusik_testutil::git_fixtures::{build_receive_pack_body, compute_object_oid};
 use prusik_testutil::write_pack_from_objects;
-use prusik_types::{ObjectFormat, ObjectKind, Oid, PackLimits, RepoDid};
+use prusik_types::{ObjectFormat, ObjectKind, Oid, RepoDid};
 use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -131,7 +131,6 @@ async fn compute_serves_health_and_compute_over_http1_and_h2c_without_signing_ke
         object_format: ObjectFormat::Sha1,
         staging_key: Some(staging_key.clone()),
         ref_commands: Vec::new(),
-        limits: PackLimits::native_default(),
         snapshot_key: None,
     };
     let no_snap_resp = http1_client

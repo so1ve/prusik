@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::Bytes;
 use prusik_ports::{
@@ -23,7 +23,7 @@ use rusqlite::Connection;
 
 use super::{atproto, git, lfs, lifecycle, schema, social, spaces};
 use crate::SystemClock;
-use crate::storage::sqlite_util::spawn_db;
+use crate::storage::sqlite_util::{lock_mutex, spawn_db};
 
 /// Default maximum number of per-repository SQLite connections held open
 /// concurrently by a disk-backed [`SqliteRepoMetaStore`].
@@ -343,12 +343,25 @@ impl SqliteRepoMetaStore {
         self.pool.lock().unwrap().entries.len()
     }
 
+    fn lock_maintenance(&self) -> Result<MutexGuard<'_, MaintenanceTracker>, PortError> {
+        lock_mutex(&self.maintenance, "repo maintenance tracker")
+    }
+
     pub(crate) fn mark_dirty(&self, kind: MaintenanceKind, repo: &RepoDid) {
-        self.maintenance.lock().unwrap().mark(kind, repo);
+        match self.lock_maintenance() {
+            Ok(mut tracker) => tracker.mark(kind, repo),
+            Err(err) => tracing::error!(repo = %repo, error = %err, "failed to mark repo dirty"),
+        }
     }
 
     pub(crate) fn snapshot_dirty(&self, kind: MaintenanceKind) -> Option<Vec<(RepoDid, u64)>> {
-        let tracker = self.maintenance.lock().unwrap();
+        let tracker = match self.lock_maintenance() {
+            Ok(tracker) => tracker,
+            Err(err) => {
+                tracing::error!(error = %err, "failed to snapshot dirty maintenance set");
+                return None;
+            }
+        };
         let set = tracker.set(kind);
         if !set.initialized {
             return None;
@@ -363,7 +376,10 @@ impl SqliteRepoMetaStore {
     }
 
     pub(crate) fn finish_initial_scan(&self, kind: MaintenanceKind) {
-        self.maintenance.lock().unwrap().set_mut(kind).initialized = true;
+        match self.lock_maintenance() {
+            Ok(mut tracker) => tracker.set_mut(kind).initialized = true,
+            Err(err) => tracing::error!(error = %err, "failed to finish initial maintenance scan"),
+        }
     }
 
     pub(crate) fn clear_dirty_if_unchanged(
@@ -372,25 +388,35 @@ impl SqliteRepoMetaStore {
         repo: &RepoDid,
         seen_gen: u64,
     ) {
-        let mut tracker = self.maintenance.lock().unwrap();
-        let set = tracker.set_mut(kind);
-        if set.repos.get(repo) == Some(&seen_gen) {
-            set.repos.remove(repo);
+        match self.lock_maintenance() {
+            Ok(mut tracker) => {
+                let set = tracker.set_mut(kind);
+                if set.repos.get(repo) == Some(&seen_gen) {
+                    set.repos.remove(repo);
+                }
+            }
+            Err(err) => {
+                tracing::error!(repo = %repo, error = %err, "failed to clear dirty maintenance entry");
+            }
         }
     }
 
     pub(crate) fn schedule_lfs_unverified(&self, repo: &RepoDid, due_at_secs: i64) {
-        self.maintenance
-            .lock()
-            .unwrap()
-            .schedule_lfs_unverified(repo, due_at_secs);
+        match self.lock_maintenance() {
+            Ok(mut tracker) => tracker.schedule_lfs_unverified(repo, due_at_secs),
+            Err(err) => {
+                tracing::error!(repo = %repo, error = %err, "failed to schedule unverified LFS sweep");
+            }
+        }
     }
 
     pub(crate) fn schedule_lfs_unreferenced(&self, repo: &RepoDid, due_at_secs: i64) {
-        self.maintenance
-            .lock()
-            .unwrap()
-            .schedule_lfs_unreferenced(repo, due_at_secs);
+        match self.lock_maintenance() {
+            Ok(mut tracker) => tracker.schedule_lfs_unreferenced(repo, due_at_secs),
+            Err(err) => {
+                tracing::error!(repo = %repo, error = %err, "failed to schedule unreferenced LFS sweep");
+            }
+        }
     }
 
     pub(crate) fn take_due_lfs_sweeps_for_repo(
@@ -398,17 +424,23 @@ impl SqliteRepoMetaStore {
         repo: &RepoDid,
         now_secs: i64,
     ) -> (bool, bool) {
-        self.maintenance
-            .lock()
-            .unwrap()
-            .take_due_lfs_sweeps_for_repo(repo, now_secs)
+        match self.lock_maintenance() {
+            Ok(mut tracker) => tracker.take_due_lfs_sweeps_for_repo(repo, now_secs),
+            Err(err) => {
+                tracing::error!(repo = %repo, error = %err, "failed to query repo LFS sweep schedule");
+                (false, false)
+            }
+        }
     }
 
     pub(crate) fn take_due_lfs_sweeps(&self, now_secs: i64) -> Vec<(RepoDid, bool, bool)> {
-        self.maintenance
-            .lock()
-            .unwrap()
-            .take_due_lfs_sweeps(now_secs)
+        match self.lock_maintenance() {
+            Ok(mut tracker) => tracker.take_due_lfs_sweeps(now_secs),
+            Err(err) => {
+                tracing::error!(error = %err, "failed to query due LFS sweeps");
+                Vec::new()
+            }
+        }
     }
 
     fn repo_path(&self, repo: &RepoDid) -> Option<PathBuf> {
@@ -426,7 +458,7 @@ impl SqliteRepoMetaStore {
         create_if_missing: bool,
     ) -> Result<Option<Arc<Mutex<Connection>>>, PortError> {
         {
-            let mut pool = self.pool.lock().unwrap();
+            let mut pool = lock_mutex(&self.pool, "repo connection pool")?;
             if let Some(conn) = pool.get(repo) {
                 return Ok(Some(conn));
             }
@@ -444,43 +476,49 @@ impl SqliteRepoMetaStore {
         repo: &RepoDid,
         create_if_missing: bool,
     ) -> Result<Option<Arc<Mutex<Connection>>>, PortError> {
-        let (opened, evicted) = match &self.mode {
+        {
+            let mut pool = lock_mutex(&self.pool, "repo connection pool")?;
+            if let Some(conn) = pool.get(repo) {
+                return Ok(Some(conn));
+            }
+        }
+
+        let path = match &self.mode {
             StorageMode::Memory => {
                 if !create_if_missing {
                     return Ok(None);
                 }
-                let mut pool = self.pool.lock().unwrap();
-                if let Some(conn) = pool.get(repo) {
-                    return Ok(Some(conn));
-                }
-                let conn = schema::open_connection(None)?;
-                let shared = Arc::new(Mutex::new(conn));
-                let evicted = pool.insert(repo, Arc::clone(&shared));
-                (shared, evicted)
+                None
             }
-            StorageMode::Disk(_) => {
-                let path = self.repo_path(repo).unwrap();
+            StorageMode::Disk(dir) => {
+                let path = dir.join(format!("{}.sqlite", schema::sanitize_did(repo)));
                 if !create_if_missing && !path.exists() {
                     return Ok(None);
                 }
-                let mut pool = self.pool.lock().unwrap();
-                if let Some(conn) = pool.get(repo) {
-                    return Ok(Some(conn));
-                }
-                if !create_if_missing && !path.exists() {
-                    return Ok(None);
-                }
-                let conn = schema::open_connection(Some(&path))?;
-                let shared = Arc::new(Mutex::new(conn));
-                let evicted = pool.insert(repo, Arc::clone(&shared));
-                (shared, evicted)
+                Some(path)
             }
         };
-        // Drop evicted connections after releasing the pool lock so SQLite
-        // close/checkpoint work does not stall other pool lookups.
-        drop(evicted);
 
-        Ok(Some(opened))
+        // Run disk I/O, PRAGMA setup, and migrations outside the pool mutex so
+        // concurrent operations on other repositories are never stalled.
+        let opened_conn = schema::open_connection(path.as_deref())?;
+        let candidate = Arc::new(Mutex::new(opened_conn));
+
+        let (winner, to_drop) = {
+            let mut pool = lock_mutex(&self.pool, "repo connection pool")?;
+            if let Some(existing) = pool.get(repo) {
+                (existing, vec![candidate])
+            } else {
+                let evicted = pool.insert(repo, Arc::clone(&candidate));
+                (candidate, evicted)
+            }
+        };
+
+        // Drop redundant or evicted connections after releasing the pool lock
+        // so SQLite close/checkpoint work does not stall other pool lookups.
+        drop(to_drop);
+
+        Ok(Some(winner))
     }
 
     async fn with_repo<T, F>(&self, repo: &RepoDid, f: F) -> Result<T, PortError>
@@ -683,7 +721,9 @@ impl GitMetaReader for SqliteRepoMetaStore {
 #[portable_async_trait]
 impl RepoMetaStore for SqliteRepoMetaStore {
     async fn create_repo(&self, repo: HostedRepo) -> Result<(), PortError> {
-        let conn = self.get_or_open(&repo.did, true).await?.unwrap();
+        let conn = self.get_or_open(&repo.did, true).await?.ok_or_else(|| {
+            PortError::Internal(format!("failed to open connection for {}", repo.did))
+        })?;
         spawn_db(conn, move |conn| schema::create_repo(conn, &repo)).await
     }
 
@@ -702,11 +742,11 @@ impl RepoMetaStore for SqliteRepoMetaStore {
 
     async fn delete_repo(&self, repo: &RepoDid) -> Result<(), PortError> {
         let removed = {
-            let mut pool = self.pool.lock().unwrap();
+            let mut pool = lock_mutex(&self.pool, "repo connection pool")?;
             pool.remove(repo)
         };
         drop(removed);
-        self.maintenance.lock().unwrap().remove_repo(repo);
+        self.lock_maintenance()?.remove_repo(repo);
         if let Some(path) = self.repo_path(repo) {
             tokio::task::spawn_blocking(move || {
                 for suffix in ["", "-wal", "-shm"] {
@@ -942,6 +982,18 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         let collection = collection.clone();
         self.with_repo_opt(repo, Vec::new(), move |conn| {
             social::list_social_entries(conn, &collection)
+        })
+        .await
+    }
+
+    async fn max_numeric_social_rkey(
+        &self,
+        repo: &RepoDid,
+        collection: &RecordCollection,
+    ) -> Result<u32, PortError> {
+        let collection = collection.clone();
+        self.with_repo_opt(repo, 0, move |conn| {
+            social::max_numeric_social_rkey(conn, &collection)
         })
         .await
     }
