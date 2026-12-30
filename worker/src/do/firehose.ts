@@ -3,10 +3,10 @@ import firehoseInitSql from "../../../sql/firehose/0001_init.sql?raw";
 import { toSqlBlob } from "../lib/encoding.js";
 import { PortBridgeError, errJson, okJson } from "../lib/errors.js";
 import {
-  make_error_frame,
-  make_info_frame,
-  parse_firehose_cursor,
-  stamp_firehose_frame,
+  makeErrorFrame,
+  makeInfoFrame,
+  parseFirehoseCursor,
+  stampFirehoseFrame,
 } from "../runtime/wasm.js";
 import { applyMigrationsInTransaction, nowUnixSecs, type SchemaMigration } from "./util.js";
 
@@ -229,7 +229,7 @@ export class FirehoseDO extends DurableObject<Env> {
         seq,
       );
 
-      const stamped = stamp_firehose_frame(frameBytes, BigInt(seq));
+      const stamped = stampFirehoseFrame(frameBytes, BigInt(seq));
       this.ctx.storage.sql.exec(
         "UPDATE firehose_frames SET bytes = ? WHERE seq = ?",
         toSqlBlob(stamped),
@@ -263,9 +263,7 @@ export class FirehoseDO extends DurableObject<Env> {
     return outcome.seq;
   }
 
-  // -------------------------------------------------------------------------
   // WebSocket Hibernation `com.atproto.sync.subscribeRepos`
-  // -------------------------------------------------------------------------
 
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
@@ -276,7 +274,7 @@ export class FirehoseDO extends DurableObject<Env> {
 
     let cursor: number | null = null;
     try {
-      const parsed = parse_firehose_cursor(url.searchParams.get("cursor"));
+      const parsed = parseFirehoseCursor(url.searchParams.get("cursor"));
       cursor = parsed !== undefined ? Number(parsed) : null;
     } catch (err) {
       return badRequest(
@@ -295,7 +293,7 @@ export class FirehoseDO extends DurableObject<Env> {
     const latest = this.latestSeqSync();
     if (cursor !== null) {
       if (cursor > latest) {
-        const errFrame = make_error_frame(
+        const errFrame = makeErrorFrame(
           "FutureCursor",
           `cursor ${cursor} is ahead of latest sequence ${latest}`,
         );
@@ -312,7 +310,7 @@ export class FirehoseDO extends DurableObject<Env> {
         const message = replayPlan.truncated
           ? `requested cursor ${cursor} exceeds per-connect replay window; fast-forwarding to sequence ${replayPlan.startAfterSeq + 1}`
           : `requested cursor ${cursor} is older than earliest retained sequence ${oldest}`;
-        const infoFrame = make_info_frame("OutdatedCursor", message);
+        const infoFrame = makeInfoFrame("OutdatedCursor", message);
         server.send(infoFrame);
       }
 

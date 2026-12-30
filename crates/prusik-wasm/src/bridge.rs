@@ -1,18 +1,13 @@
 //! Portable `HostBridge` trait, isolate clock/entropy primitives, and `wasm32`
 //! JavaScript bridge implementation over structural `wasm-bindgen` imports.
 
-#[cfg(any(target_arch = "wasm32", test))]
 use bytes::Bytes;
-use prusik_ports::PortError;
-#[cfg(any(target_arch = "wasm32", test))]
-use prusik_ports::{BoxFuture, MaybeSend};
+use prusik_ports::{MaybeSend, PortError, portable_async_trait};
+
 #[cfg(target_arch = "wasm32")]
-use wasm_bindgen::prelude::wasm_bindgen;
-#[cfg(target_arch = "wasm32")]
-use wasm_bindgen::{JsCast, JsValue};
+pub use self::js::JsHostBridge;
 
 /// Raw HTTP response returned by `HostBridge::http_fetch`.
-#[cfg(any(target_arch = "wasm32", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawHttpFetchResponse {
     pub status: u16,
@@ -22,64 +17,43 @@ pub struct RawHttpFetchResponse {
 
 /// Low-level async bridge matching the JS `HostBridge` interface passed from
 /// `worker/`.
-#[cfg(any(target_arch = "wasm32", test))]
+#[portable_async_trait]
 pub trait HostBridge: MaybeSend + 'static {
-    fn r2_head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<String>, PortError>>;
+    async fn r2_head(&self, key: &str) -> Result<Option<String>, PortError>;
 
-    fn r2_get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Bytes>, PortError>>;
+    async fn r2_get(&self, key: &str) -> Result<Option<Bytes>, PortError>;
 
-    fn r2_get_range<'a>(
-        &'a self,
-        key: &'a str,
-        start: u64,
-        end: u64,
-    ) -> BoxFuture<'a, Result<Bytes, PortError>>;
+    async fn r2_get_range(&self, key: &str, start: u64, end: u64) -> Result<Bytes, PortError>;
 
-    fn r2_put<'a>(
-        &'a self,
-        key: &'a str,
-        body: Bytes,
-        opts_json: String,
-    ) -> BoxFuture<'a, Result<(), PortError>>;
+    async fn r2_put(&self, key: &str, body: Bytes, opts_json: String) -> Result<(), PortError>;
 
-    fn r2_delete_batch<'a>(&'a self, keys_json: String) -> BoxFuture<'a, Result<(), PortError>>;
+    async fn r2_delete_batch(&self, keys_json: String) -> Result<(), PortError>;
 
-    fn r2_list<'a>(
-        &'a self,
-        prefix: &'a str,
-        cursor: Option<&'a str>,
+    async fn r2_list(
+        &self,
+        prefix: &str,
+        cursor: Option<&str>,
         limit: u32,
-    ) -> BoxFuture<'a, Result<String, PortError>>;
+    ) -> Result<String, PortError>;
 
-    fn r2_presign<'a>(
-        &'a self,
-        req_json: String,
-    ) -> BoxFuture<'a, Result<Option<String>, PortError>>;
+    async fn r2_presign(&self, req_json: String) -> Result<Option<String>, PortError>;
 
-    fn repo_rpc<'a>(
-        &'a self,
-        repo_did: &'a str,
-        method: &'a str,
+    async fn repo_rpc(
+        &self,
+        repo_did: &str,
+        method: &str,
         payload_json: String,
-    ) -> BoxFuture<'a, Result<String, PortError>>;
+    ) -> Result<String, PortError>;
 
-    fn registry_rpc<'a>(
-        &'a self,
-        method: &'a str,
-        payload_json: String,
-    ) -> BoxFuture<'a, Result<String, PortError>>;
+    async fn registry_rpc(&self, method: &str, payload_json: String) -> Result<String, PortError>;
 
-    fn firehose_rpc<'a>(
-        &'a self,
-        method: &'a str,
-        payload_json: String,
-    ) -> BoxFuture<'a, Result<String, PortError>>;
+    async fn firehose_rpc(&self, method: &str, payload_json: String) -> Result<String, PortError>;
 
-    fn http_fetch<'a>(
-        &'a self,
+    async fn http_fetch(
+        &self,
         req_json: String,
         body: Bytes,
-    ) -> BoxFuture<'a, Result<RawHttpFetchResponse, PortError>>;
+    ) -> Result<RawHttpFetchResponse, PortError>;
 
     /// Returns `true` if this bridge provides an optional `computeRpc` handler
     /// for offloading heavy Git work to a container or external worker.
@@ -89,13 +63,10 @@ pub trait HostBridge: MaybeSend + 'static {
 
     /// Dispatches an optional compute-offload RPC (`"ingestHeavyPack"`,
     /// `"runCompaction"`, or `"runRemoteSync"`).
-    fn compute_rpc<'a>(
-        &'a self,
-        method: &'a str,
-        _payload_json: String,
-    ) -> BoxFuture<'a, Result<String, PortError>> {
-        let msg = format!("computeRpc({method}) is not configured on HostBridge");
-        Box::pin(async move { Err(PortError::Unsupported(msg)) })
+    async fn compute_rpc(&self, method: &str, _payload_json: String) -> Result<String, PortError> {
+        Err(PortError::Unsupported(format!(
+            "computeRpc({method}) is not configured on HostBridge"
+        )))
     }
 
     /// Returns `true` if this bridge provides an optional `enqueueNotifyRetry`
@@ -106,11 +77,8 @@ pub trait HostBridge: MaybeSend + 'static {
 
     /// Enqueues a serialized [`prusik_ports::NotifyRetryJob`] JSON payload for
     /// asynchronous delivery.
-    fn enqueue_notify_retry<'a>(
-        &'a self,
-        _job_json: String,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async { Ok(()) })
+    async fn enqueue_notify_retry(&self, _job_json: String) -> Result<(), PortError> {
+        Ok(())
     }
 }
 
@@ -141,13 +109,7 @@ pub fn platform_now_unix_micros() -> u64 {
 pub fn platform_fill_random_bytes(dest: &mut [u8]) -> Result<(), PortError> {
     #[cfg(target_arch = "wasm32")]
     {
-        const MAX_CHUNK: usize = 65_536;
-        for chunk in dest.chunks_mut(MAX_CHUNK) {
-            let buf = js_sys::Uint8Array::new_with_length(chunk.len() as u32);
-            crypto_get_random_values(&buf).map_err(|err| js_to_port_error(&err))?;
-            buf.copy_to(chunk);
-        }
-        Ok(())
+        js::fill_random_bytes(dest)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -158,189 +120,228 @@ pub fn platform_fill_random_bytes(dest: &mut [u8]) -> Result<(), PortError> {
             let word = RandomState::new().build_hasher().finish().to_ne_bytes();
             chunk.copy_from_slice(&word[..chunk.len()]);
         }
+
         Ok(())
     }
 }
 
 #[cfg(target_arch = "wasm32")]
-#[wasm_bindgen]
-extern "C" {
-    type JsBridge;
+mod js {
+    use bytes::Bytes;
+    use prusik_ports::{PortError, portable_async_trait};
+    use wasm_bindgen::prelude::wasm_bindgen;
+    use wasm_bindgen::{JsCast, JsValue};
 
-    #[wasm_bindgen(method, structural, catch, js_name = "r2Head")]
-    fn r2_head(this: &JsBridge, key: &str) -> Result<JsValue, JsValue>;
+    use super::{HostBridge, RawHttpFetchResponse};
 
-    #[wasm_bindgen(method, structural, catch, js_name = "r2Get")]
-    fn r2_get(this: &JsBridge, key: &str) -> Result<JsValue, JsValue>;
+    const MAX_SAFE_JS_INT: u64 = (1u64 << 53) - 1;
+    const MAX_CRYPTO_CHUNK: usize = 65_536;
 
-    #[wasm_bindgen(method, structural, catch, js_name = "r2GetRange")]
-    fn r2_get_range(this: &JsBridge, key: &str, start: f64, end: f64) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen]
+    extern "C" {
+        type JsBridge;
 
-    #[wasm_bindgen(method, structural, catch, js_name = "r2Put")]
-    fn r2_put(
-        this: &JsBridge,
-        key: &str,
-        body: &js_sys::Uint8Array,
-        opts_json: &str,
-    ) -> Result<JsValue, JsValue>;
+        #[wasm_bindgen(method, structural, catch, js_name = "r2Head")]
+        fn r2_head(this: &JsBridge, key: &str) -> Result<JsValue, JsValue>;
 
-    #[wasm_bindgen(method, structural, catch, js_name = "r2DeleteBatch")]
-    fn r2_delete_batch(this: &JsBridge, keys_json: &str) -> Result<JsValue, JsValue>;
+        #[wasm_bindgen(method, structural, catch, js_name = "r2Get")]
+        fn r2_get(this: &JsBridge, key: &str) -> Result<JsValue, JsValue>;
 
-    #[wasm_bindgen(method, structural, catch, js_name = "r2List")]
-    fn r2_list(
-        this: &JsBridge,
-        prefix: &str,
-        cursor: &JsValue,
-        limit: u32,
-    ) -> Result<JsValue, JsValue>;
+        #[wasm_bindgen(method, structural, catch, js_name = "r2GetRange")]
+        fn r2_get_range(
+            this: &JsBridge,
+            key: &str,
+            start: f64,
+            end: f64,
+        ) -> Result<JsValue, JsValue>;
 
-    #[wasm_bindgen(method, structural, catch, js_name = "r2Presign")]
-    fn r2_presign(this: &JsBridge, req_json: &str) -> Result<JsValue, JsValue>;
+        #[wasm_bindgen(method, structural, catch, js_name = "r2Put")]
+        fn r2_put(
+            this: &JsBridge,
+            key: &str,
+            body: &js_sys::Uint8Array,
+            opts_json: &str,
+        ) -> Result<JsValue, JsValue>;
 
-    #[wasm_bindgen(method, structural, catch, js_name = "repoRpc")]
-    fn repo_rpc(
-        this: &JsBridge,
-        repo_did: &str,
-        method: &str,
-        payload_json: &str,
-    ) -> Result<JsValue, JsValue>;
+        #[wasm_bindgen(method, structural, catch, js_name = "r2DeleteBatch")]
+        fn r2_delete_batch(this: &JsBridge, keys_json: &str) -> Result<JsValue, JsValue>;
 
-    #[wasm_bindgen(method, structural, catch, js_name = "registryRpc")]
-    fn registry_rpc(this: &JsBridge, method: &str, payload_json: &str) -> Result<JsValue, JsValue>;
+        #[wasm_bindgen(method, structural, catch, js_name = "r2List")]
+        fn r2_list(
+            this: &JsBridge,
+            prefix: &str,
+            cursor: &JsValue,
+            limit: u32,
+        ) -> Result<JsValue, JsValue>;
 
-    #[wasm_bindgen(method, structural, catch, js_name = "firehoseRpc")]
-    fn firehose_rpc(this: &JsBridge, method: &str, payload_json: &str) -> Result<JsValue, JsValue>;
+        #[wasm_bindgen(method, structural, catch, js_name = "r2Presign")]
+        fn r2_presign(this: &JsBridge, req_json: &str) -> Result<JsValue, JsValue>;
 
-    #[wasm_bindgen(method, structural, catch, js_name = "httpFetch")]
-    fn http_fetch(
-        this: &JsBridge,
-        req_json: &str,
-        body: &js_sys::Uint8Array,
-    ) -> Result<JsValue, JsValue>;
+        #[wasm_bindgen(method, structural, catch, js_name = "repoRpc")]
+        fn repo_rpc(
+            this: &JsBridge,
+            repo_did: &str,
+            method: &str,
+            payload_json: &str,
+        ) -> Result<JsValue, JsValue>;
 
-    #[wasm_bindgen(method, structural, getter, js_name = "computeRpc")]
-    fn compute_rpc_prop(this: &JsBridge) -> JsValue;
+        #[wasm_bindgen(method, structural, catch, js_name = "registryRpc")]
+        fn registry_rpc(
+            this: &JsBridge,
+            method: &str,
+            payload_json: &str,
+        ) -> Result<JsValue, JsValue>;
 
-    #[wasm_bindgen(method, structural, catch, js_name = "computeRpc")]
-    fn compute_rpc(this: &JsBridge, method: &str, payload_json: &str) -> Result<JsValue, JsValue>;
+        #[wasm_bindgen(method, structural, catch, js_name = "firehoseRpc")]
+        fn firehose_rpc(
+            this: &JsBridge,
+            method: &str,
+            payload_json: &str,
+        ) -> Result<JsValue, JsValue>;
 
-    #[wasm_bindgen(method, structural, getter, js_name = "enqueueNotifyRetry")]
-    fn enqueue_notify_retry_prop(this: &JsBridge) -> JsValue;
+        #[wasm_bindgen(method, structural, catch, js_name = "httpFetch")]
+        fn http_fetch(
+            this: &JsBridge,
+            req_json: &str,
+            body: &js_sys::Uint8Array,
+        ) -> Result<JsValue, JsValue>;
 
-    #[wasm_bindgen(method, structural, catch, js_name = "enqueueNotifyRetry")]
-    fn enqueue_notify_retry(this: &JsBridge, job_json: &str) -> Result<JsValue, JsValue>;
+        #[wasm_bindgen(method, structural, getter, js_name = "computeRpc")]
+        fn compute_rpc_prop(this: &JsBridge) -> JsValue;
 
-    type JsHttpFetchResponse;
+        #[wasm_bindgen(method, structural, catch, js_name = "computeRpc")]
+        fn compute_rpc(
+            this: &JsBridge,
+            method: &str,
+            payload_json: &str,
+        ) -> Result<JsValue, JsValue>;
 
-    #[wasm_bindgen(method, structural, getter, catch)]
-    fn status(this: &JsHttpFetchResponse) -> Result<JsValue, JsValue>;
+        #[wasm_bindgen(method, structural, getter, js_name = "enqueueNotifyRetry")]
+        fn enqueue_notify_retry_prop(this: &JsBridge) -> JsValue;
 
-    #[wasm_bindgen(method, structural, getter, catch, js_name = "headersJson")]
-    fn headers_json(this: &JsHttpFetchResponse) -> Result<JsValue, JsValue>;
+        #[wasm_bindgen(method, structural, catch, js_name = "enqueueNotifyRetry")]
+        fn enqueue_notify_retry(this: &JsBridge, job_json: &str) -> Result<JsValue, JsValue>;
 
-    #[wasm_bindgen(method, structural, getter, catch)]
-    fn body(this: &JsHttpFetchResponse) -> Result<JsValue, JsValue>;
+        type JsHttpFetchResponse;
 
-    #[wasm_bindgen(js_namespace = ["globalThis", "crypto"], catch, js_name = "getRandomValues")]
-    fn crypto_get_random_values(buf: &js_sys::Uint8Array) -> Result<JsValue, JsValue>;
-}
+        #[wasm_bindgen(method, structural, getter, catch)]
+        fn status(this: &JsHttpFetchResponse) -> Result<JsValue, JsValue>;
 
-#[cfg(target_arch = "wasm32")]
-const MAX_SAFE_JS_INT: u64 = (1u64 << 53) - 1;
+        #[wasm_bindgen(method, structural, getter, catch, js_name = "headersJson")]
+        fn headers_json(this: &JsHttpFetchResponse) -> Result<JsValue, JsValue>;
 
-#[cfg(target_arch = "wasm32")]
-fn js_to_port_error(val: &JsValue) -> PortError {
-    if val.is_object()
-        && let Ok(json_js) = js_sys::JSON::stringify(val)
-        && let Some(json) = json_js.as_string()
-        && let Ok(err) = serde_json::from_str::<PortError>(&json)
-    {
-        return err;
+        #[wasm_bindgen(method, structural, getter, catch)]
+        fn body(this: &JsHttpFetchResponse) -> Result<JsValue, JsValue>;
+
+        #[wasm_bindgen(js_namespace = ["globalThis", "crypto"], catch, js_name = "getRandomValues")]
+        fn crypto_get_random_values(buf: &js_sys::Uint8Array) -> Result<JsValue, JsValue>;
     }
-    if let Some(err) = val.dyn_ref::<js_sys::Error>() {
-        return PortError::Internal(err.message().into());
-    }
-    if let Some(s) = val.as_string() {
-        return PortError::Internal(s);
-    }
 
-    PortError::Internal(format!("{val:?}"))
-}
-
-#[cfg(target_arch = "wasm32")]
-async fn await_js(result: Result<JsValue, JsValue>) -> Result<JsValue, PortError> {
-    let raw = result.map_err(|err| js_to_port_error(&err))?;
-    let promise = raw
-        .dyn_into::<js_sys::Promise>()
-        .unwrap_or_else(|val| js_sys::Promise::resolve(&val));
-    wasm_bindgen_futures::JsFuture::from(promise)
-        .await
-        .map_err(|err| js_to_port_error(&err))
-}
-
-#[cfg(target_arch = "wasm32")]
-fn js_value_to_bytes(val: JsValue, label: &str) -> Result<Bytes, PortError> {
-    let arr: js_sys::Uint8Array = val
-        .dyn_into::<js_sys::Uint8Array>()
-        .map_err(|_| PortError::Corrupt(format!("expected Uint8Array for {label}")))?;
-
-    Ok(Bytes::from(arr.to_vec()))
-}
-
-/// JavaScript-backed [`HostBridge`] for `wasm32-unknown-unknown`.
-#[cfg(target_arch = "wasm32")]
-pub struct JsHostBridge {
-    bridge: JsBridge,
-}
-
-#[cfg(target_arch = "wasm32")]
-impl JsHostBridge {
-    pub fn new(bridge: JsValue) -> Result<Self, String> {
-        if !bridge.is_object() {
-            return Err("HostBridge must be a non-null JavaScript object".to_owned());
+    pub(super) fn fill_random_bytes(dest: &mut [u8]) -> Result<(), PortError> {
+        for chunk in dest.chunks_mut(MAX_CRYPTO_CHUNK) {
+            let buf = js_sys::Uint8Array::new_with_length(chunk.len() as u32);
+            crypto_get_random_values(&buf).map_err(|err| js_to_port_error(&err))?;
+            buf.copy_to(chunk);
         }
 
-        Ok(Self {
-            bridge: bridge.unchecked_into(),
-        })
+        Ok(())
     }
-}
 
-#[cfg(target_arch = "wasm32")]
-impl HostBridge for JsHostBridge {
-    fn r2_head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<String>, PortError>> {
-        Box::pin(async move {
-            let res = await_js(self.bridge.r2_head(key)).await?;
-            if res.is_null() || res.is_undefined() {
-                return Ok(None);
+    fn js_to_port_error(val: &JsValue) -> PortError {
+        if val.is_object()
+            && let Ok(json_js) = js_sys::JSON::stringify(val)
+            && let Some(json) = json_js.as_string()
+            && let Ok(err) = serde_json::from_str::<PortError>(&json)
+        {
+            return err;
+        }
+        if let Some(err) = val.dyn_ref::<js_sys::Error>() {
+            return PortError::Internal(err.message().into());
+        }
+        if let Some(s) = val.as_string() {
+            return PortError::Internal(s);
+        }
+
+        PortError::Internal(format!("{val:?}"))
+    }
+
+    async fn await_js(result: Result<JsValue, JsValue>) -> Result<JsValue, PortError> {
+        let raw = result.map_err(|err| js_to_port_error(&err))?;
+        let promise = raw
+            .dyn_into::<js_sys::Promise>()
+            .unwrap_or_else(|val| js_sys::Promise::resolve(&val));
+
+        wasm_bindgen_futures::JsFuture::from(promise)
+            .await
+            .map_err(|err| js_to_port_error(&err))
+    }
+
+    async fn await_json_string(
+        result: Result<JsValue, JsValue>,
+        label: &str,
+    ) -> Result<String, PortError> {
+        await_js(result)
+            .await?
+            .as_string()
+            .ok_or_else(|| PortError::Corrupt(format!("{label} must resolve to JSON string")))
+    }
+
+    async fn await_optional_string(
+        result: Result<JsValue, JsValue>,
+        label: &str,
+    ) -> Result<Option<String>, PortError> {
+        let res = await_js(result).await?;
+        if res.is_null() || res.is_undefined() {
+            return Ok(None);
+        }
+        let json = res
+            .as_string()
+            .ok_or_else(|| PortError::Corrupt(format!("{label} must resolve to string | null")))?;
+
+        Ok(Some(json))
+    }
+
+    fn js_value_to_bytes(val: JsValue, label: &str) -> Result<Bytes, PortError> {
+        let arr: js_sys::Uint8Array = val
+            .dyn_into::<js_sys::Uint8Array>()
+            .map_err(|_| PortError::Corrupt(format!("expected Uint8Array for {label}")))?;
+
+        Ok(Bytes::from(arr.to_vec()))
+    }
+
+    /// JavaScript-backed [`HostBridge`] for `wasm32-unknown-unknown`.
+    pub struct JsHostBridge {
+        bridge: JsBridge,
+    }
+
+    impl JsHostBridge {
+        pub fn new(bridge: JsValue) -> Result<Self, String> {
+            if !bridge.is_object() {
+                return Err("HostBridge must be a non-null JavaScript object".to_owned());
             }
-            let json = res
-                .as_string()
-                .ok_or_else(|| PortError::Corrupt("r2Head must resolve to string | null".into()))?;
 
-            Ok(Some(json))
-        })
+            Ok(Self {
+                bridge: bridge.unchecked_into(),
+            })
+        }
     }
 
-    fn r2_get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
-        Box::pin(async move {
+    #[portable_async_trait]
+    impl HostBridge for JsHostBridge {
+        async fn r2_head(&self, key: &str) -> Result<Option<String>, PortError> {
+            await_optional_string(self.bridge.r2_head(key), "r2Head").await
+        }
+
+        async fn r2_get(&self, key: &str) -> Result<Option<Bytes>, PortError> {
             let res = await_js(self.bridge.r2_get(key)).await?;
             if res.is_null() || res.is_undefined() {
                 return Ok(None);
             }
 
             js_value_to_bytes(res, "r2Get").map(Some)
-        })
-    }
+        }
 
-    fn r2_get_range<'a>(
-        &'a self,
-        key: &'a str,
-        start: u64,
-        end: u64,
-    ) -> BoxFuture<'a, Result<Bytes, PortError>> {
-        Box::pin(async move {
+        async fn r2_get_range(&self, key: &str, start: u64, end: u64) -> Result<Bytes, PortError> {
             if start > end {
                 return Err(PortError::InvalidInput(format!(
                     "invalid byte range {start}..{end}"
@@ -354,112 +355,81 @@ impl HostBridge for JsHostBridge {
             let res = await_js(self.bridge.r2_get_range(key, start as f64, end as f64)).await?;
 
             js_value_to_bytes(res, "r2GetRange")
-        })
-    }
+        }
 
-    fn r2_put<'a>(
-        &'a self,
-        key: &'a str,
-        body: Bytes,
-        opts_json: String,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async move {
+        async fn r2_put(&self, key: &str, body: Bytes, opts_json: String) -> Result<(), PortError> {
             let arr = js_sys::Uint8Array::from(body.as_ref());
             let _ = await_js(self.bridge.r2_put(key, &arr, &opts_json)).await?;
 
             Ok(())
-        })
-    }
+        }
 
-    fn r2_delete_batch<'a>(&'a self, keys_json: String) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async move {
+        async fn r2_delete_batch(&self, keys_json: String) -> Result<(), PortError> {
             let _ = await_js(self.bridge.r2_delete_batch(&keys_json)).await?;
 
             Ok(())
-        })
-    }
+        }
 
-    fn r2_list<'a>(
-        &'a self,
-        prefix: &'a str,
-        cursor: Option<&'a str>,
-        limit: u32,
-    ) -> BoxFuture<'a, Result<String, PortError>> {
-        Box::pin(async move {
+        async fn r2_list(
+            &self,
+            prefix: &str,
+            cursor: Option<&str>,
+            limit: u32,
+        ) -> Result<String, PortError> {
             let cursor_js = match cursor {
                 Some(c) => JsValue::from_str(c),
                 None => JsValue::NULL,
             };
-            let res = await_js(self.bridge.r2_list(prefix, &cursor_js, limit)).await?;
 
-            res.as_string()
-                .ok_or_else(|| PortError::Corrupt("r2List must resolve to JSON string".into()))
-        })
-    }
+            await_json_string(self.bridge.r2_list(prefix, &cursor_js, limit), "r2List").await
+        }
 
-    fn r2_presign<'a>(
-        &'a self,
-        req_json: String,
-    ) -> BoxFuture<'a, Result<Option<String>, PortError>> {
-        Box::pin(async move {
-            let res = await_js(self.bridge.r2_presign(&req_json)).await?;
-            if res.is_null() || res.is_undefined() {
-                return Ok(None);
-            }
-            let json = res.as_string().ok_or_else(|| {
-                PortError::Corrupt("r2Presign must resolve to string | null".into())
-            })?;
+        async fn r2_presign(&self, req_json: String) -> Result<Option<String>, PortError> {
+            await_optional_string(self.bridge.r2_presign(&req_json), "r2Presign").await
+        }
 
-            Ok(Some(json))
-        })
-    }
+        async fn repo_rpc(
+            &self,
+            repo_did: &str,
+            method: &str,
+            payload_json: String,
+        ) -> Result<String, PortError> {
+            await_json_string(
+                self.bridge.repo_rpc(repo_did, method, &payload_json),
+                "repoRpc",
+            )
+            .await
+        }
 
-    fn repo_rpc<'a>(
-        &'a self,
-        repo_did: &'a str,
-        method: &'a str,
-        payload_json: String,
-    ) -> BoxFuture<'a, Result<String, PortError>> {
-        Box::pin(async move {
-            let res = await_js(self.bridge.repo_rpc(repo_did, method, &payload_json)).await?;
+        async fn registry_rpc(
+            &self,
+            method: &str,
+            payload_json: String,
+        ) -> Result<String, PortError> {
+            await_json_string(
+                self.bridge.registry_rpc(method, &payload_json),
+                "registryRpc",
+            )
+            .await
+        }
 
-            res.as_string()
-                .ok_or_else(|| PortError::Corrupt("repoRpc must resolve to JSON string".into()))
-        })
-    }
+        async fn firehose_rpc(
+            &self,
+            method: &str,
+            payload_json: String,
+        ) -> Result<String, PortError> {
+            await_json_string(
+                self.bridge.firehose_rpc(method, &payload_json),
+                "firehoseRpc",
+            )
+            .await
+        }
 
-    fn registry_rpc<'a>(
-        &'a self,
-        method: &'a str,
-        payload_json: String,
-    ) -> BoxFuture<'a, Result<String, PortError>> {
-        Box::pin(async move {
-            let res = await_js(self.bridge.registry_rpc(method, &payload_json)).await?;
-
-            res.as_string()
-                .ok_or_else(|| PortError::Corrupt("registryRpc must resolve to JSON string".into()))
-        })
-    }
-
-    fn firehose_rpc<'a>(
-        &'a self,
-        method: &'a str,
-        payload_json: String,
-    ) -> BoxFuture<'a, Result<String, PortError>> {
-        Box::pin(async move {
-            let res = await_js(self.bridge.firehose_rpc(method, &payload_json)).await?;
-
-            res.as_string()
-                .ok_or_else(|| PortError::Corrupt("firehoseRpc must resolve to JSON string".into()))
-        })
-    }
-
-    fn http_fetch<'a>(
-        &'a self,
-        req_json: String,
-        body: Bytes,
-    ) -> BoxFuture<'a, Result<RawHttpFetchResponse, PortError>> {
-        Box::pin(async move {
+        async fn http_fetch(
+            &self,
+            req_json: String,
+            body: Bytes,
+        ) -> Result<RawHttpFetchResponse, PortError> {
             let arr = js_sys::Uint8Array::from(body.as_ref());
             let res = await_js(self.bridge.http_fetch(&req_json, &arr)).await?;
             if !res.is_object() {
@@ -499,38 +469,28 @@ impl HostBridge for JsHostBridge {
                 headers_json,
                 body: body_bytes,
             })
-        })
-    }
+        }
 
-    fn has_compute_rpc(&self) -> bool {
-        self.bridge.compute_rpc_prop().is_function()
-    }
+        fn has_compute_rpc(&self) -> bool {
+            self.bridge.compute_rpc_prop().is_function()
+        }
 
-    fn compute_rpc<'a>(
-        &'a self,
-        method: &'a str,
-        payload_json: String,
-    ) -> BoxFuture<'a, Result<String, PortError>> {
-        Box::pin(async move {
-            let res = await_js(self.bridge.compute_rpc(method, &payload_json)).await?;
+        async fn compute_rpc(
+            &self,
+            method: &str,
+            payload_json: String,
+        ) -> Result<String, PortError> {
+            await_json_string(self.bridge.compute_rpc(method, &payload_json), "computeRpc").await
+        }
 
-            res.as_string()
-                .ok_or_else(|| PortError::Corrupt("computeRpc must resolve to JSON string".into()))
-        })
-    }
+        fn has_notify_retry(&self) -> bool {
+            self.bridge.enqueue_notify_retry_prop().is_function()
+        }
 
-    fn has_notify_retry(&self) -> bool {
-        self.bridge.enqueue_notify_retry_prop().is_function()
-    }
-
-    fn enqueue_notify_retry<'a>(
-        &'a self,
-        job_json: String,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async move {
+        async fn enqueue_notify_retry(&self, job_json: String) -> Result<(), PortError> {
             let _ = await_js(self.bridge.enqueue_notify_retry(&job_json)).await?;
 
             Ok(())
-        })
+        }
     }
 }

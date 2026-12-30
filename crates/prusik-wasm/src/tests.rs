@@ -4,22 +4,22 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use prusik_atproto::parse_service_jwt;
-use prusik_core::lfs::LFS_GC_GRACE_SECS;
-use prusik_core::{CoreBody, CoreResponse, LfsSweepOutcome};
+use prusik_core::{CoreBody, CoreResponse};
 use prusik_ports::{
-    BoxFuture, GitMetaReader, HttpClient, HttpRequest, NotifyRetryJob, NotifyRetryQueue,
-    ObjectStore, PackLocation, PortError, PresignMethod, PresignRequest, PresignedUrl,
-    RepoMetaStore, StoredLfsObject,
+    GitMetaReader, HttpClient, HttpRequest, NotifyRetryJob, NotifyRetryQueue, ObjectStore,
+    PackLocation, PortError, PresignMethod, PresignRequest, PresignedUrl, RepoMetaStore,
+    StoredLfsObject, portable_async_trait,
 };
+use prusik_protocol::lfs::{LFS_GC_GRACE_SECS, LfsSweepOutcome};
 use prusik_types::{ObjectKind, Oid, RepoDid, ServiceDid, Sha256Digest, UnixSeconds};
 
 use crate::adapters::BridgePorts;
 use crate::bridge::{HostBridge, RawHttpFetchResponse};
-use crate::dto::{R2StreamSpec, RpcEnvelope, WasmHttpRequest};
-use crate::{
-    build_car_bytes, core_response_to_outcome, execute_http, execute_run_lfs_gc,
-    execute_sign_service_jwt, parse_signing_key,
+use crate::core_runtime::{
+    build_car_bytes, core_response_to_outcome, handle_http_bridge, parse_signing_key,
+    run_lfs_gc_bridge, sign_knot_jwt,
 };
+use crate::dto::{R2StreamSpec, RpcEnvelope, WasmHttpRequest};
 
 const TEST_SIGNING_KEY_HEX: &str =
     "0303030303030303030303030303030303030303030303030303030303030303";
@@ -40,63 +40,50 @@ struct StubHostBridge {
     state: Arc<Mutex<StubState>>,
 }
 
+#[portable_async_trait]
 impl HostBridge for StubHostBridge {
-    fn r2_head<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, Result<Option<String>, PortError>> {
-        Box::pin(async { Ok(None) })
+    async fn r2_head(&self, _key: &str) -> Result<Option<String>, PortError> {
+        Ok(None)
     }
 
-    fn r2_get<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
-        Box::pin(async { Ok(None) })
+    async fn r2_get(&self, _key: &str) -> Result<Option<Bytes>, PortError> {
+        Ok(None)
     }
 
-    fn r2_get_range<'a>(
-        &'a self,
-        key: &'a str,
-        _start: u64,
-        _end: u64,
-    ) -> BoxFuture<'a, Result<Bytes, PortError>> {
-        let key = key.to_owned();
-        Box::pin(async move { Err(PortError::NotFound(key)) })
+    async fn r2_get_range(&self, key: &str, _start: u64, _end: u64) -> Result<Bytes, PortError> {
+        Err(PortError::NotFound(key.to_owned()))
     }
 
-    fn r2_put<'a>(
-        &'a self,
-        _key: &'a str,
-        _body: Bytes,
-        _opts_json: String,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async { Ok(()) })
+    async fn r2_put(&self, _key: &str, _body: Bytes, _opts_json: String) -> Result<(), PortError> {
+        Ok(())
     }
 
-    fn r2_delete_batch<'a>(&'a self, _keys_json: String) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async { Ok(()) })
+    async fn r2_delete_batch(&self, _keys_json: String) -> Result<(), PortError> {
+        Ok(())
     }
 
-    fn r2_list<'a>(
-        &'a self,
-        _prefix: &'a str,
-        _cursor: Option<&'a str>,
+    async fn r2_list(
+        &self,
+        _prefix: &str,
+        _cursor: Option<&str>,
         _limit: u32,
-    ) -> BoxFuture<'a, Result<String, PortError>> {
-        Box::pin(async { Ok(r#"{"objects":[],"next_cursor":null}"#.to_owned()) })
+    ) -> Result<String, PortError> {
+        Ok(r#"{"objects":[],"next_cursor":null}"#.to_owned())
     }
 
-    fn r2_presign<'a>(
-        &'a self,
-        req_json: String,
-    ) -> BoxFuture<'a, Result<Option<String>, PortError>> {
+    async fn r2_presign(&self, req_json: String) -> Result<Option<String>, PortError> {
         let mut guard = self.state.lock().unwrap();
         guard.presign_req_jsons.push(req_json);
-        let resp = guard.presign_response.clone().flatten();
-        Box::pin(async move { Ok(resp) })
+
+        Ok(guard.presign_response.clone().flatten())
     }
 
-    fn repo_rpc<'a>(
-        &'a self,
-        repo_did: &'a str,
-        method: &'a str,
+    async fn repo_rpc(
+        &self,
+        repo_did: &str,
+        method: &str,
         payload_json: String,
-    ) -> BoxFuture<'a, Result<String, PortError>> {
+    ) -> Result<String, PortError> {
         let mut guard = self.state.lock().unwrap();
         guard
             .repo_rpc_calls
@@ -105,54 +92,47 @@ impl HostBridge for StubHostBridge {
             .repo_rpc_response
             .clone()
             .unwrap_or_else(|| r#"{"ok":null}"#.to_owned());
-        Box::pin(async move { Ok(resp) })
+
+        Ok(resp)
     }
 
-    fn registry_rpc<'a>(
-        &'a self,
-        method: &'a str,
-        _payload_json: String,
-    ) -> BoxFuture<'a, Result<String, PortError>> {
-        let msg = format!("unexpected registryRpc: {method}");
-        Box::pin(async move { Err(PortError::Unsupported(msg)) })
+    async fn registry_rpc(&self, method: &str, _payload_json: String) -> Result<String, PortError> {
+        Err(PortError::Unsupported(format!(
+            "unexpected registryRpc: {method}"
+        )))
     }
 
-    fn firehose_rpc<'a>(
-        &'a self,
-        method: &'a str,
-        _payload_json: String,
-    ) -> BoxFuture<'a, Result<String, PortError>> {
-        let msg = format!("unexpected firehoseRpc: {method}");
-        Box::pin(async move { Err(PortError::Unsupported(msg)) })
+    async fn firehose_rpc(&self, method: &str, _payload_json: String) -> Result<String, PortError> {
+        Err(PortError::Unsupported(format!(
+            "unexpected firehoseRpc: {method}"
+        )))
     }
 
-    fn http_fetch<'a>(
-        &'a self,
+    async fn http_fetch(
+        &self,
         req_json: String,
         _body: Bytes,
-    ) -> BoxFuture<'a, Result<RawHttpFetchResponse, PortError>> {
+    ) -> Result<RawHttpFetchResponse, PortError> {
         let mut guard = self.state.lock().unwrap();
         guard.http_req_jsons.push(req_json);
-        let resp = guard.http_response.clone().unwrap_or_else(|| {
+
+        guard.http_response.clone().unwrap_or_else(|| {
             Ok(RawHttpFetchResponse {
                 status: 200,
                 headers_json: r#"[["content-type","application/octet-stream"]]"#.to_owned(),
                 body: Bytes::new(),
             })
-        });
-        Box::pin(async move { resp })
+        })
     }
 
     fn has_notify_retry(&self) -> bool {
         true
     }
 
-    fn enqueue_notify_retry<'a>(
-        &'a self,
-        job_json: String,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
+    async fn enqueue_notify_retry(&self, job_json: String) -> Result<(), PortError> {
         self.state.lock().unwrap().notify_retry_jobs.push(job_json);
-        Box::pin(async { Ok(()) })
+
+        Ok(())
     }
 }
 
@@ -422,14 +402,14 @@ fn lfs_repo_meta_and_presign_adapters_marshal_wire_payloads() {
 
 #[test]
 fn sign_service_jwt_and_wasm_boundary_parsers_reject_invalid_inputs() {
-    let tok1 = execute_sign_service_jwt(
+    let tok1 = sign_knot_jwt(
         "knot.example.com",
         TEST_SIGNING_KEY_HEX,
         "did:web:indexer.example.com",
         "org.tangled.space.notifyWrite",
     )
     .unwrap();
-    let tok2 = execute_sign_service_jwt(
+    let tok2 = sign_knot_jwt(
         "knot.example.com",
         TEST_SIGNING_KEY_HEX,
         "did:web:indexer.example.com",
@@ -452,7 +432,7 @@ fn sign_service_jwt_and_wasm_boundary_parsers_reject_invalid_inputs() {
     p2.verify_signature(&pubkey).unwrap();
 
     assert!(
-        execute_sign_service_jwt(
+        sign_knot_jwt(
             "",
             TEST_SIGNING_KEY_HEX,
             "did:web:indexer.example.com",
@@ -461,7 +441,7 @@ fn sign_service_jwt_and_wasm_boundary_parsers_reject_invalid_inputs() {
         .is_err()
     );
     assert!(
-        execute_sign_service_jwt(
+        sign_knot_jwt(
             "knot.example.com",
             "not-hex",
             "did:web:indexer.example.com",
@@ -470,7 +450,7 @@ fn sign_service_jwt_and_wasm_boundary_parsers_reject_invalid_inputs() {
         .is_err()
     );
     assert!(
-        execute_sign_service_jwt(
+        sign_knot_jwt(
             "knot.example.com",
             TEST_SIGNING_KEY_HEX,
             "did:web:indexer.example.com",
@@ -483,7 +463,7 @@ fn sign_service_jwt_and_wasm_boundary_parsers_reject_invalid_inputs() {
 
     let bridge = Arc::new(StubHostBridge::default()) as Arc<dyn HostBridge>;
     futures::executor::block_on(async {
-        let bad_req = execute_http(
+        let bad_req = handle_http_bridge(
             "{not-json",
             Vec::new(),
             "{}",
@@ -501,7 +481,7 @@ fn sign_service_jwt_and_wasm_boundary_parsers_reject_invalid_inputs() {
         })
         .unwrap();
         assert!(
-            execute_http(&bad_method, Vec::new(), "{}", TEST_SIGNING_KEY_HEX, bridge)
+            handle_http_bridge(&bad_method, Vec::new(), "{}", TEST_SIGNING_KEY_HEX, bridge)
                 .await
                 .is_err()
         );
@@ -509,7 +489,7 @@ fn sign_service_jwt_and_wasm_boundary_parsers_reject_invalid_inputs() {
 }
 
 #[test]
-fn execute_run_lfs_gc_marshals_sweep_outcome_and_validates_repo_did() {
+fn run_lfs_gc_marshals_sweep_outcome_and_validates_repo_did() {
     let config_json =
         r#"{"hostname":"knot.example.com","service_url":"https://knot.example.com","admins":[]}"#;
     let repo_did = "did:plc:wasmlfsgc00000000000001";
@@ -518,7 +498,7 @@ fn execute_run_lfs_gc_marshals_sweep_outcome_and_validates_repo_did() {
 
     futures::executor::block_on(async {
         assert!(
-            execute_run_lfs_gc(
+            run_lfs_gc_bridge(
                 "not-a-did",
                 config_json,
                 TEST_SIGNING_KEY_HEX,
@@ -530,7 +510,7 @@ fn execute_run_lfs_gc_marshals_sweep_outcome_and_validates_repo_did() {
 
         bridge.state.lock().unwrap().repo_rpc_response =
             Some(serde_json::to_string(&RpcEnvelope::<Vec<StoredLfsObject>>::Ok(vec![])).unwrap());
-        let empty_json = execute_run_lfs_gc(
+        let empty_json = run_lfs_gc_bridge(
             repo_did,
             config_json,
             TEST_SIGNING_KEY_HEX,
@@ -552,7 +532,7 @@ fn execute_run_lfs_gc_marshals_sweep_outcome_and_validates_repo_did() {
         bridge.state.lock().unwrap().repo_rpc_response =
             Some(serde_json::to_string(&RpcEnvelope::Ok(vec![fresh_obj])).unwrap());
 
-        let fresh_json = execute_run_lfs_gc(
+        let fresh_json = run_lfs_gc_bridge(
             repo_did,
             config_json,
             TEST_SIGNING_KEY_HEX,

@@ -7,8 +7,9 @@ import {
   LFS_UNVERIFIED_DUE_KEY,
   runRepoAlarm,
 } from "../src/do/repo/alarm.js";
-import type { PackLocationDto, PackMetaDto, StoredLfsObjectDto } from "../src/do/repo/git-store.js";
-import { make_info_frame } from "../src/runtime/wasm.js";
+import type { PackLocationDto, PackMetaDto } from "../src/do/repo/git-store.js";
+import type { StoredLfsObjectDto } from "../src/do/repo/lfs.js";
+import { makeInfoFrame } from "../src/runtime/wasm.js";
 import {
   TEST_BASE,
   createRepoAndPush,
@@ -183,7 +184,7 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
     expect(parseEnvelope(await stub.rpc("createRepo", JSON.stringify(meta)))).toEqual({ ok: null });
 
     const rev = "3lubrptx57d88";
-    const frameBytes = make_info_frame("OutboxBackoff", "retry me");
+    const frameBytes = makeInfoFrame("OutboxBackoff", "retry me");
     const seeded = await rpcCommitPush(stub, {
       outbox: {
         repo_did: repoDid,
@@ -718,7 +719,7 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
     });
   });
 
-  it("garbage-collects stale unreferenced verified LFS objects via wasmRunLfsGc on LFS-only repos (0 Git packs) and preserves 24h schedule across ref deletes", async () => {
+  it("garbage-collects stale unreferenced verified LFS objects via runLfsGc on LFS-only repos (0 Git packs) and preserves 24h schedule across ref deletes", async () => {
     const repoDid = "did:plc:lfsunreferencedgc000000001";
     const meta = sampleHostedRepo(repoDid, { name: "lfs-only-gc", rkey: "lfs-only-gc" });
     const stub = env.REPO_DO.getByName(repoDid);
@@ -763,7 +764,7 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
       await state.storage.setAlarm(Date.now() + 1000);
     });
 
-    // 1. Fire real RepoDO.alarm() -> invokes wasmRunLfsGc even with 0 Git packs!
+    // 1. Fire real RepoDO.alarm() -> invokes runLfsGc even with 0 Git packs!
     //    Deletes staleOid (>24h), keeps freshOid (<24h), and reschedules lfs_unreferenced_due_at = freshCreatedAt + 86400.
     expect(await runDurableObjectAlarm(stub)).toBe(true);
     expect(await env.OBJECTS.head(staleKey)).toBeNull();
@@ -816,7 +817,7 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
       expect(await state.storage.getAlarm()).not.toBeNull();
     });
 
-    // 3. Transient failure during wasmRunLfsGc backs off by +60s and retains alarm
+    // 3. Transient failure during runLfsGc backs off by +60s and retains alarm
     await runInDurableObject(stub, async (instance, state) => {
       const doEnv = (instance as unknown as { env: Env }).env;
       const localRpc = (m: string, p: string) => instance.rpc(m, p);

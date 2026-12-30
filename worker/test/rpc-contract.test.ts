@@ -10,13 +10,9 @@ import type {
   RecordCidEntryDto,
   StoredRecordDto,
 } from "../src/do/repo/atproto-store.js";
-import type {
-  CommitGraphPageDto,
-  PackLocationDto,
-  PackMetaDto,
-  StoredLfsObjectDto,
-} from "../src/do/repo/git-store.js";
+import type { CommitGraphPageDto, PackLocationDto, PackMetaDto } from "../src/do/repo/git-store.js";
 import { REPO_MIGRATIONS } from "../src/do/repo/index.js";
+import type { StoredLfsObjectDto } from "../src/do/repo/lfs.js";
 import { applyMigrationsInTransaction } from "../src/do/util.js";
 import {
   MAX_DEFAULT_BODY_BYTES,

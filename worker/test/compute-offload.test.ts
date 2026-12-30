@@ -16,7 +16,7 @@ import {
   handleComputeRpc,
   type StreamingReceivePackPlanDto,
 } from "../src/runtime/offload.js";
-import { wasmRunRepoCompaction, type CompactionSummaryDto } from "../src/runtime/wasm.js";
+import { runRepoCompaction, type CompactionSummaryDto } from "../src/runtime/wasm.js";
 import {
   TEST_BASE,
   buildReceivePackBody,
@@ -177,15 +177,11 @@ function buildOffloadedReceivePackPayload(params: {
     ],
     rejected_commands: [],
     caps: {
-      report_status: true,
-      report_status_v2: false,
-      side_band: false,
-      side_band_64k: false,
+      report_status: "v1",
+      side_band: "none",
       quiet: false,
       atomic: false,
       push_options: false,
-      delete_refs: false,
-      ofs_delta: true,
       object_format: "sha256",
     },
     push_options: [],
@@ -490,7 +486,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     const offloadEnv = makeOffloadEnv();
     const configJson = JSON.stringify(buildKnotConfig(offloadEnv));
     const bridge = createHostBridge(offloadEnv);
-    const compactSummary = await wasmRunRepoCompaction(
+    const compactSummary = await runRepoCompaction(
       seeded.repoDid,
       configJson,
       offloadEnv.PRUSIK_SIGNING_KEY_HEX!,

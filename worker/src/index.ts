@@ -21,10 +21,10 @@ import {
 } from "./runtime/offload.js";
 import { handleNotifyQueue, type SpaceNotifyQueueMessage } from "./runtime/queue.js";
 import {
-  parse_firehose_cursor,
-  wasmCommitStreamingReceivePack,
-  wasmHandleHttp,
-  wasmPrepareStreamingReceivePack,
+  commitStreamingReceivePack,
+  handleHttp,
+  parseFirehoseCursor,
+  prepareStreamingReceivePack,
   type WasmHttpResponse,
 } from "./runtime/wasm.js";
 
@@ -91,8 +91,9 @@ function decodePathSegments(pathname: string): string[] | null {
 }
 
 /**
- * Single-pass route classifier returning the pre-route Worker body cap and
- * whether the request targets `git-receive-pack`:
+ * Pre-WASM single-pass route classifier executed in the Worker shell before
+ * reading `request.body` so large or chunked `git-receive-pack` uploads can
+ * stream directly to compute offload without buffering in JS/WASM memory:
  * - 64 MiB for `git-receive-pack`, `git-upload-pack`, LFS object `PUT`,
  *   `com.atproto.repo.uploadBlob`, and `org.tangled.temp.server.uploadBlob`
  * - 4 MiB for all ordinary XRPC/JSON routes.
@@ -169,7 +170,7 @@ async function handleStreamingReceivePack(
 
   // 1. Authenticate & check push ACLs via WASM FIRST (zero container wakeup
   //    or R2 writes on 401/403/404/405).
-  const prepared = await wasmPrepareStreamingReceivePack(
+  const prepared = await prepareStreamingReceivePack(
     reqJson,
     configJson,
     signingKeyHex,
@@ -201,7 +202,7 @@ async function handleStreamingReceivePack(
 
     // 3. Re-verify ACLs/quota and atomically commit refs/pack/objects/commits +
     //    ATProto pushEvent/Firehose into authoritative RepoDO.
-    const commitOutcome = await wasmCommitStreamingReceivePack(
+    const commitOutcome = await commitStreamingReceivePack(
       reqJson,
       offloadedJson,
       configJson,
@@ -233,7 +234,7 @@ async function handleSubscribeRepos(
 ): Promise<Response> {
   const hasAuth = request.headers.has("Authorization");
   try {
-    parse_firehose_cursor(url.searchParams.get("cursor"));
+    parseFirehoseCursor(url.searchParams.get("cursor"));
   } catch (err) {
     return jsonError(
       400,
@@ -356,7 +357,7 @@ async function handleRequest(
     }
   }
 
-  const outcome = await wasmHandleHttp(
+  const outcome = await handleHttp(
     JSON.stringify(wasmReq),
     reqBody,
     configJson,

@@ -1,6 +1,6 @@
 import { toSqlBlob } from "../../lib/encoding.js";
 import { PortBridgeError } from "../../lib/errors.js";
-import { build_car } from "../../runtime/wasm.js";
+import { buildCar } from "../../runtime/wasm.js";
 import type { ContributionPolicyStr, HostedRepoDto, VisibilityStr } from "../../types.js";
 import { nowUnixSecs, paginateLimitPlusOne } from "../util.js";
 
@@ -57,6 +57,16 @@ export interface RecordWriteDto {
   write: RecordWriteKindDto;
   social: SocialRecordMetaDto | null;
   version?: RecordVersionWriteDto | null;
+}
+
+export interface RecordCommitTxDto {
+  writes: RecordWriteDto[];
+  at_commit: SignedAtCommitDto;
+  outbox: OutboxEntryDto | null;
+}
+
+export interface RecordCommitResultDto {
+  head: CommitHeadDto;
 }
 
 interface RecordVersionEntryDto {
@@ -461,7 +471,7 @@ export function exportCar(sql: SqlStorage, pathFilter: string | null): string | 
   if (!raw) {
     return null;
   }
-  const carBytes = build_car(
+  const carBytes = buildCar(
     raw.head.cid,
     raw.commitBytes,
     JSON.stringify(loadAllRecords(sql)),

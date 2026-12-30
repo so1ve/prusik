@@ -1,11 +1,12 @@
 import { buildKnotConfig } from "../../config.js";
 import type { RpcEnvelope } from "../../lib/errors.js";
 import { createHostBridge } from "../../runtime/bridge.js";
-import { wasmRunLfsGc, wasmRunRepoCompaction } from "../../runtime/wasm.js";
+import { runLfsGc, runRepoCompaction } from "../../runtime/wasm.js";
 import type { HostedRepoDto } from "../../types.js";
 import { nowUnixSecs } from "../util.js";
 import { markOutboxDelivered } from "./atproto-store.js";
-import { lookupLfsObjects, packObjectKey } from "./git-store.js";
+import { packObjectKey } from "./git-store.js";
+import { lookupLfsObjects } from "./lfs.js";
 
 const MAX_OUTBOX_BACKOFF_SECS = 3600;
 const COMPACTION_BASE_BACKOFF_SECS = 30;
@@ -36,6 +37,26 @@ export async function scheduleLfsDue(
   if (existing === undefined || dueAt < existing) {
     await storage.put(key, dueAt);
   }
+}
+
+export async function scheduleUnreferencedLfsGc(
+  storage: DurableObjectStorage,
+  delaySecs = UNREFERENCED_LFS_GRACE_SECS,
+): Promise<void> {
+  await scheduleLfsDue(storage, LFS_UNREFERENCED_DUE_KEY, nowUnixSecs() + delaySecs);
+}
+
+export async function scheduleUnverifiedLfsSweep(storage: DurableObjectStorage): Promise<void> {
+  await scheduleLfsDue(
+    storage,
+    LFS_UNVERIFIED_DUE_KEY,
+    nowUnixSecs() + UNVERIFIED_LFS_INITIAL_DELAY_SECS,
+  );
+}
+
+export async function clearRepoAlarms(storage: DurableObjectStorage): Promise<void> {
+  await storage.delete([COMPACTION_RETRY_KEY, LFS_UNVERIFIED_DUE_KEY, LFS_UNREFERENCED_DUE_KEY]);
+  await storage.deleteAlarm();
 }
 
 async function updateLfsDueAfterSweep(
@@ -339,7 +360,7 @@ export async function runRepoAlarm(
               rpc: localRpc,
             },
           });
-          const summary = await wasmRunRepoCompaction(meta.did, configJson, signingKeyHex, bridge);
+          const summary = await runRepoCompaction(meta.did, configJson, signingKeyHex, bridge);
           compactionRan = true;
           storage.sql.exec("DELETE FROM compaction_schedule WHERE scheduled_at <= ?", now);
           await storage.delete(COMPACTION_RETRY_KEY);
@@ -454,7 +475,7 @@ export async function runRepoAlarm(
             rpc: localRpc,
           },
         });
-        const outcome = await wasmRunLfsGc(meta.did, configJson, signingKeyHex, bridge);
+        const outcome = await runLfsGc(meta.did, configJson, signingKeyHex, bridge);
         await updateLfsDueAfterSweep(
           storage,
           LFS_UNREFERENCED_DUE_KEY,

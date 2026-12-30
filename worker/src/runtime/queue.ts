@@ -1,7 +1,7 @@
 import { isLoopbackFetchAllowed, requireSigningKeyHex } from "../config.js";
 import { PortBridgeError } from "../lib/errors.js";
 import { guardedHttpFetch } from "../lib/ssrf.js";
-import { wasmSignServiceJwt } from "./wasm.js";
+import { signServiceJwt } from "./wasm.js";
 
 const NOTIFY_WEBHOOK_TIMEOUT_MS = 10_000;
 const MAX_RETRY_DELAY_SECS = 60;
@@ -118,7 +118,7 @@ export async function handleNotifyQueue(
     }
 
     try {
-      const jwt = wasmSignServiceJwt(hostname, signingKeyHex, payload.audience, payload.lxm);
+      const jwt = signServiceJwt(hostname, signingKeyHex, payload.audience, payload.lxm);
 
       const resp = await guardedHttpFetch(
         {

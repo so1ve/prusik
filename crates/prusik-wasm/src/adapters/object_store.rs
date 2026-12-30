@@ -4,100 +4,77 @@ use std::ops::Range;
 
 use bytes::Bytes;
 use prusik_ports::{
-    BoxFuture, ListPage, ObjectMeta, ObjectStore, PortError, PresignRequest, PresignedUrl,
-    PutOptions,
+    ListPage, ObjectMeta, ObjectStore, PortError, PresignRequest, PresignedUrl, PutOptions,
+    portable_async_trait,
 };
 
 use super::BridgePorts;
 
+#[portable_async_trait]
 impl ObjectStore for BridgePorts {
-    fn head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<ObjectMeta>, PortError>> {
-        Box::pin(async move {
-            let Some(json) = self.bridge.r2_head(key).await? else {
-                return Ok(None);
-            };
-            let meta: ObjectMeta = serde_json::from_str(&json)
-                .map_err(|err| PortError::Corrupt(format!("invalid ObjectMeta JSON: {err}")))?;
+    async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, PortError> {
+        let Some(json) = self.bridge.r2_head(key).await? else {
+            return Ok(None);
+        };
+        let meta: ObjectMeta = serde_json::from_str(&json)
+            .map_err(|err| PortError::Corrupt(format!("invalid ObjectMeta JSON: {err}")))?;
 
-            Ok(Some(meta))
-        })
+        Ok(Some(meta))
     }
 
-    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
-        Box::pin(async move { self.bridge.r2_get(key).await })
+    async fn get(&self, key: &str) -> Result<Option<Bytes>, PortError> {
+        self.bridge.r2_get(key).await
     }
 
-    fn get_range<'a>(
-        &'a self,
-        key: &'a str,
-        range: Range<u64>,
-    ) -> BoxFuture<'a, Result<Bytes, PortError>> {
-        Box::pin(async move {
-            if range.start > range.end {
-                return Err(PortError::InvalidInput(format!(
-                    "invalid byte range {}..{}",
-                    range.start, range.end
-                )));
-            }
+    async fn get_range(&self, key: &str, range: Range<u64>) -> Result<Bytes, PortError> {
+        if range.start > range.end {
+            return Err(PortError::InvalidInput(format!(
+                "invalid byte range {}..{}",
+                range.start, range.end
+            )));
+        }
 
-            self.bridge.r2_get_range(key, range.start, range.end).await
-        })
+        self.bridge.r2_get_range(key, range.start, range.end).await
     }
 
-    fn put<'a>(
-        &'a self,
-        key: &'a str,
-        body: Bytes,
-        opts: PutOptions,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async move {
-            let opts_json = serde_json::to_string(&opts)
-                .map_err(|err| PortError::Internal(format!("serialize PutOptions: {err}")))?;
+    async fn put(&self, key: &str, body: Bytes, opts: PutOptions) -> Result<(), PortError> {
+        let opts_json = serde_json::to_string(&opts)
+            .map_err(|err| PortError::Internal(format!("serialize PutOptions: {err}")))?;
 
-            self.bridge.r2_put(key, body, opts_json).await
-        })
+        self.bridge.r2_put(key, body, opts_json).await
     }
 
-    fn delete_batch<'a>(&'a self, keys: &'a [String]) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async move {
-            if keys.is_empty() {
-                return Ok(());
-            }
-            let keys_json = serde_json::to_string(keys)
-                .map_err(|err| PortError::Internal(format!("serialize delete keys: {err}")))?;
+    async fn delete_batch(&self, keys: &[String]) -> Result<(), PortError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let keys_json = serde_json::to_string(keys)
+            .map_err(|err| PortError::Internal(format!("serialize delete keys: {err}")))?;
 
-            self.bridge.r2_delete_batch(keys_json).await
-        })
+        self.bridge.r2_delete_batch(keys_json).await
     }
 
-    fn list<'a>(
-        &'a self,
-        prefix: &'a str,
-        cursor: Option<&'a str>,
+    async fn list(
+        &self,
+        prefix: &str,
+        cursor: Option<&str>,
         limit: u32,
-    ) -> BoxFuture<'a, Result<ListPage, PortError>> {
-        Box::pin(async move {
-            let json = self.bridge.r2_list(prefix, cursor, limit).await?;
+    ) -> Result<ListPage, PortError> {
+        let json = self.bridge.r2_list(prefix, cursor, limit).await?;
 
-            serde_json::from_str(&json)
-                .map_err(|err| PortError::Corrupt(format!("invalid ListPage JSON: {err}")))
-        })
+        serde_json::from_str(&json)
+            .map_err(|err| PortError::Corrupt(format!("invalid ListPage JSON: {err}")))
     }
 
-    fn presign<'a>(
-        &'a self,
-        req: PresignRequest,
-    ) -> BoxFuture<'a, Result<Option<PresignedUrl>, PortError>> {
-        Box::pin(async move {
-            let req_json = serde_json::to_string(&req)
-                .map_err(|err| PortError::Internal(format!("serialize PresignRequest: {err}")))?;
-            let Some(json) = self.bridge.r2_presign(req_json).await? else {
-                return Ok(None);
-            };
-            let presigned: PresignedUrl = serde_json::from_str(&json)
-                .map_err(|err| PortError::Corrupt(format!("invalid PresignedUrl JSON: {err}")))?;
+    async fn presign(&self, req: PresignRequest) -> Result<Option<PresignedUrl>, PortError> {
+        let req_json = serde_json::to_string(&req)
+            .map_err(|err| PortError::Internal(format!("serialize PresignRequest: {err}")))?;
+        let Some(json) = self.bridge.r2_presign(req_json).await? else {
+            return Ok(None);
+        };
+        let presigned: PresignedUrl = serde_json::from_str(&json)
+            .map_err(|err| PortError::Corrupt(format!("invalid PresignedUrl JSON: {err}")))?;
 
-            Ok(Some(presigned))
-        })
+        Ok(Some(presigned))
     }
 }

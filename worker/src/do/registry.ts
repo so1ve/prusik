@@ -1,8 +1,9 @@
 import { DurableObject } from "cloudflare:workers";
 import registryInitSql from "../../../sql/registry/0001_init.sql?raw";
 import registryLeaseVersionSql from "../../../sql/registry/0002_lease_version.sql?raw";
-import { PortBridgeError, errJson, okJson } from "../lib/errors.js";
+import { PortBridgeError } from "../lib/errors.js";
 import type { HostedRepoDto, RepoPatchDto } from "../types.js";
+import { dispatchRpc, type RpcHandlers } from "./rpc.js";
 import {
   admitJtiInTable,
   applyMigrationsInTransaction,
@@ -83,6 +84,38 @@ function parseInviteCodeRow(row: InviteCodeRow): InviteCodeRecordDto {
   };
 }
 
+type RegistryRpcPayloads = {
+  getRepo: { did: string };
+  getRepoByName: { owner: string; name_or_rkey: string };
+  listRepos: { cursor: string | null; limit: number };
+  registerRepo: HostedRepoDto;
+  updateRepo: { did: string; patch: RepoPatchDto };
+  deleteRepo: { did: string };
+  isDeleted: { did: string };
+
+  admitKnotJti: { issuer: string; jti: string; expires_micros: number };
+
+  createInviteCode: InviteCodeRecordDto;
+  redeemInviteCode: { code: string; redeemed_by: string; now: number };
+  addMember: MemberRecordDto;
+  removeMember: { did: string };
+  isMember: { did: string };
+  blockAccount: BlockRecordDto;
+  unblockAccount: { did: string };
+  isBlocked: { did: string };
+
+  putReservation: { reservation: KeyReservationDto; now: number };
+  takeReservation: { repo_did: string; owner: string; now: number };
+  getReservation: { repo_did: string; now: number };
+
+  registerNotify: NotifyRegistrationDto;
+  listNotifyTargets: { service: string | null };
+  ownerStorageBytes: { owner: string };
+  updateRepoStorageBytes: { repo_did: string; total_bytes: number };
+  currentLeaseVersion: { min_floor: number; initial_floor: number };
+  advanceLeaseVersion: { min_version: number };
+};
+
 /**
  * Global Registry SQLite Durable Object (`env.REGISTRY_DO.getByName("global")`).
  *
@@ -91,11 +124,56 @@ function parseInviteCodeRow(row: InviteCodeRow): InviteCodeRecordDto {
  * private-space notify targets, and aggregate per-owner storage accounting.
  */
 export class RegistryDO extends DurableObject<Env> {
+  private readonly rpcHandlers: RpcHandlers<RegistryRpcPayloads>;
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    this.rpcHandlers = this.buildRpcHandlers();
     void ctx.blockConcurrencyWhile(async () => {
       applyMigrationsInTransaction(this.ctx.storage, REGISTRY_MIGRATIONS);
     });
+  }
+
+  private buildRpcHandlers(): RpcHandlers<RegistryRpcPayloads> {
+    return {
+      // Repositories & tombstones
+      getRepo: (p) => this.getRepoSync(p.did),
+      getRepoByName: (p) => this.handleGetRepoByName(p.owner, p.name_or_rkey),
+      listRepos: (p) => this.handleListRepos(p.cursor ?? null, p.limit),
+      registerRepo: (repo) => this.handleRegisterRepo(repo),
+      updateRepo: (p) => this.handleUpdateRepo(p.did, p.patch),
+      deleteRepo: (p) => this.handleDeleteRepo(p.did),
+      isDeleted: (p) => this.handleIsDeleted(p.did),
+
+      // Knot JTI replay protection
+      admitKnotJti: (p) =>
+        this.ctx.storage.transactionSync(() =>
+          admitJtiInTable(this.ctx.storage.sql, "knot_jti", p.issuer, p.jti, p.expires_micros),
+        ),
+
+      // Governance: invites, members & blocklist
+      createInviteCode: (record) => this.handleCreateInviteCode(record),
+      redeemInviteCode: (p) => this.handleRedeemInviteCode(p.code, p.redeemed_by, p.now),
+      addMember: (member) => this.handleAddMember(member),
+      removeMember: (p) => this.handleRemoveMember(p.did),
+      isMember: (p) => this.handleIsMember(p.did),
+      blockAccount: (record) => this.handleBlockAccount(record),
+      unblockAccount: (p) => this.handleUnblockAccount(p.did),
+      isBlocked: (p) => this.handleIsBlocked(p.did),
+
+      // Key reservations
+      putReservation: (p) => this.handlePutReservation(p.reservation, p.now),
+      takeReservation: (p) => this.queryReservation(p.repo_did, p.now, p.owner),
+      getReservation: (p) => this.queryReservation(p.repo_did, p.now),
+
+      // Notify targets, owner storage & knot lease version
+      registerNotify: (reg) => this.handleRegisterNotify(reg),
+      listNotifyTargets: (p) => this.handleListNotifyTargets(p.service ?? null),
+      ownerStorageBytes: (p) => this.handleOwnerStorageBytes(p.owner),
+      updateRepoStorageBytes: (p) => this.handleUpdateRepoStorageBytes(p.repo_did, p.total_bytes),
+      currentLeaseVersion: (p) => this.handleCurrentLeaseVersion(p.min_floor, p.initial_floor),
+      advanceLeaseVersion: (p) => this.handleAdvanceLeaseVersion(p.min_version),
+    };
   }
 
   private getRepoSync(did: string): HostedRepoDto | null {
@@ -109,104 +187,7 @@ export class RegistryDO extends DurableObject<Env> {
   }
 
   async registryRpc(method: string, payloadJson: string): Promise<string> {
-    try {
-      const payload: unknown = payloadJson.length > 0 ? JSON.parse(payloadJson) : {};
-      switch (method) {
-        case "getRepo":
-          return okJson(this.getRepoSync((payload as { did: string }).did));
-        case "getRepoByName": {
-          const p = payload as { owner: string; name_or_rkey: string };
-          return okJson(this.handleGetRepoByName(p.owner, p.name_or_rkey));
-        }
-        case "listRepos": {
-          const p = payload as { cursor: string | null; limit: number };
-          return okJson(this.handleListRepos(p.cursor ?? null, p.limit));
-        }
-        case "registerRepo":
-          this.handleRegisterRepo(payload as HostedRepoDto);
-          return okJson(null);
-        case "updateRepo": {
-          const p = payload as { did: string; patch: RepoPatchDto };
-          return okJson(this.handleUpdateRepo(p.did, p.patch));
-        }
-        case "deleteRepo":
-          this.handleDeleteRepo((payload as { did: string }).did);
-          return okJson(null);
-        case "isDeleted":
-          return okJson(this.handleIsDeleted((payload as { did: string }).did));
-        case "admitKnotJti": {
-          const p = payload as { issuer: string; jti: string; expires_micros: number };
-          return okJson(
-            this.ctx.storage.transactionSync(() =>
-              admitJtiInTable(this.ctx.storage.sql, "knot_jti", p.issuer, p.jti, p.expires_micros),
-            ),
-          );
-        }
-        case "createInviteCode":
-          this.handleCreateInviteCode(payload as InviteCodeRecordDto);
-          return okJson(null);
-        case "redeemInviteCode": {
-          const p = payload as { code: string; redeemed_by: string; now: number };
-          return okJson(this.handleRedeemInviteCode(p.code, p.redeemed_by, p.now));
-        }
-        case "addMember":
-          this.handleAddMember(payload as MemberRecordDto);
-          return okJson(null);
-        case "removeMember":
-          this.handleRemoveMember((payload as { did: string }).did);
-          return okJson(null);
-        case "isMember":
-          return okJson(this.handleIsMember((payload as { did: string }).did));
-        case "blockAccount":
-          this.handleBlockAccount(payload as BlockRecordDto);
-          return okJson(null);
-        case "unblockAccount":
-          this.handleUnblockAccount((payload as { did: string }).did);
-          return okJson(null);
-        case "isBlocked":
-          return okJson(this.handleIsBlocked((payload as { did: string }).did));
-        case "putReservation": {
-          const p = payload as { reservation: KeyReservationDto; now: number };
-          this.handlePutReservation(p.reservation, p.now);
-          return okJson(null);
-        }
-        case "takeReservation": {
-          const p = payload as { repo_did: string; owner: string; now: number };
-          return okJson(this.queryReservation(p.repo_did, p.now, p.owner));
-        }
-        case "getReservation": {
-          const p = payload as { repo_did: string; now: number };
-          return okJson(this.queryReservation(p.repo_did, p.now));
-        }
-        case "registerNotify":
-          return okJson(this.handleRegisterNotify(payload as NotifyRegistrationDto));
-        case "listNotifyTargets": {
-          const p = payload as { service: string | null };
-          return okJson(this.handleListNotifyTargets(p.service ?? null));
-        }
-        case "ownerStorageBytes":
-          return okJson(this.handleOwnerStorageBytes((payload as { owner: string }).owner));
-        case "updateRepoStorageBytes": {
-          const p = payload as { repo_did: string; total_bytes: number };
-          this.handleUpdateRepoStorageBytes(p.repo_did, p.total_bytes);
-          return okJson(null);
-        }
-        case "currentLeaseVersion": {
-          const p = payload as { min_floor: number; initial_floor: number };
-          return okJson(this.handleCurrentLeaseVersion(p.min_floor, p.initial_floor));
-        }
-        case "advanceLeaseVersion": {
-          const p = payload as { min_version: number };
-          return okJson(this.handleAdvanceLeaseVersion(p.min_version));
-        }
-        default:
-          return errJson(
-            PortBridgeError.unsupported(`unknown RegistryDO registryRpc method: ${method}`),
-          );
-      }
-    } catch (err) {
-      return errJson(err);
-    }
+    return dispatchRpc(this.rpcHandlers, method, payloadJson, "RegistryDO registryRpc");
   }
 
   private handleGetRepoByName(owner: string, nameOrRkey: string): HostedRepoDto | null {

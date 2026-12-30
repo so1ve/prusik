@@ -2,285 +2,293 @@
 //! `HostBridge::registry_rpc`.
 
 use prusik_ports::{
-    BlockRecord, BoxFuture, HostedRepo, InviteCodeRecord, KeyReservation, MemberRecord,
-    NotifyRegistration, PortError, RegistryStore, RepoListPage, RepoPatch,
+    BlockRecord, HostedRepo, InviteCodeRecord, KeyReservation, MemberRecord, NotifyRegistration,
+    PortError, RegistryStore, RepoListPage, RepoPatch, portable_async_trait,
 };
 use prusik_types::{AccountDid, RepoDid, ServiceDid, UnixSeconds};
-use serde_json::json;
+use serde::Serialize;
 
 use super::BridgePorts;
 
+#[derive(Serialize)]
+struct DidReq<'a, T: Serialize> {
+    did: &'a T,
+}
+
+#[derive(Serialize)]
+struct GetRepoByNameReq<'a> {
+    owner: &'a AccountDid,
+    name_or_rkey: &'a str,
+}
+
+#[derive(Serialize)]
+struct ListReposReq<'a> {
+    cursor: Option<&'a str>,
+    limit: u32,
+}
+
+#[derive(Serialize)]
+struct UpdateRepoReq<'a> {
+    did: &'a RepoDid,
+    patch: RepoPatch,
+}
+
+#[derive(Serialize)]
+struct AdmitKnotJtiReq<'a> {
+    issuer: &'a AccountDid,
+    jti: &'a str,
+    expires_micros: u64,
+}
+
+#[derive(Serialize)]
+struct RedeemInviteCodeReq<'a> {
+    code: &'a str,
+    redeemed_by: &'a AccountDid,
+    now: UnixSeconds,
+}
+
+#[derive(Serialize)]
+struct PutReservationReq {
+    reservation: KeyReservation,
+    now: UnixSeconds,
+}
+
+#[derive(Serialize)]
+struct TakeReservationReq<'a> {
+    repo_did: &'a RepoDid,
+    owner: &'a AccountDid,
+    now: UnixSeconds,
+}
+
+#[derive(Serialize)]
+struct GetReservationReq<'a> {
+    repo_did: &'a RepoDid,
+    now: UnixSeconds,
+}
+
+#[derive(Serialize)]
+struct ListNotifyTargetsReq<'a> {
+    service: Option<&'a ServiceDid>,
+}
+
+#[derive(Serialize)]
+struct OwnerReq<'a> {
+    owner: &'a AccountDid,
+}
+
+#[derive(Serialize)]
+struct UpdateRepoStorageReq<'a> {
+    repo_did: &'a RepoDid,
+    total_bytes: u64,
+}
+
+#[derive(Serialize)]
+struct CurrentLeaseVersionReq {
+    min_floor: u64,
+    initial_floor: u64,
+}
+
+#[derive(Serialize)]
+struct AdvanceLeaseVersionReq {
+    min_version: u64,
+}
+
+#[portable_async_trait]
 impl RegistryStore for BridgePorts {
-    fn get_repo<'a>(
-        &'a self,
-        did: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Option<HostedRepo>, PortError>> {
-        Box::pin(async move { self.call_registry("getRepo", &json!({ "did": did })).await })
+    async fn get_repo(&self, did: &RepoDid) -> Result<Option<HostedRepo>, PortError> {
+        self.call_registry("getRepo", &DidReq { did }).await
     }
 
-    fn get_repo_by_name<'a>(
-        &'a self,
-        owner: &'a AccountDid,
-        name_or_rkey: &'a str,
-    ) -> BoxFuture<'a, Result<Option<HostedRepo>, PortError>> {
-        Box::pin(async move {
-            self.call_registry(
-                "getRepoByName",
-                &json!({ "owner": owner, "name_or_rkey": name_or_rkey }),
-            )
-            .await
-        })
+    async fn get_repo_by_name(
+        &self,
+        owner: &AccountDid,
+        name_or_rkey: &str,
+    ) -> Result<Option<HostedRepo>, PortError> {
+        self.call_registry(
+            "getRepoByName",
+            &GetRepoByNameReq {
+                owner,
+                name_or_rkey,
+            },
+        )
+        .await
     }
 
-    fn list_repos<'a>(
-        &'a self,
-        cursor: Option<&'a str>,
+    async fn list_repos(
+        &self,
+        cursor: Option<&str>,
         limit: u32,
-    ) -> BoxFuture<'a, Result<RepoListPage, PortError>> {
-        Box::pin(async move {
-            self.call_registry("listRepos", &json!({ "cursor": cursor, "limit": limit }))
-                .await
-        })
+    ) -> Result<RepoListPage, PortError> {
+        self.call_registry("listRepos", &ListReposReq { cursor, limit })
+            .await
     }
 
-    fn register_repo<'a>(&'a self, repo: HostedRepo) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async move {
-            let _: () = self.call_registry("registerRepo", &repo).await?;
-
-            Ok(())
-        })
+    async fn register_repo(&self, repo: HostedRepo) -> Result<(), PortError> {
+        self.call_registry("registerRepo", &repo).await
     }
 
-    fn update_repo<'a>(
-        &'a self,
-        did: &'a RepoDid,
-        patch: RepoPatch,
-    ) -> BoxFuture<'a, Result<HostedRepo, PortError>> {
-        Box::pin(async move {
-            self.call_registry("updateRepo", &json!({ "did": did, "patch": patch }))
-                .await
-        })
+    async fn update_repo(&self, did: &RepoDid, patch: RepoPatch) -> Result<HostedRepo, PortError> {
+        self.call_registry("updateRepo", &UpdateRepoReq { did, patch })
+            .await
     }
 
-    fn delete_repo<'a>(&'a self, did: &'a RepoDid) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async move {
-            let _: () = self
-                .call_registry("deleteRepo", &json!({ "did": did }))
-                .await?;
-
-            Ok(())
-        })
+    async fn delete_repo(&self, did: &RepoDid) -> Result<(), PortError> {
+        self.call_registry("deleteRepo", &DidReq { did }).await
     }
 
-    fn is_deleted<'a>(&'a self, did: &'a RepoDid) -> BoxFuture<'a, Result<bool, PortError>> {
-        Box::pin(async move {
-            self.call_registry("isDeleted", &json!({ "did": did }))
-                .await
-        })
+    async fn is_deleted(&self, did: &RepoDid) -> Result<bool, PortError> {
+        self.call_registry("isDeleted", &DidReq { did }).await
     }
 
-    fn admit_knot_jti<'a>(
-        &'a self,
-        issuer: &'a AccountDid,
-        jti: &'a str,
+    async fn admit_knot_jti(
+        &self,
+        issuer: &AccountDid,
+        jti: &str,
         expires_micros: u64,
-    ) -> BoxFuture<'a, Result<bool, PortError>> {
-        Box::pin(async move {
-            self.call_registry(
-                "admitKnotJti",
-                &json!({ "issuer": issuer, "jti": jti, "expires_micros": expires_micros }),
-            )
-            .await
-        })
+    ) -> Result<bool, PortError> {
+        self.call_registry(
+            "admitKnotJti",
+            &AdmitKnotJtiReq {
+                issuer,
+                jti,
+                expires_micros,
+            },
+        )
+        .await
     }
 
-    fn create_invite_code<'a>(
-        &'a self,
-        record: InviteCodeRecord,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async move {
-            let _: () = self.call_registry("createInviteCode", &record).await?;
-
-            Ok(())
-        })
+    async fn create_invite_code(&self, record: InviteCodeRecord) -> Result<(), PortError> {
+        self.call_registry("createInviteCode", &record).await
     }
 
-    fn redeem_invite_code<'a>(
-        &'a self,
-        code: &'a str,
-        redeemed_by: &'a AccountDid,
+    async fn redeem_invite_code(
+        &self,
+        code: &str,
+        redeemed_by: &AccountDid,
         now: UnixSeconds,
-    ) -> BoxFuture<'a, Result<InviteCodeRecord, PortError>> {
-        Box::pin(async move {
-            self.call_registry(
-                "redeemInviteCode",
-                &json!({ "code": code, "redeemed_by": redeemed_by, "now": now }),
-            )
-            .await
-        })
+    ) -> Result<InviteCodeRecord, PortError> {
+        self.call_registry(
+            "redeemInviteCode",
+            &RedeemInviteCodeReq {
+                code,
+                redeemed_by,
+                now,
+            },
+        )
+        .await
     }
 
-    fn add_member<'a>(&'a self, member: MemberRecord) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async move {
-            let _: () = self.call_registry("addMember", &member).await?;
-
-            Ok(())
-        })
+    async fn add_member(&self, member: MemberRecord) -> Result<(), PortError> {
+        self.call_registry("addMember", &member).await
     }
 
-    fn remove_member<'a>(&'a self, did: &'a AccountDid) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async move {
-            let _: () = self
-                .call_registry("removeMember", &json!({ "did": did }))
-                .await?;
-
-            Ok(())
-        })
+    async fn remove_member(&self, did: &AccountDid) -> Result<(), PortError> {
+        self.call_registry("removeMember", &DidReq { did }).await
     }
 
-    fn is_member<'a>(&'a self, did: &'a AccountDid) -> BoxFuture<'a, Result<bool, PortError>> {
-        Box::pin(async move { self.call_registry("isMember", &json!({ "did": did })).await })
+    async fn is_member(&self, did: &AccountDid) -> Result<bool, PortError> {
+        self.call_registry("isMember", &DidReq { did }).await
     }
 
-    fn block_account<'a>(&'a self, record: BlockRecord) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async move {
-            let _: () = self.call_registry("blockAccount", &record).await?;
-
-            Ok(())
-        })
+    async fn block_account(&self, record: BlockRecord) -> Result<(), PortError> {
+        self.call_registry("blockAccount", &record).await
     }
 
-    fn unblock_account<'a>(&'a self, did: &'a AccountDid) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async move {
-            let _: () = self
-                .call_registry("unblockAccount", &json!({ "did": did }))
-                .await?;
-
-            Ok(())
-        })
+    async fn unblock_account(&self, did: &AccountDid) -> Result<(), PortError> {
+        self.call_registry("unblockAccount", &DidReq { did }).await
     }
 
-    fn is_blocked<'a>(&'a self, did: &'a AccountDid) -> BoxFuture<'a, Result<bool, PortError>> {
-        Box::pin(async move {
-            self.call_registry("isBlocked", &json!({ "did": did }))
-                .await
-        })
+    async fn is_blocked(&self, did: &AccountDid) -> Result<bool, PortError> {
+        self.call_registry("isBlocked", &DidReq { did }).await
     }
 
-    fn put_reservation<'a>(
-        &'a self,
+    async fn put_reservation(
+        &self,
         reservation: KeyReservation,
         now: UnixSeconds,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async move {
-            let _: () = self
-                .call_registry(
-                    "putReservation",
-                    &json!({ "reservation": reservation, "now": now }),
-                )
-                .await?;
-
-            Ok(())
-        })
-    }
-
-    fn take_reservation<'a>(
-        &'a self,
-        repo_did: &'a RepoDid,
-        owner: &'a AccountDid,
-        now: UnixSeconds,
-    ) -> BoxFuture<'a, Result<Option<KeyReservation>, PortError>> {
-        Box::pin(async move {
-            self.call_registry(
-                "takeReservation",
-                &json!({ "repo_did": repo_did, "owner": owner, "now": now }),
-            )
+    ) -> Result<(), PortError> {
+        self.call_registry("putReservation", &PutReservationReq { reservation, now })
             .await
-        })
     }
 
-    fn get_reservation<'a>(
-        &'a self,
-        repo_did: &'a RepoDid,
+    async fn take_reservation(
+        &self,
+        repo_did: &RepoDid,
+        owner: &AccountDid,
         now: UnixSeconds,
-    ) -> BoxFuture<'a, Result<Option<KeyReservation>, PortError>> {
-        Box::pin(async move {
-            self.call_registry(
-                "getReservation",
-                &json!({ "repo_did": repo_did, "now": now }),
-            )
+    ) -> Result<Option<KeyReservation>, PortError> {
+        self.call_registry(
+            "takeReservation",
+            &TakeReservationReq {
+                repo_did,
+                owner,
+                now,
+            },
+        )
+        .await
+    }
+
+    async fn get_reservation(
+        &self,
+        repo_did: &RepoDid,
+        now: UnixSeconds,
+    ) -> Result<Option<KeyReservation>, PortError> {
+        self.call_registry("getReservation", &GetReservationReq { repo_did, now })
             .await
-        })
     }
 
-    fn register_notify<'a>(
-        &'a self,
-        registration: NotifyRegistration,
-    ) -> BoxFuture<'a, Result<bool, PortError>> {
-        Box::pin(async move { self.call_registry("registerNotify", &registration).await })
+    async fn register_notify(&self, registration: NotifyRegistration) -> Result<bool, PortError> {
+        self.call_registry("registerNotify", &registration).await
     }
 
-    fn list_notify_targets<'a>(
-        &'a self,
-        service: Option<&'a ServiceDid>,
-    ) -> BoxFuture<'a, Result<Vec<NotifyRegistration>, PortError>> {
-        Box::pin(async move {
-            self.call_registry("listNotifyTargets", &json!({ "service": service }))
-                .await
-        })
+    async fn list_notify_targets(
+        &self,
+        service: Option<&ServiceDid>,
+    ) -> Result<Vec<NotifyRegistration>, PortError> {
+        self.call_registry("listNotifyTargets", &ListNotifyTargetsReq { service })
+            .await
     }
 
-    fn owner_storage_bytes<'a>(
-        &'a self,
-        owner: &'a AccountDid,
-    ) -> BoxFuture<'a, Result<u64, PortError>> {
-        Box::pin(async move {
-            self.call_registry("ownerStorageBytes", &json!({ "owner": owner }))
-                .await
-        })
+    async fn owner_storage_bytes(&self, owner: &AccountDid) -> Result<u64, PortError> {
+        self.call_registry("ownerStorageBytes", &OwnerReq { owner })
+            .await
     }
 
-    fn update_repo_storage_bytes<'a>(
-        &'a self,
-        repo: &'a RepoDid,
+    async fn update_repo_storage_bytes(
+        &self,
+        repo: &RepoDid,
         total_bytes: u64,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async move {
-            let _: () = self
-                .call_registry(
-                    "updateRepoStorageBytes",
-                    &json!({ "repo_did": repo, "total_bytes": total_bytes }),
-                )
-                .await?;
-
-            Ok(())
-        })
+    ) -> Result<(), PortError> {
+        self.call_registry(
+            "updateRepoStorageBytes",
+            &UpdateRepoStorageReq {
+                repo_did: repo,
+                total_bytes,
+            },
+        )
+        .await
     }
 
-    fn current_lease_version<'a>(
-        &'a self,
+    async fn current_lease_version(
+        &self,
         min_floor: u64,
         initial_floor: u64,
-    ) -> BoxFuture<'a, Result<u64, PortError>> {
-        Box::pin(async move {
-            self.call_registry(
-                "currentLeaseVersion",
-                &json!({ "min_floor": min_floor, "initial_floor": initial_floor }),
-            )
-            .await
-        })
+    ) -> Result<u64, PortError> {
+        self.call_registry(
+            "currentLeaseVersion",
+            &CurrentLeaseVersionReq {
+                min_floor,
+                initial_floor,
+            },
+        )
+        .await
     }
 
-    fn advance_lease_version<'a>(
-        &'a self,
-        min_version: u64,
-    ) -> BoxFuture<'a, Result<u64, PortError>> {
-        Box::pin(async move {
-            self.call_registry(
-                "advanceLeaseVersion",
-                &json!({ "min_version": min_version }),
-            )
-            .await
-        })
+    async fn advance_lease_version(&self, min_version: u64) -> Result<u64, PortError> {
+        self.call_registry(
+            "advanceLeaseVersion",
+            &AdvanceLeaseVersionReq { min_version },
+        )
+        .await
     }
 }

@@ -5,7 +5,6 @@ import {
   prepare_streaming_receive_pack,
   run_lfs_gc,
   run_repo_compaction,
-  sign_service_jwt,
 } from "../wasm-pkg/prusik_wasm.js";
 import wasmModule from "../wasm-pkg/prusik_wasm_bg.wasm";
 import type { HostBridge } from "./bridge.js";
@@ -16,11 +15,12 @@ import type { StreamingReceivePackPlanDto } from "./offload.js";
 initSync({ module: wasmModule });
 
 export {
-  build_car,
-  make_error_frame,
-  make_info_frame,
-  parse_firehose_cursor,
-  stamp_firehose_frame,
+  build_car as buildCar,
+  make_error_frame as makeErrorFrame,
+  make_info_frame as makeInfoFrame,
+  parse_firehose_cursor as parseFirehoseCursor,
+  sign_service_jwt as signServiceJwt,
+  stamp_firehose_frame as stampFirehoseFrame,
 } from "../wasm-pkg/prusik_wasm.js";
 
 export interface WasmHttpResponse {
@@ -50,43 +50,45 @@ type WasmPrepareStreamingResult =
   | { ok: true; plan: StreamingReceivePackPlanDto }
   | { ok: false; response: WasmHttpResponse };
 
-export async function wasmHandleHttp(
+export const handleHttp = handle_http as (
   reqJson: string,
   reqBody: Uint8Array,
   configJson: string,
   signingKeyHex: string,
   bridge: HostBridge,
-): Promise<WasmHttpResponse> {
-  return (await handle_http(
-    reqJson,
-    reqBody,
-    configJson,
-    signingKeyHex,
-    bridge,
-  )) as WasmHttpResponse;
-}
+) => Promise<WasmHttpResponse>;
 
-export async function wasmRunRepoCompaction(
+export const commitStreamingReceivePack = commit_streaming_receive_pack as (
+  reqJson: string,
+  offloadedJson: string,
+  configJson: string,
+  signingKeyHex: string,
+  bridge: HostBridge,
+) => Promise<WasmHttpResponse>;
+
+export async function runRepoCompaction(
   repoDid: string,
   configJson: string,
   signingKeyHex: string,
   bridge: HostBridge,
 ): Promise<CompactionSummaryDto> {
-  const json = await run_repo_compaction(repoDid, configJson, signingKeyHex, bridge);
-  return JSON.parse(json) as CompactionSummaryDto;
+  return JSON.parse(
+    await run_repo_compaction(repoDid, configJson, signingKeyHex, bridge),
+  ) as CompactionSummaryDto;
 }
 
-export async function wasmRunLfsGc(
+export async function runLfsGc(
   repoDid: string,
   configJson: string,
   signingKeyHex: string,
   bridge: HostBridge,
 ): Promise<LfsSweepOutcomeDto> {
-  const json = await run_lfs_gc(repoDid, configJson, signingKeyHex, bridge);
-  return JSON.parse(json) as LfsSweepOutcomeDto;
+  return JSON.parse(
+    await run_lfs_gc(repoDid, configJson, signingKeyHex, bridge),
+  ) as LfsSweepOutcomeDto;
 }
 
-export async function wasmPrepareStreamingReceivePack(
+export async function prepareStreamingReceivePack(
   reqJson: string,
   configJson: string,
   signingKeyHex: string,
@@ -100,39 +102,8 @@ export async function wasmPrepareStreamingReceivePack(
   )) as
     | { ok: true; planJson: string }
     | { ok: false; response: WasmHttpResponse };
-  if (raw.ok) {
-    return {
-      ok: true,
-      plan: JSON.parse(raw.planJson) as StreamingReceivePackPlanDto,
-    };
-  }
-  return {
-    ok: false,
-    response: raw.response,
-  };
-}
 
-export async function wasmCommitStreamingReceivePack(
-  reqJson: string,
-  offloadedJson: string,
-  configJson: string,
-  signingKeyHex: string,
-  bridge: HostBridge,
-): Promise<WasmHttpResponse> {
-  return (await commit_streaming_receive_pack(
-    reqJson,
-    offloadedJson,
-    configJson,
-    signingKeyHex,
-    bridge,
-  )) as WasmHttpResponse;
-}
-
-export function wasmSignServiceJwt(
-  hostname: string,
-  signingKeyHex: string,
-  audience: string,
-  lxm: string,
-): string {
-  return sign_service_jwt(hostname, signingKeyHex, audience, lxm);
+  return raw.ok
+    ? { ok: true, plan: JSON.parse(raw.planJson) as StreamingReceivePackPlanDto }
+    : { ok: false, response: raw.response };
 }

@@ -54,69 +54,50 @@ interface HostBridgeOptions {
   };
 }
 
+function parseJson<T>(raw: string): T {
+  return JSON.parse(raw) as T;
+}
+
+async function withJsonArg<In, Out>(raw: string, fn: (input: In) => Promise<Out>): Promise<Out> {
+  return fn(parseJson<In>(raw));
+}
+
+async function stringifyJson<T>(promise: Promise<T>): Promise<string> {
+  return JSON.stringify(await promise);
+}
+
+async function stringifyNullableJson<T>(promise: Promise<T | null>): Promise<string | null> {
+  const value = await promise;
+  return value !== null ? JSON.stringify(value) : null;
+}
+
 export function createHostBridge(env: Env, opts: HostBridgeOptions = {}): HostBridge {
   const r2 = new R2ObjectStoreBridge(env.OBJECTS, extractR2S3Credentials(env));
   const allowLoopback = isLoopbackFetchAllowed(env);
   const offloadEnabled = isComputeOffloadEnabled(env);
 
   const bridge: HostBridge = {
-    async r2Head(key: string): Promise<string | null> {
-      const meta = await r2.head(key);
-      return meta ? JSON.stringify(meta) : null;
-    },
+    r2Head: (key) => stringifyNullableJson(r2.head(key)),
+    r2Get: (key) => r2.get(key),
+    r2GetRange: (key, start, end) => r2.getRange(key, start, end),
+    r2Put: (key, body, optsJson) =>
+      withJsonArg(optsJson, (putOpts: PutOptionsDto) => r2.put(key, body, putOpts)),
+    r2DeleteBatch: (keysJson) => withJsonArg(keysJson, (keys: string[]) => r2.deleteBatch(keys)),
+    r2List: (prefix, cursor, limit) => stringifyJson(r2.list(prefix, cursor, limit)),
+    r2Presign: (reqJson) =>
+      stringifyNullableJson(withJsonArg(reqJson, (req: PresignRequestDto) => r2.presign(req))),
 
-    async r2Get(key: string): Promise<Uint8Array | null> {
-      return r2.get(key);
-    },
+    repoRpc: (repoDid, method, payloadJson) =>
+      opts.localRepo && opts.localRepo.repoDid === repoDid
+        ? opts.localRepo.rpc(method, payloadJson)
+        : env.REPO_DO.getByName(repoDid).rpc(method, payloadJson),
+    registryRpc: (method, payloadJson) =>
+      env.REGISTRY_DO.getByName("global").registryRpc(method, payloadJson),
+    firehoseRpc: (method, payloadJson) =>
+      env.FIREHOSE_DO.getByName("global").firehoseRpc(method, payloadJson),
 
-    async r2GetRange(key: string, start: number, end: number): Promise<Uint8Array> {
-      return r2.getRange(key, start, end);
-    },
-
-    async r2Put(key: string, body: Uint8Array, optsJson: string): Promise<void> {
-      const putOpts = JSON.parse(optsJson) as PutOptionsDto;
-      await r2.put(key, body, putOpts);
-    },
-
-    async r2DeleteBatch(keysJson: string): Promise<void> {
-      const keys = JSON.parse(keysJson) as string[];
-      await r2.deleteBatch(keys);
-    },
-
-    async r2List(prefix: string, cursor: string | null, limit: number): Promise<string> {
-      const page = await r2.list(prefix, cursor, limit);
-      return JSON.stringify(page);
-    },
-
-    async r2Presign(reqJson: string): Promise<string | null> {
-      const req = JSON.parse(reqJson) as PresignRequestDto;
-      const presigned = await r2.presign(req);
-      return presigned ? JSON.stringify(presigned) : null;
-    },
-
-    async repoRpc(repoDid: string, method: string, payloadJson: string): Promise<string> {
-      if (opts.localRepo && opts.localRepo.repoDid === repoDid) {
-        return opts.localRepo.rpc(method, payloadJson);
-      }
-      const stub = env.REPO_DO.getByName(repoDid);
-      return stub.rpc(method, payloadJson);
-    },
-
-    async registryRpc(method: string, payloadJson: string): Promise<string> {
-      const stub = env.REGISTRY_DO.getByName("global");
-      return stub.registryRpc(method, payloadJson);
-    },
-
-    async firehoseRpc(method: string, payloadJson: string): Promise<string> {
-      const stub = env.FIREHOSE_DO.getByName("global");
-      return stub.firehoseRpc(method, payloadJson);
-    },
-
-    async httpFetch(
-      reqJson: string,
-      body: Uint8Array,
-    ): Promise<{ status: number; headersJson: string; body: Uint8Array }> {
-      const req = JSON.parse(reqJson) as RawHttpFetchRequest;
+    async httpFetch(reqJson, body) {
+      const req = parseJson<RawHttpFetchRequest>(reqJson);
       const resp = await guardedHttpFetch(
         {
           method: req.method,
@@ -138,16 +119,13 @@ export function createHostBridge(env: Env, opts: HostBridgeOptions = {}): HostBr
   };
 
   if (offloadEnabled) {
-    bridge.computeRpc = async (method: string, payloadJson: string): Promise<string> =>
-      handleComputeRpc(env, method, payloadJson);
+    bridge.computeRpc = (method, payloadJson) => handleComputeRpc(env, method, payloadJson);
   }
 
   if (env.NOTIFY_QUEUE !== undefined) {
     const notifyQueue = env.NOTIFY_QUEUE;
-    bridge.enqueueNotifyRetry = async (jobJson: string): Promise<void> => {
-      const job = JSON.parse(jobJson) as NotifyRetryJobDto;
-      await enqueueSpaceNotifyRetry(notifyQueue, job);
-    };
+    bridge.enqueueNotifyRetry = (jobJson) =>
+      withJsonArg(jobJson, (job: NotifyRetryJobDto) => enqueueSpaceNotifyRetry(notifyQueue, job));
   }
 
   return bridge;
