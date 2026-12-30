@@ -1,10 +1,10 @@
 # Deploy on Cloudflare Workers + Google Cloud Run
 
-This guide pairs the default `prusik-edge` Worker (on Cloudflare Workers Free or Paid) with [`deploy/cloud-run.yaml`](../../deploy/cloud-run.yaml) for a $0/month idle split deployment sharing one Cloudflare R2 bucket.
+This guide pairs the default `prusik-knot` Worker (on Cloudflare Workers Free or Paid) with [`deploy/cloud-run.yaml`](../../deploy/cloud-run.yaml) for a $0/month idle split deployment sharing one Cloudflare R2 bucket.
 
 How the Cloud Run backend is configured:
 
-- Runs `prusik-server` with `PRUSIK_COMPUTE_ONLY=true`, mounting only `GET /xrpc/_health` and `POST /_internal/compute/*`. No public knot or Firehose WebSocket routes are exposed.
+- Runs the unified [`Dockerfile`](../../Dockerfile) image with `args: ["compute"]` (`prusik compute`), mounting only `GET /xrpc/_health` and `POST /_internal/compute/*`. No public knot or Firehose WebSocket routes are exposed.
 - Listens over HTTP/2 cleartext (`h2c`), which Cloud Run requires to accept streaming `POST /_internal/compute/receive-pack` payloads larger than 32 MiB.
 - Scales to zero when idle (`minScale: 0`, `maxScale: 4`) with `containerConcurrency: 2`.
 - Authenticates internal compute requests with a constant-time Bearer token check against `PRUSIK_COMPUTE_SECRET`. `PRUSIK_SIGNING_KEY_HEX` stays on the Cloudflare Worker and is never uploaded to Cloud Run.
@@ -37,12 +37,12 @@ Back up `PRUSIK_SIGNING_KEY_HEX` offline so hosted repository DIDs stay recovera
 
 ## 2. Build and push the container image
 
-Build `prusik-server` from [`Dockerfile`](../../Dockerfile) and push it to Artifact Registry. If Docker is not authenticated to Artifact Registry yet, run `gcloud auth configure-docker "${REGION}-docker.pkg.dev"` first.
+Build the `prusik` container image from [`Dockerfile`](../../Dockerfile) and push it to Artifact Registry. If Docker is not authenticated to Artifact Registry yet, run `gcloud auth configure-docker "${REGION}-docker.pkg.dev"` first.
 
 ```bash
 export PROJECT_ID="your-gcp-project"
 export REGION="us-central1"
-export IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/prusik/prusik-compute:latest"
+export IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/prusik/prusik:latest"
 
 docker build -t "${IMAGE}" .
 docker push "${IMAGE}"
@@ -70,12 +70,11 @@ printf '%s' "${PRUSIK_S3_SECRET_ACCESS_KEY}" | gcloud secrets versions add prusi
 
 ## 4. Edit `deploy/cloud-run.yaml` and deploy Cloud Run
 
-Open [`deploy/cloud-run.yaml`](../../deploy/cloud-run.yaml) and replace four placeholders:
+Open [`deploy/cloud-run.yaml`](../../deploy/cloud-run.yaml) and replace three placeholders:
 
 - `<PROJECT_ID>` — your GCP project ID.
 - `<REGION>` — your Cloud Run and Artifact Registry region.
 - `<CF_ACCOUNT_ID>` — your Cloudflare account ID.
-- `knot.example.com` — your knot hostname, in both `PRUSIK_HOSTNAME` and `PRUSIK_SERVICE_URL`.
 
 Deploy the service and print its HTTPS URL. The IAM binding below allows the Cloudflare Worker to invoke Cloud Run over HTTPS; every `/_internal/compute/*` route still checks `PRUSIK_COMPUTE_SECRET`.
 
@@ -133,7 +132,7 @@ chmod 600 prusik-data/cf-secrets.json
 
 To enable direct R2 presigned URLs for Git LFS as well, add the four `PRUSIK_S3_*` keys shown in [Cloudflare Workers](cloudflare-workers.md#optional-direct-r2-presigned-urls-for-git-lfs) to `prusik-data/cf-secrets.json`.
 
-Compile `prusik-wasm` and deploy `prusik-edge`:
+Compile `prusik-wasm` and deploy `prusik-knot`:
 
 ```bash
 devenv shell -- just build-wasm
@@ -147,7 +146,7 @@ Because `pnpm --dir worker exec` runs inside `worker/`, pass `../prusik-data/cf-
 Check the health endpoint on Cloud Run and the health and identity endpoints on the Worker:
 
 ```bash
-# Cloud Run compute backend: expects {"version":"knot ...","mode":"compute-only"}
+# Cloud Run compute backend: expects {"version":"knot ...","mode":"compute"}
 curl -fsS "${CLOUD_RUN_URL}/xrpc/_health"
 
 # Edge Worker: expects knot health, metadata, and DID document

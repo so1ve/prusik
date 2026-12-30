@@ -1,15 +1,17 @@
 # Configuration Reference
 
-## `prusik-server` CLI Flags and Environment Variables
+The unified `prusik` binary requires an explicit subcommand: `serve`, `compute`, `ssh-gateway`, or `admin`. Log filtering for `serve`, `compute`, and `ssh-gateway` uses `RUST_LOG` (default: `prusik=info,prusik_ssh=info,tower_http=info`).
 
-Every CLI flag on `prusik-server` can also be set via its `PRUSIK_*` environment variable. Log filtering uses `RUST_LOG` (default: `prusik_server=info,tower_http=info`).
+## `prusik serve` CLI Flags and Environment Variables
+
+Every CLI flag on `prusik serve` can also be set via its `PRUSIK_*` environment variable.
 
 | Flag | Env Var | Default | Description |
 | --- | --- | --- | --- |
 | `--listen` | `PRUSIK_LISTEN` | `127.0.0.1:5556` | HTTP/WebSocket bind address (`Dockerfile` sets `0.0.0.0:8080`) |
 | `--hostname` | `PRUSIK_HOSTNAME` | `localhost` | Public knot hostname (`did:web:<hostname>`) |
 | `--service-url` | `PRUSIK_SERVICE_URL` | `http://<hostname>:<port>` | Public base URL advertised in DID docs and clone URLs |
-| `--data-dir` | `PRUSIK_DATA_DIR` | `./prusik-data` | SQLite DBs, generated keys, and local object store |
+| `--data-dir` | `PRUSIK_DATA_DIR` | `./prusik-data` | SQLite DBs, generated keys, and local object store (`Dockerfile` sets `/tmp/prusik-data`) |
 | `--signing-key-hex` | `PRUSIK_SIGNING_KEY_HEX` | — | 64-char hex secp256k1 secret key |
 | `--signing-key-file` | `PRUSIK_SIGNING_KEY_FILE` | `<data-dir>/signing.key` | File holding hex secp256k1 secret key (auto-generated with mode `0600` on Unix if missing) |
 | `--admins` | `PRUSIK_ADMINS` | — | Comma-separated admin `AccountDid`s |
@@ -27,13 +29,12 @@ Every CLI flag on `prusik-server` can also be set via its `PRUSIK_*` environment
 | `--privacy-policy-url` | `PRUSIK_PRIVACY_POLICY_URL` | — | Privacy policy URL for `org.tangled.knot.describeKnot` |
 | `--terms-of-service-url` | `PRUSIK_TERMS_OF_SERVICE_URL` | — | Terms of service URL for `org.tangled.knot.describeKnot` |
 | `--max-body-bytes` | `PRUSIK_MAX_BODY_BYTES` | `268435456` | Maximum HTTP request body size (256 MiB) |
-| `--compute-only` | `PRUSIK_COMPUTE_ONLY` | `false` | Run in stateless compute-only mode (see below) |
 | `--compute-secret` | `PRUSIK_COMPUTE_SECRET` | — | Shared Bearer secret for `/_internal/compute/*` and outbound offload |
 | `--compute-offload-url` | `PRUSIK_COMPUTE_OFFLOAD_URL` | — | External compute-offload base URL (requires `--compute-secret`) |
 | `--compute-offload-threshold-bytes` | `PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES` | `8388608` | Pack size threshold for compute offload (8 MiB) |
-| `--legacy-admin-secret` | `PRUSIK_LEGACY_ADMIN_SECRET` | — | Optional legacy HTTP Basic admin secret (`admin:<secret>`) for `createInviteCode`, `repairHandover`, and foster seed routes |
-| `--ssh-gateway-secret` | `PRUSIK_SSH_GATEWAY_SECRET` | — | Shared HMAC-SHA256 secret authenticating internal transfer and `/_internal/ssh/repo-access` calls from `prusik-ssh-gateway` |
-| `--ssh-listen` | `PRUSIK_SSH_LISTEN` | — | Embedded Tangled 1.0 SSH listener address (disabled when unset or when `--compute-only` is active) |
+| `--admin-secret` | `PRUSIK_ADMIN_SECRET` | — | Optional HTTP Basic admin secret (`admin:<secret>`) for `prusik admin`, `createInviteCode`, knot member and block records, `repairHandover`, and foster seed routes |
+| `--ssh-gateway-secret` | `PRUSIK_SSH_GATEWAY_SECRET` | — | Shared HMAC-SHA256 secret authenticating internal transfer and `/_internal/ssh/repo-access` calls from `prusik ssh-gateway` |
+| `--ssh-listen` | `PRUSIK_SSH_LISTEN` | — | Embedded Tangled 1.0 SSH listener address (disabled when unset) |
 | `--ssh-host-key-pem` | `PRUSIK_SSH_HOST_KEY_PEM` | — | OpenSSH/PEM SSH host private key string for the embedded SSH server |
 | `--ssh-host-key-file` | `PRUSIK_SSH_HOST_KEY_FILE` | `<data-dir>/ssh_host_ed25519` | Embedded SSH host key file (auto-generated with mode `0600` when `--ssh-listen` is set and `--ssh-host-key-pem` is unset) |
 | `--ssh-proxy-protocol-from` | `PRUSIK_SSH_PROXY_PROTOCOL_FROM` | — | Comma-separated trusted proxy IPs or CIDRs permitted to send PROXY protocol v1 headers to the embedded SSH server |
@@ -43,32 +44,67 @@ Every CLI flag on `prusik-server` can also be set via its `PRUSIK_*` environment
 | `--compaction-interval-secs` | `PRUSIK_COMPACTION_INTERVAL_SECS` | `60` | Periodic interval in seconds for background LSM pack compaction and retired-pack GC sweeps |
 | `--log-json` | `PRUSIK_LOG_JSON` | `false` | Emit structured JSON logs (`Dockerfile` sets `true`) |
 
-### `--compute-only` mode notes
+## `prusik compute` CLI Flags and Environment Variables
 
-Passing `--compute-only` (`PRUSIK_COMPUTE_ONLY=true`) starts `prusik-server` as a stateless compute offload worker for Cloudflare Workers (Cloudflare Containers, Google Cloud Run, or another external host):
+`prusik compute` runs a stateless compute offload worker for Cloudflare Workers on Cloudflare Containers, Google Cloud Run, or another external host:
 
-- Mounts only `GET /xrpc/_health` and `POST /_internal/compute/*`.
-- Requires a non-empty `--compute-secret` (`PRUSIK_COMPUTE_SECRET`); startup fails without it. Incoming compute calls authenticate with constant-time Bearer token checks.
-- Skips signing key loading and generation. Do not provide `PRUSIK_SIGNING_KEY_HEX` to compute-only instances.
-- Omits public knot routes, embedded SSH (`--ssh-listen` is ignored), Firehose WebSockets, SQLite knot/repo databases, and background outbox/compaction sweepers.
-- Connects to the object store configured via `--s3-*` (or `<data-dir>/objects` if `--s3-bucket` is unset).
+- Mounts only `GET /xrpc/_health` (returning `{"version":"knot ...","mode":"compute"}`) and `POST /_internal/compute/*`.
+- Requires a non-empty `--compute-secret` (`PRUSIK_COMPUTE_SECRET`); startup fails without it, and incoming compute calls authenticate with constant-time Bearer token checks.
+- Never loads or generates a signing key. Do not provide `PRUSIK_SIGNING_KEY_HEX` to compute instances.
+- Omits public knot routes, embedded SSH, Firehose WebSockets, SQLite knot and repo databases, and background outbox or compaction sweepers.
+- Connects to the object store configured via `--s3-*`, or `<data-dir>/objects` if `--s3-bucket` is unset.
+- Runs as `entrypoint: ["/usr/local/bin/prusik", "compute"]` on Cloudflare Containers and `args: ["compute"]` in [`deploy/cloud-run.yaml`](../deploy/cloud-run.yaml).
 
-## `prusik-ssh-gateway` CLI Flags and Environment Variables
+| Flag | Env Var | Default | Description |
+| --- | --- | --- | --- |
+| `--listen` | `PRUSIK_LISTEN` | `127.0.0.1:5556` | HTTP/1.1 and `h2c` compute listener bind address (`Dockerfile` sets `0.0.0.0:8080`) |
+| `--compute-secret` | `PRUSIK_COMPUTE_SECRET` | Required | Shared Bearer secret authenticating `POST /_internal/compute/*` calls |
+| `--data-dir` | `PRUSIK_DATA_DIR` | `./prusik-data` | Local object store root (`<data-dir>/objects`) when `--s3-bucket` is unset (`Dockerfile` sets `/tmp/prusik-data`) |
+| `--s3-bucket` | `PRUSIK_S3_BUCKET` | — | Enable S3/R2 object storage instead of local filesystem |
+| `--s3-endpoint` | `PRUSIK_S3_ENDPOINT` | — | Custom S3/R2 endpoint URL (e.g. `https://<account>.r2.cloudflarestorage.com`) |
+| `--s3-region` | `PRUSIK_S3_REGION` | `auto` | S3/R2 region |
+| `--s3-access-key-id` | `PRUSIK_S3_ACCESS_KEY_ID` | — | S3/R2 access key ID |
+| `--s3-secret-access-key` | `PRUSIK_S3_SECRET_ACCESS_KEY` | — | S3/R2 secret access key |
+| `--s3-allow-http` | `PRUSIK_S3_ALLOW_HTTP` | `false` | Permit plain HTTP for local S3-compatible endpoints (e.g. MinIO/Garage) |
+| `--max-body-bytes` | `PRUSIK_MAX_BODY_BYTES` | `268435456` | Maximum HTTP request body size (256 MiB) |
+| `--log-json` | `PRUSIK_LOG_JSON` | `false` | Emit structured JSON logs (`Dockerfile` sets `true`) |
 
-`prusik-ssh-gateway` is a stateless Tangled 1.0 SSH gateway binary that bridges SSH Git and LFS sessions to an upstream Knot over HMAC-authenticated HTTPS. Log filtering uses `RUST_LOG` (default: `prusik_ssh_gateway=info,prusik_ssh=info,tower_http=info`).
+## `prusik admin` CLI Flags and Subcommands
+
+`prusik admin` administers any running knot over XRPC, whether deployed on Cloudflare Workers or running via `prusik serve`. All four flags are global and may be passed before or after the subcommand.
+
+| Flag | Env Var | Default | Description |
+| --- | --- | --- | --- |
+| `--service-url` (alias `--url`) | `PRUSIK_SERVICE_URL` | Required | Base URL of the running knot, for example `https://knot.example.com` |
+| `--admin-secret` | `PRUSIK_ADMIN_SECRET` | — | HTTP Basic admin secret (`admin:<secret>`); conflicts with `--token` |
+| `--token` | `PRUSIK_ADMIN_TOKEN` | — | Admin ATProto Service JWT (`Authorization: Bearer <jwt>`); conflicts with `--admin-secret` |
+| `--json` | — | `false` | Print the raw JSON response from the knot |
+
+Available subcommands:
+
+- `prusik admin create-invite-code [--max-uses <N>]` — mints an invite code via `org.tangled.temp.server.createInviteCode` and prints `code`, `url`, and `expiresAt`. Opening the returned `https://<knot>/invite/<code>` URL issues a `302` redirect straight to `https://tangled.org/invite` with `knot=<knot>` and `code=<code>` query parameters.
+- `prusik admin member add <ACCOUNT_DID>` — adds an `org.tangled.knot.member` record via `com.atproto.repo.createRecord`.
+- `prusik admin member remove <ACCOUNT_DID>` — removes an `org.tangled.knot.member` record via `com.atproto.repo.deleteRecord`.
+- `prusik admin user ban <ACCOUNT_DID> [--reason <TEXT>]` — adds an `org.tangled.knot.block` record via `com.atproto.repo.createRecord` and cascades collaborator removal.
+- `prusik admin user unban <ACCOUNT_DID>` — removes an `org.tangled.knot.block` record via `com.atproto.repo.deleteRecord`.
+- `prusik admin repair-handover [REPO_DID]` — calls `org.tangled.temp.server.repairHandover` for one repository DID, or sweeps all pending handovers when `REPO_DID` is omitted.
+
+## `prusik ssh-gateway` CLI Flags and Environment Variables
+
+`prusik ssh-gateway` runs a stateless Tangled 1.0 SSH gateway that bridges SSH Git and LFS sessions to an upstream Knot over HMAC-authenticated HTTPS.
 
 | Flag | Env Var | Default | Description |
 | --- | --- | --- | --- |
 | `--ssh-listen` | `PRUSIK_SSH_LISTEN` | `0.0.0.0:2222` | SSH listener bind address |
 | `--ssh-host-key-pem` | `PRUSIK_SSH_HOST_KEY_PEM` | — | OpenSSH/PEM SSH host private key string (recommended for Fly.io secrets) |
 | `--ssh-host-key-file` | `PRUSIK_SSH_HOST_KEY_FILE` | — | SSH host key file (auto-generates a `0600` Ed25519 key if missing; uses an ephemeral key if neither PEM nor file is set) |
-| `--upstream-url` | `PRUSIK_UPSTREAM_URL` | Required | Upstream Knot base URL (e.g. `https://prusik-edge-containers.<subdomain>.workers.dev` or `https://knot.example.com`) |
+| `--upstream-url` | `PRUSIK_UPSTREAM_URL` | Required | Upstream Knot base URL (e.g. `https://prusik-knot.<subdomain>.workers.dev` or `https://knot.example.com`) |
 | `--ssh-gateway-secret` | `PRUSIK_SSH_GATEWAY_SECRET` | Required | Shared HMAC-SHA256 secret signing `Authorization: PrusikSsh ...` internal requests to `--upstream-url` |
 | `--plc-url` | `PRUSIK_PLC_URL` | `https://plc.directory` | PLC directory base URL for ATProto DID and handle resolution |
 | `--ssh-proxy-protocol-from` | `PRUSIK_SSH_PROXY_PROTOCOL_FROM` | — | Comma-separated trusted proxy IPs or CIDRs permitted to send PROXY protocol v1 headers |
 | `--http-proxy-listen` | `PRUSIK_HTTP_PROXY_LISTEN` | — | Optional Topology B HTTP and WebSocket reverse proxy bind address (e.g. `0.0.0.0:8080`) |
 | `--http-proxy-upstream` | `PRUSIK_HTTP_PROXY_UPSTREAM` | `--upstream-url` | Optional upstream base URL for the Topology B HTTP and WebSocket reverse proxy |
-| `--log-json` | `PRUSIK_LOG_JSON` | `false` | Emit structured JSON logs (`Dockerfile` `ssh-gateway` target sets `true`) |
+| `--log-json` | `PRUSIK_LOG_JSON` | `false` | Emit structured JSON logs (`Dockerfile` sets `true`) |
 
 For Fly.io setup instructions and Topology A vs Topology B routing, see [SSH Gateway on Fly.io](deploy/fly-ssh.md).
 
@@ -116,7 +152,7 @@ Two additional build-time environment variables configure `worker/cloudflare.con
 
 ### Secrets
 
-Prefer atomic secret upload via `pnpm --dir worker exec cf deploy --secrets-file <PATH>` so code and secrets land in one Worker version with no HTTP 500 window. To rotate a single secret later, run `pnpm --dir worker exec cf workers secrets update <NAME> --worker <WORKER> --type secret_text` (where `<WORKER>` is `prusik-edge` or `prusik-edge-containers`).
+Prefer atomic secret upload via `pnpm --dir worker exec cf deploy --secrets-file <PATH>` so code and secrets land in one Worker version with no HTTP 500 window. To rotate a single secret later, run `pnpm --dir worker exec cf workers secrets update <NAME> --worker prusik-knot --type secret_text`.
 
 | Secret | Required | Description |
 | --- | --- | --- |
@@ -126,8 +162,8 @@ Prefer atomic secret upload via `pnpm --dir worker exec cf deploy --secrets-file
 | `PRUSIK_S3_ACCESS_KEY_ID` | `--mode containers`; optional otherwise | R2 S3 access key ID (also enables direct SigV4 presigned URLs for Git LFS in default mode) |
 | `PRUSIK_S3_SECRET_ACCESS_KEY` | `--mode containers`; optional otherwise | R2 S3 secret access key |
 | `PRUSIK_S3_BUCKET` | `--mode containers`; optional otherwise | R2 bucket name (e.g. `prusik-objects`) |
-| `PRUSIK_SSH_GATEWAY_SECRET` | When `prusik-ssh-gateway` is attached | Shared HMAC-SHA256 secret authenticating internal transfer and `/_internal/ssh/repo-access` calls from `prusik-ssh-gateway` |
-| `PRUSIK_LEGACY_ADMIN_SECRET` | Optional | Enables legacy Basic admin/foster routes |
+| `PRUSIK_SSH_GATEWAY_SECRET` | When `prusik ssh-gateway` is attached | Shared HMAC-SHA256 secret authenticating internal transfer and `/_internal/ssh/repo-access` calls from `prusik ssh-gateway` |
+| `PRUSIK_ADMIN_SECRET` | Optional | Enables HTTP Basic admin and foster routes, including `prusik admin --admin-secret` |
 
 ### Optional runtime overrides (`worker/src/env.d.ts`)
 

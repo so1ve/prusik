@@ -4,11 +4,11 @@ This guide deploys `prusik` with Cloudflare Containers (`--mode containers`). Th
 
 What `--mode containers` configures:
 
-- Builds `ComputeContainer` from [`Dockerfile`](../../Dockerfile) as a SQLite Durable Object (`instanceType: "standard-1"`, `maxInstances: 4`, 5-minute idle timeout).
+- Builds `ComputeContainer` from the single [`Dockerfile`](../../Dockerfile) as a SQLite Durable Object (`instanceType: "standard-1"`, `maxInstances: 4`, 5-minute idle timeout).
 - Sets `PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES` to `8388608` (8 MiB).
-- Runs `prusik-server --compute-only` inside each container and omits `PRUSIK_SIGNING_KEY_HEX`.
+- Starts each container with `entrypoint: ["/usr/local/bin/prusik", "compute"]` (health response `{"version":"knot ...","mode":"compute"}`) and omits `PRUSIK_SIGNING_KEY_HEX`.
 
-> **Warning:** `--mode containers` deploys under a separate Worker name (`prusik-edge-containers`), which creates separate `RepoDO`, `RegistryDO`, and `FirehoseDO` Durable Object namespaces against the same R2 bucket. Do not switch an existing `prusik-edge` production deployment to `--mode containers` without migrating Durable Object state.
+> **Note:** Both default mode and `--mode containers` deploy to the same Worker name (`prusik-knot`). Adding `--mode containers` later attaches `ComputeContainer` alongside existing `RepoDO`, `RegistryDO`, and `FirehoseDO` namespaces; removing `--mode containers` from a deployment that already provisioned `ComputeContainer` requires declaring a Durable Object deletion tombstone.
 
 Run all commands below from the repository root.
 
@@ -87,14 +87,14 @@ Passing `--secrets-file` uploads all six secrets atomically with the Worker bund
 `cf v1.4.0` passes `--provenance=false` during Dockerfile builds, which Podman rejects. If you use Podman instead of Docker, build and push the `linux/amd64` image first and set `PRUSIK_CONTAINER_IMAGE_REF` so `cf deploy` skips its internal Dockerfile build:
 
 ```bash
-podman build --platform linux/amd64 -t prusik-compute:v1 -f Dockerfile .
-pnpm --dir worker exec cf containers push -t prusik-compute:v1
-export PRUSIK_CONTAINER_IMAGE_REF="registry.cloudflare.com/${CF_ACCOUNT_ID}/prusik-compute:v1"
+podman build --platform linux/amd64 -t prusik:latest -f Dockerfile .
+pnpm --dir worker exec cf containers push -t prusik:latest
+export PRUSIK_CONTAINER_IMAGE_REF="registry.cloudflare.com/${CF_ACCOUNT_ID}/prusik:latest"
 ```
 
-### Deploy `prusik-edge-containers`
+### Deploy `prusik-knot`
 
-Compile `prusik-wasm` and deploy `prusik-edge-containers` with your secrets file:
+Compile `prusik-wasm` and deploy `prusik-knot` with your secrets file:
 
 ```bash
 devenv shell -- just build-wasm
@@ -103,7 +103,7 @@ pnpm --dir worker exec cf deploy --mode containers \
   --containers-rollout immediate
 ```
 
-Because `pnpm --dir worker exec` runs inside `worker/`, pass `../prusik-data/cf-secrets.json` relative to `worker/`. To rotate a single secret later without redeploying, use `pnpm --dir worker exec cf workers secrets update <NAME> --worker prusik-edge-containers --type secret_text`.
+Because `pnpm --dir worker exec` runs inside `worker/`, pass `../prusik-data/cf-secrets.json` relative to `worker/`. To rotate a single secret later without redeploying, use `pnpm --dir worker exec cf workers secrets update <NAME> --worker prusik-knot --type secret_text`.
 
 ## 5. Verify and register with Tangled
 

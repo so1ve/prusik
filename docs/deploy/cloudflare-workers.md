@@ -1,6 +1,6 @@
 # Deploy on Cloudflare Workers
 
-This guide deploys the default `prusik-edge` Worker on Cloudflare Workers Paid. Git, ATProto, and LFS requests run inside the Worker with SQLite Durable Objects and a Cloudflare R2 bucket.
+This guide deploys the default `prusik-knot` Worker on Cloudflare Workers Paid. Git, ATProto, and LFS requests run inside the Worker with SQLite Durable Objects and a Cloudflare R2 bucket.
 
 Run all commands below from the repository root.
 
@@ -58,11 +58,11 @@ EOF
 chmod 600 prusik-data/cf-secrets.json
 ```
 
-Uploading secrets with `--secrets-file` applies code, domain, and secrets atomically in a single Worker version, avoiding extra Worker versions and the HTTP 500 window before secrets exist. To enable legacy HTTP Basic admin and foster routes, add `"PRUSIK_LEGACY_ADMIN_SECRET"` to the same JSON file.
+Uploading secrets with `--secrets-file` applies code, domain, and secrets atomically in a single Worker version, avoiding extra Worker versions and the HTTP 500 window before secrets exist. To enable HTTP Basic admin and foster routes, including `prusik admin --admin-secret`, add `"PRUSIK_ADMIN_SECRET"` to the same JSON file.
 
 ## 4. Build and deploy
 
-Compile `prusik-wasm`, run a dry-run bundle check, and deploy `prusik-edge` with your secrets file:
+Compile `prusik-wasm`, run a dry-run bundle check, and deploy `prusik-knot` with your secrets file:
 
 ```bash
 devenv shell -- just build-wasm
@@ -115,7 +115,7 @@ Without S3 credentials, Git LFS transfers proxy through the Worker. To issue dir
 }
 ```
 
-Allow a few seconds for a newly created R2 API token to propagate before testing presigned LFS transfers. To rotate one secret later without redeploying, use `pnpm --dir worker exec cf workers secrets update <NAME> --worker prusik-edge --type secret_text`.
+Allow a few seconds for a newly created R2 API token to propagate before testing presigned LFS transfers. To rotate one secret later without redeploying, use `pnpm --dir worker exec cf workers secrets update <NAME> --worker prusik-knot --type secret_text`.
 
 ## Related
 

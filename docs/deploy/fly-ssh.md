@@ -1,6 +1,6 @@
 # Deploy SSH Gateway on Fly.io
 
-This guide deploys the stateless `prusik-ssh-gateway` on Fly.io using the `ssh-gateway` target of [`Dockerfile`](../../Dockerfile) and [`deploy/fly.toml`](../../deploy/fly.toml). It adds Tangled 1.0 SSH access (`git-upload-pack`, `git-receive-pack`, `git-upload-archive`, and SSH `git-lfs-transfer`) in front of a Cloudflare Workers knot.
+This guide deploys stateless `prusik ssh-gateway` on Fly.io using the single [`Dockerfile`](../../Dockerfile) and [`deploy/fly.toml`](../../deploy/fly.toml), which runs `ssh-gateway` via `[processes]`. It adds Tangled 1.0 SSH access (`git-upload-pack`, `git-receive-pack`, `git-upload-archive`, and SSH `git-lfs-transfer`) in front of a Cloudflare Workers knot.
 
 ## When you need this
 
@@ -15,7 +15,7 @@ SSH is optional. If HTTPS and OAuth Git access meet your needs, skip this guide 
 | Aspect | Topology B (default in `deploy/fly.toml`) | Topology A (split hostname) |
 | --- | --- | --- |
 | DNS routing | `knot.example.com` points to Fly.io on ports 22, 80, and 443 | `knot.example.com` stays on Cloudflare; `ssh.knot.example.com` points to Fly.io on port 22 |
-| HTTP and WebSockets | `prusik-ssh-gateway` proxies HTTPS and `subscribeRepos` WebSockets to your Worker origin | Served directly by Cloudflare Workers |
+| HTTP and WebSockets | `prusik ssh-gateway` proxies HTTPS and `subscribeRepos` WebSockets to your Worker origin | Served directly by Cloudflare Workers |
 | Machine idle behavior | `min_machines_running = 1` (`auto_stop_machines = "off"`) to keep Firehose WebSockets open | `min_machines_running = 0` with `auto_stop_machines = "suspend"` for scale-to-zero idle compute |
 | `tangled.org` SSH URLs | Works copy-paste with zero client setup | Requires a `~/.ssh/config` `Host` entry or cloning from `ssh.knot.example.com` |
 
@@ -25,7 +25,7 @@ Run all commands below from the repository root.
 
 ## 1. Prerequisites
 
-- A deployed `prusik` Cloudflare Worker (`prusik-edge` or `prusik-edge-containers`).
+- A deployed `prusik-knot` Cloudflare Worker (default mode or `--mode containers`).
 - `flyctl` (`fly`) installed and authenticated (`fly auth login`).
 - An SSH public key published on your ATProto account in `tangled.org` settings.
 
@@ -35,7 +35,7 @@ Generate a shared HMAC secret and a persistent Ed25519 SSH host key inside git-i
 export PRUSIK_SSH_GATEWAY_SECRET="$(openssl rand -hex 32)"
 
 mkdir -p prusik-data
-ssh-keygen -t ed25519 -N "" -C "prusik-ssh-gateway" -f prusik-data/ssh_host_ed25519
+ssh-keygen -t ed25519 -N "" -C "prusik-ssh" -f prusik-data/ssh_host_ed25519
 chmod 600 prusik-data/ssh_host_ed25519
 ```
 
@@ -50,10 +50,8 @@ Either add `"PRUSIK_SSH_GATEWAY_SECRET"` to `prusik-data/cf-secrets.json` and re
 ```bash
 printf '%s' "${PRUSIK_SSH_GATEWAY_SECRET}" | \
   pnpm --dir worker exec cf workers secrets update PRUSIK_SSH_GATEWAY_SECRET \
-    --worker prusik-edge-containers --type secret_text
+    --worker prusik-knot --type secret_text
 ```
-
-Replace `prusik-edge-containers` with `prusik-edge` if you deployed the default Worker mode.
 
 ## 3. Configure `deploy/fly.toml` and create the app
 
@@ -96,14 +94,14 @@ fly certs add knot.example.com --app your-prusik-ssh-app
 
 Choose `PRUSIK_UPSTREAM_URL` based on your topology:
 
-- **Topology B**: use the Worker's direct origin URL, such as `https://prusik-edge-containers.<subdomain>.workers.dev` or a separate Cloudflare origin domain like `https://origin.knot.example.com` (set `PRUSIK_DOMAINS="origin.knot.example.com"` on the Worker while keeping `PRUSIK_HOSTNAME="knot.example.com"` and `PRUSIK_SERVICE_URL="https://knot.example.com"`). Do not point `PRUSIK_UPSTREAM_URL` at `https://knot.example.com`, or proxied HTTPS requests will loop back to Fly.
+- **Topology B**: use the Worker's direct origin URL, such as `https://prusik-knot.<subdomain>.workers.dev` or a separate Cloudflare origin domain like `https://origin.knot.example.com` (set `PRUSIK_DOMAINS="origin.knot.example.com"` on the Worker while keeping `PRUSIK_HOSTNAME="knot.example.com"` and `PRUSIK_SERVICE_URL="https://knot.example.com"`). Do not point `PRUSIK_UPSTREAM_URL` at `https://knot.example.com`, or proxied HTTPS requests will loop back to Fly.
 - **Topology A**: use `https://knot.example.com`.
 
 Upload the three required Fly secrets and deploy from the repository root:
 
 ```bash
 fly secrets set --app your-prusik-ssh-app \
-  PRUSIK_UPSTREAM_URL="https://prusik-edge-containers.<subdomain>.workers.dev" \
+  PRUSIK_UPSTREAM_URL="https://prusik-knot.<subdomain>.workers.dev" \
   PRUSIK_SSH_GATEWAY_SECRET="${PRUSIK_SSH_GATEWAY_SECRET}" \
   PRUSIK_SSH_HOST_KEY_PEM="$(cat prusik-data/ssh_host_ed25519)"
 
