@@ -1,0 +1,43 @@
+when:
+  - event: ["push", "manual"]
+    branch: ["**"]
+    tag: ["**"]
+
+engine: microvm
+image: nixos
+
+clone:
+  skip: true
+
+dependencies:
+  - git
+  - openssh
+
+environment:
+  GITHUB_REPO: "git@github.com:so1ve/prusik.git"
+
+steps:
+  - name: Mirror branches and tags to GitHub
+    command: |
+      set -euo pipefail
+
+      : "${GITHUB_DEPLOY_KEY:?GITHUB_DEPLOY_KEY secret must be set in repository pipeline settings}"
+
+      key_file="$(mktemp)"
+      known_hosts="$(mktemp)"
+      repo_dir="$(mktemp -d)"
+      cleanup() {
+        rm -rf "$key_file" "$known_hosts" "$repo_dir"
+      }
+      trap cleanup EXIT
+
+      printf '%s\n' "$GITHUB_DEPLOY_KEY" > "$key_file"
+      chmod 600 "$key_file"
+      ssh-keyscan -t ed25519 github.com > "$known_hosts"
+
+      git clone --bare "$TANGLED_REPO_URL" "$repo_dir"
+
+      GIT_SSH_COMMAND="ssh -i $key_file -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$known_hosts" \
+        git -C "$repo_dir" push --prune "$GITHUB_REPO" \
+          '+refs/heads/*:refs/heads/*' \
+          '+refs/tags/*:refs/tags/*'
