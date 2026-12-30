@@ -4,10 +4,8 @@ import {
   resolveComputePoolSize,
   resolveComputeSecret,
 } from "../config.js";
-import { bytesToBase64 } from "../lib/encoding.js";
 import { PortBridgeError, errJson, okJson } from "../lib/errors.js";
 import { assertAllowedOutboundUrl } from "../lib/ssrf.js";
-import { readBoundedBody } from "../lib/streams.js";
 import type { ObjectFormatStr } from "../types.js";
 
 const DEFAULT_COMPUTE_TIMEOUT_MS = 290_000;
@@ -18,7 +16,6 @@ const STREAMING_RECEIVE_PACK_ENDPOINT = "/_internal/compute/receive-pack";
 const COMPUTE_ENDPOINTS: Record<string, string> = {
   ingestHeavyPack: "/_internal/compute/ingest-pack",
   runCompaction: "/_internal/compute/compact",
-  runHeavyRead: "/_internal/compute/read",
   runRemoteSync: "/_internal/compute/remote-sync",
 };
 
@@ -35,7 +32,6 @@ export interface StreamingReceivePackPlanDto {
   object_format: ObjectFormatStr;
   snapshot_key: string;
   limits: PackLimitsDto;
-  max_body_bytes: number;
 }
 
 /**
@@ -55,7 +51,7 @@ export function computePoolShardName(shardKey: string, poolSize: number): string
   return `compute-pool-${hash % boundedPool}`;
 }
 
-export function extractComputeErrorDetails(
+function extractComputeErrorDetails(
   status: number,
   bodyBytes: Uint8Array,
 ): { message: string; limit: number | null } {
@@ -96,7 +92,7 @@ export function extractComputeErrorDetails(
   };
 }
 
-export function mapComputeHttpStatus(status: number, bodyBytes: Uint8Array): Error {
+export function mapComputeHttpStatus(status: number, bodyBytes: Uint8Array): PortBridgeError {
   const { message, limit } = extractComputeErrorDetails(status, bodyBytes);
 
   if (status === 401 || status === 403) {
@@ -120,7 +116,30 @@ export function mapComputeHttpStatus(status: number, bodyBytes: Uint8Array): Err
   if (status === 503 || status === 504) {
     return PortBridgeError.unavailable(message);
   }
-  return new Error(message);
+  return new PortBridgeError("internal", message);
+}
+
+export function computeErrorToHttp(err: PortBridgeError): {
+  status: number;
+  error: string;
+  message: string;
+} {
+  switch (err.code) {
+    case "timeout":
+      return { status: 504, error: "UpstreamUnavailable", message: err.message };
+    case "unavailable":
+    case "unauthorized":
+    case "unsupported":
+      return { status: 503, error: "UpstreamUnavailable", message: err.message };
+    case "too_large":
+      return { status: 413, error: "RequestTooLarge", message: err.message };
+    case "quota_exceeded":
+      return { status: 507, error: "QuotaExceeded", message: err.message };
+    case "invalid_input":
+      return { status: 400, error: "InvalidRequest", message: err.message };
+    default:
+      return { status: 502, error: "UpstreamFailure", message: err.message };
+  }
 }
 
 function joinBaseUrlPath(baseUrl: string, suffixPath: string, allowLoopback: boolean): string {
@@ -249,16 +268,15 @@ export async function handleComputeRpc(
   }
 
   try {
-    let parsedPayload: { repo_did?: string; max_response_bytes?: number } = {};
+    let shardKey = "default";
     try {
-      parsedPayload = JSON.parse(payloadJson) as {
-        repo_did?: string;
-        max_response_bytes?: number;
-      };
+      const parsedPayload = JSON.parse(payloadJson) as { repo_did?: string };
+      if (parsedPayload.repo_did) {
+        shardKey = parsedPayload.repo_did;
+      }
     } catch {
-      // Fall back to defaults; compute endpoint validates full payload.
+      // Fall back to default shard; compute endpoint validates full payload.
     }
-    const shardKey = parsedPayload.repo_did || "default";
     const resp = await postCompute(
       env,
       endpointPath,
@@ -268,18 +286,7 @@ export async function handleComputeRpc(
     );
 
     if (!resp.ok) {
-      const errBytes = new Uint8Array(await resp.arrayBuffer());
-      return errJson(mapComputeHttpStatus(resp.status, errBytes));
-    }
-
-    if (method === "runHeavyRead") {
-      const rawMax = parsedPayload.max_response_bytes;
-      const maxBytes =
-        typeof rawMax === "number" && Number.isFinite(rawMax) && rawMax >= 0
-          ? Math.floor(rawMax)
-          : null;
-      const bytes = await readBoundedBody(resp.headers, resp.body, maxBytes);
-      return okJson({ body_b64: bytesToBase64(bytes) });
+      return errJson(mapComputeHttpStatus(resp.status, await resp.bytes()));
     }
 
     const bodyText = await resp.text();

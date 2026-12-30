@@ -1,5 +1,3 @@
-use std::fmt::Write;
-
 use crate::error::GitError;
 
 const MAX_COMBINE_DEPTH: usize = 8;
@@ -14,10 +12,8 @@ pub enum FetchFilter {
     None,
     /// `blob:none` — omit all blobs.
     BlobNone,
-    /// `tree:0` — omit all trees and blobs (commits and tags only).
-    TreeZero,
     /// `tree:<depth>` — omit trees and blobs at depth `>= depth` (commit root
-    /// tree is depth 0).
+    /// tree is depth 0; `tree:0` omits all trees and blobs).
     TreeDepth(u32),
     /// `blob:limit=<N>` — omit blobs with uncompressed size `>= N` bytes.
     BlobLimit(u64),
@@ -42,10 +38,6 @@ impl NormalizedFilter {
         blob_limit: None,
         tree_depth: None,
     };
-
-    pub const fn is_none(self) -> bool {
-        self.blob_limit.is_none() && self.tree_depth.is_none()
-    }
 
     pub const fn excludes_all_blobs(self) -> bool {
         matches!(self.blob_limit, Some(0))
@@ -94,10 +86,6 @@ impl FetchFilter {
                 blob_limit: Some(0),
                 tree_depth: None,
             },
-            Self::TreeZero => NormalizedFilter {
-                blob_limit: None,
-                tree_depth: Some(0),
-            },
             Self::TreeDepth(depth) => NormalizedFilter {
                 blob_limit: None,
                 tree_depth: Some(*depth),
@@ -109,33 +97,6 @@ impl FetchFilter {
             Self::Combine(parts) => parts.iter().fold(NormalizedFilter::NONE, |acc, part| {
                 acc.intersect(part.normalize())
             }),
-        }
-    }
-
-    pub fn is_none(&self) -> bool {
-        self.normalize().is_none()
-    }
-
-    /// Encodes this filter as a Git wire filter spec string, or `None` for
-    /// [`FetchFilter::None`].
-    pub fn to_wire_string(&self) -> Option<String> {
-        match self {
-            Self::None => None,
-            Self::BlobNone => Some("blob:none".to_string()),
-            Self::TreeZero => Some("tree:0".to_string()),
-            Self::TreeDepth(d) => Some(format!("tree:{d}")),
-            Self::BlobLimit(n) => Some(format!("blob:limit={n}")),
-            Self::Combine(parts) => {
-                let encoded: Vec<String> = parts
-                    .iter()
-                    .filter_map(|p| p.to_wire_string().map(|s| percent_encode_subspec(&s)))
-                    .collect();
-                if encoded.is_empty() {
-                    None
-                } else {
-                    Some(format!("combine:{}", encoded.join("+")))
-                }
-            }
         }
     }
 }
@@ -156,11 +117,7 @@ fn parse_with_depth(spec: &str, depth_budget: usize) -> Result<FetchFilter, GitE
         let depth: u32 = rest
             .parse()
             .map_err(|_| GitError::Protocol(format!("invalid tree filter depth: {spec}")))?;
-        return Ok(if depth == 0 {
-            FetchFilter::TreeZero
-        } else {
-            FetchFilter::TreeDepth(depth)
-        });
+        return Ok(FetchFilter::TreeDepth(depth));
     }
     if let Some(rest) = spec.strip_prefix("combine:") {
         if depth_budget == 0 {
@@ -236,16 +193,4 @@ fn percent_decode(input: &str) -> Result<String, GitError> {
     }
     String::from_utf8(out)
         .map_err(|_| GitError::Protocol(format!("non-UTF-8 filter after percent-decode: {input}")))
-}
-
-fn percent_encode_subspec(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.bytes() {
-        if byte == b'%' || byte == b'+' {
-            let _ = write!(out, "%{byte:02x}");
-        } else {
-            out.push(byte as char);
-        }
-    }
-    out
 }

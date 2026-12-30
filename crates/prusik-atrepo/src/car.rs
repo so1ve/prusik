@@ -4,14 +4,21 @@ use std::io::Cursor;
 use cid::Cid;
 use ipld_core::ipld::Ipld;
 use prusik_ports::StoredRecord;
+use serde::Deserialize;
 
-use crate::{AtrepoError, decode, encode, map};
+use crate::{AtrepoError, encode, map};
 
 /// Decoded CAR v1 archive header roots and `(Cid, raw_block_bytes)` blocks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedCar {
     pub roots: Vec<Cid>,
     pub blocks: Vec<(Cid, Vec<u8>)>,
+}
+
+#[derive(Deserialize)]
+struct CarHeader {
+    version: u64,
+    roots: Vec<Cid>,
 }
 
 fn write_varint(value: u64, out: &mut Vec<u8>) {
@@ -38,16 +45,13 @@ fn read_varint(input: &[u8], offset: &mut usize) -> Result<u64, AtrepoError> {
     Ok(value)
 }
 
-/// Encodes a CAR v1 archive with one or more roots and deduplicated blocks.
-pub fn encode_car<'a>(
-    roots: &[Cid],
+/// Encodes a single-root CAR v1 archive with deduplicated blocks.
+pub fn car<'a>(
+    root: Cid,
     blocks: impl IntoIterator<Item = (&'a Cid, &'a [u8])>,
 ) -> Result<Vec<u8>, AtrepoError> {
     let header = encode(&map([
-        (
-            "roots",
-            Ipld::List(roots.iter().copied().map(Ipld::Link).collect()),
-        ),
+        ("roots", Ipld::List(vec![Ipld::Link(root)])),
         ("version", Ipld::Integer(1)),
     ]))?;
     let mut out = Vec::new();
@@ -65,14 +69,6 @@ pub fn encode_car<'a>(
         out.extend_from_slice(data);
     }
     Ok(out)
-}
-
-/// Encodes a single-root CAR v1 archive.
-pub fn car<'a>(
-    root: Cid,
-    blocks: impl IntoIterator<Item = (&'a Cid, &'a [u8])>,
-) -> Result<Vec<u8>, AtrepoError> {
-    encode_car(&[root], blocks)
 }
 
 /// Exports a repository's signed commit, MST nodes (full tree or single-path
@@ -131,31 +127,14 @@ pub fn decode_car(bytes: &[u8]) -> Result<DecodedCar, AtrepoError> {
         .checked_add(header_len)
         .filter(|&end| end <= bytes.len())
         .ok_or_else(|| AtrepoError::Car("truncated CAR header".into()))?;
-    let Ipld::Map(header) = decode(&bytes[offset..header_end])? else {
-        return Err(AtrepoError::Car("CAR header is not a CBOR map".into()));
-    };
+    let header: CarHeader = serde_ipld_dagcbor::from_slice(&bytes[offset..header_end])
+        .map_err(|e| AtrepoError::Car(format!("invalid CAR header: {e}")))?;
     offset = header_end;
 
-    match header.get("version") {
-        Some(Ipld::Integer(1)) => {}
-        _ => {
-            return Err(AtrepoError::Car(
-                "unsupported CAR version (expected 1)".into(),
-            ));
-        }
-    }
-    let Ipld::List(root_values) = header
-        .get("roots")
-        .ok_or_else(|| AtrepoError::Car("CAR header missing 'roots'".into()))?
-    else {
-        return Err(AtrepoError::Car("CAR header 'roots' is not a list".into()));
-    };
-    let mut roots = Vec::with_capacity(root_values.len());
-    for item in root_values {
-        match item {
-            Ipld::Link(c) => roots.push(*c),
-            _ => return Err(AtrepoError::Car("CAR root entry is not a CID link".into())),
-        }
+    if header.version != 1 {
+        return Err(AtrepoError::Car(
+            "unsupported CAR version (expected 1)".into(),
+        ));
     }
 
     let mut blocks = Vec::new();
@@ -175,20 +154,24 @@ pub fn decode_car(bytes: &[u8]) -> Result<DecodedCar, AtrepoError> {
         offset = section_end;
     }
 
-    Ok(DecodedCar { roots, blocks })
+    Ok(DecodedCar {
+        roots: header.roots,
+        blocks,
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use prusik_types::dag_cbor_cid;
+
     use super::*;
-    use crate::cid_of;
 
     #[test]
     fn car_v1_round_trips_and_deduplicates_blocks() {
         let b1 = encode(&Ipld::String("block-one".into())).unwrap();
-        let c1 = cid_of(&b1);
+        let c1 = dag_cbor_cid(&b1);
         let b2 = encode(&Ipld::String("block-two".into())).unwrap();
-        let c2 = cid_of(&b2);
+        let c2 = dag_cbor_cid(&b2);
 
         let bytes = car(
             c1,
@@ -209,7 +192,7 @@ mod tests {
         use prusik_types::{RecordBody, RecordCollection, RecordRkey};
 
         let commit_bytes = encode(&Ipld::String("commit".into())).unwrap();
-        let root_cid = cid_of(&commit_bytes);
+        let root_cid = dag_cbor_cid(&commit_bytes);
         let b1 = RecordBody::from_cbor(&"first").unwrap();
         let b2 = RecordBody::from_cbor(&"second").unwrap();
         let records = vec![
@@ -248,30 +231,9 @@ mod tests {
     }
 
     #[test]
-    fn decode_car_rejects_non_canonical_overlong_varints() {
-        // Non-canonical zero length (`0x80 0x00`) in CAR header length prefix.
-        let err = decode_car(&[0x80, 0x00]).unwrap_err();
-        assert!(matches!(err, AtrepoError::Car(_)));
-
-        // Non-canonical varint (`0x81 0x00` encoding 1) in block section
-        // prefix.
-        let b1 = encode(&Ipld::String("block".into())).unwrap();
-        let c1 = cid_of(&b1);
-        let mut valid = car(c1, [(&c1, b1.as_slice())]).unwrap();
-        // Truncate right after valid header and append an overlong section
-        // length.
-        let mut off = 0;
-        let hdr_len = read_varint(&valid, &mut off).unwrap() as usize;
-        valid.truncate(off + hdr_len);
-        valid.extend_from_slice(&[0x80, 0x00]);
-        let err = decode_car(&valid).unwrap_err();
-        assert!(matches!(err, AtrepoError::Car(_)));
-    }
-
-    #[test]
     fn decode_car_rejects_every_truncation_and_malformed_header_without_panicking() {
         let b1 = encode(&Ipld::String("block-one".into())).unwrap();
-        let c1 = cid_of(&b1);
+        let c1 = dag_cbor_cid(&b1);
         let valid = car(c1, [(&c1, b1.as_slice())]).unwrap();
         let mut hdr_end = 0;
         let hdr_len = read_varint(&valid, &mut hdr_end).unwrap() as usize;
@@ -293,6 +255,19 @@ mod tests {
                 );
             }
         }
+
+        // Non-canonical overlong varints in header length and block section
+        // length.
+        assert!(matches!(
+            decode_car(&[0x80, 0x00]),
+            Err(AtrepoError::Car(_))
+        ));
+        let mut overlong_section = valid[..hdr_end].to_vec();
+        overlong_section.extend_from_slice(&[0x80, 0x00]);
+        assert!(matches!(
+            decode_car(&overlong_section),
+            Err(AtrepoError::Car(_))
+        ));
 
         // Non-map CBOR header.
         let non_map = encode(&Ipld::Integer(1)).unwrap();

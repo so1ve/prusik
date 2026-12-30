@@ -1,22 +1,19 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use bytes::Bytes;
-use http::{HeaderMap, Method, StatusCode};
+use http::{HeaderMap, StatusCode};
 use prusik_ports::{BoxFuture, HttpClient, HttpRequest, HttpResponse, PortError};
 use serde_json::{Value, json};
 
-/// Programmable interceptor callback for [`MockHttpClient`].
-pub type MockHttpHandler =
+type MockHttpHandler =
     Box<dyn Fn(&HttpRequest) -> Option<Result<HttpResponse, PortError>> + Send + Sync>;
 
-/// Programmable in-memory [`HttpClient`] with route table, custom handler,
-/// DID document registry, PDS declaration lookup, and request recording.
+/// Programmable in-memory [`HttpClient`] with custom handler, DID document
+/// registry, and request recording.
 #[derive(Default)]
 pub struct MockHttpClient {
-    routes: Mutex<HashMap<(Method, String), HttpResponse>>,
     did_docs: Mutex<HashMap<String, Vec<u8>>>,
-    pds_declarations: Mutex<HashSet<String>>,
     recorded: Mutex<Vec<HttpRequest>>,
     handler: Mutex<Option<MockHttpHandler>>,
 }
@@ -36,9 +33,9 @@ impl MockHttpClient {
         client
     }
 
-    /// Installs an optional request interceptor that runs before route and DID
-    /// document lookups. Returning `None` falls through to the built-in
-    /// lookup tables.
+    /// Installs an optional request interceptor that runs before DID document
+    /// lookups. Returning `None` falls through to the registered DID document
+    /// table.
     pub fn set_handler(
         &self,
         handler: impl Fn(&HttpRequest) -> Option<Result<HttpResponse, PortError>>
@@ -47,18 +44,6 @@ impl MockHttpClient {
         + 'static,
     ) {
         *self.handler.lock().unwrap() = Some(Box::new(handler));
-    }
-
-    pub fn clear_handler(&self) {
-        *self.handler.lock().unwrap() = None;
-    }
-
-    /// Registers a static response for an exact `(method, path)` pair.
-    pub fn route(&self, method: Method, path: impl Into<String>, response: HttpResponse) {
-        self.routes
-            .lock()
-            .unwrap()
-            .insert((method, path.into()), response);
     }
 
     /// Registers a raw JSON DID document for `did` (served at `/{did}` and
@@ -107,14 +92,6 @@ impl MockHttpClient {
         self.register_did_doc(did, doc);
     }
 
-    pub fn add_pds_declaration(&self, url: impl Into<String>) {
-        self.pds_declarations.lock().unwrap().insert(url.into());
-    }
-
-    pub fn remove_pds_declaration(&self, url: &str) {
-        self.pds_declarations.lock().unwrap().remove(url);
-    }
-
     /// Resolves a registered DID document for `req`, matching either `/{did}`
     /// or `did:web:<host>/.well-known/did.json`.
     pub fn resolve_did_doc(&self, req: &HttpRequest) -> Option<HttpResponse> {
@@ -153,39 +130,8 @@ impl HttpClient for MockHttpClient {
             return Box::pin(async move { res });
         }
 
-        let path = req.url.path().to_owned();
-        if let Some(resp) = self
-            .routes
-            .lock()
-            .unwrap()
-            .get(&(req.method.clone(), path.clone()))
-            .cloned()
-        {
-            return Box::pin(async move { Ok(resp) });
-        }
-
         if let Some(resp) = self.resolve_did_doc(&req) {
             return Box::pin(async move { Ok(resp) });
-        }
-
-        if path == "/xrpc/com.atproto.repo.getRecord" {
-            let exists = self
-                .pds_declarations
-                .lock()
-                .unwrap()
-                .contains(req.url.as_str());
-            let status = if exists {
-                StatusCode::OK
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            return Box::pin(async move {
-                Ok(HttpResponse {
-                    status,
-                    headers: HeaderMap::new(),
-                    body: Bytes::from_static(b"{}"),
-                })
-            });
         }
 
         Box::pin(async {

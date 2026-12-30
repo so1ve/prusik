@@ -20,11 +20,7 @@ class ContainerUnavailableError extends Error {
   }
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-export async function waitForContainerReady(
+async function waitForContainerReady(
   port: Fetcher,
   attempts = STARTUP_POLL_ATTEMPTS,
   delayMs = STARTUP_POLL_DELAY_MS,
@@ -40,21 +36,10 @@ export async function waitForContainerReady(
       // Container listener is still starting up.
     }
     if (delayMs > 0) {
-      await sleep(delayMs);
+      await scheduler.wait(delayMs);
     }
   }
   return false;
-}
-
-function forwardIfPresent(
-  vars: Record<string, string>,
-  key: string,
-  value: string | undefined,
-): void {
-  const trimmed = value?.trim();
-  if (trimmed && trimmed.length > 0) {
-    vars[key] = trimmed;
-  }
 }
 
 export function buildContainerEnv(env: Env): Record<string, string> {
@@ -72,13 +57,13 @@ export function buildContainerEnv(env: Env): Record<string, string> {
     );
   }
 
-  const vars: Record<string, string> = {
+  // Only pass variables read by `prusik compute` (`ComputeArgs` + `StorageArgs`).
+  // Intentionally omit PRUSIK_SIGNING_KEY_HEX: `prusik compute` never signs ATProto
+  // commits or Service JWTs.
+  return {
     PRUSIK_LISTEN: `0.0.0.0:${CONTAINER_PORT}`,
-    PRUSIK_HOSTNAME: env.PRUSIK_HOSTNAME,
-    PRUSIK_SERVICE_URL: env.PRUSIK_SERVICE_URL,
     PRUSIK_DATA_DIR: "/tmp/prusik-data",
     PRUSIK_LOG_JSON: "true",
-    PRUSIK_OBJECT_FORMAT: env.PRUSIK_OBJECT_FORMAT?.trim() || "sha1",
     PRUSIK_COMPUTE_SECRET: computeSecret,
     PRUSIK_S3_BUCKET: r2Creds.bucketName,
     PRUSIK_S3_ENDPOINT: `https://${r2Creds.accountId}.r2.cloudflarestorage.com`,
@@ -86,37 +71,12 @@ export function buildContainerEnv(env: Env): Record<string, string> {
     PRUSIK_S3_ACCESS_KEY_ID: r2Creds.accessKeyId,
     PRUSIK_S3_SECRET_ACCESS_KEY: r2Creds.secretAccessKey,
   };
-
-  // Intentionally omit PRUSIK_SIGNING_KEY_HEX: `prusik compute` never signs ATProto
-  // commits or Service JWTs.
-  forwardIfPresent(vars, "PRUSIK_PLC_URL", env.PRUSIK_PLC_URL);
-  forwardIfPresent(vars, "PRUSIK_ADMINS", env.PRUSIK_ADMINS);
-  forwardIfPresent(vars, "PRUSIK_TRUSTED_INDEXERS", env.PRUSIK_TRUSTED_INDEXERS);
-  forwardIfPresent(vars, "PRUSIK_QUOTA_REPO_BYTES", env.PRUSIK_QUOTA_REPO_BYTES);
-  forwardIfPresent(vars, "PRUSIK_QUOTA_OWNER_BYTES", env.PRUSIK_QUOTA_OWNER_BYTES);
-  forwardIfPresent(
-    vars,
-    "PRUSIK_COMPACTION_MIN_L0_PACKS",
-    env.PRUSIK_COMPACTION_MIN_L0_PACKS,
-  );
-  forwardIfPresent(
-    vars,
-    "PRUSIK_COMPACTION_MAX_L0_BYTES",
-    env.PRUSIK_COMPACTION_MAX_L0_BYTES,
-  );
-  forwardIfPresent(
-    vars,
-    "PRUSIK_COMPACTION_RETIRE_GRACE_SECS",
-    env.PRUSIK_COMPACTION_RETIRE_GRACE_SECS,
-  );
-
-  return vars;
 }
 
 /**
  * Scale-to-zero Cloudflare Container Durable Object hosting `prusik compute`
- * on TCP port 8080 for heavy Git pack ingestion, LSM compaction, remote sync,
- * and compute-offloaded reads.
+ * on TCP port 8080 for heavy Git pack ingestion, streaming receive-pack, LSM
+ * compaction, and remote sync.
  *
  * Uses the native Workers `ctx.container` runtime API (zero external npm
  * runtime dependency) so default mode and Miniflare tests stay 100% functional
@@ -124,23 +84,33 @@ export function buildContainerEnv(env: Env): Record<string, string> {
  * `cloudflare.config.ts`) on Workers Paid plans with Containers enabled.
  */
 export class ComputeContainer extends DurableObject<Env> {
+  private readyPromise: Promise<void> | null = null;
+
   private async ensureReady(container: Container): Promise<Fetcher> {
     const port = container.getTcpPort(CONTAINER_PORT);
     if (!container.running) {
-      container.start({
-        entrypoint: ["/usr/local/bin/prusik", "compute"],
-        env: buildContainerEnv(this.env),
-        enableInternet: true,
-      });
+      this.readyPromise ??= (async () => {
+        container.start({
+          entrypoint: ["/usr/local/bin/prusik", "compute"],
+          env: buildContainerEnv(this.env),
+          enableInternet: true,
+        });
 
-      // Wait briefly for `prusik compute` to bind `:8080` before streaming the
-      // caller's request body so cold-start POST payloads are not lost.
-      const ready = await waitForContainerReady(port);
-      if (!ready) {
-        throw new ContainerUnavailableError(
-          `compute container failed to become ready on /xrpc/_health after ${STARTUP_POLL_ATTEMPTS} attempts`,
-        );
-      }
+        // Wait briefly for `prusik compute` to bind `:8080` before streaming the
+        // caller's request body so cold-start POST payloads are not lost.
+        const ready = await waitForContainerReady(port);
+        if (!ready) {
+          throw new ContainerUnavailableError(
+            `compute container failed to become ready on /xrpc/_health after ${STARTUP_POLL_ATTEMPTS} attempts`,
+          );
+        }
+      })().finally(() => {
+        this.readyPromise = null;
+      });
+    }
+
+    if (this.readyPromise !== null) {
+      await this.readyPromise;
     }
 
     await container.setInactivityTimeout(DEFAULT_SLEEP_AFTER_MS);

@@ -1,5 +1,4 @@
 import { buildKnotConfig } from "../../config.js";
-import { bytesToBase64, fromSqlBlob } from "../../lib/encoding.js";
 import type { RpcEnvelope } from "../../lib/errors.js";
 import { createHostBridge } from "../../runtime/bridge.js";
 import { wasmRunRepoCompaction } from "../../runtime/wasm.js";
@@ -117,7 +116,7 @@ export async function runRepoAlarm(
           JSON.stringify({
             repo_did: meta.did,
             rev: entry.rev,
-            frame_b64: bytesToBase64(fromSqlBlob(entry.frame)),
+            frame_b64: new Uint8Array(entry.frame).toBase64(),
           }),
         );
         const parsed = JSON.parse(respRaw) as RpcEnvelope<number>;
@@ -225,6 +224,7 @@ export async function runRepoAlarm(
     .toArray();
 
   if (retiredPacks.length > 0) {
+    const packIdsJson = JSON.stringify(retiredPacks.map((p) => p.pack_id));
     const remoteKeys = retiredPacks
       .filter((p) => p.inline_bytes === null)
       .map((p) => packObjectKey(meta.did, p.pack_id));
@@ -234,27 +234,27 @@ export async function runRepoAlarm(
         await env.OBJECTS.delete(remoteKeys);
       }
       storage.transactionSync(() => {
-        for (const pack of retiredPacks) {
-          const cursor = storage.sql.exec(
-            "DELETE FROM git_packs WHERE pack_id = ? AND state = 'retiring'",
-            pack.pack_id,
+        const deletedIds = storage.sql
+          .exec<{ pack_id: string }>(
+            "DELETE FROM git_packs WHERE pack_id IN (SELECT value FROM json_each(?)) AND state = 'retiring' RETURNING pack_id",
+            packIdsJson,
+          )
+          .toArray()
+          .map((r) => r.pack_id);
+        if (deletedIds.length > 0) {
+          storage.sql.exec(
+            "DELETE FROM git_objects WHERE pack_id IN (SELECT value FROM json_each(?))",
+            JSON.stringify(deletedIds),
           );
-          if (cursor.rowsWritten > 0) {
-            storage.sql.exec("DELETE FROM git_objects WHERE pack_id = ?", pack.pack_id);
-          }
         }
       });
     } catch (err) {
       const retryAt = now + RETIRED_PACK_RETRY_BACKOFF_SECS;
-      storage.transactionSync(() => {
-        for (const pack of retiredPacks) {
-          storage.sql.exec(
-            "UPDATE git_packs SET retiring_at = ? WHERE pack_id = ? AND state = 'retiring'",
-            retryAt,
-            pack.pack_id,
-          );
-        }
-      });
+      storage.sql.exec(
+        "UPDATE git_packs SET retiring_at = ? WHERE pack_id IN (SELECT value FROM json_each(?)) AND state = 'retiring'",
+        retryAt,
+        packIdsJson,
+      );
       console.error(
         JSON.stringify({
           event: "repo_do_pack_gc_failed",

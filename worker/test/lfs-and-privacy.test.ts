@@ -1,8 +1,6 @@
-import { SELF } from "cloudflare:test";
+import { SELF, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { OutboxEntryDto } from "../src/do/repo/atproto-store.js";
-import { bytesToHex } from "../src/lib/encoding.js";
 import {
   TEST_BASE,
   TEST_KNOT_DID,
@@ -11,8 +9,8 @@ import {
   createRepoAndPush,
   createTestAccount,
   fetchWithEnv,
+  firehoseLatestSeq,
   installMockPlc,
-  parseEnvelope,
   postSignedXrpc,
   sha256,
   type TestAccount,
@@ -40,9 +38,7 @@ describe("Private Repo Zero-Leak, Existence Oracle Closure, and Git LFS", () => 
   });
 
   it("enforces zero firehose leaks and closes 401/404 existence oracle for private repos", async () => {
-    const firehose = env.FIREHOSE_DO.getByName("global");
-    const seqBefore = (JSON.parse(await firehose.firehoseRpc("latestSeq", "{}")) as { ok: number })
-      .ok;
+    const seqBefore = await firehoseLatestSeq();
 
     // Create private repository and push initial commit
     const { repoDid: privDid } = await createRepoAndPush(alice, {
@@ -70,16 +66,16 @@ describe("Private Repo Zero-Leak, Existence Oracle Closure, and Git LFS", () => 
     expect(ticketResp.status).toBe(200);
 
     // ZERO Firehose frames emitted for private repo!
-    const seqAfter = (JSON.parse(await firehose.firehoseRpc("latestSeq", "{}")) as { ok: number })
-      .ok;
-    expect(seqAfter).toBe(seqBefore);
+    expect(await firehoseLatestSeq()).toBe(seqBefore);
 
-    // Public outboxPending on private RepoDO is strictly empty
+    // Public outbox rows on private RepoDO are strictly empty
     const repoStub = env.REPO_DO.getByName(privDid);
-    const pending = parseEnvelope<OutboxEntryDto[]>(
-      await repoStub.rpc("outboxPending", JSON.stringify({ limit: 50 })),
+    const publicOutboxCount = await runInDurableObject(repoStub, (_instance, state) =>
+      state.storage.sql
+        .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM outbox WHERE visibility = 'public'")
+        .one().cnt,
     );
-    expect(pending).toEqual({ ok: [] });
+    expect(publicOutboxCount).toBe(0);
 
     // sync.listRepos omits private repo
     const listReposResp = await SELF.fetch(`${TEST_BASE}/xrpc/com.atproto.sync.listRepos`);
@@ -145,7 +141,7 @@ describe("Private Repo Zero-Leak, Existence Oracle Closure, and Git LFS", () => 
     const { did: repoDid } = await createRepo(alice, { name: "lfs-repo" });
 
     const lfsPayload = TEXT_ENCODER.encode("large binary asset content for git lfs testing");
-    const lfsOid = bytesToHex(await sha256(lfsPayload));
+    const lfsOid = (await sha256(lfsPayload)).toHex();
 
     // 1. Knot-hosted fallback (no R2 S3 presign secrets set)
     const upTok = await alice.mintJwt(repoDid, "org.tangled.git.receivePack");

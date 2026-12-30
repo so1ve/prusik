@@ -13,17 +13,16 @@ mod mst;
 
 use std::collections::BTreeMap;
 
-pub use car::{DecodedCar, car, decode_car, encode_car, export_repo_car};
+pub use car::{DecodedCar, car, decode_car, export_repo_car};
 pub use cid::Cid;
-pub use commit::{Committed, SignedCommit, commit_records, diff, sign_commit};
+pub use commit::{Committed, SignedCommit, commit_records, diff};
 pub use frame::{
     DecodedFrame, FrameOp, OpAction, PushEventEdit, account_frame, commit_frame, decode_frame,
     error_frame, identity_frame, info_frame, push_event_frame, sync_frame,
 };
 pub use ipld_core::ipld::Ipld;
 pub use json::{ipld_to_json, json_to_ipld};
-pub use mst::{MAX_MST_DEPTH, MAX_MST_KEY_BYTES, Tree, build, layer, proof, read_tree};
-pub use prusik_types::dag_cbor_cid as cid_of;
+pub use mst::{Tree, build, read_tree};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AtrepoError {
@@ -62,4 +61,32 @@ pub(crate) fn map<const N: usize>(entries: [(&str, Ipld); N]) -> Ipld {
 
 pub(crate) fn link(cid: Option<Cid>) -> Ipld {
     cid.map(Ipld::Link).unwrap_or(Ipld::Null)
+}
+
+#[cfg(test)]
+pub(crate) struct TestSigner(k256::ecdsa::SigningKey);
+
+#[cfg(test)]
+impl TestSigner {
+    pub(crate) fn new(seed: u8) -> Self {
+        Self(k256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap())
+    }
+}
+
+#[cfg(test)]
+impl prusik_ports::Signer for TestSigner {
+    fn sign_secp256k1(&self, message: &[u8]) -> Result<[u8; 64], prusik_ports::PortError> {
+        use k256::ecdsa::signature::Signer as _;
+        let sig: k256::ecdsa::Signature = self.0.sign(message);
+        Ok(sig.normalize_s().to_bytes().into())
+    }
+
+    fn public_key_compressed(&self) -> [u8; 33] {
+        self.0
+            .verifying_key()
+            .to_sec1_point(true)
+            .as_bytes()
+            .try_into()
+            .unwrap()
+    }
 }

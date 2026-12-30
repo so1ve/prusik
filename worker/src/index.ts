@@ -14,7 +14,11 @@ import {
   readBoundedOrSpillStream,
 } from "./lib/streams.js";
 import { createHostBridge, type HostBridge } from "./runtime/bridge.js";
-import { dispatchStreamingReceivePack, extractComputeErrorDetails } from "./runtime/offload.js";
+import {
+  computeErrorToHttp,
+  dispatchStreamingReceivePack,
+  mapComputeHttpStatus,
+} from "./runtime/offload.js";
 import { handleNotifyQueue, type SpaceNotifyQueueMessage } from "./runtime/queue.js";
 import {
   parse_firehose_cursor,
@@ -37,6 +41,11 @@ interface R2StreamSpec {
   key: string;
   offset?: number;
   length?: number;
+}
+
+interface RouteBodyPolicy {
+  limitBytes: number;
+  isReceivePack: boolean;
 }
 
 export const MAX_DEFAULT_BODY_BYTES = 4 * 1024 * 1024;
@@ -81,83 +90,57 @@ function decodePathSegments(pathname: string): string[] | null {
   }
 }
 
-export function isReceivePackRoute(pathname: string): boolean {
-  const segs = decodePathSegments(pathname);
-  if (!segs || (segs.length !== 2 && segs.length !== 3)) {
-    return false;
-  }
-  return (
-    (segs.length === 2 && Boolean(segs[0]) && segs[1] === "git-receive-pack") ||
-    (segs.length === 3 && Boolean(segs[0]) && Boolean(segs[1]) && segs[2] === "git-receive-pack")
-  );
-}
-
 /**
- * Returns the pre-route Worker body cap for `(method, pathname)`:
+ * Single-pass route classifier returning the pre-route Worker body cap and
+ * whether the request targets `git-receive-pack`:
  * - 64 MiB for `git-receive-pack`, `git-upload-pack`, LFS object `PUT`,
  *   `com.atproto.repo.uploadBlob`, and `org.tangled.temp.server.uploadBlob`
  * - 4 MiB for all ordinary XRPC/JSON routes.
  */
-export function requestBodyLimitBytes(method: string, pathname: string): number {
+export function classifyRequestBodyRoute(method: string, pathname: string): RouteBodyPolicy {
   const upper = method.toUpperCase();
   if (
     upper === "POST" &&
     (pathname === "/xrpc/com.atproto.repo.uploadBlob" ||
       pathname === "/xrpc/org.tangled.temp.server.uploadBlob")
   ) {
-    return MAX_LARGE_BODY_BYTES;
+    return { limitBytes: MAX_LARGE_BODY_BYTES, isReceivePack: false };
   }
 
   const segs = decodePathSegments(pathname);
   if (!segs) {
-    return MAX_DEFAULT_BODY_BYTES;
+    return { limitBytes: MAX_DEFAULT_BODY_BYTES, isReceivePack: false };
   }
 
-  if (upper === "POST") {
-    const last = segs.at(-1);
-    if (
-      (segs.length === 2 &&
-        Boolean(segs[0]) &&
-        (last === "git-receive-pack" || last === "git-upload-pack")) ||
-      (segs.length === 3 &&
-        Boolean(segs[0]) &&
-        Boolean(segs[1]) &&
-        (last === "git-receive-pack" || last === "git-upload-pack"))
-    ) {
-      return MAX_LARGE_BODY_BYTES;
+  if (upper === "POST" && (segs.length === 2 || segs.length === 3)) {
+    const hasRepoPrefix = segs.slice(0, -1).every(Boolean);
+    const action = segs.at(-1);
+    if (hasRepoPrefix && action === "git-receive-pack") {
+      return { limitBytes: MAX_LARGE_BODY_BYTES, isReceivePack: true };
+    }
+    if (hasRepoPrefix && action === "git-upload-pack") {
+      return { limitBytes: MAX_LARGE_BODY_BYTES, isReceivePack: false };
     }
   }
 
-  if (upper === "PUT") {
+  if (upper === "PUT" && (segs.length === 5 || segs.length === 6)) {
+    const repoSegCount = segs.length - 4;
     if (
-      (segs.length === 5 &&
-        Boolean(segs[0]) &&
-        segs[1] === "info" &&
-        segs[2] === "lfs" &&
-        segs[3] === "objects" &&
-        Boolean(segs[4])) ||
-      (segs.length === 6 &&
-        Boolean(segs[0]) &&
-        Boolean(segs[1]) &&
-        segs[2] === "info" &&
-        segs[3] === "lfs" &&
-        segs[4] === "objects" &&
-        Boolean(segs[5]))
+      segs.slice(0, repoSegCount).every(Boolean) &&
+      segs[repoSegCount] === "info" &&
+      segs[repoSegCount + 1] === "lfs" &&
+      segs[repoSegCount + 2] === "objects" &&
+      Boolean(segs[repoSegCount + 3])
     ) {
-      return MAX_LARGE_BODY_BYTES;
+      return { limitBytes: MAX_LARGE_BODY_BYTES, isReceivePack: false };
     }
   }
 
-  return MAX_DEFAULT_BODY_BYTES;
+  return { limitBytes: MAX_DEFAULT_BODY_BYTES, isReceivePack: false };
 }
 
 function buildWasmResponseHeaders(headersJson: string): Headers {
-  const respHeaders = new Headers();
-  const headerPairs = JSON.parse(headersJson) as [string, string][];
-  for (const [name, value] of headerPairs) {
-    respHeaders.append(name, value);
-  }
-  return respHeaders;
+  return new Headers(JSON.parse(headersJson) as [string, string][]);
 }
 
 function buildWasmResponse(outcome: WasmHttpResponse, omitBody = false): Response {
@@ -203,60 +186,15 @@ async function handleStreamingReceivePack(
     let computeResp: Response;
     try {
       computeResp = await dispatchStreamingReceivePack(env, plan, bodyStream, contentEncoding);
+      if (!computeResp.ok) {
+        throw mapComputeHttpStatus(computeResp.status, await computeResp.bytes());
+      }
     } catch (err) {
       if (err instanceof PortBridgeError) {
-        if (err.code === "timeout") {
-          return jsonError(504, "UpstreamUnavailable", err.message, hasAuth);
-        }
-        if (err.code === "unavailable" || err.code === "unauthorized" || err.code === "unsupported") {
-          return jsonError(503, "UpstreamUnavailable", err.message, hasAuth);
-        }
-        return jsonError(502, "UpstreamFailure", err.message, hasAuth);
+        const mapped = computeErrorToHttp(err);
+        return jsonError(mapped.status, mapped.error, mapped.message, hasAuth);
       }
       throw err;
-    }
-
-    if (!computeResp.ok) {
-      const errBytes = new Uint8Array(await computeResp.arrayBuffer());
-      const { message: upstreamMessage } = extractComputeErrorDetails(computeResp.status, errBytes);
-      if (computeResp.status === 413) {
-        return jsonError(
-          413,
-          "RequestTooLarge",
-          upstreamMessage || "receive-pack body exceeds limit",
-          hasAuth,
-        );
-      }
-      if (computeResp.status === 507) {
-        return jsonError(
-          507,
-          "QuotaExceeded",
-          upstreamMessage || "storage quota exceeded",
-          hasAuth,
-        );
-      }
-      if (computeResp.status === 400 || computeResp.status === 422) {
-        return jsonError(
-          400,
-          "InvalidRequest",
-          upstreamMessage || "invalid receive-pack request",
-          hasAuth,
-        );
-      }
-      if (computeResp.status === 503 || computeResp.status === 504) {
-        return jsonError(
-          503,
-          "UpstreamUnavailable",
-          upstreamMessage || "compute offload unavailable",
-          hasAuth,
-        );
-      }
-      return jsonError(
-        502,
-        "UpstreamFailure",
-        upstreamMessage || `compute offload failed with HTTP ${computeResp.status}`,
-        hasAuth,
-      );
     }
 
     const offloadedJson = await computeResp.text();
@@ -346,11 +284,6 @@ async function handleRequest(
     }
   }
 
-  const reqHeaders: [string, string][] = [];
-  request.headers.forEach((value, name) => {
-    reqHeaders.push([name, value]);
-  });
-
   const configJson = JSON.stringify(buildKnotConfig(env));
   const signingKeyHex = requireSigningKeyHex(env);
   const bridge = createHostBridge(env);
@@ -359,16 +292,16 @@ async function handleRequest(
     method,
     path: url.pathname,
     query: url.search.length > 1 ? url.search.slice(1) : null,
-    headers: reqHeaders,
+    headers: [...request.headers],
   };
 
   let reqBody: Uint8Array;
   if (method === "GET" || method === "HEAD" || method === "OPTIONS") {
     reqBody = new Uint8Array(0);
   } else {
-    const bodyLimitBytes = requestBodyLimitBytes(method, url.pathname);
+    const { limitBytes, isReceivePack } = classifyRequestBodyRoute(method, url.pathname);
     let buffered: Uint8Array | null = null;
-    if (method === "POST" && isComputeOffloadEnabled(env) && isReceivePackRoute(url.pathname)) {
+    if (isReceivePack && isComputeOffloadEnabled(env)) {
       const declaredLen = parseContentLength(request.headers);
       if (declaredLen !== null && declaredLen > MAX_LARGE_BODY_BYTES) {
         return handleStreamingReceivePack(
@@ -408,13 +341,13 @@ async function handleRequest(
       reqBody = buffered;
     } else {
       try {
-        reqBody = await readBoundedBody(request.headers, request.body, bodyLimitBytes);
+        reqBody = await readBoundedBody(request.headers, request.body, limitBytes);
       } catch (err) {
         if (err instanceof PortBridgeError && err.code === "too_large") {
           return jsonError(
             413,
             "RequestTooLarge",
-            `request body exceeds limit of ${bodyLimitBytes} bytes`,
+            `request body exceeds limit of ${limitBytes} bytes`,
             hasAuth,
           );
         }

@@ -115,7 +115,7 @@ export default defineConfig((ctx) => {
           envText("PRUSIK_SERVICE_URL", "https://knot.example.com"),
         ),
         PRUSIK_ADMINS: bindings.text<string>(envText("PRUSIK_ADMINS", "")),
-        PRUSIK_PLC_URL: bindings.text<string>("https://plc.directory"),
+        PRUSIK_PLC_URL: bindings.text<string>(envText("PRUSIK_PLC_URL", "https://plc.directory")),
         PRUSIK_OBJECT_FORMAT: bindings.text<string>(envText("PRUSIK_OBJECT_FORMAT", "sha1")),
         PRUSIK_OPEN_ADMISSION: bindings.text<string>(envText("PRUSIK_OPEN_ADMISSION", "false")),
         PRUSIK_CRAWLERS: bindings.text<string>(envText("PRUSIK_CRAWLERS", "")),
@@ -127,7 +127,7 @@ export default defineConfig((ctx) => {
           envText("PRUSIK_COMPUTE_OFFLOAD_URL", ""),
         ),
         PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES: bindings.text<string>(
-          envText("PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES", containers ? "8388608" : ""),
+          envText("PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES", ""),
         ),
       },
     },

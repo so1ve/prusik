@@ -1,19 +1,3 @@
-export function bytesToHex(bytes: Uint8Array): string {
-  return bytes.toHex();
-}
-
-export function hexToBytes(hex: string): Uint8Array {
-  return Uint8Array.fromHex(hex);
-}
-
-export function bytesToBase64(bytes: Uint8Array): string {
-  return bytes.toBase64();
-}
-
-export function base64ToBytes(b64: string): Uint8Array {
-  return Uint8Array.fromBase64(b64);
-}
-
 export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   if (a.byteLength !== b.byteLength) {
     return false;
@@ -34,23 +18,6 @@ export function concatChunks(chunks: readonly Uint8Array[], total: number): Uint
     offset += chunk.byteLength;
   }
   return out;
-}
-
-/**
- * Normalizes a BLOB value read from Cloudflare Durable Object SQLite
- * (`ArrayBuffer` or `Uint8Array`) into a `Uint8Array`.
- */
-export function fromSqlBlob(value: unknown): Uint8Array {
-  if (value instanceof Uint8Array) {
-    return value;
-  }
-  if (value instanceof ArrayBuffer) {
-    return new Uint8Array(value);
-  }
-  if (ArrayBuffer.isView(value)) {
-    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-  }
-  throw new Error(`expected SQLite BLOB, got ${typeof value}`);
 }
 
 /**

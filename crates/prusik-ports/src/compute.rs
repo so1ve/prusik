@@ -1,20 +1,18 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use bytes::Bytes;
-use prusik_types::{BranchName, ObjectFormat, Oid, PackLimits, RefName, RepoDid, RepoPath};
+use prusik_types::{BranchName, ObjectFormat, Oid, PackLimits, RefName, RepoDid};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BoxFuture, ByteStream, CommitRow, CompactionSwapTx, MaybeSend, PackLocation, PackMeta,
-    PortError, RefUpdate,
+    BoxFuture, CommitRow, CompactionSwapTx, MaybeSend, PackLocation, PackMeta, PortError, RefUpdate,
 };
 
 /// Point-in-time read-only snapshot of a repository's Git metadata and
 /// pack/object/commit-graph index, enabling stateless remote compute workers
-/// (Cloudflare Containers, Cloud Run, AWS Lambda) to unpack thin packs,
-/// compact packs, and serve heavy reads directly against shared object storage
-/// without local SQLite state.
+/// (Cloudflare Containers, Cloud Run, AWS Lambda) to unpack thin packs and
+/// compact packs directly against shared object storage without local SQLite
+/// state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RepoGitSnapshot {
@@ -37,23 +35,12 @@ pub struct HeavyIngestRequest {
     /// Optional object-store staging key containing the raw incoming packfile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staging_key: Option<String>,
-    /// Optional raw incoming Git PACK bytes (standard padded Base64 in JSON).
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "crate::serde_helpers::opt_base64_bytes"
-    )]
-    pub pack_bytes: Option<Bytes>,
     /// Ref compare-and-swap commands accompanying this push.
     #[serde(default)]
     pub ref_commands: Vec<RefUpdate>,
     /// Resource limits enforced while unpacking and verifying the packfile.
     #[serde(default)]
     pub limits: PackLimits,
-    /// Optional inline Git metadata snapshot enabling stateless thin-pack
-    /// delta resolution and commit connectivity checks without local SQLite.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub git_snapshot: Option<RepoGitSnapshot>,
     /// Optional object-store key containing a JSON-encoded
     /// [`RepoGitSnapshot`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -102,10 +89,6 @@ impl ReceivePackCaps {
     pub const fn uses_sideband(&self) -> bool {
         self.side_band_64k || self.side_band
     }
-
-    pub const fn wants_report(&self) -> bool {
-        self.report_status || self.report_status_v2
-    }
 }
 
 /// A ref command from a `git-receive-pack` request rejected during ref-name or
@@ -140,14 +123,8 @@ pub struct CompactionRequest {
     pub repo_did: RepoDid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object_format: Option<ObjectFormat>,
-    #[serde(default)]
-    pub extra_roots: Vec<Oid>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inline_threshold_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retire_grace_secs: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub git_snapshot: Option<RepoGitSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_key: Option<String>,
 }
@@ -174,67 +151,6 @@ pub struct CompactionSummary {
     /// store (`RepoDO` / primary knot) to commit the swap transactionally.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swap_tx: Option<CompactionSwapTx>,
-}
-
-/// Heavy read operation eligible for compute offload.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum HeavyReadKind {
-    Archive {
-        commit: Oid,
-        format: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        prefix: Option<String>,
-    },
-    Blame {
-        commit: Oid,
-        path: RepoPath,
-    },
-    Diff {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        base: Option<Oid>,
-        head: Oid,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        path: Option<RepoPath>,
-    },
-    UploadPack {
-        wants: Vec<Oid>,
-        #[serde(default)]
-        haves: Vec<Oid>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        filter: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        deepen: Option<u32>,
-    },
-}
-
-/// Request dispatched to an external compute worker/container for heavy read
-/// streaming.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HeavyReadRequest {
-    pub repo_did: RepoDid,
-    #[serde(default)]
-    pub object_format: ObjectFormat,
-    pub kind: HeavyReadKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_response_bytes: Option<u64>,
-    /// Optional inline Git metadata snapshot enabling stateless heavy reads
-    /// without local SQLite.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub git_snapshot: Option<RepoGitSnapshot>,
-    /// Optional object-store key containing a JSON-encoded
-    /// [`RepoGitSnapshot`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snapshot_key: Option<String>,
-}
-
-/// Whether a remote repository sync represents a fork or an external import.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum RemoteSyncKind {
-    Fork,
-    #[default]
-    Import,
 }
 
 /// Optional HTTP authentication credentials for a remote Git fetch during fork
@@ -273,7 +189,6 @@ impl fmt::Debug for RemoteSyncAuth {
 pub struct RemoteSyncRequest {
     pub repo_did: RepoDid,
     pub source_url: String,
-    pub kind: RemoteSyncKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object_format: Option<ObjectFormat>,
     #[serde(default)]
@@ -311,23 +226,12 @@ pub trait ComputeOffload: MaybeSend + 'static {
         req: CompactionRequest,
     ) -> BoxFuture<'a, Result<CompactionSummary, PortError>>;
 
-    fn run_heavy_read<'a>(
-        &'a self,
-        req: HeavyReadRequest,
-    ) -> BoxFuture<'a, Result<ByteStream, PortError>>;
-
     /// Offloads a remote Git smart-HTTP fetch and pack indexing job for fork or
     /// import workflows.
     fn run_remote_sync<'a>(
         &'a self,
-        _req: RemoteSyncRequest,
-    ) -> BoxFuture<'a, Result<RemoteSyncSummary, PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "remote sync compute offload not supported".into(),
-            ))
-        })
-    }
+        req: RemoteSyncRequest,
+    ) -> BoxFuture<'a, Result<RemoteSyncSummary, PortError>>;
 }
 
 #[cfg(test)]

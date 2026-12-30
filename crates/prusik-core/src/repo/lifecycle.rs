@@ -5,10 +5,10 @@ use std::collections::BTreeSet;
 
 use bytes::Bytes;
 use prusik_atproto::{KeyCodec, multikey_secp256k1, prepare_repo_did, submit_plc_operation};
-use prusik_atrepo::{PushEventEdit, account_frame, push_event_frame};
+use prusik_atrepo::account_frame;
 use prusik_ports::{
-    HostedRepo, HttpRequest, PortError, PushCommitTx, RecordCommitTx, RecordWrite, RecordWriteKind,
-    RefSnapshot, RefUpdate, RepoPatch, SwapCondition,
+    HostedRepo, HttpRequest, PortError, RefSnapshot, RefUpdate, RemoteSyncAuth, RepoPatch,
+    SwapCondition,
 };
 use prusik_social::{
     IndexerAllowRecord, IndexerBlocksRecord, ManifestMeta, ManifestRecord, ManifestSource,
@@ -17,13 +17,15 @@ use prusik_social::{
 };
 use prusik_types::{
     AccountDid, BranchName, ContributionPolicy, RecordRkey, RefTransition, RepoDid, RepoName,
-    RepoRkey, StorageUsage, Visibility, WireError,
+    RepoRkey, Visibility, WireError,
 };
 use serde::Deserialize;
 use url::Url;
 
 use crate::KnotService;
+use crate::atproto::commit::{RefsPushCommit, put_record_write};
 use crate::auth::{AudienceScope, AuthScheme, ReplayMode};
+use crate::git::compute::sync_repo_storage_bytes;
 use crate::git::imports::PreparedSource;
 use crate::http_types::{CoreError, CoreRequest, CoreResponse, CoreResult, parse_json_body};
 
@@ -86,25 +88,6 @@ impl KnotService {
     // Storage quota enforcement & usage sync
     // -----------------------------------------------------------------------
 
-    pub(crate) async fn repo_storage_usage_or_zero(
-        &self,
-        repo: &RepoDid,
-    ) -> CoreResult<StorageUsage> {
-        match self.meta.storage_usage(repo).await {
-            Ok(usage) => Ok(usage),
-            Err(PortError::Unsupported(_)) => Ok(StorageUsage::default()),
-            Err(err) => Err(CoreError::from(err)),
-        }
-    }
-
-    async fn owner_storage_bytes_or_zero(&self, owner: &AccountDid) -> CoreResult<u64> {
-        match self.registry.owner_storage_bytes(owner).await {
-            Ok(bytes) => Ok(bytes),
-            Err(PortError::Unsupported(_)) => Ok(0),
-            Err(err) => Err(CoreError::from(err)),
-        }
-    }
-
     /// Enforces configured per-repository and per-owner storage byte quotas
     /// before accepting incoming pack, LFS, or blob writes.
     pub(crate) async fn enforce_storage_quota(
@@ -117,7 +100,7 @@ impl KnotService {
             return Ok(());
         }
         if quota.max_repo_bytes.is_some() {
-            let current = self.repo_storage_usage_or_zero(&repo.did).await?;
+            let current = self.meta.storage_usage(&repo.did).await?;
             let projected = current.total_bytes().saturating_add(incoming_bytes);
             if !quota.allows_repo_bytes(projected) {
                 return Err(CoreError::new(WireError::quota_exceeded(format!(
@@ -126,7 +109,7 @@ impl KnotService {
             }
         }
         if quota.max_owner_bytes.is_some() {
-            let current_owner = self.owner_storage_bytes_or_zero(&repo.owner).await?;
+            let current_owner = self.registry.owner_storage_bytes(&repo.owner).await?;
             let projected = current_owner.saturating_add(incoming_bytes);
             if !quota.allows_owner_bytes(projected) {
                 return Err(CoreError::new(WireError::quota_exceeded(format!(
@@ -137,33 +120,10 @@ impl KnotService {
         Ok(())
     }
 
-    /// Best-effort sync of a repository's exact [`StorageUsage::total_bytes`]
-    /// into [`RegistryStore::update_repo_storage_bytes`].
+    /// Best-effort sync of a repository's exact `StorageUsage::total_bytes`
+    /// into [`prusik_ports::RegistryStore::update_repo_storage_bytes`].
     pub(crate) async fn sync_repo_storage_bytes(&self, repo: &RepoDid) {
-        match self.meta.storage_usage(repo).await {
-            Ok(usage) => {
-                if let Err(err) = self
-                    .registry
-                    .update_repo_storage_bytes(repo, usage.total_bytes())
-                    .await
-                    && !matches!(err, PortError::Unsupported(_))
-                {
-                    tracing::warn!(
-                        repo = %repo,
-                        error = %err,
-                        "failed to sync repo storage bytes to registry"
-                    );
-                }
-            }
-            Err(PortError::Unsupported(_)) => {}
-            Err(err) => {
-                tracing::warn!(
-                    repo = %repo,
-                    error = %err,
-                    "failed to read repo storage usage for registry sync"
-                );
-            }
-        }
+        sync_repo_storage_bytes(self.meta.as_ref(), self.registry.as_ref(), repo).await;
     }
 
     /// `POST /xrpc/org.tangled.repo.createRepo` (`SingleUse` JWT, `aud =
@@ -213,10 +173,7 @@ impl KnotService {
             };
             let is_auth_remote = matches!(
                 &plan,
-                PreparedSource::RemoteGit {
-                    is_authenticated: true,
-                    ..
-                }
+                PreparedSource::RemoteGit { auth, .. } if !matches!(auth, RemoteSyncAuth::None)
             );
             if !is_auth_remote {
                 return Err(CoreError::new(WireError::invalid_request(
@@ -268,7 +225,6 @@ impl KnotService {
         }
 
         let now = self.now_unix_seconds();
-        let mut reserved_did_to_take: Option<RepoDid> = None;
         let explicit_did = match input.did.as_deref() {
             Some(explicit) if !explicit.is_empty() => {
                 let did = RepoDid::new(explicit)?;
@@ -287,43 +243,39 @@ impl KnotService {
                         "repository DID already exists",
                     )));
                 }
-                match self.registry.get_reservation(&did, now).await {
-                    Ok(Some(reservation)) if reservation.owner == auth.issuer => {
-                        let identity = self
-                            .identities
-                            .refresh(self.http.as_ref(), &AccountDid::from(&did))
-                            .await
-                            .map_err(|err| {
-                                CoreError::new(WireError::invalid_request(format!(
-                                    "failed to verify reserved repo DID document: {err}"
-                                )))
-                            })?;
-                        if identity.signing_key.codec != KeyCodec::Secp256k1
-                            || identity.signing_key.bytes != self.signer.public_key_compressed()
-                        {
-                            return Err(CoreError::new(WireError::invalid_request(
-                                "reserved repo DID #atproto key does not match this knot's signing key",
-                            )));
-                        }
-                        let pds = identity.pds()?;
-                        if pds.as_str().trim_end_matches('/')
-                            != self.config.service_url.as_str().trim_end_matches('/')
-                        {
-                            return Err(CoreError::new(WireError::invalid_request(
-                                "reserved repo DID #atproto_pds does not point to this knot",
-                            )));
-                        }
-                        reserved_did_to_take = Some(did.clone());
-                    }
-                    Ok(Some(_) | None) => {
-                        return Err(CoreError::new(
-                            WireError::reservation_not_found_bad_request(
-                                "no active key reservation held by caller for this repo DID",
-                            ),
-                        ));
-                    }
-                    Err(PortError::Unsupported(_)) => {}
-                    Err(err) => return Err(CoreError::from(err)),
+                let Some(reservation) = self.registry.get_reservation(&did, now).await? else {
+                    return Err(CoreError::new(WireError::reservation_not_found(
+                        "no active key reservation held by caller for this repo DID",
+                    )));
+                };
+                if reservation.owner != auth.issuer {
+                    return Err(CoreError::new(WireError::reservation_not_found(
+                        "no active key reservation held by caller for this repo DID",
+                    )));
+                }
+                let identity = self
+                    .identities
+                    .refresh(self.http.as_ref(), &AccountDid::from(&did))
+                    .await
+                    .map_err(|err| {
+                        CoreError::new(WireError::invalid_request(format!(
+                            "failed to verify reserved repo DID document: {err}"
+                        )))
+                    })?;
+                if identity.signing_key.codec != KeyCodec::Secp256k1
+                    || identity.signing_key.bytes != self.signer.public_key_compressed()
+                {
+                    return Err(CoreError::new(WireError::invalid_request(
+                        "reserved repo DID #atproto key does not match this knot's signing key",
+                    )));
+                }
+                let pds = identity.pds()?;
+                if pds.as_str().trim_end_matches('/')
+                    != self.config.service_url.as_str().trim_end_matches('/')
+                {
+                    return Err(CoreError::new(WireError::invalid_request(
+                        "reserved repo DID #atproto_pds does not point to this knot",
+                    )));
                 }
                 Some(did)
             }
@@ -337,22 +289,15 @@ impl KnotService {
 
         let repo_did = match explicit_did {
             Some(did) => {
-                if let Some(reserved) = reserved_did_to_take {
-                    match self
-                        .registry
-                        .take_reservation(&reserved, &auth.issuer, now)
-                        .await
-                    {
-                        Ok(Some(_)) | Err(PortError::Unsupported(_)) => {}
-                        Ok(None) => {
-                            return Err(CoreError::new(
-                                WireError::reservation_not_found_bad_request(
-                                    "no active key reservation held by caller for this repo DID",
-                                ),
-                            ));
-                        }
-                        Err(err) => return Err(CoreError::from(err)),
-                    }
+                if self
+                    .registry
+                    .take_reservation(&did, &auth.issuer, now)
+                    .await?
+                    .is_none()
+                {
+                    return Err(CoreError::new(WireError::reservation_not_found(
+                        "no active key reservation held by caller for this repo DID",
+                    )));
                 }
                 did
             }
@@ -412,43 +357,31 @@ impl KnotService {
         let refs_body = refs_record.to_record_body()?;
 
         let mut writes = vec![
-            RecordWrite {
-                collection: manifest_collection(),
-                rkey: RecordRkey::self_key(),
-                swap: SwapCondition::MustNotExist,
-                kind: RecordWriteKind::Put {
-                    cid: manifest_body.cid(),
-                    body: Bytes::from(manifest_body.into_bytes()),
-                },
-                social: None,
-                version: None,
-            },
-            RecordWrite {
-                collection: git_refs_collection(),
-                rkey: RecordRkey::self_key(),
-                swap: SwapCondition::MustNotExist,
-                kind: RecordWriteKind::Put {
-                    cid: refs_body.cid(),
-                    body: Bytes::from(refs_body.into_bytes()),
-                },
-                social: None,
-                version: None,
-            },
+            put_record_write(
+                manifest_collection(),
+                RecordRkey::self_key(),
+                SwapCondition::MustNotExist,
+                manifest_body.cid(),
+                Bytes::from(manifest_body.into_bytes()),
+            ),
+            put_record_write(
+                git_refs_collection(),
+                RecordRkey::self_key(),
+                SwapCondition::MustNotExist,
+                refs_body.cid(),
+                Bytes::from(refs_body.into_bytes()),
+            ),
         ];
 
         if visibility == Visibility::Private {
-            let blocks_body = IndexerBlocksRecord::empty(now, auth.issuer.clone())?.body()?;
-            writes.push(RecordWrite {
-                collection: indexer_blocks_collection(),
-                rkey: RecordRkey::self_key(),
-                swap: SwapCondition::MustNotExist,
-                kind: RecordWriteKind::Put {
-                    cid: blocks_body.cid(),
-                    body: Bytes::from(blocks_body.into_bytes()),
-                },
-                social: None,
-                version: None,
-            });
+            let blocks_body = IndexerBlocksRecord::empty(now, auth.issuer.clone()).body()?;
+            writes.push(put_record_write(
+                indexer_blocks_collection(),
+                RecordRkey::self_key(),
+                SwapCondition::MustNotExist,
+                blocks_body.cid(),
+                Bytes::from(blocks_body.into_bytes()),
+            ));
 
             let mut seen_indexers = BTreeSet::new();
             for indexer in &self.config.trusted_indexers {
@@ -463,62 +396,25 @@ impl KnotService {
                     continue;
                 };
                 let allow_body =
-                    IndexerAllowRecord::default_for_seeding(now, auth.issuer.clone())?.body()?;
-                writes.push(RecordWrite {
-                    collection: indexer_allow_collection(),
+                    IndexerAllowRecord::default_for_seeding(now, auth.issuer.clone()).body()?;
+                writes.push(put_record_write(
+                    indexer_allow_collection(),
                     rkey,
-                    swap: SwapCondition::MustNotExist,
-                    kind: RecordWriteKind::Put {
-                        cid: allow_body.cid(),
-                        body: Bytes::from(allow_body.into_bytes()),
-                    },
-                    social: None,
-                    version: None,
-                });
+                    SwapCondition::MustNotExist,
+                    allow_body.cid(),
+                    Bytes::from(allow_body.into_bytes()),
+                ));
             }
         }
 
-        let prepared = self
-            .prepare_at_commit(&repo_did, visibility, &writes)
-            .await?;
-        let created_at = prusik_reads::format_rfc3339(now, 0);
-        crate::atproto::repo::stamp_versioned_writes(
-            &mut writes,
+        self.commit_records_and_notify(
             &repo_did,
-            &prepared.notify.rev,
-            &auth.issuer,
-            &created_at,
-        );
-
-        self.meta
-            .commit_records(
-                &repo_did,
-                RecordCommitTx {
-                    writes,
-                    at_commit: prepared.signed,
-                    outbox: prepared.notify.outbox.clone(),
-                },
-            )
-            .await?;
-
-        if visibility == Visibility::Public {
-            self.emit_public_repo_onboarding(
-                &repo_did,
-                prepared.notify.rev,
-                prepared.notify.car_bytes,
-                prepared.notify.outbox.as_ref(),
-            )
-            .await;
-        } else {
-            self.notify_private_write(
-                &repo_did,
-                prepared.notify.rev,
-                prepared.notify.prev_rev,
-                &prepared.notify.ops,
-                &prepared.notify.car_bytes,
-            )
-            .await;
-        }
+            visibility,
+            writes,
+            Some((&auth.issuer, now)),
+            visibility == Visibility::Public,
+        )
+        .await?;
 
         if let Some(plan) = prepared_source {
             self.execute_prepared_source(&hosted, plan).await?;
@@ -587,10 +483,10 @@ impl KnotService {
             .ok()
             .flatten()
             .map(|h| h.head.rev);
-        let active_space_leases = if hosted.visibility == Visibility::Private {
-            self.snapshot_active_space_leases(&hosted.did).await
+        let (active_space_leases, max_lease_version) = if hosted.visibility == Visibility::Private {
+            self.snapshot_space_deletion_state(&hosted.did).await
         } else {
-            Vec::new()
+            (Vec::new(), 0)
         };
         match self.meta.delete_repo(&hosted.did).await {
             Ok(()) | Err(PortError::NotFound(_)) => {}
@@ -600,7 +496,6 @@ impl KnotService {
             .registry
             .update_repo_storage_bytes(&hosted.did, 0)
             .await
-            && !matches!(err, PortError::Unsupported(_))
         {
             tracing::warn!(
                 repo = %hosted.did,
@@ -611,7 +506,7 @@ impl KnotService {
         self.registry.delete_repo(&hosted.did).await?;
 
         if hosted.visibility == Visibility::Private {
-            self.deliver_space_deleted_notices(&hosted.did, active_space_leases)
+            self.deliver_space_deleted_notices(&hosted.did, active_space_leases, max_lease_version)
                 .await;
         } else {
             let time = self.now_rfc3339();
@@ -716,38 +611,17 @@ impl KnotService {
         }
 
         snapshot.default_branch = branch.clone();
-        let refs_record = RefsRecord::from_snapshot(&snapshot);
-        let refs_body = refs_record.to_record_body()?;
-        let refs_cid = refs_body.cid();
-        let writes = vec![RecordWrite {
-            collection: git_refs_collection(),
-            rkey: RecordRkey::self_key(),
-            swap: SwapCondition::Any,
-            kind: RecordWriteKind::Put {
-                cid: refs_cid,
-                body: Bytes::from(refs_body.into_bytes()),
-            },
-            social: None,
-            version: None,
-        }];
-        let prepared = self
-            .prepare_at_commit(&repo_did, hosted.visibility, &writes)
-            .await?;
-
-        // Atomically update default branch, refs record, ATProto commit, and
-        // outbox.
-        self.meta
-            .commit_push(
+        let refs_cid = self
+            .commit_refs_push(
                 &repo_did,
-                PushCommitTx {
+                hosted.visibility,
+                RefsPushCommit {
+                    next_refs: snapshot,
                     ref_updates: Vec::new(),
                     new_default_branch: Some(branch.clone()),
                     pack: None,
                     objects: Vec::new(),
                     commits: Vec::new(),
-                    record_writes: writes,
-                    at_commit: Some(prepared.signed),
-                    outbox: prepared.notify.outbox.clone(),
                 },
             )
             .await?;
@@ -757,9 +631,6 @@ impl KnotService {
             ..RepoPatch::default()
         };
         self.registry.update_repo(&repo_did, patch).await?;
-
-        self.deliver_commit_notifications(&repo_did, hosted.visibility, &prepared.notify)
-            .await;
 
         Ok(CoreResponse::ok_json(&serde_json::json!({
             "uri": format!("at://{repo_did}/org.tangled.git.refs/self"),
@@ -809,71 +680,32 @@ impl KnotService {
             ))));
         };
 
-        let refs_record = RefsRecord::from_snapshot(&snapshot);
-        let refs_body = refs_record.to_record_body()?;
-        let write = RecordWrite {
-            collection: git_refs_collection(),
-            rkey: RecordRkey::self_key(),
-            swap: SwapCondition::Any,
-            kind: RecordWriteKind::Put {
-                cid: refs_body.cid(),
-                body: Bytes::from(refs_body.into_bytes()),
+        let ref_update = RefUpdate {
+            name: ref_name,
+            transition: RefTransition::Delete { old: old_oid },
+        };
+        self.commit_refs_push(
+            &repo_did,
+            hosted.visibility,
+            RefsPushCommit {
+                next_refs: snapshot,
+                ref_updates: vec![ref_update.clone()],
+                new_default_branch: None,
+                pack: None,
+                objects: Vec::new(),
+                commits: Vec::new(),
             },
-            social: None,
-            version: None,
-        };
-        let writes = vec![write];
-        let prepared = self
-            .prepare_at_commit(&repo_did, hosted.visibility, &writes)
-            .await?;
+        )
+        .await?;
 
-        let tx = PushCommitTx {
-            ref_updates: vec![RefUpdate {
-                name: ref_name.clone(),
-                transition: RefTransition::Delete { old: old_oid },
-            }],
-            new_default_branch: None,
-            pack: None,
-            objects: Vec::new(),
-            commits: Vec::new(),
-            record_writes: writes,
-            at_commit: Some(prepared.signed),
-            outbox: prepared.notify.outbox.clone(),
-        };
-
-        self.meta
-            .commit_push(&repo_did, tx)
-            .await
-            .map_err(|err| match err {
-                PortError::CasConflict(msg) => CoreError::new(WireError::conflict(msg)),
-                other => CoreError::from(other),
-            })?;
-
-        self.deliver_commit_notifications(&repo_did, hosted.visibility, &prepared.notify)
-            .await;
-        if hosted.visibility == Visibility::Public {
-            let push_rev = self.next_tid();
-            let time = self.now_rfc3339();
-            self.deliver_public_frame_best_effort(
-                &repo_did,
-                &push_rev,
-                "pushEvent",
-                push_event_frame(
-                    0,
-                    repo_did.as_str(),
-                    auth.issuer.as_str(),
-                    &[PushEventEdit {
-                        name: ref_name.into_string(),
-                        old: Some(old_oid.to_hex()),
-                        new: None,
-                    }],
-                    &time,
-                    None,
-                    self.signer.as_ref(),
-                ),
-            )
-            .await;
-        }
+        self.emit_push_event_best_effort(
+            &repo_did,
+            hosted.visibility,
+            &auth.issuer,
+            &[ref_update],
+            &[],
+        )
+        .await;
 
         Ok(CoreResponse::ok_json(&serde_json::json!({})))
     }

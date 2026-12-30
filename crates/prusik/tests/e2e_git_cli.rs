@@ -2,64 +2,60 @@
 //! Comprehensive real-`git` CLI end-to-end integration test suite against the
 //! full `prusik` Milestone 1 stack (`prusik` SQLite + LocalFS +
 //! Axum HTTP/WS + `prusik-core` + `prusik-git` + `prusik-reads` +
-//! `prusik-social` + `prusik-lfs`).
+//! `prusik-social`).
 
+mod common;
+
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
+use common::{LiveKnot, sign_jwt};
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use futures::StreamExt;
 use http::{StatusCode, header};
-use prusik::{NativeKnot, ObjectStoreAdapter, router as native_router};
-use prusik_atproto::{K256Signer, mint_service_jwt};
+use prusik::{HttpLimits, NativeKnot, ObjectStoreAdapter, router as native_router};
+use prusik_atproto::K256Signer;
 use prusik_atrepo::{Ipld, decode_car, decode_frame};
 use prusik_core::KnotConfig;
-use prusik_ports::{FirehoseHub, GitMetaReader, HttpClient};
+use prusik_ports::{FirehoseReplay, GitMetaReader, HttpClient};
 use prusik_testutil::MockHttpClient;
 use prusik_types::{
     AccountDid, AdmissionPolicy, ObjectFormat, RepoDid, Sha256Digest, lowercase_hex,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::oneshot;
+use tokio_tungstenite::tungstenite::Message as WsMsg;
 use url::Url;
 
+type TestWsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
 // ---------------------------------------------------------------------------
-// Real SQLite/LocalFS/Axum test server harness (with shared MockHttpClient)
+// Real SQLite/LocalFS/Axum test server harness (backed by shared
+// common::LiveKnot)
 // ---------------------------------------------------------------------------
 
 struct E2eServer {
-    _data_dir: TempDir,
+    live: LiveKnot,
     addr: SocketAddr,
     base_url: String,
-    knot_did: String,
     knot: Arc<NativeKnot>,
     http: reqwest::Client,
     alice: AccountDid,
     alice_signer: K256Signer,
     bob: AccountDid,
     bob_signer: K256Signer,
-    shutdown: Option<oneshot::Sender<()>>,
-}
-
-impl Drop for E2eServer {
-    fn drop(&mut self) {
-        if let Some(tx) = self.shutdown.take() {
-            let _ = tx.send(());
-        }
-    }
 }
 
 impl E2eServer {
     async fn start(object_format: ObjectFormat) -> Self {
-        let data_dir = TempDir::new().unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let base_url = format!("http://{addr}");
-
         let alice = AccountDid::new("did:plc:alicee2e1234567890abcdef").unwrap();
         let alice_signer = K256Signer::from_slice(&[0x11u8; 32]).unwrap();
         let bob = AccountDid::new("did:plc:bobe2e1234567890abcdefgh").unwrap();
@@ -82,48 +78,35 @@ impl E2eServer {
             None,
         );
 
-        let mut config = KnotConfig::new("knot.e2e.test", Url::parse(&base_url).unwrap());
-        config.plc_url = "local".to_owned();
-        config.default_object_format = object_format;
-        config.admission = AdmissionPolicy::Open;
-        config.admins = vec![alice.clone()];
-
-        let objects = ObjectStoreAdapter::local_fs(data_dir.path().join("objects")).unwrap();
-        let knot = Arc::new(
-            NativeKnot::open_with_http(
-                config,
-                data_dir.path(),
-                objects,
-                mock_http as Arc<dyn HttpClient>,
-                knot_signer,
-            )
-            .unwrap()
-            .with_max_body_bytes(64 * 1024 * 1024),
-        );
-        let knot_did = knot.service.knot_id().as_str().to_owned();
-
-        let app = native_router(Arc::clone(&knot));
-        let (tx, rx) = oneshot::channel();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = rx.await;
-                })
-                .await;
-        });
+        let alice_admin = alice.clone();
+        let live = LiveKnot::start(
+            "knot.e2e.test",
+            knot_signer,
+            mock_http as Arc<dyn HttpClient>,
+            move |config| {
+                config.default_object_format = object_format;
+                config.admission = AdmissionPolicy::Open;
+                config.admins = vec![alice_admin];
+            },
+            None,
+            Some(64 * 1024 * 1024),
+        )
+        .await;
+        let addr = live.addr;
+        let base_url = live.base_url.as_str().trim_end_matches('/').to_owned();
+        let knot = Arc::clone(&live.knot);
+        let http = live.http.clone();
 
         Self {
-            _data_dir: data_dir,
+            live,
             addr,
             base_url,
-            knot_did,
             knot,
-            http: reqwest::Client::new(),
+            http,
             alice,
             alice_signer,
             bob,
             bob_signer,
-            shutdown: Some(tx),
         }
     }
 
@@ -135,45 +118,13 @@ impl E2eServer {
         lxm: &str,
         jti: &str,
     ) -> String {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        mint_service_jwt(signer, issuer.as_str(), aud, lxm, jti, now, now + 240)
-            .unwrap()
-            .as_str()
-            .to_owned()
+        sign_jwt(signer, issuer.as_str(), aud, lxm, jti)
     }
 
     async fn create_repo(&self, name: &str, private: bool, jti: &str) -> String {
-        let tok = self.jwt(
-            &self.alice_signer,
-            &self.alice,
-            &self.knot_did,
-            "org.tangled.repo.createRepo",
-            jti,
-        );
-        let resp = self
-            .http
-            .post(format!(
-                "{}/xrpc/org.tangled.repo.createRepo",
-                self.base_url
-            ))
-            .bearer_auth(tok)
-            .json(&json!({
-                "name": name,
-                "defaultBranch": "main",
-                "description": format!("E2E repo {name}"),
-                "private": private,
-            }))
-            .send()
+        self.live
+            .create_repo(&self.alice, &self.alice_signer, name, private, jti)
             .await
-            .unwrap();
-        let status = resp.status();
-        let body = resp.text().await.unwrap();
-        assert_eq!(status, StatusCode::OK, "createRepo failed: {body}");
-        let v: Value = serde_json::from_str(&body).unwrap();
-        v["did"].as_str().unwrap().to_owned()
     }
 
     fn auth_git_url(&self, repo_path: &str, jwt: &str) -> String {
@@ -185,105 +136,29 @@ impl E2eServer {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Minimal RFC 6455 WebSocket test client for live + replay subscribeRepos
-// ---------------------------------------------------------------------------
-
-struct WsClient {
-    stream: TcpStream,
-    buf: Vec<u8>,
-}
-
-#[allow(dead_code)]
-enum WsMsg {
-    Binary(Vec<u8>),
-    Text(String),
-    Close(Option<u16>),
-}
-
-impl WsClient {
-    async fn connect(addr: SocketAddr, path_and_query: &str) -> Self {
-        let mut stream = TcpStream::connect(addr).await.unwrap();
-        let req = format!(
-            "GET {path_and_query} HTTP/1.1\r\n\
-             Host: {addr}\r\n\
-             Upgrade: websocket\r\n\
-             Connection: Upgrade\r\n\
-             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-             Sec-WebSocket-Version: 13\r\n\r\n"
-        );
-        stream.write_all(req.as_bytes()).await.unwrap();
-        let mut buf = Vec::new();
-        let mut tmp = [0u8; 1024];
-        let end = loop {
-            let n = stream.read(&mut tmp).await.unwrap();
-            assert!(n > 0, "EOF during WS upgrade");
-            buf.extend_from_slice(&tmp[..n]);
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos + 4;
-            }
-        };
-        let hdrs = String::from_utf8(buf[..end].to_vec()).unwrap();
-        assert!(hdrs.starts_with("HTTP/1.1 101"), "expected 101: {hdrs}");
-        Self {
-            stream,
-            buf: buf[end..].to_vec(),
-        }
-    }
-
-    async fn read_exact(&mut self, len: usize) -> Vec<u8> {
-        let mut tmp = [0u8; 4096];
-        while self.buf.len() < len {
-            let n = self.stream.read(&mut tmp).await.unwrap();
-            assert!(n > 0, "unexpected EOF reading WS frame");
-            self.buf.extend_from_slice(&tmp[..n]);
-        }
-        let out = self.buf[..len].to_vec();
-        self.buf.drain(..len);
-        out
-    }
-
-    async fn next_msg(&mut self, timeout: Duration) -> Option<WsMsg> {
-        tokio::time::timeout(timeout, async {
-            loop {
-                let head = self.read_exact(2).await;
-                let opcode = head[0] & 0x0f;
-                let masked = (head[1] & 0x80) != 0;
-                let mut len = u64::from(head[1] & 0x7f);
-                if len == 126 {
-                    let ext = self.read_exact(2).await;
-                    len = u64::from(u16::from_be_bytes([ext[0], ext[1]]));
-                } else if len == 127 {
-                    let ext = self.read_exact(8).await;
-                    len = u64::from_be_bytes(ext.try_into().unwrap());
-                }
-                let mask = if masked {
-                    Some(self.read_exact(4).await)
-                } else {
-                    None
-                };
-                let mut payload = self.read_exact(len as usize).await;
-                if let Some(m) = mask {
-                    for (i, b) in payload.iter_mut().enumerate() {
-                        *b ^= m[i % 4];
-                    }
-                }
-                match opcode {
-                    0x1 => return WsMsg::Text(String::from_utf8(payload).unwrap()),
-                    0x2 => return WsMsg::Binary(payload),
-                    0x8 => {
-                        let code = (payload.len() >= 2)
-                            .then(|| u16::from_be_bytes([payload[0], payload[1]]));
-                        return WsMsg::Close(code);
-                    }
-                    0x9 | 0xA => continue,
-                    other => panic!("unexpected WS opcode {other}"),
-                }
-            }
-        })
+async fn connect_ws(addr: SocketAddr, path_and_query: &str) -> TestWsStream {
+    let (ws, resp) = tokio_tungstenite::connect_async(format!("ws://{addr}{path_and_query}"))
         .await
-        .ok()
-    }
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    ws
+}
+
+async fn next_ws_binary(ws: &mut TestWsStream, timeout: Duration) -> Option<Vec<u8>> {
+    tokio::time::timeout(timeout, async {
+        while let Some(item) = ws.next().await {
+            match item.unwrap() {
+                WsMsg::Binary(bytes) => return Some(bytes.to_vec()),
+                WsMsg::Ping(_) | WsMsg::Pong(_) => continue,
+                WsMsg::Close(_) => return None,
+                other => panic!("unexpected WS message {other:?}"),
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 // ---------------------------------------------------------------------------
@@ -1032,8 +907,7 @@ async fn pds_social_submit_patch_and_live_ws_firehose_end_to_end() {
 
     // Connect live WebSocket BEFORE creating the repo so we observe live
     // stamped frames!
-    let mut live_ws =
-        WsClient::connect(srv.addr, "/xrpc/com.atproto.sync.subscribeRepos?cursor=0").await;
+    let mut live_ws = connect_ws(srv.addr, "/xrpc/com.atproto.sync.subscribeRepos?cursor=0").await;
 
     let repo_did = srv.create_repo("social-e2e", false, "soc-create").await;
 
@@ -1285,7 +1159,13 @@ async fn pds_social_submit_patch_and_live_ws_firehose_end_to_end() {
     // ls-remote`
     let did_typed = RepoDid::new(&repo_did).unwrap();
     let snap = srv.knot.meta.list_refs(&did_typed).await.unwrap();
-    assert_eq!(snap.refs.keys().filter(|r| r.is_keep()).count(), 2);
+    assert_eq!(
+        snap.refs
+            .keys()
+            .filter(|r| r.as_str().starts_with(prusik_social::KEEP_REF_PREFIX))
+            .count(),
+        2
+    );
     let ls_remote = git_ok(work.path(), &["ls-remote", &srv.anon_git_url(&repo_did)]);
     assert!(!ls_remote.contains("refs/tngl/"));
 
@@ -1335,7 +1215,7 @@ async fn pds_social_submit_patch_and_live_ws_firehose_end_to_end() {
     );
 
     while (live_seqs.len() as i64) < expected_latest {
-        let Some(WsMsg::Binary(bytes)) = live_ws.next_msg(Duration::from_secs(3)).await else {
+        let Some(bytes) = next_ws_binary(&mut live_ws, Duration::from_secs(3)).await else {
             panic!(
                 "timed out waiting for live WS frame {}/{expected_latest}",
                 live_seqs.len()
@@ -1369,9 +1249,9 @@ async fn pds_social_submit_patch_and_live_ws_firehose_end_to_end() {
     // Verify fresh replay WS subscriber from cursor=0 receives identical
     // monotonic stamped seqs
     let mut replay_ws =
-        WsClient::connect(srv.addr, "/xrpc/com.atproto.sync.subscribeRepos?cursor=0").await;
+        connect_ws(srv.addr, "/xrpc/com.atproto.sync.subscribeRepos?cursor=0").await;
     for expected_seq in 1..=expected_latest {
-        let Some(WsMsg::Binary(bytes)) = replay_ws.next_msg(Duration::from_secs(3)).await else {
+        let Some(bytes) = next_ws_binary(&mut replay_ws, Duration::from_secs(3)).await else {
             panic!("missing replayed frame {expected_seq}");
         };
         let decoded = decode_frame(&bytes).unwrap();
@@ -1389,8 +1269,7 @@ async fn pds_social_submit_patch_and_live_ws_firehose_end_to_end() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn private_repo_zero_leak_with_real_git_and_ws_firehose() {
     let srv = E2eServer::start(ObjectFormat::Sha1).await;
-    let mut live_ws =
-        WsClient::connect(srv.addr, "/xrpc/com.atproto.sync.subscribeRepos?cursor=0").await;
+    let mut live_ws = connect_ws(srv.addr, "/xrpc/com.atproto.sync.subscribeRepos?cursor=0").await;
 
     let priv_did = srv.create_repo("top-secret", true, "priv-create").await;
 
@@ -1491,7 +1370,7 @@ async fn private_repo_zero_leak_with_real_git_and_ws_firehose() {
     // Verify EVERY frame on live WS belongs strictly to pub_did — ZERO priv_did
     // leakage!
     for _ in 0..total_seq {
-        let Some(WsMsg::Binary(bytes)) = live_ws.next_msg(Duration::from_secs(3)).await else {
+        let Some(bytes) = next_ws_binary(&mut live_ws, Duration::from_secs(3)).await else {
             panic!("expected sentinel firehose frame");
         };
         let decoded = decode_frame(&bytes).unwrap();
@@ -1641,30 +1520,28 @@ async fn git_lfs_range_sha256_mismatch_gzip_bomb_and_native_knot_router_smoke() 
 
     // Gzip decompression bomb on git-upload-pack (tiny compressed payload -> 18
     // MiB uncompressed > 16 MiB cap)
-    let bomb_out = Command::new("python3")
-        .args([
-            "-c",
-            "import gzip, sys; sys.stdout.buffer.write(gzip.compress(b'\\0' * (18 * 1024 * 1024)))",
-        ])
-        .output()
-        .expect("python3 gzip bomb generator");
-    assert!(bomb_out.status.success());
+    let mut gz = GzEncoder::new(Vec::new(), Compression::best());
+    let zero_chunk = [0u8; 64 * 1024];
+    for _ in 0..(18 * 16) {
+        gz.write_all(&zero_chunk).unwrap();
+    }
+    let bomb_bytes = gz.finish().unwrap();
     assert!(
-        bomb_out.stdout.len() < 128 * 1024,
+        bomb_bytes.len() < 128 * 1024,
         "gzip bomb should be tiny on wire"
     );
     let bomb_resp = srv
         .http
         .post(format!("{}/{repo_did}/git-upload-pack", srv.base_url))
         .header(header::CONTENT_ENCODING, "gzip")
-        .body(bomb_out.stdout)
+        .body(bomb_bytes)
         .send()
         .await
         .unwrap();
     assert_eq!(bomb_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
-    // Smoke-test stock `http::server::router(NativeKnot::open_local(...))`
-    // directly over real TCP
+    // Smoke-test stock `http::server::router(NativeKnot::open(...))` directly
+    // over real TCP
     let native_dir = TempDir::new().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let native_addr = listener.local_addr().unwrap();
@@ -1673,10 +1550,13 @@ async fn git_lfs_range_sha256_mismatch_gzip_bomb_and_native_knot_router_smoke() 
         Url::parse(&format!("http://{native_addr}")).unwrap(),
     );
     cfg.plc_url = "local".to_owned();
+    let native_objects = ObjectStoreAdapter::local_fs(native_dir.path().join("objects")).unwrap();
     let native_knot = Arc::new(
-        NativeKnot::open_local(
+        NativeKnot::open(
             cfg,
             native_dir.path(),
+            native_objects,
+            HttpLimits::default(),
             K256Signer::from_slice(&[0x55u8; 32]).unwrap(),
         )
         .unwrap(),

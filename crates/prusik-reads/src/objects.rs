@@ -12,7 +12,7 @@ pub const MAX_TREE_DEPTH: usize = 1024;
 pub const MAX_TAG_DEPTH: usize = 32;
 /// Number of leading bytes inspected for NUL to detect binary content (matches
 /// Git).
-pub const BINARY_SNIFF_BYTES: usize = 8000;
+const BINARY_SNIFF_BYTES: usize = 8000;
 
 /// Git author/committer/tagger identity with original timezone offset.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,9 +32,6 @@ pub struct Commit {
     pub author: Identity,
     pub committer: Identity,
     pub message: String,
-    pub pgp_signature: Option<String>,
-    pub merge_tag: Option<String>,
-    pub extra_headers: Vec<(String, Vec<u8>)>,
 }
 
 /// Mode / entry type stored in a Git tree object.
@@ -114,13 +111,10 @@ pub struct PathEntry {
 /// Parsed Git annotated tag object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedTag {
-    pub id: Oid,
-    pub name: String,
     pub target: Oid,
     pub target_kind: ObjectKind,
     pub tagger: Option<Identity>,
     pub message: String,
-    pub pgp_signature: Option<String>,
 }
 
 /// Result of peeling an object (following zero or more annotated tags).
@@ -162,7 +156,7 @@ pub fn is_binary(content: &[u8]) -> bool {
     content[..content.len().min(BINARY_SNIFF_BYTES)].contains(&0)
 }
 
-pub fn map_gix_kind(kind: gix_object::Kind) -> ObjectKind {
+fn map_gix_kind(kind: gix_object::Kind) -> ObjectKind {
     match kind {
         gix_object::Kind::Commit => ObjectKind::Commit,
         gix_object::Kind::Tree => ObjectKind::Tree,
@@ -175,7 +169,7 @@ fn decode_err(error: impl std::fmt::Display) -> ReadsError {
     ReadsError::Decode(error.to_string())
 }
 
-pub fn parse_identity(signature: SignatureRef<'_>) -> Result<Identity, ReadsError> {
+fn parse_identity(signature: SignatureRef<'_>) -> Result<Identity, ReadsError> {
     let signature = signature.trim();
     let time = signature.time().map_err(decode_err)?;
     Ok(Identity {
@@ -204,18 +198,6 @@ pub fn parse_commit(id: Oid, data: &[u8]) -> Result<Commit, ReadsError> {
         .collect::<Result<Vec<_>, _>>()?;
     let author = parse_identity(decoded.author().map_err(decode_err)?)?;
     let committer = parse_identity(decoded.committer().map_err(decode_err)?)?;
-    let mut pgp_signature = None;
-    let mut merge_tag = None;
-    let mut extra_headers = Vec::new();
-    for (name, value) in &decoded.extra_headers {
-        match name.as_bytes() {
-            b"gpgsig" => pgp_signature = Some(value.to_str_lossy().into_owned()),
-            b"mergetag" => merge_tag = Some(value.to_str_lossy().into_owned()),
-            other => {
-                extra_headers.push((String::from_utf8_lossy(other).into_owned(), value.to_vec()));
-            }
-        }
-    }
     Ok(Commit {
         id,
         tree,
@@ -223,20 +205,12 @@ pub fn parse_commit(id: Oid, data: &[u8]) -> Result<Commit, ReadsError> {
         author,
         committer,
         message: decoded.message.to_str_lossy().into_owned(),
-        pgp_signature,
-        merge_tag,
-        extra_headers,
     })
 }
 
 /// Parses raw Git tree object bytes using the hash format implied by `id`.
 pub fn parse_tree(id: Oid, data: &[u8]) -> Result<Tree, ReadsError> {
-    parse_tree_with_format(id.format(), data)
-}
-
-/// Parses raw Git tree object bytes using an explicit [`ObjectFormat`].
-pub fn parse_tree_with_format(format: ObjectFormat, data: &[u8]) -> Result<Tree, ReadsError> {
-    let decoded = gix_object::TreeRef::from_bytes(data, format.kind()).map_err(decode_err)?;
+    let decoded = gix_object::TreeRef::from_bytes(data, id.format().kind()).map_err(decode_err)?;
     let entries = decoded
         .entries
         .iter()
@@ -249,26 +223,19 @@ pub fn parse_tree_with_format(format: ObjectFormat, data: &[u8]) -> Result<Tree,
     Ok(Tree { entries })
 }
 
-/// Parses raw Git annotated tag object bytes using the hash format implied by
-/// `id`.
-pub fn parse_tag(id: Oid, data: &[u8]) -> Result<ParsedTag, ReadsError> {
-    let decoded = gix_object::TagRef::from_bytes(data, id.format().kind()).map_err(decode_err)?;
+/// Parses raw Git annotated tag object bytes using `format`.
+pub fn parse_tag(format: ObjectFormat, data: &[u8]) -> Result<ParsedTag, ReadsError> {
+    let decoded = gix_object::TagRef::from_bytes(data, format.kind()).map_err(decode_err)?;
     let tagger = decoded
         .tagger()
         .map_err(decode_err)?
         .map(parse_identity)
         .transpose()?;
-    let pgp_signature = decoded
-        .signature()
-        .map(|sig| sig.data.to_str_lossy().into_owned());
     Ok(ParsedTag {
-        id,
-        name: decoded.name.to_str_lossy().into_owned(),
         target: Oid::from(decoded.target()),
         target_kind: map_gix_kind(decoded.target_kind),
         tagger,
         message: decoded.message.to_str_lossy().into_owned(),
-        pgp_signature,
     })
 }
 

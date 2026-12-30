@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use prusik_ports::{BoxFuture, Clock, FirehoseFrame, FirehoseHub, PortError};
+use prusik_ports::{BoxFuture, Clock, FirehoseFrame, FirehoseHub, FirehoseReplay, PortError};
 use prusik_types::{RepoDid, Tid};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use tokio::sync::broadcast;
@@ -58,11 +58,6 @@ impl SqliteFirehoseHub {
             tx,
             retention_secs: DEFAULT_RETENTION_SECS,
         }
-    }
-
-    pub fn with_retention_secs(mut self, secs: i64) -> Self {
-        self.retention_secs = secs;
-        self
     }
 
     /// Subscribes to live public Firehose frames for streaming over
@@ -135,7 +130,9 @@ impl FirehoseHub for SqliteFirehoseHub {
             .await
         })
     }
+}
 
+impl FirehoseReplay for SqliteFirehoseHub {
     fn latest_seq<'a>(&'a self) -> BoxFuture<'a, Result<i64, PortError>> {
         let conn = Arc::clone(&self.conn);
         Box::pin(async move {

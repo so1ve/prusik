@@ -1,4 +1,4 @@
-export type PortErrorCode =
+type PortErrorCode =
   | "not_found"
   | "already_exists"
   | "cas_conflict"
@@ -14,7 +14,7 @@ export type PortErrorCode =
   | "corrupt"
   | "internal";
 
-export type PortErrorDto =
+type PortErrorDto =
   | { code: Exclude<PortErrorCode, "invalid_swap" | "too_large">; message: string }
   | { code: "invalid_swap"; uri: string; current_cid: string; message: string }
   | { code: "too_large"; limit: number };
@@ -22,9 +22,8 @@ export type PortErrorDto =
 export type RpcEnvelope<T> = { ok: T } | { err: PortErrorDto };
 
 /**
- * Typed error whose own properties (`code`, `message`, `limit`, `uri`,
- * `current_cid`) match `crates/prusik-wasm/src/bridge.rs::js_to_port_error`
- * and `prusik_ports::PortError`.
+ * Typed error whose JSON representation (`toJSON()` / `toDto()`) matches
+ * `prusik_ports::PortError`'s canonical serde codec.
  */
 export class PortBridgeError extends Error {
   readonly code: PortErrorCode;
@@ -64,6 +63,10 @@ export class PortBridgeError extends Error {
       code: this.code,
       message: this.message,
     };
+  }
+
+  toJSON(): PortErrorDto {
+    return this.toDto();
   }
 
   static notFound(message: string): PortBridgeError {
@@ -118,7 +121,7 @@ export class PortBridgeError extends Error {
   }
 }
 
-export function errorToPortDto(err: unknown): PortErrorDto {
+function errorToPortDto(err: unknown): PortErrorDto {
   if (err instanceof PortBridgeError) {
     return err.toDto();
   }

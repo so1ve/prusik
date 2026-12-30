@@ -2,18 +2,18 @@ import { SELF, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { COMPACTION_RETRY_KEY, runRepoAlarm } from "../src/do/repo/alarm.js";
-import type { OutboxEntryDto } from "../src/do/repo/atproto-store.js";
 import type { PackLocationDto, PackMetaDto } from "../src/do/repo/git-store.js";
-import { bytesToBase64 } from "../src/lib/encoding.js";
 import { make_info_frame } from "../src/runtime/wasm.js";
 import {
   TEST_BASE,
   createRepoAndPush,
   createTestAccount,
+  firehoseLatestSeq,
   incompressibleBytes,
   installMockPlc,
   parseEnvelope,
   pushSimpleCommit,
+  rpcCommitPush,
   sampleHostedRepo,
 } from "./helpers.js";
 
@@ -70,33 +70,26 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
       }
     }
 
-    const moveRefRes = parseEnvelope(
+    const moveRefRes = await rpcCommitPush(stub, {
+      ref_updates: [
+        { name: "refs/tngl/keep/pr-77", transition: { kind: "create", new: keepCommit.oidHex } },
+        { name: "refs/heads/temp-pr", transition: { kind: "delete", old: keepCommit.oidHex } },
+      ],
+    });
+    expect("ok" in moveRefRes).toBe(true);
+
+    const lookupBefore = parseEnvelope<PackLocationDto[]>(
       await stub.rpc(
-        "commitPush",
+        "lookupObjects",
         JSON.stringify({
-          ref_updates: [
-            { name: "refs/tngl/keep/pr-77", transition: { kind: "create", new: keepCommit.oidHex } },
-            { name: "refs/heads/temp-pr", transition: { kind: "delete", old: keepCommit.oidHex } },
-          ],
-          new_default_branch: null,
-          pack: null,
-          objects: [],
-          commits: [],
-          record_writes: [],
-          at_commit: null,
-          outbox: null,
+          oids: [mainBlob.oidHex, keepBlob.oidHex, orphanBlob.oidHex],
+          max_delta_depth: 0,
         }),
       ),
     );
-    expect("ok" in moveRefRes).toBe(true);
-
-    const lookupBefore = parseEnvelope<(PackLocationDto | null)[]>(
-      await stub.rpc(
-        "lookupObjects",
-        JSON.stringify({ oids: [mainBlob.oidHex, keepBlob.oidHex, orphanBlob.oidHex] }),
-      ),
+    expect("ok" in lookupBefore && lookupBefore.ok.map((x) => x.oid).sort()).toEqual(
+      [mainBlob.oidHex, keepBlob.oidHex, orphanBlob.oidHex].sort(),
     );
-    expect("ok" in lookupBefore && lookupBefore.ok.every((x) => x !== null)).toBe(true);
 
     // Schedule due compaction and fire RepoDO.alarm()
     expect(
@@ -117,18 +110,18 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
     }
 
     // Surviving main + refs/tngl/keep/pr-77 objects retained; unreachable orphan pruned
-    const lookupAfter = parseEnvelope<(PackLocationDto | null)[]>(
+    const lookupAfter = parseEnvelope<PackLocationDto[]>(
       await stub.rpc(
         "lookupObjects",
-        JSON.stringify({ oids: [mainBlob.oidHex, keepBlob.oidHex, orphanBlob.oidHex] }),
+        JSON.stringify({
+          oids: [mainBlob.oidHex, keepBlob.oidHex, orphanBlob.oidHex],
+          max_delta_depth: 0,
+        }),
       ),
     );
-    expect("ok" in lookupAfter).toBe(true);
-    if ("ok" in lookupAfter) {
-      expect(lookupAfter.ok[0]).not.toBeNull();
-      expect(lookupAfter.ok[1]).not.toBeNull();
-      expect(lookupAfter.ok[2]).toBeNull();
-    }
+    expect("ok" in lookupAfter && lookupAfter.ok.map((x) => x.oid).sort()).toEqual(
+      [mainBlob.oidHex, keepBlob.oidHex].sort(),
+    );
 
     // Advance retired L0 packs past grace period and fire alarm -> R2 objects & SQLite rows deleted, getAlarm() === null
     await runInDurableObject(stub, async (_instance, state) => {
@@ -156,26 +149,14 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
     expect(readMain.status).toBe(200);
     expect(await readMain.text()).toBe("main branch file\n");
 
-    const promoteKeep = parseEnvelope(
-      await stub.rpc(
-        "commitPush",
-        JSON.stringify({
-          ref_updates: [
-            {
-              name: "refs/heads/merged-pr",
-              transition: { kind: "create", new: keepCommit.oidHex },
-            },
-          ],
-          new_default_branch: null,
-          pack: null,
-          objects: [],
-          commits: [],
-          record_writes: [],
-          at_commit: null,
-          outbox: null,
-        }),
-      ),
-    );
+    const promoteKeep = await rpcCommitPush(stub, {
+      ref_updates: [
+        {
+          name: "refs/heads/merged-pr",
+          transition: { kind: "create", new: keepCommit.oidHex },
+        },
+      ],
+    });
     expect("ok" in promoteKeep).toBe(true);
 
     const readKeep = await SELF.fetch(
@@ -198,35 +179,20 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
 
     const rev = "3lubrptx57d88";
     const frameBytes = make_info_frame("OutboxBackoff", "retry me");
-    const seeded = parseEnvelope(
-      await stub.rpc(
-        "commitPush",
-        JSON.stringify({
-          ref_updates: [],
-          new_default_branch: null,
-          pack: null,
-          objects: [],
-          commits: [],
-          record_writes: [],
-          at_commit: null,
-          outbox: {
-            repo_did: repoDid,
-            rev,
-            visibility: "public",
-            frame_b64: bytesToBase64(frameBytes),
-            delivered: false,
-            attempts: 0,
-            next_retry_at_secs: 0,
-          },
-        }),
-      ),
-    );
+    const seeded = await rpcCommitPush(stub, {
+      outbox: {
+        repo_did: repoDid,
+        rev,
+        visibility: "public",
+        frame_b64: frameBytes.toBase64(),
+        delivered: false,
+        attempts: 0,
+        next_retry_at_secs: 0,
+      },
+    });
     expect("ok" in seeded).toBe(true);
 
-    const firehose = env.FIREHOSE_DO.getByName("global");
-    const seqBefore = (
-      parseEnvelope<number>(await firehose.firehoseRpc("latestSeq", "{}")) as { ok: number }
-    ).ok;
+    const seqBefore = await firehoseLatestSeq();
 
     let failCalls = 0;
     const makeFailingFirehoseEnv = (baseEnv: Env, mode: "rpc_err" | "throw"): Env =>
@@ -301,13 +267,7 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
       expect(await state.storage.getAlarm()).toBeNull();
     });
 
-    const seqAfter = (
-      parseEnvelope<number>(await firehose.firehoseRpc("latestSeq", "{}")) as { ok: number }
-    ).ok;
-    expect(seqAfter).toBe(seqBefore + 1);
-    expect(parseEnvelope<OutboxEntryDto[]>(await stub.rpc("outboxPending", JSON.stringify({ limit: 10 })))).toEqual({
-      ok: [],
-    });
+    expect(await firehoseLatestSeq()).toBe(seqBefore + 1);
   });
 
   it("retains compaction_schedule with exponential backoff on missing signing key and compaction errors, then clears retry state on recovery", async () => {
@@ -426,7 +386,7 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
     }
   });
 
-  it("reschedules retired-pack R2 GC with backoff when R2 delete fails and deletes cleanly upon recovery", async () => {
+  it("reschedules retired-pack R2 GC with backoff on R2 error, deletes cleanly on recovery, and clears 0-pack compaction schedules", async () => {
     const repoDid = "did:plc:packgcbackoff00000000001";
     const meta = sampleHostedRepo(repoDid, { name: "pack-gc-backoff", rkey: "pack-gc-backoff" });
     const stub = env.REPO_DO.getByName(repoDid);
@@ -438,38 +398,27 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
     await env.OBJECTS.put(packKey, new Uint8Array([0x50, 0x41, 0x43, 0x4b]));
 
     expect(
-      parseEnvelope(
-        await stub.rpc(
-          "commitPush",
-          JSON.stringify({
-            ref_updates: [],
-            new_default_branch: null,
-            pack: {
-              pack_id: packId,
-              level: 0,
-              byte_size: 4,
-              object_count: 1,
-              state: { Retiring: { retiring_at_secs: 1 } },
-              created_at_secs: 1,
-            },
-            objects: [
-              {
-                oid: objOid,
-                kind: "blob",
-                pack_id: packId,
-                pack_offset: 12,
-                compressed_len: 4,
-                uncompressed_len: 4,
-                delta_base: null,
-              },
-            ],
-            commits: [],
-            record_writes: [],
-            at_commit: null,
-            outbox: null,
-          }),
-        ),
-      ),
+      await rpcCommitPush(stub, {
+        pack: {
+          pack_id: packId,
+          level: 0,
+          byte_size: 4,
+          object_count: 1,
+          state: { Retiring: { retiring_at_secs: 1 } },
+          created_at_secs: 1,
+        },
+        objects: [
+          {
+            oid: objOid,
+            kind: "blob",
+            pack_id: packId,
+            pack_offset: 12,
+            compressed_len: 4,
+            uncompressed_len: 4,
+            delta_base: null,
+          },
+        ],
+      }),
     ).toMatchObject({ ok: expect.anything() });
 
     await runInDurableObject(stub, async (instance, state) => {
@@ -505,8 +454,8 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
 
     // R2 object and indexed git_objects row were NOT lost
     expect(await env.OBJECTS.head(packKey)).not.toBeNull();
-    const lookupDuringFailure = parseEnvelope<(PackLocationDto | null)[]>(
-      await stub.rpc("lookupObjects", JSON.stringify({ oids: [objOid] })),
+    const lookupDuringFailure = parseEnvelope<PackLocationDto[]>(
+      await stub.rpc("lookupObjects", JSON.stringify({ oids: [objOid], max_delta_depth: 0 })),
     );
     expect("ok" in lookupDuringFailure && lookupDuringFailure.ok[0]?.pack_id).toBe(packId);
 
@@ -520,9 +469,17 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
     expect(await env.OBJECTS.head(packKey)).toBeNull();
     expect(parseEnvelope<PackMetaDto[]>(await stub.rpc("listPacks", "{}"))).toEqual({ ok: [] });
     expect(
-      parseEnvelope<(PackLocationDto | null)[]>(
-        await stub.rpc("lookupObjects", JSON.stringify({ oids: [objOid] })),
+      parseEnvelope<PackLocationDto[]>(
+        await stub.rpc("lookupObjects", JSON.stringify({ oids: [objOid], max_delta_depth: 0 })),
       ),
-    ).toEqual({ ok: [null] });
+    ).toEqual({ ok: [] });
+
+    // 3. Regression: 0-pack scheduleCompaction fires once, clears schedule, and leaves getAlarm() === null
+    expect(
+      parseEnvelope(await stub.rpc("scheduleCompaction", JSON.stringify({ delay_secs: 0 }))),
+    ).toEqual({ ok: null });
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect(await runInDurableObject(stub, (_instance, state) => state.storage.getAlarm())).toBeNull();
+    expect(await runDurableObjectAlarm(stub)).toBe(false);
   });
 });

@@ -1,5 +1,4 @@
 import type { R2S3Credentials } from "../config.js";
-import { bytesToHex } from "../lib/encoding.js";
 import { PortBridgeError } from "../lib/errors.js";
 
 interface ObjectMetaDto {
@@ -26,7 +25,6 @@ export interface PresignRequestDto {
   key: string;
   expires_secs: number;
   content_type?: string | null;
-  content_length?: number | null;
 }
 
 interface PresignedUrlDto {
@@ -69,7 +67,7 @@ function encodeS3Path(bucket: string, key: string): string {
 
 async function sha256Hex(input: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", TEXT_ENCODER.encode(input));
-  return bytesToHex(new Uint8Array(digest));
+  return new Uint8Array(digest).toHex();
 }
 
 async function hmacSha256(key: BufferSource, message: string): Promise<Uint8Array> {
@@ -144,7 +142,7 @@ export async function presignR2Url(
   const kRegion = await hmacSha256(kDate, region);
   const kService = await hmacSha256(kRegion, service);
   const kSigning = await hmacSha256(kService, "aws4_request");
-  const signature = bytesToHex(await hmacSha256(kSigning, stringToSign));
+  const signature = (await hmacSha256(kSigning, stringToSign)).toHex();
 
   const url = `${origin.protocol}//${host}${canonicalUri}?${canonicalQueryString}&X-Amz-Signature=${signature}`;
   const headers: [string, string][] = [];
@@ -175,10 +173,7 @@ export class R2ObjectStoreBridge {
 
   async get(key: string): Promise<Uint8Array | null> {
     const obj = await this.bucket.get(key);
-    if (!obj) {
-      return null;
-    }
-    return new Uint8Array(await obj.arrayBuffer());
+    return obj ? obj.bytes() : null;
   }
 
   async getRange(key: string, start: number, end: number): Promise<Uint8Array> {
@@ -198,7 +193,7 @@ export class R2ObjectStoreBridge {
     if (!obj) {
       throw PortBridgeError.notFound(key);
     }
-    return new Uint8Array(await obj.arrayBuffer());
+    return obj.bytes();
   }
 
   async put(key: string, body: Uint8Array, opts: PutOptionsDto = {}): Promise<void> {
@@ -246,7 +241,7 @@ export class R2ObjectStoreBridge {
       prefix,
       limit: clampedLimit,
     };
-    if (cursor !== null && cursor.length > 0) {
+    if (cursor != null && cursor.length > 0) {
       listOpts.cursor = cursor;
     }
     const page = await this.bucket.list(listOpts);

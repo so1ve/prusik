@@ -1,11 +1,7 @@
 import { createHash, createHmac } from "node:crypto";
-import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { extractR2S3Credentials } from "../src/config.js";
-import type { OutboxEntryDto } from "../src/do/repo/atproto-store.js";
-import type { PackMetaDto, RepoGitSnapshotDto } from "../src/do/repo/git-store.js";
-import { base64ToBytes, bytesToBase64, bytesToHex, hexToBytes } from "../src/lib/encoding.js";
 import { assertAllowedOutboundUrl } from "../src/lib/ssrf.js";
 import {
   parseContentLength,
@@ -17,25 +13,7 @@ import type { HostedRepoDto } from "../src/types.js";
 import { parseEnvelope, sampleHostedRepo } from "./helpers.js";
 
 describe("Phase 1 platform drivers", () => {
-  it("encoding helpers round-trip hex/base64 and strictly reject malformed hex", () => {
-    const sample = new Uint8Array([0x00, 0x0f, 0x1a, 0xde, 0xad, 0xbe, 0xef, 0xff]);
-    const hex = bytesToHex(sample);
-    expect(hex).toBe("000f1adeadbeefff");
-    expect(hexToBytes(hex)).toEqual(sample);
-    expect(bytesToHex(new Uint8Array(0))).toBe("");
-    expect(hexToBytes("")).toEqual(new Uint8Array(0));
-
-    const b64 = bytesToBase64(sample);
-    expect(base64ToBytes(b64)).toEqual(sample);
-    expect(bytesToBase64(new Uint8Array(0))).toBe("");
-    expect(base64ToBytes("")).toEqual(new Uint8Array(0));
-
-    for (const badHex of ["1g", " 1", "-1", "+1", "abc", "0x12", "zz"]) {
-      expect(() => hexToBytes(badHex), `hexToBytes(${JSON.stringify(badHex)})`).toThrow();
-    }
-  });
-
-  it("parseContentLength and readBoundedBody strictly validate Content-Length headers", async () => {
+  it("parseContentLength and readBoundedBody validate Content-Length and reject chunked overflow", async () => {
     expect(parseContentLength(new Headers())).toBeNull();
     for (const invalid of ["", "   ", "-1", "+1", "1.5", "1e5", "12abc", "NaN", "Infinity"]) {
       expect(
@@ -58,7 +36,24 @@ describe("Phase 1 platform drivers", () => {
 
     await expect(
       readBoundedBody(new Headers({ "Content-Length": "100" }), null, 16),
-    ).rejects.toMatchObject({ code: "too_large" });
+    ).rejects.toMatchObject({ code: "too_large", limit: 16 });
+
+    // Chunked stream WITHOUT Content-Length overflowing maxBytes across chunks cancels cleanly
+    let canceled = false;
+    const chunkedOverflow = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(enc.encode("0123456789")); // 10 bytes
+        c.enqueue(enc.encode("abcdefg")); // +7 = 17 > 16
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+    await expect(readBoundedBody(new Headers(), chunkedOverflow, 16)).rejects.toMatchObject({
+      code: "too_large",
+      limit: 16,
+    });
+    expect(canceled).toBe(true);
   });
 
   it("SSRF guard rejects loopback, RFC1918, metadata, IPv6 transition/reserved prefixes, non-HTTP schemes, and allows public URLs", () => {
@@ -143,26 +138,40 @@ describe("Phase 1 platform drivers", () => {
 
   it("R2 bridge supports head, get, getRange, put if_not_exists, list, deleteBatch, and SigV4 presign", async () => {
     const store = new R2ObjectStoreBridge(env.OBJECTS, null);
-    expect(await store.head("packs/missing.pack")).toBeNull();
-    expect(await store.get("packs/missing.pack")).toBeNull();
+    expect(await store.head("packs/r2unit/missing.pack")).toBeNull();
+    expect(await store.get("packs/r2unit/missing.pack")).toBeNull();
 
     const payload = new TextEncoder().encode("0123456789abcdef");
-    await store.put("packs/a.pack", payload, {
+    await store.put("packs/r2unit/a.pack", payload, {
       content_type: "application/octet-stream",
       cache_control: "public, max-age=31536000, immutable",
       if_not_exists: true,
     });
+    await store.put("packs/r2unit/b.pack", new TextEncoder().encode("beta"), {});
 
     await expect(
-      store.put("packs/a.pack", new TextEncoder().encode("overwrite"), { if_not_exists: true }),
+      store.put("packs/r2unit/a.pack", new TextEncoder().encode("overwrite"), {
+        if_not_exists: true,
+      }),
     ).rejects.toMatchObject({ code: "already_exists" });
 
-    const meta = await store.head("packs/a.pack");
+    const meta = await store.head("packs/r2unit/a.pack");
     expect(meta?.size).toBe(16);
     expect(meta?.content_type).toBe("application/octet-stream");
 
-    const range = await store.getRange("packs/a.pack", 4, 10);
+    const full = await store.get("packs/r2unit/a.pack");
+    expect(full).toEqual(payload);
+
+    const range = await store.getRange("packs/r2unit/a.pack", 4, 10);
     expect(new TextDecoder().decode(range)).toBe("456789");
+
+    const page1 = await store.list("packs/r2unit/", null, 1);
+    expect(page1.objects.map((o) => o.key)).toEqual(["packs/r2unit/a.pack"]);
+    expect(page1.next_cursor).toBeTruthy();
+
+    const page2 = await store.list("packs/r2unit/", page1.next_cursor, 10);
+    expect(page2.objects.map((o) => o.key)).toEqual(["packs/r2unit/b.pack"]);
+    expect(page2.next_cursor).toBeNull();
 
     expect(extractR2S3Credentials({})).toBeNull();
     expect(
@@ -235,156 +244,9 @@ describe("Phase 1 platform drivers", () => {
     const expectedSig = createHmac("sha256", kSigning).update(stringToSign).digest("hex");
     expect(parsed.searchParams.get("X-Amz-Signature")).toBe(expectedSig);
 
-    await store.deleteBatch(["packs/a.pack"]);
-    expect(await store.head("packs/a.pack")).toBeNull();
-  });
-
-  it("RepoDO enforces Ref CAS, private outbox zero-leak, and alarm retired-pack R2 GC", async () => {
-    const repoDid = "did:plc:repodo00000000000000000001";
-    const stub = env.REPO_DO.getByName(repoDid);
-    const created = parseEnvelope<null>(
-      await stub.rpc("createRepo", JSON.stringify(sampleHostedRepo(repoDid))),
-    );
-    expect("ok" in created).toBe(true);
-
-    const oid1 = "11".repeat(32);
-    const oid2 = "22".repeat(32);
-    const oid3 = "33".repeat(32);
-
-    await env.OBJECTS.put(`packs/${repoDid}/p-retire.pack`, new Uint8Array([1, 2, 3, 4]));
-    const push1 = parseEnvelope(
-      await stub.rpc(
-        "commitPush",
-        JSON.stringify({
-          ref_updates: [{ name: "refs/heads/main", transition: { kind: "create", new: oid1 } }],
-          new_default_branch: null,
-          pack: {
-            pack_id: "p-retire",
-            level: 0,
-            byte_size: 4,
-            object_count: 1,
-            state: "Active",
-            created_at_secs: 100,
-          },
-          objects: [
-            {
-              oid: oid1,
-              kind: "commit",
-              pack_id: "p-retire",
-              pack_offset: 12,
-              compressed_len: 4,
-              uncompressed_len: 4,
-              delta_base: null,
-            },
-          ],
-          commits: [],
-          record_writes: [],
-          at_commit: null,
-          outbox: {
-            repo_did: repoDid,
-            rev: "3lubrptx57d10",
-            visibility: "private",
-            frame_b64: bytesToBase64(new Uint8Array([0xaa, 0xbb])),
-            delivered: false,
-            attempts: 0,
-            next_retry_at_secs: 0,
-          },
-        }),
-      ),
-    );
-    expect("ok" in push1).toBe(true);
-
-    const pending = parseEnvelope<OutboxEntryDto[]>(
-      await stub.rpc("outboxPending", JSON.stringify({ limit: 10 })),
-    );
-    expect("ok" in pending).toBe(true);
-    if ("ok" in pending) {
-      expect(pending.ok).toHaveLength(0);
-    }
-
-    const stale = parseEnvelope(
-      await stub.rpc(
-        "commitPush",
-        JSON.stringify({
-          ref_updates: [
-            { name: "refs/heads/main", transition: { kind: "advance", old: oid2, new: oid3 } },
-          ],
-          new_default_branch: null,
-          pack: null,
-          objects: [],
-          commits: [],
-          record_writes: [],
-          at_commit: null,
-          outbox: null,
-        }),
-      ),
-    );
-    expect("err" in stale).toBe(true);
-    if ("err" in stale) {
-      expect(stale.err.code).toBe("cas_conflict");
-    }
-
-    await runInDurableObject(stub, async (_instance, state) => {
-      state.storage.sql.exec(
-        "UPDATE git_packs SET state = 'retiring', retiring_at = 1 WHERE pack_id = ?",
-        "p-retire",
-      );
-      await state.storage.setAlarm(Date.now() + 1000);
-    });
-    const ranAlarm = await runDurableObjectAlarm(stub);
-    expect(ranAlarm).toBe(true);
-    expect(await env.OBJECTS.head(`packs/${repoDid}/p-retire.pack`)).toBeNull();
-    const packsAfter = parseEnvelope<PackMetaDto[]>(await stub.rpc("listPacks", "{}"));
-    expect(packsAfter).toEqual({ ok: [] });
-
-    // Regression: scheduleCompaction fires alarm once, clears due schedule, and leaves getAlarm() === null
-    const sched = parseEnvelope<null>(
-      await stub.rpc("scheduleCompaction", JSON.stringify({ delay_secs: 0 })),
-    );
-    expect(sched).toEqual({ ok: null });
-    const alarmBefore = await runInDurableObject(stub, (_instance, state) =>
-      state.storage.getAlarm(),
-    );
-    expect(alarmBefore).not.toBeNull();
-    expect(await runDurableObjectAlarm(stub)).toBe(true);
-    const alarmAfterCompaction = await runInDurableObject(stub, (_instance, state) =>
-      state.storage.getAlarm(),
-    );
-    expect(alarmAfterCompaction).toBeNull();
-    expect(await runDurableObjectAlarm(stub)).toBe(false);
-
-    // Regression: commitPush with a retiring pack (and no outbox) schedules GC alarm cleanly
-    const retiringPackKey = `packs/${repoDid}/p-retiring-on-push.pack`;
-    await env.OBJECTS.put(retiringPackKey, new Uint8Array([9, 8, 7]));
-    const pushRetiring = parseEnvelope(
-      await stub.rpc(
-        "commitPush",
-        JSON.stringify({
-          ref_updates: [],
-          new_default_branch: null,
-          pack: {
-            pack_id: "p-retiring-on-push",
-            level: 0,
-            byte_size: 3,
-            object_count: 1,
-            state: { Retiring: { retiring_at_secs: 1 } },
-            created_at_secs: 1,
-          },
-          objects: [],
-          commits: [],
-          record_writes: [],
-          at_commit: null,
-          outbox: null,
-        }),
-      ),
-    );
-    expect("ok" in pushRetiring).toBe(true);
-    expect(await runDurableObjectAlarm(stub)).toBe(true);
-    expect(await env.OBJECTS.head(retiringPackKey)).toBeNull();
-    const alarmAfterRetiringPush = await runInDurableObject(stub, (_instance, state) =>
-      state.storage.getAlarm(),
-    );
-    expect(alarmAfterRetiringPush).toBeNull();
+    await store.deleteBatch(["packs/r2unit/a.pack", "packs/r2unit/b.pack"]);
+    expect(await store.head("packs/r2unit/a.pack")).toBeNull();
+    expect(await store.list("packs/r2unit/", null, 10)).toEqual({ objects: [], next_cursor: null });
   });
 
   it("RegistryDO enforces registry uniqueness, deleted tombstones, and JTI replay protection", async () => {
@@ -432,169 +294,6 @@ describe("Phase 1 platform drivers", () => {
         ),
       ),
     ).toEqual({ ok: false });
-  });
-
-  it("RepoDO exportGitSnapshot returns consistent refs, inline/R2 packs, delta objects, and commits", async () => {
-    const repoDid = "did:plc:repodosnap0000000000000001";
-    const stub = env.REPO_DO.getByName(repoDid);
-    expect(
-      parseEnvelope(await stub.rpc("createRepo", JSON.stringify(sampleHostedRepo(repoDid)))),
-    ).toEqual({ ok: null });
-
-    const blobOid = "aa".repeat(32);
-    const deltaOid = "bb".repeat(32);
-    const treeOid = "cc".repeat(32);
-    const commit1Oid = "dd".repeat(32);
-    const commit2Oid = "ee".repeat(32);
-    const inlineRaw = new Uint8Array([0x50, 0x41, 0x43, 0x4b, 0x00, 0x00, 0x00, 0x02]);
-
-    expect(
-      parseEnvelope(
-        await stub.rpc(
-          "commitPush",
-          JSON.stringify({
-            ref_updates: [
-              { name: "refs/heads/main", transition: { kind: "create", new: commit1Oid } },
-              { name: "refs/tngl/keep/pr-1", transition: { kind: "create", new: commit2Oid } },
-            ],
-            new_default_branch: null,
-            pack: {
-              pack_id: "p-inline",
-              level: 0,
-              byte_size: inlineRaw.byteLength,
-              object_count: 2,
-              inline_bytes: bytesToBase64(inlineRaw),
-              state: "Active",
-              created_at_secs: 100,
-            },
-            objects: [
-              {
-                oid: blobOid,
-                kind: "blob",
-                pack_id: "p-inline",
-                pack_offset: 12,
-                compressed_len: 10,
-                uncompressed_len: 12,
-                delta_base: null,
-              },
-              {
-                oid: commit1Oid,
-                kind: "commit",
-                pack_id: "p-inline",
-                pack_offset: 22,
-                compressed_len: 20,
-                uncompressed_len: 40,
-                delta_base: null,
-              },
-            ],
-            commits: [
-              {
-                oid: commit1Oid,
-                tree_oid: treeOid,
-                parents: [],
-                author_time: 1_700_000_000,
-                committer_time: 1_700_000_000,
-                author_line: "Alice <alice@example.test>",
-                summary: "initial commit",
-              },
-            ],
-            record_writes: [],
-            at_commit: null,
-            outbox: null,
-          }),
-        ),
-      ),
-    ).toMatchObject({ ok: expect.anything() });
-
-    const retiringAt = Math.floor(Date.now() / 1000) + 3600;
-    expect(
-      parseEnvelope(
-        await stub.rpc(
-          "commitPush",
-          JSON.stringify({
-            ref_updates: [],
-            new_default_branch: null,
-            pack: {
-              pack_id: "p-r2-retiring",
-              level: 0,
-              byte_size: 4096,
-              object_count: 2,
-              state: { Retiring: { retiring_at_secs: retiringAt } },
-              created_at_secs: 200,
-            },
-            objects: [
-              {
-                oid: deltaOid,
-                kind: "blob",
-                pack_id: "p-r2-retiring",
-                pack_offset: 12,
-                compressed_len: 16,
-                uncompressed_len: 32,
-                delta_base: blobOid,
-              },
-              {
-                oid: commit2Oid,
-                kind: "commit",
-                pack_id: "p-r2-retiring",
-                pack_offset: 28,
-                compressed_len: 24,
-                uncompressed_len: 48,
-                delta_base: null,
-              },
-            ],
-            commits: [
-              {
-                oid: commit2Oid,
-                tree_oid: treeOid,
-                parents: [commit1Oid],
-                author_time: 1_700_000_100,
-                committer_time: 1_700_000_100,
-                author_line: "Alice <alice@example.test>",
-                summary: "second commit",
-              },
-            ],
-            record_writes: [],
-            at_commit: null,
-            outbox: null,
-          }),
-        ),
-      ),
-    ).toMatchObject({ ok: expect.anything() });
-
-    const snapEnv = parseEnvelope<RepoGitSnapshotDto>(await stub.rpc("exportGitSnapshot", "{}"));
-    expect("ok" in snapEnv).toBe(true);
-    if ("ok" in snapEnv) {
-      const snap = snapEnv.ok;
-      expect(snap.object_format).toBe("sha256");
-      expect(snap.default_branch).toBe("main");
-      expect(snap.refs).toEqual({
-        "refs/heads/main": commit1Oid,
-        "refs/tngl/keep/pr-1": commit2Oid,
-      });
-      expect(snap.packs).toEqual([
-        {
-          pack_id: "p-inline",
-          level: 0,
-          byte_size: inlineRaw.byteLength,
-          object_count: 2,
-          inline_bytes: bytesToBase64(inlineRaw),
-          state: "Active",
-          created_at_secs: 100,
-        },
-        {
-          pack_id: "p-r2-retiring",
-          level: 0,
-          byte_size: 4096,
-          object_count: 2,
-          state: { Retiring: { retiring_at_secs: retiringAt } },
-          created_at_secs: 200,
-        },
-      ]);
-      expect(snap.objects.find((o) => o.oid === deltaOid)?.delta_base).toBe(blobOid);
-      expect(snap.objects).toHaveLength(4);
-      expect(snap.commits.map((c) => c.oid)).toEqual([commit2Oid, commit1Oid]);
-      expect(snap.commits[0]?.parents).toEqual([commit1Oid]);
-    }
   });
 
   it("readBoundedOrSpillStream buffers within limit and streams full prefix+tail on spill without data loss", async () => {

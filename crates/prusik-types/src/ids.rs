@@ -1,6 +1,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use chrono::{DateTime, FixedOffset, SecondsFormat};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ParseError;
@@ -312,12 +313,6 @@ validated_id!(DidRkey, "DID record key", transform |s: &str| {
     is_valid_rkey(&did).then_some(did)
 });
 
-impl RepoDid {
-    pub fn is_plc(&self) -> bool {
-        self.0.starts_with("did:plc:")
-    }
-}
-
 impl KnotId {
     /// Builds a `did:web:<hostname>` knot identifier from a bare domain name.
     pub fn from_hostname(hostname: &str) -> Result<Self, ParseError> {
@@ -332,12 +327,6 @@ impl RepoRkey {
     pub fn from_repo_name(name: &RepoName) -> Result<Self, ParseError> {
         Self::new(name.as_str())?;
         Self::new(name.as_str().to_lowercase())
-    }
-}
-
-impl ServiceDid {
-    pub fn is_account(&self, account: &AccountDid) -> bool {
-        self.as_str() == account.as_str()
     }
 }
 
@@ -458,13 +447,6 @@ impl RecordRkey {
             Self::Minted(tid) => tid.as_str(),
             Self::Composed(key) => key.as_str(),
             Self::Subject(did) => did.as_str(),
-        }
-    }
-
-    pub fn as_tid(&self) -> Option<Tid> {
-        match self {
-            Self::Minted(tid) => Some(*tid),
-            _ => None,
         }
     }
 
@@ -606,43 +588,29 @@ impl UnixSeconds {
         self.0
     }
 
-    pub const fn micros(self) -> UnixMicros {
-        UnixMicros((if self.0 < 0 { 0 } else { self.0 as u64 }).saturating_mul(1_000_000))
-    }
-
     pub const fn saturating_add_secs(self, secs: i64) -> Self {
         Self(self.0.saturating_add(secs))
+    }
+
+    /// Formats this timestamp with `offset_seconds` (seconds east of UTC,
+    /// falling back to UTC if out of range) as RFC 3339 whole seconds (using
+    /// `Z` for UTC).
+    pub fn to_rfc3339(self, offset_seconds: i32) -> String {
+        let offset = FixedOffset::east_opt(offset_seconds)
+            .unwrap_or_else(|| FixedOffset::east_opt(0).expect("zero offset is valid"));
+        DateTime::from_timestamp(self.0, 0)
+            .unwrap_or_default()
+            .with_timezone(&offset)
+            .to_rfc3339_opts(SecondsFormat::Secs, true)
+    }
+
+    /// Formats this timestamp in UTC as RFC 3339 whole seconds (`...Z`).
+    pub fn to_rfc3339_utc(self) -> String {
+        self.to_rfc3339(0)
     }
 }
 
 impl fmt::Display for UnixSeconds {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, f)
-    }
-}
-
-/// Unix timestamp in microseconds.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
-)]
-#[serde(transparent)]
-pub struct UnixMicros(pub u64);
-
-impl UnixMicros {
-    pub const fn new(value: u64) -> Self {
-        Self(value)
-    }
-
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-
-    pub const fn seconds(self) -> UnixSeconds {
-        UnixSeconds((self.0 / 1_000_000) as i64)
-    }
-}
-
-impl fmt::Display for UnixMicros {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.0, f)
     }
@@ -660,8 +628,6 @@ mod tests {
                 .as_str(),
             "did:plc:7iza6de2dwap2sbkpav7c6c6"
         );
-        assert!(RepoDid::new("did:plc:squid").unwrap().is_plc());
-        assert!(!RepoDid::new("did:web:example.com").unwrap().is_plc());
 
         // did:web authority is lowercased while preserving %XX hex escapes
         assert_eq!(
@@ -675,7 +641,6 @@ mod tests {
         let svc = ServiceDid::new("did:web:Spindle.Example.COM").unwrap();
         assert_eq!(svc.as_str(), "did:web:spindle.example.com");
         let acc = AccountDid::from(&svc);
-        assert!(svc.is_account(&acc));
         assert_eq!(ServiceDid::from(acc), svc);
         assert_eq!(
             ServiceDid::from(KnotId::from_hostname("knot.example.com").unwrap()).as_str(),
@@ -723,15 +688,15 @@ mod tests {
         assert!(RepoRkey::new("x".repeat(513)).is_err());
 
         let tid_rkey = RecordRkey::new("3lubrptx57d22").unwrap();
-        assert!(tid_rkey.as_tid().is_some());
+        assert!(matches!(tid_rkey, RecordRkey::Minted(_)));
         assert!(tid_rkey.as_label_key().is_some());
 
         let slug_rkey = RecordRkey::new("wont-fix.2").unwrap();
-        assert!(slug_rkey.as_tid().is_none());
+        assert!(matches!(slug_rkey, RecordRkey::Composed(_)));
         assert!(slug_rkey.as_label_key().is_some());
 
         let did_rkey = RecordRkey::new("did:plc:squid").unwrap();
-        assert!(did_rkey.as_tid().is_none());
+        assert!(matches!(did_rkey, RecordRkey::Subject(_)));
         assert!(did_rkey.as_label_key().is_none());
 
         assert!(RecordRkey::new("did:web:knot.example.com:8080").is_err());
@@ -774,5 +739,62 @@ mod tests {
 
         assert!(AtUri::new("https://example.com").is_err());
         assert!(AtUri::new("at://did:plc:squid/bad/rkey/extra").is_err());
+    }
+
+    #[test]
+    fn clone_path_handles_dot_git_and_validation_boundaries() {
+        let plain = ClonePath::parse("prusik").unwrap();
+        let rkeys: Vec<&str> = plain.rkeys().map(RepoRkey::as_str).collect();
+        let names: Vec<&str> = plain.names().map(RepoName::as_str).collect();
+        assert_eq!(rkeys, ["prusik"]);
+        assert_eq!(names, ["prusik"]);
+
+        let suffixed = ClonePath::parse("prusik.git").unwrap();
+        let rkeys: Vec<&str> = suffixed.rkeys().map(RepoRkey::as_str).collect();
+        let names: Vec<&str> = suffixed.names().map(RepoName::as_str).collect();
+        assert_eq!(rkeys, ["prusik.git", "prusik"]);
+        assert_eq!(names, ["prusik.git", "prusik"]);
+
+        // Double `.git` strips only the trailing suffix.
+        let double = ClonePath::parse("foo.git.git").unwrap();
+        let names: Vec<&str> = double.names().map(RepoName::as_str).collect();
+        assert_eq!(names, ["foo.git.git", "foo.git"]);
+
+        // Literal `.git`: stripped empty segment is dropped; raw `.git` stays.
+        let bare_dot_git = ClonePath::parse(".git").unwrap();
+        let rkeys: Vec<&str> = bare_dot_git.rkeys().map(RepoRkey::as_str).collect();
+        let names: Vec<&str> = bare_dot_git.names().map(RepoName::as_str).collect();
+        assert_eq!(rkeys, [".git"]);
+        assert_eq!(names, [".git"]);
+
+        // Valid RepoName (`c++`) that is not a valid RepoRkey.
+        let cpp = ClonePath::parse("c++.git").unwrap();
+        assert_eq!(cpp.rkeys().count(), 0);
+        let names: Vec<&str> = cpp.names().map(RepoName::as_str).collect();
+        assert_eq!(names, ["c++.git", "c++"]);
+
+        // `..git` is invalid as RepoName (contains `..`) and strips to `.`
+        // (invalid for both), leaving only the raw RepoRkey candidate.
+        let dot_dot_git = ClonePath::parse("..git").unwrap();
+        let rkeys: Vec<&str> = dot_dot_git.rkeys().map(RepoRkey::as_str).collect();
+        assert_eq!(rkeys, ["..git"]);
+        assert_eq!(dot_dot_git.names().count(), 0);
+
+        for bad in ["", ".", "..", "a/b", "a/b.git"] {
+            assert!(ClonePath::parse(bad).is_none(), "expected None for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn unix_seconds_formats_rfc3339_utc_and_offsets() {
+        let ts = UnixSeconds::new(1_700_000_000);
+        assert_eq!(ts.to_rfc3339_utc(), "2023-11-14T22:13:20Z");
+        assert_eq!(
+            ts.to_rfc3339(5 * 3600 + 30 * 60),
+            "2023-11-15T03:43:20+05:30"
+        );
+        assert_eq!(ts.to_rfc3339(-7 * 3600), "2023-11-14T15:13:20-07:00");
+        // Out-of-range offset falls back to UTC.
+        assert_eq!(ts.to_rfc3339(i32::MAX), "2023-11-14T22:13:20Z");
     }
 }

@@ -51,28 +51,36 @@ impl SidebandChannel {
     }
 }
 
-fn parse_hex_len(prefix: &[u8]) -> Result<usize, GitError> {
+/// Parses a 4-byte ASCII hexadecimal pkt-line length prefix.
+pub fn parse_hex_len(prefix: &[u8]) -> Result<usize, GitError> {
     if prefix.len() != 4 {
         return Err(GitError::Protocol(
             "truncated pkt-line length prefix".into(),
         ));
     }
-    let mut len = 0usize;
-    for &b in prefix {
-        let nibble = match b {
-            b'0'..=b'9' => (b - b'0') as usize,
-            b'a'..=b'f' => (b - b'a' + 10) as usize,
-            b'A'..=b'F' => (b - b'A' + 10) as usize,
-            _ => {
-                return Err(GitError::Protocol(format!(
-                    "invalid pkt-line length prefix {:?}",
-                    String::from_utf8_lossy(prefix)
-                )));
-            }
-        };
-        len = (len << 4) | nibble;
+    if !prefix.iter().all(u8::is_ascii_hexdigit) {
+        return Err(GitError::Protocol(format!(
+            "invalid pkt-line length prefix {:?}",
+            String::from_utf8_lossy(prefix)
+        )));
     }
-    Ok(len)
+    let hex = std::str::from_utf8(prefix).expect("ASCII hex digits are valid UTF-8");
+    usize::from_str_radix(hex, 16).map_err(|_| {
+        GitError::Protocol(format!(
+            "invalid pkt-line length prefix {:?}",
+            String::from_utf8_lossy(prefix)
+        ))
+    })
+}
+
+/// Appends a lowercase 4-byte ASCII hexadecimal pkt-line length prefix for
+/// `len` to `out`.
+pub fn push_hex_len(out: &mut Vec<u8>, len: usize) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push(HEX[(len >> 12) & 0xf]);
+    out.push(HEX[(len >> 8) & 0xf]);
+    out.push(HEX[(len >> 4) & 0xf]);
+    out.push(HEX[len & 0xf]);
 }
 
 /// Iterates pkt-line frames in `input`, yielding `(PktLine,
@@ -161,21 +169,14 @@ pub fn write_data(out: &mut Vec<u8>, payload: &[u8]) -> Result<(), GitError> {
             payload.len()
         )));
     }
-    write_len_prefix(out, payload.len() + 4);
+    push_hex_len(out, payload.len() + 4);
     out.extend_from_slice(payload);
     Ok(())
 }
 
 /// Truncates `s` to at most `max_bytes` bytes on a UTF-8 character boundary.
 pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+    &s[..s.floor_char_boundary(max_bytes)]
 }
 
 /// Writes a UTF-8 string as a single data pkt-line frame.
@@ -189,7 +190,7 @@ pub fn write_str(out: &mut Vec<u8>, line: &str) -> Result<(), GitError> {
 pub fn write_line_truncated(out: &mut Vec<u8>, content: &str) {
     let body = content.strip_suffix('\n').unwrap_or(content);
     let truncated = truncate_utf8(body, MAX_PKT_DATA - 1);
-    write_len_prefix(out, truncated.len() + 1 + 4);
+    push_hex_len(out, truncated.len() + 1 + 4);
     out.extend_from_slice(truncated.as_bytes());
     out.push(b'\n');
 }
@@ -204,34 +205,11 @@ pub fn write_delim(out: &mut Vec<u8>) {
     out.extend_from_slice(DELIM_PKT);
 }
 
-/// Writes a `0002` response-end packet (protocol v2).
-pub fn write_response_end(out: &mut Vec<u8>) {
-    out.extend_from_slice(RESPONSE_END_PKT);
-}
-
-/// Writes a single sideband packet on `channel`.
-pub fn write_band(
-    out: &mut Vec<u8>,
-    channel: SidebandChannel,
-    payload: &[u8],
-) -> Result<(), GitError> {
-    if payload.len() > MAX_SIDEBAND_DATA {
-        return Err(GitError::Protocol(format!(
-            "sideband payload length {} exceeds maximum {MAX_SIDEBAND_DATA}",
-            payload.len()
-        )));
-    }
-    write_len_prefix(out, payload.len() + 5);
-    out.push(channel.as_byte());
-    out.extend_from_slice(payload);
-    Ok(())
-}
-
 /// Writes arbitrary-length `data` split across one or more sideband packets on
 /// `channel`.
 pub fn write_band_chunks(out: &mut Vec<u8>, channel: SidebandChannel, data: &[u8]) {
     for chunk in data.chunks(MAX_SIDEBAND_DATA) {
-        write_len_prefix(out, chunk.len() + 5);
+        push_hex_len(out, chunk.len() + 5);
         out.push(channel.as_byte());
         out.extend_from_slice(chunk);
     }
@@ -245,12 +223,4 @@ pub fn parse_sideband(payload: &[u8]) -> Result<(SidebandChannel, &[u8]), GitErr
     let channel = SidebandChannel::from_byte(band)
         .ok_or_else(|| GitError::Protocol(format!("unknown sideband channel {band}")))?;
     Ok((channel, rest))
-}
-
-fn write_len_prefix(out: &mut Vec<u8>, len: usize) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    out.push(HEX[(len >> 12) & 0xf]);
-    out.push(HEX[(len >> 8) & 0xf]);
-    out.push(HEX[(len >> 4) & 0xf]);
-    out.push(HEX[len & 0xf]);
 }

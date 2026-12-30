@@ -28,25 +28,12 @@ pub enum RawEntryKind {
     RefDelta { base_oid: Oid },
 }
 
-/// A single fully unpacked object from a self-contained packfile.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnpackedObject {
-    pub oid: Oid,
-    pub kind: ObjectKind,
-    pub data: Bytes,
-    pub pack_offset: u64,
-    pub compressed_len: u64,
-    pub delta_base: Option<Oid>,
-}
-
 /// Output of ingesting a packfile (including optional thin-pack repair and
 /// commit-graph extraction).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngestedPack {
     /// Self-contained valid Git PACK v2 bytes with verified trailing checksum.
     pub pack_bytes: Bytes,
-    /// Trailing SHA-1 or SHA-256 checksum of `pack_bytes`.
-    pub pack_checksum: Oid,
     /// Total object count encoded in the PACK header.
     pub object_count: u64,
     /// Exact byte locations for every object present in `pack_bytes`.
@@ -54,23 +41,45 @@ pub struct IngestedPack {
     /// Extracted commit-graph metadata rows for all commits in the incoming
     /// pack.
     pub commits: Vec<CommitRow>,
-    /// Whether external base objects were fetched and appended (`fix_thin`).
-    pub was_thin: bool,
-    /// OIDs of external base objects appended during thin-pack completion.
-    pub appended_bases: Vec<Oid>,
 }
 
-/// Returns a valid empty 0-object PACK v2 for `format`.
-pub fn empty_pack(format: ObjectFormat) -> Bytes {
-    let mut out = Vec::with_capacity(12 + format.hash_len());
+/// Allocates a PACK v2 output buffer initialized with the 12-byte header.
+pub(crate) fn begin_pack(count: u32, estimated_capacity: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(estimated_capacity);
     out.extend_from_slice(PACK_MAGIC);
     out.extend_from_slice(&PACK_VERSION.to_be_bytes());
-    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(&count.to_be_bytes());
+    out
+}
+
+/// Estimates initial output buffer capacity for emitting `locs` into a PACK v2.
+pub(crate) fn estimate_pack_capacity<'a>(
+    locs: impl Iterator<Item = &'a PackLocation>,
+    format: ObjectFormat,
+) -> usize {
+    locs.map(|loc| usize::try_from(loc.compressed_len).unwrap_or(0))
+        .fold(12 + format.hash_len(), usize::saturating_add)
+        .min(4 * 1024 * 1024)
+}
+
+/// Appends the trailing SHA-1 / SHA-256 pack checksum to `out`, returning
+/// `(pack_bytes, checksum)`.
+pub(crate) fn finish_pack(
+    format: ObjectFormat,
+    mut out: Vec<u8>,
+) -> Result<(Bytes, Oid), GitError> {
     let mut hasher = PackHasher::new(format);
     hasher.update(&out);
-    let checksum = hasher.try_finalize().unwrap();
+    let checksum = hasher.try_finalize()?;
     out.extend_from_slice(checksum.as_bytes());
-    Bytes::from(out)
+    Ok((Bytes::from(out), checksum))
+}
+
+/// Returns a valid empty 0-object PACK v2 and its trailing checksum for
+/// `format`.
+pub fn empty_pack(format: ObjectFormat) -> (Bytes, Oid) {
+    let out = begin_pack(0, 12 + format.hash_len());
+    finish_pack(format, out).expect("empty PACK v2 header cannot trigger hash collision")
 }
 
 /// Encodes a Git PACK v2 variable-length entry header (`type_code` in `1..=4 |
@@ -90,20 +99,6 @@ pub fn encode_entry_header(type_code: u8, mut size: u64, out: &mut Vec<u8>) {
         }
         out.push(next);
     }
-}
-
-/// Encodes an `OFS_DELTA` backward byte distance into `out`.
-pub fn encode_ofs_delta_offset(mut back_offset: u64, out: &mut Vec<u8>) {
-    let mut encoded = Vec::with_capacity(10);
-    encoded.push((back_offset & 0x7f) as u8);
-    back_offset >>= 7;
-    while back_offset > 0 {
-        back_offset -= 1;
-        encoded.push(0x80 | ((back_offset & 0x7f) as u8));
-        back_offset >>= 7;
-    }
-    encoded.reverse();
-    out.extend_from_slice(&encoded);
 }
 
 /// Decodes a single PACK v2 entry header (type + declared size + optional delta
@@ -128,13 +123,11 @@ pub fn decode_entry_header(
             .get(pos)
             .ok_or_else(|| GitError::Pack("truncated pack entry size varint".into()))?;
         pos += 1;
-        if shift >= 64 {
+        let bits = u64::from(byte & 0x7f);
+        if shift >= 64 || (shift > 57 && (bits >> (64 - shift)) != 0) {
             return Err(GitError::Pack("pack entry size varint overflow".into()));
         }
-        let shifted = u64::from(byte & 0x7f)
-            .checked_shl(shift)
-            .ok_or_else(|| GitError::Pack("pack entry size varint overflow".into()))?;
-        size |= shifted;
+        size |= bits << shift;
         shift += 7;
     }
 
@@ -156,7 +149,7 @@ pub fn decode_entry_header(
                 pos += 1;
                 back_offset = back_offset
                     .checked_add(1)
-                    .and_then(|v| v.checked_shl(7))
+                    .and_then(|v| v.checked_mul(128))
                     .map(|v| v | u64::from(b & 0x7f))
                     .ok_or_else(|| GitError::Pack("OFS_DELTA offset overflow".into()))?;
             }
@@ -262,24 +255,16 @@ pub fn inflate_bounded(
 /// Returns [`GitError::LimitExceeded`] (`PackBytes`) when decompressed output
 /// exceeds `max_bytes` and [`GitError::Protocol`] on malformed gzip input.
 pub fn gunzip_bounded(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, GitError> {
-    let mut decoder = GzDecoder::new(input);
     let mut out = Vec::new();
-    let mut buf = [0u8; INFLATE_CHUNK_BYTES];
-    loop {
-        let n = decoder
-            .read(&mut buf)
-            .map_err(|err| GitError::Protocol(format!("invalid gzip body: {err}")))?;
-        if n == 0 {
-            break;
-        }
-        let next_len = out.len().saturating_add(n);
-        if next_len > max_bytes {
-            return Err(GitError::LimitExceeded(PackLimitExceeded::PackBytes {
-                actual: next_len as u64,
-                limit: max_bytes as u64,
-            }));
-        }
-        out.extend_from_slice(&buf[..n]);
+    GzDecoder::new(input)
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|err| GitError::Protocol(format!("invalid gzip body: {err}")))?;
+    if out.len() > max_bytes {
+        return Err(GitError::LimitExceeded(PackLimitExceeded::PackBytes {
+            actual: out.len() as u64,
+            limit: max_bytes as u64,
+        }));
     }
     Ok(out)
 }
@@ -366,7 +351,6 @@ struct ResolvedEntry {
 }
 
 struct ParsedPack {
-    checksum: Oid,
     payload_end: usize,
     entries: Vec<ParsedEntry>,
     total_inflated: u64,
@@ -440,48 +424,10 @@ fn parse_raw_pack(
     }
 
     Ok(ParsedPack {
-        checksum: actual_checksum,
         payload_end,
         entries,
         total_inflated,
     })
-}
-
-/// Synchronously unpacks a self-contained Git PACK v2, verifying checksums,
-/// delta chains, and enforcing [`PackLimits`] against decompression and
-/// delta-expansion bombs.
-pub fn unpack_pack(
-    pack: &[u8],
-    format: ObjectFormat,
-    limits: PackLimits,
-) -> Result<Vec<UnpackedObject>, GitError> {
-    let mut parsed = parse_raw_pack(pack, format, limits)?;
-    let (resolved, unresolved) = resolve_entries(
-        &mut parsed.entries,
-        format,
-        limits,
-        &mut parsed.total_inflated,
-        &HashMap::new(),
-    )?;
-    if let Some(missing) = unresolved.into_iter().next() {
-        return Err(GitError::MissingDeltaBase(missing));
-    }
-
-    let mut out = Vec::with_capacity(parsed.entries.len());
-    for (entry, res) in parsed.entries.into_iter().zip(resolved) {
-        let res = res.ok_or_else(|| {
-            GitError::Pack("unresolvable delta cycle or missing base in packfile".into())
-        })?;
-        out.push(UnpackedObject {
-            oid: res.oid,
-            kind: res.kind,
-            data: res.data,
-            pack_offset: entry.offset,
-            compressed_len: entry.compressed_len,
-            delta_base: res.delta_base,
-        });
-    }
-    Ok(out)
 }
 
 /// Asynchronously ingests a Git PACK v2:
@@ -506,9 +452,12 @@ pub async fn ingest_pack(
     let mut parsed = parse_raw_pack(pack, format, limits)?;
     let mut external_bases: HashMap<Oid, (ObjectKind, Bytes)> = HashMap::new();
     let mut appended_order: Vec<Oid> = Vec::new();
+    let mut resolved: Vec<Option<ResolvedEntry>> =
+        (0..parsed.entries.len()).map(|_| None).collect();
 
-    let (mut resolved, mut missing) = resolve_entries(
+    let mut missing = resolve_entries(
         &mut parsed.entries,
+        &mut resolved,
         format,
         limits,
         &mut parsed.total_inflated,
@@ -532,27 +481,30 @@ pub async fn ingest_pack(
         }
 
         let fetched = reader.read_batch(&to_fetch).await?;
+        let mut added_any = false;
         for oid in &to_fetch {
             let Some((kind, bytes)) = fetched.get(oid) else {
-                return Err(GitError::MissingDeltaBase(*oid));
+                continue;
             };
             limits.check_object_bytes(bytes.len() as u64)?;
             parsed.total_inflated = parsed.total_inflated.saturating_add(bytes.len() as u64);
             limits.check_total_inflated_bytes(parsed.total_inflated)?;
             external_bases.insert(*oid, (*kind, bytes.clone()));
             appended_order.push(*oid);
+            added_any = true;
+        }
+        if !added_any {
+            return Err(GitError::MissingDeltaBase(to_fetch[0]));
         }
 
-        let (next_resolved, next_missing) = resolve_entries_continue(
+        missing = resolve_entries(
             &mut parsed.entries,
-            resolved,
+            &mut resolved,
             format,
             limits,
             &mut parsed.total_inflated,
             &external_bases,
         )?;
-        resolved = next_resolved;
-        missing = next_missing;
     }
 
     let mut incoming_objects: HashMap<Oid, (ObjectKind, Bytes)> =
@@ -586,37 +538,24 @@ pub async fn ingest_pack(
 
     // Verify connectivity before finalizing if pushed targets were supplied.
     if !required_targets.is_empty() {
-        if let Some(reader) = reader {
-            verify_connectivity(
-                required_targets,
-                &incoming_objects,
-                reader.meta().as_ref(),
-                reader.repo(),
-                format,
-            )
-            .await?;
-        } else {
-            verify_connectivity_local(required_targets, &incoming_objects, format)?;
-        }
+        verify_connectivity(
+            required_targets,
+            &incoming_objects,
+            reader.map(|r| (r.meta().as_ref(), r.repo())),
+            format,
+        )
+        .await?;
     }
 
-    let was_thin = !appended_order.is_empty();
-    let (pack_bytes, pack_checksum, object_count) = if !was_thin {
-        (
-            Bytes::copy_from_slice(pack),
-            parsed.checksum,
-            parsed.entries.len() as u64,
-        )
+    let (pack_bytes, object_count) = if appended_order.is_empty() {
+        (Bytes::copy_from_slice(pack), parsed.entries.len() as u64)
     } else {
         let new_count = parsed.entries.len() + appended_order.len();
         limits.check_objects(new_count)?;
         let count_u32 = u32::try_from(new_count)
             .map_err(|_| GitError::Pack("repaired pack object count overflows u32".into()))?;
 
-        let mut out = Vec::with_capacity(pack.len() + appended_order.len() * 128);
-        out.extend_from_slice(PACK_MAGIC);
-        out.extend_from_slice(&PACK_VERSION.to_be_bytes());
-        out.extend_from_slice(&count_u32.to_be_bytes());
+        let mut out = begin_pack(count_u32, pack.len() + appended_order.len() * 128);
         // Copy all original entries at identical offsets so every OFS_DELTA
         // stays valid.
         out.extend_from_slice(&pack[12..parsed.payload_end]);
@@ -643,22 +582,16 @@ pub async fn ingest_pack(
             }
         }
 
-        let mut hasher = PackHasher::new(format);
-        hasher.update(&out);
-        let checksum = hasher.try_finalize()?;
-        out.extend_from_slice(checksum.as_bytes());
-        limits.check_pack_bytes(out.len() as u64)?;
-        (Bytes::from(out), checksum, new_count as u64)
+        let (bytes, _) = finish_pack(format, out)?;
+        limits.check_pack_bytes(bytes.len() as u64)?;
+        (bytes, new_count as u64)
     };
 
     Ok(IngestedPack {
         pack_bytes,
-        pack_checksum,
         object_count,
         objects: locations,
         commits,
-        was_thin,
-        appended_bases: appended_order,
     })
 }
 
@@ -669,8 +602,7 @@ pub async fn ingest_pack(
 pub async fn verify_connectivity(
     targets: &[Oid],
     incoming: &HashMap<Oid, (ObjectKind, Bytes)>,
-    meta: &dyn GitMetaReader,
-    repo: &RepoDid,
+    meta: Option<(&dyn GitMetaReader, &RepoDid)>,
     format: ObjectFormat,
 ) -> Result<(), GitError> {
     let mut visited_incoming: HashSet<Oid> = HashSet::new();
@@ -686,6 +618,9 @@ pub async fn verify_connectivity(
 
     while let Some((oid, expected_kind)) = queue.pop_front() {
         let Some((kind, data)) = incoming.get(&oid) else {
+            if meta.is_none() {
+                return Err(GitError::MissingObject(oid));
+            }
             match external_demands.entry(oid) {
                 std::collections::hash_map::Entry::Vacant(e) => {
                     external_order.push(oid);
@@ -719,15 +654,14 @@ pub async fn verify_connectivity(
         }
     }
 
-    if !external_order.is_empty() {
-        let locations = meta.lookup_objects(repo, &external_order).await?;
-        if locations.len() != external_order.len() {
-            return Err(GitError::Pack(
-                "meta store lookup_objects returned mismatched length".into(),
-            ));
-        }
-        for (oid, loc) in external_order.into_iter().zip(locations) {
-            let Some(loc) = loc else {
+    if let Some((meta, repo)) = meta
+        && !external_order.is_empty()
+    {
+        let locations = meta.lookup_objects(repo, &external_order, 0).await?;
+        let found_by_oid: HashMap<Oid, PackLocation> =
+            locations.into_iter().map(|loc| (loc.oid, loc)).collect();
+        for oid in external_order {
+            let Some(loc) = found_by_oid.get(&oid) else {
                 return Err(GitError::MissingObject(oid));
             };
             if let Some(expected_kinds) = external_demands.get(&oid) {
@@ -744,40 +678,6 @@ pub async fn verify_connectivity(
         }
     }
 
-    Ok(())
-}
-
-fn verify_connectivity_local(
-    targets: &[Oid],
-    incoming: &HashMap<Oid, (ObjectKind, Bytes)>,
-    format: ObjectFormat,
-) -> Result<(), GitError> {
-    let mut visited_incoming: HashSet<Oid> = HashSet::new();
-    let mut queue: VecDeque<(Oid, Option<ObjectKind>)> = VecDeque::new();
-
-    for &target in targets {
-        if !target.is_null() {
-            queue.push_back((target, None));
-        }
-    }
-
-    while let Some((oid, expected_kind)) = queue.pop_front() {
-        let Some((kind, data)) = incoming.get(&oid) else {
-            return Err(GitError::MissingObject(oid));
-        };
-        if let Some(expected) = expected_kind
-            && *kind != expected
-        {
-            return Err(GitError::ObjectTypeMismatch {
-                oid,
-                expected,
-                actual: *kind,
-            });
-        }
-        if visited_incoming.insert(oid) {
-            collect_object_refs(oid, *kind, data, format, &mut queue)?;
-        }
-    }
     Ok(())
 }
 
@@ -841,30 +741,12 @@ fn collect_object_refs(
 
 fn resolve_entries(
     entries: &mut [ParsedEntry],
+    resolved: &mut [Option<ResolvedEntry>],
     format: ObjectFormat,
     limits: PackLimits,
     total_inflated: &mut u64,
     external_bases: &HashMap<Oid, (ObjectKind, Bytes)>,
-) -> Result<(Vec<Option<ResolvedEntry>>, Vec<Oid>), GitError> {
-    let resolved = (0..entries.len()).map(|_| None).collect();
-    resolve_entries_continue(
-        entries,
-        resolved,
-        format,
-        limits,
-        total_inflated,
-        external_bases,
-    )
-}
-
-fn resolve_entries_continue(
-    entries: &mut [ParsedEntry],
-    mut resolved: Vec<Option<ResolvedEntry>>,
-    format: ObjectFormat,
-    limits: PackLimits,
-    total_inflated: &mut u64,
-    external_bases: &HashMap<Oid, (ObjectKind, Bytes)>,
-) -> Result<(Vec<Option<ResolvedEntry>>, Vec<Oid>), GitError> {
+) -> Result<Vec<Oid>, GitError> {
     let by_offset: HashMap<u64, usize> = entries
         .iter()
         .enumerate()
@@ -885,7 +767,7 @@ fn resolve_entries_continue(
             if resolved[idx].is_some() {
                 continue;
             }
-            match entries[idx].kind {
+            let base_info = match entries[idx].kind {
                 RawEntryKind::Base(kind) => {
                     let data = std::mem::take(&mut entries[idx].payload);
                     let oid = try_compute_object_oid(format, kind, &data)?;
@@ -898,6 +780,7 @@ fn resolve_entries_continue(
                         delta_base: None,
                     });
                     progressed = true;
+                    continue;
                 }
                 RawEntryKind::OfsDelta { back_offset } => {
                     let base_offset =
@@ -912,56 +795,40 @@ fn resolve_entries_continue(
                             "OFS_DELTA base offset {base_offset} does not match any pack entry"
                         )));
                     };
-                    if let Some(base) = &resolved[base_idx] {
-                        let depth = base.depth + 1;
-                        limits.check_delta_depth(depth)?;
-                        let base_kind = base.kind;
-                        let base_oid = base.oid;
-                        let reconstructed = apply_delta(&base.data, &entries[idx].payload, limits)?;
-                        *total_inflated = total_inflated.saturating_add(reconstructed.len() as u64);
-                        limits.check_total_inflated_bytes(*total_inflated)?;
-                        entries[idx].payload.clear();
-                        let oid = try_compute_object_oid(format, base_kind, &reconstructed)?;
-                        by_oid.insert(oid, idx);
-                        resolved[idx] = Some(ResolvedEntry {
-                            oid,
-                            kind: base_kind,
-                            data: Bytes::from(reconstructed),
-                            depth,
-                            delta_base: Some(base_oid),
-                        });
-                        progressed = true;
-                    }
+                    resolved[base_idx]
+                        .as_ref()
+                        .map(|b| (b.oid, b.kind, b.data.clone(), b.depth))
                 }
                 RawEntryKind::RefDelta { base_oid } => {
-                    let base_info = if let Some(&base_idx) = by_oid.get(&base_oid) {
+                    if let Some(&base_idx) = by_oid.get(&base_oid) {
                         resolved[base_idx]
                             .as_ref()
-                            .map(|b| (b.kind, b.data.clone(), b.depth))
+                            .map(|b| (base_oid, b.kind, b.data.clone(), b.depth))
                     } else {
                         external_bases
                             .get(&base_oid)
-                            .map(|(k, d)| (*k, d.clone(), 0usize))
-                    };
-                    if let Some((base_kind, base_data, base_depth)) = base_info {
-                        let depth = base_depth + 1;
-                        limits.check_delta_depth(depth)?;
-                        let reconstructed = apply_delta(&base_data, &entries[idx].payload, limits)?;
-                        *total_inflated = total_inflated.saturating_add(reconstructed.len() as u64);
-                        limits.check_total_inflated_bytes(*total_inflated)?;
-                        entries[idx].payload.clear();
-                        let oid = try_compute_object_oid(format, base_kind, &reconstructed)?;
-                        by_oid.insert(oid, idx);
-                        resolved[idx] = Some(ResolvedEntry {
-                            oid,
-                            kind: base_kind,
-                            data: Bytes::from(reconstructed),
-                            depth,
-                            delta_base: Some(base_oid),
-                        });
-                        progressed = true;
+                            .map(|(k, d)| (base_oid, *k, d.clone(), 0usize))
                     }
                 }
+            };
+
+            if let Some((base_oid, base_kind, base_data, base_depth)) = base_info {
+                let depth = base_depth + 1;
+                limits.check_delta_depth(depth)?;
+                let reconstructed = apply_delta(&base_data, &entries[idx].payload, limits)?;
+                *total_inflated = total_inflated.saturating_add(reconstructed.len() as u64);
+                limits.check_total_inflated_bytes(*total_inflated)?;
+                entries[idx].payload.clear();
+                let oid = try_compute_object_oid(format, base_kind, &reconstructed)?;
+                by_oid.insert(oid, idx);
+                resolved[idx] = Some(ResolvedEntry {
+                    oid,
+                    kind: base_kind,
+                    data: Bytes::from(reconstructed),
+                    depth,
+                    delta_base: Some(base_oid),
+                });
+                progressed = true;
             }
         }
     }
@@ -979,5 +846,5 @@ fn resolve_entries_continue(
         }
     }
 
-    Ok((resolved, missing))
+    Ok(missing)
 }

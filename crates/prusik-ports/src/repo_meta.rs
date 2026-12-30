@@ -367,7 +367,6 @@ pub struct HandoverRecord {
     pub target_knot: KnotId,
     pub target_url: String,
     pub phase: HandoverPhase,
-    pub token_hash: String,
     pub updated_at: UnixSeconds,
 }
 
@@ -421,47 +420,27 @@ pub trait RepoMetaStore: GitMetaReader + MaybeSend + 'static {
 
     /// Lists `(collection, rkey, cid)` for every record in `repo` without
     /// loading full CBOR record bodies.
-    ///
-    /// Storage backends should override this with a projection query
-    /// (`SELECT collection, rkey, cid FROM at_records`) to avoid transferring
-    /// record bodies on commit preparation.
     fn list_record_cids<'a>(
         &'a self,
         repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<RecordCidEntry>, PortError>> {
-        Box::pin(async move {
-            let records = self.all_records(repo).await?;
-            Ok(records
-                .into_iter()
-                .map(|rec| RecordCidEntry {
-                    collection: rec.collection,
-                    rkey: rec.rkey,
-                    cid: rec.cid,
-                })
-                .collect())
-        })
-    }
+    ) -> BoxFuture<'a, Result<Vec<RecordCidEntry>, PortError>>;
 
     /// Lists persisted version-chain entries for `(collection, rkey)` in
     /// `repo`.
     fn list_record_versions<'a>(
         &'a self,
-        _repo: &'a RepoDid,
-        _query: ListRecordVersionsQuery,
-    ) -> BoxFuture<'a, Result<RecordVersionsPage, PortError>> {
-        Box::pin(async { Ok(RecordVersionsPage::default()) })
-    }
+        repo: &'a RepoDid,
+        query: ListRecordVersionsQuery,
+    ) -> BoxFuture<'a, Result<RecordVersionsPage, PortError>>;
 
     /// Loads historical record CBOR blocks by CID (for
     /// `com.atproto.sync.getBlocks` queries targeting superseded or erased
     /// versions).
     fn historical_record_blocks<'a>(
         &'a self,
-        _repo: &'a RepoDid,
-        _cids: &'a [RecordCid],
-    ) -> BoxFuture<'a, Result<Vec<HistoricalRecordBlock>, PortError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
+        repo: &'a RepoDid,
+        cids: &'a [RecordCid],
+    ) -> BoxFuture<'a, Result<Vec<HistoricalRecordBlock>, PortError>>;
 
     fn collections<'a>(
         &'a self,
@@ -542,12 +521,6 @@ pub trait RepoMetaStore: GitMetaReader + MaybeSend + 'static {
         delay_secs: u64,
     ) -> BoxFuture<'a, Result<(), PortError>>;
 
-    fn outbox_pending<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        limit: u32,
-    ) -> BoxFuture<'a, Result<Vec<OutboxEntry>, PortError>>;
-
     fn mark_outbox_delivered<'a>(
         &'a self,
         repo: &'a RepoDid,
@@ -558,161 +531,81 @@ pub trait RepoMetaStore: GitMetaReader + MaybeSend + 'static {
     /// the persisted lease (including its authoritative `lease_version`).
     fn upsert_lease<'a>(
         &'a self,
-        _repo: &'a RepoDid,
-        _lease: SpaceLease,
-    ) -> BoxFuture<'a, Result<SpaceLease, PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RepoMetaStore::upsert_lease not supported".into(),
-            ))
-        })
-    }
+        repo: &'a RepoDid,
+        lease: SpaceLease,
+    ) -> BoxFuture<'a, Result<SpaceLease, PortError>>;
 
     /// Lists all leases recorded for `repo`.
     fn list_leases<'a>(
         &'a self,
-        _repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<SpaceLease>, PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RepoMetaStore::list_leases not supported".into(),
-            ))
-        })
-    }
+        repo: &'a RepoDid,
+    ) -> BoxFuture<'a, Result<Vec<SpaceLease>, PortError>>;
 
     /// Removes leases on `repo` whose `expires_at <= now` and returns the
     /// number of revoked leases.
     fn revoke_expired_leases<'a>(
         &'a self,
-        _repo: &'a RepoDid,
-        _now: UnixSeconds,
-    ) -> BoxFuture<'a, Result<u64, PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RepoMetaStore::revoke_expired_leases not supported".into(),
-            ))
-        })
-    }
+        repo: &'a RepoDid,
+        now: UnixSeconds,
+    ) -> BoxFuture<'a, Result<u64, PortError>>;
 
     /// Returns the persisted import/fork job state for `repo`, if any.
     fn get_import_state<'a>(
         &'a self,
-        _repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Option<ImportState>, PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RepoMetaStore::get_import_state not supported".into(),
-            ))
-        })
-    }
+        repo: &'a RepoDid,
+    ) -> BoxFuture<'a, Result<Option<ImportState>, PortError>>;
 
     /// Persists or updates the import/fork job state for `repo`.
     fn put_import_state<'a>(
         &'a self,
-        _repo: &'a RepoDid,
-        _state: ImportState,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RepoMetaStore::put_import_state not supported".into(),
-            ))
-        })
-    }
+        repo: &'a RepoDid,
+        state: ImportState,
+    ) -> BoxFuture<'a, Result<(), PortError>>;
 
     /// Returns the persisted foster-knot handover record for `repo`, if any.
     fn get_handover<'a>(
         &'a self,
-        _repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Option<HandoverRecord>, PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RepoMetaStore::get_handover not supported".into(),
-            ))
-        })
-    }
+        repo: &'a RepoDid,
+    ) -> BoxFuture<'a, Result<Option<HandoverRecord>, PortError>>;
 
     /// Persists or updates the foster-knot handover record for `repo`.
     fn put_handover<'a>(
         &'a self,
-        _repo: &'a RepoDid,
-        _record: HandoverRecord,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RepoMetaStore::put_handover not supported".into(),
-            ))
-        })
-    }
+        repo: &'a RepoDid,
+        record: HandoverRecord,
+    ) -> BoxFuture<'a, Result<(), PortError>>;
 
     /// Atomically installs a compacted L1 packfile, updates object locations,
     /// and transitions retired L0 packs to [`PackState::Retiring`].
     fn apply_compaction<'a>(
         &'a self,
-        _repo: &'a RepoDid,
-        _tx: CompactionSwapTx,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RepoMetaStore::apply_compaction not supported".into(),
-            ))
-        })
-    }
+        repo: &'a RepoDid,
+        tx: CompactionSwapTx,
+    ) -> BoxFuture<'a, Result<(), PortError>>;
 
     /// Computes exact repository byte usage across active Git packfiles, Git
     /// LFS objects, and ATProto blobs.
     fn storage_usage<'a>(
         &'a self,
-        _repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<StorageUsage, PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RepoMetaStore::storage_usage not supported".into(),
-            ))
-        })
-    }
+        repo: &'a RepoDid,
+    ) -> BoxFuture<'a, Result<StorageUsage, PortError>>;
 
     /// Records or updates a Git LFS object's byte size for exact per-repo and
     /// per-owner quota accounting.
     fn record_lfs_object<'a>(
         &'a self,
-        _repo: &'a RepoDid,
-        _oid: &'a Sha256Digest,
-        _size: u64,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RepoMetaStore::record_lfs_object not supported".into(),
-            ))
-        })
-    }
-
-    /// Removes a Git LFS object entry from quota accounting (idempotent if
-    /// already absent).
-    fn delete_lfs_object<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        _oid: &'a Sha256Digest,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RepoMetaStore::delete_lfs_object not supported".into(),
-            ))
-        })
-    }
+        repo: &'a RepoDid,
+        oid: &'a Sha256Digest,
+        size: u64,
+    ) -> BoxFuture<'a, Result<(), PortError>>;
 
     /// Exports a consistent point-in-time snapshot of all Git metadata
     /// (format, default branch, refs, packs including inline pack bytes,
     /// object locations, and commit-graph rows) for stateless remote compute.
     fn export_git_snapshot<'a>(
         &'a self,
-        _repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<RepoGitSnapshot, PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RepoMetaStore::export_git_snapshot not supported".into(),
-            ))
-        })
-    }
+        repo: &'a RepoDid,
+    ) -> BoxFuture<'a, Result<RepoGitSnapshot, PortError>>;
 }
 
 #[cfg(test)]

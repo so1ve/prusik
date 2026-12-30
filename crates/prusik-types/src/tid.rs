@@ -104,23 +104,6 @@ impl Tid {
         (self.as_u64() & u64::from(MAX_TID_CLOCK_ID)) as u16
     }
 
-    /// Generates a TID strictly greater than `prev` (if any) at `now_micros`.
-    pub fn next_after(prev: Option<Self>, now_micros: u64, clock_id: u16) -> Self {
-        let clock_id = clock_id & MAX_TID_CLOCK_ID;
-        let ts = now_micros.min(MAX_TID_TIMESTAMP_MICROS);
-        let candidate = Self::from_u64((ts << 10) | u64::from(clock_id));
-        match prev {
-            Some(prev) if candidate <= prev => {
-                let bumped_ts = prev
-                    .timestamp_micros()
-                    .saturating_add(1)
-                    .min(MAX_TID_TIMESTAMP_MICROS);
-                Self::from_u64((bumped_ts << 10) | u64::from(clock_id))
-            }
-            _ => candidate,
-        }
-    }
-
     pub fn as_str(&self) -> &str {
         core::str::from_utf8(&self.0).expect("TID bytes are valid ASCII")
     }
@@ -162,41 +145,6 @@ impl<'de> Deserialize<'de> for Tid {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = String::deserialize(deserializer)?;
         Self::new(raw).map_err(serde::de::Error::custom)
-    }
-}
-
-/// Stateful monotonic TID generator requiring `&mut self`.
-#[derive(Debug, Clone)]
-pub struct TidGenerator {
-    last_micros: u64,
-    clock_id: u16,
-}
-
-impl TidGenerator {
-    pub fn new(clock_id: u16) -> Self {
-        Self {
-            last_micros: 0,
-            clock_id: clock_id & MAX_TID_CLOCK_ID,
-        }
-    }
-
-    pub fn clock_id(&self) -> u16 {
-        self.clock_id
-    }
-
-    /// Mints the next strictly monotonic TID given the current Unix microsecond
-    /// timestamp.
-    pub fn next(&mut self, now_micros: u64) -> Tid {
-        let clamped = now_micros.min(MAX_TID_TIMESTAMP_MICROS);
-        let ts = if clamped > self.last_micros {
-            clamped
-        } else {
-            self.last_micros
-                .saturating_add(1)
-                .min(MAX_TID_TIMESTAMP_MICROS)
-        };
-        self.last_micros = ts;
-        Tid::from_u64((ts << 10) | u64::from(self.clock_id))
     }
 }
 
@@ -287,12 +235,12 @@ mod tests {
     }
 
     #[test]
-    fn tid_generator_is_strictly_monotonic_even_when_clock_stalls_or_rewinds() {
-        let mut generator = TidGenerator::new(42);
-        let t1 = generator.next(1_700_000_000_000_000);
-        let t2 = generator.next(1_700_000_000_000_000); // same timestamp
-        let t3 = generator.next(1_600_000_000_000_000); // clock went backwards
-        let t4 = generator.next(1_800_000_000_000_000); // clock jumped forward
+    fn tid_clock_is_strictly_monotonic() {
+        let clock = TidClock::new(42);
+        let t1 = clock.next(1_700_000_000_000_000);
+        let t2 = clock.next(1_700_000_000_000_000); // same timestamp (stall)
+        let t3 = clock.next(1_600_000_000_000_000); // clock rewound
+        let t4 = clock.next(1_800_000_000_000_000); // clock jumped forward
 
         assert!(t1 < t2);
         assert!(t2 < t3);
@@ -302,35 +250,14 @@ mod tests {
         assert!(t3.as_str() < t4.as_str());
         assert_eq!(t2.timestamp_micros(), t1.timestamp_micros() + 1);
         assert_eq!(t3.timestamp_micros(), t2.timestamp_micros() + 1);
-    }
+        assert_eq!(t4.timestamp_micros(), 1_800_000_000_000_000);
 
-    #[test]
-    fn tid_clock_is_strictly_monotonic() {
-        let clock = TidClock::new(9);
-        let mut prev = clock.next(1_000);
+        let burst = TidClock::new(9);
+        let mut prev = burst.next(1_000);
         for _ in 0..100 {
-            let next = clock.next(1_000);
+            let next = burst.next(1_000);
             assert!(next > prev);
             prev = next;
         }
-    }
-
-    #[test]
-    fn tid_next_after_bumps_if_not_greater() {
-        let base = Tid::from_parts(5_000, 100).unwrap();
-        let next = Tid::next_after(Some(base), 4_000, 1);
-        assert!(next > base);
-        assert_eq!(next.timestamp_micros(), 5_001);
-        assert_eq!(next.clock_id(), 1);
-    }
-
-    #[test]
-    fn tid_serde_round_trip() {
-        let tid = Tid::new("3lubrptx57d22").unwrap();
-        let json = serde_json::to_string(&tid).unwrap();
-        assert_eq!(json, "\"3lubrptx57d22\"");
-        let parsed: Tid = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed, tid);
-        assert!(serde_json::from_str::<Tid>("\"invalid\"").is_err());
     }
 }

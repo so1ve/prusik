@@ -36,6 +36,10 @@ impl BridgePorts {
         self.bridge.has_compute_rpc()
     }
 
+    pub fn has_notify_retry(&self) -> bool {
+        self.bridge.has_notify_retry()
+    }
+
     pub fn into_knot_ports(self: &Arc<Self>, signer: Arc<dyn Signer>) -> KnotPorts {
         KnotPorts {
             objects: Arc::clone(self) as Arc<dyn ObjectStore>,
@@ -88,12 +92,6 @@ impl BridgePorts {
         decode_envelope(method, &raw)
     }
 
-    async fn call_registry_empty<R: DeserializeOwned>(&self, method: &str) -> Result<R, PortError> {
-        let raw = self.bridge.registry_rpc(method, "{}".to_owned()).await?;
-
-        decode_envelope(method, &raw)
-    }
-
     async fn call_firehose<P: Serialize, R: DeserializeOwned>(
         &self,
         method: &str,
@@ -101,12 +99,6 @@ impl BridgePorts {
     ) -> Result<R, PortError> {
         let payload_json = encode_payload(method, payload)?;
         let raw = self.bridge.firehose_rpc(method, payload_json).await?;
-
-        decode_envelope(method, &raw)
-    }
-
-    async fn call_firehose_empty<R: DeserializeOwned>(&self, method: &str) -> Result<R, PortError> {
-        let raw = self.bridge.firehose_rpc(method, "{}".to_owned()).await?;
 
         decode_envelope(method, &raw)
     }

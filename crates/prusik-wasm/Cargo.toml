@@ -11,21 +11,23 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 base64.workspace = true
 bytes.workspace = true
-futures.workspace = true
 http.workspace = true
 js-sys.workspace = true
 prusik-atproto.workspace = true
 prusik-atrepo.workspace = true
 prusik-core.workspace = true
-prusik-git.workspace = true
 prusik-ports.workspace = true
-prusik-reads.workspace = true
 prusik-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 url.workspace = true
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
+
+[dev-dependencies]
+futures.workspace = true
+prusik-git.workspace = true
+prusik-reads.workspace = true
 
 [lints]
 workspace = true

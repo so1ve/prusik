@@ -3,44 +3,59 @@
 //! Workers (`worker/`) via `wasm-bindgen --target web`.
 //!
 //! Compiles as both `cdylib` (for `wasm32-unknown-unknown`) and `rlib` (so
-//! native unit & integration tests exercise the full bridge without a JS
-//! runtime).
+//! native unit tests exercise boundary marshalling without a JS runtime).
 
-pub mod adapters;
-pub mod bridge;
-pub mod dto;
+#[cfg(any(target_arch = "wasm32", test))]
+mod adapters;
+mod bridge;
+#[cfg(any(target_arch = "wasm32", test))]
+mod dto;
 
+#[cfg(any(target_arch = "wasm32", test))]
 use std::sync::Arc;
 
-use js_sys::Promise;
-use prusik_atproto::{IdentityCache, K256Signer};
-use prusik_core::{
-    CoreBody, CoreResponse, KnotConfig, KnotService, KnotSettings, RuntimeProfile,
-    StreamingReceivePackPlan, sign_space_notify_jwt,
-};
-use prusik_ports::{ComputeOffload, OffloadedReceivePackResult, Signer, StoredRecord};
-use prusik_types::{KnotId, Nsid, RecordCid, RepoDid};
+#[cfg(target_arch = "wasm32")]
+use prusik_atproto::IdentityCache;
+use prusik_atproto::K256Signer;
+#[cfg(target_arch = "wasm32")]
+use prusik_core::StreamingReceivePackPlan;
+use prusik_core::sign_space_notify_jwt;
+#[cfg(any(target_arch = "wasm32", test))]
+use prusik_core::{CoreBody, CoreResponse, KnotConfig, KnotService, KnotSettings, RuntimeProfile};
+#[cfg(target_arch = "wasm32")]
+use prusik_ports::OffloadedReceivePackResult;
+use prusik_ports::{Clock, Entropy, PortError, StoredRecord};
+#[cfg(any(target_arch = "wasm32", test))]
+use prusik_ports::{ComputeOffload, NotifyRetryQueue, Signer};
+#[cfg(target_arch = "wasm32")]
+use prusik_types::RepoDid;
+use prusik_types::{KnotId, Nsid, RecordCid};
 use wasm_bindgen::JsValue;
 use wasm_bindgen::prelude::wasm_bindgen;
-use wasm_bindgen_futures::future_to_promise;
 
+#[cfg(any(target_arch = "wasm32", test))]
 use crate::adapters::BridgePorts;
+#[cfg(any(target_arch = "wasm32", test))]
 use crate::bridge::HostBridge;
+use crate::bridge::{platform_fill_random_bytes, platform_now_unix_micros};
+#[cfg(any(target_arch = "wasm32", test))]
 use crate::dto::{R2StreamSpec, WasmHttpRequest, serialize_headers_json};
 
 /// Result produced by [`execute_http`] before JS object marshalling.
+#[cfg(any(target_arch = "wasm32", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WasmHttpOutcome {
-    pub status: u16,
-    pub headers_json: String,
-    pub body: Vec<u8>,
-    pub r2_stream_json: Option<String>,
+struct WasmHttpOutcome {
+    status: u16,
+    headers_json: String,
+    body: Vec<u8>,
+    r2_stream_json: Option<String>,
 }
 
 /// Result produced by [`execute_prepare_streaming_receive_pack`] before JS
 /// object marshalling.
+#[cfg(target_arch = "wasm32")]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WasmPrepareStreamingOutcome {
+enum WasmPrepareStreamingOutcome {
     /// Pusher is authorized and a consistent `RepoGitSnapshot` has been staged
     /// in R2; ready to stream the request body to
     /// `POST /_internal/compute/receive-pack`.
@@ -50,24 +65,37 @@ pub enum WasmPrepareStreamingOutcome {
     Rejected(WasmHttpOutcome),
 }
 
-/// Parses a 32-byte hex secp256k1 private key into a [`K256Signer`].
-pub fn parse_signing_key(signing_key_hex: &str) -> Result<K256Signer, String> {
+struct IsolateWallClock;
+
+impl Clock for IsolateWallClock {
+    fn now_unix_micros(&self) -> u64 {
+        platform_now_unix_micros()
+    }
+}
+
+struct IsolateEntropy;
+
+impl Entropy for IsolateEntropy {
+    fn fill_bytes(&self, dest: &mut [u8]) -> Result<(), PortError> {
+        platform_fill_random_bytes(dest)
+    }
+}
+
+fn parse_signing_key(signing_key_hex: &str) -> Result<K256Signer, String> {
     K256Signer::from_hex(signing_key_hex).map_err(|err| format!("invalid signing_key_hex: {err}"))
 }
 
-#[cfg(target_arch = "wasm32")]
-struct IsolateWallClock;
+#[cfg(any(target_arch = "wasm32", test))]
+fn parse_config_and_signer(
+    config_json: &str,
+    signing_key_hex: &str,
+) -> Result<(KnotConfig, Arc<dyn Signer>), String> {
+    let settings = KnotSettings::from_json_for_profile(config_json, RuntimeProfile::Wasm)
+        .map_err(|err| format!("invalid config_json: {err}"))?;
+    let knot_cfg = KnotConfig::from_settings(settings)?;
+    let signer = Arc::new(parse_signing_key(signing_key_hex)?) as Arc<dyn Signer>;
 
-#[cfg(target_arch = "wasm32")]
-impl prusik_ports::Clock for IsolateWallClock {
-    fn now_unix_micros(&self) -> u64 {
-        let ms = js_sys::Date::now();
-        if ms.is_finite() && ms >= 0.0 {
-            (ms * 1000.0) as u64
-        } else {
-            0
-        }
-    }
+    Ok((knot_cfg, signer))
 }
 
 /// Returns a warm isolate-level [`IdentityCache`] keyed by PLC directory URL so
@@ -103,39 +131,82 @@ fn isolate_identity_cache(plc_url: &url::Url) -> Arc<IdentityCache> {
     })
 }
 
+/// Caches parsed `(KnotConfig, Arc<dyn Signer>)` per `(config_json,
+/// signing_key_hex)` in isolate-local state so repeated requests skip JSON
+/// deserialization and secp256k1 key derivation without retaining any
+/// per-request JS bridge object.
+#[cfg(target_arch = "wasm32")]
+fn isolate_config_and_signer(
+    config_json: &str,
+    signing_key_hex: &str,
+) -> Result<(KnotConfig, Arc<dyn Signer>), String> {
+    use std::cell::RefCell;
+
+    const MAX_CONFIG_CACHES: usize = 16;
+    type ConfigEntry = (String, String, KnotConfig, Arc<dyn Signer>);
+
+    thread_local! {
+        static CONFIG_CACHE: RefCell<Vec<ConfigEntry>> = const { RefCell::new(Vec::new()) };
+    }
+
+    CONFIG_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some((_, _, cfg, signer)) = cache
+            .iter()
+            .find(|(raw_cfg, raw_key, ..)| raw_cfg == config_json && raw_key == signing_key_hex)
+        {
+            return Ok((cfg.clone(), Arc::clone(signer)));
+        }
+
+        let (cfg, signer) = parse_config_and_signer(config_json, signing_key_hex)?;
+        if cache.len() >= MAX_CONFIG_CACHES {
+            cache.clear();
+        }
+        cache.push((
+            config_json.to_owned(),
+            signing_key_hex.to_owned(),
+            cfg.clone(),
+            Arc::clone(&signer),
+        ));
+
+        Ok((cfg, signer))
+    })
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
 fn build_service(
     config_json: &str,
     signing_key_hex: &str,
     bridge: Arc<dyn HostBridge>,
-    identities: Option<Arc<IdentityCache>>,
 ) -> Result<KnotService, String> {
-    let settings = KnotSettings::from_json_for_profile(config_json, RuntimeProfile::Wasm)
-        .map_err(|err| format!("invalid config_json: {err}"))?;
+    #[cfg(target_arch = "wasm32")]
+    let (mut knot_cfg, signer) = isolate_config_and_signer(config_json, signing_key_hex)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let (mut knot_cfg, signer) = parse_config_and_signer(config_json, signing_key_hex)?;
+
     #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
     let ports = Arc::new(BridgePorts::new(bridge));
-    let enable_offload = settings.compute_offload_enabled && ports.has_compute_rpc();
-    let mut knot_cfg = KnotConfig::from_settings(settings)?;
-    if enable_offload {
+    if knot_cfg.compute_offload_enabled && ports.has_compute_rpc() {
         knot_cfg.compute_offload = Some(Arc::clone(&ports) as Arc<dyn ComputeOffload>);
+    }
+    if ports.has_notify_retry() {
+        knot_cfg.notify_retry = Some(Arc::clone(&ports) as Arc<dyn NotifyRetryQueue>);
     }
 
     #[cfg(target_arch = "wasm32")]
-    let identities = match identities {
-        Some(cache) => Some(cache),
-        None => Some(isolate_identity_cache(&knot_cfg.plc_directory_url())),
-    };
+    let plc_url = knot_cfg.plc_directory_url();
 
-    let signer = Arc::new(parse_signing_key(signing_key_hex)?) as Arc<dyn Signer>;
     let knot_ports = ports.into_knot_ports(signer);
-    let mut service = KnotService::new(knot_cfg, knot_ports)
+    let service = KnotService::new(knot_cfg, knot_ports)
         .map_err(|err| format!("failed to initialize KnotService: {err}"))?;
-    if let Some(cache) = identities {
-        service = service.with_identity_cache(cache);
-    }
+
+    #[cfg(target_arch = "wasm32")]
+    let service = service.with_identity_cache(isolate_identity_cache(&plc_url));
 
     Ok(service)
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
 fn core_response_to_outcome(resp: CoreResponse) -> Result<WasmHttpOutcome, String> {
     let headers_json = serialize_headers_json(&resp.headers)?;
     let (body, r2_stream_json) = match resp.body {
@@ -164,58 +235,32 @@ fn core_response_to_outcome(resp: CoreResponse) -> Result<WasmHttpOutcome, Strin
     })
 }
 
-/// Pure-Rust HTTP entrypoint backing [`handle_http`] with an optional shared
-/// [`IdentityCache`].
-pub async fn execute_http_with_identity_cache(
+#[cfg(any(target_arch = "wasm32", test))]
+async fn execute_http(
     req_json: &str,
     req_body: Vec<u8>,
     config_json: &str,
     signing_key_hex: &str,
     bridge: Arc<dyn HostBridge>,
-    identities: Option<Arc<IdentityCache>>,
 ) -> Result<WasmHttpOutcome, String> {
     let wasm_req: WasmHttpRequest =
         serde_json::from_str(req_json).map_err(|err| format!("invalid req_json: {err}"))?;
     let core_req = wasm_req.into_core_request(req_body)?;
-    let service = build_service(config_json, signing_key_hex, bridge, identities)?;
+    let service = build_service(config_json, signing_key_hex, bridge)?;
     let resp = service.handle_http(core_req).await;
 
     core_response_to_outcome(resp)
 }
 
-/// Pure-Rust HTTP entrypoint backing [`handle_http`].
-pub async fn execute_http(
-    req_json: &str,
-    req_body: Vec<u8>,
-    config_json: &str,
-    signing_key_hex: &str,
-    bridge: Arc<dyn HostBridge>,
-) -> Result<WasmHttpOutcome, String> {
-    execute_http_with_identity_cache(
-        req_json,
-        req_body,
-        config_json,
-        signing_key_hex,
-        bridge,
-        None,
-    )
-    .await
-}
-
-/// Pure-Rust LSM packfile compaction runner backing [`run_repo_compaction`].
-///
-/// Delegates to `ComputeOffload::run_compaction` when `compute_offload_enabled`
-/// is true and `HostBridge.computeRpc` is provided; otherwise executes
-/// `prusik_git::compact_packs` inline inside WASM and commits via
-/// `repoRpc("applyCompaction", ...)`.
-pub async fn execute_run_compaction(
+#[cfg(target_arch = "wasm32")]
+async fn execute_run_compaction(
     repo_did: &str,
     config_json: &str,
     signing_key_hex: &str,
     bridge: Arc<dyn HostBridge>,
 ) -> Result<String, String> {
     let did = RepoDid::new(repo_did).map_err(|err| format!("invalid repo_did: {err}"))?;
-    let service = build_service(config_json, signing_key_hex, bridge, None)?;
+    let service = build_service(config_json, signing_key_hex, bridge)?;
     let summary = service
         .run_compaction(&did)
         .await
@@ -225,9 +270,8 @@ pub async fn execute_run_compaction(
         .map_err(|err| format!("failed to serialize CompactionSummary: {err}"))
 }
 
-/// Pure-Rust streaming receive-pack preflight backing
-/// [`prepare_streaming_receive_pack`].
-pub async fn execute_prepare_streaming_receive_pack(
+#[cfg(target_arch = "wasm32")]
+async fn execute_prepare_streaming_receive_pack(
     req_json: &str,
     config_json: &str,
     signing_key_hex: &str,
@@ -236,7 +280,7 @@ pub async fn execute_prepare_streaming_receive_pack(
     let wasm_req: WasmHttpRequest =
         serde_json::from_str(req_json).map_err(|err| format!("invalid req_json: {err}"))?;
     let core_req = wasm_req.into_core_request(Vec::new())?;
-    let service = build_service(config_json, signing_key_hex, bridge, None)?;
+    let service = build_service(config_json, signing_key_hex, bridge)?;
     match service.prepare_streaming_receive_pack(core_req).await {
         Ok(plan) => Ok(WasmPrepareStreamingOutcome::Ready(plan)),
         Err(resp) => Ok(WasmPrepareStreamingOutcome::Rejected(
@@ -245,9 +289,8 @@ pub async fn execute_prepare_streaming_receive_pack(
     }
 }
 
-/// Pure-Rust streaming receive-pack atomic commit backing
-/// [`commit_streaming_receive_pack`].
-pub async fn execute_commit_streaming_receive_pack(
+#[cfg(target_arch = "wasm32")]
+async fn execute_commit_streaming_receive_pack(
     req_json: &str,
     offloaded_json: &str,
     config_json: &str,
@@ -259,7 +302,7 @@ pub async fn execute_commit_streaming_receive_pack(
     let core_req = wasm_req.into_core_request(Vec::new())?;
     let offloaded: OffloadedReceivePackResult = serde_json::from_str(offloaded_json)
         .map_err(|err| format!("invalid offloaded_json: {err}"))?;
-    let service = build_service(config_json, signing_key_hex, bridge, None)?;
+    let service = build_service(config_json, signing_key_hex, bridge)?;
     let resp = service
         .commit_streaming_receive_pack(core_req, offloaded)
         .await;
@@ -267,33 +310,29 @@ pub async fn execute_commit_streaming_receive_pack(
     core_response_to_outcome(resp)
 }
 
-/// Pure-Rust knot Service JWT minter backing [`sign_service_jwt`].
-///
-/// Produces a fresh 60-second `ES256K` Service JWT (`iss = did:web:<hostname>`,
-/// `aud = audience`, `lxm = lxm`, random 16-byte hex `jti`) using the host
-/// bridge's clock and entropy.
-pub fn execute_sign_service_jwt(
+fn execute_sign_service_jwt(
+    hostname: &str,
+    signing_key_hex: &str,
     audience: &str,
     lxm: &str,
-    config_json: &str,
-    signing_key_hex: &str,
-    bridge: Arc<dyn HostBridge>,
 ) -> Result<String, String> {
-    let settings = KnotSettings::from_json_for_profile(config_json, RuntimeProfile::Wasm)
-        .map_err(|err| format!("invalid config_json: {err}"))?;
-    let knot_cfg = KnotConfig::from_settings(settings)?;
-    let knot_id = KnotId::from_hostname(&knot_cfg.hostname)
-        .map_err(|err| format!("invalid hostname: {err}"))?;
+    let knot_id =
+        KnotId::from_hostname(hostname).map_err(|err| format!("invalid hostname: {err}"))?;
     let lxm_nsid = Nsid::new(lxm).map_err(|err| format!("invalid lxm {lxm:?}: {err}"))?;
     let signer = parse_signing_key(signing_key_hex)?;
-    let ports = BridgePorts::new(bridge);
 
-    sign_space_notify_jwt(&signer, &knot_id, &ports, &ports, audience, &lxm_nsid)
-        .map_err(|err| err.to_string())
+    sign_space_notify_jwt(
+        &signer,
+        &knot_id,
+        &IsolateWallClock,
+        &IsolateEntropy,
+        audience,
+        &lxm_nsid,
+    )
+    .map_err(|err| err.to_string())
 }
 
-/// Pure-Rust CAR v1 MST builder backing [`build_car`].
-pub fn build_car_bytes(
+fn build_car_bytes(
     commit_cid: &str,
     commit_bytes: &[u8],
     records_json: &str,
@@ -307,29 +346,6 @@ pub fn build_car_bytes(
 
     prusik_atrepo::export_repo_car(root_cid, commit_bytes, &records, path_filter)
         .map_err(|err| format!("CAR v1 export failed: {err}"))
-}
-
-/// Pure-Rust firehose sequence stamper backing [`stamp_firehose_frame`].
-pub fn stamp_firehose_frame_bytes(frame_bytes: &[u8], seq: i64) -> Result<Vec<u8>, String> {
-    prusik_core::stamp_frame_seq(frame_bytes, seq)
-        .map(|b| b.to_vec())
-        .map_err(|err| err.message.clone())
-}
-
-/// Pure-Rust firehose `#info` frame builder backing [`make_info_frame`].
-pub fn make_info_frame_bytes(name: &str, message: &str) -> Result<Vec<u8>, String> {
-    prusik_atrepo::info_frame(name, message).map_err(|err| err.to_string())
-}
-
-/// Pure-Rust firehose `op = -1` error frame builder backing
-/// [`make_error_frame`].
-pub fn make_error_frame_bytes(error: &str, message: &str) -> Result<Vec<u8>, String> {
-    prusik_atrepo::error_frame(error, message).map_err(|err| err.to_string())
-}
-
-/// Pure-Rust firehose `?cursor=` parser backing [`parse_firehose_cursor`].
-pub fn parse_firehose_cursor_str(raw: Option<&str>) -> Result<Option<i64>, String> {
-    prusik_core::parse_firehose_cursor(raw).map_err(|err| err.message.clone())
 }
 
 fn to_js_error(msg: &str) -> JsValue {
@@ -376,38 +392,34 @@ fn outcome_to_js(outcome: WasmHttpOutcome) -> Result<JsValue, JsValue> {
 /// r2StreamJson?: string }`.
 #[wasm_bindgen]
 #[allow(clippy::needless_pass_by_value)]
-pub fn handle_http(
+pub async fn handle_http(
     req_json: String,
     req_body: Vec<u8>,
     config_json: String,
     signing_key_hex: String,
     bridge: JsValue,
-) -> Promise {
+) -> Result<JsValue, JsValue> {
     #[cfg(target_arch = "wasm32")]
     {
-        future_to_promise(async move {
-            let js_bridge = js_bridge_arc(bridge)?;
-            let outcome = execute_http(
-                &req_json,
-                req_body,
-                &config_json,
-                &signing_key_hex,
-                js_bridge,
-            )
-            .await
-            .map_err(|err| to_js_error(&err))?;
+        let js_bridge = js_bridge_arc(bridge)?;
+        let outcome = execute_http(
+            &req_json,
+            req_body,
+            &config_json,
+            &signing_key_hex,
+            js_bridge,
+        )
+        .await
+        .map_err(|err| to_js_error(&err))?;
 
-            outcome_to_js(outcome)
-        })
+        outcome_to_js(outcome)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = (req_json, req_body, config_json, signing_key_hex, bridge);
-        future_to_promise(async {
-            Err(JsValue::from_str(
-                "handle_http JS entrypoint is only supported on wasm32",
-            ))
-        })
+        Err(JsValue::from_str(
+            "handle_http JS entrypoint is only supported on wasm32",
+        ))
     }
 }
 
@@ -416,32 +428,25 @@ pub fn handle_http(
 /// `CompactionSummary`.
 #[wasm_bindgen]
 #[allow(clippy::needless_pass_by_value)]
-pub fn run_repo_compaction(
+pub async fn run_repo_compaction(
     repo_did: String,
     config_json: String,
     signing_key_hex: String,
     bridge: JsValue,
-) -> Promise {
+) -> Result<String, JsValue> {
     #[cfg(target_arch = "wasm32")]
     {
-        future_to_promise(async move {
-            let js_bridge = js_bridge_arc(bridge)?;
-            let summary_json =
-                execute_run_compaction(&repo_did, &config_json, &signing_key_hex, js_bridge)
-                    .await
-                    .map_err(|err| to_js_error(&err))?;
-
-            Ok(JsValue::from_str(&summary_json))
-        })
+        let js_bridge = js_bridge_arc(bridge)?;
+        execute_run_compaction(&repo_did, &config_json, &signing_key_hex, js_bridge)
+            .await
+            .map_err(|err| to_js_error(&err))
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = (repo_did, config_json, signing_key_hex, bridge);
-        future_to_promise(async {
-            Err(JsValue::from_str(
-                "run_repo_compaction JS entrypoint is only supported on wasm32",
-            ))
-        })
+        Err(JsValue::from_str(
+            "run_repo_compaction JS entrypoint is only supported on wasm32",
+        ))
     }
 }
 
@@ -455,57 +460,49 @@ pub fn run_repo_compaction(
 /// - `{ ok: false, response: { status, headersJson, body } }` (when rejected).
 #[wasm_bindgen]
 #[allow(clippy::needless_pass_by_value)]
-pub fn prepare_streaming_receive_pack(
+pub async fn prepare_streaming_receive_pack(
     req_json: String,
     config_json: String,
     signing_key_hex: String,
     bridge: JsValue,
-) -> Promise {
+) -> Result<JsValue, JsValue> {
     #[cfg(target_arch = "wasm32")]
     {
-        future_to_promise(async move {
-            let js_bridge = js_bridge_arc(bridge)?;
-            let outcome = execute_prepare_streaming_receive_pack(
-                &req_json,
-                &config_json,
-                &signing_key_hex,
-                js_bridge,
-            )
-            .await
-            .map_err(|err| to_js_error(&err))?;
-            let obj = js_sys::Object::new();
-            match outcome {
-                WasmPrepareStreamingOutcome::Ready(plan) => {
-                    let plan_json = serde_json::to_string(&plan)
-                        .map_err(|err| to_js_error(&format!("failed to serialize plan: {err}")))?;
-                    js_sys::Reflect::set(&obj, &JsValue::from_str("ok"), &JsValue::TRUE)?;
-                    js_sys::Reflect::set(
-                        &obj,
-                        &JsValue::from_str("planJson"),
-                        &JsValue::from_str(&plan_json),
-                    )?;
-                }
-                WasmPrepareStreamingOutcome::Rejected(resp) => {
-                    js_sys::Reflect::set(&obj, &JsValue::from_str("ok"), &JsValue::FALSE)?;
-                    js_sys::Reflect::set(
-                        &obj,
-                        &JsValue::from_str("response"),
-                        &outcome_to_js(resp)?,
-                    )?;
-                }
+        let js_bridge = js_bridge_arc(bridge)?;
+        let outcome = execute_prepare_streaming_receive_pack(
+            &req_json,
+            &config_json,
+            &signing_key_hex,
+            js_bridge,
+        )
+        .await
+        .map_err(|err| to_js_error(&err))?;
+        let obj = js_sys::Object::new();
+        match outcome {
+            WasmPrepareStreamingOutcome::Ready(plan) => {
+                let plan_json = serde_json::to_string(&plan)
+                    .map_err(|err| to_js_error(&format!("failed to serialize plan: {err}")))?;
+                js_sys::Reflect::set(&obj, &JsValue::from_str("ok"), &JsValue::TRUE)?;
+                js_sys::Reflect::set(
+                    &obj,
+                    &JsValue::from_str("planJson"),
+                    &JsValue::from_str(&plan_json),
+                )?;
             }
+            WasmPrepareStreamingOutcome::Rejected(resp) => {
+                js_sys::Reflect::set(&obj, &JsValue::from_str("ok"), &JsValue::FALSE)?;
+                js_sys::Reflect::set(&obj, &JsValue::from_str("response"), &outcome_to_js(resp)?)?;
+            }
+        }
 
-            Ok(obj.into())
-        })
+        Ok(obj.into())
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = (req_json, config_json, signing_key_hex, bridge);
-        future_to_promise(async {
-            Err(JsValue::from_str(
-                "prepare_streaming_receive_pack JS entrypoint is only supported on wasm32",
-            ))
-        })
+        Err(JsValue::from_str(
+            "prepare_streaming_receive_pack JS entrypoint is only supported on wasm32",
+        ))
     }
 }
 
@@ -516,29 +513,27 @@ pub fn prepare_streaming_receive_pack(
 /// Resolves to `{ status: number, headersJson: string, body: Uint8Array }`.
 #[wasm_bindgen]
 #[allow(clippy::needless_pass_by_value)]
-pub fn commit_streaming_receive_pack(
+pub async fn commit_streaming_receive_pack(
     req_json: String,
     offloaded_json: String,
     config_json: String,
     signing_key_hex: String,
     bridge: JsValue,
-) -> Promise {
+) -> Result<JsValue, JsValue> {
     #[cfg(target_arch = "wasm32")]
     {
-        future_to_promise(async move {
-            let js_bridge = js_bridge_arc(bridge)?;
-            let outcome = execute_commit_streaming_receive_pack(
-                &req_json,
-                &offloaded_json,
-                &config_json,
-                &signing_key_hex,
-                js_bridge,
-            )
-            .await
-            .map_err(|err| to_js_error(&err))?;
+        let js_bridge = js_bridge_arc(bridge)?;
+        let outcome = execute_commit_streaming_receive_pack(
+            &req_json,
+            &offloaded_json,
+            &config_json,
+            &signing_key_hex,
+            js_bridge,
+        )
+        .await
+        .map_err(|err| to_js_error(&err))?;
 
-            outcome_to_js(outcome)
-        })
+        outcome_to_js(outcome)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -549,11 +544,9 @@ pub fn commit_streaming_receive_pack(
             signing_key_hex,
             bridge,
         );
-        future_to_promise(async {
-            Err(JsValue::from_str(
-                "commit_streaming_receive_pack JS entrypoint is only supported on wasm32",
-            ))
-        })
+        Err(JsValue::from_str(
+            "commit_streaming_receive_pack JS entrypoint is only supported on wasm32",
+        ))
     }
 }
 
@@ -562,25 +555,13 @@ pub fn commit_streaming_receive_pack(
 #[wasm_bindgen]
 #[allow(clippy::needless_pass_by_value)]
 pub fn sign_service_jwt(
+    hostname: String,
+    signing_key_hex: String,
     audience: String,
     lxm: String,
-    config_json: String,
-    signing_key_hex: String,
-    bridge: JsValue,
 ) -> Result<String, JsValue> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let js_bridge = js_bridge_arc(bridge)?;
-        execute_sign_service_jwt(&audience, &lxm, &config_json, &signing_key_hex, js_bridge)
-            .map_err(|err| to_js_error(&err))
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = (audience, lxm, config_json, signing_key_hex, bridge);
-        Err(JsValue::from_str(
-            "sign_service_jwt JS entrypoint is only supported on wasm32",
-        ))
-    }
+    execute_sign_service_jwt(&hostname, &signing_key_hex, &audience, &lxm)
+        .map_err(|err| to_js_error(&err))
 }
 
 /// Encodes a full repository CAR v1 export (or single-record MST inclusion
@@ -606,7 +587,9 @@ pub fn build_car(
 #[wasm_bindgen]
 #[allow(clippy::needless_pass_by_value)]
 pub fn stamp_firehose_frame(frame_bytes: Vec<u8>, seq: i64) -> Result<Vec<u8>, JsValue> {
-    stamp_firehose_frame_bytes(&frame_bytes, seq).map_err(|err| to_js_error(&err))
+    prusik_core::stamp_frame_seq(&frame_bytes, seq)
+        .map(|b| b.to_vec())
+        .map_err(|err| to_js_error(err.message()))
 }
 
 /// Encodes a binary CBOR ATProto Firehose `#info` frame (e.g.
@@ -614,7 +597,7 @@ pub fn stamp_firehose_frame(frame_bytes: Vec<u8>, seq: i64) -> Result<Vec<u8>, J
 #[wasm_bindgen]
 #[allow(clippy::needless_pass_by_value)]
 pub fn make_info_frame(name: String, message: String) -> Result<Vec<u8>, JsValue> {
-    make_info_frame_bytes(&name, &message).map_err(|err| to_js_error(&err))
+    prusik_atrepo::info_frame(&name, &message).map_err(|err| to_js_error(&err.to_string()))
 }
 
 /// Encodes a binary CBOR ATProto Firehose `op = -1` error frame (e.g.
@@ -622,7 +605,7 @@ pub fn make_info_frame(name: String, message: String) -> Result<Vec<u8>, JsValue
 #[wasm_bindgen]
 #[allow(clippy::needless_pass_by_value)]
 pub fn make_error_frame(error: String, message: String) -> Result<Vec<u8>, JsValue> {
-    make_error_frame_bytes(&error, &message).map_err(|err| to_js_error(&err))
+    prusik_atrepo::error_frame(&error, &message).map_err(|err| to_js_error(&err.to_string()))
 }
 
 /// Validates and parses an optional `?cursor=` query parameter for
@@ -630,7 +613,7 @@ pub fn make_error_frame(error: String, message: String) -> Result<Vec<u8>, JsVal
 #[wasm_bindgen]
 #[allow(clippy::needless_pass_by_value)]
 pub fn parse_firehose_cursor(raw: Option<String>) -> Result<Option<i64>, JsValue> {
-    parse_firehose_cursor_str(raw.as_deref()).map_err(|err| to_js_error(&err))
+    prusik_core::parse_firehose_cursor(raw.as_deref()).map_err(|err| to_js_error(err.message()))
 }
 
 #[cfg(test)]

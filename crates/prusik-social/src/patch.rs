@@ -3,15 +3,12 @@
 
 use prusik_types::{
     AccountDid, BranchName, Oid, RecordAddress, RecordBody, RecordCid, RecordRkey, RefName,
-    RepoDid, UnixSeconds,
+    RepoDid, UnixSeconds, WireError,
 };
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::records::{OidEncoding, OidInput, encode_cbor};
-use crate::{
-    GIT_OID_TYPE, PATCH_COLLECTION, PATCH_SOURCE_TYPE, SocialError, SocialResult,
-    format_created_at, patch_collection,
-};
+use crate::{GIT_OID_TYPE, PATCH_COLLECTION, PATCH_SOURCE_TYPE, SocialResult, patch_collection};
 
 pub const KEEP_REF_PREFIX: &str = "refs/tngl/keep/";
 
@@ -42,7 +39,7 @@ pub fn keep_ref(repo: &RepoDid, address: &RecordAddress, commit: Oid) -> SocialR
         commit.to_hex(),
     ))
     .map_err(|err| {
-        SocialError::invalid_request(format!("record doesn't map to a usable keep ref: {err}"))
+        WireError::invalid_request(format!("record doesn't map to a usable keep ref: {err}"))
     })
 }
 
@@ -50,7 +47,7 @@ pub fn keep_ref(repo: &RepoDid, address: &RecordAddress, commit: Oid) -> SocialR
 /// `refs/tngl/keep/{enc(repo)}/org.tangled.review.patch/{enc(rkey)}/{oid}`.
 pub fn patch_keep_ref(repo: &RepoDid, rkey: &RecordRkey, commit: Oid) -> SocialResult<RefName> {
     let address = RecordAddress::new(patch_collection(), rkey.clone())
-        .map_err(|err| SocialError::invalid_request(err.to_string()))?;
+        .map_err(|err| WireError::invalid_request(err.to_string()))?;
     keep_ref(repo, &address, commit)
 }
 
@@ -89,17 +86,6 @@ pub struct SubmitPatchDraft {
     pub source_branch: Option<BranchName>,
 }
 
-impl SubmitPatchInput {
-    /// Parses raw JSON bytes for `org.tangled.review.submitPatch` and validates
-    /// OID `$type` tags.
-    pub fn from_json_slice(bytes: &[u8]) -> SocialResult<(RepoDid, ValidatedSubmitPatch)> {
-        let input: Self = serde_json::from_slice(bytes)
-            .map_err(|err| SocialError::invalid_request(format!("Invalid request body: {err}")))?;
-        let validated = input.patch.validate()?;
-        Ok((input.repo, validated))
-    }
-}
-
 /// Validated `submitPatch` parameters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedSubmitPatch {
@@ -115,7 +101,7 @@ impl SubmitPatchDraft {
         let base = self.base.validate()?;
         let head = self.head.validate()?;
         if base.format() != head.format() {
-            return Err(SocialError::invalid_request(format!(
+            return Err(WireError::invalid_request(format!(
                 "patch base ({}) and head ({}) use different Git object hash formats",
                 base.format(),
                 head.format()
@@ -158,15 +144,15 @@ impl PatchRecord {
         source: Option<PatchSource>,
         created_at: UnixSeconds,
         editor: AccountDid,
-    ) -> SocialResult<Self> {
-        Ok(Self {
+    ) -> Self {
+        Self {
             ticket,
             base,
             head,
             source,
-            created_at: format_created_at(created_at)?,
+            created_at: created_at.to_rfc3339_utc(),
             editor,
-        })
+        }
     }
 
     pub fn body(&self) -> SocialResult<RecordBody> {
@@ -179,12 +165,12 @@ impl PatchRecord {
         let body = self.body()?;
         let cid = body.cid();
         let rkey = RecordRkey::new(cid.to_string()).map_err(|err| {
-            SocialError::internal(format!(
+            WireError::internal(format!(
                 "a patch's record key is its record's CID, and {cid} wouldn't parse as one: {err}"
             ))
         })?;
         let address = RecordAddress::new(patch_collection(), rkey)
-            .map_err(|err| SocialError::internal(err.to_string()))?;
+            .map_err(|err| WireError::internal(err.to_string()))?;
         Ok((address, body, cid))
     }
 }

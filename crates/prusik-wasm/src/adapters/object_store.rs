@@ -4,8 +4,8 @@ use std::ops::Range;
 
 use bytes::Bytes;
 use prusik_ports::{
-    BoxFuture, ByteStream, ListPage, ObjectMeta, ObjectStore, PortError, PresignRequest,
-    PresignedUrl, PutOptions,
+    BoxFuture, ListPage, ObjectMeta, ObjectStore, PortError, PresignRequest, PresignedUrl,
+    PutOptions,
 };
 
 use super::BridgePorts;
@@ -25,20 +25,6 @@ impl ObjectStore for BridgePorts {
 
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
         Box::pin(async move { self.bridge.r2_get(key).await })
-    }
-
-    fn get_stream<'a>(
-        &'a self,
-        key: &'a str,
-    ) -> BoxFuture<'a, Result<Option<ByteStream>, PortError>> {
-        Box::pin(async move {
-            let Some(bytes) = self.get(key).await? else {
-                return Ok(None);
-            };
-            let stream: ByteStream = Box::pin(futures::stream::once(async move { Ok(bytes) }));
-
-            Ok(Some(stream))
-        })
     }
 
     fn get_range<'a>(

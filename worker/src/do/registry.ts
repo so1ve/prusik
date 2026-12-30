@@ -149,8 +149,6 @@ export class RegistryDO extends DurableObject<Env> {
           const p = payload as { code: string; redeemed_by: string; now: number };
           return okJson(this.handleRedeemInviteCode(p.code, p.redeemed_by, p.now));
         }
-        case "listInviteCodes":
-          return okJson(this.handleListInviteCodes());
         case "addMember":
           this.handleAddMember(payload as MemberRecordDto);
           return okJson(null);
@@ -159,8 +157,6 @@ export class RegistryDO extends DurableObject<Env> {
           return okJson(null);
         case "isMember":
           return okJson(this.handleIsMember((payload as { did: string }).did));
-        case "listMembers":
-          return okJson(this.handleListMembers());
         case "blockAccount":
           this.handleBlockAccount(payload as BlockRecordDto);
           return okJson(null);
@@ -169,11 +165,9 @@ export class RegistryDO extends DurableObject<Env> {
           return okJson(null);
         case "isBlocked":
           return okJson(this.handleIsBlocked((payload as { did: string }).did));
-        case "listBlocked":
-          return okJson(this.handleListBlocked());
         case "putReservation": {
-          const p = payload as { reservation: KeyReservationDto; now_secs: number };
-          this.handlePutReservation(p.reservation, p.now_secs);
+          const p = payload as { reservation: KeyReservationDto; now: number };
+          this.handlePutReservation(p.reservation, p.now);
           return okJson(null);
         }
         case "takeReservation": {
@@ -193,8 +187,8 @@ export class RegistryDO extends DurableObject<Env> {
         case "ownerStorageBytes":
           return okJson(this.handleOwnerStorageBytes((payload as { owner: string }).owner));
         case "updateRepoStorageBytes": {
-          const p = payload as { repo: string; total_bytes: number };
-          this.handleUpdateRepoStorageBytes(p.repo, p.total_bytes);
+          const p = payload as { repo_did: string; total_bytes: number };
+          this.handleUpdateRepoStorageBytes(p.repo_did, p.total_bytes);
           return okJson(null);
         }
         case "currentLeaseVersion": {
@@ -369,15 +363,6 @@ export class RegistryDO extends DurableObject<Env> {
     });
   }
 
-  private handleListInviteCodes(): InviteCodeRecordDto[] {
-    return this.ctx.storage.sql
-      .exec<InviteCodeRow>(
-        "SELECT code, created_by, created_at, expires_at, max_uses, uses, revoked FROM invite_codes ORDER BY created_at DESC, code ASC",
-      )
-      .toArray()
-      .map(parseInviteCodeRow);
-  }
-
   private handleAddMember(member: MemberRecordDto): void {
     this.ctx.storage.sql.exec(
       "INSERT OR IGNORE INTO members (did, invited_by, created_at) VALUES (?, ?, ?)",
@@ -398,14 +383,6 @@ export class RegistryDO extends DurableObject<Env> {
     return rows.length > 0;
   }
 
-  private handleListMembers(): MemberRecordDto[] {
-    return this.ctx.storage.sql
-      .exec<MemberRecordDto>(
-        "SELECT did, invited_by, created_at FROM members ORDER BY created_at ASC, did ASC",
-      )
-      .toArray();
-  }
-
   private handleBlockAccount(record: BlockRecordDto): void {
     this.ctx.storage.sql.exec(
       "INSERT OR REPLACE INTO blocked_accounts (did, reason, created_at) VALUES (?, ?, ?)",
@@ -424,14 +401,6 @@ export class RegistryDO extends DurableObject<Env> {
       .exec<{ one: number }>("SELECT 1 AS one FROM blocked_accounts WHERE did = ?", did)
       .toArray();
     return rows.length > 0;
-  }
-
-  private handleListBlocked(): BlockRecordDto[] {
-    return this.ctx.storage.sql
-      .exec<BlockRecordDto>(
-        "SELECT did, reason, created_at FROM blocked_accounts ORDER BY created_at DESC, did ASC",
-      )
-      .toArray();
   }
 
   private handlePutReservation(reservation: KeyReservationDto, nowSecs: number): void {
@@ -488,29 +457,23 @@ export class RegistryDO extends DurableObject<Env> {
   }
 
   private handleRegisterNotify(registration: NotifyRegistrationDto): boolean {
-    return this.ctx.storage.transactionSync(() => {
-      const existing = this.ctx.storage.sql
-        .exec<{ token_hash: string | null }>(
-          "SELECT token_hash FROM notify_targets WHERE service = ? AND endpoint = ?",
+    return (
+      this.ctx.storage.sql
+        .exec<{ one: number }>(
+          `INSERT INTO notify_targets (service, endpoint, token_hash, registered_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(service, endpoint) DO UPDATE SET
+             token_hash = excluded.token_hash,
+             registered_at = excluded.registered_at
+           WHERE notify_targets.token_hash IS NOT excluded.token_hash
+           RETURNING 1 AS one`,
           registration.service,
           registration.endpoint,
+          registration.token_hash ?? null,
+          registration.registered_at,
         )
-        .toArray()[0];
-
-      const incomingHash = registration.token_hash ?? null;
-      if (existing && existing.token_hash === incomingHash) {
-        return false;
-      }
-
-      this.ctx.storage.sql.exec(
-        "INSERT OR REPLACE INTO notify_targets (service, endpoint, token_hash, registered_at) VALUES (?, ?, ?, ?)",
-        registration.service,
-        registration.endpoint,
-        incomingHash,
-        registration.registered_at,
-      );
-      return true;
-    });
+        .toArray().length > 0
+    );
   }
 
   private handleListNotifyTargets(service: string | null): NotifyRegistrationDto[] {
@@ -555,39 +518,26 @@ export class RegistryDO extends DurableObject<Env> {
     }
 
     const initV = Math.max(1, minV, Math.floor(initialFloor));
-    return this.ctx.storage.transactionSync(() => {
-      const row = this.ctx.storage.sql
-        .exec<{ version: number }>("SELECT version FROM knot_lease_version WHERE id = 1")
-        .toArray()[0];
-      if (!row) {
-        this.ctx.storage.sql.exec(
-          "INSERT INTO knot_lease_version (id, version) VALUES (1, ?)",
-          initV,
-        );
-        return initV;
-      }
-      const current = Math.max(1, Math.floor(row.version));
-      if (current < minV) {
-        this.ctx.storage.sql.exec("UPDATE knot_lease_version SET version = ? WHERE id = 1", minV);
-        return minV;
-      }
-      return current;
-    });
+    return this.ctx.storage.sql
+      .exec<{ version: number }>(
+        `INSERT INTO knot_lease_version (id, version) VALUES (1, ?)
+         ON CONFLICT(id) DO UPDATE SET version = MAX(1, knot_lease_version.version, ?)
+         RETURNING version`,
+        initV,
+        minV,
+      )
+      .one().version;
   }
 
   private handleAdvanceLeaseVersion(minVersion: number): number {
     const floor = Math.max(1, Math.floor(minVersion));
-    return this.ctx.storage.transactionSync(() => {
-      const row = this.ctx.storage.sql
-        .exec<{ version: number }>("SELECT version FROM knot_lease_version WHERE id = 1")
-        .toArray()[0];
-      const current = row ? Math.max(0, Math.floor(row.version)) : 0;
-      const next = Math.max(current + 1, floor);
-      this.ctx.storage.sql.exec(
-        "INSERT INTO knot_lease_version (id, version) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET version = excluded.version",
-        next,
-      );
-      return next;
-    });
+    return this.ctx.storage.sql
+      .exec<{ version: number }>(
+        `INSERT INTO knot_lease_version (id, version) VALUES (1, ?)
+         ON CONFLICT(id) DO UPDATE SET version = MAX(MAX(0, knot_lease_version.version) + 1, excluded.version)
+         RETURNING version`,
+        floor,
+      )
+      .one().version;
   }
 }

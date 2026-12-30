@@ -151,86 +151,70 @@ mod tests {
 
     #[test]
     fn parses_all_supported_git_and_lfs_commands() {
-        assert_eq!(
-            parse_exec_command(b"git-upload-pack '/so1ve.dev/prusik.git'"),
-            Some((
+        let cases: &[(&[u8], SshCommand, &str, Option<&str>)] = &[
+            (
+                b"git-upload-pack '/so1ve.dev/prusik.git'",
                 SshCommand::UploadPack,
-                RepoPathTarget {
-                    seg1: "so1ve.dev".into(),
-                    seg2: Some("prusik.git".into()),
-                }
-            ))
-        );
-        assert_eq!(
-            parse_exec_command(b"git upload-pack \"did:plc:abc123/my-repo\""),
-            Some((
+                "so1ve.dev",
+                Some("prusik.git"),
+            ),
+            (
+                b"git upload-pack \"did:plc:abc123/my-repo\"",
                 SshCommand::UploadPack,
-                RepoPathTarget {
-                    seg1: "did:plc:abc123".into(),
-                    seg2: Some("my-repo".into()),
-                }
-            ))
-        );
-        assert_eq!(
-            parse_exec_command(b"git-receive-pack 'did:plc:repo123'"),
-            Some((
+                "did:plc:abc123",
+                Some("my-repo"),
+            ),
+            (
+                b"git-receive-pack 'did:plc:repo123'",
                 SshCommand::ReceivePack,
-                RepoPathTarget {
-                    seg1: "did:plc:repo123".into(),
-                    seg2: None,
-                }
-            ))
-        );
-        assert_eq!(
-            parse_exec_command(b"git receive-pack '/did:plc:repo123'"),
-            Some((
+                "did:plc:repo123",
+                None,
+            ),
+            (
+                b"git receive-pack '/did:plc:repo123'",
                 SshCommand::ReceivePack,
-                RepoPathTarget {
-                    seg1: "did:plc:repo123".into(),
-                    seg2: None,
-                }
-            ))
-        );
-        assert_eq!(
-            parse_exec_command(b"git-upload-archive 'so1ve.dev/prusik'"),
-            Some((
+                "did:plc:repo123",
+                None,
+            ),
+            (
+                b"git-upload-archive 'so1ve.dev/prusik'",
                 SshCommand::UploadArchive,
-                RepoPathTarget {
-                    seg1: "so1ve.dev".into(),
-                    seg2: Some("prusik".into()),
-                }
-            ))
-        );
-        assert_eq!(
-            parse_exec_command(b"git upload-archive did:plc:repo123"),
-            Some((
+                "so1ve.dev",
+                Some("prusik"),
+            ),
+            (
+                b"git upload-archive did:plc:repo123",
                 SshCommand::UploadArchive,
-                RepoPathTarget {
-                    seg1: "did:plc:repo123".into(),
-                    seg2: None,
-                }
-            ))
-        );
-        assert_eq!(
-            parse_exec_command(b"git-lfs-transfer 'so1ve.dev/prusik.git' upload"),
-            Some((
+                "did:plc:repo123",
+                None,
+            ),
+            (
+                b"git-lfs-transfer 'so1ve.dev/prusik.git' upload",
                 SshCommand::LfsTransfer(TransferOp::Upload),
-                RepoPathTarget {
-                    seg1: "so1ve.dev".into(),
-                    seg2: Some("prusik.git".into()),
-                }
-            ))
-        );
-        assert_eq!(
-            parse_exec_command(b"git-lfs-transfer did:plc:repo123 download"),
-            Some((
+                "so1ve.dev",
+                Some("prusik.git"),
+            ),
+            (
+                b"git-lfs-transfer did:plc:repo123 download",
                 SshCommand::LfsTransfer(TransferOp::Download),
-                RepoPathTarget {
-                    seg1: "did:plc:repo123".into(),
-                    seg2: None,
-                }
-            ))
-        );
+                "did:plc:repo123",
+                None,
+            ),
+        ];
+
+        for &(input, expected_cmd, seg1, seg2) in cases {
+            assert_eq!(
+                parse_exec_command(input),
+                Some((
+                    expected_cmd,
+                    RepoPathTarget {
+                        seg1: seg1.into(),
+                        seg2: seg2.map(str::to_owned),
+                    }
+                )),
+                "{input:?}"
+            );
+        }
     }
 
     #[test]
@@ -267,16 +251,17 @@ mod tests {
             seg2: None,
         };
         assert_eq!(
-            did_target.http_path("info/refs?service=git-upload-pack"),
+            did_target.http_path("/info/refs?service=git-upload-pack"),
             "/did:plc:repo123/info/refs?service=git-upload-pack"
         );
-        let owner_target = RepoPathTarget {
-            seg1: "so1ve.dev".into(),
-            seg2: Some("prusik.git".into()),
+
+        let special_target = RepoPathTarget {
+            seg1: "did:plc:a%b#c".into(),
+            seg2: Some("my repo?x={1}<2>\"`".into()),
         };
         assert_eq!(
-            owner_target.http_path("git-receive-pack"),
-            "/so1ve.dev/prusik.git/git-receive-pack"
+            special_target.http_path("git-receive-pack"),
+            "/did:plc:a%25b%23c/my%20repo%3Fx=%7B1%7D%3C2%3E%22%60/git-receive-pack"
         );
     }
 }

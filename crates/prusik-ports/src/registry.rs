@@ -110,210 +110,93 @@ pub trait RegistryStore: MaybeSend + 'static {
     /// Persists a newly created invite code record.
     fn create_invite_code<'a>(
         &'a self,
-        _record: InviteCodeRecord,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RegistryStore::create_invite_code not supported".into(),
-            ))
-        })
-    }
+        record: InviteCodeRecord,
+    ) -> BoxFuture<'a, Result<(), PortError>>;
 
     /// Atomically validates an invite code (exists, not revoked, not expired at
     /// `now`, `uses < max_uses`), increments `uses`, admits `redeemed_by` as a
     /// member if not already one, and returns the updated record.
     fn redeem_invite_code<'a>(
         &'a self,
-        _code: &'a str,
-        _redeemed_by: &'a AccountDid,
-        _now: UnixSeconds,
-    ) -> BoxFuture<'a, Result<InviteCodeRecord, PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RegistryStore::redeem_invite_code not supported".into(),
-            ))
-        })
-    }
-
-    /// Lists all recorded invite codes.
-    fn list_invite_codes<'a>(&'a self) -> BoxFuture<'a, Result<Vec<InviteCodeRecord>, PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RegistryStore::list_invite_codes not supported".into(),
-            ))
-        })
-    }
+        code: &'a str,
+        redeemed_by: &'a AccountDid,
+        now: UnixSeconds,
+    ) -> BoxFuture<'a, Result<InviteCodeRecord, PortError>>;
 
     /// Adds (or idempotently retains) an account in the knot member roster.
-    fn add_member<'a>(&'a self, _member: MemberRecord) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RegistryStore::add_member not supported".into(),
-            ))
-        })
-    }
+    fn add_member<'a>(&'a self, member: MemberRecord) -> BoxFuture<'a, Result<(), PortError>>;
 
     /// Removes an account from the knot member roster (idempotent if absent).
-    fn remove_member<'a>(&'a self, _did: &'a AccountDid) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RegistryStore::remove_member not supported".into(),
-            ))
-        })
-    }
+    fn remove_member<'a>(&'a self, did: &'a AccountDid) -> BoxFuture<'a, Result<(), PortError>>;
 
     /// Returns `true` if `did` is currently a member of this knot.
-    fn is_member<'a>(&'a self, _did: &'a AccountDid) -> BoxFuture<'a, Result<bool, PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RegistryStore::is_member not supported".into(),
-            ))
-        })
-    }
-
-    /// Lists all current knot members.
-    fn list_members<'a>(&'a self) -> BoxFuture<'a, Result<Vec<MemberRecord>, PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RegistryStore::list_members not supported".into(),
-            ))
-        })
-    }
+    fn is_member<'a>(&'a self, did: &'a AccountDid) -> BoxFuture<'a, Result<bool, PortError>>;
 
     /// Adds or updates an account on the knot-wide blocklist.
-    fn block_account<'a>(&'a self, _record: BlockRecord) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RegistryStore::block_account not supported".into(),
-            ))
-        })
-    }
+    fn block_account<'a>(&'a self, record: BlockRecord) -> BoxFuture<'a, Result<(), PortError>>;
 
     /// Removes an account from the knot-wide blocklist (idempotent if absent).
-    fn unblock_account<'a>(&'a self, _did: &'a AccountDid) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RegistryStore::unblock_account not supported".into(),
-            ))
-        })
-    }
+    fn unblock_account<'a>(&'a self, did: &'a AccountDid) -> BoxFuture<'a, Result<(), PortError>>;
 
     /// Returns `true` if `did` is currently blocked on this knot.
-    fn is_blocked<'a>(&'a self, _did: &'a AccountDid) -> BoxFuture<'a, Result<bool, PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RegistryStore::is_blocked not supported".into(),
-            ))
-        })
-    }
-
-    /// Lists all currently blocked accounts.
-    fn list_blocked<'a>(&'a self) -> BoxFuture<'a, Result<Vec<BlockRecord>, PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RegistryStore::list_blocked not supported".into(),
-            ))
-        })
-    }
+    fn is_blocked<'a>(&'a self, did: &'a AccountDid) -> BoxFuture<'a, Result<bool, PortError>>;
 
     /// Stores or renews a key reservation for `reservation.repo_did` as of
     /// `now`. Rejects with [`PortError::AlreadyExists`] if a non-expired
     /// reservation is held by another owner.
     fn put_reservation<'a>(
         &'a self,
-        _reservation: KeyReservation,
-        _now: UnixSeconds,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RegistryStore::put_reservation not supported".into(),
-            ))
-        })
-    }
+        reservation: KeyReservation,
+        now: UnixSeconds,
+    ) -> BoxFuture<'a, Result<(), PortError>>;
 
     /// Atomically consumes and returns a non-expired reservation for `repo_did`
     /// held by `owner` as of `now` (`Ok(None)` if missing, expired, or held by
     /// another owner).
     fn take_reservation<'a>(
         &'a self,
-        _repo_did: &'a RepoDid,
-        _owner: &'a AccountDid,
-        _now: UnixSeconds,
-    ) -> BoxFuture<'a, Result<Option<KeyReservation>, PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RegistryStore::take_reservation not supported".into(),
-            ))
-        })
-    }
+        repo_did: &'a RepoDid,
+        owner: &'a AccountDid,
+        now: UnixSeconds,
+    ) -> BoxFuture<'a, Result<Option<KeyReservation>, PortError>>;
 
     /// Looks up a non-expired key reservation for `repo_did` as of `now`.
     fn get_reservation<'a>(
         &'a self,
-        _repo_did: &'a RepoDid,
-        _now: UnixSeconds,
-    ) -> BoxFuture<'a, Result<Option<KeyReservation>, PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RegistryStore::get_reservation not supported".into(),
-            ))
-        })
-    }
+        repo_did: &'a RepoDid,
+        now: UnixSeconds,
+    ) -> BoxFuture<'a, Result<Option<KeyReservation>, PortError>>;
 
     /// Registers or updates a notify webhook endpoint for a service. Returns
     /// `Ok(true)` if created/updated or `Ok(false)` if an identical
     /// registration already existed.
     fn register_notify<'a>(
         &'a self,
-        _registration: NotifyRegistration,
-    ) -> BoxFuture<'a, Result<bool, PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RegistryStore::register_notify not supported".into(),
-            ))
-        })
-    }
+        registration: NotifyRegistration,
+    ) -> BoxFuture<'a, Result<bool, PortError>>;
 
     /// Lists registered notify endpoints, optionally filtered to a single
     /// `service` DID (`None` returns all registered targets).
     fn list_notify_targets<'a>(
         &'a self,
-        _service: Option<&'a ServiceDid>,
-    ) -> BoxFuture<'a, Result<Vec<NotifyRegistration>, PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RegistryStore::list_notify_targets not supported".into(),
-            ))
-        })
-    }
+        service: Option<&'a ServiceDid>,
+    ) -> BoxFuture<'a, Result<Vec<NotifyRegistration>, PortError>>;
 
     /// Returns the total storage bytes attributed to `owner` across all
     /// repositories they own on this knot.
     fn owner_storage_bytes<'a>(
         &'a self,
-        _owner: &'a AccountDid,
-    ) -> BoxFuture<'a, Result<u64, PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RegistryStore::owner_storage_bytes not supported".into(),
-            ))
-        })
-    }
+        owner: &'a AccountDid,
+    ) -> BoxFuture<'a, Result<u64, PortError>>;
 
     /// Updates the tracked total storage bytes for `repo` so
     /// [`Self::owner_storage_bytes`] stays accurate without cross-repository
     /// fan-out.
     fn update_repo_storage_bytes<'a>(
         &'a self,
-        _repo: &'a RepoDid,
-        _total_bytes: u64,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RegistryStore::update_repo_storage_bytes not supported".into(),
-            ))
-        })
-    }
+        repo: &'a RepoDid,
+        total_bytes: u64,
+    ) -> BoxFuture<'a, Result<(), PortError>>;
 
     /// Returns the persisted knot-wide `lease_version`.
     ///
@@ -323,26 +206,14 @@ pub trait RegistryStore: MaybeSend + 'static {
     /// `min_floor`. Otherwise returns the persisted version unchanged.
     fn current_lease_version<'a>(
         &'a self,
-        _min_floor: u64,
-        _initial_floor: u64,
-    ) -> BoxFuture<'a, Result<u64, PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RegistryStore::current_lease_version not supported".into(),
-            ))
-        })
-    }
+        min_floor: u64,
+        initial_floor: u64,
+    ) -> BoxFuture<'a, Result<u64, PortError>>;
 
     /// Atomically advances and persists the knot-wide `lease_version` to
     /// `max(current + 1, min_version, 1)` and returns the new version.
     fn advance_lease_version<'a>(
         &'a self,
-        _min_version: u64,
-    ) -> BoxFuture<'a, Result<u64, PortError>> {
-        Box::pin(async {
-            Err(PortError::Unsupported(
-                "RegistryStore::advance_lease_version not supported".into(),
-            ))
-        })
-    }
+        min_version: u64,
+    ) -> BoxFuture<'a, Result<u64, PortError>>;
 }

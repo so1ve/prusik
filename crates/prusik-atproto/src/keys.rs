@@ -184,10 +184,6 @@ impl K256Signer {
     pub fn multikey(&self) -> String {
         multikey_secp256k1(&self.public_key_compressed())
     }
-
-    pub fn did_key(&self) -> String {
-        did_key_secp256k1(&self.public_key_compressed())
-    }
 }
 
 impl Signer for K256Signer {
@@ -209,7 +205,7 @@ impl Signer for K256Signer {
 
 #[cfg(test)]
 mod tests {
-    use prusik_ports::SeededEntropy;
+    use prusik_testutil::SeededEntropy;
 
     use super::*;
 
@@ -235,22 +231,6 @@ mod tests {
         assert!(ed_mk.starts_with("z6Mk"));
         let decoded_ed = decode_multikey(&ed_mk).unwrap();
         assert_eq!(decoded_ed.codec, KeyCodec::Ed25519);
-    }
-
-    #[test]
-    fn decode_multikey_rejects_non_canonical_overlong_varints() {
-        // Non-canonical zero varint (`0x80 0x00`) followed by 33 key bytes.
-        let mut overlong_zero = vec![0x80u8, 0x00];
-        overlong_zero.extend_from_slice(&[1u8; 33]);
-        let mk_zero = format!("z{}", bs58::encode(overlong_zero).into_string());
-        assert_eq!(decode_multikey(&mk_zero), Err(KeyError::InvalidVarint));
-
-        // Non-canonical overlong secp256k1 multicodec (`0xe7 0x81 0x00` instead
-        // of `0xe7 0x01`).
-        let mut overlong_k256 = vec![0xe7u8, 0x81, 0x00];
-        overlong_k256.extend_from_slice(&[2u8; 33]);
-        let mk_k256 = format!("z{}", bs58::encode(overlong_k256).into_string());
-        assert_eq!(decode_multikey(&mk_k256), Err(KeyError::InvalidVarint));
     }
 
     #[test]

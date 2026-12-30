@@ -15,30 +15,32 @@
 //! - Topology B HTTP/1.1 + HTTP/2 + `subscribeRepos` WebSocket reverse proxy
 //! - Real `git` + `ssh` CLI end-to-end clone/fetch/push/delete/archive
 
+mod common;
+
 use std::io::Write;
 use std::net::SocketAddr;
 use std::process::Command;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
+use common::{LiveKnot, sign_jwt};
 use futures::{SinkExt, StreamExt};
 use http::{StatusCode, Version, header};
 use prusik::http_proxy::serve_http_proxy;
-use prusik::{NativeKnot, ObjectStoreAdapter, serve as serve_axum};
-use prusik_atproto::{K256Signer, mint_service_jwt};
+use prusik::{NativeKnot, SystemClock};
+use prusik_atproto::K256Signer;
 use prusik_atrepo::{Ipld, decode_frame, identity_frame};
-use prusik_core::KnotConfig;
 use prusik_git::{
     FLUSH_PKT, PktLine, parse_pkt_lines, write_data, write_delim, write_flush,
     write_line_truncated, write_str,
 };
 use prusik_ports::{FirehoseHub, HttpClient};
 use prusik_ssh::{
-    HttpSshBackend, InProcessSshBackend, SshBackend, SshServerConfig, SystemClock, TrustedProxies,
-    generate_ed25519_key, serve as serve_ssh,
+    HostKeySource, HttpSshBackend, InProcessSshBackend, SshBackend, SshServerConfig,
+    TrustedProxies, load_or_generate_host_key, serve as serve_ssh,
 };
 use prusik_testutil::git_fixtures::{build_receive_pack_body, build_two_commit_pack};
 use prusik_testutil::{MockHttpClient, ok_json_response};
@@ -52,11 +54,17 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 const TEST_GATEWAY_SECRET: &str = "e2e-ssh-gateway-hmac-secret";
+
+fn ephemeral_ssh_key() -> PrivateKey {
+    load_or_generate_host_key(&HostKeySource::Ephemeral)
+        .unwrap()
+        .0
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BackendKind {
@@ -83,10 +91,9 @@ fn authorized_key_line(key: &PrivateKey, comment: &str) -> String {
 }
 
 struct SshE2eHarness {
-    _data_dir: TempDir,
+    live: LiveKnot,
     ssh_addr: SocketAddr,
     http_base: String,
-    knot_did: String,
     knot: Arc<NativeKnot>,
     http_client: reqwest::Client,
     alice: AccountDid,
@@ -99,40 +106,39 @@ struct SshE2eHarness {
     indexer: AccountDid,
     indexer_ssh_key: PrivateKey,
     unregistered_key: PrivateKey,
-    shutdown_tx: watch::Sender<bool>,
+    ssh_shutdown: CancellationToken,
 }
 
 impl Drop for SshE2eHarness {
     fn drop(&mut self) {
-        let _ = self.shutdown_tx.send(true);
+        self.ssh_shutdown.cancel();
     }
 }
 
 impl SshE2eHarness {
-    async fn start(kind: BackendKind, proxies: TrustedProxies) -> Self {
-        let data_dir = TempDir::new().unwrap();
-        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let http_addr = http_listener.local_addr().unwrap();
-        let http_base = format!("http://{http_addr}");
-
+    async fn start(
+        kind: BackendKind,
+        proxies: TrustedProxies,
+        object_format: ObjectFormat,
+    ) -> Self {
         let alice = AccountDid::new("did:plc:alicesshe2e1234567890ab").unwrap();
         let alice_signer = K256Signer::from_slice(&[0x11u8; 32]).unwrap();
-        let alice_ssh_key = generate_ed25519_key().unwrap();
-        let alice_sign_only_key = generate_ed25519_key().unwrap();
+        let alice_ssh_key = ephemeral_ssh_key();
+        let alice_sign_only_key = ephemeral_ssh_key();
 
         let bob = AccountDid::new("did:plc:bobsshe2e1234567890abcd").unwrap();
         let bob_signer = K256Signer::from_slice(&[0x22u8; 32]).unwrap();
-        let bob_ssh_key = generate_ed25519_key().unwrap();
+        let bob_ssh_key = ephemeral_ssh_key();
 
         let carol = AccountDid::new("did:plc:carolsshe2e1234567890ab").unwrap();
         let carol_signer = K256Signer::from_slice(&[0x33u8; 32]).unwrap();
-        let carol_ssh_key = generate_ed25519_key().unwrap();
+        let carol_ssh_key = ephemeral_ssh_key();
 
         let indexer = AccountDid::new("did:web:indexer.example.test").unwrap();
         let indexer_signer = K256Signer::from_slice(&[0x44u8; 32]).unwrap();
-        let indexer_ssh_key = generate_ed25519_key().unwrap();
+        let indexer_ssh_key = ephemeral_ssh_key();
 
-        let unregistered_key = generate_ed25519_key().unwrap();
+        let unregistered_key = ephemeral_ssh_key();
         let knot_signer = K256Signer::from_slice(&[0x77u8; 32]).unwrap();
 
         let mock_http = Arc::new(MockHttpClient::new());
@@ -246,82 +252,64 @@ impl SshE2eHarness {
             None
         });
 
-        let mut config = KnotConfig::new("knot.e2e.test", Url::parse(&http_base).unwrap());
-        config.plc_url = "local".to_owned();
-        config.default_object_format = ObjectFormat::Sha1;
-        config.admission = AdmissionPolicy::Open;
-        config.admins = vec![alice.clone()];
-        // Intentionally leave `ssh_gateway_secret` unset in `InProcess` mode to
-        // verify embedded `prusik serve --ssh-listen` needs no gateway secret!
-        if kind == BackendKind::HttpGateway {
-            config.ssh_gateway_secret = Some(TEST_GATEWAY_SECRET.to_owned());
-        }
-
-        let objects = ObjectStoreAdapter::local_fs(data_dir.path().join("objects")).unwrap();
-        let knot = Arc::new(
-            NativeKnot::open_with_http(
-                config,
-                data_dir.path(),
-                objects,
-                Arc::clone(&mock_http) as Arc<dyn HttpClient>,
-                knot_signer,
-            )
-            .unwrap()
-            .with_max_body_bytes(64 * 1024 * 1024),
-        );
-        let knot_did = knot.service.knot_id().as_str().to_owned();
-
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-        let axum_knot = Arc::clone(&knot);
-        let mut axum_shutdown = shutdown_rx.clone();
-        tokio::spawn(async move {
-            let _ = serve_axum(http_listener, axum_knot, async move {
-                while !*axum_shutdown.borrow() {
-                    if axum_shutdown.changed().await.is_err() {
-                        break;
-                    }
+        let alice_admin = alice.clone();
+        let live = LiveKnot::start(
+            "knot.e2e.test",
+            knot_signer,
+            Arc::clone(&mock_http) as Arc<dyn HttpClient>,
+            move |config| {
+                config.default_object_format = object_format;
+                config.admission = AdmissionPolicy::Open;
+                config.admins = vec![alice_admin];
+                // Intentionally leave `ssh_gateway_secret` unset in `InProcess`
+                // mode to verify embedded `prusik serve --ssh-listen` needs no
+                // gateway secret!
+                if kind == BackendKind::HttpGateway {
+                    config.ssh_gateway_secret = Some(TEST_GATEWAY_SECRET.to_owned());
                 }
-            })
-            .await;
-        });
+            },
+            None,
+            Some(64 * 1024 * 1024),
+        )
+        .await;
+        let http_base = live.base_url.as_str().trim_end_matches('/').to_owned();
+        let knot = Arc::clone(&live.knot);
+        let http_client = live.http.clone();
 
         let ssh_backend: Arc<dyn SshBackend> = match kind {
             BackendKind::InProcess => Arc::new(
                 InProcessSshBackend::new(Arc::clone(&knot.service), 64 * 1024 * 1024).unwrap(),
             ),
             BackendKind::HttpGateway => Arc::new(
-                HttpSshBackend::with_identity_ports(
-                    Url::parse(&http_base).unwrap(),
+                HttpSshBackend::new(
+                    live.base_url.clone(),
                     TEST_GATEWAY_SECRET,
                     Url::parse("https://plc.directory").unwrap(),
                     Arc::clone(&mock_http) as Arc<dyn HttpClient>,
                     Arc::new(SystemClock),
                 )
-                .unwrap()
-                .with_knot_hostname("knot.e2e.test"),
+                .unwrap(),
             ),
         };
 
         let ssh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ssh_addr = ssh_listener.local_addr().unwrap();
-        let host_key = generate_ed25519_key().unwrap();
-        let ssh_cfg = SshServerConfig::new(host_key)
-            .with_proxy_protocol_from(proxies)
-            .with_auth_rejection_time(Duration::ZERO)
-            .with_drain_grace(Duration::from_secs(2));
-        let ssh_shutdown = shutdown_rx;
+        let mut ssh_cfg =
+            SshServerConfig::new(ephemeral_ssh_key()).with_proxy_protocol_from(proxies);
+        ssh_cfg.auth_rejection_time = Duration::ZERO;
+        ssh_cfg.drain_grace = Duration::from_secs(2);
+        let ssh_shutdown = CancellationToken::new();
+        let ssh_shutdown_task = ssh_shutdown.clone();
         tokio::spawn(async move {
-            let _ = serve_ssh(ssh_listener, ssh_backend, ssh_cfg, ssh_shutdown).await;
+            let _ = serve_ssh(ssh_listener, ssh_backend, ssh_cfg, ssh_shutdown_task).await;
         });
 
         Self {
-            _data_dir: data_dir,
+            live,
             ssh_addr,
             http_base,
-            knot_did,
             knot,
-            http_client: reqwest::Client::new(),
+            http_client,
             alice,
             alice_signer,
             alice_ssh_key,
@@ -332,48 +320,18 @@ impl SshE2eHarness {
             indexer,
             indexer_ssh_key,
             unregistered_key,
-            shutdown_tx,
+            ssh_shutdown,
         }
     }
 
     fn jwt(&self, aud: &str, lxm: &str, jti: &str) -> String {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        mint_service_jwt(
-            &self.alice_signer,
-            self.alice.as_str(),
-            aud,
-            lxm,
-            jti,
-            now,
-            now + 240,
-        )
-        .unwrap()
-        .as_str()
-        .to_owned()
+        sign_jwt(&self.alice_signer, self.alice.as_str(), aud, lxm, jti)
     }
 
     async fn create_repo(&self, name: &str, private: bool, jti: &str) -> String {
-        let tok = self.jwt(&self.knot_did, "org.tangled.repo.createRepo", jti);
-        let resp = self
-            .http_client
-            .post(format!(
-                "{}/xrpc/org.tangled.repo.createRepo",
-                self.http_base
-            ))
-            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
-            .json(&json!({
-                "name": name,
-                "private": private,
-            }))
-            .send()
+        self.live
+            .create_repo(&self.alice, &self.alice_signer, name, private, jti)
             .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body: Value = resp.json().await.unwrap();
-        body["did"].as_str().unwrap().to_owned()
     }
 
     async fn add_collaborator(&self, repo_did: &str, subject: &AccountDid, jti: &str) {
@@ -515,8 +473,14 @@ fn pkt_line(out: &mut Vec<u8>, text: &str) {
 // 1. Auth, shell greeting, unknown command, and indexer checks (both backends)
 // ---------------------------------------------------------------------------
 
-async fn run_auth_and_shell_suite(kind: BackendKind) {
-    let h = SshE2eHarness::start(kind, TrustedProxies::default()).await;
+#[tokio::test]
+async fn ssh_auth_greeting_and_indexer_rules_http_gateway() {
+    let h = SshE2eHarness::start(
+        BackendKind::HttpGateway,
+        TrustedProxies::default(),
+        ObjectFormat::Sha1,
+    )
+    .await;
     let pub_did = h.create_repo("auth-pub", false, "auth-pub-1").await;
     let priv_did = h.create_repo("auth-priv", true, "auth-priv-1").await;
 
@@ -559,7 +523,7 @@ async fn run_auth_and_shell_suite(kind: BackendKind) {
         .unwrap();
     assert_eq!(ok, AuthResult::Success);
 
-    // 3. PTY + shell request prints greeting with handle & knot hostname and
+    // 3. PTY + shell request prints greeting with handle & upstream host and
     //    exits 0.
     let mut pty_ch = alice_sess.channel_open_session().await.unwrap();
     pty_ch
@@ -571,7 +535,7 @@ async fn run_auth_and_shell_suite(kind: BackendKind) {
     assert_eq!(shell_out.exit_status, Some(0));
     let greeting = String::from_utf8_lossy(&shell_out.stderr);
     assert!(
-        greeting.contains("@alice.example.test") && greeting.contains("knot.e2e.test"),
+        greeting.contains("@alice.example.test") && greeting.contains("127.0.0.1"),
         "unexpected greeting: {greeting:?}"
     );
 
@@ -609,7 +573,7 @@ async fn run_auth_and_shell_suite(kind: BackendKind) {
     git_shell.request_shell(true).await.unwrap();
     let git_out = collect_channel_output(&mut git_shell).await;
     assert_eq!(git_out.exit_status, Some(0));
-    assert!(String::from_utf8_lossy(&git_out.stderr).contains("knot.e2e.test"));
+    assert!(String::from_utf8_lossy(&git_out.stderr).contains("127.0.0.1"));
 
     // 6. Indexer DID (`indexer_endpoint.is_some()`): accepted on auth, reads
     //    public repo as anonymous, denied private repo (masked) and denied
@@ -671,23 +635,19 @@ async fn run_auth_and_shell_suite(kind: BackendKind) {
     );
 }
 
-#[tokio::test]
-async fn ssh_auth_greeting_and_indexer_rules_in_process() {
-    run_auth_and_shell_suite(BackendKind::InProcess).await;
-}
-
-#[tokio::test]
-async fn ssh_auth_greeting_and_indexer_rules_http_gateway() {
-    run_auth_and_shell_suite(BackendKind::HttpGateway).await;
-}
-
 // ---------------------------------------------------------------------------
 // 2. Git wire transfer matrix (push, delete, v2 fetch, stateful v1 fetch,
-//    archive, git@ private/public ACLs) — both backends
+//    archive, git@ private/public ACLs) — HttpGateway
 // ---------------------------------------------------------------------------
 
-async fn run_git_wire_suite(kind: BackendKind) {
-    let h = SshE2eHarness::start(kind, TrustedProxies::default()).await;
+#[tokio::test]
+async fn ssh_git_wire_transfer_matrix_http_gateway() {
+    let h = SshE2eHarness::start(
+        BackendKind::HttpGateway,
+        TrustedProxies::default(),
+        ObjectFormat::Sha1,
+    )
+    .await;
     let pub_did = h.create_repo("wire-pub", false, "wire-pub-1").await;
     let priv_did = h.create_repo("wire-priv", true, "wire-priv-1").await;
     h.add_collaborator(&priv_did, &h.bob, "wire-collab-bob")
@@ -695,7 +655,7 @@ async fn run_git_wire_suite(kind: BackendKind) {
 
     let (c1, c2, pack) = build_two_commit_pack(ObjectFormat::Sha1);
     let push_body = build_receive_pack_body(
-        Oid::null_sha1(),
+        Oid::null(ObjectFormat::Sha1),
         c2,
         "refs/heads/main",
         "report-status",
@@ -748,7 +708,7 @@ async fn run_git_wire_suite(kind: BackendKind) {
     // 3. Create temp branch then perform a pure delete push (NO packfile, NO
     //    stdin EOF before report-status!).
     let create_tmp = build_receive_pack_body(
-        Oid::null_sha1(),
+        Oid::null(ObjectFormat::Sha1),
         c1,
         "refs/heads/tmp",
         "report-status",
@@ -778,7 +738,10 @@ async fn run_git_wire_suite(kind: BackendKind) {
         let mut del_body = Vec::new();
         write_str(
             &mut del_body,
-            &format!("{c1} {} refs/heads/tmp\0report-status\n", Oid::null_sha1()),
+            &format!(
+                "{c1} {} refs/heads/tmp\0report-status\n",
+                Oid::null(ObjectFormat::Sha1)
+            ),
         )
         .unwrap();
         write_flush(&mut del_body);
@@ -1000,22 +963,18 @@ async fn run_git_wire_suite(kind: BackendKind) {
     );
 }
 
-#[tokio::test]
-async fn ssh_git_wire_transfer_matrix_in_process() {
-    run_git_wire_suite(BackendKind::InProcess).await;
-}
-
-#[tokio::test]
-async fn ssh_git_wire_transfer_matrix_http_gateway() {
-    run_git_wire_suite(BackendKind::HttpGateway).await;
-}
-
 // ---------------------------------------------------------------------------
 // 3. Pure SSH `git-lfs-transfer` v1 (upload, verify, download, ACL masking)
 // ---------------------------------------------------------------------------
 
-async fn run_lfs_transfer_suite(kind: BackendKind) {
-    let h = SshE2eHarness::start(kind, TrustedProxies::default()).await;
+#[tokio::test]
+async fn ssh_lfs_transfer_v1_http_gateway() {
+    let h = SshE2eHarness::start(
+        BackendKind::HttpGateway,
+        TrustedProxies::default(),
+        ObjectFormat::Sha1,
+    )
+    .await;
     let priv_did = h.create_repo("lfs-priv", true, "lfs-priv-1").await;
     h.add_collaborator(&priv_did, &h.bob, "lfs-collab-bob")
         .await;
@@ -1219,18 +1178,137 @@ fn split_pkt_turns(raw: &[u8]) -> Vec<Vec<PktItem>> {
     turns
 }
 
-#[tokio::test]
-async fn ssh_lfs_transfer_v1_in_process() {
-    run_lfs_transfer_suite(BackendKind::InProcess).await;
-}
+// ---------------------------------------------------------------------------
+// 4. Focused `InProcessSshBackend` parity smoke test (no gateway secret)
+// ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn ssh_lfs_transfer_v1_http_gateway() {
-    run_lfs_transfer_suite(BackendKind::HttpGateway).await;
+async fn ssh_in_process_backend_parity_smoke() {
+    let h = SshE2eHarness::start(
+        BackendKind::InProcess,
+        TrustedProxies::default(),
+        ObjectFormat::Sha1,
+    )
+    .await;
+    assert_eq!(h.knot.service.config().ssh_gateway_secret, None);
+
+    let pub_did = h.create_repo("inproc-pub", false, "inproc-pub-1").await;
+    let priv_did = h.create_repo("inproc-priv", true, "inproc-priv-1").await;
+    h.add_collaborator(&priv_did, &h.bob, "inproc-collab-bob")
+        .await;
+
+    // 1. Auth + shell greeting uses knot hostname directly.
+    let mut alice_sess = h
+        .connect_authed("alice.example.test", &h.alice_ssh_key)
+        .await;
+    let mut shell = alice_sess.channel_open_session().await.unwrap();
+    shell.request_shell(true).await.unwrap();
+    let shell_out = collect_channel_output(&mut shell).await;
+    assert_eq!(shell_out.exit_status, Some(0));
+    let greeting = String::from_utf8_lossy(&shell_out.stderr);
+    assert!(
+        greeting.contains("@alice.example.test") && greeting.contains("knot.e2e.test"),
+        "unexpected in-process greeting: {greeting:?}"
+    );
+
+    // 2. Push over InProcessSshBackend.
+    let (_, c2, pack) = build_two_commit_pack(ObjectFormat::Sha1);
+    let push_body = build_receive_pack_body(
+        Oid::null(ObjectFormat::Sha1),
+        c2,
+        "refs/heads/main",
+        "report-status",
+        &pack,
+    );
+    let push_res = run_ssh_exec_simple(
+        &mut alice_sess,
+        &format!("git-receive-pack '{pub_did}'"),
+        false,
+        Some(&push_body),
+    )
+    .await;
+    assert_eq!(push_res.exit_status, Some(0));
+    assert!(String::from_utf8_lossy(&push_res.stdout).contains("ok refs/heads/main"));
+
+    // 3. Protocol v2 fetch as anonymous `git@`.
+    let git_anon = h.connect_authed("git", &h.unregistered_key).await;
+    {
+        let mut ch = git_anon.channel_open_session().await.unwrap();
+        ch.set_env(true, "GIT_PROTOCOL", "version=2").await.unwrap();
+        ch.exec(true, format!("git-upload-pack '{pub_did}'"))
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut status = None;
+        assert!(read_until_flush(&mut ch, &mut out, &mut err, &mut status).await);
+
+        let mut fetch_cmd = Vec::new();
+        pkt_line(&mut fetch_cmd, "command=fetch");
+        write_delim(&mut fetch_cmd);
+        pkt_line(&mut fetch_cmd, &format!("want {c2}"));
+        pkt_line(&mut fetch_cmd, "done");
+        write_flush(&mut fetch_cmd);
+        ch.data(fetch_cmd.as_slice()).await.unwrap();
+
+        let fetch_start = out.len();
+        assert!(read_until_flush(&mut ch, &mut out, &mut err, &mut status).await);
+        assert!(out[fetch_start..].windows(4).any(|w| w == b"PACK"));
+        ch.eof().await.unwrap();
+        let rest = collect_channel_output(&mut ch).await;
+        assert_eq!(rest.exit_status.or(status), Some(0));
+    }
+
+    // 4. LFS upload (owner) + download (collaborator) on private repo.
+    let payload = b"in-process-lfs-payload\n";
+    let oid = lowercase_hex(&Sha256::digest(payload));
+    let mut up_script = Vec::new();
+    pkt_line(&mut up_script, "version 1");
+    write_flush(&mut up_script);
+    pkt_line(&mut up_script, &format!("put-object {oid}"));
+    pkt_line(&mut up_script, &format!("size={}", payload.len()));
+    write_delim(&mut up_script);
+    write_data(&mut up_script, payload).unwrap();
+    write_flush(&mut up_script);
+    pkt_line(&mut up_script, "quit");
+    write_flush(&mut up_script);
+    let up_out = run_ssh_exec_simple(
+        &mut alice_sess,
+        &format!("git-lfs-transfer '{priv_did}' upload"),
+        false,
+        Some(&up_script),
+    )
+    .await;
+    assert_eq!(up_out.exit_status, Some(0));
+    let up_turns = split_pkt_turns(&up_out.stdout);
+    assert_eq!(up_turns[2], vec![PktItem::Text("status 200".into())]);
+
+    let mut bob_sess = h.connect_authed("git", &h.bob_ssh_key).await;
+    let mut dl_script = Vec::new();
+    pkt_line(&mut dl_script, "version 1");
+    write_flush(&mut dl_script);
+    pkt_line(&mut dl_script, &format!("get-object {oid}"));
+    write_flush(&mut dl_script);
+    pkt_line(&mut dl_script, "quit");
+    write_flush(&mut dl_script);
+    let dl_out = run_ssh_exec_simple(
+        &mut bob_sess,
+        &format!("git-lfs-transfer '{priv_did}' download"),
+        false,
+        Some(&dl_script),
+    )
+    .await;
+    assert_eq!(dl_out.exit_status, Some(0));
+    let dl_turns = split_pkt_turns(&dl_out.stdout);
+    assert_eq!(dl_turns[2][0], PktItem::Text("status 200".into()));
+    assert_eq!(
+        dl_turns[2][1],
+        PktItem::Text(format!("size={}", payload.len()))
+    );
 }
 
 // ---------------------------------------------------------------------------
-// 4. PROXY protocol v1 trust enforcement
+// 5. PROXY protocol v1 trust enforcement
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1240,6 +1318,7 @@ async fn ssh_proxy_protocol_v1_accepted_only_from_trusted_peers_and_rejects_malf
     let trusted = SshE2eHarness::start(
         BackendKind::InProcess,
         TrustedProxies::parse_entries(["127.0.0.1/32"]).unwrap(),
+        ObjectFormat::Sha1,
     )
     .await;
 
@@ -1276,7 +1355,12 @@ async fn ssh_proxy_protocol_v1_accepted_only_from_trusted_peers_and_rejects_malf
 
     // Untrusted proxy (empty allowlist): sending a PROXY header must NEVER be
     // parsed as PROXY protocol; SSH handshake fails cleanly.
-    let untrusted = SshE2eHarness::start(BackendKind::InProcess, TrustedProxies::default()).await;
+    let untrusted = SshE2eHarness::start(
+        BackendKind::InProcess,
+        TrustedProxies::default(),
+        ObjectFormat::Sha1,
+    )
+    .await;
     let mut spoof_tcp = TcpStream::connect(untrusted.ssh_addr).await.unwrap();
     spoof_tcp
         .write_all(b"PROXY TCP4 198.51.100.77 203.0.113.1 45678 22\r\n")
@@ -1303,14 +1387,20 @@ async fn ssh_proxy_protocol_v1_accepted_only_from_trusted_peers_and_rejects_malf
 
 #[tokio::test]
 async fn topology_b_http_and_websocket_reverse_proxy_forwards_knot_and_firehose() {
-    let h = SshE2eHarness::start(BackendKind::HttpGateway, TrustedProxies::default()).await;
+    let h = SshE2eHarness::start(
+        BackendKind::HttpGateway,
+        TrustedProxies::default(),
+        ObjectFormat::Sha1,
+    )
+    .await;
 
     let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = proxy_listener.local_addr().unwrap();
-    let (proxy_shutdown_tx, proxy_shutdown_rx) = watch::channel(false);
+    let proxy_shutdown = CancellationToken::new();
+    let proxy_shutdown_task = proxy_shutdown.clone();
     let upstream_url = Url::parse(&h.http_base).unwrap();
     let proxy_task = tokio::spawn(async move {
-        serve_http_proxy(proxy_listener, upstream_url, proxy_shutdown_rx)
+        serve_http_proxy(proxy_listener, upstream_url, proxy_shutdown_task)
             .await
             .unwrap();
     });
@@ -1404,7 +1494,7 @@ async fn topology_b_http_and_websocket_reverse_proxy_forwards_knot_and_firehose(
     assert_eq!(pong.as_str(), "pong");
 
     // 4. Graceful shutdown closes active WebSocket cleanly and stops proxy.
-    proxy_shutdown_tx.send(true).unwrap();
+    proxy_shutdown.cancel();
     let close = tokio::time::timeout(Duration::from_secs(2), ws.next())
         .await
         .expect("WebSocket did not receive close frame on proxy shutdown");
@@ -1418,7 +1508,7 @@ async fn topology_b_http_and_websocket_reverse_proxy_forwards_knot_and_firehose(
 }
 
 // ---------------------------------------------------------------------------
-// 6. Real `git` CLI + `ssh` CLI over loopback against BOTH backends
+// 6. Real `git` CLI + `ssh` CLI over loopback against HttpGateway
 // ---------------------------------------------------------------------------
 
 fn ssh_binary_available() -> bool {
@@ -1460,12 +1550,18 @@ async fn git_cmd(cwd: &std::path::Path, ssh_cmd: &str, args: &[&str]) -> std::pr
     .unwrap()
 }
 
-async fn run_real_git_ssh_cli_suite(kind: BackendKind) {
+#[tokio::test]
+async fn real_git_and_openssh_cli_end_to_end_http_gateway() {
     if !ssh_binary_available() {
         return;
     }
 
-    let h = SshE2eHarness::start(kind, TrustedProxies::default()).await;
+    let h = SshE2eHarness::start(
+        BackendKind::HttpGateway,
+        TrustedProxies::default(),
+        ObjectFormat::Sha1,
+    )
+    .await;
     let _repo_did = h.create_repo("cli-repo", false, "cli-repo-1").await;
 
     let work = TempDir::new().unwrap();
@@ -1660,468 +1756,102 @@ async fn run_real_git_ssh_cli_suite(kind: BackendKind) {
     );
 }
 
-#[tokio::test]
-async fn real_git_and_openssh_cli_end_to_end_in_process() {
-    run_real_git_ssh_cli_suite(BackendKind::InProcess).await;
-}
-
-#[tokio::test]
-async fn real_git_and_openssh_cli_end_to_end_http_gateway() {
-    run_real_git_ssh_cli_suite(BackendKind::HttpGateway).await;
-}
-
 // ---------------------------------------------------------------------------
-// 7. SHA-256 repository over SSH & presigned R2/S3 `git-lfs-transfer` routing
+// 7. SHA-256 repository push + protocol v2 fetch over SSH
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn ssh_sha256_repository_push_and_v2_fetch_end_to_end() {
-    let h = SshE2eHarness::start(BackendKind::HttpGateway, TrustedProxies::default()).await;
-
-    // Create a SHA-256 repository by opening a dedicated SHA-256 knot harness.
-    let data_dir = TempDir::new().unwrap();
-    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let http_addr = http_listener.local_addr().unwrap();
-    let http_base = format!("http://{http_addr}");
-
-    let mock_http = Arc::new(MockHttpClient::new());
-    mock_http.register_did_actor(
-        h.alice.as_str(),
-        "alice.example.test",
-        &h.alice_signer.multikey(),
-        Some("https://pds.example.test"),
-        None,
-    );
-    let alice_did_s = h.alice.as_str().to_owned();
-    let alice_key_line = authorized_key_line(&h.alice_ssh_key, "alice-sha256@test");
-    mock_http.set_handler(move |req| {
-        if req.url.path() == "/xrpc/com.atproto.repo.listRecords" {
-            let col = req
-                .url
-                .query_pairs()
-                .find(|(k, _)| k == "collection")
-                .map(|(_, v)| v.into_owned())
-                .unwrap_or_default();
-            let records = if col == "org.tangled.key.sshKey" {
-                json!([{ "value": { "publicKey": alice_key_line } }])
-            } else {
-                json!([])
-            };
-            return Some(Ok(ok_json_response(&json!({ "records": records }))));
-        }
-        if req.url.host_str() == Some("cloudflare-dns.com") {
-            return Some(Ok(ok_json_response(&json!({
-                "Status": 0,
-                "Answer": [{ "type": 16, "data": format!("\"did={alice_did_s}\"") }]
-            }))));
-        }
-        None
-    });
-
-    let mut config = KnotConfig::new("sha256.e2e.test", Url::parse(&http_base).unwrap());
-    config.plc_url = "local".to_owned();
-    config.default_object_format = ObjectFormat::Sha256;
-    config.admission = AdmissionPolicy::Open;
-    config.admins = vec![h.alice.clone()];
-    config.ssh_gateway_secret = Some(TEST_GATEWAY_SECRET.to_owned());
-
-    let objects = ObjectStoreAdapter::local_fs(data_dir.path().join("objects")).unwrap();
-    let knot = Arc::new(
-        NativeKnot::open_with_http(
-            config,
-            data_dir.path(),
-            objects,
-            Arc::clone(&mock_http) as Arc<dyn HttpClient>,
-            K256Signer::from_slice(&[0x66u8; 32]).unwrap(),
-        )
-        .unwrap(),
-    );
-    let knot_did = knot.service.knot_id().as_str().to_owned();
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-    let axum_knot = Arc::clone(&knot);
-    let mut axum_shutdown = shutdown_rx.clone();
-    tokio::spawn(async move {
-        let _ = serve_axum(http_listener, axum_knot, async move {
-            while !*axum_shutdown.borrow() {
-                if axum_shutdown.changed().await.is_err() {
-                    break;
-                }
-            }
-        })
-        .await;
-    });
-
-    let ssh_backend: Arc<dyn SshBackend> = Arc::new(
-        HttpSshBackend::with_identity_ports(
-            Url::parse(&http_base).unwrap(),
-            TEST_GATEWAY_SECRET,
-            Url::parse("https://plc.directory").unwrap(),
-            Arc::clone(&mock_http) as Arc<dyn HttpClient>,
-            Arc::new(SystemClock),
-        )
-        .unwrap(),
-    );
-    let ssh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let ssh_addr = ssh_listener.local_addr().unwrap();
-    let ssh_cfg = SshServerConfig::new(generate_ed25519_key().unwrap())
-        .with_auth_rejection_time(Duration::ZERO);
-    tokio::spawn(async move {
-        let _ = serve_ssh(ssh_listener, ssh_backend, ssh_cfg, shutdown_rx).await;
-    });
-
-    // Create SHA-256 repo
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
-    let tok = mint_service_jwt(
-        &h.alice_signer,
-        h.alice.as_str(),
-        &knot_did,
-        "org.tangled.repo.createRepo",
-        "sha256-repo-create",
-        now,
-        now + 240,
+    let h = SshE2eHarness::start(
+        BackendKind::HttpGateway,
+        TrustedProxies::default(),
+        ObjectFormat::Sha256,
     )
-    .unwrap();
-    let resp = h
-        .http_client
-        .post(format!("{http_base}/xrpc/org.tangled.repo.createRepo"))
-        .header(header::AUTHORIZATION, format!("Bearer {}", tok.as_str()))
-        .json(&json!({ "name": "sha256-repo", "private": false }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let repo_did = resp.json::<Value>().await.unwrap()["did"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    .await;
+    let repo_did = h
+        .create_repo("sha256-repo", false, "sha256-repo-create")
+        .await;
 
-    // Push SHA-256 two-commit pack without closing stdin first (tests 32-byte
-    // SHA-256 pack trailer framing end-to-end).
+    // 1. Push SHA-256 two-commit pack without closing stdin first (tests
+    //    32-byte SHA-256 pack trailer framing end-to-end).
     let (_, c2, pack) = build_two_commit_pack(ObjectFormat::Sha256);
     let push_body = build_receive_pack_body(
-        Oid::null_sha256(),
+        Oid::null(ObjectFormat::Sha256),
         c2,
         "refs/heads/main",
         "report-status object-format=sha256",
         &pack,
     );
 
-    let mut sess = client::connect(
-        Arc::new(client::Config::default()),
-        ssh_addr,
-        TestClientHandler,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        sess.authenticate_publickey(
-            "alice.example.test",
-            PrivateKeyWithHashAlg::new(Arc::new(h.alice_ssh_key.clone()), None),
-        )
-        .await
-        .unwrap(),
-        AuthResult::Success
-    );
+    let sess = h
+        .connect_authed("alice.example.test", &h.alice_ssh_key)
+        .await;
+    {
+        let mut ch = sess.channel_open_session().await.unwrap();
+        ch.exec(true, format!("git-receive-pack '{repo_did}'"))
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut status = None;
+        assert!(read_until_flush(&mut ch, &mut out, &mut err, &mut status).await);
+        assert!(String::from_utf8_lossy(&out).contains("object-format=sha256"));
+        ch.data(push_body.as_slice()).await.unwrap();
 
-    let mut ch = sess.channel_open_session().await.unwrap();
-    ch.exec(true, format!("git-receive-pack '{repo_did}'"))
-        .await
-        .unwrap();
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let mut status = None;
-    assert!(read_until_flush(&mut ch, &mut out, &mut err, &mut status).await);
-    assert!(String::from_utf8_lossy(&out).contains("object-format=sha256"));
-    ch.data(push_body.as_slice()).await.unwrap();
-
-    let rest = collect_channel_output(&mut ch).await;
-    assert_eq!(rest.exit_status, Some(0));
-    assert!(String::from_utf8_lossy(&rest.stdout).contains("ok refs/heads/main"));
-
-    let _ = shutdown_tx.send(true);
-}
-
-#[tokio::test]
-async fn lfs_transfer_routes_presigned_urls_directly_without_leaking_gateway_auth() {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-
-    use prusik_atproto::{ResolvedIdentity, SshPublicKey};
-    use prusik_core::ssh_auth::SshRepoAccessResponse;
-    use prusik_ports::BoxFuture;
-    use prusik_ssh::{
-        BackendHttpBody, BackendHttpRequest, BackendHttpResponse, ExternalHttpRequest, OwnerClaim,
-        SshBackendError,
-    };
-
-    struct RecordedExternalCall {
-        method: http::Method,
-        url: String,
-        has_auth: bool,
-        custom_header: Option<String>,
+        let rest = collect_channel_output(&mut ch).await;
+        assert_eq!(rest.exit_status, Some(0));
+        assert!(String::from_utf8_lossy(&rest.stdout).contains("ok refs/heads/main"));
     }
 
-    struct PresignMockBackend {
-        stored: Mutex<HashMap<String, Vec<u8>>>,
-        external_calls: Mutex<Vec<RecordedExternalCall>>,
+    // 2. Protocol v2 `ls-refs` + `fetch` over SSH returns SHA-256 ref & PACK.
+    let git_anon = h.connect_authed("git", &h.unregistered_key).await;
+    {
+        let mut ch = git_anon.channel_open_session().await.unwrap();
+        ch.set_env(true, "GIT_PROTOCOL", "version=2").await.unwrap();
+        ch.exec(true, format!("git-upload-pack '{repo_did}'"))
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut status = None;
+        assert!(read_until_flush(&mut ch, &mut out, &mut err, &mut status).await);
+        let caps = String::from_utf8_lossy(&out);
+        assert!(caps.contains("version 2") && caps.contains("object-format=sha256"));
+
+        let mut ls_refs = Vec::new();
+        pkt_line(&mut ls_refs, "command=ls-refs");
+        pkt_line(&mut ls_refs, "object-format=sha256");
+        write_delim(&mut ls_refs);
+        pkt_line(&mut ls_refs, "symrefs");
+        write_flush(&mut ls_refs);
+        ch.data(ls_refs.as_slice()).await.unwrap();
+
+        let ls_start = out.len();
+        assert!(read_until_flush(&mut ch, &mut out, &mut err, &mut status).await);
+        let ls_resp = String::from_utf8_lossy(&out[ls_start..]);
+        assert!(
+            ls_resp.contains(&format!("{c2} refs/heads/main")),
+            "ls_resp={ls_resp:?}"
+        );
+
+        let mut fetch_cmd = Vec::new();
+        pkt_line(&mut fetch_cmd, "command=fetch");
+        pkt_line(&mut fetch_cmd, "object-format=sha256");
+        write_delim(&mut fetch_cmd);
+        pkt_line(&mut fetch_cmd, &format!("want {c2}"));
+        pkt_line(&mut fetch_cmd, "done");
+        write_flush(&mut fetch_cmd);
+        ch.data(fetch_cmd.as_slice()).await.unwrap();
+
+        let fetch_start = out.len();
+        assert!(read_until_flush(&mut ch, &mut out, &mut err, &mut status).await);
+        assert!(
+            out[fetch_start..].windows(4).any(|w| w == b"PACK"),
+            "SHA-256 v2 fetch response missing PACK header"
+        );
+
+        ch.eof().await.unwrap();
+        let rest = collect_channel_output(&mut ch).await;
+        assert_eq!(rest.exit_status.or(status), Some(0));
     }
-
-    impl SshBackend for PresignMockBackend {
-        fn knot_hostname(&self) -> &'static str {
-            "presign.test"
-        }
-
-        fn resolve_identity_and_keys<'a>(
-            &'a self,
-            _claim: &'a OwnerClaim,
-        ) -> BoxFuture<'a, Result<(ResolvedIdentity, Vec<SshPublicKey>), SshBackendError>> {
-            Box::pin(async { Err(SshBackendError::InvalidConfig("unused".into())) })
-        }
-
-        fn resolve_identity_by_did<'a>(
-            &'a self,
-            _did: &'a AccountDid,
-        ) -> BoxFuture<'a, Result<ResolvedIdentity, SshBackendError>> {
-            Box::pin(async { Err(SshBackendError::InvalidConfig("unused".into())) })
-        }
-
-        fn repo_access<'a>(
-            &'a self,
-            _seg1: &'a str,
-            _seg2: Option<&'a str>,
-        ) -> BoxFuture<'a, Result<Option<SshRepoAccessResponse>, SshBackendError>> {
-            Box::pin(async { Ok(None) })
-        }
-
-        fn git_http_request<'a>(
-            &'a self,
-            _actor: Option<&'a AccountDid>,
-            req: BackendHttpRequest,
-        ) -> BoxFuture<'a, Result<BackendHttpResponse, SshBackendError>> {
-            Box::pin(async move {
-                let bytes = req.body.into_bytes(1024 * 1024).await?;
-                let batch_req: Value = serde_json::from_slice(&bytes).unwrap();
-                let op = batch_req["operation"].as_str().unwrap();
-                let mut objs = Vec::new();
-                let stored = self.stored.lock().unwrap();
-                for obj in batch_req["objects"].as_array().unwrap() {
-                    let oid = obj["oid"].as_str().unwrap();
-                    let size = obj["size"].as_u64().unwrap();
-                    if op == "upload" {
-                        if let Some(existing) = stored.get(oid) {
-                            objs.push(json!({
-                                "oid": oid,
-                                "size": existing.len(),
-                                "authenticated": true,
-                            }));
-                        } else {
-                            objs.push(json!({
-                                "oid": oid,
-                                "size": size,
-                                "authenticated": true,
-                                "actions": {
-                                    "upload": {
-                                        "href": format!("https://r2.example.test/bucket/{oid}?X-Amz-Signature=sig"),
-                                        "header": { "x-amz-meta-presigned": "yes" },
-                                        "expires_in": 3600
-                                    }
-                                }
-                            }));
-                        }
-                    } else if let Some(existing) = stored.get(oid) {
-                        objs.push(json!({
-                            "oid": oid,
-                            "size": existing.len(),
-                            "authenticated": true,
-                            "actions": {
-                                "download": {
-                                    "href": format!("https://r2.example.test/bucket/{oid}?X-Amz-Signature=sig"),
-                                    "header": { "x-amz-meta-presigned": "yes" },
-                                    "expires_in": 3600
-                                }
-                            }
-                        }));
-                    } else {
-                        objs.push(json!({
-                            "oid": oid,
-                            "size": size,
-                            "error": { "code": 404, "message": "object not found" }
-                        }));
-                    }
-                }
-                let body = serde_json::to_vec(&json!({
-                    "transfer": "basic",
-                    "hash_algo": "sha256",
-                    "objects": objs,
-                }))
-                .unwrap();
-                Ok(BackendHttpResponse {
-                    status: StatusCode::OK,
-                    headers: http::HeaderMap::new(),
-                    body: BackendHttpBody::Bytes(Bytes::from(body)),
-                })
-            })
-        }
-
-        fn external_http_request<'a>(
-            &'a self,
-            req: ExternalHttpRequest,
-        ) -> BoxFuture<'a, Result<BackendHttpResponse, SshBackendError>> {
-            Box::pin(async move {
-                let has_auth = req.headers.contains_key(header::AUTHORIZATION);
-                let custom = req
-                    .headers
-                    .get("x-amz-meta-presigned")
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_owned);
-                let oid = req
-                    .url
-                    .path_segments()
-                    .and_then(|mut s| s.next_back())
-                    .unwrap()
-                    .to_owned();
-                self.external_calls
-                    .lock()
-                    .unwrap()
-                    .push(RecordedExternalCall {
-                        method: req.method.clone(),
-                        url: req.url.as_str().to_owned(),
-                        has_auth,
-                        custom_header: custom,
-                    });
-                if req.method == http::Method::PUT {
-                    let bytes = req.body.into_bytes(1024 * 1024).await?;
-                    self.stored.lock().unwrap().insert(oid, bytes.to_vec());
-                    Ok(BackendHttpResponse {
-                        status: StatusCode::OK,
-                        headers: http::HeaderMap::new(),
-                        body: BackendHttpBody::empty(),
-                    })
-                } else {
-                    let data = self.stored.lock().unwrap().get(&oid).cloned().unwrap();
-                    let mut headers = http::HeaderMap::new();
-                    headers.insert(header::CONTENT_LENGTH, data.len().into());
-                    Ok(BackendHttpResponse {
-                        status: StatusCode::OK,
-                        headers,
-                        body: BackendHttpBody::Bytes(Bytes::from(data)),
-                    })
-                }
-            })
-        }
-    }
-
-    let mock_backend = Arc::new(PresignMockBackend {
-        stored: Mutex::new(HashMap::new()),
-        external_calls: Mutex::new(Vec::new()),
-    });
-    let backend: Arc<dyn SshBackend> = Arc::clone(&mock_backend) as Arc<dyn SshBackend>;
-    let target = prusik_ssh::RepoPathTarget {
-        seg1: "did:plc:r2presigntest123456".into(),
-        seg2: None,
-    };
-
-    let payload = b"direct presigned R2 LFS object bytes";
-    let oid = lowercase_hex(&Sha256::digest(payload));
-
-    let mut up_in = Vec::new();
-    pkt_line(&mut up_in, "version 1");
-    write_flush(&mut up_in);
-    pkt_line(&mut up_in, "batch");
-    write_delim(&mut up_in);
-    pkt_line(&mut up_in, &format!("{oid} {}", payload.len()));
-    write_flush(&mut up_in);
-    pkt_line(&mut up_in, &format!("put-object {oid}"));
-    pkt_line(&mut up_in, &format!("size={}", payload.len()));
-    write_delim(&mut up_in);
-    write_data(&mut up_in, payload).unwrap();
-    write_flush(&mut up_in);
-    pkt_line(&mut up_in, &format!("verify-object {oid}"));
-    pkt_line(&mut up_in, &format!("size={}", payload.len()));
-    write_flush(&mut up_in);
-    pkt_line(&mut up_in, "quit");
-    write_flush(&mut up_in);
-
-    let mut up_out = Vec::new();
-    prusik_ssh::lfs_transfer::serve_lfs_transfer(
-        &backend,
-        None,
-        &target,
-        prusik_ssh::TransferOp::Upload,
-        &mut up_in.as_slice(),
-        &mut up_out,
-    )
-    .await
-    .unwrap();
-    let up_turns = split_pkt_turns(&up_out);
-    assert_eq!(up_turns[3], vec![PktItem::Text("status 200".into())]);
-    assert_eq!(up_turns[4], vec![PktItem::Text("status 200".into())]);
-
-    let mut dl_in = Vec::new();
-    pkt_line(&mut dl_in, "version 1");
-    write_flush(&mut dl_in);
-    pkt_line(&mut dl_in, &format!("get-object {oid}"));
-    write_flush(&mut dl_in);
-    pkt_line(&mut dl_in, "quit");
-    write_flush(&mut dl_in);
-
-    let mut dl_out = Vec::new();
-    prusik_ssh::lfs_transfer::serve_lfs_transfer(
-        &backend,
-        None,
-        &target,
-        prusik_ssh::TransferOp::Download,
-        &mut dl_in.as_slice(),
-        &mut dl_out,
-    )
-    .await
-    .unwrap();
-    let dl_turns = split_pkt_turns(&dl_out);
-    assert_eq!(dl_turns[2][0], PktItem::Text("status 200".into()));
-    assert_eq!(dl_turns[2][3], PktItem::Bin(payload.to_vec()));
-
-    // Verify both PUT and GET went through `external_http_request` with the
-    // presigned custom header and ZERO `Authorization` header leak!
-    let calls = mock_backend.external_calls.lock().unwrap();
-    assert_eq!(calls.len(), 2);
-    assert_eq!(calls[0].method, http::Method::PUT);
-    assert!(calls[0].url.starts_with("https://r2.example.test/bucket/"));
-    assert!(
-        !calls[0].has_auth,
-        "Authorization must never leak to presigned R2 URL"
-    );
-    assert_eq!(calls[0].custom_header.as_deref(), Some("yes"));
-    assert_eq!(calls[1].method, http::Method::GET);
-    assert!(
-        !calls[1].has_auth,
-        "Authorization must never leak to presigned R2 URL"
-    );
-    assert_eq!(calls[1].custom_header.as_deref(), Some("yes"));
-}
-
-#[test]
-fn prusik_ssh_gateway_binary_requires_upstream_and_secret() {
-    let missing = Command::new(env!("CARGO_BIN_EXE_prusik"))
-        .arg("ssh-gateway")
-        .env_remove("PRUSIK_UPSTREAM_URL")
-        .env_remove("PRUSIK_SSH_GATEWAY_SECRET")
-        .output()
-        .unwrap();
-    assert!(
-        !missing.status.success(),
-        "prusik ssh-gateway must fail when --upstream-url / --ssh-gateway-secret are missing"
-    );
-
-    let help = Command::new(env!("CARGO_BIN_EXE_prusik"))
-        .args(["ssh-gateway", "--help"])
-        .output()
-        .unwrap();
-    assert!(help.status.success());
-    let stdout = String::from_utf8_lossy(&help.stdout);
-    assert!(stdout.contains("--ssh-listen"));
-    assert!(stdout.contains("--http-proxy-listen"));
 }

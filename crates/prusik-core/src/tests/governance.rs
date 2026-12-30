@@ -1,11 +1,10 @@
 use futures::executor::block_on;
 use http::{StatusCode, header};
-use prusik_git::{write_flush, write_pack_from_objects, write_str};
-use prusik_ports::{RegistryStore, RepoMetaStore, SeededEntropy};
+use prusik_ports::{RegistryStore, RepoMetaStore};
 use prusik_types::{
     AdmissionPolicy, ObjectFormat, ObjectKind, Oid, RecordRkey, RepoDid, StorageQuota, UnixSeconds,
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use url::Url;
 
@@ -13,127 +12,129 @@ use super::harness::*;
 use crate::CoreRequest;
 
 #[test]
-fn m3_reserve_key_and_create_repo_with_reserved_did() {
+fn m3_reserve_key_survives_did_fetch_errors_and_creates_repo() {
     block_on(async {
         let h = Harness::new();
         let reserved_did = "did:plc:reservedrepo1234567890ab";
+        let reserved_typed = RepoDid::new(reserved_did).unwrap();
 
         // Creating with explicit DID before reserving -> 400
         // ReservationNotFound
-        let create_no_res = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            h.service.knot_id().as_str(),
-            "org.tangled.repo.createRepo",
-            "cr-no-res",
-        );
         let r0 = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    "/xrpc/org.tangled.repo.createRepo",
-                    serde_json::to_vec(&json!({
-                        "name": "prealloc",
-                        "did": reserved_did,
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {create_no_res}")),
+            .post_xrpc_authed(
+                "org.tangled.repo.createRepo",
+                &json!({ "name": "prealloc", "did": reserved_did }),
+                &h.alice_signer,
+                &h.alice,
+                h.service.knot_id().as_str(),
+                "cr-no-res",
             )
             .await;
         assert_eq!(r0.status, StatusCode::BAD_REQUEST);
-        assert_eq!(
-            serde_json::from_slice::<Value>(body_bytes(&r0)).unwrap()["error"],
-            "ReservationNotFound"
-        );
+        assert_eq!(json_body(&r0)["error"], "ReservationNotFound");
 
         // Alice reserves key -> 200 { repo, key }
-        let res_tok = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            h.service.knot_id().as_str(),
-            "org.tangled.repo.reserveKey",
-            "rk-1",
-        );
         let res_resp = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    "/xrpc/org.tangled.repo.reserveKey",
-                    serde_json::to_vec(&json!({ "repo": reserved_did })).unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {res_tok}")),
+            .post_xrpc_authed(
+                "org.tangled.repo.reserveKey",
+                &json!({ "repo": reserved_did }),
+                &h.alice_signer,
+                &h.alice,
+                h.service.knot_id().as_str(),
+                "rk-1",
             )
             .await;
         assert_eq!(res_resp.status, StatusCode::OK, "body: {:?}", res_resp.body);
-        let res_val: Value = serde_json::from_slice(body_bytes(&res_resp)).unwrap();
+        let res_val = json_body(&res_resp);
         assert_eq!(res_val["repo"], reserved_did);
         assert_eq!(res_val["key"], h.knot_signer.multikey());
 
         // Bob trying to reserve same DID -> 409 Conflict
-        let bob_res_tok = h.jwt(
-            &h.bob_signer,
-            &h.bob,
-            h.service.knot_id().as_str(),
-            "org.tangled.repo.reserveKey",
-            "rk-bob",
-        );
         let bob_conflict = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    "/xrpc/org.tangled.repo.reserveKey",
-                    serde_json::to_vec(&json!({ "repo": reserved_did })).unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {bob_res_tok}")),
+            .post_xrpc_authed(
+                "org.tangled.repo.reserveKey",
+                &json!({ "repo": reserved_did }),
+                &h.bob_signer,
+                &h.bob,
+                h.service.knot_id().as_str(),
+                "rk-bob",
             )
             .await;
         assert_eq!(bob_conflict.status, StatusCode::CONFLICT);
 
-        // Register DID doc for `reserved_did` pointing to THIS knot's signing
-        // key & PDS endpoint
-        h.http.register_actor_with_pds(
+        // Attempt 1: DID doc not yet resolvable -> 400, reservation preserved!
+        let r1 = h
+            .post_xrpc_authed(
+                "org.tangled.repo.createRepo",
+                &json!({ "name": "prealloc", "did": reserved_did }),
+                &h.alice_signer,
+                &h.alice,
+                h.service.knot_id().as_str(),
+                "cr-did-missing",
+            )
+            .await;
+        assert_eq!(r1.status, StatusCode::BAD_REQUEST);
+        assert!(
+            h.registry
+                .get_reservation(&reserved_typed, UnixSeconds::new(h.now_secs))
+                .await
+                .unwrap()
+                .is_some(),
+            "transient DID fetch failure must NOT consume the reservation"
+        );
+
+        // Attempt 2: DID doc has wrong key -> 400, reservation STILL preserved!
+        h.register_actor_with_pds(
+            reserved_did,
+            "reserved.example.com",
+            &h.bob_signer,
+            "https://knot.example.com",
+            Some("https://knot.example.com"),
+        );
+        let r2 = h
+            .post_xrpc_authed(
+                "org.tangled.repo.createRepo",
+                &json!({ "name": "prealloc", "did": reserved_did }),
+                &h.alice_signer,
+                &h.alice,
+                h.service.knot_id().as_str(),
+                "cr-did-wrong-key",
+            )
+            .await;
+        assert_eq!(r2.status, StatusCode::BAD_REQUEST);
+        assert!(
+            h.registry
+                .get_reservation(&reserved_typed, UnixSeconds::new(h.now_secs))
+                .await
+                .unwrap()
+                .is_some(),
+            "DID key mismatch must NOT consume the reservation"
+        );
+
+        // Attempt 3: Fix DID doc to match knot signing key & PDS -> succeeds
+        // and consumes reservation!
+        h.register_actor_with_pds(
             reserved_did,
             "reserved.example.com",
             &h.knot_signer,
             "https://knot.example.com",
             Some("https://knot.example.com"),
         );
-
-        // Alice calls createRepo with `did: reserved_did` -> 200 OK & consumes
-        // reservation
-        let create_ok = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            h.service.knot_id().as_str(),
-            "org.tangled.repo.createRepo",
-            "cr-ok-res",
-        );
         let created = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    "/xrpc/org.tangled.repo.createRepo",
-                    serde_json::to_vec(&json!({
-                        "name": "prealloc",
-                        "did": reserved_did,
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {create_ok}")),
+            .post_xrpc_authed(
+                "org.tangled.repo.createRepo",
+                &json!({ "name": "prealloc", "did": reserved_did }),
+                &h.alice_signer,
+                &h.alice,
+                h.service.knot_id().as_str(),
+                "cr-ok-res",
             )
             .await;
         assert_eq!(created.status, StatusCode::OK, "body: {:?}", created.body);
-        assert_eq!(
-            serde_json::from_slice::<Value>(body_bytes(&created)).unwrap()["did"],
-            reserved_did
-        );
+        assert_eq!(json_body(&created)["did"], reserved_did);
         assert!(
             h.registry
-                .get_reservation(
-                    &RepoDid::new(reserved_did).unwrap(),
-                    UnixSeconds::new(h.now_secs)
-                )
+                .get_reservation(&reserved_typed, UnixSeconds::new(h.now_secs))
                 .await
                 .unwrap()
                 .is_none()
@@ -147,46 +148,28 @@ fn m3_mint_token_with_fragment_and_mint_link_read_access() {
         let h = Harness::new();
         let spindle_did = "did:web:spindle.example.com";
 
-        // Create private repo with configured spindle
-        let create_tok = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            h.service.knot_id().as_str(),
-            "org.tangled.repo.createRepo",
-            "mt-cr",
-        );
         let created = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    "/xrpc/org.tangled.repo.createRepo",
-                    serde_json::to_vec(&json!({
-                        "name": "minted",
-                        "private": true,
-                        "spindle": spindle_did,
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {create_tok}")),
+            .post_xrpc_authed(
+                "org.tangled.repo.createRepo",
+                &json!({
+                    "name": "minted",
+                    "private": true,
+                    "spindle": spindle_did,
+                }),
+                &h.alice_signer,
+                &h.alice,
+                h.service.knot_id().as_str(),
+                "mt-cr",
             )
             .await;
         assert_eq!(created.status, StatusCode::OK);
-        let repo_did = serde_json::from_slice::<Value>(body_bytes(&created)).unwrap()["did"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let repo_did = json_body(&created)["did"].as_str().unwrap().to_owned();
 
-        // Push a commit so we can test getBlob & git-upload-pack links
         let blob_bytes = b"secret-file-body\n";
         let blob_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, blob_bytes);
-        let mut tree_bytes = Vec::new();
-        tree_bytes.extend_from_slice(b"100644 secret.txt\0");
-        tree_bytes.extend_from_slice(blob_oid.as_bytes());
+        let tree_bytes = make_tree(&[("100644", "secret.txt", blob_oid)]);
         let tree_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tree, &tree_bytes);
-        let commit_bytes = format!(
-            "tree {tree_oid}\nauthor Alice <a@example.com> 1780000000 +0000\ncommitter Alice <a@example.com> 1780000000 +0000\n\ninit\n"
-        )
-        .into_bytes();
+        let commit_bytes = make_commit(tree_oid, &[], 1_780_000_000, "init\n");
         let commit_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, &commit_bytes);
         let (pack, _) = write_pack_from_objects(
             ObjectFormat::Sha1,
@@ -195,136 +178,84 @@ fn m3_mint_token_with_fragment_and_mint_link_read_access() {
                 (ObjectKind::Tree, tree_bytes.as_slice()),
                 (ObjectKind::Commit, commit_bytes.as_slice()),
             ],
-        )
-        .unwrap();
-        let mut push_body = Vec::new();
-        write_str(
-            &mut push_body,
-            &format!(
-                "{} {} refs/heads/main\0report-status\n",
-                Oid::null_sha1(),
-                commit_oid
-            ),
-        )
-        .unwrap();
-        write_flush(&mut push_body);
-        push_body.extend_from_slice(&pack);
-        let push_tok = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            &repo_did,
-            "org.tangled.git.receivePack",
-            "mt-push",
         );
         let push_resp = h
-            .service
-            .handle_http(
-                CoreRequest::post(format!("/{repo_did}/git-receive-pack"), push_body)
-                    .with_header(header::AUTHORIZATION, &format!("Bearer {push_tok}")),
+            .push_pack(
+                &repo_did,
+                Oid::null(ObjectFormat::Sha1),
+                commit_oid,
+                "refs/heads/main",
+                "report-status",
+                &pack,
+                "mt-push",
             )
             .await;
         assert_eq!(push_resp.status, StatusCode::OK);
 
         // 1. mintToken with `#fragment` audience targeting repo spindle
-        let mint_tok = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            &repo_did,
-            "org.tangled.repo.mintToken",
-            "mt-1",
-        );
         let minted = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    "/xrpc/org.tangled.repo.mintToken",
-                    serde_json::to_vec(&json!({
-                        "repo": repo_did,
-                        "aud": format!("{spindle_did}#ci"),
-                        "lxm": "org.tangled.ci.getPipeline",
-                        "exp": h.now_secs + 300,
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {mint_tok}")),
+            .post_xrpc_authed(
+                "org.tangled.repo.mintToken",
+                &json!({
+                    "repo": repo_did,
+                    "aud": format!("{spindle_did}#ci"),
+                    "lxm": "org.tangled.ci.getPipeline",
+                    "exp": h.now_secs + 300,
+                }),
+                &h.alice_signer,
+                &h.alice,
+                &repo_did,
+                "mt-1",
             )
             .await;
         assert_eq!(minted.status, StatusCode::OK, "body: {:?}", minted.body);
-        let token_str = serde_json::from_slice::<Value>(body_bytes(&minted)).unwrap()["token"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let token_str = json_body(&minted)["token"].as_str().unwrap().to_owned();
         let parsed = prusik_atproto::parse_service_jwt(&token_str).unwrap();
         assert_eq!(parsed.claims.iss.as_str(), repo_did);
         assert_eq!(parsed.claims.aud_raw, format!("{spindle_did}#ci"));
         assert_eq!(parsed.claims.aud_did, spindle_did);
-        assert_eq!(parsed.claims.aud_fragment.as_deref(), Some("ci"));
         assert_eq!(parsed.claims.exp, h.now_secs + 60); // clamped to 60s max
 
-        // Wrong spindle rejected with 403
-        let mint_bad = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            &repo_did,
-            "org.tangled.repo.mintToken",
-            "mt-2",
-        );
         let bad_spindle = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    "/xrpc/org.tangled.repo.mintToken",
-                    serde_json::to_vec(&json!({
-                        "repo": repo_did,
-                        "aud": "did:web:evil.example.com#ci",
-                        "lxm": "org.tangled.ci.getPipeline",
-                        "exp": h.now_secs + 30,
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {mint_bad}")),
+            .post_xrpc_authed(
+                "org.tangled.repo.mintToken",
+                &json!({
+                    "repo": repo_did,
+                    "aud": "did:web:evil.example.com#ci",
+                    "lxm": "org.tangled.ci.getPipeline",
+                    "exp": h.now_secs + 30,
+                }),
+                &h.alice_signer,
+                &h.alice,
+                &repo_did,
+                "mt-2",
             )
             .await;
         assert_eq!(bad_spindle.status, StatusCode::FORBIDDEN);
 
         // 2. mintLink for private getBlob + download filename
-        let ml_tok = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            &repo_did,
-            "org.tangled.repo.mintLink",
-            "ml-1",
-        );
         let ml_resp = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    "/xrpc/org.tangled.repo.mintLink",
-                    serde_json::to_vec(&json!({
+            .post_xrpc_authed(
+                "org.tangled.repo.mintLink",
+                &json!({
+                    "repo": repo_did,
+                    "method": "org.tangled.git.getBlob",
+                    "params": {
                         "repo": repo_did,
-                        "method": "org.tangled.git.getBlob",
-                        "params": {
-                            "repo": repo_did,
-                            "ref": "main",
-                            "path": "secret.txt",
-                        },
-                        "download": "secret.txt",
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {ml_tok}")),
+                        "ref": "main",
+                        "path": "secret.txt",
+                    },
+                    "download": "secret.txt",
+                }),
+                &h.alice_signer,
+                &h.alice,
+                &repo_did,
+                "ml-1",
             )
             .await;
         assert_eq!(ml_resp.status, StatusCode::OK, "body: {:?}", ml_resp.body);
-        let link_url = Url::parse(
-            serde_json::from_slice::<Value>(body_bytes(&ml_resp)).unwrap()["url"]
-                .as_str()
-                .unwrap(),
-        )
-        .unwrap();
+        let link_url = Url::parse(json_body(&ml_resp)["url"].as_str().unwrap()).unwrap();
 
-        // Anonymous GET using minted link URL succeeds on PRIVATE repo with
-        // required security headers
         let blob_resp = h
             .service
             .handle_http(CoreRequest::get(link_url.path()).with_query(link_url.query().unwrap()))
@@ -344,7 +275,6 @@ fn m3_mint_token_with_fragment_and_mint_link_read_access() {
             Some("attachment; filename=\"secret.txt\"")
         );
 
-        // Tampered query param degrades link to anonymous -> 404 RepoNotFound
         let tampered_query = link_url.query().unwrap().replace("secret.txt", "other.txt");
         let tampered_resp = h
             .service
@@ -353,36 +283,22 @@ fn m3_mint_token_with_fragment_and_mint_link_read_access() {
         assert_eq!(tampered_resp.status, StatusCode::NOT_FOUND);
 
         // 3. mintLink for `org.tangled.git.uploadPack` -> Basic x-access-token
-        //    works on private info/refs
-        let git_ml_tok = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            &repo_did,
-            "org.tangled.repo.mintLink",
-            "ml-git",
-        );
         let git_ml = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    "/xrpc/org.tangled.repo.mintLink",
-                    serde_json::to_vec(&json!({
-                        "repo": repo_did,
-                        "method": "org.tangled.git.uploadPack",
-                        "params": {},
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {git_ml_tok}")),
+            .post_xrpc_authed(
+                "org.tangled.repo.mintLink",
+                &json!({
+                    "repo": repo_did,
+                    "method": "org.tangled.git.uploadPack",
+                    "params": {},
+                }),
+                &h.alice_signer,
+                &h.alice,
+                &repo_did,
+                "ml-git",
             )
             .await;
         assert_eq!(git_ml.status, StatusCode::OK);
-        let git_url = Url::parse(
-            serde_json::from_slice::<Value>(body_bytes(&git_ml)).unwrap()["url"]
-                .as_str()
-                .unwrap(),
-        )
-        .unwrap();
+        let git_url = Url::parse(json_body(&git_ml)["url"].as_str().unwrap()).unwrap();
         assert_eq!(git_url.username(), "x-access-token");
         let git_link_token = git_url.password().unwrap();
         let info_refs = h
@@ -408,27 +324,22 @@ fn m3_invites_members_blocklist_and_closed_admission() {
             cfg.admin_secret = Some("s3cr3t-admin".to_owned());
         });
 
+        let knot_id = h.service.knot_id().as_str().to_owned();
+
         // Under Closed admission, non-member Bob cannot createRepo -> 403
-        let bob_cr1 = h.jwt(
-            &h.bob_signer,
-            &h.bob,
-            h.service.knot_id().as_str(),
-            "org.tangled.repo.createRepo",
-            "closed-bob-1",
-        );
         let denied = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    "/xrpc/org.tangled.repo.createRepo",
-                    serde_json::to_vec(&json!({ "name": "bobs-repo" })).unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {bob_cr1}")),
+            .post_xrpc_authed(
+                "org.tangled.repo.createRepo",
+                &json!({ "name": "bobs-repo" }),
+                &h.bob_signer,
+                &h.bob,
+                &knot_id,
+                "closed-bob-1",
             )
             .await;
         assert_eq!(denied.status, StatusCode::FORBIDDEN);
 
-        // Wrong Basic admin secret -> 401
+        // Wrong Basic admin secret -> 401; valid admin secret -> invite code
         let bad_inv = h
             .service
             .handle_http(
@@ -441,7 +352,6 @@ fn m3_invites_members_blocklist_and_closed_admission() {
             .await;
         assert_eq!(bad_inv.status, StatusCode::UNAUTHORIZED);
 
-        // Valid HTTP Basic admin creates invite code
         let ok_inv = h
             .service
             .handle_http(
@@ -456,212 +366,123 @@ fn m3_invites_members_blocklist_and_closed_admission() {
             )
             .await;
         assert_eq!(ok_inv.status, StatusCode::OK);
-        let inv_val: Value = serde_json::from_slice(body_bytes(&ok_inv)).unwrap();
+        let inv_val = json_body(&ok_inv);
         let code = inv_val["code"].as_str().unwrap().to_owned();
         assert_eq!(code.len(), 32);
         assert!(inv_val["url"].as_str().unwrap().ends_with(&code));
 
         // Bogus invite code -> 400 InviteNotFound
-        let bob_red_bad = h.jwt(
-            &h.bob_signer,
-            &h.bob,
-            h.service.knot_id().as_str(),
-            "org.tangled.temp.server.redeemInviteCode",
-            "red-bad",
-        );
         let bad_red = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    "/xrpc/org.tangled.temp.server.redeemInviteCode",
-                    serde_json::to_vec(&json!({ "code": "0000" })).unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {bob_red_bad}")),
+            .post_xrpc_authed(
+                "org.tangled.temp.server.redeemInviteCode",
+                &json!({ "code": "0000" }),
+                &h.bob_signer,
+                &h.bob,
+                &knot_id,
+                "red-bad",
             )
             .await;
         assert_eq!(bad_red.status, StatusCode::BAD_REQUEST);
-        assert_eq!(
-            serde_json::from_slice::<Value>(body_bytes(&bad_red)).unwrap()["error"],
-            "InviteNotFound"
-        );
+        assert_eq!(json_body(&bad_red)["error"], "InviteNotFound");
 
         // Bob redeems valid code -> 200 {}, single-use so second attempt -> 400
-        // InviteNotFound
-        let bob_red_1 = h.jwt(
-            &h.bob_signer,
-            &h.bob,
-            h.service.knot_id().as_str(),
-            "org.tangled.temp.server.redeemInviteCode",
-            "red-ok-1",
-        );
         let red_ok = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    "/xrpc/org.tangled.temp.server.redeemInviteCode",
-                    serde_json::to_vec(&json!({ "code": code })).unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {bob_red_1}")),
+            .post_xrpc_authed(
+                "org.tangled.temp.server.redeemInviteCode",
+                &json!({ "code": code }),
+                &h.bob_signer,
+                &h.bob,
+                &knot_id,
+                "red-ok-1",
             )
             .await;
         assert_eq!(red_ok.status, StatusCode::OK);
 
-        let bob_red_2 = h.jwt(
-            &h.bob_signer,
-            &h.bob,
-            h.service.knot_id().as_str(),
-            "org.tangled.temp.server.redeemInviteCode",
-            "red-ok-2",
-        );
         let red_spent = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    "/xrpc/org.tangled.temp.server.redeemInviteCode",
-                    serde_json::to_vec(&json!({ "code": code })).unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {bob_red_2}")),
+            .post_xrpc_authed(
+                "org.tangled.temp.server.redeemInviteCode",
+                &json!({ "code": code }),
+                &h.bob_signer,
+                &h.bob,
+                &knot_id,
+                "red-ok-2",
             )
             .await;
         assert_eq!(red_spent.status, StatusCode::BAD_REQUEST);
-        assert_eq!(
-            serde_json::from_slice::<Value>(body_bytes(&red_spent)).unwrap()["error"],
-            "InviteNotFound"
-        );
+        assert_eq!(json_body(&red_spent)["error"], "InviteNotFound");
 
         // Bob is now a member and can createRepo!
-        let bob_cr2 = h.jwt(
-            &h.bob_signer,
-            &h.bob,
-            h.service.knot_id().as_str(),
-            "org.tangled.repo.createRepo",
-            "closed-bob-2",
-        );
         let bob_created = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    "/xrpc/org.tangled.repo.createRepo",
-                    serde_json::to_vec(&json!({ "name": "bobs-repo" })).unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {bob_cr2}")),
+            .post_xrpc_authed(
+                "org.tangled.repo.createRepo",
+                &json!({ "name": "bobs-repo" }),
+                &h.bob_signer,
+                &h.bob,
+                &knot_id,
+                "closed-bob-2",
             )
             .await;
         assert_eq!(bob_created.status, StatusCode::OK);
 
         // Alice creates a repo and adds Bob as collaborator
         let alice_repo = h.create_repo("team-repo", false, "team-cr").await;
-        let add_collab_tok = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            &alice_repo,
-            "com.atproto.repo.createRecord",
-            "add-bob-collab",
-        );
-        let add_collab = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    "/xrpc/com.atproto.repo.createRecord",
-                    serde_json::to_vec(&json!({
-                        "repo": alice_repo,
-                        "collection": "org.tangled.graph.collaborator",
-                        "rkey": h.bob.as_str(),
-                        "record": {
-                            "$type": "org.tangled.graph.collaborator",
-                        }
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {add_collab_tok}")),
-            )
+        h.add_collaborator(&alice_repo, &h.bob, "add-bob-collab")
             .await;
-        assert_eq!(add_collab.status, StatusCode::OK);
 
         // Granting admin as member -> 400 InvalidGrant; banning admin -> 403
-        // Forbidden
-        let grant_adm_tok = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            h.service.knot_id().as_str(),
-            "com.atproto.repo.createRecord",
-            "grant-adm",
-        );
         let grant_adm = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    "/xrpc/com.atproto.repo.createRecord",
-                    serde_json::to_vec(&json!({
-                        "repo": h.service.knot_id().as_str(),
-                        "collection": "org.tangled.knot.member",
-                        "rkey": h.alice.as_str(),
-                        "record": {}
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {grant_adm_tok}")),
+            .post_xrpc_authed(
+                "com.atproto.repo.createRecord",
+                &json!({
+                    "repo": knot_id,
+                    "collection": "org.tangled.knot.member",
+                    "rkey": h.alice.as_str(),
+                    "record": {}
+                }),
+                &h.alice_signer,
+                &h.alice,
+                &knot_id,
+                "grant-adm",
             )
             .await;
         assert_eq!(grant_adm.status, StatusCode::BAD_REQUEST);
-        assert_eq!(
-            serde_json::from_slice::<Value>(body_bytes(&grant_adm)).unwrap()["error"],
-            "InvalidGrant"
-        );
+        assert_eq!(json_body(&grant_adm)["error"], "InvalidGrant");
 
-        let ban_adm_tok = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            h.service.knot_id().as_str(),
-            "com.atproto.repo.createRecord",
-            "ban-adm",
-        );
         let ban_adm = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    "/xrpc/com.atproto.repo.createRecord",
-                    serde_json::to_vec(&json!({
-                        "repo": h.service.knot_id().as_str(),
-                        "collection": "org.tangled.knot.block",
-                        "rkey": h.alice.as_str(),
-                        "record": {}
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {ban_adm_tok}")),
+            .post_xrpc_authed(
+                "com.atproto.repo.createRecord",
+                &json!({
+                    "repo": knot_id,
+                    "collection": "org.tangled.knot.block",
+                    "rkey": h.alice.as_str(),
+                    "record": {}
+                }),
+                &h.alice_signer,
+                &h.alice,
+                &knot_id,
+                "ban-adm",
             )
             .await;
         assert_eq!(ban_adm.status, StatusCode::FORBIDDEN);
 
-        // Admin bans Bob -> cascades collaborator removal and blocks Bob's
-        // actions
-        let ban_bob_tok = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            h.service.knot_id().as_str(),
-            "com.atproto.repo.createRecord",
-            "ban-bob",
-        );
+        // Admin bans Bob -> cascades collaborator removal and blocks Bob
         let ban_bob = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    "/xrpc/com.atproto.repo.createRecord",
-                    serde_json::to_vec(&json!({
-                        "repo": h.service.knot_id().as_str(),
-                        "collection": "org.tangled.knot.block",
-                        "rkey": h.bob.as_str(),
-                        "record": { "reason": "abuse" }
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {ban_bob_tok}")),
+            .post_xrpc_authed(
+                "com.atproto.repo.createRecord",
+                &json!({
+                    "repo": knot_id,
+                    "collection": "org.tangled.knot.block",
+                    "rkey": h.bob.as_str(),
+                    "record": { "reason": "abuse" }
+                }),
+                &h.alice_signer,
+                &h.alice,
+                &knot_id,
+                "ban-bob",
             )
             .await;
         assert_eq!(ban_bob.status, StatusCode::OK);
 
-        // Collaborator record was cascaded/deleted
         assert!(
             h.meta
                 .record(
@@ -674,29 +495,18 @@ fn m3_invites_members_blocklist_and_closed_admission() {
                 .is_none()
         );
 
-        // Blocked Bob cannot createRepo -> 403 Blocked
-        let bob_cr3 = h.jwt(
-            &h.bob_signer,
-            &h.bob,
-            h.service.knot_id().as_str(),
-            "org.tangled.repo.createRepo",
-            "closed-bob-3",
-        );
         let blocked_cr = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    "/xrpc/org.tangled.repo.createRepo",
-                    serde_json::to_vec(&json!({ "name": "blocked-repo" })).unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {bob_cr3}")),
+            .post_xrpc_authed(
+                "org.tangled.repo.createRepo",
+                &json!({ "name": "blocked-repo" }),
+                &h.bob_signer,
+                &h.bob,
+                &knot_id,
+                "closed-bob-3",
             )
             .await;
         assert_eq!(blocked_cr.status, StatusCode::FORBIDDEN);
-        assert_eq!(
-            serde_json::from_slice::<Value>(body_bytes(&blocked_cr)).unwrap()["error"],
-            "Blocked"
-        );
+        assert_eq!(json_body(&blocked_cr)["error"], "Blocked");
     });
 }
 
@@ -711,7 +521,8 @@ fn m3_storage_quota_enforced_across_push_lfs_and_blobs() {
         });
         let repo_did = h.create_repo("quota-repo", false, "q-cr").await;
 
-        // 1. Small blob upload (20 bytes) succeeds & syncs repo storage bytes
+        // 1. Small blob upload (20 bytes) succeeds; oversized blob (300 bytes)
+        //    -> 507 QuotaExceeded
         let blob_tok1 = h.jwt(
             &h.alice_signer,
             &h.alice,
@@ -730,7 +541,6 @@ fn m3_storage_quota_enforced_across_push_lfs_and_blobs() {
         assert_eq!(ok_blob.status, StatusCode::OK);
         assert_eq!(h.registry.owner_storage_bytes(&h.alice).await.unwrap(), 20);
 
-        // 2. Oversized blob (300 bytes > 256 limit) -> 507 QuotaExceeded
         let blob_tok2 = h.jwt(
             &h.alice_signer,
             &h.alice,
@@ -747,13 +557,10 @@ fn m3_storage_quota_enforced_across_push_lfs_and_blobs() {
             )
             .await;
         assert_eq!(over_blob.status, StatusCode::INSUFFICIENT_STORAGE);
-        assert_eq!(
-            serde_json::from_slice::<Value>(body_bytes(&over_blob)).unwrap()["error"],
-            "QuotaExceeded"
-        );
+        assert_eq!(json_body(&over_blob)["error"], "QuotaExceeded");
 
-        // 3. Small LFS PUT (100 bytes) succeeds & records lfs_objects; 200-byte
-        //    LFS PUT exceeds 256
+        // 2. Small LFS PUT (100 bytes) succeeds; 200-byte LFS PUT exceeds 256
+        //    and returns LFS JSON `507 InsufficientStorage`!
         let lfs_small = vec![b'x'; 100];
         let lfs_small_oid = prusik_types::lowercase_hex(&Sha256::digest(&lfs_small));
         let lfs_tok = h.jwt(
@@ -791,31 +598,27 @@ fn m3_storage_quota_enforced_across_push_lfs_and_blobs() {
             )
             .await;
         assert_eq!(lfs_over.status, StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(
+            lfs_over.header_str(&header::CONTENT_TYPE),
+            Some(crate::lfs::BATCH_MEDIA_TYPE)
+        );
+        assert!(json_body(&lfs_over)["message"].as_str().is_some());
 
-        // 4. Oversized git-receive-pack (> remaining quota) -> 507
-        //    QuotaExceeded
+        // 3. Oversized git-receive-pack (> remaining quota) -> 507
         let mut big_blob = vec![0u8; 300];
         prusik_ports::Entropy::fill_bytes(&SeededEntropy::new(42), &mut big_blob).unwrap();
         let big_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, &big_blob);
         let (pack, _) =
-            write_pack_from_objects(ObjectFormat::Sha1, &[(ObjectKind::Blob, &big_blob)]).unwrap();
-        let mut push_body = Vec::new();
-        write_str(
-            &mut push_body,
-            &format!(
-                "{} {} refs/heads/main\0report-status\n",
-                Oid::null_sha1(),
-                big_oid
-            ),
-        )
-        .unwrap();
-        write_flush(&mut push_body);
-        push_body.extend_from_slice(&pack);
+            write_pack_from_objects(ObjectFormat::Sha1, &[(ObjectKind::Blob, &big_blob)]);
         let push_over = h
-            .service
-            .handle_http(
-                CoreRequest::post(format!("/{repo_did}/git-receive-pack"), push_body)
-                    .with_header(header::AUTHORIZATION, &format!("Bearer {lfs_tok}")),
+            .push_pack(
+                &repo_did,
+                Oid::null(ObjectFormat::Sha1),
+                big_oid,
+                "refs/heads/main",
+                "report-status",
+                &pack,
+                "q-push",
             )
             .await;
         assert_eq!(push_over.status, StatusCode::INSUFFICIENT_STORAGE);
@@ -830,8 +633,6 @@ fn invite_redirect_redirects_valid_codes_and_rejects_invalid_paths() {
             cfg.admin_secret = Some("s3cr3t-admin".to_owned());
         });
 
-        // 1. Invite URL returned by `createInviteCode` works directly against
-        //    `GET /invite/<code>`.
         let created = h
             .service
             .handle_http(
@@ -846,58 +647,31 @@ fn invite_redirect_redirects_valid_codes_and_rejects_invalid_paths() {
             )
             .await;
         assert_eq!(created.status, StatusCode::OK);
-        let inv_val: Value = serde_json::from_slice(body_bytes(&created)).unwrap();
-        let code = inv_val["code"].as_str().unwrap();
+        let inv_val = json_body(&created);
+        let code = inv_val["code"].as_str().unwrap().to_owned();
         let invite_url = Url::parse(inv_val["url"].as_str().unwrap()).unwrap();
         assert_eq!(invite_url.path(), format!("/invite/{code}"));
 
-        let redir = h
-            .service
-            .handle_http(CoreRequest::get(invite_url.path()))
-            .await;
-        assert_eq!(redir.status, StatusCode::FOUND);
-        assert_eq!(
-            redir.header_str(&header::LOCATION),
-            Some(format!("https://tangled.org/invite?knot=knot.example.com&code={code}").as_str())
-        );
-        assert_eq!(redir.header_str(&header::CACHE_CONTROL), Some("no-store"));
-
-        // 2. Valid ASCII alphanumeric + `-` / `_` codes up to 128 chars
-        //    redirect cleanly.
-        let mixed_code = "AbC-123_xyz";
-        let mixed_resp = h
-            .service
-            .handle_http(CoreRequest::get(format!("/invite/{mixed_code}")))
-            .await;
-        assert_eq!(mixed_resp.status, StatusCode::FOUND);
-        assert_eq!(
-            mixed_resp.header_str(&header::LOCATION),
-            Some("https://tangled.org/invite?knot=knot.example.com&code=AbC-123_xyz")
-        );
-        assert_eq!(
-            mixed_resp.header_str(&header::CACHE_CONTROL),
-            Some("no-store")
-        );
-
+        // Valid codes (minted, mixed ASCII, 128-char boundary) redirect
+        // cleanly.
         let max_len_code = "a".repeat(128);
-        let max_resp = h
-            .service
-            .handle_http(CoreRequest::get(format!("/invite/{max_len_code}")))
-            .await;
-        assert_eq!(max_resp.status, StatusCode::FOUND);
-        assert_eq!(
-            max_resp.header_str(&header::LOCATION),
-            Some(
-                format!("https://tangled.org/invite?knot=knot.example.com&code={max_len_code}")
-                    .as_str()
-            )
-        );
-        assert_eq!(
-            max_resp.header_str(&header::CACHE_CONTROL),
-            Some("no-store")
-        );
+        for valid in [code.as_str(), "AbC-123_xyz", max_len_code.as_str()] {
+            let resp = h
+                .service
+                .handle_http(CoreRequest::get(format!("/invite/{valid}")))
+                .await;
+            assert_eq!(resp.status, StatusCode::FOUND);
+            assert_eq!(
+                resp.header_str(&header::LOCATION),
+                Some(
+                    format!("https://tangled.org/invite?knot=knot.example.com&code={valid}")
+                        .as_str()
+                )
+            );
+            assert_eq!(resp.header_str(&header::CACHE_CONTROL), Some("no-store"));
+        }
 
-        // 3. Invalid / oversized / injection codes return 400 InvalidRequest.
+        // Invalid / oversized / injection codes return 400 InvalidRequest.
         let too_long = format!("/invite/{}", "a".repeat(129));
         for bad_path in [
             too_long.as_str(),
@@ -909,29 +683,15 @@ fn invite_redirect_redirects_valid_codes_and_rejects_invalid_paths() {
             "/invite/bad\r\nX-Injected: 1",
         ] {
             let resp = h.service.handle_http(CoreRequest::get(bad_path)).await;
-            assert_eq!(
-                resp.status,
-                StatusCode::BAD_REQUEST,
-                "expected 400 for {bad_path:?}"
-            );
-            assert_eq!(
-                serde_json::from_slice::<Value>(body_bytes(&resp)).unwrap()["error"],
-                "InvalidRequest",
-                "expected InvalidRequest for {bad_path:?}"
-            );
+            assert_eq!(resp.status, StatusCode::BAD_REQUEST, "path {bad_path:?}");
+            assert_eq!(json_body(&resp)["error"], "InvalidRequest");
         }
 
-        // 4. Empty or nested paths return 404 NotFound.
+        // Empty, nested, or non-GET paths return 404 NotFound.
         for missing_path in ["/invite", "/invite/", "/invite/a/b", "/invite/abc/"] {
             let resp = h.service.handle_http(CoreRequest::get(missing_path)).await;
-            assert_eq!(
-                resp.status,
-                StatusCode::NOT_FOUND,
-                "expected 404 for {missing_path:?}"
-            );
+            assert_eq!(resp.status, StatusCode::NOT_FOUND);
         }
-
-        // 5. Non-GET method on `/invite/<code>` does not redirect.
         let post_resp = h
             .service
             .handle_http(CoreRequest::post(format!("/invite/{code}"), Vec::new()))

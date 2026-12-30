@@ -5,15 +5,16 @@ use std::time::Duration;
 
 use clap::{Args, Subcommand};
 use http::StatusCode;
+use prusik_social::{CREATE_RECORD_NSID, DELETE_RECORD_NSID};
 use prusik_types::{AccountDid, KnotId, RepoDid};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
+use crate::http_util::{join_url_path_and_query, validate_http_base_url};
+
 const DESCRIBE_KNOT_NSID: &str = "org.tangled.knot.describeKnot";
 const CREATE_INVITE_CODE_NSID: &str = "org.tangled.temp.server.createInviteCode";
-const CREATE_RECORD_NSID: &str = "com.atproto.repo.createRecord";
-const DELETE_RECORD_NSID: &str = "com.atproto.repo.deleteRecord";
 const REPAIR_HANDOVER_NSID: &str = "org.tangled.temp.server.repairHandover";
 const KNOT_MEMBER_COLLECTION: &str = "org.tangled.knot.member";
 const KNOT_BLOCK_COLLECTION: &str = "org.tangled.knot.block";
@@ -178,18 +179,14 @@ fn resolve_auth(args: &AdminArgs) -> Result<AdminAuth<'_>, String> {
     }
 }
 
-fn normalize_base_url(url: &Url) -> Result<String, String> {
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        return Err(format!(
-            "invalid knot URL {url:?}: expected an http:// or https:// URL"
-        ));
-    }
+fn validate_admin_base_url(url: &Url) -> Result<(), String> {
+    validate_http_base_url(url, "knot URL")?;
     if url.query().is_some() || url.fragment().is_some() {
         return Err(format!(
             "invalid knot URL {url:?}: query strings and fragments are not allowed"
         ));
     }
-    Ok(url.as_str().trim_end_matches('/').to_owned())
+    Ok(())
 }
 
 fn format_http_error(status: StatusCode, body: &str) -> String {
@@ -222,10 +219,10 @@ fn raw_json_output(body: &str) -> String {
     }
 }
 
-async fn resolve_knot_did(client: &reqwest::Client, base_url: &str) -> Result<KnotId, String> {
-    let url = format!("{base_url}/xrpc/{DESCRIBE_KNOT_NSID}");
+async fn resolve_knot_did(client: &reqwest::Client, base_url: &Url) -> Result<KnotId, String> {
+    let url = join_url_path_and_query(base_url, &format!("xrpc/{DESCRIBE_KNOT_NSID}"));
     let resp = client
-        .get(&url)
+        .get(url.clone())
         .send()
         .await
         .map_err(|e| format!("GET {url} failed: {e}"))?;
@@ -247,13 +244,13 @@ async fn resolve_knot_did(client: &reqwest::Client, base_url: &str) -> Result<Kn
 
 async fn post_xrpc(
     client: &reqwest::Client,
-    base_url: &str,
+    base_url: &Url,
     nsid: &str,
     auth: &AdminAuth<'_>,
     payload: &Value,
 ) -> Result<String, String> {
-    let url = format!("{base_url}/xrpc/{nsid}");
-    let req = client.post(&url).json(payload);
+    let url = join_url_path_and_query(base_url, &format!("xrpc/{nsid}"));
+    let req = client.post(url.clone()).json(payload);
     let req = match auth {
         AdminAuth::Basic(secret) => req.basic_auth("admin", Some(secret)),
         AdminAuth::Bearer(token) => req.bearer_auth(token),
@@ -277,10 +274,10 @@ async fn post_xrpc(
 /// formatted stdout output (raw JSON when `--json` is set, or human-readable
 /// text otherwise).
 pub async fn run(args: &AdminArgs) -> Result<String, String> {
-    let url = args.service_url.as_ref().ok_or_else(|| {
+    let base_url = args.service_url.as_ref().ok_or_else(|| {
         "missing knot URL: pass --service-url <URL> (PRUSIK_SERVICE_URL)".to_owned()
     })?;
-    let base_url = normalize_base_url(url)?;
+    validate_admin_base_url(base_url)?;
     let auth = resolve_auth(args)?;
 
     let client = reqwest::Client::builder()
@@ -296,16 +293,15 @@ pub async fn run(args: &AdminArgs) -> Result<String, String> {
                 None => json!({}),
             };
             let body =
-                post_xrpc(&client, &base_url, CREATE_INVITE_CODE_NSID, &auth, &payload).await?;
+                post_xrpc(&client, base_url, CREATE_INVITE_CODE_NSID, &auth, &payload).await?;
             if args.json {
                 return Ok(raw_json_output(&body));
             }
             let parsed: CreateInviteOut = serde_json::from_str(&body)
                 .map_err(|e| format!("invalid {CREATE_INVITE_CODE_NSID} response: {e}"))?;
-            let invite_url = parsed
-                .url
-                .or(parsed.uri)
-                .unwrap_or_else(|| format!("{base_url}/invite/{}", parsed.code));
+            let invite_url = parsed.url.or(parsed.uri).unwrap_or_else(|| {
+                join_url_path_and_query(base_url, &format!("invite/{}", parsed.code)).into()
+            });
             let expires_at = parsed.expires_at.unwrap_or_else(|| "-".to_owned());
             Ok(format!(
                 "code: {}\nurl: {invite_url}\nexpiresAt: {expires_at}",
@@ -314,7 +310,7 @@ pub async fn run(args: &AdminArgs) -> Result<String, String> {
         }
 
         AdminCommand::Member { command } => {
-            let knot_did = resolve_knot_did(&client, &base_url).await?;
+            let knot_did = resolve_knot_did(&client, base_url).await?;
             match command {
                 MemberCommand::Add { account_did } => {
                     let payload = json!({
@@ -327,7 +323,7 @@ pub async fn run(args: &AdminArgs) -> Result<String, String> {
                         },
                     });
                     let body =
-                        post_xrpc(&client, &base_url, CREATE_RECORD_NSID, &auth, &payload).await?;
+                        post_xrpc(&client, base_url, CREATE_RECORD_NSID, &auth, &payload).await?;
                     if args.json {
                         return Ok(raw_json_output(&body));
                     }
@@ -342,7 +338,7 @@ pub async fn run(args: &AdminArgs) -> Result<String, String> {
                         "rkey": account_did.as_str(),
                     });
                     let body =
-                        post_xrpc(&client, &base_url, DELETE_RECORD_NSID, &auth, &payload).await?;
+                        post_xrpc(&client, base_url, DELETE_RECORD_NSID, &auth, &payload).await?;
                     if args.json {
                         return Ok(raw_json_output(&body));
                     }
@@ -352,7 +348,7 @@ pub async fn run(args: &AdminArgs) -> Result<String, String> {
         }
 
         AdminCommand::User { command } => {
-            let knot_did = resolve_knot_did(&client, &base_url).await?;
+            let knot_did = resolve_knot_did(&client, base_url).await?;
             match command {
                 UserCommand::Ban {
                     account_did,
@@ -374,7 +370,7 @@ pub async fn run(args: &AdminArgs) -> Result<String, String> {
                         "record": record,
                     });
                     let body =
-                        post_xrpc(&client, &base_url, CREATE_RECORD_NSID, &auth, &payload).await?;
+                        post_xrpc(&client, base_url, CREATE_RECORD_NSID, &auth, &payload).await?;
                     if args.json {
                         return Ok(raw_json_output(&body));
                     }
@@ -389,7 +385,7 @@ pub async fn run(args: &AdminArgs) -> Result<String, String> {
                         "rkey": account_did.as_str(),
                     });
                     let body =
-                        post_xrpc(&client, &base_url, DELETE_RECORD_NSID, &auth, &payload).await?;
+                        post_xrpc(&client, base_url, DELETE_RECORD_NSID, &auth, &payload).await?;
                     if args.json {
                         return Ok(raw_json_output(&body));
                     }
@@ -403,7 +399,7 @@ pub async fn run(args: &AdminArgs) -> Result<String, String> {
                 Some(did) => json!({ "repo": did.as_str() }),
                 None => json!({}),
             };
-            let body = post_xrpc(&client, &base_url, REPAIR_HANDOVER_NSID, &auth, &payload).await?;
+            let body = post_xrpc(&client, base_url, REPAIR_HANDOVER_NSID, &auth, &payload).await?;
             if args.json {
                 return Ok(raw_json_output(&body));
             }

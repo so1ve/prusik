@@ -9,7 +9,7 @@ use object_store::aws::AmazonS3Builder;
 use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::path::Path as StorePath;
-use object_store::signer::Signer as ObjectSigner;
+use object_store::signer::{SignedUrlOptions, Signer as ObjectSigner};
 use object_store::{
     Attribute, Attributes, GetOptions, GetRange, ObjectStoreExt, PutMode,
     PutOptions as OsPutOptions, PutPayload,
@@ -97,63 +97,6 @@ impl ObjectStoreAdapter {
             supports_attributes: true,
             ordered_listing: true,
         })
-    }
-
-    /// Streams an entire object or a byte range directly from the underlying
-    /// `object_store` backend without buffering the payload in RAM.
-    pub async fn get_range_stream(
-        &self,
-        key: &str,
-        offset: Option<u64>,
-        length: Option<u64>,
-    ) -> Result<Option<ByteStream>, PortError> {
-        match (offset, length) {
-            (None, None) | (Some(0), None) => self.get_stream(key).await,
-            (_, Some(0)) => {
-                let path = parse_path(key)?;
-                match self.inner.head(&path).await {
-                    Ok(_) => Ok(Some(Box::pin(futures::stream::empty()) as ByteStream)),
-                    Err(object_store::Error::NotFound { .. }) => Ok(None),
-                    Err(err) => Err(map_os_error(err)),
-                }
-            }
-            (Some(start), None) => {
-                let path = parse_path(key)?;
-                let opts = GetOptions {
-                    range: Some(GetRange::Offset(start)),
-                    ..GetOptions::default()
-                };
-                match self.inner.get_opts(&path, opts).await {
-                    Ok(result) => {
-                        let stream: ByteStream =
-                            Box::pin(result.into_stream().map_err(map_os_error));
-                        Ok(Some(stream))
-                    }
-                    Err(object_store::Error::NotFound { .. }) => Ok(None),
-                    Err(err) => Err(map_os_error(err)),
-                }
-            }
-            (offset, Some(len)) => {
-                let start = offset.unwrap_or(0);
-                let end = start
-                    .checked_add(len)
-                    .ok_or_else(|| PortError::InvalidInput("byte range overflow".into()))?;
-                let path = parse_path(key)?;
-                let opts = GetOptions {
-                    range: Some(GetRange::Bounded(start..end)),
-                    ..GetOptions::default()
-                };
-                match self.inner.get_opts(&path, opts).await {
-                    Ok(result) => {
-                        let stream: ByteStream =
-                            Box::pin(result.into_stream().map_err(map_os_error));
-                        Ok(Some(stream))
-                    }
-                    Err(object_store::Error::NotFound { .. }) => Ok(None),
-                    Err(err) => Err(map_os_error(err)),
-                }
-            }
-        }
     }
 }
 
@@ -281,6 +224,48 @@ impl ObjectStore for ObjectStoreAdapter {
                 return Ok(Bytes::new());
             }
             inner.get_range(&path, range).await.map_err(map_os_error)
+        })
+    }
+
+    fn get_range_stream<'a>(
+        &'a self,
+        key: &'a str,
+        start: u64,
+        end_exclusive: Option<u64>,
+    ) -> BoxFuture<'a, Result<Option<ByteStream>, PortError>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            let range = match end_exclusive {
+                None if start == 0 => return self.get_stream(key).await,
+                Some(end) if end < start => {
+                    return Err(PortError::InvalidInput(format!(
+                        "invalid byte range {start}..{end}"
+                    )));
+                }
+                Some(end) if end == start => {
+                    let path = parse_path(key)?;
+                    return match inner.head(&path).await {
+                        Ok(_) => Ok(Some(Box::pin(futures::stream::empty()) as ByteStream)),
+                        Err(object_store::Error::NotFound { .. }) => Ok(None),
+                        Err(err) => Err(map_os_error(err)),
+                    };
+                }
+                Some(end) => GetRange::Bounded(start..end),
+                None => GetRange::Offset(start),
+            };
+            let path = parse_path(key)?;
+            let opts = GetOptions {
+                range: Some(range),
+                ..GetOptions::default()
+            };
+            match inner.get_opts(&path, opts).await {
+                Ok(result) => {
+                    let stream: ByteStream = Box::pin(result.into_stream().map_err(map_os_error));
+                    Ok(Some(stream))
+                }
+                Err(object_store::Error::NotFound { .. }) => Ok(None),
+                Err(err) => Err(map_os_error(err)),
+            }
         })
     }
 
@@ -441,15 +426,26 @@ impl ObjectStore for ObjectStoreAdapter {
                 PresignMethod::Put => http::Method::PUT,
             };
             let expires = Duration::from_secs(req.expires_secs);
-            let url = signer
-                .signed_url(method, &path, expires)
-                .await
-                .map_err(map_os_error)?;
-            let now_secs = SystemClock.now_unix_seconds();
             let mut headers = Vec::new();
-            if let Some(ct) = req.content_type {
+            let url = if let Some(ct) = req.content_type {
+                let header_val = http::HeaderValue::from_str(&ct).map_err(|e| {
+                    PortError::InvalidInput(format!("invalid presign content-type {ct:?}: {e}"))
+                })?;
+                let opts = SignedUrlOptions::default()
+                    .with_signed_header(http::header::CONTENT_TYPE, header_val);
+                let url = signer
+                    .signed_url_opts(method, &path, expires, &opts)
+                    .await
+                    .map_err(map_os_error)?;
                 headers.push(("content-type".to_owned(), ct));
-            }
+                url
+            } else {
+                signer
+                    .signed_url(method, &path, expires)
+                    .await
+                    .map_err(map_os_error)?
+            };
+            let now_secs = SystemClock.now_unix_seconds();
             Ok(Some(PresignedUrl {
                 url,
                 headers,
@@ -461,7 +457,7 @@ impl ObjectStore for ObjectStoreAdapter {
 
 #[cfg(test)]
 mod tests {
-    use prusik_ports::object_store::collect_bounded;
+    use prusik_testutil::collect_bounded;
 
     use super::*;
 
@@ -540,7 +536,7 @@ mod tests {
         );
 
         let bounded_stream = store
-            .get_range_stream("packs/a.pack", Some(4), Some(6))
+            .get_range_stream("packs/a.pack", 4, Some(10))
             .await
             .unwrap()
             .unwrap();
@@ -550,7 +546,7 @@ mod tests {
         );
 
         let offset_stream = store
-            .get_range_stream("packs/a.pack", Some(10), None)
+            .get_range_stream("packs/a.pack", 10, None)
             .await
             .unwrap()
             .unwrap();
@@ -560,7 +556,7 @@ mod tests {
         );
 
         let zero_stream = store
-            .get_range_stream("packs/a.pack", Some(4), Some(0))
+            .get_range_stream("packs/a.pack", 4, Some(4))
             .await
             .unwrap()
             .unwrap();
@@ -568,7 +564,7 @@ mod tests {
 
         assert!(
             store
-                .get_range_stream("packs/missing.pack", Some(0), Some(4))
+                .get_range_stream("packs/missing.pack", 0, Some(4))
                 .await
                 .unwrap()
                 .is_none()
@@ -603,7 +599,6 @@ mod tests {
                     key: "lfs/obj".into(),
                     expires_secs: 60,
                     content_type: None,
-                    content_length: None,
                 })
                 .await
                 .unwrap()
@@ -662,5 +657,46 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fs = ObjectStoreAdapter::local_fs(dir.path().join("objects")).unwrap();
         exercise_store(&fs).await;
+    }
+
+    #[tokio::test]
+    async fn s3_presign_binds_content_type_into_signed_headers() {
+        let s3 = ObjectStoreAdapter::s3(&S3Config {
+            bucket: "prusik-test-bucket".into(),
+            region: "auto".into(),
+            endpoint: Some("https://r2.example.invalid".into()),
+            access_key_id: Some("AKIAIOSFODNN7EXAMPLE".into()),
+            secret_access_key: Some("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into()),
+            allow_http: false,
+        })
+        .unwrap();
+
+        let signed = s3
+            .presign(PresignRequest {
+                method: PresignMethod::Put,
+                key: "lfs/did:plc:r1/obj".into(),
+                expires_secs: 300,
+                content_type: Some("application/octet-stream".into()),
+            })
+            .await
+            .unwrap()
+            .expect("S3 adapter returns presigned URL");
+        assert_eq!(
+            signed.headers,
+            vec![(
+                "content-type".to_owned(),
+                "application/octet-stream".to_owned()
+            )]
+        );
+        let signed_headers = signed
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "X-Amz-SignedHeaders")
+            .map(|(_, v)| v.into_owned())
+            .expect("X-Amz-SignedHeaders present");
+        assert!(
+            signed_headers.split(';').any(|h| h == "content-type"),
+            "expected content-type in X-Amz-SignedHeaders, got {signed_headers}"
+        );
     }
 }

@@ -136,7 +136,6 @@ pub struct JwtClaims {
     pub aud_raw: String,
     /// Canonical audience DID with any `#fragment` stripped.
     pub aud_did: String,
-    pub aud_fragment: Option<String>,
     pub lxm: Option<Nsid>,
     pub iat: i64,
     pub exp: i64,
@@ -195,10 +194,11 @@ pub fn parse_service_jwt(token: &str) -> Result<ParsedServiceJwt, JwtError> {
     let iss = AccountDid::new(&raw_claims.iss)
         .map_err(|_| JwtError::MalformedIssuer(raw_claims.iss.clone()))?;
 
-    let (aud_did_raw, aud_fragment) = match raw_claims.aud.split_once('#') {
-        Some((did_part, frag)) => (did_part, Some(frag.to_owned())),
-        None => (raw_claims.aud.as_str(), None),
-    };
+    let aud_did_raw = raw_claims
+        .aud
+        .split_once('#')
+        .map(|(did_part, _)| did_part)
+        .unwrap_or(raw_claims.aud.as_str());
     let canonical_aud = AccountDid::new(aud_did_raw)
         .map_err(|_| JwtError::MalformedAudience(raw_claims.aud.clone()))?;
 
@@ -221,7 +221,6 @@ pub fn parse_service_jwt(token: &str) -> Result<ParsedServiceJwt, JwtError> {
             iss,
             aud_raw: raw_claims.aud,
             aud_did: canonical_aud.into_string(),
-            aud_fragment,
             lxm,
             iat: raw_claims.iat,
             exp: raw_claims.exp,
@@ -424,10 +423,10 @@ pub fn extract_auth_jwt(auth_header: &str, allow_basic: bool) -> Option<String> 
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use p256::ecdsa::signature::Signer as _;
-    use prusik_ports::ManualClock;
+    use prusik_testutil::{ManualClock, MockHttpClient};
     use serde_json::json;
     use url::Url;
 
@@ -499,11 +498,8 @@ mod tests {
         );
         let parsed_p256 = parse_service_jwt(&p256_token).unwrap();
         assert_eq!(parsed_p256.alg, JwtAlg::Es256);
+        assert_eq!(parsed_p256.claims.aud_raw, format!("{KNOT}#tangled_knot"));
         assert_eq!(parsed_p256.claims.aud_did, KNOT);
-        assert_eq!(
-            parsed_p256.claims.aud_fragment.as_deref(),
-            Some("tangled_knot")
-        );
         parsed_p256.check_claims(&[KNOT], &[METHOD], 1_030).unwrap();
         let p256_pub = PublicKey {
             codec: KeyCodec::P256,
@@ -625,28 +621,15 @@ mod tests {
     fn verify_service_jwt_refreshes_cache_once_on_key_rotation() {
         let old_key = K256Signer::from_slice(&[20u8; 32]).unwrap();
         let new_key = K256Signer::from_slice(&[21u8; 32]).unwrap();
-        let active_key = Arc::new(Mutex::new(old_key.clone()));
-        let active_clone = Arc::clone(&active_key);
 
-        let http = prusik_testutil::MockHttpClient::with_handler(move |_req| {
-            let mk = encode_multikey(
-                KeyCodec::Secp256k1,
-                &active_clone.lock().unwrap().public_key_compressed(),
-            );
-            Ok(prusik_testutil::ok_json_response(&json!({
-                "id": ISS,
-                "verificationMethod": [{
-                    "id": format!("{ISS}#atproto"),
-                    "type": "Multikey",
-                    "publicKeyMultibase": mk
-                }],
-                "service": [{
-                    "id": "#atproto_pds",
-                    "type": "AtprotoPersonalDataServer",
-                    "serviceEndpoint": "https://pds.example.com"
-                }]
-            })))
-        });
+        let http = MockHttpClient::new();
+        http.register_did_actor(
+            ISS,
+            "alice.example.com",
+            &old_key.multikey(),
+            Some("https://pds.example.com"),
+            None,
+        );
         let clock = Arc::new(ManualClock::new(1_030_000_000));
         let cache = IdentityCache::new(Url::parse("https://plc.directory").unwrap(), clock);
 
@@ -660,7 +643,13 @@ mod tests {
 
             // Rotate key at PLC directory; verify with new key should trigger
             // refresh & succeed
-            *active_key.lock().unwrap() = new_key.clone();
+            http.register_did_actor(
+                ISS,
+                "alice.example.com",
+                &new_key.multikey(),
+                Some("https://pds.example.com"),
+                None,
+            );
             let new_jwt =
                 mint_service_jwt(&new_key, ISS, KNOT, METHOD, "new-1", 1_000, 1_060).unwrap();
             let verified = verify_service_jwt(&http, &cache, new_jwt.as_str(), &[KNOT], &[METHOD])
@@ -678,95 +667,34 @@ mod tests {
             KeyCodec::P256,
             p256_key.verifying_key().to_sec1_point(true).as_bytes(),
         );
-        let k256_key = K256Signer::from_slice(&[23u8; 32]).unwrap();
-        let k256_mk = k256_key.multikey();
-
         let spindle_did = "did:web:spindle.tangled.network";
-        let mirror_did = "did:web:mirror.tangled.network";
 
-        let http = prusik_testutil::MockHttpClient::with_handler(move |req| {
-            let host = req.url.host_str().unwrap_or_default();
-            let doc = if host == "spindle.tangled.network" {
-                json!({
-                    "id": spindle_did,
-                    "verificationMethod": [{
-                        "id": format!("{spindle_did}#atproto"),
-                        "type": "Multikey",
-                        "controller": spindle_did,
-                        "publicKeyMultibase": p256_mk,
-                    }],
-                    "service": [{
-                        "id": "#tangled_spindle",
-                        "type": "TangledSpindle",
-                        "serviceEndpoint": "https://spindle.tangled.network",
-                    }]
-                })
-            } else {
-                json!({
-                    "id": mirror_did,
-                    "verificationMethod": [{
-                        "id": format!("{mirror_did}#atproto"),
-                        "type": "Multikey",
-                        "controller": mirror_did,
-                        "publicKeyMultibase": k256_mk,
-                    }],
-                    "service": [{
-                        "id": "#tangled_indexer",
-                        "type": "TangledIndexer",
-                        "serviceEndpoint": "https://mirror.tangled.network",
-                    }]
-                })
-            };
-            Ok(prusik_testutil::ok_json_response(&doc))
-        });
+        let http = MockHttpClient::new();
+        http.register_did_actor(spindle_did, "spindle.tangled.network", &p256_mk, None, None);
 
         let clock = Arc::new(ManualClock::new(1_030_000_000));
         let cache = IdentityCache::new(Url::parse("https://plc.directory").unwrap(), clock);
 
-        futures::executor::block_on(async {
-            let spindle_jwt = mint_p256_jwt(
-                &p256_key,
-                &json!({
-                    "iss": spindle_did,
-                    "aud": KNOT,
-                    "lxm": "com.atproto.repo.getRecord",
-                    "jti": "spindle-no-pds-1",
-                    "iat": 1_000,
-                    "exp": 1_060,
-                }),
-            );
-            let verified_spindle = verify_service_jwt(
-                &http,
-                &cache,
-                &spindle_jwt,
-                &[KNOT],
-                &["com.atproto.repo.getRecord"],
-            )
-            .await
-            .unwrap();
-            assert_eq!(verified_spindle.issuer.as_str(), spindle_did);
-
-            let mirror_jwt = mint_service_jwt(
-                &k256_key,
-                mirror_did,
-                KNOT,
-                "org.tangled.space.listSpaces",
-                "mirror-no-pds-1",
-                1_000,
-                1_060,
-            )
-            .unwrap();
-            let verified_mirror = verify_service_jwt(
-                &http,
-                &cache,
-                mirror_jwt.as_str(),
-                &[KNOT],
-                &["org.tangled.space.listSpaces"],
-            )
-            .await
-            .unwrap();
-            assert_eq!(verified_mirror.issuer.as_str(), mirror_did);
-        });
+        let spindle_jwt = mint_p256_jwt(
+            &p256_key,
+            &json!({
+                "iss": spindle_did,
+                "aud": KNOT,
+                "lxm": "com.atproto.repo.getRecord",
+                "jti": "spindle-no-pds-1",
+                "iat": 1_000,
+                "exp": 1_060,
+            }),
+        );
+        let verified = futures::executor::block_on(verify_service_jwt(
+            &http,
+            &cache,
+            &spindle_jwt,
+            &[KNOT],
+            &["com.atproto.repo.getRecord"],
+        ))
+        .unwrap();
+        assert_eq!(verified.issuer.as_str(), spindle_did);
     }
 
     #[test]

@@ -5,22 +5,25 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use percent_encoding::percent_decode_str;
-use prusik_git::{RemoteDiscovery, discover_remote_refs, ingest_pack, pack_object_key};
-use prusik_ports::{
-    CommitRow, HostedRepo, ImportState, PackLocation, PackMeta, PortError, PushCommitTx,
-    PutOptions, RecordWrite, RecordWriteKind, RefSnapshot, RefUpdate, RemoteSyncAuth,
-    RemoteSyncKind, RemoteSyncRequest, RepoPatch, SwapCondition,
+use prusik_git::{
+    DEFAULT_INLINE_PACK_THRESHOLD_BYTES, RemoteDiscovery, discover_remote_refs, ingest_pack,
+    pack_object_key,
 };
-use prusik_social::{ManifestSource, RefsRecord, git_refs_collection};
+use prusik_ports::{
+    CommitRow, HostedRepo, ImportState, PackLocation, PackMeta, PutOptions, RefSnapshot, RefUpdate,
+    RemoteSyncAuth, RemoteSyncRequest, RepoPatch,
+};
+use prusik_social::ManifestSource;
 use prusik_types::{
-    AccountDid, BranchName, ImportStatusKind, ObjectFormat, Oid, RecordRkey, RefName,
-    RefTransition, RepoDid, Visibility, WireError,
+    AccountDid, BranchName, ImportStatusKind, ObjectFormat, Oid, RefName, RefTransition, RepoDid,
+    Visibility, WireError,
 };
 use serde_json::json;
 use url::Url;
 
 use super::compute::{RemoteFetchOptions, fetch_remote_pack_and_refs};
 use crate::KnotService;
+use crate::atproto::commit::RefsPushCommit;
 use crate::http_types::{
     CoreError, CoreRequest, CoreResponse, CoreResult, url_is_https_or_loopback,
 };
@@ -40,8 +43,6 @@ pub enum PreparedSource {
     RemoteGit {
         clean_url: Url,
         auth: RemoteSyncAuth,
-        kind: RemoteSyncKind,
-        is_authenticated: bool,
         prefetched: Option<RemoteDiscovery>,
     },
 }
@@ -50,7 +51,7 @@ fn has_userinfo(url: &Url) -> bool {
     !url.username().is_empty() || url.password().is_some()
 }
 
-fn extract_external_credentials(uri: &Url) -> CoreResult<(Url, RemoteSyncAuth, bool)> {
+fn extract_external_credentials(uri: &Url) -> CoreResult<(Url, RemoteSyncAuth)> {
     if !url_is_https_or_loopback(uri) {
         return Err(CoreError::new(WireError::invalid_request(
             "external source must be an https URL",
@@ -64,7 +65,7 @@ fn extract_external_credentials(uri: &Url) -> CoreResult<(Url, RemoteSyncAuth, b
 
     let mut clean = uri.clone();
     if !has_userinfo(uri) {
-        return Ok((clean, RemoteSyncAuth::None, false));
+        return Ok((clean, RemoteSyncAuth::None));
     }
 
     let username = percent_decode_str(uri.username())
@@ -93,7 +94,7 @@ fn extract_external_credentials(uri: &Url) -> CoreResult<(Url, RemoteSyncAuth, b
     };
     let _ = clean.set_username("");
     let _ = clean.set_password(None);
-    Ok((clean, RemoteSyncAuth::Basic { username, password }, true))
+    Ok((clean, RemoteSyncAuth::Basic { username, password }))
 }
 
 impl KnotService {
@@ -155,8 +156,6 @@ impl KnotService {
                         PreparedSource::RemoteGit {
                             clean_url: url,
                             auth: RemoteSyncAuth::None,
-                            kind: RemoteSyncKind::Fork,
-                            is_authenticated: false,
                             prefetched: None,
                         },
                         Some(source.clone()),
@@ -164,7 +163,8 @@ impl KnotService {
                 }
             }
             ManifestSource::External { uri } => {
-                let (clean_url, auth, is_authenticated) = extract_external_credentials(uri)?;
+                let (clean_url, auth) = extract_external_credentials(uri)?;
+                let is_authenticated = !matches!(auth, RemoteSyncAuth::None);
                 if is_authenticated && destination != Visibility::Private {
                     return Err(CoreError::new(WireError::invalid_request(
                         "importing from an authenticated source requires a private repository",
@@ -177,8 +177,6 @@ impl KnotService {
                     PreparedSource::RemoteGit {
                         clean_url,
                         auth,
-                        kind: RemoteSyncKind::Import,
-                        is_authenticated,
                         prefetched: None,
                     },
                     stored_source,
@@ -201,7 +199,6 @@ impl KnotService {
                 clean_url,
                 auth,
                 prefetched,
-                ..
             } => {
                 if let Some(disc) = prefetched.as_ref() {
                     return disc.object_format;
@@ -294,8 +291,6 @@ impl KnotService {
             PreparedSource::RemoteGit {
                 clean_url,
                 auth,
-                kind,
-                is_authenticated: _,
                 prefetched,
             } => {
                 let source_url = clean_url.as_str().to_owned();
@@ -308,7 +303,7 @@ impl KnotService {
                 .await?;
 
                 let res = self
-                    .fetch_and_apply_remote(dest_repo, &clean_url, &auth, kind, prefetched)
+                    .fetch_and_apply_remote(dest_repo, &clean_url, &auth, prefetched)
                     .await;
                 match res {
                     Ok(()) => {
@@ -349,8 +344,7 @@ impl KnotService {
         status: ImportStatusKind,
         message: Option<String>,
     ) -> CoreResult<()> {
-        match self
-            .meta
+        self.meta
             .put_import_state(
                 repo,
                 ImportState {
@@ -361,11 +355,8 @@ impl KnotService {
                     updated_at: self.now_unix_seconds(),
                 },
             )
-            .await
-        {
-            Ok(()) | Err(PortError::Unsupported(_)) => Ok(()),
-            Err(err) => Err(CoreError::from(err)),
-        }
+            .await?;
+        Ok(())
     }
 
     async fn copy_local_repo_data(&self, source: &HostedRepo, dest: &HostedRepo) -> CoreResult<()> {
@@ -385,7 +376,7 @@ impl KnotService {
         let built = prusik_git::build_pack(
             &reader,
             &prusik_git::PackBuildRequest {
-                wants: wants.clone(),
+                wants,
                 haves: Vec::new(),
                 filter: prusik_git::FetchFilter::None,
                 shallow: Vec::new(),
@@ -409,16 +400,12 @@ impl KnotService {
         dest: &HostedRepo,
         clean_url: &Url,
         auth: &RemoteSyncAuth,
-        kind: RemoteSyncKind,
         prefetched: Option<RemoteDiscovery>,
     ) -> CoreResult<()> {
-        // Delegate to ComputeOffload::run_remote_sync when configured and
-        // supported.
         if let Some(offload) = &self.config.compute_offload {
             let req = RemoteSyncRequest {
                 repo_did: dest.did.clone(),
                 source_url: clean_url.as_str().to_owned(),
-                kind,
                 object_format: Some(dest.object_format),
                 auth: auth.clone(),
                 ref_prefixes: vec![
@@ -428,46 +415,36 @@ impl KnotService {
                 ],
                 limits: self.config.pack_limits,
             };
-            match offload.run_remote_sync(req).await {
-                Ok(summary) => {
-                    if summary.object_format != dest.object_format {
-                        return Err(CoreError::new(WireError::invalid_request(format!(
-                            "remote repository object format ({}) does not match destination format ({})",
-                            summary.object_format, dest.object_format
-                        ))));
-                    }
-                    let public_refs: BTreeMap<RefName, Oid> = summary
-                        .refs
-                        .into_iter()
-                        .filter(|(name, _)| name.is_head() || name.is_tag())
-                        .collect();
-                    let (pack_meta, objects, commits) = match summary.pack {
-                        Some(p) => (
-                            Some(self.make_active_pack_meta(
-                                p.pack_id,
-                                p.byte_size,
-                                p.object_count,
-                                None,
-                            )),
-                            p.objects,
-                            p.commits,
-                        ),
-                        None => (None, Vec::new(), Vec::new()),
-                    };
-                    return self
-                        .commit_imported_state(
-                            dest,
-                            pack_meta,
-                            objects,
-                            commits,
-                            public_refs,
-                            summary.default_branch,
-                        )
-                        .await;
-                }
-                Err(PortError::Unsupported(_)) => {}
-                Err(err) => return Err(CoreError::from(err)),
+            let summary = offload.run_remote_sync(req).await?;
+            if summary.object_format != dest.object_format {
+                return Err(CoreError::new(WireError::invalid_request(format!(
+                    "remote repository object format ({}) does not match destination format ({})",
+                    summary.object_format, dest.object_format
+                ))));
             }
+            let public_refs: BTreeMap<RefName, Oid> = summary
+                .refs
+                .into_iter()
+                .filter(|(name, _)| name.is_head() || name.is_tag())
+                .collect();
+            let (pack_meta, objects, commits) = match summary.pack {
+                Some(p) => (
+                    Some(self.make_active_pack_meta(p.pack_id, p.byte_size, p.object_count, None)),
+                    p.objects,
+                    p.commits,
+                ),
+                None => (None, Vec::new(), Vec::new()),
+            };
+            return self
+                .commit_imported_state(
+                    dest,
+                    pack_meta,
+                    objects,
+                    commits,
+                    public_refs,
+                    summary.default_branch,
+                )
+                .await;
         }
 
         let fetched = fetch_remote_pack_and_refs(
@@ -536,7 +513,7 @@ impl KnotService {
         .await?;
 
         let byte_size = ingested.pack_bytes.len() as u64;
-        let inline_bytes = if byte_size <= self.config.inline_pack_threshold_bytes {
+        let inline_bytes = if byte_size <= DEFAULT_INLINE_PACK_THRESHOLD_BYTES {
             Some(ingested.pack_bytes)
         } else {
             let key = pack_object_key(&dest.did, &pack_id);
@@ -595,41 +572,23 @@ impl KnotService {
             .clone()
             .unwrap_or_else(|| current.default_branch.clone());
         let snapshot = RefSnapshot {
-            default_branch: effective_branch.clone(),
+            default_branch: effective_branch,
             refs: next_refs,
         };
-        let refs_record = RefsRecord::from_snapshot(&snapshot);
-        let refs_body = refs_record.to_record_body()?;
-        let writes = vec![RecordWrite {
-            collection: git_refs_collection(),
-            rkey: RecordRkey::self_key(),
-            swap: SwapCondition::Any,
-            kind: RecordWriteKind::Put {
-                cid: refs_body.cid(),
-                body: Bytes::from(refs_body.into_bytes()),
-            },
-            social: None,
-            version: None,
-        }];
-        let prepared = self
-            .prepare_at_commit(&dest.did, dest.visibility, &writes)
-            .await?;
 
-        self.meta
-            .commit_push(
-                &dest.did,
-                PushCommitTx {
-                    ref_updates,
-                    new_default_branch: default_branch.clone(),
-                    pack,
-                    objects,
-                    commits,
-                    record_writes: writes,
-                    at_commit: Some(prepared.signed),
-                    outbox: prepared.notify.outbox.clone(),
-                },
-            )
-            .await?;
+        self.commit_refs_push(
+            &dest.did,
+            dest.visibility,
+            RefsPushCommit {
+                next_refs: snapshot,
+                ref_updates,
+                new_default_branch: default_branch.clone(),
+                pack,
+                objects,
+                commits,
+            },
+        )
+        .await?;
 
         if let Some(branch) = default_branch {
             let patch = RepoPatch {
@@ -638,36 +597,16 @@ impl KnotService {
             };
             self.registry.update_repo(&dest.did, patch).await?;
         }
-
-        self.deliver_commit_notifications(&dest.did, dest.visibility, &prepared.notify)
-            .await;
         Ok(())
     }
 
     /// `GET /xrpc/org.tangled.repo.getImportStatus?repo=<RepoDid>`
     pub(crate) async fn get_import_status(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
-        let raw = req
-            .query_param("repo")
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| CoreError::new(WireError::invalid_request("missing repo parameter")))?;
-        let hosted = self.lookup_repo_xrpc(&raw, false).await?;
-        let (actor, verified_link) = self
-            .authenticate_reader_for_repo(req, &hosted.did, GET_IMPORT_STATUS_NSID)
+        let (hosted, actor, verified_link) = self
+            .resolve_readable_xrpc_repo(req, "repo", GET_IMPORT_STATUS_NSID, false)
             .await?;
-        self.require_xrpc_read_for_method(
-            &hosted,
-            actor.as_ref(),
-            Some(GET_IMPORT_STATUS_NSID),
-            false,
-        )
-        .await?;
 
-        let state = match self.meta.get_import_state(&hosted.did).await {
-            Ok(s) => s,
-            Err(PortError::Unsupported(_)) => None,
-            Err(err) => return Err(CoreError::from(err)),
-        };
-
+        let state = self.meta.get_import_state(&hosted.did).await?;
         let trusted = actor
             .as_ref()
             .is_some_and(|a| a == &hosted.owner || self.is_admin(a));
@@ -686,10 +625,6 @@ impl KnotService {
             }
         }
 
-        let mut resp = CoreResponse::ok_json(&out);
-        if let Some(link) = verified_link {
-            resp = Self::apply_link_headers(resp, &link);
-        }
-        Ok(resp)
+        Ok(CoreResponse::ok_json(&out).with_verified_link(verified_link.as_ref()))
     }
 }

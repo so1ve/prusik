@@ -23,9 +23,7 @@ const MAX_SSH_KEY_FIELDS: usize = 8;
 /// Parsed SSH public key from a PDS record.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SshPublicKey {
-    pub algorithm: String,
     pub wire_blob: Vec<u8>,
-    pub raw_line: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -114,11 +112,7 @@ pub fn parse_authorized_key(line: &str) -> Result<SshPublicKey, KeyParseError> {
             embedded: String::from_utf8_lossy(embedded).into_owned(),
         });
     }
-    Ok(SshPublicKey {
-        algorithm: (*algo).to_owned(),
-        wire_blob: blob,
-        raw_line: line.trim().to_owned(),
-    })
+    Ok(SshPublicKey { wire_blob: blob })
 }
 
 #[derive(Deserialize)]
@@ -233,62 +227,42 @@ mod tests {
     }
 
     #[test]
-    fn parse_authorized_key_validates_wire_algorithm() {
-        let line = make_ed25519_line(7);
-        let key = parse_authorized_key(&line).unwrap();
-        assert_eq!(key.algorithm, "ssh-ed25519");
-
-        // Algorithm mismatch rejected
-        let mismatched = line.replacen("ssh-ed25519", "ssh-rsa", 1);
-        assert!(matches!(
-            parse_authorized_key(&mismatched),
-            Err(KeyParseError::AlgorithmMismatch { .. })
-        ));
-        assert!(matches!(
-            parse_authorized_key("ssh-ed25519"),
-            Err(KeyParseError::Incomplete)
-        ));
-    }
-
-    #[test]
     fn parse_authorized_key_accepts_valid_ed25519_ecdsa_rsa_and_sk_ed25519_keys() {
-        let make_line = |algo: &str, fields: &[&[u8]]| -> String {
+        let make_blob = |algo: &str, fields: &[&[u8]]| -> Vec<u8> {
             let mut blob = ssh_field(algo.as_bytes());
             for field in fields {
                 blob.extend(ssh_field(field));
             }
-            format!("{algo} {} test@prusik", STANDARD.encode(blob))
+            blob
+        };
+        let check_valid = |algo: &str, fields: &[&[u8]]| {
+            let blob = make_blob(algo, fields);
+            let line = format!("{algo} {} test@prusik", STANDARD.encode(&blob));
+            assert_eq!(parse_authorized_key(&line).unwrap().wire_blob, blob);
         };
 
-        let ed25519 = make_line("ssh-ed25519", &[&[0x11; 32]]);
-        assert_eq!(
-            parse_authorized_key(&ed25519).unwrap().algorithm,
-            "ssh-ed25519"
-        );
-
-        let ecdsa = make_line("ecdsa-sha2-nistp256", &[b"nistp256", &[0x04; 65]]);
-        assert_eq!(
-            parse_authorized_key(&ecdsa).unwrap().algorithm,
-            "ecdsa-sha2-nistp256"
-        );
-
-        let rsa = make_line("ssh-rsa", &[&[0x01, 0x00, 0x01], &[0xaa; 256]]);
-        assert_eq!(parse_authorized_key(&rsa).unwrap().algorithm, "ssh-rsa");
-
-        let sk_ed25519 = make_line("sk-ssh-ed25519@openssh.com", &[&[0x22; 32], b"ssh:"]);
-        assert_eq!(
-            parse_authorized_key(&sk_ed25519).unwrap().algorithm,
-            "sk-ssh-ed25519@openssh.com"
-        );
-
+        check_valid("ssh-ed25519", &[&[0x11; 32]]);
+        check_valid("ecdsa-sha2-nistp256", &[b"nistp256", &[0x04; 65]]);
+        check_valid("ssh-rsa", &[&[0x01, 0x00, 0x01], &[0xaa; 256]]);
+        check_valid("sk-ssh-ed25519@openssh.com", &[&[0x22; 32], b"ssh:"]);
         // Exactly 8 fields (algorithm + 7 data fields) is the maximum allowed.
-        let eight_fields = make_line("ssh-ed25519", &[&[1], &[2], &[3], &[4], &[5], &[6], &[7]]);
-        assert!(parse_authorized_key(&eight_fields).is_ok());
+        check_valid("ssh-ed25519", &[&[1], &[2], &[3], &[4], &[5], &[6], &[7]]);
     }
 
     #[test]
     fn parse_authorized_key_rejects_malformed_wire_blobs() {
         let wrap = |algo: &str, blob: &[u8]| format!("{algo} {}", STANDARD.encode(blob));
+
+        // Incomplete line and declared/wire algorithm mismatch
+        assert!(matches!(
+            parse_authorized_key("ssh-ed25519"),
+            Err(KeyParseError::Incomplete)
+        ));
+        let mismatched = make_ed25519_line(7).replacen("ssh-ed25519", "ssh-rsa", 1);
+        assert!(matches!(
+            parse_authorized_key(&mismatched),
+            Err(KeyParseError::AlgorithmMismatch { .. })
+        ));
 
         // Empty blob
         assert!(matches!(
@@ -416,5 +390,73 @@ mod tests {
         assert_eq!(keys.len(), 2);
         assert_eq!(keys[0], parse_authorized_key(&k1).unwrap());
         assert_eq!(keys[1], parse_authorized_key(&k2).unwrap());
+    }
+
+    #[test]
+    fn fetch_pds_ssh_keys_paginates_skips_404_and_propagates_500() {
+        let k1 = make_ed25519_line(11);
+        let k2 = make_ed25519_line(12);
+        let k3 = make_ed25519_line(13);
+        let did = AccountDid::new("did:plc:alice").unwrap();
+        let pds_url = Url::parse("https://pds.example.com").unwrap();
+
+        let (k1_h, k2_h, k3_h) = (k1.clone(), k2.clone(), k3.clone());
+        let pds = prusik_testutil::MockHttpClient::with_handler(move |req| {
+            let pairs: std::collections::HashMap<_, _> = req.url.query_pairs().collect();
+            let collection = pairs.get("collection").map(std::borrow::Cow::as_ref);
+            let cursor = pairs.get("cursor").map(std::borrow::Cow::as_ref);
+            match (collection, cursor) {
+                (Some("org.tangled.key.sshKey"), None) => {
+                    Ok(prusik_testutil::ok_json_response(&json!({
+                        "records": [{ "value": { "publicKey": k1_h, "usages": ["auth"] } }],
+                        "cursor": "page-2"
+                    })))
+                }
+                (Some("org.tangled.key.sshKey"), Some("page-2")) => {
+                    Ok(prusik_testutil::ok_json_response(&json!({
+                        "records": [{ "value": { "publicKey": k2_h, "usages": ["auth"] } }],
+                        "cursor": ""
+                    })))
+                }
+                // 404 on an unused collection is skipped without erroring.
+                (Some("org.tangled.publicKey"), _) => Ok(prusik_ports::HttpResponse {
+                    status: http::StatusCode::NOT_FOUND,
+                    headers: http::HeaderMap::new(),
+                    body: bytes::Bytes::new(),
+                }),
+                (Some("sh.tangled.publicKey"), None) => {
+                    Ok(prusik_testutil::ok_json_response(&json!({
+                        "records": [{ "value": { "key": k3_h } }]
+                    })))
+                }
+                other => panic!("unexpected listRecords request: {other:?}"),
+            }
+        });
+
+        let keys = futures::executor::block_on(fetch_pds_ssh_keys(&pds, &pds_url, &did)).unwrap();
+        assert_eq!(
+            keys,
+            vec![
+                parse_authorized_key(&k1).unwrap(),
+                parse_authorized_key(&k2).unwrap(),
+                parse_authorized_key(&k3).unwrap(),
+            ]
+        );
+
+        // 500 from PDS propagates as transient AtprotoError::PdsStatus.
+        let pds_500 = prusik_testutil::MockHttpClient::with_handler(|_req| {
+            Ok(prusik_ports::HttpResponse {
+                status: http::StatusCode::INTERNAL_SERVER_ERROR,
+                headers: http::HeaderMap::new(),
+                body: bytes::Bytes::new(),
+            })
+        });
+        let err =
+            futures::executor::block_on(fetch_pds_ssh_keys(&pds_500, &pds_url, &did)).unwrap_err();
+        assert!(matches!(
+            err,
+            AtprotoError::PdsStatus { did: ref d, status: 500 } if *d == did
+        ));
+        assert!(err.is_transient());
     }
 }

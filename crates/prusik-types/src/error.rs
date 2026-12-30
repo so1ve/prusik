@@ -32,16 +32,22 @@ pub enum WireErrorDetail {
     InvalidSwap { uri: String, cid: RecordCid },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WireErrorInner {
+    status: StatusCode,
+    error: Cow<'static, str>,
+    message: String,
+    retry_after_secs: Option<u64>,
+    detail: Option<WireErrorDetail>,
+}
+
 /// Canonical ATProto / Tangled HTTP wire error (`status` + JSON `{"error",
 /// "message", ...}`).
+///
+/// Internally heap-boxed so `Result<T, WireError>` stays pointer-sized on the
+/// stack and inside async state machines.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WireError {
-    pub status: StatusCode,
-    pub error: Cow<'static, str>,
-    pub message: String,
-    pub retry_after_secs: Option<u64>,
-    pub detail: Option<WireErrorDetail>,
-}
+pub struct WireError(Box<WireErrorInner>);
 
 impl WireError {
     pub fn named(
@@ -49,13 +55,33 @@ impl WireError {
         error: impl Into<Cow<'static, str>>,
         message: impl Into<String>,
     ) -> Self {
-        Self {
+        Self(Box::new(WireErrorInner {
             status,
             error: error.into(),
             message: message.into(),
             retry_after_secs: None,
             detail: None,
-        }
+        }))
+    }
+
+    pub fn status(&self) -> StatusCode {
+        self.0.status
+    }
+
+    pub fn code(&self) -> &str {
+        self.0.error.as_ref()
+    }
+
+    pub fn message(&self) -> &str {
+        &self.0.message
+    }
+
+    pub fn retry_after_secs(&self) -> Option<u64> {
+        self.0.retry_after_secs
+    }
+
+    pub fn detail(&self) -> Option<&WireErrorDetail> {
+        self.0.detail.as_ref()
     }
 
     pub fn invalid_request(message: impl Into<String>) -> Self {
@@ -90,7 +116,7 @@ impl WireError {
         Self::named(StatusCode::INSUFFICIENT_STORAGE, "QuotaExceeded", message)
     }
 
-    pub fn reservation_not_found_bad_request(message: impl Into<String>) -> Self {
+    pub fn reservation_not_found(message: impl Into<String>) -> Self {
         Self::named(StatusCode::BAD_REQUEST, "ReservationNotFound", message)
     }
 
@@ -119,13 +145,12 @@ impl WireError {
         cid: RecordCid,
         message: impl Into<String>,
     ) -> Self {
-        Self {
-            detail: Some(WireErrorDetail::InvalidSwap {
-                uri: uri.into(),
-                cid,
-            }),
-            ..Self::named(StatusCode::CONFLICT, "InvalidSwap", message)
-        }
+        let mut err = Self::named(StatusCode::CONFLICT, "InvalidSwap", message);
+        err.0.detail = Some(WireErrorDetail::InvalidSwap {
+            uri: uri.into(),
+            cid,
+        });
+        err
     }
 
     pub fn request_too_large(message: impl Into<String>) -> Self {
@@ -134,14 +159,6 @@ impl WireError {
 
     pub fn archive_too_large(message: impl Into<String>) -> Self {
         Self::named(StatusCode::PAYLOAD_TOO_LARGE, "ArchiveTooLarge", message)
-    }
-
-    pub fn unsupported_media_type(message: impl Into<String>) -> Self {
-        Self::named(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "UnsupportedMediaType",
-            message,
-        )
     }
 
     pub fn upstream_unavailable(message: impl Into<String>) -> Self {
@@ -164,26 +181,8 @@ impl WireError {
         Self::named(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", message)
     }
 
-    pub fn from_status(status: StatusCode, message: impl Into<String>) -> Self {
-        let code = match status {
-            StatusCode::BAD_REQUEST => "InvalidRequest",
-            StatusCode::UNAUTHORIZED => "AuthenticationRequired",
-            StatusCode::FORBIDDEN => "Forbidden",
-            StatusCode::NOT_FOUND => "NotFound",
-            StatusCode::CONFLICT => "Conflict",
-            StatusCode::PAYLOAD_TOO_LARGE => "RequestTooLarge",
-            StatusCode::UNSUPPORTED_MEDIA_TYPE => "UnsupportedMediaType",
-            StatusCode::TOO_MANY_REQUESTS => "RateLimitExceeded",
-            StatusCode::INSUFFICIENT_STORAGE => "QuotaExceeded",
-            StatusCode::SERVICE_UNAVAILABLE => "Overloaded",
-            StatusCode::BAD_GATEWAY => "UpstreamFailure",
-            _ => return Self::internal(message),
-        };
-        Self::named(status, code, message)
-    }
-
     pub fn with_retry_after(mut self, secs: u64) -> Self {
-        self.retry_after_secs = Some(secs);
+        self.0.retry_after_secs = Some(secs);
         self
     }
 
@@ -192,22 +191,18 @@ impl WireError {
     pub fn to_json_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(self).unwrap()
     }
-
-    pub fn to_json_string(&self) -> String {
-        serde_json::to_string(self).unwrap()
-    }
 }
 
 impl Serialize for WireError {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let extra = match &self.detail {
+        let extra = match &self.0.detail {
             Some(WireErrorDetail::InvalidSwap { .. }) => 2,
             None => 0,
         };
         let mut map = serializer.serialize_map(Some(2 + extra))?;
-        map.serialize_entry("error", self.error.as_ref())?;
-        map.serialize_entry("message", &self.message)?;
-        if let Some(WireErrorDetail::InvalidSwap { uri, cid }) = &self.detail {
+        map.serialize_entry("error", self.0.error.as_ref())?;
+        map.serialize_entry("message", &self.0.message)?;
+        if let Some(WireErrorDetail::InvalidSwap { uri, cid }) = &self.0.detail {
             map.serialize_entry("uri", uri)?;
             map.serialize_entry("cid", &cid.to_string())?;
         }
@@ -217,7 +212,7 @@ impl Serialize for WireError {
 
 impl fmt::Display for WireError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.error, self.message)
+        write!(f, "{}: {}", self.0.error, self.0.message)
     }
 }
 
@@ -235,9 +230,13 @@ mod tests {
     use crate::record::RecordBody;
 
     #[test]
-    fn wire_error_serializes_atproto_shape() {
-        let err = WireError::not_found("repository not found");
-        assert_eq!(err.status, StatusCode::NOT_FOUND);
+    fn wire_error_serializes_atproto_shape_and_invalid_swap_detail() {
+        let err = WireError::not_found("repository not found").with_retry_after(30);
+        assert_eq!(err.status(), StatusCode::NOT_FOUND);
+        assert_eq!(err.code(), "NotFound");
+        assert_eq!(err.message(), "repository not found");
+        assert_eq!(err.retry_after_secs(), Some(30));
+        assert_eq!(err.detail(), None);
         let value: serde_json::Value = serde_json::from_slice(&err.to_json_bytes()).unwrap();
         assert_eq!(
             value,
@@ -246,72 +245,28 @@ mod tests {
                 "message": "repository not found",
             })
         );
-        assert!(value.get("status").is_none());
-    }
 
-    #[test]
-    fn invalid_swap_includes_uri_and_cid() {
         let body = RecordBody::from_cbor(&"hello").unwrap();
         let cid = body.cid();
         let uri = "at://did:plc:abc/org.tangled.track.ticket/3lubrptx57d22";
-        let err = WireError::invalid_swap(uri, cid, "stale record");
-        assert_eq!(err.status, StatusCode::CONFLICT);
-        let value: serde_json::Value = serde_json::from_str(&err.to_json_string()).unwrap();
-        assert_eq!(value["error"], "InvalidSwap");
-        assert_eq!(value["message"], "stale record");
-        assert_eq!(value["uri"], uri);
-        assert_eq!(value["cid"], cid.to_string());
-    }
-
-    #[test]
-    fn m3_wire_error_constructors_have_expected_codes_and_statuses() {
-        let cases = [
-            (
-                WireError::space_not_found("no space"),
-                StatusCode::BAD_REQUEST,
-                "SpaceNotFound",
-            ),
-            (
-                WireError::since_too_old("too old"),
-                StatusCode::BAD_REQUEST,
-                "SinceTooOld",
-            ),
-            (
-                WireError::quota_exceeded("disk full"),
-                StatusCode::INSUFFICIENT_STORAGE,
-                "QuotaExceeded",
-            ),
-            (
-                WireError::reservation_not_found_bad_request("expired"),
-                StatusCode::BAD_REQUEST,
-                "ReservationNotFound",
-            ),
-            (
-                WireError::invite_not_found("bad code"),
-                StatusCode::BAD_REQUEST,
-                "InviteNotFound",
-            ),
-            (
-                WireError::invalid_grant("cannot grant admin"),
-                StatusCode::BAD_REQUEST,
-                "InvalidGrant",
-            ),
-            (
-                WireError::blocked("banned"),
-                StatusCode::FORBIDDEN,
-                "Blocked",
-            ),
-            (
-                WireError::handover_conflict("in progress"),
-                StatusCode::CONFLICT,
-                "HandoverConflict",
-            ),
-        ];
-        for (err, expected_status, expected_code) in cases {
-            assert_eq!(err.status, expected_status);
-            assert_eq!(err.error.as_ref(), expected_code);
-            let json: serde_json::Value = serde_json::from_slice(&err.to_json_bytes()).unwrap();
-            assert_eq!(json["error"], expected_code);
-        }
+        let swap = WireError::invalid_swap(uri, cid, "stale record");
+        assert_eq!(swap.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            swap.detail(),
+            Some(&WireErrorDetail::InvalidSwap {
+                uri: uri.to_owned(),
+                cid,
+            })
+        );
+        let swap_json: serde_json::Value = serde_json::from_slice(&swap.to_json_bytes()).unwrap();
+        assert_eq!(
+            swap_json,
+            serde_json::json!({
+                "error": "InvalidSwap",
+                "message": "stale record",
+                "uri": uri,
+                "cid": cid.to_string(),
+            })
+        );
     }
 }

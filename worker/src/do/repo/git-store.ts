@@ -1,19 +1,11 @@
-import {
-  base64ToBytes,
-  bytesEqual,
-  bytesToBase64,
-  bytesToHex,
-  fromSqlBlob,
-  hexToBytes,
-  toSqlBlob,
-} from "../../lib/encoding.js";
+import { bytesEqual, toSqlBlob } from "../../lib/encoding.js";
 import { PortBridgeError } from "../../lib/errors.js";
 import type { HostedRepoDto, ObjectFormatStr } from "../../types.js";
 import { nowUnixSecs, paginateLimitPlusOne } from "../util.js";
 
 type ObjectKindStr = "commit" | "tree" | "blob" | "tag";
 
-export type PackStateDto = "Active" | { Retiring: { retiring_at_secs: number } };
+type PackStateDto = "Active" | { Retiring: { retiring_at_secs: number } };
 
 export interface PackMetaDto {
   pack_id: string;
@@ -106,6 +98,17 @@ type SqlPackObjectRow = {
   delta_base: ArrayBuffer | null;
 };
 
+type SqlPackMetaRow = {
+  pack_id: string;
+  level: number;
+  byte_size: number;
+  object_count: number;
+  inline_bytes?: ArrayBuffer | null;
+  state: string;
+  retiring_at: number | null;
+  created_at: number;
+};
+
 export function packObjectKey(repoDid: string, packId: string): string {
   return `packs/${repoDid}/${packId}.pack`;
 }
@@ -152,25 +155,25 @@ function decodePackLocation(oidHex: string, row: SqlPackObjectRow): PackLocation
     pack_offset: row.pack_offset,
     compressed_len: row.compressed_len,
     uncompressed_len: row.uncompressed_len,
-    delta_base: row.delta_base !== null ? bytesToHex(fromSqlBlob(row.delta_base)) : null,
+    delta_base: row.delta_base !== null ? new Uint8Array(row.delta_base).toHex() : null,
   };
 }
 
 function decodeCommitRow(row: SqlCommitRow): CommitRowDto {
-  const oid = fromSqlBlob(row.oid);
-  const treeOid = fromSqlBlob(row.tree_oid);
-  const parentsBlob = fromSqlBlob(row.parents);
+  const oid = new Uint8Array(row.oid);
+  const treeOid = new Uint8Array(row.tree_oid);
+  const parentsBlob = new Uint8Array(row.parents);
   const hashLen = oid.byteLength;
   if (hashLen === 0 || parentsBlob.byteLength % hashLen !== 0) {
     throw PortBridgeError.corrupt("malformed parents blob in git_commits");
   }
   const parents: string[] = [];
   for (let offset = 0; offset < parentsBlob.byteLength; offset += hashLen) {
-    parents.push(bytesToHex(parentsBlob.subarray(offset, offset + hashLen)));
+    parents.push(parentsBlob.subarray(offset, offset + hashLen).toHex());
   }
   return {
-    oid: bytesToHex(oid),
-    tree_oid: bytesToHex(treeOid),
+    oid: oid.toHex(),
+    tree_oid: treeOid.toHex(),
     parents,
     author_time: row.author_time,
     committer_time: row.committer_time,
@@ -253,7 +256,7 @@ export function loadRefSnapshot(sql: SqlStorage, defaultBranch: string): RefSnap
     .toArray();
   const refs: Record<string, string> = {};
   for (const r of rows) {
-    refs[r.name] = bytesToHex(fromSqlBlob(r.oid));
+    refs[r.name] = new Uint8Array(r.oid).toHex();
   }
   return {
     default_branch: defaultBranch,
@@ -271,59 +274,37 @@ function decodePackState(state: string, retiringAt: number | null): PackStateDto
   throw PortBridgeError.corrupt(`bad pack state ${state}`);
 }
 
+function decodePackMetaRow(row: SqlPackMetaRow, includeInline: boolean): PackMetaDto {
+  const entry: PackMetaDto = {
+    pack_id: row.pack_id,
+    level: row.level,
+    byte_size: row.byte_size,
+    object_count: row.object_count,
+    state: decodePackState(row.state, row.retiring_at),
+    created_at_secs: row.created_at,
+  };
+  if (includeInline && row.inline_bytes != null) {
+    entry.inline_bytes = new Uint8Array(row.inline_bytes).toBase64();
+  }
+  return entry;
+}
+
 export function loadPacks(sql: SqlStorage): PackMetaDto[] {
-  const rows = sql
-    .exec<{
-      pack_id: string;
-      level: number;
-      byte_size: number;
-      object_count: number;
-      inline_bytes: ArrayBuffer | null;
-      state: string;
-      retiring_at: number | null;
-      created_at: number;
-    }>(
+  return sql
+    .exec<SqlPackMetaRow>(
       "SELECT pack_id, level, byte_size, object_count, inline_bytes, state, retiring_at, created_at FROM git_packs ORDER BY created_at ASC",
     )
-    .toArray();
-  return rows.map((r) => {
-    const entry: PackMetaDto = {
-      pack_id: r.pack_id,
-      level: r.level,
-      byte_size: r.byte_size,
-      object_count: r.object_count,
-      state: decodePackState(r.state, r.retiring_at),
-      created_at_secs: r.created_at,
-    };
-    if (r.inline_bytes !== null) {
-      entry.inline_bytes = bytesToBase64(fromSqlBlob(r.inline_bytes));
-    }
-    return entry;
-  });
+    .toArray()
+    .map((r) => decodePackMetaRow(r, true));
 }
 
 export function loadPackHeaders(sql: SqlStorage): PackMetaDto[] {
-  const rows = sql
-    .exec<{
-      pack_id: string;
-      level: number;
-      byte_size: number;
-      object_count: number;
-      state: string;
-      retiring_at: number | null;
-      created_at: number;
-    }>(
-      "SELECT pack_id, level, byte_size, object_count, state, retiring_at, created_at FROM git_packs WHERE state != 'deleted' ORDER BY created_at ASC",
+  return sql
+    .exec<SqlPackMetaRow>(
+      "SELECT pack_id, level, byte_size, object_count, state, retiring_at, created_at FROM git_packs ORDER BY created_at ASC",
     )
-    .toArray();
-  return rows.map((r) => ({
-    pack_id: r.pack_id,
-    level: r.level,
-    byte_size: r.byte_size,
-    object_count: r.object_count,
-    state: decodePackState(r.state, r.retiring_at),
-    created_at_secs: r.created_at,
-  }));
+    .toArray()
+    .map((r) => decodePackMetaRow(r, false));
 }
 
 function upsertPack(sql: SqlStorage, pack: PackMetaDto): void {
@@ -333,7 +314,7 @@ function upsertPack(sql: SqlStorage, pack: PackMetaDto): void {
   const stateStr = retiringAt !== null ? "retiring" : "active";
   const inlineBlob =
     pack.inline_bytes !== undefined && pack.inline_bytes !== null
-      ? toSqlBlob(base64ToBytes(pack.inline_bytes))
+      ? toSqlBlob(Uint8Array.fromBase64(pack.inline_bytes))
       : null;
   sql.exec(
     "INSERT OR REPLACE INTO git_packs (pack_id, level, byte_size, object_count, inline_bytes, state, retiring_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -345,23 +326,6 @@ function upsertPack(sql: SqlStorage, pack: PackMetaDto): void {
     stateStr,
     retiringAt,
     pack.created_at_secs,
-  );
-}
-
-function insertGitObject(
-  sql: SqlStorage,
-  loc: PackLocationDto,
-  conflictMode: "IGNORE" | "REPLACE",
-): void {
-  sql.exec(
-    `INSERT OR ${conflictMode} INTO git_objects (oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    toSqlBlob(hexToBytes(loc.oid)),
-    objectKindToInt(loc.kind),
-    loc.pack_id,
-    loc.pack_offset,
-    loc.compressed_len,
-    loc.uncompressed_len,
-    loc.delta_base !== null ? toSqlBlob(hexToBytes(loc.delta_base)) : null,
   );
 }
 
@@ -381,16 +345,16 @@ export function applyGitPush(
     const rows = sql
       .exec<{ oid: ArrayBuffer }>("SELECT oid FROM git_refs WHERE name = ?", update.name)
       .toArray();
-    const currentOid = rows[0] ? fromSqlBlob(rows[0].oid) : null;
+    const currentOid = rows[0] ? new Uint8Array(rows[0].oid) : null;
 
     switch (update.transition.kind) {
       case "create": {
         if (currentOid !== null) {
           throw PortBridgeError.casConflict(
-            `ref ${update.name} already exists at ${bytesToHex(currentOid)}`,
+            `ref ${update.name} already exists at ${currentOid.toHex()}`,
           );
         }
-        const newOid = hexToBytes(update.transition.new);
+        const newOid = Uint8Array.fromHex(update.transition.new);
         sql.exec(
           "INSERT INTO git_refs (name, oid, updated_at) VALUES (?, ?, ?)",
           update.name,
@@ -400,13 +364,13 @@ export function applyGitPush(
         break;
       }
       case "advance": {
-        const expectedOld = hexToBytes(update.transition.old);
+        const expectedOld = Uint8Array.fromHex(update.transition.old);
         if (currentOid === null || !bytesEqual(currentOid, expectedOld)) {
           throw PortBridgeError.casConflict(
-            `ref ${update.name} expected ${update.transition.old}, found ${currentOid ? bytesToHex(currentOid) : "none"}`,
+            `ref ${update.name} expected ${update.transition.old}, found ${currentOid ? currentOid.toHex() : "none"}`,
           );
         }
-        const newOid = hexToBytes(update.transition.new);
+        const newOid = Uint8Array.fromHex(update.transition.new);
         sql.exec(
           "UPDATE git_refs SET oid = ?, updated_at = ? WHERE name = ?",
           toSqlBlob(newOid),
@@ -416,10 +380,10 @@ export function applyGitPush(
         break;
       }
       case "delete": {
-        const expectedOld = hexToBytes(update.transition.old);
+        const expectedOld = Uint8Array.fromHex(update.transition.old);
         if (currentOid === null || !bytesEqual(currentOid, expectedOld)) {
           throw PortBridgeError.casConflict(
-            `ref ${update.name} delete expected ${update.transition.old}, found ${currentOid ? bytesToHex(currentOid) : "none"}`,
+            `ref ${update.name} delete expected ${update.transition.old}, found ${currentOid ? currentOid.toHex() : "none"}`,
           );
         }
         sql.exec("DELETE FROM git_refs WHERE name = ?", update.name);
@@ -446,14 +410,32 @@ export function applyGitPush(
     upsertPack(sql, pack);
   }
 
-  // 4. Pack object locations
+  // 4. Pack object locations (full objects supersede prior delta rows)
   for (const loc of objects) {
-    insertGitObject(sql, loc, "IGNORE");
+    sql.exec(
+      `INSERT INTO git_objects (oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(oid) DO UPDATE SET
+         pack_id = excluded.pack_id,
+         pack_offset = excluded.pack_offset,
+         compressed_len = excluded.compressed_len,
+         uncompressed_len = excluded.uncompressed_len,
+         kind = excluded.kind,
+         delta_base = NULL
+       WHERE git_objects.delta_base IS NOT NULL AND excluded.delta_base IS NULL`,
+      toSqlBlob(Uint8Array.fromHex(loc.oid)),
+      objectKindToInt(loc.kind),
+      loc.pack_id,
+      loc.pack_offset,
+      loc.compressed_len,
+      loc.uncompressed_len,
+      loc.delta_base !== null ? toSqlBlob(Uint8Array.fromHex(loc.delta_base)) : null,
+    );
   }
 
   // 5. Commit-graph rows
   for (const c of commits) {
-    const parentBytes = c.parents.map((p) => hexToBytes(p));
+    const parentBytes = c.parents.map((p) => Uint8Array.fromHex(p));
     const totalParentBytes = parentBytes.reduce((sum, p) => sum + p.byteLength, 0);
     const parentsBlob = new Uint8Array(totalParentBytes);
     let off = 0;
@@ -463,8 +445,8 @@ export function applyGitPush(
     }
     sql.exec(
       "INSERT OR IGNORE INTO git_commits (oid, tree_oid, parents, author_time, committer_time, author_line, summary) VALUES (?, ?, ?, ?, ?, ?, ?)",
-      toSqlBlob(hexToBytes(c.oid)),
-      toSqlBlob(hexToBytes(c.tree_oid)),
+      toSqlBlob(Uint8Array.fromHex(c.oid)),
+      toSqlBlob(Uint8Array.fromHex(c.tree_oid)),
       parentsBlob,
       c.author_time,
       c.committer_time,
@@ -476,58 +458,36 @@ export function applyGitPush(
   return defaultBranch;
 }
 
-// Cloudflare DO SQLite caps bound parameters at 100 per statement.
-const SQL_IN_CHUNK_SIZE = 64;
-
-function queryObjectsChunked(
+function queryObjectsByHex(
   sql: SqlStorage,
   oids: readonly string[],
 ): Map<string, PackLocationDto> {
   const found = new Map<string, PackLocationDto>();
-  for (let i = 0; i < oids.length; i += SQL_IN_CHUNK_SIZE) {
-    const chunk = oids.slice(i, i + SQL_IN_CHUNK_SIZE);
-    const placeholders = chunk.map(() => "?").join(", ");
-    const params = chunk.map((hex) => toSqlBlob(hexToBytes(hex)));
-    const rows = sql
-      .exec<SqlPackObjectRow & { oid: ArrayBuffer }>(
-        `SELECT oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base FROM git_objects WHERE oid IN (${placeholders})`,
-        ...params,
-      )
-      .toArray();
-    for (const row of rows) {
-      const hex = bytesToHex(fromSqlBlob(row.oid));
-      found.set(hex, decodePackLocation(hex, row));
-    }
+  if (oids.length === 0) {
+    return found;
+  }
+  const rows = sql
+    .exec<SqlPackObjectRow & { oid: ArrayBuffer }>(
+      "SELECT oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base FROM git_objects WHERE oid IN (SELECT unhex(value) FROM json_each(?))",
+      JSON.stringify(oids),
+    )
+    .toArray();
+  for (const row of rows) {
+    const hex = new Uint8Array(row.oid).toHex();
+    found.set(hex, decodePackLocation(hex, row));
   }
   return found;
 }
 
-export function lookupObjects(sql: SqlStorage, oids: readonly string[]): (PackLocationDto | null)[] {
-  if (oids.length === 0) {
-    return [];
-  }
-  const uniqueOids: string[] = [];
-  const seen = new Set<string>();
-  for (const oid of oids) {
-    if (!seen.has(oid)) {
-      seen.add(oid);
-      uniqueOids.push(oid);
-    }
-  }
-
-  const found = queryObjectsChunked(sql, uniqueOids);
-  return oids.map((oidHex) => found.get(oidHex) ?? null);
-}
-
-export function lookupObjectsWithBases(
+export function lookupObjects(
   sql: SqlStorage,
   oids: readonly string[],
-  maxDepth: number,
+  maxDeltaDepth = 0,
 ): PackLocationDto[] {
   if (oids.length === 0) {
     return [];
   }
-  const depthCap = Math.max(0, Math.floor(maxDepth));
+  const depthCap = Math.max(0, Math.floor(maxDeltaDepth));
   const seen = new Set<string>();
   let frontier: string[] = [];
   for (const oid of oids) {
@@ -539,7 +499,7 @@ export function lookupObjectsWithBases(
 
   const out = new Map<string, PackLocationDto>();
   for (let depth = 0; depth <= depthCap && frontier.length > 0; depth++) {
-    const batch = queryObjectsChunked(sql, frontier);
+    const batch = queryObjectsByHex(sql, frontier);
     const next: string[] = [];
     for (const [hex, loc] of batch) {
       out.set(hex, loc);
@@ -554,7 +514,7 @@ export function lookupObjectsWithBases(
   return Array.from(out.values());
 }
 
-export function getCommit(sql: SqlStorage, oidBytes: Uint8Array): CommitRowDto | null {
+function getCommit(sql: SqlStorage, oidBytes: Uint8Array): CommitRowDto | null {
   const row = sql
     .exec<SqlCommitRow>(
       "SELECT oid, tree_oid, parents, author_time, committer_time, author_line, summary FROM git_commits WHERE oid = ?",
@@ -588,16 +548,14 @@ export function prefetchCommitGraph(
   let head = 0;
   while (head < queue.length && out.length < cap) {
     const remaining = cap - out.length;
-    const batchLen = Math.min(SQL_IN_CHUNK_SIZE, remaining, queue.length - head);
+    const batchLen = Math.min(remaining, queue.length - head);
     const batch = queue.slice(head, head + batchLen);
     head += batchLen;
 
-    const placeholders = batch.map(() => "?").join(", ");
-    const params = batch.map((hex) => toSqlBlob(hexToBytes(hex)));
     const rows = sql
       .exec<SqlCommitRow>(
-        `SELECT oid, tree_oid, parents, author_time, committer_time, author_line, summary FROM git_commits WHERE oid IN (${placeholders})`,
-        ...params,
+        "SELECT oid, tree_oid, parents, author_time, committer_time, author_line, summary FROM git_commits WHERE oid IN (SELECT unhex(value) FROM json_each(?))",
+        JSON.stringify(batch),
       )
       .toArray();
     const byOid = new Map<string, CommitRowDto>();
@@ -637,7 +595,7 @@ export function queryCommits(sql: SqlStorage, query: CommitGraphQueryDto): Commi
     const heap = new CommitMaxHeap();
     const visited = new Set<string>();
     let arrival = 0;
-    const first = getCommit(sql, hexToBytes(query.tip));
+    const first = getCommit(sql, Uint8Array.fromHex(query.tip));
     if (first !== null) {
       visited.add(first.oid);
       arrival += 1;
@@ -651,7 +609,7 @@ export function queryCommits(sql: SqlStorage, query: CommitGraphQueryDto): Commi
       for (const pHex of row.parents) {
         if (!visited.has(pHex)) {
           visited.add(pHex);
-          const pRow = getCommit(sql, hexToBytes(pHex));
+          const pRow = getCommit(sql, Uint8Array.fromHex(pHex));
           if (pRow) {
             arrival += 1;
             heap.push({ row: pRow, arrival });
@@ -685,7 +643,7 @@ export function queryCommits(sql: SqlStorage, query: CommitGraphQueryDto): Commi
   } else {
     let cursorOidBytes: Uint8Array;
     try {
-      cursorOidBytes = toSqlBlob(hexToBytes(cursorHex));
+      cursorOidBytes = toSqlBlob(Uint8Array.fromHex(cursorHex));
     } catch {
       return { commits: [], next_cursor: null };
     }
@@ -720,20 +678,31 @@ export function applyCompaction(sql: SqlStorage, swapTx: CompactionSwapTxDto): v
 
   // 2. Re-point every surviving reachable object to the new L1 pack.
   for (const loc of swapTx.new_objects) {
-    insertGitObject(sql, loc, "REPLACE");
+    sql.exec(
+      "INSERT OR REPLACE INTO git_objects (oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      toSqlBlob(Uint8Array.fromHex(loc.oid)),
+      objectKindToInt(loc.kind),
+      loc.pack_id,
+      loc.pack_offset,
+      loc.compressed_len,
+      loc.uncompressed_len,
+      loc.delta_base !== null ? toSqlBlob(Uint8Array.fromHex(loc.delta_base)) : null,
+    );
   }
 
   // 3. Prune unreachable object rows still pointing to retired packs, and
   //    mark superseded packs `retiring` with grace timestamp.
-  for (const retireId of swapTx.retire_pack_ids) {
-    if (retireId === swapTx.new_pack.pack_id) {
-      continue;
-    }
-    sql.exec("DELETE FROM git_objects WHERE pack_id = ?", retireId);
+  const retireIds = swapTx.retire_pack_ids.filter((id) => id !== swapTx.new_pack.pack_id);
+  if (retireIds.length > 0) {
+    const retireJson = JSON.stringify(retireIds);
     sql.exec(
-      "UPDATE git_packs SET state = 'retiring', retiring_at = ? WHERE pack_id = ?",
+      "DELETE FROM git_objects WHERE pack_id IN (SELECT value FROM json_each(?))",
+      retireJson,
+    );
+    sql.exec(
+      "UPDATE git_packs SET state = 'retiring', retiring_at = ? WHERE pack_id IN (SELECT value FROM json_each(?))",
       swapTx.retiring_at,
-      retireId,
+      retireJson,
     );
   }
 
@@ -758,10 +727,6 @@ export function recordLfsObject(sql: SqlStorage, oid: string, size: number): voi
   );
 }
 
-export function deleteLfsObject(sql: SqlStorage, oid: string): void {
-  sql.exec("DELETE FROM lfs_objects WHERE oid = ?", oid);
-}
-
 export function exportGitSnapshot(sql: SqlStorage, meta: HostedRepoDto): RepoGitSnapshotDto {
   const refSnapshot = loadRefSnapshot(sql, meta.default_branch);
   const packs = loadPacks(sql);
@@ -771,7 +736,7 @@ export function exportGitSnapshot(sql: SqlStorage, meta: HostedRepoDto): RepoGit
       "SELECT oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base FROM git_objects ORDER BY pack_id ASC, pack_offset ASC",
     )
     .toArray();
-  const objects = objectRows.map((r) => decodePackLocation(bytesToHex(fromSqlBlob(r.oid)), r));
+  const objects = objectRows.map((r) => decodePackLocation(new Uint8Array(r.oid).toHex(), r));
 
   const commitRows = sql
     .exec<SqlCommitRow>(

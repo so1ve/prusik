@@ -48,6 +48,27 @@ pub enum ReadsError {
 }
 
 impl ReadsError {
+    /// Returns `true` for genuine object/graph misses (`ObjectNotFound`,
+    /// `ObjectType`, `DepthExceeded`) as opposed to infrastructure/storage
+    /// errors (`Port(_)`) or object decode failures.
+    pub(crate) const fn is_domain_miss(&self) -> bool {
+        matches!(
+            self,
+            Self::ObjectNotFound(_) | Self::ObjectType { .. } | Self::DepthExceeded(_)
+        )
+    }
+
+    /// Maps genuine object/graph misses to a caller-chosen domain error while
+    /// preserving infrastructure/storage errors (`Port(_)`) and decode
+    /// failures intact.
+    pub(crate) fn map_domain_miss(self, fallback: impl FnOnce() -> Self) -> Self {
+        if self.is_domain_miss() {
+            fallback()
+        } else {
+            self
+        }
+    }
+
     /// Converts this read error into the exact Tangled 1.0 HTTP/XRPC
     /// [`WireError`].
     pub fn into_wire_error(self) -> WireError {

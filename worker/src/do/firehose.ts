@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import firehoseInitSql from "../../../sql/firehose/0001_init.sql?raw";
-import { base64ToBytes, bytesToBase64, fromSqlBlob, toSqlBlob } from "../lib/encoding.js";
+import { toSqlBlob } from "../lib/encoding.js";
 import { PortBridgeError, errJson, okJson } from "../lib/errors.js";
 import {
   make_error_frame,
@@ -10,14 +10,14 @@ import {
 } from "../runtime/wasm.js";
 import { applyMigrationsInTransaction, nowUnixSecs, type SchemaMigration } from "./util.js";
 
-export const FIREHOSE_MIGRATIONS: readonly SchemaMigration[] = [
+const FIREHOSE_MIGRATIONS: readonly SchemaMigration[] = [
   { version: 1, sql: firehoseInitSql },
 ];
 
 const DEFAULT_RETENTION_SECS = 72 * 60 * 60;
-export const MAX_RETAINED_BYTES = 128 * 1024 * 1024;
-export const MAX_SYNC_REPLAY_FRAMES = 2_000;
-export const MAX_SYNC_REPLAY_BYTES = 16 * 1024 * 1024;
+const MAX_RETAINED_BYTES = 128 * 1024 * 1024;
+const MAX_SYNC_REPLAY_FRAMES = 2_000;
+const MAX_SYNC_REPLAY_BYTES = 16 * 1024 * 1024;
 const PRUNE_BATCH_SIZE = 512;
 const WS_REPLAY_BATCH_SIZE = 1000;
 const WS_CLOSE_POLICY_VIOLATION = 1008;
@@ -118,13 +118,6 @@ interface WsAttachment {
   lastSeq: number;
 }
 
-interface FirehoseFrameDto {
-  seq: number;
-  repo_did: string;
-  rev: string;
-  bytes_b64: string;
-}
-
 function badRequest(message: string): Response {
   return Response.json(
     { error: "InvalidRequest", message },
@@ -182,7 +175,7 @@ export class FirehoseDO extends DurableObject<Env> {
       seq: r.seq,
       repo_did: r.repo_did,
       rev: r.rev,
-      bytes: fromSqlBlob(r.bytes),
+      bytes: new Uint8Array(r.bytes),
     }));
   }
 
@@ -193,22 +186,8 @@ export class FirehoseDO extends DurableObject<Env> {
         case "deliverPublicFrame": {
           const p = payload as { repo_did: string; rev: string; frame_b64: string };
           return okJson(
-            this.handleDeliverPublicFrame(p.repo_did, p.rev, base64ToBytes(p.frame_b64)),
+            this.handleDeliverPublicFrame(p.repo_did, p.rev, Uint8Array.fromBase64(p.frame_b64)),
           );
-        }
-        case "latestSeq":
-          return okJson(this.latestSeqSync());
-        case "oldestSeq":
-          return okJson(this.oldestSeqSync());
-        case "replayFrames": {
-          const p = payload as { after_seq: number; limit: number };
-          const frames: FirehoseFrameDto[] = this.replayRawSync(p.after_seq, p.limit).map((f) => ({
-            seq: f.seq,
-            repo_did: f.repo_did,
-            rev: f.rev,
-            bytes_b64: bytesToBase64(f.bytes),
-          }));
-          return okJson(frames);
         }
         default:
           return errJson(

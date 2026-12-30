@@ -5,18 +5,23 @@ use ipld_core::ipld::Ipld;
 use prusik_ports::Signer;
 use prusik_types::RecordCid;
 
-use crate::{AtrepoError, FrameOp, OpAction, build, car, cid_of, encode, fields};
+use crate::{AtrepoError, FrameOp, OpAction, build, car, encode, fields};
 
 /// Signed ATProto v3 repository commit block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedCommit {
-    pub cid: Cid,
     pub record_cid: RecordCid,
     pub bytes: Vec<u8>,
 }
 
+impl SignedCommit {
+    pub fn cid(&self) -> Cid {
+        self.record_cid.cid()
+    }
+}
+
 /// Builds and signs a canonical ATProto v3 commit block using `signer`.
-pub fn sign_commit(
+fn sign_commit(
     did: &str,
     rev: &str,
     data: Cid,
@@ -33,13 +38,8 @@ pub fn sign_commit(
     let sig = signer.sign_secp256k1(&unsigned)?;
     commit.insert("sig".to_owned(), Ipld::Bytes(sig.to_vec()));
     let bytes = encode(&Ipld::Map(commit))?;
-    let cid = cid_of(&bytes);
     let record_cid = RecordCid::from_dag_cbor(&bytes);
-    Ok(SignedCommit {
-        cid,
-        record_cid,
-        bytes,
-    })
+    Ok(SignedCommit { record_cid, bytes })
 }
 
 /// Computes the sorted list of ATProto repository firehose ops transforming
@@ -92,10 +92,11 @@ pub fn commit_records(
 ) -> Result<Committed, AtrepoError> {
     let tree = build(records)?;
     let commit = sign_commit(did, rev, tree.root, signer)?;
-    let blocks = std::iter::once((&commit.cid, commit.bytes.as_slice()))
+    let commit_cid = commit.cid();
+    let blocks = std::iter::once((&commit_cid, commit.bytes.as_slice()))
         .chain(tree.nodes.iter().map(|(c, b)| (c, b.as_slice())))
         .chain(fresh.iter().copied());
-    let car_bytes = car(commit.cid, blocks)?;
+    let car_bytes = car(commit_cid, blocks)?;
     Ok(Committed {
         commit,
         data: tree.root,
@@ -105,45 +106,20 @@ pub fn commit_records(
 
 #[cfg(test)]
 mod tests {
-    use k256::ecdsa::signature::{Signer as _, Verifier as _};
-    use k256::ecdsa::{Signature, SigningKey, VerifyingKey};
-    use prusik_ports::PortError;
+    use k256::ecdsa::signature::Verifier as _;
+    use k256::ecdsa::{Signature, VerifyingKey};
+    use prusik_types::dag_cbor_cid;
 
     use super::*;
-    use crate::{decode, decode_car, read_tree};
-
-    struct TestSigner(SigningKey);
-
-    impl TestSigner {
-        fn new(seed: u8) -> Self {
-            Self(SigningKey::from_slice(&[seed; 32]).unwrap())
-        }
-    }
-
-    impl Signer for TestSigner {
-        fn sign_secp256k1(&self, message: &[u8]) -> Result<[u8; 64], PortError> {
-            let sig: Signature = self.0.sign(message);
-            let normalized = sig.normalize_s();
-            Ok(normalized.to_bytes().into())
-        }
-
-        fn public_key_compressed(&self) -> [u8; 33] {
-            self.0
-                .verifying_key()
-                .to_sec1_point(true)
-                .as_bytes()
-                .try_into()
-                .unwrap()
-        }
-    }
+    use crate::{TestSigner, decode, decode_car, read_tree};
 
     #[test]
     fn commit_records_builds_verifiable_signed_v3_commit_and_car() {
         let signer = TestSigner::new(7);
         let rec1 = encode(&Ipld::String("ticket-1".into())).unwrap();
-        let cid1 = cid_of(&rec1);
+        let cid1 = dag_cbor_cid(&rec1);
         let rec2 = encode(&Ipld::String("ticket-2".into())).unwrap();
-        let cid2 = cid_of(&rec2);
+        let cid2 = dag_cbor_cid(&rec2);
 
         let records = BTreeMap::from([
             ("org.tangled.track.ticket/3lubrptx57d22".to_owned(), cid1),
@@ -175,16 +151,16 @@ mod tests {
 
         // Decode CAR and reconstruct the exact MST
         let decoded = decode_car(&committed.car).unwrap();
-        assert_eq!(decoded.roots, vec![committed.commit.cid]);
+        assert_eq!(decoded.roots, vec![committed.commit.cid()]);
         let block_map: BTreeMap<Cid, Vec<u8>> = decoded.blocks.into_iter().collect();
         assert_eq!(read_tree(committed.data, &block_map).unwrap(), records);
     }
 
     #[test]
     fn diff_emits_sorted_create_update_delete_ops() {
-        let c1 = cid_of(&encode(&Ipld::Integer(1)).unwrap());
-        let c2 = cid_of(&encode(&Ipld::Integer(2)).unwrap());
-        let c3 = cid_of(&encode(&Ipld::Integer(3)).unwrap());
+        let c1 = dag_cbor_cid(&encode(&Ipld::Integer(1)).unwrap());
+        let c2 = dag_cbor_cid(&encode(&Ipld::Integer(2)).unwrap());
+        let c3 = dag_cbor_cid(&encode(&Ipld::Integer(3)).unwrap());
 
         let before = BTreeMap::from([
             ("a/1".to_owned(), c1),

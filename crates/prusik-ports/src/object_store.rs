@@ -1,7 +1,6 @@
 use std::ops::Range;
 
 use bytes::Bytes;
-use futures::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -17,8 +16,7 @@ pub struct ObjectMeta {
     pub last_modified_secs: Option<i64>,
 }
 
-/// Write options passed to [`ObjectStore::put`] and
-/// [`ObjectStore::put_stream`].
+/// Write options passed to [`ObjectStore::put`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PutOptions {
@@ -50,7 +48,6 @@ pub struct PresignRequest {
     pub key: String,
     pub expires_secs: u64,
     pub content_type: Option<String>,
-    pub content_length: Option<u64>,
 }
 
 /// Presigned direct-transfer URL and required headers.
@@ -87,29 +84,58 @@ pub trait ObjectStore: MaybeSend + 'static {
         range: Range<u64>,
     ) -> BoxFuture<'a, Result<Bytes, PortError>>;
 
+    /// Streams a byte range `[start, end_exclusive)` (or `[start, EOF)` when
+    /// `end_exclusive` is `None`) from the stored object, returning `Ok(None)`
+    /// if the object does not exist.
+    fn get_range_stream<'a>(
+        &'a self,
+        key: &'a str,
+        start: u64,
+        end_exclusive: Option<u64>,
+    ) -> BoxFuture<'a, Result<Option<ByteStream>, PortError>> {
+        Box::pin(async move {
+            let range = match end_exclusive {
+                None if start == 0 => return self.get_stream(key).await,
+                Some(end) if end < start => {
+                    return Err(PortError::InvalidInput(format!(
+                        "invalid byte range {start}..{end}"
+                    )));
+                }
+                Some(end) if end == start => {
+                    return Ok(self
+                        .head(key)
+                        .await?
+                        .map(|_| Box::pin(futures::stream::empty()) as ByteStream));
+                }
+                Some(end) => start..end,
+                None => {
+                    let Some(meta) = self.head(key).await? else {
+                        return Ok(None);
+                    };
+                    if start >= meta.size {
+                        return Ok(Some(Box::pin(futures::stream::empty()) as ByteStream));
+                    }
+                    start..meta.size
+                }
+            };
+            match self.get_range(key, range).await {
+                Ok(bytes) => {
+                    let stream: ByteStream =
+                        Box::pin(futures::stream::once(async move { Ok(bytes) }));
+                    Ok(Some(stream))
+                }
+                Err(PortError::NotFound(_)) => Ok(None),
+                Err(err) => Err(err),
+            }
+        })
+    }
+
     fn put<'a>(
         &'a self,
         key: &'a str,
         body: Bytes,
         opts: PutOptions,
     ) -> BoxFuture<'a, Result<(), PortError>>;
-
-    fn put_stream<'a>(
-        &'a self,
-        key: &'a str,
-        stream: ByteStream,
-        opts: PutOptions,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async move {
-            let chunks: Vec<Bytes> = stream.try_collect().await?;
-            let total: usize = chunks.iter().map(Bytes::len).sum();
-            let mut buf = Vec::with_capacity(total);
-            for chunk in chunks {
-                buf.extend_from_slice(&chunk);
-            }
-            self.put(key, Bytes::from(buf), opts).await
-        })
-    }
 
     fn delete_batch<'a>(&'a self, keys: &'a [String]) -> BoxFuture<'a, Result<(), PortError>>;
 
@@ -125,44 +151,5 @@ pub trait ObjectStore: MaybeSend + 'static {
         _req: PresignRequest,
     ) -> BoxFuture<'a, Result<Option<PresignedUrl>, PortError>> {
         Box::pin(async { Ok(None) })
-    }
-}
-
-/// Drains a [`ByteStream`] into a single contiguous [`Bytes`] buffer up to
-/// `max_bytes`.
-pub async fn collect_bounded(mut stream: ByteStream, max_bytes: u64) -> Result<Bytes, PortError> {
-    let mut out = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        let new_len = (out.len() as u64).saturating_add(chunk.len() as u64);
-        if new_len > max_bytes {
-            return Err(PortError::TooLarge { limit: max_bytes });
-        }
-        out.extend_from_slice(&chunk);
-    }
-    Ok(Bytes::from(out))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn collect_bounded_concatenates_chunks_and_enforces_limit() {
-        futures::executor::block_on(async {
-            let chunks: ByteStream = Box::pin(futures::stream::iter([
-                Ok(Bytes::from_static(b"hello ")),
-                Ok(Bytes::from_static(b"prusik")),
-            ]));
-            let full = collect_bounded(chunks, 12).await.unwrap();
-            assert_eq!(full.as_ref(), b"hello prusik");
-
-            let overflow: ByteStream = Box::pin(futures::stream::iter([
-                Ok(Bytes::from_static(b"hello ")),
-                Ok(Bytes::from_static(b"prusik")),
-            ]));
-            let err = collect_bounded(overflow, 5).await.unwrap_err();
-            assert_eq!(err, PortError::TooLarge { limit: 5 });
-        });
     }
 }

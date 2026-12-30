@@ -1,7 +1,7 @@
 import { concatChunks } from "./encoding.js";
 import { PortBridgeError } from "./errors.js";
 
-export type BoundedOrSpillBody =
+type BoundedOrSpillBody =
   | { kind: "buffered"; bytes: Uint8Array }
   | { kind: "spilled"; stream: ReadableStream<Uint8Array> };
 
@@ -41,26 +41,14 @@ export async function readBoundedBody(
   if (!body) {
     return new Uint8Array(0);
   }
-  const reader = body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        break;
-      }
-      if (value) {
-        total += value.byteLength;
-        if (maxBytes !== null && total > maxBytes) {
-          await reader.cancel();
-          throw PortBridgeError.tooLarge(maxBytes);
-        }
-        chunks.push(value);
-      }
+  for await (const value of body) {
+    total += value.byteLength;
+    if (maxBytes !== null && total > maxBytes) {
+      throw PortBridgeError.tooLarge(maxBytes);
     }
-  } finally {
-    reader.releaseLock();
+    chunks.push(value);
   }
   return concatChunks(chunks, total);
 }

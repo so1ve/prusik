@@ -20,7 +20,7 @@ export interface R2S3Credentials {
   bucketName: string;
 }
 
-export interface KnotSettingsDto {
+interface KnotSettingsDto {
   hostname: string;
   service_url: string;
   admins: string[];
@@ -31,7 +31,6 @@ export interface KnotSettingsDto {
   contact_email?: string | null;
   privacy_policy_url?: string | null;
   terms_of_service_url?: string | null;
-  inline_pack_threshold_bytes?: number;
   storage_quota?: StorageQuotaDto;
   admin_secret?: string | null;
   ssh_gateway_secret?: string | null;
@@ -40,6 +39,13 @@ export interface KnotSettingsDto {
   compute_offload_enabled?: boolean;
   compaction_policy?: CompactionPolicyPatchDto;
   runtime_profile?: "wasm" | "native";
+}
+
+const DEFAULT_COMPUTE_POOL_SIZE = 4;
+
+function trimmedOrNull(raw: string | undefined): string | null {
+  const trimmed = raw?.trim();
+  return trimmed && trimmed.length > 0 ? trimmed : null;
 }
 
 function splitCsv(raw: string | undefined): string[] {
@@ -53,11 +59,8 @@ function splitCsv(raw: string | undefined): string[] {
 }
 
 function parseOptionalNonNegativeInt(name: string, raw: string | undefined): number | null {
-  if (raw === undefined) {
-    return null;
-  }
-  const trimmed = raw.trim();
-  if (trimmed.length === 0) {
+  const trimmed = trimmedOrNull(raw);
+  if (trimmed === null) {
     return null;
   }
   if (!/^\d+$/.test(trimmed)) {
@@ -96,11 +99,8 @@ function parseOpenAdmission(raw: string | undefined): boolean {
   );
 }
 
-export const DEFAULT_COMPUTE_POOL_SIZE = 4;
-
 export function resolveComputeSecret(env: Env): string | null {
-  const secret = env.PRUSIK_COMPUTE_SECRET?.trim();
-  return secret && secret.length > 0 ? secret : null;
+  return trimmedOrNull(env.PRUSIK_COMPUTE_SECRET);
 }
 
 export function resolveComputePoolSize(env: Env): number {
@@ -120,8 +120,7 @@ export function resolveComputePoolSize(env: Env): number {
 }
 
 export function resolveComputeOffloadUrl(env: Env): string | null {
-  const raw = env.PRUSIK_COMPUTE_OFFLOAD_URL?.trim();
-  return raw && raw.length > 0 ? raw : null;
+  return trimmedOrNull(env.PRUSIK_COMPUTE_OFFLOAD_URL);
 }
 
 /**
@@ -143,10 +142,10 @@ export function extractR2S3Credentials(env: {
   PRUSIK_S3_SECRET_ACCESS_KEY?: string;
   PRUSIK_S3_BUCKET?: string;
 }): R2S3Credentials | null {
-  const accountId = env.PRUSIK_S3_ACCOUNT_ID?.trim();
-  const accessKeyId = env.PRUSIK_S3_ACCESS_KEY_ID?.trim();
-  const secretAccessKey = env.PRUSIK_S3_SECRET_ACCESS_KEY?.trim();
-  const bucketName = env.PRUSIK_S3_BUCKET?.trim();
+  const accountId = trimmedOrNull(env.PRUSIK_S3_ACCOUNT_ID);
+  const accessKeyId = trimmedOrNull(env.PRUSIK_S3_ACCESS_KEY_ID);
+  const secretAccessKey = trimmedOrNull(env.PRUSIK_S3_SECRET_ACCESS_KEY);
+  const bucketName = trimmedOrNull(env.PRUSIK_S3_BUCKET);
 
   if (!accountId || !accessKeyId || !secretAccessKey || !bucketName) {
     return null;
@@ -159,12 +158,9 @@ export function buildKnotConfig(env: Env): KnotSettingsDto {
   const admission: AdmissionPolicyStr = parseOpenAdmission(env.PRUSIK_OPEN_ADMISSION)
     ? "open"
     : "closed";
-  const contactEmail = env.PRUSIK_CONTACT_EMAIL?.trim();
-  const privacyPolicyUrl = env.PRUSIK_PRIVACY_POLICY_URL?.trim();
-  const termsOfServiceUrl = env.PRUSIK_TERMS_OF_SERVICE_URL?.trim();
-  const plcUrl = env.PRUSIK_PLC_URL?.trim();
-  const adminSecret = env.PRUSIK_ADMIN_SECRET?.trim();
-  const sshGatewaySecret = env.PRUSIK_SSH_GATEWAY_SECRET?.trim();
+  const plcUrl = trimmedOrNull(env.PRUSIK_PLC_URL);
+  const adminSecret = trimmedOrNull(env.PRUSIK_ADMIN_SECRET);
+  const sshGatewaySecret = trimmedOrNull(env.PRUSIK_SSH_GATEWAY_SECRET);
   const trustedIndexers = splitCsv(env.PRUSIK_TRUSTED_INDEXERS);
 
   const maxRepoBytes = parseOptionalNonNegativeInt(
@@ -189,23 +185,21 @@ export function buildKnotConfig(env: Env): KnotSettingsDto {
     hostname: env.PRUSIK_HOSTNAME,
     service_url: env.PRUSIK_SERVICE_URL,
     admins: splitCsv(env.PRUSIK_ADMINS),
-    plc_url: plcUrl && plcUrl.length > 0 ? plcUrl : undefined,
+    plc_url: plcUrl ?? undefined,
     default_object_format: defaultObjectFormat,
     admission,
     crawlers: splitCsv(env.PRUSIK_CRAWLERS),
-    contact_email: contactEmail && contactEmail.length > 0 ? contactEmail : null,
-    privacy_policy_url:
-      privacyPolicyUrl && privacyPolicyUrl.length > 0 ? privacyPolicyUrl : null,
-    terms_of_service_url:
-      termsOfServiceUrl && termsOfServiceUrl.length > 0 ? termsOfServiceUrl : null,
+    contact_email: trimmedOrNull(env.PRUSIK_CONTACT_EMAIL),
+    privacy_policy_url: trimmedOrNull(env.PRUSIK_PRIVACY_POLICY_URL),
+    terms_of_service_url: trimmedOrNull(env.PRUSIK_TERMS_OF_SERVICE_URL),
     compute_offload_enabled: isComputeOffloadEnabled(env),
     runtime_profile: "wasm",
   };
 
-  if (adminSecret && adminSecret.length > 0) {
+  if (adminSecret !== null) {
     config.admin_secret = adminSecret;
   }
-  if (sshGatewaySecret && sshGatewaySecret.length > 0) {
+  if (sshGatewaySecret !== null) {
     config.ssh_gateway_secret = sshGatewaySecret;
   }
   if (trustedIndexers.length > 0) {
@@ -248,8 +242,8 @@ export function buildKnotConfig(env: Env): KnotSettingsDto {
 }
 
 export function requireSigningKeyHex(env: Env): string {
-  const key = env.PRUSIK_SIGNING_KEY_HEX?.trim();
-  if (!key) {
+  const key = trimmedOrNull(env.PRUSIK_SIGNING_KEY_HEX);
+  if (key === null) {
     throw new Error("PRUSIK_SIGNING_KEY_HEX secret is not configured");
   }
   return key;

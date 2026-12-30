@@ -1,37 +1,32 @@
 #![forbid(unsafe_code)]
 //! Async Tangled 1.0 Git read engine (`org.tangled.git.*`).
 //!
-//! Operates over [`GitObjectReader`] + [`prusik_ports::GitMetaReader`],
-//! supports both SHA-1 and SHA-256 repositories, enforces strict resource/time
-//! budgets, and compiles cleanly on both native targets and
-//! `wasm32-unknown-unknown`.
+//! Operates over [`GitObjectReader`] + [`GitMetaReader`], supports both SHA-1
+//! and SHA-256 repositories, enforces strict resource/time budgets, and
+//! compiles cleanly on both native targets and `wasm32-unknown-unknown`.
 
-pub mod archive;
-pub mod blame;
-pub mod diff;
-pub mod error;
-pub mod history;
-pub mod languages;
-pub mod objects;
-pub mod rev;
-pub mod wire;
+mod archive;
+mod blame;
+mod diff;
+mod error;
+mod history;
+mod languages;
+mod objects;
+mod rev;
+mod wire;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-pub use diff::{
-    BinaryDiff, BinarySizes, FilePatch, Hunk, HunkLine, LineOp, PatchBody, PatchStatus,
-    format_unified_patch, patches_to_diff_out, subproject_line, text_hunks,
-};
 pub use error::ReadsError;
-pub use history::Bookmark;
-pub use objects::{
-    BINARY_SNIFF_BYTES, Commit, EntryKind, Identity, MAX_TAG_DEPTH, MAX_TREE_DEPTH, ParsedTag,
-    PathEntry, Peeled, Submodule, Tree, TreeEntry, is_binary, parse_commit, parse_gitmodules,
-    parse_tag, parse_tree,
+use objects::{
+    Commit, EntryKind, MAX_TREE_DEPTH, PathEntry, Submodule, Tree, parse_commit, parse_gitmodules,
+    parse_tree,
 };
 use prusik_ports::{Clock, GitMetaReader, GitObjectReader, PortError, RefSnapshot};
 use prusik_types::{ObjectKind, Oid, RepoDid, RepoPath};
 use serde::{Deserialize, Serialize};
+use wire::content_etag;
 pub use wire::{
     AnnotationOut, ArchiveData, ArchiveFormat, ArchivePrefix, BlameAuthorOut, BlameCommitOut,
     BlameOut, BlameRunOut, BlobData, BranchInfoOut, BranchOut, ByteChangesOut, CommitOut,
@@ -40,22 +35,21 @@ pub use wire::{
     GetEntryParams, GetTagParams, LanguageOut, LanguagesOut, LinePairOut, ListBranchesOut,
     ListBranchesParams, ListCommitsOut, ListCommitsParams, ListLanguagesParams, ListRefsOut,
     ListRefsParams, ListTagsOut, ListTagsParams, RefWireOut, SignatureOut, SubmoduleOut,
-    TagInfoOut, TreeEntryOut, TreeOut, TreeParams, archive_etag, content_disposition, content_etag,
-    fold_subject, format_rfc3339, quoted_etag, rfc5987_encode,
+    TagInfoOut, TreeEntryOut, TreeOut, TreeParams,
 };
 
-pub const DEFAULT_PAGE: usize = 50;
-pub const MAX_PAGE: usize = 100;
-pub const LIST_REFS_DEFAULT: usize = 100;
-pub const LIST_REFS_MAX: usize = 1000;
-pub const MAX_BLOB_BYTES: u64 = 25 * 1024 * 1024;
-pub const MAX_DIFF_BLOB_BYTES: u64 = 25 * 1024 * 1024;
-pub const MAX_BLAME_BYTES: u64 = 1024 * 1024;
-pub const MAX_BLAME_RUNS: usize = 50_000;
-pub const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
-pub const WASM_MAX_BLOB_BYTES: u64 = 16 * 1024 * 1024;
-pub const WASM_MAX_DIFF_BLOB_BYTES: u64 = 8 * 1024 * 1024;
-pub const WASM_MAX_ARCHIVE_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const DEFAULT_PAGE: usize = 50;
+pub(crate) const MAX_PAGE: usize = 100;
+pub(crate) const LIST_REFS_DEFAULT: usize = 100;
+pub(crate) const LIST_REFS_MAX: usize = 1000;
+const MAX_BLOB_BYTES: u64 = 25 * 1024 * 1024;
+const MAX_DIFF_BLOB_BYTES: u64 = 25 * 1024 * 1024;
+const MAX_BLAME_BYTES: u64 = 1024 * 1024;
+const MAX_BLAME_RUNS: usize = 50_000;
+const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
+const WASM_MAX_BLOB_BYTES: u64 = 16 * 1024 * 1024;
+const WASM_MAX_DIFF_BLOB_BYTES: u64 = 8 * 1024 * 1024;
+const WASM_MAX_ARCHIVE_BYTES: u64 = 32 * 1024 * 1024;
 pub(crate) const MAX_METADATA_OBJECT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Resource and timeout limits applied by [`GitReadEngine`].
@@ -130,11 +124,18 @@ impl Default for ReadBudgets {
 /// Tree entry paired with its resolved blob byte size (`0` for subtrees and
 /// submodules).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SizedEntry {
-    pub name: String,
-    pub oid: Oid,
-    pub kind: EntryKind,
-    pub size: u64,
+pub(crate) struct SizedEntry {
+    pub(crate) name: String,
+    pub(crate) oid: Oid,
+    pub(crate) kind: EntryKind,
+    pub(crate) size: u64,
+}
+
+pub(crate) fn dedup_oids(oids: &[Oid]) -> Vec<Oid> {
+    let mut unique = oids.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    unique
 }
 
 /// Async Tangled 1.0 Git read engine for a single repository.
@@ -174,23 +175,7 @@ impl GitReadEngine {
         self
     }
 
-    pub fn repo(&self) -> &RepoDid {
-        &self.repo
-    }
-
-    pub fn budgets(&self) -> ReadBudgets {
-        self.budgets
-    }
-
-    pub fn objects(&self) -> &Arc<dyn GitObjectReader> {
-        &self.objects
-    }
-
-    pub fn meta(&self) -> &Arc<dyn GitMetaReader> {
-        &self.meta
-    }
-
-    /// Reads raw blob bytes and metadata at `(ref, path)`
+    /// Reads raw blob bytes and strong ETag at `(ref, path)`
     /// (`org.tangled.git.getBlob`).
     ///
     /// Enforces `max_blob_bytes` (default 25 MiB ->
@@ -210,41 +195,15 @@ impl GitReadEngine {
             .ok_or(ReadsError::FileNotFound)?;
 
         let cap = self.budgets.max_blob_bytes;
-        let Some((kind, size)) = self.objects.header(&entry.oid).await? else {
-            return Err(ReadsError::FileNotFound);
-        };
-        if kind != ObjectKind::Blob {
-            return Err(ReadsError::FileNotFound);
-        }
-        if size > cap {
-            return Err(ReadsError::BlobTooLarge { limit: cap });
-        }
-
         let bytes = match self.objects.read(&entry.oid, cap).await {
-            Ok(Some((ObjectKind::Blob, bytes))) => {
-                if bytes.len() as u64 > cap {
-                    return Err(ReadsError::BlobTooLarge { limit: cap });
-                }
-                bytes
-            }
+            Ok(Some((ObjectKind::Blob, bytes))) => bytes,
             Ok(_) => return Err(ReadsError::FileNotFound),
             Err(PortError::TooLarge { limit }) => return Err(ReadsError::BlobTooLarge { limit }),
             Err(err) => return Err(ReadsError::Port(err)),
         };
 
-        let binary = is_binary(&bytes);
-        let is_utf8 = !binary && std::str::from_utf8(&bytes).is_ok();
         let etag = content_etag(&bytes);
-
-        Ok(BlobData {
-            oid: entry.oid,
-            kind: entry.kind,
-            size: bytes.len() as u64,
-            bytes,
-            is_binary: binary,
-            is_utf8,
-            etag,
-        })
+        Ok(BlobData { bytes, etag })
     }
 
     /// Returns metadata for a single tree entry (`org.tangled.git.getEntry`),
@@ -267,16 +226,18 @@ impl GitReadEngine {
             .ok_or(ReadsError::EntryNotFound)?;
 
         let submodule = if entry.kind.is_submodule() {
-            self.submodules(commit)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .find(|sub| sub.path.as_str() == file_path.as_str())
-                .map(|sub| SubmoduleOut {
-                    name: sub.name,
-                    url: sub.url,
-                    branch: sub.branch,
-                })
+            match self.submodules(commit).await {
+                Ok(subs) => subs
+                    .into_iter()
+                    .find(|sub| sub.path.as_str() == file_path.as_str())
+                    .map(|sub| SubmoduleOut {
+                        name: sub.name,
+                        url: sub.url,
+                        branch: sub.branch,
+                    }),
+                Err(err) if err.is_domain_miss() => None,
+                Err(err) => return Err(err),
+            }
         } else {
             None
         };
@@ -295,10 +256,15 @@ impl GitReadEngine {
             .await
         {
             Ok(map) => match map.get(&name).copied() {
-                Some(cid) => self.load_commit(cid).await.ok().map(|c| CommitOut::of(&c)),
+                Some(cid) => match self.load_commit(cid).await {
+                    Ok(c) => Some(CommitOut::of(&c)),
+                    Err(err) if err.is_domain_miss() => None,
+                    Err(err) => return Err(err),
+                },
                 None => None,
             },
-            Err(_) => None,
+            Err(err) if err.is_domain_miss() => None,
+            Err(err) => return Err(err),
         };
 
         Ok(EntryOut {
@@ -313,7 +279,7 @@ impl GitReadEngine {
 
     /// Parses `.gitmodules` at `commit`, returning an empty list if absent or
     /// non-file.
-    pub async fn submodules(&self, commit: Oid) -> Result<Vec<Submodule>, ReadsError> {
+    async fn submodules(&self, commit: Oid) -> Result<Vec<Submodule>, ReadsError> {
         let gitmodules_path = RepoPath::new(".gitmodules").unwrap();
         let Some(entry) = self.entry_at(commit, &gitmodules_path).await? else {
             return Ok(Vec::new());
@@ -332,7 +298,7 @@ impl GitReadEngine {
     }
 
     /// Resolves `path` inside `commit`'s root tree.
-    pub async fn entry_at(
+    pub(crate) async fn entry_at(
         &self,
         commit: Oid,
         path: &RepoPath,
@@ -341,7 +307,7 @@ impl GitReadEngine {
         self.entry_at_root(root, path).await
     }
 
-    pub(crate) async fn entry_at_root(
+    async fn entry_at_root(
         &self,
         root: Oid,
         path: &RepoPath,
@@ -379,23 +345,37 @@ impl GitReadEngine {
 
     pub(crate) async fn tree_entries(&self, tree_oid: Oid) -> Result<Vec<SizedEntry>, ReadsError> {
         let tree = self.load_tree(tree_oid).await?;
-        let mut out = Vec::with_capacity(tree.entries.len());
-        for entry in tree.entries {
-            let size = if entry.kind.is_blob_or_link() {
-                match self.objects.header(&entry.oid).await? {
-                    Some((ObjectKind::Blob, size)) => size,
-                    _ => 0,
+        let blob_oids: Vec<Oid> = tree
+            .entries
+            .iter()
+            .filter(|entry| entry.kind.is_blob_or_link())
+            .map(|entry| entry.oid)
+            .collect();
+        let headers = if blob_oids.is_empty() {
+            HashMap::new()
+        } else {
+            self.objects.headers(&blob_oids).await?
+        };
+        let out = tree
+            .entries
+            .into_iter()
+            .map(|entry| {
+                let size = if entry.kind.is_blob_or_link() {
+                    match headers.get(&entry.oid) {
+                        Some(&(ObjectKind::Blob, size)) => size,
+                        _ => 0,
+                    }
+                } else {
+                    0
+                };
+                SizedEntry {
+                    name: entry.name,
+                    oid: entry.oid,
+                    kind: entry.kind,
+                    size,
                 }
-            } else {
-                0
-            };
-            out.push(SizedEntry {
-                name: entry.name,
-                oid: entry.oid,
-                kind: entry.kind,
-                size,
-            });
-        }
+            })
+            .collect();
         Ok(out)
     }
 
@@ -444,6 +424,35 @@ impl GitReadEngine {
         parse_commit(oid, &bytes)
     }
 
+    pub(crate) async fn load_commits_batch(
+        &self,
+        oids: &[Oid],
+    ) -> Result<HashMap<Oid, Commit>, ReadsError> {
+        if oids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let unique = dedup_oids(oids);
+        let raw = self
+            .objects
+            .read_batch(&unique, MAX_METADATA_OBJECT_BYTES)
+            .await?;
+        let mut out = HashMap::with_capacity(unique.len());
+        for oid in unique {
+            let Some((kind, bytes)) = raw.get(&oid) else {
+                return Err(ReadsError::ObjectNotFound(oid));
+            };
+            if *kind != ObjectKind::Commit {
+                return Err(ReadsError::ObjectType {
+                    oid,
+                    expected: ObjectKind::Commit,
+                    actual: *kind,
+                });
+            }
+            out.insert(oid, parse_commit(oid, bytes)?);
+        }
+        Ok(out)
+    }
+
     pub(crate) async fn load_tree(&self, oid: Oid) -> Result<Tree, ReadsError> {
         if oid == oid.format().empty_tree() {
             return Ok(Tree {
@@ -461,6 +470,50 @@ impl GitReadEngine {
             });
         }
         parse_tree(oid, &bytes)
+    }
+
+    pub(crate) async fn load_trees_batch(
+        &self,
+        oids: &[Oid],
+    ) -> Result<HashMap<Oid, Tree>, ReadsError> {
+        if oids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let unique = dedup_oids(oids);
+        let mut out = HashMap::with_capacity(unique.len());
+        let mut to_read = Vec::with_capacity(unique.len());
+        for oid in unique {
+            if oid == oid.format().empty_tree() {
+                out.insert(
+                    oid,
+                    Tree {
+                        entries: Vec::new(),
+                    },
+                );
+            } else {
+                to_read.push(oid);
+            }
+        }
+        if !to_read.is_empty() {
+            let raw = self
+                .objects
+                .read_batch(&to_read, MAX_METADATA_OBJECT_BYTES)
+                .await?;
+            for oid in to_read {
+                let Some((kind, bytes)) = raw.get(&oid) else {
+                    return Err(ReadsError::ObjectNotFound(oid));
+                };
+                if *kind != ObjectKind::Tree {
+                    return Err(ReadsError::ObjectType {
+                        oid,
+                        expected: ObjectKind::Tree,
+                        actual: *kind,
+                    });
+                }
+                out.insert(oid, parse_tree(oid, bytes)?);
+            }
+        }
+        Ok(out)
     }
 
     pub(crate) async fn commit_tree(&self, commit: Oid) -> Result<Oid, ReadsError> {

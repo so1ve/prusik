@@ -12,107 +12,9 @@ pub mod patch;
 pub mod records;
 pub mod refs;
 
-use std::fmt;
-use std::ops::Deref;
+use prusik_types::{RecordCollection, WireError};
 
-use prusik_ports::PortError;
-use prusik_types::{ParseError, RecordCid, RecordCollection, UnixSeconds, WireError};
-
-/// Compact heap-boxed wrapper around [`WireError`] keeping `Result<T,
-/// SocialError>` small on the stack while converting seamlessly to and from
-/// [`WireError`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SocialError(Box<WireError>);
-
-impl SocialError {
-    pub fn new(error: WireError) -> Self {
-        Self(Box::new(error))
-    }
-
-    pub fn into_wire(self) -> WireError {
-        *self.0
-    }
-
-    pub fn invalid_request(message: impl Into<String>) -> Self {
-        Self::new(WireError::invalid_request(message))
-    }
-
-    pub fn forbidden(message: impl Into<String>) -> Self {
-        Self::new(WireError::forbidden(message))
-    }
-
-    pub fn not_found(message: impl Into<String>) -> Self {
-        Self::new(WireError::not_found(message))
-    }
-
-    pub fn conflict(message: impl Into<String>) -> Self {
-        Self::new(WireError::conflict(message))
-    }
-
-    pub fn invalid_swap(
-        uri: impl Into<String>,
-        cid: RecordCid,
-        message: impl Into<String>,
-    ) -> Self {
-        Self::new(WireError::invalid_swap(uri, cid, message))
-    }
-
-    pub fn request_too_large(message: impl Into<String>) -> Self {
-        Self::new(WireError::request_too_large(message))
-    }
-
-    pub fn internal(message: impl Into<String>) -> Self {
-        Self::new(WireError::internal(message))
-    }
-}
-
-impl Deref for SocialError {
-    type Target = WireError;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl AsRef<WireError> for SocialError {
-    fn as_ref(&self) -> &WireError {
-        &self.0
-    }
-}
-
-impl fmt::Display for SocialError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, f)
-    }
-}
-
-impl std::error::Error for SocialError {}
-
-impl From<WireError> for SocialError {
-    fn from(error: WireError) -> Self {
-        Self::new(error)
-    }
-}
-
-impl From<SocialError> for WireError {
-    fn from(error: SocialError) -> Self {
-        *error.0
-    }
-}
-
-impl From<PortError> for SocialError {
-    fn from(error: PortError) -> Self {
-        Self::new(WireError::from(error))
-    }
-}
-
-impl From<ParseError> for SocialError {
-    fn from(error: ParseError) -> Self {
-        Self::new(WireError::from(error))
-    }
-}
-
-pub type SocialResult<T> = Result<T, SocialError>;
+pub type SocialResult<T> = Result<T, WireError>;
 
 // ── Tangled 1.0 collection NSIDs
 // ──────────────────────────────────────────────
@@ -185,22 +87,6 @@ collection_fn!(patch_collection, PATCH_COLLECTION);
 collection_fn!(indexer_allow_collection, INDEXER_ALLOW_COLLECTION);
 collection_fn!(indexer_blocks_collection, INDEXER_BLOCKS_COLLECTION);
 
-/// All 9 repository social collections with version chains (matching
-/// Tangled 1.0 `knot_cobs::social_collections`).
-pub fn social_collections() -> [RecordCollection; 9] {
-    [
-        ticket_collection(),
-        comment_collection(),
-        reaction_collection(),
-        label_def_collection(),
-        patch_collection(),
-        manifest_collection(),
-        artifact_collection(),
-        indexer_allow_collection(),
-        indexer_blocks_collection(),
-    ]
-}
-
 /// Returns `true` when `collection` is one of the 9 Tangled 1.0 social
 /// collections that maintains a `org.tangled.repo.listRecordVersions` chain.
 pub fn is_versioned_social_collection(collection: &str) -> bool {
@@ -218,20 +104,7 @@ pub fn is_versioned_social_collection(collection: &str) -> bool {
     )
 }
 
-/// Formats a [`UnixSeconds`] timestamp as canonical RFC 3339 whole-seconds UTC
-/// (`...Z`).
-pub fn format_created_at(time: UnixSeconds) -> SocialResult<String> {
-    chrono::DateTime::from_timestamp(time.get(), 0)
-        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-        .ok_or_else(|| {
-            SocialError::internal(format!(
-                "timestamp {} is outside the RFC 3339 range",
-                time.get()
-            ))
-        })
-}
-
-pub use acl::{Opening, Permission, SocialAction};
+pub use acl::{Opening, SocialAction};
 pub use blobs::{
     BLOB_CSP, ClaimedBlob, MAX_ARTIFACT_BYTES, MAX_IMAGE_BYTES, MAX_UPLOAD_BYTES, MAX_VIDEO_BYTES,
     MarkupEmbed, OCTET_STREAM, SNIFF_BYTES, blob_object_key, detect_mime, is_html_mime, sniff_mime,
@@ -254,4 +127,4 @@ pub use records::{
     ReactionDraft, ReactionKind, ReactionRecord, StrongRef, TargetBranch, TicketDraft,
     TicketRecord, TicketState, decode_indexer_blocks, is_indexer_read_lxm,
 };
-pub use refs::{RefsRecord, decode_refs_bytes, encode_refs_bytes};
+pub use refs::{RefsRecord, encode_refs_bytes};

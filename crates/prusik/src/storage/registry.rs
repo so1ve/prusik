@@ -6,7 +6,7 @@ use prusik_ports::{
     NotifyRegistration, PortError, RegistryStore, RepoListPage, RepoPatch,
 };
 use prusik_types::{AccountDid, RepoDid, RepoRkey, ServiceDid, UnixSeconds};
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 use super::sqlite_util::{map_sql, open_sqlite, parse_hosted_repo_row, spawn_db};
 use crate::SystemClock;
@@ -94,45 +94,20 @@ fn decode_invite_code_row(row: &Row<'_>) -> Result<InviteCodeRecord, PortError> 
     })
 }
 
-fn purge_and_get_reservation_tx(
-    tx: &Transaction<'_>,
-    repo_did: &RepoDid,
-    now: UnixSeconds,
-) -> Result<Option<KeyReservation>, PortError> {
-    tx.execute(
-        "DELETE FROM key_reservations WHERE expires_at <= ?1",
-        params![now.get()],
-    )
-    .map_err(map_sql)?;
-    let row = tx
-        .query_row(
-            "SELECT repo_did, owner, rkey, signing_key_multibase, expires_at FROM key_reservations WHERE repo_did = ?1",
-            params![repo_did.as_str()],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, i64>(4)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(map_sql)?;
+fn decode_reservation_row(row: &Row<'_>) -> Result<KeyReservation, PortError> {
+    let did_str: String = row.get(0).map_err(map_sql)?;
+    let row_owner: String = row.get(1).map_err(map_sql)?;
+    let rkey_str: String = row.get(2).map_err(map_sql)?;
+    let signing_key_multibase: String = row.get(3).map_err(map_sql)?;
+    let expires_at: i64 = row.get(4).map_err(map_sql)?;
 
-    row.map(
-        |(did_str, row_owner, rkey_str, signing_key_multibase, expires_at)| {
-            Ok(KeyReservation {
-                repo_did: RepoDid::new(did_str).map_err(|e| PortError::Corrupt(e.to_string()))?,
-                owner: AccountDid::new(row_owner).map_err(|e| PortError::Corrupt(e.to_string()))?,
-                rkey: RepoRkey::new(rkey_str).map_err(|e| PortError::Corrupt(e.to_string()))?,
-                signing_key_multibase,
-                expires_at: UnixSeconds::new(expires_at),
-            })
-        },
-    )
-    .transpose()
+    Ok(KeyReservation {
+        repo_did: RepoDid::new(did_str).map_err(|e| PortError::Corrupt(e.to_string()))?,
+        owner: AccountDid::new(row_owner).map_err(|e| PortError::Corrupt(e.to_string()))?,
+        rkey: RepoRkey::new(rkey_str).map_err(|e| PortError::Corrupt(e.to_string()))?,
+        signing_key_multibase,
+        expires_at: UnixSeconds::new(expires_at),
+    })
 }
 
 impl RegistryStore for SqliteRegistryStore {
@@ -376,31 +351,23 @@ impl RegistryStore for SqliteRegistryStore {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql)?;
-            let Some(mut record) = tx
+            let Some(record) = tx
                 .query_row(
-                    "SELECT code, created_by, created_at, expires_at, max_uses, uses, revoked FROM invite_codes WHERE code = ?1",
-                    params![&code],
+                    "UPDATE invite_codes SET uses = uses + 1 \
+                     WHERE code = ?1 AND revoked = 0 AND uses < max_uses \
+                       AND (expires_at IS NULL OR expires_at > ?2) \
+                     RETURNING code, created_by, created_at, expires_at, max_uses, uses, revoked",
+                    params![&code, now.get()],
                     |row| Ok(decode_invite_code_row(row)),
                 )
                 .optional()
                 .map_err(map_sql)?
                 .transpose()?
             else {
-                return Err(PortError::NotFound("invite code not found".into()));
-            };
-            let expired = record.expires_at.is_some_and(|exp| exp.get() <= now.get());
-            if record.revoked || expired || record.uses >= record.max_uses {
                 return Err(PortError::NotFound(
-                    "invite code expired, revoked, or exhausted".into(),
+                    "invite code not found, expired, revoked, or exhausted".into(),
                 ));
-            }
-
-            record.uses = record.uses.saturating_add(1);
-            tx.execute(
-                "UPDATE invite_codes SET uses = ?1 WHERE code = ?2",
-                params![i64::from(record.uses), &record.code],
-            )
-            .map_err(map_sql)?;
+            };
             tx.execute(
                 "INSERT OR IGNORE INTO members (did, invited_by, created_at) VALUES (?1, ?2, ?3)",
                 params![redeemed_by.as_str(), record.created_by.as_str(), now.get()],
@@ -409,26 +376,6 @@ impl RegistryStore for SqliteRegistryStore {
             tx.commit().map_err(map_sql)?;
 
             Ok(record)
-        })
-    }
-
-    fn list_invite_codes<'a>(&'a self) -> BoxFuture<'a, Result<Vec<InviteCodeRecord>, PortError>> {
-        self.with_db(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT code, created_by, created_at, expires_at, max_uses, uses, revoked \
-                     FROM invite_codes ORDER BY created_at DESC, code ASC",
-                )
-                .map_err(map_sql)?;
-            let rows = stmt
-                .query_map([], |row| Ok(decode_invite_code_row(row)))
-                .map_err(map_sql)?;
-            let mut out = Vec::new();
-            for item in rows {
-                out.push(item.map_err(map_sql)??);
-            }
-
-            Ok(out)
         })
     }
 
@@ -470,40 +417,6 @@ impl RegistryStore for SqliteRegistryStore {
         })
     }
 
-    fn list_members<'a>(&'a self) -> BoxFuture<'a, Result<Vec<MemberRecord>, PortError>> {
-        self.with_db(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT did, invited_by, created_at FROM members ORDER BY created_at ASC, did ASC",
-                )
-                .map_err(map_sql)?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                })
-                .map_err(map_sql)?;
-            let mut out = Vec::new();
-            for item in rows {
-                let (did, invited_by, created_at) = item.map_err(map_sql)?;
-                let invited_by = invited_by
-                    .map(AccountDid::new)
-                    .transpose()
-                    .map_err(|e| PortError::Corrupt(e.to_string()))?;
-                out.push(MemberRecord {
-                    did: AccountDid::new(did).map_err(|e| PortError::Corrupt(e.to_string()))?,
-                    invited_by,
-                    created_at: UnixSeconds::new(created_at),
-                });
-            }
-
-            Ok(out)
-        })
-    }
-
     fn block_account<'a>(&'a self, record: BlockRecord) -> BoxFuture<'a, Result<(), PortError>> {
         self.with_db(move |conn| {
             conn.execute(
@@ -542,36 +455,6 @@ impl RegistryStore for SqliteRegistryStore {
                 |row| row.get(0),
             )
             .map_err(map_sql)
-        })
-    }
-
-    fn list_blocked<'a>(&'a self) -> BoxFuture<'a, Result<Vec<BlockRecord>, PortError>> {
-        self.with_db(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT did, reason, created_at FROM blocked_accounts ORDER BY created_at DESC, did ASC",
-                )
-                .map_err(map_sql)?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                })
-                .map_err(map_sql)?;
-            let mut out = Vec::new();
-            for item in rows {
-                let (did, reason, created_at) = item.map_err(map_sql)?;
-                out.push(BlockRecord {
-                    did: AccountDid::new(did).map_err(|e| PortError::Corrupt(e.to_string()))?,
-                    reason,
-                    created_at: UnixSeconds::new(created_at),
-                });
-            }
-
-            Ok(out)
         })
     }
 
@@ -631,24 +514,16 @@ impl RegistryStore for SqliteRegistryStore {
         let repo_did = repo_did.clone();
         let owner = owner.clone();
         self.with_db(move |conn| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(map_sql)?;
-            let reservation = purge_and_get_reservation_tx(&tx, &repo_did, now)?;
-            let taken = match reservation {
-                Some(res) if res.owner == owner => {
-                    tx.execute(
-                        "DELETE FROM key_reservations WHERE repo_did = ?1",
-                        params![repo_did.as_str()],
-                    )
-                    .map_err(map_sql)?;
-                    Some(res)
-                }
-                _ => None,
-            };
-            tx.commit().map_err(map_sql)?;
-
-            Ok(taken)
+            conn.query_row(
+                "DELETE FROM key_reservations \
+                 WHERE repo_did = ?1 AND owner = ?2 AND expires_at > ?3 \
+                 RETURNING repo_did, owner, rkey, signing_key_multibase, expires_at",
+                params![repo_did.as_str(), owner.as_str(), now.get()],
+                |row| Ok(decode_reservation_row(row)),
+            )
+            .optional()
+            .map_err(map_sql)?
+            .transpose()
         })
     }
 
@@ -659,13 +534,15 @@ impl RegistryStore for SqliteRegistryStore {
     ) -> BoxFuture<'a, Result<Option<KeyReservation>, PortError>> {
         let repo_did = repo_did.clone();
         self.with_db(move |conn| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(map_sql)?;
-            let reservation = purge_and_get_reservation_tx(&tx, &repo_did, now)?;
-            tx.commit().map_err(map_sql)?;
-
-            Ok(reservation)
+            conn.query_row(
+                "SELECT repo_did, owner, rkey, signing_key_multibase, expires_at \
+                 FROM key_reservations WHERE repo_did = ?1 AND expires_at > ?2",
+                params![repo_did.as_str(), now.get()],
+                |row| Ok(decode_reservation_row(row)),
+            )
+            .optional()
+            .map_err(map_sql)?
+            .transpose()
         })
     }
 
@@ -674,36 +551,27 @@ impl RegistryStore for SqliteRegistryStore {
         registration: NotifyRegistration,
     ) -> BoxFuture<'a, Result<bool, PortError>> {
         self.with_db(move |conn| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(map_sql)?;
-            let existing: Option<Option<String>> = tx
+            let changed: Option<i64> = conn
                 .query_row(
-                    "SELECT token_hash FROM notify_targets WHERE service = ?1 AND endpoint = ?2",
-                    params![registration.service.as_str(), &registration.endpoint],
+                    "INSERT INTO notify_targets (service, endpoint, token_hash, registered_at) \
+                     VALUES (?1, ?2, ?3, ?4) \
+                     ON CONFLICT(service, endpoint) DO UPDATE SET \
+                       token_hash = excluded.token_hash, \
+                       registered_at = excluded.registered_at \
+                     WHERE notify_targets.token_hash IS NOT excluded.token_hash \
+                     RETURNING 1",
+                    params![
+                        registration.service.as_str(),
+                        &registration.endpoint,
+                        registration.token_hash.as_deref(),
+                        registration.registered_at.get(),
+                    ],
                     |row| row.get(0),
                 )
                 .optional()
                 .map_err(map_sql)?;
-            if let Some(prev_hash) = existing
-                && prev_hash == registration.token_hash
-            {
-                tx.commit().map_err(map_sql)?;
-                return Ok(false);
-            }
-            tx.execute(
-                "INSERT OR REPLACE INTO notify_targets (service, endpoint, token_hash, registered_at) VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    registration.service.as_str(),
-                    &registration.endpoint,
-                    registration.token_hash.as_deref(),
-                    registration.registered_at.get(),
-                ],
-            )
-            .map_err(map_sql)?;
-            tx.commit().map_err(map_sql)?;
 
-            Ok(true)
+            Ok(changed.is_some())
         })
     }
 
@@ -811,42 +679,16 @@ impl RegistryStore for SqliteRegistryStore {
             }
 
             let init_v = initial_floor.max(min_floor).max(1);
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(map_sql)?;
-            let row: Option<i64> = tx
+            let out: i64 = conn
                 .query_row(
-                    "SELECT version FROM knot_lease_version WHERE id = 1",
-                    [],
+                    "INSERT INTO knot_lease_version (id, version) VALUES (1, ?1) \
+                     ON CONFLICT(id) DO UPDATE SET version = MAX(1, knot_lease_version.version, ?2) \
+                     RETURNING version",
+                    params![init_v as i64, min_floor as i64],
                     |row| row.get(0),
                 )
-                .optional()
                 .map_err(map_sql)?;
-            let out = match row {
-                None => {
-                    tx.execute(
-                        "INSERT INTO knot_lease_version (id, version) VALUES (1, ?1)",
-                        params![init_v as i64],
-                    )
-                    .map_err(map_sql)?;
-                    init_v
-                }
-                Some(raw) => {
-                    let current = raw.max(1) as u64;
-                    if current < min_floor {
-                        tx.execute(
-                            "UPDATE knot_lease_version SET version = ?1 WHERE id = 1",
-                            params![min_floor as i64],
-                        )
-                        .map_err(map_sql)?;
-                        min_floor
-                    } else {
-                        current
-                    }
-                }
-            };
-            tx.commit().map_err(map_sql)?;
-            Ok(out)
+            Ok(out.max(1) as u64)
         })
     }
 
@@ -856,28 +698,16 @@ impl RegistryStore for SqliteRegistryStore {
     ) -> BoxFuture<'a, Result<u64, PortError>> {
         self.with_db(move |conn| {
             let floor = min_version.max(1);
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(map_sql)?;
-            let current: u64 = tx
+            let next: i64 = conn
                 .query_row(
-                    "SELECT version FROM knot_lease_version WHERE id = 1",
-                    [],
-                    |row| row.get::<_, i64>(0),
+                    "INSERT INTO knot_lease_version (id, version) VALUES (1, ?1) \
+                     ON CONFLICT(id) DO UPDATE SET version = MAX(MAX(0, knot_lease_version.version) + 1, excluded.version) \
+                     RETURNING version",
+                    params![floor as i64],
+                    |row| row.get(0),
                 )
-                .optional()
-                .map_err(map_sql)?
-                .map(|v| v.max(0) as u64)
-                .unwrap_or(0);
-            let next = current.saturating_add(1).max(floor);
-            tx.execute(
-                "INSERT INTO knot_lease_version (id, version) VALUES (1, ?1) \
-                 ON CONFLICT(id) DO UPDATE SET version = excluded.version",
-                params![next as i64],
-            )
-            .map_err(map_sql)?;
-            tx.commit().map_err(map_sql)?;
-            Ok(next)
+                .map_err(map_sql)?;
+            Ok(next.max(1) as u64)
         })
     }
 }
@@ -1020,7 +850,6 @@ mod tests {
             revoked: false,
         };
         reg.create_invite_code(invite.clone()).await.unwrap();
-        assert_eq!(reg.list_invite_codes().await.unwrap().len(), 1);
 
         // Expired check before redemption.
         assert!(matches!(
@@ -1050,7 +879,7 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(reg.list_members().await.unwrap().len(), 2);
+        assert!(reg.is_member(&bob).await.unwrap());
         reg.remove_member(&bob).await.unwrap();
         assert!(!reg.is_member(&bob).await.unwrap());
 
@@ -1063,7 +892,6 @@ mod tests {
         .await
         .unwrap();
         assert!(reg.is_blocked(&bob).await.unwrap());
-        assert_eq!(reg.list_blocked().await.unwrap().len(), 1);
         reg.unblock_account(&bob).await.unwrap();
         assert!(!reg.is_blocked(&bob).await.unwrap());
 
@@ -1202,5 +1030,52 @@ mod tests {
         let reopened = SqliteRegistryStore::open(dir.path()).unwrap();
         assert_eq!(reopened.current_lease_version(0, 1).await.unwrap(), v_jump);
         assert_eq!(reopened.advance_lease_version(1).await.unwrap(), v_jump + 1);
+    }
+
+    #[tokio::test]
+    async fn registry_live_v1_to_v2_migration_preserves_repos_and_enables_lease_version() {
+        use crate::storage::sqlite_util::apply_migrations;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("registry.sqlite");
+        let existing = mk_repo("did:plc:v1regrepo", "did:plc:alice", "legacy", "Legacy");
+
+        // Seed a v1-only registry database (`0001_init.sql` only).
+        {
+            let mut conn = Connection::open(&db_path).unwrap();
+            apply_migrations(&mut conn, &[REGISTRY_MIGRATIONS[0]]).unwrap();
+            conn.execute(
+                "INSERT INTO repos (did, owner, rkey, name, object_format, visibility, contribution_policy, default_branch, description, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, 'sha1', 'public', 'anyone', 'main', NULL, 1000)",
+                params![
+                    existing.did.as_str(),
+                    existing.owner.as_str(),
+                    existing.rkey.as_str(),
+                    existing.name.as_str(),
+                ],
+            )
+            .unwrap();
+        }
+
+        // Opening via `SqliteRegistryStore::open` upgrades v1 -> v2 in place.
+        let reg = SqliteRegistryStore::open(dir.path()).unwrap();
+        let loaded = reg.get_repo(&existing.did).await.unwrap().unwrap();
+        assert_eq!(loaded.name, existing.name);
+
+        let v1 = reg.current_lease_version(0, 42).await.unwrap();
+        assert_eq!(v1, 42);
+        assert_eq!(reg.advance_lease_version(1).await.unwrap(), 43);
+
+        let conn = Connection::open(&db_path).unwrap();
+        let versions: Vec<i64> = {
+            let mut stmt = conn
+                .prepare("SELECT version FROM _schema_migrations ORDER BY version ASC")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert_eq!(versions, vec![1, 2]);
     }
 }

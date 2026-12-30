@@ -14,7 +14,7 @@ pub struct FirehoseFrame {
     pub bytes: Bytes,
 }
 
-/// Global public ATProto Firehose sequencer and subscriber broadcast hub.
+/// Global public ATProto Firehose publish sink.
 ///
 /// Private repositories must never call [`FirehoseHub::deliver_public_frame`].
 pub trait FirehoseHub: MaybeSend + 'static {
@@ -28,7 +28,15 @@ pub trait FirehoseHub: MaybeSend + 'static {
         rev: &'a Tid,
         frame: Bytes,
     ) -> BoxFuture<'a, Result<i64, PortError>>;
+}
 
+/// Read/replay side of a public ATProto Firehose hub, consumed by native
+/// `com.atproto.sync.subscribeRepos` WebSocket servers.
+///
+/// Separated from [`FirehoseHub`] so write-only publishers (such as Cloudflare
+/// Workers WASM calling `FirehoseDO`) do not need to implement or route replay
+/// RPCs.
+pub trait FirehoseReplay: FirehoseHub {
     fn latest_seq<'a>(&'a self) -> BoxFuture<'a, Result<i64, PortError>>;
 
     fn oldest_seq<'a>(&'a self) -> BoxFuture<'a, Result<Option<i64>, PortError>>;

@@ -1,44 +1,44 @@
 //! Git Smart HTTP endpoints (`info/refs`, `git-upload-pack`,
 //! `git-receive-pack`, `git-upload-archive`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::future::Future;
 
 use bytes::Bytes;
 use http::{Method, StatusCode, header};
-use prusik_atrepo::{PushEventEdit, push_event_frame};
 use prusik_git::{
-    MAX_PKT_DATA, PackBuildRequest, PackObjectReader, PktLine, RefStatus, SidebandChannel,
-    UploadPackRequest, V2FetchResponseOpts, advertise_receive_pack, advertise_upload_pack_v1,
-    advertise_upload_pack_v2, build_pack, format_ls_refs_response, format_object_info_response,
-    format_receive_pack_report, format_v1_upload_pack_acks_only, format_v1_upload_pack_response,
-    format_v2_error, format_v2_fetch_acks_only, format_v2_fetch_response, gunzip_bounded,
-    ingest_pack, is_protocol_v2, pack_object_key, parse_pkt_lines, parse_receive_pack_request,
-    parse_upload_pack_request, should_compact, truncate_utf8, write_band_chunks, write_flush,
-    write_line_truncated,
+    DEFAULT_INLINE_PACK_THRESHOLD_BYTES, MAX_PKT_DATA, PackBuildRequest, PackObjectReader, PktLine,
+    RefStatus, SidebandChannel, UploadPackRequest, V2FetchResponseOpts, advertise_receive_pack,
+    advertise_upload_pack_v1, advertise_upload_pack_v2, build_pack, format_ls_refs_response,
+    format_object_info_response, format_receive_pack_report, format_v1_upload_pack_acks_only,
+    format_v1_upload_pack_response, format_v2_error, format_v2_fetch_acks_only,
+    format_v2_fetch_response, gunzip_bounded, ingest_pack, is_protocol_v2, pack_object_key,
+    parse_pkt_lines, parse_receive_pack_request, parse_upload_pack_request, should_compact,
+    truncate_utf8, write_band_chunks, write_flush, write_line_truncated,
 };
 use prusik_ports::{
     CommitRow, HeavyIngestRequest, OffloadedReceivePackResult, PackLocation, PackMeta, PackState,
-    PortError, PreparedPackSummary, PushCommitTx, PutOptions, ReceivePackCaps, RecordWrite,
-    RecordWriteKind, RefSnapshot, RefUpdate, SwapCondition,
+    PortError, PreparedPackSummary, PutOptions, ReceivePackCaps, RefSnapshot, RefUpdate,
 };
 use prusik_reads::{ArchiveFormat, GetArchiveParams};
-use prusik_social::{RefsRecord, git_refs_collection};
 use prusik_types::{
-    AccountDid, ObjectFormat, Oid, PackLimits, RecordRkey, RefName, RepoDid, Visibility, WireError,
+    AccountDid, ObjectFormat, ObjectKind, Oid, PackLimits, RefName, RepoDid, WireError,
 };
 use serde::{Deserialize, Serialize};
 
 use super::compute::classify_receive_commands;
+use crate::atproto::commit::RefsPushCommit;
 use crate::auth::{ResolvedGitTarget, TransferAuth, TransferSurface};
 use crate::http_types::{
-    CoreError, CoreRequest, CoreResponse, CoreResult, apply_git_no_cache_headers,
-    decode_path_segment, finalize_response,
+    CoreError, CoreRequest, CoreResponse, CoreResult, apply_git_no_cache_headers, finalize_response,
 };
 use crate::repo::lifecycle::apply_ref_updates_preview;
+use crate::router::{GitLfsRoute, parse_git_lfs_route};
 use crate::{KnotService, RuntimeProfile};
 
 const MAX_UPLOAD_PACK_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WASM_OFFLOAD_DECODE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_TAG_PEEL_DEPTH: usize = 16;
 
 /// Plan returned by [`KnotService::prepare_streaming_receive_pack`] after
 /// authenticating the pusher, resolving the target repository, and staging a
@@ -50,7 +50,16 @@ pub struct StreamingReceivePackPlan {
     pub object_format: ObjectFormat,
     pub snapshot_key: String,
     pub limits: PackLimits,
-    pub max_body_bytes: u64,
+}
+
+/// Bundled push artifacts passed into the single-exit receive-pack commit
+/// pipeline.
+struct PreparedPush {
+    ref_updates: Vec<RefUpdate>,
+    statuses: Vec<RefStatus>,
+    pack: Option<PackMeta>,
+    objects: Vec<PackLocation>,
+    commits: Vec<CommitRow>,
 }
 
 fn receive_pack_report_response(
@@ -108,6 +117,42 @@ fn decode_git_request_body(req: &CoreRequest, limit: usize) -> CoreResult<Bytes>
     }
 }
 
+fn parse_tag_target_oid(bytes: &[u8], format: ObjectFormat) -> Option<Oid> {
+    let rest = bytes.strip_prefix(b"object ")?;
+    let newline = rest.iter().position(|&b| b == b'\n')?;
+    let hex = std::str::from_utf8(&rest[..newline]).ok()?;
+    let oid = Oid::from_hex(hex).ok()?;
+    (oid.format() == format).then_some(oid)
+}
+
+fn check_receive_pack_preconditions(
+    caps: &ReceivePackCaps,
+    statuses: Vec<RefStatus>,
+    valid_updates_empty: bool,
+    had_rejected_command: bool,
+    unpack_error: Option<&str>,
+) -> Result<Vec<RefStatus>, CoreResponse> {
+    if let Some(err_msg) = unpack_error {
+        let fail_statuses = mark_ok_statuses_ng(statuses, "unpack failed");
+        return Err(receive_pack_report_response(
+            Err(err_msg),
+            &fail_statuses,
+            caps,
+        ));
+    }
+
+    if caps.atomic && had_rejected_command {
+        let atomic_statuses = mark_ok_statuses_ng(statuses, "atomic push failed");
+        return Err(receive_pack_report_response(Ok(()), &atomic_statuses, caps));
+    }
+
+    if valid_updates_empty {
+        return Err(receive_pack_report_response(Ok(()), &statuses, caps));
+    }
+
+    Ok(statuses)
+}
+
 impl KnotService {
     pub(crate) fn make_active_pack_meta(
         &self,
@@ -137,19 +182,29 @@ impl KnotService {
         if required_targets.is_empty() {
             return Ok(statuses);
         }
-        match self.meta.lookup_objects(repo_did, required_targets).await {
-            Ok(found) if found.iter().all(Option::is_some) => Ok(statuses),
-            _ => {
-                let fail_statuses: Vec<RefStatus> = statuses
-                    .into_iter()
-                    .map(|s| RefStatus::ng(s.ref_name, "missing target object"))
-                    .collect();
-                Err(receive_pack_report_response(
-                    Err("missing object"),
-                    &fail_statuses,
-                    caps,
-                ))
+        let all_present = match self
+            .meta
+            .lookup_objects(repo_did, required_targets, 0)
+            .await
+        {
+            Ok(found) => {
+                let present: HashSet<Oid> = found.into_iter().map(|loc| loc.oid).collect();
+                required_targets.iter().all(|oid| present.contains(oid))
             }
+            Err(_) => false,
+        };
+        if all_present {
+            Ok(statuses)
+        } else {
+            let fail_statuses: Vec<RefStatus> = statuses
+                .into_iter()
+                .map(|s| RefStatus::ng(s.ref_name, "missing target object"))
+                .collect();
+            Err(receive_pack_report_response(
+                Err("missing object"),
+                &fail_statuses,
+                caps,
+            ))
         }
     }
 
@@ -158,13 +213,67 @@ impl KnotService {
         reader: &PackObjectReader,
         refs: &RefSnapshot,
     ) -> BTreeMap<RefName, Oid> {
+        let tag_refs: Vec<(RefName, Oid)> = refs
+            .refs
+            .iter()
+            .filter(|(name, _)| name.is_tag())
+            .map(|(name, &oid)| (name.clone(), oid))
+            .collect();
+        if tag_refs.is_empty() {
+            return BTreeMap::new();
+        }
+
+        let initial_oids: Vec<Oid> = tag_refs.iter().map(|(_, oid)| *oid).collect();
+        let Ok(initial_headers) = reader.headers(&initial_oids).await else {
+            return BTreeMap::new();
+        };
+        let mut active: Vec<(RefName, Oid)> = tag_refs
+            .into_iter()
+            .filter(|(_, oid)| {
+                initial_headers
+                    .get(oid)
+                    .is_some_and(|&(kind, _)| kind == ObjectKind::Tag)
+            })
+            .collect();
+
         let mut peeled = BTreeMap::new();
-        for (name, &oid) in &refs.refs {
-            if name.is_tag()
-                && let Ok(Some(target)) = reader.peel_tag(oid).await
-            {
-                peeled.insert(name.clone(), target);
+        for _ in 0..MAX_TAG_PEEL_DEPTH {
+            if active.is_empty() {
+                break;
             }
+            let tag_oids: Vec<Oid> = active.iter().map(|(_, oid)| *oid).collect();
+            let Ok(objs) = reader.read_batch(&tag_oids).await else {
+                break;
+            };
+
+            let mut stepped = Vec::with_capacity(active.len());
+            for (name, cur_oid) in active {
+                if let Some((ObjectKind::Tag, bytes)) = objs.get(&cur_oid)
+                    && let Some(target) = parse_tag_target_oid(bytes, reader.format())
+                {
+                    stepped.push((name, target));
+                }
+            }
+            if stepped.is_empty() {
+                break;
+            }
+
+            let target_oids: Vec<Oid> = stepped.iter().map(|(_, oid)| *oid).collect();
+            let Ok(target_headers) = reader.headers(&target_oids).await else {
+                break;
+            };
+
+            let mut next_active = Vec::new();
+            for (name, target) in stepped {
+                match target_headers.get(&target) {
+                    Some(&(ObjectKind::Tag, _)) => next_active.push((name, target)),
+                    Some(_) => {
+                        peeled.insert(name, target);
+                    }
+                    None => {}
+                }
+            }
+            active = next_active;
         }
         peeled
     }
@@ -267,22 +376,22 @@ impl KnotService {
                 format_ls_refs_response(&ls_req, &refs, &peeled)
             }
             UploadPackRequest::V2ObjectInfo(info_req) => {
-                let mut entries = Vec::with_capacity(info_req.oids.len());
-                for oid in &info_req.oids {
-                    match reader.header(oid).await {
-                        Ok(Some((kind, size))) => entries.push((*oid, kind, size)),
-                        Ok(None) => {}
-                        Err(err) => {
-                            tracing::warn!(
-                                repo = %target.repo.did,
-                                oid = %oid,
-                                error = %err,
-                                "failed to read object header for v2 object-info"
-                            );
-                            return CoreResponse::wire_error(&WireError::from(err));
-                        }
+                let headers = match reader.headers(&info_req.oids).await {
+                    Ok(h) => h,
+                    Err(err) => {
+                        tracing::warn!(
+                            repo = %target.repo.did,
+                            error = %err,
+                            "failed to read object headers for v2 object-info"
+                        );
+                        return CoreResponse::wire_error(&WireError::from(err));
                     }
-                }
+                };
+                let entries: Vec<_> = info_req
+                    .oids
+                    .iter()
+                    .filter_map(|oid| headers.get(oid).map(|&(kind, size)| (*oid, kind, size)))
+                    .collect();
                 format_object_info_response(&info_req, &entries)
             }
             UploadPackRequest::V2Fetch(fetch_req) => {
@@ -358,7 +467,7 @@ impl KnotService {
         if haves.is_empty() {
             return Vec::new();
         }
-        let locs = match self.meta.lookup_objects(reader.repo(), haves).await {
+        let locs = match reader.lookup_locations(haves).await {
             Ok(locs) => locs,
             Err(err) => {
                 tracing::warn!(
@@ -400,30 +509,20 @@ impl KnotService {
         &self,
         req: &CoreRequest,
     ) -> Result<(ResolvedGitTarget, AccountDid), CoreResponse> {
-        let trimmed = req.path.trim_start_matches('/');
-        let raw_segments: Vec<&str> = trimmed.split('/').collect();
-        let mut segments = Vec::with_capacity(raw_segments.len());
-        for seg in raw_segments {
-            match decode_path_segment(seg) {
-                Ok(decoded) => segments.push(decoded),
-                Err(err) => return Err(CoreResponse::core_error(err)),
-            }
-        }
-        let segs: Vec<&str> = segments.iter().map(String::as_str).collect();
-        let (seg1, seg2) = match segs.as_slice() {
-            [s1, "git-receive-pack"] => (*s1, None),
-            [s1, s2, "git-receive-pack"] => (*s1, Some(*s2)),
-            _ => {
+        let (seg1, seg2) = match parse_git_lfs_route(&req.path) {
+            Ok(Some(GitLfsRoute::ReceivePack { seg1, seg2 })) => (seg1, seg2),
+            Ok(_) => {
                 return Err(CoreResponse::wire_error(&WireError::not_found(
                     "route not found",
                 )));
             }
+            Err(err) => return Err(CoreResponse::core_error(err)),
         };
         if req.method != Method::POST {
             return Err(CoreResponse::empty(StatusCode::METHOD_NOT_ALLOWED));
         }
 
-        let target = match self.resolve_git_route_repo(seg1, seg2).await {
+        let target = match self.resolve_git_route_repo(&seg1, seg2.as_deref()).await {
             Ok(t) => t,
             Err(err) => {
                 if !req.has_authorization() {
@@ -467,15 +566,14 @@ impl KnotService {
             object_format: target.repo.object_format,
             snapshot_key,
             limits,
-            max_body_bytes: limits.max_pack_bytes,
         })
     }
 
-    /// Re-verifies push authorization, ref ACLs, and storage quota for an
-    /// offloaded streaming `git-receive-pack` result, commits [`PushCommitTx`]
-    /// atomically into authoritative `self.meta` (plus ATProto `#commit`,
-    /// `pushEvent`, outbox/Firehose, and storage usage accounting), and returns
-    /// the standard `application/x-git-receive-pack-result` [`CoreResponse`].
+    /// Re-verifies push authorization and storage quota for an offloaded
+    /// streaming `git-receive-pack` result, commits `PushCommitTx` atomically
+    /// into authoritative `self.meta` (plus ATProto `#commit`, `pushEvent`,
+    /// outbox/Firehose, and storage usage accounting), and returns the standard
+    /// `application/x-git-receive-pack-result` [`CoreResponse`].
     pub async fn commit_streaming_receive_pack(
         &self,
         req: CoreRequest,
@@ -512,42 +610,26 @@ impl KnotService {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn check_receive_pack_preconditions(
+    /// Executes `f`, cleaning up any uncommitted remote pack object on any
+    /// `Err(CoreResponse)` exit in one single place.
+    async fn run_with_pack_cleanup<F, Fut>(
         &self,
         repo_did: &RepoDid,
-        caps: &ReceivePackCaps,
-        statuses: Vec<RefStatus>,
-        valid_updates_empty: bool,
-        had_rejected_command: bool,
-        unpack_error: Option<&str>,
         remote_pack_cleanup: Option<(String, String)>,
-    ) -> Result<Vec<RefStatus>, CoreResponse> {
-        if let Some(err_msg) = unpack_error {
-            self.cleanup_uncommitted_pack_best_effort(repo_did, remote_pack_cleanup)
-                .await;
-            let fail_statuses = mark_ok_statuses_ng(statuses, "unpack failed");
-            return Err(receive_pack_report_response(
-                Err(err_msg),
-                &fail_statuses,
-                caps,
-            ));
+        f: F,
+    ) -> CoreResponse
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<CoreResponse, CoreResponse>>,
+    {
+        match f().await {
+            Ok(resp) => resp,
+            Err(resp) => {
+                self.cleanup_uncommitted_pack_best_effort(repo_did, remote_pack_cleanup)
+                    .await;
+                resp
+            }
         }
-
-        if caps.atomic && had_rejected_command {
-            self.cleanup_uncommitted_pack_best_effort(repo_did, remote_pack_cleanup)
-                .await;
-            let atomic_statuses = mark_ok_statuses_ng(statuses, "atomic push failed");
-            return Err(receive_pack_report_response(Ok(()), &atomic_statuses, caps));
-        }
-
-        if valid_updates_empty {
-            self.cleanup_uncommitted_pack_best_effort(repo_did, remote_pack_cleanup)
-                .await;
-            return Err(receive_pack_report_response(Ok(()), &statuses, caps));
-        }
-
-        Ok(statuses)
     }
 
     async fn prepare_offloaded_pack_for_commit(
@@ -555,21 +637,10 @@ impl KnotService {
         repo: &prusik_ports::HostedRepo,
         summary: PreparedPackSummary,
         already_checked_bytes: u64,
-    ) -> Result<
-        (
-            PackMeta,
-            Vec<PackLocation>,
-            Vec<CommitRow>,
-            Option<(String, String)>,
-        ),
-        CoreResponse,
-    > {
-        let remote_cleanup = canonical_remote_pack_cleanup(&repo.did, &summary);
+    ) -> Result<(PackMeta, Vec<PackLocation>, Vec<CommitRow>), CoreResponse> {
         if summary.byte_size > already_checked_bytes
             && let Err(err) = self.enforce_storage_quota(repo, summary.byte_size).await
         {
-            self.cleanup_uncommitted_pack_best_effort(&repo.did, remote_cleanup)
-                .await;
             return Err(CoreResponse::core_error(err));
         }
         let meta = self.make_active_pack_meta(
@@ -578,7 +649,7 @@ impl KnotService {
             summary.object_count,
             None,
         );
-        Ok((meta, summary.objects, summary.commits, remote_cleanup))
+        Ok((meta, summary.objects, summary.commits))
     }
 
     async fn commit_streaming_receive_pack_inner(
@@ -591,183 +662,107 @@ impl KnotService {
             Err(resp) => return resp,
         };
 
-        let expected_pack_cleanup = result
+        let remote_pack_cleanup = result
             .pack
             .as_ref()
             .and_then(|summary| canonical_remote_pack_cleanup(&target.repo.did, summary));
 
-        let caps = &result.caps;
-        let mut statuses = Vec::with_capacity(
-            result
-                .rejected_commands
-                .len()
-                .saturating_add(result.ref_updates.len()),
-        );
-        let mut valid_updates = Vec::with_capacity(result.ref_updates.len());
-        let mut required_targets = Vec::new();
-        let mut had_rejected_command = false;
-
-        for rej in &result.rejected_commands {
-            had_rejected_command = true;
-            statuses.push(RefStatus::ng(&rej.raw_ref, &rej.reason));
-        }
-
-        for upd in result.ref_updates {
-            if upd.name.is_reserved() {
-                had_rejected_command = true;
-                statuses.push(RefStatus::ng(
-                    upd.name.as_str(),
-                    "ref namespace is reserved by knot",
-                ));
-                continue;
+        self.run_with_pack_cleanup(&target.repo.did, remote_pack_cleanup, || async {
+            let caps = &result.caps;
+            let mut statuses = Vec::with_capacity(
+                result
+                    .rejected_commands
+                    .len()
+                    .saturating_add(result.ref_updates.len()),
+            );
+            for rej in &result.rejected_commands {
+                statuses.push(RefStatus::ng(&rej.raw_ref, &rej.reason));
             }
-            let format_mismatch = upd
-                .transition
-                .old_oid()
-                .is_some_and(|oid| oid.format() != target.repo.object_format)
-                || upd
-                    .transition
-                    .new_oid()
-                    .is_some_and(|oid| oid.format() != target.repo.object_format);
-            if format_mismatch {
-                had_rejected_command = true;
-                statuses.push(RefStatus::ng(upd.name.as_str(), "mismatched object format"));
-                continue;
+            let mut required_targets = Vec::new();
+            for upd in &result.ref_updates {
+                if let Some(new_oid) = upd.transition.new_oid() {
+                    required_targets.push(new_oid);
+                }
+                statuses.push(RefStatus::ok(upd.name.as_str()));
             }
-            if let Some(new_oid) = upd.transition.new_oid() {
-                required_targets.push(new_oid);
-            }
-            statuses.push(RefStatus::ok(upd.name.as_str()));
-            valid_updates.push(upd);
-        }
+            let had_rejected_command = !result.rejected_commands.is_empty();
 
-        let mut statuses = match self
-            .check_receive_pack_preconditions(
-                &target.repo.did,
+            let mut statuses = check_receive_pack_preconditions(
                 caps,
                 statuses,
-                valid_updates.is_empty(),
+                result.ref_updates.is_empty(),
                 had_rejected_command,
                 result.unpack_error.as_deref(),
-                expected_pack_cleanup,
-            )
-            .await
-        {
-            Ok(s) => s,
-            Err(resp) => return resp,
-        };
+            )?;
 
-        let (pack_meta, pack_objects, pack_commits, remote_pack_cleanup) = if let Some(summary) =
-            result.pack
-        {
-            match self
-                .prepare_offloaded_pack_for_commit(&target.repo, summary, 0)
-                .await
-            {
-                Ok((meta, objects, commits, cleanup)) => (Some(meta), objects, commits, cleanup),
-                Err(resp) => return resp,
-            }
-        } else {
-            statuses = match self
-                .verify_required_targets_exist(&target.repo.did, &required_targets, statuses, caps)
-                .await
-            {
-                Ok(s) => s,
-                Err(resp) => return resp,
+            let (pack, objects, commits) = if let Some(summary) = result.pack {
+                let (meta, objects, commits) = self
+                    .prepare_offloaded_pack_for_commit(&target.repo, summary, 0)
+                    .await?;
+                (Some(meta), objects, commits)
+            } else {
+                statuses = self
+                    .verify_required_targets_exist(
+                        &target.repo.did,
+                        &required_targets,
+                        statuses,
+                        caps,
+                    )
+                    .await?;
+                (None, Vec::new(), Vec::new())
             };
-            (None, Vec::new(), Vec::new(), None)
-        };
 
-        self.finish_receive_pack_commit(
-            &target,
-            &pusher,
-            valid_updates,
-            statuses,
-            caps,
-            &result.push_options,
-            pack_meta,
-            pack_objects,
-            pack_commits,
-            remote_pack_cleanup,
-        )
+            let push = PreparedPush {
+                ref_updates: result.ref_updates,
+                statuses,
+                pack,
+                objects,
+                commits,
+            };
+            self.finish_receive_pack_commit(&target, &pusher, caps, &result.push_options, push)
+                .await
+        })
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn finish_receive_pack_commit(
         &self,
         target: &ResolvedGitTarget,
         pusher: &AccountDid,
-        valid_updates: Vec<RefUpdate>,
-        statuses: Vec<RefStatus>,
         caps: &ReceivePackCaps,
         push_options: &[String],
-        pack_meta: Option<PackMeta>,
-        pack_objects: Vec<PackLocation>,
-        pack_commits: Vec<CommitRow>,
-        remote_pack_cleanup: Option<(String, String)>,
-    ) -> CoreResponse {
-        let current_refs = match self.meta.list_refs(&target.repo.did).await {
-            Ok(r) => r,
-            Err(err) => {
-                self.cleanup_uncommitted_pack_best_effort(&target.repo.did, remote_pack_cleanup)
-                    .await;
-                return CoreResponse::wire_error(&WireError::from(err));
-            }
-        };
-        let next_refs = apply_ref_updates_preview(&current_refs, &valid_updates);
-        let refs_record = RefsRecord::from_snapshot(&next_refs);
-        let refs_body = match refs_record.to_record_body() {
-            Ok(b) => b,
-            Err(err) => {
-                self.cleanup_uncommitted_pack_best_effort(&target.repo.did, remote_pack_cleanup)
-                    .await;
-                return CoreResponse::wire_error(&WireError::from(err));
-            }
-        };
-        let writes = vec![RecordWrite {
-            collection: git_refs_collection(),
-            rkey: RecordRkey::self_key(),
-            swap: SwapCondition::Any,
-            kind: RecordWriteKind::Put {
-                cid: refs_body.cid(),
-                body: Bytes::from(refs_body.into_bytes()),
-            },
-            social: None,
-            version: None,
-        }];
-        let prepared = match self
-            .prepare_at_commit(&target.repo.did, target.repo.visibility, &writes)
+        push: PreparedPush,
+    ) -> Result<CoreResponse, CoreResponse> {
+        let current_refs = self
+            .meta
+            .list_refs(&target.repo.did)
             .await
-        {
-            Ok(p) => p,
-            Err(err) => {
-                self.cleanup_uncommitted_pack_best_effort(&target.repo.did, remote_pack_cleanup)
-                    .await;
-                return CoreResponse::core_error(err);
-            }
-        };
+            .map_err(|err| CoreResponse::wire_error(&WireError::from(err)))?;
+        let next_refs = apply_ref_updates_preview(&current_refs, &push.ref_updates);
 
-        let tx = PushCommitTx {
-            ref_updates: valid_updates.clone(),
-            new_default_branch: None,
-            pack: pack_meta,
-            objects: pack_objects,
-            commits: pack_commits,
-            record_writes: writes,
-            at_commit: Some(prepared.signed),
-            outbox: prepared.notify.outbox.clone(),
-        };
+        let (_refs_cid, tx, notify) = self
+            .prepare_refs_push_tx(
+                &target.repo.did,
+                target.repo.visibility,
+                RefsPushCommit {
+                    next_refs,
+                    ref_updates: push.ref_updates.clone(),
+                    new_default_branch: None,
+                    pack: push.pack,
+                    objects: push.objects,
+                    commits: push.commits,
+                },
+            )
+            .await
+            .map_err(CoreResponse::core_error)?;
 
         if let Err(err) = self.meta.commit_push(&target.repo.did, tx).await {
-            self.cleanup_uncommitted_pack_best_effort(&target.repo.did, remote_pack_cleanup)
-                .await;
             let reason = match err {
                 PortError::CasConflict(msg) => msg,
                 other => other.to_string(),
             };
-            let fail_statuses = mark_ok_statuses_ng(statuses, &reason);
-            return receive_pack_report_response(Ok(()), &fail_statuses, caps);
+            let fail_statuses = mark_ok_statuses_ng(push.statuses, &reason);
+            return Err(receive_pack_report_response(Ok(()), &fail_statuses, caps));
         }
 
         // Sync owner storage accounting and schedule LSM compaction when L0
@@ -775,9 +770,7 @@ impl KnotService {
         self.sync_repo_storage_bytes(&target.repo.did).await;
         match self.meta.list_pack_headers(&target.repo.did).await {
             Ok(packs) if should_compact(&packs, &self.config.compaction_policy) => {
-                if let Err(err) = self.meta.schedule_compaction(&target.repo.did, 300).await
-                    && !matches!(err, PortError::Unsupported(_))
-                {
+                if let Err(err) = self.meta.schedule_compaction(&target.repo.did, 300).await {
                     tracing::warn!(
                         repo = %target.repo.did,
                         error = %err,
@@ -797,42 +790,18 @@ impl KnotService {
 
         // Public repos ONLY: emit ATProto `#commit` and signed
         // `org.tangled.git.pushEvent`. Private repos emit notifyWrite only.
-        self.deliver_commit_notifications(
+        self.deliver_commit_notifications(&target.repo.did, target.repo.visibility, &notify)
+            .await;
+        self.emit_push_event_best_effort(
             &target.repo.did,
             target.repo.visibility,
-            &prepared.notify,
+            pusher,
+            &push.ref_updates,
+            push_options,
         )
         .await;
-        if target.repo.visibility == Visibility::Public {
-            let edits: Vec<PushEventEdit> = valid_updates
-                .iter()
-                .map(|upd| PushEventEdit {
-                    name: upd.name.as_str().to_owned(),
-                    old: upd.transition.old_oid().map(Oid::to_hex),
-                    new: upd.transition.new_oid().map(Oid::to_hex),
-                })
-                .collect();
-            let push_rev = self.next_tid();
-            let time = self.now_rfc3339();
-            let opts_slice = (!push_options.is_empty()).then_some(push_options);
-            self.deliver_public_frame_best_effort(
-                &target.repo.did,
-                &push_rev,
-                "pushEvent",
-                push_event_frame(
-                    0,
-                    target.repo.did.as_str(),
-                    pusher.as_str(),
-                    &edits,
-                    &time,
-                    opts_slice,
-                    self.signer.as_ref(),
-                ),
-            )
-            .await;
-        }
 
-        receive_pack_report_response(Ok(()), &statuses, caps)
+        Ok(receive_pack_report_response(Ok(()), &push.statuses, caps))
     }
 
     /// `POST /{did}[/{name}]/git-receive-pack`
@@ -863,18 +832,13 @@ impl KnotService {
         let classified = classify_receive_commands(&parsed.commands);
         let valid_updates = classified.ref_updates;
         let required_targets = classified.required_targets;
-        let mut statuses = match self
-            .check_receive_pack_preconditions(
-                &target.repo.did,
-                &parsed.caps,
-                classified.statuses,
-                valid_updates.is_empty(),
-                classified.had_rejected_command,
-                None,
-                None,
-            )
-            .await
-        {
+        let mut statuses = match check_receive_pack_preconditions(
+            &parsed.caps,
+            classified.statuses,
+            valid_updates.is_empty(),
+            classified.had_rejected_command,
+            None,
+        ) {
             Ok(s) => s,
             Err(resp) => return resp,
         };
@@ -893,153 +857,145 @@ impl KnotService {
         // configured.
         let pack_id = self.next_tid().to_string();
         let reader = self.pack_reader(&target.repo);
-        let (pack_meta, pack_objects, pack_commits, remote_pack_key) = if !parsed.pack.is_empty() {
-            let should_offload = (parsed.pack.len() as u64)
-                > self.config.compute_offload_threshold_bytes
-                && self.config.compute_offload.is_some();
-            if should_offload && let Some(offload) = &self.config.compute_offload {
-                let snapshot_key =
-                    match self.stage_git_snapshot_if_supported(&target.repo.did).await {
-                        Ok(key) => key,
-                        Err(err) => return CoreResponse::core_error(err),
-                    };
-                let staging_key = format!("staging/packs/{}/{pack_id}.pack", target.repo.did);
-                if let Err(err) = self
-                    .objects
-                    .put(
-                        &staging_key,
-                        Bytes::copy_from_slice(parsed.pack),
-                        PutOptions::default(),
-                    )
-                    .await
-                {
-                    if let Some(key) = snapshot_key {
-                        self.delete_staged_objects_best_effort(&target.repo.did, &[key])
-                            .await;
-                    }
-                    let fail_statuses: Vec<RefStatus> = statuses
-                        .into_iter()
-                        .map(|s| RefStatus::ng(s.ref_name, format!("pack staging failed: {err}")))
-                        .collect();
-                    return receive_pack_report_response(
-                        Err("pack storage error"),
-                        &fail_statuses,
-                        &parsed.caps,
-                    );
-                }
+        let should_offload = !parsed.pack.is_empty()
+            && (parsed.pack.len() as u64) > self.config.compute_offload_threshold_bytes
+            && self.config.compute_offload.is_some();
 
-                let offload_req = HeavyIngestRequest {
-                    repo_did: target.repo.did.clone(),
-                    object_format: target.repo.object_format,
-                    staging_key: Some(staging_key.clone()),
-                    pack_bytes: None,
-                    ref_commands: valid_updates.clone(),
-                    limits: self.offload_pack_limits(),
-                    git_snapshot: None,
-                    snapshot_key: snapshot_key.clone(),
-                };
-                let ingest_res = offload.ingest_heavy_pack(offload_req).await;
-                let mut cleanup_keys = vec![staging_key];
-                if let Some(key) = snapshot_key {
-                    cleanup_keys.push(key);
-                }
-                self.delete_staged_objects_best_effort(&target.repo.did, &cleanup_keys)
-                    .await;
-
-                match ingest_res {
-                    Ok(summary) => {
-                        match self
-                            .prepare_offloaded_pack_for_commit(
-                                &target.repo,
-                                summary,
-                                parsed.pack.len() as u64,
-                            )
-                            .await
-                        {
-                            Ok((meta, objects, commits, cleanup)) => {
-                                (Some(meta), objects, commits, cleanup)
-                            }
-                            Err(resp) => return resp,
-                        }
-                    }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        let fail_statuses = mark_ok_statuses_ng(statuses, "unpack failed");
-                        return receive_pack_report_response(
-                            Err(&msg),
-                            &fail_statuses,
-                            &parsed.caps,
-                        );
-                    }
-                }
-            } else {
-                match ingest_pack(
-                    parsed.pack,
-                    &pack_id,
-                    target.repo.object_format,
-                    self.config.pack_limits,
-                    Some(&reader),
-                    &required_targets,
+        if should_offload && let Some(offload) = &self.config.compute_offload {
+            let snapshot_key = match self.stage_git_snapshot(&target.repo.did).await {
+                Ok(key) => key,
+                Err(err) => return CoreResponse::core_error(err),
+            };
+            let staging_key = format!("staging/packs/{}/{pack_id}.pack", target.repo.did);
+            if let Err(err) = self
+                .objects
+                .put(
+                    &staging_key,
+                    Bytes::copy_from_slice(parsed.pack),
+                    PutOptions::default(),
                 )
                 .await
-                {
-                    Ok(ingested) => {
-                        let byte_size = ingested.pack_bytes.len() as u64;
-                        if byte_size > parsed.pack.len() as u64
-                            && let Err(err) =
-                                self.enforce_storage_quota(&target.repo, byte_size).await
+            {
+                self.delete_staged_objects_best_effort(&target.repo.did, &[snapshot_key])
+                    .await;
+                let fail_statuses: Vec<RefStatus> = statuses
+                    .into_iter()
+                    .map(|s| RefStatus::ng(s.ref_name, format!("pack staging failed: {err}")))
+                    .collect();
+                return receive_pack_report_response(
+                    Err("pack storage error"),
+                    &fail_statuses,
+                    &parsed.caps,
+                );
+            }
+
+            let offload_req = HeavyIngestRequest {
+                repo_did: target.repo.did.clone(),
+                object_format: target.repo.object_format,
+                staging_key: Some(staging_key.clone()),
+                ref_commands: valid_updates.clone(),
+                limits: self.offload_pack_limits(),
+                snapshot_key: Some(snapshot_key.clone()),
+            };
+            let ingest_res = offload.ingest_heavy_pack(offload_req).await;
+            self.delete_staged_objects_best_effort(&target.repo.did, &[staging_key, snapshot_key])
+                .await;
+
+            let summary = match ingest_res {
+                Ok(summary) => summary,
+                Err(err) => {
+                    let msg = err.to_string();
+                    let fail_statuses = mark_ok_statuses_ng(statuses, "unpack failed");
+                    return receive_pack_report_response(Err(&msg), &fail_statuses, &parsed.caps);
+                }
+            };
+            let remote_cleanup = canonical_remote_pack_cleanup(&target.repo.did, &summary);
+            return self
+                .run_with_pack_cleanup(&target.repo.did, remote_cleanup, || async {
+                    let (meta, objects, commits) = self
+                        .prepare_offloaded_pack_for_commit(
+                            &target.repo,
+                            summary,
+                            parsed.pack.len() as u64,
+                        )
+                        .await?;
+                    let push = PreparedPush {
+                        ref_updates: valid_updates,
+                        statuses,
+                        pack: Some(meta),
+                        objects,
+                        commits,
+                    };
+                    self.finish_receive_pack_commit(
+                        &target,
+                        &pusher,
+                        &parsed.caps,
+                        &parsed.push_options,
+                        push,
+                    )
+                    .await
+                })
+                .await;
+        }
+
+        let (pack, objects, commits, remote_pack_key) = if !parsed.pack.is_empty() {
+            match ingest_pack(
+                parsed.pack,
+                &pack_id,
+                target.repo.object_format,
+                self.config.pack_limits,
+                Some(&reader),
+                &required_targets,
+            )
+            .await
+            {
+                Ok(ingested) => {
+                    let byte_size = ingested.pack_bytes.len() as u64;
+                    if byte_size > parsed.pack.len() as u64
+                        && let Err(err) = self.enforce_storage_quota(&target.repo, byte_size).await
+                    {
+                        return CoreResponse::core_error(err);
+                    }
+                    let (inline_bytes, remote_key) = if byte_size
+                        <= DEFAULT_INLINE_PACK_THRESHOLD_BYTES
+                    {
+                        (Some(ingested.pack_bytes), None)
+                    } else {
+                        let key = pack_object_key(&target.repo.did, &pack_id);
+                        if let Err(err) = self
+                            .objects
+                            .put(&key, ingested.pack_bytes, PutOptions::default())
+                            .await
                         {
-                            return CoreResponse::core_error(err);
+                            let fail_statuses: Vec<RefStatus> = statuses
+                                .into_iter()
+                                .map(|s| {
+                                    RefStatus::ng(s.ref_name, format!("pack upload failed: {err}"))
+                                })
+                                .collect();
+                            return receive_pack_report_response(
+                                Err("pack storage error"),
+                                &fail_statuses,
+                                &parsed.caps,
+                            );
                         }
-                        let (inline_bytes, remote_key) =
-                            if byte_size <= self.config.inline_pack_threshold_bytes {
-                                (Some(ingested.pack_bytes), None)
-                            } else {
-                                let key = pack_object_key(&target.repo.did, &pack_id);
-                                if let Err(err) = self
-                                    .objects
-                                    .put(&key, ingested.pack_bytes, PutOptions::default())
-                                    .await
-                                {
-                                    let fail_statuses: Vec<RefStatus> = statuses
-                                        .into_iter()
-                                        .map(|s| {
-                                            RefStatus::ng(
-                                                s.ref_name,
-                                                format!("pack upload failed: {err}"),
-                                            )
-                                        })
-                                        .collect();
-                                    return receive_pack_report_response(
-                                        Err("pack storage error"),
-                                        &fail_statuses,
-                                        &parsed.caps,
-                                    );
-                                }
-                                (None, Some((pack_id.clone(), key)))
-                            };
-                        let meta = self.make_active_pack_meta(
-                            pack_id.clone(),
-                            byte_size,
-                            ingested.object_count,
-                            inline_bytes,
-                        );
-                        (Some(meta), ingested.objects, ingested.commits, remote_key)
-                    }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        let fail_statuses = mark_ok_statuses_ng(statuses, "unpack failed");
-                        return receive_pack_report_response(
-                            Err(&msg),
-                            &fail_statuses,
-                            &parsed.caps,
-                        );
-                    }
+                        (None, Some((pack_id.clone(), key)))
+                    };
+                    let meta = self.make_active_pack_meta(
+                        pack_id,
+                        byte_size,
+                        ingested.object_count,
+                        inline_bytes,
+                    );
+                    (Some(meta), ingested.objects, ingested.commits, remote_key)
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let fail_statuses = mark_ok_statuses_ng(statuses, "unpack failed");
+                    return receive_pack_report_response(Err(&msg), &fail_statuses, &parsed.caps);
                 }
             }
         } else {
-            // Pure delete / ref-move push with no trailing pack: verify target
-            // objects exist.
             statuses = match self
                 .verify_required_targets_exist(
                     &target.repo.did,
@@ -1055,18 +1011,23 @@ impl KnotService {
             (None, Vec::new(), Vec::new(), None)
         };
 
-        self.finish_receive_pack_commit(
-            &target,
-            &pusher,
-            valid_updates,
+        let push = PreparedPush {
+            ref_updates: valid_updates,
             statuses,
-            &parsed.caps,
-            &parsed.push_options,
-            pack_meta,
-            pack_objects,
-            pack_commits,
-            remote_pack_key,
-        )
+            pack,
+            objects,
+            commits,
+        };
+        self.run_with_pack_cleanup(&target.repo.did, remote_pack_key, || async {
+            self.finish_receive_pack_commit(
+                &target,
+                &pusher,
+                &parsed.caps,
+                &parsed.push_options,
+                push,
+            )
+            .await
+        })
         .await
     }
 

@@ -6,8 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use http::{StatusCode, header};
 use prusik_atrepo::{Ipld, decode as decode_cbor};
 use prusik_ports::{
-    BlockRecord, InviteCodeRecord, MemberRecord, PortError, RecordCommitTx, RecordWrite,
-    RecordWriteKind, SwapCondition,
+    BlockRecord, InviteCodeRecord, MemberRecord, PortError, StoredRecord, SwapCondition,
 };
 use prusik_social::{
     CREATE_RECORD_NSID, DELETE_RECORD_NSID, WriteRecordInput, collaborator_collection,
@@ -22,6 +21,7 @@ use serde_json::{Value, json};
 
 use super::space::{DEFAULT_LEASE_TTL_SECS, MAX_LEASE_TTL_SECS, MIN_LEASE_TTL_SECS};
 use crate::KnotService;
+use crate::atproto::commit::delete_record_write;
 use crate::auth::{AudienceScope, AuthScheme, ReplayMode};
 use crate::http_types::{CoreError, CoreRequest, CoreResponse, CoreResult, parse_json_body};
 
@@ -188,6 +188,32 @@ impl KnotService {
         Ok(map.into_iter().collect())
     }
 
+    /// Evaluates an already-loaded `org.tangled.space.indexer.allow` record
+    /// against `lxm` and `config.trusted_indexers` (assuming the caller has
+    /// already verified the indexer is not blocked on the repo).
+    pub(crate) fn indexer_allow_permits_method(
+        &self,
+        service: &ServiceDid,
+        allow_rec: Option<&StoredRecord>,
+        lxm: Option<&str>,
+    ) -> bool {
+        if let Some(rec) = allow_rec {
+            let Ok(Ipld::Map(fields)) = decode_cbor(&rec.body) else {
+                return false;
+            };
+            if let Some(Ipld::List(items)) = fields.get("lxm") {
+                return match lxm {
+                    Some(method) => items
+                        .iter()
+                        .any(|item| matches!(item, Ipld::String(s) if s == method)),
+                    None => !items.is_empty(),
+                };
+            }
+            return self.config.trusted_indexers.contains(service);
+        }
+        self.config.trusted_indexers.contains(service)
+    }
+
     /// Checks whether `service` is allowed as an indexer on `repo` for optional
     /// method `lxm`.
     ///
@@ -218,21 +244,7 @@ impl KnotService {
         if blocked {
             return Ok(false);
         }
-        if let Some(rec) = allow_rec {
-            let Ok(Ipld::Map(fields)) = decode_cbor(&rec.body) else {
-                return Ok(false);
-            };
-            if let Some(Ipld::List(items)) = fields.get("lxm") {
-                return Ok(match lxm {
-                    Some(method) => items
-                        .iter()
-                        .any(|item| matches!(item, Ipld::String(s) if s == method)),
-                    None => !items.is_empty(),
-                });
-            }
-            return Ok(self.config.trusted_indexers.contains(service));
-        }
-        Ok(self.config.trusted_indexers.contains(service))
+        Ok(self.indexer_allow_permits_method(service, allow_rec.as_ref(), lxm))
     }
 
     pub(crate) async fn is_indexer_allowed_on_repo(
@@ -322,12 +334,11 @@ impl KnotService {
             .await?;
 
         let invite_url = format!("https://{}/invite/{code}", self.config.hostname);
-        let expires_str = prusik_reads::format_rfc3339(expires_at, 0);
         Ok(CoreResponse::ok_json(&json!({
             "code": code,
             "url": invite_url,
             "uri": invite_url,
-            "expiresAt": expires_str,
+            "expiresAt": expires_at.to_rfc3339_utc(),
         })))
     }
 
@@ -429,7 +440,7 @@ impl KnotService {
                 let body = RecordBody::from_cbor(&json!({
                     "$type": KNOT_MEMBER_COLLECTION,
                     "subject": subject.as_str(),
-                    "createdAt": prusik_reads::format_rfc3339(now, 0),
+                    "createdAt": now.to_rfc3339_utc(),
                 }))
                 .map_err(|e| CoreError::new(WireError::internal(e.to_string())))?;
                 Ok(CoreResponse::ok_json(&json!({
@@ -468,7 +479,7 @@ impl KnotService {
                 let body = RecordBody::from_cbor(&json!({
                     "$type": KNOT_BLOCK_COLLECTION,
                     "subject": subject.as_str(),
-                    "createdAt": prusik_reads::format_rfc3339(now, 0),
+                    "createdAt": now.to_rfc3339_utc(),
                 }))
                 .map_err(|e| CoreError::new(WireError::internal(e.to_string())))?;
                 Ok(CoreResponse::ok_json(&json!({
@@ -518,39 +529,13 @@ impl KnotService {
                     continue;
                 }
             }
-            let writes = vec![RecordWrite {
-                collection: col.clone(),
-                rkey: rkey.clone(),
-                swap: SwapCondition::Any,
-                kind: RecordWriteKind::Delete,
-                social: None,
-                version: None,
-            }];
-            let prepared = match self
-                .prepare_at_commit(&repo.did, repo.visibility, &writes)
-                .await
-            {
-                Ok(prepared) => prepared,
-                Err(err) => {
-                    tracing::warn!(
-                        repo = %repo.did,
-                        subject = %subject,
-                        error = %err,
-                        "failed to prepare commit for collaborator cascade removal"
-                    );
-                    continue;
-                }
-            };
+            let writes = vec![delete_record_write(
+                col.clone(),
+                rkey.clone(),
+                SwapCondition::Any,
+            )];
             if let Err(err) = self
-                .meta
-                .commit_records(
-                    &repo.did,
-                    RecordCommitTx {
-                        writes,
-                        at_commit: prepared.signed,
-                        outbox: prepared.notify.outbox.clone(),
-                    },
-                )
+                .commit_records_and_notify(&repo.did, repo.visibility, writes, None, false)
                 .await
             {
                 tracing::warn!(
@@ -559,12 +544,6 @@ impl KnotService {
                     error = %err,
                     "failed to commit collaborator cascade removal"
                 );
-                continue;
-            }
-            if repo.visibility == Visibility::Public
-                && let Some(outbox) = prepared.notify.outbox.as_ref()
-            {
-                self.try_deliver_public_outbox(outbox).await;
             }
         }
     }

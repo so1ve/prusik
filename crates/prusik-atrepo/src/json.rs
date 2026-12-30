@@ -76,12 +76,14 @@ pub fn ipld_to_json(value: &Ipld) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use prusik_types::dag_cbor_cid;
+
     use super::*;
-    use crate::{cid_of, decode, encode};
+    use crate::{decode, encode};
 
     #[test]
     fn json_ipld_round_trip_handles_links_bytes_and_rejects_floats() {
-        let cid = cid_of(&encode(&Ipld::String("hello".into())).unwrap());
+        let cid = dag_cbor_cid(&encode(&Ipld::String("hello".into())).unwrap());
         let input = json!({
             "$type": "org.tangled.repo.manifest",
             "count": 42,

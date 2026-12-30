@@ -148,10 +148,7 @@ export async function guardedHttpFetch(
   const maxBytes = resolveMaxResponseBytes(opts.maxResponseBytes);
   const timeoutMs = opts.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
 
-  const headers = new Headers();
-  for (const [k, v] of req.headers) {
-    headers.append(k, v);
-  }
+  const headers = new Headers(req.headers);
 
   const upperMethod = req.method.toUpperCase();
   const hasBody =
@@ -180,14 +177,9 @@ export async function guardedHttpFetch(
 
   const body = await readBoundedBody(resp.headers, resp.body, maxBytes);
 
-  const responseHeaders: [string, string][] = [];
-  resp.headers.forEach((value, name) => {
-    responseHeaders.push([name, value]);
-  });
-
   return {
     status: resp.status,
-    headers: responseHeaders,
+    headers: [...resp.headers],
     body,
   };
 }

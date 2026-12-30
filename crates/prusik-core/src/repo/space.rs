@@ -6,14 +6,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use bytes::Bytes;
-use http::header;
+use http::{StatusCode, header};
 use prusik_atproto::mint_service_jwt;
 use prusik_atrepo::{FrameOp, Ipld, decode_frame};
 use prusik_ports::{
-    Clock, Entropy, HostedRepo, HttpRequest, NotifyRegistration, PortError, Signer, SpaceLease,
+    Clock, Entropy, HostedRepo, HttpRequest, NotifyRegistration, NotifyRetryJob, PortError, Signer,
+    SpaceLease,
 };
+use prusik_social::indexer_allow_collection;
 use prusik_types::{
-    KnotId, Nsid, RepoDid, ServiceDid, Tid, UnixSeconds, Visibility, WireError, lowercase_hex,
+    KnotId, Nsid, RecordRkey, RepoDid, ServiceDid, Tid, UnixSeconds, Visibility, WireError,
+    lowercase_hex,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -93,6 +96,10 @@ struct SpacesPage {
     spaces: Vec<SpaceView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cursor: Option<RepoDid>,
+}
+
+struct SpaceCandidate {
+    expires_at: Option<UnixSeconds>,
 }
 
 #[derive(Serialize)]
@@ -210,6 +217,12 @@ fn since_too_old_err() -> CoreError {
     ))
 }
 
+fn is_retryable_notify_status(status: StatusCode) -> bool {
+    status.is_server_error()
+        || status == StatusCode::TOO_MANY_REQUESTS
+        || status == StatusCode::REQUEST_TIMEOUT
+}
+
 fn extract_frame_ops(rev: &Tid, frame: &[u8]) -> Option<(Vec<OpEntry>, bool)> {
     let decoded = decode_frame(frame).ok()?;
     let Ipld::Map(body) = decoded.body else {
@@ -291,14 +304,40 @@ pub fn sign_space_notify_jwt(
 }
 
 impl KnotService {
+    fn next_lease_version_floor(&self, repo_prev_version: u64) -> u64 {
+        repo_prev_version
+            .saturating_add(1)
+            .max(self.clock.now_unix_micros())
+            .max(1)
+    }
+
     /// Atomically advances and persists the knot-wide monotonic `lease_version`
     /// in [`RegistryStore`] (`max(current + 1, repo_prev + 1, now_micros, 1)`).
     pub(crate) async fn advance_lease_version(&self, repo_prev_version: u64) -> CoreResult<u64> {
-        let min_version = repo_prev_version
-            .saturating_add(1)
-            .max(self.clock.now_unix_micros())
-            .max(1);
+        let min_version = self.next_lease_version_floor(repo_prev_version);
         Ok(self.registry.advance_lease_version(min_version).await?)
+    }
+
+    /// Best-effort wrapper over [`Self::advance_lease_version`] returning the
+    /// persisted monotonic version (or the computed floor on transient error).
+    pub(crate) async fn advance_lease_version_best_effort(
+        &self,
+        repo: &RepoDid,
+        repo_prev_version: u64,
+        context: &'static str,
+    ) -> u64 {
+        match self.advance_lease_version(repo_prev_version).await {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::warn!(
+                    repo = %repo,
+                    context,
+                    error = %err,
+                    "failed to advance knot lease_version"
+                );
+                self.next_lease_version_floor(repo_prev_version)
+            }
+        }
     }
 
     /// Reads the persisted knot-wide `lease_version` without advancing it on
@@ -315,7 +354,7 @@ impl KnotService {
     pub(crate) async fn list_all_hosted_repos(&self) -> CoreResult<Vec<HostedRepo>> {
         let mut all = Vec::new();
         let mut cursor: Option<String> = None;
-        for _ in 0..64 {
+        loop {
             let page = self.registry.list_repos(cursor.as_deref(), 500).await?;
             let empty = page.repos.is_empty();
             all.extend(page.repos);
@@ -327,29 +366,13 @@ impl KnotService {
         Ok(all)
     }
 
-    pub(crate) async fn list_repo_leases_or_empty(
-        &self,
-        repo: &RepoDid,
-    ) -> CoreResult<Vec<SpaceLease>> {
-        match self.meta.list_leases(repo).await {
-            Ok(leases) => Ok(leases),
-            Err(PortError::Unsupported(_)) => Ok(Vec::new()),
-            Err(err) => Err(CoreError::from(err)),
-        }
-    }
-
     async fn prune_expired_leases_best_effort(&self, repo: &RepoDid, now: UnixSeconds) {
         match self.meta.revoke_expired_leases(repo, now).await {
             Ok(revoked) if revoked > 0 => {
-                if let Err(err) = self.advance_lease_version(0).await {
-                    tracing::warn!(
-                        repo = %repo,
-                        error = %err,
-                        "failed to advance knot lease_version after pruning expired leases"
-                    );
-                }
+                self.advance_lease_version_best_effort(repo, 0, "pruned expired leases")
+                    .await;
             }
-            Ok(_) | Err(PortError::Unsupported(_)) => {}
+            Ok(_) => {}
             Err(err) => {
                 tracing::warn!(
                     repo = %repo,
@@ -366,7 +389,7 @@ impl KnotService {
         service: &ServiceDid,
     ) -> CoreResult<bool> {
         let now = self.now_unix_seconds();
-        let leases = self.list_repo_leases_or_empty(repo).await?;
+        let leases = self.meta.list_leases(repo).await?;
         if leases.iter().any(|lease| lease.expires_at <= now) {
             self.prune_expired_leases_best_effort(repo, now).await;
         }
@@ -390,82 +413,72 @@ impl KnotService {
 
         let now = self.now_unix_seconds();
         let caller_service = ServiceDid::from(&auth.issuer);
-        let is_indexer = self.is_listed_indexer(&caller_service).await?;
+        let is_trusted_indexer = self.config.trusted_indexers.contains(&caller_service);
 
-        let (repos, cursor, limit, is_targeted) = match &selection {
-            SpacesSelection::Page { limit, cursor } => (
-                self.list_all_hosted_repos().await?,
-                cursor.as_ref(),
-                *limit,
-                false,
-            ),
-            SpacesSelection::Targeted(set) => {
-                let fetched = futures::future::try_join_all(
-                    set.iter().map(|did| self.registry.get_repo(did)),
-                )
-                .await?;
-                (
-                    fetched.into_iter().flatten().collect(),
-                    None,
-                    TARGET_SPACES_MAX,
-                    true,
-                )
-            }
+        let limit = match &selection {
+            SpacesSelection::Page { limit, .. } => *limit,
+            SpacesSelection::Targeted(_) => TARGET_SPACES_MAX,
+        };
+        let matches_selection = |did: &RepoDid| match &selection {
+            SpacesSelection::Page { cursor, .. } => cursor.as_ref().is_none_or(|c| did > c),
+            SpacesSelection::Targeted(set) => set.contains(did),
         };
 
-        let private_repos: Vec<HostedRepo> = repos
-            .into_iter()
-            .filter(|repo| {
-                repo.visibility == Visibility::Private && cursor.is_none_or(|c| &repo.did > c)
-            })
-            .collect();
-
-        let mut candidates: BTreeMap<RepoDid, (Option<UnixSeconds>, Option<Option<String>>)> =
-            BTreeMap::new();
+        let mut candidates: BTreeMap<RepoDid, SpaceCandidate> = BTreeMap::new();
         let mut max_version = 0u64;
+        let is_indexer: bool;
 
-        if is_indexer {
-            let caller_service_ref = &caller_service;
+        if is_trusted_indexer {
+            is_indexer = true;
+            let private_repos: Vec<HostedRepo> = match &selection {
+                SpacesSelection::Page { .. } => self
+                    .list_all_hosted_repos()
+                    .await?
+                    .into_iter()
+                    .filter(|r| r.visibility == Visibility::Private && matches_selection(&r.did))
+                    .collect(),
+                SpacesSelection::Targeted(set) => {
+                    futures::future::try_join_all(set.iter().map(|did| self.registry.get_repo(did)))
+                        .await?
+                        .into_iter()
+                        .flatten()
+                        .filter(|r| r.visibility == Visibility::Private)
+                        .collect()
+                }
+            };
+
+            let caller_ref = &caller_service;
             let checks =
                 futures::future::try_join_all(private_repos.iter().map(|repo| async move {
-                    let (leases, allowed, prefetched_rev) = futures::try_join!(
-                        self.list_repo_leases_or_empty(&repo.did),
+                    let (leases, allowed) = futures::try_join!(
+                        async {
+                            self.meta
+                                .list_leases(&repo.did)
+                                .await
+                                .map_err(CoreError::from)
+                        },
                         self.is_indexer_allowed_on_repo_for_method(
                             &repo.did,
-                            caller_service_ref,
+                            caller_ref,
                             Some(LIST_SPACES_NSID),
                         ),
-                        async {
-                            if is_targeted {
-                                Ok::<_, CoreError>(Some(
-                                    self.meta
-                                        .head(&repo.did)
-                                        .await
-                                        .ok()
-                                        .flatten()
-                                        .map(|h| h.head.rev.as_str().to_owned()),
-                                ))
-                            } else {
-                                Ok(None)
-                            }
-                        },
                     )?;
-                    Ok::<_, CoreError>((repo, leases, allowed, prefetched_rev))
+                    Ok::<_, CoreError>((repo, leases, allowed))
                 }))
                 .await?;
 
-            for (repo, leases, allowed, prefetched_rev) in checks {
+            for (repo, leases, allowed) in checks {
                 let mut has_expired = false;
                 for lease in leases {
-                    if lease.lease_version > max_version {
-                        max_version = lease.lease_version;
-                    }
+                    max_version = max_version.max(lease.lease_version);
                     if lease.expires_at <= now {
                         has_expired = true;
                     } else if lease.indexer == caller_service && allowed {
                         candidates.insert(
                             repo.did.clone(),
-                            (Some(lease.expires_at), prefetched_rev.clone()),
+                            SpaceCandidate {
+                                expires_at: Some(lease.expires_at),
+                            },
                         );
                     }
                 }
@@ -474,64 +487,117 @@ impl KnotService {
                 }
             }
         } else {
-            let issuer = &auth.issuer;
-            let checks =
-                futures::future::try_join_all(private_repos.iter().map(|repo| async move {
-                    let (can_read, prefetched_rev) = futures::try_join!(
-                        self.can_read_repo_as_member(repo, Some(issuer)),
+            // Single registry scan: determine whether caller is a listed
+            // indexer on any private repo while carrying forward the allow-list
+            // state so selected repos need no second registry or allow scan.
+            let all_private: Vec<HostedRepo> = self
+                .list_all_hosted_repos()
+                .await?
+                .into_iter()
+                .filter(|r| r.visibility == Visibility::Private)
+                .collect();
+
+            let allow_col = indexer_allow_collection();
+            let allow_rkey = RecordRkey::new(caller_service.as_str()).ok();
+            let caller_ref = &caller_service;
+            let allow_col_ref = &allow_col;
+            let allow_rkey_ref = allow_rkey.as_ref();
+
+            let listed_checks =
+                futures::future::try_join_all(all_private.into_iter().map(|repo| async move {
+                    let Some(rkey) = allow_rkey_ref else {
+                        return Ok::<_, CoreError>((repo, false, None));
+                    };
+                    let (blocked, allow_rec) = futures::try_join!(
+                        self.is_indexer_blocked_on_repo(&repo.did, caller_ref),
                         async {
-                            if is_targeted {
-                                Ok::<_, CoreError>(Some(
-                                    self.meta
-                                        .head(&repo.did)
-                                        .await
-                                        .ok()
-                                        .flatten()
-                                        .map(|h| h.head.rev.as_str().to_owned()),
-                                ))
-                            } else {
-                                Ok(None)
-                            }
+                            self.meta
+                                .record(&repo.did, allow_col_ref, rkey)
+                                .await
+                                .map_err(CoreError::from)
                         },
                     )?;
-                    Ok::<_, CoreError>((repo, can_read, prefetched_rev))
+                    Ok((repo, blocked, allow_rec))
                 }))
                 .await?;
 
-            for (repo, can_read, prefetched_rev) in checks {
-                if can_read {
-                    candidates.insert(repo.did.clone(), (None, prefetched_rev));
+            is_indexer = listed_checks
+                .iter()
+                .any(|(_, blocked, allow_rec)| !blocked && allow_rec.is_some());
+
+            let selected: Vec<_> = listed_checks
+                .into_iter()
+                .filter(|(repo, ..)| matches_selection(&repo.did))
+                .collect();
+
+            if is_indexer {
+                let lease_checks = futures::future::try_join_all(selected.into_iter().map(
+                    |(repo, blocked, allow_rec)| async move {
+                        let allowed = !blocked
+                            && self.indexer_allow_permits_method(
+                                caller_ref,
+                                allow_rec.as_ref(),
+                                Some(LIST_SPACES_NSID),
+                            );
+                        let leases = self.meta.list_leases(&repo.did).await?;
+                        Ok::<_, CoreError>((repo, leases, allowed))
+                    },
+                ))
+                .await?;
+
+                for (repo, leases, allowed) in lease_checks {
+                    let mut has_expired = false;
+                    for lease in leases {
+                        max_version = max_version.max(lease.lease_version);
+                        if lease.expires_at <= now {
+                            has_expired = true;
+                        } else if lease.indexer == caller_service && allowed {
+                            candidates.insert(
+                                repo.did.clone(),
+                                SpaceCandidate {
+                                    expires_at: Some(lease.expires_at),
+                                },
+                            );
+                        }
+                    }
+                    if has_expired {
+                        self.prune_expired_leases_best_effort(&repo.did, now).await;
+                    }
+                }
+            } else {
+                let issuer = &auth.issuer;
+                let member_checks = futures::future::try_join_all(selected.into_iter().map(
+                    |(repo, ..)| async move {
+                        let can_read = self.can_read_repo_as_member(&repo, Some(issuer)).await?;
+                        Ok::<_, CoreError>((repo, can_read))
+                    },
+                ))
+                .await?;
+
+                for (repo, can_read) in member_checks {
+                    if can_read {
+                        candidates.insert(repo.did, SpaceCandidate { expires_at: None });
+                    }
                 }
             }
         }
 
-        let filtered: Vec<(RepoDid, Option<UnixSeconds>, Option<Option<String>>)> = candidates
-            .into_iter()
-            .map(|(did, (expiry, rev))| (did, expiry, rev))
-            .collect();
-
-        let has_more = filtered.len() > limit;
-        let page_spaces = futures::future::join_all(filtered.into_iter().take(limit).map(
-            |(did, expiry, prefetched_rev)| async move {
-                let rev = match prefetched_rev {
-                    Some(rev) => rev,
-                    None => self
-                        .meta
-                        .head(&did)
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|h| h.head.rev.as_str().to_owned()),
-                };
-                SpaceView {
+        let has_more = candidates.len() > limit;
+        let page_spaces = futures::future::try_join_all(candidates.into_iter().take(limit).map(
+            |(did, candidate)| async move {
+                let head = self.meta.head(&did).await?;
+                let rev = head.map(|h| h.head.rev.as_str().to_owned());
+                Ok::<_, CoreError>(SpaceView {
                     uri: did,
                     rev,
-                    expires_at: expiry.map(|ts| prusik_reads::format_rfc3339(ts, 0)),
-                    lease_seconds: expiry.map(|e| remaining_lease_seconds(e, now)),
-                }
+                    expires_at: candidate.expires_at.map(UnixSeconds::to_rfc3339_utc),
+                    lease_seconds: candidate
+                        .expires_at
+                        .map(|e| remaining_lease_seconds(e, now)),
+                })
             },
         ))
-        .await;
+        .await?;
 
         let next_cursor = if has_more {
             page_spaces.last().map(|s| s.uri.clone())
@@ -616,11 +682,7 @@ impl KnotService {
             .collect_space_ops(&hosted, after.as_ref(), limit)
             .await?;
 
-        let mut resp = CoreResponse::ok_json(&page);
-        if let Some(link) = verified_link {
-            resp = Self::apply_link_headers(resp, &link);
-        }
-        Ok(resp)
+        Ok(CoreResponse::ok_json(&page).with_verified_link(verified_link.as_ref()))
     }
 
     async fn collect_space_ops(
@@ -642,7 +704,6 @@ impl KnotService {
             {
                 return Err(since_too_old_err());
             }
-            Err(PortError::Unsupported(_)) => prusik_ports::PrivateOpsPage::default(),
             Err(err) => return Err(CoreError::from(err)),
         };
 
@@ -764,7 +825,7 @@ impl KnotService {
         };
 
         let now = self.now_unix_seconds();
-        let existing = self.list_repo_leases_or_empty(&hosted.did).await?;
+        let existing = self.meta.list_leases(&hosted.did).await?;
         let mut prev_version = existing.iter().map(|l| l.lease_version).max().unwrap_or(0);
 
         let mut views = Vec::with_capacity(chosen.len());
@@ -786,7 +847,7 @@ impl KnotService {
                 {
                     views.push(LeaseView {
                         indexer: current.indexer.clone(),
-                        expires_at: prusik_reads::format_rfc3339(current.expires_at, 0),
+                        expires_at: current.expires_at.to_rfc3339_utc(),
                         lease_seconds: remaining_lease_seconds(current.expires_at, now),
                     });
                     continue;
@@ -795,11 +856,6 @@ impl KnotService {
 
             let expires_at = now.saturating_add_secs(clamped_ttl as i64);
             let was_active = active_existing.is_some();
-
-            let notify_url = match self.registry.list_notify_targets(Some(&indexer)).await {
-                Ok(targets) => targets.into_iter().next().map(|t| t.endpoint),
-                Err(_) => None,
-            };
 
             let next_version = self.advance_lease_version(prev_version).await?;
             let persisted = self
@@ -810,7 +866,7 @@ impl KnotService {
                         indexer: indexer.clone(),
                         expires_at,
                         lease_seconds: clamped_ttl,
-                        notify_url,
+                        notify_url: None,
                         lease_version: next_version,
                     },
                 )
@@ -823,7 +879,7 @@ impl KnotService {
 
             views.push(LeaseView {
                 indexer: persisted.indexer,
-                expires_at: prusik_reads::format_rfc3339(persisted.expires_at, 0),
+                expires_at: persisted.expires_at.to_rfc3339_utc(),
                 lease_seconds: remaining_lease_seconds(persisted.expires_at, now),
             });
         }
@@ -834,7 +890,7 @@ impl KnotService {
         }
 
         for (indexer, version) in newly_granted {
-            self.notify_lease_changed(&indexer, std::slice::from_ref(&hosted.did), version)
+            self.notify_lease_changed(&indexer, &hosted.did, version)
                 .await;
         }
 
@@ -895,11 +951,7 @@ impl KnotService {
         }
         let normalized_endpoint = endpoint_url.as_str().trim_end_matches('/').to_owned();
 
-        let existing = match self.registry.list_notify_targets(Some(&service)).await {
-            Ok(list) => list,
-            Err(PortError::Unsupported(_)) => Vec::new(),
-            Err(err) => return Err(CoreError::from(err)),
-        };
+        let existing = self.registry.list_notify_targets(Some(&service)).await?;
         if let Some(found) = existing
             .iter()
             .find(|r| r.endpoint.trim_end_matches('/') == normalized_endpoint)
@@ -926,19 +978,17 @@ impl KnotService {
         }))
         .map_err(|e| CoreError::new(WireError::internal(e.to_string())))?;
 
-        let confirm_resp = self
-            .post_knot_signed_json(
-                &service,
-                confirm_url,
-                CONFIRM_NOTIFY_NSID,
-                Bytes::from(confirm_body),
-            )
-            .await
-            .map_err(|_| {
-                CoreError::new(WireError::invalid_request(
-                    "the endpoint didn't confirm the notify token",
-                ))
-            })?;
+        let confirm_req = self.build_knot_signed_post(
+            &service,
+            confirm_url,
+            CONFIRM_NOTIFY_NSID,
+            Bytes::from(confirm_body),
+        )?;
+        let confirm_resp = self.http.execute(confirm_req).await.map_err(|_| {
+            CoreError::new(WireError::invalid_request(
+                "the endpoint didn't confirm the notify token",
+            ))
+        })?;
 
         if !confirm_resp.status.is_success() {
             return Err(CoreError::new(WireError::invalid_request(
@@ -970,13 +1020,13 @@ impl KnotService {
         Ok(CoreResponse::ok_json(&json!({ "created": created })))
     }
 
-    async fn post_knot_signed_json(
+    fn build_knot_signed_post(
         &self,
         audience: &ServiceDid,
         url: Url,
         lxm: &str,
         body: Bytes,
-    ) -> CoreResult<prusik_ports::HttpResponse> {
+    ) -> CoreResult<HttpRequest> {
         let lxm_nsid = Nsid::new(lxm)?;
         let jwt = self.sign_service_jwt(audience.as_str(), &lxm_nsid)?;
 
@@ -988,13 +1038,12 @@ impl KnotService {
         if let Ok(auth_val) = http::HeaderValue::from_str(&format!("Bearer {jwt}")) {
             req.headers.insert(header::AUTHORIZATION, auth_val);
         }
-        self.http.execute(req).await.map_err(CoreError::from)
+        Ok(req)
     }
 
     async fn notify_endpoints_for_service(&self, service: &ServiceDid) -> Vec<String> {
         match self.registry.list_notify_targets(Some(service)).await {
             Ok(targets) => targets.into_iter().map(|t| t.endpoint).collect(),
-            Err(PortError::Unsupported(_)) => Vec::new(),
             Err(err) => {
                 tracing::warn!(
                     indexer = %service,
@@ -1006,12 +1055,32 @@ impl KnotService {
         }
     }
 
+    async fn enqueue_notify_retry_best_effort(&self, job: NotifyRetryJob) {
+        let Some(queue) = &self.config.notify_retry else {
+            return;
+        };
+        let url = job.url.clone();
+        let lxm = job.lxm.clone();
+        let repo_did = job.repo_did.clone();
+        if let Err(err) = queue.enqueue(job).await {
+            tracing::warn!(
+                repo = %repo_did,
+                url = %url,
+                lxm = %lxm,
+                error = %err,
+                "failed to enqueue private-space notify retry job"
+            );
+        }
+    }
+
     async fn deliver_notify_webhook_best_effort(
         &self,
         indexer: &ServiceDid,
         endpoint: &str,
         lxm: &'static str,
-        body: Bytes,
+        repo_did: &RepoDid,
+        rev: Option<&str>,
+        body_json: &str,
     ) {
         let base = endpoint.trim_end_matches('/');
         let url = match Url::parse(&format!("{base}/xrpc/{lxm}")) {
@@ -1027,8 +1096,28 @@ impl KnotService {
                 return;
             }
         };
-        match self.post_knot_signed_json(indexer, url, lxm, body).await {
-            Ok(resp) if !resp.status.is_success() => {
+        let req = match self.build_knot_signed_post(
+            indexer,
+            url.clone(),
+            lxm,
+            Bytes::copy_from_slice(body_json.as_bytes()),
+        ) {
+            Ok(req) => req,
+            Err(err) => {
+                tracing::warn!(
+                    indexer = %indexer,
+                    endpoint = %endpoint,
+                    lxm,
+                    error = %err,
+                    "failed to sign private-space notify webhook request"
+                );
+                return;
+            }
+        };
+
+        let retryable = match self.http.execute(req).await {
+            Ok(resp) if resp.status.is_success() => false,
+            Ok(resp) => {
                 tracing::warn!(
                     indexer = %indexer,
                     endpoint = %endpoint,
@@ -1036,8 +1125,8 @@ impl KnotService {
                     status = resp.status.as_u16(),
                     "private-space notify webhook returned non-success status"
                 );
+                is_retryable_notify_status(resp.status)
             }
-            Ok(_) => {}
             Err(err) => {
                 tracing::warn!(
                     indexer = %indexer,
@@ -1046,7 +1135,20 @@ impl KnotService {
                     error = %err,
                     "best-effort private-space notify webhook delivery failed"
                 );
+                !matches!(err, PortError::BlockedHost(_) | PortError::InvalidInput(_))
             }
+        };
+
+        if retryable {
+            self.enqueue_notify_retry_best_effort(NotifyRetryJob {
+                audience: indexer.clone(),
+                url: url.as_str().to_owned(),
+                lxm: lxm.to_owned(),
+                body_json: body_json.to_owned(),
+                repo_did: repo_did.clone(),
+                rev: rev.map(str::to_owned),
+            })
+            .await;
         }
     }
 
@@ -1054,7 +1156,7 @@ impl KnotService {
     /// private repositories to all actively leased indexers.
     ///
     /// Strictly NEVER touches [`prusik_ports::FirehoseHub`].
-    pub async fn notify_private_write(
+    pub(crate) async fn notify_private_write(
         &self,
         repo: &RepoDid,
         rev: Tid,
@@ -1063,7 +1165,7 @@ impl KnotService {
         car_bytes: &[u8],
     ) {
         let now = self.now_unix_seconds();
-        let leases = match self.list_repo_leases_or_empty(repo).await {
+        let leases = match self.meta.list_leases(repo).await {
             Ok(leases) => leases,
             Err(err) => {
                 tracing::warn!(
@@ -1110,20 +1212,19 @@ impl KnotService {
         if let Some(prev) = prev_rev {
             body_val["prevRev"] = json!(prev.as_str());
         }
-        let Ok(bare_bytes) = serde_json::to_vec(&body_val) else {
+        let Ok(bare_json) = serde_json::to_string(&body_val) else {
             return;
         };
-        let payload = if !car_bytes.is_empty() && car_bytes.len() < MAX_INLINE_NOTIFY_BYTES {
+        let body_json = if !car_bytes.is_empty() && car_bytes.len() < MAX_INLINE_NOTIFY_BYTES {
             let mut full = body_val;
             full["blocks"] = json!({ "$bytes": STANDARD_NO_PAD.encode(car_bytes) });
-            match serde_json::to_vec(&full) {
-                Ok(b) if b.len() <= MAX_INLINE_NOTIFY_BYTES => b,
-                _ => bare_bytes,
+            match serde_json::to_string(&full) {
+                Ok(s) if s.len() <= MAX_INLINE_NOTIFY_BYTES => s,
+                _ => bare_json,
             }
         } else {
-            bare_bytes
+            bare_json
         };
-        let payload_bytes = Bytes::from(payload);
 
         let blocked = self
             .blocked_indexers_for_repo(repo)
@@ -1134,66 +1235,62 @@ impl KnotService {
             if blocked.contains(&lease.indexer) {
                 continue;
             }
-            let mut endpoints = self.notify_endpoints_for_service(&lease.indexer).await;
-            if let Some(url) = lease.notify_url
-                && !endpoints.iter().any(|e| e == &url)
-            {
-                endpoints.push(url);
-            }
-            for endpoint in endpoints {
+            for endpoint in self.notify_endpoints_for_service(&lease.indexer).await {
                 self.deliver_notify_webhook_best_effort(
                     &lease.indexer,
                     &endpoint,
                     NOTIFY_WRITE_NSID,
-                    payload_bytes.clone(),
+                    repo,
+                    Some(rev.as_str()),
+                    &body_json,
                 )
                 .await;
             }
         }
     }
 
-    pub(crate) async fn notify_lease_changed(
-        &self,
-        indexer: &ServiceDid,
-        spaces: &[RepoDid],
-        version: u64,
-    ) {
-        if spaces.is_empty() {
-            return;
-        }
+    async fn notify_lease_changed(&self, indexer: &ServiceDid, space: &RepoDid, version: u64) {
         let endpoints = self.notify_endpoints_for_service(indexer).await;
         if endpoints.is_empty() {
             return;
         }
-        let body = match serde_json::to_vec(&json!({
-            "spaces": spaces,
+        let Ok(body_json) = serde_json::to_string(&json!({
+            "spaces": [space],
             "version": version,
-        })) {
-            Ok(b) => Bytes::from(b),
-            Err(_) => return,
+        })) else {
+            return;
         };
         for endpoint in endpoints {
             self.deliver_notify_webhook_best_effort(
                 indexer,
                 &endpoint,
                 NOTIFY_LEASE_CHANGED_NSID,
-                body.clone(),
+                space,
+                None,
+                &body_json,
             )
             .await;
         }
     }
 
-    pub(crate) async fn snapshot_active_space_leases(&self, repo: &RepoDid) -> Vec<SpaceLease> {
+    pub(crate) async fn snapshot_space_deletion_state(
+        &self,
+        repo: &RepoDid,
+    ) -> (Vec<SpaceLease>, u64) {
         let now = self.now_unix_seconds();
-        match self.list_repo_leases_or_empty(repo).await {
-            Ok(leases) => leases.into_iter().filter(|l| l.expires_at > now).collect(),
+        match self.meta.list_leases(repo).await {
+            Ok(leases) => {
+                let max_ver = leases.iter().map(|l| l.lease_version).max().unwrap_or(0);
+                let active = leases.into_iter().filter(|l| l.expires_at > now).collect();
+                (active, max_ver)
+            }
             Err(err) => {
                 tracing::warn!(
                     repo = %repo,
                     error = %err,
                     "failed to list repo leases before deleting private space"
                 );
-                Vec::new()
+                (Vec::new(), 0)
             }
         }
     }
@@ -1202,49 +1299,29 @@ impl KnotService {
         &self,
         repo: &RepoDid,
         active_leases: Vec<SpaceLease>,
+        max_lease_version: u64,
     ) {
+        let version = self
+            .advance_lease_version_best_effort(repo, max_lease_version, "space deleted")
+            .await;
         if active_leases.is_empty() {
             return;
         }
-        let max_lease_version = active_leases
-            .iter()
-            .map(|l| l.lease_version)
-            .max()
-            .unwrap_or(0);
-        let version = match self.advance_lease_version(max_lease_version).await {
-            Ok(v) => v,
-            Err(err) => {
-                tracing::warn!(
-                    repo = %repo,
-                    error = %err,
-                    "failed to persist knot lease_version before notifySpaceDeleted"
-                );
-                max_lease_version
-                    .saturating_add(1)
-                    .max(self.clock.now_unix_micros())
-                    .max(1)
-            }
-        };
-        let Ok(body) = serde_json::to_vec(&json!({
+        let Ok(body_json) = serde_json::to_string(&json!({
             "space": repo.as_str(),
             "version": version,
         })) else {
             return;
         };
-        let body = Bytes::from(body);
         for lease in active_leases {
-            let mut endpoints = self.notify_endpoints_for_service(&lease.indexer).await;
-            if let Some(url) = lease.notify_url
-                && !endpoints.iter().any(|e| e == &url)
-            {
-                endpoints.push(url);
-            }
-            for endpoint in endpoints {
+            for endpoint in self.notify_endpoints_for_service(&lease.indexer).await {
                 self.deliver_notify_webhook_best_effort(
                     &lease.indexer,
                     &endpoint,
                     NOTIFY_SPACE_DELETED_NSID,
-                    body.clone(),
+                    repo,
+                    None,
+                    &body_json,
                 )
                 .await;
             }

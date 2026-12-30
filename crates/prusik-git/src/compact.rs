@@ -2,13 +2,15 @@ use std::collections::{HashMap, HashSet};
 
 use bytes::Bytes;
 use gix_object::tree::EntryKind;
-use prusik_ports::{CompactionSwapTx, PackLocation, PackMeta, PackState};
+use prusik_ports::{CommitRow, CompactionSwapTx, PackLocation, PackMeta, PackState};
 use prusik_types::{ObjectFormat, ObjectKind, Oid, UnixSeconds};
 use serde::{Deserialize, Serialize};
 
 use crate::error::GitError;
-use crate::hash::{PackHasher, kind_from_gix};
-use crate::pack::{PACK_MAGIC, PACK_VERSION, compress_entry, empty_pack, extract_commit_row};
+use crate::hash::kind_from_gix;
+use crate::pack::{
+    begin_pack, compress_entry, empty_pack, estimate_pack_capacity, extract_commit_row, finish_pack,
+};
 use crate::reader::PackObjectReader;
 
 /// Default minimum number of active L0 packs required to trigger compaction.
@@ -22,7 +24,11 @@ pub const DEFAULT_MAX_L0_BYTES: u64 = 32 * 1024 * 1024;
 /// may be deleted from object storage, protecting in-flight clones.
 pub const DEFAULT_RETIRE_GRACE_SECS: i64 = 900;
 
+/// Default maximum packfile size kept inline in metadata storage (64 KiB).
+pub const DEFAULT_INLINE_PACK_THRESHOLD_BYTES: u64 = 64 * 1024;
+
 const LOOKUP_BATCH_SIZE: usize = 512;
+const COMMIT_PREFETCH_LIMIT: usize = 4096;
 
 /// Policy thresholds and retirement grace period governing LSM packfile
 /// compaction.
@@ -50,12 +56,6 @@ impl CompactionPolicy {
         max_l0_bytes: DEFAULT_MAX_L0_BYTES,
         retire_grace_secs: DEFAULT_RETIRE_GRACE_SECS,
     };
-
-    /// Computes the `retiring_at` timestamp (`now_secs + retire_grace_secs`)
-    /// for packs superseded by compaction.
-    pub const fn retiring_at(self, now_secs: i64) -> i64 {
-        now_secs.saturating_add(self.retire_grace_secs)
-    }
 }
 
 /// Consolidated L1 packfile plan produced by [`compact_packs`].
@@ -72,8 +72,6 @@ pub struct CompactedPack {
     pub pack_id: String,
     /// Self-contained valid Git PACK v2 bytes with verified trailing checksum.
     pub pack_bytes: Bytes,
-    /// Trailing SHA-1 or SHA-256 checksum of `pack_bytes`.
-    pub pack_checksum: Oid,
     /// Exact byte locations of every retained reachable object inside
     /// `pack_bytes` (all stored as non-delta base entries, `delta_base: None`).
     pub objects: Vec<PackLocation>,
@@ -175,6 +173,7 @@ pub async fn compact_packs(
 
     let format = reader.format();
     let limits = reader.limits();
+    reader.prefer_whole_pack_cache();
 
     let all_packs = reader.meta().list_pack_headers(reader.repo()).await?;
     let mut retire_pack_ids = Vec::new();
@@ -219,6 +218,7 @@ pub async fn compact_packs(
     let mut reachable_trees: Vec<Oid> = Vec::new();
     let mut reachable_blobs: Vec<Oid> = Vec::new();
     let mut locations: HashMap<Oid, PackLocation> = HashMap::new();
+    let mut commit_cache: HashMap<Oid, CommitRow> = HashMap::new();
 
     // Iterative BFS reachability walk (no recursion, safe on WASM stacks).
     while !frontier.is_empty() {
@@ -227,12 +227,7 @@ pub async fn compact_packs(
         let mut trees_to_expand = Vec::new();
 
         for chunk in frontier.chunks(LOOKUP_BATCH_SIZE) {
-            let found = reader.meta().lookup_objects(reader.repo(), chunk).await?;
-            if found.len() != chunk.len() {
-                return Err(GitError::Pack(
-                    "meta store lookup_objects returned mismatched length".into(),
-                ));
-            }
+            let found = reader.lookup_locations(chunk).await?;
             for (&oid, maybe_loc) in chunk.iter().zip(found) {
                 let Some(loc) = maybe_loc else {
                     return Err(GitError::MissingObject(oid));
@@ -269,32 +264,37 @@ pub async fn compact_packs(
 
         let mut next_frontier = Vec::new();
 
-        // Expand commits via commit-graph first (zero ObjectStore reads),
-        // falling back to pack reads only for unindexed commits.
+        // Expand commits via batched commit-graph prefetch first (zero
+        // ObjectStore reads), falling back to pack reads only for unindexed
+        // commits.
         if !commits_to_expand.is_empty() {
+            let uncached: Vec<Oid> = commits_to_expand
+                .iter()
+                .copied()
+                .filter(|oid| !commit_cache.contains_key(oid))
+                .collect();
+            if !uncached.is_empty() {
+                let limit = COMMIT_PREFETCH_LIMIT.max(uncached.len());
+                let rows = reader
+                    .meta()
+                    .prefetch_commit_graph(reader.repo(), &uncached, &[], limit)
+                    .await?;
+                for row in rows {
+                    commit_cache.entry(row.oid).or_insert(row);
+                }
+            }
+
             let mut unindexed_commits = Vec::new();
             for commit_oid in commits_to_expand {
-                if let Some(row) = reader.meta().get_commit(reader.repo(), commit_oid).await? {
-                    enqueue_child(
-                        row.tree_oid,
-                        ObjectKind::Tree,
+                if let Some(row) = commit_cache.get(&commit_oid) {
+                    enqueue_commit_children(
+                        row,
                         format,
                         &locations,
                         &mut visited,
                         &mut expected_kinds,
                         &mut next_frontier,
                     )?;
-                    for parent in row.parents {
-                        enqueue_child(
-                            parent,
-                            ObjectKind::Commit,
-                            format,
-                            &locations,
-                            &mut visited,
-                            &mut expected_kinds,
-                            &mut next_frontier,
-                        )?;
-                    }
                 } else {
                     unindexed_commits.push(commit_oid);
                 }
@@ -314,26 +314,15 @@ pub async fn compact_packs(
                         });
                     }
                     let row = extract_commit_row(commit_oid, bytes, format)?;
-                    enqueue_child(
-                        row.tree_oid,
-                        ObjectKind::Tree,
+                    enqueue_commit_children(
+                        &row,
                         format,
                         &locations,
                         &mut visited,
                         &mut expected_kinds,
                         &mut next_frontier,
                     )?;
-                    for parent in row.parents {
-                        enqueue_child(
-                            parent,
-                            ObjectKind::Commit,
-                            format,
-                            &locations,
-                            &mut visited,
-                            &mut expected_kinds,
-                            &mut next_frontier,
-                        )?;
-                    }
+                    commit_cache.insert(commit_oid, row);
                 }
             }
         }
@@ -425,15 +414,12 @@ pub async fn compact_packs(
     limits.check_objects(total_objects)?;
 
     if total_objects == 0 {
-        let pack_bytes = empty_pack(format);
+        let (pack_bytes, _) = empty_pack(format);
         let byte_size = pack_bytes.len() as u64;
         limits.check_pack_bytes(byte_size)?;
-        let pack_checksum = Oid::from_bytes(&pack_bytes[pack_bytes.len() - format.hash_len()..])
-            .expect("empty pack has valid checksum");
         return Ok(CompactedPack {
             pack_id: new_pack_id.to_string(),
             pack_bytes,
-            pack_checksum,
             objects: Vec::new(),
             object_count: 0,
             byte_size,
@@ -462,23 +448,11 @@ pub async fn compact_packs(
         }
     }
 
-    let mut raw_entries = if !raw_copy_locs.is_empty() {
+    let raw_entries = if !raw_copy_locs.is_empty() {
         reader.read_raw_entries(&raw_copy_locs).await?
     } else {
         HashMap::new()
     };
-
-    // Guard against stale metadata where `delta_base` was `None` for an entry
-    // that is actually delta-encoded on disk.
-    raw_entries.retain(|&oid, raw| {
-        let is_non_delta_base = raw
-            .first()
-            .is_some_and(|&first| matches!((first >> 4) & 0x07, 1..=4));
-        if !is_non_delta_base {
-            delta_oids.push(oid);
-        }
-        is_non_delta_base
-    });
 
     let reconstructed = if !delta_oids.is_empty() {
         reader.read_batch(&delta_oids).await?
@@ -486,15 +460,11 @@ pub async fn compact_packs(
         HashMap::new()
     };
 
-    let estimated_bytes: usize = emit_order
-        .iter()
-        .filter_map(|oid| locations.get(oid))
-        .map(|loc| usize::try_from(loc.compressed_len).unwrap_or(0))
-        .fold(12 + format.hash_len(), usize::saturating_add);
-    let mut out = Vec::with_capacity(estimated_bytes.min(4 * 1024 * 1024));
-    out.extend_from_slice(PACK_MAGIC);
-    out.extend_from_slice(&PACK_VERSION.to_be_bytes());
-    out.extend_from_slice(&count_u32.to_be_bytes());
+    let capacity = estimate_pack_capacity(
+        emit_order.iter().filter_map(|oid| locations.get(oid)),
+        format,
+    );
+    let mut out = begin_pack(count_u32, capacity);
 
     let mut new_locations = Vec::with_capacity(total_objects);
     for oid in emit_order {
@@ -526,12 +496,8 @@ pub async fn compact_packs(
         });
     }
 
-    let mut hasher = PackHasher::new(format);
-    hasher.update(&out);
-    let pack_checksum = hasher.try_finalize()?;
-    out.extend_from_slice(pack_checksum.as_bytes());
-
-    let byte_size = out.len() as u64;
+    let (pack_bytes, _) = finish_pack(format, out)?;
+    let byte_size = pack_bytes.len() as u64;
     limits.check_pack_bytes(byte_size)?;
 
     let object_count = total_objects as u64;
@@ -539,14 +505,44 @@ pub async fn compact_packs(
 
     Ok(CompactedPack {
         pack_id: new_pack_id.to_string(),
-        pack_bytes: Bytes::from(out),
-        pack_checksum,
+        pack_bytes,
         objects: new_locations,
         object_count,
         byte_size,
         pruned_objects,
         retire_pack_ids,
     })
+}
+
+fn enqueue_commit_children(
+    row: &CommitRow,
+    format: ObjectFormat,
+    locations: &HashMap<Oid, PackLocation>,
+    visited: &mut HashSet<Oid>,
+    expected_kinds: &mut HashMap<Oid, ObjectKind>,
+    next_frontier: &mut Vec<Oid>,
+) -> Result<(), GitError> {
+    enqueue_child(
+        row.tree_oid,
+        ObjectKind::Tree,
+        format,
+        locations,
+        visited,
+        expected_kinds,
+        next_frontier,
+    )?;
+    for &parent in &row.parents {
+        enqueue_child(
+            parent,
+            ObjectKind::Commit,
+            format,
+            locations,
+            visited,
+            expected_kinds,
+            next_frontier,
+        )?;
+    }
+    Ok(())
 }
 
 fn enqueue_child(

@@ -6,8 +6,6 @@ import type {
   VisibilityStr,
 } from "../types.js";
 
-const MAX_GET_RANDOM_VALUES_BYTES = 65_536;
-
 export interface SchemaMigration {
   readonly version: number;
   readonly sql: string;
@@ -30,135 +28,11 @@ export function nowUnixSecs(): number {
   return Math.floor(Date.now() / 1000);
 }
 
-export function nowUnixMicros(): number {
+function nowUnixMicros(): number {
   return Date.now() * 1000;
 }
 
-export function nowUnixMicrosBigInt(): bigint {
-  return BigInt(Date.now()) * 1000n;
-}
-
-export function randomBytes(len: number): Uint8Array {
-  const out = new Uint8Array(len);
-  for (let offset = 0; offset < len; offset += MAX_GET_RANDOM_VALUES_BYTES) {
-    const end = Math.min(offset + MAX_GET_RANDOM_VALUES_BYTES, len);
-    crypto.getRandomValues(out.subarray(offset, end));
-  }
-  return out;
-}
-
-/**
- * Splits a SQL migration script into executable statements, stripping `--` and
- * `/* ... *\/` comments while preserving semicolons inside quoted literals.
- */
-export function splitSqlStatements(sqlText: string): string[] {
-  const statements: string[] = [];
-  let current = "";
-  let inSingleQuote = false;
-  let inDoubleQuote = false;
-  let inLineComment = false;
-  let inBlockComment = false;
-
-  for (let i = 0; i < sqlText.length; i++) {
-    const ch = sqlText[i]!;
-    const next = sqlText[i + 1];
-
-    if (inLineComment) {
-      if (ch === "\n") {
-        inLineComment = false;
-        current += "\n";
-      }
-      continue;
-    }
-
-    if (inBlockComment) {
-      if (ch === "*" && next === "/") {
-        inBlockComment = false;
-        i++;
-      }
-      continue;
-    }
-
-    if (inSingleQuote) {
-      current += ch;
-      if (ch === "'") {
-        if (next === "'") {
-          current += next;
-          i++;
-        } else {
-          inSingleQuote = false;
-        }
-      }
-      continue;
-    }
-
-    if (inDoubleQuote) {
-      current += ch;
-      if (ch === '"') {
-        if (next === '"') {
-          current += next;
-          i++;
-        } else {
-          inDoubleQuote = false;
-        }
-      }
-      continue;
-    }
-
-    if (ch === "-" && next === "-") {
-      inLineComment = true;
-      i++;
-      continue;
-    }
-
-    if (ch === "/" && next === "*") {
-      inBlockComment = true;
-      i++;
-      continue;
-    }
-
-    if (ch === "'") {
-      inSingleQuote = true;
-      current += ch;
-      continue;
-    }
-
-    if (ch === '"') {
-      inDoubleQuote = true;
-      current += ch;
-      continue;
-    }
-
-    if (ch === ";") {
-      const trimmed = current.trim();
-      if (trimmed.length > 0) {
-        statements.push(trimmed);
-      }
-      current = "";
-      continue;
-    }
-
-    current += ch;
-  }
-
-  const trailing = current.trim();
-  if (trailing.length > 0) {
-    statements.push(trailing);
-  }
-  return statements;
-}
-
-/**
- * Applies versioned SQL migrations tracked in `_schema_migrations`.
- *
- * Call inside `ctx.storage.transactionSync(...)` (or pass `DurableObjectStorage`
- * to `applyMigrationsInTransaction`) so all pending migrations execute
- * atomically in one SQLite transaction.
- */
-export function applyMigrations(
-  sql: SqlStorage,
-  migrations: readonly SchemaMigration[],
-): void {
+function applyMigrations(sql: SqlStorage, migrations: readonly SchemaMigration[]): void {
   sql.exec(
     "CREATE TABLE IF NOT EXISTS _schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)",
   );
@@ -174,9 +48,7 @@ export function applyMigrations(
     if (applied.has(migration.version)) {
       continue;
     }
-    for (const stmt of splitSqlStatements(migration.sql)) {
-      sql.exec(stmt);
-    }
+    sql.exec(migration.sql);
     sql.exec(
       "INSERT INTO _schema_migrations (version, applied_at) VALUES (?, ?)",
       migration.version,
@@ -230,19 +102,16 @@ export function admitJtiInTable(
   expiresMicros: number,
 ): boolean {
   sql.exec(`DELETE FROM ${table} WHERE expires_micros <= ?`, nowUnixMicros());
-  const existing = sql
-    .exec<{ one: number }>(`SELECT 1 AS one FROM ${table} WHERE issuer = ? AND jti = ?`, issuer, jti)
-    .toArray();
-  if (existing.length > 0) {
-    return false;
-  }
-  sql.exec(
-    `INSERT INTO ${table} (issuer, jti, expires_micros) VALUES (?, ?, ?)`,
-    issuer,
-    jti,
-    expiresMicros,
+  return (
+    sql
+      .exec<{ one: number }>(
+        `INSERT OR IGNORE INTO ${table} (issuer, jti, expires_micros) VALUES (?, ?, ?) RETURNING 1 AS one`,
+        issuer,
+        jti,
+        expiresMicros,
+      )
+      .toArray().length > 0
   );
-  return true;
 }
 
 export function paginateLimitPlusOne<T, C>(

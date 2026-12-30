@@ -23,7 +23,7 @@ pub use keys::{
 pub use plc::{
     ATPROTO_METHOD, ATPROTO_PDS_SERVICE, DEFAULT_PLC_DIRECTORY, KNOT_HOME_SERVICE, KNOT_HOME_TYPE,
     PDS_SERVICE_TYPE, PreparedRepoDid, TANGLED_INDEXER_SERVICE, TANGLED_INDEXER_TYPE, did_document,
-    knot_did_document, operation_cid, prepare_repo_did, submit_plc_operation,
+    prepare_repo_did, submit_plc_operation,
 };
 use prusik_ports::PortError;
 use prusik_types::{AccountDid, Handle, ParseError, RepoDid, WireError};
@@ -33,7 +33,7 @@ pub use pubkeys::{
 };
 pub use resolve::{
     DOH_ENDPOINT, IdentityCache, ResolvedIdentity, document_url, parse_did_document, resolve_did,
-    resolve_handle, resolve_handle_dns_txt, resolve_handle_well_known,
+    resolve_handle_dns_txt, resolve_handle_well_known,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -76,8 +76,6 @@ pub enum AtprotoError {
     HandleMismatch { handle: Handle, did: AccountDid },
     #[error("identity {0} recently failed resolution and is negatively cached")]
     NegativelyCached(String),
-    #[error("refusing insecure non-HTTPS URL: {0}")]
-    InsecureScheme(String),
     #[error("PDS listRecords for {did} returned HTTP {status}")]
     PdsStatus { did: AccountDid, status: u16 },
 }
@@ -146,8 +144,7 @@ impl From<AtprotoError> for WireError {
             | AtprotoError::BadEndpoint(_)
             | AtprotoError::HandleUnresolvable(_)
             | AtprotoError::HandleMismatch { .. }
-            | AtprotoError::NegativelyCached(_)
-            | AtprotoError::InsecureScheme(_) => Self::invalid_request(err.to_string()),
+            | AtprotoError::NegativelyCached(_) => Self::invalid_request(err.to_string()),
             AtprotoError::Encode(_) | AtprotoError::PlcOperation(_) => {
                 Self::internal(err.to_string())
             }
@@ -183,16 +180,16 @@ mod tests {
         ];
         for err in permanent {
             let wire = WireError::from(err);
-            assert_eq!(wire.status, StatusCode::BAD_REQUEST);
+            assert_eq!(wire.status(), StatusCode::BAD_REQUEST);
         }
 
         let auth_perm = AtprotoError::DidGone { did, status: 404 }.into_auth_wire_error();
-        assert_eq!(auth_perm.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(auth_perm.status(), StatusCode::UNAUTHORIZED);
 
         let auth_transient = AtprotoError::HttpStatus { status: 503 }.into_auth_wire_error();
-        assert_eq!(auth_transient.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(auth_transient.status(), StatusCode::SERVICE_UNAVAILABLE);
 
         let internal = WireError::from(AtprotoError::Encode("boom".into()));
-        assert_eq!(internal.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(internal.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

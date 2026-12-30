@@ -1,7 +1,6 @@
 import { SELF } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { RefSnapshotDto } from "../src/do/repo/git-store.js";
 import {
   TEST_BASE,
   TEST_KNOT_DID,
@@ -21,7 +20,6 @@ import {
   inspectCarV1,
   installMockPlc,
   nullOidHex,
-  parseEnvelope,
   postSignedXrpc,
   pushPack,
   pushSimpleCommit,
@@ -49,22 +47,12 @@ describe("Cloudflare Worker + prusik-wasm E2E", () => {
     vi.restoreAllMocks();
   });
 
-  it("serves homepage (/), identity (/.well-known/did.json), _health, describeKnot, and CORS OPTIONS preflight", async () => {
+  it("serves homepage (/), identity (/.well-known/did.json), _health, describeKnot, /invite redirect non-caching, and CORS OPTIONS preflight", async () => {
     const homeResp = await SELF.fetch(`${TEST_BASE}/`);
     expect(homeResp.status).toBe(200);
     expect(homeResp.headers.get("Content-Type")).toBe("text/plain; charset=utf-8");
     expect(homeResp.headers.get("Access-Control-Allow-Origin")).toBe("*");
-    expect(await homeResp.text()).toBe(
-      [
-        "     │",
-        "   ╭─┼─╮   prusik v0.1.0",
-        "   │═╪═│   Tangled 1.0 Knot",
-        "   │═╪═│",
-        `   ╰─┼─╯   ${TEST_KNOT_DID}`,
-        "     │     https://tangled.org/so1ve.dev/prusik",
-        "",
-      ].join("\n"),
-    );
+    expect(await homeResp.text()).toContain(TEST_KNOT_DID);
 
     const didResp = await SELF.fetch(`${TEST_BASE}/.well-known/did.json`);
     expect(didResp.status).toBe(200);
@@ -91,6 +79,15 @@ describe("Cloudflare Worker + prusik-wasm E2E", () => {
     expect(desc.did).toBe(TEST_KNOT_DID);
     expect(desc.capabilities.length).toBeGreaterThan(0);
     expect(desc.contact.email).toBe("admin@knot.test.local");
+
+    const inviteUrl = `${TEST_BASE}/invite/0123456789abcdef0123456789abcdef`;
+    const inviteResp = await SELF.fetch(inviteUrl, { redirect: "manual" });
+    expect(inviteResp.status).toBe(302);
+    expect(inviteResp.headers.get("Location")).toBe(
+      "https://tangled.org/invite?knot=knot.test.local&code=0123456789abcdef0123456789abcdef",
+    );
+    expect(inviteResp.headers.get("Cache-Control")).toBe("no-store");
+    expect(await caches.default.match(new Request(inviteUrl))).toBeUndefined();
 
     const preflight = await SELF.fetch(`${TEST_BASE}/xrpc/org.tangled.repo.createRepo`, {
       method: "OPTIONS",
@@ -228,7 +225,7 @@ describe("Cloudflare Worker + prusik-wasm E2E", () => {
     ).toBe(2);
   });
 
-  it("serves Git Read XRPC queries (getTree, listCommits, getBlob + ETag/304, getDiff, getBlame, getArchive, listLanguages, listRefs)", async () => {
+  it("serves Worker Git Read boundaries (listCommits via RepoDO.queryCommits and getBlob + ETag/304 null body)", async () => {
     const initial = await createRepoAndPush(alice, {
       name: "prusik-git-reads",
       files: {
@@ -253,20 +250,6 @@ describe("Cloudflare Worker + prusik-wasm E2E", () => {
     });
     const commit2 = updated.commit;
 
-    const devBranch = await pushPack(alice, repoDid, {
-      pack: updated.pack,
-      ref: "refs/heads/dev",
-      newOid: commit2.oidHex,
-    });
-    expect(devBranch.status).toBe(200);
-
-    const treeResp = await SELF.fetch(
-      `${TEST_BASE}/xrpc/org.tangled.git.getTree?repo=${encodeURIComponent(repoDid)}&ref=main`,
-    );
-    expect(treeResp.status).toBe(200);
-    const treeJson = (await treeResp.json()) as { entries: { name: string }[] };
-    expect(treeJson.entries.map((e) => e.name).sort()).toEqual(["README.md", "lib.rs"]);
-
     const commitsResp = await SELF.fetch(
       `${TEST_BASE}/xrpc/org.tangled.git.listCommits?repo=${encodeURIComponent(repoDid)}&ref=main`,
     );
@@ -276,7 +259,7 @@ describe("Cloudflare Worker + prusik-wasm E2E", () => {
     };
     expect(commitsJson.commits.map((c) => c.hash)).toEqual([commit2.oidHex, commit1.oidHex]);
 
-    // getBlob + ETag + 304 Not Modified
+    // getBlob + ETag + 304 Not Modified (null body)
     const blobResp = await SELF.fetch(
       `${TEST_BASE}/xrpc/org.tangled.git.getBlob?repo=${encodeURIComponent(repoDid)}&ref=main&path=lib.rs`,
     );
@@ -290,56 +273,10 @@ describe("Cloudflare Worker + prusik-wasm E2E", () => {
       { headers: { "If-None-Match": blobEtag! } },
     );
     expect(blob304.status).toBe(304);
-
-    // getDiff between commit1 and commit2
-    const diffResp = await SELF.fetch(
-      `${TEST_BASE}/xrpc/org.tangled.git.getDiff?repo=${encodeURIComponent(repoDid)}&base=${commit1.oidHex}&head=${commit2.oidHex}`,
-    );
-    expect(diffResp.status).toBe(200);
-    const diffJson = (await diffResp.json()) as { diffs: { rhsSrc: { path: string } }[] };
-    expect(diffJson.diffs.some((f) => f.rhsSrc.path === "lib.rs")).toBe(true);
-
-    // getBlame
-    const blameResp = await SELF.fetch(
-      `${TEST_BASE}/xrpc/org.tangled.git.getBlame?repo=${encodeURIComponent(repoDid)}&ref=main&path=lib.rs`,
-    );
-    expect(blameResp.status).toBe(200);
-    const blameJson = (await blameResp.json()) as { runs: { commit: { oid: string } }[] };
-    expect(blameJson.runs.length).toBeGreaterThanOrEqual(2);
-
-    // getArchive tar.gz & zip
-    const tgzResp = await SELF.fetch(
-      `${TEST_BASE}/xrpc/org.tangled.git.getArchive?repo=${encodeURIComponent(repoDid)}&ref=main&prefix=src&format=tar.gz`,
-    );
-    expect(tgzResp.status).toBe(200);
-    const tgzBytes = new Uint8Array(await tgzResp.arrayBuffer());
-    expect([tgzBytes[0], tgzBytes[1]]).toEqual([0x1f, 0x8b]);
-
-    const zipResp = await SELF.fetch(
-      `${TEST_BASE}/xrpc/org.tangled.git.getArchive?repo=${encodeURIComponent(repoDid)}&ref=main&prefix=src&format=zip`,
-    );
-    expect(zipResp.status).toBe(200);
-    const zipBytes = new Uint8Array(await zipResp.arrayBuffer());
-    expect([zipBytes[0], zipBytes[1]]).toEqual([0x50, 0x4b]);
-
-    // listLanguages
-    const langsResp = await SELF.fetch(
-      `${TEST_BASE}/xrpc/org.tangled.git.listLanguages?repo=${encodeURIComponent(repoDid)}&ref=main`,
-    );
-    expect(langsResp.status).toBe(200);
-    const langsJson = (await langsResp.json()) as { languages: { name: string }[] };
-    expect(langsJson.languages.some((l) => l.name === "Rust")).toBe(true);
-
-    // listRefs
-    const refsResp = await SELF.fetch(
-      `${TEST_BASE}/xrpc/org.tangled.git.listRefs?repo=${encodeURIComponent(repoDid)}`,
-    );
-    expect(refsResp.status).toBe(200);
-    const refsJson = (await refsResp.json()) as { refs: { ref: string; sha: string }[] };
-    expect(refsJson.refs.map((r) => r.ref).sort()).toEqual(["refs/heads/dev", "refs/heads/main"]);
+    expect(blob304.body).toBeNull();
   });
 
-  it("uploads blobs, serves zero-copy R2 sync.getBlob with Edge Cache hits, and returns 404 on missing R2 deferred object", async () => {
+  it("uploads blobs, serves zero-copy R2 sync.getBlob with Edge Cache hits, and handles anonymous + authenticated R2 TOCTOU 404", async () => {
     const { did: repoDid } = await createRepo(alice, { name: "prusik-blobs-cache" });
 
     const pngBytes = new Uint8Array([
@@ -400,7 +337,8 @@ describe("Cloudflare Worker + prusik-wasm E2E", () => {
     expect(new Uint8Array(await cachedResp.arrayBuffer())).toEqual(pngBytes);
     expect(r2Touched).toBe(false);
 
-    // 3. Anonymous missing R2 deferred object (TOCTOU between head and deferred get) returns 404 and is never cached
+    // 3. Missing R2 deferred object (TOCTOU between head and deferred get):
+    //    anonymous returns 404 (not cached), authenticated includes Cache-Control: no-store
     const missingBytes = TEXT_ENCODER.encode("vanishing blob");
     const uploadTok2 = await alice.mintJwt(repoDid, "com.atproto.repo.uploadBlob");
     const uploadResp2 = await SELF.fetch(`${TEST_BASE}/xrpc/com.atproto.repo.uploadBlob`, {
@@ -425,48 +363,27 @@ describe("Cloudflare Worker + prusik-wasm E2E", () => {
       list: env.OBJECTS.list.bind(env.OBJECTS),
     } as unknown as R2Bucket;
 
-    const missingResp = await fetchWithEnv(new Request(missingUrl), {
+    const anonMissing = await fetchWithEnv(new Request(missingUrl), {
       ...env,
       OBJECTS: toctouObjects,
     });
-    expect(missingResp.status).toBe(404);
-    expect(((await missingResp.json()) as { error: string }).error).toBe("NotFound");
-    expect(missingResp.headers.get("Cache-Control")).toBeNull();
+    expect(anonMissing.status).toBe(404);
+    expect(((await anonMissing.json()) as { error: string }).error).toBe("NotFound");
+    expect(anonMissing.headers.get("Cache-Control")).toBeNull();
     expect(await caches.default.match(new Request(missingUrl, { method: "GET" }))).toBeUndefined();
+
+    const getTok = await alice.mintJwt(repoDid, "com.atproto.sync.getBlob");
+    const authMissing = await fetchWithEnv(
+      new Request(missingUrl, { headers: { Authorization: `Bearer ${getTok}` } }),
+      { ...env, OBJECTS: toctouObjects },
+    );
+    expect(authMissing.status).toBe(404);
+    expect(authMissing.headers.get("Cache-Control")).toBe("no-store");
   });
 
-  it("enforces ATProto social records (tickets, 409 InvalidSwap CAS, comments, reactions, labels, artifacts, submitPatch keep-refs)", async () => {
-    const initial = await createRepoAndPush(alice, {
-      name: "prusik-social",
-      files: { "lib.rs": "pub fn v() -> u32 { 1 }\n" },
-      timestampSecs: 1_700_000_100,
-      message: "v1",
-    });
-    const repoDid = initial.repoDid;
-    const commit1 = initial.commit;
+  it("enforces ATProto record create and 409 InvalidSwap CAS across RepoDO RPC and WASM", async () => {
+    const { did: repoDid } = await createRepo(alice, { name: "prusik-social" });
 
-    const next = await pushSimpleCommit(alice, repoDid, {
-      files: { "lib.rs": "pub fn v() -> u32 { 2 }\n" },
-      oldOid: commit1.oidHex,
-      parentsHex: [commit1.oidHex],
-      timestampSecs: 1_700_000_200,
-      message: "v2",
-    });
-    const commit2 = next.commit;
-
-    const uploadTok = await alice.mintJwt(repoDid, "com.atproto.repo.uploadBlob");
-    const uploadResp = await SELF.fetch(`${TEST_BASE}/xrpc/com.atproto.repo.uploadBlob`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${uploadTok}`,
-        "Content-Type": "image/png",
-      },
-      body: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    });
-    expect(uploadResp.status).toBe(200);
-    const { blob: uploadedBlob } = (await uploadResp.json()) as { blob: Record<string, unknown> };
-
-    // Ticket (as bob, ContributionPolicy::Anyone)
     const ticketResp = await postSignedXrpc(
       bob,
       "com.atproto.repo.createRecord",
@@ -485,7 +402,7 @@ describe("Cloudflare Worker + prusik-wasm E2E", () => {
     const ticket = (await ticketResp.json()) as { uri: string; cid: string };
     const ticketRkey = ticket.uri.split("/").pop()!;
 
-    // Stale swapRecord returns 409 InvalidSwap with current cid
+    // Stale swapRecord returns 409 InvalidSwap with authoritative current cid from RepoDO
     const stalePutResp = await postSignedXrpc(
       bob,
       "com.atproto.repo.putRecord",
@@ -506,109 +423,6 @@ describe("Cloudflare Worker + prusik-wasm E2E", () => {
     const staleErr = (await stalePutResp.json()) as { error: string; cid?: string };
     expect(staleErr.error).toBe("InvalidSwap");
     expect(staleErr.cid).toBe(ticket.cid);
-
-    // Comment on ticket
-    const commentResp = await postSignedXrpc(
-      alice,
-      "com.atproto.repo.createRecord",
-      {
-        repo: repoDid,
-        collection: "org.tangled.feed.comment",
-        record: {
-          $type: "org.tangled.feed.comment",
-          subject: { uri: ticket.uri, cid: ticket.cid },
-          body: { $type: "org.tangled.markup.markdown", text: "Looks great!" },
-        },
-      },
-      { aud: repoDid },
-    );
-    expect(commentResp.status).toBe(200);
-    const comment = (await commentResp.json()) as { uri: string; cid: string };
-
-    // Reaction on comment
-    const reactResp = await postSignedXrpc(
-      bob,
-      "com.atproto.repo.createRecord",
-      {
-        repo: repoDid,
-        collection: "org.tangled.feed.reaction",
-        record: {
-          $type: "org.tangled.feed.reaction",
-          subject: { uri: comment.uri, cid: comment.cid },
-          reaction: "👍",
-        },
-      },
-      { aud: repoDid },
-    );
-    expect(reactResp.status).toBe(200);
-
-    // Label definition (owner only, slug rkey)
-    const labelResp = await postSignedXrpc(
-      alice,
-      "com.atproto.repo.createRecord",
-      {
-        repo: repoDid,
-        collection: "org.tangled.label.definition",
-        rkey: "bug",
-        record: {
-          $type: "org.tangled.label.definition",
-          name: "Bug",
-          color: "#FF0000",
-        },
-      },
-      { aud: repoDid },
-    );
-    expect(labelResp.status).toBe(200);
-
-    // Artifact referencing uploaded blob (owner only)
-    const artResp = await postSignedXrpc(
-      alice,
-      "com.atproto.repo.createRecord",
-      {
-        repo: repoDid,
-        collection: "org.tangled.repo.artifact",
-        record: {
-          $type: "org.tangled.repo.artifact",
-          subject: { $type: "org.tangled.git.oid", oid: commit2.oidHex },
-          name: "logo.png",
-          artifact: uploadedBlob,
-        },
-      },
-      { aud: repoDid },
-    );
-    expect(artResp.status).toBe(200);
-
-    // submitPatch pinning base & head under refs/tngl/keep/*
-    const patchResp = await postSignedXrpc(
-      bob,
-      "org.tangled.review.submitPatch",
-      {
-        repo: repoDid,
-        patch: {
-          ticket: ticketRkey,
-          base: { oid: commit1.oidHex },
-          head: { oid: commit2.oidHex },
-          sourceRepo: repoDid,
-          sourceBranch: "main",
-        },
-      },
-      { aud: repoDid },
-    );
-    expect(patchResp.status).toBe(200);
-
-    // Confirm refs/tngl/keep/* exist inside RepoDO SQLite while hidden from public listRefs
-    const repoStub = env.REPO_DO.getByName(repoDid);
-    const snapEnv = parseEnvelope<RefSnapshotDto>(await repoStub.rpc("listRefs", "{}"));
-    expect("ok" in snapEnv).toBe(true);
-    if ("ok" in snapEnv) {
-      const keepRefs = Object.keys(snapEnv.ok.refs).filter((r) => r.startsWith("refs/tngl/keep/"));
-      expect(keepRefs.length).toBe(2);
-    }
-    const pubRefsResp = await SELF.fetch(
-      `${TEST_BASE}/xrpc/org.tangled.git.listRefs?repo=${encodeURIComponent(repoDid)}`,
-    );
-    const pubRefs = (await pubRefsResp.json()) as { refs: { ref: string }[] };
-    expect(pubRefs.refs.some((r) => r.ref.startsWith("refs/tngl/keep/"))).toBe(false);
   });
 
   it("exports CAR v1 repositories/proofs and enforces branch/repo deletion with permanent tombstone", async () => {

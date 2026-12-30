@@ -4,13 +4,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
+use futures::StreamExt;
 use prusik_ports::{
-    BoxFuture, ListPage, ObjectMeta, ObjectStore, PortError, PresignRequest, PresignedUrl,
-    PutOptions,
+    BoxFuture, ByteStream, ListPage, ObjectMeta, ObjectStore, PortError, PresignRequest,
+    PresignedUrl, PutOptions,
 };
 
-/// Programmable presign callback for [`MemObjectStore`].
-pub type Presigner =
+type Presigner =
     Box<dyn Fn(PresignRequest) -> Result<Option<PresignedUrl>, PortError> + Send + Sync>;
 
 struct StoredObject {
@@ -26,7 +26,7 @@ pub struct MemObjectStore {
     gets: AtomicUsize,
     range_reads: AtomicUsize,
     default_last_modified: Option<i64>,
-    put_error: Mutex<Option<PortError>>,
+    put_error: Option<PortError>,
     presigner: Option<Presigner>,
 }
 
@@ -43,7 +43,7 @@ impl MemObjectStore {
             gets: AtomicUsize::new(0),
             range_reads: AtomicUsize::new(0),
             default_last_modified: Some(1_700_000_000),
-            put_error: Mutex::new(None),
+            put_error: None,
             presigner: None,
         }
     }
@@ -61,13 +61,9 @@ impl MemObjectStore {
     }
 
     #[must_use]
-    pub fn with_put_error(self, err: PortError) -> Self {
-        *self.put_error.lock().unwrap() = Some(err);
+    pub fn with_put_error(mut self, err: PortError) -> Self {
+        self.put_error = Some(err);
         self
-    }
-
-    pub fn set_put_error(&self, err: Option<PortError>) {
-        *self.put_error.lock().unwrap() = err;
     }
 
     pub fn insert(&self, key: impl Into<String>, body: impl Into<Bytes>) {
@@ -88,10 +84,6 @@ impl MemObjectStore {
                 last_modified_secs,
             },
         );
-    }
-
-    pub fn delete(&self, key: &str) -> bool {
-        self.items.lock().unwrap().remove(key).is_some()
     }
 
     pub fn contains(&self, key: &str) -> bool {
@@ -167,7 +159,7 @@ impl ObjectStore for MemObjectStore {
         body: Bytes,
         opts: PutOptions,
     ) -> BoxFuture<'a, Result<(), PortError>> {
-        if let Some(err) = self.put_error.lock().unwrap().clone() {
+        if let Some(err) = self.put_error.clone() {
             return Box::pin(async move { Err(err) });
         }
         let mut map = self.items.lock().unwrap();
@@ -245,5 +237,44 @@ impl ObjectStore for MemObjectStore {
             None => Ok(None),
         };
         Box::pin(async move { res })
+    }
+}
+
+/// Drains a [`ByteStream`] into a single contiguous [`Bytes`] buffer up to
+/// `max_bytes`.
+pub async fn collect_bounded(mut stream: ByteStream, max_bytes: u64) -> Result<Bytes, PortError> {
+    let mut out = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        let new_len = (out.len() as u64).saturating_add(chunk.len() as u64);
+        if new_len > max_bytes {
+            return Err(PortError::TooLarge { limit: max_bytes });
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_bounded_concatenates_chunks_and_enforces_limit() {
+        futures::executor::block_on(async {
+            let chunks: ByteStream = Box::pin(futures::stream::iter([
+                Ok(Bytes::from_static(b"hello ")),
+                Ok(Bytes::from_static(b"world")),
+            ]));
+            let body = collect_bounded(chunks, 11).await.unwrap();
+            assert_eq!(body.as_ref(), b"hello world");
+
+            let chunks_over: ByteStream = Box::pin(futures::stream::iter([
+                Ok(Bytes::from_static(b"hello ")),
+                Ok(Bytes::from_static(b"world")),
+            ]));
+            let err = collect_bounded(chunks_over, 10).await.unwrap_err();
+            assert!(matches!(err, PortError::TooLarge { limit: 10 }));
+        });
     }
 }

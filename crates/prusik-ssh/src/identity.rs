@@ -1,25 +1,15 @@
-//! SSH identity claims, PDS SSH public-key TTL cache, and SSRF-guarded ATProto
-//! HTTP client for standalone gateway use.
+//! SSH identity claims and PDS SSH public-key TTL cache.
 
 use std::collections::HashMap;
-use std::error::Error;
-use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
-use futures::TryStreamExt;
 use prusik_atproto::{
     AtprotoError, IdentityCache, ResolvedIdentity, SshPublicKey, fetch_pds_ssh_keys,
 };
-use prusik_ports::{BoxFuture, Clock, HttpClient, HttpRequest, HttpResponse, PortError};
+use prusik_ports::{Clock, HttpClient};
 use prusik_types::{AccountDid, Handle, constant_time_eq};
-use url::{Host, Url};
 
-/// Default TTL in seconds for cached PDS SSH public keys per account DID.
-pub const DEFAULT_SSH_KEY_CACHE_TTL_SECS: i64 = 30;
-
+const SSH_KEY_CACHE_TTL_SECS: i64 = 30;
 const MAX_CACHED_ACCOUNTS: usize = 4096;
 
 /// Parsed asserted identity from an SSH login username or `<owner>/<repo>` path
@@ -86,7 +76,6 @@ pub struct IdentityKeyResolver {
     identities: Arc<IdentityCache>,
     http: Arc<dyn HttpClient>,
     clock: Arc<dyn Clock>,
-    key_ttl_secs: i64,
     key_cache: Mutex<HashMap<AccountDid, CachedSshKeys>>,
 }
 
@@ -100,14 +89,8 @@ impl IdentityKeyResolver {
             identities,
             http,
             clock,
-            key_ttl_secs: DEFAULT_SSH_KEY_CACHE_TTL_SECS,
             key_cache: Mutex::new(HashMap::new()),
         }
-    }
-
-    pub fn with_key_ttl_secs(mut self, ttl_secs: i64) -> Self {
-        self.key_ttl_secs = ttl_secs.max(0);
-        self
     }
 
     pub async fn resolve_identity(
@@ -147,7 +130,7 @@ impl IdentityKeyResolver {
         identity: &ResolvedIdentity,
     ) -> Result<Vec<SshPublicKey>, AtprotoError> {
         let now = self.clock.now_unix_seconds();
-        if self.key_ttl_secs > 0 {
+        {
             let guard = self.key_cache.lock().unwrap();
             if let Some(entry) = guard.get(&identity.did)
                 && entry.expires_at_secs > now
@@ -161,7 +144,7 @@ impl IdentityKeyResolver {
         };
         let keys = fetch_pds_ssh_keys(self.http.as_ref(), pds, &identity.did).await?;
 
-        if self.key_ttl_secs > 0 {
+        {
             let mut guard = self.key_cache.lock().unwrap();
             if guard.len() >= MAX_CACHED_ACCOUNTS {
                 guard.retain(|_, v| v.expires_at_secs > now);
@@ -173,7 +156,7 @@ impl IdentityKeyResolver {
                 identity.did.clone(),
                 CachedSshKeys {
                     keys: keys.clone(),
-                    expires_at_secs: now.saturating_add(self.key_ttl_secs),
+                    expires_at_secs: now.saturating_add(SSH_KEY_CACHE_TTL_SECS),
                 },
             );
         }
@@ -182,203 +165,14 @@ impl IdentityKeyResolver {
     }
 }
 
-/// System wall-clock implementation of [`Clock`].
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SystemClock;
-
-impl Clock for SystemClock {
-    fn now_unix_micros(&self) -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros() as u64
-    }
-}
-
-fn is_blocked_v4(v4: Ipv4Addr) -> bool {
-    let octets = v4.octets();
-    v4.is_loopback()
-        || v4.is_private()
-        || v4.is_link_local()
-        || v4.is_unspecified()
-        || v4.is_broadcast()
-        || v4.is_documentation()
-        || v4.is_multicast()
-        || octets[0] == 0
-        || octets[0] >= 240
-        || (octets[0] == 100 && (64..=127).contains(&octets[1]))
-        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
-        || (octets[0] == 198 && (18..=19).contains(&octets[1]))
-}
-
-fn is_non_public_v6(v6: Ipv6Addr) -> bool {
-    let seg = v6.segments();
-    v6.is_loopback()
-        || v6.is_unspecified()
-        || v6.is_multicast()
-        || seg[0..6] == [0, 0, 0, 0, 0, 0]
-        || seg[0..6] == [0, 0, 0, 0, 0xffff, 0]
-        || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0])
-        || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001)
-        || (seg[0] == 0x0100 && seg[1..4] == [0, 0, 0])
-        || (seg[0] == 0x2001 && seg[1] == 0x0000)
-        || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0x0000)
-        || (seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0010)
-        || (seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0020)
-        || (seg[0] == 0x2001 && seg[1] == 0x0db8)
-        || seg[0] == 0x2002
-        || (seg[0] == 0x3fff && (seg[1] & 0xf000) == 0x0000)
-        || (seg[0] & 0xfe00) == 0xfc00
-        || (seg[0] & 0xffc0) == 0xfe80
-        || (seg[0] & 0xffc0) == 0xfec0
-}
-
-fn is_blocked_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_blocked_v4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_blocked_v4(v4);
-            }
-            is_non_public_v6(v6)
-        }
-    }
-}
-
-#[derive(Debug)]
-struct BlockedDnsError(String);
-
-impl fmt::Display for BlockedDnsError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "host {} resolved to non-public address", self.0)
-    }
-}
-
-impl Error for BlockedDnsError {}
-
-struct GuardedResolver;
-
-impl reqwest::dns::Resolve for GuardedResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        Box::pin(async move {
-            let host = name.as_str().to_owned();
-            let resolved: Vec<SocketAddr> =
-                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
-            if resolved.is_empty() {
-                return Err(Box::<dyn Error + Send + Sync>::from(format!(
-                    "{host} resolved to no addresses"
-                )));
-            }
-            if resolved.iter().any(|addr| is_blocked_ip(addr.ip())) {
-                return Err(Box::new(BlockedDnsError(host)));
-            }
-            Ok(Box::new(resolved.into_iter()) as reqwest::dns::Addrs)
-        })
-    }
-}
-
-/// SSRF-guarded [`HttpClient`] for ATProto DID, DoH, handle `.well-known`, and
-/// PDS `listRecords` lookups inside standalone `prusik ssh-gateway`.
-#[derive(Clone, Debug)]
-pub struct AtprotoHttpClient {
-    client: reqwest::Client,
-    max_response_bytes: u64,
-}
-
-impl AtprotoHttpClient {
-    pub fn new() -> Result<Self, PortError> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .read_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(Arc::new(GuardedResolver))
-            .build()
-            .map_err(|err| {
-                PortError::Internal(format!("failed to build ATProto HTTP client: {err}"))
-            })?;
-        Ok(Self {
-            client,
-            max_response_bytes: 16 * 1024 * 1024,
-        })
-    }
-}
-
-fn blocked_literal(url: &Url) -> Option<String> {
-    match url.host()? {
-        Host::Ipv4(ip) if is_blocked_ip(IpAddr::V4(ip)) => Some(ip.to_string()),
-        Host::Ipv6(ip) if is_blocked_ip(IpAddr::V6(ip)) => Some(ip.to_string()),
-        _ => None,
-    }
-}
-
-fn map_reqwest_err(err: &reqwest::Error) -> PortError {
-    let mut source = err.source();
-    while let Some(cur) = source {
-        if let Some(blocked) = cur.downcast_ref::<BlockedDnsError>() {
-            return PortError::BlockedHost(blocked.0.clone());
-        }
-        source = cur.source();
-    }
-    if err.is_timeout() {
-        PortError::Timeout(err.to_string())
-    } else {
-        PortError::Unavailable(err.to_string())
-    }
-}
-
-impl HttpClient for AtprotoHttpClient {
-    fn execute<'a>(&'a self, req: HttpRequest) -> BoxFuture<'a, Result<HttpResponse, PortError>> {
-        let client = self.client.clone();
-        let limit = req.max_response_bytes.unwrap_or(self.max_response_bytes);
-        Box::pin(async move {
-            if !matches!(req.url.scheme(), "http" | "https") {
-                return Err(PortError::InvalidInput(format!(
-                    "unsupported URL scheme {:?}",
-                    req.url.scheme()
-                )));
-            }
-            if let Some(host) = blocked_literal(&req.url) {
-                return Err(PortError::BlockedHost(host));
-            }
-            let mut builder = client.request(req.method, req.url).headers(req.headers);
-            if let Some(body) = req.body {
-                builder = builder.body(body);
-            }
-            let resp = builder.send().await.map_err(|err| map_reqwest_err(&err))?;
-            let status = resp.status();
-            let headers = resp.headers().clone();
-            if resp.content_length().is_some_and(|len| len > limit) {
-                return Err(PortError::TooLarge { limit });
-            }
-            let body = resp
-                .bytes_stream()
-                .map_err(|err| map_reqwest_err(&err))
-                .try_fold(Vec::new(), |mut acc, chunk| async move {
-                    if (acc.len() as u64).saturating_add(chunk.len() as u64) > limit {
-                        return Err(PortError::TooLarge { limit });
-                    }
-                    acc.extend_from_slice(&chunk);
-                    Ok(acc)
-                })
-                .await?;
-            Ok(HttpResponse {
-                status,
-                headers,
-                body: Bytes::from(body),
-            })
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
     use prusik_atproto::K256Signer;
-    use prusik_ports::ManualClock;
-    use prusik_testutil::{MockHttpClient, ok_json_response};
+    use prusik_testutil::{ManualClock, MockHttpClient, ok_json_response};
     use serde_json::json;
+    use url::Url;
 
     use super::*;
 
@@ -411,35 +205,30 @@ mod tests {
         let did = AccountDid::new("did:plc:alicekeycache123456").unwrap();
         let key_line = make_ed25519_authorized_key(0x55);
 
-        let key_line_for_handler = key_line.clone();
-        let multikey = signer.multikey();
-        let http = Arc::new(MockHttpClient::with_handler(move |req| {
-            if req.url.path().ends_with("com.atproto.repo.listRecords") {
-                let query = req.url.query().unwrap_or("");
-                let records = if query.contains("org.tangled.key.sshKey") {
-                    json!({
-                        "records": [{ "value": { "publicKey": key_line_for_handler } }]
-                    })
-                } else {
-                    json!({ "records": [] })
-                };
-                return Ok(ok_json_response(&records));
-            }
-            Ok(ok_json_response(&json!({
-                "id": "did:plc:alicekeycache123456",
-                "alsoKnownAs": ["at://alice.example.com"],
-                "verificationMethod": [{
-                    "id": "did:plc:alicekeycache123456#atproto",
-                    "type": "Multikey",
-                    "publicKeyMultibase": multikey,
-                }],
-                "service": [{
-                    "id": "#atproto_pds",
-                    "type": "AtprotoPersonalDataServer",
-                    "serviceEndpoint": "https://pds.example.com",
-                }]
-            })))
-        }));
+        let http = Arc::new(MockHttpClient::new());
+        http.register_did_actor(
+            did.as_str(),
+            "alice.example.com",
+            &signer.multikey(),
+            Some("https://pds.example.com"),
+            None,
+        );
+        http.set_handler(move |req| {
+            req.url
+                .path()
+                .ends_with("com.atproto.repo.listRecords")
+                .then(|| {
+                    let query = req.url.query().unwrap_or("");
+                    let records = if query.contains("org.tangled.key.sshKey") {
+                        json!({
+                            "records": [{ "value": { "publicKey": key_line } }]
+                        })
+                    } else {
+                        json!({ "records": [] })
+                    };
+                    Ok(ok_json_response(&records))
+                })
+        });
 
         let clock = Arc::new(ManualClock::new(1_700_000_000_000_000));
         let identities = Arc::new(IdentityCache::new(

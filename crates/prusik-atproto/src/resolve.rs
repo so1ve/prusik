@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
+use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 
 use http::{HeaderValue, header};
@@ -416,35 +417,55 @@ async fn resolve_handle_did(
     }
 }
 
-/// Resolves a handle via DNS `_atproto.<handle>` TXT (with fallback to
-/// `https://<handle>/.well-known/atproto-did`) and bidirectionally verifies
-/// that the resolved DID document claims `at://<handle>`.
-pub async fn resolve_handle(
-    http: &dyn HttpClient,
-    plc_directory: &Url,
-    handle: &Handle,
-) -> Result<ResolvedIdentity, AtprotoError> {
-    let did = resolve_handle_did(http, handle).await?;
-    let identity = resolve_did(http, plc_directory, &did).await?;
-    if !identity.claims_handle(handle) {
-        return Err(AtprotoError::HandleMismatch {
-            handle: handle.clone(),
-            did,
-        });
-    }
-    Ok(identity)
-}
-
 #[derive(Clone)]
 enum CachedOutcome<T> {
     Found(T),
     Negative,
 }
 
-#[derive(Clone)]
-struct CacheEntry<T> {
-    outcome: CachedOutcome<T>,
+struct TtlEntry<V> {
+    value: V,
     expires_at_secs: i64,
+}
+
+struct TtlMap<K, V> {
+    entries: HashMap<K, TtlEntry<V>>,
+    max_entries: usize,
+}
+
+impl<K: Eq + Hash, V: Clone> TtlMap<K, V> {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_entries,
+        }
+    }
+
+    fn get(&self, key: &K, now_secs: i64) -> Option<V> {
+        self.entries
+            .get(key)
+            .filter(|entry| entry.expires_at_secs > now_secs)
+            .map(|entry| entry.value.clone())
+    }
+
+    fn insert(&mut self, key: K, value: V, expires_at_secs: i64, now_secs: i64) {
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entries {
+            self.entries
+                .retain(|_, entry| entry.expires_at_secs > now_secs);
+            if self.entries.len() >= self.max_entries {
+                self.entries.clear();
+            }
+        }
+        if self.max_entries > 0 {
+            self.entries.insert(
+                key,
+                TtlEntry {
+                    value,
+                    expires_at_secs,
+                },
+            );
+        }
+    }
 }
 
 /// Portable, lock-light TTL cache for DID documents and handle resolutions.
@@ -454,11 +475,8 @@ struct CacheEntry<T> {
 pub struct IdentityCache {
     plc_directory: Url,
     clock: Arc<dyn Clock>,
-    positive_ttl_secs: i64,
-    negative_ttl_secs: i64,
-    max_entries: usize,
-    dids: Mutex<HashMap<AccountDid, CacheEntry<ResolvedIdentity>>>,
-    handles: Mutex<HashMap<Handle, CacheEntry<AccountDid>>>,
+    dids: Mutex<TtlMap<AccountDid, CachedOutcome<ResolvedIdentity>>>,
+    handles: Mutex<TtlMap<Handle, CachedOutcome<AccountDid>>>,
 }
 
 impl IdentityCache {
@@ -466,22 +484,9 @@ impl IdentityCache {
         Self {
             plc_directory,
             clock,
-            positive_ttl_secs: DEFAULT_POSITIVE_TTL_SECS,
-            negative_ttl_secs: DEFAULT_NEGATIVE_TTL_SECS,
-            max_entries: DEFAULT_MAX_ENTRIES,
-            dids: Mutex::new(HashMap::new()),
-            handles: Mutex::new(HashMap::new()),
+            dids: Mutex::new(TtlMap::new(DEFAULT_MAX_ENTRIES)),
+            handles: Mutex::new(TtlMap::new(DEFAULT_MAX_ENTRIES)),
         }
-    }
-
-    pub fn with_ttls(mut self, positive_ttl_secs: i64, negative_ttl_secs: i64) -> Self {
-        self.positive_ttl_secs = positive_ttl_secs;
-        self.negative_ttl_secs = negative_ttl_secs;
-        self
-    }
-
-    pub fn plc_directory(&self) -> &Url {
-        &self.plc_directory
     }
 
     pub fn now_unix_seconds(&self) -> i64 {
@@ -496,18 +501,13 @@ impl IdentityCache {
         did: &AccountDid,
     ) -> Result<ResolvedIdentity, AtprotoError> {
         let now = self.clock.now_unix_seconds();
-        {
-            let guard = self.dids.lock().unwrap();
-            if let Some(entry) = guard.get(did)
-                && entry.expires_at_secs > now
-            {
-                return match &entry.outcome {
-                    CachedOutcome::Found(identity) => Ok(identity.clone()),
-                    CachedOutcome::Negative => {
-                        Err(AtprotoError::NegativelyCached(did.as_str().to_owned()))
-                    }
-                };
-            }
+        if let Some(outcome) = self.dids.lock().unwrap().get(did, now) {
+            return match outcome {
+                CachedOutcome::Found(identity) => Ok(identity),
+                CachedOutcome::Negative => {
+                    Err(AtprotoError::NegativelyCached(did.as_str().to_owned()))
+                }
+            };
         }
         self.refresh(http, did).await
     }
@@ -519,34 +519,25 @@ impl IdentityCache {
         http: &dyn HttpClient,
         did: &AccountDid,
     ) -> Result<ResolvedIdentity, AtprotoError> {
-        let now = self.clock.now_unix_seconds();
         match resolve_did(http, &self.plc_directory, did).await {
             Ok(identity) => {
-                let mut guard = self.dids.lock().unwrap();
-                if guard.len() >= self.max_entries {
-                    guard.retain(|_, v| v.expires_at_secs > now);
-                    if guard.len() >= self.max_entries {
-                        guard.clear();
-                    }
-                }
-                guard.insert(
+                let now = self.clock.now_unix_seconds();
+                self.dids.lock().unwrap().insert(
                     did.clone(),
-                    CacheEntry {
-                        outcome: CachedOutcome::Found(identity.clone()),
-                        expires_at_secs: now.saturating_add(self.positive_ttl_secs),
-                    },
+                    CachedOutcome::Found(identity.clone()),
+                    now.saturating_add(DEFAULT_POSITIVE_TTL_SECS),
+                    now,
                 );
                 Ok(identity)
             }
             Err(err) => {
                 if err.warrants_negative_cache() {
-                    let mut guard = self.dids.lock().unwrap();
-                    guard.insert(
+                    let now = self.clock.now_unix_seconds();
+                    self.dids.lock().unwrap().insert(
                         did.clone(),
-                        CacheEntry {
-                            outcome: CachedOutcome::Negative,
-                            expires_at_secs: now.saturating_add(self.negative_ttl_secs),
-                        },
+                        CachedOutcome::Negative,
+                        now.saturating_add(DEFAULT_NEGATIVE_TTL_SECS),
+                        now,
                     );
                 }
                 Err(err)
@@ -562,14 +553,7 @@ impl IdentityCache {
         handle: &Handle,
     ) -> Result<ResolvedIdentity, AtprotoError> {
         let now = self.clock.now_unix_seconds();
-        let cached_did = {
-            let guard = self.handles.lock().unwrap();
-            guard
-                .get(handle)
-                .filter(|entry| entry.expires_at_secs > now)
-                .map(|entry| entry.outcome.clone())
-        };
-
+        let cached_did = self.handles.lock().unwrap().get(handle, now);
         let did = match cached_did {
             Some(CachedOutcome::Found(did)) => did,
             Some(CachedOutcome::Negative) => {
@@ -577,31 +561,23 @@ impl IdentityCache {
             }
             None => match resolve_handle_did(http, handle).await {
                 Ok(did) => {
-                    let mut guard = self.handles.lock().unwrap();
-                    if guard.len() >= self.max_entries {
-                        guard.retain(|_, v| v.expires_at_secs > now);
-                        if guard.len() >= self.max_entries {
-                            guard.clear();
-                        }
-                    }
-                    guard.insert(
+                    let now = self.clock.now_unix_seconds();
+                    self.handles.lock().unwrap().insert(
                         handle.clone(),
-                        CacheEntry {
-                            outcome: CachedOutcome::Found(did.clone()),
-                            expires_at_secs: now.saturating_add(self.positive_ttl_secs),
-                        },
+                        CachedOutcome::Found(did.clone()),
+                        now.saturating_add(DEFAULT_POSITIVE_TTL_SECS),
+                        now,
                     );
                     did
                 }
                 Err(err) => {
                     if err.warrants_negative_cache() {
-                        let mut guard = self.handles.lock().unwrap();
-                        guard.insert(
+                        let now = self.clock.now_unix_seconds();
+                        self.handles.lock().unwrap().insert(
                             handle.clone(),
-                            CacheEntry {
-                                outcome: CachedOutcome::Negative,
-                                expires_at_secs: now.saturating_add(self.negative_ttl_secs),
-                            },
+                            CachedOutcome::Negative,
+                            now.saturating_add(DEFAULT_NEGATIVE_TTL_SECS),
+                            now,
                         );
                     }
                     return Err(err);
@@ -622,12 +598,50 @@ impl IdentityCache {
 
 #[cfg(test)]
 mod tests {
-    use prusik_ports::ManualClock;
-    use prusik_testutil::{MockHttpClient, ok_bytes_response};
+    use prusik_ports::{HttpResponse, PortError};
+    use prusik_testutil::{ManualClock, MockHttpClient, ok_bytes_response, ok_json_response};
     use serde_json::json;
 
     use super::*;
     use crate::keys::K256Signer;
+
+    fn status_response(status: http::StatusCode) -> HttpResponse {
+        HttpResponse {
+            status,
+            headers: http::HeaderMap::new(),
+            body: bytes::Bytes::new(),
+        }
+    }
+
+    fn new_cache(clock: &Arc<ManualClock>) -> IdentityCache {
+        IdentityCache::new(
+            Url::parse("https://plc.directory").unwrap(),
+            Arc::clone(clock) as Arc<dyn Clock>,
+        )
+    }
+
+    fn mock_doh_actor(
+        did: &str,
+        handle: &str,
+        multikey: &str,
+        well_known_did: Option<&'static str>,
+        doh_reply: impl Fn(&HttpRequest) -> Result<HttpResponse, PortError> + Send + Sync + 'static,
+    ) -> MockHttpClient {
+        let http = MockHttpClient::new();
+        http.register_did_actor(did, handle, multikey, Some("https://pds.example.com"), None);
+        http.set_handler(move |req| {
+            if req.url.host_str() == Some("cloudflare-dns.com") {
+                return Some(doh_reply(req));
+            }
+            if req.url.path() == "/.well-known/atproto-did"
+                && let Some(wk) = well_known_did
+            {
+                return Some(Ok(ok_bytes_response(wk.as_bytes().to_vec())));
+            }
+            None
+        });
+        http
+    }
 
     #[test]
     fn document_url_handles_did_plc_and_did_web_variants() {
@@ -665,30 +679,17 @@ mod tests {
     fn identity_cache_serves_hits_expires_and_refreshes() {
         let signer = K256Signer::from_slice(&[2u8; 32]).unwrap();
         let did = AccountDid::new("did:plc:alice").unwrap();
-        let doc = serde_json::to_vec(&json!({
-            "id": "did:plc:alice",
-            "alsoKnownAs": ["at://alice.example.com"],
-            "verificationMethod": [{
-                "id": "did:plc:alice#atproto",
-                "type": "Multikey",
-                "controller": "did:plc:alice",
-                "publicKeyMultibase": signer.multikey()
-            }],
-            "service": [{
-                "id": "#atproto_pds",
-                "type": "AtprotoPersonalDataServer",
-                "serviceEndpoint": "https://pds.example.com"
-            }]
-        }))
-        .unwrap();
-
-        let http = MockHttpClient::with_handler(move |_req| Ok(ok_bytes_response(doc.clone())));
+        let http = MockHttpClient::new();
+        http.register_did_actor(
+            "did:plc:alice",
+            "alice.example.com",
+            &signer.multikey(),
+            Some("https://pds.example.com"),
+            None,
+        );
 
         let clock = Arc::new(ManualClock::new(1_000_000_000)); // 1000s
-        let cache = IdentityCache::new(
-            Url::parse("https://plc.directory").unwrap(),
-            Arc::clone(&clock) as Arc<dyn Clock>,
-        );
+        let cache = new_cache(&clock);
 
         futures::executor::block_on(async {
             let id1 = cache.resolve(&http, &did).await.unwrap();
@@ -711,41 +712,132 @@ mod tests {
     }
 
     #[test]
-    fn resolve_handle_enforces_bidirectional_also_known_as() {
-        let signer = K256Signer::from_slice(&[3u8; 32]).unwrap();
-        let doc = serde_json::to_vec(&json!({
-            "id": "did:plc:bob",
-            "alsoKnownAs": ["at://bob.example.com"],
-            "verificationMethod": [{
-                "id": "did:plc:bob#atproto",
-                "type": "Multikey",
-                "publicKeyMultibase": signer.multikey()
-            }],
-            "service": [{
-                "id": "#atproto_pds",
-                "type": "AtprotoPersonalDataServer",
-                "serviceEndpoint": "https://pds.example.com"
-            }]
-        }))
-        .unwrap();
+    fn identity_cache_negative_caches_permanent_errors_not_transients_and_bounds_entries() {
+        let signer = K256Signer::from_slice(&[10u8; 32]).unwrap();
+        let clock = Arc::new(ManualClock::new(1_000_000_000));
+        let cache = new_cache(&clock);
 
-        let http = MockHttpClient::with_handler(move |req| {
-            let body = if req.url.path() == "/.well-known/atproto-did" {
-                b"did:plc:bob\n".to_vec()
-            } else {
-                doc.clone()
-            };
-            Ok(ok_bytes_response(body))
+        let missing = AccountDid::new("did:plc:missing").unwrap();
+        let malformed = AccountDid::new("did:plc:malformed").unwrap();
+        let transient_503 = AccountDid::new("did:plc:flaky503").unwrap();
+        let transient_429 = AccountDid::new("did:plc:flaky429").unwrap();
+
+        let http = MockHttpClient::new();
+        http.register_did_doc(malformed.as_str(), b"{not valid json".to_vec());
+        http.set_handler(|req| match req.url.path() {
+            "/did:plc:flaky503" => Some(Ok(status_response(http::StatusCode::SERVICE_UNAVAILABLE))),
+            "/did:plc:flaky429" => Some(Ok(status_response(http::StatusCode::TOO_MANY_REQUESTS))),
+            _ => None,
         });
 
-        let plc = Url::parse("https://plc.directory").unwrap();
         futures::executor::block_on(async {
-            let ok = resolve_handle(&http, &plc, &Handle::new("bob.example.com").unwrap())
+            // 404 -> DidGone, then cached as NegativelyCached without another
+            // HTTP call.
+            let err1 = cache.resolve(&http, &missing).await.unwrap_err();
+            assert!(matches!(err1, AtprotoError::DidGone { status: 404, .. }));
+            assert_eq!(http.recorded_requests().len(), 1);
+            let err2 = cache.resolve(&http, &missing).await.unwrap_err();
+            assert!(matches!(err2, AtprotoError::NegativelyCached(_)));
+            assert_eq!(http.recorded_requests().len(), 1);
+
+            // Malformed DID doc -> MalformedDocument, then NegativelyCached.
+            let bad1 = cache.resolve(&http, &malformed).await.unwrap_err();
+            assert!(matches!(bad1, AtprotoError::MalformedDocument(_)));
+            let reqs_after_bad = http.recorded_requests().len();
+            let bad2 = cache.resolve(&http, &malformed).await.unwrap_err();
+            assert!(matches!(bad2, AtprotoError::NegativelyCached(_)));
+            assert_eq!(http.recorded_requests().len(), reqs_after_bad);
+
+            // Transient 503 and 429 are NEVER negatively cached.
+            http.clear_recorded();
+            assert!(matches!(
+                cache.resolve(&http, &transient_503).await.unwrap_err(),
+                AtprotoError::HttpStatus { status: 503 }
+            ));
+            assert!(matches!(
+                cache.resolve(&http, &transient_503).await.unwrap_err(),
+                AtprotoError::HttpStatus { status: 503 }
+            ));
+            assert!(matches!(
+                cache.resolve(&http, &transient_429).await.unwrap_err(),
+                AtprotoError::HttpStatus { status: 429 }
+            ));
+            assert!(matches!(
+                cache.resolve(&http, &transient_429).await.unwrap_err(),
+                AtprotoError::HttpStatus { status: 429 }
+            ));
+            assert_eq!(http.recorded_requests().len(), 4);
+
+            // Negative TTL expiry (30s): after 31s, re-fetches and sees newly
+            // registered doc.
+            http.register_did_actor(
+                missing.as_str(),
+                "missing.example.com",
+                &signer.multikey(),
+                Some("https://pds.example.com"),
+                None,
+            );
+            clock.advance_secs(DEFAULT_NEGATIVE_TTL_SECS as u64 + 1);
+            let recovered = cache.resolve(&http, &missing).await.unwrap();
+            assert_eq!(recovered.did, missing);
+
+            // max_entries bound applies to negative entries (both dids and
+            // handles).
+            let bounded_clock = Arc::new(ManualClock::new(2_000_000_000));
+            let bounded = new_cache(&bounded_clock);
+            bounded.dids.lock().unwrap().max_entries = 2;
+            bounded.handles.lock().unwrap().max_entries = 2;
+            let not_found_http = MockHttpClient::new();
+
+            for i in 0..4 {
+                let did = AccountDid::new(format!("did:plc:absent{i}")).unwrap();
+                let _ = bounded.resolve(&not_found_http, &did).await.unwrap_err();
+                assert!(bounded.dids.lock().unwrap().entries.len() <= 2);
+
+                let handle = Handle::new(format!("absent{i}.example.com")).unwrap();
+                let _ = bounded
+                    .resolve_handle(&not_found_http, &handle)
+                    .await
+                    .unwrap_err();
+                assert!(bounded.handles.lock().unwrap().entries.len() <= 2);
+            }
+            // The latest negative handle is still cached and returns
+            // NegativelyCached.
+            let latest_handle = Handle::new("absent3.example.com").unwrap();
+            let reqs_before = not_found_http.recorded_requests().len();
+            assert!(matches!(
+                bounded
+                    .resolve_handle(&not_found_http, &latest_handle)
+                    .await
+                    .unwrap_err(),
+                AtprotoError::NegativelyCached(_)
+            ));
+            assert_eq!(not_found_http.recorded_requests().len(), reqs_before);
+        });
+    }
+
+    #[test]
+    fn resolve_handle_enforces_bidirectional_also_known_as() {
+        let signer = K256Signer::from_slice(&[3u8; 32]).unwrap();
+        let http = mock_doh_actor(
+            "did:plc:bob",
+            "bob.example.com",
+            &signer.multikey(),
+            Some("did:plc:bob\n"),
+            |_req| Ok(status_response(http::StatusCode::NOT_FOUND)),
+        );
+        let clock = Arc::new(ManualClock::new(1_000_000_000));
+        let cache = new_cache(&clock);
+
+        futures::executor::block_on(async {
+            let ok = cache
+                .resolve_handle(&http, &Handle::new("bob.example.com").unwrap())
                 .await
                 .unwrap();
             assert_eq!(ok.did.as_str(), "did:plc:bob");
 
-            let err = resolve_handle(&http, &plc, &Handle::new("impostor.example.com").unwrap())
+            let err = cache
+                .resolve_handle(&http, &Handle::new("impostor.example.com").unwrap())
                 .await
                 .unwrap_err();
             assert!(matches!(err, AtprotoError::HandleMismatch { .. }));
@@ -755,24 +847,27 @@ mod tests {
     #[test]
     fn resolve_handle_uses_doh_txt_first_and_verifies_case_insensitive_also_known_as() {
         let signer = K256Signer::from_slice(&[4u8; 32]).unwrap();
-        let doc = serde_json::to_vec(&json!({
-            "id": "did:plc:so1ve",
-            "alsoKnownAs": ["AT://So1ve.DEV"],
-            "verificationMethod": [{
-                "id": "did:plc:so1ve#atproto",
-                "type": "Multikey",
-                "controller": "did:plc:so1ve",
-                "publicKeyMultibase": signer.multikey()
-            }],
-            "service": [{
-                "id": "#atproto_pds",
-                "type": "AtprotoPersonalDataServer",
-                "serviceEndpoint": "https://pds.example.com"
-            }]
-        }))
-        .unwrap();
-
-        let http = MockHttpClient::with_handler(move |req| {
+        let http = MockHttpClient::new();
+        http.register_did_doc(
+            "did:plc:so1ve",
+            serde_json::to_vec(&json!({
+                "id": "did:plc:so1ve",
+                "alsoKnownAs": ["AT://So1ve.DEV"],
+                "verificationMethod": [{
+                    "id": "did:plc:so1ve#atproto",
+                    "type": "Multikey",
+                    "controller": "did:plc:so1ve",
+                    "publicKeyMultibase": signer.multikey()
+                }],
+                "service": [{
+                    "id": "#atproto_pds",
+                    "type": "AtprotoPersonalDataServer",
+                    "serviceEndpoint": "https://pds.example.com"
+                }]
+            }))
+            .unwrap(),
+        );
+        http.set_handler(|req| {
             if req.url.host_str() == Some("cloudflare-dns.com") {
                 assert_eq!(req.url.path(), "/dns-query");
                 assert_eq!(
@@ -784,38 +879,31 @@ mod tests {
                 let query = req.url.query().unwrap_or("");
                 assert!(query.contains("name=_atproto.so1ve.dev"));
                 assert!(query.contains("type=TXT"));
-                return Ok(prusik_testutil::ok_json_response(&json!({
+                return Some(Ok(ok_json_response(&json!({
                     "Status": 0,
                     "Answer": [
                         { "name": "_atproto.so1ve.dev", "type": 5, "data": "target.example.com." },
                         { "name": "_atproto.so1ve.dev", "type": 16, "data": "\"v=spf1 -all\"" },
                         { "name": "_atproto.so1ve.dev", "type": 16, "data": "\"did=did:plc:\" \"so1ve\"" }
                     ]
-                })));
+                }))));
             }
             if req.url.path() == "/.well-known/atproto-did" {
                 panic!("well-known must not be called when DoH TXT succeeds");
             }
-            Ok(ok_bytes_response(doc.clone()))
+            None
         });
 
-        let plc = Url::parse("https://plc.directory").unwrap();
         let clock = Arc::new(ManualClock::new(2_000_000_000));
-        let cache = IdentityCache::new(plc.clone(), Arc::clone(&clock) as Arc<dyn Clock>);
+        let cache = new_cache(&clock);
 
         futures::executor::block_on(async {
-            let id = resolve_handle(&http, &plc, &Handle::new("so1ve.dev").unwrap())
-                .await
-                .unwrap();
-            assert_eq!(id.did.as_str(), "did:plc:so1ve");
-            assert_eq!(id.handles, vec![Handle::new("so1ve.dev").unwrap()]);
-
-            http.clear_recorded();
             let cached1 = cache
                 .resolve_handle(&http, &Handle::new("SO1VE.DEV").unwrap())
                 .await
                 .unwrap();
             assert_eq!(cached1.did.as_str(), "did:plc:so1ve");
+            assert_eq!(cached1.handles, vec![Handle::new("so1ve.dev").unwrap()]);
             let count_after_first = http.recorded_requests().len();
             assert_eq!(count_after_first, 2); // DoH + PLC
 
@@ -831,76 +919,46 @@ mod tests {
     #[test]
     fn resolve_handle_falls_back_to_well_known_on_doh_failure_non_200_or_ambiguous_txt() {
         let signer = K256Signer::from_slice(&[5u8; 32]).unwrap();
-        let doc = serde_json::to_vec(&json!({
-            "id": "did:plc:carol",
-            "alsoKnownAs": ["at://carol.example.com"],
-            "verificationMethod": [{
-                "id": "did:plc:carol#atproto",
-                "type": "Multikey",
-                "controller": "did:plc:carol",
-                "publicKeyMultibase": signer.multikey()
-            }],
-            "service": [{
-                "id": "#atproto_pds",
-                "type": "AtprotoPersonalDataServer",
-                "serviceEndpoint": "https://pds.example.com"
-            }]
-        }))
-        .unwrap();
-        let plc = Url::parse("https://plc.directory").unwrap();
+        let mk = signer.multikey();
+        let clock = Arc::new(ManualClock::new(2_000_000_000));
         let handle = Handle::new("carol.example.com").unwrap();
 
         // 1. DoH returns HTTP 500 -> falls back to .well-known/atproto-did
-        let doc_500 = doc.clone();
-        let http_500 = MockHttpClient::with_handler(move |req| {
-            if req.url.host_str() == Some("cloudflare-dns.com") {
-                return Ok(prusik_ports::HttpResponse {
-                    status: http::StatusCode::INTERNAL_SERVER_ERROR,
-                    headers: http::HeaderMap::new(),
-                    body: bytes::Bytes::new(),
-                });
-            }
-            if req.url.path() == "/.well-known/atproto-did" {
-                return Ok(ok_bytes_response(b"did:plc:carol".to_vec()));
-            }
-            Ok(ok_bytes_response(doc_500.clone()))
-        });
-        let id = futures::executor::block_on(resolve_handle(&http_500, &plc, &handle)).unwrap();
+        let http_500 = mock_doh_actor(
+            "did:plc:carol",
+            "carol.example.com",
+            &mk,
+            Some("did:plc:carol"),
+            |_| Ok(status_response(http::StatusCode::INTERNAL_SERVER_ERROR)),
+        );
+        let id = futures::executor::block_on(new_cache(&clock).resolve_handle(&http_500, &handle))
+            .unwrap();
         assert_eq!(id.did.as_str(), "did:plc:carol");
 
         // 2. DoH network error -> falls back to .well-known/atproto-did
-        let doc_err = doc.clone();
-        let http_err = MockHttpClient::with_handler(move |req| {
-            if req.url.host_str() == Some("cloudflare-dns.com") {
-                return Err(prusik_ports::PortError::Unavailable("dns offline".into()));
-            }
-            if req.url.path() == "/.well-known/atproto-did" {
-                return Ok(ok_bytes_response(b"did:plc:carol".to_vec()));
-            }
-            Ok(ok_bytes_response(doc_err.clone()))
-        });
-        let id = futures::executor::block_on(resolve_handle(&http_err, &plc, &handle)).unwrap();
+        let http_err = mock_doh_actor(
+            "did:plc:carol",
+            "carol.example.com",
+            &mk,
+            Some("did:plc:carol"),
+            |_| Err(PortError::Unavailable("dns offline".into())),
+        );
+        let id = futures::executor::block_on(new_cache(&clock).resolve_handle(&http_err, &handle))
+            .unwrap();
         assert_eq!(id.did.as_str(), "did:plc:carol");
 
         // 3. Ambiguous DoH TXT (two distinct did= entries) -> rejected by
-        // resolve_handle_dns_txt and falls back to .well-known (or fails when
-        // .well-known is 404).
-        let http_ambiguous = MockHttpClient::with_handler(move |req| {
-            if req.url.host_str() == Some("cloudflare-dns.com") {
-                return Ok(prusik_testutil::ok_json_response(&json!({
+        // resolve_handle_dns_txt and fails when .well-known is 404.
+        let http_ambiguous =
+            mock_doh_actor("did:plc:carol", "carol.example.com", &mk, None, |_| {
+                Ok(ok_json_response(&json!({
                     "Status": 0,
                     "Answer": [
                         { "type": 16, "data": "\"did=did:plc:carol\"" },
                         { "type": 16, "data": "\"did=did:plc:other\"" }
                     ]
-                })));
-            }
-            Ok(prusik_ports::HttpResponse {
-                status: http::StatusCode::NOT_FOUND,
-                headers: http::HeaderMap::new(),
-                body: bytes::Bytes::new(),
-            })
-        });
+                })))
+            });
         futures::executor::block_on(async {
             assert_eq!(
                 resolve_handle_dns_txt(&http_ambiguous, &handle)
@@ -908,28 +966,22 @@ mod tests {
                     .unwrap(),
                 None
             );
-            let err = resolve_handle(&http_ambiguous, &plc, &handle)
+            let err = new_cache(&clock)
+                .resolve_handle(&http_ambiguous, &handle)
                 .await
                 .unwrap_err();
             assert!(matches!(err, AtprotoError::HandleUnresolvable(_)));
         });
 
         // 4. Malformed did= TXT entry alongside a valid one -> rejected by DNS.
-        let http_bad_did = MockHttpClient::with_handler(move |req| {
-            if req.url.host_str() == Some("cloudflare-dns.com") {
-                return Ok(prusik_testutil::ok_json_response(&json!({
-                    "Status": 0,
-                    "Answer": [
-                        { "type": 16, "data": "\"did=did:plc:carol\"" },
-                        { "type": 16, "data": "\"did=not-a-valid-did\"" }
-                    ]
-                })));
-            }
-            Ok(prusik_ports::HttpResponse {
-                status: http::StatusCode::NOT_FOUND,
-                headers: http::HeaderMap::new(),
-                body: bytes::Bytes::new(),
-            })
+        let http_bad_did = mock_doh_actor("did:plc:carol", "carol.example.com", &mk, None, |_| {
+            Ok(ok_json_response(&json!({
+                "Status": 0,
+                "Answer": [
+                    { "type": 16, "data": "\"did=did:plc:carol\"" },
+                    { "type": 16, "data": "\"did=not-a-valid-did\"" }
+                ]
+            })))
         });
         assert_eq!(
             futures::executor::block_on(resolve_handle_dns_txt(&http_bad_did, &handle)).unwrap(),

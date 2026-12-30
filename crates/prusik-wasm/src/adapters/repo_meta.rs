@@ -4,15 +4,15 @@
 use bytes::Bytes;
 use prusik_ports::{
     BlobListPage, BoxFuture, CommitGraphPage, CommitGraphQuery, CommitRow, CompactionSwapTx,
-    GitMetaReader, HandoverRecord, HostedRepo, ImportState, ListRecordsQuery, OutboxEntry,
-    PackLocation, PackMeta, PortError, PrivateOpsPage, PushCommitResult, PushCommitTx,
-    RecordCidEntry, RecordCommitResult, RecordCommitTx, RefSnapshot, RepoGitSnapshot,
-    RepoMetaStore, RepoPatch, SignedAtCommit, SocialIndexEntry, SocialStanding, SpaceLease,
-    StoredBlobMeta, StoredRecord,
+    GitMetaReader, HandoverRecord, HistoricalRecordBlock, HostedRepo, ImportState,
+    ListRecordVersionsQuery, ListRecordsQuery, PackLocation, PackMeta, PortError, PrivateOpsPage,
+    PushCommitResult, PushCommitTx, RecordCidEntry, RecordCommitResult, RecordCommitTx,
+    RecordVersionsPage, RefSnapshot, RepoGitSnapshot, RepoMetaStore, RepoPatch, SignedAtCommit,
+    SocialIndexEntry, SocialStanding, SpaceLease, StoredBlobMeta, StoredRecord,
 };
 use prusik_types::{
-    AccountDid, BlobCid, Oid, RecordCollection, RecordRkey, RepoDid, Sha256Digest, StorageUsage,
-    Tid, UnixSeconds,
+    AccountDid, BlobCid, Oid, RecordCid, RecordCollection, RecordRkey, RepoDid, Sha256Digest,
+    StorageUsage, Tid, UnixSeconds,
 };
 use serde_json::json;
 
@@ -28,24 +28,13 @@ impl GitMetaReader for BridgePorts {
         &'a self,
         repo: &'a RepoDid,
         oids: &'a [Oid],
-    ) -> BoxFuture<'a, Result<Vec<Option<PackLocation>>, PortError>> {
-        Box::pin(async move {
-            self.call_repo(repo, "lookupObjects", &json!({ "oids": oids }))
-                .await
-        })
-    }
-
-    fn lookup_objects_with_bases<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        oids: &'a [Oid],
-        max_depth: usize,
+        max_delta_depth: usize,
     ) -> BoxFuture<'a, Result<Vec<PackLocation>, PortError>> {
         Box::pin(async move {
             self.call_repo(
                 repo,
-                "lookupObjectsWithBases",
-                &json!({ "oids": oids, "max_depth": max_depth }),
+                "lookupObjects",
+                &json!({ "oids": oids, "max_delta_depth": max_delta_depth }),
             )
             .await
         })
@@ -63,17 +52,6 @@ impl GitMetaReader for BridgePorts {
         repo: &'a RepoDid,
     ) -> BoxFuture<'a, Result<Vec<PackMeta>, PortError>> {
         Box::pin(async move { self.call_repo_empty(repo, "listPackHeaders").await })
-    }
-
-    fn get_commit<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        oid: Oid,
-    ) -> BoxFuture<'a, Result<Option<CommitRow>, PortError>> {
-        Box::pin(async move {
-            self.call_repo(repo, "getCommit", &json!({ "oid": oid }))
-                .await
-        })
     }
 
     fn prefetch_commit_graph<'a>(
@@ -192,16 +170,16 @@ impl RepoMetaStore for BridgePorts {
     fn list_record_versions<'a>(
         &'a self,
         repo: &'a RepoDid,
-        query: prusik_ports::ListRecordVersionsQuery,
-    ) -> BoxFuture<'a, Result<prusik_ports::RecordVersionsPage, PortError>> {
+        query: ListRecordVersionsQuery,
+    ) -> BoxFuture<'a, Result<RecordVersionsPage, PortError>> {
         Box::pin(async move { self.call_repo(repo, "listRecordVersions", &query).await })
     }
 
     fn historical_record_blocks<'a>(
         &'a self,
         repo: &'a RepoDid,
-        cids: &'a [prusik_types::RecordCid],
-    ) -> BoxFuture<'a, Result<Vec<prusik_ports::HistoricalRecordBlock>, PortError>> {
+        cids: &'a [RecordCid],
+    ) -> BoxFuture<'a, Result<Vec<HistoricalRecordBlock>, PortError>> {
         Box::pin(async move {
             self.call_repo(repo, "historicalRecordBlocks", &json!({ "cids": cids }))
                 .await
@@ -369,17 +347,6 @@ impl RepoMetaStore for BridgePorts {
         })
     }
 
-    fn outbox_pending<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        limit: u32,
-    ) -> BoxFuture<'a, Result<Vec<OutboxEntry>, PortError>> {
-        Box::pin(async move {
-            self.call_repo(repo, "outboxPending", &json!({ "limit": limit }))
-                .await
-        })
-    }
-
     fn mark_outbox_delivered<'a>(
         &'a self,
         repo: &'a RepoDid,
@@ -490,20 +457,6 @@ impl RepoMetaStore for BridgePorts {
                     "recordLfsObject",
                     &json!({ "oid": oid.to_hex(), "size": size }),
                 )
-                .await?;
-
-            Ok(())
-        })
-    }
-
-    fn delete_lfs_object<'a>(
-        &'a self,
-        repo: &'a RepoDid,
-        oid: &'a Sha256Digest,
-    ) -> BoxFuture<'a, Result<(), PortError>> {
-        Box::pin(async move {
-            let _: () = self
-                .call_repo(repo, "deleteLfsObject", &json!({ "oid": oid.to_hex() }))
                 .await?;
 
             Ok(())

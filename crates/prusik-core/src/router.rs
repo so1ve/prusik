@@ -9,9 +9,148 @@ use prusik_types::{AccountDid, WireError};
 
 use crate::auth::{TransferAuth, credentials};
 use crate::git::imports;
+use crate::git::lfs::LfsError;
 use crate::http_types::{CoreError, CoreRequest, CoreResponse, CoreResult};
 use crate::repo::{governance, handover, space};
 use crate::{KnotService, http_types};
+
+/// Parsed Git Smart HTTP or Git LFS route target (`/{did}/...` or
+/// `/{owner}/{name}/...`).
+pub enum GitLfsRoute {
+    InfoRefs {
+        seg1: String,
+        seg2: Option<String>,
+    },
+    UploadPack {
+        seg1: String,
+        seg2: Option<String>,
+    },
+    ReceivePack {
+        seg1: String,
+        seg2: Option<String>,
+    },
+    UploadArchive {
+        seg1: String,
+        seg2: Option<String>,
+    },
+    LfsBatch {
+        seg1: String,
+        seg2: Option<String>,
+    },
+    LfsObject {
+        seg1: String,
+        seg2: Option<String>,
+        oid: String,
+    },
+}
+
+/// Decodes and classifies a URL path against Git Smart HTTP and Git LFS route
+/// patterns (`/{did}/...` and `/{owner}/{name}/...`).
+pub fn parse_git_lfs_route(path: &str) -> CoreResult<Option<GitLfsRoute>> {
+    let trimmed = path.trim_start_matches('/');
+    let raw_segments: Vec<&str> = trimmed.split('/').collect();
+    let mut segments = Vec::with_capacity(raw_segments.len());
+    for seg in raw_segments {
+        segments.push(http_types::decode_path_segment(seg)?);
+    }
+    let segs: Vec<&str> = segments.iter().map(String::as_str).collect();
+
+    let route = match segs.as_slice() {
+        [s1, "info", "refs"] if !s1.is_empty() => Some(GitLfsRoute::InfoRefs {
+            seg1: (*s1).to_owned(),
+            seg2: None,
+        }),
+        [s1, s2, "info", "refs"] if !s1.is_empty() && !s2.is_empty() => {
+            Some(GitLfsRoute::InfoRefs {
+                seg1: (*s1).to_owned(),
+                seg2: Some((*s2).to_owned()),
+            })
+        }
+        [s1, "git-upload-pack"] if !s1.is_empty() => Some(GitLfsRoute::UploadPack {
+            seg1: (*s1).to_owned(),
+            seg2: None,
+        }),
+        [s1, s2, "git-upload-pack"] if !s1.is_empty() && !s2.is_empty() => {
+            Some(GitLfsRoute::UploadPack {
+                seg1: (*s1).to_owned(),
+                seg2: Some((*s2).to_owned()),
+            })
+        }
+        [s1, "git-receive-pack"] if !s1.is_empty() => Some(GitLfsRoute::ReceivePack {
+            seg1: (*s1).to_owned(),
+            seg2: None,
+        }),
+        [s1, s2, "git-receive-pack"] if !s1.is_empty() && !s2.is_empty() => {
+            Some(GitLfsRoute::ReceivePack {
+                seg1: (*s1).to_owned(),
+                seg2: Some((*s2).to_owned()),
+            })
+        }
+        [s1, "git-upload-archive"] if !s1.is_empty() => Some(GitLfsRoute::UploadArchive {
+            seg1: (*s1).to_owned(),
+            seg2: None,
+        }),
+        [s1, s2, "git-upload-archive"] if !s1.is_empty() && !s2.is_empty() => {
+            Some(GitLfsRoute::UploadArchive {
+                seg1: (*s1).to_owned(),
+                seg2: Some((*s2).to_owned()),
+            })
+        }
+        [s1, "info", "lfs", "objects", "batch"] if !s1.is_empty() => Some(GitLfsRoute::LfsBatch {
+            seg1: (*s1).to_owned(),
+            seg2: None,
+        }),
+        [s1, s2, "info", "lfs", "objects", "batch"] if !s1.is_empty() && !s2.is_empty() => {
+            Some(GitLfsRoute::LfsBatch {
+                seg1: (*s1).to_owned(),
+                seg2: Some((*s2).to_owned()),
+            })
+        }
+        [s1, "info", "lfs", "objects", oid] if !s1.is_empty() && !oid.is_empty() => {
+            Some(GitLfsRoute::LfsObject {
+                seg1: (*s1).to_owned(),
+                seg2: None,
+                oid: (*oid).to_owned(),
+            })
+        }
+        [s1, s2, "info", "lfs", "objects", oid]
+            if !s1.is_empty() && !s2.is_empty() && !oid.is_empty() =>
+        {
+            Some(GitLfsRoute::LfsObject {
+                seg1: (*s1).to_owned(),
+                seg2: Some((*s2).to_owned()),
+                oid: (*oid).to_owned(),
+            })
+        }
+        _ => None,
+    };
+    Ok(route)
+}
+
+/// Returns `true` when `(method, path)` targets a large-payload upload route
+/// (`git-receive-pack`, `git-upload-pack`, LFS object `PUT`, or ATProto/foster
+/// `uploadBlob`) that should use the large body limit rather than the ordinary
+/// JSON XRPC cap.
+pub fn is_large_body_route(method: &Method, path: &str) -> bool {
+    if *method == Method::POST
+        && matches!(
+            path,
+            "/xrpc/com.atproto.repo.uploadBlob" | "/xrpc/org.tangled.temp.server.uploadBlob"
+        )
+    {
+        return true;
+    }
+    if !matches!(*method, Method::POST | Method::PUT) {
+        return false;
+    }
+    match parse_git_lfs_route(path) {
+        Ok(Some(GitLfsRoute::ReceivePack { .. } | GitLfsRoute::UploadPack { .. })) => {
+            *method == Method::POST
+        }
+        Ok(Some(GitLfsRoute::LfsObject { .. })) => *method == Method::PUT,
+        _ => false,
+    }
+}
 
 impl KnotService {
     /// Main framework-agnostic HTTP router handling all Tangled 1.0 endpoints,
@@ -152,13 +291,13 @@ impl KnotService {
             (&Method::POST, UPLOAD_BLOB_NSID) => self.repo_upload_blob(req).await,
             (&Method::POST, SUBMIT_PATCH_NSID) => self.submit_patch(req).await,
 
-            // Private Spaces, Leases & Notify (Milestone 3)
+            // Private Spaces, Leases & Notify
             (&Method::GET, space::LIST_SPACES_NSID) => self.list_spaces(req).await,
             (&Method::GET, space::LIST_REPO_OPS_NSID) => self.list_repo_ops(req).await,
             (&Method::POST, space::REFRESH_LEASE_NSID) => self.refresh_lease(req).await,
             (&Method::POST, space::REGISTER_NOTIFY_NSID) => self.register_notify(req).await,
 
-            // Credentials & Governance (Milestone 3)
+            // Credentials & Governance
             (&Method::POST, credentials::RESERVE_KEY_NSID) => self.reserve_key(req).await,
             (&Method::POST, credentials::MINT_TOKEN_NSID) => self.mint_token(req).await,
             (&Method::POST, credentials::MINT_LINK_NSID) => self.mint_link(req).await,
@@ -169,10 +308,10 @@ impl KnotService {
                 self.redeem_invite_code(req).await
             }
 
-            // Fork & Import status (Milestone 3)
+            // Fork & Import status
             (&Method::GET, imports::GET_IMPORT_STATUS_NSID) => self.get_import_status(req).await,
 
-            // Handover & Foster (Milestone 3)
+            // Handover & Foster
             (&Method::POST, handover::HANDOVER_REPO_NSID) => self.handover_repo(req).await,
             (&Method::POST, handover::CANCEL_HANDOVER_NSID) => self.cancel_handover(req).await,
             (&Method::POST, handover::REPAIR_HANDOVER_NSID) => self.repair_handover(req).await,
@@ -191,112 +330,19 @@ impl KnotService {
     }
 
     async fn route_git_or_lfs(&self, req: &CoreRequest, auth: TransferAuth<'_>) -> CoreResponse {
-        // Match suffix patterns for both `/{did}/...` and
-        // `/{owner}/{name}/...`.
-        enum GitLfsRoute<'a> {
-            InfoRefs {
-                seg1: &'a str,
-                seg2: Option<&'a str>,
-            },
-            UploadPack {
-                seg1: &'a str,
-                seg2: Option<&'a str>,
-            },
-            ReceivePack {
-                seg1: &'a str,
-                seg2: Option<&'a str>,
-            },
-            UploadArchive {
-                seg1: &'a str,
-                seg2: Option<&'a str>,
-            },
-            LfsBatch {
-                seg1: &'a str,
-                seg2: Option<&'a str>,
-            },
-            LfsObject {
-                seg1: &'a str,
-                seg2: Option<&'a str>,
-                oid: &'a str,
-            },
-        }
-
-        let trimmed = req.path.trim_start_matches('/');
-        let raw_segments: Vec<&str> = trimmed.split('/').collect();
-        let mut segments = Vec::with_capacity(raw_segments.len());
-        for seg in raw_segments {
-            match http_types::decode_path_segment(seg) {
-                Ok(decoded) => segments.push(decoded),
-                Err(err) => return CoreResponse::core_error(err),
-            }
-        }
-        let segs: Vec<&str> = segments.iter().map(String::as_str).collect();
-
-        let matched = match segs.as_slice() {
-            [s1, "info", "refs"] => Some(GitLfsRoute::InfoRefs {
-                seg1: s1,
-                seg2: None,
-            }),
-            [s1, s2, "info", "refs"] => Some(GitLfsRoute::InfoRefs {
-                seg1: s1,
-                seg2: Some(s2),
-            }),
-            [s1, "git-upload-pack"] => Some(GitLfsRoute::UploadPack {
-                seg1: s1,
-                seg2: None,
-            }),
-            [s1, s2, "git-upload-pack"] => Some(GitLfsRoute::UploadPack {
-                seg1: s1,
-                seg2: Some(s2),
-            }),
-            [s1, "git-receive-pack"] => Some(GitLfsRoute::ReceivePack {
-                seg1: s1,
-                seg2: None,
-            }),
-            [s1, s2, "git-receive-pack"] => Some(GitLfsRoute::ReceivePack {
-                seg1: s1,
-                seg2: Some(s2),
-            }),
-            [s1, "git-upload-archive"] => Some(GitLfsRoute::UploadArchive {
-                seg1: s1,
-                seg2: None,
-            }),
-            [s1, s2, "git-upload-archive"] => Some(GitLfsRoute::UploadArchive {
-                seg1: s1,
-                seg2: Some(s2),
-            }),
-            [s1, "info", "lfs", "objects", "batch"] => Some(GitLfsRoute::LfsBatch {
-                seg1: s1,
-                seg2: None,
-            }),
-            [s1, s2, "info", "lfs", "objects", "batch"] => Some(GitLfsRoute::LfsBatch {
-                seg1: s1,
-                seg2: Some(s2),
-            }),
-            [s1, "info", "lfs", "objects", oid] => Some(GitLfsRoute::LfsObject {
-                seg1: s1,
-                seg2: None,
-                oid,
-            }),
-            [s1, s2, "info", "lfs", "objects", oid] => Some(GitLfsRoute::LfsObject {
-                seg1: s1,
-                seg2: Some(s2),
-                oid,
-            }),
-            _ => None,
-        };
-
-        let Some(route) = matched else {
-            return CoreResponse::wire_error(&WireError::not_found("route not found"));
+        let route = match parse_git_lfs_route(&req.path) {
+            Ok(Some(route)) => route,
+            Ok(None) => return CoreResponse::wire_error(&WireError::not_found("route not found")),
+            Err(err) => return CoreResponse::core_error(err),
         };
 
         let (seg1, seg2, is_lfs) = match &route {
             GitLfsRoute::InfoRefs { seg1, seg2 }
             | GitLfsRoute::UploadPack { seg1, seg2 }
             | GitLfsRoute::ReceivePack { seg1, seg2 }
-            | GitLfsRoute::UploadArchive { seg1, seg2 } => (*seg1, *seg2, false),
+            | GitLfsRoute::UploadArchive { seg1, seg2 } => (seg1.as_str(), seg2.as_deref(), false),
             GitLfsRoute::LfsBatch { seg1, seg2 } | GitLfsRoute::LfsObject { seg1, seg2, .. } => {
-                (*seg1, *seg2, true)
+                (seg1.as_str(), seg2.as_deref(), true)
             }
         };
 
@@ -333,7 +379,7 @@ impl KnotService {
                     };
                 }
                 return if is_lfs {
-                    CoreResponse::lfs_error(&prusik_lfs::LfsError::NotFound)
+                    CoreResponse::lfs_error(&LfsError::NotFound)
                 } else {
                     CoreResponse::core_error(err)
                 };
@@ -351,7 +397,7 @@ impl KnotService {
             }
             GitLfsRoute::LfsBatch { .. } => self.handle_lfs_batch(req, target, auth).await,
             GitLfsRoute::LfsObject { oid, .. } => {
-                self.handle_lfs_object(req, target, oid, auth).await
+                self.handle_lfs_object(req, target, &oid, auth).await
             }
         }
     }

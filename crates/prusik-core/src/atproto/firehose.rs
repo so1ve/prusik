@@ -3,14 +3,13 @@
 
 use bytes::Bytes;
 use prusik_atrepo::{Ipld, decode_frame, encode, error_frame, info_frame};
-use prusik_ports::FirehoseFrame;
+use prusik_ports::{FirehoseFrame, FirehoseReplay};
 use prusik_types::WireError;
 
-use crate::KnotService;
 use crate::http_types::{CoreError, CoreResult};
 
-/// Outcome of validating a subscriber's `cursor` against the global
-/// [`prusik_ports::FirehoseHub`].
+/// Outcome of validating a subscriber's `cursor` against a [`FirehoseReplay`]
+/// store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FirehoseReplayOutcome {
     /// No cursor supplied — caller should stream only live frames from now on.
@@ -70,56 +69,53 @@ pub fn stamp_frame_seq(frame_bytes: &[u8], seq: i64) -> CoreResult<Bytes> {
     Ok(Bytes::from(out))
 }
 
-impl KnotService {
-    /// Validates `cursor` against `FirehoseHub::{latest_seq, oldest_seq}` and
-    /// fetches replay frames, returning exact `FutureCursor` (`op = -1`) or
-    /// `OutdatedCursor` (`#info`) frames so Axum WebSockets and Cloudflare
-    /// Firehose DO share identical replay semantics.
-    pub async fn subscribe_replay_frames(
-        &self,
-        cursor: Option<i64>,
-        limit: u32,
-    ) -> CoreResult<FirehoseReplayOutcome> {
-        let Some(cursor) = cursor else {
-            return Ok(FirehoseReplayOutcome::LiveOnly);
-        };
-        if cursor < 0 {
-            return Err(CoreError::new(WireError::invalid_request(
-                "cursor must be a non-negative integer",
-            )));
-        }
-
-        let latest = self.firehose.latest_seq().await?;
-        if cursor > latest {
-            let frame = error_frame(
-                "FutureCursor",
-                &format!("cursor {cursor} is ahead of latest sequence {latest}"),
-            )?;
-            return Ok(FirehoseReplayOutcome::FutureCursor(Bytes::from(frame)));
-        }
-
-        let oldest = self.firehose.oldest_seq().await?;
-        let outdated_info = if let Some(oldest_seq) = oldest
-            && cursor < oldest_seq.saturating_sub(1)
-        {
-            let info = info_frame(
-                "OutdatedCursor",
-                &format!(
-                    "requested cursor {cursor} is older than earliest retained sequence {oldest_seq}"
-                ),
-            )?;
-            Some(Bytes::from(info))
-        } else {
-            None
-        };
-
-        let mut frames = self.firehose.replay_frames(cursor, limit).await?;
-        for frame in &mut frames {
-            frame.bytes = stamp_frame_seq(&frame.bytes, frame.seq)?;
-        }
-        Ok(FirehoseReplayOutcome::Replay {
-            info_frame: outdated_info,
-            frames,
-        })
+/// Validates `cursor` against `FirehoseReplay::{latest_seq, oldest_seq}` and
+/// fetches replay frames, returning exact `FutureCursor` (`op = -1`) or
+/// `OutdatedCursor` (`#info`) frames.
+pub async fn subscribe_replay_frames(
+    firehose: &dyn FirehoseReplay,
+    cursor: Option<i64>,
+    limit: u32,
+) -> CoreResult<FirehoseReplayOutcome> {
+    let Some(cursor) = cursor else {
+        return Ok(FirehoseReplayOutcome::LiveOnly);
+    };
+    if cursor < 0 {
+        return Err(CoreError::new(WireError::invalid_request(
+            "cursor must be a non-negative integer",
+        )));
     }
+
+    let latest = firehose.latest_seq().await?;
+    if cursor > latest {
+        let frame = error_frame(
+            "FutureCursor",
+            &format!("cursor {cursor} is ahead of latest sequence {latest}"),
+        )?;
+        return Ok(FirehoseReplayOutcome::FutureCursor(Bytes::from(frame)));
+    }
+
+    let oldest = firehose.oldest_seq().await?;
+    let outdated_info = if let Some(oldest_seq) = oldest
+        && cursor < oldest_seq.saturating_sub(1)
+    {
+        let info = info_frame(
+            "OutdatedCursor",
+            &format!(
+                "requested cursor {cursor} is older than earliest retained sequence {oldest_seq}"
+            ),
+        )?;
+        Some(Bytes::from(info))
+    } else {
+        None
+    };
+
+    let mut frames = firehose.replay_frames(cursor, limit).await?;
+    for frame in &mut frames {
+        frame.bytes = stamp_frame_seq(&frame.bytes, frame.seq)?;
+    }
+    Ok(FirehoseReplayOutcome::Replay {
+        info_frame: outdated_info,
+        frames,
+    })
 }

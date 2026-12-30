@@ -3,14 +3,9 @@ import {
   isComputeOffloadEnabled,
   isLoopbackFetchAllowed,
 } from "../config.js";
-import { nowUnixMicrosBigInt, randomBytes } from "../do/util.js";
 import { guardedHttpFetch } from "../lib/ssrf.js";
 import { handleComputeRpc } from "./offload.js";
-import {
-  enqueueSpaceNotifyRetry,
-  extractSpaceNotifyLxm,
-  isRetryableStatus,
-} from "./queue.js";
+import { enqueueSpaceNotifyRetry, type NotifyRetryJobDto } from "./queue.js";
 import {
   R2ObjectStoreBridge,
   type PresignRequestDto,
@@ -40,12 +35,11 @@ export interface HostBridge {
   registryRpc(method: string, payloadJson: string): Promise<string>;
   firehoseRpc(method: string, payloadJson: string): Promise<string>;
   computeRpc?(method: string, payloadJson: string): Promise<string>;
+  enqueueNotifyRetry?(jobJson: string): Promise<void>;
   httpFetch(
     reqJson: string,
     body: Uint8Array,
   ): Promise<{ status: number; headersJson: string; body: Uint8Array }>;
-  nowUnixMicros(): bigint;
-  randomBytes(len: number): Uint8Array;
 }
 
 interface HostBridgeOptions {
@@ -123,48 +117,37 @@ export function createHostBridge(env: Env, opts: HostBridgeOptions = {}): HostBr
       body: Uint8Array,
     ): Promise<{ status: number; headersJson: string; body: Uint8Array }> {
       const req = JSON.parse(reqJson) as RawHttpFetchRequest;
-      const notifyLxm =
-        env.NOTIFY_QUEUE !== undefined && req.method.toUpperCase() === "POST" && req.has_body
-          ? extractSpaceNotifyLxm(req.url)
-          : null;
-      const notifyQueue = notifyLxm !== null ? env.NOTIFY_QUEUE : undefined;
-
-      try {
-        const resp = await guardedHttpFetch(
-          {
-            method: req.method,
-            url: req.url,
-            headers: req.headers,
-            body: req.has_body ? body : undefined,
-          },
-          {
-            allowLoopback,
-            maxResponseBytes: req.max_response_bytes ?? undefined,
-          },
-        );
-        if (notifyQueue && notifyLxm && isRetryableStatus(resp.status)) {
-          await enqueueSpaceNotifyRetry(notifyQueue, req.url, notifyLxm, req.headers, body);
-        }
-        return {
-          status: resp.status,
-          headersJson: JSON.stringify(resp.headers),
-          body: resp.body,
-        };
-      } catch (err) {
-        if (notifyQueue && notifyLxm) {
-          await enqueueSpaceNotifyRetry(notifyQueue, req.url, notifyLxm, req.headers, body);
-        }
-        throw err;
-      }
+      const resp = await guardedHttpFetch(
+        {
+          method: req.method,
+          url: req.url,
+          headers: req.headers,
+          body: req.has_body ? body : undefined,
+        },
+        {
+          allowLoopback,
+          maxResponseBytes: req.max_response_bytes ?? undefined,
+        },
+      );
+      return {
+        status: resp.status,
+        headersJson: JSON.stringify(resp.headers),
+        body: resp.body,
+      };
     },
-
-    nowUnixMicros: nowUnixMicrosBigInt,
-    randomBytes,
   };
 
   if (offloadEnabled) {
     bridge.computeRpc = async (method: string, payloadJson: string): Promise<string> =>
       handleComputeRpc(env, method, payloadJson);
+  }
+
+  if (env.NOTIFY_QUEUE !== undefined) {
+    const notifyQueue = env.NOTIFY_QUEUE;
+    bridge.enqueueNotifyRetry = async (jobJson: string): Promise<void> => {
+      const job = JSON.parse(jobJson) as NotifyRetryJobDto;
+      await enqueueSpaceNotifyRetry(notifyQueue, job);
+    };
   }
 
   return bridge;

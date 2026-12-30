@@ -6,18 +6,18 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use hmac::{Hmac, KeyInit, Mac};
 use http::{Method, StatusCode, header};
 use prusik_ports::ListRecordsQuery;
 use prusik_social::collaborator_collection;
-use prusik_types::{AccountDid, RepoDid, Visibility, WireError, constant_time_eq};
+use prusik_types::{AccountDid, RepoDid, Visibility, WireError};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 
 use crate::KnotService;
 use crate::http_types::{CoreRequest, CoreResponse, CoreResult};
 
-/// HTTP `Authorization` scheme name used by `prusik ssh-gateway`.
-pub const SSH_AUTH_SCHEME: &str = "PrusikSsh";
+type HmacSha256 = Hmac<Sha256>;
 
 /// Literal `Authorization` header prefix (`"PrusikSsh "`).
 pub const SSH_AUTH_PREFIX: &str = "PrusikSsh ";
@@ -75,35 +75,6 @@ pub fn is_ssh_gateway_auth_header(header_value: &str) -> bool {
     header_value.trim_start().starts_with(SSH_AUTH_PREFIX)
 }
 
-/// Computes RFC 2104 HMAC-SHA256 using `sha2::Sha256`.
-fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    const BLOCK_SIZE: usize = 64;
-    let mut block = [0u8; BLOCK_SIZE];
-    if key.len() > BLOCK_SIZE {
-        let hashed = Sha256::digest(key);
-        block[..hashed.len()].copy_from_slice(&hashed);
-    } else {
-        block[..key.len()].copy_from_slice(key);
-    }
-
-    let mut ipad = [0x36u8; BLOCK_SIZE];
-    let mut opad = [0x5cu8; BLOCK_SIZE];
-    for i in 0..BLOCK_SIZE {
-        ipad[i] ^= block[i];
-        opad[i] ^= block[i];
-    }
-
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(data);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_hash);
-    outer.finalize().into()
-}
-
 /// Signs `claims` with `secret`, returning the complete `Authorization` header
 /// value `"PrusikSsh <b64url(json)>.<b64url(hmac_sha256)>"`.
 ///
@@ -113,8 +84,10 @@ pub fn sign_ssh_gateway_token(secret: &str, claims: &SshGatewayClaims) -> String
     let payload_json =
         serde_json::to_vec(claims).expect("SshGatewayClaims JSON serialization is infallible");
     let payload_b64 = URL_SAFE_NO_PAD.encode(&payload_json);
-    let mac = hmac_sha256(secret.as_bytes(), payload_b64.as_bytes());
-    let mac_b64 = URL_SAFE_NO_PAD.encode(mac);
+    let mut mac =
+        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts keys of any length");
+    mac.update(payload_b64.as_bytes());
+    let mac_b64 = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
     format!("{SSH_AUTH_PREFIX}{payload_b64}.{mac_b64}")
 }
 
@@ -140,10 +113,10 @@ pub fn verify_ssh_gateway_token(
     }
 
     let provided_mac = URL_SAFE_NO_PAD.decode(mac_b64).ok()?;
-    let expected_mac = hmac_sha256(secret.as_bytes(), payload_b64.as_bytes());
-    if !constant_time_eq(&provided_mac, &expected_mac) {
-        return None;
-    }
+    let mut mac =
+        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts keys of any length");
+    mac.update(payload_b64.as_bytes());
+    mac.verify_slice(&provided_mac).ok()?;
 
     let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
     let claims: SshGatewayClaims = serde_json::from_slice(&payload_bytes).ok()?;
@@ -216,7 +189,7 @@ impl KnotService {
     ) -> CoreResult<Option<SshRepoAccessResponse>> {
         let target = match self.resolve_git_route_repo(seg1, seg2).await {
             Ok(target) => target,
-            Err(err) if err.status == StatusCode::NOT_FOUND => return Ok(None),
+            Err(err) if err.status() == StatusCode::NOT_FOUND => return Ok(None),
             Err(err) => return Err(err),
         };
         let collaborators = self
@@ -282,36 +255,7 @@ impl KnotService {
 
 #[cfg(test)]
 mod tests {
-    use prusik_types::lowercase_hex;
-
     use super::*;
-
-    #[test]
-    fn hmac_sha256_matches_rfc_4231_test_vectors() {
-        // RFC 4231 Test Case 1 (20-byte key)
-        let mac1 = hmac_sha256(&[0x0bu8; 20], b"Hi There");
-        assert_eq!(
-            lowercase_hex(&mac1),
-            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
-        );
-
-        // RFC 4231 Test Case 2 ("Jefe")
-        let mac2 = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
-        assert_eq!(
-            lowercase_hex(&mac2),
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-        );
-
-        // RFC 4231 Test Case 6 (131-byte key > 64-byte SHA-256 block size)
-        let mac6 = hmac_sha256(
-            &[0xaau8; 131],
-            b"Test Using Larger Than Block-Size Key - Hash Key First",
-        );
-        assert_eq!(
-            lowercase_hex(&mac6),
-            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
-        );
-    }
 
     #[test]
     fn sign_and_verify_transfer_and_repo_access_tokens() {

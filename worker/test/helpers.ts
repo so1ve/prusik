@@ -1,7 +1,19 @@
-import { SELF, createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
+import { SELF, createExecutionContext, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
+import { env } from "cloudflare:workers";
 import { expect, vi } from "vitest";
+import type {
+  OutboxEntryDto,
+  RecordWriteDto,
+  SignedAtCommitDto,
+} from "../src/do/repo/atproto-store.js";
+import type {
+  CommitRowDto,
+  PackLocationDto,
+  PackMetaDto,
+  RefUpdateDto,
+} from "../src/do/repo/git-store.js";
+import type { RepoDO } from "../src/do/repo/index.js";
 import worker from "../src/index.js";
-import { base64ToBytes, bytesToHex, hexToBytes } from "../src/lib/encoding.js";
 import type { RpcEnvelope } from "../src/lib/errors.js";
 import type { HostedRepoDto } from "../src/types.js";
 
@@ -13,7 +25,7 @@ const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
 const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
-export function base58Encode(bytes: Uint8Array): string {
+function base58Encode(bytes: Uint8Array): string {
   if (bytes.length === 0) {
     return "";
   }
@@ -45,11 +57,7 @@ export function base58Encode(bytes: Uint8Array): string {
 }
 
 export function base64UrlEncode(bytes: Uint8Array): string {
-  let binary = "";
-  for (const b of bytes) {
-    binary += String.fromCharCode(b);
-  }
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  return bytes.toBase64({ alphabet: "base64url", omitPadding: true });
 }
 
 export function concatBytes(...parts: Uint8Array[]): Uint8Array {
@@ -68,7 +76,7 @@ export async function sha256(data: Uint8Array): Promise<Uint8Array> {
   return new Uint8Array(digest);
 }
 
-export async function sha1(data: Uint8Array): Promise<Uint8Array> {
+async function sha1(data: Uint8Array): Promise<Uint8Array> {
   const digest = await crypto.subtle.digest("SHA-1", data);
   return new Uint8Array(digest);
 }
@@ -314,7 +322,7 @@ export async function hashGitObject(
   const oidBytes = format === "sha256" ? await sha256(full) : await sha1(full);
   return {
     type,
-    oidHex: bytesToHex(oidBytes),
+    oidHex: oidBytes.toHex(),
     oidBytes,
     payload,
   };
@@ -509,7 +517,7 @@ export function pktLine(data: string | Uint8Array): Uint8Array {
 }
 
 export const PKT_FLUSH = TEXT_ENCODER.encode("0000");
-export const PKT_DELIM = TEXT_ENCODER.encode("0001");
+const PKT_DELIM = TEXT_ENCODER.encode("0001");
 
 export function buildReceivePackBody(commands: readonly string[], pack: Uint8Array): Uint8Array {
   const parts: Uint8Array[] = [];
@@ -551,12 +559,12 @@ export function buildV2FetchBody(opts: {
   return concatBytes(...parts);
 }
 
-export interface ParsedPktItem {
+interface ParsedPktItem {
   kind: "flush" | "delim" | "response_end" | "data";
   data?: Uint8Array;
 }
 
-export function parsePktLines(bytes: Uint8Array): ParsedPktItem[] {
+function parsePktLines(bytes: Uint8Array): ParsedPktItem[] {
   const items: ParsedPktItem[] = [];
   let pos = 0;
   while (pos + 4 <= bytes.byteLength) {
@@ -756,19 +764,65 @@ export function nullOidHex(format: GitHashFormat): string {
 }
 
 // ---------------------------------------------------------------------------
-// Shared RPC, JWT, Repo Creation, Pack-Push, and Isolated-Knot Test Helpers
+// Shared RPC, JWT, Repo Creation, and Pack-Push Test Helpers
 // ---------------------------------------------------------------------------
 
 export function parseEnvelope<T>(raw: string): RpcEnvelope<T> {
   return JSON.parse(raw) as RpcEnvelope<T>;
 }
 
+export interface PartialCommitPushTx {
+  ref_updates?: RefUpdateDto[];
+  new_default_branch?: string | null;
+  pack?: PackMetaDto | null;
+  objects?: PackLocationDto[];
+  commits?: CommitRowDto[];
+  record_writes?: RecordWriteDto[];
+  at_commit?: SignedAtCommitDto | null;
+  outbox?: OutboxEntryDto | null;
+}
+
+export async function rpcCommitPush<T = unknown>(
+  stub: DurableObjectStub<RepoDO>,
+  partial: PartialCommitPushTx,
+): Promise<RpcEnvelope<T>> {
+  const raw = await stub.rpc(
+    "commitPush",
+    JSON.stringify({
+      ref_updates: partial.ref_updates ?? [],
+      new_default_branch: partial.new_default_branch ?? null,
+      pack: partial.pack ?? null,
+      objects: partial.objects ?? [],
+      commits: partial.commits ?? [],
+      record_writes: partial.record_writes ?? [],
+      at_commit: partial.at_commit ?? null,
+      outbox: partial.outbox ?? null,
+    }),
+  );
+  return parseEnvelope<T>(raw);
+}
+
+export async function firehoseLatestSeq(): Promise<number> {
+  const firehose = env.FIREHOSE_DO.getByName("global");
+  return runInDurableObject(firehose, (_instance, state) => {
+    const meta =
+      state.storage.sql
+        .exec<{ latest_seq: number }>("SELECT latest_seq FROM firehose_meta WHERE id = 1")
+        .toArray()[0]?.latest_seq ?? 0;
+    const frames =
+      state.storage.sql
+        .exec<{ max_seq: number }>("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM firehose_frames")
+        .toArray()[0]?.max_seq ?? 0;
+    return Math.max(meta, frames);
+  });
+}
+
 export function decodeJwtClaims(token: string): Record<string, unknown> {
   const parts = token.split(".");
   expect(parts).toHaveLength(3);
-  const b64 = parts[1]!.replace(/-/g, "+").replace(/_/g, "/");
-  const padded = b64 + "===".slice((b64.length + 3) % 4);
-  return JSON.parse(TEXT_DECODER.decode(base64ToBytes(padded))) as Record<string, unknown>;
+  return JSON.parse(
+    TEXT_DECODER.decode(Uint8Array.fromBase64(parts[1]!, { alphabet: "base64url" })),
+  ) as Record<string, unknown>;
 }
 
 export function sampleHostedRepo(
@@ -1052,42 +1106,3 @@ export async function createRepoAndPush(
     ...pushed,
   };
 }
-
-function prefixDoNamespace<T extends Rpc.DurableObjectBranded | undefined>(
-  ns: DurableObjectNamespace<T>,
-  prefix: string,
-): DurableObjectNamespace<T> {
-  return {
-    getByName(name: string) {
-      return ns.getByName(`${prefix}:${name}`);
-    },
-    idFromName(name: string) {
-      return ns.idFromName(`${prefix}:${name}`);
-    },
-    idFromString: ns.idFromString.bind(ns),
-    newUniqueId: ns.newUniqueId.bind(ns),
-    get: ns.get.bind(ns),
-    jurisdiction: ns.jurisdiction.bind(ns),
-  } as unknown as DurableObjectNamespace<T>;
-}
-
-/**
- * Creates a second logically isolated Knot `Env` backed by real Durable Objects
- * under distinct DO names (`${prefix}:...`), useful for multi-knot tests (such
- * as origin -> foster handover) without sharing DO state or mutating SQL.
- */
-export function createIsolatedKnotEnv(
-  baseEnv: Env,
-  prefix: string,
-  overrides: Partial<Env> = {},
-): Env {
-  return {
-    ...baseEnv,
-    ...overrides,
-    REPO_DO: prefixDoNamespace(baseEnv.REPO_DO, prefix),
-    REGISTRY_DO: prefixDoNamespace(baseEnv.REGISTRY_DO, prefix),
-    FIREHOSE_DO: prefixDoNamespace(baseEnv.FIREHOSE_DO, prefix),
-  };
-}
-
-export { bytesToHex, hexToBytes };

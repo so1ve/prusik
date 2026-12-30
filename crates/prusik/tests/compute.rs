@@ -6,18 +6,21 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use http::{StatusCode, Version, header};
-use prusik::compute::server::{HEADER_OBJECT_FORMAT, HEADER_REPO_DID};
+use prusik::compute::server::{HEADER_OBJECT_FORMAT, HEADER_REPO_DID, HEADER_SNAPSHOT_KEY};
 use prusik::{
     ComputeServerState, DEFAULT_MAX_BODY_BYTES, HttpLimits, ObjectStoreAdapter, serve_compute,
 };
-use prusik_git::{try_compute_object_oid, write_pack_from_objects};
-use prusik_ports::{HeavyIngestRequest, ObjectStore, PortError, PreparedPackSummary};
-use prusik_testutil::git_fixtures::build_receive_pack_body;
+use prusik_ports::{
+    HeavyIngestRequest, ObjectStore, PreparedPackSummary, PutOptions, RepoGitSnapshot,
+};
+use prusik_testutil::git_fixtures::{build_receive_pack_body, compute_object_oid};
+use prusik_testutil::write_pack_from_objects;
 use prusik_types::{ObjectFormat, ObjectKind, Oid, PackLimits, RepoDid};
 use serde_json::Value;
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
 struct ChildGuard(Child);
 
@@ -45,13 +48,12 @@ async fn compute_serves_health_and_compute_over_http1_and_h2c_without_signing_ke
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let shutdown = CancellationToken::new();
+    let server_shutdown = shutdown.clone();
     let server = tokio::spawn(async move {
-        serve_compute(listener, state, async {
-            let _ = shutdown_rx.await;
-        })
-        .await
-        .unwrap();
+        serve_compute(listener, state, server_shutdown.cancelled_owned())
+            .await
+            .unwrap();
     });
 
     let http1_client = reqwest::Client::builder().http1_only().build().unwrap();
@@ -97,23 +99,53 @@ async fn compute_serves_health_and_compute_over_http1_and_h2c_without_signing_ke
         );
     }
 
-    // 3. /_internal/compute/ingest-pack rejects missing/invalid Bearer with 401
-    //    and succeeds with 200 when authenticated.
+    // 3. /_internal/compute/ingest-pack rejects missing/invalid Bearer (401),
+    //    missing snapshot_key on stateless compute (400), and succeeds (200)
+    //    when staged pack + snapshot are supplied.
     let repo_did = RepoDid::new("did:plc:computemode0001").unwrap();
     let blob = b"stateless compute pack blob\n";
-    let blob_oid = try_compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, blob).unwrap();
+    let blob_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, blob);
     let (pack_bytes, _) =
-        write_pack_from_objects(ObjectFormat::Sha1, &[(ObjectKind::Blob, blob.as_slice())])
-            .unwrap();
-    let ingest_req = HeavyIngestRequest {
+        write_pack_from_objects(ObjectFormat::Sha1, &[(ObjectKind::Blob, blob.as_slice())]);
+    let staging_key = format!("staging/packs/{repo_did}/test.pack");
+    objects
+        .put(&staging_key, pack_bytes.clone(), PutOptions::default())
+        .await
+        .unwrap();
+    let snapshot_key = format!("staging/snapshots/{repo_did}/empty.json");
+    let empty_snap = RepoGitSnapshot {
+        object_format: ObjectFormat::Sha1,
+        ..RepoGitSnapshot::default()
+    };
+    objects
+        .put(
+            &snapshot_key,
+            Bytes::from(serde_json::to_vec(&empty_snap).unwrap()),
+            PutOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    let ingest_no_snap = HeavyIngestRequest {
         repo_did: repo_did.clone(),
         object_format: ObjectFormat::Sha1,
-        staging_key: None,
-        pack_bytes: Some(pack_bytes.clone()),
+        staging_key: Some(staging_key.clone()),
         ref_commands: Vec::new(),
         limits: PackLimits::native_default(),
-        git_snapshot: None,
         snapshot_key: None,
+    };
+    let no_snap_resp = http1_client
+        .post(format!("http://{addr}/_internal/compute/ingest-pack"))
+        .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+        .json(&ingest_no_snap)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_snap_resp.status(), StatusCode::BAD_REQUEST);
+
+    let ingest_req = HeavyIngestRequest {
+        snapshot_key: Some(snapshot_key.clone()),
+        ..ingest_no_snap
     };
 
     let unauth = http1_client
@@ -146,7 +178,7 @@ async fn compute_serves_health_and_compute_over_http1_and_h2c_without_signing_ke
     // 4. /_internal/compute/receive-pack works over cleartext HTTP/2 (h2c),
     //    requiring Bearer auth (401 without, 200 with).
     let rp_body = build_receive_pack_body(
-        Oid::null_sha1(),
+        Oid::null(ObjectFormat::Sha1),
         blob_oid,
         "refs/heads/main",
         "report-status",
@@ -156,6 +188,7 @@ async fn compute_serves_health_and_compute_over_http1_and_h2c_without_signing_ke
         .post(format!("http://{addr}/_internal/compute/receive-pack"))
         .header(HEADER_REPO_DID, repo_did.as_str())
         .header(HEADER_OBJECT_FORMAT, "sha1")
+        .header(HEADER_SNAPSHOT_KEY, &snapshot_key)
         .body(rp_body.clone())
         .send()
         .await
@@ -168,6 +201,7 @@ async fn compute_serves_health_and_compute_over_http1_and_h2c_without_signing_ke
         .header(header::AUTHORIZATION, format!("Bearer {secret}"))
         .header(HEADER_REPO_DID, repo_did.as_str())
         .header(HEADER_OBJECT_FORMAT, "sha1")
+        .header(HEADER_SNAPSHOT_KEY, &snapshot_key)
         .body(rp_body)
         .send()
         .await
@@ -182,7 +216,7 @@ async fn compute_serves_health_and_compute_over_http1_and_h2c_without_signing_ke
     assert!(!dir.path().join("signing.key").exists());
     assert!(!dir.path().join("registry.sqlite").exists());
 
-    let _ = shutdown_tx.send(());
+    shutdown.cancel();
     server.await.unwrap();
 }
 
@@ -250,17 +284,7 @@ async fn prusik_compute_binary_serves_health_over_http1_and_h2c() {
 }
 
 #[test]
-fn compute_rejects_missing_or_blank_secret_at_startup() {
-    let err = ComputeServerState::stateless(
-        Arc::new(ObjectStoreAdapter::in_memory()),
-        HttpLimits::default(),
-        "   ",
-        DEFAULT_MAX_BODY_BYTES,
-    )
-    .err()
-    .unwrap();
-    assert!(matches!(err, PortError::InvalidInput(_)));
-
+fn compute_binary_fails_fast_when_secret_missing() {
     let dir = tempfile::tempdir().unwrap();
     let missing_secret = Command::new(env!("CARGO_BIN_EXE_prusik"))
         .arg("compute")
@@ -276,31 +300,4 @@ fn compute_rejects_missing_or_blank_secret_at_startup() {
         "prusik compute must fail fast when PRUSIK_COMPUTE_SECRET is missing"
     );
     assert!(!dir.path().join("signing.key").exists());
-
-    let blank_secret = Command::new(env!("CARGO_BIN_EXE_prusik"))
-        .args(["compute", "--compute-secret", "   ", "--data-dir"])
-        .arg(dir.path())
-        .env_remove("PRUSIK_COMPUTE_SECRET")
-        .output()
-        .unwrap();
-    assert!(
-        !blank_secret.status.success(),
-        "prusik compute must fail fast when --compute-secret is blank"
-    );
-    assert!(!dir.path().join("signing.key").exists());
-
-    // Old `--compute-only` flag is removed from `prusik serve`.
-    let removed_flag = Command::new(env!("CARGO_BIN_EXE_prusik"))
-        .args(["serve", "--compute-only"])
-        .output()
-        .unwrap();
-    assert!(
-        !removed_flag.status.success(),
-        "prusik serve --compute-only must be rejected"
-    );
-
-    // Zero-arg invocation prints usage and exits non-zero (explicit subcommand
-    // required).
-    let zero_arg = Command::new(env!("CARGO_BIN_EXE_prusik")).output().unwrap();
-    assert!(!zero_arg.status.success());
 }

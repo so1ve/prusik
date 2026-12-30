@@ -1,5 +1,5 @@
 CREATE TABLE IF NOT EXISTS record_versions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INTEGER PRIMARY KEY,
     collection TEXT NOT NULL,
     rkey TEXT NOT NULL,
     cid TEXT,

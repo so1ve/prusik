@@ -72,18 +72,18 @@ mod tests {
             oid: Some(oid),
             message: "bad tree header".into(),
         });
-        assert_eq!(corrupt.status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(corrupt.error.as_ref(), "InternalError");
-        assert!(corrupt.message.contains("corrupt git object"));
-        assert!(corrupt.message.contains(&oid.to_hex()));
-        assert!(corrupt.message.contains("bad tree header"));
+        assert_eq!(corrupt.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(corrupt.code(), "InternalError");
+        assert!(corrupt.message().contains("corrupt git object"));
+        assert!(corrupt.message().contains(&oid.to_hex()));
+        assert!(corrupt.message().contains("bad tree header"));
 
         let proto = WireError::from(GitError::Protocol("bad pkt".into()));
-        assert_eq!(proto.status, StatusCode::BAD_REQUEST);
-        assert_eq!(proto.error.as_ref(), "InvalidRequest");
+        assert_eq!(proto.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(proto.code(), "InvalidRequest");
 
         let pack = WireError::from(GitError::Pack("truncated".into()));
-        assert_eq!(pack.status, StatusCode::BAD_REQUEST);
-        assert_eq!(pack.error.as_ref(), "InvalidRequest");
+        assert_eq!(pack.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(pack.code(), "InvalidRequest");
     }
 }

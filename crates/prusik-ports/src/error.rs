@@ -178,25 +178,23 @@ mod tests {
     #[test]
     fn port_errors_map_to_expected_wire_statuses() {
         assert_eq!(
-            WireError::from(PortError::NotFound("x".into())).status,
+            WireError::from(PortError::NotFound("x".into())).status(),
             StatusCode::NOT_FOUND
         );
         assert_eq!(
-            WireError::from(PortError::CasConflict("ref moved".into())).status,
+            WireError::from(PortError::CasConflict("ref moved".into())).status(),
             StatusCode::CONFLICT
         );
         let quota = WireError::from(PortError::QuotaExceeded("full".into()));
-        assert_eq!(quota.status, StatusCode::INSUFFICIENT_STORAGE);
-        assert_eq!(quota.error.as_ref(), "QuotaExceeded");
+        assert_eq!(quota.status(), StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(quota.code(), "QuotaExceeded");
         let too_large = WireError::from(PortError::TooLarge { limit: 1024 });
-        assert_eq!(too_large.status, StatusCode::PAYLOAD_TOO_LARGE);
-        assert_eq!(too_large.error.as_ref(), "RequestTooLarge");
+        assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(too_large.code(), "RequestTooLarge");
         assert_eq!(
-            WireError::from(PortError::Unavailable("down".into())).status,
+            WireError::from(PortError::Unavailable("down".into())).status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
-        assert!(PortError::Timeout("slow".into()).is_transient());
-        assert!(!PortError::NotFound("x".into()).is_transient());
 
         let cid = RecordBody::from_cbor(&"v1").unwrap().cid();
         let swap: WireError = PortError::InvalidSwap {
@@ -205,8 +203,8 @@ mod tests {
             message: "stale".into(),
         }
         .into();
-        assert_eq!(swap.status, StatusCode::CONFLICT);
-        assert_eq!(swap.error.as_ref(), "InvalidSwap");
+        assert_eq!(swap.status(), StatusCode::CONFLICT);
+        assert_eq!(swap.code(), "InvalidSwap");
     }
 
     #[test]

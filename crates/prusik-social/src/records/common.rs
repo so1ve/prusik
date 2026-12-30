@@ -2,7 +2,8 @@
 //! wrappers, mentions, and Markdown markup types.
 
 use prusik_types::{
-    AccountDid, AtUri, Handle, Oid, RecordAddress, RecordBody, RecordCid, RecordCollection, RepoDid,
+    AccountDid, AtUri, Handle, Oid, RecordAddress, RecordBody, RecordCid, RecordCollection,
+    RepoDid, WireError,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -10,7 +11,7 @@ use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::blobs::{ClaimedBlob, MarkupEmbed};
-use crate::{GIT_OID_TYPE, MARKDOWN_TYPE, STRONG_REF_TYPE, SocialError, SocialResult};
+use crate::{GIT_OID_TYPE, MARKDOWN_TYPE, STRONG_REF_TYPE, SocialResult};
 
 pub const MAX_DESCRIPTION_GRAPHEMES: usize = 140;
 pub const MAX_TOPICS: usize = 50;
@@ -33,7 +34,7 @@ pub(super) fn graphemes(text: &str) -> usize {
 
 pub(crate) fn kind_matches(declared: Option<&str>, expected: &str) -> SocialResult<()> {
     match declared {
-        Some(declared) if declared != expected => Err(SocialError::invalid_request(format!(
+        Some(declared) if declared != expected => Err(WireError::invalid_request(format!(
             "the record's $type is {declared}, and this collection is {expected}"
         ))),
         _ => Ok(()),
@@ -44,7 +45,7 @@ pub(crate) fn on_this_repo(repo: &RepoDid, named: &RepoDid, what: &str) -> Socia
     if repo == named {
         Ok(())
     } else {
-        Err(SocialError::invalid_request(format!(
+        Err(WireError::invalid_request(format!(
             "the write is for {}, but the {what}'s repo is {}",
             repo.as_str(),
             named.as_str()
@@ -57,12 +58,12 @@ pub(super) fn decode_record<T: DeserializeOwned>(
     collection: &str,
 ) -> SocialResult<T> {
     serde_json::from_value(value).map_err(|err| {
-        SocialError::invalid_request(format!("Record for {collection} is unusable: {err}"))
+        WireError::invalid_request(format!("Record for {collection} is unusable: {err}"))
     })
 }
 
 pub(crate) fn encode_cbor<T: Serialize>(value: &T) -> SocialResult<RecordBody> {
-    RecordBody::from_cbor(value).map_err(|err| SocialError::invalid_request(err.to_string()))
+    RecordBody::from_cbor(value).map_err(|err| WireError::invalid_request(err.to_string()))
 }
 
 /// Serializes a [`RecordCid`] as a plain text string in BOTH JSON and DAG-CBOR,
@@ -92,7 +93,7 @@ impl StrongCidIn {
             Self::Bare(s) | Self::Linked { link: s } => s,
         };
         RecordCid::parse(&raw).ok_or_else(|| {
-            SocialError::invalid_request(format!(
+            WireError::invalid_request(format!(
                 "a record CID is dag-cbor sha2-256, and {what}'s strongRef cid isn't"
             ))
         })
@@ -101,11 +102,23 @@ impl StrongCidIn {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct StrongRefIn {
+pub(crate) struct StrongRefIn {
     #[serde(rename = "$type", default)]
     kind: Option<String>,
     uri: AtUri,
     cid: StrongCidIn,
+}
+
+impl StrongRefIn {
+    pub(crate) fn into_stored(self) -> SocialResult<StrongRef> {
+        let (_, address) = RecordAddress::parse_at_uri(&self.uri)
+            .map_err(|err| WireError::internal(format!("stored strongRef URI invalid: {err}")))?;
+        let cid = self
+            .cid
+            .into_cid("stored")
+            .map_err(|_| WireError::internal("stored strongRef CID invalid"))?;
+        Ok(StrongRef { address, cid })
+    }
 }
 
 /// Validated `com.atproto.repo.strongRef` targeting a record within the same
@@ -130,14 +143,12 @@ impl StrongRef {
         if let Some(kind) = raw.kind.as_deref()
             && kind != STRONG_REF_TYPE
         {
-            return Err(SocialError::invalid_request(format!(
+            return Err(WireError::invalid_request(format!(
                 "the {what}'s strongRef `$type` is {kind}, expected {STRONG_REF_TYPE}"
             )));
         }
         let (target_repo, address) = RecordAddress::parse_at_uri(&raw.uri).map_err(|err| {
-            SocialError::invalid_request(format!(
-                "the {what}'s uri isn't a valid record URI: {err}"
-            ))
+            WireError::invalid_request(format!("the {what}'s uri isn't a valid record URI: {err}"))
         })?;
         on_this_repo(repo, &target_repo, what)?;
         if !allowed_collections.is_empty() && !allowed_collections.contains(address.collection()) {
@@ -146,7 +157,7 @@ impl StrongRef {
                 .map(RecordCollection::as_str)
                 .collect::<Vec<_>>()
                 .join(" or ");
-            return Err(SocialError::invalid_request(format!(
+            return Err(WireError::invalid_request(format!(
                 "the {what}'s collection is {}, expected {expected}",
                 address.collection()
             )));
@@ -185,7 +196,7 @@ impl OidInput {
         if let Some(kind) = self.kind.as_deref()
             && kind != GIT_OID_TYPE
         {
-            return Err(SocialError::invalid_request(format!(
+            return Err(WireError::invalid_request(format!(
                 "expected `$type` {GIT_OID_TYPE}, got {kind}"
             )));
         }
@@ -300,7 +311,7 @@ impl MarkdownMarkup {
             && raw.text.trim().is_empty()
             && raw.blobs.as_ref().is_none_or(Vec::is_empty)
         {
-            return Err(SocialError::invalid_request(format!(
+            return Err(WireError::invalid_request(format!(
                 "{whose} text is unusable: empty, with no attachments"
             )));
         }
@@ -308,7 +319,7 @@ impl MarkdownMarkup {
         if let Some(mentions) = &raw.mentions
             && mentions.len() > MAX_MENTIONS
         {
-            return Err(SocialError::invalid_request(format!(
+            return Err(WireError::invalid_request(format!(
                 "{whose} mentions are unusable: {} mentions are over the {MAX_MENTIONS} limit",
                 mentions.len()
             )));
@@ -336,14 +347,14 @@ pub(super) struct MarkdownEncoding<'a> {
 
 pub(super) fn validate_markdown_text(text: &str, whose: &str) -> SocialResult<()> {
     if text.len() > MAX_BODY_BYTES {
-        return Err(SocialError::invalid_request(format!(
+        return Err(WireError::invalid_request(format!(
             "{whose} text is unusable: body of {} bytes is over the {MAX_BODY_BYTES} byte limit",
             text.len()
         )));
     }
     let count = graphemes(text);
     if count > MAX_BODY_GRAPHEMES {
-        return Err(SocialError::invalid_request(format!(
+        return Err(WireError::invalid_request(format!(
             "{whose} text is unusable: body of {count} graphemes is over the {MAX_BODY_GRAPHEMES} \
              grapheme limit"
         )));

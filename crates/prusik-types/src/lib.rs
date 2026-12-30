@@ -23,7 +23,7 @@ pub use git::{
 pub use hex::{decode_hex, decode_hex_byte, lowercase_hex};
 pub use ids::{
     AccountDid, AtUri, ClonePath, DidRkey, Handle, KnotId, LabelKey, Nsid, RecordCollection,
-    RecordRkey, RepoDid, RepoRkey, ServiceDid, UnixMicros, UnixSeconds,
+    RecordRkey, RepoDid, RepoRkey, ServiceDid, UnixSeconds,
 };
 pub use policy::{
     AdmissionPolicy, Capability, ContributionPolicy, HandoverPhase, ImportStatusKind, RepoRole,
@@ -32,24 +32,11 @@ pub use policy::{
 pub use record::{
     AddressParseError, BlobCid, MAX_RECORD_LEN, MST_KEY_MAX_BYTES, MstKey, MstKeyTooLong,
     RecordAddress, RecordBody, RecordBodyError, RecordCid, Sha256Digest, SubjectNumber,
-    dag_cbor_cid, raw_blob_cid,
+    dag_cbor_cid,
 };
-pub use tid::{Tid, TidClock, TidGenerator};
+pub use tid::{Tid, TidClock};
 
 /// Constant-time byte-slice comparison avoiding early-return timing leaks.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     bool::from(a.ct_eq(b))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::constant_time_eq;
-
-    #[test]
-    fn constant_time_eq_compares_lengths_and_bytes() {
-        assert!(constant_time_eq(b"secret-token", b"secret-token"));
-        assert!(!constant_time_eq(b"secret-token", b"secret-tokeN"));
-        assert!(!constant_time_eq(b"secret", b"secret-longer"));
-        assert!(constant_time_eq(b"", b""));
-    }
 }

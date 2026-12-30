@@ -5,11 +5,8 @@ pub mod advertise;
 pub mod receive_pack;
 pub mod upload_pack;
 
-pub use advertise::{
-    advertise_receive_pack, advertise_receive_pack_raw, advertise_upload_pack_v1,
-    advertise_upload_pack_v1_raw, advertise_upload_pack_v2, advertise_upload_pack_v2_raw,
-};
-use prusik_types::{ObjectFormat, Oid, RefName};
+pub use advertise::{advertise_receive_pack, advertise_upload_pack_v1, advertise_upload_pack_v2};
+use prusik_types::{ObjectFormat, Oid};
 pub use receive_pack::{
     ReceiveCommand, ReceivePackRequest, RefClassification, RefStatus, format_receive_pack_report,
     parse_receive_pack_request,
@@ -35,22 +32,7 @@ pub fn is_protocol_v2(git_protocol_header: Option<&str>) -> bool {
     git_protocol_header.is_some_and(|hdr| hdr.split(':').any(|token| token.trim() == "version=2"))
 }
 
-/// Returns `true` for knot-reserved internal namespaces (`refs/tngl`,
-/// `refs/cobs`, `refs/cob-checkpoints`, `refs/hidden`, `refs/atproto`,
-/// `refs/knot`) matching exact top-level segments after `refs/` (both
-/// `refs/<ns>` and `refs/<ns>/...`), while permitting public branches such as
-/// `refs/heads/hidden`.
-pub fn is_reserved_ref(name: &str) -> bool {
-    RefName::reserved_namespace_str(name).is_some()
-}
-
-/// Returns `true` if `name` is a public ref visible in Smart HTTP
-/// advertisements.
-pub fn is_public_ref(name: &str) -> bool {
-    RefName::is_public_str(name)
-}
-
-pub(super) fn parse_typed_oid(hex: &str, expected_format: ObjectFormat) -> Result<Oid, GitError> {
+pub(crate) fn parse_typed_oid(hex: &str, expected_format: ObjectFormat) -> Result<Oid, GitError> {
     let oid = Oid::from_hex(hex)
         .map_err(|_| GitError::Protocol(format!("malformed object id: {hex:?}")))?;
     if oid.format() != expected_format {
@@ -60,6 +42,21 @@ pub(super) fn parse_typed_oid(hex: &str, expected_format: ObjectFormat) -> Resul
         });
     }
     Ok(oid)
+}
+
+pub(super) fn parse_object_format_cap(
+    val: &str,
+    expected_format: ObjectFormat,
+) -> Result<ObjectFormat, GitError> {
+    let fmt = ObjectFormat::from_capability(val)
+        .ok_or_else(|| GitError::Protocol(format!("unknown object-format capability: {val}")))?;
+    if fmt != expected_format {
+        return Err(GitError::UnsupportedObjectFormat {
+            expected: expected_format,
+            actual: fmt,
+        });
+    }
+    Ok(fmt)
 }
 
 pub(super) fn trim_lf(s: &str) -> &str {

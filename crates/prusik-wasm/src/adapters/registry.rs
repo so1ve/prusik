@@ -120,10 +120,6 @@ impl RegistryStore for BridgePorts {
         })
     }
 
-    fn list_invite_codes<'a>(&'a self) -> BoxFuture<'a, Result<Vec<InviteCodeRecord>, PortError>> {
-        Box::pin(async move { self.call_registry_empty("listInviteCodes").await })
-    }
-
     fn add_member<'a>(&'a self, member: MemberRecord) -> BoxFuture<'a, Result<(), PortError>> {
         Box::pin(async move {
             let _: () = self.call_registry("addMember", &member).await?;
@@ -144,10 +140,6 @@ impl RegistryStore for BridgePorts {
 
     fn is_member<'a>(&'a self, did: &'a AccountDid) -> BoxFuture<'a, Result<bool, PortError>> {
         Box::pin(async move { self.call_registry("isMember", &json!({ "did": did })).await })
-    }
-
-    fn list_members<'a>(&'a self) -> BoxFuture<'a, Result<Vec<MemberRecord>, PortError>> {
-        Box::pin(async move { self.call_registry_empty("listMembers").await })
     }
 
     fn block_account<'a>(&'a self, record: BlockRecord) -> BoxFuture<'a, Result<(), PortError>> {
@@ -175,10 +167,6 @@ impl RegistryStore for BridgePorts {
         })
     }
 
-    fn list_blocked<'a>(&'a self) -> BoxFuture<'a, Result<Vec<BlockRecord>, PortError>> {
-        Box::pin(async move { self.call_registry_empty("listBlocked").await })
-    }
-
     fn put_reservation<'a>(
         &'a self,
         reservation: KeyReservation,
@@ -188,7 +176,7 @@ impl RegistryStore for BridgePorts {
             let _: () = self
                 .call_registry(
                     "putReservation",
-                    &json!({ "reservation": reservation, "now_secs": now }),
+                    &json!({ "reservation": reservation, "now": now }),
                 )
                 .await?;
 
@@ -261,7 +249,7 @@ impl RegistryStore for BridgePorts {
             let _: () = self
                 .call_registry(
                     "updateRepoStorageBytes",
-                    &json!({ "repo": repo, "total_bytes": total_bytes }),
+                    &json!({ "repo_did": repo, "total_bytes": total_bytes }),
                 )
                 .await?;
 

@@ -6,9 +6,10 @@ pub mod ssh_auth;
 
 use http::{StatusCode, header};
 use prusik_atproto::{
-    CLOCK_SKEW_SECS, VerifiedServiceJwt, extract_auth_jwt, parse_basic_auth, verify_service_jwt,
+    AtprotoError, CLOCK_SKEW_SECS, ParsedServiceJwt, VerifiedServiceJwt, extract_auth_jwt,
+    parse_basic_auth, parse_service_jwt,
 };
-use prusik_ports::{HostedRepo, PortError};
+use prusik_ports::HostedRepo;
 use prusik_types::{
     AccountDid, AdmissionPolicy, ClonePath, Handle, RepoDid, ServiceDid, Visibility, WireError,
     constant_time_eq,
@@ -17,6 +18,7 @@ use prusik_types::{
 use self::credentials::VerifiedLink;
 use self::ssh_auth::{SshGatewayClaims, is_ssh_gateway_auth_header, verify_ssh_gateway_token};
 use crate::KnotService;
+use crate::git::lfs::{BATCH_MEDIA_TYPE, LfsError};
 use crate::http_types::{CoreError, CoreRequest, CoreResponse, CoreResult};
 
 const RECEIVE_PACK_NSID: &str = "org.tangled.git.receivePack";
@@ -78,7 +80,7 @@ impl TransferSurface {
             Self::Git => CoreResponse::wire_error(&WireError::repo_not_found(
                 "repository not found on this knot",
             )),
-            Self::Lfs => CoreResponse::lfs_error(&prusik_lfs::LfsError::NotFound),
+            Self::Lfs => CoreResponse::lfs_error(&LfsError::NotFound),
         }
     }
 
@@ -89,7 +91,7 @@ impl TransferSurface {
             )),
             Self::Lfs => CoreResponse::bytes(
                 StatusCode::FORBIDDEN,
-                prusik_lfs::BATCH_MEDIA_TYPE,
+                BATCH_MEDIA_TYPE,
                 serde_json::to_vec(&serde_json::json!({
                     "message": "not authorized to upload LFS objects to this repository"
                 }))
@@ -97,6 +99,16 @@ impl TransferSurface {
             ),
         }
     }
+}
+
+enum TransferActor {
+    Anonymous,
+    /// Authenticated via SSH session, `PrusikSsh` gateway token, or `mintLink`
+    /// git read link (member-only ACLs, never leased indexers or spindles).
+    Member(AccountDid),
+    /// Authenticated via ATProto Service JWT (may be a member, spindle, or
+    /// actively leased indexer).
+    Jwt(AccountDid),
 }
 
 /// JTI replay retention semantics for an authenticated request.
@@ -169,22 +181,14 @@ impl KnotService {
         if self.is_admin(actor) {
             return Ok(false);
         }
-        match self.registry.is_blocked(actor).await {
-            Ok(flag) => Ok(flag),
-            Err(PortError::Unsupported(_)) => Ok(false),
-            Err(err) => Err(CoreError::from(err)),
-        }
+        Ok(self.registry.is_blocked(actor).await?)
     }
 
     pub(crate) async fn is_account_member(&self, actor: &AccountDid) -> CoreResult<bool> {
         if self.is_admin(actor) {
             return Ok(true);
         }
-        match self.registry.is_member(actor).await {
-            Ok(flag) => Ok(flag),
-            Err(PortError::Unsupported(_)) => Ok(false),
-            Err(err) => Err(CoreError::from(err)),
-        }
+        Ok(self.registry.is_member(actor).await?)
     }
 
     pub(crate) async fn ensure_not_blocked(&self, actor: &AccountDid) -> CoreResult<()> {
@@ -302,18 +306,31 @@ impl KnotService {
         Ok((None, None))
     }
 
-    /// Applies security headers required on every response served via a
-    /// `mintLink` token.
-    pub(crate) fn apply_link_headers(mut resp: CoreResponse, link: &VerifiedLink) -> CoreResponse {
-        if resp.status.is_success()
-            && let Some(filename) = &link.download
-        {
-            let disposition = format!("attachment; filename=\"{filename}\"");
-            resp = resp.with_header(header::CONTENT_DISPOSITION, &disposition);
-        }
-        resp.with_static_header(header::CACHE_CONTROL, "no-store")
-            .with_static_header(header::REFERRER_POLICY, "no-referrer")
-            .with_static_header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+    /// Resolves a repository from query parameter `param_name`, authenticates
+    /// the caller (Bearer JWT or `mintLink` token), and enforces XRPC read ACLs
+    /// for `nsid`.
+    pub(crate) async fn resolve_readable_xrpc_repo(
+        &self,
+        req: &CoreRequest,
+        param_name: &str,
+        nsid: &str,
+        atproto_400: bool,
+    ) -> CoreResult<(HostedRepo, Option<AccountDid>, Option<VerifiedLink>)> {
+        let raw = req
+            .query_param(param_name)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::new(WireError::invalid_request(format!(
+                    "missing {param_name} parameter"
+                )))
+            })?;
+        let hosted = self.lookup_repo_xrpc(&raw, atproto_400).await?;
+        let (actor, verified_link) = self
+            .authenticate_reader_for_repo(req, &hosted.did, nsid)
+            .await?;
+        self.require_xrpc_read_for_method(&hosted, actor.as_ref(), Some(nsid), atproto_400)
+            .await?;
+        Ok((hosted, actor, verified_link))
     }
 
     pub(crate) async fn authenticate_optional(
@@ -360,7 +377,22 @@ impl KnotService {
         let token = extract_auth_jwt(auth_hdr, allow_basic).ok_or_else(|| {
             CoreError::new(WireError::auth_required("invalid Authorization header"))
         })?;
+        let parsed = parse_service_jwt(&token)
+            .map_err(|err| CoreError::new(AtprotoError::from(err).into_auth_wire_error()))?;
+        self.verify_parsed_jwt(parsed, audience, allowed_methods, replay)
+            .await
+    }
 
+    /// Validates claims, verifies signature (with one key-rotation DID refresh
+    /// fallback), and enforces single-use JTI replay protection on an already
+    /// parsed Service JWT.
+    pub(crate) async fn verify_parsed_jwt(
+        &self,
+        parsed: ParsedServiceJwt,
+        audience: AudienceScope<'_>,
+        allowed_methods: &[&str],
+        replay: ReplayMode,
+    ) -> CoreResult<VerifiedServiceJwt> {
         let knot_did = self.knot_id.as_str();
         let expected_audiences: Vec<&str> = match &audience {
             AudienceScope::KnotOnly => vec![knot_did],
@@ -368,15 +400,34 @@ impl KnotService {
             AudienceScope::KnotOrRepo(repo) => vec![knot_did, repo.as_str()],
         };
 
-        let verified = verify_service_jwt(
-            self.http.as_ref(),
-            &self.identities,
-            &token,
-            &expected_audiences,
-            allowed_methods,
-        )
-        .await
-        .map_err(|err| CoreError::new(err.into_auth_wire_error()))?;
+        let now = self.identities.now_unix_seconds();
+        let (jti, lxm) = parsed
+            .check_claims(&expected_audiences, allowed_methods, now)
+            .map_err(|err| CoreError::new(AtprotoError::from(err).into_auth_wire_error()))?;
+
+        let identity = self
+            .identities
+            .resolve(self.http.as_ref(), &parsed.claims.iss)
+            .await
+            .map_err(|err| CoreError::new(err.into_auth_wire_error()))?;
+        if parsed.verify_signature(&identity.signing_key).is_err() {
+            let refreshed = self
+                .identities
+                .refresh(self.http.as_ref(), &parsed.claims.iss)
+                .await
+                .map_err(|err| CoreError::new(err.into_auth_wire_error()))?;
+            parsed
+                .verify_signature(&refreshed.signing_key)
+                .map_err(|err| CoreError::new(AtprotoError::from(err).into_auth_wire_error()))?;
+        }
+
+        let verified = VerifiedServiceJwt {
+            issuer: parsed.claims.iss,
+            aud_did: parsed.claims.aud_did,
+            lxm,
+            jti,
+            exp: parsed.claims.exp,
+        };
 
         if replay == ReplayMode::SingleUse {
             let expires_secs = verified.exp.saturating_add(CLOCK_SKEW_SECS).max(0) as u64;
@@ -409,19 +460,7 @@ impl KnotService {
         raw: &str,
         atproto_400: bool,
     ) -> CoreResult<HostedRepo> {
-        let not_found = || {
-            if atproto_400 {
-                CoreError::new(WireError::named(
-                    http::StatusCode::BAD_REQUEST,
-                    "RepoNotFound",
-                    "repository not found on this knot",
-                ))
-            } else {
-                CoreError::new(WireError::repo_not_found(
-                    "repository not found on this knot",
-                ))
-            }
-        };
+        let not_found = || Self::masked_repo_not_found(atproto_400);
 
         if let Some((owner_raw, rkey_raw)) = raw.split_once('/') {
             let owner = AccountDid::new(owner_raw).map_err(|_| {
@@ -548,7 +587,7 @@ impl KnotService {
     fn masked_repo_not_found(atproto_400: bool) -> CoreError {
         if atproto_400 {
             CoreError::new(WireError::named(
-                http::StatusCode::BAD_REQUEST,
+                StatusCode::BAD_REQUEST,
                 "RepoNotFound",
                 "repository not found on this knot",
             ))
@@ -666,25 +705,20 @@ impl KnotService {
         Ok(!standing.blocked && standing.role.can_push())
     }
 
-    /// Authorizes a Git Smart HTTP or Git LFS read request, optionally
-    /// accepting `PrusikSsh` internal transfer tokens or short-lived
-    /// `mintLink` git tokens when `surface` is [`TransferSurface::Git`].
-    pub(crate) async fn authorize_transfer_read(
+    async fn authenticate_transfer_actor(
         &self,
         req: &CoreRequest,
         target: &ResolvedGitTarget,
         surface: TransferSurface,
         auth: TransferAuth<'_>,
-    ) -> Result<Option<AccountDid>, CoreResponse> {
+        allowed_lxm: &[&str],
+        required: bool,
+    ) -> Result<TransferActor, CoreResponse> {
         if let TransferAuth::InProcessSsh(actor) = auth {
-            return match self.can_read_repo_as_member(&target.repo, actor).await {
-                Ok(true) => Ok(actor.cloned()),
-                Ok(false) => Err(if actor.is_none() {
-                    surface.unauthorized("authentication required for private repository")
-                } else {
-                    surface.not_found()
-                }),
-                Err(err) => Err(CoreResponse::core_error(err)),
+            return match actor {
+                Some(sub) => Ok(TransferActor::Member(sub.clone())),
+                None if required => Err(surface.unauthorized("authentication required")),
+                None => Ok(TransferActor::Anonymous),
             };
         }
 
@@ -700,82 +734,95 @@ impl KnotService {
             else {
                 return Err(surface.unauthorized("invalid SSH gateway authorization token"));
             };
-            return match self.can_read_repo_as_member(&target.repo, Some(&sub)).await {
-                Ok(true) => Ok(Some(sub)),
-                Ok(false) => Err(surface.not_found()),
-                Err(err) => Err(CoreResponse::core_error(err)),
-            };
+            return Ok(TransferActor::Member(sub));
         }
 
-        if surface == TransferSurface::Git
+        if !required
+            && surface == TransferSurface::Git
             && let Some(auth_hdr) = req.header_str(&header::AUTHORIZATION)
             && let Some(token) = extract_auth_jwt(auth_hdr, true)
             && let Some(member) = self.verify_git_link(&token, &target.repo.did)
         {
-            return match self
-                .can_read_repo_as_member(&target.repo, Some(&member))
-                .await
-            {
-                Ok(true) => Ok(Some(member)),
-                Ok(false) => Err(surface.not_found()),
-                Err(err) => Err(CoreResponse::core_error(err)),
-            };
+            return Ok(TransferActor::Member(member));
         }
 
-        let verified = match self
-            .authenticate_optional(
+        let verified = if required {
+            self.authenticate_required(
                 req,
                 AuthScheme::BearerOrBasic,
                 target.audience(),
-                &[UPLOAD_PACK_NSID, RECEIVE_PACK_NSID],
+                allowed_lxm,
                 ReplayMode::ReusableUntilExpiry,
             )
             .await
-        {
-            Ok(v) => v,
-            Err(err) => {
-                return Err(if err.status == StatusCode::UNAUTHORIZED {
-                    surface.unauthorized(&err.message)
-                } else {
-                    CoreResponse::core_error(err)
-                });
-            }
-        };
-        let actor = verified.map(|v| v.issuer);
-        match self
-            .can_read_repo_for_method(&target.repo, actor.as_ref(), Some(UPLOAD_PACK_NSID))
+            .map(Some)
+        } else {
+            self.authenticate_optional(
+                req,
+                AuthScheme::BearerOrBasic,
+                target.audience(),
+                allowed_lxm,
+                ReplayMode::ReusableUntilExpiry,
+            )
             .await
-        {
-            Ok(true) => Ok(actor),
-            Ok(false) => Err(if actor.is_none() {
+        };
+
+        match verified {
+            Ok(Some(v)) => Ok(TransferActor::Jwt(v.issuer)),
+            Ok(None) => Ok(TransferActor::Anonymous),
+            Err(err) => Err(if err.status() == StatusCode::UNAUTHORIZED {
+                surface.unauthorized(err.message())
+            } else {
+                CoreResponse::core_error(err)
+            }),
+        }
+    }
+
+    /// Authorizes a Git Smart HTTP or Git LFS read request, optionally
+    /// accepting `PrusikSsh` internal transfer tokens or short-lived
+    /// `mintLink` git tokens when `surface` is [`TransferSurface::Git`].
+    pub(crate) async fn authorize_transfer_read(
+        &self,
+        req: &CoreRequest,
+        target: &ResolvedGitTarget,
+        surface: TransferSurface,
+        auth: TransferAuth<'_>,
+    ) -> Result<Option<AccountDid>, CoreResponse> {
+        let actor = self
+            .authenticate_transfer_actor(
+                req,
+                target,
+                surface,
+                auth,
+                &[UPLOAD_PACK_NSID, RECEIVE_PACK_NSID],
+                false,
+            )
+            .await?;
+
+        let (allowed, resolved) = match actor {
+            TransferActor::Anonymous => (
+                self.can_read_repo_for_method(&target.repo, None, Some(UPLOAD_PACK_NSID))
+                    .await,
+                None,
+            ),
+            TransferActor::Member(did) => (
+                self.can_read_repo_as_member(&target.repo, Some(&did)).await,
+                Some(did),
+            ),
+            TransferActor::Jwt(did) => (
+                self.can_read_repo_for_method(&target.repo, Some(&did), Some(UPLOAD_PACK_NSID))
+                    .await,
+                Some(did),
+            ),
+        };
+
+        match allowed {
+            Ok(true) => Ok(resolved),
+            Ok(false) => Err(if resolved.is_none() {
                 surface.unauthorized("authentication required for private repository")
             } else {
                 surface.not_found()
             }),
-            Err(err) => Err(CoreResponse::core_error(err)),
-        }
-    }
-
-    async fn authorize_verified_transfer_write(
-        &self,
-        actor: &AccountDid,
-        target: &ResolvedGitTarget,
-        surface: TransferSurface,
-    ) -> Result<AccountDid, CoreResponse> {
-        match self.can_push_repo(&target.repo, actor).await {
-            Ok(true) => Ok(actor.clone()),
-            Ok(false) => {
-                if target.repo.visibility == Visibility::Private
-                    && !matches!(
-                        self.can_read_repo_as_member(&target.repo, Some(actor))
-                            .await,
-                        Ok(true)
-                    )
-                {
-                    return Err(surface.not_found());
-                }
-                Err(surface.forbidden_write())
-            }
             Err(err) => Err(CoreResponse::core_error(err)),
         }
     }
@@ -788,52 +835,31 @@ impl KnotService {
         surface: TransferSurface,
         auth: TransferAuth<'_>,
     ) -> Result<AccountDid, CoreResponse> {
-        if let TransferAuth::InProcessSsh(actor) = auth {
-            let Some(sub) = actor else {
+        let actor = match self
+            .authenticate_transfer_actor(req, target, surface, auth, &[RECEIVE_PACK_NSID], true)
+            .await?
+        {
+            TransferActor::Member(did) | TransferActor::Jwt(did) => did,
+            TransferActor::Anonymous => {
                 return Err(surface.unauthorized("authentication required"));
-            };
-            return self
-                .authorize_verified_transfer_write(sub, target, surface)
-                .await;
-        }
-
-        if let Some(auth_hdr) = req.header_str(&header::AUTHORIZATION)
-            && is_ssh_gateway_auth_header(auth_hdr)
-        {
-            let Some(secret) = self.ssh_gateway_secret() else {
-                return Err(surface.unauthorized("SSH gateway authentication is not configured"));
-            };
-            let now = self.clock.now_unix_seconds();
-            let Some(SshGatewayClaims::Transfer { sub, .. }) =
-                verify_ssh_gateway_token(secret, auth_hdr, now)
-            else {
-                return Err(surface.unauthorized("invalid SSH gateway authorization token"));
-            };
-            return self
-                .authorize_verified_transfer_write(&sub, target, surface)
-                .await;
-        }
-
-        let verified = match self
-            .authenticate_required(
-                req,
-                AuthScheme::BearerOrBasic,
-                target.audience(),
-                &[RECEIVE_PACK_NSID],
-                ReplayMode::ReusableUntilExpiry,
-            )
-            .await
-        {
-            Ok(v) => v,
-            Err(err) => {
-                return Err(if err.status == StatusCode::UNAUTHORIZED {
-                    surface.unauthorized(&err.message)
-                } else {
-                    CoreResponse::core_error(err)
-                });
             }
         };
-        self.authorize_verified_transfer_write(&verified.issuer, target, surface)
-            .await
+
+        match self.can_push_repo(&target.repo, &actor).await {
+            Ok(true) => Ok(actor),
+            Ok(false) => {
+                if target.repo.visibility == Visibility::Private
+                    && !matches!(
+                        self.can_read_repo_as_member(&target.repo, Some(&actor))
+                            .await,
+                        Ok(true)
+                    )
+                {
+                    return Err(surface.not_found());
+                }
+                Err(surface.forbidden_write())
+            }
+            Err(err) => Err(CoreResponse::core_error(err)),
+        }
     }
 }

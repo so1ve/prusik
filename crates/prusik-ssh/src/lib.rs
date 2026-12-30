@@ -9,14 +9,14 @@
 //! This crate is native-only and is never referenced by `prusik-wasm` or the
 //! 10 portable `wasm32-unknown-unknown` crates.
 
-pub mod backend;
-pub mod command;
-pub mod exec;
-pub mod git_wire;
-pub mod host_key;
-pub mod identity;
-pub mod lfs_transfer;
-pub mod proxy;
+mod backend;
+mod command;
+mod exec;
+mod git_wire;
+mod host_key;
+mod identity;
+mod lfs_transfer;
+mod proxy;
 mod server;
 
 use std::borrow::Cow;
@@ -27,37 +27,23 @@ pub use backend::{
     BackendHttpBody, BackendHttpRequest, BackendHttpResponse, ExternalHttpRequest, HttpSshBackend,
     InProcessSshBackend, SshBackend, SshBackendError,
 };
-pub use command::{RepoPathTarget, SshCommand, TransferOp, parse_exec_command, parse_repo_path};
-pub use git_wire::{
-    PackFeedStatus, PackStreamFramer, WireBridgeError, strip_http_service_preamble,
-};
-pub use host_key::{HostKeySource, generate_ed25519_key, load_or_generate_host_key};
-pub use identity::{
-    AtprotoHttpClient, Credential, DEFAULT_SSH_KEY_CACHE_TTL_SECS, IdentityKeyResolver, OwnerClaim,
-    SystemClock, key_matches_any,
-};
-pub use proxy::{MalformedProxyHeader, TrustedProxies, parse_v1 as parse_proxy_v1};
+pub use host_key::{HostKeySource, load_or_generate_host_key, write_secret_file};
+pub use identity::OwnerClaim;
+pub use proxy::TrustedProxies;
 use russh::keys::PrivateKey;
 use russh::server::{Config, Server as _};
 use russh::{MethodKind, MethodSet, Preferred, SshId, compression, kex};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use crate::proxy::MalformedProxyHeader;
 use crate::server::PrusikSshServer;
 
-/// Default SSH inactivity timeout (120 seconds, matching `knot2`).
-pub const DEFAULT_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(120);
-
-/// Default SSH keepalive interval (30 seconds, matching `knot2`).
-pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
-
-/// Default constant-time SSH authentication rejection delay (250 ms, matching
-/// `knot2`).
-pub const DEFAULT_AUTH_REJECTION_TIME: Duration = Duration::from_millis(250);
-
-/// Default graceful drain grace window on shutdown.
-pub const DEFAULT_DRAIN_GRACE: Duration = Duration::from_secs(30);
+const DEFAULT_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(120);
+const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const DEFAULT_AUTH_REJECTION_TIME: Duration = Duration::from_millis(250);
+const DEFAULT_DRAIN_GRACE: Duration = Duration::from_secs(30);
 
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(250);
 const EVENT_BUFFER_SIZE: usize = 64;
@@ -105,16 +91,6 @@ impl SshServerConfig {
         self.proxy_protocol_from = proxies;
         self
     }
-
-    pub fn with_auth_rejection_time(mut self, delay: Duration) -> Self {
-        self.auth_rejection_time = delay;
-        self
-    }
-
-    pub fn with_drain_grace(mut self, grace: Duration) -> Self {
-        self.drain_grace = grace;
-        self
-    }
 }
 
 fn pq_first<T: Clone + PartialEq>(pq: &[T], defaults: &[T]) -> Vec<T> {
@@ -150,22 +126,14 @@ fn is_transient_accept_error(err: &std::io::Error) -> bool {
     )
 }
 
-async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
-    while !*shutdown_rx.borrow() {
-        if shutdown_rx.changed().await.is_err() {
-            break;
-        }
-    }
-}
-
 /// Serves Tangled 1.0 SSH connections on `listener` using `backend` until
-/// `shutdown_rx` transitions to `true`, then drains in-flight sessions up to
+/// `shutdown` is cancelled, then drains in-flight sessions up to
 /// `config.drain_grace`.
 pub async fn serve(
     listener: TcpListener,
     backend: Arc<dyn SshBackend>,
     config: SshServerConfig,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown: CancellationToken,
 ) -> Result<(), SshError> {
     let russh_cfg = build_russh_config(&config);
     let trusted_proxies = Arc::new(config.proxy_protocol_from);
@@ -173,11 +141,9 @@ pub async fn serve(
     let tracker = TaskTracker::new();
 
     loop {
-        if *shutdown_rx.borrow() {
-            break;
-        }
         let accepted = tokio::select! {
-            () = wait_for_shutdown(&mut shutdown_rx) => break,
+            biased;
+            () = shutdown.cancelled() => break,
             res = listener.accept() => res,
         };
         let (mut stream, mut peer) = match accepted {
@@ -186,7 +152,8 @@ pub async fn serve(
             Err(err) => {
                 tracing::warn!(error = %err, "SSH accept failed; backing off");
                 tokio::select! {
-                    () = wait_for_shutdown(&mut shutdown_rx) => break,
+                    biased;
+                    () = shutdown.cancelled() => break,
                     () = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
                 }
                 continue;

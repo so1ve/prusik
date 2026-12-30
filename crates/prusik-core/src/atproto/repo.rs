@@ -2,12 +2,11 @@
 //! and `org.tangled.review.submitPatch` endpoints.
 
 use http::{StatusCode, header};
-use prusik_atproto::{did_document, extract_auth_jwt, knot_did_document, parse_service_jwt};
+use prusik_atproto::{did_document, extract_auth_jwt, parse_service_jwt};
 use prusik_atrepo::{decode as decode_cbor, ipld_to_json};
 use prusik_ports::{
     HostedRepo, ListRecordVersionsQuery, ListRecordsQuery, PortError, PushCommitTx, PutOptions,
-    RecordCommitTx, RecordVersionEntry, RecordVersionWrite, RecordWrite, RecordWriteKind,
-    RefUpdate, RepoPatch, SocialStanding, StoredBlobMeta,
+    RecordCommitTx, RefUpdate, RepoPatch, SocialStanding, StoredBlobMeta,
 };
 use prusik_social::{
     COLLABORATOR_COLLECTION, CREATE_RECORD_NSID, DELETE_RECORD_NSID, INDEXER_ALLOW_COLLECTION,
@@ -17,11 +16,10 @@ use prusik_social::{
     plan_submit_patch, validate_upload_blob,
 };
 use prusik_types::{
-    AccountDid, ContributionPolicy, RecordCid, RecordCollection, RecordRkey, RefTransition,
-    RepoDid, RepoRole, ServiceDid, Tid, UnixSeconds, Visibility, WireError, lowercase_hex,
+    AccountDid, AtUri, ContributionPolicy, RecordAddress, RecordCid, RecordCollection, RecordRkey,
+    RefTransition, RepoDid, RepoRole, ServiceDid, Visibility, WireError,
 };
 use serde_json::json;
-use sha2::{Digest as _, Sha256};
 
 use super::sync::{atproto_repo_not_found, parse_u32_clamped};
 use crate::KnotService;
@@ -33,104 +31,14 @@ const REPO_LIST_MAX: u32 = 100;
 const RECORD_VERSIONS_DEFAULT: u32 = 100;
 const RECORD_VERSIONS_MAX: u32 = 500;
 
-/// Computes a deterministic 40-char lowercase hex change ID matching Tangled
-/// 1.0 `ChangeId` formatting.
-fn compute_record_change_id(
-    repo: &RepoDid,
-    collection: &str,
-    rkey: &str,
-    rev: &str,
-    cid: Option<&RecordCid>,
-) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"prusik-change-v1\0");
-    hasher.update(repo.as_str().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(collection.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(rkey.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(rev.as_bytes());
-    hasher.update(b"\0");
-    match cid {
-        Some(cid) => hasher.update(cid.to_string().as_bytes()),
-        None => hasher.update(b"delete"),
-    }
-    let digest = hasher.finalize();
-    lowercase_hex(&digest[..20])
-}
-
-/// Stamps [`RecordVersionWrite`] onto every versioned social collection entry
-/// in `writes` and returns the last stamped `change_id` (if any).
-pub fn stamp_versioned_writes(
-    writes: &mut [RecordWrite],
-    repo: &RepoDid,
-    rev: &Tid,
-    editor: &AccountDid,
-    created_at: &str,
-) -> Option<String> {
-    let mut last_change_id = None;
-    for write in writes.iter_mut() {
-        if !is_versioned_social_collection(write.collection.as_str()) {
-            continue;
-        }
-        let cid = match &write.kind {
-            RecordWriteKind::Put { cid, .. } => Some(cid),
-            RecordWriteKind::Delete => None,
-        };
-        let change_id = compute_record_change_id(
-            repo,
-            write.collection.as_str(),
-            write.rkey.as_str(),
-            rev.as_str(),
-            cid,
-        );
-        write.version = Some(RecordVersionWrite {
-            change_id: change_id.clone(),
-            editor: editor.clone(),
-            created_at: created_at.to_owned(),
-        });
-        last_change_id = Some(change_id);
-    }
-    last_change_id
-}
-
 fn parse_record_at_uri(raw: &str) -> CoreResult<(RepoDid, RecordCollection, RecordRkey)> {
-    let rest = raw
-        .strip_prefix("at://")
-        .ok_or_else(|| CoreError::new(WireError::invalid_request("uri must start with at://")))?;
-    let mut parts = rest.split('/');
-    let (Some(repo_raw), Some(col_raw), Some(rkey_raw), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return Err(CoreError::new(WireError::invalid_request(
+    let uri = AtUri::new(raw)?;
+    let (repo, addr) = RecordAddress::parse_at_uri(&uri).map_err(|_| {
+        CoreError::new(WireError::invalid_request(
             "uri must have the form at://<repo>/<collection>/<rkey>",
-        )));
-    };
-    if repo_raw.is_empty() || col_raw.is_empty() || rkey_raw.is_empty() {
-        return Err(CoreError::new(WireError::invalid_request(
-            "uri must have the form at://<repo>/<collection>/<rkey>",
-        )));
-    }
-    let repo = RepoDid::new(repo_raw)?;
-    let collection = RecordCollection::new(col_raw)?;
-    let rkey = RecordRkey::new(rkey_raw)?;
-    Ok((repo, collection, rkey))
-}
-
-fn parse_versions_limit(raw: Option<&str>) -> CoreResult<u32> {
-    match raw {
-        None | Some("") => Ok(RECORD_VERSIONS_DEFAULT),
-        Some(s) => {
-            let value: i64 = s.parse().map_err(|_| {
-                CoreError::new(WireError::invalid_request("limit must be an integer"))
-            })?;
-            let clamped = usize::try_from(value)
-                .unwrap_or(0)
-                .clamp(1, RECORD_VERSIONS_MAX as usize);
-            Ok(clamped as u32)
-        }
-    }
+        ))
+    })?;
+    Ok((repo, addr.collection().clone(), addr.rkey().clone()))
 }
 
 fn parse_versions_offset(raw: Option<&str>) -> CoreResult<usize> {
@@ -149,45 +57,6 @@ fn parse_versions_order(raw: Option<&str>) -> CoreResult<bool> {
         Some(_) => Err(CoreError::new(WireError::invalid_request(
             "order must be 'asc' or 'desc'",
         ))),
-    }
-}
-
-fn synthesize_legacy_version_entry(
-    hosted: &HostedRepo,
-    stored: &prusik_ports::StoredRecord,
-) -> RecordVersionEntry {
-    let decoded_json = decode_cbor(stored.body.as_ref())
-        .ok()
-        .map(|ipld| ipld_to_json(&ipld));
-    let editor = decoded_json
-        .as_ref()
-        .and_then(|v| {
-            v.get("x-tngl-editor")
-                .or_else(|| v.get("author"))
-                .and_then(|s| s.as_str())
-        })
-        .and_then(|s| AccountDid::new(s).ok())
-        .unwrap_or_else(|| hosted.owner.clone());
-    let created_at = decoded_json
-        .as_ref()
-        .and_then(|v| v.get("createdAt").and_then(|s| s.as_str()))
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            prusik_reads::format_rfc3339(UnixSeconds::new(hosted.created_at_secs), 0)
-        });
-    let change_id = compute_record_change_id(
-        &hosted.did,
-        stored.collection.as_str(),
-        stored.rkey.as_str(),
-        "legacy",
-        Some(&stored.cid),
-    );
-    RecordVersionEntry {
-        cid: Some(stored.cid),
-        change_id,
-        editor,
-        created_at,
     }
 }
 
@@ -288,8 +157,8 @@ impl KnotService {
     /// `GET /xrpc/com.atproto.repo.getRecord?repo=...&collection=...&rkey=...&
     /// cid?`
     pub(crate) async fn repo_get_record(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
-        let (repo, link) = self
-            .resolve_readable_pds_repo(req, "repo", "com.atproto.repo.getRecord")
+        let (repo, _, link) = self
+            .resolve_readable_xrpc_repo(req, "repo", "com.atproto.repo.getRecord", true)
             .await?;
         let col_raw = req
             .query_param("collection")
@@ -322,22 +191,19 @@ impl KnotService {
         let ipld = decode_cbor(&stored.body)?;
         let value = ipld_to_json(&ipld);
 
-        let resp = CoreResponse::ok_json(&json!({
+        Ok(CoreResponse::ok_json(&json!({
             "uri": format!("at://{}/{collection}/{rkey}", repo.did),
             "cid": stored.cid.to_string(),
             "value": value,
-        }));
-        Ok(match link {
-            Some(l) => Self::apply_link_headers(resp, &l),
-            None => resp,
-        })
+        }))
+        .with_verified_link(link.as_ref()))
     }
 
     /// `GET /xrpc/com.atproto.repo.listRecords?repo=...&collection=...&limit?&
     /// cursor?&reverse?`
     pub(crate) async fn repo_list_records(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
-        let (repo, link) = self
-            .resolve_readable_pds_repo(req, "repo", "com.atproto.repo.listRecords")
+        let (repo, _, link) = self
+            .resolve_readable_xrpc_repo(req, "repo", "com.atproto.repo.listRecords", true)
             .await?;
         let col_raw = req
             .query_param("collection")
@@ -389,11 +255,7 @@ impl KnotService {
         if has_more && let Some(cursor_rkey) = last_rkey {
             out["cursor"] = json!(cursor_rkey);
         }
-        let resp = CoreResponse::ok_json(&out);
-        Ok(match link {
-            Some(l) => Self::apply_link_headers(resp, &l),
-            None => resp,
-        })
+        Ok(CoreResponse::ok_json(&out).with_verified_link(link.as_ref()))
     }
 
     /// `GET /xrpc/com.atproto.repo.describeRepo?repo=...`
@@ -404,8 +266,8 @@ impl KnotService {
             .ok_or_else(|| CoreError::new(WireError::invalid_request("missing repo parameter")))?;
 
         if self.is_knot_subject(&raw) {
-            let did_doc = knot_did_document(
-                &self.knot_id,
+            let did_doc = did_document(
+                self.knot_id.as_str(),
                 &self.signer.public_key_compressed(),
                 &self.config.service_url,
             );
@@ -418,8 +280,8 @@ impl KnotService {
             })));
         }
 
-        let (repo, link) = self
-            .resolve_readable_pds_repo(req, "repo", "com.atproto.repo.describeRepo")
+        let (repo, _, link) = self
+            .resolve_readable_xrpc_repo(req, "repo", "com.atproto.repo.describeRepo", true)
             .await?;
         let mut collections = self.meta.collections(&repo.did).await?;
         collections.sort();
@@ -429,17 +291,14 @@ impl KnotService {
             &self.signer.public_key_compressed(),
             &self.config.service_url,
         );
-        let resp = CoreResponse::ok_json(&json!({
+        Ok(CoreResponse::ok_json(&json!({
             "did": repo.did.as_str(),
             "handle": "handle.invalid",
             "handleIsCorrect": false,
             "collections": col_names,
             "didDoc": did_doc,
-        }));
-        Ok(match link {
-            Some(l) => Self::apply_link_headers(resp, &l),
-            None => resp,
-        })
+        }))
+        .with_verified_link(link.as_ref()))
     }
 
     /// `GET /xrpc/org.tangled.repo.listRecordVersions?uri=...&limit?&cursor?&
@@ -459,7 +318,11 @@ impl KnotService {
             ))));
         }
 
-        let limit = parse_versions_limit(req.query_param("limit").as_deref())?;
+        let limit = parse_u32_clamped(
+            req.query_param("limit").as_deref(),
+            RECORD_VERSIONS_DEFAULT,
+            RECORD_VERSIONS_MAX,
+        )?;
         let offset = parse_versions_offset(req.query_param("cursor").as_deref())?;
         let newest_first = parse_versions_order(req.query_param("order").as_deref())?;
 
@@ -495,25 +358,19 @@ impl KnotService {
             collection.as_str(),
             rkey.as_str()
         );
-        let (total, entries) = if page.total == 0 {
-            let Some(stored) = self.meta.record(&hosted.did, &collection, &rkey).await? else {
-                return Err(CoreError::new(WireError::not_found(format!(
-                    "no record at {canonical_uri}"
-                ))));
-            };
-            let entry = synthesize_legacy_version_entry(&hosted, &stored);
-            let slice = if offset == 0 { vec![entry] } else { Vec::new() };
-            (1usize, slice)
-        } else {
-            (page.total, page.versions)
-        };
+        if page.total == 0 {
+            return Err(CoreError::new(WireError::not_found(format!(
+                "no record at {canonical_uri}"
+            ))));
+        }
 
         let next_cursor = offset
             .checked_add(limit as usize)
-            .filter(|&end| end < total)
+            .filter(|&end| end < page.total)
             .map(|end| end.to_string());
 
-        let versions_json: Vec<serde_json::Value> = entries
+        let versions_json: Vec<serde_json::Value> = page
+            .versions
             .into_iter()
             .map(|v| {
                 let mut obj = json!({
@@ -530,18 +387,14 @@ impl KnotService {
 
         let mut body = json!({
             "uri": canonical_uri,
-            "total": total,
+            "total": page.total,
             "versions": versions_json,
         });
         if let Some(cursor) = next_cursor {
             body["cursor"] = json!(cursor);
         }
 
-        let resp = CoreResponse::ok_json(&body);
-        Ok(match verified_link {
-            Some(l) => Self::apply_link_headers(resp, &l),
-            None => resp,
-        })
+        Ok(CoreResponse::ok_json(&body).with_verified_link(verified_link.as_ref()))
     }
 
     // -----------------------------------------------------------------------
@@ -678,16 +531,14 @@ impl KnotService {
 
                 let mut writes = vec![plan.write];
                 let prepared_commit = self
-                    .prepare_at_commit(&repo_did, post_visibility, &writes)
+                    .prepare_at_commit(
+                        &repo_did,
+                        post_visibility,
+                        &mut writes,
+                        Some((&auth.issuer, now)),
+                    )
                     .await?;
-                let created_at = prusik_reads::format_rfc3339(now, 0);
-                let change_id = stamp_versioned_writes(
-                    &mut writes,
-                    &repo_did,
-                    &prepared_commit.notify.rev,
-                    &auth.issuer,
-                    &created_at,
-                );
+                let change_id = prepared_commit.last_change_id;
 
                 let result = self
                     .meta
@@ -696,7 +547,7 @@ impl KnotService {
                         RecordCommitTx {
                             writes,
                             at_commit: prepared_commit.signed,
-                            outbox: prepared_commit.notify.outbox.clone(),
+                            outbox: Some(prepared_commit.notify.outbox.clone()),
                         },
                     )
                     .await?;
@@ -722,33 +573,22 @@ impl KnotService {
                             collection_str.as_str(),
                             INDEXER_ALLOW_COLLECTION | INDEXER_BLOCKS_COLLECTION
                         ))
-                    && let Err(err) = self.advance_lease_version(0).await
                 {
-                    tracing::warn!(
-                        repo = %repo_did,
-                        collection = collection_str.as_str(),
-                        publish,
-                        error = %err,
-                        "failed to advance knot lease_version after private space policy change"
-                    );
+                    self.advance_lease_version_best_effort(
+                        &repo_did,
+                        0,
+                        "private space policy change",
+                    )
+                    .await;
                 }
 
-                if publish {
-                    self.emit_public_repo_onboarding(
-                        &repo_did,
-                        prepared_commit.notify.rev,
-                        prepared_commit.notify.car_bytes,
-                        prepared_commit.notify.outbox.as_ref(),
-                    )
-                    .await;
-                } else {
-                    self.deliver_commit_notifications(
-                        &repo_did,
-                        post_visibility,
-                        &prepared_commit.notify,
-                    )
-                    .await;
-                }
+                self.deliver_post_commit(
+                    &repo_did,
+                    post_visibility,
+                    prepared_commit.notify,
+                    publish,
+                )
+                .await;
 
                 if nsid == DELETE_RECORD_NSID {
                     if collection_str == COLLABORATOR_COLLECTION {
@@ -806,9 +646,8 @@ impl KnotService {
         };
 
         let auth = self
-            .authenticate_required(
-                req,
-                AuthScheme::BearerOnly,
+            .verify_parsed_jwt(
+                parsed_jwt,
                 AudienceScope::RepoOnly(&repo_did),
                 &[UPLOAD_BLOB_NSID],
                 ReplayMode::SingleUse,
@@ -911,16 +750,14 @@ impl KnotService {
 
                 let mut writes = vec![plan.write];
                 let prepared_commit = self
-                    .prepare_at_commit(&repo_did, hosted.visibility, &writes)
+                    .prepare_at_commit(
+                        &repo_did,
+                        hosted.visibility,
+                        &mut writes,
+                        Some((&auth.issuer, now)),
+                    )
                     .await?;
-                let created_at = prusik_reads::format_rfc3339(now, 0);
-                let change_id = stamp_versioned_writes(
-                    &mut writes,
-                    &repo_did,
-                    &prepared_commit.notify.rev,
-                    &auth.issuer,
-                    &created_at,
-                );
+                let change_id = prepared_commit.last_change_id;
 
                 let result = self
                     .meta
@@ -934,7 +771,7 @@ impl KnotService {
                             commits: Vec::new(),
                             record_writes: writes,
                             at_commit: Some(prepared_commit.signed),
-                            outbox: prepared_commit.notify.outbox.clone(),
+                            outbox: Some(prepared_commit.notify.outbox.clone()),
                         },
                     )
                     .await?;

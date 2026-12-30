@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -5,9 +6,10 @@ use base64::Engine as _;
 use bytes::Bytes;
 use futures::executor::block_on;
 use http::{HeaderMap, StatusCode, header};
+use prusik_atrepo::{Ipld, encode as encode_cbor};
 use prusik_ports::{HttpResponse, RepoMetaStore, Signer};
 use prusik_types::{HandoverPhase, RecordCollection, RecordRkey, RepoDid};
-use serde_json::{Value, json};
+use serde_json::json;
 use url::Url;
 
 use super::harness::*;
@@ -28,14 +30,15 @@ fn m3_handover_foster_and_signed_ack() {
         let repo_did_str = origin.create_repo("handover-demo", false, "ho-cr").await;
         let repo_did = RepoDid::new(&repo_did_str).unwrap();
 
-        // Register repo DID doc on foster pointing to origin's signing key
-        foster.http.register_actor_with_pds(
+        foster.register_actor_with_pds(
             &repo_did_str,
             "handover.example.com",
             &origin.knot_signer,
             "https://knot.example.com",
             Some("https://knot.example.com"),
         );
+
+        let foster_auth = basic_header("admin", "foster-secret");
 
         // 1. Seed shadow repo on foster via HTTP Basic admin
         let seed_resp = foster
@@ -60,10 +63,7 @@ fn m3_handover_foster_and_signed_ack() {
                     }))
                     .unwrap(),
                 )
-                .with_header(
-                    header::AUTHORIZATION,
-                    &basic_header("admin", "foster-secret"),
-                ),
+                .with_header(header::AUTHORIZATION, &foster_auth),
             )
             .await;
         assert_eq!(
@@ -82,10 +82,7 @@ fn m3_handover_foster_and_signed_ack() {
                     b"foster-blob".to_vec(),
                 )
                 .with_query(format!("repoDid={repo_did_str}"))
-                .with_header(
-                    header::AUTHORIZATION,
-                    &basic_header("admin", "foster-secret"),
-                )
+                .with_header(header::AUTHORIZATION, &foster_auth)
                 .with_header(header::CONTENT_TYPE, "text/plain"),
             )
             .await;
@@ -98,10 +95,7 @@ fn m3_handover_foster_and_signed_ack() {
                     "/xrpc/org.tangled.temp.server.reMintShadow",
                     serde_json::to_vec(&json!({ "repoDid": repo_did_str })).unwrap(),
                 )
-                .with_header(
-                    header::AUTHORIZATION,
-                    &basic_header("admin", "foster-secret"),
-                ),
+                .with_header(header::AUTHORIZATION, &foster_auth),
             )
             .await;
         assert_eq!(f_remint.status, StatusCode::OK);
@@ -130,7 +124,7 @@ fn m3_handover_foster_and_signed_ack() {
         let fail_ack = Arc::new(AtomicBool::new(true));
         let ack_cap = Arc::clone(&ack_payload);
         let fail_ack_flag = Arc::clone(&fail_ack);
-        origin.http.set_custom(move |req| {
+        origin.http.set_handler(move |req| {
             if req.url.host_str() != Some("foster.example.com") {
                 return None;
             }
@@ -164,35 +158,23 @@ fn m3_handover_foster_and_signed_ack() {
             None
         });
 
-        let ho_tok1 = origin.jwt(
-            &origin.alice_signer,
-            &origin.alice,
-            origin.service.knot_id().as_str(),
-            "org.tangled.temp.server.handoverRepo",
-            "ho-1",
-        );
         let ho_running = origin
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    "/xrpc/org.tangled.temp.server.handoverRepo",
-                    serde_json::to_vec(&json!({
-                        "repoDid": repo_did_str,
-                        "fosterUrl": "https://foster.example.com",
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {ho_tok1}")),
+            .post_xrpc_authed(
+                "org.tangled.temp.server.handoverRepo",
+                &json!({
+                    "repoDid": repo_did_str,
+                    "fosterUrl": "https://foster.example.com",
+                }),
+                &origin.alice_signer,
+                &origin.alice,
+                origin.service.knot_id().as_str(),
+                "ho-1",
             )
             .await;
         assert_eq!(ho_running.status, StatusCode::OK);
-        assert_eq!(
-            serde_json::from_slice::<Value>(body_bytes(&ho_running)).unwrap()["state"],
-            "running"
-        );
+        assert_eq!(json_body(&ho_running)["state"], "running");
 
-        // Feed the exact origin-signed ackHandover payload directly into foster
-        // -> 200 {} & Acked!
+        // Feed origin-signed ackHandover payload directly into foster -> Acked!
         let signed_body = ack_payload.lock().unwrap().clone().unwrap();
         let foster_ack_ok = foster
             .service
@@ -219,59 +201,44 @@ fn m3_handover_foster_and_signed_ack() {
         );
 
         // Re-delivering same ack is idempotent -> 200 {}
-        let foster_ack_dup = foster
-            .service
-            .handle_http(CoreRequest::post(
-                "/xrpc/org.tangled.temp.server.ackHandover",
-                signed_body,
-            ))
-            .await;
-        assert_eq!(foster_ack_dup.status, StatusCode::OK);
+        assert_eq!(
+            foster
+                .service
+                .handle_http(CoreRequest::post(
+                    "/xrpc/org.tangled.temp.server.ackHandover",
+                    signed_body,
+                ))
+                .await
+                .status,
+            StatusCode::OK
+        );
 
         // Second handoverRepo while Pending -> 409 HandoverConflict
-        let ho_tok2 = origin.jwt(
-            &origin.alice_signer,
-            &origin.alice,
-            origin.service.knot_id().as_str(),
-            "org.tangled.temp.server.handoverRepo",
-            "ho-2",
-        );
         let ho_conflict = origin
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    "/xrpc/org.tangled.temp.server.handoverRepo",
-                    serde_json::to_vec(&json!({
-                        "repoDid": repo_did_str,
-                        "fosterUrl": "https://foster.example.com",
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {ho_tok2}")),
+            .post_xrpc_authed(
+                "org.tangled.temp.server.handoverRepo",
+                &json!({
+                    "repoDid": repo_did_str,
+                    "fosterUrl": "https://foster.example.com",
+                }),
+                &origin.alice_signer,
+                &origin.alice,
+                origin.service.knot_id().as_str(),
+                "ho-2",
             )
             .await;
         assert_eq!(ho_conflict.status, StatusCode::CONFLICT);
-        assert_eq!(
-            serde_json::from_slice::<Value>(body_bytes(&ho_conflict)).unwrap()["error"],
-            "HandoverConflict"
-        );
+        assert_eq!(json_body(&ho_conflict)["error"], "HandoverConflict");
 
         // cancelHandover transitions Pending -> Cancelled
-        let cancel_tok = origin.jwt(
-            &origin.alice_signer,
-            &origin.alice,
-            origin.service.knot_id().as_str(),
-            "org.tangled.temp.server.cancelHandover",
-            "ho-cancel",
-        );
         let cancelled = origin
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    "/xrpc/org.tangled.temp.server.cancelHandover",
-                    serde_json::to_vec(&json!({ "repoDid": repo_did_str })).unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {cancel_tok}")),
+            .post_xrpc_authed(
+                "org.tangled.temp.server.cancelHandover",
+                &json!({ "repoDid": repo_did_str }),
+                &origin.alice_signer,
+                &origin.alice,
+                origin.service.knot_id().as_str(),
+                "ho-cancel",
             )
             .await;
         assert_eq!(cancelled.status, StatusCode::OK);
@@ -288,37 +255,26 @@ fn m3_handover_foster_and_signed_ack() {
 
         // Retry with healthy foster -> Completed ("done")
         fail_ack.store(false, Ordering::SeqCst);
-        let ho_tok3 = origin.jwt(
-            &origin.alice_signer,
-            &origin.alice,
-            origin.service.knot_id().as_str(),
-            "org.tangled.temp.server.handoverRepo",
-            "ho-3",
-        );
         let ho_done = origin
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    "/xrpc/org.tangled.temp.server.handoverRepo",
-                    serde_json::to_vec(&json!({
-                        "repoDid": repo_did_str,
-                        "fosterUrl": "https://foster.example.com",
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {ho_tok3}")),
+            .post_xrpc_authed(
+                "org.tangled.temp.server.handoverRepo",
+                &json!({
+                    "repoDid": repo_did_str,
+                    "fosterUrl": "https://foster.example.com",
+                }),
+                &origin.alice_signer,
+                &origin.alice,
+                origin.service.knot_id().as_str(),
+                "ho-3",
             )
             .await;
         assert_eq!(ho_done.status, StatusCode::OK);
-        assert_eq!(
-            serde_json::from_slice::<Value>(body_bytes(&ho_done)).unwrap()["state"],
-            "done"
-        );
+        assert_eq!(json_body(&ho_done)["state"], "done");
     });
 }
 
 #[test]
-fn m3_audit_handover_empty_superseded_cbor_seed_record_alias_and_retired_shadow() {
+fn foster_seed_preserves_manifest_and_record_versions_and_ack_omits_empty_superseded() {
     block_on(async {
         let origin = Harness::with_config(|cfg| {
             cfg.admin_secret = Some("origin-secret".to_owned());
@@ -334,39 +290,7 @@ fn m3_audit_handover_empty_superseded_cbor_seed_record_alias_and_retired_shadow(
             .await;
         let repo_did = RepoDid::new(&repo_did_str).unwrap();
 
-        // 1. Canonical DAG-CBOR encoding MUST omit `superseded` when empty.
-        let cbor_none = crate::repo::handover::encode_handover_ack_cbor(
-            crate::repo::handover::HANDOVER_ACK_CONTEXT,
-            &repo_did,
-            1,
-            origin.now_secs,
-            None,
-        )
-        .unwrap();
-        let cbor_empty = crate::repo::handover::encode_handover_ack_cbor(
-            crate::repo::handover::HANDOVER_ACK_CONTEXT,
-            &repo_did,
-            1,
-            origin.now_secs,
-            Some(&[]),
-        )
-        .unwrap();
-        let non_empty = vec![format!("at://{repo_did_str}/org.tangled.track.ticket/1")];
-        let cbor_non_empty = crate::repo::handover::encode_handover_ack_cbor(
-            crate::repo::handover::HANDOVER_ACK_CONTEXT,
-            &repo_did,
-            1,
-            origin.now_secs,
-            Some(&non_empty),
-        )
-        .unwrap();
-        assert_eq!(
-            cbor_none, cbor_empty,
-            "empty superseded slice must encode identically to None"
-        );
-        assert_ne!(cbor_none, cbor_non_empty);
-
-        foster.http.register_actor_with_pds(
+        foster.register_actor_with_pds(
             &repo_did_str,
             "handover-wire.example.com",
             &origin.knot_signer,
@@ -374,8 +298,13 @@ fn m3_audit_handover_empty_superseded_cbor_seed_record_alias_and_retired_shadow(
             Some("https://knot.example.com"),
         );
 
-        // 2. seedRepo accepts knot2's `record` field (plus extra knot2 fields)
-        let seed_with_record = foster
+        let foster_auth = basic_header("admin", "foster-secret");
+
+        // 1. seedRepo supplying explicit manifest/self and ticket with
+        //    per-record `x-tngl-editor` & `createdAt` must NOT synthesize a
+        //    duplicate default manifest v1 and must preserve per-record version
+        //    metadata.
+        let seed_resp = foster
             .service
             .handle_http(
                 CoreRequest::post(
@@ -388,30 +317,46 @@ fn m3_audit_handover_empty_superseded_cbor_seed_record_alias_and_retired_shadow(
                                 "name": "handover-wire",
                             }
                         },
-                        "records": [{
-                            "collection": "org.tangled.track.ticket",
-                            "rkey": "3lubrptx57d23",
-                            "author": origin.alice.as_str(),
-                            "createdAt": origin.now_secs,
-                            "record": {
-                                "$type": "org.tangled.track.ticket",
-                                "title": "Knot2 wire-schema record"
+                        "records": [
+                            {
+                                "collection": "org.tangled.repo.manifest",
+                                "rkey": "self",
+                                "record": {
+                                    "$type": "org.tangled.repo.manifest",
+                                    "declaration": {
+                                        "$type": "org.tangled.repo.manifest#declaration",
+                                        "owner": origin.alice.as_str(),
+                                        "name": "handover-wire",
+                                    },
+                                    "description": "Transferred manifest",
+                                    "contributionPolicy": "anyone",
+                                    "visibility": "public",
+                                    "x-tngl-editor": origin.alice.as_str(),
+                                    "createdAt": "2025-02-03T04:05:06Z",
+                                }
+                            },
+                            {
+                                "collection": "org.tangled.track.ticket",
+                                "rkey": "3lubrptx57d23",
+                                "record": {
+                                    "$type": "org.tangled.track.ticket",
+                                    "title": "Knot2 wire-schema record",
+                                    "x-tngl-editor": origin.bob.as_str(),
+                                    "createdAt": "2025-02-04T05:06:07Z",
+                                }
                             }
-                        }]
+                        ]
                     }))
                     .unwrap(),
                 )
-                .with_header(
-                    header::AUTHORIZATION,
-                    &basic_header("admin", "foster-secret"),
-                ),
+                .with_header(header::AUTHORIZATION, &foster_auth),
             )
             .await;
         assert_eq!(
-            seed_with_record.status,
+            seed_resp.status,
             StatusCode::OK,
             "body: {:?}",
-            seed_with_record.body
+            seed_resp.body
         );
         assert!(
             foster
@@ -426,18 +371,70 @@ fn m3_audit_handover_empty_superseded_cbor_seed_record_alias_and_retired_shadow(
                 .is_some()
         );
 
-        // 3. Foster ackHandover with `"superseded": []` verifies signature over
-        //    canonical CBOR omitting `superseded`!
-        let sig = origin.knot_signer.sign_secp256k1(&cbor_none).unwrap();
+        let manifest_uri = percent_encoding::utf8_percent_encode(
+            &format!("at://{repo_did_str}/org.tangled.repo.manifest/self"),
+            percent_encoding::NON_ALPHANUMERIC,
+        )
+        .to_string();
+        let manifest_vers = foster
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.repo.listRecordVersions")
+                    .with_query(format!("uri={manifest_uri}")),
+            )
+            .await;
+        assert_eq!(manifest_vers.status, StatusCode::OK);
+        let mv_json = json_body(&manifest_vers);
+        assert_eq!(
+            mv_json["total"], 1,
+            "explicit manifest/self in seedRepo must not create a duplicate placeholder v1"
+        );
+        assert_eq!(mv_json["versions"][0]["editor"], origin.alice.as_str());
+        assert_eq!(mv_json["versions"][0]["createdAt"], "2025-02-03T04:05:06Z");
+
+        let ticket_uri = percent_encoding::utf8_percent_encode(
+            &format!("at://{repo_did_str}/org.tangled.track.ticket/3lubrptx57d23"),
+            percent_encoding::NON_ALPHANUMERIC,
+        )
+        .to_string();
+        let ticket_vers = foster
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.repo.listRecordVersions")
+                    .with_query(format!("uri={ticket_uri}")),
+            )
+            .await;
+        assert_eq!(ticket_vers.status, StatusCode::OK);
+        let tv_json = json_body(&ticket_vers);
+        assert_eq!(tv_json["total"], 1);
+        assert_eq!(tv_json["versions"][0]["editor"], origin.bob.as_str());
+        assert_eq!(tv_json["versions"][0]["createdAt"], "2025-02-04T05:06:07Z");
+
+        // 2. Foster ackHandover with `"superseded": []` verifies signature over
+        //    independent canonical DAG-CBOR omitting `superseded`!
+        let ack_cbor = encode_cbor(&Ipld::Map(BTreeMap::from([
+            (
+                "ackedAt".to_owned(),
+                Ipld::Integer(i128::from(origin.now_secs)),
+            ),
+            (
+                "context".to_owned(),
+                Ipld::String("org.tangled.temp.handover.ack.v1".to_owned()),
+            ),
+            ("records".to_owned(), Ipld::Integer(2)),
+            ("repoDid".to_owned(), Ipld::String(repo_did_str.clone())),
+        ])))
+        .unwrap();
+        let sig = origin.knot_signer.sign_secp256k1(&ack_cbor).unwrap();
         let sig_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig);
         let ack_resp = foster
             .service
             .handle_http(CoreRequest::post(
                 "/xrpc/org.tangled.temp.server.ackHandover",
                 serde_json::to_vec(&json!({
-                    "context": crate::repo::handover::HANDOVER_ACK_CONTEXT,
+                    "context": "org.tangled.temp.handover.ack.v1",
                     "repoDid": repo_did_str,
-                    "records": 1,
+                    "records": 2,
                     "ackedAt": origin.now_secs,
                     "signature": sig_b64,
                     "superseded": [],
@@ -447,67 +444,40 @@ fn m3_audit_handover_empty_superseded_cbor_seed_record_alias_and_retired_shadow(
             .await;
         assert_eq!(ack_resp.status, StatusCode::OK, "body: {:?}", ack_resp.body);
 
-        // 4. Once retired (`Acked`), seedRepo / uploadBlob / reMintShadow MUST
+        // 3. Once retired (`Acked`), seedRepo / uploadBlob / reMintShadow MUST
         //    refuse writes with 409 HandoverConflict!
-        let seed_after_ack = foster
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    "/xrpc/org.tangled.temp.server.seedRepo",
-                    serde_json::to_vec(&json!({
-                        "repoDid": repo_did_str,
-                        "manifest": {
-                            "declaration": {
-                                "owner": origin.alice.as_str(),
-                                "name": "handover-wire",
-                            }
-                        },
-                        "records": []
-                    }))
-                    .unwrap(),
-                )
-                .with_header(
-                    header::AUTHORIZATION,
-                    &basic_header("admin", "foster-secret"),
-                ),
+        for req in [
+            CoreRequest::post(
+                "/xrpc/org.tangled.temp.server.seedRepo",
+                serde_json::to_vec(&json!({
+                    "repoDid": repo_did_str,
+                    "manifest": {
+                        "declaration": {
+                            "owner": origin.alice.as_str(),
+                            "name": "handover-wire",
+                        }
+                    },
+                    "records": []
+                }))
+                .unwrap(),
+            ),
+            CoreRequest::post(
+                "/xrpc/org.tangled.temp.server.uploadBlob",
+                b"late-blob".to_vec(),
             )
-            .await;
-        assert_eq!(seed_after_ack.status, StatusCode::CONFLICT);
-        assert_eq!(
-            serde_json::from_slice::<Value>(body_bytes(&seed_after_ack)).unwrap()["error"],
-            "HandoverConflict"
-        );
-
-        let blob_after_ack = foster
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    "/xrpc/org.tangled.temp.server.uploadBlob",
-                    b"late-blob".to_vec(),
-                )
-                .with_query(format!("repoDid={repo_did_str}"))
-                .with_header(
-                    header::AUTHORIZATION,
-                    &basic_header("admin", "foster-secret"),
-                )
-                .with_header(header::CONTENT_TYPE, "text/plain"),
-            )
-            .await;
-        assert_eq!(blob_after_ack.status, StatusCode::CONFLICT);
-
-        let remint_after_ack = foster
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    "/xrpc/org.tangled.temp.server.reMintShadow",
-                    serde_json::to_vec(&json!({ "repoDid": repo_did_str })).unwrap(),
-                )
-                .with_header(
-                    header::AUTHORIZATION,
-                    &basic_header("admin", "foster-secret"),
-                ),
-            )
-            .await;
-        assert_eq!(remint_after_ack.status, StatusCode::CONFLICT);
+            .with_query(format!("repoDid={repo_did_str}"))
+            .with_header(header::CONTENT_TYPE, "text/plain"),
+            CoreRequest::post(
+                "/xrpc/org.tangled.temp.server.reMintShadow",
+                serde_json::to_vec(&json!({ "repoDid": repo_did_str })).unwrap(),
+            ),
+        ] {
+            let resp = foster
+                .service
+                .handle_http(req.with_header(header::AUTHORIZATION, &foster_auth))
+                .await;
+            assert_eq!(resp.status, StatusCode::CONFLICT);
+            assert_eq!(json_body(&resp)["error"], "HandoverConflict");
+        }
     });
 }

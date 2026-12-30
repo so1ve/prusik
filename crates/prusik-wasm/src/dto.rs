@@ -131,9 +131,3 @@ pub struct HttpFetchRequestDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_response_bytes: Option<u64>,
 }
-
-/// Base64-encoded binary payload returned by `computeRpc("runHeavyRead", ...)`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ComputeReadResultDto {
-    pub body_b64: String,
-}

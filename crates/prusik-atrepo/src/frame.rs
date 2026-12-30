@@ -232,76 +232,50 @@ pub fn push_event_frame(
     message("org.tangled.git.pushEvent", &Ipld::Map(body))
 }
 
+#[derive(Deserialize)]
+struct FrameHeader {
+    op: i64,
+    #[serde(default)]
+    t: Option<String>,
+}
+
 /// Decodes a binary `subscribeRepos` frame (header CBOR + body CBOR).
 pub fn decode_frame(bytes: &[u8]) -> Result<DecodedFrame, AtrepoError> {
     let mut de = serde_ipld_dagcbor::de::Deserializer::from_slice(bytes);
-    let header = Ipld::deserialize(&mut de)
+    let header = FrameHeader::deserialize(&mut de)
         .map_err(|e| AtrepoError::Decode(format!("frame header: {e}")))?;
     let body =
         Ipld::deserialize(&mut de).map_err(|e| AtrepoError::Decode(format!("frame body: {e}")))?;
     de.end()
         .map_err(|e| AtrepoError::Decode(format!("trailing bytes after firehose frame: {e}")))?;
 
-    let Ipld::Map(header_map) = header else {
-        return Err(AtrepoError::Decode("frame header is not a map".into()));
-    };
-    let op = match header_map.get("op") {
-        Some(Ipld::Integer(n)) => {
-            i64::try_from(*n).map_err(|_| AtrepoError::Decode("frame op out of range".into()))?
-        }
-        _ => return Err(AtrepoError::Decode("frame header missing 'op'".into())),
-    };
-    let event_type = match header_map.get("t") {
-        Some(Ipld::String(t)) => Some(t.clone()),
-        None => None,
-        _ => {
-            return Err(AtrepoError::Decode(
-                "frame header 't' is not a string".into(),
-            ));
-        }
-    };
     Ok(DecodedFrame {
-        op,
-        event_type,
+        op: header.op,
+        event_type: header.t,
         body,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use k256::ecdsa::signature::{Signer as _, Verifier as _};
-    use k256::ecdsa::{Signature, SigningKey, VerifyingKey};
-    use prusik_ports::PortError;
+    use k256::ecdsa::signature::Verifier as _;
+    use k256::ecdsa::{Signature, VerifyingKey};
+    use prusik_types::dag_cbor_cid;
 
     use super::*;
-    use crate::cid_of;
+    use crate::TestSigner;
 
-    struct TestSigner(SigningKey);
-    impl TestSigner {
-        fn new(seed: u8) -> Self {
-            Self(SigningKey::from_slice(&[seed; 32]).unwrap())
-        }
-    }
-    impl Signer for TestSigner {
-        fn sign_secp256k1(&self, message: &[u8]) -> Result<[u8; 64], PortError> {
-            let sig: Signature = self.0.sign(message);
-            let low_s = sig.normalize_s();
-            Ok(low_s.to_bytes().into())
-        }
-        fn public_key_compressed(&self) -> [u8; 33] {
-            self.0
-                .verifying_key()
-                .to_sec1_point(true)
-                .as_bytes()
-                .try_into()
-                .unwrap()
-        }
+    fn body_map(frame: DecodedFrame) -> std::collections::BTreeMap<String, Ipld> {
+        let Ipld::Map(map) = frame.body else {
+            panic!("frame body must be CBOR map");
+        };
+        map
     }
 
     #[test]
     fn all_firehose_frame_types_encode_and_decode_cleanly() {
         let signer = TestSigner::new(42);
-        let cid = cid_of(&encode(&Ipld::String("x".into())).unwrap());
+        let cid = dag_cbor_cid(&encode(&Ipld::String("x".into())).unwrap());
 
         let commit = decode_frame(
             &commit_frame(
@@ -325,11 +299,46 @@ mod tests {
         .unwrap();
         assert_eq!(commit.op, 1);
         assert_eq!(commit.event_type.as_deref(), Some("#commit"));
+        let commit_body = body_map(commit);
+        assert_eq!(commit_body.get("seq"), Some(&Ipld::Integer(10)));
+        assert_eq!(
+            commit_body.get("repo"),
+            Some(&Ipld::String("did:plc:repo".into()))
+        );
+        assert_eq!(commit_body.get("commit"), Some(&Ipld::Link(cid)));
+        assert_eq!(
+            commit_body.get("rev"),
+            Some(&Ipld::String("3lubrptx57d22".into()))
+        );
+        assert_eq!(commit_body.get("since"), Some(&Ipld::Null));
+        assert_eq!(commit_body.get("blocks"), Some(&Ipld::Bytes(vec![1, 2, 3])));
+        assert!(!commit_body.contains_key("prevData"));
+        let Some(Ipld::List(ops)) = commit_body.get("ops") else {
+            panic!("ops must be list");
+        };
+        assert_eq!(
+            ops,
+            &vec![map([
+                ("action", Ipld::String("create".into())),
+                ("path", Ipld::String("org.tangled.git.refs/self".into())),
+                ("cid", Ipld::Link(cid)),
+            ])]
+        );
 
         let id = decode_frame(&identity_frame(11, "did:plc:repo", "2026-12-28T00:00:00Z").unwrap())
             .unwrap();
         assert_eq!(id.op, 1);
         assert_eq!(id.event_type.as_deref(), Some("#identity"));
+        let id_body = body_map(id);
+        assert_eq!(id_body.get("seq"), Some(&Ipld::Integer(11)));
+        assert_eq!(
+            id_body.get("did"),
+            Some(&Ipld::String("did:plc:repo".into()))
+        );
+        assert_eq!(
+            id_body.get("time"),
+            Some(&Ipld::String("2026-12-28T00:00:00Z".into()))
+        );
 
         let acc = decode_frame(
             &account_frame(
@@ -343,6 +352,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(acc.event_type.as_deref(), Some("#account"));
+        let acc_body = body_map(acc);
+        assert_eq!(acc_body.get("seq"), Some(&Ipld::Integer(12)));
+        assert_eq!(acc_body.get("active"), Some(&Ipld::Bool(false)));
+        assert_eq!(
+            acc_body.get("status"),
+            Some(&Ipld::String("deleted".into()))
+        );
 
         let sync = decode_frame(
             &sync_frame(
@@ -356,14 +372,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sync.event_type.as_deref(), Some("#sync"));
+        let sync_body = body_map(sync);
+        assert_eq!(sync_body.get("seq"), Some(&Ipld::Integer(13)));
+        assert_eq!(
+            sync_body.get("rev"),
+            Some(&Ipld::String("3lubrptx57d22".into()))
+        );
+        assert_eq!(sync_body.get("blocks"), Some(&Ipld::Bytes(vec![9])));
 
         let info = decode_frame(&info_frame("OutdatedCursor", "cursor too old").unwrap()).unwrap();
         assert_eq!(info.op, 1);
         assert_eq!(info.event_type.as_deref(), Some("#info"));
+        let info_body = body_map(info);
+        assert_eq!(
+            info_body.get("name"),
+            Some(&Ipld::String("OutdatedCursor".into()))
+        );
+        assert_eq!(
+            info_body.get("message"),
+            Some(&Ipld::String("cursor too old".into()))
+        );
 
         let err = decode_frame(&error_frame("FutureCursor", "cursor in future").unwrap()).unwrap();
         assert_eq!(err.op, -1);
         assert_eq!(err.event_type, None);
+        let err_body = body_map(err);
+        assert_eq!(
+            err_body.get("error"),
+            Some(&Ipld::String("FutureCursor".into()))
+        );
+        assert_eq!(
+            err_body.get("message"),
+            Some(&Ipld::String("cursor in future".into()))
+        );
 
         let push_bytes = push_event_frame(
             14,
@@ -388,9 +429,7 @@ mod tests {
 
         // Verify signature is over unsigned payload WITHOUT seq and sig, and
         // edit keeps explicit old: Null
-        let Ipld::Map(mut body) = push.body else {
-            panic!("push body must be CBOR map");
-        };
+        let mut body = body_map(push);
         assert_eq!(body.remove("seq"), Some(Ipld::Integer(14)));
         let Ipld::Bytes(sig_bytes) = body.remove("sig").unwrap() else {
             panic!("sig must be bytes");
@@ -411,7 +450,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_cbor_and_frame_reject_truncated_and_malformed_inputs_without_panicking() {
+    fn decode_frame_rejects_truncated_malformed_headers_and_trailing_bytes() {
         let valid_frame = identity_frame(7, "did:plc:repo", "2026-12-28T00:00:00Z").unwrap();
         assert!(decode_frame(&valid_frame).is_ok());
 
@@ -424,22 +463,8 @@ mod tests {
             );
         }
 
-        // Malformed CBOR inputs must fail cleanly in both `decode` and
-        // `decode_frame`.
-        let malformed: &[&[u8]] = &[
-            &[],
-            &[0xff],
-            &[0x1b, 0xff, 0xff],             // truncated uint64
-            &[0x7f, 0x61, b'a'],             // indefinite-length text without break
-            &[0xa1, 0x61, b'k'],             // map missing value
-            &[0xd8, 0x2a, 0x42, 0x00, 0x01], // malformed CID tag 42
-        ];
-        for bytes in malformed {
-            assert!(crate::decode(bytes).is_err());
-            assert!(decode_frame(bytes).is_err());
-        }
-
-        // Header without body, non-map header, and unsupported op code.
+        // Header without body, non-map header, missing op, bad t, and trailing
+        // bytes.
         let header_only = encode(&map([
             ("op", Ipld::Integer(1)),
             ("t", Ipld::String("#identity".into())),

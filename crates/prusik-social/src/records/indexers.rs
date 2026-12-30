@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 
 use prusik_types::{
     AccountDid, DidRkey, Nsid, RecordAddress, RecordBody, RecordRkey, ServiceDid, UnixSeconds,
+    WireError,
 };
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize, Serializer};
@@ -12,8 +13,7 @@ use serde_json::Value;
 
 use super::common::{decode_record, encode_cbor, kind_matches};
 use crate::{
-    INDEXER_ALLOW_COLLECTION, INDEXER_BLOCKS_COLLECTION, SocialError, SocialResult,
-    format_created_at, indexer_allow_collection,
+    INDEXER_ALLOW_COLLECTION, INDEXER_BLOCKS_COLLECTION, SocialResult, indexer_allow_collection,
 };
 
 /// Minimum allowed per-indexer lease TTL in seconds (1 day).
@@ -112,13 +112,13 @@ impl IndexerAllowDraft {
         let raw: IndexerAllowIn = decode_record(value, INDEXER_ALLOW_COLLECTION)?;
         kind_matches(raw.kind.as_deref(), INDEXER_ALLOW_COLLECTION)?;
         if raw.lxm.is_empty() {
-            return Err(SocialError::invalid_request(
+            return Err(WireError::invalid_request(
                 "an indexer allow record must grant at least one read method in lxm",
             ));
         }
         for method in &raw.lxm {
             if !is_indexer_read_lxm(method.as_str()) {
-                return Err(SocialError::invalid_request(format!(
+                return Err(WireError::invalid_request(format!(
                     "{method} is not a read-only method an indexer may call"
                 )));
             }
@@ -126,7 +126,7 @@ impl IndexerAllowDraft {
         if let Some(ttl) = raw.ttl
             && !(MIN_INDEXER_TTL_SECS..=MAX_INDEXER_TTL_SECS).contains(&ttl)
         {
-            return Err(SocialError::invalid_request(format!(
+            return Err(WireError::invalid_request(format!(
                 "indexer lease ttl {ttl} must be between {MIN_INDEXER_TTL_SECS} and {MAX_INDEXER_TTL_SECS} seconds"
             )));
         }
@@ -150,18 +150,19 @@ pub struct IndexerAllowRecord {
 impl IndexerAllowRecord {
     /// Builds the default seeded allow record carrying
     /// [`DEFAULT_INDEXER_READ_LXMS`] and `ttl: None`.
-    pub fn default_for_seeding(created_at: UnixSeconds, editor: AccountDid) -> SocialResult<Self> {
+    pub fn default_for_seeding(created_at: UnixSeconds, editor: AccountDid) -> Self {
         let lxm = DEFAULT_INDEXER_READ_LXMS
             .iter()
-            .map(|method| Nsid::new(*method))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(SocialError::from)?;
-        Ok(Self {
+            .map(|method| {
+                Nsid::new(*method).expect("DEFAULT_INDEXER_READ_LXMS constant is a valid NSID")
+            })
+            .collect();
+        Self {
             lxm,
             ttl: None,
-            created_at: format_created_at(created_at)?,
+            created_at: created_at.to_rfc3339_utc(),
             editor,
-        })
+        }
     }
 
     pub fn from_draft(draft: IndexerAllowDraft, created_at: String, editor: AccountDid) -> Self {
@@ -177,27 +178,27 @@ impl IndexerAllowRecord {
     /// [`DidRkey`] / [`ServiceDid`]).
     pub fn parse_indexer_rkey(rkey: Option<&str>) -> SocialResult<(RecordAddress, ServiceDid)> {
         let raw = rkey.ok_or_else(|| {
-            SocialError::invalid_request(
+            WireError::invalid_request(
                 "an indexer allow entry's record key is the indexer's DID; send that DID as the \
                  rkey",
             )
         })?;
         let did_rkey = DidRkey::new(raw).map_err(|_| {
-            SocialError::invalid_request(format!(
+            WireError::invalid_request(format!(
                 "an indexer allow entry's record key is the indexer's DID, and {raw} isn't a \
                  valid DID rkey"
             ))
         })?;
-        let indexer = ServiceDid::new(did_rkey.as_str()).map_err(SocialError::from)?;
+        let indexer = ServiceDid::new(did_rkey.as_str())?;
         let address = RecordAddress::new(indexer_allow_collection(), RecordRkey::subject(did_rkey))
-            .map_err(|err| SocialError::invalid_request(err.to_string()))?;
+            .map_err(|err| WireError::invalid_request(err.to_string()))?;
         Ok((address, indexer))
     }
 
     /// Builds a [`RecordRkey`] for storing an allow entry for `indexer`.
     pub fn rkey_for_indexer(indexer: &ServiceDid) -> SocialResult<RecordRkey> {
         let did_rkey = DidRkey::new(indexer.as_str()).map_err(|_| {
-            SocialError::invalid_request(format!(
+            WireError::invalid_request(format!(
                 "indexer DID {indexer} cannot be encoded as an ATProto DID rkey"
             ))
         })?;
@@ -274,12 +275,12 @@ pub struct IndexerBlocksRecord {
 }
 
 impl IndexerBlocksRecord {
-    pub fn empty(created_at: UnixSeconds, editor: AccountDid) -> SocialResult<Self> {
-        Ok(Self {
+    pub fn empty(created_at: UnixSeconds, editor: AccountDid) -> Self {
+        Self {
             indexers: Vec::new(),
-            created_at: format_created_at(created_at)?,
+            created_at: created_at.to_rfc3339_utc(),
             editor,
-        })
+        }
     }
 
     pub fn from_draft(draft: IndexerBlocksDraft, created_at: String, editor: AccountDid) -> Self {
@@ -327,7 +328,7 @@ struct StoredIndexerBlocks {
 /// `org.tangled.space.indexer.blocks` record body.
 pub fn decode_indexer_blocks(cbor_body: &[u8]) -> SocialResult<Vec<ServiceDid>> {
     let stored: StoredIndexerBlocks = serde_ipld_dagcbor::from_slice(cbor_body).map_err(|err| {
-        SocialError::internal(format!("stored indexer blocks failed to decode: {err}"))
+        WireError::internal(format!("stored indexer blocks failed to decode: {err}"))
     })?;
     Ok(dedup_preserving_order(stored.indexers))
 }

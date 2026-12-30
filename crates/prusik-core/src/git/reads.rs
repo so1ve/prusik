@@ -1,13 +1,9 @@
 //! All 13 Tangled 1.0 `org.tangled.git.*` read XRPC endpoints wired to
 //! `prusik-reads`.
 
-use std::time::{Duration, UNIX_EPOCH};
-
 use http::{StatusCode, header};
 use prusik_ports::HostedRepo;
-use prusik_ports::http_preconditions::{
-    RangeError, etag_matches, if_range_allows, parse_single_byte_range,
-};
+use prusik_ports::http_preconditions::etag_matches;
 use prusik_reads::{
     ArchiveFormat, GetArchiveParams, GetBlameParams, GetBlobParams, GetBranchParams, GetDiffParams,
     GetEntryParams, GetTagParams, GitReadEngine, ListBranchesParams, ListCommitsParams,
@@ -16,8 +12,10 @@ use prusik_reads::{
 use prusik_types::{Visibility, WireError};
 
 use crate::KnotService;
-use crate::auth::credentials::VerifiedLink;
-use crate::http_types::{CoreError, CoreRequest, CoreResponse, CoreResult};
+use crate::http_types::{
+    ConditionalRangeSpec, CoreBody, CoreError, CoreRequest, CoreResponse, CoreResult,
+    conditional_range_response,
+};
 
 pub const RAW_BLOB_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
 
@@ -40,35 +38,16 @@ fn cache_control_for(visibility: Visibility) -> &'static str {
 }
 
 impl KnotService {
-    async fn resolve_readable_git_repo(
-        &self,
-        req: &CoreRequest,
-        nsid: &str,
-    ) -> CoreResult<(HostedRepo, Option<VerifiedLink>)> {
-        let raw_repo = req
-            .query_param("repo")
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| CoreError::new(WireError::invalid_request("missing repo parameter")))?;
-        let hosted = self.lookup_repo_xrpc(&raw_repo, false).await?;
-        let (actor, verified_link) = self
-            .authenticate_reader_for_repo(req, &hosted.did, nsid)
-            .await?;
-        self.require_xrpc_read_for_method(&hosted, actor.as_ref(), Some(nsid), false)
-            .await?;
-        Ok((hosted, verified_link))
-    }
-
     pub(crate) async fn dispatch_git_read(
         &self,
         req: &CoreRequest,
         nsid: &str,
     ) -> CoreResult<CoreResponse> {
-        let (repo, verified_link) = self.resolve_readable_git_repo(req, nsid).await?;
+        let (repo, _, verified_link) = self
+            .resolve_readable_xrpc_repo(req, "repo", nsid, false)
+            .await?;
         let resp = self.dispatch_git_read_for_repo(req, nsid, &repo).await?;
-        Ok(match verified_link {
-            Some(link) => Self::apply_link_headers(resp, &link),
-            None => resp,
-        })
+        Ok(resp.with_verified_link(verified_link.as_ref()))
     }
 
     async fn dispatch_git_read_for_repo(
@@ -258,59 +237,25 @@ impl KnotService {
         let link =
             format!("<{base}/xrpc/org.tangled.git.getArchive?{link_query}>; rel=\"immutable\"");
 
-        if etag_matches(&req.headers, &archive.etag) {
-            return Ok(CoreResponse::empty(StatusCode::NOT_MODIFIED)
-                .with_header(header::ETAG, &archive.etag)
-                .with_header(header::LINK, &link)
-                .with_static_header(header::CACHE_CONTROL, cache));
-        }
-
-        let last_mod_sys = UNIX_EPOCH + Duration::from_secs(archive.modified_secs.max(0) as u64);
-        let last_modified = httpdate::fmt_http_date(last_mod_sys);
-        let total_len = archive.bytes.len() as u64;
-
-        if let Some(range_val) = req.header_str(&header::RANGE)
-            && if_range_allows(&req.headers, &archive.etag, Some(archive.modified_secs))
-        {
-            match parse_single_byte_range(range_val, total_len) {
-                Ok(Some(range)) => {
-                    let content_range =
-                        format!("bytes {}-{}/{}", range.start, range.end - 1, total_len);
-                    let slice = archive
-                        .bytes
-                        .slice(range.start as usize..range.end as usize);
-                    return Ok(CoreResponse::bytes(
-                        StatusCode::PARTIAL_CONTENT,
-                        archive.content_type,
-                        slice,
-                    )
-                    .with_header(header::CONTENT_RANGE, &content_range)
-                    .with_static_header(header::ACCEPT_RANGES, "bytes")
-                    .with_header(header::CONTENT_DISPOSITION, &archive.content_disposition)
-                    .with_header(header::LINK, &link)
-                    .with_header(header::ETAG, &archive.etag)
-                    .with_header(header::LAST_MODIFIED, &last_modified)
-                    .with_static_header(header::CACHE_CONTROL, cache));
-                }
-                Ok(None) => {}
-                Err(RangeError::Unsatisfiable { total_size }) => {
-                    return Ok(CoreResponse::empty(StatusCode::RANGE_NOT_SATISFIABLE)
-                        .with_header(header::CONTENT_RANGE, &format!("bytes */{total_size}"))
-                        .with_static_header(header::ACCEPT_RANGES, "bytes")
-                        .with_header(header::ETAG, &archive.etag)
-                        .with_static_header(header::CACHE_CONTROL, cache));
-                }
-            }
-        }
-
-        Ok(
-            CoreResponse::bytes(StatusCode::OK, archive.content_type, archive.bytes)
-                .with_static_header(header::ACCEPT_RANGES, "bytes")
-                .with_header(header::CONTENT_DISPOSITION, &archive.content_disposition)
-                .with_header(header::LINK, &link)
-                .with_header(header::ETAG, &archive.etag)
-                .with_header(header::LAST_MODIFIED, &last_modified)
-                .with_static_header(header::CACHE_CONTROL, cache),
-        )
+        let total_size = archive.bytes.len() as u64;
+        let bytes = archive.bytes;
+        Ok(conditional_range_response(
+            req,
+            ConditionalRangeSpec {
+                content_type: archive.content_type,
+                etag: &archive.etag,
+                cache_control: cache,
+                total_size,
+                last_modified_secs: Some(archive.modified_secs),
+                emit_last_modified: true,
+                content_disposition: Some(&archive.content_disposition),
+                link: Some(&link),
+                is_head: false,
+            },
+            |range| match range {
+                Some(r) => CoreBody::Bytes(bytes.slice(r.start as usize..r.end as usize)),
+                None => CoreBody::Bytes(bytes),
+            },
+        ))
     }
 }

@@ -1,22 +1,27 @@
 use bytes::Bytes;
-use chrono::{DateTime, FixedOffset, SecondsFormat};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use prusik_types::{BranchName, Oid, RefName, RepoDid, TagName, UnixSeconds, lowercase_hex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::ReadsError;
-use crate::objects::{Commit, EntryKind, Identity};
+use crate::objects::{Commit, Identity};
 
-/// Formats a Unix timestamp with the commit's original timezone offset as RFC
-/// 3339 seconds (using `Z` for UTC, matching Tangled 1.0 `knot2`).
-pub fn format_rfc3339(at: UnixSeconds, offset_seconds: i32) -> String {
-    let offset =
-        FixedOffset::east_opt(offset_seconds).unwrap_or_else(|| FixedOffset::east_opt(0).unwrap());
-    DateTime::from_timestamp(at.get(), 0)
-        .unwrap_or_default()
-        .with_timezone(&offset)
-        .to_rfc3339_opts(SecondsFormat::Secs, true)
-}
+/// RFC 5987 `attr-char` percent-encoding set (encodes everything except ASCII
+/// alphanumerics and `!#$&+-.^_`|~`).
+const RFC5987_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'!')
+    .remove(b'#')
+    .remove(b'$')
+    .remove(b'&')
+    .remove(b'+')
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'^')
+    .remove(b'_')
+    .remove(b'`')
+    .remove(b'|')
+    .remove(b'~');
 
 /// Folds the first paragraph of a commit message into a single-line subject
 /// (matching `knot2`).
@@ -33,7 +38,7 @@ pub fn fold_subject(message: &str) -> String {
 }
 
 /// Formats a quoted strong ETag from a raw SHA-256 digest (`"<64hex>"`).
-pub fn quoted_etag(digest: &[u8]) -> String {
+fn quoted_etag(digest: &[u8]) -> String {
     format!("\"{}\"", lowercase_hex(digest))
 }
 
@@ -50,27 +55,8 @@ fn sanitize_filename(name: &str) -> String {
 }
 
 /// RFC 5987 percent-encoding for non-ASCII `Content-Disposition` `filename*`.
-pub fn rfc5987_encode(name: &str) -> String {
-    name.bytes()
-        .map(|byte| match byte {
-            b'A'..=b'Z'
-            | b'a'..=b'z'
-            | b'0'..=b'9'
-            | b'!'
-            | b'#'
-            | b'$'
-            | b'&'
-            | b'+'
-            | b'-'
-            | b'.'
-            | b'^'
-            | b'_'
-            | b'`'
-            | b'|'
-            | b'~' => String::from(byte as char),
-            _ => format!("%{byte:02X}"),
-        })
-        .collect()
+fn rfc5987_encode(name: &str) -> String {
+    utf8_percent_encode(name, RFC5987_SET).to_string()
 }
 
 /// Builds a safe RFC 6266 / RFC 5987 `Content-Disposition: attachment` header
@@ -118,19 +104,19 @@ pub struct SignatureOut {
 }
 
 impl SignatureOut {
-    pub fn of(identity: &Identity) -> Self {
+    pub(crate) fn of(identity: &Identity) -> Self {
         Self {
             name: identity.name.clone(),
             email: identity.email.clone(),
-            when: format_rfc3339(identity.time, identity.offset_seconds),
+            when: identity.time.to_rfc3339(identity.offset_seconds),
         }
     }
 
-    pub fn zero() -> Self {
+    pub(crate) fn zero() -> Self {
         Self {
             name: String::new(),
             email: String::new(),
-            when: format_rfc3339(UnixSeconds::new(0), 0),
+            when: UnixSeconds::new(0).to_rfc3339_utc(),
         }
     }
 }
@@ -146,7 +132,7 @@ pub struct CommitOut {
 }
 
 impl CommitOut {
-    pub fn of(commit: &Commit) -> Self {
+    pub(crate) fn of(commit: &Commit) -> Self {
         Self {
             hash: commit.id,
             author: SignatureOut::of(&commit.author),
@@ -296,38 +282,11 @@ pub struct GetBlobParams {
     pub path: String,
 }
 
-/// Raw blob payload and metadata returned by `get_blob`.
+/// Raw blob payload and strong ETag returned by `get_blob`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlobData {
-    pub oid: Oid,
-    pub kind: EntryKind,
-    pub size: u64,
     pub bytes: Bytes,
-    pub is_binary: bool,
-    pub is_utf8: bool,
     pub etag: String,
-}
-
-impl BlobData {
-    pub fn as_utf8(&self) -> Option<&str> {
-        (!self.is_binary)
-            .then(|| std::str::from_utf8(&self.bytes).ok())
-            .flatten()
-    }
-
-    pub const fn is_symlink(&self) -> bool {
-        matches!(self.kind, EntryKind::Link)
-    }
-
-    pub fn symlink_target(&self) -> Option<&str> {
-        self.is_symlink()
-            .then(|| std::str::from_utf8(&self.bytes).ok())
-            .flatten()
-    }
-
-    pub fn into_bytes(self) -> Bytes {
-        self.bytes
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -540,7 +499,7 @@ impl ArchivePrefix {
     pub const MAX_LEN: usize = 255;
 
     /// Cleans redundant `/` and `.` segments and validates safety constraints.
-    pub fn parse_xrpc(raw: &str) -> Result<Self, ReadsError> {
+    pub(crate) fn parse_xrpc(raw: &str) -> Result<Self, ReadsError> {
         let cleaned = raw
             .split('/')
             .filter(|component| !component.is_empty() && *component != ".")
@@ -549,7 +508,7 @@ impl ArchivePrefix {
         Self::new(cleaned)
     }
 
-    pub fn new(value: impl Into<String>) -> Result<Self, ReadsError> {
+    fn new(value: impl Into<String>) -> Result<Self, ReadsError> {
         let value = value.into();
         let valid = !value.is_empty()
             && value.len() <= Self::MAX_LEN
@@ -660,14 +619,14 @@ pub struct ListRefsOut {
 // Pagination helpers
 // ---------------------------------------------------------------------------
 
-pub(crate) fn clamp_limit(limit: Option<usize>, default: usize, max: usize) -> usize {
+pub fn clamp_limit(limit: Option<usize>, default: usize, max: usize) -> usize {
     match limit {
         None => default,
         Some(value) => value.clamp(1, max),
     }
 }
 
-pub(crate) fn parse_offset_cursor(cursor: Option<&str>) -> Result<usize, ReadsError> {
+pub fn parse_offset_cursor(cursor: Option<&str>) -> Result<usize, ReadsError> {
     match cursor {
         None | Some("") => Ok(0),
         Some(raw) => raw
@@ -676,7 +635,7 @@ pub(crate) fn parse_offset_cursor(cursor: Option<&str>) -> Result<usize, ReadsEr
     }
 }
 
-pub(crate) fn next_offset_cursor(offset: usize, limit: usize, total: usize) -> Option<String> {
+pub fn next_offset_cursor(offset: usize, limit: usize, total: usize) -> Option<String> {
     offset
         .checked_add(limit)
         .filter(|&end| end < total)

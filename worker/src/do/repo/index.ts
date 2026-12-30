@@ -1,7 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import repoInitSql from "../../../../sql/repo/0001_init.sql?raw";
 import repoRecordVersionsSql from "../../../../sql/repo/0002_record_versions.sql?raw";
-import { hexToBytes } from "../../lib/encoding.js";
 import { PortBridgeError, errJson, okJson } from "../../lib/errors.js";
 import type { HostedRepoDto, RepoPatchDto } from "../../types.js";
 import {
@@ -32,7 +31,6 @@ import {
   listSocialEntries,
   loadAllRecords,
   markOutboxDelivered,
-  outboxPending,
   registerBlob,
   upsertAtCommit,
   type CommitHeadDto,
@@ -46,15 +44,12 @@ import {
 import {
   applyCompaction,
   applyGitPush,
-  deleteLfsObject,
   exportGitSnapshot,
-  getCommit,
   isRetiringPackState,
   loadPackHeaders,
   loadPacks,
   loadRefSnapshot,
   lookupObjects,
-  lookupObjectsWithBases,
   prefetchCommitGraph,
   queryCommits,
   recordLfsObject,
@@ -124,7 +119,6 @@ interface HandoverRecordDto {
   target_knot: string;
   target_url: string;
   phase: HandoverPhaseStr;
-  token_hash: string;
   updated_at: number;
 }
 
@@ -142,7 +136,7 @@ export const REPO_MIGRATIONS: readonly SchemaMigration[] = [
 /**
  * Per-repository SQLite Durable Object (`env.REPO_DO.getByName(repoDid)`).
  *
- * Shares canonical SQL migrations (`sql/repo/0001_init.sql`) with
+ * Shares canonical SQL migrations (`sql/repo/`) with
  * `crates/prusik/src/storage/repo/`, with atomic `transactionSync` CAS
  * for pushes, ATProto records, and LSM compaction swaps; strict public-only
  * outbox filtering; WASM-delegated CAR export; and alarm-driven outbox retry,
@@ -197,13 +191,10 @@ export class RepoDO extends DurableObject<Env> {
           return okJson(await this.handleCommitRecords(payload as RecordCommitTxDto));
         case "listRefs":
           return okJson(loadRefSnapshot(sql, this.requireRepoMeta().default_branch));
-        case "lookupObjects":
+        case "lookupObjects": {
           this.requireRepoMeta();
-          return okJson(lookupObjects(sql, (payload as { oids: string[] }).oids));
-        case "lookupObjectsWithBases": {
-          this.requireRepoMeta();
-          const p = payload as { oids: string[]; max_depth: number };
-          return okJson(lookupObjectsWithBases(sql, p.oids, p.max_depth));
+          const p = payload as { oids: string[]; max_delta_depth?: number };
+          return okJson(lookupObjects(sql, p.oids, p.max_delta_depth ?? 0));
         }
         case "listPacks":
           this.requireRepoMeta();
@@ -211,9 +202,6 @@ export class RepoDO extends DurableObject<Env> {
         case "listPackHeaders":
           this.requireRepoMeta();
           return okJson(loadPackHeaders(sql));
-        case "getCommit":
-          this.requireRepoMeta();
-          return okJson(getCommit(sql, hexToBytes((payload as { oid: string }).oid)));
         case "prefetchCommitGraph": {
           this.requireRepoMeta();
           const p = payload as { starts: string[]; stop_at: string[]; limit: number };
@@ -288,10 +276,6 @@ export class RepoDO extends DurableObject<Env> {
           await scheduleNextAlarm(this.ctx.storage);
           return okJson(null);
         }
-        case "outboxPending": {
-          const meta = this.loadRepoMeta();
-          return okJson(meta ? outboxPending(sql, meta.did, (payload as { limit: number }).limit) : []);
-        }
         case "markOutboxDelivered":
           this.requireRepoMeta();
           markOutboxDelivered(sql, (payload as { rev: string }).rev);
@@ -323,10 +307,6 @@ export class RepoDO extends DurableObject<Env> {
           recordLfsObject(sql, p.oid, p.size);
           return okJson(null);
         }
-        case "deleteLfsObject":
-          this.requireRepoMeta();
-          deleteLfsObject(sql, (payload as { oid: string }).oid);
-          return okJson(null);
         case "exportGitSnapshot":
           return okJson(
             this.ctx.storage.transactionSync(() => exportGitSnapshot(sql, this.requireRepoMeta())),
@@ -485,39 +465,24 @@ export class RepoDO extends DurableObject<Env> {
   }
 
   private handleUpsertLease(lease: SpaceLeaseDto): SpaceLeaseDto {
-    return this.ctx.storage.transactionSync(() => {
-      this.requireRepoMeta();
-      const counterRow = this.ctx.storage.sql
-        .exec<{ version: number }>("SELECT version FROM lease_counter WHERE id = 1")
-        .toArray()[0];
-      const currentVersion = Math.max(0, counterRow?.version ?? 0);
-      const maxRow = this.ctx.storage.sql
-        .exec<{ max_ver: number }>(
-          "SELECT COALESCE(MAX(lease_version), 0) AS max_ver FROM private_leases",
-        )
-        .toArray()[0];
-      const maxRowVersion = Math.max(0, maxRow?.max_ver ?? 0);
-      const baseVersion = Math.max(currentVersion, maxRowVersion);
-      const nextVersion = lease.lease_version > baseVersion ? lease.lease_version : baseVersion + 1;
-
-      this.ctx.storage.sql.exec(
-        "INSERT OR REPLACE INTO lease_counter (id, version) VALUES (1, ?)",
-        nextVersion,
-      );
-      this.ctx.storage.sql.exec(
-        "INSERT OR REPLACE INTO private_leases (indexer_did, expires_at, lease_seconds, notify_url, lease_version) VALUES (?, ?, ?, ?, ?)",
-        lease.indexer,
-        lease.expires_at,
-        Math.max(0, Math.floor(lease.lease_seconds)),
-        lease.notify_url ?? null,
-        nextVersion,
-      );
-      return {
-        ...lease,
-        notify_url: lease.notify_url ?? null,
-        lease_version: nextVersion,
-      };
-    });
+    this.requireRepoMeta();
+    const leaseSeconds = Math.max(0, Math.floor(lease.lease_seconds));
+    const leaseVersion = Math.max(0, Math.floor(lease.lease_version));
+    const notifyUrl = lease.notify_url ?? null;
+    this.ctx.storage.sql.exec(
+      "INSERT OR REPLACE INTO private_leases (indexer_did, expires_at, lease_seconds, notify_url, lease_version) VALUES (?, ?, ?, ?, ?)",
+      lease.indexer,
+      lease.expires_at,
+      leaseSeconds,
+      notifyUrl,
+      leaseVersion,
+    );
+    return {
+      ...lease,
+      lease_seconds: leaseSeconds,
+      notify_url: notifyUrl,
+      lease_version: leaseVersion,
+    };
   }
 
   private handleListLeases(): SpaceLeaseDto[] {
@@ -543,25 +508,11 @@ export class RepoDO extends DurableObject<Env> {
   }
 
   private handleRevokeExpiredLeases(nowSecs: number): number {
-    return this.ctx.storage.transactionSync(() => {
-      this.requireRepoMeta();
-      const cursor = this.ctx.storage.sql.exec(
-        "DELETE FROM private_leases WHERE expires_at <= ?",
-        nowSecs,
-      );
-      const deleted = cursor.rowsWritten;
-      if (deleted > 0) {
-        const counterRow = this.ctx.storage.sql
-          .exec<{ version: number }>("SELECT version FROM lease_counter WHERE id = 1")
-          .toArray()[0];
-        const nextVersion = Math.max(0, counterRow?.version ?? 0) + 1;
-        this.ctx.storage.sql.exec(
-          "INSERT OR REPLACE INTO lease_counter (id, version) VALUES (1, ?)",
-          nextVersion,
-        );
-      }
-      return deleted;
-    });
+    this.requireRepoMeta();
+    return this.ctx.storage.sql.exec(
+      "DELETE FROM private_leases WHERE expires_at <= ?",
+      nowSecs,
+    ).rowsWritten;
   }
 
   private handleGetImportState(): ImportStateDto | null {
@@ -604,11 +555,8 @@ export class RepoDO extends DurableObject<Env> {
         target_knot: string;
         target_url: string;
         phase: string;
-        token_hash: string;
         updated_at: number;
-      }>(
-        "SELECT target_knot, target_url, phase, token_hash, updated_at FROM handover_state WHERE id = 1",
-      )
+      }>("SELECT target_knot, target_url, phase, updated_at FROM handover_state WHERE id = 1")
       .toArray()[0];
     if (!row) {
       return null;
@@ -618,7 +566,6 @@ export class RepoDO extends DurableObject<Env> {
       target_knot: row.target_knot,
       target_url: row.target_url,
       phase: row.phase as HandoverPhaseStr,
-      token_hash: row.token_hash,
       updated_at: row.updated_at,
     };
   }
@@ -626,11 +573,10 @@ export class RepoDO extends DurableObject<Env> {
   private handlePutHandover(record: HandoverRecordDto): void {
     this.requireRepoMeta();
     this.ctx.storage.sql.exec(
-      "INSERT OR REPLACE INTO handover_state (id, target_knot, target_url, phase, token_hash, updated_at) VALUES (1, ?, ?, ?, ?, ?)",
+      "INSERT OR REPLACE INTO handover_state (id, target_knot, target_url, phase, token_hash, updated_at) VALUES (1, ?, ?, ?, '', ?)",
       record.target_knot,
       record.target_url,
       record.phase,
-      record.token_hash,
       record.updated_at,
     );
   }

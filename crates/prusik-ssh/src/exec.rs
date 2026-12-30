@@ -6,7 +6,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures::StreamExt;
 use http::{StatusCode, header};
-use prusik_lfs::{BATCH_MEDIA_TYPE, BatchOperation, BatchRequest, HashAlgo, TransferAdapter};
+use prusik_core::lfs::{BATCH_MEDIA_TYPE, BatchOperation, BatchRequest, HashAlgo, TransferAdapter};
 use prusik_types::{AccountDid, Visibility};
 use russh::Channel;
 use russh::server::Msg;
@@ -23,7 +23,7 @@ const CANDIDATE_KEY_CONCURRENCY: usize = 4;
 
 /// Writes a concise non-shell greeting to stderr and closes the channel with
 /// exit status `0`.
-pub(crate) async fn run_greeting(
+pub async fn run_greeting(
     backend: Arc<dyn SshBackend>,
     credential: Credential,
     channel: Channel<Msg>,
@@ -53,7 +53,7 @@ pub(crate) async fn run_greeting(
 
 /// Parses, authorizes, and runs an SSH `exec` command (`git-upload-pack`,
 /// `git-receive-pack`, `git-upload-archive`, or `git-lfs-transfer`).
-pub(crate) async fn run_exec(
+pub async fn run_exec(
     backend: Arc<dyn SshBackend>,
     credential: Credential,
     channel: Channel<Msg>,

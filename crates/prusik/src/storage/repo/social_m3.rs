@@ -5,7 +5,7 @@ use prusik_types::{
     AccountDid, HandoverPhase, ImportStatusKind, KnotId, RecordCollection, RecordRkey, RepoDid,
     RepoRole, ServiceDid, Sha256Digest, StorageUsage, UnixSeconds,
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::schema;
 use crate::SystemClock;
@@ -106,59 +106,20 @@ pub(super) fn list_social_entries(
     Ok(out)
 }
 
-pub(super) fn upsert_lease(
-    conn: &mut Connection,
-    lease: SpaceLease,
-) -> Result<SpaceLease, PortError> {
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(map_sql)?;
-    let current_version: u64 = tx
-        .query_row(
-            "SELECT version FROM lease_counter WHERE id = 1",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()
-        .map_err(map_sql)?
-        .map(|v| v.max(0) as u64)
-        .unwrap_or(0);
-    let max_row_version: u64 = tx
-        .query_row(
-            "SELECT COALESCE(MAX(lease_version), 0) FROM private_leases",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .map_err(map_sql)?
-        .max(0) as u64;
-    let base_version = current_version.max(max_row_version);
-    let next_version = if lease.lease_version > base_version {
-        lease.lease_version
-    } else {
-        base_version.saturating_add(1)
-    };
-    tx.execute(
-        "INSERT OR REPLACE INTO lease_counter (id, version) VALUES (1, ?1)",
-        params![next_version as i64],
-    )
-    .map_err(map_sql)?;
-    tx.execute(
+pub(super) fn upsert_lease(conn: &Connection, lease: SpaceLease) -> Result<SpaceLease, PortError> {
+    conn.execute(
         "INSERT OR REPLACE INTO private_leases (indexer_did, expires_at, lease_seconds, notify_url, lease_version) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![
             lease.indexer.as_str(),
             lease.expires_at.get(),
             lease.lease_seconds as i64,
             lease.notify_url.as_deref(),
-            next_version as i64,
+            lease.lease_version as i64,
         ],
     )
     .map_err(map_sql)?;
-    tx.commit().map_err(map_sql)?;
 
-    Ok(SpaceLease {
-        lease_version: next_version,
-        ..lease
-    })
+    Ok(lease)
 }
 
 pub(super) fn list_leases(conn: &Connection) -> Result<Vec<SpaceLease>, PortError> {
@@ -195,38 +156,13 @@ pub(super) fn list_leases(conn: &Connection) -> Result<Vec<SpaceLease>, PortErro
     Ok(out)
 }
 
-pub(super) fn revoke_expired_leases(
-    conn: &mut Connection,
-    now: UnixSeconds,
-) -> Result<u64, PortError> {
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(map_sql)?;
-    let deleted = tx
+pub(super) fn revoke_expired_leases(conn: &Connection, now: UnixSeconds) -> Result<u64, PortError> {
+    let deleted = conn
         .execute(
             "DELETE FROM private_leases WHERE expires_at <= ?1",
             params![now.get()],
         )
         .map_err(map_sql)?;
-    if deleted > 0 {
-        let current_version: u64 = tx
-            .query_row(
-                "SELECT version FROM lease_counter WHERE id = 1",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()
-            .map_err(map_sql)?
-            .map(|v| v.max(0) as u64)
-            .unwrap_or(0);
-        let next_version = current_version.saturating_add(1);
-        tx.execute(
-            "INSERT OR REPLACE INTO lease_counter (id, version) VALUES (1, ?1)",
-            params![next_version as i64],
-        )
-        .map_err(map_sql)?;
-    }
-    tx.commit().map_err(map_sql)?;
 
     Ok(deleted as u64)
 }
@@ -286,15 +222,14 @@ pub(super) fn get_handover(
 ) -> Result<Option<HandoverRecord>, PortError> {
     let row = conn
         .query_row(
-            "SELECT target_knot, target_url, phase, token_hash, updated_at FROM handover_state WHERE id = 1",
+            "SELECT target_knot, target_url, phase, updated_at FROM handover_state WHERE id = 1",
             [],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(3)?,
                 ))
             },
         )
@@ -303,30 +238,25 @@ pub(super) fn get_handover(
 
     match row {
         None => Ok(None),
-        Some((target_knot, target_url, phase_str, token_hash, updated_at)) => {
-            Ok(Some(HandoverRecord {
-                repo: repo_did,
-                target_knot: KnotId::new(target_knot)
-                    .map_err(|e| PortError::Corrupt(e.to_string()))?,
-                target_url,
-                phase: phase_str
-                    .parse::<HandoverPhase>()
-                    .map_err(|e| PortError::Corrupt(e.to_string()))?,
-                token_hash,
-                updated_at: UnixSeconds::new(updated_at),
-            }))
-        }
+        Some((target_knot, target_url, phase_str, updated_at)) => Ok(Some(HandoverRecord {
+            repo: repo_did,
+            target_knot: KnotId::new(target_knot).map_err(|e| PortError::Corrupt(e.to_string()))?,
+            target_url,
+            phase: phase_str
+                .parse::<HandoverPhase>()
+                .map_err(|e| PortError::Corrupt(e.to_string()))?,
+            updated_at: UnixSeconds::new(updated_at),
+        })),
     }
 }
 
 pub(super) fn put_handover(conn: &Connection, record: &HandoverRecord) -> Result<(), PortError> {
     conn.execute(
-        "INSERT OR REPLACE INTO handover_state (id, target_knot, target_url, phase, token_hash, updated_at) VALUES (1, ?1, ?2, ?3, ?4, ?5)",
+        "INSERT OR REPLACE INTO handover_state (id, target_knot, target_url, phase, token_hash, updated_at) VALUES (1, ?1, ?2, ?3, '', ?4)",
         params![
             record.target_knot.as_str(),
             &record.target_url,
             record.phase.as_str(),
-            &record.token_hash,
             record.updated_at.get(),
         ],
     )
@@ -371,16 +301,6 @@ pub(super) fn record_lfs_object(
     conn.execute(
         "INSERT OR REPLACE INTO lfs_objects (oid, size, created_at) VALUES (?1, ?2, ?3)",
         params![oid.to_hex(), size as i64, SystemClock.now_unix_seconds()],
-    )
-    .map_err(map_sql)?;
-
-    Ok(())
-}
-
-pub(super) fn delete_lfs_object(conn: &Connection, oid: Sha256Digest) -> Result<(), PortError> {
-    conn.execute(
-        "DELETE FROM lfs_objects WHERE oid = ?1",
-        params![oid.to_hex()],
     )
     .map_err(map_sql)?;
 

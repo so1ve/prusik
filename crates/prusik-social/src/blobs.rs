@@ -2,11 +2,11 @@
 //! admission.
 
 use prusik_ports::{ObjectStore, RepoMetaStore};
-use prusik_types::{BlobCid, RepoDid, Visibility};
+use prusik_types::{BlobCid, RepoDid, WireError};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 
-use crate::{IMAGE_EMBED_TYPE, SocialError, SocialResult, VIDEO_EMBED_TYPE};
+use crate::{IMAGE_EMBED_TYPE, SocialResult, VIDEO_EMBED_TYPE};
 
 pub const OCTET_STREAM: &str = "application/octet-stream";
 pub const BLOB_CSP: &str = "default-src 'none'; sandbox";
@@ -127,12 +127,12 @@ pub fn detect_mime(bytes: &[u8], hint: Option<&str>) -> String {
 /// HTML).
 pub fn validate_blob_mime(mime: &str, what: &str) -> SocialResult<()> {
     if mime.trim().is_empty() {
-        return Err(SocialError::invalid_request(format!(
+        return Err(WireError::invalid_request(format!(
             "An {what}'s `mimeType` is missing."
         )));
     }
     if is_html_mime(mime) {
-        return Err(SocialError::invalid_request(format!(
+        return Err(WireError::invalid_request(format!(
             "An {what}'s `mimeType` is never html, and this one is {mime}. Please use \
              `application/octet-stream` instead."
         )));
@@ -144,13 +144,13 @@ pub fn validate_blob_mime(mime: &str, what: &str) -> SocialResult<()> {
 /// its [`ClaimedBlob`].
 pub fn validate_upload_blob(bytes: &[u8], content_type: Option<&str>) -> SocialResult<ClaimedBlob> {
     if bytes.is_empty() {
-        return Err(SocialError::invalid_request(
+        return Err(WireError::invalid_request(
             "This upload's body is empty; please send the attachment bytes as the body.",
         ));
     }
     let size = bytes.len() as u64;
     if size > MAX_UPLOAD_BYTES {
-        return Err(SocialError::request_too_large(format!(
+        return Err(WireError::request_too_large(format!(
             "An attachment is at most {MAX_UPLOAD_BYTES} bytes, and this upload sends {size}."
         )));
     }
@@ -159,19 +159,6 @@ pub fn validate_upload_blob(bytes: &[u8], content_type: Option<&str>) -> SocialR
         mime_type: detect_mime(bytes, content_type),
         size,
     })
-}
-
-/// Canonical response headers for `com.atproto.sync.getBlob`.
-pub fn blob_download_headers(
-    bytes: &[u8],
-    visibility: Visibility,
-) -> (&'static str, &'static str, &'static str, &'static str) {
-    let content_type = sniff_mime(bytes).unwrap_or(OCTET_STREAM);
-    let cache_control = match visibility {
-        Visibility::Public => "public, max-age=31536000, immutable",
-        Visibility::Private => "private, no-store",
-    };
-    (content_type, "nosniff", BLOB_CSP, cache_control)
 }
 
 /// ATProto blob reference embedded in a record or returned from `uploadBlob`.
@@ -262,14 +249,14 @@ impl MarkupEmbed {
             (IMAGE_EMBED_TYPE, Some(blob), None) => {
                 validate_blob_mime(&blob.mime_type, "attachment")?;
                 if !blob.mime_type.starts_with("image/") {
-                    return Err(SocialError::invalid_request(format!(
+                    return Err(WireError::invalid_request(format!(
                         "A {IMAGE_EMBED_TYPE} markup embed takes image/* attachments, and this \
                          one's `mimeType` is {}.",
                         blob.mime_type
                     )));
                 }
                 if blob.size > MAX_IMAGE_BYTES {
-                    return Err(SocialError::invalid_request(format!(
+                    return Err(WireError::invalid_request(format!(
                         "An attachment of {} bytes is over the {MAX_IMAGE_BYTES}-byte limit.",
                         blob.size
                     )));
@@ -279,21 +266,21 @@ impl MarkupEmbed {
             (VIDEO_EMBED_TYPE, None, Some(blob)) => {
                 validate_blob_mime(&blob.mime_type, "attachment")?;
                 if blob.mime_type != "video/mp4" {
-                    return Err(SocialError::invalid_request(format!(
+                    return Err(WireError::invalid_request(format!(
                         "A {VIDEO_EMBED_TYPE} markup embed takes video/mp4 attachments, and this \
                          one's `mimeType` is {}.",
                         blob.mime_type
                     )));
                 }
                 if blob.size > MAX_VIDEO_BYTES {
-                    return Err(SocialError::invalid_request(format!(
+                    return Err(WireError::invalid_request(format!(
                         "An attachment of {} bytes is over the {MAX_VIDEO_BYTES}-byte limit.",
                         blob.size
                     )));
                 }
                 Ok(Self::Video(blob))
             }
-            (other, ..) => Err(SocialError::invalid_request(format!(
+            (other, ..) => Err(WireError::invalid_request(format!(
                 "A markup embed's `$type` is {IMAGE_EMBED_TYPE} or {VIDEO_EMBED_TYPE}, and this \
                  one is `{other}`."
             ))),
@@ -333,7 +320,7 @@ impl<'de> Deserialize<'de> for MarkupEmbed {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = MarkupEmbedRaw::deserialize(deserializer)?;
         Self::from_raw(&raw.kind, raw.image, raw.video)
-            .map_err(|err| serde::de::Error::custom(&err.message))
+            .map_err(|err| serde::de::Error::custom(err.message()))
     }
 }
 
@@ -355,40 +342,32 @@ pub async fn verify_blob_admission(
         validate_blob_mime(&blob.mime_type, "blob")?;
 
         let key = blob_object_key(repo, blob.cid);
-        let obj_meta = objects
-            .head(&key)
-            .await
-            .map_err(SocialError::from)?
-            .ok_or_else(|| {
-                SocialError::invalid_request(format!(
-                    "The blob {} isn't in this repo's blob store. Please upload it with \
-                     `com.atproto.repo.uploadBlob` before the record that references it, thanks.",
-                    blob.cid
-                ))
-            })?;
+        let obj_meta = objects.head(&key).await?.ok_or_else(|| {
+            WireError::invalid_request(format!(
+                "The blob {} isn't in this repo's blob store. Please upload it with \
+                 `com.atproto.repo.uploadBlob` before the record that references it, thanks.",
+                blob.cid
+            ))
+        })?;
 
         if obj_meta.size != blob.size {
-            return Err(SocialError::invalid_request(format!(
+            return Err(WireError::invalid_request(format!(
                 "The blob {} is stored as {} bytes, but the record claims {}. Please re-upload \
                  it and copy the size `uploadBlob` returned, thanks.",
                 blob.cid, obj_meta.size, blob.size
             )));
         }
 
-        if let Some(registered) = meta
-            .get_blob_meta(repo, blob.cid)
-            .await
-            .map_err(SocialError::from)?
-        {
+        if let Some(registered) = meta.get_blob_meta(repo, blob.cid).await? {
             if registered.size != blob.size {
-                return Err(SocialError::invalid_request(format!(
+                return Err(WireError::invalid_request(format!(
                     "The blob {} is registered as {} bytes, but the record claims {}. Please \
                      re-upload it and copy the size `uploadBlob` returned, thanks.",
                     blob.cid, registered.size, blob.size
                 )));
             }
             if is_html_mime(&registered.mime_type) {
-                return Err(SocialError::invalid_request(format!(
+                return Err(WireError::invalid_request(format!(
                     "The blob {} has disallowed html mimeType {}.",
                     blob.cid, registered.mime_type
                 )));
@@ -397,14 +376,11 @@ pub async fn verify_blob_admission(
 
         let sniff_len = obj_meta.size.min(SNIFF_BYTES as u64);
         if sniff_len > 0 {
-            let prefix = objects
-                .get_range(&key, 0..sniff_len)
-                .await
-                .map_err(SocialError::from)?;
+            let prefix = objects.get_range(&key, 0..sniff_len).await?;
             if let Some(actual) = sniff_mime(&prefix)
                 && actual != blob.mime_type
             {
-                return Err(SocialError::invalid_request(format!(
+                return Err(WireError::invalid_request(format!(
                     "The blob {} reads as {actual} on this knot, but the record claims {}. \
                      Please use the `mimeType` from the upload, thanks.",
                     blob.cid, blob.mime_type

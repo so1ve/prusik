@@ -21,8 +21,7 @@ pub enum HostKeySource {
     Ephemeral,
 }
 
-/// Generates a fresh Ed25519 SSH private key using OS cryptographic entropy.
-pub fn generate_ed25519_key() -> Result<PrivateKey, SshError> {
+fn generate_ed25519_key() -> Result<PrivateKey, SshError> {
     let mut seed = [0u8; 32];
     getrandom::fill(&mut seed).map_err(|err| SshError::HostKey {
         path: "<generated>".to_owned(),
@@ -30,6 +29,37 @@ pub fn generate_ed25519_key() -> Result<PrivateKey, SshError> {
     })?;
     let keypair = ssh_key::private::Ed25519Keypair::from_seed(&seed);
     Ok(PrivateKey::from(keypair))
+}
+
+/// Atomically writes `bytes` to a new `0600` (on Unix) file at `path` using a
+/// sibling temporary file, `sync_all`, `hard_link`, and parent directory sync.
+///
+/// Never clobbers an existing file: if `path` already exists, the temporary
+/// file is removed and `Err(SshError::Io(err))` with
+/// [`std::io::ErrorKind::AlreadyExists`] is returned.
+pub fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<(), SshError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let temp = unique_temp_path(path);
+    write_temp_secret(&temp, bytes)?;
+
+    let link_res = std::fs::hard_link(&temp, path);
+    let _ = std::fs::remove_file(&temp);
+    link_res?;
+
+    let dir_path = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let Ok(dir) = std::fs::File::open(dir_path) {
+        let _ = dir.sync_all();
+    }
+
+    Ok(())
 }
 
 /// Loads or generates an SSH host key according to `source`, returning the
@@ -70,40 +100,15 @@ fn load_or_create_file(path: &Path) -> Result<(PrivateKey, String), SshError> {
         .to_openssh(LineEnding::LF)
         .map_err(|err| host_key_error(path, err.to_string()))?;
 
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|err| host_key_error(path, err.to_string()))?;
-    }
-
-    let temp = unique_temp_path(path);
-    write_secret_file(&temp, pem.as_bytes())
-        .map_err(|err| host_key_error(path, err.to_string()))?;
-
-    // Use `hard_link` so concurrent startups never clobber a peer's host key;
-    // the loser removes its temp file and reloads the winner's key.
-    let won = match std::fs::hard_link(&temp, path) {
-        Ok(()) => true,
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => false,
-        Err(err) => {
-            let _ = std::fs::remove_file(&temp);
-            return Err(host_key_error(path, err.to_string()));
+    // Use atomic `hard_link` so concurrent startups never clobber a peer's host
+    // key; the loser reloads the winner's key.
+    match write_secret_file(path, pem.as_bytes()) {
+        Ok(()) => Ok((key, format!("generated:{}", path.display()))),
+        Err(SshError::Io(err)) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let winner = load_key_file(path)?;
+            Ok((winner, format!("file:{}", path.display())))
         }
-    };
-    let _ = std::fs::remove_file(&temp);
-
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-        && let Ok(dir) = std::fs::File::open(parent)
-    {
-        let _ = dir.sync_all();
-    }
-
-    if won {
-        Ok((key, format!("generated:{}", path.display())))
-    } else {
-        let winner = load_key_file(path)?;
-        Ok((winner, format!("file:{}", path.display())))
+        Err(err) => Err(host_key_error(path, err.to_string())),
     }
 }
 
@@ -142,7 +147,7 @@ fn unique_temp_path(path: &Path) -> PathBuf {
     path.with_file_name(format!(".{name}.{}.{nonce}.tmp", std::process::id()))
 }
 
-fn write_secret_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_temp_secret(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -151,13 +156,46 @@ fn write_secret_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         opts.mode(0o600);
     }
     let mut file = opts.open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_secret_file_is_0600_atomic_and_never_clobbers_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("keys").join("signing.key");
+
+        write_secret_file(&nested, b"first-secret\n").unwrap();
+        assert_eq!(std::fs::read(&nested).unwrap(), b"first-secret\n");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mode = std::fs::metadata(&nested).unwrap().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let err = write_secret_file(&nested, b"second-secret\n").unwrap_err();
+        assert!(matches!(
+            err,
+            SshError::Io(ref io) if io.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!(std::fs::read(&nested).unwrap(), b"first-secret\n");
+
+        let entries: Vec<_> = std::fs::read_dir(nested.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("signing.key")]);
+    }
 
     #[test]
     fn host_key_file_generates_0600_and_reloads_deterministically() {

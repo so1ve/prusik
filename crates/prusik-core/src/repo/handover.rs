@@ -10,23 +10,22 @@ use http::header;
 use prusik_atproto::{KeyCodec, multikey_secp256k1, verify_secp256k1};
 use prusik_atrepo::{Ipld, decode_car, encode as encode_cbor, json_to_ipld};
 use prusik_ports::{
-    HandoverRecord, HostedRepo, HttpRequest, PortError, RecordCommitTx, RecordWrite,
-    RecordWriteKind, SwapCondition,
+    HandoverRecord, HostedRepo, HttpRequest, PortError, RecordVersionWrite, SwapCondition,
 };
 use prusik_social::{
-    ManifestMeta, ManifestRecord, RefsRecord, git_refs_collection, manifest_collection,
+    GIT_REFS_COLLECTION, MANIFEST_COLLECTION, ManifestMeta, ManifestRecord, RefsRecord, SELF_RKEY,
+    git_refs_collection, is_versioned_social_collection, manifest_collection,
 };
 use prusik_types::{
     AccountDid, BranchName, ContributionPolicy, HandoverPhase, KnotId, ObjectFormat, RecordBody,
     RecordCollection, RecordRkey, RepoDid, RepoName, RepoRkey, UnixSeconds, Visibility, WireError,
-    lowercase_hex,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::KnotService;
+use crate::atproto::commit::{delete_record_write, put_record_write};
 use crate::http_types::{
     CoreError, CoreRequest, CoreResponse, CoreResult, parse_json_body, url_is_https_or_loopback,
 };
@@ -39,7 +38,7 @@ pub const SEED_REPO_NSID: &str = "org.tangled.temp.server.seedRepo";
 pub const FOSTER_UPLOAD_BLOB_NSID: &str = "org.tangled.temp.server.uploadBlob";
 pub const REMINT_SHADOW_NSID: &str = "org.tangled.temp.server.reMintShadow";
 
-pub const HANDOVER_ACK_CONTEXT: &str = "org.tangled.temp.handover.ack.v1";
+const HANDOVER_ACK_CONTEXT: &str = "org.tangled.temp.handover.ack.v1";
 const MAX_SEED_RECORDS: usize = 200;
 
 #[derive(Deserialize)]
@@ -113,13 +112,11 @@ struct SeedRepoInput {
 struct ReMintShadowInput {
     #[serde(rename = "repoDid")]
     repo_did: RepoDid,
-    #[serde(rename = "objectFormat", default)]
-    _object_format: Option<ObjectFormat>,
 }
 
 /// Encodes the canonical DAG-CBOR signing payload for
 /// `org.tangled.temp.server.ackHandover`.
-pub fn encode_handover_ack_cbor(
+fn encode_handover_ack_cbor(
     context: &str,
     repo_did: &RepoDid,
     records: usize,
@@ -224,24 +221,20 @@ impl KnotService {
         }
 
         let now = self.now_unix_seconds();
-        let token_hash = lowercase_hex(&Sha256::digest(
-            format!("{}:{}:{}", hosted.did, foster_desc.did, now.get()).as_bytes(),
-        ));
         let mut record = HandoverRecord {
             repo: hosted.did.clone(),
             target_knot: foster_desc.did,
             target_url: foster_base.clone(),
             phase: HandoverPhase::Pending,
-            token_hash,
             updated_at: now,
         };
         self.meta.put_handover(&hosted.did, record.clone()).await?;
 
         // Drive handover transfer + signed ackHandover.
-        let acked = self
+        match self
             .drive_handover_transfer(&hosted, &foster_base, now)
-            .await;
-        match acked {
+            .await
+        {
             Ok(()) => {
                 record.phase = HandoverPhase::Completed;
                 record.updated_at = self.now_unix_seconds();
@@ -251,10 +244,18 @@ impl KnotService {
                     "state": "done",
                 })))
             }
-            Err(_) => Ok(CoreResponse::ok_json(&json!({
-                "repoDid": hosted.did.as_str(),
-                "state": "running",
-            }))),
+            Err(err) => {
+                tracing::warn!(
+                    repo = %hosted.did,
+                    foster = %foster_base,
+                    error = %err,
+                    "handover transfer did not finish immediately; leaving handover running"
+                );
+                Ok(CoreResponse::ok_json(&json!({
+                    "repoDid": hosted.did.as_str(),
+                    "state": "running",
+                })))
+            }
         }
     }
 
@@ -392,7 +393,7 @@ impl KnotService {
                             }
                         }
                     }
-                    Ok(_) | Err(PortError::Unsupported(_)) => {}
+                    Ok(_) => {}
                     Err(err) => {
                         tracing::warn!(
                             repo = %repo.did,
@@ -411,12 +412,7 @@ impl KnotService {
             ))
         })?;
         let records = self.meta.list_record_cids(&hosted.did).await?.len();
-        let handover = match self.meta.get_handover(&hosted.did).await {
-            Ok(rec) => rec,
-            Err(PortError::Unsupported(_)) => None,
-            Err(err) => return Err(CoreError::from(err)),
-        };
-        if let Some(mut rec) = handover
+        if let Some(mut rec) = self.meta.get_handover(&hosted.did).await?
             && rec.phase == HandoverPhase::Pending
         {
             match self
@@ -548,7 +544,6 @@ impl KnotService {
             )));
         }
 
-        let token_hash = lowercase_hex(&Sha256::digest(&sig_bytes));
         self.meta
             .put_handover(
                 &hosted.did,
@@ -557,7 +552,6 @@ impl KnotService {
                     target_knot: origin_knot,
                     target_url: origin_url,
                     phase: HandoverPhase::Acked,
-                    token_hash,
                     updated_at: UnixSeconds::new(input.acked_at),
                 },
             )
@@ -578,7 +572,7 @@ impl KnotService {
                     "shadow repository was retired by handover ack and no longer accepts writes",
                 )))
             }
-            Ok(_) | Err(PortError::NotFound(_) | PortError::Unsupported(_)) => Ok(()),
+            Ok(_) | Err(PortError::NotFound(_)) => Ok(()),
             Err(err) => Err(CoreError::from(err)),
         }
     }
@@ -626,6 +620,7 @@ impl KnotService {
         let rkey = RepoRkey::from_repo_name(&repo_name)?;
         let default_branch = BranchName::new("main")?;
         let now = self.now_unix_seconds();
+        let now_rfc3339 = now.to_rfc3339_utc();
 
         let exists = self.registry.get_repo(&input.repo_did).await?.is_some();
         if !exists {
@@ -651,50 +646,77 @@ impl KnotService {
             self.meta.create_repo(hosted).await?;
         }
 
+        let has_input_manifest = input
+            .records
+            .iter()
+            .any(|r| r.collection == MANIFEST_COLLECTION && r.rkey == SELF_RKEY);
+        let has_input_refs = input
+            .records
+            .iter()
+            .any(|r| r.collection == GIT_REFS_COLLECTION && r.rkey == SELF_RKEY);
+
         let mut writes = Vec::new();
-        let seed_editor = owner.clone();
         if !exists {
-            let manifest = ManifestRecord::new(
-                owner.clone(),
-                repo_name,
-                ManifestMeta {
-                    contribution_policy: Some(ContributionPolicy::Anyone),
-                    visibility: Some(Visibility::Public),
-                    ..ManifestMeta::default()
-                },
-                now,
-                owner,
-            )?;
-            let manifest_body = manifest.body()?;
-            writes.push(RecordWrite {
-                collection: manifest_collection(),
-                rkey: RecordRkey::self_key(),
-                swap: SwapCondition::Any,
-                kind: RecordWriteKind::Put {
-                    cid: manifest_body.cid(),
-                    body: Bytes::from(manifest_body.into_bytes()),
-                },
-                social: None,
-                version: None,
-            });
-            let refs_body = RefsRecord::new(default_branch, Vec::new()).to_record_body()?;
-            writes.push(RecordWrite {
-                collection: git_refs_collection(),
-                rkey: RecordRkey::self_key(),
-                swap: SwapCondition::Any,
-                kind: RecordWriteKind::Put {
-                    cid: refs_body.cid(),
-                    body: Bytes::from(refs_body.into_bytes()),
-                },
-                social: None,
-                version: None,
-            });
+            if !has_input_manifest {
+                let manifest = ManifestRecord::new(
+                    owner.clone(),
+                    repo_name,
+                    ManifestMeta {
+                        contribution_policy: Some(ContributionPolicy::Anyone),
+                        visibility: Some(Visibility::Public),
+                        ..ManifestMeta::default()
+                    },
+                    now,
+                    owner.clone(),
+                )?;
+                let manifest_body = manifest.body()?;
+                writes.push(put_record_write(
+                    manifest_collection(),
+                    RecordRkey::self_key(),
+                    SwapCondition::Any,
+                    manifest_body.cid(),
+                    Bytes::from(manifest_body.into_bytes()),
+                ));
+            }
+            if !has_input_refs {
+                let refs_body = RefsRecord::new(default_branch, Vec::new()).to_record_body()?;
+                writes.push(put_record_write(
+                    git_refs_collection(),
+                    RecordRkey::self_key(),
+                    SwapCondition::Any,
+                    refs_body.cid(),
+                    Bytes::from(refs_body.into_bytes()),
+                ));
+            }
         }
 
         let mut results = Vec::with_capacity(input.records.len());
         for rec in input.records {
             let col = RecordCollection::new(&rec.collection)?;
             let rk = RecordRkey::new(&rec.rkey)?;
+            let per_record_version = if is_versioned_social_collection(col.as_str()) {
+                let editor = rec
+                    .record
+                    .get("x-tngl-editor")
+                    .or_else(|| rec.record.get("author"))
+                    .and_then(Value::as_str)
+                    .and_then(|s| AccountDid::new(s).ok())
+                    .unwrap_or_else(|| owner.clone());
+                let created_at = rec
+                    .record
+                    .get("createdAt")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| now_rfc3339.clone());
+                Some(RecordVersionWrite {
+                    change_id: String::new(),
+                    editor,
+                    created_at,
+                })
+            } else {
+                None
+            };
             let ipld = json_to_ipld(&rec.record).map_err(|e| {
                 CoreError::new(WireError::invalid_request(format!(
                     "failed to convert seeded record: {e}"
@@ -712,57 +734,32 @@ impl KnotService {
                 "uri": format!("at://{}/{col}/{rk}", input.repo_did),
                 "cid": cid.to_string(),
             }));
-            writes.push(RecordWrite {
-                collection: col,
-                rkey: rk,
-                swap: SwapCondition::Any,
-                kind: RecordWriteKind::Put {
-                    cid,
-                    body: Bytes::from(body.into_bytes()),
-                },
-                social: None,
-                version: None,
-            });
+            let mut write = put_record_write(
+                col,
+                rk,
+                SwapCondition::Any,
+                cid,
+                Bytes::from(body.into_bytes()),
+            );
+            write.version = per_record_version;
+            writes.push(write);
         }
 
         for del in input.deletes {
             let col = RecordCollection::new(&del.collection)?;
             let rk = RecordRkey::new(&del.rkey)?;
-            writes.push(RecordWrite {
-                collection: col,
-                rkey: rk,
-                swap: SwapCondition::Any,
-                kind: RecordWriteKind::Delete,
-                social: None,
-                version: None,
-            });
+            writes.push(delete_record_write(col, rk, SwapCondition::Any));
         }
 
         if !writes.is_empty() {
-            let prepared = self
-                .prepare_at_commit(&input.repo_did, Visibility::Public, &writes)
-                .await?;
-            let created_at = prusik_reads::format_rfc3339(now, 0);
-            crate::atproto::repo::stamp_versioned_writes(
-                &mut writes,
+            self.commit_records_and_notify(
                 &input.repo_did,
-                &prepared.notify.rev,
-                &seed_editor,
-                &created_at,
-            );
-            self.meta
-                .commit_records(
-                    &input.repo_did,
-                    RecordCommitTx {
-                        writes,
-                        at_commit: prepared.signed,
-                        outbox: prepared.notify.outbox.clone(),
-                    },
-                )
-                .await?;
-            if let Some(outbox) = prepared.notify.outbox.as_ref() {
-                self.try_deliver_public_outbox(outbox).await;
-            }
+                Visibility::Public,
+                writes,
+                Some((&owner, now)),
+                false,
+            )
+            .await?;
         }
 
         let key = multikey_secp256k1(&self.signer.public_key_compressed());
@@ -814,26 +811,9 @@ impl KnotService {
                 ))
             })?;
 
-        let prepared = self
-            .prepare_at_commit(&hosted.did, hosted.visibility, &[])
+        let (res, _) = self
+            .commit_records_and_notify(&hosted.did, hosted.visibility, Vec::new(), None, false)
             .await?;
-        let res = self
-            .meta
-            .commit_records(
-                &hosted.did,
-                RecordCommitTx {
-                    writes: Vec::new(),
-                    at_commit: prepared.signed,
-                    outbox: prepared.notify.outbox.clone(),
-                },
-            )
-            .await?;
-
-        if hosted.visibility == Visibility::Public
-            && let Some(outbox) = prepared.notify.outbox.as_ref()
-        {
-            self.try_deliver_public_outbox(outbox).await;
-        }
 
         let key = multikey_secp256k1(&self.signer.public_key_compressed());
         Ok(CoreResponse::ok_json(&json!({

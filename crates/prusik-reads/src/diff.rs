@@ -1,56 +1,53 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::fmt::Write as _;
+use std::collections::HashMap;
 
+use bytes::Bytes;
 use gix_imara_diff::{Algorithm, Diff, InternedInput};
+use prusik_ports::PortError;
 use prusik_types::{ObjectFormat, ObjectKind, Oid, RepoPath};
 
-use crate::GitReadEngine;
 use crate::error::ReadsError;
 use crate::objects::{EntryKind, MAX_TREE_DEPTH, Tree, TreeEntry, is_binary};
 use crate::wire::{
     ByteChangesOut, DiffHunkOut, DiffOut, DiffSrcOut, DiffStatOut, FileDiffOut, GetDiffParams,
     LinePairOut,
 };
+use crate::{GitReadEngine, dedup_oids};
+
+const UNIFIED_CONTEXT_LINES: u32 = 3;
+const DIFF_BATCH_FILES: usize = 32;
 
 /// Line operation in a unified diff hunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LineOp {
+enum LineOp {
     Context,
     Delete,
     Add,
 }
 
-/// Single line inside a unified diff hunk.
+/// Text diff hunk with 1-based line starts and per-line edit operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HunkLine {
-    pub op: LineOp,
-    pub text: Vec<u8>,
-}
-
-/// Text diff hunk with 1-based line starts and raw line contents.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Hunk {
-    pub old_start: u32,
-    pub old_lines: u32,
-    pub new_start: u32,
-    pub new_lines: u32,
-    pub lines: Vec<HunkLine>,
+struct Hunk {
+    old_start: u32,
+    new_start: u32,
+    lines: Vec<LineOp>,
 }
 
 impl Hunk {
-    pub fn added(&self) -> u32 {
+    fn added(&self) -> u32 {
         self.lines
             .iter()
-            .filter(|line| line.op == LineOp::Add)
+            .filter(|&&op| op == LineOp::Add)
             .count()
             .try_into()
             .unwrap_or(u32::MAX)
     }
 
-    pub fn deleted(&self) -> u32 {
+    fn deleted(&self) -> u32 {
         self.lines
             .iter()
-            .filter(|line| line.op == LineOp::Delete)
+            .filter(|&&op| op == LineOp::Delete)
             .count()
             .try_into()
             .unwrap_or(u32::MAX)
@@ -59,7 +56,7 @@ impl Hunk {
 
 /// Classification of a file change in a diff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PatchStatus {
+enum PatchStatus {
     Added,
     Deleted,
     Modified,
@@ -67,45 +64,45 @@ pub enum PatchStatus {
 
 /// Byte sizes of a binary diff before and after the change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BinarySizes {
-    pub old: u64,
-    pub new: u64,
+struct BinarySizes {
+    old: u64,
+    new: u64,
 }
 
 /// Binary diff payload representation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BinaryDiff {
+enum BinaryDiff {
     Omitted(BinarySizes),
-    Unchanged(u64),
+    Unchanged,
 }
 
 /// Text or binary body of a [`FilePatch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PatchBody {
+enum PatchBody {
     Text(Vec<Hunk>),
     Binary(BinaryDiff),
 }
 
 /// Structured file patch produced by diffing two trees.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FilePatch {
-    pub status: PatchStatus,
-    pub path: RepoPath,
-    pub old_oid: Oid,
-    pub new_oid: Oid,
-    pub old_kind: Option<EntryKind>,
-    pub new_kind: Option<EntryKind>,
-    pub old_size: u64,
-    pub new_size: u64,
-    pub body: PatchBody,
+struct FilePatch {
+    status: PatchStatus,
+    path: RepoPath,
+    old_oid: Oid,
+    new_oid: Oid,
+    old_kind: Option<EntryKind>,
+    new_kind: Option<EntryKind>,
+    old_size: u64,
+    new_size: u64,
+    body: PatchBody,
 }
 
 impl FilePatch {
-    pub fn is_binary(&self) -> bool {
+    fn is_binary(&self) -> bool {
         matches!(self.body, PatchBody::Binary(_))
     }
 
-    pub fn hunks(&self) -> &[Hunk] {
+    fn hunks(&self) -> &[Hunk] {
         match &self.body {
             PatchBody::Text(hunks) => hunks,
             PatchBody::Binary(_) => &[],
@@ -114,15 +111,15 @@ impl FilePatch {
 
     /// Converts this patch into Tangled 1.0 `org.tangled.git.defs#fileDiff`
     /// wire shape.
-    pub fn to_wire(&self) -> FileDiffOut {
+    fn to_wire(&self) -> FileDiffOut {
         let is_binary = self.is_binary();
         let lhs_path = match self.status {
             PatchStatus::Added => String::new(),
-            _ => self.path.as_str().to_string(),
+            PatchStatus::Deleted | PatchStatus::Modified => self.path.as_str().to_string(),
         };
         let rhs_path = match self.status {
             PatchStatus::Deleted => String::new(),
-            _ => self.path.as_str().to_string(),
+            PatchStatus::Added | PatchStatus::Modified => self.path.as_str().to_string(),
         };
         let lhs_src = DiffSrcOut {
             path: lhs_path,
@@ -144,7 +141,7 @@ impl FilePatch {
                 lhs: sizes.old,
                 rhs: sizes.new,
             }),
-            PatchBody::Binary(BinaryDiff::Unchanged(_)) | PatchBody::Text(_) => None,
+            PatchBody::Binary(BinaryDiff::Unchanged) | PatchBody::Text(_) => None,
         };
         let has_syntactic_changes = self
             .hunks()
@@ -166,8 +163,8 @@ fn hunk_to_wire(hunk: &Hunk) -> DiffHunkOut {
     let mut lines = Vec::with_capacity(hunk.lines.len());
     let mut lhs = hunk.old_start.saturating_sub(1);
     let mut rhs = hunk.new_start.saturating_sub(1);
-    for line in &hunk.lines {
-        match line.op {
+    for &op in &hunk.lines {
+        match op {
             LineOp::Context => {
                 lines.push(LinePairOut {
                     lhs: Some(lhs),
@@ -203,7 +200,7 @@ fn hunk_to_wire(hunk: &Hunk) -> DiffHunkOut {
 
 /// Converts a slice of [`FilePatch`]es into the Tangled 1.0 [`DiffOut`] JSON
 /// structure.
-pub fn patches_to_diff_out(patches: &[FilePatch]) -> DiffOut {
+fn patches_to_diff_out(patches: &[FilePatch]) -> DiffOut {
     let insertions: i64 = patches
         .iter()
         .flat_map(|patch| patch.hunks().iter())
@@ -225,121 +222,13 @@ pub fn patches_to_diff_out(patches: &[FilePatch]) -> DiffOut {
     }
 }
 
-fn short_mode(kind: EntryKind) -> &'static str {
-    match kind {
-        EntryKind::Tree => "040000",
-        EntryKind::Blob => "100644",
-        EntryKind::BlobExecutable => "100755",
-        EntryKind::Link => "120000",
-        EntryKind::Commit => "160000",
-    }
-}
-
-/// Renders a slice of [`FilePatch`]es as standard Git unified diff text.
-pub fn format_unified_patch(patches: &[FilePatch]) -> String {
-    let mut out = String::new();
-    for patch in patches {
-        let path = patch.path.as_str();
-        let _ = writeln!(out, "diff --git a/{path} b/{path}");
-        match patch.status {
-            PatchStatus::Added => {
-                if let Some(kind) = patch.new_kind {
-                    let _ = writeln!(out, "new file mode {}", short_mode(kind));
-                }
-            }
-            PatchStatus::Deleted => {
-                if let Some(kind) = patch.old_kind {
-                    let _ = writeln!(out, "deleted file mode {}", short_mode(kind));
-                }
-            }
-            PatchStatus::Modified => {
-                if let (Some(old_k), Some(new_k)) = (patch.old_kind, patch.new_kind)
-                    && old_k != new_k
-                {
-                    let _ = writeln!(out, "old mode {}", short_mode(old_k));
-                    let _ = writeln!(out, "new mode {}", short_mode(new_k));
-                }
-            }
-        }
-        let old_hex = patch.old_oid.to_hex();
-        let new_hex = patch.new_oid.to_hex();
-        let mode_suffix = match (patch.old_kind, patch.new_kind) {
-            (Some(a), Some(b)) if a == b => format!(" {}", short_mode(a)),
-            _ => String::new(),
-        };
-        let _ = writeln!(
-            out,
-            "index {}..{}{}",
-            &old_hex[..7.min(old_hex.len())],
-            &new_hex[..7.min(new_hex.len())],
-            mode_suffix
-        );
-
-        match &patch.body {
-            PatchBody::Binary(_) => {
-                let lhs = match patch.status {
-                    PatchStatus::Added => "/dev/null".to_string(),
-                    _ => format!("a/{path}"),
-                };
-                let rhs = match patch.status {
-                    PatchStatus::Deleted => "/dev/null".to_string(),
-                    _ => format!("b/{path}"),
-                };
-                let _ = writeln!(out, "Binary files {lhs} and {rhs} differ");
-            }
-            PatchBody::Text(hunks) => {
-                if hunks.is_empty() {
-                    continue;
-                }
-                match patch.status {
-                    PatchStatus::Added => {
-                        let _ = writeln!(out, "--- /dev/null");
-                        let _ = writeln!(out, "+++ b/{path}");
-                    }
-                    PatchStatus::Deleted => {
-                        let _ = writeln!(out, "--- a/{path}");
-                        let _ = writeln!(out, "+++ /dev/null");
-                    }
-                    PatchStatus::Modified => {
-                        let _ = writeln!(out, "--- a/{path}");
-                        let _ = writeln!(out, "+++ b/{path}");
-                    }
-                }
-                for hunk in hunks {
-                    let _ = writeln!(
-                        out,
-                        "@@ -{},{} +{},{} @@",
-                        hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
-                    );
-                    for line in &hunk.lines {
-                        let prefix = match line.op {
-                            LineOp::Context => ' ',
-                            LineOp::Delete => '-',
-                            LineOp::Add => '+',
-                        };
-                        out.push(prefix);
-                        let text = String::from_utf8_lossy(&line.text);
-                        out.push_str(&text);
-                        if !line.text.ends_with(b"\n") {
-                            out.push_str("\n\\ No newline at end of file\n");
-                        }
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-pub fn subproject_line(oid: Oid) -> Vec<u8> {
+fn subproject_line(oid: Oid) -> Vec<u8> {
     format!("Subproject commit {}\n", oid.to_hex()).into_bytes()
 }
 
-const UNIFIED_CONTEXT_LINES: u32 = 3;
-
 /// Computes unified text diff hunks with 3 lines of context using
 /// `gix-imara-diff`.
-pub fn text_hunks(old: &[u8], new: &[u8], algorithm: Algorithm) -> Result<Vec<Hunk>, ReadsError> {
+fn text_hunks(old: &[u8], new: &[u8], algorithm: Algorithm) -> Vec<Hunk> {
     let input = InternedInput::new(old, new);
     let diff = Diff::compute(algorithm, &input);
     let mut hunks = Vec::new();
@@ -348,10 +237,10 @@ pub fn text_hunks(old: &[u8], new: &[u8], algorithm: Algorithm) -> Result<Vec<Hu
     let mut before_len = 0u32;
     let mut after_start = 0u32;
     let mut after_len = 0u32;
-    let mut lines: Vec<HunkLine> = Vec::new();
+    let mut lines: Vec<LineOp> = Vec::new();
 
     let flush = |hunks: &mut Vec<Hunk>,
-                 lines: &mut Vec<HunkLine>,
+                 lines: &mut Vec<LineOp>,
                  before_start: u32,
                  before_len: &mut u32,
                  after_start: u32,
@@ -361,13 +250,8 @@ pub fn text_hunks(old: &[u8], new: &[u8], algorithm: Algorithm) -> Result<Vec<Hu
             return;
         }
         let end = (pos + UNIFIED_CONTEXT_LINES).min(input.before.len() as u32);
-        for &token in &input.before[pos as usize..end as usize] {
-            lines.push(HunkLine {
-                op: LineOp::Context,
-                text: input.interner[token].to_vec(),
-            });
-        }
         let trail = end - pos;
+        lines.resize(lines.len() + trail as usize, LineOp::Context);
         *before_len += trail;
         *after_len += trail;
         hunks.push(Hunk {
@@ -376,13 +260,11 @@ pub fn text_hunks(old: &[u8], new: &[u8], algorithm: Algorithm) -> Result<Vec<Hu
             } else {
                 before_start + 1
             },
-            old_lines: *before_len,
             new_start: if *after_len == 0 {
                 after_start
             } else {
                 after_start + 1
             },
-            new_lines: *after_len,
             lines: std::mem::take(lines),
         });
         *before_len = 0;
@@ -415,28 +297,14 @@ pub fn text_hunks(old: &[u8], new: &[u8], algorithm: Algorithm) -> Result<Vec<Hu
             }
         };
 
-        for &token in &input.before[pos as usize..change.before.start as usize] {
-            lines.push(HunkLine {
-                op: LineOp::Context,
-                text: input.interner[token].to_vec(),
-            });
-        }
         let lead = change.before.start - pos;
-        before_len += lead + (change.before.end - change.before.start);
-        after_len += lead + (change.after.end - change.after.start);
-
-        for &token in &input.before[change.before.start as usize..change.before.end as usize] {
-            lines.push(HunkLine {
-                op: LineOp::Delete,
-                text: input.interner[token].to_vec(),
-            });
-        }
-        for &token in &input.after[change.after.start as usize..change.after.end as usize] {
-            lines.push(HunkLine {
-                op: LineOp::Add,
-                text: input.interner[token].to_vec(),
-            });
-        }
+        let del = change.before.end - change.before.start;
+        let add = change.after.end - change.after.start;
+        lines.resize(lines.len() + lead as usize, LineOp::Context);
+        lines.resize(lines.len() + del as usize, LineOp::Delete);
+        lines.resize(lines.len() + add as usize, LineOp::Add);
+        before_len += lead + del;
+        after_len += lead + add;
         ctx_pos = Some(change.before.end);
     }
 
@@ -452,7 +320,7 @@ pub fn text_hunks(old: &[u8], new: &[u8], algorithm: Algorithm) -> Result<Vec<Hu
         );
     }
 
-    Ok(hunks)
+    hunks
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -473,6 +341,13 @@ impl Side {
         match self {
             Self::Absent => None,
             Self::Present { kind, .. } => Some(kind),
+        }
+    }
+
+    fn blob_oid(self) -> Option<Oid> {
+        match self {
+            Self::Present { oid, kind } if kind.is_blob_or_link() => Some(oid),
+            _ => None,
         }
     }
 }
@@ -548,6 +423,97 @@ fn join_path(prefix: &str, name: &str) -> String {
     }
 }
 
+fn side_content_from_map<'a>(side: Side, blobs: &'a HashMap<Oid, Bytes>) -> (u64, Cow<'a, [u8]>) {
+    match side {
+        Side::Absent
+        | Side::Present {
+            kind: EntryKind::Tree,
+            ..
+        } => (0, Cow::Borrowed(&[])),
+        Side::Present {
+            oid,
+            kind: EntryKind::Commit,
+        } => (0, Cow::Owned(subproject_line(oid))),
+        Side::Present { oid, .. } => {
+            let bytes = blobs.get(&oid).expect("validated in blob batch");
+            (bytes.len() as u64, Cow::Borrowed(bytes.as_ref()))
+        }
+    }
+}
+
+fn build_file_patch_from_loaded(
+    changed: ChangedFile,
+    null: Oid,
+    cap: u64,
+    sizes: Option<&HashMap<Oid, u64>>,
+    blobs: &HashMap<Oid, Bytes>,
+) -> FilePatch {
+    let same_oid = matches!(
+        (changed.old, changed.new),
+        (Side::Present { oid: a, .. }, Side::Present { oid: b, .. }) if a == b
+    );
+
+    let (old_size, new_size, body) = if let Some(sizes_map) = sizes {
+        let old_size = changed
+            .old
+            .blob_oid()
+            .map(|oid| *sizes_map.get(&oid).expect("validated in header batch"))
+            .unwrap_or(0);
+        let new_size = changed
+            .new
+            .blob_oid()
+            .map(|oid| *sizes_map.get(&oid).expect("validated in header batch"))
+            .unwrap_or(0);
+        if old_size > cap || new_size > cap {
+            (
+                old_size,
+                new_size,
+                PatchBody::Binary(BinaryDiff::Omitted(BinarySizes {
+                    old: old_size,
+                    new: new_size,
+                })),
+            )
+        } else {
+            let (_, old_content) = side_content_from_map(changed.old, blobs);
+            let (_, new_content) = side_content_from_map(changed.new, blobs);
+            let body = build_patch_body(&old_content, &new_content, same_oid);
+            (old_size, new_size, body)
+        }
+    } else {
+        let (old_size, old_content) = side_content_from_map(changed.old, blobs);
+        let (new_size, new_content) = side_content_from_map(changed.new, blobs);
+        let body = build_patch_body(&old_content, &new_content, same_oid);
+        (old_size, new_size, body)
+    };
+
+    FilePatch {
+        status: changed.status,
+        path: changed.path,
+        old_oid: changed.old.oid(null),
+        new_oid: changed.new.oid(null),
+        old_kind: changed.old.kind(),
+        new_kind: changed.new.kind(),
+        old_size,
+        new_size,
+        body,
+    }
+}
+
+fn build_patch_body(old_content: &[u8], new_content: &[u8], same_oid: bool) -> PatchBody {
+    if is_binary(old_content) || is_binary(new_content) {
+        if same_oid {
+            PatchBody::Binary(BinaryDiff::Unchanged)
+        } else {
+            PatchBody::Binary(BinaryDiff::Omitted(BinarySizes {
+                old: old_content.len() as u64,
+                new: new_content.len() as u64,
+            }))
+        }
+    } else {
+        PatchBody::Text(text_hunks(old_content, new_content, Algorithm::Histogram))
+    }
+}
+
 impl GitReadEngine {
     /// Computes structured Tangled 1.0 diff between `base` and `head` revisions
     /// (`org.tangled.git.getDiff`).
@@ -575,22 +541,9 @@ impl GitReadEngine {
         Ok(patches_to_diff_out(&patches))
     }
 
-    /// Computes structured [`FilePatch`]es for a commit against its first
-    /// parent (or empty tree for a root commit).
-    pub async fn diff_commit(
-        &self,
-        commit_ref: &str,
-        paths: &[String],
-    ) -> Result<Vec<FilePatch>, ReadsError> {
-        let head = self.resolve_commit(Some(commit_ref)).await?;
-        let commit = self.load_commit(head).await?;
-        let base = commit.parents.first().copied();
-        self.diff_commit_patches(base, head, paths).await
-    }
-
     /// Computes structured [`FilePatch`]es between an optional `base` commit
     /// and `head` commit.
-    pub async fn diff_commit_patches(
+    async fn diff_commit_patches(
         &self,
         base: Option<Oid>,
         head: Oid,
@@ -607,7 +560,7 @@ impl GitReadEngine {
 
     /// Computes structured [`FilePatch`]es directly between two Git trees
     /// (supports both SHA-1 and SHA-256).
-    pub async fn diff_trees(
+    async fn diff_trees(
         &self,
         old_tree: Option<Oid>,
         new_tree: Oid,
@@ -619,17 +572,155 @@ impl GitReadEngine {
             .collect_tree_changes(old_tree, Some(new_tree), format, &filters)
             .await?;
         let null = format.null_oid();
+        let cap = self.budgets.max_diff_blob_bytes;
         let mut patches = Vec::with_capacity(changed.len());
-        for change in changed {
-            patches.push(self.build_file_patch(change, null).await?);
+
+        let mut iter = changed.into_iter();
+        loop {
+            let chunk: Vec<ChangedFile> = iter.by_ref().take(DIFF_BATCH_FILES).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            self.build_chunk_patches(chunk, null, cap, &mut patches)
+                .await?;
         }
         Ok(patches)
+    }
+
+    async fn build_chunk_patches(
+        &self,
+        chunk: Vec<ChangedFile>,
+        null: Oid,
+        cap: u64,
+        out: &mut Vec<FilePatch>,
+    ) -> Result<(), ReadsError> {
+        let blob_oids = dedup_oids(
+            &chunk
+                .iter()
+                .flat_map(|c| [c.old.blob_oid(), c.new.blob_oid()])
+                .flatten()
+                .collect::<Vec<_>>(),
+        );
+
+        if blob_oids.is_empty() {
+            let empty = HashMap::new();
+            for change in chunk {
+                out.push(build_file_patch_from_loaded(
+                    change, null, cap, None, &empty,
+                ));
+            }
+            return Ok(());
+        }
+
+        match self.objects.read_batch(&blob_oids, cap).await {
+            Ok(raw) => {
+                let mut blobs = HashMap::with_capacity(blob_oids.len());
+                for oid in blob_oids {
+                    match raw.get(&oid) {
+                        Some((ObjectKind::Blob, bytes)) => {
+                            blobs.insert(oid, bytes.clone());
+                        }
+                        Some((actual, _)) => {
+                            return Err(ReadsError::ObjectType {
+                                oid,
+                                expected: ObjectKind::Blob,
+                                actual: *actual,
+                            });
+                        }
+                        None => return Err(ReadsError::ObjectNotFound(oid)),
+                    }
+                }
+                for change in chunk {
+                    out.push(build_file_patch_from_loaded(
+                        change, null, cap, None, &blobs,
+                    ));
+                }
+                Ok(())
+            }
+            Err(PortError::TooLarge { .. }) => {
+                // At least one blob in this chunk exceeds `cap`. Inspect
+                // headers once so oversized files are omitted cleanly and only
+                // in-budget file pairs are read.
+                let headers = self.objects.headers(&blob_oids).await?;
+                let mut sizes = HashMap::with_capacity(blob_oids.len());
+                for oid in blob_oids {
+                    match headers.get(&oid) {
+                        Some(&(ObjectKind::Blob, size)) => {
+                            sizes.insert(oid, size);
+                        }
+                        Some(&(actual, _)) => {
+                            return Err(ReadsError::ObjectType {
+                                oid,
+                                expected: ObjectKind::Blob,
+                                actual,
+                            });
+                        }
+                        None => return Err(ReadsError::ObjectNotFound(oid)),
+                    }
+                }
+
+                let mut small_oids = Vec::new();
+                for change in &chunk {
+                    let old_size = change
+                        .old
+                        .blob_oid()
+                        .and_then(|oid| sizes.get(&oid).copied())
+                        .unwrap_or(0);
+                    let new_size = change
+                        .new
+                        .blob_oid()
+                        .and_then(|oid| sizes.get(&oid).copied())
+                        .unwrap_or(0);
+                    if old_size <= cap && new_size <= cap {
+                        if let Some(oid) = change.old.blob_oid() {
+                            small_oids.push(oid);
+                        }
+                        if let Some(oid) = change.new.blob_oid() {
+                            small_oids.push(oid);
+                        }
+                    }
+                }
+                let small_oids = dedup_oids(&small_oids);
+                let mut blobs = HashMap::with_capacity(small_oids.len());
+                if !small_oids.is_empty() {
+                    let raw = self.objects.read_batch(&small_oids, cap).await?;
+                    for oid in small_oids {
+                        match raw.get(&oid) {
+                            Some((ObjectKind::Blob, bytes)) => {
+                                blobs.insert(oid, bytes.clone());
+                            }
+                            Some((actual, _)) => {
+                                return Err(ReadsError::ObjectType {
+                                    oid,
+                                    expected: ObjectKind::Blob,
+                                    actual: *actual,
+                                });
+                            }
+                            None => return Err(ReadsError::ObjectNotFound(oid)),
+                        }
+                    }
+                }
+
+                for change in chunk {
+                    out.push(build_file_patch_from_loaded(
+                        change,
+                        null,
+                        cap,
+                        Some(&sizes),
+                        &blobs,
+                    ));
+                }
+                Ok(())
+            }
+            Err(err) => Err(ReadsError::Port(err)),
+        }
     }
 
     async fn load_tree_or_empty(
         &self,
         oid: Option<Oid>,
         format: ObjectFormat,
+        cache: &mut HashMap<Oid, Tree>,
     ) -> Result<Tree, ReadsError> {
         let Some(oid) = oid else {
             return Ok(Tree {
@@ -641,7 +732,35 @@ impl GitReadEngine {
                 entries: Vec::new(),
             });
         }
+        if let Some(tree) = cache.get(&oid) {
+            return Ok(tree.clone());
+        }
         self.load_tree(oid).await
+    }
+
+    async fn preload_trees(
+        &self,
+        oids: &[Oid],
+        format: ObjectFormat,
+        cache: &mut HashMap<Oid, Tree>,
+        max_cache: usize,
+    ) -> Result<(), ReadsError> {
+        let missing: Vec<Oid> = dedup_oids(
+            &oids
+                .iter()
+                .copied()
+                .filter(|&oid| oid != format.empty_tree() && !cache.contains_key(&oid))
+                .collect::<Vec<_>>(),
+        );
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let loaded = self.load_trees_batch(&missing).await?;
+        if cache.len().saturating_add(loaded.len()) > max_cache {
+            cache.clear();
+        }
+        cache.extend(loaded);
+        Ok(())
     }
 
     async fn collect_tree_changes(
@@ -660,6 +779,12 @@ impl GitReadEngine {
                 depth: usize,
             },
         }
+
+        let max_cache = self.budgets.max_object_cache_entries.max(64);
+        let mut tree_cache: HashMap<Oid, Tree> = HashMap::new();
+        let initial_oids: Vec<Oid> = [old_root, new_root].into_iter().flatten().collect();
+        self.preload_trees(&initial_oids, format, &mut tree_cache, max_cache)
+            .await?;
 
         let mut stack = vec![WorkItem::Subtree {
             prefix: String::new(),
@@ -689,12 +814,17 @@ impl GitReadEngine {
             if old_tree == new_tree {
                 continue;
             }
-            let old = self.load_tree_or_empty(old_tree, format).await?;
-            let new = self.load_tree_or_empty(new_tree, format).await?;
+            let old = self
+                .load_tree_or_empty(old_tree, format, &mut tree_cache)
+                .await?;
+            let new = self
+                .load_tree_or_empty(new_tree, format, &mut tree_cache)
+                .await?;
 
             let mut i = 0usize;
             let mut j = 0usize;
             let mut batch: Vec<WorkItem> = Vec::new();
+            let mut child_trees: Vec<Oid> = Vec::new();
 
             while i < old.entries.len() || j < new.entries.len() {
                 let cmp = match (old.entries.get(i), new.entries.get(j)) {
@@ -716,6 +846,10 @@ impl GitReadEngine {
                         let path_str = join_path(&prefix, &a.name);
                         if a.kind.is_tree() && b.kind.is_tree() {
                             if dir_may_match_filters(&path_str, filters) {
+                                if depth < MAX_TREE_DEPTH {
+                                    child_trees.push(a.oid);
+                                    child_trees.push(b.oid);
+                                }
                                 batch.push(WorkItem::Subtree {
                                     prefix: path_str,
                                     old_tree: Some(a.oid),
@@ -746,6 +880,9 @@ impl GitReadEngine {
                         let path_str = join_path(&prefix, &a.name);
                         if a.kind.is_tree() {
                             if dir_may_match_filters(&path_str, filters) {
+                                if depth < MAX_TREE_DEPTH {
+                                    child_trees.push(a.oid);
+                                }
                                 batch.push(WorkItem::Subtree {
                                     prefix: path_str,
                                     old_tree: Some(a.oid),
@@ -773,6 +910,9 @@ impl GitReadEngine {
                         let path_str = join_path(&prefix, &b.name);
                         if b.kind.is_tree() {
                             if dir_may_match_filters(&path_str, filters) {
+                                if depth < MAX_TREE_DEPTH {
+                                    child_trees.push(b.oid);
+                                }
                                 batch.push(WorkItem::Subtree {
                                     prefix: path_str,
                                     old_tree: None,
@@ -797,111 +937,12 @@ impl GitReadEngine {
                 }
             }
 
+            if !child_trees.is_empty() {
+                self.preload_trees(&child_trees, format, &mut tree_cache, max_cache)
+                    .await?;
+            }
             stack.extend(batch.into_iter().rev());
         }
         Ok(results)
-    }
-
-    async fn side_blob_size(&self, side: Side) -> Result<u64, ReadsError> {
-        match side {
-            Side::Absent
-            | Side::Present {
-                kind: EntryKind::Tree | EntryKind::Commit,
-                ..
-            } => Ok(0),
-            Side::Present { oid, .. } => match self.objects.header(&oid).await? {
-                Some((ObjectKind::Blob, size)) => Ok(size),
-                Some((actual, _)) => Err(ReadsError::ObjectType {
-                    oid,
-                    expected: ObjectKind::Blob,
-                    actual,
-                }),
-                None => Err(ReadsError::ObjectNotFound(oid)),
-            },
-        }
-    }
-
-    async fn read_side_content(&self, side: Side) -> Result<Vec<u8>, ReadsError> {
-        match side {
-            Side::Absent
-            | Side::Present {
-                kind: EntryKind::Tree,
-                ..
-            } => Ok(Vec::new()),
-            Side::Present {
-                oid,
-                kind: EntryKind::Commit,
-            } => Ok(subproject_line(oid)),
-            Side::Present { oid, .. } => {
-                let Some((kind, bytes)) = self
-                    .objects
-                    .read(&oid, self.budgets.max_diff_blob_bytes)
-                    .await?
-                else {
-                    return Err(ReadsError::ObjectNotFound(oid));
-                };
-                if kind != ObjectKind::Blob {
-                    return Err(ReadsError::ObjectType {
-                        oid,
-                        expected: ObjectKind::Blob,
-                        actual: kind,
-                    });
-                }
-                Ok(bytes.to_vec())
-            }
-        }
-    }
-
-    async fn build_file_patch(
-        &self,
-        changed: ChangedFile,
-        null: Oid,
-    ) -> Result<FilePatch, ReadsError> {
-        let old_size = self.side_blob_size(changed.old).await?;
-        let new_size = self.side_blob_size(changed.new).await?;
-        let cap = self.budgets.max_diff_blob_bytes;
-
-        let same_oid = matches!(
-            (changed.old, changed.new),
-            (Side::Present { oid: a, .. }, Side::Present { oid: b, .. }) if a == b
-        );
-
-        let body = if old_size > cap || new_size > cap {
-            PatchBody::Binary(BinaryDiff::Omitted(BinarySizes {
-                old: old_size,
-                new: new_size,
-            }))
-        } else {
-            let old_content = self.read_side_content(changed.old).await?;
-            let new_content = self.read_side_content(changed.new).await?;
-            if is_binary(&old_content) || is_binary(&new_content) {
-                if same_oid {
-                    PatchBody::Binary(BinaryDiff::Unchanged(new_content.len() as u64))
-                } else {
-                    PatchBody::Binary(BinaryDiff::Omitted(BinarySizes {
-                        old: old_content.len() as u64,
-                        new: new_content.len() as u64,
-                    }))
-                }
-            } else {
-                PatchBody::Text(text_hunks(
-                    &old_content,
-                    &new_content,
-                    Algorithm::Histogram,
-                )?)
-            }
-        };
-
-        Ok(FilePatch {
-            status: changed.status,
-            path: changed.path,
-            old_oid: changed.old.oid(null),
-            new_oid: changed.new.oid(null),
-            old_kind: changed.old.kind(),
-            new_kind: changed.new.kind(),
-            old_size,
-            new_size,
-            body,
-        })
     }
 }

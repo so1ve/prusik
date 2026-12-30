@@ -1,17 +1,17 @@
 use std::cmp::{Reverse, max, min};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 
+use bytes::Bytes;
 use gix_imara_diff::{Algorithm, Diff, InternedInput};
 use prusik_types::{ObjectKind, Oid, RepoPath};
 
-use crate::GitReadEngine;
 use crate::error::ReadsError;
 use crate::history::{BudgetTracker, HistoryCache};
 use crate::objects::EntryKind;
 use crate::wire::{
     BlameAuthorOut, BlameCommitOut, BlameOut, BlameRunOut, GetBlameParams, fold_subject,
-    format_rfc3339,
 };
+use crate::{GitReadEngine, dedup_oids};
 
 #[derive(Debug, Clone, Copy)]
 struct Span {
@@ -224,7 +224,17 @@ impl GitReadEngine {
             });
         }
 
-        let mut cache = HistoryCache::new(self.budgets.max_object_cache_entries);
+        let prefetch_limit = self
+            .budgets
+            .max_blame_steps
+            .min(self.budgets.max_object_cache_entries);
+        let mut cache = HistoryCache::new(self.budgets.max_object_cache_entries)
+            .with_prefetch_limit(prefetch_limit);
+        cache
+            .prefetch_commits(self, &[target], &[], prefetch_limit)
+            .await?;
+
+        let initial_blob = (entry.oid, initial_bytes);
         let mut seeds: BTreeMap<RepoPath, Vec<(Oid, Vec<Span>)>> = BTreeMap::new();
         seeds.insert(
             file_path,
@@ -245,6 +255,7 @@ impl GitReadEngine {
                 self.trace_blame_path(
                     &path,
                     starts,
+                    &initial_blob,
                     &mut cache,
                     &mut budget,
                     &mut attributed,
@@ -263,23 +274,32 @@ impl GitReadEngine {
             )));
         }
 
-        let unique_commits: BTreeSet<Oid> = runs.iter().map(|run| run.commit).collect();
-        let mut commits = Vec::with_capacity(unique_commits.len());
-        for cid in unique_commits {
-            if budget.is_exhausted() {
-                return Err(ReadsError::BlameTimeout);
-            }
-            let parsed = self.load_commit(cid).await?;
-            commits.push(BlameCommitOut {
-                sha: parsed.id,
-                subject: fold_subject(&parsed.message),
-                authored_at: format_rfc3339(parsed.author.time, parsed.author.offset_seconds),
-                author: BlameAuthorOut {
-                    name: parsed.author.name,
-                    email: parsed.author.email,
-                },
-            });
+        if budget.is_exhausted() {
+            return Err(ReadsError::BlameTimeout);
         }
+
+        let unique_commits: Vec<Oid> = runs
+            .iter()
+            .map(|run| run.commit)
+            .collect::<BTreeSet<Oid>>()
+            .into_iter()
+            .collect();
+        let loaded = self.load_commits_batch(&unique_commits).await?;
+        let commits = unique_commits
+            .into_iter()
+            .map(|cid| {
+                let parsed = loaded.get(&cid).expect("validated in load_commits_batch");
+                BlameCommitOut {
+                    sha: parsed.id,
+                    subject: fold_subject(&parsed.message),
+                    authored_at: parsed.author.time.to_rfc3339(parsed.author.offset_seconds),
+                    author: BlameAuthorOut {
+                        name: parsed.author.name.clone(),
+                        email: parsed.author.email.clone(),
+                    },
+                }
+            })
+            .collect();
 
         Ok(BlameOut {
             commit: target,
@@ -288,35 +308,46 @@ impl GitReadEngine {
         })
     }
 
-    async fn read_blame_blob(&self, oid: Oid) -> Result<Vec<u8>, ReadsError> {
+    async fn read_blame_blob(&self, oid: Oid) -> Result<Bytes, ReadsError> {
         let cap = self.budgets.max_blame_bytes;
-        let Some((kind, size)) = self.objects.header(&oid).await? else {
-            return Err(ReadsError::FileNotFound);
-        };
-        if kind != ObjectKind::Blob {
-            return Err(ReadsError::FileNotFound);
-        }
-        if size > cap {
-            return Err(ReadsError::BlameTooLarge(format!(
-                "blob size {size} exceeds blame limit {cap}"
-            )));
-        }
         match self.objects.read(&oid, cap).await {
-            Ok(Some((ObjectKind::Blob, bytes))) => {
-                if bytes.len() as u64 > cap {
-                    return Err(ReadsError::BlameTooLarge(format!(
-                        "blob size {} exceeds blame limit {cap}",
-                        bytes.len()
-                    )));
-                }
-                Ok(bytes.to_vec())
-            }
+            Ok(Some((ObjectKind::Blob, bytes))) => Ok(bytes),
             Ok(_) => Err(ReadsError::FileNotFound),
             Err(prusik_ports::PortError::TooLarge { limit }) => Err(ReadsError::BlameTooLarge(
                 format!("blob exceeds blame limit {limit}"),
             )),
             Err(err) => Err(ReadsError::Port(err)),
         }
+    }
+
+    async fn read_blame_blobs_batch(
+        &self,
+        oids: &[Oid],
+    ) -> Result<HashMap<Oid, Bytes>, ReadsError> {
+        if oids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let unique = dedup_oids(oids);
+        let cap = self.budgets.max_blame_bytes;
+        let raw = match self.objects.read_batch(&unique, cap).await {
+            Ok(map) => map,
+            Err(prusik_ports::PortError::TooLarge { limit }) => {
+                return Err(ReadsError::BlameTooLarge(format!(
+                    "blob exceeds blame limit {limit}"
+                )));
+            }
+            Err(err) => return Err(ReadsError::Port(err)),
+        };
+        let mut out = HashMap::with_capacity(unique.len());
+        for oid in unique {
+            match raw.get(&oid) {
+                Some((ObjectKind::Blob, bytes)) => {
+                    out.insert(oid, bytes.clone());
+                }
+                _ => return Err(ReadsError::FileNotFound),
+            }
+        }
+        Ok(out)
     }
 
     async fn file_blob_at(
@@ -369,10 +400,12 @@ impl GitReadEngine {
         Ok(None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn trace_blame_path(
         &self,
         path: &RepoPath,
         starts: Vec<(Oid, Vec<Span>)>,
+        initial_blob: &(Oid, Bytes),
         cache: &mut HistoryCache,
         budget: &mut BudgetTracker,
         attributed: &mut Vec<Attributed>,
@@ -383,6 +416,9 @@ impl GitReadEngine {
         let mut pending: HashMap<Oid, Vec<Span>> = HashMap::new();
         let mut queue: BinaryHeap<(i64, Reverse<u64>, Oid)> = BinaryHeap::new();
         let mut arrival = 0u64;
+
+        let start_commits: Vec<Oid> = starts.iter().map(|(c, _)| *c).collect();
+        cache.ensure_commits(self, &start_commits).await?;
 
         for (commit, spans) in starts {
             if spans.is_empty() {
@@ -425,6 +461,8 @@ impl GitReadEngine {
                 continue;
             };
 
+            cache.ensure_commits(self, &lite.parents).await?;
+
             // Fast path: first-parent TREESAME check without reading blobs.
             if let Some(&first_parent) = lite.parents.first() {
                 let parent_lite = cache.commit_lite(self, first_parent).await?;
@@ -444,6 +482,15 @@ impl GitReadEngine {
                     );
                     continue;
                 }
+            }
+
+            if lite.parents.len() > 1 {
+                let mut parent_trees = Vec::with_capacity(lite.parents.len());
+                for &parent_oid in &lite.parents {
+                    let parent_lite = cache.commit_lite(self, parent_oid).await?;
+                    parent_trees.push(parent_lite.tree);
+                }
+                cache.ensure_trees(self, &parent_trees).await?;
             }
 
             let mut origins: Vec<Origin> = Vec::with_capacity(lite.parents.len());
@@ -502,7 +549,32 @@ impl GitReadEngine {
                 continue;
             }
 
-            let suspect_bytes = self.read_blame_blob(suspect_blob).await?;
+            if budget.is_exhausted() {
+                return Err(ReadsError::BlameTimeout);
+            }
+
+            let mut to_read = Vec::with_capacity(origins.len() + 1);
+            if suspect_blob != initial_blob.0 {
+                to_read.push(suspect_blob);
+            }
+            for origin in &origins {
+                let blob_oid = origin.blob();
+                if blob_oid != initial_blob.0 {
+                    to_read.push(blob_oid);
+                }
+            }
+            let step_blobs = self.read_blame_blobs_batch(&to_read).await?;
+            let blob_bytes = |oid: Oid| -> &[u8] {
+                if oid == initial_blob.0 {
+                    &initial_blob.1
+                } else {
+                    step_blobs
+                        .get(&oid)
+                        .expect("validated in read_blame_blobs_batch")
+                }
+            };
+
+            let suspect_bytes = blob_bytes(suspect_blob);
             let mut remaining = spans;
             let mut seen_blobs: Vec<Oid> = Vec::new();
 
@@ -517,8 +589,8 @@ impl GitReadEngine {
                 if budget.is_exhausted() {
                     return Err(ReadsError::BlameTimeout);
                 }
-                let parent_bytes = self.read_blame_blob(origin.blob()).await?;
-                let kept = kept_lines(&parent_bytes, &suspect_bytes);
+                let parent_bytes = blob_bytes(origin.blob());
+                let kept = kept_lines(parent_bytes, suspect_bytes);
                 let (passed, rest) = carve_all(remaining, &kept);
                 remaining = rest;
                 if !passed.is_empty() {

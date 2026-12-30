@@ -1,7 +1,7 @@
 //! Identity, health, discovery, and homepage endpoints.
 
 use http::StatusCode;
-use prusik_atproto::knot_did_document;
+use prusik_atproto::did_document;
 use prusik_types::{Capability, WireError};
 use serde::Serialize;
 
@@ -53,8 +53,8 @@ impl KnotService {
 
     /// `GET /.well-known/did.json` — Tangled 1.0 Knot W3C DID document.
     pub(crate) fn handle_did_json(&self) -> CoreResponse {
-        let doc = knot_did_document(
-            &self.knot_id,
+        let doc = did_document(
+            self.knot_id.as_str(),
             &self.signer.public_key_compressed(),
             &self.config.service_url,
         );
@@ -79,7 +79,7 @@ impl KnotService {
         let out = DescribeKnotOut {
             did: self.knot_id.as_str(),
             version: format!("v{KNOT_VERSION}"),
-            capabilities: Capability::milestone3_defaults(),
+            capabilities: Capability::knot_defaults(),
             links: DescribeKnotLinks {
                 privacy_policy: self.config.privacy_policy_url.as_deref(),
                 terms_of_service: self.config.terms_of_service_url.as_deref(),

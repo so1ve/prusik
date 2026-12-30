@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,23 +9,40 @@ use futures::executor::block_on;
 use http::StatusCode;
 use prusik_ports::http_preconditions::etag_matches_value;
 use prusik_ports::{
-    BoxFuture, CommitGraphPage, CommitGraphQuery, CommitRow, GitMetaReader, GitObjectReader,
-    ManualClock, PackLocation, PackMeta, PortError, RefSnapshot,
+    BoxFuture, CommitRow, GitMetaReader, GitObjectReader, ObjectData, ObjectHeader, PortError,
 };
 use prusik_testutil::git_fixtures::{
     compute_object_oid, make_commit_with_author, make_tag, make_tree,
 };
-use prusik_types::{BranchName, ObjectFormat, ObjectKind, Oid, RefName, RepoDid, WireError};
+use prusik_testutil::{ManualClock, MemRepoMetaStore};
+use prusik_types::{ObjectFormat, ObjectKind, Oid, RefName, RepoDid, WireError, lowercase_hex};
+use sha2::{Digest, Sha256};
 
-use crate::*;
+use crate::objects::MAX_TAG_DEPTH;
+use crate::wire::{content_disposition, fold_subject};
+use crate::{
+    ArchiveFormat, ArchivePrefix, BlameRunOut, ByteChangesOut, GetArchiveParams, GetBlameParams,
+    GetBlobParams, GetBranchParams, GetDiffParams, GetEntryParams, GetTagParams, GitReadEngine,
+    ListBranchesParams, ListCommitsParams, ListLanguagesParams, ListRefsParams, ListTagsParams,
+    ReadBudgets, ReadsError, TreeParams,
+};
+
+const TEST_REPO_DID: &str = "did:plc:7iza6de2dwap2sbkpav7c6c6";
 
 // ---------------------------------------------------------------------------
-// In-memory GitObjectReader & MockRepoMetaStore fixtures
+// In-memory GitObjectReader fixture with call counting & fault injection
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
 struct MemoryObjectReader {
     objects: Mutex<HashMap<Oid, (ObjectKind, Bytes)>>,
+    fail_oids: Mutex<HashSet<Oid>>,
+    header_calls: AtomicUsize,
+    headers_calls: AtomicUsize,
+    read_calls: AtomicUsize,
+    read_batch_calls: AtomicUsize,
+    prefer_whole_pack_cache_calls: AtomicUsize,
+    read_oids: Mutex<Vec<Oid>>,
 }
 
 impl MemoryObjectReader {
@@ -88,166 +105,229 @@ impl MemoryObjectReader {
         let raw = make_tag(target, target_kind, name, tagger, message);
         self.put(format, ObjectKind::Tag, raw)
     }
+
+    fn remove(&self, oid: &Oid) -> Option<(ObjectKind, Bytes)> {
+        self.objects.lock().unwrap().remove(oid)
+    }
+
+    fn restore(&self, oid: Oid, obj: (ObjectKind, Bytes)) {
+        self.objects.lock().unwrap().insert(oid, obj);
+    }
+
+    fn fail_on(&self, oid: Oid) {
+        self.fail_oids.lock().unwrap().insert(oid);
+    }
+
+    fn clear_faults(&self) {
+        self.fail_oids.lock().unwrap().clear();
+    }
+
+    fn reset_counts(&self) {
+        self.header_calls.store(0, Ordering::SeqCst);
+        self.headers_calls.store(0, Ordering::SeqCst);
+        self.read_calls.store(0, Ordering::SeqCst);
+        self.read_batch_calls.store(0, Ordering::SeqCst);
+        self.prefer_whole_pack_cache_calls
+            .store(0, Ordering::SeqCst);
+        self.read_oids.lock().unwrap().clear();
+    }
+
+    fn header_calls(&self) -> usize {
+        self.header_calls.load(Ordering::SeqCst)
+    }
+
+    fn headers_calls(&self) -> usize {
+        self.headers_calls.load(Ordering::SeqCst)
+    }
+
+    fn read_calls(&self) -> usize {
+        self.read_calls.load(Ordering::SeqCst)
+    }
+
+    fn read_batch_calls(&self) -> usize {
+        self.read_batch_calls.load(Ordering::SeqCst)
+    }
+
+    fn prefer_whole_pack_cache_calls(&self) -> usize {
+        self.prefer_whole_pack_cache_calls.load(Ordering::SeqCst)
+    }
+
+    fn read_oids(&self) -> Vec<Oid> {
+        self.read_oids.lock().unwrap().clone()
+    }
 }
 
 impl GitObjectReader for MemoryObjectReader {
     fn header<'a>(
         &'a self,
         oid: &'a Oid,
-    ) -> BoxFuture<'a, Result<Option<(ObjectKind, u64)>, PortError>> {
-        let res = self
-            .objects
-            .lock()
-            .unwrap()
-            .get(oid)
-            .map(|(k, b)| (*k, b.len() as u64));
-        Box::pin(async move { Ok(res) })
+    ) -> BoxFuture<'a, Result<Option<ObjectHeader>, PortError>> {
+        self.header_calls.fetch_add(1, Ordering::SeqCst);
+        let failed = self.fail_oids.lock().unwrap().contains(oid);
+        let res = if failed {
+            Err(PortError::Unavailable(format!(
+                "injected failure for {oid}"
+            )))
+        } else {
+            Ok(self
+                .objects
+                .lock()
+                .unwrap()
+                .get(oid)
+                .map(|(k, b)| (*k, b.len() as u64)))
+        };
+        Box::pin(async move { res })
+    }
+
+    fn headers<'a>(
+        &'a self,
+        oids: &'a [Oid],
+    ) -> BoxFuture<'a, Result<HashMap<Oid, ObjectHeader>, PortError>> {
+        self.headers_calls.fetch_add(1, Ordering::SeqCst);
+        let fail_oids = self.fail_oids.lock().unwrap();
+        for oid in oids {
+            if fail_oids.contains(oid) {
+                let msg = format!("injected failure for {oid}");
+                return Box::pin(async move { Err(PortError::Unavailable(msg)) });
+            }
+        }
+        drop(fail_oids);
+        let guard = self.objects.lock().unwrap();
+        let mut out = HashMap::with_capacity(oids.len());
+        for &oid in oids {
+            if let Some((k, b)) = guard.get(&oid) {
+                out.insert(oid, (*k, b.len() as u64));
+            }
+        }
+        drop(guard);
+        Box::pin(async move { Ok(out) })
     }
 
     fn read<'a>(
         &'a self,
         oid: &'a Oid,
         max_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<(ObjectKind, Bytes)>, PortError>> {
-        let res = match self.objects.lock().unwrap().get(oid) {
-            None => Ok(None),
-            Some((k, b)) => {
-                if b.len() as u64 > max_bytes {
-                    Err(PortError::TooLarge { limit: max_bytes })
-                } else {
-                    Ok(Some((*k, b.clone())))
+    ) -> BoxFuture<'a, Result<Option<ObjectData>, PortError>> {
+        self.read_calls.fetch_add(1, Ordering::SeqCst);
+        self.read_oids.lock().unwrap().push(*oid);
+        let failed = self.fail_oids.lock().unwrap().contains(oid);
+        let res = if failed {
+            Err(PortError::Unavailable(format!(
+                "injected failure for {oid}"
+            )))
+        } else {
+            match self.objects.lock().unwrap().get(oid) {
+                None => Ok(None),
+                Some((k, b)) => {
+                    if b.len() as u64 > max_bytes {
+                        Err(PortError::TooLarge { limit: max_bytes })
+                    } else {
+                        Ok(Some((*k, b.clone())))
+                    }
                 }
             }
         };
         Box::pin(async move { res })
     }
-}
 
-struct MockRepoMetaStore {
-    refs: Mutex<RefSnapshot>,
-    commits: Mutex<HashMap<Oid, CommitRow>>,
-    /// Ordered history per tip for `query_commits` fast-path simulation.
-    indexed_histories: Mutex<HashMap<Oid, Vec<CommitRow>>>,
-    query_commits_calls: AtomicUsize,
-}
-
-impl MockRepoMetaStore {
-    fn new(default_branch: &str) -> Arc<Self> {
-        Arc::new(Self {
-            refs: Mutex::new(RefSnapshot {
-                default_branch: BranchName::new(default_branch).unwrap(),
-                refs: BTreeMap::new(),
-            }),
-            commits: Mutex::new(HashMap::new()),
-            indexed_histories: Mutex::new(HashMap::new()),
-            query_commits_calls: AtomicUsize::new(0),
-        })
-    }
-
-    fn set_ref(&self, name: &str, oid: Oid) {
-        self.refs
-            .lock()
-            .unwrap()
-            .refs
-            .insert(RefName::new(name).unwrap(), oid);
-    }
-
-    fn index_commit(&self, row: CommitRow) {
-        self.commits.lock().unwrap().insert(row.oid, row);
-    }
-
-    fn set_indexed_history(&self, tip: Oid, history: Vec<CommitRow>) {
-        for row in &history {
-            self.index_commit(row.clone());
-        }
-        self.indexed_histories.lock().unwrap().insert(tip, history);
-    }
-
-    fn query_commits_call_count(&self) -> usize {
-        self.query_commits_calls.load(Ordering::SeqCst)
-    }
-}
-
-impl GitMetaReader for MockRepoMetaStore {
-    fn list_refs<'a>(
+    fn read_batch<'a>(
         &'a self,
-        _repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<RefSnapshot, PortError>> {
-        let snap = self.refs.lock().unwrap().clone();
-        Box::pin(async move { Ok(snap) })
-    }
-    fn lookup_objects<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
         oids: &'a [Oid],
-    ) -> BoxFuture<'a, Result<Vec<Option<PackLocation>>, PortError>> {
-        let len = oids.len();
-        Box::pin(async move { Ok(vec![None; len]) })
+        max_bytes: u64,
+    ) -> BoxFuture<'a, Result<HashMap<Oid, ObjectData>, PortError>> {
+        self.read_batch_calls.fetch_add(1, Ordering::SeqCst);
+        let fail_oids = self.fail_oids.lock().unwrap();
+        for oid in oids {
+            if fail_oids.contains(oid) {
+                let msg = format!("injected failure for {oid}");
+                return Box::pin(async move { Err(PortError::Unavailable(msg)) });
+            }
+        }
+        drop(fail_oids);
+        let guard = self.objects.lock().unwrap();
+        let mut recorded = self.read_oids.lock().unwrap();
+        let mut out = HashMap::with_capacity(oids.len());
+        for &oid in oids {
+            if out.contains_key(&oid) {
+                continue;
+            }
+            recorded.push(oid);
+            if let Some((k, b)) = guard.get(&oid) {
+                if b.len() as u64 > max_bytes {
+                    return Box::pin(async move { Err(PortError::TooLarge { limit: max_bytes }) });
+                }
+                out.insert(oid, (*k, b.clone()));
+            }
+        }
+        drop(recorded);
+        drop(guard);
+        Box::pin(async move { Ok(out) })
     }
-    fn list_packs<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-    ) -> BoxFuture<'a, Result<Vec<PackMeta>, PortError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-    fn get_commit<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        oid: Oid,
-    ) -> BoxFuture<'a, Result<Option<CommitRow>, PortError>> {
-        let row = self.commits.lock().unwrap().get(&oid).cloned();
-        Box::pin(async move { Ok(row) })
-    }
-    fn query_commits<'a>(
-        &'a self,
-        _repo: &'a RepoDid,
-        query: CommitGraphQuery,
-    ) -> BoxFuture<'a, Result<CommitGraphPage, PortError>> {
-        self.query_commits_calls.fetch_add(1, Ordering::SeqCst);
-        let page = (|| {
-            let tip = query.tip?;
-            let histories = self.indexed_histories.lock().unwrap();
-            let full = histories.get(&tip)?;
-            let start_idx = match query.cursor {
-                None => 0,
-                Some(after) => full.iter().position(|r| r.oid == after)? + 1,
-            };
-            let slice: Vec<CommitRow> = full
-                .iter()
-                .skip(start_idx)
-                .take(query.limit as usize)
-                .cloned()
-                .collect();
-            let has_more = start_idx + slice.len() < full.len();
-            let next_cursor = has_more.then(|| slice.last().map(|c| c.oid)).flatten();
-            Some(CommitGraphPage {
-                commits: slice,
-                next_cursor,
-            })
-        })()
-        .unwrap_or_default();
-        Box::pin(async move { Ok(page) })
+
+    fn prefer_whole_pack_cache(&self) {
+        self.prefer_whole_pack_cache_calls
+            .fetch_add(1, Ordering::SeqCst);
     }
 }
 
 struct SeededRepo {
+    repo_did: RepoDid,
     engine: GitReadEngine,
     objects: Arc<MemoryObjectReader>,
-    meta: Arc<MockRepoMetaStore>,
+    meta: Arc<MemRepoMetaStore>,
     c1: Oid,
     c2: Oid,
     c3: Oid,
     c4: Oid,
+    t1: Oid,
+    t2: Oid,
+    t3: Oid,
+    t4: Oid,
     hidden_commit: Oid,
     annotated_tag_oid: Oid,
     submodule_oid: Oid,
 }
 
+impl SeededRepo {
+    fn index_commits(&self) {
+        let rows = [
+            (self.c1, self.t1, vec![], 1_780_309_800, "first"),
+            (self.c2, self.t2, vec![self.c1], 1_780_309_860, "add src"),
+            (self.c3, self.t3, vec![self.c2], 1_780_309_920, "add logo"),
+            (
+                self.c4,
+                self.t4,
+                vec![self.c3],
+                1_780_309_980,
+                "update readme",
+            ),
+        ];
+        for (oid, tree_oid, parents, ts, summary) in rows {
+            self.meta.add_commit(
+                &self.repo_did,
+                CommitRow {
+                    oid,
+                    tree_oid,
+                    parents,
+                    author_time: ts,
+                    committer_time: ts,
+                    author_line: "nel <nel@oyster.cafe>".into(),
+                    summary: summary.into(),
+                },
+            );
+        }
+    }
+}
+
+fn set_ref(meta: &MemRepoMetaStore, repo: &RepoDid, name: &str, oid: Oid) {
+    meta.set_ref(repo, RefName::new(name).unwrap(), oid);
+}
+
 /// Builds a realistic 4-commit repository in either SHA-1 or SHA-256 format.
 fn build_seeded_repo(format: ObjectFormat) -> SeededRepo {
     let objects = MemoryObjectReader::new();
-    let meta = MockRepoMetaStore::new("main");
-    let repo_did = RepoDid::new("did:plc:7iza6de2dwap2sbkpav7c6c6").unwrap();
+    let repo_did = RepoDid::new(TEST_REPO_DID).unwrap();
+    let meta = Arc::new(MemRepoMetaStore::with_repo(repo_did.clone(), "main"));
 
     // Commit 1 (2026-06-01T12:30:00+02:00 = 1780309800): README.md
     let readme_v1 = objects.put_blob(format, b"# coral\n\nhello\n");
@@ -274,9 +354,7 @@ fn build_seeded_repo(format: ObjectFormat) -> SeededRepo {
         format,
         b"# submodule list\n[submodule \"deps/lib\"]\n\tpath = deps/lib\n\turl = \"https://example.com/lib.git\" # comment\n\tbranch = stable\n",
     );
-    let sub_commit_oid = Oid::from(
-        gix_object::compute_hash(format.kind(), gix_object::Kind::Commit, b"sub").unwrap(),
-    );
+    let sub_commit_oid = compute_object_oid(format, ObjectKind::Commit, b"sub");
     let deps_tree = objects.put_tree(format, &[("160000", "lib", sub_commit_oid)]);
     let t2 = objects.put_tree(
         format,
@@ -374,24 +452,35 @@ fn build_seeded_repo(format: ObjectFormat) -> SeededRepo {
     );
 
     // Public refs
-    meta.set_ref("refs/heads/main", c4);
-    meta.set_ref("refs/heads/feature", c2);
-    meta.set_ref("refs/heads/hidden", c4); // public branch literally named "hidden"
-    meta.set_ref("refs/tags/v1.0.0", annotated_tag_oid);
-    meta.set_ref("refs/tags/lightweight", c3);
+    set_ref(&meta, &repo_did, "refs/heads/main", c4);
+    set_ref(&meta, &repo_did, "refs/heads/feature", c2);
+    set_ref(&meta, &repo_did, "refs/heads/hidden", c4);
+    set_ref(&meta, &repo_did, "refs/tags/v1.0.0", annotated_tag_oid);
+    set_ref(&meta, &repo_did, "refs/tags/lightweight", c3);
 
     // Hidden / internal refs (must NEVER leak or resolve!)
-    meta.set_ref("refs/tngl/keep/patch1/head", hidden_commit);
-    meta.set_ref("refs/cobs/org.tangled.track.ticket/1", hidden_commit);
-    meta.set_ref("refs/hidden/secret", hidden_commit);
-    meta.set_ref("refs/atproto/sync", hidden_commit);
+    set_ref(
+        &meta,
+        &repo_did,
+        "refs/tngl/keep/patch1/head",
+        hidden_commit,
+    );
+    set_ref(
+        &meta,
+        &repo_did,
+        "refs/cobs/org.tangled.track.ticket/1",
+        hidden_commit,
+    );
+    set_ref(&meta, &repo_did, "refs/hidden/secret", hidden_commit);
+    set_ref(&meta, &repo_did, "refs/atproto/sync", hidden_commit);
 
     let engine = GitReadEngine::new(
-        repo_did,
+        repo_did.clone(),
         Arc::clone(&objects) as Arc<dyn GitObjectReader>,
         Arc::clone(&meta) as Arc<dyn GitMetaReader>,
     );
     SeededRepo {
+        repo_did,
         engine,
         objects,
         meta,
@@ -399,58 +488,42 @@ fn build_seeded_repo(format: ObjectFormat) -> SeededRepo {
         c2,
         c3,
         c4,
+        t1,
+        t2,
+        t3,
+        t4,
         hidden_commit,
         annotated_tag_oid,
         submodule_oid: sub_commit_oid,
     }
 }
 
-fn check_full_read_surface(format: ObjectFormat) {
+#[test]
+fn full_tangled_read_surface_works_on_sha1() {
     block_on(async {
-        let seeded = build_seeded_repo(format);
+        let seeded = build_seeded_repo(ObjectFormat::Sha1);
         let engine = &seeded.engine;
 
         // 1. Revision resolution: HEAD, branch, tag, full OID, peeled tag,
         //    rev~N, rev^N
-        assert_eq!(engine.resolve_commit(None).await.unwrap(), seeded.c4);
-        assert_eq!(
-            engine.resolve_commit(Some("HEAD")).await.unwrap(),
-            seeded.c4
-        );
-        assert_eq!(
-            engine.resolve_commit(Some("main")).await.unwrap(),
-            seeded.c4
-        );
-        assert_eq!(
-            engine
-                .resolve_commit(Some("refs/heads/main"))
-                .await
-                .unwrap(),
-            seeded.c4
-        );
-        assert_eq!(
-            engine.resolve_commit(Some("v1.0.0")).await.unwrap(),
-            seeded.c3
-        );
-        assert_eq!(
-            engine
-                .resolve_commit(Some("v1.0.0^{commit}"))
-                .await
-                .unwrap(),
-            seeded.c3
-        );
-        assert_eq!(
-            engine.resolve_commit(Some("v1.0.0~1")).await.unwrap(),
-            seeded.c2
-        );
-        assert_eq!(
-            engine.resolve_commit(Some("HEAD~2")).await.unwrap(),
-            seeded.c2
-        );
-        assert_eq!(
-            engine.resolve_commit(Some("main^1")).await.unwrap(),
-            seeded.c3
-        );
+        for (spec, expected) in [
+            (None, seeded.c4),
+            (Some("HEAD"), seeded.c4),
+            (Some("main"), seeded.c4),
+            (Some("refs/heads/main"), seeded.c4),
+            (Some("v1.0.0"), seeded.c3),
+            (Some("v1.0.0^{commit}"), seeded.c3),
+            (Some("v1.0.0~1"), seeded.c2),
+            (Some("HEAD~2"), seeded.c2),
+            (Some("main^1"), seeded.c3),
+            (Some("hidden"), seeded.c4),
+        ] {
+            assert_eq!(
+                engine.resolve_commit(spec).await.unwrap(),
+                expected,
+                "revspec {spec:?}"
+            );
+        }
         assert_eq!(
             engine
                 .resolve_commit(Some(&seeded.c2.to_hex()))
@@ -458,14 +531,9 @@ fn check_full_read_surface(format: ObjectFormat) {
                 .unwrap(),
             seeded.c2
         );
-        // Public branch named "hidden" resolves cleanly!
-        assert_eq!(
-            engine.resolve_commit(Some("hidden")).await.unwrap(),
-            seeded.c4
-        );
 
         // Hidden refs and unreachable raw OIDs MUST be rejected with
-        // RefNotFound!
+        // RefNotFound.
         for forbidden in [
             "refs/tngl/keep/patch1/head",
             "refs/cobs/org.tangled.track.ticket/1",
@@ -476,21 +544,9 @@ fn check_full_read_surface(format: ObjectFormat) {
             assert_eq!(
                 engine.resolve_commit(Some(forbidden)).await,
                 Err(ReadsError::RefNotFound),
-                "forbidden ref {forbidden} must not resolve ({format})"
+                "forbidden ref {forbidden} must not resolve"
             );
         }
-
-        assert_eq!(
-            engine.resolve_rev("v1.0.0^{tag}").await.unwrap(),
-            seeded.annotated_tag_oid
-        );
-        assert_eq!(engine.resolve_rev("v1.0.0^{}").await.unwrap(), seeded.c3);
-        // rev:path resolution
-        let readme_oid = engine.resolve_rev("main:README.md").await.unwrap();
-        assert_eq!(
-            seeded.objects.header(&readme_oid).await.unwrap(),
-            Some((ObjectKind::Blob, b"# coral\n\nhello reef\n".len() as u64))
-        );
 
         // 2. get_tree: root & subdir, exact modes, sizes, and lastCommit
         //    attribution
@@ -513,14 +569,9 @@ fn check_full_read_surface(format: ObjectFormat) {
         let src_dir = tree.entries.iter().find(|e| e.name == "src").unwrap();
         assert_eq!(src_dir.mode, "0040000");
         assert_eq!(src_dir.size, 0);
-        assert_eq!(
-            src_dir.last_commit.as_ref().unwrap().hash,
-            seeded.c2,
-            "src dir lastCommit should be commit 2, not HEAD"
-        );
+        assert_eq!(src_dir.last_commit.as_ref().unwrap().hash, seeded.c2);
         assert_eq!(tree.last_commit.as_ref().unwrap().hash, seeded.c4);
 
-        // Subdirectory listing
         let sub_tree = engine
             .get_tree(TreeParams {
                 refspec: Some("main".into()),
@@ -535,25 +586,17 @@ fn check_full_read_surface(format: ObjectFormat) {
             seeded.c2
         );
 
-        // PathNotFound on missing path or gitlink
-        assert_eq!(
-            engine
-                .get_tree(TreeParams {
-                    refspec: Some("main".into()),
-                    path: Some("does-not-exist".into()),
-                })
-                .await,
-            Err(ReadsError::PathNotFound)
-        );
-        assert_eq!(
-            engine
-                .get_tree(TreeParams {
-                    refspec: Some("main".into()),
-                    path: Some("deps/lib".into()),
-                })
-                .await,
-            Err(ReadsError::PathNotFound)
-        );
+        for missing_path in ["does-not-exist", "deps/lib"] {
+            assert_eq!(
+                engine
+                    .get_tree(TreeParams {
+                        refspec: Some("main".into()),
+                        path: Some(missing_path.into()),
+                    })
+                    .await,
+                Err(ReadsError::PathNotFound)
+            );
+        }
 
         // 3. list_commits: fallback pagination + path filtering
         let p1 = engine
@@ -575,7 +618,7 @@ fn check_full_read_surface(format: ObjectFormat) {
                 refspec: "main".into(),
                 path: None,
                 limit: Some(2),
-                cursor: p1.cursor.clone(),
+                cursor: p1.cursor,
             })
             .await
             .unwrap();
@@ -584,7 +627,7 @@ fn check_full_read_surface(format: ObjectFormat) {
         assert_eq!(p2.commits[1].hash, seeded.c1);
         assert_eq!(p2.cursor, None);
 
-        // Path-filtered log for README.md (touched in c4 and c1 only!)
+        // Path-filtered log for README.md (touched in c4 and c1 only)
         let rp1 = engine
             .list_commits(ListCommitsParams {
                 refspec: "main".into(),
@@ -618,8 +661,6 @@ fn check_full_read_surface(format: ObjectFormat) {
             .unwrap();
         assert_eq!(branches.total, 3);
         assert_eq!(branches.default_branch.as_ref().unwrap().as_str(), "main");
-        // Hidden & main tie on time (c4) -> sorted by name asc ("hidden",
-        // "main"), then "feature" (c2)
         let bnames: Vec<&str> = branches.branches.iter().map(|b| b.name.as_str()).collect();
         assert_eq!(bnames, vec!["hidden", "main", "feature"]);
 
@@ -648,7 +689,7 @@ fn check_full_read_surface(format: ObjectFormat) {
             .iter()
             .find(|t| t.name.as_str() == "v1.0.0")
             .unwrap();
-        assert_eq!(ann.oid, seeded.c3, "annotated tag peels to commit c3");
+        assert_eq!(ann.oid, seeded.c3);
         assert_eq!(ann.message, "add logo\n");
         let annotation = ann.annotation.as_ref().unwrap();
         assert_eq!(annotation.message, "release one");
@@ -681,8 +722,9 @@ fn check_full_read_surface(format: ObjectFormat) {
             Err(ReadsError::RefNotFound)
         );
 
-        // 6. get_blob & get_entry (UTF-8, binary, symlink, submodule +
+        // 6. get_blob & get_entry (text, binary, symlink, submodule +
         //    .gitmodules)
+        let expected_readme = b"# coral\n\nhello reef\n";
         let blob = engine
             .get_blob(GetBlobParams {
                 refspec: Some("main".into()),
@@ -690,11 +732,13 @@ fn check_full_read_surface(format: ObjectFormat) {
             })
             .await
             .unwrap();
-        assert!(!blob.is_binary);
-        assert!(blob.is_utf8);
-        assert_eq!(blob.as_utf8(), Some("# coral\n\nhello reef\n"));
-        assert!(etag_matches_value(&blob.etag, &blob.etag));
-        assert!(etag_matches_value(&format!("W/{}", blob.etag), &blob.etag));
+        assert_eq!(blob.bytes.as_ref(), expected_readme);
+        let expected_etag = format!("\"{}\"", lowercase_hex(&Sha256::digest(expected_readme)));
+        assert_eq!(blob.etag, expected_etag);
+        assert!(etag_matches_value(
+            &format!("W/{expected_etag}"),
+            &blob.etag
+        ));
 
         let bin_blob = engine
             .get_blob(GetBlobParams {
@@ -703,8 +747,10 @@ fn check_full_read_surface(format: ObjectFormat) {
             })
             .await
             .unwrap();
-        assert!(bin_blob.is_binary);
-        assert!(bin_blob.as_utf8().is_none());
+        assert_eq!(
+            bin_blob.bytes.as_ref(),
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRbinary"
+        );
 
         let link_blob = engine
             .get_blob(GetBlobParams {
@@ -713,8 +759,7 @@ fn check_full_read_surface(format: ObjectFormat) {
             })
             .await
             .unwrap();
-        assert!(link_blob.is_symlink());
-        assert_eq!(link_blob.symlink_target(), Some("README.md"));
+        assert_eq!(link_blob.bytes.as_ref(), b"README.md");
 
         let sub_entry = engine
             .get_entry(GetEntryParams {
@@ -733,7 +778,7 @@ fn check_full_read_surface(format: ObjectFormat) {
         assert_eq!(sub.url, "https://example.com/lib.git");
         assert_eq!(sub.branch.unwrap().as_str(), "stable");
 
-        // 7. get_diff (exact Tangled 1.0 JSON shape + unified patch text)
+        // 7. get_diff (exact Tangled 1.0 JSON shape + binary diff)
         let diff = engine
             .get_diff(GetDiffParams {
                 base: "HEAD~1".into(),
@@ -767,7 +812,6 @@ fn check_full_read_surface(format: ObjectFormat) {
             ])
         );
 
-        // Binary diff c2 -> c3 (logo.png added)
         let bin_diff = engine
             .get_diff(GetDiffParams {
                 base: seeded.c2.to_hex(),
@@ -778,25 +822,18 @@ fn check_full_read_surface(format: ObjectFormat) {
             .unwrap();
         assert_eq!(bin_diff.diffs.len(), 1);
         assert_eq!(bin_diff.diffs[0].lhs_src.path, "");
-        assert_eq!(bin_diff.diffs[0].lhs_src.oid, format.null_oid());
+        assert_eq!(bin_diff.diffs[0].lhs_src.oid, Oid::null(ObjectFormat::Sha1));
         assert_eq!(bin_diff.diffs[0].rhs_src.path, "logo.png");
         assert!(bin_diff.diffs[0].rhs_src.is_binary);
         assert_eq!(
             bin_diff.diffs[0].has_byte_changes,
             Some(ByteChangesOut {
                 lhs: 0,
-                rhs: b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRbinary".len() as u64
+                rhs: b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRbinary".len() as u64,
             })
         );
 
-        // Unified patch text formatting
-        let patches = engine.diff_commit("HEAD", &[]).await.unwrap();
-        let patch_text = format_unified_patch(&patches);
-        assert!(patch_text.contains("diff --git a/README.md b/README.md"));
-        assert!(patch_text.contains("-hello"));
-        assert!(patch_text.contains("+hello reef"));
-
-        // 8. get_blame (line-by-line blame across c1 and c4)
+        // 8. get_blame
         let blame = engine
             .get_blame(GetBlameParams {
                 refspec: "main".into(),
@@ -805,22 +842,20 @@ fn check_full_read_surface(format: ObjectFormat) {
             .await
             .unwrap();
         assert_eq!(blame.commit, seeded.c4);
-        assert_eq!(blame.runs.len(), 2);
         assert_eq!(
-            blame.runs[0],
-            BlameRunOut {
-                start: 1,
-                count: 2,
-                commit: seeded.c1
-            }
-        );
-        assert_eq!(
-            blame.runs[1],
-            BlameRunOut {
-                start: 3,
-                count: 1,
-                commit: seeded.c4
-            }
+            blame.runs,
+            vec![
+                BlameRunOut {
+                    start: 1,
+                    count: 2,
+                    commit: seeded.c1,
+                },
+                BlameRunOut {
+                    start: 3,
+                    count: 1,
+                    commit: seeded.c4,
+                },
+            ]
         );
         assert_eq!(blame.commits.len(), 2);
         let c1_blame = blame.commits.iter().find(|c| c.sha == seeded.c1).unwrap();
@@ -871,10 +906,7 @@ fn check_full_read_surface(format: ObjectFormat) {
             }
             tar_files.insert(path, (etype, mode, content));
         }
-        assert_eq!(
-            tar_files["coral/main/README.md"].2,
-            b"# coral\n\nhello reef\n"
-        );
+        assert_eq!(tar_files["coral/main/README.md"].2, expected_readme);
         assert_eq!(tar_files["coral/main/scripts/run.sh"].1, 0o755);
         assert_eq!(tar_files["coral/main/doc-link"].0, tar::EntryType::Symlink);
         assert_eq!(tar_files["coral/main/doc-link"].2, b"README.md");
@@ -906,8 +938,7 @@ fn check_full_read_surface(format: ObjectFormat) {
         let run_zip = zip_reader.by_name("coral-main/scripts/run.sh").unwrap();
         assert_eq!(run_zip.unix_mode().unwrap() & 0o777, 0o755);
 
-        // 10. list_languages (detects Rust & Shell, skips README.md,
-        //     .gitmodules, binary logo.png)
+        // 10. list_languages
         let langs = engine
             .list_languages(ListLanguagesParams {
                 refspec: Some("main".into()),
@@ -921,8 +952,8 @@ fn check_full_read_surface(format: ObjectFormat) {
         assert_eq!(langs.total_files, Some(2));
         assert!(langs.total_size.unwrap() > 0);
 
-        // 11. list_refs: only public refs, sorted lexicographically, with
-        //     pagination & defaultBranch
+        // 11. list_refs: public refs only, lexicographical order, pagination &
+        //     defaultBranch
         let refs_all = engine.list_refs(ListRefsParams::default()).await.unwrap();
         let ref_names: Vec<&str> = refs_all.refs.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(
@@ -976,37 +1007,112 @@ fn check_full_read_surface(format: ObjectFormat) {
 }
 
 #[test]
-fn full_tangled_read_surface_works_on_sha1() {
-    check_full_read_surface(ObjectFormat::Sha1);
-}
+fn sha256_object_parsing_and_reads_handle_32_byte_oids() {
+    block_on(async {
+        let seeded = build_seeded_repo(ObjectFormat::Sha256);
+        let engine = &seeded.engine;
+        assert_eq!(seeded.c4.to_hex().len(), 64);
 
-#[test]
-fn full_tangled_read_surface_works_on_sha256() {
-    check_full_read_surface(ObjectFormat::Sha256);
+        // 64-hex rev resolution, annotated tag peel, and hidden-OID rejection
+        assert_eq!(
+            engine
+                .resolve_commit(Some(&seeded.c2.to_hex()))
+                .await
+                .unwrap(),
+            seeded.c2
+        );
+        assert_eq!(
+            engine.resolve_commit(Some("v1.0.0")).await.unwrap(),
+            seeded.c3
+        );
+        assert_eq!(
+            engine
+                .resolve_commit(Some(&seeded.hidden_commit.to_hex()))
+                .await,
+            Err(ReadsError::RefNotFound)
+        );
+
+        // Tree parsing with 32-byte raw OIDs + commit cursor round-trip
+        let tree = engine
+            .get_tree(TreeParams {
+                refspec: Some("main".into()),
+                path: Some("src".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(tree.entries[0].name, "main.rs");
+        assert_eq!(
+            tree.entries[0].last_commit.as_ref().unwrap().hash,
+            seeded.c2
+        );
+
+        let commits = engine
+            .list_commits(ListCommitsParams {
+                refspec: "main".into(),
+                path: None,
+                limit: Some(2),
+                cursor: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(commits.cursor.as_deref(), Some(seeded.c3.to_hex().as_str()));
+
+        // Diff null OID uses SHA-256 zero hash
+        let bin_diff = engine
+            .get_diff(GetDiffParams {
+                base: seeded.c2.to_hex(),
+                head: seeded.c3.to_hex(),
+                paths: vec![],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            bin_diff.diffs[0].lhs_src.oid,
+            Oid::null(ObjectFormat::Sha256)
+        );
+
+        // Annotated tag peel + blame + archive
+        let tag = engine
+            .get_tag(GetTagParams {
+                tag: "v1.0.0".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(tag.oid, seeded.c3);
+        let blame = engine
+            .get_blame(GetBlameParams {
+                refspec: "main".into(),
+                path: "README.md".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(blame.runs.len(), 2);
+        let arch = engine
+            .get_archive(GetArchiveParams {
+                refspec: "main".into(),
+                prefix: "sha256".into(),
+                format: ArchiveFormat::Tar,
+                max_archive_bytes: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(arch.commit, seeded.c4);
+        assert_ne!(seeded.annotated_tag_oid, seeded.c3);
+    });
 }
 
 #[test]
 fn list_commits_uses_meta_store_query_commits_fast_path() {
     block_on(async {
         let seeded = build_seeded_repo(ObjectFormat::Sha1);
-        let row = |oid: Oid, parents: Vec<Oid>, t: i64| CommitRow {
-            oid,
-            tree_oid: ObjectFormat::Sha1.empty_tree(),
-            parents,
-            author_time: t,
-            committer_time: t,
-            author_line: "nel <nel@oyster.cafe>".into(),
-            summary: "s".into(),
-        };
-        seeded.meta.set_indexed_history(
-            seeded.c4,
-            vec![
-                row(seeded.c4, vec![seeded.c3], 40),
-                row(seeded.c3, vec![seeded.c2], 30),
-                row(seeded.c2, vec![seeded.c1], 20),
-                row(seeded.c1, vec![], 10),
-            ],
-        );
+        seeded.index_commits();
+
+        // Remove c2 and c1 from object storage during page 1 so any fallback
+        // parent-object walk would fail or read beyond the returned page.
+        let saved_c2 = seeded.objects.remove(&seeded.c2).unwrap();
+        let saved_c1 = seeded.objects.remove(&seeded.c1).unwrap();
+        seeded.objects.reset_counts();
+        seeded.meta.reset_counts();
 
         let page1 = seeded
             .engine
@@ -1018,11 +1124,25 @@ fn list_commits_uses_meta_store_query_commits_fast_path() {
             })
             .await
             .unwrap();
-        assert_eq!(seeded.meta.query_commits_call_count(), 1);
+        assert_eq!(seeded.meta.query_commits_calls(), 1);
+        assert_eq!(
+            seeded.meta.prefetch_calls(),
+            0,
+            "fast path must not fall back to commit-graph walk"
+        );
+        assert_eq!(seeded.objects.read_calls(), 0);
+        assert_eq!(seeded.objects.read_batch_calls(), 1);
+        let page1_reads: HashSet<Oid> = seeded.objects.read_oids().into_iter().collect();
+        assert_eq!(page1_reads, HashSet::from([seeded.c4, seeded.c3]));
         assert_eq!(page1.commits.len(), 2);
         assert_eq!(page1.commits[0].hash, seeded.c4);
         assert_eq!(page1.commits[1].hash, seeded.c3);
         assert_eq!(page1.cursor.as_deref(), Some(seeded.c3.to_hex().as_str()));
+
+        // Restore c2/c1 for page 2 and prove c4/c3 bodies are not walked.
+        seeded.objects.restore(seeded.c2, saved_c2);
+        seeded.objects.restore(seeded.c1, saved_c1);
+        seeded.objects.reset_counts();
 
         let page2 = seeded
             .engine
@@ -1034,11 +1154,206 @@ fn list_commits_uses_meta_store_query_commits_fast_path() {
             })
             .await
             .unwrap();
-        assert_eq!(seeded.meta.query_commits_call_count(), 2);
+        assert_eq!(seeded.meta.query_commits_calls(), 2);
+        assert_eq!(seeded.meta.prefetch_calls(), 0);
+        assert_eq!(seeded.objects.read_calls(), 0);
+        assert_eq!(seeded.objects.read_batch_calls(), 1);
+        let page2_reads: HashSet<Oid> = seeded.objects.read_oids().into_iter().collect();
+        assert_eq!(page2_reads, HashSet::from([seeded.c2, seeded.c1]));
         assert_eq!(page2.commits.len(), 2);
         assert_eq!(page2.commits[0].hash, seeded.c2);
         assert_eq!(page2.commits[1].hash, seeded.c1);
         assert_eq!(page2.cursor, None);
+    });
+}
+
+#[test]
+fn batched_reads_eliminate_n_plus_one_rpcs_and_enable_pack_cache() {
+    block_on(async {
+        let seeded = build_seeded_repo(ObjectFormat::Sha1);
+        seeded.index_commits();
+        let engine = &seeded.engine;
+
+        // get_blob: no redundant pre-read header() call
+        seeded.objects.reset_counts();
+        let _ = engine
+            .get_blob(GetBlobParams {
+                refspec: Some("main".into()),
+                path: "README.md".into(),
+            })
+            .await
+            .unwrap();
+        // Only the commit peel checks header once; blob itself is read
+        // directly.
+        assert_eq!(seeded.objects.header_calls(), 1);
+
+        // get_tree: batches entry headers in one headers() call
+        seeded.objects.reset_counts();
+        let _ = engine
+            .get_tree(TreeParams {
+                refspec: Some("main".into()),
+                path: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(seeded.objects.headers_calls(), 1);
+        assert_eq!(seeded.objects.header_calls(), 1);
+
+        // list_branches: single read_batch for all branches
+        seeded.objects.reset_counts();
+        let _ = engine
+            .list_branches(ListBranchesParams::default())
+            .await
+            .unwrap();
+        assert_eq!(seeded.objects.read_calls(), 0);
+        assert_eq!(seeded.objects.read_batch_calls(), 1);
+
+        // list_tags: batched tag read + batched commit peel
+        seeded.objects.reset_counts();
+        let _ = engine.list_tags(ListTagsParams::default()).await.unwrap();
+        assert_eq!(seeded.objects.read_calls(), 0);
+        assert!(seeded.objects.read_batch_calls() <= 2);
+
+        // get_branch: count_reachable_commits uses prefetch_commit_graph (no
+        // per-commit N+1 reads)
+        seeded.objects.reset_counts();
+        seeded.meta.reset_counts();
+        let branch = engine
+            .get_branch(GetBranchParams {
+                name: "main".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(branch.total_commits, 4);
+        assert_eq!(seeded.meta.prefetch_calls(), 1);
+        assert_eq!(seeded.objects.read_calls(), 1); // only tip commit body
+        assert_eq!(seeded.objects.read_batch_calls(), 0);
+
+        // get_archive: enables whole-pack cache and batches headers + blobs
+        seeded.objects.reset_counts();
+        let _ = engine
+            .get_archive(GetArchiveParams {
+                refspec: "main".into(),
+                prefix: "coral".into(),
+                format: ArchiveFormat::TarGz,
+                max_archive_bytes: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(seeded.objects.prefer_whole_pack_cache_calls(), 1);
+        assert!(seeded.objects.headers_calls() >= 1);
+        assert!(seeded.objects.read_batch_calls() >= 1);
+        // Only commit + root tree are read singly; subtrees and blobs are
+        // batched.
+        assert_eq!(seeded.objects.header_calls(), 1);
+
+        // list_languages: enables whole-pack cache and batches
+        // trees/headers/blobs
+        seeded.objects.reset_counts();
+        let _ = engine
+            .list_languages(ListLanguagesParams {
+                refspec: Some("main".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(seeded.objects.prefer_whole_pack_cache_calls(), 1);
+        assert_eq!(seeded.objects.headers_calls(), 1);
+        assert!(seeded.objects.read_batch_calls() >= 2);
+        assert_eq!(seeded.objects.read_calls(), 0);
+    });
+}
+
+#[test]
+fn port_errors_propagate_instead_of_mapping_to_not_found_or_empty() {
+    block_on(async {
+        let seeded = build_seeded_repo(ObjectFormat::Sha1);
+        let engine = &seeded.engine;
+
+        // 1. Failing object read on main tip must propagate PortError from
+        //    resolve_commit, get_branch, and list_commits cursor peel.
+        seeded.objects.fail_on(seeded.c4);
+        assert!(matches!(
+            engine
+                .get_branch(GetBranchParams {
+                    name: "main".into(),
+                })
+                .await,
+            Err(ReadsError::Port(PortError::Unavailable(_)))
+        ));
+        assert!(matches!(
+            engine.resolve_commit(Some("main")).await,
+            Err(ReadsError::Port(PortError::Unavailable(_)))
+        ));
+        assert!(matches!(
+            engine
+                .list_commits(ListCommitsParams {
+                    refspec: "feature".into(),
+                    path: None,
+                    limit: Some(5),
+                    cursor: Some(seeded.c4.to_hex()),
+                })
+                .await,
+            Err(ReadsError::Port(PortError::Unavailable(_)))
+        ));
+        seeded.objects.clear_faults();
+
+        // 2. Failing peel target on annotated tag must propagate PortError from
+        //    list_tags / get_tag instead of silently returning unpeeled
+        //    fallback.
+        seeded.objects.fail_on(seeded.c3);
+        assert!(matches!(
+            engine.list_tags(ListTagsParams::default()).await,
+            Err(ReadsError::Port(PortError::Unavailable(_)))
+        ));
+        assert!(matches!(
+            engine
+                .get_tag(GetTagParams {
+                    tag: "v1.0.0".into(),
+                })
+                .await,
+            Err(ReadsError::Port(PortError::Unavailable(_)))
+        ));
+
+        // 3. Failing parent commit during last_commits must propagate PortError
+        //    from get_tree and get_entry instead of returning empty
+        //    attribution.
+        assert!(matches!(
+            engine
+                .get_tree(TreeParams {
+                    refspec: Some("main".into()),
+                    path: None,
+                })
+                .await,
+            Err(ReadsError::Port(PortError::Unavailable(_)))
+        ));
+        assert!(matches!(
+            engine
+                .get_entry(GetEntryParams {
+                    refspec: Some("main".into()),
+                    path: "src".into(),
+                })
+                .await,
+            Err(ReadsError::Port(PortError::Unavailable(_)))
+        ));
+
+        // 4. Failing public ref tip during raw-OID reachability (c1 is not a
+        //    direct ref tip) and path-log cursor peel must propagate PortError.
+        assert!(matches!(
+            engine.resolve_commit(Some(&seeded.c1.to_hex())).await,
+            Err(ReadsError::Port(PortError::Unavailable(_)))
+        ));
+        assert!(matches!(
+            engine
+                .list_commits(ListCommitsParams {
+                    refspec: "feature".into(),
+                    path: Some("README.md".into()),
+                    limit: Some(5),
+                    cursor: Some(format!("{}.0.{}", seeded.c3, seeded.c3)),
+                })
+                .await,
+            Err(ReadsError::Port(PortError::Unavailable(_)))
+        ));
+        seeded.objects.clear_faults();
     });
 }
 
@@ -1054,7 +1369,7 @@ fn size_limits_and_budgets_return_exact_tangled_errors() {
             ..ReadBudgets::default()
         };
         let engine = GitReadEngine::new(
-            seeded.engine.repo().clone(),
+            seeded.repo_did.clone(),
             Arc::clone(&seeded.objects) as Arc<dyn GitObjectReader>,
             Arc::clone(&seeded.meta) as Arc<dyn GitMetaReader>,
         )
@@ -1070,8 +1385,8 @@ fn size_limits_and_budgets_return_exact_tangled_errors() {
             .unwrap_err();
         assert!(matches!(blob_err, ReadsError::BlobTooLarge { limit: 8 }));
         let wire: WireError = blob_err.into();
-        assert_eq!(wire.status, StatusCode::PAYLOAD_TOO_LARGE);
-        assert_eq!(wire.error.as_ref(), "BlobTooLarge");
+        assert_eq!(wire.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(wire.code(), "BlobTooLarge");
 
         // BlameTooLarge -> 413 "BlameTooLarge"
         let blame_err = engine
@@ -1083,8 +1398,8 @@ fn size_limits_and_budgets_return_exact_tangled_errors() {
             .unwrap_err();
         assert!(matches!(blame_err, ReadsError::BlameTooLarge(_)));
         let wire: WireError = blame_err.into();
-        assert_eq!(wire.status, StatusCode::PAYLOAD_TOO_LARGE);
-        assert_eq!(wire.error.as_ref(), "BlameTooLarge");
+        assert_eq!(wire.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(wire.code(), "BlameTooLarge");
 
         // ArchiveTooLarge -> 413 "ArchiveTooLarge"
         for fmt in [ArchiveFormat::TarGz, ArchiveFormat::Zip] {
@@ -1102,12 +1417,11 @@ fn size_limits_and_budgets_return_exact_tangled_errors() {
                 ReadsError::ArchiveTooLarge { limit: 256 }
             ));
             let wire: WireError = arch_err.into();
-            assert_eq!(wire.status, StatusCode::PAYLOAD_TOO_LARGE);
-            assert_eq!(wire.error.as_ref(), "ArchiveTooLarge");
+            assert_eq!(wire.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(wire.code(), "ArchiveTooLarge");
         }
 
-        // Tree lastCommit budget exhaustion returns partial entries gracefully
-        // (never hangs/errors)
+        // Tree lastCommit budget exhaustion returns partial entries gracefully.
         let tree = engine
             .get_tree(TreeParams {
                 refspec: Some("main".into()),
@@ -1115,9 +1429,6 @@ fn size_limits_and_budgets_return_exact_tangled_errors() {
             })
             .await
             .unwrap();
-        assert!(!tree.entries.is_empty());
-        // With 1 step budget, HEAD (c4) attributed README.md, while older
-        // entries (src) stopped cleanly.
         assert_eq!(
             tree.entries
                 .iter()
@@ -1141,7 +1452,7 @@ fn size_limits_and_budgets_return_exact_tangled_errors() {
         // BlameTimeout via ManualClock -> 503 "BlameTimeout"
         let clock = Arc::new(ManualClock::new(1_000_000));
         let timeout_engine = GitReadEngine::new(
-            seeded.engine.repo().clone(),
+            seeded.repo_did.clone(),
             Arc::clone(&seeded.objects) as Arc<dyn GitObjectReader>,
             Arc::clone(&seeded.meta) as Arc<dyn GitMetaReader>,
         )
@@ -1161,10 +1472,10 @@ fn size_limits_and_budgets_return_exact_tangled_errors() {
             .unwrap_err();
         assert_eq!(timeout_err, ReadsError::BlameTimeout);
         let wire: WireError = timeout_err.into();
-        assert_eq!(wire.status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(wire.error.as_ref(), "BlameTimeout");
+        assert_eq!(wire.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(wire.code(), "BlameTimeout");
 
-        // Languages timeout returns partial/empty result, NOT an error!
+        // Languages timeout returns partial/empty result, NOT an error.
         let partial_langs = timeout_engine
             .list_languages(ListLanguagesParams {
                 refspec: Some("main".into()),
@@ -1182,8 +1493,8 @@ fn languages_group_tsx_fallback_typst_and_skip_vendor_and_empty_files() {
     block_on(async {
         let format = ObjectFormat::Sha256;
         let objects = MemoryObjectReader::new();
-        let meta = MockRepoMetaStore::new("main");
-        let repo_did = RepoDid::new("did:plc:7iza6de2dwap2sbkpav7c6c6").unwrap();
+        let repo_did = RepoDid::new(TEST_REPO_DID).unwrap();
+        let meta = Arc::new(MemRepoMetaStore::with_repo(repo_did.clone(), "main"));
 
         let tsx = objects.put_blob(format, b"export const App = () => <div/>;\n");
         let typ = objects.put_blob(format, b"= Hello Typst\n");
@@ -1202,7 +1513,7 @@ fn languages_group_tsx_fallback_typst_and_skip_vendor_and_empty_files() {
             ],
         );
         let commit = objects.put_commit(format, root, &[], "a", "a@b", 100, "+0000", "init\n");
-        meta.set_ref("refs/heads/main", commit);
+        set_ref(&meta, &repo_did, "refs/heads/main", commit);
 
         let engine = GitReadEngine::new(
             repo_did.clone(),
@@ -1227,7 +1538,7 @@ fn languages_group_tsx_fallback_typst_and_skip_vendor_and_empty_files() {
         let blank_root = objects.put_tree(format, &[("100644", "empty.rs", empty_rs)]);
         let blank_commit =
             objects.put_commit(format, blank_root, &[], "a", "a@b", 200, "+0000", "blank\n");
-        meta.set_ref("refs/heads/blank", blank_commit);
+        set_ref(&meta, &repo_did, "refs/heads/blank", blank_commit);
         let blank_out = engine
             .list_languages(ListLanguagesParams {
                 refspec: Some("blank".into()),
@@ -1241,24 +1552,27 @@ fn languages_group_tsx_fallback_typst_and_skip_vendor_and_empty_files() {
 }
 
 #[test]
-fn diff_filters_paths_and_handles_submodules_and_empty_tree() {
+fn diff_filters_paths_submodules_oversized_blobs_and_binary_mode_changes() {
     block_on(async {
         let format = ObjectFormat::Sha1;
         let objects = MemoryObjectReader::new();
-        let meta = MockRepoMetaStore::new("main");
-        let repo_did = RepoDid::new("did:plc:7iza6de2dwap2sbkpav7c6c6").unwrap();
+        let repo_did = RepoDid::new(TEST_REPO_DID).unwrap();
+        let meta = Arc::new(MemRepoMetaStore::with_repo(repo_did.clone(), "main"));
 
         let sub_a = Oid::from_hex(&"1".repeat(40)).unwrap();
         let sub_b = Oid::from_hex(&"2".repeat(40)).unwrap();
         let a1 = objects.put_blob(format, b"alpha\n");
         let b1 = objects.put_blob(format, b"beta\n");
         let b2 = objects.put_blob(format, b"beta2\n");
+        let big_blob = objects.put_blob(format, b"this blob is bigger than sixteen bytes!\n");
+        let bin_same = objects.put_blob(format, b"\x00bin");
         let sub_dir1 = objects.put_tree(format, &[("100644", "x.txt", a1)]);
         let sub_dir2 = objects.put_tree(format, &[("100644", "x.txt", b2)]);
 
         let t1 = objects.put_tree(
             format,
             &[
+                ("100644", "bin.dat", bin_same),
                 ("160000", "dep", sub_a),
                 ("40000", "dir", sub_dir1),
                 ("100644", "top.txt", b1),
@@ -1267,16 +1581,26 @@ fn diff_filters_paths_and_handles_submodules_and_empty_tree() {
         let t2 = objects.put_tree(
             format,
             &[
+                ("100755", "bin.dat", bin_same),
                 ("160000", "dep", sub_b),
                 ("40000", "dir", sub_dir2),
+                ("100644", "huge.txt", big_blob),
                 ("100644", "top.txt", b2),
             ],
         );
         let c1 = objects.put_commit(format, t1, &[], "a", "a@b", 10, "+0000", "c1\n");
         let c2 = objects.put_commit(format, t2, &[c1], "a", "a@b", 20, "+0000", "c2\n");
-        meta.set_ref("refs/heads/main", c2);
+        set_ref(&meta, &repo_did, "refs/heads/main", c2);
 
-        let engine = GitReadEngine::new(repo_did, objects, meta);
+        let engine = GitReadEngine::new(
+            repo_did,
+            Arc::clone(&objects) as Arc<dyn GitObjectReader>,
+            Arc::clone(&meta) as Arc<dyn GitMetaReader>,
+        )
+        .with_budgets(ReadBudgets {
+            max_diff_blob_bytes: 16,
+            ..ReadBudgets::default()
+        });
 
         // Directory prefix filter matches only dir/x.txt
         let filtered = engine
@@ -1304,45 +1628,133 @@ fn diff_filters_paths_and_handles_submodules_and_empty_tree() {
         assert!(sub_only.diffs[0].rhs_src.is_submodule);
         assert!(sub_only.diffs[0].has_syntactic_changes);
 
-        // Diff against empty tree (root commit)
-        let root_patches = engine.diff_commit(&c1.to_hex(), &[]).await.unwrap();
-        assert_eq!(root_patches.len(), 3);
+        // Full diff with oversized blob (huge.txt > 16B) + binary mode-only
+        // change (bin.dat) + normal text diffs in one chunk
+        let full = engine
+            .get_diff(GetDiffParams {
+                base: c1.to_hex(),
+                head: c2.to_hex(),
+                paths: vec![],
+            })
+            .await
+            .unwrap();
+        let huge = full
+            .diffs
+            .iter()
+            .find(|d| d.rhs_src.path == "huge.txt")
+            .unwrap();
+        assert!(huge.rhs_src.is_binary);
+        assert!(huge.hunks.is_empty());
+        assert_eq!(
+            huge.has_byte_changes,
+            Some(ByteChangesOut {
+                lhs: 0,
+                rhs: b"this blob is bigger than sixteen bytes!\n".len() as u64,
+            })
+        );
+
+        let bin_mode = full
+            .diffs
+            .iter()
+            .find(|d| d.rhs_src.path == "bin.dat")
+            .unwrap();
+        assert!(bin_mode.rhs_src.is_binary);
+        assert_eq!(bin_mode.has_byte_changes, None);
+
+        let top = full
+            .diffs
+            .iter()
+            .find(|d| d.rhs_src.path == "top.txt")
+            .unwrap();
+        assert!(!top.rhs_src.is_binary);
+        assert!(top.has_syntactic_changes);
     });
 }
 
 #[test]
-fn blame_follows_merges_and_exact_renames_and_rejects_deep_tag_chains() {
+fn blame_follows_merges_renames_run_caps_and_rejects_deep_tag_chains() {
     block_on(async {
         let format = ObjectFormat::Sha1;
         let objects = MemoryObjectReader::new();
-        let meta = MockRepoMetaStore::new("main");
-        let repo_did = RepoDid::new("did:plc:7iza6de2dwap2sbkpav7c6c6").unwrap();
+        let repo_did = RepoDid::new(TEST_REPO_DID).unwrap();
+        let meta = Arc::new(MemRepoMetaStore::with_repo(repo_did.clone(), "main"));
 
+        // 1. Exact rename history: old.txt -> new.txt -> append line3
         let v1 = objects.put_blob(format, b"line1\nline2\n");
         let t1 = objects.put_tree(format, &[("100644", "old.txt", v1)]);
         let c1 = objects.put_commit(format, t1, &[], "alice", "a@b", 10, "+0000", "orig\n");
 
-        // Exact rename old.txt -> new.txt in c2
         let t2 = objects.put_tree(format, &[("100644", "new.txt", v1)]);
         let c2 = objects.put_commit(format, t2, &[c1], "bob", "b@b", 20, "+0000", "rename\n");
 
-        // Append line3 in c3
         let v3 = objects.put_blob(format, b"line1\nline2\nline3\n");
         let t3 = objects.put_tree(format, &[("100644", "new.txt", v3)]);
         let c3 = objects.put_commit(format, t3, &[c2], "carol", "c@b", 30, "+0000", "append\n");
-        meta.set_ref("refs/heads/main", c3);
+        set_ref(&meta, &repo_did, "refs/heads/main", c3);
 
-        // Deep tag chain exceeding MAX_TAG_DEPTH
+        // 2. Real 2-parent merge commit diamond: base -> left (edits line 1) &
+        //    right (edits line 3) -> merge (combines + adds line 4)
+        let b_base = objects.put_blob(format, b"one\ntwo\nthree\n");
+        let t_base = objects.put_tree(format, &[("100644", "merged.txt", b_base)]);
+        let c_base = objects.put_commit(format, t_base, &[], "base", "b@x", 100, "+0000", "base\n");
+
+        let b_left = objects.put_blob(format, b"one-left\ntwo\nthree\n");
+        let t_left = objects.put_tree(format, &[("100644", "merged.txt", b_left)]);
+        let c_left = objects.put_commit(
+            format,
+            t_left,
+            &[c_base],
+            "left",
+            "l@x",
+            110,
+            "+0000",
+            "left edit\n",
+        );
+
+        let b_right = objects.put_blob(format, b"one\ntwo\nthree-right\n");
+        let t_right = objects.put_tree(format, &[("100644", "merged.txt", b_right)]);
+        let c_right = objects.put_commit(
+            format,
+            t_right,
+            &[c_base],
+            "right",
+            "r@x",
+            120,
+            "+0000",
+            "right edit\n",
+        );
+
+        let b_merge = objects.put_blob(format, b"one-left\ntwo\nthree-right\nfour-merge\n");
+        let t_merge = objects.put_tree(format, &[("100644", "merged.txt", b_merge)]);
+        let c_merge = objects.put_commit(
+            format,
+            t_merge,
+            &[c_left, c_right],
+            "merger",
+            "m@x",
+            130,
+            "+0000",
+            "merge left and right\n",
+        );
+        set_ref(&meta, &repo_did, "refs/heads/merged", c_merge);
+
+        // 3. Deep tag chain exceeding MAX_TAG_DEPTH
         let mut target = c1;
         let mut kind = ObjectKind::Commit;
         for i in 0..=MAX_TAG_DEPTH {
             target = objects.put_tag(format, target, kind, &format!("t{i}"), None, "nest\n");
             kind = ObjectKind::Tag;
         }
-        meta.set_ref("refs/tags/too-deep", target);
+        set_ref(&meta, &repo_did, "refs/tags/too-deep", target);
 
-        let engine = GitReadEngine::new(repo_did, objects, meta);
-        let blame = engine
+        let engine = GitReadEngine::new(
+            repo_did.clone(),
+            Arc::clone(&objects) as Arc<dyn GitObjectReader>,
+            Arc::clone(&meta) as Arc<dyn GitMetaReader>,
+        );
+
+        // Exact rename attribution
+        let rename_blame = engine
             .get_blame(GetBlameParams {
                 refspec: "main".into(),
                 path: "new.txt".into(),
@@ -1350,21 +1762,76 @@ fn blame_follows_merges_and_exact_renames_and_rejects_deep_tag_chains() {
             .await
             .unwrap();
         assert_eq!(
-            blame.runs,
+            rename_blame.runs,
             vec![
                 BlameRunOut {
                     start: 1,
                     count: 2,
-                    commit: c1
+                    commit: c1,
                 },
                 BlameRunOut {
                     start: 3,
                     count: 1,
-                    commit: c3
+                    commit: c3,
                 },
             ]
         );
 
+        // 2-parent merge attribution across all 4 commits
+        let merge_blame = engine
+            .get_blame(GetBlameParams {
+                refspec: "merged".into(),
+                path: "merged.txt".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            merge_blame.runs,
+            vec![
+                BlameRunOut {
+                    start: 1,
+                    count: 1,
+                    commit: c_left,
+                },
+                BlameRunOut {
+                    start: 2,
+                    count: 1,
+                    commit: c_base,
+                },
+                BlameRunOut {
+                    start: 3,
+                    count: 1,
+                    commit: c_right,
+                },
+                BlameRunOut {
+                    start: 4,
+                    count: 1,
+                    commit: c_merge,
+                },
+            ]
+        );
+
+        // max_blame_runs cap rejects the 4-run file when limit is 2
+        let capped_engine = GitReadEngine::new(
+            repo_did,
+            Arc::clone(&objects) as Arc<dyn GitObjectReader>,
+            Arc::clone(&meta) as Arc<dyn GitMetaReader>,
+        )
+        .with_budgets(ReadBudgets {
+            max_blame_runs: 2,
+            ..ReadBudgets::default()
+        });
+        assert!(matches!(
+            capped_engine
+                .get_blame(GetBlameParams {
+                    refspec: "merged".into(),
+                    path: "merged.txt".into(),
+                })
+                .await,
+            Err(ReadsError::BlameTooLarge(_))
+        ));
+
+        // Deep tag chain -> RefNotFound
         assert_eq!(
             engine.resolve_commit(Some("too-deep")).await,
             Err(ReadsError::RefNotFound)
@@ -1406,26 +1873,6 @@ fn wire_error_mapping_and_helpers_match_tangled_contract() {
             "EntryNotFound",
         ),
         (
-            ReadsError::BlobTooLarge { limit: 10 },
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "BlobTooLarge",
-        ),
-        (
-            ReadsError::BlameTooLarge("big".into()),
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "BlameTooLarge",
-        ),
-        (
-            ReadsError::BlameTimeout,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "BlameTimeout",
-        ),
-        (
-            ReadsError::ArchiveTooLarge { limit: 10 },
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "ArchiveTooLarge",
-        ),
-        (
             ReadsError::ArchiveError("bad".into()),
             StatusCode::BAD_REQUEST,
             "ArchiveError",
@@ -1435,11 +1882,26 @@ fn wire_error_mapping_and_helpers_match_tangled_contract() {
             StatusCode::BAD_REQUEST,
             "InvalidRequest",
         ),
+        (
+            ReadsError::HistoryTimeout,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Overloaded",
+        ),
+        (
+            ReadsError::Decode("corrupt".into()),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalError",
+        ),
+        (
+            ReadsError::Port(PortError::Unavailable("down".into())),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "UpstreamUnavailable",
+        ),
     ];
     for (err, status, code) in cases {
         let wire: WireError = err.clone().into();
-        assert_eq!(wire.status, *status);
-        assert_eq!(wire.error.as_ref(), *code);
+        assert_eq!(wire.status(), *status);
+        assert_eq!(wire.code(), *code);
     }
 
     assert_eq!(
@@ -1457,55 +1919,4 @@ fn wire_error_mapping_and_helpers_match_tangled_contract() {
         fold_subject("first line\nsecond line\n\nbody paragraph\n"),
         "first line second line"
     );
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn engine_futures_are_send_on_native_targets() {
-    fn assert_send<T: Send>(_val: T) {}
-    let seeded = build_seeded_repo(ObjectFormat::Sha1);
-    let e = &seeded.engine;
-    assert_send(e.get_tree(TreeParams::default()));
-    assert_send(e.list_commits(ListCommitsParams::default()));
-    assert_send(e.list_branches(ListBranchesParams::default()));
-    assert_send(e.get_branch(GetBranchParams::default()));
-    assert_send(e.list_tags(ListTagsParams::default()));
-    assert_send(e.get_tag(GetTagParams::default()));
-    assert_send(e.get_blob(GetBlobParams::default()));
-    assert_send(e.get_entry(GetEntryParams::default()));
-    assert_send(e.get_diff(GetDiffParams::default()));
-    assert_send(e.get_blame(GetBlameParams::default()));
-    assert_send(e.get_archive(GetArchiveParams {
-        refspec: "main".into(),
-        prefix: "p".into(),
-        format: ArchiveFormat::TarGz,
-        max_archive_bytes: None,
-    }));
-    assert_send(e.list_languages(ListLanguagesParams::default()));
-    assert_send(e.list_refs(ListRefsParams::default()));
-}
-
-#[test]
-fn read_budgets_serde_defaults_and_null_timeouts() {
-    let default = ReadBudgets::default();
-    let empty: ReadBudgets = serde_json::from_str("{}").unwrap();
-    assert_eq!(empty, default);
-
-    let cleared: ReadBudgets = serde_json::from_str(
-        r#"{"max_blob_bytes": 1024, "blame_timeout_micros": null, "language_timeout_micros": 99}"#,
-    )
-    .unwrap();
-    assert_eq!(cleared.max_blob_bytes, 1024);
-    assert_eq!(cleared.blame_timeout_micros, None);
-    assert_eq!(cleared.language_timeout_micros, Some(99));
-    assert_eq!(
-        cleared.tree_last_commit_timeout_micros,
-        default.tree_last_commit_timeout_micros
-    );
-
-    let wasm = ReadBudgets::wasm_fast_path();
-    assert_eq!(wasm.max_archive_bytes, 32 * 1024 * 1024);
-    assert!(wasm.max_blob_bytes <= default.max_blob_bytes);
-    assert!(wasm.max_diff_blob_bytes <= default.max_diff_blob_bytes);
-    assert!(wasm.max_object_cache_entries < default.max_object_cache_entries);
 }

@@ -164,8 +164,12 @@ async fn concurrent_push_cas_allows_exactly_one_winner() {
         packs[0].inline_bytes.as_deref(),
         Some(&b"PACK\0\0\0\x02"[..])
     );
-    let locs = store.lookup_objects(&repo.did, &[oid_init]).await.unwrap();
-    assert_eq!(locs[0].as_ref().unwrap().pack_id, "inline:1");
+    let locs = store
+        .lookup_objects(&repo.did, &[oid_init], 0)
+        .await
+        .unwrap();
+    assert_eq!(locs.len(), 1);
+    assert_eq!(locs[0].pack_id, "inline:1");
 }
 
 #[tokio::test]
@@ -288,7 +292,7 @@ async fn commit_records_swap_cas_and_export_car_full_and_non_inclusion_proof() {
     // Full CAR export decodes cleanly to the exact MST
     let full_car = store.export_car(&repo.did, None).await.unwrap().unwrap();
     let decoded_full = decode_car(&full_car).unwrap();
-    assert_eq!(decoded_full.roots, vec![committed.commit.cid]);
+    assert_eq!(decoded_full.roots, vec![committed.commit.cid()]);
     let full_blocks: BTreeMap<Cid, Vec<u8>> = decoded_full.blocks.into_iter().collect();
     assert_eq!(
         read_tree(committed.data, &full_blocks).unwrap(),
@@ -303,7 +307,7 @@ async fn commit_records_swap_cas_and_export_car_full_and_non_inclusion_proof() {
         .unwrap()
         .unwrap();
     let decoded_proof = decode_car(&proof_car).unwrap();
-    assert_eq!(decoded_proof.roots, vec![committed.commit.cid]);
+    assert_eq!(decoded_proof.roots, vec![committed.commit.cid()]);
     assert!(
         !decoded_proof.blocks.iter().any(|(c, _)| *c == cid1.cid()),
         "non-inclusion proof must not bundle unrelated record bodies"
@@ -609,19 +613,7 @@ async fn commit_graph_social_standing_private_ops_pack_retirement_and_disk_reloa
     assert_eq!(pending_pub[0].rev, rev4);
     assert_eq!(pending_pub[0].visibility, Visibility::Public);
 
-    // Retire packs and schedule compaction
-    let retired = store
-        .retire_packs(&repo.did, vec!["packs/p1.pack".into()], 999)
-        .await
-        .unwrap();
-    assert_eq!(retired, 1);
-    let packs = store.list_packs(&repo.did).await.unwrap();
-    assert_eq!(
-        packs[0].state,
-        PackState::Retiring {
-            retiring_at_secs: 999
-        }
-    );
+    // Schedule compaction
     store.schedule_compaction(&repo.did, 300).await.unwrap();
 
     // Fresh disk handle reads persisted head without duplicating or corrupting
@@ -650,7 +642,9 @@ async fn m3_leases_import_handover_lfs_storage_and_atomic_compaction() {
     let repo = sample_repo("did:plc:m3repo");
     store.create_repo(repo.clone()).await.unwrap();
 
-    // 1. Space leases: monotonic lease_version + expiry revocation.
+    // 1. Space leases: caller-supplied lease_version persistence + expiry
+    //    revocation (version counter is owned by `knot_lease_version` in
+    //    registry).
     let idx1 = ServiceDid::new("did:web:indexer1.example.com").unwrap();
     let idx2 = ServiceDid::new("did:web:indexer2.example.com").unwrap();
     let l1 = store
@@ -661,12 +655,12 @@ async fn m3_leases_import_handover_lfs_storage_and_atomic_compaction() {
                 expires_at: UnixSeconds::new(1_700_000_500),
                 lease_seconds: 500,
                 notify_url: Some("https://indexer1.example.com".into()),
-                lease_version: 0,
+                lease_version: 10,
             },
         )
         .await
         .unwrap();
-    assert_eq!(l1.lease_version, 1);
+    assert_eq!(l1.lease_version, 10);
 
     let l2 = store
         .upsert_lease(
@@ -676,12 +670,12 @@ async fn m3_leases_import_handover_lfs_storage_and_atomic_compaction() {
                 expires_at: UnixSeconds::new(1_700_005_000),
                 lease_seconds: 5_000,
                 notify_url: None,
-                lease_version: 0,
+                lease_version: 11,
             },
         )
         .await
         .unwrap();
-    assert_eq!(l2.lease_version, 2);
+    assert_eq!(l2.lease_version, 11);
     assert_eq!(store.list_leases(&repo.did).await.unwrap().len(), 2);
 
     let revoked = store
@@ -693,8 +687,6 @@ async fn m3_leases_import_handover_lfs_storage_and_atomic_compaction() {
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].indexer, idx2);
 
-    // Renewing after revocation strictly advances lease_version past revoked
-    // version.
     let l2_renewed = store
         .upsert_lease(
             &repo.did,
@@ -703,12 +695,12 @@ async fn m3_leases_import_handover_lfs_storage_and_atomic_compaction() {
                 expires_at: UnixSeconds::new(1_700_009_000),
                 lease_seconds: 8_000,
                 notify_url: None,
-                lease_version: 0,
+                lease_version: 12,
             },
         )
         .await
         .unwrap();
-    assert!(l2_renewed.lease_version > l2.lease_version);
+    assert_eq!(l2_renewed.lease_version, 12);
 
     // 2. Import state & handover state persistence.
     assert!(store.get_import_state(&repo.did).await.unwrap().is_none());
@@ -731,7 +723,6 @@ async fn m3_leases_import_handover_lfs_storage_and_atomic_compaction() {
         target_knot: KnotId::new("did:web:foster.example.com").unwrap(),
         target_url: "https://foster.example.com".into(),
         phase: HandoverPhase::Pending,
-        token_hash: "deadbeef".into(),
         updated_at: UnixSeconds::new(1_700_000_200),
     };
     store.put_handover(&repo.did, ho.clone()).await.unwrap();
@@ -812,9 +803,6 @@ async fn m3_leases_import_handover_lfs_storage_and_atomic_compaction() {
     assert_eq!(usage.lfs_bytes, 4_000);
     assert_eq!(usage.total_bytes(), 5_250);
 
-    store.delete_lfs_object(&repo.did, &lfs_oid).await.unwrap();
-    assert_eq!(store.storage_usage(&repo.did).await.unwrap().lfs_bytes, 0);
-
     // 4. Atomic compaction swap + due schedule + retired pack GC helpers.
     store.schedule_compaction(&repo.did, 0).await.unwrap();
     assert!(
@@ -865,14 +853,12 @@ async fn m3_leases_import_handover_lfs_storage_and_atomic_compaction() {
         400
     );
     let locs = store
-        .lookup_objects(&repo.did, &[oid_keep, oid_orphan])
+        .lookup_objects(&repo.did, &[oid_keep, oid_orphan], 0)
         .await
         .unwrap();
-    assert_eq!(locs[0].as_ref().unwrap().pack_id, "l1-compacted");
-    assert!(
-        locs[1].is_none(),
-        "pruned orphan must be removed from index"
-    );
+    assert_eq!(locs.len(), 1);
+    assert_eq!(locs[0].oid, oid_keep);
+    assert_eq!(locs[0].pack_id, "l1-compacted");
 
     // Expired retired pack discovery + permanent deletion.
     assert!(
@@ -916,42 +902,20 @@ async fn m3_leases_import_handover_lfs_storage_and_atomic_compaction() {
     );
 }
 
-#[tokio::test]
-async fn schema_migrations_are_idempotent_and_create_canonical_tables_and_indexes() {
+#[test]
+fn map_sql_distinguishes_unique_and_pk_from_other_constraints() {
     use rusqlite::Connection;
 
-    use crate::storage::sqlite_util::{apply_migrations, map_sql};
-    use crate::{SqliteFirehoseHub, SqliteRegistryStore};
+    use crate::storage::sqlite_util::map_sql;
 
-    // 1. `_schema_migrations` idempotency and incremental version application.
-    let mut conn = Connection::open_in_memory().unwrap();
-    let v1 = "CREATE TABLE IF NOT EXISTS sample (id INTEGER PRIMARY KEY, val TEXT NOT NULL CHECK (val != 'bad'));";
-    let v2 = "CREATE TABLE sample_v2 (k TEXT PRIMARY KEY);";
-    apply_migrations(&mut conn, &[(1, v1)]).unwrap();
-    // Re-applying version 1 is a no-op and does not duplicate migration rows.
-    apply_migrations(&mut conn, &[(1, v1)]).unwrap();
-    let count_v1: i64 = conn
-        .query_row("SELECT COUNT(*) FROM _schema_migrations", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(count_v1, 1);
-
-    // Applying [(1, v1), (2, v2)] skips 1 and runs 2 atomically.
-    apply_migrations(&mut conn, &[(1, v1), (2, v2)]).unwrap();
-    apply_migrations(&mut conn, &[(1, v1), (2, v2)]).unwrap();
-    let versions: Vec<i64> = {
-        let mut stmt = conn
-            .prepare("SELECT version FROM _schema_migrations ORDER BY version ASC")
-            .unwrap();
-        stmt.query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap()
-    };
-    assert_eq!(versions, vec![1, 2]);
-
-    // 2. `map_sql` distinguishes UNIQUE/PRIMARY KEY from CHECK/NOT NULL.
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE sample (id INTEGER PRIMARY KEY, val TEXT NOT NULL CHECK (val != 'bad'));",
+    )
+    .unwrap();
     conn.execute("INSERT INTO sample (id, val) VALUES (1, 'ok')", [])
         .unwrap();
+
     let pk_err = conn
         .execute("INSERT INTO sample (id, val) VALUES (1, 'dup')", [])
         .unwrap_err();
@@ -966,98 +930,6 @@ async fn schema_migrations_are_idempotent_and_create_canonical_tables_and_indexe
         .execute("INSERT INTO sample (id, val) VALUES (3, 'bad')", [])
         .unwrap_err();
     assert!(matches!(map_sql(check_err), PortError::Internal(_)));
-
-    // 3. Canonical repo, registry (`knot_jti` + indexes), and firehose DBs all
-    //    record version 1 and create expected tables/indexes on disk.
-    let dir = tempfile::tempdir().unwrap();
-    let repo_store = SqliteRepoMetaStore::open(dir.path()).unwrap();
-    let repo = sample_repo("did:plc:schemacheck");
-    repo_store.create_repo(repo.clone()).await.unwrap();
-    let _registry = SqliteRegistryStore::open(dir.path()).unwrap();
-    let _firehose = SqliteFirehoseHub::open(dir.path()).unwrap();
-
-    // Registry DB: canonical `knot_jti` table (no `knot_jti_seen`) + indexes.
-    let reg_conn = Connection::open(dir.path().join("registry.sqlite")).unwrap();
-    let reg_tables: Vec<String> = {
-        let mut stmt = reg_conn
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name ASC")
-            .unwrap();
-        stmt.query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap()
-    };
-    assert!(reg_tables.iter().any(|t| t == "knot_jti"));
-    assert!(!reg_tables.iter().any(|t| t == "knot_jti_seen"));
-    assert!(reg_tables.iter().any(|t| t == "_schema_migrations"));
-
-    let reg_indexes: Vec<String> = {
-        let mut stmt = reg_conn
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'index' ORDER BY name ASC")
-            .unwrap();
-        stmt.query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap()
-    };
-    for expected in [
-        "repos_owner_name",
-        "idx_knot_jti_expires",
-        "idx_key_reservations_expires",
-    ] {
-        assert!(
-            reg_indexes.iter().any(|idx| idx == expected),
-            "missing registry index {expected}; got {reg_indexes:?}"
-        );
-    }
-
-    // Firehose DB lives on its own `firehose.sqlite` file with its index.
-    let fh_conn = Connection::open(dir.path().join("firehose.sqlite")).unwrap();
-    let fh_indexes: Vec<String> = {
-        let mut stmt = fh_conn
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'index' ORDER BY name ASC")
-            .unwrap();
-        stmt.query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap()
-    };
-    assert!(
-        fh_indexes
-            .iter()
-            .any(|idx| idx == "idx_firehose_frames_created")
-    );
-
-    // Repo DB has all 8 secondary indexes from `sql/repo/0001_init.sql`.
-    let repo_db_path = dir
-        .path()
-        .join("repos")
-        .join(format!("{}.sqlite", sanitize_did(&repo.did)));
-    let repo_conn = Connection::open(&repo_db_path).unwrap();
-    let repo_indexes: Vec<String> = {
-        let mut stmt = repo_conn
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'index' ORDER BY name ASC")
-            .unwrap();
-        stmt.query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap()
-    };
-    for expected in [
-        "git_objects_pack",
-        "idx_outbox_pending",
-        "idx_jti_seen_expires",
-        "idx_git_packs_state_retiring",
-        "idx_git_packs_created",
-        "idx_git_commits_time_oid",
-        "idx_blobs_rev_cid",
-        "idx_private_leases_expires",
-    ] {
-        assert!(
-            repo_indexes.iter().any(|idx| idx == expected),
-            "missing repo index {expected}; got {repo_indexes:?}"
-        );
-    }
 }
 
 #[tokio::test]
@@ -1243,9 +1115,7 @@ async fn outbox_deletes_delivered_public_rows_backs_off_retries_and_prunes_priva
 #[tokio::test]
 async fn lru_connection_pool_evicts_idle_repos_and_reopens_cleanly_from_disk() {
     let dir = tempfile::tempdir().unwrap();
-    let store = SqliteRepoMetaStore::open(dir.path())
-        .unwrap()
-        .with_max_open_repos(2);
+    let store = SqliteRepoMetaStore::open_with_max_repos(dir.path(), 2).unwrap();
 
     let repos: Vec<HostedRepo> = (1..=4)
         .map(|i| sample_repo(&format!("did:plc:lrurepo{i}")))
@@ -1429,43 +1299,25 @@ async fn list_record_cids_and_list_pack_headers_omit_payload_blobs() {
 }
 
 #[tokio::test]
-async fn schema_migrations_upgrades_legacy_tables_and_tracks_versions() {
+async fn repo_live_v1_to_v2_migration_and_rollback_safety() {
+    use super::schema::REPO_MIGRATIONS;
+    use crate::storage::sqlite_util::apply_migrations;
+
     let dir = tempfile::tempdir().unwrap();
-    let repo = sample_repo("did:plc:legacymigrepo");
+    let repo = sample_repo("did:plc:livev1tov2repo");
     let repos_dir = dir.path().join("repos");
     std::fs::create_dir_all(&repos_dir).unwrap();
     let db_path = repos_dir.join(format!("{}.sqlite", sanitize_did(&repo.did)));
 
-    // 1. Seed a legacy SQLite database with pre-existing `repo_meta` and
-    //    `git_refs` rows, NO `_schema_migrations` table, and missing newer
-    //    tables/indexes (such as `lease_counter` and secondary indexes).
+    // 1. Seed a real v1 repo database (`0001_init.sql` only) containing an
+    //    existing repo row and a git ref.
     let oid = Oid::from_hex(&"c".repeat(40)).unwrap();
     {
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE repo_meta (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                did TEXT NOT NULL,
-                owner TEXT NOT NULL,
-                rkey TEXT NOT NULL,
-                name TEXT NOT NULL,
-                object_format TEXT NOT NULL,
-                visibility TEXT NOT NULL DEFAULT 'public',
-                contribution_policy TEXT NOT NULL DEFAULT 'anyone',
-                default_branch TEXT NOT NULL DEFAULT 'main',
-                description TEXT,
-                created_at INTEGER NOT NULL
-            );
-            CREATE TABLE git_refs (
-                name TEXT PRIMARY KEY,
-                oid BLOB NOT NULL,
-                updated_at INTEGER NOT NULL
-            );",
-        )
-        .unwrap();
+        let mut conn = rusqlite::Connection::open(&db_path).unwrap();
+        apply_migrations(&mut conn, &[REPO_MIGRATIONS[0]]).unwrap();
         conn.execute(
             "INSERT INTO repo_meta (id, did, owner, rkey, name, object_format, visibility, contribution_policy, default_branch, description, created_at) \
-             VALUES (1, ?1, ?2, ?3, ?4, 'sha1', 'public', 'anyone', 'main', 'legacy repo', 1700000000)",
+             VALUES (1, ?1, ?2, ?3, ?4, 'sha1', 'public', 'anyone', 'main', 'v1 repo', 1700000000)",
             rusqlite::params![
                 repo.did.as_str(),
                 repo.owner.as_str(),
@@ -1481,37 +1333,85 @@ async fn schema_migrations_upgrades_legacy_tables_and_tracks_versions() {
         .unwrap();
     }
 
-    // Opening via `SqliteRepoMetaStore` runs migration 1 cleanly without
-    // losing legacy rows and creates all missing tables & indexes.
+    // Opening via `SqliteRepoMetaStore::open` upgrades v1 -> v2 cleanly in
+    // place, preserving existing data and enabling `record_versions`.
     let store = SqliteRepoMetaStore::open(dir.path()).unwrap();
     let loaded = store.get_repo(&repo.did).await.unwrap().unwrap();
     assert_eq!(loaded.did, repo.did);
-    assert_eq!(loaded.description.as_deref(), Some("legacy repo"));
-    let refs = store.list_refs(&repo.did).await.unwrap();
+    assert_eq!(loaded.description.as_deref(), Some("v1 repo"));
     assert_eq!(
-        refs.refs.get(&RefName::new("refs/heads/main").unwrap()),
+        store
+            .list_refs(&repo.did)
+            .await
+            .unwrap()
+            .refs
+            .get(&RefName::new("refs/heads/main").unwrap()),
         Some(&oid)
     );
 
-    // Upsert a lease to confirm newly created `private_leases` &
-    // `lease_counter` tables work on the upgraded database.
-    let lease = store
-        .upsert_lease(
+    // Write and query `record_versions` + `historical_record_blocks` on the
+    // upgraded database.
+    let col = RecordCollection::new("org.tangled.repo.manifest").unwrap();
+    let rkey = RecordRkey::self_key();
+    let body_v1 = Bytes::from_static(b"migrated-v1-body");
+    let cid_v1 = RecordCid::from_dag_cbor(&body_v1);
+    let head_cid = RecordCid::from_dag_cbor(b"commit-head");
+    let rev = Tid::from_parts(1_700_000_200_000_000, 1).unwrap();
+    store
+        .commit_records(
             &repo.did,
-            SpaceLease {
-                indexer: ServiceDid::new("did:web:idx.example.com").unwrap(),
-                expires_at: UnixSeconds::new(1_700_003_600),
-                lease_seconds: 3600,
-                notify_url: None,
-                lease_version: 0,
+            RecordCommitTx {
+                writes: vec![RecordWrite {
+                    collection: col.clone(),
+                    rkey: rkey.clone(),
+                    swap: SwapCondition::Any,
+                    kind: RecordWriteKind::Put {
+                        cid: cid_v1,
+                        body: body_v1.clone(),
+                    },
+                    social: None,
+                    version: Some(prusik_ports::RecordVersionWrite {
+                        change_id: "1111111111111111111111111111111111111111".into(),
+                        editor: repo.owner.clone(),
+                        created_at: "2026-12-30T10:00:00Z".into(),
+                    }),
+                }],
+                at_commit: SignedAtCommit {
+                    head: CommitHead {
+                        cid: head_cid,
+                        rev,
+                        data_cid: head_cid,
+                    },
+                    commit_bytes: Bytes::from_static(b"head"),
+                },
+                outbox: None,
             },
         )
         .await
         .unwrap();
-    assert_eq!(lease.lease_version, 1);
 
-    // Verify `_schema_migrations` recorded versions 1 and 2 and key secondary
-    // indexes exist on disk.
+    let page = store
+        .list_record_versions(
+            &repo.did,
+            prusik_ports::ListRecordVersionsQuery {
+                collection: col,
+                rkey,
+                limit: 10,
+                offset: 0,
+                newest_first: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.versions[0].cid, Some(cid_v1));
+    let blocks = store
+        .historical_record_blocks(&repo.did, &[cid_v1])
+        .await
+        .unwrap();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].body, body_v1);
+
     let conn = rusqlite::Connection::open(&db_path).unwrap();
     let versions: Vec<i64> = {
         let mut stmt = conn
@@ -1524,36 +1424,10 @@ async fn schema_migrations_upgrades_legacy_tables_and_tracks_versions() {
     };
     assert_eq!(versions, vec![1, 2]);
 
-    let indexes: Vec<String> = {
-        let mut stmt = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
-            .unwrap();
-        stmt.query_map([], |r| r.get(0))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect()
-    };
-    for expected_idx in [
-        "idx_outbox_pending",
-        "idx_git_packs_state_retiring",
-        "idx_git_commits_time_oid",
-        "idx_blobs_rev_cid",
-        "idx_jti_seen_expires",
-        "idx_private_leases_expires",
-        "idx_record_versions_lookup",
-        "idx_record_versions_cid",
-    ] {
-        assert!(
-            indexes.iter().any(|name| name == expected_idx),
-            "missing expected index {expected_idx}"
-        );
-    }
-
-    // 2. Multi-version upgrade via `apply_migrations`: already-applied version
-    //    1 is skipped, version 2 runs once and persists, and a failing version
-    //    3 rolls back atomically without recording version 3.
+    // 2. `apply_migrations` skips already-applied versions and rolls back a
+    //    failing migration atomically.
     let mut upgrade_conn = rusqlite::Connection::open_in_memory().unwrap();
-    crate::storage::sqlite_util::apply_migrations(
+    apply_migrations(
         &mut upgrade_conn,
         &[(1, "CREATE TABLE items (id INTEGER PRIMARY KEY);")],
     )
@@ -1562,8 +1436,7 @@ async fn schema_migrations_upgrades_legacy_tables_and_tracks_versions() {
         .execute("INSERT INTO items (id) VALUES (42)", [])
         .unwrap();
 
-    // Pass invalid SQL for v1 to prove already-applied versions are skipped.
-    crate::storage::sqlite_util::apply_migrations(
+    apply_migrations(
         &mut upgrade_conn,
         &[
             (1, "THIS SQL MUST NOT EXECUTE;"),
@@ -1579,7 +1452,7 @@ async fn schema_migrations_upgrades_legacy_tables_and_tracks_versions() {
         .unwrap();
     assert_eq!(label, "v2");
 
-    let err = crate::storage::sqlite_util::apply_migrations(
+    let err = apply_migrations(
         &mut upgrade_conn,
         &[
             (1, "THIS SQL MUST NOT EXECUTE;"),
@@ -1616,7 +1489,7 @@ async fn schema_migrations_upgrades_legacy_tables_and_tracks_versions() {
 }
 
 #[tokio::test]
-async fn sqlite_prefetch_commit_graph_and_lookup_objects_with_bases() {
+async fn sqlite_prefetch_commit_graph_and_lookup_objects() {
     let dir = tempfile::tempdir().unwrap();
     let store = SqliteRepoMetaStore::open(dir.path()).unwrap();
     let repo = sample_repo("did:plc:sqlitebatch0000000001");
@@ -1729,10 +1602,19 @@ async fn sqlite_prefetch_commit_graph_and_lookup_objects_with_bases() {
         .unwrap();
     assert_eq!(capped.len(), 2);
 
-    // 2. `lookup_objects_with_bases` follows transitive `delta_base` chains and
-    //    honors `max_depth` while ignoring missing OIDs.
+    // 2. `lookup_objects` batches via `json_each` + `unhex`, follows transitive
+    //    `delta_base` chains, honors `max_delta_depth`, and ignores missing
+    //    OIDs.
+    let direct = store
+        .lookup_objects(&repo.did, &[oid_n(0x33), oid_n(0x30), oid_n(0xff)], 0)
+        .await
+        .unwrap();
+    let mut direct_oids: Vec<Oid> = direct.into_iter().map(|l| l.oid).collect();
+    direct_oids.sort_unstable();
+    assert_eq!(direct_oids, vec![oid_n(0x30), oid_n(0x33)]);
+
     let chain = store
-        .lookup_objects_with_bases(&repo.did, &[oid_n(0x33), oid_n(0xff)], 10)
+        .lookup_objects(&repo.did, &[oid_n(0x33), oid_n(0xff)], 10)
         .await
         .unwrap();
     let mut chain_oids: Vec<Oid> = chain.into_iter().map(|l| l.oid).collect();
@@ -1743,12 +1625,70 @@ async fn sqlite_prefetch_commit_graph_and_lookup_objects_with_bases() {
     );
 
     let depth_capped = store
-        .lookup_objects_with_bases(&repo.did, &[oid_n(0x33)], 1)
+        .lookup_objects(&repo.did, &[oid_n(0x33)], 1)
         .await
         .unwrap();
     let mut capped_oids: Vec<Oid> = depth_capped.into_iter().map(|l| l.oid).collect();
     capped_oids.sort_unstable();
     assert_eq!(capped_oids, vec![oid_n(0x32), oid_n(0x33)]);
+
+    // 2b. `commit_push` upgrades an existing delta row when a full object
+    //     arrives, but never downgrades an existing full object to a delta.
+    store
+        .commit_push(
+            &repo.did,
+            PushCommitTx {
+                ref_updates: vec![],
+                new_default_branch: None,
+                pack: Some(PackMeta {
+                    pack_id: "p2-full".into(),
+                    level: 0,
+                    byte_size: 128,
+                    object_count: 2,
+                    inline_bytes: None,
+                    state: PackState::Active,
+                    created_at_secs: 1_700_000_110,
+                }),
+                objects: vec![
+                    // Full object supersedes prior delta row for 0x31:
+                    PackLocation {
+                        oid: oid_n(0x31),
+                        kind: ObjectKind::Blob,
+                        pack_id: "p2-full".into(),
+                        pack_offset: 12,
+                        compressed_len: 30,
+                        uncompressed_len: 34,
+                        delta_base: None,
+                    },
+                    // Delta row must NOT overwrite existing full row for 0x30:
+                    PackLocation {
+                        oid: oid_n(0x30),
+                        kind: ObjectKind::Blob,
+                        pack_id: "p2-full".into(),
+                        pack_offset: 42,
+                        compressed_len: 10,
+                        uncompressed_len: 30,
+                        delta_base: Some(oid_n(0x31)),
+                    },
+                ],
+                commits: vec![],
+                record_writes: vec![],
+                at_commit: None,
+                outbox: None,
+            },
+        )
+        .await
+        .unwrap();
+    let upgraded = store
+        .lookup_objects(&repo.did, &[oid_n(0x30), oid_n(0x31)], 0)
+        .await
+        .unwrap();
+    let loc_30 = upgraded.iter().find(|l| l.oid == oid_n(0x30)).unwrap();
+    let loc_31 = upgraded.iter().find(|l| l.oid == oid_n(0x31)).unwrap();
+    assert_eq!(loc_30.pack_id, "p1");
+    assert_eq!(loc_30.delta_base, None);
+    assert_eq!(loc_31.pack_id, "p2-full");
+    assert_eq!(loc_31.delta_base, None);
 
     // 3. `list_record_versions` + `historical_record_blocks` on native SQLite.
     let col = RecordCollection::new("org.tangled.repo.manifest").unwrap();

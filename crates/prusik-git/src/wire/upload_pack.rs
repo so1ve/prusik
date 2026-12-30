@@ -4,7 +4,9 @@ use std::fmt::Write;
 use prusik_ports::RefSnapshot;
 use prusik_types::{ObjectFormat, ObjectKind, Oid, RefName};
 
-use super::{parse_typed_oid, sanitize_report_text, sanitize_truncated, trim_lf};
+use super::{
+    parse_object_format_cap, parse_typed_oid, sanitize_report_text, sanitize_truncated, trim_lf,
+};
 use crate::error::GitError;
 use crate::filter::FetchFilter;
 use crate::pkt::{self, PktLine, SidebandChannel};
@@ -165,16 +167,7 @@ fn parse_v2_request(
         } else if let Some(val) = line.strip_prefix("agent=") {
             agent = Some(val.to_string());
         } else if let Some(val) = line.strip_prefix("object-format=") {
-            let fmt = ObjectFormat::from_capability(val).ok_or_else(|| {
-                GitError::Protocol(format!("unknown object-format capability: {val}"))
-            })?;
-            if fmt != expected_format {
-                return Err(GitError::UnsupportedObjectFormat {
-                    expected: expected_format,
-                    actual: fmt,
-                });
-            }
-            object_format = Some(fmt);
+            object_format = Some(parse_object_format_cap(val, expected_format)?);
         }
     }
 
@@ -220,10 +213,6 @@ fn parse_v2_request(
                 );
                 if let Some(hex) = line.strip_prefix("want ") {
                     req.wants.push(parse_typed_oid(hex, expected_format)?);
-                } else if let Some(hex) = line.strip_prefix("have ") {
-                    req.haves.push(parse_typed_oid(hex, expected_format)?);
-                } else if line == "done" {
-                    req.done = true;
                 } else if line == "wait-for-done" {
                     req.wait_for_done = true;
                 } else if line == "ofs-delta" {
@@ -236,33 +225,16 @@ fn parse_v2_request(
                     req.sideband_all = true;
                 } else if line == "include-tag" {
                     req.include_tag = true;
-                } else if let Some(spec) = line.strip_prefix("filter ") {
-                    if seen_filter {
-                        return Err(GitError::Protocol(
-                            "multiple filter arguments in fetch request".into(),
-                        ));
-                    }
-                    seen_filter = true;
-                    req.filter = FetchFilter::parse(spec)?;
-                } else if let Some(hex) = line.strip_prefix("shallow ") {
-                    req.shallow.push(parse_typed_oid(hex, expected_format)?);
-                } else if let Some(depth) = line.strip_prefix("deepen ") {
-                    let n: u32 = depth.parse().map_err(|_| {
-                        GitError::Protocol(format!("invalid deepen value: {depth}"))
-                    })?;
-                    if n == 0 {
-                        return Err(GitError::Protocol("deepen depth must be positive".into()));
-                    }
-                    req.deepen.depth = Some(n);
-                } else if line == "deepen-relative" {
-                    req.deepen.relative = true;
-                } else if let Some(ts) = line.strip_prefix("deepen-since ") {
-                    let secs: i64 = ts.parse().map_err(|_| {
-                        GitError::Protocol(format!("invalid deepen-since value: {ts}"))
-                    })?;
-                    req.deepen.since = Some(secs);
-                } else if let Some(not_ref) = line.strip_prefix("deepen-not ") {
-                    req.deepen.not.push(not_ref.to_string());
+                } else if try_parse_common_fetch_arg(
+                    line,
+                    expected_format,
+                    &mut req.haves,
+                    &mut req.done,
+                    &mut req.filter,
+                    &mut seen_filter,
+                    &mut req.shallow,
+                    &mut req.deepen,
+                )? {
                 } else if line.starts_with("want-ref ") || line.starts_with("packfile-uris ") {
                     return Err(GitError::Protocol(format!(
                         "unsupported fetch argument: {line}"
@@ -348,16 +320,8 @@ fn parse_v1_upload_pack(
                         "filter" => req.caps.filter = true,
                         other => {
                             if let Some(val) = other.strip_prefix("object-format=") {
-                                let fmt = ObjectFormat::from_capability(val).ok_or_else(|| {
-                                    GitError::Protocol(format!("unknown object-format: {val}"))
-                                })?;
-                                if fmt != expected_format {
-                                    return Err(GitError::UnsupportedObjectFormat {
-                                        expected: expected_format,
-                                        actual: fmt,
-                                    });
-                                }
-                                req.caps.object_format = Some(fmt);
+                                req.caps.object_format =
+                                    Some(parse_object_format_cap(val, expected_format)?);
                             } else if let Some(val) = other.strip_prefix("agent=") {
                                 req.caps.agent = Some(val.to_string());
                             }
@@ -367,37 +331,16 @@ fn parse_v1_upload_pack(
             } else {
                 req.wants.push(parse_typed_oid(rest, expected_format)?);
             }
-        } else if let Some(hex) = line.strip_prefix("have ") {
-            req.haves.push(parse_typed_oid(hex, expected_format)?);
-        } else if line == "done" {
-            req.done = true;
-        } else if let Some(spec) = line.strip_prefix("filter ") {
-            if seen_filter {
-                return Err(GitError::Protocol(
-                    "multiple filter lines in upload-pack request".into(),
-                ));
-            }
-            seen_filter = true;
-            req.filter = FetchFilter::parse(spec)?;
-        } else if let Some(hex) = line.strip_prefix("shallow ") {
-            req.shallow.push(parse_typed_oid(hex, expected_format)?);
-        } else if let Some(depth) = line.strip_prefix("deepen ") {
-            let n: u32 = depth
-                .parse()
-                .map_err(|_| GitError::Protocol(format!("invalid deepen value: {depth}")))?;
-            if n == 0 {
-                return Err(GitError::Protocol("deepen depth must be positive".into()));
-            }
-            req.deepen.depth = Some(n);
-        } else if line == "deepen-relative" {
-            req.deepen.relative = true;
-        } else if let Some(ts) = line.strip_prefix("deepen-since ") {
-            let secs: i64 = ts
-                .parse()
-                .map_err(|_| GitError::Protocol(format!("invalid deepen-since value: {ts}")))?;
-            req.deepen.since = Some(secs);
-        } else if let Some(not_ref) = line.strip_prefix("deepen-not ") {
-            req.deepen.not.push(not_ref.to_string());
+        } else if try_parse_common_fetch_arg(
+            line,
+            expected_format,
+            &mut req.haves,
+            &mut req.done,
+            &mut req.filter,
+            &mut seen_filter,
+            &mut req.shallow,
+            &mut req.deepen,
+        )? {
         } else {
             return Err(GitError::Protocol(format!(
                 "unknown v1 upload-pack line: {line}"
@@ -405,6 +348,54 @@ fn parse_v1_upload_pack(
         }
     }
     Ok(req)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_parse_common_fetch_arg(
+    line: &str,
+    expected_format: ObjectFormat,
+    haves: &mut Vec<Oid>,
+    done: &mut bool,
+    filter: &mut FetchFilter,
+    seen_filter: &mut bool,
+    shallow: &mut Vec<Oid>,
+    deepen: &mut DeepenSpec,
+) -> Result<bool, GitError> {
+    if let Some(hex) = line.strip_prefix("have ") {
+        haves.push(parse_typed_oid(hex, expected_format)?);
+    } else if line == "done" {
+        *done = true;
+    } else if let Some(spec) = line.strip_prefix("filter ") {
+        if *seen_filter {
+            return Err(GitError::Protocol(
+                "multiple filter arguments in upload-pack request".into(),
+            ));
+        }
+        *seen_filter = true;
+        *filter = FetchFilter::parse(spec)?;
+    } else if let Some(hex) = line.strip_prefix("shallow ") {
+        shallow.push(parse_typed_oid(hex, expected_format)?);
+    } else if let Some(depth) = line.strip_prefix("deepen ") {
+        let n: u32 = depth
+            .parse()
+            .map_err(|_| GitError::Protocol(format!("invalid deepen value: {depth}")))?;
+        if n == 0 {
+            return Err(GitError::Protocol("deepen depth must be positive".into()));
+        }
+        deepen.depth = Some(n);
+    } else if line == "deepen-relative" {
+        deepen.relative = true;
+    } else if let Some(ts) = line.strip_prefix("deepen-since ") {
+        let secs: i64 = ts
+            .parse()
+            .map_err(|_| GitError::Protocol(format!("invalid deepen-since value: {ts}")))?;
+        deepen.since = Some(secs);
+    } else if let Some(not_ref) = line.strip_prefix("deepen-not ") {
+        deepen.not.push(not_ref.to_string());
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Formats a protocol v2 `ls-refs` response.

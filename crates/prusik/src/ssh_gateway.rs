@@ -4,19 +4,20 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::Args;
+use prusik_ports::{Clock, HttpClient};
 use prusik_ssh::{
-    HostKeySource, HttpSshBackend, SshBackend, SshServerConfig, TrustedProxies,
-    load_or_generate_host_key, serve as serve_ssh,
+    HttpSshBackend, SshBackend, SshServerConfig, TrustedProxies, load_or_generate_host_key,
+    serve as serve_ssh,
 };
 use tokio::net::TcpListener;
-use tokio::sync::watch;
 use url::Url;
 
+use crate::cli::{SshHostArgs, run_dual_listeners, run_until_shutdown};
 use crate::http_proxy::serve_http_proxy;
+use crate::{HttpLimits, ReqwestHttpClient, SystemClock};
 
 /// Arguments for `prusik ssh-gateway`.
 #[derive(Debug, Clone, Args)]
@@ -25,14 +26,8 @@ pub struct SshGatewayArgs {
     #[arg(long, env = "PRUSIK_SSH_LISTEN", default_value = "0.0.0.0:2222")]
     pub ssh_listen: SocketAddr,
 
-    /// OpenSSH/PEM-encoded SSH host private key string.
-    #[arg(long, env = "PRUSIK_SSH_HOST_KEY_PEM", hide_env_values = true)]
-    pub ssh_host_key_pem: Option<String>,
-
-    /// Path to an SSH host private key file (auto-generates a `0600` Ed25519
-    /// key if missing).
-    #[arg(long, env = "PRUSIK_SSH_HOST_KEY_FILE")]
-    pub ssh_host_key_file: Option<PathBuf>,
+    #[command(flatten)]
+    pub ssh_host: SshHostArgs,
 
     /// Upstream Knot base URL (e.g.
     /// `https://prusik-knot.<subdomain>.workers.dev` or
@@ -49,11 +44,6 @@ pub struct SshGatewayArgs {
     #[arg(long, env = "PRUSIK_PLC_URL", default_value = "https://plc.directory")]
     pub plc_url: Url,
 
-    /// Comma-separated list of trusted proxy IPs/CIDRs permitted to send PROXY
-    /// protocol v1 headers on SSH connections.
-    #[arg(long, env = "PRUSIK_SSH_PROXY_PROTOCOL_FROM", value_delimiter = ',')]
-    pub ssh_proxy_protocol_from: Vec<String>,
-
     /// Optional address and port for the Topology B HTTP+WebSocket reverse
     /// proxy (e.g. `0.0.0.0:8080`).
     #[arg(long, env = "PRUSIK_HTTP_PROXY_LISTEN")]
@@ -69,30 +59,14 @@ pub struct SshGatewayArgs {
     pub log_json: bool,
 }
 
-/// Resolves the SSH host key source for `prusik ssh-gateway` (`PEM` > `File` >
-/// `Ephemeral`).
-pub fn resolve_host_key_source(args: &SshGatewayArgs) -> HostKeySource {
-    if let Some(pem) = args
-        .ssh_host_key_pem
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        return HostKeySource::Pem(pem.to_owned());
-    }
-    if let Some(path) = &args.ssh_host_key_file {
-        return HostKeySource::File(path.clone());
-    }
-    HostKeySource::Ephemeral
-}
-
 /// Runs the stateless SSH gateway (and optional Topology B HTTP+WebSocket
 /// reverse proxy) until `shutdown` resolves.
 pub async fn run<F>(args: SshGatewayArgs, shutdown: F) -> Result<(), String>
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let proxies = TrustedProxies::parse_entries(&args.ssh_proxy_protocol_from)?;
-    let host_key_source = resolve_host_key_source(&args);
+    let proxies = TrustedProxies::parse_entries(&args.ssh_host.ssh_proxy_protocol_from)?;
+    let host_key_source = args.ssh_host.resolve_host_key_source(None);
     let (host_key, key_source) =
         load_or_generate_host_key(&host_key_source).map_err(|err| err.to_string())?;
     if key_source == "ephemeral" {
@@ -101,11 +75,16 @@ where
         );
     }
 
+    let identity_http: Arc<dyn HttpClient> =
+        Arc::new(ReqwestHttpClient::new(HttpLimits::default()).map_err(|err| err.to_string())?);
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let backend: Arc<dyn SshBackend> = Arc::new(
         HttpSshBackend::new(
             args.upstream_url.clone(),
             args.ssh_gateway_secret.clone(),
             args.plc_url.clone(),
+            identity_http,
+            clock,
         )
         .map_err(|err| err.to_string())?,
     );
@@ -144,44 +123,31 @@ where
         "prusik ssh-gateway listening"
     );
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let signal_tx = shutdown_tx.clone();
-    let signal_task = tokio::spawn(async move {
-        shutdown.await;
-        let _ = signal_tx.send(true);
-    });
-
     let ssh_cfg = SshServerConfig::new(host_key).with_proxy_protocol_from(proxies);
 
-    let res = match http_proxy_target {
+    match http_proxy_target {
         Some((http_listener, _, http_upstream)) => {
-            let ssh_shutdown = shutdown_rx.clone();
-            let http_shutdown = shutdown_rx;
-            let ssh_tx = shutdown_tx.clone();
-            let http_tx = shutdown_tx;
-
-            let ssh_fut = async move {
-                let r = serve_ssh(ssh_listener, backend, ssh_cfg, ssh_shutdown)
-                    .await
-                    .map_err(|err| format!("SSH server exited with error: {err}"));
-                let _ = ssh_tx.send(true);
-                r
-            };
-            let http_fut = async move {
-                let r = serve_http_proxy(http_listener, http_upstream, http_shutdown).await;
-                let _ = http_tx.send(true);
-                r
-            };
-            let (ssh_res, http_res) = tokio::join!(ssh_fut, http_fut);
-            ssh_res.and(http_res)
+            run_dual_listeners(
+                shutdown,
+                |token| async move {
+                    serve_ssh(ssh_listener, backend, ssh_cfg, token)
+                        .await
+                        .map_err(|err| format!("SSH server exited with error: {err}"))
+                },
+                |token| serve_http_proxy(http_listener, http_upstream, token),
+            )
+            .await?;
         }
-        None => serve_ssh(ssh_listener, backend, ssh_cfg, shutdown_rx)
-            .await
-            .map_err(|err| format!("SSH server exited with error: {err}")),
-    };
+        None => {
+            run_until_shutdown(shutdown, |token| async move {
+                serve_ssh(ssh_listener, backend, ssh_cfg, token)
+                    .await
+                    .map_err(|err| format!("SSH server exited with error: {err}"))
+            })
+            .await?;
+        }
+    }
 
-    signal_task.abort();
-    res?;
     tracing::info!("prusik ssh-gateway stopped cleanly");
     Ok(())
 }

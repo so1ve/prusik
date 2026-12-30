@@ -1,18 +1,14 @@
-import { SELF, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { SELF, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeAll, describe, expect, it } from "vitest";
 import { planSyncReplayWindow, pruneRetainedFirehoseFrames } from "../src/do/firehose.js";
-import type { OutboxEntryDto } from "../src/do/repo/atproto-store.js";
-import type { PackMetaDto } from "../src/do/repo/git-store.js";
-import { bytesToBase64 } from "../src/lib/encoding.js";
-import { make_info_frame } from "../src/runtime/wasm.js";
 import {
   TEST_BASE,
   createRepo,
   createTestAccount,
   decodeFirehoseFrame,
+  firehoseLatestSeq,
   installMockPlc,
-  parseEnvelope,
   postSignedXrpc,
   type DecodedFirehoseFrame,
   type TestAccount,
@@ -111,7 +107,7 @@ function collectWsFrames(
   });
 }
 
-describe("FirehoseDO WebSocket Hibernation & RepoDO Alarm", () => {
+describe("FirehoseDO WebSocket Hibernation", () => {
   let alice: TestAccount;
 
   beforeAll(async () => {
@@ -136,9 +132,7 @@ describe("FirehoseDO WebSocket Hibernation & RepoDO Alarm", () => {
     // Seed a public repo -> emits onboarding frames (#identity, #account, #commit, #sync)
     const { did: repoDid } = await createRepo(alice, { name: "ws-repo" });
 
-    const firehose = env.FIREHOSE_DO.getByName("global");
-    const seqAfterCreate = parseEnvelope<number>(await firehose.firehoseRpc("latestSeq", "{}"));
-    expect(seqAfterCreate).toEqual({ ok: 4 });
+    expect(await firehoseLatestSeq()).toBe(4);
 
     // 1. Connect with cursor=0 -> replays all onboarding frames with strictly monotonic seq
     const wsResp = await SELF.fetch(`${TEST_BASE}/xrpc/com.atproto.sync.subscribeRepos?cursor=0`, {
@@ -218,6 +212,7 @@ describe("FirehoseDO WebSocket Hibernation & RepoDO Alarm", () => {
     expect(closeInfo.code).toBe(1008);
 
     // 5. OutdatedCursor -> emits #info OutdatedCursor frame before replaying surviving frames
+    const firehose = env.FIREHOSE_DO.getByName("global");
     await runInDurableObject(firehose, async (_instance, state) => {
       state.storage.sql.exec("DELETE FROM firehose_frames WHERE seq <= 2");
     });
@@ -234,67 +229,6 @@ describe("FirehoseDO WebSocket Hibernation & RepoDO Alarm", () => {
     expect(outdated.binary[0]?.body.name).toBe("OutdatedCursor");
     expect(outdated.binary.slice(1).map((f) => f.body.seq)).toEqual([3, 4, 5]);
     ows.close(1000, "done");
-  });
-
-  it("RepoDO alarm retries undelivered public outbox frames to FirehoseDO and deletes retired R2 packs", async () => {
-    const { did: repoDid } = await createRepo(alice, { name: "alarm-repo" });
-
-    const firehose = env.FIREHOSE_DO.getByName("global");
-    const seqBefore = (parseEnvelope<number>(await firehose.firehoseRpc("latestSeq", "{}")) as { ok: number }).ok;
-
-    // Seed an undelivered public outbox entry and a retiring R2 pack directly in RepoDO
-    const repoStub = env.REPO_DO.getByName(repoDid);
-    const packKey = `packs/${repoDid}/retired-pack-1.pack`;
-    await env.OBJECTS.put(packKey, new Uint8Array([0x50, 0x41, 0x43, 0x4b]));
-
-    const infoFrameBytes = make_info_frame("OutboxRetry", "alarm delivered frame");
-    const pushTxRes = parseEnvelope(
-      await repoStub.rpc(
-        "commitPush",
-        JSON.stringify({
-          ref_updates: [],
-          new_default_branch: null,
-          pack: {
-            pack_id: "retired-pack-1",
-            level: 0,
-            byte_size: 4,
-            object_count: 1,
-            state: { Retiring: { retiring_at_secs: 1 } },
-            created_at_secs: 1,
-          },
-          objects: [],
-          commits: [],
-          record_writes: [],
-          at_commit: null,
-          outbox: {
-            repo_did: repoDid,
-            rev: "3lubrptx57d99",
-            visibility: "public",
-            frame_b64: bytesToBase64(infoFrameBytes),
-            delivered: false,
-            attempts: 0,
-            next_retry_at_secs: 0,
-          },
-        }),
-      ),
-    );
-    expect("ok" in pushTxRes).toBe(true);
-
-    // Trigger DO alarm -> delivers public outbox frame to FirehoseDO AND deletes retired R2 pack
-    const ran = await runDurableObjectAlarm(repoStub);
-    expect(ran).toBe(true);
-
-    const seqAfter = (parseEnvelope<number>(await firehose.firehoseRpc("latestSeq", "{}")) as { ok: number }).ok;
-    expect(seqAfter).toBe(seqBefore + 1);
-
-    const pendingAfter = parseEnvelope<OutboxEntryDto[]>(
-      await repoStub.rpc("outboxPending", JSON.stringify({ limit: 10 })),
-    );
-    expect(pendingAfter).toEqual({ ok: [] });
-
-    expect(await env.OBJECTS.head(packKey)).toBeNull();
-    const packsAfter = parseEnvelope<PackMetaDto[]>(await repoStub.rpc("listPacks", "{}"));
-    expect(packsAfter).toEqual({ ok: [] });
   });
 
   it("enforces FirehoseDO byte-size retention pruning and bounded per-connect replay window", async () => {

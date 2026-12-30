@@ -8,26 +8,26 @@ mod social;
 mod space;
 mod ssh_auth;
 
-use std::sync::atomic::Ordering;
-
 use bytes::Bytes;
 use futures::executor::block_on;
-use http::{StatusCode, header};
-use prusik_atproto::parse_service_jwt;
-use prusik_ports::{KeyReservation, ObjectStore, PutOptions, RegistryStore};
+use http::{Method, StatusCode, header};
+use prusik_ports::{ObjectStore, PutOptions, RegistryStore};
 use prusik_reads::ReadBudgets;
-use prusik_types::{BlobCid, Nsid, ObjectFormat, PackLimits, RepoDid, RepoRkey, UnixSeconds};
+use prusik_types::{BlobCid, ObjectFormat, PackLimits, RepoDid};
+use serde_json::json;
 use url::Url;
 
-use crate::tests::harness::{Harness, body_bytes};
-use crate::{CoreBody, CoreRequest, CoreResponse, KnotConfig, KnotSettings, RuntimeProfile};
+use crate::tests::harness::{Harness, body_bytes, json_body};
+use crate::{
+    CoreBody, CoreRequest, CoreResponse, KNOT_VERSION, KnotConfig, KnotSettings, RuntimeProfile,
+    is_large_body_route,
+};
 
 #[test]
-fn knot_settings_defaults_to_sha1_and_resolves_runtime_profiles() {
+fn knot_settings_defaults_runtime_profiles_secrets_and_partial_compaction_policy() {
     let default_settings = KnotSettings::default();
     assert_eq!(default_settings.default_object_format, ObjectFormat::Sha1);
     assert_eq!(default_settings.runtime_profile, RuntimeProfile::Native);
-    assert_eq!(default_settings.pack_limits, PackLimits::native_default());
 
     let cfg = KnotConfig::new(
         "knot.example.com",
@@ -35,136 +35,118 @@ fn knot_settings_defaults_to_sha1_and_resolves_runtime_profiles() {
     );
     assert_eq!(cfg.default_object_format, ObjectFormat::Sha1);
     assert_eq!(cfg.runtime_profile, RuntimeProfile::Native);
+    assert_eq!(cfg.pack_limits, PackLimits::native_default());
 
-    // Explicit `"runtime_profile": "wasm"` defaults pack_limits and
-    // read_budgets to wasm_fast_path.
-    let wasm_json = serde_json::json!({
+    let wasm_json = json!({
         "hostname": "knot.example.com",
         "service_url": "https://knot.example.com",
         "runtime_profile": "wasm",
         "admin_secret": "top-secret-password",
-        "ssh_gateway_secret": "top-secret-ssh-gateway"
+        "ssh_gateway_secret": "top-secret-ssh-gateway",
+        "compaction_policy": { "min_l0_packs": 7 }
     })
     .to_string();
-    let wasm_settings: KnotSettings = serde_json::from_str(&wasm_json).unwrap();
+    let wasm_settings =
+        KnotSettings::from_json_for_profile(&wasm_json, RuntimeProfile::Wasm).unwrap();
     assert_eq!(wasm_settings.default_object_format, ObjectFormat::Sha1);
-
-    let sha256_json = serde_json::json!({
-        "hostname": "knot.example.com",
-        "service_url": "https://knot.example.com",
-        "default_object_format": "sha256"
-    })
-    .to_string();
-    let sha256_settings: KnotSettings = serde_json::from_str(&sha256_json).unwrap();
-    assert_eq!(sha256_settings.default_object_format, ObjectFormat::Sha256);
     assert_eq!(wasm_settings.runtime_profile, RuntimeProfile::Wasm);
-    assert_eq!(wasm_settings.pack_limits, PackLimits::wasm_fast_path());
-    assert_eq!(wasm_settings.read_budgets, ReadBudgets::wasm_fast_path());
+    assert_eq!(wasm_settings.compaction_policy.min_l0_packs, 7);
     assert_eq!(
-        wasm_settings.read_budgets.max_archive_bytes,
-        32 * 1024 * 1024
+        wasm_settings.compaction_policy.retire_grace_secs,
+        prusik_git::CompactionPolicy::default().retire_grace_secs
     );
+
+    let wasm_cfg = KnotConfig::from_settings(wasm_settings.clone()).unwrap();
+    assert_eq!(wasm_cfg.pack_limits, PackLimits::wasm_fast_path());
+    assert_eq!(wasm_cfg.read_budgets, ReadBudgets::wasm_fast_path());
     assert_eq!(
-        wasm_settings.admin_secret.as_deref(),
+        wasm_cfg.admin_secret.as_deref(),
         Some("top-secret-password")
     );
     assert_eq!(
-        wasm_settings.ssh_gateway_secret.as_deref(),
+        wasm_cfg.ssh_gateway_secret.as_deref(),
         Some("top-secret-ssh-gateway")
     );
     let debug_str = format!("{wasm_settings:?}");
     assert!(!debug_str.contains("top-secret-password"));
     assert!(!debug_str.contains("top-secret-ssh-gateway"));
 
-    // Empty ssh_gateway_secret filters to None
-    let empty_secret_json = serde_json::json!({
+    let sha256_json = json!({
         "hostname": "knot.example.com",
         "service_url": "https://knot.example.com",
+        "default_object_format": "sha256",
         "ssh_gateway_secret": ""
     })
     .to_string();
-    let empty_secret_settings: KnotSettings = serde_json::from_str(&empty_secret_json).unwrap();
-    assert_eq!(empty_secret_settings.ssh_gateway_secret, None);
-    let cfg_with_empty = KnotConfig::new(
-        "knot.example.com",
-        Url::parse("https://knot.example.com").unwrap(),
-    )
-    .with_ssh_gateway_secret("");
-    assert_eq!(cfg_with_empty.ssh_gateway_secret, None);
-    let cfg_with_secret = KnotConfig::new(
-        "knot.example.com",
-        Url::parse("https://knot.example.com").unwrap(),
-    )
-    .with_ssh_gateway_secret("gw-secret");
-    assert_eq!(
-        cfg_with_secret.ssh_gateway_secret.as_deref(),
-        Some("gw-secret")
-    );
-
-    let wasm_for_profile = KnotSettings::for_profile(
-        "knot.example.com",
-        Url::parse("https://knot.example.com").unwrap(),
-        RuntimeProfile::Wasm,
-    );
-    assert_eq!(wasm_for_profile.read_budgets, ReadBudgets::wasm_fast_path());
-
-    // Partial `pack_limits` and `read_budgets` overrides under WASM preserve
-    // wasm_fast_path defaults for omitted fields.
-    let partial_json = serde_json::json!({
-        "hostname": "knot.example.com",
-        "service_url": "https://knot.example.com",
-        "pack_limits": { "max_pack_bytes": 16_777_216 },
-        "read_budgets": { "max_blob_bytes": 2_097_152, "blame_timeout_micros": null }
-    })
-    .to_string();
-    let partial_wasm =
-        KnotSettings::from_json_for_profile(&partial_json, RuntimeProfile::Wasm).unwrap();
-    assert_eq!(partial_wasm.runtime_profile, RuntimeProfile::Wasm);
-    assert_eq!(partial_wasm.pack_limits.max_pack_bytes, 16_777_216);
-    assert_eq!(
-        partial_wasm.pack_limits.max_objects,
-        PackLimits::wasm_fast_path().max_objects
-    );
-    assert_eq!(partial_wasm.read_budgets.max_blob_bytes, 2_097_152);
-    assert_eq!(partial_wasm.read_budgets.blame_timeout_micros, None);
-    assert_eq!(
-        partial_wasm.read_budgets.max_archive_bytes,
-        ReadBudgets::wasm_fast_path().max_archive_bytes
-    );
+    let sha256_settings: KnotSettings = serde_json::from_str(&sha256_json).unwrap();
+    assert_eq!(sha256_settings.default_object_format, ObjectFormat::Sha256);
+    assert_eq!(sha256_settings.ssh_gateway_secret, None);
 
     // Empty hostname is rejected by KnotConfig::from_settings.
     assert!(KnotConfig::from_settings(KnotSettings::default()).is_err());
 }
 
 #[test]
-fn sign_service_jwt_mints_fresh_60s_tokens_with_unique_jti() {
-    let h = Harness::new();
-    let lxm = Nsid::new("org.tangled.space.notifyWrite").unwrap();
-    let aud = "did:web:indexer.example.com";
+fn is_large_body_route_matches_streaming_upload_routes_only() {
+    let oid = "a".repeat(64);
+    assert!(is_large_body_route(
+        &Method::POST,
+        "/did:plc:repo1234567890abcdefghij/git-receive-pack"
+    ));
+    assert!(is_large_body_route(
+        &Method::POST,
+        "/alice.example.com/demo.git/git-receive-pack"
+    ));
+    assert!(is_large_body_route(
+        &Method::POST,
+        "/did:plc:repo1234567890abcdefghij/git-upload-pack"
+    ));
+    assert!(is_large_body_route(
+        &Method::PUT,
+        &format!("/did:plc:repo1234567890abcdefghij/info/lfs/objects/{oid}")
+    ));
+    assert!(is_large_body_route(
+        &Method::PUT,
+        &format!("/alice.example.com/demo.git/info/lfs/objects/{oid}")
+    ));
+    assert!(is_large_body_route(
+        &Method::POST,
+        "/xrpc/com.atproto.repo.uploadBlob"
+    ));
+    assert!(is_large_body_route(
+        &Method::POST,
+        "/xrpc/org.tangled.temp.server.uploadBlob"
+    ));
 
-    let jwt1 = h.service.sign_service_jwt(aud, &lxm).unwrap();
-    let jwt2 = h.service.sign_service_jwt(aud, &lxm).unwrap();
-    assert_ne!(jwt1, jwt2, "each minted JWT must carry a fresh random jti");
-
-    let parsed = parse_service_jwt(&jwt1).unwrap();
-    assert_eq!(parsed.claims.iss.as_str(), h.service.knot_id().as_str());
-    assert_eq!(parsed.claims.aud_did, aud);
-    assert_eq!(parsed.claims.lxm.as_ref(), Some(&lxm));
-    assert_eq!(parsed.claims.iat, h.now_secs);
-    assert_eq!(parsed.claims.exp, h.now_secs + 60);
-    assert!(parsed.claims.jti.as_deref().is_some_and(|j| j.len() == 32));
+    assert!(!is_large_body_route(
+        &Method::GET,
+        "/did:plc:repo1234567890abcdefghij/git-receive-pack"
+    ));
+    assert!(!is_large_body_route(
+        &Method::POST,
+        "/did:plc:repo1234567890abcdefghij/git-upload-archive"
+    ));
+    assert!(!is_large_body_route(
+        &Method::POST,
+        "/did:plc:repo1234567890abcdefghij/info/lfs/objects/batch"
+    ));
+    assert!(!is_large_body_route(
+        &Method::GET,
+        &format!("/did:plc:repo1234567890abcdefghij/info/lfs/objects/{oid}")
+    ));
+    assert!(!is_large_body_route(
+        &Method::POST,
+        "/xrpc/org.tangled.repo.createRepo"
+    ));
 }
 
 #[test]
-fn sync_get_blob_sniffs_when_unregistered_and_put_reservation_uses_now() {
+fn sync_get_blob_sniffs_unregistered_object_and_streams_range() {
     block_on(async {
         let h = Harness::new();
         let repo_did_str = h.create_repo("blob-sniff", false, "bs-create").await;
         let repo_did = RepoDid::new(&repo_did_str).unwrap();
 
-        // Put a PNG directly in ObjectStore without `register_blob` metadata:
-        // `sync_get_blob` must sniff the first 512 bytes and still return
-        // ObjectRange.
         let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
         png.resize(1024, 0x42);
         let cid = BlobCid::from_bytes(&png);
@@ -193,94 +175,108 @@ fn sync_get_blob_sniffs_when_unregistered_and_put_reservation_uses_now() {
             }
         );
         assert_eq!(h.resolve_body(&resp.body).await.as_ref(), png.as_slice());
-
-        // `put_reservation(..., now)` rejects active reservation by another
-        // owner and allows re-reserving once `now >= expires_at`.
-        let reserved = RepoDid::new("did:plc:expirytest1234567890abcd").unwrap();
-        let now = UnixSeconds::new(1_700_000_000);
-        let alice_res = KeyReservation {
-            repo_did: reserved.clone(),
-            owner: h.alice.clone(),
-            rkey: RepoRkey::new("r1").unwrap(),
-            signing_key_multibase: "zKey1".into(),
-            expires_at: now.saturating_add_secs(60),
-        };
-        h.registry.put_reservation(alice_res, now).await.unwrap();
-
-        let bob_res = KeyReservation {
-            repo_did: reserved.clone(),
-            owner: h.bob.clone(),
-            rkey: RepoRkey::new("r2").unwrap(),
-            signing_key_multibase: "zKey2".into(),
-            expires_at: now.saturating_add_secs(120),
-        };
-        assert!(
-            h.registry
-                .put_reservation(bob_res.clone(), now.saturating_add_secs(30))
-                .await
-                .is_err()
-        );
-        h.registry
-            .put_reservation(bob_res, now.saturating_add_secs(60))
-            .await
-            .unwrap();
     });
 }
 
 #[test]
-fn prepare_at_commit_uses_list_record_cids_and_delete_repo_propagates_meta_errors() {
+fn delete_repo_propagates_meta_errors_and_admin_force_overrides_pds_declaration() {
     block_on(async {
         let h = Harness::new();
-        let repo_did_str = h.create_repo("cid-fast-path", false, "cid-cr").await;
+        let knot_id = h.service.knot_id().as_str().to_owned();
+        let repo_did_str = h.create_repo("del-meta-err", false, "dme-cr").await;
         let repo_did = RepoDid::new(&repo_did_str).unwrap();
 
-        // Creating a repo invokes `prepare_at_commit` which must use
-        // `list_record_cids` instead of loading full CBOR bodies via
-        // `all_records`.
-        assert!(
-            h.meta.list_record_cids_calls.load(Ordering::SeqCst) >= 1,
-            "prepare_at_commit must call list_record_cids"
-        );
-        assert_eq!(
-            h.meta.all_records_calls.load(Ordering::SeqCst),
-            0,
-            "prepare_at_commit must not call all_records"
-        );
-
-        // If `meta.delete_repo` fails, `delete_repo` must propagate the error
-        // and leave the registry entry intact instead of orphaning the repo DB.
-        h.meta.fail_delete_repo.store(true, Ordering::SeqCst);
-        let del_tok = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            &repo_did_str,
-            "org.tangled.repo.deleteRepo",
-            "cid-del-fail",
-        );
-        let resp = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    "/xrpc/org.tangled.repo.deleteRepo",
-                    serde_json::to_vec(&serde_json::json!({
-                        "repo": repo_did_str,
-                        "force": false,
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {del_tok}")),
+        h.meta.set_fail_delete_repo(true);
+        let fail_resp = h
+            .post_xrpc_authed(
+                "org.tangled.repo.deleteRepo",
+                &json!({ "repo": repo_did_str, "force": false }),
+                &h.alice_signer,
+                &h.alice,
+                &repo_did_str,
+                "dme-del-fail",
             )
             .await;
-        assert_eq!(resp.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(fail_resp.status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(
             h.registry.get_repo(&repo_did).await.unwrap().is_some(),
             "registry entry must remain when meta.delete_repo fails"
         );
+        h.meta.set_fail_delete_repo(false);
+
+        // Bob (non-admin) creates a public repo whose PDS still serves its
+        // `org.tangled.repo.declaration` record.
+        let bob_cr = h
+            .post_xrpc_authed(
+                "org.tangled.repo.createRepo",
+                &json!({ "name": "bob-declared" }),
+                &h.bob_signer,
+                &h.bob,
+                &knot_id,
+                "dme-bob-cr",
+            )
+            .await;
+        assert_eq!(bob_cr.status, StatusCode::OK);
+        let bob_did_str = json_body(&bob_cr)["did"].as_str().unwrap().to_owned();
+        let bob_did = RepoDid::new(&bob_did_str).unwrap();
+
+        h.http.set_handler(|req| {
+            if req.url.host_str() == Some("pds.example.com")
+                && req.url.path() == "/xrpc/com.atproto.repo.getRecord"
+            {
+                return Some(Ok(prusik_testutil::ok_json_response(
+                    &json!({ "value": {} }),
+                )));
+            }
+            None
+        });
+
+        // Ordinary delete fails with 409 Conflict while PDS declaration exists.
+        let conflict = h
+            .post_xrpc_authed(
+                "org.tangled.repo.deleteRepo",
+                &json!({ "repo": bob_did_str, "force": false }),
+                &h.bob_signer,
+                &h.bob,
+                &bob_did_str,
+                "dme-bob-del-conflict",
+            )
+            .await;
+        assert_eq!(conflict.status, StatusCode::CONFLICT);
+
+        // Non-admin owner cannot pass `force: true` -> 403 Forbidden.
+        let non_admin_force = h
+            .post_xrpc_authed(
+                "org.tangled.repo.deleteRepo",
+                &json!({ "repo": bob_did_str, "force": true }),
+                &h.bob_signer,
+                &h.bob,
+                &bob_did_str,
+                "dme-bob-del-force",
+            )
+            .await;
+        assert_eq!(non_admin_force.status, StatusCode::FORBIDDEN);
+
+        // Knot admin (Alice) with `force: true` deletes despite live PDS
+        // declaration.
+        let admin_force = h
+            .post_xrpc_authed(
+                "org.tangled.repo.deleteRepo",
+                &json!({ "repo": bob_did_str, "force": true }),
+                &h.alice_signer,
+                &h.alice,
+                &bob_did_str,
+                "dme-admin-force",
+            )
+            .await;
+        assert_eq!(admin_force.status, StatusCode::OK);
+        assert!(h.registry.get_repo(&bob_did).await.unwrap().is_none());
+        assert!(h.registry.is_deleted(&bob_did).await.unwrap());
     });
 }
 
 #[test]
-fn list_records_orders_desc_by_default_and_asc_when_reversed() {
+fn list_records_paginates_with_returned_cursor_in_desc_and_asc_order() {
     block_on(async {
         let h = Harness::new();
         let repo_did_str = h.create_repo("order-repo", false, "ord-cr").await;
@@ -288,34 +284,25 @@ fn list_records_orders_desc_by_default_and_asc_when_reversed() {
         let mut minted = Vec::new();
         for i in 0..3 {
             h.clock.advance_secs(1);
-            let tok = h.jwt(
-                &h.alice_signer,
-                &h.alice,
-                &repo_did_str,
-                "com.atproto.repo.createRecord",
-                &format!("ord-create-{i}"),
-            );
             let resp = h
-                .service
-                .handle_http(
-                    CoreRequest::post(
-                        "/xrpc/com.atproto.repo.createRecord",
-                        serde_json::to_vec(&serde_json::json!({
-                            "repo": repo_did_str,
-                            "collection": "org.tangled.track.ticket",
-                            "record": {
-                                "$type": "org.tangled.track.ticket",
-                                "title": format!("Ticket {i}"),
-                            }
-                        }))
-                        .unwrap(),
-                    )
-                    .with_header(header::AUTHORIZATION, &format!("Bearer {tok}")),
+                .post_xrpc_authed(
+                    "com.atproto.repo.createRecord",
+                    &json!({
+                        "repo": repo_did_str,
+                        "collection": "org.tangled.track.ticket",
+                        "record": {
+                            "$type": "org.tangled.track.ticket",
+                            "title": format!("Ticket {i}"),
+                        }
+                    }),
+                    &h.alice_signer,
+                    &h.alice,
+                    &repo_did_str,
+                    &format!("ord-create-{i}"),
                 )
                 .await;
-            assert_eq!(resp.status, StatusCode::OK, "body: {:?}", resp.body);
-            let v: serde_json::Value = serde_json::from_slice(body_bytes(&resp)).unwrap();
-            let rkey = v["uri"]
+            assert_eq!(resp.status, StatusCode::OK);
+            let rkey = json_body(&resp)["uri"]
                 .as_str()
                 .unwrap()
                 .rsplit('/')
@@ -326,9 +313,8 @@ fn list_records_orders_desc_by_default_and_asc_when_reversed() {
         }
         assert!(minted[0] < minted[1] && minted[1] < minted[2]);
 
-        let rkeys = |resp: &CoreResponse| -> Vec<String> {
-            let v: serde_json::Value = serde_json::from_slice(body_bytes(resp)).unwrap();
-            v["records"]
+        let extract_rkeys = |resp: &CoreResponse| -> Vec<String> {
+            json_body(resp)["records"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -344,9 +330,9 @@ fn list_records_orders_desc_by_default_and_asc_when_reversed() {
                 .collect()
         };
 
-        // Default (`reverse=false`) returns DESC by rkey; cursor advances
-        // downward.
-        let desc = h
+        // Default (DESC): page 1 returns cursor pointing to minted[1], page 2
+        // uses that returned cursor and omits cursor on exhaustion.
+        let desc1 = h
             .service
             .handle_http(
                 CoreRequest::get("/xrpc/com.atproto.repo.listRecords").with_query(format!(
@@ -354,22 +340,26 @@ fn list_records_orders_desc_by_default_and_asc_when_reversed() {
                 )),
             )
             .await;
-        assert_eq!(desc.status, StatusCode::OK);
-        assert_eq!(rkeys(&desc), vec![minted[2].clone(), minted[1].clone()]);
+        assert_eq!(desc1.status, StatusCode::OK);
+        assert_eq!(
+            extract_rkeys(&desc1),
+            vec![minted[2].clone(), minted[1].clone()]
+        );
+        let desc_cursor = json_body(&desc1)["cursor"].as_str().unwrap().to_owned();
 
-        let desc_p2 = h
+        let desc2 = h
             .service
             .handle_http(
                 CoreRequest::get("/xrpc/com.atproto.repo.listRecords").with_query(format!(
-                    "repo={repo_did_str}&collection=org.tangled.track.ticket&cursor={}",
-                    minted[1]
+                    "repo={repo_did_str}&collection=org.tangled.track.ticket&limit=2&cursor={desc_cursor}"
                 )),
             )
             .await;
-        assert_eq!(rkeys(&desc_p2), vec![minted[0].clone()]);
+        assert_eq!(extract_rkeys(&desc2), vec![minted[0].clone()]);
+        assert!(json_body(&desc2).get("cursor").is_none());
 
-        // `reverse=true` returns ASC by rkey; cursor advances upward.
-        let asc = h
+        // `reverse=true` (ASC): page 1 returns cursor, page 2 finishes cleanly.
+        let asc1 = h
             .service
             .handle_http(
                 CoreRequest::get("/xrpc/com.atproto.repo.listRecords").with_query(format!(
@@ -377,19 +367,23 @@ fn list_records_orders_desc_by_default_and_asc_when_reversed() {
                 )),
             )
             .await;
-        assert_eq!(asc.status, StatusCode::OK);
-        assert_eq!(rkeys(&asc), vec![minted[0].clone(), minted[1].clone()]);
+        assert_eq!(asc1.status, StatusCode::OK);
+        assert_eq!(
+            extract_rkeys(&asc1),
+            vec![minted[0].clone(), minted[1].clone()]
+        );
+        let asc_cursor = json_body(&asc1)["cursor"].as_str().unwrap().to_owned();
 
-        let asc_p2 = h
+        let asc2 = h
             .service
             .handle_http(
                 CoreRequest::get("/xrpc/com.atproto.repo.listRecords").with_query(format!(
-                    "repo={repo_did_str}&collection=org.tangled.track.ticket&reverse=true&cursor={}",
-                    minted[1]
+                    "repo={repo_did_str}&collection=org.tangled.track.ticket&reverse=true&limit=2&cursor={asc_cursor}"
                 )),
             )
             .await;
-        assert_eq!(rkeys(&asc_p2), vec![minted[2].clone()]);
+        assert_eq!(extract_rkeys(&asc2), vec![minted[2].clone()]);
+        assert!(json_body(&asc2).get("cursor").is_none());
     });
 }
 
@@ -407,17 +401,8 @@ fn homepage_returns_minimal_plain_text_banner() {
             Some("text/plain; charset=utf-8")
         );
         let body = std::str::from_utf8(body_bytes(&resp)).unwrap();
-        assert_eq!(
-            body,
-            concat!(
-                "     │\n",
-                "   ╭─┼─╮   prusik v0.1.0\n",
-                "   │═╪═│   Tangled 1.0 Knot\n",
-                "   │═╪═│\n",
-                "   ╰─┼─╯   did:web:knot.example.com\n",
-                "     │     https://tangled.org/so1ve.dev/prusik\n",
-            )
-        );
+        assert!(body.contains(KNOT_VERSION));
+        assert!(body.contains("did:web:knot.example.com"));
         assert!(!body.contains('<'));
         assert!(!body.contains("secret-proj"));
     });

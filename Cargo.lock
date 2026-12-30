@@ -2567,6 +2567,7 @@ dependencies = [
  "prusik-core",
  "prusik-git",
  "prusik-ports",
+ "prusik-social",
  "prusik-ssh",
  "prusik-testutil",
  "prusik-types",
@@ -2579,6 +2580,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "tokio-util",
  "tower",
  "tower-http",
  "tracing",
@@ -2621,6 +2623,7 @@ dependencies = [
  "prusik-ports",
  "prusik-types",
  "serde",
+ "serde_bytes",
  "serde_ipld_dagcbor",
  "serde_json",
  "sha2",
@@ -2637,6 +2640,7 @@ dependencies = [
  "cid",
  "flate2",
  "futures",
+ "hmac",
  "http",
  "httpdate",
  "p256",
@@ -2644,7 +2648,6 @@ dependencies = [
  "prusik-atproto",
  "prusik-atrepo",
  "prusik-git",
- "prusik-lfs",
  "prusik-ports",
  "prusik-reads",
  "prusik-social",
@@ -2678,24 +2681,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "prusik-lfs"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "futures",
- "http",
- "httpdate",
- "prusik-ports",
- "prusik-testutil",
- "prusik-types",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "url",
-]
-
-[[package]]
 name = "prusik-ports"
 version = "0.1.0"
 dependencies = [
@@ -2725,6 +2710,7 @@ dependencies = [
  "gix-imara-diff",
  "gix-object",
  "http",
+ "percent-encoding",
  "prusik-ports",
  "prusik-testutil",
  "prusik-types",
@@ -2741,7 +2727,6 @@ name = "prusik-social"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "chrono",
  "futures",
  "http",
  "prusik-ports",
@@ -2761,7 +2746,6 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
- "flate2",
  "futures",
  "getrandom 0.4.4",
  "http",
@@ -2770,13 +2754,11 @@ dependencies = [
  "prusik-atproto",
  "prusik-core",
  "prusik-git",
- "prusik-lfs",
  "prusik-ports",
  "prusik-testutil",
  "prusik-types",
  "reqwest",
  "russh",
- "serde",
  "serde_json",
  "sha2",
  "tempfile",
@@ -2793,18 +2775,21 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "flate2",
+ "futures",
  "gix-hash",
  "gix-object",
  "http",
  "prusik-ports",
  "prusik-types",
  "serde_json",
+ "unsigned-varint",
 ]
 
 [[package]]
 name = "prusik-types"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "cid",
  "gix-hash",
  "http",

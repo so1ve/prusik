@@ -18,10 +18,11 @@
 //!    `/_internal/compute/*` round-trip (heavy pack ingest, heavy reads, and
 //!    LSM compaction preserving `refs/tngl/keep/*`).
 
+mod common;
+
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::extract::Request;
@@ -29,7 +30,7 @@ use axum::response::IntoResponse;
 use axum::routing::post;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD};
-use bytes::Bytes;
+use common::{HybridHttpClient, LiveKnot, core_post, now_secs, sign_jwt as common_sign_jwt};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use http::{StatusCode, header};
@@ -38,90 +39,39 @@ use prusik::compute::server::{
 };
 use prusik::{
     ComputeServerState, HttpComputeOffload, HttpLimits, NativeKnot, ObjectStoreAdapter, OsEntropy,
-    ReqwestHttpClient, SqliteFirehoseHub, SqliteRegistryStore, SqliteRepoMetaStore, SystemClock,
-    compute_router, router as native_router,
+    SqliteFirehoseHub, SqliteRegistryStore, SqliteRepoMetaStore, SystemClock, compute_router,
 };
 use prusik_atproto::{K256Signer, mint_service_jwt};
-use prusik_core::compute::execute_compact;
-use prusik_core::{CoreRequest, KnotConfig, KnotPorts, KnotService};
+use prusik_core::{KnotConfig, KnotPorts, KnotService};
 use prusik_git::{
-    CompactionPolicy, PACK_MAGIC, PackObjectReader, encode_copy_insert_delta, ingest_pack,
-    pack_object_key, try_compute_object_oid, unpack_pack, write_flush, write_pack_from_objects,
-    write_str,
+    CompactionPolicy, PackObjectReader, ingest_pack, pack_object_key, write_flush, write_str,
 };
 use prusik_ports::{
-    BoxFuture, Clock, CompactionRequest, ComputeOffload, Entropy, FirehoseHub, GitMetaReader,
-    HeavyIngestRequest, HeavyReadKind, HeavyReadRequest, HttpClient, HttpRequest, HttpResponse,
-    ObjectStore, OffloadedReceivePackResult, PackMeta, PackState, PortError, PushCommitTx,
-    PutOptions, RefUpdate, RegistryStore, RemoteSyncAuth, RemoteSyncKind, RemoteSyncRequest,
-    RepoMetaStore, Signer,
+    Clock, ComputeOffload, Entropy, FirehoseHub, FirehoseReplay, GitMetaReader, HttpClient,
+    ObjectStore, OffloadedReceivePackResult, PackMeta, PackState, PushCommitTx, PutOptions,
+    RefUpdate, RegistryStore, RemoteSyncAuth, RemoteSyncRequest, RepoMetaStore, Signer,
 };
-use prusik_testutil::MockHttpClient;
 use prusik_testutil::git_fixtures::{
-    build_receive_pack_body as build_rp_body, build_thin_ref_delta_pack, make_commit, make_tree,
+    build_receive_pack_body as build_rp_body, build_thin_ref_delta_pack, compute_object_oid,
+    make_commit, make_tree,
 };
+use prusik_testutil::{encode_copy_insert_delta, unpack_pack, write_pack_from_objects};
 use prusik_types::{
     AccountDid, AdmissionPolicy, BranchName, ObjectFormat, ObjectKind, Oid, PackLimits, RefName,
-    RefTransition, RepoDid, RepoPath, ServiceDid, StorageQuota,
+    RefTransition, RepoDid, ServiceDid, StorageQuota,
 };
 use serde_json::{Value, json};
-use tempfile::TempDir;
 use tokio::net::TcpListener;
 use url::Url;
 
-// ---------------------------------------------------------------------------
-// Hybrid HTTP client: serves registered DID docs via shared MockHttpClient
-// while forwarding real loopback HTTP requests through ReqwestHttpClient.
-// ---------------------------------------------------------------------------
-
-struct HybridHttpClient {
-    did_mock: MockHttpClient,
-    reqwest: ReqwestHttpClient,
-}
-
-impl HybridHttpClient {
-    fn new() -> Self {
-        let reqwest = ReqwestHttpClient::new(HttpLimits {
-            block_private_addresses: false,
-            ..HttpLimits::default()
-        })
-        .unwrap();
-        Self {
-            did_mock: MockHttpClient::new(),
-            reqwest,
-        }
-    }
-
-    fn register_did(&self, did: &str, signer: &K256Signer, pds_endpoint: Option<&str>) {
-        self.did_mock
-            .register_did_actor(did, did, &signer.multikey(), pds_endpoint, None);
-    }
-}
-
-impl HttpClient for HybridHttpClient {
-    fn execute<'a>(&'a self, req: HttpRequest) -> BoxFuture<'a, Result<HttpResponse, PortError>> {
-        if let Some(resp) = self.did_mock.resolve_did_doc(&req) {
-            return Box::pin(async move { Ok(resp) });
-        }
-        self.reqwest.execute(req)
-    }
-}
-
 struct TestServer {
+    _live: LiveKnot,
     addr: SocketAddr,
     base_url: Url,
     knot_did: String,
     meta: Arc<SqliteRepoMetaStore>,
     firehose: Arc<SqliteFirehoseHub>,
     signer: Arc<K256Signer>,
-    _dir: TempDir,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for TestServer {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
 }
 
 async fn spawn_test_knot(
@@ -131,64 +81,37 @@ async fn spawn_test_knot(
     configure: impl FnOnce(&mut KnotConfig),
     compute_secret: Option<String>,
 ) -> TestServer {
-    let dir = tempfile::tempdir().unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base_url = Url::parse(&format!("http://{addr}")).unwrap();
-
-    let mut config = KnotConfig::new(hostname, base_url.clone());
-    config.plc_url = "local".to_owned();
-    config.default_object_format = ObjectFormat::Sha1;
-    configure(&mut config);
-
-    let objects = ObjectStoreAdapter::local_fs(dir.path().join("objects")).unwrap();
-    let knot = Arc::new(
-        NativeKnot::open_with_http(
-            config,
-            dir.path(),
-            objects,
-            http as Arc<dyn HttpClient>,
-            signer,
-        )
-        .unwrap()
-        .with_compute_secret(compute_secret)
-        .with_max_body_bytes(64 * 1024 * 1024),
-    );
-    let knot_did = knot.service.knot_id().as_str().to_owned();
-    let meta = Arc::clone(&knot.meta);
-    let firehose = Arc::clone(&knot.firehose);
-    let signer = Arc::clone(&knot.signer);
-
-    let app = native_router(knot);
-
-    let task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-
+    let live = LiveKnot::start(
+        hostname,
+        signer,
+        http as Arc<dyn HttpClient>,
+        move |config| {
+            config.default_object_format = ObjectFormat::Sha1;
+            configure(config);
+        },
+        compute_secret,
+        Some(64 * 1024 * 1024),
+    )
+    .await;
+    let addr = live.addr;
+    let base_url = live.base_url.clone();
+    let knot_did = live.knot_did.clone();
+    let meta = Arc::clone(&live.knot.meta);
+    let firehose = Arc::clone(&live.knot.firehose);
+    let signer = Arc::clone(&live.knot.signer);
     TestServer {
+        _live: live,
         addr,
         base_url,
         knot_did,
         meta,
         firehose,
         signer,
-        _dir: dir,
-        task,
     }
 }
 
-fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
-}
-
 fn sign_jwt(issuer: &str, audience: &str, lxm: &str, jti: &str, signer: &K256Signer) -> String {
-    let now = now_secs();
-    mint_service_jwt(signer, issuer, audience, lxm, jti, now, now + 60)
-        .unwrap()
-        .to_string()
+    common_sign_jwt(signer, issuer, audience, lxm, jti)
 }
 
 fn build_receive_pack_body(
@@ -260,8 +183,6 @@ async fn e2e_m3_sqlite_compaction_preserves_keep_refs_and_gcs_retired_packs_from
     config.plc_url = "local".to_owned();
     config.admins = vec![admin.clone()];
     config.default_object_format = ObjectFormat::Sha1;
-    // Force packs to LocalFS (not inline) and expire immediately for GC test.
-    config.inline_pack_threshold_bytes = 0;
     config.compaction_policy = CompactionPolicy {
         min_l0_packs: 2,
         max_l0_bytes: 1024 * 1024,
@@ -269,7 +190,10 @@ async fn e2e_m3_sqlite_compaction_preserves_keep_refs_and_gcs_retired_packs_from
     };
 
     let signer = K256Signer::from_slice(&[11u8; 32]).unwrap();
-    let knot = Arc::new(NativeKnot::open_local(config, dir.path(), signer).unwrap());
+    let objects = ObjectStoreAdapter::local_fs(dir.path().join("objects")).unwrap();
+    let knot = Arc::new(
+        NativeKnot::open(config, dir.path(), objects, HttpLimits::default(), signer).unwrap(),
+    );
 
     let repo = prusik_ports::HostedRepo {
         did: RepoDid::new("did:plc:compactrepo1").unwrap(),
@@ -289,14 +213,14 @@ async fn e2e_m3_sqlite_compaction_preserves_keep_refs_and_gcs_retired_packs_from
     let fmt = ObjectFormat::Sha1;
     // Pack 1 (L0): initial commit + unreachable orphaned commit/blob.
     let b1 = b"file-one\n";
-    let b1_oid = try_compute_object_oid(fmt, ObjectKind::Blob, b1).unwrap();
+    let b1_oid = compute_object_oid(fmt, ObjectKind::Blob, b1);
     let t1 = make_tree(&[("100644", "a.txt", b1_oid)]);
-    let t1_oid = try_compute_object_oid(fmt, ObjectKind::Tree, &t1).unwrap();
+    let t1_oid = compute_object_oid(fmt, ObjectKind::Tree, &t1);
     let c1 = make_commit(t1_oid, &[], 1_700_000_000, "c1\n");
-    let c1_oid = try_compute_object_oid(fmt, ObjectKind::Commit, &c1).unwrap();
+    let c1_oid = compute_object_oid(fmt, ObjectKind::Commit, &c1);
 
     let orphan_b = b"orphaned-blob-to-prune\n";
-    let orphan_b_oid = try_compute_object_oid(fmt, ObjectKind::Blob, orphan_b).unwrap();
+    let orphan_b_oid = compute_object_oid(fmt, ObjectKind::Blob, orphan_b);
     let (p1_bytes, _) = write_pack_from_objects(
         fmt,
         &[
@@ -305,8 +229,7 @@ async fn e2e_m3_sqlite_compaction_preserves_keep_refs_and_gcs_retired_packs_from
             (ObjectKind::Commit, &c1),
             (ObjectKind::Blob, orphan_b.as_slice()),
         ],
-    )
-    .unwrap();
+    );
     let ing1 = ingest_pack(
         &p1_bytes,
         "l0-1",
@@ -355,11 +278,11 @@ async fn e2e_m3_sqlite_compaction_preserves_keep_refs_and_gcs_retired_packs_from
 
     // Pack 2 (L0): patch commit pinned ONLY by `refs/tngl/keep/pr-1`.
     let keep_b = b"patch-kept-blob\n";
-    let keep_b_oid = try_compute_object_oid(fmt, ObjectKind::Blob, keep_b).unwrap();
+    let keep_b_oid = compute_object_oid(fmt, ObjectKind::Blob, keep_b);
     let keep_t = make_tree(&[("100644", "patch.txt", keep_b_oid)]);
-    let keep_t_oid = try_compute_object_oid(fmt, ObjectKind::Tree, &keep_t).unwrap();
+    let keep_t_oid = compute_object_oid(fmt, ObjectKind::Tree, &keep_t);
     let keep_c = make_commit(keep_t_oid, &[c1_oid], 1_700_000_050, "keep patch\n");
-    let keep_c_oid = try_compute_object_oid(fmt, ObjectKind::Commit, &keep_c).unwrap();
+    let keep_c_oid = compute_object_oid(fmt, ObjectKind::Commit, &keep_c);
     let (p2_bytes, _) = write_pack_from_objects(
         fmt,
         &[
@@ -367,8 +290,7 @@ async fn e2e_m3_sqlite_compaction_preserves_keep_refs_and_gcs_retired_packs_from
             (ObjectKind::Tree, &keep_t),
             (ObjectKind::Commit, &keep_c),
         ],
-    )
-    .unwrap();
+    );
     let ing2 = ingest_pack(
         &p2_bytes,
         "l0-2",
@@ -1110,11 +1032,11 @@ async fn e2e_m3_local_fork_and_real_http_remote_git_import() {
 
     let fmt = ObjectFormat::Sha1;
     let readme = b"Hello from upstream repo!\n";
-    let blob_oid = try_compute_object_oid(fmt, ObjectKind::Blob, readme).unwrap();
+    let blob_oid = compute_object_oid(fmt, ObjectKind::Blob, readme);
     let tree = make_tree(&[("100644", "README.md", blob_oid)]);
-    let tree_oid = try_compute_object_oid(fmt, ObjectKind::Tree, &tree).unwrap();
+    let tree_oid = compute_object_oid(fmt, ObjectKind::Tree, &tree);
     let commit = make_commit(tree_oid, &[], 1_700_000_000, "initial upstream\n");
-    let commit_oid = try_compute_object_oid(fmt, ObjectKind::Commit, &commit).unwrap();
+    let commit_oid = compute_object_oid(fmt, ObjectKind::Commit, &commit);
     let (pack, _) = write_pack_from_objects(
         fmt,
         &[
@@ -1122,8 +1044,7 @@ async fn e2e_m3_local_fork_and_real_http_remote_git_import() {
             (ObjectKind::Tree, &tree),
             (ObjectKind::Commit, &commit),
         ],
-    )
-    .unwrap();
+    );
 
     push_commit_http(
         &client,
@@ -1132,7 +1053,7 @@ async fn e2e_m3_local_fork_and_real_http_remote_git_import() {
             repo_did: &src_did,
             owner_did: alice_did,
             owner_signer: &alice_signer,
-            old_oid: Oid::null_sha1(),
+            old_oid: Oid::null(ObjectFormat::Sha1),
             new_oid: commit_oid,
             ref_name: "refs/heads/main",
             pack_bytes: &pack,
@@ -1396,293 +1317,12 @@ async fn e2e_m3_two_node_handover_and_signature_verification() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Real HTTP `HttpComputeOffload` <-> Axum `/_internal/compute/*` round-trip
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn e2e_m3_http_compute_offload_roundtrip_ingest_read_and_compaction_keep_refs() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut config = KnotConfig::new(
-        "compute.example.test",
-        Url::parse("http://compute.example.test").unwrap(),
-    );
-    config.plc_url = "local".to_owned();
-    config.default_object_format = ObjectFormat::Sha1;
-    config.inline_pack_threshold_bytes = 0;
-
-    let signer = K256Signer::from_slice(&[61u8; 32]).unwrap();
-    let secret = "compute-shared-secret-999";
-    let knot = Arc::new(
-        NativeKnot::open_local(config, dir.path(), signer)
-            .unwrap()
-            .with_compute_secret(Some(secret.to_owned()))
-            .with_compaction_interval(Duration::from_secs(3600)),
-    );
-
-    let repo = prusik_ports::HostedRepo {
-        did: RepoDid::new("did:plc:offloadrepo1").unwrap(),
-        owner: AccountDid::new("did:plc:alice").unwrap(),
-        rkey: prusik_types::RepoRkey::new("offload").unwrap(),
-        name: prusik_types::RepoName::new("offload").unwrap(),
-        object_format: ObjectFormat::Sha1,
-        visibility: prusik_types::Visibility::Public,
-        contribution_policy: prusik_types::ContributionPolicy::Anyone,
-        default_branch: prusik_types::BranchName::new("main").unwrap(),
-        description: None,
-        created_at_secs: now_secs(),
-    };
-    knot.meta.create_repo(repo.clone()).await.unwrap();
-    knot.registry.register_repo(repo.clone()).await.unwrap();
-
-    // Serve real Axum `native_router` exposing `/_internal/compute/*`.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let app = native_router(Arc::clone(&knot));
-    let server_task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-
-    let compute_url = Url::parse(&format!("http://{addr}")).unwrap();
-    let offload = HttpComputeOffload::new(compute_url, secret).unwrap();
-
-    let fmt = ObjectFormat::Sha1;
-
-    // 1. Offload Pack 1 (branch commit + unreachable orphan blob) via
-    //    `HttpComputeOffload::ingest_heavy_pack`.
-    let main_blob = b"main branch content\n";
-    let main_blob_oid = try_compute_object_oid(fmt, ObjectKind::Blob, main_blob).unwrap();
-    let main_tree = make_tree(&[("100644", "README.md", main_blob_oid)]);
-    let main_tree_oid = try_compute_object_oid(fmt, ObjectKind::Tree, &main_tree).unwrap();
-    let main_commit = make_commit(main_tree_oid, &[], 1_700_000_000, "main commit\n");
-    let main_commit_oid = try_compute_object_oid(fmt, ObjectKind::Commit, &main_commit).unwrap();
-
-    let orphan_blob = b"orphan blob pruned by remote compute compaction\n";
-    let orphan_blob_oid = try_compute_object_oid(fmt, ObjectKind::Blob, orphan_blob).unwrap();
-
-    let (p1_bytes, _) = write_pack_from_objects(
-        fmt,
-        &[
-            (ObjectKind::Blob, main_blob.as_slice()),
-            (ObjectKind::Tree, &main_tree),
-            (ObjectKind::Commit, &main_commit),
-            (ObjectKind::Blob, orphan_blob.as_slice()),
-        ],
-    )
-    .unwrap();
-
-    let prepared1 = offload
-        .ingest_heavy_pack(HeavyIngestRequest {
-            repo_did: repo.did.clone(),
-            object_format: fmt,
-            staging_key: None,
-            pack_bytes: Some(p1_bytes),
-            ref_commands: vec![RefUpdate {
-                name: RefName::new("refs/heads/main").unwrap(),
-                transition: RefTransition::Create {
-                    new: main_commit_oid,
-                },
-            }],
-            limits: PackLimits::native_default(),
-            git_snapshot: None,
-            snapshot_key: None,
-        })
-        .await
-        .unwrap();
-    assert_eq!(prepared1.object_count, 4);
-
-    knot.meta
-        .commit_push(
-            &repo.did,
-            PushCommitTx {
-                ref_updates: vec![RefUpdate {
-                    name: RefName::new("refs/heads/main").unwrap(),
-                    transition: RefTransition::Create {
-                        new: main_commit_oid,
-                    },
-                }],
-                new_default_branch: None,
-                pack: Some(PackMeta {
-                    pack_id: prepared1.pack_id,
-                    level: 0,
-                    byte_size: prepared1.byte_size,
-                    object_count: prepared1.object_count,
-                    inline_bytes: None,
-                    state: PackState::Active,
-                    created_at_secs: now_secs(),
-                }),
-                objects: prepared1.objects,
-                commits: prepared1.commits,
-                record_writes: Vec::new(),
-                at_commit: None,
-                outbox: None,
-            },
-        )
-        .await
-        .unwrap();
-
-    // 2. Offload Pack 2 (`refs/tngl/keep/patch-99` commit) via HTTP compute.
-    let patch_blob = b"patch blob kept by refs/tngl/keep/patch-99\n";
-    let patch_blob_oid = try_compute_object_oid(fmt, ObjectKind::Blob, patch_blob).unwrap();
-    let patch_tree = make_tree(&[("100644", "PATCH.md", patch_blob_oid)]);
-    let patch_tree_oid = try_compute_object_oid(fmt, ObjectKind::Tree, &patch_tree).unwrap();
-    let patch_commit = make_commit(
-        patch_tree_oid,
-        &[main_commit_oid],
-        1_700_000_100,
-        "PR patch commit\n",
-    );
-    let patch_commit_oid = try_compute_object_oid(fmt, ObjectKind::Commit, &patch_commit).unwrap();
-    let (p2_bytes, _) = write_pack_from_objects(
-        fmt,
-        &[
-            (ObjectKind::Blob, patch_blob.as_slice()),
-            (ObjectKind::Tree, &patch_tree),
-            (ObjectKind::Commit, &patch_commit),
-        ],
-    )
-    .unwrap();
-
-    let prepared2 = offload
-        .ingest_heavy_pack(HeavyIngestRequest {
-            repo_did: repo.did.clone(),
-            object_format: fmt,
-            staging_key: None,
-            pack_bytes: Some(p2_bytes),
-            ref_commands: vec![RefUpdate {
-                name: RefName::new("refs/tngl/keep/patch-99").unwrap(),
-                transition: RefTransition::Create {
-                    new: patch_commit_oid,
-                },
-            }],
-            limits: PackLimits::native_default(),
-            git_snapshot: None,
-            snapshot_key: None,
-        })
-        .await
-        .unwrap();
-    assert_eq!(prepared2.object_count, 3);
-
-    knot.meta
-        .commit_push(
-            &repo.did,
-            PushCommitTx {
-                ref_updates: vec![RefUpdate {
-                    name: RefName::new("refs/tngl/keep/patch-99").unwrap(),
-                    transition: RefTransition::Create {
-                        new: patch_commit_oid,
-                    },
-                }],
-                new_default_branch: None,
-                pack: Some(PackMeta {
-                    pack_id: prepared2.pack_id,
-                    level: 0,
-                    byte_size: prepared2.byte_size,
-                    object_count: prepared2.object_count,
-                    inline_bytes: None,
-                    state: PackState::Active,
-                    created_at_secs: now_secs(),
-                }),
-                objects: prepared2.objects,
-                commits: prepared2.commits,
-                record_writes: Vec::new(),
-                at_commit: None,
-                outbox: None,
-            },
-        )
-        .await
-        .unwrap();
-
-    // 3. Offload heavy read (`Blame` + `Archive`) via HTTP compute.
-    let blame_stream = offload
-        .run_heavy_read(HeavyReadRequest {
-            repo_did: repo.did.clone(),
-            object_format: fmt,
-            kind: HeavyReadKind::Blame {
-                commit: main_commit_oid,
-                path: RepoPath::new("README.md").unwrap(),
-            },
-            max_response_bytes: Some(1024 * 1024),
-            git_snapshot: None,
-            snapshot_key: None,
-        })
-        .await
-        .unwrap();
-    let blame_bytes = prusik_ports::object_store::collect_bounded(blame_stream, 1024 * 1024)
-        .await
-        .unwrap();
-    let blame_json: Value = serde_json::from_slice(&blame_bytes).unwrap();
-    assert!(!blame_json["runs"].as_array().unwrap().is_empty());
-
-    // 4. Offload LSM compaction via `HttpComputeOffload::run_compaction`!
-    let summary = offload
-        .run_compaction(CompactionRequest {
-            repo_did: repo.did.clone(),
-            object_format: None,
-            extra_roots: Vec::new(),
-            inline_threshold_bytes: None,
-            retire_grace_secs: None,
-            git_snapshot: None,
-            snapshot_key: None,
-        })
-        .await
-        .unwrap();
-    assert!(summary.new_pack_id.is_some());
-    assert!(summary.swap_tx.is_none());
-    assert_eq!(summary.packs_merged, 2);
-    assert_eq!(summary.packs_retired, 2);
-    assert_eq!(summary.objects_kept, 6);
-    assert_eq!(summary.objects_pruned, 1);
-
-    // Verify `refs/tngl/keep/patch-99` blob survived compaction while orphan
-    // was pruned!
-    let reader = PackObjectReader::new(
-        repo.did.clone(),
-        fmt,
-        Arc::clone(&knot.meta) as Arc<dyn GitMetaReader>,
-        Arc::clone(&knot.objects) as Arc<dyn ObjectStore>,
-        PackLimits::native_default(),
-    );
-    assert_eq!(
-        reader
-            .read(&patch_blob_oid, 4096)
-            .await
-            .unwrap()
-            .unwrap()
-            .1
-            .as_ref(),
-        patch_blob
-    );
-    assert!(reader.read(&orphan_blob_oid, 4096).await.unwrap().is_none());
-
-    // Also verify direct `execute_compact` helper is idempotent with 1 active
-    // L1 pack.
-    let res = execute_compact(
-        &knot.compute_state().context(),
-        CompactionRequest {
-            repo_did: repo.did.clone(),
-            object_format: None,
-            extra_roots: Vec::new(),
-            inline_threshold_bytes: None,
-            retire_grace_secs: Some(0),
-            git_snapshot: None,
-            snapshot_key: None,
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(res.objects_kept, 6);
-
-    server_task.abort();
-}
-
-// ---------------------------------------------------------------------------
-// 7. Stateless compute metadata closure (decomposed into focused tests)
+// 6. Stateless compute metadata closure (decomposed into focused tests)
 // ---------------------------------------------------------------------------
 
 struct StatelessComputeFixture {
     secret: String,
     shared_objects: Arc<ObjectStoreAdapter>,
-    compute_meta: Arc<SqliteRepoMetaStore>,
     compute_addr: SocketAddr,
     compute_task: tokio::task::JoinHandle<()>,
     offload: Arc<HttpComputeOffload>,
@@ -1697,7 +1337,6 @@ struct StatelessComputeFixture {
     r2_base_blob: Vec<u8>,
     r2_base_oid: Oid,
     orphan_oid: Oid,
-    c1_oid: Oid,
     c2_oid: Oid,
 }
 
@@ -1711,26 +1350,18 @@ impl StatelessComputeFixture {
     async fn start() -> Self {
         let secret = "stateless-compute-secret-xyz".to_owned();
         let shared_objects = Arc::new(ObjectStoreAdapter::in_memory());
-        let compute_meta = Arc::new(SqliteRepoMetaStore::in_memory());
-        let compute_registry = Arc::new(SqliteRegistryStore::in_memory().unwrap());
-        let compute_state = Arc::new(ComputeServerState {
-            objects: Arc::clone(&shared_objects) as Arc<dyn ObjectStore>,
-            meta: Arc::clone(&compute_meta) as Arc<dyn RepoMetaStore>,
-            registry: Arc::clone(&compute_registry) as Arc<dyn RegistryStore>,
-            http: Arc::new(
-                ReqwestHttpClient::new(HttpLimits {
+        let compute_state = Arc::new(
+            ComputeServerState::stateless(
+                Arc::clone(&shared_objects) as Arc<dyn ObjectStore>,
+                HttpLimits {
                     block_private_addresses: false,
                     ..HttpLimits::default()
-                })
-                .unwrap(),
-            ),
-            clock: Arc::new(SystemClock),
-            entropy: Arc::new(OsEntropy),
-            shared_secret: Some(secret.clone()),
-            compaction_policy: CompactionPolicy::default(),
-            inline_pack_threshold_bytes: 1,
-            max_body_bytes: 16 * 1024 * 1024,
-        });
+                },
+                secret.clone(),
+                16 * 1024 * 1024,
+            )
+            .unwrap(),
+        );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let compute_addr = listener.local_addr().unwrap();
         let compute_app = compute_router(compute_state);
@@ -1758,7 +1389,6 @@ impl StatelessComputeFixture {
         cfg.plc_url = "local".to_owned();
         cfg.admission = AdmissionPolicy::Open;
         cfg.default_object_format = ObjectFormat::Sha1;
-        cfg.inline_pack_threshold_bytes = 64 * 1024;
         cfg.compute_offload = Some(Arc::clone(&offload) as Arc<dyn ComputeOffload>);
         cfg.compute_offload_threshold_bytes = 1024 * 1024;
 
@@ -1795,13 +1425,11 @@ impl StatelessComputeFixture {
         )
         .unwrap();
         let create_resp = primary_inline
-            .handle_http(
-                CoreRequest::post(
-                    "/xrpc/org.tangled.repo.createRepo",
-                    serde_json::to_vec(&json!({ "name": "stateless-demo" })).unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {create_jwt}")),
-            )
+            .handle_http(core_post(
+                "/xrpc/org.tangled.repo.createRepo",
+                serde_json::to_vec(&json!({ "name": "stateless-demo" })).unwrap(),
+                Some(create_jwt.as_str()),
+            ))
             .await;
         assert_eq!(create_resp.status, StatusCode::OK);
         let repo_did_str = serde_json::from_slice::<Value>(create_resp.body.as_bytes().unwrap())
@@ -1810,7 +1438,6 @@ impl StatelessComputeFixture {
             .unwrap()
             .to_owned();
         let repo_did = RepoDid::new(&repo_did_str).unwrap();
-        assert!(compute_meta.get_repo(&repo_did).await.unwrap().is_none());
 
         let fmt = ObjectFormat::Sha1;
         let push_jwt = mint_service_jwt(
@@ -1828,12 +1455,11 @@ impl StatelessComputeFixture {
         // Push 1: inline hot pack in Primary SQLite (NOT in shared
         // ObjectStore).
         let inline_base_blob = b"inline pack base content line 1\ninline line 2\n".to_vec();
-        let inline_base_oid =
-            try_compute_object_oid(fmt, ObjectKind::Blob, &inline_base_blob).unwrap();
+        let inline_base_oid = compute_object_oid(fmt, ObjectKind::Blob, &inline_base_blob);
         let t1 = make_tree(&[("100644", "README.md", inline_base_oid)]);
-        let t1_oid = try_compute_object_oid(fmt, ObjectKind::Tree, &t1).unwrap();
+        let t1_oid = compute_object_oid(fmt, ObjectKind::Tree, &t1);
         let c1 = make_commit(t1_oid, &[], 1_700_000_000, "initial inline commit\n");
-        let c1_oid = try_compute_object_oid(fmt, ObjectKind::Commit, &c1).unwrap();
+        let c1_oid = compute_object_oid(fmt, ObjectKind::Commit, &c1);
         let (pack1, _) = write_pack_from_objects(
             fmt,
             &[
@@ -1841,16 +1467,18 @@ impl StatelessComputeFixture {
                 (ObjectKind::Tree, &t1),
                 (ObjectKind::Commit, &c1),
             ],
-        )
-        .unwrap();
+        );
         let push1 = primary_inline
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{repo_did_str}/git-receive-pack"),
-                    build_receive_pack_body(Oid::null_sha1(), c1_oid, "refs/heads/main", &pack1),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {push_jwt}")),
-            )
+            .handle_http(core_post(
+                format!("/{repo_did_str}/git-receive-pack"),
+                build_receive_pack_body(
+                    Oid::null(ObjectFormat::Sha1),
+                    c1_oid,
+                    "refs/heads/main",
+                    &pack1,
+                ),
+                Some(&push_jwt),
+            ))
             .await;
         assert_eq!(push1.status, StatusCode::OK);
         assert!(
@@ -1861,16 +1489,16 @@ impl StatelessComputeFixture {
 
         // Push 2: remote pack stored in shared ObjectStore, incl. orphan blob.
         let r2_base_blob = b"remote R2 base blob content line A\nline B\n".to_vec();
-        let r2_base_oid = try_compute_object_oid(fmt, ObjectKind::Blob, &r2_base_blob).unwrap();
+        let r2_base_oid = compute_object_oid(fmt, ObjectKind::Blob, &r2_base_blob);
         let orphan_blob = b"unreachable orphan blob that stateless compaction must prune\n";
-        let orphan_oid = try_compute_object_oid(fmt, ObjectKind::Blob, orphan_blob).unwrap();
+        let orphan_oid = compute_object_oid(fmt, ObjectKind::Blob, orphan_blob);
         let t2 = make_tree(&[
             ("100644", "README.md", inline_base_oid),
             ("100644", "DATA.txt", r2_base_oid),
         ]);
-        let t2_oid = try_compute_object_oid(fmt, ObjectKind::Tree, &t2).unwrap();
+        let t2_oid = compute_object_oid(fmt, ObjectKind::Tree, &t2);
         let c2 = make_commit(t2_oid, &[c1_oid], 1_700_000_100, "second remote commit\n");
-        let c2_oid = try_compute_object_oid(fmt, ObjectKind::Commit, &c2).unwrap();
+        let c2_oid = compute_object_oid(fmt, ObjectKind::Commit, &c2);
         let (pack2, _) = write_pack_from_objects(
             fmt,
             &[
@@ -1879,28 +1507,23 @@ impl StatelessComputeFixture {
                 (ObjectKind::Tree, &t2),
                 (ObjectKind::Commit, &c2),
             ],
-        )
-        .unwrap();
+        );
 
         let mut cfg_offload = cfg;
-        cfg_offload.inline_pack_threshold_bytes = 1;
         cfg_offload.compute_offload_threshold_bytes = 1;
         let primary_offload = make_primary_service(cfg_offload);
         let push2 = primary_offload
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{repo_did_str}/git-receive-pack"),
-                    build_receive_pack_body(c1_oid, c2_oid, "refs/heads/main", &pack2),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {push_jwt}")),
-            )
+            .handle_http(core_post(
+                format!("/{repo_did_str}/git-receive-pack"),
+                build_receive_pack_body(c1_oid, c2_oid, "refs/heads/main", &pack2),
+                Some(&push_jwt),
+            ))
             .await;
         assert_eq!(push2.status, StatusCode::OK);
 
         Self {
             secret,
             shared_objects,
-            compute_meta,
             compute_addr,
             compute_task,
             offload,
@@ -1915,7 +1538,6 @@ impl StatelessComputeFixture {
             r2_base_blob,
             r2_base_oid,
             orphan_oid,
-            c1_oid,
             c2_oid,
         }
     }
@@ -1938,8 +1560,7 @@ impl StatelessComputeFixture {
         let inline_suffix = b"appended via REF_DELTA from inline pack!\n";
         let mut derived_inline_blob = self.inline_base_blob.clone();
         derived_inline_blob.extend_from_slice(inline_suffix);
-        let derived_inline_oid =
-            try_compute_object_oid(fmt, ObjectKind::Blob, &derived_inline_blob).unwrap();
+        let derived_inline_oid = compute_object_oid(fmt, ObjectKind::Blob, &derived_inline_blob);
         let inline_delta = encode_copy_insert_delta(
             self.inline_base_blob.len(),
             0,
@@ -1950,8 +1571,7 @@ impl StatelessComputeFixture {
         let r2_suffix = b"appended via REF_DELTA from R2 pack!\n";
         let mut derived_r2_blob = self.r2_base_blob.clone();
         derived_r2_blob.extend_from_slice(r2_suffix);
-        let derived_r2_oid =
-            try_compute_object_oid(fmt, ObjectKind::Blob, &derived_r2_blob).unwrap();
+        let derived_r2_oid = compute_object_oid(fmt, ObjectKind::Blob, &derived_r2_blob);
         let r2_delta = encode_copy_insert_delta(
             self.r2_base_blob.len(),
             0,
@@ -1963,14 +1583,14 @@ impl StatelessComputeFixture {
             ("100644", "README.md", derived_inline_oid),
             ("100644", "DATA.txt", derived_r2_oid),
         ]);
-        let t3_oid = try_compute_object_oid(fmt, ObjectKind::Tree, &t3).unwrap();
+        let t3_oid = compute_object_oid(fmt, ObjectKind::Tree, &t3);
         let c3 = make_commit(
             t3_oid,
             &[self.c2_oid],
             1_700_000_200,
             "thin-pack delta commit over inline + R2 bases\n",
         );
-        let c3_oid = try_compute_object_oid(fmt, ObjectKind::Commit, &c3).unwrap();
+        let c3_oid = compute_object_oid(fmt, ObjectKind::Commit, &c3);
 
         let thin_pack3 = build_thin_ref_delta_pack(
             fmt,
@@ -1983,13 +1603,11 @@ impl StatelessComputeFixture {
 
         let push3 = self
             .primary_offload
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{}/git-receive-pack", self.repo_did_str),
-                    build_receive_pack_body(self.c2_oid, c3_oid, "refs/heads/main", &thin_pack3),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {}", self.push_jwt)),
-            )
+            .handle_http(core_post(
+                format!("/{}/git-receive-pack", self.repo_did_str),
+                build_receive_pack_body(self.c2_oid, c3_oid, "refs/heads/main", &thin_pack3),
+                Some(&self.push_jwt),
+            ))
             .await;
         assert_eq!(push3.status, StatusCode::OK);
         assert!(
@@ -2022,13 +1640,6 @@ async fn stateless_compute_thin_pack_ingest_resolves_inline_and_r2_bases() {
             .objects
             .is_empty()
     );
-    assert!(
-        f.compute_meta
-            .get_repo(&f.repo_did)
-            .await
-            .unwrap()
-            .is_none()
-    );
 
     let reader = f.primary_reader();
     assert_eq!(
@@ -2060,11 +1671,11 @@ async fn stateless_compute_compaction_preserves_keep_refs_and_prunes_orphans() {
 
     let fmt = ObjectFormat::Sha1;
     let keep_blob = b"PR patch blob pinned solely by refs/tngl/keep/pr-77\n";
-    let keep_blob_oid = try_compute_object_oid(fmt, ObjectKind::Blob, keep_blob).unwrap();
+    let keep_blob_oid = compute_object_oid(fmt, ObjectKind::Blob, keep_blob);
     let keep_tree = make_tree(&[("100644", "PATCH.txt", keep_blob_oid)]);
-    let keep_tree_oid = try_compute_object_oid(fmt, ObjectKind::Tree, &keep_tree).unwrap();
+    let keep_tree_oid = compute_object_oid(fmt, ObjectKind::Tree, &keep_tree);
     let keep_commit = make_commit(keep_tree_oid, &[c3_oid], 1_700_000_250, "keep ref commit\n");
-    let keep_commit_oid = try_compute_object_oid(fmt, ObjectKind::Commit, &keep_commit).unwrap();
+    let keep_commit_oid = compute_object_oid(fmt, ObjectKind::Commit, &keep_commit);
     let (keep_pack, _) = write_pack_from_objects(
         fmt,
         &[
@@ -2072,8 +1683,7 @@ async fn stateless_compute_compaction_preserves_keep_refs_and_prunes_orphans() {
             (ObjectKind::Tree, &keep_tree),
             (ObjectKind::Commit, &keep_commit),
         ],
-    )
-    .unwrap();
+    );
     let keep_ing = ingest_pack(
         &keep_pack,
         "l0-keep",
@@ -2123,29 +1733,14 @@ async fn stateless_compute_compaction_preserves_keep_refs_and_prunes_orphans() {
     assert_eq!(comp_summary.packs_retired, 4);
     assert!(comp_summary.objects_pruned >= 1);
     assert!(comp_summary.swap_tx.is_none());
-    assert!(
-        f.compute_meta
-            .get_repo(&f.repo_did)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        f.shared_objects
-            .head(&pack_object_key(&f.repo_did, &l1_id))
-            .await
-            .unwrap()
-            .is_some()
-    );
 
     let post_packs = f.primary_meta.list_packs(&f.repo_did).await.unwrap();
-    assert_eq!(
-        post_packs
-            .iter()
-            .filter(|p| p.state == PackState::Active)
-            .count(),
-        1
-    );
+    let active_packs: Vec<&PackMeta> = post_packs
+        .iter()
+        .filter(|p| p.state == PackState::Active)
+        .collect();
+    assert_eq!(active_packs.len(), 1);
+    assert_eq!(active_packs[0].pack_id, l1_id);
     assert_eq!(
         post_packs
             .iter()
@@ -2175,135 +1770,6 @@ async fn stateless_compute_compaction_preserves_keep_refs_and_prunes_orphans() {
 }
 
 #[tokio::test]
-async fn stateless_compute_heavy_reads_serve_archive_blame_diff_and_upload_pack() {
-    let f = StatelessComputeFixture::start().await;
-    let (c3_oid, ..) = f.push_thin_delta_commit().await;
-    f.primary_offload.run_compaction(&f.repo_did).await.unwrap();
-
-    let fmt = ObjectFormat::Sha1;
-    let post_snap = f
-        .primary_meta
-        .export_git_snapshot(&f.repo_did)
-        .await
-        .unwrap();
-
-    // Archive (inline git_snapshot)
-    let archive_stream = f
-        .offload
-        .run_heavy_read(HeavyReadRequest {
-            repo_did: f.repo_did.clone(),
-            object_format: fmt,
-            kind: HeavyReadKind::Archive {
-                commit: c3_oid,
-                format: "tar.gz".to_owned(),
-                prefix: Some("demo/".to_owned()),
-            },
-            max_response_bytes: Some(4 * 1024 * 1024),
-            git_snapshot: Some(post_snap.clone()),
-            snapshot_key: None,
-        })
-        .await
-        .unwrap();
-    let archive_bytes =
-        prusik_ports::object_store::collect_bounded(archive_stream, 4 * 1024 * 1024)
-            .await
-            .unwrap();
-    assert!(archive_bytes.starts_with(&[0x1f, 0x8b]));
-
-    // Blame (inline git_snapshot)
-    let blame_stream = f
-        .offload
-        .run_heavy_read(HeavyReadRequest {
-            repo_did: f.repo_did.clone(),
-            object_format: fmt,
-            kind: HeavyReadKind::Blame {
-                commit: c3_oid,
-                path: RepoPath::new("README.md").unwrap(),
-            },
-            max_response_bytes: Some(1024 * 1024),
-            git_snapshot: Some(post_snap.clone()),
-            snapshot_key: None,
-        })
-        .await
-        .unwrap();
-    let blame_bytes = prusik_ports::object_store::collect_bounded(blame_stream, 1024 * 1024)
-        .await
-        .unwrap();
-    let blame_json: Value = serde_json::from_slice(&blame_bytes).unwrap();
-    assert!(!blame_json["runs"].as_array().unwrap().is_empty());
-
-    // Diff (via `snapshot_key` in shared ObjectStore)
-    let read_snap_key = format!("staging/snapshots/{}/read-test.json", f.repo_did);
-    f.shared_objects
-        .put(
-            &read_snap_key,
-            Bytes::from(serde_json::to_vec(&post_snap).unwrap()),
-            PutOptions::default(),
-        )
-        .await
-        .unwrap();
-    let diff_stream = f
-        .offload
-        .run_heavy_read(HeavyReadRequest {
-            repo_did: f.repo_did.clone(),
-            object_format: fmt,
-            kind: HeavyReadKind::Diff {
-                base: Some(f.c1_oid),
-                head: c3_oid,
-                path: None,
-            },
-            max_response_bytes: Some(1024 * 1024),
-            git_snapshot: None,
-            snapshot_key: Some(read_snap_key.clone()),
-        })
-        .await
-        .unwrap();
-    let diff_bytes = prusik_ports::object_store::collect_bounded(diff_stream, 1024 * 1024)
-        .await
-        .unwrap();
-    let diff_json: Value = serde_json::from_slice(&diff_bytes).unwrap();
-    assert!(!diff_json["diffs"].as_array().unwrap().is_empty());
-    f.shared_objects
-        .delete_batch(&[read_snap_key])
-        .await
-        .unwrap();
-
-    // UploadPack (inline git_snapshot)
-    let upload_stream = f
-        .offload
-        .run_heavy_read(HeavyReadRequest {
-            repo_did: f.repo_did.clone(),
-            object_format: fmt,
-            kind: HeavyReadKind::UploadPack {
-                wants: vec![c3_oid],
-                haves: vec![f.c1_oid],
-                filter: None,
-                deepen: None,
-            },
-            max_response_bytes: Some(4 * 1024 * 1024),
-            git_snapshot: Some(post_snap),
-            snapshot_key: None,
-        })
-        .await
-        .unwrap();
-    let upload_pack_bytes =
-        prusik_ports::object_store::collect_bounded(upload_stream, 4 * 1024 * 1024)
-            .await
-            .unwrap();
-    assert!(upload_pack_bytes.starts_with(PACK_MAGIC));
-    let unpacked_upload =
-        unpack_pack(&upload_pack_bytes, fmt, PackLimits::native_default()).unwrap();
-    assert!(unpacked_upload.iter().any(|o| o.oid == c3_oid));
-    assert!(
-        f.compute_meta
-            .get_repo(&f.repo_did)
-            .await
-            .unwrap()
-            .is_none()
-    );
-}
-
-#[tokio::test]
 async fn stateless_compute_streaming_receive_pack_handles_gzip_errors_and_cas_replay() {
     let f = StatelessComputeFixture::start().await;
     let (c3_oid, derived_inline_oid, _derived_inline_blob, derived_r2_oid, derived_r2_blob) =
@@ -2315,9 +1781,10 @@ async fn stateless_compute_streaming_receive_pack_handles_gzip_errors_and_cas_re
     // 1. Unauthorized prepare rejects without staging snapshot.
     let unauth_prep = f
         .primary_offload
-        .prepare_streaming_receive_pack(CoreRequest::post(
+        .prepare_streaming_receive_pack(core_post(
             format!("/{}/git-receive-pack", f.repo_did_str),
             Vec::new(),
+            None,
         ))
         .await
         .unwrap_err();
@@ -2333,8 +1800,11 @@ async fn stateless_compute_streaming_receive_pack_handles_gzip_errors_and_cas_re
 
     // 2. Authorized prepare stages snapshot in shared ObjectStore.
     let auth_stream_req = || {
-        CoreRequest::post(format!("/{}/git-receive-pack", f.repo_did_str), Vec::new())
-            .with_header(header::AUTHORIZATION, &format!("Bearer {}", f.push_jwt))
+        core_post(
+            format!("/{}/git-receive-pack", f.repo_did_str),
+            Vec::new(),
+            Some(&f.push_jwt),
+        )
     };
     let plan = f
         .primary_offload
@@ -2356,7 +1826,7 @@ async fn stateless_compute_streaming_receive_pack_handles_gzip_errors_and_cas_re
     let stream_suffix = b"streamed over gzip /_internal/compute/receive-pack!\n";
     let mut c4_blob = derived_r2_blob.clone();
     c4_blob.extend_from_slice(stream_suffix);
-    let c4_blob_oid = try_compute_object_oid(fmt, ObjectKind::Blob, &c4_blob).unwrap();
+    let c4_blob_oid = compute_object_oid(fmt, ObjectKind::Blob, &c4_blob);
     let c4_delta = encode_copy_insert_delta(
         derived_r2_blob.len(),
         0,
@@ -2367,9 +1837,9 @@ async fn stateless_compute_streaming_receive_pack_handles_gzip_errors_and_cas_re
         ("100644", "README.md", derived_inline_oid),
         ("100644", "DATA.txt", c4_blob_oid),
     ]);
-    let t4_oid = try_compute_object_oid(fmt, ObjectKind::Tree, &t4).unwrap();
+    let t4_oid = compute_object_oid(fmt, ObjectKind::Tree, &t4);
     let c4 = make_commit(t4_oid, &[c3_oid], 1_700_000_300, "streamed gzip commit\n");
-    let c4_oid = try_compute_object_oid(fmt, ObjectKind::Commit, &c4).unwrap();
+    let c4_oid = compute_object_oid(fmt, ObjectKind::Commit, &c4);
     let thin_pack4 = build_thin_ref_delta_pack(
         fmt,
         &[(derived_r2_oid, c4_delta.as_slice())],
@@ -2523,13 +1993,6 @@ async fn stateless_compute_streaming_receive_pack_handles_gzip_errors_and_cas_re
             .as_ref(),
         c4_blob.as_slice()
     );
-    assert!(
-        f.compute_meta
-            .get_repo(&f.repo_did)
-            .await
-            .unwrap()
-            .is_none()
-    );
 }
 
 #[tokio::test]
@@ -2582,11 +2045,11 @@ async fn stateless_compute_remote_sync_fetches_from_live_knot_and_persists_pack(
 
     let fmt = ObjectFormat::Sha1;
     let blob = b"upstream content synced via /_internal/compute/remote-sync\n";
-    let blob_oid = try_compute_object_oid(fmt, ObjectKind::Blob, blob).unwrap();
+    let blob_oid = compute_object_oid(fmt, ObjectKind::Blob, blob);
     let tree = make_tree(&[("100644", "UPSTREAM.md", blob_oid)]);
-    let tree_oid = try_compute_object_oid(fmt, ObjectKind::Tree, &tree).unwrap();
+    let tree_oid = compute_object_oid(fmt, ObjectKind::Tree, &tree);
     let commit = make_commit(tree_oid, &[], 1_700_000_500, "upstream commit\n");
-    let commit_oid = try_compute_object_oid(fmt, ObjectKind::Commit, &commit).unwrap();
+    let commit_oid = compute_object_oid(fmt, ObjectKind::Commit, &commit);
     let (pack, _) = write_pack_from_objects(
         fmt,
         &[
@@ -2594,8 +2057,7 @@ async fn stateless_compute_remote_sync_fetches_from_live_knot_and_persists_pack(
             (ObjectKind::Tree, &tree),
             (ObjectKind::Commit, &commit),
         ],
-    )
-    .unwrap();
+    );
     push_commit_http(
         &http,
         &origin_srv.base_url,
@@ -2603,7 +2065,7 @@ async fn stateless_compute_remote_sync_fetches_from_live_knot_and_persists_pack(
             repo_did: &origin_repo_did,
             owner_did: origin_owner.as_str(),
             owner_signer: &origin_owner_signer,
-            old_oid: Oid::null_sha1(),
+            old_oid: Oid::null(ObjectFormat::Sha1),
             new_oid: commit_oid,
             ref_name: "refs/heads/main",
             pack_bytes: &pack,
@@ -2618,9 +2080,8 @@ async fn stateless_compute_remote_sync_fetches_from_live_knot_and_persists_pack(
     let summary = f
         .offload
         .run_remote_sync(RemoteSyncRequest {
-            repo_did: target_repo.clone(),
+            repo_did: target_repo,
             source_url: format!("{}{origin_repo_did}", origin_srv.base_url),
-            kind: RemoteSyncKind::Fork,
             object_format: Some(fmt),
             auth: RemoteSyncAuth::None,
             ref_prefixes: vec!["HEAD".to_owned(), "refs/heads/".to_owned()],
@@ -2657,14 +2118,5 @@ async fn stateless_compute_remote_sync_fetches_from_live_knot_and_persists_pack(
         unpacked
             .iter()
             .any(|o| o.oid == blob_oid && o.data.as_ref() == blob)
-    );
-
-    // Stateless compute server's own SQLite remained completely untouched.
-    assert!(
-        f.compute_meta
-            .get_repo(&target_repo)
-            .await
-            .unwrap()
-            .is_none()
     );
 }

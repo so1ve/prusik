@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::storage::sqlite_util::{map_sql, open_sqlite, parse_hosted_repo_row};
 
-const REPO_MIGRATIONS: &[(i64, &str)] = &[
+pub(super) const REPO_MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../../../../sql/repo/0001_init.sql")),
     (
         2,

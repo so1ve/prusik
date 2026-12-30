@@ -60,16 +60,16 @@ pub type ByteStream =
     Pin<Box<dyn futures::Stream<Item = Result<Bytes, error::PortError>> + 'static>>;
 
 pub use compute::{
-    CompactionRequest, CompactionSummary, ComputeOffload, HeavyIngestRequest, HeavyReadKind,
-    HeavyReadRequest, OffloadedReceivePackResult, PreparedPackSummary, ReceivePackCaps,
-    RejectedRefCommand, RemoteSyncAuth, RemoteSyncKind, RemoteSyncRequest, RemoteSyncSummary,
-    RepoGitSnapshot,
+    CompactionRequest, CompactionSummary, ComputeOffload, HeavyIngestRequest,
+    OffloadedReceivePackResult, PreparedPackSummary, ReceivePackCaps, RejectedRefCommand,
+    RemoteSyncAuth, RemoteSyncRequest, RemoteSyncSummary, RepoGitSnapshot,
 };
 pub use error::PortError;
-pub use firehose::{FirehoseFrame, FirehoseHub};
+pub use firehose::{FirehoseFrame, FirehoseHub, FirehoseReplay};
 pub use git_meta::{
     CommitGraphPage, CommitGraphQuery, CommitHead, CommitRow, CompactionSwapTx, GitMetaReader,
-    GitObjectReader, PackLocation, PackMeta, PackState, RefSnapshot, RefTransition, RefUpdate,
+    GitObjectReader, ObjectData, ObjectHeader, PackLocation, PackMeta, PackState, RefSnapshot,
+    RefTransition, RefUpdate,
 };
 pub use http_preconditions::{
     ByteRange, RangeError, etag_matches, etag_matches_value, if_range_allows,
@@ -91,5 +91,5 @@ pub use repo_meta::{
     SpaceLease, StoredBlobMeta, StoredRecord, SwapCondition,
 };
 pub use runtime::{
-    Clock, Entropy, HttpClient, HttpRequest, HttpResponse, ManualClock, SeededEntropy, Signer,
+    Clock, Entropy, HttpClient, HttpRequest, HttpResponse, NotifyRetryJob, NotifyRetryQueue, Signer,
 };

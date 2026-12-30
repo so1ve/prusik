@@ -66,12 +66,7 @@ export async function wasmRunRepoCompaction(
   signingKeyHex: string,
   bridge: HostBridge,
 ): Promise<CompactionSummaryDto> {
-  const json = (await run_repo_compaction(
-    repoDid,
-    configJson,
-    signingKeyHex,
-    bridge,
-  )) as string;
+  const json = await run_repo_compaction(repoDid, configJson, signingKeyHex, bridge);
   return JSON.parse(json) as CompactionSummaryDto;
 }
 
@@ -118,11 +113,10 @@ export async function wasmCommitStreamingReceivePack(
 }
 
 export function wasmSignServiceJwt(
+  hostname: string,
+  signingKeyHex: string,
   audience: string,
   lxm: string,
-  configJson: string,
-  signingKeyHex: string,
-  bridge: Pick<HostBridge, "nowUnixMicros" | "randomBytes">,
 ): string {
-  return sign_service_jwt(audience, lxm, configJson, signingKeyHex, bridge);
+  return sign_service_jwt(hostname, signingKeyHex, audience, lxm);
 }

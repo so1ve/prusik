@@ -1,7 +1,7 @@
 //! `org.tangled.feed.comment` and `org.tangled.feed.reaction` record schemas
 //! and validation.
 
-use prusik_types::{AccountDid, Oid, RecordBody, RepoDid};
+use prusik_types::{AccountDid, Oid, RecordBody, RepoDid, WireError};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -14,7 +14,7 @@ use super::common::{
 use crate::blobs::ClaimedBlob;
 use crate::{
     COMMENT_COLLECTION, COMMIT_EMBED_TYPE, GIT_OID_TYPE, MARKDOWN_TYPE, REACTION_COLLECTION,
-    SocialError, SocialResult, comment_collection, patch_collection, ticket_collection,
+    SocialResult, comment_collection, patch_collection, ticket_collection,
 };
 
 // ── org.tangled.feed.comment ────────────────────────────────────────────────
@@ -71,7 +71,7 @@ impl CommentDraft {
                 if let Some(kind) = embed.kind.as_deref()
                     && kind != COMMIT_EMBED_TYPE
                 {
-                    return Err(SocialError::invalid_request(format!(
+                    return Err(WireError::invalid_request(format!(
                         "this knot takes {COMMIT_EMBED_TYPE} as a comment embed, and the embed's \
                          $type is {kind}"
                     )));
@@ -192,12 +192,12 @@ impl ReactionKind {
     pub fn new(value: impl Into<String>) -> SocialResult<Self> {
         let value = value.into();
         if value.is_empty() || value.len() > MAX_REACTION_BYTES {
-            return Err(SocialError::invalid_request(format!(
+            return Err(WireError::invalid_request(format!(
                 "reaction {value:?} isn't one emoji of at most {MAX_REACTION_BYTES} bytes"
             )));
         }
         if graphemes(&value) > 1 {
-            return Err(SocialError::invalid_request(format!(
+            return Err(WireError::invalid_request(format!(
                 "reaction {value:?} is longer than one grapheme"
             )));
         }
@@ -212,7 +212,7 @@ impl ReactionKind {
 impl<'de> Deserialize<'de> for ReactionKind {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = String::deserialize(deserializer)?;
-        Self::new(raw).map_err(|err| serde::de::Error::custom(&err.message))
+        Self::new(raw).map_err(|err| serde::de::Error::custom(err.message()))
     }
 }
 

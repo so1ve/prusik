@@ -17,19 +17,6 @@ pub fn advertise_upload_pack_v2(format: ObjectFormat, agent: Option<&str>) -> Ve
     let mut out = Vec::new();
     pkt::write_line_truncated(&mut out, "# service=git-upload-pack");
     pkt::write_flush(&mut out);
-    write_upload_pack_v2_caps(&mut out, format, agent);
-    out
-}
-
-/// Formats raw protocol v2 capability advertisement without the HTTP `#
-/// service=` preamble.
-pub fn advertise_upload_pack_v2_raw(format: ObjectFormat, agent: Option<&str>) -> Vec<u8> {
-    let mut out = Vec::new();
-    write_upload_pack_v2_caps(&mut out, format, agent);
-    out
-}
-
-fn write_upload_pack_v2_caps(out: &mut Vec<u8>, format: ObjectFormat, agent: Option<&str>) {
     let agent = agent.unwrap_or(DEFAULT_AGENT);
     let lines = [
         "version 2".to_string(),
@@ -41,9 +28,10 @@ fn write_upload_pack_v2_caps(out: &mut Vec<u8>, format: ObjectFormat, agent: Opt
         format!("object-format={}", format.capability()),
     ];
     for line in &lines {
-        pkt::write_line_truncated(out, line);
+        pkt::write_line_truncated(&mut out, line);
     }
-    pkt::write_flush(out);
+    pkt::write_flush(&mut out);
+    out
 }
 
 /// Formats `GET info/refs?service=git-upload-pack` for protocol v0/v1 (with
@@ -57,30 +45,6 @@ pub fn advertise_upload_pack_v1(
     let mut out = Vec::new();
     pkt::write_line_truncated(&mut out, "# service=git-upload-pack");
     pkt::write_flush(&mut out);
-    write_upload_pack_v1_refs(&mut out, format, refs, peeled, agent);
-    out
-}
-
-/// Formats raw protocol v0/v1 upload-pack advertisement without the HTTP `#
-/// service=` preamble.
-pub fn advertise_upload_pack_v1_raw(
-    format: ObjectFormat,
-    refs: &RefSnapshot,
-    peeled: &BTreeMap<RefName, Oid>,
-    agent: Option<&str>,
-) -> Vec<u8> {
-    let mut out = Vec::new();
-    write_upload_pack_v1_refs(&mut out, format, refs, peeled, agent);
-    out
-}
-
-fn write_upload_pack_v1_refs(
-    out: &mut Vec<u8>,
-    format: ObjectFormat,
-    refs: &RefSnapshot,
-    peeled: &BTreeMap<RefName, Oid>,
-    agent: Option<&str>,
-) {
     let agent = agent.unwrap_or(DEFAULT_AGENT);
     let head_ref = refs.default_branch.head_ref();
     let head_oid = refs.refs.get(&head_ref).copied();
@@ -99,23 +63,23 @@ fn write_upload_pack_v1_refs(
     if let Some(oid) = head_oid {
         let caps = format!("{base_caps} symref=HEAD:{head_ref}");
         let line = format!("{oid} HEAD\0{caps}");
-        pkt::write_line_truncated(out, &line);
+        pkt::write_line_truncated(&mut out, &line);
         for (name, target) in public_refs {
-            pkt::write_line_truncated(out, &format!("{target} {name}"));
+            pkt::write_line_truncated(&mut out, &format!("{target} {name}"));
             if let Some(peeled_oid) = peeled.get(name) {
-                pkt::write_line_truncated(out, &format!("{peeled_oid} {name}^{{}}"));
+                pkt::write_line_truncated(&mut out, &format!("{peeled_oid} {name}^{{}}"));
             }
         }
     } else if let Some(((first_name, first_oid), rest)) = public_refs.split_first() {
         let line = format!("{first_oid} {first_name}\0{base_caps}");
-        pkt::write_line_truncated(out, &line);
+        pkt::write_line_truncated(&mut out, &line);
         if let Some(peeled_oid) = peeled.get(*first_name) {
-            pkt::write_line_truncated(out, &format!("{peeled_oid} {first_name}^{{}}"));
+            pkt::write_line_truncated(&mut out, &format!("{peeled_oid} {first_name}^{{}}"));
         }
         for (name, target) in rest {
-            pkt::write_line_truncated(out, &format!("{target} {name}"));
+            pkt::write_line_truncated(&mut out, &format!("{target} {name}"));
             if let Some(peeled_oid) = peeled.get(*name) {
-                pkt::write_line_truncated(out, &format!("{peeled_oid} {name}^{{}}"));
+                pkt::write_line_truncated(&mut out, &format!("{peeled_oid} {name}^{{}}"));
             }
         }
     } else {
@@ -123,9 +87,10 @@ fn write_upload_pack_v1_refs(
             "{} capabilities^{{}}\0{base_caps} symref=HEAD:{head_ref}",
             format.null_oid()
         );
-        pkt::write_line_truncated(out, &line);
+        pkt::write_line_truncated(&mut out, &line);
     }
-    pkt::write_flush(out);
+    pkt::write_flush(&mut out);
+    out
 }
 
 /// Formats `GET info/refs?service=git-receive-pack` (protocol v0/v1 with HTTP
@@ -138,28 +103,6 @@ pub fn advertise_receive_pack(
     let mut out = Vec::new();
     pkt::write_line_truncated(&mut out, "# service=git-receive-pack");
     pkt::write_flush(&mut out);
-    write_receive_pack_refs(&mut out, format, refs, agent);
-    out
-}
-
-/// Formats raw protocol v0/v1 receive-pack advertisement without the HTTP `#
-/// service=` preamble.
-pub fn advertise_receive_pack_raw(
-    format: ObjectFormat,
-    refs: &RefSnapshot,
-    agent: Option<&str>,
-) -> Vec<u8> {
-    let mut out = Vec::new();
-    write_receive_pack_refs(&mut out, format, refs, agent);
-    out
-}
-
-fn write_receive_pack_refs(
-    out: &mut Vec<u8>,
-    format: ObjectFormat,
-    refs: &RefSnapshot,
-    agent: Option<&str>,
-) {
     let agent = agent.unwrap_or(DEFAULT_AGENT);
     let head_ref = refs.default_branch.head_ref();
     let caps = format!(
@@ -174,15 +117,16 @@ fn write_receive_pack_refs(
         .collect();
 
     if let Some(((first_name, first_oid), rest)) = public_refs.split_first() {
-        pkt::write_line_truncated(out, &format!("{first_oid} {first_name}\0{caps}"));
+        pkt::write_line_truncated(&mut out, &format!("{first_oid} {first_name}\0{caps}"));
         for (name, target) in rest {
-            pkt::write_line_truncated(out, &format!("{target} {name}"));
+            pkt::write_line_truncated(&mut out, &format!("{target} {name}"));
         }
     } else {
         pkt::write_line_truncated(
-            out,
+            &mut out,
             &format!("{} capabilities^{{}}\0{caps}", format.null_oid()),
         );
     }
-    pkt::write_flush(out);
+    pkt::write_flush(&mut out);
+    out
 }

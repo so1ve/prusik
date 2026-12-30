@@ -15,6 +15,7 @@ gix-hash.workspace = true
 gix-imara-diff.workspace = true
 gix-object.workspace = true
 http.workspace = true
+percent-encoding.workspace = true
 prusik-ports.workspace = true
 prusik-types.workspace = true
 serde.workspace = true

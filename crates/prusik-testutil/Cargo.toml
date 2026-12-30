@@ -9,12 +9,14 @@ publish = false
 [dependencies]
 bytes.workspace = true
 flate2.workspace = true
+futures.workspace = true
 gix-hash.workspace = true
 gix-object.workspace = true
 http.workspace = true
 prusik-ports.workspace = true
 prusik-types.workspace = true
 serde_json.workspace = true
+unsigned-varint.workspace = true
 
 [lints]
 workspace = true

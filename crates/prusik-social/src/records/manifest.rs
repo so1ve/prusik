@@ -3,6 +3,7 @@
 
 use prusik_types::{
     AccountDid, ContributionPolicy, RecordBody, RepoDid, RepoName, UnixSeconds, Visibility,
+    WireError,
 };
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize, Serializer};
@@ -13,9 +14,7 @@ use super::common::{
     MAX_DESCRIPTION_GRAPHEMES, MAX_TOPIC_BYTES, MAX_TOPICS, decode_record, encode_cbor, graphemes,
     kind_matches,
 };
-use crate::{
-    MANIFEST_COLLECTION, MANIFEST_DECLARATION_TYPE, SocialError, SocialResult, format_created_at,
-};
+use crate::{MANIFEST_COLLECTION, MANIFEST_DECLARATION_TYPE, SocialResult};
 
 /// Upstream fork/mirror source declared on a repository manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,10 +43,10 @@ impl ManifestMeta {
         if let Some(desc) = &self.description {
             let count = graphemes(desc);
             if count == 0 {
-                return Err(SocialError::invalid_request("Description is empty"));
+                return Err(WireError::invalid_request("Description is empty"));
             }
             if count > MAX_DESCRIPTION_GRAPHEMES {
-                return Err(SocialError::invalid_request(format!(
+                return Err(WireError::invalid_request(format!(
                     "Description of {count} graphemes is over the {MAX_DESCRIPTION_GRAPHEMES} \
                      grapheme limit"
                 )));
@@ -55,14 +54,14 @@ impl ManifestMeta {
         }
         if let Some(topics) = &self.topics {
             if topics.len() > MAX_TOPICS {
-                return Err(SocialError::invalid_request(format!(
+                return Err(WireError::invalid_request(format!(
                     "{} topics are over the {MAX_TOPICS} limit",
                     topics.len()
                 )));
             }
             for topic in topics {
                 if topic.len() > MAX_TOPIC_BYTES {
-                    return Err(SocialError::invalid_request(format!(
+                    return Err(WireError::invalid_request(format!(
                         "Topic of {} bytes is over the {MAX_TOPIC_BYTES} byte limit",
                         topic.len()
                     )));
@@ -136,7 +135,7 @@ impl ManifestUpdateInput {
         if let Some(decl_kind) = draft.declaration.kind.as_deref()
             && decl_kind != MANIFEST_DECLARATION_TYPE
         {
-            return Err(SocialError::invalid_request(format!(
+            return Err(WireError::invalid_request(format!(
                 "manifest declaration `$type` is {decl_kind}, expected {MANIFEST_DECLARATION_TYPE}"
             )));
         }
@@ -169,7 +168,7 @@ impl ManifestUpdateInput {
         current_description: Option<&str>,
     ) -> SocialResult<ManifestEffects> {
         if &self.owner != expected_owner || &self.name != expected_name {
-            return Err(SocialError::invalid_request(format!(
+            return Err(WireError::invalid_request(format!(
                 "a manifest's declaration is immutable: expected ({}, {}), got ({}, {})",
                 expected_owner.as_str(),
                 expected_name.as_str(),
@@ -180,7 +179,7 @@ impl ManifestUpdateInput {
         let mut effects = ManifestEffects::default();
         match (current_policy, self.meta.contribution_policy) {
             (Some(_), None) => {
-                return Err(SocialError::invalid_request(
+                return Err(WireError::invalid_request(
                     "clearing the manifest's contributionPolicy isn't supported; set it to a policy",
                 ));
             }
@@ -191,13 +190,13 @@ impl ManifestUpdateInput {
         }
         match (current_visibility, self.meta.visibility) {
             (Visibility::Public, Some(Visibility::Private)) => {
-                return Err(SocialError::invalid_request(
+                return Err(WireError::invalid_request(
                     "a public repo can't be made private because its data is already out on the \
                      firehose",
                 ));
             }
             (Visibility::Private, None) => {
-                return Err(SocialError::invalid_request(
+                return Err(WireError::invalid_request(
                     "a private repo's manifest has to say its visibility, and setting it to \
                      public publishes the repo",
                 ));
@@ -237,7 +236,7 @@ impl ManifestRecord {
             owner,
             name,
             meta,
-            created_at: format_created_at(created_at)?,
+            created_at: created_at.to_rfc3339_utc(),
             editor,
         })
     }

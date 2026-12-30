@@ -1,7 +1,9 @@
 use prusik_ports::{ReceivePackCaps, RefUpdate};
 use prusik_types::{ObjectFormat, Oid, RefName, RefTransition};
 
-use super::{parse_typed_oid, sanitize_report_text, sanitize_truncated, trim_lf};
+use super::{
+    parse_object_format_cap, parse_typed_oid, sanitize_report_text, sanitize_truncated, trim_lf,
+};
 use crate::error::GitError;
 use crate::pkt::{self, PktLine, SidebandChannel};
 
@@ -23,18 +25,6 @@ pub struct ReceiveCommand {
 }
 
 impl ReceiveCommand {
-    pub fn is_create(&self) -> bool {
-        self.old.is_null() && !self.new.is_null()
-    }
-
-    pub fn is_delete(&self) -> bool {
-        self.new.is_null() && !self.old.is_null()
-    }
-
-    pub fn is_advance(&self) -> bool {
-        !self.old.is_null() && !self.new.is_null()
-    }
-
     /// Converts a valid public command into a [`RefUpdate`].
     ///
     /// Returns `None` for reserved refs, invalid ref names, or no-op null->null
@@ -219,16 +209,7 @@ fn parse_receive_caps(
             "ofs-delta" => caps.ofs_delta = true,
             other => {
                 if let Some(val) = other.strip_prefix("object-format=") {
-                    let fmt = ObjectFormat::from_capability(val).ok_or_else(|| {
-                        GitError::Protocol(format!("unknown object-format capability: {val}"))
-                    })?;
-                    if fmt != expected_format {
-                        return Err(GitError::UnsupportedObjectFormat {
-                            expected: expected_format,
-                            actual: fmt,
-                        });
-                    }
-                    caps.object_format = Some(fmt);
+                    caps.object_format = Some(parse_object_format_cap(val, expected_format)?);
                 } else if let Some(val) = other.strip_prefix("agent=") {
                     caps.agent = Some(val.to_string());
                 }

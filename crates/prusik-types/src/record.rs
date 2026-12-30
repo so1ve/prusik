@@ -38,11 +38,6 @@ pub fn dag_cbor_cid(block: &[u8]) -> Cid {
     )
 }
 
-/// Computes the CIDv1 (`raw`, `sha2-256`) of arbitrary blob bytes.
-pub fn raw_blob_cid(bytes: &[u8]) -> Cid {
-    Cid::new_v1(RAW_CODEC, sha2_256_multihash(&Sha256::digest(bytes).into()))
-}
-
 /// 32-byte SHA-256 digest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Sha256Digest([u8; SHA2_256_BYTES]);
@@ -293,7 +288,10 @@ impl RecordBody {
     pub fn from_cbor<T: Serialize>(value: &T) -> Result<Self, RecordBodyError> {
         let encoded = serde_ipld_dagcbor::to_vec(value)
             .map_err(|e| RecordBodyError::NotDagCbor(e.to_string()))?;
-        Self::new(encoded)
+        if encoded.len() > MAX_RECORD_LEN {
+            return Err(RecordBodyError::Oversized(encoded.len()));
+        }
+        Ok(Self(encoded))
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -440,8 +438,6 @@ impl fmt::Display for RecordAddress {
 pub struct SubjectNumber(NonZeroU32);
 
 impl SubjectNumber {
-    pub const FIRST: Self = Self(NonZeroU32::MIN);
-
     pub const fn new(value: u32) -> Option<Self> {
         match NonZeroU32::new(value) {
             Some(v) => Some(Self(v)),
@@ -451,13 +447,6 @@ impl SubjectNumber {
 
     pub const fn get(self) -> u32 {
         self.0.get()
-    }
-
-    pub const fn after(self) -> Option<Self> {
-        match self.0.checked_add(1) {
-            Some(next) => Some(Self(next)),
-            None => None,
-        }
     }
 }
 

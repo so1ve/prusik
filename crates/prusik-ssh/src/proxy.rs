@@ -234,4 +234,27 @@ mod tests {
         plain.read_to_end(&mut plain_rest).await.unwrap();
         assert_eq!(plain_rest, b"SSH-2.0-OpenSSH\r\n");
     }
+
+    #[tokio::test]
+    async fn read_v1_rejects_malformed_truncated_and_overlong_p_headers_on_tcp_wire() {
+        let overlong = format!("PROXY TCP4 {}\r\n", "1".repeat(MAX_V1_HEADER));
+        for payload in [
+            b"PROXY BAD\r\n".as_slice(),
+            b"PROXY TCP4 198.51.100.4".as_slice(),
+            b"PRAXY TCP4 198.51.100.4 203.0.113.1 51234 22\r\n".as_slice(),
+            overlong.as_bytes(),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client.write_all(payload).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut server = listener.accept().await.unwrap().0;
+            assert_eq!(
+                read_v1(&mut server).await,
+                Err(MalformedProxyHeader),
+                "{payload:?}"
+            );
+        }
+    }
 }

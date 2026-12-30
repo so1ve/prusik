@@ -5,14 +5,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use flate2::{Decompress, FlushDecompress, Status as FlateStatus};
 use futures::StreamExt;
 use http::{HeaderName, StatusCode, header};
 use prusik_git::{
-    DELIM_PKT, FLUSH_PKT, MAX_PKT_DATA, MAX_PKT_LEN, PktLine, RESPONSE_END_PKT, parse_pkt_lines,
+    DELIM_PKT, FLUSH_PKT, GitError, MAX_PKT_DATA, MAX_PKT_LEN, PackFeedStatus, PackStreamFramer,
+    PktLine, RESPONSE_END_PKT, parse_hex_len, parse_pkt_lines, push_hex_len,
 };
 use prusik_ports::{ByteStream, PortError};
-use prusik_types::{AccountDid, PackLimits};
+use prusik_types::{AccountDid, ObjectFormat, PackLimits};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
@@ -91,33 +91,6 @@ impl OwnedPktLine {
     }
 }
 
-fn push_hex_len(out: &mut Vec<u8>, len: usize) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    out.push(HEX[(len >> 12) & 0xf]);
-    out.push(HEX[(len >> 8) & 0xf]);
-    out.push(HEX[(len >> 4) & 0xf]);
-    out.push(HEX[len & 0xf]);
-}
-
-fn parse_hex_len(prefix: &[u8; 4]) -> Result<usize, WireBridgeError> {
-    let mut len = 0usize;
-    for &b in prefix {
-        let nibble = match b {
-            b'0'..=b'9' => (b - b'0') as usize,
-            b'a'..=b'f' => (b - b'a' + 10) as usize,
-            b'A'..=b'F' => (b - b'A' + 10) as usize,
-            _ => {
-                return Err(WireBridgeError::Protocol(format!(
-                    "invalid pkt-line length {:?}",
-                    String::from_utf8_lossy(prefix)
-                )));
-            }
-        };
-        len = (len << 4) | nibble;
-    }
-    Ok(len)
-}
-
 /// Reads a single pkt-line frame asynchronously from `reader`.
 pub async fn read_pkt_line<R: AsyncRead + Unpin>(
     reader: &mut R,
@@ -137,7 +110,7 @@ pub async fn read_pkt_line<R: AsyncRead + Unpin>(
         filled += n;
     }
 
-    let len = parse_hex_len(&prefix)?;
+    let len = parse_hex_len(&prefix).map_err(|err| WireBridgeError::Protocol(err.to_string()))?;
     match len {
         0 => Ok(OwnedPktLine::Flush),
         1 => Ok(OwnedPktLine::Delim),
@@ -359,8 +332,7 @@ impl V1ResponseInspector {
             if self.buf.len() < 4 {
                 break;
             }
-            let prefix: [u8; 4] = [self.buf[0], self.buf[1], self.buf[2], self.buf[3]];
-            let Ok(len) = parse_hex_len(&prefix) else {
+            let Ok(len) = parse_hex_len(&self.buf[..4]) else {
                 self.saw_ready_or_post_nak_data = true;
                 self.inspect_done = true;
                 break;
@@ -552,340 +524,10 @@ where
     }
 }
 
-/// Incremental, O(1)-RAM Git packfile stream boundary detector with strict
-/// [`PackLimits`] enforcement.
-///
-/// Over SSH, `git send-pack` writes the packfile and immediately waits for
-/// `report-status` without closing stdin. This framer tracks entry headers,
-/// varint bounds, and zlib stream boundaries using a fixed 8 KiB scratch buffer
-/// so the HTTP streaming upload terminates on the exact final checksum byte
-/// without buffering the packfile in memory, deadlocking on SSH EOF, or
-/// allowing zlib bombs / varint DoS to spin the runtime.
-pub struct PackStreamFramer {
-    hash_len: usize,
-    limits: PackLimits,
-    total_pack_bytes: u64,
-    total_inflated_bytes: u64,
-    state: PackFramerState,
-    objects_remaining: u32,
-}
-
-enum PackFramerState {
-    Header {
-        buf: [u8; 12],
-        filled: usize,
-    },
-    EntryHeader {
-        first_byte: bool,
-        obj_type: u8,
-        declared_size: u64,
-        shift: u32,
-    },
-    OfsDeltaOffset {
-        first_byte: bool,
-        back_offset: u64,
-        declared_size: u64,
-    },
-    RefDeltaBase {
-        remaining: usize,
-        declared_size: u64,
-    },
-    Zlib {
-        decomp: Box<Decompress>,
-        declared_size: u64,
-    },
-    Trailer {
-        remaining: usize,
-    },
-    Done,
-}
-
-/// Result of feeding a chunk into [`PackStreamFramer`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PackFeedStatus {
-    /// Need more bytes from the input stream.
-    NeedMore,
-    /// Packfile ended cleanly at `consumed` bytes within the fed slice.
-    Done { consumed: usize },
-}
-
-impl PackStreamFramer {
-    pub fn new(hash_len: usize) -> Self {
-        Self::with_limits(hash_len, PackLimits::native_default())
-    }
-
-    pub fn with_limits(hash_len: usize, limits: PackLimits) -> Self {
-        Self {
-            hash_len,
-            limits,
-            total_pack_bytes: 0,
-            total_inflated_bytes: 0,
-            state: PackFramerState::Header {
-                buf: [0u8; 12],
-                filled: 0,
-            },
-            objects_remaining: 0,
-        }
-    }
-
-    fn account_pack_bytes(&mut self, delta: usize) -> Result<(), WireBridgeError> {
-        self.total_pack_bytes = self.total_pack_bytes.saturating_add(delta as u64);
-        self.limits
-            .check_pack_bytes(self.total_pack_bytes)
-            .map_err(|_| WireBridgeError::TooLarge)
-    }
-
-    pub fn feed(&mut self, input: &[u8]) -> Result<PackFeedStatus, WireBridgeError> {
-        let mut pos = 0usize;
-        let mut scratch = [0u8; 8192];
-
-        loop {
-            let prev_pos = pos;
-            match &mut self.state {
-                PackFramerState::Done => {
-                    return Ok(PackFeedStatus::Done { consumed: pos });
-                }
-                PackFramerState::Header { buf, filled } => {
-                    if pos >= input.len() {
-                        return Ok(PackFeedStatus::NeedMore);
-                    }
-                    let take = (12 - *filled).min(input.len() - pos);
-                    buf[*filled..*filled + take].copy_from_slice(&input[pos..pos + take]);
-                    *filled += take;
-                    pos += take;
-                    let completed_header = (*filled == 12).then_some(*buf);
-                    self.account_pack_bytes(pos - prev_pos)?;
-                    if let Some(hdr) = completed_header {
-                        if &hdr[0..4] != b"PACK" {
-                            return Err(WireBridgeError::Protocol(
-                                "invalid packfile magic".to_owned(),
-                            ));
-                        }
-                        let version = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-                        if version != 2 && version != 3 {
-                            return Err(WireBridgeError::Protocol(format!(
-                                "unsupported packfile version {version}"
-                            )));
-                        }
-                        let count = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-                        self.limits
-                            .check_objects(count as usize)
-                            .map_err(|_| WireBridgeError::TooLarge)?;
-                        self.objects_remaining = count;
-                        self.state = if count == 0 {
-                            PackFramerState::Trailer {
-                                remaining: self.hash_len,
-                            }
-                        } else {
-                            PackFramerState::EntryHeader {
-                                first_byte: true,
-                                obj_type: 0,
-                                declared_size: 0,
-                                shift: 0,
-                            }
-                        };
-                    }
-                }
-                PackFramerState::EntryHeader {
-                    first_byte,
-                    obj_type,
-                    declared_size,
-                    shift,
-                } => {
-                    if pos >= input.len() {
-                        return Ok(PackFeedStatus::NeedMore);
-                    }
-                    let byte = input[pos];
-                    pos += 1;
-                    if *first_byte {
-                        let kind = (byte >> 4) & 0x07;
-                        if matches!(kind, 0 | 5) {
-                            return Err(WireBridgeError::Protocol(format!(
-                                "invalid pack entry type {kind}"
-                            )));
-                        }
-                        *obj_type = kind;
-                        *declared_size = u64::from(byte & 0x0f);
-                        *shift = 4;
-                        *first_byte = false;
-                    } else {
-                        let bits = u64::from(byte & 0x7f);
-                        if *shift >= 64 || (*shift > 57 && (bits >> (64 - *shift)) != 0) {
-                            return Err(WireBridgeError::Protocol(
-                                "pack entry size varint overflow".to_owned(),
-                            ));
-                        }
-                        *declared_size |= bits << *shift;
-                        *shift += 7;
-                    }
-                    let finished = byte & 0x80 == 0;
-                    let kind = *obj_type;
-                    let size = *declared_size;
-                    self.account_pack_bytes(pos - prev_pos)?;
-                    if finished {
-                        self.limits
-                            .check_object_bytes(size)
-                            .map_err(|_| WireBridgeError::TooLarge)?;
-                        self.limits
-                            .check_total_inflated_bytes(
-                                self.total_inflated_bytes.saturating_add(size),
-                            )
-                            .map_err(|_| WireBridgeError::TooLarge)?;
-                        self.state = match kind {
-                            6 => PackFramerState::OfsDeltaOffset {
-                                first_byte: true,
-                                back_offset: 0,
-                                declared_size: size,
-                            },
-                            7 => PackFramerState::RefDeltaBase {
-                                remaining: self.hash_len,
-                                declared_size: size,
-                            },
-                            _ => PackFramerState::Zlib {
-                                decomp: Box::new(Decompress::new(true)),
-                                declared_size: size,
-                            },
-                        };
-                    }
-                }
-                PackFramerState::OfsDeltaOffset {
-                    first_byte,
-                    back_offset,
-                    declared_size,
-                } => {
-                    if pos >= input.len() {
-                        return Ok(PackFeedStatus::NeedMore);
-                    }
-                    let byte = input[pos];
-                    pos += 1;
-                    if *first_byte {
-                        *back_offset = u64::from(byte & 0x7f);
-                        *first_byte = false;
-                    } else {
-                        *back_offset = back_offset
-                            .checked_add(1)
-                            .and_then(|v| v.checked_mul(128))
-                            .ok_or_else(|| {
-                                WireBridgeError::Protocol(
-                                    "pack OFS_DELTA offset varint overflow".to_owned(),
-                                )
-                            })?
-                            | u64::from(byte & 0x7f);
-                    }
-                    let finished = byte & 0x80 == 0;
-                    let offset = *back_offset;
-                    let size = *declared_size;
-                    self.account_pack_bytes(pos - prev_pos)?;
-                    if finished {
-                        if offset == 0 {
-                            return Err(WireBridgeError::Protocol(
-                                "pack OFS_DELTA back offset must be positive".to_owned(),
-                            ));
-                        }
-                        self.state = PackFramerState::Zlib {
-                            decomp: Box::new(Decompress::new(true)),
-                            declared_size: size,
-                        };
-                    }
-                }
-                PackFramerState::RefDeltaBase {
-                    remaining,
-                    declared_size,
-                } => {
-                    if pos >= input.len() {
-                        return Ok(PackFeedStatus::NeedMore);
-                    }
-                    let take = (*remaining).min(input.len() - pos);
-                    *remaining -= take;
-                    pos += take;
-                    let done_base = *remaining == 0;
-                    let size = *declared_size;
-                    self.account_pack_bytes(pos - prev_pos)?;
-                    if done_base {
-                        self.state = PackFramerState::Zlib {
-                            decomp: Box::new(Decompress::new(true)),
-                            declared_size: size,
-                        };
-                    }
-                }
-                PackFramerState::Zlib {
-                    decomp,
-                    declared_size,
-                } => {
-                    if pos >= input.len() {
-                        return Ok(PackFeedStatus::NeedMore);
-                    }
-                    let before_in = decomp.total_in();
-                    let before_out = decomp.total_out();
-                    let status = decomp
-                        .decompress(&input[pos..], &mut scratch, FlushDecompress::None)
-                        .map_err(|err| {
-                            WireBridgeError::Protocol(format!("pack zlib stream error: {err}"))
-                        })?;
-                    let consumed_in = (decomp.total_in() - before_in) as usize;
-                    let produced_out = decomp.total_out() - before_out;
-                    let total_entry_out = decomp.total_out();
-                    let expected_size = *declared_size;
-                    pos += consumed_in;
-
-                    self.account_pack_bytes(pos - prev_pos)?;
-                    self.total_inflated_bytes =
-                        self.total_inflated_bytes.saturating_add(produced_out);
-
-                    if total_entry_out > expected_size {
-                        return Err(WireBridgeError::Protocol(format!(
-                            "pack entry inflated bytes {total_entry_out} exceed declared size {expected_size}"
-                        )));
-                    }
-                    self.limits
-                        .check_total_inflated_bytes(self.total_inflated_bytes)
-                        .map_err(|_| WireBridgeError::TooLarge)?;
-
-                    match status {
-                        FlateStatus::StreamEnd => {
-                            if total_entry_out != expected_size {
-                                return Err(WireBridgeError::Protocol(format!(
-                                    "pack entry inflated size {total_entry_out} does not match declared size {expected_size}"
-                                )));
-                            }
-                            self.objects_remaining -= 1;
-                            self.state = if self.objects_remaining == 0 {
-                                PackFramerState::Trailer {
-                                    remaining: self.hash_len,
-                                }
-                            } else {
-                                PackFramerState::EntryHeader {
-                                    first_byte: true,
-                                    obj_type: 0,
-                                    declared_size: 0,
-                                    shift: 0,
-                                }
-                            };
-                        }
-                        FlateStatus::Ok => {}
-                        FlateStatus::BufError => {
-                            if consumed_in == 0 && produced_out == 0 {
-                                return Ok(PackFeedStatus::NeedMore);
-                            }
-                        }
-                    }
-                }
-                PackFramerState::Trailer { remaining } => {
-                    if pos >= input.len() {
-                        return Ok(PackFeedStatus::NeedMore);
-                    }
-                    let take = (*remaining).min(input.len() - pos);
-                    *remaining -= take;
-                    pos += take;
-                    let done_trailer = *remaining == 0;
-                    self.account_pack_bytes(pos - prev_pos)?;
-                    if done_trailer {
-                        self.state = PackFramerState::Done;
-                        return Ok(PackFeedStatus::Done { consumed: pos });
-                    }
-                }
-            }
-        }
+fn map_pack_framer_error(err: GitError) -> WireBridgeError {
+    match err {
+        GitError::LimitExceeded(_) => WireBridgeError::TooLarge,
+        other => WireBridgeError::Protocol(other.to_string()),
     }
 }
 
@@ -922,7 +564,7 @@ where
     let mut command_count = 0usize;
     let mut has_push_options = false;
     let mut needs_pack = false;
-    let mut hash_len = 20usize;
+    let mut object_format = ObjectFormat::Sha1;
 
     loop {
         let pkt = tokio::time::timeout(RECEIVE_BODY_DEADLINE, read_pkt_line(reader))
@@ -969,7 +611,7 @@ where
                             (parts.next(), parts.next(), parts.next())
                         {
                             if old_hex.len() == 64 || new_hex.len() == 64 {
-                                hash_len = 32;
+                                object_format = ObjectFormat::Sha256;
                             }
                             if !is_all_zero_hex(new_hex) {
                                 needs_pack = true;
@@ -1060,7 +702,7 @@ where
                 if tx.send(Ok(Bytes::from(header_bytes))).await.is_err() {
                     return Ok(());
                 }
-                let mut framer = PackStreamFramer::new(hash_len);
+                let mut framer = PackStreamFramer::new(object_format, PackLimits::native_default());
                 let mut buf = vec![0u8; READ_CHUNK_BYTES];
                 loop {
                     let n = reader.read(&mut buf).await?;
@@ -1069,7 +711,7 @@ where
                             "EOF before receive-pack packfile completed".to_owned(),
                         ));
                     }
-                    match framer.feed(&buf[..n])? {
+                    match framer.feed(&buf[..n]).map_err(map_pack_framer_error)? {
                         PackFeedStatus::NeedMore => {
                             if tx
                                 .send(Ok(Bytes::copy_from_slice(&buf[..n])))
@@ -1186,11 +828,9 @@ pub async fn write_raw_pkt_data<W: AsyncWrite + Unpin>(
 
 #[cfg(test)]
 mod tests {
-    use prusik_git::{
-        advertise_receive_pack, advertise_upload_pack_v2, empty_pack, write_pack_from_objects,
-    };
+    use prusik_git::{advertise_receive_pack, advertise_upload_pack_v2};
     use prusik_ports::RefSnapshot;
-    use prusik_types::{BranchName, ObjectFormat, ObjectKind};
+    use prusik_types::BranchName;
 
     use super::*;
 
@@ -1212,187 +852,6 @@ mod tests {
     }
 
     #[test]
-    fn pack_stream_framer_handles_empty_sha1_sha256_and_byte_by_byte_packs() {
-        for (format, hash_len) in [(ObjectFormat::Sha1, 20), (ObjectFormat::Sha256, 32)] {
-            // Empty pack
-            let empty = empty_pack(format);
-            let mut framer = PackStreamFramer::new(hash_len);
-            assert_eq!(
-                framer.feed(&empty).unwrap(),
-                PackFeedStatus::Done {
-                    consumed: empty.len()
-                }
-            );
-
-            // Multi-object pack with trailing extra bytes, fed 1 byte at a time
-            let (pack, _) = write_pack_from_objects(
-                format,
-                &[
-                    (ObjectKind::Blob, b"hello prusik ssh\n"),
-                    (ObjectKind::Blob, b"second blob content with more bytes"),
-                ],
-            )
-            .unwrap();
-            let mut with_trailing = pack.to_vec();
-            with_trailing.extend_from_slice(b"EXTRA_TRAILING");
-
-            let mut framer = PackStreamFramer::new(hash_len);
-            let mut total_consumed = 0usize;
-            for byte in with_trailing.chunks(1) {
-                match framer.feed(byte).unwrap() {
-                    PackFeedStatus::NeedMore => total_consumed += 1,
-                    PackFeedStatus::Done { consumed } => {
-                        total_consumed += consumed;
-                        break;
-                    }
-                }
-            }
-            assert_eq!(total_consumed, pack.len());
-        }
-    }
-
-    #[test]
-    fn pack_stream_framer_rejects_zlib_bomb_size_mismatch_varint_overflow_and_caps() {
-        use std::io::Write as _;
-
-        use flate2::Compression;
-        use flate2::write::ZlibEncoder;
-        use prusik_git::encode_entry_header;
-
-        let make_pack_header = |count: u32| -> Vec<u8> {
-            let mut out = Vec::new();
-            out.extend_from_slice(b"PACK");
-            out.extend_from_slice(&2u32.to_be_bytes());
-            out.extend_from_slice(&count.to_be_bytes());
-            out
-        };
-
-        let zlib_bytes = |raw: &[u8]| -> Vec<u8> {
-            let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
-            enc.write_all(raw).unwrap();
-            enc.finish().unwrap()
-        };
-
-        // 1. Zlib bomb: header claims 64 bytes, compressed stream inflates to 1
-        //    MiB.
-        let mut bomb = make_pack_header(1);
-        encode_entry_header(3, 64, &mut bomb);
-        bomb.extend_from_slice(&zlib_bytes(&vec![0u8; 1024 * 1024]));
-        let mut framer = PackStreamFramer::new(20);
-        assert!(matches!(
-            framer.feed(&bomb),
-            Err(WireBridgeError::Protocol(_))
-        ));
-
-        // 2. Declared size exceeding `max_object_bytes` rejected immediately at
-        //    header.
-        let mut oversized_hdr = make_pack_header(1);
-        encode_entry_header(3, 8192, &mut oversized_hdr);
-        let tight = PackLimits {
-            max_object_bytes: 4096,
-            max_total_inflated_bytes: 8192,
-            max_objects: 2,
-            max_pack_bytes: 1024,
-            max_delta_depth: 50,
-        };
-        let mut framer = PackStreamFramer::with_limits(20, tight);
-        assert!(matches!(
-            framer.feed(&oversized_hdr),
-            Err(WireBridgeError::TooLarge)
-        ));
-
-        // 3. Under-inflated entry (declared 100 bytes, actual zlib stream 5
-        //    bytes) rejected on StreamEnd.
-        let mut under = make_pack_header(1);
-        encode_entry_header(3, 100, &mut under);
-        under.extend_from_slice(&zlib_bytes(b"hello"));
-        let mut framer = PackStreamFramer::new(20);
-        assert!(matches!(
-            framer.feed(&under),
-            Err(WireBridgeError::Protocol(_))
-        ));
-
-        // 4. EntryHeader size varint overflow (10 continuation bytes).
-        let mut bad_size_varint = make_pack_header(1);
-        bad_size_varint.push(0x80 | (3 << 4) | 0x0f);
-        bad_size_varint.extend_from_slice(&[0xff; 10]);
-        let mut framer = PackStreamFramer::new(20);
-        assert!(matches!(
-            framer.feed(&bad_size_varint),
-            Err(WireBridgeError::Protocol(_))
-        ));
-
-        // 5. OFS_DELTA zero back-offset and varint overflow.
-        let mut zero_ofs = make_pack_header(1);
-        encode_entry_header(6, 4, &mut zero_ofs);
-        zero_ofs.push(0x00);
-        let mut framer = PackStreamFramer::new(20);
-        assert!(matches!(
-            framer.feed(&zero_ofs),
-            Err(WireBridgeError::Protocol(_))
-        ));
-
-        let mut overflow_ofs = make_pack_header(1);
-        encode_entry_header(6, 4, &mut overflow_ofs);
-        overflow_ofs.extend_from_slice(&[0xff; 10]);
-        let mut framer = PackStreamFramer::new(20);
-        assert!(matches!(
-            framer.feed(&overflow_ofs),
-            Err(WireBridgeError::Protocol(_))
-        ));
-
-        let mut zero_cont_ofs = make_pack_header(1);
-        encode_entry_header(6, 4, &mut zero_cont_ofs);
-        zero_cont_ofs.extend_from_slice(&[0x80; 11]);
-        let mut framer = PackStreamFramer::new(20);
-        assert!(matches!(
-            framer.feed(&zero_cont_ofs),
-            Err(WireBridgeError::Protocol(_))
-        ));
-
-        // 6. Object count exceeding `max_objects` rejected at header.
-        let too_many_objs = make_pack_header(3);
-        let mut framer = PackStreamFramer::with_limits(20, tight);
-        assert!(matches!(
-            framer.feed(&too_many_objs),
-            Err(WireBridgeError::TooLarge)
-        ));
-
-        // 7. Cumulative inflated bytes exceeding `max_total_inflated_bytes`.
-        let (two_blob_pack, _) = write_pack_from_objects(
-            ObjectFormat::Sha1,
-            &[
-                (ObjectKind::Blob, &[b'a'; 600]),
-                (ObjectKind::Blob, &[b'b'; 600]),
-            ],
-        )
-        .unwrap();
-        let tight_inflated = PackLimits {
-            max_object_bytes: 1000,
-            max_total_inflated_bytes: 1000,
-            max_objects: 10,
-            max_pack_bytes: 100_000,
-            max_delta_depth: 50,
-        };
-        let mut framer = PackStreamFramer::with_limits(20, tight_inflated);
-        assert!(matches!(
-            framer.feed(&two_blob_pack),
-            Err(WireBridgeError::TooLarge)
-        ));
-
-        // 8. Total compressed pack bytes exceeding `max_pack_bytes`.
-        let tight_pack = PackLimits {
-            max_pack_bytes: 20,
-            ..PackLimits::native_default()
-        };
-        let mut framer = PackStreamFramer::with_limits(20, tight_pack);
-        assert!(matches!(
-            framer.feed(&two_blob_pack),
-            Err(WireBridgeError::TooLarge)
-        ));
-    }
-
-    #[test]
     fn v1_response_inspector_distinguishes_acks_only_from_ready_and_pack() {
         let mut acks_only = V1ResponseInspector::default();
         acks_only.feed(b"0038ACK 1111111111111111111111111111111111111111 common\n0008NAK\n");
@@ -1402,6 +861,30 @@ mod tests {
         ready.feed(
             b"0037ACK 1111111111111111111111111111111111111111 ready\n0008NAK\n0031ACK 1111111111111111111111111111111111111111\nPACK...",
         );
+        assert!(ready.saw_ready_or_post_nak_data);
+    }
+
+    #[test]
+    fn v1_response_inspector_handles_split_pkt_line_headers() {
+        // Split 4-byte hex length prefixes across chunks for shallow + flush +
+        // common ACK + NAK -> still negotiation-only.
+        let negotiation = b"0035shallow 2222222222222222222222222222222222222222\n00000038ACK 1111111111111111111111111111111111111111 common\n0008NAK\n";
+        let mut acks_only = V1ResponseInspector::default();
+        for chunk in negotiation.chunks(2) {
+            acks_only.feed(chunk);
+        }
+        assert!(!acks_only.saw_ready_or_post_nak_data);
+
+        // Post-NAK bytes arriving in a later chunk flip the detector to true.
+        acks_only.feed(b"PACK");
+        assert!(acks_only.saw_ready_or_post_nak_data);
+
+        // Split 4-byte header on `ACK <oid> ready\n` detects readiness cleanly.
+        let ready_wire = b"0037ACK 1111111111111111111111111111111111111111 ready\n0008NAK\n";
+        let mut ready = V1ResponseInspector::default();
+        for chunk in ready_wire.chunks(1) {
+            ready.feed(chunk);
+        }
         assert!(ready.saw_ready_or_post_nak_data);
     }
 }

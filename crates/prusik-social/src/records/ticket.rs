@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use prusik_types::{AccountDid, BranchName, LabelKey, RecordBody, RefName, RepoDid};
+use prusik_types::{AccountDid, BranchName, LabelKey, RecordBody, RefName, RepoDid, WireError};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -14,10 +14,7 @@ use super::common::{
     MarkdownMarkup, MarkupIn, decode_record, encode_cbor, graphemes, kind_matches, on_this_repo,
     validate_markdown_text,
 };
-use crate::{
-    INLINE_MARKUP_TYPE, LABEL_TOKEN_TYPE, MARKDOWN_TYPE, SocialError, SocialResult,
-    TICKET_COLLECTION,
-};
+use crate::{INLINE_MARKUP_TYPE, LABEL_TOKEN_TYPE, MARKDOWN_TYPE, SocialResult, TICKET_COLLECTION};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -52,18 +49,18 @@ impl TargetBranch {
     pub fn new(value: impl Into<String>) -> SocialResult<Self> {
         let value = value.into();
         if value.starts_with("refs/") {
-            return Err(SocialError::invalid_request(
+            return Err(WireError::invalid_request(
                 "target branch is the bare branch name, without the refs/ prefix",
             ));
         }
         if value.len() > MAX_TARGET_BRANCH_BYTES {
-            return Err(SocialError::invalid_request(format!(
+            return Err(WireError::invalid_request(format!(
                 "target branch of {} bytes is over the {MAX_TARGET_BRANCH_BYTES} byte limit",
                 value.len()
             )));
         }
         let branch = BranchName::new(&value).map_err(|err| {
-            SocialError::invalid_request(format!("target branch isn't a valid branch name: {err}"))
+            WireError::invalid_request(format!("target branch isn't a valid branch name: {err}"))
         })?;
         Ok(Self(branch))
     }
@@ -84,7 +81,7 @@ impl TargetBranch {
 impl<'de> Deserialize<'de> for TargetBranch {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = String::deserialize(deserializer)?;
-        Self::new(raw).map_err(|err| serde::de::Error::custom(&err.message))
+        Self::new(raw).map_err(|err| serde::de::Error::custom(err.message()))
     }
 }
 
@@ -201,7 +198,7 @@ impl TicketDraft {
         let raw: TicketIn = decode_record(value, TICKET_COLLECTION)?;
         kind_matches(raw.kind.as_deref(), TICKET_COLLECTION)?;
         if raw.labels.is_some() {
-            return Err(SocialError::invalid_request(
+            return Err(WireError::invalid_request(
                 "labels are atproto self-labels this knot doesn't store; please leave labels out",
             ));
         }
@@ -215,7 +212,7 @@ impl TicketDraft {
                 if let Some(declared) = inline.kind.as_deref()
                     && declared != INLINE_MARKUP_TYPE
                 {
-                    return Err(SocialError::invalid_request(format!(
+                    return Err(WireError::invalid_request(format!(
                         "a ticket's title is {INLINE_MARKUP_TYPE}, and this one declares {declared}"
                     )));
                 }
@@ -229,14 +226,14 @@ impl TicketDraft {
             None => None,
             Some("open") => Some(TicketState::Open),
             Some("closed" | "completed") if opening => {
-                return Err(SocialError::invalid_request(
+                return Err(WireError::invalid_request(
                     "a ticket opens in the open state; close or complete it with putRecord",
                 ));
             }
             Some("closed") => Some(TicketState::Closed),
             Some("completed") => Some(TicketState::Completed),
             Some(other) => {
-                return Err(SocialError::invalid_request(format!(
+                return Err(WireError::invalid_request(format!(
                     "a ticket's state is open, closed or completed, and this one is {other}"
                 )));
             }
@@ -260,15 +257,13 @@ impl TicketDraft {
         let assignees = raw.assignees.filter(|list| !list.is_empty());
         if let Some(assignees) = &assignees {
             if assignees.len() > MAX_ASSIGNEES {
-                return Err(SocialError::invalid_request(format!(
+                return Err(WireError::invalid_request(format!(
                     "{} assignees are over the {MAX_ASSIGNEES} limit",
                     assignees.len()
                 )));
             }
             if assignees.iter().collect::<BTreeSet<_>>().len() != assignees.len() {
-                return Err(SocialError::invalid_request(
-                    "assignees lists someone twice",
-                ));
+                return Err(WireError::invalid_request("assignees lists someone twice"));
             }
         }
 
@@ -292,19 +287,19 @@ impl TicketDraft {
 
 fn validate_title(text: &str) -> SocialResult<()> {
     if text.trim().is_empty() {
-        return Err(SocialError::invalid_request(
+        return Err(WireError::invalid_request(
             "title is unusable: title is empty",
         ));
     }
     if text.len() > MAX_TITLE_BYTES {
-        return Err(SocialError::invalid_request(format!(
+        return Err(WireError::invalid_request(format!(
             "title is unusable: title of {} bytes is over the {MAX_TITLE_BYTES} byte limit",
             text.len()
         )));
     }
     let count = graphemes(text);
     if count > MAX_TITLE_GRAPHEMES {
-        return Err(SocialError::invalid_request(format!(
+        return Err(WireError::invalid_request(format!(
             "title is unusable: title of {count} graphemes is over the {MAX_TITLE_GRAPHEMES} \
              grapheme limit"
         )));

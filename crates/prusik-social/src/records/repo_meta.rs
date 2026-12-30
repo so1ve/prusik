@@ -1,7 +1,9 @@
 //! Repository metadata social records: `org.tangled.graph.collaborator`,
 //! `org.tangled.label.definition`, and `org.tangled.repo.artifact`.
 
-use prusik_types::{AccountDid, DidRkey, Oid, RecordAddress, RecordBody, RecordRkey, UnixSeconds};
+use prusik_types::{
+    AccountDid, DidRkey, Oid, RecordAddress, RecordBody, RecordRkey, UnixSeconds, WireError,
+};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -12,8 +14,8 @@ use super::common::{
 };
 use crate::blobs::{ClaimedBlob, MAX_ARTIFACT_BYTES, validate_blob_mime};
 use crate::{
-    ARTIFACT_COLLECTION, COLLABORATOR_COLLECTION, GIT_OID_TYPE, LABEL_DEF_COLLECTION, SocialError,
-    SocialResult, collaborator_collection, format_created_at,
+    ARTIFACT_COLLECTION, COLLABORATOR_COLLECTION, GIT_OID_TYPE, LABEL_DEF_COLLECTION, SocialResult,
+    collaborator_collection,
 };
 
 // ── org.tangled.graph.collaborator ──────────────────────────────────────────
@@ -35,10 +37,10 @@ pub struct CollaboratorRecord {
 }
 
 impl CollaboratorRecord {
-    pub fn new(created_at: UnixSeconds) -> SocialResult<Self> {
-        Ok(Self {
-            created_at: format_created_at(created_at)?,
-        })
+    pub fn new(created_at: UnixSeconds) -> Self {
+        Self {
+            created_at: created_at.to_rfc3339_utc(),
+        }
     }
 
     pub fn body(&self) -> SocialResult<RecordBody> {
@@ -57,11 +59,11 @@ impl CollaboratorRecord {
         kind_matches(draft.kind.as_deref(), COLLABORATOR_COLLECTION)?;
         let (address, subject) = Self::parse_subject_rkey(rkey)?;
         if &subject == repo_owner {
-            return Err(SocialError::invalid_request(
+            return Err(WireError::invalid_request(
                 "the repository owner already has access, so a collaborator grant cannot target the owner",
             ));
         }
-        let body = Self::new(created_at)?.body()?;
+        let body = Self::new(created_at).body()?;
         Ok((address, subject, body))
     }
 
@@ -69,18 +71,18 @@ impl CollaboratorRecord {
     /// [`DidRkey`] fitting MST).
     pub fn parse_subject_rkey(rkey: Option<&str>) -> SocialResult<(RecordAddress, AccountDid)> {
         let raw = rkey.ok_or_else(|| {
-            SocialError::invalid_request(
+            WireError::invalid_request(
                 "a collaborator grant's record key is the subject's DID; send that DID as the rkey",
             )
         })?;
         let did_rkey = DidRkey::new(raw).map_err(|_| {
-            SocialError::invalid_request(format!(
+            WireError::invalid_request(format!(
                 "a collaborator grant's record key is the subject's DID, and {raw} isn't a valid DID rkey"
             ))
         })?;
-        let subject = AccountDid::new(did_rkey.as_str()).map_err(SocialError::from)?;
+        let subject = AccountDid::new(did_rkey.as_str())?;
         let address = RecordAddress::new(collaborator_collection(), RecordRkey::subject(did_rkey))
-            .map_err(|err| SocialError::invalid_request(err.to_string()))?;
+            .map_err(|err| WireError::invalid_request(err.to_string()))?;
         Ok((address, subject))
     }
 }
@@ -114,16 +116,16 @@ impl LabelName {
         let value = value.into();
         let count = graphemes(&value);
         if count == 0 {
-            return Err(SocialError::invalid_request("Label name is empty"));
+            return Err(WireError::invalid_request("Label name is empty"));
         }
         if value.len() > MAX_LABEL_BYTES {
-            return Err(SocialError::invalid_request(format!(
+            return Err(WireError::invalid_request(format!(
                 "Label name of {} bytes is over the {MAX_LABEL_BYTES} byte limit",
                 value.len()
             )));
         }
         if count > MAX_LABEL_GRAPHEMES {
-            return Err(SocialError::invalid_request(format!(
+            return Err(WireError::invalid_request(format!(
                 "Label name of {count} graphemes is over the {MAX_LABEL_GRAPHEMES} grapheme limit"
             )));
         }
@@ -138,7 +140,7 @@ impl LabelName {
 impl<'de> Deserialize<'de> for LabelName {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = String::deserialize(deserializer)?;
-        Self::new(raw).map_err(|err| serde::de::Error::custom(&err.message))
+        Self::new(raw).map_err(|err| serde::de::Error::custom(err.message()))
     }
 }
 
@@ -154,7 +156,7 @@ impl LabelColor {
             && value.starts_with('#')
             && value[1..].bytes().all(|b| b.is_ascii_hexdigit());
         if !valid {
-            return Err(SocialError::invalid_request(
+            return Err(WireError::invalid_request(
                 "Color must read as a hex value like #79FFE1, of three, four, six or eight digits",
             ));
         }
@@ -169,7 +171,7 @@ impl LabelColor {
 impl<'de> Deserialize<'de> for LabelColor {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = String::deserialize(deserializer)?;
-        Self::new(raw).map_err(|err| serde::de::Error::custom(&err.message))
+        Self::new(raw).map_err(|err| serde::de::Error::custom(err.message()))
     }
 }
 
@@ -211,7 +213,7 @@ impl LabelDefDraft {
             .and_then(|rk| rk.as_label_key())
             .map(RecordRkey::composed)
             .ok_or_else(|| {
-                SocialError::invalid_request(
+                WireError::invalid_request(
                     "a label def's record key is the slug the owner chooses; send that slug as \
                      the rkey",
                 )
@@ -296,7 +298,7 @@ impl ArtifactDraft {
         kind_matches(raw.kind.as_deref(), ARTIFACT_COLLECTION)?;
         let subject = raw.subject.validate()?;
         if raw.artifact.size > MAX_ARTIFACT_BYTES {
-            return Err(SocialError::invalid_request(format!(
+            return Err(WireError::invalid_request(format!(
                 "An artifact of {} bytes is over the {MAX_ARTIFACT_BYTES}-byte limit.",
                 raw.artifact.size
             )));

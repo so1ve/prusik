@@ -3,14 +3,14 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use bytes::Bytes;
 use gix_object::tree::EntryKind;
 use prusik_ports::{CommitRow, PackLocation};
-use prusik_types::{ObjectFormat, ObjectKind, Oid};
+use prusik_types::{ObjectFormat, ObjectKind, Oid, PackLimits};
 
+use crate::delta::apply_delta;
 use crate::error::GitError;
 use crate::filter::{FetchFilter, NormalizedFilter};
-use crate::hash::PackHasher;
 use crate::pack::{
-    PACK_MAGIC, PACK_VERSION, RawEntryKind, compress_entry, decode_entry_header, empty_pack,
-    encode_entry_header, extract_commit_row,
+    RawEntryKind, begin_pack, compress_entry, decode_entry_header, empty_pack, encode_entry_header,
+    estimate_pack_capacity, extract_commit_row, finish_pack, inflate_bounded,
 };
 use crate::reader::PackObjectReader;
 use crate::wire::DeepenSpec;
@@ -34,54 +34,31 @@ pub struct BuiltPack {
     pub pack_bytes: Bytes,
     pub object_count: u32,
     pub checksum: Oid,
-    pub included_oids: Vec<Oid>,
     pub shallow: Vec<Oid>,
     pub unshallow: Vec<Oid>,
-}
-
-/// Pure helper that writes a self-contained Git PACK v2 from raw `(ObjectKind,
-/// bytes)` objects.
-pub fn write_pack_from_objects(
-    format: ObjectFormat,
-    objects: &[(ObjectKind, &[u8])],
-) -> Result<(Bytes, Oid), GitError> {
-    let count = u32::try_from(objects.len())
-        .map_err(|_| GitError::Pack("pack object count overflows u32".into()))?;
-    let mut out = Vec::new();
-    out.extend_from_slice(PACK_MAGIC);
-    out.extend_from_slice(&PACK_VERSION.to_be_bytes());
-    out.extend_from_slice(&count.to_be_bytes());
-    for &(kind, data) in objects {
-        compress_entry(kind, data, &mut out)?;
-    }
-    let mut hasher = PackHasher::new(format);
-    hasher.update(&out);
-    let checksum = hasher.try_finalize()?;
-    out.extend_from_slice(checksum.as_bytes());
-    Ok((Bytes::from(out), checksum))
 }
 
 /// Builds a self-contained Git PACK v2 satisfying `req` (`wants`, `haves`,
 /// `filter`, and optional shallow/deepen boundaries) using `RepoMetaStore`
 /// commit-graph + [`PackObjectReader`].
 ///
-/// Uses a zero-recompression raw entry fast path whenever a selected object is
-/// stored as a non-delta base entry, falling back to reconstruction + zlib
-/// encoding for stored deltas.
+/// Uses a zero-recompression raw entry fast path for stored non-delta bases
+/// and in-pack deltas (copying matching `REF_DELTA` entries verbatim and
+/// re-headering `OFS_DELTA` entries as `REF_DELTA` up to
+/// `limits.max_delta_depth`), reconstructing deltas only when their base is
+/// excluded from the emitted pack or when breaking chains exceeding
+/// `limits.max_delta_depth`.
 pub async fn build_pack(
     reader: &PackObjectReader,
     req: &PackBuildRequest,
 ) -> Result<BuiltPack, GitError> {
     let format = reader.format();
     if req.wants.is_empty() {
-        let pack_bytes = empty_pack(format);
-        let checksum = Oid::from_bytes(&pack_bytes[pack_bytes.len() - format.hash_len()..])
-            .expect("empty pack has valid checksum");
+        let (pack_bytes, checksum) = empty_pack(format);
         return Ok(BuiltPack {
             pack_bytes,
             object_count: 0,
             checksum,
-            included_oids: Vec::new(),
             shallow: Vec::new(),
             unshallow: Vec::new(),
         });
@@ -90,7 +67,7 @@ pub async fn build_pack(
     reader.prefer_whole_pack_cache();
 
     let filter = req.filter.normalize();
-    let mut commit_cache: HashMap<Oid, CommitRow> = HashMap::new();
+    let mut commit_cache = CommitCache::default();
 
     // Step 1: Classify wanted OIDs (commits, annotated tags, or directly wanted
     // trees/blobs).
@@ -113,47 +90,34 @@ pub async fn build_pack(
             ObjectKind::Tree => direct_trees.push(oid),
             ObjectKind::Blob => direct_blobs.push(oid),
             ObjectKind::Tag => {
-                want_tags.push(oid);
-                let mut cur = oid;
-                for _ in 0..16 {
-                    let Some((k, data)) =
-                        reader.read(&cur, reader.limits().max_object_bytes).await?
-                    else {
-                        return Err(GitError::MissingObject(cur));
-                    };
-                    if k != ObjectKind::Tag {
-                        match k {
-                            ObjectKind::Commit => want_commits.push(cur),
-                            ObjectKind::Tree => direct_trees.push(cur),
-                            ObjectKind::Blob => direct_blobs.push(cur),
-                            ObjectKind::Tag => unreachable!(),
-                        }
-                        break;
-                    }
-                    if cur != oid {
-                        want_tags.push(cur);
-                    }
-                    let tag =
-                        gix_object::TagRef::from_bytes(&data, format.kind()).map_err(|e| {
-                            GitError::CorruptObject {
-                                oid: Some(cur),
-                                message: format!("invalid tag: {e}"),
-                            }
-                        })?;
-                    cur = Oid::from(tag.target());
+                let Some((tags, target_kind, target_oid)) = reader.peel_tag_chain(oid).await?
+                else {
+                    return Err(GitError::MissingObject(oid));
+                };
+                want_tags.extend(tags);
+                match target_kind {
+                    ObjectKind::Commit => want_commits.push(target_oid),
+                    ObjectKind::Tree => direct_trees.push(target_oid),
+                    ObjectKind::Blob => direct_blobs.push(target_oid),
+                    ObjectKind::Tag => unreachable!("peel_tag_chain always returns a non-tag"),
                 }
             }
         }
     }
 
-    // Step 2: Resolve existing `haves` and compute commit reachability /
-    // shallow boundaries.
-    let mut valid_haves = Vec::new();
+    // Step 2: Resolve existing `haves`, separating commit haves from non-commit
+    // haves so non-commit objects never trigger repeated commit-graph / pack
+    // lookups during commit traversal or boundary tree exclusion.
+    let mut excluded_objects: HashSet<Oid> = HashSet::new();
+    let mut have_commits = Vec::new();
     if !req.haves.is_empty() {
         let have_locs = reader.lookup_locations(&req.haves).await?;
-        for (oid, loc) in req.haves.iter().zip(have_locs) {
-            if loc.is_some() {
-                valid_haves.push(*oid);
+        for (&oid, loc) in req.haves.iter().zip(have_locs) {
+            if let Some(loc) = loc
+                && excluded_objects.insert(oid)
+                && loc.kind == ObjectKind::Commit
+            {
+                have_commits.push(oid);
             }
         }
     }
@@ -163,7 +127,7 @@ pub async fn build_pack(
         walk_commits_shallow(
             reader,
             &want_commits,
-            &valid_haves,
+            &have_commits,
             &client_shallow,
             &req.deepen,
             &mut commit_cache,
@@ -173,7 +137,7 @@ pub async fn build_pack(
         let (selected, boundary) = walk_commits_standard(
             reader,
             &want_commits,
-            &valid_haves,
+            &have_commits,
             &client_shallow,
             &mut commit_cache,
         )
@@ -183,15 +147,20 @@ pub async fn build_pack(
 
     // Step 3: Collect uninteresting trees/blobs from boundary `have` commits
     // (only when trees are needed).
-    let mut excluded_objects: HashSet<Oid> = valid_haves.iter().copied().collect();
     if !boundary_haves.is_empty()
         && (!filter.excludes_all_trees() || !direct_trees.is_empty() || !direct_blobs.is_empty())
     {
         let mut excluded_tree_roots = Vec::new();
-        prefetch_commits(reader, &boundary_haves, &boundary_haves, &mut commit_cache).await?;
-        for oid in &boundary_haves {
-            if let Some(row) = load_commit(reader, *oid, &boundary_haves, &mut commit_cache).await?
-            {
+        commit_cache
+            .prefetch(
+                reader,
+                &boundary_haves,
+                &boundary_haves,
+                boundary_haves.len(),
+            )
+            .await?;
+        for &oid in &boundary_haves {
+            if let Some(row) = commit_cache.load(reader, oid, &boundary_haves, 1).await? {
                 excluded_tree_roots.push(row.tree_oid);
             }
         }
@@ -222,7 +191,7 @@ pub async fn build_pack(
     let mut tree_frontier: Vec<(Oid, Option<u32>)> = Vec::new();
     if !filter.excludes_all_trees() {
         for &commit_oid in &selected_commits {
-            if let Some(row) = commit_cache.get(&commit_oid) {
+            if let Some(row) = commit_cache.rows.get(&commit_oid) {
                 tree_frontier.push((row.tree_oid, filter.tree_depth));
             }
         }
@@ -246,8 +215,8 @@ pub async fn build_pack(
         .await?;
     }
 
-    // Step 5: Emit valid PACK v2 using raw-entry fast path for non-delta
-    // objects.
+    // Step 5: Emit valid PACK v2 using raw-entry fast path for stored bases
+    // and bounded-depth in-pack deltas.
     let (pack_bytes, checksum) = emit_pack_for_oids(reader, &selected_oids).await?;
     let object_count = u32::try_from(selected_oids.len())
         .map_err(|_| GitError::Pack("pack object count overflows u32".into()))?;
@@ -256,58 +225,94 @@ pub async fn build_pack(
         pack_bytes,
         object_count,
         checksum,
-        included_oids: selected_oids,
         shallow: shallow_out,
         unshallow: unshallow_out,
     })
 }
 
-async fn prefetch_commits(
-    reader: &PackObjectReader,
-    starts: &[Oid],
-    stop_at: &[Oid],
-    cache: &mut HashMap<Oid, CommitRow>,
-) -> Result<(), GitError> {
-    let missing: Vec<Oid> = starts
-        .iter()
-        .copied()
-        .filter(|oid| !cache.contains_key(oid))
-        .collect();
-    if missing.is_empty() {
-        return Ok(());
-    }
-    let rows = reader
-        .meta()
-        .prefetch_commit_graph(reader.repo(), &missing, stop_at, COMMIT_PREFETCH_LIMIT)
-        .await?;
-    for row in rows {
-        cache.entry(row.oid).or_insert(row);
-    }
-    Ok(())
+#[derive(Default)]
+struct CommitCache {
+    rows: HashMap<Oid, CommitRow>,
+    /// OIDs already queried against the commit-graph index and confirmed
+    /// absent, preventing repeated `prefetch_commit_graph` RPCs for unindexed
+    /// commits or non-commit OIDs.
+    unindexed: HashSet<Oid>,
 }
 
-async fn load_commit(
-    reader: &PackObjectReader,
-    oid: Oid,
-    stop_at: &[Oid],
-    cache: &mut HashMap<Oid, CommitRow>,
-) -> Result<Option<CommitRow>, GitError> {
-    if let Some(row) = cache.get(&oid) {
-        return Ok(Some(row.clone()));
+impl CommitCache {
+    async fn prefetch(
+        &mut self,
+        reader: &PackObjectReader,
+        starts: &[Oid],
+        stop_at: &[Oid],
+        limit: usize,
+    ) -> Result<(), GitError> {
+        if limit == 0 {
+            return Ok(());
+        }
+        let mut missing: Vec<Oid> = starts
+            .iter()
+            .copied()
+            .filter(|oid| !self.rows.contains_key(oid) && !self.unindexed.contains(oid))
+            .collect();
+        missing.sort_unstable();
+        missing.dedup();
+        if missing.is_empty() {
+            return Ok(());
+        }
+
+        let rows = reader
+            .meta()
+            .prefetch_commit_graph(reader.repo(), &missing, stop_at, limit)
+            .await?;
+        let exhausted = rows.len() < limit;
+        for row in rows {
+            self.rows.entry(row.oid).or_insert(row);
+        }
+
+        // `prefetch_commit_graph` traverses starts in BFS order before parents,
+        // so any start within `limit` (or all starts when `exhausted`) that was
+        // not returned is absent from the commit-graph index.
+        let checked = if exhausted {
+            missing.as_slice()
+        } else {
+            &missing[..missing.len().min(limit)]
+        };
+        for &oid in checked {
+            if !self.rows.contains_key(&oid) {
+                self.unindexed.insert(oid);
+            }
+        }
+        Ok(())
     }
-    prefetch_commits(reader, &[oid], stop_at, cache).await?;
-    if let Some(row) = cache.get(&oid) {
-        return Ok(Some(row.clone()));
+
+    async fn load(
+        &mut self,
+        reader: &PackObjectReader,
+        oid: Oid,
+        stop_at: &[Oid],
+        prefetch_limit: usize,
+    ) -> Result<Option<CommitRow>, GitError> {
+        if let Some(row) = self.rows.get(&oid) {
+            return Ok(Some(row.clone()));
+        }
+        if !self.unindexed.contains(&oid) {
+            self.prefetch(reader, &[oid], stop_at, prefetch_limit)
+                .await?;
+            if let Some(row) = self.rows.get(&oid) {
+                return Ok(Some(row.clone()));
+            }
+        }
+        let Some((kind, bytes)) = reader.read(&oid, reader.limits().max_object_bytes).await? else {
+            return Ok(None);
+        };
+        if kind != ObjectKind::Commit {
+            return Ok(None);
+        }
+        let row = extract_commit_row(oid, &bytes, reader.format())?;
+        self.rows.insert(oid, row.clone());
+        Ok(Some(row))
     }
-    let Some((kind, bytes)) = reader.read(&oid, reader.limits().max_object_bytes).await? else {
-        return Ok(None);
-    };
-    if kind != ObjectKind::Commit {
-        return Ok(None);
-    }
-    let row = extract_commit_row(oid, &bytes, reader.format())?;
-    cache.insert(oid, row.clone());
-    Ok(Some(row))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -319,9 +324,9 @@ enum Paint {
 async fn walk_commits_standard(
     reader: &PackObjectReader,
     wants: &[Oid],
-    haves: &[Oid],
+    have_commits: &[Oid],
     client_shallow: &HashSet<Oid>,
-    cache: &mut HashMap<Oid, CommitRow>,
+    cache: &mut CommitCache,
 ) -> Result<(Vec<Oid>, Vec<Oid>), GitError> {
     let mut paint: HashMap<Oid, Paint> = HashMap::new();
     let mut in_heap: HashSet<Oid> = HashSet::new();
@@ -329,19 +334,35 @@ async fn walk_commits_standard(
     let mut interesting_in_heap = 0usize;
 
     let shallow_stops: Vec<Oid> = client_shallow.iter().copied().collect();
-    let mut interesting_stops: Vec<Oid> = Vec::with_capacity(haves.len() + shallow_stops.len());
-    interesting_stops.extend_from_slice(haves);
+    let mut interesting_stops: Vec<Oid> =
+        Vec::with_capacity(have_commits.len() + shallow_stops.len());
+    interesting_stops.extend_from_slice(have_commits);
     interesting_stops.extend_from_slice(&shallow_stops);
 
-    let mut initial_starts: Vec<Oid> = Vec::with_capacity(wants.len() + haves.len());
+    let mut initial_starts: Vec<Oid> = Vec::with_capacity(wants.len() + have_commits.len());
     initial_starts.extend_from_slice(wants);
-    initial_starts.extend_from_slice(haves);
-    prefetch_commits(reader, &initial_starts, &interesting_stops, cache).await?;
+    initial_starts.extend_from_slice(have_commits);
+    cache
+        .prefetch(
+            reader,
+            &initial_starts,
+            &interesting_stops,
+            COMMIT_PREFETCH_LIMIT,
+        )
+        .await?;
 
-    for &oid in haves {
-        if let Some(row) = load_commit(reader, oid, &shallow_stops, cache).await?
+    let mut boundary_haves: Vec<Oid> = Vec::with_capacity(have_commits.len());
+    let mut boundary_seen: HashSet<Oid> = HashSet::with_capacity(have_commits.len());
+
+    for &oid in have_commits {
+        if let Some(row) = cache
+            .load(reader, oid, &shallow_stops, COMMIT_PREFETCH_LIMIT)
+            .await?
             && paint.insert(oid, Paint::Uninteresting).is_none()
         {
+            if boundary_seen.insert(oid) {
+                boundary_haves.push(oid);
+            }
             in_heap.insert(oid);
             heap.push((row.committer_time, oid));
         }
@@ -350,7 +371,10 @@ async fn walk_commits_standard(
         if paint.contains_key(&oid) {
             continue;
         }
-        let Some(row) = load_commit(reader, oid, &interesting_stops, cache).await? else {
+        let Some(row) = cache
+            .load(reader, oid, &interesting_stops, COMMIT_PREFETCH_LIMIT)
+            .await?
+        else {
             return Err(GitError::MissingObject(oid));
         };
         paint.insert(oid, Paint::Interesting);
@@ -360,8 +384,6 @@ async fn walk_commits_standard(
     }
 
     let mut selected = Vec::new();
-    let mut boundary_haves: Vec<Oid> = haves.to_vec();
-    let mut boundary_seen: HashSet<Oid> = haves.iter().copied().collect();
 
     while interesting_in_heap > 0 {
         let Some((_, oid)) = heap.pop() else {
@@ -379,6 +401,7 @@ async fn walk_commits_standard(
                     continue;
                 }
                 let parents = cache
+                    .rows
                     .get(&oid)
                     .map(|r| r.parents.clone())
                     .unwrap_or_default();
@@ -391,8 +414,9 @@ async fn walk_commits_standard(
                         }
                         Some(Paint::Interesting) => {}
                         None => {
-                            if let Some(parent_row) =
-                                load_commit(reader, parent, &interesting_stops, cache).await?
+                            if let Some(parent_row) = cache
+                                .load(reader, parent, &interesting_stops, COMMIT_PREFETCH_LIMIT)
+                                .await?
                             {
                                 paint.insert(parent, Paint::Interesting);
                                 in_heap.insert(parent);
@@ -405,6 +429,7 @@ async fn walk_commits_standard(
             }
             Paint::Uninteresting => {
                 let parents = cache
+                    .rows
                     .get(&oid)
                     .map(|r| r.parents.clone())
                     .unwrap_or_default();
@@ -415,8 +440,9 @@ async fn walk_commits_standard(
                             paint.insert(parent, Paint::Uninteresting);
                             if in_heap.contains(&parent) {
                                 interesting_in_heap = interesting_in_heap.saturating_sub(1);
-                            } else if let Some(parent_row) =
-                                load_commit(reader, parent, &shallow_stops, cache).await?
+                            } else if let Some(parent_row) = cache
+                                .load(reader, parent, &shallow_stops, COMMIT_PREFETCH_LIMIT)
+                                .await?
                             {
                                 // Re-queue already-popped skewed commit so its
                                 // parents are painted too.
@@ -428,8 +454,9 @@ async fn walk_commits_standard(
                             }
                         }
                         None => {
-                            if let Some(parent_row) =
-                                load_commit(reader, parent, &shallow_stops, cache).await?
+                            if let Some(parent_row) = cache
+                                .load(reader, parent, &shallow_stops, COMMIT_PREFETCH_LIMIT)
+                                .await?
                             {
                                 paint.insert(parent, Paint::Uninteresting);
                                 in_heap.insert(parent);
@@ -451,10 +478,10 @@ async fn walk_commits_standard(
 async fn walk_commits_shallow(
     reader: &PackObjectReader,
     wants: &[Oid],
-    haves: &[Oid],
+    have_commits: &[Oid],
     client_shallow: &HashSet<Oid>,
     deepen: &DeepenSpec,
-    cache: &mut HashMap<Oid, CommitRow>,
+    cache: &mut CommitCache,
 ) -> Result<(Vec<Oid>, Vec<Oid>, Vec<Oid>, Vec<Oid>), GitError> {
     let shallow_stops: Vec<Oid> = client_shallow.iter().copied().collect();
 
@@ -482,9 +509,11 @@ async fn walk_commits_shallow(
             }
         }
         let not_starts: Vec<Oid> = not_queue.iter().copied().collect();
-        prefetch_commits(reader, &not_starts, &[], cache).await?;
+        cache
+            .prefetch(reader, &not_starts, &[], COMMIT_PREFETCH_LIMIT)
+            .await?;
         while let Some(oid) = not_queue.pop_front() {
-            if let Some(row) = load_commit(reader, oid, &[], cache).await? {
+            if let Some(row) = cache.load(reader, oid, &[], COMMIT_PREFETCH_LIMIT).await? {
                 for parent in row.parents {
                     if excluded.insert(parent) {
                         not_queue.push_back(parent);
@@ -506,7 +535,37 @@ async fn walk_commits_shallow(
     }
     let walk_starts: Vec<Oid> = queue.iter().map(|(oid, _)| *oid).collect();
     let excluded_stops: Vec<Oid> = excluded.iter().copied().collect();
-    prefetch_commits(reader, &walk_starts, &excluded_stops, cache).await?;
+
+    // Bound commit-graph prefetch size for small shallow depths (`--depth=1`
+    // only needs the `walk_starts` commits themselves, never 4,096 ancestors).
+    let (walk_prefetch_stops, walk_prefetch_limit) = match deepen.depth {
+        Some(1) if !deepen.relative => (
+            walk_starts.clone(),
+            walk_starts.len().clamp(1, COMMIT_PREFETCH_LIMIT),
+        ),
+        Some(depth) => {
+            let levels = if deepen.relative {
+                depth.saturating_add(1)
+            } else {
+                depth
+            } as usize;
+            let limit = walk_starts
+                .len()
+                .saturating_mul(levels)
+                .saturating_mul(4)
+                .clamp(1, COMMIT_PREFETCH_LIMIT);
+            (excluded_stops.clone(), limit)
+        }
+        None => (excluded_stops.clone(), COMMIT_PREFETCH_LIMIT),
+    };
+    cache
+        .prefetch(
+            reader,
+            &walk_starts,
+            &walk_prefetch_stops,
+            walk_prefetch_limit,
+        )
+        .await?;
 
     let mut min_depth: HashMap<Oid, u32> = HashMap::new();
     let mut parents_of: HashMap<Oid, Vec<Oid>> = HashMap::new();
@@ -519,7 +578,10 @@ async fn walk_commits_shallow(
         if min_depth.get(&oid).is_some_and(|&seen| seen <= depth) {
             continue;
         }
-        let Some(row) = load_commit(reader, oid, &excluded_stops, cache).await? else {
+        let Some(row) = cache
+            .load(reader, oid, &walk_prefetch_stops, walk_prefetch_limit)
+            .await?
+        else {
             continue;
         };
         if deepen.since.is_some_and(|since| row.committer_time < since) {
@@ -554,22 +616,27 @@ async fn walk_commits_shallow(
     let mut shallow_out: Vec<Oid> = boundary.into_iter().collect();
     shallow_out.sort_unstable();
 
-    // 3. Apply `haves` only to exclude commits already held by the client from
-    //    the emitted pack. Stop walking `have` ancestors at `client_shallow`
-    //    commits (the client lacks their parents).
+    // 3. Apply commit `haves` only to exclude commits already held by the
+    //    client from the emitted pack. Stop walking `have` ancestors at
+    //    `client_shallow` commits (the client lacks their parents).
     let mut client_held: HashSet<Oid> = HashSet::new();
     let mut have_queue: VecDeque<Oid> = VecDeque::new();
-    for &oid in haves {
+    for &oid in have_commits {
         if client_held.insert(oid) {
             have_queue.push_back(oid);
         }
     }
-    prefetch_commits(reader, haves, &shallow_stops, cache).await?;
+    cache
+        .prefetch(reader, have_commits, &shallow_stops, COMMIT_PREFETCH_LIMIT)
+        .await?;
     while let Some(oid) = have_queue.pop_front() {
         if client_shallow.contains(&oid) {
             continue;
         }
-        if let Some(row) = load_commit(reader, oid, &shallow_stops, cache).await? {
+        if let Some(row) = cache
+            .load(reader, oid, &shallow_stops, COMMIT_PREFETCH_LIMIT)
+            .await?
+        {
             for parent in row.parents {
                 if client_held.insert(parent) {
                     have_queue.push_back(parent);
@@ -733,7 +800,7 @@ async fn walk_filtered_trees(
     }
 
     // For `blob:limit=<N>`, batch-check uncompressed sizes from `RepoMetaStore`
-    // (0 R2 reads!).
+    // (0 object-store reads).
     if !blob_candidates.is_empty() {
         let locs = reader.lookup_locations(&blob_candidates).await?;
         for (oid, loc) in blob_candidates.into_iter().zip(locs) {
@@ -749,20 +816,31 @@ async fn walk_filtered_trees(
     Ok(())
 }
 
+/// Orders `oids` so every in-pack delta base precedes its dependents, tracking
+/// emitted delta chain depth and breaking cycles or chains exceeding
+/// `max_delta_depth`.
+///
+/// Returns `(ordered, cycle_breaks, depth_breaks)`:
+/// - `cycle_breaks`: OIDs whose in-pack `delta_base` edge closes a metadata
+///   cycle and must be reconstructed via `reader.read_batch`.
+/// - `depth_breaks`: OIDs whose in-pack delta chain would exceed
+///   `max_delta_depth`; reconstructing them as full base entries resets their
+///   emitted depth to 0 so downstream deltas stay within `max_delta_depth`.
 fn order_oids_base_first(
     oids: &[Oid],
-    oid_set: &HashSet<Oid>,
     loc_by_oid: &HashMap<Oid, PackLocation>,
-) -> (Vec<Oid>, HashSet<Oid>) {
+    max_delta_depth: usize,
+) -> (Vec<Oid>, HashSet<Oid>, HashSet<Oid>) {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Visit {
         Visiting,
-        Done,
+        Done(usize),
     }
 
     let mut state: HashMap<Oid, Visit> = HashMap::with_capacity(oids.len());
     let mut ordered: Vec<Oid> = Vec::with_capacity(oids.len());
     let mut cycle_breaks: HashSet<Oid> = HashSet::new();
+    let mut depth_breaks: HashSet<Oid> = HashSet::new();
 
     for &start in oids {
         if state.contains_key(&start) {
@@ -770,9 +848,14 @@ fn order_oids_base_first(
         }
         let mut chain = Vec::new();
         let mut cur = start;
+        let mut base_depth: Option<usize> = None;
+
         loop {
             match state.get(&cur) {
-                Some(Visit::Done) => break,
+                Some(&Visit::Done(depth)) => {
+                    base_depth = Some(depth);
+                    break;
+                }
                 Some(Visit::Visiting) => {
                     if let Some(&prev) = chain.last() {
                         cycle_breaks.insert(prev);
@@ -785,7 +868,7 @@ fn order_oids_base_first(
                     let next = loc_by_oid
                         .get(&cur)
                         .and_then(|l| l.delta_base)
-                        .filter(|base| *base != cur && oid_set.contains(base));
+                        .filter(|base| *base != cur && loc_by_oid.contains_key(base));
                     match next {
                         Some(base) => cur = base,
                         None => break,
@@ -793,22 +876,120 @@ fn order_oids_base_first(
                 }
             }
         }
+
         while let Some(oid) = chain.pop() {
-            state.insert(oid, Visit::Done);
+            let emitted_depth = match base_depth {
+                None => 0,
+                Some(prev_depth) => {
+                    let next_depth = prev_depth.saturating_add(1);
+                    if next_depth > max_delta_depth {
+                        depth_breaks.insert(oid);
+                        0
+                    } else {
+                        next_depth
+                    }
+                }
+            };
+            state.insert(oid, Visit::Done(emitted_depth));
             ordered.push(oid);
+            base_depth = Some(emitted_depth);
         }
     }
 
-    (ordered, cycle_breaks)
+    (ordered, cycle_breaks, depth_breaks)
 }
 
-enum RawEmit {
-    Verbatim,
-    OfsAsRefDelta {
-        base_oid: Oid,
-        declared_size: u64,
-        hdr_len: usize,
-    },
+/// Reconstructs `depth_breaks` objects from already-fetched `raw_entries` and
+/// `reconstructed` objects in base-first `ordered` sequence.
+///
+/// Each broken node is at most `limits.max_delta_depth + 1` hops from an
+/// already-materialized base or prior depth-break node, so this avoids both
+/// redundant storage RPCs and `DeltaDepth` failures on cross-pack chains whose
+/// raw metadata depth exceeds `limits.max_delta_depth`.
+fn materialize_depth_breaks(
+    ordered: &[Oid],
+    depth_breaks: &HashSet<Oid>,
+    loc_by_oid: &HashMap<Oid, PackLocation>,
+    raw_entries: &HashMap<Oid, Bytes>,
+    reconstructed: &mut HashMap<Oid, (ObjectKind, Bytes)>,
+    format: ObjectFormat,
+    limits: PackLimits,
+) -> Result<(), GitError> {
+    let mut materialized: HashMap<Oid, (ObjectKind, Bytes)> = HashMap::new();
+    let mut total_inflated = 0u64;
+    let max_hops = limits.max_delta_depth.saturating_add(1);
+
+    for &target in ordered {
+        if !depth_breaks.contains(&target) || reconstructed.contains_key(&target) {
+            continue;
+        }
+
+        // Walk backwards from `target` to the nearest already-materialized or
+        // raw base object.
+        let mut delta_stack: Vec<(Oid, Vec<u8>)> = Vec::new();
+        let mut cur = target;
+        let mut current_obj = loop {
+            if let Some(obj) = reconstructed
+                .get(&cur)
+                .or_else(|| materialized.get(&cur))
+                .cloned()
+            {
+                break obj;
+            }
+            let raw = raw_entries.get(&cur).ok_or(GitError::MissingObject(cur))?;
+            let (entry_kind, declared_size, hdr_len) = decode_entry_header(raw, format)?;
+            let (payload, _) =
+                inflate_bounded(&raw[hdr_len..], declared_size, limits, &mut total_inflated)?;
+            match entry_kind {
+                RawEntryKind::Base(kind) => {
+                    let obj = (kind, Bytes::from(payload));
+                    materialized.insert(cur, obj.clone());
+                    break obj;
+                }
+                RawEntryKind::OfsDelta { .. } | RawEntryKind::RefDelta { .. } => {
+                    let base_oid =
+                        loc_by_oid
+                            .get(&cur)
+                            .and_then(|l| l.delta_base)
+                            .ok_or_else(|| GitError::CorruptObject {
+                                oid: Some(cur),
+                                message: "on-disk delta contradicts metadata delta_base=None"
+                                    .into(),
+                            })?;
+                    if let RawEntryKind::RefDelta { base_oid: raw_base } = entry_kind
+                        && raw_base != base_oid
+                    {
+                        return Err(GitError::CorruptObject {
+                            oid: Some(cur),
+                            message: format!(
+                                "on-disk REF_DELTA base {raw_base} contradicts metadata {base_oid}"
+                            ),
+                        });
+                    }
+                    delta_stack.push((cur, payload));
+                    if delta_stack.len() > max_hops {
+                        return Err(GitError::CorruptObject {
+                            oid: Some(target),
+                            message: "in-pack delta chain exceeded depth-break bound".into(),
+                        });
+                    }
+                    cur = base_oid;
+                }
+            }
+        };
+
+        while let Some((oid, delta)) = delta_stack.pop() {
+            let data = apply_delta(&current_obj.1, &delta, limits)?;
+            total_inflated = total_inflated.saturating_add(data.len() as u64);
+            limits.check_total_inflated_bytes(total_inflated)?;
+            current_obj = (current_obj.0, Bytes::from(data));
+            materialized.insert(oid, current_obj.clone());
+        }
+
+        reconstructed.insert(target, current_obj);
+    }
+
+    Ok(())
 }
 
 async fn emit_pack_for_oids(
@@ -816,11 +997,9 @@ async fn emit_pack_for_oids(
     oids: &[Oid],
 ) -> Result<(Bytes, Oid), GitError> {
     let format = reader.format();
+    let limits = reader.limits();
     if oids.is_empty() {
-        let bytes = empty_pack(format);
-        let checksum = Oid::from_bytes(&bytes[bytes.len() - format.hash_len()..])
-            .expect("empty pack has valid checksum");
-        return Ok((bytes, checksum));
+        return Ok(empty_pack(format));
     }
 
     let count = u32::try_from(oids.len())
@@ -828,28 +1007,27 @@ async fn emit_pack_for_oids(
     let locs = reader.lookup_locations(oids).await?;
 
     let mut loc_by_oid: HashMap<Oid, PackLocation> = HashMap::with_capacity(oids.len());
-    let mut oid_set: HashSet<Oid> = HashSet::with_capacity(oids.len());
     for (&oid, maybe_loc) in oids.iter().zip(locs) {
         let Some(loc) = maybe_loc else {
             return Err(GitError::MissingObject(oid));
         };
-        oid_set.insert(oid);
         loc_by_oid.insert(oid, loc);
     }
 
-    let (ordered, cycle_breaks) = order_oids_base_first(oids, &oid_set, &loc_by_oid);
+    let (ordered, cycle_breaks, depth_breaks) =
+        order_oids_base_first(oids, &loc_by_oid, limits.max_delta_depth);
 
-    let mut raw_copy_locs: Vec<PackLocation> = Vec::new();
-    let mut reconstruct_oids: Vec<Oid> = Vec::new();
+    let mut raw_copy_locs: Vec<PackLocation> = Vec::with_capacity(ordered.len());
+    let mut external_reconstruct_oids: Vec<Oid> = Vec::new();
     for &oid in &ordered {
         let loc = loc_by_oid.get(&oid).ok_or(GitError::MissingObject(oid))?;
-        let can_emit_raw_delta = loc.delta_base.is_some_and(|base| {
-            base != oid && oid_set.contains(&base) && !cycle_breaks.contains(&oid)
+        let has_in_pack_base = loc.delta_base.is_some_and(|base| {
+            base != oid && loc_by_oid.contains_key(&base) && !cycle_breaks.contains(&oid)
         });
-        if loc.delta_base.is_none() || can_emit_raw_delta {
+        if loc.delta_base.is_none() || has_in_pack_base {
             raw_copy_locs.push(loc.clone());
         } else {
-            reconstruct_oids.push(oid);
+            external_reconstruct_oids.push(oid);
         }
     }
 
@@ -859,80 +1037,67 @@ async fn emit_pack_for_oids(
         HashMap::new()
     };
 
-    let mut verified_raw: HashMap<Oid, RawEmit> = HashMap::with_capacity(raw_copy_locs.len());
-    for loc in &raw_copy_locs {
-        let oid = loc.oid;
-        let raw = raw_entries.get(&oid).ok_or(GitError::MissingObject(oid))?;
-        let (raw_kind, declared_size, hdr_len) = decode_entry_header(raw, format)?;
-        match (loc.delta_base, raw_kind) {
-            (_, RawEntryKind::Base(_)) => {
-                verified_raw.insert(oid, RawEmit::Verbatim);
-            }
-            (Some(base_oid), RawEntryKind::RefDelta { base_oid: raw_base })
-                if raw_base == base_oid =>
-            {
-                verified_raw.insert(oid, RawEmit::Verbatim);
-            }
-            (Some(base_oid), RawEntryKind::OfsDelta { .. }) => {
-                verified_raw.insert(
-                    oid,
-                    RawEmit::OfsAsRefDelta {
-                        base_oid,
-                        declared_size,
-                        hdr_len,
-                    },
-                );
-            }
-            // Metadata lacked `delta_base` (or disagreed with the on-disk delta
-            // header): fall back to full reconstruction so we never emit a
-            // dangling OFS_DELTA/REF_DELTA entry.
-            _ => {
-                reconstruct_oids.push(oid);
-            }
-        }
-    }
-
-    let reconstructed = if !reconstruct_oids.is_empty() {
-        reader.read_batch(&reconstruct_oids).await?
+    let mut reconstructed = if !external_reconstruct_oids.is_empty() {
+        reader.read_batch(&external_reconstruct_oids).await?
     } else {
         HashMap::new()
     };
 
-    let mut out = Vec::new();
-    out.extend_from_slice(PACK_MAGIC);
-    out.extend_from_slice(&PACK_VERSION.to_be_bytes());
-    out.extend_from_slice(&count.to_be_bytes());
+    if !depth_breaks.is_empty() {
+        materialize_depth_breaks(
+            &ordered,
+            &depth_breaks,
+            &loc_by_oid,
+            &raw_entries,
+            &mut reconstructed,
+            format,
+            limits,
+        )?;
+    }
+
+    let capacity =
+        estimate_pack_capacity(ordered.iter().filter_map(|oid| loc_by_oid.get(oid)), format);
+    let mut out = begin_pack(count, capacity);
 
     for &oid in &ordered {
         if let Some((kind, bytes)) = reconstructed.get(&oid) {
             compress_entry(*kind, bytes, &mut out)?;
             continue;
         }
+        let loc = loc_by_oid.get(&oid).ok_or(GitError::MissingObject(oid))?;
         let raw = raw_entries.get(&oid).ok_or(GitError::MissingObject(oid))?;
-        match verified_raw.get(&oid).ok_or(GitError::MissingObject(oid))? {
-            RawEmit::Verbatim => {
-                // Fast-path: copy raw compressed base or matching REF_DELTA
-                // PACK v2 entry bytes verbatim (0 inflate/deflate).
+        let Some(base_oid) = loc.delta_base else {
+            // Fast-path: verbatim copy of raw compressed non-delta base entry
+            // (zero inflate/deflate, no entry-header re-decode).
+            out.extend_from_slice(raw);
+            continue;
+        };
+
+        let (raw_kind, declared_size, hdr_len) = decode_entry_header(raw, format)?;
+        match raw_kind {
+            RawEntryKind::Base(_) => {
                 out.extend_from_slice(raw);
             }
-            RawEmit::OfsAsRefDelta {
-                base_oid,
-                declared_size,
-                hdr_len,
-            } => {
+            RawEntryKind::RefDelta { base_oid: raw_base } if raw_base == base_oid => {
+                out.extend_from_slice(raw);
+            }
+            RawEntryKind::OfsDelta { .. } => {
                 // Fast-path: re-header in-pack OFS_DELTA as REF_DELTA reusing
-                // the raw compressed zlib delta stream (0 inflate/deflate).
-                encode_entry_header(7, *declared_size, &mut out);
+                // the raw compressed zlib delta stream (zero inflate/deflate).
+                encode_entry_header(7, declared_size, &mut out);
                 out.extend_from_slice(base_oid.as_bytes());
-                out.extend_from_slice(&raw[*hdr_len..]);
+                out.extend_from_slice(&raw[hdr_len..]);
+            }
+            RawEntryKind::RefDelta { base_oid: raw_base } => {
+                return Err(GitError::CorruptObject {
+                    oid: Some(oid),
+                    message: format!(
+                        "on-disk REF_DELTA base {raw_base} contradicts metadata {base_oid}"
+                    ),
+                });
             }
         }
     }
 
-    let mut hasher = PackHasher::new(format);
-    hasher.update(&out);
-    let checksum = hasher.try_finalize()?;
-    out.extend_from_slice(checksum.as_bytes());
-
-    Ok((Bytes::from(out), checksum))
+    finish_pack(format, out)
 }

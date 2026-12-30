@@ -11,7 +11,7 @@ use url::Url;
 use crate::error::GitError;
 use crate::pack::{PACK_MAGIC, empty_pack};
 use crate::pkt::{self, PktLine, SidebandChannel};
-use crate::wire::DEFAULT_AGENT;
+use crate::wire::{DEFAULT_AGENT, parse_typed_oid};
 
 const GIT_PROTOCOL_HEADER: HeaderName = HeaderName::from_static("git-protocol");
 const UPLOAD_PACK_REQUEST_MIME: &str = "application/x-git-upload-pack-request";
@@ -32,8 +32,6 @@ pub struct RemoteRef {
     pub name: String,
     /// Target object ID, or `None` for an `unborn` HEAD on an empty repository.
     pub oid: Option<Oid>,
-    /// Symbolic target advertised for `HEAD` (e.g. `"refs/heads/main"`).
-    pub symref_target: Option<String>,
     /// Peeled target OID for an annotated tag, if advertised.
     pub peeled: Option<Oid>,
 }
@@ -109,22 +107,6 @@ impl RemoteDiscovery {
                 None
             }
         })
-    }
-
-    /// Collects all unique non-null OIDs advertised across `self.refs`,
-    /// preserving discovery order.
-    pub fn want_oids(&self) -> Vec<Oid> {
-        let mut seen = HashSet::new();
-        let mut wants = Vec::new();
-        for r in &self.refs {
-            if let Some(oid) = r.oid
-                && !oid.is_null()
-                && seen.insert(oid)
-            {
-                wants.push(oid);
-            }
-        }
-        wants
     }
 }
 
@@ -218,7 +200,7 @@ pub async fn fetch_remote_pack(
     }
 
     if unique_wants.is_empty() {
-        let pack = empty_pack(format);
+        let (pack, _) = empty_pack(format);
         limits.check_pack_bytes(pack.len() as u64)?;
         return Ok(pack);
     }
@@ -355,29 +337,23 @@ async fn discover_v2_ls_refs(
                 let oid = if oid_or_unborn == "unborn" {
                     None
                 } else {
-                    Some(parse_remote_oid(oid_or_unborn, object_format)?)
+                    Some(parse_typed_oid(oid_or_unborn, object_format)?)
                 };
 
-                let mut symref_target = None;
                 let mut peeled = None;
                 for attr in parts {
                     if let Some(target) = attr.strip_prefix("symref-target:") {
-                        symref_target = Some(target.to_string());
+                        if ref_name == "HEAD" {
+                            discovery.head_symref = Some(target.to_string());
+                        }
                     } else if let Some(peel_hex) = attr.strip_prefix("peeled:") {
-                        peeled = Some(parse_remote_oid(peel_hex, object_format)?);
+                        peeled = Some(parse_typed_oid(peel_hex, object_format)?);
                     }
-                }
-
-                if ref_name == "HEAD"
-                    && let Some(target) = &symref_target
-                {
-                    discovery.head_symref = Some(target.clone());
                 }
 
                 discovery.refs.push(RemoteRef {
                     name: ref_name.to_string(),
                     oid,
-                    symref_target,
                     peeled,
                 });
             }
@@ -434,17 +410,11 @@ fn parse_v1_discovery(lines: &[&[u8]]) -> Result<RemoteDiscovery, GitError> {
     }
     if !first_ref_line.is_empty() {
         let (oid_hex, ref_name) = split_v1_ref_line(first_ref_line)?;
-        let oid = parse_remote_oid(oid_hex, object_format)?;
+        let oid = parse_typed_oid(oid_hex, object_format)?;
         if ref_name != "capabilities^{}" {
-            let symref_target = if ref_name == "HEAD" {
-                head_symref.clone()
-            } else {
-                None
-            };
             refs.push(RemoteRef {
                 name: ref_name.to_string(),
                 oid: Some(oid),
-                symref_target,
                 peeled: None,
             });
         }
@@ -456,21 +426,15 @@ fn parse_v1_discovery(lines: &[&[u8]]) -> Result<RemoteDiscovery, GitError> {
             continue;
         }
         let (oid_hex, ref_name) = split_v1_ref_line(line)?;
-        let oid = parse_remote_oid(oid_hex, object_format)?;
+        let oid = parse_typed_oid(oid_hex, object_format)?;
         if let Some(base_ref) = ref_name.strip_suffix("^{}") {
             if let Some(prev) = refs.iter_mut().rev().find(|r| r.name == base_ref) {
                 prev.peeled = Some(oid);
             }
         } else {
-            let symref_target = if ref_name == "HEAD" {
-                head_symref.clone()
-            } else {
-                None
-            };
             refs.push(RemoteRef {
                 name: ref_name.to_string(),
                 oid: Some(oid),
-                symref_target,
                 peeled: None,
             });
         }
@@ -559,18 +523,7 @@ fn parse_v2_fetch_response(body: &[u8], limits: &PackLimits) -> Result<Bytes, Gi
                 // `sideband-all` frames on section headers too).
                 if section == Section::Packfile {
                     let (channel, data) = pkt::parse_sideband(raw)?;
-                    match channel {
-                        SidebandChannel::Data => {
-                            let new_len = (pack_buf.len() as u64).saturating_add(data.len() as u64);
-                            limits.check_pack_bytes(new_len)?;
-                            pack_buf.extend_from_slice(data);
-                        }
-                        SidebandChannel::Progress => {}
-                        SidebandChannel::Error => {
-                            let msg = String::from_utf8_lossy(data).trim().to_string();
-                            return Err(GitError::Protocol(format!("remote error: {msg}")));
-                        }
-                    }
+                    handle_sideband_frame(channel, data, &mut pack_buf, limits)?;
                     continue;
                 }
 
@@ -717,18 +670,7 @@ fn parse_v1_upload_pack_response(
             PktLine::Data(raw) => {
                 if in_sideband {
                     let (channel, data) = pkt::parse_sideband(raw)?;
-                    match channel {
-                        SidebandChannel::Data => {
-                            let new_len = (pack_buf.len() as u64).saturating_add(data.len() as u64);
-                            limits.check_pack_bytes(new_len)?;
-                            pack_buf.extend_from_slice(data);
-                        }
-                        SidebandChannel::Progress => {}
-                        SidebandChannel::Error => {
-                            let msg = String::from_utf8_lossy(data).trim().to_string();
-                            return Err(GitError::Protocol(format!("remote error: {msg}")));
-                        }
-                    }
+                    handle_sideband_frame(channel, data, &mut pack_buf, limits)?;
                     continue;
                 }
 
@@ -736,19 +678,7 @@ fn parse_v1_upload_pack_response(
                     && let Some(channel) = raw.first().copied().and_then(SidebandChannel::from_byte)
                 {
                     in_sideband = true;
-                    let data = &raw[1..];
-                    match channel {
-                        SidebandChannel::Data => {
-                            let new_len = (pack_buf.len() as u64).saturating_add(data.len() as u64);
-                            limits.check_pack_bytes(new_len)?;
-                            pack_buf.extend_from_slice(data);
-                        }
-                        SidebandChannel::Progress => {}
-                        SidebandChannel::Error => {
-                            let msg = String::from_utf8_lossy(data).trim().to_string();
-                            return Err(GitError::Protocol(format!("remote error: {msg}")));
-                        }
-                    }
+                    handle_sideband_frame(channel, &raw[1..], &mut pack_buf, limits)?;
                     continue;
                 }
 
@@ -900,16 +830,25 @@ fn split_v1_ref_line(line: &str) -> Result<(&str, &str), GitError> {
     Ok((oid_hex, ref_name))
 }
 
-fn parse_remote_oid(hex: &str, expected_format: ObjectFormat) -> Result<Oid, GitError> {
-    let oid = Oid::from_hex(hex)
-        .map_err(|_| GitError::Protocol(format!("malformed remote object id: {hex:?}")))?;
-    if oid.format() != expected_format {
-        return Err(GitError::UnsupportedObjectFormat {
-            expected: expected_format,
-            actual: oid.format(),
-        });
+fn handle_sideband_frame(
+    channel: SidebandChannel,
+    data: &[u8],
+    pack_buf: &mut Vec<u8>,
+    limits: &PackLimits,
+) -> Result<(), GitError> {
+    match channel {
+        SidebandChannel::Data => {
+            let new_len = (pack_buf.len() as u64).saturating_add(data.len() as u64);
+            limits.check_pack_bytes(new_len)?;
+            pack_buf.extend_from_slice(data);
+            Ok(())
+        }
+        SidebandChannel::Progress => Ok(()),
+        SidebandChannel::Error => {
+            let msg = String::from_utf8_lossy(data).trim().to_string();
+            Err(GitError::Protocol(format!("remote error: {msg}")))
+        }
     }
-    Ok(oid)
 }
 
 fn trim_lf(bytes: &[u8]) -> &[u8] {

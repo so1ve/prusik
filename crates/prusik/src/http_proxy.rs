@@ -22,13 +22,15 @@ use axum::response::{IntoResponse, Response};
 use futures::{SinkExt, StreamExt, TryStreamExt};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame as TungCloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Error as TungError, Message as TungWsMessage};
+use tokio_util::sync::CancellationToken;
 use tower_http::trace::TraceLayer;
 use url::Url;
+
+use crate::http_util::{join_url_path_and_query, validate_http_base_url};
 
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -43,17 +45,11 @@ const KEEP_ALIVE: HeaderName = HeaderName::from_static("keep-alive");
 struct ProxyState {
     upstream: Url,
     client: reqwest::Client,
-    shutdown_rx: watch::Receiver<bool>,
+    shutdown: CancellationToken,
 }
 
-/// Builds an Axum [`Router`] that reverse-proxies HTTP/1.1, HTTP/2, and
-/// WebSocket upgrades to `upstream`.
-pub fn proxy_router(upstream: Url, shutdown_rx: watch::Receiver<bool>) -> Result<Router, String> {
-    if !matches!(upstream.scheme(), "http" | "https") || !upstream.has_host() {
-        return Err(format!(
-            "HTTP proxy upstream must use http:// or https:// with a host, got {upstream}"
-        ));
-    }
+fn proxy_router(upstream: Url, shutdown: CancellationToken) -> Result<Router, String> {
+    validate_http_base_url(&upstream, "HTTP proxy upstream")?;
 
     let client = reqwest::Client::builder()
         .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
@@ -66,7 +62,7 @@ pub fn proxy_router(upstream: Url, shutdown_rx: watch::Receiver<bool>) -> Result
     let state = Arc::new(ProxyState {
         upstream,
         client,
-        shutdown_rx,
+        shutdown,
     });
 
     Ok(Router::new()
@@ -76,24 +72,18 @@ pub fn proxy_router(upstream: Url, shutdown_rx: watch::Receiver<bool>) -> Result
 }
 
 /// Serves the optional Topology B HTTP+WebSocket reverse proxy on `listener`
-/// until `shutdown_rx` transitions to `true`.
+/// until `shutdown` is cancelled.
 pub async fn serve_http_proxy(
     listener: TcpListener,
     upstream: Url,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown: CancellationToken,
 ) -> Result<(), String> {
-    let app = proxy_router(upstream, shutdown_rx.clone())?;
+    let app = proxy_router(upstream, shutdown.clone())?;
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(async move {
-        while !*shutdown_rx.borrow() {
-            if shutdown_rx.changed().await.is_err() {
-                break;
-            }
-        }
-    })
+    .with_graceful_shutdown(shutdown.cancelled_owned())
     .await
     .map_err(|err| format!("HTTP reverse proxy exited with error: {err}"))
 }
@@ -126,11 +116,7 @@ fn connection_listed_headers(headers: &HeaderMap) -> HashSet<String> {
 }
 
 fn build_upstream_url(base: &Url, path_and_query: &str, websocket: bool) -> Result<Url, String> {
-    let (path, query) = match path_and_query.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (path_and_query, None),
-    };
-    let mut url = base.clone();
+    let mut url = join_url_path_and_query(base, path_and_query);
     if websocket {
         let ws_scheme = match url.scheme() {
             "https" => "wss",
@@ -140,11 +126,6 @@ fn build_upstream_url(base: &Url, path_and_query: &str, websocket: bool) -> Resu
         url.set_scheme(ws_scheme)
             .map_err(|()| format!("failed to set WebSocket scheme {ws_scheme}"))?;
     }
-    let base_path = url.path().trim_end_matches('/');
-    let rel_path = path.trim_start_matches('/');
-    url.set_path(&format!("{base_path}/{rel_path}"));
-    url.set_query(query);
-    url.set_fragment(None);
     Ok(url)
 }
 
@@ -351,16 +332,8 @@ async fn handle_websocket_proxy(
         None => ws_upgrade,
     };
 
-    let shutdown_rx = state.shutdown_rx.clone();
-    ws_upgrade.on_upgrade(move |client_ws| bridge_websockets(client_ws, upstream_ws, shutdown_rx))
-}
-
-async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
-    while !*shutdown_rx.borrow() {
-        if shutdown_rx.changed().await.is_err() {
-            break;
-        }
-    }
+    let shutdown = state.shutdown.clone();
+    ws_upgrade.on_upgrade(move |client_ws| bridge_websockets(client_ws, upstream_ws, shutdown))
 }
 
 async fn bridge_websockets(
@@ -368,14 +341,14 @@ async fn bridge_websockets(
     upstream_ws: tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown: CancellationToken,
 ) {
     let (mut client_tx, mut client_rx) = client_ws.split();
     let (mut upstream_tx, mut upstream_rx) = upstream_ws.split();
 
     loop {
         tokio::select! {
-            () = wait_for_shutdown(&mut shutdown_rx) => {
+            () = shutdown.cancelled() => {
                 let _ = client_tx
                     .send(AxumWsMessage::Close(Some(AxumCloseFrame {
                         code: 1001,

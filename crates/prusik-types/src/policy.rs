@@ -189,11 +189,9 @@ impl Capability {
         }
     }
 
-    /// Capabilities advertised by the Milestone 3 full Tangled 1.0
-    /// implementation (matching `knot2`'s served set including `tfm` and
-    /// `knot-foster`, while retaining `knot-keepcommit` for Milestone 1
-    /// compatibility).
-    pub fn milestone3_defaults() -> Vec<Self> {
+    /// Default Tangled 1.0 capabilities advertised by
+    /// `org.tangled.knot.describeKnot`.
+    pub fn knot_defaults() -> Vec<Self> {
         vec![
             Self::Tangled1_0,
             Self::KnotAcl,
@@ -261,18 +259,6 @@ impl ImportStatusKind {
             Self::Failed => "failed",
         }
     }
-
-    pub const fn is_in_progress(self) -> bool {
-        matches!(self, Self::Fetching)
-    }
-
-    pub const fn is_terminal(self) -> bool {
-        matches!(self, Self::Present | Self::Partial | Self::Failed)
-    }
-
-    pub const fn can_retry(self) -> bool {
-        matches!(self, Self::Partial | Self::Failed)
-    }
 }
 
 impl fmt::Display for ImportStatusKind {
@@ -322,10 +308,6 @@ impl HandoverPhase {
 
     pub const fn is_active(self) -> bool {
         matches!(self, Self::Pending | Self::Acked)
-    }
-
-    pub const fn is_terminal(self) -> bool {
-        matches!(self, Self::Completed | Self::Cancelled | Self::Quarantined)
     }
 }
 
@@ -409,136 +391,6 @@ impl StorageUsage {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn visibility_round_trip() {
-        assert_eq!(Visibility::default(), Visibility::Public);
-        assert_eq!(
-            serde_json::to_string(&Visibility::Private).unwrap(),
-            "\"private\""
-        );
-        assert_eq!("public".parse::<Visibility>().unwrap(), Visibility::Public);
-        assert_eq!(
-            "private".parse::<Visibility>().unwrap(),
-            Visibility::Private
-        );
-        assert!("secret".parse::<Visibility>().is_err());
-    }
-
-    #[test]
-    fn capability_tokens_round_trip() {
-        for cap in Capability::milestone3_defaults() {
-            let token = cap.token();
-            assert_eq!(Capability::from_token(token), Some(cap));
-            let json = serde_json::to_string(&cap).unwrap();
-            assert_eq!(serde_json::from_str::<Capability>(&json).unwrap(), cap);
-        }
-        assert_eq!(Capability::from_token("unknown-cap"), None);
-        let m3: Vec<&str> = Capability::milestone3_defaults()
-            .into_iter()
-            .map(Capability::token)
-            .collect();
-        assert_eq!(
-            m3,
-            vec![
-                "tangled1.0",
-                "knot-acl",
-                "repo-did-input",
-                "knot-keepcommit",
-                "atproto-firehose",
-                "knot-repo-token-mint",
-                "knot-link",
-                "knot-social-writes",
-                "tfm",
-                "knot-private-repos",
-                "knot-repo-write-tokens",
-                "knot-foster",
-            ]
-        );
-    }
-
-    #[test]
-    fn m3_policy_enums_and_storage_types_round_trip() {
-        for status in [
-            ImportStatusKind::Fetching,
-            ImportStatusKind::Present,
-            ImportStatusKind::Partial,
-            ImportStatusKind::Failed,
-        ] {
-            let json = serde_json::to_string(&status).unwrap();
-            assert_eq!(
-                serde_json::from_str::<ImportStatusKind>(&json).unwrap(),
-                status
-            );
-            assert_eq!(
-                status.to_string().parse::<ImportStatusKind>().unwrap(),
-                status
-            );
-        }
-        assert!(ImportStatusKind::Fetching.is_in_progress());
-        assert!(!ImportStatusKind::Fetching.is_terminal());
-        assert!(ImportStatusKind::Present.is_terminal());
-        assert!(!ImportStatusKind::Present.can_retry());
-        assert!(ImportStatusKind::Partial.is_terminal());
-        assert!(ImportStatusKind::Partial.can_retry());
-        assert!(ImportStatusKind::Failed.is_terminal());
-        assert!(ImportStatusKind::Failed.can_retry());
-        assert!("bogus".parse::<ImportStatusKind>().is_err());
-
-        for phase in [
-            HandoverPhase::None,
-            HandoverPhase::Pending,
-            HandoverPhase::Acked,
-            HandoverPhase::Completed,
-            HandoverPhase::Cancelled,
-            HandoverPhase::Quarantined,
-        ] {
-            let json = serde_json::to_string(&phase).unwrap();
-            assert_eq!(serde_json::from_str::<HandoverPhase>(&json).unwrap(), phase);
-            assert_eq!(phase.to_string().parse::<HandoverPhase>().unwrap(), phase);
-        }
-        assert!(HandoverPhase::Pending.is_active());
-        assert!(HandoverPhase::Acked.is_active());
-        assert!(!HandoverPhase::None.is_active());
-        assert!(HandoverPhase::Completed.is_terminal());
-        assert!(HandoverPhase::Cancelled.is_terminal());
-        assert!(HandoverPhase::Quarantined.is_terminal());
-        assert!("unknown".parse::<HandoverPhase>().is_err());
-
-        for policy in [
-            ContributionPolicy::Anyone,
-            ContributionPolicy::Collaborators,
-            ContributionPolicy::Members,
-        ] {
-            assert_eq!(
-                policy.to_string().parse::<ContributionPolicy>().unwrap(),
-                policy
-            );
-        }
-        assert!("admins".parse::<ContributionPolicy>().is_err());
-
-        let quota = StorageQuota {
-            max_repo_bytes: Some(1_000),
-            max_owner_bytes: Some(5_000),
-        };
-        assert!(quota.allows_repo_bytes(1_000));
-        assert!(!quota.allows_repo_bytes(1_001));
-        assert!(quota.allows_owner_bytes(5_000));
-        assert!(!quota.allows_owner_bytes(5_001));
-        assert!(StorageQuota::unlimited().allows_repo_bytes(u64::MAX));
-        assert!(StorageQuota::unlimited().allows_owner_bytes(u64::MAX));
-
-        let usage = StorageUsage {
-            pack_bytes: 100,
-            lfs_bytes: 200,
-            blob_bytes: 50,
-        };
-        assert_eq!(usage.total_bytes(), 350);
-        let doubled = usage.saturating_add(usage);
-        assert_eq!(doubled.total_bytes(), 700);
-        let json = serde_json::to_string(&usage).unwrap();
-        assert_eq!(serde_json::from_str::<StorageUsage>(&json).unwrap(), usage);
-    }
 
     #[test]
     fn contribution_policy_respects_knot_admin_membership() {

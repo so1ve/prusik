@@ -453,7 +453,7 @@ impl KnotService {
 
         let resp = CoreResponse::ok_json(&json!({
             "url": url,
-            "expiresAt": prusik_reads::format_rfc3339(expires_at, 0),
+            "expiresAt": expires_at.to_rfc3339_utc(),
         }))
         .with_static_header(header::CACHE_CONTROL, "no-store");
         Ok(resp)

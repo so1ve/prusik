@@ -1,33 +1,39 @@
-//! Framework-agnostic HTTP request/response envelopes and global header policy.
+//! Framework-agnostic HTTP request/response envelopes, global header policy,
+//! and shared conditional GET / Range response builder.
 
 use std::fmt;
-use std::ops::Deref;
+use std::ops::{Deref, Range};
+use std::time::{Duration, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use prusik_atproto::AtprotoError;
 use prusik_atrepo::AtrepoError;
 use prusik_git::GitError;
-use prusik_lfs::LfsError;
 use prusik_ports::PortError;
+use prusik_ports::http_preconditions::{
+    RangeError, etag_matches, if_range_allows, parse_single_byte_range,
+};
 use prusik_reads::ReadsError;
-use prusik_social::SocialError;
 use prusik_types::{ParseError, WireError};
 use serde::Serialize;
 
-/// Compact heap-boxed wrapper around [`WireError`] keeping `Result<T,
-/// CoreError>` small on the stack and inside async state machines while
-/// converting seamlessly to and from [`WireError`].
+use crate::auth::credentials::VerifiedLink;
+use crate::git::lfs::{BATCH_MEDIA_TYPE, LfsError};
+
+/// Thin wrapper around the heap-boxed [`WireError`] keeping `Result<T,
+/// CoreError>` pointer-sized while converting seamlessly from domain and port
+/// errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CoreError(Box<WireError>);
+pub struct CoreError(WireError);
 
 impl CoreError {
     pub fn new(error: WireError) -> Self {
-        Self(Box::new(error))
+        Self(error)
     }
 
     pub fn into_wire(self) -> WireError {
-        *self.0
+        self.0
     }
 }
 
@@ -61,7 +67,7 @@ impl From<WireError> for CoreError {
 
 impl From<CoreError> for WireError {
     fn from(error: CoreError) -> Self {
-        *error.0
+        error.0
     }
 }
 
@@ -80,12 +86,6 @@ impl From<ParseError> for CoreError {
 impl From<ReadsError> for CoreError {
     fn from(error: ReadsError) -> Self {
         Self::new(WireError::from(error))
-    }
-}
-
-impl From<SocialError> for CoreError {
-    fn from(error: SocialError) -> Self {
-        Self::new(error.into_wire())
     }
 }
 
@@ -131,46 +131,6 @@ pub struct CoreRequest {
 }
 
 impl CoreRequest {
-    pub fn new(method: Method, path: impl Into<String>) -> Self {
-        Self {
-            method,
-            path: path.into(),
-            query: None,
-            headers: HeaderMap::new(),
-            body: Bytes::new(),
-        }
-    }
-
-    pub fn get(path: impl Into<String>) -> Self {
-        Self::new(Method::GET, path)
-    }
-
-    pub fn post(path: impl Into<String>, body: impl Into<Bytes>) -> Self {
-        Self {
-            body: body.into(),
-            ..Self::new(Method::POST, path)
-        }
-    }
-
-    pub fn put(path: impl Into<String>, body: impl Into<Bytes>) -> Self {
-        Self {
-            body: body.into(),
-            ..Self::new(Method::PUT, path)
-        }
-    }
-
-    pub fn with_query(mut self, query: impl Into<String>) -> Self {
-        self.query = Some(query.into());
-        self
-    }
-
-    pub fn with_header(mut self, name: HeaderName, value: &str) -> Self {
-        if let Ok(val) = HeaderValue::from_str(value) {
-            self.headers.insert(name, val);
-        }
-        self
-    }
-
     /// Parses a full path-and-query URI string (e.g. `"/xrpc/foo?a=1&b=2"`).
     pub fn from_path_and_query(method: Method, path_and_query: &str, body: Bytes) -> Self {
         let (path, query) = match path_and_query.split_once('?') {
@@ -222,6 +182,49 @@ impl CoreRequest {
             .filter(|(k, _)| k == key)
             .map(|(_, v)| v.into_owned())
             .collect()
+    }
+}
+
+#[cfg(test)]
+impl CoreRequest {
+    pub(crate) fn new(method: Method, path: impl Into<String>) -> Self {
+        Self {
+            method,
+            path: path.into(),
+            query: None,
+            headers: HeaderMap::new(),
+            body: Bytes::new(),
+        }
+    }
+
+    pub(crate) fn get(path: impl Into<String>) -> Self {
+        Self::new(Method::GET, path)
+    }
+
+    pub(crate) fn post(path: impl Into<String>, body: impl Into<Bytes>) -> Self {
+        Self {
+            body: body.into(),
+            ..Self::new(Method::POST, path)
+        }
+    }
+
+    pub(crate) fn put(path: impl Into<String>, body: impl Into<Bytes>) -> Self {
+        Self {
+            body: body.into(),
+            ..Self::new(Method::PUT, path)
+        }
+    }
+
+    pub(crate) fn with_query(mut self, query: impl Into<String>) -> Self {
+        self.query = Some(query.into());
+        self
+    }
+
+    pub(crate) fn with_header(mut self, name: HeaderName, value: &str) -> Self {
+        if let Ok(val) = HeaderValue::from_str(value) {
+            self.headers.insert(name, val);
+        }
+        self
     }
 }
 
@@ -323,22 +326,6 @@ impl CoreResponse {
         }
     }
 
-    pub fn bytes_with_content_type(
-        status: StatusCode,
-        content_type: &str,
-        body: impl Into<Bytes>,
-    ) -> Self {
-        let mut headers = HeaderMap::new();
-        if let Ok(val) = HeaderValue::from_str(content_type) {
-            headers.insert(header::CONTENT_TYPE, val);
-        }
-        Self {
-            status,
-            headers,
-            body: CoreBody::Bytes(body.into()),
-        }
-    }
-
     pub fn object_range(
         status: StatusCode,
         content_type: &str,
@@ -388,11 +375,11 @@ impl CoreResponse {
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
-        if let Some(secs) = err.retry_after_secs {
+        if let Some(secs) = err.retry_after_secs() {
             headers.insert(header::RETRY_AFTER, HeaderValue::from(secs));
         }
         Self {
-            status: err.status,
+            status: err.status(),
             headers,
             body: CoreBody::Bytes(Bytes::from(err.to_json_bytes())),
         }
@@ -402,7 +389,7 @@ impl CoreResponse {
         Self::wire_error(&err.into_wire())
     }
 
-    pub fn lfs_error(err: &LfsError) -> Self {
+    pub(crate) fn lfs_error(err: &LfsError) -> Self {
         Self::bytes(err.status(), err.content_type(), err.to_json_bytes())
     }
 
@@ -418,7 +405,7 @@ impl CoreResponse {
     pub fn lfs_unauthorized(message: &str) -> Self {
         let mut resp = Self::bytes(
             StatusCode::UNAUTHORIZED,
-            prusik_lfs::BATCH_MEDIA_TYPE,
+            BATCH_MEDIA_TYPE,
             serde_json::to_vec(&serde_json::json!({ "message": message })).unwrap_or_default(),
         );
         resp.headers.insert(
@@ -461,9 +448,133 @@ impl CoreResponse {
         self
     }
 
+    /// Applies security headers required on every response served via a
+    /// `mintLink` token when `link` is `Some`.
+    pub(crate) fn with_verified_link(mut self, link: Option<&VerifiedLink>) -> Self {
+        if let Some(link) = link {
+            if self.status.is_success()
+                && let Some(filename) = &link.download
+            {
+                let disposition = format!("attachment; filename=\"{filename}\"");
+                self = self.with_header(header::CONTENT_DISPOSITION, &disposition);
+            }
+            self = self
+                .with_static_header(header::CACHE_CONTROL, "no-store")
+                .with_static_header(header::REFERRER_POLICY, "no-referrer")
+                .with_static_header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+        }
+        self
+    }
+
     pub fn header_str(&self, name: &HeaderName) -> Option<&str> {
         self.headers.get(name).and_then(|v| v.to_str().ok())
     }
+}
+
+/// Parameters controlling conditional GET (`304`) and single byte-range
+/// (`206` / `416`) responses shared between `getArchive` and Git LFS GET/HEAD.
+#[derive(Clone, Copy)]
+pub struct ConditionalRangeSpec<'a> {
+    pub content_type: &'static str,
+    pub etag: &'a str,
+    pub cache_control: &'static str,
+    pub total_size: u64,
+    pub last_modified_secs: Option<i64>,
+    pub emit_last_modified: bool,
+    pub content_disposition: Option<&'a str>,
+    pub link: Option<&'a str>,
+    pub is_head: bool,
+}
+
+/// Builds a `304 Not Modified`, `206 Partial Content`, `416 Range Not
+/// Satisfiable`, or `200 OK` response from `req` headers and `spec`.
+pub fn conditional_range_response(
+    req: &CoreRequest,
+    spec: ConditionalRangeSpec<'_>,
+    make_body: impl FnOnce(Option<Range<u64>>) -> CoreBody,
+) -> CoreResponse {
+    if etag_matches(&req.headers, spec.etag) {
+        let mut resp = CoreResponse::empty(StatusCode::NOT_MODIFIED)
+            .with_header(header::ETAG, spec.etag)
+            .with_static_header(header::CACHE_CONTROL, spec.cache_control);
+        if let Some(link) = spec.link {
+            resp = resp.with_header(header::LINK, link);
+        }
+        return resp;
+    }
+
+    let last_modified = if spec.emit_last_modified {
+        spec.last_modified_secs.map(|secs| {
+            httpdate::fmt_http_date(UNIX_EPOCH + Duration::from_secs(secs.max(0) as u64))
+        })
+    } else {
+        None
+    };
+
+    let finish_entity =
+        |status: StatusCode, content_len: u64, content_range: Option<String>, body: CoreBody| {
+            let mut resp = CoreResponse {
+                status,
+                headers: HeaderMap::new(),
+                body,
+            }
+            .with_static_header(header::CONTENT_TYPE, spec.content_type)
+            .with_static_header(header::ACCEPT_RANGES, "bytes")
+            .with_header(header::ETAG, spec.etag)
+            .with_static_header(header::CACHE_CONTROL, spec.cache_control);
+            resp.headers
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(content_len));
+            if let Some(cr) = content_range {
+                resp = resp.with_header(header::CONTENT_RANGE, &cr);
+            }
+            if let Some(disp) = spec.content_disposition {
+                resp = resp.with_header(header::CONTENT_DISPOSITION, disp);
+            }
+            if let Some(link) = spec.link {
+                resp = resp.with_header(header::LINK, link);
+            }
+            if let Some(ref lm) = last_modified {
+                resp = resp.with_header(header::LAST_MODIFIED, lm);
+            }
+            resp
+        };
+
+    if let Some(range_val) = req.header_str(&header::RANGE)
+        && if_range_allows(&req.headers, spec.etag, spec.last_modified_secs)
+    {
+        match parse_single_byte_range(range_val, spec.total_size) {
+            Ok(Some(range)) => {
+                let len = range.end - range.start;
+                let content_range = format!(
+                    "bytes {}-{}/{}",
+                    range.start,
+                    range.end - 1,
+                    spec.total_size
+                );
+                let body = if spec.is_head {
+                    CoreBody::empty()
+                } else {
+                    make_body(Some(range))
+                };
+                return finish_entity(StatusCode::PARTIAL_CONTENT, len, Some(content_range), body);
+            }
+            Ok(None) => {}
+            Err(RangeError::Unsatisfiable { total_size }) => {
+                return CoreResponse::empty(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .with_header(header::CONTENT_RANGE, &format!("bytes */{total_size}"))
+                    .with_static_header(header::ACCEPT_RANGES, "bytes")
+                    .with_header(header::ETAG, spec.etag)
+                    .with_static_header(header::CACHE_CONTROL, spec.cache_control);
+            }
+        }
+    }
+
+    let body = if spec.is_head {
+        CoreBody::empty()
+    } else {
+        make_body(None)
+    };
+    finish_entity(StatusCode::OK, spec.total_size, None, body)
 }
 
 /// Applies global Tangled 1.0 HTTP headers to every response:

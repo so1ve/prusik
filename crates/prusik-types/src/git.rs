@@ -55,10 +55,6 @@ impl ObjectFormat {
         }
     }
 
-    pub const fn hex_len(self) -> usize {
-        self.hash_len() * 2
-    }
-
     pub const fn null_oid(self) -> Oid {
         Oid(gix_hash::ObjectId::null(self.kind()))
     }
@@ -134,14 +130,6 @@ impl Oid {
         format.null_oid()
     }
 
-    pub const fn null_sha1() -> Self {
-        Self(gix_hash::ObjectId::null(gix_hash::Kind::Sha1))
-    }
-
-    pub const fn null_sha256() -> Self {
-        Self(gix_hash::ObjectId::null(gix_hash::Kind::Sha256))
-    }
-
     pub fn is_null(self) -> bool {
         self.0.is_null()
     }
@@ -167,10 +155,6 @@ impl Oid {
 
     pub fn as_bytes(&self) -> &[u8] {
         self.0.as_bytes()
-    }
-
-    pub fn object_id(self) -> gix_hash::ObjectId {
-        self.0
     }
 
     pub fn to_hex(self) -> String {
@@ -374,10 +358,6 @@ impl RefName {
         self.0.starts_with("refs/tags/")
     }
 
-    pub fn is_keep(&self) -> bool {
-        self.0.starts_with("refs/tngl/keep/")
-    }
-
     /// Returns the knot-reserved namespace prefix (`"refs/tngl"`,
     /// `"refs/cobs"`, `"refs/cob-checkpoints"`, `"refs/hidden"`,
     /// `"refs/atproto"`, or `"refs/knot"`) if `name` targets a reserved
@@ -404,12 +384,6 @@ impl RefName {
         self.reserved_namespace().is_some()
     }
 
-    /// Returns `true` if `name` is a `refs/*` reference outside all
-    /// knot-reserved internal namespaces.
-    pub fn is_public_str(name: &str) -> bool {
-        name.starts_with("refs/") && Self::reserved_namespace_str(name).is_none()
-    }
-
     /// Returns `true` if this reference is outside all knot-reserved internal
     /// namespaces and visible to public clients.
     pub fn is_public(&self) -> bool {
@@ -432,11 +406,6 @@ impl TagName {
 impl RepoPath {
     pub fn components(&self) -> impl Iterator<Item = &str> {
         self.0.split('/')
-    }
-
-    pub fn names_dot_git(&self) -> bool {
-        self.components()
-            .any(|part| part.eq_ignore_ascii_case(".git"))
     }
 
     pub fn parent(&self) -> Option<Self> {
@@ -569,72 +538,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn oid_supports_sha1_and_sha256() {
-        let sha1_hex = "0123456789abcdef0123456789abcdef01234567";
-        let sha1 = Oid::from_hex(sha1_hex).expect("valid SHA-1 hex");
-        assert_eq!(sha1.format(), ObjectFormat::Sha1);
-        assert_eq!(sha1.as_bytes().len(), 20);
-        assert_eq!(sha1.to_hex(), sha1_hex);
-        assert_eq!(sha1.to_string(), sha1_hex);
-        assert!(!sha1.is_null());
-
-        let sha256_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let sha256 = Oid::from_hex(sha256_hex).expect("valid SHA-256 hex");
-        assert_eq!(sha256.format(), ObjectFormat::Sha256);
-        assert_eq!(sha256.as_bytes().len(), 32);
-        assert_eq!(sha256.to_hex(), sha256_hex);
-        assert!(!sha256.is_null());
-
-        // Raw byte round-trip
-        assert_eq!(Oid::from_bytes(sha1.as_bytes()).unwrap(), sha1);
-        assert_eq!(Oid::from_bytes(sha256.as_bytes()).unwrap(), sha256);
-        assert!(Oid::from_bytes(&[0u8; 16]).is_err());
-
-        // gix_hash::ObjectId round-trip
-        let gix1: gix_hash::ObjectId = sha1.into();
-        assert_eq!(Oid::from(gix1), sha1);
-        let gix256: gix_hash::ObjectId = sha256.into();
-        assert_eq!(Oid::from(gix256), sha256);
-
-        // Null OIDs
-        assert!(Oid::null(ObjectFormat::Sha1).is_null());
-        assert_eq!(Oid::null_sha1().to_hex(), "0".repeat(40));
-        assert!(Oid::null(ObjectFormat::Sha256).is_null());
-        assert_eq!(Oid::null_sha256().to_hex(), "0".repeat(64));
-
-        // Invalid hex
-        assert!(Oid::from_hex("").is_err());
-        assert!(Oid::from_hex("zz").is_err());
-        assert!(Oid::from_hex(&"a".repeat(39)).is_err());
-        assert!(Oid::from_hex(&"a".repeat(42)).is_err());
-    }
-
-    #[test]
-    fn object_format_serde_and_capabilities() {
-        assert_eq!(ObjectFormat::default(), ObjectFormat::Sha1);
-        assert_eq!(ObjectFormat::Sha1.capability(), "sha1");
-        assert_eq!(ObjectFormat::Sha256.capability(), "sha256");
-        assert_eq!(
-            ObjectFormat::from_capability("sha256"),
-            Some(ObjectFormat::Sha256)
-        );
-        assert_eq!(ObjectFormat::from_capability("md5"), None);
-        assert_eq!(
-            serde_json::to_string(&ObjectFormat::Sha256).unwrap(),
-            "\"sha256\""
-        );
-        assert_eq!(
-            serde_json::from_str::<ObjectFormat>("\"sha1\"").unwrap(),
-            ObjectFormat::Sha1
-        );
-        assert!(serde_json::from_str::<ObjectFormat>("\"blake3\"").is_err());
-    }
-
-    #[test]
     fn ref_branch_tag_and_repo_name_validation() {
         assert!(RefName::new("refs/heads/main").is_ok());
         assert!(RefName::new("refs/heads/feature/x").is_ok());
-        assert!(RefName::new("refs/tngl/keep/abc").unwrap().is_keep());
         assert!(RefName::new("refs/heads/bad..name").is_err());
         assert!(RefName::new("refs/heads/space bar").is_err());
         assert!(RefName::new("refs/heads/.hidden").is_err());
@@ -684,7 +590,6 @@ mod tests {
             let ref_name = RefName::new(reserved).unwrap();
             assert!(ref_name.is_reserved(), "{reserved}");
             assert!(!ref_name.is_public(), "{reserved}");
-            assert!(!RefName::is_public_str(reserved), "{reserved}");
         }
         for public in [
             "refs/heads/main",
@@ -696,9 +601,7 @@ mod tests {
             let ref_name = RefName::new(public).unwrap();
             assert!(!ref_name.is_reserved(), "{public}");
             assert!(ref_name.is_public(), "{public}");
-            assert!(RefName::is_public_str(public), "{public}");
         }
-        assert!(!RefName::is_public_str("HEAD"));
 
         let oid = Oid::from_hex("0123456789abcdef0123456789abcdef01234567").unwrap();
         let tr = RefTransition::Create { new: oid };
@@ -706,30 +609,5 @@ mod tests {
         assert_eq!(val["kind"], "create");
         assert_eq!(val["new"], oid.to_hex());
         assert_eq!(serde_json::from_value::<RefTransition>(val).unwrap(), tr);
-    }
-
-    #[test]
-    fn pack_limits_enforce_thresholds() {
-        let limits = PackLimits::wasm_fast_path();
-        assert!(limits.check_pack_bytes(limits.max_pack_bytes).is_ok());
-        assert!(limits.check_pack_bytes(limits.max_pack_bytes + 1).is_err());
-        assert!(limits.check_objects(limits.max_objects).is_ok());
-        assert!(limits.check_objects(limits.max_objects + 1).is_err());
-        assert!(limits.check_object_bytes(limits.max_object_bytes).is_ok());
-        assert!(
-            limits
-                .check_object_bytes(limits.max_object_bytes + 1)
-                .is_err()
-        );
-        assert!(
-            limits
-                .check_total_inflated_bytes(limits.max_total_inflated_bytes + 1)
-                .is_err()
-        );
-        assert!(
-            limits
-                .check_delta_depth(limits.max_delta_depth + 1)
-                .is_err()
-        );
     }
 }

@@ -1,4 +1,4 @@
-import { base64ToBytes, bytesToBase64, fromSqlBlob, toSqlBlob } from "../../lib/encoding.js";
+import { toSqlBlob } from "../../lib/encoding.js";
 import { PortBridgeError } from "../../lib/errors.js";
 import { build_car } from "../../runtime/wasm.js";
 import type { ContributionPolicyStr, HostedRepoDto, VisibilityStr } from "../../types.js";
@@ -44,7 +44,7 @@ interface SocialRecordMetaDto {
   erased: boolean;
 }
 
-export interface RecordVersionWriteDto {
+interface RecordVersionWriteDto {
   change_id: string;
   editor: string;
   created_at: string;
@@ -59,7 +59,7 @@ export interface RecordWriteDto {
   version?: RecordVersionWriteDto | null;
 }
 
-export interface RecordVersionEntryDto {
+interface RecordVersionEntryDto {
   cid?: string | null;
   change_id: string;
   editor: string;
@@ -74,12 +74,12 @@ export interface ListRecordVersionsQueryDto {
   newest_first: boolean;
 }
 
-export interface RecordVersionsPageDto {
+interface RecordVersionsPageDto {
   total: number;
   versions: RecordVersionEntryDto[];
 }
 
-export interface HistoricalRecordBlockDto {
+interface HistoricalRecordBlockDto {
   cid: string;
   body_b64: string;
 }
@@ -117,7 +117,7 @@ export interface BlobListPageDto {
   next_cursor: string | null;
 }
 
-export interface SocialIndexEntryDto {
+interface SocialIndexEntryDto {
   collection: string;
   rkey: string;
   author: string;
@@ -125,7 +125,7 @@ export interface SocialIndexEntryDto {
   erased: boolean;
 }
 
-export interface SocialStandingDto {
+interface SocialStandingDto {
   role: RepoRoleStr;
   blocked: boolean;
   contribution_policy: ContributionPolicyStr;
@@ -157,7 +157,7 @@ function loadHeadRaw(sql: SqlStorage): { head: CommitHeadDto; commitBytes: Uint8
       rev: row.rev,
       data_cid: row.data_cid,
     },
-    commitBytes: fromSqlBlob(row.body),
+    commitBytes: new Uint8Array(row.body),
   };
 }
 
@@ -171,7 +171,7 @@ export function loadAllRecords(sql: SqlStorage): StoredRecordDto[] {
     collection: r.collection,
     rkey: r.rkey,
     cid: r.cid,
-    body_b64: bytesToBase64(fromSqlBlob(r.body)),
+    body_b64: new Uint8Array(r.body).toBase64(),
   }));
 }
 
@@ -236,7 +236,7 @@ export function applyRecordWrites(
     let versionBody: ReturnType<typeof toSqlBlob> | null = null;
     switch (write.write.kind) {
       case "put": {
-        const body = base64ToBytes(write.write.body_b64);
+        const body = Uint8Array.fromBase64(write.write.body_b64);
         const blob = toSqlBlob(body);
         sql.exec(
           "INSERT OR REPLACE INTO at_records (collection, rkey, cid, body) VALUES (?, ?, ?, ?)",
@@ -291,7 +291,7 @@ export function applyRecordWrites(
 }
 
 export function upsertAtCommit(sql: SqlStorage, commit: SignedAtCommitDto): void {
-  const body = base64ToBytes(commit.commit_bytes_b64);
+  const body = Uint8Array.fromBase64(commit.commit_bytes_b64);
   sql.exec(
     "INSERT OR REPLACE INTO at_commit (id, cid, rev, data_cid, body) VALUES (1, ?, ?, ?, ?)",
     commit.head.cid,
@@ -316,7 +316,7 @@ function prunePrivateOutbox(sql: SqlStorage): void {
 }
 
 export function insertOutbox(sql: SqlStorage, entry: OutboxEntryDto): void {
-  const frame = base64ToBytes(entry.frame_b64);
+  const frame = Uint8Array.fromBase64(entry.frame_b64);
   sql.exec(
     "INSERT OR IGNORE INTO outbox (rev, visibility, frame, delivered, attempts, next_retry_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
     entry.rev,
@@ -351,7 +351,7 @@ export function getRecord(
     collection,
     rkey,
     cid: row.cid,
-    body_b64: bytesToBase64(fromSqlBlob(row.body)),
+    body_b64: new Uint8Array(row.body).toBase64(),
   };
 }
 
@@ -372,7 +372,7 @@ export function listRecords(sql: SqlStorage, query: ListRecordsQueryDto): Stored
     collection: query.collection,
     rkey: r.rkey,
     cid: r.cid,
-    body_b64: bytesToBase64(fromSqlBlob(r.body)),
+    body_b64: new Uint8Array(r.body).toBase64(),
   }));
 }
 
@@ -417,8 +417,6 @@ export function listRecordVersions(
   };
 }
 
-const HISTORICAL_CID_CHUNK = 64;
-
 export function historicalRecordBlocks(
   sql: SqlStorage,
   cids: readonly string[],
@@ -426,34 +424,16 @@ export function historicalRecordBlocks(
   if (cids.length === 0) {
     return [];
   }
-  const unique: string[] = [];
-  const seen = new Set<string>();
-  for (const cid of cids) {
-    if (!seen.has(cid)) {
-      seen.add(cid);
-      unique.push(cid);
-    }
-  }
-  const out = new Map<string, HistoricalRecordBlockDto>();
-  for (let i = 0; i < unique.length; i += HISTORICAL_CID_CHUNK) {
-    const chunk = unique.slice(i, i + HISTORICAL_CID_CHUNK);
-    const placeholders = chunk.map(() => "?").join(", ");
-    const rows = sql
-      .exec<{ cid: string; body: ArrayBuffer }>(
-        `SELECT cid, body FROM record_versions WHERE cid IN (${placeholders}) AND body IS NOT NULL`,
-        ...chunk,
-      )
-      .toArray();
-    for (const row of rows) {
-      if (!out.has(row.cid)) {
-        out.set(row.cid, {
-          cid: row.cid,
-          body_b64: bytesToBase64(fromSqlBlob(row.body)),
-        });
-      }
-    }
-  }
-  return Array.from(out.values());
+  const rows = sql
+    .exec<{ cid: string; body: ArrayBuffer }>(
+      "SELECT cid, body FROM record_versions WHERE cid IN (SELECT value FROM json_each(?)) AND cid IS NOT NULL AND body IS NOT NULL GROUP BY cid",
+      JSON.stringify(cids),
+    )
+    .toArray();
+  return rows.map((row) => ({
+    cid: row.cid,
+    body_b64: new Uint8Array(row.body).toBase64(),
+  }));
 }
 
 export function listCollections(sql: SqlStorage): string[] {
@@ -472,7 +452,7 @@ export function getHead(sql: SqlStorage): SignedAtCommitDto | null {
   }
   return {
     head: raw.head,
-    commit_bytes_b64: bytesToBase64(raw.commitBytes),
+    commit_bytes_b64: raw.commitBytes.toBase64(),
   };
 }
 
@@ -487,7 +467,7 @@ export function exportCar(sql: SqlStorage, pathFilter: string | null): string | 
     JSON.stringify(loadAllRecords(sql)),
     pathFilter,
   );
-  return bytesToBase64(carBytes);
+  return carBytes.toBase64();
 }
 
 export function registerBlob(sql: SqlStorage, blob: StoredBlobMetaDto): void {
@@ -627,37 +607,11 @@ export function listPrivateOps(
     .toArray();
   const ops: PrivateOpDto[] = rows.map((r) => ({
     rev: r.rev,
-    frame_b64: bytesToBase64(fromSqlBlob(r.frame)),
+    frame_b64: new Uint8Array(r.frame).toBase64(),
     created_at_secs: r.created_at,
   }));
   const page = paginateLimitPlusOne(ops, limitN, (op) => op.rev);
   return { ops: page.items, next_cursor: page.nextCursor };
-}
-
-export function outboxPending(sql: SqlStorage, repoDid: string, limit: number): OutboxEntryDto[] {
-  // Strictly public-only filter: private ops must never leak into outboxPending.
-  const rows = sql
-    .exec<{
-      rev: string;
-      visibility: string;
-      frame: ArrayBuffer;
-      delivered: number;
-      attempts: number;
-      next_retry_at: number;
-    }>(
-      "SELECT rev, visibility, frame, delivered, attempts, next_retry_at FROM outbox WHERE delivered = 0 AND visibility = 'public' ORDER BY rev ASC LIMIT ?",
-      Math.max(0, Math.floor(limit)),
-    )
-    .toArray();
-  return rows.map((r) => ({
-    repo_did: repoDid,
-    rev: r.rev,
-    visibility: "public" as const,
-    frame_b64: bytesToBase64(fromSqlBlob(r.frame)),
-    delivered: r.delivered !== 0,
-    attempts: r.attempts,
-    next_retry_at_secs: r.next_retry_at,
-  }));
 }
 
 export function markOutboxDelivered(sql: SqlStorage, rev: string): void {

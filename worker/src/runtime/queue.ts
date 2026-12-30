@@ -1,6 +1,4 @@
-import { buildKnotConfig, isLoopbackFetchAllowed, requireSigningKeyHex } from "../config.js";
-import { nowUnixMicrosBigInt, randomBytes } from "../do/util.js";
-import { base64ToBytes } from "../lib/encoding.js";
+import { isLoopbackFetchAllowed, requireSigningKeyHex } from "../config.js";
 import { PortBridgeError } from "../lib/errors.js";
 import { guardedHttpFetch } from "../lib/ssrf.js";
 import { wasmSignServiceJwt } from "./wasm.js";
@@ -8,139 +6,53 @@ import { wasmSignServiceJwt } from "./wasm.js";
 const NOTIFY_WEBHOOK_TIMEOUT_MS = 10_000;
 const MAX_RETRY_DELAY_SECS = 60;
 const TEXT_ENCODER = new TextEncoder();
-const TEXT_DECODER = new TextDecoder();
 
-export const SPACE_NOTIFY_LXMS = [
-  "org.tangled.space.notifyWrite",
-  "org.tangled.knot.notifyLeaseChanged",
-  "org.tangled.space.notifySpaceDeleted",
-] as const;
-
-export type SpaceNotifyLxm = (typeof SPACE_NOTIFY_LXMS)[number];
+export interface NotifyRetryJobDto {
+  audience: string;
+  url: string;
+  lxm: string;
+  body_json: string;
+  repo_did: string;
+  rev?: string;
+}
 
 export interface SpaceNotifyQueueMessage {
   kind: "space_notify";
   audience: string;
   url: string;
-  lxm: SpaceNotifyLxm;
+  lxm: string;
   body: string;
   repo_did?: string;
   rev?: string;
 }
 
-export function isRetryableStatus(status: number): boolean {
+function isRetryableStatus(status: number): boolean {
   return status === 408 || status === 429 || status >= 500;
-}
-
-export function extractSpaceNotifyLxm(rawUrl: string): SpaceNotifyLxm | null {
-  try {
-    const pathname = new URL(rawUrl).pathname;
-    for (const lxm of SPACE_NOTIFY_LXMS) {
-      if (pathname.endsWith(`/xrpc/${lxm}`)) {
-        return lxm;
-      }
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-function isSpaceNotifyLxm(value: unknown): value is SpaceNotifyLxm {
-  return typeof value === "string" && (SPACE_NOTIFY_LXMS as readonly string[]).includes(value);
-}
-
-function extractAudienceFromAuthHeader(headers: readonly [string, string][]): string | null {
-  const authEntry = headers.find(([name]) => name.toLowerCase() === "authorization");
-  if (!authEntry) {
-    return null;
-  }
-  const match = /^Bearer\s+(\S+)$/i.exec(authEntry[1].trim());
-  if (!match) {
-    return null;
-  }
-  const parts = match[1]!.split(".");
-  if (parts.length !== 3 || !parts[1]) {
-    return null;
-  }
-  try {
-    const b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
-    const padded = b64 + "===".slice((b64.length + 3) % 4);
-    const claims = JSON.parse(TEXT_DECODER.decode(base64ToBytes(padded))) as { aud?: unknown };
-    return typeof claims.aud === "string" && claims.aud.length > 0 ? claims.aud : null;
-  } catch {
-    return null;
-  }
-}
-
-function fallbackAudienceFromUrl(rawUrl: string): string | null {
-  try {
-    const hostname = new URL(rawUrl).hostname;
-    return hostname.length > 0 ? `did:web:${hostname}` : null;
-  } catch {
-    return null;
-  }
 }
 
 export async function enqueueSpaceNotifyRetry(
   queue: Queue<SpaceNotifyQueueMessage>,
-  url: string,
-  lxm: SpaceNotifyLxm,
-  headers: readonly [string, string][],
-  body: Uint8Array,
+  job: NotifyRetryJobDto,
 ): Promise<void> {
-  const audience = extractAudienceFromAuthHeader(headers) ?? fallbackAudienceFromUrl(url);
-  if (!audience) {
-    console.error(
-      JSON.stringify({
-        event: "notify_queue_missing_audience",
-        url,
-        lxm,
-      }),
-    );
-    return;
-  }
-
-  const bodyText = TEXT_DECODER.decode(body);
-  let repoDid: string | undefined;
-  let rev: string | undefined;
-  try {
-    const parsed = JSON.parse(bodyText) as {
-      space?: unknown;
-      spaces?: unknown;
-      rev?: unknown;
-    };
-    if (typeof parsed.space === "string") {
-      repoDid = parsed.space;
-    } else if (Array.isArray(parsed.spaces) && typeof parsed.spaces[0] === "string") {
-      repoDid = parsed.spaces[0];
-    }
-    if (typeof parsed.rev === "string") {
-      rev = parsed.rev;
-    }
-  } catch {
-    // Non-JSON body; still preserve raw payload for retry.
-  }
-
   try {
     await queue.send({
       kind: "space_notify",
-      audience,
-      url,
-      lxm,
-      body: bodyText,
-      repo_did: repoDid,
-      rev,
+      audience: job.audience,
+      url: job.url,
+      lxm: job.lxm,
+      body: job.body_json,
+      repo_did: job.repo_did,
+      ...(job.rev !== undefined ? { rev: job.rev } : {}),
     });
   } catch (err) {
     console.error(
       JSON.stringify({
         event: "notify_queue_enqueue_failed",
-        url,
-        lxm,
-        audience,
-        repo_did: repoDid ?? null,
-        rev: rev ?? null,
+        url: job.url,
+        lxm: job.lxm,
+        audience: job.audience,
+        repo_did: job.repo_did,
+        rev: job.rev ?? null,
         error: err instanceof Error ? err.message : String(err),
       }),
     );
@@ -163,7 +75,8 @@ function isValidNotifyMessage(body: unknown): body is SpaceNotifyQueueMessage {
     msg.audience.trim().length > 0 &&
     typeof msg.url === "string" &&
     msg.url.length > 0 &&
-    isSpaceNotifyLxm(msg.lxm) &&
+    typeof msg.lxm === "string" &&
+    msg.lxm.trim().length > 0 &&
     typeof msg.body === "string"
   );
 }
@@ -182,11 +95,13 @@ export async function handleNotifyQueue(
   env: Env,
   _ctx: ExecutionContext,
 ): Promise<void> {
+  if (batch.messages.length === 0) {
+    return;
+  }
+
   const allowLoopback = isLoopbackFetchAllowed(env);
-  const signingBridge = {
-    nowUnixMicros: nowUnixMicrosBigInt,
-    randomBytes,
-  };
+  const hostname = env.PRUSIK_HOSTNAME.trim();
+  const signingKeyHex = requireSigningKeyHex(env);
 
   for (const message of batch.messages) {
     const payload = message.body;
@@ -203,15 +118,7 @@ export async function handleNotifyQueue(
     }
 
     try {
-      const configJson = JSON.stringify(buildKnotConfig(env));
-      const signingKeyHex = requireSigningKeyHex(env);
-      const jwt = wasmSignServiceJwt(
-        payload.audience,
-        payload.lxm,
-        configJson,
-        signingKeyHex,
-        signingBridge,
-      );
+      const jwt = wasmSignServiceJwt(hostname, signingKeyHex, payload.audience, payload.lxm);
 
       const resp = await guardedHttpFetch(
         {

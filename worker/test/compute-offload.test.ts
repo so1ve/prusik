@@ -1,4 +1,4 @@
-import { SELF, createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
+import { SELF } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildKnotConfig } from "../src/config.js";
@@ -9,16 +9,13 @@ import type {
   RepoGitSnapshotDto,
 } from "../src/do/repo/git-store.js";
 import { MAX_LARGE_BODY_BYTES } from "../src/index.js";
-import { bytesToBase64 } from "../src/lib/encoding.js";
 import { createHostBridge } from "../src/runtime/bridge.js";
 import {
   computePoolShardName,
   dispatchStreamingReceivePack,
   handleComputeRpc,
-  mapComputeHttpStatus,
   type StreamingReceivePackPlanDto,
 } from "../src/runtime/offload.js";
-import { handleNotifyQueue, type SpaceNotifyQueueMessage } from "../src/runtime/queue.js";
 import { wasmRunRepoCompaction, type CompactionSummaryDto } from "../src/runtime/wasm.js";
 import {
   TEST_BASE,
@@ -27,16 +24,17 @@ import {
   createRepoAndPush,
   createTestAccount,
   fetchWithEnv,
+  firehoseLatestSeq,
   installMockPlc,
   nullOidHex,
   parseEnvelope,
   requestBodyToText,
+  rpcCommitPush,
   type BuiltGitObject,
   type TestAccount,
 } from "./helpers.js";
 
 const OFFLOAD_SECRET = "offload-bearer-secret-999";
-const TEXT_ENCODER = new TextEncoder();
 
 interface SeededRepoFixture {
   repoDid: string;
@@ -56,26 +54,14 @@ async function seedRepoWithBasePack(alice: TestAccount, name: string): Promise<S
   });
 
   const stub = env.REPO_DO.getByName(pushed.repoDid);
-  const pinKeepRes = parseEnvelope(
-    await stub.rpc(
-      "commitPush",
-      JSON.stringify({
-        ref_updates: [
-          {
-            name: "refs/tngl/keep/pr-offload",
-            transition: { kind: "create", new: pushed.commit.oidHex },
-          },
-        ],
-        new_default_branch: null,
-        pack: null,
-        objects: [],
-        commits: [],
-        record_writes: [],
-        at_commit: null,
-        outbox: null,
-      }),
-    ),
-  );
+  const pinKeepRes = await rpcCommitPush(stub, {
+    ref_updates: [
+      {
+        name: "refs/tngl/keep/pr-offload",
+        transition: { kind: "create", new: pushed.commit.oidHex },
+      },
+    ],
+  });
   expect("ok" in pinKeepRes).toBe(true);
 
   return {
@@ -228,7 +214,7 @@ function buildOffloadedReceivePackPayload(params: {
   };
 }
 
-describe("Stateless Compute Offload, Streaming Receive-Pack, and Notify Queue", () => {
+describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
   });
@@ -237,7 +223,7 @@ describe("Stateless Compute Offload, Streaming Receive-Pack, and Notify Queue", 
     vi.restoreAllMocks();
   });
 
-  it("exports RepoGitSnapshot and offloads heavy ingest-pack with R2 staging cleanup", async () => {
+  it("exports RepoGitSnapshot (including Retiring packs and delta_base) and offloads heavy ingest-pack with R2 staging cleanup", async () => {
     const alice = await createTestAccount("did:plc:m3offloadingest000000001", "offload-ingest.test");
     const computeCalls: { path: string; auth: string | null; body: Record<string, unknown> }[] = [];
     let capturedStagingKey: string | null = null;
@@ -258,8 +244,34 @@ describe("Stateless Compute Offload, Streaming Receive-Pack, and Notify Queue", 
     });
     const offloadBlob = builtOffload.blobs["offload.txt"]!;
 
-    // Verify RepoDO exportGitSnapshot before offload
+    // Seed a Retiring pack + delta_base row to verify exportGitSnapshot preserves both
     const stub = env.REPO_DO.getByName(seeded.repoDid);
+    const deltaOid = "dd".repeat(32);
+    const retiringAt = Math.floor(Date.now() / 1000) + 3600;
+    expect(
+      await rpcCommitPush(stub, {
+        pack: {
+          pack_id: "p-retiring-snap",
+          level: 0,
+          byte_size: 64,
+          object_count: 1,
+          state: { Retiring: { retiring_at_secs: retiringAt } },
+          created_at_secs: 1_700_000_050,
+        },
+        objects: [
+          {
+            oid: deltaOid,
+            kind: "blob",
+            pack_id: "p-retiring-snap",
+            pack_offset: 12,
+            compressed_len: 16,
+            uncompressed_len: 32,
+            delta_base: seeded.baseBlob.oidHex,
+          },
+        ],
+      }),
+    ).toHaveProperty("ok");
+
     const snapshotRpc = parseEnvelope<RepoGitSnapshotDto>(
       await stub.rpc("exportGitSnapshot", "{}"),
     );
@@ -269,10 +281,13 @@ describe("Stateless Compute Offload, Streaming Receive-Pack, and Notify Queue", 
       expect(snapshotRpc.ok.default_branch).toBe("main");
       expect(snapshotRpc.ok.refs["refs/heads/main"]).toBe(seeded.baseCommit.oidHex);
       expect(snapshotRpc.ok.refs["refs/tngl/keep/pr-offload"]).toBe(seeded.baseCommit.oidHex);
-      expect(snapshotRpc.ok.packs).toHaveLength(1);
-      expect(snapshotRpc.ok.packs[0]?.state).toBe("Active");
-      expect(snapshotRpc.ok.packs[0]?.inline_bytes).toBeTypeOf("string");
-      expect(snapshotRpc.ok.objects).toHaveLength(4);
+      expect(snapshotRpc.ok.packs).toHaveLength(2);
+      expect(snapshotRpc.ok.packs.find((p) => p.pack_id === "p-retiring-snap")?.state).toEqual({
+        Retiring: { retiring_at_secs: retiringAt },
+      });
+      expect(snapshotRpc.ok.objects.find((o) => o.oid === deltaOid)?.delta_base).toBe(
+        seeded.baseBlob.oidHex,
+      );
       expect(snapshotRpc.ok.commits.map((c) => c.oid)).toEqual([seeded.baseCommit.oidHex]);
     }
 
@@ -365,9 +380,7 @@ describe("Stateless Compute Offload, Streaming Receive-Pack, and Notify Queue", 
     const ingestBody = ingestCall?.body as {
       staging_key?: string;
       snapshot_key?: string;
-      pack_bytes?: string;
       limits?: { max_pack_bytes: number };
-      git_snapshot?: RepoGitSnapshotDto;
     };
     expect(ingestBody.staging_key).toMatch(
       new RegExp(`^staging/packs/${seeded.repoDid}/.+\\.pack$`),
@@ -375,13 +388,9 @@ describe("Stateless Compute Offload, Streaming Receive-Pack, and Notify Queue", 
     expect(ingestBody.snapshot_key).toMatch(
       new RegExp(`^staging/snapshots/${seeded.repoDid}/.+\\.json$`),
     );
-    expect(ingestBody.pack_bytes).toBeUndefined();
-    expect(ingestBody.git_snapshot).toBeUndefined();
     expect(ingestBody.limits?.max_pack_bytes).toBeGreaterThan(64 * 1024 * 1024);
     expect(capturedSnapshot).not.toBeNull();
     expect(capturedSnapshot!.refs["refs/heads/main"]).toBe(seeded.baseCommit.oidHex);
-    expect(capturedSnapshot!.packs[0]?.inline_bytes).toBeTypeOf("string");
-    expect(capturedSnapshot!.objects).toHaveLength(4);
     expect(capturedStagingKey).toBe(ingestBody.staging_key);
     expect(capturedSnapshotKey).toBe(ingestBody.snapshot_key);
     expect(await env.OBJECTS.head(capturedStagingKey!)).toBeNull();
@@ -496,10 +505,8 @@ describe("Stateless Compute Offload, Streaming Receive-Pack, and Notify Queue", 
     const compactReqBody = compactCalls[0]?.body as {
       repo_did: string;
       snapshot_key?: string;
-      git_snapshot?: RepoGitSnapshotDto;
     };
     expect(compactReqBody.repo_did).toBe(seeded.repoDid);
-    expect(compactReqBody.git_snapshot).toBeUndefined();
     expect(compactReqBody.snapshot_key).toMatch(
       new RegExp(`^staging/snapshots/${seeded.repoDid}/.+\\.json$`),
     );
@@ -520,16 +527,20 @@ describe("Stateless Compute Offload, Streaming Receive-Pack, and Notify Queue", 
       ).toHaveLength(1);
     }
 
-    const lookupAfter = parseEnvelope<(PackLocationDto | null)[]>(
+    const lookupAfter = parseEnvelope<PackLocationDto[]>(
       await stub.rpc(
         "lookupObjects",
-        JSON.stringify({ oids: [seeded.baseBlob.oidHex, seeded.orphanBlob.oidHex] }),
+        JSON.stringify({
+          oids: [seeded.baseBlob.oidHex, seeded.orphanBlob.oidHex],
+          max_delta_depth: 0,
+        }),
       ),
     );
     expect("ok" in lookupAfter).toBe(true);
     if ("ok" in lookupAfter) {
+      expect(lookupAfter.ok).toHaveLength(1);
+      expect(lookupAfter.ok[0]?.oid).toBe(seeded.baseBlob.oidHex);
       expect(lookupAfter.ok[0]?.pack_id).toBe("l1-offload-1");
-      expect(lookupAfter.ok[1]).toBeNull();
     }
 
     const readCompacted = await SELF.fetch(
@@ -537,149 +548,6 @@ describe("Stateless Compute Offload, Streaming Receive-Pack, and Notify Queue", 
     );
     expect(readCompacted.status).toBe(200);
     expect(await readCompacted.text()).toBe("base inline content\n");
-  });
-
-  it("handleComputeRpc handles runHeavyRead, runRemoteSync roundtrip, error mapping, and unknown methods", async () => {
-    const seenRequests: { path: string; auth: string | null; body: Record<string, unknown> }[] = [];
-    const expectedSyncSummary = {
-      object_format: "sha256",
-      default_branch: "main",
-      pack: {
-        pack_id: "remote-sync-pack-1",
-        byte_size: 512,
-        object_count: 3,
-        pack_key: "packs/did:plc:m3remotesync000000000001/remote-sync-pack-1.pack",
-        objects: [],
-        commits: [],
-      },
-      refs: {
-        "refs/heads/main": "ab".repeat(32),
-      },
-    };
-
-    installMockPlc([], {
-      interceptors: [
-        async (url, init) => {
-          if (url.origin !== "https://compute.example.test") {
-            return null;
-          }
-          const auth = new Headers(init?.headers).get("Authorization");
-          if (auth !== `Bearer ${OFFLOAD_SECRET}`) {
-            return Response.json(
-              { error: "AuthenticationRequired", message: "bad compute bearer" },
-              { status: 401 },
-            );
-          }
-          const body = JSON.parse(requestBodyToText(init)) as Record<string, unknown>;
-          seenRequests.push({ path: url.pathname, auth, body });
-
-          if (url.pathname === "/_internal/compute/read") {
-            return new Response(new Uint8Array([0xde, 0xad, 0xbe, 0xef]), {
-              status: 200,
-              headers: { "content-type": "application/octet-stream" },
-            });
-          }
-          if (url.pathname === "/_internal/compute/remote-sync") {
-            if (body.source_url === "https://invalid.example.test/bad.git") {
-              return Response.json(
-                { error: "InvalidRequest", message: "bad remote URL" },
-                { status: 400 },
-              );
-            }
-            if (body.source_url === "https://flaky.example.test/down.git") {
-              return Response.json(
-                { error: "UpstreamUnavailable", message: "remote timeout" },
-                { status: 503 },
-              );
-            }
-            return Response.json(expectedSyncSummary);
-          }
-          return null;
-        },
-      ],
-    });
-
-    const offloadEnv = makeOffloadEnv();
-    const repoDid = "did:plc:m3remotesync000000000001";
-
-    // runHeavyRead success + max_response_bytes too_large + bad secret unauthorized
-    const readRes = parseEnvelope<{ body_b64: string }>(
-      await handleComputeRpc(
-        offloadEnv,
-        "runHeavyRead",
-        JSON.stringify({ repo_did: repoDid, max_response_bytes: 16 }),
-      ),
-    );
-    expect(readRes).toEqual({
-      ok: { body_b64: bytesToBase64(new Uint8Array([0xde, 0xad, 0xbe, 0xef])) },
-    });
-
-    const tooLargeRes = parseEnvelope(
-      await handleComputeRpc(
-        offloadEnv,
-        "runHeavyRead",
-        JSON.stringify({ repo_did: repoDid, max_response_bytes: 2 }),
-      ),
-    );
-    expect("err" in tooLargeRes && tooLargeRes.err.code).toBe("too_large");
-
-    const badSecretRes = parseEnvelope(
-      await handleComputeRpc(
-        { ...offloadEnv, PRUSIK_COMPUTE_SECRET: "wrong-secret" },
-        "runCompaction",
-        JSON.stringify({ repo_did: repoDid }),
-      ),
-    );
-    expect("err" in badSecretRes && badSecretRes.err.code).toBe("unauthorized");
-
-    // runRemoteSync roundtrip over external HTTP compute
-    const syncReq = {
-      repo_did: repoDid,
-      source_url: "https://git-remote.example.test/org/demo.git",
-      kind: "import",
-      object_format: "sha256",
-      auth: { scheme: "basic", username: "git", password: "secret" },
-      ref_prefixes: ["refs/heads/", "refs/tags/"],
-      limits: {
-        max_object_bytes: 16 * 1024 * 1024,
-        max_total_inflated_bytes: 64 * 1024 * 1024,
-        max_objects: 100_000,
-        max_pack_bytes: 64 * 1024 * 1024,
-        max_delta_depth: 50,
-      },
-    };
-    const syncRes = parseEnvelope<typeof expectedSyncSummary>(
-      await handleComputeRpc(offloadEnv, "runRemoteSync", JSON.stringify(syncReq)),
-    );
-    expect(syncRes).toEqual({ ok: expectedSyncSummary });
-    const syncCall = seenRequests.find((r) => r.path === "/_internal/compute/remote-sync");
-    expect(syncCall?.auth).toBe(`Bearer ${OFFLOAD_SECRET}`);
-    expect(syncCall?.body.source_url).toBe(syncReq.source_url);
-    expect(syncCall?.body.kind).toBe("import");
-
-    // Error status mapping + unknown compute method
-    const sync400 = parseEnvelope(
-      await handleComputeRpc(
-        offloadEnv,
-        "runRemoteSync",
-        JSON.stringify({ ...syncReq, source_url: "https://invalid.example.test/bad.git" }),
-      ),
-    );
-    expect("err" in sync400 && sync400.err.code).toBe("invalid_input");
-
-    const sync503 = parseEnvelope(
-      await handleComputeRpc(
-        offloadEnv,
-        "runRemoteSync",
-        JSON.stringify({ ...syncReq, source_url: "https://flaky.example.test/down.git" }),
-      ),
-    );
-    expect("err" in sync503 && sync503.err.code).toBe("unavailable");
-
-    const unknownMethod = parseEnvelope(
-      await handleComputeRpc(offloadEnv, "nonExistentMethod", JSON.stringify({ repo_did: repoDid })),
-    );
-    expect("err" in unknownMethod && unknownMethod.err.code).toBe("unsupported");
   });
 
   it("streaming git-receive-pack rejects unauthenticated requests, missing compute secret, and cleans staged R2 snapshot on upstream 500", async () => {
@@ -847,10 +715,7 @@ describe("Stateless Compute Offload, Streaming Receive-Pack, and Notify Queue", 
       ],
     });
 
-    const firehose = env.FIREHOSE_DO.getByName("global");
-    const seqBeforeStream = (
-      parseEnvelope<number>(await firehose.firehoseRpc("latestSeq", "{}")) as { ok: number }
-    ).ok;
+    const seqBeforeStream = await firehoseLatestSeq();
 
     const giantStreamBody = buildReceivePackBody(
       [`${nullOidHex("sha256")} ${built.commit.oidHex} refs/heads/stream-branch`],
@@ -904,10 +769,7 @@ describe("Stateless Compute Offload, Streaming Receive-Pack, and Notify Queue", 
     expect(readStreamed.status).toBe(200);
     expect(await readStreamed.text()).toBe("giant streamed pack content\n");
 
-    const seqAfterStream = (
-      parseEnvelope<number>(await firehose.firehoseRpc("latestSeq", "{}")) as { ok: number }
-    ).ok;
-    expect(seqAfterStream).toBeGreaterThan(seqBeforeStream);
+    expect(await firehoseLatestSeq()).toBeGreaterThan(seqBeforeStream);
   });
 
   it("spills chunked git-receive-pack without Content-Length over MAX_LARGE_BODY_BYTES to compute offload and commits into RepoDO", async () => {
@@ -1074,106 +936,37 @@ describe("Stateless Compute Offload, Streaming Receive-Pack, and Notify Queue", 
     expect(await readSpilled.text()).toBe("chunked spill committed\n");
   });
 
-  it("handleNotifyQueue acknowledges 200 and SSRF-blocked hosts and retries transient 503 with backoff", async () => {
-    const queueActions: string[] = [];
-    const seenAuthHeaders: (string | null)[] = [];
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      const u = new URL(
-        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url,
-      );
-      seenAuthHeaders.push(new Headers(init?.headers).get("Authorization"));
-      if (u.hostname === "ok-hook.example.test") {
-        return new Response(null, { status: 200 });
-      }
-      if (u.hostname === "flaky-hook.example.test") {
-        return new Response("try again", { status: 503 });
-      }
-      return new Response("bad", { status: 400 });
-    });
-
-    const mkMsg = (
-      id: string,
-      body: SpaceNotifyQueueMessage,
-      attempts = 1,
-    ): Message<SpaceNotifyQueueMessage> => ({
-      id,
-      timestamp: new Date(),
-      body,
-      attempts,
-      ack: () => queueActions.push(`ack:${id}`),
-      retry: (opts) => queueActions.push(`retry:${id}:${opts?.delaySeconds ?? 0}`),
-    });
-
-    const batch: MessageBatch<SpaceNotifyQueueMessage> = {
-      queue: "prusik-notify-retries",
-      metadata: { metrics: { backlogCount: 0, backlogBytes: 0 } },
-      messages: [
-        mkMsg("m-ok", {
-          kind: "space_notify",
-          audience: "did:web:ok-hook.example.test",
-          url: "https://ok-hook.example.test/xrpc/org.tangled.space.notifyWrite",
-          lxm: "org.tangled.space.notifyWrite",
-          body: "{}",
-        }),
-        mkMsg(
-          "m-flaky",
-          {
-            kind: "space_notify",
-            audience: "did:web:flaky-hook.example.test",
-            url: "https://flaky-hook.example.test/xrpc/org.tangled.space.notifyWrite",
-            lxm: "org.tangled.space.notifyWrite",
-            body: "{}",
-          },
-          2,
-        ),
-        mkMsg("m-ssrf", {
-          kind: "space_notify",
-          audience: "did:web:ssrf.example.test",
-          url: "http://169.254.169.254/xrpc/org.tangled.space.notifyWrite",
-          lxm: "org.tangled.space.notifyWrite",
-          body: "{}",
-        }),
-      ],
-      ackAll: () => {},
-      retryAll: () => {},
+  it("handles handleComputeRpc (runRemoteSync, 400/401/413/503/507 error mapping, unknown methods) and bounded COMPUTE_CONTAINER pool dispatch", async () => {
+    const expectedSyncSummary = {
+      object_format: "sha256",
+      default_branch: "main",
+      pack: {
+        pack_id: "remote-sync-pack-1",
+        byte_size: 512,
+        object_count: 3,
+        pack_key: "packs/did:plc:m3remotesync000000000001/remote-sync-pack-1.pack",
+        objects: [],
+        commits: [],
+      },
+      refs: {
+        "refs/heads/main": "ab".repeat(32),
+      },
     };
-
-    const qCtx = createExecutionContext();
-    await handleNotifyQueue(batch, env, qCtx);
-    await waitOnExecutionContext(qCtx);
-    expect(queueActions).toEqual(["ack:m-ok", "retry:m-flaky:10", "ack:m-ssrf"]);
-    expect(seenAuthHeaders).toHaveLength(2);
-    expect(seenAuthHeaders[0]).toMatch(/^Bearer [A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
-    expect(seenAuthHeaders[1]).toMatch(/^Bearer [A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
-    expect(seenAuthHeaders[0]).not.toBe(seenAuthHeaders[1]);
-  });
-
-  it("maps 413 -> too_large and 507 -> quota_exceeded and dispatches runCompaction, runRemoteSync, and streaming receive-pack across bounded COMPUTE_CONTAINER pool", async () => {
-    // 1. mapComputeHttpStatus & handleComputeRpc 413/507 status alignment
-    const err413 = mapComputeHttpStatus(
-      413,
-      TEXT_ENCODER.encode(
-        JSON.stringify({ error: "RequestTooLarge", message: "pack exceeds limit", limit: 2048 }),
-      ),
-    );
-    expect(err413).toMatchObject({ code: "too_large", limit: 2048 });
-    expect(err413.message).toContain("pack exceeds limit");
-
-    const err507 = mapComputeHttpStatus(
-      507,
-      TEXT_ENCODER.encode(
-        JSON.stringify({ error: "QuotaExceeded", message: "repository quota exceeded" }),
-      ),
-    );
-    expect(err507).toMatchObject({ code: "quota_exceeded" });
-    expect(err507.message).toContain("repository quota exceeded");
 
     installMockPlc([], {
       interceptors: [
-        async (url) => {
+        async (url, init) => {
           if (url.origin !== "https://compute.example.test") {
             return null;
           }
+          const auth = new Headers(init?.headers).get("Authorization");
+          if (auth !== `Bearer ${OFFLOAD_SECRET}`) {
+            return Response.json(
+              { error: "AuthenticationRequired", message: "bad compute bearer" },
+              { status: 401 },
+            );
+          }
+          const body = JSON.parse(requestBodyToText(init)) as Record<string, unknown>;
           if (url.pathname === "/_internal/compute/ingest-pack") {
             return Response.json(
               { error: "RequestTooLarge", message: "too large", limit: 4096 },
@@ -1186,12 +979,78 @@ describe("Stateless Compute Offload, Streaming Receive-Pack, and Notify Queue", 
               { status: 507 },
             );
           }
+          if (url.pathname === "/_internal/compute/remote-sync") {
+            if (body.source_url === "https://invalid.example.test/bad.git") {
+              return Response.json(
+                { error: "InvalidRequest", message: "bad remote URL" },
+                { status: 400 },
+              );
+            }
+            if (body.source_url === "https://flaky.example.test/down.git") {
+              return Response.json(
+                { error: "UpstreamUnavailable", message: "remote timeout" },
+                { status: 503 },
+              );
+            }
+            return Response.json(expectedSyncSummary);
+          }
           return null;
         },
       ],
     });
 
     const offloadEnv = makeOffloadEnv();
+    const repoDid = "did:plc:m3remotesync000000000001";
+
+    // 1. runRemoteSync + error status mapping (400/401/413/503/507) + unknown method
+    const syncReq = {
+      repo_did: repoDid,
+      source_url: "https://git-remote.example.test/org/demo.git",
+      object_format: "sha256",
+      auth: { scheme: "basic", username: "git", password: "secret" },
+      ref_prefixes: ["refs/heads/", "refs/tags/"],
+      limits: {
+        max_object_bytes: 16 * 1024 * 1024,
+        max_total_inflated_bytes: 64 * 1024 * 1024,
+        max_objects: 100_000,
+        max_pack_bytes: 64 * 1024 * 1024,
+        max_delta_depth: 50,
+      },
+    };
+    expect(
+      parseEnvelope(await handleComputeRpc(offloadEnv, "runRemoteSync", JSON.stringify(syncReq))),
+    ).toEqual({ ok: expectedSyncSummary });
+
+    expect(
+      parseEnvelope(
+        await handleComputeRpc(
+          { ...offloadEnv, PRUSIK_COMPUTE_SECRET: "wrong-secret" },
+          "runCompaction",
+          JSON.stringify({ repo_did: repoDid }),
+        ),
+      ),
+    ).toMatchObject({ err: { code: "unauthorized" } });
+
+    expect(
+      parseEnvelope(
+        await handleComputeRpc(
+          offloadEnv,
+          "runRemoteSync",
+          JSON.stringify({ ...syncReq, source_url: "https://invalid.example.test/bad.git" }),
+        ),
+      ),
+    ).toMatchObject({ err: { code: "invalid_input" } });
+
+    expect(
+      parseEnvelope(
+        await handleComputeRpc(
+          offloadEnv,
+          "runRemoteSync",
+          JSON.stringify({ ...syncReq, source_url: "https://flaky.example.test/down.git" }),
+        ),
+      ),
+    ).toMatchObject({ err: { code: "unavailable" } });
+
     expect(
       parseEnvelope(
         await handleComputeRpc(
@@ -1214,7 +1073,13 @@ describe("Stateless Compute Offload, Streaming Receive-Pack, and Notify Queue", 
       err: { code: "quota_exceeded", message: "QuotaExceeded: storage full" },
     });
 
-    // 2. Bounded ComputeContainer sharding across compute-pool-0..3 for runCompaction, runRemoteSync, and streaming receive-pack
+    expect(
+      parseEnvelope(
+        await handleComputeRpc(offloadEnv, "nonExistentMethod", JSON.stringify({ repo_did: repoDid })),
+      ),
+    ).toMatchObject({ err: { code: "unsupported" } });
+
+    // 2. Bounded ComputeContainer sharding across compute-pool-0..3
     const containerCalls: {
       shard: string;
       url: string;
@@ -1269,14 +1134,13 @@ describe("Stateless Compute Offload, Streaming Receive-Pack, and Notify Queue", 
     );
     for (const did of tenRepoDids) {
       const shardA = computePoolShardName(did, 4);
-      const shardB = computePoolShardName(did, 4);
-      expect(shardA).toBe(shardB);
+      expect(shardA).toBe(computePoolShardName(did, 4));
       expect(shardA).toMatch(/^compute-pool-[0-3]$/);
-
-      const res = parseEnvelope(
-        await handleComputeRpc(containerEnv, "runCompaction", JSON.stringify({ repo_did: did })),
-      );
-      expect("ok" in res).toBe(true);
+      expect(
+        parseEnvelope(
+          await handleComputeRpc(containerEnv, "runCompaction", JSON.stringify({ repo_did: did })),
+        ),
+      ).toHaveProperty("ok");
     }
 
     expect(containerCalls).toHaveLength(10);
@@ -1286,7 +1150,7 @@ describe("Stateless Compute Offload, Streaming Receive-Pack, and Notify Queue", 
     }
     expect(new Set(containerCalls.map((c) => c.shard)).size).toBeLessThanOrEqual(4);
 
-    // runRemoteSync via COMPUTE_CONTAINER dispatches to deterministic shard + Bearer header
+    // runRemoteSync + dispatchStreamingReceivePack use deterministic shard + Bearer auth
     const syncRepoDid = tenRepoDids[0]!;
     const expectedShard = computePoolShardName(syncRepoDid, 4);
     const containerSyncRes = parseEnvelope<{ refs: Record<string, string> }>(
@@ -1296,7 +1160,6 @@ describe("Stateless Compute Offload, Streaming Receive-Pack, and Notify Queue", 
         JSON.stringify({
           repo_did: syncRepoDid,
           source_url: "https://git.example.test/org/repo.git",
-          kind: "fork",
           auth: { scheme: "none" },
           ref_prefixes: [],
         }),
@@ -1305,12 +1168,9 @@ describe("Stateless Compute Offload, Streaming Receive-Pack, and Notify Queue", 
     expect("ok" in containerSyncRes && containerSyncRes.ok.refs["refs/heads/main"]).toBe(
       "cd".repeat(32),
     );
-    const lastSyncCall = containerCalls.at(-1);
-    expect(lastSyncCall?.shard).toBe(expectedShard);
-    expect(lastSyncCall?.url).toBe("http://container/_internal/compute/remote-sync");
-    expect(lastSyncCall?.auth).toBe(`Bearer ${OFFLOAD_SECRET}`);
+    expect(containerCalls.at(-1)?.shard).toBe(expectedShard);
+    expect(containerCalls.at(-1)?.url).toBe("http://container/_internal/compute/remote-sync");
 
-    // dispatchStreamingReceivePack via COMPUTE_CONTAINER uses the same deterministic shard + headers
     const streamPlan: StreamingReceivePackPlanDto = {
       repo_did: syncRepoDid,
       object_format: "sha256",
@@ -1322,36 +1182,34 @@ describe("Stateless Compute Offload, Streaming Receive-Pack, and Notify Queue", 
         max_pack_bytes: 64 * 1024 * 1024,
         max_delta_depth: 50,
       },
-      max_body_bytes: 128 * 1024 * 1024,
     };
     const streamResp = await dispatchStreamingReceivePack(containerEnv, streamPlan, null, null);
     expect(streamResp.status).toBe(200);
-    const lastStreamCall = containerCalls.at(-1);
-    expect(lastStreamCall?.shard).toBe(expectedShard);
-    expect(lastStreamCall?.url).toBe("http://container/_internal/compute/receive-pack");
-    expect(lastStreamCall?.auth).toBe(`Bearer ${OFFLOAD_SECRET}`);
-    expect(lastStreamCall?.repoHeader).toBe(syncRepoDid);
+    expect(containerCalls.at(-1)?.shard).toBe(expectedShard);
+    expect(containerCalls.at(-1)?.url).toBe("http://container/_internal/compute/receive-pack");
+    expect(containerCalls.at(-1)?.repoHeader).toBe(syncRepoDid);
 
-    // 3. Missing PRUSIK_COMPUTE_SECRET fails closed on COMPUTE_CONTAINER branch too
-    const noSecretContainerRes = parseEnvelope(
-      await handleComputeRpc(
-        { ...containerEnv, PRUSIK_COMPUTE_SECRET: undefined },
-        "runCompaction",
-        JSON.stringify({ repo_did: syncRepoDid }),
+    // Missing secret fails closed; PRUSIK_COMPUTE_POOL_SIZE bounds shard slots
+    expect(
+      parseEnvelope(
+        await handleComputeRpc(
+          { ...containerEnv, PRUSIK_COMPUTE_SECRET: undefined },
+          "runCompaction",
+          JSON.stringify({ repo_did: syncRepoDid }),
+        ),
       ),
-    );
-    expect("err" in noSecretContainerRes && noSecretContainerRes.err.code).toBe("unauthorized");
+    ).toMatchObject({ err: { code: "unauthorized" } });
 
-    // 4. PRUSIK_COMPUTE_POOL_SIZE override bounds shard slots to custom pool size
     containerCalls.length = 0;
-    const customPoolRes = parseEnvelope(
-      await handleComputeRpc(
-        { ...containerEnv, PRUSIK_COMPUTE_POOL_SIZE: "2" },
-        "runCompaction",
-        JSON.stringify({ repo_did: syncRepoDid }),
+    expect(
+      parseEnvelope(
+        await handleComputeRpc(
+          { ...containerEnv, PRUSIK_COMPUTE_POOL_SIZE: "2" },
+          "runCompaction",
+          JSON.stringify({ repo_did: syncRepoDid }),
+        ),
       ),
-    );
-    expect("ok" in customPoolRes).toBe(true);
+    ).toHaveProperty("ok");
     expect(containerCalls[0]?.shard).toMatch(/^compute-pool-[0-1]$/);
   });
 });

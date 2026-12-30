@@ -4,7 +4,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use prusik_ports::{HttpClient, HttpRequest, Signer};
-use prusik_types::{AccountDid, KnotId, RecordCid, RepoDid};
+use prusik_types::{AccountDid, RepoDid};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -120,12 +120,6 @@ fn derive_did_plc(signed_cbor: &[u8]) -> Result<RepoDid, AtprotoError> {
     Ok(RepoDid::new(format!("{DID_PLC_PREFIX}{suffix}"))?)
 }
 
-/// Computes the DAG-CBOR CID of a signed PLC operation JSON object.
-pub fn operation_cid(op: &Value) -> Result<RecordCid, AtprotoError> {
-    let bytes = serde_ipld_dagcbor::to_vec(op).map_err(|e| AtprotoError::Encode(e.to_string()))?;
-    Ok(RecordCid::from_dag_cbor(&bytes))
-}
-
 /// Submits a signed PLC operation to the configured PLC directory (`POST
 /// {plc}/{did}`).
 pub async fn submit_plc_operation(
@@ -181,15 +175,6 @@ pub fn did_document(did: &str, public_key_compressed: &[u8; 33], service_url: &U
     })
 }
 
-/// Builds the knot's `/.well-known/did.json` DID document per Tangled 1.0.
-pub fn knot_did_document(
-    id: &KnotId,
-    public_key_compressed: &[u8; 33],
-    service_url: &Url,
-) -> Value {
-    did_document(id.as_str(), public_key_compressed, service_url)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,31 +226,10 @@ mod tests {
     }
 
     #[test]
-    fn operation_cid_matches_plc_directory_vector() {
-        let captured = json!({
-            "sig": "ZznbxHinpBI3NgEYWzXUXLA65s2U1ezJooreZlscHYQRfd4EMlijqhpikGMabs-81Tsy4Mt9Iscpmk7Uz13aAg",
-            "prev": null,
-            "type": "plc_operation",
-            "services": {},
-            "alsoKnownAs": ["at://op0"],
-            "rotationKeys": [
-                "did:key:zQ3shmWf4f6ZwzNyjUDYw4oFQjgHWZoYZDjJYtz75YfYYrphB",
-                "did:key:zQ3shr2PwdoF6kbuYYymyZq6YbGWShiTXAkdMioCPdSdPL9NV"
-            ],
-            "verificationMethods": {},
-        });
-        assert_eq!(
-            operation_cid(&captured).unwrap().to_string(),
-            "bafyreihqa4o4gsyai22ydms6j4cua6yr6tuc7trq2temvnycadk2daniru"
-        );
-    }
-
-    #[test]
-    fn knot_did_document_matches_tangled_contract() {
+    fn did_document_matches_tangled_contract() {
         let signer = K256Signer::from_slice(&[7u8; 32]).unwrap();
-        let knot = KnotId::from_hostname("knot.example.com").unwrap();
-        let doc = knot_did_document(
-            &knot,
+        let doc = did_document(
+            "did:web:knot.example.com",
             &signer.public_key_compressed(),
             &Url::parse("https://knot.example.com/").unwrap(),
         );
@@ -294,7 +258,7 @@ mod tests {
     }
 
     #[test]
-    fn submit_plc_operation_posts_json_to_did_path() {
+    fn submit_plc_operation_posts_json_and_maps_error_statuses() {
         let signer = K256Signer::from_slice(&[9u8; 32]).unwrap();
         let prepared = prepare_repo_did(
             &signer,
@@ -302,12 +266,13 @@ mod tests {
             &[1u8; 16],
         )
         .unwrap();
+        let plc = Url::parse("https://plc.directory").unwrap();
         let http = prusik_testutil::MockHttpClient::with_handler(|_req| {
             Ok(prusik_testutil::ok_bytes_response(Bytes::new()))
         });
         futures::executor::block_on(submit_plc_operation(
             &http,
-            &Url::parse("https://plc.directory").unwrap(),
+            &plc,
             &prepared.did,
             &prepared.operation,
         ))
@@ -315,6 +280,14 @@ mod tests {
 
         let recorded = http.recorded_requests();
         assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].method, http::Method::POST);
+        assert_eq!(
+            recorded[0]
+                .headers
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
         assert_eq!(
             recorded[0].url.as_str(),
             format!("https://plc.directory/{}", prepared.did)
@@ -322,5 +295,45 @@ mod tests {
         let sent: Value =
             serde_json::from_slice(recorded[0].body.as_deref().unwrap_or_default()).unwrap();
         assert_eq!(sent, prepared.operation);
+
+        let http_503 = prusik_testutil::MockHttpClient::with_handler(|_req| {
+            Ok(prusik_ports::HttpResponse {
+                status: http::StatusCode::SERVICE_UNAVAILABLE,
+                headers: http::HeaderMap::new(),
+                body: Bytes::new(),
+            })
+        });
+        let err = futures::executor::block_on(submit_plc_operation(
+            &http_503,
+            &plc,
+            &prepared.did,
+            &prepared.operation,
+        ))
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            AtprotoError::PlcSubmit { ref did, status: 503 } if *did == prepared.did
+        ));
+        assert!(err.is_transient());
+
+        let http_400 = prusik_testutil::MockHttpClient::with_handler(|_req| {
+            Ok(prusik_ports::HttpResponse {
+                status: http::StatusCode::BAD_REQUEST,
+                headers: http::HeaderMap::new(),
+                body: Bytes::new(),
+            })
+        });
+        let err = futures::executor::block_on(submit_plc_operation(
+            &http_400,
+            &plc,
+            &prepared.did,
+            &prepared.operation,
+        ))
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            AtprotoError::PlcSubmit { ref did, status: 400 } if *did == prepared.did
+        ));
+        assert!(!err.is_transient());
     }
 }

@@ -3,22 +3,23 @@
 //! presigned R2/S3 or knot-hosted object transfers.
 
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, header};
-use prusik_git::{DELIM_PKT, FLUSH_PKT, MAX_PKT_DATA};
-use prusik_lfs::{
+use prusik_core::lfs::{
     BATCH_MEDIA_TYPE, BatchAction, BatchObject, BatchOperation, BatchRef, BatchRequest,
     BatchResponse, DEFAULT_MAX_OBJECT_BYTES, HASH_ALGO_SHA256, HashAlgo, LfsOid, MAX_BATCH_OBJECTS,
     TransferAdapter,
 };
+use prusik_git::{DELIM_PKT, FLUSH_PKT, MAX_PKT_DATA};
 use prusik_ports::{ByteStream, PortError};
 use prusik_types::{AccountDid, RefName, lowercase_hex};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio_util::io::ReaderStream;
 
 use crate::backend::{
     BackendHttpBody, BackendHttpRequest, ExternalHttpRequest, SshBackend, SshBackendError,
@@ -705,24 +706,13 @@ impl VerifiedLfsPayload {
             Self::Memory(bytes) => Ok(BackendHttpBody::Bytes(bytes)),
             Self::File(mut file) => {
                 file.seek(SeekFrom::Start(0))?;
-                let stream: ByteStream =
-                    Box::pin(futures::stream::try_unfold(file, |mut file| async move {
-                        let (file, chunk) = tokio::task::spawn_blocking(move || {
-                            let mut buf = vec![0u8; FILE_STREAM_CHUNK_BYTES];
-                            let n = file.read(&mut buf)?;
-                            buf.truncate(n);
-                            Ok::<_, std::io::Error>((file, buf))
-                        })
-                        .await
-                        .map_err(|err| PortError::Internal(err.to_string()))?
-                        .map_err(|err| PortError::Internal(err.to_string()))?;
-
-                        if chunk.is_empty() {
-                            Ok(None)
-                        } else {
-                            Ok(Some((Bytes::from(chunk), file)))
-                        }
-                    }));
+                let stream: ByteStream = Box::pin(
+                    ReaderStream::with_capacity(
+                        tokio::fs::File::from_std(file),
+                        FILE_STREAM_CHUNK_BYTES,
+                    )
+                    .map_err(|err| PortError::Internal(err.to_string())),
+                );
                 Ok(BackendHttpBody::Stream(stream))
             }
         }
@@ -858,9 +848,49 @@ fn extract_lfs_error_message(body: &[u8], status: u16) -> String {
 
 #[cfg(test)]
 mod tests {
-    use prusik_git::{write_data, write_flush};
+    use std::sync::Mutex;
+
+    use http::StatusCode;
+    use prusik_atproto::{ResolvedIdentity, SshPublicKey};
+    use prusik_core::ssh_auth::SshRepoAccessResponse;
+    use prusik_git::{
+        PktLine, parse_pkt_lines, write_data, write_delim, write_flush, write_line_truncated,
+    };
+    use prusik_ports::BoxFuture;
+    use serde_json::{Value, json};
 
     use super::*;
+    use crate::backend::BackendHttpResponse;
+    use crate::identity::OwnerClaim;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum PktItem {
+        Text(String),
+        Bin(Vec<u8>),
+        Delim,
+    }
+
+    fn split_pkt_turns(raw: &[u8]) -> Vec<Vec<PktItem>> {
+        let mut turns = Vec::new();
+        let mut cur = Vec::new();
+        for frame in parse_pkt_lines(raw, None) {
+            match frame.unwrap().0 {
+                PktLine::Flush => turns.push(std::mem::take(&mut cur)),
+                PktLine::Delim => cur.push(PktItem::Delim),
+                PktLine::Data(bytes) => {
+                    if let Ok(text) = std::str::from_utf8(bytes)
+                        && let Some(stripped) = text.strip_suffix('\n')
+                    {
+                        cur.push(PktItem::Text(stripped.to_owned()));
+                    } else {
+                        cur.push(PktItem::Bin(bytes.to_vec()));
+                    }
+                }
+                PktLine::ResponseEnd => {}
+            }
+        }
+        turns
+    }
 
     #[tokio::test]
     async fn read_verified_lfs_body_aborts_promptly_on_unbounded_oversize_stream() {
@@ -885,5 +915,260 @@ mod tests {
         }
         let err = read_verified_lfs_body(&mut huge.as_slice(), &oid, 1).await;
         assert!(matches!(err, Err(WireBridgeError::TooLarge)));
+    }
+
+    #[tokio::test]
+    async fn verified_lfs_payload_file_streams_multi_chunk_via_reader_stream() {
+        let mut file = tempfile::tempfile().unwrap();
+        let data: Vec<u8> = (0..(FILE_STREAM_CHUNK_BYTES * 2 + 123))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        file.write_all(&data).unwrap();
+        file.flush().unwrap();
+
+        let body = VerifiedLfsPayload::File(file).into_backend_body().unwrap();
+        assert!(matches!(body, BackendHttpBody::Stream(_)));
+        let streamed = body.into_bytes(data.len()).await.unwrap();
+        assert_eq!(streamed.as_ref(), data.as_slice());
+    }
+
+    #[tokio::test]
+    async fn lfs_transfer_routes_presigned_urls_directly_without_leaking_gateway_auth() {
+        struct RecordedExternalCall {
+            method: Method,
+            url: String,
+            has_auth: bool,
+            custom_header: Option<String>,
+        }
+
+        struct PresignMockBackend {
+            stored: Mutex<HashMap<String, Vec<u8>>>,
+            external_calls: Mutex<Vec<RecordedExternalCall>>,
+        }
+
+        impl SshBackend for PresignMockBackend {
+            fn knot_hostname(&self) -> &'static str {
+                "presign.test"
+            }
+
+            fn resolve_identity_and_keys<'a>(
+                &'a self,
+                _claim: &'a OwnerClaim,
+            ) -> BoxFuture<'a, Result<(ResolvedIdentity, Vec<SshPublicKey>), SshBackendError>>
+            {
+                Box::pin(async { Err(SshBackendError::InvalidConfig("unused".into())) })
+            }
+
+            fn resolve_identity_by_did<'a>(
+                &'a self,
+                _did: &'a AccountDid,
+            ) -> BoxFuture<'a, Result<ResolvedIdentity, SshBackendError>> {
+                Box::pin(async { Err(SshBackendError::InvalidConfig("unused".into())) })
+            }
+
+            fn repo_access<'a>(
+                &'a self,
+                _seg1: &'a str,
+                _seg2: Option<&'a str>,
+            ) -> BoxFuture<'a, Result<Option<SshRepoAccessResponse>, SshBackendError>> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn git_http_request<'a>(
+                &'a self,
+                _actor: Option<&'a AccountDid>,
+                req: BackendHttpRequest,
+            ) -> BoxFuture<'a, Result<BackendHttpResponse, SshBackendError>> {
+                Box::pin(async move {
+                    let bytes = req.body.into_bytes(1024 * 1024).await?;
+                    let batch_req: Value = serde_json::from_slice(&bytes).unwrap();
+                    let op = batch_req["operation"].as_str().unwrap();
+                    let mut objs = Vec::new();
+                    let stored = self.stored.lock().unwrap();
+                    for obj in batch_req["objects"].as_array().unwrap() {
+                        let oid = obj["oid"].as_str().unwrap();
+                        let size = obj["size"].as_u64().unwrap();
+                        if op == "upload" {
+                            if let Some(existing) = stored.get(oid) {
+                                objs.push(json!({
+                                    "oid": oid,
+                                    "size": existing.len(),
+                                    "authenticated": true,
+                                }));
+                            } else {
+                                objs.push(json!({
+                                    "oid": oid,
+                                    "size": size,
+                                    "authenticated": true,
+                                    "actions": {
+                                        "upload": {
+                                            "href": format!("https://r2.example.test/bucket/{oid}?X-Amz-Signature=sig"),
+                                            "header": { "x-amz-meta-presigned": "yes" },
+                                            "expires_in": 3600
+                                        }
+                                    }
+                                }));
+                            }
+                        } else if let Some(existing) = stored.get(oid) {
+                            objs.push(json!({
+                                "oid": oid,
+                                "size": existing.len(),
+                                "authenticated": true,
+                                "actions": {
+                                    "download": {
+                                        "href": format!("https://r2.example.test/bucket/{oid}?X-Amz-Signature=sig"),
+                                        "header": { "x-amz-meta-presigned": "yes" },
+                                        "expires_in": 3600
+                                    }
+                                }
+                            }));
+                        } else {
+                            objs.push(json!({
+                                "oid": oid,
+                                "size": size,
+                                "error": { "code": 404, "message": "object not found" }
+                            }));
+                        }
+                    }
+                    let body = serde_json::to_vec(&json!({
+                        "transfer": "basic",
+                        "hash_algo": "sha256",
+                        "objects": objs,
+                    }))
+                    .unwrap();
+                    Ok(BackendHttpResponse {
+                        status: StatusCode::OK,
+                        headers: HeaderMap::new(),
+                        body: BackendHttpBody::Bytes(Bytes::from(body)),
+                    })
+                })
+            }
+
+            fn external_http_request<'a>(
+                &'a self,
+                req: ExternalHttpRequest,
+            ) -> BoxFuture<'a, Result<BackendHttpResponse, SshBackendError>> {
+                Box::pin(async move {
+                    let has_auth = req.headers.contains_key(header::AUTHORIZATION);
+                    let custom = req
+                        .headers
+                        .get("x-amz-meta-presigned")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let oid = req
+                        .url
+                        .path_segments()
+                        .and_then(|mut s| s.next_back())
+                        .unwrap()
+                        .to_owned();
+                    self.external_calls
+                        .lock()
+                        .unwrap()
+                        .push(RecordedExternalCall {
+                            method: req.method.clone(),
+                            url: req.url.as_str().to_owned(),
+                            has_auth,
+                            custom_header: custom,
+                        });
+                    if req.method == Method::PUT {
+                        let bytes = req.body.into_bytes(1024 * 1024).await?;
+                        self.stored.lock().unwrap().insert(oid, bytes.to_vec());
+                        Ok(BackendHttpResponse {
+                            status: StatusCode::OK,
+                            headers: HeaderMap::new(),
+                            body: BackendHttpBody::empty(),
+                        })
+                    } else {
+                        let data = self.stored.lock().unwrap().get(&oid).cloned().unwrap();
+                        let mut headers = HeaderMap::new();
+                        headers.insert(header::CONTENT_LENGTH, data.len().into());
+                        Ok(BackendHttpResponse {
+                            status: StatusCode::OK,
+                            headers,
+                            body: BackendHttpBody::Bytes(Bytes::from(data)),
+                        })
+                    }
+                })
+            }
+        }
+
+        let mock_backend = Arc::new(PresignMockBackend {
+            stored: Mutex::new(HashMap::new()),
+            external_calls: Mutex::new(Vec::new()),
+        });
+        let backend: Arc<dyn SshBackend> = Arc::clone(&mock_backend) as Arc<dyn SshBackend>;
+        let target = RepoPathTarget {
+            seg1: "did:plc:r2presigntest123456".into(),
+            seg2: None,
+        };
+
+        let payload = b"direct presigned R2 LFS object bytes";
+        let oid = lowercase_hex(&Sha256::digest(payload));
+
+        let mut up_in = Vec::new();
+        write_line_truncated(&mut up_in, "version 1");
+        write_flush(&mut up_in);
+        write_line_truncated(&mut up_in, "batch");
+        write_delim(&mut up_in);
+        write_line_truncated(&mut up_in, &format!("{oid} {}", payload.len()));
+        write_flush(&mut up_in);
+        write_line_truncated(&mut up_in, &format!("put-object {oid}"));
+        write_line_truncated(&mut up_in, &format!("size={}", payload.len()));
+        write_delim(&mut up_in);
+        write_data(&mut up_in, payload).unwrap();
+        write_flush(&mut up_in);
+        write_line_truncated(&mut up_in, &format!("verify-object {oid}"));
+        write_line_truncated(&mut up_in, &format!("size={}", payload.len()));
+        write_flush(&mut up_in);
+        write_line_truncated(&mut up_in, "quit");
+        write_flush(&mut up_in);
+
+        let mut up_out = Vec::new();
+        serve_lfs_transfer(
+            &backend,
+            None,
+            &target,
+            TransferOp::Upload,
+            &mut up_in.as_slice(),
+            &mut up_out,
+        )
+        .await
+        .unwrap();
+        let up_turns = split_pkt_turns(&up_out);
+        assert_eq!(up_turns[3], vec![PktItem::Text("status 200".into())]);
+        assert_eq!(up_turns[4], vec![PktItem::Text("status 200".into())]);
+
+        let mut dl_in = Vec::new();
+        write_line_truncated(&mut dl_in, "version 1");
+        write_flush(&mut dl_in);
+        write_line_truncated(&mut dl_in, &format!("get-object {oid}"));
+        write_flush(&mut dl_in);
+        write_line_truncated(&mut dl_in, "quit");
+        write_flush(&mut dl_in);
+
+        let mut dl_out = Vec::new();
+        serve_lfs_transfer(
+            &backend,
+            None,
+            &target,
+            TransferOp::Download,
+            &mut dl_in.as_slice(),
+            &mut dl_out,
+        )
+        .await
+        .unwrap();
+        let dl_turns = split_pkt_turns(&dl_out);
+        assert_eq!(dl_turns[2][0], PktItem::Text("status 200".into()));
+        assert_eq!(dl_turns[2][3], PktItem::Bin(payload.to_vec()));
+
+        let calls = mock_backend.external_calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].method, Method::PUT);
+        assert!(calls[0].url.starts_with("https://r2.example.test/bucket/"));
+        assert!(!calls[0].has_auth);
+        assert_eq!(calls[0].custom_header.as_deref(), Some("yes"));
+        assert_eq!(calls[1].method, Method::GET);
+        assert!(!calls[1].has_auth);
+        assert_eq!(calls[1].custom_header.as_deref(), Some("yes"));
     }
 }

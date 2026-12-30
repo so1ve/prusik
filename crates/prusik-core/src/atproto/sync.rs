@@ -7,13 +7,12 @@ use bytes::Bytes;
 use cid::Cid;
 use http::{HeaderValue, StatusCode, header};
 use prusik_atrepo::{build as build_mst, car, export_repo_car};
-use prusik_ports::{HostedRepo, PortError};
+use prusik_ports::PortError;
 use prusik_social::blob_object_key;
 use prusik_types::{BlobCid, RecordCollection, RecordRkey, RepoDid, Tid, Visibility, WireError};
 use serde_json::json;
 
 use crate::KnotService;
-use crate::auth::credentials::VerifiedLink;
 use crate::http_types::{CoreError, CoreRequest, CoreResponse, CoreResult};
 
 const SYNC_LIST_DEFAULT: u32 = 500;
@@ -55,29 +54,6 @@ impl KnotService {
         raw == self.knot_id.as_str() || raw.eq_ignore_ascii_case(&self.config.hostname)
     }
 
-    pub(crate) async fn resolve_readable_pds_repo(
-        &self,
-        req: &CoreRequest,
-        param_name: &str,
-        nsid: &str,
-    ) -> CoreResult<(HostedRepo, Option<VerifiedLink>)> {
-        let raw = req
-            .query_param(param_name)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                CoreError::new(WireError::invalid_request(format!(
-                    "missing {param_name} parameter"
-                )))
-            })?;
-        let hosted = self.lookup_repo_xrpc(&raw, true).await?;
-        let (actor, verified_link) = self
-            .authenticate_reader_for_repo(req, &hosted.did, nsid)
-            .await?;
-        self.require_xrpc_read_for_method(&hosted, actor.as_ref(), Some(nsid), true)
-            .await?;
-        Ok((hosted, verified_link))
-    }
-
     async fn export_car(&self, repo: &RepoDid, path_filter: Option<&str>) -> CoreResult<Bytes> {
         if let Some(exported) = self.meta.export_car(repo, path_filter).await? {
             return Ok(exported);
@@ -106,11 +82,12 @@ impl KnotService {
         )?;
         let mut cursor = req.query_param("cursor").filter(|s| !s.is_empty());
         let mut repos = Vec::new();
-        let mut next_cursor: Option<String> = None;
+        let mut next_cursor: Option<String>;
 
-        for _ in 0..64 {
+        loop {
             let remaining = (limit as usize).saturating_sub(repos.len());
             if remaining == 0 {
+                next_cursor = cursor;
                 break;
             }
             let page = self
@@ -151,22 +128,19 @@ impl KnotService {
         &self,
         req: &CoreRequest,
     ) -> CoreResult<CoreResponse> {
-        let (repo, link) = self
-            .resolve_readable_pds_repo(req, "did", "com.atproto.sync.getLatestCommit")
+        let (repo, _, link) = self
+            .resolve_readable_xrpc_repo(req, "did", "com.atproto.sync.getLatestCommit", true)
             .await?;
         let head = self
             .meta
             .head(&repo.did)
             .await?
             .ok_or_else(atproto_repo_not_found)?;
-        let resp = CoreResponse::ok_json(&json!({
+        Ok(CoreResponse::ok_json(&json!({
             "cid": head.head.cid.to_string(),
             "rev": head.head.rev.as_str(),
-        }));
-        Ok(match link {
-            Some(l) => Self::apply_link_headers(resp, &l),
-            None => resp,
-        })
+        }))
+        .with_verified_link(link.as_ref()))
     }
 
     /// `GET /xrpc/com.atproto.sync.getRepoStatus?did=...`
@@ -203,11 +177,7 @@ impl KnotService {
             if let Some(h) = head {
                 out["rev"] = json!(h.head.rev.as_str());
             }
-            let resp = CoreResponse::ok_json(&out);
-            return Ok(match link {
-                Some(l) => Self::apply_link_headers(resp, &l),
-                None => resp,
-            });
+            return Ok(CoreResponse::ok_json(&out).with_verified_link(link.as_ref()));
         }
 
         if self.registry.is_deleted(&did).await? {
@@ -223,8 +193,8 @@ impl KnotService {
 
     /// `GET /xrpc/com.atproto.sync.getRepo?did=...&since?`
     pub(crate) async fn sync_get_repo(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
-        let (repo, link) = self
-            .resolve_readable_pds_repo(req, "did", "com.atproto.sync.getRepo")
+        let (repo, _, link) = self
+            .resolve_readable_xrpc_repo(req, "did", "com.atproto.sync.getRepo", true)
             .await?;
         if let Some(since_raw) = req.query_param("since").filter(|s| !s.is_empty()) {
             let _ = Tid::new(&since_raw).map_err(|_| {
@@ -232,17 +202,16 @@ impl KnotService {
             })?;
         }
         let car_bytes = self.export_car(&repo.did, None).await?;
-        let resp = CoreResponse::bytes(StatusCode::OK, "application/vnd.ipld.car", car_bytes);
-        Ok(match link {
-            Some(l) => Self::apply_link_headers(resp, &l),
-            None => resp,
-        })
+        Ok(
+            CoreResponse::bytes(StatusCode::OK, "application/vnd.ipld.car", car_bytes)
+                .with_verified_link(link.as_ref()),
+        )
     }
 
     /// `GET /xrpc/com.atproto.sync.getRecord?did=...&collection=...&rkey=...`
     pub(crate) async fn sync_get_record(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
-        let (repo, link) = self
-            .resolve_readable_pds_repo(req, "did", "com.atproto.sync.getRecord")
+        let (repo, _, link) = self
+            .resolve_readable_xrpc_repo(req, "did", "com.atproto.sync.getRecord", true)
             .await?;
         let col_raw = req
             .query_param("collection")
@@ -258,17 +227,16 @@ impl KnotService {
         let rkey = RecordRkey::new(&rkey_raw)?;
         let key = format!("{}/{}", collection.as_str(), rkey.as_str());
         let car_bytes = self.export_car(&repo.did, Some(&key)).await?;
-        let resp = CoreResponse::bytes(StatusCode::OK, "application/vnd.ipld.car", car_bytes);
-        Ok(match link {
-            Some(l) => Self::apply_link_headers(resp, &l),
-            None => resp,
-        })
+        Ok(
+            CoreResponse::bytes(StatusCode::OK, "application/vnd.ipld.car", car_bytes)
+                .with_verified_link(link.as_ref()),
+        )
     }
 
     /// `GET /xrpc/com.atproto.sync.getBlocks?did=...&cids=...`
     pub(crate) async fn sync_get_blocks(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
-        let (repo, link) = self
-            .resolve_readable_pds_repo(req, "did", "com.atproto.sync.getBlocks")
+        let (repo, _, link) = self
+            .resolve_readable_xrpc_repo(req, "did", "com.atproto.sync.getBlocks", true)
             .await?;
         let mut wanted: Vec<Cid> = Vec::new();
         for raw in req.query_params("cids") {
@@ -340,17 +308,16 @@ impl KnotService {
         }
         let root_cid = head.head.cid.cid();
         let bytes = car(root_cid, selected.iter().map(|(c, b)| (c, b.as_ref())))?;
-        let resp = CoreResponse::bytes(StatusCode::OK, "application/vnd.ipld.car", bytes);
-        Ok(match link {
-            Some(l) => Self::apply_link_headers(resp, &l),
-            None => resp,
-        })
+        Ok(
+            CoreResponse::bytes(StatusCode::OK, "application/vnd.ipld.car", bytes)
+                .with_verified_link(link.as_ref()),
+        )
     }
 
     /// `GET /xrpc/com.atproto.sync.listBlobs?did=...&since?&limit?&cursor?`
     pub(crate) async fn sync_list_blobs(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
-        let (repo, link) = self
-            .resolve_readable_pds_repo(req, "did", "com.atproto.sync.listBlobs")
+        let (repo, _, link) = self
+            .resolve_readable_xrpc_repo(req, "did", "com.atproto.sync.listBlobs", true)
             .await?;
         let since = req
             .query_param("since")
@@ -373,17 +340,13 @@ impl KnotService {
         if let Some(next) = page.next_cursor {
             out["cursor"] = json!(next);
         }
-        let resp = CoreResponse::ok_json(&out);
-        Ok(match link {
-            Some(l) => Self::apply_link_headers(resp, &l),
-            None => resp,
-        })
+        Ok(CoreResponse::ok_json(&out).with_verified_link(link.as_ref()))
     }
 
     /// `GET /xrpc/com.atproto.sync.getBlob?did=...&cid=...`
     pub(crate) async fn sync_get_blob(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {
-        let (repo, link) = self
-            .resolve_readable_pds_repo(req, "did", "com.atproto.sync.getBlob")
+        let (repo, _, link) = self
+            .resolve_readable_xrpc_repo(req, "did", "com.atproto.sync.getBlob", true)
             .await?;
         let cid_raw = req
             .query_param("cid")
@@ -437,9 +400,6 @@ impl KnotService {
             .with_static_header(header::CACHE_CONTROL, cache_control);
         resp.headers
             .insert(header::CONTENT_LENGTH, HeaderValue::from(obj_meta.size));
-        Ok(match link {
-            Some(l) => Self::apply_link_headers(resp, &l),
-            None => resp,
-        })
+        Ok(resp.with_verified_link(link.as_ref()))
     }
 }

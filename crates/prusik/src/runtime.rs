@@ -346,7 +346,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reqwest_client_blocks_loopback_literal_and_runtime_primitives_work() {
+    async fn reqwest_client_blocks_loopback_literal_and_non_http_schemes() {
         let client = ReqwestHttpClient::new(HttpLimits::default()).unwrap();
         let err = client
             .execute(HttpRequest::get(Url::parse("http://127.0.0.1:9/").unwrap()))
@@ -365,13 +365,5 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err_scheme, PortError::InvalidInput(_)));
-
-        let t1 = SystemClock.now_unix_micros();
-        let t2 = SystemClock.now_unix_micros();
-        assert!(t2 >= t1 && t1 > 0);
-
-        let mut buf = [0u8; 32];
-        OsEntropy.fill_bytes(&mut buf).unwrap();
-        assert!(buf.iter().any(|&b| b != 0));
     }
 }

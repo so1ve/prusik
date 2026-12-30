@@ -1,6 +1,6 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-wasm_crates := "-p prusik-types -p prusik-ports -p prusik-atrepo -p prusik-atproto -p prusik-git -p prusik-reads -p prusik-lfs -p prusik-social -p prusik-core -p prusik-wasm"
+wasm_crates := "-p prusik-types -p prusik-ports -p prusik-atrepo -p prusik-atproto -p prusik-git -p prusik-reads -p prusik-social -p prusik-core -p prusik-wasm"
 
 # List available recipes
 default:
@@ -42,7 +42,7 @@ lint:
 check:
     cargo check --workspace --all-targets --locked
 
-# Verify WASM compatibility and Clippy across all 10 portable crates
+# Verify WASM compatibility and Clippy across all 9 portable crates
 check-wasm:
     cargo check --locked {{wasm_crates}} --target wasm32-unknown-unknown
     cargo clippy --locked {{wasm_crates}} --target wasm32-unknown-unknown -- -D warnings

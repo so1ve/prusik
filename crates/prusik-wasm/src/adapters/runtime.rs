@@ -1,20 +1,20 @@
 //! Runtime trait implementations ([`ComputeOffload`], [`FirehoseHub`],
-//! [`HttpClient`], [`Clock`], and [`Entropy`]) for [`BridgePorts`].
+//! [`HttpClient`], [`NotifyRetryQueue`], [`Clock`], and [`Entropy`]) for
+//! [`BridgePorts`].
 
 use bytes::Bytes;
 use http::StatusCode;
 use prusik_ports::{
-    BoxFuture, ByteStream, Clock, CompactionRequest, CompactionSummary, ComputeOffload, Entropy,
-    FirehoseFrame, FirehoseHub, HeavyIngestRequest, HeavyReadRequest, HttpClient, HttpRequest,
-    HttpResponse, PortError, PreparedPackSummary, RemoteSyncRequest, RemoteSyncSummary,
+    BoxFuture, Clock, CompactionRequest, CompactionSummary, ComputeOffload, Entropy, FirehoseHub,
+    HeavyIngestRequest, HttpClient, HttpRequest, HttpResponse, NotifyRetryJob, NotifyRetryQueue,
+    PortError, PreparedPackSummary, RemoteSyncRequest, RemoteSyncSummary,
 };
 use prusik_types::{RepoDid, Tid};
 use serde_json::json;
 
-use super::BridgePorts;
-use crate::dto::{
-    ComputeReadResultDto, HttpFetchRequestDto, decode_b64, deserialize_headers_json, encode_b64,
-};
+use super::{BridgePorts, encode_payload};
+use crate::bridge::{platform_fill_random_bytes, platform_now_unix_micros};
+use crate::dto::{HttpFetchRequestDto, deserialize_headers_json, encode_b64};
 
 impl ComputeOffload for BridgePorts {
     fn ingest_heavy_pack<'a>(
@@ -29,19 +29,6 @@ impl ComputeOffload for BridgePorts {
         req: CompactionRequest,
     ) -> BoxFuture<'a, Result<CompactionSummary, PortError>> {
         Box::pin(async move { self.call_compute("runCompaction", &req).await })
-    }
-
-    fn run_heavy_read<'a>(
-        &'a self,
-        req: HeavyReadRequest,
-    ) -> BoxFuture<'a, Result<ByteStream, PortError>> {
-        Box::pin(async move {
-            let dto: ComputeReadResultDto = self.call_compute("runHeavyRead", &req).await?;
-            let bytes = decode_b64(&dto.body_b64)?;
-            let stream: ByteStream = Box::pin(futures::stream::once(async move { Ok(bytes) }));
-
-            Ok(stream)
-        })
     }
 
     fn run_remote_sync<'a>(
@@ -63,28 +50,6 @@ impl FirehoseHub for BridgePorts {
             self.call_firehose(
                 "deliverPublicFrame",
                 &json!({ "repo_did": repo, "rev": rev, "frame_b64": encode_b64(&frame) }),
-            )
-            .await
-        })
-    }
-
-    fn latest_seq<'a>(&'a self) -> BoxFuture<'a, Result<i64, PortError>> {
-        Box::pin(async move { self.call_firehose_empty("latestSeq").await })
-    }
-
-    fn oldest_seq<'a>(&'a self) -> BoxFuture<'a, Result<Option<i64>, PortError>> {
-        Box::pin(async move { self.call_firehose_empty("oldestSeq").await })
-    }
-
-    fn replay_frames<'a>(
-        &'a self,
-        after_seq: i64,
-        limit: u32,
-    ) -> BoxFuture<'a, Result<Vec<FirehoseFrame>, PortError>> {
-        Box::pin(async move {
-            self.call_firehose(
-                "replayFrames",
-                &json!({ "after_seq": after_seq, "limit": limit }),
             )
             .await
         })
@@ -129,14 +94,23 @@ impl HttpClient for BridgePorts {
     }
 }
 
+impl NotifyRetryQueue for BridgePorts {
+    fn enqueue<'a>(&'a self, job: NotifyRetryJob) -> BoxFuture<'a, Result<(), PortError>> {
+        Box::pin(async move {
+            let job_json = encode_payload("enqueueNotifyRetry", &job)?;
+            self.bridge.enqueue_notify_retry(job_json).await
+        })
+    }
+}
+
 impl Clock for BridgePorts {
     fn now_unix_micros(&self) -> u64 {
-        self.bridge.now_unix_micros()
+        platform_now_unix_micros()
     }
 }
 
 impl Entropy for BridgePorts {
     fn fill_bytes(&self, dest: &mut [u8]) -> Result<(), PortError> {
-        self.bridge.random_bytes(dest)
+        platform_fill_random_bytes(dest)
     }
 }

@@ -189,7 +189,16 @@ fn insert_objects(
     let sql = if replace {
         "INSERT OR REPLACE INTO git_objects (oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
     } else {
-        "INSERT OR IGNORE INTO git_objects (oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+        "INSERT INTO git_objects (oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+         ON CONFLICT(oid) DO UPDATE SET \
+             pack_id = excluded.pack_id, \
+             pack_offset = excluded.pack_offset, \
+             compressed_len = excluded.compressed_len, \
+             uncompressed_len = excluded.uncompressed_len, \
+             kind = excluded.kind, \
+             delta_base = NULL \
+         WHERE git_objects.delta_base IS NOT NULL AND excluded.delta_base IS NULL"
     };
     let mut stmt = tx.prepare(sql).map_err(map_sql)?;
     for loc in objects {
@@ -222,71 +231,56 @@ pub(super) fn list_refs(
     load_ref_snapshot(&tx, meta.default_branch)
 }
 
+fn query_objects_batch(conn: &Connection, oids: &[Oid]) -> Result<Vec<PackLocation>, PortError> {
+    if oids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let hex_json = serde_json::to_string(oids)
+        .map_err(|e| PortError::Internal(format!("serialize oid batch: {e}")))?;
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base \
+             FROM git_objects WHERE oid IN (SELECT unhex(value) FROM json_each(?1))",
+        )
+        .map_err(map_sql)?;
+    let rows = stmt
+        .query_map(params![hex_json], |row| Ok(decode_pack_location_row(row)))
+        .map_err(map_sql)?;
+    let mut out = Vec::with_capacity(oids.len());
+    for item in rows {
+        out.push(item.map_err(map_sql)??);
+    }
+
+    Ok(out)
+}
+
 pub(super) fn lookup_objects(
     conn: &Connection,
     oids: &[Oid],
-) -> Result<Vec<Option<PackLocation>>, PortError> {
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base FROM git_objects WHERE oid = ?1",
-        )
-        .map_err(map_sql)?;
-    let mut results = Vec::with_capacity(oids.len());
-    for oid in oids {
-        let loc = stmt
-            .query_row(params![oid.as_bytes()], |row| {
-                Ok(decode_pack_location_row(row))
-            })
-            .optional()
-            .map_err(map_sql)?
-            .transpose()?;
-        results.push(loc);
-    }
-
-    Ok(results)
-}
-
-pub(super) fn lookup_objects_with_bases(
-    conn: &Connection,
-    oids: &[Oid],
-    max_depth: usize,
+    max_delta_depth: usize,
 ) -> Result<Vec<PackLocation>, PortError> {
     use std::collections::{HashMap, HashSet};
 
     if oids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base FROM git_objects WHERE oid = ?1",
-        )
-        .map_err(map_sql)?;
-    let mut found: HashMap<Oid, PackLocation> = HashMap::new();
-    let mut seen: HashSet<Oid> = HashSet::new();
-    let mut frontier: Vec<Oid> = Vec::new();
+    let mut seen: HashSet<Oid> = HashSet::with_capacity(oids.len());
+    let mut frontier: Vec<Oid> = Vec::with_capacity(oids.len());
     for &oid in oids {
         if seen.insert(oid) {
             frontier.push(oid);
         }
     }
+    let mut found: HashMap<Oid, PackLocation> = HashMap::with_capacity(frontier.len());
 
-    for depth in 0..=max_depth {
+    for depth in 0..=max_delta_depth {
         if frontier.is_empty() {
             break;
         }
+        let batch = query_objects_batch(conn, &frontier)?;
         let mut next = Vec::new();
-        for oid in frontier {
-            let Some(loc) = stmt
-                .query_row(params![oid.as_bytes()], |row| {
-                    Ok(decode_pack_location_row(row))
-                })
-                .optional()
-                .map_err(map_sql)?
-                .transpose()?
-            else {
-                continue;
-            };
-            if depth < max_depth
+        for loc in batch {
+            if depth < max_delta_depth
                 && let Some(base_oid) = loc.delta_base
                 && seen.insert(base_oid)
             {
@@ -375,6 +369,9 @@ pub(super) fn prefetch_commit_graph(
 
     if starts.is_empty() || limit == 0 {
         return Ok(Vec::new());
+    }
+    if starts.len() == 1 && limit == 1 {
+        return Ok(get_commit(conn, starts[0])?.into_iter().collect());
     }
     let stop_set: HashSet<Oid> = stop_at.iter().copied().collect();
     let mut seen: HashSet<Oid> = HashSet::new();
@@ -629,28 +626,6 @@ pub(super) fn schedule_compaction(conn: &Connection, delay_secs: u64) -> Result<
     .map_err(map_sql)?;
 
     Ok(())
-}
-
-pub(super) fn retire_packs(
-    conn: &mut Connection,
-    pack_ids: &[String],
-    retiring_at_secs: i64,
-) -> Result<usize, PortError> {
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(map_sql)?;
-    let mut updated = 0usize;
-    for pack_id in pack_ids {
-        updated += tx
-            .execute(
-                "UPDATE git_packs SET state = 'retiring', retiring_at = ?1 WHERE pack_id = ?2",
-                params![retiring_at_secs, pack_id],
-            )
-            .map_err(map_sql)?;
-    }
-    tx.commit().map_err(map_sql)?;
-
-    Ok(updated)
 }
 
 pub(super) fn take_due_compaction(conn: &Connection, now_secs: i64) -> Result<bool, PortError> {
