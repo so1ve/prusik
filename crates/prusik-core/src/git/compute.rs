@@ -1074,7 +1074,7 @@ impl KnotService {
             ))
         })?;
 
-        if let Some(offload) = &self.config.compute_offload {
+        let summary = if let Some(offload) = &self.config.compute_offload {
             let snapshot_key = self.stage_git_snapshot(repo).await?;
             let req = CompactionRequest {
                 repo_did: repo.clone(),
@@ -1096,19 +1096,58 @@ impl KnotService {
                 .await?;
             }
             self.sync_repo_storage_bytes(repo).await;
-            return Ok(summary);
+            summary
+        } else {
+            let ctx = self.compute_context();
+            execute_compact(
+                &ctx,
+                CompactionRequest {
+                    repo_did: repo.clone(),
+                    object_format: Some(hosted.object_format),
+                    retire_grace_secs: Some(self.config.compaction_policy.retire_grace_secs),
+                    snapshot_key: None,
+                },
+            )
+            .await?
+        };
+
+        match self.sweep_unverified_lfs(repo).await {
+            Ok(outcome) if outcome.deleted > 0 => {
+                tracing::debug!(
+                    repo = %repo,
+                    deleted = outcome.deleted,
+                    next_due_at = ?outcome.next_due_at,
+                    "swept unverified LFS objects after compaction"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(
+                    repo = %repo,
+                    error = %err,
+                    "best-effort sweep_unverified_lfs failed after compaction"
+                );
+            }
+        }
+        match self.sweep_unreferenced_lfs(repo).await {
+            Ok(outcome) if outcome.deleted > 0 => {
+                tracing::debug!(
+                    repo = %repo,
+                    deleted = outcome.deleted,
+                    next_due_at = ?outcome.next_due_at,
+                    "swept unreferenced LFS objects after compaction"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(
+                    repo = %repo,
+                    error = %err,
+                    "best-effort sweep_unreferenced_lfs failed after compaction"
+                );
+            }
         }
 
-        let ctx = self.compute_context();
-        execute_compact(
-            &ctx,
-            CompactionRequest {
-                repo_did: repo.clone(),
-                object_format: Some(hosted.object_format),
-                retire_grace_secs: Some(self.config.compaction_policy.retire_grace_secs),
-                snapshot_key: None,
-            },
-        )
-        .await
+        Ok(summary)
     }
 }

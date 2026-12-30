@@ -48,6 +48,25 @@ pub struct PresignRequest {
     pub key: String,
     pub expires_secs: u64,
     pub content_type: Option<String>,
+    /// Exact byte length of the object to upload.
+    ///
+    /// Cryptographically bound into `X-Amz-SignedHeaders` where the presigner
+    /// supports it (R2 SigV4) without duplicating `Content-Length` in the
+    /// returned [`PresignedUrl::headers`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_length: Option<u64>,
+    /// Base64-encoded raw 32-byte SHA-256 digest of the object to upload.
+    ///
+    /// Binds `x-amz-checksum-sha256` into the presigned request signature and
+    /// returns it in [`PresignedUrl::headers`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_sha256_b64: Option<String>,
+    /// When `true`, requires that the target object does not already exist.
+    ///
+    /// Binds `if-none-match: *` into the presigned request signature and
+    /// returns it in [`PresignedUrl::headers`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub if_none_match_star: bool,
 }
 
 /// Presigned direct-transfer URL and required headers.
@@ -151,5 +170,60 @@ pub trait ObjectStore: MaybeSend + 'static {
         _req: PresignRequest,
     ) -> BoxFuture<'a, Result<Option<PresignedUrl>, PortError>> {
         Box::pin(async { Ok(None) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presign_request_serde_defaults_and_roundtrip() {
+        let minimal: PresignRequest = serde_json::from_value(serde_json::json!({
+            "method": "GET",
+            "key": "lfs/did:plc:repo/deadbeef",
+            "expires_secs": 300,
+            "content_type": null
+        }))
+        .unwrap();
+        assert_eq!(minimal.content_length, None);
+        assert_eq!(minimal.checksum_sha256_b64, None);
+        assert!(!minimal.if_none_match_star);
+
+        let minimal_json = serde_json::to_value(&minimal).unwrap();
+        assert_eq!(
+            minimal_json,
+            serde_json::json!({
+                "method": "GET",
+                "key": "lfs/did:plc:repo/deadbeef",
+                "expires_secs": 300,
+                "content_type": null
+            })
+        );
+
+        let upload = PresignRequest {
+            method: PresignMethod::Put,
+            key: "lfs/did:plc:repo/deadbeef".to_owned(),
+            expires_secs: 600,
+            content_type: Some("application/octet-stream".to_owned()),
+            content_length: Some(4096),
+            checksum_sha256_b64: Some("47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=".to_owned()),
+            if_none_match_star: true,
+        };
+        let upload_json = serde_json::to_value(&upload).unwrap();
+        assert_eq!(
+            upload_json,
+            serde_json::json!({
+                "method": "PUT",
+                "key": "lfs/did:plc:repo/deadbeef",
+                "expires_secs": 600,
+                "content_type": "application/octet-stream",
+                "content_length": 4096,
+                "checksum_sha256_b64": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+                "if_none_match_star": true
+            })
+        );
+        let decoded: PresignRequest = serde_json::from_value(upload_json).unwrap();
+        assert_eq!(decoded, upload);
     }
 }

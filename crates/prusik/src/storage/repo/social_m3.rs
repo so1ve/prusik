@@ -1,5 +1,8 @@
+use std::collections::HashMap;
+
 use prusik_ports::{
-    Clock, HandoverRecord, ImportState, PortError, SocialIndexEntry, SocialStanding, SpaceLease,
+    HandoverRecord, ImportState, PortError, SocialIndexEntry, SocialStanding, SpaceLease,
+    StoredLfsObject,
 };
 use prusik_types::{
     AccountDid, HandoverPhase, ImportStatusKind, KnotId, RecordCollection, RecordRkey, RepoDid,
@@ -8,7 +11,6 @@ use prusik_types::{
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::schema;
-use crate::SystemClock;
 use crate::storage::sqlite_util::map_sql;
 
 pub(super) fn social_standing(
@@ -297,12 +299,96 @@ pub(super) fn record_lfs_object(
     conn: &Connection,
     oid: Sha256Digest,
     size: u64,
+    now_secs: i64,
 ) -> Result<(), PortError> {
     conn.execute(
         "INSERT OR REPLACE INTO lfs_objects (oid, size, created_at) VALUES (?1, ?2, ?3)",
-        params![oid.to_hex(), size as i64, SystemClock.now_unix_seconds()],
+        params![oid.to_hex(), size as i64, now_secs],
     )
     .map_err(map_sql)?;
 
     Ok(())
+}
+
+pub(super) fn lookup_lfs_objects(
+    conn: &Connection,
+    oids: &[Sha256Digest],
+) -> Result<HashMap<Sha256Digest, u64>, PortError> {
+    if oids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let hex_oids: Vec<String> = oids.iter().copied().map(Sha256Digest::to_hex).collect();
+    let hex_json = serde_json::to_string(&hex_oids)
+        .map_err(|e| PortError::Internal(format!("serialize lfs oid batch: {e}")))?;
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT oid, size FROM lfs_objects WHERE oid IN (SELECT value FROM json_each(?1))",
+        )
+        .map_err(map_sql)?;
+    let rows = stmt
+        .query_map(params![hex_json], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(map_sql)?;
+    let mut found = HashMap::with_capacity(oids.len());
+    for item in rows {
+        let (oid_hex, size) = item.map_err(map_sql)?;
+        let oid =
+            Sha256Digest::from_hex(&oid_hex).map_err(|e| PortError::Corrupt(e.to_string()))?;
+        let size = u64::try_from(size)
+            .map_err(|_| PortError::Corrupt(format!("negative lfs object size {size}")))?;
+        found.insert(oid, size);
+    }
+
+    Ok(found)
+}
+
+pub(super) fn list_lfs_objects(conn: &Connection) -> Result<Vec<StoredLfsObject>, PortError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT oid, size, created_at FROM lfs_objects ORDER BY created_at ASC, oid ASC",
+        )
+        .map_err(map_sql)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(map_sql)?;
+    let mut out = Vec::new();
+    for item in rows {
+        let (oid_hex, size, created_at) = item.map_err(map_sql)?;
+        let oid =
+            Sha256Digest::from_hex(&oid_hex).map_err(|e| PortError::Corrupt(e.to_string()))?;
+        let size = u64::try_from(size)
+            .map_err(|_| PortError::Corrupt(format!("negative lfs object size {size}")))?;
+        out.push(StoredLfsObject {
+            oid,
+            size,
+            created_at: UnixSeconds::new(created_at),
+        });
+    }
+
+    Ok(out)
+}
+
+pub(super) fn delete_lfs_objects(
+    conn: &Connection,
+    oids: &[Sha256Digest],
+) -> Result<u64, PortError> {
+    if oids.is_empty() {
+        return Ok(0);
+    }
+    let hex_oids: Vec<String> = oids.iter().copied().map(Sha256Digest::to_hex).collect();
+    let hex_json = serde_json::to_string(&hex_oids)
+        .map_err(|e| PortError::Internal(format!("serialize lfs oid batch: {e}")))?;
+    let mut stmt = conn
+        .prepare_cached("DELETE FROM lfs_objects WHERE oid IN (SELECT value FROM json_each(?1))")
+        .map_err(map_sql)?;
+    let deleted = stmt.execute(params![hex_json]).map_err(map_sql)?;
+
+    Ok(deleted as u64)
 }

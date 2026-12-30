@@ -88,7 +88,7 @@ pub use repo_meta::{
     PushCommitResult, PushCommitTx, RecordCidEntry, RecordCommitResult, RecordCommitTx,
     RecordVersionEntry, RecordVersionWrite, RecordVersionsPage, RecordWrite, RecordWriteKind,
     RepoMetaStore, RepoPatch, SignedAtCommit, SocialIndexEntry, SocialRecordMeta, SocialStanding,
-    SpaceLease, StoredBlobMeta, StoredRecord, SwapCondition,
+    SpaceLease, StoredBlobMeta, StoredLfsObject, StoredRecord, SwapCondition,
 };
 pub use runtime::{
     Clock, Entropy, HttpClient, HttpRequest, HttpResponse, NotifyRetryJob, NotifyRetryQueue, Signer,

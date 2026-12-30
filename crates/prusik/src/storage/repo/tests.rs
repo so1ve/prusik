@@ -1809,3 +1809,141 @@ async fn sqlite_prefetch_commit_graph_and_lookup_objects() {
     assert!(blocks.iter().any(|b| b.cid == cid_v1 && b.body == body_v1));
     assert!(blocks.iter().any(|b| b.cid == cid_v2 && b.body == body_v2));
 }
+
+#[tokio::test]
+async fn sqlite_lfs_objects_lookup_list_delete_and_large_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteRepoMetaStore::open(dir.path()).unwrap();
+    let repo = sample_repo("did:plc:sqlitelfs000000000001");
+    let missing_repo = RepoDid::new("did:plc:sqlitelfsmissing0001").unwrap();
+    store.create_repo(repo.clone()).await.unwrap();
+
+    // Empty table and empty input slices return clean empty results.
+    assert!(store.list_lfs_objects(&repo.did).await.unwrap().is_empty());
+    assert!(
+        store
+            .lookup_lfs_objects(&repo.did, &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(store.delete_lfs_objects(&repo.did, &[]).await.unwrap(), 0);
+
+    // Record 150 distinct LFS objects (> 100 to exercise SQLite `json_each`
+    // batching).
+    let oids: Vec<Sha256Digest> = (0..150u32)
+        .map(|i| Sha256Digest::hash(format!("lfs-payload-{i:04}").as_bytes()))
+        .collect();
+    let mut expected_total_bytes = 0u64;
+    for (idx, oid) in oids.iter().enumerate() {
+        let size = 1_000 + idx as u64;
+        expected_total_bytes += size;
+        store.record_lfs_object(&repo.did, oid, size).await.unwrap();
+    }
+    assert_eq!(
+        store.storage_usage(&repo.did).await.unwrap().lfs_bytes,
+        expected_total_bytes
+    );
+
+    // Partial hit + duplicate OIDs in `lookup_lfs_objects`.
+    let missing_oid = Sha256Digest::hash(b"not-recorded-in-sqlite");
+    let partial = store
+        .lookup_lfs_objects(&repo.did, &[oids[0], missing_oid, oids[0], oids[149]])
+        .await
+        .unwrap();
+    assert_eq!(partial.len(), 2);
+    assert_eq!(partial.get(&oids[0]), Some(&1_000));
+    assert_eq!(partial.get(&oids[149]), Some(&1_149));
+
+    // Full >100 OID lookup via single `json_each` query returns every object.
+    let mut bulk_query = oids.clone();
+    bulk_query.push(missing_oid);
+    let bulk_found = store
+        .lookup_lfs_objects(&repo.did, &bulk_query)
+        .await
+        .unwrap();
+    assert_eq!(bulk_found.len(), 150);
+    for (idx, oid) in oids.iter().enumerate() {
+        assert_eq!(bulk_found.get(oid), Some(&(1_000 + idx as u64)));
+    }
+
+    // Verify `list_lfs_objects` orders by `created_at ASC, oid ASC` by giving
+    // `oids[5]` an earlier timestamp and `oids[6]` a later timestamp directly
+    // in SQLite.
+    let db_path = dir
+        .path()
+        .join("repos")
+        .join(format!("{}.sqlite", sanitize_did(&repo.did)));
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE lfs_objects SET created_at = 100 WHERE oid = ?1",
+            rusqlite::params![oids[5].to_hex()],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE lfs_objects SET created_at = 9_999_999_999 WHERE oid = ?1",
+            rusqlite::params![oids[6].to_hex()],
+        )
+        .unwrap();
+    }
+    let listed = store.list_lfs_objects(&repo.did).await.unwrap();
+    assert_eq!(listed.len(), 150);
+    assert_eq!(listed[0].oid, oids[5]);
+    assert_eq!(listed[0].size, 1_005);
+    assert_eq!(listed[0].created_at, UnixSeconds::new(100));
+    assert_eq!(listed[149].oid, oids[6]);
+    assert_eq!(listed[149].size, 1_006);
+    assert_eq!(listed[149].created_at, UnixSeconds::new(9_999_999_999));
+    for pair in listed.windows(2) {
+        let a = (pair[0].created_at.get(), pair[0].oid.to_hex());
+        let b = (pair[1].created_at.get(), pair[1].oid.to_hex());
+        assert!(a < b, "expected created_at ASC, oid ASC: {a:?} vs {b:?}");
+    }
+
+    // Delete 120 OIDs (plus duplicates and a missing OID) via single
+    // `json_each` DELETE.
+    let mut to_delete: Vec<Sha256Digest> = oids[..120].to_vec();
+    to_delete.push(oids[0]);
+    to_delete.push(missing_oid);
+    let deleted = store
+        .delete_lfs_objects(&repo.did, &to_delete)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 120);
+
+    let remaining = store.list_lfs_objects(&repo.did).await.unwrap();
+    assert_eq!(remaining.len(), 30);
+    let expected_remaining_bytes: u64 = (120..150u64).map(|i| 1_000 + i).sum();
+    assert_eq!(
+        store.storage_usage(&repo.did).await.unwrap().lfs_bytes,
+        expected_remaining_bytes
+    );
+
+    // Deleting the same OIDs again is idempotent and returns 0.
+    assert_eq!(
+        store
+            .delete_lfs_objects(&repo.did, &oids[..10])
+            .await
+            .unwrap(),
+        0
+    );
+
+    // Missing repo returns `PortError::NotFound` for all LFS methods.
+    assert!(matches!(
+        store.lookup_lfs_objects(&missing_repo, &[oids[0]]).await,
+        Err(PortError::NotFound(_))
+    ));
+    assert!(matches!(
+        store.lookup_lfs_objects(&missing_repo, &[]).await,
+        Err(PortError::NotFound(_))
+    ));
+    assert!(matches!(
+        store.list_lfs_objects(&missing_repo).await,
+        Err(PortError::NotFound(_))
+    ));
+    assert!(matches!(
+        store.delete_lfs_objects(&missing_repo, &[oids[0]]).await,
+        Err(PortError::NotFound(_))
+    ));
+}

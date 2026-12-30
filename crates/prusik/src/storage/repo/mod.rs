@@ -10,21 +10,25 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
+use prusik_core::lfs::{
+    DEFAULT_PRESIGN_EXPIRES_SECS, LFS_GC_GRACE_SECS, LFS_UNVERIFIED_GRACE_SECS,
+};
 use prusik_ports::{
-    BlobListPage, BoxFuture, CommitGraphPage, CommitGraphQuery, CommitRow, CompactionSwapTx,
+    BlobListPage, BoxFuture, Clock, CommitGraphPage, CommitGraphQuery, CommitRow, CompactionSwapTx,
     GitMetaReader, HandoverRecord, HostedRepo, ImportState, ListRecordsQuery, OutboxEntry,
     PackLocation, PackMeta, PackState, PortError, PrivateOpsPage, PushCommitResult, PushCommitTx,
     RecordCidEntry, RecordCommitResult, RecordCommitTx, RefSnapshot, RepoGitSnapshot,
     RepoMetaStore, RepoPatch, SignedAtCommit, SocialIndexEntry, SocialStanding, SpaceLease,
-    StoredBlobMeta, StoredRecord,
+    StoredBlobMeta, StoredLfsObject, StoredRecord,
 };
 use prusik_types::{
-    AccountDid, BlobCid, Oid, RecordCollection, RecordRkey, RepoDid, Sha256Digest, StorageUsage,
-    Tid, UnixSeconds, Visibility,
+    AccountDid, BlobCid, Oid, RecordCollection, RecordRkey, RefTransition, RepoDid, Sha256Digest,
+    StorageUsage, Tid, UnixSeconds, Visibility,
 };
 use rusqlite::Connection;
 
 use super::sqlite_util::spawn_db;
+use crate::SystemClock;
 
 /// Default maximum number of per-repository SQLite connections held open
 /// concurrently by a disk-backed [`SqliteRepoMetaStore`].
@@ -145,11 +149,25 @@ impl DirtySet {
     }
 }
 
+#[derive(Default)]
+struct LfsSweepSchedule {
+    unverified_at: Option<i64>,
+    unreferenced_at: Option<i64>,
+}
+
+fn set_earlier_due(slot: &mut Option<i64>, due_at_secs: i64) {
+    *slot = Some(match *slot {
+        Some(prev) => prev.min(due_at_secs),
+        None => due_at_secs,
+    });
+}
+
 struct MaintenanceTracker {
     generation: u64,
     outbox: DirtySet,
     compaction: DirtySet,
     retired_packs: DirtySet,
+    lfs_sweeps: HashMap<RepoDid, LfsSweepSchedule>,
 }
 
 impl MaintenanceTracker {
@@ -159,6 +177,7 @@ impl MaintenanceTracker {
             outbox: DirtySet::new(initialized),
             compaction: DirtySet::new(initialized),
             retired_packs: DirtySet::new(initialized),
+            lfs_sweeps: HashMap::new(),
         }
     }
 
@@ -184,10 +203,58 @@ impl MaintenanceTracker {
         self.set_mut(kind).repos.insert(repo.clone(), gen_id);
     }
 
+    fn schedule_lfs_unverified(&mut self, repo: &RepoDid, due_at_secs: i64) {
+        let entry = self.lfs_sweeps.entry(repo.clone()).or_default();
+        set_earlier_due(&mut entry.unverified_at, due_at_secs);
+    }
+
+    fn schedule_lfs_unreferenced(&mut self, repo: &RepoDid, due_at_secs: i64) {
+        let entry = self.lfs_sweeps.entry(repo.clone()).or_default();
+        set_earlier_due(&mut entry.unreferenced_at, due_at_secs);
+    }
+
+    fn take_due_lfs_sweeps_for_repo(&mut self, repo: &RepoDid, now_secs: i64) -> (bool, bool) {
+        let Some(sched) = self.lfs_sweeps.get_mut(repo) else {
+            return (false, false);
+        };
+        let run_unverified = sched.unverified_at.is_some_and(|at| at <= now_secs);
+        let run_unreferenced = sched.unreferenced_at.is_some_and(|at| at <= now_secs);
+        if run_unverified {
+            sched.unverified_at = None;
+        }
+        if run_unreferenced {
+            sched.unreferenced_at = None;
+        }
+        if sched.unverified_at.is_none() && sched.unreferenced_at.is_none() {
+            self.lfs_sweeps.remove(repo);
+        }
+        (run_unverified, run_unreferenced)
+    }
+
+    fn take_due_lfs_sweeps(&mut self, now_secs: i64) -> Vec<(RepoDid, bool, bool)> {
+        let mut due = Vec::new();
+        self.lfs_sweeps.retain(|repo, sched| {
+            let run_unverified = sched.unverified_at.is_some_and(|at| at <= now_secs);
+            let run_unreferenced = sched.unreferenced_at.is_some_and(|at| at <= now_secs);
+            if run_unverified {
+                sched.unverified_at = None;
+            }
+            if run_unreferenced {
+                sched.unreferenced_at = None;
+            }
+            if run_unverified || run_unreferenced {
+                due.push((repo.clone(), run_unverified, run_unreferenced));
+            }
+            sched.unverified_at.is_some() || sched.unreferenced_at.is_some()
+        });
+        due
+    }
+
     fn remove_repo(&mut self, repo: &RepoDid) {
         self.outbox.repos.remove(repo);
         self.compaction.repos.remove(repo);
         self.retired_packs.repos.remove(repo);
+        self.lfs_sweeps.remove(repo);
     }
 }
 
@@ -207,6 +274,7 @@ pub struct SqliteRepoMetaStore {
     mode: StorageMode,
     pool: Arc<Mutex<RepoConnPool>>,
     maintenance: Arc<Mutex<MaintenanceTracker>>,
+    clock: Arc<dyn Clock>,
 }
 
 impl SqliteRepoMetaStore {
@@ -229,6 +297,7 @@ impl SqliteRepoMetaStore {
             mode: StorageMode::Disk(repos_dir),
             pool: Arc::new(Mutex::new(RepoConnPool::new(max_open_repos, true))),
             maintenance: Arc::new(Mutex::new(MaintenanceTracker::new(false))),
+            clock: Arc::new(SystemClock),
         })
     }
 
@@ -246,7 +315,28 @@ impl SqliteRepoMetaStore {
             mode: StorageMode::Memory,
             pool: Arc::new(Mutex::new(RepoConnPool::new(DEFAULT_MAX_OPEN_REPOS, false))),
             maintenance: Arc::new(Mutex::new(MaintenanceTracker::new(true))),
+            clock: Arc::new(SystemClock),
         }
+    }
+
+    pub(crate) fn clock(&self) -> Arc<dyn Clock> {
+        Arc::clone(&self.clock)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lfs_sweep_schedule(&self, repo: &RepoDid) -> (Option<i64>, Option<i64>) {
+        let tracker = self.maintenance.lock().unwrap();
+        tracker
+            .lfs_sweeps
+            .get(repo)
+            .map(|sched| (sched.unverified_at, sched.unreferenced_at))
+            .unwrap_or((None, None))
     }
 
     #[cfg(test)]
@@ -287,6 +377,38 @@ impl SqliteRepoMetaStore {
         if set.repos.get(repo) == Some(&seen_gen) {
             set.repos.remove(repo);
         }
+    }
+
+    pub(crate) fn schedule_lfs_unverified(&self, repo: &RepoDid, due_at_secs: i64) {
+        self.maintenance
+            .lock()
+            .unwrap()
+            .schedule_lfs_unverified(repo, due_at_secs);
+    }
+
+    pub(crate) fn schedule_lfs_unreferenced(&self, repo: &RepoDid, due_at_secs: i64) {
+        self.maintenance
+            .lock()
+            .unwrap()
+            .schedule_lfs_unreferenced(repo, due_at_secs);
+    }
+
+    pub(crate) fn take_due_lfs_sweeps_for_repo(
+        &self,
+        repo: &RepoDid,
+        now_secs: i64,
+    ) -> (bool, bool) {
+        self.maintenance
+            .lock()
+            .unwrap()
+            .take_due_lfs_sweeps_for_repo(repo, now_secs)
+    }
+
+    pub(crate) fn take_due_lfs_sweeps(&self, now_secs: i64) -> Vec<(RepoDid, bool, bool)> {
+        self.maintenance
+            .lock()
+            .unwrap()
+            .take_due_lfs_sweeps(now_secs)
     }
 
     fn repo_path(&self, repo: &RepoDid) -> Option<PathBuf> {
@@ -630,6 +752,10 @@ impl RepoMetaStore for SqliteRepoMetaStore {
             .pack
             .as_ref()
             .is_some_and(|p| matches!(p.state, PackState::Retiring { .. }));
+        let has_ref_delete = tx_req
+            .ref_updates
+            .iter()
+            .any(|u| matches!(u.transition, RefTransition::Delete { .. }));
         let repo_did = repo.clone();
         Box::pin(async move {
             let res = self
@@ -643,6 +769,9 @@ impl RepoMetaStore for SqliteRepoMetaStore {
             }
             if has_retiring_pack {
                 self.mark_dirty(MaintenanceKind::RetiredPacks, repo);
+            }
+            if has_ref_delete {
+                self.schedule_lfs_unreferenced(repo, 0);
             }
             Ok(res)
         })
@@ -854,8 +983,11 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         delay_secs: u64,
     ) -> BoxFuture<'a, Result<(), PortError>> {
         Box::pin(async move {
-            self.with_repo(repo, move |conn| git::schedule_compaction(conn, delay_secs))
-                .await?;
+            let now_secs = self.clock.now_unix_seconds();
+            self.with_repo(repo, move |conn| {
+                git::schedule_compaction(conn, now_secs, delay_secs)
+            })
+            .await?;
             self.mark_dirty(MaintenanceKind::Compaction, repo);
             Ok(())
         })
@@ -959,9 +1091,56 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         size: u64,
     ) -> BoxFuture<'a, Result<(), PortError>> {
         let oid = *oid;
-        self.with_repo(repo, move |conn| {
-            social_m3::record_lfs_object(conn, oid, size)
+        Box::pin(async move {
+            let now_secs = self.clock.now_unix_seconds();
+            self.with_repo(repo, move |conn| {
+                social_m3::record_lfs_object(conn, oid, size, now_secs)
+            })
+            .await?;
+            self.schedule_lfs_unreferenced(repo, now_secs.saturating_add(LFS_GC_GRACE_SECS));
+            Ok(())
         })
+    }
+
+    fn lookup_lfs_objects<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+        oids: &'a [Sha256Digest],
+    ) -> BoxFuture<'a, Result<HashMap<Sha256Digest, u64>, PortError>> {
+        let query_oids = oids.to_vec();
+        Box::pin(async move {
+            let found = self
+                .with_repo(repo, move |conn| {
+                    social_m3::lookup_lfs_objects(conn, &query_oids)
+                })
+                .await?;
+            if oids.iter().any(|oid| !found.contains_key(oid)) {
+                self.schedule_lfs_unverified(
+                    repo,
+                    self.clock
+                        .now_unix_seconds()
+                        .saturating_add(LFS_UNVERIFIED_GRACE_SECS)
+                        .saturating_add(DEFAULT_PRESIGN_EXPIRES_SECS as i64),
+                );
+            }
+            Ok(found)
+        })
+    }
+
+    fn list_lfs_objects<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+    ) -> BoxFuture<'a, Result<Vec<StoredLfsObject>, PortError>> {
+        self.with_repo(repo, |conn| social_m3::list_lfs_objects(conn))
+    }
+
+    fn delete_lfs_objects<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+        oids: &'a [Sha256Digest],
+    ) -> BoxFuture<'a, Result<u64, PortError>> {
+        let oids = oids.to_vec();
+        self.with_repo(repo, move |conn| social_m3::delete_lfs_objects(conn, &oids))
     }
 
     fn export_git_snapshot<'a>(

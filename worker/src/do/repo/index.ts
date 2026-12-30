@@ -7,11 +7,21 @@ import {
   admitJtiInTable,
   applyMigrationsInTransaction,
   mergeRepoPatch,
+  nowUnixSecs,
   parseRepoRow,
   type RepoRow,
   type SchemaMigration,
 } from "../util.js";
-import { COMPACTION_RETRY_KEY, runRepoAlarm, scheduleNextAlarm } from "./alarm.js";
+import {
+  COMPACTION_RETRY_KEY,
+  LFS_UNREFERENCED_DUE_KEY,
+  LFS_UNVERIFIED_DUE_KEY,
+  UNREFERENCED_LFS_GRACE_SECS,
+  UNVERIFIED_LFS_INITIAL_DELAY_SECS,
+  runRepoAlarm,
+  scheduleLfsDue,
+  scheduleNextAlarm,
+} from "./alarm.js";
 import {
   applyRecordWrites,
   exportCar,
@@ -44,11 +54,14 @@ import {
 import {
   applyCompaction,
   applyGitPush,
+  deleteLfsObjects,
   exportGitSnapshot,
   isRetiringPackState,
+  listLfsObjects,
   loadPackHeaders,
   loadPacks,
   loadRefSnapshot,
+  lookupLfsObjects,
   lookupObjects,
   prefetchCommitGraph,
   queryCommits,
@@ -305,7 +318,36 @@ export class RepoDO extends DurableObject<Env> {
           const p = payload as { oid: string; size: number };
           this.requireRepoMeta();
           recordLfsObject(sql, p.oid, p.size);
+          await scheduleLfsDue(
+            this.ctx.storage,
+            LFS_UNREFERENCED_DUE_KEY,
+            nowUnixSecs() + UNREFERENCED_LFS_GRACE_SECS,
+          );
+          await scheduleNextAlarm(this.ctx.storage);
           return okJson(null);
+        }
+        case "lookupLfsObjects": {
+          const p = payload as { oids: string[] };
+          this.requireRepoMeta();
+          const found = lookupLfsObjects(sql, p.oids);
+          const hasMissing = p.oids.some((oid) => !Object.prototype.hasOwnProperty.call(found, oid));
+          if (hasMissing) {
+            await scheduleLfsDue(
+              this.ctx.storage,
+              LFS_UNVERIFIED_DUE_KEY,
+              nowUnixSecs() + UNVERIFIED_LFS_INITIAL_DELAY_SECS,
+            );
+            await scheduleNextAlarm(this.ctx.storage);
+          }
+          return okJson(found);
+        }
+        case "listLfsObjects":
+          this.requireRepoMeta();
+          return okJson(listLfsObjects(sql));
+        case "deleteLfsObjects": {
+          const p = payload as { oids: string[] };
+          this.requireRepoMeta();
+          return okJson(deleteLfsObjects(sql, p.oids));
         }
         case "exportGitSnapshot":
           return okJson(
@@ -369,7 +411,11 @@ export class RepoDO extends DurableObject<Env> {
         this.ctx.storage.sql.exec(`DELETE FROM ${quoted}`);
       }
     });
-    await this.ctx.storage.delete(COMPACTION_RETRY_KEY);
+    await this.ctx.storage.delete([
+      COMPACTION_RETRY_KEY,
+      LFS_UNVERIFIED_DUE_KEY,
+      LFS_UNREFERENCED_DUE_KEY,
+    ]);
     await this.ctx.storage.deleteAlarm();
   }
 
@@ -406,7 +452,16 @@ export class RepoDO extends DurableObject<Env> {
     const hasPendingPublicOutbox =
       txReq.outbox !== null && txReq.outbox.visibility === "public" && !txReq.outbox.delivered;
     const hasRetiringPack = txReq.pack !== null && isRetiringPackState(txReq.pack.state);
-    if (hasPendingPublicOutbox || hasRetiringPack) {
+    const hasDeletedRef = txReq.ref_updates.some((u) => u.transition.kind === "delete");
+    const hasLfsObjectsForRefDelete =
+      hasDeletedRef &&
+      this.ctx.storage.sql
+        .exec<{ one: number }>("SELECT 1 AS one FROM lfs_objects LIMIT 1")
+        .toArray().length > 0;
+    if (hasLfsObjectsForRefDelete) {
+      await scheduleLfsDue(this.ctx.storage, LFS_UNREFERENCED_DUE_KEY, nowUnixSecs());
+    }
+    if (hasPendingPublicOutbox || hasRetiringPack || hasLfsObjectsForRefDelete) {
       await scheduleNextAlarm(this.ctx.storage);
     }
     return result;

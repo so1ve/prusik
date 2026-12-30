@@ -37,6 +37,10 @@ pub enum GitLfsRoute {
         seg1: String,
         seg2: Option<String>,
     },
+    LfsVerify {
+        seg1: String,
+        seg2: Option<String>,
+    },
     LfsObject {
         seg1: String,
         seg2: Option<String>,
@@ -102,6 +106,18 @@ pub fn parse_git_lfs_route(path: &str) -> CoreResult<Option<GitLfsRoute>> {
         }),
         [s1, s2, "info", "lfs", "objects", "batch"] if !s1.is_empty() && !s2.is_empty() => {
             Some(GitLfsRoute::LfsBatch {
+                seg1: (*s1).to_owned(),
+                seg2: Some((*s2).to_owned()),
+            })
+        }
+        [s1, "info", "lfs", "objects", "verify"] if !s1.is_empty() => {
+            Some(GitLfsRoute::LfsVerify {
+                seg1: (*s1).to_owned(),
+                seg2: None,
+            })
+        }
+        [s1, s2, "info", "lfs", "objects", "verify"] if !s1.is_empty() && !s2.is_empty() => {
+            Some(GitLfsRoute::LfsVerify {
                 seg1: (*s1).to_owned(),
                 seg2: Some((*s2).to_owned()),
             })
@@ -341,9 +357,9 @@ impl KnotService {
             | GitLfsRoute::UploadPack { seg1, seg2 }
             | GitLfsRoute::ReceivePack { seg1, seg2 }
             | GitLfsRoute::UploadArchive { seg1, seg2 } => (seg1.as_str(), seg2.as_deref(), false),
-            GitLfsRoute::LfsBatch { seg1, seg2 } | GitLfsRoute::LfsObject { seg1, seg2, .. } => {
-                (seg1.as_str(), seg2.as_deref(), true)
-            }
+            GitLfsRoute::LfsBatch { seg1, seg2 }
+            | GitLfsRoute::LfsVerify { seg1, seg2 }
+            | GitLfsRoute::LfsObject { seg1, seg2, .. } => (seg1.as_str(), seg2.as_deref(), true),
         };
 
         let method_ok = match &route {
@@ -351,7 +367,8 @@ impl KnotService {
             GitLfsRoute::UploadPack { .. }
             | GitLfsRoute::ReceivePack { .. }
             | GitLfsRoute::UploadArchive { .. }
-            | GitLfsRoute::LfsBatch { .. } => req.method == Method::POST,
+            | GitLfsRoute::LfsBatch { .. }
+            | GitLfsRoute::LfsVerify { .. } => req.method == Method::POST,
             GitLfsRoute::LfsObject { .. } => {
                 matches!(req.method, Method::GET | Method::HEAD | Method::PUT)
             }
@@ -396,6 +413,7 @@ impl KnotService {
                 self.handle_git_upload_archive(req, target, auth).await
             }
             GitLfsRoute::LfsBatch { .. } => self.handle_lfs_batch(req, target, auth).await,
+            GitLfsRoute::LfsVerify { .. } => self.handle_lfs_verify(req, target, auth).await,
             GitLfsRoute::LfsObject { oid, .. } => {
                 self.handle_lfs_object(req, target, &oid, auth).await
             }

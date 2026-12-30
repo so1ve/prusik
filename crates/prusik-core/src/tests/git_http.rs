@@ -1,7 +1,9 @@
 use std::io::Write as _;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::ops::Range;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
+use base64::Engine as _;
 use bytes::Bytes;
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -10,21 +12,23 @@ use http::{Method, StatusCode, header};
 use prusik_atrepo::{Ipld, decode as decode_cbor, decode_car};
 use prusik_git::{write_flush, write_str};
 use prusik_ports::{
-    BoxFuture, CompactionRequest, CompactionSummary, CompactionSwapTx, ComputeOffload,
-    GitMetaReader, HeavyIngestRequest, ObjectStore, OffloadedReceivePackResult, PackLocation,
-    PackMeta, PackState, PortError, PreparedPackSummary, PresignMethod, PresignedUrl, PushCommitTx,
-    PutOptions, ReceivePackCaps, RegistryStore, RejectedRefCommand, RemoteSyncRequest,
-    RemoteSyncSummary, RepoGitSnapshot, RepoMetaStore,
+    BoxFuture, Clock, CompactionRequest, CompactionSummary, CompactionSwapTx, ComputeOffload,
+    GitMetaReader, HeavyIngestRequest, ListPage, ObjectMeta, ObjectStore,
+    OffloadedReceivePackResult, PackLocation, PackMeta, PackState, PortError, PreparedPackSummary,
+    PresignMethod, PresignRequest, PresignedUrl, PushCommitTx, PutOptions, ReceivePackCaps,
+    RegistryStore, RejectedRefCommand, RemoteSyncRequest, RemoteSyncSummary, RepoGitSnapshot,
+    RepoMetaStore,
 };
 use prusik_types::{
-    ObjectFormat, ObjectKind, Oid, RefName, RefTransition, RepoDid, StorageQuota, UnixSeconds,
+    ObjectFormat, ObjectKind, Oid, RefName, RefTransition, RepoDid, Sha256Digest, StorageQuota,
+    UnixSeconds,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use url::Url;
 
 use super::harness::*;
-use crate::{CoreBody, CoreRequest, compute, lfs};
+use crate::{CoreBody, CoreRequest, LfsSweepOutcome, compute, lfs};
 
 #[test]
 fn identity_health_cors_and_single_use_jti_replay() {
@@ -488,12 +492,15 @@ fn git_lfs_batch_presigned_fallback_and_validation_limits() {
             Some(lfs::BATCH_MEDIA_TYPE)
         );
         let bu_json = json_body(&batch_up);
-        assert!(bu_json["objects"][0].get("authenticated").is_none());
+        assert_eq!(lfs::MAX_BATCH_OBJECTS, 100);
+        assert_eq!(lfs::DEFAULT_PRESIGN_EXPIRES_SECS, 900);
+        assert_eq!(bu_json["objects"][0].get("authenticated"), None);
         assert!(
             bu_json["objects"][0]["actions"]["upload"]["href"]
                 .as_str()
                 .is_some()
         );
+        assert!(bu_json["objects"][0]["actions"].get("verify").is_none());
         assert_eq!(bu_json["objects"][1]["error"]["code"], 413);
 
         // Upload to both public and private repos.
@@ -689,7 +696,25 @@ fn git_lfs_batch_presigned_fallback_and_validation_limits() {
                 .starts_with("https://r2.example.com/put/lfs/")
         );
         assert_eq!(up_action["header"]["x-presigned-sig"], "sig123");
-        assert!(up_action["expires_in"].as_u64().unwrap() > 0);
+        assert_eq!(
+            up_action["expires_in"].as_u64(),
+            Some(lfs::DEFAULT_PRESIGN_EXPIRES_SECS)
+        );
+        let verify_action = &ps_up_json["objects"][0]["actions"]["verify"];
+        assert_eq!(
+            verify_action["href"].as_str(),
+            Some(format!("https://knot.example.com/{p_did}/info/lfs/objects/verify").as_str())
+        );
+        let verify_auth = verify_action["header"]["Authorization"]
+            .as_str()
+            .expect("presigned upload verify action must carry Authorization header");
+        assert!(verify_auth.starts_with("PrusikLfsVerify "));
+        assert_ne!(verify_auth, format!("Bearer {p_tok}"));
+        assert_eq!(
+            verify_action["expires_in"].as_u64(),
+            Some(lfs::VERIFY_TOKEN_EXPIRES_SECS)
+        );
+        assert_eq!(lfs::VERIFY_TOKEN_EXPIRES_SECS, 1800);
     });
 }
 
@@ -2114,5 +2139,1618 @@ fn stateless_compute_compact_requires_snapshot_and_returns_swap_tx() {
             reader.get_commit(&other, c1).await,
             Err(PortError::NotFound(_))
         ));
+    });
+}
+
+struct CountingObjectStore {
+    inner: Arc<MemObjects>,
+    heads: AtomicUsize,
+}
+
+impl CountingObjectStore {
+    fn new(inner: Arc<MemObjects>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            heads: AtomicUsize::new(0),
+        })
+    }
+
+    fn head_count(&self) -> usize {
+        self.heads.load(Ordering::SeqCst)
+    }
+
+    fn reset_heads(&self) {
+        self.heads.store(0, Ordering::SeqCst);
+    }
+}
+
+impl ObjectStore for CountingObjectStore {
+    fn head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<ObjectMeta>, PortError>> {
+        self.heads.fetch_add(1, Ordering::SeqCst);
+        self.inner.head(key)
+    }
+
+    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
+        self.inner.get(key)
+    }
+
+    fn get_range<'a>(
+        &'a self,
+        key: &'a str,
+        range: Range<u64>,
+    ) -> BoxFuture<'a, Result<Bytes, PortError>> {
+        self.inner.get_range(key, range)
+    }
+
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        body: Bytes,
+        opts: PutOptions,
+    ) -> BoxFuture<'a, Result<(), PortError>> {
+        self.inner.put(key, body, opts)
+    }
+
+    fn delete_batch<'a>(&'a self, keys: &'a [String]) -> BoxFuture<'a, Result<(), PortError>> {
+        self.inner.delete_batch(keys)
+    }
+
+    fn list<'a>(
+        &'a self,
+        prefix: &'a str,
+        cursor: Option<&'a str>,
+        limit: u32,
+    ) -> BoxFuture<'a, Result<ListPage, PortError>> {
+        self.inner.list(prefix, cursor, limit)
+    }
+
+    fn presign<'a>(
+        &'a self,
+        req: PresignRequest,
+    ) -> BoxFuture<'a, Result<Option<PresignedUrl>, PortError>> {
+        self.inner.presign(req)
+    }
+}
+
+#[test]
+fn git_lfs_presigned_upload_binds_sigv4_constraints_verify_action_and_batch_quota() {
+    block_on(async {
+        let captured: Arc<Mutex<Vec<PresignRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured);
+        let objects = Arc::new(MemObjects::new().with_presigner(move |req| {
+            captured_clone.lock().unwrap().push(req.clone());
+            let mut headers = Vec::new();
+            if let Some(ct) = req.content_type {
+                headers.push(("content-type".to_owned(), ct));
+            }
+            if let Some(sum) = req.checksum_sha256_b64 {
+                headers.push(("x-amz-checksum-sha256".to_owned(), sum));
+            }
+            if req.if_none_match_star {
+                headers.push(("if-none-match".to_owned(), "*".to_owned()));
+            }
+            Ok(Some(PresignedUrl {
+                url: Url::parse(&format!("https://r2.example.com/put/{}", req.key)).unwrap(),
+                headers,
+                expires_at_secs: 1_780_309_900 + req.expires_secs as i64,
+            }))
+        }));
+
+        let h = Harness::with_objects_and_config(objects, |cfg| {
+            cfg.storage_quota = StorageQuota {
+                max_repo_bytes: Some(1000),
+                max_owner_bytes: None,
+            };
+        });
+        let repo_did = h.create_repo("lfs-quota", false, "lfs-q-cr").await;
+        let tok = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            &repo_did,
+            "org.tangled.git.receivePack",
+            "lfs-q-rw",
+        );
+
+        let d1 = Sha256Digest::hash(b"object-one");
+        let d2 = Sha256Digest::hash(b"object-two");
+        let d3 = Sha256Digest::hash(b"object-three");
+
+        let resp = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    format!("/{repo_did}/info/lfs/objects/batch"),
+                    serde_json::to_vec(&json!({
+                        "operation": "upload",
+                        "objects": [
+                            { "oid": d1.to_hex(), "size": 600 },
+                            { "oid": d1.to_hex(), "size": 600 },
+                            { "oid": d1.to_hex(), "size": 700 },
+                            { "oid": d2.to_hex(), "size": 400 },
+                            { "oid": d3.to_hex(), "size": 1 }
+                        ],
+                    }))
+                    .unwrap(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {tok}")),
+            )
+            .await;
+        assert_eq!(resp.status, StatusCode::OK);
+        let body = json_body(&resp);
+        let objs = body["objects"].as_array().unwrap();
+        assert_eq!(objs.len(), 5);
+
+        // Object 0 (600B) + duplicate Object 1 (600B): deduplicated in quota,
+        // both get upload + verify with knot-signed PrusikLfsVerify token (NOT
+        // echoed Bearer JWT).
+        for idx in [0, 1] {
+            assert_eq!(objs[idx]["authenticated"], true);
+            assert_eq!(
+                objs[idx]["actions"]["upload"]["expires_in"].as_u64(),
+                Some(lfs::DEFAULT_PRESIGN_EXPIRES_SECS)
+            );
+            assert_eq!(
+                objs[idx]["actions"]["verify"]["href"].as_str(),
+                Some(
+                    format!("https://knot.example.com/{repo_did}/info/lfs/objects/verify").as_str()
+                )
+            );
+            let verify_auth = objs[idx]["actions"]["verify"]["header"]["Authorization"]
+                .as_str()
+                .expect("presigned verify action must carry PrusikLfsVerify Authorization");
+            assert!(verify_auth.starts_with("PrusikLfsVerify "));
+            assert_ne!(verify_auth, format!("Bearer {tok}"));
+            assert_eq!(
+                objs[idx]["actions"]["verify"]["expires_in"].as_u64(),
+                Some(lfs::VERIFY_TOKEN_EXPIRES_SECS)
+            );
+        }
+        // Object 2: duplicate OID with conflicting size -> 422.
+        assert_eq!(objs[2]["error"]["code"], 422);
+        assert!(objs[2].get("actions").is_none());
+
+        // Object 3 (400B): cumulative 600 + 400 == 1000 fits quota -> allowed.
+        assert_eq!(objs[3]["authenticated"], true);
+        assert!(objs[3]["actions"]["upload"]["href"].as_str().is_some());
+        assert!(objs[3]["actions"]["verify"]["href"].as_str().is_some());
+        assert!(
+            objs[3]["actions"]["verify"]["header"]["Authorization"]
+                .as_str()
+                .is_some_and(|v| v.starts_with("PrusikLfsVerify "))
+        );
+        assert_eq!(
+            objs[3]["actions"]["verify"]["expires_in"].as_u64(),
+            Some(lfs::VERIFY_TOKEN_EXPIRES_SECS)
+        );
+
+        // Object 4 (1B): cumulative 1001 > 1000 -> 507, NO upload/verify URLs!
+        assert_eq!(objs[4]["error"]["code"], 507);
+        assert!(objs[4].get("actions").is_none());
+
+        // Presign was called ONLY for d1 (once) and d2 (never for duplicate or
+        // quota-rejected d3) with all SigV4 integrity/size/conditional fields.
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].method, PresignMethod::Put);
+        assert_eq!(reqs[0].expires_secs, 900);
+        assert_eq!(
+            reqs[0].content_type.as_deref(),
+            Some("application/octet-stream")
+        );
+        assert_eq!(reqs[0].content_length, Some(600));
+        assert_eq!(
+            reqs[0].checksum_sha256_b64.as_deref(),
+            Some(
+                base64::engine::general_purpose::STANDARD
+                    .encode(d1.bytes())
+                    .as_str()
+            )
+        );
+        assert!(reqs[0].if_none_match_star);
+
+        assert_eq!(reqs[1].content_length, Some(400));
+        assert_eq!(
+            reqs[1].checksum_sha256_b64.as_deref(),
+            Some(
+                base64::engine::general_purpose::STANDARD
+                    .encode(d2.bytes())
+                    .as_str()
+            )
+        );
+        assert!(reqs[1].if_none_match_star);
+    });
+}
+
+#[test]
+fn git_lfs_verify_auth_validation_quota_commit_and_idempotency() {
+    block_on(async {
+        let raw_objects = Arc::new(MemObjects::new());
+        let counting = CountingObjectStore::new(Arc::clone(&raw_objects));
+        let h = Harness::with_object_store_and_config(
+            Arc::clone(&raw_objects),
+            Arc::clone(&counting) as Arc<dyn ObjectStore>,
+            |cfg| {
+                cfg.storage_quota = StorageQuota {
+                    max_repo_bytes: Some(100),
+                    max_owner_bytes: None,
+                };
+            },
+        );
+
+        let pub_did = h.create_repo("verify-pub", false, "ver-pub-cr").await;
+        let priv_did = h.create_repo("verify-priv", true, "ver-priv-cr").await;
+        let pub_repo = RepoDid::new(&pub_did).unwrap();
+
+        let alice_rw = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            &pub_did,
+            "org.tangled.git.receivePack",
+            "ver-alice-rw",
+        );
+        let alice_ro = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            &pub_did,
+            "org.tangled.git.uploadPack",
+            "ver-alice-ro",
+        );
+        let bob_pub_rw = h.jwt(
+            &h.bob_signer,
+            &h.bob,
+            &pub_did,
+            "org.tangled.git.receivePack",
+            "ver-bob-pub-rw",
+        );
+        let bob_priv_rw = h.jwt(
+            &h.bob_signer,
+            &h.bob,
+            &priv_did,
+            "org.tangled.git.receivePack",
+            "ver-bob-priv-rw",
+        );
+
+        let ok_payload = vec![0xABu8; 40];
+        let ok_digest = Sha256Digest::hash(&ok_payload);
+        let ok_oid = ok_digest.to_hex();
+        let ok_key = format!("lfs/{pub_did}/{ok_oid}");
+        let valid_body = serde_json::to_vec(&json!({
+            "oid": ok_oid,
+            "size": ok_payload.len(),
+        }))
+        .unwrap();
+
+        // Auth checks: anonymous -> 401, read-only token -> 401,
+        // non-writer on public -> 403, stranger on private -> 404, GET -> 405.
+        let anon = h
+            .service
+            .handle_http(CoreRequest::post(
+                format!("/{pub_did}/info/lfs/objects/verify"),
+                valid_body.clone(),
+            ))
+            .await;
+        assert_eq!(anon.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            anon.header_str(&header::WWW_AUTHENTICATE),
+            Some("Basic realm=\"knot\"")
+        );
+
+        let ro_resp = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    format!("/{pub_did}/info/lfs/objects/verify"),
+                    valid_body.clone(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {alice_ro}")),
+            )
+            .await;
+        assert_eq!(ro_resp.status, StatusCode::UNAUTHORIZED);
+
+        let bob_pub_resp = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    format!("/{pub_did}/info/lfs/objects/verify"),
+                    valid_body.clone(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {bob_pub_rw}")),
+            )
+            .await;
+        assert_eq!(bob_pub_resp.status, StatusCode::FORBIDDEN);
+
+        let bob_priv_resp = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    format!("/{priv_did}/info/lfs/objects/verify"),
+                    valid_body.clone(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {bob_priv_rw}")),
+            )
+            .await;
+        assert_eq!(bob_priv_resp.status, StatusCode::NOT_FOUND);
+
+        let wrong_method = h
+            .service
+            .handle_http(CoreRequest::get(format!(
+                "/{pub_did}/info/lfs/objects/verify"
+            )))
+            .await;
+        assert_eq!(wrong_method.status, StatusCode::METHOD_NOT_ALLOWED);
+
+        // Body size & payload validation.
+        let body_too_large = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    format!("/{pub_did}/info/lfs/objects/verify"),
+                    vec![b' '; 4097],
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {alice_rw}")),
+            )
+            .await;
+        assert_eq!(body_too_large.status, StatusCode::PAYLOAD_TOO_LARGE);
+
+        let bad_oid = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    format!("/{pub_did}/info/lfs/objects/verify"),
+                    serde_json::to_vec(&json!({ "oid": "not-sha256", "size": 10 })).unwrap(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {alice_rw}")),
+            )
+            .await;
+        assert_eq!(bad_oid.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        let huge_declared = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    format!("/{pub_did}/info/lfs/objects/verify"),
+                    serde_json::to_vec(&json!({
+                        "oid": ok_oid,
+                        "size": lfs::DEFAULT_MAX_OBJECT_BYTES + 1,
+                    }))
+                    .unwrap(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {alice_rw}")),
+            )
+            .await;
+        assert_eq!(huge_declared.status, StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Missing in object store -> 404.
+        let missing = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    format!("/{pub_did}/info/lfs/objects/verify"),
+                    valid_body.clone(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {alice_rw}")),
+            )
+            .await;
+        assert_eq!(missing.status, StatusCode::NOT_FOUND);
+
+        // Present with mismatched size -> 422.
+        raw_objects.insert(&ok_key, ok_payload.clone());
+        let size_mismatch = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    format!("/{pub_did}/info/lfs/objects/verify"),
+                    serde_json::to_vec(&json!({ "oid": ok_oid, "size": 41 })).unwrap(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {alice_rw}")),
+            )
+            .await;
+        assert_eq!(size_mismatch.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Over-quota object (120 > 100) -> 507 + deletes unverified R2 object!
+        let over_payload = vec![0xCDu8; 120];
+        let over_digest = Sha256Digest::hash(&over_payload);
+        let over_oid = over_digest.to_hex();
+        let over_key = format!("lfs/{pub_did}/{over_oid}");
+        raw_objects.insert(&over_key, over_payload.clone());
+
+        let over_resp = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    format!("/{pub_did}/info/lfs/objects/verify"),
+                    serde_json::to_vec(&json!({
+                        "oid": over_oid,
+                        "size": over_payload.len(),
+                    }))
+                    .unwrap(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {alice_rw}")),
+            )
+            .await;
+        assert_eq!(over_resp.status, StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(
+            over_resp.header_str(&header::CONTENT_TYPE),
+            Some(lfs::BATCH_MEDIA_TYPE)
+        );
+        assert!(
+            !raw_objects.contains(&over_key),
+            "over-quota verify must delete unverified object from store"
+        );
+        assert!(
+            h.meta
+                .lookup_lfs_objects(&pub_repo, &[over_digest])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Happy path: commits `lfs_objects` + syncs storage bytes.
+        let ok_resp = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    format!("/{pub_did}/info/lfs/objects/verify"),
+                    valid_body.clone(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {alice_rw}")),
+            )
+            .await;
+        assert_eq!(ok_resp.status, StatusCode::OK);
+        assert_eq!(
+            ok_resp.header_str(&header::CONTENT_TYPE),
+            Some(lfs::BATCH_MEDIA_TYPE)
+        );
+        assert_eq!(
+            h.meta
+                .lookup_lfs_objects(&pub_repo, &[ok_digest])
+                .await
+                .unwrap()
+                .get(&ok_digest),
+            Some(&40)
+        );
+        assert_eq!(h.meta.storage_usage(&pub_repo).await.unwrap().lfs_bytes, 40);
+        assert_eq!(
+            h.registry.owner_storage_bytes(&h.alice).await.unwrap(),
+            h.meta.storage_usage(&pub_repo).await.unwrap().total_bytes()
+        );
+
+        // Idempotent retry & recorded size-mismatch check make ZERO R2 heads.
+        counting.reset_heads();
+        let retry_ok = h
+            .service
+            .handle_http(
+                CoreRequest::post(format!("/{pub_did}/info/lfs/objects/verify"), valid_body)
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {alice_rw}")),
+            )
+            .await;
+        assert_eq!(retry_ok.status, StatusCode::OK);
+        assert_eq!(counting.head_count(), 0);
+
+        let retry_bad_size = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    format!("/{pub_did}/info/lfs/objects/verify"),
+                    serde_json::to_vec(&json!({ "oid": ok_oid, "size": 99 })).unwrap(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {alice_rw}")),
+            )
+            .await;
+        assert_eq!(retry_bad_size.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(counting.head_count(), 0);
+    });
+}
+
+#[test]
+fn git_lfs_authoritative_index_zero_head_downloads_and_blocks_unverified() {
+    block_on(async {
+        let captured: Arc<Mutex<Vec<PresignRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured);
+        let raw_objects = Arc::new(MemObjects::new().with_presigner(move |req| {
+            captured_clone.lock().unwrap().push(req.clone());
+            Ok(Some(PresignedUrl {
+                url: Url::parse(&format!("https://r2.example.com/get/{}", req.key)).unwrap(),
+                headers: Vec::new(),
+                expires_at_secs: 1_780_309_900 + req.expires_secs as i64,
+            }))
+        }));
+        let counting = CountingObjectStore::new(Arc::clone(&raw_objects));
+        let h = Harness::with_object_store_and_config(
+            Arc::clone(&raw_objects),
+            Arc::clone(&counting) as Arc<dyn ObjectStore>,
+            |_| {},
+        );
+
+        let repo_did = h.create_repo("lfs-index", false, "lfs-idx-cr").await;
+        let repo_typed = RepoDid::new(&repo_did).unwrap();
+
+        let verified_bytes = b"verified-lfs-content".to_vec();
+        let verified_digest = Sha256Digest::hash(&verified_bytes);
+        let verified_oid = verified_digest.to_hex();
+        raw_objects.insert(
+            format!("lfs/{repo_did}/{verified_oid}"),
+            verified_bytes.clone(),
+        );
+        h.meta
+            .record_lfs_object(&repo_typed, &verified_digest, verified_bytes.len() as u64)
+            .await
+            .unwrap();
+
+        // Present in R2, NOT recorded in `lfs_objects` (abandoned/unverified).
+        let unverified_bytes = b"unverified-r2-blob".to_vec();
+        let unverified_digest = Sha256Digest::hash(&unverified_bytes);
+        let unverified_oid = unverified_digest.to_hex();
+        raw_objects.insert(
+            format!("lfs/{repo_did}/{unverified_oid}"),
+            unverified_bytes.clone(),
+        );
+
+        counting.reset_heads();
+        let dl_batch = h
+            .service
+            .handle_http(CoreRequest::post(
+                format!("/{repo_did}/info/lfs/objects/batch"),
+                serde_json::to_vec(&json!({
+                    "operation": "download",
+                    "objects": [
+                        { "oid": verified_oid, "size": verified_bytes.len() },
+                        { "oid": verified_oid, "size": verified_bytes.len() + 1 },
+                        { "oid": unverified_oid, "size": unverified_bytes.len() }
+                    ],
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert_eq!(dl_batch.status, StatusCode::OK);
+        assert_eq!(
+            counting.head_count(),
+            0,
+            "batch download must rely on lfs_objects with 0 R2 head calls"
+        );
+
+        let dl_json = json_body(&dl_batch);
+        let objs = dl_json["objects"].as_array().unwrap();
+        assert_eq!(objs[0]["authenticated"], true);
+        assert_eq!(
+            objs[0]["actions"]["download"]["expires_in"].as_u64(),
+            Some(900)
+        );
+        assert_eq!(objs[1]["error"]["code"], 422);
+        assert_eq!(objs[2]["error"]["code"], 404);
+
+        {
+            let reqs = captured.lock().unwrap();
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(reqs[0].method, PresignMethod::Get);
+            assert_eq!(reqs[0].expires_secs, 900);
+            assert_eq!(reqs[0].content_length, None);
+            assert_eq!(reqs[0].checksum_sha256_b64, None);
+            assert!(!reqs[0].if_none_match_star);
+        }
+
+        // Direct GET and HEAD block unverified R2 blobs with 0 R2 head calls.
+        let unverified_get = h
+            .service
+            .handle_http(CoreRequest::get(format!(
+                "/{repo_did}/info/lfs/objects/{unverified_oid}"
+            )))
+            .await;
+        assert_eq!(unverified_get.status, StatusCode::NOT_FOUND);
+        let unverified_head = h
+            .service
+            .handle_http(CoreRequest::new(
+                Method::HEAD,
+                format!("/{repo_did}/info/lfs/objects/{unverified_oid}"),
+            ))
+            .await;
+        assert_eq!(unverified_head.status, StatusCode::NOT_FOUND);
+        assert_eq!(counting.head_count(), 0);
+
+        // Verified direct GET succeeds.
+        let verified_get = h
+            .service
+            .handle_http(CoreRequest::get(format!(
+                "/{repo_did}/info/lfs/objects/{verified_oid}"
+            )))
+            .await;
+        assert_eq!(verified_get.status, StatusCode::OK);
+        assert_eq!(
+            h.resolve_body(&verified_get.body).await.as_ref(),
+            verified_bytes.as_slice()
+        );
+    });
+}
+
+#[test]
+fn git_lfs_batch_upload_reconciles_interrupted_presigned_upload() {
+    block_on(async {
+        let raw_objects = Arc::new(MemObjects::new().with_presigner(|req| {
+            Ok(Some(PresignedUrl {
+                url: Url::parse(&format!("https://r2.example.com/put/{}", req.key)).unwrap(),
+                headers: Vec::new(),
+                expires_at_secs: 1_780_309_900 + req.expires_secs as i64,
+            }))
+        }));
+        let counting = CountingObjectStore::new(Arc::clone(&raw_objects));
+        let h = Harness::with_object_store_and_config(
+            Arc::clone(&raw_objects),
+            Arc::clone(&counting) as Arc<dyn ObjectStore>,
+            |cfg| {
+                cfg.storage_quota = StorageQuota {
+                    max_repo_bytes: Some(100),
+                    max_owner_bytes: None,
+                };
+            },
+        );
+
+        let repo_did = h.create_repo("lfs-recover", false, "lfs-rec-cr").await;
+        let repo_typed = RepoDid::new(&repo_did).unwrap();
+        let tok = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            &repo_did,
+            "org.tangled.git.receivePack",
+            "lfs-rec-rw",
+        );
+
+        let ok_bytes = vec![1u8; 40];
+        let ok_digest = Sha256Digest::hash(&ok_bytes);
+        let ok_oid = ok_digest.to_hex();
+        raw_objects.insert(format!("lfs/{repo_did}/{ok_oid}"), ok_bytes);
+
+        let over_bytes = vec![2u8; 120];
+        let over_digest = Sha256Digest::hash(&over_bytes);
+        let over_oid = over_digest.to_hex();
+        let over_key = format!("lfs/{repo_did}/{over_oid}");
+        raw_objects.insert(&over_key, over_bytes);
+
+        let stale_bytes = vec![3u8; 10];
+        let corrupt_digest = Sha256Digest::hash(&[3u8; 30]);
+        let corrupt_oid = corrupt_digest.to_hex();
+        let corrupt_key = format!("lfs/{repo_did}/{corrupt_oid}");
+        raw_objects.insert(&corrupt_key, stale_bytes);
+
+        let resp = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    format!("/{repo_did}/info/lfs/objects/batch"),
+                    serde_json::to_vec(&json!({
+                        "operation": "upload",
+                        "objects": [
+                            { "oid": ok_oid, "size": 40 },
+                            { "oid": over_oid, "size": 120 },
+                            { "oid": corrupt_oid, "size": 30 }
+                        ],
+                    }))
+                    .unwrap(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {tok}")),
+            )
+            .await;
+        assert_eq!(resp.status, StatusCode::OK);
+        let body = json_body(&resp);
+        let objs = body["objects"].as_array().unwrap();
+
+        // 1. Interrupted upload with matching size reconciled & actions
+        //    omitted.
+        assert_eq!(objs[0]["authenticated"], true);
+        assert!(objs[0].get("actions").is_none());
+        assert_eq!(
+            h.meta
+                .lookup_lfs_objects(&repo_typed, &[ok_digest])
+                .await
+                .unwrap()
+                .get(&ok_digest),
+            Some(&40)
+        );
+
+        // 2. Interrupted upload exceeding quota -> 507 + R2 object cleaned up.
+        assert_eq!(objs[1]["error"]["code"], 507);
+        assert!(!raw_objects.contains(&over_key));
+
+        // 3. Stale mismatched R2 blob deleted and fresh upload+verify issued.
+        assert!(!raw_objects.contains(&corrupt_key));
+        assert!(objs[2]["actions"]["upload"]["href"].as_str().is_some());
+        assert!(objs[2]["actions"]["verify"]["href"].as_str().is_some());
+
+        // Subsequent retry for reconciled object hits `lfs_objects` with 0
+        // heads.
+        counting.reset_heads();
+        let retry = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    format!("/{repo_did}/info/lfs/objects/batch"),
+                    serde_json::to_vec(&json!({
+                        "operation": "upload",
+                        "objects": [{ "oid": ok_oid, "size": 40 }],
+                    }))
+                    .unwrap(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {tok}")),
+            )
+            .await;
+        assert_eq!(retry.status, StatusCode::OK);
+        assert!(json_body(&retry)["objects"][0].get("actions").is_none());
+        assert_eq!(counting.head_count(), 0);
+    });
+}
+
+#[test]
+fn git_lfs_orphan_gc_sweeps_unverified_and_unreferenced_objects_in_compaction() {
+    block_on(async {
+        let h = Harness::new();
+        let repo_did_str = h.create_repo("lfs-gc", false, "lfs-gc-cr").await;
+        let repo_did = RepoDid::new(&repo_did_str).unwrap();
+        let tok = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            &repo_did_str,
+            "org.tangled.git.receivePack",
+            "lfs-gc-rw",
+        );
+
+        // 1. sweep_unverified_lfs respects 1h grace & preserves verified
+        //    objects.
+        let verified_old_bytes = b"verified-old-object".to_vec();
+        let verified_old_digest = Sha256Digest::hash(&verified_old_bytes);
+        let verified_old_oid = verified_old_digest.to_hex();
+        let verified_old_key = format!("lfs/{repo_did_str}/{verified_old_oid}");
+        h.objects.insert_with_last_modified(
+            &verified_old_key,
+            verified_old_bytes.clone(),
+            Some(h.now_secs - lfs::LFS_UNVERIFIED_GRACE_SECS - 100),
+        );
+        h.meta
+            .record_lfs_object(
+                &repo_did,
+                &verified_old_digest,
+                verified_old_bytes.len() as u64,
+            )
+            .await
+            .unwrap();
+
+        let fresh_unverified_oid = Sha256Digest::hash(b"fresh-unverified").to_hex();
+        let fresh_unverified_key = format!("lfs/{repo_did_str}/{fresh_unverified_oid}");
+        h.objects.insert_with_last_modified(
+            &fresh_unverified_key,
+            b"fresh".as_slice(),
+            Some(h.now_secs - lfs::LFS_UNVERIFIED_GRACE_SECS + 10),
+        );
+
+        let stale_unverified_oid = Sha256Digest::hash(b"stale-unverified").to_hex();
+        let stale_unverified_key = format!("lfs/{repo_did_str}/{stale_unverified_oid}");
+        h.objects.insert_with_last_modified(
+            &stale_unverified_key,
+            b"stale".as_slice(),
+            Some(h.now_secs - lfs::LFS_UNVERIFIED_GRACE_SECS),
+        );
+
+        let no_ts_unverified_oid = Sha256Digest::hash(b"no-ts-unverified").to_hex();
+        let no_ts_unverified_key = format!("lfs/{repo_did_str}/{no_ts_unverified_oid}");
+        h.objects
+            .insert_with_last_modified(&no_ts_unverified_key, b"nots".as_slice(), None);
+
+        let swept_unverified = h.service.sweep_unverified_lfs(&repo_did).await.unwrap();
+        assert_eq!(
+            swept_unverified,
+            LfsSweepOutcome {
+                deleted: 1,
+                next_due_at: Some(UnixSeconds::new(h.now_secs + 10)),
+            }
+        );
+        assert!(!h.objects.contains(&stale_unverified_key));
+        assert!(h.objects.contains(&verified_old_key));
+        assert!(h.objects.contains(&fresh_unverified_key));
+        assert!(h.objects.contains(&no_ts_unverified_key));
+
+        // 2. sweep_unreferenced_lfs & run_compaction integration:
+        //    - live_main_oid referenced on refs/heads/main
+        //    - live_keep_oid referenced on refs/tngl/keep/patch-lfs
+        //    - verified_old_oid unreferenced (>= 24h after clock advance ->
+        //      GC'd)
+        //    - fresh_orphan_oid unreferenced (< 24h -> preserved)
+        let live_main_bytes = b"live-main-lfs-binary".to_vec();
+        let live_main_digest = Sha256Digest::hash(&live_main_bytes);
+        let live_main_oid = live_main_digest.to_hex();
+
+        let live_keep_bytes = b"live-keep-lfs-binary".to_vec();
+        let live_keep_digest = Sha256Digest::hash(&live_keep_bytes);
+        let live_keep_oid = live_keep_digest.to_hex();
+
+        for (oid, bytes) in [
+            (&live_main_oid, &live_main_bytes),
+            (&live_keep_oid, &live_keep_bytes),
+        ] {
+            let put = h
+                .service
+                .handle_http(
+                    CoreRequest::put(
+                        format!("/{repo_did_str}/info/lfs/objects/{oid}"),
+                        bytes.clone(),
+                    )
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {tok}"))
+                    .with_header(header::CONTENT_LENGTH, &bytes.len().to_string()),
+                )
+                .await;
+            assert_eq!(put.status, StatusCode::OK);
+        }
+
+        // Push main commit with a Git LFS pointer to `live_main_oid` AND a
+        // large non-pointer blob (> 1024 bytes).
+        let main_pointer = format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{live_main_oid}\nsize {}\n",
+            live_main_bytes.len()
+        );
+        let big_blob = vec![b'X'; 2048];
+        let ptr_oid = compute_object_oid(
+            ObjectFormat::Sha1,
+            ObjectKind::Blob,
+            main_pointer.as_bytes(),
+        );
+        let big_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, &big_blob);
+        let tree_bytes = make_tree(&[
+            ("100644", "asset.bin", ptr_oid),
+            ("100644", "large.txt", big_oid),
+        ]);
+        let tree_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tree, &tree_bytes);
+        let commit_bytes = make_commit(tree_oid, &[], h.now_secs, "add lfs asset\n");
+        let commit_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, &commit_bytes);
+        let (main_pack, _) = write_pack_from_objects(
+            ObjectFormat::Sha1,
+            &[
+                (ObjectKind::Blob, main_pointer.as_bytes()),
+                (ObjectKind::Blob, &big_blob),
+                (ObjectKind::Tree, &tree_bytes),
+                (ObjectKind::Commit, &commit_bytes),
+            ],
+        );
+        assert_eq!(
+            h.push_pack(
+                &repo_did_str,
+                Oid::null(ObjectFormat::Sha1),
+                commit_oid,
+                "refs/heads/main",
+                "report-status",
+                &main_pack,
+                "lfs-gc-push-main",
+            )
+            .await
+            .status,
+            StatusCode::OK
+        );
+
+        // Pin `live_keep_oid` under `refs/tngl/keep/patch-lfs`.
+        let keep_pointer = format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{live_keep_oid}\nsize {}\n",
+            live_keep_bytes.len()
+        );
+        let (keep_commit, keep_pack) =
+            make_single_file_commit("keep.bin", keep_pointer.as_bytes(), "keep lfs");
+        let keep_ingested = prusik_git::ingest_pack(
+            &keep_pack,
+            "keep-lfs-l0",
+            ObjectFormat::Sha1,
+            h.service.config().pack_limits,
+            None,
+            &[keep_commit],
+        )
+        .await
+        .unwrap();
+        h.meta
+            .commit_push(
+                &repo_did,
+                PushCommitTx {
+                    ref_updates: vec![prusik_ports::RefUpdate {
+                        name: RefName::new("refs/tngl/keep/patch-lfs").unwrap(),
+                        transition: RefTransition::Create { new: keep_commit },
+                    }],
+                    new_default_branch: None,
+                    pack: Some(PackMeta {
+                        pack_id: "keep-lfs-l0".into(),
+                        level: 0,
+                        byte_size: keep_pack.len() as u64,
+                        object_count: keep_ingested.object_count,
+                        inline_bytes: Some(keep_pack),
+                        state: PackState::Active,
+                        created_at_secs: h.now_secs,
+                    }),
+                    objects: keep_ingested.objects,
+                    commits: keep_ingested.commits,
+                    record_writes: Vec::new(),
+                    at_commit: None,
+                    outbox: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Advance just shy of 24h: nothing is eligible for unreferenced GC yet,
+        // and `next_due_at` reports the exact eligibility timestamp.
+        h.clock.advance_secs((lfs::LFS_GC_GRACE_SECS - 1) as u64);
+        assert_eq!(
+            h.service.sweep_unreferenced_lfs(&repo_did).await.unwrap(),
+            LfsSweepOutcome {
+                deleted: 0,
+                next_due_at: Some(UnixSeconds::new(h.now_secs + lfs::LFS_GC_GRACE_SECS)),
+            }
+        );
+        assert!(h.objects.contains(&verified_old_key));
+
+        // Record a fresh unreferenced object at t = 24h - 1s.
+        let fresh_orphan_bytes = b"fresh-orphan-under-grace".to_vec();
+        let fresh_orphan_digest = Sha256Digest::hash(&fresh_orphan_bytes);
+        let fresh_orphan_oid = fresh_orphan_digest.to_hex();
+        let fresh_orphan_key = format!("lfs/{repo_did_str}/{fresh_orphan_oid}");
+        h.objects
+            .insert(&fresh_orphan_key, fresh_orphan_bytes.clone());
+        h.meta
+            .record_lfs_object(
+                &repo_did,
+                &fresh_orphan_digest,
+                fresh_orphan_bytes.len() as u64,
+            )
+            .await
+            .unwrap();
+
+        // Advance 1 more second -> original objects cross 24h grace, while
+        // `fresh_orphan` is 1s old. Also `fresh_unverified_key` is now > 1h
+        // old!
+        h.clock.advance_secs(1);
+
+        // `run_compaction` automatically runs both `sweep_unverified_lfs` and
+        // `sweep_unreferenced_lfs` best-effort and updates storage usage!
+        let summary = h.service.run_compaction(&repo_did).await.unwrap();
+        assert!(summary.new_pack_id.is_some());
+
+        // Stale unverified object swept during compaction:
+        assert!(!h.objects.contains(&fresh_unverified_key));
+        // Old unreferenced LFS object swept from both R2 and `lfs_objects`:
+        assert!(!h.objects.contains(&verified_old_key));
+        assert!(
+            h.meta
+                .lookup_lfs_objects(&repo_did, &[verified_old_digest])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Live main, live keep-ref, and fresh (< 24h) unreferenced objects all
+        // survived!
+        for (digest, oid) in [
+            (live_main_digest, &live_main_oid),
+            (live_keep_digest, &live_keep_oid),
+            (fresh_orphan_digest, &fresh_orphan_oid),
+        ] {
+            assert!(
+                h.objects.contains(&format!("lfs/{repo_did_str}/{oid}")),
+                "expected {oid} to survive GC"
+            );
+            assert!(
+                h.meta
+                    .lookup_lfs_objects(&repo_did, &[digest])
+                    .await
+                    .unwrap()
+                    .contains_key(&digest)
+            );
+        }
+
+        let usage = h.meta.storage_usage(&repo_did).await.unwrap();
+        let expected_lfs_bytes =
+            (live_main_bytes.len() + live_keep_bytes.len() + fresh_orphan_bytes.len()) as u64;
+        assert_eq!(usage.lfs_bytes, expected_lfs_bytes);
+        assert_eq!(
+            h.registry.owner_storage_bytes(&h.alice).await.unwrap(),
+            usage.total_bytes()
+        );
+    });
+}
+
+#[test]
+fn git_lfs_presigned_verify_capability_token_roundtrip_and_rejections() {
+    block_on(async {
+        let objects = Arc::new(MemObjects::new().with_presigner(|req| {
+            Ok(Some(PresignedUrl {
+                url: Url::parse(&format!("https://r2.example.com/put/{}", req.key)).unwrap(),
+                headers: Vec::new(),
+                expires_at_secs: 1_780_309_900 + req.expires_secs as i64,
+            }))
+        }));
+        let h = Harness::with_objects_and_config(Arc::clone(&objects), |_| {});
+        let repo_a = h.create_repo("verify-cap-a", true, "vcap-cr-a").await;
+        let repo_b = h.create_repo("verify-cap-b", false, "vcap-cr-b").await;
+        let repo_a_did = RepoDid::new(&repo_a).unwrap();
+
+        let alice_tok = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            &repo_a,
+            "org.tangled.git.receivePack",
+            "vcap-batch-a",
+        );
+
+        let payload = b"git-lfs-real-client-presigned-payload".to_vec();
+        let digest = Sha256Digest::hash(&payload);
+        let oid = digest.to_hex();
+        let other_oid = Sha256Digest::hash(b"some-other-object").to_hex();
+
+        let batch_resp = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    format!("/{repo_a}/info/lfs/objects/batch"),
+                    serde_json::to_vec(&json!({
+                        "operation": "upload",
+                        "objects": [{ "oid": oid, "size": payload.len() }],
+                    }))
+                    .unwrap(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {alice_tok}")),
+            )
+            .await;
+        assert_eq!(batch_resp.status, StatusCode::OK);
+        let batch_json = json_body(&batch_resp);
+        assert_eq!(batch_json["objects"][0]["authenticated"], true);
+        let verify_action = &batch_json["objects"][0]["actions"]["verify"];
+        assert_eq!(
+            verify_action["href"].as_str(),
+            Some(format!("https://knot.example.com/{repo_a}/info/lfs/objects/verify").as_str())
+        );
+        assert_eq!(
+            verify_action["expires_in"].as_u64(),
+            Some(lfs::VERIFY_TOKEN_EXPIRES_SECS)
+        );
+        let verify_auth = verify_action["header"]["Authorization"]
+            .as_str()
+            .expect("verify action must carry PrusikLfsVerify Authorization header")
+            .to_owned();
+        assert!(verify_auth.starts_with("PrusikLfsVerify "));
+
+        // Validate compact wire token payload structure.
+        let token_body = verify_auth.strip_prefix("PrusikLfsVerify ").unwrap();
+        let (payload_b64, sig_b64) = token_body.split_once('.').unwrap();
+        let decoded_payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(payload_b64)
+            .unwrap();
+        let claims_json: Value = serde_json::from_slice(&decoded_payload).unwrap();
+        assert_eq!(
+            claims_json,
+            json!({
+                "r": repo_a,
+                "o": oid,
+                "s": payload.len(),
+                "e": h.now_secs + lfs::VERIFY_TOKEN_EXPIRES_SECS as i64,
+            })
+        );
+
+        // Simulate client PUT to R2 directly.
+        objects.insert(format!("lfs/{repo_a}/{oid}"), payload.clone());
+        objects.insert(format!("lfs/{repo_b}/{oid}"), payload.clone());
+        let valid_body = serde_json::to_vec(&json!({
+            "oid": oid,
+            "size": payload.len(),
+        }))
+        .unwrap();
+
+        // 1. Tampered signature -> 401.
+        let mut sig_chars: Vec<char> = sig_b64.chars().collect();
+        sig_chars[0] = if sig_chars[0] == 'A' { 'B' } else { 'A' };
+        let tampered_sig = format!(
+            "PrusikLfsVerify {payload_b64}.{}",
+            sig_chars.into_iter().collect::<String>()
+        );
+        let resp_tampered_sig = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    format!("/{repo_a}/info/lfs/objects/verify"),
+                    valid_body.clone(),
+                )
+                .with_header(header::AUTHORIZATION, &tampered_sig),
+            )
+            .await;
+        assert_eq!(resp_tampered_sig.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            resp_tampered_sig.header_str(&header::WWW_AUTHENTICATE),
+            Some("Basic realm=\"knot\"")
+        );
+
+        // 2. Tampered payload -> 401.
+        let forged_payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({
+                "r": repo_b,
+                "o": oid,
+                "s": payload.len(),
+                "e": h.now_secs + 1800,
+            }))
+            .unwrap(),
+        );
+        let resp_tampered_payload = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    format!("/{repo_b}/info/lfs/objects/verify"),
+                    valid_body.clone(),
+                )
+                .with_header(
+                    header::AUTHORIZATION,
+                    &format!("PrusikLfsVerify {forged_payload}.{sig_b64}"),
+                ),
+            )
+            .await;
+        assert_eq!(resp_tampered_payload.status, StatusCode::UNAUTHORIZED);
+
+        // 3. Malformed PrusikLfsVerify headers -> 401.
+        for bad_hdr in [
+            "PrusikLfsVerify not-two-parts",
+            "PrusikLfsVerify a.b.c",
+            "PrusikLfsVerify .sig",
+        ] {
+            let resp = h
+                .service
+                .handle_http(
+                    CoreRequest::post(
+                        format!("/{repo_a}/info/lfs/objects/verify"),
+                        valid_body.clone(),
+                    )
+                    .with_header(header::AUTHORIZATION, bad_hdr),
+                )
+                .await;
+            assert_eq!(resp.status, StatusCode::UNAUTHORIZED, "hdr: {bad_hdr}");
+        }
+
+        // 4. Wrong OID in body -> 401.
+        let resp_wrong_oid = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    format!("/{repo_a}/info/lfs/objects/verify"),
+                    serde_json::to_vec(&json!({
+                        "oid": other_oid,
+                        "size": payload.len(),
+                    }))
+                    .unwrap(),
+                )
+                .with_header(header::AUTHORIZATION, &verify_auth),
+            )
+            .await;
+        assert_eq!(resp_wrong_oid.status, StatusCode::UNAUTHORIZED);
+
+        // 5. Wrong size in body -> 401.
+        let resp_wrong_size = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    format!("/{repo_a}/info/lfs/objects/verify"),
+                    serde_json::to_vec(&json!({
+                        "oid": oid,
+                        "size": payload.len() + 1,
+                    }))
+                    .unwrap(),
+                )
+                .with_header(header::AUTHORIZATION, &verify_auth),
+            )
+            .await;
+        assert_eq!(resp_wrong_size.status, StatusCode::UNAUTHORIZED);
+
+        // 6. Wrong repo DID (replaying repo_a token against repo_b) -> 401.
+        let resp_wrong_repo = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    format!("/{repo_b}/info/lfs/objects/verify"),
+                    valid_body.clone(),
+                )
+                .with_header(header::AUTHORIZATION, &verify_auth),
+            )
+            .await;
+        assert_eq!(resp_wrong_repo.status, StatusCode::UNAUTHORIZED);
+
+        // 7. In-process SSH ignores raw HTTP PrusikLfsVerify header when actor
+        //    is None -> 401.
+        let resp_ssh_anon = h
+            .service
+            .handle_ssh_transfer(
+                None,
+                CoreRequest::post(
+                    format!("/{repo_a}/info/lfs/objects/verify"),
+                    valid_body.clone(),
+                )
+                .with_header(header::AUTHORIZATION, &verify_auth),
+            )
+            .await;
+        assert_eq!(resp_ssh_anon.status, StatusCode::UNAUTHORIZED);
+
+        // Still unrecorded after all rejected attempts.
+        assert!(
+            h.meta
+                .lookup_lfs_objects(&repo_a_did, &[digest])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // 8. Private-repo masking remains intact for missing auth (401) and
+        //    stranger Bearer JWT (404).
+        let anon_priv = h
+            .service
+            .handle_http(CoreRequest::post(
+                format!("/{repo_a}/info/lfs/objects/verify"),
+                valid_body.clone(),
+            ))
+            .await;
+        assert_eq!(anon_priv.status, StatusCode::UNAUTHORIZED);
+        let bob_tok = h.jwt(
+            &h.bob_signer,
+            &h.bob,
+            &repo_a,
+            "org.tangled.git.receivePack",
+            "vcap-bob-priv",
+        );
+        let stranger_priv = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    format!("/{repo_a}/info/lfs/objects/verify"),
+                    valid_body.clone(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {bob_tok}")),
+            )
+            .await;
+        assert_eq!(stranger_priv.status, StatusCode::NOT_FOUND);
+
+        // 9. Real `git-lfs` CLI flow: advance past 15m presign TTL (to +900s)
+        //    and POST verify with ONLY `actions.verify.header["Authorization"]`
+        //    -> 200 OK and object committed!
+        h.clock.advance_secs(lfs::DEFAULT_PRESIGN_EXPIRES_SECS);
+        let ok_resp = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    format!("/{repo_a}/info/lfs/objects/verify"),
+                    valid_body.clone(),
+                )
+                .with_header(header::AUTHORIZATION, &verify_auth),
+            )
+            .await;
+        assert_eq!(ok_resp.status, StatusCode::OK);
+        assert_eq!(ok_resp.header_str(&header::CACHE_CONTROL), Some("no-store"));
+        assert_eq!(
+            h.meta
+                .lookup_lfs_objects(&repo_a_did, &[digest])
+                .await
+                .unwrap()
+                .get(&digest),
+            Some(&(payload.len() as u64))
+        );
+
+        // 10. Exact expiry boundary (`now == exp`) still accepted (200), `now
+        //     == exp + 1` rejected (401).
+        h.clock
+            .advance_secs(lfs::VERIFY_TOKEN_EXPIRES_SECS - lfs::DEFAULT_PRESIGN_EXPIRES_SECS);
+        let boundary_ok = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    format!("/{repo_a}/info/lfs/objects/verify"),
+                    valid_body.clone(),
+                )
+                .with_header(header::AUTHORIZATION, &verify_auth),
+            )
+            .await;
+        assert_eq!(boundary_ok.status, StatusCode::OK);
+
+        h.clock.advance_secs(1);
+        let expired_resp = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    format!("/{repo_a}/info/lfs/objects/verify"),
+                    valid_body.clone(),
+                )
+                .with_header(header::AUTHORIZATION, &verify_auth),
+            )
+            .await;
+        assert_eq!(expired_resp.status, StatusCode::UNAUTHORIZED);
+
+        // 11. Owner/name route (`/{owner}/{name}/...`) mints verify token bound
+        //     to canonical repo DID and verifies cleanly via owner/name path.
+        let named_payload = b"named-route-lfs-verify-payload".to_vec();
+        let named_digest = Sha256Digest::hash(&named_payload);
+        let named_oid = named_digest.to_hex();
+        let knot_tok = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            h.service.knot_id().as_str(),
+            "org.tangled.git.receivePack",
+            "vcap-named-batch",
+        );
+        let named_batch = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    format!("/{}/verify-cap-a.git/info/lfs/objects/batch", h.alice),
+                    serde_json::to_vec(&json!({
+                        "operation": "upload",
+                        "objects": [{ "oid": named_oid, "size": named_payload.len() }],
+                    }))
+                    .unwrap(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {knot_tok}")),
+            )
+            .await;
+        assert_eq!(named_batch.status, StatusCode::OK);
+        let named_verify = &json_body(&named_batch)["objects"][0]["actions"]["verify"];
+        assert_eq!(
+            named_verify["href"].as_str(),
+            Some(
+                format!(
+                    "https://knot.example.com/{}/verify-cap-a.git/info/lfs/objects/verify",
+                    h.alice
+                )
+                .as_str()
+            )
+        );
+        let named_auth = named_verify["header"]["Authorization"].as_str().unwrap();
+        objects.insert(format!("lfs/{repo_a}/{named_oid}"), named_payload.clone());
+
+        let named_ok = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    format!("/{}/verify-cap-a.git/info/lfs/objects/verify", h.alice),
+                    serde_json::to_vec(&json!({
+                        "oid": named_oid,
+                        "size": named_payload.len(),
+                    }))
+                    .unwrap(),
+                )
+                .with_header(header::AUTHORIZATION, named_auth),
+            )
+            .await;
+        assert_eq!(named_ok.status, StatusCode::OK);
+        assert_eq!(
+            h.meta
+                .lookup_lfs_objects(&repo_a_did, &[named_digest])
+                .await
+                .unwrap()
+                .get(&named_digest),
+            Some(&(named_payload.len() as u64))
+        );
+    });
+}
+
+#[test]
+fn git_lfs_sweep_outcomes_report_exact_next_due_at_and_truncation() {
+    block_on(async {
+        let h = Harness::new();
+        let repo_did_str = h.create_repo("lfs-sweep-due", false, "lfs-due-cr").await;
+        let repo_did = RepoDid::new(&repo_did_str).unwrap();
+
+        // 1. Empty repo returns zero deleted and `next_due_at: None` for both
+        //    sweeps.
+        assert_eq!(
+            h.service.sweep_unverified_lfs(&repo_did).await.unwrap(),
+            LfsSweepOutcome {
+                deleted: 0,
+                next_due_at: None,
+            }
+        );
+        assert_eq!(
+            h.service.sweep_unreferenced_lfs(&repo_did).await.unwrap(),
+            LfsSweepOutcome {
+                deleted: 0,
+                next_due_at: None,
+            }
+        );
+
+        // 2. sweep_unverified_lfs folds earliest eligibility timestamp across
+        //    multiple fresh blobs and clears `next_due_at` once none remain.
+        let t0 = h.clock.now_unix_seconds();
+        let ts_stale = t0 - lfs::LFS_UNVERIFIED_GRACE_SECS;
+        let ts_earlier = t0 - 500;
+        let ts_later = t0 - 100;
+
+        let stale_key = format!(
+            "lfs/{repo_did_str}/{}",
+            Sha256Digest::hash(b"due-stale").to_hex()
+        );
+        let earlier_key = format!(
+            "lfs/{repo_did_str}/{}",
+            Sha256Digest::hash(b"due-earlier").to_hex()
+        );
+        let later_key = format!(
+            "lfs/{repo_did_str}/{}",
+            Sha256Digest::hash(b"due-later").to_hex()
+        );
+        h.objects
+            .insert_with_last_modified(&stale_key, b"s".as_slice(), Some(ts_stale));
+        h.objects
+            .insert_with_last_modified(&earlier_key, b"e".as_slice(), Some(ts_earlier));
+        h.objects
+            .insert_with_last_modified(&later_key, b"l".as_slice(), Some(ts_later));
+
+        let pass1 = h.service.sweep_unverified_lfs(&repo_did).await.unwrap();
+        assert_eq!(
+            pass1,
+            LfsSweepOutcome {
+                deleted: 1,
+                next_due_at: Some(UnixSeconds::new(
+                    ts_earlier + lfs::LFS_UNVERIFIED_GRACE_SECS
+                )),
+            }
+        );
+
+        // Advance to exact eligibility of `earlier_key`.
+        h.clock.advance_secs(
+            (ts_earlier + lfs::LFS_UNVERIFIED_GRACE_SECS - h.clock.now_unix_seconds()) as u64,
+        );
+        let pass2 = h.service.sweep_unverified_lfs(&repo_did).await.unwrap();
+        assert_eq!(
+            pass2,
+            LfsSweepOutcome {
+                deleted: 1,
+                next_due_at: Some(UnixSeconds::new(ts_later + lfs::LFS_UNVERIFIED_GRACE_SECS)),
+            }
+        );
+
+        // Advance to exact eligibility of `later_key` -> nothing remains under
+        // grace.
+        h.clock.advance_secs(
+            (ts_later + lfs::LFS_UNVERIFIED_GRACE_SECS - h.clock.now_unix_seconds()) as u64,
+        );
+        let pass3 = h.service.sweep_unverified_lfs(&repo_did).await.unwrap();
+        assert_eq!(
+            pass3,
+            LfsSweepOutcome {
+                deleted: 1,
+                next_due_at: None,
+            }
+        );
+
+        // 3. Per-pass deletion cap (512): 515 stale unverified objects truncate
+        //    at 512 with `next_due_at = now + 60`, then finish cleanly with
+        //    `next_due_at = None`.
+        let cap_now = h.clock.now_unix_seconds();
+        for i in 0u32..515 {
+            let oid = Sha256Digest::hash(format!("cap-stale-{i}").as_bytes()).to_hex();
+            h.objects.insert_with_last_modified(
+                format!("lfs/{repo_did_str}/{oid}"),
+                b"x".as_slice(),
+                Some(cap_now - lfs::LFS_UNVERIFIED_GRACE_SECS - 1),
+            );
+        }
+        let capped = h.service.sweep_unverified_lfs(&repo_did).await.unwrap();
+        assert_eq!(
+            capped,
+            LfsSweepOutcome {
+                deleted: 512,
+                next_due_at: Some(UnixSeconds::new(cap_now + 60)),
+            }
+        );
+        let drained = h.service.sweep_unverified_lfs(&repo_did).await.unwrap();
+        assert_eq!(
+            drained,
+            LfsSweepOutcome {
+                deleted: 3,
+                next_due_at: None,
+            }
+        );
+
+        // 4. sweep_unreferenced_lfs returns exact `next_due_at` when fresh
+        //    objects exist (with 0 Git reads if none eligible) and clears
+        //    `next_due_at` once all objects cross grace.
+        let gc_t0 = h.clock.now_unix_seconds();
+        let d_first = Sha256Digest::hash(b"gc-first");
+        let d_second = Sha256Digest::hash(b"gc-second");
+        let d_ref = Sha256Digest::hash(b"gc-referenced");
+
+        h.objects.insert(
+            format!("lfs/{repo_did_str}/{}", d_first.to_hex()),
+            b"first".as_slice(),
+        );
+        h.meta
+            .record_lfs_object(&repo_did, &d_first, 5)
+            .await
+            .unwrap();
+
+        h.objects.insert(
+            format!("lfs/{repo_did_str}/{}", d_ref.to_hex()),
+            b"ref".as_slice(),
+        );
+        h.meta
+            .record_lfs_object(&repo_did, &d_ref, 3)
+            .await
+            .unwrap();
+
+        // Push a commit referencing `d_ref`.
+        let pointer = format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 3\n",
+            d_ref.to_hex()
+        );
+        let (c_ref, pack_ref) =
+            make_single_file_commit("ref.bin", pointer.as_bytes(), "pin ref lfs");
+        assert_eq!(
+            h.push_pack(
+                &repo_did_str,
+                Oid::null(ObjectFormat::Sha1),
+                c_ref,
+                "refs/heads/main",
+                "report-status",
+                &pack_ref,
+                "lfs-due-push",
+            )
+            .await
+            .status,
+            StatusCode::OK
+        );
+
+        h.clock.advance_secs(120);
+        let gc_t1 = h.clock.now_unix_seconds();
+        assert_eq!(gc_t1, gc_t0 + 120);
+        h.objects.insert(
+            format!("lfs/{repo_did_str}/{}", d_second.to_hex()),
+            b"second".as_slice(),
+        );
+        h.meta
+            .record_lfs_object(&repo_did, &d_second, 6)
+            .await
+            .unwrap();
+
+        // Before `gc_t0 + 24h`: 0 eligible, `next_due_at = gc_t0 + 24h`.
+        h.clock.advance_secs(80);
+        assert_eq!(
+            h.service.sweep_unreferenced_lfs(&repo_did).await.unwrap(),
+            LfsSweepOutcome {
+                deleted: 0,
+                next_due_at: Some(UnixSeconds::new(gc_t0 + lfs::LFS_GC_GRACE_SECS)),
+            }
+        );
+
+        // At `gc_t0 + 24h`: `d_first` is deleted, `d_ref` survives, and
+        // `d_second` still has 120s of grace -> `next_due_at = gc_t1 + 24h`.
+        h.clock
+            .advance_secs((gc_t0 + lfs::LFS_GC_GRACE_SECS - h.clock.now_unix_seconds()) as u64);
+        assert_eq!(
+            h.service.sweep_unreferenced_lfs(&repo_did).await.unwrap(),
+            LfsSweepOutcome {
+                deleted: 1,
+                next_due_at: Some(UnixSeconds::new(gc_t1 + lfs::LFS_GC_GRACE_SECS)),
+            }
+        );
+
+        // Before `gc_t1 + 24h`: `d_ref` is eligible (and referenced -> 0
+        // deleted), while `d_second` is still under grace -> preserves
+        // `next_due_at = gc_t1 + 24h`.
+        assert_eq!(
+            h.service.sweep_unreferenced_lfs(&repo_did).await.unwrap(),
+            LfsSweepOutcome {
+                deleted: 0,
+                next_due_at: Some(UnixSeconds::new(gc_t1 + lfs::LFS_GC_GRACE_SECS)),
+            }
+        );
+
+        // At `gc_t1 + 24h`: `d_second` is deleted, only referenced `d_ref`
+        // (past grace) remains -> `next_due_at: None`.
+        h.clock
+            .advance_secs((gc_t1 + lfs::LFS_GC_GRACE_SECS - h.clock.now_unix_seconds()) as u64);
+        assert_eq!(
+            h.service.sweep_unreferenced_lfs(&repo_did).await.unwrap(),
+            LfsSweepOutcome {
+                deleted: 1,
+                next_due_at: None,
+            }
+        );
+
+        // Subsequent sweep with only old referenced object -> `deleted: 0,
+        // next_due_at: None`.
+        assert_eq!(
+            h.service.sweep_unreferenced_lfs(&repo_did).await.unwrap(),
+            LfsSweepOutcome {
+                deleted: 0,
+                next_due_at: None,
+            }
+        );
     });
 }

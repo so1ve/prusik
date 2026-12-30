@@ -193,6 +193,15 @@ impl Harness {
         objects: Arc<MemObjects>,
         configure: impl FnOnce(&mut KnotConfig),
     ) -> Self {
+        let store = Arc::clone(&objects) as Arc<dyn ObjectStore>;
+        Self::with_object_store_and_config(objects, store, configure)
+    }
+
+    pub(super) fn with_object_store_and_config(
+        objects: Arc<MemObjects>,
+        object_store: Arc<dyn ObjectStore>,
+        configure: impl FnOnce(&mut KnotConfig),
+    ) -> Self {
         let alice = AccountDid::new("did:plc:aliceuser1234567890abcd").unwrap();
         let alice_signer = K256Signer::from_slice(&[11u8; 32]).unwrap();
         let bob = AccountDid::new("did:plc:bobuser1234567890abcdef").unwrap();
@@ -236,7 +245,7 @@ impl Harness {
         let service = KnotService::new(
             config,
             KnotPorts {
-                objects: Arc::clone(&objects) as Arc<dyn ObjectStore>,
+                objects: object_store,
                 meta: Arc::clone(&meta) as Arc<dyn RepoMetaStore>,
                 registry: Arc::clone(&registry) as Arc<dyn RegistryStore>,
                 firehose: Arc::clone(&firehose) as Arc<dyn FirehoseHub>,

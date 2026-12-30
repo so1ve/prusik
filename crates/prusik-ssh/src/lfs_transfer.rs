@@ -8,11 +8,11 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
-use http::{HeaderMap, HeaderName, HeaderValue, Method, header};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use prusik_core::lfs::{
     BATCH_MEDIA_TYPE, BatchAction, BatchObject, BatchOperation, BatchRef, BatchRequest,
-    BatchResponse, DEFAULT_MAX_OBJECT_BYTES, HASH_ALGO_SHA256, HashAlgo, LfsOid, MAX_BATCH_OBJECTS,
-    TransferAdapter,
+    BatchResponse, DEFAULT_MAX_OBJECT_BYTES, HASH_ALGO_SHA256, HashAlgo, LfsOid, LfsVerifyRequest,
+    MAX_BATCH_OBJECTS, TransferAdapter,
 };
 use prusik_git::{DELIM_PKT, FLUSH_PKT, MAX_PKT_DATA};
 use prusik_ports::{ByteStream, PortError};
@@ -50,6 +50,7 @@ enum SessionFlow {
 struct PlannedObject {
     size: u64,
     action: Option<BatchAction>,
+    verify: Option<BatchAction>,
 }
 
 /// Runs a pure SSH `git-lfs-transfer` v1 session until `quit` or client EOF.
@@ -270,6 +271,73 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
         Ok(Ok(parsed))
     }
 
+    async fn head_lfs_object(
+        &self,
+        oid: &LfsOid,
+    ) -> Result<Result<Option<u64>, (u16, String)>, WireBridgeError> {
+        let req = BackendHttpRequest {
+            method: Method::HEAD,
+            path_and_query: self.target.http_path(&format!("info/lfs/objects/{oid}")),
+            headers: HeaderMap::new(),
+            body: BackendHttpBody::empty(),
+        };
+        let resp = self
+            .backend
+            .git_http_request(self.actor.as_ref(), req)
+            .await?;
+        let status = resp.status;
+        if !status.is_success() {
+            let err_bytes = resp.body.into_bytes(64 * 1024).await.unwrap_or_default();
+            let msg = if err_bytes.is_empty() && status == StatusCode::NOT_FOUND {
+                "object not found".to_owned()
+            } else {
+                extract_lfs_error_message(&err_bytes, status.as_u16())
+            };
+            return Ok(Err((status.as_u16(), msg)));
+        }
+        let size = resp
+            .header_str(&header::CONTENT_LENGTH)
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        Ok(Ok(size))
+    }
+
+    async fn call_verify_api(
+        &self,
+        oid: LfsOid,
+        size: u64,
+        verify_action: &BatchAction,
+    ) -> Result<Result<(), (u16, String)>, WireBridgeError> {
+        let payload = serde_json::to_vec(&LfsVerifyRequest { oid, size })
+            .map_err(|err| WireBridgeError::Protocol(err.to_string()))?;
+        let mut headers = action_headers(verify_action);
+        headers.remove(header::AUTHORIZATION);
+        headers.remove(header::PROXY_AUTHORIZATION);
+        headers.remove(header::HOST);
+        headers.remove(header::CONTENT_LENGTH);
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(BATCH_MEDIA_TYPE),
+        );
+        headers.insert(header::ACCEPT, HeaderValue::from_static(BATCH_MEDIA_TYPE));
+
+        let mut req = BackendHttpRequest::post(
+            self.target.http_path("info/lfs/objects/verify"),
+            BackendHttpBody::Bytes(Bytes::from(payload)),
+        );
+        req.headers = headers;
+
+        let resp = self
+            .backend
+            .git_http_request(self.actor.as_ref(), req)
+            .await?;
+        if resp.status.is_success() {
+            return Ok(Ok(()));
+        }
+        let err_bytes = resp.body.into_bytes(64 * 1024).await.unwrap_or_default();
+        let msg = extract_lfs_error_message(&err_bytes, resp.status.as_u16());
+        Ok(Err((resp.status.as_u16(), msg)))
+    }
+
     async fn handle_batch(&mut self) -> Result<SessionFlow, WireBridgeError> {
         let (args, end) = self.read_args().await?;
         if let Some(algo) = arg_value(&args, "hash-algo")
@@ -339,7 +407,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
                         self.respond_error(err.code, &err.message).await?;
                         return Ok(SessionFlow::Continue);
                     }
-                    let upload_action = obj.actions.and_then(|a| a.upload);
+                    let (upload_action, verify_action) = match obj.actions {
+                        Some(actions) => (actions.upload, actions.verify),
+                        None => (None, None),
+                    };
                     let verb = if upload_action.is_some() {
                         "upload"
                     } else {
@@ -351,6 +422,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
                         PlannedObject {
                             size: obj.size,
                             action: upload_action,
+                            verify: verify_action,
                         },
                     );
                 }
@@ -365,6 +437,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
                             PlannedObject {
                                 size: obj.size,
                                 action: download_action,
+                                verify: None,
                             },
                         );
                     }
@@ -457,10 +530,17 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
                         self.respond_error(err.code, &err.message).await?;
                         return Ok(SessionFlow::Continue);
                     }
-                    Some(obj) => PlannedObject {
-                        size: obj.size,
-                        action: obj.actions.and_then(|a| a.upload),
-                    },
+                    Some(obj) => {
+                        let (action, verify) = match obj.actions {
+                            Some(actions) => (actions.upload, actions.verify),
+                            None => (None, None),
+                        };
+                        PlannedObject {
+                            size: obj.size,
+                            action,
+                            verify,
+                        }
+                    }
                     None => {
                         self.respond_error(500, "empty batch response").await?;
                         return Ok(SessionFlow::Continue);
@@ -516,9 +596,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
                 .await?
         };
 
-        if put_resp.status.is_success() {
-            self.respond_ok(&[]).await?;
-        } else {
+        if !put_resp.status.is_success() {
             let err_bytes = put_resp
                 .body
                 .into_bytes(64 * 1024)
@@ -526,7 +604,19 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
                 .unwrap_or_default();
             let msg = extract_lfs_error_message(&err_bytes, put_resp.status.as_u16());
             self.respond_error(put_resp.status.as_u16(), &msg).await?;
+            return Ok(SessionFlow::Continue);
         }
+
+        if let Some(verify_action) = planned.verify
+            && let Err((code, msg)) = self
+                .call_verify_api(oid, declared_size, &verify_action)
+                .await?
+        {
+            self.respond_error(code, &msg).await?;
+            return Ok(SessionFlow::Continue);
+        }
+
+        self.respond_ok(&[]).await?;
         Ok(SessionFlow::Continue)
     }
 
@@ -552,7 +642,25 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
                 return Ok(SessionFlow::Continue);
             }
         };
-        let declared = arg_value(&args, "size").and_then(|v| v.parse::<u64>().ok());
+        let declared = match arg_value(&args, "size") {
+            Some(raw) => match raw.parse::<u64>() {
+                Ok(size) => Some(size),
+                Err(_) => {
+                    self.respond_error(400, "verify-object size argument must be numeric")
+                        .await?;
+                    return Ok(SessionFlow::Continue);
+                }
+            },
+            None => None,
+        };
+
+        let Some(expected) = declared else {
+            match self.head_lfs_object(&oid).await? {
+                Ok(_) => self.respond_ok(&[]).await?,
+                Err((code, msg)) => self.respond_error(code, &msg).await?,
+            }
+            return Ok(SessionFlow::Continue);
+        };
 
         // Ask the batch API (`operation: "upload"`): existing objects come back
         // with `actions: None` and their actual stored `size`.
@@ -561,27 +669,31 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
                 BatchOperation::Upload,
                 vec![BatchObject {
                     oid: oid.clone(),
-                    size: declared.unwrap_or(0),
+                    size: expected,
                 }],
                 None,
             )
             .await?
         {
             Ok(resp) => match resp.objects.into_iter().next() {
-                Some(obj) if obj.error.is_none() && obj.actions.is_none() => {
-                    if let Some(expected) = declared
-                        && obj.size != expected
-                    {
-                        self.respond_error(
-                            400,
-                            &format!("size mismatch: declared {expected}, stored {}", obj.size),
-                        )
-                        .await?;
+                Some(obj) => {
+                    if let Some(err) = obj.error {
+                        self.respond_error(err.code, &err.message).await?;
+                    } else if obj.actions.is_none() {
+                        if obj.size != expected {
+                            self.respond_error(
+                                400,
+                                &format!("size mismatch: declared {expected}, stored {}", obj.size),
+                            )
+                            .await?;
+                        } else {
+                            self.respond_ok(&[]).await?;
+                        }
                     } else {
-                        self.respond_ok(&[]).await?;
+                        self.respond_error(404, "object not found").await?;
                     }
                 }
-                _ => {
+                None => {
                     self.respond_error(404, "object not found").await?;
                 }
             },
@@ -612,27 +724,43 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
         let planned = if let Some(entry) = self.planned.remove(&oid) {
             Some(entry)
         } else {
+            let size = match self.head_lfs_object(&oid).await? {
+                Ok(Some(size)) => size,
+                Ok(None) => {
+                    self.respond_error(502, "missing Content-Length on LFS HEAD response")
+                        .await?;
+                    return Ok(SessionFlow::Continue);
+                }
+                Err((code, msg)) => {
+                    self.respond_error(code, &msg).await?;
+                    return Ok(SessionFlow::Continue);
+                }
+            };
             match self
                 .call_batch_api(
                     BatchOperation::Download,
                     vec![BatchObject {
                         oid: oid.clone(),
-                        size: 0,
+                        size,
                     }],
                     None,
                 )
                 .await?
             {
-                Ok(resp) => resp.objects.into_iter().next().and_then(|obj| {
-                    if obj.error.is_some() {
-                        None
-                    } else {
+                Ok(resp) => match resp.objects.into_iter().next() {
+                    Some(obj) => {
+                        if let Some(err) = obj.error {
+                            self.respond_error(err.code, &err.message).await?;
+                            return Ok(SessionFlow::Continue);
+                        }
                         Some(PlannedObject {
                             size: obj.size,
                             action: obj.actions.and_then(|a| a.download),
+                            verify: None,
                         })
                     }
-                }),
+                    None => None,
+                },
                 Err((code, msg)) => {
                     self.respond_error(code, &msg).await?;
                     return Ok(SessionFlow::Continue);
@@ -643,6 +771,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
         let Some(PlannedObject {
             size: planned_size,
             action: Some(action),
+            ..
         }) = planned
         else {
             self.respond_error(404, "object not found").await?;
@@ -850,7 +979,7 @@ fn extract_lfs_error_message(body: &[u8], status: u16) -> String {
 mod tests {
     use std::sync::Mutex;
 
-    use http::StatusCode;
+    use base64::Engine as _;
     use prusik_atproto::{ResolvedIdentity, SshPublicKey};
     use prusik_core::ssh_auth::SshRepoAccessResponse;
     use prusik_git::{
@@ -932,178 +1061,384 @@ mod tests {
         assert_eq!(streamed.as_ref(), data.as_slice());
     }
 
-    #[tokio::test]
-    async fn lfs_transfer_routes_presigned_urls_directly_without_leaking_gateway_auth() {
-        struct RecordedExternalCall {
-            method: Method,
-            url: String,
-            has_auth: bool,
-            custom_header: Option<String>,
+    struct RecordedExternalCall {
+        method: Method,
+        url: String,
+        has_auth: bool,
+        has_prusik_ssh: bool,
+        checksum_sha256: Option<String>,
+        if_none_match: Option<String>,
+        content_type: Option<String>,
+        content_length: Option<String>,
+        custom_header: Option<String>,
+    }
+
+    struct RecordedVerifyCall {
+        method: Method,
+        path_and_query: String,
+        actor: Option<AccountDid>,
+        content_type: Option<String>,
+        accept: Option<String>,
+        has_auth_header: bool,
+        extra_header: Option<String>,
+        body: LfsVerifyRequest,
+        stored_before_verify: bool,
+    }
+
+    struct RecordedHeadCall {
+        path_and_query: String,
+        actor: Option<AccountDid>,
+    }
+
+    struct RecordedBatchCall {
+        operation: String,
+        objects: Vec<(String, u64)>,
+    }
+
+    struct PresignMockBackend {
+        stored: Mutex<HashMap<String, Vec<u8>>>,
+        verified: Mutex<HashMap<String, u64>>,
+        external_calls: Mutex<Vec<RecordedExternalCall>>,
+        verify_calls: Mutex<Vec<RecordedVerifyCall>>,
+        head_calls: Mutex<Vec<RecordedHeadCall>>,
+        batch_calls: Mutex<Vec<RecordedBatchCall>>,
+        verify_error: Option<(StatusCode, String)>,
+        head_error: Mutex<Option<(StatusCode, String)>>,
+    }
+
+    impl PresignMockBackend {
+        fn new(verify_error: Option<(StatusCode, String)>) -> Self {
+            Self {
+                stored: Mutex::new(HashMap::new()),
+                verified: Mutex::new(HashMap::new()),
+                external_calls: Mutex::new(Vec::new()),
+                verify_calls: Mutex::new(Vec::new()),
+                head_calls: Mutex::new(Vec::new()),
+                batch_calls: Mutex::new(Vec::new()),
+                verify_error,
+                head_error: Mutex::new(None),
+            }
+        }
+    }
+
+    impl SshBackend for PresignMockBackend {
+        fn knot_hostname(&self) -> &'static str {
+            "presign.test"
         }
 
-        struct PresignMockBackend {
-            stored: Mutex<HashMap<String, Vec<u8>>>,
-            external_calls: Mutex<Vec<RecordedExternalCall>>,
+        fn resolve_identity_and_keys<'a>(
+            &'a self,
+            _claim: &'a OwnerClaim,
+        ) -> BoxFuture<'a, Result<(ResolvedIdentity, Vec<SshPublicKey>), SshBackendError>> {
+            Box::pin(async { Err(SshBackendError::InvalidConfig("unused".into())) })
         }
 
-        impl SshBackend for PresignMockBackend {
-            fn knot_hostname(&self) -> &'static str {
-                "presign.test"
-            }
+        fn resolve_identity_by_did<'a>(
+            &'a self,
+            _did: &'a AccountDid,
+        ) -> BoxFuture<'a, Result<ResolvedIdentity, SshBackendError>> {
+            Box::pin(async { Err(SshBackendError::InvalidConfig("unused".into())) })
+        }
 
-            fn resolve_identity_and_keys<'a>(
-                &'a self,
-                _claim: &'a OwnerClaim,
-            ) -> BoxFuture<'a, Result<(ResolvedIdentity, Vec<SshPublicKey>), SshBackendError>>
-            {
-                Box::pin(async { Err(SshBackendError::InvalidConfig("unused".into())) })
-            }
+        fn repo_access<'a>(
+            &'a self,
+            _seg1: &'a str,
+            _seg2: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<Option<SshRepoAccessResponse>, SshBackendError>> {
+            Box::pin(async { Ok(None) })
+        }
 
-            fn resolve_identity_by_did<'a>(
-                &'a self,
-                _did: &'a AccountDid,
-            ) -> BoxFuture<'a, Result<ResolvedIdentity, SshBackendError>> {
-                Box::pin(async { Err(SshBackendError::InvalidConfig("unused".into())) })
-            }
+        fn git_http_request<'a>(
+            &'a self,
+            actor: Option<&'a AccountDid>,
+            req: BackendHttpRequest,
+        ) -> BoxFuture<'a, Result<BackendHttpResponse, SshBackendError>> {
+            let actor_cloned = actor.cloned();
+            Box::pin(async move {
+                let bytes = req.body.into_bytes(1024 * 1024).await?;
+                if req.method == Method::HEAD
+                    && let Some((_, oid_str)) = req.path_and_query.split_once("/info/lfs/objects/")
+                {
+                    let oid_str = oid_str.to_owned();
+                    self.head_calls.lock().unwrap().push(RecordedHeadCall {
+                        path_and_query: req.path_and_query,
+                        actor: actor_cloned,
+                    });
+                    if let Some((status, message)) = self.head_error.lock().unwrap().clone() {
+                        let err_body = serde_json::to_vec(&json!({ "message": message })).unwrap();
+                        return Ok(BackendHttpResponse {
+                            status,
+                            headers: HeaderMap::new(),
+                            body: BackendHttpBody::Bytes(Bytes::from(err_body)),
+                        });
+                    }
+                    if let Some(&existing_size) = self.verified.lock().unwrap().get(&oid_str) {
+                        let mut headers = HeaderMap::new();
+                        headers.insert(header::CONTENT_LENGTH, existing_size.into());
+                        return Ok(BackendHttpResponse {
+                            status: StatusCode::OK,
+                            headers,
+                            body: BackendHttpBody::empty(),
+                        });
+                    }
+                    return Ok(BackendHttpResponse {
+                        status: StatusCode::NOT_FOUND,
+                        headers: HeaderMap::new(),
+                        body: BackendHttpBody::empty(),
+                    });
+                }
 
-            fn repo_access<'a>(
-                &'a self,
-                _seg1: &'a str,
-                _seg2: Option<&'a str>,
-            ) -> BoxFuture<'a, Result<Option<SshRepoAccessResponse>, SshBackendError>> {
-                Box::pin(async { Ok(None) })
-            }
+                if req.path_and_query.ends_with("/info/lfs/objects/verify") {
+                    let parsed: LfsVerifyRequest = serde_json::from_slice(&bytes).unwrap();
+                    let stored_before_verify = self
+                        .stored
+                        .lock()
+                        .unwrap()
+                        .get(parsed.oid.as_str())
+                        .map(|buf| buf.len() as u64 == parsed.size)
+                        .unwrap_or(false);
+                    let header_str = |name: &HeaderName| {
+                        req.headers
+                            .get(name)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned)
+                    };
+                    let extra_header = req
+                        .headers
+                        .get("x-verify-extra")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    self.verify_calls.lock().unwrap().push(RecordedVerifyCall {
+                        method: req.method,
+                        path_and_query: req.path_and_query,
+                        actor: actor_cloned,
+                        content_type: header_str(&header::CONTENT_TYPE),
+                        accept: header_str(&header::ACCEPT),
+                        has_auth_header: req.headers.contains_key(header::AUTHORIZATION),
+                        extra_header,
+                        body: parsed.clone(),
+                        stored_before_verify,
+                    });
 
-            fn git_http_request<'a>(
-                &'a self,
-                _actor: Option<&'a AccountDid>,
-                req: BackendHttpRequest,
-            ) -> BoxFuture<'a, Result<BackendHttpResponse, SshBackendError>> {
-                Box::pin(async move {
-                    let bytes = req.body.into_bytes(1024 * 1024).await?;
-                    let batch_req: Value = serde_json::from_slice(&bytes).unwrap();
-                    let op = batch_req["operation"].as_str().unwrap();
-                    let mut objs = Vec::new();
-                    let stored = self.stored.lock().unwrap();
-                    for obj in batch_req["objects"].as_array().unwrap() {
-                        let oid = obj["oid"].as_str().unwrap();
-                        let size = obj["size"].as_u64().unwrap();
-                        if op == "upload" {
-                            if let Some(existing) = stored.get(oid) {
+                    if let Some((status, message)) = &self.verify_error {
+                        let err_body = serde_json::to_vec(&json!({ "message": message })).unwrap();
+                        return Ok(BackendHttpResponse {
+                            status: *status,
+                            headers: HeaderMap::new(),
+                            body: BackendHttpBody::Bytes(Bytes::from(err_body)),
+                        });
+                    }
+                    if !stored_before_verify {
+                        let err_body =
+                            serde_json::to_vec(&json!({ "message": "object not found" })).unwrap();
+                        return Ok(BackendHttpResponse {
+                            status: StatusCode::NOT_FOUND,
+                            headers: HeaderMap::new(),
+                            body: BackendHttpBody::Bytes(Bytes::from(err_body)),
+                        });
+                    }
+                    self.verified
+                        .lock()
+                        .unwrap()
+                        .insert(parsed.oid.as_str().to_owned(), parsed.size);
+                    return Ok(BackendHttpResponse {
+                        status: StatusCode::OK,
+                        headers: HeaderMap::new(),
+                        body: BackendHttpBody::Bytes(Bytes::from_static(b"{}")),
+                    });
+                }
+
+                assert!(
+                    req.path_and_query.ends_with("/info/lfs/objects/batch"),
+                    "unexpected git_http_request path: {} {}",
+                    req.method,
+                    req.path_and_query
+                );
+                let batch_req: Value = serde_json::from_slice(&bytes).unwrap();
+                let op = batch_req["operation"].as_str().unwrap();
+                let req_objects: Vec<(String, u64)> = batch_req["objects"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|obj| {
+                        (
+                            obj["oid"].as_str().unwrap().to_owned(),
+                            obj["size"].as_u64().unwrap(),
+                        )
+                    })
+                    .collect();
+                self.batch_calls.lock().unwrap().push(RecordedBatchCall {
+                    operation: op.to_owned(),
+                    objects: req_objects,
+                });
+                let mut objs = Vec::new();
+                let verified = self.verified.lock().unwrap();
+                let verify_path = req
+                    .path_and_query
+                    .replace("/info/lfs/objects/batch", "/info/lfs/objects/verify");
+                for obj in batch_req["objects"].as_array().unwrap() {
+                    let oid_str = obj["oid"].as_str().unwrap();
+                    let size = obj["size"].as_u64().unwrap();
+                    if op == "upload" {
+                        if let Some(&existing_size) = verified.get(oid_str) {
+                            if existing_size == size {
                                 objs.push(json!({
-                                    "oid": oid,
-                                    "size": existing.len(),
+                                    "oid": oid_str,
+                                    "size": existing_size,
                                     "authenticated": true,
                                 }));
                             } else {
                                 objs.push(json!({
-                                    "oid": oid,
+                                    "oid": oid_str,
                                     "size": size,
-                                    "authenticated": true,
-                                    "actions": {
-                                        "upload": {
-                                            "href": format!("https://r2.example.test/bucket/{oid}?X-Amz-Signature=sig"),
-                                            "header": { "x-amz-meta-presigned": "yes" },
-                                            "expires_in": 3600
-                                        }
-                                    }
+                                    "error": { "code": 422, "message": "Object size mismatch" }
                                 }));
                             }
-                        } else if let Some(existing) = stored.get(oid) {
+                        } else {
+                            let digest = LfsOid::new(oid_str).unwrap().digest();
+                            let checksum_b64 =
+                                base64::engine::general_purpose::STANDARD.encode(digest.bytes());
                             objs.push(json!({
-                                "oid": oid,
-                                "size": existing.len(),
+                                "oid": oid_str,
+                                "size": size,
+                                "authenticated": true,
+                                "actions": {
+                                    "upload": {
+                                        "href": format!("https://r2.example.test/bucket/{oid_str}?X-Amz-Signature=sig"),
+                                        "header": {
+                                            "Content-Type": "application/octet-stream",
+                                            "If-None-Match": "*",
+                                            "x-amz-checksum-sha256": checksum_b64,
+                                            "x-amz-meta-presigned": "yes"
+                                        },
+                                        "expires_in": 900
+                                    },
+                                    "verify": {
+                                        "href": format!("https://presign.test{verify_path}"),
+                                        "header": {
+                                            "x-verify-extra": "trace-1",
+                                            "Authorization": "Bearer should-be-stripped"
+                                        }
+                                    }
+                                }
+                            }));
+                        }
+                    } else if let Some(&existing_size) = verified.get(oid_str) {
+                        if existing_size == size {
+                            objs.push(json!({
+                                "oid": oid_str,
+                                "size": existing_size,
                                 "authenticated": true,
                                 "actions": {
                                     "download": {
-                                        "href": format!("https://r2.example.test/bucket/{oid}?X-Amz-Signature=sig"),
+                                        "href": format!("https://r2.example.test/bucket/{oid_str}?X-Amz-Signature=sig"),
                                         "header": { "x-amz-meta-presigned": "yes" },
-                                        "expires_in": 3600
+                                        "expires_in": 900
                                     }
                                 }
                             }));
                         } else {
                             objs.push(json!({
-                                "oid": oid,
+                                "oid": oid_str,
                                 "size": size,
-                                "error": { "code": 404, "message": "object not found" }
+                                "error": { "code": 422, "message": "Object size mismatch" }
                             }));
                         }
+                    } else {
+                        objs.push(json!({
+                            "oid": oid_str,
+                            "size": size,
+                            "error": { "code": 404, "message": "object not found" }
+                        }));
                     }
-                    let body = serde_json::to_vec(&json!({
-                        "transfer": "basic",
-                        "hash_algo": "sha256",
-                        "objects": objs,
-                    }))
-                    .unwrap();
+                }
+                let body = serde_json::to_vec(&json!({
+                    "transfer": "basic",
+                    "hash_algo": "sha256",
+                    "objects": objs,
+                }))
+                .unwrap();
+                Ok(BackendHttpResponse {
+                    status: StatusCode::OK,
+                    headers: HeaderMap::new(),
+                    body: BackendHttpBody::Bytes(Bytes::from(body)),
+                })
+            })
+        }
+
+        fn external_http_request<'a>(
+            &'a self,
+            req: ExternalHttpRequest,
+        ) -> BoxFuture<'a, Result<BackendHttpResponse, SshBackendError>> {
+            Box::pin(async move {
+                let has_auth = req.headers.contains_key(header::AUTHORIZATION);
+                let has_prusik_ssh = req.headers.iter().any(|(_, val)| {
+                    val.to_str()
+                        .map(|s| s.contains("PrusikSsh"))
+                        .unwrap_or(false)
+                });
+                let get_header = |name: &str| {
+                    req.headers
+                        .get(name)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned)
+                };
+                let oid = req
+                    .url
+                    .path_segments()
+                    .and_then(|mut s| s.next_back())
+                    .unwrap()
+                    .to_owned();
+                self.external_calls
+                    .lock()
+                    .unwrap()
+                    .push(RecordedExternalCall {
+                        method: req.method.clone(),
+                        url: req.url.as_str().to_owned(),
+                        has_auth,
+                        has_prusik_ssh,
+                        checksum_sha256: get_header("x-amz-checksum-sha256"),
+                        if_none_match: get_header("if-none-match"),
+                        content_type: get_header("content-type"),
+                        content_length: get_header("content-length"),
+                        custom_header: get_header("x-amz-meta-presigned"),
+                    });
+                if req.method == Method::PUT {
+                    let bytes = req.body.into_bytes(1024 * 1024).await?;
+                    self.stored.lock().unwrap().insert(oid, bytes.to_vec());
                     Ok(BackendHttpResponse {
                         status: StatusCode::OK,
                         headers: HeaderMap::new(),
-                        body: BackendHttpBody::Bytes(Bytes::from(body)),
+                        body: BackendHttpBody::empty(),
                     })
-                })
-            }
-
-            fn external_http_request<'a>(
-                &'a self,
-                req: ExternalHttpRequest,
-            ) -> BoxFuture<'a, Result<BackendHttpResponse, SshBackendError>> {
-                Box::pin(async move {
-                    let has_auth = req.headers.contains_key(header::AUTHORIZATION);
-                    let custom = req
-                        .headers
-                        .get("x-amz-meta-presigned")
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_owned);
-                    let oid = req
-                        .url
-                        .path_segments()
-                        .and_then(|mut s| s.next_back())
-                        .unwrap()
-                        .to_owned();
-                    self.external_calls
-                        .lock()
-                        .unwrap()
-                        .push(RecordedExternalCall {
-                            method: req.method.clone(),
-                            url: req.url.as_str().to_owned(),
-                            has_auth,
-                            custom_header: custom,
-                        });
-                    if req.method == Method::PUT {
-                        let bytes = req.body.into_bytes(1024 * 1024).await?;
-                        self.stored.lock().unwrap().insert(oid, bytes.to_vec());
-                        Ok(BackendHttpResponse {
-                            status: StatusCode::OK,
-                            headers: HeaderMap::new(),
-                            body: BackendHttpBody::empty(),
-                        })
-                    } else {
-                        let data = self.stored.lock().unwrap().get(&oid).cloned().unwrap();
-                        let mut headers = HeaderMap::new();
-                        headers.insert(header::CONTENT_LENGTH, data.len().into());
-                        Ok(BackendHttpResponse {
-                            status: StatusCode::OK,
-                            headers,
-                            body: BackendHttpBody::Bytes(Bytes::from(data)),
-                        })
-                    }
-                })
-            }
+                } else {
+                    let data = self.stored.lock().unwrap().get(&oid).cloned().unwrap();
+                    let mut headers = HeaderMap::new();
+                    headers.insert(header::CONTENT_LENGTH, data.len().into());
+                    Ok(BackendHttpResponse {
+                        status: StatusCode::OK,
+                        headers,
+                        body: BackendHttpBody::Bytes(Bytes::from(data)),
+                    })
+                }
+            })
         }
+    }
 
-        let mock_backend = Arc::new(PresignMockBackend {
-            stored: Mutex::new(HashMap::new()),
-            external_calls: Mutex::new(Vec::new()),
-        });
+    #[tokio::test]
+    async fn lfs_transfer_routes_presigned_urls_directly_without_leaking_gateway_auth() {
+        let mock_backend = Arc::new(PresignMockBackend::new(None));
         let backend: Arc<dyn SshBackend> = Arc::clone(&mock_backend) as Arc<dyn SshBackend>;
+        let writer = AccountDid::new("did:plc:writer1234567890123").unwrap();
         let target = RepoPathTarget {
             seg1: "did:plc:r2presigntest123456".into(),
             seg2: None,
         };
 
         let payload = b"direct presigned R2 LFS object bytes";
-        let oid = lowercase_hex(&Sha256::digest(payload));
+        let digest = Sha256::digest(payload);
+        let oid = lowercase_hex(&digest);
+        let expected_checksum_b64 = base64::engine::general_purpose::STANDARD.encode(digest);
 
         let mut up_in = Vec::new();
         write_line_truncated(&mut up_in, "version 1");
@@ -1126,7 +1461,7 @@ mod tests {
         let mut up_out = Vec::new();
         serve_lfs_transfer(
             &backend,
-            None,
+            Some(&writer),
             &target,
             TransferOp::Upload,
             &mut up_in.as_slice(),
@@ -1166,9 +1501,374 @@ mod tests {
         assert_eq!(calls[0].method, Method::PUT);
         assert!(calls[0].url.starts_with("https://r2.example.test/bucket/"));
         assert!(!calls[0].has_auth);
+        assert!(!calls[0].has_prusik_ssh);
+        assert_eq!(
+            calls[0].checksum_sha256.as_deref(),
+            Some(expected_checksum_b64.as_str())
+        );
+        assert_eq!(calls[0].if_none_match.as_deref(), Some("*"));
+        assert_eq!(
+            calls[0].content_type.as_deref(),
+            Some("application/octet-stream")
+        );
+        assert_eq!(
+            calls[0].content_length.as_deref(),
+            Some(payload.len().to_string().as_str())
+        );
         assert_eq!(calls[0].custom_header.as_deref(), Some("yes"));
+
         assert_eq!(calls[1].method, Method::GET);
         assert!(!calls[1].has_auth);
+        assert!(!calls[1].has_prusik_ssh);
         assert_eq!(calls[1].custom_header.as_deref(), Some("yes"));
+
+        let verify_calls = mock_backend.verify_calls.lock().unwrap();
+        assert_eq!(verify_calls.len(), 1);
+        assert_eq!(verify_calls[0].method, Method::POST);
+        assert_eq!(
+            verify_calls[0].path_and_query,
+            "/did:plc:r2presigntest123456/info/lfs/objects/verify"
+        );
+        assert_eq!(verify_calls[0].actor.as_ref(), Some(&writer));
+        assert_eq!(
+            verify_calls[0].content_type.as_deref(),
+            Some(BATCH_MEDIA_TYPE)
+        );
+        assert_eq!(verify_calls[0].accept.as_deref(), Some(BATCH_MEDIA_TYPE));
+        assert!(!verify_calls[0].has_auth_header);
+        assert_eq!(verify_calls[0].extra_header.as_deref(), Some("trace-1"));
+        assert_eq!(
+            verify_calls[0].body,
+            LfsVerifyRequest {
+                oid: LfsOid::new(&oid).unwrap(),
+                size: payload.len() as u64,
+            }
+        );
+        assert!(verify_calls[0].stored_before_verify);
+    }
+
+    #[tokio::test]
+    async fn lfs_transfer_put_object_propagates_verify_507_error() {
+        let mock_backend = Arc::new(PresignMockBackend::new(Some((
+            StatusCode::INSUFFICIENT_STORAGE,
+            "storage quota exceeded".to_owned(),
+        ))));
+        let backend: Arc<dyn SshBackend> = Arc::clone(&mock_backend) as Arc<dyn SshBackend>;
+        let writer = AccountDid::new("did:plc:writer1234567890123").unwrap();
+        let target = RepoPathTarget {
+            seg1: "so1ve.dev".into(),
+            seg2: Some("prusik.git".into()),
+        };
+
+        let payload = b"over-quota presigned LFS object";
+        let oid = lowercase_hex(&Sha256::digest(payload));
+
+        // Both batched `put-object` and unbatched `put-object` must invoke
+        // `verify` and propagate `507` rather than reporting `status 200`.
+        let mut batched_in = Vec::new();
+        write_line_truncated(&mut batched_in, "version 1");
+        write_flush(&mut batched_in);
+        write_line_truncated(&mut batched_in, "batch");
+        write_delim(&mut batched_in);
+        write_line_truncated(&mut batched_in, &format!("{oid} {}", payload.len()));
+        write_flush(&mut batched_in);
+        write_line_truncated(&mut batched_in, &format!("put-object {oid}"));
+        write_line_truncated(&mut batched_in, &format!("size={}", payload.len()));
+        write_delim(&mut batched_in);
+        write_data(&mut batched_in, payload).unwrap();
+        write_flush(&mut batched_in);
+        write_line_truncated(&mut batched_in, "quit");
+        write_flush(&mut batched_in);
+
+        let mut batched_out = Vec::new();
+        serve_lfs_transfer(
+            &backend,
+            Some(&writer),
+            &target,
+            TransferOp::Upload,
+            &mut batched_in.as_slice(),
+            &mut batched_out,
+        )
+        .await
+        .unwrap();
+        let batched_turns = split_pkt_turns(&batched_out);
+        assert_eq!(
+            batched_turns[3],
+            vec![
+                PktItem::Text("status 507".into()),
+                PktItem::Delim,
+                PktItem::Text("error: storage quota exceeded".into()),
+            ]
+        );
+
+        let mut unbatched_in = Vec::new();
+        write_line_truncated(&mut unbatched_in, "version 1");
+        write_flush(&mut unbatched_in);
+        write_line_truncated(&mut unbatched_in, &format!("put-object {oid}"));
+        write_line_truncated(&mut unbatched_in, &format!("size={}", payload.len()));
+        write_delim(&mut unbatched_in);
+        write_data(&mut unbatched_in, payload).unwrap();
+        write_flush(&mut unbatched_in);
+        write_line_truncated(&mut unbatched_in, "quit");
+        write_flush(&mut unbatched_in);
+
+        let mut unbatched_out = Vec::new();
+        serve_lfs_transfer(
+            &backend,
+            Some(&writer),
+            &target,
+            TransferOp::Upload,
+            &mut unbatched_in.as_slice(),
+            &mut unbatched_out,
+        )
+        .await
+        .unwrap();
+        let unbatched_turns = split_pkt_turns(&unbatched_out);
+        assert_eq!(
+            unbatched_turns[2],
+            vec![
+                PktItem::Text("status 507".into()),
+                PktItem::Delim,
+                PktItem::Text("error: storage quota exceeded".into()),
+            ]
+        );
+
+        let verify_calls = mock_backend.verify_calls.lock().unwrap();
+        assert_eq!(verify_calls.len(), 2);
+        for call in verify_calls.iter() {
+            assert_eq!(call.method, Method::POST);
+            assert_eq!(
+                call.path_and_query,
+                "/so1ve.dev/prusik.git/info/lfs/objects/verify"
+            );
+            assert_eq!(call.actor.as_ref(), Some(&writer));
+            assert_eq!(
+                call.body,
+                LfsVerifyRequest {
+                    oid: LfsOid::new(&oid).unwrap(),
+                    size: payload.len() as u64,
+                }
+            );
+            assert!(call.stored_before_verify);
+        }
+    }
+
+    #[tokio::test]
+    async fn lfs_transfer_unbatched_get_and_sizeless_verify_against_strict_batch() {
+        let mock_backend = Arc::new(PresignMockBackend::new(None));
+        let backend: Arc<dyn SshBackend> = Arc::clone(&mock_backend) as Arc<dyn SshBackend>;
+        let writer = AccountDid::new("did:plc:writer1234567890123").unwrap();
+        let target = RepoPathTarget {
+            seg1: "so1ve.dev".into(),
+            seg2: Some("prusik.git".into()),
+        };
+
+        let payload = b"strict size-checked LFS object payload";
+        let oid = lowercase_hex(&Sha256::digest(payload));
+        let missing_oid = lowercase_hex(&Sha256::digest(b"does-not-exist"));
+
+        // Seed stored + verified object directly so we isolate verify-object
+        // and unbatched get-object behavior.
+        mock_backend
+            .stored
+            .lock()
+            .unwrap()
+            .insert(oid.clone(), payload.to_vec());
+        mock_backend
+            .verified
+            .lock()
+            .unwrap()
+            .insert(oid.clone(), payload.len() as u64);
+
+        // 1. Upload session: verify-object without `size=` uses HEAD (200 /
+        //    404) instead of sending bogus `size: 0` to strict batch upload;
+        //    verify-object with explicit `size=` still calls batch upload and
+        //    propagates 422 on size mismatch.
+        let mut verify_in = Vec::new();
+        write_line_truncated(&mut verify_in, "version 1");
+        write_flush(&mut verify_in);
+        write_line_truncated(&mut verify_in, &format!("verify-object {oid}"));
+        write_flush(&mut verify_in);
+        write_line_truncated(&mut verify_in, &format!("verify-object {missing_oid}"));
+        write_flush(&mut verify_in);
+        write_line_truncated(&mut verify_in, &format!("verify-object {oid}"));
+        write_line_truncated(&mut verify_in, "size=0");
+        write_flush(&mut verify_in);
+        write_line_truncated(&mut verify_in, &format!("verify-object {oid}"));
+        write_line_truncated(&mut verify_in, &format!("size={}", payload.len()));
+        write_flush(&mut verify_in);
+        write_line_truncated(&mut verify_in, "quit");
+        write_flush(&mut verify_in);
+
+        let mut verify_out = Vec::new();
+        serve_lfs_transfer(
+            &backend,
+            Some(&writer),
+            &target,
+            TransferOp::Upload,
+            &mut verify_in.as_slice(),
+            &mut verify_out,
+        )
+        .await
+        .unwrap();
+        let verify_turns = split_pkt_turns(&verify_out);
+        assert_eq!(verify_turns[2], vec![PktItem::Text("status 200".into())]);
+        assert_eq!(verify_turns[3][0], PktItem::Text("status 404".into()));
+        assert_eq!(
+            verify_turns[4],
+            vec![
+                PktItem::Text("status 422".into()),
+                PktItem::Delim,
+                PktItem::Text("error: Object size mismatch".into()),
+            ]
+        );
+        assert_eq!(verify_turns[5], vec![PktItem::Text("status 200".into())]);
+
+        {
+            let head_calls = mock_backend.head_calls.lock().unwrap();
+            assert_eq!(head_calls.len(), 2);
+            assert_eq!(
+                head_calls[0].path_and_query,
+                format!("/so1ve.dev/prusik.git/info/lfs/objects/{oid}")
+            );
+            assert_eq!(head_calls[0].actor.as_ref(), Some(&writer));
+            assert_eq!(
+                head_calls[1].path_and_query,
+                format!("/so1ve.dev/prusik.git/info/lfs/objects/{missing_oid}")
+            );
+
+            let batch_calls = mock_backend.batch_calls.lock().unwrap();
+            assert_eq!(batch_calls.len(), 2);
+            assert_eq!(batch_calls[0].operation, "upload");
+            assert_eq!(batch_calls[0].objects, vec![(oid.clone(), 0)]);
+            assert_eq!(batch_calls[1].operation, "upload");
+            assert_eq!(
+                batch_calls[1].objects,
+                vec![(oid.clone(), payload.len() as u64)]
+            );
+        }
+
+        // 2. Download session: unbatched get-object issues HEAD first, passes
+        //    discovered exact Content-Length into strict batch download, and
+        //    returns 404 immediately on missing object without calling batch.
+        mock_backend.head_calls.lock().unwrap().clear();
+        mock_backend.batch_calls.lock().unwrap().clear();
+
+        let mut dl_in = Vec::new();
+        write_line_truncated(&mut dl_in, "version 1");
+        write_flush(&mut dl_in);
+        write_line_truncated(&mut dl_in, &format!("get-object {oid}"));
+        write_flush(&mut dl_in);
+        write_line_truncated(&mut dl_in, &format!("get-object {missing_oid}"));
+        write_flush(&mut dl_in);
+        write_line_truncated(&mut dl_in, "quit");
+        write_flush(&mut dl_in);
+
+        let mut dl_out = Vec::new();
+        serve_lfs_transfer(
+            &backend,
+            None,
+            &target,
+            TransferOp::Download,
+            &mut dl_in.as_slice(),
+            &mut dl_out,
+        )
+        .await
+        .unwrap();
+        let dl_turns = split_pkt_turns(&dl_out);
+        assert_eq!(dl_turns[2][0], PktItem::Text("status 200".into()));
+        assert_eq!(
+            dl_turns[2][1],
+            PktItem::Text(format!("size={}", payload.len()))
+        );
+        assert_eq!(dl_turns[2][2], PktItem::Delim);
+        assert_eq!(dl_turns[2][3], PktItem::Bin(payload.to_vec()));
+        assert_eq!(dl_turns[3][0], PktItem::Text("status 404".into()));
+
+        {
+            let head_calls = mock_backend.head_calls.lock().unwrap();
+            assert_eq!(head_calls.len(), 2);
+            assert_eq!(
+                head_calls[0].path_and_query,
+                format!("/so1ve.dev/prusik.git/info/lfs/objects/{oid}")
+            );
+            assert_eq!(
+                head_calls[1].path_and_query,
+                format!("/so1ve.dev/prusik.git/info/lfs/objects/{missing_oid}")
+            );
+
+            let batch_calls = mock_backend.batch_calls.lock().unwrap();
+            assert_eq!(batch_calls.len(), 1);
+            assert_eq!(batch_calls[0].operation, "download");
+            assert_eq!(
+                batch_calls[0].objects,
+                vec![(oid.clone(), payload.len() as u64)]
+            );
+        }
+
+        // 3. Non-404 HEAD error (e.g. 403 Forbidden) is returned immediately
+        //    for both unbatched get-object and sizeless verify-object.
+        mock_backend.batch_calls.lock().unwrap().clear();
+        *mock_backend.head_error.lock().unwrap() =
+            Some((StatusCode::FORBIDDEN, "access denied".to_owned()));
+
+        let mut forbidden_dl_in = Vec::new();
+        write_line_truncated(&mut forbidden_dl_in, "version 1");
+        write_flush(&mut forbidden_dl_in);
+        write_line_truncated(&mut forbidden_dl_in, &format!("get-object {oid}"));
+        write_flush(&mut forbidden_dl_in);
+        write_line_truncated(&mut forbidden_dl_in, "quit");
+        write_flush(&mut forbidden_dl_in);
+
+        let mut forbidden_dl_out = Vec::new();
+        serve_lfs_transfer(
+            &backend,
+            None,
+            &target,
+            TransferOp::Download,
+            &mut forbidden_dl_in.as_slice(),
+            &mut forbidden_dl_out,
+        )
+        .await
+        .unwrap();
+        let forbidden_dl_turns = split_pkt_turns(&forbidden_dl_out);
+        assert_eq!(
+            forbidden_dl_turns[2],
+            vec![
+                PktItem::Text("status 403".into()),
+                PktItem::Delim,
+                PktItem::Text("error: access denied".into()),
+            ]
+        );
+
+        let mut forbidden_verify_in = Vec::new();
+        write_line_truncated(&mut forbidden_verify_in, "version 1");
+        write_flush(&mut forbidden_verify_in);
+        write_line_truncated(&mut forbidden_verify_in, &format!("verify-object {oid}"));
+        write_flush(&mut forbidden_verify_in);
+        write_line_truncated(&mut forbidden_verify_in, "quit");
+        write_flush(&mut forbidden_verify_in);
+
+        let mut forbidden_verify_out = Vec::new();
+        serve_lfs_transfer(
+            &backend,
+            Some(&writer),
+            &target,
+            TransferOp::Upload,
+            &mut forbidden_verify_in.as_slice(),
+            &mut forbidden_verify_out,
+        )
+        .await
+        .unwrap();
+        let forbidden_verify_turns = split_pkt_turns(&forbidden_verify_out);
+        assert_eq!(
+            forbidden_verify_turns[2],
+            vec![
+                PktItem::Text("status 403".into()),
+                PktItem::Delim,
+                PktItem::Text("error: access denied".into()),
+            ]
+        );
+        assert!(mock_backend.batch_calls.lock().unwrap().is_empty());
     }
 }

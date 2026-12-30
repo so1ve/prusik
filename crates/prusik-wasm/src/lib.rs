@@ -27,7 +27,7 @@ use prusik_ports::OffloadedReceivePackResult;
 use prusik_ports::{Clock, Entropy, PortError, StoredRecord};
 #[cfg(any(target_arch = "wasm32", test))]
 use prusik_ports::{ComputeOffload, NotifyRetryQueue, Signer};
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 use prusik_types::RepoDid;
 use prusik_types::{KnotId, Nsid, RecordCid};
 use wasm_bindgen::JsValue;
@@ -270,6 +270,24 @@ async fn execute_run_compaction(
         .map_err(|err| format!("failed to serialize CompactionSummary: {err}"))
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+async fn execute_run_lfs_gc(
+    repo_did: &str,
+    config_json: &str,
+    signing_key_hex: &str,
+    bridge: Arc<dyn HostBridge>,
+) -> Result<String, String> {
+    let did = RepoDid::new(repo_did).map_err(|err| format!("invalid repo_did: {err}"))?;
+    let service = build_service(config_json, signing_key_hex, bridge)?;
+    let outcome = service
+        .sweep_unreferenced_lfs(&did)
+        .await
+        .map_err(|err| err.to_string())?;
+
+    serde_json::to_string(&outcome)
+        .map_err(|err| format!("failed to serialize LfsSweepOutcome: {err}"))
+}
+
 #[cfg(target_arch = "wasm32")]
 async fn execute_prepare_streaming_receive_pack(
     req_json: &str,
@@ -446,6 +464,33 @@ pub async fn run_repo_compaction(
         let _ = (repo_did, config_json, signing_key_hex, bridge);
         Err(JsValue::from_str(
             "run_repo_compaction JS entrypoint is only supported on wasm32",
+        ))
+    }
+}
+
+/// Garbage-collects verified LFS objects older than the GC grace period that
+/// are no longer referenced by any live Git ref, resolving to a JSON
+/// `LfsSweepOutcome` (`{ deleted, next_due_at? }`).
+#[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn run_lfs_gc(
+    repo_did: String,
+    config_json: String,
+    signing_key_hex: String,
+    bridge: JsValue,
+) -> Result<String, JsValue> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let js_bridge = js_bridge_arc(bridge)?;
+        execute_run_lfs_gc(&repo_did, &config_json, &signing_key_hex, js_bridge)
+            .await
+            .map_err(|err| to_js_error(&err))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (repo_did, config_json, signing_key_hex, bridge);
+        Err(JsValue::from_str(
+            "run_lfs_gc JS entrypoint is only supported on wasm32",
         ))
     }
 }

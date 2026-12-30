@@ -426,22 +426,46 @@ impl ObjectStore for ObjectStoreAdapter {
                 PresignMethod::Put => http::Method::PUT,
             };
             let expires = Duration::from_secs(req.expires_secs);
+            let mut opts = SignedUrlOptions::default();
             let mut headers = Vec::new();
-            let url = if let Some(ct) = req.content_type {
+            if let Some(ct) = req.content_type {
                 let header_val = http::HeaderValue::from_str(&ct).map_err(|e| {
                     PortError::InvalidInput(format!("invalid presign content-type {ct:?}: {e}"))
                 })?;
-                let opts = SignedUrlOptions::default()
-                    .with_signed_header(http::header::CONTENT_TYPE, header_val);
-                let url = signer
-                    .signed_url_opts(method, &path, expires, &opts)
-                    .await
-                    .map_err(map_os_error)?;
-                headers.push(("content-type".to_owned(), ct));
-                url
-            } else {
+                opts = opts.with_signed_header(http::header::CONTENT_TYPE, header_val);
+                headers.push(("Content-Type".to_owned(), ct));
+            }
+            if let Some(checksum) = req.checksum_sha256_b64 {
+                let header_val = http::HeaderValue::from_str(&checksum).map_err(|e| {
+                    PortError::InvalidInput(format!(
+                        "invalid presign x-amz-checksum-sha256 {checksum:?}: {e}"
+                    ))
+                })?;
+                opts = opts.with_signed_header(
+                    http::header::HeaderName::from_static("x-amz-checksum-sha256"),
+                    header_val,
+                );
+                headers.push(("x-amz-checksum-sha256".to_owned(), checksum));
+            }
+            if req.if_none_match_star {
+                opts = opts.with_signed_header(
+                    http::header::IF_NONE_MATCH,
+                    http::HeaderValue::from_static("*"),
+                );
+                headers.push(("If-None-Match".to_owned(), "*".to_owned()));
+            }
+            // Note: `object_store 0.14.3` forbids `content-length` in
+            // `SignedUrlOptions::with_signed_header`
+            // (`RESERVED_SIGNED_HEADERS`); `x-amz-checksum-sha256` already
+            // cryptographically binds exact body content and length on S3/R2.
+            let url = if headers.is_empty() {
                 signer
                     .signed_url(method, &path, expires)
+                    .await
+                    .map_err(map_os_error)?
+            } else {
+                signer
+                    .signed_url_opts(method, &path, expires, &opts)
                     .await
                     .map_err(map_os_error)?
             };
@@ -599,6 +623,9 @@ mod tests {
                     key: "lfs/obj".into(),
                     expires_secs: 60,
                     content_type: None,
+                    content_length: None,
+                    checksum_sha256_b64: None,
+                    if_none_match_star: false,
                 })
                 .await
                 .unwrap()
@@ -660,7 +687,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn s3_presign_binds_content_type_into_signed_headers() {
+    async fn s3_presign_binds_hardened_upload_headers_and_keeps_get_minimal() {
         let s3 = ObjectStoreAdapter::s3(&S3Config {
             bucket: "prusik-test-bucket".into(),
             region: "auto".into(),
@@ -671,22 +698,30 @@ mod tests {
         })
         .unwrap();
 
+        let checksum_b64 = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
         let signed = s3
             .presign(PresignRequest {
                 method: PresignMethod::Put,
                 key: "lfs/did:plc:r1/obj".into(),
                 expires_secs: 300,
                 content_type: Some("application/octet-stream".into()),
+                content_length: Some(4096),
+                checksum_sha256_b64: Some(checksum_b64.into()),
+                if_none_match_star: true,
             })
             .await
             .unwrap()
             .expect("S3 adapter returns presigned URL");
         assert_eq!(
             signed.headers,
-            vec![(
-                "content-type".to_owned(),
-                "application/octet-stream".to_owned()
-            )]
+            vec![
+                (
+                    "Content-Type".to_owned(),
+                    "application/octet-stream".to_owned()
+                ),
+                ("x-amz-checksum-sha256".to_owned(), checksum_b64.to_owned()),
+                ("If-None-Match".to_owned(), "*".to_owned()),
+            ]
         );
         let signed_headers = signed
             .url
@@ -694,9 +729,43 @@ mod tests {
             .find(|(k, _)| k == "X-Amz-SignedHeaders")
             .map(|(_, v)| v.into_owned())
             .expect("X-Amz-SignedHeaders present");
+        let signed_set: Vec<&str> = signed_headers.split(';').collect();
+        for expected in [
+            "host",
+            "content-type",
+            "if-none-match",
+            "x-amz-checksum-sha256",
+        ] {
+            assert!(
+                signed_set.contains(&expected),
+                "expected {expected} in X-Amz-SignedHeaders, got {signed_headers}"
+            );
+        }
         assert!(
-            signed_headers.split(';').any(|h| h == "content-type"),
-            "expected content-type in X-Amz-SignedHeaders, got {signed_headers}"
+            !signed_set.contains(&"content-length"),
+            "object_store forbids content-length in X-Amz-SignedHeaders, got {signed_headers}"
         );
+
+        let signed_get = s3
+            .presign(PresignRequest {
+                method: PresignMethod::Get,
+                key: "lfs/did:plc:r1/obj".into(),
+                expires_secs: 300,
+                content_type: None,
+                content_length: None,
+                checksum_sha256_b64: None,
+                if_none_match_star: false,
+            })
+            .await
+            .unwrap()
+            .expect("S3 adapter returns presigned GET URL");
+        assert!(signed_get.headers.is_empty());
+        let get_signed_headers = signed_get
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "X-Amz-SignedHeaders")
+            .map(|(_, v)| v.into_owned())
+            .expect("X-Amz-SignedHeaders present");
+        assert_eq!(get_signed_headers, "host");
     }
 }

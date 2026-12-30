@@ -1,21 +1,24 @@
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use prusik_atproto::parse_service_jwt;
-use prusik_core::{CoreBody, CoreResponse};
+use prusik_core::lfs::LFS_GC_GRACE_SECS;
+use prusik_core::{CoreBody, CoreResponse, LfsSweepOutcome};
 use prusik_ports::{
     BoxFuture, GitMetaReader, HttpClient, HttpRequest, NotifyRetryJob, NotifyRetryQueue,
-    PackLocation, PortError,
+    ObjectStore, PackLocation, PortError, PresignMethod, PresignRequest, PresignedUrl,
+    RepoMetaStore, StoredLfsObject,
 };
-use prusik_types::{ObjectKind, Oid, RepoDid, ServiceDid};
+use prusik_types::{ObjectKind, Oid, RepoDid, ServiceDid, Sha256Digest, UnixSeconds};
 
 use crate::adapters::BridgePorts;
 use crate::bridge::{HostBridge, RawHttpFetchResponse};
 use crate::dto::{R2StreamSpec, RpcEnvelope, WasmHttpRequest};
 use crate::{
-    build_car_bytes, core_response_to_outcome, execute_http, execute_sign_service_jwt,
-    parse_signing_key,
+    build_car_bytes, core_response_to_outcome, execute_http, execute_run_lfs_gc,
+    execute_sign_service_jwt, parse_signing_key,
 };
 
 const TEST_SIGNING_KEY_HEX: &str =
@@ -25,6 +28,8 @@ const TEST_SIGNING_KEY_HEX: &str =
 struct StubState {
     http_req_jsons: Vec<String>,
     http_response: Option<Result<RawHttpFetchResponse, PortError>>,
+    presign_req_jsons: Vec<String>,
+    presign_response: Option<Option<String>>,
     repo_rpc_calls: Vec<(String, String, String)>,
     repo_rpc_response: Option<String>,
     notify_retry_jobs: Vec<String>,
@@ -78,9 +83,12 @@ impl HostBridge for StubHostBridge {
 
     fn r2_presign<'a>(
         &'a self,
-        _req_json: String,
+        req_json: String,
     ) -> BoxFuture<'a, Result<Option<String>, PortError>> {
-        Box::pin(async { Ok(None) })
+        let mut guard = self.state.lock().unwrap();
+        guard.presign_req_jsons.push(req_json);
+        let resp = guard.presign_response.clone().flatten();
+        Box::pin(async move { Ok(resp) })
     }
 
     fn repo_rpc<'a>(
@@ -281,6 +289,138 @@ fn lookup_objects_and_notify_retry_adapters_marshal_wire_payloads() {
 }
 
 #[test]
+fn lfs_repo_meta_and_presign_adapters_marshal_wire_payloads() {
+    let bridge = Arc::new(StubHostBridge::default());
+    let ports = BridgePorts::new(Arc::clone(&bridge) as Arc<dyn HostBridge>);
+    let repo = RepoDid::new("did:plc:wasmlfs000000000000001").unwrap();
+    let d1 = Sha256Digest::hash(b"lfs-one");
+    let d2 = Sha256Digest::hash(b"lfs-two");
+
+    futures::executor::block_on(async {
+        let mut lookup_wire = HashMap::new();
+        lookup_wire.insert(d1.to_hex(), 1234u64);
+        bridge.state.lock().unwrap().repo_rpc_response =
+            Some(serde_json::to_string(&RpcEnvelope::Ok(lookup_wire)).unwrap());
+        let found = ports.lookup_lfs_objects(&repo, &[d1, d2]).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found.get(&d1), Some(&1234));
+
+        // Invalid hex key returned from RepoDO surfaces as PortError::Corrupt.
+        let mut corrupt_wire = HashMap::new();
+        corrupt_wire.insert("not-hex".to_owned(), 10u64);
+        bridge.state.lock().unwrap().repo_rpc_response =
+            Some(serde_json::to_string(&RpcEnvelope::Ok(corrupt_wire)).unwrap());
+        let err = ports.lookup_lfs_objects(&repo, &[d1]).await.unwrap_err();
+        assert!(matches!(err, PortError::Corrupt(_)));
+
+        let stored = vec![
+            StoredLfsObject {
+                oid: d1,
+                size: 1234,
+                created_at: UnixSeconds::new(1_700_000_001),
+            },
+            StoredLfsObject {
+                oid: d2,
+                size: 5678,
+                created_at: UnixSeconds::new(1_700_000_002),
+            },
+        ];
+        bridge.state.lock().unwrap().repo_rpc_response =
+            Some(serde_json::to_string(&RpcEnvelope::Ok(stored.clone())).unwrap());
+        assert_eq!(ports.list_lfs_objects(&repo).await.unwrap(), stored);
+
+        bridge.state.lock().unwrap().repo_rpc_response =
+            Some(serde_json::to_string(&RpcEnvelope::Ok(2u64)).unwrap());
+        assert_eq!(ports.delete_lfs_objects(&repo, &[d1, d2]).await.unwrap(), 2);
+
+        let presigned_resp = PresignedUrl {
+            url: url::Url::parse("https://acct.r2.cloudflarestorage.com/bucket/key?sig=1").unwrap(),
+            headers: vec![
+                (
+                    "Content-Type".to_owned(),
+                    "application/octet-stream".to_owned(),
+                ),
+                ("If-None-Match".to_owned(), "*".to_owned()),
+                (
+                    "x-amz-checksum-sha256".to_owned(),
+                    "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=".to_owned(),
+                ),
+            ],
+            expires_at_secs: 1_700_000_900,
+        };
+        bridge.state.lock().unwrap().presign_response =
+            Some(Some(serde_json::to_string(&presigned_resp).unwrap()));
+
+        let put_presigned = ports
+            .presign(PresignRequest {
+                method: PresignMethod::Put,
+                key: format!("lfs/{repo}/{}", d1.to_hex()),
+                expires_secs: 900,
+                content_type: Some("application/octet-stream".to_owned()),
+                content_length: Some(1234),
+                checksum_sha256_b64: Some(
+                    "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=".to_owned(),
+                ),
+                if_none_match_star: true,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(put_presigned, presigned_resp);
+
+        bridge.state.lock().unwrap().presign_response = Some(None);
+        assert_eq!(
+            ports
+                .presign(PresignRequest {
+                    method: PresignMethod::Get,
+                    key: format!("lfs/{repo}/{}", d1.to_hex()),
+                    expires_secs: 900,
+                    content_type: None,
+                    content_length: None,
+                    checksum_sha256_b64: None,
+                    if_none_match_star: false,
+                })
+                .await
+                .unwrap(),
+            None
+        );
+    });
+
+    let state = bridge.state.lock().unwrap();
+    assert_eq!(state.repo_rpc_calls[0].1, "lookupLfsObjects");
+    let lookup_payload: serde_json::Value =
+        serde_json::from_str(&state.repo_rpc_calls[0].2).unwrap();
+    assert_eq!(
+        lookup_payload,
+        serde_json::json!({ "oids": [d1.to_hex(), d2.to_hex()] })
+    );
+    assert_eq!(state.repo_rpc_calls[2].1, "listLfsObjects");
+    assert_eq!(state.repo_rpc_calls[2].2, "{}");
+    assert_eq!(state.repo_rpc_calls[3].1, "deleteLfsObjects");
+    let delete_payload: serde_json::Value =
+        serde_json::from_str(&state.repo_rpc_calls[3].2).unwrap();
+    assert_eq!(
+        delete_payload,
+        serde_json::json!({ "oids": [d1.to_hex(), d2.to_hex()] })
+    );
+
+    let put_req: serde_json::Value = serde_json::from_str(&state.presign_req_jsons[0]).unwrap();
+    assert_eq!(put_req["method"], serde_json::json!("PUT"));
+    assert_eq!(put_req["content_length"], serde_json::json!(1234));
+    assert_eq!(
+        put_req["checksum_sha256_b64"],
+        serde_json::json!("47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=")
+    );
+    assert_eq!(put_req["if_none_match_star"], serde_json::json!(true));
+
+    let get_req: serde_json::Value = serde_json::from_str(&state.presign_req_jsons[1]).unwrap();
+    assert_eq!(get_req["method"], serde_json::json!("GET"));
+    assert!(get_req.get("content_length").is_none());
+    assert!(get_req.get("checksum_sha256_b64").is_none());
+    assert!(get_req.get("if_none_match_star").is_none());
+}
+
+#[test]
 fn sign_service_jwt_and_wasm_boundary_parsers_reject_invalid_inputs() {
     let tok1 = execute_sign_service_jwt(
         "knot.example.com",
@@ -365,5 +505,73 @@ fn sign_service_jwt_and_wasm_boundary_parsers_reject_invalid_inputs() {
                 .await
                 .is_err()
         );
+    });
+}
+
+#[test]
+fn execute_run_lfs_gc_marshals_sweep_outcome_and_validates_repo_did() {
+    let config_json =
+        r#"{"hostname":"knot.example.com","service_url":"https://knot.example.com","admins":[]}"#;
+    let repo_did = "did:plc:wasmlfsgc00000000000001";
+    let bridge = Arc::new(StubHostBridge::default());
+    let dyn_bridge = Arc::clone(&bridge) as Arc<dyn HostBridge>;
+
+    futures::executor::block_on(async {
+        assert!(
+            execute_run_lfs_gc(
+                "not-a-did",
+                config_json,
+                TEST_SIGNING_KEY_HEX,
+                Arc::clone(&dyn_bridge),
+            )
+            .await
+            .is_err()
+        );
+
+        bridge.state.lock().unwrap().repo_rpc_response =
+            Some(serde_json::to_string(&RpcEnvelope::<Vec<StoredLfsObject>>::Ok(vec![])).unwrap());
+        let empty_json = execute_run_lfs_gc(
+            repo_did,
+            config_json,
+            TEST_SIGNING_KEY_HEX,
+            Arc::clone(&dyn_bridge),
+        )
+        .await
+        .unwrap();
+        let empty_outcome: LfsSweepOutcome = serde_json::from_str(&empty_json).unwrap();
+        assert_eq!(empty_outcome, LfsSweepOutcome::default());
+
+        let now_secs = (crate::bridge::platform_now_unix_micros() / 1_000_000) as i64;
+        let fresh_created = UnixSeconds::new(now_secs.saturating_sub(60));
+        let fresh_obj = StoredLfsObject {
+            oid: Sha256Digest::hash(b"fresh-lfs-blob"),
+            size: 14,
+            created_at: fresh_created,
+        };
+        bridge.state.lock().unwrap().repo_rpc_calls.clear();
+        bridge.state.lock().unwrap().repo_rpc_response =
+            Some(serde_json::to_string(&RpcEnvelope::Ok(vec![fresh_obj])).unwrap());
+
+        let fresh_json = execute_run_lfs_gc(
+            repo_did,
+            config_json,
+            TEST_SIGNING_KEY_HEX,
+            Arc::clone(&dyn_bridge),
+        )
+        .await
+        .unwrap();
+        let fresh_outcome: LfsSweepOutcome = serde_json::from_str(&fresh_json).unwrap();
+        assert_eq!(
+            fresh_outcome,
+            LfsSweepOutcome {
+                deleted: 0,
+                next_due_at: Some(fresh_created.saturating_add_secs(LFS_GC_GRACE_SECS)),
+            }
+        );
+
+        let calls = &bridge.state.lock().unwrap().repo_rpc_calls;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, repo_did);
+        assert_eq!(calls[0].1, "listLfsObjects");
     });
 }

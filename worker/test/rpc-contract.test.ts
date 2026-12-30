@@ -14,6 +14,7 @@ import type {
   CommitGraphPageDto,
   PackLocationDto,
   PackMetaDto,
+  StoredLfsObjectDto,
 } from "../src/do/repo/git-store.js";
 import { REPO_MIGRATIONS } from "../src/do/repo/index.js";
 import { applyMigrationsInTransaction } from "../src/do/util.js";
@@ -900,6 +901,14 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
       limitBytes: MAX_DEFAULT_BODY_BYTES,
       isReceivePack: false,
     });
+    expect(classifyRequestBodyRoute("POST", "/did:plc:abc/info/lfs/objects/verify")).toEqual({
+      limitBytes: MAX_DEFAULT_BODY_BYTES,
+      isReceivePack: false,
+    });
+    expect(classifyRequestBodyRoute("POST", "/alice.test/demo/info/lfs/objects/verify")).toEqual({
+      limitBytes: MAX_DEFAULT_BODY_BYTES,
+      isReceivePack: false,
+    });
 
     // Warm isolate IdentityCache: two authenticated requests for the same DID trigger only 1 PLC fetch
     const alice = await createTestAccount("did:plc:warmcachealice00000001", "warm-cache.test");
@@ -1420,5 +1429,84 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
       expect(histBlocks.ok.find((b) => b.cid === cids150[0])?.body_b64).toBe(btoa("body-0"));
       expect(histBlocks.ok.find((b) => b.cid === cids150[149])?.body_b64).toBe(btoa("body-149"));
     }
+
+    // 4. LFS object index RPCs: lookupLfsObjects (150 OIDs via json_each), listLfsObjects, deleteLfsObjects
+    const lfsHexOid = (n: number) => n.toString(16).padStart(64, "0");
+    const lfsOids150 = Array.from({ length: 150 }, (_, idx) => lfsHexOid(idx + 1));
+    const missingLfsOid = lfsHexOid(9999);
+
+    expect(
+      parseEnvelope<Record<string, number>>(
+        await repoStub.rpc("lookupLfsObjects", JSON.stringify({ oids: [] })),
+      ),
+    ).toEqual({ ok: {} });
+    expect(
+      parseEnvelope<number>(
+        await repoStub.rpc("deleteLfsObjects", JSON.stringify({ oids: [] })),
+      ),
+    ).toEqual({ ok: 0 });
+
+    // Seed 150 LFS objects with controlled created_at ordering to test (created_at ASC, oid ASC)
+    await runInDurableObject(repoStub, (_instance, state) => {
+      for (let idx = 0; idx < lfsOids150.length; idx++) {
+        const createdAt = idx < 2 ? 1_700_000_010 : 1_700_000_000 + idx;
+        state.storage.sql.exec(
+          "INSERT INTO lfs_objects (oid, size, created_at) VALUES (?, ?, ?)",
+          lfsOids150[idx]!,
+          100 + idx,
+          createdAt,
+        );
+      }
+    });
+
+    const lfsLookupAll = parseEnvelope<Record<string, number>>(
+      await repoStub.rpc(
+        "lookupLfsObjects",
+        JSON.stringify({ oids: [...lfsOids150, missingLfsOid, lfsOids150[0]] }),
+      ),
+    );
+    expect("ok" in lfsLookupAll).toBe(true);
+    if ("ok" in lfsLookupAll) {
+      expect(Object.keys(lfsLookupAll.ok)).toHaveLength(150);
+      expect(lfsLookupAll.ok[lfsOids150[0]!]).toBe(100);
+      expect(lfsLookupAll.ok[lfsOids150[149]!]).toBe(249);
+      expect(lfsLookupAll.ok[missingLfsOid]).toBeUndefined();
+    }
+
+    const lfsListed = parseEnvelope<StoredLfsObjectDto[]>(
+      await repoStub.rpc("listLfsObjects", "{}"),
+    );
+    expect("ok" in lfsListed).toBe(true);
+    if ("ok" in lfsListed) {
+      expect(lfsListed.ok).toHaveLength(150);
+      // Lowest created_at (1_700_000_002 for idx=2) comes first; ties at 1_700_000_010 break by oid ASC
+      expect(lfsListed.ok[0]).toEqual({
+        oid: lfsOids150[2]!,
+        size: 102,
+        created_at: 1_700_000_002,
+      });
+      const tiedAtTen = lfsListed.ok.filter((e) => e.created_at === 1_700_000_010);
+      expect(tiedAtTen.map((e) => e.oid)).toEqual([lfsOids150[0]!, lfsOids150[1]!, lfsOids150[10]!]);
+    }
+
+    // Delete 110 OIDs (>100 bind cap!) plus one missing OID via json_each
+    const deleteBatch = [...lfsOids150.slice(0, 110), missingLfsOid];
+    expect(
+      parseEnvelope<number>(
+        await repoStub.rpc("deleteLfsObjects", JSON.stringify({ oids: deleteBatch })),
+      ),
+    ).toEqual({ ok: 110 });
+
+    const remainingList = parseEnvelope<StoredLfsObjectDto[]>(
+      await repoStub.rpc("listLfsObjects", "{}"),
+    );
+    expect("ok" in remainingList && remainingList.ok).toHaveLength(40);
+    const remainingLookup = parseEnvelope<Record<string, number>>(
+      await repoStub.rpc(
+        "lookupLfsObjects",
+        JSON.stringify({ oids: [lfsOids150[0]!, lfsOids150[109]!, lfsOids150[110]!] }),
+      ),
+    );
+    expect(remainingLookup).toEqual({ ok: { [lfsOids150[110]!]: 210 } });
   });
 });

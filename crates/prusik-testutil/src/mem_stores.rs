@@ -12,8 +12,8 @@ use prusik_ports::{
     PrivateOp, PrivateOpsPage, PushCommitResult, PushCommitTx, RecordCidEntry, RecordCommitResult,
     RecordCommitTx, RecordVersionEntry, RecordVersionsPage, RecordWrite, RecordWriteKind,
     RefSnapshot, RegistryStore, RepoGitSnapshot, RepoListPage, RepoMetaStore, RepoPatch,
-    SignedAtCommit, SocialIndexEntry, SocialStanding, SpaceLease, StoredBlobMeta, StoredRecord,
-    SwapCondition,
+    SignedAtCommit, SocialIndexEntry, SocialStanding, SpaceLease, StoredBlobMeta, StoredLfsObject,
+    StoredRecord, SwapCondition,
 };
 use prusik_types::{
     AccountDid, BlobCid, BranchName, ContributionPolicy, ObjectFormat, Oid, RecordCid,
@@ -40,7 +40,7 @@ pub struct MemRepoState {
     pub standings: HashMap<AccountDid, SocialStanding>,
     pub head: Option<SignedAtCommit>,
     pub blobs: BTreeMap<BlobCid, StoredBlobMeta>,
-    pub lfs_objects: BTreeMap<Sha256Digest, u64>,
+    pub lfs_objects: BTreeMap<Sha256Digest, (u64, UnixSeconds)>,
     pub outbox: Vec<OutboxEntry>,
     pub jtis: HashMap<(AccountDid, String), u64>,
     pub leases: BTreeMap<ServiceDid, SpaceLease>,
@@ -286,6 +286,15 @@ impl MemRepoMetaStore {
 
     fn now_micros(&self) -> Option<u64> {
         self.clock.as_ref().map(|c| c.now_unix_micros())
+    }
+
+    fn now_unix_secs(&self) -> UnixSeconds {
+        UnixSeconds::new(
+            self.clock
+                .as_ref()
+                .map(|c| c.now_unix_seconds())
+                .unwrap_or(0),
+        )
     }
 
     fn validate_writes(state: &MemRepoState, writes: &[RecordWrite]) -> Result<(), PortError> {
@@ -1397,7 +1406,7 @@ impl RepoMetaStore for MemRepoMetaStore {
                 lfs_bytes: s
                     .lfs_objects
                     .values()
-                    .fold(0u64, |acc, &sz| acc.saturating_add(sz)),
+                    .fold(0u64, |acc, &(sz, _)| acc.saturating_add(sz)),
                 blob_bytes: s
                     .blobs
                     .values()
@@ -1413,10 +1422,85 @@ impl RepoMetaStore for MemRepoMetaStore {
         oid: &'a Sha256Digest,
         size: u64,
     ) -> BoxFuture<'a, Result<(), PortError>> {
-        if let Some(s) = self.repos.lock().unwrap().get_mut(repo) {
-            s.lfs_objects.insert(*oid, size);
-        }
-        Box::pin(async { Ok(()) })
+        let now = self.now_unix_secs();
+        let mut map = self.repos.lock().unwrap();
+        let res = match map.get_mut(repo) {
+            None => Err(PortError::NotFound(repo.to_string())),
+            Some(s) => {
+                s.lfs_objects.insert(*oid, (size, now));
+                Ok(())
+            }
+        };
+        drop(map);
+        Box::pin(async move { res })
+    }
+
+    fn lookup_lfs_objects<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+        oids: &'a [Sha256Digest],
+    ) -> BoxFuture<'a, Result<HashMap<Sha256Digest, u64>, PortError>> {
+        let res = self
+            .repos
+            .lock()
+            .unwrap()
+            .get(repo)
+            .map(|s| {
+                let mut found = HashMap::with_capacity(oids.len().min(s.lfs_objects.len()));
+                for oid in oids {
+                    if let Some(&(size, _)) = s.lfs_objects.get(oid) {
+                        found.insert(*oid, size);
+                    }
+                }
+                found
+            })
+            .ok_or_else(|| PortError::NotFound(repo.to_string()));
+        Box::pin(async move { res })
+    }
+
+    fn list_lfs_objects<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+    ) -> BoxFuture<'a, Result<Vec<StoredLfsObject>, PortError>> {
+        let res = self
+            .repos
+            .lock()
+            .unwrap()
+            .get(repo)
+            .map(|s| {
+                s.lfs_objects
+                    .iter()
+                    .map(|(&oid, &(size, created_at))| StoredLfsObject {
+                        oid,
+                        size,
+                        created_at,
+                    })
+                    .collect()
+            })
+            .ok_or_else(|| PortError::NotFound(repo.to_string()));
+        Box::pin(async move { res })
+    }
+
+    fn delete_lfs_objects<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+        oids: &'a [Sha256Digest],
+    ) -> BoxFuture<'a, Result<u64, PortError>> {
+        let mut map = self.repos.lock().unwrap();
+        let res = match map.get_mut(repo) {
+            None => Err(PortError::NotFound(repo.to_string())),
+            Some(s) => {
+                let mut deleted = 0u64;
+                for oid in oids {
+                    if s.lfs_objects.remove(oid).is_some() {
+                        deleted += 1;
+                    }
+                }
+                Ok(deleted)
+            }
+        };
+        drop(map);
+        Box::pin(async move { res })
     }
 
     fn export_git_snapshot<'a>(
@@ -2034,6 +2118,89 @@ mod tests {
                     .await
                     .unwrap()
             );
+        });
+    }
+
+    #[test]
+    fn mem_repo_meta_lfs_objects_lifecycle_and_not_found() {
+        futures::executor::block_on(async {
+            let repo = RepoDid::new("did:plc:repo22222222222222222222").unwrap();
+            let missing = RepoDid::new("did:plc:missing22222222222222222").unwrap();
+            let clock = Arc::new(ManualClock::new(1_700_000_000_000_000));
+            let meta = MemRepoMetaStore::with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+            meta.add_repo(default_hosted_repo(repo.clone(), "main"));
+
+            let oid_a = Sha256Digest::hash(b"alpha");
+            let oid_b = Sha256Digest::hash(b"beta");
+            let oid_c = Sha256Digest::hash(b"gamma");
+
+            meta.record_lfs_object(&repo, &oid_a, 100).await.unwrap();
+            clock.advance_secs(42);
+            meta.record_lfs_object(&repo, &oid_b, 250).await.unwrap();
+
+            assert_eq!(meta.storage_usage(&repo).await.unwrap().lfs_bytes, 350);
+
+            let found = meta
+                .lookup_lfs_objects(&repo, &[oid_a, oid_c, oid_a, oid_b])
+                .await
+                .unwrap();
+            assert_eq!(found.len(), 2);
+            assert_eq!(found.get(&oid_a), Some(&100));
+            assert_eq!(found.get(&oid_b), Some(&250));
+            assert!(
+                meta.lookup_lfs_objects(&repo, &[])
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+
+            let listed = meta.list_lfs_objects(&repo).await.unwrap();
+            let mut expected = vec![
+                StoredLfsObject {
+                    oid: oid_a,
+                    size: 100,
+                    created_at: UnixSeconds::new(1_700_000_000),
+                },
+                StoredLfsObject {
+                    oid: oid_b,
+                    size: 250,
+                    created_at: UnixSeconds::new(1_700_000_042),
+                },
+            ];
+            expected.sort_by_key(|obj| obj.oid);
+            assert_eq!(listed, expected);
+
+            let deleted = meta
+                .delete_lfs_objects(&repo, &[oid_a, oid_a, oid_c])
+                .await
+                .unwrap();
+            assert_eq!(deleted, 1);
+            assert_eq!(meta.storage_usage(&repo).await.unwrap().lfs_bytes, 250);
+            assert_eq!(
+                meta.list_lfs_objects(&repo).await.unwrap(),
+                vec![StoredLfsObject {
+                    oid: oid_b,
+                    size: 250,
+                    created_at: UnixSeconds::new(1_700_000_042),
+                }]
+            );
+
+            assert!(matches!(
+                meta.record_lfs_object(&missing, &oid_a, 10).await,
+                Err(PortError::NotFound(_))
+            ));
+            assert!(matches!(
+                meta.lookup_lfs_objects(&missing, &[oid_a]).await,
+                Err(PortError::NotFound(_))
+            ));
+            assert!(matches!(
+                meta.list_lfs_objects(&missing).await,
+                Err(PortError::NotFound(_))
+            ));
+            assert!(matches!(
+                meta.delete_lfs_objects(&missing, &[oid_a]).await,
+                Err(PortError::NotFound(_))
+            ));
         });
     }
 }

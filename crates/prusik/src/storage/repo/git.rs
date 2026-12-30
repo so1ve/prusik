@@ -615,10 +615,12 @@ pub(super) fn apply_compaction(
     Ok(())
 }
 
-pub(super) fn schedule_compaction(conn: &Connection, delay_secs: u64) -> Result<(), PortError> {
-    let at = SystemClock
-        .now_unix_seconds()
-        .saturating_add(delay_secs as i64);
+pub(super) fn schedule_compaction(
+    conn: &Connection,
+    now_secs: i64,
+    delay_secs: u64,
+) -> Result<(), PortError> {
+    let at = now_secs.saturating_add(delay_secs as i64);
     conn.execute(
         "INSERT OR REPLACE INTO compaction_schedule (id, scheduled_at) VALUES (1, ?1)",
         params![at],

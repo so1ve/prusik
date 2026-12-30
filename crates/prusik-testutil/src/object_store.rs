@@ -257,6 +257,10 @@ pub async fn collect_bounded(mut stream: ByteStream, max_bytes: u64) -> Result<B
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use prusik_ports::PresignMethod;
+
     use super::*;
 
     #[test]
@@ -275,6 +279,40 @@ mod tests {
             ]));
             let err = collect_bounded(chunks_over, 10).await.unwrap_err();
             assert!(matches!(err, PortError::TooLarge { limit: 10 }));
+        });
+    }
+
+    #[test]
+    fn list_preserves_last_modified_and_presign_forwards_request() {
+        futures::executor::block_on(async {
+            let captured = Arc::new(Mutex::new(None));
+            let captured_clone = Arc::clone(&captured);
+            let store = MemObjectStore::new().with_presigner(move |req| {
+                *captured_clone.lock().unwrap() = Some(req);
+                Ok(None)
+            });
+
+            store.insert_with_last_modified("lfs/repo/a", b"aaa".as_slice(), Some(1_700_000_123));
+            store.insert_with_last_modified("lfs/repo/b", b"bb".as_slice(), None);
+
+            let page = store.list("lfs/repo/", None, 10).await.unwrap();
+            assert_eq!(page.objects.len(), 2);
+            assert_eq!(page.objects[0].key, "lfs/repo/a");
+            assert_eq!(page.objects[0].last_modified_secs, Some(1_700_000_123));
+            assert_eq!(page.objects[1].key, "lfs/repo/b");
+            assert_eq!(page.objects[1].last_modified_secs, None);
+
+            let req = PresignRequest {
+                method: PresignMethod::Put,
+                key: "lfs/repo/c".to_owned(),
+                expires_secs: 900,
+                content_type: Some("application/octet-stream".to_owned()),
+                content_length: Some(512),
+                checksum_sha256_b64: Some("abc123==".to_owned()),
+                if_none_match_star: true,
+            };
+            assert_eq!(store.presign(req.clone()).await.unwrap(), None);
+            assert_eq!(captured.lock().unwrap().as_ref(), Some(&req));
         });
     }
 }

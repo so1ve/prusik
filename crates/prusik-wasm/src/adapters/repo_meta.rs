@@ -1,6 +1,8 @@
 //! [`GitMetaReader`] and [`RepoMetaStore`] implementation for [`BridgePorts`]
 //! over `HostBridge::repo_rpc`.
 
+use std::collections::HashMap;
+
 use bytes::Bytes;
 use prusik_ports::{
     BlobListPage, BoxFuture, CommitGraphPage, CommitGraphQuery, CommitRow, CompactionSwapTx,
@@ -8,7 +10,7 @@ use prusik_ports::{
     ListRecordVersionsQuery, ListRecordsQuery, PackLocation, PackMeta, PortError, PrivateOpsPage,
     PushCommitResult, PushCommitTx, RecordCidEntry, RecordCommitResult, RecordCommitTx,
     RecordVersionsPage, RefSnapshot, RepoGitSnapshot, RepoMetaStore, RepoPatch, SignedAtCommit,
-    SocialIndexEntry, SocialStanding, SpaceLease, StoredBlobMeta, StoredRecord,
+    SocialIndexEntry, SocialStanding, SpaceLease, StoredBlobMeta, StoredLfsObject, StoredRecord,
 };
 use prusik_types::{
     AccountDid, BlobCid, Oid, RecordCid, RecordCollection, RecordRkey, RepoDid, Sha256Digest,
@@ -460,6 +462,48 @@ impl RepoMetaStore for BridgePorts {
                 .await?;
 
             Ok(())
+        })
+    }
+
+    fn lookup_lfs_objects<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+        oids: &'a [Sha256Digest],
+    ) -> BoxFuture<'a, Result<HashMap<Sha256Digest, u64>, PortError>> {
+        Box::pin(async move {
+            let hex_oids: Vec<String> = oids.iter().copied().map(Sha256Digest::to_hex).collect();
+            let raw: HashMap<String, u64> = self
+                .call_repo(repo, "lookupLfsObjects", &json!({ "oids": hex_oids }))
+                .await?;
+            let mut out = HashMap::with_capacity(raw.len());
+            for (oid_hex, size) in raw {
+                let digest = Sha256Digest::from_hex(&oid_hex).map_err(|err| {
+                    PortError::Corrupt(format!("invalid LFS oid in lookupLfsObjects: {err}"))
+                })?;
+                out.insert(digest, size);
+            }
+
+            Ok(out)
+        })
+    }
+
+    fn list_lfs_objects<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+    ) -> BoxFuture<'a, Result<Vec<StoredLfsObject>, PortError>> {
+        Box::pin(async move { self.call_repo_empty(repo, "listLfsObjects").await })
+    }
+
+    fn delete_lfs_objects<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+        oids: &'a [Sha256Digest],
+    ) -> BoxFuture<'a, Result<u64, PortError>> {
+        Box::pin(async move {
+            let hex_oids: Vec<String> = oids.iter().copied().map(Sha256Digest::to_hex).collect();
+
+            self.call_repo(repo, "deleteLfsObjects", &json!({ "oids": hex_oids }))
+                .await
         })
     }
 

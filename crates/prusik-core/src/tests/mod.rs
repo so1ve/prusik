@@ -131,6 +131,14 @@ fn is_large_body_route_matches_streaming_upload_routes_only() {
         "/did:plc:repo1234567890abcdefghij/info/lfs/objects/batch"
     ));
     assert!(!is_large_body_route(
+        &Method::POST,
+        "/did:plc:repo1234567890abcdefghij/info/lfs/objects/verify"
+    ));
+    assert!(!is_large_body_route(
+        &Method::POST,
+        "/alice.example.com/demo.git/info/lfs/objects/verify"
+    ));
+    assert!(!is_large_body_route(
         &Method::GET,
         &format!("/did:plc:repo1234567890abcdefghij/info/lfs/objects/{oid}")
     ));

@@ -183,66 +183,142 @@ describe("Phase 1 platform drivers", () => {
     ).toBeNull();
 
     const fixedDate = new Date("2026-12-28T12:00:00Z");
-    const signed = await presignR2Url(
+    const creds = {
+      accountId: "0123456789abcdef0123456789abcdef",
+      accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+      secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+      bucketName: "prusik-objects",
+    };
+    const host = "0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com";
+    const signCanonical = (canonicalReq: string): string => {
+      const canonicalHash = createHash("sha256").update(canonicalReq).digest("hex");
+      const stringToSign = [
+        "AWS4-HMAC-SHA256",
+        "20261228T120000Z",
+        "20261228/auto/s3/aws4_request",
+        canonicalHash,
+      ].join("\n");
+      const kDate = createHmac("sha256", `AWS4${creds.secretAccessKey}`)
+        .update("20261228")
+        .digest();
+      const kRegion = createHmac("sha256", kDate).update("auto").digest();
+      const kService = createHmac("sha256", kRegion).update("s3").digest();
+      const kSigning = createHmac("sha256", kService).update("aws4_request").digest();
+      return createHmac("sha256", kSigning).update(stringToSign).digest("hex");
+    };
+
+    // GET presign binds only `host` and emits no extra headers
+    const signedGet = await presignR2Url(
+      creds,
       {
-        accountId: "0123456789abcdef0123456789abcdef",
-        accessKeyId: "AKIAIOSFODNN7EXAMPLE",
-        secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-        bucketName: "prusik-objects",
-      },
-      {
-        method: "PUT",
+        method: "GET",
         key: "lfs/did:plc:repo1/abcd",
         expires_secs: 900,
-        content_type: "application/octet-stream",
       },
       fixedDate,
     );
-    const parsed = new URL(signed.url);
-    expect(parsed.host).toBe("0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com");
-    expect(parsed.pathname).toBe("/prusik-objects/lfs/did%3Aplc%3Arepo1/abcd");
-    expect(parsed.searchParams.get("X-Amz-Algorithm")).toBe("AWS4-HMAC-SHA256");
-    expect(parsed.searchParams.get("X-Amz-Credential")).toBe(
+    const parsedGet = new URL(signedGet.url);
+    expect(parsedGet.host).toBe(host);
+    expect(parsedGet.pathname).toBe("/prusik-objects/lfs/did%3Aplc%3Arepo1/abcd");
+    expect(parsedGet.searchParams.get("X-Amz-Algorithm")).toBe("AWS4-HMAC-SHA256");
+    expect(parsedGet.searchParams.get("X-Amz-Credential")).toBe(
       "AKIAIOSFODNN7EXAMPLE/20261228/auto/s3/aws4_request",
     );
-    expect(parsed.searchParams.get("X-Amz-Date")).toBe("20261228T120000Z");
-    expect(parsed.searchParams.get("X-Amz-Expires")).toBe("900");
-    expect(parsed.searchParams.get("X-Amz-SignedHeaders")).toBe("host");
-    expect(parsed.searchParams.get("X-Amz-Signature")).toMatch(/^[0-9a-f]{64}$/);
-    expect(signed.headers).toEqual([["content-type", "application/octet-stream"]]);
-    expect(signed.expires_at_secs).toBe(Math.floor(fixedDate.getTime() / 1000) + 900);
+    expect(parsedGet.searchParams.get("X-Amz-Date")).toBe("20261228T120000Z");
+    expect(parsedGet.searchParams.get("X-Amz-Expires")).toBe("900");
+    expect(parsedGet.searchParams.get("X-Amz-SignedHeaders")).toBe("host");
+    expect(signedGet.headers).toEqual([]);
+    expect(signedGet.expires_at_secs).toBe(Math.floor(fixedDate.getTime() / 1000) + 900);
 
-    // Independently verify AWS SigV4 signature via node:crypto HMAC-SHA256
-    const canonicalQuery = [
+    const getCanonicalQuery = [
       "X-Amz-Algorithm=AWS4-HMAC-SHA256",
       `X-Amz-Credential=${encodeURIComponent("AKIAIOSFODNN7EXAMPLE/20261228/auto/s3/aws4_request")}`,
       "X-Amz-Date=20261228T120000Z",
       "X-Amz-Expires=900",
       "X-Amz-SignedHeaders=host",
     ].join("&");
-    const canonicalReq = [
-      "PUT",
+    const getCanonicalReq = [
+      "GET",
       "/prusik-objects/lfs/did%3Aplc%3Arepo1/abcd",
-      canonicalQuery,
-      "host:0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com\n",
+      getCanonicalQuery,
+      `host:${host}\n`,
       "host",
       "UNSIGNED-PAYLOAD",
     ].join("\n");
-    const canonicalHash = createHash("sha256").update(canonicalReq).digest("hex");
-    const stringToSign = [
-      "AWS4-HMAC-SHA256",
-      "20261228T120000Z",
-      "20261228/auto/s3/aws4_request",
-      canonicalHash,
+    expect(parsedGet.searchParams.get("X-Amz-Signature")).toBe(signCanonical(getCanonicalReq));
+
+    // PUT presign binds content-length, content-type, host, if-none-match, and x-amz-checksum-sha256
+    // while omitting Content-Length from returned headers
+    const checksumB64 = createHash("sha256").update("lfs-object-body").digest("base64");
+    const signedPut = await presignR2Url(
+      creds,
+      {
+        method: "PUT",
+        key: "lfs/did:plc:repo1/abcd",
+        expires_secs: 900,
+        content_type: "application/octet-stream",
+        content_length: 4096,
+        checksum_sha256_b64: checksumB64,
+        if_none_match_star: true,
+      },
+      fixedDate,
+    );
+    const parsedPut = new URL(signedPut.url);
+    const expectedSignedHeaders =
+      "content-length;content-type;host;if-none-match;x-amz-checksum-sha256";
+    expect(parsedPut.searchParams.get("X-Amz-SignedHeaders")).toBe(expectedSignedHeaders);
+    expect(parsedPut.searchParams.get("X-Amz-Signature")).toMatch(/^[0-9a-f]{64}$/);
+    expect(signedPut.headers).toEqual([
+      ["Content-Type", "application/octet-stream"],
+      ["If-None-Match", "*"],
+      ["x-amz-checksum-sha256", checksumB64],
+    ]);
+    expect(
+      signedPut.headers.some(([name]) => name.toLowerCase() === "content-length"),
+    ).toBe(false);
+    expect(signedPut.expires_at_secs).toBe(Math.floor(fixedDate.getTime() / 1000) + 900);
+
+    // Independently verify PUT AWS SigV4 signature via node:crypto HMAC-SHA256
+    const putCanonicalQuery = [
+      "X-Amz-Algorithm=AWS4-HMAC-SHA256",
+      `X-Amz-Credential=${encodeURIComponent("AKIAIOSFODNN7EXAMPLE/20261228/auto/s3/aws4_request")}`,
+      "X-Amz-Date=20261228T120000Z",
+      "X-Amz-Expires=900",
+      `X-Amz-SignedHeaders=${encodeURIComponent(expectedSignedHeaders)}`,
+    ].join("&");
+    const putCanonicalHeaders = [
+      "content-length:4096",
+      "content-type:application/octet-stream",
+      `host:${host}`,
+      "if-none-match:*",
+      `x-amz-checksum-sha256:${checksumB64}`,
+      "",
     ].join("\n");
-    const kDate = createHmac("sha256", "AWS4wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
-      .update("20261228")
-      .digest();
-    const kRegion = createHmac("sha256", kDate).update("auto").digest();
-    const kService = createHmac("sha256", kRegion).update("s3").digest();
-    const kSigning = createHmac("sha256", kService).update("aws4_request").digest();
-    const expectedSig = createHmac("sha256", kSigning).update(stringToSign).digest("hex");
-    expect(parsed.searchParams.get("X-Amz-Signature")).toBe(expectedSig);
+    const putCanonicalReq = [
+      "PUT",
+      "/prusik-objects/lfs/did%3Aplc%3Arepo1/abcd",
+      putCanonicalQuery,
+      putCanonicalHeaders,
+      expectedSignedHeaders,
+      "UNSIGNED-PAYLOAD",
+    ].join("\n");
+    expect(parsedPut.searchParams.get("X-Amz-Signature")).toBe(signCanonical(putCanonicalReq));
+
+    // Zero-byte PUT still binds content-length:0 without emitting Content-Length header
+    const signedEmptyPut = await presignR2Url(
+      creds,
+      {
+        method: "PUT",
+        key: "lfs/did:plc:repo1/empty",
+        expires_secs: 900,
+        content_length: 0,
+      },
+      fixedDate,
+    );
+    expect(new URL(signedEmptyPut.url).searchParams.get("X-Amz-SignedHeaders")).toBe(
+      "content-length;host",
+    );
+    expect(signedEmptyPut.headers).toEqual([]);
 
     await store.deleteBatch(["packs/r2unit/a.pack", "packs/r2unit/b.pack"]);
     expect(await store.head("packs/r2unit/a.pack")).toBeNull();

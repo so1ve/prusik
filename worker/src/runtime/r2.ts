@@ -25,6 +25,9 @@ export interface PresignRequestDto {
   key: string;
   expires_secs: number;
   content_type?: string | null;
+  content_length?: number | null;
+  checksum_sha256_b64?: string | null;
+  if_none_match_star?: boolean;
 }
 
 interface PresignedUrlDto {
@@ -106,7 +109,37 @@ export async function presignR2Url(
   const host = origin.host;
   const canonicalUri = encodeS3Path(creds.bucketName, req.key);
   const credentialScope = `${dateStamp}/${region}/${service}/aws4_request`;
-  const signedHeaders = "host";
+
+  const canonicalHeaderPairs: [string, string][] = [["host", host]];
+  const headers: [string, string][] = [];
+
+  if (req.content_length !== undefined && req.content_length !== null) {
+    if (!Number.isSafeInteger(req.content_length) || req.content_length < 0) {
+      throw PortBridgeError.invalidInput(`invalid presign content_length: ${req.content_length}`);
+    }
+    canonicalHeaderPairs.push(["content-length", String(req.content_length)]);
+  }
+
+  const contentType = req.content_type?.trim();
+  if (contentType) {
+    canonicalHeaderPairs.push(["content-type", contentType]);
+    headers.push(["Content-Type", contentType]);
+  }
+
+  if (req.if_none_match_star) {
+    canonicalHeaderPairs.push(["if-none-match", "*"]);
+    headers.push(["If-None-Match", "*"]);
+  }
+
+  const checksumSha256 = req.checksum_sha256_b64?.trim();
+  if (checksumSha256) {
+    canonicalHeaderPairs.push(["x-amz-checksum-sha256", checksumSha256]);
+    headers.push(["x-amz-checksum-sha256", checksumSha256]);
+  }
+
+  canonicalHeaderPairs.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const signedHeaders = canonicalHeaderPairs.map(([k]) => k).join(";");
+  const canonicalHeaders = canonicalHeaderPairs.map(([k, v]) => `${k}:${v}\n`).join("");
 
   const queryParams: [string, string][] = [
     ["X-Amz-Algorithm", "AWS4-HMAC-SHA256"],
@@ -121,7 +154,6 @@ export async function presignR2Url(
     .map(([k, v]) => `${encodeRfc3986(k)}=${encodeRfc3986(v)}`)
     .join("&");
 
-  const canonicalHeaders = `host:${host}\n`;
   const canonicalRequest = [
     method,
     canonicalUri,
@@ -145,10 +177,6 @@ export async function presignR2Url(
   const signature = (await hmacSha256(kSigning, stringToSign)).toHex();
 
   const url = `${origin.protocol}//${host}${canonicalUri}?${canonicalQueryString}&X-Amz-Signature=${signature}`;
-  const headers: [string, string][] = [];
-  if (req.content_type) {
-    headers.push(["content-type", req.content_type]);
-  }
 
   return {
     url,

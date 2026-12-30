@@ -1466,6 +1466,36 @@ async fn git_lfs_range_sha256_mismatch_gzip_bomb_and_native_knot_router_smoke() 
     let ok_body = ok_put.text().await.unwrap();
     assert_eq!(ok_status, StatusCode::OK, "LFS PUT failed: {ok_body}");
 
+    // Verify endpoint is idempotent for already-recorded objects (200 {}) and
+    // returns 404 for unknown OIDs.
+    let verify_ok = srv
+        .http
+        .post(format!(
+            "{}/{repo_did}/info/lfs/objects/verify",
+            srv.base_url
+        ))
+        .bearer_auth(&push_tok)
+        .json(&json!({ "oid": oid, "size": payload.len() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(verify_ok.status(), StatusCode::OK);
+    assert_eq!(verify_ok.json::<Value>().await.unwrap(), json!({}));
+
+    let missing_oid = lowercase_hex(&Sha256Digest::hash(b"missing-lfs-verify-oid").bytes());
+    let verify_missing = srv
+        .http
+        .post(format!(
+            "{}/{repo_did}/info/lfs/objects/verify",
+            srv.base_url
+        ))
+        .bearer_auth(&push_tok)
+        .json(&json!({ "oid": missing_oid, "size": 12 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(verify_missing.status(), StatusCode::NOT_FOUND);
+
     // Batch download -> GET full + 304 + 206 Range
     let batch_dn = srv
         .http

@@ -1,18 +1,18 @@
 //! Background repository maintenance sweepers for [`NativeKnot`]:
 //! - transactional public outbox flushing
-//! - LSM packfile compaction
+//! - LSM packfile compaction and orphan Git LFS garbage collection
 //! - retired packfile garbage collection
 
 use std::future::Future;
 
+use http::StatusCode;
 use prusik_git::{pack_object_key, should_compact};
 use prusik_ports::{
-    Clock, GitMetaReader, HostedRepo, ObjectStore, PortError, RegistryStore, RepoMetaStore,
+    GitMetaReader, HostedRepo, ObjectStore, PortError, RegistryStore, RepoMetaStore,
 };
 use prusik_types::{RepoDid, Visibility};
 
 use super::server::NativeKnot;
-use crate::SystemClock;
 use crate::storage::repo::MaintenanceKind;
 
 const RETIRED_PACK_RETRY_BACKOFF_SECS: i64 = 60;
@@ -165,7 +165,7 @@ impl NativeKnot {
     ///
     /// Returns the total number of retired pack rows permanently removed.
     pub async fn sweep_retired_packs(&self) -> usize {
-        let now_secs = SystemClock.now_unix_seconds();
+        let now_secs = self.service.clock().now_unix_seconds();
         self.run_maintenance_sweep(
             MaintenanceKind::RetiredPacks,
             "retired pack GC",
@@ -221,6 +221,8 @@ impl NativeKnot {
             }
         };
         if !needs_compact {
+            self.sweep_due_lfs_for_repo(repo_did, now_secs, seen_gen.is_none())
+                .await;
             let scheduled = self
                 .meta
                 .has_scheduled_compaction(repo_did)
@@ -237,6 +239,8 @@ impl NativeKnot {
 
         match self.service.run_compaction(repo_did).await {
             Ok(summary) => {
+                self.sweep_due_lfs_for_repo(repo_did, now_secs, seen_gen.is_none())
+                    .await;
                 let still_scheduled = self
                     .meta
                     .has_scheduled_compaction(repo_did)
@@ -273,29 +277,132 @@ impl NativeKnot {
                         .schedule_compaction(repo_did, RETIRED_PACK_RETRY_BACKOFF_SECS as u64)
                         .await;
                 }
+                if seen_gen.is_none() && err.status() != StatusCode::NOT_FOUND {
+                    let retry_at = self
+                        .service
+                        .clock()
+                        .now_unix_seconds()
+                        .saturating_add(RETIRED_PACK_RETRY_BACKOFF_SECS);
+                    self.meta.schedule_lfs_unverified(repo_did, retry_at);
+                    self.meta.schedule_lfs_unreferenced(repo_did, retry_at);
+                }
                 self.meta.mark_dirty(MaintenanceKind::Compaction, repo_did);
                 0
             }
         }
     }
 
-    /// Runs due scheduled compactions and L0 threshold-triggered compactions
-    /// across repositories with pending/recent pack activity (performing a
-    /// one-time full registry scan on disk startup, then avoiding unnecessary
-    /// opens of idle untouched repositories).
+    async fn sweep_due_lfs_for_repo(&self, repo_did: &RepoDid, now_secs: i64, force_full: bool) {
+        let (due_unverified, due_unreferenced) =
+            self.meta.take_due_lfs_sweeps_for_repo(repo_did, now_secs);
+        let run_unverified = force_full || due_unverified;
+        let run_unreferenced = force_full || due_unreferenced;
+        if run_unverified || run_unreferenced {
+            self.sweep_lfs_for_repo(repo_did, run_unverified, run_unreferenced)
+                .await;
+        }
+    }
+
+    async fn sweep_lfs_for_repo(
+        &self,
+        repo_did: &RepoDid,
+        run_unverified: bool,
+        run_unreferenced: bool,
+    ) {
+        if run_unverified {
+            match self.service.sweep_unverified_lfs(repo_did).await {
+                Ok(outcome) => {
+                    if outcome.deleted > 0 {
+                        tracing::debug!(
+                            repo = %repo_did,
+                            deleted = outcome.deleted,
+                            "swept unverified LFS objects"
+                        );
+                    }
+                    if let Some(next_due) = outcome.next_due_at {
+                        self.meta.schedule_lfs_unverified(repo_did, next_due.get());
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        repo = %repo_did,
+                        error = %err,
+                        "background unverified LFS sweep failed"
+                    );
+                    if err.status() != StatusCode::NOT_FOUND {
+                        self.meta.schedule_lfs_unverified(
+                            repo_did,
+                            self.service
+                                .clock()
+                                .now_unix_seconds()
+                                .saturating_add(RETIRED_PACK_RETRY_BACKOFF_SECS),
+                        );
+                    }
+                }
+            }
+        }
+        if run_unreferenced {
+            match self.service.sweep_unreferenced_lfs(repo_did).await {
+                Ok(outcome) => {
+                    if outcome.deleted > 0 {
+                        tracing::debug!(
+                            repo = %repo_did,
+                            deleted = outcome.deleted,
+                            "swept unreferenced LFS objects"
+                        );
+                    }
+                    if let Some(next_due) = outcome.next_due_at {
+                        self.meta
+                            .schedule_lfs_unreferenced(repo_did, next_due.get());
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        repo = %repo_did,
+                        error = %err,
+                        "background unreferenced LFS sweep failed"
+                    );
+                    if err.status() != StatusCode::NOT_FOUND {
+                        self.meta.schedule_lfs_unreferenced(
+                            repo_did,
+                            self.service
+                                .clock()
+                                .now_unix_seconds()
+                                .saturating_add(RETIRED_PACK_RETRY_BACKOFF_SECS),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs due scheduled compactions, L0 threshold-triggered compactions, and
+    /// due orphan Git LFS sweeps across repositories with pending/recent pack
+    /// or LFS activity (performing a one-time full registry scan on disk
+    /// startup, then avoiding unnecessary opens of idle untouched
+    /// repositories).
     ///
     /// Returns the number of repositories compacted.
     pub async fn sweep_compactions(&self) -> usize {
-        let now_secs = SystemClock.now_unix_seconds();
-        self.run_maintenance_sweep(
-            MaintenanceKind::Compaction,
-            "compaction sweep",
-            |repo_did, seen_gen, _| async move {
-                self.sweep_compaction_for_repo(&repo_did, now_secs, seen_gen)
-                    .await
-            },
-        )
-        .await
+        let now_secs = self.service.clock().now_unix_seconds();
+        let compacted = self
+            .run_maintenance_sweep(
+                MaintenanceKind::Compaction,
+                "compaction sweep",
+                |repo_did, seen_gen, _| async move {
+                    self.sweep_compaction_for_repo(&repo_did, now_secs, seen_gen)
+                        .await
+                },
+            )
+            .await;
+
+        for (repo_did, run_unverified, run_unreferenced) in self.meta.take_due_lfs_sweeps(now_secs)
+        {
+            self.sweep_lfs_for_repo(&repo_did, run_unverified, run_unreferenced)
+                .await;
+        }
+
+        compacted
     }
 
     async fn flush_repo_outbox(&self, repo: &RepoDid) -> usize {
@@ -338,7 +445,7 @@ impl NativeKnot {
                     }
                 }
                 Err(err) => {
-                    let now = SystemClock.now_unix_seconds();
+                    let now = self.service.clock().now_unix_seconds();
                     match self
                         .meta
                         .record_outbox_failure(&entry.repo_did, entry.rev, now)

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use bytes::Bytes;
 use prusik_types::{
     AccountDid, BlobCid, BranchName, ContributionPolicy, HandoverPhase, ImportStatusKind, KnotId,
@@ -359,6 +361,15 @@ pub struct ImportState {
     pub updated_at: UnixSeconds,
 }
 
+/// Persisted metadata for a Git LFS object tracked in a repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredLfsObject {
+    #[serde(with = "crate::serde_helpers::sha256_hex")]
+    pub oid: Sha256Digest,
+    pub size: u64,
+    pub created_at: UnixSeconds,
+}
+
 /// Persisted state machine record for a Tangled foster-knot repository
 /// handover.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -599,6 +610,28 @@ pub trait RepoMetaStore: GitMetaReader + MaybeSend + 'static {
         size: u64,
     ) -> BoxFuture<'a, Result<(), PortError>>;
 
+    /// Looks up recorded Git LFS object byte sizes by SHA-256 OID, returning
+    /// only the OIDs present in `repo`.
+    fn lookup_lfs_objects<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+        oids: &'a [Sha256Digest],
+    ) -> BoxFuture<'a, Result<HashMap<Sha256Digest, u64>, PortError>>;
+
+    /// Lists all Git LFS objects recorded for `repo`.
+    fn list_lfs_objects<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+    ) -> BoxFuture<'a, Result<Vec<StoredLfsObject>, PortError>>;
+
+    /// Deletes the specified Git LFS object metadata records from `repo` and
+    /// returns the number of rows removed.
+    fn delete_lfs_objects<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+        oids: &'a [Sha256Digest],
+    ) -> BoxFuture<'a, Result<u64, PortError>>;
+
     /// Exports a consistent point-in-time snapshot of all Git metadata
     /// (format, default branch, refs, packs including inline pack bytes,
     /// object locations, and commit-graph rows) for stateless remote compute.
@@ -667,5 +700,34 @@ mod tests {
         assert_eq!(hosted.default_branch.as_str(), "trunk");
         assert_eq!(hosted.contribution_policy, ContributionPolicy::Anyone);
         assert_eq!(hosted.description.as_deref(), Some("updated"));
+    }
+
+    #[test]
+    fn stored_lfs_object_json_roundtrip() {
+        let oid = Sha256Digest::hash(b"hello lfs");
+        let obj = StoredLfsObject {
+            oid,
+            size: 9,
+            created_at: UnixSeconds::new(1_700_000_000),
+        };
+        let value = serde_json::to_value(&obj).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "oid": oid.to_hex(),
+                "size": 9,
+                "created_at": 1_700_000_000
+            })
+        );
+        let decoded: StoredLfsObject = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, obj);
+        assert!(
+            serde_json::from_value::<StoredLfsObject>(serde_json::json!({
+                "oid": "not-hex",
+                "size": 9,
+                "created_at": 1_700_000_000
+            }))
+            .is_err()
+        );
     }
 }

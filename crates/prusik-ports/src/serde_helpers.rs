@@ -158,3 +158,32 @@ pub mod plain_blob_cid_vec {
         }
     }
 }
+
+pub mod sha256_hex {
+    use prusik_types::Sha256Digest;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S>(value: &Sha256Digest, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if serializer.is_human_readable() {
+            serializer.serialize_str(&value.to_hex())
+        } else {
+            value.bytes().serialize(serializer)
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Sha256Digest, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        if deserializer.is_human_readable() {
+            let raw = String::deserialize(deserializer)?;
+            Sha256Digest::from_hex(&raw).map_err(serde::de::Error::custom)
+        } else {
+            let bytes = <[u8; 32]>::deserialize(deserializer)?;
+            Ok(Sha256Digest::new(bytes))
+        }
+    }
+}

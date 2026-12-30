@@ -35,6 +35,7 @@ pub use git::compute::{
     execute_remote_sync, paginate_commits, walk_commit_graph_from_tip,
 };
 pub use git::http::StreamingReceivePackPlan;
+pub use git::lfs::LfsSweepOutcome;
 pub use http_types::{
     CoreBody, CoreError, CoreRequest, CoreResponse, CoreResult, finalize_response,
 };
@@ -54,7 +55,9 @@ pub mod lfs {
     pub use crate::git::lfs::{
         BATCH_MEDIA_TYPE, BatchAction, BatchActions, BatchObject, BatchObjectError, BatchOperation,
         BatchRef, BatchRequest, BatchResponse, BatchResponseObject, DEFAULT_MAX_OBJECT_BYTES,
-        HASH_ALGO_SHA256, HashAlgo, LfsOid, MAX_BATCH_OBJECTS, TransferAdapter,
+        DEFAULT_PRESIGN_EXPIRES_SECS, HASH_ALGO_SHA256, HashAlgo, LFS_GC_GRACE_SECS,
+        LFS_UNVERIFIED_GRACE_SECS, LfsOid, LfsSweepOutcome, LfsVerifyRequest, MAX_BATCH_OBJECTS,
+        TransferAdapter, VERIFY_TOKEN_EXPIRES_SECS,
     };
 }
 
