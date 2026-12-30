@@ -2,7 +2,6 @@
 //! (`org.tangled.space.*`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::Ordering;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
@@ -292,27 +291,25 @@ pub fn sign_space_notify_jwt(
 }
 
 impl KnotService {
-    /// Generates a knot-wide monotonic `lease_version` anchored to wall-clock
-    /// Unix microseconds (`max(repo_prev + 1, now_micros, last_seen + 1)`),
-    /// preventing stale listing versions across multi-repo targeted
-    /// `listSpaces?spaces=...` queries.
-    fn next_lease_version(&self, repo_prev_version: u64) -> u64 {
-        let floor = repo_prev_version
+    /// Atomically advances and persists the knot-wide monotonic `lease_version`
+    /// in [`RegistryStore`] (`max(current + 1, repo_prev + 1, now_micros, 1)`).
+    pub(crate) async fn advance_lease_version(&self, repo_prev_version: u64) -> CoreResult<u64> {
+        let min_version = repo_prev_version
             .saturating_add(1)
-            .max(self.clock.now_unix_micros());
-        let mut current = self.last_lease_version.load(Ordering::Relaxed);
-        loop {
-            let next = floor.max(current.saturating_add(1));
-            match self.last_lease_version.compare_exchange_weak(
-                current,
-                next,
-                Ordering::SeqCst,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return next,
-                Err(observed) => current = observed,
-            }
-        }
+            .max(self.clock.now_unix_micros())
+            .max(1);
+        Ok(self.registry.advance_lease_version(min_version).await?)
+    }
+
+    /// Reads the persisted knot-wide `lease_version` without advancing it on
+    /// steady-state reads, preventing cross-isolate clock skew from causing
+    /// `StaleListing` regressions.
+    async fn current_lease_version(&self, observed_max: u64) -> CoreResult<u64> {
+        let initial_floor = observed_max.max(self.clock.now_unix_micros()).max(1);
+        Ok(self
+            .registry
+            .current_lease_version(observed_max, initial_floor)
+            .await?)
     }
 
     pub(crate) async fn list_all_hosted_repos(&self) -> CoreResult<Vec<HostedRepo>> {
@@ -343,6 +340,15 @@ impl KnotService {
 
     async fn prune_expired_leases_best_effort(&self, repo: &RepoDid, now: UnixSeconds) {
         match self.meta.revoke_expired_leases(repo, now).await {
+            Ok(revoked) if revoked > 0 => {
+                if let Err(err) = self.advance_lease_version(0).await {
+                    tracing::warn!(
+                        repo = %repo,
+                        error = %err,
+                        "failed to advance knot lease_version after pruning expired leases"
+                    );
+                }
+            }
             Ok(_) | Err(PortError::Unsupported(_)) => {}
             Err(err) => {
                 tracing::warn!(
@@ -533,17 +539,14 @@ impl KnotService {
             None
         };
 
-        // Always anchor listed-indexer listing versions to the knot-wide
-        // monotonic wall-clock version so absent, deleted, expired, or
-        // post-reset listings never return `version: 0` (which indexers reject
-        // as `StaleListing`).
-        let version = is_indexer.then(|| {
-            let v = max_version
-                .max(self.last_lease_version.load(Ordering::SeqCst))
-                .max(self.clock.now_unix_micros());
-            self.last_lease_version.fetch_max(v, Ordering::SeqCst);
-            v
-        });
+        // Read the persistent knot-wide lease_version so absent, deleted,
+        // expired, or post-reset listings never return `version: 0` while
+        // concurrent reads across isolates always observe one monotonic value.
+        let version = if is_indexer {
+            Some(self.current_lease_version(max_version).await?)
+        } else {
+            None
+        };
 
         let out = SpacesPage {
             version,
@@ -781,8 +784,6 @@ impl KnotService {
                 if current.lease_seconds == clamped_ttl
                     && now.get() < prev_renewed_at.saturating_add(LEASE_RENEW_AFTER_SECS)
                 {
-                    self.last_lease_version
-                        .fetch_max(current.lease_version, Ordering::SeqCst);
                     views.push(LeaseView {
                         indexer: current.indexer.clone(),
                         expires_at: prusik_reads::format_rfc3339(current.expires_at, 0),
@@ -800,7 +801,7 @@ impl KnotService {
                 Err(_) => None,
             };
 
-            let next_version = self.next_lease_version(prev_version);
+            let next_version = self.advance_lease_version(prev_version).await?;
             let persisted = self
                 .meta
                 .upsert_lease(
@@ -815,8 +816,6 @@ impl KnotService {
                 )
                 .await?;
             prev_version = persisted.lease_version;
-            self.last_lease_version
-                .fetch_max(persisted.lease_version, Ordering::SeqCst);
 
             if !was_active {
                 newly_granted.push((indexer.clone(), persisted.lease_version));
@@ -1212,7 +1211,20 @@ impl KnotService {
             .map(|l| l.lease_version)
             .max()
             .unwrap_or(0);
-        let version = self.next_lease_version(max_lease_version);
+        let version = match self.advance_lease_version(max_lease_version).await {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::warn!(
+                    repo = %repo,
+                    error = %err,
+                    "failed to persist knot lease_version before notifySpaceDeleted"
+                );
+                max_lease_version
+                    .saturating_add(1)
+                    .max(self.clock.now_unix_micros())
+                    .max(1)
+            }
+        };
         let Ok(body) = serde_json::to_vec(&json!({
             "space": repo.as_str(),
             "version": version,

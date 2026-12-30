@@ -314,4 +314,35 @@ pub trait RegistryStore: MaybeSend + 'static {
             ))
         })
     }
+
+    /// Returns the persisted knot-wide `lease_version`.
+    ///
+    /// When absent, initializes and persists it to `initial_floor.max(1)`.
+    /// When present and lower than `min_floor` (e.g. upgrading a knot whose
+    /// repo leases already hold higher versions), raises and persists it to
+    /// `min_floor`. Otherwise returns the persisted version unchanged.
+    fn current_lease_version<'a>(
+        &'a self,
+        _min_floor: u64,
+        _initial_floor: u64,
+    ) -> BoxFuture<'a, Result<u64, PortError>> {
+        Box::pin(async {
+            Err(PortError::Unsupported(
+                "RegistryStore::current_lease_version not supported".into(),
+            ))
+        })
+    }
+
+    /// Atomically advances and persists the knot-wide `lease_version` to
+    /// `max(current + 1, min_version, 1)` and returns the new version.
+    fn advance_lease_version<'a>(
+        &'a self,
+        _min_version: u64,
+    ) -> BoxFuture<'a, Result<u64, PortError>> {
+        Box::pin(async {
+            Err(PortError::Unsupported(
+                "RegistryStore::advance_lease_version not supported".into(),
+            ))
+        })
+    }
 }

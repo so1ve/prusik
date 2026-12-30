@@ -268,4 +268,31 @@ impl RegistryStore for BridgePorts {
             Ok(())
         })
     }
+
+    fn current_lease_version<'a>(
+        &'a self,
+        min_floor: u64,
+        initial_floor: u64,
+    ) -> BoxFuture<'a, Result<u64, PortError>> {
+        Box::pin(async move {
+            self.call_registry(
+                "currentLeaseVersion",
+                &json!({ "min_floor": min_floor, "initial_floor": initial_floor }),
+            )
+            .await
+        })
+    }
+
+    fn advance_lease_version<'a>(
+        &'a self,
+        min_version: u64,
+    ) -> BoxFuture<'a, Result<u64, PortError>> {
+        Box::pin(async move {
+            self.call_registry(
+                "advanceLeaseVersion",
+                &json!({ "min_version": min_version }),
+            )
+            .await
+        })
+    }
 }

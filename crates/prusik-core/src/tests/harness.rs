@@ -104,6 +104,7 @@ pub(super) struct MemRegistry {
     pub(super) reservations: Mutex<BTreeMap<RepoDid, KeyReservation>>,
     pub(super) notify_targets: Mutex<Vec<NotifyRegistration>>,
     pub(super) repo_bytes: Mutex<BTreeMap<RepoDid, u64>>,
+    pub(super) lease_version: Mutex<Option<u64>>,
     pub(super) is_blocked_calls: AtomicUsize,
     pub(super) fail_is_blocked_from_call: Mutex<Option<usize>>,
     pub(super) fail_is_member: AtomicBool,
@@ -500,6 +501,38 @@ impl RegistryStore for MemRegistry {
             .unwrap()
             .insert(repo.clone(), total_bytes);
         Box::pin(async { Ok(()) })
+    }
+
+    fn current_lease_version<'a>(
+        &'a self,
+        min_floor: u64,
+        initial_floor: u64,
+    ) -> BoxFuture<'a, Result<u64, PortError>> {
+        let mut guard = self.lease_version.lock().unwrap();
+        let out = match *guard {
+            None => {
+                let init = initial_floor.max(min_floor).max(1);
+                *guard = Some(init);
+                init
+            }
+            Some(current) if current < min_floor => {
+                *guard = Some(min_floor);
+                min_floor
+            }
+            Some(current) => current,
+        };
+        Box::pin(async move { Ok(out) })
+    }
+
+    fn advance_lease_version<'a>(
+        &'a self,
+        min_version: u64,
+    ) -> BoxFuture<'a, Result<u64, PortError>> {
+        let mut guard = self.lease_version.lock().unwrap();
+        let current = guard.unwrap_or(0);
+        let next = current.saturating_add(1).max(min_version).max(1);
+        *guard = Some(next);
+        Box::pin(async move { Ok(next) })
     }
 }
 

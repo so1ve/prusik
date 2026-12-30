@@ -311,6 +311,56 @@ pub(super) fn get_commit(conn: &Connection, oid: Oid) -> Result<Option<CommitRow
     .transpose()
 }
 
+pub(super) fn prefetch_commit_graph(
+    conn: &Connection,
+    starts: &[Oid],
+    stop_at: &[Oid],
+    limit: usize,
+) -> Result<Vec<CommitRow>, PortError> {
+    use std::collections::{HashSet, VecDeque};
+
+    if starts.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let stop_set: HashSet<Oid> = stop_at.iter().copied().collect();
+    let mut seen: HashSet<Oid> = HashSet::new();
+    let mut queue: VecDeque<Oid> = VecDeque::new();
+    for &oid in starts {
+        if seen.insert(oid) {
+            queue.push_back(oid);
+        }
+    }
+
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT oid, tree_oid, parents, author_time, committer_time, author_line, summary FROM git_commits WHERE oid = ?1",
+        )
+        .map_err(map_sql)?;
+    let mut out = Vec::new();
+    while let Some(oid) = queue.pop_front() {
+        if out.len() >= limit {
+            break;
+        }
+        let Some(row) = stmt
+            .query_row(params![oid.as_bytes()], |row| Ok(decode_commit_row(row)))
+            .optional()
+            .map_err(map_sql)?
+            .transpose()?
+        else {
+            continue;
+        };
+        if !stop_set.contains(&oid) {
+            for &parent in &row.parents {
+                if seen.insert(parent) {
+                    queue.push_back(parent);
+                }
+            }
+        }
+        out.push(row);
+    }
+    Ok(out)
+}
+
 pub(super) fn query_commits(
     conn: &Connection,
     query: &CommitGraphQuery,

@@ -3,6 +3,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
+use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use prusik_ports::{
     BoxFuture, GitMetaReader, GitObjectReader, ObjectStore, PackLocation, PortError,
 };
@@ -18,6 +19,17 @@ pub const DEFAULT_COALESCE_GAP_BYTES: u64 = 64 * 1024;
 
 /// Default maximum byte span of a single coalesced range read window (256 KiB).
 pub const DEFAULT_MAX_COALESCE_SPAN_BYTES: u64 = 256 * 1024;
+
+/// Maximum single remote packfile byte size eligible for per-request whole-pack
+/// caching when accessed across multiple ranges or tree levels (4 MiB).
+const MAX_WHOLE_PACK_CACHE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Per-reader memory cap for cached remote packfiles (8 MiB).
+const MAX_TOTAL_PACK_CACHE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Maximum concurrent range fetches issued to object storage per packfile
+/// (matches Cloudflare Workers' 6 simultaneous outbound connections limit).
+const MAX_CONCURRENT_RANGE_READS: usize = 6;
 
 /// Canonical object-store key for a repository packfile.
 pub fn pack_object_key(repo: &RepoDid, pack_id: &str) -> String {
@@ -58,7 +70,10 @@ pub fn coalesce_ranges(ranges: &[Range<u64>], max_gap: u64, max_span: u64) -> Ve
 struct PackCache {
     loaded: bool,
     inline_packs: HashMap<String, Bytes>,
-    remote_packs: HashSet<String>,
+    remote_pack_sizes: HashMap<String, u64>,
+    remote_pack_hits: HashMap<String, u32>,
+    cached_remote_packs: HashMap<String, Bytes>,
+    cached_remote_bytes: u64,
 }
 
 fn inflate_and_apply_delta(
@@ -143,7 +158,10 @@ impl PackObjectReader {
             cache: Mutex::new(PackCache {
                 loaded: false,
                 inline_packs: HashMap::new(),
-                remote_packs: HashSet::new(),
+                remote_pack_sizes: HashMap::new(),
+                remote_pack_hits: HashMap::new(),
+                cached_remote_packs: HashMap::new(),
+                cached_remote_bytes: 0,
             }),
         }
     }
@@ -591,7 +609,7 @@ impl PackObjectReader {
             !guard.loaded
                 || needed_packs.iter().any(|pack_id| {
                     !guard.inline_packs.contains_key(*pack_id)
-                        && !guard.remote_packs.contains(*pack_id)
+                        && !guard.remote_pack_sizes.contains_key(*pack_id)
                 })
         };
         if !needs_refresh {
@@ -608,19 +626,62 @@ impl PackObjectReader {
             if let Some(inline) = pack.inline_bytes {
                 guard.inline_packs.insert(pack.pack_id, inline);
             } else {
-                guard.remote_packs.insert(pack.pack_id);
+                guard.remote_pack_sizes.insert(pack.pack_id, pack.byte_size);
             }
         }
         Ok(())
     }
 
-    fn inline_pack(&self, pack_id: &str) -> Option<Bytes> {
-        self.cache
+    fn cached_pack(&self, pack_id: &str) -> Option<Bytes> {
+        let guard = self
+            .cache
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
             .inline_packs
             .get(pack_id)
+            .or_else(|| guard.cached_remote_packs.get(pack_id))
             .cloned()
+    }
+
+    fn should_cache_whole_pack(&self, pack_id: &str, window_count: usize) -> bool {
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let hits = guard
+            .remote_pack_hits
+            .entry(pack_id.to_owned())
+            .or_insert(0);
+        let prior_hits = *hits;
+        *hits = hits.saturating_add(1);
+
+        if window_count < 2 && prior_hits == 0 {
+            return false;
+        }
+        let Some(&pack_size) = guard.remote_pack_sizes.get(pack_id) else {
+            return false;
+        };
+        pack_size > 0
+            && pack_size <= MAX_WHOLE_PACK_CACHE_BYTES
+            && guard.cached_remote_bytes.saturating_add(pack_size) <= MAX_TOTAL_PACK_CACHE_BYTES
+    }
+
+    fn store_cached_remote_pack(&self, pack_id: &str, bytes: Bytes) {
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.cached_remote_packs.contains_key(pack_id) {
+            return;
+        }
+        let len = bytes.len() as u64;
+        if len <= MAX_WHOLE_PACK_CACHE_BYTES
+            && guard.cached_remote_bytes.saturating_add(len) <= MAX_TOTAL_PACK_CACHE_BYTES
+        {
+            guard.cached_remote_bytes = guard.cached_remote_bytes.saturating_add(len);
+            guard.cached_remote_packs.insert(pack_id.to_owned(), bytes);
+        }
     }
 
     async fn fetch_pack_range(&self, pack_id: &str, range: Range<u64>) -> Result<Bytes, GitError> {
@@ -628,22 +689,50 @@ impl PackObjectReader {
         needed.insert(pack_id);
         self.ensure_pack_cache(&needed).await?;
 
-        if let Some(inline) = self.inline_pack(pack_id) {
+        if let Some(pack_bytes) = self.cached_pack(pack_id) {
             let start = usize::try_from(range.start)
-                .map_err(|_| GitError::Pack("inline pack range start overflow".into()))?;
+                .map_err(|_| GitError::Pack("cached pack range start overflow".into()))?;
             let end = usize::try_from(range.end)
-                .map_err(|_| GitError::Pack("inline pack range end overflow".into()))?;
-            if end > inline.len() || start > end {
+                .map_err(|_| GitError::Pack("cached pack range end overflow".into()))?;
+            if end > pack_bytes.len() || start > end {
                 return Err(GitError::Pack(format!(
-                    "inline pack {pack_id} slice {start}..{end} out of bounds (len {})",
-                    inline.len()
+                    "cached pack {pack_id} slice {start}..{end} out of bounds (len {})",
+                    pack_bytes.len()
                 )));
             }
-            return Ok(inline.slice(start..end));
+            return Ok(pack_bytes.slice(start..end));
         }
 
         let key = pack_object_key(&self.repo, pack_id);
         Ok(self.objects.get_range(&key, range).await?)
+    }
+
+    fn slice_entries_from_pack(
+        pack_id: &str,
+        pack_bytes: &Bytes,
+        pack_locs: &[&PackLocation],
+        out: &mut HashMap<(String, u64), Bytes>,
+    ) -> Result<(), GitError> {
+        for loc in pack_locs {
+            let start = usize::try_from(loc.pack_offset)
+                .map_err(|_| GitError::Pack("pack offset overflow".into()))?;
+            let len = usize::try_from(loc.compressed_len)
+                .map_err(|_| GitError::Pack("compressed length overflow".into()))?;
+            let end = start
+                .checked_add(len)
+                .ok_or_else(|| GitError::Pack("pack slice end overflow".into()))?;
+            if end > pack_bytes.len() {
+                return Err(GitError::Pack(format!(
+                    "cached pack {pack_id} entry {start}..{end} out of bounds (len {})",
+                    pack_bytes.len()
+                )));
+            }
+            out.insert(
+                (pack_id.to_string(), loc.pack_offset),
+                pack_bytes.slice(start..end),
+            );
+        }
+        Ok(())
     }
 
     async fn fetch_entry_slices(
@@ -661,26 +750,8 @@ impl PackObjectReader {
         let mut out = HashMap::with_capacity(locations.len());
 
         for (pack_id, pack_locs) in by_pack {
-            if let Some(inline) = self.inline_pack(pack_id) {
-                for loc in pack_locs {
-                    let start = usize::try_from(loc.pack_offset)
-                        .map_err(|_| GitError::Pack("pack offset overflow".into()))?;
-                    let len = usize::try_from(loc.compressed_len)
-                        .map_err(|_| GitError::Pack("compressed length overflow".into()))?;
-                    let end = start
-                        .checked_add(len)
-                        .ok_or_else(|| GitError::Pack("pack slice end overflow".into()))?;
-                    if end > inline.len() {
-                        return Err(GitError::Pack(format!(
-                            "inline pack {pack_id} entry {start}..{end} out of bounds (len {})",
-                            inline.len()
-                        )));
-                    }
-                    out.insert(
-                        (pack_id.to_string(), loc.pack_offset),
-                        inline.slice(start..end),
-                    );
-                }
+            if let Some(pack_bytes) = self.cached_pack(pack_id) {
+                Self::slice_entries_from_pack(pack_id, &pack_bytes, &pack_locs, &mut out)?;
                 continue;
             }
 
@@ -695,18 +766,51 @@ impl PackObjectReader {
             );
             let key = pack_object_key(&self.repo, pack_id);
 
-            let mut fetched_windows: Vec<(Range<u64>, Bytes)> = Vec::with_capacity(coalesced.len());
-            for window in coalesced {
-                let data = self.objects.get_range(&key, window.clone()).await?;
-                let expected_len = (window.end - window.start) as usize;
-                if data.len() < expected_len {
-                    return Err(GitError::Pack(format!(
-                        "short range read for {key}: expected {expected_len} bytes, got {}",
-                        data.len()
-                    )));
-                }
-                fetched_windows.push((window, data));
+            if self.should_cache_whole_pack(pack_id, coalesced.len()) {
+                let Some(pack_bytes) = self.objects.get(&key).await? else {
+                    return Err(GitError::Port(PortError::NotFound(key)));
+                };
+                Self::slice_entries_from_pack(pack_id, &pack_bytes, &pack_locs, &mut out)?;
+                self.store_cached_remote_pack(pack_id, pack_bytes);
+                continue;
             }
+
+            let fetched_windows: Vec<(Range<u64>, Bytes)> = if coalesced.len() <= 1 {
+                let mut windows = Vec::with_capacity(coalesced.len());
+                for window in coalesced {
+                    let data = self.objects.get_range(&key, window.clone()).await?;
+                    let expected_len = (window.end - window.start) as usize;
+                    if data.len() < expected_len {
+                        return Err(GitError::Pack(format!(
+                            "short range read for {key}: expected {expected_len} bytes, got {}",
+                            data.len()
+                        )));
+                    }
+                    windows.push((window, data));
+                }
+                windows
+            } else {
+                let key_ref = &key;
+                let objects = Arc::clone(&self.objects);
+                stream::iter(coalesced)
+                    .map(|window| {
+                        let objects = Arc::clone(&objects);
+                        async move {
+                            let data = objects.get_range(key_ref, window.clone()).await?;
+                            let expected_len = (window.end - window.start) as usize;
+                            if data.len() < expected_len {
+                                return Err(GitError::Pack(format!(
+                                    "short range read for {key_ref}: expected {expected_len} bytes, got {}",
+                                    data.len()
+                                )));
+                            }
+                            Ok::<_, GitError>((window, data))
+                        }
+                    })
+                    .buffer_unordered(MAX_CONCURRENT_RANGE_READS)
+                    .try_collect()
+                    .await?
+            };
 
             for loc in pack_locs {
                 let entry_start = loc.pack_offset;

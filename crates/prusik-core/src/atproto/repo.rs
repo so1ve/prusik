@@ -444,6 +444,15 @@ impl KnotService {
                 }
 
                 if publish {
+                    if hosted.visibility == Visibility::Private
+                        && let Err(err) = self.advance_lease_version(0).await
+                    {
+                        tracing::warn!(
+                            repo = %repo_did,
+                            error = %err,
+                            "failed to advance knot lease_version after publishing private repo"
+                        );
+                    }
                     self.emit_public_repo_onboarding(
                         &repo_did,
                         prepared_commit.notify.rev,

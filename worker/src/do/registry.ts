@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import registryInitSql from "../../../sql/registry/0001_init.sql?raw";
+import registryLeaseVersionSql from "../../../sql/registry/0002_lease_version.sql?raw";
 import { PortBridgeError, errJson, okJson } from "../lib/errors.js";
 import type { HostedRepoDto, RepoPatchDto } from "../types.js";
 import {
@@ -15,6 +16,7 @@ import {
 
 export const REGISTRY_MIGRATIONS: readonly SchemaMigration[] = [
   { version: 1, sql: registryInitSql },
+  { version: 2, sql: registryLeaseVersionSql },
 ];
 
 interface RepoListPageDto {
@@ -194,6 +196,14 @@ export class RegistryDO extends DurableObject<Env> {
           const p = payload as { repo: string; total_bytes: number };
           this.handleUpdateRepoStorageBytes(p.repo, p.total_bytes);
           return okJson(null);
+        }
+        case "currentLeaseVersion": {
+          const p = payload as { min_floor: number; initial_floor: number };
+          return okJson(this.handleCurrentLeaseVersion(p.min_floor, p.initial_floor));
+        }
+        case "advanceLeaseVersion": {
+          const p = payload as { min_version: number };
+          return okJson(this.handleAdvanceLeaseVersion(p.min_version));
         }
         default:
           return errJson(
@@ -530,5 +540,54 @@ export class RegistryDO extends DurableObject<Env> {
       Math.max(0, Math.floor(totalBytes)),
       nowUnixSecs(),
     );
+  }
+
+  private handleCurrentLeaseVersion(minFloor: number, initialFloor: number): number {
+    const minV = Math.max(0, Math.floor(minFloor));
+    const existing = this.ctx.storage.sql
+      .exec<{ version: number }>("SELECT version FROM knot_lease_version WHERE id = 1")
+      .toArray()[0];
+    if (existing) {
+      const current = Math.max(1, Math.floor(existing.version));
+      if (current >= minV) {
+        return current;
+      }
+    }
+
+    const initV = Math.max(1, minV, Math.floor(initialFloor));
+    return this.ctx.storage.transactionSync(() => {
+      const row = this.ctx.storage.sql
+        .exec<{ version: number }>("SELECT version FROM knot_lease_version WHERE id = 1")
+        .toArray()[0];
+      if (!row) {
+        this.ctx.storage.sql.exec(
+          "INSERT INTO knot_lease_version (id, version) VALUES (1, ?)",
+          initV,
+        );
+        return initV;
+      }
+      const current = Math.max(1, Math.floor(row.version));
+      if (current < minV) {
+        this.ctx.storage.sql.exec("UPDATE knot_lease_version SET version = ? WHERE id = 1", minV);
+        return minV;
+      }
+      return current;
+    });
+  }
+
+  private handleAdvanceLeaseVersion(minVersion: number): number {
+    const floor = Math.max(1, Math.floor(minVersion));
+    return this.ctx.storage.transactionSync(() => {
+      const row = this.ctx.storage.sql
+        .exec<{ version: number }>("SELECT version FROM knot_lease_version WHERE id = 1")
+        .toArray()[0];
+      const current = row ? Math.max(0, Math.floor(row.version)) : 0;
+      const next = Math.max(current + 1, floor);
+      this.ctx.storage.sql.exec(
+        "INSERT INTO knot_lease_version (id, version) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET version = excluded.version",
+        next,
+      );
+      return next;
+    });
   }
 }

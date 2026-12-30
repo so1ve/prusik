@@ -94,6 +94,7 @@ export default defineConfig((ctx) => {
       compatibilityDate: COMPATIBILITY_DATE,
       compatibilityFlags: ["nodejs_compat"],
       entrypoint,
+      placement: { mode: "smart" },
       ...(domains.length > 0 ? { domains } : {}),
       observability: {
         enabled: true,

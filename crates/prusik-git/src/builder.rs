@@ -13,6 +13,7 @@ use crate::reader::PackObjectReader;
 use crate::wire::DeepenSpec;
 
 const MAX_TREE_NESTING: usize = 4096;
+const COMMIT_PREFETCH_LIMIT: usize = 4096;
 
 /// Input specification for [`build_pack`].
 #[derive(Debug, Clone, Default)]
@@ -188,8 +189,10 @@ pub async fn build_pack(
         && (!filter.excludes_all_trees() || !direct_trees.is_empty() || !direct_blobs.is_empty())
     {
         let mut excluded_tree_roots = Vec::new();
+        prefetch_commits(reader, &boundary_haves, &boundary_haves, &mut commit_cache).await?;
         for oid in &boundary_haves {
-            if let Some(row) = load_commit(reader, *oid, &mut commit_cache).await? {
+            if let Some(row) = load_commit(reader, *oid, &boundary_haves, &mut commit_cache).await?
+            {
                 excluded_tree_roots.push(row.tree_oid);
             }
         }
@@ -260,17 +263,42 @@ pub async fn build_pack(
     })
 }
 
+async fn prefetch_commits(
+    reader: &PackObjectReader,
+    starts: &[Oid],
+    stop_at: &[Oid],
+    cache: &mut HashMap<Oid, CommitRow>,
+) -> Result<(), GitError> {
+    let missing: Vec<Oid> = starts
+        .iter()
+        .copied()
+        .filter(|oid| !cache.contains_key(oid))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let rows = reader
+        .meta()
+        .prefetch_commit_graph(reader.repo(), &missing, stop_at, COMMIT_PREFETCH_LIMIT)
+        .await?;
+    for row in rows {
+        cache.entry(row.oid).or_insert(row);
+    }
+    Ok(())
+}
+
 async fn load_commit(
     reader: &PackObjectReader,
     oid: Oid,
+    stop_at: &[Oid],
     cache: &mut HashMap<Oid, CommitRow>,
 ) -> Result<Option<CommitRow>, GitError> {
     if let Some(row) = cache.get(&oid) {
         return Ok(Some(row.clone()));
     }
-    if let Some(row) = reader.meta().get_commit(reader.repo(), oid).await? {
-        cache.insert(oid, row.clone());
-        return Ok(Some(row));
+    prefetch_commits(reader, &[oid], stop_at, cache).await?;
+    if let Some(row) = cache.get(&oid) {
+        return Ok(Some(row.clone()));
     }
     let Some((kind, bytes)) = reader.read(&oid, reader.limits().max_object_bytes).await? else {
         return Ok(None);
@@ -301,8 +329,18 @@ async fn walk_commits_standard(
     let mut heap: BinaryHeap<(i64, Oid)> = BinaryHeap::new();
     let mut interesting_in_heap = 0usize;
 
+    let shallow_stops: Vec<Oid> = client_shallow.iter().copied().collect();
+    let mut interesting_stops: Vec<Oid> = Vec::with_capacity(haves.len() + shallow_stops.len());
+    interesting_stops.extend_from_slice(haves);
+    interesting_stops.extend_from_slice(&shallow_stops);
+
+    let mut initial_starts: Vec<Oid> = Vec::with_capacity(wants.len() + haves.len());
+    initial_starts.extend_from_slice(wants);
+    initial_starts.extend_from_slice(haves);
+    prefetch_commits(reader, &initial_starts, &interesting_stops, cache).await?;
+
     for &oid in haves {
-        if let Some(row) = load_commit(reader, oid, cache).await?
+        if let Some(row) = load_commit(reader, oid, &shallow_stops, cache).await?
             && paint.insert(oid, Paint::Uninteresting).is_none()
         {
             in_heap.insert(oid);
@@ -313,7 +351,7 @@ async fn walk_commits_standard(
         if paint.contains_key(&oid) {
             continue;
         }
-        let Some(row) = load_commit(reader, oid, cache).await? else {
+        let Some(row) = load_commit(reader, oid, &interesting_stops, cache).await? else {
             return Err(GitError::MissingObject(oid));
         };
         paint.insert(oid, Paint::Interesting);
@@ -354,7 +392,9 @@ async fn walk_commits_standard(
                         }
                         Some(Paint::Interesting) => {}
                         None => {
-                            if let Some(parent_row) = load_commit(reader, parent, cache).await? {
+                            if let Some(parent_row) =
+                                load_commit(reader, parent, &interesting_stops, cache).await?
+                            {
                                 paint.insert(parent, Paint::Interesting);
                                 in_heap.insert(parent);
                                 heap.push((parent_row.committer_time, parent));
@@ -377,7 +417,7 @@ async fn walk_commits_standard(
                             if in_heap.contains(&parent) {
                                 interesting_in_heap = interesting_in_heap.saturating_sub(1);
                             } else if let Some(parent_row) =
-                                load_commit(reader, parent, cache).await?
+                                load_commit(reader, parent, &shallow_stops, cache).await?
                             {
                                 // Re-queue already-popped skewed commit so its
                                 // parents are painted too.
@@ -389,7 +429,9 @@ async fn walk_commits_standard(
                             }
                         }
                         None => {
-                            if let Some(parent_row) = load_commit(reader, parent, cache).await? {
+                            if let Some(parent_row) =
+                                load_commit(reader, parent, &shallow_stops, cache).await?
+                            {
                                 paint.insert(parent, Paint::Uninteresting);
                                 in_heap.insert(parent);
                                 heap.push((parent_row.committer_time, parent));
@@ -415,6 +457,8 @@ async fn walk_commits_shallow(
     deepen: &DeepenSpec,
     cache: &mut HashMap<Oid, CommitRow>,
 ) -> Result<(Vec<Oid>, Vec<Oid>, Vec<Oid>, Vec<Oid>), GitError> {
+    let shallow_stops: Vec<Oid> = client_shallow.iter().copied().collect();
+
     // 1. Collect `deepen-not` commits and all their ancestors (excluded from
     //    the shallow walk).
     let mut excluded: HashSet<Oid> = HashSet::new();
@@ -438,8 +482,10 @@ async fn walk_commits_shallow(
                 }
             }
         }
+        let not_starts: Vec<Oid> = not_queue.iter().copied().collect();
+        prefetch_commits(reader, &not_starts, &[], cache).await?;
         while let Some(oid) = not_queue.pop_front() {
-            if let Some(row) = load_commit(reader, oid, cache).await? {
+            if let Some(row) = load_commit(reader, oid, &[], cache).await? {
                 for parent in row.parents {
                     if excluded.insert(parent) {
                         not_queue.push_back(parent);
@@ -459,6 +505,9 @@ async fn walk_commits_shallow(
             queue.push_back((oid, 0u32));
         }
     }
+    let walk_starts: Vec<Oid> = queue.iter().map(|(oid, _)| *oid).collect();
+    let excluded_stops: Vec<Oid> = excluded.iter().copied().collect();
+    prefetch_commits(reader, &walk_starts, &excluded_stops, cache).await?;
 
     let mut min_depth: HashMap<Oid, u32> = HashMap::new();
     let mut parents_of: HashMap<Oid, Vec<Oid>> = HashMap::new();
@@ -471,7 +520,7 @@ async fn walk_commits_shallow(
         if min_depth.get(&oid).is_some_and(|&seen| seen <= depth) {
             continue;
         }
-        let Some(row) = load_commit(reader, oid, cache).await? else {
+        let Some(row) = load_commit(reader, oid, &excluded_stops, cache).await? else {
             continue;
         };
         if deepen.since.is_some_and(|since| row.committer_time < since) {
@@ -516,11 +565,12 @@ async fn walk_commits_shallow(
             have_queue.push_back(oid);
         }
     }
+    prefetch_commits(reader, haves, &shallow_stops, cache).await?;
     while let Some(oid) = have_queue.pop_front() {
         if client_shallow.contains(&oid) {
             continue;
         }
-        if let Some(row) = load_commit(reader, oid, cache).await? {
+        if let Some(row) = load_commit(reader, oid, &shallow_stops, cache).await? {
             for parent in row.parents {
                 if client_held.insert(parent) {
                     have_queue.push_back(parent);

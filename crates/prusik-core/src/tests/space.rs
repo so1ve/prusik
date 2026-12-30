@@ -1935,9 +1935,77 @@ fn tangled_interop_knot_wide_monotonic_lease_version_across_multiple_repos() {
             "targeted ?spaces=<repoB> version ({v_b1}) must advance past earlier full scan ({v_full})"
         );
 
-        // Advance clock by 2s and refresh repoB again -> advances to new
-        // micros.
+        // Steady-state listSpaces reads do NOT churn the persisted version when
+        // no lease mutated — even after the clock advances or on a fresh
+        // KnotService instance with a slightly skewed/earlier clock.
         h.clock.advance_secs(2);
+        let ls_stable_tok = h.jwt(
+            &mirror_signer,
+            &mirror_acc,
+            h.service.knot_id().as_str(),
+            "org.tangled.space.listSpaces",
+            "mv-ls-stable",
+        );
+        let ls_stable = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.space.listSpaces")
+                    .with_query(format!("spaces={repo_b}"))
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {ls_stable_tok}")),
+            )
+            .await;
+        assert_eq!(ls_stable.status, StatusCode::OK);
+        let v_stable = serde_json::from_slice::<Value>(body_bytes(&ls_stable)).unwrap()["version"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(
+            v_stable, v_b1,
+            "steady-state listSpaces read must return the persisted lease_version unchanged"
+        );
+
+        let skewed_clock = Arc::new(prusik_ports::ManualClock::new(
+            h.clock.now_unix_micros().saturating_sub(5_000_000),
+        ));
+        let peer_service = crate::KnotService::new(
+            h.service.config().clone(),
+            crate::KnotPorts {
+                objects: Arc::clone(&h.objects) as Arc<dyn prusik_ports::ObjectStore>,
+                meta: Arc::clone(&h.meta) as Arc<dyn RepoMetaStore>,
+                registry: Arc::clone(&h.registry) as Arc<dyn RegistryStore>,
+                firehose: Arc::clone(&h.firehose) as Arc<dyn prusik_ports::FirehoseHub>,
+                http: Arc::clone(&h.http) as Arc<dyn prusik_ports::HttpClient>,
+                clock: skewed_clock,
+                entropy: Arc::new(prusik_ports::SeededEntropy::new(8)),
+                signer: Arc::clone(&h.knot_signer) as Arc<dyn prusik_ports::Signer>,
+            },
+        )
+        .unwrap();
+        let ls_peer_tok = h.jwt(
+            &mirror_signer,
+            &mirror_acc,
+            h.service.knot_id().as_str(),
+            "org.tangled.space.listSpaces",
+            "mv-ls-peer",
+        );
+        let ls_peer = peer_service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.space.listSpaces")
+                    .with_query(format!("spaces={repo_b}"))
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {ls_peer_tok}")),
+            )
+            .await;
+        assert_eq!(ls_peer.status, StatusCode::OK);
+        let v_peer = serde_json::from_slice::<Value>(body_bytes(&ls_peer)).unwrap()["version"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(
+            v_peer, v_b1,
+            "fresh isolate with skewed clock must observe the exact same persisted lease_version"
+        );
+
+        // Advance clock past the 1-hour renew throttle and refresh repoB again
+        // -> persisted version advances to new micros.
+        h.clock.advance_secs(3_600);
         let tok_b2 = h.jwt(
             &h.alice_signer,
             &h.alice,

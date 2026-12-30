@@ -631,6 +631,20 @@ impl GitMetaReader for SqliteRepoMetaStore {
         self.with_repo(repo, move |conn| git::get_commit(conn, oid))
     }
 
+    fn prefetch_commit_graph<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+        starts: &'a [Oid],
+        stop_at: &'a [Oid],
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<CommitRow>, PortError>> {
+        let starts = starts.to_vec();
+        let stop_at = stop_at.to_vec();
+        self.with_repo(repo, move |conn| {
+            git::prefetch_commit_graph(conn, &starts, &stop_at, limit)
+        })
+    }
+
     fn query_commits<'a>(
         &'a self,
         repo: &'a RepoDid,

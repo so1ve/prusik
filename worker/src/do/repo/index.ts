@@ -50,6 +50,7 @@ import {
   loadPacks,
   loadRefSnapshot,
   lookupObjects,
+  prefetchCommitGraph,
   queryCommits,
   recordLfsObject,
   scheduleCompaction,
@@ -202,6 +203,11 @@ export class RepoDO extends DurableObject<Env> {
         case "getCommit":
           this.requireRepoMeta();
           return okJson(getCommit(sql, hexToBytes((payload as { oid: string }).oid)));
+        case "prefetchCommitGraph": {
+          this.requireRepoMeta();
+          const p = payload as { starts: string[]; stop_at: string[]; limit: number };
+          return okJson(prefetchCommitGraph(sql, p.starts, p.stop_at, p.limit));
+        }
         case "queryCommits":
           this.requireRepoMeta();
           return okJson(queryCommits(sql, payload as CommitGraphQueryDto));

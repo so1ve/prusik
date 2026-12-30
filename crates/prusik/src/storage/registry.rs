@@ -11,8 +11,13 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 use super::sqlite_util::{map_sql, open_sqlite, parse_hosted_repo_row, spawn_db};
 use crate::SystemClock;
 
-const REGISTRY_MIGRATIONS: &[(i64, &str)] =
-    &[(1, include_str!("../../../../sql/registry/0001_init.sql"))];
+const REGISTRY_MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("../../../../sql/registry/0001_init.sql")),
+    (
+        2,
+        include_str!("../../../../sql/registry/0002_lease_version.sql"),
+    ),
+];
 
 /// SQLite-backed implementation of [`RegistryStore`] for knot-wide repo
 /// directory & tombstones.
@@ -781,6 +786,98 @@ impl RegistryStore for SqliteRegistryStore {
             .map_err(map_sql)?;
 
             Ok(())
+        })
+    }
+
+    fn current_lease_version<'a>(
+        &'a self,
+        min_floor: u64,
+        initial_floor: u64,
+    ) -> BoxFuture<'a, Result<u64, PortError>> {
+        self.with_db(move |conn| {
+            let existing: Option<i64> = conn
+                .query_row(
+                    "SELECT version FROM knot_lease_version WHERE id = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(map_sql)?;
+            if let Some(raw) = existing {
+                let current = raw.max(1) as u64;
+                if current >= min_floor {
+                    return Ok(current);
+                }
+            }
+
+            let init_v = initial_floor.max(min_floor).max(1);
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql)?;
+            let row: Option<i64> = tx
+                .query_row(
+                    "SELECT version FROM knot_lease_version WHERE id = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(map_sql)?;
+            let out = match row {
+                None => {
+                    tx.execute(
+                        "INSERT INTO knot_lease_version (id, version) VALUES (1, ?1)",
+                        params![init_v as i64],
+                    )
+                    .map_err(map_sql)?;
+                    init_v
+                }
+                Some(raw) => {
+                    let current = raw.max(1) as u64;
+                    if current < min_floor {
+                        tx.execute(
+                            "UPDATE knot_lease_version SET version = ?1 WHERE id = 1",
+                            params![min_floor as i64],
+                        )
+                        .map_err(map_sql)?;
+                        min_floor
+                    } else {
+                        current
+                    }
+                }
+            };
+            tx.commit().map_err(map_sql)?;
+            Ok(out)
+        })
+    }
+
+    fn advance_lease_version<'a>(
+        &'a self,
+        min_version: u64,
+    ) -> BoxFuture<'a, Result<u64, PortError>> {
+        self.with_db(move |conn| {
+            let floor = min_version.max(1);
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql)?;
+            let current: u64 = tx
+                .query_row(
+                    "SELECT version FROM knot_lease_version WHERE id = 1",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()
+                .map_err(map_sql)?
+                .map(|v| v.max(0) as u64)
+                .unwrap_or(0);
+            let next = current.saturating_add(1).max(floor);
+            tx.execute(
+                "INSERT INTO knot_lease_version (id, version) VALUES (1, ?1) \
+                 ON CONFLICT(id) DO UPDATE SET version = excluded.version",
+                params![next as i64],
+            )
+            .map_err(map_sql)?;
+            tx.commit().map_err(map_sql)?;
+            Ok(next)
         })
     }
 }

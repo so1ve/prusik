@@ -671,7 +671,8 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Queue Guarantees",
         .map((r) => r.name);
       return { versions, tables, indexes };
     });
-    expect(regCheck.versions).toEqual([{ version: 1 }]);
+    expect(regCheck.versions).toEqual([{ version: 1 }, { version: 2 }]);
+    expect(regCheck.tables).toContain("knot_lease_version");
     expect(regCheck.tables.filter((t) => t.includes("jti"))).toEqual(["knot_jti"]);
     for (const idx of ["repos_owner_name", "idx_knot_jti_expires", "idx_key_reservations_expires"]) {
       expect(regCheck.indexes, `RegistryDO index ${idx}`).toContain(idx);
@@ -1324,5 +1325,136 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Queue Guarantees",
       },
     } as unknown as Fetcher;
     expect(await waitForContainerReady(healthyPort, 3, 0)).toBe(true);
+  });
+
+  it("exercises RepoDO prefetchCommitGraph + chunked lookupObjects (>64 OIDs) and RegistryDO persisted lease_version", async () => {
+    const repoDid = "did:plc:batchcontractrepo00000001";
+    const repoStub = env.REPO_DO.getByName(repoDid);
+    expect(
+      parseEnvelope(await repoStub.rpc("createRepo", JSON.stringify(contractRepo(repoDid)))),
+    ).toEqual({ ok: null });
+
+    const hexOid = (n: number) => n.toString(16).padStart(40, "0");
+    const treeOid = hexOid(0xaaaa);
+    const commits = Array.from({ length: 5 }, (_, idx) => ({
+      oid: hexOid(idx + 1),
+      tree_oid: treeOid,
+      parents: idx === 0 ? [] : [hexOid(idx)],
+      author_time: 1_700_000_000 + idx * 10,
+      committer_time: 1_700_000_000 + idx * 10,
+      author_line: "Alice <alice@example.test>",
+      summary: `commit ${idx + 1}`,
+    }));
+    const objects = Array.from({ length: 80 }, (_, idx) => ({
+      oid: hexOid(100 + idx),
+      kind: "blob" as const,
+      pack_id: "pack-batch",
+      pack_offset: 12 + idx * 16,
+      compressed_len: 16,
+      uncompressed_len: 12,
+      delta_base: null,
+    }));
+
+    expect(
+      parseEnvelope(
+        await repoStub.rpc(
+          "commitPush",
+          JSON.stringify({
+            ref_updates: [{ name: "refs/heads/main", transition: { kind: "create", new: hexOid(5) } }],
+            new_default_branch: null,
+            pack: {
+              pack_id: "pack-batch",
+              level: 0,
+              byte_size: 2048,
+              object_count: 80,
+              state: "Active",
+              created_at_secs: 1_700_000_100,
+            },
+            objects,
+            commits,
+            record_writes: [],
+            at_commit: null,
+            outbox: null,
+          }),
+        ),
+      ),
+    ).toHaveProperty("ok");
+
+    // 1. prefetchCommitGraph walks full chain in one RPC and honors stop_at/limit.
+    const fullChain = parseEnvelope<Array<{ oid: string }>>(
+      await repoStub.rpc(
+        "prefetchCommitGraph",
+        JSON.stringify({ starts: [hexOid(5)], stop_at: [], limit: 100 }),
+      ),
+    );
+    expect("ok" in fullChain && fullChain.ok.map((c) => c.oid)).toEqual([
+      hexOid(5),
+      hexOid(4),
+      hexOid(3),
+      hexOid(2),
+      hexOid(1),
+    ]);
+
+    const stoppedChain = parseEnvelope<Array<{ oid: string }>>(
+      await repoStub.rpc(
+        "prefetchCommitGraph",
+        JSON.stringify({ starts: [hexOid(5)], stop_at: [hexOid(3)], limit: 100 }),
+      ),
+    );
+    expect("ok" in stoppedChain && stoppedChain.ok.map((c) => c.oid)).toEqual([
+      hexOid(5),
+      hexOid(4),
+      hexOid(3),
+    ]);
+
+    // 2. lookupObjects spans >64 OIDs (multiple SQL IN chunks), preserves input order & nulls.
+    const queryOids = [...objects.map((o) => o.oid), hexOid(9999), hexOid(100)];
+    const lookedUp = parseEnvelope<Array<{ oid: string } | null>>(
+      await repoStub.rpc("lookupObjects", JSON.stringify({ oids: queryOids })),
+    );
+    expect("ok" in lookedUp).toBe(true);
+    if ("ok" in lookedUp) {
+      expect(lookedUp.ok).toHaveLength(queryOids.length);
+      expect(lookedUp.ok[0]?.oid).toBe(hexOid(100));
+      expect(lookedUp.ok[79]?.oid).toBe(hexOid(179));
+      expect(lookedUp.ok[80]).toBeNull();
+      expect(lookedUp.ok[81]?.oid).toBe(hexOid(100));
+    }
+
+    // 3. RegistryDO persisted knot-wide lease_version: stable on reads, strictly monotonic on advance.
+    const regStub = env.REGISTRY_DO.getByName("global");
+    const vInit = parseEnvelope<number>(
+      await regStub.registryRpc(
+        "currentLeaseVersion",
+        JSON.stringify({ min_floor: 0, initial_floor: 1_700_000_000_000_000 }),
+      ),
+    );
+    expect("ok" in vInit).toBe(true);
+    const v0 = "ok" in vInit ? vInit.ok : 0;
+    expect(v0).toBeGreaterThanOrEqual(1_700_000_000_000_000);
+
+    // Subsequent read with higher initial_floor must NOT churn the persisted version.
+    const vRead = parseEnvelope<number>(
+      await regStub.registryRpc(
+        "currentLeaseVersion",
+        JSON.stringify({ min_floor: 0, initial_floor: v0 + 999_999 }),
+      ),
+    );
+    expect(vRead).toEqual({ ok: v0 });
+
+    const vAdv1 = parseEnvelope<number>(
+      await regStub.registryRpc("advanceLeaseVersion", JSON.stringify({ min_version: 1 })),
+    );
+    expect(vAdv1).toEqual({ ok: v0 + 1 });
+
+    const vAdv2 = parseEnvelope<number>(
+      await regStub.registryRpc("advanceLeaseVersion", JSON.stringify({ min_version: v0 + 500 })),
+    );
+    expect(vAdv2).toEqual({ ok: v0 + 500 });
+
+    const vReadAfter = parseEnvelope<number>(
+      await regStub.registryRpc("currentLeaseVersion", JSON.stringify({ min_floor: 0, initial_floor: 1 })),
+    );
+    expect(vReadAfter).toEqual({ ok: v0 + 500 });
   });
 });

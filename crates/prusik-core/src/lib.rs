@@ -21,7 +21,6 @@ mod router;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 
 pub use atproto::firehose::{FirehoseReplayOutcome, parse_firehose_cursor, stamp_frame_seq};
 pub use atproto::identity::KNOT_VERSION;
@@ -603,7 +602,6 @@ pub struct KnotService {
     pub(crate) signer: Arc<dyn Signer>,
     pub(crate) identities: Arc<IdentityCache>,
     pub(crate) tid_clock: TidClock,
-    pub(crate) last_lease_version: AtomicU64,
 }
 
 impl KnotService {
@@ -632,7 +630,6 @@ impl KnotService {
             signer: ports.signer,
             identities,
             tid_clock,
-            last_lease_version: AtomicU64::new(0),
         })
     }
 

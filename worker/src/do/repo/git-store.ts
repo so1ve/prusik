@@ -476,16 +476,40 @@ export function applyGitPush(
   return defaultBranch;
 }
 
+// Cloudflare DO SQLite caps bound parameters at 100 per statement.
+const SQL_IN_CHUNK_SIZE = 64;
+
 export function lookupObjects(sql: SqlStorage, oids: readonly string[]): (PackLocationDto | null)[] {
-  return oids.map((oidHex) => {
-    const row = sql
-      .exec<SqlPackObjectRow>(
-        "SELECT kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base FROM git_objects WHERE oid = ?",
-        toSqlBlob(hexToBytes(oidHex)),
+  if (oids.length === 0) {
+    return [];
+  }
+  const uniqueOids: string[] = [];
+  const seen = new Set<string>();
+  for (const oid of oids) {
+    if (!seen.has(oid)) {
+      seen.add(oid);
+      uniqueOids.push(oid);
+    }
+  }
+
+  const found = new Map<string, PackLocationDto>();
+  for (let i = 0; i < uniqueOids.length; i += SQL_IN_CHUNK_SIZE) {
+    const chunk = uniqueOids.slice(i, i + SQL_IN_CHUNK_SIZE);
+    const placeholders = chunk.map(() => "?").join(", ");
+    const params = chunk.map((hex) => toSqlBlob(hexToBytes(hex)));
+    const rows = sql
+      .exec<SqlPackObjectRow & { oid: ArrayBuffer }>(
+        `SELECT oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base FROM git_objects WHERE oid IN (${placeholders})`,
+        ...params,
       )
-      .toArray()[0];
-    return row ? decodePackLocation(oidHex, row) : null;
-  });
+      .toArray();
+    for (const row of rows) {
+      const hex = bytesToHex(fromSqlBlob(row.oid));
+      found.set(hex, decodePackLocation(hex, row));
+    }
+  }
+
+  return oids.map((oidHex) => found.get(oidHex) ?? null);
 }
 
 export function getCommit(sql: SqlStorage, oidBytes: Uint8Array): CommitRowDto | null {
@@ -496,6 +520,71 @@ export function getCommit(sql: SqlStorage, oidBytes: Uint8Array): CommitRowDto |
     )
     .toArray()[0];
   return row ? decodeCommitRow(row) : null;
+}
+
+export function prefetchCommitGraph(
+  sql: SqlStorage,
+  starts: readonly string[],
+  stopAt: readonly string[],
+  limit: number,
+): CommitRowDto[] {
+  const cap = Math.max(0, Math.floor(limit));
+  if (starts.length === 0 || cap === 0) {
+    return [];
+  }
+  const stopSet = new Set(stopAt);
+  const seen = new Set<string>();
+  const queue: string[] = [];
+  for (const oid of starts) {
+    if (!seen.has(oid)) {
+      seen.add(oid);
+      queue.push(oid);
+    }
+  }
+
+  const out: CommitRowDto[] = [];
+  let head = 0;
+  while (head < queue.length && out.length < cap) {
+    const remaining = cap - out.length;
+    const batchLen = Math.min(SQL_IN_CHUNK_SIZE, remaining, queue.length - head);
+    const batch = queue.slice(head, head + batchLen);
+    head += batchLen;
+
+    const placeholders = batch.map(() => "?").join(", ");
+    const params = batch.map((hex) => toSqlBlob(hexToBytes(hex)));
+    const rows = sql
+      .exec<SqlCommitRow>(
+        `SELECT oid, tree_oid, parents, author_time, committer_time, author_line, summary FROM git_commits WHERE oid IN (${placeholders})`,
+        ...params,
+      )
+      .toArray();
+    const byOid = new Map<string, CommitRowDto>();
+    for (const row of rows) {
+      const decoded = decodeCommitRow(row);
+      byOid.set(decoded.oid, decoded);
+    }
+
+    for (const oid of batch) {
+      if (out.length >= cap) {
+        break;
+      }
+      const decoded = byOid.get(oid);
+      if (!decoded) {
+        continue;
+      }
+      if (!stopSet.has(oid)) {
+        for (const parent of decoded.parents) {
+          if (!seen.has(parent)) {
+            seen.add(parent);
+            queue.push(parent);
+          }
+        }
+      }
+      out.push(decoded);
+    }
+  }
+
+  return out;
 }
 
 export function queryCommits(sql: SqlStorage, query: CommitGraphQueryDto): CommitGraphPageDto {

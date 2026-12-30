@@ -60,6 +60,23 @@ impl GitMetaReader for BridgePorts {
         })
     }
 
+    fn prefetch_commit_graph<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+        starts: &'a [Oid],
+        stop_at: &'a [Oid],
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<CommitRow>, PortError>> {
+        Box::pin(async move {
+            self.call_repo(
+                repo,
+                "prefetchCommitGraph",
+                &json!({ "starts": starts, "stop_at": stop_at, "limit": limit }),
+            )
+            .await
+        })
+    }
+
     fn query_commits<'a>(
         &'a self,
         repo: &'a RepoDid,

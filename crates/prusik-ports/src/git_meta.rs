@@ -149,6 +149,55 @@ pub trait GitMetaReader: MaybeSend + 'static {
         oid: Oid,
     ) -> BoxFuture<'a, Result<Option<CommitRow>, PortError>>;
 
+    /// Walks the commit graph inside the metadata store starting at `starts`,
+    /// stopping parent expansion at any commit in `stop_at` (still returning
+    /// `stop_at` commits themselves when present) and capping the returned set
+    /// at `limit` rows.
+    ///
+    /// Storage backends should override this to return the subgraph in a
+    /// single round trip instead of one `get_commit` call per commit.
+    fn prefetch_commit_graph<'a>(
+        &'a self,
+        repo: &'a RepoDid,
+        starts: &'a [Oid],
+        stop_at: &'a [Oid],
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<CommitRow>, PortError>> {
+        Box::pin(async move {
+            use std::collections::{HashSet, VecDeque};
+
+            if starts.is_empty() || limit == 0 {
+                return Ok(Vec::new());
+            }
+            let stop_set: HashSet<Oid> = stop_at.iter().copied().collect();
+            let mut seen: HashSet<Oid> = HashSet::new();
+            let mut queue: VecDeque<Oid> = VecDeque::new();
+            for &oid in starts {
+                if seen.insert(oid) {
+                    queue.push_back(oid);
+                }
+            }
+            let mut out = Vec::new();
+            while let Some(oid) = queue.pop_front() {
+                if out.len() >= limit {
+                    break;
+                }
+                let Some(row) = self.get_commit(repo, oid).await? else {
+                    continue;
+                };
+                if !stop_set.contains(&oid) {
+                    for &parent in &row.parents {
+                        if seen.insert(parent) {
+                            queue.push_back(parent);
+                        }
+                    }
+                }
+                out.push(row);
+            }
+            Ok(out)
+        })
+    }
+
     fn query_commits<'a>(
         &'a self,
         repo: &'a RepoDid,

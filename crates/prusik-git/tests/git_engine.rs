@@ -49,6 +49,9 @@ struct MemMetaState {
     packs: Vec<PackMeta>,
     objects: HashMap<Oid, PackLocation>,
     commits: HashMap<Oid, CommitRow>,
+    get_commit_calls: usize,
+    prefetch_commit_graph_calls: usize,
+    lookup_objects_calls: usize,
 }
 
 struct MemRepoMetaStore {
@@ -63,6 +66,22 @@ impl MemRepoMetaStore {
                 ..MemMetaState::default()
             }),
         }
+    }
+
+    fn reset_counts(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.get_commit_calls = 0;
+        s.prefetch_commit_graph_calls = 0;
+        s.lookup_objects_calls = 0;
+    }
+
+    fn counts(&self) -> (usize, usize, usize) {
+        let s = self.state.lock().unwrap();
+        (
+            s.get_commit_calls,
+            s.prefetch_commit_graph_calls,
+            s.lookup_objects_calls,
+        )
     }
 
     fn add_pack(&self, meta: PackMeta, locations: Vec<PackLocation>, commits: Vec<CommitRow>) {
@@ -106,7 +125,8 @@ impl GitMetaReader for MemRepoMetaStore {
         _repo: &'a RepoDid,
         oids: &'a [Oid],
     ) -> BoxFuture<'a, Result<Vec<Option<PackLocation>>, PortError>> {
-        let s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap();
+        s.lookup_objects_calls += 1;
         let found = oids.iter().map(|oid| s.objects.get(oid).cloned()).collect();
         Box::pin(async move { Ok(found) })
     }
@@ -124,8 +144,49 @@ impl GitMetaReader for MemRepoMetaStore {
         _repo: &'a RepoDid,
         oid: Oid,
     ) -> BoxFuture<'a, Result<Option<CommitRow>, PortError>> {
-        let row = self.state.lock().unwrap().commits.get(&oid).cloned();
+        let mut s = self.state.lock().unwrap();
+        s.get_commit_calls += 1;
+        let row = s.commits.get(&oid).cloned();
         Box::pin(async move { Ok(row) })
+    }
+
+    fn prefetch_commit_graph<'a>(
+        &'a self,
+        _repo: &'a RepoDid,
+        starts: &'a [Oid],
+        stop_at: &'a [Oid],
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<CommitRow>, PortError>> {
+        use std::collections::{HashSet, VecDeque};
+
+        let mut s = self.state.lock().unwrap();
+        s.prefetch_commit_graph_calls += 1;
+        let stop_set: HashSet<Oid> = stop_at.iter().copied().collect();
+        let mut seen: HashSet<Oid> = HashSet::new();
+        let mut queue: VecDeque<Oid> = VecDeque::new();
+        for &oid in starts {
+            if seen.insert(oid) {
+                queue.push_back(oid);
+            }
+        }
+        let mut out = Vec::new();
+        while let Some(oid) = queue.pop_front() {
+            if out.len() >= limit {
+                break;
+            }
+            let Some(row) = s.commits.get(&oid).cloned() else {
+                continue;
+            };
+            if !stop_set.contains(&oid) {
+                for &parent in &row.parents {
+                    if seen.insert(parent) {
+                        queue.push_back(parent);
+                    }
+                }
+            }
+            out.push(row);
+        }
+        Box::pin(async move { Ok(out) })
     }
 
     fn query_commits<'a>(
@@ -3394,4 +3455,97 @@ fn pkt_line_and_wire_parsers_reject_truncated_and_malformed_inputs_without_panic
             "expected pkt-line error for {input:?}"
         );
     }
+}
+
+#[test]
+fn build_pack_prefetches_commit_graph_and_caches_small_remote_pack() {
+    futures::executor::block_on(async {
+        let format = ObjectFormat::Sha1;
+        let repo = test_repo_did();
+        let meta = Arc::new(MemRepoMetaStore::new());
+        let objects = Arc::new(CountingObjectStore::new());
+        let reader = PackObjectReader::new(
+            repo.clone(),
+            format,
+            Arc::clone(&meta) as Arc<dyn GitMetaReader>,
+            Arc::clone(&objects) as Arc<dyn ObjectStore>,
+            PackLimits::native_default(),
+        );
+
+        // Build a 10-commit linear history with 3-level nested trees in a
+        // remote (non-inline) pack.
+        let mut raw_objects: Vec<(ObjectKind, Vec<u8>)> = Vec::new();
+        let mut prev_commit: Option<Oid> = None;
+        for i in 0..10u32 {
+            let leaf = format!("leaf payload version {i}\n").into_bytes();
+            let leaf_oid = compute_object_oid(format, ObjectKind::Blob, &leaf);
+            let t_deep = make_tree(&[("100644", "file.txt", leaf_oid)]);
+            let t_deep_oid = compute_object_oid(format, ObjectKind::Tree, &t_deep);
+            let t_mid = make_tree(&[("40000", "deep", t_deep_oid)]);
+            let t_mid_oid = compute_object_oid(format, ObjectKind::Tree, &t_mid);
+            let t_root = make_tree(&[("40000", "mid", t_mid_oid)]);
+            let t_root_oid = compute_object_oid(format, ObjectKind::Tree, &t_root);
+            let parents: Vec<Oid> = prev_commit.into_iter().collect();
+            let commit = make_commit(
+                t_root_oid,
+                &parents,
+                1_700_000_100 + i64::from(i) * 10,
+                &format!("commit {i}\n"),
+            );
+            let commit_oid = compute_object_oid(format, ObjectKind::Commit, &commit);
+            raw_objects.push((ObjectKind::Blob, leaf));
+            raw_objects.push((ObjectKind::Tree, t_deep));
+            raw_objects.push((ObjectKind::Tree, t_mid));
+            raw_objects.push((ObjectKind::Tree, t_root));
+            raw_objects.push((ObjectKind::Commit, commit));
+            prev_commit = Some(commit_oid);
+        }
+        let tip_oid = prev_commit.unwrap();
+
+        let obj_refs: Vec<(ObjectKind, &[u8])> = raw_objects
+            .iter()
+            .map(|(k, b)| (*k, b.as_slice()))
+            .collect();
+        let (pack_bytes, _) = write_pack_from_objects(format, &obj_refs).unwrap();
+        let ingested = ingest_pack(
+            &pack_bytes,
+            "remote-chain",
+            format,
+            PackLimits::native_default(),
+            Some(&reader),
+            &[],
+        )
+        .await
+        .unwrap();
+        store_ingested_pack(&repo, "remote-chain", &ingested, &meta, &objects, false);
+
+        meta.reset_counts();
+        objects.reset_counts();
+
+        let built = build_pack(
+            &reader,
+            &PackBuildRequest {
+                wants: vec![tip_oid],
+                ..PackBuildRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(built.object_count, 50);
+
+        let (get_commit_calls, prefetch_calls, _) = meta.counts();
+        assert_eq!(
+            get_commit_calls, 0,
+            "build_pack must not issue per-commit get_commit RPCs"
+        );
+        assert_eq!(
+            prefetch_calls, 1,
+            "build_pack must fetch the entire 10-commit chain in 1 prefetch_commit_graph call"
+        );
+
+        // Depth 0 reads 1 range window; depth 1 promotes the small pack into
+        // the per-request whole-pack cache via 1 GET; depth 2 and pack emission
+        // hit the cache with 0 further ObjectStore calls.
+        assert_eq!(objects.range_read_count(), 1);
+    });
 }
