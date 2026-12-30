@@ -65,8 +65,7 @@ pub fn prepare_repo_did(
     knot_service_url: &Url,
     mint_nonce: &[u8; 16],
 ) -> Result<PreparedRepoDid, AtprotoError> {
-    let tag = base32::encode(base32::Alphabet::Rfc4648 { padding: false }, mint_nonce)
-        .to_ascii_lowercase();
+    let tag = base32::RFC4648_LOWER_NOPAD.encode(mint_nonce);
     let base = knot_service_url.as_str().trim_end_matches('/');
     let knot_key = did_key_secp256k1(&signer.public_key_compressed());
 
@@ -116,8 +115,7 @@ pub fn prepare_repo_did(
 
 fn derive_did_plc(signed_cbor: &[u8]) -> Result<RepoDid, AtprotoError> {
     let digest = Sha256::digest(signed_cbor);
-    let encoded =
-        base32::encode(base32::Alphabet::Rfc4648 { padding: false }, &digest).to_ascii_lowercase();
+    let encoded = base32::RFC4648_LOWER_NOPAD.encode(&digest);
     let suffix: String = encoded.chars().take(DID_SUFFIX_LEN).collect();
     Ok(RepoDid::new(format!("{DID_PLC_PREFIX}{suffix}"))?)
 }

@@ -996,10 +996,7 @@ fn tangled_interop_service_dids_without_pds_spindle_reads_and_mirror_indexer() {
         let spindle_key = p256::ecdsa::SigningKey::from_slice(&[51u8; 32]).unwrap();
         let spindle_mk = encode_multikey(
             KeyCodec::P256,
-            spindle_key
-                .verifying_key()
-                .to_encoded_point(true)
-                .as_bytes(),
+            spindle_key.verifying_key().to_sec1_point(true).as_bytes(),
         );
 
         let mirror_did = ServiceDid::new("did:web:mirror.tangled.network").unwrap();

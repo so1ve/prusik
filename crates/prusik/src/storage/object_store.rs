@@ -11,7 +11,8 @@ use object_store::memory::InMemory;
 use object_store::path::Path as StorePath;
 use object_store::signer::Signer as ObjectSigner;
 use object_store::{
-    Attribute, Attributes, GetOptions, GetRange, PutMode, PutOptions as OsPutOptions, PutPayload,
+    Attribute, Attributes, GetOptions, GetRange, ObjectStoreExt, PutMode,
+    PutOptions as OsPutOptions, PutPayload,
 };
 use prusik_ports::{
     BoxFuture, ByteStream, Clock, ListPage, ObjectMeta, ObjectStore, PortError, PresignMethod,
@@ -170,7 +171,7 @@ fn map_os_error(err: object_store::Error) -> PortError {
         }
         object_store::Error::InvalidPath { source } => PortError::InvalidInput(source.to_string()),
         object_store::Error::NotSupported { source } => PortError::Unsupported(source.to_string()),
-        object_store::Error::NotImplemented => {
+        object_store::Error::NotImplemented { .. } => {
             PortError::Unsupported("object store operation not implemented".into())
         }
         object_store::Error::PermissionDenied { source, .. }
@@ -384,7 +385,7 @@ impl ObjectStore for ObjectStoreAdapter {
                     Ok(items) => items,
                     Err(
                         object_store::Error::NotSupported { .. }
-                        | object_store::Error::NotImplemented,
+                        | object_store::Error::NotImplemented { .. },
                     ) => collect_list_stream(
                         inner.list(list_dir.as_ref()),
                         clean_prefix,

@@ -509,7 +509,7 @@ mod tests {
             codec: KeyCodec::P256,
             bytes: p256_signer
                 .verifying_key()
-                .to_encoded_point(true)
+                .to_sec1_point(true)
                 .as_bytes()
                 .to_vec(),
         };
@@ -676,7 +676,7 @@ mod tests {
         let p256_key = p256::ecdsa::SigningKey::from_slice(&[22u8; 32]).unwrap();
         let p256_mk = encode_multikey(
             KeyCodec::P256,
-            p256_key.verifying_key().to_encoded_point(true).as_bytes(),
+            p256_key.verifying_key().to_sec1_point(true).as_bytes(),
         );
         let k256_key = K256Signer::from_slice(&[23u8; 32]).unwrap();
         let k256_mk = k256_key.multikey();

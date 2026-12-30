@@ -529,13 +529,16 @@ mod tests {
     #[test]
     fn record_body_rejects_non_canonical_dag_cbor() {
         assert!(RecordBody::new(vec![0x05]).is_ok());
+        // Strict `serde_ipld_dagcbor` 0.7+ rejects non-minimal integers and
+        // unsorted map keys directly at decode time (`NotDagCbor`), with the
+        // re-encode comparison (`NotCanonical`) as defense in depth.
         assert!(matches!(
             RecordBody::new(vec![0x18, 0x05]),
-            Err(RecordBodyError::NotCanonical(_))
+            Err(RecordBodyError::NotDagCbor(_) | RecordBodyError::NotCanonical(_))
         ));
         assert!(matches!(
             RecordBody::new(vec![0xa2, 0x61, 0x62, 0x01, 0x61, 0x61, 0x01]),
-            Err(RecordBodyError::NotCanonical(_))
+            Err(RecordBodyError::NotDagCbor(_) | RecordBodyError::NotCanonical(_))
         ));
         assert!(matches!(
             RecordBody::new(vec![0; MAX_RECORD_LEN + 1]),

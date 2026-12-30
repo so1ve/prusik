@@ -285,13 +285,13 @@ mod tests {
     impl Signer for TestSigner {
         fn sign_secp256k1(&self, message: &[u8]) -> Result<[u8; 64], PortError> {
             let sig: Signature = self.0.sign(message);
-            let low_s = sig.normalize_s().unwrap_or(sig);
+            let low_s = sig.normalize_s();
             Ok(low_s.to_bytes().into())
         }
         fn public_key_compressed(&self) -> [u8; 33] {
             self.0
                 .verifying_key()
-                .to_encoded_point(true)
+                .to_sec1_point(true)
                 .as_bytes()
                 .try_into()
                 .unwrap()

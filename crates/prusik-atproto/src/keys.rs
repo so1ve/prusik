@@ -108,7 +108,7 @@ pub fn verify_secp256k1(
         .map_err(|_| KeyError::InvalidSignatureEncoding)?;
     // Normalize S so valid ECDSA signatures verify even if produced without
     // low-S normalization, while invalid signatures are still rejected.
-    let normalized = sig.normalize_s().unwrap_or(sig);
+    let normalized = sig.normalize_s();
     vk.verify(message, &normalized)
         .map_err(|_| KeyError::VerificationFailed)
 }
@@ -123,7 +123,7 @@ pub fn verify_p256(
         .map_err(|e| KeyError::InvalidPublicKey(e.to_string()))?;
     let sig = p256::ecdsa::Signature::from_slice(signature)
         .map_err(|_| KeyError::InvalidSignatureEncoding)?;
-    let normalized = sig.normalize_s().unwrap_or(sig);
+    let normalized = sig.normalize_s();
     vk.verify(message, &normalized)
         .map_err(|_| KeyError::VerificationFailed)
 }
@@ -193,14 +193,14 @@ impl K256Signer {
 impl Signer for K256Signer {
     fn sign_secp256k1(&self, message: &[u8]) -> Result<[u8; 64], PortError> {
         let sig: k256::ecdsa::Signature = self.key.sign(message);
-        let low_s = sig.normalize_s().unwrap_or(sig);
+        let low_s = sig.normalize_s();
         Ok(low_s.to_bytes().into())
     }
 
     fn public_key_compressed(&self) -> [u8; 33] {
         self.key
             .verifying_key()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes()
             .try_into()
             .unwrap()
@@ -224,7 +224,7 @@ mod tests {
         assert_eq!(decoded.bytes, compressed);
 
         let p256_key = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
-        let p256_pub = p256_key.verifying_key().to_encoded_point(true);
+        let p256_pub = p256_key.verifying_key().to_sec1_point(true);
         let p256_mk = encode_multikey(KeyCodec::P256, p256_pub.as_bytes());
         assert!(p256_mk.starts_with("zDn"));
         let decoded_p256 = decode_multikey(&p256_mk).unwrap();
@@ -258,7 +258,7 @@ mod tests {
         let signer = K256Signer::from_slice(&[3u8; 32]).unwrap();
         let sig = signer.sign_secp256k1(b"prusik").unwrap();
         let parsed = k256::ecdsa::Signature::from_slice(&sig).unwrap();
-        assert!(parsed.normalize_s().is_none(), "must be low-S");
+        assert_eq!(parsed.normalize_s(), parsed, "must be low-S");
         verify_secp256k1(&signer.public_key_compressed(), b"prusik", &sig).unwrap();
         assert!(verify_secp256k1(&signer.public_key_compressed(), b"other", &sig).is_err());
 

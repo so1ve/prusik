@@ -942,7 +942,7 @@ mod tests {
         let p256_key = p256::ecdsa::SigningKey::from_slice(&[8u8; 32]).unwrap();
         let p256_mk = crate::keys::encode_multikey(
             KeyCodec::P256,
-            p256_key.verifying_key().to_encoded_point(true).as_bytes(),
+            p256_key.verifying_key().to_sec1_point(true).as_bytes(),
         );
         let spindle_did = AccountDid::new("did:web:spindle.tangled.network").unwrap();
         let spindle_doc = serde_json::to_vec(&json!({

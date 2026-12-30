@@ -15,7 +15,7 @@ pub fn map_sql(err: rusqlite::Error) -> PortError {
         rusqlite::Error::SqliteFailure(e, msg)
             if e.code == rusqlite::ErrorCode::ConstraintViolation
                 && matches!(
-                    e.extended_code,
+                    e.extended_code.get(),
                     rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
                         | rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
                 ) =>

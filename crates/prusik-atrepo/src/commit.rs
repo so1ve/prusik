@@ -123,14 +123,14 @@ mod tests {
     impl Signer for TestSigner {
         fn sign_secp256k1(&self, message: &[u8]) -> Result<[u8; 64], PortError> {
             let sig: Signature = self.0.sign(message);
-            let normalized = sig.normalize_s().unwrap_or(sig);
+            let normalized = sig.normalize_s();
             Ok(normalized.to_bytes().into())
         }
 
         fn public_key_compressed(&self) -> [u8; 33] {
             self.0
                 .verifying_key()
-                .to_encoded_point(true)
+                .to_sec1_point(true)
                 .as_bytes()
                 .try_into()
                 .unwrap()
@@ -170,7 +170,7 @@ mod tests {
         let unsigned = encode(&Ipld::Map(commit_map)).unwrap();
         let vk = VerifyingKey::from_sec1_bytes(&signer.public_key_compressed()).unwrap();
         let sig = Signature::from_slice(&sig_bytes).unwrap();
-        assert!(sig.normalize_s().is_none(), "signature must be low-S");
+        assert_eq!(sig.normalize_s(), sig, "signature must be low-S");
         vk.verify(&unsigned, &sig).unwrap();
 
         // Decode CAR and reconstruct the exact MST
