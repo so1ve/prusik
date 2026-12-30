@@ -11,7 +11,6 @@ node_modules/
 dist/
 .cloudflare/
 worker/node_modules/
-worker/.wrangler/
 worker/.cloudflare/
 worker/src/wasm-pkg/
 prusik-data/

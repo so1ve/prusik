@@ -5,11 +5,11 @@
 ## Core Design
 
 - **Immutable packfiles + per-repo SQLite metadata**: Git packfiles, LFS objects, and ATProto blobs live in object storage (Cloudflare R2, S3, or local filesystem). Refs, pack indexes, commit-graph rows, ATProto records and MST commits, `jti` replay state, private-space leases, and transactional outboxes live in isolated per-repository SQLite databases (SQLite Durable Objects on Cloudflare Workers, WAL SQLite files on `prusik serve`).
-- **Portable async core**: Ten Rust crates compile for both native multi-threaded targets (`Send + Sync`) and `wasm32-unknown-unknown`, sharing one protocol implementation between the Cloudflare Worker (`worker/`) and the unified native binary (`crates/prusik`). Native SSH transport lives in `crates/prusik-ssh`, outside the WASM build.
+- **Portable async core**: Nine Rust crates compile for both native multi-threaded targets (`Send + Sync`) and `wasm32-unknown-unknown`, sharing one protocol implementation between the Cloudflare Worker (`worker/`) and the unified native binary (`crates/prusik`). Native SSH transport lives in `crates/prusik-ssh`, outside the WASM build.
 
 ## Repository Layout
 
-- `crates/` — Ten portable crates (`prusik-types` through `prusik-core`, with `crates/prusik-core/src/` organized into `auth/`, `git/`, `atproto/`, and `repo/`, plus the `prusik-wasm` edge bridge), native SSH transport (`prusik-ssh`), shared test support (`prusik-testutil`), and the unified native crate (`crates/prusik`, organized into `http/`, `compute/`, `storage/`, `ssh_gateway.rs`, `http_proxy.rs`, and `admin.rs`).
+- `crates/` — Nine portable crates (`prusik-types` through `prusik-core`, with `crates/prusik-core/src/` organized into `auth/`, `git/`, `atproto/`, and `repo/`, plus the `prusik-wasm` edge bridge), native SSH transport (`prusik-ssh`), shared test support (`prusik-testutil`), and the unified native crate (`crates/prusik`, organized into `http/`, `compute/`, `storage/`, `ssh_gateway.rs`, `http_proxy.rs`, and `admin.rs`).
 - `sql/` — Shared SQLite schemas for per-repo (`sql/repo/`), registry (`sql/registry/`), and firehose (`sql/firehose/`) stores.
 - `worker/` — Zero-dependency Cloudflare Worker (`prusik-knot`) organized under `worker/src/` into `do/` (Durable Objects), `runtime/` (WASM, R2, compute offload, and queue bridges), `lib/` (encoding, errors, SSRF, and stream helpers), and generated `wasm-pkg/`.
 - [`Dockerfile`](../Dockerfile) — Single multi-stage distroless build producing `/usr/local/bin/prusik` (`ENTRYPOINT ["/usr/local/bin/prusik"]`, default `CMD ["serve"]`) for standalone Docker, Cloudflare Containers (`prusik compute`), Google Cloud Run (`prusik compute`), and Fly.io (`prusik ssh-gateway`).
@@ -28,9 +28,8 @@
 | `crates/prusik-atproto` | Yes | `K256Signer`, `ES256K`/`ES256` verification, Multikey codec, PLC genesis and submission, `did:plc`/`did:web` plus DNS `_atproto` TXT and `.well-known` handle resolution, Service JWT verification, and strict PDS SSH key parsing. |
 | `crates/prusik-git` | Yes | PACK v2 streaming ingest/build for SHA-1 and SHA-256, thin-pack repair, LSM compaction, decompression bomb guards, pkt-line v0/v1/v2 Smart HTTP, `--filter=tree:0`/`blob:none`/`blob:limit`, shallow deepening, and coalesced range reads. |
 | `crates/prusik-reads` | Yes | All 13 `org.tangled.git.*` read XRPC views (`getTree`, `listCommits`, `listBranches`/`getBranch`, `listTags`/`getTag`, `getBlob`, `getEntry`, `getDiff`, `getBlame`, `getArchive`, `listLanguages`, `listRefs`). |
-| `crates/prusik-lfs` | Yes | Git LFS Batch API v1, `ObjectStore::presign` direct transfers with knot-hosted fallback, `Range`/`If-Range`/`ETag` downloads, and streaming SHA-256 uploads. |
 | `crates/prusik-social` | Yes | Tangled 1.0 social record validators, canonical DAG-CBOR encoders, blob MIME sniffing, `Opening`/`Permission` ACLs, `swapRecord` CAS, and `submitPatch` `refs/tngl/keep/*` pinning. |
-| `crates/prusik-core` | Yes | Transport-agnostic `KnotService` orchestrating XRPC, Git Smart HTTP, ATProto PDS sync/repo routes, Git LFS, `PrusikSsh` gateway HMAC auth and `/_internal/ssh/repo-access`, private Spaces/Leases, Fork/Import, Handover/Foster, quotas, and Firehose cursor replay. |
+| `crates/prusik-core` | Yes | Transport-agnostic `KnotService` orchestrating XRPC, Git Smart HTTP, ATProto PDS sync/repo routes, Git LFS Batch API v1 & presigned/fallback object transfers, `PrusikSsh` gateway HMAC auth and `/_internal/ssh/repo-access`, private Spaces/Leases, Fork/Import, Handover/Foster, quotas, and Firehose cursor replay. |
 | `crates/prusik-wasm` | Yes | `wasm-bindgen` bridge exposing `prusik-core` and `prusik-atrepo` to `worker/`. |
 | `crates/prusik-ssh` | Native | Tangled 1.0 SSH transport (`russh`), PROXY protocol v1, lazy ATProto PDS public-key auth, Git Smart HTTP wire bridge (`git-upload-pack`, `git-receive-pack`, `git-upload-archive`), and pure SSH `git-lfs-transfer` v1 server. |
 | `crates/prusik` | Native | Unified native library and `prusik` CLI binary (`serve`, `compute`, `ssh-gateway`, `admin`): Apache `object_store` (InMemory/LocalFS/S3/R2), per-repo WAL SQLite, registry and sequenced broadcast Firehose hub, SSRF-guarded `reqwest` client, stateless `/_internal/compute/*` server, embedded SSH and stateless remote SSH gateway with optional Topology B HTTP/WebSocket reverse proxy, Axum HTTP/WebSocket server, remote admin XRPC client, `clap` and `PRUSIK_*` config, `tracing` logging, and graceful shutdown. |
@@ -43,7 +42,7 @@ All Rust, Nix, and Worker checks run inside the Nix `devenv` shell:
 ```bash
 devenv shell -- pnpm --dir worker install      # install Worker dev dependencies (first run or after lockfile changes)
 devenv shell -- just ci                        # full CI: Rust/Nix/TOML/actionlint/wasm32 checks + build-wasm + worker-ci
-devenv shell -- just ci-rust                   # Rust fmt, clippy, nixfmt, tombi, actionlint, wasm32 check+clippy (10 crates), cargo tests
+devenv shell -- just ci-rust                   # Rust fmt, clippy, nixfmt, tombi, actionlint, wasm32 check+clippy (9 crates), cargo tests
 devenv shell -- just build-wasm                # compile and optimize prusik-wasm into worker/src/wasm-pkg/
 devenv shell -- just worker-ci                 # Worker typecheck, vitest, cf build, cf deploy --prebuilt --dry-run
 devenv shell -- pnpm --dir worker run typecheck

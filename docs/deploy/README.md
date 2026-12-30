@@ -47,7 +47,7 @@ When Cloudflare Containers or Google Cloud Run is attached, the edge Worker keep
 - **LSM packfile compaction** (`POST /_internal/compute/compact`): merges L0 packs into compacted levels.
 - **Remote fork and import sync** (`POST /_internal/compute/remote-sync`): fetches and indexes objects from upstream Git remotes.
 
-Git read XRPC views and `git-upload-pack` run inline in `RepoDO` and WASM on the Worker. `prusik compute` also exposes `POST /_internal/compute/read` for compute-offloaded reads.
+Git read XRPC views and `git-upload-pack` run inline in `RepoDO` and WASM on the Worker.
 
 ## Guides and reference
 
