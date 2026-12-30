@@ -73,7 +73,6 @@ export function buildContainerEnv(env: Env): Record<string, string> {
   }
 
   const vars: Record<string, string> = {
-    PRUSIK_COMPUTE_ONLY: "true",
     PRUSIK_LISTEN: `0.0.0.0:${CONTAINER_PORT}`,
     PRUSIK_HOSTNAME: env.PRUSIK_HOSTNAME,
     PRUSIK_SERVICE_URL: env.PRUSIK_SERVICE_URL,
@@ -88,7 +87,7 @@ export function buildContainerEnv(env: Env): Record<string, string> {
     PRUSIK_S3_SECRET_ACCESS_KEY: r2Creds.secretAccessKey,
   };
 
-  // Intentionally omit PRUSIK_SIGNING_KEY_HEX: `--compute-only` never signs ATProto
+  // Intentionally omit PRUSIK_SIGNING_KEY_HEX: `prusik compute` never signs ATProto
   // commits or Service JWTs.
   forwardIfPresent(vars, "PRUSIK_PLC_URL", env.PRUSIK_PLC_URL);
   forwardIfPresent(vars, "PRUSIK_ADMINS", env.PRUSIK_ADMINS);
@@ -115,9 +114,9 @@ export function buildContainerEnv(env: Env): Record<string, string> {
 }
 
 /**
- * Scale-to-zero Cloudflare Container Durable Object hosting `prusik-server`
- * (`--compute-only`) on TCP port 8080 for heavy Git pack ingestion, LSM
- * compaction, remote sync, and compute-offloaded reads.
+ * Scale-to-zero Cloudflare Container Durable Object hosting `prusik compute`
+ * on TCP port 8080 for heavy Git pack ingestion, LSM compaction, remote sync,
+ * and compute-offloaded reads.
  *
  * Uses the native Workers `ctx.container` runtime API (zero external npm
  * runtime dependency) so default mode and Miniflare tests stay 100% functional
@@ -129,11 +128,12 @@ export class ComputeContainer extends DurableObject<Env> {
     const port = container.getTcpPort(CONTAINER_PORT);
     if (!container.running) {
       container.start({
+        entrypoint: ["/usr/local/bin/prusik", "compute"],
         env: buildContainerEnv(this.env),
         enableInternet: true,
       });
 
-      // Wait briefly for `prusik-server` to bind `:8080` before streaming the
+      // Wait briefly for `prusik compute` to bind `:8080` before streaming the
       // caller's request body so cold-start POST payloads are not lost.
       const ready = await waitForContainerReady(port);
       if (!ready) {

@@ -375,7 +375,7 @@ describe("Governance, Private Spaces, and RegistryDO/RepoDO M3 RPCs", () => {
     const closedEnv: Env = {
       ...env,
       PRUSIK_OPEN_ADMISSION: "false",
-      PRUSIK_LEGACY_ADMIN_SECRET: "legacy-secret-42",
+      PRUSIK_ADMIN_SECRET: "admin-secret-42",
     };
 
     // 1. Closed admission blocks non-member Bob
@@ -387,12 +387,12 @@ describe("Governance, Private Spaces, and RegistryDO/RepoDO M3 RPCs", () => {
     );
     expect(deniedCreate.status).toBe(403);
 
-    // 2. Admin creates invite code via legacy HTTP Basic `admin:<secret>`
+    // 2. Admin creates invite code via HTTP Basic `admin:<secret>`
     const invResp = await fetchWithEnv(
       new Request(`${TEST_BASE}/xrpc/org.tangled.temp.server.createInviteCode`, {
         method: "POST",
         headers: {
-          Authorization: basicAuth("admin", "legacy-secret-42"),
+          Authorization: basicAuth("admin", "admin-secret-42"),
           "Content-Type": "application/json",
         },
         body: JSON.stringify({ maxUses: 1 }),
@@ -481,6 +481,32 @@ describe("Governance, Private Spaces, and RegistryDO/RepoDO M3 RPCs", () => {
       { env: closedEnv },
     );
     expect(carolBlockedCreate.status).toBe(403);
+  });
+
+  it("redirects GET /invite/<code> with 302 Location + Cache-Control: no-store without caching", async () => {
+    const code = "0123456789abcdef0123456789abcdef";
+    const inviteUrl = `${TEST_BASE}/invite/${code}`;
+
+    const resp = await SELF.fetch(inviteUrl, { redirect: "manual" });
+    expect(resp.status).toBe(302);
+    expect(resp.headers.get("Location")).toBe(
+      `https://tangled.org/invite?knot=knot.test.local&code=${code}`,
+    );
+    expect(resp.headers.get("Cache-Control")).toBe("no-store");
+
+    // Redirect responses must never be stored in the Workers edge cache.
+    expect(await caches.default.match(new Request(inviteUrl))).toBeUndefined();
+
+    // Missing/nested paths return 404; invalid single-segment codes return 400 InvalidRequest.
+    const emptyResp = await SELF.fetch(`${TEST_BASE}/invite/`, { redirect: "manual" });
+    expect(emptyResp.status).toBe(404);
+
+    const nestedResp = await SELF.fetch(`${TEST_BASE}/invite/a/b`, { redirect: "manual" });
+    expect(nestedResp.status).toBe(404);
+
+    const badCodeResp = await SELF.fetch(`${TEST_BASE}/invite/bad!code`, { redirect: "manual" });
+    expect(badCodeResp.status).toBe(400);
+    expect(((await badCodeResp.json()) as { error: string }).error).toBe("InvalidRequest");
   });
 
   it("supports reserveKey + createRepo(did), mintToken with #fragment audience, and mintLink private read URL with security headers", async () => {
@@ -873,5 +899,41 @@ describe("Governance, Private Spaces, and RegistryDO/RepoDO M3 RPCs", () => {
       interopEnv,
     );
     expect(mirrorBlocked.status).toBe(400);
+
+    // 5. Targeted listSpaces for an absent DID and after deleteRepo MUST return
+    //    `spaces: []` with a monotonic wall-clock `version` (never 0).
+    const lsAbsentTok = await mirror.mintJwt(TEST_KNOT_DID, "org.tangled.space.listSpaces");
+    const lsAbsent = await fetchWithEnv(
+      new Request(
+        `${TEST_BASE}/xrpc/org.tangled.space.listSpaces?spaces=${encodeURIComponent("did:plc:absentworkerd000000000001")}`,
+        { headers: { Authorization: `Bearer ${lsAbsentTok}` } },
+      ),
+      interopEnv,
+    );
+    expect(lsAbsent.status).toBe(200);
+    const absentBody = (await lsAbsent.json()) as { version: number; spaces: unknown[] };
+    expect(absentBody.spaces).toEqual([]);
+    expect(absentBody.version).toBeGreaterThanOrEqual(targetedBody.version);
+
+    const delRepoB = await postSignedXrpc(
+      owner,
+      "org.tangled.repo.deleteRepo",
+      { repo: repoB },
+      { aud: repoB, env: interopEnv },
+    );
+    expect(delRepoB.status).toBe(200);
+
+    const lsDeletedTok = await mirror.mintJwt(TEST_KNOT_DID, "org.tangled.space.listSpaces");
+    const lsDeleted = await fetchWithEnv(
+      new Request(
+        `${TEST_BASE}/xrpc/org.tangled.space.listSpaces?spaces=${encodeURIComponent(repoB)}`,
+        { headers: { Authorization: `Bearer ${lsDeletedTok}` } },
+      ),
+      interopEnv,
+    );
+    expect(lsDeleted.status).toBe(200);
+    const deletedBody = (await lsDeleted.json()) as { version: number; spaces: unknown[] };
+    expect(deletedBody.spaces).toEqual([]);
+    expect(deletedBody.version).toBeGreaterThanOrEqual(absentBody.version);
   });
 });

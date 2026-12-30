@@ -136,7 +136,7 @@ export const REPO_MIGRATIONS: readonly SchemaMigration[] = [
  * Per-repository SQLite Durable Object (`env.REPO_DO.getByName(repoDid)`).
  *
  * Shares canonical SQL migrations (`sql/repo/0001_init.sql`) with
- * `crates/prusik-server/src/storage/repo/`, with atomic `transactionSync` CAS
+ * `crates/prusik/src/storage/repo/`, with atomic `transactionSync` CAS
  * for pushes, ATProto records, and LSM compaction swaps; strict public-only
  * outbox filtering; WASM-delegated CAR export; and alarm-driven outbox retry,
  * LSM compaction, and retired R2 pack garbage collection.

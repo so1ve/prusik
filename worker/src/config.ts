@@ -33,7 +33,7 @@ export interface KnotSettingsDto {
   terms_of_service_url?: string | null;
   inline_pack_threshold_bytes?: number;
   storage_quota?: StorageQuotaDto;
-  legacy_admin_secret?: string | null;
+  admin_secret?: string | null;
   ssh_gateway_secret?: string | null;
   trusted_indexers?: string[];
   compute_offload_threshold_bytes?: number;
@@ -163,7 +163,7 @@ export function buildKnotConfig(env: Env): KnotSettingsDto {
   const privacyPolicyUrl = env.PRUSIK_PRIVACY_POLICY_URL?.trim();
   const termsOfServiceUrl = env.PRUSIK_TERMS_OF_SERVICE_URL?.trim();
   const plcUrl = env.PRUSIK_PLC_URL?.trim();
-  const legacyAdminSecret = env.PRUSIK_LEGACY_ADMIN_SECRET?.trim();
+  const adminSecret = env.PRUSIK_ADMIN_SECRET?.trim();
   const sshGatewaySecret = env.PRUSIK_SSH_GATEWAY_SECRET?.trim();
   const trustedIndexers = splitCsv(env.PRUSIK_TRUSTED_INDEXERS);
 
@@ -202,8 +202,8 @@ export function buildKnotConfig(env: Env): KnotSettingsDto {
     runtime_profile: "wasm",
   };
 
-  if (legacyAdminSecret && legacyAdminSecret.length > 0) {
-    config.legacy_admin_secret = legacyAdminSecret;
+  if (adminSecret && adminSecret.length > 0) {
+    config.admin_secret = adminSecret;
   }
   if (sshGatewaySecret && sshGatewaySecret.length > 0) {
     config.ssh_gateway_secret = sshGatewaySecret;

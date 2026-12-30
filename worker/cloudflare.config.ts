@@ -28,12 +28,12 @@ const baseExports = {
 /**
  * Cloudflare CLI (`cf`) configuration for `prusik`.
  *
- * Modes (`--mode` / `-m`):
- * - default (`prusik-edge`): Workers Paid, or Workers Free/Paid + external HTTP
+ * Modes (`--mode` / `-m`, both deploying Worker `prusik-knot`):
+ * - default: Workers Paid, or Workers Free/Paid + external HTTP
  *   compute offload (set `PRUSIK_COMPUTE_OFFLOAD_URL` and, on Workers Free,
  *   `PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES: "262144"`).
- * - `containers` (`prusik-edge-containers`): Workers Paid + scale-to-zero
- *   Cloudflare Containers (`ComputeContainer` from `../Dockerfile`).
+ * - `containers`: Workers Paid + scale-to-zero Cloudflare Containers
+ *   (`ComputeContainer` running `prusik compute` from `../Dockerfile`).
  *
  * Optional build-time environment overrides (`process.env`):
  * - `PRUSIK_HOSTNAME`, `PRUSIK_SERVICE_URL`, `PRUSIK_ADMINS`, `PRUSIK_OBJECT_FORMAT`,
@@ -46,7 +46,7 @@ const baseExports = {
  * Secrets (`cf workers secrets update <NAME> --worker <WORKER>` or
  * `cf deploy --secrets-file <PATH>`):
  * - `PRUSIK_SIGNING_KEY_HEX` (required): 32-byte hex secp256k1 private key
- * - `PRUSIK_LEGACY_ADMIN_SECRET` (optional): enables legacy Basic admin/foster routes
+ * - `PRUSIK_ADMIN_SECRET` (optional): enables HTTP Basic admin/foster routes (`prusik admin`)
  * - `PRUSIK_COMPUTE_SECRET` (required with `PRUSIK_COMPUTE_OFFLOAD_URL` or `--mode containers`)
  * - `PRUSIK_S3_ACCOUNT_ID`, `PRUSIK_S3_ACCESS_KEY_ID`, `PRUSIK_S3_SECRET_ACCESS_KEY`, `PRUSIK_S3_BUCKET`:
  *   optional in default mode (direct R2 SigV4 LFS URLs); required in `containers` mode
@@ -57,7 +57,7 @@ const baseExports = {
  */
 export default defineConfig((ctx) => {
   const containers = ctx.mode === "containers";
-  const name = containers ? "prusik-edge-containers" : "prusik-edge";
+  const name = "prusik-knot";
   const domains = envCsv("PRUSIK_DOMAINS");
   const containerImageRef = process.env.PRUSIK_CONTAINER_IMAGE_REF?.trim();
 

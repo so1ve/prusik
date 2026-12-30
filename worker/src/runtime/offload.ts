@@ -233,7 +233,7 @@ async function postCompute(
 /**
  * Unified `HostBridge.computeRpc(method, payloadJson)` router supporting both:
  * - External HTTP compute offload (`PRUSIK_COMPUTE_OFFLOAD_URL` + `PRUSIK_COMPUTE_SECRET` Bearer,
- *   enabling CF Free $0/mo + Google Cloud Run / AWS Lambda / self-hosted `prusik-server`), and
+ *   enabling CF Free $0/mo + Google Cloud Run / AWS Lambda / self-hosted `prusik compute`), and
  * - Cloudflare Containers (`COMPUTE_CONTAINER` Durable Object binding, scale-to-zero).
  *
  * Returns a JSON-encoded `RpcEnvelope<T>` matching `crates/prusik-wasm/src/adapters/runtime.rs`.

@@ -205,7 +205,7 @@ describe("Fork, External Import, and Handover/Foster", () => {
     const fosterEnv = createIsolatedKnotEnv(env, "foster-knot", {
       PRUSIK_HOSTNAME: "foster.example.test",
       PRUSIK_SERVICE_URL: FOSTER_BASE,
-      PRUSIK_LEGACY_ADMIN_SECRET: "foster-admin-secret",
+      PRUSIK_ADMIN_SECRET: "foster-admin-secret",
     });
 
     // Seed shadow repository for `repoDid` on the isolated foster knot

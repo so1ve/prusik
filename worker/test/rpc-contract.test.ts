@@ -6,7 +6,11 @@ import {
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildKnotConfig, resolveComputePoolSize } from "../src/config.js";
-import { buildContainerEnv, waitForContainerReady } from "../src/do/compute-container.js";
+import {
+  ComputeContainer,
+  buildContainerEnv,
+  waitForContainerReady,
+} from "../src/do/compute-container.js";
 import { FIREHOSE_MIGRATIONS } from "../src/do/firehose.js";
 import { REGISTRY_MIGRATIONS } from "../src/do/registry.js";
 import { COMPACTION_RETRY_KEY, runRepoAlarm } from "../src/do/repo/alarm.js";
@@ -751,7 +755,7 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Queue Guarantees",
     });
   });
 
-  it("enforces fail-fast config parsing and ComputeContainer env forwarding / secret validation", () => {
+  it("enforces fail-fast config parsing and ComputeContainer env/entrypoint startup", async () => {
     expect(() =>
       buildKnotConfig({ ...env, PRUSIK_QUOTA_REPO_BYTES: "1GB" }),
     ).toThrow(/PRUSIK_QUOTA_REPO_BYTES/);
@@ -773,10 +777,13 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Queue Guarantees",
       ...env,
       PRUSIK_OBJECT_FORMAT: "",
       PRUSIK_COMPACTION_MIN_L0_PACKS: "8",
+      PRUSIK_ADMIN_SECRET: "  admin-secret-123  ",
     });
     expect(partialCfg.default_object_format).toBe("sha1");
     expect(partialCfg.compaction_policy).toEqual({ min_l0_packs: 8 });
     expect(partialCfg.runtime_profile).toBe("wasm");
+    expect(partialCfg.admin_secret).toBe("admin-secret-123");
+    expect(buildKnotConfig({ ...env, PRUSIK_ADMIN_SECRET: "   " }).admin_secret).toBeUndefined();
 
     // ComputeContainer env fails fast without secret or S3 creds
     expect(() =>
@@ -790,7 +797,7 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Queue Guarantees",
       }),
     ).toThrow(/PRUSIK_S3_/);
 
-    const containerVars = buildContainerEnv({
+    const containerEnv: Env = {
       ...env,
       PRUSIK_SIGNING_KEY_HEX: "22".repeat(32),
       PRUSIK_COMPUTE_SECRET: "secret-123",
@@ -804,8 +811,30 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Queue Guarantees",
       PRUSIK_COMPACTION_MIN_L0_PACKS: "8",
       PRUSIK_COMPACTION_MAX_L0_BYTES: "16777216",
       PRUSIK_COMPACTION_RETIRE_GRACE_SECS: "600",
-    });
-    expect(containerVars.PRUSIK_COMPUTE_ONLY).toBe("true");
+    };
+    const containerVars = buildContainerEnv(containerEnv);
+    expect(Object.keys(containerVars).sort()).toEqual([
+      "PRUSIK_ADMINS",
+      "PRUSIK_COMPACTION_MAX_L0_BYTES",
+      "PRUSIK_COMPACTION_MIN_L0_PACKS",
+      "PRUSIK_COMPACTION_RETIRE_GRACE_SECS",
+      "PRUSIK_COMPUTE_SECRET",
+      "PRUSIK_DATA_DIR",
+      "PRUSIK_HOSTNAME",
+      "PRUSIK_LISTEN",
+      "PRUSIK_LOG_JSON",
+      "PRUSIK_OBJECT_FORMAT",
+      "PRUSIK_PLC_URL",
+      "PRUSIK_QUOTA_OWNER_BYTES",
+      "PRUSIK_QUOTA_REPO_BYTES",
+      "PRUSIK_S3_ACCESS_KEY_ID",
+      "PRUSIK_S3_BUCKET",
+      "PRUSIK_S3_ENDPOINT",
+      "PRUSIK_S3_REGION",
+      "PRUSIK_S3_SECRET_ACCESS_KEY",
+      "PRUSIK_SERVICE_URL",
+      "PRUSIK_TRUSTED_INDEXERS",
+    ]);
     expect(containerVars.PRUSIK_SIGNING_KEY_HEX).toBeUndefined();
     expect(containerVars.PRUSIK_TRUSTED_INDEXERS).toBe("did:web:idx.example.test");
     expect(containerVars.PRUSIK_QUOTA_REPO_BYTES).toBe("1048576");
@@ -813,6 +842,59 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Queue Guarantees",
     expect(containerVars.PRUSIK_COMPACTION_MIN_L0_PACKS).toBe("8");
     expect(containerVars.PRUSIK_COMPACTION_MAX_L0_BYTES).toBe("16777216");
     expect(containerVars.PRUSIK_COMPACTION_RETIRE_GRACE_SECS).toBe("600");
+
+    // ComputeContainer starts with explicit `prusik compute` entrypoint and exact compute env
+    const startCalls: ContainerStartupOptions[] = [];
+    const inactivityTimeouts: number[] = [];
+    const portRequests: string[] = [];
+    let running = false;
+    const fakeContainer = {
+      get running() {
+        return running;
+      },
+      getTcpPort(port: number) {
+        expect(port).toBe(8080);
+        return {
+          async fetch(input: RequestInfo | URL) {
+            const url =
+              typeof input === "string"
+                ? input
+                : input instanceof URL
+                  ? input.toString()
+                  : input.url;
+            portRequests.push(url);
+            return new Response("ok", { status: 200 });
+          },
+        } as unknown as Fetcher;
+      },
+      start(options?: ContainerStartupOptions) {
+        running = true;
+        if (options) {
+          startCalls.push(options);
+        }
+      },
+      async setInactivityTimeout(timeoutMs: number) {
+        inactivityTimeouts.push(timeoutMs);
+      },
+    } as unknown as Container;
+
+    const computeDo = Object.defineProperties(Object.create(ComputeContainer.prototype), {
+      ctx: { value: { container: fakeContainer } },
+      env: { value: containerEnv },
+    }) as ComputeContainer;
+    const resp = await computeDo.fetch(
+      new Request("http://container/_internal/compute/compact", { method: "POST" }),
+    );
+    expect(resp.status).toBe(200);
+    expect(startCalls).toHaveLength(1);
+    expect(startCalls[0]?.entrypoint).toEqual(["/usr/local/bin/prusik", "compute"]);
+    expect(startCalls[0]?.enableInternet).toBe(true);
+    expect(startCalls[0]?.env).toEqual(containerVars);
+    expect(inactivityTimeouts).toEqual([5 * 60 * 1000]);
+    expect(portRequests).toEqual([
+      "http://container/xrpc/_health",
+      "http://container/_internal/compute/compact",
+    ]);
   });
 
   it("enqueues all 3 private-space notify NSIDs without frozen Authorization and mints fresh 60s Service JWTs on every retry", async () => {
