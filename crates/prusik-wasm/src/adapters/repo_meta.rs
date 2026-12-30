@@ -357,6 +357,15 @@ impl RepoMetaStore for BridgePorts {
             .await
     }
 
+    async fn max_numeric_social_rkey(
+        &self,
+        repo: &RepoDid,
+        collection: &RecordCollection,
+    ) -> Result<u32, PortError> {
+        self.call_repo(repo, "maxNumericSocialRkey", &CollectionReq { collection })
+            .await
+    }
+
     async fn list_private_ops(
         &self,
         repo: &RepoDid,

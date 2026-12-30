@@ -6,8 +6,9 @@ use bytes::Bytes;
 use http::StatusCode;
 use prusik_ports::{
     Clock, CompactionRequest, CompactionSummary, ComputeOffload, Entropy, FirehoseHub,
-    HeavyIngestRequest, HttpClient, HttpRequest, HttpResponse, NotifyRetryJob, NotifyRetryQueue,
-    PortError, PreparedPackSummary, RemoteSyncRequest, RemoteSyncSummary, portable_async_trait,
+    HeavyIngestRequest, HttpClient, HttpRequest, HttpResponse, LocalForkRequest, NotifyRetryJob,
+    NotifyRetryQueue, PortError, PreparedPackSummary, RemoteSyncRequest, RemoteSyncSummary,
+    portable_async_trait,
 };
 use prusik_types::{RepoDid, Tid};
 use serde::Serialize;
@@ -41,6 +42,10 @@ impl ComputeOffload for BridgePorts {
         req: RemoteSyncRequest,
     ) -> Result<RemoteSyncSummary, PortError> {
         self.call_compute("runRemoteSync", &req).await
+    }
+
+    async fn run_local_fork(&self, req: LocalForkRequest) -> Result<RemoteSyncSummary, PortError> {
+        self.call_compute("runLocalFork", &req).await
     }
 }
 

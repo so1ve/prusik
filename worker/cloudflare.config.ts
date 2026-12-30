@@ -2,10 +2,30 @@ import { bindings, defineConfig, defineContainer, defineWorker, exports } from "
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
 const COMPATIBILITY_DATE = "2026-12-28";
+const DEFAULT_COMPUTE_POOL_SIZE = 4;
 
 function envText(name: string, fallback: string): string {
   const raw = process.env[name]?.trim();
   return raw && raw.length > 0 ? raw : fallback;
+}
+
+function envPositiveInt(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) {
+    return fallback;
+  }
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(
+      `invalid ${name}: expected positive integer >= 1, got ${JSON.stringify(process.env[name])}`,
+    );
+  }
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new Error(
+      `invalid ${name}: expected positive integer >= 1, got ${JSON.stringify(process.env[name])}`,
+    );
+  }
+  return parsed;
 }
 
 function envCsv(name: string): string[] {
@@ -39,7 +59,10 @@ const baseExports = {
  * - `PRUSIK_HOSTNAME`, `PRUSIK_SERVICE_URL`, `PRUSIK_ADMINS`, `PRUSIK_OBJECT_FORMAT`,
  *   `PRUSIK_OPEN_ADMISSION`, `PRUSIK_TRUSTED_INDEXERS`, `PRUSIK_CRAWLERS`,
  *   `PRUSIK_CONTACT_EMAIL`, `PRUSIK_QUOTA_REPO_BYTES`, `PRUSIK_QUOTA_OWNER_BYTES`,
- *   `PRUSIK_COMPUTE_OFFLOAD_URL`, `PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES`
+ *   `PRUSIK_COMPUTE_OFFLOAD_URL`, `PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES`,
+ *   `PRUSIK_COMPUTE_POOL_SIZE`, `PRUSIK_COMPACTION_MIN_L0_PACKS`,
+ *   `PRUSIK_COMPACTION_MAX_L0_BYTES`, `PRUSIK_COMPACTION_RETIRE_GRACE_SECS`,
+ *   `PRUSIK_MAX_BODY_BYTES`, `PRUSIK_HTTP_REQUEST_TIMEOUT_SECS`
  * - `PRUSIK_DOMAINS`: comma-separated Custom Domain hostnames (sets `worker.domains`)
  * - `PRUSIK_CONTAINER_IMAGE_REF`: pre-pushed registry image reference for `containers` mode
  *
@@ -60,6 +83,7 @@ export default defineConfig((ctx) => {
   const name = "prusik-knot";
   const domains = envCsv("PRUSIK_DOMAINS");
   const containerImageRef = process.env.PRUSIK_CONTAINER_IMAGE_REF?.trim();
+  const computePoolSize = envPositiveInt("PRUSIK_COMPUTE_POOL_SIZE", DEFAULT_COMPUTE_POOL_SIZE);
 
   const computeContainer = defineContainer({
     name: "prusik-compute",
@@ -71,7 +95,7 @@ export default defineConfig((ctx) => {
             buildContext: "..",
           },
     instanceType: "standard-1",
-    maxInstances: 4,
+    maxInstances: computePoolSize,
   });
 
   const containerSelf = defineWorker({
@@ -128,6 +152,20 @@ export default defineConfig((ctx) => {
         ),
         PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES: bindings.text<string>(
           envText("PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES", ""),
+        ),
+        PRUSIK_COMPUTE_POOL_SIZE: bindings.text<string>(String(computePoolSize)),
+        PRUSIK_COMPACTION_MIN_L0_PACKS: bindings.text<string>(
+          envText("PRUSIK_COMPACTION_MIN_L0_PACKS", ""),
+        ),
+        PRUSIK_COMPACTION_MAX_L0_BYTES: bindings.text<string>(
+          envText("PRUSIK_COMPACTION_MAX_L0_BYTES", ""),
+        ),
+        PRUSIK_COMPACTION_RETIRE_GRACE_SECS: bindings.text<string>(
+          envText("PRUSIK_COMPACTION_RETIRE_GRACE_SECS", ""),
+        ),
+        PRUSIK_MAX_BODY_BYTES: bindings.text<string>(envText("PRUSIK_MAX_BODY_BYTES", "")),
+        PRUSIK_HTTP_REQUEST_TIMEOUT_SECS: bindings.text<string>(
+          envText("PRUSIK_HTTP_REQUEST_TIMEOUT_SECS", ""),
         ),
       },
     },

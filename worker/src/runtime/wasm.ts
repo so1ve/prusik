@@ -5,6 +5,7 @@ import {
   prepare_streaming_receive_pack,
   run_lfs_gc,
   run_repo_compaction,
+  run_unverified_lfs_sweep,
 } from "../wasm-pkg/prusik_wasm.js";
 import wasmModule from "../wasm-pkg/prusik_wasm_bg.wasm";
 import type { HostBridge } from "./bridge.js";
@@ -28,6 +29,7 @@ export interface WasmHttpResponse {
   headersJson: string;
   body: Uint8Array;
   r2StreamJson?: string;
+  computeStreamJson?: string;
 }
 
 export interface CompactionSummaryDto {
@@ -85,6 +87,17 @@ export async function runLfsGc(
 ): Promise<LfsSweepOutcomeDto> {
   return JSON.parse(
     await run_lfs_gc(repoDid, configJson, signingKeyHex, bridge),
+  ) as LfsSweepOutcomeDto;
+}
+
+export async function runUnverifiedLfsSweep(
+  repoDid: string,
+  configJson: string,
+  signingKeyHex: string,
+  bridge: HostBridge,
+): Promise<LfsSweepOutcomeDto> {
+  return JSON.parse(
+    await run_unverified_lfs_sweep(repoDid, configJson, signingKeyHex, bridge),
   ) as LfsSweepOutcomeDto;
 }
 

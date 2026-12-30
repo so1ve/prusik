@@ -1,5 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
-import { extractR2S3Credentials, resolveComputeSecret } from "../config.js";
+import {
+  extractR2S3Credentials,
+  resolveCompactionPolicyPatch,
+  resolveComputeSecret,
+  resolveHttpRequestTimeoutSecs,
+  resolveMaxBodyBytes,
+} from "../config.js";
 
 const CONTAINER_PORT = 8080;
 const DEFAULT_SLEEP_AFTER_MS = 5 * 60 * 1000; // 5 minutes scale-to-zero
@@ -60,7 +66,7 @@ export function buildContainerEnv(env: Env): Record<string, string> {
   // Only pass variables read by `prusik compute` (`ComputeArgs` + `StorageArgs`).
   // Intentionally omit PRUSIK_SIGNING_KEY_HEX: `prusik compute` never signs ATProto
   // commits or Service JWTs.
-  return {
+  const containerEnv: Record<string, string> = {
     PRUSIK_LISTEN: `0.0.0.0:${CONTAINER_PORT}`,
     PRUSIK_DATA_DIR: "/tmp/prusik-data",
     PRUSIK_LOG_JSON: "true",
@@ -71,6 +77,27 @@ export function buildContainerEnv(env: Env): Record<string, string> {
     PRUSIK_S3_ACCESS_KEY_ID: r2Creds.accessKeyId,
     PRUSIK_S3_SECRET_ACCESS_KEY: r2Creds.secretAccessKey,
   };
+
+  const maxBodyBytes = resolveMaxBodyBytes(env);
+  if (maxBodyBytes !== null) {
+    containerEnv.PRUSIK_MAX_BODY_BYTES = String(maxBodyBytes);
+  }
+  const httpRequestTimeoutSecs = resolveHttpRequestTimeoutSecs(env);
+  if (httpRequestTimeoutSecs !== null) {
+    containerEnv.PRUSIK_HTTP_REQUEST_TIMEOUT_SECS = String(httpRequestTimeoutSecs);
+  }
+  const compaction = resolveCompactionPolicyPatch(env);
+  if (compaction?.min_l0_packs !== undefined) {
+    containerEnv.PRUSIK_COMPACTION_MIN_L0_PACKS = String(compaction.min_l0_packs);
+  }
+  if (compaction?.max_l0_bytes !== undefined) {
+    containerEnv.PRUSIK_COMPACTION_MAX_L0_BYTES = String(compaction.max_l0_bytes);
+  }
+  if (compaction?.retire_grace_secs !== undefined) {
+    containerEnv.PRUSIK_COMPACTION_RETIRE_GRACE_SECS = String(compaction.retire_grace_secs);
+  }
+
+  return containerEnv;
 }
 
 /**

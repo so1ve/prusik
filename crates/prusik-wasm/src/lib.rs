@@ -45,6 +45,7 @@ mod core_runtime {
         pub headers_json: String,
         pub body: Vec<u8>,
         pub r2_stream_json: Option<String>,
+        pub compute_stream_json: Option<String>,
     }
 
     pub struct IsolateWallClock;
@@ -189,8 +190,8 @@ mod core_runtime {
 
     pub fn core_response_to_outcome(resp: CoreResponse) -> Result<WasmHttpOutcome, String> {
         let headers_json = serialize_headers_json(&resp.headers)?;
-        let (body, r2_stream_json) = match resp.body {
-            CoreBody::Bytes(bytes) => (bytes.to_vec(), None),
+        let (body, r2_stream_json, compute_stream_json) = match resp.body {
+            CoreBody::Bytes(bytes) => (bytes.to_vec(), None, None),
             CoreBody::ObjectRange {
                 key,
                 offset,
@@ -203,7 +204,12 @@ mod core_runtime {
                 };
                 let stream_json = serde_json::to_string(&spec)
                     .map_err(|err| format!("failed to serialize R2StreamSpec: {err}"))?;
-                (Vec::new(), Some(stream_json))
+                (Vec::new(), Some(stream_json), None)
+            }
+            CoreBody::ComputeStream(spec) => {
+                let stream_json = serde_json::to_string(spec.as_ref())
+                    .map_err(|err| format!("failed to serialize ComputeStreamSpec: {err}"))?;
+                (Vec::new(), None, Some(stream_json))
             }
         };
 
@@ -212,6 +218,7 @@ mod core_runtime {
             headers_json,
             body,
             r2_stream_json,
+            compute_stream_json,
         })
     }
 
@@ -238,6 +245,22 @@ mod core_runtime {
         let did = RepoDid::new(repo_did).map_err(|err| format!("invalid repo_did: {err}"))?;
         let service = build_service(config_json, signing_key_hex, bridge)?;
         let outcome = prusik_core::domain::lfs::sweep_unreferenced_lfs(&service, &did)
+            .await
+            .map_err(|err| err.to_string())?;
+
+        serde_json::to_string(&outcome)
+            .map_err(|err| format!("failed to serialize LfsSweepOutcome: {err}"))
+    }
+
+    pub async fn run_unverified_lfs_sweep_bridge(
+        repo_did: &str,
+        config_json: &str,
+        signing_key_hex: &str,
+        bridge: Arc<dyn HostBridge>,
+    ) -> Result<String, String> {
+        let did = RepoDid::new(repo_did).map_err(|err| format!("invalid repo_did: {err}"))?;
+        let service = build_service(config_json, signing_key_hex, bridge)?;
+        let outcome = prusik_core::domain::lfs::sweep_unverified_lfs(&service, &did)
             .await
             .map_err(|err| err.to_string())?;
 
@@ -296,7 +319,8 @@ mod wasm_exports {
     use crate::bridge::{HostBridge, JsHostBridge};
     use crate::core_runtime::{
         WasmHttpOutcome, build_car_bytes, build_service, core_response_to_outcome,
-        handle_http_bridge, parse_core_request, run_lfs_gc_bridge, sign_knot_jwt,
+        handle_http_bridge, parse_core_request, run_lfs_gc_bridge, run_unverified_lfs_sweep_bridge,
+        sign_knot_jwt,
     };
 
     fn to_js_error(msg: &str) -> JsValue {
@@ -331,6 +355,13 @@ mod wasm_exports {
                 &JsValue::from_str(&stream_json),
             )?;
         }
+        if let Some(stream_json) = outcome.compute_stream_json {
+            js_sys::Reflect::set(
+                &obj,
+                &JsValue::from_str("computeStreamJson"),
+                &JsValue::from_str(&stream_json),
+            )?;
+        }
 
         Ok(obj.into())
     }
@@ -339,7 +370,7 @@ mod wasm_exports {
     /// LFS, ATProto PDS) against a JS `HostBridge`.
     ///
     /// Resolves to `{ status: number, headersJson: string, body: Uint8Array,
-    /// r2StreamJson?: string }`.
+    /// r2StreamJson?: string, computeStreamJson?: string }`.
     #[wasm_bindgen]
     pub async fn handle_http(
         req_json: String,
@@ -394,6 +425,26 @@ mod wasm_exports {
         bridge: JsValue,
     ) -> Result<String, JsValue> {
         run_lfs_gc_bridge(
+            &repo_did,
+            &config_json,
+            &signing_key_hex,
+            js_bridge_arc(bridge)?,
+        )
+        .await
+        .map_err(|err| to_js_error(&err))
+    }
+
+    /// Deletes abandoned unverified LFS blobs older than the unverified grace
+    /// period that are not recorded in `lfs_objects`, resolving to a JSON
+    /// `LfsSweepOutcome` (`{ deleted, next_due_at? }`).
+    #[wasm_bindgen]
+    pub async fn run_unverified_lfs_sweep(
+        repo_did: String,
+        config_json: String,
+        signing_key_hex: String,
+        bridge: JsValue,
+    ) -> Result<String, JsValue> {
+        run_unverified_lfs_sweep_bridge(
             &repo_did,
             &config_json,
             &signing_key_hex,

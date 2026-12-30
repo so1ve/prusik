@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import firehoseInitSql from "../../../sql/firehose/0001_init.sql?raw";
+import firehoseTotalBytesSql from "../../../sql/firehose/0002_total_bytes.sql?raw";
 import { toSqlBlob } from "../lib/encoding.js";
 import { PortBridgeError, errJson, okJson } from "../lib/errors.js";
 import {
@@ -10,8 +11,9 @@ import {
 } from "../runtime/wasm.js";
 import { applyMigrationsInTransaction, nowUnixSecs, type SchemaMigration } from "./util.js";
 
-const FIREHOSE_MIGRATIONS: readonly SchemaMigration[] = [
+export const FIREHOSE_MIGRATIONS: readonly SchemaMigration[] = [
   { version: 1, sql: firehoseInitSql },
+  { version: 2, sql: firehoseTotalBytesSql },
 ];
 
 const DEFAULT_RETENTION_SECS = 72 * 60 * 60;
@@ -35,15 +37,31 @@ export function pruneRetainedFirehoseFrames(
   maxRetainedBytes = MAX_RETAINED_BYTES,
 ): void {
   const cutoff = Math.max(0, nowSecs - maxAgeSecs);
-  sql.exec("DELETE FROM firehose_frames WHERE created_at < ? AND seq < ?", cutoff, keepSeq);
+  const ageDeleted = sql
+    .exec<{ size: number }>(
+      "DELETE FROM firehose_frames WHERE created_at < ? AND seq < ? RETURNING LENGTH(bytes) AS size",
+      cutoff,
+      keepSeq,
+    )
+    .toArray();
+  let ageDeletedBytes = 0;
+  for (const row of ageDeleted) {
+    ageDeletedBytes += row.size;
+  }
 
-  let totalBytes =
-    sql
-      .exec<{ total: number }>(
-        "SELECT COALESCE(SUM(LENGTH(bytes)), 0) AS total FROM firehose_frames",
-      )
-      .toArray()[0]?.total ?? 0;
+  const metaRow = sql
+    .exec<{ total_bytes: number }>("SELECT total_bytes FROM firehose_meta WHERE id = 1")
+    .toArray()[0];
+  const hasMeta = metaRow !== undefined;
+  let totalBytes = hasMeta
+    ? Math.max(0, metaRow.total_bytes - ageDeletedBytes)
+    : (sql
+        .exec<{ total: number }>(
+          "SELECT COALESCE(SUM(LENGTH(bytes)), 0) AS total FROM firehose_frames",
+        )
+        .toArray()[0]?.total ?? 0);
 
+  let sizeDeletedBytes = 0;
   while (totalBytes > maxRetainedBytes) {
     const batch = sql
       .exec<{ seq: number; size: number }>(
@@ -65,7 +83,20 @@ export function pruneRetainedFirehoseFrames(
       }
     }
     sql.exec("DELETE FROM firehose_frames WHERE seq <= ?", cutoffSeq);
-    totalBytes -= bytesToDrop;
+    totalBytes = Math.max(0, totalBytes - bytesToDrop);
+    sizeDeletedBytes += bytesToDrop;
+  }
+
+  if (hasMeta) {
+    if (ageDeletedBytes > 0 || sizeDeletedBytes > 0) {
+      sql.exec("UPDATE firehose_meta SET total_bytes = ? WHERE id = 1", totalBytes);
+    }
+  } else {
+    sql.exec(
+      "INSERT INTO firehose_meta (id, latest_seq, total_bytes) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET total_bytes = excluded.total_bytes",
+      keepSeq,
+      totalBytes,
+    );
   }
 }
 
@@ -213,27 +244,22 @@ export class FirehoseDO extends DurableObject<Env> {
       }
 
       const now = nowUnixSecs();
-      const inserted = this.ctx.storage.sql
-        .exec<{ seq: number }>(
-          "INSERT INTO firehose_frames (repo_did, rev, bytes, created_at) VALUES (?, ?, ?, ?) RETURNING seq",
-          repoDid,
-          rev,
-          toSqlBlob(frameBytes),
-          now,
-        )
-        .one();
-      const seq = inserted.seq;
+      const seq = this.latestSeqSync() + 1;
+      const stamped = stampFirehoseFrame(frameBytes, BigInt(seq));
 
       this.ctx.storage.sql.exec(
-        "INSERT INTO firehose_meta (id, latest_seq) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET latest_seq = MAX(latest_seq, excluded.latest_seq)",
+        "INSERT INTO firehose_frames (seq, repo_did, rev, bytes, created_at) VALUES (?, ?, ?, ?, ?)",
         seq,
+        repoDid,
+        rev,
+        toSqlBlob(stamped),
+        now,
       );
 
-      const stamped = stampFirehoseFrame(frameBytes, BigInt(seq));
       this.ctx.storage.sql.exec(
-        "UPDATE firehose_frames SET bytes = ? WHERE seq = ?",
-        toSqlBlob(stamped),
+        "INSERT INTO firehose_meta (id, latest_seq, total_bytes) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET latest_seq = MAX(latest_seq, excluded.latest_seq), total_bytes = total_bytes + excluded.total_bytes",
         seq,
+        stamped.byteLength,
       );
 
       pruneRetainedFirehoseFrames(this.ctx.storage.sql, now, seq);

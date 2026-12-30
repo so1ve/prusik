@@ -601,6 +601,16 @@ export function listSocialEntries(sql: SqlStorage, collection: string): SocialIn
   }));
 }
 
+export function maxNumericSocialRkey(sql: SqlStorage, collection: string): number {
+  const row = sql
+    .exec<{ max_rkey: number }>(
+      "SELECT COALESCE(MAX(CAST(rkey AS INTEGER)), 0) AS max_rkey FROM social_index WHERE collection = ? AND length(rkey) > 0 AND rkey NOT GLOB '*[^0-9]*' AND CAST(rkey AS INTEGER) BETWEEN 1 AND 4294967295",
+      collection,
+    )
+    .toArray()[0];
+  return row?.max_rkey ?? 0;
+}
+
 export function listPrivateOps(
   sql: SqlStorage,
   since: string | null,

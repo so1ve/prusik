@@ -62,7 +62,7 @@ pub trait HostBridge: MaybeSend + 'static {
     }
 
     /// Dispatches an optional compute-offload RPC (`"ingestHeavyPack"`,
-    /// `"runCompaction"`, or `"runRemoteSync"`).
+    /// `"runCompaction"`, `"runRemoteSync"`, or `"runLocalFork"`).
     async fn compute_rpc(&self, method: &str, _payload_json: String) -> Result<String, PortError> {
         Err(PortError::Unsupported(format!(
             "computeRpc({method}) is not configured on HostBridge"

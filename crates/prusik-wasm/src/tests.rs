@@ -1,23 +1,27 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use prusik_atproto::parse_service_jwt;
-use prusik_core::{CoreBody, CoreResponse};
+use prusik_core::{ComputeStreamSpec, CoreBody, CoreResponse};
 use prusik_ports::{
-    GitMetaReader, HttpClient, HttpRequest, NotifyRetryJob, NotifyRetryQueue, ObjectStore,
-    PackLocation, PortError, PresignMethod, PresignRequest, PresignedUrl, RepoMetaStore,
+    ComputeOffload, GitMetaReader, HttpClient, HttpRequest, ListPage, LocalForkRequest,
+    NotifyRetryJob, NotifyRetryQueue, ObjectMeta, ObjectStore, PackLocation, PortError,
+    PresignMethod, PresignRequest, PresignedUrl, RegistryStore, RemoteSyncSummary, RepoMetaStore,
     StoredLfsObject, portable_async_trait,
 };
-use prusik_protocol::lfs::{LFS_GC_GRACE_SECS, LfsSweepOutcome};
-use prusik_types::{ObjectKind, Oid, RepoDid, ServiceDid, Sha256Digest, UnixSeconds};
+use prusik_protocol::lfs::{LFS_GC_GRACE_SECS, LFS_UNVERIFIED_GRACE_SECS, LfsSweepOutcome};
+use prusik_types::{
+    ObjectFormat, ObjectKind, Oid, RecordCollection, RepoDid, ServiceDid, Sha256Digest,
+    UnixSeconds, Visibility,
+};
 
 use crate::adapters::BridgePorts;
 use crate::bridge::{HostBridge, RawHttpFetchResponse};
 use crate::core_runtime::{
     build_car_bytes, core_response_to_outcome, handle_http_bridge, parse_signing_key,
-    run_lfs_gc_bridge, sign_knot_jwt,
+    run_lfs_gc_bridge, run_unverified_lfs_sweep_bridge, sign_knot_jwt,
 };
 use crate::dto::{R2StreamSpec, RpcEnvelope, WasmHttpRequest};
 
@@ -30,8 +34,14 @@ struct StubState {
     http_response: Option<Result<RawHttpFetchResponse, PortError>>,
     presign_req_jsons: Vec<String>,
     presign_response: Option<Option<String>>,
+    r2_list_response: Option<String>,
+    r2_deleted_batches: Vec<String>,
     repo_rpc_calls: Vec<(String, String, String)>,
     repo_rpc_response: Option<String>,
+    registry_rpc_calls: Vec<(String, String)>,
+    registry_rpc_response: Option<String>,
+    compute_rpc_calls: Vec<(String, String)>,
+    compute_rpc_response: Option<String>,
     notify_retry_jobs: Vec<String>,
 }
 
@@ -58,7 +68,13 @@ impl HostBridge for StubHostBridge {
         Ok(())
     }
 
-    async fn r2_delete_batch(&self, _keys_json: String) -> Result<(), PortError> {
+    async fn r2_delete_batch(&self, keys_json: String) -> Result<(), PortError> {
+        self.state
+            .lock()
+            .unwrap()
+            .r2_deleted_batches
+            .push(keys_json);
+
         Ok(())
     }
 
@@ -68,7 +84,15 @@ impl HostBridge for StubHostBridge {
         _cursor: Option<&str>,
         _limit: u32,
     ) -> Result<String, PortError> {
-        Ok(r#"{"objects":[],"next_cursor":null}"#.to_owned())
+        let resp = self
+            .state
+            .lock()
+            .unwrap()
+            .r2_list_response
+            .clone()
+            .unwrap_or_else(|| r#"{"objects":[],"next_cursor":null}"#.to_owned());
+
+        Ok(resp)
     }
 
     async fn r2_presign(&self, req_json: String) -> Result<Option<String>, PortError> {
@@ -96,7 +120,15 @@ impl HostBridge for StubHostBridge {
         Ok(resp)
     }
 
-    async fn registry_rpc(&self, method: &str, _payload_json: String) -> Result<String, PortError> {
+    async fn registry_rpc(&self, method: &str, payload_json: String) -> Result<String, PortError> {
+        let mut guard = self.state.lock().unwrap();
+        guard
+            .registry_rpc_calls
+            .push((method.to_owned(), payload_json));
+        if let Some(resp) = guard.registry_rpc_response.clone() {
+            return Ok(resp);
+        }
+
         Err(PortError::Unsupported(format!(
             "unexpected registryRpc: {method}"
         )))
@@ -105,6 +137,24 @@ impl HostBridge for StubHostBridge {
     async fn firehose_rpc(&self, method: &str, _payload_json: String) -> Result<String, PortError> {
         Err(PortError::Unsupported(format!(
             "unexpected firehoseRpc: {method}"
+        )))
+    }
+
+    fn has_compute_rpc(&self) -> bool {
+        self.state.lock().unwrap().compute_rpc_response.is_some()
+    }
+
+    async fn compute_rpc(&self, method: &str, payload_json: String) -> Result<String, PortError> {
+        let mut guard = self.state.lock().unwrap();
+        guard
+            .compute_rpc_calls
+            .push((method.to_owned(), payload_json));
+        if let Some(resp) = guard.compute_rpc_response.clone() {
+            return Ok(resp);
+        }
+
+        Err(PortError::Unsupported(format!(
+            "unexpected computeRpc: {method}"
         )))
     }
 
@@ -151,12 +201,13 @@ fn core_response_to_outcome_marshals_bytes_and_r2_stream_specs() {
     assert_eq!(bytes_out.status, 200);
     assert_eq!(bytes_out.body, b"hello");
     assert_eq!(bytes_out.r2_stream_json, None);
+    assert_eq!(bytes_out.compute_stream_json, None);
     let pairs: Vec<(String, String)> = serde_json::from_str(&bytes_out.headers_json).unwrap();
     assert!(pairs.contains(&("content-type".to_owned(), "image/png".to_owned())));
 
     let range_out = core_response_to_outcome(CoreResponse {
         status: StatusCode::PARTIAL_CONTENT,
-        headers,
+        headers: headers.clone(),
         body: CoreBody::ObjectRange {
             key: "lfs/did:plc:repo/abcd".to_owned(),
             offset: Some(10),
@@ -166,6 +217,7 @@ fn core_response_to_outcome_marshals_bytes_and_r2_stream_specs() {
     .unwrap();
     assert_eq!(range_out.status, 206);
     assert!(range_out.body.is_empty());
+    assert_eq!(range_out.compute_stream_json, None);
     let spec: R2StreamSpec =
         serde_json::from_str(range_out.r2_stream_json.as_deref().unwrap()).unwrap();
     assert_eq!(
@@ -176,6 +228,52 @@ fn core_response_to_outcome_marshals_bytes_and_r2_stream_specs() {
             length: Some(20),
         }
     );
+
+    let upload_pack_spec = ComputeStreamSpec::UploadPack {
+        repo_did: RepoDid::new("did:plc:wasmstream000000000001").unwrap(),
+        object_format: ObjectFormat::Sha256,
+        snapshot_key: "staging/snapshots/did:plc:wasmstream000000000001/snap.json".to_owned(),
+        request_body_b64: "MDAwMA==".to_owned(),
+    };
+    let upload_pack_out = core_response_to_outcome(CoreResponse {
+        status: StatusCode::OK,
+        headers: headers.clone(),
+        body: CoreBody::compute_stream(upload_pack_spec.clone()),
+    })
+    .unwrap();
+    assert_eq!(upload_pack_out.status, 200);
+    assert!(upload_pack_out.body.is_empty());
+    assert_eq!(upload_pack_out.r2_stream_json, None);
+    let decoded_up: ComputeStreamSpec =
+        serde_json::from_str(upload_pack_out.compute_stream_json.as_deref().unwrap()).unwrap();
+    assert_eq!(decoded_up, upload_pack_spec);
+
+    let archive_spec = ComputeStreamSpec::Archive {
+        repo_did: RepoDid::new("did:plc:wasmstream000000000001").unwrap(),
+        object_format: ObjectFormat::Sha1,
+        snapshot_key: "staging/snapshots/did:plc:wasmstream000000000001/arch.json".to_owned(),
+        refspec: "main".to_owned(),
+        prefix: "demo/".to_owned(),
+        format: "tar.gz".to_owned(),
+        git_wire: false,
+        visibility: Some(Visibility::Public),
+        service_url: Some("https://knot.example.com".to_owned()),
+        if_none_match: Some("\"abc\"".to_owned()),
+        if_range: None,
+        range: Some("bytes=0-127".to_owned()),
+    };
+    let archive_out = core_response_to_outcome(CoreResponse {
+        status: StatusCode::OK,
+        headers,
+        body: CoreBody::compute_stream(archive_spec.clone()),
+    })
+    .unwrap();
+    assert_eq!(archive_out.status, 200);
+    assert!(archive_out.body.is_empty());
+    assert_eq!(archive_out.r2_stream_json, None);
+    let decoded_arch: ComputeStreamSpec =
+        serde_json::from_str(archive_out.compute_stream_json.as_deref().unwrap()).unwrap();
+    assert_eq!(decoded_arch, archive_spec);
 }
 
 #[test]
@@ -553,5 +651,148 @@ fn run_lfs_gc_marshals_sweep_outcome_and_validates_repo_did() {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, repo_did);
         assert_eq!(calls[0].1, "listLfsObjects");
+    });
+}
+
+#[test]
+fn unregister_repo_max_numeric_social_rkey_and_run_local_fork_marshal_wire_payloads() {
+    let bridge = Arc::new(StubHostBridge::default());
+    let ports = BridgePorts::new(Arc::clone(&bridge) as Arc<dyn HostBridge>);
+    let repo = RepoDid::new("did:plc:wasmnewrpc000000000001").unwrap();
+    let dest_repo = RepoDid::new("did:plc:wasmnewrpc000000000002").unwrap();
+    let collection = RecordCollection::new("org.tangled.track.ticket").unwrap();
+
+    futures::executor::block_on(async {
+        bridge.state.lock().unwrap().registry_rpc_response =
+            Some(serde_json::to_string(&RpcEnvelope::Ok(())).unwrap());
+        ports.unregister_repo(&repo).await.unwrap();
+
+        bridge.state.lock().unwrap().repo_rpc_response =
+            Some(serde_json::to_string(&RpcEnvelope::Ok(42u32)).unwrap());
+        let max_rkey = ports
+            .max_numeric_social_rkey(&repo, &collection)
+            .await
+            .unwrap();
+        assert_eq!(max_rkey, 42);
+
+        let expected_summary = RemoteSyncSummary {
+            object_format: ObjectFormat::Sha256,
+            default_branch: None,
+            pack: None,
+            refs: BTreeMap::new(),
+        };
+        bridge.state.lock().unwrap().compute_rpc_response =
+            Some(serde_json::to_string(&RpcEnvelope::Ok(expected_summary.clone())).unwrap());
+        let fork_req = LocalForkRequest {
+            source_repo_did: repo.clone(),
+            dest_repo_did: dest_repo.clone(),
+            object_format: ObjectFormat::Sha256,
+            snapshot_key: "staging/snapshots/did:plc:wasmnewrpc000000000001/snap.json".to_owned(),
+        };
+        let summary = ports.run_local_fork(fork_req.clone()).await.unwrap();
+        assert_eq!(summary, expected_summary);
+
+        let state = bridge.state.lock().unwrap();
+        assert_eq!(state.registry_rpc_calls.len(), 1);
+        assert_eq!(state.registry_rpc_calls[0].0, "unregisterRepo");
+        let unreg_payload: serde_json::Value =
+            serde_json::from_str(&state.registry_rpc_calls[0].1).unwrap();
+        assert_eq!(unreg_payload, serde_json::json!({ "did": repo.as_str() }));
+
+        assert_eq!(state.repo_rpc_calls.len(), 1);
+        assert_eq!(state.repo_rpc_calls[0].0, repo.as_str());
+        assert_eq!(state.repo_rpc_calls[0].1, "maxNumericSocialRkey");
+        let max_rkey_payload: serde_json::Value =
+            serde_json::from_str(&state.repo_rpc_calls[0].2).unwrap();
+        assert_eq!(
+            max_rkey_payload,
+            serde_json::json!({ "collection": collection.as_str() })
+        );
+
+        assert_eq!(state.compute_rpc_calls.len(), 1);
+        assert_eq!(state.compute_rpc_calls[0].0, "runLocalFork");
+        let decoded_fork: LocalForkRequest =
+            serde_json::from_str(&state.compute_rpc_calls[0].1).unwrap();
+        assert_eq!(decoded_fork, fork_req);
+    });
+}
+
+#[test]
+fn run_unverified_lfs_sweep_marshals_outcome_and_deletes_stale_objects() {
+    let config_json =
+        r#"{"hostname":"knot.example.com","service_url":"https://knot.example.com","admins":[]}"#;
+    let repo_did = "did:plc:wasmunverifiedlfs0000001";
+    let bridge = Arc::new(StubHostBridge::default());
+    let dyn_bridge = Arc::clone(&bridge) as Arc<dyn HostBridge>;
+
+    let stale_oid = Sha256Digest::hash(b"stale-unverified");
+    let fresh_oid = Sha256Digest::hash(b"fresh-unverified");
+    let now_secs = (crate::bridge::platform_now_unix_micros() / 1_000_000) as i64;
+    let stale_ts = now_secs.saturating_sub(LFS_UNVERIFIED_GRACE_SECS + 120);
+    let fresh_ts = now_secs.saturating_sub(60);
+    let stale_key = format!("lfs/{repo_did}/{}", stale_oid.to_hex());
+    let fresh_key = format!("lfs/{repo_did}/{}", fresh_oid.to_hex());
+
+    let page = ListPage {
+        objects: vec![
+            ObjectMeta {
+                key: stale_key.clone(),
+                size: 16,
+                etag: None,
+                content_type: None,
+                last_modified_secs: Some(stale_ts),
+            },
+            ObjectMeta {
+                key: fresh_key,
+                size: 16,
+                etag: None,
+                content_type: None,
+                last_modified_secs: Some(fresh_ts),
+            },
+        ],
+        next_cursor: None,
+    };
+
+    futures::executor::block_on(async {
+        assert!(
+            run_unverified_lfs_sweep_bridge(
+                "not-a-did",
+                config_json,
+                TEST_SIGNING_KEY_HEX,
+                Arc::clone(&dyn_bridge),
+            )
+            .await
+            .is_err()
+        );
+
+        {
+            let mut guard = bridge.state.lock().unwrap();
+            guard.r2_list_response = Some(serde_json::to_string(&page).unwrap());
+            guard.repo_rpc_response = Some(
+                serde_json::to_string(&RpcEnvelope::<Vec<StoredLfsObject>>::Ok(vec![])).unwrap(),
+            );
+        }
+
+        let outcome_json = run_unverified_lfs_sweep_bridge(
+            repo_did,
+            config_json,
+            TEST_SIGNING_KEY_HEX,
+            Arc::clone(&dyn_bridge),
+        )
+        .await
+        .unwrap();
+        let outcome: LfsSweepOutcome = serde_json::from_str(&outcome_json).unwrap();
+        assert_eq!(
+            outcome,
+            LfsSweepOutcome {
+                deleted: 1,
+                next_due_at: Some(UnixSeconds::new(fresh_ts + LFS_UNVERIFIED_GRACE_SECS)),
+            }
+        );
+
+        let guard = bridge.state.lock().unwrap();
+        assert_eq!(guard.r2_deleted_batches.len(), 1);
+        let deleted: Vec<String> = serde_json::from_str(&guard.r2_deleted_batches[0]).unwrap();
+        assert_eq!(deleted, vec![stale_key]);
     });
 }

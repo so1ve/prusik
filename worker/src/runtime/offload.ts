@@ -6,33 +6,51 @@ import {
 } from "../config.js";
 import { PortBridgeError, errJson, okJson } from "../lib/errors.js";
 import { assertAllowedOutboundUrl } from "../lib/ssrf.js";
-import type { ObjectFormatStr } from "../types.js";
+import type { ObjectFormatStr, VisibilityStr } from "../types.js";
 
 const DEFAULT_COMPUTE_TIMEOUT_MS = 290_000;
 const TEXT_DECODER = new TextDecoder();
 const TEXT_ENCODER = new TextEncoder();
 const STREAMING_RECEIVE_PACK_ENDPOINT = "/_internal/compute/receive-pack";
+const COMPUTE_UPLOAD_PACK_ENDPOINT = "/_internal/compute/upload-pack";
+const COMPUTE_ARCHIVE_ENDPOINT = "/_internal/compute/archive";
 
 const COMPUTE_ENDPOINTS: Record<string, string> = {
   ingestHeavyPack: "/_internal/compute/ingest-pack",
   runCompaction: "/_internal/compute/compact",
   runRemoteSync: "/_internal/compute/remote-sync",
+  runLocalFork: "/_internal/compute/local-fork",
 };
-
-interface PackLimitsDto {
-  max_object_bytes: number;
-  max_total_inflated_bytes: number;
-  max_objects: number;
-  max_pack_bytes: number;
-  max_delta_depth: number;
-}
 
 export interface StreamingReceivePackPlanDto {
   repo_did: string;
   object_format: ObjectFormatStr;
   snapshot_key: string;
-  limits: PackLimitsDto;
 }
+
+export type ComputeStreamSpecDto =
+  | {
+      kind: "upload_pack";
+      repo_did: string;
+      object_format: ObjectFormatStr;
+      snapshot_key: string;
+      request_body_b64: string;
+    }
+  | {
+      kind: "archive";
+      repo_did: string;
+      object_format: ObjectFormatStr;
+      snapshot_key: string;
+      refspec: string;
+      prefix: string;
+      format: string;
+      git_wire: boolean;
+      visibility?: VisibilityStr | null;
+      service_url?: string | null;
+      if_none_match?: string | null;
+      if_range?: string | null;
+      range?: string | null;
+    };
 
 /**
  * Deterministically hashes `shardKey` into a bounded container pool slot
@@ -92,8 +110,22 @@ function extractComputeErrorDetails(
   };
 }
 
-export function mapComputeHttpStatus(status: number, bodyBytes: Uint8Array): PortBridgeError {
-  const { message, limit } = extractComputeErrorDetails(status, bodyBytes);
+function parseSizeLimitHeader(headers?: Headers): number | null {
+  const raw = headers?.get("x-prusik-size-limit")?.trim();
+  if (!raw || !/^\d+$/.test(raw)) {
+    return null;
+  }
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
+export function mapComputeHttpStatus(
+  status: number,
+  bodyBytes: Uint8Array,
+  headers?: Headers,
+): PortBridgeError {
+  const { message, limit: bodyLimit } = extractComputeErrorDetails(status, bodyBytes);
+  const limit = parseSizeLimitHeader(headers) ?? bodyLimit;
 
   if (status === 401 || status === 403) {
     return PortBridgeError.unauthorized(message);
@@ -270,10 +302,16 @@ export async function handleComputeRpc(
   try {
     let shardKey = "default";
     try {
-      const parsedPayload = JSON.parse(payloadJson) as { repo_did?: string };
-      if (parsedPayload.repo_did) {
-        shardKey = parsedPayload.repo_did;
-      }
+      const parsedPayload = JSON.parse(payloadJson) as {
+        repo_did?: string;
+        dest_repo_did?: string;
+        source_repo_did?: string;
+      };
+      shardKey =
+        parsedPayload.repo_did ??
+        parsedPayload.dest_repo_did ??
+        parsedPayload.source_repo_did ??
+        "default";
     } catch {
       // Fall back to default shard; compute endpoint validates full payload.
     }
@@ -286,7 +324,7 @@ export async function handleComputeRpc(
     );
 
     if (!resp.ok) {
-      return errJson(mapComputeHttpStatus(resp.status, await resp.bytes()));
+      return errJson(mapComputeHttpStatus(resp.status, await resp.bytes(), resp.headers));
     }
 
     const bodyText = await resp.text();
@@ -323,7 +361,6 @@ export async function dispatchStreamingReceivePack(
     "X-Prusik-Repo-Did": plan.repo_did,
     "X-Prusik-Object-Format": plan.object_format,
     "X-Prusik-Snapshot-Key": plan.snapshot_key,
-    "X-Prusik-Limits": JSON.stringify(plan.limits),
   });
   const trimmedEncoding = contentEncoding?.trim();
   if (trimmedEncoding && trimmedEncoding.length > 0) {
@@ -336,5 +373,41 @@ export async function dispatchStreamingReceivePack(
     plan.repo_did,
     headers,
     bodyStream ?? new Uint8Array(0),
+  );
+}
+
+/**
+ * Dispatches a deferred streaming `git-upload-pack` or archive request to
+ * stateless compute offload (`/_internal/compute/upload-pack` or
+ * `/_internal/compute/archive`) and returns the raw upstream `Response` for
+ * direct body streaming back to the caller.
+ */
+export async function dispatchComputeStream(
+  env: Env,
+  spec: ComputeStreamSpecDto,
+): Promise<Response> {
+  if (spec.kind === "upload_pack") {
+    const headers = new Headers({
+      "Content-Type": "application/x-git-upload-pack-request",
+      "X-Prusik-Repo-Did": spec.repo_did,
+      "X-Prusik-Object-Format": spec.object_format,
+      "X-Prusik-Snapshot-Key": spec.snapshot_key,
+    });
+    return postCompute(
+      env,
+      COMPUTE_UPLOAD_PACK_ENDPOINT,
+      spec.repo_did,
+      headers,
+      Uint8Array.fromBase64(spec.request_body_b64),
+    );
+  }
+
+  const { kind: _kind, ...archivePayload } = spec;
+  return postCompute(
+    env,
+    COMPUTE_ARCHIVE_ENDPOINT,
+    spec.repo_did,
+    new Headers({ "Content-Type": "application/json" }),
+    JSON.stringify(archivePayload),
   );
 }

@@ -91,6 +91,7 @@ type RegistryRpcPayloads = {
   registerRepo: HostedRepoDto;
   updateRepo: { did: string; patch: RepoPatchDto };
   deleteRepo: { did: string };
+  unregisterRepo: { did: string };
   isDeleted: { did: string };
 
   admitKnotJti: { issuer: string; jti: string; expires_micros: number };
@@ -143,6 +144,7 @@ export class RegistryDO extends DurableObject<Env> {
       registerRepo: (repo) => this.handleRegisterRepo(repo),
       updateRepo: (p) => this.handleUpdateRepo(p.did, p.patch),
       deleteRepo: (p) => this.handleDeleteRepo(p.did),
+      unregisterRepo: (p) => this.handleUnregisterRepo(p.did),
       isDeleted: (p) => this.handleIsDeleted(p.did),
 
       // Knot JTI replay protection
@@ -280,6 +282,13 @@ export class RegistryDO extends DurableObject<Env> {
           nowUnixSecs(),
         );
       }
+      this.ctx.storage.sql.exec("DELETE FROM repo_storage_usage WHERE repo_did = ?", did);
+    });
+  }
+
+  private handleUnregisterRepo(did: string): void {
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec("DELETE FROM repos WHERE did = ?", did);
       this.ctx.storage.sql.exec("DELETE FROM repo_storage_usage WHERE repo_did = ?", did);
     });
   }

@@ -17,10 +17,6 @@ interface OptionalRuntimeSecrets {
   PRUSIK_S3_SECRET_ACCESS_KEY?: string;
   PRUSIK_S3_BUCKET?: string;
   PRUSIK_COMPUTE_SECRET?: string;
-  PRUSIK_COMPUTE_POOL_SIZE?: string;
-  PRUSIK_COMPACTION_MIN_L0_PACKS?: string;
-  PRUSIK_COMPACTION_MAX_L0_BYTES?: string;
-  PRUSIK_COMPACTION_RETIRE_GRACE_SECS?: string;
   NOTIFY_QUEUE?: Queue<import("./runtime/queue.js").SpaceNotifyQueueMessage>;
   PRUSIK_ALLOW_INSECURE_LOOPBACK_FETCH?: string;
 }

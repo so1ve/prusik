@@ -1,7 +1,14 @@
 import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { buildKnotConfig, resolveComputePoolSize } from "../src/config.js";
+import {
+  DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES,
+  buildKnotConfig,
+  resolveComputeOffloadThresholdBytes,
+  resolveComputePoolSize,
+  resolveHttpRequestTimeoutSecs,
+  resolveMaxBodyBytes,
+} from "../src/config.js";
 import { ComputeContainer, buildContainerEnv } from "../src/do/compute-container.js";
 import { REGISTRY_MIGRATIONS } from "../src/do/registry.js";
 import type {
@@ -187,6 +194,65 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
       ),
     );
     expect("ok" in ascPage && ascPage.ok.map((r) => r.rkey)).toEqual(["r002", "r003"]);
+
+    // maxNumericSocialRkey: ignores non-numeric, zero, and >u32::MAX rkeys; includes erased numeric rows
+    expect(
+      parseEnvelope<number>(
+        await stub.rpc(
+          "maxNumericSocialRkey",
+          JSON.stringify({ collection: "org.tangled.track.ticket" }),
+        ),
+      ),
+    ).toEqual({ ok: 0 });
+    expect(
+      parseEnvelope(
+        await stub.rpc(
+          "commitRecords",
+          JSON.stringify({
+            writes: [
+              {
+                collection: "org.tangled.track.ticket",
+                rkey: "0",
+                swap: { kind: "any" },
+                write: { kind: "put", cid: "cid-n0", body_b64: TEXT_ENCODER.encode("0").toBase64() },
+                social: { author: "did:plc:a", parent: null, erased: false },
+              },
+              {
+                collection: "org.tangled.track.ticket",
+                rkey: "7",
+                swap: { kind: "any" },
+                write: { kind: "put", cid: "cid-n7", body_b64: TEXT_ENCODER.encode("7").toBase64() },
+                social: { author: "did:plc:a", parent: null, erased: false },
+              },
+              {
+                collection: "org.tangled.track.ticket",
+                rkey: "42",
+                swap: { kind: "any" },
+                write: { kind: "put", cid: "cid-n42", body_b64: TEXT_ENCODER.encode("42").toBase64() },
+                social: { author: "did:plc:a", parent: null, erased: true },
+              },
+              {
+                collection: "org.tangled.track.ticket",
+                rkey: "4294967296",
+                swap: { kind: "any" },
+                write: { kind: "put", cid: "cid-nmax", body_b64: TEXT_ENCODER.encode("ovf").toBase64() },
+                social: { author: "did:plc:a", parent: null, erased: false },
+              },
+            ],
+            at_commit: dummyCommit,
+            outbox: null,
+          }),
+        ),
+      ),
+    ).toHaveProperty("ok");
+    expect(
+      parseEnvelope<number>(
+        await stub.rpc(
+          "maxNumericSocialRkey",
+          JSON.stringify({ collection: "org.tangled.track.ticket" }),
+        ),
+      ),
+    ).toEqual({ ok: 42 });
 
     // registerBlob + listBlobs (since + cursor + limit)
     for (const [cid, rev] of [
@@ -520,6 +586,37 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
       parseEnvelope(await reg.registryRpc("ownerStorageBytes", JSON.stringify({ owner: storOwner }))),
     ).toEqual({ ok: 3_800 });
 
+    // unregisterRepo removes repo & storage usage WITHOUT tombstoning deleted_repos (allowing clean re-register)
+    expect(
+      parseEnvelope(await reg.registryRpc("unregisterRepo", JSON.stringify({ did: r2Did }))),
+    ).toEqual({ ok: null });
+    expect(
+      parseEnvelope(await reg.registryRpc("getRepo", JSON.stringify({ did: r2Did }))),
+    ).toEqual({ ok: null });
+    expect(
+      parseEnvelope(await reg.registryRpc("isDeleted", JSON.stringify({ did: r2Did }))),
+    ).toEqual({ ok: false });
+    expect(
+      parseEnvelope(await reg.registryRpc("ownerStorageBytes", JSON.stringify({ owner: storOwner }))),
+    ).toEqual({ ok: 0 });
+    expect(
+      parseEnvelope(
+        await reg.registryRpc(
+          "registerRepo",
+          JSON.stringify(sampleHostedRepo(r2Did, { owner: storOwner, rkey: "s-two", name: "s-two" })),
+        ),
+      ),
+    ).toEqual({ ok: null });
+    // Idempotent when absent
+    expect(
+      parseEnvelope(
+        await reg.registryRpc(
+          "unregisterRepo",
+          JSON.stringify({ did: "did:plc:absentunreg00000000001" }),
+        ),
+      ),
+    ).toEqual({ ok: null });
+
     // Persisted knot-wide lease_version: stable on reads, raises on min_floor, strictly monotonic on advance
     const vInit = parseEnvelope<number>(
       await reg.registryRpc(
@@ -742,6 +839,27 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
       /PRUSIK_COMPUTE_POOL_SIZE/,
     );
 
+    expect(DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES).toBe(8 * 1024 * 1024);
+    expect(resolveComputeOffloadThresholdBytes(env)).toBe(8 * 1024 * 1024);
+    expect(
+      resolveComputeOffloadThresholdBytes({
+        ...env,
+        PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES: "262144",
+      }),
+    ).toBe(262144);
+    expect(resolveMaxBodyBytes(env)).toBeNull();
+    expect(resolveMaxBodyBytes({ ...env, PRUSIK_MAX_BODY_BYTES: "16777216" })).toBe(16777216);
+    expect(() => resolveMaxBodyBytes({ ...env, PRUSIK_MAX_BODY_BYTES: "0" })).toThrow(
+      /PRUSIK_MAX_BODY_BYTES/,
+    );
+    expect(resolveHttpRequestTimeoutSecs(env)).toBeNull();
+    expect(resolveHttpRequestTimeoutSecs({ ...env, PRUSIK_HTTP_REQUEST_TIMEOUT_SECS: "90" })).toBe(
+      90,
+    );
+    expect(() =>
+      resolveHttpRequestTimeoutSecs({ ...env, PRUSIK_HTTP_REQUEST_TIMEOUT_SECS: "0" }),
+    ).toThrow(/PRUSIK_HTTP_REQUEST_TIMEOUT_SECS/);
+
     const partialCfg = buildKnotConfig({
       ...env,
       PRUSIK_OBJECT_FORMAT: "",
@@ -788,6 +906,23 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
       PRUSIK_S3_SECRET_ACCESS_KEY: "sk-1",
     });
     expect(containerVars.PRUSIK_SIGNING_KEY_HEX).toBeUndefined();
+
+    const tunedContainerVars = buildContainerEnv({
+      ...containerEnv,
+      PRUSIK_MAX_BODY_BYTES: "33554432",
+      PRUSIK_HTTP_REQUEST_TIMEOUT_SECS: "120",
+      PRUSIK_COMPACTION_MIN_L0_PACKS: "6",
+      PRUSIK_COMPACTION_MAX_L0_BYTES: "67108864",
+      PRUSIK_COMPACTION_RETIRE_GRACE_SECS: "300",
+    });
+    expect(tunedContainerVars).toEqual({
+      ...containerVars,
+      PRUSIK_MAX_BODY_BYTES: "33554432",
+      PRUSIK_HTTP_REQUEST_TIMEOUT_SECS: "120",
+      PRUSIK_COMPACTION_MIN_L0_PACKS: "6",
+      PRUSIK_COMPACTION_MAX_L0_BYTES: "67108864",
+      PRUSIK_COMPACTION_RETIRE_GRACE_SECS: "300",
+    });
 
     // Single-flight cold-start readiness: concurrent requests wait for health probe before hitting `:8080`
     let startCount = 0;

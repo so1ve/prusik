@@ -656,6 +656,7 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
               return {
                 objects: page1VerifiedOids.map((oid) => ({
                   key: `lfs/${repoDid}/${oid}`,
+                  size: 1,
                   uploaded: staleUploaded,
                 })),
                 truncated: true,
@@ -664,7 +665,7 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
               } as unknown as R2Objects;
             }
             return {
-              objects: [{ key: page2StaleKey, uploaded: staleUploaded }],
+              objects: [{ key: page2StaleKey, size: 3, uploaded: staleUploaded }],
               truncated: false,
               delimitedPrefixes: [],
             } as unknown as R2Objects;
@@ -679,12 +680,12 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
 
     expect(await env.OBJECTS.head(page2StaleKey)).toBeNull();
 
-    // Verify per-pass deletion cap (128) reschedules lfs_unverified_due_at = now + 60
+    // Verify WASM per-pass deletion cap (512) reschedules lfs_unverified_due_at = now + 60
     await runInDurableObject(stub, async (instance, state) => {
       const doEnv = (instance as unknown as { env: Env }).env;
       const localRpc = (m: string, p: string) => instance.rpc(m, p);
       const staleUploaded = new Date(Date.now() - 3700 * 1000);
-      const cappedOids = Array.from({ length: 130 }, (_, i) => makeOid("cc", i));
+      const cappedOids = Array.from({ length: 520 }, (_, i) => makeOid("cc", i));
       const deletedKeys: string[] = [];
 
       await state.storage.put(LFS_UNVERIFIED_DUE_KEY, 1);
@@ -698,25 +699,85 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
           delete: async (keys: string | string[]) => {
             deletedKeys.push(...(Array.isArray(keys) ? keys : [keys]));
           },
-          list: async () =>
-            ({
-              objects: cappedOids.map((oid) => ({
+          list: async (opts?: R2ListOptions) => {
+            const items = opts?.cursor ? cappedOids.slice(500) : cappedOids.slice(0, 500);
+            const hasMore = !opts?.cursor;
+            return {
+              objects: items.map((oid) => ({
                 key: `lfs/${repoDid}/${oid}`,
+                size: 1,
                 uploaded: staleUploaded,
               })),
-              truncated: false,
+              truncated: hasMore,
+              ...(hasMore ? { cursor: "cap-page-2" } : {}),
               delimitedPrefixes: [],
-            }) as unknown as R2Objects,
+            } as unknown as R2Objects;
+          },
         } as unknown as R2Bucket,
       };
 
       await runRepoAlarm(state.storage, cappedR2Env, meta, localRpc);
-      expect(deletedKeys).toHaveLength(128);
+      expect(deletedKeys).toHaveLength(512);
       const retryDue = await state.storage.get<number>(LFS_UNVERIFIED_DUE_KEY);
       expect(retryDue).toBeDefined();
       expect(retryDue!).toBeGreaterThanOrEqual(nowBefore + 60);
       expect(await state.storage.getAlarm()).not.toBeNull();
     });
+  });
+
+  it("does not redundantly re-run unverified LFS sweep right after compaction runs", async () => {
+    const alice = await createTestAccount("did:plc:noduplfscompact0000001", "nodup-lfs.test");
+    installMockPlc([alice]);
+
+    const { repoDid, commit: c1 } = await createRepoAndPush(alice, {
+      name: "nodup-lfs-repo",
+      files: { "a.txt": "alpha\n" },
+      message: "c1",
+    });
+    await pushSimpleCommit(alice, repoDid, {
+      files: { "a.txt": "beta\n" },
+      oldOid: c1.oidHex,
+      parentsHex: [c1.oidHex],
+      timestampSecs: 1_700_000_100,
+      message: "c2",
+    });
+
+    const stub = env.REPO_DO.getByName(repoDid);
+    const metaEnv = parseEnvelope<ReturnType<typeof sampleHostedRepo>>(await stub.rpc("getRepo", "{}"));
+    const meta = ("ok" in metaEnv ? metaEnv.ok : null)!;
+
+    expect(
+      parseEnvelope(await stub.rpc("scheduleCompaction", JSON.stringify({ delay_secs: 0 }))),
+    ).toEqual({ ok: null });
+
+    let lfsListCalls = 0;
+    await runInDurableObject(stub, async (instance, state) => {
+      const doEnv = (instance as unknown as { env: Env }).env;
+      const localRpc = (m: string, p: string) => instance.rpc(m, p);
+      await state.storage.put(LFS_UNVERIFIED_DUE_KEY, 1);
+
+      const trackedR2Env: Env = {
+        ...doEnv,
+        OBJECTS: {
+          head: doEnv.OBJECTS.head.bind(doEnv.OBJECTS),
+          get: doEnv.OBJECTS.get.bind(doEnv.OBJECTS),
+          put: doEnv.OBJECTS.put.bind(doEnv.OBJECTS),
+          delete: doEnv.OBJECTS.delete.bind(doEnv.OBJECTS),
+          list: async (opts?: R2ListOptions) => {
+            if (opts?.prefix === `lfs/${repoDid}/`) {
+              lfsListCalls++;
+            }
+            return doEnv.OBJECTS.list(opts);
+          },
+        } as unknown as R2Bucket,
+      };
+
+      await runRepoAlarm(state.storage, trackedR2Env, meta, localRpc);
+    });
+
+    // Rust `run_compaction` already executes one `sweep_unverified_lfs` pass;
+    // alarm.ts must NOT invoke a second redundant pass when compactionRan === true.
+    expect(lfsListCalls).toBe(1);
   });
 
   it("garbage-collects stale unreferenced verified LFS objects via runLfsGc on LFS-only repos (0 Git packs) and preserves 24h schedule across ref deletes", async () => {

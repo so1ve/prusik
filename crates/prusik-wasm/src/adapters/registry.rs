@@ -136,6 +136,10 @@ impl RegistryStore for BridgePorts {
         self.call_registry("deleteRepo", &DidReq { did }).await
     }
 
+    async fn unregister_repo(&self, did: &RepoDid) -> Result<(), PortError> {
+        self.call_registry("unregisterRepo", &DidReq { did }).await
+    }
+
     async fn is_deleted(&self, did: &RepoDid) -> Result<bool, PortError> {
         self.call_registry("isDeleted", &DidReq { did }).await
     }

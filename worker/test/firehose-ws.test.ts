@@ -1,7 +1,13 @@
 import { SELF, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeAll, describe, expect, it } from "vitest";
-import { planSyncReplayWindow, pruneRetainedFirehoseFrames } from "../src/do/firehose.js";
+import {
+  FIREHOSE_MIGRATIONS,
+  planSyncReplayWindow,
+  pruneRetainedFirehoseFrames,
+} from "../src/do/firehose.js";
+import { applyMigrationsInTransaction } from "../src/do/util.js";
+import { makeInfoFrame } from "../src/runtime/wasm.js";
 import {
   TEST_BASE,
   createRepo,
@@ -9,6 +15,7 @@ import {
   decodeFirehoseFrame,
   firehoseLatestSeq,
   installMockPlc,
+  parseEnvelope,
   postSignedXrpc,
   type DecodedFirehoseFrame,
   type TestAccount,
@@ -236,6 +243,7 @@ describe("FirehoseDO WebSocket Hibernation", () => {
     await runInDurableObject(firehose, (_instance, state) => {
       const sql = state.storage.sql;
       sql.exec("DELETE FROM firehose_frames");
+      sql.exec("DELETE FROM firehose_meta");
       const now = Math.floor(Date.now() / 1000);
       const payload = new Uint8Array(1024).fill(0x61);
       const insertedSeqs: number[] = [];
@@ -271,7 +279,7 @@ describe("FirehoseDO WebSocket Hibernation", () => {
         truncated: false,
       });
 
-      // Byte-size retention cap drops oldest frames while keeping newest keepSeq
+      // Byte-size retention cap drops oldest frames while keeping newest keepSeq and persists total_bytes
       const latestSeq = insertedSeqs[5]!;
       pruneRetainedFirehoseFrames(sql, now, latestSeq, 72 * 60 * 60, 2500);
       const surviving = sql
@@ -279,6 +287,123 @@ describe("FirehoseDO WebSocket Hibernation", () => {
         .toArray()
         .map((r) => r.seq);
       expect(surviving).toEqual([insertedSeqs[4]!, insertedSeqs[5]!]);
+      const metaAfterPrune = sql
+        .exec<{ total_bytes: number }>("SELECT total_bytes FROM firehose_meta WHERE id = 1")
+        .one();
+      expect(metaAfterPrune.total_bytes).toBe(2048);
+
+      // Age-based pruning subtracts deleted bytes incrementally from firehose_meta.total_bytes
+      sql.exec("UPDATE firehose_frames SET created_at = ? WHERE seq = ?", now - 10_000, insertedSeqs[4]!);
+      pruneRetainedFirehoseFrames(sql, now, latestSeq, 3600, 1024 * 1024);
+      expect(
+        sql.exec<{ seq: number }>("SELECT seq FROM firehose_frames").toArray().map((r) => r.seq),
+      ).toEqual([latestSeq]);
+      expect(
+        sql.exec<{ total_bytes: number }>("SELECT total_bytes FROM firehose_meta WHERE id = 1").one()
+          .total_bytes,
+      ).toBe(1024);
+    });
+  });
+
+  it("tracks incremental total_bytes across single-write deliverPublicFrame and v1->v2 FirehoseDO migration", async () => {
+    const firehose = env.FIREHOSE_DO.getByName("firehose-total-bytes-test");
+
+    // 1. Live v1 -> v2 upgrade backfills firehose_meta.total_bytes from existing frames
+    await runInDurableObject(firehose, (_instance, state) => {
+      const sql = state.storage.sql;
+      const tables = sql
+        .exec<{ name: string }>(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'",
+        )
+        .toArray();
+      for (const { name } of tables) {
+        sql.exec(`DROP TABLE "${name.replace(/"/g, '""')}"`);
+      }
+
+      applyMigrationsInTransaction(state.storage, FIREHOSE_MIGRATIONS.slice(0, 1));
+      sql.exec(
+        "INSERT INTO firehose_frames (seq, repo_did, rev, bytes, created_at) VALUES (1, 'did:plc:fhv1', 'rev-1', ?, 1700000000)",
+        new Uint8Array(120).fill(0x41),
+      );
+      sql.exec("INSERT INTO firehose_meta (id, latest_seq) VALUES (1, 1)");
+
+      applyMigrationsInTransaction(state.storage, FIREHOSE_MIGRATIONS);
+      applyMigrationsInTransaction(state.storage, FIREHOSE_MIGRATIONS);
+
+      expect(
+        sql
+          .exec<{ version: number }>("SELECT version FROM _schema_migrations ORDER BY version ASC")
+          .toArray(),
+      ).toEqual([{ version: 1 }, { version: 2 }]);
+      expect(
+        sql
+          .exec<{ latest_seq: number; total_bytes: number }>(
+            "SELECT latest_seq, total_bytes FROM firehose_meta WHERE id = 1",
+          )
+          .one(),
+      ).toEqual({ latest_seq: 1, total_bytes: 120 });
+    });
+
+    // 2. Single-write deliverPublicFrame stamps seq once, increments total_bytes, and stays idempotent on replay
+    const frameA = makeInfoFrame("TestEvent", "frame-a");
+    const frameB = makeInfoFrame("TestEvent", "frame-b-longer");
+    const deliverA1 = parseEnvelope<number>(
+      await firehose.firehoseRpc(
+        "deliverPublicFrame",
+        JSON.stringify({
+          repo_did: "did:plc:fhv2repo00000000000001",
+          rev: "3lubrptx57d01",
+          frame_b64: frameA.toBase64(),
+        }),
+      ),
+    );
+    expect(deliverA1).toEqual({ ok: 2 });
+
+    // Duplicate delivery returns existing seq without inflating total_bytes
+    const deliverA2 = parseEnvelope<number>(
+      await firehose.firehoseRpc(
+        "deliverPublicFrame",
+        JSON.stringify({
+          repo_did: "did:plc:fhv2repo00000000000001",
+          rev: "3lubrptx57d01",
+          frame_b64: frameA.toBase64(),
+        }),
+      ),
+    );
+    expect(deliverA2).toEqual({ ok: 2 });
+
+    const deliverB = parseEnvelope<number>(
+      await firehose.firehoseRpc(
+        "deliverPublicFrame",
+        JSON.stringify({
+          repo_did: "did:plc:fhv2repo00000000000001",
+          rev: "3lubrptx57d02",
+          frame_b64: frameB.toBase64(),
+        }),
+      ),
+    );
+    expect(deliverB).toEqual({ ok: 3 });
+
+    await runInDurableObject(firehose, (_instance, state) => {
+      const sql = state.storage.sql;
+      const meta = sql
+        .exec<{ latest_seq: number; total_bytes: number }>(
+          "SELECT latest_seq, total_bytes FROM firehose_meta WHERE id = 1",
+        )
+        .one();
+      const actualSum = sql
+        .exec<{ total: number }>("SELECT COALESCE(SUM(LENGTH(bytes)), 0) AS total FROM firehose_frames")
+        .one().total;
+      expect(meta.latest_seq).toBe(3);
+      expect(meta.total_bytes).toBe(actualSum);
+
+      const stored = sql
+        .exec<{ seq: number; bytes: ArrayBuffer }>(
+          "SELECT seq, bytes FROM firehose_frames WHERE seq IN (2, 3) ORDER BY seq ASC",
+        )
+        .toArray();
+      expect(decodeFirehoseFrame(new Uint8Array(stored[0]!.bytes)).body.seq).toBe(2);
+      expect(decodeFirehoseFrame(new Uint8Array(stored[1]!.bytes)).body.seq).toBe(3);
     });
   });
 });

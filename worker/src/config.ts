@@ -41,6 +41,7 @@ interface KnotSettingsDto {
   runtime_profile?: "wasm" | "native";
 }
 
+export const DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES = 8 * 1024 * 1024;
 const DEFAULT_COMPUTE_POOL_SIZE = 4;
 
 function trimmedOrNull(raw: string | undefined): string | null {
@@ -99,24 +100,75 @@ function parseOpenAdmission(raw: string | undefined): boolean {
   );
 }
 
+function parseOptionalPositiveInt(name: string, raw: string | undefined): number | null {
+  const parsed = parseOptionalNonNegativeInt(name, raw);
+  if (parsed === null) {
+    return null;
+  }
+  if (parsed < 1) {
+    throw new Error(`invalid ${name}: expected positive integer >= 1, got ${JSON.stringify(raw)}`);
+  }
+  return parsed;
+}
+
 export function resolveComputeSecret(env: Env): string | null {
   return trimmedOrNull(env.PRUSIK_COMPUTE_SECRET);
 }
 
 export function resolveComputePoolSize(env: Env): number {
-  const parsed = parseOptionalNonNegativeInt(
-    "PRUSIK_COMPUTE_POOL_SIZE",
-    env.PRUSIK_COMPUTE_POOL_SIZE,
+  return (
+    parseOptionalPositiveInt("PRUSIK_COMPUTE_POOL_SIZE", env.PRUSIK_COMPUTE_POOL_SIZE) ??
+    DEFAULT_COMPUTE_POOL_SIZE
   );
-  if (parsed === null) {
-    return DEFAULT_COMPUTE_POOL_SIZE;
+}
+
+export function resolveComputeOffloadThresholdBytes(env: Env): number {
+  return (
+    parseOptionalNonNegativeInt(
+      "PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES",
+      env.PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES,
+    ) ?? DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES
+  );
+}
+
+export function resolveMaxBodyBytes(env: Env): number | null {
+  return parseOptionalPositiveInt("PRUSIK_MAX_BODY_BYTES", env.PRUSIK_MAX_BODY_BYTES);
+}
+
+export function resolveHttpRequestTimeoutSecs(env: Env): number | null {
+  return parseOptionalPositiveInt(
+    "PRUSIK_HTTP_REQUEST_TIMEOUT_SECS",
+    env.PRUSIK_HTTP_REQUEST_TIMEOUT_SECS,
+  );
+}
+
+export function resolveCompactionPolicyPatch(env: Env): CompactionPolicyPatchDto | null {
+  const minL0Packs = parseOptionalNonNegativeInt(
+    "PRUSIK_COMPACTION_MIN_L0_PACKS",
+    env.PRUSIK_COMPACTION_MIN_L0_PACKS,
+  );
+  const maxL0Bytes = parseOptionalNonNegativeInt(
+    "PRUSIK_COMPACTION_MAX_L0_BYTES",
+    env.PRUSIK_COMPACTION_MAX_L0_BYTES,
+  );
+  const retireGraceSecs = parseOptionalNonNegativeInt(
+    "PRUSIK_COMPACTION_RETIRE_GRACE_SECS",
+    env.PRUSIK_COMPACTION_RETIRE_GRACE_SECS,
+  );
+  if (minL0Packs === null && maxL0Bytes === null && retireGraceSecs === null) {
+    return null;
   }
-  if (parsed < 1) {
-    throw new Error(
-      `invalid PRUSIK_COMPUTE_POOL_SIZE: expected positive integer >= 1, got ${JSON.stringify(env.PRUSIK_COMPUTE_POOL_SIZE)}`,
-    );
+  const policy: CompactionPolicyPatchDto = {};
+  if (minL0Packs !== null) {
+    policy.min_l0_packs = minL0Packs;
   }
-  return parsed;
+  if (maxL0Bytes !== null) {
+    policy.max_l0_bytes = maxL0Bytes;
+  }
+  if (retireGraceSecs !== null) {
+    policy.retire_grace_secs = retireGraceSecs;
+  }
+  return policy;
 }
 
 export function resolveComputeOffloadUrl(env: Env): string | null {
@@ -212,30 +264,9 @@ export function buildKnotConfig(env: Env): KnotSettingsDto {
     config.compute_offload_threshold_bytes = offloadThreshold;
   }
 
-  const minL0Packs = parseOptionalNonNegativeInt(
-    "PRUSIK_COMPACTION_MIN_L0_PACKS",
-    env.PRUSIK_COMPACTION_MIN_L0_PACKS,
-  );
-  const maxL0Bytes = parseOptionalNonNegativeInt(
-    "PRUSIK_COMPACTION_MAX_L0_BYTES",
-    env.PRUSIK_COMPACTION_MAX_L0_BYTES,
-  );
-  const retireGraceSecs = parseOptionalNonNegativeInt(
-    "PRUSIK_COMPACTION_RETIRE_GRACE_SECS",
-    env.PRUSIK_COMPACTION_RETIRE_GRACE_SECS,
-  );
-  if (minL0Packs !== null || maxL0Bytes !== null || retireGraceSecs !== null) {
-    const policy: CompactionPolicyPatchDto = {};
-    if (minL0Packs !== null) {
-      policy.min_l0_packs = minL0Packs;
-    }
-    if (maxL0Bytes !== null) {
-      policy.max_l0_bytes = maxL0Bytes;
-    }
-    if (retireGraceSecs !== null) {
-      policy.retire_grace_secs = retireGraceSecs;
-    }
-    config.compaction_policy = policy;
+  const compactionPolicy = resolveCompactionPolicyPatch(env);
+  if (compactionPolicy !== null) {
+    config.compaction_policy = compactionPolicy;
   }
 
   return config;

@@ -1,12 +1,10 @@
 import { buildKnotConfig } from "../../config.js";
-import type { RpcEnvelope } from "../../lib/errors.js";
 import { createHostBridge } from "../../runtime/bridge.js";
-import { runLfsGc, runRepoCompaction } from "../../runtime/wasm.js";
+import { runLfsGc, runRepoCompaction, runUnverifiedLfsSweep } from "../../runtime/wasm.js";
 import type { HostedRepoDto } from "../../types.js";
 import { nowUnixSecs } from "../util.js";
 import { markOutboxDelivered } from "./atproto-store.js";
 import { packObjectKey } from "./git-store.js";
-import { lookupLfsObjects } from "./lfs.js";
 
 const MAX_OUTBOX_BACKOFF_SECS = 3600;
 const COMPACTION_BASE_BACKOFF_SECS = 30;
@@ -14,18 +12,12 @@ const MAX_COMPACTION_BACKOFF_SECS = 3600;
 const RETIRED_PACK_RETRY_BACKOFF_SECS = 60;
 const OUTBOX_ALARM_BATCH = 64;
 const RETIRED_PACK_ALARM_BATCH = 128;
-const UNVERIFIED_LFS_GRACE_SECS = 3600;
-const LFS_PRESIGN_EXPIRES_SECS = 900;
-const UNVERIFIED_LFS_LIST_LIMIT = 500;
-const UNVERIFIED_LFS_ALARM_BATCH = 128;
 const LFS_SWEEP_RETRY_BACKOFF_SECS = 60;
-const LFS_OID_RE = /^[0-9a-f]{64}$/;
 
 export const COMPACTION_RETRY_KEY = "_compaction_retry_attempts";
 export const LFS_UNVERIFIED_DUE_KEY = "lfs_unverified_due_at";
 export const LFS_UNREFERENCED_DUE_KEY = "lfs_unreferenced_due_at";
-export const UNVERIFIED_LFS_INITIAL_DELAY_SECS =
-  UNVERIFIED_LFS_GRACE_SECS + LFS_PRESIGN_EXPIRES_SECS;
+export const UNVERIFIED_LFS_INITIAL_DELAY_SECS = 3600 + 900;
 export const UNREFERENCED_LFS_GRACE_SECS = 24 * 3600;
 
 export async function scheduleLfsDue(
@@ -161,105 +153,87 @@ export async function scheduleNextAlarm(storage: DurableObjectStorage): Promise<
   }
 }
 
-async function sweepUnverifiedLfsObjects(
+function assertDeliverFirehoseRpcOk(raw: string): void {
+  const parsed: unknown = JSON.parse(raw);
+  if (typeof parsed !== "object" || parsed === null) {
+    throw new Error("invalid firehoseRpc envelope");
+  }
+  if ("err" in parsed) {
+    const err = parsed.err;
+    if (typeof err === "object" && err !== null) {
+      if ("message" in err && typeof err.message === "string" && err.message.length > 0) {
+        throw new Error(err.message);
+      }
+      if ("code" in err && typeof err.code === "string" && err.code.length > 0) {
+        throw new Error(err.code);
+      }
+    }
+    throw new Error("firehoseRpc returned error envelope");
+  }
+  if (!("ok" in parsed) || typeof parsed.ok !== "number") {
+    throw new Error("firehoseRpc returned unexpected response envelope");
+  }
+}
+
+async function runWasmLfsSweep(
   storage: DurableObjectStorage,
   env: Env,
-  repoDid: string,
+  meta: HostedRepoDto,
+  localRpc: (method: string, payloadJson: string) => Promise<string>,
+  dueKey: string,
   now: number,
-): Promise<number | null> {
-  const prefix = `lfs/${repoDid}/`;
-  try {
-    let cursor: string | undefined;
-    let deleted = 0;
-    let nextDueAt: number | null = null;
-    let truncated = false;
-
-    while (true) {
-      const listOpts: R2ListOptions = {
-        prefix,
-        limit: UNVERIFIED_LFS_LIST_LIMIT,
-      };
-      if (cursor !== undefined) {
-        listOpts.cursor = cursor;
-      }
-      const listed = await env.OBJECTS.list(listOpts);
-      if (listed.objects.length > 0) {
-        const pageItems: { key: string; oid: string; uploadedSecs: number }[] = [];
-        for (const obj of listed.objects) {
-          if (!obj.key.startsWith(prefix)) {
-            continue;
-          }
-          const oid = obj.key.slice(prefix.length);
-          if (!LFS_OID_RE.test(oid)) {
-            continue;
-          }
-          const uploadedSecs = obj.uploaded ? Math.floor(obj.uploaded.getTime() / 1000) : null;
-          if (uploadedSecs === null) {
-            continue;
-          }
-          pageItems.push({ key: obj.key, oid, uploadedSecs });
-        }
-
-        if (pageItems.length > 0) {
-          const verified = lookupLfsObjects(
-            storage.sql,
-            pageItems.map((c) => c.oid),
-          );
-          const remaining = Math.max(0, UNVERIFIED_LFS_ALARM_BATCH - deleted);
-          const staleKeys: string[] = [];
-          for (const item of pageItems) {
-            if (Object.prototype.hasOwnProperty.call(verified, item.oid)) {
-              continue;
-            }
-            if (now - item.uploadedSecs >= UNVERIFIED_LFS_GRACE_SECS) {
-              if (staleKeys.length < remaining) {
-                staleKeys.push(item.key);
-              } else {
-                truncated = true;
-              }
-            } else {
-              const dueAt = item.uploadedSecs + UNVERIFIED_LFS_GRACE_SECS;
-              nextDueAt = nextDueAt === null ? dueAt : Math.min(nextDueAt, dueAt);
-            }
-          }
-
-          if (staleKeys.length > 0) {
-            await env.OBJECTS.delete(staleKeys);
-            deleted += staleKeys.length;
-          }
-        }
-      }
-
-      if (truncated) {
-        break;
-      }
-
-      const nextCursor = listed.truncated ? listed.cursor : undefined;
-      if (!nextCursor || nextCursor === cursor) {
-        break;
-      }
-      if (deleted >= UNVERIFIED_LFS_ALARM_BATCH) {
-        truncated = true;
-        break;
-      }
-      cursor = nextCursor;
-    }
-
-    if (truncated) {
-      const retryAt = now + LFS_SWEEP_RETRY_BACKOFF_SECS;
-      nextDueAt = nextDueAt === null ? retryAt : Math.min(nextDueAt, retryAt);
-    }
-
-    return nextDueAt;
-  } catch (err) {
+  kind: "unverified" | "unreferenced",
+): Promise<void> {
+  const logPrefix = kind === "unverified" ? "repo_do_unverified_lfs_gc" : "repo_do_lfs_gc";
+  const signingKeyHex = env.PRUSIK_SIGNING_KEY_HEX?.trim();
+  if (!signingKeyHex) {
+    const retryAt = now + LFS_SWEEP_RETRY_BACKOFF_SECS;
+    await updateLfsDueAfterSweep(storage, dueKey, now, retryAt);
     console.error(
       JSON.stringify({
-        event: "repo_do_unverified_lfs_gc_failed",
-        repo: repoDid,
+        event: `${logPrefix}_retry_scheduled`,
+        repo: meta.did,
+        next_retry_at: retryAt,
+        reason: "PRUSIK_SIGNING_KEY_HEX secret is not configured",
+      }),
+    );
+    return;
+  }
+
+  try {
+    const configJson = JSON.stringify(buildKnotConfig(env));
+    const bridge = createHostBridge(env, {
+      localRepo: {
+        repoDid: meta.did,
+        rpc: localRpc,
+      },
+    });
+    const outcome =
+      kind === "unverified"
+        ? await runUnverifiedLfsSweep(meta.did, configJson, signingKeyHex, bridge)
+        : await runLfsGc(meta.did, configJson, signingKeyHex, bridge);
+    await updateLfsDueAfterSweep(storage, dueKey, now, outcome.next_due_at ?? null);
+    if (outcome.deleted > 0) {
+      console.log(
+        JSON.stringify({
+          event: `${logPrefix}_completed`,
+          repo: meta.did,
+          deleted: outcome.deleted,
+          next_due_at: outcome.next_due_at ?? null,
+        }),
+      );
+    }
+  } catch (err) {
+    const retryAt = now + LFS_SWEEP_RETRY_BACKOFF_SECS;
+    await updateLfsDueAfterSweep(storage, dueKey, now, retryAt);
+    console.error(
+      JSON.stringify({
+        event: `${logPrefix}_failed`,
+        repo: meta.did,
+        next_retry_at: retryAt,
         error: err instanceof Error ? err.message : String(err),
       }),
     );
-    return now + LFS_SWEEP_RETRY_BACKOFF_SECS;
   }
 }
 
@@ -292,10 +266,7 @@ export async function runRepoAlarm(
             frame_b64: new Uint8Array(entry.frame).toBase64(),
           }),
         );
-        const parsed = JSON.parse(respRaw) as RpcEnvelope<number>;
-        if ("err" in parsed) {
-          throw new Error("message" in parsed.err ? parsed.err.message : parsed.err.code);
-        }
+        assertDeliverFirehoseRpcOk(respRaw);
         markOutboxDelivered(storage.sql, entry.rev);
       } catch (err) {
         const nextAttempts = entry.attempts + 1;
@@ -442,69 +413,35 @@ export async function runRepoAlarm(
     }
   }
 
-  // 3b. Sweep abandoned unverified R2 LFS blobs when due (or after compaction),
-  //     persisting the earliest remaining grace expiry or retry backoff.
+  // 3b. Sweep abandoned unverified R2 LFS blobs via WASM when due (skipping
+  //     immediately after compaction because Rust `run_compaction` already runs
+  //     both unverified and unreferenced LFS sweeps).
   const lfsUnverifiedDueAt = await storage.get<number>(LFS_UNVERIFIED_DUE_KEY);
-  if ((lfsUnverifiedDueAt !== undefined && lfsUnverifiedDueAt <= now) || compactionRan) {
-    const nextDueAt = await sweepUnverifiedLfsObjects(storage, env, meta.did, now);
-    await updateLfsDueAfterSweep(storage, LFS_UNVERIFIED_DUE_KEY, now, nextDueAt);
+  if (!compactionRan && lfsUnverifiedDueAt !== undefined && lfsUnverifiedDueAt <= now) {
+    await runWasmLfsSweep(
+      storage,
+      env,
+      meta,
+      localRpc,
+      LFS_UNVERIFIED_DUE_KEY,
+      now,
+      "unverified",
+    );
   }
 
   // 3c. Garbage-collect verified unreferenced LFS objects via WASM when due
   //     (including on LFS-only repos with 0 Git packs or no compaction schedule).
   const lfsUnreferencedDueAt = await storage.get<number>(LFS_UNREFERENCED_DUE_KEY);
   if (lfsUnreferencedDueAt !== undefined && lfsUnreferencedDueAt <= now) {
-    const signingKeyHex = env.PRUSIK_SIGNING_KEY_HEX?.trim();
-    if (!signingKeyHex) {
-      const retryAt = now + LFS_SWEEP_RETRY_BACKOFF_SECS;
-      await updateLfsDueAfterSweep(storage, LFS_UNREFERENCED_DUE_KEY, now, retryAt);
-      console.error(
-        JSON.stringify({
-          event: "repo_do_lfs_gc_retry_scheduled",
-          repo: meta.did,
-          next_retry_at: retryAt,
-          reason: "PRUSIK_SIGNING_KEY_HEX secret is not configured",
-        }),
-      );
-    } else {
-      try {
-        const configJson = JSON.stringify(buildKnotConfig(env));
-        const bridge = createHostBridge(env, {
-          localRepo: {
-            repoDid: meta.did,
-            rpc: localRpc,
-          },
-        });
-        const outcome = await runLfsGc(meta.did, configJson, signingKeyHex, bridge);
-        await updateLfsDueAfterSweep(
-          storage,
-          LFS_UNREFERENCED_DUE_KEY,
-          now,
-          outcome.next_due_at ?? null,
-        );
-        if (outcome.deleted > 0) {
-          console.log(
-            JSON.stringify({
-              event: "repo_do_lfs_gc_completed",
-              repo: meta.did,
-              deleted: outcome.deleted,
-              next_due_at: outcome.next_due_at ?? null,
-            }),
-          );
-        }
-      } catch (err) {
-        const retryAt = now + LFS_SWEEP_RETRY_BACKOFF_SECS;
-        await updateLfsDueAfterSweep(storage, LFS_UNREFERENCED_DUE_KEY, now, retryAt);
-        console.error(
-          JSON.stringify({
-            event: "repo_do_lfs_gc_failed",
-            repo: meta.did,
-            next_retry_at: retryAt,
-            error: err instanceof Error ? err.message : String(err),
-          }),
-        );
-      }
-    }
+    await runWasmLfsSweep(
+      storage,
+      env,
+      meta,
+      localRpc,
+      LFS_UNREFERENCED_DUE_KEY,
+      now,
+      "unreferenced",
+    );
   }
 
   // 4. Reschedule next alarm if pending outbox retries, future pack retirements,

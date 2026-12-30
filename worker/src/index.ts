@@ -2,6 +2,7 @@ import {
   buildKnotConfig,
   isComputeOffloadEnabled,
   requireSigningKeyHex,
+  resolveComputeOffloadThresholdBytes,
 } from "./config.js";
 import { ComputeContainer } from "./do/compute-container.js";
 import { FirehoseDO } from "./do/firehose.js";
@@ -16,8 +17,10 @@ import {
 import { createHostBridge, type HostBridge } from "./runtime/bridge.js";
 import {
   computeErrorToHttp,
+  dispatchComputeStream,
   dispatchStreamingReceivePack,
   mapComputeHttpStatus,
+  type ComputeStreamSpecDto,
 } from "./runtime/offload.js";
 import { handleNotifyQueue, type SpaceNotifyQueueMessage } from "./runtime/queue.js";
 import {
@@ -156,6 +159,89 @@ function buildWasmResponse(outcome: WasmHttpResponse, omitBody = false): Respons
   });
 }
 
+const COMPUTE_STREAM_PASSTHROUGH_HEADERS = [
+  "content-type",
+  "etag",
+  "last-modified",
+  "content-disposition",
+  "content-range",
+  "accept-ranges",
+  "content-length",
+  "link",
+  "cache-control",
+] as const;
+
+function mergeComputeStreamHeaders(outerHeadersJson: string, computeHeaders: Headers): Headers {
+  const merged = buildWasmResponseHeaders(outerHeadersJson);
+  const outerCacheControl = merged.get("cache-control")?.toLowerCase() ?? "";
+  const preserveNoStore = outerCacheControl.includes("no-store");
+  const hasOuterDisposition = merged.has("content-disposition");
+
+  for (const name of COMPUTE_STREAM_PASSTHROUGH_HEADERS) {
+    const value = computeHeaders.get(name);
+    if (value === null) {
+      continue;
+    }
+    if (name === "cache-control" && preserveNoStore) {
+      continue;
+    }
+    if (name === "content-disposition" && hasOuterDisposition) {
+      continue;
+    }
+    merged.set(name, value);
+  }
+  return merged;
+}
+
+async function handleComputeStreamResponse(
+  env: Env,
+  outcome: WasmHttpResponse,
+  method: string,
+  hasAuth: boolean,
+): Promise<Response> {
+  const spec = JSON.parse(outcome.computeStreamJson!) as ComputeStreamSpecDto;
+  try {
+    let computeResp: Response;
+    try {
+      computeResp = await dispatchComputeStream(env, spec);
+    } catch (err) {
+      if (err instanceof PortBridgeError) {
+        const mapped = computeErrorToHttp(err);
+        return jsonError(mapped.status, mapped.error, mapped.message, hasAuth);
+      }
+      throw err;
+    }
+
+    if (!computeResp.ok && computeResp.status !== 304 && computeResp.status !== 416) {
+      const mapped = computeErrorToHttp(
+        mapComputeHttpStatus(computeResp.status, await computeResp.bytes(), computeResp.headers),
+      );
+      return jsonError(mapped.status, mapped.error, mapped.message, hasAuth);
+    }
+
+    const mergedHeaders = mergeComputeStreamHeaders(outcome.headersJson, computeResp.headers);
+    const omitBody = method === "HEAD" || isNullBodyStatus(computeResp.status);
+    if (omitBody) {
+      await computeResp.body?.cancel().catch(() => {});
+    }
+    return new Response(omitBody ? null : computeResp.body, {
+      status: computeResp.status,
+      headers: mergedHeaders,
+    });
+  } finally {
+    await env.OBJECTS.delete(spec.snapshot_key).catch((err) => {
+      console.error(
+        JSON.stringify({
+          event: "compute_stream_snapshot_cleanup_failed",
+          repo: spec.repo_did,
+          snapshot_key: spec.snapshot_key,
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    });
+  }
+}
+
 async function handleStreamingReceivePack(
   env: Env,
   wasmReq: WasmHttpRequest,
@@ -188,7 +274,11 @@ async function handleStreamingReceivePack(
     try {
       computeResp = await dispatchStreamingReceivePack(env, plan, bodyStream, contentEncoding);
       if (!computeResp.ok) {
-        throw mapComputeHttpStatus(computeResp.status, await computeResp.bytes());
+        throw mapComputeHttpStatus(
+          computeResp.status,
+          await computeResp.bytes(),
+          computeResp.headers,
+        );
       }
     } catch (err) {
       if (err instanceof PortBridgeError) {
@@ -303,8 +393,9 @@ async function handleRequest(
     const { limitBytes, isReceivePack } = classifyRequestBodyRoute(method, url.pathname);
     let buffered: Uint8Array | null = null;
     if (isReceivePack && isComputeOffloadEnabled(env)) {
+      const offloadThreshold = Math.min(limitBytes, resolveComputeOffloadThresholdBytes(env));
       const declaredLen = parseContentLength(request.headers);
-      if (declaredLen !== null && declaredLen > MAX_LARGE_BODY_BYTES) {
+      if (declaredLen !== null && declaredLen > offloadThreshold) {
         return handleStreamingReceivePack(
           env,
           wasmReq,
@@ -318,10 +409,10 @@ async function handleRequest(
       }
       if (declaredLen === null) {
         // Chunked Transfer-Encoding (used by real `git` for packs > 1 MiB):
-        // stay on the normal WASM path for bodies within `MAX_LARGE_BODY_BYTES`
-        // so small pushes never wake compute; spill seamlessly to streaming
-        // compute if the body overflows `MAX_LARGE_BODY_BYTES`.
-        const bodyResult = await readBoundedOrSpillStream(request.body, MAX_LARGE_BODY_BYTES);
+        // stay on the normal WASM path for bodies within `offloadThreshold`
+        // (default 8 MiB) so small pushes never wake compute; spill seamlessly
+        // to streaming compute if the body overflows `offloadThreshold`.
+        const bodyResult = await readBoundedOrSpillStream(request.body, offloadThreshold);
         if (bodyResult.kind === "spilled") {
           return handleStreamingReceivePack(
             env,
@@ -366,7 +457,9 @@ async function handleRequest(
   );
 
   let response: Response;
-  if (outcome.r2StreamJson && method !== "HEAD" && !isNullBodyStatus(outcome.status)) {
+  if (outcome.computeStreamJson) {
+    response = await handleComputeStreamResponse(env, outcome, method, hasAuth);
+  } else if (outcome.r2StreamJson && method !== "HEAD" && !isNullBodyStatus(outcome.status)) {
     const respHeaders = buildWasmResponseHeaders(outcome.headersJson);
     const spec = JSON.parse(outcome.r2StreamJson) as R2StreamSpec;
     const obj =

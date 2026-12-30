@@ -1,26 +1,32 @@
 import { SELF } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { buildKnotConfig } from "../src/config.js";
+import {
+  DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES,
+  buildKnotConfig,
+} from "../src/config.js";
 import type {
   PackLocationDto,
   PackMetaDto,
   RefSnapshotDto,
   RepoGitSnapshotDto,
 } from "../src/do/repo/git-store.js";
-import { MAX_LARGE_BODY_BYTES } from "../src/index.js";
 import { createHostBridge } from "../src/runtime/bridge.js";
 import {
   computePoolShardName,
   dispatchStreamingReceivePack,
   handleComputeRpc,
+  mapComputeHttpStatus,
   type StreamingReceivePackPlanDto,
 } from "../src/runtime/offload.js";
-import { runRepoCompaction, type CompactionSummaryDto } from "../src/runtime/wasm.js";
+import { handleHttp, runRepoCompaction, type CompactionSummaryDto } from "../src/runtime/wasm.js";
 import {
+  PKT_FLUSH,
   TEST_BASE,
   buildReceivePackBody,
   buildSimpleCommitPack,
+  buildV2FetchBody,
+  concatBytes,
   createRepoAndPush,
   createTestAccount,
   fetchWithEnv,
@@ -28,6 +34,7 @@ import {
   installMockPlc,
   nullOidHex,
   parseEnvelope,
+  pktLine,
   requestBodyToText,
   rpcCommitPush,
   type BuiltGitObject,
@@ -353,30 +360,36 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
       ],
     });
 
+    const offloadEnv = makeOffloadEnv();
     const pushTok = await alice.mintJwt(seeded.repoDid, "org.tangled.git.receivePack");
-    const pushResp = await fetchWithEnv(
-      new Request(`${TEST_BASE}/${seeded.repoDid}/git-receive-pack`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${pushTok}`,
-          "Content-Type": "application/x-git-receive-pack-request",
-        },
-        body: buildReceivePackBody(
-          [`${seeded.baseCommit.oidHex} ${builtOffload.commit.oidHex} refs/heads/main`],
-          builtOffload.pack,
-        ),
-      }),
-      makeOffloadEnv(),
+    const pushBody = buildReceivePackBody(
+      [`${seeded.baseCommit.oidHex} ${builtOffload.commit.oidHex} refs/heads/main`],
+      builtOffload.pack,
     );
-    expect(pushResp.status).toBe(200);
-    expect(await pushResp.text()).toContain("ok refs/heads/main");
+    const pushOutcome = await handleHttp(
+      JSON.stringify({
+        method: "POST",
+        path: `/${seeded.repoDid}/git-receive-pack`,
+        query: null,
+        headers: [
+          ["authorization", `Bearer ${pushTok}`],
+          ["content-type", "application/x-git-receive-pack-request"],
+        ],
+      }),
+      pushBody,
+      JSON.stringify(buildKnotConfig(offloadEnv)),
+      offloadEnv.PRUSIK_SIGNING_KEY_HEX!,
+      createHostBridge(offloadEnv),
+    );
+    expect(pushOutcome.status).toBe(200);
+    expect(new TextDecoder().decode(pushOutcome.body)).toContain("ok refs/heads/main");
 
     const ingestCall = computeCalls.find((c) => c.path === "/_internal/compute/ingest-pack");
     expect(ingestCall?.auth).toBe(`Bearer ${OFFLOAD_SECRET}`);
     const ingestBody = ingestCall?.body as {
       staging_key?: string;
       snapshot_key?: string;
-      limits?: { max_pack_bytes: number };
+      limits?: unknown;
     };
     expect(ingestBody.staging_key).toMatch(
       new RegExp(`^staging/packs/${seeded.repoDid}/.+\\.pack$`),
@@ -384,7 +397,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     expect(ingestBody.snapshot_key).toMatch(
       new RegExp(`^staging/snapshots/${seeded.repoDid}/.+\\.json$`),
     );
-    expect(ingestBody.limits?.max_pack_bytes).toBeGreaterThan(64 * 1024 * 1024);
+    expect(ingestBody.limits).toBeUndefined();
     expect(capturedSnapshot).not.toBeNull();
     expect(capturedSnapshot!.refs["refs/heads/main"]).toBe(seeded.baseCommit.oidHex);
     expect(capturedStagingKey).toBe(ingestBody.staging_key);
@@ -637,7 +650,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     expect(await env.OBJECTS.head(capturedSnapshotKey!)).toBeNull();
   });
 
-  it("streaming git-receive-pack with Content-Length > 64 MiB forwards body and commits atomically to RepoDO and FirehoseDO", async () => {
+  it("streaming git-receive-pack with Content-Length > 8 MiB default threshold omits X-Prusik-Limits and commits atomically to RepoDO and FirehoseDO", async () => {
     const alice = await createTestAccount("did:plc:m3offloadstream000000001", "offload-stream.test");
     installMockPlc([alice]);
     const seeded = await seedRepoWithBasePack(alice, "offload-stream-repo");
@@ -717,7 +730,12 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
       [`${nullOidHex("sha256")} ${built.commit.oidHex} refs/heads/stream-branch`],
       built.pack,
     );
+    const defaultThresholdEnv: Env = {
+      ...makeOffloadEnv(),
+      PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES: "",
+    };
     const giantAuthTok = await alice.mintJwt(seeded.repoDid, "org.tangled.git.receivePack");
+    // 9 MiB exceeds the unified 8 MiB default offload threshold without needing 64 MiB!
     const giantAuth = await fetchWithEnv(
       new Request(`${TEST_BASE}/${seeded.repoDid}/git-receive-pack`, {
         method: "POST",
@@ -725,11 +743,11 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
           Authorization: `Bearer ${giantAuthTok}`,
           "Content-Type": "application/x-git-receive-pack-request",
           "Content-Encoding": "gzip",
-          "Content-Length": String(70 * 1024 * 1024),
+          "Content-Length": String(9 * 1024 * 1024),
         },
         body: giantStreamBody,
       }),
-      makeOffloadEnv(),
+      defaultThresholdEnv,
     );
     expect(giantAuth.status).toBe(200);
     expect(giantAuth.headers.get("Content-Type")).toBe("application/x-git-receive-pack-result");
@@ -743,10 +761,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     expect(lastCall?.headers["x-prusik-object-format"]).toBe("sha256");
     expect(lastCall?.headers["x-prusik-snapshot-key"]).toBe(capturedSnapshotKey);
     expect(lastCall?.headers["content-encoding"]).toBe("gzip");
-    const forwardedLimits = JSON.parse(lastCall?.headers["x-prusik-limits"] ?? "{}") as {
-      max_pack_bytes?: number;
-    };
-    expect(forwardedLimits.max_pack_bytes).toBeGreaterThan(64 * 1024 * 1024);
+    expect(lastCall?.headers["x-prusik-limits"]).toBeUndefined();
     expect(lastCall?.bytes).toBe(giantStreamBody.byteLength);
 
     expect(capturedSnapshotInReceivePack).not.toBeNull();
@@ -768,7 +783,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     expect(await firehoseLatestSeq()).toBeGreaterThan(seqBeforeStream);
   });
 
-  it("spills chunked git-receive-pack without Content-Length over MAX_LARGE_BODY_BYTES to compute offload and commits into RepoDO", async () => {
+  it("spills chunked git-receive-pack without Content-Length over default 8 MiB threshold to compute offload and commits into RepoDO", async () => {
     const alice = await createTestAccount("did:plc:m3chunkedspill0000000001", "chunked-spill.test");
     installMockPlc([alice]);
     const seeded = await seedRepoWithBasePack(alice, "chunked-spill-repo");
@@ -855,9 +870,9 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
       ],
     });
 
-    const highThresholdOffloadEnv: Env = {
+    const defaultThresholdOffloadEnv: Env = {
       ...makeOffloadEnv(),
-      PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES: String(16 * 1024 * 1024),
+      PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES: "",
     };
 
     const smallStream = new ReadableStream<Uint8Array>({
@@ -877,14 +892,14 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
       body: smallStream,
     });
     expect(smallReq.headers.get("Content-Length")).toBeNull();
-    const smallResp = await fetchWithEnv(smallReq, highThresholdOffloadEnv);
+    const smallResp = await fetchWithEnv(smallReq, defaultThresholdOffloadEnv);
     expect(smallResp.status).toBe(200);
     expect(await smallResp.text()).toContain("ok refs/heads/small-chunked");
     expect(receivePackComputeCalls).toBe(0);
 
-    // 2. Oversized chunked push WITHOUT Content-Length (> 64 MiB) spills seamlessly to streaming compute
-    const padChunk = new Uint8Array(4 * 1024 * 1024);
-    const padChunkCount = Math.ceil(MAX_LARGE_BODY_BYTES / padChunk.byteLength) + 1; // 17 * 4 MiB = 68 MiB
+    // 2. Chunked push WITHOUT Content-Length exceeding default 8 MiB threshold (9 MiB) spills seamlessly to streaming compute
+    const padChunk = new Uint8Array(1024 * 1024);
+    const padChunkCount = Math.ceil(DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES / padChunk.byteLength) + 1; // 9 MiB
     let emitted = 0;
     const spillingStream = new ReadableStream<Uint8Array>({
       pull(controller) {
@@ -912,7 +927,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     });
     expect(spillReq.headers.get("Content-Length")).toBeNull();
 
-    const spillResp = await fetchWithEnv(spillReq, highThresholdOffloadEnv);
+    const spillResp = await fetchWithEnv(spillReq, defaultThresholdOffloadEnv);
     expect(spillResp.status).toBe(200);
     const spillReport = await spillResp.text();
     expect(spillReport).toContain("unpack ok");
@@ -920,7 +935,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
 
     expect(receivePackComputeCalls).toBe(1);
     expect(streamedTotalBytes).toBe(spilledPrefixBody.byteLength + padChunkCount * padChunk.byteLength);
-    expect(streamedTotalBytes).toBeGreaterThan(MAX_LARGE_BODY_BYTES);
+    expect(streamedTotalBytes).toBeGreaterThan(DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES);
     expect(streamedPrefix).toEqual(spilledPrefixBody);
     expect(capturedSnapshotKey).not.toBeNull();
     expect(await env.OBJECTS.head(capturedSnapshotKey!)).toBeNull();
@@ -932,7 +947,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     expect(await readSpilled.text()).toBe("chunked spill committed\n");
   });
 
-  it("handles handleComputeRpc (runRemoteSync, 400/401/413/503/507 error mapping, unknown methods) and bounded COMPUTE_CONTAINER pool dispatch", async () => {
+  it("handles handleComputeRpc (runRemoteSync, runLocalFork, 413 X-Prusik-Size-Limit header/JSON fallback, 400/401/503/507 mapping) and bounded COMPUTE_CONTAINER pool dispatch", async () => {
     const expectedSyncSummary = {
       object_format: "sha256",
       default_branch: "main",
@@ -946,6 +961,21 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
       },
       refs: {
         "refs/heads/main": "ab".repeat(32),
+      },
+    };
+    const expectedLocalForkSummary = {
+      object_format: "sha256",
+      default_branch: "main",
+      pack: {
+        pack_id: "local-fork-pack-1",
+        byte_size: 256,
+        object_count: 3,
+        pack_key: "packs/did:plc:m3localforkdst0000000001/local-fork-pack-1.pack",
+        objects: [],
+        commits: [],
+      },
+      refs: {
+        "refs/heads/main": "ef".repeat(32),
       },
     };
 
@@ -964,6 +994,18 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
           }
           const body = JSON.parse(requestBodyToText(init)) as Record<string, unknown>;
           if (url.pathname === "/_internal/compute/ingest-pack") {
+            if (body.repo_did === "did:plc:status413hdr000000000001") {
+              return Response.json(
+                { error: "RequestTooLarge", message: "body exceeds limit" },
+                { status: 413, headers: { "X-Prusik-Size-Limit": "131072" } },
+              );
+            }
+            if (body.repo_did === "did:plc:status413both00000000001") {
+              return Response.json(
+                { error: "RequestTooLarge", message: "header overrides body", limit: 4096 },
+                { status: 413, headers: { "X-Prusik-Size-Limit": "65536" } },
+              );
+            }
             return Response.json(
               { error: "RequestTooLarge", message: "too large", limit: 4096 },
               { status: 413 },
@@ -974,6 +1016,9 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
               { error: "QuotaExceeded", message: "storage full" },
               { status: 507 },
             );
+          }
+          if (url.pathname === "/_internal/compute/local-fork") {
+            return Response.json(expectedLocalForkSummary);
           }
           if (url.pathname === "/_internal/compute/remote-sync") {
             if (body.source_url === "https://invalid.example.test/bad.git") {
@@ -998,24 +1043,29 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     const offloadEnv = makeOffloadEnv();
     const repoDid = "did:plc:m3remotesync000000000001";
 
-    // 1. runRemoteSync + error status mapping (400/401/413/503/507) + unknown method
+    // 1. runRemoteSync + runLocalFork + error status mapping (400/401/413 header+fallback/503/507) + unknown method
     const syncReq = {
       repo_did: repoDid,
       source_url: "https://git-remote.example.test/org/demo.git",
       object_format: "sha256",
       auth: { scheme: "basic", username: "git", password: "secret" },
       ref_prefixes: ["refs/heads/", "refs/tags/"],
-      limits: {
-        max_object_bytes: 16 * 1024 * 1024,
-        max_total_inflated_bytes: 64 * 1024 * 1024,
-        max_objects: 100_000,
-        max_pack_bytes: 64 * 1024 * 1024,
-        max_delta_depth: 50,
-      },
     };
     expect(
       parseEnvelope(await handleComputeRpc(offloadEnv, "runRemoteSync", JSON.stringify(syncReq))),
     ).toEqual({ ok: expectedSyncSummary });
+
+    const localForkReq = {
+      source_repo_did: repoDid,
+      dest_repo_did: "did:plc:m3localforkdst0000000001",
+      object_format: "sha256",
+      snapshot_key: `staging/snapshots/${repoDid}/snap.json`,
+    };
+    expect(
+      parseEnvelope(
+        await handleComputeRpc(offloadEnv, "runLocalFork", JSON.stringify(localForkReq)),
+      ),
+    ).toEqual({ ok: expectedLocalForkSummary });
 
     expect(
       parseEnvelope(
@@ -1047,6 +1097,27 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
       ),
     ).toMatchObject({ err: { code: "unavailable" } });
 
+    // 413 X-Prusik-Size-Limit header takes priority over JSON body; JSON fallback works when header absent
+    expect(
+      parseEnvelope(
+        await handleComputeRpc(
+          offloadEnv,
+          "ingestHeavyPack",
+          JSON.stringify({ repo_did: "did:plc:status413hdr000000000001" }),
+        ),
+      ),
+    ).toEqual({ err: { code: "too_large", limit: 131072 } });
+
+    expect(
+      parseEnvelope(
+        await handleComputeRpc(
+          offloadEnv,
+          "ingestHeavyPack",
+          JSON.stringify({ repo_did: "did:plc:status413both00000000001" }),
+        ),
+      ),
+    ).toEqual({ err: { code: "too_large", limit: 65536 } });
+
     expect(
       parseEnvelope(
         await handleComputeRpc(
@@ -1056,6 +1127,20 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
         ),
       ),
     ).toEqual({ err: { code: "too_large", limit: 4096 } });
+
+    // Invalid X-Prusik-Size-Limit header falls back cleanly to JSON limit or 0
+    const badHeaderErr = mapComputeHttpStatus(
+      413,
+      new TextEncoder().encode(JSON.stringify({ error: "RequestTooLarge", message: "big", limit: 2048 })),
+      new Headers({ "X-Prusik-Size-Limit": "-10" }),
+    );
+    expect(badHeaderErr.toDto()).toEqual({ code: "too_large", limit: 2048 });
+    const zeroHeaderErr = mapComputeHttpStatus(
+      413,
+      new TextEncoder().encode(JSON.stringify({ error: "RequestTooLarge", message: "zero", limit: 999 })),
+      new Headers({ "X-Prusik-Size-Limit": "0" }),
+    );
+    expect(zeroHeaderErr.toDto()).toEqual({ code: "too_large", limit: 0 });
 
     expect(
       parseEnvelope(
@@ -1099,6 +1184,9 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
                 pack: null,
                 refs: { "refs/heads/main": "cd".repeat(32) },
               });
+            }
+            if (req.url.endsWith("/_internal/compute/local-fork")) {
+              return Response.json(expectedLocalForkSummary);
             }
             if (req.url.endsWith("/_internal/compute/receive-pack")) {
               return Response.json({ ref_updates: [], rejected_commands: [], push_options: [] });
@@ -1167,17 +1255,21 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     expect(containerCalls.at(-1)?.shard).toBe(expectedShard);
     expect(containerCalls.at(-1)?.url).toBe("http://container/_internal/compute/remote-sync");
 
+    const containerForkRes = parseEnvelope<{ refs: Record<string, string> }>(
+      await handleComputeRpc(containerEnv, "runLocalFork", JSON.stringify(localForkReq)),
+    );
+    expect("ok" in containerForkRes && containerForkRes.ok.refs["refs/heads/main"]).toBe(
+      "ef".repeat(32),
+    );
+    expect(containerCalls.at(-1)?.shard).toBe(
+      computePoolShardName(localForkReq.dest_repo_did, 4),
+    );
+    expect(containerCalls.at(-1)?.url).toBe("http://container/_internal/compute/local-fork");
+
     const streamPlan: StreamingReceivePackPlanDto = {
       repo_did: syncRepoDid,
       object_format: "sha256",
       snapshot_key: `staging/snapshots/${syncRepoDid}/snap.json`,
-      limits: {
-        max_object_bytes: 16 * 1024 * 1024,
-        max_total_inflated_bytes: 64 * 1024 * 1024,
-        max_objects: 100_000,
-        max_pack_bytes: 64 * 1024 * 1024,
-        max_delta_depth: 50,
-      },
     };
     const streamResp = await dispatchStreamingReceivePack(containerEnv, streamPlan, null, null);
     expect(streamResp.status).toBe(200);
@@ -1207,5 +1299,209 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
       ),
     ).toHaveProperty("ok");
     expect(containerCalls[0]?.shard).toMatch(/^compute-pool-[0-1]$/);
+  });
+
+  it("streams offloaded git-upload-pack, XRPC getArchive, and git-upload-archive responses with header merging and guaranteed snapshot cleanup", async () => {
+    const alice = await createTestAccount("did:plc:m3streamread000000000001", "stream-read.test");
+    installMockPlc([alice]);
+    const seeded = await seedRepoWithBasePack(alice, "stream-read-repo");
+
+    const uploadPackCalls: {
+      headers: Record<string, string>;
+      body: Uint8Array;
+    }[] = [];
+    const archiveCalls: {
+      headers: Record<string, string>;
+      body: Record<string, unknown>;
+    }[] = [];
+    const seenSnapshotKeys: string[] = [];
+    let failUploadPack = false;
+
+    const fakeUploadPackReply = concatBytes(pktLine("packfile\n"), pktLine(new Uint8Array([1, 0x50, 0x41, 0x43, 0x4b])), PKT_FLUSH);
+    const fakeArchiveBytes = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef]);
+    const fakeGitArchiveReply = concatBytes(pktLine("ACK\n"), PKT_FLUSH, pktLine(new Uint8Array([1, 0xaa, 0xbb])), PKT_FLUSH);
+
+    vi.restoreAllMocks();
+    installMockPlc([alice], {
+      interceptors: [
+        async (url, init) => {
+          if (url.origin !== "https://compute.example.test") {
+            return null;
+          }
+          const reqHeaders = new Headers(init?.headers);
+          const headerObj: Record<string, string> = {};
+          reqHeaders.forEach((v, k) => {
+            headerObj[k.toLowerCase()] = v;
+          });
+
+          if (url.pathname === "/_internal/compute/upload-pack") {
+            const snapKey = reqHeaders.get("X-Prusik-Snapshot-Key")!;
+            seenSnapshotKeys.push(snapKey);
+            expect(await env.OBJECTS.head(snapKey)).not.toBeNull();
+            const rawBody =
+              init?.body instanceof Uint8Array
+                ? init.body
+                : new Uint8Array(await new Response(init?.body).arrayBuffer());
+            uploadPackCalls.push({ headers: headerObj, body: rawBody });
+            if (failUploadPack) {
+              return Response.json(
+                { error: "RequestTooLarge", message: "pack too big" },
+                { status: 413, headers: { "X-Prusik-Size-Limit": "524288" } },
+              );
+            }
+            return new Response(fakeUploadPackReply, {
+              status: 200,
+              headers: {
+                "Content-Type": "application/x-git-upload-pack-result",
+                "Cache-Control": "no-store",
+              },
+            });
+          }
+
+          if (url.pathname === "/_internal/compute/archive") {
+            const parsed = JSON.parse(requestBodyToText(init)) as Record<string, unknown>;
+            archiveCalls.push({ headers: headerObj, body: parsed });
+            const snapKey = parsed.snapshot_key as string;
+            seenSnapshotKeys.push(snapKey);
+            expect(await env.OBJECTS.head(snapKey)).not.toBeNull();
+            expect("kind" in parsed).toBe(false);
+
+            if (parsed.git_wire === true) {
+              return new Response(fakeGitArchiveReply, {
+                status: 200,
+                headers: {
+                  "Content-Type": "application/x-git-upload-archive-result",
+                  "Cache-Control": "no-store",
+                },
+              });
+            }
+            if (parsed.if_none_match === '"etag-archive-1"') {
+              return new Response(null, {
+                status: 304,
+                headers: {
+                  ETag: '"etag-archive-1"',
+                  "Cache-Control": "public, max-age=300",
+                },
+              });
+            }
+            return new Response(fakeArchiveBytes, {
+              status: 200,
+              headers: {
+                "Content-Type": "application/gzip",
+                ETag: '"etag-archive-1"',
+                "Last-Modified": "Tue, 14 Nov 2023 22:13:20 GMT",
+                "Content-Disposition": 'attachment; filename="stream-read-repo-main.tar.gz"',
+                Link: `<${TEST_BASE}/xrpc/org.tangled.git.getArchive?ref=${seeded.baseCommit.oidHex}>; rel="immutable"`,
+                "Cache-Control": "public, max-age=300",
+              },
+            });
+          }
+
+          return null;
+        },
+      ],
+    });
+
+    const offloadEnv = makeOffloadEnv();
+
+    // 1. Offloaded POST /{repo}/git-upload-pack
+    const fetchBody = buildV2FetchBody({ wants: [seeded.baseCommit.oidHex] });
+    const upResp = await fetchWithEnv(
+      new Request(`${TEST_BASE}/${seeded.repoDid}/git-upload-pack`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-git-upload-pack-request",
+          "Git-Protocol": "version=2",
+        },
+        body: fetchBody,
+      }),
+      offloadEnv,
+    );
+    expect(upResp.status).toBe(200);
+    expect(upResp.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    expect(upResp.headers.get("Content-Type")).toBe("application/x-git-upload-pack-result");
+    expect(upResp.headers.get("Cache-Control")).toBe("no-store");
+    expect(new Uint8Array(await upResp.arrayBuffer())).toEqual(fakeUploadPackReply);
+    expect(uploadPackCalls).toHaveLength(1);
+    expect(uploadPackCalls[0]?.headers["x-prusik-repo-did"]).toBe(seeded.repoDid);
+    expect(uploadPackCalls[0]?.headers["x-prusik-object-format"]).toBe("sha256");
+    expect(uploadPackCalls[0]?.headers["content-type"]).toBe("application/x-git-upload-pack-request");
+    expect(uploadPackCalls[0]?.body).toEqual(fetchBody);
+
+    // 2. Offloaded GET /xrpc/org.tangled.git.getArchive (200 + merged entity/CORS headers)
+    const archResp = await fetchWithEnv(
+      new Request(
+        `${TEST_BASE}/xrpc/org.tangled.git.getArchive?repo=${encodeURIComponent(seeded.repoDid)}&ref=main&format=tar.gz`,
+      ),
+      offloadEnv,
+    );
+    expect(archResp.status).toBe(200);
+    expect(archResp.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    expect(archResp.headers.get("Content-Type")).toBe("application/gzip");
+    expect(archResp.headers.get("ETag")).toBe('"etag-archive-1"');
+    expect(archResp.headers.get("Last-Modified")).toBe("Tue, 14 Nov 2023 22:13:20 GMT");
+    expect(archResp.headers.get("Content-Disposition")).toBe(
+      'attachment; filename="stream-read-repo-main.tar.gz"',
+    );
+    expect(archResp.headers.get("Link")).toContain('rel="immutable"');
+    expect(archResp.headers.get("Cache-Control")).toBe("public, max-age=300");
+    expect(new Uint8Array(await archResp.arrayBuffer())).toEqual(fakeArchiveBytes);
+    expect(archiveCalls[0]?.body.git_wire).toBe(false);
+    expect(archiveCalls[0]?.body.format).toBe("tar.gz");
+
+    // 3. Conditional 304 Not Modified passes through cleanly
+    const notModResp = await fetchWithEnv(
+      new Request(
+        `${TEST_BASE}/xrpc/org.tangled.git.getArchive?repo=${encodeURIComponent(seeded.repoDid)}&ref=main&format=tar.gz`,
+        { headers: { "If-None-Match": '"etag-archive-1"' } },
+      ),
+      offloadEnv,
+    );
+    expect(notModResp.status).toBe(304);
+    expect(notModResp.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    expect(notModResp.headers.get("ETag")).toBe('"etag-archive-1"');
+    expect((await notModResp.arrayBuffer()).byteLength).toBe(0);
+
+    // 4. Offloaded POST /{repo}/git-upload-archive (`git_wire: true`)
+    const gitArchBody = concatBytes(
+      pktLine("argument --format=tar.gz\n"),
+      pktLine("argument main\n"),
+      PKT_FLUSH,
+    );
+    const gitArchResp = await fetchWithEnv(
+      new Request(`${TEST_BASE}/${seeded.repoDid}/git-upload-archive`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-git-upload-archive-request" },
+        body: gitArchBody,
+      }),
+      offloadEnv,
+    );
+    expect(gitArchResp.status).toBe(200);
+    expect(gitArchResp.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    expect(gitArchResp.headers.get("Content-Type")).toBe("application/x-git-upload-archive-result");
+    expect(new Uint8Array(await gitArchResp.arrayBuffer())).toEqual(fakeGitArchiveReply);
+    expect(archiveCalls.at(-1)?.body.git_wire).toBe(true);
+
+    // 5. Upstream 413 maps cleanly AND still deletes staged snapshot in `finally`
+    failUploadPack = true;
+    const errUpResp = await fetchWithEnv(
+      new Request(`${TEST_BASE}/${seeded.repoDid}/git-upload-pack`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-git-upload-pack-request",
+          "Git-Protocol": "version=2",
+        },
+        body: fetchBody,
+      }),
+      offloadEnv,
+    );
+    expect(errUpResp.status).toBe(413);
+    expect(((await errUpResp.json()) as { error: string }).error).toBe("RequestTooLarge");
+
+    // Every staged snapshot key across all 5 requests was cleaned up from R2
+    expect(seenSnapshotKeys).toHaveLength(5);
+    for (const snapKey of seenSnapshotKeys) {
+      expect(await env.OBJECTS.head(snapKey)).toBeNull();
+    }
   });
 });

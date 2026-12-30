@@ -76,6 +76,7 @@ type RepoRpcPayloads = {
   socialStanding: { actor: string };
   getSocialEntry: { collection: string; rkey: string };
   listSocialEntries: { collection: string };
+  maxNumericSocialRkey: { collection: string };
   listPrivateOps: { since: string | null; limit: number };
   markOutboxDelivered: { rev: string };
 
@@ -285,6 +286,7 @@ function buildRepoRpcHandlers(storage: DurableObjectStorage): RpcHandlers<RepoRp
       atproto.getSocialStanding(storage.sql, lifecycle.requireRepoMeta(storage.sql), p.actor),
     getSocialEntry: (p) => atproto.getSocialEntry(storage.sql, p.collection, p.rkey),
     listSocialEntries: (p) => atproto.listSocialEntries(storage.sql, p.collection),
+    maxNumericSocialRkey: (p) => atproto.maxNumericSocialRkey(storage.sql, p.collection),
     listPrivateOps: (p) => {
       lifecycle.requireRepoMeta(storage.sql);
       return atproto.listPrivateOps(storage.sql, p.since ?? null, p.limit);
