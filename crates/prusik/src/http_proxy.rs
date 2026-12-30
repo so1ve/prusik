@@ -1,5 +1,5 @@
 //! Optional Topology B HTTP/1.1, HTTP/2, and WebSocket reverse proxy for
-//! `prusik-ssh-gateway`.
+//! `prusik ssh-gateway`.
 //!
 //! Forwards public HTTP(S) traffic and persistent `subscribeRepos` WebSocket
 //! streams to the upstream Knot (`*.workers.dev` or custom origin domain),

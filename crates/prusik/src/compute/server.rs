@@ -68,7 +68,7 @@ pub struct ComputeServerState {
 }
 
 impl ComputeServerState {
-    /// Builds a stateless [`ComputeServerState`] for `--compute-only`
+    /// Builds a stateless [`ComputeServerState`] for `prusik compute`
     /// deployments backed by `objects` and ephemeral in-memory metadata stores,
     /// without requiring a knot signing key or on-disk SQLite databases.
     pub fn stateless(
@@ -80,7 +80,7 @@ impl ComputeServerState {
         let shared_secret = shared_secret.into();
         if shared_secret.trim().is_empty() {
             return Err(PortError::InvalidInput(
-                "compute-only mode requires a non-empty compute secret".to_owned(),
+                "compute mode requires a non-empty compute secret".to_owned(),
             ));
         }
         Ok(Self {
@@ -188,7 +188,7 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 async fn handle_compute_health() -> Response {
     json_ok_response(&serde_json::json!({
         "version": format!("knot {KNOT_VERSION}"),
-        "mode": "compute-only",
+        "mode": "compute",
     }))
 }
 
@@ -204,20 +204,20 @@ pub fn compute_router(state: Arc<ComputeServerState>) -> Router {
         .with_state(state)
 }
 
-/// Builds an Axum [`Router`] for `--compute-only` deployments exposing ONLY
+/// Builds an Axum [`Router`] for `prusik compute` deployments exposing ONLY
 /// `GET /xrpc/_health` and `POST /_internal/compute/*` (no public knot routes
 /// and no `subscribeRepos` WebSockets).
-pub fn compute_only_router(state: Arc<ComputeServerState>) -> Router {
+pub fn compute_service_router(state: Arc<ComputeServerState>) -> Router {
     Router::new()
         .route("/xrpc/_health", get(handle_compute_health))
         .merge(compute_router(state))
         .layer(TraceLayer::new_for_http())
 }
 
-/// Serves `state` in `--compute-only` mode on `listener` until `shutdown`
+/// Serves `state` in stateless compute mode on `listener` until `shutdown`
 /// resolves, mounting only `GET /xrpc/_health` and `POST /_internal/compute/*`
 /// with no background outbox or compaction sweepers.
-pub async fn serve_compute_only<F>(
+pub async fn serve_compute<F>(
     listener: tokio::net::TcpListener,
     state: Arc<ComputeServerState>,
     shutdown: F,
@@ -225,7 +225,7 @@ pub async fn serve_compute_only<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let app = compute_only_router(state);
+    let app = compute_service_router(state);
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await

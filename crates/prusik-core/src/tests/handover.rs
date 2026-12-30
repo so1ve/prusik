@@ -17,12 +17,12 @@ use crate::CoreRequest;
 fn m3_handover_foster_and_signed_ack() {
     block_on(async {
         let origin = Harness::with_config(|cfg| {
-            cfg.legacy_admin_secret = Some("origin-secret".to_owned());
+            cfg.admin_secret = Some("origin-secret".to_owned());
         });
         let foster = Harness::with_config(|cfg| {
             cfg.hostname = "foster.example.com".to_owned();
             cfg.service_url = Url::parse("https://foster.example.com").unwrap();
-            cfg.legacy_admin_secret = Some("foster-secret".to_owned());
+            cfg.admin_secret = Some("foster-secret".to_owned());
         });
 
         let repo_did_str = origin.create_repo("handover-demo", false, "ho-cr").await;
@@ -37,7 +37,7 @@ fn m3_handover_foster_and_signed_ack() {
             Some("https://knot.example.com"),
         );
 
-        // 1. Seed shadow repo on foster via legacy Basic admin
+        // 1. Seed shadow repo on foster via HTTP Basic admin
         let seed_resp = foster
             .service
             .handle_http(
@@ -321,12 +321,12 @@ fn m3_handover_foster_and_signed_ack() {
 fn m3_audit_handover_empty_superseded_cbor_seed_record_alias_and_retired_shadow() {
     block_on(async {
         let origin = Harness::with_config(|cfg| {
-            cfg.legacy_admin_secret = Some("origin-secret".to_owned());
+            cfg.admin_secret = Some("origin-secret".to_owned());
         });
         let foster = Harness::with_config(|cfg| {
             cfg.hostname = "foster.example.com".to_owned();
             cfg.service_url = Url::parse("https://foster.example.com").unwrap();
-            cfg.legacy_admin_secret = Some("foster-secret".to_owned());
+            cfg.admin_secret = Some("foster-secret".to_owned());
         });
 
         let repo_did_str = origin

@@ -405,7 +405,7 @@ fn m3_invites_members_blocklist_and_closed_admission() {
     block_on(async {
         let h = Harness::with_config(|cfg| {
             cfg.admission = AdmissionPolicy::Closed;
-            cfg.legacy_admin_secret = Some("s3cr3t-admin".to_owned());
+            cfg.admin_secret = Some("s3cr3t-admin".to_owned());
         });
 
         // Under Closed admission, non-member Bob cannot createRepo -> 403
@@ -428,7 +428,7 @@ fn m3_invites_members_blocklist_and_closed_admission() {
             .await;
         assert_eq!(denied.status, StatusCode::FORBIDDEN);
 
-        // Wrong legacy Basic secret -> 401
+        // Wrong Basic admin secret -> 401
         let bad_inv = h
             .service
             .handle_http(
@@ -441,7 +441,7 @@ fn m3_invites_members_blocklist_and_closed_admission() {
             .await;
         assert_eq!(bad_inv.status, StatusCode::UNAUTHORIZED);
 
-        // Valid legacy Basic admin creates invite code
+        // Valid HTTP Basic admin creates invite code
         let ok_inv = h
             .service
             .handle_http(
@@ -819,5 +819,123 @@ fn m3_storage_quota_enforced_across_push_lfs_and_blobs() {
             )
             .await;
         assert_eq!(push_over.status, StatusCode::INSUFFICIENT_STORAGE);
+    });
+}
+
+#[test]
+fn invite_redirect_redirects_valid_codes_and_rejects_invalid_paths() {
+    block_on(async {
+        let h = Harness::with_config(|cfg| {
+            cfg.admission = AdmissionPolicy::Closed;
+            cfg.admin_secret = Some("s3cr3t-admin".to_owned());
+        });
+
+        // 1. Invite URL returned by `createInviteCode` works directly against
+        //    `GET /invite/<code>`.
+        let created = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    "/xrpc/org.tangled.temp.server.createInviteCode",
+                    b"{}".to_vec(),
+                )
+                .with_header(
+                    header::AUTHORIZATION,
+                    &basic_header("admin", "s3cr3t-admin"),
+                ),
+            )
+            .await;
+        assert_eq!(created.status, StatusCode::OK);
+        let inv_val: Value = serde_json::from_slice(body_bytes(&created)).unwrap();
+        let code = inv_val["code"].as_str().unwrap();
+        let invite_url = Url::parse(inv_val["url"].as_str().unwrap()).unwrap();
+        assert_eq!(invite_url.path(), format!("/invite/{code}"));
+
+        let redir = h
+            .service
+            .handle_http(CoreRequest::get(invite_url.path()))
+            .await;
+        assert_eq!(redir.status, StatusCode::FOUND);
+        assert_eq!(
+            redir.header_str(&header::LOCATION),
+            Some(format!("https://tangled.org/invite?knot=knot.example.com&code={code}").as_str())
+        );
+        assert_eq!(redir.header_str(&header::CACHE_CONTROL), Some("no-store"));
+
+        // 2. Valid ASCII alphanumeric + `-` / `_` codes up to 128 chars
+        //    redirect cleanly.
+        let mixed_code = "AbC-123_xyz";
+        let mixed_resp = h
+            .service
+            .handle_http(CoreRequest::get(format!("/invite/{mixed_code}")))
+            .await;
+        assert_eq!(mixed_resp.status, StatusCode::FOUND);
+        assert_eq!(
+            mixed_resp.header_str(&header::LOCATION),
+            Some("https://tangled.org/invite?knot=knot.example.com&code=AbC-123_xyz")
+        );
+        assert_eq!(
+            mixed_resp.header_str(&header::CACHE_CONTROL),
+            Some("no-store")
+        );
+
+        let max_len_code = "a".repeat(128);
+        let max_resp = h
+            .service
+            .handle_http(CoreRequest::get(format!("/invite/{max_len_code}")))
+            .await;
+        assert_eq!(max_resp.status, StatusCode::FOUND);
+        assert_eq!(
+            max_resp.header_str(&header::LOCATION),
+            Some(
+                format!("https://tangled.org/invite?knot=knot.example.com&code={max_len_code}")
+                    .as_str()
+            )
+        );
+        assert_eq!(
+            max_resp.header_str(&header::CACHE_CONTROL),
+            Some("no-store")
+        );
+
+        // 3. Invalid / oversized / injection codes return 400 InvalidRequest.
+        let too_long = format!("/invite/{}", "a".repeat(129));
+        for bad_path in [
+            too_long.as_str(),
+            "/invite/..",
+            "/invite/bad.code",
+            "/invite/bad!code",
+            "/invite/bad%0d%0a",
+            "/invite/bad%2Fcode",
+            "/invite/bad\r\nX-Injected: 1",
+        ] {
+            let resp = h.service.handle_http(CoreRequest::get(bad_path)).await;
+            assert_eq!(
+                resp.status,
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {bad_path:?}"
+            );
+            assert_eq!(
+                serde_json::from_slice::<Value>(body_bytes(&resp)).unwrap()["error"],
+                "InvalidRequest",
+                "expected InvalidRequest for {bad_path:?}"
+            );
+        }
+
+        // 4. Empty or nested paths return 404 NotFound.
+        for missing_path in ["/invite", "/invite/", "/invite/a/b", "/invite/abc/"] {
+            let resp = h.service.handle_http(CoreRequest::get(missing_path)).await;
+            assert_eq!(
+                resp.status,
+                StatusCode::NOT_FOUND,
+                "expected 404 for {missing_path:?}"
+            );
+        }
+
+        // 5. Non-GET method on `/invite/<code>` does not redirect.
+        let post_resp = h
+            .service
+            .handle_http(CoreRequest::post(format!("/invite/{code}"), Vec::new()))
+            .await;
+        assert_eq!(post_resp.status, StatusCode::NOT_FOUND);
     });
 }

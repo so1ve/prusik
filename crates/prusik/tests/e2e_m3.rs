@@ -33,6 +33,14 @@ use bytes::Bytes;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use http::{StatusCode, header};
+use prusik::compute::server::{
+    HEADER_LIMITS, HEADER_OBJECT_FORMAT, HEADER_REPO_DID, HEADER_SNAPSHOT_KEY,
+};
+use prusik::{
+    ComputeServerState, HttpComputeOffload, HttpLimits, NativeKnot, ObjectStoreAdapter, OsEntropy,
+    ReqwestHttpClient, SqliteFirehoseHub, SqliteRegistryStore, SqliteRepoMetaStore, SystemClock,
+    compute_router, router as native_router,
+};
 use prusik_atproto::{K256Signer, mint_service_jwt};
 use prusik_core::compute::execute_compact;
 use prusik_core::{CoreRequest, KnotConfig, KnotPorts, KnotService};
@@ -47,14 +55,6 @@ use prusik_ports::{
     ObjectStore, OffloadedReceivePackResult, PackMeta, PackState, PortError, PushCommitTx,
     PutOptions, RefUpdate, RegistryStore, RemoteSyncAuth, RemoteSyncKind, RemoteSyncRequest,
     RepoMetaStore, Signer,
-};
-use prusik_server::compute::server::{
-    HEADER_LIMITS, HEADER_OBJECT_FORMAT, HEADER_REPO_DID, HEADER_SNAPSHOT_KEY,
-};
-use prusik_server::{
-    ComputeServerState, HttpComputeOffload, HttpLimits, NativeKnot, ObjectStoreAdapter, OsEntropy,
-    ReqwestHttpClient, SqliteFirehoseHub, SqliteRegistryStore, SqliteRepoMetaStore, SystemClock,
-    compute_router, router as native_router,
 };
 use prusik_testutil::MockHttpClient;
 use prusik_testutil::git_fixtures::{
@@ -780,7 +780,7 @@ async fn e2e_m3_governance_credentials_invites_blocklist_and_quota() {
         |cfg| {
             cfg.admins = vec![AccountDid::new(admin_did).unwrap()];
             cfg.admission = AdmissionPolicy::Closed;
-            cfg.legacy_admin_secret = Some("legacy-pw-123".to_owned());
+            cfg.admin_secret = Some("admin-pw-123".to_owned());
             cfg.storage_quota = StorageQuota {
                 max_repo_bytes: Some(2_048),
                 max_owner_bytes: None,
@@ -791,9 +791,9 @@ async fn e2e_m3_governance_credentials_invites_blocklist_and_quota() {
     .await;
 
     let client = reqwest::Client::new();
-    let basic_admin = format!("Basic {}", B64_STD.encode("admin:legacy-pw-123"));
+    let basic_admin = format!("Basic {}", B64_STD.encode("admin:admin-pw-123"));
 
-    // 1. Create invite code via legacy Basic auth, redeem by Bob, reject reuse
+    // 1. Create invite code via HTTP Basic auth, redeem by Bob, reject reuse
     //    with `400 InviteNotFound`.
     let inv_resp = client
         .post(format!(
@@ -1265,7 +1265,7 @@ async fn e2e_m3_two_node_handover_and_signature_verification() {
         Arc::clone(&shared_http),
         |cfg| {
             cfg.admins = vec![AccountDid::new(admin_did).unwrap()];
-            cfg.legacy_admin_secret = Some("foster-admin-secret".to_owned());
+            cfg.admin_secret = Some("foster-admin-secret".to_owned());
         },
         None,
     )
@@ -1306,7 +1306,7 @@ async fn e2e_m3_two_node_handover_and_signature_verification() {
         Some(origin.base_url.as_str().trim_end_matches('/')),
     );
 
-    // 2. Seed shadow repo on Foster via legacy admin `seedRepo`.
+    // 2. Seed shadow repo on Foster via HTTP Basic admin `seedRepo`.
     let foster_basic = format!("Basic {}", B64_STD.encode("admin:foster-admin-secret"));
     let seed_resp = client
         .post(format!(

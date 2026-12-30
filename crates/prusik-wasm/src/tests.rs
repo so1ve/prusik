@@ -516,7 +516,7 @@ fn wasm_config_defaults_to_wasm_fast_path_and_supports_overrides() {
             "max_repo_bytes": 10_485_760,
             "max_owner_bytes": 104_857_600
         },
-        "legacy_admin_secret": "admin-secret",
+        "admin_secret": "admin-secret",
         "ssh_gateway_secret": "ssh-gw-secret",
         "trusted_indexers": ["did:web:indexer.example.com"],
         "compute_offload_threshold_bytes": 2_097_152,
@@ -545,7 +545,7 @@ fn wasm_config_defaults_to_wasm_fast_path_and_supports_overrides() {
             max_owner_bytes: Some(104_857_600),
         }
     );
-    assert_eq!(cfg2.legacy_admin_secret.as_deref(), Some("admin-secret"));
+    assert_eq!(cfg2.admin_secret.as_deref(), Some("admin-secret"));
     assert_eq!(cfg2.ssh_gateway_secret.as_deref(), Some("ssh-gw-secret"));
     assert_eq!(cfg2.trusted_indexers.len(), 1);
     assert_eq!(cfg2.compute_offload_threshold_bytes, 2_097_152);

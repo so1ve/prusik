@@ -1,5 +1,5 @@
 //! Trusted HMAC-SHA256 gateway authentication (`Authorization: PrusikSsh ...`)
-//! and `GET /_internal/ssh/repo-access` endpoint for `prusik-ssh-gateway`.
+//! and `GET /_internal/ssh/repo-access` endpoint for `prusik ssh-gateway`.
 //!
 //! Tokens use RFC 2104 HMAC-SHA256 over the base64url-encoded JSON claims:
 //! `PrusikSsh <b64url(json)>.<b64url(hmac_sha256(secret, b64url(json)))>`.
@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::KnotService;
 use crate::http_types::{CoreRequest, CoreResponse, CoreResult};
 
-/// HTTP `Authorization` scheme name used by `prusik-ssh-gateway`.
+/// HTTP `Authorization` scheme name used by `prusik ssh-gateway`.
 pub const SSH_AUTH_SCHEME: &str = "PrusikSsh";
 
 /// Literal `Authorization` header prefix (`"PrusikSsh "`).
@@ -235,7 +235,7 @@ impl KnotService {
     /// Resolves a repository using the exact same rules as Git Smart HTTP
     /// (`seg1` alone as `RepoDid`, or `seg1` + `seg2` as `owner/name`) and
     /// returns its visibility, owner, and active non-blocked collaborators for
-    /// `prusik-ssh-gateway` offered-key authentication.
+    /// `prusik ssh-gateway` offered-key authentication.
     pub(crate) async fn handle_ssh_repo_access(&self, req: &CoreRequest) -> CoreResponse {
         let Some(secret) = self.ssh_gateway_secret() else {
             return CoreResponse::wire_error(&WireError::not_found(

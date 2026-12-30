@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! Comprehensive real-`git` CLI end-to-end integration test suite against the
-//! full `prusik` Milestone 1 stack (`prusik-server` SQLite + LocalFS +
+//! full `prusik` Milestone 1 stack (`prusik` SQLite + LocalFS +
 //! Axum HTTP/WS + `prusik-core` + `prusik-git` + `prusik-reads` +
 //! `prusik-social` + `prusik-lfs`).
 
@@ -11,11 +11,11 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::{StatusCode, header};
+use prusik::{NativeKnot, ObjectStoreAdapter, router as native_router};
 use prusik_atproto::{K256Signer, mint_service_jwt};
 use prusik_atrepo::{Ipld, decode_car, decode_frame};
 use prusik_core::KnotConfig;
 use prusik_ports::{FirehoseHub, GitMetaReader, HttpClient};
-use prusik_server::{NativeKnot, ObjectStoreAdapter, router as native_router};
 use prusik_testutil::MockHttpClient;
 use prusik_types::{
     AccountDid, AdmissionPolicy, ObjectFormat, RepoDid, Sha256Digest, lowercase_hex,

@@ -1981,3 +1981,575 @@ fn tangled_interop_knot_wide_monotonic_lease_version_across_multiple_repos() {
         assert!(v_b2 > v_b1);
     });
 }
+
+#[test]
+fn list_spaces_monotonic_version_on_empty_absent_deleted_and_delete_order_and_refresh_throttle() {
+    block_on(async {
+        let mirror_did = ServiceDid::new("did:web:mirror.tangled.network").unwrap();
+        let mirror_acc = AccountDid::from(&mirror_did);
+        let mirror_signer = K256Signer::from_slice(&[73u8; 32]).unwrap();
+
+        let h = Harness::with_config(|cfg| {
+            cfg.trusted_indexers = vec![mirror_did.clone()];
+        });
+        h.http.register_did_doc(
+            mirror_did.as_str(),
+            serde_json::to_vec(&json!({
+                "id": mirror_did.as_str(),
+                "verificationMethod": [{
+                    "id": format!("{}#atproto", mirror_did.as_str()),
+                    "type": "Multikey",
+                    "controller": mirror_did.as_str(),
+                    "publicKeyMultibase": mirror_signer.multikey(),
+                }],
+                "service": [{
+                    "id": "#tangled_indexer",
+                    "type": "TangledIndexer",
+                    "serviceEndpoint": "https://mirror.tangled.network",
+                }]
+            }))
+            .unwrap(),
+        );
+
+        let lease_notices = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let delete_notices = Arc::new(Mutex::new(Vec::<(Value, bool)>::new()));
+        let ln_clone = Arc::clone(&lease_notices);
+        let dn_clone = Arc::clone(&delete_notices);
+        let registry_clone = Arc::clone(&h.registry);
+        let meta_clone = Arc::clone(&h.meta);
+        h.http.set_custom(move |req| {
+            if req.url.path() == "/xrpc/org.tangled.space.confirmNotify" {
+                let body: Value = serde_json::from_slice(req.body.as_ref().unwrap()).unwrap();
+                return Some(Ok(HttpResponse {
+                    status: StatusCode::OK,
+                    headers: HeaderMap::new(),
+                    body: Bytes::from(
+                        serde_json::to_vec(&json!({
+                            "challenge": body["challenge"].as_str().unwrap(),
+                        }))
+                        .unwrap(),
+                    ),
+                }));
+            }
+            if req.url.path() == "/xrpc/org.tangled.knot.notifyLeaseChanged" {
+                let body: Value = serde_json::from_slice(req.body.as_ref().unwrap()).unwrap();
+                ln_clone.lock().unwrap().push(body);
+                return Some(Ok(HttpResponse {
+                    status: StatusCode::OK,
+                    headers: HeaderMap::new(),
+                    body: Bytes::from_static(b"{}"),
+                }));
+            }
+            if req.url.path() == "/xrpc/org.tangled.space.notifySpaceDeleted" {
+                let body: Value = serde_json::from_slice(req.body.as_ref().unwrap()).unwrap();
+                let deleted_did = RepoDid::new(body["space"].as_str().unwrap()).unwrap();
+                // Verify the repo is ALREADY removed from both meta and
+                // registry when `notifySpaceDeleted` is dispatched (no
+                // delete-before-webhook race).
+                let already_deleted = !registry_clone
+                    .repos
+                    .lock()
+                    .unwrap()
+                    .contains_key(&deleted_did)
+                    && !meta_clone.repos.lock().unwrap().contains_key(&deleted_did);
+                dn_clone.lock().unwrap().push((body, already_deleted));
+                return Some(Ok(HttpResponse {
+                    status: StatusCode::OK,
+                    headers: HeaderMap::new(),
+                    body: Bytes::from_static(b"{}"),
+                }));
+            }
+            None
+        });
+
+        // 1. Empty knot (no repos at all): full and targeted listSpaces MUST
+        //    return wall-clock version >= now_unix_micros, never 0.
+        let ls_empty_tok = h.jwt(
+            &mirror_signer,
+            &mirror_acc,
+            h.service.knot_id().as_str(),
+            "org.tangled.space.listSpaces",
+            "absent-ls-empty",
+        );
+        let ls_empty = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.space.listSpaces")
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {ls_empty_tok}")),
+            )
+            .await;
+        assert_eq!(ls_empty.status, StatusCode::OK);
+        let empty_val: Value = serde_json::from_slice(body_bytes(&ls_empty)).unwrap();
+        assert!(empty_val["spaces"].as_array().unwrap().is_empty());
+        assert!(
+            empty_val["version"].as_u64().unwrap() >= h.clock.now_unix_micros(),
+            "empty listSpaces must never return version 0"
+        );
+
+        let absent_did = "did:plc:absentrepo000000000000001";
+        let ls_absent_tok = h.jwt(
+            &mirror_signer,
+            &mirror_acc,
+            h.service.knot_id().as_str(),
+            "org.tangled.space.listSpaces",
+            "absent-ls-targeted",
+        );
+        let ls_absent = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.space.listSpaces")
+                    .with_query(format!("spaces={absent_did}"))
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {ls_absent_tok}")),
+            )
+            .await;
+        assert_eq!(ls_absent.status, StatusCode::OK);
+        let absent_val: Value = serde_json::from_slice(body_bytes(&ls_absent)).unwrap();
+        assert!(absent_val["spaces"].as_array().unwrap().is_empty());
+        assert!(
+            absent_val["version"].as_u64().unwrap() >= h.clock.now_unix_micros(),
+            "targeted listSpaces for missing repo must never return version 0"
+        );
+
+        // 2. Register notify endpoint, create private repo, grant lease.
+        let notify_token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([9u8; 24]);
+        let reg_tok = h.jwt(
+            &mirror_signer,
+            &mirror_acc,
+            h.service.knot_id().as_str(),
+            "org.tangled.space.registerNotify",
+            "absent-rn-1",
+        );
+        assert_eq!(
+            h.service
+                .handle_http(
+                    CoreRequest::post(
+                        "/xrpc/org.tangled.space.registerNotify",
+                        serde_json::to_vec(&json!({
+                            "endpoint": "https://mirror.tangled.network",
+                            "token": notify_token,
+                        }))
+                        .unwrap(),
+                    )
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {reg_tok}")),
+                )
+                .await
+                .status,
+            StatusCode::OK
+        );
+
+        let priv_did_str = h.create_repo("ephemeral-priv", true, "absent-cr-1").await;
+        let priv_did = RepoDid::new(&priv_did_str).unwrap();
+
+        let rl1_tok = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            &priv_did_str,
+            "org.tangled.space.refreshLease",
+            "absent-rl-1",
+        );
+        assert_eq!(
+            h.service
+                .handle_http(
+                    CoreRequest::post(
+                        "/xrpc/org.tangled.space.refreshLease",
+                        serde_json::to_vec(&json!({ "repo": priv_did_str })).unwrap(),
+                    )
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {rl1_tok}")),
+                )
+                .await
+                .status,
+            StatusCode::OK
+        );
+        let lease_after_first = h.meta.list_leases(&priv_did).await.unwrap();
+        assert_eq!(lease_after_first.len(), 1);
+        let v_first = lease_after_first[0].lease_version;
+        let exp_first = lease_after_first[0].expires_at;
+        assert_eq!(lease_notices.lock().unwrap().len(), 1);
+
+        // 3. Immediate duplicate refreshLease within 1 hour is throttled (keeps
+        //    existing lease without churning lease_version or re-firing
+        //    notifyLeaseChanged).
+        h.clock.advance_secs(60);
+        let rl2_tok = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            &priv_did_str,
+            "org.tangled.space.refreshLease",
+            "absent-rl-2",
+        );
+        let rl2 = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    "/xrpc/org.tangled.space.refreshLease",
+                    serde_json::to_vec(&json!({ "repo": priv_did_str })).unwrap(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {rl2_tok}")),
+            )
+            .await;
+        assert_eq!(rl2.status, StatusCode::OK);
+        let lease_after_dup = h.meta.list_leases(&priv_did).await.unwrap();
+        assert_eq!(lease_after_dup[0].lease_version, v_first);
+        assert_eq!(lease_after_dup[0].expires_at, exp_first);
+        assert_eq!(lease_notices.lock().unwrap().len(), 1);
+
+        // After 1 hour elapses, refreshLease renews expires_at & lease_version.
+        h.clock.advance_secs(3_600);
+        let rl3_tok = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            &priv_did_str,
+            "org.tangled.space.refreshLease",
+            "absent-rl-3",
+        );
+        assert_eq!(
+            h.service
+                .handle_http(
+                    CoreRequest::post(
+                        "/xrpc/org.tangled.space.refreshLease",
+                        serde_json::to_vec(&json!({ "repo": priv_did_str })).unwrap(),
+                    )
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {rl3_tok}")),
+                )
+                .await
+                .status,
+            StatusCode::OK
+        );
+        let lease_after_hour = h.meta.list_leases(&priv_did).await.unwrap();
+        assert!(lease_after_hour[0].lease_version > v_first);
+        assert!(lease_after_hour[0].expires_at > exp_first);
+
+        // 4. deleteRepo deletes the repo BEFORE delivering notifySpaceDeleted,
+        //    and immediate listSpaces?spaces=<deleted> returns spaces: [] with
+        //    monotonic version >= notice.version (never 0!).
+        let del_tok = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            &priv_did_str,
+            "org.tangled.repo.deleteRepo",
+            "absent-del-1",
+        );
+        let del_resp = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    "/xrpc/org.tangled.repo.deleteRepo",
+                    serde_json::to_vec(&json!({ "repo": priv_did_str })).unwrap(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {del_tok}")),
+            )
+            .await;
+        assert_eq!(del_resp.status, StatusCode::OK, "body: {:?}", del_resp.body);
+
+        let delete_notice_version = {
+            let notices = delete_notices.lock().unwrap();
+            assert_eq!(notices.len(), 1);
+            assert!(
+                notices[0].1,
+                "repo must be deleted from registry BEFORE notifySpaceDeleted fires"
+            );
+            let version = notices[0].0["version"].as_u64().unwrap();
+            assert!(version > lease_after_hour[0].lease_version);
+            version
+        };
+
+        let ls_del_tok = h.jwt(
+            &mirror_signer,
+            &mirror_acc,
+            h.service.knot_id().as_str(),
+            "org.tangled.space.listSpaces",
+            "absent-ls-after-del",
+        );
+        let ls_del = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.space.listSpaces")
+                    .with_query(format!("spaces={priv_did_str}"))
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {ls_del_tok}")),
+            )
+            .await;
+        assert_eq!(ls_del.status, StatusCode::OK);
+        let del_val: Value = serde_json::from_slice(body_bytes(&ls_del)).unwrap();
+        assert!(del_val["spaces"].as_array().unwrap().is_empty());
+        assert!(
+            del_val["version"].as_u64().unwrap() >= delete_notice_version,
+            "post-delete targeted listSpaces version ({}) must be >= delete notice version ({delete_notice_version})",
+            del_val["version"]
+        );
+    });
+}
+
+#[test]
+fn private_repo_sync_get_repo_car_matches_bobbin_invariants() {
+    use std::collections::{BTreeMap, HashMap, HashSet};
+
+    use sha2::Digest as _;
+
+    fn verify_bobbin_car(
+        car_bytes: &[u8],
+        expected_repo: &str,
+    ) -> (String, BTreeMap<String, Value>) {
+        enum Walk {
+            Node(cid::Cid),
+            Leaf(String, cid::Cid),
+        }
+
+        let decoded = prusik_atrepo::decode_car(car_bytes).expect("valid CAR v1");
+        assert_eq!(decoded.roots.len(), 1, "CAR must have exactly one root");
+        let root = decoded.roots[0];
+
+        // Verify every single block CID hash (SHA-256) and DAG-CBOR codec
+        // (0x71).
+        let mut blocks = HashMap::with_capacity(decoded.blocks.len());
+        for (cid, raw) in &decoded.blocks {
+            assert_eq!(cid.codec(), 0x71, "block {cid} must be DAG-CBOR");
+            assert_eq!(cid.hash().code(), 0x12, "block {cid} must use SHA-256");
+            assert_eq!(
+                cid.hash().digest(),
+                sha2::Sha256::digest(raw).as_slice(),
+                "block {cid} hash mismatch"
+            );
+            blocks.insert(*cid, raw.as_slice());
+        }
+
+        // Verify ATProto v3 commit root.
+        let root_raw = blocks.get(&root).expect("commit block present");
+        let prusik_atrepo::Ipld::Map(commit) = decode_cbor(root_raw).expect("commit DAG-CBOR")
+        else {
+            panic!("commit must be a map");
+        };
+        assert_eq!(
+            commit.get("version"),
+            Some(&prusik_atrepo::Ipld::Integer(3))
+        );
+        assert_eq!(
+            commit.get("did"),
+            Some(&prusik_atrepo::Ipld::String(expected_repo.to_owned()))
+        );
+        let Some(prusik_atrepo::Ipld::String(rev)) = commit.get("rev") else {
+            panic!("commit missing rev");
+        };
+        Tid::new(rev).expect("commit rev must be valid TID");
+        let Some(prusik_atrepo::Ipld::Link(data_cid)) = commit.get("data") else {
+            panic!("commit missing data CID");
+        };
+
+        // Walk MST exactly like bobbin's `Car::leaves`: strictly increasing
+        // keys, no repeated nodes, valid UTF-8 suffixes and char-boundary
+        // prefixes.
+        let mut stack = vec![Walk::Node(*data_cid)];
+        let mut visited = HashSet::new();
+        let mut last_key = String::new();
+        let mut records = BTreeMap::new();
+
+        while let Some(item) = stack.pop() {
+            match item {
+                Walk::Node(node_cid) => {
+                    assert!(visited.insert(node_cid), "repeated MST node {node_cid}");
+                    let raw = blocks.get(&node_cid).expect("MST node present");
+                    let prusik_atrepo::Ipld::Map(node) = decode_cbor(raw).expect("MST node CBOR")
+                    else {
+                        panic!("MST node must be map");
+                    };
+                    let start = stack.len();
+                    if let Some(prusik_atrepo::Ipld::Link(left)) = node.get("l") {
+                        stack.push(Walk::Node(*left));
+                    }
+                    let Some(prusik_atrepo::Ipld::List(entries)) = node.get("e") else {
+                        panic!("MST node missing entries list `e`");
+                    };
+                    let mut key = String::new();
+                    for entry in entries {
+                        let prusik_atrepo::Ipld::Map(fields) = entry else {
+                            panic!("MST entry must be map");
+                        };
+                        let Some(prusik_atrepo::Ipld::Integer(prefix)) = fields.get("p") else {
+                            panic!("MST entry missing prefix `p`");
+                        };
+                        let prefix = usize::try_from(*prefix).unwrap();
+                        let Some(prusik_atrepo::Ipld::Bytes(suffix)) = fields.get("k") else {
+                            panic!("MST entry missing bytes suffix `k`");
+                        };
+                        let suffix = std::str::from_utf8(suffix).expect("UTF-8 key suffix");
+                        assert!(key.is_char_boundary(prefix), "invalid MST prefix boundary");
+                        key.truncate(prefix);
+                        key.push_str(suffix);
+                        let Some(prusik_atrepo::Ipld::Link(val_cid)) = fields.get("v") else {
+                            panic!("MST entry missing value CID `v`");
+                        };
+                        stack.push(Walk::Leaf(key.clone(), *val_cid));
+                        if let Some(prusik_atrepo::Ipld::Link(right)) = fields.get("t") {
+                            stack.push(Walk::Node(*right));
+                        }
+                    }
+                    stack[start..].reverse();
+                }
+                Walk::Leaf(key, val_cid) => {
+                    assert!(
+                        key > last_key,
+                        "MST keys must strictly increase ({key} <= {last_key})"
+                    );
+                    assert!(key.contains('/'), "MST key must be collection/rkey");
+                    let raw = blocks.get(&val_cid).expect("record block present");
+                    let ipld = decode_cbor(raw).expect("record DAG-CBOR");
+                    records.insert(key.clone(), prusik_atrepo::ipld_to_json(&ipld));
+                    last_key = key;
+                }
+            }
+        }
+
+        (rev.clone(), records)
+    }
+
+    block_on(async {
+        let mirror_did = ServiceDid::new("did:web:mirror.tangled.network").unwrap();
+        let mirror_acc = AccountDid::from(&mirror_did);
+        let mirror_signer = K256Signer::from_slice(&[74u8; 32]).unwrap();
+
+        let h = Harness::with_config(|cfg| {
+            cfg.trusted_indexers = vec![mirror_did.clone()];
+        });
+        h.http.register_did_doc(
+            mirror_did.as_str(),
+            serde_json::to_vec(&json!({
+                "id": mirror_did.as_str(),
+                "verificationMethod": [{
+                    "id": format!("{}#atproto", mirror_did.as_str()),
+                    "type": "Multikey",
+                    "controller": mirror_did.as_str(),
+                    "publicKeyMultibase": mirror_signer.multikey(),
+                }],
+                "service": [{
+                    "id": "#tangled_indexer",
+                    "type": "TangledIndexer",
+                    "serviceEndpoint": "https://mirror.tangled.network",
+                }]
+            }))
+            .unwrap(),
+        );
+
+        let priv_did = h.create_repo("bobbin-car-priv", true, "bcar-cr-1").await;
+
+        let rl_tok = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            &priv_did,
+            "org.tangled.space.refreshLease",
+            "bcar-rl-1",
+        );
+        assert_eq!(
+            h.service
+                .handle_http(
+                    CoreRequest::post(
+                        "/xrpc/org.tangled.space.refreshLease",
+                        serde_json::to_vec(&json!({ "repo": priv_did })).unwrap(),
+                    )
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {rl_tok}")),
+                )
+                .await
+                .status,
+            StatusCode::OK
+        );
+
+        // 1. Snapshot immediately after createRepo(private=true)
+        let get_tok_1 = h.jwt(
+            &mirror_signer,
+            &mirror_acc,
+            &priv_did,
+            "com.atproto.sync.getRepo",
+            "bcar-get-1",
+        );
+        let resp1 = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/com.atproto.sync.getRepo")
+                    .with_query(format!("did={priv_did}"))
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {get_tok_1}")),
+            )
+            .await;
+        assert_eq!(resp1.status, StatusCode::OK);
+        let (rev1, recs1) = verify_bobbin_car(body_bytes(&resp1), &priv_did);
+        let manifest = recs1
+            .get("org.tangled.repo.manifest/self")
+            .expect("manifest/self present");
+        assert_eq!(manifest["$type"], "org.tangled.repo.manifest");
+        assert_eq!(manifest["declaration"]["name"], "bobbin-car-priv");
+        assert_eq!(manifest["declaration"]["owner"], h.alice.as_str());
+        assert_eq!(manifest["visibility"], "private");
+        assert_eq!(manifest["contributionPolicy"], "collaborators");
+        assert!(manifest["createdAt"].as_str().is_some());
+        assert!(recs1.contains_key(&format!(
+            "org.tangled.space.indexer.allow/{}",
+            mirror_did.as_str()
+        )));
+        assert!(recs1.contains_key("org.tangled.space.indexer.blocks/self"));
+
+        // 2. Push commits and re-verify CAR snapshot includes
+        //    org.tangled.git.refs/self
+        let (_c1, c2, pack) = build_two_commit_pack(ObjectFormat::Sha1);
+        let mut push_body = Vec::new();
+        write_str(
+            &mut push_body,
+            &format!(
+                "{} {} refs/heads/main\0report-status\n",
+                Oid::null_sha1(),
+                c2
+            ),
+        )
+        .unwrap();
+        write_flush(&mut push_body);
+        push_body.extend_from_slice(&pack);
+        let push_tok = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            &priv_did,
+            "org.tangled.git.receivePack",
+            "bcar-push-1",
+        );
+        assert_eq!(
+            h.service
+                .handle_http(
+                    CoreRequest::post(format!("/{priv_did}/git-receive-pack"), push_body)
+                        .with_header(header::AUTHORIZATION, &format!("Bearer {push_tok}")),
+                )
+                .await
+                .status,
+            StatusCode::OK
+        );
+
+        let get_tok_2 = h.jwt(
+            &mirror_signer,
+            &mirror_acc,
+            &priv_did,
+            "com.atproto.sync.getRepo",
+            "bcar-get-2",
+        );
+        let resp2 = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/com.atproto.sync.getRepo")
+                    .with_query(format!("did={priv_did}"))
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {get_tok_2}")),
+            )
+            .await;
+        assert_eq!(resp2.status, StatusCode::OK);
+        let (rev2, recs2) = verify_bobbin_car(body_bytes(&resp2), &priv_did);
+        assert!(rev2 > rev1, "commit rev must advance after push");
+        let refs = recs2
+            .get("org.tangled.git.refs/self")
+            .expect("git.refs/self present after push");
+        assert_eq!(refs["$type"], "org.tangled.git.refs");
+        assert_eq!(refs["defaultBranch"], "main");
+        let refs_b64 = refs["refs"]["$bytes"]
+            .as_str()
+            .expect("git.refs `refs` field must be DAG-CBOR bytes");
+        let refs_raw = base64::engine::general_purpose::STANDARD_NO_PAD
+            .decode(refs_b64)
+            .expect("valid base64 $bytes");
+        let refs_text = std::str::from_utf8(&refs_raw).expect("UTF-8 show-ref text");
+        assert!(
+            refs_text.contains(&format!("{} refs/heads/main", c2.to_hex())),
+            "expected main ref in git.refs, got: {refs_text:?}"
+        );
+    });
+}

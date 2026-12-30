@@ -2684,6 +2684,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "prusik"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "clap",
+ "flate2",
+ "futures",
+ "getrandom 0.4.4",
+ "http",
+ "object_store",
+ "prusik-atproto",
+ "prusik-atrepo",
+ "prusik-core",
+ "prusik-git",
+ "prusik-ports",
+ "prusik-ssh",
+ "prusik-testutil",
+ "prusik-types",
+ "reqwest 0.13.5",
+ "rusqlite",
+ "russh",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
 name = "prusik-atproto"
 version = "0.1.0"
 dependencies = [
@@ -2834,40 +2871,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "prusik-server"
-version = "0.1.0"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "bytes",
- "clap",
- "flate2",
- "futures",
- "getrandom 0.4.4",
- "http",
- "object_store",
- "prusik-atproto",
- "prusik-atrepo",
- "prusik-core",
- "prusik-git",
- "prusik-ports",
- "prusik-ssh",
- "prusik-testutil",
- "prusik-types",
- "reqwest 0.13.5",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "url",
-]
-
-[[package]]
 name = "prusik-social"
 version = "0.1.0"
 dependencies = [
@@ -2915,38 +2918,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "url",
-]
-
-[[package]]
-name = "prusik-ssh-gateway"
-version = "0.1.0"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "bytes",
- "clap",
- "futures",
- "http",
- "prusik-atproto",
- "prusik-atrepo",
- "prusik-core",
- "prusik-git",
- "prusik-ports",
- "prusik-server",
- "prusik-ssh",
- "prusik-testutil",
- "prusik-types",
- "reqwest 0.13.5",
- "russh",
- "serde_json",
- "sha2 0.11.3",
- "tempfile",
- "tokio",
- "tokio-tungstenite",
- "tower-http",
- "tracing",
- "tracing-subscriber",
  "url",
 ]
 

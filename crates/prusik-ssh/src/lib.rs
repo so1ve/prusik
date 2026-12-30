@@ -2,8 +2,8 @@
 //! Tangled 1.0 SSH transport, lazy ATProto PDS public-key authentication,
 //! Git Smart HTTP wire bridge, and pure SSH `git-lfs-transfer` v1 server.
 //!
-//! Shared identically by both embedded `prusik-server`
-//! ([`InProcessSshBackend`]) and standalone stateless `prusik-ssh-gateway`
+//! Shared identically by both embedded `prusik serve --ssh-listen`
+//! ([`InProcessSshBackend`]) and standalone stateless `prusik ssh-gateway`
 //! ([`HttpSshBackend`]).
 //!
 //! This crate is native-only and is never referenced by `prusik-wasm` or the

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
-//! Native Tangled 1.0 Knot server library (`prusik-server`): `prusik-ports`
-//! adapter implementations and Axum HTTP/WebSocket hosting:
+//! Native Tangled 1.0 Knot server, compute-offload node, SSH gateway, and
+//! administration library (`prusik`):
 //! - [`ObjectStoreAdapter`] over Apache `object_store` (InMemory, LocalFS,
 //!   S3/R2)
 //! - [`SqliteRepoMetaStore`] (per-repo SQLite databases with strict
@@ -10,24 +10,32 @@
 //!   hub)
 //! - [`ReqwestHttpClient`], [`SystemClock`], [`OsEntropy`]
 //! - [`compute::client`] (`HttpComputeOffload`) and [`compute::server`]
-//!   (`ComputeServerState`, `compute_router`)
+//!   (`ComputeServerState`, `compute_router`, `compute_service_router`,
+//!   `serve_compute`)
 //! - [`http::server`] (`NativeKnot`, `router`, `serve`, `subscribeRepos`
 //!   WebSocket streaming)
+//! - [`http_proxy`] (`proxy_router`, `serve_http_proxy`) and [`ssh_gateway`]
+//!   (`SshGatewayArgs`, `run`)
+//! - [`admin`] (`AdminArgs`, `run`)
 
+pub mod admin;
 pub mod compute;
 pub mod http;
+pub mod http_proxy;
 pub mod runtime;
+pub mod ssh_gateway;
 pub mod storage;
 
 pub use self::compute::{
     ComputeServerState, DEFAULT_COMPUTE_INLINE_PACK_THRESHOLD_BYTES, HttpComputeOffload,
-    compute_only_router, compute_router, serve_compute_only,
+    compute_router, compute_service_router, serve_compute,
 };
 pub use self::http::{
     DEFAULT_COMPACTION_SWEEP_INTERVAL, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_CONCURRENT_REQUESTS,
     DEFAULT_OUTBOX_FLUSH_INTERVAL, DEFAULT_REQUEST_TIMEOUT, DEFAULT_XRPC_MAX_BODY_BYTES,
     NativeKnot, SqliteFirehoseHub, router, router_with_shutdown, serve, serve_with_outbox_interval,
 };
+pub use self::http_proxy::{proxy_router, serve_http_proxy};
 pub use self::runtime::{HttpLimits, OsEntropy, ReqwestHttpClient, SystemClock, is_blocked_ip};
 pub use self::storage::{
     DEFAULT_MAX_OPEN_REPOS, ObjectStoreAdapter, S3Config, SqliteRegistryStore, SqliteRepoMetaStore,

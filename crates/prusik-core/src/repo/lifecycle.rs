@@ -575,9 +575,11 @@ impl KnotService {
             .ok()
             .flatten()
             .map(|h| h.head.rev);
-        if hosted.visibility == Visibility::Private {
-            self.notify_space_deleted(&hosted.did).await;
-        }
+        let active_space_leases = if hosted.visibility == Visibility::Private {
+            self.snapshot_active_space_leases(&hosted.did).await
+        } else {
+            Vec::new()
+        };
         match self.meta.delete_repo(&hosted.did).await {
             Ok(()) | Err(PortError::NotFound(_)) => {}
             Err(err) => return Err(CoreError::from(err)),
@@ -596,7 +598,10 @@ impl KnotService {
         }
         self.registry.delete_repo(&hosted.did).await?;
 
-        if hosted.visibility == Visibility::Public {
+        if hosted.visibility == Visibility::Private {
+            self.deliver_space_deleted_notices(&hosted.did, active_space_leases)
+                .await;
+        } else {
             let time = self.now_rfc3339();
             let rev = self.next_tid_after(prev_rev);
             self.deliver_public_frame_best_effort(

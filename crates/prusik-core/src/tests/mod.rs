@@ -42,7 +42,7 @@ fn knot_settings_defaults_to_sha1_and_resolves_runtime_profiles() {
         "hostname": "knot.example.com",
         "service_url": "https://knot.example.com",
         "runtime_profile": "wasm",
-        "legacy_admin_secret": "top-secret-password",
+        "admin_secret": "top-secret-password",
         "ssh_gateway_secret": "top-secret-ssh-gateway"
     })
     .to_string();
@@ -63,6 +63,10 @@ fn knot_settings_defaults_to_sha1_and_resolves_runtime_profiles() {
     assert_eq!(
         wasm_settings.read_budgets.max_archive_bytes,
         32 * 1024 * 1024
+    );
+    assert_eq!(
+        wasm_settings.admin_secret.as_deref(),
+        Some("top-secret-password")
     );
     assert_eq!(
         wasm_settings.ssh_gateway_secret.as_deref(),

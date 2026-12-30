@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 //! Comprehensive end-to-end integration tests for Milestone 4 Wave 2:
-//! - `InProcessSshBackend` (embedded `prusik-server --ssh-listen`)
-//! - `HttpSshBackend` (stateless `prusik-ssh-gateway` -> live Axum
-//!   `prusik-server`)
+//! - `InProcessSshBackend` (embedded `prusik serve --ssh-listen`)
+//! - `HttpSshBackend` (stateless `prusik ssh-gateway` -> live Axum `prusik
+//!   serve`)
 //! - `git-receive-pack` (streaming pack, pure branch delete, empty no-op push)
 //! - `git-upload-pack` protocol v2 (`GIT_PROTOCOL=version=2`) and stateful
 //!   v0/v1
@@ -26,6 +26,8 @@ use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use http::{StatusCode, Version, header};
+use prusik::http_proxy::serve_http_proxy;
+use prusik::{NativeKnot, ObjectStoreAdapter, serve as serve_axum};
 use prusik_atproto::{K256Signer, mint_service_jwt};
 use prusik_atrepo::{Ipld, decode_frame, identity_frame};
 use prusik_core::KnotConfig;
@@ -34,12 +36,10 @@ use prusik_git::{
     write_line_truncated, write_str,
 };
 use prusik_ports::{FirehoseHub, HttpClient};
-use prusik_server::{NativeKnot, ObjectStoreAdapter, serve as serve_axum};
 use prusik_ssh::{
     HttpSshBackend, InProcessSshBackend, SshBackend, SshServerConfig, SystemClock, TrustedProxies,
     generate_ed25519_key, serve as serve_ssh,
 };
-use prusik_ssh_gateway::http_proxy::serve_http_proxy;
 use prusik_testutil::git_fixtures::{build_receive_pack_body, build_two_commit_pack};
 use prusik_testutil::{MockHttpClient, ok_json_response};
 use prusik_types::{AccountDid, AdmissionPolicy, ObjectFormat, Oid, RepoDid, Tid, lowercase_hex};
@@ -252,7 +252,7 @@ impl SshE2eHarness {
         config.admission = AdmissionPolicy::Open;
         config.admins = vec![alice.clone()];
         // Intentionally leave `ssh_gateway_secret` unset in `InProcess` mode to
-        // verify embedded `prusik-server --ssh-listen` needs no gateway secret!
+        // verify embedded `prusik serve --ssh-listen` needs no gateway secret!
         if kind == BackendKind::HttpGateway {
             config.ssh_gateway_secret = Some(TEST_GATEWAY_SECRET.to_owned());
         }
@@ -2101,4 +2101,27 @@ async fn lfs_transfer_routes_presigned_urls_directly_without_leaking_gateway_aut
         "Authorization must never leak to presigned R2 URL"
     );
     assert_eq!(calls[1].custom_header.as_deref(), Some("yes"));
+}
+
+#[test]
+fn prusik_ssh_gateway_binary_requires_upstream_and_secret() {
+    let missing = Command::new(env!("CARGO_BIN_EXE_prusik"))
+        .arg("ssh-gateway")
+        .env_remove("PRUSIK_UPSTREAM_URL")
+        .env_remove("PRUSIK_SSH_GATEWAY_SECRET")
+        .output()
+        .unwrap();
+    assert!(
+        !missing.status.success(),
+        "prusik ssh-gateway must fail when --upstream-url / --ssh-gateway-secret are missing"
+    );
+
+    let help = Command::new(env!("CARGO_BIN_EXE_prusik"))
+        .args(["ssh-gateway", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(stdout.contains("--ssh-listen"));
+    assert!(stdout.contains("--http-proxy-listen"));
 }

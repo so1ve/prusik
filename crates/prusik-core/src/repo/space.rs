@@ -49,6 +49,9 @@ pub const DEFAULT_LEASE_TTL_SECS: u64 = 3 * 24 * 60 * 60;
 pub const MIN_LEASE_TTL_SECS: u64 = 24 * 60 * 60;
 /// Maximum allowed lease TTL: 30 days.
 pub const MAX_LEASE_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+/// Minimum elapsed seconds before an active lease with unchanged TTL is
+/// rewritten on `refreshLease` (matches `knot2`'s 1-hour renewal throttle).
+const LEASE_RENEW_AFTER_SECS: i64 = 3_600;
 /// Maximum registered notify endpoints per indexer service.
 const MAX_NOTIFY_ENDPOINTS_PER_INDEXER: usize = 16;
 /// Maximum inline payload size (64 KiB) before degrading to bare write notices.
@@ -382,28 +385,70 @@ impl KnotService {
         let now = self.now_unix_seconds();
         let caller_service = ServiceDid::from(&auth.issuer);
         let is_indexer = self.is_listed_indexer(&caller_service).await?;
-        let all_repos = self.list_all_hosted_repos().await?;
 
-        let (selected, cursor, limit) = match &selection {
-            SpacesSelection::Page { limit, cursor } => (None, cursor.as_ref(), *limit),
-            SpacesSelection::Targeted(set) => (Some(set), None, TARGET_SPACES_MAX),
+        let (repos, cursor, limit, is_targeted) = match &selection {
+            SpacesSelection::Page { limit, cursor } => (
+                self.list_all_hosted_repos().await?,
+                cursor.as_ref(),
+                *limit,
+                false,
+            ),
+            SpacesSelection::Targeted(set) => {
+                let fetched = futures::future::try_join_all(
+                    set.iter().map(|did| self.registry.get_repo(did)),
+                )
+                .await?;
+                (
+                    fetched.into_iter().flatten().collect(),
+                    None,
+                    TARGET_SPACES_MAX,
+                    true,
+                )
+            }
         };
 
-        let mut candidates: BTreeMap<RepoDid, Option<UnixSeconds>> = BTreeMap::new();
+        let private_repos: Vec<HostedRepo> = repos
+            .into_iter()
+            .filter(|repo| {
+                repo.visibility == Visibility::Private && cursor.is_none_or(|c| &repo.did > c)
+            })
+            .collect();
+
+        let mut candidates: BTreeMap<RepoDid, (Option<UnixSeconds>, Option<Option<String>>)> =
+            BTreeMap::new();
         let mut max_version = 0u64;
 
-        for repo in all_repos {
-            if repo.visibility != Visibility::Private {
-                continue;
-            }
-            if let Some(target_set) = selected
-                && !target_set.contains(&repo.did)
-            {
-                continue;
-            }
+        if is_indexer {
+            let caller_service_ref = &caller_service;
+            let checks =
+                futures::future::try_join_all(private_repos.iter().map(|repo| async move {
+                    let (leases, allowed, prefetched_rev) = futures::try_join!(
+                        self.list_repo_leases_or_empty(&repo.did),
+                        self.is_indexer_allowed_on_repo_for_method(
+                            &repo.did,
+                            caller_service_ref,
+                            Some(LIST_SPACES_NSID),
+                        ),
+                        async {
+                            if is_targeted {
+                                Ok::<_, CoreError>(Some(
+                                    self.meta
+                                        .head(&repo.did)
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                        .map(|h| h.head.rev.as_str().to_owned()),
+                                ))
+                            } else {
+                                Ok(None)
+                            }
+                        },
+                    )?;
+                    Ok::<_, CoreError>((repo, leases, allowed, prefetched_rev))
+                }))
+                .await?;
 
-            if is_indexer {
-                let leases = self.list_repo_leases_or_empty(&repo.did).await?;
+            for (repo, leases, allowed, prefetched_rev) in checks {
                 let mut has_expired = false;
                 for lease in leases {
                     if lease.lease_version > max_version {
@@ -411,51 +456,76 @@ impl KnotService {
                     }
                     if lease.expires_at <= now {
                         has_expired = true;
-                    } else if lease.indexer == caller_service
-                        && self
-                            .is_indexer_allowed_on_repo_for_method(
-                                &repo.did,
-                                &caller_service,
-                                Some(LIST_SPACES_NSID),
-                            )
-                            .await?
-                    {
-                        candidates.insert(repo.did.clone(), Some(lease.expires_at));
+                    } else if lease.indexer == caller_service && allowed {
+                        candidates.insert(
+                            repo.did.clone(),
+                            (Some(lease.expires_at), prefetched_rev.clone()),
+                        );
                     }
                 }
                 if has_expired {
                     self.prune_expired_leases_best_effort(&repo.did, now).await;
                 }
-            } else if self
-                .can_read_repo_as_member(&repo, Some(&auth.issuer))
-                .await?
-            {
-                candidates.insert(repo.did.clone(), None);
+            }
+        } else {
+            let issuer = &auth.issuer;
+            let checks =
+                futures::future::try_join_all(private_repos.iter().map(|repo| async move {
+                    let (can_read, prefetched_rev) = futures::try_join!(
+                        self.can_read_repo_as_member(repo, Some(issuer)),
+                        async {
+                            if is_targeted {
+                                Ok::<_, CoreError>(Some(
+                                    self.meta
+                                        .head(&repo.did)
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                        .map(|h| h.head.rev.as_str().to_owned()),
+                                ))
+                            } else {
+                                Ok(None)
+                            }
+                        },
+                    )?;
+                    Ok::<_, CoreError>((repo, can_read, prefetched_rev))
+                }))
+                .await?;
+
+            for (repo, can_read, prefetched_rev) in checks {
+                if can_read {
+                    candidates.insert(repo.did.clone(), (None, prefetched_rev));
+                }
             }
         }
 
-        let filtered: Vec<(RepoDid, Option<UnixSeconds>)> = candidates
+        let filtered: Vec<(RepoDid, Option<UnixSeconds>, Option<Option<String>>)> = candidates
             .into_iter()
-            .filter(|(did, _)| cursor.is_none_or(|c| did > c))
+            .map(|(did, (expiry, rev))| (did, expiry, rev))
             .collect();
 
         let has_more = filtered.len() > limit;
-        let mut page_spaces = Vec::with_capacity(filtered.len().min(limit));
-        for (did, expiry) in filtered.into_iter().take(limit) {
-            let rev = self
-                .meta
-                .head(&did)
-                .await
-                .ok()
-                .flatten()
-                .map(|h| h.head.rev.as_str().to_owned());
-            page_spaces.push(SpaceView {
-                uri: did,
-                rev,
-                expires_at: expiry.map(|ts| prusik_reads::format_rfc3339(ts, 0)),
-                lease_seconds: expiry.map(|e| remaining_lease_seconds(e, now)),
-            });
-        }
+        let page_spaces = futures::future::join_all(filtered.into_iter().take(limit).map(
+            |(did, expiry, prefetched_rev)| async move {
+                let rev = match prefetched_rev {
+                    Some(rev) => rev,
+                    None => self
+                        .meta
+                        .head(&did)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|h| h.head.rev.as_str().to_owned()),
+                };
+                SpaceView {
+                    uri: did,
+                    rev,
+                    expires_at: expiry.map(|ts| prusik_reads::format_rfc3339(ts, 0)),
+                    lease_seconds: expiry.map(|e| remaining_lease_seconds(e, now)),
+                }
+            },
+        ))
+        .await;
 
         let next_cursor = if has_more {
             page_spaces.last().map(|s| s.uri.clone())
@@ -463,8 +533,20 @@ impl KnotService {
             None
         };
 
+        // Always anchor listed-indexer listing versions to the knot-wide
+        // monotonic wall-clock version so absent, deleted, expired, or
+        // post-reset listings never return `version: 0` (which indexers reject
+        // as `StaleListing`).
+        let version = is_indexer.then(|| {
+            let v = max_version
+                .max(self.last_lease_version.load(Ordering::SeqCst))
+                .max(self.clock.now_unix_micros());
+            self.last_lease_version.fetch_max(v, Ordering::SeqCst);
+            v
+        });
+
         let out = SpacesPage {
-            version: is_indexer.then_some(max_version),
+            version,
             spaces: page_spaces,
             cursor: next_cursor,
         };
@@ -687,10 +769,31 @@ impl KnotService {
 
         for (indexer, ttl_secs) in chosen {
             let clamped_ttl = ttl_secs.clamp(MIN_LEASE_TTL_SECS, MAX_LEASE_TTL_SECS);
-            let expires_at = now.saturating_add_secs(clamped_ttl as i64);
-            let was_active = existing
+            let active_existing = existing
                 .iter()
-                .any(|l| l.indexer == indexer && l.expires_at > now);
+                .find(|l| l.indexer == indexer && l.expires_at > now);
+
+            if let Some(current) = active_existing {
+                let prev_renewed_at = current
+                    .expires_at
+                    .get()
+                    .saturating_sub(current.lease_seconds as i64);
+                if current.lease_seconds == clamped_ttl
+                    && now.get() < prev_renewed_at.saturating_add(LEASE_RENEW_AFTER_SECS)
+                {
+                    self.last_lease_version
+                        .fetch_max(current.lease_version, Ordering::SeqCst);
+                    views.push(LeaseView {
+                        indexer: current.indexer.clone(),
+                        expires_at: prusik_reads::format_rfc3339(current.expires_at, 0),
+                        lease_seconds: remaining_lease_seconds(current.expires_at, now),
+                    });
+                    continue;
+                }
+            }
+
+            let expires_at = now.saturating_add_secs(clamped_ttl as i64);
+            let was_active = active_existing.is_some();
 
             let notify_url = match self.registry.list_notify_targets(Some(&indexer)).await {
                 Ok(targets) => targets.into_iter().next().map(|t| t.endpoint),
@@ -1081,31 +1184,43 @@ impl KnotService {
         }
     }
 
-    pub(crate) async fn notify_space_deleted(&self, repo: &RepoDid) {
+    pub(crate) async fn snapshot_active_space_leases(&self, repo: &RepoDid) -> Vec<SpaceLease> {
         let now = self.now_unix_seconds();
-        let leases = match self.list_repo_leases_or_empty(repo).await {
-            Ok(leases) => leases,
+        match self.list_repo_leases_or_empty(repo).await {
+            Ok(leases) => leases.into_iter().filter(|l| l.expires_at > now).collect(),
             Err(err) => {
                 tracing::warn!(
                     repo = %repo,
                     error = %err,
-                    "failed to list repo leases for notifySpaceDeleted"
+                    "failed to list repo leases before deleting private space"
                 );
-                return;
+                Vec::new()
             }
-        };
-        if leases.iter().any(|l| l.expires_at <= now) {
-            self.prune_expired_leases_best_effort(repo, now).await;
         }
-        for lease in leases.into_iter().filter(|l| l.expires_at > now) {
-            let version = self.next_lease_version(lease.lease_version);
-            let body = match serde_json::to_vec(&json!({
-                "space": repo.as_str(),
-                "version": version,
-            })) {
-                Ok(b) => Bytes::from(b),
-                Err(_) => continue,
-            };
+    }
+
+    pub(crate) async fn deliver_space_deleted_notices(
+        &self,
+        repo: &RepoDid,
+        active_leases: Vec<SpaceLease>,
+    ) {
+        if active_leases.is_empty() {
+            return;
+        }
+        let max_lease_version = active_leases
+            .iter()
+            .map(|l| l.lease_version)
+            .max()
+            .unwrap_or(0);
+        let version = self.next_lease_version(max_lease_version);
+        let Ok(body) = serde_json::to_vec(&json!({
+            "space": repo.as_str(),
+            "version": version,
+        })) else {
+            return;
+        };
+        let body = Bytes::from(body);
+        for lease in active_leases {
             let mut endpoints = self.notify_endpoints_for_service(&lease.indexer).await;
             if let Some(url) = lease.notify_url
                 && !endpoints.iter().any(|e| e == &url)

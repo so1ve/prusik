@@ -209,18 +209,18 @@ impl KnotService {
         Ok(())
     }
 
-    /// Verifies legacy HTTP Basic admin credentials (`Basic admin:<secret>`)
-    /// using constant-time secret comparison.
-    pub(crate) fn verify_legacy_admin_basic(&self, req: &CoreRequest) -> CoreResult<()> {
+    /// Verifies HTTP Basic admin credentials (`Basic admin:<secret>`) using
+    /// constant-time secret comparison.
+    pub(crate) fn verify_admin_basic(&self, req: &CoreRequest) -> CoreResult<()> {
         let Some(secret) = self
             .config
-            .legacy_admin_secret
+            .admin_secret
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
             return Err(CoreError::new(WireError::auth_required(
-                "legacy admin credentials are not enabled on this knot",
+                "admin secret credentials are not enabled on this knot",
             )));
         };
         let auth_hdr = req.header_str(&header::AUTHORIZATION).ok_or_else(|| {
@@ -237,7 +237,7 @@ impl KnotService {
         }
     }
 
-    /// Authenticates an admin caller via either legacy Basic (`admin:<secret>`)
+    /// Authenticates an admin caller via either HTTP Basic (`admin:<secret>`)
     /// or a SingleUse Bearer Service JWT from a configured knot administrator.
     pub(crate) async fn authenticate_admin_jwt_or_basic(
         &self,
@@ -250,7 +250,7 @@ impl KnotService {
                 .split_once(' ')
                 .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"))
         {
-            self.verify_legacy_admin_basic(req)?;
+            self.verify_admin_basic(req)?;
             if let Some(first) = self.config.admins.first() {
                 return Ok(first.clone());
             }
@@ -569,26 +569,52 @@ impl KnotService {
         actor: Option<&AccountDid>,
         lxm: Option<&str>,
     ) -> CoreResult<bool> {
-        if self.can_read_repo_as_member(repo, actor).await? {
+        if repo.visibility == Visibility::Public {
             return Ok(true);
         }
         let Some(actor) = actor else {
             return Ok(false);
         };
+        if self.is_admin(actor) {
+            return Ok(true);
+        }
         if self.is_account_blocked(actor).await? {
             return Ok(false);
         }
-        if lxm.is_some_and(|method| SPINDLE_READS.contains(&method))
-            && let Some(spindle) = self.repo_spindle(&repo.did).await?
+        if actor == &repo.owner {
+            return Ok(true);
+        }
+
+        let service = ServiceDid::from(actor);
+        let check_spindle = lxm.is_some_and(|method| SPINDLE_READS.contains(&method));
+
+        let (standing, spindle, indexer_allowed, active_lease) = futures::try_join!(
+            async {
+                self.meta
+                    .social_standing(&repo.did, actor)
+                    .await
+                    .map_err(CoreError::from)
+            },
+            async {
+                if check_spindle {
+                    self.repo_spindle(&repo.did).await
+                } else {
+                    Ok(None)
+                }
+            },
+            self.is_indexer_allowed_on_repo_for_method(&repo.did, &service, lxm),
+            self.has_active_lease(&repo.did, &service),
+        )?;
+
+        if !standing.blocked && standing.role.can_push() {
+            return Ok(true);
+        }
+        if let Some(spindle) = spindle
             && (spindle == actor.as_str() || spindle.starts_with(&format!("{actor}#")))
         {
             return Ok(true);
         }
-        let service = ServiceDid::from(actor);
-        Ok(self
-            .is_indexer_allowed_on_repo_for_method(&repo.did, &service, lxm)
-            .await?
-            && self.has_active_lease(&repo.did, &service).await?)
+        Ok(indexer_allowed && active_lease)
     }
 
     /// Enforces read visibility for XRPC read endpoints, honoring per-repo

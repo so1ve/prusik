@@ -14,10 +14,9 @@ members = [
   "crates/prusik-core",
   # Edge WASM bridge
   "crates/prusik-wasm",
-  # Native server and SSH
-  "crates/prusik-server",
+  # Native CLI/server and SSH
+  "crates/prusik",
   "crates/prusik-ssh",
-  "crates/prusik-ssh-gateway",
   # Shared dev-only test helpers
   "crates/prusik-testutil",
 ]

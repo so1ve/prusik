@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use http::{StatusCode, header};
 use prusik_atrepo::{Ipld, decode as decode_cbor};
 use prusik_ports::{
     BlockRecord, InviteCodeRecord, MemberRecord, PortError, RecordCommitTx, RecordWrite,
@@ -30,6 +31,15 @@ pub const KNOT_MEMBER_COLLECTION: &str = "org.tangled.knot.member";
 pub const KNOT_BLOCK_COLLECTION: &str = "org.tangled.knot.block";
 
 const INVITE_TTL_SECS: i64 = 2 * 24 * 60 * 60;
+const INVITE_REDIRECT_BASE: &str = "https://tangled.org/invite";
+const MAX_INVITE_CODE_LEN: usize = 128;
+
+fn is_valid_invite_code(code: &str) -> bool {
+    (1..=MAX_INVITE_CODE_LEN).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
 
 #[derive(Deserialize)]
 struct CreateInviteInput {
@@ -139,26 +149,26 @@ impl KnotService {
         &self,
         repo: &RepoDid,
     ) -> CoreResult<Vec<(ServiceDid, u64)>> {
-        let blocked = self.blocked_indexers_for_repo(repo).await?;
+        let (blocked, records) = futures::try_join!(self.blocked_indexers_for_repo(repo), async {
+            self.meta
+                .list_records(
+                    repo,
+                    prusik_ports::ListRecordsQuery {
+                        collection: indexer_allow_collection(),
+                        limit: 100,
+                        cursor: None,
+                        reverse: false,
+                    },
+                )
+                .await
+                .map_err(CoreError::from)
+        })?;
         let mut map: BTreeMap<ServiceDid, u64> = BTreeMap::new();
         for did in &self.config.trusted_indexers {
             if !blocked.contains(did) {
                 map.insert(did.clone(), DEFAULT_LEASE_TTL_SECS);
             }
         }
-        let allow_col = indexer_allow_collection();
-        let records = self
-            .meta
-            .list_records(
-                repo,
-                prusik_ports::ListRecordsQuery {
-                    collection: allow_col,
-                    limit: 100,
-                    cursor: None,
-                    reverse: false,
-                },
-            )
-            .await?;
         for rec in records {
             let Ok(did) = ServiceDid::new(rec.rkey.as_str()) else {
                 continue;
@@ -193,17 +203,21 @@ impl KnotService {
         service: &ServiceDid,
         lxm: Option<&str>,
     ) -> CoreResult<bool> {
-        if self.is_indexer_blocked_on_repo(repo, service).await? {
+        let allow_rkey = RecordRkey::new(service.as_str()).ok();
+        let (blocked, allow_rec) =
+            futures::try_join!(self.is_indexer_blocked_on_repo(repo, service), async {
+                match allow_rkey.as_ref() {
+                    Some(rkey) => self
+                        .meta
+                        .record(repo, &indexer_allow_collection(), rkey)
+                        .await
+                        .map_err(CoreError::from),
+                    None => Ok(None),
+                }
+            })?;
+        if blocked {
             return Ok(false);
         }
-        let allow_rec = match RecordRkey::new(service.as_str()) {
-            Ok(rkey) => {
-                self.meta
-                    .record(repo, &indexer_allow_collection(), &rkey)
-                    .await?
-            }
-            Err(_) => None,
-        };
         if let Some(rec) = allow_rec {
             let Ok(Ipld::Map(fields)) = decode_cbor(&rec.body) else {
                 return Ok(false);
@@ -254,8 +268,27 @@ impl KnotService {
     }
 
     // -----------------------------------------------------------------------
-    // Invite codes (`createInviteCode` / `redeemInviteCode`)
+    // Invite codes (`GET /invite/<code>`, `createInviteCode` /
+    // `redeemInviteCode`)
     // -----------------------------------------------------------------------
+
+    /// `GET /invite/<code>` — redirects to Tangled's invite redemption page
+    /// (`https://tangled.org/invite?knot=<hostname>&code=<code>`).
+    pub(crate) fn handle_invite_redirect(&self, code: &str) -> CoreResponse {
+        if !is_valid_invite_code(code) {
+            return CoreResponse::wire_error(&WireError::invalid_request("invalid invite code"));
+        }
+
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("knot", &self.config.hostname)
+            .append_pair("code", code)
+            .finish();
+        let location = format!("{INVITE_REDIRECT_BASE}?{query}");
+
+        CoreResponse::empty(StatusCode::FOUND)
+            .with_header(header::LOCATION, &location)
+            .with_static_header(header::CACHE_CONTROL, "no-store")
+    }
 
     /// `POST /xrpc/org.tangled.temp.server.createInviteCode`
     pub(crate) async fn create_invite_code(&self, req: &CoreRequest) -> CoreResult<CoreResponse> {

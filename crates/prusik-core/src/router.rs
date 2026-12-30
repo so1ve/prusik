@@ -71,6 +71,15 @@ impl KnotService {
             _ => {}
         }
 
+        // Invite redirect (`GET /invite/<code>`).
+        if req.method == Method::GET
+            && let Some(code) = path.strip_prefix("/invite/")
+            && !code.is_empty()
+            && !code.contains('/')
+        {
+            return self.handle_invite_redirect(code);
+        }
+
         // XRPC endpoints (`/xrpc/<nsid>`).
         if let Some(nsid) = path.strip_prefix("/xrpc/") {
             return self

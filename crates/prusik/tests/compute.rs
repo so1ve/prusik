@@ -1,26 +1,36 @@
 #![forbid(unsafe_code)]
-//! Integration tests for `--compute-only` (`PRUSIK_COMPUTE_ONLY`) mode and
-//! cleartext HTTP/2 (`h2c`) support on `prusik-server`.
+//! Integration tests for `prusik compute` stateless offload mode and cleartext
+//! HTTP/2 (`h2c`) support.
 
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::time::Duration;
 
 use http::{StatusCode, Version, header};
+use prusik::compute::server::{HEADER_OBJECT_FORMAT, HEADER_REPO_DID};
+use prusik::{
+    ComputeServerState, DEFAULT_MAX_BODY_BYTES, HttpLimits, ObjectStoreAdapter, serve_compute,
+};
 use prusik_git::{try_compute_object_oid, write_pack_from_objects};
 use prusik_ports::{HeavyIngestRequest, ObjectStore, PortError, PreparedPackSummary};
-use prusik_server::compute::server::{HEADER_OBJECT_FORMAT, HEADER_REPO_DID};
-use prusik_server::{
-    ComputeServerState, DEFAULT_MAX_BODY_BYTES, HttpLimits, ObjectStoreAdapter, serve_compute_only,
-};
 use prusik_testutil::git_fixtures::build_receive_pack_body;
 use prusik_types::{ObjectFormat, ObjectKind, Oid, PackLimits, RepoDid};
 use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[tokio::test]
-async fn compute_only_serves_health_and_compute_over_http1_and_h2c_without_signing_key() {
-    let secret = "compute-only-shared-secret";
+async fn compute_serves_health_and_compute_over_http1_and_h2c_without_signing_key() {
+    let secret = "compute-shared-secret";
     let dir = tempfile::tempdir().unwrap();
     let objects = Arc::new(ObjectStoreAdapter::local_fs(dir.path().join("objects")).unwrap());
     let state = Arc::new(
@@ -37,7 +47,7 @@ async fn compute_only_serves_health_and_compute_over_http1_and_h2c_without_signi
     let addr = listener.local_addr().unwrap();
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let server = tokio::spawn(async move {
-        serve_compute_only(listener, state, async {
+        serve_compute(listener, state, async {
             let _ = shutdown_rx.await;
         })
         .await
@@ -65,7 +75,7 @@ async fn compute_only_serves_health_and_compute_over_http1_and_h2c_without_signi
         assert_eq!(resp.version(), expected_version);
         let body: Value = resp.json().await.unwrap();
         assert!(body["version"].as_str().unwrap().starts_with("knot "));
-        assert_eq!(body["mode"], "compute-only");
+        assert_eq!(body["mode"], "compute");
     }
 
     // 2. Public knot routes and subscribeRepos WebSocket return 404.
@@ -83,14 +93,14 @@ async fn compute_only_serves_health_and_compute_over_http1_and_h2c_without_signi
         assert_eq!(
             resp.status(),
             StatusCode::NOT_FOUND,
-            "expected 404 for {public_path} in compute-only mode"
+            "expected 404 for {public_path} in compute mode"
         );
     }
 
     // 3. /_internal/compute/ingest-pack rejects missing/invalid Bearer with 401
     //    and succeeds with 200 when authenticated.
-    let repo_did = RepoDid::new("did:plc:computeonlytest").unwrap();
-    let blob = b"stateless compute-only pack blob\n";
+    let repo_did = RepoDid::new("did:plc:computemode0001").unwrap();
+    let blob = b"stateless compute pack blob\n";
     let blob_oid = try_compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, blob).unwrap();
     let (pack_bytes, _) =
         write_pack_from_objects(ObjectFormat::Sha1, &[(ObjectKind::Blob, blob.as_slice())])
@@ -176,8 +186,71 @@ async fn compute_only_serves_health_and_compute_over_http1_and_h2c_without_signi
     server.await.unwrap();
 }
 
+#[tokio::test]
+async fn prusik_compute_binary_serves_health_over_http1_and_h2c() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let child = Command::new(env!("CARGO_BIN_EXE_prusik"))
+        .args([
+            "compute",
+            "--listen",
+            &addr.to_string(),
+            "--compute-secret",
+            "binary-compute-secret",
+            "--data-dir",
+            dir.path().to_str().unwrap(),
+        ])
+        .env_remove("PRUSIK_COMPUTE_SECRET")
+        .env_remove("PRUSIK_SIGNING_KEY_HEX")
+        .env_remove("PRUSIK_SIGNING_KEY_FILE")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _guard = ChildGuard(child);
+
+    let http1_client = reqwest::Client::builder().http1_only().build().unwrap();
+    let h2c_client = reqwest::Client::builder()
+        .http2_prior_knowledge()
+        .build()
+        .unwrap();
+
+    let mut ready = false;
+    for _ in 0..50 {
+        if let Ok(resp) = http1_client
+            .get(format!("http://{addr}/xrpc/_health"))
+            .send()
+            .await
+            && resp.status() == StatusCode::OK
+        {
+            assert_eq!(resp.version(), Version::HTTP_11);
+            let body: Value = resp.json().await.unwrap();
+            assert_eq!(body["mode"], "compute");
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        ready,
+        "prusik compute binary did not become ready on {addr}"
+    );
+
+    let h2c_resp = h2c_client
+        .get(format!("http://{addr}/xrpc/_health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(h2c_resp.status(), StatusCode::OK);
+    assert_eq!(h2c_resp.version(), Version::HTTP_2);
+    assert!(!dir.path().join("signing.key").exists());
+}
+
 #[test]
-fn compute_only_rejects_missing_or_blank_secret_at_startup() {
+fn compute_rejects_missing_or_blank_secret_at_startup() {
     let err = ComputeServerState::stateless(
         Arc::new(ObjectStoreAdapter::in_memory()),
         HttpLimits::default(),
@@ -189,8 +262,8 @@ fn compute_only_rejects_missing_or_blank_secret_at_startup() {
     assert!(matches!(err, PortError::InvalidInput(_)));
 
     let dir = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_prusik-server"))
-        .arg("--compute-only")
+    let missing_secret = Command::new(env!("CARGO_BIN_EXE_prusik"))
+        .arg("compute")
         .arg("--data-dir")
         .arg(dir.path())
         .env_remove("PRUSIK_COMPUTE_SECRET")
@@ -199,8 +272,35 @@ fn compute_only_rejects_missing_or_blank_secret_at_startup() {
         .output()
         .unwrap();
     assert!(
-        !output.status.success(),
-        "prusik-server --compute-only must fail fast when PRUSIK_COMPUTE_SECRET is missing"
+        !missing_secret.status.success(),
+        "prusik compute must fail fast when PRUSIK_COMPUTE_SECRET is missing"
     );
     assert!(!dir.path().join("signing.key").exists());
+
+    let blank_secret = Command::new(env!("CARGO_BIN_EXE_prusik"))
+        .args(["compute", "--compute-secret", "   ", "--data-dir"])
+        .arg(dir.path())
+        .env_remove("PRUSIK_COMPUTE_SECRET")
+        .output()
+        .unwrap();
+    assert!(
+        !blank_secret.status.success(),
+        "prusik compute must fail fast when --compute-secret is blank"
+    );
+    assert!(!dir.path().join("signing.key").exists());
+
+    // Old `--compute-only` flag is removed from `prusik serve`.
+    let removed_flag = Command::new(env!("CARGO_BIN_EXE_prusik"))
+        .args(["serve", "--compute-only"])
+        .output()
+        .unwrap();
+    assert!(
+        !removed_flag.status.success(),
+        "prusik serve --compute-only must be rejected"
+    );
+
+    // Zero-arg invocation prints usage and exits non-zero (explicit subcommand
+    // required).
+    let zero_arg = Command::new(env!("CARGO_BIN_EXE_prusik")).output().unwrap();
+    assert!(!zero_arg.status.success());
 }

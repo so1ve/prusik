@@ -278,7 +278,7 @@ impl reqwest::dns::Resolve for GuardedResolver {
 }
 
 /// SSRF-guarded [`HttpClient`] for ATProto DID, DoH, handle `.well-known`, and
-/// PDS `listRecords` lookups inside standalone `prusik-ssh-gateway`.
+/// PDS `listRecords` lookups inside standalone `prusik ssh-gateway`.
 #[derive(Clone, Debug)]
 pub struct AtprotoHttpClient {
     client: reqwest::Client,

@@ -1,5 +1,5 @@
-//! Backend abstraction (`SshBackend`) shared between embedded `prusik-server`
-//! (`InProcessSshBackend`) and standalone `prusik-ssh-gateway`
+//! Backend abstraction (`SshBackend`) shared between embedded `prusik serve`
+//! (`InProcessSshBackend`) and standalone `prusik ssh-gateway`
 //! (`HttpSshBackend`).
 
 use std::fmt;
@@ -177,8 +177,8 @@ impl BackendHttpResponse {
     }
 }
 
-/// Backend abstraction shared by embedded `prusik-server` and standalone
-/// `prusik-ssh-gateway`.
+/// Backend abstraction shared by embedded `prusik serve` and standalone
+/// `prusik ssh-gateway`.
 pub trait SshBackend: Send + Sync + 'static {
     /// Public knot hostname shown in SSH greetings and diagnostics.
     fn knot_hostname(&self) -> &str;
@@ -266,7 +266,7 @@ async fn execute_reqwest(
     })
 }
 
-/// In-process [`SshBackend`] embedded inside `prusik-server`, dispatching
+/// In-process [`SshBackend`] embedded inside `prusik serve`, dispatching
 /// directly to [`KnotService`] and its [`prusik_ports::ObjectStore`].
 pub struct InProcessSshBackend {
     service: Arc<KnotService>,
@@ -423,10 +423,10 @@ impl SshBackend for InProcessSshBackend {
     }
 }
 
-/// Remote HTTPS [`SshBackend`] used by stateless `prusik-ssh-gateway`, signing
+/// Remote HTTPS [`SshBackend`] used by stateless `prusik ssh-gateway`, signing
 /// internal `Authorization: PrusikSsh ...` HMAC-SHA256 tokens and streaming
 /// Git/LFS bodies directly to the upstream Knot (Cloudflare Worker /
-/// `prusik-server`).
+/// `prusik serve`).
 pub struct HttpSshBackend {
     upstream_url: Url,
     knot_hostname: String,

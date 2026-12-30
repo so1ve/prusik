@@ -246,7 +246,7 @@ struct RawKnotSettings {
     compute_offload_enabled: bool,
     compute_offload_threshold_bytes: Option<u64>,
     runtime_profile: Option<RuntimeProfile>,
-    legacy_admin_secret: Option<String>,
+    admin_secret: Option<String>,
     ssh_gateway_secret: Option<String>,
 }
 
@@ -295,14 +295,14 @@ impl RawKnotSettings {
                 .compute_offload_threshold_bytes
                 .unwrap_or(DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES),
             runtime_profile,
-            legacy_admin_secret: self.legacy_admin_secret.filter(|s| !s.is_empty()),
+            admin_secret: self.admin_secret.filter(|s| !s.is_empty()),
             ssh_gateway_secret: self.ssh_gateway_secret.filter(|s| !s.is_empty()),
         }
     }
 }
 
-/// Canonical serializable configuration shared across native (`prusik-server`)
-/// and Workers (`prusik-wasm`) deployments.
+/// Canonical serializable configuration shared across native (`prusik`) and
+/// Workers (`prusik-wasm`) deployments.
 ///
 /// Defaults `default_object_format` to [`ObjectFormat::Sha1`]. When
 /// `runtime_profile` is [`RuntimeProfile::Wasm`] and `pack_limits` fields are
@@ -341,11 +341,11 @@ pub struct KnotSettings {
     /// [`KnotConfig::compute_offload`] (default: 8 MiB).
     pub compute_offload_threshold_bytes: u64,
     pub runtime_profile: RuntimeProfile,
-    /// Optional legacy HTTP Basic admin password (`admin:<secret>`) enabling
-    /// legacy admin and foster endpoints.
-    pub legacy_admin_secret: Option<String>,
+    /// Optional HTTP Basic admin password (`admin:<secret>`) enabling admin and
+    /// foster endpoints.
+    pub admin_secret: Option<String>,
     /// Optional shared HMAC-SHA256 secret authenticating internal transfer and
-    /// repo-access requests from `prusik-ssh-gateway`.
+    /// repo-access requests from `prusik ssh-gateway`.
     pub ssh_gateway_secret: Option<String>,
 }
 
@@ -371,7 +371,7 @@ impl Default for KnotSettings {
             compute_offload_enabled: false,
             compute_offload_threshold_bytes: DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES,
             runtime_profile: RuntimeProfile::Native,
-            legacy_admin_secret: None,
+            admin_secret: None,
             ssh_gateway_secret: None,
         }
     }
@@ -413,8 +413,8 @@ impl fmt::Debug for KnotSettings {
             )
             .field("runtime_profile", &self.runtime_profile)
             .field(
-                "legacy_admin_secret",
-                &self.legacy_admin_secret.as_ref().map(|_| "<redacted>"),
+                "admin_secret",
+                &self.admin_secret.as_ref().map(|_| "<redacted>"),
             )
             .field(
                 "ssh_gateway_secret",
@@ -548,8 +548,9 @@ impl KnotConfig {
         self
     }
 
-    pub fn with_legacy_admin_secret(mut self, secret: impl Into<String>) -> Self {
-        self.settings.legacy_admin_secret = Some(secret.into());
+    pub fn with_admin_secret(mut self, secret: impl Into<String>) -> Self {
+        let secret = secret.into();
+        self.settings.admin_secret = (!secret.is_empty()).then_some(secret);
         self
     }
 
