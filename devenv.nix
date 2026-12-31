@@ -20,6 +20,7 @@
     actionlint
     binaryen
     git
+    git-cliff
     just
     nixd
     nixfmt-tree

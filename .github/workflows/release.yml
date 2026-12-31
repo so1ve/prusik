@@ -1,0 +1,144 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Verify tag matches Cargo.toml version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          pkg_version="$(awk -F'"' '/^\[workspace\.package\]/{in_pkg=1;next} /^\[/{in_pkg=0} in_pkg && /^version *=/{print $2; exit}' Cargo.toml)"
+          if [ -z "$pkg_version" ]; then
+            echo "error: failed to read workspace.package.version from Cargo.toml" >&2
+            exit 1
+          fi
+          expected="v${pkg_version}"
+          if [ "$TAG" != "$expected" ]; then
+            echo "error: git tag ${TAG} does not match Cargo.toml version ${expected}" >&2
+            exit 1
+          fi
+
+      - uses: so1ve/workflows/setup-rust@v2
+        with:
+          checkout: "false"
+          toolchain: nightly
+          targets: ${{ matrix.target }}
+
+      - name: Build prusik binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked --target "$TARGET" --bin prusik
+
+      - name: Package release archive
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          stem="prusik-${TAG}-${TARGET}"
+          stage="${RUNNER_TEMP}/${stem}"
+          mkdir -p "$stage" dist
+          install -m 755 "target/${TARGET}/release/prusik" "${stage}/prusik"
+          install -m 644 LICENSE README.md "${stage}/"
+          tar -C "$RUNNER_TEMP" -czf "dist/${stem}.tar.gz" "$stem"
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/prusik-*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install git-cliff
+        uses: taiki-e/install-action@v2
+        with:
+          tool: git-cliff
+
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: dist-*
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum prusik-*.tar.gz > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<EOF
+          Canonical repository: https://tangled.org/so1ve.dev/prusik
+
+          ### Container Image
+
+          \`\`\`bash
+          docker pull ghcr.io/so1ve/prusik:${TAG}
+          \`\`\`
+
+          ### Nix
+
+          \`\`\`bash
+          nix run github:${REPO}/${TAG} -- --help
+          \`\`\`
+
+          EOF
+          git-cliff --latest --strip header >> release-notes.md
+
+          prerelease_args=()
+          if [[ "$TAG" == *-* ]]; then
+            prerelease_args+=(--prerelease)
+          fi
+
+          gh release create "$TAG" \
+            --verify-tag \
+            --title "$TAG" \
+            --notes-file release-notes.md \
+            "${prerelease_args[@]}" \
+            dist/prusik-*.tar.gz \
+            dist/SHA256SUMS

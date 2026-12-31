@@ -79,3 +79,50 @@ ci-rust: lint nixfmt-check tombi actionlint check-wasm test
 
 # Run full local CI checks (Rust + WASM build + Worker)
 ci: ci-rust build-wasm worker-ci
+
+# Regenerate CHANGELOG.md using git-cliff (optionally previewing a release tag like 0.2.0)
+changelog version="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ver="{{version}}"
+    if [ -n "$ver" ]; then
+        ver="${ver#v}"
+        git-cliff --tag "v${ver}" -o CHANGELOG.md
+    else
+        git-cliff --bump -o CHANGELOG.md
+    fi
+
+# Bump workspace + worker version and update CHANGELOG.md (does not commit or tag)
+bump version:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ver="{{version}}"
+    ver="${ver#v}"
+    if [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+        echo "error: invalid SemVer version '$ver'" >&2
+        exit 1
+    fi
+    node -e '
+      const fs = require("fs");
+      const ver = process.argv[1];
+      const cargo = fs.readFileSync("Cargo.toml", "utf8");
+      const updated = cargo.replace(
+        /(\[workspace\.package\][\s\S]*?^version = ")[^"]+(")/m,
+        `$1${ver}$2`
+      );
+      if (updated === cargo && !cargo.includes(`version = "${ver}"`)) {
+        throw new Error("failed to update workspace.package.version in Cargo.toml");
+      }
+      fs.writeFileSync("Cargo.toml", updated);
+      const pkg = JSON.parse(fs.readFileSync("worker/package.json", "utf8"));
+      pkg.version = ver;
+      fs.writeFileSync("worker/package.json", JSON.stringify(pkg, null, 2) + "\n");
+    ' "$ver"
+    cargo update --workspace --offline
+    git-cliff --tag "v${ver}" -o CHANGELOG.md
+    echo "Updated Cargo.toml, Cargo.lock, worker/package.json, and CHANGELOG.md to ${ver}."
+    echo "Next: review diff, then run:"
+    echo "  git add Cargo.toml Cargo.lock worker/package.json CHANGELOG.md"
+    echo "  git commit -m \"chore(release): v${ver}\""
+    echo "  git-cliff --tag v${ver} --latest --strip header | git tag -a v${ver} -F -"
+    echo "  git push origin main v${ver}"
