@@ -16,7 +16,6 @@ interface RawHttpFetchRequest {
   method: string;
   url: string;
   headers: [string, string][];
-  has_body: boolean;
   max_response_bytes?: number | null;
 }
 
@@ -103,7 +102,7 @@ export function createHostBridge(env: Env, opts: HostBridgeOptions = {}): HostBr
           method: req.method,
           url: req.url,
           headers: req.headers,
-          body: req.has_body ? body : undefined,
+          body,
         },
         {
           allowLoopback,

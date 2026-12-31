@@ -36,9 +36,7 @@ interface InviteCodeRecordDto {
 }
 
 type InviteCodeRow = {
-  code: string;
   created_by: string;
-  created_at: number;
   expires_at: number | null;
   max_uses: number;
   uses: number;
@@ -60,8 +58,6 @@ type BlockRecordDto = {
 type KeyReservationDto = {
   repo_did: string;
   owner: string;
-  rkey: string;
-  signing_key_multibase: string;
   expires_at: number;
 };
 
@@ -71,18 +67,6 @@ type NotifyRegistrationDto = {
   token_hash?: string | null;
   registered_at: number;
 };
-
-function parseInviteCodeRow(row: InviteCodeRow): InviteCodeRecordDto {
-  return {
-    code: row.code,
-    created_by: row.created_by,
-    created_at: row.created_at,
-    expires_at: row.expires_at,
-    max_uses: Math.max(0, row.max_uses),
-    uses: Math.max(0, row.uses),
-    revoked: row.revoked !== 0,
-  };
-}
 
 type RegistryRpcPayloads = {
   getRepo: { did: string };
@@ -110,7 +94,7 @@ type RegistryRpcPayloads = {
   getReservation: { repo_did: string; now: number };
 
   registerNotify: NotifyRegistrationDto;
-  listNotifyTargets: { service: string | null };
+  listNotifyTargets: { service: string };
   ownerStorageBytes: { owner: string };
   updateRepoStorageBytes: { repo_did: string; total_bytes: number };
   currentLeaseVersion: { min_floor: number; initial_floor: number };
@@ -170,7 +154,7 @@ export class RegistryDO extends DurableObject<Env> {
 
       // Notify targets, owner storage & knot lease version
       registerNotify: (reg) => this.handleRegisterNotify(reg),
-      listNotifyTargets: (p) => this.handleListNotifyTargets(p.service ?? null),
+      listNotifyTargets: (p) => this.handleListNotifyTargets(p.service),
       ownerStorageBytes: (p) => this.handleOwnerStorageBytes(p.owner),
       updateRepoStorageBytes: (p) => this.handleUpdateRepoStorageBytes(p.repo_did, p.total_bytes),
       currentLeaseVersion: (p) => this.handleCurrentLeaseVersion(p.min_floor, p.initial_floor),
@@ -313,15 +297,11 @@ export class RegistryDO extends DurableObject<Env> {
     );
   }
 
-  private handleRedeemInviteCode(
-    code: string,
-    redeemedBy: string,
-    nowSecs: number,
-  ): InviteCodeRecordDto {
-    return this.ctx.storage.transactionSync(() => {
+  private handleRedeemInviteCode(code: string, redeemedBy: string, nowSecs: number): void {
+    this.ctx.storage.transactionSync(() => {
       const row = this.ctx.storage.sql
         .exec<InviteCodeRow>(
-          "SELECT code, created_by, created_at, expires_at, max_uses, uses, revoked FROM invite_codes WHERE code = ?",
+          "SELECT created_by, expires_at, max_uses, uses, revoked FROM invite_codes WHERE code = ?",
           code,
         )
         .toArray()[0];
@@ -330,26 +310,22 @@ export class RegistryDO extends DurableObject<Env> {
         throw PortBridgeError.notFound("invite code not found");
       }
 
-      const invite = parseInviteCodeRow(row);
-      const expired = invite.expires_at != null && invite.expires_at <= nowSecs;
-      if (invite.revoked || expired || invite.uses >= invite.max_uses) {
+      const expired = row.expires_at != null && row.expires_at <= nowSecs;
+      if (row.revoked !== 0 || expired || row.uses >= row.max_uses) {
         throw PortBridgeError.notFound("invite code expired, revoked, or exhausted");
       }
 
-      const newUses = invite.uses + 1;
       this.ctx.storage.sql.exec(
         "UPDATE invite_codes SET uses = ? WHERE code = ?",
-        newUses,
-        invite.code,
+        row.uses + 1,
+        code,
       );
       this.ctx.storage.sql.exec(
         "INSERT OR IGNORE INTO members (did, invited_by, created_at) VALUES (?, ?, ?)",
         redeemedBy,
-        invite.created_by,
+        row.created_by,
         nowSecs,
       );
-
-      return { ...invite, uses: newUses };
     });
   }
 
@@ -410,11 +386,9 @@ export class RegistryDO extends DurableObject<Env> {
       }
 
       this.ctx.storage.sql.exec(
-        "INSERT OR REPLACE INTO key_reservations (repo_did, owner, rkey, signing_key_multibase, expires_at) VALUES (?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO key_reservations (repo_did, owner, rkey, signing_key_multibase, expires_at) VALUES (?, ?, '', '', ?)",
         reservation.repo_did,
         reservation.owner,
-        reservation.rkey,
-        reservation.signing_key_multibase,
         reservation.expires_at,
       );
     });
@@ -429,7 +403,7 @@ export class RegistryDO extends DurableObject<Env> {
       this.ctx.storage.sql.exec("DELETE FROM key_reservations WHERE expires_at <= ?", nowSecs);
       const row = this.ctx.storage.sql
         .exec<KeyReservationDto>(
-          "SELECT repo_did, owner, rkey, signing_key_multibase, expires_at FROM key_reservations WHERE repo_did = ?",
+          "SELECT repo_did, owner, expires_at FROM key_reservations WHERE repo_did = ?",
           repoDid,
         )
         .toArray()[0];
@@ -466,11 +440,10 @@ export class RegistryDO extends DurableObject<Env> {
     );
   }
 
-  private handleListNotifyTargets(service: string | null): NotifyRegistrationDto[] {
+  private handleListNotifyTargets(service: string): NotifyRegistrationDto[] {
     return this.ctx.storage.sql
       .exec<NotifyRegistrationDto>(
-        "SELECT service, endpoint, token_hash, registered_at FROM notify_targets WHERE (? IS NULL OR service = ?) ORDER BY service ASC, registered_at ASC, endpoint ASC",
-        service,
+        "SELECT service, endpoint, token_hash, registered_at FROM notify_targets WHERE service = ? ORDER BY registered_at ASC, endpoint ASC",
         service,
       )
       .toArray();

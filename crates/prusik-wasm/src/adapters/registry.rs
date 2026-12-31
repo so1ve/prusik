@@ -5,7 +5,7 @@ use prusik_ports::{
     BlockRecord, HostedRepo, InviteCodeRecord, KeyReservation, MemberRecord, NotifyRegistration,
     PortError, RegistryStore, RepoListPage, RepoPatch, portable_async_trait,
 };
-use prusik_types::{AccountDid, RepoDid, ServiceDid, UnixSeconds};
+use prusik_types::{AccountDid, RepoDid, UnixSeconds};
 use serde::Serialize;
 
 use super::BridgePorts;
@@ -68,7 +68,7 @@ struct GetReservationReq<'a> {
 
 #[derive(Serialize)]
 struct ListNotifyTargetsReq<'a> {
-    service: Option<&'a ServiceDid>,
+    service: &'a str,
 }
 
 #[derive(Serialize)]
@@ -170,7 +170,7 @@ impl RegistryStore for BridgePorts {
         code: &str,
         redeemed_by: &AccountDid,
         now: UnixSeconds,
-    ) -> Result<InviteCodeRecord, PortError> {
+    ) -> Result<(), PortError> {
         self.call_registry(
             "redeemInviteCode",
             &RedeemInviteCodeReq {
@@ -247,7 +247,7 @@ impl RegistryStore for BridgePorts {
 
     async fn list_notify_targets(
         &self,
-        service: Option<&ServiceDid>,
+        service: &str,
     ) -> Result<Vec<NotifyRegistration>, PortError> {
         self.call_registry("listNotifyTargets", &ListNotifyTargetsReq { service })
             .await

@@ -13,7 +13,6 @@ import {
   type PackMetaDto,
   type R2ChunkedWriterBucket,
   type RefSnapshotDto,
-  type RepoGitSnapshotDto,
 } from "../src/do/repo/git-store.js";
 import { commitPush } from "../src/do/repo/index.js";
 import { PortBridgeError } from "../src/lib/errors.js";
@@ -25,7 +24,7 @@ import {
   mapComputeHttpStatus,
   type StreamingReceivePackPlanDto,
 } from "../src/runtime/offload.js";
-import { handleHttp, runRepoCompaction, type CompactionSummaryDto } from "../src/runtime/wasm.js";
+import { runRepoCompaction } from "../src/runtime/wasm.js";
 import {
   PKT_FLUSH,
   TEST_BASE,
@@ -49,6 +48,15 @@ import {
 } from "./helpers.js";
 
 const OFFLOAD_SECRET = "offload-bearer-secret-999";
+
+interface TestRepoGitSnapshot {
+  object_format: "sha1" | "sha256";
+  default_branch?: string | null;
+  refs: Record<string, string>;
+  packs: PackMetaDto[];
+  objects: PackLocationDto[];
+  commits: CommitRowDto[];
+}
 
 interface SeededRepoFixture {
   repoDid: string;
@@ -172,7 +180,6 @@ function locatePackEntriesForTest(
 
 function buildOffloadedReceivePackPayload(params: {
   packId: string;
-  packKey: string;
   pack: Uint8Array;
   branchRef: string;
   blob: BuiltGitObject;
@@ -181,12 +188,16 @@ function buildOffloadedReceivePackPayload(params: {
   parentOid: string;
   timestampSecs: number;
   summary: string;
+  oldOid?: string;
 }): Record<string, unknown> {
   return {
     ref_updates: [
       {
         name: params.branchRef,
-        transition: { kind: "create", new: params.commit.oidHex },
+        transition:
+          params.oldOid !== undefined
+            ? { kind: "advance", old: params.oldOid, new: params.commit.oidHex }
+            : { kind: "create", new: params.commit.oidHex },
       },
     ],
     rejected_commands: [],
@@ -203,23 +214,25 @@ function buildOffloadedReceivePackPayload(params: {
       pack_id: params.packId,
       byte_size: params.pack.byteLength,
       object_count: 3,
-      pack_key: params.packKey,
-      objects: locatePackEntriesForTest(params.pack, params.packId, [
-        params.blob,
-        params.tree,
-        params.commit,
-      ]),
-      commits: [
-        {
-          oid: params.commit.oidHex,
-          tree_oid: params.tree.oidHex,
-          parents: [params.parentOid],
-          author_time: params.timestampSecs,
-          committer_time: params.timestampSecs,
-          author_line: "Alice <alice@example.test>",
-          summary: params.summary,
-        },
-      ],
+      index: {
+        kind: "inline",
+        objects: locatePackEntriesForTest(params.pack, params.packId, [
+          params.blob,
+          params.tree,
+          params.commit,
+        ]),
+        commits: [
+          {
+            oid: params.commit.oidHex,
+            tree_oid: params.tree.oidHex,
+            parents: [params.parentOid],
+            author_time: params.timestampSecs,
+            committer_time: params.timestampSecs,
+            author_line: "Alice <alice@example.test>",
+            summary: params.summary,
+          },
+        ],
+      },
     },
   };
 }
@@ -233,193 +246,220 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     vi.restoreAllMocks();
   });
 
-  it("exports RepoGitSnapshot (including Retiring packs and delta_base) and offloads heavy ingest-pack with R2 staging cleanup", async () => {
-    const alice = await createTestAccount("did:plc:m3offloadingest000000001", "offload-ingest.test");
-    const computeCalls: { path: string; auth: string | null; body: Record<string, unknown> }[] = [];
-    let capturedStagingKey: string | null = null;
-    let capturedSnapshotKey: string | null = null;
-    let capturedSnapshot: RepoGitSnapshotDto | null = null;
-
+  it("stages RepoGitSnapshot (preserving Retiring packs & delta_base), removes exportGitSnapshot, streams gzip receive-pack directly to compute, and clamps threshold to 8 MiB", async () => {
+    const alice = await createTestAccount("did:plc:m3offloadgzip00000000001", "offload-gzip.test");
     installMockPlc([alice]);
-    const seeded = await seedRepoWithBasePack(alice, "offload-ingest-repo");
+    const seeded = await seedRepoWithBasePack(alice, "offload-gzip-repo");
 
-    const builtOffload = await buildSimpleCommitPack({
-      files: { "offload.txt": "offloaded pack content\n" },
-      reusedTreeEntries: [
-        { mode: "100644", name: "base.txt", oidBytes: seeded.baseBlob.oidBytes },
-      ],
-      parentsHex: [seeded.baseCommit.oidHex],
-      timestampSecs: 1_700_000_100,
-      message: "offloaded push",
-    });
-    const offloadBlob = builtOffload.blobs["offload.txt"]!;
-
-    // Seed a Retiring pack + delta_base row to verify exportGitSnapshot preserves both
+    // Seed a Retiring pack + delta_base row to verify stageGitSnapshot preserves both
     const stub = env.REPO_DO.getByName(seeded.repoDid);
     const deltaOid = "dd".repeat(32);
     const retiringAt = Math.floor(Date.now() / 1000) + 3600;
     expect(
       await rpcCommitPush(stub, {
         pack: {
-          pack_id: "p-retiring-snap",
-          level: 0,
-          byte_size: 64,
-          object_count: 1,
-          state: { Retiring: { retiring_at_secs: retiringAt } },
-          created_at_secs: 1_700_000_050,
-        },
-        objects: [
-          {
-            oid: deltaOid,
-            kind: "blob",
+          meta: {
             pack_id: "p-retiring-snap",
-            pack_offset: 12,
-            compressed_len: 16,
-            uncompressed_len: 32,
-            delta_base: seeded.baseBlob.oidHex,
+            level: 0,
+            byte_size: 64,
+            object_count: 1,
+            state: { Retiring: { retiring_at_secs: retiringAt } },
+            created_at_secs: 1_700_000_050,
           },
-        ],
+          index: {
+            kind: "inline",
+            objects: [
+              {
+                oid: deltaOid,
+                kind: "blob",
+                pack_id: "p-retiring-snap",
+                pack_offset: 12,
+                compressed_len: 16,
+                uncompressed_len: 32,
+                delta_base: seeded.baseBlob.oidHex,
+              },
+            ],
+            commits: [],
+          },
+        },
       }),
-    ).toHaveProperty("ok");
+    ).toEqual({ ok: null });
 
-    const snapshotRpc = parseEnvelope<RepoGitSnapshotDto>(
-      await stub.rpc("exportGitSnapshot", "{}"),
+    // Removed exportGitSnapshot RPC returns unsupported
+    expect(parseEnvelope(await stub.rpc("exportGitSnapshot", "{}"))).toMatchObject({
+      err: { code: "unsupported" },
+    });
+
+    // stageGitSnapshot preserves Retiring packs and delta_base directly into R2
+    const directSnapKey = `staging/snapshots/${seeded.repoDid}/retiring-check.json`;
+    expect(
+      parseEnvelope(
+        await stub.rpc("stageGitSnapshot", JSON.stringify({ snapshot_key: directSnapKey })),
+      ),
+    ).toEqual({ ok: null });
+    const directSnapObj = await env.OBJECTS.get(directSnapKey);
+    expect(directSnapObj).not.toBeNull();
+    const directSnap = (await directSnapObj!.json()) as TestRepoGitSnapshot;
+    expect(directSnap.object_format).toBe("sha256");
+    expect(directSnap.default_branch).toBe("main");
+    expect(directSnap.refs["refs/heads/main"]).toBe(seeded.baseCommit.oidHex);
+    expect(directSnap.refs["refs/tngl/keep/pr-offload"]).toBe(seeded.baseCommit.oidHex);
+    expect(directSnap.packs).toHaveLength(2);
+    expect(directSnap.packs.find((p) => p.pack_id === "p-retiring-snap")?.state).toEqual({
+      Retiring: { retiring_at_secs: retiringAt },
+    });
+    expect(directSnap.objects.find((o) => o.oid === deltaOid)?.delta_base).toBe(
+      seeded.baseBlob.oidHex,
     );
-    expect("ok" in snapshotRpc).toBe(true);
-    if ("ok" in snapshotRpc) {
-      expect(snapshotRpc.ok.object_format).toBe("sha256");
-      expect(snapshotRpc.ok.default_branch).toBe("main");
-      expect(snapshotRpc.ok.refs["refs/heads/main"]).toBe(seeded.baseCommit.oidHex);
-      expect(snapshotRpc.ok.refs["refs/tngl/keep/pr-offload"]).toBe(seeded.baseCommit.oidHex);
-      expect(snapshotRpc.ok.packs).toHaveLength(2);
-      expect(snapshotRpc.ok.packs.find((p) => p.pack_id === "p-retiring-snap")?.state).toEqual({
-        Retiring: { retiring_at_secs: retiringAt },
-      });
-      expect(snapshotRpc.ok.objects.find((o) => o.oid === deltaOid)?.delta_base).toBe(
-        seeded.baseBlob.oidHex,
-      );
-      expect(snapshotRpc.ok.commits.map((c) => c.oid)).toEqual([seeded.baseCommit.oidHex]);
-    }
+    expect(directSnap.commits.map((c) => c.oid)).toEqual([seeded.baseCommit.oidHex]);
+    await env.OBJECTS.delete(directSnapKey);
+
+    const builtGzip = await buildSimpleCommitPack({
+      files: { "gzipped.txt": "gzipped receive-pack content\n" },
+      reusedTreeEntries: [
+        { mode: "100644", name: "base.txt", oidBytes: seeded.baseBlob.oidBytes },
+      ],
+      parentsHex: [seeded.baseCommit.oidHex],
+      timestampSecs: 1_700_000_100,
+      message: "gzipped push",
+    });
+    const builtClamped = await buildSimpleCommitPack({
+      files: { "clamped.txt": "clamped threshold content\n" },
+      parentsHex: [builtGzip.commit.oidHex],
+      timestampSecs: 1_700_000_150,
+      message: "clamped push",
+    });
+
+    const receivePackCalls: {
+      auth: string | null;
+      contentEncoding: string | null;
+      snapshotKey: string | null;
+    }[] = [];
 
     vi.restoreAllMocks();
     installMockPlc([alice], {
       interceptors: [
         async (url, init) => {
-          if (url.origin !== "https://compute.example.test") {
+          if (
+            url.origin !== "https://compute.example.test" ||
+            url.pathname !== "/_internal/compute/receive-pack"
+          ) {
             return null;
           }
           const reqHeaders = new Headers(init?.headers);
-          const parsed = JSON.parse(requestBodyToText(init)) as Record<string, unknown>;
-          computeCalls.push({ path: url.pathname, auth: reqHeaders.get("Authorization"), body: parsed });
-
-          if (url.pathname !== "/_internal/compute/ingest-pack") {
-            return null;
-          }
-          const packId = "offload-pack-1";
-          const repoDid = parsed.repo_did as string;
-          const packKey = `packs/${repoDid}/${packId}.pack`;
-          capturedStagingKey = parsed.staging_key as string;
-          capturedSnapshotKey = (parsed.snapshot_key as string | undefined) ?? null;
-          if (!capturedSnapshotKey) {
-            return Response.json(
-              { error: "InvalidRequest", message: "missing snapshot_key" },
-              { status: 400 },
-            );
-          }
-          const stagedSnap = await env.OBJECTS.get(capturedSnapshotKey);
-          if (!stagedSnap) {
-            return Response.json(
-              { error: "NotFound", message: "missing staged snapshot" },
-              { status: 404 },
-            );
-          }
-          capturedSnapshot = (await stagedSnap.json()) as RepoGitSnapshotDto;
-          const staged = await env.OBJECTS.get(capturedStagingKey);
-          if (!staged) {
-            return Response.json({ error: "NotFound", message: "missing staged pack" }, { status: 404 });
-          }
-          const rawPack = new Uint8Array(await staged.arrayBuffer());
-          await env.OBJECTS.put(packKey, rawPack);
-          const objects = locatePackEntriesForTest(rawPack, packId, [
-            offloadBlob,
-            builtOffload.tree,
-            builtOffload.commit,
-          ]);
-          return Response.json({
-            pack_id: packId,
-            byte_size: rawPack.byteLength,
-            object_count: 3,
-            pack_key: packKey,
-            objects,
-            commits: [
-              {
-                oid: builtOffload.commit.oidHex,
-                tree_oid: builtOffload.tree.oidHex,
-                parents: [seeded.baseCommit.oidHex],
-                author_time: 1_700_000_100,
-                committer_time: 1_700_000_100,
-                author_line: "Alice <alice@example.test>",
-                summary: "offloaded push",
-              },
-            ],
+          const snapKey = reqHeaders.get("X-Prusik-Snapshot-Key");
+          const repoDid = reqHeaders.get("X-Prusik-Repo-Did")!;
+          const contentEncoding = reqHeaders.get("Content-Encoding");
+          receivePackCalls.push({
+            auth: reqHeaders.get("Authorization"),
+            contentEncoding,
+            snapshotKey: snapKey,
           });
+          if (!snapKey || (await env.OBJECTS.head(snapKey)) === null) {
+            return Response.json({ error: "NotFound", message: "missing snapshot" }, { status: 404 });
+          }
+          if (init?.body instanceof ReadableStream) {
+            await init.body.cancel();
+          }
+
+          if (contentEncoding?.toLowerCase() === "gzip") {
+            const packId = "gzip-offload-pack-1";
+            await env.OBJECTS.put(`packs/${repoDid}/${packId}.pack`, builtGzip.pack);
+            return Response.json(
+              buildOffloadedReceivePackPayload({
+                packId,
+                pack: builtGzip.pack,
+                branchRef: "refs/heads/main",
+                oldOid: seeded.baseCommit.oidHex,
+                blob: builtGzip.blobs["gzipped.txt"]!,
+                tree: builtGzip.tree,
+                commit: builtGzip.commit,
+                parentOid: seeded.baseCommit.oidHex,
+                timestampSecs: 1_700_000_100,
+                summary: "gzipped push",
+              }),
+            );
+          }
+
+          const packId = "clamped-offload-pack-1";
+          await env.OBJECTS.put(`packs/${repoDid}/${packId}.pack`, builtClamped.pack);
+          return Response.json(
+            buildOffloadedReceivePackPayload({
+              packId,
+              pack: builtClamped.pack,
+              branchRef: "refs/heads/clamped-branch",
+              blob: builtClamped.blobs["clamped.txt"]!,
+              tree: builtClamped.tree,
+              commit: builtClamped.commit,
+              parentOid: builtGzip.commit.oidHex,
+              timestampSecs: 1_700_000_150,
+              summary: "clamped push",
+            }),
+          );
         },
       ],
     });
 
-    const offloadEnv = makeOffloadEnv();
-    const pushTok = await alice.mintJwt(seeded.repoDid, "org.tangled.git.receivePack");
-    const pushBody = buildReceivePackBody(
-      [`${seeded.baseCommit.oidHex} ${builtOffload.commit.oidHex} refs/heads/main`],
-      builtOffload.pack,
-    );
-    const pushOutcome = await handleHttp(
-      JSON.stringify({
-        method: "POST",
-        path: `/${seeded.repoDid}/git-receive-pack`,
-        query: null,
-        headers: [
-          ["authorization", `Bearer ${pushTok}`],
-          ["content-type", "application/x-git-receive-pack-request"],
-        ],
-      }),
-      pushBody,
-      JSON.stringify(buildKnotConfig(offloadEnv)),
-      offloadEnv.PRUSIK_SIGNING_KEY_HEX!,
-      createHostBridge(offloadEnv),
-    );
-    expect(pushOutcome.status).toBe(200);
-    expect(new TextDecoder().decode(pushOutcome.body)).toContain("ok refs/heads/main");
-
-    const ingestCall = computeCalls.find((c) => c.path === "/_internal/compute/ingest-pack");
-    expect(ingestCall?.auth).toBe(`Bearer ${OFFLOAD_SECRET}`);
-    const ingestBody = ingestCall?.body as {
-      staging_key?: string;
-      snapshot_key?: string;
-      limits?: unknown;
+    // 1. Small Content-Encoding: gzip receive-pack (well below 8 MiB threshold!) streams
+    //    straight to `/_internal/compute/receive-pack` without entering WASM gunzip.
+    const defaultOffloadEnv: Env = {
+      ...makeOffloadEnv(),
+      PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES: "",
     };
-    expect(ingestBody.staging_key).toMatch(
-      new RegExp(`^staging/packs/${seeded.repoDid}/.+\\.pack$`),
+    const gzipTok = await alice.mintJwt(seeded.repoDid, "org.tangled.git.receivePack");
+    const smallGzipPayload = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0x01, 0x02, 0x03]);
+    const gzipResp = await fetchWithEnv(
+      new Request(`${TEST_BASE}/${seeded.repoDid}/git-receive-pack`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${gzipTok}`,
+          "Content-Type": "application/x-git-receive-pack-request",
+          "Content-Encoding": " GZIP ",
+          "Content-Length": String(smallGzipPayload.byteLength),
+        },
+        body: smallGzipPayload,
+      }),
+      defaultOffloadEnv,
     );
-    expect(ingestBody.snapshot_key).toMatch(
-      new RegExp(`^staging/snapshots/${seeded.repoDid}/.+\\.json$`),
-    );
-    expect(ingestBody.limits).toBeUndefined();
-    expect(capturedSnapshot).not.toBeNull();
-    expect(capturedSnapshot!.refs["refs/heads/main"]).toBe(seeded.baseCommit.oidHex);
-    expect(capturedStagingKey).toBe(ingestBody.staging_key);
-    expect(capturedSnapshotKey).toBe(ingestBody.snapshot_key);
-    expect(await env.OBJECTS.head(capturedStagingKey!)).toBeNull();
-    expect(await env.OBJECTS.head(capturedSnapshotKey!)).toBeNull();
+    expect(gzipResp.status).toBe(200);
+    expect(await gzipResp.text()).toContain("ok refs/heads/main");
+    expect(receivePackCalls).toHaveLength(1);
+    expect(receivePackCalls[0]?.auth).toBe(`Bearer ${OFFLOAD_SECRET}`);
+    expect(receivePackCalls[0]?.contentEncoding).toBe("GZIP");
+    expect(await env.OBJECTS.head(receivePackCalls[0]!.snapshotKey!)).toBeNull();
 
-    const readOffloaded = await SELF.fetch(
-      `${TEST_BASE}/xrpc/org.tangled.git.getBlob?repo=${encodeURIComponent(seeded.repoDid)}&ref=main&path=offload.txt`,
+    const readGzipped = await SELF.fetch(
+      `${TEST_BASE}/xrpc/org.tangled.git.getBlob?repo=${encodeURIComponent(seeded.repoDid)}&ref=main&path=gzipped.txt`,
     );
-    expect(readOffloaded.status).toBe(200);
-    expect(await readOffloaded.text()).toBe("offloaded pack content\n");
+    expect(readGzipped.status).toBe(200);
+    expect(await readGzipped.text()).toBe("gzipped receive-pack content\n");
+
+    // 2. Threshold > 8 MiB is clamped to DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES (8 MiB),
+    //    so a 9 MiB push still streams to compute offload even when configured at 64 MiB.
+    const highThresholdEnv: Env = {
+      ...makeOffloadEnv(),
+      PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES: String(64 * 1024 * 1024),
+    };
+    const clampTok = await alice.mintJwt(seeded.repoDid, "org.tangled.git.receivePack");
+    const clampResp = await fetchWithEnv(
+      new Request(`${TEST_BASE}/${seeded.repoDid}/git-receive-pack`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${clampTok}`,
+          "Content-Type": "application/x-git-receive-pack-request",
+          "Content-Length": String(9 * 1024 * 1024),
+        },
+        body: new Uint8Array([0x30, 0x30, 0x30, 0x30]),
+      }),
+      highThresholdEnv,
+    );
+    expect(clampResp.status).toBe(200);
+    expect(await clampResp.text()).toContain("ok refs/heads/clamped-branch");
+    expect(receivePackCalls).toHaveLength(2);
+    expect(await env.OBJECTS.head(receivePackCalls[1]!.snapshotKey!)).toBeNull();
   });
 
-  it("offloads stateless compaction returning swap_tx and atomically swaps RepoDO packs", async () => {
+  it("offloads stateless compaction returning plan and atomically swaps RepoDO packs", async () => {
     const alice = await createTestAccount("did:plc:m3offloadcompact00000001", "offload-compact.test");
     installMockPlc([alice]);
     const seeded = await seedRepoWithBasePack(alice, "offload-compact-repo");
@@ -431,7 +471,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
 
     const compactCalls: { auth: string | null; body: Record<string, unknown> }[] = [];
     let capturedCompactSnapshotKey: string | null = null;
-    let capturedCompactSnapshot: RepoGitSnapshotDto | null = null;
+    let capturedCompactSnapshot: TestRepoGitSnapshot | null = null;
     vi.restoreAllMocks();
     installMockPlc([alice], {
       interceptors: [
@@ -461,7 +501,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
               { status: 404 },
             );
           }
-          const snap = (await stagedSnap.json()) as RepoGitSnapshotDto;
+          const snap = (await stagedSnap.json()) as TestRepoGitSnapshot;
           capturedCompactSnapshot = snap;
           const l1PackId = "l1-offload-1";
           const l1Key = `packs/${repoDid}/${l1PackId}.pack`;
@@ -475,17 +515,17 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
           const retirePackIds = snap.packs
             .filter((p) => p.state === "Active")
             .map((p) => p.pack_id);
-          const retiringAt = Math.floor(Date.now() / 1000) + 900;
 
           return Response.json({
-            new_pack_id: l1PackId,
-            packs_merged: retirePackIds.length,
-            packs_retired: retirePackIds.length,
-            objects_kept: l1Objects.length,
-            objects_pruned: 1,
-            bytes_written: compacted.pack.byteLength,
-            bytes_reclaimed: 64,
-            swap_tx: {
+            summary: {
+              new_pack_id: l1PackId,
+              packs_retired: retirePackIds.length,
+              objects_kept: l1Objects.length,
+              objects_pruned: 1,
+              bytes_written: compacted.pack.byteLength,
+              bytes_reclaimed: 64,
+            },
+            plan: {
               new_pack: {
                 pack_id: l1PackId,
                 level: 1,
@@ -494,11 +534,13 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
                 state: "Active",
                 created_at_secs: Math.floor(Date.now() / 1000),
               },
-              new_objects: l1Objects,
+              objects: {
+                kind: "inline",
+                objects: l1Objects,
+              },
               retire_pack_ids: retirePackIds,
-              retiring_at: retiringAt,
             },
-          } satisfies CompactionSummaryDto);
+          });
         },
       ],
     });
@@ -513,8 +555,10 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
       bridge,
     );
     expect(compactSummary.new_pack_id).toBe("l1-offload-1");
+    expect(compactSummary.packs_retired).toBe(1);
     expect(compactSummary.objects_pruned).toBe(1);
-    expect(compactSummary.swap_tx).toBeUndefined();
+    expect("swap_tx" in compactSummary).toBe(false);
+    expect("packs_merged" in compactSummary).toBe(false);
 
     expect(compactCalls).toHaveLength(1);
     expect(compactCalls[0]?.auth).toBe(`Bearer ${OFFLOAD_SECRET}`);
@@ -526,7 +570,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     expect(compactReqBody.snapshot_key).toMatch(
       new RegExp(`^staging/snapshots/${seeded.repoDid}/.+\\.json$`),
     );
-    const stagedCompactSnap = capturedCompactSnapshot as RepoGitSnapshotDto | null;
+    const stagedCompactSnap = capturedCompactSnapshot as TestRepoGitSnapshot | null;
     expect(stagedCompactSnap).not.toBeNull();
     expect(stagedCompactSnap!.refs["refs/tngl/keep/pr-offload"]).toBe(seeded.baseCommit.oidHex);
     expect(await env.OBJECTS.head(capturedCompactSnapshotKey!)).toBeNull();
@@ -672,7 +716,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     const computeCalls: { auth: string | null; headers: Record<string, string>; bytes: number }[] =
       [];
     let capturedSnapshotKey: string | null = null;
-    let capturedSnapshotInReceivePack: RepoGitSnapshotDto | null = null;
+    let capturedSnapshotInReceivePack: TestRepoGitSnapshot | null = null;
 
     vi.restoreAllMocks();
     installMockPlc([alice], {
@@ -693,7 +737,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
           if (capturedSnapshotKey) {
             const snapObj = await env.OBJECTS.get(capturedSnapshotKey);
             if (snapObj) {
-              capturedSnapshotInReceivePack = (await snapObj.json()) as RepoGitSnapshotDto;
+              capturedSnapshotInReceivePack = (await snapObj.json()) as TestRepoGitSnapshot;
             }
           }
 
@@ -716,7 +760,6 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
           return Response.json(
             buildOffloadedReceivePackPayload({
               packId,
-              packKey,
               pack: built.pack,
               branchRef: "refs/heads/stream-branch",
               blob: built.blobs["streamed.txt"]!,
@@ -862,7 +905,6 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
           return Response.json(
             buildOffloadedReceivePackPayload({
               packId,
-              packKey,
               pack: spilledBuilt.pack,
               branchRef: "refs/heads/chunked-spill",
               blob: spilledBuilt.blobs["spilled.txt"]!,
@@ -962,9 +1004,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
         pack_id: "remote-sync-pack-1",
         byte_size: 512,
         object_count: 3,
-        pack_key: "packs/did:plc:m3remotesync000000000001/remote-sync-pack-1.pack",
-        objects: [],
-        commits: [],
+        index: { kind: "inline", objects: [], commits: [] },
       },
       refs: {
         "refs/heads/main": "ab".repeat(32),
@@ -977,9 +1017,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
         pack_id: "local-fork-pack-1",
         byte_size: 256,
         object_count: 3,
-        pack_key: "packs/did:plc:m3localforkdst0000000001/local-fork-pack-1.pack",
-        objects: [],
-        commits: [],
+        index: { kind: "inline", objects: [], commits: [] },
       },
       refs: {
         "refs/heads/main": "ef".repeat(32),
@@ -1000,7 +1038,16 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
             );
           }
           const body = JSON.parse(requestBodyToText(init)) as Record<string, unknown>;
-          if (url.pathname === "/_internal/compute/ingest-pack") {
+          if (url.pathname === "/_internal/compute/compact") {
+            return Response.json(
+              { error: "QuotaExceeded", message: "storage full" },
+              { status: 507 },
+            );
+          }
+          if (url.pathname === "/_internal/compute/local-fork") {
+            return Response.json(expectedLocalForkSummary);
+          }
+          if (url.pathname === "/_internal/compute/remote-sync") {
             if (body.repo_did === "did:plc:status413hdr000000000001") {
               return Response.json(
                 { error: "RequestTooLarge", message: "body exceeds limit" },
@@ -1013,21 +1060,12 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
                 { status: 413, headers: { "X-Prusik-Size-Limit": "65536" } },
               );
             }
-            return Response.json(
-              { error: "RequestTooLarge", message: "too large", limit: 4096 },
-              { status: 413 },
-            );
-          }
-          if (url.pathname === "/_internal/compute/compact") {
-            return Response.json(
-              { error: "QuotaExceeded", message: "storage full" },
-              { status: 507 },
-            );
-          }
-          if (url.pathname === "/_internal/compute/local-fork") {
-            return Response.json(expectedLocalForkSummary);
-          }
-          if (url.pathname === "/_internal/compute/remote-sync") {
+            if (body.repo_did === "did:plc:status413000000000000001") {
+              return Response.json(
+                { error: "RequestTooLarge", message: "too large", limit: 4096 },
+                { status: 413 },
+              );
+            }
             if (body.source_url === "https://invalid.example.test/bad.git") {
               return Response.json(
                 { error: "InvalidRequest", message: "bad remote URL" },
@@ -1050,13 +1088,12 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     const offloadEnv = makeOffloadEnv();
     const repoDid = "did:plc:m3remotesync000000000001";
 
-    // 1. runRemoteSync + runLocalFork + error status mapping (400/401/413 header+fallback/503/507) + unknown method
+    // 1. runRemoteSync + runLocalFork + error status mapping (400/401/413 header+fallback/503/507) + unknown/removed methods
     const syncReq = {
       repo_did: repoDid,
       source_url: "https://git-remote.example.test/org/demo.git",
       object_format: "sha256",
       auth: { scheme: "basic", username: "git", password: "secret" },
-      ref_prefixes: ["refs/heads/", "refs/tags/"],
     };
     expect(
       parseEnvelope(await handleComputeRpc(offloadEnv, "runRemoteSync", JSON.stringify(syncReq))),
@@ -1109,8 +1146,8 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
       parseEnvelope(
         await handleComputeRpc(
           offloadEnv,
-          "ingestHeavyPack",
-          JSON.stringify({ repo_did: "did:plc:status413hdr000000000001" }),
+          "runRemoteSync",
+          JSON.stringify({ ...syncReq, repo_did: "did:plc:status413hdr000000000001" }),
         ),
       ),
     ).toEqual({ err: { code: "too_large", limit: 131072 } });
@@ -1119,8 +1156,8 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
       parseEnvelope(
         await handleComputeRpc(
           offloadEnv,
-          "ingestHeavyPack",
-          JSON.stringify({ repo_did: "did:plc:status413both00000000001" }),
+          "runRemoteSync",
+          JSON.stringify({ ...syncReq, repo_did: "did:plc:status413both00000000001" }),
         ),
       ),
     ).toEqual({ err: { code: "too_large", limit: 65536 } });
@@ -1129,8 +1166,8 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
       parseEnvelope(
         await handleComputeRpc(
           offloadEnv,
-          "ingestHeavyPack",
-          JSON.stringify({ repo_did: "did:plc:status413000000000000001" }),
+          "runRemoteSync",
+          JSON.stringify({ ...syncReq, repo_did: "did:plc:status413000000000000001" }),
         ),
       ),
     ).toEqual({ err: { code: "too_large", limit: 4096 } });
@@ -1160,6 +1197,13 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     ).toEqual({
       err: { code: "quota_exceeded", message: "QuotaExceeded: storage full" },
     });
+
+    // Removed ingestHeavyPack & unknown methods both return unsupported
+    expect(
+      parseEnvelope(
+        await handleComputeRpc(offloadEnv, "ingestHeavyPack", JSON.stringify({ repo_did: repoDid })),
+      ),
+    ).toMatchObject({ err: { code: "unsupported" } });
 
     expect(
       parseEnvelope(
@@ -1199,13 +1243,15 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
               return Response.json({ ref_updates: [], rejected_commands: [], push_options: [] });
             }
             return Response.json({
-              new_pack_id: null,
-              packs_merged: 0,
-              packs_retired: 0,
-              objects_kept: 0,
-              objects_pruned: 0,
-              bytes_written: 0,
-              bytes_reclaimed: 0,
+              summary: {
+                new_pack_id: null,
+                packs_retired: 0,
+                objects_kept: 0,
+                objects_pruned: 0,
+                bytes_written: 0,
+                bytes_reclaimed: 0,
+              },
+              plan: null,
             });
           },
         };
@@ -1252,7 +1298,6 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
           repo_did: syncRepoDid,
           source_url: "https://git.example.test/org/repo.git",
           auth: { scheme: "none" },
-          ref_prefixes: [],
         }),
       ),
     );
@@ -1372,8 +1417,9 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
             seenSnapshotKeys.push(snapKey);
             expect(await env.OBJECTS.head(snapKey)).not.toBeNull();
             expect("kind" in parsed).toBe(false);
+            expect("git_wire" in parsed).toBe(false);
 
-            if (parsed.git_wire === true) {
+            if (parsed.mode === "git_upload_archive") {
               return new Response(fakeGitArchiveReply, {
                 status: 200,
                 headers: {
@@ -1453,7 +1499,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     expect(archResp.headers.get("Link")).toContain('rel="immutable"');
     expect(archResp.headers.get("Cache-Control")).toBe("public, max-age=300");
     expect(new Uint8Array(await archResp.arrayBuffer())).toEqual(fakeArchiveBytes);
-    expect(archiveCalls[0]?.body.git_wire).toBe(false);
+    expect(archiveCalls[0]?.body.mode).toBe("xrpc");
     expect(archiveCalls[0]?.body.format).toBe("tar.gz");
 
     // 3. Conditional 304 Not Modified passes through cleanly
@@ -1469,7 +1515,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     expect(notModResp.headers.get("ETag")).toBe('"etag-archive-1"');
     expect((await notModResp.arrayBuffer()).byteLength).toBe(0);
 
-    // 4. Offloaded POST /{repo}/git-upload-archive (`git_wire: true`)
+    // 4. Offloaded POST /{repo}/git-upload-archive (`mode: "git_upload_archive"`)
     const gitArchBody = concatBytes(
       pktLine("argument --format=tar.gz\n"),
       pktLine("argument main\n"),
@@ -1487,7 +1533,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     expect(gitArchResp.headers.get("Access-Control-Allow-Origin")).toBe("*");
     expect(gitArchResp.headers.get("Content-Type")).toBe("application/x-git-upload-archive-result");
     expect(new Uint8Array(await gitArchResp.arrayBuffer())).toEqual(fakeGitArchiveReply);
-    expect(archiveCalls.at(-1)?.body.git_wire).toBe(true);
+    expect(archiveCalls.at(-1)?.body.mode).toBe("git_upload_archive");
 
     // 5. Upstream 413 maps cleanly AND still deletes staged snapshot in `finally`
     failUploadPack = true;
@@ -1621,26 +1667,27 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
       httpMetadata: { contentType: "application/x-ndjson" },
     });
 
-    const pushRes = await rpcCommitPush<{ refs: RefSnapshotDto }>(stub, {
+    const pushRes = await rpcCommitPush(stub, {
       ref_updates: [
         { name: "refs/heads/main", transition: { kind: "create", new: built.commit.oidHex } },
       ],
       pack: {
-        pack_id: packId,
-        level: 0,
-        byte_size: built.pack.byteLength,
-        object_count: 2_500,
-        state: "Active",
-        created_at_secs: 1_700_005_000,
+        meta: {
+          pack_id: packId,
+          level: 0,
+          byte_size: built.pack.byteLength,
+          object_count: 2_500,
+          state: "Active",
+          created_at_secs: 1_700_005_000,
+        },
+        index: { kind: "staged", index_key: indexKey },
       },
-      objects: [],
-      commits: [],
-      index_key: indexKey,
     });
-    expect("ok" in pushRes).toBe(true);
-    if ("ok" in pushRes) {
-      expect(pushRes.ok.refs.refs["refs/heads/main"]).toBe(built.commit.oidHex);
-    }
+    expect(pushRes).toEqual({ ok: null });
+    const refsAfterSpill = parseEnvelope<RefSnapshotDto>(await stub.rpc("listRefs", "{}"));
+    expect("ok" in refsAfterSpill && refsAfterSpill.ok.refs["refs/heads/main"]).toBe(
+      built.commit.oidHex,
+    );
 
     // Verify objects across both flush batches (batch 1: 0..1999, batch 2: 2000..2499)
     const sampleOids = [
@@ -1713,14 +1760,16 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
 
     const badRes = await rpcCommitPush(stub, {
       pack: {
-        pack_id: badPackId,
-        level: 0,
-        byte_size: 1024,
-        object_count: 2_006,
-        state: "Active",
-        created_at_secs: 1_700_005_100,
+        meta: {
+          pack_id: badPackId,
+          level: 0,
+          byte_size: 1024,
+          object_count: 2_006,
+          state: "Active",
+          created_at_secs: 1_700_005_100,
+        },
+        index: { kind: "staged", index_key: badIndexKey },
       },
-      index_key: badIndexKey,
     });
     expect(badRes).toMatchObject({ err: { code: "corrupt" } });
     const badLookup = parseEnvelope<PackLocationDto[]>(
@@ -1760,26 +1809,32 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     expect(
       await rpcCommitPush(stub, {
         pack: {
-          pack_id: basePackId,
-          level: 0,
-          byte_size: 512,
-          object_count: 1,
-          state: "Active",
-          created_at_secs: 1_700_005_900,
-        },
-        objects: [
-          {
-            oid: existingDeltaOid,
-            kind: "blob",
+          meta: {
             pack_id: basePackId,
-            pack_offset: 777,
-            compressed_len: 16,
-            uncompressed_len: 32,
-            delta_base: seeded.baseBlob.oidHex,
+            level: 0,
+            byte_size: 512,
+            object_count: 1,
+            state: "Active",
+            created_at_secs: 1_700_005_900,
           },
-        ],
+          index: {
+            kind: "inline",
+            objects: [
+              {
+                oid: existingDeltaOid,
+                kind: "blob",
+                pack_id: basePackId,
+                pack_offset: 777,
+                compressed_len: 16,
+                uncompressed_len: 32,
+                delta_base: seeded.baseBlob.oidHex,
+              },
+            ],
+            commits: [],
+          },
+        },
       }),
-    ).toHaveProperty("ok");
+    ).toEqual({ ok: null });
 
     // 1. Preflight CAS conflict fails fast without inserting any staged objects
     const preflightPackId = "cas-preflight-pack";
@@ -1797,14 +1852,16 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
         },
       ],
       pack: {
-        pack_id: preflightPackId,
-        level: 0,
-        byte_size: 256,
-        object_count: 50,
-        state: "Active",
-        created_at_secs: 1_700_006_000,
+        meta: {
+          pack_id: preflightPackId,
+          level: 0,
+          byte_size: 256,
+          object_count: 50,
+          state: "Active",
+          created_at_secs: 1_700_006_000,
+        },
+        index: { kind: "staged", index_key: preflightIndexKey },
       },
-      index_key: preflightIndexKey,
     });
     expect(preflightRes).toMatchObject({ err: { code: "cas_conflict" } });
     expect(
@@ -1919,19 +1976,19 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
           ],
           new_default_branch: null,
           pack: {
-            pack_id: racePackId,
-            level: 0,
-            byte_size: 4096,
-            object_count: 2_101,
-            state: "Active",
-            created_at_secs: 1_700_006_100,
+            meta: {
+              pack_id: racePackId,
+              level: 0,
+              byte_size: 4096,
+              object_count: 2_101,
+              state: "Active",
+              created_at_secs: 1_700_006_100,
+            },
+            index: { kind: "staged", index_key: raceIndexKey },
           },
-          objects: [],
-          commits: [],
           record_writes: [],
           at_commit: null,
           outbox: null,
-          index_key: raceIndexKey,
         });
       } catch (err) {
         caughtCode = err instanceof PortBridgeError ? err.code : String(err);
@@ -2031,16 +2088,18 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     expect(
       await rpcCommitPush(stub, {
         pack: {
-          pack_id: extraPackId,
-          level: 0,
-          byte_size: 8192,
-          object_count: 2_051,
-          state: "Active",
-          created_at_secs: 1_700_007_000,
+          meta: {
+            pack_id: extraPackId,
+            level: 0,
+            byte_size: 8192,
+            object_count: 2_051,
+            state: "Active",
+            created_at_secs: 1_700_007_000,
+          },
+          index: { kind: "staged", index_key: extraIndexKey },
         },
-        index_key: extraIndexKey,
       }),
-    ).toHaveProperty("ok");
+    ).toEqual({ ok: null });
 
     const packsBefore = parseEnvelope<PackMetaDto[]>(await stub.rpc("listPacks", "{}"));
     expect("ok" in packsBefore).toBe(true);
@@ -2108,10 +2167,9 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
             state: "Active",
             created_at_secs: 1_700_007_200,
           },
-          new_objects: [],
+          objects: { kind: "staged", index_key: compactIndexKey },
           retire_pack_ids: retirePackIds,
           retiring_at: retiringAt,
-          index_key: compactIndexKey,
         }),
       ),
     );
@@ -2185,10 +2243,12 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
             state: "Active",
             created_at_secs: 1_700_007_300,
           },
-          new_objects: [],
+          objects: {
+            kind: "staged",
+            index_key: `staging/indexes/${seeded.repoDid}/does-not-exist.ndjson`,
+          },
           retire_pack_ids: [],
           retiring_at: retiringAt,
-          index_key: `staging/indexes/${seeded.repoDid}/does-not-exist.ndjson`,
         }),
       ),
     );
@@ -2238,10 +2298,9 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
             state: "Active",
             created_at_secs: 1_700_007_400,
           },
-          new_objects: [],
+          objects: { kind: "staged", index_key: corruptCompactIndexKey },
           retire_pack_ids: [l1PackId],
           retiring_at: retiringAt + 60,
-          index_key: corruptCompactIndexKey,
         }),
       ),
     );
@@ -2359,16 +2418,18 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     expect(
       await rpcCommitPush(stub, {
         pack: {
-          pack_id: packId,
-          level: 0,
-          byte_size: 4096,
-          object_count: 2_250,
-          state: "Active",
-          created_at_secs: 1_700_008_100,
+          meta: {
+            pack_id: packId,
+            level: 0,
+            byte_size: 4096,
+            object_count: 2_250,
+            state: "Active",
+            created_at_secs: 1_700_008_100,
+          },
+          index: { kind: "staged", index_key: indexKey },
         },
-        index_key: indexKey,
       }),
-    ).toHaveProperty("ok");
+    ).toEqual({ ok: null });
 
     // Stage snapshot directly from RepoDO SQLite to R2
     const snapshotKey = `staging/snapshots/${seeded.repoDid}/direct-2250.json`;
@@ -2380,25 +2441,26 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     const stagedObj = await env.OBJECTS.get(snapshotKey);
     expect(stagedObj).not.toBeNull();
     expect(stagedObj!.httpMetadata?.contentType).toBe("application/json");
-    const stagedSnap = (await stagedObj!.json()) as RepoGitSnapshotDto;
+    const stagedSnap = (await stagedObj!.json()) as TestRepoGitSnapshot;
 
-    const exportedRes = parseEnvelope<RepoGitSnapshotDto>(
-      await stub.rpc("exportGitSnapshot", "{}"),
+    const refsRpc = parseEnvelope<RefSnapshotDto>(await stub.rpc("listRefs", "{}"));
+    const packsRpc = parseEnvelope<PackMetaDto[]>(await stub.rpc("listPacks", "{}"));
+    const commitsRpc = parseEnvelope<CommitGraphPageDto>(
+      await stub.rpc("queryCommits", JSON.stringify({ tip: null, cursor: null, limit: 100 })),
     );
-    expect("ok" in exportedRes).toBe(true);
-    if ("ok" in exportedRes) {
-      expect(stagedSnap.object_format).toBe(exportedRes.ok.object_format);
-      expect(stagedSnap.default_branch).toBe(exportedRes.ok.default_branch);
-      expect(stagedSnap.refs).toEqual(exportedRes.ok.refs);
-      expect(stagedSnap.packs).toEqual(exportedRes.ok.packs);
-      expect(stagedSnap.objects.length).toBeGreaterThan(2_250);
-      expect(stagedSnap.objects).toHaveLength(exportedRes.ok.objects.length);
-      expect(stagedSnap.commits).toHaveLength(exportedRes.ok.commits.length);
-      expect(stagedSnap.commits).toHaveLength(26);
+    expect(stagedSnap.object_format).toBe("sha256");
+    expect(stagedSnap.default_branch).toBe("main");
+    expect("ok" in refsRpc && stagedSnap.refs).toEqual("ok" in refsRpc ? refsRpc.ok.refs : null);
+    expect("ok" in packsRpc && stagedSnap.packs).toEqual("ok" in packsRpc ? packsRpc.ok : null);
+    expect(stagedSnap.objects).toHaveLength(2_254);
+    expect(stagedSnap.objects.some((o) => o.oid === seeded.baseBlob.oidHex)).toBe(true);
+    expect(stagedSnap.objects.some((o) => o.oid === syntheticOid(0x61, 0))).toBe(true);
+    expect(stagedSnap.objects.some((o) => o.oid === syntheticOid(0x61, 2_249))).toBe(true);
+    expect(stagedSnap.commits).toHaveLength(26);
+    if ("ok" in commitsRpc) {
       const sortByOid = <T extends { oid: string }>(arr: readonly T[]): T[] =>
         [...arr].sort((a, b) => (a.oid < b.oid ? -1 : a.oid > b.oid ? 1 : 0));
-      expect(sortByOid(stagedSnap.objects)).toEqual(sortByOid(exportedRes.ok.objects));
-      expect(sortByOid(stagedSnap.commits)).toEqual(sortByOid(exportedRes.ok.commits));
+      expect(sortByOid(stagedSnap.commits)).toEqual(sortByOid(commitsRpc.ok.commits));
     }
 
     // Unit-test R2ChunkedWriter directly (single-put, multipart, exact-multiple, uploadPart abort, complete abort)

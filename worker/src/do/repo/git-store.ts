@@ -1,6 +1,6 @@
 import { bytesEqual, concatChunks, toSqlBlob } from "../../lib/encoding.js";
 import { PortBridgeError } from "../../lib/errors.js";
-import type { HostedRepoDto, ObjectFormatStr } from "../../types.js";
+import type { HostedRepoDto } from "../../types.js";
 import { nowUnixSecs, paginateLimitPlusOne } from "../util.js";
 
 // Cloudflare DO SQLite caps bound parameters at 100 per `sql.exec`:
@@ -16,7 +16,6 @@ const SNAPSHOT_PAGE_SIZE = 2_000;
 const SNAPSHOT_TEXT_FLUSH_CHARS = 64 * 1024;
 const DEFAULT_R2_MULTIPART_PART_BYTES = 5 * 1024 * 1024;
 const TEXT_ENCODER = new TextEncoder();
-const OID_HEX_RE = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/;
 
 type ObjectKindStr = "commit" | "tree" | "blob" | "tag";
 
@@ -78,21 +77,24 @@ export interface RefUpdateDto {
   transition: RefTransitionDto;
 }
 
-export interface RepoGitSnapshotDto {
-  object_format: ObjectFormatStr;
-  default_branch?: string | null;
-  refs: Record<string, string>;
-  packs: PackMetaDto[];
-  objects: PackLocationDto[];
-  commits: CommitRowDto[];
+type PackIndexDto =
+  | { kind: "inline"; objects: PackLocationDto[]; commits: CommitRowDto[] }
+  | { kind: "staged"; index_key: string };
+
+export interface PushPackDto {
+  meta: PackMetaDto;
+  index: PackIndexDto;
 }
+
+type CompactionIndexDto =
+  | { kind: "inline"; objects: PackLocationDto[] }
+  | { kind: "staged"; index_key: string };
 
 export interface CompactionSwapTxDto {
   new_pack: PackMetaDto;
-  new_objects: PackLocationDto[];
+  objects: CompactionIndexDto;
   retire_pack_ids: string[];
   retiring_at: number;
-  index_key?: string | null;
 }
 
 type SqlCommitRow = {
@@ -323,7 +325,7 @@ export function loadPackHeaders(sql: SqlStorage): PackMetaDto[] {
     .map((r) => decodePackMetaRow(r, false));
 }
 
-export function upsertPack(sql: SqlStorage, pack: PackMetaDto): void {
+function upsertPack(sql: SqlStorage, pack: PackMetaDto): void {
   const retiringAt = isRetiringPackState(pack.state)
     ? pack.state.Retiring.retiring_at_secs
     : null;
@@ -349,8 +351,18 @@ function buildRowPlaceholders(count: number, row = ROW_PLACEHOLDERS): string {
   return Array.from({ length: count }, () => row).join(", ");
 }
 
+function decodeOidHex(hex: string): Uint8Array {
+  try {
+    return Uint8Array.fromHex(hex);
+  } catch (err) {
+    throw PortBridgeError.corrupt(
+      `invalid OID hex: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
 function encodeParentsBlob(parents: readonly string[]): Uint8Array {
-  const parentBytes = parents.map((hex) => Uint8Array.fromHex(hex));
+  const parentBytes = parents.map(decodeOidHex);
   const totalParentBytes = parentBytes.reduce((sum, b) => sum + b.byteLength, 0);
   const parentsBlob = new Uint8Array(totalParentBytes);
   let off = 0;
@@ -361,27 +373,48 @@ function encodeParentsBlob(parents: readonly string[]): Uint8Array {
   return parentsBlob;
 }
 
-export function insertObjectsBatched(
+interface StagedObjectRow {
+  oid: string;
+  kind: number;
+  pack_offset: number;
+  compressed_len: number;
+  uncompressed_len: number;
+  delta_base: string | null;
+}
+
+function insertObjectsBatched(
   sql: SqlStorage,
-  objects: readonly PackLocationDto[],
+  objects: readonly (PackLocationDto | StagedObjectRow)[],
   replace: boolean,
+  stageId?: string,
 ): void {
   if (objects.length === 0) {
     return;
   }
-  const prefix = replace
-    ? "INSERT OR REPLACE INTO git_objects (oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base) VALUES "
-    : "INSERT INTO git_objects (oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base) VALUES ";
+  const staged = stageId !== undefined;
+  const table = staged ? "_staged_git_objects" : "git_objects";
+  const columns = staged
+    ? "(stage_id, oid, kind, pack_offset, compressed_len, uncompressed_len, delta_base)"
+    : "(oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base)";
+  const prefix = `${replace ? "INSERT OR REPLACE" : "INSERT"} INTO ${table} ${columns} VALUES `;
   const suffix = replace
     ? ""
-    : ` ON CONFLICT(oid) DO UPDATE SET
-         pack_id = excluded.pack_id,
-         pack_offset = excluded.pack_offset,
-         compressed_len = excluded.compressed_len,
-         uncompressed_len = excluded.uncompressed_len,
-         kind = excluded.kind,
-         delta_base = NULL
-       WHERE git_objects.delta_base IS NOT NULL AND excluded.delta_base IS NULL`;
+    : staged
+      ? ` ON CONFLICT(stage_id, oid) DO UPDATE SET
+           kind = excluded.kind,
+           pack_offset = excluded.pack_offset,
+           compressed_len = excluded.compressed_len,
+           uncompressed_len = excluded.uncompressed_len,
+           delta_base = NULL
+         WHERE _staged_git_objects.delta_base IS NOT NULL AND excluded.delta_base IS NULL`
+      : ` ON CONFLICT(oid) DO UPDATE SET
+           pack_id = excluded.pack_id,
+           pack_offset = excluded.pack_offset,
+           compressed_len = excluded.compressed_len,
+           uncompressed_len = excluded.uncompressed_len,
+           kind = excluded.kind,
+           delta_base = NULL
+         WHERE git_objects.delta_base IS NOT NULL AND excluded.delta_base IS NULL`;
 
   for (let i = 0; i < objects.length; i += SQL_BATCH_ROWS) {
     const end = Math.min(i + SQL_BATCH_ROWS, objects.length);
@@ -390,41 +423,101 @@ export function insertObjectsBatched(
     let p = 0;
     for (let j = i; j < end; j++) {
       const loc = objects[j]!;
-      params[p++] = toSqlBlob(Uint8Array.fromHex(loc.oid));
-      params[p++] = objectKindToInt(loc.kind);
-      params[p++] = loc.pack_id;
+      const oidBlob = toSqlBlob(decodeOidHex(loc.oid));
+      const kind = typeof loc.kind === "number" ? loc.kind : objectKindToInt(loc.kind);
+      const deltaBlob = loc.delta_base !== null ? toSqlBlob(decodeOidHex(loc.delta_base)) : null;
+      if (staged) {
+        params[p++] = stageId;
+        params[p++] = oidBlob;
+        params[p++] = kind;
+      } else {
+        params[p++] = oidBlob;
+        params[p++] = kind;
+        params[p++] = (loc as PackLocationDto).pack_id;
+      }
       params[p++] = loc.pack_offset;
       params[p++] = loc.compressed_len;
       params[p++] = loc.uncompressed_len;
-      params[p++] = loc.delta_base !== null ? toSqlBlob(Uint8Array.fromHex(loc.delta_base)) : null;
+      params[p++] = deltaBlob;
     }
     sql.exec(`${prefix}${buildRowPlaceholders(count)}${suffix}`, ...params);
   }
 }
 
-export function insertCommitsBatched(sql: SqlStorage, commits: readonly CommitRowDto[]): void {
+function insertCommitsBatched(
+  sql: SqlStorage,
+  commits: readonly CommitRowDto[],
+  stageId?: string,
+): void {
   if (commits.length === 0) {
     return;
   }
-  const prefix =
-    "INSERT OR IGNORE INTO git_commits (oid, tree_oid, parents, author_time, committer_time, author_line, summary) VALUES ";
+  const staged = stageId !== undefined;
+  const batchRows = staged ? STAGED_COMMIT_SQL_BATCH_ROWS : SQL_BATCH_ROWS;
+  const placeholders = staged ? STAGED_COMMIT_ROW_PLACEHOLDERS : ROW_PLACEHOLDERS;
+  const colsPerRow = staged ? 8 : 7;
+  const prefix = staged
+    ? "INSERT OR IGNORE INTO _staged_git_commits (stage_id, oid, tree_oid, parents, author_time, committer_time, author_line, summary) VALUES "
+    : "INSERT OR IGNORE INTO git_commits (oid, tree_oid, parents, author_time, committer_time, author_line, summary) VALUES ";
 
-  for (let i = 0; i < commits.length; i += SQL_BATCH_ROWS) {
-    const end = Math.min(i + SQL_BATCH_ROWS, commits.length);
+  for (let i = 0; i < commits.length; i += batchRows) {
+    const end = Math.min(i + batchRows, commits.length);
     const count = end - i;
-    const params: unknown[] = new Array(count * 7);
+    const params: unknown[] = new Array(count * colsPerRow);
     let p = 0;
     for (let j = i; j < end; j++) {
       const c = commits[j]!;
-      params[p++] = toSqlBlob(Uint8Array.fromHex(c.oid));
-      params[p++] = toSqlBlob(Uint8Array.fromHex(c.tree_oid));
+      if (staged) {
+        params[p++] = stageId;
+      }
+      params[p++] = toSqlBlob(decodeOidHex(c.oid));
+      params[p++] = toSqlBlob(decodeOidHex(c.tree_oid));
       params[p++] = toSqlBlob(encodeParentsBlob(c.parents));
       params[p++] = c.author_time;
       params[p++] = c.committer_time;
       params[p++] = c.author_line;
       params[p++] = c.summary;
     }
-    sql.exec(`${prefix}${buildRowPlaceholders(count)}`, ...params);
+    sql.exec(`${prefix}${buildRowPlaceholders(count, placeholders)}`, ...params);
+  }
+}
+
+function checkRefTransition(
+  name: string,
+  currentOid: Uint8Array | null,
+  transition: RefTransitionDto,
+): Uint8Array | null {
+  switch (transition.kind) {
+    case "create": {
+      if (currentOid !== null) {
+        throw PortBridgeError.casConflict(`ref ${name} already exists at ${currentOid.toHex()}`);
+      }
+      return Uint8Array.fromHex(transition.new);
+    }
+    case "advance": {
+      const expectedOld = Uint8Array.fromHex(transition.old);
+      if (currentOid === null || !bytesEqual(currentOid, expectedOld)) {
+        throw PortBridgeError.casConflict(
+          `ref ${name} expected ${transition.old}, found ${currentOid ? currentOid.toHex() : "none"}`,
+        );
+      }
+      return Uint8Array.fromHex(transition.new);
+    }
+    case "delete": {
+      const expectedOld = Uint8Array.fromHex(transition.old);
+      if (currentOid === null || !bytesEqual(currentOid, expectedOld)) {
+        throw PortBridgeError.casConflict(
+          `ref ${name} delete expected ${transition.old}, found ${currentOid ? currentOid.toHex() : "none"}`,
+        );
+      }
+      return null;
+    }
+    default: {
+      const unknownTransition: never = transition;
+      throw PortBridgeError.invalidInput(
+        `unknown RefTransition kind: ${JSON.stringify(unknownTransition)}`,
+      );
+    }
   }
 }
 
@@ -440,173 +533,45 @@ export function verifyRefUpdatesCas(sql: SqlStorage, refUpdates: readonly RefUpd
         .toArray();
       currentOid = rows[0] ? new Uint8Array(rows[0].oid) : null;
     }
-
-    switch (update.transition.kind) {
-      case "create": {
-        if (currentOid !== null) {
-          throw PortBridgeError.casConflict(
-            `ref ${update.name} already exists at ${currentOid.toHex()}`,
-          );
-        }
-        simulated.set(update.name, Uint8Array.fromHex(update.transition.new));
-        break;
-      }
-      case "advance": {
-        const expectedOld = Uint8Array.fromHex(update.transition.old);
-        if (currentOid === null || !bytesEqual(currentOid, expectedOld)) {
-          throw PortBridgeError.casConflict(
-            `ref ${update.name} expected ${update.transition.old}, found ${currentOid ? currentOid.toHex() : "none"}`,
-          );
-        }
-        simulated.set(update.name, Uint8Array.fromHex(update.transition.new));
-        break;
-      }
-      case "delete": {
-        const expectedOld = Uint8Array.fromHex(update.transition.old);
-        if (currentOid === null || !bytesEqual(currentOid, expectedOld)) {
-          throw PortBridgeError.casConflict(
-            `ref ${update.name} delete expected ${update.transition.old}, found ${currentOid ? currentOid.toHex() : "none"}`,
-          );
-        }
-        simulated.set(update.name, null);
-        break;
-      }
-      default: {
-        const unknownTransition: never = update.transition;
-        throw PortBridgeError.invalidInput(
-          `unknown RefTransition kind: ${JSON.stringify(unknownTransition)}`,
-        );
-      }
-    }
+    simulated.set(update.name, checkRefTransition(update.name, currentOid, update.transition));
   }
-}
-
-function isValidOidHex(value: unknown): value is string {
-  return typeof value === "string" && OID_HEX_RE.test(value);
-}
-
-function isNonNegSafeInt(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
-function isSafeInt(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value);
-}
-
-type StagedObjectRow = Omit<PackLocationDto, "pack_id">;
-
-export function ensureStagedIndexTables(sql: SqlStorage): void {
-  sql.exec(
-    `CREATE TABLE IF NOT EXISTS _staged_git_objects (
-      stage_id TEXT NOT NULL,
-      oid BLOB NOT NULL,
-      kind INTEGER NOT NULL,
-      pack_offset INTEGER NOT NULL,
-      compressed_len INTEGER NOT NULL,
-      uncompressed_len INTEGER NOT NULL,
-      delta_base BLOB,
-      PRIMARY KEY (stage_id, oid)
-    )`,
-  );
-  sql.exec(
-    `CREATE TABLE IF NOT EXISTS _staged_git_commits (
-      stage_id TEXT NOT NULL,
-      oid BLOB NOT NULL,
-      tree_oid BLOB NOT NULL,
-      parents BLOB NOT NULL,
-      author_time INTEGER NOT NULL,
-      committer_time INTEGER NOT NULL,
-      author_line TEXT NOT NULL,
-      summary TEXT NOT NULL,
-      PRIMARY KEY (stage_id, oid)
-    )`,
-  );
 }
 
 export function initStagedIndexTables(storage: DurableObjectStorage): void {
   storage.transactionSync(() => {
-    ensureStagedIndexTables(storage.sql);
+    storage.sql.exec(
+      `CREATE TABLE IF NOT EXISTS _staged_git_objects (
+        stage_id TEXT NOT NULL,
+        oid BLOB NOT NULL,
+        kind INTEGER NOT NULL,
+        pack_offset INTEGER NOT NULL,
+        compressed_len INTEGER NOT NULL,
+        uncompressed_len INTEGER NOT NULL,
+        delta_base BLOB,
+        PRIMARY KEY (stage_id, oid)
+      )`,
+    );
+    storage.sql.exec(
+      `CREATE TABLE IF NOT EXISTS _staged_git_commits (
+        stage_id TEXT NOT NULL,
+        oid BLOB NOT NULL,
+        tree_oid BLOB NOT NULL,
+        parents BLOB NOT NULL,
+        author_time INTEGER NOT NULL,
+        committer_time INTEGER NOT NULL,
+        author_line TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        PRIMARY KEY (stage_id, oid)
+      )`,
+    );
     storage.sql.exec("DELETE FROM _staged_git_objects");
     storage.sql.exec("DELETE FROM _staged_git_commits");
   });
 }
 
 export function clearStagedIndex(sql: SqlStorage, stageId: string): void {
-  ensureStagedIndexTables(sql);
   sql.exec("DELETE FROM _staged_git_objects WHERE stage_id = ?", stageId);
   sql.exec("DELETE FROM _staged_git_commits WHERE stage_id = ?", stageId);
-}
-
-function insertStagedObjectsBatched(
-  sql: SqlStorage,
-  stageId: string,
-  objects: readonly StagedObjectRow[],
-  replace: boolean,
-): void {
-  if (objects.length === 0) {
-    return;
-  }
-  const prefix = replace
-    ? "INSERT OR REPLACE INTO _staged_git_objects (stage_id, oid, kind, pack_offset, compressed_len, uncompressed_len, delta_base) VALUES "
-    : "INSERT INTO _staged_git_objects (stage_id, oid, kind, pack_offset, compressed_len, uncompressed_len, delta_base) VALUES ";
-  const suffix = replace
-    ? ""
-    : ` ON CONFLICT(stage_id, oid) DO UPDATE SET
-         kind = excluded.kind,
-         pack_offset = excluded.pack_offset,
-         compressed_len = excluded.compressed_len,
-         uncompressed_len = excluded.uncompressed_len,
-         delta_base = NULL
-       WHERE _staged_git_objects.delta_base IS NOT NULL AND excluded.delta_base IS NULL`;
-
-  for (let i = 0; i < objects.length; i += SQL_BATCH_ROWS) {
-    const end = Math.min(i + SQL_BATCH_ROWS, objects.length);
-    const count = end - i;
-    const params: unknown[] = new Array(count * 7);
-    let p = 0;
-    for (let j = i; j < end; j++) {
-      const loc = objects[j]!;
-      params[p++] = stageId;
-      params[p++] = toSqlBlob(Uint8Array.fromHex(loc.oid));
-      params[p++] = objectKindToInt(loc.kind);
-      params[p++] = loc.pack_offset;
-      params[p++] = loc.compressed_len;
-      params[p++] = loc.uncompressed_len;
-      params[p++] = loc.delta_base !== null ? toSqlBlob(Uint8Array.fromHex(loc.delta_base)) : null;
-    }
-    sql.exec(`${prefix}${buildRowPlaceholders(count)}${suffix}`, ...params);
-  }
-}
-
-function insertStagedCommitsBatched(
-  sql: SqlStorage,
-  stageId: string,
-  commits: readonly CommitRowDto[],
-): void {
-  if (commits.length === 0) {
-    return;
-  }
-  const prefix =
-    "INSERT OR IGNORE INTO _staged_git_commits (stage_id, oid, tree_oid, parents, author_time, committer_time, author_line, summary) VALUES ";
-
-  for (let i = 0; i < commits.length; i += STAGED_COMMIT_SQL_BATCH_ROWS) {
-    const end = Math.min(i + STAGED_COMMIT_SQL_BATCH_ROWS, commits.length);
-    const count = end - i;
-    const params: unknown[] = new Array(count * 8);
-    let p = 0;
-    for (let j = i; j < end; j++) {
-      const c = commits[j]!;
-      params[p++] = stageId;
-      params[p++] = toSqlBlob(Uint8Array.fromHex(c.oid));
-      params[p++] = toSqlBlob(Uint8Array.fromHex(c.tree_oid));
-      params[p++] = toSqlBlob(encodeParentsBlob(c.parents));
-      params[p++] = c.author_time;
-      params[p++] = c.committer_time;
-      params[p++] = c.author_line;
-      params[p++] = c.summary;
-    }
-    sql.exec(`${prefix}${buildRowPlaceholders(count, STAGED_COMMIT_ROW_PLACEHOLDERS)}`, ...params);
-  }
 }
 
 function parseStagedIndexLine(
@@ -635,43 +600,21 @@ function parseStagedIndexLine(
         `malformed staged object row on line ${lineNumber}: expected 7 elements, got ${parsed.length}`,
       );
     }
-    const oid = parsed[1];
     const kindNum = parsed[2];
-    const packOffset = parsed[3];
-    const compressedLen = parsed[4];
-    const uncompressedLen = parsed[5];
-    const deltaBase = parsed[6];
-
-    if (!isValidOidHex(oid)) {
-      throw PortBridgeError.corrupt(`invalid object oid on staged index line ${lineNumber}`);
-    }
     if (typeof kindNum !== "number" || !Number.isInteger(kindNum) || kindNum < 1 || kindNum > 4) {
       throw PortBridgeError.corrupt(
         `invalid object kind on staged index line ${lineNumber}: ${String(kindNum)}`,
       );
     }
-    if (
-      !isNonNegSafeInt(packOffset) ||
-      !isNonNegSafeInt(compressedLen) ||
-      !isNonNegSafeInt(uncompressedLen)
-    ) {
-      throw PortBridgeError.corrupt(
-        `invalid object offset/length on staged index line ${lineNumber}`,
-      );
-    }
-    if (deltaBase !== null && (!isValidOidHex(deltaBase) || deltaBase.length !== oid.length)) {
-      throw PortBridgeError.corrupt(`invalid delta_base oid on staged index line ${lineNumber}`);
-    }
-
     return {
       kind: "object",
       row: {
-        oid: oid.toLowerCase(),
-        kind: objectKindFromInt(kindNum),
-        pack_offset: packOffset,
-        compressed_len: compressedLen,
-        uncompressed_len: uncompressedLen,
-        delta_base: deltaBase !== null ? deltaBase.toLowerCase() : null,
+        oid: parsed[1] as string,
+        kind: kindNum,
+        pack_offset: parsed[3] as number,
+        compressed_len: parsed[4] as number,
+        uncompressed_len: parsed[5] as number,
+        delta_base: parsed[6] as string | null,
       },
     };
   }
@@ -682,44 +625,19 @@ function parseStagedIndexLine(
         `malformed staged commit row on line ${lineNumber}: expected 8 elements, got ${parsed.length}`,
       );
     }
-    const oid = parsed[1];
-    const treeOid = parsed[2];
-    const parentsRaw = parsed[3];
-    const authorTime = parsed[4];
-    const committerTime = parsed[5];
-    const authorLine = parsed[6];
-    const summary = parsed[7];
-
-    if (!isValidOidHex(oid) || !isValidOidHex(treeOid) || treeOid.length !== oid.length) {
-      throw PortBridgeError.corrupt(`invalid commit/tree oid on staged index line ${lineNumber}`);
-    }
-    if (!Array.isArray(parentsRaw)) {
+    if (!Array.isArray(parsed[3])) {
       throw PortBridgeError.corrupt(`invalid parents list on staged index line ${lineNumber}`);
     }
-    const parents: string[] = [];
-    for (const parent of parentsRaw) {
-      if (!isValidOidHex(parent) || parent.length !== oid.length) {
-        throw PortBridgeError.corrupt(`invalid parent oid on staged index line ${lineNumber}`);
-      }
-      parents.push(parent.toLowerCase());
-    }
-    if (!isSafeInt(authorTime) || !isSafeInt(committerTime)) {
-      throw PortBridgeError.corrupt(`invalid commit timestamp on staged index line ${lineNumber}`);
-    }
-    if (typeof authorLine !== "string" || typeof summary !== "string") {
-      throw PortBridgeError.corrupt(`invalid commit text fields on staged index line ${lineNumber}`);
-    }
-
     return {
       kind: "commit",
       row: {
-        oid: oid.toLowerCase(),
-        tree_oid: treeOid.toLowerCase(),
-        parents,
-        author_time: authorTime,
-        committer_time: committerTime,
-        author_line: authorLine,
-        summary,
+        oid: parsed[1] as string,
+        tree_oid: parsed[2] as string,
+        parents: parsed[3] as string[],
+        author_time: parsed[4] as number,
+        committer_time: parsed[5] as number,
+        author_line: parsed[6] as string,
+        summary: parsed[7] as string,
       },
     };
   }
@@ -736,8 +654,6 @@ export async function streamStagedIndexIntoStaging(
   stageId: string,
   replace: boolean,
 ): Promise<void> {
-  ensureStagedIndexTables(storage.sql);
-
   const obj = await bucket.get(indexKey);
   if (!obj) {
     throw PortBridgeError.notFound(`staged pack index not found: ${indexKey}`);
@@ -758,7 +674,7 @@ export async function streamStagedIndexIntoStaging(
     const batch = objectBatch;
     objectBatch = [];
     storage.transactionSync(() => {
-      insertStagedObjectsBatched(storage.sql, stageId, batch, replace);
+      insertObjectsBatched(storage.sql, batch, replace, stageId);
     });
   };
 
@@ -769,7 +685,7 @@ export async function streamStagedIndexIntoStaging(
     const batch = commitBatch;
     commitBatch = [];
     storage.transactionSync(() => {
-      insertStagedCommitsBatched(storage.sql, stageId, batch);
+      insertCommitsBatched(storage.sql, batch, stageId);
     });
   };
 
@@ -841,8 +757,8 @@ export async function streamStagedIndexIntoStaging(
       objectBatch = [];
       commitBatch = [];
       storage.transactionSync(() => {
-        insertStagedObjectsBatched(storage.sql, stageId, objectsToFlush, replace);
-        insertStagedCommitsBatched(storage.sql, stageId, commitsToFlush);
+        insertObjectsBatched(storage.sql, objectsToFlush, replace, stageId);
+        insertCommitsBatched(storage.sql, commitsToFlush, stageId);
       });
     }
   } finally {
@@ -857,7 +773,7 @@ export async function streamStagedIndexIntoStaging(
   }
 }
 
-export function mergeStagedIndexIntoRepo(
+function mergeStagedIndexIntoRepo(
   sql: SqlStorage,
   stageId: string,
   packId: string,
@@ -902,13 +818,11 @@ export function mergeStagedIndexIntoRepo(
 
 export function applyGitPush(
   sql: SqlStorage,
-  currentDefaultBranch: string,
   refUpdates: readonly RefUpdateDto[],
   newDefaultBranch: string | null,
-  pack: PackMetaDto | null,
-  objects: readonly PackLocationDto[],
-  commits: readonly CommitRowDto[],
-): string {
+  pack: PushPackDto | null | undefined,
+  stageId?: string,
+): void {
   const now = nowUnixSecs();
 
   // 1. Atomic Ref CAS verification & mutation
@@ -917,77 +831,41 @@ export function applyGitPush(
       .exec<{ oid: ArrayBuffer }>("SELECT oid FROM git_refs WHERE name = ?", update.name)
       .toArray();
     const currentOid = rows[0] ? new Uint8Array(rows[0].oid) : null;
-
-    switch (update.transition.kind) {
-      case "create": {
-        if (currentOid !== null) {
-          throw PortBridgeError.casConflict(
-            `ref ${update.name} already exists at ${currentOid.toHex()}`,
-          );
-        }
-        const newOid = Uint8Array.fromHex(update.transition.new);
-        sql.exec(
-          "INSERT INTO git_refs (name, oid, updated_at) VALUES (?, ?, ?)",
-          update.name,
-          toSqlBlob(newOid),
-          now,
-        );
-        break;
-      }
-      case "advance": {
-        const expectedOld = Uint8Array.fromHex(update.transition.old);
-        if (currentOid === null || !bytesEqual(currentOid, expectedOld)) {
-          throw PortBridgeError.casConflict(
-            `ref ${update.name} expected ${update.transition.old}, found ${currentOid ? currentOid.toHex() : "none"}`,
-          );
-        }
-        const newOid = Uint8Array.fromHex(update.transition.new);
-        sql.exec(
-          "UPDATE git_refs SET oid = ?, updated_at = ? WHERE name = ?",
-          toSqlBlob(newOid),
-          now,
-          update.name,
-        );
-        break;
-      }
-      case "delete": {
-        const expectedOld = Uint8Array.fromHex(update.transition.old);
-        if (currentOid === null || !bytesEqual(currentOid, expectedOld)) {
-          throw PortBridgeError.casConflict(
-            `ref ${update.name} delete expected ${update.transition.old}, found ${currentOid ? currentOid.toHex() : "none"}`,
-          );
-        }
-        sql.exec("DELETE FROM git_refs WHERE name = ?", update.name);
-        break;
-      }
-      default: {
-        const unknownTransition: never = update.transition;
-        throw PortBridgeError.invalidInput(
-          `unknown RefTransition kind: ${JSON.stringify(unknownTransition)}`,
-        );
-      }
+    const nextOid = checkRefTransition(update.name, currentOid, update.transition);
+    if (nextOid === null) {
+      sql.exec("DELETE FROM git_refs WHERE name = ?", update.name);
+    } else if (currentOid === null) {
+      sql.exec(
+        "INSERT INTO git_refs (name, oid, updated_at) VALUES (?, ?, ?)",
+        update.name,
+        toSqlBlob(nextOid),
+        now,
+      );
+    } else {
+      sql.exec(
+        "UPDATE git_refs SET oid = ?, updated_at = ? WHERE name = ?",
+        toSqlBlob(nextOid),
+        now,
+        update.name,
+      );
     }
   }
 
   // 2. Optional default branch update
-  let defaultBranch = currentDefaultBranch;
   if (newDefaultBranch !== null) {
     sql.exec("UPDATE repo_meta SET default_branch = ? WHERE id = 1", newDefaultBranch);
-    defaultBranch = newDefaultBranch;
   }
 
-  // 3. Packfile metadata
-  if (pack !== null) {
-    upsertPack(sql, pack);
+  // 3. Packfile metadata + object/commit index (inline or merged from staging)
+  if (pack != null) {
+    upsertPack(sql, pack.meta);
+    if (stageId !== undefined) {
+      mergeStagedIndexIntoRepo(sql, stageId, pack.meta.pack_id, false);
+    } else if (pack.index.kind === "inline") {
+      insertObjectsBatched(sql, pack.index.objects, false);
+      insertCommitsBatched(sql, pack.index.commits);
+    }
   }
-
-  // 4. Pack object locations (full objects supersede prior delta rows)
-  insertObjectsBatched(sql, objects, false);
-
-  // 5. Commit-graph rows
-  insertCommitsBatched(sql, commits);
-
-  return defaultBranch;
 }
 
 function queryObjectsByHex(
@@ -1204,11 +1082,22 @@ export function queryCommits(sql: SqlStorage, query: CommitGraphQueryDto): Commi
   return { commits: page.items, next_cursor: page.nextCursor };
 }
 
-export function finishCompactionSwap(sql: SqlStorage, swapTx: CompactionSwapTxDto): void {
-  // 1. Re-point any inline surviving reachable objects to the new L1 pack.
-  insertObjectsBatched(sql, swapTx.new_objects, true);
+export function applyCompaction(
+  sql: SqlStorage,
+  swapTx: CompactionSwapTxDto,
+  stageId?: string,
+): void {
+  // 1. Insert the new consolidated L1 pack metadata row.
+  upsertPack(sql, swapTx.new_pack);
 
-  // 2. Prune unreachable object rows still pointing to retired packs, and
+  // 2. Re-point surviving reachable objects to the new L1 pack (inline or merged from staging).
+  if (stageId !== undefined) {
+    mergeStagedIndexIntoRepo(sql, stageId, swapTx.new_pack.pack_id, true);
+  } else if (swapTx.objects.kind === "inline") {
+    insertObjectsBatched(sql, swapTx.objects.objects, true);
+  }
+
+  // 3. Prune unreachable object rows still pointing to retired packs, and
   //    mark superseded packs `retiring` with grace timestamp.
   const retireIds = swapTx.retire_pack_ids.filter((id) => id !== swapTx.new_pack.pack_id);
   if (retireIds.length > 0) {
@@ -1224,19 +1113,11 @@ export function finishCompactionSwap(sql: SqlStorage, swapTx: CompactionSwapTxDt
     );
   }
 
-  // 3. Prune unreachable commit-graph rows and clear pending schedule.
+  // 4. Prune unreachable commit-graph rows and clear pending schedule.
   sql.exec(
     "DELETE FROM git_commits WHERE NOT EXISTS (SELECT 1 FROM git_objects WHERE git_objects.oid = git_commits.oid)",
   );
   sql.exec("DELETE FROM compaction_schedule WHERE id = 1");
-}
-
-export function applyCompaction(sql: SqlStorage, swapTx: CompactionSwapTxDto): void {
-  // 1. Insert the new consolidated L1 pack metadata row.
-  upsertPack(sql, swapTx.new_pack);
-
-  // 2. Re-point objects, retire old packs, and prune unreachable commits.
-  finishCompactionSwap(sql, swapTx);
 }
 
 export function scheduleCompaction(sql: SqlStorage, delaySecs: number): void {
@@ -1490,32 +1371,4 @@ export async function stageGitSnapshot(
     await writer.abort();
     throw err;
   }
-}
-
-export function exportGitSnapshot(sql: SqlStorage, meta: HostedRepoDto): RepoGitSnapshotDto {
-  const refSnapshot = loadRefSnapshot(sql, meta.default_branch);
-  const packs = loadPacks(sql);
-
-  const objectRows = sql
-    .exec<SqlPackObjectRow & { oid: ArrayBuffer }>(
-      "SELECT oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base FROM git_objects ORDER BY pack_id ASC, pack_offset ASC",
-    )
-    .toArray();
-  const objects = objectRows.map((r) => decodePackLocation(new Uint8Array(r.oid).toHex(), r));
-
-  const commitRows = sql
-    .exec<SqlCommitRow>(
-      "SELECT oid, tree_oid, parents, author_time, committer_time, author_line, summary FROM git_commits ORDER BY committer_time DESC, oid ASC",
-    )
-    .toArray();
-  const commits = commitRows.map((r) => decodeCommitRow(r));
-
-  return {
-    object_format: meta.object_format,
-    default_branch: meta.default_branch,
-    refs: refSnapshot.refs,
-    packs,
-    objects,
-    commits,
-  };
 }

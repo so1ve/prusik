@@ -16,7 +16,6 @@ const COMPUTE_UPLOAD_PACK_ENDPOINT = "/_internal/compute/upload-pack";
 const COMPUTE_ARCHIVE_ENDPOINT = "/_internal/compute/archive";
 
 const COMPUTE_ENDPOINTS: Record<string, string> = {
-  ingestHeavyPack: "/_internal/compute/ingest-pack",
   runCompaction: "/_internal/compute/compact",
   runRemoteSync: "/_internal/compute/remote-sync",
   runLocalFork: "/_internal/compute/local-fork",
@@ -28,6 +27,16 @@ export interface StreamingReceivePackPlanDto {
   snapshot_key: string;
 }
 
+interface ArchiveComputeBaseDto {
+  kind: "archive";
+  repo_did: string;
+  object_format: ObjectFormatStr;
+  snapshot_key: string;
+  refspec: string;
+  prefix: string;
+  format: string;
+}
+
 export type ComputeStreamSpecDto =
   | {
       kind: "upload_pack";
@@ -36,21 +45,15 @@ export type ComputeStreamSpecDto =
       snapshot_key: string;
       request_body_b64: string;
     }
-  | {
-      kind: "archive";
-      repo_did: string;
-      object_format: ObjectFormatStr;
-      snapshot_key: string;
-      refspec: string;
-      prefix: string;
-      format: string;
-      git_wire: boolean;
-      visibility?: VisibilityStr | null;
-      service_url?: string | null;
+  | (ArchiveComputeBaseDto & { mode: "git_upload_archive" })
+  | (ArchiveComputeBaseDto & {
+      mode: "xrpc";
+      visibility: VisibilityStr;
+      service_url: string;
       if_none_match?: string | null;
       if_range?: string | null;
       range?: string | null;
-    };
+    });
 
 /**
  * Deterministically hashes `shardKey` into a bounded container pool slot

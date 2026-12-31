@@ -127,7 +127,6 @@ pub struct HttpFetchRequestDto {
     pub method: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
-    pub has_body: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_response_bytes: Option<u64>,
 }

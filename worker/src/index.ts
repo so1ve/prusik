@@ -1,4 +1,5 @@
 import {
+  DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES,
   buildKnotConfig,
   isComputeOffloadEnabled,
   requireSigningKeyHex,
@@ -393,40 +394,41 @@ async function handleRequest(
     const { limitBytes, isReceivePack } = classifyRequestBodyRoute(method, url.pathname);
     let buffered: Uint8Array | null = null;
     if (isReceivePack && isComputeOffloadEnabled(env)) {
-      const offloadThreshold = Math.min(limitBytes, resolveComputeOffloadThresholdBytes(env));
+      const offloadThreshold = Math.min(
+        DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES,
+        resolveComputeOffloadThresholdBytes(env),
+      );
+      const contentEncoding = request.headers.get("Content-Encoding");
       const declaredLen = parseContentLength(request.headers);
-      if (declaredLen !== null && declaredLen > offloadThreshold) {
+      if (
+        contentEncoding?.trim().toLowerCase() === "gzip" ||
+        (declaredLen !== null && declaredLen > offloadThreshold)
+      ) {
         return handleStreamingReceivePack(
           env,
           wasmReq,
           request.body,
-          request.headers.get("Content-Encoding"),
+          contentEncoding,
           configJson,
           signingKeyHex,
           bridge,
           hasAuth,
         );
       }
-      if (declaredLen === null) {
-        // Chunked Transfer-Encoding (used by real `git` for packs > 1 MiB):
-        // stay on the normal WASM path for bodies within `offloadThreshold`
-        // (default 8 MiB) so small pushes never wake compute; spill seamlessly
-        // to streaming compute if the body overflows `offloadThreshold`.
-        const bodyResult = await readBoundedOrSpillStream(request.body, offloadThreshold);
-        if (bodyResult.kind === "spilled") {
-          return handleStreamingReceivePack(
-            env,
-            wasmReq,
-            bodyResult.stream,
-            request.headers.get("Content-Encoding"),
-            configJson,
-            signingKeyHex,
-            bridge,
-            hasAuth,
-          );
-        }
-        buffered = bodyResult.bytes;
+      const bodyResult = await readBoundedOrSpillStream(request.body, offloadThreshold);
+      if (bodyResult.kind === "spilled") {
+        return handleStreamingReceivePack(
+          env,
+          wasmReq,
+          bodyResult.stream,
+          contentEncoding,
+          configJson,
+          signingKeyHex,
+          bridge,
+          hasAuth,
+        );
       }
+      buffered = bodyResult.bytes;
     }
 
     if (buffered !== null) {

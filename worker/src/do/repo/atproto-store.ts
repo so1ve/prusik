@@ -8,7 +8,7 @@ const EXPORT_FRAME_WINDOW = 5_000;
 
 type RepoRoleStr = "owner" | "collaborator" | "member" | "stranger";
 
-export interface CommitHeadDto {
+interface CommitHeadDto {
   cid: string;
   rev: string;
   data_cid: string;
@@ -63,10 +63,6 @@ export interface RecordCommitTxDto {
   writes: RecordWriteDto[];
   at_commit: SignedAtCommitDto;
   outbox: OutboxEntryDto | null;
-}
-
-export interface RecordCommitResultDto {
-  head: CommitHeadDto;
 }
 
 interface RecordVersionEntryDto {
@@ -636,5 +632,4 @@ export function listPrivateOps(
 
 export function markOutboxDelivered(sql: SqlStorage, rev: string): void {
   sql.exec("DELETE FROM outbox WHERE rev = ? AND visibility = 'public'", rev);
-  prunePrivateOutbox(sql);
 }

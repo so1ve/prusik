@@ -36,9 +36,7 @@ interface KnotSettingsDto {
   ssh_gateway_secret?: string | null;
   trusted_indexers?: string[];
   compute_offload_threshold_bytes?: number;
-  compute_offload_enabled?: boolean;
   compaction_policy?: CompactionPolicyPatchDto;
-  runtime_profile?: "wasm" | "native";
 }
 
 export const DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES = 8 * 1024 * 1024;
@@ -142,7 +140,7 @@ export function resolveHttpRequestTimeoutSecs(env: Env): number | null {
   );
 }
 
-export function resolveCompactionPolicyPatch(env: Env): CompactionPolicyPatchDto | null {
+function resolveCompactionPolicyPatch(env: Env): CompactionPolicyPatchDto | null {
   const minL0Packs = parseOptionalNonNegativeInt(
     "PRUSIK_COMPACTION_MIN_L0_PACKS",
     env.PRUSIK_COMPACTION_MIN_L0_PACKS,
@@ -244,8 +242,6 @@ export function buildKnotConfig(env: Env): KnotSettingsDto {
     contact_email: trimmedOrNull(env.PRUSIK_CONTACT_EMAIL),
     privacy_policy_url: trimmedOrNull(env.PRUSIK_PRIVACY_POLICY_URL),
     terms_of_service_url: trimmedOrNull(env.PRUSIK_TERMS_OF_SERVICE_URL),
-    compute_offload_enabled: isComputeOffloadEnabled(env),
-    runtime_profile: "wasm",
   };
 
   if (adminSecret !== null) {

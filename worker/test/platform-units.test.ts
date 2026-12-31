@@ -156,8 +156,11 @@ describe("Phase 1 platform drivers", () => {
     ).rejects.toMatchObject({ code: "already_exists" });
 
     const meta = await store.head("packs/r2unit/a.pack");
+    expect(meta?.key).toBe("packs/r2unit/a.pack");
     expect(meta?.size).toBe(16);
-    expect(meta?.content_type).toBe("application/octet-stream");
+    expect(meta?.last_modified_secs).toBeTypeOf("number");
+    expect("etag" in meta!).toBe(false);
+    expect("content_type" in meta!).toBe(false);
 
     const full = await store.get("packs/r2unit/a.pack");
     expect(full).toEqual(payload);
@@ -228,7 +231,7 @@ describe("Phase 1 platform drivers", () => {
     expect(parsedGet.searchParams.get("X-Amz-Expires")).toBe("900");
     expect(parsedGet.searchParams.get("X-Amz-SignedHeaders")).toBe("host");
     expect(signedGet.headers).toEqual([]);
-    expect(signedGet.expires_at_secs).toBe(Math.floor(fixedDate.getTime() / 1000) + 900);
+    expect("expires_at_secs" in signedGet).toBe(false);
 
     const getCanonicalQuery = [
       "X-Amz-Algorithm=AWS4-HMAC-SHA256",
@@ -276,7 +279,7 @@ describe("Phase 1 platform drivers", () => {
     expect(
       signedPut.headers.some(([name]) => name.toLowerCase() === "content-length"),
     ).toBe(false);
-    expect(signedPut.expires_at_secs).toBe(Math.floor(fixedDate.getTime() / 1000) + 900);
+    expect("expires_at_secs" in signedPut).toBe(false);
 
     // Independently verify PUT AWS SigV4 signature via node:crypto HMAC-SHA256
     const putCanonicalQuery = [

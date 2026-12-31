@@ -315,13 +315,16 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
       await rpcCommitPush(stub, {
         ref_updates: [{ name: "refs/heads/main", transition: { kind: "create", new: oid1 } }],
         pack: {
-          pack_id: "p-empty-inline",
-          level: 0,
-          byte_size: 0,
-          object_count: 0,
-          inline_bytes: "",
-          state: "Active",
-          created_at_secs: 1_700_000_000,
+          meta: {
+            pack_id: "p-empty-inline",
+            level: 0,
+            byte_size: 0,
+            object_count: 0,
+            inline_bytes: "",
+            state: "Active",
+            created_at_secs: 1_700_000_000,
+          },
+          index: { kind: "inline", objects: [], commits: [] },
         },
         outbox: {
           repo_did: repoDid,
@@ -333,7 +336,7 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
           next_retry_at_secs: 0,
         },
       }),
-    ).toHaveProperty("ok");
+    ).toEqual({ ok: null });
 
     const staleCas = await rpcCommitPush(stub, {
       ref_updates: [
@@ -366,21 +369,26 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
           indexer: "did:web:idx1.example.test",
           expires_at: 1_700_100_000,
           lease_seconds: 86_400,
-          notify_url: "https://idx1.example.test",
           lease_version: 42,
         }),
       ),
     );
-    expect("ok" in lease && lease.ok.lease_version).toBe(42);
+    expect(lease).toEqual({
+      ok: {
+        indexer: "did:web:idx1.example.test",
+        expires_at: 1_700_100_000,
+        lease_seconds: 86_400,
+        lease_version: 42,
+      },
+    });
     expect(
       parseEnvelope<number>(
         await stub.rpc("revokeExpiredLeases", JSON.stringify({ now: 1_700_200_000 })),
       ),
     ).toEqual({ ok: 1 });
 
-    // putHandover / getHandover round-trip without token_hash
+    // putHandover / getHandover round-trip without repo or token_hash
     const handover = {
-      repo: repoDid,
       target_knot: "did:web:foster.example.test",
       target_url: "https://foster.example.test",
       phase: "pending",
@@ -473,8 +481,6 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
             reservation: {
               repo_did: repoDid,
               owner: alice,
-              rkey: "res-demo",
-              signing_key_multibase: "zQ3shAlice",
               expires_at: 1_700_000_100,
             },
             now: 1_700_000_000,
@@ -483,13 +489,15 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
       ),
     ).toEqual({ ok: null });
 
-    const activeGet = parseEnvelope<{ owner: string } | null>(
+    const activeGet = parseEnvelope<{ repo_did: string; owner: string; expires_at: number } | null>(
       await reg.registryRpc(
         "getReservation",
         JSON.stringify({ repo_did: repoDid, now: 1_700_000_050 }),
       ),
     );
-    expect("ok" in activeGet && activeGet.ok?.owner).toBe(alice);
+    expect(activeGet).toEqual({
+      ok: { repo_did: repoDid, owner: alice, expires_at: 1_700_000_100 },
+    });
 
     const conflictPut = parseEnvelope(
       await reg.registryRpc(
@@ -498,8 +506,6 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
           reservation: {
             repo_did: repoDid,
             owner: bob,
-            rkey: "res-demo",
-            signing_key_multibase: "zQ3shBob",
             expires_at: 1_700_000_200,
           },
           now: 1_700_000_050,
@@ -527,8 +533,6 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
             reservation: {
               repo_did: repoDid,
               owner: bob,
-              rkey: "res-demo",
-              signing_key_multibase: "zQ3shBob",
               expires_at: 1_700_000_200,
             },
             now: 1_700_000_100,
@@ -537,13 +541,15 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
       ),
     ).toEqual({ ok: null });
 
-    const taken = parseEnvelope<{ owner: string } | null>(
+    const taken = parseEnvelope<{ repo_did: string; owner: string; expires_at: number } | null>(
       await reg.registryRpc(
         "takeReservation",
         JSON.stringify({ repo_did: repoDid, owner: bob, now: 1_700_000_150 }),
       ),
     );
-    expect("ok" in taken && taken.ok?.owner).toBe(bob);
+    expect(taken).toEqual({
+      ok: { repo_did: repoDid, owner: bob, expires_at: 1_700_000_200 },
+    });
     expect(
       parseEnvelope(
         await reg.registryRpc(
@@ -868,11 +874,12 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
     });
     expect(partialCfg.default_object_format).toBe("sha1");
     expect(partialCfg.compaction_policy).toEqual({ min_l0_packs: 8 });
-    expect(partialCfg.runtime_profile).toBe("wasm");
+    expect("runtime_profile" in partialCfg).toBe(false);
+    expect("compute_offload_enabled" in partialCfg).toBe(false);
     expect(partialCfg.admin_secret).toBe("admin-secret-123");
     expect(buildKnotConfig({ ...env, PRUSIK_ADMIN_SECRET: "   " }).admin_secret).toBeUndefined();
 
-    // ComputeContainer env fails fast without secret or S3 creds, and emits ONLY the 9 real `prusik compute` vars
+    // ComputeContainer env fails fast without secret or S3 creds, and emits ONLY the 8 real `prusik compute` vars
     expect(() =>
       buildContainerEnv({ ...env, PRUSIK_COMPUTE_SECRET: undefined }),
     ).toThrow(/PRUSIK_COMPUTE_SECRET/);
@@ -896,7 +903,6 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
     const containerVars = buildContainerEnv(containerEnv);
     expect(containerVars).toEqual({
       PRUSIK_LISTEN: "0.0.0.0:8080",
-      PRUSIK_DATA_DIR: "/tmp/prusik-data",
       PRUSIK_LOG_JSON: "true",
       PRUSIK_COMPUTE_SECRET: "secret-123",
       PRUSIK_S3_BUCKET: "prusik-objects",
@@ -906,6 +912,7 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
       PRUSIK_S3_SECRET_ACCESS_KEY: "sk-1",
     });
     expect(containerVars.PRUSIK_SIGNING_KEY_HEX).toBeUndefined();
+    expect(containerVars.PRUSIK_DATA_DIR).toBeUndefined();
 
     const tunedContainerVars = buildContainerEnv({
       ...containerEnv,
@@ -919,9 +926,6 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
       ...containerVars,
       PRUSIK_MAX_BODY_BYTES: "33554432",
       PRUSIK_HTTP_REQUEST_TIMEOUT_SECS: "120",
-      PRUSIK_COMPACTION_MIN_L0_PACKS: "6",
-      PRUSIK_COMPACTION_MAX_L0_BYTES: "67108864",
-      PRUSIK_COMPACTION_RETIRE_GRACE_SECS: "300",
     });
 
     // Single-flight cold-start readiness: concurrent requests wait for health probe before hitting `:8080`
@@ -1104,7 +1108,6 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
           method: "GET",
           url: "https://example.test/pack",
           headers: [],
-          has_body: false,
           max_response_bytes: 64,
         }),
         new Uint8Array(0),
@@ -1129,55 +1132,69 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
     expect(
       await rpcCommitPush(stub, {
         ref_updates: [{ name: "refs/heads/main", transition: { kind: "create", new: cMerge } }],
-        commits: [
-          {
-            oid: cRoot,
-            tree_oid: treeOid,
-            parents: [],
-            author_time: 100,
-            committer_time: 100,
-            author_line: "A <a@test>",
-            summary: "root",
+        pack: {
+          meta: {
+            pack_id: "pack-commit-page",
+            level: 0,
+            byte_size: 256,
+            object_count: 5,
+            state: "Active",
+            created_at_secs: 400,
           },
-          {
-            oid: cBranchB,
-            tree_oid: treeOid,
-            parents: [cRoot],
-            author_time: 200,
-            committer_time: 200,
-            author_line: "A <a@test>",
-            summary: "branch-b",
+          index: {
+            kind: "inline",
+            objects: [],
+            commits: [
+              {
+                oid: cRoot,
+                tree_oid: treeOid,
+                parents: [],
+                author_time: 100,
+                committer_time: 100,
+                author_line: "A <a@test>",
+                summary: "root",
+              },
+              {
+                oid: cBranchB,
+                tree_oid: treeOid,
+                parents: [cRoot],
+                author_time: 200,
+                committer_time: 200,
+                author_line: "A <a@test>",
+                summary: "branch-b",
+              },
+              {
+                oid: cBranchA,
+                tree_oid: treeOid,
+                parents: [cRoot],
+                author_time: 200,
+                committer_time: 200,
+                author_line: "A <a@test>",
+                summary: "branch-a",
+              },
+              {
+                oid: cMerge,
+                tree_oid: treeOid,
+                parents: [cBranchA, cBranchB],
+                author_time: 300,
+                committer_time: 300,
+                author_line: "A <a@test>",
+                summary: "merge",
+              },
+              {
+                oid: cUnrelated,
+                tree_oid: treeOid,
+                parents: [],
+                author_time: 400,
+                committer_time: 400,
+                author_line: "A <a@test>",
+                summary: "unrelated branch",
+              },
+            ],
           },
-          {
-            oid: cBranchA,
-            tree_oid: treeOid,
-            parents: [cRoot],
-            author_time: 200,
-            committer_time: 200,
-            author_line: "A <a@test>",
-            summary: "branch-a",
-          },
-          {
-            oid: cMerge,
-            tree_oid: treeOid,
-            parents: [cBranchA, cBranchB],
-            author_time: 300,
-            committer_time: 300,
-            author_line: "A <a@test>",
-            summary: "merge",
-          },
-          {
-            oid: cUnrelated,
-            tree_oid: treeOid,
-            parents: [],
-            author_time: 400,
-            committer_time: 400,
-            author_line: "A <a@test>",
-            summary: "unrelated branch",
-          },
-        ],
+        },
       }),
-    ).toHaveProperty("ok");
+    ).toEqual({ ok: null });
 
     // 1. tip=null SQL pagination orders by (committer_time DESC, oid ASC)
     const sqlPage1 = parseEnvelope<CommitGraphPageDto>(
@@ -1261,17 +1278,22 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
       await rpcCommitPush(repoStub, {
         ref_updates: [{ name: "refs/heads/main", transition: { kind: "create", new: hexOid(5) } }],
         pack: {
-          pack_id: "pack-batch",
-          level: 0,
-          byte_size: 4096,
-          object_count: 150,
-          state: "Active",
-          created_at_secs: 1_700_000_100,
+          meta: {
+            pack_id: "pack-batch",
+            level: 0,
+            byte_size: 4096,
+            object_count: 150,
+            state: "Active",
+            created_at_secs: 1_700_000_100,
+          },
+          index: {
+            kind: "inline",
+            objects,
+            commits,
+          },
         },
-        objects,
-        commits,
       }),
-    ).toHaveProperty("ok");
+    ).toEqual({ ok: null });
 
     // 1. prefetchCommitGraph walks chain and honors stop_at/limit
     const fullChain = parseEnvelope<Array<{ oid: string }>>(
@@ -1341,37 +1363,43 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
     expect(
       await rpcCommitPush(repoStub, {
         pack: {
-          pack_id: "pack-full-upgrade",
-          level: 0,
-          byte_size: 128,
-          object_count: 2,
-          state: "Active",
-          created_at_secs: 1_700_000_200,
+          meta: {
+            pack_id: "pack-full-upgrade",
+            level: 0,
+            byte_size: 128,
+            object_count: 2,
+            state: "Active",
+            created_at_secs: 1_700_000_200,
+          },
+          index: {
+            kind: "inline",
+            objects: [
+              // Upgrade existing delta (101) to full object
+              {
+                oid: hexOid(101),
+                kind: "blob",
+                pack_id: "pack-full-upgrade",
+                pack_offset: 12,
+                compressed_len: 20,
+                uncompressed_len: 12,
+                delta_base: null,
+              },
+              // Attempt to overwrite existing full object (100) with a delta -> MUST keep full!
+              {
+                oid: hexOid(100),
+                kind: "blob",
+                pack_id: "pack-full-upgrade",
+                pack_offset: 32,
+                compressed_len: 8,
+                uncompressed_len: 12,
+                delta_base: hexOid(101),
+              },
+            ],
+            commits: [],
+          },
         },
-        objects: [
-          // Upgrade existing delta (101) to full object
-          {
-            oid: hexOid(101),
-            kind: "blob",
-            pack_id: "pack-full-upgrade",
-            pack_offset: 12,
-            compressed_len: 20,
-            uncompressed_len: 12,
-            delta_base: null,
-          },
-          // Attempt to overwrite existing full object (100) with a delta -> MUST keep full!
-          {
-            oid: hexOid(100),
-            kind: "blob",
-            pack_id: "pack-full-upgrade",
-            pack_offset: 32,
-            compressed_len: 8,
-            uncompressed_len: 12,
-            delta_base: hexOid(101),
-          },
-        ],
       }),
-    ).toHaveProperty("ok");
+    ).toEqual({ ok: null });
 
     const afterUpgrade = parseEnvelope<PackLocationDto[]>(
       await repoStub.rpc(

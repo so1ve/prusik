@@ -17,10 +17,10 @@ const LFS_SWEEP_RETRY_BACKOFF_SECS = 60;
 export const COMPACTION_RETRY_KEY = "_compaction_retry_attempts";
 export const LFS_UNVERIFIED_DUE_KEY = "lfs_unverified_due_at";
 export const LFS_UNREFERENCED_DUE_KEY = "lfs_unreferenced_due_at";
-export const UNVERIFIED_LFS_INITIAL_DELAY_SECS = 3600 + 900;
-export const UNREFERENCED_LFS_GRACE_SECS = 24 * 3600;
+const UNVERIFIED_LFS_INITIAL_DELAY_SECS = 3600 + 900;
+const UNREFERENCED_LFS_GRACE_SECS = 24 * 3600;
 
-export async function scheduleLfsDue(
+async function scheduleLfsDue(
   storage: DurableObjectStorage,
   key: string,
   dueAt: number,
@@ -153,28 +153,6 @@ export async function scheduleNextAlarm(storage: DurableObjectStorage): Promise<
   }
 }
 
-function assertDeliverFirehoseRpcOk(raw: string): void {
-  const parsed: unknown = JSON.parse(raw);
-  if (typeof parsed !== "object" || parsed === null) {
-    throw new Error("invalid firehoseRpc envelope");
-  }
-  if ("err" in parsed) {
-    const err = parsed.err;
-    if (typeof err === "object" && err !== null) {
-      if ("message" in err && typeof err.message === "string" && err.message.length > 0) {
-        throw new Error(err.message);
-      }
-      if ("code" in err && typeof err.code === "string" && err.code.length > 0) {
-        throw new Error(err.code);
-      }
-    }
-    throw new Error("firehoseRpc returned error envelope");
-  }
-  if (!("ok" in parsed) || typeof parsed.ok !== "number") {
-    throw new Error("firehoseRpc returned unexpected response envelope");
-  }
-}
-
 async function runWasmLfsSweep(
   storage: DurableObjectStorage,
   env: Env,
@@ -258,15 +236,7 @@ export async function runRepoAlarm(
     const firehose = env.FIREHOSE_DO.getByName("global");
     for (const entry of pendingOutbox) {
       try {
-        const respRaw = await firehose.firehoseRpc(
-          "deliverPublicFrame",
-          JSON.stringify({
-            repo_did: meta.did,
-            rev: entry.rev,
-            frame_b64: new Uint8Array(entry.frame).toBase64(),
-          }),
-        );
-        assertDeliverFirehoseRpcOk(respRaw);
+        await firehose.deliverPublicFrame(meta.did, entry.rev, new Uint8Array(entry.frame));
         markOutboxDelivered(storage.sql, entry.rev);
       } catch (err) {
         const nextAttempts = entry.attempts + 1;
@@ -303,7 +273,6 @@ export async function runRepoAlarm(
     )
     .toArray()[0];
 
-  let compactionRan = false;
   if (dueCompaction) {
     const activePackCount =
       storage.sql
@@ -332,7 +301,6 @@ export async function runRepoAlarm(
             },
           });
           const summary = await runRepoCompaction(meta.did, configJson, signingKeyHex, bridge);
-          compactionRan = true;
           storage.sql.exec("DELETE FROM compaction_schedule WHERE scheduled_at <= ?", now);
           await storage.delete(COMPACTION_RETRY_KEY);
           console.log(
@@ -340,7 +308,6 @@ export async function runRepoAlarm(
               event: "repo_do_compaction_completed",
               repo: meta.did,
               new_pack_id: summary.new_pack_id ?? null,
-              packs_merged: summary.packs_merged,
               packs_retired: summary.packs_retired,
               objects_kept: summary.objects_kept,
               objects_pruned: summary.objects_pruned,
@@ -413,11 +380,10 @@ export async function runRepoAlarm(
     }
   }
 
-  // 3b. Sweep abandoned unverified R2 LFS blobs via WASM when due (skipping
-  //     immediately after compaction because Rust `run_compaction` already runs
-  //     both unverified and unreferenced LFS sweeps).
+  // 3b. Sweep abandoned unverified R2 LFS blobs via WASM when due (runs
+  //     independently from compaction on its own due timestamp).
   const lfsUnverifiedDueAt = await storage.get<number>(LFS_UNVERIFIED_DUE_KEY);
-  if (!compactionRan && lfsUnverifiedDueAt !== undefined && lfsUnverifiedDueAt <= now) {
+  if (lfsUnverifiedDueAt !== undefined && lfsUnverifiedDueAt <= now) {
     await runWasmLfsSweep(
       storage,
       env,

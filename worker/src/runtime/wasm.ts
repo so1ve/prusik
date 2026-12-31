@@ -32,18 +32,16 @@ export interface WasmHttpResponse {
   computeStreamJson?: string;
 }
 
-export interface CompactionSummaryDto {
+interface CompactionSummaryDto {
   new_pack_id?: string | null;
-  packs_merged: number;
   packs_retired: number;
   objects_kept: number;
   objects_pruned: number;
   bytes_written: number;
   bytes_reclaimed: number;
-  swap_tx?: unknown;
 }
 
-export interface LfsSweepOutcomeDto {
+interface LfsSweepOutcomeDto {
   deleted: number;
   next_due_at?: number | null;
 }

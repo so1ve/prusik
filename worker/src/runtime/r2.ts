@@ -4,8 +4,6 @@ import { PortBridgeError } from "../lib/errors.js";
 interface ObjectMetaDto {
   key: string;
   size: number;
-  etag: string | null;
-  content_type: string | null;
   last_modified_secs: number | null;
 }
 
@@ -33,7 +31,6 @@ export interface PresignRequestDto {
 interface PresignedUrlDto {
   url: string;
   headers: [string, string][];
-  expires_at_secs: number;
 }
 
 const MAX_R2_DELETE_BATCH = 1000;
@@ -45,8 +42,6 @@ function toObjectMeta(obj: R2Object): ObjectMetaDto {
   return {
     key: obj.key,
     size: obj.size,
-    etag: obj.httpEtag || obj.etag || null,
-    content_type: obj.httpMetadata?.contentType ?? null,
     last_modified_secs: obj.uploaded ? Math.floor(obj.uploaded.getTime() / 1000) : null,
   };
 }
@@ -181,7 +176,6 @@ export async function presignR2Url(
   return {
     url,
     headers,
-    expires_at_secs: Math.floor(now.getTime() / 1000) + expiresSecs,
   };
 }
 

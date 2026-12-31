@@ -7,9 +7,7 @@ import type {
   SignedAtCommitDto,
 } from "../src/do/repo/atproto-store.js";
 import type {
-  CommitRowDto,
-  PackLocationDto,
-  PackMetaDto,
+  PushPackDto,
   RefUpdateDto,
 } from "../src/do/repo/git-store.js";
 import type { RepoDO } from "../src/do/repo/index.js";
@@ -774,16 +772,13 @@ export function parseEnvelope<T>(raw: string): RpcEnvelope<T> {
 export interface PartialCommitPushTx {
   ref_updates?: RefUpdateDto[];
   new_default_branch?: string | null;
-  pack?: PackMetaDto | null;
-  objects?: PackLocationDto[];
-  commits?: CommitRowDto[];
+  pack?: PushPackDto | null;
   record_writes?: RecordWriteDto[];
   at_commit?: SignedAtCommitDto | null;
   outbox?: OutboxEntryDto | null;
-  index_key?: string | null;
 }
 
-export async function rpcCommitPush<T = unknown>(
+export async function rpcCommitPush<T = null>(
   stub: DurableObjectStub<RepoDO>,
   partial: PartialCommitPushTx,
 ): Promise<RpcEnvelope<T>> {
@@ -793,12 +788,9 @@ export async function rpcCommitPush<T = unknown>(
       ref_updates: partial.ref_updates ?? [],
       new_default_branch: partial.new_default_branch ?? null,
       pack: partial.pack ?? null,
-      objects: partial.objects ?? [],
-      commits: partial.commits ?? [],
       record_writes: partial.record_writes ?? [],
       at_commit: partial.at_commit ?? null,
       outbox: partial.outbox ?? null,
-      ...(partial.index_key !== undefined ? { index_key: partial.index_key } : {}),
     }),
   );
   return parseEnvelope<T>(raw);

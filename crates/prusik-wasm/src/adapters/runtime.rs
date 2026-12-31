@@ -5,10 +5,9 @@
 use bytes::Bytes;
 use http::StatusCode;
 use prusik_ports::{
-    Clock, CompactionRequest, CompactionSummary, ComputeOffload, Entropy, FirehoseHub,
-    HeavyIngestRequest, HttpClient, HttpRequest, HttpResponse, LocalForkRequest, NotifyRetryJob,
-    NotifyRetryQueue, PortError, PreparedPackSummary, RemoteSyncRequest, RemoteSyncSummary,
-    portable_async_trait,
+    Clock, CompactionRequest, ComputeOffload, Entropy, FirehoseHub, HttpClient, HttpRequest,
+    HttpResponse, LocalForkRequest, NotifyRetryJob, NotifyRetryQueue, OffloadedCompactionResult,
+    PortError, RemoteSyncRequest, RemoteSyncSummary, portable_async_trait,
 };
 use prusik_types::{RepoDid, Tid};
 use serde::Serialize;
@@ -26,14 +25,10 @@ struct DeliverPublicFrameReq<'a> {
 
 #[portable_async_trait]
 impl ComputeOffload for BridgePorts {
-    async fn ingest_heavy_pack(
+    async fn run_compaction(
         &self,
-        req: HeavyIngestRequest,
-    ) -> Result<PreparedPackSummary, PortError> {
-        self.call_compute("ingestHeavyPack", &req).await
-    }
-
-    async fn run_compaction(&self, req: CompactionRequest) -> Result<CompactionSummary, PortError> {
+        req: CompactionRequest,
+    ) -> Result<OffloadedCompactionResult, PortError> {
         self.call_compute("runCompaction", &req).await
     }
 
@@ -81,13 +76,11 @@ impl HttpClient for BridgePorts {
                     .map(|s| (k.as_str().to_owned(), s.to_owned()))
             })
             .collect();
-        let has_body = req.body.is_some();
         let body = req.body.unwrap_or_default();
         let req_dto = HttpFetchRequestDto {
             method: req.method.as_str().to_owned(),
             url: req.url.to_string(),
             headers,
-            has_body,
             max_response_bytes: req.max_response_bytes,
         };
         let req_json = serde_json::to_string(&req_dto)

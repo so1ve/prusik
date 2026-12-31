@@ -344,9 +344,11 @@ describe("FirehoseDO WebSocket Hibernation", () => {
       ).toEqual({ latest_seq: 1, total_bytes: 120 });
     });
 
-    // 2. Single-write deliverPublicFrame stamps seq once, increments total_bytes, and stays idempotent on replay
+    // 2. Direct binary deliverPublicFrame + JSON firehoseRpc stamp seq once,
+    //    increment total_bytes, stay idempotent on replay, and dispatch unknown RPCs cleanly.
     const frameA = makeInfoFrame("TestEvent", "frame-a");
     const frameB = makeInfoFrame("TestEvent", "frame-b-longer");
+    const frameC = makeInfoFrame("TestEvent", "frame-c-direct");
     const deliverA1 = parseEnvelope<number>(
       await firehose.firehoseRpc(
         "deliverPublicFrame",
@@ -359,18 +361,10 @@ describe("FirehoseDO WebSocket Hibernation", () => {
     );
     expect(deliverA1).toEqual({ ok: 2 });
 
-    // Duplicate delivery returns existing seq without inflating total_bytes
-    const deliverA2 = parseEnvelope<number>(
-      await firehose.firehoseRpc(
-        "deliverPublicFrame",
-        JSON.stringify({
-          repo_did: "did:plc:fhv2repo00000000000001",
-          rev: "3lubrptx57d01",
-          frame_b64: frameA.toBase64(),
-        }),
-      ),
-    );
-    expect(deliverA2).toEqual({ ok: 2 });
+    // Duplicate delivery via direct binary RPC returns existing seq without inflating total_bytes
+    expect(
+      await firehose.deliverPublicFrame("did:plc:fhv2repo00000000000001", "3lubrptx57d01", frameA),
+    ).toBe(2);
 
     const deliverB = parseEnvelope<number>(
       await firehose.firehoseRpc(
@@ -384,6 +378,14 @@ describe("FirehoseDO WebSocket Hibernation", () => {
     );
     expect(deliverB).toEqual({ ok: 3 });
 
+    expect(
+      await firehose.deliverPublicFrame("did:plc:fhv2repo00000000000001", "3lubrptx57d03", frameC),
+    ).toBe(4);
+
+    expect(parseEnvelope(await firehose.firehoseRpc("unknownMethod", "{}"))).toMatchObject({
+      err: { code: "unsupported" },
+    });
+
     await runInDurableObject(firehose, (_instance, state) => {
       const sql = state.storage.sql;
       const meta = sql
@@ -394,16 +396,17 @@ describe("FirehoseDO WebSocket Hibernation", () => {
       const actualSum = sql
         .exec<{ total: number }>("SELECT COALESCE(SUM(LENGTH(bytes)), 0) AS total FROM firehose_frames")
         .one().total;
-      expect(meta.latest_seq).toBe(3);
+      expect(meta.latest_seq).toBe(4);
       expect(meta.total_bytes).toBe(actualSum);
 
       const stored = sql
         .exec<{ seq: number; bytes: ArrayBuffer }>(
-          "SELECT seq, bytes FROM firehose_frames WHERE seq IN (2, 3) ORDER BY seq ASC",
+          "SELECT seq, bytes FROM firehose_frames WHERE seq IN (2, 3, 4) ORDER BY seq ASC",
         )
         .toArray();
       expect(decodeFirehoseFrame(new Uint8Array(stored[0]!.bytes)).body.seq).toBe(2);
       expect(decodeFirehoseFrame(new Uint8Array(stored[1]!.bytes)).body.seq).toBe(3);
+      expect(decodeFirehoseFrame(new Uint8Array(stored[2]!.bytes)).body.seq).toBe(4);
     });
   });
 });

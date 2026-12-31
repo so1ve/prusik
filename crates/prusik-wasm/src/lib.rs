@@ -5,15 +5,11 @@
 //! Compiles as both `cdylib` (for `wasm32-unknown-unknown`) and `rlib` (so
 //! native unit tests exercise boundary marshalling without a JS runtime).
 
-#[cfg(any(target_arch = "wasm32", test))]
-mod adapters;
-#[cfg(any(target_arch = "wasm32", test))]
-mod bridge;
-#[cfg(any(target_arch = "wasm32", test))]
-mod dto;
+pub mod adapters;
+pub mod bridge;
+pub mod dto;
 
-#[cfg(any(target_arch = "wasm32", test))]
-mod core_runtime {
+pub mod core_runtime {
     #[cfg(target_arch = "wasm32")]
     use std::cell::RefCell;
     #[cfg(target_arch = "wasm32")]
@@ -168,7 +164,7 @@ mod core_runtime {
 
         #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
         let ports = Arc::new(BridgePorts::new(bridge));
-        if knot_cfg.compute_offload_enabled && ports.has_compute_rpc() {
+        if ports.has_compute_rpc() {
             knot_cfg.compute_offload = Some(Arc::clone(&ports) as Arc<dyn ComputeOffload>);
         }
         if ports.has_notify_retry() {

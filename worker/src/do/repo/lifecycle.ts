@@ -4,16 +4,9 @@ import { mergeRepoPatch, parseRepoRow, type RepoRow } from "../util.js";
 import { clearRepoAlarms } from "./alarm.js";
 
 type ImportStatusKindStr = "fetching" | "present" | "partial" | "failed";
-type HandoverPhaseStr =
-  | "none"
-  | "pending"
-  | "acked"
-  | "completed"
-  | "cancelled"
-  | "quarantined";
+type HandoverPhaseStr = "pending" | "acked" | "completed" | "cancelled";
 
 export interface ImportStateDto {
-  repo: string;
   source_url: string;
   status: ImportStatusKindStr;
   message: string | null;
@@ -21,14 +14,13 @@ export interface ImportStateDto {
 }
 
 export interface HandoverRecordDto {
-  repo: string;
   target_knot: string;
   target_url: string;
   phase: HandoverPhaseStr;
   updated_at: number;
 }
 
-export interface StorageUsageDto {
+interface StorageUsageDto {
   pack_bytes: number;
   lfs_bytes: number;
   blob_bytes: number;
@@ -143,19 +135,17 @@ function decodeImportStatus(status: string): ImportStatusKindStr {
 
 function decodeHandoverPhase(phase: string): HandoverPhaseStr {
   switch (phase) {
-    case "none":
     case "pending":
     case "acked":
     case "completed":
     case "cancelled":
-    case "quarantined":
       return phase;
     default:
       throw PortBridgeError.corrupt(`bad handover phase ${phase}`);
   }
 }
 
-export function getImportState(sql: SqlStorage, repoDid: string): ImportStateDto | null {
+export function getImportState(sql: SqlStorage): ImportStateDto | null {
   const row = sql
     .exec<{
       source_url: string;
@@ -169,7 +159,6 @@ export function getImportState(sql: SqlStorage, repoDid: string): ImportStateDto
   }
 
   return {
-    repo: repoDid,
     source_url: row.source_url,
     status: decodeImportStatus(row.status),
     message: row.message,
@@ -177,7 +166,7 @@ export function getImportState(sql: SqlStorage, repoDid: string): ImportStateDto
   };
 }
 
-export function putImportState(sql: SqlStorage, state: ImportStateDto): void {
+export function putImportState(sql: SqlStorage, repoDid: string, state: ImportStateDto): void {
   sql.exec(
     "INSERT OR REPLACE INTO import_state (id, source_url, status, message, updated_at) VALUES (1, ?, ?, ?, ?)",
     state.source_url,
@@ -189,7 +178,7 @@ export function putImportState(sql: SqlStorage, state: ImportStateDto): void {
     console.error(
       JSON.stringify({
         event: "repo_import_failed",
-        repo: state.repo,
+        repo: repoDid,
         source_url: state.source_url,
         message: state.message ?? null,
       }),
@@ -197,7 +186,7 @@ export function putImportState(sql: SqlStorage, state: ImportStateDto): void {
   }
 }
 
-export function getHandover(sql: SqlStorage, repoDid: string): HandoverRecordDto | null {
+export function getHandover(sql: SqlStorage): HandoverRecordDto | null {
   const row = sql
     .exec<{
       target_knot: string;
@@ -211,7 +200,6 @@ export function getHandover(sql: SqlStorage, repoDid: string): HandoverRecordDto
   }
 
   return {
-    repo: repoDid,
     target_knot: row.target_knot,
     target_url: row.target_url,
     phase: decodeHandoverPhase(row.phase),

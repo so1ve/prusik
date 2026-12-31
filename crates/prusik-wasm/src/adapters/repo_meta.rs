@@ -7,11 +7,10 @@ use bytes::Bytes;
 use prusik_ports::{
     BlobListPage, CommitGraphPage, CommitGraphQuery, CommitRow, CompactionSwapTx, GitMetaReader,
     HandoverRecord, HistoricalRecordBlock, HostedRepo, ImportState, ListRecordVersionsQuery,
-    ListRecordsQuery, PackLocation, PackMeta, PortError, PrivateOpsPage, PushCommitResult,
-    PushCommitTx, RecordCidEntry, RecordCommitResult, RecordCommitTx, RecordVersionsPage,
-    RefSnapshot, RepoGitSnapshot, RepoMetaStore, RepoPatch, SignedAtCommit, SocialIndexEntry,
-    SocialStanding, SpaceLease, StoredBlobMeta, StoredLfsObject, StoredRecord,
-    portable_async_trait,
+    ListRecordsQuery, PackLocation, PackMeta, PortError, PrivateOpsPage, PushCommitTx,
+    RecordCidEntry, RecordCommitTx, RecordVersionsPage, RefSnapshot, RepoMetaStore, RepoPatch,
+    SignedAtCommit, SocialIndexEntry, SocialStanding, SpaceLease, StoredBlobMeta, StoredLfsObject,
+    StoredRecord, portable_async_trait,
 };
 use prusik_types::{
     AccountDid, BlobCid, Oid, RecordCid, RecordCollection, RecordRkey, RepoDid, Sha256Digest,
@@ -102,14 +101,14 @@ struct NowReq {
 }
 
 #[derive(Serialize)]
-struct RecordLfsObjectReq {
-    oid: String,
+struct RecordLfsObjectReq<'a> {
+    oid: &'a Sha256Digest,
     size: u64,
 }
 
 #[derive(Serialize)]
-struct LfsOidsReq {
-    oids: Vec<String>,
+struct LfsOidsReq<'a> {
+    oids: &'a [Sha256Digest],
 }
 
 #[derive(Serialize)]
@@ -194,19 +193,11 @@ impl RepoMetaStore for BridgePorts {
         self.call_repo_empty(repo, "deleteRepo").await
     }
 
-    async fn commit_push(
-        &self,
-        repo: &RepoDid,
-        tx: PushCommitTx,
-    ) -> Result<PushCommitResult, PortError> {
+    async fn commit_push(&self, repo: &RepoDid, tx: PushCommitTx) -> Result<(), PortError> {
         self.call_repo(repo, "commitPush", &tx).await
     }
 
-    async fn commit_records(
-        &self,
-        repo: &RepoDid,
-        tx: RecordCommitTx,
-    ) -> Result<RecordCommitResult, PortError> {
+    async fn commit_records(&self, repo: &RepoDid, tx: RecordCommitTx) -> Result<(), PortError> {
         self.call_repo(repo, "commitRecords", &tx).await
     }
 
@@ -450,15 +441,8 @@ impl RepoMetaStore for BridgePorts {
         oid: &Sha256Digest,
         size: u64,
     ) -> Result<(), PortError> {
-        self.call_repo(
-            repo,
-            "recordLfsObject",
-            &RecordLfsObjectReq {
-                oid: oid.to_hex(),
-                size,
-            },
-        )
-        .await
+        self.call_repo(repo, "recordLfsObject", &RecordLfsObjectReq { oid, size })
+            .await
     }
 
     async fn lookup_lfs_objects(
@@ -466,19 +450,8 @@ impl RepoMetaStore for BridgePorts {
         repo: &RepoDid,
         oids: &[Sha256Digest],
     ) -> Result<HashMap<Sha256Digest, u64>, PortError> {
-        let hex_oids: Vec<String> = oids.iter().copied().map(Sha256Digest::to_hex).collect();
-        let raw: HashMap<String, u64> = self
-            .call_repo(repo, "lookupLfsObjects", &LfsOidsReq { oids: hex_oids })
-            .await?;
-        let mut out = HashMap::with_capacity(raw.len());
-        for (oid_hex, size) in raw {
-            let digest = Sha256Digest::from_hex(&oid_hex).map_err(|err| {
-                PortError::Corrupt(format!("invalid LFS oid in lookupLfsObjects: {err}"))
-            })?;
-            out.insert(digest, size);
-        }
-
-        Ok(out)
+        self.call_repo(repo, "lookupLfsObjects", &LfsOidsReq { oids })
+            .await
     }
 
     async fn list_lfs_objects(&self, repo: &RepoDid) -> Result<Vec<StoredLfsObject>, PortError> {
@@ -490,32 +463,20 @@ impl RepoMetaStore for BridgePorts {
         repo: &RepoDid,
         oids: &[Sha256Digest],
     ) -> Result<u64, PortError> {
-        let hex_oids: Vec<String> = oids.iter().copied().map(Sha256Digest::to_hex).collect();
-
-        self.call_repo(repo, "deleteLfsObjects", &LfsOidsReq { oids: hex_oids })
+        self.call_repo(repo, "deleteLfsObjects", &LfsOidsReq { oids })
             .await
     }
 
-    async fn export_git_snapshot(&self, repo: &RepoDid) -> Result<RepoGitSnapshot, PortError> {
-        self.call_repo_empty(repo, "exportGitSnapshot").await
-    }
-
-    fn supports_staged_indexes(&self) -> bool {
-        true
-    }
-
-    async fn stage_git_snapshot_direct(
+    async fn stage_git_snapshot(
         &self,
         repo: &RepoDid,
         snapshot_key: &str,
-    ) -> Result<bool, PortError> {
-        self.call_repo::<_, ()>(
+    ) -> Result<(), PortError> {
+        self.call_repo(
             repo,
             "stageGitSnapshot",
             &StageGitSnapshotReq { snapshot_key },
         )
-        .await?;
-
-        Ok(true)
+        .await
     }
 }

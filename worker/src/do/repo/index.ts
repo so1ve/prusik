@@ -1,7 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import repoInitSql from "../../../../sql/repo/0001_init.sql?raw";
 import repoRecordVersionsSql from "../../../../sql/repo/0002_record_versions.sql?raw";
-import { PortBridgeError } from "../../lib/errors.js";
 import type { HostedRepoDto, RepoPatchDto } from "../../types.js";
 import { dispatchRpc, type RpcHandlers } from "../rpc.js";
 import { admitJtiInTable, applyMigrationsInTransaction, type SchemaMigration } from "../util.js";
@@ -17,21 +16,13 @@ export const REPO_MIGRATIONS: readonly SchemaMigration[] = [
   { version: 2, sql: repoRecordVersionsSql },
 ];
 
-export interface PushCommitTxDto {
+interface PushCommitTxDto {
   ref_updates: git.RefUpdateDto[];
   new_default_branch: string | null;
-  pack: git.PackMetaDto | null;
-  objects: git.PackLocationDto[];
-  commits: git.CommitRowDto[];
+  pack?: git.PushPackDto | null;
   record_writes: atproto.RecordWriteDto[];
   at_commit: atproto.SignedAtCommitDto | null;
   outbox: atproto.OutboxEntryDto | null;
-  index_key?: string | null;
-}
-
-interface PushCommitResultDto {
-  refs: git.RefSnapshotDto;
-  commit_head: atproto.CommitHeadDto | null;
 }
 
 type RepoRpcPayloads = {
@@ -54,7 +45,6 @@ type RepoRpcPayloads = {
   queryCommits: git.CommitGraphQueryDto;
   scheduleCompaction: { delay_secs: number };
   applyCompaction: git.CompactionSwapTxDto;
-  exportGitSnapshot: Record<string, never>;
   stageGitSnapshot: { snapshot_key: string };
 
   recordLfsObject: { oid: string; size: number };
@@ -88,41 +78,42 @@ type RepoRpcPayloads = {
   revokeExpiredLeases: { now: number };
 };
 
+async function withStagedIndex(
+  storage: DurableObjectStorage,
+  bucket: Pick<R2Bucket, "get">,
+  indexKey: string,
+  replace: boolean,
+  fn: (stageId: string) => void,
+): Promise<void> {
+  const stageId = crypto.randomUUID();
+  try {
+    await git.streamStagedIndexIntoStaging(storage, bucket, indexKey, stageId, replace);
+    fn(stageId);
+  } catch (err) {
+    storage.transactionSync(() => {
+      git.clearStagedIndex(storage.sql, stageId);
+    });
+    throw err;
+  }
+}
+
 function applyCommitPushAtomic(
   storage: DurableObjectStorage,
   txReq: PushCommitTxDto,
   stageId?: string,
-): PushCommitResultDto {
-  return storage.transactionSync(() => {
+): void {
+  storage.transactionSync(() => {
     const sql = storage.sql;
     const meta = lifecycle.requireRepoMeta(sql);
-    const defaultBranch = git.applyGitPush(
-      sql,
-      meta.default_branch,
-      txReq.ref_updates,
-      txReq.new_default_branch,
-      txReq.pack,
-      txReq.objects,
-      txReq.commits,
-    );
-    if (stageId !== undefined && txReq.pack !== null) {
-      git.mergeStagedIndexIntoRepo(sql, stageId, txReq.pack.pack_id, false);
-    }
+    git.applyGitPush(sql, txReq.ref_updates, txReq.new_default_branch, txReq.pack, stageId);
 
     atproto.applyRecordWrites(sql, meta.did, txReq.record_writes);
-    let commitHead: atproto.CommitHeadDto | null = null;
     if (txReq.at_commit !== null) {
       atproto.upsertAtCommit(sql, txReq.at_commit);
-      commitHead = txReq.at_commit.head;
     }
     if (txReq.outbox !== null) {
       atproto.insertOutbox(sql, txReq.outbox);
     }
-
-    return {
-      refs: git.loadRefSnapshot(sql, defaultBranch),
-      commit_head: commitHead,
-    };
   });
 }
 
@@ -130,36 +121,24 @@ export async function commitPush(
   storage: DurableObjectStorage,
   bucket: Pick<R2Bucket, "get">,
   txReq: PushCommitTxDto,
-): Promise<PushCommitResultDto> {
-  let result: PushCommitResultDto;
-  if (txReq.index_key != null) {
-    if (txReq.pack === null) {
-      throw PortBridgeError.invalidInput("commitPush with index_key requires pack metadata");
-    }
-
+): Promise<void> {
+  if (txReq.pack != null && txReq.pack.index.kind === "staged") {
     // Preflight: verify repo exists and ref CAS preconditions before reading R2.
     storage.transactionSync(() => {
       lifecycle.requireRepoMeta(storage.sql);
       git.verifyRefUpdatesCas(storage.sql, txReq.ref_updates);
     });
 
-    const stageId = crypto.randomUUID();
-    try {
-      await git.streamStagedIndexIntoStaging(storage, bucket, txReq.index_key, stageId, false);
-      result = applyCommitPushAtomic(storage, txReq, stageId);
-    } catch (err) {
-      storage.transactionSync(() => {
-        git.clearStagedIndex(storage.sql, stageId);
-      });
-      throw err;
-    }
+    await withStagedIndex(storage, bucket, txReq.pack.index.index_key, false, (stageId) => {
+      applyCommitPushAtomic(storage, txReq, stageId);
+    });
   } else {
-    result = applyCommitPushAtomic(storage, txReq);
+    applyCommitPushAtomic(storage, txReq);
   }
 
   const hasPendingPublicOutbox =
     txReq.outbox !== null && txReq.outbox.visibility === "public" && !txReq.outbox.delivered;
-  const hasRetiringPack = txReq.pack !== null && git.isRetiringPackState(txReq.pack.state);
+  const hasRetiringPack = txReq.pack != null && git.isRetiringPackState(txReq.pack.meta.state);
   const hasDeletedRef = txReq.ref_updates.some((u) => u.transition.kind === "delete");
   const hasLfsObjectsForRefDelete = hasDeletedRef && lfs.hasLfsObjects(storage.sql);
 
@@ -169,15 +148,13 @@ export async function commitPush(
   if (hasPendingPublicOutbox || hasRetiringPack || hasLfsObjectsForRefDelete) {
     await alarm.scheduleNextAlarm(storage);
   }
-
-  return result;
 }
 
 async function commitRecords(
   storage: DurableObjectStorage,
   txReq: atproto.RecordCommitTxDto,
-): Promise<atproto.RecordCommitResultDto> {
-  const result = storage.transactionSync(() => {
+): Promise<void> {
+  storage.transactionSync(() => {
     const sql = storage.sql;
     const meta = lifecycle.requireRepoMeta(sql);
     atproto.applyRecordWrites(sql, meta.did, txReq.writes);
@@ -185,14 +162,11 @@ async function commitRecords(
     if (txReq.outbox !== null) {
       atproto.insertOutbox(sql, txReq.outbox);
     }
-    return { head: txReq.at_commit.head };
   });
 
   if (txReq.outbox !== null && txReq.outbox.visibility === "public" && !txReq.outbox.delivered) {
     await alarm.scheduleNextAlarm(storage);
   }
-
-  return result;
 }
 
 async function applyCompactionSwap(
@@ -200,26 +174,17 @@ async function applyCompactionSwap(
   bucket: Pick<R2Bucket, "get">,
   swapTx: git.CompactionSwapTxDto,
 ): Promise<void> {
-  if (swapTx.index_key != null) {
+  if (swapTx.objects.kind === "staged") {
     storage.transactionSync(() => {
       lifecycle.requireRepoMeta(storage.sql);
     });
 
-    const stageId = crypto.randomUUID();
-    try {
-      await git.streamStagedIndexIntoStaging(storage, bucket, swapTx.index_key, stageId, true);
+    await withStagedIndex(storage, bucket, swapTx.objects.index_key, true, (stageId) => {
       storage.transactionSync(() => {
         lifecycle.requireRepoMeta(storage.sql);
-        git.upsertPack(storage.sql, swapTx.new_pack);
-        git.mergeStagedIndexIntoRepo(storage.sql, stageId, swapTx.new_pack.pack_id, true);
-        git.finishCompactionSwap(storage.sql, swapTx);
+        git.applyCompaction(storage.sql, swapTx, stageId);
       });
-    } catch (err) {
-      storage.transactionSync(() => {
-        git.clearStagedIndex(storage.sql, stageId);
-      });
-      throw err;
-    }
+    });
   } else {
     storage.transactionSync(() => {
       lifecycle.requireRepoMeta(storage.sql);
@@ -248,14 +213,18 @@ function buildRepoRpcHandlers(
       lifecycle.requireRepoMeta(storage.sql);
       return lifecycle.computeStorageUsage(storage.sql);
     },
-    getImportState: () =>
-      lifecycle.getImportState(storage.sql, lifecycle.requireRepoMeta(storage.sql).did),
-    putImportState: (state) => {
+    getImportState: () => {
       lifecycle.requireRepoMeta(storage.sql);
-      lifecycle.putImportState(storage.sql, state);
+      return lifecycle.getImportState(storage.sql);
     },
-    getHandover: () =>
-      lifecycle.getHandover(storage.sql, lifecycle.requireRepoMeta(storage.sql).did),
+    putImportState: (state) => {
+      const meta = lifecycle.requireRepoMeta(storage.sql);
+      lifecycle.putImportState(storage.sql, meta.did, state);
+    },
+    getHandover: () => {
+      lifecycle.requireRepoMeta(storage.sql);
+      return lifecycle.getHandover(storage.sql);
+    },
     putHandover: (record) => {
       lifecycle.requireRepoMeta(storage.sql);
       lifecycle.putHandover(storage.sql, record);
@@ -291,10 +260,6 @@ function buildRepoRpcHandlers(
       await alarm.scheduleNextAlarm(storage);
     },
     applyCompaction: (swapTx) => applyCompactionSwap(storage, bucket, swapTx),
-    exportGitSnapshot: () =>
-      storage.transactionSync(() =>
-        git.exportGitSnapshot(storage.sql, lifecycle.requireRepoMeta(storage.sql)),
-      ),
     stageGitSnapshot: (p) => {
       const meta = lifecycle.requireRepoMeta(storage.sql);
       return git.stageGitSnapshot(storage, bucket, meta, p.snapshot_key);

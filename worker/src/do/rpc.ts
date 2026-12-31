@@ -9,7 +9,7 @@ const EXPECTED_RPC_ERROR_CODES = new Set([
   "unauthorized",
 ]);
 
-export type RpcPayloads = Record<string, unknown>;
+type RpcPayloads = Record<string, unknown>;
 
 export type RpcHandlers<S extends RpcPayloads> = {
   [K in keyof S]: (payload: S[K]) => unknown | Promise<unknown>;

@@ -1,7 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import {
   extractR2S3Credentials,
-  resolveCompactionPolicyPatch,
   resolveComputeSecret,
   resolveHttpRequestTimeoutSecs,
   resolveMaxBodyBytes,
@@ -68,7 +67,6 @@ export function buildContainerEnv(env: Env): Record<string, string> {
   // commits or Service JWTs.
   const containerEnv: Record<string, string> = {
     PRUSIK_LISTEN: `0.0.0.0:${CONTAINER_PORT}`,
-    PRUSIK_DATA_DIR: "/tmp/prusik-data",
     PRUSIK_LOG_JSON: "true",
     PRUSIK_COMPUTE_SECRET: computeSecret,
     PRUSIK_S3_BUCKET: r2Creds.bucketName,
@@ -85,16 +83,6 @@ export function buildContainerEnv(env: Env): Record<string, string> {
   const httpRequestTimeoutSecs = resolveHttpRequestTimeoutSecs(env);
   if (httpRequestTimeoutSecs !== null) {
     containerEnv.PRUSIK_HTTP_REQUEST_TIMEOUT_SECS = String(httpRequestTimeoutSecs);
-  }
-  const compaction = resolveCompactionPolicyPatch(env);
-  if (compaction?.min_l0_packs !== undefined) {
-    containerEnv.PRUSIK_COMPACTION_MIN_L0_PACKS = String(compaction.min_l0_packs);
-  }
-  if (compaction?.max_l0_bytes !== undefined) {
-    containerEnv.PRUSIK_COMPACTION_MAX_L0_BYTES = String(compaction.max_l0_bytes);
-  }
-  if (compaction?.retire_grace_secs !== undefined) {
-    containerEnv.PRUSIK_COMPACTION_RETIRE_GRACE_SECS = String(compaction.retire_grace_secs);
   }
 
   return containerEnv;

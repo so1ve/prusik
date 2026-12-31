@@ -201,17 +201,21 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
     const seqBefore = await firehoseLatestSeq();
 
     let failCalls = 0;
-    const makeFailingFirehoseEnv = (baseEnv: Env, mode: "rpc_err" | "throw"): Env =>
+    const seenFrames: { repoDid: string; rev: string; byteLength: number }[] = [];
+    const makeFailingFirehoseEnv = (baseEnv: Env, mode: "unavailable" | "transport"): Env =>
       ({
         ...baseEnv,
         FIREHOSE_DO: {
           getByName: () => ({
-            async firehoseRpc() {
+            async deliverPublicFrame(targetRepo: string, targetRev: string, frame: Uint8Array) {
               failCalls++;
-              if (mode === "rpc_err") {
-                return JSON.stringify({
-                  err: { code: "unavailable", message: "firehose unavailable" },
-                });
+              seenFrames.push({
+                repoDid: targetRepo,
+                rev: targetRev,
+                byteLength: frame.byteLength,
+              });
+              if (mode === "unavailable") {
+                throw new Error("firehose unavailable");
               }
               throw new Error("firehose RPC transport error");
             },
@@ -223,9 +227,14 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
       const doEnv = (instance as unknown as { env: Env }).env;
       const localRpc = (m: string, p: string) => instance.rpc(m, p);
       const now1 = Math.floor(Date.now() / 1000);
-      // Attempt 1: Firehose returns RpcEnvelope error -> attempts=1, backoff=2s, alarm rescheduled
-      await runRepoAlarm(state.storage, makeFailingFirehoseEnv(doEnv, "rpc_err"), meta, localRpc);
+      // Attempt 1: direct binary deliverPublicFrame throws -> attempts=1, backoff=2s, alarm rescheduled
+      await runRepoAlarm(state.storage, makeFailingFirehoseEnv(doEnv, "unavailable"), meta, localRpc);
       expect(failCalls).toBe(1);
+      expect(seenFrames[0]).toEqual({
+        repoDid,
+        rev,
+        byteLength: frameBytes.byteLength,
+      });
 
       const row1 = state.storage.sql
         .exec<{ delivered: number; attempts: number; next_retry_at: number }>(
@@ -239,13 +248,13 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
       expect(await state.storage.getAlarm()).not.toBeNull();
 
       // Immediate alarm before next_retry_at must NOT retry prematurely
-      await runRepoAlarm(state.storage, makeFailingFirehoseEnv(doEnv, "throw"), meta, localRpc);
+      await runRepoAlarm(state.storage, makeFailingFirehoseEnv(doEnv, "transport"), meta, localRpc);
       expect(failCalls).toBe(1);
 
       // Make row due again; Attempt 2 throws -> attempts=2, backoff=4s (exponential!)
       state.storage.sql.exec("UPDATE outbox SET next_retry_at = 0 WHERE rev = ?", rev);
       const now2 = Math.floor(Date.now() / 1000);
-      await runRepoAlarm(state.storage, makeFailingFirehoseEnv(doEnv, "throw"), meta, localRpc);
+      await runRepoAlarm(state.storage, makeFailingFirehoseEnv(doEnv, "transport"), meta, localRpc);
       expect(failCalls).toBe(2);
 
       const row2 = state.storage.sql
@@ -406,26 +415,32 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
     expect(
       await rpcCommitPush(stub, {
         pack: {
-          pack_id: packId,
-          level: 0,
-          byte_size: 4,
-          object_count: 1,
-          state: { Retiring: { retiring_at_secs: 1 } },
-          created_at_secs: 1,
-        },
-        objects: [
-          {
-            oid: objOid,
-            kind: "blob",
+          meta: {
             pack_id: packId,
-            pack_offset: 12,
-            compressed_len: 4,
-            uncompressed_len: 4,
-            delta_base: null,
+            level: 0,
+            byte_size: 4,
+            object_count: 1,
+            state: { Retiring: { retiring_at_secs: 1 } },
+            created_at_secs: 1,
           },
-        ],
+          index: {
+            kind: "inline",
+            objects: [
+              {
+                oid: objOid,
+                kind: "blob",
+                pack_id: packId,
+                pack_offset: 12,
+                compressed_len: 4,
+                uncompressed_len: 4,
+                delta_base: null,
+              },
+            ],
+            commits: [],
+          },
+        },
       }),
-    ).toMatchObject({ ok: expect.anything() });
+    ).toEqual({ ok: null });
 
     await runInDurableObject(stub, async (instance, state) => {
       const doEnv = (instance as unknown as { env: Env }).env;
@@ -725,12 +740,12 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
     });
   });
 
-  it("does not redundantly re-run unverified LFS sweep right after compaction runs", async () => {
-    const alice = await createTestAccount("did:plc:noduplfscompact0000001", "nodup-lfs.test");
+  it("runs due unverified and unreferenced LFS sweeps independently even when compaction runs in the same alarm", async () => {
+    const alice = await createTestAccount("did:plc:indeplfscompact0000001", "indep-lfs.test");
     installMockPlc([alice]);
 
     const { repoDid, commit: c1 } = await createRepoAndPush(alice, {
-      name: "nodup-lfs-repo",
+      name: "indep-lfs-repo",
       files: { "a.txt": "alpha\n" },
       message: "c1",
     });
@@ -746,15 +761,35 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
     const metaEnv = parseEnvelope<ReturnType<typeof sampleHostedRepo>>(await stub.rpc("getRepo", "{}"));
     const meta = ("ok" in metaEnv ? metaEnv.ok : null)!;
 
+    const staleUnverifiedOid = "aa".repeat(32);
+    const staleUnrefOid = "bb".repeat(32);
+    const staleUnverifiedKey = `lfs/${repoDid}/${staleUnverifiedOid}`;
+    const staleUnrefKey = `lfs/${repoDid}/${staleUnrefOid}`;
+    await env.OBJECTS.put(staleUnverifiedKey, new Uint8Array([1, 2, 3]));
+    await env.OBJECTS.put(staleUnrefKey, new Uint8Array([4, 5, 6]));
+
+    expect(
+      parseEnvelope(
+        await stub.rpc("recordLfsObject", JSON.stringify({ oid: staleUnrefOid, size: 3 })),
+      ),
+    ).toEqual({ ok: null });
     expect(
       parseEnvelope(await stub.rpc("scheduleCompaction", JSON.stringify({ delay_secs: 0 }))),
     ).toEqual({ ok: null });
 
     let lfsListCalls = 0;
+    const staleUploaded = new Date(Date.now() - 3700 * 1000);
+    const staleCreatedAt = Math.floor(Date.now() / 1000) - 86400 - 120;
     await runInDurableObject(stub, async (instance, state) => {
       const doEnv = (instance as unknown as { env: Env }).env;
       const localRpc = (m: string, p: string) => instance.rpc(m, p);
+      state.storage.sql.exec(
+        "UPDATE lfs_objects SET created_at = ? WHERE oid = ?",
+        staleCreatedAt,
+        staleUnrefOid,
+      );
       await state.storage.put(LFS_UNVERIFIED_DUE_KEY, 1);
+      await state.storage.put(LFS_UNREFERENCED_DUE_KEY, 1);
 
       const trackedR2Env: Env = {
         ...doEnv,
@@ -767,17 +802,36 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
             if (opts?.prefix === `lfs/${repoDid}/`) {
               lfsListCalls++;
             }
-            return doEnv.OBJECTS.list(opts);
+            const page = await doEnv.OBJECTS.list(opts);
+            return {
+              ...page,
+              objects: page.objects.map((o) => ({
+                ...o,
+                uploaded: staleUploaded,
+              })),
+            };
           },
         } as unknown as R2Bucket,
       };
 
       await runRepoAlarm(state.storage, trackedR2Env, meta, localRpc);
+      expect(await state.storage.get<number>(LFS_UNVERIFIED_DUE_KEY)).toBeUndefined();
+      expect(await state.storage.get<number>(LFS_UNREFERENCED_DUE_KEY)).toBeUndefined();
     });
 
-    // Rust `run_compaction` already executes one `sweep_unverified_lfs` pass;
-    // alarm.ts must NOT invoke a second redundant pass when compactionRan === true.
+    // Compaction ran (1 active L1 pack + 2 retiring L0 packs), AND Step 3b ran exactly once
+    // to sweep the stale unverified blob, AND Step 3c ran to GC the stale unreferenced blob.
+    const packsAfter = parseEnvelope<PackMetaDto[]>(await stub.rpc("listPacks", "{}"));
+    expect("ok" in packsAfter).toBe(true);
+    if ("ok" in packsAfter) {
+      expect(packsAfter.ok.filter((p) => p.state === "Active" && p.level === 1)).toHaveLength(1);
+    }
     expect(lfsListCalls).toBe(1);
+    expect(await env.OBJECTS.head(staleUnverifiedKey)).toBeNull();
+    expect(await env.OBJECTS.head(staleUnrefKey)).toBeNull();
+    expect(parseEnvelope<StoredLfsObjectDto[]>(await stub.rpc("listLfsObjects", "{}"))).toEqual({
+      ok: [],
+    });
   });
 
   it("garbage-collects stale unreferenced verified LFS objects via runLfsGc on LFS-only repos (0 Git packs) and preserves 24h schedule across ref deletes", async () => {
@@ -852,7 +906,7 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
           { name: "refs/heads/temp-lfs", transition: { kind: "create", new: dummyRefOid } },
         ],
       }),
-    ).toMatchObject({ ok: expect.anything() });
+    ).toEqual({ ok: null });
     const beforeDeleteRef = Math.floor(Date.now() / 1000);
     expect(
       await rpcCommitPush(stub, {
@@ -860,7 +914,7 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
           { name: "refs/heads/temp-lfs", transition: { kind: "delete", old: dummyRefOid } },
         ],
       }),
-    ).toMatchObject({ ok: expect.anything() });
+    ).toEqual({ ok: null });
 
     await runInDurableObject(stub, async (_i, state) => {
       const dueAfterDelete = await state.storage.get<number>(LFS_UNREFERENCED_DUE_KEY);

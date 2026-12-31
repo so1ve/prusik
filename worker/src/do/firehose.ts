@@ -2,13 +2,13 @@ import { DurableObject } from "cloudflare:workers";
 import firehoseInitSql from "../../../sql/firehose/0001_init.sql?raw";
 import firehoseTotalBytesSql from "../../../sql/firehose/0002_total_bytes.sql?raw";
 import { toSqlBlob } from "../lib/encoding.js";
-import { PortBridgeError, errJson, okJson } from "../lib/errors.js";
 import {
   makeErrorFrame,
   makeInfoFrame,
   parseFirehoseCursor,
   stampFirehoseFrame,
 } from "../runtime/wasm.js";
+import { dispatchRpc, type RpcHandlers } from "./rpc.js";
 import { applyMigrationsInTransaction, nowUnixSecs, type SchemaMigration } from "./util.js";
 
 export const FIREHOSE_MIGRATIONS: readonly SchemaMigration[] = [
@@ -165,9 +165,19 @@ function badRequest(message: string): Response {
  * subscribers at zero compute cost while guaranteeing strictly monotonic `seq`
  * across replayed and live frames.
  */
+type FirehoseRpcPayloads = {
+  deliverPublicFrame: { repo_did: string; rev: string; frame_b64: string };
+};
+
 export class FirehoseDO extends DurableObject<Env> {
+  private readonly rpcHandlers: RpcHandlers<FirehoseRpcPayloads>;
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    this.rpcHandlers = {
+      deliverPublicFrame: (p) =>
+        this.deliverPublicFrame(p.repo_did, p.rev, Uint8Array.fromBase64(p.frame_b64)),
+    };
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
     void ctx.blockConcurrencyWhile(async () => {
       applyMigrationsInTransaction(this.ctx.storage, FIREHOSE_MIGRATIONS);
@@ -211,26 +221,10 @@ export class FirehoseDO extends DurableObject<Env> {
   }
 
   async firehoseRpc(method: string, payloadJson: string): Promise<string> {
-    try {
-      const payload: unknown = payloadJson.length > 0 ? JSON.parse(payloadJson) : {};
-      switch (method) {
-        case "deliverPublicFrame": {
-          const p = payload as { repo_did: string; rev: string; frame_b64: string };
-          return okJson(
-            this.handleDeliverPublicFrame(p.repo_did, p.rev, Uint8Array.fromBase64(p.frame_b64)),
-          );
-        }
-        default:
-          return errJson(
-            PortBridgeError.unsupported(`unknown FirehoseDO firehoseRpc method: ${method}`),
-          );
-      }
-    } catch (err) {
-      return errJson(err);
-    }
+    return dispatchRpc(this.rpcHandlers, method, payloadJson, "FirehoseDO firehoseRpc");
   }
 
-  private handleDeliverPublicFrame(repoDid: string, rev: string, frameBytes: Uint8Array): number {
+  deliverPublicFrame(repoDid: string, rev: string, frameBytes: Uint8Array): number {
     const outcome = this.ctx.storage.transactionSync(() => {
       const existing = this.ctx.storage.sql
         .exec<{ seq: number }>(
