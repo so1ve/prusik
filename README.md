@@ -1,8 +1,16 @@
-# prusik
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/wordmark-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/wordmark-light.svg">
+    <img alt="prusik" src="assets/wordmark.svg" width="150" height="40">
+  </picture>
+</p>
 
-`prusik` is a serverless-first [Tangled](https://tangled.org) 1.0 Knot written in Rust.
+**Serverless-first [Tangled](https://tangled.org) 1.0 Knot written in Rust.**
 
 Run a Tangled Git knot on Cloudflare Workers and R2 with no always-on servers, offload heavy pushes and compaction to scale-to-zero containers (Cloudflare Containers or Google Cloud Run), or self-host a standalone binary backed by local disk or S3-compatible storage.
+
+[Quick start](#quick-start) · [Deployment](docs/deploy/README.md) · [Configuration](docs/configuration.md) · [Architecture](docs/architecture.md)
 
 ## What it supports
 
