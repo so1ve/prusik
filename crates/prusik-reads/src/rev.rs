@@ -134,10 +134,20 @@ impl GitReadEngine {
         }
 
         // Check full hex OID (40 chars SHA-1 or 64 chars SHA-256).
-        if let Ok(oid) = Oid::from_hex(atom)
-            && self.objects.header(&oid).await?.is_some()
-        {
-            return Ok((oid, ResolvedOrigin::RawOid));
+        // If a public ref points directly at this OID, treat it as a public
+        // ref origin so we skip redundant header lookups and reachability walks
+        // for branch/tag tips and their `~N`/`^N` ancestors.
+        if let Ok(oid) = Oid::from_hex(atom) {
+            if snapshot
+                .refs
+                .iter()
+                .any(|(name, &target)| name.is_public() && target == oid)
+            {
+                return Ok((oid, ResolvedOrigin::PublicRef));
+            }
+            if self.objects.header(&oid).await?.is_some() {
+                return Ok((oid, ResolvedOrigin::RawOid));
+            }
         }
 
         // Public short refs: tags before branches (matches Git & knot2).
