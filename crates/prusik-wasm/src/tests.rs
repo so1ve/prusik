@@ -9,8 +9,10 @@ use prusik_core::{
     KnotSettings, MaintenanceTickOutcome, RuntimeProfile,
 };
 use prusik_ports::{
-    ArchiveComputeRequest, ArchiveWireMode, CompactionRequest, CompactionSummary, ComputeOffload,
-    FirehoseHub, HttpClient, HttpRequest, NotifyRetryJob, NotifyRetryQueue, ObjectStore,
+    ArchiveComputeRequest, ArchiveWireMode, COMPUTE_ENDPOINT_ARCHIVE, COMPUTE_ENDPOINT_COMPACT,
+    COMPUTE_ENDPOINT_UPLOAD_PACK, COMPUTE_HEADER_OBJECT_FORMAT, COMPUTE_HEADER_REPO_DID,
+    COMPUTE_HEADER_SNAPSHOT_KEY, CompactionRequest, CompactionSummary, ComputeOffload, FirehoseHub,
+    HttpClient, HttpRequest, NotifyRetryJob, NotifyRetryQueue, ObjectStore,
     OffloadedCompactionResult, PortError, PresignMethod, PresignRequest, PresignedUrl,
     RegistryStore, RepoMaintenanceState, RepoMetaStore, portable_async_trait,
 };
@@ -22,7 +24,7 @@ use prusik_types::{
 
 use crate::adapters::BridgePorts;
 use crate::bridge::{HostBridge, RawHttpFetchResponse};
-use crate::dto::{R2StreamSpec, WasmHttpRequest};
+use crate::dto::WasmHttpRequest;
 use crate::runtime::{
     WasmBody, build_service, core_response_to_outcome, parse_core_request,
     parse_knot_settings_env_json, parse_signing_key, run_repo_maintenance_tick_bridge,
@@ -47,7 +49,7 @@ struct StubState {
     registry_rpc_response: Option<String>,
     firehose_rpc_calls: Vec<(String, String)>,
     firehose_rpc_response: Option<String>,
-    compute_rpc_calls: Vec<(String, String)>,
+    compute_rpc_calls: Vec<(String, String, String)>,
     compute_rpc_response: Option<String>,
     notify_retry_jobs: Vec<String>,
 }
@@ -148,17 +150,24 @@ impl HostBridge for StubHostBridge {
         self.state.lock().unwrap().compute_rpc_response.is_some()
     }
 
-    async fn compute_rpc(&self, method: &str, payload_json: String) -> Result<String, PortError> {
+    async fn compute_rpc(
+        &self,
+        endpoint_path: &str,
+        shard_key: &str,
+        payload_json: String,
+    ) -> Result<String, PortError> {
         let mut guard = self.state.lock().unwrap();
-        guard
-            .compute_rpc_calls
-            .push((method.to_owned(), payload_json));
+        guard.compute_rpc_calls.push((
+            endpoint_path.to_owned(),
+            shard_key.to_owned(),
+            payload_json,
+        ));
         if let Some(resp) = guard.compute_rpc_response.clone() {
             return Ok(resp);
         }
 
         Err(PortError::Unsupported(format!(
-            "unexpected computeRpc: {method}"
+            "unexpected computeRpc: {endpoint_path}"
         )))
     }
 
@@ -204,8 +213,11 @@ fn core_response_to_outcome_marshals_bytes_and_stream_specs() {
     .unwrap();
     assert_eq!(bytes_out.status, 200);
     assert_eq!(bytes_out.body, WasmBody::Bytes(b"hello".to_vec()));
-    let pairs: Vec<(String, String)> = serde_json::from_str(&bytes_out.headers_json).unwrap();
-    assert!(pairs.contains(&("content-type".to_owned(), "image/png".to_owned())));
+    assert!(
+        bytes_out
+            .headers
+            .contains(&("content-type".to_owned(), "image/png".to_owned()))
+    );
 
     let range_out = core_response_to_outcome(CoreResponse {
         status: StatusCode::PARTIAL_CONTENT,
@@ -218,13 +230,9 @@ fn core_response_to_outcome_marshals_bytes_and_stream_specs() {
     })
     .unwrap();
     assert_eq!(range_out.status, 206);
-    let WasmBody::ObjectRange(range_json) = range_out.body else {
-        panic!("expected WasmBody::ObjectRange");
-    };
-    let spec: R2StreamSpec = serde_json::from_str(&range_json).unwrap();
     assert_eq!(
-        spec,
-        R2StreamSpec {
+        range_out.body,
+        WasmBody::ObjectRange {
             key: "lfs/did:plc:repo/abcd".to_owned(),
             offset: Some(10),
             length: Some(20),
@@ -235,7 +243,7 @@ fn core_response_to_outcome_marshals_bytes_and_stream_specs() {
         repo_did: RepoDid::new("did:plc:wasmstream000000000001").unwrap(),
         object_format: ObjectFormat::Sha256,
         snapshot_key: "staging/snapshots/did:plc:wasmstream000000000001/snap.ndjson.gz".to_owned(),
-        request_body_b64: "MDAwMA==".to_owned(),
+        request_body: Bytes::from_static(b"0000"),
     };
     let upload_pack_out = core_response_to_outcome(CoreResponse {
         status: StatusCode::OK,
@@ -244,13 +252,31 @@ fn core_response_to_outcome_marshals_bytes_and_stream_specs() {
     })
     .unwrap();
     assert_eq!(upload_pack_out.status, 200);
-    let WasmBody::ComputeStream(up_json) = upload_pack_out.body else {
+    let WasmBody::ComputeStream(up_post) = upload_pack_out.body else {
         panic!("expected WasmBody::ComputeStream");
     };
-    let decoded_up: ComputeStreamSpec = serde_json::from_str(&up_json).unwrap();
-    assert_eq!(decoded_up, upload_pack_spec);
+    assert_eq!(up_post.endpoint, COMPUTE_ENDPOINT_UPLOAD_PACK);
+    assert_eq!(up_post.repo_did, "did:plc:wasmstream000000000001");
+    assert_eq!(
+        up_post.snapshot_key,
+        "staging/snapshots/did:plc:wasmstream000000000001/snap.ndjson.gz"
+    );
+    assert_eq!(up_post.body, b"0000");
+    assert!(up_post.headers.contains(&(
+        COMPUTE_HEADER_REPO_DID.to_owned(),
+        "did:plc:wasmstream000000000001".to_owned()
+    )));
+    assert!(
+        up_post
+            .headers
+            .contains(&(COMPUTE_HEADER_OBJECT_FORMAT.to_owned(), "sha256".to_owned()))
+    );
+    assert!(up_post.headers.contains(&(
+        COMPUTE_HEADER_SNAPSHOT_KEY.to_owned(),
+        "staging/snapshots/did:plc:wasmstream000000000001/snap.ndjson.gz".to_owned()
+    )));
 
-    let archive_spec = ComputeStreamSpec::Archive(ArchiveComputeRequest {
+    let archive_req = ArchiveComputeRequest {
         repo_did: RepoDid::new("did:plc:wasmstream000000000001").unwrap(),
         object_format: ObjectFormat::Sha1,
         snapshot_key: "staging/snapshots/did:plc:wasmstream000000000001/arch.ndjson.gz".to_owned(),
@@ -265,23 +291,24 @@ fn core_response_to_outcome_marshals_bytes_and_stream_specs() {
             if_range: None,
             range: Some("bytes=0-127".to_owned()),
         },
-    });
+    };
     let archive_out = core_response_to_outcome(CoreResponse {
         status: StatusCode::OK,
         headers: headers.clone(),
-        body: CoreBody::compute_stream(archive_spec.clone()),
+        body: CoreBody::compute_stream(ComputeStreamSpec::Archive(archive_req.clone())),
     })
     .unwrap();
     assert_eq!(archive_out.status, 200);
-    let WasmBody::ComputeStream(archive_json) = archive_out.body else {
+    let WasmBody::ComputeStream(archive_post) = archive_out.body else {
         panic!("expected WasmBody::ComputeStream");
     };
-    let archive_val: serde_json::Value = serde_json::from_str(&archive_json).unwrap();
-    assert_eq!(archive_val["kind"], serde_json::json!("archive"));
+    assert_eq!(archive_post.endpoint, COMPUTE_ENDPOINT_ARCHIVE);
+    assert_eq!(archive_post.repo_did, "did:plc:wasmstream000000000001");
+    let archive_val: serde_json::Value = serde_json::from_slice(&archive_post.body).unwrap();
     assert_eq!(archive_val["mode"], serde_json::json!("xrpc"));
     assert_eq!(archive_val["if_match"], serde_json::json!("\"match\""));
-    let decoded_arch: ComputeStreamSpec = serde_json::from_value(archive_val).unwrap();
-    assert_eq!(decoded_arch, archive_spec);
+    let decoded_arch: ArchiveComputeRequest = serde_json::from_value(archive_val).unwrap();
+    assert_eq!(decoded_arch, archive_req);
 
     let git_pack_cases = [
         (
@@ -291,39 +318,24 @@ fn core_response_to_outcome_marshals_bytes_and_stream_specs() {
                     sideband_all: false,
                 },
             },
-            serde_json::json!({
-                "key": "packs/did:plc:wasmstream000000000001/l1-v2-plain.pack",
-                "framing": { "protocol": "v2_fetch", "sideband_all": false },
-                "prefix_b64": encode_b64(b"000dpackfile\n"),
-                "max_chunk_bytes": 65_515,
-                "trailer_b64": encode_b64(b"0000"),
-            }),
+            b"000dpackfile\n".as_slice(),
+            65_515usize,
         ),
         (
             GitPackStreamSpec {
                 key: "packs/did:plc:wasmstream000000000001/l1-v2-sb.pack".to_owned(),
                 framing: GitPackStreamFraming::V2Fetch { sideband_all: true },
             },
-            serde_json::json!({
-                "key": "packs/did:plc:wasmstream000000000001/l1-v2-sb.pack",
-                "framing": { "protocol": "v2_fetch", "sideband_all": true },
-                "prefix_b64": encode_b64(b"000e\x01packfile\n"),
-                "max_chunk_bytes": 65_515,
-                "trailer_b64": encode_b64(b"0000"),
-            }),
+            b"000e\x01packfile\n".as_slice(),
+            65_515usize,
         ),
         (
             GitPackStreamSpec {
                 key: "packs/did:plc:wasmstream000000000001/l1-v1-64k.pack".to_owned(),
                 framing: GitPackStreamFraming::V1 { sideband_64k: true },
             },
-            serde_json::json!({
-                "key": "packs/did:plc:wasmstream000000000001/l1-v1-64k.pack",
-                "framing": { "protocol": "v1", "sideband_64k": true },
-                "prefix_b64": encode_b64(b"0008NAK\n"),
-                "max_chunk_bytes": 65_515,
-                "trailer_b64": encode_b64(b"0000"),
-            }),
+            b"0008NAK\n".as_slice(),
+            65_515usize,
         ),
         (
             GitPackStreamSpec {
@@ -332,16 +344,11 @@ fn core_response_to_outcome_marshals_bytes_and_stream_specs() {
                     sideband_64k: false,
                 },
             },
-            serde_json::json!({
-                "key": "packs/did:plc:wasmstream000000000001/l1-v1-std.pack",
-                "framing": { "protocol": "v1", "sideband_64k": false },
-                "prefix_b64": encode_b64(b"0008NAK\n"),
-                "max_chunk_bytes": 995,
-                "trailer_b64": encode_b64(b"0000"),
-            }),
+            b"0008NAK\n".as_slice(),
+            995usize,
         ),
     ];
-    for (pack_spec, expected_json) in git_pack_cases {
+    for (pack_spec, expected_prefix, expected_chunk) in git_pack_cases {
         let pack_out = core_response_to_outcome(CoreResponse {
             status: StatusCode::OK,
             headers: headers.clone(),
@@ -349,13 +356,13 @@ fn core_response_to_outcome_marshals_bytes_and_stream_specs() {
         })
         .unwrap();
         assert_eq!(pack_out.status, 200);
-        let WasmBody::GitPackStream(raw_json) = pack_out.body else {
+        let WasmBody::GitPackStream(got) = pack_out.body else {
             panic!("expected WasmBody::GitPackStream");
         };
-        let val: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
-        assert_eq!(val, expected_json);
-        let decoded: GitPackStreamSpec = serde_json::from_str(&raw_json).unwrap();
-        assert_eq!(decoded, pack_spec);
+        assert_eq!(*got, pack_spec);
+        assert_eq!(got.prefix_bytes(), expected_prefix);
+        assert_eq!(got.max_chunk_bytes(), expected_chunk);
+        assert_eq!(got.trailer_bytes(), b"0000");
     }
 }
 
@@ -374,9 +381,10 @@ fn parse_knot_settings_env_roundtrips_with_build_service_and_fails_fast() {
     })
     .to_string();
 
-    let canonical_json = parse_knot_settings_env_json(&env_json).unwrap();
+    let (canonical_json, threshold) = parse_knot_settings_env_json(&env_json).unwrap();
     let parsed =
         KnotSettings::from_json_for_profile(&canonical_json, RuntimeProfile::Wasm).unwrap();
+    assert_eq!(threshold, parsed.compute_offload_threshold_bytes);
     assert_eq!(parsed.hostname, "knot.example.com");
     assert_eq!(parsed.default_object_format, ObjectFormat::Sha256);
     assert_eq!(parsed.compaction_policy.min_l0_packs, 8);
@@ -625,7 +633,7 @@ fn bridge_ports_boundary_decodes_envelopes_base64_presign_compute_and_notify_wir
             plan: None,
         };
         bridge.state.lock().unwrap().compute_rpc_response =
-            Some(serde_json::to_string(&RpcEnvelope::Ok(expected_compaction.clone())).unwrap());
+            Some(serde_json::to_string(&expected_compaction).unwrap());
         let compact_res = ports
             .run_compaction(CompactionRequest {
                 repo_did: repo.clone(),
@@ -661,7 +669,8 @@ fn bridge_ports_boundary_decodes_envelopes_base64_presign_compute_and_notify_wir
             serde_json::json!({ "did": actor.as_str() })
         );
         assert_eq!(state.firehose_rpc_calls[0].0, "deliverPublicFrame");
-        assert_eq!(state.compute_rpc_calls[0].0, "runCompaction");
+        assert_eq!(state.compute_rpc_calls[0].0, COMPUTE_ENDPOINT_COMPACT);
+        assert_eq!(state.compute_rpc_calls[0].1, repo.as_str());
         assert_eq!(
             serde_json::from_str::<NotifyRetryJob>(&state.notify_retry_jobs[0]).unwrap(),
             job
@@ -725,7 +734,7 @@ fn run_repo_maintenance_tick_bridge_dispatches_typed_maintenance_rpcs() {
             .is_err()
         );
 
-        let raw = run_repo_maintenance_tick_bridge(
+        let outcome = run_repo_maintenance_tick_bridge(
             repo.as_str(),
             TEST_CONFIG_JSON,
             TEST_SIGNING_KEY_HEX,
@@ -733,7 +742,6 @@ fn run_repo_maintenance_tick_bridge_dispatches_typed_maintenance_rpcs() {
         )
         .await
         .unwrap();
-        let outcome: MaintenanceTickOutcome = serde_json::from_str(&raw).unwrap();
         assert_eq!(
             outcome,
             MaintenanceTickOutcome {
@@ -778,16 +786,19 @@ mod do_bridge_tests {
         PushCommitTx, PushPack, RefUpdate, encode_staged_pack_index_ndjson,
     };
     use prusik_sqlite::codec::encode_rows;
+    use prusik_sqlite::firehose::rpc::dispatch_firehose_rpc;
     use prusik_sqlite::firehose::{
         MAX_SYNC_REPLAY_BYTES, MAX_SYNC_REPLAY_FRAMES, ReplayPlan, plan_sync_replay_window,
     };
     use prusik_sqlite::migrations::REPO_MIGRATIONS;
-    use prusik_sqlite::repo::rpc::{CreateRepoReq, dispatch_repo_rpc};
+    use prusik_sqlite::repo::rpc::{
+        CreateRepoReq, StagedRpcPlan, dispatch_repo_rpc, prepare_staged_repo_rpc,
+    };
     use prusik_sqlite::repo::snapshot::{
         cleanup_staged_index, encode_snapshot_commits_page_ndjson, encode_snapshot_header_ndjson,
         encode_snapshot_objects_page_ndjson, ingest_staged_index_chunk,
     };
-    use prusik_sqlite::rpc_util::RpcEnvelope;
+    use prusik_sqlite::rpc_util::{RpcEnvelope, encode_b64};
     use prusik_sqlite::{
         MAX_PORTABLE_SQL_INT, MAX_SQL_BIND_PARAMS, MIN_PORTABLE_SQL_INT, RpcMethod,
         RusqliteSession, SqlParam, SqlRow, SqlSession, SqlValue, open_sqlite,
@@ -799,9 +810,8 @@ mod do_bridge_tests {
     use serde::de::DeserializeOwned;
 
     use crate::do_bridge::{
-        HostSqlSession, SqlHostBridge, TX_ROLLBACK_SENTINEL, firehose_deliver_bridge,
-        js_f64_to_i64, js_f64_to_u64, map_host_err, migrate_repo_bridge,
-        repo_preflight_push_bridge, safe_i64_to_f64, safe_u64_to_f64,
+        HostSqlSession, SqlHostBridge, TX_ROLLBACK_SENTINEL, js_f64_to_i64, js_f64_to_u64,
+        map_host_err, migrate_repo_bridge, safe_i64_to_f64, safe_u64_to_f64,
     };
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1216,8 +1226,8 @@ mod do_bridge_tests {
                 .any(|sql| sql.contains("_staged_git_objects"))
         );
 
-        // repo_preflight_push_bridge encodes Ok(pack_id) and rolls back on CAS
-        // conflict.
+        // prepare_staged_repo_rpc_bridge returns Staged { index_key } and rolls
+        // back on CAS conflict.
         let host = MockSqlHost::default();
         let new_oid = Oid::from_hex(&"a".repeat(40)).unwrap();
         let staged_tx = PushCommitTx {
@@ -1251,28 +1261,53 @@ mod do_bridge_tests {
         host.push_rows(&[hosted_repo_row(&repo)]);
         host.push_rows(&[]);
         assert_eq!(
-            decode_envelope::<String>(&repo_preflight_push_bridge(&host, &staged_json)).unwrap(),
-            "pack-staged-1"
+            prepare_staged_repo_rpc(&HostSqlSession::new(&host), "commitPush", &staged_json)
+                .unwrap(),
+            StagedRpcPlan::Staged {
+                index_key: "staging/indexes/demo/pack-staged-1.ndjson".to_owned(),
+            }
         );
 
         host.push_rows(&[hosted_repo_row(&repo)]);
         host.push_rows(&[SqlRow(vec![SqlValue::Blob(new_oid.as_bytes().to_vec())])]);
         assert!(matches!(
-            decode_envelope::<String>(&repo_preflight_push_bridge(&host, &staged_json)),
+            prepare_staged_repo_rpc(&HostSqlSession::new(&host), "commitPush", &staged_json),
             Err(PortError::CasConflict(_))
         ));
         assert_eq!(host.state.borrow().tx_rollbacks, 1);
 
-        // firehose_deliver_bridge validates RepoDid and Tid before touching
+        // dispatch_firehose_rpc validates RepoDid and Tid before touching
         // SQLite.
         let fh_host = MockSqlHost::default();
         let rev = Tid::from_parts(1_700_000_000_000_001, 1).unwrap();
+        let bad_did_out = dispatch_firehose_rpc(
+            &HostSqlSession::new(&fh_host),
+            "deliverPublicFrame",
+            &serde_json::json!({
+                "repo_did": "bad-did",
+                "rev": rev.as_str(),
+                "frame_b64": encode_b64(b"frame"),
+            })
+            .to_string(),
+            now,
+        );
         assert!(matches!(
-            firehose_deliver_bridge(&fh_host, "bad-did", rev.as_str(), b"frame", now),
+            decode_envelope::<i64>(&bad_did_out.envelope_json),
             Err(PortError::InvalidInput(_))
         ));
+        let bad_rev_out = dispatch_firehose_rpc(
+            &HostSqlSession::new(&fh_host),
+            "deliverPublicFrame",
+            &serde_json::json!({
+                "repo_did": repo.did.as_str(),
+                "rev": "bad-rev",
+                "frame_b64": encode_b64(b"frame"),
+            })
+            .to_string(),
+            now,
+        );
         assert!(matches!(
-            firehose_deliver_bridge(&fh_host, repo.did.as_str(), "bad-rev", b"frame", now),
+            decode_envelope::<i64>(&bad_rev_out.envelope_json),
             Err(PortError::InvalidInput(_))
         ));
         assert!(fh_host.state.borrow().query_calls.is_empty());
@@ -1396,7 +1431,7 @@ mod do_bridge_tests {
 
         // Snapshot header, object page, and commit page export cleanly over
         // HostSqlSession.
-        let header = encode_snapshot_header_ndjson(&session, true).unwrap();
+        let header = encode_snapshot_header_ndjson(&session).unwrap();
         let header_val: serde_json::Value = serde_json::from_str(header.trim()).unwrap();
         assert_eq!(header_val[0], serde_json::json!("h"));
         assert_eq!(header_val[1], serde_json::json!("sha1"));

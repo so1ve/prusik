@@ -26,43 +26,25 @@ export type RpcEnvelope<T> = { ok: T } | { err: PortErrorDto };
  * `prusik_ports::PortError`'s canonical serde codec.
  */
 export class PortBridgeError extends Error {
-  readonly code: PortErrorCode;
-  readonly uri?: string;
-  readonly current_cid?: string;
+  readonly code: Exclude<PortErrorCode, "invalid_swap">;
   readonly limit?: number;
 
   constructor(
-    code: PortErrorCode,
+    code: Exclude<PortErrorCode, "invalid_swap">,
     message: string,
-    extra?: { uri?: string; current_cid?: string; limit?: number },
+    extra?: { limit?: number },
   ) {
     super(message);
     this.name = "PortBridgeError";
     this.code = code;
-    this.uri = extra?.uri;
-    this.current_cid = extra?.current_cid;
     this.limit = extra?.limit;
   }
 
   toDto(): PortErrorDto {
-    if (this.code === "invalid_swap") {
-      return {
-        code: "invalid_swap",
-        uri: this.uri ?? "",
-        current_cid: this.current_cid ?? "",
-        message: this.message,
-      };
-    }
     if (this.code === "too_large") {
-      return {
-        code: "too_large",
-        limit: this.limit ?? 0,
-      };
+      return { code: "too_large", limit: this.limit ?? 0 };
     }
-    return {
-      code: this.code,
-      message: this.message,
-    };
+    return { code: this.code, message: this.message };
   }
 
   toJSON(): PortErrorDto {
@@ -79,13 +61,6 @@ export class PortBridgeError extends Error {
 
   static casConflict(message: string): PortBridgeError {
     return new PortBridgeError("cas_conflict", message);
-  }
-
-  static invalidSwap(uri: string, currentCid: string, message: string): PortBridgeError {
-    return new PortBridgeError("invalid_swap", message, {
-      uri,
-      current_cid: currentCid,
-    });
   }
 
   static invalidInput(message: string): PortBridgeError {
@@ -138,33 +113,18 @@ export function mapFetchTransportError(err: unknown, context: string): PortBridg
   );
 }
 
-function errorToPortDto(err: unknown): PortErrorDto {
-  if (err instanceof PortBridgeError) {
-    return err.toDto();
-  }
-  if (err instanceof Error && "portErrorJson" in err && typeof err.portErrorJson === "string") {
-    try {
-      return JSON.parse(err.portErrorJson) as PortErrorDto;
-    } catch {
-      // Fall through to generic error mapping.
-    }
-  }
-  const message = err instanceof Error ? err.message : String(err);
-  if (
-    message.includes("UNIQUE constraint failed") ||
-    message.includes("PRIMARY KEY constraint failed")
-  ) {
-    return { code: "already_exists", message };
-  }
-  return { code: "internal", message };
-}
-
 export function okJson<T>(value: T): string {
   const envelope: RpcEnvelope<T> = { ok: value };
   return JSON.stringify(envelope);
 }
 
 export function errJson(err: unknown): string {
-  const envelope: RpcEnvelope<never> = { err: errorToPortDto(err) };
-  return JSON.stringify(envelope);
+  if (err instanceof PortBridgeError) {
+    return JSON.stringify({ err: err.toDto() });
+  }
+  if (err instanceof Error && "portErrorJson" in err && typeof err.portErrorJson === "string") {
+    return `{"err":${err.portErrorJson}}`;
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  return JSON.stringify({ err: { code: "internal", message } });
 }

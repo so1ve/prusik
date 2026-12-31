@@ -66,24 +66,6 @@ impl RegistryOpTransport for BridgePorts {
     }
 }
 
-fn call_rpc<P, R, Fut>(
-    method: &'static str,
-    payload: &P,
-    send: impl FnOnce(String) -> Fut,
-) -> impl Future<Output = Result<R, PortError>>
-where
-    P: Serialize,
-    R: DeserializeOwned,
-    Fut: Future<Output = Result<String, PortError>>,
-{
-    let fut = encode_payload(method, payload).map(send);
-    async move {
-        let raw = fut?.await?;
-
-        decode_envelope(method, &raw)
-    }
-}
-
 fn call_typed_rpc<R, Fut>(
     req: &R,
     send: impl FnOnce(String) -> Fut,
@@ -92,7 +74,12 @@ where
     R: RpcMethod,
     Fut: Future<Output = Result<String, PortError>>,
 {
-    call_rpc(R::METHOD, req, send)
+    let fut = encode_payload(R::METHOD, req).map(send);
+    async move {
+        let raw = fut?.await?;
+
+        decode_envelope(R::METHOD, &raw)
+    }
 }
 
 fn encode_payload<P: Serialize>(label: &str, payload: &P) -> Result<String, PortError> {

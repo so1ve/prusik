@@ -1,17 +1,8 @@
+import type { GitPackStreamSpec } from "../runtime/wasm.js";
 import { concatChunks } from "./encoding.js";
 import { PortBridgeError } from "./errors.js";
 
 const MAX_PKT_SIDEBAND_CHUNK_BYTES = 65_515;
-
-export interface GitPackSidebandFraming {
-  prefix_b64: string;
-  max_chunk_bytes: number;
-  trailer_b64: string;
-}
-
-export interface GitPackStreamSpec extends GitPackSidebandFraming {
-  key: string;
-}
 
 type BoundedOrSpillBody =
   | { kind: "buffered"; bytes: Uint8Array }
@@ -31,21 +22,18 @@ function encodeSidebandDataHeader(payloadLen: number): Uint8Array {
 /**
  * Wraps a raw R2 packfile stream in Git Smart HTTP sideband channel-1 (`0x01`)
  * pkt-line framing with zero payload copy, using protocol-agnostic framing
- * parameters (`prefix_b64`, `max_chunk_bytes`, `trailer_b64`) computed by
- * `prusik-core`.
+ * parameters (`prefix`, `maxChunkBytes`, `trailer`) computed by `prusik-core`.
  */
 export function createGitPackSidebandTransform(
-  spec: GitPackSidebandFraming,
+  spec: Pick<GitPackStreamSpec, "prefix" | "maxChunkBytes" | "trailer">,
 ): TransformStream<Uint8Array, Uint8Array> {
-  const prefix = Uint8Array.fromBase64(spec.prefix_b64);
-  const trailer = Uint8Array.fromBase64(spec.trailer_b64);
-  const maxChunkBytes = spec.max_chunk_bytes;
+  const { prefix, trailer, maxChunkBytes } = spec;
   if (
     !Number.isSafeInteger(maxChunkBytes) ||
     maxChunkBytes <= 0 ||
     maxChunkBytes > MAX_PKT_SIDEBAND_CHUNK_BYTES
   ) {
-    throw PortBridgeError.invalidInput(`invalid git sideband max_chunk_bytes: ${maxChunkBytes}`);
+    throw PortBridgeError.invalidInput(`invalid git sideband maxChunkBytes: ${maxChunkBytes}`);
   }
 
   return new TransformStream<Uint8Array, Uint8Array>({

@@ -11,39 +11,99 @@ use std::sync::Arc;
 #[cfg(target_arch = "wasm32")]
 use prusik_atproto::IdentityCache;
 use prusik_atproto::K256Signer;
+use prusik_core::transport::transfer::UPLOAD_PACK_REQUEST_MIME;
+#[cfg(target_arch = "wasm32")]
+use prusik_core::transport::transfer::{RECEIVE_PACK_REQUEST_MIME, StreamingReceivePackPlan};
 use prusik_core::{
-    CoreBody, CoreRequest, CoreResponse, KnotConfig, KnotPorts, KnotService, KnotSettings,
-    RuntimeProfile,
+    ComputeStreamSpec, CoreBody, CoreRequest, CoreResponse, GitPackStreamSpec, KnotConfig,
+    KnotPorts, KnotService, KnotSettings, MaintenanceTickOutcome, RuntimeProfile,
 };
+#[cfg(target_arch = "wasm32")]
+use prusik_ports::COMPUTE_ENDPOINT_RECEIVE_PACK;
 use prusik_ports::{
-    Clock, ComputeOffload, Entropy, FirehoseHub, HttpClient, NotifyRetryQueue, ObjectStore,
-    RegistryStore, RepoMetaStore, Signer,
+    COMPUTE_ENDPOINT_ARCHIVE, COMPUTE_ENDPOINT_UPLOAD_PACK, COMPUTE_HEADER_OBJECT_FORMAT,
+    COMPUTE_HEADER_REPO_DID, COMPUTE_HEADER_SNAPSHOT_KEY, Clock, ComputeOffload, Entropy,
+    FirehoseHub, HttpClient, NotifyRetryQueue, ObjectStore, RegistryStore, RepoMetaStore, Signer,
 };
 use prusik_sqlite::{RegistryStoreClient, RepoStoreClient};
-use prusik_types::{KnotId, RepoDid};
+use prusik_types::{KnotId, ObjectFormat, RepoDid};
 
 use crate::adapters::BridgePorts;
 use crate::bridge::{HostBridge, PlatformRuntime};
-use crate::dto::{R2StreamSpec, WasmHttpRequest, serialize_headers_json};
+use crate::dto::{WasmHttpRequest, header_map_to_pairs};
 
 #[cfg(target_arch = "wasm32")]
 const MAX_ISOLATE_CACHES: usize = 16;
+
+/// Ready-to-dispatch HTTP POST descriptor for stateless `/_internal/compute/*`
+/// requests so the JS Worker shell needs zero endpoint or header hardcoding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmComputePost {
+    pub endpoint: &'static str,
+    pub repo_did: String,
+    pub snapshot_key: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
 
 /// Typed mutually-exclusive response payload returned from `prusik-core`
 /// before JS marshalling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WasmBody {
     Bytes(Vec<u8>),
-    ObjectRange(String),
-    ComputeStream(String),
-    GitPackStream(String),
+    ObjectRange {
+        key: String,
+        offset: Option<u64>,
+        length: Option<u64>,
+    },
+    ComputeStream(WasmComputePost),
+    GitPackStream(Box<GitPackStreamSpec>),
+}
+
+fn build_compute_git_headers(
+    content_type: &str,
+    repo_did: &RepoDid,
+    object_format: ObjectFormat,
+    snapshot_key: &str,
+) -> Vec<(String, String)> {
+    vec![
+        ("content-type".to_owned(), content_type.to_owned()),
+        (
+            COMPUTE_HEADER_REPO_DID.to_owned(),
+            repo_did.as_str().to_owned(),
+        ),
+        (
+            COMPUTE_HEADER_OBJECT_FORMAT.to_owned(),
+            object_format.as_str().to_owned(),
+        ),
+        (
+            COMPUTE_HEADER_SNAPSHOT_KEY.to_owned(),
+            snapshot_key.to_owned(),
+        ),
+    ]
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn receive_pack_plan_to_post(plan: &StreamingReceivePackPlan) -> WasmComputePost {
+    WasmComputePost {
+        endpoint: COMPUTE_ENDPOINT_RECEIVE_PACK,
+        repo_did: plan.repo_did.as_str().to_owned(),
+        snapshot_key: plan.snapshot_key.clone(),
+        headers: build_compute_git_headers(
+            RECEIVE_PACK_REQUEST_MIME,
+            &plan.repo_did,
+            plan.object_format,
+            &plan.snapshot_key,
+        ),
+        body: Vec::new(),
+    }
 }
 
 /// Result produced by HTTP handlers before JS object marshalling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WasmHttpOutcome {
     pub status: u16,
-    pub headers_json: String,
+    pub headers: Vec<(String, String)>,
     pub body: WasmBody,
 }
 
@@ -52,14 +112,17 @@ pub fn parse_signing_key(signing_key_hex: &str) -> Result<K256Signer, String> {
 }
 
 /// Parses a JSON object of `PRUSIK_*` environment variables into canonical
-/// [`KnotSettings`] JSON for [`RuntimeProfile::Wasm`].
-pub fn parse_knot_settings_env_json(env_json: &str) -> Result<String, String> {
+/// [`KnotSettings`] JSON and its resolved `compute_offload_threshold_bytes`
+/// for [`RuntimeProfile::Wasm`].
+pub fn parse_knot_settings_env_json(env_json: &str) -> Result<(String, u64), String> {
     let env_map: BTreeMap<String, String> =
         serde_json::from_str(env_json).map_err(|err| format!("invalid env_json: {err}"))?;
     let settings = KnotSettings::from_env_map(&env_map, RuntimeProfile::Wasm)?;
+    let threshold = settings.compute_offload_threshold_bytes;
+    let json = serde_json::to_string(&settings)
+        .map_err(|err| format!("failed to serialize KnotSettings: {err}"))?;
 
-    serde_json::to_string(&settings)
-        .map_err(|err| format!("failed to serialize KnotSettings: {err}"))
+    Ok((json, threshold))
 }
 
 fn parse_config_and_signer(
@@ -198,38 +261,61 @@ pub fn build_service(
 }
 
 pub fn core_response_to_outcome(resp: CoreResponse) -> Result<WasmHttpOutcome, String> {
-    let headers_json = serialize_headers_json(&resp.headers)?;
+    let headers = header_map_to_pairs(&resp.headers);
     let body = match resp.body {
         CoreBody::Bytes(bytes) => WasmBody::Bytes(bytes.to_vec()),
         CoreBody::ObjectRange {
             key,
             offset,
             length,
-        } => {
-            let spec = R2StreamSpec {
-                key,
-                offset,
-                length,
-            };
-            let stream_json = serde_json::to_string(&spec)
-                .map_err(|err| format!("failed to serialize R2StreamSpec: {err}"))?;
-            WasmBody::ObjectRange(stream_json)
-        }
+        } => WasmBody::ObjectRange {
+            key,
+            offset,
+            length,
+        },
         CoreBody::ComputeStream(spec) => {
-            let stream_json = serde_json::to_string(spec.as_ref())
-                .map_err(|err| format!("failed to serialize ComputeStreamSpec: {err}"))?;
-            WasmBody::ComputeStream(stream_json)
+            let post = match *spec {
+                ComputeStreamSpec::UploadPack {
+                    repo_did,
+                    object_format,
+                    snapshot_key,
+                    request_body,
+                } => {
+                    let headers = build_compute_git_headers(
+                        UPLOAD_PACK_REQUEST_MIME,
+                        &repo_did,
+                        object_format,
+                        &snapshot_key,
+                    );
+                    WasmComputePost {
+                        endpoint: COMPUTE_ENDPOINT_UPLOAD_PACK,
+                        repo_did: repo_did.as_str().to_owned(),
+                        snapshot_key,
+                        headers,
+                        body: request_body.to_vec(),
+                    }
+                }
+                ComputeStreamSpec::Archive(req) => {
+                    let body = serde_json::to_vec(&req).map_err(|err| {
+                        format!("failed to serialize ArchiveComputeRequest: {err}")
+                    })?;
+                    WasmComputePost {
+                        endpoint: COMPUTE_ENDPOINT_ARCHIVE,
+                        repo_did: req.repo_did.as_str().to_owned(),
+                        snapshot_key: req.snapshot_key,
+                        headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+                        body,
+                    }
+                }
+            };
+            WasmBody::ComputeStream(post)
         }
-        CoreBody::GitPackStream(spec) => {
-            let stream_json = serde_json::to_string(spec.as_ref())
-                .map_err(|err| format!("failed to serialize GitPackStreamSpec: {err}"))?;
-            WasmBody::GitPackStream(stream_json)
-        }
+        CoreBody::GitPackStream(spec) => WasmBody::GitPackStream(spec),
     };
 
     Ok(WasmHttpOutcome {
         status: resp.status.as_u16(),
-        headers_json,
+        headers,
         body,
     })
 }
@@ -239,15 +325,13 @@ pub async fn run_repo_maintenance_tick_bridge(
     config_json: &str,
     signing_key_hex: &str,
     bridge: Arc<dyn HostBridge>,
-) -> Result<String, String> {
+) -> Result<MaintenanceTickOutcome, String> {
     let did = RepoDid::new(repo_did).map_err(|err| format!("invalid repo_did: {err}"))?;
     let service = build_service(config_json, signing_key_hex, bridge)?;
-    let outcome = prusik_core::run_repo_maintenance_tick(&service, &did)
-        .await
-        .map_err(|err| err.to_string())?;
 
-    serde_json::to_string(&outcome)
-        .map_err(|err| format!("failed to serialize MaintenanceTickOutcome: {err}"))
+    prusik_core::run_repo_maintenance_tick(&service, &did)
+        .await
+        .map_err(|err| err.to_string())
 }
 
 pub fn sign_knot_jwt(

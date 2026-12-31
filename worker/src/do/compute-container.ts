@@ -70,8 +70,8 @@ export function buildContainerEnv(env: Env): Record<string, string> {
     PRUSIK_LOG_JSON: "true",
     PRUSIK_COMPUTE_SECRET: computeSecret,
     PRUSIK_S3_BUCKET: r2Creds.bucketName,
-    PRUSIK_S3_ENDPOINT: `https://${r2Creds.accountId}.r2.cloudflarestorage.com`,
-    PRUSIK_S3_REGION: "auto",
+    PRUSIK_S3_ENDPOINT: r2Creds.endpoint,
+    PRUSIK_S3_REGION: r2Creds.region,
     PRUSIK_S3_ACCESS_KEY_ID: r2Creds.accessKeyId,
     PRUSIK_S3_SECRET_ACCESS_KEY: r2Creds.secretAccessKey,
   };

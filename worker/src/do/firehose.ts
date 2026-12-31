@@ -1,20 +1,15 @@
 import { DurableObject } from "cloudflare:workers";
+import { jsonError } from "../runtime/http-streaming.js";
 import {
-  doFirehoseDeliver,
   doFirehosePlanReplay,
   doFirehoseReplayBatch,
   doFirehoseRpc,
   doMigrateFirehose,
   parseFirehoseCursor,
-} from "../runtime/wasm.js";
-import {
-  createSqlHost,
-  logUnexpectedRpcEnvelopeError,
-  nowUnixSecs,
   type SqlHost,
-} from "./sql-host.js";
+} from "../runtime/wasm.js";
+import { createSqlHost, logUnexpectedRpcError, nowUnixSecs } from "./sql-host.js";
 
-const MAX_SYNC_REPLAY_FRAMES = 2_000;
 const WS_REPLAY_BATCH_SIZE = 1_000;
 const WS_CLOSE_POLICY_VIOLATION = 1008;
 
@@ -22,11 +17,40 @@ interface WsAttachment {
   lastSeq: number;
 }
 
-function badRequest(message: string): Response {
-  return Response.json(
-    { error: "InvalidRequest", message },
-    { status: 400, headers: { "Access-Control-Allow-Origin": "*" } },
-  );
+export function validateSubscribeReposRequest(
+  request: Request,
+  url: URL,
+): { ok: true; cursor: bigint | undefined } | { ok: false; response: Response } {
+  const hasAuth = request.headers.has("Authorization");
+  let cursor: bigint | undefined;
+  try {
+    cursor = parseFirehoseCursor(url.searchParams.get("cursor"));
+  } catch (err) {
+    return {
+      ok: false,
+      response: jsonError(
+        400,
+        "InvalidRequest",
+        err instanceof Error ? err.message : "cursor must be a non-negative integer",
+        hasAuth,
+      ),
+    };
+  }
+
+  const upgrade = request.headers.get("Upgrade");
+  if (!upgrade || upgrade.toLowerCase() !== "websocket") {
+    return {
+      ok: false,
+      response: jsonError(
+        400,
+        "InvalidRequest",
+        "com.atproto.sync.subscribeRepos requires a WebSocket upgrade",
+        hasAuth,
+      ),
+    };
+  }
+
+  return { ok: true, cursor };
 }
 
 /**
@@ -73,40 +97,22 @@ export class FirehoseDO extends DurableObject<Env> {
     if (outcome.broadcastSeq !== undefined && outcome.broadcastFrame !== undefined) {
       this.broadcastFrame(outcome.broadcastSeq, outcome.broadcastFrame);
     }
-    logUnexpectedRpcEnvelopeError("FirehoseDO firehoseRpc", method, outcome.envelopeJson);
+    logUnexpectedRpcError("FirehoseDO firehoseRpc", method, outcome.unexpectedError);
     return outcome.envelopeJson;
-  }
-
-  deliverPublicFrame(repoDid: string, rev: string, frameBytes: Uint8Array): number {
-    const res = doFirehoseDeliver(this.sqlHost, repoDid, rev, frameBytes, nowUnixSecs());
-    if (res.isNew) {
-      this.broadcastFrame(res.seq, res.frameBytes);
-    }
-    return res.seq;
   }
 
   // WebSocket Hibernation `com.atproto.sync.subscribeRepos`
 
   override async fetch(request: Request): Promise<Response> {
-    const url = new URL(request.url);
-    const upgradeHeader = request.headers.get("Upgrade");
-    if (!upgradeHeader || upgradeHeader.toLowerCase() !== "websocket") {
-      return badRequest("com.atproto.sync.subscribeRepos requires a WebSocket upgrade");
-    }
-
-    let cursor: bigint | undefined;
-    try {
-      cursor = parseFirehoseCursor(url.searchParams.get("cursor"));
-    } catch (err) {
-      return badRequest(
-        err instanceof Error ? err.message : "cursor must be a non-negative integer",
-      );
+    const validated = validateSubscribeReposRequest(request, new URL(request.url));
+    if (!validated.ok) {
+      return validated.response;
     }
 
     // Plan replay synchronously before accepting the WebSocket so storage
     // errors never leave a zombie accepted socket, while zero `await`s keep
     // the replay-to-live handoff atomic.
-    const plan = doFirehosePlanReplay(this.sqlHost, cursor);
+    const plan = doFirehosePlanReplay(this.sqlHost, validated.cursor);
 
     const webSocketPair = new WebSocketPair();
     const client = webSocketPair[0];
@@ -127,8 +133,8 @@ export class FirehoseDO extends DurableObject<Env> {
         }
         let lastSeq = plan.afterSeq;
         let replayedCount = 0;
-        while (replayedCount < MAX_SYNC_REPLAY_FRAMES) {
-          const batchLimit = Math.min(WS_REPLAY_BATCH_SIZE, MAX_SYNC_REPLAY_FRAMES - replayedCount);
+        while (replayedCount < plan.maxFrames) {
+          const batchLimit = Math.min(WS_REPLAY_BATCH_SIZE, plan.maxFrames - replayedCount);
           const batch = doFirehoseReplayBatch(this.sqlHost, lastSeq, batchLimit);
           for (const frame of batch) {
             server.send(frame.frameBytes);

@@ -5,9 +5,7 @@ import firehoseInitSql from "../../sql/firehose/0001_init.sql?raw";
 import registryInitSql from "../../sql/registry/0001_init.sql?raw";
 import repoInitSql from "../../sql/repo/0001_init.sql?raw";
 import {
-  DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES,
   buildKnotConfigJson,
-  resolveComputeOffloadThresholdBytes,
   resolveComputePoolSize,
   resolveHttpRequestTimeoutSecs,
   resolveMaxBodyBytes,
@@ -15,18 +13,17 @@ import {
 import { ComputeContainer, buildContainerEnv } from "../src/do/compute-container.js";
 import { createSqlHost } from "../src/do/sql-host.js";
 import {
-  MAX_DEFAULT_BODY_BYTES,
-  MAX_LARGE_BODY_BYTES,
-  classifyRequestBodyRoute,
-} from "../src/index.js";
-import {
   DEFAULT_MAX_RESPONSE_BYTES,
   MAX_WORKER_RESPONSE_BYTES,
   resolveMaxResponseBytes,
 } from "../src/lib/ssrf.js";
 import { createHostBridge } from "../src/runtime/bridge.js";
-import { doMigrateFirehose, doMigrateRegistry, doMigrateRepo } from "../src/runtime/wasm.js";
-import type { HostedRepoDto } from "../src/types.js";
+import {
+  classifyHttpRoute,
+  doMigrateFirehose,
+  doMigrateRegistry,
+  doMigrateRepo,
+} from "../src/runtime/wasm.js";
 import {
   TEST_BASE,
   createRepo,
@@ -41,6 +38,7 @@ import {
   testRecordCid,
   testTid,
   type CommitGraphPageDto,
+  type HostedRepoDto,
   type PackLocationDto,
   type StoredRecordDto,
 } from "./helpers.js";
@@ -197,7 +195,7 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
   });
 
   it("upgrades live v1 SQLite Durable Objects in place without data loss (RepoDO, RegistryDO, FirehoseDO)", async () => {
-    // 1. RepoDO live v1 -> v4 upgrade
+    // 1. RepoDO live v1 -> latest upgrade
     const repoDid = "did:plc:migraterepov1v2000000001";
     const repoStub = env.REPO_DO.getByName(repoDid);
     const v1Cid = testRecordCid(101);
@@ -221,7 +219,14 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
         sql
           .exec<{ version: number }>("SELECT version FROM _schema_migrations ORDER BY version ASC")
           .toArray(),
-      ).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }]);
+      ).toEqual([
+        { version: 1 },
+        { version: 2 },
+        { version: 3 },
+        { version: 4 },
+        { version: 5 },
+        { version: 6 },
+      ]);
     });
     expect(expectOk(await repoStub.rpc("getMaintenanceState", "{}"))).toEqual({
       compaction_retry_count: 0,
@@ -359,9 +364,17 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
     expect(() => resolveComputePoolSize({ ...env, PRUSIK_COMPUTE_POOL_SIZE: "0" })).toThrow(/PRUSIK_COMPUTE_POOL_SIZE/);
     expect(() => resolveComputePoolSize({ ...env, PRUSIK_COMPUTE_POOL_SIZE: "nope" })).toThrow(/PRUSIK_COMPUTE_POOL_SIZE/);
 
-    expect(DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES).toBe(8 * 1024 * 1024);
-    expect(resolveComputeOffloadThresholdBytes(env)).toBe(8 * 1024 * 1024);
-    expect(resolveComputeOffloadThresholdBytes({ ...env, PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES: "262144" })).toBe(262144);
+    expect(
+      (JSON.parse(buildKnotConfigJson(env)) as { compute_offload_threshold_bytes: number })
+        .compute_offload_threshold_bytes,
+    ).toBe(8 * 1024 * 1024);
+    expect(
+      (
+        JSON.parse(
+          buildKnotConfigJson({ ...env, PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES: "262144" }),
+        ) as { compute_offload_threshold_bytes: number }
+      ).compute_offload_threshold_bytes,
+    ).toBe(262144);
     expect(resolveMaxBodyBytes(env)).toBeNull();
     expect(resolveMaxBodyBytes({ ...env, PRUSIK_MAX_BODY_BYTES: "16777216" })).toBe(16777216);
     expect(() => resolveMaxBodyBytes({ ...env, PRUSIK_MAX_BODY_BYTES: "0" })).toThrow(/PRUSIK_MAX_BODY_BYTES/);
@@ -481,22 +494,24 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
     expect(workloadSawReady).toEqual([true, true]);
   });
 
-  it("classifies body route limits, enforces 4 MiB vs 64 MiB caps, clamps max_response_bytes, and preserves warm wasm32 IdentityCache", async () => {
+  it("classifies body route limits via prusik-wasm, enforces 4 MiB vs 64 MiB caps, clamps max_response_bytes, and preserves warm wasm32 IdentityCache", async () => {
     for (const [method, path, expected] of [
-      ["POST", "/did%3Aplc%3Aabc/git-receive-pack", { limitBytes: MAX_LARGE_BODY_BYTES, isReceivePack: true }],
-      ["POST", "/did%3Aplc%3Aabc/git%2Dreceive%2Dpack", { limitBytes: MAX_LARGE_BODY_BYTES, isReceivePack: true }],
-      ["POST", "/alice.test/my%20repo/git%2Dreceive%2Dpack", { limitBytes: MAX_LARGE_BODY_BYTES, isReceivePack: true }],
-      ["POST", "/%ZZ/git-receive-pack", { limitBytes: MAX_DEFAULT_BODY_BYTES, isReceivePack: false }],
-      ["POST", "/alice.test/demo/git-upload-pack", { limitBytes: MAX_LARGE_BODY_BYTES, isReceivePack: false }],
-      ["POST", "/xrpc/com.atproto.repo.uploadBlob", { limitBytes: MAX_LARGE_BODY_BYTES, isReceivePack: false }],
-      ["POST", "/xrpc/org.tangled.temp.server.uploadBlob", { limitBytes: MAX_LARGE_BODY_BYTES, isReceivePack: false }],
-      ["PUT", `/did%3Aplc%3Aabc/info/lfs/objects/${"aa".repeat(32)}`, { limitBytes: MAX_LARGE_BODY_BYTES, isReceivePack: false }],
-      ["POST", "/xrpc/com.atproto.repo.createRecord", { limitBytes: MAX_DEFAULT_BODY_BYTES, isReceivePack: false }],
-      ["POST", "/did:plc:abc/info/lfs/objects/batch", { limitBytes: MAX_DEFAULT_BODY_BYTES, isReceivePack: false }],
-      ["POST", "/did:plc:abc/info/lfs/objects/verify", { limitBytes: MAX_DEFAULT_BODY_BYTES, isReceivePack: false }],
-      ["POST", "/alice.test/demo/info/lfs/objects/verify", { limitBytes: MAX_DEFAULT_BODY_BYTES, isReceivePack: false }],
+      ["POST", "/did%3Aplc%3Aabc/git-receive-pack", { kind: "backend", isLargeBody: true, isReceivePack: true }],
+      ["POST", "/did%3Aplc%3Aabc/git%2Dreceive%2Dpack", { kind: "backend", isLargeBody: true, isReceivePack: true }],
+      ["POST", "/alice.test/my%20repo/git%2Dreceive%2Dpack", { kind: "backend", isLargeBody: true, isReceivePack: true }],
+      ["POST", "/%ZZ/git-receive-pack", { kind: "backend", isLargeBody: true, isReceivePack: true }],
+      ["POST", "/%FF/git-receive-pack", { kind: "frontend", isLargeBody: false, isReceivePack: false }],
+      ["POST", "/alice.test/demo/git-upload-pack", { kind: "backend", isLargeBody: true, isReceivePack: false }],
+      ["POST", "/xrpc/com.atproto.repo.uploadBlob", { kind: "backend", isLargeBody: true, isReceivePack: false }],
+      ["POST", "/xrpc/org.tangled.temp.server.uploadBlob", { kind: "backend", isLargeBody: true, isReceivePack: false }],
+      ["PUT", `/did%3Aplc%3Aabc/info/lfs/objects/${"aa".repeat(32)}`, { kind: "backend", isLargeBody: true, isReceivePack: false }],
+      ["POST", "/xrpc/com.atproto.repo.createRecord", { kind: "backend", isLargeBody: false, isReceivePack: false }],
+      ["GET", "/xrpc/com.atproto.sync.subscribeRepos", { kind: "subscribe_repos", isLargeBody: false, isReceivePack: false }],
+      ["POST", "/did:plc:abc/info/lfs/objects/batch", { kind: "backend", isLargeBody: false, isReceivePack: false }],
+      ["POST", "/did:plc:abc/info/lfs/objects/verify", { kind: "backend", isLargeBody: false, isReceivePack: false }],
+      ["POST", "/alice.test/demo/info/lfs/objects/verify", { kind: "backend", isLargeBody: false, isReceivePack: false }],
     ] as const) {
-      expect(classifyRequestBodyRoute(method, path), `${method} ${path}`).toEqual(expected);
+      expect(classifyHttpRoute(method, path), `${method} ${path}`).toEqual(expected);
     }
 
     // Warm isolate IdentityCache: two authenticated requests for the same DID trigger only 1 PLC fetch
@@ -683,7 +698,7 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
     expect(expectOk<boolean>(await reg.registryRpc("admitKnotJti", jtiPayload))).toBe(false);
 
     // Multi-write ATProto commitRecords hitting invalid_swap on write #2 must roll back write #1
-    // and head via TX_ROLLBACK_SENTINEL with zero partial writes persisted.
+    // and head cleanly with zero partial writes persisted.
     const cidSeed = testRecordCid(2000);
     const cid1 = testRecordCid(2001);
     const cid2 = testRecordCid(2002);

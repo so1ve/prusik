@@ -261,10 +261,10 @@ describe("Governance, Private Spaces & Notify Queue", () => {
       "org.tangled.space.notifySpaceDeleted",
     ]);
     for (const msg of notifyHarness.enqueued) {
-      expect(msg.kind).toBe("space_notify");
       expect(msg.audience).toBe(indexer.did);
       expect(msg.url).toBe(`https://q-indexer.example.test/xrpc/${msg.lxm}`);
       expect(msg.repo_did).toBe(spaceDid);
+      expect(msg.body_json).toBeTypeOf("string");
     }
     expect(notifyHarness.enqueued[1]?.rev).toBeTypeOf("string");
 
@@ -276,21 +276,19 @@ describe("Governance, Private Spaces & Notify Queue", () => {
         id: "m-flaky",
         attempts: 2,
         body: {
-          kind: "space_notify",
           audience: "did:web:flaky-hook.example.test",
           url: "https://flaky-hook.example.test/xrpc/org.tangled.space.notifyWrite",
           lxm: "org.tangled.space.notifyWrite",
-          body: "{}",
+          body_json: "{}",
         },
       },
       {
         id: "m-ssrf",
         body: {
-          kind: "space_notify",
           audience: "did:web:ssrf.example.test",
           url: "http://169.254.169.254/xrpc/org.tangled.space.notifyWrite",
           lxm: "org.tangled.space.notifyWrite",
-          body: "{}",
+          body_json: "{}",
         },
       },
     ]);

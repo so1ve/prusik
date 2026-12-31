@@ -1,6 +1,5 @@
 import { PortBridgeError } from "../../lib/errors.js";
-import { doRepoCleanupStagedIndex, doRepoIngestStagedChunk } from "../../runtime/wasm.js";
-import type { SqlHost } from "../sql-host.js";
+import { doRepoIngestStagedChunk, type SqlHost } from "../../runtime/wasm.js";
 
 const STAGED_INDEX_CHUNK_LINES = 2_000;
 
@@ -79,13 +78,6 @@ export async function streamStagedIndexIntoStaging(
       chunkLines.push(pending);
     }
     flushChunk();
-  } catch (err) {
-    try {
-      doRepoCleanupStagedIndex(sqlHost, stageId);
-    } catch {
-      // Preserve the original staging error.
-    }
-    throw err;
   } finally {
     if (!streamDone) {
       try {

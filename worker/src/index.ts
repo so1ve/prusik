@@ -1,12 +1,10 @@
 import {
-  DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES,
-  buildKnotConfigJson,
   isComputeOffloadEnabled,
   requireSigningKeyHex,
-  resolveComputeOffloadThresholdBytes,
+  resolveKnotConfig,
 } from "./config.js";
 import { ComputeContainer } from "./do/compute-container.js";
-import { FirehoseDO } from "./do/firehose.js";
+import { FirehoseDO, validateSubscribeReposRequest } from "./do/firehose.js";
 import { RegistryDO } from "./do/registry.js";
 import { RepoDO } from "./do/repo/index.js";
 import { PortBridgeError } from "./lib/errors.js";
@@ -15,12 +13,10 @@ import {
   parseContentLength,
   readBoundedBody,
   readBoundedOrSpillStream,
-  type GitPackStreamSpec,
 } from "./lib/streams.js";
 import { createHostBridge } from "./runtime/bridge.js";
 import {
   buildWasmResponse,
-  buildWasmResponseHeaders,
   handleComputeStreamResponse,
   handleStreamingReceivePack,
   isNullBodyStatus,
@@ -28,29 +24,14 @@ import {
   type WasmHttpRequest,
 } from "./runtime/http-streaming.js";
 import { handleNotifyQueue, type NotifyQueueMessage } from "./runtime/queue.js";
-import { handleHttp, parseFirehoseCursor, type WasmHttpResponse } from "./runtime/wasm.js";
+import {
+  classifyHttpRoute,
+  handleHttp,
+  type HttpRouteClass,
+  type WasmHttpResponse,
+} from "./runtime/wasm.js";
 
 export { ComputeContainer, FirehoseDO, RegistryDO, RepoDO };
-
-interface R2StreamSpec {
-  key: string;
-  offset?: number;
-  length?: number;
-}
-
-interface RouteBodyPolicy {
-  limitBytes: number;
-  isReceivePack: boolean;
-}
-
-type TransferRouteKind =
-  | "info-refs"
-  | "upload-pack"
-  | "receive-pack"
-  | "upload-archive"
-  | "lfs-batch"
-  | "lfs-verify"
-  | "lfs-object";
 
 type ResolvedRequestBody =
   | { kind: "body"; bytes: Uint8Array }
@@ -61,8 +42,9 @@ type ResolvedRequestBody =
     }
   | { kind: "too-large"; limitBytes: number };
 
-export const MAX_DEFAULT_BODY_BYTES = 4 * 1024 * 1024;
-export const MAX_LARGE_BODY_BYTES = 64 * 1024 * 1024;
+const MAX_DEFAULT_BODY_BYTES = 4 * 1024 * 1024;
+const MAX_LARGE_BODY_BYTES = 64 * 1024 * 1024;
+const MAX_STREAMING_RECEIVE_PACK_BUFFER_BYTES = 8 * 1024 * 1024;
 const EDGE_CACHE_MAX_STREAM_BYTES = 16 * 1024 * 1024;
 
 export function isPublicCacheableCacheControl(headerValue: string | null): boolean {
@@ -97,86 +79,6 @@ export function isPublicCacheableCacheControl(headerValue: string | null): boole
   }
 
   return isPublic && hasPositiveMaxAgeOrImmutable;
-}
-
-function decodePathSegments(pathname: string): string[] | null {
-  try {
-    return pathname
-      .replace(/^\/+/, "")
-      .split("/")
-      .map((seg) => decodeURIComponent(seg));
-  } catch {
-    return null;
-  }
-}
-
-function classifyTransferSuffix(suffix: readonly string[]): TransferRouteKind | null {
-  if (suffix.length === 1) {
-    if (suffix[0] === "git-upload-pack") return "upload-pack";
-    if (suffix[0] === "git-receive-pack") return "receive-pack";
-    if (suffix[0] === "git-upload-archive") return "upload-archive";
-    return null;
-  }
-  if (suffix.length === 2 && suffix[0] === "info" && suffix[1] === "refs") {
-    return "info-refs";
-  }
-  if (
-    suffix.length === 4 &&
-    suffix[0] === "info" &&
-    suffix[1] === "lfs" &&
-    suffix[2] === "objects" &&
-    Boolean(suffix[3])
-  ) {
-    if (suffix[3] === "batch") return "lfs-batch";
-    if (suffix[3] === "verify") return "lfs-verify";
-    return "lfs-object";
-  }
-  return null;
-}
-
-/**
- * Mirrors `crates/prusik-core/src/transport/transfer/mod.rs::parse_git_lfs_route`
- * for both `/{did}/...` and `/{owner}/{name}/...` transfer paths.
- */
-function parseTransferRouteKind(pathname: string): TransferRouteKind | null {
-  const segs = decodePathSegments(pathname);
-  if (!segs) return null;
-
-  if (segs.length >= 2 && Boolean(segs[0])) {
-    const kind = classifyTransferSuffix(segs.slice(1));
-    if (kind) return kind;
-  }
-  if (segs.length >= 3 && Boolean(segs[0]) && Boolean(segs[1])) {
-    return classifyTransferSuffix(segs.slice(2));
-  }
-  return null;
-}
-
-export function isGitOrLfsTransferPath(pathname: string): boolean {
-  return parseTransferRouteKind(pathname) !== null;
-}
-
-/**
- * Returns `true` for routes owned strictly by the Rust/WASM knot backend
- * (XRPC, ATProto discovery, internal SSH gateway, invite redirects, Git Smart
- * HTTP, and Git LFS).
- */
-export function isBackendRoute(pathname: string): boolean {
-  if (
-    pathname.startsWith("/_internal/") ||
-    pathname === "/xrpc" ||
-    pathname.startsWith("/xrpc/") ||
-    pathname.startsWith("/.well-known/")
-  ) {
-    return true;
-  }
-  if (pathname.startsWith("/invite/")) {
-    const code = pathname.slice("/invite/".length);
-    if (code.length > 0 && !code.includes("/")) {
-      return true;
-    }
-  }
-  return isGitOrLfsTransferPath(pathname);
 }
 
 /**
@@ -220,16 +122,13 @@ function withVaryAccept(response: Response): Response {
 
 async function tryServeFrontend(
   request: Request,
+  method: string,
   url: URL,
+  route: HttpRouteClass,
   env: Env,
 ): Promise<Response | null> {
   const assets = (env as Partial<Env>).ASSETS;
-  if (!assets) {
-    return null;
-  }
-
-  const method = request.method.toUpperCase();
-  if ((method !== "GET" && method !== "HEAD") || isBackendRoute(url.pathname)) {
+  if (!assets || (method !== "GET" && method !== "HEAD") || route.kind !== "frontend") {
     return null;
   }
 
@@ -256,78 +155,32 @@ async function tryServeFrontend(
   return url.pathname === "/" ? withVaryAccept(indexResp) : indexResp;
 }
 
-/**
- * Pre-WASM single-pass route classifier executed in the Worker shell before
- * reading `request.body` so large or chunked `git-receive-pack` uploads can
- * stream directly to compute offload without buffering in JS/WASM memory.
- */
-export function classifyRequestBodyRoute(method: string, pathname: string): RouteBodyPolicy {
-  const upper = method.toUpperCase();
-  if (
-    upper === "POST" &&
-    (pathname === "/xrpc/com.atproto.repo.uploadBlob" ||
-      pathname === "/xrpc/org.tangled.temp.server.uploadBlob")
-  ) {
-    return { limitBytes: MAX_LARGE_BODY_BYTES, isReceivePack: false };
-  }
-
-  const transfer = parseTransferRouteKind(pathname);
-  if (upper === "POST" && transfer === "receive-pack") {
-    return { limitBytes: MAX_LARGE_BODY_BYTES, isReceivePack: true };
-  }
-  if (
-    (upper === "POST" && transfer === "upload-pack") ||
-    (upper === "PUT" && transfer === "lfs-object")
-  ) {
-    return { limitBytes: MAX_LARGE_BODY_BYTES, isReceivePack: false };
-  }
-
-  return { limitBytes: MAX_DEFAULT_BODY_BYTES, isReceivePack: false };
-}
-
-// ATProto Firehose WebSocket endpoint: validate cursor via WASM and forward
-// WebSocket upgrade directly to global FirehoseDO (WebSocket Hibernation).
+// ATProto Firehose WebSocket endpoint: validate cursor & upgrade at the edge
+// before waking global FirehoseDO (WebSocket Hibernation).
 async function handleSubscribeRepos(request: Request, url: URL, env: Env): Promise<Response> {
-  const hasAuth = request.headers.has("Authorization");
-  try {
-    parseFirehoseCursor(url.searchParams.get("cursor"));
-  } catch (err) {
-    return jsonError(
-      400,
-      "InvalidRequest",
-      err instanceof Error ? err.message : "cursor must be a non-negative integer",
-      hasAuth,
-    );
+  const validated = validateSubscribeReposRequest(request, url);
+  if (!validated.ok) {
+    return validated.response;
   }
-
-  const upgrade = request.headers.get("Upgrade");
-  if (!upgrade || upgrade.toLowerCase() !== "websocket") {
-    return jsonError(
-      400,
-      "InvalidRequest",
-      "com.atproto.sync.subscribeRepos requires a WebSocket upgrade",
-      hasAuth,
-    );
-  }
-
   return env.FIREHOSE_DO.getByName("global").fetch(request);
 }
 
 async function resolveRequestBody(
   request: Request,
   method: string,
-  pathname: string,
+  route: HttpRouteClass,
   env: Env,
+  computeOffloadThresholdBytes: number | null,
 ): Promise<ResolvedRequestBody> {
   if (method === "GET" || method === "HEAD" || method === "OPTIONS") {
     return { kind: "body", bytes: new Uint8Array(0) };
   }
 
-  const { limitBytes, isReceivePack } = classifyRequestBodyRoute(method, pathname);
-  if (isReceivePack && isComputeOffloadEnabled(env)) {
+  const limitBytes = route.isLargeBody ? MAX_LARGE_BODY_BYTES : MAX_DEFAULT_BODY_BYTES;
+  if (route.isReceivePack && computeOffloadThresholdBytes !== null && isComputeOffloadEnabled(env)) {
     const bufferLimit = Math.min(
-      DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES,
-      resolveComputeOffloadThresholdBytes(env),
+      MAX_STREAMING_RECEIVE_PACK_BUFFER_BYTES,
+      computeOffloadThresholdBytes,
     );
     const contentEncoding = request.headers.get("Content-Encoding");
     const declaredLen = parseContentLength(request.headers);
@@ -364,18 +217,18 @@ async function materializeWasmResponse(
   method: string,
   hasAuth: boolean,
 ): Promise<Response> {
-  if (outcome.computeStreamJson) {
+  if (outcome.computeStream) {
     return handleComputeStreamResponse(env, outcome, method, hasAuth);
   }
 
   if (
     method !== "HEAD" &&
     !isNullBodyStatus(outcome.status) &&
-    (outcome.gitPackStreamJson || outcome.r2StreamJson)
+    (outcome.gitPackStream || outcome.r2Stream)
   ) {
-    const headers = buildWasmResponseHeaders(outcome.headersJson);
-    if (outcome.gitPackStreamJson) {
-      const spec = JSON.parse(outcome.gitPackStreamJson) as GitPackStreamSpec;
+    const headers = new Headers(outcome.headers);
+    if (outcome.gitPackStream) {
+      const spec = outcome.gitPackStream;
       const obj = await env.OBJECTS.get(spec.key);
       if (!obj) {
         return jsonError(404, "NotFound", `object not found: ${spec.key}`, hasAuth);
@@ -386,7 +239,7 @@ async function materializeWasmResponse(
       });
     }
 
-    const spec = JSON.parse(outcome.r2StreamJson!) as R2StreamSpec;
+    const spec = outcome.r2Stream!;
     const obj =
       spec.offset !== undefined && spec.length !== undefined
         ? await env.OBJECTS.get(spec.key, {
@@ -413,7 +266,7 @@ function maybeCacheResponse(
   if (!cache || !cacheKey || response.status !== 200) {
     return;
   }
-  const isStreamingPassthrough = Boolean(outcome.computeStreamJson || outcome.r2StreamJson);
+  const isStreamingPassthrough = Boolean(outcome.computeStream || outcome.r2Stream);
   const contentLength = parseContentLength(response.headers);
   if (
     isStreamingPassthrough &&
@@ -445,13 +298,15 @@ async function handleRequest(
   env: Env,
   ctx: ExecutionContext,
 ): Promise<Response> {
-  const frontendResp = await tryServeFrontend(request, url, env);
+  const method = request.method.toUpperCase();
+  const route = classifyHttpRoute(method, url.pathname);
+
+  const frontendResp = await tryServeFrontend(request, method, url, route, env);
   if (frontendResp) {
     return frontendResp;
   }
 
-  const method = request.method.toUpperCase();
-  if (method === "GET" && url.pathname === "/xrpc/com.atproto.sync.subscribeRepos") {
+  if (route.kind === "subscribe_repos") {
     return handleSubscribeRepos(request, url, env);
   }
 
@@ -474,7 +329,15 @@ async function handleRequest(
     }
   }
 
-  const resolved = await resolveRequestBody(request, method, url.pathname, env);
+  const { configJson, computeOffloadThresholdBytes } = resolveKnotConfig(env);
+
+  const resolved = await resolveRequestBody(
+    request,
+    method,
+    route,
+    env,
+    route.isReceivePack && isComputeOffloadEnabled(env) ? computeOffloadThresholdBytes : null,
+  );
   if (resolved.kind === "too-large") {
     return jsonError(
       413,
@@ -484,7 +347,6 @@ async function handleRequest(
     );
   }
 
-  const configJson = buildKnotConfigJson(env);
   const signingKeyHex = requireSigningKeyHex(env);
   const bridge = createHostBridge(env);
   const wasmReq: WasmHttpRequest = {

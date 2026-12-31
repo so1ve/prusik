@@ -1,14 +1,7 @@
-import { buildKnotConfigJson } from "../../config.js";
+import { buildKnotConfigJson, resolveSigningKeyHex } from "../../config.js";
 import { createHostBridge } from "../../runtime/bridge.js";
-import { doRepoRpc, runRepoMaintenanceTick } from "../../runtime/wasm.js";
-import type { HostedRepoDto } from "../../types.js";
-import {
-  createSqlHost,
-  nowUnixMicros,
-  nowUnixSecs,
-  unwrapRpcEnvelope,
-  type SqlHost,
-} from "../sql-host.js";
+import { doRepoDid, runRepoMaintenanceTick, type SqlHost } from "../../runtime/wasm.js";
+import { createSqlHost } from "../sql-host.js";
 
 const ALARM_RETRY_DELAY_MS = 60_000;
 
@@ -47,9 +40,9 @@ async function syncAlarmExact(
 
 /**
  * Drives all per-repository background maintenance (public outbox retry flush,
- * LSM compaction, expired retired packfile GC, and unverified/unreferenced LFS
- * sweeps) through `prusik_core::run_repo_maintenance_tick` and synchronizes the
- * Durable Object alarm to its authoritative `next_due_at`.
+ * LSM compaction, expired retired packfile GC, unverified/unreferenced LFS
+ * sweeps, and pull-mirror syncs) through `prusik_core::run_repo_maintenance_tick`
+ * and synchronizes the Durable Object alarm to its authoritative `next_due_at`.
  */
 export async function runRepoAlarm(
   storage: DurableObjectStorage,
@@ -57,20 +50,18 @@ export async function runRepoAlarm(
   localRpc: (method: string, payloadJson: string) => Promise<string>,
   sqlHost: SqlHost = createSqlHost(storage),
 ): Promise<void> {
-  const meta = unwrapRpcEnvelope<HostedRepoDto | null>(
-    doRepoRpc(sqlHost, "getRepo", "{}", nowUnixSecs(), nowUnixMicros(), null).envelopeJson,
-  );
-  if (!meta) {
+  const repoDid = doRepoDid(sqlHost);
+  if (!repoDid) {
     await syncAlarmExact(storage, null);
     return;
   }
 
-  const signingKeyHex = env.PRUSIK_SIGNING_KEY_HEX?.trim();
+  const signingKeyHex = resolveSigningKeyHex(env);
   if (!signingKeyHex) {
     console.error(
       JSON.stringify({
         event: "repo_do_alarm_missing_signing_key",
-        repo: meta.did,
+        repo: repoDid,
         reason: "PRUSIK_SIGNING_KEY_HEX secret is not configured",
       }),
     );
@@ -81,20 +72,21 @@ export async function runRepoAlarm(
   try {
     const configJson = buildKnotConfigJson(env);
     const bridge = createHostBridge(env, {
-      localRepo: { repoDid: meta.did, rpc: localRpc },
+      localRepo: { repoDid, rpc: localRpc },
     });
-    const outcome = await runRepoMaintenanceTick(meta.did, configJson, signingKeyHex, bridge);
+    const outcome = await runRepoMaintenanceTick(repoDid, configJson, signingKeyHex, bridge);
     if (
       outcome.outbox_flushed > 0 ||
       outcome.compaction_ran ||
       outcome.retired_packs_deleted > 0 ||
       outcome.lfs_unverified_deleted > 0 ||
-      outcome.lfs_unreferenced_deleted > 0
+      outcome.lfs_unreferenced_deleted > 0 ||
+      outcome.mirror_synced
     ) {
       console.log(
         JSON.stringify({
           event: "repo_do_maintenance_tick_completed",
-          repo: meta.did,
+          repo: repoDid,
           ...outcome,
         }),
       );
@@ -104,7 +96,7 @@ export async function runRepoAlarm(
     console.error(
       JSON.stringify({
         event: "repo_do_maintenance_tick_failed",
-        repo: meta.did,
+        repo: repoDid,
         error: err instanceof Error ? err.message : String(err),
       }),
     );

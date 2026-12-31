@@ -1,5 +1,6 @@
 import type { R2S3Credentials } from "../config.js";
 import { PortBridgeError } from "../lib/errors.js";
+import type { HostBridge } from "./wasm.js";
 
 interface ObjectMetaDto {
   key: string;
@@ -95,12 +96,12 @@ export async function presignR2Url(
   now: Date = new Date(),
 ): Promise<PresignedUrlDto> {
   const method = req.method === "PUT" ? "PUT" : "GET";
-  const region = "auto";
+  const region = creds.region;
   const service = "s3";
   const expiresSecs = Math.min(Math.max(1, Math.floor(req.expires_secs)), MAX_SIGV4_EXPIRES_SECS);
   const { amzDate, dateStamp } = formatAmzDate(now);
 
-  const origin = new URL(`https://${creds.accountId}.r2.cloudflarestorage.com`);
+  const origin = new URL(creds.endpoint);
   const host = origin.host;
   const canonicalUri = encodeS3Path(creds.bucketName, req.key);
   const credentialScope = `${dateStamp}/${region}/${service}/aws4_request`;
@@ -179,101 +180,100 @@ export async function presignR2Url(
   };
 }
 
-export class R2ObjectStoreBridge {
-  readonly bucket: R2Bucket;
-  readonly presignCreds: R2S3Credentials | null;
+export function createR2Bridge(
+  bucket: R2Bucket,
+  presignCreds: R2S3Credentials | null = null,
+): Pick<
+  HostBridge,
+  "r2Head" | "r2Get" | "r2GetRange" | "r2Put" | "r2DeleteBatch" | "r2List" | "r2Presign"
+> {
+  return {
+    async r2Head(key) {
+      const obj = await bucket.head(key);
+      return obj ? JSON.stringify(toObjectMeta(obj)) : null;
+    },
 
-  constructor(bucket: R2Bucket, presignCreds: R2S3Credentials | null = null) {
-    this.bucket = bucket;
-    this.presignCreds = presignCreds;
-  }
+    async r2Get(key) {
+      const obj = await bucket.get(key);
+      return obj ? obj.bytes() : null;
+    },
 
-  async head(key: string): Promise<ObjectMetaDto | null> {
-    const obj = await this.bucket.head(key);
-    return obj ? toObjectMeta(obj) : null;
-  }
-
-  async get(key: string): Promise<Uint8Array | null> {
-    const obj = await this.bucket.get(key);
-    return obj ? obj.bytes() : null;
-  }
-
-  async getRange(key: string, start: number, end: number): Promise<Uint8Array> {
-    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start > end) {
-      throw PortBridgeError.invalidInput(`invalid byte range ${start}..${end}`);
-    }
-    if (start === end) {
-      const meta = await this.bucket.head(key);
-      if (!meta) {
+    async r2GetRange(key, start, end) {
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start > end) {
+        throw PortBridgeError.invalidInput(`invalid byte range ${start}..${end}`);
+      }
+      if (start === end) {
+        const meta = await bucket.head(key);
+        if (!meta) {
+          throw PortBridgeError.notFound(key);
+        }
+        return new Uint8Array(0);
+      }
+      const obj = await bucket.get(key, {
+        range: { offset: start, length: end - start },
+      });
+      if (!obj) {
         throw PortBridgeError.notFound(key);
       }
-      return new Uint8Array(0);
-    }
-    const obj = await this.bucket.get(key, {
-      range: { offset: start, length: end - start },
-    });
-    if (!obj) {
-      throw PortBridgeError.notFound(key);
-    }
-    return obj.bytes();
-  }
+      return obj.bytes();
+    },
 
-  async put(key: string, body: Uint8Array, opts: PutOptionsDto = {}): Promise<void> {
-    const httpMetadata: R2HTTPMetadata = {};
-    if (opts.content_type) {
-      httpMetadata.contentType = opts.content_type;
-    }
-    if (opts.cache_control) {
-      httpMetadata.cacheControl = opts.cache_control;
-    }
+    async r2Put(key, body, optsJson) {
+      const opts = JSON.parse(optsJson) as PutOptionsDto;
+      const httpMetadata: R2HTTPMetadata = {};
+      if (opts.content_type) {
+        httpMetadata.contentType = opts.content_type;
+      }
+      if (opts.cache_control) {
+        httpMetadata.cacheControl = opts.cache_control;
+      }
 
-    const r2Opts: R2PutOptions = {};
-    if (Object.keys(httpMetadata).length > 0) {
-      r2Opts.httpMetadata = httpMetadata;
-    }
-    if (opts.if_not_exists) {
-      r2Opts.onlyIf = { etagDoesNotMatch: "*" };
-    }
+      const r2Opts: R2PutOptions = {};
+      if (Object.keys(httpMetadata).length > 0) {
+        r2Opts.httpMetadata = httpMetadata;
+      }
+      if (opts.if_not_exists) {
+        r2Opts.onlyIf = { etagDoesNotMatch: "*" };
+      }
 
-    const written = await this.bucket.put(key, body, r2Opts);
-    if (opts.if_not_exists && written === null) {
-      throw PortBridgeError.alreadyExists(key);
-    }
-  }
+      const written = await bucket.put(key, body, r2Opts);
+      if (opts.if_not_exists && written === null) {
+        throw PortBridgeError.alreadyExists(key);
+      }
+    },
 
-  async deleteBatch(keys: string[]): Promise<void> {
-    if (keys.length === 0) {
-      return;
-    }
-    for (let i = 0; i < keys.length; i += MAX_R2_DELETE_BATCH) {
-      const chunk = keys.slice(i, i + MAX_R2_DELETE_BATCH);
-      await this.bucket.delete(chunk);
-    }
-  }
+    async r2DeleteBatch(keysJson) {
+      const keys = JSON.parse(keysJson) as string[];
+      for (let i = 0; i < keys.length; i += MAX_R2_DELETE_BATCH) {
+        await bucket.delete(keys.slice(i, i + MAX_R2_DELETE_BATCH));
+      }
+    },
 
-  async list(prefix: string, cursor: string | null, limit: number): Promise<ListPageDto> {
-    if (limit <= 0) {
-      return { objects: [], next_cursor: null };
-    }
-    const clampedLimit = Math.min(Math.floor(limit), MAX_R2_LIST_LIMIT);
-    const listOpts: R2ListOptions = {
-      prefix,
-      limit: clampedLimit,
-    };
-    if (cursor != null && cursor.length > 0) {
-      listOpts.cursor = cursor;
-    }
-    const page = await this.bucket.list(listOpts);
-    return {
-      objects: page.objects.map(toObjectMeta),
-      next_cursor: page.truncated && page.cursor ? page.cursor : null,
-    };
-  }
+    async r2List(prefix, cursor, limit) {
+      if (limit <= 0) {
+        return JSON.stringify({ objects: [], next_cursor: null } satisfies ListPageDto);
+      }
+      const listOpts: R2ListOptions = {
+        prefix,
+        limit: Math.min(Math.floor(limit), MAX_R2_LIST_LIMIT),
+      };
+      if (cursor != null && cursor.length > 0) {
+        listOpts.cursor = cursor;
+      }
+      const page = await bucket.list(listOpts);
+      const dto: ListPageDto = {
+        objects: page.objects.map(toObjectMeta),
+        next_cursor: page.truncated && page.cursor ? page.cursor : null,
+      };
+      return JSON.stringify(dto);
+    },
 
-  async presign(req: PresignRequestDto): Promise<PresignedUrlDto | null> {
-    if (!this.presignCreds) {
-      return null;
-    }
-    return presignR2Url(this.presignCreds, req);
-  }
+    async r2Presign(reqJson) {
+      if (!presignCreds) {
+        return null;
+      }
+      const req = JSON.parse(reqJson) as PresignRequestDto;
+      return JSON.stringify(await presignR2Url(presignCreds, req));
+    },
+  };
 }

@@ -1,4 +1,4 @@
-import { isLoopbackFetchAllowed, requireSigningKeyHex } from "../config.js";
+import { isLoopbackFetchAllowed, requireHostname, requireSigningKeyHex } from "../config.js";
 import { PortBridgeError } from "../lib/errors.js";
 import { guardedHttpFetch } from "../lib/ssrf.js";
 import { signServiceJwt } from "./wasm.js";
@@ -8,21 +8,12 @@ const NOTIFY_MAX_RESPONSE_BYTES = 64 * 1024;
 const MAX_RETRY_DELAY_SECS = 60;
 const TEXT_ENCODER = new TextEncoder();
 
-export interface NotifyRetryJobDto {
+/** Matches `prusik_ports::NotifyRetryJob`'s canonical JSON representation. */
+export interface NotifyQueueMessage {
   audience: string;
   url: string;
   lxm: string;
   body_json: string;
-  repo_did: string;
-  rev?: string;
-}
-
-export interface NotifyQueueMessage {
-  kind: "space_notify";
-  audience: string;
-  url: string;
-  lxm: string;
-  body: string;
   repo_did?: string;
   rev?: string;
 }
@@ -33,18 +24,10 @@ function isRetryableStatus(status: number): boolean {
 
 export async function enqueueNotifyRetry(
   queue: Queue<NotifyQueueMessage>,
-  job: NotifyRetryJobDto,
+  job: NotifyQueueMessage,
 ): Promise<void> {
   try {
-    await queue.send({
-      kind: "space_notify",
-      audience: job.audience,
-      url: job.url,
-      lxm: job.lxm,
-      body: job.body_json,
-      repo_did: job.repo_did,
-      ...(job.rev !== undefined ? { rev: job.rev } : {}),
-    });
+    await queue.send(job);
   } catch (err) {
     console.error(
       JSON.stringify({
@@ -52,7 +35,7 @@ export async function enqueueNotifyRetry(
         url: job.url,
         lxm: job.lxm,
         audience: job.audience,
-        repo_did: job.repo_did,
+        repo_did: job.repo_did ?? null,
         rev: job.rev ?? null,
         error: err instanceof Error ? err.message : String(err),
       }),
@@ -71,14 +54,13 @@ function isValidNotifyMessage(body: unknown): body is NotifyQueueMessage {
   }
   const msg = body as Record<string, unknown>;
   return (
-    msg.kind === "space_notify" &&
     typeof msg.audience === "string" &&
     msg.audience.trim().length > 0 &&
     typeof msg.url === "string" &&
     msg.url.length > 0 &&
     typeof msg.lxm === "string" &&
     msg.lxm.trim().length > 0 &&
-    typeof msg.body === "string"
+    typeof msg.body_json === "string"
   );
 }
 
@@ -102,7 +84,7 @@ export async function handleNotifyQueue(
   }
 
   const allowLoopback = isLoopbackFetchAllowed(env);
-  const hostname = env.PRUSIK_HOSTNAME.trim();
+  const hostname = requireHostname(env);
   const signingKeyHex = requireSigningKeyHex(env);
 
   for (const message of batch.messages) {
@@ -130,7 +112,7 @@ export async function handleNotifyQueue(
             ["content-type", "application/json"],
             ["authorization", `Bearer ${jwt}`],
           ],
-          body: TEXT_ENCODER.encode(payload.body),
+          body: TEXT_ENCODER.encode(payload.body_json),
         },
         {
           allowLoopback,

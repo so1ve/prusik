@@ -1,14 +1,9 @@
 import { PortBridgeError } from "../lib/errors.js";
-import type { HostBridge } from "./bridge.js";
-import {
-  dispatchComputeStream,
-  dispatchStreamingReceivePack,
-  readComputeBody,
-  type ComputeStreamSpecDto,
-} from "./offload.js";
+import { parseComputeErrorBody, postCompute, readComputeBody } from "./offload.js";
 import {
   commitStreamingReceivePack,
   prepareStreamingReceivePack,
+  type HostBridge,
   type WasmHttpResponse,
 } from "./wasm.js";
 
@@ -50,26 +45,23 @@ export function jsonError(
   return Response.json({ error, message }, { status, headers });
 }
 
-export function buildWasmResponseHeaders(headersJson: string): Headers {
-  return new Headers(JSON.parse(headersJson) as [string, string][]);
-}
-
 export function buildWasmResponse(outcome: WasmHttpResponse, omitBody = false): Response {
-  const respHeaders = buildWasmResponseHeaders(outcome.headersJson);
   const body =
     omitBody || isNullBodyStatus(outcome.status) || outcome.body.byteLength === 0
       ? null
       : outcome.body;
   return new Response(body, {
     status: outcome.status,
-    headers: respHeaders,
+    headers: new Headers(outcome.headers),
   });
 }
 
-function mergeComputeStreamHeaders(outerHeadersJson: string, computeHeaders: Headers): Headers {
-  const merged = buildWasmResponseHeaders(outerHeadersJson);
-  const outerCacheControl = merged.get("cache-control")?.toLowerCase() ?? "";
-  const preserveNoStore = outerCacheControl.includes("no-store");
+function mergeComputeStreamHeaders(
+  outerHeaders: [string, string][],
+  computeHeaders: Headers,
+): Headers {
+  const merged = new Headers(outerHeaders);
+  const preserveNoStore = (merged.get("cache-control")?.toLowerCase() ?? "").includes("no-store");
   const hasOuterDisposition = merged.has("content-disposition");
 
   for (const name of COMPUTE_STREAM_PASSTHROUGH_HEADERS) {
@@ -88,36 +80,6 @@ function mergeComputeStreamHeaders(outerHeadersJson: string, computeHeaders: Hea
   return merged;
 }
 
-function parseWireErrorJson(rawText: string): { error: string; message: string } | null {
-  if (!rawText.startsWith("{")) {
-    return null;
-  }
-  try {
-    const parsed = JSON.parse(rawText) as { error?: unknown; message?: unknown };
-    if (
-      typeof parsed.error === "string" &&
-      parsed.error.trim().length > 0 &&
-      typeof parsed.message === "string" &&
-      parsed.message.trim().length > 0
-    ) {
-      return {
-        error: parsed.error.trim().slice(0, 64),
-        message: parsed.message.trim().slice(0, 512),
-      };
-    }
-  } catch {
-    // Non-JSON or malformed error body.
-  }
-  return null;
-}
-
-function previewComputeError(status: number, rawText: string): string {
-  const preview = rawText.slice(0, 256);
-  return preview.length > 0
-    ? `compute endpoint returned HTTP ${status}: ${preview}`
-    : `compute endpoint returned HTTP ${status}`;
-}
-
 /**
  * Converts a non-OK streaming compute `Response` into the client-facing HTTP
  * response:
@@ -131,22 +93,21 @@ async function forwardComputeErrorResponse(
   hasAuth: boolean,
 ): Promise<Response> {
   const status = computeResp.status;
-  const rawText = TEXT_DECODER.decode(await readComputeBody(computeResp)).trim();
+  const parsed = parseComputeErrorBody(status, TEXT_DECODER.decode(await readComputeBody(computeResp)));
 
   if (status === 401 || status === 403) {
-    return jsonError(503, "UpstreamUnavailable", previewComputeError(status, rawText), hasAuth);
+    return jsonError(503, "UpstreamUnavailable", parsed.preview, hasAuth);
   }
   if (status >= 400 && status < 500) {
-    const wire = parseWireErrorJson(rawText);
-    if (wire !== null) {
-      return jsonError(status, wire.error, wire.message, hasAuth);
+    if (parsed.error !== null) {
+      return jsonError(status, parsed.error, parsed.message, hasAuth);
     }
-    return jsonError(502, "UpstreamFailure", previewComputeError(status, rawText), hasAuth);
+    return jsonError(502, "UpstreamFailure", parsed.preview, hasAuth);
   }
   if (status === 503 || status === 504) {
-    return jsonError(status, "UpstreamUnavailable", previewComputeError(status, rawText), hasAuth);
+    return jsonError(status, "UpstreamUnavailable", parsed.preview, hasAuth);
   }
-  return jsonError(502, "UpstreamFailure", previewComputeError(status, rawText), hasAuth);
+  return jsonError(502, "UpstreamFailure", parsed.preview, hasAuth);
 }
 
 function computeTransportErrorResponse(err: PortBridgeError, hasAuth: boolean): Response {
@@ -183,11 +144,17 @@ export async function handleComputeStreamResponse(
   method: string,
   hasAuth: boolean,
 ): Promise<Response> {
-  const spec = JSON.parse(outcome.computeStreamJson!) as ComputeStreamSpecDto;
+  const spec = outcome.computeStream!;
   try {
     let computeResp: Response;
     try {
-      computeResp = await dispatchComputeStream(env, spec);
+      computeResp = await postCompute(
+        env,
+        spec.endpoint,
+        spec.repoDid,
+        new Headers(spec.headers),
+        spec.body,
+      );
       if (
         !computeResp.ok &&
         computeResp.status !== 304 &&
@@ -203,7 +170,7 @@ export async function handleComputeStreamResponse(
       throw err;
     }
 
-    const mergedHeaders = mergeComputeStreamHeaders(outcome.headersJson, computeResp.headers);
+    const mergedHeaders = mergeComputeStreamHeaders(outcome.headers, computeResp.headers);
     const omitBody =
       method === "HEAD" || isNullBodyStatus(computeResp.status) || computeResp.status === 412;
     if (omitBody) {
@@ -217,8 +184,8 @@ export async function handleComputeStreamResponse(
     await deleteSnapshotBestEffort(
       env.OBJECTS,
       "compute_stream_snapshot_cleanup_failed",
-      spec.repo_did,
-      spec.snapshot_key,
+      spec.repoDid,
+      spec.snapshotKey,
     );
   }
 }
@@ -245,14 +212,20 @@ export async function handleStreamingReceivePack(
 
   const { plan } = prepared;
   try {
-    // 2. Stream packfile body directly to stateless `/_internal/compute/receive-pack`.
+    // 2. Stream packfile body directly to the Rust-provided compute endpoint.
     let offloadedJson: string;
     try {
-      const computeResp = await dispatchStreamingReceivePack(
+      const headers = new Headers(plan.headers);
+      const trimmedEncoding = contentEncoding?.trim();
+      if (trimmedEncoding) {
+        headers.set("Content-Encoding", trimmedEncoding);
+      }
+      const computeResp = await postCompute(
         env,
-        plan,
-        bodyStream,
-        contentEncoding,
+        plan.endpoint,
+        plan.repoDid,
+        headers,
+        bodyStream ?? new Uint8Array(0),
       );
       if (!computeResp.ok) {
         return await forwardComputeErrorResponse(computeResp, hasAuth);
@@ -279,8 +252,8 @@ export async function handleStreamingReceivePack(
     await deleteSnapshotBestEffort(
       env.OBJECTS,
       "streaming_receive_pack_snapshot_cleanup_failed",
-      plan.repo_did,
-      plan.snapshot_key,
+      plan.repoDid,
+      plan.snapshotKey,
     );
   }
 }

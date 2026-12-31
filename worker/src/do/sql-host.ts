@@ -1,27 +1,9 @@
 import { toSqlBlob } from "../lib/encoding.js";
-import { PortBridgeError, type RpcEnvelope } from "../lib/errors.js";
-
-export const TX_ROLLBACK_SENTINEL = "__PRUSIK_TX_ROLLBACK__";
+import type { SqlHost } from "../runtime/wasm.js";
 
 const TEXT_ENCODER = new TextEncoder();
 const INITIAL_RAW_BUFFER_BYTES = 256;
 const RAW_HEADER_BYTES = 6;
-
-const EXPECTED_RPC_ERROR_CODES = new Set([
-  "not_found",
-  "cas_conflict",
-  "invalid_swap",
-  "invalid_input",
-  "already_exists",
-  "unauthorized",
-]);
-
-export interface SqlHost {
-  exec(sql: string, params: unknown[]): void;
-  queryRaw(sql: string, params: unknown[]): Uint8Array;
-  execBatch(sql: string): void;
-  transactionSync(cb: () => void): void;
-}
 
 export function nowUnixSecs(): number {
   return Math.floor(Date.now() / 1000);
@@ -29,10 +11,6 @@ export function nowUnixSecs(): number {
 
 export function nowUnixMicros(): number {
   return Date.now() * 1000;
-}
-
-export function isRpcErrorEnvelope(envelopeJson: string): boolean {
-  return envelopeJson.startsWith('{"err":');
 }
 
 function normalizeParams(params: unknown[]): unknown[] {
@@ -124,37 +102,17 @@ export function createSqlHost(
       storage.sql.exec(sql);
     },
     transactionSync(cb) {
-      try {
-        storage.transactionSync(cb);
-      } catch (err) {
-        if (
-          err === TX_ROLLBACK_SENTINEL ||
-          (err instanceof Error && err.message === TX_ROLLBACK_SENTINEL)
-        ) {
-          return;
-        }
-        throw err;
-      }
+      storage.transactionSync(cb);
     },
   };
 }
 
-export function logUnexpectedRpcEnvelopeError(
+export function logUnexpectedRpcError(
   label: string,
   method: string,
-  envelopeJson: string,
+  unexpectedError: string | undefined,
 ): void {
-  if (!isRpcErrorEnvelope(envelopeJson)) {
-    return;
-  }
-  let parsed: { err?: { code?: string; message?: string; limit?: number } };
-  try {
-    parsed = JSON.parse(envelopeJson) as typeof parsed;
-  } catch {
-    return;
-  }
-  const err = parsed.err;
-  if (!err || (typeof err.code === "string" && EXPECTED_RPC_ERROR_CODES.has(err.code))) {
+  if (unexpectedError === undefined) {
     return;
   }
   console.error(
@@ -162,27 +120,7 @@ export function logUnexpectedRpcEnvelopeError(
       event: "do_rpc_error",
       label,
       method,
-      error:
-        typeof err.message === "string"
-          ? err.message
-          : err.code === "too_large"
-            ? `payload exceeds ${err.limit ?? 0} byte limit`
-            : (err.code ?? "unknown error"),
+      error: unexpectedError,
     }),
   );
-}
-
-export function unwrapRpcEnvelope<T>(envelopeJson: string): T {
-  const parsed = JSON.parse(envelopeJson) as RpcEnvelope<T>;
-  if ("ok" in parsed) {
-    return parsed.ok;
-  }
-  const err = parsed.err;
-  if (err.code === "invalid_swap") {
-    throw PortBridgeError.invalidSwap(err.uri, err.current_cid, err.message);
-  }
-  if (err.code === "too_large") {
-    throw PortBridgeError.tooLarge(err.limit);
-  }
-  throw new PortBridgeError(err.code, err.message);
 }

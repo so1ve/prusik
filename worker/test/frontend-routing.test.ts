@@ -1,9 +1,10 @@
 import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { acceptsHtml, isBackendRoute, isGitOrLfsTransferPath } from "../src/index.js";
+import { acceptsHtml } from "../src/index.js";
+import { classifyHttpRoute } from "../src/runtime/wasm.js";
 
 describe("Frontend SPA vs Knot backend routing", () => {
-  it("classifies Git Smart HTTP, Git LFS, XRPC, discovery, and invite routes strictly as backend routes", () => {
+  it("classifies Git Smart HTTP, Git LFS, XRPC, discovery, and invite routes strictly as backend routes via prusik-wasm", () => {
     for (const path of [
       "/xrpc/org.tangled.knot.describeKnot",
       "/xrpc/com.atproto.sync.listRepos",
@@ -20,8 +21,17 @@ describe("Frontend SPA vs Knot backend routing", () => {
       "/so1ve.dev/prusik/info/lfs/objects/deadbeef",
       "/did:plc:abc123/info/lfs/objects/batch",
     ]) {
-      expect(isBackendRoute(path), `expected backend route: ${path}`).toBe(true);
+      expect(classifyHttpRoute("GET", path).kind, `expected backend route: ${path}`).toBe(
+        "backend",
+      );
     }
+
+    expect(classifyHttpRoute("GET", "/xrpc/com.atproto.sync.subscribeRepos").kind).toBe(
+      "subscribe_repos",
+    );
+    expect(classifyHttpRoute("POST", "/xrpc/com.atproto.sync.subscribeRepos").kind).toBe(
+      "backend",
+    );
 
     for (const path of [
       "/",
@@ -35,11 +45,10 @@ describe("Frontend SPA vs Knot backend routing", () => {
       "/so1ve.dev/prusik/tree/crates/prusik-git",
       "/_app/immutable/entry/start.js",
     ]) {
-      expect(isBackendRoute(path), `expected frontend route: ${path}`).toBe(false);
+      expect(classifyHttpRoute("GET", path).kind, `expected frontend route: ${path}`).toBe(
+        "frontend",
+      );
     }
-
-    expect(isGitOrLfsTransferPath("/so1ve.dev/prusik/info/refs")).toBe(true);
-    expect(isGitOrLfsTransferPath("/so1ve.dev/prusik/blob/info/refs")).toBe(false);
   });
 
   it("distinguishes browser Accept headers from curl and API clients", () => {
@@ -57,7 +66,9 @@ describe("Frontend SPA vs Knot backend routing", () => {
       acceptsHtml(new Request("https://knot.test.local/", { headers: { Accept: "text/plain" } })),
     ).toBe(false);
     expect(
-      acceptsHtml(new Request("https://knot.test.local/", { headers: { Accept: "text/html;q=0" } })),
+      acceptsHtml(
+        new Request("https://knot.test.local/", { headers: { Accept: "text/html;q=0" } }),
+      ),
     ).toBe(false);
     expect(acceptsHtml(new Request("https://knot.test.local/"))).toBe(false);
   });
@@ -82,9 +93,12 @@ describe("Frontend SPA vs Knot backend routing", () => {
     const homeHtml = await browserHome.text();
     expect(homeHtml).toContain("<!doctype html>");
 
-    const browserDeep = await SELF.fetch("https://knot.test.local/so1ve.dev/prusik/blob/README.md", {
-      headers: { Accept: "text/html" },
-    });
+    const browserDeep = await SELF.fetch(
+      "https://knot.test.local/so1ve.dev/prusik/blob/README.md",
+      {
+        headers: { Accept: "text/html" },
+      },
+    );
     expect(browserDeep.status).toBe(200);
     expect(browserDeep.headers.get("content-type")).toContain("text/html");
 
@@ -95,9 +109,12 @@ describe("Frontend SPA vs Knot backend routing", () => {
     expect(nonHtmlDeep.headers.get("content-type")).not.toContain("text/html");
 
     // Backend XRPC and Git routes NEVER return HTML even with Accept: text/html
-    const xrpcResp = await SELF.fetch("https://knot.test.local/xrpc/org.tangled.knot.describeKnot", {
-      headers: { Accept: "text/html" },
-    });
+    const xrpcResp = await SELF.fetch(
+      "https://knot.test.local/xrpc/org.tangled.knot.describeKnot",
+      {
+        headers: { Accept: "text/html" },
+      },
+    );
     expect(xrpcResp.status).toBe(200);
     expect(xrpcResp.headers.get("content-type")).toContain("application/json");
 

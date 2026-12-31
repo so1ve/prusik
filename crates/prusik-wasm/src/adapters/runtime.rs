@@ -4,6 +4,7 @@
 use bytes::Bytes;
 use http::StatusCode;
 use prusik_ports::{
+    COMPUTE_ENDPOINT_COMPACT, COMPUTE_ENDPOINT_LOCAL_FORK, COMPUTE_ENDPOINT_REMOTE_SYNC,
     CompactionRequest, ComputeOffload, FirehoseHub, HttpClient, HttpRequest, HttpResponse,
     LocalForkRequest, NotifyRetryJob, NotifyRetryQueue, OffloadedCompactionResult, PortError,
     RemoteSyncRequest, RemoteSyncSummary, portable_async_trait,
@@ -12,7 +13,7 @@ use prusik_sqlite::RpcMethod;
 use prusik_sqlite::firehose::rpc::DeliverPublicFrameReq;
 use prusik_types::{RepoDid, Tid};
 
-use super::{BridgePorts, call_rpc, call_typed_rpc, encode_payload};
+use super::{BridgePorts, call_typed_rpc, decode_json, encode_payload};
 use crate::dto::{HttpFetchRequestDto, deserialize_headers_json, header_map_to_pairs};
 
 #[portable_async_trait]
@@ -21,27 +22,40 @@ impl ComputeOffload for BridgePorts {
         &self,
         req: CompactionRequest,
     ) -> Result<OffloadedCompactionResult, PortError> {
-        call_rpc("runCompaction", &req, |payload| {
-            self.bridge.compute_rpc("runCompaction", payload)
-        })
-        .await
+        let payload = encode_payload(COMPUTE_ENDPOINT_COMPACT, &req)?;
+        let raw = self
+            .bridge
+            .compute_rpc(COMPUTE_ENDPOINT_COMPACT, req.repo_did.as_str(), payload)
+            .await?;
+
+        decode_json(COMPUTE_ENDPOINT_COMPACT, &raw)
     }
 
     async fn run_remote_sync(
         &self,
         req: RemoteSyncRequest,
     ) -> Result<RemoteSyncSummary, PortError> {
-        call_rpc("runRemoteSync", &req, |payload| {
-            self.bridge.compute_rpc("runRemoteSync", payload)
-        })
-        .await
+        let payload = encode_payload(COMPUTE_ENDPOINT_REMOTE_SYNC, &req)?;
+        let raw = self
+            .bridge
+            .compute_rpc(COMPUTE_ENDPOINT_REMOTE_SYNC, req.repo_did.as_str(), payload)
+            .await?;
+
+        decode_json(COMPUTE_ENDPOINT_REMOTE_SYNC, &raw)
     }
 
     async fn run_local_fork(&self, req: LocalForkRequest) -> Result<RemoteSyncSummary, PortError> {
-        call_rpc("runLocalFork", &req, |payload| {
-            self.bridge.compute_rpc("runLocalFork", payload)
-        })
-        .await
+        let payload = encode_payload(COMPUTE_ENDPOINT_LOCAL_FORK, &req)?;
+        let raw = self
+            .bridge
+            .compute_rpc(
+                COMPUTE_ENDPOINT_LOCAL_FORK,
+                req.dest_repo_did.as_str(),
+                payload,
+            )
+            .await?;
+
+        decode_json(COMPUTE_ENDPOINT_LOCAL_FORK, &raw)
     }
 }
 

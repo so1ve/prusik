@@ -61,11 +61,16 @@ pub trait HostBridge: MaybeSend + 'static {
         false
     }
 
-    /// Dispatches an optional compute-offload RPC (`"runCompaction"`,
-    /// `"runRemoteSync"`, or `"runLocalFork"`).
-    async fn compute_rpc(&self, method: &str, _payload_json: String) -> Result<String, PortError> {
+    /// Dispatches an optional compute-offload HTTP POST to `endpoint_path`
+    /// sharded by `shard_key`.
+    async fn compute_rpc(
+        &self,
+        endpoint_path: &str,
+        _shard_key: &str,
+        _payload_json: String,
+    ) -> Result<String, PortError> {
         Err(PortError::Unsupported(format!(
-            "computeRpc({method}) is not configured on HostBridge"
+            "computeRpc({endpoint_path}) is not configured on HostBridge"
         )))
     }
 
@@ -217,7 +222,8 @@ mod js {
         #[wasm_bindgen(method, structural, catch, js_name = "computeRpc")]
         fn compute_rpc(
             this: &JsBridge,
-            method: &str,
+            endpoint_path: &str,
+            shard_key: &str,
             payload_json: &str,
         ) -> Result<JsValue, JsValue>;
 
@@ -498,10 +504,16 @@ mod js {
 
         async fn compute_rpc(
             &self,
-            method: &str,
+            endpoint_path: &str,
+            shard_key: &str,
             payload_json: String,
         ) -> Result<String, PortError> {
-            await_json_string(self.bridge.compute_rpc(method, &payload_json), "computeRpc").await
+            await_json_string(
+                self.bridge
+                    .compute_rpc(endpoint_path, shard_key, &payload_json),
+                "computeRpc",
+            )
+            .await
         }
 
         fn has_notify_retry(&self) -> bool {

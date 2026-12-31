@@ -40,17 +40,6 @@ impl WasmHttpRequest {
     }
 }
 
-/// Descriptor telling the Cloudflare Worker shell to stream the response body
-/// directly from R2 (`env.OBJECTS.get(key, { range: { offset, length } })`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct R2StreamSpec {
-    pub key: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub offset: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub length: Option<u64>,
-}
-
 /// Converts `(name, value)` pairs into an [`http::HeaderMap`], skipping invalid
 /// header names or values.
 pub fn header_map_from_pairs(pairs: Vec<(String, String)>) -> HeaderMap {
@@ -78,13 +67,6 @@ pub fn header_map_to_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
                 .map(|s| (k.as_str().to_owned(), s.to_owned()))
         })
         .collect()
-}
-
-/// Serializes an [`http::HeaderMap`] into JSON `[[name, value], ...]`.
-pub fn serialize_headers_json(headers: &HeaderMap) -> Result<String, String> {
-    let pairs = header_map_to_pairs(headers);
-
-    serde_json::to_string(&pairs).map_err(|err| format!("failed to serialize headers: {err}"))
 }
 
 /// Parses JSON `[[name, value], ...]` into an [`http::HeaderMap`].

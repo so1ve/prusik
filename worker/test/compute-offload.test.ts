@@ -1,18 +1,17 @@
 import { SELF, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES, buildKnotConfigJson } from "../src/config.js";
+import { buildKnotConfigJson } from "../src/config.js";
 import { ComputeContainer } from "../src/do/compute-container.js";
-import { commitPushWithBucket, type RepoDO } from "../src/do/repo/index.js";
+import { RepoDO } from "../src/do/repo/index.js";
 import { stageGitSnapshot } from "../src/do/repo/snapshot.js";
 import { createSqlHost } from "../src/do/sql-host.js";
 import { createHostBridge } from "../src/runtime/bridge.js";
 import {
   computePoolShardName,
-  dispatchStreamingReceivePack,
   handleComputeRpc,
   mapComputeHttpStatus,
-  type StreamingReceivePackPlanDto,
+  postCompute,
 } from "../src/runtime/offload.js";
 import { runRepoMaintenanceTick } from "../src/runtime/wasm.js";
 import {
@@ -591,8 +590,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     });
 
     const padChunk = new Uint8Array(1024 * 1024);
-    const padChunkCount =
-      Math.ceil(DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES / padChunk.byteLength) + 1;
+    const padChunkCount = Math.ceil((8 * 1024 * 1024) / padChunk.byteLength) + 1;
     let emitted = 0;
     const spillingStream = new ReadableStream<Uint8Array>({
       pull(controller) {
@@ -867,14 +865,8 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
                 { status: 413, headers: { "X-Prusik-Size-Limit": "131072" } },
               );
             }
-            if (body.repo_did === "did:plc:status413both") {
-              return Response.json(
-                { error: "RequestTooLarge", message: "header wins", limit: 4096 },
-                { status: 413, headers: { "X-Prusik-Size-Limit": "65536" } },
-              );
-            }
-            if (body.repo_did === "did:plc:status413json") {
-              return Response.json({ error: "RequestTooLarge", message: "big", limit: 4096 }, { status: 413 });
+            if (body.repo_did === "did:plc:status413nohdr") {
+              return Response.json({ error: "RequestTooLarge", message: "big" }, { status: 413 });
             }
             if (body.source_url === "https://invalid.example.test/bad.git") {
               return Response.json({ error: "InvalidRequest", message: "bad URL" }, { status: 400 });
@@ -904,43 +896,51 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
       snapshot_key: `staging/snapshots/${repoDid}/snap.ndjson.gz`,
     };
 
-    expect(expectOk(await handleComputeRpc(offloadEnv, "runRemoteSync", JSON.stringify(syncReq)))).toEqual(
-      expectedSyncSummary,
-    );
     expect(
-      expectOk(await handleComputeRpc(offloadEnv, "runLocalFork", JSON.stringify(localForkReq))),
+      JSON.parse(
+        await handleComputeRpc(offloadEnv, "/_internal/compute/remote-sync", repoDid, JSON.stringify(syncReq)),
+      ),
+    ).toEqual(expectedSyncSummary);
+    expect(
+      JSON.parse(
+        await handleComputeRpc(
+          offloadEnv,
+          "/_internal/compute/local-fork",
+          localForkReq.dest_repo_did,
+          JSON.stringify(localForkReq),
+        ),
+      ),
     ).toEqual(expectedLocalForkSummary);
 
-    const errCases: [string, string, Record<string, unknown>, Env, Record<string, unknown>][] = [
-      ["401", "runCompaction", { repo_did: repoDid }, makeOffloadEnv({ PRUSIK_COMPUTE_SECRET: "wrong" }), { code: "unauthorized" }],
-      ["400", "runRemoteSync", { ...syncReq, source_url: "https://invalid.example.test/bad.git" }, offloadEnv, { code: "invalid_input" }],
-      ["404", "runCompaction", { repo_did: "did:plc:status404" }, offloadEnv, { code: "not_found" }],
-      ["409", "runCompaction", { repo_did: "did:plc:status409" }, offloadEnv, { code: "cas_conflict" }],
-      ["timeout", "runCompaction", { repo_did: "did:plc:statustimeout" }, offloadEnv, { code: "timeout" }],
-      ["503", "runRemoteSync", { ...syncReq, source_url: "https://flaky.example.test/down.git" }, offloadEnv, { code: "unavailable" }],
-      ["413 hdr", "runRemoteSync", { ...syncReq, repo_did: "did:plc:status413hdr" }, offloadEnv, { code: "too_large", limit: 131072 }],
-      ["413 both", "runRemoteSync", { ...syncReq, repo_did: "did:plc:status413both" }, offloadEnv, { code: "too_large", limit: 65536 }],
-      ["413 json", "runRemoteSync", { ...syncReq, repo_did: "did:plc:status413json" }, offloadEnv, { code: "too_large", limit: 4096 }],
-      ["507", "runCompaction", { repo_did: "did:plc:status507" }, offloadEnv, { code: "quota_exceeded", message: "QuotaExceeded: storage full" }],
-      ["unknown", "nonExistentMethod", { repo_did: repoDid }, offloadEnv, { code: "unsupported" }],
+    const errCases: [string, string, string, Record<string, unknown>, Env, Record<string, unknown>][] = [
+      ["401", "/_internal/compute/compact", repoDid, { repo_did: repoDid }, makeOffloadEnv({ PRUSIK_COMPUTE_SECRET: "wrong" }), { code: "unavailable" }],
+      ["400", "/_internal/compute/remote-sync", repoDid, { ...syncReq, source_url: "https://invalid.example.test/bad.git" }, offloadEnv, { code: "invalid_input" }],
+      ["404", "/_internal/compute/compact", "did:plc:status404", { repo_did: "did:plc:status404" }, offloadEnv, { code: "not_found" }],
+      ["409", "/_internal/compute/compact", "did:plc:status409", { repo_did: "did:plc:status409" }, offloadEnv, { code: "cas_conflict" }],
+      ["timeout", "/_internal/compute/compact", "did:plc:statustimeout", { repo_did: "did:plc:statustimeout" }, offloadEnv, { code: "timeout" }],
+      ["503", "/_internal/compute/remote-sync", repoDid, { ...syncReq, source_url: "https://flaky.example.test/down.git" }, offloadEnv, { code: "unavailable" }],
+      ["413 hdr", "/_internal/compute/remote-sync", "did:plc:status413hdr", { ...syncReq, repo_did: "did:plc:status413hdr" }, offloadEnv, { code: "too_large", limit: 131072 }],
+      ["413 nohdr", "/_internal/compute/remote-sync", "did:plc:status413nohdr", { ...syncReq, repo_did: "did:plc:status413nohdr" }, offloadEnv, { code: "too_large", limit: 0 }],
+      ["507", "/_internal/compute/compact", "did:plc:status507", { repo_did: "did:plc:status507" }, offloadEnv, { code: "quota_exceeded", message: "QuotaExceeded: storage full" }],
     ];
-    for (const [label, method, payload, targetEnv, expected] of errCases) {
-      expect(expectErr(await handleComputeRpc(targetEnv, method, JSON.stringify(payload))), label).toMatchObject(
-        expected,
-      );
+    for (const [label, endpoint, shard, payload, targetEnv, expected] of errCases) {
+      await expect(
+        handleComputeRpc(targetEnv, endpoint, shard, JSON.stringify(payload)),
+        label,
+      ).rejects.toMatchObject(expected);
     }
 
     expect(
       mapComputeHttpStatus(
         413,
-        new TextEncoder().encode(JSON.stringify({ error: "RequestTooLarge", message: "big", limit: 2048 })),
+        new TextEncoder().encode(JSON.stringify({ error: "RequestTooLarge", message: "big" })),
         new Headers({ "X-Prusik-Size-Limit": "-10" }),
       ).toDto(),
-    ).toEqual({ code: "too_large", limit: 2048 });
+    ).toEqual({ code: "too_large", limit: 0 });
     expect(
       mapComputeHttpStatus(
         413,
-        new TextEncoder().encode(JSON.stringify({ error: "RequestTooLarge", message: "zero", limit: 999 })),
+        new TextEncoder().encode(JSON.stringify({ error: "RequestTooLarge", message: "zero" })),
         new Headers({ "X-Prusik-Size-Limit": "0" }),
       ).toDto(),
     ).toEqual({ code: "too_large", limit: 0 });
@@ -992,7 +992,11 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
       const shardA = computePoolShardName(did, 4);
       expect(shardA).toBe(computePoolShardName(did, 4));
       expect(shardA).toMatch(/^compute-pool-[0-3]$/);
-      expectOk(await handleComputeRpc(containerEnv, "runCompaction", JSON.stringify({ repo_did: did })));
+      expect(
+        JSON.parse(
+          await handleComputeRpc(containerEnv, "/_internal/compute/compact", did, JSON.stringify({ repo_did: did })),
+        ),
+      ).toHaveProperty("summary");
     }
     expect(containerCalls).toHaveLength(10);
     expect(containerCalls.every((c) => /^compute-pool-[0-3]$/.test(c.shard) && c.auth === `Bearer ${OFFLOAD_SECRET}`)).toBe(true);
@@ -1001,42 +1005,72 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     const syncRepoDid = tenRepoDids[0]!;
     const expectedShard = computePoolShardName(syncRepoDid, 4);
     expect(
-      expectOk<{ refs: Record<string, string> }>(
-        await handleComputeRpc(
-          containerEnv,
-          "runRemoteSync",
-          JSON.stringify({ repo_did: syncRepoDid, source_url: "https://git.example.test/org/repo.git", auth: { scheme: "none" } }),
-        ),
+      (
+        JSON.parse(
+          await handleComputeRpc(
+            containerEnv,
+            "/_internal/compute/remote-sync",
+            syncRepoDid,
+            JSON.stringify({ repo_did: syncRepoDid, source_url: "https://git.example.test/org/repo.git", auth: { scheme: "none" } }),
+          ),
+        ) as { refs: Record<string, string> }
       ).refs["refs/heads/main"],
     ).toBe("cd".repeat(32));
     expect(containerCalls.at(-1)?.shard).toBe(expectedShard);
 
     expect(
-      expectOk<{ refs: Record<string, string> }>(
-        await handleComputeRpc(containerEnv, "runLocalFork", JSON.stringify(localForkReq)),
+      (
+        JSON.parse(
+          await handleComputeRpc(
+            containerEnv,
+            "/_internal/compute/local-fork",
+            localForkReq.dest_repo_did,
+            JSON.stringify(localForkReq),
+          ),
+        ) as { refs: Record<string, string> }
       ).refs["refs/heads/main"],
     ).toBe("ef".repeat(32));
     expect(containerCalls.at(-1)?.shard).toBe(computePoolShardName(localForkReq.dest_repo_did, 4));
 
-    const streamPlan: StreamingReceivePackPlanDto = {
-      repo_did: syncRepoDid,
-      object_format: "sha256",
-      snapshot_key: `staging/snapshots/${syncRepoDid}/snap.ndjson.gz`,
-    };
-    expect((await dispatchStreamingReceivePack(containerEnv, streamPlan, null, null)).status).toBe(200);
+    expect(
+      (
+        await postCompute(
+          containerEnv,
+          "/_internal/compute/receive-pack",
+          syncRepoDid,
+          new Headers({
+            "Content-Type": "application/x-git-receive-pack-request",
+            "X-Prusik-Repo-Did": syncRepoDid,
+            "X-Prusik-Object-Format": "sha256",
+            "X-Prusik-Snapshot-Key": `staging/snapshots/${syncRepoDid}/snap.ndjson.gz`,
+          }),
+          new Uint8Array(0),
+        )
+      ).status,
+    ).toBe(200);
     expect(containerCalls.at(-1)?.shard).toBe(expectedShard);
     expect(containerCalls.at(-1)?.repoHeader).toBe(syncRepoDid);
 
-    expect(
-      expectErr(
-        await handleComputeRpc({ ...containerEnv, PRUSIK_COMPUTE_SECRET: undefined }, "runCompaction", JSON.stringify({ repo_did: syncRepoDid })),
-      ).code,
-    ).toBe("unauthorized");
+    await expect(
+      handleComputeRpc(
+        { ...containerEnv, PRUSIK_COMPUTE_SECRET: undefined },
+        "/_internal/compute/compact",
+        syncRepoDid,
+        JSON.stringify({ repo_did: syncRepoDid }),
+      ),
+    ).rejects.toMatchObject({ code: "unavailable" });
 
     containerCalls.length = 0;
-    expectOk(
-      await handleComputeRpc({ ...containerEnv, PRUSIK_COMPUTE_POOL_SIZE: "2" }, "runCompaction", JSON.stringify({ repo_did: syncRepoDid })),
-    );
+    expect(
+      JSON.parse(
+        await handleComputeRpc(
+          { ...containerEnv, PRUSIK_COMPUTE_POOL_SIZE: "2" },
+          "/_internal/compute/compact",
+          syncRepoDid,
+          JSON.stringify({ repo_did: syncRepoDid }),
+        ),
+      ),
+    ).toHaveProperty("summary");
     expect(containerCalls[0]?.shard).toMatch(/^compute-pool-[0-1]$/);
   });
 
@@ -1488,10 +1522,10 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
         }) as R2Bucket["get"],
       };
 
+      const racingRepo = new RepoDO(state, { ...env, OBJECTS: racingBucket as unknown as R2Bucket });
       const caughtCode = expectErr(
-        await commitPushWithBucket(
-          state.storage,
-          racingBucket,
+        await racingRepo.rpc(
+          "commitPush",
           JSON.stringify({
             ref_updates: [{ name: "refs/heads/main", transition: { kind: "advance", old: seeded.baseCommit.oidHex, new: "22".repeat(32) } }],
             new_default_branch: null,

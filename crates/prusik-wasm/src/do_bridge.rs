@@ -4,14 +4,11 @@
 
 use prusik_ports::PortError;
 use prusik_sqlite::codec::decode_rows;
-use prusik_sqlite::firehose::{self, DeliveredFrame};
-use prusik_sqlite::repo::rpc::preflight_staged_push;
 use prusik_sqlite::repo::schema::{init_staged_index_tables, migrate_repo};
-use prusik_sqlite::rpc_util::encode_result;
 use prusik_sqlite::{
     MAX_PORTABLE_SQL_INT, MIN_PORTABLE_SQL_INT, SqlParam, SqlRow, SqlSession, validate_sql_params,
 };
-use prusik_types::{RepoDid, Tid, UnixSeconds};
+use prusik_types::UnixSeconds;
 
 #[cfg(target_arch = "wasm32")]
 pub use self::js::JsSqlHost;
@@ -169,34 +166,6 @@ pub fn migrate_repo_bridge<H: SqlHostBridge + ?Sized>(
     let session = HostSqlSession::new(host);
     migrate_repo(&session, now)?;
     init_staged_index_tables(&session)
-}
-
-/// Validates a staged `commitPush` payload before streaming its out-of-band
-/// pack index from object storage, returning a JSON-encoded `RpcEnvelope`
-/// (`{"ok":"<pack_id>"}` or `{"err":...}`).
-pub fn repo_preflight_push_bridge<H: SqlHostBridge + ?Sized>(
-    host: &H,
-    payload_json: &str,
-) -> String {
-    let session = HostSqlSession::new(host);
-    encode_result(&preflight_staged_push(&session, payload_json))
-}
-
-/// Idempotently sequences, stamps, stores, and retains a public firehose frame.
-pub fn firehose_deliver_bridge<H: SqlHostBridge + ?Sized>(
-    host: &H,
-    repo_did: &str,
-    rev: &str,
-    frame_bytes: &[u8],
-    now: UnixSeconds,
-) -> Result<DeliveredFrame, PortError> {
-    let did = RepoDid::new(repo_did)
-        .map_err(|err| PortError::InvalidInput(format!("invalid repo_did: {err}")))?;
-    let tid =
-        Tid::new(rev).map_err(|err| PortError::InvalidInput(format!("invalid rev: {err}")))?;
-    let session = HostSqlSession::new(host);
-
-    firehose::deliver_public_frame(&session, &did, &tid, frame_bytes, now)
 }
 
 #[cfg(target_arch = "wasm32")]

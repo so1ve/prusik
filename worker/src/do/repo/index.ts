@@ -3,68 +3,47 @@ import { PortBridgeError, errJson, okJson } from "../../lib/errors.js";
 import {
   doMigrateRepo,
   doRepoCleanupStagedIndex,
-  doRepoPreflightPush,
+  doRepoPrepareStagedRpc,
   doRepoRpc,
   type RepoRpcOutcome,
+  type SqlHost,
 } from "../../runtime/wasm.js";
-import type { HostedRepoDto } from "../../types.js";
 import {
   createSqlHost,
-  isRpcErrorEnvelope,
-  logUnexpectedRpcEnvelopeError,
+  logUnexpectedRpcError,
   nowUnixMicros,
   nowUnixSecs,
-  unwrapRpcEnvelope,
-  type SqlHost,
 } from "../sql-host.js";
 import { runRepoAlarm, scheduleAlarmIfEarlier } from "./alarm.js";
 import { stageGitSnapshot } from "./snapshot.js";
 import { streamStagedIndexIntoStaging } from "./staged-index.js";
 
-function extractStagedIndexKey(payloadJson: string, field: "pack" | "objects"): string | null {
-  if (!payloadJson.includes('"staged"')) {
-    return null;
+function logUnexpectedCaughtError(method: string, err: unknown): void {
+  if (
+    err instanceof PortBridgeError &&
+    (err.code === "not_found" || err.code === "cas_conflict" || err.code === "invalid_input")
+  ) {
+    return;
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(payloadJson);
-  } catch {
-    return null;
-  }
-  if (typeof parsed !== "object" || parsed === null) {
-    return null;
-  }
-  let container: unknown = (parsed as Record<string, unknown>)[field];
-  if (field === "pack") {
-    if (typeof container !== "object" || container === null) {
-      return null;
-    }
-    container = (container as { index?: unknown }).index;
-  }
-  if (typeof container !== "object" || container === null) {
-    return null;
-  }
-  const rec = container as { kind?: unknown; index_key?: unknown };
-  return rec.kind === "staged" && typeof rec.index_key === "string" ? rec.index_key : null;
+  logUnexpectedRpcError("RepoDO RPC", method, err instanceof Error ? err.message : String(err));
 }
 
 async function finalizeRepoRpcOutcome(
   storage: DurableObjectStorage,
   method: string,
   outcome: RepoRpcOutcome,
+  onGitWrite?: () => void,
 ): Promise<string> {
-  if (outcome.failedImportJson) {
-    const failed = JSON.parse(outcome.failedImportJson) as {
-      repo_did: string;
-      source_url: string;
-      message?: string | null;
-    };
+  if (outcome.mutatedGit) {
+    onGitWrite?.();
+  }
+  if (outcome.failedImport) {
     console.error(
       JSON.stringify({
         event: "repo_import_failed",
-        repo: failed.repo_did,
-        source_url: failed.source_url,
-        message: failed.message ?? null,
+        repo: outcome.failedImport.repoDid,
+        source_url: outcome.failedImport.sourceUrl,
+        message: outcome.failedImport.message ?? null,
       }),
     );
   }
@@ -73,85 +52,67 @@ async function finalizeRepoRpcOutcome(
   } else if (outcome.nextAlarmAtSecs !== undefined) {
     await scheduleAlarmIfEarlier(storage, outcome.nextAlarmAtSecs);
   }
-  logUnexpectedRpcEnvelopeError("RepoDO RPC", method, outcome.envelopeJson);
+  logUnexpectedRpcError("RepoDO RPC", method, outcome.unexpectedError);
   return outcome.envelopeJson;
 }
 
-async function executeStagedRpc(
+async function executeRepoRpc(
   storage: DurableObjectStorage,
   sqlHost: SqlHost,
-  bucket: Pick<R2Bucket, "get">,
-  method: "commitPush" | "applyCompaction",
+  bucket: R2Bucket,
+  method: string,
   payloadJson: string,
-  indexKey: string,
-  onGitWrite?: () => void,
+  readGitWriteGen: () => number,
+  onGitWrite: () => void,
 ): Promise<string> {
-  const stageId = crypto.randomUUID();
-  try {
-    await streamStagedIndexIntoStaging(sqlHost, bucket, indexKey, stageId);
-    const outcome = doRepoRpc(
-      sqlHost,
-      method,
-      payloadJson,
-      nowUnixSecs(),
-      nowUnixMicros(),
-      stageId,
-    );
-    if (isRpcErrorEnvelope(outcome.envelopeJson)) {
-      doRepoCleanupStagedIndex(sqlHost, stageId);
-    } else {
-      onGitWrite?.();
-    }
-    return await finalizeRepoRpcOutcome(storage, method, outcome);
-  } catch (err) {
-    doRepoCleanupStagedIndex(sqlHost, stageId);
-    const envelope = errJson(err);
-    logUnexpectedRpcEnvelopeError("RepoDO RPC", method, envelope);
-    return envelope;
-  }
-}
-
-/**
- * Executes `commitPush` against a custom R2 bucket handle (used by `RepoDO.rpc`
- * and concurrent R2 race tests).
- */
-export async function commitPushWithBucket(
-  storage: DurableObjectStorage,
-  bucket: Pick<R2Bucket, "get">,
-  payloadJson: string,
-  sqlHost: SqlHost = createSqlHost(storage),
-  onGitWrite?: () => void,
-): Promise<string> {
-  const indexKey = extractStagedIndexKey(payloadJson, "pack");
-  if (indexKey !== null) {
-    const preflightEnv = doRepoPreflightPush(sqlHost, payloadJson);
-    if (isRpcErrorEnvelope(preflightEnv)) {
-      logUnexpectedRpcEnvelopeError("RepoDO RPC", "commitPush", preflightEnv);
-      return preflightEnv;
-    }
-    return executeStagedRpc(
-      storage,
-      sqlHost,
-      bucket,
-      "commitPush",
-      payloadJson,
-      indexKey,
-      onGitWrite,
-    );
+  const plan = doRepoPrepareStagedRpc(sqlHost, method, payloadJson);
+  if (plan.kind === "error") {
+    logUnexpectedRpcError("RepoDO RPC", method, plan.unexpectedError);
+    return plan.envelopeJson;
   }
 
-  const outcome = doRepoRpc(
-    sqlHost,
-    "commitPush",
-    payloadJson,
-    nowUnixSecs(),
-    nowUnixMicros(),
-    null,
-  );
-  if (!isRpcErrorEnvelope(outcome.envelopeJson)) {
-    onGitWrite?.();
+  if (plan.kind === "snapshot") {
+    try {
+      await stageGitSnapshot(
+        sqlHost,
+        bucket,
+        plan.snapshotKey,
+        plan.includeCommits,
+        readGitWriteGen,
+      );
+      return okJson(null);
+    } catch (err) {
+      logUnexpectedCaughtError(method, err);
+      return errJson(err);
+    }
   }
-  return finalizeRepoRpcOutcome(storage, "commitPush", outcome);
+
+  if (plan.kind === "staged") {
+    const stageId = crypto.randomUUID();
+    try {
+      await streamStagedIndexIntoStaging(sqlHost, bucket, plan.indexKey, stageId);
+      const outcome = doRepoRpc(
+        sqlHost,
+        method,
+        payloadJson,
+        nowUnixSecs(),
+        nowUnixMicros(),
+        stageId,
+      );
+      return await finalizeRepoRpcOutcome(storage, method, outcome, onGitWrite);
+    } catch (err) {
+      try {
+        doRepoCleanupStagedIndex(sqlHost, stageId);
+      } catch {
+        // Preserve the original staging error.
+      }
+      logUnexpectedCaughtError(method, err);
+      return errJson(err);
+    }
+  }
+
+  const outcome = doRepoRpc(sqlHost, method, payloadJson, nowUnixSecs(), nowUnixMicros(), null);
+  return finalizeRepoRpcOutcome(storage, method, outcome, onGitWrite);
 }
 
 /**
@@ -173,6 +134,8 @@ export class RepoDO extends DurableObject<Env> {
     });
   }
 
+  private readGitWriteGen = (): number => this.gitWriteGen;
+
   private bumpGitWriteGen = (): void => {
     this.gitWriteGen += 1;
   };
@@ -182,93 +145,15 @@ export class RepoDO extends DurableObject<Env> {
    * Returns a JSON-encoded `RpcEnvelope<T>` (`{ ok: T } | { err: PortErrorDto }`).
    */
   async rpc(method: string, payloadJson: string): Promise<string> {
-    if (method === "stageGitSnapshot") {
-      try {
-        const req = JSON.parse(payloadJson || "{}") as {
-          snapshot_key?: unknown;
-          include_commits?: unknown;
-        };
-        if (typeof req.snapshot_key !== "string" || req.snapshot_key.length === 0) {
-          throw PortBridgeError.invalidInput("snapshot_key must be a non-empty string");
-        }
-        if (req.include_commits !== undefined && typeof req.include_commits !== "boolean") {
-          throw PortBridgeError.invalidInput("include_commits must be a boolean");
-        }
-        await stageGitSnapshot(
-          this.sqlHost,
-          this.env.OBJECTS,
-          req.snapshot_key,
-          req.include_commits ?? true,
-          () => this.gitWriteGen,
-        );
-        return okJson(null);
-      } catch (err) {
-        const envelope = errJson(
-          err instanceof SyntaxError
-            ? PortBridgeError.invalidInput(`invalid stageGitSnapshot payload: ${err.message}`)
-            : err,
-        );
-        logUnexpectedRpcEnvelopeError("RepoDO RPC", method, envelope);
-        return envelope;
-      }
-    }
-
-    if (method === "commitPush") {
-      return commitPushWithBucket(
-        this.ctx.storage,
-        this.env.OBJECTS,
-        payloadJson,
-        this.sqlHost,
-        this.bumpGitWriteGen,
-      );
-    }
-
-    if (method === "applyCompaction") {
-      const indexKey = extractStagedIndexKey(payloadJson, "objects");
-      if (indexKey !== null) {
-        const metaEnv = doRepoRpc(
-          this.sqlHost,
-          "getRepo",
-          "{}",
-          nowUnixSecs(),
-          nowUnixMicros(),
-          null,
-        ).envelopeJson;
-        if (isRpcErrorEnvelope(metaEnv)) {
-          logUnexpectedRpcEnvelopeError("RepoDO RPC", method, metaEnv);
-          return metaEnv;
-        }
-        const meta = unwrapRpcEnvelope<HostedRepoDto | null>(metaEnv);
-        if (!meta) {
-          return errJson(PortBridgeError.notFound("repository not found"));
-        }
-        return executeStagedRpc(
-          this.ctx.storage,
-          this.sqlHost,
-          this.env.OBJECTS,
-          "applyCompaction",
-          payloadJson,
-          indexKey,
-          this.bumpGitWriteGen,
-        );
-      }
-    }
-
-    const outcome = doRepoRpc(
+    return executeRepoRpc(
+      this.ctx.storage,
       this.sqlHost,
+      this.env.OBJECTS,
       method,
       payloadJson,
-      nowUnixSecs(),
-      nowUnixMicros(),
-      null,
+      this.readGitWriteGen,
+      this.bumpGitWriteGen,
     );
-    if (
-      (method === "applyCompaction" || method === "deleteRepo") &&
-      !isRpcErrorEnvelope(outcome.envelopeJson)
-    ) {
-      this.bumpGitWriteGen();
-    }
-    return finalizeRepoRpcOutcome(this.ctx.storage, method, outcome);
   }
 
   override async alarm(): Promise<void> {

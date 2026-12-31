@@ -11,9 +11,9 @@ import {
   parseContentLength,
   readBoundedBody,
   readBoundedOrSpillStream,
-  type GitPackSidebandFraming,
 } from "../src/lib/streams.js";
-import { R2ObjectStoreBridge, presignR2Url } from "../src/runtime/r2.js";
+import { createR2Bridge, presignR2Url } from "../src/runtime/r2.js";
+import type { GitPackStreamSpec } from "../src/runtime/wasm.js";
 import {
   TEST_R2_S3_CREDS,
   concatBytes,
@@ -215,49 +215,67 @@ describe("Worker platform units", () => {
   });
 
   it("R2 bridge supports head, get, getRange, put if_not_exists, list, deleteBatch, and SigV4 presign", async () => {
-    const store = new R2ObjectStoreBridge(env.OBJECTS, null);
-    expect(await store.head("packs/r2unit/missing.pack")).toBeNull();
-    expect(await store.get("packs/r2unit/missing.pack")).toBeNull();
+    const store = createR2Bridge(env.OBJECTS, null);
+    expect(await store.r2Head("packs/r2unit/missing.pack")).toBeNull();
+    expect(await store.r2Get("packs/r2unit/missing.pack")).toBeNull();
 
     const payload = TEXT_ENCODER.encode("0123456789abcdef");
-    await store.put("packs/r2unit/a.pack", payload, {
-      content_type: "application/octet-stream",
-      cache_control: "public, max-age=31536000, immutable",
-      if_not_exists: true,
-    });
-    await store.put("packs/r2unit/b.pack", TEXT_ENCODER.encode("beta"), {});
-
-    await expect(
-      store.put("packs/r2unit/a.pack", TEXT_ENCODER.encode("overwrite"), {
+    await store.r2Put(
+      "packs/r2unit/a.pack",
+      payload,
+      JSON.stringify({
+        content_type: "application/octet-stream",
+        cache_control: "public, max-age=31536000, immutable",
         if_not_exists: true,
       }),
+    );
+    await store.r2Put("packs/r2unit/b.pack", TEXT_ENCODER.encode("beta"), "{}");
+
+    await expect(
+      store.r2Put(
+        "packs/r2unit/a.pack",
+        TEXT_ENCODER.encode("overwrite"),
+        JSON.stringify({ if_not_exists: true }),
+      ),
     ).rejects.toMatchObject({ code: "already_exists" });
 
-    const meta = await store.head("packs/r2unit/a.pack");
-    expect(meta?.key).toBe("packs/r2unit/a.pack");
-    expect(meta?.size).toBe(16);
-    expect(meta?.last_modified_secs).toBeTypeOf("number");
+    const meta = JSON.parse((await store.r2Head("packs/r2unit/a.pack"))!) as {
+      key: string;
+      size: number;
+      last_modified_secs: number | null;
+    };
+    expect(meta.key).toBe("packs/r2unit/a.pack");
+    expect(meta.size).toBe(16);
+    expect(meta.last_modified_secs).toBeTypeOf("number");
 
-    expect(await store.get("packs/r2unit/a.pack")).toEqual(payload);
-    expect(new TextDecoder().decode(await store.getRange("packs/r2unit/a.pack", 4, 10))).toBe(
+    expect(await store.r2Get("packs/r2unit/a.pack")).toEqual(payload);
+    expect(new TextDecoder().decode(await store.r2GetRange("packs/r2unit/a.pack", 4, 10))).toBe(
       "456789",
     );
 
-    const page1 = await store.list("packs/r2unit/", null, 1);
+    const page1 = JSON.parse(await store.r2List("packs/r2unit/", null, 1)) as {
+      objects: { key: string }[];
+      next_cursor: string | null;
+    };
     expect(page1.objects.map((o) => o.key)).toEqual(["packs/r2unit/a.pack"]);
     expect(page1.next_cursor).toBeTruthy();
 
-    const page2 = await store.list("packs/r2unit/", page1.next_cursor, 10);
+    const page2 = JSON.parse(await store.r2List("packs/r2unit/", page1.next_cursor, 10)) as {
+      objects: { key: string }[];
+      next_cursor: string | null;
+    };
     expect(page2.objects.map((o) => o.key)).toEqual(["packs/r2unit/b.pack"]);
     expect(page2.next_cursor).toBeNull();
 
     expect(extractR2S3Credentials({})).toBeNull();
     expect(
-      await store.presign({
-        method: "PUT",
-        key: "lfs/test",
-        expires_secs: 300,
-      }),
+      await store.r2Presign(
+        JSON.stringify({
+          method: "PUT",
+          key: "lfs/test",
+          expires_secs: 300,
+        }),
+      ),
     ).toBeNull();
 
     const fixedDate = new Date("2026-12-28T12:00:00Z");
@@ -391,9 +409,12 @@ describe("Worker platform units", () => {
     );
     expect(signedEmptyPut.headers).toEqual([]);
 
-    await store.deleteBatch(["packs/r2unit/a.pack", "packs/r2unit/b.pack"]);
-    expect(await store.head("packs/r2unit/a.pack")).toBeNull();
-    expect(await store.list("packs/r2unit/", null, 10)).toEqual({ objects: [], next_cursor: null });
+    await store.r2DeleteBatch(JSON.stringify(["packs/r2unit/a.pack", "packs/r2unit/b.pack"]));
+    expect(await store.r2Head("packs/r2unit/a.pack")).toBeNull();
+    expect(JSON.parse(await store.r2List("packs/r2unit/", null, 10))).toEqual({
+      objects: [],
+      next_cursor: null,
+    });
   });
 
   it("readBoundedOrSpillStream buffers within limit and streams full prefix+tail on spill without data loss", async () => {
@@ -500,11 +521,11 @@ describe("Worker platform units", () => {
 
   it("createGitPackSidebandTransform frames v2/v1 streams across chunk boundaries without copying payload", async () => {
     const rawPack = incompressibleBytes(66_000, 0x5150);
-    const flushB64 = TEXT_ENCODER.encode("0000").toBase64();
+    const flushBytes = TEXT_ENCODER.encode("0000");
 
     const cases: {
       label: string;
-      framing: GitPackSidebandFraming;
+      framing: Pick<GitPackStreamSpec, "prefix" | "maxChunkBytes" | "trailer">;
       prefix: Uint8Array;
       maxChunk: number;
       minChunks: number;
@@ -512,9 +533,9 @@ describe("Worker platform units", () => {
       {
         label: "v2_fetch plain",
         framing: {
-          prefix_b64: TEXT_ENCODER.encode("000dpackfile\n").toBase64(),
-          max_chunk_bytes: 65_515,
-          trailer_b64: flushB64,
+          prefix: TEXT_ENCODER.encode("000dpackfile\n"),
+          maxChunkBytes: 65_515,
+          trailer: flushBytes,
         },
         prefix: TEXT_ENCODER.encode("000dpackfile\n"),
         maxChunk: 65_515,
@@ -523,9 +544,9 @@ describe("Worker platform units", () => {
       {
         label: "v2_fetch sideband_all",
         framing: {
-          prefix_b64: TEXT_ENCODER.encode("000e\x01packfile\n").toBase64(),
-          max_chunk_bytes: 65_515,
-          trailer_b64: flushB64,
+          prefix: TEXT_ENCODER.encode("000e\x01packfile\n"),
+          maxChunkBytes: 65_515,
+          trailer: flushBytes,
         },
         prefix: TEXT_ENCODER.encode("000e\x01packfile\n"),
         maxChunk: 65_515,
@@ -534,9 +555,9 @@ describe("Worker platform units", () => {
       {
         label: "v1 sideband_64k",
         framing: {
-          prefix_b64: TEXT_ENCODER.encode("0008NAK\n").toBase64(),
-          max_chunk_bytes: 65_515,
-          trailer_b64: flushB64,
+          prefix: TEXT_ENCODER.encode("0008NAK\n"),
+          maxChunkBytes: 65_515,
+          trailer: flushBytes,
         },
         prefix: TEXT_ENCODER.encode("0008NAK\n"),
         maxChunk: 65_515,
@@ -545,9 +566,9 @@ describe("Worker platform units", () => {
       {
         label: "v1 standard sideband",
         framing: {
-          prefix_b64: TEXT_ENCODER.encode("0008NAK\n").toBase64(),
-          max_chunk_bytes: 995,
-          trailer_b64: flushB64,
+          prefix: TEXT_ENCODER.encode("0008NAK\n"),
+          maxChunkBytes: 995,
+          trailer: flushBytes,
         },
         prefix: TEXT_ENCODER.encode("0008NAK\n"),
         maxChunk: 995,

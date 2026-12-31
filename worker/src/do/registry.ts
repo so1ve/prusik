@@ -1,11 +1,10 @@
 import { DurableObject } from "cloudflare:workers";
-import { doMigrateRegistry, doRegistryRpc } from "../runtime/wasm.js";
+import { doMigrateRegistry, doRegistryRpc, type SqlHost } from "../runtime/wasm.js";
 import {
   createSqlHost,
-  logUnexpectedRpcEnvelopeError,
+  logUnexpectedRpcError,
   nowUnixMicros,
   nowUnixSecs,
-  type SqlHost,
 } from "./sql-host.js";
 
 /**
@@ -28,14 +27,14 @@ export class RegistryDO extends DurableObject<Env> {
   }
 
   async registryRpc(method: string, payloadJson: string): Promise<string> {
-    const envelopeJson = doRegistryRpc(
+    const outcome = doRegistryRpc(
       this.sqlHost,
       method,
       payloadJson,
       nowUnixSecs(),
       nowUnixMicros(),
     );
-    logUnexpectedRpcEnvelopeError("RegistryDO registryRpc", method, envelopeJson);
-    return envelopeJson;
+    logUnexpectedRpcError("RegistryDO registryRpc", method, outcome.unexpectedError);
+    return outcome.envelopeJson;
   }
 }

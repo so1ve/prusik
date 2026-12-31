@@ -1,11 +1,28 @@
 import { SELF, createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { expect, vi } from "vitest";
+import { extractR2S3Credentials, type R2S3Credentials } from "../src/config.js";
 import type { RepoDO } from "../src/do/repo/index.js";
 import worker from "../src/index.js";
 import type { RpcEnvelope } from "../src/lib/errors.js";
 import { handleNotifyQueue, type NotifyQueueMessage } from "../src/runtime/queue.js";
-import type { HostedRepoDto, VisibilityStr } from "../src/types.js";
+
+type ObjectFormatStr = "sha1" | "sha256";
+type VisibilityStr = "public" | "private";
+type ContributionPolicyStr = "anyone" | "collaborators" | "members";
+
+export interface HostedRepoDto {
+  did: string;
+  owner: string;
+  rkey: string;
+  name: string;
+  object_format: ObjectFormatStr;
+  visibility: VisibilityStr;
+  contribution_policy: ContributionPolicyStr;
+  default_branch: string;
+  description: string | null;
+  created_at_secs: number;
+}
 
 type ObjectKindStr = "commit" | "tree" | "blob" | "tag";
 type PackStateDto = "Active" | { Retiring: { retiring_at_secs: number } };
@@ -112,12 +129,12 @@ export const TEST_BASE = "https://knot.test.local";
 export const TEST_KNOT_DID = "did:web:knot.test.local";
 export const TEST_ADMIN_DID = "did:plc:admin000000000000000000000";
 
-export const TEST_R2_S3_CREDS = {
-  accountId: "0123456789abcdef0123456789abcdef",
-  accessKeyId: "AKIAIOSFODNN7EXAMPLE",
-  secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-  bucketName: "prusik-objects",
-} as const;
+export const TEST_R2_S3_CREDS: R2S3Credentials = extractR2S3Credentials({
+  PRUSIK_S3_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
+  PRUSIK_S3_ACCESS_KEY_ID: "AKIAIOSFODNN7EXAMPLE",
+  PRUSIK_S3_SECRET_ACCESS_KEY: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+  PRUSIK_S3_BUCKET: "prusik-objects",
+})!;
 
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();

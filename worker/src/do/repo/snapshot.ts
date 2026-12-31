@@ -9,8 +9,8 @@ import {
   doRepoSnapshotHeader,
   doRepoSnapshotObjectsPage,
   type SnapshotPage,
+  type SqlHost,
 } from "../../runtime/wasm.js";
-import type { SqlHost } from "../sql-host.js";
 
 const SNAPSHOT_PAGE_SIZE = 2_000;
 const MAX_SNAPSHOT_ATTEMPTS = 2;
@@ -59,7 +59,7 @@ async function stageGitSnapshotOnce(
     }
   };
 
-  const headerLine = doRepoSnapshotHeader(sqlHost, includeCommits);
+  const headerLine = doRepoSnapshotHeader(sqlHost);
   assertUnchanged();
 
   const writer = new R2ChunkedWriter(
@@ -155,10 +155,6 @@ export async function stageGitSnapshot(
   includeCommits = true,
   readGitWriteGen?: () => number,
 ): Promise<void> {
-  if (typeof snapshotKey !== "string" || snapshotKey.length === 0) {
-    throw PortBridgeError.invalidInput("snapshot_key must be a non-empty string");
-  }
-
   for (let attempt = 0; attempt < MAX_SNAPSHOT_ATTEMPTS; attempt++) {
     try {
       await stageGitSnapshotOnce(sqlHost, bucket, snapshotKey, includeCommits, readGitWriteGen);

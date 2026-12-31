@@ -4,53 +4,18 @@ import {
   resolveComputePoolSize,
   resolveComputeSecret,
 } from "../config.js";
-import { PortBridgeError, errJson, mapFetchTransportError, okJson } from "../lib/errors.js";
+import { PortBridgeError, mapFetchTransportError } from "../lib/errors.js";
 import { assertAllowedOutboundUrl } from "../lib/ssrf.js";
-import type { ObjectFormatStr, VisibilityStr } from "../types.js";
 
 const DEFAULT_COMPUTE_TIMEOUT_MS = 290_000;
 const TEXT_DECODER = new TextDecoder();
 const TEXT_ENCODER = new TextEncoder();
-const STREAMING_RECEIVE_PACK_ENDPOINT = "/_internal/compute/receive-pack";
-const COMPUTE_UPLOAD_PACK_ENDPOINT = "/_internal/compute/upload-pack";
-const COMPUTE_ARCHIVE_ENDPOINT = "/_internal/compute/archive";
 
-const COMPUTE_ENDPOINTS: Record<string, string> = {
-  runCompaction: "/_internal/compute/compact",
-  runRemoteSync: "/_internal/compute/remote-sync",
-  runLocalFork: "/_internal/compute/local-fork",
-};
-
-interface ComputeRepoMeta {
-  repo_did: string;
-  object_format: ObjectFormatStr;
-  snapshot_key: string;
+export interface ParsedComputeError {
+  error: string | null;
+  message: string;
+  preview: string;
 }
-
-export type StreamingReceivePackPlanDto = ComputeRepoMeta;
-
-interface ArchiveComputeBaseDto extends ComputeRepoMeta {
-  kind: "archive";
-  refspec: string;
-  prefix: string;
-  format: string;
-}
-
-export type ComputeStreamSpecDto =
-  | (ComputeRepoMeta & {
-      kind: "upload_pack";
-      request_body_b64: string;
-    })
-  | (ArchiveComputeBaseDto & { mode: "git_upload_archive" })
-  | (ArchiveComputeBaseDto & {
-      mode: "xrpc";
-      visibility: VisibilityStr;
-      service_url: string;
-      if_match?: string | null;
-      if_none_match?: string | null;
-      if_range?: string | null;
-      range?: string | null;
-    });
 
 /**
  * Deterministically hashes `shardKey` into a bounded container pool slot
@@ -69,45 +34,34 @@ export function computePoolShardName(shardKey: string, poolSize: number): string
   return `compute-pool-${hash % boundedPool}`;
 }
 
-function extractComputeErrorDetails(
-  status: number,
-  bodyBytes: Uint8Array,
-): { message: string; limit: number | null } {
-  const rawText = TEXT_DECODER.decode(bodyBytes).trim();
-  if (rawText.startsWith("{")) {
+export function parseComputeErrorBody(status: number, rawText: string): ParsedComputeError {
+  const trimmed = rawText.trim();
+  const snippet = trimmed.slice(0, 256);
+  const preview =
+    snippet.length > 0
+      ? `compute endpoint returned HTTP ${status}: ${snippet}`
+      : `compute endpoint returned HTTP ${status}`;
+
+  if (trimmed.startsWith("{")) {
     try {
-      const parsed = JSON.parse(rawText) as {
-        error?: unknown;
-        message?: unknown;
-        limit?: unknown;
-      };
-      const limit =
-        typeof parsed.limit === "number" && Number.isFinite(parsed.limit) && parsed.limit >= 0
-          ? Math.floor(parsed.limit)
+      const parsed = JSON.parse(trimmed) as { error?: unknown; message?: unknown };
+      const error =
+        typeof parsed.error === "string" && parsed.error.trim().length > 0
+          ? parsed.error.trim().slice(0, 64)
           : null;
-      if (typeof parsed.message === "string" && parsed.message.trim().length > 0) {
-        const msg = parsed.message.trim().slice(0, 256);
-        const errName =
-          typeof parsed.error === "string" && parsed.error.trim().length > 0
-            ? parsed.error.trim().slice(0, 64)
-            : null;
-        return {
-          message: errName ? `${errName}: ${msg}` : msg,
-          limit,
-        };
+      const message =
+        typeof parsed.message === "string" && parsed.message.trim().length > 0
+          ? parsed.message.trim().slice(0, 512)
+          : null;
+      if (message !== null) {
+        return { error, message, preview };
       }
     } catch {
-      // Fall back to raw text preview below.
+      // Non-JSON or malformed error body.
     }
   }
-  const preview = rawText.slice(0, 256);
-  return {
-    message:
-      preview.length > 0
-        ? `compute endpoint returned HTTP ${status}: ${preview}`
-        : `compute endpoint returned HTTP ${status}`,
-    limit: null,
-  };
+
+  return { error: null, message: preview, preview };
 }
 
 function parseSizeLimitHeader(headers?: Headers): number | null {
@@ -120,19 +74,26 @@ function parseSizeLimitHeader(headers?: Headers): number | null {
 }
 
 /**
- * Maps an HTTP error response from a JSON compute RPC (`runCompaction`,
- * `runRemoteSync`, `runLocalFork`) into a `PortBridgeError` for `prusik-wasm`.
+ * Maps an HTTP error response from a stateless compute endpoint into a
+ * `PortBridgeError` for `prusik-wasm`.
+ *
+ * Internal `401`/`403` compute auth failures map to `unavailable` (matching
+ * `503 UpstreamUnavailable` on streaming compute paths) rather than leaking
+ * operator secret misconfiguration as a client `403 Forbidden`.
  */
 export function mapComputeHttpStatus(
   status: number,
   bodyBytes: Uint8Array,
   headers?: Headers,
 ): PortBridgeError {
-  const { message, limit: bodyLimit } = extractComputeErrorDetails(status, bodyBytes);
-  const limit = parseSizeLimitHeader(headers) ?? bodyLimit;
+  const parsed = parseComputeErrorBody(status, TEXT_DECODER.decode(bodyBytes));
+  const message =
+    parsed.error !== null
+      ? `${parsed.error}: ${parsed.message.slice(0, 256)}`
+      : parsed.message.slice(0, 256);
 
-  if (status === 401 || status === 403) {
-    return PortBridgeError.unauthorized(message);
+  if (status === 401 || status === 403 || status === 503 || status === 504) {
+    return PortBridgeError.unavailable(message);
   }
   if (status === 404) {
     return PortBridgeError.notFound(message);
@@ -144,13 +105,12 @@ export function mapComputeHttpStatus(
     return PortBridgeError.casConflict(message);
   }
   if (status === 413) {
-    return new PortBridgeError("too_large", message, { limit: limit ?? 0 });
+    return new PortBridgeError("too_large", message, {
+      limit: parseSizeLimitHeader(headers) ?? 0,
+    });
   }
   if (status === 507) {
     return new PortBridgeError("quota_exceeded", message);
-  }
-  if (status === 503 || status === 504) {
-    return PortBridgeError.unavailable(message);
   }
   return new PortBridgeError("internal", message);
 }
@@ -178,24 +138,6 @@ function joinBaseUrlPath(baseUrl: string, suffixPath: string, allowLoopback: boo
   return url.toString();
 }
 
-function buildComputeGitHeaders(
-  contentType: string,
-  meta: ComputeRepoMeta,
-  contentEncoding?: string | null,
-): Headers {
-  const headers = new Headers({
-    "Content-Type": contentType,
-    "X-Prusik-Repo-Did": meta.repo_did,
-    "X-Prusik-Object-Format": meta.object_format,
-    "X-Prusik-Snapshot-Key": meta.snapshot_key,
-  });
-  const trimmedEncoding = contentEncoding?.trim();
-  if (trimmedEncoding && trimmedEncoding.length > 0) {
-    headers.set("Content-Encoding", trimmedEncoding);
-  }
-  return headers;
-}
-
 async function cancelIfStream(
   body: string | ReadableStream<Uint8Array> | Uint8Array,
 ): Promise<void> {
@@ -204,7 +146,12 @@ async function cancelIfStream(
   }
 }
 
-async function postCompute(
+/**
+ * Posts directly to a stateless compute endpoint on either external HTTP
+ * offload (`PRUSIK_COMPUTE_OFFLOAD_URL` + `PRUSIK_COMPUTE_SECRET`) or the
+ * bounded `COMPUTE_CONTAINER` Durable Object pool sharded by `shardKey`.
+ */
+export async function postCompute(
   env: Env,
   endpointPath: string,
   shardKey: string,
@@ -220,7 +167,7 @@ async function postCompute(
     }
     const secret = resolveComputeSecret(env);
     if (secret === null) {
-      throw PortBridgeError.unauthorized(
+      throw PortBridgeError.unavailable(
         externalUrl !== null
           ? "PRUSIK_COMPUTE_SECRET must be configured when PRUSIK_COMPUTE_OFFLOAD_URL is set"
           : "PRUSIK_COMPUTE_SECRET must be configured when COMPUTE_CONTAINER is bound",
@@ -264,39 +211,18 @@ async function postCompute(
 }
 
 /**
- * Unified `HostBridge.computeRpc(method, payloadJson)` router supporting both:
- * - External HTTP compute offload (`PRUSIK_COMPUTE_OFFLOAD_URL` + `PRUSIK_COMPUTE_SECRET` Bearer,
- *   enabling CF Free $0/mo + Google Cloud Run / AWS Lambda / self-hosted `prusik compute`), and
- * - Cloudflare Containers (`COMPUTE_CONTAINER` Durable Object binding, scale-to-zero).
- *
- * Returns a JSON-encoded `RpcEnvelope<T>` matching `crates/prusik-wasm/src/adapters/runtime.rs`.
+ * `HostBridge.computeRpc(endpointPath, shardKey, payloadJson)` transport:
+ * returns the raw JSON response string directly on 2xx (zero JS parse/stringify
+ * round-trip) and rejects with a typed `PortBridgeError` on failure so
+ * `JsHostBridge` decodes it directly into `PortError`.
  */
 export async function handleComputeRpc(
   env: Env,
-  method: string,
+  endpointPath: string,
+  shardKey: string,
   payloadJson: string,
 ): Promise<string> {
-  const endpointPath = COMPUTE_ENDPOINTS[method];
-  if (!endpointPath) {
-    return errJson(PortBridgeError.unsupported(`unknown computeRpc method: ${method}`));
-  }
-
-  let shardKey = "default";
   try {
-    try {
-      const parsedPayload = JSON.parse(payloadJson) as {
-        repo_did?: string;
-        dest_repo_did?: string;
-        source_repo_did?: string;
-      };
-      shardKey =
-        parsedPayload.repo_did ??
-        parsedPayload.dest_repo_did ??
-        parsedPayload.source_repo_did ??
-        "default";
-    } catch {
-      // Fall back to default shard; compute endpoint validates full payload.
-    }
     const resp = await postCompute(
       env,
       endpointPath,
@@ -311,93 +237,28 @@ export async function handleComputeRpc(
       console.error(
         JSON.stringify({
           event: "compute_rpc_http_error",
-          method,
+          endpoint: endpointPath,
           shard: shardKey,
           status: resp.status,
           code: mapped.code,
           error: mapped.message,
         }),
       );
-      return errJson(mapped);
+      throw mapped;
     }
 
-    const bodyText = TEXT_DECODER.decode(bodyBytes);
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(bodyText);
-    } catch (err) {
-      const message = `invalid compute response JSON: ${err instanceof Error ? err.message : String(err)}`;
+    return TEXT_DECODER.decode(bodyBytes);
+  } catch (err) {
+    if (!(err instanceof PortBridgeError)) {
       console.error(
         JSON.stringify({
           event: "compute_rpc_error",
-          method,
+          endpoint: endpointPath,
           shard: shardKey,
-          error: message,
+          error: err instanceof Error ? err.message : String(err),
         }),
       );
-      return errJson(new Error(message));
     }
-    return okJson(parsed);
-  } catch (err) {
-    console.error(
-      JSON.stringify({
-        event: "compute_rpc_error",
-        method,
-        shard: shardKey,
-        error: err instanceof Error ? err.message : String(err),
-      }),
-    );
-    return errJson(err);
+    throw err;
   }
-}
-
-/**
- * Streams an incoming `git-receive-pack` body to the stateless compute endpoint
- * `POST /_internal/compute/receive-pack` on `PRUSIK_COMPUTE_OFFLOAD_URL` (requiring
- * `PRUSIK_COMPUTE_SECRET` Bearer auth + SSRF guard) or `COMPUTE_CONTAINER`
- * sharded deterministically across the bounded `compute-pool-<0..poolSize-1>` pool.
- */
-export async function dispatchStreamingReceivePack(
-  env: Env,
-  plan: StreamingReceivePackPlanDto,
-  bodyStream: ReadableStream<Uint8Array> | null,
-  contentEncoding: string | null,
-): Promise<Response> {
-  return postCompute(
-    env,
-    STREAMING_RECEIVE_PACK_ENDPOINT,
-    plan.repo_did,
-    buildComputeGitHeaders("application/x-git-receive-pack-request", plan, contentEncoding),
-    bodyStream ?? new Uint8Array(0),
-  );
-}
-
-/**
- * Dispatches a deferred streaming `git-upload-pack` or archive request to
- * stateless compute offload (`/_internal/compute/upload-pack` or
- * `/_internal/compute/archive`) and returns the raw upstream `Response` for
- * direct body streaming back to the caller.
- */
-export async function dispatchComputeStream(
-  env: Env,
-  spec: ComputeStreamSpecDto,
-): Promise<Response> {
-  if (spec.kind === "upload_pack") {
-    return postCompute(
-      env,
-      COMPUTE_UPLOAD_PACK_ENDPOINT,
-      spec.repo_did,
-      buildComputeGitHeaders("application/x-git-upload-pack-request", spec),
-      Uint8Array.fromBase64(spec.request_body_b64),
-    );
-  }
-
-  const { kind: _kind, ...archivePayload } = spec;
-  return postCompute(
-    env,
-    COMPUTE_ARCHIVE_ENDPOINT,
-    spec.repo_did,
-    new Headers({ "Content-Type": "application/json" }),
-    JSON.stringify(archivePayload),
-  );
 }
