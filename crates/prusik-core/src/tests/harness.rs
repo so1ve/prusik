@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use base64::Engine;
 use bytes::Bytes;
 use http::{StatusCode, header};
-use prusik_atproto::{K256Signer, mint_service_jwt};
+use prusik_atproto::{K256Signer, KeyCodec, PublicKey, mint_service_jwt, parse_service_jwt};
 use prusik_atrepo::decode_frame;
 use prusik_ports::{
     BlobListPage, Clock, CommitGraphPage, CommitGraphQuery, CommitRow, CompactionSwapTx,
@@ -780,6 +780,59 @@ impl Harness {
             }))
             .unwrap(),
         );
+    }
+
+    pub(super) fn register_spindle(&self, did: &str, signer: &K256Signer, endpoint: Option<&str>) {
+        let services = match endpoint {
+            Some(url) => json!([{
+                "id": "#tangled_spindle",
+                "type": "TangledSpindle",
+                "serviceEndpoint": url,
+            }]),
+            None => json!([]),
+        };
+        self.http.register_did_doc(
+            did,
+            serde_json::to_vec(&json!({
+                "id": did,
+                "verificationMethod": [{
+                    "id": format!("{did}#atproto"),
+                    "type": "Multikey",
+                    "controller": did,
+                    "publicKeyMultibase": signer.multikey(),
+                }],
+                "service": services,
+            }))
+            .unwrap(),
+        );
+    }
+
+    pub(super) fn verify_knot_jwt(
+        &self,
+        auth_header: &str,
+        expected_aud: &str,
+        expected_lxm: &str,
+    ) {
+        let token = auth_header
+            .strip_prefix("Bearer ")
+            .expect("expected Bearer Authorization header");
+        let parsed = parse_service_jwt(token).expect("valid Knot Service JWT");
+        assert_eq!(parsed.claims.iss.as_str(), self.service.knot_id.as_str());
+        assert_eq!(parsed.claims.aud_raw, expected_aud);
+        parsed
+            .check_claims(
+                &[expected_aud],
+                &[expected_lxm],
+                self.clock.now_unix_seconds(),
+            )
+            .expect("Knot Service JWT claims valid");
+        let pubkey = PublicKey {
+            codec: KeyCodec::Secp256k1,
+            bytes: prusik_ports::Signer::public_key_compressed(self.knot_signer.as_ref()).to_vec(),
+        };
+        parsed
+            .verify_signature(&pubkey)
+            .expect("Knot Service JWT signature must verify against knot signing key");
     }
 
     pub(super) fn compute_context(&self) -> ComputeContext {

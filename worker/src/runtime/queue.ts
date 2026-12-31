@@ -82,8 +82,9 @@ function isValidNotifyMessage(body: unknown): body is SpaceNotifyQueueMessage {
 }
 
 /**
- * Optional Cloudflare Queue consumer for asynchronous private-repo notify
- * webhook retries (`notifyWrite`, `notifyLeaseChanged`, `notifySpaceDeleted`).
+ * Optional Cloudflare Queue consumer for asynchronous notify webhook retries
+ * (`notifyWrite`, `notifyLeaseChanged`, `notifySpaceDeleted`, and Spindle
+ * `org.tangled.event.notifyEvent`).
  *
  * Mints a fresh 60-second Service JWT on every delivery attempt so retries
  * never fail with expired tokens or replayed `jti`s, validates outbound URLs

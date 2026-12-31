@@ -1767,3 +1767,584 @@ fn lease_version_monotonicity_across_repos_skewed_isolates_throttle_and_deletes(
         );
     });
 }
+
+#[test]
+fn go_public_erases_indexer_records_notifies_indexers_and_onboards_without_rev_collision() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use prusik_atrepo::{decode_car, decode_frame, read_tree};
+    use prusik_ports::ListRecordsQuery;
+    use prusik_social::{indexer_allow_collection, indexer_blocks_collection};
+    use prusik_types::Visibility;
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct CommitDataRoot {
+        data: cid::Cid,
+    }
+
+    #[derive(Deserialize)]
+    struct SyncFrameBlocks {
+        blocks: Bytes,
+    }
+
+    block_on(async {
+        let mirror_did = ServiceDid::new("did:web:mirror.example.com").unwrap();
+        let mirror_acc = AccountDid::from(&mirror_did);
+        let mirror_signer = K256Signer::from_slice(&[84u8; 32]).unwrap();
+
+        let extra_did = ServiceDid::new("did:web:extra-pub.example.com").unwrap();
+        let extra_acc = AccountDid::from(&extra_did);
+        let extra_signer = K256Signer::from_slice(&[85u8; 32]).unwrap();
+
+        let h = Harness::with_config(|cfg| {
+            cfg.trusted_indexers = vec![mirror_did.clone()];
+        });
+        h.register_indexer(mirror_did.as_str(), &mirror_signer, true);
+        h.register_indexer(extra_did.as_str(), &extra_signer, true);
+
+        let lease_notices = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let ln_clone = Arc::clone(&lease_notices);
+        h.http.set_handler(move |req| {
+            if req.url.path() == "/xrpc/org.tangled.space.confirmNotify" {
+                let body: Value = serde_json::from_slice(req.body.as_ref().unwrap()).unwrap();
+                return Some(Ok(prusik_testutil::ok_json_response(
+                    &json!({ "challenge": body["challenge"] }),
+                )));
+            }
+            if req.url.path() == "/xrpc/org.tangled.knot.notifyLeaseChanged" {
+                ln_clone.lock().unwrap().push((
+                    req.url.host_str().unwrap_or("").to_owned(),
+                    serde_json::from_slice(req.body.as_ref().unwrap()).unwrap(),
+                ));
+                return Some(Ok(prusik_testutil::ok_bytes_response(&b"{}"[..])));
+            }
+            if req.url.path() == "/xrpc/org.tangled.space.notifyWrite" {
+                return Some(Ok(prusik_testutil::ok_bytes_response(&b"{}"[..])));
+            }
+            None
+        });
+
+        let knot_id = h.service.knot_id.as_str().to_owned();
+        let priv_did_str = h.create_repo("going-public", true, "gp-cr").await;
+        let priv_did = RepoDid::new(&priv_did_str).unwrap();
+
+        // Add an explicit allow record for extra_did so both mirror_did and
+        // extra_did are listed indexers, then register notify endpoints for
+        // both.
+        assert_eq!(
+            h.post_xrpc_authed(
+                "com.atproto.repo.createRecord",
+                &json!({
+                    "repo": priv_did_str,
+                    "collection": "org.tangled.space.indexer.allow",
+                    "rkey": extra_did.as_str(),
+                    "record": {
+                        "$type": "org.tangled.space.indexer.allow",
+                        "lxm": ["com.atproto.sync.getRepo", "org.tangled.space.listSpaces"],
+                    }
+                }),
+                &h.alice_signer,
+                &h.alice,
+                &priv_did_str,
+                "gp-allow-extra",
+            )
+            .await
+            .status,
+            StatusCode::OK
+        );
+
+        let notify_token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([21u8; 24]);
+        for (idx, (host, signer, acc)) in [
+            ("mirror.example.com", &mirror_signer, &mirror_acc),
+            ("extra-pub.example.com", &extra_signer, &extra_acc),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                h.post_xrpc_authed(
+                    "org.tangled.space.registerNotify",
+                    &json!({
+                        "endpoint": format!("https://{host}"),
+                        "token": notify_token,
+                    }),
+                    signer,
+                    acc,
+                    &knot_id,
+                    &format!("gp-rn-{idx}"),
+                )
+                .await
+                .status,
+                StatusCode::OK
+            );
+        }
+
+        // Grant an active lease ONLY to mirror_did (extra_did stays unleased
+        // with an indexer.allow record).
+        assert_eq!(
+            h.post_xrpc_authed(
+                "org.tangled.space.refreshLease",
+                &json!({ "repo": priv_did_str, "indexer": mirror_did.as_str() }),
+                &h.alice_signer,
+                &h.alice,
+                &priv_did_str,
+                "gp-rl-mirror",
+            )
+            .await
+            .status,
+            StatusCode::OK
+        );
+        let prev_lease_ver = h.meta.list_leases(&priv_did).await.unwrap()[0].lease_version;
+
+        // Create multiple private commits WITHOUT advancing the clock so the
+        // repository's head rev is ahead of wall-clock `now`.
+        for i in 0..3 {
+            assert_eq!(
+                h.post_xrpc_authed(
+                    "com.atproto.repo.createRecord",
+                    &json!({
+                        "repo": priv_did_str,
+                        "collection": "org.tangled.track.ticket",
+                        "record": {
+                            "$type": "org.tangled.track.ticket",
+                            "title": format!("Private ticket {i}"),
+                        }
+                    }),
+                    &h.alice_signer,
+                    &h.alice,
+                    &priv_did_str,
+                    &format!("gp-ticket-{i}"),
+                )
+                .await
+                .status,
+                StatusCode::OK
+            );
+        }
+        assert_eq!(h.firehose.count(), 0);
+        lease_notices.lock().unwrap().clear();
+
+        // Publish the private repository (`go_public`).
+        let manifest_rec = h
+            .meta
+            .record(
+                &priv_did,
+                &RecordCollection::new("org.tangled.repo.manifest").unwrap(),
+                &RecordRkey::self_key(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let pub_resp = h
+            .post_xrpc_authed(
+                "com.atproto.repo.putRecord",
+                &json!({
+                    "repo": priv_did_str,
+                    "collection": "org.tangled.repo.manifest",
+                    "rkey": "self",
+                    "swapRecord": manifest_rec.cid.to_string(),
+                    "record": {
+                        "$type": "org.tangled.repo.manifest",
+                        "declaration": {
+                            "$type": "org.tangled.repo.manifest#declaration",
+                            "owner": h.alice.as_str(),
+                            "name": "going-public",
+                        },
+                        "contributionPolicy": "anyone",
+                        "visibility": "public",
+                    }
+                }),
+                &h.alice_signer,
+                &h.alice,
+                &priv_did_str,
+                "gp-go-public",
+            )
+            .await;
+        assert_eq!(pub_resp.status, StatusCode::OK, "body: {:?}", pub_resp.body);
+        assert_eq!(
+            h.registry
+                .get_repo(&priv_did)
+                .await
+                .unwrap()
+                .unwrap()
+                .visibility,
+            Visibility::Public
+        );
+
+        // 1. All org.tangled.space.indexer.{allow,blocks} records are erased.
+        let remaining_allows = h
+            .meta
+            .list_records(
+                &priv_did,
+                ListRecordsQuery {
+                    collection: indexer_allow_collection(),
+                    limit: 100,
+                    cursor: None,
+                    reverse: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(remaining_allows.is_empty());
+        assert!(
+            h.meta
+                .record(
+                    &priv_did,
+                    &indexer_blocks_collection(),
+                    &RecordRkey::self_key(),
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. Public MST exported via sync.getRepo contains zero indexer
+        //    records.
+        let car_resp = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/com.atproto.sync.getRepo")
+                    .with_query(format!("did={priv_did_str}")),
+            )
+            .await;
+        assert_eq!(car_resp.status, StatusCode::OK);
+        let decoded_car = decode_car(body_bytes(&car_resp)).unwrap();
+        let blocks_map: BTreeMap<cid::Cid, Vec<u8>> = decoded_car.blocks.into_iter().collect();
+        let commit_bytes = blocks_map.get(&decoded_car.roots[0]).unwrap();
+        let commit_root: CommitDataRoot = serde_ipld_dagcbor::from_slice(commit_bytes).unwrap();
+        let tree_entries = read_tree(commit_root.data, &blocks_map).unwrap();
+        assert!(
+            !tree_entries
+                .keys()
+                .any(|k| k.starts_with("org.tangled.space.indexer.")),
+            "public MST leaked private indexer records: {:?}",
+            tree_entries.keys().collect::<Vec<_>>()
+        );
+        assert!(tree_entries.contains_key("org.tangled.repo.manifest/self"));
+
+        // 3. Clean onboarding firehose frames without (repo, rev) collision,
+        //    and #sync CAR also omits all indexer governance records.
+        assert_eq!(
+            h.firehose.event_types(),
+            vec!["#identity", "#account", "#commit", "#sync"]
+        );
+        let frames = h.firehose.frames.lock().unwrap().clone();
+        assert_eq!(frames.len(), 4);
+        let unique_revs: BTreeSet<Tid> = frames.iter().map(|f| f.rev).collect();
+        assert_eq!(
+            unique_revs.len(),
+            4,
+            "all 4 onboarding frames must have distinct revs"
+        );
+        let sync_frame_bytes = &frames[3].bytes;
+        assert_eq!(
+            decode_frame(sync_frame_bytes)
+                .unwrap()
+                .event_type
+                .as_deref(),
+            Some("#sync")
+        );
+        let mut de = serde_ipld_dagcbor::de::Deserializer::from_slice(sync_frame_bytes);
+        let _hdr = serde::de::IgnoredAny::deserialize(&mut de).unwrap();
+        let sync_body = SyncFrameBlocks::deserialize(&mut de).unwrap();
+        let sync_car = decode_car(&sync_body.blocks).unwrap();
+        let sync_map: BTreeMap<cid::Cid, Vec<u8>> = sync_car.blocks.into_iter().collect();
+        let sync_commit: CommitDataRoot =
+            serde_ipld_dagcbor::from_slice(sync_map.get(&sync_car.roots[0]).unwrap()).unwrap();
+        let sync_entries = read_tree(sync_commit.data, &sync_map).unwrap();
+        assert!(
+            !sync_entries
+                .keys()
+                .any(|k| k.starts_with("org.tangled.space.indexer.")),
+            "#sync CAR leaked private indexer records: {:?}",
+            sync_entries.keys().collect::<Vec<_>>()
+        );
+
+        // 4. Both actively leased mirror_did and erased indexer.allow extra_did
+        //    received notifyLeaseChanged with version > prev_lease_ver.
+        let notices = lease_notices.lock().unwrap();
+        let notified_hosts: BTreeSet<&str> = notices.iter().map(|(h, _)| h.as_str()).collect();
+        assert_eq!(
+            notified_hosts,
+            BTreeSet::from(["mirror.example.com", "extra-pub.example.com"])
+        );
+        for (_, body) in notices.iter() {
+            assert_eq!(body["spaces"], json!([priv_did_str]));
+            assert!(body["version"].as_u64().unwrap() > prev_lease_ver);
+        }
+    });
+}
+
+#[test]
+fn private_indexer_allow_and_blocks_mutations_push_notify_lease_changed() {
+    use std::collections::BTreeSet;
+
+    block_on(async {
+        let mirror_did = ServiceDid::new("did:web:mirror-pol.example.com").unwrap();
+        let mirror_acc = AccountDid::from(&mirror_did);
+        let mirror_signer = K256Signer::from_slice(&[86u8; 32]).unwrap();
+
+        let extra_did = ServiceDid::new("did:web:extra-pol.example.com").unwrap();
+        let extra_acc = AccountDid::from(&extra_did);
+        let extra_signer = K256Signer::from_slice(&[87u8; 32]).unwrap();
+
+        let h = Harness::with_config(|cfg| {
+            cfg.trusted_indexers = vec![mirror_did.clone()];
+        });
+        h.register_indexer(mirror_did.as_str(), &mirror_signer, true);
+        h.register_indexer(extra_did.as_str(), &extra_signer, true);
+
+        let lease_notices = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let ln_clone = Arc::clone(&lease_notices);
+        h.http.set_handler(move |req| {
+            if req.url.path() == "/xrpc/org.tangled.space.confirmNotify" {
+                let body: Value = serde_json::from_slice(req.body.as_ref().unwrap()).unwrap();
+                return Some(Ok(prusik_testutil::ok_json_response(
+                    &json!({ "challenge": body["challenge"] }),
+                )));
+            }
+            if req.url.path() == "/xrpc/org.tangled.knot.notifyLeaseChanged" {
+                ln_clone.lock().unwrap().push((
+                    req.url.host_str().unwrap_or("").to_owned(),
+                    serde_json::from_slice(req.body.as_ref().unwrap()).unwrap(),
+                ));
+                return Some(Ok(prusik_testutil::ok_bytes_response(&b"{}"[..])));
+            }
+            if req.url.path() == "/xrpc/org.tangled.space.notifyWrite" {
+                return Some(Ok(prusik_testutil::ok_bytes_response(&b"{}"[..])));
+            }
+            None
+        });
+
+        let knot_id = h.service.knot_id.as_str().to_owned();
+        let priv_did_str = h.create_repo("policy-notify", true, "pn-cr").await;
+        let priv_did = RepoDid::new(&priv_did_str).unwrap();
+
+        // Allow extra_did on a separate helper private repo so it is a listed
+        // indexer and can register its notify endpoint before mutating
+        // priv_did.
+        let helper_priv = h.create_repo("policy-helper", true, "pn-cr-helper").await;
+        assert_eq!(
+            h.post_xrpc_authed(
+                "com.atproto.repo.createRecord",
+                &json!({
+                    "repo": helper_priv,
+                    "collection": "org.tangled.space.indexer.allow",
+                    "rkey": extra_did.as_str(),
+                    "record": {
+                        "$type": "org.tangled.space.indexer.allow",
+                        "lxm": ["com.atproto.sync.getRepo"],
+                    }
+                }),
+                &h.alice_signer,
+                &h.alice,
+                &helper_priv,
+                "pn-helper-allow",
+            )
+            .await
+            .status,
+            StatusCode::OK
+        );
+
+        let notify_token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([29u8; 24]);
+        for (idx, (host, signer, acc)) in [
+            ("mirror-pol.example.com", &mirror_signer, &mirror_acc),
+            ("extra-pol.example.com", &extra_signer, &extra_acc),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                h.post_xrpc_authed(
+                    "org.tangled.space.registerNotify",
+                    &json!({
+                        "endpoint": format!("https://{host}"),
+                        "token": notify_token,
+                    }),
+                    signer,
+                    acc,
+                    &knot_id,
+                    &format!("pn-rn-{idx}"),
+                )
+                .await
+                .status,
+                StatusCode::OK
+            );
+        }
+
+        // Grant lease to mirror_did on priv_did.
+        assert_eq!(
+            h.post_xrpc_authed(
+                "org.tangled.space.refreshLease",
+                &json!({ "repo": priv_did_str, "indexer": mirror_did.as_str() }),
+                &h.alice_signer,
+                &h.alice,
+                &priv_did_str,
+                "pn-rl",
+            )
+            .await
+            .status,
+            StatusCode::OK
+        );
+        let mut last_ver = h.meta.list_leases(&priv_did).await.unwrap()[0].lease_version;
+
+        // 1. Creating indexer.allow/<extra_did> pushes notifyLeaseChanged to
+        //    both extra_did (rkey) and mirror_did (active lease).
+        lease_notices.lock().unwrap().clear();
+        let allow_create = h
+            .post_xrpc_authed(
+                "com.atproto.repo.createRecord",
+                &json!({
+                    "repo": priv_did_str,
+                    "collection": "org.tangled.space.indexer.allow",
+                    "rkey": extra_did.as_str(),
+                    "record": {
+                        "$type": "org.tangled.space.indexer.allow",
+                        "lxm": ["com.atproto.sync.getRepo", "org.tangled.space.listSpaces"],
+                    }
+                }),
+                &h.alice_signer,
+                &h.alice,
+                &priv_did_str,
+                "pn-allow-cr",
+            )
+            .await;
+        assert_eq!(allow_create.status, StatusCode::OK);
+        let allow_cid = json_body(&allow_create)["cid"].as_str().unwrap().to_owned();
+        {
+            let notices = lease_notices.lock().unwrap();
+            let hosts: BTreeSet<&str> = notices.iter().map(|(h, _)| h.as_str()).collect();
+            assert_eq!(
+                hosts,
+                BTreeSet::from(["mirror-pol.example.com", "extra-pol.example.com"])
+            );
+            let v = notices[0].1["version"].as_u64().unwrap();
+            assert!(v > last_ver);
+            last_ver = v;
+        }
+
+        // 2. Updating indexer.allow/<extra_did> via putRecord pushes
+        //    notifyLeaseChanged to extra_did and mirror_did.
+        lease_notices.lock().unwrap().clear();
+        assert_eq!(
+            h.post_xrpc_authed(
+                "com.atproto.repo.putRecord",
+                &json!({
+                    "repo": priv_did_str,
+                    "collection": "org.tangled.space.indexer.allow",
+                    "rkey": extra_did.as_str(),
+                    "swapRecord": allow_cid,
+                    "record": {
+                        "$type": "org.tangled.space.indexer.allow",
+                        "lxm": [
+                            "com.atproto.sync.getRepo",
+                            "org.tangled.space.listSpaces",
+                            "org.tangled.space.listRepoOps"
+                        ],
+                        "ttl": 172_800,
+                    }
+                }),
+                &h.alice_signer,
+                &h.alice,
+                &priv_did_str,
+                "pn-allow-put",
+            )
+            .await
+            .status,
+            StatusCode::OK
+        );
+        {
+            let notices = lease_notices.lock().unwrap();
+            let hosts: BTreeSet<&str> = notices.iter().map(|(h, _)| h.as_str()).collect();
+            assert_eq!(
+                hosts,
+                BTreeSet::from(["mirror-pol.example.com", "extra-pol.example.com"])
+            );
+            let v = notices[0].1["version"].as_u64().unwrap();
+            assert!(v > last_ver);
+            last_ver = v;
+        }
+
+        // 3. Updating indexer.blocks/self to block extra_did pushes
+        //    notifyLeaseChanged to mirror_did and newly blocked extra_did.
+        let blocks_rec = h
+            .meta
+            .record(
+                &priv_did,
+                &prusik_social::indexer_blocks_collection(),
+                &RecordRkey::self_key(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        lease_notices.lock().unwrap().clear();
+        let block_put = h
+            .post_xrpc_authed(
+                "com.atproto.repo.putRecord",
+                &json!({
+                    "repo": priv_did_str,
+                    "collection": "org.tangled.space.indexer.blocks",
+                    "rkey": "self",
+                    "swapRecord": blocks_rec.cid.to_string(),
+                    "record": {
+                        "$type": "org.tangled.space.indexer.blocks",
+                        "indexers": [extra_did.as_str()],
+                    }
+                }),
+                &h.alice_signer,
+                &h.alice,
+                &priv_did_str,
+                "pn-block-add",
+            )
+            .await;
+        assert_eq!(block_put.status, StatusCode::OK);
+        let blocks_cid2 = json_body(&block_put)["cid"].as_str().unwrap().to_owned();
+        {
+            let notices = lease_notices.lock().unwrap();
+            let hosts: BTreeSet<&str> = notices.iter().map(|(h, _)| h.as_str()).collect();
+            assert_eq!(
+                hosts,
+                BTreeSet::from(["mirror-pol.example.com", "extra-pol.example.com"])
+            );
+            let v = notices[0].1["version"].as_u64().unwrap();
+            assert!(v > last_ver);
+            last_ver = v;
+        }
+
+        // 4. Removing extra_did from indexer.blocks/self pushes
+        //    notifyLeaseChanged to previously blocked extra_did and mirror_did.
+        lease_notices.lock().unwrap().clear();
+        assert_eq!(
+            h.post_xrpc_authed(
+                "com.atproto.repo.putRecord",
+                &json!({
+                    "repo": priv_did_str,
+                    "collection": "org.tangled.space.indexer.blocks",
+                    "rkey": "self",
+                    "swapRecord": blocks_cid2,
+                    "record": {
+                        "$type": "org.tangled.space.indexer.blocks",
+                        "indexers": [],
+                    }
+                }),
+                &h.alice_signer,
+                &h.alice,
+                &priv_did_str,
+                "pn-block-clear",
+            )
+            .await
+            .status,
+            StatusCode::OK
+        );
+        {
+            let notices = lease_notices.lock().unwrap();
+            let hosts: BTreeSet<&str> = notices.iter().map(|(h, _)| h.as_str()).collect();
+            assert_eq!(
+                hosts,
+                BTreeSet::from(["mirror-pol.example.com", "extra-pol.example.com"])
+            );
+            let v = notices[0].1["version"].as_u64().unwrap();
+            assert!(v > last_ver);
+        }
+    });
+}

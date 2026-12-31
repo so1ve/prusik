@@ -125,6 +125,12 @@ impl KnotService {
         transport::handle_ssh_transfer(self, actor, req).await
     }
 
+    /// Notifies configured ATProto relay crawlers best-effort via
+    /// `com.atproto.sync.requestCrawl`.
+    pub async fn notify_crawlers(&self) {
+        store::commit::notify_crawlers_best_effort(self).await;
+    }
+
     /// Constructs a portable [`XrpcClient`] bound to this knot's [`HttpClient`]
     /// and targeting `base_url`.
     pub fn xrpc(&self, base_url: Url) -> Result<XrpcClient<'_>, XrpcError> {

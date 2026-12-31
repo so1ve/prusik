@@ -168,8 +168,9 @@ fn receive_pack_report_response(
     unpack_result: Result<(), &str>,
     statuses: &[RefStatus],
     caps: &ReceivePackCaps,
+    progress_messages: &[String],
 ) -> CoreResponse {
-    let report = format_receive_pack_report(unpack_result, statuses, caps, &[]);
+    let report = format_receive_pack_report(unpack_result, statuses, caps, progress_messages);
     let mut resp = CoreResponse::bytes(
         StatusCode::OK,
         "application/x-git-receive-pack-result",
@@ -220,16 +221,22 @@ fn check_receive_pack_preconditions(
             Err(err_msg),
             &fail_statuses,
             caps,
+            &[],
         ));
     }
 
     if caps.atomic && had_rejected_command {
         let atomic_statuses = mark_ok_statuses_ng(statuses, "atomic push failed");
-        return Err(receive_pack_report_response(Ok(()), &atomic_statuses, caps));
+        return Err(receive_pack_report_response(
+            Ok(()),
+            &atomic_statuses,
+            caps,
+            &[],
+        ));
     }
 
     if valid_updates_empty {
-        return Err(receive_pack_report_response(Ok(()), &statuses, caps));
+        return Err(receive_pack_report_response(Ok(()), &statuses, caps, &[]));
     }
 
     Ok(statuses)
@@ -263,6 +270,7 @@ async fn verify_required_targets_exist(
             Err("missing object"),
             &fail_statuses,
             caps,
+            &[],
         ))
     }
 }
@@ -516,7 +524,12 @@ async fn finish_receive_pack_commit(
     {
         if err.status() == StatusCode::CONFLICT {
             let fail_statuses = mark_ok_statuses_ng(push.statuses, err.message());
-            return Err(receive_pack_report_response(Ok(()), &fail_statuses, caps));
+            return Err(receive_pack_report_response(
+                Ok(()),
+                &fail_statuses,
+                caps,
+                &[],
+            ));
         }
 
         return Err(CoreResponse::wire_error(&err));
@@ -556,7 +569,21 @@ async fn finish_receive_pack_commit(
     )
     .await;
 
-    Ok(receive_pack_report_response(Ok(()), &push.statuses, caps))
+    let spindle_messages = spaces::notify_spindle_push_best_effort(
+        svc,
+        &target.repo,
+        pusher,
+        &push.ref_updates,
+        push_options,
+    )
+    .await;
+
+    Ok(receive_pack_report_response(
+        Ok(()),
+        &push.statuses,
+        caps,
+        &spindle_messages,
+    ))
 }
 
 async fn try_passthrough_upload_pack(
@@ -891,6 +918,7 @@ pub(super) async fn handle_git_receive_pack(
                                 Err("pack storage error"),
                                 &fail_statuses,
                                 &parsed.caps,
+                                &[],
                             );
                         }
                         (None, Some((pack_id.clone(), key)))
@@ -916,7 +944,7 @@ pub(super) async fn handle_git_receive_pack(
             Err(err) => {
                 let msg = err.to_string();
                 let fail_statuses = mark_ok_statuses_ng(statuses, "unpack failed");
-                return receive_pack_report_response(Err(&msg), &fail_statuses, &parsed.caps);
+                return receive_pack_report_response(Err(&msg), &fail_statuses, &parsed.caps, &[]);
             }
         }
     } else {

@@ -9,6 +9,7 @@ mod imports;
 mod pds;
 mod social;
 mod space;
+mod spindle;
 mod ssh_gateway;
 mod staged_index;
 
@@ -434,6 +435,80 @@ fn list_records_paginates_with_returned_cursor_in_desc_and_asc_order() {
             .await;
         assert_eq!(extract_rkeys(&asc2), vec![minted[2].clone()]);
         assert!(json_body(&asc2).get("cursor").is_none());
+    });
+}
+
+#[test]
+fn describe_knot_capabilities_gate_knot_foster_on_admin_secret_and_omit_keepcommit() {
+    block_on(async {
+        let expected_defaults = vec![
+            "tangled1.0",
+            "knot-acl",
+            "repo-did-input",
+            "atproto-firehose",
+            "knot-repo-token-mint",
+            "knot-link",
+            "knot-social-writes",
+            "tfm",
+            "knot-private-repos",
+            "knot-repo-write-tokens",
+        ];
+
+        // Without admin_secret: exact 10 defaults, no knot-foster, no
+        // knot-keepcommit.
+        let h_no_secret = Harness::new();
+        let resp = h_no_secret
+            .service
+            .handle_http(CoreRequest::get("/xrpc/org.tangled.knot.describeKnot"))
+            .await;
+        assert_eq!(resp.status, StatusCode::OK);
+        let caps_no_secret: Vec<String> = json_body(&resp)["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(caps_no_secret, expected_defaults);
+        assert!(!caps_no_secret.iter().any(|c| c == "knot-foster"));
+        assert!(!caps_no_secret.iter().any(|c| c == "knot-keepcommit"));
+
+        // With whitespace-only admin_secret: still exact 10 defaults.
+        let h_blank_secret = Harness::with_config(|cfg| {
+            cfg.admin_secret = Some("   ".to_owned());
+        });
+        let resp_blank = h_blank_secret
+            .service
+            .handle_http(CoreRequest::get("/xrpc/org.tangled.knot.describeKnot"))
+            .await;
+        assert_eq!(resp_blank.status, StatusCode::OK);
+        let caps_blank: Vec<String> = json_body(&resp_blank)["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(caps_blank, expected_defaults);
+
+        // With admin_secret: exact 11 including knot-foster, still no
+        // knot-keepcommit.
+        let h_foster = Harness::with_config(|cfg| {
+            cfg.admin_secret = Some("foster-secret".to_owned());
+        });
+        let resp_foster = h_foster
+            .service
+            .handle_http(CoreRequest::get("/xrpc/org.tangled.knot.describeKnot"))
+            .await;
+        assert_eq!(resp_foster.status, StatusCode::OK);
+        let caps_foster: Vec<String> = json_body(&resp_foster)["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        let mut expected_with_foster = expected_defaults;
+        expected_with_foster.push("knot-foster");
+        assert_eq!(caps_foster, expected_with_foster);
+        assert!(!caps_foster.iter().any(|c| c == "knot-keepcommit"));
     });
 }
 

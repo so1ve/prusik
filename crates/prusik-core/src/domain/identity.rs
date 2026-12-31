@@ -71,10 +71,19 @@ pub(crate) async fn health(svc: &KnotService) -> Result<HealthOut, String> {
 /// Builds the knot metadata response for
 /// `GET /xrpc/org.tangled.knot.describeKnot`.
 pub(crate) fn describe_knot(svc: &KnotService) -> DescribeKnotOut {
+    let mut capabilities = Capability::knot_defaults();
+    if svc
+        .config
+        .admin_secret
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        capabilities.push(Capability::KnotFoster);
+    }
     DescribeKnotOut {
         did: svc.knot_id.clone(),
         version: format!("v{KNOT_VERSION}"),
-        capabilities: Capability::knot_defaults()
+        capabilities: capabilities
             .into_iter()
             .map(|c| c.token().to_owned())
             .collect(),

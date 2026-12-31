@@ -394,7 +394,7 @@ pub async fn deliver_public_commit(
     }
     if onboarding {
         let time = svc.now_rfc3339();
-        let id_rev = svc.next_tid();
+        let id_rev = svc.next_tid_after(Some(notify.rev));
         deliver_public_frame_best_effort(
             svc,
             repo,
@@ -403,7 +403,7 @@ pub async fn deliver_public_commit(
             identity_frame(0, repo.as_str(), &time),
         )
         .await;
-        let acc_rev = svc.next_tid();
+        let acc_rev = svc.next_tid_after(Some(id_rev));
         deliver_public_frame_best_effort(
             svc,
             repo,
@@ -413,7 +413,7 @@ pub async fn deliver_public_commit(
         )
         .await;
         try_deliver_public_outbox(svc, &notify.outbox).await;
-        let sync_rev = svc.next_tid();
+        let sync_rev = svc.next_tid_after(Some(acc_rev));
         deliver_public_frame_best_effort(
             svc,
             repo,

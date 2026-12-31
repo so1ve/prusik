@@ -14,6 +14,7 @@ use prusik_types::{
     Visibility, WireError,
 };
 use serde::Deserialize;
+use url::Url;
 
 use super::jwt::masked_not_found;
 use crate::KnotService;
@@ -104,6 +105,46 @@ pub async fn repo_spindle(svc: &KnotService, repo: &RepoDid) -> CoreResult<Optio
         return Ok(None);
     };
     Ok(manifest.spindle.filter(|s| !s.is_empty()))
+}
+
+/// Reads the repository's configured spindle DID from `manifest/self`,
+/// stripping any optional `#fragment` and ignoring malformed strings as
+/// `None`.
+pub async fn repo_spindle_did(svc: &KnotService, repo: &RepoDid) -> CoreResult<Option<ServiceDid>> {
+    let Some(raw) = repo_spindle(svc, repo).await? else {
+        return Ok(None);
+    };
+    let did_part = raw.split('#').next().unwrap_or(raw.as_str());
+    Ok(ServiceDid::new(did_part).ok())
+}
+
+/// Resolves `spindle`'s `#tangled_spindle` service endpoint URL via
+/// [`KnotService::identities`], logging a warning on resolution failure or a
+/// missing `#tangled_spindle` service.
+pub async fn resolve_spindle_endpoint(svc: &KnotService, spindle: &ServiceDid) -> Option<Url> {
+    let account_did = AccountDid::from(spindle);
+    let identity = match svc
+        .identities
+        .resolve(svc.http.as_ref(), &account_did)
+        .await
+    {
+        Ok(identity) => identity,
+        Err(err) => {
+            tracing::warn!(
+                spindle = %spindle,
+                error = %err,
+                "failed to resolve spindle DID document"
+            );
+            return None;
+        }
+    };
+    if identity.spindle_endpoint.is_none() {
+        tracing::warn!(
+            spindle = %spindle,
+            "spindle DID document does not publish a #tangled_spindle service endpoint"
+        );
+    }
+    identity.spindle_endpoint
 }
 
 /// Reads the set of blocked indexer DIDs stored in

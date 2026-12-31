@@ -1606,3 +1606,95 @@ async fn axum_router_and_live_server_preserve_head_headers_and_content_length() 
     shutdown.cancel();
     server_task.await.unwrap();
 }
+
+#[tokio::test]
+async fn serve_notifies_configured_crawlers_on_startup_and_shuts_down_cleanly() {
+    let (crawl_tx, crawl_rx) =
+        tokio::sync::oneshot::channel::<(Option<String>, serde_json::Value)>();
+    let crawl_tx = Arc::new(std::sync::Mutex::new(Some(crawl_tx)));
+    let crawler_app = Router::new().route(
+        "/xrpc/com.atproto.sync.requestCrawl",
+        axum::routing::post({
+            let crawl_tx = Arc::clone(&crawl_tx);
+            move |headers: http::HeaderMap, axum::Json(payload): axum::Json<serde_json::Value>| {
+                let crawl_tx = Arc::clone(&crawl_tx);
+                async move {
+                    let content_type = headers
+                        .get(header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    if let Some(tx) = crawl_tx.lock().unwrap().take() {
+                        let _ = tx.send((content_type, payload));
+                    }
+                    StatusCode::OK
+                }
+            }
+        }),
+    );
+
+    let crawler_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let crawler_addr = crawler_listener.local_addr().unwrap();
+    let crawler_shutdown = CancellationToken::new();
+    let crawler_task = tokio::spawn({
+        let token = crawler_shutdown.clone();
+        async move {
+            let _ = axum::serve(crawler_listener, crawler_app)
+                .with_graceful_shutdown(token.cancelled_owned())
+                .await;
+        }
+    });
+
+    let mut config = KnotConfig::new(
+        "knot.example.test",
+        Url::parse("http://knot.example.test").unwrap(),
+    );
+    config.plc_url = "local".to_owned();
+    config.crawlers = vec![format!("http://{crawler_addr}")];
+    let http: Arc<dyn HttpClient> = Arc::new(
+        ReqwestHttpClient::new(HttpLimits {
+            block_private_addresses: false,
+            ..HttpLimits::default()
+        })
+        .unwrap(),
+    );
+    let knot = Arc::new(
+        NativeKnot::from_parts(
+            config,
+            ObjectStoreAdapter::in_memory(),
+            SqliteRepoMetaStore::in_memory(),
+            SqliteRegistryStore::in_memory().unwrap(),
+            SqliteFirehoseHub::in_memory().unwrap(),
+            http,
+            K256Signer::from_slice(&[9u8; 32]).unwrap(),
+        )
+        .unwrap(),
+    );
+
+    let knot_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let knot_shutdown = CancellationToken::new();
+    let serve_task = tokio::spawn(serve(
+        knot_listener,
+        knot,
+        knot_shutdown.clone().cancelled_owned(),
+    ));
+
+    let (content_type, payload) = tokio::time::timeout(Duration::from_secs(5), crawl_rx)
+        .await
+        .expect("timed out waiting for startup requestCrawl")
+        .unwrap();
+    assert_eq!(content_type.as_deref(), Some("application/json"));
+    assert_eq!(
+        payload,
+        serde_json::json!({ "hostname": "knot.example.test" })
+    );
+
+    knot_shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(5), serve_task)
+        .await
+        .expect("serve did not shut down cleanly")
+        .unwrap()
+        .unwrap();
+
+    crawler_shutdown.cancel();
+    crawler_task.await.unwrap();
+}

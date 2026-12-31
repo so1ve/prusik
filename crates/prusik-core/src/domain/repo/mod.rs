@@ -422,10 +422,10 @@ pub async fn delete_repo(
         .ok()
         .flatten()
         .map(|h| h.head.rev);
-    let (active_space_leases, max_lease_version) = if hosted.visibility == Visibility::Private {
+    let deletion_state = if hosted.visibility == Visibility::Private {
         spaces::snapshot_space_deletion_state(svc, &hosted.did).await
     } else {
-        (Vec::new(), 0)
+        spaces::SpaceDeletionState::default()
     };
 
     if let Err(err) = svc.registry.update_repo_storage_bytes(&hosted.did, 0).await {
@@ -463,13 +463,7 @@ pub async fn delete_repo(
     }
 
     if hosted.visibility == Visibility::Private {
-        spaces::deliver_space_deleted_notices(
-            svc,
-            &hosted.did,
-            active_space_leases,
-            max_lease_version,
-        )
-        .await;
+        spaces::deliver_space_deleted_notices(svc, &hosted.did, deletion_state).await;
     } else {
         let time = svc.now_rfc3339();
         let rev = svc.next_tid_after(prev_rev);
@@ -686,15 +680,10 @@ pub async fn delete_branch(
     )
     .await?;
 
-    commit::emit_push_event_best_effort(
-        svc,
-        &hosted.did,
-        hosted.visibility,
-        actor,
-        &[ref_update],
-        &[],
-    )
-    .await;
+    let updates = [ref_update];
+    commit::emit_push_event_best_effort(svc, &hosted.did, hosted.visibility, actor, &updates, &[])
+        .await;
+    let _ = spaces::notify_spindle_push_best_effort(svc, hosted, actor, &updates, &[]).await;
 
     Ok(EmptyObject {})
 }

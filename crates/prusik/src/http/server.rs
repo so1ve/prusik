@@ -247,9 +247,9 @@ where
     })
 }
 
-/// Serves `knot` on `listener` until `shutdown` resolves, running periodic
-/// background outbox flushing, compaction, and retired-pack GC tasks that exit
-/// cleanly on shutdown.
+/// Serves `knot` on `listener` until `shutdown` resolves, running best-effort
+/// startup crawler notification and periodic background outbox flushing,
+/// compaction, and retired-pack GC tasks that exit cleanly on shutdown.
 pub async fn serve<F>(
     listener: tokio::net::TcpListener,
     knot: Arc<NativeKnot>,
@@ -263,6 +263,17 @@ where
     let signal_task = tokio::spawn(async move {
         shutdown.await;
         signal_token.cancel();
+    });
+
+    let crawl_task = (!knot.service.config.crawlers.is_empty()).then(|| {
+        let knot = Arc::clone(&knot);
+        let token = shutdown_token.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = knot.service.notify_crawlers() => {}
+                () = token.cancelled() => {}
+            }
+        })
     });
 
     let flush_task = spawn_periodic_task(
@@ -298,6 +309,9 @@ where
 
     shutdown_token.cancel();
     signal_task.abort();
+    if let Some(t) = crawl_task {
+        let _ = t.await;
+    }
     let _ = flush_task.await;
     let _ = compact_task.await;
 

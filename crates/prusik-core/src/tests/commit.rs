@@ -212,6 +212,17 @@ fn public_onboarding_emits_ordered_frames_and_pings_crawlers_via_xrpc() {
             )]
         );
 
+        // Explicit startup/manual crawler notification delegates identically.
+        crawled.lock().unwrap().clear();
+        svc.notify_crawlers().await;
+        assert_eq!(
+            crawled.lock().unwrap().as_slice(),
+            &[(
+                "https://relay.example.com/xrpc/com.atproto.sync.requestCrawl".to_owned(),
+                json!({ "hostname": "knot.example.com" })
+            )]
+        );
+
         // Public refs push + pushEvent also emit to firehose
         let mut next_refs = RefSnapshot {
             default_branch: BranchName::new("main").unwrap(),

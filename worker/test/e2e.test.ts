@@ -1,33 +1,47 @@
-import { SELF, runInDurableObject } from "cloudflare:test";
+import {
+  SELF,
+  createExecutionContext,
+  runInDurableObject,
+  waitOnExecutionContext,
+} from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { handleNotifyQueue, type SpaceNotifyQueueMessage } from "../src/runtime/queue.js";
 import {
+  PKT_FLUSH,
   TEST_BASE,
   TEST_KNOT_DID,
   buildCommitPayload,
   buildPackfile,
+  buildSimpleCommitPack,
   buildTreePayload,
   buildV2FetchBody,
   buildV2LsRefsBody,
+  concatBytes,
   createRepo,
   createRepoAndPush,
   createTestAccount,
+  decodeJwtClaims,
   encodeGitDelta,
   extractPackFromV2Fetch,
   fetchWithEnv,
+  getHeaderValue,
   hashGitObject,
   incompressibleBytes,
   inspectCarV1,
   installMockPlc,
   nullOidHex,
+  pktLine,
   postSignedXrpc,
   pushPack,
   pushSimpleCommit,
   readPackHeader,
+  requestBodyToText,
   type TestAccount,
 } from "./helpers.js";
 
 const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
 
 describe("Cloudflare Worker + prusik-wasm E2E", () => {
   let alice: TestAccount;
@@ -76,9 +90,31 @@ describe("Cloudflare Worker + prusik-wasm E2E", () => {
       capabilities: string[];
       contact: { email: string };
     };
+    const expectedDefaultCapabilities = [
+      "tangled1.0",
+      "knot-acl",
+      "repo-did-input",
+      "atproto-firehose",
+      "knot-repo-token-mint",
+      "knot-link",
+      "knot-social-writes",
+      "tfm",
+      "knot-private-repos",
+      "knot-repo-write-tokens",
+    ];
     expect(desc.did).toBe(TEST_KNOT_DID);
-    expect(desc.capabilities.length).toBeGreaterThan(0);
+    expect(desc.capabilities).toEqual(expectedDefaultCapabilities);
+    expect(desc.capabilities).not.toContain("knot-keepcommit");
+    expect(desc.capabilities).not.toContain("knot-foster");
     expect(desc.contact.email).toBe("admin@knot.test.local");
+
+    const fosterDescResp = await fetchWithEnv(
+      new Request(`${TEST_BASE}/xrpc/org.tangled.knot.describeKnot`),
+      { ...env, PRUSIK_ADMIN_SECRET: "test-foster-secret" },
+    );
+    expect(fosterDescResp.status).toBe(200);
+    const fosterDesc = (await fosterDescResp.json()) as { capabilities: string[] };
+    expect(fosterDesc.capabilities).toEqual([...expectedDefaultCapabilities, "knot-foster"]);
 
     const inviteUrl = `${TEST_BASE}/invite/0123456789abcdef0123456789abcdef`;
     const inviteResp = await SELF.fetch(inviteUrl, { redirect: "manual" });
@@ -1010,5 +1046,265 @@ describe("Cloudflare Worker + prusik-wasm E2E", () => {
       );
       expect(await cachedResp.text(), immutableUrl).toBe(firstBody);
     }
+  });
+
+  it("delivers Knot -> Spindle org.tangled.event.notifyEvent on git-receive-pack, echoes ci.message on sideband channel 2, and replays 503 retries via handleNotifyQueue", async () => {
+    const spindleDid = "did:web:spindle.example.test";
+    const spindleOrigin = "https://spindle.example.test";
+    const spindleDidDoc = {
+      "@context": [
+        "https://www.w3.org/ns/did/v1",
+        "https://w3id.org/security/multikey/v1",
+      ],
+      id: spindleDid,
+      verificationMethod: [
+        {
+          id: `${spindleDid}#atproto`,
+          type: "Multikey",
+          controller: spindleDid,
+          publicKeyMultibase: alice.multikey,
+        },
+      ],
+      service: [
+        {
+          id: "#tangled_spindle",
+          type: "TangledSpindle",
+          serviceEndpoint: spindleOrigin,
+        },
+      ],
+    };
+
+    const enqueued: SpaceNotifyQueueMessage[] = [];
+    const fakeQueue = {
+      async send(msg: SpaceNotifyQueueMessage) {
+        enqueued.push(msg);
+      },
+    } as unknown as Queue<SpaceNotifyQueueMessage>;
+
+    let spindleMode: "200" | "503" = "200";
+    const capturedEvents: { url: string; auth: string | null; body: Record<string, unknown> }[] = [];
+
+    vi.restoreAllMocks();
+    installMockPlc([alice, bob], {
+      extraDidDocs: { [spindleDid]: spindleDidDoc },
+      interceptors: [
+        async (url, init) => {
+          if (url.origin !== spindleOrigin || url.pathname !== "/xrpc/org.tangled.event.notifyEvent") {
+            return null;
+          }
+          const auth = getHeaderValue(init, "Authorization");
+          const body = JSON.parse(requestBodyToText(init)) as Record<string, unknown>;
+          capturedEvents.push({ url: url.toString(), auth, body });
+          if (spindleMode === "503") {
+            return new Response("spindle temporarily unavailable", { status: 503 });
+          }
+          return Response.json({
+            ci: {
+              pipelines: ["build", "test"],
+              message: "queued 2 pipelines\nhttps://spindle.example.test/runs/1",
+            },
+          });
+        },
+      ],
+    });
+
+    const queueEnv: Env = {
+      ...env,
+      NOTIFY_QUEUE: fakeQueue,
+    };
+
+    const { did: repoDid } = await createRepo(
+      alice,
+      { name: "spindle-e2e", spindle: spindleDid },
+      { env: queueEnv },
+    );
+
+    const parseReceivePackSideband = (
+      wire: Uint8Array,
+    ): { dataText: string; progressLines: string[] } => {
+      const dataChunks: Uint8Array[] = [];
+      const progressLines: string[] = [];
+      let pos = 0;
+      let sawFlush = false;
+      while (pos + 4 <= wire.byteLength) {
+        const lenHex = TEXT_DECODER.decode(wire.subarray(pos, pos + 4));
+        const len = Number.parseInt(lenHex, 16);
+        if (len === 0) {
+          sawFlush = true;
+          pos += 4;
+          break;
+        }
+        expect(len).toBeGreaterThan(5);
+        const payload = wire.subarray(pos + 4, pos + len);
+        const channel = payload[0];
+        const chunk = payload.subarray(1);
+        if (channel === 0x01) {
+          dataChunks.push(chunk);
+        } else if (channel === 0x02) {
+          progressLines.push(TEXT_DECODER.decode(chunk));
+        } else {
+          throw new Error(`unexpected sideband channel ${String(channel)}`);
+        }
+        pos += len;
+      }
+      expect(sawFlush).toBe(true);
+      expect(pos).toBe(wire.byteLength);
+      return {
+        dataText: TEXT_DECODER.decode(concatBytes(...dataChunks)),
+        progressLines,
+      };
+    };
+
+    const pushSideband = async (
+      oldOid: string,
+      newOid: string,
+      ref: string,
+      pack: Uint8Array,
+    ): Promise<{ dataText: string; progressLines: string[] }> => {
+      const body = concatBytes(
+        pktLine(`${oldOid} ${newOid} ${ref}\0report-status side-band-64k\n`),
+        PKT_FLUSH,
+        pack,
+      );
+      const tok = await alice.mintJwt(repoDid, "org.tangled.git.receivePack");
+      const resp = await fetchWithEnv(
+        new Request(`${TEST_BASE}/${repoDid}/git-receive-pack`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${tok}`,
+            "Content-Type": "application/x-git-receive-pack-request",
+          },
+          body,
+        }),
+        queueEnv,
+      );
+      expect(resp.status).toBe(200);
+      return parseReceivePackSideband(new Uint8Array(await resp.arrayBuffer()));
+    };
+
+    // 1. Successful push delivers org.tangled.event.notifyEvent + Knot Service JWT
+    //    and echoes Spindle ci.message lines on sideband channel 2.
+    const commit1 = await buildSimpleCommitPack({
+      files: { "README.md": "hello spindle\n" },
+      timestampSecs: 1_700_030_000,
+      message: "Initial spindle commit",
+    });
+    const push1 = await pushSideband(
+      nullOidHex("sha256"),
+      commit1.commit.oidHex,
+      "refs/heads/main",
+      commit1.pack,
+    );
+    expect(push1.dataText).toContain("unpack ok");
+    expect(push1.dataText).toContain("ok refs/heads/main");
+    expect(push1.progressLines).toEqual([
+      "queued 2 pipelines\n",
+      "https://spindle.example.test/runs/1\n",
+    ]);
+
+    expect(capturedEvents).toHaveLength(1);
+    const firstCall = capturedEvents[0]!;
+    expect(firstCall.url).toBe(`${spindleOrigin}/xrpc/org.tangled.event.notifyEvent`);
+    expect(firstCall.auth).toMatch(/^Bearer /);
+    const firstClaims = decodeJwtClaims(firstCall.auth!.slice("Bearer ".length));
+    expect(firstClaims.iss).toBe(TEST_KNOT_DID);
+    expect(firstClaims.aud).toBe(spindleDid);
+    expect(firstClaims.lxm).toBe("org.tangled.event.notifyEvent");
+    expect((firstClaims.exp as number) - (firstClaims.iat as number)).toBe(60);
+    expect(typeof firstClaims.jti).toBe("string");
+    expect(firstCall.body).toEqual({
+      repo: repoDid,
+      event: {
+        $type: "org.tangled.event.push",
+        repo: repoDid,
+        ref: "refs/heads/main",
+        oldSha: nullOidHex("sha256"),
+        newSha: commit1.commit.oidHex,
+        actor: alice.did,
+      },
+    });
+    expect(enqueued).toHaveLength(0);
+
+    // 2. Transient 503 from Spindle does not fail push and enqueues a NOTIFY_QUEUE job
+    //    that succeeds when replayed through handleNotifyQueue with a fresh Service JWT.
+    spindleMode = "503";
+    const commit2 = await buildSimpleCommitPack({
+      files: { "README.md": "hello spindle v2\n" },
+      parentsHex: [commit1.commit.oidHex],
+      timestampSecs: 1_700_030_100,
+      message: "Second spindle commit",
+    });
+    const push2 = await pushSideband(
+      commit1.commit.oidHex,
+      commit2.commit.oidHex,
+      "refs/heads/main",
+      commit2.pack,
+    );
+    expect(push2.dataText).toContain("unpack ok");
+    expect(push2.dataText).toContain("ok refs/heads/main");
+    expect(push2.progressLines).toEqual([]);
+
+    expect(enqueued).toHaveLength(1);
+    const queuedMsg = enqueued[0]!;
+    expect(queuedMsg.kind).toBe("space_notify");
+    expect(queuedMsg.audience).toBe(spindleDid);
+    expect(queuedMsg.url).toBe(`${spindleOrigin}/xrpc/org.tangled.event.notifyEvent`);
+    expect(queuedMsg.lxm).toBe("org.tangled.event.notifyEvent");
+    expect(queuedMsg.repo_did).toBe(repoDid);
+    expect(queuedMsg.rev).toBeUndefined();
+    const expectedRetryPayload = {
+      repo: repoDid,
+      event: {
+        $type: "org.tangled.event.push",
+        repo: repoDid,
+        ref: "refs/heads/main",
+        oldSha: commit1.commit.oidHex,
+        newSha: commit2.commit.oidHex,
+        actor: alice.did,
+      },
+    };
+    expect(JSON.parse(queuedMsg.body)).toEqual(expectedRetryPayload);
+
+    // Replay queued message through handleNotifyQueue after Spindle recovers.
+    const seenJtis = new Set<string>([
+      firstClaims.jti as string,
+      decodeJwtClaims(capturedEvents[1]!.auth!.slice("Bearer ".length)).jti as string,
+    ]);
+    capturedEvents.length = 0;
+    spindleMode = "200";
+
+    const actions: string[] = [];
+    const batch: MessageBatch<SpaceNotifyQueueMessage> = {
+      queue: "prusik-notify-retries",
+      metadata: { metrics: { backlogCount: 0, backlogBytes: 0 } },
+      messages: [
+        {
+          id: "spindle-retry-1",
+          timestamp: new Date(),
+          body: queuedMsg,
+          attempts: 1,
+          ack: () => actions.push("ack:spindle-retry-1"),
+          retry: (opts) => actions.push(`retry:spindle-retry-1:${opts?.delaySeconds ?? 0}`),
+        },
+      ],
+      ackAll: () => {},
+      retryAll: () => {},
+    };
+    const qCtx = createExecutionContext();
+    await handleNotifyQueue(batch, queueEnv, qCtx);
+    await waitOnExecutionContext(qCtx);
+
+    expect(actions).toEqual(["ack:spindle-retry-1"]);
+    expect(capturedEvents).toHaveLength(1);
+    const replayed = capturedEvents[0]!;
+    expect(replayed.url).toBe(`${spindleOrigin}/xrpc/org.tangled.event.notifyEvent`);
+    expect(replayed.auth).toMatch(/^Bearer /);
+    const replayClaims = decodeJwtClaims(replayed.auth!.slice("Bearer ".length));
+    expect(replayClaims.iss).toBe(TEST_KNOT_DID);
+    expect(replayClaims.aud).toBe(spindleDid);
+    expect(replayClaims.lxm).toBe("org.tangled.event.notifyEvent");
+    expect((replayClaims.exp as number) - (replayClaims.iat as number)).toBe(60);
+    expect(seenJtis.has(replayClaims.jti as string)).toBe(false);
+    expect(replayed.body).toEqual(expectedRetryPayload);
   });
 });

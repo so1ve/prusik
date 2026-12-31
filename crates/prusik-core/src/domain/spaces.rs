@@ -10,15 +10,16 @@ use bytes::Bytes;
 use cid::Cid;
 use http::StatusCode;
 use prusik_ports::{
-    HostedRepo, NotifyRegistration, NotifyRetryJob, PortError, RecordWrite, RepoPatch, SpaceLease,
+    HostedRepo, NotifyRegistration, NotifyRetryJob, PortError, RecordWrite, RefUpdate, RepoPatch,
+    SpaceLease,
 };
 use prusik_protocol::xrpc::types::{
-    BytesValue, ConfirmNotifyInput, NotifyLeaseChangedInput, NotifySpaceDeletedInput,
-    NotifyWriteInput, NotifyWriteOp,
+    BytesValue, ConfirmNotifyInput, NotifyEventInput, NotifyEventOutput, NotifyLeaseChangedInput,
+    NotifySpaceDeletedInput, NotifyWriteInput, NotifyWriteOp, PushEventPayload,
 };
 use prusik_protocol::xrpc::{
-    ConfirmNotify, ListSpaces, NotifyLeaseChanged, NotifySpaceDeleted, NotifyWrite, XrpcEndpoint,
-    XrpcError,
+    ConfirmNotify, ListSpaces, NotifyEvent, NotifyLeaseChanged, NotifySpaceDeleted, NotifyWrite,
+    XrpcEndpoint, XrpcError,
 };
 use prusik_social::indexer_allow_collection;
 use prusik_types::{
@@ -42,6 +43,12 @@ pub const SPACES_MAX: usize = 1_000;
 pub const TARGET_SPACES_MAX: usize = 100;
 pub const OPS_DEFAULT: usize = 100;
 pub const OPS_MAX: usize = 1_000;
+/// Maximum serialized JSON payload size (8 KiB) for outbound spindle
+/// `org.tangled.event.notifyEvent` push notifications.
+pub const MAX_SPINDLE_EVENT_BYTES: usize = 8 * 1024;
+/// Maximum UTF-8 scalar values echoed from a spindle `ci.message` onto
+/// `git-receive-pack` sideband channel 2.
+pub const MAX_SPINDLE_MESSAGE_CHARS: usize = 1_000;
 
 const EXPORT_FRAME_WINDOW: usize = 5_000;
 /// Minimum elapsed seconds before an active lease with unchanged TTL is
@@ -935,12 +942,225 @@ async fn deliver_notify_webhook_best_effort<E: XrpcEndpoint>(
     }
 }
 
+/// Snapshot of private-space lease and spindle state captured before
+/// repository deletion so [`deliver_space_deleted_notices`] can notify indexers
+/// and the repository's spindle after storage and registry cleanup finish.
+#[derive(Debug, Default)]
+pub struct SpaceDeletionState {
+    pub active_leases: Vec<SpaceLease>,
+    pub max_lease_version: u64,
+    pub spindle: Option<ServiceDid>,
+}
+
+fn cap_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+/// Best-effort outbound `org.tangled.event.notifyEvent` delivery to a
+/// repository's configured Spindle for public branch/tag updates, returning
+/// optional progress lines from `ci.message` to echo on `git-receive-pack`
+/// sideband channel 2.
+pub async fn notify_spindle_push_best_effort(
+    svc: &KnotService,
+    repo: &HostedRepo,
+    pusher: &AccountDid,
+    updates: &[RefUpdate],
+    push_options: &[String],
+) -> Vec<String> {
+    let spindle = match policy::repo_spindle_did(svc, &repo.did).await {
+        Ok(Some(spindle)) => spindle,
+        Ok(None) => return Vec::new(),
+        Err(err) => {
+            tracing::warn!(
+                repo = %repo.did,
+                error = %err,
+                "failed to read repo spindle for notifyEvent"
+            );
+            return Vec::new();
+        }
+    };
+    let public_updates: Vec<&RefUpdate> = updates
+        .iter()
+        .filter(|upd| upd.name.is_head() || upd.name.is_tag())
+        .collect();
+    if public_updates.is_empty() {
+        return Vec::new();
+    }
+    let Some(spindle_endpoint) = policy::resolve_spindle_endpoint(svc, &spindle).await else {
+        return Vec::new();
+    };
+    let endpoint_str = spindle_endpoint.as_str().to_owned();
+    let client = match svc.xrpc(spindle_endpoint) {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::warn!(
+                repo = %repo.did,
+                spindle = %spindle,
+                endpoint = %endpoint_str,
+                error = %err,
+                "skipping invalid spindle endpoint URL for notifyEvent"
+            );
+            return Vec::new();
+        }
+    };
+    let target_url = client.endpoint_url::<NotifyEvent>(None);
+    let null = repo.object_format.null_oid();
+    let mut progress_messages = Vec::new();
+
+    for upd in public_updates {
+        let mut payload = NotifyEventInput {
+            repo: repo.did.clone(),
+            event: PushEventPayload {
+                kind: PushEventPayload::TYPE.to_owned(),
+                repo: repo.did.clone(),
+                ref_name: upd.name.as_str().to_owned(),
+                old_sha: upd.transition.old_oid().unwrap_or(null).to_hex(),
+                new_sha: upd.transition.new_oid().unwrap_or(null).to_hex(),
+                actor: pusher.clone(),
+                push_options: push_options.to_vec(),
+            },
+        };
+        let mut body_json = match serde_json::to_string(&payload) {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::warn!(
+                    repo = %repo.did,
+                    spindle = %spindle,
+                    ref_name = %upd.name,
+                    error = %err,
+                    "failed to serialize spindle notifyEvent payload"
+                );
+                continue;
+            }
+        };
+        if body_json.len() > MAX_SPINDLE_EVENT_BYTES && !payload.event.push_options.is_empty() {
+            tracing::warn!(
+                repo = %repo.did,
+                spindle = %spindle,
+                ref_name = %upd.name,
+                bytes = body_json.len(),
+                "spindle notifyEvent payload exceeds byte limit; dropping pushOptions"
+            );
+            payload.event.push_options.clear();
+            match serde_json::to_string(&payload) {
+                Ok(s) => body_json = s,
+                Err(err) => {
+                    tracing::warn!(
+                        repo = %repo.did,
+                        spindle = %spindle,
+                        ref_name = %upd.name,
+                        error = %err,
+                        "failed to re-serialize spindle notifyEvent payload without pushOptions"
+                    );
+                    continue;
+                }
+            }
+        }
+        if body_json.len() > MAX_SPINDLE_EVENT_BYTES {
+            tracing::warn!(
+                repo = %repo.did,
+                spindle = %spindle,
+                ref_name = %upd.name,
+                bytes = body_json.len(),
+                "skipping oversized spindle notifyEvent payload"
+            );
+            continue;
+        }
+
+        let retryable = match client
+            .post_json_raw::<NotifyEvent>(
+                Bytes::copy_from_slice(body_json.as_bytes()),
+                svc.knot_jwt_auth(spindle.as_str()),
+            )
+            .await
+        {
+            Ok(resp) => {
+                if !resp.body.iter().all(u8::is_ascii_whitespace) {
+                    match serde_json::from_slice::<NotifyEventOutput>(&resp.body) {
+                        Ok(out) => {
+                            if let Some(msg) = out.ci.and_then(|c| c.message) {
+                                let capped = cap_chars(&msg, MAX_SPINDLE_MESSAGE_CHARS);
+                                if !capped.trim().is_empty() {
+                                    for line in capped.lines() {
+                                        progress_messages.push(line.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                repo = %repo.did,
+                                spindle = %spindle,
+                                error = %err,
+                                "ignoring malformed JSON response from spindle notifyEvent"
+                            );
+                        }
+                    }
+                }
+                false
+            }
+            Err(XrpcError::Http { status, .. }) => {
+                tracing::warn!(
+                    repo = %repo.did,
+                    spindle = %spindle,
+                    endpoint = %endpoint_str,
+                    lxm = NotifyEvent::NSID,
+                    status = status.as_u16(),
+                    "spindle notifyEvent returned non-success status"
+                );
+                is_retryable_notify_status(status)
+            }
+            Err(XrpcError::Transport(err)) => {
+                tracing::warn!(
+                    repo = %repo.did,
+                    spindle = %spindle,
+                    endpoint = %endpoint_str,
+                    lxm = NotifyEvent::NSID,
+                    error = %err,
+                    "best-effort spindle notifyEvent delivery failed"
+                );
+                !matches!(err, PortError::BlockedHost(_) | PortError::InvalidInput(_))
+            }
+            Err(err) => {
+                tracing::warn!(
+                    repo = %repo.did,
+                    spindle = %spindle,
+                    endpoint = %endpoint_str,
+                    lxm = NotifyEvent::NSID,
+                    error = %err,
+                    "failed to sign spindle notifyEvent request"
+                );
+                false
+            }
+        };
+
+        if retryable {
+            enqueue_notify_retry_best_effort(
+                svc,
+                NotifyRetryJob {
+                    audience: spindle.clone(),
+                    url: target_url.as_str().to_owned(),
+                    lxm: NotifyEvent::NSID.to_owned(),
+                    body_json,
+                    repo_did: repo.did.clone(),
+                    rev: None,
+                },
+            )
+            .await;
+        }
+    }
+
+    progress_messages
+}
+
 /// Best-effort outbound `org.tangled.space.notifyWrite` delivery for private
-/// repositories to all actively leased, non-blocked indexers.
+/// repositories to all actively leased, non-blocked indexers (inline CAR
+/// blocks <= 64 KiB) and the repository's configured spindle (bare notice).
 ///
-/// Degrades inline CAR blocks to bare notices whenever the serialized JSON
-/// payload exceeds 64 KiB, and strictly never touches
-/// [`prusik_ports::FirehoseHub`].
+/// Strictly never touches [`prusik_ports::FirehoseHub`].
 pub async fn notify_private_write(svc: &KnotService, repo: &RepoDid, notify: &CommitNotification) {
     let now = svc.now_unix_seconds();
     let leases = match svc.meta.list_leases(repo).await {
@@ -951,7 +1171,7 @@ pub async fn notify_private_write(svc: &KnotService, repo: &RepoDid, notify: &Co
                 error = %err,
                 "failed to list repo leases for notifyWrite"
             );
-            return;
+            Vec::new()
         }
     };
     if leases.iter().any(|l| l.expires_at <= now) {
@@ -959,7 +1179,18 @@ pub async fn notify_private_write(svc: &KnotService, repo: &RepoDid, notify: &Co
     }
     let active_leases: Vec<SpaceLease> =
         leases.into_iter().filter(|l| l.expires_at > now).collect();
-    if active_leases.is_empty() {
+    let spindle = match policy::repo_spindle_did(svc, repo).await {
+        Ok(spindle) => spindle,
+        Err(err) => {
+            tracing::warn!(
+                repo = %repo,
+                error = %err,
+                "failed to read repo spindle for notifyWrite"
+            );
+            None
+        }
+    };
+    if active_leases.is_empty() && spindle.is_none() {
         return;
     }
 
@@ -988,36 +1219,54 @@ pub async fn notify_private_write(svc: &KnotService, repo: &RepoDid, notify: &Co
     let Ok(bare_json) = serde_json::to_string(&payload) else {
         return;
     };
-    let body_json =
-        if !notify.car_bytes.is_empty() && notify.car_bytes.len() < MAX_INLINE_NOTIFY_BYTES {
-            payload.blocks = Some(BytesValue::new(notify.car_bytes.clone()));
-            match serde_json::to_string(&payload) {
-                Ok(s) if s.len() <= MAX_INLINE_NOTIFY_BYTES => s,
-                _ => bare_json,
+
+    if !active_leases.is_empty() {
+        let inline_json =
+            if !notify.car_bytes.is_empty() && notify.car_bytes.len() < MAX_INLINE_NOTIFY_BYTES {
+                payload.blocks = Some(BytesValue::new(notify.car_bytes.clone()));
+                match serde_json::to_string(&payload) {
+                    Ok(s) if s.len() <= MAX_INLINE_NOTIFY_BYTES => Some(s),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+        let indexer_body = inline_json.as_deref().unwrap_or(bare_json.as_str());
+
+        let blocked = policy::blocked_indexers_for_repo(svc, repo)
+            .await
+            .unwrap_or_default();
+
+        for lease in active_leases {
+            if blocked.contains(&lease.indexer) {
+                continue;
             }
-        } else {
-            bare_json
-        };
-
-    let blocked = policy::blocked_indexers_for_repo(svc, repo)
-        .await
-        .unwrap_or_default();
-
-    for lease in active_leases {
-        if blocked.contains(&lease.indexer) {
-            continue;
+            for endpoint in notify_endpoints_for_service(svc, &lease.indexer).await {
+                deliver_notify_webhook_best_effort::<NotifyWrite>(
+                    svc,
+                    &lease.indexer,
+                    &endpoint,
+                    repo,
+                    Some(notify.rev.as_str()),
+                    indexer_body,
+                )
+                .await;
+            }
         }
-        for endpoint in notify_endpoints_for_service(svc, &lease.indexer).await {
-            deliver_notify_webhook_best_effort::<NotifyWrite>(
-                svc,
-                &lease.indexer,
-                &endpoint,
-                repo,
-                Some(notify.rev.as_str()),
-                &body_json,
-            )
-            .await;
-        }
+    }
+
+    if let Some(spindle) = spindle
+        && let Some(spindle_url) = policy::resolve_spindle_endpoint(svc, &spindle).await
+    {
+        deliver_notify_webhook_best_effort::<NotifyWrite>(
+            svc,
+            &spindle,
+            spindle_url.as_str(),
+            repo,
+            Some(notify.rev.as_str()),
+            &bare_json,
+        )
+        .await;
     }
 }
 
@@ -1047,15 +1296,37 @@ pub async fn notify_lease_changed(
     }
 }
 
-/// Captures a private space's active leases and maximum lease version before
-/// repository deletion so [`deliver_space_deleted_notices`] can notify indexers
-/// after storage and registry cleanup finish.
+/// Advances the knot-wide monotonic `lease_version` after a private-space
+/// visibility or indexer policy mutation and pushes best-effort
+/// `org.tangled.knot.notifyLeaseChanged` notices to every affected indexer.
+pub async fn notify_policy_lease_change(
+    svc: &KnotService,
+    repo: &RepoDid,
+    affected_indexers: &BTreeSet<ServiceDid>,
+    max_lease_version: u64,
+) {
+    let version = policy::advance_lease_version_best_effort(
+        svc,
+        repo,
+        max_lease_version,
+        "private space policy change",
+    )
+    .await;
+    for indexer in affected_indexers {
+        notify_lease_changed(svc, indexer, repo, version).await;
+    }
+}
+
+/// Captures a private space's active leases, maximum lease version, and
+/// configured spindle before repository deletion so
+/// [`deliver_space_deleted_notices`] can notify indexers and the spindle after
+/// storage and registry cleanup finish.
 pub async fn snapshot_space_deletion_state(
     svc: &KnotService,
     repo: &RepoDid,
-) -> (Vec<SpaceLease>, u64) {
+) -> SpaceDeletionState {
     let now = svc.now_unix_seconds();
-    match svc.meta.list_leases(repo).await {
+    let (active_leases, max_lease_version) = match svc.meta.list_leases(repo).await {
         Ok(leases) => {
             let max_ver = leases.iter().map(|l| l.lease_version).max().unwrap_or(0);
             let active = leases.into_iter().filter(|l| l.expires_at > now).collect();
@@ -1069,22 +1340,41 @@ pub async fn snapshot_space_deletion_state(
             );
             (Vec::new(), 0)
         }
+    };
+    let spindle = match policy::repo_spindle_did(svc, repo).await {
+        Ok(spindle) => spindle,
+        Err(err) => {
+            tracing::warn!(
+                repo = %repo,
+                error = %err,
+                "failed to read repo spindle before deleting private space"
+            );
+            None
+        }
+    };
+    SpaceDeletionState {
+        active_leases,
+        max_lease_version,
+        spindle,
     }
 }
 
 /// Advances the knot-wide monotonic `lease_version` and delivers best-effort
 /// `org.tangled.space.notifySpaceDeleted` notices to all previously active
-/// leases.
+/// leased indexers and the repository's configured spindle.
 pub async fn deliver_space_deleted_notices(
     svc: &KnotService,
     repo: &RepoDid,
-    active_leases: Vec<SpaceLease>,
-    max_lease_version: u64,
+    state: SpaceDeletionState,
 ) {
-    let version =
-        policy::advance_lease_version_best_effort(svc, repo, max_lease_version, "space deleted")
-            .await;
-    if active_leases.is_empty() {
+    let version = policy::advance_lease_version_best_effort(
+        svc,
+        repo,
+        state.max_lease_version,
+        "space deleted",
+    )
+    .await;
+    if state.active_leases.is_empty() && state.spindle.is_none() {
         return;
     }
     let Ok(body_json) = serde_json::to_string(&NotifySpaceDeletedInput {
@@ -1093,7 +1383,7 @@ pub async fn deliver_space_deleted_notices(
     }) else {
         return;
     };
-    for lease in active_leases {
+    for lease in state.active_leases {
         for endpoint in notify_endpoints_for_service(svc, &lease.indexer).await {
             deliver_notify_webhook_best_effort::<NotifySpaceDeleted>(
                 svc,
@@ -1105,6 +1395,19 @@ pub async fn deliver_space_deleted_notices(
             )
             .await;
         }
+    }
+    if let Some(spindle) = state.spindle
+        && let Some(spindle_url) = policy::resolve_spindle_endpoint(svc, &spindle).await
+    {
+        deliver_notify_webhook_best_effort::<NotifySpaceDeleted>(
+            svc,
+            &spindle,
+            spindle_url.as_str(),
+            repo,
+            None,
+            &body_json,
+        )
+        .await;
     }
 }
 

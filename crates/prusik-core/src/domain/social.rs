@@ -1,19 +1,22 @@
 //! Pure HTTP-free domain logic for Tangled 1.0 social records, ATProto blob
 //! uploads, record version history, and patch submissions.
 
+use std::collections::BTreeSet;
+
 use bytes::Bytes;
 use http::StatusCode;
 use prusik_ports::{
-    HostedRepo, ListRecordVersionsQuery, PortError, PushCommitTx, PutOptions, RefUpdate, RepoPatch,
-    StoredBlobMeta,
+    HostedRepo, ListRecordVersionsQuery, ListRecordsQuery, PortError, PushCommitTx, PutOptions,
+    RecordWriteKind, RefUpdate, RepoPatch, StoredBlobMeta, SwapCondition,
 };
 use prusik_protocol::xrpc::NotFoundStyle;
 use prusik_protocol::xrpc::types::{CommitMeta, CreateRecordOut, DeleteRecordOut, EmptyObject};
 use prusik_social::{
     COLLABORATOR_COLLECTION, ClaimedBlob, INDEXER_ALLOW_COLLECTION, INDEXER_BLOCKS_COLLECTION,
     PreparedRecordWrite, SocialActor, SubmitPatchInput, TICKET_COLLECTION, WriteRecordInput,
-    blob_object_key, is_versioned_social_collection, plan_create_record, plan_delete_record,
-    plan_put_record, plan_submit_patch, validate_upload_blob,
+    blob_object_key, decode_indexer_blocks, indexer_allow_collection, indexer_blocks_collection,
+    is_versioned_social_collection, plan_create_record, plan_delete_record, plan_put_record,
+    plan_submit_patch, validate_upload_blob,
 };
 use prusik_types::{
     AccountDid, AtUri, ContributionPolicy, RecordAddress, RecordCollection, RecordRkey,
@@ -408,11 +411,119 @@ pub async fn write_repo_record(
                         })
                 });
 
+                let is_lease_policy_change = hosted.visibility == Visibility::Private
+                    && (publish
+                        || matches!(
+                            collection_str.as_str(),
+                            INDEXER_ALLOW_COLLECTION | INDEXER_BLOCKS_COLLECTION
+                        ));
+                let mut affected_indexers = BTreeSet::new();
+                let mut max_lease_ver = 0u64;
+                if is_lease_policy_change {
+                    match svc.meta.list_leases(&hosted.did).await {
+                        Ok(leases) => {
+                            for lease in leases {
+                                max_lease_ver = max_lease_ver.max(lease.lease_version);
+                                if lease.expires_at > now {
+                                    affected_indexers.insert(lease.indexer);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                repo = %hosted.did,
+                                error = %err,
+                                "failed to snapshot leases before private space policy change"
+                            );
+                        }
+                    }
+
+                    if collection_str == INDEXER_ALLOW_COLLECTION
+                        && let Ok(indexer) = ServiceDid::new(plan.address.rkey().as_str())
+                    {
+                        affected_indexers.insert(indexer);
+                    }
+                    if collection_str == INDEXER_BLOCKS_COLLECTION {
+                        affected_indexers.extend(svc.config.trusted_indexers.iter().cloned());
+                        match policy::blocked_indexers_for_repo(svc, &hosted.did).await {
+                            Ok(prev_blocked) => affected_indexers.extend(prev_blocked),
+                            Err(err) => {
+                                tracing::warn!(
+                                    repo = %hosted.did,
+                                    error = %err,
+                                    "failed to read previous blocked indexers before blocks update"
+                                );
+                            }
+                        }
+                        if let RecordWriteKind::Put { body, .. } = &plan.write.kind
+                            && let Ok(new_blocked) = decode_indexer_blocks(body)
+                        {
+                            affected_indexers.extend(new_blocked);
+                        }
+                    }
+                }
+
+                let mut writes = Vec::new();
+                if hosted.visibility == Visibility::Private && publish {
+                    let allow_col = indexer_allow_collection();
+                    let mut cursor: Option<String> = None;
+                    loop {
+                        let page = svc
+                            .meta
+                            .list_records(
+                                &hosted.did,
+                                ListRecordsQuery {
+                                    collection: allow_col.clone(),
+                                    limit: 100,
+                                    cursor: cursor.clone(),
+                                    reverse: true,
+                                },
+                            )
+                            .await?;
+                        let page_len = page.len();
+                        let mut next_cursor: Option<String> = None;
+                        for rec in page {
+                            let rkey_str = rec.rkey.as_str().to_owned();
+                            if let Ok(indexer) = ServiceDid::new(&rkey_str) {
+                                affected_indexers.insert(indexer);
+                            }
+                            writes.push(commit::delete_record_write(
+                                allow_col.clone(),
+                                rec.rkey,
+                                SwapCondition::Any,
+                            ));
+                            next_cursor = Some(rkey_str);
+                        }
+                        if page_len < 100 {
+                            break;
+                        }
+                        match next_cursor {
+                            Some(next) if Some(&next) != cursor.as_ref() => cursor = Some(next),
+                            _ => break,
+                        }
+                    }
+
+                    let blocks_col = indexer_blocks_collection();
+                    if svc
+                        .meta
+                        .record(&hosted.did, &blocks_col, &RecordRkey::self_key())
+                        .await?
+                        .is_some()
+                    {
+                        writes.push(commit::delete_record_write(
+                            blocks_col,
+                            RecordRkey::self_key(),
+                            SwapCondition::Any,
+                        ));
+                    }
+                }
+                writes.push(plan.write);
+
                 let committed = match spaces::commit_records_and_notify(
                     svc,
                     &hosted.did,
                     post_visibility,
-                    vec![plan.write],
+                    writes,
                     Some((actor, now)),
                     repo_patch,
                     publish,
@@ -430,18 +541,12 @@ pub async fn write_repo_record(
                     Err(err) => return Err(err),
                 };
 
-                if hosted.visibility == Visibility::Private
-                    && (publish
-                        || matches!(
-                            collection_str.as_str(),
-                            INDEXER_ALLOW_COLLECTION | INDEXER_BLOCKS_COLLECTION
-                        ))
-                {
-                    policy::advance_lease_version_best_effort(
+                if is_lease_policy_change {
+                    spaces::notify_policy_lease_change(
                         svc,
                         &hosted.did,
-                        0,
-                        "private space policy change",
+                        &affected_indexers,
+                        max_lease_ver,
                     )
                     .await;
                 }
