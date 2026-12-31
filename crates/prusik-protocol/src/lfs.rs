@@ -62,10 +62,8 @@ impl LfsOid {
     }
 
     pub fn digest(&self) -> Sha256Digest {
-        let bytes = decode_hex(&self.0).expect("validated LfsOid is valid hex");
-        let arr: [u8; 32] = bytes
-            .try_into()
-            .expect("validated LfsOid decodes to exactly 32 bytes");
+        let bytes = decode_hex(&self.0).unwrap();
+        let arr: [u8; 32] = bytes.try_into().unwrap();
         Sha256Digest::new(arr)
     }
 
@@ -265,7 +263,7 @@ impl LfsErrorBody {
 
     /// Serializes the Git LFS JSON error payload (`{"message": "..."}`).
     pub fn to_json_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(self).expect("LfsErrorBody JSON serialization is infallible")
+        serde_json::to_vec(self).unwrap()
     }
 }
 

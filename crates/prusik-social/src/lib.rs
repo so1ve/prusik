@@ -57,7 +57,7 @@ pub const REMEDY: &str = "Please ask the repo owner to add you as a collaborator
 macro_rules! collection_fn {
     ($fn_name:ident, $const_name:ident) => {
         pub fn $fn_name() -> RecordCollection {
-            RecordCollection::new($const_name).expect("Tangled collection constant is a valid NSID")
+            RecordCollection::new($const_name).unwrap()
         }
     };
 }

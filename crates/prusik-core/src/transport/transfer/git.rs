@@ -1093,16 +1093,15 @@ mod archive_nack_tests {
         let huge_reason = "🦀".repeat(25_000);
         let resp = archive_nack(&huge_reason);
         assert_eq!(resp.status, StatusCode::OK);
-        let frames: Vec<PktLine<'_>> =
-            parse_pkt_lines(resp.body.as_bytes().expect("NACK body is bytes"), None)
-                .map(|r| r.expect("valid archive NACK pkt-line").0)
-                .collect();
+        let frames: Vec<PktLine<'_>> = parse_pkt_lines(resp.body.as_bytes().unwrap(), None)
+            .map(|r| r.unwrap().0)
+            .collect();
         assert_eq!(frames.len(), 2);
         let PktLine::Data(payload) = frames[0] else {
             panic!("expected NACK data pkt-line before flush");
         };
         assert!(payload.len() <= MAX_PKT_DATA);
-        let text = std::str::from_utf8(payload).expect("valid UTF-8 NACK line");
+        let text = std::str::from_utf8(payload).unwrap();
         assert!(text.starts_with("NACK 🦀"));
         assert!(text.ends_with('\n'));
         assert_eq!(frames[1], PktLine::Flush);

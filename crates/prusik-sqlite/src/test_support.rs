@@ -53,10 +53,9 @@ pub struct RusqliteSession {
 
 impl RusqliteSession {
     pub fn in_memory(foreign_keys: bool) -> Self {
-        let conn = Connection::open_in_memory().expect("open in-memory sqlite");
+        let conn = Connection::open_in_memory().unwrap();
         if foreign_keys {
-            conn.pragma_update(None, "foreign_keys", "ON")
-                .expect("enable foreign_keys");
+            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
         }
         Self {
             conn: RefCell::new(conn),

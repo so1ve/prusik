@@ -255,7 +255,7 @@ impl PackObjectReader {
     }
 
     fn lock_cache(&self) -> MutexGuard<'_, PackCache> {
-        self.cache.lock().expect("pack cache mutex poisoned")
+        self.cache.lock().unwrap()
     }
 
     /// Hints that this reader will scan many objects across packs (e.g.

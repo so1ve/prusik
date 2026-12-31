@@ -78,13 +78,13 @@ impl MemRepoState {
 fn default_hosted_repo(repo: RepoDid, default_branch: &str) -> HostedRepo {
     HostedRepo {
         did: repo,
-        owner: AccountDid::new("did:plc:testowner1234567890abcd").expect("valid test owner DID"),
-        rkey: RepoRkey::new("test-repo").expect("valid test repo rkey"),
-        name: RepoName::new("test-repo").expect("valid test repo name"),
+        owner: AccountDid::new("did:plc:testowner1234567890abcd").unwrap(),
+        rkey: RepoRkey::new("test-repo").unwrap(),
+        name: RepoName::new("test-repo").unwrap(),
         object_format: ObjectFormat::Sha1,
         visibility: Visibility::Public,
         contribution_policy: ContributionPolicy::default(),
-        default_branch: BranchName::new(default_branch).expect("valid default branch name"),
+        default_branch: BranchName::new(default_branch).unwrap(),
         description: None,
         created_at_secs: 0,
     }
@@ -1018,8 +1018,7 @@ impl RepoMetaStore for MemRepoMetaStore {
                 let role = if actor == &s.hosted.owner {
                     RepoRole::Owner
                 } else {
-                    let col = RecordCollection::new(COLLABORATOR_COLLECTION)
-                        .expect("valid collaborator collection NSID");
+                    let col = RecordCollection::new(COLLABORATOR_COLLECTION).unwrap();
                     let is_collab = RecordRkey::new(actor.as_str())
                         .ok()
                         .is_some_and(|rk| s.records.contains_key(&(col, rk)));

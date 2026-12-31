@@ -91,7 +91,7 @@ impl Tid {
     pub fn as_u64(self) -> u64 {
         let mut val = 0u64;
         for &b in &self.0 {
-            let digit = u64::from(decode_char(b).expect("validated TID byte"));
+            let digit = u64::from(decode_char(b).unwrap());
             val = (val << 5) | digit;
         }
 
@@ -109,7 +109,7 @@ impl Tid {
     }
 
     pub fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.0).expect("TID bytes are valid ASCII")
+        core::str::from_utf8(&self.0).unwrap()
     }
 }
 
@@ -204,7 +204,7 @@ mod tests {
     fn tid_parse_and_validate() {
         let valid = ["3lubrptx57d22", "2222222222222", "jzzzzzzzzzzzz"];
         for s in valid {
-            let tid = Tid::new(s).expect("valid TID");
+            let tid = Tid::new(s).unwrap();
             assert_eq!(tid.as_str(), s);
             assert_eq!(tid.to_string(), s);
         }

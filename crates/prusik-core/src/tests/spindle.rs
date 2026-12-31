@@ -28,7 +28,7 @@ struct CapturedRequest {
 
 impl CapturedRequest {
     fn json(&self) -> Value {
-        serde_json::from_slice(&self.body_bytes).expect("captured JSON request body")
+        serde_json::from_slice(&self.body_bytes).unwrap()
     }
 }
 
@@ -54,13 +54,13 @@ fn parse_sideband_channels(body: &[u8]) -> (Vec<u8>, Vec<String>) {
     let mut data_buf = Vec::new();
     let mut progress_lines = Vec::new();
     for frame in parse_pkt_lines(body, None) {
-        let (pkt, _) = frame.expect("valid sideband pkt-line");
+        let (pkt, _) = frame.unwrap();
         if let PktLine::Data(payload) = pkt {
-            let (channel, chunk) = parse_sideband(payload).expect("valid sideband frame");
+            let (channel, chunk) = parse_sideband(payload).unwrap();
             match channel {
                 SidebandChannel::Data => data_buf.extend_from_slice(chunk),
                 SidebandChannel::Progress => {
-                    progress_lines.push(String::from_utf8(chunk.to_vec()).expect("utf8 progress"));
+                    progress_lines.push(String::from_utf8(chunk.to_vec()).unwrap());
                 }
                 SidebandChannel::Error => panic!("unexpected sideband error frame"),
             }

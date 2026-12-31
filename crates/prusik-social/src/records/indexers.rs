@@ -104,9 +104,7 @@ impl IndexerAllowRecord {
     /// `ttl: None`.
     pub fn default_for_seeding(created_at: UnixSeconds, editor: AccountDid) -> Self {
         let lxm = default_indexer_read_lxms()
-            .map(|method| {
-                Nsid::new(method).expect("default_indexer_read_lxms constant is a valid NSID")
-            })
+            .map(|method| Nsid::new(method).unwrap())
             .collect();
         Self {
             lxm,

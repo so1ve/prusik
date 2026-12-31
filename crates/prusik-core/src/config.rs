@@ -46,7 +46,7 @@ impl RuntimeProfile {
 }
 
 fn default_service_url() -> Url {
-    Url::parse("http://localhost").expect("static localhost URL is valid")
+    Url::parse("http://localhost").unwrap()
 }
 
 fn deserialize_compaction_policy<'de, D>(deserializer: D) -> Result<CompactionPolicy, D::Error>
@@ -58,8 +58,7 @@ where
     else {
         return Ok(CompactionPolicy::default());
     };
-    let mut merged = serde_json::to_value(CompactionPolicy::default())
-        .expect("CompactionPolicy serializes to JSON object");
+    let mut merged = serde_json::to_value(CompactionPolicy::default()).unwrap();
     if let Some(obj) = merged.as_object_mut() {
         obj.extend(patch);
     }

@@ -64,7 +64,7 @@ pub fn parse_hex_len(prefix: &[u8]) -> Result<usize, GitError> {
             String::from_utf8_lossy(prefix)
         )));
     }
-    let hex = std::str::from_utf8(prefix).expect("ASCII hex digits are valid UTF-8");
+    let hex = std::str::from_utf8(prefix).unwrap();
     usize::from_str_radix(hex, 16).map_err(|_| {
         GitError::Protocol(format!(
             "invalid pkt-line length prefix {:?}",

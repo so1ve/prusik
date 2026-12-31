@@ -722,14 +722,14 @@ fn wire_formatters_truncate_oversized_messages_without_panicking() {
     // 1. format_v2_error emits a single valid UTF-8 `ERR ...\n` + flush.
     let v2_err = format_v2_error(&huge_utf8);
     let v2_frames: Vec<PktLine<'_>> = parse_pkt_lines(&v2_err, None)
-        .map(|r| r.expect("valid v2 error pkt-line").0)
+        .map(|r| r.unwrap().0)
         .collect();
     assert_eq!(v2_frames.len(), 2);
     let PktLine::Data(err_payload) = v2_frames[0] else {
         panic!("expected data pkt-line for v2 error");
     };
     assert!(err_payload.len() <= MAX_PKT_DATA);
-    let err_str = std::str::from_utf8(err_payload).expect("truncated on UTF-8 boundary");
+    let err_str = std::str::from_utf8(err_payload).unwrap();
     assert!(err_str.starts_with("ERR 🦀"));
     assert!(err_str.ends_with('\n'));
     assert_eq!(v2_frames[1], PktLine::Flush);
@@ -751,7 +751,7 @@ fn wire_formatters_truncate_oversized_messages_without_panicking() {
         &[],
     );
     let plain_frames: Vec<PktLine<'_>> = parse_pkt_lines(&plain_report, None)
-        .map(|r| r.expect("valid receive-pack report pkt-line").0)
+        .map(|r| r.unwrap().0)
         .collect();
     assert_eq!(plain_frames.len(), 5);
     assert_eq!(plain_frames[4], PktLine::Flush);
@@ -765,7 +765,7 @@ fn wire_formatters_truncate_oversized_messages_without_panicking() {
             panic!("expected data pkt-line at index {idx}");
         };
         assert!(payload.len() <= MAX_PKT_DATA);
-        let text = std::str::from_utf8(payload).expect("valid UTF-8 status line");
+        let text = std::str::from_utf8(payload).unwrap();
         assert!(text.starts_with(prefix));
         assert!(text.ends_with('\n'));
         if idx == 2 {
@@ -786,15 +786,15 @@ fn wire_formatters_truncate_oversized_messages_without_panicking() {
     );
     let mut band1 = Vec::new();
     for frame in parse_pkt_lines(&sb_report, None) {
-        if let PktLine::Data(payload) = frame.expect("valid sideband frame").0 {
-            let (chan, chunk) = parse_sideband(payload).expect("valid sideband channel");
+        if let PktLine::Data(payload) = frame.unwrap().0 {
+            let (chan, chunk) = parse_sideband(payload).unwrap();
             if chan == SidebandChannel::Data {
                 band1.extend_from_slice(chunk);
             }
         }
     }
     let inner_frames: Vec<PktLine<'_>> = parse_pkt_lines(&band1, None)
-        .map(|r| r.expect("valid inner report pkt-line").0)
+        .map(|r| r.unwrap().0)
         .collect();
     assert_eq!(inner_frames.len(), 3);
     assert_eq!(inner_frames[2], PktLine::Flush);
@@ -815,7 +815,7 @@ fn wire_formatters_truncate_oversized_messages_without_panicking() {
         advertise_receive_pack(ObjectFormat::Sha1, &empty_refs, Some(&huge_utf8)),
     ] {
         for frame in parse_pkt_lines(&advert, None) {
-            if let PktLine::Data(payload) = frame.expect("valid advert pkt-line").0 {
+            if let PktLine::Data(payload) = frame.unwrap().0 {
                 assert!(payload.len() <= MAX_PKT_DATA);
                 assert!(std::str::from_utf8(payload).is_ok());
             }

@@ -94,11 +94,9 @@ pub fn is_ssh_gateway_auth_header(header_value: &str) -> bool {
 /// The HMAC is computed over the exact base64url-encoded payload segment
 /// (`HMAC-SHA256(secret, b64url(json))`).
 pub fn sign_ssh_gateway_token(secret: &str, claims: &SshGatewayClaims) -> String {
-    let payload_json =
-        serde_json::to_vec(claims).expect("SshGatewayClaims JSON serialization is infallible");
+    let payload_json = serde_json::to_vec(claims).unwrap();
     let payload_b64 = URL_SAFE_NO_PAD.encode(&payload_json);
-    let mut mac =
-        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts keys of any length");
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
     mac.update(payload_b64.as_bytes());
     let mac_b64 = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
 
@@ -134,8 +132,7 @@ pub fn verify_ssh_gateway_token(
     let provided_mac = URL_SAFE_NO_PAD
         .decode(mac_b64)
         .map_err(|_| SshGatewayAuthError::InvalidSignature)?;
-    let mut mac =
-        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts keys of any length");
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
     mac.update(payload_b64.as_bytes());
     mac.verify_slice(&provided_mac)
         .map_err(|_| SshGatewayAuthError::InvalidSignature)?;

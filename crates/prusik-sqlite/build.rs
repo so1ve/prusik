@@ -92,27 +92,25 @@ fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed=../../sql");
 
-    let manifest_dir = PathBuf::from(
-        env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set by Cargo"),
-    );
+    let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let sql_root = manifest_dir.join("../../sql");
 
     let mut out = String::new();
     for &(const_name, doc, subdir) in MIGRATION_SETS {
         let migrations = collect_migrations(&sql_root, subdir);
-        writeln!(&mut out, "/// {doc}").expect("write to String");
-        writeln!(&mut out, "pub const {const_name}: &[(i64, &str)] = &[").expect("write to String");
+        writeln!(&mut out, "/// {doc}").unwrap();
+        writeln!(&mut out, "pub const {const_name}: &[(i64, &str)] = &[").unwrap();
         for (version, file_name) in migrations {
             writeln!(
                 &mut out,
                 "    ({version}, include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../../sql/{subdir}/{file_name}\"))),"
             )
-            .expect("write to String");
+            .unwrap();
         }
-        writeln!(&mut out, "];\n").expect("write to String");
+        writeln!(&mut out, "];\n").unwrap();
     }
 
-    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR must be set by Cargo"));
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let dest = out_dir.join("migrations.rs");
     fs::write(&dest, out).unwrap_or_else(|err| panic!("failed to write {}: {err}", dest.display()));
 }

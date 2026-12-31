@@ -79,7 +79,7 @@ pub(crate) fn finish_pack(
 /// `format`.
 pub fn empty_pack(format: ObjectFormat) -> (Bytes, Oid) {
     let out = begin_pack(0, 12 + format.hash_len());
-    finish_pack(format, out).expect("empty PACK v2 header cannot trigger hash collision")
+    finish_pack(format, out).unwrap()
 }
 
 /// Encodes a Git PACK v2 variable-length entry header (`type_code` in `1..=4 |

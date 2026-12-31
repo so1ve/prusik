@@ -34,8 +34,7 @@ pub struct UnpackedObject {
 
 /// Computes the canonical Git object OID for `(format, kind, data)`.
 pub fn compute_object_oid(format: ObjectFormat, kind: ObjectKind, data: &[u8]) -> Oid {
-    let hash = gix_object::compute_hash(format.kind(), kind_to_gix(kind), data)
-        .expect("test hash computation succeeds");
+    let hash = gix_object::compute_hash(format.kind(), kind_to_gix(kind), data).unwrap();
     Oid::from(hash)
 }
 
@@ -234,7 +233,7 @@ fn finalize_pack_with_checksum(
     out.extend_from_slice(entries_body);
     let mut hasher = gix_hash::hasher(format.kind());
     hasher.update(&out);
-    let checksum = Oid::from(hasher.try_finalize().expect("pack checksum succeeds"));
+    let checksum = Oid::from(hasher.try_finalize().unwrap());
     out.extend_from_slice(checksum.as_bytes());
     (Bytes::from(out), checksum)
 }
@@ -251,7 +250,7 @@ pub fn write_pack_from_objects(
     format: ObjectFormat,
     objects: &[(ObjectKind, &[u8])],
 ) -> (Bytes, Oid) {
-    let count = u32::try_from(objects.len()).expect("test pack object count fits u32");
+    let count = u32::try_from(objects.len()).unwrap();
     let mut entries = Vec::new();
     for &(kind, data) in objects {
         encode_pack_entry_header(kind.as_u8(), data.len() as u64, &mut entries);
@@ -410,9 +409,7 @@ fn decode_pack_entry_header(
     }
 
     let kind = match type_code {
-        1..=4 => RawPackEntryKind::Base(
-            ObjectKind::from_u8(type_code).expect("type_code in 1..=4 is valid"),
-        ),
+        1..=4 => RawPackEntryKind::Base(ObjectKind::from_u8(type_code).unwrap()),
         6 => {
             let mut b = *input.get(pos).ok_or("truncated OFS_DELTA offset")?;
             pos += 1;

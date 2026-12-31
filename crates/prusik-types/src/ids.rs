@@ -587,7 +587,7 @@ impl UnixSeconds {
     /// `Z` for UTC).
     pub fn to_rfc3339(self, offset_seconds: i32) -> String {
         let offset = FixedOffset::east_opt(offset_seconds)
-            .unwrap_or_else(|| FixedOffset::east_opt(0).expect("zero offset is valid"));
+            .unwrap_or_else(|| FixedOffset::east_opt(0).unwrap());
         DateTime::from_timestamp(self.0, 0)
             .unwrap_or_default()
             .with_timezone(&offset)
