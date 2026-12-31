@@ -11,7 +11,20 @@ use prusik_types::{AccountDid, RepoDid, Visibility};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
+use crate::xrpc::XrpcQuery;
+
 type HmacSha256 = Hmac<Sha256>;
+
+/// Internal HTTP endpoint path used by `prusik ssh-gateway` to resolve
+/// repository visibility, owner, and collaborator allowlists.
+pub const SSH_REPO_ACCESS_ENDPOINT: &str = "/_internal/ssh/repo-access";
+
+/// Query parameters for `GET /_internal/ssh/repo-access`.
+#[derive(Debug, Clone, PartialEq, Eq, XrpcQuery)]
+pub struct SshRepoAccessQuery {
+    pub seg1: String,
+    pub seg2: Option<String>,
+}
 
 /// HTTP `Authorization` scheme name for internal SSH gateway tokens
 /// (`"PrusikSsh"`).

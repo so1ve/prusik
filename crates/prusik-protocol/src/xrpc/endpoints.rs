@@ -4,8 +4,8 @@
 use bytes::Bytes;
 
 use super::{
-    AccessFlags, AudiencePolicy, EndpointSpec, InboundEndpoint, NotFoundStyle, XrpcEndpoint,
-    XrpcMethod, XrpcProcedure, XrpcQuery, types,
+    AccessFlags, AudiencePolicy, EndpointFamily, EndpointSpec, InboundEndpoint, NotFoundStyle,
+    XrpcEndpoint, XrpcMethod, XrpcProcedure, XrpcQuery, types,
 };
 
 /// Knot-level membership record collection (`org.tangled.knot.member`).
@@ -87,42 +87,50 @@ define_inbound! {
     ResolveHandle => "com.atproto.identity.resolveHandle" => public_get(),
 
     // ── ATProto Sync queries ─────────────────────────────────────────────────
-    SyncListRepos => "com.atproto.sync.listRepos" => public_get(),
+    SyncListRepos => "com.atproto.sync.listRepos" => public_get()
+        .with_family(EndpointFamily::Sync),
     SyncGetLatestCommit => "com.atproto.sync.getLatestCommit" => optional_reader(
         Some("did"),
         NotFoundStyle::AtprotoRepo400,
         F_SPINDLE_LINKABLE_DEFAULT,
-    ),
+    )
+        .with_family(EndpointFamily::Sync),
     SyncGetRepoStatus => "com.atproto.sync.getRepoStatus" => optional_reader(
         Some("did"),
         NotFoundStyle::AtprotoRepo400,
         F_SPINDLE_LINKABLE,
-    ),
+    )
+        .with_family(EndpointFamily::Sync),
     SyncGetRepo => "com.atproto.sync.getRepo" => optional_reader(
         Some("did"),
         NotFoundStyle::AtprotoRepo400,
         F_LINKABLE_DEFAULT,
-    ),
+    )
+        .with_family(EndpointFamily::Sync),
     SyncGetRecord => "com.atproto.sync.getRecord" => optional_reader(
         Some("did"),
         NotFoundStyle::AtprotoRepo400,
         F_LINKABLE_INDEXER,
-    ),
+    )
+        .with_family(EndpointFamily::Sync),
     SyncGetBlocks => "com.atproto.sync.getBlocks" => optional_reader(
         Some("did"),
         NotFoundStyle::AtprotoRepo400,
         F_LINKABLE_DEFAULT,
-    ),
+    )
+        .with_family(EndpointFamily::Sync),
     SyncListBlobs => "com.atproto.sync.listBlobs" => optional_reader(
         Some("did"),
         NotFoundStyle::AtprotoRepo400,
         F_LINKABLE_INDEXER,
-    ),
+    )
+        .with_family(EndpointFamily::Sync),
     SyncGetBlob => "com.atproto.sync.getBlob" => optional_reader(
         Some("did"),
         NotFoundStyle::AtprotoRepo400,
         F_LINKABLE_INDEXER,
-    ),
+    )
+        .with_family(EndpointFamily::Sync),
 
     // ── ATProto Repo queries & mutations ─────────────────────────────────────
     GetRecord => "com.atproto.repo.getRecord" => optional_reader(
@@ -214,17 +222,21 @@ define_inbound! {
     ),
 
     // ── Private Spaces, Leases & Notify ──────────────────────────────────────
-    ListSpaces => "org.tangled.space.listSpaces" => knot_jwt_get(F_INDEXER_DEFAULT),
+    ListSpaces => "org.tangled.space.listSpaces" => knot_jwt_get(F_INDEXER_DEFAULT)
+        .with_family(EndpointFamily::Spaces),
     ListRepoOps => "org.tangled.space.listRepoOps" => optional_reader(
         Some("space"),
         NotFoundStyle::Space400,
         F_SPINDLE_LINKABLE_DEFAULT,
-    ),
+    )
+        .with_family(EndpointFamily::Spaces),
     RefreshLease => "org.tangled.space.refreshLease" => repo_jwt_post(
         AudiencePolicy::KnotOrRepo,
         NotFoundStyle::Repo404,
-    ),
-    RegisterNotify => "org.tangled.space.registerNotify" => knot_jwt_post(),
+    )
+        .with_family(EndpointFamily::Spaces),
+    RegisterNotify => "org.tangled.space.registerNotify" => knot_jwt_post()
+        .with_family(EndpointFamily::Spaces),
 
     // ── Credentials & Governance ─────────────────────────────────────────────
     ReserveKey => "org.tangled.repo.reserveKey" => knot_jwt_post(),
@@ -237,7 +249,8 @@ define_inbound! {
         NotFoundStyle::Repo404,
     ),
     CreateInviteCode => "org.tangled.temp.server.createInviteCode" => admin_post(),
-    RedeemInviteCode => "org.tangled.temp.server.redeemInviteCode" => knot_jwt_post(),
+    RedeemInviteCode => "org.tangled.temp.server.redeemInviteCode" => knot_jwt_post()
+        .with_family(EndpointFamily::Server),
 
     // ── Handover & Foster ────────────────────────────────────────────────────
     HandoverRepo => "org.tangled.temp.server.handoverRepo" => admin_post()

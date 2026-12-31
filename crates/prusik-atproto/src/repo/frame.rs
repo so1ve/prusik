@@ -189,6 +189,24 @@ pub fn error_frame(error: &str, message_text: &str) -> Result<Vec<u8>, AtprotoEr
     )
 }
 
+/// Encodes the canonical `FutureCursor` (`op = -1`) error frame when a
+/// subscriber's `?cursor=` exceeds `latest`.
+pub fn future_cursor_frame(cursor: i64, latest: i64) -> Result<Vec<u8>, AtprotoError> {
+    error_frame(
+        "FutureCursor",
+        &format!("cursor {cursor} is ahead of latest sequence {latest}"),
+    )
+}
+
+/// Encodes the canonical `OutdatedCursor` (`#info`) frame when a subscriber's
+/// `?cursor=` is older than the earliest retained sequence `oldest`.
+pub fn outdated_cursor_frame(cursor: i64, oldest: i64) -> Result<Vec<u8>, AtprotoError> {
+    info_frame(
+        "OutdatedCursor",
+        &format!("requested cursor {cursor} is older than earliest retained sequence {oldest}"),
+    )
+}
+
 /// Parameters for encoding and signing a Tangled `org.tangled.git.pushEvent`
 /// firehose frame.
 #[derive(Debug, Clone, Copy)]

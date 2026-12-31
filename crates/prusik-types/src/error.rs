@@ -84,6 +84,10 @@ impl WireError {
         self.0.detail.as_ref()
     }
 
+    pub fn is_invalid_swap(&self) -> bool {
+        matches!(self.0.detail, Some(WireErrorDetail::InvalidSwap { .. }))
+    }
+
     pub fn invalid_request(message: impl Into<String>) -> Self {
         Self::named(StatusCode::BAD_REQUEST, "InvalidRequest", message)
     }

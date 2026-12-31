@@ -1,10 +1,13 @@
 use std::collections::HashMap;
+use std::fmt;
+use std::str::FromStr;
 
 use bytes::Bytes;
 use prusik_types::{
     AccountDid, BlobCid, BranchName, ContributionPolicy, HandoverPhase, ImportStatusKind, KnotId,
-    ObjectFormat, Oid, RecordCid, RecordCollection, RecordRkey, RefName, RepoDid, RepoName,
-    RepoRkey, RepoRole, ServiceDid, Sha256Digest, StorageUsage, Tid, UnixSeconds, Visibility,
+    ObjectFormat, Oid, ParseError, RecordCid, RecordCollection, RecordRkey, RefName, RepoDid,
+    RepoName, RepoRkey, RepoRole, ServiceDid, Sha256Digest, StorageUsage, Tid, UnixSeconds,
+    Visibility,
 };
 use serde::{Deserialize, Serialize};
 use serde_with::base64::Base64;
@@ -180,16 +183,26 @@ impl ReflogSource {
             Self::System => "system",
         }
     }
+}
 
-    pub fn parse(raw: &str) -> Option<Self> {
+impl fmt::Display for ReflogSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ReflogSource {
+    type Err = ParseError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw {
-            "git-push" => Some(Self::GitPush),
-            "delete-branch" => Some(Self::DeleteBranch),
-            "reflog-restore" => Some(Self::ReflogRestore),
-            "import" => Some(Self::Import),
-            "mirror-sync" => Some(Self::MirrorSync),
-            "system" => Some(Self::System),
-            _ => None,
+            "git-push" => Ok(Self::GitPush),
+            "delete-branch" => Ok(Self::DeleteBranch),
+            "reflog-restore" => Ok(Self::ReflogRestore),
+            "import" => Ok(Self::Import),
+            "mirror-sync" => Ok(Self::MirrorSync),
+            "system" => Ok(Self::System),
+            _ => Err(ParseError::invalid("reflog source", raw)),
         }
     }
 }
@@ -243,12 +256,22 @@ impl PullMirrorSyncStatus {
             Self::Failed => "failed",
         }
     }
+}
 
-    pub fn parse(raw: &str) -> Option<Self> {
+impl fmt::Display for PullMirrorSyncStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for PullMirrorSyncStatus {
+    type Err = ParseError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw {
-            "ok" => Some(Self::Ok),
-            "failed" => Some(Self::Failed),
-            _ => None,
+            "ok" => Ok(Self::Ok),
+            "failed" => Ok(Self::Failed),
+            _ => Err(ParseError::invalid("pull mirror sync status", raw)),
         }
     }
 }

@@ -54,12 +54,16 @@ pub type ByteStream =
     Pin<Box<dyn futures::Stream<Item = Result<Bytes, error::PortError>> + 'static>>;
 
 pub use compute::{
-    ArchiveComputeRequest, ArchiveWireMode, CompactionRequest, CompactionSummary, ComputeOffload,
-    LocalForkRequest, OffloadedCompactionResult, OffloadedReceivePackResult, PreparedPackSummary,
-    ReceivePackCaps, RejectedRefCommand, RemoteSyncAuth, RemoteSyncRequest, RemoteSyncSummary,
-    RepoGitSnapshot, ReportStatusMode, STAGED_INDEX_SPILL_THRESHOLD, SideBandMode,
-    decode_git_snapshot_ndjson_gz, encode_staged_pack_index_ndjson, staged_index_key,
-    staged_snapshot_key,
+    ArchiveComputeRequest, ArchiveWireMode, COMPUTE_ENDPOINT_ARCHIVE, COMPUTE_ENDPOINT_COMPACT,
+    COMPUTE_ENDPOINT_LOCAL_FORK, COMPUTE_ENDPOINT_RECEIVE_PACK, COMPUTE_ENDPOINT_REMOTE_SYNC,
+    COMPUTE_ENDPOINT_UPLOAD_PACK, COMPUTE_HEADER_OBJECT_FORMAT, COMPUTE_HEADER_REPO_DID,
+    COMPUTE_HEADER_SIZE_LIMIT, COMPUTE_HEADER_SNAPSHOT_KEY, CompactionRequest, CompactionSummary,
+    ComputeOffload, LocalForkRequest, OffloadedCompactionResult, OffloadedReceivePackResult,
+    PreparedPackSummary, ReceivePackCaps, RejectedRefCommand, RemoteSyncAuth, RemoteSyncRequest,
+    RemoteSyncSummary, RepoGitSnapshot, ReportStatusMode, STAGED_INDEX_SPILL_THRESHOLD,
+    SideBandMode, StagedIndexRow, StagedObjectRow, decode_git_snapshot_ndjson_gz,
+    decode_staged_index_row, encode_staged_pack_index_ndjson, staged_index_key,
+    staged_snapshot_key, write_commit_line, write_snapshot_object_line,
 };
 pub use error::PortError;
 pub use firehose::{FirehoseFrame, FirehoseHub, FirehoseReplay};
@@ -70,7 +74,9 @@ pub use git_meta::{
     refs_snapshot_digest, walk_commit_graph_from_tip,
 };
 pub use object_store::{
-    ListPage, ObjectMeta, ObjectStore, PresignMethod, PresignRequest, PresignedUrl, PutOptions,
+    DEFAULT_PRESIGN_EXPIRES_SECS, LFS_GC_GRACE_SECS, LFS_UNVERIFIED_GRACE_SECS, ListPage,
+    ObjectMeta, ObjectStore, PresignMethod, PresignRequest, PresignedUrl, PutOptions,
+    UNVERIFIED_LFS_INITIAL_DELAY_SECS, lfs_repo_prefix, repo_object_prefixes,
 };
 pub use prusik_macros::portable_async_trait;
 pub use registry::{

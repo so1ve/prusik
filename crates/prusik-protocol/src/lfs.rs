@@ -6,6 +6,10 @@ use std::str::FromStr;
 
 use http::StatusCode;
 use prusik_ports::PortError;
+pub use prusik_ports::{
+    DEFAULT_PRESIGN_EXPIRES_SECS, LFS_GC_GRACE_SECS, LFS_UNVERIFIED_GRACE_SECS,
+    UNVERIFIED_LFS_INITIAL_DELAY_SECS,
+};
 use prusik_types::{ParseError, RefName, Sha256Digest, UnixSeconds, decode_hex, lowercase_hex};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use url::Url;
@@ -15,17 +19,16 @@ pub const HASH_ALGO_SHA256: &str = "sha256";
 const BASIC_TRANSFER: &str = "basic";
 pub const MAX_BATCH_OBJECTS: usize = 100;
 pub const DEFAULT_MAX_OBJECT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
-pub const DEFAULT_PRESIGN_EXPIRES_SECS: u64 = 900;
 /// Lifetime in seconds (30 minutes) of knot-signed `PrusikLfsVerify`
 /// capability tokens embedded in presigned `actions.verify.header`, safely
 /// outlasting the 15-minute presigned upload URL.
 pub const VERIFY_TOKEN_EXPIRES_SECS: u64 = DEFAULT_PRESIGN_EXPIRES_SECS + 900;
-/// Grace period (1 hour > 15m presign TTL) before unverified LFS blobs in
-/// object storage are deleted as abandoned uploads.
-pub const LFS_UNVERIFIED_GRACE_SECS: i64 = 3_600;
-/// Grace period (24 hours) before verified LFS objects not referenced by any
-/// live Git ref are garbage-collected.
-pub const LFS_GC_GRACE_SECS: i64 = 24 * 3_600;
+
+/// Canonical Git LFS HTTP route segments shared between `prusik-core` and
+/// `prusik-ssh`.
+pub const LFS_OBJECTS_ROUTE_PREFIX: &str = "info/lfs/objects";
+pub const LFS_BATCH_ROUTE_SUFFIX: &str = "info/lfs/objects/batch";
+pub const LFS_VERIFY_ROUTE_SUFFIX: &str = "info/lfs/objects/verify";
 
 const OID_HEX_LEN: usize = 64;
 

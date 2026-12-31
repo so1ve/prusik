@@ -41,7 +41,10 @@ pub use pkt::{
 };
 pub use reader::{PackObjectReader, pack_object_key};
 pub use remote::{
-    RemoteDiscovery, RemoteProtocol, RemoteRef, discover_remote_refs, fetch_remote_pack,
+    GIT_PROTOCOL_HEADER, GIT_PROTOCOL_V2, RECEIVE_PACK_ADVERT_MIME, RECEIVE_PACK_REQUEST_MIME,
+    RECEIVE_PACK_RESULT_MIME, RemoteDiscovery, RemoteProtocol, RemoteRef,
+    UPLOAD_ARCHIVE_REQUEST_MIME, UPLOAD_ARCHIVE_RESULT_MIME, UPLOAD_PACK_ADVERT_MIME,
+    UPLOAD_PACK_REQUEST_MIME, UPLOAD_PACK_RESULT_MIME, discover_remote_refs, fetch_remote_pack,
 };
 pub use wire::{
     BundleUriEntry, BundleUriRequest, DeepenSpec, FetchNegotiation, FetchRequest, LsRefsRequest,

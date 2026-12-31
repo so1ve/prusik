@@ -15,8 +15,8 @@ pub use cid::Cid;
 pub use commit::{Committed, SignedCommit, commit_records, diff};
 pub use frame::{
     CommitFrameParams, DecodedFrame, FrameOp, OpAction, PushEventEdit, PushEventFrameParams,
-    account_frame, commit_frame, decode_frame, error_frame, identity_frame, info_frame,
-    push_event_frame, stamp_frame_seq, sync_frame,
+    account_frame, commit_frame, decode_frame, error_frame, future_cursor_frame, identity_frame,
+    info_frame, outdated_cursor_frame, push_event_frame, stamp_frame_seq, sync_frame,
 };
 pub use ipld_core::ipld::Ipld;
 pub use json::{ipld_to_json, json_to_ipld};

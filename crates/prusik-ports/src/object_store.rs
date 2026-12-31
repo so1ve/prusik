@@ -1,11 +1,44 @@
 use std::ops::Range;
 
 use bytes::Bytes;
-use prusik_types::UnixSeconds;
+use prusik_types::{RepoDid, UnixSeconds};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::{ByteStream, MaybeSend, PortError, portable_async_trait};
+
+/// Default TTL in seconds (15 minutes) for presigned direct LFS upload/download
+/// URLs.
+pub const DEFAULT_PRESIGN_EXPIRES_SECS: u64 = 900;
+/// Grace period (1 hour > 15m presign TTL) before unverified LFS blobs in
+/// object storage are deleted as abandoned uploads.
+pub const LFS_UNVERIFIED_GRACE_SECS: i64 = 3_600;
+/// Grace period (24 hours) before verified LFS objects not referenced by any
+/// live Git ref are garbage-collected.
+pub const LFS_GC_GRACE_SECS: i64 = 24 * 3_600;
+/// Initial delay after creating an unverified LFS row before the maintenance
+/// sweeper first checks it (`LFS_UNVERIFIED_GRACE_SECS +
+/// DEFAULT_PRESIGN_EXPIRES_SECS`).
+pub const UNVERIFIED_LFS_INITIAL_DELAY_SECS: i64 =
+    LFS_UNVERIFIED_GRACE_SECS + DEFAULT_PRESIGN_EXPIRES_SECS as i64;
+
+/// Canonical object-store key prefix for a repository's Git LFS blobs.
+pub fn lfs_repo_prefix(repo: &RepoDid) -> String {
+    format!("lfs/{repo}/")
+}
+
+/// Canonical object-store key prefixes belonging to `repo`, cleaned up during
+/// `deleteRepo`.
+pub fn repo_object_prefixes(repo: &RepoDid) -> [String; 6] {
+    [
+        format!("packs/{repo}/"),
+        format!("bundles/{repo}/"),
+        format!("blobs/{repo}/"),
+        lfs_repo_prefix(repo),
+        format!("staging/snapshots/{repo}/"),
+        format!("staging/indexes/{repo}/"),
+    ]
+}
 
 /// Metadata returned for an object in blob/object storage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

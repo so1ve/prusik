@@ -282,11 +282,34 @@ impl AccessFlags {
     }
 }
 
+/// Health-check XRPC path exempt from auth and rate/concurrency limits.
+pub const HEALTH_PATH: &str = "/xrpc/_health";
+
+/// Public ATProto Firehose WebSocket path.
+pub const SUBSCRIBE_REPOS_PATH: &str = "/xrpc/com.atproto.sync.subscribeRepos";
+
+/// Canonical error message returned when a non-WebSocket HTTP request hits
+/// [`SUBSCRIBE_REPOS_PATH`].
+pub const SUBSCRIBE_REPOS_WS_REQUIRED_MSG: &str =
+    "com.atproto.sync.subscribeRepos requires a WebSocket upgrade";
+
+/// Logical dispatcher family of an inbound XRPC endpoint so routers dispatch
+/// with an exhaustive `match` instead of string-prefix heuristics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EndpointFamily {
+    Sync,
+    GitRead,
+    Spaces,
+    Server,
+    Repo,
+}
+
 /// Declarative runtime & authorization policy contract for an inbound XRPC
 /// endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EndpointSpec {
     pub nsid: &'static str,
+    pub family: EndpointFamily,
     pub method: XrpcMethod,
     pub auth: EndpointAuth,
     pub audience: AudiencePolicy,
@@ -300,6 +323,7 @@ impl EndpointSpec {
     pub const fn public_get(nsid: &'static str) -> Self {
         Self {
             nsid,
+            family: EndpointFamily::Server,
             method: XrpcMethod::Get,
             auth: EndpointAuth::Public,
             audience: AudiencePolicy::None,
@@ -318,6 +342,7 @@ impl EndpointSpec {
     ) -> Self {
         Self {
             nsid,
+            family: EndpointFamily::Repo,
             method: XrpcMethod::Get,
             auth: EndpointAuth::OptionalReader,
             audience: AudiencePolicy::KnotOrRepo,
@@ -337,11 +362,13 @@ impl EndpointSpec {
                 .union(AccessFlags::XRPC_LINKABLE)
                 .union(AccessFlags::INDEXER_READ),
         )
+        .with_family(EndpointFamily::GitRead)
     }
 
     pub const fn knot_jwt_get(nsid: &'static str, flags: AccessFlags) -> Self {
         Self {
             nsid,
+            family: EndpointFamily::Repo,
             method: XrpcMethod::Get,
             auth: EndpointAuth::RequiredJwt,
             audience: AudiencePolicy::KnotOnly,
@@ -355,6 +382,7 @@ impl EndpointSpec {
     pub const fn knot_jwt_post(nsid: &'static str) -> Self {
         Self {
             nsid,
+            family: EndpointFamily::Repo,
             method: XrpcMethod::Post,
             auth: EndpointAuth::RequiredJwt,
             audience: AudiencePolicy::KnotOnly,
@@ -372,6 +400,7 @@ impl EndpointSpec {
     ) -> Self {
         Self {
             nsid,
+            family: EndpointFamily::Repo,
             method: XrpcMethod::Post,
             auth: EndpointAuth::RequiredJwt,
             audience,
@@ -385,6 +414,7 @@ impl EndpointSpec {
     pub const fn admin_get(nsid: &'static str) -> Self {
         Self {
             nsid,
+            family: EndpointFamily::Server,
             method: XrpcMethod::Get,
             auth: EndpointAuth::AdminJwtOrBasic,
             audience: AudiencePolicy::KnotOnly,
@@ -398,6 +428,7 @@ impl EndpointSpec {
     pub const fn admin_post(nsid: &'static str) -> Self {
         Self {
             nsid,
+            family: EndpointFamily::Server,
             method: XrpcMethod::Post,
             auth: EndpointAuth::AdminJwtOrBasic,
             audience: AudiencePolicy::KnotOnly,
@@ -411,6 +442,7 @@ impl EndpointSpec {
     pub const fn body_signed_post(nsid: &'static str) -> Self {
         Self {
             nsid,
+            family: EndpointFamily::Server,
             method: XrpcMethod::Post,
             auth: EndpointAuth::BodySigned,
             audience: AudiencePolicy::None,
@@ -419,6 +451,11 @@ impl EndpointSpec {
             repo_param: None,
             flags: AccessFlags::NONE,
         }
+    }
+
+    pub const fn with_family(mut self, family: EndpointFamily) -> Self {
+        self.family = family;
+        self
     }
 
     pub const fn with_not_found(mut self, not_found: NotFoundStyle) -> Self {

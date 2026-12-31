@@ -13,6 +13,27 @@ use crate::{
     portable_async_trait,
 };
 
+/// Canonical stateless compute HTTP endpoint paths shared between
+/// `prusik compute` and `prusik-wasm`.
+pub const COMPUTE_ENDPOINT_RECEIVE_PACK: &str = "/_internal/compute/receive-pack";
+pub const COMPUTE_ENDPOINT_COMPACT: &str = "/_internal/compute/compact";
+pub const COMPUTE_ENDPOINT_REMOTE_SYNC: &str = "/_internal/compute/remote-sync";
+pub const COMPUTE_ENDPOINT_LOCAL_FORK: &str = "/_internal/compute/local-fork";
+pub const COMPUTE_ENDPOINT_UPLOAD_PACK: &str = "/_internal/compute/upload-pack";
+pub const COMPUTE_ENDPOINT_ARCHIVE: &str = "/_internal/compute/archive";
+
+/// Header carrying the target repository DID on streaming binary compute
+/// endpoints (`receive-pack`, `upload-pack`).
+pub const COMPUTE_HEADER_REPO_DID: &str = "x-prusik-repo-did";
+/// Header carrying the repository Git object format (`sha1` or `sha256`) on
+/// streaming binary compute endpoints (`receive-pack`, `upload-pack`).
+pub const COMPUTE_HEADER_OBJECT_FORMAT: &str = "x-prusik-object-format";
+/// Required header carrying the shared object-store key of a gzip-compressed
+/// NDJSON `RepoGitSnapshot` on streaming binary compute endpoints.
+pub const COMPUTE_HEADER_SNAPSHOT_KEY: &str = "x-prusik-snapshot-key";
+/// Structured header carrying the violated byte limit on HTTP `413` responses.
+pub const COMPUTE_HEADER_SIZE_LIMIT: &str = "x-prusik-size-limit";
+
 /// Row count (`objects.len() + commits.len()` for pack ingestion/sync/fork, or
 /// `new_objects.len()` for stateless compaction) above which compute executors
 /// spill pack index rows out-of-band as NDJSON to shared object storage
@@ -33,6 +54,48 @@ pub fn staged_index_key(repo: &RepoDid, pack_id: &str) -> String {
 /// [`RepoGitSnapshot`] belonging to `repo` and `tid`.
 pub fn staged_snapshot_key(repo: &RepoDid, tid: &Tid) -> String {
     format!("staging/snapshots/{repo}/{tid}.ndjson.gz")
+}
+
+/// Appends one compact 8-element `["o", ...]` snapshot object line (with
+/// `pack_id`) to `out`.
+pub fn write_snapshot_object_line(out: &mut Vec<u8>, loc: &PackLocation) -> Result<(), PortError> {
+    serde_json::to_writer(
+        &mut *out,
+        &(
+            "o",
+            loc.oid,
+            loc.kind.as_u8(),
+            loc.pack_id.as_str(),
+            loc.pack_offset,
+            loc.compressed_len,
+            loc.uncompressed_len,
+            loc.delta_base,
+        ),
+    )
+    .map_err(|err| PortError::Internal(format!("encode git snapshot object row: {err}")))?;
+    out.push(b'\n');
+    Ok(())
+}
+
+/// Appends one compact 8-element `["c", ...]` commit-graph line (shared by
+/// both repository snapshots and out-of-band staged pack indexes) to `out`.
+pub fn write_commit_line(out: &mut Vec<u8>, row: &CommitRow) -> Result<(), PortError> {
+    serde_json::to_writer(
+        &mut *out,
+        &(
+            "c",
+            row.oid,
+            row.tree_oid,
+            &row.parents,
+            row.author_time,
+            row.committer_time,
+            row.author_line.as_str(),
+            row.summary.as_str(),
+        ),
+    )
+    .map_err(|err| PortError::Internal(format!("encode git commit row: {err}")))?;
+    out.push(b'\n');
+    Ok(())
 }
 
 /// Encodes pack object locations and commit-graph rows into compact
@@ -75,26 +138,29 @@ pub fn encode_staged_pack_index_ndjson(
     }
 
     for row in commits {
-        serde_json::to_writer(
-            &mut out,
-            &(
-                "c",
-                row.oid,
-                row.tree_oid,
-                &row.parents,
-                row.author_time,
-                row.committer_time,
-                row.author_line.as_str(),
-                row.summary.as_str(),
-            ),
-        )
-        .map_err(|err| {
-            PortError::Internal(format!("failed to encode staged pack commit row: {err}"))
-        })?;
-        out.push(b'\n');
+        write_commit_line(&mut out, row)?;
     }
 
     Ok(Bytes::from(out))
+}
+
+/// Staged object row decoded from an out-of-band NDJSON pack index (pack ID is
+/// supplied by the owning `commitPush` / `applyCompaction` transaction).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedObjectRow {
+    pub oid: Oid,
+    pub kind: ObjectKind,
+    pub pack_offset: u64,
+    pub compressed_len: u64,
+    pub uncompressed_len: u64,
+    pub delta_base: Option<Oid>,
+}
+
+/// One decoded line from an out-of-band staged pack index NDJSON stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StagedIndexRow {
+    Object(StagedObjectRow),
+    Commit(CommitRow),
 }
 
 /// Point-in-time read-only snapshot of a repository's Git metadata and
@@ -143,6 +209,22 @@ where
         .ok_or_else(|| serde::de::Error::invalid_length(index, expecting))
 }
 
+fn decode_commit_seq<'de, A, V>(seq: &mut A, expecting: &V) -> Result<CommitRow, A::Error>
+where
+    A: serde::de::SeqAccess<'de>,
+    V: serde::de::Expected,
+{
+    Ok(CommitRow {
+        oid: next_seq_field(seq, 1, expecting)?,
+        tree_oid: next_seq_field(seq, 2, expecting)?,
+        parents: next_seq_field(seq, 3, expecting)?,
+        author_time: next_seq_field(seq, 4, expecting)?,
+        committer_time: next_seq_field(seq, 5, expecting)?,
+        author_line: next_seq_field(seq, 6, expecting)?,
+        summary: next_seq_field(seq, 7, expecting)?,
+    })
+}
+
 impl<'de> Deserialize<'de> for SnapshotBodyRow {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct RowVisitor;
@@ -178,24 +260,7 @@ impl<'de> Deserialize<'de> for SnapshotBodyRow {
                             delta_base,
                         })
                     }
-                    "c" => {
-                        let oid = next_seq_field(&mut seq, 1, &self)?;
-                        let tree_oid = next_seq_field(&mut seq, 2, &self)?;
-                        let parents = next_seq_field(&mut seq, 3, &self)?;
-                        let author_time = next_seq_field(&mut seq, 4, &self)?;
-                        let committer_time = next_seq_field(&mut seq, 5, &self)?;
-                        let author_line = next_seq_field(&mut seq, 6, &self)?;
-                        let summary = next_seq_field(&mut seq, 7, &self)?;
-                        SnapshotBodyRow::Commit(CommitRow {
-                            oid,
-                            tree_oid,
-                            parents,
-                            author_time,
-                            committer_time,
-                            author_line,
-                            summary,
-                        })
-                    }
+                    "c" => SnapshotBodyRow::Commit(decode_commit_seq(&mut seq, &self)?),
                     other => {
                         return Err(serde::de::Error::unknown_variant(other, &["o", "c"]));
                     }
@@ -209,6 +274,67 @@ impl<'de> Deserialize<'de> for SnapshotBodyRow {
 
         deserializer.deserialize_seq(RowVisitor)
     }
+}
+
+impl<'de> Deserialize<'de> for StagedIndexRow {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RowVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for RowVisitor {
+            type Value = StagedIndexRow;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a 7-element [\"o\", ...] or 8-element [\"c\", ...] staged index row")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let tag: Cow<'de, str> = next_seq_field(&mut seq, 0, &self)?;
+                let (row, expected_len) = match tag.as_ref() {
+                    "o" => {
+                        let oid = next_seq_field(&mut seq, 1, &self)?;
+                        let WireObjectKind(kind) = next_seq_field(&mut seq, 2, &self)?;
+                        let pack_offset = next_seq_field(&mut seq, 3, &self)?;
+                        let compressed_len = next_seq_field(&mut seq, 4, &self)?;
+                        let uncompressed_len = next_seq_field(&mut seq, 5, &self)?;
+                        let delta_base = next_seq_field(&mut seq, 6, &self)?;
+                        (
+                            StagedIndexRow::Object(StagedObjectRow {
+                                oid,
+                                kind,
+                                pack_offset,
+                                compressed_len,
+                                uncompressed_len,
+                                delta_base,
+                            }),
+                            7usize,
+                        )
+                    }
+                    "c" => (
+                        StagedIndexRow::Commit(decode_commit_seq(&mut seq, &self)?),
+                        8usize,
+                    ),
+                    other => {
+                        return Err(serde::de::Error::unknown_variant(other, &["o", "c"]));
+                    }
+                };
+                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(serde::de::Error::invalid_length(expected_len + 1, &self));
+                }
+                Ok(row)
+            }
+        }
+
+        deserializer.deserialize_seq(RowVisitor)
+    }
+}
+
+/// Decodes a single NDJSON line emitted by [`encode_staged_pack_index_ndjson`].
+pub fn decode_staged_index_row(line: &str) -> Result<StagedIndexRow, PortError> {
+    serde_json::from_str(line)
+        .map_err(|err| PortError::Corrupt(format!("invalid staged pack index NDJSON row: {err}")))
 }
 
 fn read_bounded_line<R: BufRead>(
@@ -487,6 +613,16 @@ pub enum RemoteSyncAuth {
         username: String,
         password: String,
     },
+}
+
+impl RemoteSyncAuth {
+    pub const fn scheme(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Bearer { .. } => "bearer",
+            Self::Basic { .. } => "basic",
+        }
+    }
 }
 
 impl fmt::Debug for RemoteSyncAuth {

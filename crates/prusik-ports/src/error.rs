@@ -1,5 +1,4 @@
 use prusik_types::{RecordCid, WireError};
-use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize};
 
 /// Unified error type returned by all platform port implementations.
@@ -40,104 +39,193 @@ pub enum PortError {
 }
 
 impl PortError {
-    pub fn is_transient(&self) -> bool {
+    pub const fn is_transient(&self) -> bool {
         matches!(self, Self::Unavailable(_) | Self::Timeout(_))
     }
+
+    /// Returns `true` for normal domain/client outcomes (`NotFound`,
+    /// `CasConflict`, `InvalidSwap`, `InvalidInput`, `AlreadyExists`,
+    /// `Unauthorized`) that should not be logged as unexpected DO RPC errors.
+    pub const fn is_expected_rpc_error(&self) -> bool {
+        matches!(
+            self,
+            Self::NotFound(_)
+                | Self::CasConflict(_)
+                | Self::InvalidSwap { .. }
+                | Self::InvalidInput(_)
+                | Self::AlreadyExists(_)
+                | Self::Unauthorized(_)
+        )
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+enum PortErrorWireRef<'a> {
+    NotFound {
+        message: &'a str,
+    },
+    AlreadyExists {
+        message: &'a str,
+    },
+    CasConflict {
+        message: &'a str,
+    },
+    InvalidSwap {
+        uri: &'a str,
+        current_cid: &'a RecordCid,
+        message: &'a str,
+    },
+    InvalidInput {
+        message: &'a str,
+    },
+    QuotaExceeded {
+        message: &'a str,
+    },
+    Unauthorized {
+        message: &'a str,
+    },
+    Unavailable {
+        message: &'a str,
+    },
+    Timeout {
+        message: &'a str,
+    },
+    BlockedHost {
+        message: &'a str,
+    },
+    TooLarge {
+        limit: u64,
+    },
+    Unsupported {
+        message: &'a str,
+    },
+    Corrupt {
+        message: &'a str,
+    },
+    Internal {
+        message: &'a str,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+enum PortErrorWire {
+    NotFound {
+        #[serde(default)]
+        message: String,
+    },
+    AlreadyExists {
+        #[serde(default)]
+        message: String,
+    },
+    CasConflict {
+        #[serde(default)]
+        message: String,
+    },
+    InvalidSwap {
+        uri: String,
+        current_cid: RecordCid,
+        #[serde(default)]
+        message: String,
+    },
+    InvalidInput {
+        #[serde(default)]
+        message: String,
+    },
+    QuotaExceeded {
+        #[serde(default)]
+        message: String,
+    },
+    Unauthorized {
+        #[serde(default)]
+        message: String,
+    },
+    Unavailable {
+        #[serde(default)]
+        message: String,
+    },
+    Timeout {
+        #[serde(default)]
+        message: String,
+    },
+    BlockedHost {
+        #[serde(default)]
+        message: String,
+    },
+    TooLarge {
+        limit: u64,
+    },
+    Unsupported {
+        #[serde(default)]
+        message: String,
+    },
+    Corrupt {
+        #[serde(default)]
+        message: String,
+    },
+    Internal {
+        #[serde(default)]
+        message: String,
+    },
 }
 
 impl Serialize for PortError {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let (code, message) = match self {
+        let wire = match self {
+            Self::NotFound(m) => PortErrorWireRef::NotFound { message: m },
+            Self::AlreadyExists(m) => PortErrorWireRef::AlreadyExists { message: m },
+            Self::CasConflict(m) => PortErrorWireRef::CasConflict { message: m },
             Self::InvalidSwap {
                 uri,
                 current_cid,
                 message,
-            } => {
-                let mut map = serializer.serialize_map(Some(4))?;
-                map.serialize_entry("code", "invalid_swap")?;
-                map.serialize_entry("uri", uri)?;
-                map.serialize_entry("current_cid", current_cid)?;
-                map.serialize_entry("message", message)?;
-                return map.end();
-            }
-            Self::TooLarge { limit } => {
-                let mut map = serializer.serialize_map(Some(2))?;
-                map.serialize_entry("code", "too_large")?;
-                map.serialize_entry("limit", limit)?;
-                return map.end();
-            }
-            Self::NotFound(m) => ("not_found", m),
-            Self::AlreadyExists(m) => ("already_exists", m),
-            Self::CasConflict(m) => ("cas_conflict", m),
-            Self::InvalidInput(m) => ("invalid_input", m),
-            Self::QuotaExceeded(m) => ("quota_exceeded", m),
-            Self::Unauthorized(m) => ("unauthorized", m),
-            Self::Unavailable(m) => ("unavailable", m),
-            Self::Timeout(m) => ("timeout", m),
-            Self::BlockedHost(m) => ("blocked_host", m),
-            Self::Unsupported(m) => ("unsupported", m),
-            Self::Corrupt(m) => ("corrupt", m),
-            Self::Internal(m) => ("internal", m),
+            } => PortErrorWireRef::InvalidSwap {
+                uri,
+                current_cid,
+                message,
+            },
+            Self::InvalidInput(m) => PortErrorWireRef::InvalidInput { message: m },
+            Self::QuotaExceeded(m) => PortErrorWireRef::QuotaExceeded { message: m },
+            Self::Unauthorized(m) => PortErrorWireRef::Unauthorized { message: m },
+            Self::Unavailable(m) => PortErrorWireRef::Unavailable { message: m },
+            Self::Timeout(m) => PortErrorWireRef::Timeout { message: m },
+            Self::BlockedHost(m) => PortErrorWireRef::BlockedHost { message: m },
+            Self::TooLarge { limit } => PortErrorWireRef::TooLarge { limit: *limit },
+            Self::Unsupported(m) => PortErrorWireRef::Unsupported { message: m },
+            Self::Corrupt(m) => PortErrorWireRef::Corrupt { message: m },
+            Self::Internal(m) => PortErrorWireRef::Internal { message: m },
         };
-        let mut map = serializer.serialize_map(Some(2))?;
-        map.serialize_entry("code", code)?;
-        map.serialize_entry("message", message)?;
-        map.end()
+        wire.serialize(serializer)
     }
 }
 
 impl<'de> Deserialize<'de> for PortError {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Wire {
-            code: String,
-            #[serde(default)]
-            message: String,
-            #[serde(default)]
-            uri: Option<String>,
-            #[serde(default)]
-            current_cid: Option<RecordCid>,
-            #[serde(default)]
-            limit: Option<u64>,
-        }
-
-        let wire = Wire::deserialize(deserializer)?;
-        match wire.code.as_str() {
-            "not_found" => Ok(Self::NotFound(wire.message)),
-            "already_exists" => Ok(Self::AlreadyExists(wire.message)),
-            "cas_conflict" => Ok(Self::CasConflict(wire.message)),
-            "invalid_swap" => {
-                let uri = wire
-                    .uri
-                    .ok_or_else(|| serde::de::Error::missing_field("uri"))?;
-                let current_cid = wire
-                    .current_cid
-                    .ok_or_else(|| serde::de::Error::missing_field("current_cid"))?;
-                Ok(Self::InvalidSwap {
-                    uri,
-                    current_cid,
-                    message: wire.message,
-                })
-            }
-            "invalid_input" => Ok(Self::InvalidInput(wire.message)),
-            "quota_exceeded" => Ok(Self::QuotaExceeded(wire.message)),
-            "unauthorized" => Ok(Self::Unauthorized(wire.message)),
-            "unavailable" => Ok(Self::Unavailable(wire.message)),
-            "timeout" => Ok(Self::Timeout(wire.message)),
-            "blocked_host" => Ok(Self::BlockedHost(wire.message)),
-            "too_large" => {
-                let limit = wire
-                    .limit
-                    .ok_or_else(|| serde::de::Error::missing_field("limit"))?;
-                Ok(Self::TooLarge { limit })
-            }
-            "unsupported" => Ok(Self::Unsupported(wire.message)),
-            "corrupt" => Ok(Self::Corrupt(wire.message)),
-            "internal" => Ok(Self::Internal(wire.message)),
-            other => Err(serde::de::Error::custom(format!(
-                "unknown PortError code: {other}"
-            ))),
-        }
+        Ok(match PortErrorWire::deserialize(deserializer)? {
+            PortErrorWire::NotFound { message } => Self::NotFound(message),
+            PortErrorWire::AlreadyExists { message } => Self::AlreadyExists(message),
+            PortErrorWire::CasConflict { message } => Self::CasConflict(message),
+            PortErrorWire::InvalidSwap {
+                uri,
+                current_cid,
+                message,
+            } => Self::InvalidSwap {
+                uri,
+                current_cid,
+                message,
+            },
+            PortErrorWire::InvalidInput { message } => Self::InvalidInput(message),
+            PortErrorWire::QuotaExceeded { message } => Self::QuotaExceeded(message),
+            PortErrorWire::Unauthorized { message } => Self::Unauthorized(message),
+            PortErrorWire::Unavailable { message } => Self::Unavailable(message),
+            PortErrorWire::Timeout { message } => Self::Timeout(message),
+            PortErrorWire::BlockedHost { message } => Self::BlockedHost(message),
+            PortErrorWire::TooLarge { limit } => Self::TooLarge { limit },
+            PortErrorWire::Unsupported { message } => Self::Unsupported(message),
+            PortErrorWire::Corrupt { message } => Self::Corrupt(message),
+            PortErrorWire::Internal { message } => Self::Internal(message),
+        })
     }
 }
 

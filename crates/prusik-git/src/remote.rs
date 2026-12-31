@@ -13,10 +13,16 @@ use crate::pack_format::{PACK_HEADER_LEN, PACK_MAGIC, empty_pack};
 use crate::pkt::{self, PktLine, SidebandChannel};
 use crate::wire::{DEFAULT_AGENT, decode_utf8_line, parse_typed_oid, trim_lf_bytes};
 
-const GIT_PROTOCOL_HEADER: HeaderName = HeaderName::from_static("git-protocol");
-const UPLOAD_PACK_REQUEST_MIME: &str = "application/x-git-upload-pack-request";
-const UPLOAD_PACK_RESULT_MIME: &str = "application/x-git-upload-pack-result";
-const UPLOAD_PACK_ADVERT_MIME: &str = "application/x-git-upload-pack-advertisement";
+pub const GIT_PROTOCOL_HEADER: HeaderName = HeaderName::from_static("git-protocol");
+pub const GIT_PROTOCOL_V2: &str = "version=2";
+pub const UPLOAD_PACK_REQUEST_MIME: &str = "application/x-git-upload-pack-request";
+pub const UPLOAD_PACK_RESULT_MIME: &str = "application/x-git-upload-pack-result";
+pub const UPLOAD_PACK_ADVERT_MIME: &str = "application/x-git-upload-pack-advertisement";
+pub const RECEIVE_PACK_REQUEST_MIME: &str = "application/x-git-receive-pack-request";
+pub const RECEIVE_PACK_RESULT_MIME: &str = "application/x-git-receive-pack-result";
+pub const RECEIVE_PACK_ADVERT_MIME: &str = "application/x-git-receive-pack-advertisement";
+pub const UPLOAD_ARCHIVE_REQUEST_MIME: &str = "application/x-git-upload-archive-request";
+pub const UPLOAD_ARCHIVE_RESULT_MIME: &str = "application/x-git-upload-archive-result";
 
 /// Git Smart HTTP wire protocol version negotiated with a remote server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
