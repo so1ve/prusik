@@ -10,6 +10,7 @@ mod delta;
 mod emit;
 mod error;
 mod filter;
+mod fsck;
 mod hash;
 mod object;
 mod pack;
@@ -27,6 +28,7 @@ pub use compact::{
 };
 pub use error::GitError;
 pub use filter::FetchFilter;
+pub use fsck::fsck_object;
 pub use object::{ParsedTreeEntry, extract_commit_row, parse_tag_target, parse_tree_entries};
 pub use pack::{IngestedPack, ingest_pack};
 pub use pack_stream::{PackFeedStatus, PackStreamFramer};

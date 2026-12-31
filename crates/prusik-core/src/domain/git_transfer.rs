@@ -284,13 +284,43 @@ async fn finish_receive_pack_commit(
     pusher: &AccountDid,
     caps: &ReceivePackCaps,
     push_options: &[String],
-    push: PreparedPush,
+    mut push: PreparedPush,
 ) -> Result<ReceivePackReport, ReceivePackOutcome> {
     let current_refs = svc
         .meta
         .list_refs(&repo.did)
         .await
         .map_err(|err| ReceivePackOutcome::WireError(WireError::from(err)))?;
+
+    // Re-enforce ref-mutation policy against authoritative live refs (covers
+    // concurrent `setDefaultBranch` races between staging/classification and
+    // commit).
+    let mut rejected_live = false;
+    let mut kept_updates = Vec::with_capacity(push.ref_updates.len());
+    for upd in push.ref_updates {
+        if let Err(reason) = compute::validate_ref_update_policy(&current_refs.default_branch, &upd)
+        {
+            rejected_live = true;
+            for status in &mut push.statuses {
+                if status.ref_name == upd.name.as_str() && status.error.is_none() {
+                    status.error = Some(reason.to_owned());
+                }
+            }
+        } else {
+            kept_updates.push(upd);
+        }
+    }
+    push.ref_updates = kept_updates;
+    if rejected_live {
+        if caps.atomic {
+            let atomic_statuses = mark_ok_statuses_ng(push.statuses, "atomic push failed");
+            return Err(report_err(None, atomic_statuses, caps));
+        }
+        if push.ref_updates.is_empty() {
+            return Err(report_err(None, push.statuses, caps));
+        }
+    }
+
     let next_refs = compute::apply_ref_updates_preview(&current_refs, &push.ref_updates);
 
     if let Err(err) = publish::commit_refs_push_and_notify(
@@ -614,7 +644,7 @@ pub async fn execute_receive_pack(
         Err(err) => return ReceivePackOutcome::WireError(WireError::from(err)),
     };
 
-    let classified = compute::classify_receive_commands(&parsed.commands);
+    let classified = compute::classify_receive_commands(&parsed.commands, &repo.default_branch);
     let valid_updates = classified.ref_updates;
     let required_targets = classified.required_targets;
     let had_rejected_command = !classified.rejected_commands.is_empty();

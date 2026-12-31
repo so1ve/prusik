@@ -1686,7 +1686,7 @@ fn connectivity_rejects_dangling_refs_type_confusion_and_allows_gitlinks() {
         let ok_blob_oid = compute_object_oid(format, ObjectKind::Blob, &ok_blob);
         let sub_tree = make_tree(&[
             ("100644", "file.txt", ok_blob_oid),
-            ("160000", "vendor/lib", submod_commit),
+            ("160000", "vendor-lib", submod_commit),
         ]);
         let sub_tree_oid = compute_object_oid(format, ObjectKind::Tree, &sub_tree);
         let c_sub = make_commit(sub_tree_oid, &[], 1_700_000_000, "with submodule\n");
@@ -1709,6 +1709,34 @@ fn connectivity_rejects_dangling_refs_type_confusion_and_allows_gitlinks() {
         )
         .await
         .unwrap();
+
+        // 5. Ingress fsck rejects path traversal / .gitmodules symlink /
+        //    unsorted trees.
+        let sym_target = b".git/hooks".to_vec();
+        let sym_oid = compute_object_oid(format, ObjectKind::Blob, &sym_target);
+        let evil_tree = make_tree(&[("120000", ".gitmodules", sym_oid)]);
+        let evil_tree_oid = compute_object_oid(format, ObjectKind::Tree, &evil_tree);
+        let evil_commit = make_commit(evil_tree_oid, &[], 1_700_000_001, "evil\n");
+        let evil_commit_oid = compute_object_oid(format, ObjectKind::Commit, &evil_commit);
+        let (evil_pack, _) = write_pack_from_objects(
+            format,
+            &[
+                (ObjectKind::Blob, &sym_target),
+                (ObjectKind::Tree, &evil_tree),
+                (ObjectKind::Commit, &evil_commit),
+            ],
+        );
+        let fsck_err = ingest_pack(
+            evil_pack,
+            "p-evil",
+            format,
+            limits,
+            Some(&reader),
+            &[evil_commit_oid],
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(fsck_err, GitError::Fsck { .. }));
     });
 }
 

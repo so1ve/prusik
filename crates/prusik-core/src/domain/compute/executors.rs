@@ -606,7 +606,8 @@ pub async fn execute_receive_pack(
         load_snapshot_reader(ctx, &repo_did, snapshot_key, Some(object_format)).await?;
 
     let parsed = parse_receive_pack_request(&body, object_format)?;
-    let classified = classify_receive_commands(&parsed.commands);
+    let snapshot_refs = meta.list_refs(&repo_did).await?;
+    let classified = classify_receive_commands(&parsed.commands, &snapshot_refs.default_branch);
 
     let caps = parsed.caps;
     let push_options = parsed.push_options;

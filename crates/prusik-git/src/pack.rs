@@ -6,6 +6,7 @@ use prusik_types::{ObjectFormat, ObjectKind, Oid, PackLimits, RepoDid};
 
 use crate::delta::apply_delta_bounded;
 use crate::error::GitError;
+use crate::fsck::fsck_object;
 use crate::hash::{PackHasher, try_compute_object_oid};
 use crate::object::{extract_commit_row, iter_tree_children, parse_tag_header};
 use crate::pack_format::{
@@ -616,6 +617,7 @@ impl PackResolver {
         delta_base: Option<Oid>,
     ) -> Result<(), GitError> {
         let uncompressed_len = data.len() as u64;
+        fsck_object(oid, kind, &data, self.format)?;
         if kind == ObjectKind::Commit && self.seen_commits.insert(oid) {
             let row = extract_commit_row(oid, &data, self.format)?;
             self.commits.push((idx, row));

@@ -4941,3 +4941,198 @@ fn local_upload_pack_with_compute_offload_runs_find_common_haves_only_once() {
         );
     });
 }
+
+#[test]
+fn receive_pack_forbids_default_branch_deletion_and_enforces_ingress_fsck() {
+    block_on(async {
+        let h = Harness::new();
+        let repo_did_str = h.create_repo("fsck-default-guard", false, "fdg-cr").await;
+        let repo_did = RepoDid::new(&repo_did_str).unwrap();
+        let null = Oid::null(ObjectFormat::Sha1);
+
+        let (c1, pack1) = make_single_file_commit("a.txt", b"hello\n", "init");
+        assert_eq!(
+            h.push_pack(&repo_did_str, null, c1, "refs/heads/main", &pack1, "fdg-p1")
+                .await
+                .status,
+            StatusCode::OK
+        );
+        assert_eq!(
+            h.push_pack(&repo_did_str, null, c1, "refs/heads/feat", &[], "fdg-p2")
+                .await
+                .status,
+            StatusCode::OK
+        );
+
+        // 1. Direct deletion of default branch via receive-pack is rejected.
+        let del_main = h
+            .push_pack(
+                &repo_did_str,
+                c1,
+                null,
+                "refs/heads/main",
+                &[],
+                "fdg-del-main",
+            )
+            .await;
+        assert_eq!(del_main.status, StatusCode::OK);
+        let del_main_text = String::from_utf8_lossy(body_bytes(&del_main));
+        assert!(
+            del_main_text
+                .contains("ng refs/heads/main cannot delete the repository's default branch")
+        );
+        assert!(
+            h.meta
+                .list_refs(&repo_did)
+                .await
+                .unwrap()
+                .refs
+                .contains_key(&RefName::new("refs/heads/main").unwrap())
+        );
+
+        // 2. Atomic push mixing valid non-default delete + default delete rolls
+        //    back all refs.
+        let mut atomic_body = Vec::new();
+        write_str(
+            &mut atomic_body,
+            &format!("{c1} {null} refs/heads/feat\0atomic delete-refs report-status\n"),
+        )
+        .unwrap();
+        write_str(&mut atomic_body, &format!("{c1} {null} refs/heads/main\n")).unwrap();
+        write_flush(&mut atomic_body);
+
+        let tok_atomic = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            &repo_did_str,
+            "org.tangled.git.receivePack",
+            "fdg-atomic",
+        );
+        let atomic_resp = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    format!("/{repo_did_str}/git-receive-pack"),
+                    atomic_body.clone(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {tok_atomic}")),
+            )
+            .await;
+        let atomic_text = String::from_utf8_lossy(body_bytes(&atomic_resp));
+        assert!(atomic_text.contains("ng refs/heads/feat atomic push failed"));
+        assert!(
+            atomic_text
+                .contains("ng refs/heads/main cannot delete the repository's default branch")
+        );
+        let refs_after = h.meta.list_refs(&repo_did).await.unwrap();
+        assert!(
+            refs_after
+                .refs
+                .contains_key(&RefName::new("refs/heads/feat").unwrap())
+        );
+        assert!(
+            refs_after
+                .refs
+                .contains_key(&RefName::new("refs/heads/main").unwrap())
+        );
+
+        // 3. Offloaded receive-pack also rejects default branch deletion.
+        let snap_key = compute::stage_git_snapshot(&h.service, &repo_did, false)
+            .await
+            .unwrap();
+        let offloaded = compute::execute_receive_pack(
+            &h.compute_context(),
+            repo_did.clone(),
+            ObjectFormat::Sha1,
+            &snap_key,
+            Bytes::from(atomic_body),
+        )
+        .await
+        .unwrap();
+        let tok_off = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            &repo_did_str,
+            "org.tangled.git.receivePack",
+            "fdg-off",
+        );
+        let off_resp = transfer::commit_streaming_receive_pack(
+            &h.service,
+            CoreRequest::post(format!("/{repo_did_str}/git-receive-pack"), Vec::new())
+                .with_header(header::AUTHORIZATION, &format!("Bearer {tok_off}")),
+            offloaded,
+        )
+        .await;
+        let off_text = String::from_utf8_lossy(body_bytes(&off_resp));
+        assert!(off_text.contains("ng refs/heads/feat atomic push failed"));
+        assert!(
+            off_text.contains("ng refs/heads/main cannot delete the repository's default branch")
+        );
+
+        // 4. Non-default branch deletion still succeeds.
+        let del_feat = h
+            .push_pack(
+                &repo_did_str,
+                c1,
+                null,
+                "refs/heads/feat",
+                &[],
+                "fdg-del-feat",
+            )
+            .await;
+        let del_feat_text = String::from_utf8_lossy(body_bytes(&del_feat));
+        assert!(del_feat_text.contains("ok refs/heads/feat"));
+        assert!(
+            !h.meta
+                .list_refs(&repo_did)
+                .await
+                .unwrap()
+                .refs
+                .contains_key(&RefName::new("refs/heads/feat").unwrap())
+        );
+
+        // 5. Ingress fsck rejects a malicious .gitmodules symlink push.
+        let sym_blob = b".git/hooks".to_vec();
+        let sym_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, &sym_blob);
+        let mut evil_tree = Vec::new();
+        evil_tree.extend_from_slice(b"120000 .gitmodules\0");
+        evil_tree.extend_from_slice(sym_oid.as_bytes());
+        let evil_tree_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tree, &evil_tree);
+        let evil_commit = format!(
+            "tree {evil_tree_oid}\nauthor Alice <alice@example.com> 1700000002 +0000\ncommitter Alice <alice@example.com> 1700000002 +0000\n\nevil\n"
+        )
+        .into_bytes();
+        let evil_commit_oid =
+            compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, &evil_commit);
+        let (evil_pack, _) = write_pack_from_objects(
+            ObjectFormat::Sha1,
+            &[
+                (ObjectKind::Blob, sym_blob.as_slice()),
+                (ObjectKind::Tree, evil_tree.as_slice()),
+                (ObjectKind::Commit, evil_commit.as_slice()),
+            ],
+        );
+        let evil_resp = h
+            .push_pack(
+                &repo_did_str,
+                null,
+                evil_commit_oid,
+                "refs/heads/evil",
+                &evil_pack,
+                "fdg-evil",
+            )
+            .await;
+        assert_eq!(evil_resp.status, StatusCode::OK);
+        let evil_text = String::from_utf8_lossy(body_bytes(&evil_resp));
+        assert!(evil_text.contains("unpack fsck error"), "got: {evil_text}");
+        assert!(evil_text.contains("ng refs/heads/evil unpack failed"));
+        assert!(
+            !h.meta
+                .list_refs(&repo_did)
+                .await
+                .unwrap()
+                .refs
+                .contains_key(&RefName::new("refs/heads/evil").unwrap())
+        );
+    });
+}

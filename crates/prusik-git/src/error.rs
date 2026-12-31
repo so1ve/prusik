@@ -41,6 +41,9 @@ pub enum GitError {
 
     #[error("corrupt git object{}: {message}", oid.map(|o| format!(" {o}")).unwrap_or_default())]
     CorruptObject { oid: Option<Oid>, message: String },
+
+    #[error("fsck error in git object {oid}: {message}")]
+    Fsck { oid: Oid, message: String },
 }
 
 impl From<GitError> for WireError {
@@ -54,7 +57,8 @@ impl From<GitError> for WireError {
             | GitError::MissingDeltaBase(_)
             | GitError::MissingObject(_)
             | GitError::ObjectTypeMismatch { .. }
-            | GitError::UnsupportedObjectFormat { .. }) => Self::invalid_request(e.to_string()),
+            | GitError::UnsupportedObjectFormat { .. }
+            | GitError::Fsck { .. }) => Self::invalid_request(e.to_string()),
         }
     }
 }

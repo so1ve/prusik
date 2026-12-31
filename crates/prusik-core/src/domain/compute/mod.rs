@@ -147,7 +147,24 @@ pub(crate) struct ClassifiedReceiveCommands {
     pub(crate) statuses: Vec<RefStatus>,
 }
 
-pub(crate) fn classify_receive_commands(commands: &[ReceiveCommand]) -> ClassifiedReceiveCommands {
+/// Enforces shared repository ref-mutation invariants across Git receive-pack
+/// and XRPC ref mutations.
+pub(crate) fn validate_ref_update_policy(
+    default_branch: &BranchName,
+    update: &RefUpdate,
+) -> Result<(), &'static str> {
+    if matches!(update.transition, RefTransition::Delete { .. })
+        && update.name == default_branch.head_ref()
+    {
+        return Err("cannot delete the repository's default branch");
+    }
+    Ok(())
+}
+
+pub(crate) fn classify_receive_commands(
+    commands: &[ReceiveCommand],
+    default_branch: &BranchName,
+) -> ClassifiedReceiveCommands {
     let mut ref_updates = Vec::with_capacity(commands.len());
     let mut rejected_commands = Vec::new();
     let mut required_targets = Vec::new();
@@ -173,6 +190,14 @@ pub(crate) fn classify_receive_commands(commands: &[ReceiveCommand]) -> Classifi
             }
             RefClassification::Public(_) => {
                 if let Some(upd) = cmd.to_ref_update() {
+                    if let Err(reason) = validate_ref_update_policy(default_branch, &upd) {
+                        rejected_commands.push(RejectedRefCommand {
+                            raw_ref: cmd.raw_ref.clone(),
+                            reason: reason.to_owned(),
+                        });
+                        statuses.push(RefStatus::ng(&cmd.raw_ref, reason));
+                        continue;
+                    }
                     if let Some(new_oid) = upd.transition.new_oid() {
                         required_targets.push(new_oid);
                     }

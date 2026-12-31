@@ -31,7 +31,7 @@ use self::imports::{
 };
 use crate::KnotService;
 use crate::access::policy;
-use crate::domain::spindle;
+use crate::domain::{compute, spindle};
 use crate::http_types::CoreResult;
 use crate::social::{
     IndexerAllowRecord, IndexerBlocksRecord, ManifestMeta, ManifestRecord, ManifestSource,
@@ -695,22 +695,27 @@ pub async fn delete_branch(
     }
 
     let mut snapshot = svc.meta.list_refs(&hosted.did).await?;
-    if branch == &snapshot.default_branch {
-        return Err(WireError::invalid_request(
-            "cannot delete the repository's default branch",
-        ));
-    }
     let ref_name = branch.head_ref();
-    let Some(old_oid) = snapshot.refs.remove(&ref_name) else {
+    let Some(&old_oid) = snapshot.refs.get(&ref_name) else {
+        if branch == &snapshot.default_branch {
+            return Err(WireError::invalid_request(
+                "cannot delete the repository's default branch",
+            ));
+        }
         return Err(WireError::not_found(format!(
             "branch {branch} does not exist"
         )));
     };
 
     let ref_update = RefUpdate {
-        name: ref_name,
+        name: ref_name.clone(),
         transition: RefTransition::Delete { old: old_oid },
     };
+    if let Err(reason) = compute::validate_ref_update_policy(&snapshot.default_branch, &ref_update)
+    {
+        return Err(WireError::invalid_request(reason));
+    }
+    snapshot.refs.remove(&ref_name);
     publish::commit_refs_push_and_notify(
         svc,
         &hosted.did,
