@@ -1,6 +1,6 @@
 import { splitCommitMessage } from '#lib/utils/format.ts';
 import { formatDateGroup, formatRelativeTime, parseTimestampMs } from '#lib/utils/time.ts';
-import type { CommitMeta, CommitSummary, OwnerProfile } from './types.ts';
+import type { CommitMeta, CommitSignature, CommitSummary, OwnerProfile } from './types.ts';
 import {
 	CONCURRENCY,
 	cached,
@@ -22,6 +22,7 @@ export interface WireCommit {
 	author: WireSignature;
 	committer: WireSignature;
 	message: string;
+	signature?: CommitSignature;
 }
 
 interface DidDoc {
@@ -284,7 +285,8 @@ export async function enrichCommitMeta(
 	message: string,
 	author: WireSignature,
 	committer: WireSignature,
-	fallbackAuthor = 'unknown'
+	fallbackAuthor = 'unknown',
+	signature?: CommitSignature
 ): Promise<CommitMeta> {
 	const { subject } = splitCommitMessage(message);
 	const lookup = authorLookupFromCommit(author);
@@ -296,7 +298,8 @@ export async function enrichCommitMeta(
 		author: author.name || committer.name || fallbackAuthor,
 		authorHandle: profile?.handle,
 		authorAvatar: profile?.avatar,
-		date: formatRelativeTime(author.when || committer.when)
+		date: formatRelativeTime(author.when || committer.when),
+		signature
 	};
 }
 
@@ -313,7 +316,8 @@ export async function enrichCommitSummaries(commits: WireCommit[]): Promise<Comm
 			body,
 			author: commit.author.name || commit.committer.name || 'unknown',
 			date: formatRelativeTime(when),
-			timestampMs: parseTimestampMs(when)
+			timestampMs: parseTimestampMs(when),
+			signature: commit.signature
 		};
 	});
 

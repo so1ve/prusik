@@ -2,6 +2,7 @@
 	import { Ellipsis, Folder, GitCommitHorizontal } from '@lucide/svelte';
 	import AuthorChip from '#lib/components/AuthorChip.svelte';
 	import CopyButton from '#lib/components/CopyButton.svelte';
+	import SignatureBadge from '#lib/components/SignatureBadge.svelte';
 	import type { CommitSummary } from '#lib/knot/types.ts';
 
 	interface Props {
@@ -84,6 +85,7 @@
 						</div>
 
 						<div class="commit-actions row-above">
+							<SignatureBadge signature={commit.signature} />
 							<div class="sha-group">
 								<a
 									href="{repoBase}/commits/{commit.fullSha}"

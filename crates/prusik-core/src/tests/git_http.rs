@@ -5401,3 +5401,296 @@ fn bundle_uri_advertises_presigned_r2_l1_bundle_and_cleans_up_on_retire() {
         assert_eq!(body_bytes(&fallback_resp), b"0000");
     });
 }
+
+#[test]
+fn xrpc_list_commits_tree_and_tag_verify_ssh_and_gpg_signatures_against_pds_keys() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use ed25519_dalek::{Signer as _, SigningKey as EdSigningKey};
+    use prusik_ports::HttpRequest;
+    use prusik_types::ObjectKind;
+    use sha2::{Digest as _, Sha256};
+    use ssh_key::private::{Ed25519Keypair, KeypairData};
+    use ssh_key::{HashAlg as SshHashAlg, LineEnding, PrivateKey};
+
+    fn encode_mpi(bytes: &[u8]) -> Vec<u8> {
+        let trimmed = match bytes.iter().position(|&b| b != 0) {
+            Some(i) => &bytes[i..],
+            None => &[],
+        };
+        let bits = (trimmed.len() - 1) * 8 + (8 - trimmed[0].leading_zeros() as usize);
+        let mut out = Vec::with_capacity(2 + trimmed.len());
+        out.extend_from_slice(&(bits as u16).to_be_bytes());
+        out.extend_from_slice(trimmed);
+        out
+    }
+
+    fn encode_pgp_packet(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + body.len());
+        out.push(0xc0 | (tag & 0x3f));
+        if body.len() < 192 {
+            out.push(body.len() as u8);
+        } else {
+            out.push(255);
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn armor_pgp(label: &str, data: &[u8]) -> String {
+        let b64 = BASE64_STANDARD.encode(data);
+        format!("-----BEGIN {label}-----\n\n{b64}\n-----END {label}-----\n")
+    }
+
+    block_on(async {
+        let h = Harness::new();
+        let repo_did_str = h.create_repo("signed-repo", false, "sig-cr").await;
+
+        // 1. Alice's signing SSH key + unknown SSH key + Alice's GPG Ed25519
+        //    key.
+        let alice_ssh = PrivateKey::new(
+            KeypairData::Ed25519(Ed25519Keypair::from_seed(&[0x51; 32])),
+            "alice@tangled",
+        )
+        .unwrap();
+        let unknown_ssh = PrivateKey::new(
+            KeypairData::Ed25519(Ed25519Keypair::from_seed(&[0x52; 32])),
+            "stranger@example",
+        )
+        .unwrap();
+        let alice_ssh_openssh = alice_ssh.public_key().to_openssh().unwrap();
+
+        let gpg_sk = EdSigningKey::from_bytes(&[0x53; 32]);
+        let oid_ed25519 = [0x2b, 0x06, 0x01, 0x04, 0x01, 0xda, 0x47, 0x0f, 0x01];
+        let mut gpg_key_body = vec![4, 0x65, 0x00, 0x00, 0x00, 22, oid_ed25519.len() as u8];
+        gpg_key_body.extend_from_slice(&oid_ed25519);
+        let mut q = vec![0x40];
+        q.extend_from_slice(&gpg_sk.verifying_key().to_bytes());
+        gpg_key_body.extend_from_slice(&encode_mpi(&q));
+        let gpg_key_armored =
+            armor_pgp("PGP PUBLIC KEY BLOCK", &encode_pgp_packet(6, &gpg_key_body));
+        let parsed_gpg = crate::domain::signature::parse_pgp_public_keys(&gpg_key_armored).unwrap();
+        let gpg_fp = parsed_gpg[0].clone();
+        let _ = gpg_fp;
+
+        // Compute v4 GPG fingerprint for issuer subpacket.
+        let mut sha1_h = <sha1::Sha1 as sha1::Digest>::new();
+        sha1_h.update([0x99]);
+        sha1_h.update((gpg_key_body.len() as u16).to_be_bytes());
+        sha1_h.update(&gpg_key_body);
+        let fp_bytes: [u8; 20] = sha1_h.finalize().into();
+
+        // Register Alice's signing SSH key and GPG key on her PDS.
+        let alice_ssh_line = alice_ssh_openssh.clone();
+        let alice_gpg_block = gpg_key_armored.clone();
+        let alice_did_str = h.alice.as_str().to_owned();
+        h.http.set_handler(move |req: &HttpRequest| {
+            let path = req.url.path();
+            if !path.ends_with("/xrpc/com.atproto.repo.listRecords") {
+                return None;
+            }
+            let pairs: std::collections::HashMap<String, String> = req
+                .url
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            if pairs.get("repo").map(String::as_str) != Some(alice_did_str.as_str()) {
+                return Some(Ok(prusik_testutil::ok_json_response(
+                    &json!({ "records": [] }),
+                )));
+            }
+            let body = match pairs.get("collection").map(String::as_str) {
+                Some("org.tangled.key.sshKey") => json!({
+                    "records": [{
+                        "value": {
+                            "publicKey": alice_ssh_line,
+                            "usages": ["sign"]
+                        }
+                    }]
+                }),
+                Some("org.tangled.key.gpgKey") => json!({
+                    "records": [{
+                        "value": {
+                            "publicKey": alice_gpg_block
+                        }
+                    }]
+                }),
+                _ => json!({ "records": [] }),
+            };
+            Some(Ok(prusik_testutil::ok_json_response(&body)))
+        });
+
+        // 2. Build 3 commits (unsigned -> unknown-key SSH -> Alice-verified
+        //    SSH) + Alice-verified GPG tag.
+        let blob = b"signed repo content\n";
+        let blob_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, blob);
+        let tree = make_tree(&[("100644", "README.md", blob_oid)]);
+        let tree_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tree, &tree);
+
+        let blob2 = b"signed repo content v2\n";
+        let blob2_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, blob2);
+        let tree2 = make_tree(&[("100644", "README.md", blob2_oid)]);
+        let tree2_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tree, &tree2);
+
+        let c0_raw = make_commit(tree_oid, &[], 1_700_000_000, "unsigned root\n");
+        let c0_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, &c0_raw);
+
+        let make_ssh_signed_commit = |key: &PrivateKey,
+                                      commit_tree: Oid,
+                                      parent: Oid,
+                                      ts: i64,
+                                      msg: &str| {
+            let unsigned = format!(
+                "tree {commit_tree}\nparent {parent}\nauthor Alice <a@example.com> {ts} +0000\ncommitter Alice <a@example.com> {ts} +0000\n\n{msg}"
+            );
+            let sig_pem = key
+                .sign("git", SshHashAlg::Sha512, unsigned.as_bytes())
+                .unwrap()
+                .to_pem(LineEnding::LF)
+                .unwrap();
+            let indented = sig_pem.trim_end().replace('\n', "\n ");
+            let signed = format!(
+                "tree {commit_tree}\nparent {parent}\nauthor Alice <a@example.com> {ts} +0000\ncommitter Alice <a@example.com> {ts} +0000\ngpgsig {indented}\n\n{msg}"
+            );
+            let oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, signed.as_bytes());
+            (oid, signed.into_bytes())
+        };
+
+        let (c1_oid, c1_raw) = make_ssh_signed_commit(
+            &unknown_ssh,
+            tree_oid,
+            c0_oid,
+            1_700_000_010,
+            "unknown key\n",
+        );
+        let (c2_oid, c2_raw) = make_ssh_signed_commit(
+            &alice_ssh,
+            tree2_oid,
+            c1_oid,
+            1_700_000_020,
+            "verified ssh\n",
+        );
+
+        // Build GPG-signed annotated tag pointing to c2.
+        let tag_header = format!(
+            "object {c2_oid}\ntype commit\ntag v1.0\ntagger Alice <a@example.com> 1700000030 +0000\n\nRelease 1.0\n"
+        );
+        let mut hashed = vec![22, 33, 4];
+        hashed.extend_from_slice(&fp_bytes);
+        let hashed_len = hashed.len() as u16;
+        let mut h_pgp = Sha256::new();
+        h_pgp.update(tag_header.as_bytes());
+        h_pgp.update([4, 0x00, 22, 8]);
+        h_pgp.update(hashed_len.to_be_bytes());
+        h_pgp.update(&hashed);
+        h_pgp.update([4, 0xff]);
+        h_pgp.update((u32::from(hashed_len) + 6).to_be_bytes());
+        let digest = h_pgp.finalize();
+        let ed_sig = gpg_sk.sign(&digest).to_bytes();
+        let mut sig_body = vec![4, 0x00, 22, 8];
+        sig_body.extend_from_slice(&hashed_len.to_be_bytes());
+        sig_body.extend_from_slice(&hashed);
+        sig_body.extend_from_slice(&0u16.to_be_bytes());
+        sig_body.extend_from_slice(&digest[..2]);
+        sig_body.extend_from_slice(&encode_mpi(&ed_sig[..32]));
+        sig_body.extend_from_slice(&encode_mpi(&ed_sig[32..]));
+        let tag_sig_armor = armor_pgp("PGP SIGNATURE", &encode_pgp_packet(2, &sig_body));
+        let tag_raw = format!("{tag_header}{tag_sig_armor}").into_bytes();
+        let tag_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tag, &tag_raw);
+
+        let (pack, _) = write_pack_from_objects(
+            ObjectFormat::Sha1,
+            &[
+                (ObjectKind::Blob, blob.as_slice()),
+                (ObjectKind::Tree, tree.as_slice()),
+                (ObjectKind::Blob, blob2.as_slice()),
+                (ObjectKind::Tree, tree2.as_slice()),
+                (ObjectKind::Commit, c0_raw.as_slice()),
+                (ObjectKind::Commit, c1_raw.as_slice()),
+                (ObjectKind::Commit, c2_raw.as_slice()),
+                (ObjectKind::Tag, tag_raw.as_slice()),
+            ],
+        );
+        let null = Oid::null(ObjectFormat::Sha1);
+        let mut push_body = Vec::new();
+        prusik_git::write_str(
+            &mut push_body,
+            &format!("{null} {c2_oid} refs/heads/main\0report-status\n"),
+        )
+        .unwrap();
+        prusik_git::write_str(
+            &mut push_body,
+            &format!("{null} {tag_oid} refs/tags/v1.0\n"),
+        )
+        .unwrap();
+        prusik_git::write_flush(&mut push_body);
+        push_body.extend_from_slice(&pack);
+
+        let tok = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            &repo_did_str,
+            "org.tangled.git.receivePack",
+            "sig-push",
+        );
+        let push_resp = h
+            .service
+            .handle_http(
+                CoreRequest::post(format!("/{repo_did_str}/git-receive-pack"), push_body)
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {tok}")),
+            )
+            .await;
+        assert_eq!(push_resp.status, StatusCode::OK);
+
+        // 3. `listCommits` returns Verified (Alice SSH), Unverified (unknown
+        //    SSH), and absent (unsigned).
+        let list_resp = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.git.listCommits")
+                    .with_query(format!("repo={repo_did_str}&ref=main")),
+            )
+            .await;
+        assert_eq!(list_resp.status, StatusCode::OK);
+        let list_json: Value = serde_json::from_slice(body_bytes(&list_resp)).unwrap();
+        let commits = list_json["commits"].as_array().unwrap();
+        assert_eq!(commits.len(), 3);
+        assert_eq!(commits[0]["signature"]["status"], "verified");
+        assert_eq!(commits[0]["signature"]["format"], "ssh");
+        assert_eq!(commits[0]["signature"]["signerDid"], h.alice.as_str());
+        assert_eq!(commits[1]["signature"]["status"], "unverified");
+        assert_eq!(commits[1]["signature"]["format"], "ssh");
+        assert!(commits[2].get("signature").is_none());
+
+        // 4. `getTree` also verifies top-level `lastCommit`.
+        let tree_resp = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.git.getTree")
+                    .with_query(format!("repo={repo_did_str}&ref=main")),
+            )
+            .await;
+        assert_eq!(tree_resp.status, StatusCode::OK);
+        let tree_json: Value = serde_json::from_slice(body_bytes(&tree_resp)).unwrap();
+        assert_eq!(tree_json["lastCommit"]["signature"]["status"], "verified");
+
+        // 5. `getTag` strips raw PGP armor and reports Verified GPG signature.
+        let tag_resp = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.git.getTag")
+                    .with_query(format!("repo={repo_did_str}&tag=v1.0")),
+            )
+            .await;
+        assert_eq!(tag_resp.status, StatusCode::OK);
+        let tag_json: Value = serde_json::from_slice(body_bytes(&tag_resp)).unwrap();
+        assert_eq!(tag_json["annotation"]["message"], "Release 1.0");
+        assert_eq!(tag_json["annotation"]["signature"]["status"], "verified");
+        assert_eq!(tag_json["annotation"]["signature"]["format"], "gpg");
+        assert_eq!(
+            tag_json["annotation"]["signature"]["signerDid"],
+            h.alice.as_str()
+        );
+    });
+}

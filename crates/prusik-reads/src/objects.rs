@@ -21,6 +21,14 @@ pub struct Identity {
     pub offset_seconds: i32,
 }
 
+/// Raw embedded cryptographic signature extracted from a Git commit or
+/// annotated tag alongside the exact byte-for-byte signed payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawGitSignature {
+    pub armor: String,
+    pub signed_payload: Vec<u8>,
+}
+
 /// Parsed Git commit object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Commit {
@@ -30,6 +38,7 @@ pub struct Commit {
     pub author: Identity,
     pub committer: Identity,
     pub message: String,
+    pub raw_signature: Option<RawGitSignature>,
 }
 
 /// Mode / entry type stored in a Git tree object.
@@ -119,6 +128,7 @@ pub struct ParsedTag {
     pub target_kind: ObjectKind,
     pub tagger: Option<Identity>,
     pub message: String,
+    pub raw_signature: Option<RawGitSignature>,
 }
 
 /// Result of peeling an object (following zero or more annotated tags).
@@ -185,6 +195,117 @@ fn parse_identity(signature: SignatureRef<'_>) -> Result<Identity, ReadsError> {
     })
 }
 
+/// Extracts a `gpgsig` or `gpgsig-sha256` commit signature header and builds
+/// the exact byte-for-byte signed payload (original raw commit with the
+/// signature header and its continuation lines removed).
+pub fn extract_commit_signature(raw: &[u8]) -> Option<RawGitSignature> {
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let line_end = match raw[pos..].iter().position(|&b| b == b'\n') {
+            Some(rel) => pos + rel + 1,
+            None => raw.len(),
+        };
+        let line = &raw[pos..line_end];
+        let trimmed = line.strip_suffix(b"\n").unwrap_or(line);
+        if trimmed.is_empty() {
+            // Reached end of commit headers.
+            break;
+        }
+
+        let first_value = trimmed
+            .strip_prefix(b"gpgsig ")
+            .or_else(|| trimmed.strip_prefix(b"gpgsig-sha256 "));
+        if let Some(first) = first_value {
+            let sig_start = pos;
+            let mut armor_bytes = Vec::new();
+            armor_bytes.extend_from_slice(first);
+
+            let mut scan = line_end;
+            while scan < raw.len() && raw[scan] == b' ' {
+                let cont_end = match raw[scan..].iter().position(|&b| b == b'\n') {
+                    Some(rel) => scan + rel + 1,
+                    None => raw.len(),
+                };
+                armor_bytes.push(b'\n');
+                let cont = &raw[scan + 1..cont_end];
+                armor_bytes.extend_from_slice(cont.strip_suffix(b"\n").unwrap_or(cont));
+                scan = cont_end;
+            }
+            let sig_end = scan;
+
+            let mut signed_payload = Vec::with_capacity(raw.len() - (sig_end - sig_start));
+            signed_payload.extend_from_slice(&raw[..sig_start]);
+            signed_payload.extend_from_slice(&raw[sig_end..]);
+
+            return Some(RawGitSignature {
+                armor: String::from_utf8_lossy(&armor_bytes).into_owned(),
+                signed_payload,
+            });
+        }
+
+        pos = line_end;
+    }
+
+    None
+}
+
+/// Extracts an appended SSH or PGP signature block from a raw Git annotated
+/// tag object, returning the raw signature + signed payload and the message
+/// text with the signature block stripped.
+pub fn extract_tag_signature(raw: &[u8]) -> Option<(RawGitSignature, String)> {
+    const SSH_BEGIN: &[u8] = b"-----BEGIN SSH SIGNATURE-----";
+    const SSH_END: &[u8] = b"-----END SSH SIGNATURE-----";
+    const PGP_BEGIN: &[u8] = b"-----BEGIN PGP SIGNATURE-----";
+    const PGP_END: &[u8] = b"-----END PGP SIGNATURE-----";
+
+    let body_start = raw
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .map(|idx| idx + 2)?;
+    let trimmed_end = raw
+        .iter()
+        .rposition(|&b| !matches!(b, b'\n' | b'\r' | b' ' | b'\t'))
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let trimmed_raw = &raw[..trimmed_end];
+    let begin_marker = if trimmed_raw.ends_with(SSH_END) {
+        SSH_BEGIN
+    } else if trimmed_raw.ends_with(PGP_END) {
+        PGP_BEGIN
+    } else {
+        return None;
+    };
+
+    // Pick the last matching signature header on a line boundary inside the tag
+    // body (mirrors Git's `parse_signature` behavior).
+    let mut last_match: Option<usize> = None;
+    let mut pos = body_start;
+    while pos < raw.len() {
+        let rest = &raw[pos..];
+        if rest.starts_with(begin_marker)
+            && matches!(rest.get(begin_marker.len()).copied(), Some(b'\n' | b'\r'))
+        {
+            last_match = Some(pos);
+        }
+        match rest.iter().position(|&b| b == b'\n') {
+            Some(rel) => pos += rel + 1,
+            None => break,
+        }
+    }
+
+    let sig_pos = last_match?;
+    let signed_payload = raw[..sig_pos].to_vec();
+    let armor = String::from_utf8_lossy(&raw[sig_pos..]).into_owned();
+    let clean_message = String::from_utf8_lossy(&raw[body_start..sig_pos]).into_owned();
+    Some((
+        RawGitSignature {
+            armor,
+            signed_payload,
+        },
+        clean_message,
+    ))
+}
+
 /// Parses raw Git commit object bytes using the hash format implied by `id`.
 pub fn parse_commit(id: Oid, data: &[u8]) -> Result<Commit, ReadsError> {
     let kind = id.format().kind();
@@ -193,6 +314,7 @@ pub fn parse_commit(id: Oid, data: &[u8]) -> Result<Commit, ReadsError> {
     let parents: Vec<Oid> = decoded.parents().map(Oid::from).collect();
     let author = parse_identity(decoded.author().map_err(decode_err)?)?;
     let committer = parse_identity(decoded.committer().map_err(decode_err)?)?;
+    let raw_signature = extract_commit_signature(data);
 
     Ok(Commit {
         id,
@@ -201,6 +323,7 @@ pub fn parse_commit(id: Oid, data: &[u8]) -> Result<Commit, ReadsError> {
         author,
         committer,
         message: decoded.message.to_str_lossy().into_owned(),
+        raw_signature,
     })
 }
 
@@ -228,12 +351,17 @@ pub fn parse_tag(format: ObjectFormat, data: &[u8]) -> Result<ParsedTag, ReadsEr
         .map_err(decode_err)?
         .map(parse_identity)
         .transpose()?;
+    let (raw_signature, message) = match extract_tag_signature(data) {
+        Some((sig, clean_msg)) => (Some(sig), clean_msg),
+        None => (None, decoded.message.to_str_lossy().into_owned()),
+    };
 
     Ok(ParsedTag {
         target: Oid::from(decoded.target()),
         target_kind: map_gix_kind(decoded.target_kind),
         tagger,
-        message: decoded.message.to_str_lossy().into_owned(),
+        message,
+        raw_signature,
     })
 }
 

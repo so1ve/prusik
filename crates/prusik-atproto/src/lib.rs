@@ -31,7 +31,8 @@ pub use plc::{
 use prusik_ports::PortError;
 use prusik_types::{AccountDid, Handle, ParseError, RepoDid, WireError};
 pub use pubkeys::{
-    KeyParseError, SSH_KEY_COLLECTIONS, SshPublicKey, fetch_pds_ssh_keys, parse_authorized_key,
+    GPG_KEY_COLLECTIONS, KeyParseError, SSH_KEY_COLLECTIONS, SshKeyUsage, SshPublicKey,
+    fetch_pds_gpg_keys, fetch_pds_signing_ssh_keys, fetch_pds_ssh_keys, parse_authorized_key,
     validate_ssh_wire_blob,
 };
 pub use resolve::{

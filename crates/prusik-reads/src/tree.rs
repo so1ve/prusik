@@ -379,7 +379,7 @@ impl GitReadEngine {
         {
             Ok(map) => match map.get(&name).copied() {
                 Some(cid) => match self.load_commit(cid).await {
-                    Ok(c) => Some(CommitOut::of(&c)),
+                    Ok(c) => Some(self.verify_commit_out(&c).await),
                     Err(err) if err.is_domain_miss() => None,
                     Err(err) => return Err(err),
                 },
@@ -451,11 +451,14 @@ impl GitReadEngine {
             })
             .collect();
 
-        let newest = attributed
+        let newest = match attributed
             .values()
             .filter_map(|cid| decoded_commits.get(cid))
             .max_by_key(|c| (c.author.time, c.id))
-            .map(CommitOut::of);
+        {
+            Some(commit) => Some(self.verify_commit_out(commit).await),
+            None => None,
+        };
 
         Ok(TreeOut {
             entries: tree_entries,

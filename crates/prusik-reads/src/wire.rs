@@ -31,6 +31,38 @@ impl SignatureOut {
     }
 }
 
+/// Cryptographic signature verification status for a signed commit or tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VerificationStatus {
+    Verified,
+    Unverified,
+    Invalid,
+}
+
+/// Wire format of an embedded Git commit or annotated tag signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SignatureFormat {
+    Ssh,
+    Gpg,
+}
+
+/// Cryptographic signature verification result attached to signed commits and
+/// annotated tags.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignatureVerificationOut {
+    pub status: VerificationStatus,
+    pub format: SignatureFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_did: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// `org.tangled.git.defs#commit`
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitOut {
@@ -39,6 +71,8 @@ pub struct CommitOut {
     pub committer: SignatureOut,
     pub message: String,
     pub tree: Oid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<SignatureVerificationOut>,
 }
 
 impl CommitOut {
@@ -49,7 +83,13 @@ impl CommitOut {
             committer: SignatureOut::of(&commit.committer),
             message: commit.message.clone(),
             tree: commit.tree,
+            signature: None,
         }
+    }
+
+    pub(crate) fn with_signature(mut self, signature: Option<SignatureVerificationOut>) -> Self {
+        self.signature = signature;
+        self
     }
 }
 
@@ -144,6 +184,8 @@ pub struct AnnotationOut {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tagger: Option<SignatureOut>,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<SignatureVerificationOut>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

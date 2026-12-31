@@ -31,6 +31,14 @@ export interface ArchiveLink {
 	url: string;
 }
 
+export interface CommitSignature {
+	status: 'verified' | 'unverified' | 'invalid';
+	format: 'ssh' | 'gpg';
+	signerDid?: string;
+	keyFingerprint?: string;
+	reason?: string;
+}
+
 export interface CommitMeta {
 	sha: string;
 	fullSha: string;
@@ -39,6 +47,7 @@ export interface CommitMeta {
 	authorHandle?: string;
 	authorAvatar?: string;
 	date: string;
+	signature?: CommitSignature;
 }
 
 export interface CommitSummary extends CommitMeta {

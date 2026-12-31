@@ -16,6 +16,16 @@ pub const SSH_KEY_COLLECTIONS: [&str; 3] = [
     "sh.tangled.publicKey",
 ];
 
+/// PDS collections queried for user armored OpenPGP/GPG public keys.
+pub const GPG_KEY_COLLECTIONS: [&str; 2] = ["org.tangled.key.gpgKey", "org.tangled.key.pgpKey"];
+
+/// Key usage filter when querying `org.tangled.key.sshKey` records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SshKeyUsage {
+    Auth,
+    Sign,
+}
+
 const PUBKEY_PAGE_LIMIT: usize = 100;
 const PUBKEY_MAX_PAGES: usize = 8;
 const MAX_SSH_KEY_FIELDS: usize = 8;
@@ -137,10 +147,14 @@ struct SshKeyRecord {
 }
 
 impl SshKeyRecord {
-    fn allows_auth(&self) -> bool {
+    fn allows(&self, usage: SshKeyUsage) -> bool {
+        let needle = match usage {
+            SshKeyUsage::Auth => "auth",
+            SshKeyUsage::Sign => "sign",
+        };
         self.usages
             .as_ref()
-            .is_none_or(|usages| usages.iter().any(|u| u == "auth"))
+            .is_none_or(|usages| usages.iter().any(|u| u == needle))
     }
 }
 
@@ -150,6 +164,25 @@ pub async fn fetch_pds_ssh_keys(
     http: &dyn HttpClient,
     pds: &Url,
     did: &AccountDid,
+) -> Result<Vec<SshPublicKey>, AtprotoError> {
+    fetch_pds_ssh_keys_for_usage(http, pds, did, SshKeyUsage::Auth).await
+}
+
+/// Fetches all signing-capable SSH public keys published on `pds` for `did`
+/// across [`SSH_KEY_COLLECTIONS`], deduplicated by wire blob.
+pub async fn fetch_pds_signing_ssh_keys(
+    http: &dyn HttpClient,
+    pds: &Url,
+    did: &AccountDid,
+) -> Result<Vec<SshPublicKey>, AtprotoError> {
+    fetch_pds_ssh_keys_for_usage(http, pds, did, SshKeyUsage::Sign).await
+}
+
+async fn fetch_pds_ssh_keys_for_usage(
+    http: &dyn HttpClient,
+    pds: &Url,
+    did: &AccountDid,
+    usage: SshKeyUsage,
 ) -> Result<Vec<SshPublicKey>, AtprotoError> {
     let mut keys = Vec::new();
     let mut seen_blobs = HashSet::new();
@@ -186,7 +219,7 @@ pub async fn fetch_pds_ssh_keys(
             let page: ListRecordsResp = serde_json::from_slice(&resp.body)
                 .map_err(|e| AtprotoError::MalformedDocument(e.to_string()))?;
             for env in page.records.into_iter().take(PUBKEY_PAGE_LIMIT) {
-                if !env.value.allows_auth() {
+                if !env.value.allows(usage) {
                     continue;
                 }
                 let Some(line) = env.value.public_key.as_deref() else {
@@ -196,6 +229,87 @@ pub async fn fetch_pds_ssh_keys(
                     && seen_blobs.insert(parsed.wire_blob.clone())
                 {
                     keys.push(parsed);
+                }
+            }
+
+            match page.cursor.filter(|c| !c.is_empty()) {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+    }
+
+    Ok(keys)
+}
+
+#[derive(Deserialize)]
+struct GpgListRecordsResp {
+    records: Vec<GpgRecordEnvelope>,
+    #[serde(default)]
+    cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GpgRecordEnvelope {
+    value: GpgKeyRecord,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GpgKeyRecord {
+    #[serde(alias = "key", alias = "armored", default)]
+    public_key: Option<String>,
+}
+
+/// Fetches armored OpenPGP/GPG public key blocks published on `pds` for `did`
+/// across [`GPG_KEY_COLLECTIONS`], deduplicated verbatim.
+pub async fn fetch_pds_gpg_keys(
+    http: &dyn HttpClient,
+    pds: &Url,
+    did: &AccountDid,
+) -> Result<Vec<String>, AtprotoError> {
+    let mut keys = Vec::new();
+    let mut seen = HashSet::new();
+
+    for collection in GPG_KEY_COLLECTIONS {
+        let mut cursor: Option<String> = None;
+        for _ in 0..PUBKEY_MAX_PAGES {
+            let mut url = pds.clone();
+            url.path_segments_mut()
+                .map_err(|_| AtprotoError::BadEndpoint(pds.as_str().to_owned()))?
+                .pop_if_empty()
+                .extend(["xrpc", "com.atproto.repo.listRecords"]);
+            {
+                let mut pairs = url.query_pairs_mut();
+                pairs.append_pair("repo", did.as_str());
+                pairs.append_pair("collection", collection);
+                pairs.append_pair("limit", &PUBKEY_PAGE_LIMIT.to_string());
+                if let Some(c) = &cursor {
+                    pairs.append_pair("cursor", c);
+                }
+            }
+
+            let resp = http.execute(HttpRequest::get(url)).await?;
+            if resp.status.as_u16() == 400 || resp.status.as_u16() == 404 {
+                break;
+            }
+            if !resp.status.is_success() {
+                return Err(AtprotoError::PdsStatus {
+                    did: did.clone(),
+                    status: resp.status.as_u16(),
+                });
+            }
+
+            let page: GpgListRecordsResp = serde_json::from_slice(&resp.body)
+                .map_err(|e| AtprotoError::MalformedDocument(e.to_string()))?;
+            for env in page.records.into_iter().take(PUBKEY_PAGE_LIMIT) {
+                let Some(armored) = env.value.public_key.as_deref().map(str::trim) else {
+                    continue;
+                };
+                if armored.contains("-----BEGIN PGP PUBLIC KEY BLOCK-----")
+                    && seen.insert(armored.to_owned())
+                {
+                    keys.push(armored.to_owned());
                 }
             }
 
@@ -459,5 +573,56 @@ mod tests {
             AtprotoError::PdsStatus { did: ref d, status: 500 } if *d == did
         ));
         assert!(err.is_transient());
+    }
+
+    #[test]
+    fn fetch_pds_signing_ssh_keys_and_gpg_keys_filter_usages_and_armored_blocks() {
+        let k_auth = make_ed25519_line(21);
+        let k_sign = make_ed25519_line(22);
+        let k_legacy = make_ed25519_line(23);
+        let pgp_block =
+            "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nZm9v\n-----END PGP PUBLIC KEY BLOCK-----";
+
+        let (k_auth_h, k_sign_h, k_legacy_h) = (k_auth.clone(), k_sign.clone(), k_legacy.clone());
+        let pds = prusik_testutil::MockHttpClient::with_handler(move |req| {
+            let query = req.url.query().unwrap_or("");
+            let body = if query.contains("org.tangled.key.sshKey") {
+                json!({
+                    "records": [
+                        { "value": { "publicKey": k_auth_h, "usages": ["auth"] } },
+                        { "value": { "publicKey": k_sign_h, "usages": ["sign"] } },
+                    ]
+                })
+            } else if query.contains("sh.tangled.publicKey") {
+                json!({ "records": [{ "value": { "key": k_legacy_h } }] })
+            } else if query.contains("org.tangled.key.gpgKey") {
+                json!({
+                    "records": [
+                        { "value": { "publicKey": pgp_block } },
+                        { "value": { "publicKey": "not a pgp block" } },
+                    ]
+                })
+            } else {
+                json!({ "records": [] })
+            };
+            Ok(prusik_testutil::ok_json_response(&body))
+        });
+
+        let pds_url = Url::parse("https://pds.example.com").unwrap();
+        let did = AccountDid::new("did:plc:signer0000000000000001").unwrap();
+
+        let sign_keys =
+            futures::executor::block_on(fetch_pds_signing_ssh_keys(&pds, &pds_url, &did)).unwrap();
+        assert_eq!(
+            sign_keys,
+            vec![
+                parse_authorized_key(&k_sign).unwrap(),
+                parse_authorized_key(&k_legacy).unwrap(),
+            ]
+        );
+
+        let gpg_keys =
+            futures::executor::block_on(fetch_pds_gpg_keys(&pds, &pds_url, &did)).unwrap();
+        assert_eq!(gpg_keys, vec![pgp_block.to_owned()]);
     }
 }

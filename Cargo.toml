@@ -19,6 +19,7 @@ bytes = { version = "1", features = ["serde"] }
 chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 cid = "0.11"
 clap = { version = "4", features = ["derive", "env"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 futures = "0.3"
 gengo-language = "0.15"
@@ -36,6 +37,7 @@ js-sys = "0.3"
 k256 = { version = "0.14", default-features = false, features = ["alloc", "ecdsa"] }
 object_store = { version = "0.14", features = ["aws", "fs"] }
 p256 = { version = "0.14", default-features = false, features = ["alloc", "ecdsa"] }
+p384 = { version = "0.14", default-features = false, features = ["alloc", "ecdsa"] }
 percent-encoding = "2"
 proc-macro2 = "1"
 prusik-atproto = { path = "crates/prusik-atproto" }
@@ -51,6 +53,7 @@ prusik-testutil = { path = "crates/prusik-testutil" }
 prusik-types = { path = "crates/prusik-types" }
 quote = "1"
 reqwest = { version = "0.13", default-features = false, features = ["gzip", "http2", "json", "rustls", "stream"] }
+rsa = { version = "0.10", default-features = false, features = ["pkcs1v15"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 russh = { version = "0.67", features = ["kex-sntrup"] }
 serde = { version = "1", features = ["derive"] }
@@ -58,7 +61,9 @@ serde_bytes = "0.11"
 serde_ipld_dagcbor = "0.7"
 serde_json = "1"
 serde_with = { version = "3", features = ["base64"] }
+sha1 = { version = "0.11", default-features = false, features = ["oid"] }
 sha2 = "0.11"
+ssh-key = { version = "0.7", default-features = false, features = ["alloc", "ed25519", "p256", "p384", "rsa"] }
 subtle = { version = "2.6", default-features = false, features = ["core_hint_black_box"] }
 syn = { version = "2", features = ["full"] }
 tar = "0.4"

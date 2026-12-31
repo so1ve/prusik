@@ -2867,3 +2867,131 @@ fn history_walkers_batch_prefetch_trees_in_last_commits_path_log_and_blame() {
         );
     });
 }
+
+#[test]
+fn extract_commit_and_tag_signatures_and_batch_verify_via_engine() {
+    use crate::objects::{extract_commit_signature, extract_tag_signature};
+    use crate::{
+        SignatureFormat, SignatureVerificationOut, SignatureVerifier, SignatureVerifyInput,
+        VerificationStatus,
+    };
+
+    struct StubVerifier {
+        calls: AtomicUsize,
+    }
+
+    #[portable_async_trait]
+    impl SignatureVerifier for StubVerifier {
+        async fn verify_signatures(
+            &self,
+            inputs: Vec<SignatureVerifyInput>,
+        ) -> Vec<Option<SignatureVerificationOut>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            inputs
+                .into_iter()
+                .map(|input| {
+                    let format = if input.armor.contains("SSH SIGNATURE") {
+                        SignatureFormat::Ssh
+                    } else {
+                        SignatureFormat::Gpg
+                    };
+                    Some(SignatureVerificationOut {
+                        status: VerificationStatus::Verified,
+                        format,
+                        signer_did: Some("did:plc:verified000000000001".to_owned()),
+                        key_fingerprint: Some("SHA256:stub".to_owned()),
+                        reason: None,
+                    })
+                })
+                .collect()
+        }
+    }
+
+    block_on(async {
+        let format = ObjectFormat::Sha1;
+        let objects = MemoryObjectReader::new();
+        let meta = Arc::new(MemRepoTransport::new().into_store());
+        let repo = RepoDid::new(TEST_REPO_DID).unwrap();
+
+        let blob = objects.put_blob(format, b"hello\n");
+        let tree = objects.put_tree(format, &[("100644", "hello.txt", blob)]);
+        let unsigned_oid = objects.put_commit(
+            format,
+            tree,
+            &[],
+            ("Alice", "a@example.com", 1_700_000_000, "+0000"),
+            "unsigned commit\n",
+        );
+
+        let base_payload = format!(
+            "tree {tree}\nparent {unsigned_oid}\nauthor Alice <a@example.com> 1700000010 +0000\ncommitter Alice <a@example.com> 1700000010 +0000\n\nsigned commit\n"
+        );
+        let raw_signed_commit = format!(
+            "tree {tree}\nparent {unsigned_oid}\nauthor Alice <a@example.com> 1700000010 +0000\ncommitter Alice <a@example.com> 1700000010 +0000\ngpgsig -----BEGIN SSH SIGNATURE-----\n AAAA\n -----END SSH SIGNATURE-----\n\nsigned commit\n"
+        );
+        let extracted = extract_commit_signature(raw_signed_commit.as_bytes()).unwrap();
+        assert_eq!(extracted.signed_payload, base_payload.as_bytes());
+        assert_eq!(
+            extracted.armor,
+            "-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----"
+        );
+        let signed_oid = objects.put(format, ObjectKind::Commit, raw_signed_commit.into_bytes());
+
+        let raw_signed_tag = format!(
+            "object {signed_oid}\ntype commit\ntag v1.0\ntagger Alice <a@example.com> 1700000020 +0000\n\nrelease v1.0\n-----BEGIN PGP SIGNATURE-----\n\nZm9v\n-----END PGP SIGNATURE-----\n"
+        );
+        let (tag_sig, clean_msg) = extract_tag_signature(raw_signed_tag.as_bytes()).unwrap();
+        assert_eq!(clean_msg, "release v1.0\n");
+        assert!(tag_sig.armor.starts_with("-----BEGIN PGP SIGNATURE-----"));
+        assert!(!String::from_utf8_lossy(&tag_sig.signed_payload).contains("PGP SIGNATURE"));
+        let tag_oid = objects.put(format, ObjectKind::Tag, raw_signed_tag.into_bytes());
+
+        meta.set_ref(&repo, &RefName::new("refs/heads/main").unwrap(), signed_oid);
+        meta.set_ref(&repo, &RefName::new("refs/tags/v1.0").unwrap(), tag_oid);
+
+        let verifier = Arc::new(StubVerifier {
+            calls: AtomicUsize::new(0),
+        });
+        let engine = GitReadEngine::new(
+            repo,
+            Arc::clone(&objects) as Arc<dyn GitObjectReader>,
+            meta as Arc<dyn GitMetaReader>,
+        )
+        .with_signature_verifier(Arc::clone(&verifier) as Arc<dyn SignatureVerifier>);
+
+        // list_commits verifies signed commits in a single batch and leaves
+        // unsigned commits None.
+        let list = engine
+            .list_commits(ListCommitsParams {
+                refspec: "main".into(),
+                path: None,
+                limit: Some(10),
+                cursor: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(list.commits.len(), 2);
+        assert_eq!(
+            list.commits[0]
+                .signature
+                .as_ref()
+                .map(|s| (s.status, s.format)),
+            Some((VerificationStatus::Verified, SignatureFormat::Ssh))
+        );
+        assert!(list.commits[1].signature.is_none());
+        assert_eq!(verifier.calls.load(Ordering::SeqCst), 1);
+
+        // get_tag strips raw PGP armor from message and attaches signature
+        // verification.
+        let tag = engine
+            .get_tag(GetTagParams { tag: "v1.0".into() })
+            .await
+            .unwrap();
+        let ann = tag.annotation.unwrap();
+        assert_eq!(ann.message, "release v1.0");
+        assert_eq!(
+            ann.signature.as_ref().map(|s| (s.status, s.format)),
+            Some((VerificationStatus::Verified, SignatureFormat::Gpg))
+        );
+    });
+}

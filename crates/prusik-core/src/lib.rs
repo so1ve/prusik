@@ -39,7 +39,7 @@ use prusik_ports::{
     ObjectStore, RegistryStore, RepoMetaStore, Signer,
 };
 use prusik_protocol::xrpc::{XrpcAuth, XrpcClient, XrpcError};
-use prusik_reads::GitReadEngine;
+use prusik_reads::{GitReadEngine, SignatureVerifier};
 use prusik_types::{AccountDid, KnotId, RepoDid, Tid, TidClock, UnixSeconds, WireError};
 pub use transport::transfer::frame_git_pack_stream;
 use url::Url;
@@ -75,6 +75,7 @@ pub struct KnotService {
     pub entropy: Arc<dyn Entropy>,
     pub signer: Arc<dyn Signer>,
     pub identities: Arc<IdentityCache>,
+    pub(crate) signing_keys: Arc<domain::signature::SigningKeyCache>,
     pub(crate) tid_clock: TidClock,
 }
 
@@ -103,6 +104,7 @@ impl KnotService {
             entropy: ports.entropy,
             signer: ports.signer,
             identities,
+            signing_keys: Arc::new(domain::signature::SigningKeyCache::new()),
             tid_clock,
         })
     }
@@ -312,9 +314,20 @@ impl KnotService {
         #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
         let reader: Arc<dyn GitObjectReader> = Arc::new(self.pack_reader(repo));
         let meta: Arc<dyn GitMetaReader> = Arc::clone(&self.meta) as Arc<dyn GitMetaReader>;
+        #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
+        let verifier: Arc<dyn SignatureVerifier> =
+            Arc::new(domain::signature::KnotSignatureVerifier::new(
+                repo,
+                Arc::clone(&self.meta),
+                Arc::clone(&self.http),
+                Arc::clone(&self.clock),
+                Arc::clone(&self.identities),
+                Arc::clone(&self.signing_keys),
+            ));
         GitReadEngine::new(repo.did.clone(), reader, meta)
             .with_clock(Arc::clone(&self.clock))
             .with_budgets(self.config.read_budgets)
+            .with_signature_verifier(verifier)
     }
 }
 

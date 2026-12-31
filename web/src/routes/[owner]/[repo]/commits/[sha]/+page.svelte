@@ -5,6 +5,7 @@
 	import AuthorChip from '#lib/components/AuthorChip.svelte';
 	import CopyButton from '#lib/components/CopyButton.svelte';
 	import DiffView from '#lib/components/DiffView.svelte';
+	import SignatureBadge from '#lib/components/SignatureBadge.svelte';
 	import StateBox from '#lib/components/StateBox.svelte';
 	import { getCommit } from '#lib/knot/git.ts';
 	import { AsyncResource } from '#lib/state/async.svelte.ts';
@@ -58,6 +59,7 @@
 							<span class="stat-del">-{commit.removed}</span>
 						</div>
 					{/if}
+					<SignatureBadge signature={commit.signature} />
 					<span class="sha-pill mono">{commit.fullSha.slice(0, 12)}</span>
 					<CopyButton text={commit.fullSha} label="Copy full SHA" size="xs" iconOnly />
 					<button

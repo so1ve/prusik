@@ -14,6 +14,7 @@ pub mod maintenance;
 pub(crate) mod mirror;
 pub(crate) mod reflog;
 pub(crate) mod repo;
+pub(crate) mod signature;
 pub(crate) mod social;
 pub(crate) mod spaces;
 pub(crate) mod spindle;

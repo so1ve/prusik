@@ -448,7 +448,9 @@ export function getTree(repoId: string, ref: string, dirPath = ''): Promise<Tree
 						data.lastCommit.hash,
 						data.lastCommit.message,
 						data.lastCommit.author,
-						data.lastCommit.committer
+						data.lastCommit.committer,
+						'unknown',
+						data.lastCommit.signature
 					)
 				: undefined
 		};
@@ -552,7 +554,14 @@ export function getFileLastCommit(
 		});
 		const first = data.commits[0];
 		return first
-			? enrichCommitMeta(first.hash, first.message, first.author, first.committer)
+			? enrichCommitMeta(
+					first.hash,
+					first.message,
+					first.author,
+					first.committer,
+					'unknown',
+					first.signature
+				)
 			: undefined;
 	});
 }

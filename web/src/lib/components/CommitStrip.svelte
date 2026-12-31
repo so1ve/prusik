@@ -1,5 +1,6 @@
 <script lang="ts">
 	import AuthorChip from '#lib/components/AuthorChip.svelte';
+	import SignatureBadge from '#lib/components/SignatureBadge.svelte';
 	import type { CommitMeta } from '#lib/knot/types.ts';
 
 	interface Props {
@@ -27,6 +28,7 @@
 			</a>
 		</div>
 		<div class="commit-right mono">
+			<SignatureBadge signature={commit.signature} compact />
 			<a href="{repoBase}/commits/{commit.fullSha}" class="hover-underline">
 				{commit.sha}
 			</a>

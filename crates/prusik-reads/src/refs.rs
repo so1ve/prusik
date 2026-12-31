@@ -99,6 +99,7 @@ impl AnnotatedTagSlot {
         let annotation = AnnotationOut {
             tagger: tag.tagger.as_ref().map(SignatureOut::of),
             message: tag.message.trim_end().to_owned(),
+            signature: None,
         };
         let peeled = (!is_peelable_tag_target(tag.target_kind))
             .then(|| (target, tag.message.clone(), SignatureOut::zero()));
@@ -158,6 +159,27 @@ impl TagBatchPeeler {
         peeler.prefetch_initial(engine, &items).await?;
         let mut slots = peeler.build_slots(items)?;
         peeler.peel_annotated_slots(engine, &mut slots).await?;
+
+        // Batch-verify signatures on any annotated tags in this page.
+        let mut ann_indices = Vec::new();
+        let mut ann_tags = Vec::new();
+        for (idx, slot) in slots.iter().enumerate() {
+            if let TagSlot::Annotated(ann) = slot
+                && let Some(ParsedRefTarget::Tag(tag)) = peeler.parsed.get(&ann.target)
+                && tag.raw_signature.is_some()
+            {
+                ann_indices.push(idx);
+                ann_tags.push(tag);
+            }
+        }
+        if !ann_tags.is_empty() {
+            let verified = engine.verify_tag_signatures(&ann_tags).await;
+            for (idx, sig) in ann_indices.into_iter().zip(verified) {
+                if let Some(TagSlot::Annotated(ann)) = slots.get_mut(idx) {
+                    ann.annotation.signature = sig;
+                }
+            }
+        }
 
         Ok(slots
             .into_iter()

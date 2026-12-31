@@ -8,7 +8,7 @@ use crate::cache::{BudgetTracker, CommitLite, CommitTimeQueue, HistoryCache};
 use crate::error::ReadsError;
 use crate::http_util::clamp_limit;
 use crate::objects::TreeEntry;
-use crate::wire::{CommitOut, ListCommitsOut, ListCommitsParams};
+use crate::wire::{ListCommitsOut, ListCommitsParams};
 use crate::{DEFAULT_PAGE, GitReadEngine, MAX_PAGE};
 
 /// Resumable cursor for path-filtered commit history
@@ -268,7 +268,7 @@ impl GitReadEngine {
         has_more: bool,
     ) -> Result<ListCommitsOut, ReadsError> {
         let loaded = self.load_commits_batch(page_oids).await?;
-        let commits: Vec<CommitOut> = loaded.iter().map(CommitOut::of).collect();
+        let commits = self.verify_commits_out(&loaded).await;
         let cursor = has_more
             .then(|| commits.last().map(|c| c.hash.to_hex()))
             .flatten();
@@ -468,7 +468,7 @@ impl GitReadEngine {
         }
 
         let loaded = self.load_commits_batch(&commit_oids).await?;
-        let commits: Vec<CommitOut> = loaded.iter().map(CommitOut::of).collect();
+        let commits = self.verify_commits_out(&loaded).await;
 
         Ok(ListCommitsOut {
             commits,
