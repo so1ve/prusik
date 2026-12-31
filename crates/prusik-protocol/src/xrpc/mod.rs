@@ -67,7 +67,7 @@ pub enum XrpcMethod {
 impl XrpcMethod {
     pub fn matches(self, method: &http::Method) -> bool {
         match self {
-            Self::Get => *method == http::Method::GET,
+            Self::Get => *method == http::Method::GET || *method == http::Method::HEAD,
             Self::Post => *method == http::Method::POST,
         }
     }
@@ -358,3 +358,25 @@ pub trait XrpcProcedure: XrpcEndpoint {
 #[cfg(test)]
 #[path = "query_tests.rs"]
 mod query_tests;
+
+#[cfg(test)]
+mod tests {
+    use http::Method;
+
+    use super::XrpcMethod;
+
+    #[test]
+    fn xrpc_method_matches_get_head_and_post() {
+        assert!(XrpcMethod::Get.matches(&Method::GET));
+        assert!(XrpcMethod::Get.matches(&Method::HEAD));
+        assert!(!XrpcMethod::Get.matches(&Method::POST));
+        assert!(!XrpcMethod::Get.matches(&Method::PUT));
+        assert!(!XrpcMethod::Get.matches(&Method::DELETE));
+
+        assert!(XrpcMethod::Post.matches(&Method::POST));
+        assert!(!XrpcMethod::Post.matches(&Method::GET));
+        assert!(!XrpcMethod::Post.matches(&Method::HEAD));
+        assert!(!XrpcMethod::Post.matches(&Method::PUT));
+        assert!(!XrpcMethod::Post.matches(&Method::DELETE));
+    }
+}

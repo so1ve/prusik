@@ -462,11 +462,14 @@ mod tests {
     #[test]
     fn lookup_inbound_and_predicates_match_methods_and_flags() {
         assert!(lookup_inbound(&Method::GET, DescribeKnot::NSID).is_some());
+        assert!(lookup_inbound(&Method::HEAD, DescribeKnot::NSID).is_some());
         assert!(lookup_inbound(&Method::POST, DescribeKnot::NSID).is_none());
         assert!(lookup_inbound(&Method::POST, CreateRepo::NSID).is_some());
         assert!(lookup_inbound(&Method::GET, CreateRepo::NSID).is_none());
+        assert!(lookup_inbound(&Method::HEAD, CreateRepo::NSID).is_none());
         assert!(lookup_inbound(&Method::PUT, CreateRepo::NSID).is_none());
         assert!(lookup_inbound(&Method::GET, "org.example.unknown").is_none());
+        assert!(lookup_inbound(&Method::HEAD, "org.example.unknown").is_none());
 
         assert!(is_spindle_read(UploadPackProbe::NSID));
         assert!(is_spindle_read(GitGetTree::NSID));

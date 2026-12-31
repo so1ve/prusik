@@ -232,6 +232,11 @@ pub trait GitMetaReader: MaybeSend + 'static {
         repo: &RepoDid,
         query: CommitGraphQuery,
     ) -> Result<CommitGraphPage, PortError>;
+
+    /// Counts distinct commits reachable from `tip` (inclusive) in the
+    /// commit-graph index without transferring full commit metadata across RPC
+    /// boundaries. Returns `0` when `tip` is not present.
+    async fn count_reachable_commits(&self, repo: &RepoDid, tip: Oid) -> Result<u64, PortError>;
 }
 
 /// Object kind and uncompressed byte size returned by

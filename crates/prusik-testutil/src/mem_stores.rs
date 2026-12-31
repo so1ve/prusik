@@ -13,7 +13,8 @@ use prusik_ports::{
     RecordWrite, RecordWriteKind, RefSnapshot, RegistryStore, RepoGitSnapshot, RepoListPage,
     RepoMetaStore, RepoPatch, SignedAtCommit, SocialIndexEntry, SocialStanding, SpaceLease,
     StoredBlobMeta, StoredLfsObject, StoredRecord, SwapCondition, decode_staged_pack_index_ndjson,
-    paginate_commits, portable_async_trait, walk_commit_graph_from_tip,
+    encode_git_snapshot_ndjson_gz, paginate_commits, portable_async_trait,
+    walk_commit_graph_from_tip,
 };
 use prusik_types::{
     AccountDid, BlobCid, BranchName, ContributionPolicy, ObjectFormat, Oid, RecordCid,
@@ -534,6 +535,33 @@ impl GitMetaReader for MemRepoMetaStore {
             |row| row.oid,
             Clone::clone,
         )
+    }
+
+    async fn count_reachable_commits(&self, repo: &RepoDid, tip: Oid) -> Result<u64, PortError> {
+        let guard = self.repos.lock().unwrap();
+        let Some(state) = guard.get(repo) else {
+            return Err(PortError::NotFound(repo.to_string()));
+        };
+        if !state.commits.contains_key(&tip) {
+            return Ok(0);
+        }
+        let mut visited: HashSet<Oid> = HashSet::new();
+        let mut queue: VecDeque<Oid> = VecDeque::new();
+        visited.insert(tip);
+        queue.push_back(tip);
+        let mut count = 0u64;
+        while let Some(oid) = queue.pop_front() {
+            let Some(row) = state.commits.get(&oid) else {
+                continue;
+            };
+            count += 1;
+            for &parent in &row.parents {
+                if visited.insert(parent) {
+                    queue.push_back(parent);
+                }
+            }
+        }
+        Ok(count)
     }
 }
 
@@ -1349,15 +1377,13 @@ impl RepoMetaStore for MemRepoMetaStore {
                 commits: s.commits.values().cloned().collect(),
             })
             .ok_or_else(|| PortError::NotFound(repo.to_string()))?;
-        let body = serde_json::to_vec(&snapshot).map_err(|err| {
-            PortError::Internal(format!("failed to serialize git snapshot: {err}"))
-        })?;
+        let body = encode_git_snapshot_ndjson_gz(&snapshot)?;
         objects_store
             .put(
                 snapshot_key,
-                Bytes::from(body),
+                body,
                 PutOptions {
-                    content_type: Some("application/json".into()),
+                    content_type: Some("application/gzip".to_owned()),
                     ..PutOptions::default()
                 },
             )
@@ -2192,12 +2218,13 @@ mod tests {
             assert_eq!(decoded.roots, vec![commit_cid.cid()]);
             assert!(decoded.blocks.iter().any(|(c, _)| *c == ticket_cid.cid()));
 
-            // stage_git_snapshot writes JSON RepoGitSnapshot into ObjectStore.
-            meta.stage_git_snapshot(&repo, "snapshots/r5.json")
-                .await
-                .unwrap();
-            let snap_bytes = objects.get("snapshots/r5.json").await.unwrap().unwrap();
-            let snap: RepoGitSnapshot = serde_json::from_slice(&snap_bytes).unwrap();
+            // stage_git_snapshot writes gzip-compressed NDJSON RepoGitSnapshot
+            // into ObjectStore.
+            let snap_key = prusik_ports::staged_snapshot_key(&repo, &rev);
+            meta.stage_git_snapshot(&repo, &snap_key).await.unwrap();
+            let snap_bytes = objects.get(&snap_key).await.unwrap().unwrap();
+            assert!(snap_bytes.starts_with(&[0x1f, 0x8b]));
+            let snap = prusik_ports::decode_git_snapshot_ndjson_gz(&snap_bytes).unwrap();
             assert_eq!(snap.packs.len(), 1);
             assert_eq!(snap.objects.len(), 1);
             assert_eq!(snap.commits.len(), 1);
@@ -2315,6 +2342,64 @@ mod tests {
                     .await
                     .unwrap()
                     .is_empty()
+            );
+        });
+    }
+
+    #[test]
+    fn mem_repo_meta_counts_reachable_commits_across_merges_and_missing_tips() {
+        futures::executor::block_on(async {
+            let repo = RepoDid::new("did:plc:repo66666666666666666666").unwrap();
+            let missing_repo = RepoDid::new("did:plc:missing6666666666666666").unwrap();
+            let meta = MemRepoMetaStore::with_repo(repo.clone(), "main");
+
+            let c_missing = Oid::from_hex(&"f".repeat(40)).unwrap();
+            let c_ghost_parent = Oid::from_hex(&"e".repeat(40)).unwrap();
+            let c_base = Oid::from_hex(&"1".repeat(40)).unwrap();
+            let c_left = Oid::from_hex(&"2".repeat(40)).unwrap();
+            let c_right = Oid::from_hex(&"3".repeat(40)).unwrap();
+            let c_merge = Oid::from_hex(&"4".repeat(40)).unwrap();
+            let c_orphan = Oid::from_hex(&"5".repeat(40)).unwrap();
+
+            let mk = |oid: Oid, parents: Vec<Oid>| CommitRow {
+                oid,
+                tree_oid: ObjectFormat::Sha1.empty_tree(),
+                parents,
+                author_time: 100,
+                committer_time: 100,
+                author_line: "alice <a@example.com>".into(),
+                summary: "msg".into(),
+            };
+
+            meta.add_commit(&repo, mk(c_base, vec![c_ghost_parent]));
+            meta.add_commit(&repo, mk(c_left, vec![c_base]));
+            meta.add_commit(&repo, mk(c_right, vec![c_base]));
+            meta.add_commit(&repo, mk(c_merge, vec![c_left, c_right]));
+            meta.add_commit(&repo, mk(c_orphan, Vec::new()));
+
+            assert!(matches!(
+                meta.count_reachable_commits(&missing_repo, c_merge).await,
+                Err(PortError::NotFound(_))
+            ));
+            assert_eq!(
+                meta.count_reachable_commits(&repo, c_missing)
+                    .await
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                meta.count_reachable_commits(&repo, c_base).await.unwrap(),
+                1
+            );
+            assert_eq!(
+                meta.count_reachable_commits(&repo, c_left).await.unwrap(),
+                2
+            );
+            // Diamond history counts `c_base` once and ignores missing
+            // `c_ghost_parent` and unreachable `c_orphan`.
+            assert_eq!(
+                meta.count_reachable_commits(&repo, c_merge).await.unwrap(),
+                4
             );
         });
     }
