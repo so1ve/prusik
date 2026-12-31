@@ -54,7 +54,7 @@ jobs:
           sbom: false
           labels: |
             org.opencontainers.image.title=prusik
-            org.opencontainers.image.description=Serverless-first Tangled 1.0 Knot written in Rust
+            org.opencontainers.image.description=Pure-Rust Tangled 1.0 Knot for standalone servers and Cloudflare Workers
             org.opencontainers.image.url=https://tangled.org/so1ve.dev/prusik
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}

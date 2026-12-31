@@ -6,9 +6,9 @@
   </picture>
 </p>
 
-**Serverless-first [Tangled](https://tangled.org) 1.0 Knot written in Rust.**
+**Pure-Rust [Tangled](https://tangled.org) 1.0 Knot for standalone servers and Cloudflare Workers.**
 
-Run a Tangled Git knot on Cloudflare Workers and R2 with no always-on servers, offload heavy pushes and compaction to scale-to-zero containers (Cloudflare Containers or Google Cloud Run), or self-host a standalone binary backed by local disk or S3-compatible storage.
+Self-host a standalone binary with embedded SSH and local disk or S3-compatible storage, or deploy to Cloudflare Workers and R2 with no always-on servers (and optional scale-to-zero offload on Cloudflare Containers or Google Cloud Run).
 
 [Quick start](#quick-start) · [Deployment](docs/deploy/README.md) · [Configuration](docs/configuration.md) · [Architecture](docs/architecture.md)
 
