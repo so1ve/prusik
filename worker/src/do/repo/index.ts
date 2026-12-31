@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { PortBridgeError, errJson, okJson } from "../../lib/errors.js";
 import {
   doMigrateRepo,
-  doRepoClearStaged,
+  doRepoCleanupStagedIndex,
   doRepoPreflightPush,
   doRepoRpc,
   type RepoRpcOutcome,
@@ -10,38 +10,27 @@ import {
 import type { HostedRepoDto } from "../../types.js";
 import {
   createSqlHost,
+  isRpcErrorEnvelope,
   logUnexpectedRpcEnvelopeError,
   nowUnixMicros,
   nowUnixSecs,
   unwrapRpcEnvelope,
   type SqlHost,
 } from "../sql-host.js";
-import {
-  clearRepoAlarms,
-  runRepoAlarm,
-  scheduleNextAlarm,
-  scheduleUnreferencedLfsGc,
-  scheduleUnverifiedLfsSweep,
-} from "./alarm.js";
+import { runRepoAlarm, scheduleAlarmIfEarlier } from "./alarm.js";
 import { stageGitSnapshot } from "./snapshot.js";
 import { streamStagedIndexIntoStaging } from "./staged-index.js";
-
-function parseJsonOrNull(raw: string): unknown {
-  if (raw.length === 0) {
-    return null;
-  }
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return null;
-  }
-}
 
 function extractStagedIndexKey(payloadJson: string, field: "pack" | "objects"): string | null {
   if (!payloadJson.includes('"staged"')) {
     return null;
   }
-  const parsed = parseJsonOrNull(payloadJson);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payloadJson);
+  } catch {
+    return null;
+  }
   if (typeof parsed !== "object" || parsed === null) {
     return null;
   }
@@ -61,7 +50,6 @@ function extractStagedIndexKey(payloadJson: string, field: "pack" | "objects"): 
 
 async function finalizeRepoRpcOutcome(
   storage: DurableObjectStorage,
-  sqlHost: SqlHost,
   method: string,
   outcome: RepoRpcOutcome,
 ): Promise<string> {
@@ -80,17 +68,10 @@ async function finalizeRepoRpcOutcome(
       }),
     );
   }
-  if (outcome.clearAlarms) {
-    await clearRepoAlarms(storage);
-  }
-  if (outcome.scheduleUnreferencedLfsDelaySecs !== undefined) {
-    await scheduleUnreferencedLfsGc(storage, outcome.scheduleUnreferencedLfsDelaySecs);
-  }
-  if (outcome.scheduleUnverifiedLfs) {
-    await scheduleUnverifiedLfsSweep(storage);
-  }
-  if (outcome.scheduleNextAlarm) {
-    await scheduleNextAlarm(storage, sqlHost);
+  if (outcome.clearAlarm) {
+    await storage.deleteAlarm();
+  } else if (outcome.nextAlarmAtSecs !== undefined) {
+    await scheduleAlarmIfEarlier(storage, outcome.nextAlarmAtSecs);
   }
   logUnexpectedRpcEnvelopeError("RepoDO RPC", method, outcome.envelopeJson);
   return outcome.envelopeJson;
@@ -103,12 +84,11 @@ async function executeStagedRpc(
   method: "commitPush" | "applyCompaction",
   payloadJson: string,
   indexKey: string,
-  replace: boolean,
   onGitWrite?: () => void,
 ): Promise<string> {
   const stageId = crypto.randomUUID();
   try {
-    await streamStagedIndexIntoStaging(storage, bucket, indexKey, stageId, replace);
+    await streamStagedIndexIntoStaging(sqlHost, bucket, indexKey, stageId);
     const outcome = doRepoRpc(
       sqlHost,
       method,
@@ -117,14 +97,14 @@ async function executeStagedRpc(
       nowUnixMicros(),
       stageId,
     );
-    if (outcome.envelopeJson.startsWith('{"err":')) {
-      doRepoClearStaged(sqlHost, stageId);
+    if (isRpcErrorEnvelope(outcome.envelopeJson)) {
+      doRepoCleanupStagedIndex(sqlHost, stageId);
     } else {
       onGitWrite?.();
     }
-    return await finalizeRepoRpcOutcome(storage, sqlHost, method, outcome);
+    return await finalizeRepoRpcOutcome(storage, method, outcome);
   } catch (err) {
-    doRepoClearStaged(sqlHost, stageId);
+    doRepoCleanupStagedIndex(sqlHost, stageId);
     const envelope = errJson(err);
     logUnexpectedRpcEnvelopeError("RepoDO RPC", method, envelope);
     return envelope;
@@ -145,7 +125,7 @@ export async function commitPushWithBucket(
   const indexKey = extractStagedIndexKey(payloadJson, "pack");
   if (indexKey !== null) {
     const preflightEnv = doRepoPreflightPush(sqlHost, payloadJson);
-    if (preflightEnv.startsWith('{"err":')) {
+    if (isRpcErrorEnvelope(preflightEnv)) {
       logUnexpectedRpcEnvelopeError("RepoDO RPC", "commitPush", preflightEnv);
       return preflightEnv;
     }
@@ -156,7 +136,6 @@ export async function commitPushWithBucket(
       "commitPush",
       payloadJson,
       indexKey,
-      false,
       onGitWrite,
     );
   }
@@ -169,10 +148,10 @@ export async function commitPushWithBucket(
     nowUnixMicros(),
     null,
   );
-  if (!outcome.envelopeJson.startsWith('{"err":')) {
+  if (!isRpcErrorEnvelope(outcome.envelopeJson)) {
     onGitWrite?.();
   }
-  return finalizeRepoRpcOutcome(storage, sqlHost, "commitPush", outcome);
+  return finalizeRepoRpcOutcome(storage, "commitPush", outcome);
 }
 
 /**
@@ -205,37 +184,30 @@ export class RepoDO extends DurableObject<Env> {
   async rpc(method: string, payloadJson: string): Promise<string> {
     if (method === "stageGitSnapshot") {
       try {
-        let parsed: unknown;
-        try {
-          parsed = payloadJson.length > 0 ? JSON.parse(payloadJson) : {};
-        } catch (err) {
-          throw PortBridgeError.invalidInput(
-            `invalid stageGitSnapshot payload: ${err instanceof Error ? err.message : String(err)}`,
-          );
+        const req = JSON.parse(payloadJson || "{}") as {
+          snapshot_key?: unknown;
+          include_commits?: unknown;
+        };
+        if (typeof req.snapshot_key !== "string" || req.snapshot_key.length === 0) {
+          throw PortBridgeError.invalidInput("snapshot_key must be a non-empty string");
         }
-        const record =
-          typeof parsed === "object" && parsed !== null
-            ? (parsed as { snapshot_key?: unknown; include_commits?: unknown })
-            : {};
-        const snapshotKey = record.snapshot_key;
-        let includeCommits = true;
-        if (record.include_commits !== undefined) {
-          if (typeof record.include_commits !== "boolean") {
-            throw PortBridgeError.invalidInput("include_commits must be a boolean");
-          }
-          includeCommits = record.include_commits;
+        if (req.include_commits !== undefined && typeof req.include_commits !== "boolean") {
+          throw PortBridgeError.invalidInput("include_commits must be a boolean");
         }
         await stageGitSnapshot(
-          this.ctx.storage,
           this.sqlHost,
           this.env.OBJECTS,
-          snapshotKey as string,
-          includeCommits,
+          req.snapshot_key,
+          req.include_commits ?? true,
           () => this.gitWriteGen,
         );
         return okJson(null);
       } catch (err) {
-        const envelope = errJson(err);
+        const envelope = errJson(
+          err instanceof SyntaxError
+            ? PortBridgeError.invalidInput(`invalid stageGitSnapshot payload: ${err.message}`)
+            : err,
+        );
         logUnexpectedRpcEnvelopeError("RepoDO RPC", method, envelope);
         return envelope;
       }
@@ -262,7 +234,7 @@ export class RepoDO extends DurableObject<Env> {
           nowUnixMicros(),
           null,
         ).envelopeJson;
-        if (metaEnv.startsWith('{"err":')) {
+        if (isRpcErrorEnvelope(metaEnv)) {
           logUnexpectedRpcEnvelopeError("RepoDO RPC", method, metaEnv);
           return metaEnv;
         }
@@ -277,7 +249,6 @@ export class RepoDO extends DurableObject<Env> {
           "applyCompaction",
           payloadJson,
           indexKey,
-          true,
           this.bumpGitWriteGen,
         );
       }
@@ -293,24 +264,17 @@ export class RepoDO extends DurableObject<Env> {
     );
     if (
       (method === "applyCompaction" || method === "deleteRepo") &&
-      !outcome.envelopeJson.startsWith('{"err":')
+      !isRpcErrorEnvelope(outcome.envelopeJson)
     ) {
       this.bumpGitWriteGen();
     }
-    return finalizeRepoRpcOutcome(this.ctx.storage, this.sqlHost, method, outcome);
+    return finalizeRepoRpcOutcome(this.ctx.storage, method, outcome);
   }
 
   override async alarm(): Promise<void> {
-    const meta = unwrapRpcEnvelope<HostedRepoDto | null>(
-      doRepoRpc(this.sqlHost, "getRepo", "{}", nowUnixSecs(), nowUnixMicros(), null).envelopeJson,
-    );
-    if (!meta) {
-      return;
-    }
     await runRepoAlarm(
       this.ctx.storage,
       this.env,
-      meta,
       (method, payloadJson) => this.rpc(method, payloadJson),
       this.sqlHost,
     );

@@ -16,7 +16,7 @@ use crate::{MaybeSend, PortError, portable_async_trait};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PackState {
     Active,
-    Retiring { retiring_at_secs: i64 },
+    Retiring { retiring_at_secs: UnixSeconds },
 }
 
 /// Metadata for a Git packfile tracked in the repository's SQLite index.
@@ -32,7 +32,7 @@ pub struct PackMeta {
     #[serde_as(as = "Option<Base64>")]
     pub inline_bytes: Option<Bytes>,
     pub state: PackState,
-    pub created_at_secs: i64,
+    pub created_at_secs: UnixSeconds,
     /// Whether this packfile is a single self-contained, non-inline pack whose
     /// objects are exclusively reachable from public `refs/heads/*` and
     /// `refs/tags/*` refs.
@@ -81,6 +81,28 @@ pub struct CommitGraphPage {
     pub commits: Vec<CommitRow>,
     #[serde(default)]
     pub next_cursor: Option<Oid>,
+}
+
+impl CommitGraphPage {
+    /// Builds a paginated commit page from an over-fetched (`limit + 1`) list
+    /// of commits, truncating to `limit` and setting `next_cursor` when more
+    /// commits remain.
+    pub fn from_overfetched(mut commits: Vec<CommitRow>, limit: usize) -> Self {
+        let has_more = commits.len() > limit;
+        if has_more {
+            commits.truncate(limit);
+        }
+        let next_cursor = if has_more {
+            commits.last().map(|c| c.oid)
+        } else {
+            None
+        };
+
+        Self {
+            commits,
+            next_cursor,
+        }
+    }
 }
 
 /// Consistent point-in-time snapshot of all Git refs and the default branch.
@@ -410,7 +432,7 @@ pub fn walk_commit_graph_from_tip(
         }
     }
 
-    Ok(finish_commit_page(collected, limit))
+    Ok(CommitGraphPage::from_overfetched(collected, limit))
 }
 
 /// Cursor-paginates a pre-ordered stream of commit rows.
@@ -438,24 +460,7 @@ pub fn paginate_commits<T>(
         }
     }
 
-    Ok(finish_commit_page(collected, limit))
-}
-
-fn finish_commit_page(mut commits: Vec<CommitRow>, limit: usize) -> CommitGraphPage {
-    let has_more = commits.len() > limit;
-    if has_more {
-        commits.truncate(limit);
-    }
-    let next_cursor = if has_more {
-        commits.last().map(|c| c.oid)
-    } else {
-        None
-    };
-
-    CommitGraphPage {
-        commits,
-        next_cursor,
-    }
+    Ok(CommitGraphPage::from_overfetched(collected, limit))
 }
 
 #[cfg(test)]

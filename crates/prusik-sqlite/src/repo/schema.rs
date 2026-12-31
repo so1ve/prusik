@@ -2,6 +2,7 @@
 //! lookups.
 
 use prusik_ports::{HostedRepo, PortError};
+use prusik_types::UnixSeconds;
 
 use crate::migrations::REPO_MIGRATIONS;
 use crate::session::{SqlExt, SqlParam, SqlSession, apply_migrations};
@@ -33,8 +34,11 @@ CREATE TABLE IF NOT EXISTS _staged_git_commits (
 );";
 
 /// Applies canonical per-repository schema migrations (`sql/repo/`).
-pub fn migrate_repo<S: SqlSession + ?Sized>(session: &S, now_secs: i64) -> Result<(), PortError> {
-    apply_migrations(session, REPO_MIGRATIONS, now_secs)
+pub fn migrate_repo<S: SqlSession + ?Sized>(
+    session: &S,
+    now: UnixSeconds,
+) -> Result<(), PortError> {
+    apply_migrations(session, REPO_MIGRATIONS, now)
 }
 
 /// Ensures transient staged pack index tables exist and clears any abandoned

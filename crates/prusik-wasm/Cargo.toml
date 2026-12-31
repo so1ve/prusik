@@ -16,11 +16,13 @@ prusik-atproto.workspace = true
 prusik-core.workspace = true
 prusik-ports.workspace = true
 prusik-protocol.workspace = true
-prusik-sqlite = { workspace = true, features = ["test-support"] }
 prusik-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 url.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+prusik-sqlite = { workspace = true, features = ["rusqlite", "test-support"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 bytes.workspace = true

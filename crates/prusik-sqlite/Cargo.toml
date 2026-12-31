@@ -13,8 +13,7 @@ test-support = []
 [dependencies]
 base64.workspace = true
 bytes.workspace = true
-prusik-atrepo.workspace = true
-prusik-macros.workspace = true
+prusik-atproto.workspace = true
 prusik-ports.workspace = true
 prusik-types.workspace = true
 rusqlite = { workspace = true, optional = true }
@@ -22,6 +21,7 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+flate2.workspace = true
 rusqlite.workspace = true
 
 [lints]

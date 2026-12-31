@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{BufRead, BufReader, Read};
@@ -127,48 +128,121 @@ impl TryFrom<u8> for WireObjectKind {
     }
 }
 
-#[derive(Deserialize)]
-enum SnapshotHeaderTag {
-    #[serde(rename = "h")]
-    Header,
+enum SnapshotBodyRow {
+    Object(PackLocation),
+    Commit(CommitRow),
 }
 
-#[derive(Deserialize)]
-enum ObjectRowTag {
-    #[serde(rename = "o")]
-    Tag,
+fn next_seq_field<'de, A, T, V>(seq: &mut A, index: usize, expecting: &V) -> Result<T, A::Error>
+where
+    A: serde::de::SeqAccess<'de>,
+    T: Deserialize<'de>,
+    V: serde::de::Expected,
+{
+    seq.next_element()?
+        .ok_or_else(|| serde::de::Error::invalid_length(index, expecting))
 }
 
-#[derive(Deserialize)]
-enum CommitRowTag {
-    #[serde(rename = "c")]
-    Tag,
+impl<'de> Deserialize<'de> for SnapshotBodyRow {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RowVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for RowVisitor {
+            type Value = SnapshotBodyRow;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an 8-element [\"o\", ...] or [\"c\", ...] snapshot row")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let tag: Cow<'de, str> = next_seq_field(&mut seq, 0, &self)?;
+                let row = match tag.as_ref() {
+                    "o" => {
+                        let oid = next_seq_field(&mut seq, 1, &self)?;
+                        let WireObjectKind(kind) = next_seq_field(&mut seq, 2, &self)?;
+                        let pack_id = next_seq_field(&mut seq, 3, &self)?;
+                        let pack_offset = next_seq_field(&mut seq, 4, &self)?;
+                        let compressed_len = next_seq_field(&mut seq, 5, &self)?;
+                        let uncompressed_len = next_seq_field(&mut seq, 6, &self)?;
+                        let delta_base = next_seq_field(&mut seq, 7, &self)?;
+                        SnapshotBodyRow::Object(PackLocation {
+                            oid,
+                            kind,
+                            pack_id,
+                            pack_offset,
+                            compressed_len,
+                            uncompressed_len,
+                            delta_base,
+                        })
+                    }
+                    "c" => {
+                        let oid = next_seq_field(&mut seq, 1, &self)?;
+                        let tree_oid = next_seq_field(&mut seq, 2, &self)?;
+                        let parents = next_seq_field(&mut seq, 3, &self)?;
+                        let author_time = next_seq_field(&mut seq, 4, &self)?;
+                        let committer_time = next_seq_field(&mut seq, 5, &self)?;
+                        let author_line = next_seq_field(&mut seq, 6, &self)?;
+                        let summary = next_seq_field(&mut seq, 7, &self)?;
+                        SnapshotBodyRow::Commit(CommitRow {
+                            oid,
+                            tree_oid,
+                            parents,
+                            author_time,
+                            committer_time,
+                            author_line,
+                            summary,
+                        })
+                    }
+                    other => {
+                        return Err(serde::de::Error::unknown_variant(other, &["o", "c"]));
+                    }
+                };
+                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(serde::de::Error::invalid_length(9, &self));
+                }
+                Ok(row)
+            }
+        }
+
+        deserializer.deserialize_seq(RowVisitor)
+    }
 }
 
-#[derive(Deserialize)]
-struct SnapshotHeaderRow(
-    SnapshotHeaderTag,
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    line: &mut String,
+    total_bytes: &mut u64,
+    max_decompressed_bytes: u64,
+    err_context: impl FnOnce(std::io::Error) -> String,
+) -> Result<bool, PortError> {
+    line.clear();
+    let n = reader
+        .read_line(line)
+        .map_err(|err| PortError::Corrupt(err_context(err)))?;
+    *total_bytes = total_bytes.saturating_add(n as u64);
+    if *total_bytes > max_decompressed_bytes {
+        return Err(PortError::Corrupt(format!(
+            "decompressed git snapshot exceeds limit of {max_decompressed_bytes} bytes"
+        )));
+    }
+    Ok(n > 0)
+}
+
+fn strip_line_ending(line: &str) -> &str {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
+type RawSnapshotHeader<'a> = (
+    Cow<'a, str>,
     ObjectFormat,
     Option<BranchName>,
     BTreeMap<RefName, Oid>,
     Vec<PackMeta>,
 );
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum SnapshotBodyRow {
-    Object(
-        ObjectRowTag,
-        Oid,
-        WireObjectKind,
-        String,
-        u64,
-        u64,
-        u64,
-        Option<Oid>,
-    ),
-    Commit(CommitRowTag, Oid, Oid, Vec<Oid>, i64, i64, String, String),
-}
 
 /// Decodes a gzip-compressed compact NDJSON [`RepoGitSnapshot`].
 ///
@@ -188,53 +262,47 @@ fn decode_git_snapshot_ndjson_gz_bounded(
     let mut line = String::new();
     let mut total_bytes: u64 = 0;
 
-    let header_bytes = reader.read_line(&mut line).map_err(|err| {
-        PortError::Corrupt(format!("failed to decompress git snapshot header: {err}"))
-    })?;
-    total_bytes = total_bytes.saturating_add(header_bytes as u64);
-    if total_bytes > max_decompressed_bytes {
-        return Err(PortError::Corrupt(format!(
-            "decompressed git snapshot exceeds limit of {max_decompressed_bytes} bytes"
-        )));
-    }
-    if header_bytes == 0 {
+    if !read_bounded_line(
+        &mut reader,
+        &mut line,
+        &mut total_bytes,
+        max_decompressed_bytes,
+        |err| format!("failed to decompress git snapshot header: {err}"),
+    )? {
         return Err(PortError::Corrupt(
             "git snapshot is empty (missing header line)".into(),
         ));
     }
 
-    let header_line = line.strip_suffix('\n').unwrap_or(&line);
-    let header_line = header_line.strip_suffix('\r').unwrap_or(header_line);
-    let SnapshotHeaderRow(_, object_format, default_branch, refs, packs): SnapshotHeaderRow =
+    let header_line = strip_line_ending(&line);
+    let (tag, object_format, default_branch, refs, packs): RawSnapshotHeader<'_> =
         serde_json::from_str(header_line).map_err(|err| {
             PortError::Corrupt(format!("malformed git snapshot header line 1: {err}"))
         })?;
+    if tag != "h" {
+        return Err(PortError::Corrupt(format!(
+            "malformed git snapshot header line 1: unexpected tag {tag:?}"
+        )));
+    }
 
     let mut objects = Vec::new();
     let mut commits = Vec::new();
     let mut line_number: usize = 1;
 
-    loop {
-        line.clear();
-        let n = reader.read_line(&mut line).map_err(|err| {
-            PortError::Corrupt(format!(
+    while read_bounded_line(
+        &mut reader,
+        &mut line,
+        &mut total_bytes,
+        max_decompressed_bytes,
+        |err| {
+            format!(
                 "failed to decompress git snapshot at line {}: {err}",
                 line_number + 1
-            ))
-        })?;
-        total_bytes = total_bytes.saturating_add(n as u64);
-        if total_bytes > max_decompressed_bytes {
-            return Err(PortError::Corrupt(format!(
-                "decompressed git snapshot exceeds limit of {max_decompressed_bytes} bytes"
-            )));
-        }
-        if n == 0 {
-            break;
-        }
+            )
+        },
+    )? {
         line_number += 1;
-
-        let trimmed = line.strip_suffix('\n').unwrap_or(&line);
-        let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+        let trimmed = strip_line_ending(&line);
         if trimmed.is_empty() {
             continue;
         }
@@ -243,42 +311,8 @@ fn decode_git_snapshot_ndjson_gz_bounded(
             PortError::Corrupt(format!("malformed git snapshot line {line_number}: {err}"))
         })?;
         match row {
-            SnapshotBodyRow::Object(
-                _,
-                oid,
-                WireObjectKind(kind),
-                pack_id,
-                pack_offset,
-                compressed_len,
-                uncompressed_len,
-                delta_base,
-            ) => objects.push(PackLocation {
-                oid,
-                kind,
-                pack_id,
-                pack_offset,
-                compressed_len,
-                uncompressed_len,
-                delta_base,
-            }),
-            SnapshotBodyRow::Commit(
-                _,
-                oid,
-                tree_oid,
-                parents,
-                author_time,
-                committer_time,
-                author_line,
-                summary,
-            ) => commits.push(CommitRow {
-                oid,
-                tree_oid,
-                parents,
-                author_time,
-                committer_time,
-                author_line,
-                summary,
-            }),
+            SnapshotBodyRow::Object(loc) => objects.push(loc),
+            SnapshotBodyRow::Commit(commit) => commits.push(commit),
         }
     }
 

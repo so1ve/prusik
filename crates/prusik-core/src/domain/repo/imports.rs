@@ -5,16 +5,12 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use percent_encoding::percent_decode_str;
-use prusik_git::{
-    DEFAULT_INLINE_PACK_THRESHOLD_BYTES, DeepenSpec, FetchFilter, PackBuildRequest,
-    RemoteDiscovery, build_pack, discover_remote_refs, ingest_pack, pack_object_key,
-};
+use prusik_git::{RemoteDiscovery, discover_remote_refs, ingest_pack, pack_object_key};
 use prusik_ports::{
     HostedRepo, ImportState, LocalForkRequest, PackIndex, PackMeta, PackState, PreparedPackSummary,
-    PushPack, PutOptions, RefSnapshot, RefUpdate, RemoteSyncAuth, RemoteSyncRequest,
-    RemoteSyncSummary, RepoPatch,
+    PushPack, RefSnapshot, RefUpdate, RemoteSyncAuth, RemoteSyncRequest, RemoteSyncSummary,
+    RepoPatch,
 };
-use prusik_social::ManifestSource;
 use prusik_types::{
     AccountDid, BranchName, ImportStatusKind, ObjectFormat, Oid, RefName, RefTransition, RepoDid,
     Visibility, WireError,
@@ -25,9 +21,10 @@ use url::Url;
 use crate::KnotService;
 use crate::access::policy;
 use crate::domain::compute::{self, RemoteFetchOptions, fetch_remote_pack_and_refs};
-use crate::domain::spaces;
 use crate::http_types::{CoreResult, url_is_https_or_loopback};
+use crate::social::ManifestSource;
 use crate::store::commit::RefsPushCommit;
+use crate::store::publish;
 
 const GENERIC_IMPORT_REASON: &str =
     "the import from the source didn't finish; the repo owner can see details";
@@ -113,7 +110,7 @@ fn imported_l1_pack_meta(
         object_count,
         inline_bytes,
         state: PackState::Active,
-        created_at_secs: svc.clock.now_unix_seconds(),
+        created_at_secs: svc.now_unix_seconds(),
         clean,
     }
 }
@@ -434,38 +431,19 @@ async fn copy_local_repo_data(
         return apply_offloaded_sync_summary(svc, dest, summary).await;
     }
 
-    let src_refs = svc.meta.list_refs(&source.did).await?;
-    let public_refs: BTreeMap<RefName, Oid> = src_refs
-        .refs
-        .into_iter()
-        .filter(|(name, _)| name.is_head() || name.is_tag())
-        .collect();
-
-    if public_refs.is_empty() {
-        return Ok(());
-    }
-
     let reader = svc.pack_reader(source);
-    let wants: Vec<Oid> = public_refs.values().copied().collect();
-    let built = build_pack(
-        &reader,
-        &PackBuildRequest {
-            wants,
-            haves: Vec::new(),
-            filter: FetchFilter::None,
-            shallow: Vec::new(),
-            deepen: DeepenSpec::default(),
-        },
-    )
-    .await?;
+    let fork = compute::build_local_fork_pack(svc.meta.as_ref(), &source.did, &reader).await?;
+    let Some(pack_bytes) = fork.pack_bytes else {
+        return Ok(());
+    };
 
     install_imported_pack_and_refs(
         svc,
         dest,
-        built.pack_bytes,
+        pack_bytes,
         source.object_format,
-        public_refs,
-        Some(src_refs.default_branch),
+        fork.public_refs,
+        Some(fork.default_branch),
     )
     .await
 }
@@ -609,15 +587,13 @@ async fn install_imported_pack_and_refs(
     .await?;
 
     let byte_size = ingested.pack_bytes.len() as u64;
-    let (inline_bytes, remote_pack_key) = if byte_size <= DEFAULT_INLINE_PACK_THRESHOLD_BYTES {
-        (Some(ingested.pack_bytes), None)
-    } else {
-        let key = pack_object_key(&dest.did, &pack_id);
-        svc.objects
-            .put(&key, ingested.pack_bytes, PutOptions::default())
-            .await?;
-        (None, Some(key))
-    };
+    let (inline_bytes, remote_pack_key) = compute::store_pack_inline_or_remote(
+        svc.objects.as_ref(),
+        &dest.did,
+        &pack_id,
+        ingested.pack_bytes,
+    )
+    .await?;
     let pack_meta =
         imported_l1_pack_meta(svc, pack_id, byte_size, ingested.object_count, inline_bytes);
 
@@ -682,7 +658,7 @@ async fn commit_imported_state(
         refs: next_refs,
     };
 
-    spaces::commit_refs_push_and_notify(
+    publish::commit_refs_push_and_notify(
         svc,
         &dest.did,
         dest.visibility,

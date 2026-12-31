@@ -85,6 +85,12 @@ pub enum OwnedPktLine {
     ResponseEnd,
 }
 
+/// Appends the wire encoding of a data pkt-line to `out`.
+fn encode_pkt_data(payload: &[u8], out: &mut Vec<u8>) {
+    push_hex_len(out, payload.len() + 4);
+    out.extend_from_slice(payload);
+}
+
 impl OwnedPktLine {
     /// Appends the exact wire encoding of this pkt-line to `out`.
     pub fn encode_into(&self, out: &mut Vec<u8>) {
@@ -92,11 +98,7 @@ impl OwnedPktLine {
             Self::Flush => out.extend_from_slice(FLUSH_PKT),
             Self::Delim => out.extend_from_slice(DELIM_PKT),
             Self::ResponseEnd => out.extend_from_slice(RESPONSE_END_PKT),
-            Self::Data(payload) => {
-                let len = payload.len() + 4;
-                push_hex_len(out, len);
-                out.extend_from_slice(payload);
-            }
+            Self::Data(payload) => encode_pkt_data(payload, out),
         }
     }
 }
@@ -232,7 +234,7 @@ fn strip_v1_shallow_capabilities(raw_advert: &[u8]) -> Vec<u8> {
     }
 
     let mut out = Vec::with_capacity(raw_advert.len());
-    OwnedPktLine::Data(rebuilt_payload).encode_into(&mut out);
+    encode_pkt_data(&rebuilt_payload, &mut out);
     out.extend_from_slice(&raw_advert[next_offset..]);
     out
 }
@@ -281,6 +283,65 @@ async fn stream_response_to_writer<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+async fn fetch_service_advertisement(
+    backend: &Arc<dyn SshBackendOps>,
+    actor: Option<&AccountDid>,
+    target: &RepoPathTarget,
+    service: &str,
+    protocol_v2: bool,
+    is_write: bool,
+) -> Result<Bytes, WireBridgeError> {
+    let mut req =
+        BackendHttpRequest::get(target.http_path(&format!("info/refs?service={service}")));
+    if protocol_v2 {
+        req = req.with_static_header(HeaderName::from_static("git-protocol"), "version=2");
+    }
+    let resp = backend.git_http_request(actor, req).await?;
+    if !resp.status.is_success() {
+        return Err(map_http_status_error(resp.status, is_write));
+    }
+    let body = resp.body.into_bytes(MAX_ADVERTISEMENT_BYTES).await?;
+    let raw = strip_http_service_preamble(&body, service)?;
+    Ok(body.slice_ref(raw))
+}
+
+async fn read_data_pkts_until_flush<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+    deadline: Duration,
+    context: &str,
+) -> Result<(), WireBridgeError> {
+    tokio::time::timeout(deadline, async {
+        loop {
+            match read_pkt_line(reader).await? {
+                Some(OwnedPktLine::Flush) => {
+                    out.extend_from_slice(FLUSH_PKT);
+                    return Ok(());
+                }
+                Some(OwnedPktLine::Data(payload)) => {
+                    encode_pkt_data(&payload, out);
+                    if out.len() > max_bytes {
+                        return Err(WireBridgeError::TooLarge);
+                    }
+                }
+                None => {
+                    return Err(WireBridgeError::Protocol(format!(
+                        "EOF before {context} flush"
+                    )));
+                }
+                Some(OwnedPktLine::Delim | OwnedPktLine::ResponseEnd) => {
+                    return Err(WireBridgeError::Protocol(format!(
+                        "unexpected control pkt-line in {context}"
+                    )));
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| WireBridgeError::Timeout)?
+}
+
 /// Bridges `git-upload-pack` over SSH (protocol v2 when `protocol_v2 == true`,
 /// stateful protocol v0/v1 otherwise) against Smart HTTP endpoints.
 pub async fn serve_upload_pack<R, W>(
@@ -295,22 +356,19 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut advert_req =
-        BackendHttpRequest::get(target.http_path("info/refs?service=git-upload-pack"));
+    let raw_advert = fetch_service_advertisement(
+        backend,
+        actor,
+        target,
+        "git-upload-pack",
+        protocol_v2,
+        false,
+    )
+    .await?;
     if protocol_v2 {
-        advert_req =
-            advert_req.with_static_header(HeaderName::from_static("git-protocol"), "version=2");
-    }
-    let advert_resp = backend.git_http_request(actor, advert_req).await?;
-    if !advert_resp.status.is_success() {
-        return Err(map_http_status_error(advert_resp.status, false));
-    }
-    let advert_bytes = advert_resp.body.into_bytes(MAX_ADVERTISEMENT_BYTES).await?;
-    let raw_advert = strip_http_service_preamble(&advert_bytes, "git-upload-pack")?;
-    if protocol_v2 {
-        writer.write_all(raw_advert).await?;
+        writer.write_all(&raw_advert).await?;
     } else {
-        let v1_advert = strip_v1_shallow_capabilities(raw_advert);
+        let v1_advert = strip_v1_shallow_capabilities(&raw_advert);
         writer.write_all(&v1_advert).await?;
     }
     writer.flush().await?;
@@ -511,7 +569,7 @@ where
                         }
                     }
                 }
-                OwnedPktLine::Data(payload).encode_into(&mut wants_preamble);
+                encode_pkt_data(&payload, &mut wants_preamble);
                 if wants_preamble.len() > MAX_PKT_CONTROL_BYTES {
                     return Err(WireBridgeError::TooLarge);
                 }
@@ -552,7 +610,7 @@ where
                         is_done = true;
                         break;
                     }
-                    OwnedPktLine::Data(payload).encode_into(&mut accumulated_haves);
+                    encode_pkt_data(&payload, &mut accumulated_haves);
                     if wants_preamble.len() + accumulated_haves.len() > MAX_PKT_CONTROL_BYTES {
                         return Err(WireBridgeError::TooLarge);
                     }
@@ -627,31 +685,15 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
-/// Bridges `git-receive-pack` over SSH to streaming `POST
-/// /{repo}/git-receive-pack`.
-pub async fn serve_receive_pack<R, W>(
-    backend: &Arc<dyn SshBackendOps>,
-    actor: Option<&AccountDid>,
-    target: &RepoPathTarget,
-    pack_limits: PackLimits,
-    reader: &mut R,
-    writer: &mut W,
-) -> Result<(), WireBridgeError>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let advert_req =
-        BackendHttpRequest::get(target.http_path("info/refs?service=git-receive-pack"));
-    let advert_resp = backend.git_http_request(actor, advert_req).await?;
-    if !advert_resp.status.is_success() {
-        return Err(map_http_status_error(advert_resp.status, true));
-    }
-    let advert_bytes = advert_resp.body.into_bytes(MAX_ADVERTISEMENT_BYTES).await?;
-    let raw_advert = strip_http_service_preamble(&advert_bytes, "git-receive-pack")?;
-    writer.write_all(raw_advert).await?;
-    writer.flush().await?;
+struct ReceiveHeader {
+    bytes: Vec<u8>,
+    needs_pack: bool,
+    object_format: ObjectFormat,
+}
 
+async fn read_receive_header<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<ReceiveHeader>, WireBridgeError> {
     // Read ref-update commands up to the first `0000` flush packet.
     let mut header_bytes = Vec::new();
     let mut command_count = 0usize;
@@ -666,7 +708,7 @@ where
         match pkt {
             None => {
                 if command_count == 0 {
-                    return Ok(());
+                    return Ok(None);
                 }
                 return Err(WireBridgeError::Protocol(
                     "EOF before receive-pack command flush".to_owned(),
@@ -677,9 +719,8 @@ where
                 break;
             }
             Some(OwnedPktLine::Data(payload)) => {
-                let is_first = command_count == 0;
                 if !payload.starts_with(b"shallow ") {
-                    let (cmd_part, cap_part) = if is_first {
+                    let (cmd_part, cap_part) = if command_count == 0 {
                         match payload.iter().position(|&b| b == 0) {
                             Some(nul) => (&payload[..nul], Some(&payload[nul + 1..])),
                             None => (payload.as_slice(), None),
@@ -713,7 +754,7 @@ where
                     }
                     command_count += 1;
                 }
-                OwnedPktLine::Data(payload).encode_into(&mut header_bytes);
+                encode_pkt_data(&payload, &mut header_bytes);
                 if header_bytes.len() > MAX_PKT_CONTROL_BYTES {
                     return Err(WireBridgeError::TooLarge);
                 }
@@ -728,112 +769,138 @@ where
 
     if command_count == 0 {
         // Client had nothing to push (bare `0000`).
-        return Ok(());
+        return Ok(None);
     }
 
     if has_push_options {
-        loop {
-            let pkt = tokio::time::timeout(RECEIVE_BODY_DEADLINE, read_pkt_line(reader))
-                .await
-                .map_err(|_| WireBridgeError::Timeout)??;
-            match pkt {
-                Some(OwnedPktLine::Flush) => {
-                    header_bytes.extend_from_slice(FLUSH_PKT);
-                    break;
-                }
-                Some(OwnedPktLine::Data(payload)) => {
-                    OwnedPktLine::Data(payload).encode_into(&mut header_bytes);
-                    if header_bytes.len() > MAX_PKT_CONTROL_BYTES {
-                        return Err(WireBridgeError::TooLarge);
-                    }
-                }
-                None | Some(OwnedPktLine::Delim | OwnedPktLine::ResponseEnd) => {
-                    return Err(WireBridgeError::Protocol(
-                        "unexpected frame in receive-pack push-options".to_owned(),
-                    ));
-                }
-            }
-        }
+        read_data_pkts_until_flush(
+            reader,
+            &mut header_bytes,
+            MAX_PKT_CONTROL_BYTES,
+            RECEIVE_BODY_DEADLINE,
+            "receive-pack push-options",
+        )
+        .await?;
     }
 
-    let post_path = target.http_path("git-receive-pack");
+    Ok(Some(ReceiveHeader {
+        bytes: header_bytes,
+        needs_pack,
+        object_format,
+    }))
+}
 
-    let resp = if !needs_pack {
-        // Pure delete push: no trailing packfile; send immediately.
-        let req = BackendHttpRequest::post(
-            &post_path,
-            BackendHttpBody::Bytes(Bytes::from(header_bytes)),
-        )
+async fn post_streaming_receive_pack<R: AsyncRead + Unpin>(
+    backend: &Arc<dyn SshBackendOps>,
+    actor: Option<&AccountDid>,
+    post_path: &str,
+    header: ReceiveHeader,
+    pack_limits: PackLimits,
+    reader: &mut R,
+) -> Result<BackendHttpResponse, WireBridgeError> {
+    // Stream commands + packfile directly to upstream HTTP POST while
+    // framing the packfile incrementally so we finish the HTTP body on the
+    // exact pack trailer without waiting for SSH EOF.
+    let (tx, rx) = mpsc::channel::<Result<Bytes, PortError>>(16);
+    let body_stream: ByteStream = Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    }));
+
+    let req = BackendHttpRequest::post(post_path, BackendHttpBody::Stream(body_stream))
         .with_static_header(
             header::CONTENT_TYPE,
             "application/x-git-receive-pack-request",
         );
-        backend.git_http_request(actor, req).await?
-    } else {
-        // Stream commands + packfile directly to upstream HTTP POST while
-        // framing the packfile incrementally so we finish the HTTP body on the
-        // exact pack trailer without waiting for SSH EOF.
-        let (tx, rx) = mpsc::channel::<Result<Bytes, PortError>>(16);
-        let body_stream: ByteStream = Box::pin(futures::stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|item| (item, rx))
-        }));
 
-        let req = BackendHttpRequest::post(&post_path, BackendHttpBody::Stream(body_stream))
-            .with_static_header(
-                header::CONTENT_TYPE,
-                "application/x-git-receive-pack-request",
-            );
+    let backend_cloned = Arc::clone(backend);
+    let actor_owned = actor.cloned();
+    let mut http_task = AbortOnDrop(tokio::spawn(async move {
+        backend_cloned
+            .git_http_request(actor_owned.as_ref(), req)
+            .await
+    }));
 
-        let backend_cloned = Arc::clone(backend);
-        let actor_owned = actor.cloned();
-        let mut http_task = AbortOnDrop(tokio::spawn(async move {
-            backend_cloned
-                .git_http_request(actor_owned.as_ref(), req)
-                .await
-        }));
-
-        let pump_result: Result<(), WireBridgeError> =
-            tokio::time::timeout(RECEIVE_BODY_DEADLINE, async {
-                if tx.send(Ok(Bytes::from(header_bytes))).await.is_err() {
-                    return Ok(());
+    let pump_result: Result<(), WireBridgeError> =
+        tokio::time::timeout(RECEIVE_BODY_DEADLINE, async {
+            if tx.send(Ok(Bytes::from(header.bytes))).await.is_err() {
+                return Ok(());
+            }
+            let mut framer = PackStreamFramer::new(header.object_format, pack_limits);
+            let mut buf = vec![0u8; READ_CHUNK_BYTES];
+            loop {
+                let n = reader.read(&mut buf).await?;
+                if n == 0 {
+                    return Err(WireBridgeError::Protocol(
+                        "EOF before receive-pack packfile completed".to_owned(),
+                    ));
                 }
-                let mut framer = PackStreamFramer::new(object_format, pack_limits);
-                let mut buf = vec![0u8; READ_CHUNK_BYTES];
-                loop {
-                    let n = reader.read(&mut buf).await?;
-                    if n == 0 {
-                        return Err(WireBridgeError::Protocol(
-                            "EOF before receive-pack packfile completed".to_owned(),
-                        ));
-                    }
-                    match framer.feed(&buf[..n]).map_err(map_pack_framer_error)? {
-                        PackFeedStatus::NeedMore => {
-                            if tx
-                                .send(Ok(Bytes::copy_from_slice(&buf[..n])))
-                                .await
-                                .is_err()
-                            {
-                                return Ok(());
-                            }
-                        }
-                        PackFeedStatus::Done { consumed } => {
-                            if consumed > 0 {
-                                let _ = tx.send(Ok(Bytes::copy_from_slice(&buf[..consumed]))).await;
-                            }
+                match framer.feed(&buf[..n]).map_err(map_pack_framer_error)? {
+                    PackFeedStatus::NeedMore => {
+                        if tx
+                            .send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                            .await
+                            .is_err()
+                        {
                             return Ok(());
                         }
                     }
+                    PackFeedStatus::Done { consumed } => {
+                        if consumed > 0 {
+                            let _ = tx.send(Ok(Bytes::copy_from_slice(&buf[..consumed]))).await;
+                        }
+                        return Ok(());
+                    }
                 }
-            })
-            .await
-            .map_err(|_| WireBridgeError::Timeout)?;
+            }
+        })
+        .await
+        .map_err(|_| WireBridgeError::Timeout)?;
 
-        drop(tx);
-        pump_result?;
+    drop(tx);
+    pump_result?;
 
-        (&mut http_task.0).await.map_err(|err| {
-            WireBridgeError::Protocol(format!("receive-pack task panicked: {err}"))
-        })??
+    (&mut http_task.0)
+        .await
+        .map_err(|err| WireBridgeError::Protocol(format!("receive-pack task panicked: {err}")))?
+        .map_err(Into::into)
+}
+
+/// Bridges `git-receive-pack` over SSH to streaming `POST
+/// /{repo}/git-receive-pack`.
+pub async fn serve_receive_pack<R, W>(
+    backend: &Arc<dyn SshBackendOps>,
+    actor: Option<&AccountDid>,
+    target: &RepoPathTarget,
+    pack_limits: PackLimits,
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<(), WireBridgeError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let raw_advert =
+        fetch_service_advertisement(backend, actor, target, "git-receive-pack", false, true)
+            .await?;
+    writer.write_all(&raw_advert).await?;
+    writer.flush().await?;
+
+    let Some(header) = read_receive_header(reader).await? else {
+        return Ok(());
+    };
+
+    let post_path = target.http_path("git-receive-pack");
+    let resp = if header.needs_pack {
+        post_streaming_receive_pack(backend, actor, &post_path, header, pack_limits, reader).await?
+    } else {
+        // Pure delete push: no trailing packfile; send immediately.
+        let req =
+            BackendHttpRequest::post(post_path, BackendHttpBody::Bytes(Bytes::from(header.bytes)))
+                .with_static_header(
+                    header::CONTENT_TYPE,
+                    "application/x-git-receive-pack-request",
+                );
+        backend.git_http_request(actor, req).await?
     };
 
     if !resp.status.is_success() {
@@ -855,35 +922,15 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let req_bytes = tokio::time::timeout(ARCHIVE_REQUEST_DEADLINE, async {
-        let mut buf = Vec::new();
-        loop {
-            match read_pkt_line(reader).await? {
-                Some(OwnedPktLine::Flush) => {
-                    buf.extend_from_slice(FLUSH_PKT);
-                    return Ok(buf);
-                }
-                Some(OwnedPktLine::Data(payload)) => {
-                    OwnedPktLine::Data(payload).encode_into(&mut buf);
-                    if buf.len() > MAX_ARCHIVE_REQUEST_BYTES {
-                        return Err(WireBridgeError::TooLarge);
-                    }
-                }
-                None => {
-                    return Err(WireBridgeError::Protocol(
-                        "EOF before upload-archive request flush".to_owned(),
-                    ));
-                }
-                Some(OwnedPktLine::Delim | OwnedPktLine::ResponseEnd) => {
-                    return Err(WireBridgeError::Protocol(
-                        "unexpected control pkt-line in upload-archive request".to_owned(),
-                    ));
-                }
-            }
-        }
-    })
-    .await
-    .map_err(|_| WireBridgeError::Timeout)??;
+    let mut req_bytes = Vec::new();
+    read_data_pkts_until_flush(
+        reader,
+        &mut req_bytes,
+        MAX_ARCHIVE_REQUEST_BYTES,
+        ARCHIVE_REQUEST_DEADLINE,
+        "upload-archive request",
+    )
+    .await?;
 
     let req = BackendHttpRequest::post(
         target.http_path("git-upload-archive"),
@@ -907,14 +954,20 @@ pub async fn write_raw_pkt_data<W: AsyncWrite + Unpin>(
     writer: &mut W,
     payload: &[u8],
 ) -> Result<(), WireBridgeError> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     if payload.len() > MAX_PKT_DATA {
         return Err(WireBridgeError::Protocol(format!(
             "pkt-line payload {} exceeds {MAX_PKT_DATA}",
             payload.len()
         )));
     }
-    let mut header = Vec::with_capacity(4);
-    push_hex_len(&mut header, payload.len() + 4);
+    let len = payload.len() + 4;
+    let header = [
+        HEX[(len >> 12) & 0xf],
+        HEX[(len >> 8) & 0xf],
+        HEX[(len >> 4) & 0xf],
+        HEX[len & 0xf],
+    ];
     writer.write_all(&header).await?;
     writer.write_all(payload).await?;
 

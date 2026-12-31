@@ -417,6 +417,12 @@ mod tests {
             .is_err()
         );
 
+        // Blank hostname is rejected by shared `KnotConfig::from_settings`.
+        let blank_hostname = TestServeCli::try_parse_from(["serve", "--hostname", "   "])
+            .unwrap()
+            .args;
+        assert!(build_config(&blank_hostname).is_err());
+
         // Invalid admin DID fails validation.
         let bad_admin = TestServeCli::try_parse_from(["serve", "--admins", "not-a-did"])
             .unwrap()

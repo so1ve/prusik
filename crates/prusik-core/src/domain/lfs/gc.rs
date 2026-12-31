@@ -4,8 +4,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use prusik_git::{GitError, extract_commit_row, parse_tag_target, parse_tree_entries};
-use prusik_ports::CommitRow;
+use bytes::Bytes;
+use prusik_git::{
+    GitError, PackObjectReader, extract_commit_row, parse_tag_target, parse_tree_entries,
+};
+use prusik_ports::{CommitRow, HostedRepo};
 use prusik_protocol::lfs::{LFS_GC_GRACE_SECS, LFS_UNVERIFIED_GRACE_SECS, LfsOid, LfsSweepOutcome};
 use prusik_types::{ObjectKind, Oid, RepoDid, Sha256Digest, UnixSeconds, WireError};
 
@@ -15,6 +18,42 @@ use crate::http_types::CoreResult;
 
 const LFS_UNVERIFIED_SWEEP_DELETE_CAP: usize = 512;
 const LFS_SWEEP_TRUNCATED_RETRY_SECS: i64 = 60;
+
+/// Initial delay before sweeping abandoned unverified presigned LFS uploads
+/// (1 hour grace + 15 minute presign TTL = 4,500 seconds).
+pub const UNVERIFIED_LFS_INITIAL_DELAY_SECS: i64 = 3_600 + 900;
+
+/// Best-effort fold of `lfs_unverified_due_at` into `repo_maintenance_state`
+/// whenever presigned LFS upload URLs are minted, preserving any earlier
+/// already-scheduled timestamp.
+pub async fn schedule_unverified_lfs_sweep_best_effort(svc: &KnotService, repo: &RepoDid) {
+    let due_at = svc
+        .now_unix_seconds()
+        .saturating_add_secs(UNVERIFIED_LFS_INITIAL_DELAY_SECS);
+    let mut state = match svc.meta.get_maintenance_state(repo).await {
+        Ok(state) => state,
+        Err(err) => {
+            tracing::warn!(
+                repo = %repo,
+                error = %err,
+                "failed to load maintenance state for unverified LFS sweep scheduling"
+            );
+            return;
+        }
+    };
+    let next = match state.lfs_unverified_due_at {
+        Some(existing) if existing <= due_at => return,
+        _ => Some(due_at),
+    };
+    state.lfs_unverified_due_at = next;
+    if let Err(err) = svc.meta.put_maintenance_state(repo, state).await {
+        tracing::warn!(
+            repo = %repo,
+            error = %err,
+            "failed to persist unverified LFS sweep schedule"
+        );
+    }
+}
 
 const MAX_LFS_POINTER_BYTES: u64 = 1024;
 const LFS_POINTER_VERSION_LINE: &str = "version https://git-lfs.github.com/spec/v1";
@@ -49,6 +88,167 @@ fn fold_earlier_due(current: Option<UnixSeconds>, candidate: UnixSeconds) -> Opt
         Some(existing) => existing.min(candidate),
         None => candidate,
     })
+}
+
+async fn read_typed_batch(
+    reader: &PackObjectReader,
+    oids: &[Oid],
+    expected_kind: ObjectKind,
+) -> CoreResult<Vec<(Oid, Bytes)>> {
+    let fetched = reader.read_batch(oids).await?;
+    let mut out = Vec::with_capacity(oids.len());
+    for &oid in oids {
+        let Some((kind, bytes)) = fetched.get(&oid) else {
+            return Err(WireError::from(GitError::MissingObject(oid)));
+        };
+        if *kind != expected_kind {
+            return Err(WireError::from(GitError::ObjectTypeMismatch {
+                oid,
+                expected: expected_kind,
+                actual: *kind,
+            }));
+        }
+        out.push((oid, bytes.clone()));
+    }
+    Ok(out)
+}
+
+async fn collect_reachable_candidate_blobs(
+    svc: &KnotService,
+    hosted: &HostedRepo,
+    reader: &PackObjectReader,
+) -> CoreResult<Vec<Oid>> {
+    let format = hosted.object_format;
+    let empty_tree = format.empty_tree();
+    let ref_snapshot = svc.meta.list_refs(&hosted.did).await?;
+
+    let mut visited: HashSet<Oid> = HashSet::new();
+    visited.insert(empty_tree);
+    let mut frontier: Vec<Oid> = Vec::new();
+    for &oid in ref_snapshot.refs.values() {
+        if oid.is_null() {
+            continue;
+        }
+        if oid.format() != format {
+            return Err(WireError::from(GitError::UnsupportedObjectFormat {
+                expected: format,
+                actual: oid.format(),
+            }));
+        }
+        if visited.insert(oid) {
+            frontier.push(oid);
+        }
+    }
+
+    let mut commit_cache: HashMap<Oid, CommitRow> = HashMap::new();
+    let mut candidate_blobs: Vec<Oid> = Vec::new();
+
+    while !frontier.is_empty() {
+        let mut commits_to_expand = Vec::new();
+        let mut tags_to_expand = Vec::new();
+        let mut trees_to_expand = Vec::new();
+
+        for chunk in frontier.chunks(LFS_GC_LOOKUP_BATCH_SIZE) {
+            let found = reader.lookup_locations(chunk).await?;
+            for (&oid, maybe_loc) in chunk.iter().zip(found) {
+                let Some(loc) = maybe_loc else {
+                    return Err(WireError::from(GitError::MissingObject(oid)));
+                };
+                match loc.kind {
+                    ObjectKind::Commit => commits_to_expand.push(oid),
+                    ObjectKind::Tag => tags_to_expand.push(oid),
+                    ObjectKind::Tree => trees_to_expand.push(oid),
+                    ObjectKind::Blob => {
+                        if loc.uncompressed_len <= MAX_LFS_POINTER_BYTES {
+                            candidate_blobs.push(oid);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut next_frontier = Vec::new();
+
+        if !commits_to_expand.is_empty() {
+            let uncached: Vec<Oid> = commits_to_expand
+                .iter()
+                .copied()
+                .filter(|oid| !commit_cache.contains_key(oid))
+                .collect();
+            if !uncached.is_empty() {
+                let limit = LFS_GC_COMMIT_PREFETCH_LIMIT.max(uncached.len());
+                let rows = svc
+                    .meta
+                    .prefetch_commit_graph(&hosted.did, &uncached, &[], limit)
+                    .await?;
+                for row in rows {
+                    commit_cache.entry(row.oid).or_insert(row);
+                }
+            }
+
+            let mut unindexed_commits = Vec::new();
+            for commit_oid in commits_to_expand {
+                if let Some(row) = commit_cache.get(&commit_oid) {
+                    if visited.insert(row.tree_oid) {
+                        next_frontier.push(row.tree_oid);
+                    }
+                    for &parent in &row.parents {
+                        if visited.insert(parent) {
+                            next_frontier.push(parent);
+                        }
+                    }
+                } else {
+                    unindexed_commits.push(commit_oid);
+                }
+            }
+
+            if !unindexed_commits.is_empty() {
+                for (commit_oid, bytes) in
+                    read_typed_batch(reader, &unindexed_commits, ObjectKind::Commit).await?
+                {
+                    let row = extract_commit_row(commit_oid, &bytes, format)?;
+                    if visited.insert(row.tree_oid) {
+                        next_frontier.push(row.tree_oid);
+                    }
+                    for &parent in &row.parents {
+                        if visited.insert(parent) {
+                            next_frontier.push(parent);
+                        }
+                    }
+                    commit_cache.insert(commit_oid, row);
+                }
+            }
+        }
+
+        if !tags_to_expand.is_empty() {
+            for (tag_oid, bytes) in
+                read_typed_batch(reader, &tags_to_expand, ObjectKind::Tag).await?
+            {
+                let target =
+                    parse_tag_target(&bytes, format).ok_or_else(|| GitError::CorruptObject {
+                        oid: Some(tag_oid),
+                        message: "invalid tag object".to_owned(),
+                    })?;
+                if visited.insert(target) {
+                    next_frontier.push(target);
+                }
+            }
+        }
+
+        if !trees_to_expand.is_empty() {
+            for (_, bytes) in read_typed_batch(reader, &trees_to_expand, ObjectKind::Tree).await? {
+                for entry in parse_tree_entries(&bytes, format)? {
+                    if (entry.is_tree || entry.is_blob) && visited.insert(entry.oid) {
+                        next_frontier.push(entry.oid);
+                    }
+                }
+            }
+        }
+
+        frontier = next_frontier;
+    }
+
+    Ok(candidate_blobs)
 }
 
 /// Deletes abandoned unverified LFS blobs under `lfs/<repo>/` that are not
@@ -97,15 +297,14 @@ pub async fn sweep_unverified_lfs(
             let Some(last_modified) = meta.last_modified_secs else {
                 continue;
             };
-            if now.saturating_sub(last_modified) >= LFS_UNVERIFIED_GRACE_SECS {
+            if now.saturating_sub(last_modified.get()) >= LFS_UNVERIFIED_GRACE_SECS {
                 if stale_keys.len() < remaining {
                     stale_keys.push(meta.key);
                 } else {
                     truncated = true;
                 }
             } else {
-                let due_at =
-                    UnixSeconds::new(last_modified.saturating_add(LFS_UNVERIFIED_GRACE_SECS));
+                let due_at = last_modified.saturating_add_secs(LFS_UNVERIFIED_GRACE_SECS);
                 next_due_at = fold_earlier_due(next_due_at, due_at);
             }
         }
@@ -176,166 +375,9 @@ pub async fn sweep_unreferenced_lfs(
         return Err(WireError::repo_not_found("repository not found"));
     };
 
-    let format = hosted.object_format;
-    let empty_tree = format.empty_tree();
     let reader = svc.pack_reader(&hosted);
     reader.prefer_whole_pack_cache();
-
-    let ref_snapshot = svc.meta.list_refs(repo).await?;
-    let mut visited: HashSet<Oid> = HashSet::new();
-    visited.insert(empty_tree);
-    let mut frontier: Vec<Oid> = Vec::new();
-    for &oid in ref_snapshot.refs.values() {
-        if oid.is_null() {
-            continue;
-        }
-        if oid.format() != format {
-            return Err(WireError::from(GitError::UnsupportedObjectFormat {
-                expected: format,
-                actual: oid.format(),
-            }));
-        }
-        if visited.insert(oid) {
-            frontier.push(oid);
-        }
-    }
-
-    let mut commit_cache: HashMap<Oid, CommitRow> = HashMap::new();
-    let mut candidate_blobs: Vec<Oid> = Vec::new();
-
-    while !frontier.is_empty() {
-        let mut commits_to_expand = Vec::new();
-        let mut tags_to_expand = Vec::new();
-        let mut trees_to_expand = Vec::new();
-
-        for chunk in frontier.chunks(LFS_GC_LOOKUP_BATCH_SIZE) {
-            let found = reader.lookup_locations(chunk).await?;
-            for (&oid, maybe_loc) in chunk.iter().zip(found) {
-                let Some(loc) = maybe_loc else {
-                    return Err(WireError::from(GitError::MissingObject(oid)));
-                };
-                match loc.kind {
-                    ObjectKind::Commit => commits_to_expand.push(oid),
-                    ObjectKind::Tag => tags_to_expand.push(oid),
-                    ObjectKind::Tree => trees_to_expand.push(oid),
-                    ObjectKind::Blob => {
-                        if loc.uncompressed_len <= MAX_LFS_POINTER_BYTES {
-                            candidate_blobs.push(oid);
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut next_frontier = Vec::new();
-
-        if !commits_to_expand.is_empty() {
-            let uncached: Vec<Oid> = commits_to_expand
-                .iter()
-                .copied()
-                .filter(|oid| !commit_cache.contains_key(oid))
-                .collect();
-            if !uncached.is_empty() {
-                let limit = LFS_GC_COMMIT_PREFETCH_LIMIT.max(uncached.len());
-                let rows = svc
-                    .meta
-                    .prefetch_commit_graph(repo, &uncached, &[], limit)
-                    .await?;
-                for row in rows {
-                    commit_cache.entry(row.oid).or_insert(row);
-                }
-            }
-
-            let mut unindexed_commits = Vec::new();
-            for commit_oid in commits_to_expand {
-                if let Some(row) = commit_cache.get(&commit_oid) {
-                    if visited.insert(row.tree_oid) {
-                        next_frontier.push(row.tree_oid);
-                    }
-                    for &parent in &row.parents {
-                        if visited.insert(parent) {
-                            next_frontier.push(parent);
-                        }
-                    }
-                } else {
-                    unindexed_commits.push(commit_oid);
-                }
-            }
-
-            if !unindexed_commits.is_empty() {
-                let fetched = reader.read_batch(&unindexed_commits).await?;
-                for commit_oid in unindexed_commits {
-                    let Some((kind, bytes)) = fetched.get(&commit_oid) else {
-                        return Err(WireError::from(GitError::MissingObject(commit_oid)));
-                    };
-                    if *kind != ObjectKind::Commit {
-                        return Err(WireError::from(GitError::ObjectTypeMismatch {
-                            oid: commit_oid,
-                            expected: ObjectKind::Commit,
-                            actual: *kind,
-                        }));
-                    }
-                    let row = extract_commit_row(commit_oid, bytes, format)?;
-                    if visited.insert(row.tree_oid) {
-                        next_frontier.push(row.tree_oid);
-                    }
-                    for &parent in &row.parents {
-                        if visited.insert(parent) {
-                            next_frontier.push(parent);
-                        }
-                    }
-                    commit_cache.insert(commit_oid, row);
-                }
-            }
-        }
-
-        if !tags_to_expand.is_empty() {
-            let fetched = reader.read_batch(&tags_to_expand).await?;
-            for tag_oid in tags_to_expand {
-                let Some((kind, bytes)) = fetched.get(&tag_oid) else {
-                    return Err(WireError::from(GitError::MissingObject(tag_oid)));
-                };
-                if *kind != ObjectKind::Tag {
-                    return Err(WireError::from(GitError::ObjectTypeMismatch {
-                        oid: tag_oid,
-                        expected: ObjectKind::Tag,
-                        actual: *kind,
-                    }));
-                }
-                let target =
-                    parse_tag_target(bytes, format).ok_or_else(|| GitError::CorruptObject {
-                        oid: Some(tag_oid),
-                        message: "invalid tag object".to_owned(),
-                    })?;
-                if visited.insert(target) {
-                    next_frontier.push(target);
-                }
-            }
-        }
-
-        if !trees_to_expand.is_empty() {
-            let fetched = reader.read_batch(&trees_to_expand).await?;
-            for tree_oid in trees_to_expand {
-                let Some((kind, bytes)) = fetched.get(&tree_oid) else {
-                    return Err(WireError::from(GitError::MissingObject(tree_oid)));
-                };
-                if *kind != ObjectKind::Tree {
-                    return Err(WireError::from(GitError::ObjectTypeMismatch {
-                        oid: tree_oid,
-                        expected: ObjectKind::Tree,
-                        actual: *kind,
-                    }));
-                }
-                for entry in parse_tree_entries(bytes, format)? {
-                    if (entry.is_tree || entry.is_blob) && visited.insert(entry.oid) {
-                        next_frontier.push(entry.oid);
-                    }
-                }
-            }
-        }
-
-        frontier = next_frontier;
-    }
+    let candidate_blobs = collect_reachable_candidate_blobs(svc, &hosted, &reader).await?;
 
     for chunk in candidate_blobs.chunks(LFS_GC_BLOB_READ_BATCH_SIZE) {
         if candidates.is_empty() {

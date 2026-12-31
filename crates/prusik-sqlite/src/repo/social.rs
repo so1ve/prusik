@@ -1,31 +1,10 @@
 //! Repository social authorization standing and `social_index` queries.
 
-use prusik_macros::FromRow;
 use prusik_ports::{PortError, SocialIndexEntry, SocialStanding};
 use prusik_types::{AccountDid, RecordCollection, RecordRkey, RepoRole};
 
 use super::schema;
 use crate::session::{SqlExt, SqlParam, SqlSession};
-
-#[derive(FromRow)]
-struct SocialEntryRow {
-    #[row(from_str)]
-    author: AccountDid,
-    parent: Option<String>,
-    #[row(bool_int)]
-    erased: bool,
-}
-
-#[derive(FromRow)]
-struct ListedSocialEntryRow {
-    #[row(from_str)]
-    rkey: RecordRkey,
-    #[row(from_str)]
-    author: AccountDid,
-    parent: Option<String>,
-    #[row(bool_int)]
-    erased: bool,
-}
 
 pub fn social_standing<S: SqlSession + ?Sized>(
     session: &S,
@@ -58,19 +37,19 @@ pub fn get_social_entry<S: SqlSession + ?Sized>(
     collection: RecordCollection,
     rkey: RecordRkey,
 ) -> Result<Option<SocialIndexEntry>, PortError> {
-    let row = session.fetch_opt::<SocialEntryRow>(
+    let row = session.fetch_opt::<(AccountDid, Option<String>, bool)>(
         "SELECT author, parent, erased FROM social_index WHERE collection = ? AND rkey = ?",
         &[
             SqlParam::Text(collection.as_str()),
             SqlParam::Text(rkey.as_str()),
         ],
     )?;
-    Ok(row.map(|r| SocialIndexEntry {
+    Ok(row.map(|(author, parent, erased)| SocialIndexEntry {
         collection,
         rkey,
-        author: r.author,
-        parent: r.parent,
-        erased: r.erased,
+        author,
+        parent,
+        erased,
     }))
 }
 
@@ -78,18 +57,18 @@ pub fn list_social_entries<S: SqlSession + ?Sized>(
     session: &S,
     collection: &RecordCollection,
 ) -> Result<Vec<SocialIndexEntry>, PortError> {
-    let rows = session.fetch_all::<ListedSocialEntryRow>(
+    let rows = session.fetch_all::<(RecordRkey, AccountDid, Option<String>, bool)>(
         "SELECT rkey, author, parent, erased FROM social_index WHERE collection = ? ORDER BY rkey ASC",
         &[SqlParam::Text(collection.as_str())],
     )?;
     Ok(rows
         .into_iter()
-        .map(|row| SocialIndexEntry {
+        .map(|(rkey, author, parent, erased)| SocialIndexEntry {
             collection: collection.clone(),
-            rkey: row.rkey,
-            author: row.author,
-            parent: row.parent,
-            erased: row.erased,
+            rkey,
+            author,
+            parent,
+            erased,
         })
         .collect())
 }

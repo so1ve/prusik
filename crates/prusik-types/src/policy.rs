@@ -5,6 +5,52 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ParseError;
 
+macro_rules! impl_str_enum {
+    (
+        $name:ident, $label:literal, $to_str:ident => {
+            $($variant:ident => $wire:literal),+ $(,)?
+        }
+    ) => {
+        impl $name {
+            pub const fn $to_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $wire,)+
+                }
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.$to_str())
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = ParseError;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                match s {
+                    $($wire => Ok(Self::$variant),)+
+                    _ => Err(ParseError::invalid($label, s)),
+                }
+            }
+        }
+    };
+    (
+        $name:ident, $label:literal, $to_str:ident, $from_opt:ident => {
+            $($variant:ident => $wire:literal),+ $(,)?
+        }
+    ) => {
+        impl_str_enum!($name, $label, $to_str => { $($variant => $wire),+ });
+
+        impl $name {
+            pub fn $from_opt(value: &str) -> Option<Self> {
+                value.parse().ok()
+            }
+        }
+    };
+}
+
 /// Repository visibility. Private repositories must never emit frames to the
 /// public Firehose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -15,32 +61,10 @@ pub enum Visibility {
     Private,
 }
 
-impl Visibility {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Public => "public",
-            Self::Private => "private",
-        }
-    }
-}
-
-impl fmt::Display for Visibility {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for Visibility {
-    type Err = ParseError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "public" => Ok(Self::Public),
-            "private" => Ok(Self::Private),
-            _ => Err(ParseError::invalid("visibility", s)),
-        }
-    }
-}
+impl_str_enum!(Visibility, "visibility", as_str => {
+    Public => "public",
+    Private => "private",
+});
 
 /// Knot-level repository creation admission policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -70,34 +94,13 @@ impl ContributionPolicy {
             (Self::Members, RepoRole::Stranger) | (Self::Collaborators, _) => false,
         }
     }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Anyone => "anyone",
-            Self::Collaborators => "collaborators",
-            Self::Members => "members",
-        }
-    }
 }
 
-impl fmt::Display for ContributionPolicy {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for ContributionPolicy {
-    type Err = ParseError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "anyone" => Ok(Self::Anyone),
-            "collaborators" => Ok(Self::Collaborators),
-            "members" => Ok(Self::Members),
-            _ => Err(ParseError::invalid("contribution policy", s)),
-        }
-    }
-}
+impl_str_enum!(ContributionPolicy, "contribution policy", as_str => {
+    Anyone => "anyone",
+    Collaborators => "collaborators",
+    Members => "members",
+});
 
 /// Effective role of an actor with respect to a repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -123,8 +126,10 @@ impl RepoRole {
 
 /// Tangled 1.0 Knot capability tokens advertised by
 /// `org.tangled.knot.describeKnot`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Capability {
+    #[serde(rename = "tangled1.0")]
     Tangled1_0,
     KnotAcl,
     RepoDidInput,
@@ -138,40 +143,21 @@ pub enum Capability {
     KnotFoster,
 }
 
+impl_str_enum!(Capability, "capability", token, from_token => {
+    Tangled1_0 => "tangled1.0",
+    KnotAcl => "knot-acl",
+    RepoDidInput => "repo-did-input",
+    AtprotoFirehose => "atproto-firehose",
+    KnotRepoTokenMint => "knot-repo-token-mint",
+    KnotLink => "knot-link",
+    KnotSocialWrites => "knot-social-writes",
+    Tfm => "tfm",
+    KnotPrivateRepos => "knot-private-repos",
+    KnotRepoWriteTokens => "knot-repo-write-tokens",
+    KnotFoster => "knot-foster",
+});
+
 impl Capability {
-    pub const fn token(self) -> &'static str {
-        match self {
-            Self::Tangled1_0 => "tangled1.0",
-            Self::KnotAcl => "knot-acl",
-            Self::RepoDidInput => "repo-did-input",
-            Self::AtprotoFirehose => "atproto-firehose",
-            Self::KnotRepoTokenMint => "knot-repo-token-mint",
-            Self::KnotLink => "knot-link",
-            Self::KnotSocialWrites => "knot-social-writes",
-            Self::Tfm => "tfm",
-            Self::KnotPrivateRepos => "knot-private-repos",
-            Self::KnotRepoWriteTokens => "knot-repo-write-tokens",
-            Self::KnotFoster => "knot-foster",
-        }
-    }
-
-    pub fn from_token(token: &str) -> Option<Self> {
-        match token {
-            "tangled1.0" => Some(Self::Tangled1_0),
-            "knot-acl" => Some(Self::KnotAcl),
-            "repo-did-input" => Some(Self::RepoDidInput),
-            "atproto-firehose" => Some(Self::AtprotoFirehose),
-            "knot-repo-token-mint" => Some(Self::KnotRepoTokenMint),
-            "knot-link" => Some(Self::KnotLink),
-            "knot-social-writes" => Some(Self::KnotSocialWrites),
-            "tfm" => Some(Self::Tfm),
-            "knot-private-repos" => Some(Self::KnotPrivateRepos),
-            "knot-repo-write-tokens" => Some(Self::KnotRepoWriteTokens),
-            "knot-foster" => Some(Self::KnotFoster),
-            _ => None,
-        }
-    }
-
     /// Default Tangled 1.0 capabilities advertised by
     /// `org.tangled.knot.describeKnot`.
     pub fn knot_defaults() -> Vec<Self> {
@@ -190,33 +176,6 @@ impl Capability {
     }
 }
 
-impl fmt::Display for Capability {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.token())
-    }
-}
-
-impl FromStr for Capability {
-    type Err = ParseError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::from_token(s).ok_or_else(|| ParseError::invalid("capability", s))
-    }
-}
-
-impl Serialize for Capability {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.token())
-    }
-}
-
-impl<'de> Deserialize<'de> for Capability {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let token = String::deserialize(deserializer)?;
-        Self::from_token(&token).ok_or_else(|| serde::de::Error::custom("unknown capability token"))
-    }
-}
-
 /// Lifecycle state of an asynchronous repository import or fork job.
 ///
 /// Serializes directly to the Tangled 1.0 `org.tangled.repo.getImportStatus`
@@ -231,36 +190,12 @@ pub enum ImportStatusKind {
     Failed,
 }
 
-impl ImportStatusKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Fetching => "fetching",
-            Self::Present => "present",
-            Self::Partial => "partial",
-            Self::Failed => "failed",
-        }
-    }
-}
-
-impl fmt::Display for ImportStatusKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for ImportStatusKind {
-    type Err = ParseError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "fetching" => Ok(Self::Fetching),
-            "present" => Ok(Self::Present),
-            "partial" => Ok(Self::Partial),
-            "failed" => Ok(Self::Failed),
-            _ => Err(ParseError::invalid("import status", s)),
-        }
-    }
-}
+impl_str_enum!(ImportStatusKind, "import status", as_str => {
+    Fetching => "fetching",
+    Present => "present",
+    Partial => "partial",
+    Failed => "failed",
+});
 
 /// State machine phase for a Tangled foster-knot repository handover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -273,39 +208,17 @@ pub enum HandoverPhase {
 }
 
 impl HandoverPhase {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Acked => "acked",
-            Self::Completed => "completed",
-            Self::Cancelled => "cancelled",
-        }
-    }
-
     pub const fn is_active(self) -> bool {
         matches!(self, Self::Pending | Self::Acked)
     }
 }
 
-impl fmt::Display for HandoverPhase {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for HandoverPhase {
-    type Err = ParseError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "pending" => Ok(Self::Pending),
-            "acked" => Ok(Self::Acked),
-            "completed" => Ok(Self::Completed),
-            "cancelled" => Ok(Self::Cancelled),
-            _ => Err(ParseError::invalid("handover phase", s)),
-        }
-    }
-}
+impl_str_enum!(HandoverPhase, "handover phase", as_str => {
+    Pending => "pending",
+    Acked => "acked",
+    Completed => "completed",
+    Cancelled => "cancelled",
+});
 
 /// Optional per-repository and per-owner storage byte quotas.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -13,6 +13,7 @@ pub use git_fixtures::{
     encode_copy_insert_delta, encode_ofs_delta_offset, encode_varint, write_pack_from_objects,
 };
 pub use http::{MockHttpClient, ok_bytes_response, ok_json_response};
-pub use mem_stores::{MemRegistry, MemRepoMetaStore};
+pub use mem_stores::{MemRegistry, MemRegistryTransport, MemRepoMetaStore, MemRepoTransport};
 pub use object_store::MemObjectStore;
+pub use prusik_sqlite;
 pub use runtime::{ManualClock, SeededEntropy};

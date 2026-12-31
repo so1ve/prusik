@@ -6,8 +6,10 @@ mod handover;
 mod harness;
 mod http_preconditions;
 mod imports;
+mod maintenance;
 mod pds;
 mod social;
+mod social_engine;
 mod space;
 mod spindle;
 mod ssh_gateway;
@@ -91,6 +93,207 @@ fn knot_settings_defaults_runtime_profiles_secrets_and_partial_compaction_policy
 }
 
 #[test]
+fn knot_settings_from_env_map_parses_defaults_overrides_and_rejects_malformed_values() {
+    use std::collections::BTreeMap;
+
+    use prusik_types::{AccountDid, AdmissionPolicy, ServiceDid, StorageQuota};
+
+    let env_from = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    };
+
+    // Fail-fast rejection on every malformed PRUSIK_* var, naming the key.
+    for (key, val) in [
+        ("PRUSIK_QUOTA_REPO_BYTES", "1GB"),
+        ("PRUSIK_QUOTA_OWNER_BYTES", "-10"),
+        ("PRUSIK_OBJECT_FORMAT", "md5"),
+        ("PRUSIK_OPEN_ADMISSION", "maybe"),
+        ("PRUSIK_COMPACTION_MIN_L0_PACKS", "1.5"),
+        ("PRUSIK_COMPACTION_MAX_L0_BYTES", "+1024"),
+        ("PRUSIK_COMPACTION_RETIRE_GRACE_SECS", "-5"),
+        ("PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES", "nope"),
+        ("PRUSIK_SERVICE_URL", "not-a-url"),
+        ("PRUSIK_ADMINS", "not-a-did"),
+        ("PRUSIK_TRUSTED_INDEXERS", "not-a-service-did"),
+    ] {
+        let env = env_from(&[
+            ("PRUSIK_HOSTNAME", "knot.example.com"),
+            ("PRUSIK_SERVICE_URL", "https://knot.example.com"),
+            (key, val),
+        ]);
+        let err = KnotSettings::from_env_map(&env, RuntimeProfile::Wasm)
+            .expect_err(&format!("expected {key}={val:?} to fail"));
+        assert!(
+            err.contains(key),
+            "error for {key}={val:?} must mention key, got: {err}"
+        );
+    }
+
+    // Minimal env + empty optional strings fall back to canonical defaults.
+    let partial = KnotSettings::from_env_map(
+        &env_from(&[
+            ("PRUSIK_HOSTNAME", "  knot.example.com "),
+            ("PRUSIK_SERVICE_URL", "https://knot.example.com"),
+            ("PRUSIK_OBJECT_FORMAT", ""),
+            ("PRUSIK_OPEN_ADMISSION", "  "),
+            ("PRUSIK_COMPACTION_MIN_L0_PACKS", "8"),
+            ("PRUSIK_ADMIN_SECRET", "  admin-secret-123  "),
+            ("PRUSIK_SSH_GATEWAY_SECRET", "   "),
+        ]),
+        RuntimeProfile::Wasm,
+    )
+    .unwrap();
+    assert_eq!(partial.hostname, "knot.example.com");
+    assert_eq!(partial.default_object_format, ObjectFormat::Sha1);
+    assert_eq!(partial.admission, AdmissionPolicy::Closed);
+    assert_eq!(partial.compaction_policy.min_l0_packs, 8);
+    assert_eq!(
+        partial.compaction_policy.max_l0_bytes,
+        prusik_git::CompactionPolicy::default().max_l0_bytes
+    );
+    assert_eq!(partial.admin_secret.as_deref(), Some("admin-secret-123"));
+    assert_eq!(partial.ssh_gateway_secret, None);
+    assert_eq!(partial.pack_limits, PackLimits::wasm_fast_path());
+    assert_eq!(partial.read_budgets, ReadBudgets::wasm_fast_path());
+    assert_eq!(
+        partial.compute_offload_threshold_bytes,
+        crate::DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES
+    );
+
+    // Full populated env parses all fields accurately.
+    let full = KnotSettings::from_env_map(
+        &env_from(&[
+            ("PRUSIK_HOSTNAME", "knot.tangled.sh"),
+            ("PRUSIK_SERVICE_URL", "https://knot.tangled.sh"),
+            (
+                "PRUSIK_ADMINS",
+                "did:plc:aliceuser1234567890abcd, did:plc:bobuser1234567890abcdef ,",
+            ),
+            ("PRUSIK_PLC_URL", "https://plc.custom.test"),
+            ("PRUSIK_OBJECT_FORMAT", "SHA256"),
+            ("PRUSIK_OPEN_ADMISSION", "TRUE"),
+            (
+                "PRUSIK_CRAWLERS",
+                "https://relay1.test, https://relay2.test",
+            ),
+            ("PRUSIK_CONTACT_EMAIL", "ops@tangled.sh"),
+            ("PRUSIK_PRIVACY_POLICY_URL", "https://tangled.sh/privacy"),
+            ("PRUSIK_TERMS_OF_SERVICE_URL", "https://tangled.sh/tos"),
+            ("PRUSIK_TRUSTED_INDEXERS", "did:web:indexer.tangled.sh"),
+            ("PRUSIK_QUOTA_REPO_BYTES", "1048576"),
+            ("PRUSIK_QUOTA_OWNER_BYTES", "10485760"),
+            ("PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES", "262144"),
+            ("PRUSIK_COMPACTION_MIN_L0_PACKS", "5"),
+            ("PRUSIK_COMPACTION_MAX_L0_BYTES", "524288"),
+            ("PRUSIK_COMPACTION_RETIRE_GRACE_SECS", "900"),
+            ("PRUSIK_SSH_GATEWAY_SECRET", "gw-secret"),
+        ]),
+        RuntimeProfile::Native,
+    )
+    .unwrap();
+    assert_eq!(
+        full.admins,
+        vec![
+            AccountDid::new("did:plc:aliceuser1234567890abcd").unwrap(),
+            AccountDid::new("did:plc:bobuser1234567890abcdef").unwrap(),
+        ]
+    );
+    assert_eq!(full.plc_url, "https://plc.custom.test");
+    assert_eq!(full.default_object_format, ObjectFormat::Sha256);
+    assert_eq!(full.admission, AdmissionPolicy::Open);
+    assert_eq!(
+        full.crawlers,
+        vec![
+            "https://relay1.test".to_owned(),
+            "https://relay2.test".to_owned()
+        ]
+    );
+    assert_eq!(full.contact_email.as_deref(), Some("ops@tangled.sh"));
+    assert_eq!(
+        full.privacy_policy_url.as_deref(),
+        Some("https://tangled.sh/privacy")
+    );
+    assert_eq!(
+        full.terms_of_service_url.as_deref(),
+        Some("https://tangled.sh/tos")
+    );
+    assert_eq!(
+        full.trusted_indexers,
+        vec![ServiceDid::new("did:web:indexer.tangled.sh").unwrap()]
+    );
+    assert_eq!(
+        full.storage_quota,
+        StorageQuota {
+            max_repo_bytes: Some(1_048_576),
+            max_owner_bytes: Some(10_485_760),
+        }
+    );
+    assert_eq!(full.compute_offload_threshold_bytes, 262_144);
+    assert_eq!(full.compaction_policy.min_l0_packs, 5);
+    assert_eq!(full.compaction_policy.max_l0_bytes, 524_288);
+    assert_eq!(full.compaction_policy.retire_grace_secs, 900);
+    assert_eq!(full.ssh_gateway_secret.as_deref(), Some("gw-secret"));
+    assert_eq!(full.pack_limits, PackLimits::native_default());
+}
+
+#[test]
+fn git_pack_stream_spec_serializes_protocol_agnostic_wire_fields_and_round_trips() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+
+    use crate::{GitPackStreamFraming, GitPackStreamSpec};
+
+    let cases = [
+        (
+            GitPackStreamFraming::V2Fetch {
+                sideband_all: false,
+            },
+            b"000dpackfile\n".as_slice(),
+            65_515usize,
+        ),
+        (
+            GitPackStreamFraming::V2Fetch { sideband_all: true },
+            b"000e\x01packfile\n".as_slice(),
+            65_515usize,
+        ),
+        (
+            GitPackStreamFraming::V1 { sideband_64k: true },
+            b"0008NAK\n".as_slice(),
+            65_515usize,
+        ),
+        (
+            GitPackStreamFraming::V1 {
+                sideband_64k: false,
+            },
+            b"0008NAK\n".as_slice(),
+            995usize,
+        ),
+    ];
+
+    for (framing, expected_prefix, expected_max_chunk) in cases {
+        let spec = GitPackStreamSpec {
+            key: "packs/did:plc:demo/l1.pack".to_owned(),
+            framing,
+        };
+        assert_eq!(spec.prefix_bytes(), expected_prefix);
+        assert_eq!(spec.max_chunk_bytes(), expected_max_chunk);
+        assert_eq!(spec.trailer_bytes(), b"0000");
+
+        let value = serde_json::to_value(&spec).unwrap();
+        assert_eq!(value["key"], "packs/did:plc:demo/l1.pack");
+        assert_eq!(value["prefix_b64"], BASE64_STANDARD.encode(expected_prefix));
+        assert_eq!(value["max_chunk_bytes"], expected_max_chunk);
+        assert_eq!(value["trailer_b64"], BASE64_STANDARD.encode(b"0000"));
+
+        let decoded: GitPackStreamSpec = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, spec);
+    }
+}
+
+#[test]
 fn is_large_body_route_matches_streaming_upload_routes_only() {
     let oid = "a".repeat(64);
     assert!(is_large_body_route(
@@ -162,7 +365,7 @@ fn sync_get_blob_sniffs_unregistered_object_and_streams_range() {
         let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
         png.resize(1024, 0x42);
         let cid = BlobCid::from_bytes(&png);
-        let key = prusik_social::blob_object_key(&repo_did, cid);
+        let key = crate::social::blob_object_key(&repo_did, cid);
         h.objects
             .put(&key, Bytes::from(png.clone()), PutOptions::default())
             .await
@@ -578,17 +781,22 @@ fn delete_repo_checks_pds_http_status_deletes_registry_meta_before_objects_and_c
     use http::HeaderMap;
     use prusik_ports::{Clock, HttpResponse, RepoMetaStore};
 
-    use crate::tests::harness::{CustomStores, ManualClock, MemMeta, MemObjects, MemRegistry};
+    use crate::tests::harness::{
+        CustomStores, ManualClock, MemObjects, MemRegistryTransport, MemRepoTransport,
+    };
 
     block_on(async {
         let now_secs = 1_780_309_900i64;
         let clock = Arc::new(ManualClock::new((now_secs as u64) * 1_000_000));
         let objects = Arc::new(MemObjects::new());
         let meta = Arc::new(
-            MemMeta::with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
-                .with_objects(Arc::clone(&objects) as Arc<dyn ObjectStore>),
+            MemRepoTransport::with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+                .with_objects(Arc::clone(&objects) as Arc<dyn ObjectStore>)
+                .into_store(),
         );
-        let registry = Arc::new(MemRegistry::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
+        let registry = Arc::new(
+            MemRegistryTransport::with_clock(Arc::clone(&clock) as Arc<dyn Clock>).into_store(),
+        );
         let watched = Arc::new(Mutex::new(None::<RepoDid>));
         let saw_cleanup = Arc::new(AtomicBool::new(false));
         let registry_live_during_cleanup = Arc::new(AtomicBool::new(false));

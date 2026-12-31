@@ -33,8 +33,9 @@ use prusik_ports::{
 use prusik_testutil::git_fixtures::{
     compute_object_oid, finalize_pack, make_commit, make_tag as build_tag, make_tree, zlib_compress,
 };
+use prusik_testutil::prusik_sqlite::{SqlParam, SqlSession};
 use prusik_testutil::{
-    MemObjectStore, MemRepoMetaStore, MockHttpClient, encode_copy_insert_delta,
+    MemObjectStore, MemRepoMetaStore, MemRepoTransport, MockHttpClient, encode_copy_insert_delta,
     encode_ofs_delta_offset, ok_bytes_response, write_pack_from_objects,
 };
 use prusik_types::{
@@ -49,7 +50,7 @@ fn test_repo_did() -> RepoDid {
 }
 
 fn new_meta(repo: &RepoDid) -> Arc<MemRepoMetaStore> {
-    Arc::new(MemRepoMetaStore::with_repo(repo.clone(), "main"))
+    Arc::new(MemRepoTransport::with_repo(repo.clone(), "main").into_store())
 }
 
 fn empty_pack_bytes(format: ObjectFormat) -> Bytes {
@@ -178,18 +179,18 @@ fn store_ingested_pack(
     };
     meta.add_pack(
         repo,
-        PackMeta {
+        &PackMeta {
             pack_id: pack_id.to_string(),
             level: 0,
             byte_size: ingested.pack_bytes.len() as u64,
             object_count: ingested.object_count,
             inline_bytes,
             state: PackState::Active,
-            created_at_secs: 1_700_000_000,
+            created_at_secs: UnixSeconds::new(1_700_000_000),
             clean: false,
         },
-        ingested.objects.clone(),
-        ingested.commits.clone(),
+        &ingested.objects,
+        &ingested.commits,
     );
 }
 
@@ -230,7 +231,7 @@ impl TestRepo {
 
     fn set_ref(&self, name: &str, oid: Oid) {
         self.meta
-            .set_ref(&self.repo, RefName::new(name).unwrap(), oid);
+            .set_ref(&self.repo, &RefName::new(name).unwrap(), oid);
     }
 
     async fn ingest_and_store(
@@ -441,18 +442,18 @@ async fn seed_cross_pack_delta_chain(
         .collect();
     tr.meta.add_pack(
         &tr.repo,
-        PackMeta {
+        &PackMeta {
             pack_id: "pack-2".into(),
             level: 0,
             byte_size: ingested2.pack_bytes.len() as u64,
             object_count: ingested2.object_count,
             inline_bytes: None,
             state: PackState::Active,
-            created_at_secs: 1_700_000_500,
+            created_at_secs: UnixSeconds::new(1_700_000_500),
             clean: false,
         },
-        new_only_locs,
-        ingested2.commits,
+        &new_only_locs,
+        &ingested2.commits,
     );
 
     CrossPackChainFixture {
@@ -1854,8 +1855,12 @@ fn reader_read_max_bytes_applies_to_target_not_larger_delta_base_and_fails_fast_
 
         // Corrupt metadata (`delta_base: None` on an on-disk OFS_DELTA) must
         // fail fast with `GitError::CorruptObject`.
-        tr.meta.with_repo_state_mut(&tr.repo, |s| {
-            s.objects.get_mut(&small_oid).unwrap().delta_base = None;
+        tr.meta.with_repo_session(&tr.repo, |s| {
+            s.exec(
+                "UPDATE git_objects SET delta_base = NULL WHERE oid = ?",
+                &[SqlParam::Blob(small_oid.as_bytes())],
+            )
+            .unwrap();
         });
         let corrupt_reader = tr.default_reader();
         assert!(matches!(
@@ -2494,8 +2499,12 @@ fn build_pack_prefetches_commit_graph_caches_remote_pack_and_tracks_unindexed() 
 
         // Removing the tip from the commit-graph index exercises unindexed
         // fallback: `prefetch_commit_graph` must NOT double-query the tip.
-        tr.meta.with_repo_state_mut(&tr.repo, |s| {
-            s.commits.remove(&tip_oid);
+        tr.meta.with_repo_session(&tr.repo, |s| {
+            s.exec(
+                "DELETE FROM git_commits WHERE oid = ?",
+                &[SqlParam::Blob(tip_oid.as_bytes())],
+            )
+            .unwrap();
         });
         tr.meta.reset_counts();
         let unindexed_built = build_pack(
@@ -2717,7 +2726,7 @@ fn compaction_policy_defaults_and_should_compact_rules() {
         object_count: 1,
         inline_bytes: None,
         state,
-        created_at_secs: 1_700_000_000,
+        created_at_secs: UnixSeconds::new(1_700_000_000),
         clean: false,
     };
 
@@ -2732,7 +2741,7 @@ fn compaction_policy_defaults_and_should_compact_rules() {
             0,
             64 * 1024 * 1024,
             PackState::Retiring {
-                retiring_at_secs: 1_700_000_900,
+                retiring_at_secs: UnixSeconds::new(1_700_000_900),
             },
         ));
     }
@@ -2895,20 +2904,20 @@ fn compaction_merges_l0_packs_prunes_orphans_preserves_keep_refs_and_batches_com
         // Already-retiring pack must not be re-added to `retire_pack_ids`.
         tr.meta.add_pack(
             &tr.repo,
-            PackMeta {
+            &PackMeta {
                 pack_id: "pack-already-retiring".to_string(),
                 level: 0,
                 byte_size: 32,
                 object_count: 1,
                 inline_bytes: None,
                 state: PackState::Retiring {
-                    retiring_at_secs: 1_700_000_500,
+                    retiring_at_secs: UnixSeconds::new(1_700_000_500),
                 },
-                created_at_secs: 1_699_999_000,
+                created_at_secs: UnixSeconds::new(1_699_999_000),
                 clean: false,
             },
-            Vec::new(),
-            Vec::new(),
+            &[],
+            &[],
         );
 
         tr.set_ref("refs/heads/main", commit2_oid);
@@ -3031,7 +3040,7 @@ fn compaction_merges_l0_packs_prunes_orphans_preserves_keep_refs_and_batches_com
             compacted.pack_bytes.clone(),
         );
         post.meta
-            .add_pack(&post.repo, l1_meta, compacted.objects.clone(), Vec::new());
+            .add_pack(&post.repo, &l1_meta, &compacted.objects, &[]);
 
         let post_reader = post.default_reader();
         for (oid, (expected_kind, expected_bytes)) in &expected_retained {
@@ -4210,7 +4219,7 @@ fn compaction_preserves_intra_pack_deltas_and_reconstructs_pruned_or_overdeep_ch
                 .into_plan(UnixSeconds::new(1_700_000_600), 0)
                 .new_pack;
             post.meta
-                .add_pack(&post.repo, l1_meta, compacted.objects.clone(), Vec::new());
+                .add_pack(&post.repo, &l1_meta, &compacted.objects, &[]);
             let post_reader = post.reader(fx.limits);
             for (oid, expected) in fx.chain_oids.iter().zip(fx.chain_data.iter()) {
                 let (_, data) = post_reader

@@ -216,17 +216,12 @@ async fn handle_http_proxy(state: Arc<ProxyState>, peer: SocketAddr, req: Reques
         Err(err) => return proxy_error_response(StatusCode::BAD_GATEWAY, &err),
     };
 
-    let conn_tokens = connection_listed_headers(&parts.headers);
     let mut outbound_headers = HeaderMap::new();
-    for (name, value) in &parts.headers {
-        // Strip hop-by-hop headers and inbound `Host` so `reqwest` sets `Host`
-        // to match the upstream URL's authority and TLS SNI (required for
-        // `*.workers.dev` and custom origin domains).
-        if *name == header::HOST || is_hop_by_hop(name, &conn_tokens) {
-            continue;
-        }
-        outbound_headers.append(name.clone(), value.clone());
-    }
+    copy_non_hop_by_hop_headers(&parts.headers, &mut outbound_headers);
+    // Strip inbound `Host` so `reqwest` sets `Host` to match the upstream
+    // URL's authority and TLS SNI (required for `*.workers.dev` and custom
+    // origin domains).
+    outbound_headers.remove(header::HOST);
     apply_forwarded_headers(&mut outbound_headers, &parts.headers, peer);
 
     let mut builder = state
@@ -495,7 +490,7 @@ fn tungstenite_to_axum(msg: TungWsMessage) -> Option<AxumWsMessage> {
 mod tests {
     use bytes::Bytes;
     use http::Version;
-    use prusik_atrepo::{Ipld, decode_frame, identity_frame};
+    use prusik_atproto::repo::{Ipld, decode_frame, identity_frame};
     use prusik_types::{RepoDid, Tid};
     use serde_json::Value;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

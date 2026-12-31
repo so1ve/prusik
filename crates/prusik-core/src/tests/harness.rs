@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
@@ -6,41 +7,44 @@ use std::sync::{Arc, Mutex};
 use base64::Engine;
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode, header};
-use prusik_atproto::{K256Signer, KeyCodec, PublicKey, mint_service_jwt, parse_service_jwt};
-use prusik_atrepo::decode_frame;
+use prusik_atproto::repo::decode_frame;
+use prusik_atproto::{
+    K256Signer, KeyCodec, PublicKey, ServiceJwtClaims, mint_service_jwt, parse_service_jwt,
+};
 use prusik_git::{
     format_ls_refs_response, format_v2_fetch_response, parse_upload_pack_request, write_str,
 };
 use prusik_ports::{
-    BlobListPage, Clock, CommitGraphPage, CommitGraphQuery, CommitRow, CompactionIndex,
-    CompactionPlan, CompactionRequest, CompactionSummary, CompactionSwapTx, ComputeOffload,
-    FirehoseFrame, FirehoseHub, FirehoseReplay, GitMetaReader, HandoverRecord,
-    HistoricalRecordBlock, HostedRepo, HttpClient, HttpResponse, ImportState, ListPage,
-    ListRecordVersionsQuery, ListRecordsQuery, LocalForkRequest, NotifyRetryJob, NotifyRetryQueue,
-    ObjectMeta, ObjectStore, OffloadedCompactionResult, PackIndex, PackLocation, PackMeta,
-    PackState, PortError, PreparedPackSummary, PresignRequest, PresignedUrl, PrivateOpsPage,
-    PushCommitTx, PutOptions, RecordCidEntry, RecordCommitTx, RecordVersionsPage, RefSnapshot,
-    RegistryStore, RemoteSyncRequest, RemoteSyncSummary, RepoMetaStore, RepoPatch, SignedAtCommit,
-    SocialIndexEntry, SocialStanding, SpaceLease, StoredBlobMeta, StoredLfsObject, StoredRecord,
+    Clock, CompactionIndex, CompactionPlan, CompactionRequest, CompactionSummary, CompactionSwapTx,
+    ComputeOffload, FirehoseFrame, FirehoseHub, FirehoseReplay, HttpClient, HttpResponse, ListPage,
+    LocalForkRequest, NotifyRetryJob, NotifyRetryQueue, ObjectMeta, ObjectStore,
+    OffloadedCompactionResult, PackIndex, PackLocation, PackMeta, PackState, PortError,
+    PreparedPackSummary, PresignRequest, PresignedUrl, PushCommitTx, PutOptions, RecordCommitTx,
+    RefSnapshot, RegistryStore, RemoteSyncRequest, RemoteSyncSummary, RepoMetaStore,
     decode_git_snapshot_ndjson_gz, portable_async_trait,
 };
-use prusik_social::COLLABORATOR_COLLECTION;
 pub(super) use prusik_testutil::git_fixtures::{
     build_receive_pack_body, build_two_commit_pack, compute_object_oid, make_commit, make_tree,
 };
+use prusik_testutil::prusik_sqlite::repo::rpc::{
+    CreateRepoReq, DeleteLfsObjectsReq, ListLeasesReq, ListPrivateOpsReq, LookupObjectsReq,
+};
+use prusik_testutil::prusik_sqlite::{RepoOp, RepoOpTransport, RepoStoreClient, RpcMethod};
+pub(super) use prusik_testutil::prusik_sqlite::{SqlParam, SqlSession};
 pub(super) use prusik_testutil::{
-    ManualClock, MemObjectStore as MemObjects, MemRegistry, MemRepoMetaStore as MemMeta,
-    MockHttpClient as MockHttp, SeededEntropy, write_pack_from_objects,
+    ManualClock, MemObjectStore as MemObjects, MemRegistry, MemRegistryTransport,
+    MemRepoMetaStore as MemMeta, MemRepoTransport, MockHttpClient as MockHttp, SeededEntropy,
+    write_pack_from_objects,
 };
 use prusik_types::{
-    AccountDid, AdmissionPolicy, BlobCid, BranchName, ObjectFormat, ObjectKind, Oid, PackLimits,
-    RecordCid, RecordCollection, RecordRkey, RefName, RepoDid, Sha256Digest, StorageUsage, Tid,
-    UnixSeconds,
+    AccountDid, AdmissionPolicy, BranchName, ObjectFormat, ObjectKind, Oid, PackLimits, RefName,
+    RepoDid, Sha256Digest, Tid, UnixSeconds,
 };
 use serde_json::{Value, json};
 use url::Url;
 
 use crate::domain::compute::{self, ComputeContext};
+use crate::social::COLLABORATOR_COLLECTION;
 use crate::{CoreBody, CoreRequest, CoreResponse, KnotConfig, KnotPorts, KnotService};
 
 #[derive(Default)]
@@ -49,9 +53,14 @@ pub(super) struct MemFirehose {
     pub(super) frames: Mutex<Vec<FirehoseFrame>>,
     pub(super) seen: Mutex<HashMap<(RepoDid, Tid), i64>>,
     pub(super) oldest_override: Mutex<Option<i64>>,
+    pub(super) fail_deliver: AtomicBool,
 }
 
 impl MemFirehose {
+    pub(super) fn set_fail_deliver(&self, fail: bool) {
+        self.fail_deliver.store(fail, Ordering::SeqCst);
+    }
+
     pub(super) fn count(&self) -> usize {
         self.frames.lock().unwrap().len()
     }
@@ -74,6 +83,11 @@ impl FirehoseHub for MemFirehose {
         rev: &Tid,
         frame: Bytes,
     ) -> Result<i64, PortError> {
+        if self.fail_deliver.load(Ordering::SeqCst) {
+            return Err(PortError::Unavailable(
+                "injected firehose delivery failure".into(),
+            ));
+        }
         let mut seen = self.seen.lock().unwrap();
         let seq = if let Some(&existing) = seen.get(&(repo.clone(), *rev)) {
             existing
@@ -189,7 +203,9 @@ type CommitRecordsHook =
 type DeleteLfsHook = Box<dyn Fn(&RepoDid, &[Sha256Digest]) + Send + Sync>;
 type DeleteObjectsHook = Box<dyn Fn(&[String]) + Send + Sync>;
 
-pub(super) struct FaultMetaStore {
+pub(super) type FaultMetaStore = RepoStoreClient<FaultRepoTransport>;
+
+pub(super) struct FaultRepoTransport {
     inner: Arc<MemMeta>,
     objects: Option<Arc<MemObjects>>,
     fail_create_repo: AtomicBool,
@@ -209,13 +225,16 @@ pub(super) struct FaultMetaStore {
     list_private_ops_limits: Mutex<Vec<u32>>,
 }
 
-impl FaultMetaStore {
-    pub(super) fn new(inner: Arc<MemMeta>) -> Arc<Self> {
+impl FaultRepoTransport {
+    pub(super) fn new(inner: Arc<MemMeta>) -> Arc<FaultMetaStore> {
         Self::with_objects(inner, None)
     }
 
-    pub(super) fn with_objects(inner: Arc<MemMeta>, objects: Option<Arc<MemObjects>>) -> Arc<Self> {
-        Arc::new(Self {
+    pub(super) fn with_objects(
+        inner: Arc<MemMeta>,
+        objects: Option<Arc<MemObjects>>,
+    ) -> Arc<FaultMetaStore> {
+        Arc::new(RepoStoreClient::new(Self {
             inner,
             objects,
             fail_create_repo: AtomicBool::new(false),
@@ -233,7 +252,7 @@ impl FaultMetaStore {
             commit_push_indexes: Mutex::new(Vec::new()),
             apply_compaction_txs: Mutex::new(Vec::new()),
             list_private_ops_limits: Mutex::new(Vec::new()),
-        })
+        }))
     }
 
     pub(super) fn set_fail_create_repo(&self, fail: bool) {
@@ -319,341 +338,84 @@ impl FaultMetaStore {
 }
 
 #[portable_async_trait]
-impl GitMetaReader for FaultMetaStore {
-    async fn list_refs(&self, repo: &RepoDid) -> Result<RefSnapshot, PortError> {
-        self.inner.list_refs(repo).await
-    }
-
-    async fn lookup_objects(
-        &self,
-        repo: &RepoDid,
-        oids: &[Oid],
-        max_delta_depth: usize,
-    ) -> Result<Vec<PackLocation>, PortError> {
-        self.lookup_objects_calls.fetch_add(1, Ordering::SeqCst);
-        self.inner.lookup_objects(repo, oids, max_delta_depth).await
-    }
-
-    async fn list_packs(&self, repo: &RepoDid) -> Result<Vec<PackMeta>, PortError> {
-        self.inner.list_packs(repo).await
-    }
-
-    async fn list_pack_headers(&self, repo: &RepoDid) -> Result<Vec<PackMeta>, PortError> {
-        self.inner.list_pack_headers(repo).await
-    }
-
-    async fn prefetch_commit_graph(
-        &self,
-        repo: &RepoDid,
-        starts: &[Oid],
-        stop_at: &[Oid],
-        limit: usize,
-    ) -> Result<Vec<CommitRow>, PortError> {
-        self.inner
-            .prefetch_commit_graph(repo, starts, stop_at, limit)
-            .await
-    }
-
-    async fn query_commits(
-        &self,
-        repo: &RepoDid,
-        query: CommitGraphQuery,
-    ) -> Result<CommitGraphPage, PortError> {
-        self.inner.query_commits(repo, query).await
-    }
-
-    async fn count_reachable_commits(&self, repo: &RepoDid, tip: Oid) -> Result<u64, PortError> {
-        self.inner.count_reachable_commits(repo, tip).await
-    }
-}
-
-#[portable_async_trait]
-impl RepoMetaStore for FaultMetaStore {
-    async fn create_repo(&self, repo: HostedRepo) -> Result<(), PortError> {
-        if self.fail_create_repo.load(Ordering::SeqCst) {
-            return Err(PortError::Unavailable(
-                "injected create_repo failure".into(),
-            ));
+impl RepoOpTransport for FaultRepoTransport {
+    async fn exec_repo<O: RepoOp>(&self, repo: &RepoDid, op: O) -> Result<O::Response, PortError> {
+        let any = &op as &dyn Any;
+        match O::METHOD {
+            <LookupObjectsReq as RpcMethod>::METHOD => {
+                self.lookup_objects_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            <CreateRepoReq as RpcMethod>::METHOD => {
+                if self.fail_create_repo.load(Ordering::SeqCst) {
+                    return Err(PortError::Unavailable(
+                        "injected create_repo failure".into(),
+                    ));
+                }
+            }
+            <PushCommitTx as RpcMethod>::METHOD => {
+                if let Some(tx) = any.downcast_ref::<PushCommitTx>() {
+                    self.commit_push_indexes
+                        .lock()
+                        .unwrap()
+                        .push(tx.pack.as_ref().map(|p| p.index.clone()));
+                }
+                if self.fail_commit_push.load(Ordering::SeqCst) {
+                    return Err(PortError::Unavailable(
+                        "injected commit_push failure".into(),
+                    ));
+                }
+            }
+            <RecordCommitTx as RpcMethod>::METHOD => {
+                self.commit_records_calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_commit_records.load(Ordering::SeqCst) {
+                    return Err(PortError::Unavailable(
+                        "injected commit_records failure".into(),
+                    ));
+                }
+                if let Some(tx) = any.downcast_ref::<RecordCommitTx>()
+                    && let Some(err) = self
+                        .commit_records_hook
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|hook| hook(self.inner.as_ref(), repo, tx))
+                {
+                    return Err(err);
+                }
+            }
+            <ListPrivateOpsReq as RpcMethod>::METHOD => {
+                if let Some(req) = any.downcast_ref::<ListPrivateOpsReq>() {
+                    self.list_private_ops_limits.lock().unwrap().push(req.limit);
+                }
+                if self.fail_list_private_ops.load(Ordering::SeqCst) {
+                    return Err(PortError::Unavailable(
+                        "injected list_private_ops failure".into(),
+                    ));
+                }
+            }
+            <ListLeasesReq as RpcMethod>::METHOD => {
+                self.list_leases_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            <CompactionSwapTx as RpcMethod>::METHOD => {
+                if let Some(tx) = any.downcast_ref::<CompactionSwapTx>() {
+                    self.apply_compaction_txs.lock().unwrap().push(tx.clone());
+                }
+                if self.fail_apply_compaction.load(Ordering::SeqCst) {
+                    return Err(PortError::Unavailable(
+                        "injected apply_compaction failure".into(),
+                    ));
+                }
+            }
+            <DeleteLfsObjectsReq as RpcMethod>::METHOD => {
+                if let Some(req) = any.downcast_ref::<DeleteLfsObjectsReq>()
+                    && let Some(hook) = self.on_delete_lfs_objects.lock().unwrap().as_ref()
+                {
+                    hook(repo, &req.oids);
+                }
+            }
+            _ => {}
         }
-        self.inner.create_repo(repo).await
-    }
-
-    async fn get_repo(&self, repo: &RepoDid) -> Result<Option<HostedRepo>, PortError> {
-        self.inner.get_repo(repo).await
-    }
-
-    async fn update_repo(&self, repo: &RepoDid, patch: RepoPatch) -> Result<HostedRepo, PortError> {
-        self.inner.update_repo(repo, patch).await
-    }
-
-    async fn delete_repo(&self, repo: &RepoDid) -> Result<(), PortError> {
-        self.inner.delete_repo(repo).await
-    }
-
-    async fn commit_push(&self, repo: &RepoDid, tx: PushCommitTx) -> Result<(), PortError> {
-        self.commit_push_indexes
-            .lock()
-            .unwrap()
-            .push(tx.pack.as_ref().map(|p| p.index.clone()));
-        if self.fail_commit_push.load(Ordering::SeqCst) {
-            return Err(PortError::Unavailable(
-                "injected commit_push failure".into(),
-            ));
-        }
-        self.inner.commit_push(repo, tx).await
-    }
-
-    async fn commit_records(&self, repo: &RepoDid, tx: RecordCommitTx) -> Result<(), PortError> {
-        self.commit_records_calls.fetch_add(1, Ordering::SeqCst);
-        if self.fail_commit_records.load(Ordering::SeqCst) {
-            return Err(PortError::Unavailable(
-                "injected commit_records failure".into(),
-            ));
-        }
-        if let Some(err) = self
-            .commit_records_hook
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|hook| hook(self.inner.as_ref(), repo, &tx))
-        {
-            return Err(err);
-        }
-        self.inner.commit_records(repo, tx).await
-    }
-
-    async fn record(
-        &self,
-        repo: &RepoDid,
-        collection: &RecordCollection,
-        rkey: &RecordRkey,
-    ) -> Result<Option<StoredRecord>, PortError> {
-        self.inner.record(repo, collection, rkey).await
-    }
-
-    async fn list_records(
-        &self,
-        repo: &RepoDid,
-        query: ListRecordsQuery,
-    ) -> Result<Vec<StoredRecord>, PortError> {
-        self.inner.list_records(repo, query).await
-    }
-
-    async fn all_records(&self, repo: &RepoDid) -> Result<Vec<StoredRecord>, PortError> {
-        self.inner.all_records(repo).await
-    }
-
-    async fn list_record_cids(&self, repo: &RepoDid) -> Result<Vec<RecordCidEntry>, PortError> {
-        self.inner.list_record_cids(repo).await
-    }
-
-    async fn list_record_versions(
-        &self,
-        repo: &RepoDid,
-        query: ListRecordVersionsQuery,
-    ) -> Result<RecordVersionsPage, PortError> {
-        self.inner.list_record_versions(repo, query).await
-    }
-
-    async fn historical_record_blocks(
-        &self,
-        repo: &RepoDid,
-        cids: &[RecordCid],
-    ) -> Result<Vec<HistoricalRecordBlock>, PortError> {
-        self.inner.historical_record_blocks(repo, cids).await
-    }
-
-    async fn collections(&self, repo: &RepoDid) -> Result<Vec<RecordCollection>, PortError> {
-        self.inner.collections(repo).await
-    }
-
-    async fn head(&self, repo: &RepoDid) -> Result<Option<SignedAtCommit>, PortError> {
-        self.inner.head(repo).await
-    }
-
-    async fn export_car(
-        &self,
-        repo: &RepoDid,
-        path_filter: Option<&str>,
-    ) -> Result<Option<Bytes>, PortError> {
-        self.inner.export_car(repo, path_filter).await
-    }
-
-    async fn register_blob(&self, repo: &RepoDid, blob: StoredBlobMeta) -> Result<(), PortError> {
-        self.inner.register_blob(repo, blob).await
-    }
-
-    async fn get_blob_meta(
-        &self,
-        repo: &RepoDid,
-        cid: BlobCid,
-    ) -> Result<Option<StoredBlobMeta>, PortError> {
-        self.inner.get_blob_meta(repo, cid).await
-    }
-
-    async fn list_blobs(
-        &self,
-        repo: &RepoDid,
-        since: Option<&Tid>,
-        cursor: Option<&str>,
-        limit: u32,
-    ) -> Result<BlobListPage, PortError> {
-        self.inner.list_blobs(repo, since, cursor, limit).await
-    }
-
-    async fn admit_jti(
-        &self,
-        repo: &RepoDid,
-        issuer: &AccountDid,
-        jti: &str,
-        expires_micros: u64,
-    ) -> Result<bool, PortError> {
-        self.inner
-            .admit_jti(repo, issuer, jti, expires_micros)
-            .await
-    }
-
-    async fn social_standing(
-        &self,
-        repo: &RepoDid,
-        actor: &AccountDid,
-    ) -> Result<SocialStanding, PortError> {
-        self.inner.social_standing(repo, actor).await
-    }
-
-    async fn get_social_entry(
-        &self,
-        repo: &RepoDid,
-        collection: &RecordCollection,
-        rkey: &RecordRkey,
-    ) -> Result<Option<SocialIndexEntry>, PortError> {
-        self.inner.get_social_entry(repo, collection, rkey).await
-    }
-
-    async fn list_social_entries(
-        &self,
-        repo: &RepoDid,
-        collection: &RecordCollection,
-    ) -> Result<Vec<SocialIndexEntry>, PortError> {
-        self.inner.list_social_entries(repo, collection).await
-    }
-
-    async fn max_numeric_social_rkey(
-        &self,
-        repo: &RepoDid,
-        collection: &RecordCollection,
-    ) -> Result<u32, PortError> {
-        self.inner.max_numeric_social_rkey(repo, collection).await
-    }
-
-    async fn list_private_ops(
-        &self,
-        repo: &RepoDid,
-        since: Option<&Tid>,
-        limit: u32,
-    ) -> Result<PrivateOpsPage, PortError> {
-        self.list_private_ops_limits.lock().unwrap().push(limit);
-        if self.fail_list_private_ops.load(Ordering::SeqCst) {
-            return Err(PortError::Unavailable(
-                "injected list_private_ops failure".into(),
-            ));
-        }
-        self.inner.list_private_ops(repo, since, limit).await
-    }
-
-    async fn schedule_compaction(&self, repo: &RepoDid, delay_secs: u64) -> Result<(), PortError> {
-        self.inner.schedule_compaction(repo, delay_secs).await
-    }
-
-    async fn mark_outbox_delivered(&self, repo: &RepoDid, rev: &Tid) -> Result<(), PortError> {
-        self.inner.mark_outbox_delivered(repo, rev).await
-    }
-
-    async fn upsert_lease(
-        &self,
-        repo: &RepoDid,
-        lease: SpaceLease,
-    ) -> Result<SpaceLease, PortError> {
-        self.inner.upsert_lease(repo, lease).await
-    }
-
-    async fn list_leases(&self, repo: &RepoDid) -> Result<Vec<SpaceLease>, PortError> {
-        self.list_leases_calls.fetch_add(1, Ordering::SeqCst);
-        self.inner.list_leases(repo).await
-    }
-
-    async fn revoke_expired_leases(
-        &self,
-        repo: &RepoDid,
-        now: UnixSeconds,
-    ) -> Result<u64, PortError> {
-        self.inner.revoke_expired_leases(repo, now).await
-    }
-
-    async fn get_import_state(&self, repo: &RepoDid) -> Result<Option<ImportState>, PortError> {
-        self.inner.get_import_state(repo).await
-    }
-
-    async fn put_import_state(&self, repo: &RepoDid, state: ImportState) -> Result<(), PortError> {
-        self.inner.put_import_state(repo, state).await
-    }
-
-    async fn get_handover(&self, repo: &RepoDid) -> Result<Option<HandoverRecord>, PortError> {
-        self.inner.get_handover(repo).await
-    }
-
-    async fn put_handover(&self, repo: &RepoDid, record: HandoverRecord) -> Result<(), PortError> {
-        self.inner.put_handover(repo, record).await
-    }
-
-    async fn apply_compaction(
-        &self,
-        repo: &RepoDid,
-        tx: CompactionSwapTx,
-    ) -> Result<(), PortError> {
-        self.apply_compaction_txs.lock().unwrap().push(tx.clone());
-        if self.fail_apply_compaction.load(Ordering::SeqCst) {
-            return Err(PortError::Unavailable(
-                "injected apply_compaction failure".into(),
-            ));
-        }
-        self.inner.apply_compaction(repo, tx).await
-    }
-
-    async fn storage_usage(&self, repo: &RepoDid) -> Result<StorageUsage, PortError> {
-        self.inner.storage_usage(repo).await
-    }
-
-    async fn record_lfs_object(
-        &self,
-        repo: &RepoDid,
-        oid: &Sha256Digest,
-        size: u64,
-    ) -> Result<(), PortError> {
-        self.inner.record_lfs_object(repo, oid, size).await
-    }
-
-    async fn lookup_lfs_objects(
-        &self,
-        repo: &RepoDid,
-        oids: &[Sha256Digest],
-    ) -> Result<HashMap<Sha256Digest, u64>, PortError> {
-        self.inner.lookup_lfs_objects(repo, oids).await
-    }
-
-    async fn list_lfs_objects(&self, repo: &RepoDid) -> Result<Vec<StoredLfsObject>, PortError> {
-        self.inner.list_lfs_objects(repo).await
-    }
-
-    async fn delete_lfs_objects(
-        &self,
-        repo: &RepoDid,
-        oids: &[Sha256Digest],
-    ) -> Result<u64, PortError> {
-        if let Some(hook) = self.on_delete_lfs_objects.lock().unwrap().as_ref() {
-            hook(repo, oids);
-        }
-        self.inner.delete_lfs_objects(repo, oids).await
+        self.inner.transport().exec_repo(repo, op).await
     }
 
     async fn stage_git_snapshot(
@@ -897,7 +659,7 @@ impl ComputeOffload for StubCompactionOffload {
                     object_count: 1,
                     inline_bytes: None,
                     state: PackState::Active,
-                    created_at_secs: 1_780_000_000,
+                    created_at_secs: UnixSeconds::new(1_780_000_000),
                     clean: true,
                 },
                 objects: CompactionIndex::Inline {
@@ -1061,11 +823,14 @@ impl Harness {
         let now_secs = 1_780_309_900i64;
         let clock = Arc::new(ManualClock::new((now_secs as u64) * 1_000_000));
         let meta = Arc::new(
-            MemMeta::with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
-                .with_objects(Arc::clone(&object_store)),
+            MemRepoTransport::with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+                .with_objects(Arc::clone(&object_store))
+                .into_store(),
         );
         let meta_store = Arc::clone(&meta) as Arc<dyn RepoMetaStore>;
-        let registry = Arc::new(MemRegistry::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
+        let registry = Arc::new(
+            MemRegistryTransport::with_clock(Arc::clone(&clock) as Arc<dyn Clock>).into_store(),
+        );
         Self::with_custom_stores(
             CustomStores {
                 clock,
@@ -1088,12 +853,15 @@ impl Harness {
         let objects = Arc::new(MemObjects::new());
         let object_store = Arc::clone(&objects) as Arc<dyn ObjectStore>;
         let meta = Arc::new(
-            MemMeta::with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
-                .with_objects(Arc::clone(&object_store)),
+            MemRepoTransport::with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+                .with_objects(Arc::clone(&object_store))
+                .into_store(),
         );
-        let fault_meta = FaultMetaStore::new(Arc::clone(&meta));
+        let fault_meta = FaultRepoTransport::new(Arc::clone(&meta));
         let meta_store = Arc::clone(&fault_meta) as Arc<dyn RepoMetaStore>;
-        let registry = Arc::new(MemRegistry::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
+        let registry = Arc::new(
+            MemRegistryTransport::with_clock(Arc::clone(&clock) as Arc<dyn Clock>).into_store(),
+        );
         let h = Self::with_custom_stores(
             CustomStores {
                 clock,
@@ -1322,9 +1090,19 @@ impl Harness {
         jti: &str,
     ) -> String {
         let now = self.clock.now_unix_seconds();
-        mint_service_jwt(signer, iss.as_str(), aud, lxm, jti, now, now + 120)
-            .unwrap()
-            .to_string()
+        mint_service_jwt(
+            signer,
+            ServiceJwtClaims {
+                iss: iss.as_str(),
+                aud,
+                lxm,
+                jti,
+                iat: now,
+                exp: now + 120,
+            },
+        )
+        .unwrap()
+        .to_string()
     }
 
     pub(super) async fn post_xrpc_authed(

@@ -122,31 +122,21 @@ pub struct BackendHttpRequest {
 }
 
 impl BackendHttpRequest {
-    pub fn get(path_and_query: impl Into<String>) -> Self {
+    pub fn new(method: Method, path_and_query: impl Into<String>, body: BackendHttpBody) -> Self {
         Self {
-            method: Method::GET,
+            method,
             path_and_query: path_and_query.into(),
             headers: HeaderMap::new(),
-            body: BackendHttpBody::empty(),
+            body,
         }
+    }
+
+    pub fn get(path_and_query: impl Into<String>) -> Self {
+        Self::new(Method::GET, path_and_query, BackendHttpBody::empty())
     }
 
     pub fn post(path_and_query: impl Into<String>, body: BackendHttpBody) -> Self {
-        Self {
-            method: Method::POST,
-            path_and_query: path_and_query.into(),
-            headers: HeaderMap::new(),
-            body,
-        }
-    }
-
-    pub fn put(path_and_query: impl Into<String>, body: BackendHttpBody) -> Self {
-        Self {
-            method: Method::PUT,
-            path_and_query: path_and_query.into(),
-            headers: HeaderMap::new(),
-            body,
-        }
+        Self::new(Method::POST, path_and_query, body)
     }
 
     /// Sets an HTTP header with a validated [`HeaderValue`].
@@ -283,8 +273,12 @@ async fn execute_reqwest(
     url: Url,
     headers: HeaderMap,
     body: BackendHttpBody,
+    timeout: Option<Duration>,
 ) -> Result<BackendHttpResponse, SshBackendError> {
     let mut builder = client.request(method.clone(), url).headers(headers);
+    if let Some(timeout) = timeout {
+        builder = builder.timeout(timeout);
+    }
     builder = match body {
         BackendHttpBody::Bytes(bytes) => {
             if bytes.is_empty() && !matches!(method, Method::POST | Method::PUT) {
@@ -457,6 +451,7 @@ impl SshBackendOps for InProcessSshBackend {
             req.url,
             req.headers,
             req.body,
+            None,
         )
         .await
     }
@@ -570,33 +565,29 @@ impl SshBackendOps for HttpSshBackend {
         let auth =
             sign_ssh_gateway_token(&self.gateway_secret, &SshGatewayClaims::RepoAccess { exp });
 
-        let resp = self
-            .client
-            .get(url)
-            .timeout(REPO_ACCESS_TIMEOUT)
-            .header(header::AUTHORIZATION, auth)
-            .send()
-            .await
-            .map_err(|err| SshBackendError::Http(err.to_string()))?;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&auth)
+                .map_err(|err| SshBackendError::Http(format!("invalid gateway token: {err}")))?,
+        );
+        let resp = execute_reqwest(
+            &self.client,
+            Method::GET,
+            url,
+            headers,
+            BackendHttpBody::empty(),
+            Some(REPO_ACCESS_TIMEOUT),
+        )
+        .await?;
 
-        let status = resp.status();
-        if status == StatusCode::NOT_FOUND {
+        if resp.status == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let mut stream = resp.bytes_stream();
-        let mut bytes = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|err| SshBackendError::Http(err.to_string()))?;
-            if bytes.len().saturating_add(chunk.len()) > MAX_REPO_ACCESS_BODY_BYTES {
-                return Err(SshBackendError::BodyTooLarge {
-                    limit: MAX_REPO_ACCESS_BODY_BYTES,
-                });
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        if !status.is_success() {
+        let bytes = resp.body.into_bytes(MAX_REPO_ACCESS_BODY_BYTES).await?;
+        if !resp.status.is_success() {
             return Err(SshBackendError::UpstreamStatus {
-                status: status.as_u16(),
+                status: resp.status.as_u16(),
                 message: String::from_utf8_lossy(&bytes).into_owned(),
             });
         }
@@ -634,14 +625,22 @@ impl SshBackendOps for HttpSshBackend {
             headers.insert(header::AUTHORIZATION, val);
         }
 
-        execute_reqwest(&self.client, req.method, url, headers, req.body).await
+        execute_reqwest(&self.client, req.method, url, headers, req.body, None).await
     }
 
     async fn external_http_request(
         &self,
         req: ExternalHttpRequest,
     ) -> Result<BackendHttpResponse, SshBackendError> {
-        execute_reqwest(&self.client, req.method, req.url, req.headers, req.body).await
+        execute_reqwest(
+            &self.client,
+            req.method,
+            req.url,
+            req.headers,
+            req.body,
+            None,
+        )
+        .await
     }
 }
 
@@ -657,7 +656,7 @@ mod tests {
     };
     use prusik_types::{
         BranchName, ContributionPolicy, ObjectFormat, RepoDid, RepoName, RepoRkey, Sha256Digest,
-        Tid, Visibility,
+        Tid, UnixSeconds, Visibility,
     };
 
     use super::*;
@@ -688,8 +687,8 @@ mod tests {
         RepoDid,
     ) {
         let objects = Arc::new(MemObjectStore::new());
-        let meta = Arc::new(MemRepoMetaStore::new());
-        let registry = Arc::new(MemRegistry::new());
+        let meta = Arc::new(MemRepoMetaStore::default());
+        let registry = Arc::new(MemRegistry::default());
         let repo_did = RepoDid::new(repo_did).unwrap();
         let hosted = HostedRepo {
             did: repo_did.clone(),
@@ -701,7 +700,7 @@ mod tests {
             contribution_policy: ContributionPolicy::default(),
             default_branch: BranchName::new("main").unwrap(),
             description: None,
-            created_at_secs: 1_700_000_000,
+            created_at_secs: UnixSeconds(1_700_000_000),
         };
         meta.add_repo(hosted.clone());
         registry.register_repo(hosted).await.unwrap();
@@ -744,7 +743,7 @@ mod tests {
             .put(&obj_key, Bytes::from_static(payload), PutOptions::default())
             .await
             .unwrap();
-        meta.record_lfs_object(&repo_did, &digest, payload.len() as u64)
+        meta.record_lfs_object(&repo_did, digest, payload.len() as u64)
             .await
             .unwrap();
 
@@ -867,7 +866,7 @@ mod tests {
                         object_count: 3,
                         inline_bytes: None,
                         state: PackState::Active,
-                        created_at_secs: 1_700_000_000,
+                        created_at_secs: UnixSeconds(1_700_000_000),
                         clean: true,
                     },
                     index: PackIndex::Inline {

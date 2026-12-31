@@ -97,8 +97,8 @@ pub fn validate_ssh_wire_blob(blob: &[u8]) -> Result<&[u8], KeyParseError> {
 /// [comment]`), strictly validating the decoded SSH wire blob and verifying
 /// that the embedded wire-format algorithm matches the declared algorithm.
 pub fn parse_authorized_key(line: &str) -> Result<SshPublicKey, KeyParseError> {
-    let parts: Vec<&str> = line.split_whitespace().take(2).collect();
-    let [algo, blob_b64] = parts.as_slice() else {
+    let mut parts = line.split_whitespace();
+    let (Some(algo), Some(blob_b64)) = (parts.next(), parts.next()) else {
         return Err(KeyParseError::Incomplete);
     };
     let blob = STANDARD
@@ -107,7 +107,7 @@ pub fn parse_authorized_key(line: &str) -> Result<SshPublicKey, KeyParseError> {
     let embedded = validate_ssh_wire_blob(&blob)?;
     if embedded != algo.as_bytes() {
         return Err(KeyParseError::AlgorithmMismatch {
-            declared: (*algo).to_owned(),
+            declared: algo.to_owned(),
             embedded: String::from_utf8_lossy(embedded).into_owned(),
         });
     }

@@ -1,55 +1,25 @@
 //! Repository lifecycle, import/fork state, foster-knot handover, and exact
 //! storage usage queries.
 
-use prusik_macros::FromRow;
 use prusik_ports::{HandoverRecord, HostedRepo, ImportState, PortError, RepoPatch};
-use prusik_types::{HandoverPhase, ImportStatusKind, KnotId, StorageUsage, UnixSeconds};
+use prusik_types::{ImportStatusKind, StorageUsage};
 
 use super::schema;
-use crate::session::{SqlExt, SqlParam, SqlSession, clamping_u64};
+use crate::session::{SqlExt, SqlParam, SqlSession, clamping_u64, impl_from_row};
 
-#[derive(FromRow)]
-struct ImportStateRow {
-    source_url: String,
-    #[row(from_str)]
-    status: ImportStatusKind,
-    message: Option<String>,
-    #[row(map(from = "i64", with = "UnixSeconds::new"))]
-    updated_at: UnixSeconds,
-}
+impl_from_row!(ImportState {
+    source_url,
+    status,
+    message,
+    updated_at,
+});
 
-impl From<ImportStateRow> for ImportState {
-    fn from(row: ImportStateRow) -> Self {
-        Self {
-            source_url: row.source_url,
-            status: row.status,
-            message: row.message,
-            updated_at: row.updated_at,
-        }
-    }
-}
-
-#[derive(FromRow)]
-struct HandoverRow {
-    #[row(from_str)]
-    target_knot: KnotId,
-    target_url: String,
-    #[row(from_str)]
-    phase: HandoverPhase,
-    #[row(map(from = "i64", with = "UnixSeconds::new"))]
-    updated_at: UnixSeconds,
-}
-
-impl From<HandoverRow> for HandoverRecord {
-    fn from(row: HandoverRow) -> Self {
-        Self {
-            target_knot: row.target_knot,
-            target_url: row.target_url,
-            phase: row.phase,
-            updated_at: row.updated_at,
-        }
-    }
-}
+impl_from_row!(HandoverRecord {
+    target_knot,
+    target_url,
+    phase,
+    updated_at,
+});
 
 /// Initializes the singleton `repo_meta` row, rejecting with
 /// [`PortError::AlreadyExists`] if already created.
@@ -75,7 +45,7 @@ pub fn create_repo<S: SqlSession + ?Sized>(
                 SqlParam::Text(repo.contribution_policy.as_str()),
                 SqlParam::Text(repo.default_branch.as_str()),
                 SqlParam::from(repo.description.as_deref()),
-                SqlParam::Int(repo.created_at_secs),
+                SqlParam::from(repo.created_at_secs),
             ],
         )?;
         Ok(())
@@ -108,9 +78,9 @@ pub fn update_repo<S: SqlSession + ?Sized>(
     })
 }
 
-/// Deletes every row across all user tables in the repository database while
-/// preserving SQLite internal tables, Cloudflare `_cf_*` tables, and
-/// `_schema_migrations`.
+/// Deletes every row across all user tables in the repository database
+/// (including `repo_maintenance_state`) while preserving SQLite internal
+/// tables, Cloudflare `_cf_*` tables, and `_schema_migrations`.
 pub fn delete_repo<S: SqlSession + ?Sized>(session: &S) -> Result<(), PortError> {
     session.transaction(|tx| {
         let tables = tx.fetch_all::<String>(
@@ -133,11 +103,10 @@ pub fn delete_repo<S: SqlSession + ?Sized>(session: &S) -> Result<(), PortError>
 pub fn get_import_state<S: SqlSession + ?Sized>(
     session: &S,
 ) -> Result<Option<ImportState>, PortError> {
-    let row = session.fetch_opt::<ImportStateRow>(
+    session.fetch_opt(
         "SELECT source_url, status, message, updated_at FROM import_state WHERE id = 1",
         &[],
-    )?;
-    Ok(row.map(ImportState::from))
+    )
 }
 
 /// Persists `state` into `import_state` and returns `true` when
@@ -154,7 +123,7 @@ pub fn put_import_state<S: SqlSession + ?Sized>(
             SqlParam::Text(&state.source_url),
             SqlParam::Text(state.status.as_str()),
             SqlParam::from(state.message.as_deref()),
-            SqlParam::Int(state.updated_at.get()),
+            SqlParam::from(state.updated_at),
         ],
     )?;
     Ok(state.status == ImportStatusKind::Failed)
@@ -163,11 +132,10 @@ pub fn put_import_state<S: SqlSession + ?Sized>(
 pub fn get_handover<S: SqlSession + ?Sized>(
     session: &S,
 ) -> Result<Option<HandoverRecord>, PortError> {
-    let row = session.fetch_opt::<HandoverRow>(
+    session.fetch_opt(
         "SELECT target_knot, target_url, phase, updated_at FROM handover_state WHERE id = 1",
         &[],
-    )?;
-    Ok(row.map(HandoverRecord::from))
+    )
 }
 
 pub fn put_handover<S: SqlSession + ?Sized>(
@@ -181,7 +149,7 @@ pub fn put_handover<S: SqlSession + ?Sized>(
             SqlParam::Text(record.target_knot.as_str()),
             SqlParam::Text(&record.target_url),
             SqlParam::Text(record.phase.as_str()),
-            SqlParam::Int(record.updated_at.get()),
+            SqlParam::from(record.updated_at),
         ],
     )?;
     Ok(())

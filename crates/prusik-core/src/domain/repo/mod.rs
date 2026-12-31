@@ -8,23 +8,19 @@ use std::collections::BTreeSet;
 
 use bytes::Bytes;
 use http::StatusCode;
+use prusik_atproto::repo::account_frame;
 use prusik_atproto::{KeyCodec, multikey_secp256k1, prepare_repo_did, submit_plc_operation};
-use prusik_atrepo::account_frame;
 use prusik_ports::{
-    HostedRepo, KeyReservation, PortError, RefUpdate, RemoteSyncAuth, RepoPatch, SwapCondition,
+    HostedRepo, KeyReservation, PortError, RecordWrite, RefUpdate, RemoteSyncAuth, RepoPatch,
+    SwapCondition,
 };
 use prusik_protocol::xrpc::types::{EmptyObject, GetRecordParams};
 use prusik_protocol::xrpc::{
     GetRecord, REPO_DECLARATION_COLLECTION, UploadPackProbe, XrpcAuth, XrpcEndpoint, XrpcError,
 };
-use prusik_social::{
-    IndexerAllowRecord, IndexerBlocksRecord, ManifestMeta, ManifestRecord, ManifestSource,
-    RefsRecord, git_refs_collection, indexer_allow_collection, indexer_blocks_collection,
-    manifest_collection,
-};
 use prusik_types::{
     AccountDid, BranchName, ContributionPolicy, RecordRkey, RefTransition, RepoDid, RepoName,
-    RepoRkey, Visibility, WireError,
+    RepoRkey, UnixSeconds, Visibility, WireError,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -35,9 +31,15 @@ use self::imports::{
 };
 use crate::KnotService;
 use crate::access::policy;
-use crate::domain::spaces;
+use crate::domain::spindle;
 use crate::http_types::CoreResult;
-use crate::store::commit::{self, RefsPushCommit};
+use crate::social::{
+    IndexerAllowRecord, IndexerBlocksRecord, ManifestMeta, ManifestRecord, ManifestSource,
+    RefsRecord, git_refs_collection, indexer_allow_collection, indexer_blocks_collection,
+    manifest_collection,
+};
+use crate::store::commit::{self, CommitOptions, RefsPushCommit};
+use crate::store::publish;
 
 /// Request payload for `org.tangled.repo.createRepo`.
 #[derive(Debug, Clone, Deserialize)]
@@ -107,6 +109,197 @@ pub struct GitAuthProbeInput {
     pub repo: RepoDid,
 }
 
+async fn retry_private_import(
+    svc: &KnotService,
+    actor: &AccountDid,
+    rkey: &RepoRkey,
+    prepared_source: Option<PreparedSource>,
+) -> CoreResult<CreateRepoOut> {
+    let Some(plan) = prepared_source else {
+        return Err(WireError::invalid_request(
+            "retrying a private import needs a source url with fresh credentials",
+        ));
+    };
+    let is_auth_remote = matches!(
+        &plan,
+        PreparedSource::RemoteGit { auth, .. } if !matches!(auth, RemoteSyncAuth::None)
+    );
+    if !is_auth_remote {
+        return Err(WireError::invalid_request(
+            "retrying a private import needs a source url with fresh credentials",
+        ));
+    }
+    let existing = svc
+        .registry
+        .get_repo_by_name(actor, rkey.as_str())
+        .await?
+        .ok_or_else(|| WireError::repo_not_found("repository not found on this knot"))?;
+    if existing.visibility != Visibility::Private {
+        return Err(WireError::invalid_request(
+            "retrying an authenticated import is only allowed for private repositories",
+        ));
+    }
+    execute_prepared_source(svc, &existing, plan).await?;
+    let key = multikey_secp256k1(&svc.signer.public_key_compressed());
+
+    Ok(CreateRepoOut {
+        did: existing.did,
+        key,
+    })
+}
+
+async fn verify_explicit_reserved_did(
+    svc: &KnotService,
+    actor: &AccountDid,
+    explicit: &str,
+    now: UnixSeconds,
+) -> CoreResult<RepoDid> {
+    let did = RepoDid::new(explicit)?;
+    if did.as_str() == svc.knot_id.as_str() {
+        return Err(WireError::invalid_request(
+            "repo mustn't be knot's own identity",
+        ));
+    }
+    if svc.registry.is_deleted(&did).await? {
+        return Err(WireError::conflict("repository DID was previously deleted"));
+    }
+    if svc.registry.get_repo(&did).await?.is_some() {
+        return Err(WireError::conflict("repository DID already exists"));
+    }
+    let Some(reservation) = svc.registry.get_reservation(&did, now).await? else {
+        return Err(WireError::reservation_not_found(
+            "no active key reservation held by caller for this repo DID",
+        ));
+    };
+    if reservation.owner != *actor {
+        return Err(WireError::reservation_not_found(
+            "no active key reservation held by caller for this repo DID",
+        ));
+    }
+    let identity = svc
+        .identities
+        .refresh(svc.http.as_ref(), &AccountDid::from(&did))
+        .await
+        .map_err(|err| {
+            WireError::invalid_request(format!(
+                "failed to verify reserved repo DID document: {err}"
+            ))
+        })?;
+    if identity.signing_key.codec != KeyCodec::Secp256k1
+        || identity.signing_key.bytes != svc.signer.public_key_compressed()
+    {
+        return Err(WireError::invalid_request(
+            "reserved repo DID #atproto key does not match this knot's signing key",
+        ));
+    }
+    let pds = identity.pds()?;
+    if pds.as_str().trim_end_matches('/') != svc.config.service_url.as_str().trim_end_matches('/') {
+        return Err(WireError::invalid_request(
+            "reserved repo DID #atproto_pds does not point to this knot",
+        ));
+    }
+    Ok(did)
+}
+
+async fn claim_or_mint_repo_did(
+    svc: &KnotService,
+    actor: &AccountDid,
+    explicit_did: Option<RepoDid>,
+    now: UnixSeconds,
+) -> CoreResult<(RepoDid, Option<KeyReservation>)> {
+    match explicit_did {
+        Some(did) => {
+            let Some(reservation) = svc.registry.take_reservation(&did, actor, now).await? else {
+                return Err(WireError::reservation_not_found(
+                    "no active key reservation held by caller for this repo DID",
+                ));
+            };
+            Ok((did, Some(reservation)))
+        }
+        None => {
+            let mut nonce = [0u8; 16];
+            svc.entropy.fill_bytes(&mut nonce)?;
+            let prepared = prepare_repo_did(svc.signer.as_ref(), &svc.config.service_url, &nonce)?;
+            if let Some(plc_url) = svc.config.plc_submission_url() {
+                submit_plc_operation(
+                    svc.http.as_ref(),
+                    &plc_url,
+                    &prepared.did,
+                    &prepared.operation,
+                )
+                .await?;
+            }
+            Ok((prepared.did, None))
+        }
+    }
+}
+
+fn build_initial_repo_writes(
+    svc: &KnotService,
+    actor: &AccountDid,
+    repo_name: RepoName,
+    manifest_meta: ManifestMeta,
+    default_branch: BranchName,
+    visibility: Visibility,
+    now: UnixSeconds,
+) -> CoreResult<Vec<RecordWrite>> {
+    let manifest_body =
+        ManifestRecord::new(actor.clone(), repo_name, manifest_meta, now, actor.clone())?.body()?;
+    let refs_body = RefsRecord::new(default_branch, Vec::new()).to_record_body()?;
+
+    let mut writes = vec![
+        commit::put_record_write(
+            manifest_collection(),
+            RecordRkey::self_key(),
+            SwapCondition::MustNotExist,
+            manifest_body.cid(),
+            Bytes::from(manifest_body.into_bytes()),
+        ),
+        commit::put_record_write(
+            git_refs_collection(),
+            RecordRkey::self_key(),
+            SwapCondition::MustNotExist,
+            refs_body.cid(),
+            Bytes::from(refs_body.into_bytes()),
+        ),
+    ];
+
+    if visibility == Visibility::Private {
+        let blocks_body = IndexerBlocksRecord::empty(now, actor.clone()).body()?;
+        writes.push(commit::put_record_write(
+            indexer_blocks_collection(),
+            RecordRkey::self_key(),
+            SwapCondition::MustNotExist,
+            blocks_body.cid(),
+            Bytes::from(blocks_body.into_bytes()),
+        ));
+
+        let mut seen_indexers = BTreeSet::new();
+        for indexer in &svc.config.trusted_indexers {
+            if !seen_indexers.insert(indexer.clone()) {
+                continue;
+            }
+            let Ok(rkey) = IndexerAllowRecord::rkey_for_indexer(indexer) else {
+                tracing::warn!(
+                    indexer = %indexer,
+                    "skipping trusted indexer whose DID cannot be encoded as an ATProto rkey"
+                );
+                continue;
+            };
+            let allow_body = IndexerAllowRecord::default_for_seeding(now, actor.clone()).body()?;
+            writes.push(commit::put_record_write(
+                indexer_allow_collection(),
+                rkey,
+                SwapCondition::MustNotExist,
+                allow_body.cid(),
+                Bytes::from(allow_body.into_bytes()),
+            ));
+        }
+    }
+
+    Ok(writes)
+}
+
 /// Creates a hosted repository (or retries an authenticated private remote
 /// import when `input.retry_import == Some(true)`)
 /// (`org.tangled.repo.createRepo`).
@@ -128,7 +321,6 @@ pub async fn create_repo(
     } else {
         Visibility::Public
     };
-    let retry_import = input.retry_import.unwrap_or(false);
 
     let (mut prepared_source, sanitized_source) = match &input.source {
         Some(src) => {
@@ -138,38 +330,8 @@ pub async fn create_repo(
         None => (None, None),
     };
 
-    if retry_import {
-        let Some(plan) = prepared_source else {
-            return Err(WireError::invalid_request(
-                "retrying a private import needs a source url with fresh credentials",
-            ));
-        };
-        let is_auth_remote = matches!(
-            &plan,
-            PreparedSource::RemoteGit { auth, .. } if !matches!(auth, RemoteSyncAuth::None)
-        );
-        if !is_auth_remote {
-            return Err(WireError::invalid_request(
-                "retrying a private import needs a source url with fresh credentials",
-            ));
-        }
-        let existing = svc
-            .registry
-            .get_repo_by_name(actor, rkey.as_str())
-            .await?
-            .ok_or_else(|| WireError::repo_not_found("repository not found on this knot"))?;
-        if existing.visibility != Visibility::Private {
-            return Err(WireError::invalid_request(
-                "retrying an authenticated import is only allowed for private repositories",
-            ));
-        }
-        execute_prepared_source(svc, &existing, plan).await?;
-        let key = multikey_secp256k1(&svc.signer.public_key_compressed());
-
-        return Ok(CreateRepoOut {
-            did: existing.did,
-            key,
-        });
+    if input.retry_import.unwrap_or(false) {
+        return retry_private_import(svc, actor, &rkey, prepared_source).await;
     }
 
     let default_contribution_policy = match visibility {
@@ -199,102 +361,29 @@ pub async fn create_repo(
     }
 
     let now = svc.now_unix_seconds();
-    let explicit_did = match input.did.as_deref() {
-        Some(explicit) if !explicit.is_empty() => {
-            let did = RepoDid::new(explicit)?;
-            if did.as_str() == svc.knot_id.as_str() {
-                return Err(WireError::invalid_request(
-                    "repo mustn't be knot's own identity",
-                ));
-            }
-            if svc.registry.is_deleted(&did).await? {
-                return Err(WireError::conflict("repository DID was previously deleted"));
-            }
-            if svc.registry.get_repo(&did).await?.is_some() {
-                return Err(WireError::conflict("repository DID already exists"));
-            }
-            let Some(reservation) = svc.registry.get_reservation(&did, now).await? else {
-                return Err(WireError::reservation_not_found(
-                    "no active key reservation held by caller for this repo DID",
-                ));
-            };
-            if reservation.owner != *actor {
-                return Err(WireError::reservation_not_found(
-                    "no active key reservation held by caller for this repo DID",
-                ));
-            }
-            let identity = svc
-                .identities
-                .refresh(svc.http.as_ref(), &AccountDid::from(&did))
-                .await
-                .map_err(|err| {
-                    WireError::invalid_request(format!(
-                        "failed to verify reserved repo DID document: {err}"
-                    ))
-                })?;
-            if identity.signing_key.codec != KeyCodec::Secp256k1
-                || identity.signing_key.bytes != svc.signer.public_key_compressed()
-            {
-                return Err(WireError::invalid_request(
-                    "reserved repo DID #atproto key does not match this knot's signing key",
-                ));
-            }
-            let pds = identity.pds()?;
-            if pds.as_str().trim_end_matches('/')
-                != svc.config.service_url.as_str().trim_end_matches('/')
-            {
-                return Err(WireError::invalid_request(
-                    "reserved repo DID #atproto_pds does not point to this knot",
-                ));
-            }
-            Some(did)
-        }
-        _ => None,
+    let explicit_did = match input.did.as_deref().filter(|s| !s.is_empty()) {
+        Some(explicit) => Some(verify_explicit_reserved_did(svc, actor, explicit, now).await?),
+        None => None,
     };
 
     let object_format = match prepared_source.as_mut() {
         Some(plan) => resolve_source_object_format(svc, plan).await,
         None => svc.config.default_object_format,
     };
-
-    let (repo_did, consumed_reservation) = match explicit_did {
-        Some(did) => {
-            let Some(reservation) = svc.registry.take_reservation(&did, actor, now).await? else {
-                return Err(WireError::reservation_not_found(
-                    "no active key reservation held by caller for this repo DID",
-                ));
-            };
-            (did, Some(reservation))
-        }
-        None => {
-            let mut nonce = [0u8; 16];
-            svc.entropy.fill_bytes(&mut nonce)?;
-            let prepared = prepare_repo_did(svc.signer.as_ref(), &svc.config.service_url, &nonce)?;
-
-            if let Some(plc_url) = svc.config.plc_submission_url() {
-                submit_plc_operation(
-                    svc.http.as_ref(),
-                    &plc_url,
-                    &prepared.did,
-                    &prepared.operation,
-                )
-                .await?;
-            }
-            (prepared.did, None)
-        }
-    };
+    let (repo_did, consumed_reservation) =
+        claim_or_mint_repo_did(svc, actor, explicit_did, now).await?;
 
     let hosted = HostedRepo {
         did: repo_did.clone(),
         owner: actor.clone(),
-        rkey: rkey.clone(),
+        rkey,
         name: repo_name.clone(),
         object_format,
         visibility,
         contribution_policy: default_contribution_policy,
         default_branch: default_branch.clone(),
         description: input.description,
-        created_at_secs: now.get(),
+        created_at_secs: now,
     };
 
     if let Err(err) = svc.registry.register_repo(hosted.clone()).await {
@@ -306,78 +395,30 @@ pub async fn create_repo(
         return Err(WireError::from(err));
     }
 
-    let init_res: CoreResult<()> = async {
-        let manifest_record =
-            ManifestRecord::new(actor.clone(), repo_name, manifest_meta, now, actor.clone())?;
-        let manifest_body = manifest_record.body()?;
-        let refs_record = RefsRecord::new(default_branch, Vec::new());
-        let refs_body = refs_record.to_record_body()?;
-
-        let mut writes = vec![
-            commit::put_record_write(
-                manifest_collection(),
-                RecordRkey::self_key(),
-                SwapCondition::MustNotExist,
-                manifest_body.cid(),
-                Bytes::from(manifest_body.into_bytes()),
-            ),
-            commit::put_record_write(
-                git_refs_collection(),
-                RecordRkey::self_key(),
-                SwapCondition::MustNotExist,
-                refs_body.cid(),
-                Bytes::from(refs_body.into_bytes()),
-            ),
-        ];
-
-        if visibility == Visibility::Private {
-            let blocks_body = IndexerBlocksRecord::empty(now, actor.clone()).body()?;
-            writes.push(commit::put_record_write(
-                indexer_blocks_collection(),
-                RecordRkey::self_key(),
-                SwapCondition::MustNotExist,
-                blocks_body.cid(),
-                Bytes::from(blocks_body.into_bytes()),
-            ));
-
-            let mut seen_indexers = BTreeSet::new();
-            for indexer in &svc.config.trusted_indexers {
-                if !seen_indexers.insert(indexer.clone()) {
-                    continue;
-                }
-                let Ok(rkey) = IndexerAllowRecord::rkey_for_indexer(indexer) else {
-                    tracing::warn!(
-                        indexer = %indexer,
-                        "skipping trusted indexer whose DID cannot be encoded as an ATProto rkey"
-                    );
-                    continue;
-                };
-                let allow_body =
-                    IndexerAllowRecord::default_for_seeding(now, actor.clone()).body()?;
-                writes.push(commit::put_record_write(
-                    indexer_allow_collection(),
-                    rkey,
-                    SwapCondition::MustNotExist,
-                    allow_body.cid(),
-                    Bytes::from(allow_body.into_bytes()),
-                ));
-            }
-        }
-
-        spaces::commit_records_and_notify(
+    let init_res = match build_initial_repo_writes(
+        svc,
+        actor,
+        repo_name,
+        manifest_meta,
+        default_branch,
+        visibility,
+        now,
+    ) {
+        Ok(writes) => publish::commit_records_and_notify(
             svc,
             &repo_did,
             visibility,
             writes,
-            Some((actor, now)),
-            None,
-            visibility == Visibility::Public,
+            CommitOptions {
+                version_stamp: Some((actor, now)),
+                repo_patch: None,
+                onboarding: visibility == Visibility::Public,
+            },
         )
-        .await?;
-
-        Ok(())
-    }
-    .await;
+        .await
+        .map(|_| ()),
+        Err(err) => Err(err),
+    };
 
     if let Err(err) = init_res {
         rollback_uncommitted_repo(svc, &repo_did, true, consumed_reservation, now).await;
@@ -428,9 +469,9 @@ pub async fn delete_repo(
         .flatten()
         .map(|h| h.head.rev);
     let deletion_state = if hosted.visibility == Visibility::Private {
-        spaces::snapshot_space_deletion_state(svc, &hosted.did).await
+        publish::snapshot_space_deletion_state(svc, &hosted.did).await
     } else {
-        spaces::SpaceDeletionState::default()
+        publish::SpaceDeletionState::default()
     };
 
     if let Err(err) = svc.registry.update_repo_storage_bytes(&hosted.did, 0).await {
@@ -468,7 +509,7 @@ pub async fn delete_repo(
     }
 
     if hosted.visibility == Visibility::Private {
-        spaces::deliver_space_deleted_notices(svc, &hosted.did, deletion_state).await;
+        publish::deliver_space_deleted_notices(svc, &hosted.did, deletion_state).await;
     } else {
         let time = svc.now_rfc3339();
         let rev = svc.next_tid_after(prev_rev);
@@ -488,7 +529,7 @@ pub async fn delete_repo(
 async fn restore_reservation_best_effort(
     svc: &KnotService,
     reservation: Option<KeyReservation>,
-    now: prusik_types::UnixSeconds,
+    now: UnixSeconds,
 ) {
     let Some(reservation) = reservation else {
         return;
@@ -506,7 +547,7 @@ async fn rollback_uncommitted_repo(
     repo_did: &RepoDid,
     rollback_meta: bool,
     consumed_reservation: Option<KeyReservation>,
-    now: prusik_types::UnixSeconds,
+    now: UnixSeconds,
 ) {
     if rollback_meta {
         match svc.meta.delete_repo(repo_did).await {
@@ -595,9 +636,8 @@ pub async fn set_default_branch(
     svc: &KnotService,
     actor: &AccountDid,
     hosted: &HostedRepo,
-    branch: &str,
+    branch: &BranchName,
 ) -> CoreResult<SetDefaultBranchOut> {
-    let branch = BranchName::new(branch)?;
     policy::ensure_not_blocked(svc, actor).await?;
     if actor != &hosted.owner {
         return Err(WireError::forbidden(
@@ -614,7 +654,7 @@ pub async fn set_default_branch(
     }
 
     snapshot.default_branch = branch.clone();
-    let committed = spaces::commit_refs_push_and_notify(
+    let committed = publish::commit_refs_push_and_notify(
         svc,
         &hosted.did,
         hosted.visibility,
@@ -628,7 +668,7 @@ pub async fn set_default_branch(
     .await?;
 
     let patch = RepoPatch {
-        default_branch: Some(branch),
+        default_branch: Some(branch.clone()),
         ..RepoPatch::default()
     };
     svc.registry.update_repo(&hosted.did, patch).await?;
@@ -646,9 +686,8 @@ pub async fn delete_branch(
     svc: &KnotService,
     actor: &AccountDid,
     hosted: &HostedRepo,
-    branch: &str,
+    branch: &BranchName,
 ) -> CoreResult<EmptyObject> {
-    let branch = BranchName::new(branch)?;
     if !policy::can_push_repo(svc, hosted, actor).await? {
         return Err(WireError::forbidden(
             "only repository owners or collaborators can delete branches",
@@ -656,7 +695,7 @@ pub async fn delete_branch(
     }
 
     let mut snapshot = svc.meta.list_refs(&hosted.did).await?;
-    if branch == snapshot.default_branch {
+    if branch == &snapshot.default_branch {
         return Err(WireError::invalid_request(
             "cannot delete the repository's default branch",
         ));
@@ -672,7 +711,7 @@ pub async fn delete_branch(
         name: ref_name,
         transition: RefTransition::Delete { old: old_oid },
     };
-    spaces::commit_refs_push_and_notify(
+    publish::commit_refs_push_and_notify(
         svc,
         &hosted.did,
         hosted.visibility,
@@ -688,7 +727,7 @@ pub async fn delete_branch(
     let updates = [ref_update];
     commit::emit_push_event_best_effort(svc, &hosted.did, hosted.visibility, actor, &updates, &[])
         .await;
-    let _ = spaces::notify_spindle_push_best_effort(svc, hosted, actor, &updates, &[]).await;
+    let _ = spindle::notify_spindle_push_best_effort(svc, hosted, actor, &updates, &[]).await;
 
     Ok(EmptyObject {})
 }

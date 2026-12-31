@@ -1,13 +1,13 @@
-//! JSON RPC dispatcher for the global Public Firehose Durable Object.
+//! Typed JSON RPC contracts ([`RpcMethod`]) and dispatcher for the global
+//! Public Firehose Durable Object.
 
-use std::borrow::Cow;
-
+use bytes::Bytes;
 use prusik_ports::PortError;
-use prusik_types::{RepoDid, Tid};
+use prusik_types::{RepoDid, Tid, UnixSeconds};
 use serde::{Deserialize, Serialize};
 
-use crate::firehose::{self, DeliveredFrame};
-use crate::rpc_util::{decode_b64, encode_err, encode_ok, parse_payload};
+use crate::firehose::{self, DeliveredFrame, FirehoseBounds};
+use crate::rpc_util::{RpcMethod, encode_err, encode_ok, parse_payload};
 use crate::session::SqlSession;
 
 /// Outcome of dispatching a `FirehoseDO` JSON RPC method.
@@ -40,10 +40,24 @@ impl FirehoseRpcOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeliverPublicFrameReq<'a> {
-    pub repo_did: Cow<'a, RepoDid>,
+pub struct DeliverPublicFrameReq {
+    pub repo_did: RepoDid,
     pub rev: Tid,
-    pub frame_b64: String,
+    #[serde(rename = "frame_b64", with = "crate::rpc_util::b64_bytes")]
+    pub frame: Bytes,
+}
+
+impl RpcMethod for DeliverPublicFrameReq {
+    const METHOD: &'static str = "deliverPublicFrame";
+    type Response = i64;
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirehoseBoundsReq {}
+
+impl RpcMethod for FirehoseBoundsReq {
+    const METHOD: &'static str = "bounds";
+    type Response = FirehoseBounds;
 }
 
 /// Dispatches a `FirehoseDO` JSON RPC method against `session`.
@@ -51,9 +65,9 @@ pub fn dispatch_firehose_rpc<S: SqlSession + ?Sized>(
     session: &S,
     method: &str,
     payload_json: &str,
-    now_secs: i64,
+    now: UnixSeconds,
 ) -> FirehoseRpcOutcome {
-    match dispatch_firehose_rpc_inner(session, method, payload_json, now_secs) {
+    match dispatch_firehose_rpc_inner(session, method, payload_json, now) {
         Ok(outcome) => outcome,
         Err(err) => FirehoseRpcOutcome::err(&err),
     }
@@ -63,20 +77,14 @@ fn dispatch_firehose_rpc_inner<S: SqlSession + ?Sized>(
     session: &S,
     method: &str,
     payload_json: &str,
-    now_secs: i64,
+    now: UnixSeconds,
 ) -> Result<FirehoseRpcOutcome, PortError> {
     match method {
-        "deliverPublicFrame" => {
-            let req: DeliverPublicFrameReq<'static> = parse_payload(method, payload_json)?;
-            let frame_bytes = decode_b64(&req.frame_b64)?;
-            let delivered = firehose::deliver_public_frame(
-                session,
-                &req.repo_did,
-                &req.rev,
-                &frame_bytes,
-                now_secs,
-            )?;
-            let seq = delivered.seq;
+        <DeliverPublicFrameReq as RpcMethod>::METHOD => {
+            let req: DeliverPublicFrameReq = parse_payload(method, payload_json)?;
+            let delivered =
+                firehose::deliver_public_frame(session, &req.repo_did, &req.rev, &req.frame, now)?;
+            let seq: <DeliverPublicFrameReq as RpcMethod>::Response = delivered.seq;
             let broadcast = if delivered.is_new {
                 Some(delivered)
             } else {
@@ -84,8 +92,9 @@ fn dispatch_firehose_rpc_inner<S: SqlSession + ?Sized>(
             };
             Ok(FirehoseRpcOutcome::ok(&seq, broadcast))
         }
-        "bounds" => {
-            let b = firehose::bounds(session)?;
+        <FirehoseBoundsReq as RpcMethod>::METHOD => {
+            let _: FirehoseBoundsReq = parse_payload(method, payload_json)?;
+            let b: <FirehoseBoundsReq as RpcMethod>::Response = firehose::bounds(session)?;
             Ok(FirehoseRpcOutcome::ok(&b, None))
         }
         _ => Err(PortError::Unsupported(format!(

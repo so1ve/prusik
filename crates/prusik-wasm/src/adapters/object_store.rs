@@ -8,7 +8,7 @@ use prusik_ports::{
     portable_async_trait,
 };
 
-use super::BridgePorts;
+use super::{BridgePorts, decode_json, encode_payload};
 
 #[portable_async_trait]
 impl ObjectStore for BridgePorts {
@@ -16,10 +16,8 @@ impl ObjectStore for BridgePorts {
         let Some(json) = self.bridge.r2_head(key).await? else {
             return Ok(None);
         };
-        let meta: ObjectMeta = serde_json::from_str(&json)
-            .map_err(|err| PortError::Corrupt(format!("invalid ObjectMeta JSON: {err}")))?;
 
-        Ok(Some(meta))
+        decode_json("ObjectMeta JSON", &json).map(Some)
     }
 
     async fn get(&self, key: &str) -> Result<Option<Bytes>, PortError> {
@@ -38,8 +36,7 @@ impl ObjectStore for BridgePorts {
     }
 
     async fn put(&self, key: &str, body: Bytes, opts: PutOptions) -> Result<(), PortError> {
-        let opts_json = serde_json::to_string(&opts)
-            .map_err(|err| PortError::Internal(format!("serialize PutOptions: {err}")))?;
+        let opts_json = encode_payload("PutOptions", &opts)?;
 
         self.bridge.r2_put(key, body, opts_json).await
     }
@@ -48,8 +45,7 @@ impl ObjectStore for BridgePorts {
         if keys.is_empty() {
             return Ok(());
         }
-        let keys_json = serde_json::to_string(keys)
-            .map_err(|err| PortError::Internal(format!("serialize delete keys: {err}")))?;
+        let keys_json = encode_payload("delete keys", &keys)?;
 
         self.bridge.r2_delete_batch(keys_json).await
     }
@@ -62,19 +58,15 @@ impl ObjectStore for BridgePorts {
     ) -> Result<ListPage, PortError> {
         let json = self.bridge.r2_list(prefix, cursor, limit).await?;
 
-        serde_json::from_str(&json)
-            .map_err(|err| PortError::Corrupt(format!("invalid ListPage JSON: {err}")))
+        decode_json("ListPage JSON", &json)
     }
 
     async fn presign(&self, req: PresignRequest) -> Result<Option<PresignedUrl>, PortError> {
-        let req_json = serde_json::to_string(&req)
-            .map_err(|err| PortError::Internal(format!("serialize PresignRequest: {err}")))?;
+        let req_json = encode_payload("PresignRequest", &req)?;
         let Some(json) = self.bridge.r2_presign(req_json).await? else {
             return Ok(None);
         };
-        let presigned: PresignedUrl = serde_json::from_str(&json)
-            .map_err(|err| PortError::Corrupt(format!("invalid PresignedUrl JSON: {err}")))?;
 
-        Ok(Some(presigned))
+        decode_json("PresignedUrl JSON", &json).map(Some)
     }
 }

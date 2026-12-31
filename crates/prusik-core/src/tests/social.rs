@@ -315,9 +315,9 @@ fn list_record_versions_tracks_edits_tombstones_pagination_and_validation() {
             )
             .await;
         assert_eq!(blocks_resp.status, StatusCode::OK);
-        let decoded = prusik_atrepo::decode_car(body_bytes(&blocks_resp)).unwrap();
-        let v1_parsed: prusik_atrepo::Cid = v1_cid.parse().unwrap();
-        let v2_parsed: prusik_atrepo::Cid = v2_cid.parse().unwrap();
+        let decoded = prusik_atproto::repo::decode_car(body_bytes(&blocks_resp)).unwrap();
+        let v1_parsed: prusik_atproto::repo::Cid = v1_cid.parse().unwrap();
+        let v2_parsed: prusik_atproto::repo::Cid = v2_cid.parse().unwrap();
         assert!(decoded.blocks.iter().any(|(c, _)| c == &v1_parsed));
         assert!(decoded.blocks.iter().any(|(c, _)| c == &v2_parsed));
 
@@ -425,8 +425,8 @@ fn list_record_versions_tracks_edits_tombstones_pagination_and_validation() {
         assert_eq!(priv_anon.status, StatusCode::NOT_FOUND);
 
         // Empty version history returns 404 directly (no read-time synthesis).
-        h.meta.with_repo_state_mut(&repo_did, |s| {
-            s.record_versions.clear();
+        h.meta.with_repo_session(&repo_did, |s| {
+            s.exec("DELETE FROM record_versions", &[]).unwrap();
         });
         let empty_resp = h
             .service
@@ -446,8 +446,9 @@ fn ticket_create_retries_on_concurrent_invalid_swap_without_masking_explicit_swa
 
     use bytes::Bytes;
     use prusik_ports::{PortError, SocialIndexEntry, StoredRecord};
-    use prusik_social::{TICKET_COLLECTION, ticket_collection};
     use prusik_types::RecordBody;
+
+    use crate::social::{TICKET_COLLECTION, ticket_collection};
 
     block_on(async {
         let (h, fault_meta) = Harness::with_fault_meta(|_| {});
@@ -471,28 +472,22 @@ fn ticket_create_retries_on_concurrent_invalid_swap_without_masking_explicit_swa
             // rkey right before our commit lands.
             let body = RecordBody::from_cbor(&format!("racer-{}", write.rkey)).unwrap();
             let cid = body.cid();
-            let key = (ticket_collection(), write.rkey.clone());
-            inner.with_repo_state_mut(repo, |s| {
-                s.records.insert(
-                    key.clone(),
-                    StoredRecord {
-                        collection: ticket_collection(),
-                        rkey: write.rkey.clone(),
-                        cid,
-                        body: Bytes::from(body.into_bytes()),
-                    },
-                );
-                s.social.insert(
-                    key,
-                    SocialIndexEntry {
-                        collection: ticket_collection(),
-                        rkey: write.rkey.clone(),
-                        author: alice.clone(),
-                        parent: None,
-                        erased: false,
-                    },
-                );
-            });
+            inner.put_record(
+                repo,
+                &StoredRecord {
+                    collection: ticket_collection(),
+                    rkey: write.rkey.clone(),
+                    cid,
+                    body: Bytes::from(body.into_bytes()),
+                },
+                Some(&SocialIndexEntry {
+                    collection: ticket_collection(),
+                    rkey: write.rkey.clone(),
+                    author: alice.clone(),
+                    parent: None,
+                    erased: false,
+                }),
+            );
             Some(PortError::InvalidSwap {
                 uri: format!("at://{repo}/{TICKET_COLLECTION}/{}", write.rkey),
                 current_cid: cid,
@@ -587,7 +582,7 @@ fn ticket_create_retries_on_concurrent_invalid_swap_without_masking_explicit_swa
 
 #[test]
 fn private_social_write_and_blob_upload_check_blocklist_only_once() {
-    use prusik_social::TICKET_COLLECTION;
+    use crate::social::TICKET_COLLECTION;
 
     block_on(async {
         let h = Harness::new();

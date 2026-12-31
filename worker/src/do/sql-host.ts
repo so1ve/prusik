@@ -17,7 +17,7 @@ const EXPECTED_RPC_ERROR_CODES = new Set([
 ]);
 
 export interface SqlHost {
-  exec(sql: string, params: unknown[]): number;
+  exec(sql: string, params: unknown[]): void;
   queryRaw(sql: string, params: unknown[]): Uint8Array;
   execBatch(sql: string): void;
   transactionSync(cb: () => void): void;
@@ -29,6 +29,10 @@ export function nowUnixSecs(): number {
 
 export function nowUnixMicros(): number {
   return Date.now() * 1000;
+}
+
+export function isRpcErrorEnvelope(envelopeJson: string): boolean {
+  return envelopeJson.startsWith('{"err":');
 }
 
 function normalizeParams(params: unknown[]): unknown[] {
@@ -67,15 +71,10 @@ function encodeCursorRows(cursor: SqlStorageCursor<Record<string, SqlStorageValu
       if (v === null || v === undefined) {
         ensure(1);
         buf[off++] = 0;
-      } else if (typeof v === "number") {
+      } else if (typeof v === "number" || typeof v === "bigint") {
         ensure(9);
         buf[off++] = 1;
-        view.setBigInt64(off, BigInt(Math.trunc(v)), true);
-        off += 8;
-      } else if (typeof v === "bigint") {
-        ensure(9);
-        buf[off++] = 1;
-        view.setBigInt64(off, v, true);
+        view.setBigInt64(off, typeof v === "bigint" ? v : BigInt(Math.trunc(v)), true);
         off += 8;
       } else if (typeof v === "string") {
         const encoded = TEXT_ENCODER.encode(v);
@@ -85,16 +84,11 @@ function encodeCursorRows(cursor: SqlStorageCursor<Record<string, SqlStorageValu
         off += 4;
         buf.set(encoded, off);
         off += encoded.byteLength;
-      } else if (v instanceof ArrayBuffer) {
-        const bytes = new Uint8Array(v);
-        ensure(5 + bytes.byteLength);
-        buf[off++] = 3;
-        view.setUint32(off, bytes.byteLength, true);
-        off += 4;
-        buf.set(bytes, off);
-        off += bytes.byteLength;
-      } else if (ArrayBuffer.isView(v)) {
-        const bytes = new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+      } else if (v instanceof ArrayBuffer || ArrayBuffer.isView(v)) {
+        const bytes =
+          v instanceof ArrayBuffer
+            ? new Uint8Array(v)
+            : new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
         ensure(5 + bytes.byteLength);
         buf[off++] = 3;
         view.setUint32(off, bytes.byteLength, true);
@@ -121,7 +115,7 @@ export function createSqlHost(
 ): SqlHost {
   return {
     exec(sql, params) {
-      return storage.sql.exec(sql, ...normalizeParams(params)).rowsWritten;
+      storage.sql.exec(sql, ...normalizeParams(params));
     },
     queryRaw(sql, params) {
       return encodeCursorRows(storage.sql.exec(sql, ...normalizeParams(params)));
@@ -150,7 +144,7 @@ export function logUnexpectedRpcEnvelopeError(
   method: string,
   envelopeJson: string,
 ): void {
-  if (!envelopeJson.startsWith('{"err":')) {
+  if (!isRpcErrorEnvelope(envelopeJson)) {
     return;
   }
   let parsed: { err?: { code?: string; message?: string; limit?: number } };

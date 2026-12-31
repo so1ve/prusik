@@ -11,7 +11,7 @@ import {
   parseContentLength,
   readBoundedBody,
   readBoundedOrSpillStream,
-  type GitPackStreamFraming,
+  type GitPackSidebandFraming,
 } from "../src/lib/streams.js";
 import { R2ObjectStoreBridge, presignR2Url } from "../src/runtime/r2.js";
 import {
@@ -500,38 +500,55 @@ describe("Worker platform units", () => {
 
   it("createGitPackSidebandTransform frames v2/v1 streams across chunk boundaries without copying payload", async () => {
     const rawPack = incompressibleBytes(66_000, 0x5150);
+    const flushB64 = TEXT_ENCODER.encode("0000").toBase64();
 
     const cases: {
       label: string;
-      framing: GitPackStreamFraming;
+      framing: GitPackSidebandFraming;
       prefix: Uint8Array;
       maxChunk: number;
       minChunks: number;
     }[] = [
       {
         label: "v2_fetch plain",
-        framing: { protocol: "v2_fetch", sideband_all: false },
+        framing: {
+          prefix_b64: TEXT_ENCODER.encode("000dpackfile\n").toBase64(),
+          max_chunk_bytes: 65_515,
+          trailer_b64: flushB64,
+        },
         prefix: TEXT_ENCODER.encode("000dpackfile\n"),
         maxChunk: 65_515,
         minChunks: 2,
       },
       {
         label: "v2_fetch sideband_all",
-        framing: { protocol: "v2_fetch", sideband_all: true },
+        framing: {
+          prefix_b64: TEXT_ENCODER.encode("000e\x01packfile\n").toBase64(),
+          max_chunk_bytes: 65_515,
+          trailer_b64: flushB64,
+        },
         prefix: TEXT_ENCODER.encode("000e\x01packfile\n"),
         maxChunk: 65_515,
         minChunks: 2,
       },
       {
         label: "v1 sideband_64k",
-        framing: { protocol: "v1", sideband_64k: true },
+        framing: {
+          prefix_b64: TEXT_ENCODER.encode("0008NAK\n").toBase64(),
+          max_chunk_bytes: 65_515,
+          trailer_b64: flushB64,
+        },
         prefix: TEXT_ENCODER.encode("0008NAK\n"),
         maxChunk: 65_515,
         minChunks: 2,
       },
       {
         label: "v1 standard sideband",
-        framing: { protocol: "v1", sideband_64k: false },
+        framing: {
+          prefix_b64: TEXT_ENCODER.encode("0008NAK\n").toBase64(),
+          max_chunk_bytes: 995,
+          trailer_b64: flushB64,
+        },
         prefix: TEXT_ENCODER.encode("0008NAK\n"),
         maxChunk: 995,
         minChunks: Math.ceil(rawPack.byteLength / 995),

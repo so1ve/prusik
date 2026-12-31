@@ -2,10 +2,10 @@
 //! JavaScript bridge implementation over structural `wasm-bindgen` imports.
 
 use bytes::Bytes;
-use prusik_ports::{MaybeSend, PortError, portable_async_trait};
+use prusik_ports::{Clock, Entropy, MaybeSend, PortError, portable_async_trait};
 
 #[cfg(target_arch = "wasm32")]
-pub use self::js::JsHostBridge;
+pub use self::js::{JsHostBridge, format_js_error};
 
 /// Raw HTTP response returned by `HostBridge::http_fetch`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,46 +82,51 @@ pub trait HostBridge: MaybeSend + 'static {
     }
 }
 
-/// Returns wall-clock time in Unix microseconds using `js_sys::Date::now()` on
-/// `wasm32` or `std::time::SystemTime` on native test builds.
-pub fn platform_now_unix_micros() -> u64 {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let ms = js_sys::Date::now();
-        if ms.is_finite() && ms >= 0.0 {
-            (ms * 1000.0) as u64
-        } else {
-            0
+/// Shared wall-clock and CSPRNG implementation backed by `Date.now()` and
+/// `crypto.getRandomValues` on `wasm32`, or `SystemTime` / `RandomState` on
+/// native test builds.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PlatformRuntime;
+
+impl Clock for PlatformRuntime {
+    fn now_unix_micros(&self) -> u64 {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let ms = js_sys::Date::now();
+            if ms.is_finite() && ms >= 0.0 {
+                (ms * 1000.0) as u64
+            } else {
+                0
+            }
         }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_micros() as u64)
-            .unwrap_or(0)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_micros() as u64)
+                .unwrap_or(0)
+        }
     }
 }
 
-/// Fills `dest` with cryptographically random bytes via
-/// `globalThis.crypto.getRandomValues` (chunked at 64 KiB) on `wasm32`, or
-/// OS-seeded `RandomState` entropy on native test builds.
-pub fn platform_fill_random_bytes(dest: &mut [u8]) -> Result<(), PortError> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        js::fill_random_bytes(dest)
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        use std::collections::hash_map::RandomState;
-        use std::hash::{BuildHasher, Hasher};
-
-        for chunk in dest.chunks_mut(8) {
-            let word = RandomState::new().build_hasher().finish().to_ne_bytes();
-            chunk.copy_from_slice(&word[..chunk.len()]);
+impl Entropy for PlatformRuntime {
+    fn fill_bytes(&self, dest: &mut [u8]) -> Result<(), PortError> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            js::fill_random_bytes(dest)
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use std::collections::hash_map::RandomState;
+            use std::hash::{BuildHasher, Hasher};
 
-        Ok(())
+            for chunk in dest.chunks_mut(8) {
+                let word = RandomState::new().build_hasher().finish().to_ne_bytes();
+                chunk.copy_from_slice(&word[..chunk.len()]);
+            }
+
+            Ok(())
+        }
     }
 }
 
@@ -235,6 +240,32 @@ mod js {
 
         #[wasm_bindgen(js_namespace = ["globalThis", "crypto"], catch, js_name = "getRandomValues")]
         fn crypto_get_random_values(buf: &js_sys::Uint8Array) -> Result<JsValue, JsValue>;
+
+        #[wasm_bindgen(catch, js_name = "String")]
+        fn js_stringify(val: &JsValue) -> Result<String, JsValue>;
+    }
+
+    /// Formats an arbitrary thrown JavaScript value into a readable message.
+    pub fn format_js_error(val: &JsValue) -> String {
+        if let Some(err) = val.dyn_ref::<js_sys::Error>() {
+            let msg: String = err.message().into();
+            if !msg.is_empty() {
+                return msg;
+            }
+            return err.to_string().into();
+        }
+        if let Some(s) = val.as_string() {
+            return s;
+        }
+        if val.is_object()
+            && let Ok(msg) = js_sys::Reflect::get(val, &JsValue::from_str("message"))
+            && let Some(s) = msg.as_string()
+            && !s.is_empty()
+        {
+            return s;
+        }
+
+        js_stringify(val).unwrap_or_else(|_| format!("{val:?}"))
     }
 
     pub(super) fn fill_random_bytes(dest: &mut [u8]) -> Result<(), PortError> {
@@ -255,14 +286,8 @@ mod js {
         {
             return err;
         }
-        if let Some(err) = val.dyn_ref::<js_sys::Error>() {
-            return PortError::Internal(err.message().into());
-        }
-        if let Some(s) = val.as_string() {
-            return PortError::Internal(s);
-        }
 
-        PortError::Internal(format!("{val:?}"))
+        PortError::Internal(format_js_error(val))
     }
 
     async fn await_js(result: Result<JsValue, JsValue>) -> Result<JsValue, PortError> {

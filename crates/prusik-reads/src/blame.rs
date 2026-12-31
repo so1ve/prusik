@@ -3,15 +3,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bytes::Bytes;
 use gix_imara_diff::{Algorithm, Diff, InternedInput};
-use prusik_types::{ObjectKind, Oid, RepoPath};
+use prusik_ports::PortError;
+use prusik_types::{Oid, RepoPath};
 
-use crate::error::ReadsError;
-use crate::history::{BudgetTracker, CommitLite, CommitTimeQueue, HistoryCache};
-use crate::objects::EntryKind;
-use crate::wire::{
-    BlameAuthorOut, BlameCommitOut, BlameOut, BlameRunOut, GetBlameParams, fold_subject,
+use crate::GitReadEngine;
+use crate::cache::{
+    BudgetTracker, CommitLite, CommitTimeQueue, HistoryCache, dedup_oids, validate_blob_batch,
 };
-use crate::{GitReadEngine, dedup_oids};
+use crate::error::ReadsError;
+use crate::http_util::fold_subject;
+use crate::wire::{BlameAuthorOut, BlameCommitOut, BlameOut, BlameRunOut, GetBlameParams};
 
 #[derive(Debug, Clone, Copy)]
 struct Span {
@@ -167,6 +168,10 @@ impl BlameTraceCtx {
     }
 }
 
+fn blame_too_large(limit: u64) -> ReadsError {
+    ReadsError::BlameTooLarge(format!("blob exceeds blame limit {limit}"))
+}
+
 fn kept_lines(parent: &[u8], suspect: &[u8]) -> Vec<Kept> {
     let input = InternedInput::new(parent, suspect);
     let mut diff = Diff::compute(Algorithm::Myers, &input);
@@ -306,7 +311,10 @@ impl GitReadEngine {
             .filter(|e| e.kind.is_blob_or_link())
             .ok_or(ReadsError::FileNotFound)?;
 
-        let initial_bytes = self.read_blame_blob(entry.oid).await?;
+        let initial_bytes = self
+            .read_blob(entry.oid, self.budgets.max_blame_bytes, blame_too_large)
+            .await
+            .map_err(|err| err.map_domain_miss(|| ReadsError::FileNotFound))?;
         let line_total = count_lines(&initial_bytes);
         if line_total == 0 {
             return Ok(BlameOut {
@@ -392,18 +400,6 @@ impl GitReadEngine {
         })
     }
 
-    async fn read_blame_blob(&self, oid: Oid) -> Result<Bytes, ReadsError> {
-        let cap = self.budgets.max_blame_bytes;
-        match self.objects.read(&oid, cap).await {
-            Ok(Some((ObjectKind::Blob, bytes))) => Ok(bytes),
-            Ok(_) => Err(ReadsError::FileNotFound),
-            Err(prusik_ports::PortError::TooLarge { limit }) => Err(ReadsError::BlameTooLarge(
-                format!("blob exceeds blame limit {limit}"),
-            )),
-            Err(err) => Err(ReadsError::Port(err)),
-        }
-    }
-
     async fn read_blame_blobs_batch(
         &self,
         oids: &[Oid],
@@ -412,28 +408,18 @@ impl GitReadEngine {
             return Ok(HashMap::new());
         }
         let unique = dedup_oids(oids);
-        let cap = self.budgets.max_blame_bytes;
-        let raw = match self.objects.read_batch(&unique, cap).await {
+        let raw = match self
+            .objects
+            .read_batch(&unique, self.budgets.max_blame_bytes)
+            .await
+        {
             Ok(map) => map,
-            Err(prusik_ports::PortError::TooLarge { limit }) => {
-                return Err(ReadsError::BlameTooLarge(format!(
-                    "blob exceeds blame limit {limit}"
-                )));
-            }
+            Err(PortError::TooLarge { limit }) => return Err(blame_too_large(limit)),
             Err(err) => return Err(ReadsError::Port(err)),
         };
 
-        let mut out = HashMap::with_capacity(unique.len());
-        for oid in unique {
-            match raw.get(&oid) {
-                Some((ObjectKind::Blob, bytes)) => {
-                    out.insert(oid, bytes.clone());
-                }
-                _ => return Err(ReadsError::FileNotFound),
-            }
-        }
-
-        Ok(out)
+        validate_blob_batch(&unique, &raw)
+            .map_err(|err| err.map_domain_miss(|| ReadsError::FileNotFound))
     }
 
     async fn file_blob_at(
@@ -448,9 +434,8 @@ impl GitReadEngine {
         let tree = cache.load_tree(self, dir_oid).await?;
 
         Ok(tree
-            .entries
-            .iter()
-            .find(|entry| entry.name == file_name && entry.kind.is_blob_or_link())
+            .find_entry(file_name)
+            .filter(|entry| entry.kind.is_blob_or_link())
             .map(|entry| entry.oid))
     }
 
@@ -469,10 +454,7 @@ impl GitReadEngine {
         for entry in &tree.entries {
             if entry.oid == suspect_oid
                 && entry.name != exclude_name
-                && matches!(
-                    entry.kind,
-                    EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link
-                )
+                && entry.kind.is_blob_or_link()
             {
                 let full = match dir {
                     Some(d) => format!("{}/{}", d.as_str(), entry.name),
@@ -542,18 +524,15 @@ impl GitReadEngine {
         queue: &mut BlameQueue,
         ctx: &mut BlameTraceCtx,
     ) -> Result<(), ReadsError> {
-        let lite = ctx.cache.commit_lite(self, step.commit).await?;
-        ctx.cache.ensure_commits(self, &lite.parents).await?;
-        if ctx.cache.needs_step_trees(&lite) {
-            ctx.cache
-                .prefetch_frontier_trees(
-                    self,
-                    step.commit,
-                    queue.iter_commits(),
-                    ctx.budget.remaining_steps().saturating_add(1),
-                )
-                .await;
-        }
+        let lite = ctx
+            .cache
+            .prepare_commit_step(
+                self,
+                step.commit,
+                queue.iter_commits(),
+                ctx.budget.remaining_steps(),
+            )
+            .await?;
         let Some(suspect_blob) = self
             .file_blob_at(&mut ctx.cache, lite.tree, target_path.file_name)
             .await?

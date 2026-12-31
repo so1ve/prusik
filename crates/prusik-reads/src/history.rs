@@ -1,73 +1,15 @@
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
-use std::sync::Arc;
 
-use prusik_ports::{Clock, CommitGraphQuery};
-use prusik_types::{ObjectKind, Oid, RepoPath};
+use prusik_ports::CommitGraphQuery;
+use prusik_types::{Oid, RepoPath};
 
+use crate::cache::{BudgetTracker, CommitLite, CommitTimeQueue, HistoryCache};
 use crate::error::ReadsError;
-use crate::objects::{Commit, Tree, TreeEntry, parse_commit, parse_tree};
-use crate::wire::{
-    CommitOut, ListCommitsOut, ListCommitsParams, TreeEntryOut, TreeOut, TreeParams, clamp_limit,
-};
-use crate::{DEFAULT_PAGE, GitReadEngine, MAX_PAGE, TreeCache, dedup_oids};
-
-const TREE_PREFETCH_BATCH: usize = 64;
-
-/// Portable step-count and optional wall-clock budget tracker (safe on
-/// `wasm32-unknown-unknown`).
-#[derive(Clone)]
-pub struct BudgetTracker {
-    clock: Option<Arc<dyn Clock>>,
-    deadline_micros: Option<u64>,
-    steps: usize,
-    max_steps: usize,
-}
-
-impl BudgetTracker {
-    pub fn new(
-        clock: Option<Arc<dyn Clock>>,
-        timeout_micros: Option<u64>,
-        max_steps: usize,
-    ) -> Self {
-        let deadline_micros = match (&clock, timeout_micros) {
-            (Some(clock), Some(timeout)) => Some(clock.now_unix_micros().saturating_add(timeout)),
-            _ => None,
-        };
-        Self {
-            clock,
-            deadline_micros,
-            steps: 0,
-            max_steps,
-        }
-    }
-
-    pub fn is_timed_out(&self) -> bool {
-        if let (Some(clock), Some(deadline)) = (&self.clock, self.deadline_micros)
-            && clock.now_unix_micros() >= deadline
-        {
-            return true;
-        }
-        false
-    }
-
-    pub fn is_exhausted(&self) -> bool {
-        self.steps >= self.max_steps || self.is_timed_out()
-    }
-
-    pub fn tick(&mut self) -> bool {
-        if self.is_exhausted() {
-            return false;
-        }
-        self.steps += 1;
-        true
-    }
-
-    pub fn remaining_steps(&self) -> usize {
-        self.max_steps.saturating_sub(self.steps)
-    }
-}
+use crate::http_util::clamp_limit;
+use crate::objects::TreeEntry;
+use crate::wire::{CommitOut, ListCommitsOut, ListCommitsParams};
+use crate::{DEFAULT_PAGE, GitReadEngine, MAX_PAGE};
 
 /// Resumable cursor for path-filtered commit history
 /// (`<start_oid>.<visits>.<last_oid>`).
@@ -111,531 +53,6 @@ impl fmt::Display for Bookmark {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}.{}", self.start, self.visits, self.last)
     }
-}
-
-/// Compact bitset over tracked directory entry indices.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct EntryBitSet {
-    words: Vec<u64>,
-    len: usize,
-}
-
-impl EntryBitSet {
-    fn all(len: usize) -> Self {
-        let word_count = len.div_ceil(64);
-        let mut words = vec![u64::MAX; word_count];
-        let rem = len % 64;
-        if rem != 0
-            && let Some(last) = words.last_mut()
-        {
-            *last = (1u64 << rem) - 1;
-        }
-        Self { words, len }
-    }
-
-    fn none(len: usize) -> Self {
-        Self {
-            words: vec![0; len.div_ceil(64)],
-            len,
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.words.iter().all(|&w| w == 0)
-    }
-
-    fn insert(&mut self, idx: usize) {
-        self.words[idx / 64] |= 1u64 << (idx % 64);
-    }
-
-    fn union_with(&mut self, other: &Self) {
-        for (a, &b) in self.words.iter_mut().zip(&other.words) {
-            *a |= b;
-        }
-    }
-
-    fn difference_with(&mut self, other: &Self) {
-        for (a, &b) in self.words.iter_mut().zip(&other.words) {
-            *a &= !b;
-        }
-    }
-
-    fn split_off(&mut self, mask: &Self) -> Self {
-        let mut taken = vec![0u64; self.words.len()];
-        for ((slot, &m), out) in self.words.iter_mut().zip(&mask.words).zip(&mut taken) {
-            *out = *slot & m;
-            *slot &= !m;
-        }
-        Self {
-            words: taken,
-            len: self.len,
-        }
-    }
-
-    fn ones(&self) -> impl Iterator<Item = usize> + '_ {
-        self.words.iter().enumerate().flat_map(|(wi, &word)| {
-            let base = wi * 64;
-            let mut w = word;
-            std::iter::from_fn(move || {
-                if w == 0 {
-                    return None;
-                }
-                let tz = w.trailing_zeros() as usize;
-                w &= w - 1;
-                Some(base + tz)
-            })
-        })
-    }
-}
-
-/// Priority queue yielding commit OIDs in newest-first `committer_time` order,
-/// breaking ties by earliest insertion order (`arrival ASC`).
-#[derive(Default)]
-pub struct CommitTimeQueue {
-    heap: BinaryHeap<(i64, Reverse<u64>, Oid)>,
-    arrival: u64,
-}
-
-impl CommitTimeQueue {
-    pub fn push(&mut self, oid: Oid, committer_time: i64) {
-        self.arrival += 1;
-        self.heap.push((committer_time, Reverse(self.arrival), oid));
-    }
-
-    pub fn pop(&mut self) -> Option<Oid> {
-        self.heap.pop().map(|(_, _, oid)| oid)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.heap.is_empty()
-    }
-
-    pub fn iter_oids(&self) -> impl Iterator<Item = Oid> + '_ {
-        self.heap.iter().map(|&(_, _, oid)| oid)
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct CommitLite {
-    pub tree: Oid,
-    pub parents: Vec<Oid>,
-    pub committer_time: i64,
-}
-
-#[derive(Default)]
-pub struct HistoryCache {
-    commits: HashMap<Oid, CommitLite>,
-    trees: TreeCache,
-    dir: Option<RepoPath>,
-    dir_resolutions: HashMap<Oid, Option<Oid>>,
-    max_entries: usize,
-    prefetch_limit: usize,
-}
-
-impl HistoryCache {
-    pub fn new(max_entries: usize) -> Self {
-        let max_entries = max_entries.max(64);
-        Self {
-            commits: HashMap::new(),
-            trees: TreeCache::new(max_entries),
-            dir: None,
-            dir_resolutions: HashMap::new(),
-            max_entries,
-            prefetch_limit: max_entries.min(512),
-        }
-    }
-
-    pub fn with_prefetch_limit(mut self, limit: usize) -> Self {
-        self.prefetch_limit = limit.clamp(1, self.max_entries);
-        self
-    }
-
-    pub fn with_dir(mut self, dir: Option<RepoPath>) -> Self {
-        self.dir = dir;
-        self
-    }
-
-    /// Updates the tracked directory for [`Self::resolve_dir`], invalidating
-    /// cached directory resolutions whenever `dir` changes.
-    pub fn set_dir(&mut self, dir: Option<RepoPath>) {
-        if self.dir != dir {
-            self.dir = dir;
-            self.dir_resolutions.clear();
-        }
-    }
-
-    pub async fn prefetch_commits(
-        &mut self,
-        engine: &GitReadEngine,
-        starts: &[Oid],
-        stop_at: &[Oid],
-        limit: usize,
-    ) -> Result<(), ReadsError> {
-        if starts.is_empty() || limit == 0 {
-            return Ok(());
-        }
-        let missing: Vec<Oid> = dedup_oids(
-            &starts
-                .iter()
-                .copied()
-                .filter(|oid| !self.commits.contains_key(oid))
-                .collect::<Vec<_>>(),
-        );
-        if missing.is_empty() {
-            return Ok(());
-        }
-        let batch_limit = limit.min(self.max_entries);
-        let rows = engine
-            .meta
-            .prefetch_commit_graph(&engine.repo, &missing, stop_at, batch_limit)
-            .await?;
-        if !rows.is_empty() {
-            if self.commits.len().saturating_add(rows.len()) > self.max_entries {
-                self.commits.clear();
-            }
-            for row in rows {
-                self.commits.insert(
-                    row.oid,
-                    CommitLite {
-                        tree: row.tree_oid,
-                        parents: row.parents,
-                        committer_time: row.committer_time,
-                    },
-                );
-            }
-        }
-
-        Ok(())
-    }
-
-    pub async fn ensure_commits(
-        &mut self,
-        engine: &GitReadEngine,
-        oids: &[Oid],
-    ) -> Result<(), ReadsError> {
-        let missing: Vec<Oid> = dedup_oids(
-            &oids
-                .iter()
-                .copied()
-                .filter(|oid| !self.commits.contains_key(oid))
-                .collect::<Vec<_>>(),
-        );
-        if missing.is_empty() {
-            return Ok(());
-        }
-        self.prefetch_commits(engine, &missing, &[], self.prefetch_limit)
-            .await?;
-
-        let still_missing: Vec<Oid> = missing
-            .into_iter()
-            .filter(|oid| !self.commits.contains_key(oid))
-            .collect();
-        if !still_missing.is_empty() {
-            let loaded = engine.load_commits_batch(&still_missing).await?;
-            if self.commits.len().saturating_add(loaded.len()) > self.max_entries {
-                self.commits.clear();
-            }
-            for commit in loaded {
-                self.commits.insert(
-                    commit.id,
-                    CommitLite {
-                        tree: commit.tree,
-                        parents: commit.parents,
-                        committer_time: commit.committer.time.get(),
-                    },
-                );
-            }
-        }
-
-        Ok(())
-    }
-
-    pub async fn commit_lite(
-        &mut self,
-        engine: &GitReadEngine,
-        oid: Oid,
-    ) -> Result<CommitLite, ReadsError> {
-        if let Some(cached) = self.commits.get(&oid) {
-            return Ok(cached.clone());
-        }
-        self.ensure_commits(engine, &[oid]).await?;
-
-        self.commits
-            .get(&oid)
-            .cloned()
-            .ok_or(ReadsError::ObjectNotFound(oid))
-    }
-
-    pub async fn ensure_trees(
-        &mut self,
-        engine: &GitReadEngine,
-        oids: &[Oid],
-    ) -> Result<(), ReadsError> {
-        self.trees.preload(engine, oids, None).await
-    }
-
-    pub fn cached_tree(&self, oid: &Oid) -> Option<&Tree> {
-        self.trees.get(oid)
-    }
-
-    pub async fn load_tree(
-        &mut self,
-        engine: &GitReadEngine,
-        oid: Oid,
-    ) -> Result<&Tree, ReadsError> {
-        self.trees.load(engine, oid).await
-    }
-
-    pub async fn resolve_dir(
-        &mut self,
-        engine: &GitReadEngine,
-        root: Oid,
-    ) -> Result<Option<Oid>, ReadsError> {
-        let Some(dir) = self.dir.clone() else {
-            return Ok(Some(root));
-        };
-        if let Some(&cached) = self.dir_resolutions.get(&root) {
-            return Ok(cached);
-        }
-        let mut current = root;
-        let mut resolved = Some(root);
-        for component in dir.components() {
-            let tree = self.trees.load(engine, current).await?;
-            let next = tree
-                .entries
-                .iter()
-                .find(|entry| entry.name == component && entry.kind.is_tree())
-                .map(|entry| entry.oid);
-            match next {
-                Some(subtree) => {
-                    current = subtree;
-                    resolved = Some(subtree);
-                }
-                None => {
-                    resolved = None;
-                    break;
-                }
-            }
-        }
-        if self.dir_resolutions.len() >= self.max_entries {
-            self.dir_resolutions.clear();
-        }
-        self.dir_resolutions.insert(root, resolved);
-
-        Ok(resolved)
-    }
-
-    fn needs_dir_tree(&self, root: Oid) -> bool {
-        match self.dir {
-            None => !self.trees.contains(&root),
-            Some(_) => match self.dir_resolutions.get(&root) {
-                None => true,
-                Some(Some(dir_oid)) => !self.trees.contains(dir_oid),
-                Some(None) => false,
-            },
-        }
-    }
-
-    pub fn needs_step_trees(&self, lite: &CommitLite) -> bool {
-        self.needs_dir_tree(lite.tree)
-            || lite.parents.iter().any(|parent| {
-                self.commits
-                    .get(parent)
-                    .is_some_and(|p| self.needs_dir_tree(p.tree))
-            })
-    }
-
-    /// Best-effort batch tree prefetcher for the upcoming commit frontier.
-    ///
-    /// Walks already-cached commits in newest-first `committer_time` order
-    /// starting at `current` and `queued`, then loads their uncached root trees
-    /// and every directory level down to `self.dir` in batched `read_batch`
-    /// calls so subsequent `resolve_dir` / `load_tree` calls hit memory
-    /// instead of issuing serial 1-tree R2 RTTs.
-    ///
-    /// Errors on speculative future trees are intentionally ignored here so
-    /// unvisited commits never fail a request early; any real error on a
-    /// visited commit is surfaced by the normal `resolve_dir` / `load_tree`
-    /// path.
-    pub async fn prefetch_frontier_trees(
-        &mut self,
-        engine: &GitReadEngine,
-        current: Oid,
-        queued: impl IntoIterator<Item = Oid>,
-        max_commits: usize,
-    ) {
-        let dir_depth = self
-            .dir
-            .as_ref()
-            .map(|d| d.components().count())
-            .unwrap_or(0);
-        let cache_safe_batch =
-            (self.max_entries / (dir_depth + 2).max(2)).clamp(1, TREE_PREFETCH_BATCH);
-        let commit_limit = max_commits.clamp(1, cache_safe_batch);
-
-        let mut heap: BinaryHeap<(i64, Oid)> = BinaryHeap::new();
-        let mut visited: HashSet<Oid> = HashSet::new();
-        for oid in std::iter::once(current).chain(queued) {
-            if visited.insert(oid)
-                && let Some(lite) = self.commits.get(&oid)
-            {
-                heap.push((lite.committer_time, oid));
-            }
-        }
-
-        let mut root_trees: Vec<Oid> = Vec::with_capacity(cache_safe_batch);
-        let mut seen_trees: HashSet<Oid> = HashSet::with_capacity(cache_safe_batch);
-        let mut expanded = 0usize;
-
-        while expanded < commit_limit && root_trees.len() < cache_safe_batch {
-            let Some((_, oid)) = heap.pop() else {
-                break;
-            };
-            let Some(lite) = self.commits.get(&oid) else {
-                continue;
-            };
-            expanded += 1;
-            if self.needs_dir_tree(lite.tree) && seen_trees.insert(lite.tree) {
-                root_trees.push(lite.tree);
-            }
-            for &parent in &lite.parents {
-                if let Some(parent_lite) = self.commits.get(&parent) {
-                    if root_trees.len() < cache_safe_batch
-                        && self.needs_dir_tree(parent_lite.tree)
-                        && seen_trees.insert(parent_lite.tree)
-                    {
-                        root_trees.push(parent_lite.tree);
-                    }
-                    if visited.insert(parent) {
-                        heap.push((parent_lite.committer_time, parent));
-                    }
-                }
-            }
-        }
-
-        if root_trees.is_empty() {
-            return;
-        }
-
-        self.prefetch_dir_trees(engine, &root_trees).await;
-    }
-
-    async fn prefetch_dir_trees(&mut self, engine: &GitReadEngine, root_trees: &[Oid]) {
-        let Some(dir) = self.dir.clone() else {
-            self.prefetch_trees_best_effort(engine, root_trees).await;
-            return;
-        };
-
-        let mut in_flight: Vec<(Oid, Oid)> = Vec::with_capacity(root_trees.len());
-        let mut leaf_trees: Vec<Oid> = Vec::new();
-        for &root in root_trees {
-            match self.dir_resolutions.get(&root) {
-                Some(&Some(leaf)) => {
-                    if !self.trees.contains(&leaf) {
-                        leaf_trees.push(leaf);
-                    }
-                }
-                Some(None) => {}
-                None => in_flight.push((root, root)),
-            }
-        }
-
-        let mut newly_resolved: Vec<(Oid, Option<Oid>)> = Vec::with_capacity(in_flight.len());
-        for component in dir.components() {
-            if in_flight.is_empty() {
-                break;
-            }
-            let level_oids: Vec<Oid> = in_flight.iter().map(|&(_, cur)| cur).collect();
-            self.prefetch_trees_best_effort(engine, &level_oids).await;
-
-            let mut next_in_flight = Vec::with_capacity(in_flight.len());
-            for (root, cur) in in_flight {
-                let Some(tree) = self.trees.get(&cur) else {
-                    continue;
-                };
-                let next = tree
-                    .entries
-                    .iter()
-                    .find(|entry| entry.name == component && entry.kind.is_tree())
-                    .map(|entry| entry.oid);
-                match next {
-                    Some(subtree) => next_in_flight.push((root, subtree)),
-                    None => newly_resolved.push((root, None)),
-                }
-            }
-            in_flight = next_in_flight;
-        }
-
-        for (root, leaf) in in_flight {
-            newly_resolved.push((root, Some(leaf)));
-            leaf_trees.push(leaf);
-        }
-
-        if !newly_resolved.is_empty() {
-            if self
-                .dir_resolutions
-                .len()
-                .saturating_add(newly_resolved.len())
-                > self.max_entries
-            {
-                self.dir_resolutions.clear();
-            }
-            self.dir_resolutions.extend(newly_resolved);
-        }
-
-        if !leaf_trees.is_empty() {
-            self.prefetch_trees_best_effort(engine, &leaf_trees).await;
-        }
-    }
-
-    async fn prefetch_trees_best_effort(&mut self, engine: &GitReadEngine, oids: &[Oid]) {
-        let missing: Vec<Oid> = dedup_oids(
-            &oids
-                .iter()
-                .copied()
-                .filter(|oid| !self.trees.contains(oid))
-                .collect::<Vec<_>>(),
-        );
-        if missing.is_empty() {
-            return;
-        }
-
-        let mut to_read = Vec::with_capacity(missing.len());
-        let mut parsed = Vec::with_capacity(missing.len());
-        for oid in missing {
-            if oid == oid.format().empty_tree() {
-                parsed.push((
-                    oid,
-                    Tree {
-                        entries: Vec::new(),
-                    },
-                ));
-            } else {
-                to_read.push(oid);
-            }
-        }
-
-        if !to_read.is_empty()
-            && let Ok(mut raw) = engine
-                .objects
-                .read_batch(&to_read, crate::MAX_METADATA_OBJECT_BYTES)
-                .await
-        {
-            for oid in to_read {
-                if let Some((ObjectKind::Tree, bytes)) = raw.remove(&oid)
-                    && let Ok(tree) = parse_tree(oid, &bytes)
-                {
-                    parsed.push((oid, tree));
-                }
-            }
-        }
-
-        self.trees.insert_batch(parsed);
-    }
-}
-
-fn find_entry_in_tree<'a>(tree: &'a Tree, name: &str) -> Option<&'a TreeEntry> {
-    tree.entries.iter().find(|entry| entry.name == name)
 }
 
 fn stale_cursor_err() -> ReadsError {
@@ -703,18 +120,10 @@ impl<'a> PathLogWalker<'a> {
         self.bookmark.visits += 1;
         self.bookmark.last = commit_oid;
 
-        let lite = self.cache.commit_lite(engine, commit_oid).await?;
-        self.cache.ensure_commits(engine, &lite.parents).await?;
-        if self.cache.needs_step_trees(&lite) {
-            self.cache
-                .prefetch_frontier_trees(
-                    engine,
-                    commit_oid,
-                    self.queue.iter_oids(),
-                    remaining_steps.saturating_add(1),
-                )
-                .await;
-        }
+        let lite = self
+            .cache
+            .prepare_commit_step(engine, commit_oid, self.queue.iter_oids(), remaining_steps)
+            .await?;
         let touched = self.enqueue_path_parents(engine, &lite).await?;
         if touched {
             for &parent in &lite.parents {
@@ -732,7 +141,7 @@ impl<'a> PathLogWalker<'a> {
         dir_oid.and_then(|oid| {
             self.cache
                 .cached_tree(&oid)
-                .and_then(|tree| find_entry_in_tree(tree, self.entry_name))
+                .and_then(|tree| tree.find_entry(self.entry_name))
                 .cloned()
         })
     }
@@ -788,7 +197,7 @@ impl<'a> PathLogWalker<'a> {
             let present = match here_dir {
                 Some(tree_oid) => {
                     let tree = self.cache.load_tree(engine, tree_oid).await?;
-                    find_entry_in_tree(tree, self.entry_name).is_some()
+                    tree.find_entry(self.entry_name).is_some()
                 }
                 None => false,
             };
@@ -821,232 +230,6 @@ impl<'a> PathLogWalker<'a> {
 }
 
 impl GitReadEngine {
-    /// Lists directory entries at `(ref, path)` with modes, blob sizes, and
-    /// budgeted `lastCommit` attribution for each entry and for the directory
-    /// itself (`org.tangled.git.getTree`).
-    pub async fn get_tree(&self, params: TreeParams) -> Result<TreeOut, ReadsError> {
-        let commit = self.resolve_commit(params.refspec.as_deref()).await?;
-        let dir_path = match params.path.as_deref() {
-            None | Some("") => None,
-            Some(raw) => Some(RepoPath::new(raw).map_err(|_| ReadsError::PathNotFound)?),
-        };
-
-        let entries = self
-            .tree_entries_at(commit, dir_path.as_ref())
-            .await?
-            .ok_or(ReadsError::PathNotFound)?;
-
-        let names: Vec<String> = entries.iter().map(|entry| entry.name.clone()).collect();
-        let attributed = match self.last_commits(commit, dir_path.as_ref(), &names).await {
-            Ok(map) => map,
-            Err(err) if err.is_domain_miss() => HashMap::new(),
-            Err(err) => return Err(err),
-        };
-
-        let unique_cids = dedup_oids(&attributed.values().copied().collect::<Vec<_>>());
-        let mut decoded_commits: HashMap<Oid, Commit> = HashMap::new();
-        if !unique_cids.is_empty() {
-            let raw_commits = self
-                .objects
-                .read_batch(&unique_cids, crate::MAX_METADATA_OBJECT_BYTES)
-                .await?;
-            for cid in unique_cids {
-                if let Some((ObjectKind::Commit, bytes)) = raw_commits.get(&cid) {
-                    decoded_commits.insert(cid, parse_commit(cid, bytes)?);
-                }
-            }
-        }
-
-        let tree_entries: Vec<TreeEntryOut> = entries
-            .into_iter()
-            .map(|entry| {
-                let last_commit = attributed
-                    .get(&entry.name)
-                    .and_then(|cid| decoded_commits.get(cid))
-                    .map(CommitOut::of);
-                TreeEntryOut {
-                    name: entry.name,
-                    mode: entry.kind.mode_octal().to_string(),
-                    size: i64::try_from(entry.size).unwrap_or(i64::MAX),
-                    last_commit,
-                }
-            })
-            .collect();
-
-        let newest = attributed
-            .values()
-            .filter_map(|cid| decoded_commits.get(cid))
-            .max_by_key(|c| (c.author.time, c.id))
-            .map(CommitOut::of);
-
-        Ok(TreeOut {
-            entries: tree_entries,
-            last_commit: newest,
-        })
-    }
-
-    /// Computes the most recent commit that touched each entry in `names`
-    /// within `dir`, bounded by `max_tree_last_commit_steps` and
-    /// `tree_last_commit_timeout_micros`.
-    ///
-    /// Returns partial attribution cleanly if the budget is exhausted (never
-    /// hangs).
-    pub(crate) async fn last_commits(
-        &self,
-        start: Oid,
-        dir: Option<&RepoPath>,
-        names: &[String],
-    ) -> Result<HashMap<String, Oid>, ReadsError> {
-        if names.is_empty() {
-            return Ok(HashMap::new());
-        }
-
-        let mut sorted: Vec<&str> = names.iter().map(String::as_str).collect();
-        sorted.sort_unstable();
-        sorted.dedup();
-
-        let mut budget = BudgetTracker::new(
-            self.clock.clone(),
-            self.budgets.tree_last_commit_timeout_micros,
-            self.budgets.max_tree_last_commit_steps,
-        );
-        let prefetch_limit = self
-            .budgets
-            .max_tree_last_commit_steps
-            .min(self.budgets.max_object_cache_entries);
-        let mut cache = HistoryCache::new(self.budgets.max_object_cache_entries)
-            .with_prefetch_limit(prefetch_limit)
-            .with_dir(dir.cloned());
-        cache
-            .prefetch_commits(self, &[start], &[], prefetch_limit)
-            .await?;
-
-        let mut remaining = EntryBitSet::all(sorted.len());
-        let mut pending: HashMap<Oid, EntryBitSet> = HashMap::new();
-        let mut queue = CommitTimeQueue::default();
-
-        let start_lite = cache.commit_lite(self, start).await?;
-        queue.push(start, start_lite.committer_time);
-        pending.insert(start, remaining.clone());
-
-        let mut attributed: HashMap<String, Oid> = HashMap::new();
-
-        while !remaining.is_empty() {
-            let Some(commit_oid) = queue.pop() else {
-                break;
-            };
-            if !budget.tick() {
-                break;
-            }
-            let Some(mut open) = pending.remove(&commit_oid) else {
-                continue;
-            };
-            open = open.split_off(&remaining);
-            if open.is_empty() {
-                continue;
-            }
-
-            let lite = cache.commit_lite(self, commit_oid).await?;
-            cache.ensure_commits(self, &lite.parents).await?;
-            if cache.needs_step_trees(&lite) {
-                cache
-                    .prefetch_frontier_trees(
-                        self,
-                        commit_oid,
-                        queue.iter_oids(),
-                        budget.remaining_steps().saturating_add(1),
-                    )
-                    .await;
-            }
-            let here_dir = cache.resolve_dir(self, lite.tree).await?;
-
-            if lite.parents.is_empty() {
-                // Root commit: every open entry present in this directory
-                // belongs to this commit.
-                if let Some(here_tree_oid) = here_dir {
-                    let here_tree = cache.load_tree(self, here_tree_oid).await?;
-                    let mut found = EntryBitSet::none(sorted.len());
-                    for idx in open.ones() {
-                        if find_entry_in_tree(here_tree, sorted[idx]).is_some() {
-                            found.insert(idx);
-                            attributed.insert(sorted[idx].to_string(), commit_oid);
-                        }
-                    }
-                    remaining.difference_with(&found);
-                }
-                continue;
-            }
-
-            let mut unresolved = open;
-            for &parent_oid in &lite.parents {
-                if unresolved.is_empty() {
-                    break;
-                }
-                let parent_lite = cache.commit_lite(self, parent_oid).await?;
-                let same = if parent_lite.tree == lite.tree {
-                    unresolved.clone()
-                } else {
-                    let there_dir = cache.resolve_dir(self, parent_lite.tree).await?;
-                    if here_dir == there_dir {
-                        unresolved.clone()
-                    } else {
-                        self.same_entries(&mut cache, here_dir, there_dir, &sorted, &unresolved)
-                            .await?
-                    }
-                };
-                let passed = unresolved.split_off(&same);
-                if !passed.is_empty() {
-                    if let Some(existing) = pending.get_mut(&parent_oid) {
-                        existing.union_with(&passed);
-                    } else {
-                        queue.push(parent_oid, parent_lite.committer_time);
-                        pending.insert(parent_oid, passed);
-                    }
-                }
-            }
-
-            if !unresolved.is_empty() {
-                for idx in unresolved.ones() {
-                    attributed.insert(sorted[idx].to_string(), commit_oid);
-                }
-                remaining.difference_with(&unresolved);
-            }
-        }
-
-        Ok(attributed)
-    }
-
-    async fn same_entries(
-        &self,
-        cache: &mut HistoryCache,
-        here_dir: Option<Oid>,
-        there_dir: Option<Oid>,
-        tracked: &[&str],
-        unresolved: &EntryBitSet,
-    ) -> Result<EntryBitSet, ReadsError> {
-        let mut to_load = Vec::with_capacity(2);
-        if let Some(oid) = here_dir {
-            to_load.push(oid);
-        }
-        if let Some(oid) = there_dir {
-            to_load.push(oid);
-        }
-        cache.ensure_trees(self, &to_load).await?;
-        let here_tree = here_dir.and_then(|oid| cache.cached_tree(&oid));
-        let there_tree = there_dir.and_then(|oid| cache.cached_tree(&oid));
-        let mut same = EntryBitSet::none(tracked.len());
-        for idx in unresolved.ones() {
-            let name = tracked[idx];
-            let a = here_tree.and_then(|t| find_entry_in_tree(t, name));
-            let b = there_tree.and_then(|t| find_entry_in_tree(t, name));
-            if a == b {
-                same.insert(idx);
-            }
-        }
-
-        Ok(same)
-    }
-
     /// Lists commits reachable from `ref`, optionally filtered to a single
     /// `path`, with cursor pagination (`org.tangled.git.listCommits`).
     ///
@@ -1077,6 +260,20 @@ impl GitReadEngine {
                     .await
             }
         }
+    }
+
+    async fn materialize_commit_page(
+        &self,
+        page_oids: &[Oid],
+        has_more: bool,
+    ) -> Result<ListCommitsOut, ReadsError> {
+        let loaded = self.load_commits_batch(page_oids).await?;
+        let commits: Vec<CommitOut> = loaded.iter().map(CommitOut::of).collect();
+        let cursor = has_more
+            .then(|| commits.last().map(|c| c.hash.to_hex()))
+            .flatten();
+
+        Ok(ListCommitsOut { commits, cursor })
     }
 
     async fn full_commit_log(
@@ -1125,16 +322,7 @@ impl GitReadEngine {
                 .take(limit)
                 .map(|row| row.oid)
                 .collect();
-            let loaded = self.load_commits_batch(&page_oids).await?;
-            let commits: Vec<CommitOut> = loaded.iter().map(CommitOut::of).collect();
-            let next_cursor = has_more
-                .then(|| commits.last().map(|c| c.hash.to_hex()))
-                .flatten();
-
-            return Ok(ListCommitsOut {
-                commits,
-                cursor: next_cursor,
-            });
+            return self.materialize_commit_page(&page_oids, has_more).await;
         }
 
         // Fallback: walk commit graph directly in newest-first committer-time
@@ -1204,17 +392,9 @@ impl GitReadEngine {
         }
 
         let has_more = collected.len() > limit;
-        let page_oids: Vec<Oid> = collected.into_iter().take(limit).collect();
-        let loaded = self.load_commits_batch(&page_oids).await?;
-        let commits: Vec<CommitOut> = loaded.iter().map(CommitOut::of).collect();
-        let next_cursor = has_more
-            .then(|| commits.last().map(|c| c.hash.to_hex()))
-            .flatten();
+        collected.truncate(limit);
 
-        Ok(ListCommitsOut {
-            commits,
-            cursor: next_cursor,
-        })
+        self.materialize_commit_page(&collected, has_more).await
     }
 
     async fn path_commit_log(

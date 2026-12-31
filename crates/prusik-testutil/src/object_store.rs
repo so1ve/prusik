@@ -8,13 +8,14 @@ use prusik_ports::{
     ListPage, ObjectMeta, ObjectStore, PortError, PresignRequest, PresignedUrl, PutOptions,
     portable_async_trait,
 };
+use prusik_types::UnixSeconds;
 
 type Presigner =
     Box<dyn Fn(PresignRequest) -> Result<Option<PresignedUrl>, PortError> + Send + Sync>;
 
 struct StoredObject {
     bytes: Bytes,
-    last_modified_secs: Option<i64>,
+    last_modified_secs: Option<UnixSeconds>,
 }
 
 /// Real in-memory [`ObjectStore`] implementation for tests across the
@@ -23,7 +24,7 @@ pub struct MemObjectStore {
     items: Mutex<BTreeMap<String, StoredObject>>,
     gets: AtomicUsize,
     range_reads: AtomicUsize,
-    default_last_modified: Option<i64>,
+    default_last_modified: Option<UnixSeconds>,
     presigner: Option<Presigner>,
 }
 
@@ -39,7 +40,7 @@ impl MemObjectStore {
             items: Mutex::new(BTreeMap::new()),
             gets: AtomicUsize::new(0),
             range_reads: AtomicUsize::new(0),
-            default_last_modified: Some(1_700_000_000),
+            default_last_modified: Some(UnixSeconds::new(1_700_000_000)),
             presigner: None,
         }
     }
@@ -64,7 +65,7 @@ impl MemObjectStore {
         &self,
         key: impl Into<String>,
         body: impl Into<Bytes>,
-        last_modified_secs: Option<i64>,
+        last_modified_secs: Option<UnixSeconds>,
     ) {
         self.items.lock().unwrap().insert(
             key.into(),
@@ -215,13 +216,20 @@ mod tests {
                 Ok(None)
             });
 
-            store.insert_with_last_modified("lfs/repo/a", b"aaa".as_slice(), Some(1_700_000_123));
+            store.insert_with_last_modified(
+                "lfs/repo/a",
+                b"aaa".as_slice(),
+                Some(UnixSeconds::new(1_700_000_123)),
+            );
             store.insert_with_last_modified("lfs/repo/b", b"bb".as_slice(), None);
 
             let page = store.list("lfs/repo/", None, 10).await.unwrap();
             assert_eq!(page.objects.len(), 2);
             assert_eq!(page.objects[0].key, "lfs/repo/a");
-            assert_eq!(page.objects[0].last_modified_secs, Some(1_700_000_123));
+            assert_eq!(
+                page.objects[0].last_modified_secs,
+                Some(UnixSeconds::new(1_700_000_123))
+            );
             assert_eq!(page.objects[1].key, "lfs/repo/b");
             assert_eq!(page.objects[1].last_modified_secs, None);
 

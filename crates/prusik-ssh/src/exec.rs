@@ -9,6 +9,7 @@ use prusik_protocol::lfs::BatchOperation;
 use prusik_types::{AccountDid, PackLimits, Visibility};
 use russh::server::Msg;
 use russh::{Channel, ChannelWriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::backend::SshBackendOps;
 use crate::command::{RepoPathTarget, SshCommand, TransferOp, parse_exec_command};
@@ -62,85 +63,73 @@ pub async fn run_exec(
     pack_limits: PackLimits,
 ) {
     let (mut read_half, write_half) = channel.split();
-
-    let Some((cmd, target)) = parse_exec_command(command) else {
-        finish_channel(&write_half, 1, Some("knot: unsupported command\n")).await;
-        return;
-    };
-
-    let actor = match resolve_exec_actor(&backend, &credential, cmd, &target).await {
-        Ok(actor) => actor,
-        Err(err) => {
-            finish_channel(&write_half, 1, Some(&format!("{}\n", err.client_message()))).await;
-            return;
-        }
-    };
-
-    // For `git-lfs-transfer`, probe authorization against the authoritative
-    // batch endpoint before emitting the `version=1` greeting so missing or
-    // unauthorized private repositories fail immediately with exit status 1.
-    if let SshCommand::LfsTransfer(op) = cmd
-        && let Err(err) = probe_lfs_access(&backend, actor.as_ref(), &target, op).await
-    {
-        finish_channel(&write_half, 1, Some(&format!("{}\n", err.client_message()))).await;
-        return;
-    }
-
-    let result = {
-        let mut reader = read_half.make_reader();
-        let mut writer = write_half.make_writer();
-        match cmd {
-            SshCommand::UploadPack => {
-                serve_upload_pack(
+    let (status, stderr) = match parse_exec_command(command) {
+        None => (1, Some("knot: unsupported command\n".to_owned())),
+        Some(parsed) => {
+            let result = {
+                let mut reader = read_half.make_reader();
+                let mut writer = write_half.make_writer();
+                dispatch_exec(
                     &backend,
-                    actor.as_ref(),
-                    &target,
+                    &credential,
+                    &parsed,
                     protocol_v2,
-                    &mut reader,
-                    &mut writer,
-                )
-                .await
-            }
-            SshCommand::ReceivePack => {
-                serve_receive_pack(
-                    &backend,
-                    actor.as_ref(),
-                    &target,
                     pack_limits,
                     &mut reader,
                     &mut writer,
                 )
                 .await
-            }
-            SshCommand::UploadArchive => {
-                serve_upload_archive(&backend, actor.as_ref(), &target, &mut reader, &mut writer)
-                    .await
-            }
-            SshCommand::LfsTransfer(op) => {
-                serve_lfs_transfer(
-                    &backend,
-                    actor.as_ref(),
-                    &target,
-                    op,
-                    &mut reader,
-                    &mut writer,
-                )
-                .await
+            };
+            match result {
+                Ok(()) => (0, None),
+                Err(err) => {
+                    let (cmd, target) = &parsed;
+                    tracing::debug!(
+                        error = %err,
+                        seg1 = %target.seg1,
+                        seg2 = ?target.seg2,
+                        ?cmd,
+                        "SSH exec transfer ended with error"
+                    );
+                    (1, Some(format!("{}\n", err.client_message())))
+                }
             }
         }
     };
 
-    match result {
-        Ok(()) => finish_channel(&write_half, 0, None).await,
-        Err(err) => {
-            tracing::debug!(
-                error = %err,
-                seg1 = %target.seg1,
-                seg2 = ?target.seg2,
-                ?cmd,
-                "SSH exec transfer ended with error"
-            );
-            finish_channel(&write_half, 1, Some(&format!("{}\n", err.client_message()))).await;
+    finish_channel(&write_half, status, stderr.as_deref()).await;
+}
+
+async fn dispatch_exec<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    backend: &Arc<dyn SshBackendOps>,
+    credential: &Credential,
+    &(cmd, ref target): &(SshCommand, RepoPathTarget),
+    protocol_v2: bool,
+    pack_limits: PackLimits,
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<(), WireBridgeError> {
+    let actor = resolve_exec_actor(backend, credential, cmd, target).await?;
+
+    // For `git-lfs-transfer`, probe authorization against the authoritative
+    // batch endpoint before emitting the `version=1` greeting so missing or
+    // unauthorized private repositories fail immediately with exit status 1.
+    if let SshCommand::LfsTransfer(op) = cmd {
+        probe_lfs_access(backend, actor.as_ref(), target, op).await?;
+    }
+
+    match cmd {
+        SshCommand::UploadPack => {
+            serve_upload_pack(backend, actor.as_ref(), target, protocol_v2, reader, writer).await
+        }
+        SshCommand::ReceivePack => {
+            serve_receive_pack(backend, actor.as_ref(), target, pack_limits, reader, writer).await
+        }
+        SshCommand::UploadArchive => {
+            serve_upload_archive(backend, actor.as_ref(), target, reader, writer).await
+        }
+        SshCommand::LfsTransfer(op) => {
+            serve_lfs_transfer(backend, actor.as_ref(), target, op, reader, writer).await
         }
     }
 }

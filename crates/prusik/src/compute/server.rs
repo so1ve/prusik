@@ -135,21 +135,26 @@ impl ComputeServerState {
     }
 }
 
-fn verify_compute_auth(headers: &HeaderMap, expected: &str) -> Result<(), Response> {
-    let provided = headers
+async fn require_compute_auth(
+    State(state): State<Arc<ComputeServerState>>,
+    req: Request,
+    next: middleware::Next,
+) -> Response {
+    let provided = req
+        .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "));
-    match provided {
-        Some(token)
-            if !expected.is_empty() && constant_time_eq(token.as_bytes(), expected.as_bytes()) =>
-        {
-            Ok(())
-        }
-        _ => Err(wire_error_response(&WireError::auth_required(
-            "missing or invalid compute bearer token",
-        ))),
+    let expected = state.shared_secret.as_bytes();
+    if !expected.is_empty()
+        && provided.is_some_and(|token| constant_time_eq(token.as_bytes(), expected))
+    {
+        return next.run(req).await;
     }
+
+    wire_error_response(&WireError::auth_required(
+        "missing or invalid compute bearer token",
+    ))
 }
 
 fn wire_error_with_size_limit(err: &WireError, size_limit: Option<u64>) -> Response {
@@ -164,6 +169,31 @@ fn wire_error_with_size_limit(err: &WireError, size_limit: Option<u64>) -> Respo
     }
 
     resp
+}
+
+fn too_large_response(subject: impl std::fmt::Display, limit: usize) -> Response {
+    wire_error_with_size_limit(
+        &WireError::request_too_large(format!("{subject} exceeds {limit} byte limit")),
+        Some(limit as u64),
+    )
+}
+
+fn map_gzip_error(
+    exceeded: bool,
+    max_decompressed_bytes: usize,
+    label: &str,
+    err: &std::io::Error,
+) -> Response {
+    if exceeded {
+        too_large_response(
+            format_args!("decompressed {label} body"),
+            max_decompressed_bytes,
+        )
+    } else {
+        wire_error_response(&WireError::invalid_request(format!(
+            "invalid gzip {label} body: {err}"
+        )))
+    }
 }
 
 fn json_ok_response<T: Serialize>(value: &T) -> Response {
@@ -184,17 +214,11 @@ async fn read_json_body<T: serde::de::DeserializeOwned>(
     req: Request,
 ) -> Result<T, Response> {
     let (parts, body) = req.into_parts();
-    verify_compute_auth(&parts.headers, &state.shared_secret)?;
     let json_limit = state.max_body_bytes.min(DEFAULT_XRPC_MAX_BODY_BYTES);
     let bytes = match read_bounded_body(&parts.headers, body, json_limit).await {
         Ok(bytes) => bytes,
         Err(BoundedBodyError::TooLarge { limit }) => {
-            return Err(wire_error_with_size_limit(
-                &WireError::request_too_large(format!(
-                    "compute request body exceeds {limit} byte limit"
-                )),
-                Some(limit as u64),
-            ));
+            return Err(too_large_response("compute request body", limit));
         }
         Err(BoundedBodyError::Read(err)) => {
             return Err(wire_error_response(&WireError::invalid_request(format!(
@@ -290,12 +314,9 @@ async fn read_streaming_body(
             let effective_limit = max_compressed_bytes.min(max_decompressed_bytes);
             match read_bounded_body(headers, body, effective_limit).await {
                 Ok(bytes) => Ok(bytes),
-                Err(BoundedBodyError::TooLarge { limit }) => Err(wire_error_with_size_limit(
-                    &WireError::request_too_large(format!(
-                        "{label} body exceeds {limit} byte limit"
-                    )),
-                    Some(limit as u64),
-                )),
+                Err(BoundedBodyError::TooLarge { limit }) => {
+                    Err(too_large_response(format_args!("{label} body"), limit))
+                }
                 Err(BoundedBodyError::Read(err)) => {
                     Err(wire_error_response(&WireError::invalid_request(format!(
                         "failed to read {label} request body: {err}"
@@ -310,11 +331,9 @@ async fn read_streaming_body(
                 .and_then(|s| s.trim().parse::<usize>().ok())
                 .is_some_and(|len| len > max_compressed_bytes)
             {
-                return Err(wire_error_with_size_limit(
-                    &WireError::request_too_large(format!(
-                        "{label} body exceeds {max_compressed_bytes} byte limit"
-                    )),
-                    Some(max_compressed_bytes as u64),
+                return Err(too_large_response(
+                    format_args!("{label} body"),
+                    max_compressed_bytes,
                 ));
             }
 
@@ -330,90 +349,66 @@ async fn read_streaming_body(
                 })?;
                 compressed_seen = compressed_seen.saturating_add(chunk.len());
                 if compressed_seen > max_compressed_bytes {
-                    return Err(wire_error_with_size_limit(
-                        &WireError::request_too_large(format!(
-                            "{label} body exceeds {max_compressed_bytes} byte limit"
-                        )),
-                        Some(max_compressed_bytes as u64),
+                    return Err(too_large_response(
+                        format!("{label} body exceeds {max_compressed_bytes} byte limit"),
+                        max_compressed_bytes,
                     ));
                 }
                 if !chunk.is_empty()
                     && let Err(err) = decoder.write_all(&chunk)
                 {
-                    if decoder.get_ref().exceeded {
-                        return Err(wire_error_with_size_limit(
-                            &WireError::request_too_large(format!(
-                                "decompressed {label} body exceeds {max_decompressed_bytes} byte limit"
-                            )),
-                            Some(max_decompressed_bytes as u64),
-                        ));
-                    }
-                    return Err(wire_error_response(&WireError::invalid_request(format!(
-                        "invalid gzip {label} body: {err}"
-                    ))));
+                    return Err(map_gzip_error(
+                        decoder.get_ref().exceeded,
+                        max_decompressed_bytes,
+                        label,
+                        &err,
+                    ));
                 }
             }
             if let Err(err) = decoder.try_finish() {
-                if decoder.get_ref().exceeded {
-                    return Err(wire_error_with_size_limit(
-                        &WireError::request_too_large(format!(
-                            "decompressed {label} body exceeds {max_decompressed_bytes} byte limit"
-                        )),
-                        Some(max_decompressed_bytes as u64),
-                    ));
-                }
-                return Err(wire_error_response(&WireError::invalid_request(format!(
-                    "invalid gzip {label} body: {err}"
-                ))));
+                return Err(map_gzip_error(
+                    decoder.get_ref().exceeded,
+                    max_decompressed_bytes,
+                    label,
+                    &err,
+                ));
             }
-            let writer = decoder.finish().map_err(|err| {
-                wire_error_response(&WireError::invalid_request(format!(
-                    "invalid gzip {label} body: {err}"
-                )))
-            })?;
+            let writer = decoder
+                .finish()
+                .map_err(|err| map_gzip_error(false, max_decompressed_bytes, label, &err))?;
             Ok(Bytes::from(writer.buf))
         }
     }
 }
 
-fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+fn required_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, Response> {
     headers
         .get(name)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            wire_error_response(&WireError::invalid_request(format!(
+                "missing {name} header"
+            )))
+        })
 }
 
 fn parse_repo_headers(headers: &HeaderMap) -> Result<(RepoDid, ObjectFormat, String), Response> {
-    let Some(raw_repo_did) = header_str(headers, HEADER_REPO_DID) else {
-        return Err(wire_error_response(&WireError::invalid_request(format!(
-            "missing {HEADER_REPO_DID} header"
-        ))));
-    };
-    let repo_did = RepoDid::new(raw_repo_did).map_err(|err| {
+    let repo_did = RepoDid::new(required_header(headers, HEADER_REPO_DID)?).map_err(|err| {
         wire_error_response(&WireError::invalid_request(format!(
             "invalid {HEADER_REPO_DID} header: {err}"
         )))
     })?;
+    let object_format = ObjectFormat::from_str(required_header(headers, HEADER_OBJECT_FORMAT)?)
+        .map_err(|err| {
+            wire_error_response(&WireError::invalid_request(format!(
+                "invalid {HEADER_OBJECT_FORMAT} header: {err}"
+            )))
+        })?;
+    let snapshot_key = required_header(headers, HEADER_SNAPSHOT_KEY)?.to_owned();
 
-    let Some(raw_format) = header_str(headers, HEADER_OBJECT_FORMAT) else {
-        return Err(wire_error_response(&WireError::invalid_request(format!(
-            "missing {HEADER_OBJECT_FORMAT} header"
-        ))));
-    };
-    let object_format = ObjectFormat::from_str(raw_format).map_err(|err| {
-        wire_error_response(&WireError::invalid_request(format!(
-            "invalid {HEADER_OBJECT_FORMAT} header: {err}"
-        )))
-    })?;
-
-    let Some(snapshot_key) = header_str(headers, HEADER_SNAPSHOT_KEY) else {
-        return Err(wire_error_response(&WireError::invalid_request(format!(
-            "missing {HEADER_SNAPSHOT_KEY} header"
-        ))));
-    };
-
-    Ok((repo_did, object_format, snapshot_key.to_owned()))
+    Ok((repo_did, object_format, snapshot_key))
 }
 
 async fn handle_compute_health() -> Response {
@@ -424,7 +419,7 @@ async fn handle_compute_health() -> Response {
 }
 
 /// Builds a standalone Axum [`Router`] exposing the 6 stateless
-/// `/_internal/compute/*` endpoints.
+/// `/_internal/compute/*` endpoints protected by bearer-token authentication.
 pub fn compute_router(state: Arc<ComputeServerState>) -> Router {
     Router::new()
         .route("/_internal/compute/receive-pack", post(handle_receive_pack))
@@ -433,6 +428,10 @@ pub fn compute_router(state: Arc<ComputeServerState>) -> Router {
         .route("/_internal/compute/local-fork", post(handle_local_fork))
         .route("/_internal/compute/upload-pack", post(handle_upload_pack))
         .route("/_internal/compute/archive", post(handle_archive))
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            require_compute_auth,
+        ))
         .with_state(state)
 }
 
@@ -470,19 +469,66 @@ where
         .await
 }
 
+struct StreamingComputeInput {
+    repo_did: RepoDid,
+    object_format: ObjectFormat,
+    snapshot_key: String,
+    body: Bytes,
+}
+
+async fn read_streaming_compute_input(
+    req: Request,
+    max_compressed_bytes: usize,
+    max_decompressed_bytes: usize,
+    label: &str,
+) -> Result<StreamingComputeInput, Response> {
+    let (parts, body) = req.into_parts();
+    let (repo_did, object_format, snapshot_key) = parse_repo_headers(&parts.headers)?;
+    let body = read_streaming_body(
+        &parts.headers,
+        body,
+        max_compressed_bytes,
+        max_decompressed_bytes,
+        label,
+    )
+    .await?;
+
+    Ok(StreamingComputeInput {
+        repo_did,
+        object_format,
+        snapshot_key,
+        body,
+    })
+}
+
+async fn handle_json_compute<Req, Resp, F, Fut>(
+    state: &ComputeServerState,
+    req: Request,
+    report_pack_limit: bool,
+    exec: F,
+) -> Response
+where
+    Req: serde::de::DeserializeOwned,
+    Resp: Serialize,
+    F: FnOnce(ComputeContext, Req) -> Fut,
+    Fut: Future<Output = Result<Resp, WireError>>,
+{
+    let payload: Req = match read_json_body(state, req).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let ctx = state.context();
+    let size_limit = report_pack_limit.then_some(ctx.pack_limits.max_pack_bytes);
+    match exec(ctx, payload).await {
+        Ok(result) => json_ok_response(&result),
+        Err(err) => wire_error_with_size_limit(&err, size_limit),
+    }
+}
+
 async fn handle_receive_pack(
     State(state): State<Arc<ComputeServerState>>,
     req: Request,
 ) -> Response {
-    let (parts, body) = req.into_parts();
-    if let Err(resp) = verify_compute_auth(&parts.headers, &state.shared_secret) {
-        return resp;
-    }
-    let (repo_did, object_format, snapshot_key) = match parse_repo_headers(&parts.headers) {
-        Ok(parsed) => parsed,
-        Err(resp) => return resp,
-    };
-
     let ctx = state.context();
     let max_decompressed = state.max_body_bytes.min(
         usize::try_from(
@@ -492,94 +538,86 @@ async fn handle_receive_pack(
         )
         .unwrap_or(usize::MAX),
     );
-    let decoded_body = match read_streaming_body(
-        &parts.headers,
-        body,
+    let input = match read_streaming_compute_input(
+        req,
         state.max_body_bytes,
         max_decompressed,
         "receive-pack",
     )
     .await
     {
-        Ok(bytes) => bytes,
+        Ok(input) => input,
         Err(resp) => return resp,
     };
 
-    match execute_receive_pack(&ctx, repo_did, object_format, &snapshot_key, decoded_body).await {
+    match execute_receive_pack(
+        &ctx,
+        input.repo_did,
+        input.object_format,
+        &input.snapshot_key,
+        input.body,
+    )
+    .await
+    {
         Ok(result) => json_ok_response(&result),
         Err(err) => wire_error_with_size_limit(&err, Some(ctx.pack_limits.max_pack_bytes)),
     }
 }
 
 async fn handle_compact(State(state): State<Arc<ComputeServerState>>, req: Request) -> Response {
-    let payload: CompactionRequest = match read_json_body(&state, req).await {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    match execute_compact(&state.context(), payload).await {
-        Ok(result) => json_ok_response(&result),
-        Err(err) => wire_error_response(&err),
-    }
+    handle_json_compute(
+        &state,
+        req,
+        false,
+        |ctx, payload: CompactionRequest| async move { execute_compact(&ctx, payload).await },
+    )
+    .await
 }
 
 async fn handle_remote_sync(
     State(state): State<Arc<ComputeServerState>>,
     req: Request,
 ) -> Response {
-    let payload: RemoteSyncRequest = match read_json_body(&state, req).await {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    let ctx = state.context();
-    let limit = ctx.pack_limits.max_pack_bytes;
-    match execute_remote_sync(&ctx, payload).await {
-        Ok(summary) => json_ok_response(&summary),
-        Err(err) => wire_error_with_size_limit(&err, Some(limit)),
-    }
+    handle_json_compute(
+        &state,
+        req,
+        true,
+        |ctx, payload: RemoteSyncRequest| async move { execute_remote_sync(&ctx, payload).await },
+    )
+    .await
 }
 
 async fn handle_local_fork(State(state): State<Arc<ComputeServerState>>, req: Request) -> Response {
-    let payload: LocalForkRequest = match read_json_body(&state, req).await {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    let ctx = state.context();
-    let limit = ctx.pack_limits.max_pack_bytes;
-    match execute_local_fork(&ctx, payload).await {
-        Ok(summary) => json_ok_response(&summary),
-        Err(err) => wire_error_with_size_limit(&err, Some(limit)),
-    }
+    handle_json_compute(
+        &state,
+        req,
+        true,
+        |ctx, payload: LocalForkRequest| async move { execute_local_fork(&ctx, payload).await },
+    )
+    .await
 }
 
 async fn handle_upload_pack(
     State(state): State<Arc<ComputeServerState>>,
     req: Request,
 ) -> Response {
-    let (parts, body) = req.into_parts();
-    if let Err(resp) = verify_compute_auth(&parts.headers, &state.shared_secret) {
-        return resp;
-    }
-    let (repo_did, object_format, snapshot_key) = match parse_repo_headers(&parts.headers) {
-        Ok(parsed) => parsed,
-        Err(resp) => return resp,
-    };
-
     let upload_limit = state.max_body_bytes.min(MAX_UPLOAD_PACK_REQUEST_BYTES);
-    let decoded_body = match read_streaming_body(
-        &parts.headers,
-        body,
-        upload_limit,
-        upload_limit,
-        "upload-pack",
+    let input =
+        match read_streaming_compute_input(req, upload_limit, upload_limit, "upload-pack").await {
+            Ok(input) => input,
+            Err(resp) => return resp,
+        };
+
+    let ctx = state.context();
+    match execute_upload_pack(
+        &ctx,
+        input.repo_did,
+        input.object_format,
+        &input.snapshot_key,
+        &input.body,
     )
     .await
     {
-        Ok(bytes) => bytes,
-        Err(resp) => return resp,
-    };
-
-    let ctx = state.context();
-    match execute_upload_pack(&ctx, repo_did, object_format, &snapshot_key, &decoded_body).await {
         Ok(reply) => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/x-git-upload-pack-result")
@@ -662,7 +700,9 @@ mod tests {
         build_receive_pack_body, compute_object_oid, make_commit, make_tree,
     };
     use prusik_testutil::{encode_git_snapshot_ndjson_gz, write_pack_from_objects};
-    use prusik_types::{BranchName, ObjectFormat, ObjectKind, Oid, RefName, Tid, Visibility};
+    use prusik_types::{
+        BranchName, ObjectFormat, ObjectKind, Oid, RefName, Tid, UnixSeconds, Visibility,
+    };
     use tower::ServiceExt;
 
     use super::*;
@@ -1019,7 +1059,7 @@ mod tests {
                 object_count: ingested.object_count,
                 inline_bytes: None,
                 state: PackState::Active,
-                created_at_secs: 1_700_000_000,
+                created_at_secs: UnixSeconds::new(1_700_000_000),
                 clean: false,
             }],
             objects: ingested.objects,

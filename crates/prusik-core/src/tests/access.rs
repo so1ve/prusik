@@ -12,9 +12,6 @@ use prusik_protocol::xrpc::{
     CreateInviteCode, CreateRepo, GitGetBlob, GitGetTree, InboundEndpoint, NotFoundStyle,
     SyncGetRepo, UploadPackProbe, XrpcEndpoint,
 };
-use prusik_social::{
-    IndexerAllowRecord, ManifestMeta, ManifestRecord, indexer_allow_collection, manifest_collection,
-};
 use prusik_types::{
     AccountDid, AdmissionPolicy, BranchName, ContributionPolicy, Nsid, ObjectFormat, RecordRkey,
     RepoDid, RepoName, RepoRkey, RepoRole, ServiceDid, UnixSeconds, Visibility,
@@ -29,7 +26,10 @@ use crate::access::transfer::{
     resolve_git_route_repo,
 };
 use crate::access::{links, policy};
-use crate::store::commit::{commit_records, put_record_write};
+use crate::social::{
+    IndexerAllowRecord, ManifestMeta, ManifestRecord, indexer_allow_collection, manifest_collection,
+};
+use crate::store::commit::{CommitOptions, commit_records, put_record_write};
 use crate::{CoreRequest, CoreResponse};
 
 struct AccessFixture {
@@ -74,7 +74,7 @@ impl AccessFixture {
             contribution_policy: ContributionPolicy::Collaborators,
             default_branch: BranchName::new("main").unwrap(),
             description: None,
-            created_at_secs: self.h.now_secs,
+            created_at_secs: UnixSeconds::new(self.h.now_secs),
         };
         self.h.registry.register_repo(hosted.clone()).await.unwrap();
         self.h.meta.create_repo(hosted.clone()).await.unwrap();
@@ -121,9 +121,10 @@ impl AccessFixture {
             &repo_did,
             Visibility::Private,
             writes,
-            Some((&self.h.bob, now)),
-            None,
-            false,
+            CommitOptions {
+                version_stamp: Some((&self.h.bob, now)),
+                ..CommitOptions::default()
+            },
         )
         .await
         .unwrap();

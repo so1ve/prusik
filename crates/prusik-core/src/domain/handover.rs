@@ -4,17 +4,15 @@
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
+use prusik_atproto::repo::{decode_car, encode as encode_cbor, json_to_ipld};
 use prusik_atproto::{KeyCodec, multikey_secp256k1, verify_secp256k1};
-use prusik_atrepo::{decode_car, encode as encode_cbor, json_to_ipld};
-use prusik_ports::{HandoverRecord, HostedRepo, PortError, RecordVersionWrite, SwapCondition};
+use prusik_ports::{
+    HandoverRecord, HostedRepo, PortError, RecordVersionWrite, RecordWrite, SwapCondition,
+};
 use prusik_protocol::xrpc::types::{
     AckHandoverInput, EmptyObject, RepairHandoverInput, RepairHandoverOut, SyncGetRepoParams,
 };
-use prusik_protocol::xrpc::{AckHandover, DescribeKnot, SyncGetRepo, XrpcAuth};
-use prusik_social::{
-    GIT_REFS_COLLECTION, MANIFEST_COLLECTION, ManifestMeta, ManifestRecord, RefsRecord, SELF_RKEY,
-    git_refs_collection, is_versioned_social_collection, manifest_collection,
-};
+use prusik_protocol::xrpc::{AckHandover, DescribeKnot, SyncGetRepo, XrpcAuth, XrpcClient};
 use prusik_types::{
     AccountDid, BranchName, ContributionPolicy, HandoverPhase, KnotId, ObjectFormat, RecordBody,
     RecordCollection, RecordRkey, RepoDid, RepoName, RepoRkey, UnixSeconds, Visibility, WireError,
@@ -25,9 +23,13 @@ use url::Url;
 
 use crate::KnotService;
 use crate::domain::social::{UploadBlobOut, upload_and_register_blob};
-use crate::domain::spaces;
 use crate::http_types::{CoreResult, url_is_https_or_loopback};
-use crate::store::commit;
+use crate::social::{
+    GIT_REFS_COLLECTION, MANIFEST_COLLECTION, ManifestMeta, ManifestRecord, RefsRecord, SELF_RKEY,
+    git_refs_collection, is_versioned_social_collection, manifest_collection,
+};
+use crate::store::commit::{self, CommitOptions};
+use crate::store::publish;
 
 const HANDOVER_ACK_CONTEXT: &str = "org.tangled.temp.handover.ack.v1";
 const MAX_SEED_RECORDS: usize = 200;
@@ -134,6 +136,48 @@ struct HandoverAckPayload<'a> {
     superseded: Option<&'a [String]>,
 }
 
+#[derive(Default, Deserialize)]
+struct SeedManifestDecl {
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SeedManifestHeader {
+    #[serde(default)]
+    declaration: SeedManifestDecl,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+impl SeedManifestHeader {
+    fn parse(manifest: Value) -> CoreResult<(AccountDid, RepoName, Option<String>)> {
+        let header: Self = serde_json::from_value(manifest)
+            .map_err(|_| WireError::invalid_request("seedRepo manifest must be a JSON object"))?;
+        let owner_raw = header
+            .declaration
+            .owner
+            .or(header.owner)
+            .ok_or_else(|| WireError::invalid_request("seedRepo manifest missing owner DID"))?;
+        let name_raw = header
+            .declaration
+            .name
+            .or(header.name)
+            .ok_or_else(|| WireError::invalid_request("seedRepo manifest missing repo name"))?;
+        let owner = AccountDid::new(&owner_raw)?;
+        let repo_name = RepoName::new(&name_raw)?;
+        let description = header.description.filter(|s| !s.is_empty());
+
+        Ok((owner, repo_name, description))
+    }
+}
+
 /// Encodes the canonical DAG-CBOR signing payload for
 /// `org.tangled.temp.server.ackHandover`.
 fn encode_handover_ack_cbor(
@@ -151,6 +195,49 @@ fn encode_handover_ack_cbor(
         superseded: superseded.filter(|items| !items.is_empty()),
     })
     .map_err(|err| WireError::internal(format!("dag-cbor encode failed: {err}")))
+}
+
+async fn try_complete_handover(
+    svc: &KnotService,
+    hosted: &HostedRepo,
+    client: &XrpcClient<'_>,
+    mut record: HandoverRecord,
+    ack_time: UnixSeconds,
+    context: &'static str,
+) -> CoreResult<bool> {
+    match drive_handover_transfer(svc, hosted, client, ack_time).await {
+        Ok(()) => {
+            record.phase = HandoverPhase::Completed;
+            record.updated_at = svc.now_unix_seconds();
+            svc.meta.put_handover(&hosted.did, record).await?;
+            Ok(true)
+        }
+        Err(err) => {
+            tracing::warn!(
+                repo = %hosted.did,
+                foster = %record.target_url,
+                context,
+                error = %err,
+                "handover transfer failed"
+            );
+            Ok(false)
+        }
+    }
+}
+
+async fn try_complete_handover_by_url(
+    svc: &KnotService,
+    hosted: &HostedRepo,
+    record: HandoverRecord,
+    ack_time: UnixSeconds,
+    context: &'static str,
+) -> CoreResult<bool> {
+    let foster_url = Url::parse(&record.target_url)
+        .map_err(|_| WireError::invalid_request("invalid foster URL"))?;
+    let client = svc
+        .xrpc(foster_url)
+        .map_err(|_| WireError::invalid_request("invalid foster URL"))?;
+    try_complete_handover(svc, hosted, &client, record, ack_time, context).await
 }
 
 /// Initiates a repository handover from an origin knot to a foster knot
@@ -206,52 +293,28 @@ pub async fn handover_repo(svc: &KnotService, input: HandoverInput) -> CoreResul
     }
 
     let now = svc.now_unix_seconds();
-    let mut record = HandoverRecord {
+    let record = HandoverRecord {
         target_knot: foster_desc.did,
-        target_url: foster_base.clone(),
+        target_url: foster_base,
         phase: HandoverPhase::Pending,
         updated_at: now,
     };
     svc.meta.put_handover(&hosted.did, record.clone()).await?;
 
-    // Drive handover transfer + signed ackHandover.
-    match drive_handover_transfer(svc, &hosted, &foster_base, now).await {
-        Ok(()) => {
-            record.phase = HandoverPhase::Completed;
-            record.updated_at = svc.now_unix_seconds();
-            svc.meta.put_handover(&hosted.did, record).await?;
-            Ok(HandoverRepoOut {
-                repo_did: hosted.did,
-                state: "done",
-            })
-        }
-        Err(err) => {
-            tracing::warn!(
-                repo = %hosted.did,
-                foster = %foster_base,
-                error = %err,
-                "handover transfer did not finish immediately; leaving handover running"
-            );
-            Ok(HandoverRepoOut {
-                repo_did: hosted.did,
-                state: "running",
-            })
-        }
-    }
+    let completed =
+        try_complete_handover(svc, &hosted, &foster_client, record, now, "handoverRepo").await?;
+    Ok(HandoverRepoOut {
+        repo_did: hosted.did,
+        state: if completed { "done" } else { "running" },
+    })
 }
 
 async fn drive_handover_transfer(
     svc: &KnotService,
     hosted: &HostedRepo,
-    foster_base: &str,
+    client: &XrpcClient<'_>,
     now: UnixSeconds,
 ) -> CoreResult<()> {
-    let foster_url =
-        Url::parse(foster_base).map_err(|_| WireError::invalid_request("invalid foster URL"))?;
-    let client = svc
-        .xrpc(foster_url)
-        .map_err(|_| WireError::invalid_request("invalid foster URL"))?;
-
     // Attempt to pull foster's repository CAR if present (401/404 means
     // settled empty).
     let mut transferred_records = 0usize;
@@ -333,21 +396,9 @@ pub async fn repair_handover(
         let now = svc.now_unix_seconds();
         for repo in repos {
             match svc.meta.get_handover(&repo.did).await {
-                Ok(Some(mut rec)) if rec.phase == HandoverPhase::Pending => {
-                    match drive_handover_transfer(svc, &repo, &rec.target_url, now).await {
-                        Ok(()) => {
-                            rec.phase = HandoverPhase::Completed;
-                            rec.updated_at = now;
-                            svc.meta.put_handover(&repo.did, rec).await?;
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                repo = %repo.did,
-                                error = %err,
-                                "repairHandover sweep transfer failed"
-                            );
-                        }
-                    }
+                Ok(Some(rec)) if rec.phase == HandoverPhase::Pending => {
+                    try_complete_handover_by_url(svc, &repo, rec, now, "repairHandover sweep")
+                        .await?;
                 }
                 Ok(_) => {}
                 Err(err) => {
@@ -368,23 +419,11 @@ pub async fn repair_handover(
         .await?
         .ok_or_else(|| WireError::repo_not_found("repository not found on this knot"))?;
     let records = svc.meta.list_record_cids(&hosted.did).await?.len();
-    if let Some(mut rec) = svc.meta.get_handover(&hosted.did).await?
+    if let Some(rec) = svc.meta.get_handover(&hosted.did).await?
         && rec.phase == HandoverPhase::Pending
     {
-        match drive_handover_transfer(svc, &hosted, &rec.target_url, svc.now_unix_seconds()).await {
-            Ok(()) => {
-                rec.phase = HandoverPhase::Completed;
-                rec.updated_at = svc.now_unix_seconds();
-                svc.meta.put_handover(&hosted.did, rec).await?;
-            }
-            Err(err) => {
-                tracing::warn!(
-                    repo = %hosted.did,
-                    error = %err,
-                    "repairHandover transfer failed"
-                );
-            }
-        }
+        try_complete_handover_by_url(svc, &hosted, rec, svc.now_unix_seconds(), "repairHandover")
+            .await?;
     }
 
     Ok(RepairHandoverOut::Repo {
@@ -506,6 +545,60 @@ async fn ensure_shadow_not_retired(svc: &KnotService, repo_did: &RepoDid) -> Cor
     }
 }
 
+fn encode_seeded_record(
+    repo_did: &RepoDid,
+    owner: &AccountDid,
+    now_rfc3339: &str,
+    rec: &SeedRecordIn,
+) -> CoreResult<(RecordWrite, SeedResultOut)> {
+    let col = RecordCollection::new(&rec.collection)?;
+    let rk = RecordRkey::new(&rec.rkey)?;
+    let per_record_version = if is_versioned_social_collection(col.as_str()) {
+        let editor = rec
+            .record
+            .get("x-tngl-editor")
+            .or_else(|| rec.record.get("author"))
+            .and_then(Value::as_str)
+            .and_then(|s| AccountDid::new(s).ok())
+            .unwrap_or_else(|| owner.clone());
+        let created_at = rec
+            .record
+            .get("createdAt")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| now_rfc3339.to_owned());
+        Some(RecordVersionWrite {
+            change_id: String::new(),
+            editor,
+            created_at,
+        })
+    } else {
+        None
+    };
+
+    let ipld = json_to_ipld(&rec.record)
+        .map_err(|e| WireError::invalid_request(format!("failed to convert seeded record: {e}")))?;
+    let encoded = encode_cbor(&ipld)
+        .map_err(|e| WireError::invalid_request(format!("failed to encode seeded record: {e}")))?;
+    let body = RecordBody::new(encoded).map_err(|e| WireError::invalid_request(e.to_string()))?;
+    let cid = body.cid();
+    let result = SeedResultOut {
+        uri: format!("at://{repo_did}/{col}/{rk}"),
+        cid: cid.to_string(),
+    };
+    let mut write = commit::put_record_write(
+        col,
+        rk,
+        SwapCondition::Any,
+        cid,
+        Bytes::from(body.into_bytes()),
+    );
+    write.version = per_record_version;
+
+    Ok((write, result))
+}
+
 /// Seeds or updates a foster shadow repository with manifest, records, and
 /// deletions (`org.tangled.temp.server.seedRepo`).
 pub async fn foster_seed_repo(svc: &KnotService, input: SeedRepoInput) -> CoreResult<SeedRepoOut> {
@@ -517,34 +610,12 @@ pub async fn foster_seed_repo(svc: &KnotService, input: SeedRepoInput) -> CoreRe
 
     ensure_shadow_not_retired(svc, &input.repo_did).await?;
 
-    let owner_str = input
-        .manifest
-        .get("declaration")
-        .and_then(|d| d.get("owner"))
-        .and_then(Value::as_str)
-        .or_else(|| input.manifest.get("owner").and_then(Value::as_str))
-        .ok_or_else(|| WireError::invalid_request("seedRepo manifest missing owner DID"))?;
-    let name_str = input
-        .manifest
-        .get("declaration")
-        .and_then(|d| d.get("name"))
-        .and_then(Value::as_str)
-        .or_else(|| input.manifest.get("name").and_then(Value::as_str))
-        .ok_or_else(|| WireError::invalid_request("seedRepo manifest missing repo name"))?;
-
-    let owner = AccountDid::new(owner_str)?;
-    let repo_name = RepoName::new(name_str)?;
+    let (owner, repo_name, description) = SeedManifestHeader::parse(input.manifest)?;
     let rkey = RepoRkey::from_repo_name(&repo_name)?;
     let default_branch = BranchName::new("main")?;
     let now = svc.now_unix_seconds();
     let now_rfc3339 = now.to_rfc3339_utc();
 
-    let description = input
-        .manifest
-        .get("description")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
     let has_input_manifest = input
         .records
         .iter()
@@ -555,25 +626,26 @@ pub async fn foster_seed_repo(svc: &KnotService, input: SeedRepoInput) -> CoreRe
         .any(|r| r.collection == GIT_REFS_COLLECTION && r.rkey == SELF_RKEY);
 
     let exists = svc.registry.get_repo(&input.repo_did).await?.is_some();
-    let synthesized_manifest_body = if !exists && !has_input_manifest {
-        let manifest = ManifestRecord::new(
-            owner.clone(),
-            repo_name.clone(),
-            ManifestMeta {
-                description: description.clone(),
-                contribution_policy: Some(ContributionPolicy::Anyone),
-                visibility: Some(Visibility::Public),
-                ..ManifestMeta::default()
-            },
-            now,
-            owner.clone(),
-        )?;
-        Some(manifest.body()?)
-    } else {
-        None
-    };
-
+    let mut writes = Vec::new();
     if !exists {
+        let synthesized_manifest_body = if has_input_manifest {
+            None
+        } else {
+            let manifest = ManifestRecord::new(
+                owner.clone(),
+                repo_name.clone(),
+                ManifestMeta {
+                    description: description.clone(),
+                    contribution_policy: Some(ContributionPolicy::Anyone),
+                    visibility: Some(Visibility::Public),
+                    ..ManifestMeta::default()
+                },
+                now,
+                owner.clone(),
+            )?;
+            Some(manifest.body()?)
+        };
+
         let hosted = HostedRepo {
             did: input.repo_did.clone(),
             owner: owner.clone(),
@@ -586,14 +658,11 @@ pub async fn foster_seed_repo(svc: &KnotService, input: SeedRepoInput) -> CoreRe
             contribution_policy: ContributionPolicy::Anyone,
             default_branch: default_branch.clone(),
             description,
-            created_at_secs: now.get(),
+            created_at_secs: now,
         };
         svc.registry.register_repo(hosted.clone()).await?;
         svc.meta.create_repo(hosted).await?;
-    }
 
-    let mut writes = Vec::new();
-    if !exists {
         if let Some(manifest_body) = synthesized_manifest_body {
             writes.push(commit::put_record_write(
                 manifest_collection(),
@@ -616,54 +685,10 @@ pub async fn foster_seed_repo(svc: &KnotService, input: SeedRepoInput) -> CoreRe
     }
 
     let mut results = Vec::with_capacity(input.records.len());
-    for rec in input.records {
-        let col = RecordCollection::new(&rec.collection)?;
-        let rk = RecordRkey::new(&rec.rkey)?;
-        let per_record_version = if is_versioned_social_collection(col.as_str()) {
-            let editor = rec
-                .record
-                .get("x-tngl-editor")
-                .or_else(|| rec.record.get("author"))
-                .and_then(Value::as_str)
-                .and_then(|s| AccountDid::new(s).ok())
-                .unwrap_or_else(|| owner.clone());
-            let created_at = rec
-                .record
-                .get("createdAt")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| now_rfc3339.clone());
-            Some(RecordVersionWrite {
-                change_id: String::new(),
-                editor,
-                created_at,
-            })
-        } else {
-            None
-        };
-        let ipld = json_to_ipld(&rec.record).map_err(|e| {
-            WireError::invalid_request(format!("failed to convert seeded record: {e}"))
-        })?;
-        let encoded = encode_cbor(&ipld).map_err(|e| {
-            WireError::invalid_request(format!("failed to encode seeded record: {e}"))
-        })?;
-        let body =
-            RecordBody::new(encoded).map_err(|e| WireError::invalid_request(e.to_string()))?;
-        let cid = body.cid();
-        results.push(SeedResultOut {
-            uri: format!("at://{}/{col}/{rk}", input.repo_did),
-            cid: cid.to_string(),
-        });
-        let mut write = commit::put_record_write(
-            col,
-            rk,
-            SwapCondition::Any,
-            cid,
-            Bytes::from(body.into_bytes()),
-        );
-        write.version = per_record_version;
+    for rec in &input.records {
+        let (write, res) = encode_seeded_record(&input.repo_did, &owner, &now_rfc3339, rec)?;
         writes.push(write);
+        results.push(res);
     }
 
     for del in input.deletes {
@@ -673,14 +698,15 @@ pub async fn foster_seed_repo(svc: &KnotService, input: SeedRepoInput) -> CoreRe
     }
 
     if !writes.is_empty() {
-        spaces::commit_records_and_notify(
+        publish::commit_records_and_notify(
             svc,
             &input.repo_did,
             Visibility::Public,
             writes,
-            Some((&owner, now)),
-            None,
-            false,
+            CommitOptions {
+                version_stamp: Some((&owner, now)),
+                ..CommitOptions::default()
+            },
         )
         .await?;
     }
@@ -724,14 +750,12 @@ pub async fn foster_remint_shadow(
         .await?
         .ok_or_else(|| WireError::repo_not_found("repository not found on this knot"))?;
 
-    let committed = spaces::commit_records_and_notify(
+    let committed = publish::commit_records_and_notify(
         svc,
         &hosted.did,
         hosted.visibility,
         Vec::new(),
-        None,
-        None,
-        false,
+        CommitOptions::default(),
     )
     .await?;
 

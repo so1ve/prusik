@@ -7,7 +7,7 @@ use prusik_ports::{
 };
 use prusik_sqlite::firehose;
 use prusik_sqlite::migrations::FIREHOSE_MIGRATIONS;
-use prusik_types::{RepoDid, Tid};
+use prusik_types::{RepoDid, Tid, UnixSeconds};
 use rusqlite::Connection;
 use tokio::sync::broadcast;
 
@@ -78,7 +78,7 @@ impl FirehoseHub for SqliteFirehoseHub {
         let repo = repo.clone();
         let rev = *rev;
         spawn_db(conn, move |session| {
-            let now = SystemClock.now_unix_seconds();
+            let now = UnixSeconds::new(SystemClock.now_unix_seconds());
             let delivered = firehose::deliver_public_frame(session, &repo, &rev, &frame, now)?;
             if delivered.is_new {
                 // Broadcast while still holding the serialized SQLite mutex so
@@ -122,7 +122,7 @@ impl FirehoseReplay for SqliteFirehoseHub {
 
 #[cfg(test)]
 mod tests {
-    use prusik_atrepo::{Ipld, decode_frame, identity_frame, stamp_frame_seq};
+    use prusik_atproto::repo::{Ipld, decode_frame, identity_frame, stamp_frame_seq};
 
     use super::*;
 
@@ -194,10 +194,10 @@ mod tests {
 
     #[tokio::test]
     async fn firehose_persists_on_disk_coexists_with_registry_and_preserves_latest_seq_on_prune() {
-        use crate::SqliteRegistryStore;
+        use crate::SqliteRegistryTransport;
 
         let dir = tempfile::tempdir().unwrap();
-        let _registry = SqliteRegistryStore::open(dir.path()).unwrap();
+        let _registry = SqliteRegistryTransport::open(dir.path()).unwrap();
         let hub = SqliteFirehoseHub::open(dir.path()).unwrap();
         assert!(dir.path().join("registry.sqlite").exists());
         assert!(dir.path().join("firehose.sqlite").exists());

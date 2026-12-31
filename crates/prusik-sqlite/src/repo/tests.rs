@@ -1,42 +1,55 @@
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
-use prusik_atrepo::{Ipld, decode_car, encode};
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use prusik_atproto::repo::{self as atrepo, Ipld, decode_car, encode};
 use prusik_ports::{
     BlobListPage, CommitGraphPage, CommitGraphQuery, CommitHead, CommitRow, CompactionIndex,
-    CompactionSwapTx, HandoverRecord, HistoricalRecordBlock, HostedRepo, ImportState,
-    ListRecordVersionsQuery, ListRecordsQuery, OutboxEntry, PackIndex, PackLocation, PackMeta,
-    PackState, PortError, PrivateOpsPage, PushCommitTx, PushPack, RecordCidEntry, RecordCommitTx,
-    RecordVersionWrite, RecordVersionsPage, RecordWrite, RecordWriteKind, RefSnapshot, RefUpdate,
-    RepoPatch, SignedAtCommit, SocialIndexEntry, SocialStanding, SpaceLease, StoredBlobMeta,
-    StoredLfsObject, StoredRecord, SwapCondition, refs_snapshot_digest,
+    CompactionSwapTx, GitMetaReader, HandoverRecord, HistoricalRecordBlock, HostedRepo,
+    ImportState, ListRecordVersionsQuery, ListRecordsQuery, OutboxEntry, PackIndex, PackLocation,
+    PackMeta, PackState, PortError, PrivateOpsPage, PushCommitTx, PushPack, RecordCidEntry,
+    RecordCommitTx, RecordVersionWrite, RecordVersionsPage, RecordWrite, RecordWriteKind,
+    RefSnapshot, RefUpdate, RepoGitSnapshot, RepoMaintenanceState, RepoMetaStore, RepoPatch,
+    SignedAtCommit, SocialIndexEntry, SocialStanding, SpaceLease, StoredBlobMeta, StoredLfsObject,
+    StoredRecord, SwapCondition, decode_git_snapshot_ndjson_gz, encode_staged_pack_index_ndjson,
+    portable_async_trait, refs_snapshot_digest,
 };
 use prusik_types::{
     AccountDid, BlobCid, BranchName, ContributionPolicy, HandoverPhase, ImportStatusKind, KnotId,
-    ObjectKind, Oid, RecordCid, RecordCollection, RecordRkey, RefName, RefTransition, RepoDid,
-    RepoRole, ServiceDid, Sha256Digest, StorageUsage, Tid, UnixSeconds, Visibility,
+    ObjectFormat, ObjectKind, Oid, RecordCid, RecordCollection, RecordRkey, RefName, RefTransition,
+    RepoDid, RepoRole, ServiceDid, Sha256Digest, StorageUsage, Tid, UnixSeconds, Visibility,
 };
 use serde_json::json;
 
 use super::rpc::{
-    BlobCidReq, FailedImportInfo, LookupObjectsReq, OutboxFailureInfo, RepoAlarmHints,
-    RepoRpcOutcome, UNREFERENCED_LFS_GRACE_SECS, dispatch_repo_alarm_rpc, dispatch_repo_rpc,
-    preflight_staged_push,
+    BlobCidReq, CreateRepoReq, DeferRetiringPacksReq, DeleteRetiredPacksReq,
+    ExpiredRetiringPacksReq, ExportCarReq, FailedImportInfo, GetMaintenanceStateReq, GetRepoReq,
+    ListPendingOutboxReq, LookupObjectsReq, MissingRepoPolicy, NextMaintenanceDueAtReq,
+    OptB64Bytes, RecordOutboxFailureReq, RepoOp, RepoOpTransport, RepoRpcOutcome, RepoStoreClient,
+    RevReq, StageGitSnapshotReq, TakeDueCompactionReq, UNREFERENCED_LFS_GRACE_SECS,
+    UNVERIFIED_LFS_INITIAL_DELAY_SECS, dispatch_repo_rpc, preflight_staged_push, run_repo_op,
 };
-use super::{atproto, git, lfs, lifecycle, maintenance, schema};
+use super::{atproto, git, lfs, lifecycle, maintenance, schema, snapshot};
 use crate::migrations::REPO_MIGRATIONS;
+use crate::rpc_util::RpcMethod;
+use crate::rusqlite_session::{RusqliteSession as ConnSession, open_sqlite};
 use crate::session::{MAX_PORTABLE_SQL_INT, SqlExt, SqlParam, SqlSession, apply_migrations};
-use crate::test_support::{RusqliteSession, decode_err, decode_ok, sample_repo, sha1_oid};
+use crate::test_support::{
+    RusqliteSession, block_on, decode_err, decode_ok, sample_repo, sha1_oid,
+};
 
 const NOW_SECS: i64 = 1_700_000_000;
+const NOW: UnixSeconds = UnixSeconds::new(NOW_SECS);
 const NOW_MICROS: u64 = 1_700_000_000_000_000;
 
 fn setup_repo() -> (RusqliteSession, HostedRepo) {
     let session = RusqliteSession::in_memory(true);
-    schema::migrate_repo(&session, NOW_SECS).unwrap();
+    schema::migrate_repo(&session, NOW).unwrap();
     schema::init_staged_index_tables(&session).unwrap();
     let repo = sample_repo(
         "did:plc:repo00000000000000000001",
@@ -44,16 +57,18 @@ fn setup_repo() -> (RusqliteSession, HostedRepo) {
         "prusik",
         "prusik",
     );
+    let req = CreateRepoReq(repo.clone());
     let outcome = dispatch_repo_rpc(
         &session,
-        "createRepo",
-        &serde_json::to_string(&repo).unwrap(),
-        NOW_SECS,
+        CreateRepoReq::METHOD,
+        &serde_json::to_string(&req).unwrap(),
+        NOW,
         NOW_MICROS,
         None,
     );
     decode_ok::<()>(&outcome.envelope_json);
-    assert_eq!(outcome.alarm_hints, RepoAlarmHints::default());
+    assert_eq!(outcome.next_alarm_at_secs, None);
+    assert!(!outcome.clear_alarm);
     assert!(outcome.failed_import.is_none());
     (session, repo)
 }
@@ -71,11 +86,11 @@ fn cbor_record(label: &str) -> (RecordCid, Bytes) {
 }
 
 fn signed_commit_for(repo_did: &RepoDid, rev: Tid, records: &[StoredRecord]) -> SignedAtCommit {
-    let tree_entries: std::collections::BTreeMap<String, prusik_atrepo::Cid> = records
+    let tree_entries: std::collections::BTreeMap<String, atrepo::Cid> = records
         .iter()
         .map(|r| (format!("{}/{}", r.collection, r.rkey), r.cid.cid()))
         .collect();
-    let mst_tree = prusik_atrepo::build(&tree_entries).unwrap();
+    let mst_tree = atrepo::build(&tree_entries).unwrap();
     let data_cid = RecordCid::new(mst_tree.root).unwrap();
 
     let mut commit_map = std::collections::BTreeMap::new();
@@ -108,10 +123,16 @@ fn rpc_call(
         session,
         method,
         &serde_json::to_string(payload).unwrap(),
-        NOW_SECS,
+        NOW,
         NOW_MICROS,
         stage_id,
     )
+}
+
+fn rpc_typed<M: RpcMethod>(session: &RusqliteSession, req: &M) -> (M::Response, RepoRpcOutcome) {
+    let outcome = rpc_call(session, M::METHOD, req, None);
+    let val = decode_ok::<M::Response>(&outcome.envelope_json);
+    (val, outcome)
 }
 
 #[test]
@@ -188,18 +209,42 @@ fn lifecycle_import_handover_storage_and_delete_repo_rpcs() {
         decode_ok(&rpc_call(&session, "getHandover", &json!({}), None).envelope_json);
     assert_eq!(loaded_handover, Some(handover));
 
-    // deleteRepo clears all user tables while preserving _schema_migrations,
-    // and sets alarm_hints.clear_alarms = true.
+    // Persisted maintenance state is also wiped by deleteRepo.
+    let (_, put_m) = rpc_typed(
+        &session,
+        &RepoMaintenanceState {
+            compaction_retry_count: 2,
+            compaction_next_retry_at: Some(UnixSeconds::new(NOW_SECS + 60)),
+            ..RepoMaintenanceState::default()
+        },
+    );
+    assert_eq!(
+        put_m.next_alarm_at_secs,
+        Some(UnixSeconds::new(NOW_SECS + 60))
+    );
+
+    // deleteRepo clears all user tables (including repo_maintenance_state)
+    // while preserving _schema_migrations, and sets clear_alarm = true.
     let del = rpc_call(&session, "deleteRepo", &json!({}), None);
     decode_ok::<()>(&del.envelope_json);
-    assert!(del.alarm_hints.clear_alarms);
+    assert!(del.clear_alarm);
+    assert_eq!(del.next_alarm_at_secs, None);
     assert_eq!(schema::load_repo_meta(&session).unwrap(), None);
     assert_eq!(lifecycle::get_import_state(&session).unwrap(), None);
     assert_eq!(lifecycle::get_handover(&session).unwrap(), None);
+    assert_eq!(
+        maintenance::get_maintenance_state(&session).unwrap(),
+        RepoMaintenanceState::default()
+    );
     let mig_count: i64 = session
         .fetch_one("SELECT COUNT(*) FROM _schema_migrations", &[])
         .unwrap();
-    assert_eq!(mig_count, 3);
+    assert_eq!(mig_count, REPO_MIGRATIONS.len() as i64);
+
+    // Empty braced RpcMethod structs serialize to "{}" and StageGitSnapshotReq
+    // exposes its typed method name.
+    assert_eq!(serde_json::to_string(&GetRepoReq {}).unwrap(), "{}");
+    assert_eq!(StageGitSnapshotReq::METHOD, "stageGitSnapshot");
 
     // Unknown RPC method returns Unsupported.
     let unknown = rpc_call(&session, "noSuchMethod", &json!({}), None);
@@ -260,7 +305,7 @@ fn inline_push_respects_100_param_cap_delta_upgrade_lookup_and_empty_inline_byte
                 object_count: 150,
                 inline_bytes: Some(Bytes::new()), // empty blob preserved!
                 state: PackState::Active,
-                created_at_secs: NOW_SECS,
+                created_at_secs: NOW,
                 clean: false,
             },
             index: PackIndex::Inline {
@@ -277,14 +322,14 @@ fn inline_push_respects_100_param_cap_delta_upgrade_lookup_and_empty_inline_byte
             frame: Bytes::from_static(b"frame"),
             delivered: false,
             attempts: 0,
-            next_retry_at_secs: NOW_SECS,
+            next_retry_at_secs: NOW,
         }),
     };
 
     let res = rpc_call(&session, "commitPush", &tx, None);
     decode_ok::<()>(&res.envelope_json);
-    assert!(res.alarm_hints.schedule_next_alarm);
-    assert_eq!(res.alarm_hints.schedule_unreferenced_lfs_delay_secs, None);
+    assert_eq!(res.next_alarm_at_secs, Some(NOW));
+    assert!(!res.clear_alarm);
 
     // listRefs reflects created ref and updated default_branch.
     let refs: RefSnapshot =
@@ -313,7 +358,7 @@ fn inline_push_respects_100_param_cap_delta_upgrade_lookup_and_empty_inline_byte
             &session,
             "lookupObjects",
             &LookupObjectsReq {
-                oids: Cow::Borrowed(&query_oids),
+                oids: query_oids,
                 max_delta_depth: 0,
             },
             None,
@@ -365,7 +410,7 @@ fn inline_push_respects_100_param_cap_delta_upgrade_lookup_and_empty_inline_byte
                 object_count: 2,
                 inline_bytes: None,
                 state: PackState::Active,
-                created_at_secs: NOW_SECS + 1,
+                created_at_secs: UnixSeconds::new(NOW_SECS + 1),
                 clean: false,
             },
             index: PackIndex::Inline {
@@ -462,7 +507,7 @@ fn staged_index_preflight_atomic_merge_cas_rollback_and_compaction() {
                 object_count: 30,
                 inline_bytes: None,
                 state: PackState::Active,
-                created_at_secs: NOW_SECS,
+                created_at_secs: NOW,
                 clean: false,
             },
             index: PackIndex::Staged {
@@ -480,7 +525,7 @@ fn staged_index_preflight_atomic_merge_cas_rollback_and_compaction() {
         &session,
         "commitPush",
         &staged_payload,
-        NOW_SECS,
+        NOW,
         NOW_MICROS,
         None,
     );
@@ -501,7 +546,7 @@ fn staged_index_preflight_atomic_merge_cas_rollback_and_compaction() {
         &session,
         "commitPush",
         &staged_payload,
-        NOW_SECS,
+        NOW,
         NOW_MICROS,
         Some(stage_id),
     );
@@ -541,7 +586,7 @@ fn staged_index_preflight_atomic_merge_cas_rollback_and_compaction() {
         &session,
         "commitPush",
         &conflict_payload,
-        NOW_SECS,
+        NOW,
         NOW_MICROS,
         Some(bad_stage),
     );
@@ -576,7 +621,7 @@ fn staged_index_preflight_atomic_merge_cas_rollback_and_compaction() {
             object_count: 1,
             inline_bytes: None,
             state: PackState::Active,
-            created_at_secs: NOW_SECS + 10,
+            created_at_secs: UnixSeconds::new(NOW_SECS + 10),
             clean: false,
         },
         objects: CompactionIndex::Staged {
@@ -588,7 +633,10 @@ fn staged_index_preflight_atomic_merge_cas_rollback_and_compaction() {
     };
     let compact_out = rpc_call(&session, "applyCompaction", &swap_tx, Some(compact_stage));
     decode_ok::<()>(&compact_out.envelope_json);
-    assert!(compact_out.alarm_hints.schedule_next_alarm);
+    assert_eq!(
+        compact_out.next_alarm_at_secs,
+        Some(UnixSeconds::new(NOW_SECS + 300))
+    );
 
     // Surviving commit points to pack-l1; unreachable blobs and commits pruned.
     let post_objs = git::lookup_objects(&session, &[c1, sha1_oid(0x31, 1)], 0).unwrap();
@@ -718,7 +766,7 @@ fn deep_diamond_dag_count_reachable_and_batched_query_commits() {
                 object_count: 315,
                 inline_bytes: None,
                 state: PackState::Active,
-                created_at_secs: NOW_SECS,
+                created_at_secs: NOW,
                 clean: false,
             },
             index: PackIndex::Inline {
@@ -938,19 +986,19 @@ fn atproto_records_versions_export_car_blobs_social_spaces_jti_and_private_ops()
             frame: Bytes::from_static(b"pub-1"),
             delivered: false,
             attempts: 0,
-            next_retry_at_secs: NOW_SECS,
+            next_retry_at_secs: NOW,
         }),
     };
     let out1 = rpc_call(&session, "commitRecords", &tx1, None);
     decode_ok::<()>(&out1.envelope_json);
-    assert!(out1.alarm_hints.schedule_next_alarm);
+    assert_eq!(out1.next_alarm_at_secs, Some(NOW));
 
     // Swap mismatch yields InvalidSwap with current_cid.
     let bad_swap = RecordCommitTx {
         writes: vec![RecordWrite {
             collection: ticket_col.clone(),
             rkey: RecordRkey::new("1").unwrap(),
-            swap: SwapCondition::Matches(cid2),
+            swap: SwapCondition::Matches { cid: cid2 },
             kind: RecordWriteKind::Delete,
             social: None,
             version: None,
@@ -960,6 +1008,11 @@ fn atproto_records_versions_export_car_blobs_social_spaces_jti_and_private_ops()
     };
     let err = decode_err(&rpc_call(&session, "commitRecords", &bad_swap, None).envelope_json);
     assert!(matches!(err, PortError::InvalidSwap { current_cid, .. } if current_cid == cid1));
+
+    // Deliver public outbox so the next private-only commit sees no pending
+    // alarm.
+    let (_, delivered_out) = rpc_typed(&session, &RevReq { rev: rev1 });
+    assert_eq!(delivered_out.next_alarm_at_secs, None);
 
     // Update record 1 with matching swapRecord + record version v2 + private
     // outbox op.
@@ -979,7 +1032,7 @@ fn atproto_records_versions_export_car_blobs_social_spaces_jti_and_private_ops()
         writes: vec![RecordWrite {
             collection: ticket_col.clone(),
             rkey: RecordRkey::new("1").unwrap(),
-            swap: SwapCondition::Matches(cid1),
+            swap: SwapCondition::Matches { cid: cid1 },
             kind: RecordWriteKind::Put {
                 cid: cid1_v2,
                 body: body1_v2,
@@ -999,12 +1052,12 @@ fn atproto_records_versions_export_car_blobs_social_spaces_jti_and_private_ops()
             frame: Bytes::from_static(b"priv-op-1"),
             delivered: false,
             attempts: 0,
-            next_retry_at_secs: 0,
+            next_retry_at_secs: UnixSeconds::new(0),
         }),
     };
     let out2 = rpc_call(&session, "commitRecords", &tx2, None);
     decode_ok::<()>(&out2.envelope_json);
-    assert!(!out2.alarm_hints.schedule_next_alarm);
+    assert_eq!(out2.next_alarm_at_secs, None);
 
     // Record reads, listings, versions, historical blocks, collections, head.
     let rec: Option<StoredRecord> = decode_ok(
@@ -1080,8 +1133,8 @@ fn atproto_records_versions_export_car_blobs_social_spaces_jti_and_private_ops()
         decode_ok(&rpc_call(&session, "head", &json!({}), None).envelope_json);
     assert_eq!(head, Some(commit2.clone()));
 
-    // exportCar calls prusik_atrepo::export_repo_car directly and yields valid
-    // CAR v1.
+    // exportCar calls prusik_atproto::repo::export_repo_car directly and yields
+    // valid CAR v1.
     let car_b64: Option<String> = decode_ok(
         &rpc_call(&session, "exportCar", &json!({ "path_filter": null }), None).envelope_json,
     );
@@ -1184,7 +1237,7 @@ fn atproto_records_versions_export_car_blobs_social_spaces_jti_and_private_ops()
                     mime_type: "application/octet-stream".to_owned(),
                     size: sz,
                     rev: Some(rev),
-                    created_at_secs: NOW_SECS,
+                    created_at_secs: NOW,
                 },
                 None,
             )
@@ -1238,7 +1291,7 @@ fn atproto_records_versions_export_car_blobs_social_spaces_jti_and_private_ops()
                 "expires_micros": NOW_MICROS + 5000
             }))
             .unwrap(),
-            NOW_SECS + 10,
+            UnixSeconds::new(NOW_SECS + 10),
             NOW_MICROS + 2000,
             None,
         )
@@ -1291,43 +1344,22 @@ fn atproto_records_versions_export_car_blobs_social_spaces_jti_and_private_ops()
 }
 
 #[test]
-fn lfs_hints_and_all_alarm_maintenance_rpcs() {
+fn lfs_schedules_and_all_unified_maintenance_rpcs() {
     let (session, repo) = setup_repo();
     let oid1 = Sha256Digest::hash(b"lfs-1");
     let oid2 = Sha256Digest::hash(b"lfs-2");
 
-    // Initially no LFS objects and no alarms; dead alarm RPCs return
-    // Unsupported.
+    // Initially no LFS objects, default maintenance state, and no pending
+    // alarms.
     assert!(!lfs::has_lfs_objects(&session).unwrap());
-    assert!(matches!(
-        decode_err(&dispatch_repo_alarm_rpc(
-            &session,
-            "hasLfsObjects",
-            "{}",
-            NOW_SECS
-        )),
-        PortError::Unsupported(_)
-    ));
-    assert!(matches!(
-        decode_err(&dispatch_repo_alarm_rpc(
-            &session,
-            "loadRepoMeta",
-            "{}",
-            NOW_SECS
-        )),
-        PortError::Unsupported(_)
-    ));
-    assert_eq!(
-        decode_ok::<Option<i64>>(&dispatch_repo_alarm_rpc(
-            &session,
-            "nextAlarmAtSecs",
-            "{}",
-            NOW_SECS
-        )),
-        None
-    );
+    let (init_state, _) = rpc_typed(&session, &GetMaintenanceStateReq {});
+    assert_eq!(init_state, RepoMaintenanceState::default());
+    let (init_due, _) = rpc_typed(&session, &NextMaintenanceDueAtReq {});
+    assert_eq!(init_due, None);
 
-    // recordLfsObject sets unreferenced grace hint + schedule_next_alarm.
+    // recordLfsObject persists lfs_unreferenced_due_at = now + 24h and returns
+    // next_alarm_at_secs.
+    let expected_unreferenced = UnixSeconds::new(NOW_SECS + UNREFERENCED_LFS_GRACE_SECS as i64);
     let rec = rpc_call(
         &session,
         "recordLfsObject",
@@ -1335,14 +1367,18 @@ fn lfs_hints_and_all_alarm_maintenance_rpcs() {
         None,
     );
     decode_ok::<()>(&rec.envelope_json);
-    assert!(rec.alarm_hints.schedule_next_alarm);
+    assert_eq!(rec.next_alarm_at_secs, Some(expected_unreferenced));
     assert_eq!(
-        rec.alarm_hints.schedule_unreferenced_lfs_delay_secs,
-        Some(UNREFERENCED_LFS_GRACE_SECS)
+        maintenance::get_maintenance_state(&session)
+            .unwrap()
+            .lfs_unreferenced_due_at,
+        Some(expected_unreferenced)
     );
     assert!(lfs::has_lfs_objects(&session).unwrap());
 
-    // lookupLfsObjects hit -> no unverified hint; miss -> sets unverified hint.
+    // lookupLfsObjects hit -> no unverified schedule; miss -> schedules
+    // lfs_unverified_due_at = now + UNVERIFIED_LFS_INITIAL_DELAY_SECS (earlier
+    // than 24h unreferenced grace!).
     let hit = rpc_call(
         &session,
         "lookupLfsObjects",
@@ -1351,24 +1387,62 @@ fn lfs_hints_and_all_alarm_maintenance_rpcs() {
     );
     let found: HashMap<Sha256Digest, u64> = decode_ok(&hit.envelope_json);
     assert_eq!(found.get(&oid1), Some(&1024));
-    assert!(!hit.alarm_hints.schedule_unverified_lfs);
+    assert_eq!(hit.next_alarm_at_secs, None);
+    assert_eq!(
+        maintenance::get_maintenance_state(&session)
+            .unwrap()
+            .lfs_unverified_due_at,
+        None
+    );
 
+    let expected_unverified = UnixSeconds::new(NOW_SECS + UNVERIFIED_LFS_INITIAL_DELAY_SECS as i64);
     let miss = rpc_call(
         &session,
         "lookupLfsObjects",
         &json!({ "oids": [oid1, oid2] }),
         None,
     );
-    assert!(miss.alarm_hints.schedule_unverified_lfs);
-    assert!(miss.alarm_hints.schedule_next_alarm);
+    decode_ok::<HashMap<Sha256Digest, u64>>(&miss.envelope_json);
+    assert_eq!(miss.next_alarm_at_secs, Some(expected_unverified));
+    assert_eq!(
+        maintenance::get_maintenance_state(&session)
+            .unwrap()
+            .lfs_unverified_due_at,
+        Some(expected_unverified)
+    );
+
+    // Folding schedule helpers preserve earlier timestamps and advance backward
+    // when an earlier due_at is provided.
+    maintenance::schedule_lfs_unverified_due(
+        &session,
+        UnixSeconds::new(expected_unverified.get() + 500),
+    )
+    .unwrap();
+    assert_eq!(
+        maintenance::get_maintenance_state(&session)
+            .unwrap()
+            .lfs_unverified_due_at,
+        Some(expected_unverified)
+    );
+    maintenance::schedule_lfs_unverified_due(
+        &session,
+        UnixSeconds::new(expected_unverified.get() - 100),
+    )
+    .unwrap();
+    assert_eq!(
+        maintenance::get_maintenance_state(&session)
+            .unwrap()
+            .lfs_unverified_due_at,
+        Some(UnixSeconds::new(expected_unverified.get() - 100))
+    );
 
     // listLfsObjects & deleteLfsObjects
     let listed: Vec<StoredLfsObject> =
         decode_ok(&rpc_call(&session, "listLfsObjects", &json!({}), None).envelope_json);
     assert_eq!(listed.len(), 1);
 
-    // Ref delete on a repo WITH LFS objects sets
-    // schedule_unreferenced_lfs_delay_secs = Some(0).
+    // Ref delete on a repo WITH LFS objects folds lfs_unreferenced_due_at to
+    // NOW (0 delay) and returns next_alarm_at_secs = Some(NOW).
     let ref_main = RefName::new("refs/heads/main").unwrap();
     let tip = sha1_oid(0x44, 1);
     decode_ok::<()>(
@@ -1407,12 +1481,16 @@ fn lfs_hints_and_all_alarm_maintenance_rpcs() {
         None,
     );
     decode_ok::<()>(&del_ref_out.envelope_json);
+    assert_eq!(del_ref_out.next_alarm_at_secs, Some(NOW));
     assert_eq!(
-        del_ref_out.alarm_hints.schedule_unreferenced_lfs_delay_secs,
-        Some(0)
+        maintenance::get_maintenance_state(&session)
+            .unwrap()
+            .lfs_unreferenced_due_at,
+        Some(NOW)
     );
-    assert!(del_ref_out.alarm_hints.schedule_next_alarm);
 
+    // Clear LFS timers via putMaintenanceState and delete LFS row.
+    rpc_typed(&session, &RepoMaintenanceState::default());
     let deleted_lfs: u64 = decode_ok(
         &rpc_call(
             &session,
@@ -1445,9 +1523,9 @@ fn lfs_hints_and_all_alarm_maintenance_rpcs() {
                         object_count: 1,
                         inline_bytes: None,
                         state: PackState::Retiring {
-                            retiring_at_secs: NOW_SECS + 50,
+                            retiring_at_secs: UnixSeconds::new(NOW_SECS + 50),
                         },
-                        created_at_secs: NOW_SECS,
+                        created_at_secs: NOW,
                         clean: false,
                     },
                     index: PackIndex::Inline {
@@ -1472,7 +1550,7 @@ fn lfs_hints_and_all_alarm_maintenance_rpcs() {
                     frame: Bytes::from_static(b"outbox-frame"),
                     delivered: false,
                     attempts: 0,
-                    next_retry_at_secs: NOW_SECS + 10,
+                    next_retry_at_secs: UnixSeconds::new(NOW_SECS + 10),
                 }),
             },
             None,
@@ -1486,113 +1564,172 @@ fn lfs_hints_and_all_alarm_maintenance_rpcs() {
         None,
     );
     decode_ok::<()>(&sched.envelope_json);
-    assert!(sched.alarm_hints.schedule_next_alarm);
-
-    // Earliest alarm is outbox at NOW_SECS + 10 (vs compaction +30, retiring
-    // pack +50).
     assert_eq!(
-        decode_ok::<Option<i64>>(&dispatch_repo_alarm_rpc(
-            &session,
-            "nextAlarmAtSecs",
-            "{}",
-            NOW_SECS
-        )),
-        Some(NOW_SECS + 10)
+        sched.next_alarm_at_secs,
+        Some(UnixSeconds::new(NOW_SECS + 10))
     );
 
-    // Outbox pending + failure backoff + delivered.
-    let pending: Vec<OutboxEntry> = decode_ok(&dispatch_repo_alarm_rpc(
+    // Earliest alarm is outbox at NOW_SECS + 10 (vs compaction +30, retiring
+    // pack +50), unless a repo_maintenance_state timer is even earlier (+5).
+    let (due_before_state, _) = rpc_typed(&session, &NextMaintenanceDueAtReq {});
+    assert_eq!(due_before_state, Some(UnixSeconds::new(NOW_SECS + 10)));
+
+    let custom_state = RepoMaintenanceState {
+        compaction_retry_count: 1,
+        compaction_next_retry_at: Some(UnixSeconds::new(NOW_SECS + 25)),
+        lfs_unverified_due_at: None,
+        lfs_unreferenced_due_at: None,
+        retired_packs_retry_count: 3,
+        retired_packs_next_retry_at: Some(UnixSeconds::new(NOW_SECS + 5)),
+    };
+    let (_, put_out) = rpc_typed(&session, &custom_state);
+    assert_eq!(
+        put_out.next_alarm_at_secs,
+        Some(UnixSeconds::new(NOW_SECS + 5))
+    );
+    let (roundtrip_state, _) = rpc_typed(&session, &GetMaintenanceStateReq {});
+    assert_eq!(roundtrip_state, custom_state);
+    rpc_typed(&session, &RepoMaintenanceState::default());
+
+    // Outbox pending + explicit failure backoff + delivered via unified
+    // repoRpc.
+    let (pending, _) = rpc_typed(
         &session,
-        "pendingOutbox",
-        r#"{"limit":10}"#,
-        NOW_SECS + 10,
-    ));
+        &ListPendingOutboxReq {
+            now: UnixSeconds::new(NOW_SECS + 10),
+            limit: 10,
+        },
+    );
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].rev, rev);
+    assert_eq!(pending[0].attempts, 0);
 
-    let fail1: Option<OutboxFailureInfo> = decode_ok(&dispatch_repo_alarm_rpc(
+    let (_, fail_out) = rpc_typed(
         &session,
-        "recordOutboxFailure",
-        &serde_json::to_string(&json!({ "rev": rev })).unwrap(),
-        NOW_SECS + 10,
-    ));
+        &RecordOutboxFailureReq {
+            rev,
+            next_retry_at: UnixSeconds::new(NOW_SECS + 12),
+        },
+    );
     assert_eq!(
-        fail1,
-        Some(OutboxFailureInfo {
-            attempts: 1,
-            next_retry_at_secs: NOW_SECS + 12, // 2^1 = 2s
-        })
+        fail_out.next_alarm_at_secs,
+        Some(UnixSeconds::new(NOW_SECS + 12))
     );
     assert!(maintenance::has_pending_public_outbox(&session).unwrap());
 
-    decode_ok::<()>(&dispatch_repo_alarm_rpc(
+    let (retried, _) = rpc_typed(
         &session,
-        "markOutboxDelivered",
-        &serde_json::to_string(&json!({ "rev": rev })).unwrap(),
-        NOW_SECS + 12,
-    ));
+        &ListPendingOutboxReq {
+            now: UnixSeconds::new(NOW_SECS + 12),
+            limit: 10,
+        },
+    );
+    assert_eq!(retried.len(), 1);
+    assert_eq!(retried[0].attempts, 1);
+
+    let (_, delivered_out) = rpc_typed(&session, &RevReq { rev });
+    assert_eq!(
+        delivered_out.next_alarm_at_secs,
+        Some(UnixSeconds::new(NOW_SECS + 30))
+    );
     assert!(!maintenance::has_pending_public_outbox(&session).unwrap());
 
     // Compaction due check & atomic take.
-    assert!(!decode_ok::<bool>(&dispatch_repo_alarm_rpc(
+    assert!(
+        !rpc_typed(
+            &session,
+            &TakeDueCompactionReq {
+                now: UnixSeconds::new(NOW_SECS + 29),
+            }
+        )
+        .0
+    );
+    let (taken, take_out) = rpc_typed(
         &session,
-        "takeDueCompaction",
-        "{}",
-        NOW_SECS + 29
-    )));
-    assert!(decode_ok::<bool>(&dispatch_repo_alarm_rpc(
-        &session,
-        "takeDueCompaction",
-        "{}",
-        NOW_SECS + 30
-    )));
-    assert!(!decode_ok::<bool>(&dispatch_repo_alarm_rpc(
-        &session,
-        "takeDueCompaction",
-        "{}",
-        NOW_SECS + 31
-    )));
-
-    // Retiring packs: expired, defer, then delete (also cleans git_objects).
-    let exp: Vec<PackMeta> = decode_ok(&dispatch_repo_alarm_rpc(
-        &session,
-        "expiredRetiringPacks",
-        r#"{"limit":10}"#,
-        NOW_SECS + 50,
-    ));
-    assert_eq!(exp.len(), 1);
-    assert_eq!(exp[0].pack_id, "retiring-1");
-
-    let deferred: usize = decode_ok(&dispatch_repo_alarm_rpc(
-        &session,
-        "deferRetiringPacks",
-        &serde_json::to_string(&json!({
-            "pack_ids": ["retiring-1"],
-            "next_retiring_at_secs": NOW_SECS + 110
-        }))
-        .unwrap(),
-        NOW_SECS + 50,
-    ));
-    assert_eq!(deferred, 1);
+        &TakeDueCompactionReq {
+            now: UnixSeconds::new(NOW_SECS + 30),
+        },
+    );
+    assert!(taken);
     assert_eq!(
-        maintenance::next_repo_alarm_at_secs(&session).unwrap(),
-        Some(NOW_SECS + 110)
+        take_out.next_alarm_at_secs,
+        Some(UnixSeconds::new(NOW_SECS + 50))
+    );
+    assert!(
+        !rpc_typed(
+            &session,
+            &TakeDueCompactionReq {
+                now: UnixSeconds::new(NOW_SECS + 31),
+            }
+        )
+        .0
     );
 
-    let deleted_packs: usize = decode_ok(&dispatch_repo_alarm_rpc(
+    // Retiring packs: expired (both limited and unlimited LIMIT -1), defer,
+    // then delete (also cleans git_objects).
+    let (exp_lim, _) = rpc_typed(
         &session,
-        "deleteRetiredPacks",
-        r#"{"pack_ids":["retiring-1"]}"#,
-        NOW_SECS + 110,
-    ));
+        &ExpiredRetiringPacksReq {
+            now: UnixSeconds::new(NOW_SECS + 50),
+            limit: Some(10),
+        },
+    );
+    assert_eq!(exp_lim.len(), 1);
+    assert_eq!(exp_lim[0].pack_id, "retiring-1");
+    let (exp_all, _) = rpc_typed(
+        &session,
+        &ExpiredRetiringPacksReq {
+            now: UnixSeconds::new(NOW_SECS + 50),
+            limit: None,
+        },
+    );
+    assert_eq!(exp_all, exp_lim);
+
+    let pack_ids = vec!["retiring-1".to_owned()];
+    // Empty pack_ids short-circuit cleanly without scheduling an alarm.
+    let (_, empty_defer_out) = rpc_typed(
+        &session,
+        &DeferRetiringPacksReq {
+            pack_ids: Vec::new(),
+            new_retiring_at: UnixSeconds::new(NOW_SECS + 110),
+        },
+    );
+    assert_eq!(empty_defer_out.next_alarm_at_secs, None);
+    let (empty_deleted, empty_del_out) = rpc_typed(
+        &session,
+        &DeleteRetiredPacksReq {
+            pack_ids: Vec::new(),
+        },
+    );
+    assert_eq!(empty_deleted, 0);
+    assert_eq!(empty_del_out.next_alarm_at_secs, None);
+
+    let (_, defer_out) = rpc_typed(
+        &session,
+        &DeferRetiringPacksReq {
+            pack_ids: pack_ids.clone(),
+            new_retiring_at: UnixSeconds::new(NOW_SECS + 110),
+        },
+    );
+    assert_eq!(
+        defer_out.next_alarm_at_secs,
+        Some(UnixSeconds::new(NOW_SECS + 110))
+    );
+    assert_eq!(
+        maintenance::next_maintenance_due_at(&session).unwrap(),
+        Some(UnixSeconds::new(NOW_SECS + 110))
+    );
+
+    let (deleted_packs, del_packs_out) = rpc_typed(&session, &DeleteRetiredPacksReq { pack_ids });
     assert_eq!(deleted_packs, 1);
+    assert_eq!(del_packs_out.next_alarm_at_secs, None);
     assert!(
         git::lookup_objects(&session, &[sha1_oid(0x77, 1)], 0)
             .unwrap()
             .is_empty()
     );
     assert_eq!(
-        maintenance::next_repo_alarm_at_secs(&session).unwrap(),
+        maintenance::next_maintenance_due_at(&session).unwrap(),
         None
     );
 }
@@ -1604,7 +1741,7 @@ fn migration_0003_pack_clean_backfill_rules() {
                     import_status: Option<&str>|
      -> Vec<PackMeta> {
         let session = RusqliteSession::in_memory(true);
-        apply_migrations(&session, &REPO_MIGRATIONS[..2], NOW_SECS).unwrap();
+        apply_migrations(&session, &REPO_MIGRATIONS[..2], NOW).unwrap();
         let repo = sample_repo(
             "did:plc:repo00000000000000000099",
             "did:plc:owner0000000000000000001",
@@ -1657,7 +1794,7 @@ fn migration_0003_pack_clean_backfill_rules() {
                 .unwrap();
         }
 
-        schema::migrate_repo(&session, NOW_SECS + 10).unwrap();
+        schema::migrate_repo(&session, UnixSeconds::new(NOW_SECS + 10)).unwrap();
         let listed = git::list_packs(&session).unwrap();
         let headers = git::list_pack_headers(&session).unwrap();
         assert_eq!(
@@ -1732,7 +1869,7 @@ fn commit_push_pack_clean_invariants() {
             object_count: 5,
             inline_bytes: inline,
             state: PackState::Active,
-            created_at_secs: NOW_SECS,
+            created_at_secs: NOW,
             clean,
         },
         index: PackIndex::Inline {
@@ -1755,7 +1892,7 @@ fn commit_push_pack_clean_invariants() {
     let (session, _) = setup_repo();
     git::commit_push(
         &session,
-        NOW_SECS,
+        NOW,
         &push_tx(
             vec![
                 RefUpdate {
@@ -1778,7 +1915,7 @@ fn commit_push_pack_clean_invariants() {
     // Public Create without a new pack keeps the single pack clean.
     git::commit_push(
         &session,
-        NOW_SECS + 1,
+        UnixSeconds::new(NOW_SECS + 1),
         &push_tx(
             vec![RefUpdate {
                 name: RefName::new("refs/tags/v1.1").unwrap(),
@@ -1795,7 +1932,7 @@ fn commit_push_pack_clean_invariants() {
     // dirty.
     git::commit_push(
         &session,
-        NOW_SECS + 2,
+        UnixSeconds::new(NOW_SECS + 2),
         &push_tx(
             vec![RefUpdate {
                 name: RefName::new("refs/heads/feat").unwrap(),
@@ -1814,7 +1951,7 @@ fn commit_push_pack_clean_invariants() {
     let (inline_session, _) = setup_repo();
     git::commit_push(
         &inline_session,
-        NOW_SECS,
+        NOW,
         &push_tx(
             vec![RefUpdate {
                 name: RefName::new("refs/heads/main").unwrap(),
@@ -1851,7 +1988,7 @@ fn commit_push_pack_clean_invariants() {
         let (s, _) = setup_repo();
         git::commit_push(
             &s,
-            NOW_SECS,
+            NOW,
             &push_tx(
                 vec![RefUpdate {
                     name: RefName::new("refs/heads/main").unwrap(),
@@ -1864,7 +2001,13 @@ fn commit_push_pack_clean_invariants() {
         .unwrap();
         assert!(git::list_pack_headers(&s).unwrap()[0].clean);
 
-        git::commit_push(&s, NOW_SECS + 1, &push_tx(vec![dirty_update], None), None).unwrap();
+        git::commit_push(
+            &s,
+            UnixSeconds::new(NOW_SECS + 1),
+            &push_tx(vec![dirty_update], None),
+            None,
+        )
+        .unwrap();
         assert!(!git::list_pack_headers(&s).unwrap()[0].clean);
     }
 
@@ -1873,7 +2016,7 @@ fn commit_push_pack_clean_invariants() {
     let (pre_non_public, _) = setup_repo();
     git::commit_push(
         &pre_non_public,
-        NOW_SECS,
+        NOW,
         &push_tx(
             vec![RefUpdate {
                 name: RefName::new("refs/tngl/keep/pr-9").unwrap(),
@@ -1886,7 +2029,7 @@ fn commit_push_pack_clean_invariants() {
     .unwrap();
     git::commit_push(
         &pre_non_public,
-        NOW_SECS + 1,
+        UnixSeconds::new(NOW_SECS + 1),
         &push_tx(
             vec![RefUpdate {
                 name: RefName::new("refs/heads/main").unwrap(),
@@ -1908,7 +2051,7 @@ fn apply_compaction_pack_clean_invariants() {
     let seed_push = |session: &RusqliteSession, pack_id: &str, ref_name: &str, oid: Oid| {
         git::commit_push(
             session,
-            NOW_SECS,
+            NOW,
             &PushCommitTx {
                 ref_updates: vec![RefUpdate {
                     name: RefName::new(ref_name).unwrap(),
@@ -1923,7 +2066,7 @@ fn apply_compaction_pack_clean_invariants() {
                         object_count: 1,
                         inline_bytes: None,
                         state: PackState::Active,
-                        created_at_secs: NOW_SECS,
+                        created_at_secs: NOW,
                         clean: false,
                     },
                     index: PackIndex::Inline {
@@ -1957,7 +2100,7 @@ fn apply_compaction_pack_clean_invariants() {
                 object_count: 1,
                 inline_bytes: inline,
                 state: PackState::Active,
-                created_at_secs: NOW_SECS + 10,
+                created_at_secs: UnixSeconds::new(NOW_SECS + 10),
                 clean,
             },
             objects: CompactionIndex::Inline {
@@ -2042,7 +2185,7 @@ fn apply_compaction_pack_clean_invariants() {
     seed_push(&s_keep, "l0-1", "refs/heads/main", c1);
     git::commit_push(
         &s_keep,
-        NOW_SECS + 1,
+        UnixSeconds::new(NOW_SECS + 1),
         &PushCommitTx {
             ref_updates: vec![RefUpdate {
                 name: RefName::new("refs/tngl/keep/pr-5").unwrap(),
@@ -2081,7 +2224,7 @@ fn apply_compaction_forces_clean_false_on_concurrent_ref_delete_or_force_push() 
         let (session, _) = setup_repo();
         git::commit_push(
             &session,
-            NOW_SECS,
+            NOW,
             &PushCommitTx {
                 ref_updates: vec![
                     RefUpdate {
@@ -2102,7 +2245,7 @@ fn apply_compaction_forces_clean_false_on_concurrent_ref_delete_or_force_push() 
                         object_count: 2,
                         inline_bytes: None,
                         state: PackState::Active,
-                        created_at_secs: NOW_SECS,
+                        created_at_secs: NOW,
                         clean: true,
                     },
                     index: PackIndex::Inline {
@@ -2150,7 +2293,7 @@ fn apply_compaction_forces_clean_false_on_concurrent_ref_delete_or_force_push() 
             object_count: 2,
             inline_bytes: None,
             state: PackState::Active,
-            created_at_secs: NOW_SECS + 10,
+            created_at_secs: UnixSeconds::new(NOW_SECS + 10),
             clean: true,
         },
         objects: CompactionIndex::Inline {
@@ -2196,7 +2339,7 @@ fn apply_compaction_forces_clean_false_on_concurrent_ref_delete_or_force_push() 
     let (s_del, digest_del) = seed_two_refs();
     git::commit_push(
         &s_del,
-        NOW_SECS + 5,
+        UnixSeconds::new(NOW_SECS + 5),
         &PushCommitTx {
             ref_updates: vec![RefUpdate {
                 name: RefName::new("refs/heads/feat").unwrap(),
@@ -2225,7 +2368,7 @@ fn apply_compaction_forces_clean_false_on_concurrent_ref_delete_or_force_push() 
     let (s_rewind, digest_rewind) = seed_two_refs();
     git::commit_push(
         &s_rewind,
-        NOW_SECS + 5,
+        UnixSeconds::new(NOW_SECS + 5),
         &PushCommitTx {
             ref_updates: vec![RefUpdate {
                 name: RefName::new("refs/heads/main").unwrap(),
@@ -2277,7 +2420,7 @@ fn lookup_objects_chunks_over_512_oids_and_resolves_deltas() {
 
     git::commit_push(
         &session,
-        NOW_SECS,
+        NOW,
         &PushCommitTx {
             ref_updates: vec![],
             new_default_branch: None,
@@ -2289,7 +2432,7 @@ fn lookup_objects_chunks_over_512_oids_and_resolves_deltas() {
                     object_count: u64::from(count),
                     inline_bytes: None,
                     state: PackState::Active,
-                    created_at_secs: NOW_SECS,
+                    created_at_secs: NOW,
                     clean: false,
                 },
                 index: PackIndex::Inline {
@@ -2329,10 +2472,10 @@ fn portable_sql_int_clamping_for_offset_and_compaction_delay() {
 
     // Huge delay_secs clamps scheduled_at to MAX_PORTABLE_SQL_INT instead of
     // violating safe-int bounds.
-    git::schedule_compaction(&session, NOW_SECS, u64::MAX).unwrap();
+    git::schedule_compaction(&session, NOW, u64::MAX).unwrap();
     assert_eq!(
-        maintenance::next_repo_alarm_at_secs(&session).unwrap(),
-        Some(MAX_PORTABLE_SQL_INT)
+        maintenance::next_maintenance_due_at(&session).unwrap(),
+        Some(UnixSeconds::new(MAX_PORTABLE_SQL_INT))
     );
 
     // Huge list_record_versions offset clamps cleanly without safe-int error.
@@ -2353,7 +2496,7 @@ fn portable_sql_int_clamping_for_offset_and_compaction_delay() {
     );
     atproto::commit_records(
         &session,
-        NOW_SECS,
+        NOW,
         &RecordCommitTx {
             writes: vec![RecordWrite {
                 collection: col.clone(),
@@ -2386,4 +2529,591 @@ fn portable_sql_int_clamping_for_offset_and_compaction_delay() {
     .unwrap();
     assert_eq!(page.total, 1);
     assert!(page.versions.is_empty());
+}
+
+fn gzip_ndjson(raw: &str) -> Vec<u8> {
+    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(raw.as_bytes()).unwrap();
+    enc.finish().unwrap()
+}
+
+#[test]
+fn snapshot_export_round_trips_through_ports_decoder_with_pagination() {
+    let (session, _repo) = setup_repo();
+    let tree = sha1_oid(0xaa, 1);
+    let c1 = sha1_oid(0xc0, 1);
+    let c2 = sha1_oid(0xc0, 2);
+    let c3 = sha1_oid(0xc0, 3);
+
+    let pack_inline = PackMeta {
+        pack_id: "pack-inline".to_owned(),
+        level: 0,
+        byte_size: 256,
+        object_count: 5,
+        inline_bytes: Some(Bytes::from_static(b"PACK\x00\x00\x00\x02")),
+        state: PackState::Active,
+        created_at_secs: NOW,
+        clean: false,
+    };
+    let pack_retiring = PackMeta {
+        pack_id: "pack-retiring".to_owned(),
+        level: 0,
+        byte_size: 512,
+        object_count: 2,
+        inline_bytes: None,
+        state: PackState::Retiring {
+            retiring_at_secs: UnixSeconds::new(NOW_SECS + 900),
+        },
+        created_at_secs: UnixSeconds::new(NOW_SECS + 1),
+        clean: false,
+    };
+
+    let objects_a: Vec<PackLocation> = (0u32..5)
+        .map(|i| PackLocation {
+            oid: sha1_oid(0x91, i),
+            kind: if i == 0 {
+                ObjectKind::Commit
+            } else {
+                ObjectKind::Blob
+            },
+            pack_id: pack_inline.pack_id.clone(),
+            pack_offset: 12 + u64::from(i) * 16,
+            compressed_len: 14,
+            uncompressed_len: 12,
+            delta_base: (i == 4).then(|| sha1_oid(0x91, 3)),
+        })
+        .collect();
+    let commits_a = vec![
+        CommitRow {
+            oid: c1,
+            tree_oid: tree,
+            parents: vec![],
+            author_time: NOW_SECS,
+            committer_time: NOW_SECS,
+            author_line: "Alice \"A\" <a@example.test>".to_owned(),
+            summary: "initial commit\twith \"quotes\" & unicode 🦀".to_owned(),
+        },
+        CommitRow {
+            oid: c2,
+            tree_oid: tree,
+            parents: vec![c1],
+            author_time: NOW_SECS + 10,
+            committer_time: NOW_SECS + 10,
+            author_line: "Bob <b@example.test>".to_owned(),
+            summary: "second".to_owned(),
+        },
+        CommitRow {
+            oid: c3,
+            tree_oid: tree,
+            parents: vec![c1, c2],
+            author_time: NOW_SECS + 20,
+            committer_time: NOW_SECS + 20,
+            author_line: "Carol <c@example.test>".to_owned(),
+            summary: "merge c1 + c2".to_owned(),
+        },
+    ];
+
+    git::commit_push(
+        &session,
+        NOW,
+        &PushCommitTx {
+            ref_updates: vec![
+                RefUpdate {
+                    name: RefName::new("refs/heads/main").unwrap(),
+                    transition: RefTransition::Create { new: c3 },
+                },
+                RefUpdate {
+                    name: RefName::new("refs/tags/v1").unwrap(),
+                    transition: RefTransition::Create { new: c1 },
+                },
+            ],
+            new_default_branch: Some(BranchName::new("trunk").unwrap()),
+            pack: Some(PushPack {
+                meta: pack_inline.clone(),
+                index: PackIndex::Inline {
+                    objects: objects_a.clone(),
+                    commits: commits_a.clone(),
+                },
+            }),
+            record_writes: vec![],
+            at_commit: None,
+            outbox: None,
+        },
+        None,
+    )
+    .unwrap();
+
+    let objects_b = vec![
+        PackLocation {
+            oid: sha1_oid(0x92, 0),
+            kind: ObjectKind::Tree,
+            pack_id: pack_retiring.pack_id.clone(),
+            pack_offset: 12,
+            compressed_len: 20,
+            uncompressed_len: 32,
+            delta_base: None,
+        },
+        PackLocation {
+            oid: sha1_oid(0x92, 1),
+            kind: ObjectKind::Tag,
+            pack_id: pack_retiring.pack_id.clone(),
+            pack_offset: 32,
+            compressed_len: 18,
+            uncompressed_len: 24,
+            delta_base: None,
+        },
+    ];
+    git::commit_push(
+        &session,
+        UnixSeconds::new(NOW_SECS + 1),
+        &PushCommitTx {
+            ref_updates: vec![],
+            new_default_branch: None,
+            pack: Some(PushPack {
+                meta: pack_retiring.clone(),
+                index: PackIndex::Inline {
+                    objects: objects_b.clone(),
+                    commits: vec![],
+                },
+            }),
+            record_writes: vec![],
+            at_commit: None,
+            outbox: None,
+        },
+        None,
+    )
+    .unwrap();
+
+    // Stream full snapshot using small page size (limit = 2) to exercise rowid
+    // keyset pagination across multiple pages.
+    let mut full_ndjson = snapshot::encode_snapshot_header_ndjson(&session, true).unwrap();
+    let mut obj_rowid = 0i64;
+    let mut obj_pages = 0usize;
+    loop {
+        let page = snapshot::encode_snapshot_objects_page_ndjson(&session, obj_rowid, 2).unwrap();
+        if page.count == 0 {
+            assert!(page.ndjson.is_empty());
+            assert_eq!(page.last_rowid, obj_rowid);
+            break;
+        }
+        obj_pages += 1;
+        full_ndjson.push_str(&page.ndjson);
+        obj_rowid = page.last_rowid;
+        if page.count < 2 {
+            break;
+        }
+    }
+    assert_eq!(obj_pages, 4); // 7 objects -> 2 + 2 + 2 + 1
+
+    let mut commit_rowid = 0i64;
+    let mut commit_pages = 0usize;
+    loop {
+        let page =
+            snapshot::encode_snapshot_commits_page_ndjson(&session, commit_rowid, 2).unwrap();
+        if page.count == 0 {
+            break;
+        }
+        commit_pages += 1;
+        full_ndjson.push_str(&page.ndjson);
+        commit_rowid = page.last_rowid;
+        if page.count < 2 {
+            break;
+        }
+    }
+    assert_eq!(commit_pages, 2); // 3 commits -> 2 + 1
+
+    let decoded = decode_git_snapshot_ndjson_gz(&gzip_ndjson(&full_ndjson)).unwrap();
+    let mut expected_objects = objects_a;
+    expected_objects.extend(objects_b);
+    let expected = RepoGitSnapshot {
+        object_format: ObjectFormat::Sha1,
+        default_branch: Some(BranchName::new("trunk").unwrap()),
+        refs: [
+            (RefName::new("refs/heads/main").unwrap(), c3),
+            (RefName::new("refs/tags/v1").unwrap(), c1),
+        ]
+        .into_iter()
+        .collect(),
+        packs: vec![pack_inline, pack_retiring],
+        objects: expected_objects,
+        commits: commits_a,
+    };
+    assert_eq!(decoded, expected);
+
+    // Header + objects only (include_commits = false) decodes with empty
+    // commits.
+    let mut no_commits_ndjson = snapshot::encode_snapshot_header_ndjson(&session, false).unwrap();
+    let all_objs = snapshot::encode_snapshot_objects_page_ndjson(&session, 0, 100).unwrap();
+    no_commits_ndjson.push_str(&all_objs.ndjson);
+    let decoded_no_commits =
+        decode_git_snapshot_ndjson_gz(&gzip_ndjson(&no_commits_ndjson)).unwrap();
+    assert!(decoded_no_commits.commits.is_empty());
+    assert_eq!(decoded_no_commits.objects.len(), 7);
+}
+
+#[test]
+fn staged_index_chunk_ingest_round_trips_push_compaction_and_cleanup() {
+    let (session, _repo) = setup_repo();
+    let tree = sha1_oid(0xbb, 1);
+    let c1 = sha1_oid(0xd0, 1);
+    let c2 = sha1_oid(0xd0, 2);
+
+    // Build 32 objects (>14 rows batch) + 20 commits (>12 rows batch),
+    // including a delta object later upgraded to full in a second chunk.
+    let mut objects: Vec<PackLocation> = (0u32..32)
+        .map(|i| PackLocation {
+            oid: if i == 0 { c1 } else { sha1_oid(0xd1, i) },
+            kind: if i == 0 {
+                ObjectKind::Commit
+            } else {
+                ObjectKind::Blob
+            },
+            pack_id: "ignored".to_owned(),
+            pack_offset: 12 + u64::from(i) * 16,
+            compressed_len: 14,
+            uncompressed_len: 12,
+            delta_base: (i == 5).then(|| sha1_oid(0xd1, 4)),
+        })
+        .collect();
+    let commits: Vec<CommitRow> = (0u32..20)
+        .map(|i| CommitRow {
+            oid: if i == 0 { c1 } else { sha1_oid(0xd2, i) },
+            tree_oid: tree,
+            parents: if i == 0 { vec![] } else { vec![c1] },
+            author_time: NOW_SECS + i64::from(i),
+            committer_time: NOW_SECS + i64::from(i),
+            author_line: "Dev <dev@example.test>".to_owned(),
+            summary: format!("staged-chunk-{i}"),
+        })
+        .collect();
+
+    let encoded = encode_staged_pack_index_ndjson(&objects, &commits).unwrap();
+    let ndjson = std::str::from_utf8(&encoded).unwrap();
+    let lines: Vec<&str> = ndjson.lines().collect();
+    let (part1, part2) = lines.split_at(lines.len() / 2);
+    let chunk1 = format!("{}\r\n\r\n", part1.join("\r\n"));
+    let mut chunk2 = format!("{}\n", part2.join("\n"));
+    // Append a full-object upgrade for oid(5) (previously delta).
+    let upgrade_line = encode_staged_pack_index_ndjson(
+        &[PackLocation {
+            oid: sha1_oid(0xd1, 5),
+            kind: ObjectKind::Blob,
+            pack_id: "ignored".to_owned(),
+            pack_offset: 999,
+            compressed_len: 20,
+            uncompressed_len: 12,
+            delta_base: None,
+        }],
+        &[],
+    )
+    .unwrap();
+    chunk2.push_str(std::str::from_utf8(&upgrade_line).unwrap());
+
+    let push_stage = "stage-ndjson-push";
+    let n1 = snapshot::ingest_staged_index_chunk(&session, push_stage, &chunk1).unwrap();
+    let n2 = snapshot::ingest_staged_index_chunk(&session, push_stage, &chunk2).unwrap();
+    assert_eq!(n1 + n2, 32 + 20 + 1);
+
+    // Commit push referencing push_stage.
+    git::commit_push(
+        &session,
+        NOW,
+        &PushCommitTx {
+            ref_updates: vec![RefUpdate {
+                name: RefName::new("refs/heads/main").unwrap(),
+                transition: RefTransition::Create { new: c1 },
+            }],
+            new_default_branch: None,
+            pack: Some(PushPack {
+                meta: PackMeta {
+                    pack_id: "pack-ndjson-l0".to_owned(),
+                    level: 0,
+                    byte_size: 4096,
+                    object_count: 32,
+                    inline_bytes: None,
+                    state: PackState::Active,
+                    created_at_secs: NOW,
+                    clean: false,
+                },
+                index: PackIndex::Staged {
+                    index_key: "staging/indexes/push.ndjson".to_owned(),
+                },
+            }),
+            record_writes: vec![],
+            at_commit: None,
+            outbox: None,
+        },
+        Some(push_stage),
+    )
+    .unwrap();
+
+    // Upgraded object oid(5) is stored as full (delta_base = None) at offset
+    // 999.
+    let looked = git::lookup_objects(&session, &[c1, sha1_oid(0xd1, 5)], 0).unwrap();
+    let by_oid: HashMap<Oid, PackLocation> = looked.into_iter().map(|l| (l.oid, l)).collect();
+    assert_eq!(by_oid[&c1].pack_id, "pack-ndjson-l0");
+    assert_eq!(by_oid[&sha1_oid(0xd1, 5)].delta_base, None);
+    assert_eq!(by_oid[&sha1_oid(0xd1, 5)].pack_offset, 999);
+    assert_eq!(git::count_reachable_commits(&session, c1).unwrap(), 1);
+
+    // Compact via ingest_staged_index_chunk + apply_compaction.
+    let compact_stage = "stage-ndjson-compact";
+    objects.truncate(1); // keep only c1
+    let compact_ndjson = encode_staged_pack_index_ndjson(&objects, &[]).unwrap();
+    let ingested = snapshot::ingest_staged_index_chunk(
+        &session,
+        compact_stage,
+        std::str::from_utf8(&compact_ndjson).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ingested, 1);
+
+    git::apply_compaction(
+        &session,
+        &CompactionSwapTx {
+            new_pack: PackMeta {
+                pack_id: "pack-ndjson-l1".to_owned(),
+                level: 1,
+                byte_size: 512,
+                object_count: 1,
+                inline_bytes: None,
+                state: PackState::Active,
+                created_at_secs: UnixSeconds::new(NOW_SECS + 5),
+                clean: true,
+            },
+            objects: CompactionIndex::Staged {
+                index_key: "staging/indexes/compact.ndjson".to_owned(),
+            },
+            retire_pack_ids: vec!["pack-ndjson-l0".to_owned()],
+            retiring_at: UnixSeconds::new(NOW_SECS + 600),
+            expected_refs_digest: None,
+        },
+        Some(compact_stage),
+    )
+    .unwrap();
+
+    let post = git::lookup_objects(&session, &[c1, sha1_oid(0xd1, 5)], 0).unwrap();
+    assert_eq!(post.len(), 1);
+    assert_eq!(post[0].pack_id, "pack-ndjson-l1");
+
+    // cleanup_staged_index removes abandoned staged rows cleanly.
+    let orphan_stage = "stage-abandoned";
+    let orphan_ndjson = encode_staged_pack_index_ndjson(
+        &[PackLocation {
+            oid: c2,
+            kind: ObjectKind::Commit,
+            pack_id: "ignored".to_owned(),
+            pack_offset: 12,
+            compressed_len: 10,
+            uncompressed_len: 10,
+            delta_base: None,
+        }],
+        &[],
+    )
+    .unwrap();
+    snapshot::ingest_staged_index_chunk(
+        &session,
+        orphan_stage,
+        std::str::from_utf8(&orphan_ndjson).unwrap(),
+    )
+    .unwrap();
+    snapshot::cleanup_staged_index(&session, orphan_stage).unwrap();
+    let staged_cnt: i64 = session
+        .fetch_one("SELECT COUNT(*) FROM _staged_git_objects", &[])
+        .unwrap();
+    assert_eq!(staged_cnt, 0);
+
+    // Malformed staged lines reject cleanly with PortError::Corrupt.
+    for bad in [
+        r#"["x","bad"]"#,
+        r#"["o","not-hex",1,12,10,10,null]"#,
+        r#"["o","aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",9,12,10,10,null]"#,
+        r#"["o","aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",1,12,10,10,null,"extra"]"#,
+        r#"["c","aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",[],1,2,"a"]"#,
+    ] {
+        assert!(
+            matches!(
+                snapshot::ingest_staged_index_chunk(&session, "bad", bad),
+                Err(PortError::Corrupt(_))
+            ),
+            "expected Corrupt for {bad}"
+        );
+    }
+}
+
+struct InMemRepoTransport {
+    dbs: Mutex<HashMap<RepoDid, rusqlite::Connection>>,
+    dirty: Mutex<HashSet<RepoDid>>,
+}
+
+impl InMemRepoTransport {
+    fn new() -> Self {
+        Self {
+            dbs: Mutex::new(HashMap::new()),
+            dirty: Mutex::new(HashSet::new()),
+        }
+    }
+}
+
+#[portable_async_trait]
+impl RepoOpTransport for InMemRepoTransport {
+    async fn exec_repo<O: RepoOp>(&self, repo: &RepoDid, op: O) -> Result<O::Response, PortError> {
+        let mut dbs = self.dbs.lock().unwrap();
+        match O::POLICY.missing_repo {
+            MissingRepoPolicy::Delete => {
+                dbs.remove(repo);
+                self.dirty.lock().unwrap().remove(repo);
+                return O::missing_repo_default().ok_or_else(|| {
+                    PortError::Internal("delete op missing default response".to_owned())
+                });
+            }
+            MissingRepoPolicy::Create => {
+                if !dbs.contains_key(repo) {
+                    let conn = open_sqlite(None, REPO_MIGRATIONS, true, NOW)?;
+                    dbs.insert(repo.clone(), conn);
+                }
+            }
+            MissingRepoPolicy::Default => {
+                if !dbs.contains_key(repo) {
+                    return O::missing_repo_default().ok_or_else(|| {
+                        PortError::Internal("default op missing default response".to_owned())
+                    });
+                }
+            }
+            MissingRepoPolicy::Error => {
+                if !dbs.contains_key(repo) {
+                    return Err(PortError::NotFound(repo.as_str().to_owned()));
+                }
+            }
+        }
+        let conn = dbs
+            .get(repo)
+            .ok_or_else(|| PortError::NotFound(repo.as_str().to_owned()))?;
+        let effect = run_repo_op(&ConnSession::new(conn), op, NOW, NOW_MICROS, None)?;
+        if effect.schedule_alarm {
+            self.dirty.lock().unwrap().insert(repo.clone());
+        }
+        Ok(effect.value)
+    }
+}
+
+#[test]
+fn repo_store_client_executes_ops_opt_b64_bytes_and_admit_jti_requires_meta() {
+    // OptB64Bytes wire compatibility with Option<String>.
+    assert_eq!(serde_json::to_string(&OptB64Bytes(None)).unwrap(), "null");
+    let encoded = serde_json::to_string(&OptB64Bytes(Some(Bytes::from_static(b"car")))).unwrap();
+    assert_eq!(encoded, "\"Y2Fy\"");
+    assert_eq!(
+        serde_json::from_str::<OptB64Bytes>(&encoded).unwrap(),
+        OptB64Bytes(Some(Bytes::from_static(b"car")))
+    );
+    assert_eq!(
+        serde_json::from_str::<OptB64Bytes>("null").unwrap(),
+        OptB64Bytes(None)
+    );
+
+    // atproto::admit_jti rejects missing repo_meta inside its transaction.
+    let empty_session = RusqliteSession::in_memory(true);
+    schema::migrate_repo(&empty_session, NOW).unwrap();
+    let issuer = AccountDid::new("did:plc:issuer000000000000000001").unwrap();
+    assert!(matches!(
+        atproto::admit_jti(
+            &empty_session,
+            &issuer,
+            "jti-1",
+            NOW_MICROS + 100,
+            NOW_MICROS
+        ),
+        Err(PortError::NotFound(_))
+    ));
+
+    // RepoStoreClient over Arc<InMemRepoTransport> exercises CREATE, DEFAULT,
+    // ERROR, DELETE, ExportCarReq (OptB64Bytes), LookupLfsObjectsReq alarm,
+    // and default stage_git_snapshot.
+    let transport = Arc::new(InMemRepoTransport::new());
+    let client = RepoStoreClient::new(Arc::clone(&transport));
+    let repo = sample_repo(
+        "did:plc:clientrepo00000000000001",
+        issuer.as_str(),
+        "demo",
+        "demo",
+    );
+
+    // Missing repo respects Default vs Error policies.
+    assert_eq!(block_on(client.get_repo(&repo.did)).unwrap(), None);
+    assert!(block_on(client.all_records(&repo.did)).unwrap().is_empty());
+    assert_eq!(block_on(client.export_car(&repo.did, None)).unwrap(), None);
+    assert!(matches!(
+        block_on(client.list_refs(&repo.did)),
+        Err(PortError::NotFound(_))
+    ));
+
+    // Create, commit a record, export CAR, verify LFS miss marks dirty.
+    block_on(client.create_repo(repo.clone())).unwrap();
+    assert_eq!(
+        block_on(client.get_repo(&repo.did)).unwrap(),
+        Some(repo.clone())
+    );
+    assert!(block_on(client.admit_jti(&repo.did, &issuer, "jti-1", NOW_MICROS + 1_000)).unwrap());
+    assert!(!block_on(client.admit_jti(&repo.did, &issuer, "jti-1", NOW_MICROS + 1_000)).unwrap());
+
+    let col = RecordCollection::new("org.tangled.test").unwrap();
+    let rkey = RecordRkey::new("r1").unwrap();
+    let (cid, body) = cbor_record("hello");
+    let rev = Tid::from_parts(NOW_MICROS, 1).unwrap();
+    let commit = signed_commit_for(
+        &repo.did,
+        rev,
+        &[StoredRecord {
+            collection: col.clone(),
+            rkey: rkey.clone(),
+            cid,
+            body: body.clone(),
+        }],
+    );
+    block_on(client.commit_records(
+        &repo.did,
+        RecordCommitTx {
+            writes: vec![RecordWrite {
+                collection: col,
+                rkey,
+                swap: SwapCondition::MustNotExist,
+                kind: RecordWriteKind::Put { cid, body },
+                social: None,
+                version: None,
+            }],
+            at_commit: commit.clone(),
+            outbox: None,
+        },
+    ))
+    .unwrap();
+    assert!(transport.dirty.lock().unwrap().remove(&repo.did));
+
+    let car = block_on(client.export_car(&repo.did, None))
+        .unwrap()
+        .expect("expected CAR bytes");
+    assert_eq!(decode_car(&car).unwrap().roots, vec![commit.head.cid.cid()]);
+
+    // ExportCarReq typed RPC also returns OptB64Bytes directly.
+    let (session, _) = setup_repo();
+    let (empty_car, _) = rpc_typed(&session, &ExportCarReq { path_filter: None });
+    assert_eq!(empty_car, OptB64Bytes(None));
+
+    // Missing LFS object schedules unverified sweep and marks repo dirty.
+    let missing_oid = Sha256Digest::hash(b"missing-lfs");
+    let found = block_on(client.lookup_lfs_objects(&repo.did, &[missing_oid])).unwrap();
+    assert!(found.is_empty());
+    assert!(transport.dirty.lock().unwrap().contains(&repo.did));
+
+    // Default stage_git_snapshot returns Unsupported.
+    assert!(matches!(
+        block_on(client.stage_git_snapshot(&repo.did, "snap-key", true)),
+        Err(PortError::Unsupported(_))
+    ));
+
+    // Delete repo clears DB & dirty state cleanly and is idempotent.
+    block_on(client.delete_repo(&repo.did)).unwrap();
+    assert!(!transport.dirty.lock().unwrap().contains(&repo.did));
+    assert_eq!(block_on(client.get_repo(&repo.did)).unwrap(), None);
+    block_on(client.delete_repo(&repo.did)).unwrap();
 }

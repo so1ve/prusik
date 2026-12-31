@@ -2697,12 +2697,10 @@ dependencies = [
  "http",
  "object_store",
  "prusik-atproto",
- "prusik-atrepo",
  "prusik-core",
  "prusik-git",
  "prusik-ports",
  "prusik-protocol",
- "prusik-social",
  "prusik-sqlite",
  "prusik-ssh",
  "prusik-testutil",
@@ -2732,31 +2730,14 @@ dependencies = [
  "base64 0.23.1",
  "bs58",
  "bytes",
+ "cid",
  "futures",
  "http",
+ "ipld-core",
  "k256",
  "p256",
  "prusik-ports",
  "prusik-testutil",
- "prusik-types",
- "serde",
- "serde_ipld_dagcbor",
- "serde_json",
- "sha2",
- "thiserror",
- "unsigned-varint",
- "url",
-]
-
-[[package]]
-name = "prusik-atrepo"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "cid",
- "ipld-core",
- "k256",
- "prusik-ports",
  "prusik-types",
  "serde",
  "serde_bytes",
@@ -2765,6 +2746,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "unsigned-varint",
+ "url",
 ]
 
 [[package]]
@@ -2781,19 +2763,19 @@ dependencies = [
  "p256",
  "percent-encoding",
  "prusik-atproto",
- "prusik-atrepo",
  "prusik-git",
  "prusik-ports",
  "prusik-protocol",
  "prusik-reads",
- "prusik-social",
  "prusik-testutil",
  "prusik-types",
  "serde",
+ "serde_bytes",
  "serde_ipld_dagcbor",
  "serde_json",
  "sha2",
  "tracing",
+ "unicode-segmentation",
  "url",
 ]
 
@@ -2855,6 +2837,7 @@ dependencies = [
  "hmac",
  "http",
  "httpdate",
+ "percent-encoding",
  "prusik-atproto",
  "prusik-macros",
  "prusik-ports",
@@ -2877,7 +2860,6 @@ dependencies = [
  "futures",
  "gengo-language",
  "gix-actor",
- "gix-hash",
  "gix-imara-diff",
  "gix-object",
  "http",
@@ -2894,32 +2876,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "prusik-social"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "futures",
- "http",
- "prusik-ports",
- "prusik-protocol",
- "prusik-testutil",
- "prusik-types",
- "serde",
- "serde_bytes",
- "serde_ipld_dagcbor",
- "serde_json",
- "unicode-segmentation",
- "url",
-]
-
-[[package]]
 name = "prusik-sqlite"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
- "prusik-atrepo",
- "prusik-macros",
+ "flate2",
+ "prusik-atproto",
  "prusik-ports",
  "prusik-types",
  "rusqlite",
@@ -2967,9 +2930,10 @@ dependencies = [
  "gix-hash",
  "gix-object",
  "http",
- "prusik-atrepo",
  "prusik-ports",
+ "prusik-sqlite",
  "prusik-types",
+ "rusqlite",
  "serde",
  "serde_json",
  "unsigned-varint",

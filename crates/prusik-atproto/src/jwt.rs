@@ -31,6 +31,23 @@ impl JwtAlg {
     }
 }
 
+fn split_jwt_parts(token: &str) -> Result<(&str, &str, &str), JwtError> {
+    let mut parts = token.split('.');
+    let (Some(header), Some(payload), Some(signature), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(JwtError::NotAJwt);
+    };
+    if header.is_empty() || payload.is_empty() || signature.is_empty() {
+        return Err(JwtError::NotAJwt);
+    }
+    Ok((header, payload, signature))
+}
+
+fn strip_did_fragment(did: &str) -> &str {
+    did.split_once('#').map(|(base, _)| base).unwrap_or(did)
+}
+
 /// Raw three-segment JWT string with redacted `Debug` formatting.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
@@ -39,12 +56,8 @@ pub struct ServiceJwt(String);
 impl ServiceJwt {
     pub fn new(value: impl Into<String>) -> Result<Self, JwtError> {
         let value = value.into();
-        let parts: Vec<&str> = value.split('.').collect();
-        if parts.len() == 3 && parts.iter().all(|p| !p.is_empty()) {
-            Ok(Self(value))
-        } else {
-            Err(JwtError::NotAJwt)
-        }
+        split_jwt_parts(&value)?;
+        Ok(Self(value))
     }
 
     pub fn as_str(&self) -> &str {
@@ -163,13 +176,10 @@ pub struct VerifiedServiceJwt {
 
 /// Parses and structurally validates an ATProto Service JWT string.
 pub fn parse_service_jwt(token: &str) -> Result<ParsedServiceJwt, JwtError> {
-    let parts: Vec<&str> = token.split('.').collect();
-    if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
-        return Err(JwtError::NotAJwt);
-    }
+    let (header_b64, payload_b64, signature_b64) = split_jwt_parts(token)?;
 
     let header_bytes = URL_SAFE_NO_PAD
-        .decode(parts[0])
+        .decode(header_b64)
         .map_err(|e| JwtError::InvalidEncoding(e.to_string()))?;
     let header: RawHeader =
         serde_json::from_slice(&header_bytes).map_err(|e| JwtError::InvalidJson(e.to_string()))?;
@@ -186,7 +196,7 @@ pub fn parse_service_jwt(token: &str) -> Result<ParsedServiceJwt, JwtError> {
     };
 
     let payload_bytes = URL_SAFE_NO_PAD
-        .decode(parts[1])
+        .decode(payload_b64)
         .map_err(|e| JwtError::InvalidEncoding(e.to_string()))?;
     let raw_claims: RawClaims =
         serde_json::from_slice(&payload_bytes).map_err(|e| JwtError::InvalidJson(e.to_string()))?;
@@ -194,11 +204,7 @@ pub fn parse_service_jwt(token: &str) -> Result<ParsedServiceJwt, JwtError> {
     let iss = AccountDid::new(&raw_claims.iss)
         .map_err(|_| JwtError::MalformedIssuer(raw_claims.iss.clone()))?;
 
-    let aud_did_raw = raw_claims
-        .aud
-        .split_once('#')
-        .map(|(did_part, _)| did_part)
-        .unwrap_or(raw_claims.aud.as_str());
+    let aud_did_raw = strip_did_fragment(&raw_claims.aud);
     let canonical_aud = AccountDid::new(aud_did_raw)
         .map_err(|_| JwtError::MalformedAudience(raw_claims.aud.clone()))?;
 
@@ -209,7 +215,7 @@ pub fn parse_service_jwt(token: &str) -> Result<ParsedServiceJwt, JwtError> {
         .transpose()?;
 
     let signature = URL_SAFE_NO_PAD
-        .decode(parts[2])
+        .decode(signature_b64)
         .map_err(|e| JwtError::InvalidEncoding(e.to_string()))?;
     if signature.len() != 64 {
         return Err(JwtError::InvalidSignature);
@@ -226,7 +232,7 @@ pub fn parse_service_jwt(token: &str) -> Result<ParsedServiceJwt, JwtError> {
             exp: raw_claims.exp,
             jti: raw_claims.jti,
         },
-        signing_input: format!("{}.{}", parts[0], parts[1]),
+        signing_input: format!("{header_b64}.{payload_b64}"),
         signature,
     })
 }
@@ -248,11 +254,8 @@ impl ParsedServiceJwt {
         now_secs: i64,
     ) -> Result<(String, Nsid), JwtError> {
         let aud_ok = expected_audiences.iter().any(|expected| {
-            let expected_did = expected
-                .split_once('#')
-                .map(|(d, _)| d)
-                .unwrap_or(*expected);
-            AccountDid::new(expected_did).is_ok_and(|canon| canon.as_str() == self.claims.aud_did)
+            AccountDid::new(strip_did_fragment(expected))
+                .is_ok_and(|canon| canon.as_str() == self.claims.aud_did)
         });
         if !aud_ok {
             return Err(JwtError::AudienceMismatch {
@@ -363,25 +366,32 @@ pub fn sign_es256k_jwt<T: Serialize>(
     Ok(format!("{signing_input}.{sig_b64}"))
 }
 
+/// Claims payload for minting an outbound ATProto Service JWT via
+/// [`mint_service_jwt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ServiceJwtClaims<'a> {
+    pub iss: &'a str,
+    pub aud: &'a str,
+    pub lxm: &'a str,
+    pub jti: &'a str,
+    pub iat: i64,
+    pub exp: i64,
+}
+
 /// Mints an `ES256K`-signed ATProto Service JWT using `signer`.
 pub fn mint_service_jwt(
     signer: &dyn Signer,
-    iss: &str,
-    aud: &str,
-    lxm: &str,
-    jti: &str,
-    iat: i64,
-    exp: i64,
+    claims: ServiceJwtClaims<'_>,
 ) -> Result<ServiceJwt, AtprotoError> {
-    let payload_json = serde_json::json!({
-        "iss": iss,
-        "aud": aud,
-        "lxm": lxm,
-        "jti": jti,
-        "iat": iat,
-        "exp": exp,
-    });
-    sign_es256k_jwt(signer, "JWT", &payload_json).map(ServiceJwt)
+    sign_es256k_jwt(signer, "JWT", &claims).map(ServiceJwt)
+}
+
+fn decode_basic_credentials(value: &str) -> Option<(String, String)> {
+    let decoded = STANDARD.decode(value).ok()?;
+    let creds = String::from_utf8(decoded).ok()?;
+    let (user, password) = creds.split_once(':')?;
+
+    Some((user.to_owned(), password.to_owned()))
 }
 
 /// Decodes an HTTP `Authorization: Basic <base64(user:pass)>` header into its
@@ -392,11 +402,8 @@ pub fn parse_basic_auth(auth_header: &str) -> Option<(String, String)> {
     if !scheme.eq_ignore_ascii_case("basic") || value.is_empty() {
         return None;
     }
-    let decoded = STANDARD.decode(value).ok()?;
-    let creds = String::from_utf8(decoded).ok()?;
-    let (user, password) = creds.split_once(':')?;
 
-    Some((user.to_owned(), password.to_owned()))
+    decode_basic_credentials(value)
 }
 
 /// Extracts a JWT string from an HTTP `Authorization` header.
@@ -414,7 +421,8 @@ pub fn extract_auth_jwt(auth_header: &str, allow_basic: bool) -> Option<String> 
         return Some(value.to_owned());
     }
     if allow_basic
-        && let Some((_, password)) = parse_basic_auth(auth_header)
+        && scheme.eq_ignore_ascii_case("basic")
+        && let Some((_, password)) = decode_basic_credentials(value)
         && !password.is_empty()
     {
         return Some(password);
@@ -448,11 +456,22 @@ mod tests {
         format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
     }
 
+    fn test_claims<'a>(aud: &'a str, jti: &'a str, iat: i64, exp: i64) -> ServiceJwtClaims<'a> {
+        ServiceJwtClaims {
+            iss: ISS,
+            aud,
+            lxm: METHOD,
+            jti,
+            iat,
+            exp,
+        }
+    }
+
     #[test]
     fn es256k_and_es256_tokens_verify_and_reject_ed25519() {
         let k256_signer = K256Signer::from_slice(&[11u8; 32]).unwrap();
         let jwt =
-            mint_service_jwt(&k256_signer, ISS, KNOT, METHOD, "nonce-1", 1_000, 1_060).unwrap();
+            mint_service_jwt(&k256_signer, test_claims(KNOT, "nonce-1", 1_000, 1_060)).unwrap();
         let parsed = parse_service_jwt(jwt.as_str()).unwrap();
         let (jti, lxm) = parsed.check_claims(&[KNOT], &[METHOD], 1_030).unwrap();
         assert_eq!(jti, "nonce-1");
@@ -534,7 +553,7 @@ mod tests {
         ));
 
         // Exact skew boundary: exp + 60 <= now -> expired; exp + 59 -> ok
-        let token = mint_service_jwt(&signer, ISS, KNOT, METHOD, "j1", 1_000, 1_060).unwrap();
+        let token = mint_service_jwt(&signer, test_claims(KNOT, "j1", 1_000, 1_060)).unwrap();
         let parsed = parse_service_jwt(token.as_str()).unwrap();
         assert!(parsed.check_claims(&[KNOT], &[METHOD], 1_119).is_ok());
         assert!(matches!(
@@ -550,7 +569,7 @@ mod tests {
         ));
 
         // exp < iat rejected
-        let back = mint_service_jwt(&signer, ISS, KNOT, METHOD, "j2", 1_050, 1_040).unwrap();
+        let back = mint_service_jwt(&signer, test_claims(KNOT, "j2", 1_050, 1_040)).unwrap();
         assert!(matches!(
             parse_service_jwt(back.as_str())
                 .unwrap()
@@ -559,7 +578,7 @@ mod tests {
         ));
 
         // exp - iat > 300 rejected
-        let long = mint_service_jwt(&signer, ISS, KNOT, METHOD, "j3", 1_000, 1_301).unwrap();
+        let long = mint_service_jwt(&signer, test_claims(KNOT, "j3", 1_000, 1_301)).unwrap();
         assert!(matches!(
             parse_service_jwt(long.as_str())
                 .unwrap()
@@ -568,15 +587,16 @@ mod tests {
         ));
 
         // Missing or oversized jti rejected
-        let empty_jti = mint_service_jwt(&signer, ISS, KNOT, METHOD, "", 1_000, 1_060).unwrap();
+        let empty_jti = mint_service_jwt(&signer, test_claims(KNOT, "", 1_000, 1_060)).unwrap();
         assert!(matches!(
             parse_service_jwt(empty_jti.as_str())
                 .unwrap()
                 .check_claims(&[KNOT], &[METHOD], 1_030),
             Err(JwtError::MissingJti)
         ));
+        let oversized_jti = "a".repeat(257);
         let huge_jti =
-            mint_service_jwt(&signer, ISS, KNOT, METHOD, &"a".repeat(257), 1_000, 1_060).unwrap();
+            mint_service_jwt(&signer, test_claims(KNOT, &oversized_jti, 1_000, 1_060)).unwrap();
         assert!(matches!(
             parse_service_jwt(huge_jti.as_str())
                 .unwrap()
@@ -587,12 +607,7 @@ mod tests {
         // Audience mismatch & did:web case normalization + fragment stripping
         let upper_aud = mint_service_jwt(
             &signer,
-            ISS,
-            "did:web:KNOT.EXAMPLE.COM#tangled_knot",
-            METHOD,
-            "j4",
-            1_000,
-            1_060,
+            test_claims("did:web:KNOT.EXAMPLE.COM#tangled_knot", "j4", 1_000, 1_060),
         )
         .unwrap();
         assert!(
@@ -638,7 +653,7 @@ mod tests {
         futures::executor::block_on(async {
             // Prime cache with old key
             let old_jwt =
-                mint_service_jwt(&old_key, ISS, KNOT, METHOD, "old-1", 1_000, 1_060).unwrap();
+                mint_service_jwt(&old_key, test_claims(KNOT, "old-1", 1_000, 1_060)).unwrap();
             parse_service_jwt(old_jwt.as_str())
                 .unwrap()
                 .verify(&http, &cache, &[KNOT], &[METHOD])
@@ -655,7 +670,7 @@ mod tests {
                 None,
             );
             let new_jwt =
-                mint_service_jwt(&new_key, ISS, KNOT, METHOD, "new-1", 1_000, 1_060).unwrap();
+                mint_service_jwt(&new_key, test_claims(KNOT, "new-1", 1_000, 1_060)).unwrap();
             let verified = parse_service_jwt(new_jwt.as_str())
                 .unwrap()
                 .verify(&http, &cache, &[KNOT], &[METHOD])

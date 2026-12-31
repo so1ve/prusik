@@ -4,7 +4,7 @@ import {
   resolveComputePoolSize,
   resolveComputeSecret,
 } from "../config.js";
-import { PortBridgeError, errJson, okJson } from "../lib/errors.js";
+import { PortBridgeError, errJson, mapFetchTransportError, okJson } from "../lib/errors.js";
 import { assertAllowedOutboundUrl } from "../lib/ssrf.js";
 import type { ObjectFormatStr, VisibilityStr } from "../types.js";
 
@@ -21,30 +21,26 @@ const COMPUTE_ENDPOINTS: Record<string, string> = {
   runLocalFork: "/_internal/compute/local-fork",
 };
 
-export interface StreamingReceivePackPlanDto {
+interface ComputeRepoMeta {
   repo_did: string;
   object_format: ObjectFormatStr;
   snapshot_key: string;
 }
 
-interface ArchiveComputeBaseDto {
+export type StreamingReceivePackPlanDto = ComputeRepoMeta;
+
+interface ArchiveComputeBaseDto extends ComputeRepoMeta {
   kind: "archive";
-  repo_did: string;
-  object_format: ObjectFormatStr;
-  snapshot_key: string;
   refspec: string;
   prefix: string;
   format: string;
 }
 
 export type ComputeStreamSpecDto =
-  | {
+  | (ComputeRepoMeta & {
       kind: "upload_pack";
-      repo_did: string;
-      object_format: ObjectFormatStr;
-      snapshot_key: string;
       request_body_b64: string;
-    }
+    })
   | (ArchiveComputeBaseDto & { mode: "git_upload_archive" })
   | (ArchiveComputeBaseDto & {
       mode: "xrpc";
@@ -123,6 +119,10 @@ function parseSizeLimitHeader(headers?: Headers): number | null {
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
 }
 
+/**
+ * Maps an HTTP error response from a JSON compute RPC (`runCompaction`,
+ * `runRemoteSync`, `runLocalFork`) into a `PortBridgeError` for `prusik-wasm`.
+ */
 export function mapComputeHttpStatus(
   status: number,
   bodyBytes: Uint8Array,
@@ -155,51 +155,6 @@ export function mapComputeHttpStatus(
   return new PortBridgeError("internal", message);
 }
 
-export function computeErrorToHttp(err: PortBridgeError): {
-  status: number;
-  error: string;
-  message: string;
-} {
-  switch (err.code) {
-    case "timeout":
-      return { status: 504, error: "UpstreamUnavailable", message: err.message };
-    case "unavailable":
-    case "unauthorized":
-    case "unsupported":
-      return { status: 503, error: "UpstreamUnavailable", message: err.message };
-    case "not_found":
-      return { status: 404, error: "NotFound", message: err.message };
-    case "cas_conflict":
-      return { status: 409, error: "Conflict", message: err.message };
-    case "too_large": {
-      const isArchiveTooLarge = err.message.startsWith("ArchiveTooLarge:");
-      return {
-        status: 413,
-        error: isArchiveTooLarge ? "ArchiveTooLarge" : "RequestTooLarge",
-        message: err.message,
-      };
-    }
-    case "quota_exceeded":
-      return { status: 507, error: "QuotaExceeded", message: err.message };
-    case "invalid_input":
-      return { status: 400, error: "InvalidRequest", message: err.message };
-    default:
-      return { status: 502, error: "UpstreamFailure", message: err.message };
-  }
-}
-
-function mapComputeTransportError(err: unknown, context: string): PortBridgeError {
-  if (err instanceof PortBridgeError) {
-    return err;
-  }
-  if (err instanceof DOMException && (err.name === "TimeoutError" || err.name === "AbortError")) {
-    return PortBridgeError.timeout(`${context} timed out: ${err.message}`);
-  }
-  return PortBridgeError.unavailable(
-    `${context} failed: ${err instanceof Error ? err.message : String(err)}`,
-  );
-}
-
 /**
  * Reads a compute response body to completion, mapping mid-body `AbortSignal`
  * timeouts to `PortBridgeError.timeout` (504) and stream resets to
@@ -209,7 +164,7 @@ export async function readComputeBody(resp: Response): Promise<Uint8Array> {
   try {
     return await resp.bytes();
   } catch (err) {
-    throw mapComputeTransportError(err, "compute response body read");
+    throw mapFetchTransportError(err, "compute response body read");
   }
 }
 
@@ -221,6 +176,24 @@ function joinBaseUrlPath(baseUrl: string, suffixPath: string, allowLoopback: boo
   const cleanSuffix = suffixPath.startsWith("/") ? suffixPath : `/${suffixPath}`;
   url.pathname = `${trimmedBase}${cleanSuffix}`;
   return url.toString();
+}
+
+function buildComputeGitHeaders(
+  contentType: string,
+  meta: ComputeRepoMeta,
+  contentEncoding?: string | null,
+): Headers {
+  const headers = new Headers({
+    "Content-Type": contentType,
+    "X-Prusik-Repo-Did": meta.repo_did,
+    "X-Prusik-Object-Format": meta.object_format,
+    "X-Prusik-Snapshot-Key": meta.snapshot_key,
+  });
+  const trimmedEncoding = contentEncoding?.trim();
+  if (trimmedEncoding && trimmedEncoding.length > 0) {
+    headers.set("Content-Encoding", trimmedEncoding);
+  }
+  return headers;
 }
 
 async function cancelIfStream(
@@ -238,55 +211,40 @@ async function postCompute(
   headers: Headers,
   body: string | ReadableStream<Uint8Array> | Uint8Array,
 ): Promise<Response> {
-  const secret = resolveComputeSecret(env);
-  if (secret !== null) {
-    headers.set("Authorization", `Bearer ${secret}`);
-  }
-
   const externalUrl = resolveComputeOffloadUrl(env);
-  if (externalUrl !== null) {
-    if (secret === null) {
-      await cancelIfStream(body);
-      throw PortBridgeError.unauthorized(
-        "PRUSIK_COMPUTE_SECRET must be configured when PRUSIK_COMPUTE_OFFLOAD_URL is set",
-      );
-    }
-    const allowLoopback = isLoopbackFetchAllowed(env);
-    let targetUrl: string;
-    try {
-      targetUrl = joinBaseUrlPath(externalUrl, endpointPath, allowLoopback);
-    } catch (err) {
-      await cancelIfStream(body);
-      throw err;
-    }
-    try {
-      return await fetch(targetUrl, {
-        method: "POST",
-        headers,
-        body,
-        redirect: "manual",
-        signal: AbortSignal.timeout(DEFAULT_COMPUTE_TIMEOUT_MS),
-      });
-    } catch (err) {
-      throw mapComputeTransportError(err, "compute offload request");
-    }
-  }
+  const containerNamespace = env.COMPUTE_CONTAINER;
 
-  if (env.COMPUTE_CONTAINER !== undefined) {
+  try {
+    if (externalUrl === null && containerNamespace === undefined) {
+      throw PortBridgeError.unsupported("compute offload is not configured");
+    }
+    const secret = resolveComputeSecret(env);
     if (secret === null) {
-      await cancelIfStream(body);
       throw PortBridgeError.unauthorized(
-        "PRUSIK_COMPUTE_SECRET must be configured when COMPUTE_CONTAINER is bound",
+        externalUrl !== null
+          ? "PRUSIK_COMPUTE_SECRET must be configured when PRUSIK_COMPUTE_OFFLOAD_URL is set"
+          : "PRUSIK_COMPUTE_SECRET must be configured when COMPUTE_CONTAINER is bound",
       );
     }
-    let poolShard: string;
-    try {
-      poolShard = computePoolShardName(shardKey, resolveComputePoolSize(env));
-    } catch (err) {
-      await cancelIfStream(body);
-      throw err;
+    headers.set("Authorization", `Bearer ${secret}`);
+
+    if (externalUrl !== null) {
+      const targetUrl = joinBaseUrlPath(externalUrl, endpointPath, isLoopbackFetchAllowed(env));
+      try {
+        return await fetch(targetUrl, {
+          method: "POST",
+          headers,
+          body,
+          redirect: "manual",
+          signal: AbortSignal.timeout(DEFAULT_COMPUTE_TIMEOUT_MS),
+        });
+      } catch (err) {
+        throw mapFetchTransportError(err, "compute offload request");
+      }
     }
-    const stub = env.COMPUTE_CONTAINER.getByName(poolShard);
+
+    const poolShard = computePoolShardName(shardKey, resolveComputePoolSize(env));
+    const stub = containerNamespace!.getByName(poolShard);
     try {
       return await stub.fetch(
         new Request(`http://container${endpointPath}`, {
@@ -297,12 +255,12 @@ async function postCompute(
         }),
       );
     } catch (err) {
-      throw mapComputeTransportError(err, "Cloudflare Container compute call");
+      throw mapFetchTransportError(err, "Cloudflare Container compute call");
     }
+  } catch (err) {
+    await cancelIfStream(body);
+    throw err;
   }
-
-  await cancelIfStream(body);
-  throw PortBridgeError.unsupported("compute offload is not configured");
 }
 
 /**
@@ -405,22 +363,11 @@ export async function dispatchStreamingReceivePack(
   bodyStream: ReadableStream<Uint8Array> | null,
   contentEncoding: string | null,
 ): Promise<Response> {
-  const headers = new Headers({
-    "Content-Type": "application/x-git-receive-pack-request",
-    "X-Prusik-Repo-Did": plan.repo_did,
-    "X-Prusik-Object-Format": plan.object_format,
-    "X-Prusik-Snapshot-Key": plan.snapshot_key,
-  });
-  const trimmedEncoding = contentEncoding?.trim();
-  if (trimmedEncoding && trimmedEncoding.length > 0) {
-    headers.set("Content-Encoding", trimmedEncoding);
-  }
-
   return postCompute(
     env,
     STREAMING_RECEIVE_PACK_ENDPOINT,
     plan.repo_did,
-    headers,
+    buildComputeGitHeaders("application/x-git-receive-pack-request", plan, contentEncoding),
     bodyStream ?? new Uint8Array(0),
   );
 }
@@ -436,17 +383,11 @@ export async function dispatchComputeStream(
   spec: ComputeStreamSpecDto,
 ): Promise<Response> {
   if (spec.kind === "upload_pack") {
-    const headers = new Headers({
-      "Content-Type": "application/x-git-upload-pack-request",
-      "X-Prusik-Repo-Did": spec.repo_did,
-      "X-Prusik-Object-Format": spec.object_format,
-      "X-Prusik-Snapshot-Key": spec.snapshot_key,
-    });
     return postCompute(
       env,
       COMPUTE_UPLOAD_PACK_ENDPOINT,
       spec.repo_did,
-      headers,
+      buildComputeGitHeaders("application/x-git-upload-pack-request", spec),
       Uint8Array.fromBase64(spec.request_body_b64),
     );
   }

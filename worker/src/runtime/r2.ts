@@ -220,18 +220,15 @@ export class R2ObjectStoreBridge {
 
   async put(key: string, body: Uint8Array, opts: PutOptionsDto = {}): Promise<void> {
     const httpMetadata: R2HTTPMetadata = {};
-    let hasHttpMeta = false;
     if (opts.content_type) {
       httpMetadata.contentType = opts.content_type;
-      hasHttpMeta = true;
     }
     if (opts.cache_control) {
       httpMetadata.cacheControl = opts.cache_control;
-      hasHttpMeta = true;
     }
 
     const r2Opts: R2PutOptions = {};
-    if (hasHttpMeta) {
+    if (Object.keys(httpMetadata).length > 0) {
       r2Opts.httpMetadata = httpMetadata;
     }
     if (opts.if_not_exists) {

@@ -70,12 +70,13 @@ pub(crate) fn exec_conn(
     conn: &Connection,
     sql: &str,
     params: &[SqlParam<'_>],
-) -> Result<usize, PortError> {
+) -> Result<(), PortError> {
     validate_sql_params(params)?;
     let mut stmt = conn.prepare_cached(sql).map_err(map_sql)?;
     let bound = params.iter().copied().map(to_value_ref);
     stmt.execute(rusqlite::params_from_iter(bound))
-        .map_err(map_sql)
+        .map_err(map_sql)?;
+    Ok(())
 }
 
 pub(crate) fn query_conn(
@@ -173,7 +174,7 @@ impl<'a> RusqliteSession<'a> {
 }
 
 impl SqlSession for RusqliteSession<'_> {
-    fn exec(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<usize, PortError> {
+    fn exec(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<(), PortError> {
         exec_conn(self.conn, sql, params)
     }
 
@@ -219,7 +220,7 @@ pub fn open_sqlite(
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(map_sql)?;
     }
-    apply_migrations(&RusqliteSession::new(&conn), migrations, now.get())?;
+    apply_migrations(&RusqliteSession::new(&conn), migrations, now)?;
 
     Ok(conn)
 }

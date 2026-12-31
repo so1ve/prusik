@@ -1,8 +1,15 @@
+use prusik_ports::{Clock, HostedRepo, PortError, RegistryStore};
+use prusik_sqlite::RusqliteSession;
+use prusik_sqlite::migrations::REGISTRY_MIGRATIONS;
 use prusik_sqlite::session::apply_migrations;
-use prusik_types::{BranchName, ContributionPolicy, ObjectFormat, RepoName, RepoRkey, Visibility};
-use rusqlite::params;
+use prusik_types::{
+    AccountDid, BranchName, ContributionPolicy, ObjectFormat, RepoDid, RepoName, RepoRkey,
+    UnixSeconds, Visibility,
+};
+use rusqlite::{Connection, params};
 
-use super::*;
+use super::SqliteRegistryTransport;
+use crate::SystemClock;
 
 fn mk_repo(did: &str, owner: &str, rkey: &str, name: &str) -> HostedRepo {
     HostedRepo {
@@ -15,14 +22,14 @@ fn mk_repo(did: &str, owner: &str, rkey: &str, name: &str) -> HostedRepo {
         contribution_policy: ContributionPolicy::Anyone,
         default_branch: BranchName::new("main").unwrap(),
         description: None,
-        created_at_secs: 1000,
+        created_at_secs: UnixSeconds::new(1000),
     }
 }
 
 #[tokio::test]
 async fn registry_persists_repos_tombstones_and_lease_version_across_disk_reopen() {
     let dir = tempfile::tempdir().unwrap();
-    let reg = SqliteRegistryStore::open(dir.path()).unwrap();
+    let reg = SqliteRegistryTransport::open(dir.path()).unwrap();
 
     let r1 = mk_repo("did:plc:repo1", "did:plc:alice", "prusik", "Prusik");
     reg.register_repo(r1.clone()).await.unwrap();
@@ -38,7 +45,7 @@ async fn registry_persists_repos_tombstones_and_lease_version_across_disk_reopen
     reg.delete_repo(&r1.did).await.unwrap();
     drop(reg);
 
-    let reopened = SqliteRegistryStore::open(dir.path()).unwrap();
+    let reopened = SqliteRegistryTransport::open(dir.path()).unwrap();
     assert!(reopened.get_repo(&r1.did).await.unwrap().is_none());
     assert!(reopened.is_deleted(&r1.did).await.unwrap());
     assert!(matches!(
@@ -56,7 +63,7 @@ async fn registry_live_v1_to_v2_migration_preserves_repos_and_enables_lease_vers
 
     {
         let conn = Connection::open(&db_path).unwrap();
-        let now = SystemClock.now_unix_seconds();
+        let now = UnixSeconds::new(SystemClock.now_unix_seconds());
         apply_migrations(&RusqliteSession::new(&conn), &[REGISTRY_MIGRATIONS[0]], now).unwrap();
         conn.execute(
             "INSERT INTO repos (did, owner, rkey, name, object_format, visibility, contribution_policy, default_branch, description, created_at) \
@@ -71,7 +78,7 @@ async fn registry_live_v1_to_v2_migration_preserves_repos_and_enables_lease_vers
         .unwrap();
     }
 
-    let reg = SqliteRegistryStore::open(dir.path()).unwrap();
+    let reg = SqliteRegistryTransport::open(dir.path()).unwrap();
     let loaded = reg.get_repo(&existing.did).await.unwrap().unwrap();
     assert_eq!(loaded.name, existing.name);
     assert_eq!(reg.current_lease_version(0, 42).await.unwrap(), 42);

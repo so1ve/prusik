@@ -1,7 +1,7 @@
 use std::time::UNIX_EPOCH;
 
 use bytes::Bytes;
-use prusik_atrepo::identity_frame;
+use prusik_atproto::repo::identity_frame;
 use prusik_ports::{
     Clock, CommitHead, HostedRepo, OutboxEntry, PushCommitTx, PutOptions, RecordCommitTx,
     RefUpdate, SignedAtCommit,
@@ -12,12 +12,13 @@ use prusik_protocol::lfs::{
 use prusik_testutil::ManualClock;
 use prusik_types::{
     AccountDid, BranchName, ContributionPolicy, ObjectFormat, Oid, RecordCid, RefName,
-    RefTransition, RepoDid, RepoName, RepoRkey, Sha256Digest, Tid, Visibility,
+    RefTransition, RepoDid, RepoName, RepoRkey, Sha256Digest, Tid, UnixSeconds, Visibility,
 };
 use tower::ServiceExt;
 use url::Url;
 
 use super::*;
+use crate::MaintenanceSweepSummary;
 
 fn open_disk_knot(
     dir: &Path,
@@ -31,17 +32,17 @@ fn open_disk_knot(
     config.plc_url = "local".to_owned();
     let objects = ObjectStoreAdapter::local_fs(dir.join("objects")).unwrap();
     let mut meta = match max_open_repos {
-        Some(limit) => SqliteRepoMetaStore::open_with_max_repos(dir, limit).unwrap(),
-        None => SqliteRepoMetaStore::open(dir).unwrap(),
+        Some(limit) => SqliteRepoTransport::open_with_max_repos(dir, limit).unwrap(),
+        None => SqliteRepoTransport::open(dir).unwrap(),
     };
     if let Some(clock) = clock {
-        meta = meta.with_clock(clock);
+        meta = meta.into_inner().with_clock(clock);
     }
     NativeKnot::from_parts(
         config,
         objects,
         meta,
-        SqliteRegistryStore::open(dir).unwrap(),
+        SqliteRegistryTransport::open(dir).unwrap(),
         SqliteFirehoseHub::open(dir).unwrap(),
         Arc::new(ReqwestHttpClient::new(HttpLimits::default()).unwrap()),
         K256Signer::from_slice(&[9u8; 32]).unwrap(),
@@ -66,7 +67,7 @@ async fn register_test_repo(
         contribution_policy: ContributionPolicy::Anyone,
         default_branch: BranchName::new("main").unwrap(),
         description: None,
-        created_at_secs,
+        created_at_secs: UnixSeconds::new(created_at_secs),
     };
     knot.service
         .registry
@@ -261,7 +262,7 @@ async fn flush_all_outboxes_delivers_pending_public_frames_only() {
                         frame: Bytes::from(frame),
                         delivered: false,
                         attempts: 0,
-                        next_retry_at_secs: 0,
+                        next_retry_at_secs: UnixSeconds::new(0),
                     }),
                 },
             )
@@ -272,8 +273,13 @@ async fn flush_all_outboxes_delivers_pending_public_frames_only() {
     assert_eq!(knot.flush_all_outboxes().await, 1);
     assert_eq!(knot.firehose_replay().latest_seq().await.unwrap(), 1);
     assert!(
-        knot.maintenance_meta
-            .outbox_pending(&pub_repo.did, 10)
+        knot.service
+            .meta
+            .list_pending_outbox(
+                &pub_repo.did,
+                UnixSeconds::new(knot.service.clock.now_unix_seconds()),
+                10,
+            )
             .await
             .unwrap()
             .is_empty()
@@ -540,15 +546,19 @@ async fn disk_sweepers_skip_idle_untouched_repos_after_initial_scan() {
 
     // First sweep scans existing repos once while respecting max_open_repos=2.
     assert_eq!(knot2.flush_all_outboxes().await, 0);
-    assert_eq!(knot2.sweep_compactions().await, 0);
-    assert_eq!(knot2.sweep_retired_packs().await, 0);
+    assert_eq!(
+        knot2.sweep_maintenance().await,
+        MaintenanceSweepSummary::default()
+    );
     assert!(knot2.maintenance_meta.open_connection_count() <= 2);
 
     // Second sweep opens zero repos because no repo was mutated or pending.
     let opened_before = knot2.maintenance_meta.open_connection_count();
     assert_eq!(knot2.flush_all_outboxes().await, 0);
-    assert_eq!(knot2.sweep_compactions().await, 0);
-    assert_eq!(knot2.sweep_retired_packs().await, 0);
+    assert_eq!(
+        knot2.sweep_maintenance().await,
+        MaintenanceSweepSummary::default()
+    );
     assert_eq!(
         knot2.maintenance_meta.open_connection_count(),
         opened_before
@@ -571,7 +581,10 @@ async fn delayed_unverified_lfs_upload_reschedules_exact_next_due_at_and_deletes
     )
     .await;
 
-    assert_eq!(knot.sweep_compactions().await, 0);
+    assert_eq!(
+        knot.sweep_maintenance().await,
+        MaintenanceSweepSummary::default()
+    );
 
     let near_end_digest = Sha256Digest::hash(b"uploaded-near-end-of-presign-window");
     let delayed_digest = Sha256Digest::hash(b"uploaded-later-after-earlier-batch");
@@ -583,9 +596,16 @@ async fn delayed_unverified_lfs_upload_reschedules_exact_next_due_at_and_deletes
             .unwrap()
             .is_empty()
     );
-    let first_due = t0 + LFS_UNVERIFIED_GRACE_SECS + DEFAULT_PRESIGN_EXPIRES_SECS as i64;
+    let first_due =
+        UnixSeconds::new(t0 + LFS_UNVERIFIED_GRACE_SECS + DEFAULT_PRESIGN_EXPIRES_SECS as i64);
+    let st = knot
+        .service
+        .meta
+        .get_maintenance_state(&repo.did)
+        .await
+        .unwrap();
     assert_eq!(
-        knot.maintenance_meta.lfs_sweep_schedule(&repo.did),
+        (st.lfs_unverified_due_at, st.lfs_unreferenced_due_at),
         (Some(first_due), None)
     );
 
@@ -615,8 +635,14 @@ async fn delayed_unverified_lfs_upload_reschedules_exact_next_due_at_and_deletes
             .unwrap()
             .is_empty()
     );
+    let st = knot
+        .service
+        .meta
+        .get_maintenance_state(&repo.did)
+        .await
+        .unwrap();
     assert_eq!(
-        knot.maintenance_meta.lfs_sweep_schedule(&repo.did),
+        (st.lfs_unverified_due_at, st.lfs_unreferenced_due_at),
         (Some(first_due), None)
     );
     let delayed_key = format!("lfs/{}/{}", repo.did.as_str(), delayed_digest.to_hex());
@@ -637,8 +663,8 @@ async fn delayed_unverified_lfs_upload_reschedules_exact_next_due_at_and_deletes
         .set_modified(UNIX_EPOCH + Duration::from_secs(delayed_mtime as u64))
         .unwrap();
 
-    clock.advance_secs((first_due - (t0 + 600)) as u64);
-    assert_eq!(knot.sweep_compactions().await, 0);
+    clock.advance_secs((first_due.get() - (t0 + 600)) as u64);
+    assert_eq!(knot.sweep_maintenance().await.lfs_unverified_deleted, 1);
     assert!(
         knot.service
             .objects
@@ -655,14 +681,23 @@ async fn delayed_unverified_lfs_upload_reschedules_exact_next_due_at_and_deletes
             .unwrap()
             .is_some()
     );
-    let expected_next_due = delayed_mtime + LFS_UNVERIFIED_GRACE_SECS;
+    let expected_next_due = UnixSeconds::new(delayed_mtime + LFS_UNVERIFIED_GRACE_SECS);
+    let st = knot
+        .service
+        .meta
+        .get_maintenance_state(&repo.did)
+        .await
+        .unwrap();
     assert_eq!(
-        knot.maintenance_meta.lfs_sweep_schedule(&repo.did),
+        (st.lfs_unverified_due_at, st.lfs_unreferenced_due_at),
         (Some(expected_next_due), None)
     );
 
-    clock.advance_secs((expected_next_due - first_due - 1) as u64);
-    assert_eq!(knot.sweep_compactions().await, 0);
+    clock.advance_secs((expected_next_due.get() - first_due.get() - 1) as u64);
+    assert_eq!(
+        knot.sweep_maintenance().await,
+        MaintenanceSweepSummary::default()
+    );
     assert!(
         knot.service
             .objects
@@ -671,13 +706,19 @@ async fn delayed_unverified_lfs_upload_reschedules_exact_next_due_at_and_deletes
             .unwrap()
             .is_some()
     );
+    let st = knot
+        .service
+        .meta
+        .get_maintenance_state(&repo.did)
+        .await
+        .unwrap();
     assert_eq!(
-        knot.maintenance_meta.lfs_sweep_schedule(&repo.did),
+        (st.lfs_unverified_due_at, st.lfs_unreferenced_due_at),
         (Some(expected_next_due), None)
     );
 
     clock.advance_secs(1);
-    assert_eq!(knot.sweep_compactions().await, 0);
+    assert_eq!(knot.sweep_maintenance().await.lfs_unverified_deleted, 1);
     assert!(
         knot.service
             .objects
@@ -686,8 +727,14 @@ async fn delayed_unverified_lfs_upload_reschedules_exact_next_due_at_and_deletes
             .unwrap()
             .is_none()
     );
+    let st = knot
+        .service
+        .meta
+        .get_maintenance_state(&repo.did)
+        .await
+        .unwrap();
     assert_eq!(
-        knot.maintenance_meta.lfs_sweep_schedule(&repo.did),
+        (st.lfs_unverified_due_at, st.lfs_unreferenced_due_at),
         (None, None)
     );
 }
@@ -735,7 +782,10 @@ async fn ref_delete_after_lfs_record_preserves_24h_unreferenced_gc_sweep() {
         .await
         .unwrap();
 
-    assert_eq!(knot.sweep_compactions().await, 0);
+    assert_eq!(
+        knot.sweep_maintenance().await,
+        MaintenanceSweepSummary::default()
+    );
 
     let payload = b"verified-lfs-object-before-ref-delete";
     let orphan_digest = Sha256Digest::hash(payload);
@@ -751,12 +801,18 @@ async fn ref_delete_after_lfs_record_preserves_24h_unreferenced_gc_sweep() {
         .unwrap();
     knot.service
         .meta
-        .record_lfs_object(&repo.did, &orphan_digest, payload.len() as u64)
+        .record_lfs_object(&repo.did, orphan_digest, payload.len() as u64)
         .await
         .unwrap();
-    let expected_due = t0 + LFS_GC_GRACE_SECS;
+    let expected_due = UnixSeconds::new(t0 + LFS_GC_GRACE_SECS);
+    let st = knot
+        .service
+        .meta
+        .get_maintenance_state(&repo.did)
+        .await
+        .unwrap();
     assert_eq!(
-        knot.maintenance_meta.lfs_sweep_schedule(&repo.did),
+        (st.lfs_unverified_due_at, st.lfs_unreferenced_due_at),
         (None, Some(expected_due))
     );
 
@@ -779,13 +835,22 @@ async fn ref_delete_after_lfs_record_preserves_24h_unreferenced_gc_sweep() {
         )
         .await
         .unwrap();
+    let st = knot
+        .service
+        .meta
+        .get_maintenance_state(&repo.did)
+        .await
+        .unwrap();
     assert_eq!(
-        knot.maintenance_meta.lfs_sweep_schedule(&repo.did),
-        (None, Some(0))
+        (st.lfs_unverified_due_at, st.lfs_unreferenced_due_at),
+        (None, Some(UnixSeconds::new(t0 + 20)))
     );
 
     clock.advance_secs(40);
-    assert_eq!(knot.sweep_compactions().await, 0);
+    assert_eq!(
+        knot.sweep_maintenance().await,
+        MaintenanceSweepSummary::default()
+    );
     assert!(
         knot.service
             .objects
@@ -803,8 +868,14 @@ async fn ref_delete_after_lfs_record_preserves_24h_unreferenced_gc_sweep() {
             .len(),
         1
     );
+    let st = knot
+        .service
+        .meta
+        .get_maintenance_state(&repo.did)
+        .await
+        .unwrap();
     assert_eq!(
-        knot.maintenance_meta.lfs_sweep_schedule(&repo.did),
+        (st.lfs_unverified_due_at, st.lfs_unreferenced_due_at),
         (None, Some(expected_due))
     );
 
@@ -832,7 +903,10 @@ async fn ref_delete_after_lfs_record_preserves_24h_unreferenced_gc_sweep() {
         .schedule_compaction(&repo.did, 0)
         .await
         .unwrap();
-    assert_eq!(knot.sweep_compactions().await, 0);
+    assert_eq!(
+        knot.sweep_maintenance().await,
+        MaintenanceSweepSummary::default()
+    );
     assert!(
         knot.service
             .objects
@@ -841,13 +915,22 @@ async fn ref_delete_after_lfs_record_preserves_24h_unreferenced_gc_sweep() {
             .unwrap()
             .is_some()
     );
+    let st = knot
+        .service
+        .meta
+        .get_maintenance_state(&repo.did)
+        .await
+        .unwrap();
     assert_eq!(
-        knot.maintenance_meta.lfs_sweep_schedule(&repo.did),
+        (st.lfs_unverified_due_at, st.lfs_unreferenced_due_at),
         (None, Some(expected_due))
     );
 
-    clock.advance_secs((expected_due - (t0 + 120) - 1) as u64);
-    assert_eq!(knot.sweep_compactions().await, 0);
+    clock.advance_secs((expected_due.get() - (t0 + 120) - 1) as u64);
+    assert_eq!(
+        knot.sweep_maintenance().await,
+        MaintenanceSweepSummary::default()
+    );
     assert!(
         knot.service
             .objects
@@ -858,7 +941,7 @@ async fn ref_delete_after_lfs_record_preserves_24h_unreferenced_gc_sweep() {
     );
 
     clock.advance_secs(1);
-    assert_eq!(knot.sweep_compactions().await, 0);
+    assert_eq!(knot.sweep_maintenance().await.lfs_unreferenced_deleted, 1);
     assert!(
         knot.service
             .objects
@@ -875,8 +958,14 @@ async fn ref_delete_after_lfs_record_preserves_24h_unreferenced_gc_sweep() {
             .unwrap()
             .is_empty()
     );
+    let st = knot
+        .service
+        .meta
+        .get_maintenance_state(&repo.did)
+        .await
+        .unwrap();
     assert_eq!(
-        knot.maintenance_meta.lfs_sweep_schedule(&repo.did),
+        (st.lfs_unverified_due_at, st.lfs_unreferenced_due_at),
         (None, None)
     );
 }
@@ -1039,7 +1128,7 @@ async fn axum_router_and_live_server_preserve_head_headers_and_content_length() 
     let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     png.extend_from_slice(b"axum-head-payload-bytes");
     let cid = prusik_types::BlobCid::from_bytes(&png);
-    let blob_key = prusik_social::blob_object_key(&repo_did, cid);
+    let blob_key = prusik_core::social::blob_object_key(&repo_did, cid);
     knot.service
         .objects
         .put(&blob_key, Bytes::from(png.clone()), PutOptions::default())
@@ -1310,8 +1399,8 @@ async fn serve_notifies_configured_crawlers_on_startup_and_shuts_down_cleanly() 
         NativeKnot::from_parts(
             config,
             ObjectStoreAdapter::in_memory(),
-            SqliteRepoMetaStore::in_memory(),
-            SqliteRegistryStore::in_memory().unwrap(),
+            SqliteRepoTransport::in_memory(),
+            SqliteRegistryTransport::in_memory().unwrap(),
             SqliteFirehoseHub::in_memory().unwrap(),
             http,
             K256Signer::from_slice(&[9u8; 32]).unwrap(),

@@ -2,56 +2,42 @@
 
 use std::collections::HashMap;
 
-use prusik_macros::FromRow;
 use prusik_ports::{PortError, StoredLfsObject};
 use prusik_types::{Sha256Digest, UnixSeconds};
 
-use crate::session::{SqlExt, SqlParam, SqlSession, sat_i64};
+use super::maintenance::{self, UNREFERENCED_LFS_GRACE_SECS};
+use crate::session::{
+    SqlExt, SqlParam, SqlSession, add_secs_clamped, encode_json_array, impl_from_row, sat_i64,
+};
 
-#[derive(FromRow)]
-struct LfsLookupRow {
-    #[row(from_str)]
-    oid: Sha256Digest,
-    #[row(try_from = "i64")]
-    size: u64,
-}
+impl_from_row!(StoredLfsObject {
+    oid,
+    size,
+    created_at,
+});
 
-#[derive(FromRow)]
-struct LfsObjectRow {
-    #[row(from_str)]
-    oid: Sha256Digest,
-    #[row(try_from = "i64")]
-    size: u64,
-    #[row(map(from = "i64", with = "UnixSeconds::new"))]
-    created_at: UnixSeconds,
-}
-
-impl From<LfsObjectRow> for StoredLfsObject {
-    fn from(row: LfsObjectRow) -> Self {
-        Self {
-            oid: row.oid,
-            size: row.size,
-            created_at: row.created_at,
-        }
-    }
-}
-
+/// Records a verified LFS object and schedules an unreferenced LFS GC pass
+/// after [`UNREFERENCED_LFS_GRACE_SECS`] (folding with any earlier pending due
+/// time in `repo_maintenance_state`).
 pub fn record_lfs_object<S: SqlSession + ?Sized>(
     session: &S,
     oid: Sha256Digest,
     size: u64,
-    now_secs: i64,
+    now: UnixSeconds,
 ) -> Result<(), PortError> {
     let hex = oid.to_hex();
-    session.exec(
-        "INSERT OR REPLACE INTO lfs_objects (oid, size, created_at) VALUES (?, ?, ?)",
-        &[
-            SqlParam::Text(&hex),
-            SqlParam::Int(sat_i64(size)),
-            SqlParam::Int(now_secs),
-        ],
-    )?;
-    Ok(())
+    let due_at = add_secs_clamped(now, UNREFERENCED_LFS_GRACE_SECS);
+    session.transaction(|tx| {
+        tx.exec(
+            "INSERT OR REPLACE INTO lfs_objects (oid, size, created_at) VALUES (?, ?, ?)",
+            &[
+                SqlParam::Text(&hex),
+                SqlParam::Int(sat_i64(size)),
+                SqlParam::from(now),
+            ],
+        )?;
+        maintenance::schedule_lfs_unreferenced_due(tx, due_at)
+    })
 }
 
 pub fn lookup_lfs_objects<S: SqlSession + ?Sized>(
@@ -61,24 +47,21 @@ pub fn lookup_lfs_objects<S: SqlSession + ?Sized>(
     if oids.is_empty() {
         return Ok(HashMap::new());
     }
-    let hex_oids: Vec<String> = oids.iter().copied().map(Sha256Digest::to_hex).collect();
-    let hex_json = serde_json::to_string(&hex_oids)
-        .map_err(|e| PortError::Internal(format!("serialize lfs oid batch: {e}")))?;
-    let rows = session.fetch_all::<LfsLookupRow>(
+    let hex_json = encode_json_array(oids, "lfs oid batch")?;
+    let rows = session.fetch_all::<(Sha256Digest, u64)>(
         "SELECT oid, size FROM lfs_objects WHERE oid IN (SELECT value FROM json_each(?))",
         &[SqlParam::Text(&hex_json)],
     )?;
-    Ok(rows.into_iter().map(|row| (row.oid, row.size)).collect())
+    Ok(rows.into_iter().collect())
 }
 
 pub fn list_lfs_objects<S: SqlSession + ?Sized>(
     session: &S,
 ) -> Result<Vec<StoredLfsObject>, PortError> {
-    let rows = session.fetch_all::<LfsObjectRow>(
+    session.fetch_all(
         "SELECT oid, size, created_at FROM lfs_objects ORDER BY created_at ASC, oid ASC",
         &[],
-    )?;
-    Ok(rows.into_iter().map(StoredLfsObject::from).collect())
+    )
 }
 
 pub fn delete_lfs_objects<S: SqlSession + ?Sized>(
@@ -88,9 +71,7 @@ pub fn delete_lfs_objects<S: SqlSession + ?Sized>(
     if oids.is_empty() {
         return Ok(0);
     }
-    let hex_oids: Vec<String> = oids.iter().copied().map(Sha256Digest::to_hex).collect();
-    let hex_json = serde_json::to_string(&hex_oids)
-        .map_err(|e| PortError::Internal(format!("serialize lfs oid batch: {e}")))?;
+    let hex_json = encode_json_array(oids, "lfs oid batch")?;
     let deleted = session.fetch_all::<i64>(
         "DELETE FROM lfs_objects WHERE oid IN (SELECT value FROM json_each(?)) RETURNING 1",
         &[SqlParam::Text(&hex_json)],

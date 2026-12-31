@@ -6,5 +6,5 @@ pub mod repo;
 pub(crate) mod sqlite_util;
 
 pub use self::object_store::{ObjectStoreAdapter, S3Config};
-pub use self::registry::SqliteRegistryStore;
-pub use self::repo::{DEFAULT_MAX_OPEN_REPOS, SqliteRepoMetaStore};
+pub use self::registry::{SqliteRegistryStore, SqliteRegistryTransport};
+pub use self::repo::{DEFAULT_MAX_OPEN_REPOS, SqliteRepoMetaStore, SqliteRepoTransport};

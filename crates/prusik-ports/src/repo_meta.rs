@@ -25,7 +25,7 @@ pub struct HostedRepo {
     pub contribution_policy: ContributionPolicy,
     pub default_branch: BranchName,
     pub description: Option<String>,
-    pub created_at_secs: i64,
+    pub created_at_secs: UnixSeconds,
 }
 
 impl HostedRepo {
@@ -96,47 +96,19 @@ pub struct OutboxEntry {
     pub frame: Bytes,
     pub delivered: bool,
     pub attempts: u32,
-    pub next_retry_at_secs: i64,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum SwapConditionWire {
-    Any,
-    MustNotExist,
-    Matches { cid: RecordCid },
-}
-
-impl From<SwapCondition> for SwapConditionWire {
-    fn from(value: SwapCondition) -> Self {
-        match value {
-            SwapCondition::Any => Self::Any,
-            SwapCondition::MustNotExist => Self::MustNotExist,
-            SwapCondition::Matches(cid) => Self::Matches { cid },
-        }
-    }
-}
-
-impl From<SwapConditionWire> for SwapCondition {
-    fn from(value: SwapConditionWire) -> Self {
-        match value {
-            SwapConditionWire::Any => Self::Any,
-            SwapConditionWire::MustNotExist => Self::MustNotExist,
-            SwapConditionWire::Matches { cid } => Self::Matches(cid),
-        }
-    }
+    pub next_retry_at_secs: UnixSeconds,
 }
 
 /// Optimistic concurrency precondition for a record mutation (`swapRecord`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "SwapConditionWire", into = "SwapConditionWire")]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SwapCondition {
     /// Apply unconditionally regardless of prior record state.
     Any,
     /// Succeed only if no record currently exists at `(collection, rkey)`.
     MustNotExist,
     /// Succeed only if the current record has this exact CID.
-    Matches(RecordCid),
+    Matches { cid: RecordCid },
 }
 
 /// Payload for an ATProto record create/put or delete operation.
@@ -286,7 +258,7 @@ pub struct StoredBlobMeta {
     /// Optional ATProto repository commit revision in which this blob was
     /// introduced.
     pub rev: Option<Tid>,
-    pub created_at_secs: i64,
+    pub created_at_secs: UnixSeconds,
 }
 
 /// Paginated list of blob CIDs stored in a repository.
@@ -326,7 +298,7 @@ pub struct PrivateOp {
     #[serde(rename = "frame_b64")]
     #[serde_as(as = "Base64")]
     pub frame: Bytes,
-    pub created_at_secs: i64,
+    pub created_at_secs: UnixSeconds,
 }
 
 /// Paginated private repository operation stream response.
@@ -356,10 +328,8 @@ pub struct ImportState {
 }
 
 /// Persisted metadata for a Git LFS object tracked in a repository.
-#[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredLfsObject {
-    #[serde_as(as = "DisplayFromStr")]
     pub oid: Sha256Digest,
     pub size: u64,
     pub created_at: UnixSeconds,
@@ -373,6 +343,23 @@ pub struct HandoverRecord {
     pub target_url: String,
     pub phase: HandoverPhase,
     pub updated_at: UnixSeconds,
+}
+
+/// Persisted per-repository background maintenance scheduling and retry state
+/// shared across native and Workers runtimes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RepoMaintenanceState {
+    pub compaction_retry_count: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compaction_next_retry_at: Option<UnixSeconds>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lfs_unverified_due_at: Option<UnixSeconds>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lfs_unreferenced_due_at: Option<UnixSeconds>,
+    pub retired_packs_retry_count: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retired_packs_next_retry_at: Option<UnixSeconds>,
 }
 
 /// Per-repository strongly consistent metadata and index store
@@ -448,7 +435,7 @@ pub trait RepoMetaStore: GitMetaReader + MaybeSend + 'static {
     async fn list_blobs(
         &self,
         repo: &RepoDid,
-        since: Option<&Tid>,
+        since: Option<Tid>,
         cursor: Option<&str>,
         limit: u32,
     ) -> Result<BlobListPage, PortError>;
@@ -495,13 +482,89 @@ pub trait RepoMetaStore: GitMetaReader + MaybeSend + 'static {
     async fn list_private_ops(
         &self,
         repo: &RepoDid,
-        since: Option<&Tid>,
+        since: Option<Tid>,
         limit: u32,
     ) -> Result<PrivateOpsPage, PortError>;
 
     async fn schedule_compaction(&self, repo: &RepoDid, delay_secs: u64) -> Result<(), PortError>;
 
-    async fn mark_outbox_delivered(&self, repo: &RepoDid, rev: &Tid) -> Result<(), PortError>;
+    async fn mark_outbox_delivered(&self, repo: &RepoDid, rev: Tid) -> Result<(), PortError>;
+
+    /// Loads the persisted per-repository maintenance scheduling and retry
+    /// state (returning [`RepoMaintenanceState::default`] if not yet written).
+    async fn get_maintenance_state(
+        &self,
+        repo: &RepoDid,
+    ) -> Result<RepoMaintenanceState, PortError>;
+
+    /// Persists the updated per-repository maintenance scheduling and retry
+    /// state.
+    async fn put_maintenance_state(
+        &self,
+        repo: &RepoDid,
+        state: RepoMaintenanceState,
+    ) -> Result<(), PortError>;
+
+    /// Computes the earliest pending Unix timestamp across outbox retries,
+    /// scheduled compaction, retiring pack GC, and maintenance timers, or
+    /// `None` if no background work is pending.
+    async fn next_maintenance_due_at(
+        &self,
+        repo: &RepoDid,
+    ) -> Result<Option<UnixSeconds>, PortError>;
+
+    /// Lists up to `limit` undelivered public outbox frames due at or before
+    /// `now` in ascending revision order.
+    async fn list_pending_outbox(
+        &self,
+        repo: &RepoDid,
+        now: UnixSeconds,
+        limit: u32,
+    ) -> Result<Vec<OutboxEntry>, PortError>;
+
+    /// Records a failed public outbox delivery attempt for `rev`, incrementing
+    /// its attempt counter and scheduling the next retry at `next_retry_at`.
+    async fn record_outbox_failure(
+        &self,
+        repo: &RepoDid,
+        rev: Tid,
+        next_retry_at: UnixSeconds,
+    ) -> Result<(), PortError>;
+
+    /// Atomically consumes a due compaction schedule (`scheduled_at <= now`),
+    /// returning `true` if compaction should run.
+    async fn take_due_compaction(
+        &self,
+        repo: &RepoDid,
+        now: UnixSeconds,
+    ) -> Result<bool, PortError>;
+
+    /// Lists packfiles in [`crate::PackState::Retiring`] whose
+    /// `retiring_at_secs <= now`, optionally capped to `limit` rows.
+    async fn expired_retiring_packs(
+        &self,
+        repo: &RepoDid,
+        now: UnixSeconds,
+        limit: Option<u32>,
+    ) -> Result<Vec<crate::PackMeta>, PortError>;
+
+    /// Permanently deletes retired pack rows (and lingering object rows
+    /// pointing at them) and returns the number of retired packs removed.
+    async fn delete_retired_packs(
+        &self,
+        repo: &RepoDid,
+        pack_ids: &[String],
+    ) -> Result<u64, PortError>;
+
+    /// Pushes `retiring_at_secs` forward to `new_retiring_at` for the
+    /// specified retiring packs after a transient object-store deletion
+    /// failure.
+    async fn defer_retiring_packs(
+        &self,
+        repo: &RepoDid,
+        pack_ids: &[String],
+        new_retiring_at: UnixSeconds,
+    ) -> Result<(), PortError>;
 
     /// Creates or renews a private-space read lease for an indexer, returning
     /// the persisted lease (including its authoritative `lease_version`).
@@ -548,7 +611,7 @@ pub trait RepoMetaStore: GitMetaReader + MaybeSend + 'static {
     async fn record_lfs_object(
         &self,
         repo: &RepoDid,
-        oid: &Sha256Digest,
+        oid: Sha256Digest,
         size: u64,
     ) -> Result<(), PortError>;
 
@@ -605,7 +668,7 @@ mod tests {
             contribution_policy: ContributionPolicy::Collaborators,
             default_branch: BranchName::new("main").unwrap(),
             description: Some("initial".into()),
-            created_at_secs: 1_700_000_000,
+            created_at_secs: UnixSeconds::new(1_700_000_000),
         };
 
         // Omitted description leaves existing value intact.
@@ -706,7 +769,7 @@ mod tests {
             object_count: 1,
             inline_bytes: Some(Bytes::from_static(b"world")),
             state: PackState::Active,
-            created_at_secs: 1_700_000_000,
+            created_at_secs: UnixSeconds::new(1_700_000_000),
             clean: false,
         };
         let pack_json = serde_json::to_value(&pack_with_inline).unwrap();
@@ -747,7 +810,7 @@ mod tests {
             mime_type: "image/png".to_owned(),
             size: 6,
             rev: Some(rev),
-            created_at_secs: 1_700_000_000,
+            created_at_secs: UnixSeconds::new(1_700_000_000),
         };
         let blob_json = serde_json::to_value(&blob_meta).unwrap();
         assert_eq!(blob_json["cid"], blob1.to_string());
@@ -768,6 +831,48 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<BlobListPage>(page_json).unwrap(),
             blob_page
+        );
+    }
+
+    #[test]
+    fn swap_condition_and_maintenance_state_wire_json_round_trip() {
+        let cid = prusik_types::RecordBody::from_cbor(&"v1").unwrap().cid();
+        for (cond, expected) in [
+            (SwapCondition::Any, serde_json::json!({ "kind": "any" })),
+            (
+                SwapCondition::MustNotExist,
+                serde_json::json!({ "kind": "must_not_exist" }),
+            ),
+            (
+                SwapCondition::Matches { cid },
+                serde_json::json!({ "kind": "matches", "cid": cid.to_string() }),
+            ),
+        ] {
+            let encoded = serde_json::to_value(cond).unwrap();
+            assert_eq!(encoded, expected);
+            assert_eq!(
+                serde_json::from_value::<SwapCondition>(encoded).unwrap(),
+                cond
+            );
+        }
+
+        let state = RepoMaintenanceState {
+            compaction_retry_count: 2,
+            compaction_next_retry_at: Some(UnixSeconds::new(1_700_000_060)),
+            lfs_unverified_due_at: Some(UnixSeconds::new(1_700_004_500)),
+            lfs_unreferenced_due_at: None,
+            retired_packs_retry_count: 1,
+            retired_packs_next_retry_at: Some(UnixSeconds::new(1_700_000_120)),
+        };
+        let encoded = serde_json::to_value(&state).unwrap();
+        assert!(encoded.get("lfs_unreferenced_due_at").is_none());
+        assert_eq!(
+            serde_json::from_value::<RepoMaintenanceState>(encoded).unwrap(),
+            state
+        );
+        assert_eq!(
+            serde_json::from_str::<RepoMaintenanceState>("{}").unwrap(),
+            RepoMaintenanceState::default()
         );
     }
 }

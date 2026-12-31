@@ -6,7 +6,7 @@ import registryInitSql from "../../sql/registry/0001_init.sql?raw";
 import repoInitSql from "../../sql/repo/0001_init.sql?raw";
 import {
   DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES,
-  buildKnotConfig,
+  buildKnotConfigJson,
   resolveComputeOffloadThresholdBytes,
   resolveComputePoolSize,
   resolveHttpRequestTimeoutSecs,
@@ -197,7 +197,7 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
   });
 
   it("upgrades live v1 SQLite Durable Objects in place without data loss (RepoDO, RegistryDO, FirehoseDO)", async () => {
-    // 1. RepoDO live v1 -> v3 upgrade
+    // 1. RepoDO live v1 -> v4 upgrade
     const repoDid = "did:plc:migraterepov1v2000000001";
     const repoStub = env.REPO_DO.getByName(repoDid);
     const v1Cid = testRecordCid(101);
@@ -221,7 +221,11 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
         sql
           .exec<{ version: number }>("SELECT version FROM _schema_migrations ORDER BY version ASC")
           .toArray(),
-      ).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }]);
+      ).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }]);
+    });
+    expect(expectOk(await repoStub.rpc("getMaintenanceState", "{}"))).toEqual({
+      compaction_retry_count: 0,
+      retired_packs_retry_count: 0,
     });
 
     const existingRec = expectOk<StoredRecordDto | null>(
@@ -347,7 +351,7 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
       ["PRUSIK_OPEN_ADMISSION", "maybe"],
       ["PRUSIK_COMPACTION_MIN_L0_PACKS", "1.5"],
     ] as const) {
-      expect(() => buildKnotConfig({ ...env, [key]: val }), key).toThrow(new RegExp(key));
+      expect(() => buildKnotConfigJson({ ...env, [key]: val }), key).toThrow(new RegExp(key));
     }
 
     expect(resolveComputePoolSize(env)).toBe(4);
@@ -365,16 +369,28 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
     expect(resolveHttpRequestTimeoutSecs({ ...env, PRUSIK_HTTP_REQUEST_TIMEOUT_SECS: "90" })).toBe(90);
     expect(() => resolveHttpRequestTimeoutSecs({ ...env, PRUSIK_HTTP_REQUEST_TIMEOUT_SECS: "0" })).toThrow(/PRUSIK_HTTP_REQUEST_TIMEOUT_SECS/);
 
-    const partialCfg = buildKnotConfig({
-      ...env,
-      PRUSIK_OBJECT_FORMAT: "",
-      PRUSIK_COMPACTION_MIN_L0_PACKS: "8",
-      PRUSIK_ADMIN_SECRET: "  admin-secret-123  ",
-    });
+    const partialCfg = JSON.parse(
+      buildKnotConfigJson({
+        ...env,
+        PRUSIK_OBJECT_FORMAT: "",
+        PRUSIK_COMPACTION_MIN_L0_PACKS: "8",
+        PRUSIK_ADMIN_SECRET: "  admin-secret-123  ",
+      }),
+    ) as {
+      default_object_format: string;
+      compaction_policy: { min_l0_packs: number };
+      admin_secret: string | null;
+    };
     expect(partialCfg.default_object_format).toBe("sha1");
-    expect(partialCfg.compaction_policy).toEqual({ min_l0_packs: 8 });
+    expect(partialCfg.compaction_policy).toMatchObject({ min_l0_packs: 8 });
     expect(partialCfg.admin_secret).toBe("admin-secret-123");
-    expect(buildKnotConfig({ ...env, PRUSIK_ADMIN_SECRET: "   " }).admin_secret).toBeUndefined();
+    expect(
+      (
+        JSON.parse(buildKnotConfigJson({ ...env, PRUSIK_ADMIN_SECRET: "   " })) as {
+          admin_secret: string | null;
+        }
+      ).admin_secret,
+    ).toBeNull();
 
     expect(() => buildContainerEnv({ ...env, PRUSIK_COMPUTE_SECRET: undefined })).toThrow(/PRUSIK_COMPUTE_SECRET/);
     expect(() => buildContainerEnv({ ...env, PRUSIK_COMPUTE_SECRET: "secret-123", PRUSIK_S3_ACCOUNT_ID: undefined })).toThrow(/PRUSIK_S3_/);

@@ -2,7 +2,7 @@
 //! helper.
 
 use bytes::Bytes;
-use prusik_atrepo::{error_frame, info_frame};
+use prusik_atproto::repo::{error_frame, info_frame};
 use prusik_ports::{FirehoseFrame, FirehoseReplay};
 use prusik_types::WireError;
 
@@ -52,7 +52,7 @@ pub fn parse_firehose_cursor(raw: Option<&str>) -> CoreResult<Option<i64>> {
 /// Useful for adapters / firehose sequencers stamping the assigned global `seq`
 /// onto pre-rendered outbox frames.
 pub fn stamp_frame_seq(frame_bytes: &[u8], seq: i64) -> CoreResult<Bytes> {
-    prusik_atrepo::stamp_frame_seq(frame_bytes, seq)
+    prusik_atproto::repo::stamp_frame_seq(frame_bytes, seq)
         .map(Bytes::from)
         .map_err(WireError::from)
 }

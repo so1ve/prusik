@@ -1,257 +1,44 @@
 //! Unified Git compute executors shared between [`crate::KnotService`] and
 //! stateless/native compute workers (`/_internal/compute/*`).
 //!
-//! Includes [`SnapshotGitMetaReader`] (implementing [`GitMetaReader`] over a
-//! [`RepoGitSnapshot`]), snapshot staging, local pack-budget checks,
-//! compaction orchestration, ref-update previewing, and domain executors in
-//! [`executors`].
+//! Includes [`SnapshotGitMetaReader`] ([`snapshot`]), snapshot staging, local
+//! pack-budget checks, compaction orchestration, ref-update previewing, and
+//! shared local/offload domain executors ([`executors`]).
 
 mod executors;
+mod snapshot;
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
-pub(crate) use executors::{build_upload_pack_reply, find_common_haves, peel_public_tags};
+pub(crate) use executors::{
+    UploadPackNegotiation, build_local_fork_pack, execute_upload_pack_plan, maybe_offload_archive,
+    peel_public_tags, plan_upload_pack_negotiation, run_compact_pass, store_pack_inline_or_remote,
+    upload_pack_may_need_pack_build,
+};
 pub use executors::{
     execute_archive, execute_compact, execute_local_fork, execute_receive_pack,
     execute_remote_sync, execute_upload_pack,
 };
 use prusik_git::{
     DEFAULT_INLINE_PACK_THRESHOLD_BYTES, ReceiveCommand, RefClassification, RefStatus,
-    RemoteDiscovery, compact_packs, discover_remote_refs, fetch_remote_pack, pack_object_key,
+    RemoteDiscovery, discover_remote_refs, fetch_remote_pack, pack_object_key,
 };
 use prusik_ports::{
-    Clock, CommitGraphPage, CommitGraphQuery, CommitRow, CompactionIndex, CompactionRequest,
-    CompactionSummary, CompactionSwapTx, Entropy, GitMetaReader, HttpClient, ObjectStore,
-    PackLocation, PackMeta, PackState, PortError, PutOptions, RefSnapshot, RefUpdate,
-    RejectedRefCommand, RemoteSyncAuth, RepoGitSnapshot, RepoMetaStore,
-    decode_git_snapshot_ndjson_gz, paginate_commits, portable_async_trait, refs_snapshot_digest,
-    staged_snapshot_key, walk_commit_graph_from_tip,
+    Clock, CompactionIndex, CompactionRequest, CompactionSummary, CompactionSwapTx, Entropy,
+    HttpClient, ObjectStore, PackState, RefSnapshot, RefUpdate, RejectedRefCommand, RemoteSyncAuth,
+    RepoMetaStore, decode_git_snapshot_ndjson_gz, refs_snapshot_digest, staged_snapshot_key,
 };
 use prusik_types::{
     BranchName, ObjectFormat, Oid, PackLimits, RefName, RefTransition, RepoDid, Tid, UnixSeconds,
     WireError,
 };
+pub use snapshot::SnapshotGitMetaReader;
 use url::Url;
 
 use crate::KnotService;
 use crate::http_types::CoreResult;
-
-// Read-only GitMetaReader over RepoGitSnapshot.
-
-/// Read-only in-memory [`GitMetaReader`] constructed from a
-/// [`RepoGitSnapshot`], allowing compute workers to execute pack ingestion,
-/// compaction, forks, upload-pack, and archives statelessly against shared
-/// object storage with zero local SQLite state.
-pub struct SnapshotGitMetaReader {
-    repo_did: RepoDid,
-    default_branch: BranchName,
-    refs: BTreeMap<RefName, Oid>,
-    packs: Vec<PackMeta>,
-    objects: HashMap<Oid, PackLocation>,
-    commits: HashMap<Oid, CommitRow>,
-}
-
-impl SnapshotGitMetaReader {
-    pub fn new(repo_did: RepoDid, snapshot: RepoGitSnapshot) -> Self {
-        let RepoGitSnapshot {
-            object_format: _,
-            default_branch,
-            refs,
-            packs,
-            objects: snapshot_objects,
-            commits: snapshot_commits,
-        } = snapshot;
-        let default_branch = default_branch.unwrap_or_else(|| BranchName::new("main").unwrap());
-        let mut objects = HashMap::with_capacity(snapshot_objects.len());
-        for loc in snapshot_objects {
-            objects.insert(loc.oid, loc);
-        }
-        let mut commits = HashMap::with_capacity(snapshot_commits.len());
-        for row in snapshot_commits {
-            commits.insert(row.oid, row);
-        }
-
-        Self {
-            repo_did,
-            default_branch,
-            refs,
-            packs,
-            objects,
-            commits,
-        }
-    }
-}
-
-#[portable_async_trait]
-impl GitMetaReader for SnapshotGitMetaReader {
-    async fn list_refs(&self, repo: &RepoDid) -> Result<RefSnapshot, PortError> {
-        if repo != &self.repo_did {
-            return Err(PortError::NotFound(repo.as_str().to_owned()));
-        }
-        Ok(RefSnapshot {
-            default_branch: self.default_branch.clone(),
-            refs: self.refs.clone(),
-        })
-    }
-
-    async fn lookup_objects(
-        &self,
-        repo: &RepoDid,
-        oids: &[Oid],
-        max_delta_depth: usize,
-    ) -> Result<Vec<PackLocation>, PortError> {
-        if repo != &self.repo_did {
-            return Err(PortError::NotFound(repo.as_str().to_owned()));
-        }
-        let mut found = Vec::new();
-        let mut seen = HashSet::new();
-        let mut frontier = Vec::new();
-        for &oid in oids {
-            if seen.insert(oid) {
-                frontier.push(oid);
-            }
-        }
-        for depth in 0..=max_delta_depth {
-            if frontier.is_empty() {
-                break;
-            }
-            let mut next = Vec::new();
-            for oid in frontier {
-                let Some(loc) = self.objects.get(&oid) else {
-                    continue;
-                };
-                if depth < max_delta_depth
-                    && let Some(base) = loc.delta_base
-                    && seen.insert(base)
-                {
-                    next.push(base);
-                }
-                found.push(loc.clone());
-            }
-            frontier = next;
-        }
-        Ok(found)
-    }
-
-    async fn list_packs(&self, repo: &RepoDid) -> Result<Vec<PackMeta>, PortError> {
-        if repo != &self.repo_did {
-            return Err(PortError::NotFound(repo.as_str().to_owned()));
-        }
-        Ok(self.packs.clone())
-    }
-
-    async fn list_pack_headers(&self, repo: &RepoDid) -> Result<Vec<PackMeta>, PortError> {
-        if repo != &self.repo_did {
-            return Err(PortError::NotFound(repo.as_str().to_owned()));
-        }
-        Ok(self
-            .packs
-            .iter()
-            .map(|p| PackMeta {
-                inline_bytes: None,
-                ..p.clone()
-            })
-            .collect())
-    }
-
-    async fn prefetch_commit_graph(
-        &self,
-        repo: &RepoDid,
-        starts: &[Oid],
-        stop_at: &[Oid],
-        limit: usize,
-    ) -> Result<Vec<CommitRow>, PortError> {
-        if repo != &self.repo_did {
-            return Err(PortError::NotFound(repo.as_str().to_owned()));
-        }
-        if starts.is_empty() || limit == 0 {
-            return Ok(Vec::new());
-        }
-        let stop_set: HashSet<Oid> = stop_at.iter().copied().collect();
-        let mut seen: HashSet<Oid> = HashSet::new();
-        let mut queue: VecDeque<Oid> = VecDeque::new();
-        for &oid in starts {
-            if seen.insert(oid) {
-                queue.push_back(oid);
-            }
-        }
-        let mut out = Vec::new();
-        while let Some(oid) = queue.pop_front() {
-            if out.len() >= limit {
-                break;
-            }
-            let Some(row) = self.commits.get(&oid).cloned() else {
-                continue;
-            };
-            if !stop_set.contains(&oid) {
-                for &parent in &row.parents {
-                    if seen.insert(parent) {
-                        queue.push_back(parent);
-                    }
-                }
-            }
-            out.push(row);
-        }
-        Ok(out)
-    }
-
-    async fn query_commits(
-        &self,
-        repo: &RepoDid,
-        query: CommitGraphQuery,
-    ) -> Result<CommitGraphPage, PortError> {
-        if repo != &self.repo_did {
-            return Err(PortError::NotFound(repo.as_str().to_owned()));
-        }
-        if let Some(tip) = query.tip {
-            walk_commit_graph_from_tip(tip, query.cursor, query.limit, |oid| {
-                Ok(self.commits.get(&oid).cloned())
-            })
-        } else {
-            let mut all: Vec<&CommitRow> = self.commits.values().collect();
-            all.sort_by(|a, b| {
-                b.committer_time
-                    .cmp(&a.committer_time)
-                    .then_with(|| a.oid.cmp(&b.oid))
-            });
-            paginate_commits(
-                query.cursor,
-                query.limit,
-                all.into_iter().map(Ok),
-                |row| row.oid,
-                Clone::clone,
-            )
-        }
-    }
-
-    async fn count_reachable_commits(&self, repo: &RepoDid, tip: Oid) -> Result<u64, PortError> {
-        if repo != &self.repo_did {
-            return Err(PortError::NotFound(repo.as_str().to_owned()));
-        }
-        if !self.commits.contains_key(&tip) {
-            return Ok(0);
-        }
-        let mut seen: HashSet<Oid> = HashSet::new();
-        let mut queue: VecDeque<Oid> = VecDeque::new();
-        seen.insert(tip);
-        queue.push_back(tip);
-        let mut count = 0u64;
-        while let Some(oid) = queue.pop_front() {
-            let Some(row) = self.commits.get(&oid) else {
-                continue;
-            };
-            count += 1;
-            for &parent in &row.parents {
-                if seen.insert(parent) {
-                    queue.push_back(parent);
-                }
-            }
-        }
-        Ok(count)
-    }
-}
 
 // Compaction commit rollback helper.
 
@@ -292,8 +79,8 @@ async fn apply_compaction_or_cleanup(
 /// Pure stateless execution context passed into the unified compute executors
 /// by native compute HTTP servers (`/_internal/compute/*`) and SSH backends.
 ///
-/// Operates solely over staged [`RepoGitSnapshot`] objects and shared object
-/// storage without any metadata store or registry dependency.
+/// Operates solely over staged [`prusik_ports::RepoGitSnapshot`] objects and
+/// shared object storage without any metadata store or registry dependency.
 #[derive(Clone)]
 pub struct ComputeContext {
     pub objects: Arc<dyn ObjectStore>,
@@ -322,8 +109,8 @@ impl ComputeContext {
     }
 }
 
-/// Loads and validates a staged [`RepoGitSnapshot`] from object storage into a
-/// [`SnapshotGitMetaReader`].
+/// Loads and validates a staged [`prusik_ports::RepoGitSnapshot`] from object
+/// storage into a [`SnapshotGitMetaReader`].
 pub async fn load_snapshot_reader(
     ctx: &ComputeContext,
     repo_did: &RepoDid,
@@ -501,8 +288,8 @@ pub(crate) async fn fetch_remote_pack_and_refs(
 
 // Service snapshot staging, local budget check & compaction orchestration.
 
-/// Stages a consistent point-in-time [`RepoGitSnapshot`] of `repo` into
-/// [`ObjectStore`] at `staging/snapshots/<repo>/<tid>.ndjson.gz`.
+/// Stages a consistent point-in-time [`prusik_ports::RepoGitSnapshot`] of
+/// `repo` into [`ObjectStore`] at `staging/snapshots/<repo>/<tid>.ndjson.gz`.
 pub(crate) async fn stage_git_snapshot(
     svc: &KnotService,
     repo: &RepoDid,
@@ -516,7 +303,7 @@ pub(crate) async fn stage_git_snapshot(
 }
 
 /// Best-effort deletion of temporary staged object-store keys (such as
-/// snapshots or uncommitted offloaded packfiles).
+/// snapshots, unverified LFS blobs, or uncommitted offloaded packfiles).
 pub(crate) async fn delete_staged_objects_best_effort(
     svc: &KnotService,
     repo: &RepoDid,
@@ -562,10 +349,11 @@ fn snapshot_refs_digest(refs: &RefSnapshot) -> String {
 /// Runs LSM packfile compaction and reachability GC for `repo`.
 ///
 /// Delegates to [`prusik_ports::ComputeOffload::run_compaction`] when
-/// configured, or compacts locally against `svc.pack_reader(&hosted)`.
-/// Preserves all refs including `refs/tngl/keep/*`, uploads consolidated L1
-/// packs above [`DEFAULT_INLINE_PACK_THRESHOLD_BYTES`] to [`ObjectStore`], and
-/// commits the swap atomically via [`RepoMetaStore::apply_compaction`].
+/// configured, or compacts locally against `svc.pack_reader(&hosted)` via
+/// [`run_compact_pass`]. Preserves all refs including `refs/tngl/keep/*`,
+/// uploads consolidated L1 packs above [`DEFAULT_INLINE_PACK_THRESHOLD_BYTES`]
+/// to [`ObjectStore`], and commits the swap atomically via
+/// [`RepoMetaStore::apply_compaction`].
 pub async fn run_compaction(svc: &KnotService, repo: &RepoDid) -> CoreResult<CompactionSummary> {
     let hosted = svc
         .registry
@@ -608,55 +396,30 @@ pub async fn run_compaction(svc: &KnotService, repo: &RepoDid) -> CoreResult<Com
         return Ok(res.summary);
     }
 
-    let packs = svc.meta.list_pack_headers(repo).await?;
-    let mut active_packs = 0usize;
-    let mut old_active_bytes = 0u64;
-    for pack in &packs {
-        if pack.state == PackState::Active {
-            active_packs += 1;
-            old_active_bytes = old_active_bytes.saturating_add(pack.byte_size);
-        }
-    }
-    if active_packs == 0 {
-        return Ok(CompactionSummary::default());
-    }
-
     let expected_refs_digest = snapshot_refs_digest(&svc.meta.list_refs(repo).await?);
     let new_pack_id = format!("l1-{}", svc.next_tid());
     let reader = svc.pack_reader(&hosted);
-    let compacted = compact_packs(&reader, &new_pack_id, &[]).await?;
-
-    if compacted.byte_size > DEFAULT_INLINE_PACK_THRESHOLD_BYTES {
-        let pack_key = pack_object_key(repo, &new_pack_id);
-        svc.objects
-            .put(
-                &pack_key,
-                compacted.pack_bytes.clone(),
-                PutOptions::default(),
-            )
-            .await?;
-    }
-
-    let objects_kept = compacted.object_count;
-    let objects_pruned = compacted.pruned_objects;
-    let bytes_written = compacted.byte_size;
-    let packs_retired = compacted.retire_pack_ids.len();
-    let bytes_reclaimed = old_active_bytes.saturating_sub(bytes_written);
+    let Some(pass) = run_compact_pass(
+        svc.meta.as_ref(),
+        svc.objects.as_ref(),
+        repo,
+        &reader,
+        &new_pack_id,
+    )
+    .await?
+    else {
+        return Ok(CompactionSummary::default());
+    };
 
     let now = svc.now_unix_seconds();
     let retiring_at = now.saturating_add_secs(svc.config.compaction_policy.retire_grace_secs);
-    let mut swap_tx = compacted.into_swap_tx(now, retiring_at, DEFAULT_INLINE_PACK_THRESHOLD_BYTES);
+    let mut swap_tx =
+        pass.compacted
+            .into_swap_tx(now, retiring_at, DEFAULT_INLINE_PACK_THRESHOLD_BYTES);
     swap_tx.expected_refs_digest = Some(expected_refs_digest);
 
     apply_compaction_or_cleanup(svc.meta.as_ref(), svc.objects.as_ref(), repo, swap_tx).await?;
     svc.sync_repo_storage_bytes(repo).await;
 
-    Ok(CompactionSummary {
-        new_pack_id: Some(new_pack_id),
-        packs_retired,
-        objects_kept,
-        objects_pruned,
-        bytes_written,
-        bytes_reclaimed,
-    })
+    Ok(pass.summary)
 }

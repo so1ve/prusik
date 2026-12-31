@@ -11,7 +11,7 @@ use prusik_sqlite::rpc_util::encode_result;
 use prusik_sqlite::{
     MAX_PORTABLE_SQL_INT, MIN_PORTABLE_SQL_INT, SqlParam, SqlRow, SqlSession, validate_sql_params,
 };
-use prusik_types::{RepoDid, Tid};
+use prusik_types::{RepoDid, Tid, UnixSeconds};
 
 #[cfg(target_arch = "wasm32")]
 pub use self::js::JsSqlHost;
@@ -24,7 +24,7 @@ pub const TX_ROLLBACK_SENTINEL: &str = "__PRUSIK_TX_ROLLBACK__";
 /// Low-level synchronous SQLite host bridge implemented by [`JsSqlHost`] on
 /// `wasm32` and by in-memory mocks in native unit tests.
 pub trait SqlHostBridge {
-    fn exec(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<usize, String>;
+    fn exec(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<(), String>;
     fn query_raw(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<Vec<u8>, String>;
     fn exec_batch(&self, sql: &str) -> Result<(), String>;
     fn transaction_sync(&self, f: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String>;
@@ -105,7 +105,7 @@ impl<'a, H: SqlHostBridge + ?Sized> HostSqlSession<'a, H> {
 }
 
 impl<H: SqlHostBridge + ?Sized> SqlSession for HostSqlSession<'_, H> {
-    fn exec(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<usize, PortError> {
+    fn exec(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<(), PortError> {
         validate_sql_params(params)?;
         self.0.exec(sql, params).map_err(map_host_err)
     }
@@ -164,10 +164,10 @@ impl<H: SqlHostBridge + ?Sized> SqlSession for HostSqlSession<'_, H> {
 /// pack index tables.
 pub fn migrate_repo_bridge<H: SqlHostBridge + ?Sized>(
     host: &H,
-    now_secs: i64,
+    now: UnixSeconds,
 ) -> Result<(), PortError> {
     let session = HostSqlSession::new(host);
-    migrate_repo(&session, now_secs)?;
+    migrate_repo(&session, now)?;
     init_staged_index_tables(&session)
 }
 
@@ -188,7 +188,7 @@ pub fn firehose_deliver_bridge<H: SqlHostBridge + ?Sized>(
     repo_did: &str,
     rev: &str,
     frame_bytes: &[u8],
-    now_secs: i64,
+    now: UnixSeconds,
 ) -> Result<DeliveredFrame, PortError> {
     let did = RepoDid::new(repo_did)
         .map_err(|err| PortError::InvalidInput(format!("invalid repo_did: {err}")))?;
@@ -196,28 +196,25 @@ pub fn firehose_deliver_bridge<H: SqlHostBridge + ?Sized>(
         Tid::new(rev).map_err(|err| PortError::InvalidInput(format!("invalid rev: {err}")))?;
     let session = HostSqlSession::new(host);
 
-    firehose::deliver_public_frame(&session, &did, &tid, frame_bytes, now_secs)
+    firehose::deliver_public_frame(&session, &did, &tid, frame_bytes, now)
 }
 
 #[cfg(target_arch = "wasm32")]
 mod js {
-    use prusik_sqlite::{MAX_PORTABLE_SQL_INT, SqlParam};
+    use prusik_sqlite::SqlParam;
     use wasm_bindgen::closure::ScopedClosure;
     use wasm_bindgen::prelude::wasm_bindgen;
     use wasm_bindgen::{JsCast, JsValue};
 
     use super::SqlHostBridge;
+    use crate::bridge::format_js_error;
 
     #[wasm_bindgen]
     extern "C" {
         type JsSqlHostBinding;
 
         #[wasm_bindgen(method, structural, catch)]
-        fn exec(
-            this: &JsSqlHostBinding,
-            sql: &str,
-            params: &js_sys::Array,
-        ) -> Result<JsValue, JsValue>;
+        fn exec(this: &JsSqlHostBinding, sql: &str, params: &js_sys::Array) -> Result<(), JsValue>;
 
         #[wasm_bindgen(method, structural, catch, js_name = "queryRaw")]
         fn query_raw(
@@ -234,31 +231,6 @@ mod js {
             this: &JsSqlHostBinding,
             cb: &ScopedClosure<dyn FnMut() -> Result<(), JsValue>>,
         ) -> Result<(), JsValue>;
-
-        #[wasm_bindgen(catch, js_name = "String")]
-        fn js_stringify(val: &JsValue) -> Result<String, JsValue>;
-    }
-
-    fn format_js_error(val: &JsValue) -> String {
-        if let Some(err) = val.dyn_ref::<js_sys::Error>() {
-            let msg: String = err.message().into();
-            if !msg.is_empty() {
-                return msg;
-            }
-            return err.to_string().into();
-        }
-        if let Some(s) = val.as_string() {
-            return s;
-        }
-        if val.is_object()
-            && let Ok(msg) = js_sys::Reflect::get(val, &JsValue::from_str("message"))
-            && let Some(s) = msg.as_string()
-            && !s.is_empty()
-        {
-            return s;
-        }
-
-        js_stringify(val).unwrap_or_else(|_| format!("{val:?}"))
     }
 
     fn encode_params(params: &[SqlParam<'_>]) -> js_sys::Array {
@@ -295,24 +267,11 @@ mod js {
     }
 
     impl SqlHostBridge for JsSqlHost {
-        fn exec(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<usize, String> {
+        fn exec(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<(), String> {
             let js_params = encode_params(params);
-            let raw = self
-                .host
+            self.host
                 .exec(sql, &js_params)
-                .map_err(|err| format_js_error(&err))?;
-            let count = raw
-                .as_f64()
-                .ok_or_else(|| "SqlHost.exec must return a number".to_owned())?;
-            if !count.is_finite()
-                || count.fract() != 0.0
-                || count < 0.0
-                || count > MAX_PORTABLE_SQL_INT as f64
-            {
-                return Err(format!("SqlHost.exec returned invalid row count: {count}"));
-            }
-
-            Ok(count as usize)
+                .map_err(|err| format_js_error(&err))
         }
 
         fn query_raw(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<Vec<u8>, String> {

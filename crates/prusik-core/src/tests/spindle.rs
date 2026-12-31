@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use super::harness::*;
 use crate::CoreRequest;
 use crate::access::policy;
-use crate::domain::spaces::{MAX_SPINDLE_EVENT_BYTES, MAX_SPINDLE_MESSAGE_CHARS};
+use crate::domain::spindle::{MAX_SPINDLE_EVENT_BYTES, MAX_SPINDLE_MESSAGE_CHARS};
 
 #[derive(Clone, Debug)]
 struct CapturedRequest {
@@ -346,12 +346,16 @@ fn spindle_push_notify_event_jwt_payload_sideband_progress_size_cap_and_retry() 
             "spindle": "did:web:spindle.example.com#tangled_spindle"
         }))
         .unwrap();
-        h.meta.with_repo_state_mut(&pub_did, |s| {
-            let rec = s
-                .records
-                .get_mut(&(manifest_col.clone(), RecordRkey::self_key()))
-                .unwrap();
-            rec.body = Bytes::from(frag_body.into_bytes());
+        h.meta.with_repo_session(&pub_did, |s| {
+            s.exec(
+                "UPDATE at_records SET body = ? WHERE collection = ? AND rkey = ?",
+                &[
+                    SqlParam::Blob(frag_body.as_bytes()),
+                    SqlParam::Text(manifest_col.as_str()),
+                    SqlParam::Text(RecordRkey::self_key().as_str()),
+                ],
+            )
+            .unwrap();
         });
         assert_eq!(
             policy::repo_spindle_did(&h.service, &pub_did)
@@ -361,12 +365,16 @@ fn spindle_push_notify_event_jwt_payload_sideband_progress_size_cap_and_retry() 
         );
 
         let bad_body = RecordBody::from_cbor(&json!({ "spindle": "not-a-did" })).unwrap();
-        h.meta.with_repo_state_mut(&pub_did, |s| {
-            let rec = s
-                .records
-                .get_mut(&(manifest_col, RecordRkey::self_key()))
-                .unwrap();
-            rec.body = Bytes::from(bad_body.into_bytes());
+        h.meta.with_repo_session(&pub_did, |s| {
+            s.exec(
+                "UPDATE at_records SET body = ? WHERE collection = ? AND rkey = ?",
+                &[
+                    SqlParam::Blob(bad_body.as_bytes()),
+                    SqlParam::Text(manifest_col.as_str()),
+                    SqlParam::Text(RecordRkey::self_key().as_str()),
+                ],
+            )
+            .unwrap();
         });
         assert_eq!(
             policy::repo_spindle_did(&h.service, &pub_did)

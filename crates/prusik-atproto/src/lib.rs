@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 //! ATProto identity, PLC genesis/operations, DID & handle resolution with TTL
-//! cache, Service JWT verification (`ES256K` & `ES256`), and PDS SSH public key
-//! fetching.
+//! cache, Service JWT verification (`ES256K` & `ES256`), PDS SSH public key
+//! fetching, and repository primitives (DAG-CBOR, MST, CAR v1, signed commits,
+//! and binary `subscribeRepos` firehose frames).
 //!
 //! This crate is 100% `wasm32-unknown-unknown` compatible.
 
@@ -9,12 +10,13 @@ pub mod jwt;
 pub mod keys;
 pub mod plc;
 pub mod pubkeys;
+pub mod repo;
 pub mod resolve;
 
 pub use jwt::{
     CLOCK_SKEW_SECS, JwtAlg, JwtClaims, JwtError, MAX_JTI_BYTES, MAX_TOKEN_LIFETIME_SECS,
-    ParsedServiceJwt, ServiceJwt, VerifiedServiceJwt, extract_auth_jwt, mint_service_jwt,
-    parse_basic_auth, parse_service_jwt, sign_es256k_jwt,
+    ParsedServiceJwt, ServiceJwt, ServiceJwtClaims, VerifiedServiceJwt, extract_auth_jwt,
+    mint_service_jwt, parse_basic_auth, parse_service_jwt, sign_es256k_jwt,
 };
 pub use keys::{
     K256Signer, KeyCodec, KeyError, PublicKey, decode_multikey, did_key_secp256k1, encode_multikey,
@@ -47,8 +49,14 @@ pub enum AtprotoError {
     Port(#[from] PortError),
     #[error(transparent)]
     Parse(#[from] ParseError),
-    #[error("PLC encoding error: {0}")]
+    #[error("encoding error: {0}")]
     Encode(String),
+    #[error("dag-cbor decode failed: {0}")]
+    Decode(String),
+    #[error("invalid record data: {0}")]
+    Record(String),
+    #[error("CAR error: {0}")]
+    Car(String),
     #[error("PLC operation error: {0}")]
     PlcOperation(String),
     #[error("PLC submission for {did} returned HTTP {status}")]
@@ -146,9 +154,11 @@ impl From<AtprotoError> for WireError {
             | AtprotoError::HandleUnresolvable(_)
             | AtprotoError::HandleMismatch { .. }
             | AtprotoError::NegativelyCached(_) => Self::invalid_request(err.to_string()),
-            AtprotoError::Encode(_) | AtprotoError::PlcOperation(_) => {
-                Self::internal(err.to_string())
-            }
+            AtprotoError::Encode(_)
+            | AtprotoError::Decode(_)
+            | AtprotoError::Record(_)
+            | AtprotoError::Car(_)
+            | AtprotoError::PlcOperation(_) => Self::internal(err.to_string()),
         }
     }
 }
@@ -192,5 +202,15 @@ mod tests {
 
         let internal = WireError::from(AtprotoError::Encode("boom".into()));
         assert_eq!(internal.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let car_err = WireError::from(AtprotoError::Car("truncated".into()));
+        assert_eq!(car_err.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(car_err.code(), "InternalError");
+
+        let transient_port = WireError::from(AtprotoError::Port(PortError::Unavailable(
+            "kms down".into(),
+        )));
+        assert_eq!(transient_port.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(transient_port.code(), "UpstreamUnavailable");
     }
 }

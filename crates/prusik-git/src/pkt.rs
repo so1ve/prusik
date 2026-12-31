@@ -57,24 +57,20 @@ impl SidebandChannel {
 
 /// Parses a 4-byte ASCII hexadecimal pkt-line length prefix.
 pub fn parse_hex_len(prefix: &[u8]) -> Result<usize, GitError> {
-    if prefix.len() != 4 {
+    let [b0, b1, b2, b3] = *prefix else {
         return Err(GitError::Protocol(
             "truncated pkt-line length prefix".into(),
         ));
-    }
-    if !prefix.iter().all(u8::is_ascii_hexdigit) {
-        return Err(GitError::Protocol(format!(
-            "invalid pkt-line length prefix {:?}",
-            String::from_utf8_lossy(prefix)
-        )));
-    }
-    let hex = std::str::from_utf8(prefix).unwrap();
-    usize::from_str_radix(hex, 16).map_err(|_| {
+    };
+    let invalid = || {
         GitError::Protocol(format!(
             "invalid pkt-line length prefix {:?}",
             String::from_utf8_lossy(prefix)
         ))
-    })
+    };
+    let hi = prusik_types::decode_hex_byte(b0, b1).ok_or_else(invalid)?;
+    let lo = prusik_types::decode_hex_byte(b2, b3).ok_or_else(invalid)?;
+    Ok(((hi as usize) << 8) | (lo as usize))
 }
 
 /// Appends a lowercase 4-byte ASCII hexadecimal pkt-line length prefix for

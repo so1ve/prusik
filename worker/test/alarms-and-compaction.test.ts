@@ -1,14 +1,8 @@
 import { SELF, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  COMPACTION_RETRY_KEY,
-  LFS_UNREFERENCED_DUE_KEY,
-  LFS_UNVERIFIED_DUE_KEY,
-  runRepoAlarm,
-} from "../src/do/repo/alarm.js";
+import { runRepoAlarm } from "../src/do/repo/alarm.js";
 import type { RepoDO } from "../src/do/repo/index.js";
-import type { HostedRepoDto } from "../src/types.js";
 import {
   TEST_BASE,
   createRepoAndPush,
@@ -27,32 +21,58 @@ import {
   type StoredLfsObjectDto,
 } from "./helpers.js";
 
+interface RepoMaintenanceStateDto {
+  compaction_retry_count: number;
+  compaction_next_retry_at?: number | null;
+  lfs_unverified_due_at?: number | null;
+  lfs_unreferenced_due_at?: number | null;
+  retired_packs_retry_count: number;
+  retired_packs_next_retry_at?: number | null;
+}
+
+async function readMaintenanceState(
+  stub: DurableObjectStub<RepoDO>,
+): Promise<RepoMaintenanceStateDto> {
+  return expectOk<RepoMaintenanceStateDto>(await stub.rpc("getMaintenanceState", "{}"));
+}
+
+async function patchMaintenanceState(
+  stub: DurableObjectStub<RepoDO>,
+  patch: Partial<RepoMaintenanceStateDto>,
+): Promise<void> {
+  const current = await readMaintenanceState(stub);
+  expectOk(await stub.rpc("putMaintenanceState", JSON.stringify({ ...current, ...patch })));
+}
+
 async function runAlarmWithEnv<T = void>(
   stub: DurableObjectStub<RepoDO>,
-  meta: HostedRepoDto,
   envOverride: Env,
   opts?: {
     before?: (state: DurableObjectState) => Promise<void> | void;
     after?: (state: DurableObjectState) => Promise<T> | T;
+    wrapRpc?: (
+      inner: (method: string, payloadJson: string) => Promise<string>,
+    ) => (method: string, payloadJson: string) => Promise<string>;
   },
 ): Promise<{
   alarm: number | null;
-  compactionRetries: number | undefined;
-  lfsUnverifiedDue: number | undefined;
-  lfsUnreferencedDue: number | undefined;
+  maintenance: RepoMaintenanceStateDto;
   afterResult: T;
 }> {
   return runInDurableObject(stub, async (instance, state) => {
     if (opts?.before) {
       await opts.before(state);
     }
-    await runRepoAlarm(state.storage, envOverride, meta, (m, p) => instance.rpc(m, p));
+    const innerRpc = (m: string, p: string) => instance.rpc(m, p);
+    const localRpc = opts?.wrapRpc ? opts.wrapRpc(innerRpc) : innerRpc;
+    await runRepoAlarm(state.storage, envOverride, localRpc);
     const afterResult = (opts?.after ? await opts.after(state) : undefined) as T;
+    const maintenance = expectOk<RepoMaintenanceStateDto>(
+      await instance.rpc("getMaintenanceState", "{}"),
+    );
     return {
       alarm: await state.storage.getAlarm(),
-      compactionRetries: await state.storage.get<number>(COMPACTION_RETRY_KEY),
-      lfsUnverifiedDue: await state.storage.get<number>(LFS_UNVERIFIED_DUE_KEY),
-      lfsUnreferencedDue: await state.storage.get<number>(LFS_UNREFERENCED_DUE_KEY),
+      maintenance,
       afterResult,
     };
   });
@@ -230,16 +250,25 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
         ...env,
         FIREHOSE_DO: {
           getByName: () => ({
-            async deliverPublicFrame(targetRepo: string, targetRev: string, frame: Uint8Array) {
+            async firehoseRpc(method: string, payloadJson: string) {
+              expect(method).toBe("deliverPublicFrame");
+              const req = JSON.parse(payloadJson) as {
+                repo_did: string;
+                rev: string;
+                frame_b64: string;
+              };
               failCalls++;
               seenFrames.push({
-                repoDid: targetRepo,
-                rev: targetRev,
-                byteLength: frame.byteLength,
+                repoDid: req.repo_did,
+                rev: req.rev,
+                byteLength: Uint8Array.fromBase64(req.frame_b64).byteLength,
               });
-              throw new Error(
-                mode === "unavailable" ? "firehose unavailable" : "firehose RPC transport error",
-              );
+              if (mode === "unavailable") {
+                return JSON.stringify({
+                  err: { code: "unavailable", message: "firehose unavailable" },
+                });
+              }
+              throw new Error("firehose RPC transport error");
             },
           }),
         },
@@ -253,25 +282,25 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
         )
         .one();
 
-    // Attempt 1: direct binary deliverPublicFrame throws -> attempts=1, backoff=2s, alarm rescheduled
+    // Attempt 1: direct binary deliverPublicFrame throws -> attempts=1, backoff=30s, alarm rescheduled
     const now1 = Math.floor(Date.now() / 1000);
-    const attempt1 = await runAlarmWithEnv(stub, meta, makeFailingFirehoseEnv("unavailable"), {
+    const attempt1 = await runAlarmWithEnv(stub, makeFailingFirehoseEnv("unavailable"), {
       after: readOutboxRow,
     });
     expect(failCalls).toBe(1);
     expect(seenFrames[0]).toEqual({ repoDid, rev, byteLength: frameBytes.byteLength });
     expect(attempt1.afterResult.delivered).toBe(0);
     expect(attempt1.afterResult.attempts).toBe(1);
-    expect(attempt1.afterResult.next_retry_at).toBeGreaterThanOrEqual(now1 + 2);
+    expect(attempt1.afterResult.next_retry_at).toBeGreaterThanOrEqual(now1 + 30);
     expect(attempt1.alarm).not.toBeNull();
 
     // Immediate alarm before next_retry_at must NOT retry prematurely
-    await runAlarmWithEnv(stub, meta, makeFailingFirehoseEnv("transport"));
+    await runAlarmWithEnv(stub, makeFailingFirehoseEnv("transport"));
     expect(failCalls).toBe(1);
 
-    // Make row due again; Attempt 2 throws -> attempts=2, backoff=4s (exponential!)
+    // Make row due again; Attempt 2 throws -> attempts=2, backoff=60s (exponential!)
     const now2 = Math.floor(Date.now() / 1000);
-    const attempt2 = await runAlarmWithEnv(stub, meta, makeFailingFirehoseEnv("transport"), {
+    const attempt2 = await runAlarmWithEnv(stub, makeFailingFirehoseEnv("transport"), {
       before(state) {
         state.storage.sql.exec("UPDATE outbox SET next_retry_at = 0 WHERE rev = ?", rev);
       },
@@ -284,7 +313,7 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
     expect(failCalls).toBe(2);
     expect(attempt2.afterResult.delivered).toBe(0);
     expect(attempt2.afterResult.attempts).toBe(2);
-    expect(attempt2.afterResult.next_retry_at).toBeGreaterThanOrEqual(now2 + 4);
+    expect(attempt2.afterResult.next_retry_at).toBeGreaterThanOrEqual(now2 + 60);
     expect(attempt2.alarm).not.toBeNull();
 
     // Recovery via real RepoDO.alarm() -> delivers to FirehoseDO and clears outbox + alarm
@@ -317,7 +346,6 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
     });
 
     const stub = env.REPO_DO.getByName(repoDid);
-    const meta = expectOk<HostedRepoDto>(await stub.rpc("getRepo", "{}"));
     expectOk(await stub.rpc("scheduleCompaction", JSON.stringify({ delay_secs: 0 })));
 
     let containerCompactCalls = 0;
@@ -333,11 +361,10 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
       }),
     } as unknown as Env["COMPUTE_CONTAINER"];
 
-    // 1. Missing PRUSIK_SIGNING_KEY_HEX -> retains schedule (+30s), attempts=1, alarm set
-    const now1 = Math.floor(Date.now() / 1000);
+    // 1. Missing PRUSIK_SIGNING_KEY_HEX -> retains schedule untouched and reschedules DO alarm (+60s)
+    const beforeMissingKeyMs = Date.now();
     const run1 = await runAlarmWithEnv(
       stub,
-      meta,
       { ...env, PRUSIK_SIGNING_KEY_HEX: undefined },
       {
         after: (state) =>
@@ -346,40 +373,54 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
             .toArray()[0],
       },
     );
-    expect(run1.afterResult?.scheduled_at).toBeGreaterThanOrEqual(now1 + 30);
-    expect(run1.compactionRetries).toBe(1);
-    expect(run1.alarm).not.toBeNull();
+    expect(run1.afterResult).toBeDefined();
+    expect(run1.maintenance.compaction_retry_count).toBe(0);
+    expect(run1.maintenance.compaction_next_retry_at).toBeUndefined();
+    expect(run1.alarm).toBeGreaterThanOrEqual(beforeMissingKeyMs + 55_000);
 
-    // 2. Make schedule due via RPC and trigger runtime compaction error (HTTP 500) -> backoff (+60s), attempts=2
-    expectOk(await stub.rpc("scheduleCompaction", JSON.stringify({ delay_secs: 0 })));
+    const failingCompactEnv: Env = {
+      ...env,
+      PRUSIK_COMPUTE_OFFLOAD_URL: "",
+      PRUSIK_COMPUTE_SECRET: "secret-compact-fail",
+      COMPUTE_CONTAINER: failingContainerNs,
+    };
+    const readCompactionAfter = (state: DurableObjectState) => ({
+      sched: state.storage.sql
+        .exec<{ scheduled_at: number }>("SELECT scheduled_at FROM compaction_schedule WHERE id = 1")
+        .toArray()[0],
+      activeCount: state.storage.sql
+        .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM git_packs WHERE state = 'active'")
+        .one().cnt,
+    });
+
+    // 2. Runtime compaction error #1 (HTTP 500) -> backoff (+30s), retry_count=1
     const now2 = Math.floor(Date.now() / 1000);
-    const run2 = await runAlarmWithEnv(
-      stub,
-      meta,
-      {
-        ...env,
-        PRUSIK_COMPUTE_OFFLOAD_URL: "",
-        PRUSIK_COMPUTE_SECRET: "secret-compact-fail",
-        COMPUTE_CONTAINER: failingContainerNs,
-      },
-      {
-        after: (state) => ({
-          sched: state.storage.sql
-            .exec<{ scheduled_at: number }>("SELECT scheduled_at FROM compaction_schedule WHERE id = 1")
-            .toArray()[0],
-          activeCount: state.storage.sql
-            .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM git_packs WHERE state = 'active'")
-            .one().cnt,
-        }),
-      },
-    );
+    const run2 = await runAlarmWithEnv(stub, failingCompactEnv, {
+      after: readCompactionAfter,
+    });
     expect(containerCompactCalls).toBe(1);
-    expect(run2.afterResult.sched?.scheduled_at).toBeGreaterThanOrEqual(now2 + 60);
-    expect(run2.compactionRetries).toBe(2);
+    expect(run2.afterResult.sched?.scheduled_at).toBeGreaterThanOrEqual(now2 + 30);
+    expect(run2.maintenance.compaction_retry_count).toBe(1);
+    expect(run2.maintenance.compaction_next_retry_at).toBeGreaterThanOrEqual(now2 + 30);
     expect(run2.alarm).not.toBeNull();
     expect(run2.afterResult.activeCount).toBe(2);
 
-    // 3. Recovery via real RepoDO.alarm() -> compacts L0 -> L1 and clears schedule + retry counter
+    // 3. Make schedule + retry due and trigger runtime error #2 -> exponential backoff (+60s), retry_count=2
+    await patchMaintenanceState(stub, { compaction_next_retry_at: 1 });
+    expectOk(await stub.rpc("scheduleCompaction", JSON.stringify({ delay_secs: 0 })));
+    const now3 = Math.floor(Date.now() / 1000);
+    const run3 = await runAlarmWithEnv(stub, failingCompactEnv, {
+      after: readCompactionAfter,
+    });
+    expect(containerCompactCalls).toBe(2);
+    expect(run3.afterResult.sched?.scheduled_at).toBeGreaterThanOrEqual(now3 + 60);
+    expect(run3.maintenance.compaction_retry_count).toBe(2);
+    expect(run3.maintenance.compaction_next_retry_at).toBeGreaterThanOrEqual(now3 + 60);
+    expect(run3.alarm).not.toBeNull();
+    expect(run3.afterResult.activeCount).toBe(2);
+
+    // 4. Recovery via real RepoDO.alarm() -> compacts L0 -> L1 and clears schedule + retry state
+    await patchMaintenanceState(stub, { compaction_next_retry_at: 1 });
     expectOk(await stub.rpc("scheduleCompaction", JSON.stringify({ delay_secs: 0 })));
     expect(await runDurableObjectAlarm(stub)).toBe(true);
 
@@ -388,8 +429,10 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
         .exec<{ scheduled_at: number }>("SELECT scheduled_at FROM compaction_schedule WHERE id = 1")
         .toArray();
       expect(schedAfter).toHaveLength(0);
-      expect(await state.storage.get<number>(COMPACTION_RETRY_KEY)).toBeUndefined();
     });
+    const stateAfterRecovery = await readMaintenanceState(stub);
+    expect(stateAfterRecovery.compaction_retry_count).toBe(0);
+    expect(stateAfterRecovery.compaction_next_retry_at).toBeUndefined();
 
     const packsAfter = expectOk<PackMetaDto[]>(await stub.rpc("listPacks", "{}"));
     expect(packsAfter.filter((p) => p.state === "Active" && p.level === 1)).toHaveLength(1);
@@ -439,11 +482,10 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
       }),
     );
 
-    // 1. R2 delete fails -> pack & object rows preserved, retiring_at pushed +60s, alarm set
+    // 1. R2 delete fails -> pack & object rows preserved, retiring_at pushed +30s, retry_count=1, alarm set
     const now = Math.floor(Date.now() / 1000);
     const failedGc = await runAlarmWithEnv(
       stub,
-      meta,
       {
         ...env,
         OBJECTS: wrapR2Bucket(env.OBJECTS, {
@@ -463,7 +505,9 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
       },
     );
     expect(failedGc.afterResult.state).toBe("retiring");
-    expect(failedGc.afterResult.retiring_at).toBeGreaterThanOrEqual(now + 60);
+    expect(failedGc.afterResult.retiring_at).toBeGreaterThanOrEqual(now + 30);
+    expect(failedGc.maintenance.retired_packs_retry_count).toBe(1);
+    expect(failedGc.maintenance.retired_packs_next_retry_at).toBeGreaterThanOrEqual(now + 30);
     expect(failedGc.alarm).not.toBeNull();
 
     // R2 object and indexed git_objects row were NOT lost
@@ -473,12 +517,18 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
     );
     expect(lookupDuringFailure[0]?.pack_id).toBe(packId);
 
-    // 2. Recovery via real RepoDO.alarm(): once due and R2 recovers, pack & objects & alarm are cleanly removed
+    // 2. Recovery via real RepoDO.alarm(): once due and R2 recovers, pack & objects & retry state & alarm are cleanly removed
     await runInDurableObject(stub, (_instance, state) => {
       state.storage.sql.exec("UPDATE git_packs SET retiring_at = 1 WHERE pack_id = ?", packId);
+      state.storage.sql.exec(
+        "UPDATE repo_maintenance_state SET retired_packs_next_retry_at = 1 WHERE id = 1",
+      );
     });
     expect(await runDurableObjectAlarm(stub)).toBe(true);
     expect(await runInDurableObject(stub, (_instance, state) => state.storage.getAlarm())).toBeNull();
+    const gcStateAfter = await readMaintenanceState(stub);
+    expect(gcStateAfter.retired_packs_retry_count).toBe(0);
+    expect(gcStateAfter.retired_packs_next_retry_at).toBeUndefined();
 
     expect(await env.OBJECTS.head(packKey)).toBeNull();
     expect(expectOk<PackMetaDto[]>(await stub.rpc("listPacks", "{}"))).toEqual([]);
@@ -512,10 +562,10 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
     // 1. lookupLfsObjects miss on a 0-pack repo schedules lfs_unverified_due_at and sets a real RepoDO alarm
     const beforeLookup = Math.floor(Date.now() / 1000);
     expect(expectOk(await stub.rpc("lookupLfsObjects", JSON.stringify({ oids: [staleUnverifiedOid] })))).toEqual({});
-    await runInDurableObject(stub, async (_i, state) => {
-      expect(await state.storage.get<number>(LFS_UNVERIFIED_DUE_KEY)).toBeGreaterThanOrEqual(beforeLookup + 3600 + 900);
-      expect(await state.storage.getAlarm()).not.toBeNull();
-    });
+    expect((await readMaintenanceState(stub)).lfs_unverified_due_at).toBeGreaterThanOrEqual(
+      beforeLookup + 3600 + 900,
+    );
+    expect(await runInDurableObject(stub, (_i, state) => state.storage.getAlarm())).not.toBeNull();
 
     await env.OBJECTS.put(verifiedKey, new Uint8Array([1, 2, 3]));
     await env.OBJECTS.put(staleKey, new Uint8Array([4, 5, 6]));
@@ -524,10 +574,10 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
     // 2. recordLfsObject schedules lfs_unreferenced_due_at (+24h)
     const beforeRecord = Math.floor(Date.now() / 1000);
     expectOk(await stub.rpc("recordLfsObject", JSON.stringify({ oid: verifiedOid, size: 3 })));
-    await runInDurableObject(stub, async (_i, state) => {
-      expect(await state.storage.get<number>(LFS_UNREFERENCED_DUE_KEY)).toBeGreaterThanOrEqual(beforeRecord + 86400);
-      expect(await state.storage.getAlarm()).not.toBeNull();
-    });
+    expect((await readMaintenanceState(stub)).lfs_unreferenced_due_at).toBeGreaterThanOrEqual(
+      beforeRecord + 86400,
+    );
+    expect(await runInDurableObject(stub, (_i, state) => state.storage.getAlarm())).not.toBeNull();
 
     // 3. Make lfs_unverified_due_at due with controlled timestamps: stale deleted, fresh reschedules
     const nowMs = Date.now();
@@ -550,34 +600,24 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
         },
       });
 
-    const sweep1 = await runAlarmWithEnv(
-      stub,
-      meta,
-      { ...env, OBJECTS: agedR2((k) => (k === freshKey ? freshUploaded : staleUploaded)) },
-      {
-        before: async (state) => {
-          await state.storage.put(LFS_UNVERIFIED_DUE_KEY, 1);
-        },
-      },
-    );
-    expect(sweep1.lfsUnverifiedDue).toBe(expectedFreshDueAt);
+    await patchMaintenanceState(stub, { lfs_unverified_due_at: 1 });
+    const sweep1 = await runAlarmWithEnv(stub, {
+      ...env,
+      OBJECTS: agedR2((k) => (k === freshKey ? freshUploaded : staleUploaded)),
+    });
+    expect(sweep1.maintenance.lfs_unverified_due_at).toBe(expectedFreshDueAt);
     expect(sweep1.alarm).not.toBeNull();
     expect(await env.OBJECTS.head(staleKey)).toBeNull();
     expect(await env.OBJECTS.head(verifiedKey)).not.toBeNull();
     expect(await env.OBJECTS.head(freshKey)).not.toBeNull();
 
     // 4. Once freshKey ages past >3600s, sweep deletes it and clears lfs_unverified_due_at
-    const sweep2 = await runAlarmWithEnv(
-      stub,
-      meta,
-      { ...env, OBJECTS: agedR2(() => staleUploaded) },
-      {
-        before: async (state) => {
-          await state.storage.put(LFS_UNVERIFIED_DUE_KEY, 1);
-        },
-      },
-    );
-    expect(sweep2.lfsUnverifiedDue).toBeUndefined();
+    await patchMaintenanceState(stub, { lfs_unverified_due_at: 1 });
+    const sweep2 = await runAlarmWithEnv(stub, {
+      ...env,
+      OBJECTS: agedR2(() => staleUploaded),
+    });
+    expect(sweep2.maintenance.lfs_unverified_due_at).toBeUndefined();
     expect(sweep2.alarm).not.toBeNull();
     expect(await env.OBJECTS.head(freshKey)).toBeNull();
     expect(await env.OBJECTS.head(verifiedKey)).not.toBeNull();
@@ -601,7 +641,6 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
     });
 
     const stub = env.REPO_DO.getByName(repoDid);
-    const meta = expectOk<HostedRepoDto>(await stub.rpc("getRepo", "{}"));
 
     const staleUnverifiedOid = "aa".repeat(32);
     const staleUnrefOid = "bb".repeat(32);
@@ -612,13 +651,16 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
 
     expectOk(await stub.rpc("recordLfsObject", JSON.stringify({ oid: staleUnrefOid, size: 3 })));
     expectOk(await stub.rpc("scheduleCompaction", JSON.stringify({ delay_secs: 0 })));
+    await patchMaintenanceState(stub, {
+      lfs_unverified_due_at: 1,
+      lfs_unreferenced_due_at: 1,
+    });
 
     let lfsListCalls = 0;
     const staleUploaded = new Date(Date.now() - 3700 * 1000);
     const staleCreatedAt = Math.floor(Date.now() / 1000) - 86400 - 120;
     const result = await runAlarmWithEnv(
       stub,
-      meta,
       {
         ...env,
         OBJECTS: wrapR2Bucket(env.OBJECTS, {
@@ -639,19 +681,17 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
         }),
       },
       {
-        before: async (state) => {
+        before: (state) => {
           state.storage.sql.exec(
             "UPDATE lfs_objects SET created_at = ? WHERE oid = ?",
             staleCreatedAt,
             staleUnrefOid,
           );
-          await state.storage.put(LFS_UNVERIFIED_DUE_KEY, 1);
-          await state.storage.put(LFS_UNREFERENCED_DUE_KEY, 1);
         },
       },
     );
-    expect(result.lfsUnverifiedDue).toBeUndefined();
-    expect(result.lfsUnreferencedDue).toBeUndefined();
+    expect(result.maintenance.lfs_unverified_due_at).toBeUndefined();
+    expect(result.maintenance.lfs_unreferenced_due_at).toBeUndefined();
 
     const packsAfter = expectOk<PackMetaDto[]>(await stub.rpc("listPacks", "{}"));
     expect(packsAfter.filter((p) => p.state === "Active" && p.level === 1)).toHaveLength(1);
@@ -661,7 +701,7 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
     expect(expectOk<StoredLfsObjectDto[]>(await stub.rpc("listLfsObjects", "{}"))).toEqual([]);
   });
 
-  it("garbage-collects stale unreferenced verified LFS objects via runLfsGc on LFS-only repos (0 Git packs) and preserves 24h schedule across ref deletes", async () => {
+  it("garbage-collects stale unreferenced verified LFS objects via runRepoMaintenanceTick on LFS-only repos (0 Git packs) and preserves 24h schedule across ref deletes", async () => {
     const repoDid = "did:plc:lfsunreferencedgc000000001";
     const meta = sampleHostedRepo(repoDid, { name: "lfs-only-gc", rkey: "lfs-only-gc" });
     const stub = env.REPO_DO.getByName(repoDid);
@@ -697,11 +737,13 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
         freshCreatedAt,
         freshOid,
       );
-      await state.storage.put(LFS_UNREFERENCED_DUE_KEY, 1);
+    });
+    await patchMaintenanceState(stub, { lfs_unreferenced_due_at: 1 });
+    await runInDurableObject(stub, async (_i, state) => {
       await state.storage.setAlarm(Date.now() + 1000);
     });
 
-    // 1. Fire real RepoDO.alarm() -> invokes runLfsGc even with 0 Git packs
+    // 1. Fire real RepoDO.alarm() -> sweeps unreferenced LFS even with 0 Git packs
     expect(await runDurableObjectAlarm(stub)).toBe(true);
     expect(await env.OBJECTS.head(staleKey)).toBeNull();
     expect(await env.OBJECTS.head(freshKey)).not.toBeNull();
@@ -709,12 +751,8 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
       expectOk<StoredLfsObjectDto[]>(await stub.rpc("listLfsObjects", "{}")).map((x) => x.oid),
     ).toEqual([freshOid]);
 
-    await runInDurableObject(stub, async (_i, state) => {
-      expect(await state.storage.get<number>(LFS_UNREFERENCED_DUE_KEY)).toBe(
-        freshCreatedAt + 86400,
-      );
-      expect(await state.storage.getAlarm()).not.toBeNull();
-    });
+    expect((await readMaintenanceState(stub)).lfs_unreferenced_due_at).toBe(freshCreatedAt + 86400);
+    expect(await runInDurableObject(stub, (_i, state) => state.storage.getAlarm())).not.toBeNull();
 
     // 2. Deleting a ref via commitPush pulls lfs_unreferenced_due_at forward to `now`
     //    without losing the fresh object's +24h schedule
@@ -735,63 +773,60 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
       }),
     );
 
-    await runInDurableObject(stub, async (_i, state) => {
-      const dueAfterDelete = await state.storage.get<number>(LFS_UNREFERENCED_DUE_KEY);
-      expect(dueAfterDelete).toBeLessThanOrEqual(beforeDeleteRef + 5);
-      expect(await state.storage.getAlarm()).not.toBeNull();
-    });
+    const dueAfterDelete = (await readMaintenanceState(stub)).lfs_unreferenced_due_at;
+    expect(dueAfterDelete).toBeLessThanOrEqual(beforeDeleteRef + 5);
+    expect(await runInDurableObject(stub, (_i, state) => state.storage.getAlarm())).not.toBeNull();
 
     expect(await runDurableObjectAlarm(stub)).toBe(true);
     expect(await env.OBJECTS.head(freshKey)).not.toBeNull();
-    await runInDurableObject(stub, async (_i, state) => {
-      expect(await state.storage.get<number>(LFS_UNREFERENCED_DUE_KEY)).toBe(
-        freshCreatedAt + 86400,
-      );
-      expect(await state.storage.getAlarm()).not.toBeNull();
-    });
+    expect((await readMaintenanceState(stub)).lfs_unreferenced_due_at).toBe(freshCreatedAt + 86400);
+    expect(await runInDurableObject(stub, (_i, state) => state.storage.getAlarm())).not.toBeNull();
 
-    // 3. Transient failure during runLfsGc backs off by +60s and retains alarm
+    // 3. Transient failure during sweep_unreferenced_lfs backs off by +60s and retains alarm
+    await patchMaintenanceState(stub, { lfs_unreferenced_due_at: 1 });
     const nowBefore = Math.floor(Date.now() / 1000);
-    const backoff = await runAlarmWithEnv(
-      stub,
-      meta,
-      { ...env, PRUSIK_SIGNING_KEY_HEX: undefined },
-      {
-        before: async (state) => {
-          await state.storage.put(LFS_UNREFERENCED_DUE_KEY, 1);
-        },
+    const backoff = await runAlarmWithEnv(stub, env, {
+      wrapRpc: (inner) => async (method, payloadJson) => {
+        if (method === "listLfsObjects") {
+          return JSON.stringify({
+            err: { code: "unavailable", message: "simulated transient LFS metadata outage" },
+          });
+        }
+        return inner(method, payloadJson);
       },
-    );
-    expect(backoff.lfsUnreferencedDue).toBeGreaterThanOrEqual(nowBefore + 60);
+    });
+    expect(backoff.maintenance.lfs_unreferenced_due_at).toBeGreaterThanOrEqual(nowBefore + 60);
     expect(backoff.alarm).not.toBeNull();
 
-    // 4. Age freshOid past 24h and fire real RepoDO.alarm() -> deleted, KV cleared, getAlarm() === null
-    await runInDurableObject(stub, async (_i, state) => {
+    // 4. Age freshOid past 24h and fire real RepoDO.alarm() -> deleted, schedule cleared, getAlarm() === null
+    await runInDurableObject(stub, (_i, state) => {
       state.storage.sql.exec(
         "UPDATE lfs_objects SET created_at = ? WHERE oid = ?",
         staleCreatedAt,
         freshOid,
       );
-      await state.storage.put(LFS_UNREFERENCED_DUE_KEY, 1);
+    });
+    await patchMaintenanceState(stub, { lfs_unreferenced_due_at: 1 });
+    await runInDurableObject(stub, async (_i, state) => {
       await state.storage.setAlarm(Date.now() + 1000);
     });
     expect(await runDurableObjectAlarm(stub)).toBe(true);
     expect(await env.OBJECTS.head(freshKey)).toBeNull();
     expect(expectOk<StoredLfsObjectDto[]>(await stub.rpc("listLfsObjects", "{}"))).toEqual([]);
-    await runInDurableObject(stub, async (_i, state) => {
-      expect(await state.storage.get<number>(LFS_UNREFERENCED_DUE_KEY)).toBeUndefined();
-      expect(await state.storage.getAlarm()).toBeNull();
-    });
+    expect((await readMaintenanceState(stub)).lfs_unreferenced_due_at).toBeUndefined();
+    expect(await runInDurableObject(stub, (_i, state) => state.storage.getAlarm())).toBeNull();
 
-    // 5. deleteRepo clears both LFS KV due keys and cancels any pending alarm
+    // 5. deleteRepo clears repo_maintenance_state and cancels any pending alarm
     expect(
       expectOk(await stub.rpc("lookupLfsObjects", JSON.stringify({ oids: [staleOid] }))),
     ).toEqual({});
     expectOk(await stub.rpc("recordLfsObject", JSON.stringify({ oid: staleOid, size: 3 })));
     expectOk(await stub.rpc("deleteRepo", "{}"));
     await runInDurableObject(stub, async (_i, state) => {
-      expect(await state.storage.get<number>(LFS_UNVERIFIED_DUE_KEY)).toBeUndefined();
-      expect(await state.storage.get<number>(LFS_UNREFERENCED_DUE_KEY)).toBeUndefined();
+      const maintRows = state.storage.sql
+        .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM repo_maintenance_state")
+        .one().cnt;
+      expect(maintRows).toBe(0);
       expect(await state.storage.getAlarm()).toBeNull();
     });
   });

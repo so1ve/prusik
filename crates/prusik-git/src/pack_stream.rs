@@ -2,7 +2,7 @@ use flate2::{Decompress, FlushDecompress, Status as FlateStatus};
 use prusik_types::{ObjectFormat, PackLimits};
 
 use crate::error::GitError;
-use crate::pack::{PACK_MAGIC, PACK_VERSION};
+use crate::pack_format::{EntryHeaderDecoder, OfsDeltaDecoder, PACK_HEADER_LEN, parse_pack_header};
 
 /// Incremental, O(1)-RAM Git packfile stream boundary detector with strict
 /// [`PackLimits`] enforcement.
@@ -26,62 +26,37 @@ struct FramerCounters {
     objects_remaining: u32,
 }
 
-struct HeaderState {
-    buf: [u8; 12],
-    filled: usize,
+enum PackFramerState {
+    Header {
+        buf: [u8; PACK_HEADER_LEN],
+        filled: usize,
+    },
+    EntryHeader(EntryHeaderDecoder),
+    OfsDeltaOffset {
+        decoder: OfsDeltaDecoder,
+        declared_size: u64,
+    },
+    RefDeltaBase {
+        remaining: usize,
+        declared_size: u64,
+    },
+    Zlib {
+        decomp: Box<Decompress>,
+        declared_size: u64,
+    },
+    Trailer {
+        remaining: usize,
+    },
+    Done,
 }
 
-struct EntryHeaderState {
-    first_byte: bool,
-    obj_type: u8,
-    declared_size: u64,
-    shift: u32,
-}
-
-impl EntryHeaderState {
-    const fn initial() -> Self {
-        Self {
-            first_byte: true,
-            obj_type: 0,
-            declared_size: 0,
-            shift: 0,
-        }
-    }
-}
-
-struct OfsDeltaState {
-    first_byte: bool,
-    back_offset: u64,
-    declared_size: u64,
-}
-
-struct RefDeltaState {
-    remaining: usize,
-    declared_size: u64,
-}
-
-struct ZlibState {
-    decomp: Box<Decompress>,
-    declared_size: u64,
-}
-
-impl ZlibState {
-    fn new(declared_size: u64) -> Self {
-        Self {
+impl PackFramerState {
+    fn zlib(declared_size: u64) -> Self {
+        Self::Zlib {
             decomp: Box::new(Decompress::new(true)),
             declared_size,
         }
     }
-}
-
-enum PackFramerState {
-    Header(HeaderState),
-    EntryHeader(EntryHeaderState),
-    OfsDeltaOffset(OfsDeltaState),
-    RefDeltaBase(RefDeltaState),
-    Zlib(ZlibState),
-    Trailer { remaining: usize },
-    Done,
 }
 
 enum StepOutcome {
@@ -110,10 +85,10 @@ impl PackStreamFramer {
                 total_inflated_bytes: 0,
                 objects_remaining: 0,
             },
-            state: PackFramerState::Header(HeaderState {
-                buf: [0u8; 12],
+            state: PackFramerState::Header {
+                buf: [0u8; PACK_HEADER_LEN],
                 filled: 0,
-            }),
+            },
         }
     }
 
@@ -130,20 +105,30 @@ impl PackStreamFramer {
             }
 
             let outcome = match &mut self.state {
-                PackFramerState::Header(state) => self.counters.step_header(state, input, &mut pos),
-                PackFramerState::EntryHeader(state) => {
-                    self.counters.step_entry_header(state, input, &mut pos)
+                PackFramerState::Header { buf, filled } => {
+                    self.counters.step_header(buf, filled, input, &mut pos)
                 }
-                PackFramerState::OfsDeltaOffset(state) => {
-                    self.counters.step_ofs_delta_offset(state, input, &mut pos)
+                PackFramerState::EntryHeader(decoder) => {
+                    self.counters.step_entry_header(decoder, input, &mut pos)
                 }
-                PackFramerState::RefDeltaBase(state) => {
-                    self.counters.step_ref_delta_base(state, input, &mut pos)
-                }
-                PackFramerState::Zlib(state) => {
-                    self.counters
-                        .step_zlib(state, input, &mut pos, &mut scratch)
-                }
+                PackFramerState::OfsDeltaOffset {
+                    decoder,
+                    declared_size,
+                } => self
+                    .counters
+                    .step_ofs_delta_offset(decoder, *declared_size, input, &mut pos),
+                PackFramerState::RefDeltaBase {
+                    remaining,
+                    declared_size,
+                } => self
+                    .counters
+                    .step_ref_delta_base(remaining, *declared_size, input, &mut pos),
+                PackFramerState::Zlib {
+                    decomp,
+                    declared_size,
+                } => self
+                    .counters
+                    .step_zlib(decomp, *declared_size, input, &mut pos, &mut scratch),
                 PackFramerState::Trailer { remaining } => {
                     self.counters.step_trailer(remaining, input, &mut pos)
                 }
@@ -178,91 +163,60 @@ impl FramerCounters {
                 remaining: self.hash_len,
             }
         } else {
-            PackFramerState::EntryHeader(EntryHeaderState::initial())
+            PackFramerState::EntryHeader(EntryHeaderDecoder::new())
         }
     }
 
     fn step_header(
         &mut self,
-        state: &mut HeaderState,
+        buf: &mut [u8; PACK_HEADER_LEN],
+        filled: &mut usize,
         input: &[u8],
         pos: &mut usize,
     ) -> Result<StepOutcome, GitError> {
-        let take = (12 - state.filled).min(input.len() - *pos);
-        state.buf[state.filled..state.filled + take].copy_from_slice(&input[*pos..*pos + take]);
-        state.filled += take;
+        let take = (PACK_HEADER_LEN - *filled).min(input.len() - *pos);
+        buf[*filled..*filled + take].copy_from_slice(&input[*pos..*pos + take]);
+        *filled += take;
         *pos += take;
         self.account_pack_bytes(take)?;
 
-        if state.filled < 12 {
+        if *filled < PACK_HEADER_LEN {
             return Ok(StepOutcome::Stay);
         }
 
-        let hdr = state.buf;
-        if &hdr[0..4] != PACK_MAGIC {
-            return Err(GitError::Pack("invalid packfile magic".to_owned()));
-        }
-        let version = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-        if version != PACK_VERSION {
-            return Err(GitError::Pack(format!(
-                "unsupported packfile version {version}"
-            )));
-        }
-        let count = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-        self.limits.check_objects(count as usize)?;
-        self.objects_remaining = count;
-
+        self.objects_remaining = parse_pack_header(buf, self.limits)?;
         Ok(StepOutcome::Transition(self.next_entry_or_trailer()))
     }
 
     fn step_entry_header(
         &mut self,
-        state: &mut EntryHeaderState,
+        decoder: &mut EntryHeaderDecoder,
         input: &[u8],
         pos: &mut usize,
     ) -> Result<StepOutcome, GitError> {
         let byte = input[*pos];
         *pos += 1;
-
-        if state.first_byte {
-            let kind = (byte >> 4) & 0x07;
-            if matches!(kind, 0 | 5) {
-                return Err(GitError::Pack(format!("invalid pack entry type {kind}")));
-            }
-            state.obj_type = kind;
-            state.declared_size = u64::from(byte & 0x0f);
-            state.shift = 4;
-            state.first_byte = false;
-        } else {
-            let bits = u64::from(byte & 0x7f);
-            if state.shift >= 64 || (state.shift > 57 && (bits >> (64 - state.shift)) != 0) {
-                return Err(GitError::Pack("pack entry size varint overflow".to_owned()));
-            }
-            state.declared_size |= bits << state.shift;
-            state.shift += 7;
-        }
+        let finished = decoder.push_byte(byte)?;
         self.account_pack_bytes(1)?;
 
-        if byte & 0x80 != 0 {
+        let Some((obj_type, size)) = finished else {
             return Ok(StepOutcome::Stay);
-        }
+        };
 
-        let size = state.declared_size;
         self.limits.check_object_bytes(size)?;
         self.limits
             .check_total_inflated_bytes(self.total_inflated_bytes.saturating_add(size))?;
 
-        let next = match state.obj_type {
-            6 => PackFramerState::OfsDeltaOffset(OfsDeltaState {
-                first_byte: true,
-                back_offset: 0,
+        let next = match obj_type {
+            6 => PackFramerState::OfsDeltaOffset {
+                decoder: OfsDeltaDecoder::new(),
                 declared_size: size,
-            }),
-            7 => PackFramerState::RefDeltaBase(RefDeltaState {
+            },
+            7 => PackFramerState::RefDeltaBase {
                 remaining: self.hash_len,
                 declared_size: size,
-            }),
-            _ => PackFramerState::Zlib(ZlibState::new(size)),
+            },
+            _ => PackFramerState::zlib(size),
         };
 
         Ok(StepOutcome::Transition(next))
@@ -270,87 +224,70 @@ impl FramerCounters {
 
     fn step_ofs_delta_offset(
         &mut self,
-        state: &mut OfsDeltaState,
+        decoder: &mut OfsDeltaDecoder,
+        declared_size: u64,
         input: &[u8],
         pos: &mut usize,
     ) -> Result<StepOutcome, GitError> {
         let byte = input[*pos];
         *pos += 1;
-
-        if state.first_byte {
-            state.back_offset = u64::from(byte & 0x7f);
-            state.first_byte = false;
-        } else {
-            state.back_offset = state
-                .back_offset
-                .checked_add(1)
-                .and_then(|v| v.checked_mul(128))
-                .ok_or_else(|| {
-                    GitError::Pack("pack OFS_DELTA offset varint overflow".to_owned())
-                })?
-                | u64::from(byte & 0x7f);
-        }
+        let finished = decoder.push_byte(byte)?;
         self.account_pack_bytes(1)?;
 
-        if byte & 0x80 != 0 {
+        if finished.is_none() {
             return Ok(StepOutcome::Stay);
         }
-        if state.back_offset == 0 {
-            return Err(GitError::Pack(
-                "pack OFS_DELTA back offset must be positive".to_owned(),
-            ));
-        }
 
-        Ok(StepOutcome::Transition(PackFramerState::Zlib(
-            ZlibState::new(state.declared_size),
+        Ok(StepOutcome::Transition(PackFramerState::zlib(
+            declared_size,
         )))
     }
 
     fn step_ref_delta_base(
         &mut self,
-        state: &mut RefDeltaState,
+        remaining: &mut usize,
+        declared_size: u64,
         input: &[u8],
         pos: &mut usize,
     ) -> Result<StepOutcome, GitError> {
-        let take = state.remaining.min(input.len() - *pos);
-        state.remaining -= take;
+        let take = (*remaining).min(input.len() - *pos);
+        *remaining -= take;
         *pos += take;
         self.account_pack_bytes(take)?;
 
-        if state.remaining > 0 {
+        if *remaining > 0 {
             return Ok(StepOutcome::Stay);
         }
 
-        Ok(StepOutcome::Transition(PackFramerState::Zlib(
-            ZlibState::new(state.declared_size),
+        Ok(StepOutcome::Transition(PackFramerState::zlib(
+            declared_size,
         )))
     }
 
     fn step_zlib(
         &mut self,
-        state: &mut ZlibState,
+        decomp: &mut Decompress,
+        declared_size: u64,
         input: &[u8],
         pos: &mut usize,
         scratch: &mut [u8; 8192],
     ) -> Result<StepOutcome, GitError> {
-        let before_in = state.decomp.total_in();
-        let before_out = state.decomp.total_out();
-        let status = state
-            .decomp
+        let before_in = decomp.total_in();
+        let before_out = decomp.total_out();
+        let status = decomp
             .decompress(&input[*pos..], scratch, FlushDecompress::None)
             .map_err(|err| GitError::Pack(format!("pack zlib stream error: {err}")))?;
-        let consumed_in = (state.decomp.total_in() - before_in) as usize;
-        let produced_out = state.decomp.total_out() - before_out;
-        let total_entry_out = state.decomp.total_out();
+        let consumed_in = (decomp.total_in() - before_in) as usize;
+        let produced_out = decomp.total_out() - before_out;
+        let total_entry_out = decomp.total_out();
         *pos += consumed_in;
 
         self.account_pack_bytes(consumed_in)?;
         self.total_inflated_bytes = self.total_inflated_bytes.saturating_add(produced_out);
 
-        if total_entry_out > state.declared_size {
+        if total_entry_out > declared_size {
             return Err(GitError::Pack(format!(
-                "pack entry inflated bytes {total_entry_out} exceed declared size {}",
-                state.declared_size
+                "pack entry inflated bytes {total_entry_out} exceed declared size {declared_size}"
             )));
         }
         self.limits
@@ -358,10 +295,9 @@ impl FramerCounters {
 
         match status {
             FlateStatus::StreamEnd => {
-                if total_entry_out != state.declared_size {
+                if total_entry_out != declared_size {
                     return Err(GitError::Pack(format!(
-                        "pack entry inflated size {total_entry_out} does not match declared size {}",
-                        state.declared_size
+                        "pack entry inflated size {total_entry_out} does not match declared size {declared_size}"
                     )));
                 }
                 self.objects_remaining -= 1;
@@ -401,7 +337,7 @@ mod tests {
     use prusik_types::{ObjectKind, PackLimitExceeded};
 
     use super::*;
-    use crate::pack::{begin_pack, empty_pack, encode_entry_header};
+    use crate::pack_format::{begin_pack, empty_pack, encode_entry_header};
 
     #[test]
     fn pack_stream_framer_handles_empty_sha1_sha256_and_byte_by_byte_packs() {

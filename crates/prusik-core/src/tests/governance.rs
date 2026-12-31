@@ -486,7 +486,7 @@ fn invites_members_blocklist_and_closed_admission() {
             h.meta
                 .record(
                     &RepoDid::new(&alice_repo).unwrap(),
-                    &prusik_social::collaborator_collection(),
+                    &crate::social::collaborator_collection(),
                     &RecordRkey::new(h.bob.as_str()).unwrap()
                 )
                 .await

@@ -11,7 +11,6 @@ chrono.workspace = true
 flate2.workspace = true
 gengo-language.workspace = true
 gix-actor.workspace = true
-gix-hash.workspace = true
 gix-imara-diff.workspace = true
 gix-object.workspace = true
 http.workspace = true

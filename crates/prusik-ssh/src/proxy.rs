@@ -1,6 +1,7 @@
 //! PROXY protocol v1 reader and trusted-proxy CIDR allowlist.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::str::FromStr;
 use std::time::Duration;
 
 use ipnet::IpNet;
@@ -123,6 +124,32 @@ pub async fn read_v1(stream: &mut TcpStream) -> Result<Option<IpAddr>, Malformed
     parse_v1(&line)
 }
 
+fn parse_tcp_src<'a, A: FromStr>(
+    fields: &mut impl Iterator<Item = &'a str>,
+) -> Result<A, MalformedProxyHeader> {
+    let src = fields
+        .next()
+        .and_then(|s| s.parse::<A>().ok())
+        .ok_or(MalformedProxyHeader)?;
+    let _dst = fields
+        .next()
+        .and_then(|s| s.parse::<A>().ok())
+        .ok_or(MalformedProxyHeader)?;
+    let _sport = fields
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or(MalformedProxyHeader)?;
+    let _dport = fields
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or(MalformedProxyHeader)?;
+    if fields.next().is_some() {
+        return Err(MalformedProxyHeader);
+    }
+
+    Ok(src)
+}
+
 /// Parses a single PROXY protocol v1 header line terminated by `\r\n`.
 fn parse_v1(line: &[u8]) -> Result<Option<IpAddr>, MalformedProxyHeader> {
     if line.len() > MAX_V1_HEADER {
@@ -137,49 +164,11 @@ fn parse_v1(line: &[u8]) -> Result<Option<IpAddr>, MalformedProxyHeader> {
     match (fields.next(), fields.next()) {
         (Some("PROXY"), Some("UNKNOWN")) => Ok(None),
         (Some("PROXY"), Some("TCP4")) => {
-            let src = fields
-                .next()
-                .and_then(|s| s.parse::<Ipv4Addr>().ok())
-                .ok_or(MalformedProxyHeader)?;
-            let _dst = fields
-                .next()
-                .and_then(|s| s.parse::<Ipv4Addr>().ok())
-                .ok_or(MalformedProxyHeader)?;
-            let _sport = fields
-                .next()
-                .and_then(|s| s.parse::<u16>().ok())
-                .ok_or(MalformedProxyHeader)?;
-            let _dport = fields
-                .next()
-                .and_then(|s| s.parse::<u16>().ok())
-                .ok_or(MalformedProxyHeader)?;
-            if fields.next().is_some() {
-                return Err(MalformedProxyHeader);
-            }
-
+            let src = parse_tcp_src::<Ipv4Addr>(&mut fields)?;
             Ok(Some(IpAddr::V4(src)))
         }
         (Some("PROXY"), Some("TCP6")) => {
-            let src = fields
-                .next()
-                .and_then(|s| s.parse::<Ipv6Addr>().ok())
-                .ok_or(MalformedProxyHeader)?;
-            let _dst = fields
-                .next()
-                .and_then(|s| s.parse::<Ipv6Addr>().ok())
-                .ok_or(MalformedProxyHeader)?;
-            let _sport = fields
-                .next()
-                .and_then(|s| s.parse::<u16>().ok())
-                .ok_or(MalformedProxyHeader)?;
-            let _dport = fields
-                .next()
-                .and_then(|s| s.parse::<u16>().ok())
-                .ok_or(MalformedProxyHeader)?;
-            if fields.next().is_some() {
-                return Err(MalformedProxyHeader);
-            }
-
+            let src = parse_tcp_src::<Ipv6Addr>(&mut fields)?;
             Ok(Some(IpAddr::V6(src).to_canonical()))
         }
         _ => Err(MalformedProxyHeader),

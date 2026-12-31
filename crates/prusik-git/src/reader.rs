@@ -5,14 +5,15 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use bytes::Bytes;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use prusik_ports::{
-    GitMetaReader, GitObjectReader, ObjectData, ObjectHeader, ObjectStore, PackLocation, PortError,
-    portable_async_trait,
+    GitMetaReader, GitObjectReader, ObjectData, ObjectHeader, ObjectStore, PackLocation, PackMeta,
+    PortError, portable_async_trait,
 };
 use prusik_types::{ObjectFormat, ObjectKind, Oid, PackLimitExceeded, PackLimits, RepoDid};
 
-use crate::delta::apply_delta;
+use crate::delta::apply_delta_bounded;
 use crate::error::GitError;
-use crate::pack::{RawEntryKind, decode_entry_header, inflate_bounded};
+use crate::object::{dedup_oids, parse_tag_header};
+use crate::pack_format::{RawEntryKind, decode_entry_header, inflate_bounded, validate_delta_base};
 
 /// Default maximum gap between adjacent pack entries to coalesce into one range
 /// read (64 KiB).
@@ -47,6 +48,8 @@ const NATIVE_MAX_COALESCE_SPAN_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Maximum concurrent remote pack/range fetches on native / container profiles.
 const NATIVE_MAX_CONCURRENT_RANGE_READS: usize = 32;
+
+const MAX_TAG_PEEL_DEPTH: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ReaderTuning {
@@ -127,12 +130,181 @@ enum CachedPack {
     },
 }
 
+#[derive(Default)]
 struct PackCache {
     loaded: bool,
     eager_whole_pack: bool,
     packs: HashMap<String, CachedPack>,
     cached_remote_bytes: u64,
     locations: HashMap<Oid, PackLocation>,
+}
+
+impl PackCache {
+    fn insert_locations(&mut self, locs: Vec<PackLocation>) {
+        for loc in locs {
+            self.locations.insert(loc.oid, loc);
+        }
+    }
+
+    fn missing_locations(&self, oids: &[Oid]) -> Vec<Oid> {
+        let mut missing: Vec<Oid> = oids
+            .iter()
+            .copied()
+            .filter(|oid| !self.locations.contains_key(oid))
+            .collect();
+        dedup_oids(&mut missing);
+        missing
+    }
+
+    /// Walks already-cached locations to find uncached OIDs or uncached
+    /// transitive `delta_base` dependencies.
+    fn missing_with_bases(&self, unique_oids: &[Oid]) -> Vec<Oid> {
+        let mut visited: HashSet<Oid> = HashSet::new();
+        let mut stack: Vec<Oid> = unique_oids.to_vec();
+        let mut missing = Vec::new();
+        while let Some(oid) = stack.pop() {
+            if !visited.insert(oid) {
+                continue;
+            }
+            if let Some(loc) = self.locations.get(&oid) {
+                if let Some(base) = loc.delta_base
+                    && !visited.contains(&base)
+                {
+                    stack.push(base);
+                }
+            } else {
+                missing.push(oid);
+            }
+        }
+        dedup_oids(&mut missing);
+        missing
+    }
+
+    /// Collects the transitive location closure for `unique_oids` while
+    /// enforcing `limits.max_delta_depth`.
+    fn collect_location_closure(
+        &self,
+        unique_oids: Vec<Oid>,
+        limits: PackLimits,
+    ) -> Result<HashMap<Oid, PackLocation>, GitError> {
+        let mut locations: HashMap<Oid, PackLocation> = HashMap::new();
+        let mut frontier: Vec<Oid> = unique_oids;
+        let mut depth = 0usize;
+        while !frontier.is_empty() {
+            limits.check_delta_depth(depth)?;
+            let mut next = Vec::new();
+            for oid in frontier {
+                if let Some(loc) = self.locations.get(&oid) {
+                    if let Some(base) = loc.delta_base
+                        && !locations.contains_key(&base)
+                    {
+                        next.push(base);
+                    }
+                    locations.insert(oid, loc.clone());
+                }
+            }
+            dedup_oids(&mut next);
+            next.retain(|oid| !locations.contains_key(oid));
+            frontier = next;
+            if !frontier.is_empty() {
+                depth += 1;
+            }
+        }
+
+        Ok(locations)
+    }
+
+    fn needs_refresh(&self, needed_packs: &HashSet<&str>) -> bool {
+        !self.loaded
+            || needed_packs
+                .iter()
+                .any(|pack_id| !self.packs.contains_key(*pack_id))
+    }
+
+    fn update_packs(&mut self, packs: Vec<PackMeta>) {
+        self.loaded = true;
+        for pack in packs {
+            if let Some(inline) = pack.inline_bytes {
+                self.packs.insert(pack.pack_id, CachedPack::Inline(inline));
+            } else {
+                self.packs
+                    .entry(pack.pack_id)
+                    .or_insert(CachedPack::Remote {
+                        byte_size: pack.byte_size,
+                        hits: 0,
+                        bytes: None,
+                    });
+            }
+        }
+    }
+
+    fn cached_pack(&self, pack_id: &str) -> Option<Bytes> {
+        match self.packs.get(pack_id) {
+            Some(
+                CachedPack::Inline(bytes)
+                | CachedPack::Remote {
+                    bytes: Some(bytes), ..
+                },
+            ) => Some(bytes.clone()),
+            _ => None,
+        }
+    }
+
+    fn plan_whole_pack_cache(
+        &mut self,
+        pack_id: &str,
+        window_count: usize,
+        tuning: ReaderTuning,
+        planned_whole_bytes: &mut u64,
+    ) -> bool {
+        let eager = self.eager_whole_pack;
+        let cached_bytes = self.cached_remote_bytes;
+        let Some(CachedPack::Remote {
+            byte_size,
+            hits,
+            bytes,
+        }) = self.packs.get_mut(pack_id)
+        else {
+            return false;
+        };
+        if bytes.is_some() {
+            return false;
+        }
+        let prior_hits = *hits;
+        *hits = hits.saturating_add(1);
+
+        if !eager && window_count < 2 && prior_hits == 0 {
+            return false;
+        }
+        let pack_size = *byte_size;
+        let projected = cached_bytes
+            .saturating_add(*planned_whole_bytes)
+            .saturating_add(pack_size);
+        if pack_size > 0
+            && pack_size <= tuning.max_whole_pack_cache_bytes
+            && projected <= tuning.max_total_pack_cache_bytes
+        {
+            *planned_whole_bytes = planned_whole_bytes.saturating_add(pack_size);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn store_cached_remote_pack(&mut self, pack_id: &str, data: Bytes, tuning: ReaderTuning) {
+        let len = data.len() as u64;
+        if len > tuning.max_whole_pack_cache_bytes
+            || self.cached_remote_bytes.saturating_add(len) > tuning.max_total_pack_cache_bytes
+        {
+            return;
+        }
+        if let Some(CachedPack::Remote { bytes, .. }) = self.packs.get_mut(pack_id)
+            && bytes.is_none()
+        {
+            *bytes = Some(data);
+            self.cached_remote_bytes = self.cached_remote_bytes.saturating_add(len);
+        }
+    }
 }
 
 enum RemoteFetchJob {
@@ -157,6 +329,12 @@ enum RemoteFetchResult {
         window: Range<u64>,
         bytes: Bytes,
     },
+}
+
+struct FetchPlan<'a> {
+    jobs: Vec<RemoteFetchJob>,
+    whole_pack_locs: HashMap<&'a str, Vec<&'a PackLocation>>,
+    range_pack_locs: HashMap<&'a str, Vec<&'a PackLocation>>,
 }
 
 async fn fetch_remote_job(
@@ -202,11 +380,35 @@ fn inflate_and_apply_delta(
     total_inflated: &mut u64,
 ) -> Result<Bytes, GitError> {
     let (delta, _) = inflate_bounded(compressed_delta, declared_size, limits, total_inflated)?;
-    let data = apply_delta(base_bytes, &delta, limits)?;
-    *total_inflated = total_inflated.saturating_add(data.len() as u64);
-    limits.check_total_inflated_bytes(*total_inflated)?;
+    let data = apply_delta_bounded(base_bytes, &delta, limits, total_inflated)?;
 
     Ok(Bytes::from(data))
+}
+
+fn slice_entries_from_pack(
+    pack_id: &str,
+    pack_bytes: &Bytes,
+    pack_locs: &[&PackLocation],
+    out: &mut HashMap<Oid, Bytes>,
+) -> Result<(), GitError> {
+    for loc in pack_locs {
+        let start = usize::try_from(loc.pack_offset)
+            .map_err(|_| GitError::Pack("pack offset overflow".into()))?;
+        let len = usize::try_from(loc.compressed_len)
+            .map_err(|_| GitError::Pack("compressed length overflow".into()))?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| GitError::Pack("pack slice end overflow".into()))?;
+        if end > pack_bytes.len() {
+            return Err(GitError::Pack(format!(
+                "cached pack {pack_id} entry {start}..{end} out of bounds (len {})",
+                pack_bytes.len()
+            )));
+        }
+        out.insert(loc.oid, pack_bytes.slice(start..end));
+    }
+
+    Ok(())
 }
 
 /// Async Git object reader backed by [`GitMetaReader`] + [`ObjectStore`].
@@ -244,13 +446,7 @@ impl PackObjectReader {
             objects,
             limits,
             tuning,
-            cache: Mutex::new(PackCache {
-                loaded: false,
-                eager_whole_pack: false,
-                packs: HashMap::new(),
-                cached_remote_bytes: 0,
-                locations: HashMap::new(),
-            }),
+            cache: Mutex::new(PackCache::default()),
         }
     }
 
@@ -291,29 +487,13 @@ impl PackObjectReader {
         if oids.is_empty() {
             return Ok(Vec::new());
         }
-        let missing: Vec<Oid> = {
-            let guard = self.lock_cache();
-            let mut missing = Vec::new();
-            for &oid in oids {
-                if !guard.locations.contains_key(&oid) {
-                    missing.push(oid);
-                }
-            }
-            missing.sort_unstable();
-            missing.dedup();
-            missing
-        };
-
+        let missing = self.lock_cache().missing_locations(oids);
         if !missing.is_empty() {
             let found = self.meta.lookup_objects(&self.repo, &missing, 0).await?;
-            let mut guard = self.lock_cache();
-            for loc in found {
-                guard.locations.insert(loc.oid, loc);
-            }
+            self.lock_cache().insert_locations(found);
         }
 
         let guard = self.lock_cache();
-
         Ok(oids
             .iter()
             .map(|oid| guard.locations.get(oid).cloned())
@@ -325,78 +505,20 @@ impl PackObjectReader {
         oids: &[Oid],
         limits: PackLimits,
     ) -> Result<HashMap<Oid, PackLocation>, GitError> {
-        let mut unique_oids: Vec<Oid> = oids.to_vec();
-        unique_oids.sort_unstable();
-        unique_oids.dedup();
+        let mut unique_oids = oids.to_vec();
+        dedup_oids(&mut unique_oids);
 
-        // Phase 1: Walk any already-cached locations locally to find uncached
-        // OIDs or uncached delta bases.
-        let missing: Vec<Oid> = {
-            let guard = self.lock_cache();
-            let mut visited: HashSet<Oid> = HashSet::new();
-            let mut stack: Vec<Oid> = unique_oids.clone();
-            let mut missing = Vec::new();
-            while let Some(oid) = stack.pop() {
-                if !visited.insert(oid) {
-                    continue;
-                }
-                if let Some(loc) = guard.locations.get(&oid) {
-                    if let Some(base) = loc.delta_base
-                        && !visited.contains(&base)
-                    {
-                        stack.push(base);
-                    }
-                } else {
-                    missing.push(oid);
-                }
-            }
-            missing.sort_unstable();
-            missing.dedup();
-            missing
-        };
-
-        // Phase 2: Fetch every missing OID and its transitive `delta_base`
-        // chain in one metadata round trip.
+        let missing = self.lock_cache().missing_with_bases(&unique_oids);
         if !missing.is_empty() {
             let fetched = self
                 .meta
                 .lookup_objects(&self.repo, &missing, limits.max_delta_depth)
                 .await?;
-            let mut guard = self.lock_cache();
-            for loc in fetched {
-                guard.locations.insert(loc.oid, loc);
-            }
+            self.lock_cache().insert_locations(fetched);
         }
 
-        // Phase 3: Collect the transitive location closure for `unique_oids`
-        // while enforcing `limits.max_delta_depth`.
-        let guard = self.lock_cache();
-        let mut locations: HashMap<Oid, PackLocation> = HashMap::new();
-        let mut frontier: Vec<Oid> = unique_oids;
-        let mut depth = 0usize;
-        while !frontier.is_empty() {
-            limits.check_delta_depth(depth)?;
-            let mut next = Vec::new();
-            for oid in frontier {
-                if let Some(loc) = guard.locations.get(&oid) {
-                    if let Some(base) = loc.delta_base
-                        && !locations.contains_key(&base)
-                    {
-                        next.push(base);
-                    }
-                    locations.insert(oid, loc.clone());
-                }
-            }
-            next.sort_unstable();
-            next.dedup();
-            next.retain(|oid| !locations.contains_key(oid));
-            frontier = next;
-            if !frontier.is_empty() {
-                depth += 1;
-            }
-        }
-
-        Ok(locations)
+        self.lock_cache()
+            .collect_location_closure(unique_oids, limits)
     }
 
     /// Returns `(kind, uncompressed_size)` from the metadata index without
@@ -453,15 +575,7 @@ impl PackObjectReader {
         &self,
         locations: &[PackLocation],
     ) -> Result<HashMap<Oid, Bytes>, GitError> {
-        let slices = self.fetch_entry_slices(locations).await?;
-        let mut out = HashMap::with_capacity(locations.len());
-        for loc in locations {
-            if let Some(bytes) = slices.get(&(loc.pack_id.clone(), loc.pack_offset)) {
-                out.insert(loc.oid, bytes.clone());
-            }
-        }
-
-        Ok(out)
+        self.fetch_entry_slices(locations).await
     }
 
     /// Peels a tag (or chained tags) starting at `oid`, returning every tag
@@ -476,15 +590,26 @@ impl PackObjectReader {
         &self,
         oid: Oid,
     ) -> Result<Option<(Vec<Oid>, ObjectKind, Oid)>, GitError> {
-        let Some((kind, _)) = self.header(&oid).await? else {
-            return Ok(None);
-        };
-        if kind != ObjectKind::Tag {
-            return Ok(None);
-        }
         let mut tag_oids = Vec::new();
         let mut current = oid;
-        for _ in 0..16 {
+        for depth in 0..=MAX_TAG_PEEL_DEPTH {
+            let Some((kind, _)) = self.header(&current).await? else {
+                return if depth == 0 {
+                    Ok(None)
+                } else {
+                    Err(GitError::MissingObject(current))
+                };
+            };
+            if kind != ObjectKind::Tag {
+                return if depth == 0 {
+                    Ok(None)
+                } else {
+                    Ok(Some((tag_oids, kind, current)))
+                };
+            }
+            if depth == MAX_TAG_PEEL_DEPTH {
+                break;
+            }
             let Some((cur_kind, bytes)) = self.read(&current, self.limits.max_object_bytes).await?
             else {
                 return Err(GitError::MissingObject(current));
@@ -493,24 +618,12 @@ impl PackObjectReader {
                 return Ok(Some((tag_oids, cur_kind, current)));
             }
             tag_oids.push(current);
-            let tag = gix_object::TagRef::from_bytes(&bytes, self.format.kind()).map_err(|e| {
-                GitError::CorruptObject {
-                    oid: Some(current),
-                    message: format!("invalid tag object: {e}"),
-                }
-            })?;
-            let next = Oid::from(tag.target());
-            let Some((next_kind, _)) = self.header(&next).await? else {
-                return Err(GitError::MissingObject(next));
-            };
-            if next_kind != ObjectKind::Tag {
-                return Ok(Some((tag_oids, next_kind, next)));
-            }
+            let (next, _) = parse_tag_header(current, &bytes, self.format)?;
             current = next;
         }
         Err(GitError::CorruptObject {
             oid: Some(oid),
-            message: "tag peeling depth exceeded 16 levels".into(),
+            message: format!("tag peeling depth exceeded {MAX_TAG_PEEL_DEPTH} levels"),
         })
     }
 
@@ -573,7 +686,7 @@ impl PackObjectReader {
         &self,
         mut pending: Vec<PackLocation>,
         locations: &HashMap<Oid, PackLocation>,
-        raw_slices: &HashMap<(String, u64), Bytes>,
+        raw_slices: &HashMap<Oid, Bytes>,
     ) -> Result<HashMap<Oid, ObjectData>, GitError> {
         let mut resolved: HashMap<Oid, ObjectData> = HashMap::with_capacity(locations.len());
         let mut total_inflated = 0u64;
@@ -589,14 +702,12 @@ impl PackObjectReader {
                 if resolved.contains_key(&loc.oid) {
                     continue;
                 }
-                let raw = raw_slices
-                    .get(&(loc.pack_id.clone(), loc.pack_offset))
-                    .ok_or_else(|| {
-                        GitError::Pack(format!(
-                            "missing raw slice for object {} in pack {}",
-                            loc.oid, loc.pack_id
-                        ))
-                    })?;
+                let raw = raw_slices.get(&loc.oid).ok_or_else(|| {
+                    GitError::Pack(format!(
+                        "missing raw slice for object {} in pack {}",
+                        loc.oid, loc.pack_id
+                    ))
+                })?;
 
                 if self.try_resolve_entry(
                     &loc,
@@ -640,37 +751,15 @@ impl PackObjectReader {
     ) -> Result<bool, GitError> {
         let (entry_kind, declared_size, hdr_len) = decode_entry_header(raw, self.format)?;
 
-        let base_oid = match entry_kind {
-            RawEntryKind::Base(kind) => {
-                let (data, _) =
-                    inflate_bounded(&raw[hdr_len..], declared_size, self.limits, total_inflated)?;
-                resolved.insert(loc.oid, (kind, Bytes::from(data)));
+        if let RawEntryKind::Base(kind) = entry_kind {
+            let (data, _) =
+                inflate_bounded(&raw[hdr_len..], declared_size, self.limits, total_inflated)?;
+            resolved.insert(loc.oid, (kind, Bytes::from(data)));
 
-                return Ok(true);
-            }
-            RawEntryKind::OfsDelta { back_offset } => {
-                loc.pack_offset
-                    .checked_sub(back_offset)
-                    .ok_or_else(|| GitError::Pack("OFS_DELTA base offset underflow".into()))?;
-                loc.delta_base.ok_or_else(|| GitError::CorruptObject {
-                    oid: Some(loc.oid),
-                    message: "on-disk OFS_DELTA entry contradicts metadata delta_base=None".into(),
-                })?
-            }
-            RawEntryKind::RefDelta { base_oid } => {
-                if loc.delta_base != Some(base_oid) {
-                    return Err(GitError::CorruptObject {
-                        oid: Some(loc.oid),
-                        message: format!(
-                            "on-disk REF_DELTA base {base_oid} contradicts metadata {:?}",
-                            loc.delta_base
-                        ),
-                    });
-                }
-                base_oid
-            }
-        };
+            return Ok(true);
+        }
 
+        let base_oid = validate_delta_base(loc, entry_kind)?;
         let Some((base_kind, base_bytes)) = resolved.get(&base_oid).cloned() else {
             if !locations.contains_key(&base_oid) {
                 return Err(GitError::MissingDeltaBase(base_oid));
@@ -692,159 +781,30 @@ impl PackObjectReader {
     }
 
     async fn ensure_pack_cache(&self, needed_packs: &HashSet<&str>) -> Result<(), GitError> {
-        let needs_refresh = {
-            let guard = self.lock_cache();
-            !guard.loaded
-                || needed_packs
-                    .iter()
-                    .any(|pack_id| !guard.packs.contains_key(*pack_id))
-        };
-        if !needs_refresh {
+        if !self.lock_cache().needs_refresh(needed_packs) {
             return Ok(());
         }
 
         let packs = self.meta.list_packs(&self.repo).await?;
-        let mut guard = self.lock_cache();
-        guard.loaded = true;
-        for pack in packs {
-            if let Some(inline) = pack.inline_bytes {
-                guard.packs.insert(pack.pack_id, CachedPack::Inline(inline));
-            } else {
-                guard
-                    .packs
-                    .entry(pack.pack_id)
-                    .or_insert(CachedPack::Remote {
-                        byte_size: pack.byte_size,
-                        hits: 0,
-                        bytes: None,
-                    });
-            }
-        }
+        self.lock_cache().update_packs(packs);
 
         Ok(())
     }
 
-    fn cached_pack(&self, pack_id: &str) -> Option<Bytes> {
-        let guard = self.lock_cache();
-        match guard.packs.get(pack_id) {
-            Some(
-                CachedPack::Inline(bytes)
-                | CachedPack::Remote {
-                    bytes: Some(bytes), ..
-                },
-            ) => Some(bytes.clone()),
-            _ => None,
-        }
-    }
-
-    fn plan_whole_pack_cache(
+    fn plan_fetch_jobs<'a>(
         &self,
-        pack_id: &str,
-        window_count: usize,
-        planned_whole_bytes: &mut u64,
-    ) -> bool {
-        let mut guard = self.lock_cache();
-        let eager = guard.eager_whole_pack;
-        let cached_bytes = guard.cached_remote_bytes;
-        let Some(CachedPack::Remote {
-            byte_size,
-            hits,
-            bytes,
-        }) = guard.packs.get_mut(pack_id)
-        else {
-            return false;
-        };
-        if bytes.is_some() {
-            return false;
-        }
-        let prior_hits = *hits;
-        *hits = hits.saturating_add(1);
-
-        if !eager && window_count < 2 && prior_hits == 0 {
-            return false;
-        }
-        let pack_size = *byte_size;
-        let projected = cached_bytes
-            .saturating_add(*planned_whole_bytes)
-            .saturating_add(pack_size);
-        if pack_size > 0
-            && pack_size <= self.tuning.max_whole_pack_cache_bytes
-            && projected <= self.tuning.max_total_pack_cache_bytes
-        {
-            *planned_whole_bytes = planned_whole_bytes.saturating_add(pack_size);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn store_cached_remote_pack(&self, pack_id: &str, data: Bytes) {
-        let mut guard = self.lock_cache();
-        let len = data.len() as u64;
-        if len > self.tuning.max_whole_pack_cache_bytes
-            || guard.cached_remote_bytes.saturating_add(len)
-                > self.tuning.max_total_pack_cache_bytes
-        {
-            return;
-        }
-        if let Some(CachedPack::Remote { bytes, .. }) = guard.packs.get_mut(pack_id)
-            && bytes.is_none()
-        {
-            *bytes = Some(data);
-            guard.cached_remote_bytes = guard.cached_remote_bytes.saturating_add(len);
-        }
-    }
-
-    fn slice_entries_from_pack(
-        pack_id: &str,
-        pack_bytes: &Bytes,
-        pack_locs: &[&PackLocation],
-        out: &mut HashMap<(String, u64), Bytes>,
-    ) -> Result<(), GitError> {
-        for loc in pack_locs {
-            let start = usize::try_from(loc.pack_offset)
-                .map_err(|_| GitError::Pack("pack offset overflow".into()))?;
-            let len = usize::try_from(loc.compressed_len)
-                .map_err(|_| GitError::Pack("compressed length overflow".into()))?;
-            let end = start
-                .checked_add(len)
-                .ok_or_else(|| GitError::Pack("pack slice end overflow".into()))?;
-            if end > pack_bytes.len() {
-                return Err(GitError::Pack(format!(
-                    "cached pack {pack_id} entry {start}..{end} out of bounds (len {})",
-                    pack_bytes.len()
-                )));
-            }
-            out.insert(
-                (pack_id.to_string(), loc.pack_offset),
-                pack_bytes.slice(start..end),
-            );
-        }
-
-        Ok(())
-    }
-
-    async fn fetch_entry_slices(
-        &self,
-        locations: &[PackLocation],
-    ) -> Result<HashMap<(String, u64), Bytes>, GitError> {
-        let needed_packs: HashSet<&str> = locations.iter().map(|l| l.pack_id.as_str()).collect();
-        self.ensure_pack_cache(&needed_packs).await?;
-
-        let mut by_pack: HashMap<&str, Vec<&PackLocation>> = HashMap::new();
-        for loc in locations {
-            by_pack.entry(loc.pack_id.as_str()).or_default().push(loc);
-        }
-
-        let mut out = HashMap::with_capacity(locations.len());
+        by_pack: HashMap<&'a str, Vec<&'a PackLocation>>,
+        out: &mut HashMap<Oid, Bytes>,
+    ) -> Result<FetchPlan<'a>, GitError> {
         let mut jobs: Vec<RemoteFetchJob> = Vec::new();
-        let mut whole_pack_locs: HashMap<&str, Vec<&PackLocation>> = HashMap::new();
-        let mut range_pack_locs: HashMap<&str, Vec<&PackLocation>> = HashMap::new();
+        let mut whole_pack_locs: HashMap<&'a str, Vec<&'a PackLocation>> = HashMap::new();
+        let mut range_pack_locs: HashMap<&'a str, Vec<&'a PackLocation>> = HashMap::new();
         let mut planned_whole_bytes = 0u64;
+        let mut cache = self.lock_cache();
 
         for (pack_id, pack_locs) in by_pack {
-            if let Some(pack_bytes) = self.cached_pack(pack_id) {
-                Self::slice_entries_from_pack(pack_id, &pack_bytes, &pack_locs, &mut out)?;
+            if let Some(pack_bytes) = cache.cached_pack(pack_id) {
+                slice_entries_from_pack(pack_id, &pack_bytes, &pack_locs, out)?;
                 continue;
             }
 
@@ -859,7 +819,13 @@ impl PackObjectReader {
             );
             let key = pack_object_key(&self.repo, pack_id);
 
-            if self.plan_whole_pack_cache(pack_id, coalesced.len(), &mut planned_whole_bytes) {
+            let promote_whole = cache.plan_whole_pack_cache(
+                pack_id,
+                coalesced.len(),
+                self.tuning,
+                &mut planned_whole_bytes,
+            );
+            if promote_whole {
                 jobs.push(RemoteFetchJob::WholePack {
                     pack_id: pack_id.to_owned(),
                     key,
@@ -877,28 +843,28 @@ impl PackObjectReader {
             }
         }
 
-        if jobs.is_empty() {
-            return Ok(out);
-        }
+        Ok(FetchPlan {
+            jobs,
+            whole_pack_locs,
+            range_pack_locs,
+        })
+    }
 
-        let objects = Arc::clone(&self.objects);
-        let results: Vec<RemoteFetchResult> = stream::iter(jobs)
-            .map(|job| {
-                let objects = Arc::clone(&objects);
-                async move { fetch_remote_job(&objects, job).await }
-            })
-            .buffer_unordered(self.tuning.max_concurrent_range_reads)
-            .try_collect()
-            .await?;
-
+    fn assemble_fetched_slices(
+        &self,
+        results: Vec<RemoteFetchResult>,
+        plan: FetchPlan<'_>,
+        out: &mut HashMap<Oid, Bytes>,
+    ) -> Result<(), GitError> {
         let mut windows_by_pack: HashMap<String, Vec<(Range<u64>, Bytes)>> = HashMap::new();
         for result in results {
             match result {
                 RemoteFetchResult::WholePack { pack_id, bytes } => {
-                    if let Some(pack_locs) = whole_pack_locs.get(pack_id.as_str()) {
-                        Self::slice_entries_from_pack(&pack_id, &bytes, pack_locs, &mut out)?;
+                    if let Some(pack_locs) = plan.whole_pack_locs.get(pack_id.as_str()) {
+                        slice_entries_from_pack(&pack_id, &bytes, pack_locs, out)?;
                     }
-                    self.store_cached_remote_pack(&pack_id, bytes);
+                    self.lock_cache()
+                        .store_cached_remote_pack(&pack_id, bytes, self.tuning);
                 }
                 RemoteFetchResult::Window {
                     pack_id,
@@ -913,7 +879,7 @@ impl PackObjectReader {
             }
         }
 
-        for (pack_id, pack_locs) in range_pack_locs {
+        for (pack_id, pack_locs) in plan.range_pack_locs {
             let mut fetched_windows = windows_by_pack.remove(pack_id).unwrap_or_default();
             fetched_windows.sort_unstable_by_key(|(w, _)| (w.start, w.end));
             for loc in pack_locs {
@@ -931,12 +897,43 @@ impl PackObjectReader {
                     })?;
                 let rel_start = (entry_start - win_range.start) as usize;
                 let rel_end = (entry_end - win_range.start) as usize;
-                out.insert(
-                    (pack_id.to_string(), loc.pack_offset),
-                    win_bytes.slice(rel_start..rel_end),
-                );
+                out.insert(loc.oid, win_bytes.slice(rel_start..rel_end));
             }
         }
+
+        Ok(())
+    }
+
+    async fn fetch_entry_slices(
+        &self,
+        locations: &[PackLocation],
+    ) -> Result<HashMap<Oid, Bytes>, GitError> {
+        let needed_packs: HashSet<&str> = locations.iter().map(|l| l.pack_id.as_str()).collect();
+        self.ensure_pack_cache(&needed_packs).await?;
+
+        let mut by_pack: HashMap<&str, Vec<&PackLocation>> = HashMap::new();
+        for loc in locations {
+            by_pack.entry(loc.pack_id.as_str()).or_default().push(loc);
+        }
+
+        let mut out = HashMap::with_capacity(locations.len());
+        let mut plan = self.plan_fetch_jobs(by_pack, &mut out)?;
+        if plan.jobs.is_empty() {
+            return Ok(out);
+        }
+
+        let objects = Arc::clone(&self.objects);
+        let jobs = std::mem::take(&mut plan.jobs);
+        let results: Vec<RemoteFetchResult> = stream::iter(jobs)
+            .map(|job| {
+                let objects = Arc::clone(&objects);
+                async move { fetch_remote_job(&objects, job).await }
+            })
+            .buffer_unordered(self.tuning.max_concurrent_range_reads)
+            .try_collect()
+            .await?;
+
+        self.assemble_fetched_slices(results, plan, &mut out)?;
 
         Ok(out)
     }
@@ -990,7 +987,8 @@ impl GitObjectReader for PackObjectReader {
 mod tests {
     use prusik_ports::{PackMeta, PackState};
     use prusik_testutil::git_fixtures::{compute_object_oid, make_tag};
-    use prusik_testutil::{MemObjectStore, MemRepoMetaStore, write_pack_from_objects};
+    use prusik_testutil::{MemObjectStore, MemRepoTransport, write_pack_from_objects};
+    use prusik_types::UnixSeconds;
 
     use super::*;
     use crate::pack::ingest_pack;
@@ -1009,7 +1007,7 @@ mod tests {
         futures::executor::block_on(async {
             let format = ObjectFormat::Sha1;
             let repo = RepoDid::new("did:plc:abcdefghijklmnopqrstuvwx").unwrap();
-            let meta = Arc::new(MemRepoMetaStore::with_repo(repo.clone(), "main"));
+            let meta = Arc::new(MemRepoTransport::with_repo(repo.clone(), "main").into_store());
             let objects = Arc::new(MemObjectStore::new());
             let limits = PackLimits::native_default();
 
@@ -1027,18 +1025,18 @@ mod tests {
             );
             meta.add_pack(
                 &repo,
-                PackMeta {
+                &PackMeta {
                     pack_id: "blob-remote".into(),
                     level: 0,
                     byte_size: blob_ing.pack_bytes.len() as u64,
                     object_count: blob_ing.object_count,
                     inline_bytes: None,
                     state: PackState::Active,
-                    created_at_secs: 1_700_000_000,
+                    created_at_secs: UnixSeconds::new(1_700_000_000),
                     clean: false,
                 },
-                blob_ing.objects,
-                Vec::new(),
+                &blob_ing.objects,
+                &[],
             );
 
             // Store chained annotated tags inline so reading the tags performs
@@ -1056,18 +1054,18 @@ mod tests {
                 .unwrap();
             meta.add_pack(
                 &repo,
-                PackMeta {
+                &PackMeta {
                     pack_id: "tags-inline".into(),
                     level: 0,
                     byte_size: tag_ing.pack_bytes.len() as u64,
                     object_count: tag_ing.object_count,
                     inline_bytes: Some(tag_ing.pack_bytes),
                     state: PackState::Active,
-                    created_at_secs: 1_700_000_001,
+                    created_at_secs: UnixSeconds::new(1_700_000_001),
                     clean: false,
                 },
-                tag_ing.objects,
-                Vec::new(),
+                &tag_ing.objects,
+                &[],
             );
 
             let reader = PackObjectReader::new(

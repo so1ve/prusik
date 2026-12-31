@@ -113,6 +113,20 @@ pub fn apply_delta(base: &[u8], delta: &[u8], limits: PackLimits) -> Result<Vec<
     Ok(out)
 }
 
+/// Applies a Git binary delta onto `base` and charges the reconstructed object
+/// length against `total_inflated` / `limits`.
+pub fn apply_delta_bounded(
+    base: &[u8],
+    delta: &[u8],
+    limits: PackLimits,
+    total_inflated: &mut u64,
+) -> Result<Vec<u8>, GitError> {
+    let data = apply_delta(base, delta, limits)?;
+    *total_inflated = total_inflated.saturating_add(data.len() as u64);
+    limits.check_total_inflated_bytes(*total_inflated)?;
+    Ok(data)
+}
+
 #[cfg(test)]
 mod tests {
     use prusik_testutil::{encode_copy_insert_delta, encode_varint};

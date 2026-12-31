@@ -405,10 +405,13 @@ fn wasm_profile_with_compute_offload_discovers_sha256_and_uses_worker_limits() {
         let clock = Arc::new(ManualClock::new((now_secs as u64) * 1_000_000));
         let objects = Arc::new(MemObjects::new());
         let meta = Arc::new(
-            MemMeta::with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
-                .with_objects(Arc::clone(&objects) as Arc<dyn ObjectStore>),
+            MemRepoTransport::with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+                .with_objects(Arc::clone(&objects) as Arc<dyn ObjectStore>)
+                .into_store(),
         );
-        let registry = Arc::new(MemRegistry::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
+        let registry = Arc::new(
+            MemRegistryTransport::with_clock(Arc::clone(&clock) as Arc<dyn Clock>).into_store(),
+        );
         let worker_http = Arc::new(MockHttp::new());
 
         let (_, c2_sha256, pack_sha256) = build_two_commit_pack(ObjectFormat::Sha256);
@@ -523,12 +526,14 @@ fn local_fork_offloads_when_exceeding_budget_and_stays_inline_when_small() {
         let clock_small = Arc::new(ManualClock::new((now_secs as u64) * 1_000_000));
         let objs_small = Arc::new(MemObjects::new());
         let meta_small = Arc::new(
-            MemMeta::with_clock(Arc::clone(&clock_small) as Arc<dyn Clock>)
-                .with_objects(Arc::clone(&objs_small) as Arc<dyn ObjectStore>),
+            MemRepoTransport::with_clock(Arc::clone(&clock_small) as Arc<dyn Clock>)
+                .with_objects(Arc::clone(&objs_small) as Arc<dyn ObjectStore>)
+                .into_store(),
         );
-        let reg_small = Arc::new(MemRegistry::with_clock(
-            Arc::clone(&clock_small) as Arc<dyn Clock>
-        ));
+        let reg_small = Arc::new(
+            MemRegistryTransport::with_clock(Arc::clone(&clock_small) as Arc<dyn Clock>)
+                .into_store(),
+        );
         let offload_small = LocalComputeOffload::new(
             Arc::clone(&objs_small),
             Arc::new(MockHttp::new()),
@@ -589,12 +594,13 @@ fn local_fork_offloads_when_exceeding_budget_and_stays_inline_when_small() {
         let clock_big = Arc::new(ManualClock::new((now_secs as u64) * 1_000_000));
         let objs_big = Arc::new(MemObjects::new());
         let meta_big = Arc::new(
-            MemMeta::with_clock(Arc::clone(&clock_big) as Arc<dyn Clock>)
-                .with_objects(Arc::clone(&objs_big) as Arc<dyn ObjectStore>),
+            MemRepoTransport::with_clock(Arc::clone(&clock_big) as Arc<dyn Clock>)
+                .with_objects(Arc::clone(&objs_big) as Arc<dyn ObjectStore>)
+                .into_store(),
         );
-        let reg_big = Arc::new(MemRegistry::with_clock(
-            Arc::clone(&clock_big) as Arc<dyn Clock>
-        ));
+        let reg_big = Arc::new(
+            MemRegistryTransport::with_clock(Arc::clone(&clock_big) as Arc<dyn Clock>).into_store(),
+        );
         let offload_big = LocalComputeOffload::new(
             Arc::clone(&objs_big),
             Arc::new(MockHttp::new()),
@@ -675,12 +681,13 @@ fn local_fork_offloads_when_exceeding_budget_and_stays_inline_when_small() {
         let clock_q = Arc::new(ManualClock::new((now_secs as u64) * 1_000_000));
         let objs_q = Arc::new(MemObjects::new());
         let meta_q = Arc::new(
-            MemMeta::with_clock(Arc::clone(&clock_q) as Arc<dyn Clock>)
-                .with_objects(Arc::clone(&objs_q) as Arc<dyn ObjectStore>),
+            MemRepoTransport::with_clock(Arc::clone(&clock_q) as Arc<dyn Clock>)
+                .with_objects(Arc::clone(&objs_q) as Arc<dyn ObjectStore>)
+                .into_store(),
         );
-        let reg_q = Arc::new(MemRegistry::with_clock(
-            Arc::clone(&clock_q) as Arc<dyn Clock>
-        ));
+        let reg_q = Arc::new(
+            MemRegistryTransport::with_clock(Arc::clone(&clock_q) as Arc<dyn Clock>).into_store(),
+        );
         let offload_q = LocalComputeOffload::new(
             Arc::clone(&objs_q),
             Arc::new(MockHttp::new()),
@@ -735,7 +742,7 @@ fn local_fork_offloads_when_exceeding_budget_and_stays_inline_when_small() {
                             object_count: ingested.object_count,
                             inline_bytes: Some(pack),
                             state: prusik_ports::PackState::Active,
-                            created_at_secs: now_secs,
+                            created_at_secs: prusik_types::UnixSeconds::new(now_secs),
                             clean: false,
                         },
                         index: PackIndex::Inline {
@@ -933,12 +940,7 @@ fn initial_import_and_fork_install_l1_pack_so_tiny_followup_push_does_not_trigge
         let after_packs = h.meta.list_pack_headers(&imp_did).await.unwrap();
         assert_eq!(after_packs.len(), 2);
         assert!(!should_compact(&after_packs, &policy));
-        assert_eq!(
-            h.meta
-                .with_repo_state(&imp_did, |s| s.compaction_scheduled)
-                .unwrap(),
-            0
-        );
+        assert_eq!(h.meta.compaction_scheduled_count(&imp_did), 0);
     });
 }
 

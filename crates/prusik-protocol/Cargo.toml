@@ -11,6 +11,7 @@ bytes.workspace = true
 hmac.workspace = true
 http.workspace = true
 httpdate.workspace = true
+percent-encoding.workspace = true
 prusik-atproto.workspace = true
 prusik-macros.workspace = true
 prusik-ports.workspace = true

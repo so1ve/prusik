@@ -7,6 +7,9 @@
 //! simultaneously validates the binary wire codec.
 
 use std::cell::Cell;
+use std::future::Future;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
 
 use prusik_ports::{HostedRepo, PortError};
 use prusik_types::{
@@ -43,7 +46,7 @@ impl RusqliteSession {
 }
 
 impl SqlSession for RusqliteSession {
-    fn exec(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<usize, PortError> {
+    fn exec(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<(), PortError> {
         exec_conn(&self.conn, sql, params)
     }
 
@@ -93,11 +96,20 @@ pub fn sample_repo(did: &str, owner: &str, rkey: &str, name: &str) -> HostedRepo
         contribution_policy: ContributionPolicy::Anyone,
         default_branch: BranchName::new("main").unwrap(),
         description: Some("portable sqlite repo".to_owned()),
-        created_at_secs: 1_700_000_000,
+        created_at_secs: UnixSeconds::new(1_700_000_000),
     }
 }
 
 pub fn sha1_oid(prefix: u8, n: u32) -> Oid {
     let hex = format!("{prefix:02x}{n:038x}");
     Oid::from_hex(&hex).unwrap()
+}
+
+pub fn block_on<F: Future>(fut: F) -> F::Output {
+    let mut fut = pin!(fut);
+    let mut cx = Context::from_waker(Waker::noop());
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(out) => out,
+        Poll::Pending => panic!("test future unexpectedly returned Poll::Pending"),
+    }
 }

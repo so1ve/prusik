@@ -67,33 +67,30 @@ pub(super) async fn handle_lfs_verify(
     target: ResolvedGitTarget,
     auth: TransferAuth<'_>,
 ) -> CoreResponse {
-    let verify_req = if matches!(auth, TransferAuth::Http)
+    let verify_token = if matches!(auth, TransferAuth::Http)
         && let Some(auth_hdr) = req.header_str(&header::AUTHORIZATION)
         && lfs::is_lfs_verify_auth_header(auth_hdr)
     {
-        let token = match lfs::verify_lfs_capability_token(svc, auth_hdr, &target.repo.did) {
-            Ok(token) => token,
+        match lfs::verify_lfs_capability_token(svc, auth_hdr, &target.repo.did) {
+            Ok(token) => Some(token),
             Err(msg) => return CoreResponse::lfs_unauthorized(msg),
-        };
-        let verify_req = match lfs::parse_verify_request(&req.body) {
-            Ok(r) => r,
-            Err(err) => return CoreResponse::lfs_error(&err),
-        };
-        if !token.matches(&verify_req.oid, verify_req.size) {
-            return CoreResponse::lfs_unauthorized(
-                "LFS verify token does not match requested object",
-            );
         }
-        verify_req
     } else {
         if let Err(resp) = authorize_write(svc, req, &target, TransferSurface::Lfs, auth).await {
             return resp;
         }
-        match lfs::parse_verify_request(&req.body) {
-            Ok(r) => r,
-            Err(err) => return CoreResponse::lfs_error(&err),
-        }
+        None
     };
+
+    let verify_req = match lfs::parse_verify_request(&req.body) {
+        Ok(r) => r,
+        Err(err) => return CoreResponse::lfs_error(&err),
+    };
+    if let Some(token) = verify_token
+        && !token.matches(&verify_req.oid, verify_req.size)
+    {
+        return CoreResponse::lfs_unauthorized("LFS verify token does not match requested object");
+    }
 
     match lfs::complete_verify(svc, &target.repo, verify_req).await {
         Ok(()) => CoreResponse::bytes(StatusCode::OK, BATCH_MEDIA_TYPE, Bytes::from_static(b"{}")),
@@ -156,20 +153,8 @@ async fn handle_lfs_get_or_head(
             emit_last_modified: false,
             content_disposition: None,
             link: None,
-            is_head: req.method == Method::HEAD,
         },
-        |range| match range {
-            Some(r) => CoreBody::ObjectRange {
-                key,
-                offset: Some(r.start),
-                length: Some(r.end - r.start),
-            },
-            None => CoreBody::ObjectRange {
-                key,
-                offset: None,
-                length: None,
-            },
-        },
+        |range| CoreBody::object_range(key, range),
     )
 }
 

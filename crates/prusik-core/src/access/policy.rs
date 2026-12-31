@@ -6,20 +6,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use prusik_atproto::AtprotoError;
 use prusik_ports::{HostedRepo, ListRecordsQuery, SocialStanding, StoredRecord};
 use prusik_protocol::xrpc::{AccessFlags, EndpointSpec, NotFoundStyle, is_spindle_read};
-use prusik_social::{
-    MAX_INDEXER_TTL_SECS, MIN_INDEXER_TTL_SECS, decode_indexer_blocks, indexer_allow_collection,
-    indexer_blocks_collection, manifest_collection,
-};
 use prusik_types::{
     AccountDid, AdmissionPolicy, RecordRkey, RepoDid, RepoRole, ServiceDid, UnixSeconds,
     Visibility, WireError,
 };
-use serde::Deserialize;
 use url::Url;
 
 use super::jwt::masked_not_found;
 use crate::KnotService;
 use crate::http_types::CoreResult;
+use crate::social::{
+    MAX_INDEXER_TTL_SECS, MIN_INDEXER_TTL_SECS, decode_indexer_allow, decode_indexer_blocks,
+    decode_manifest_spindle, indexer_allow_collection, indexer_blocks_collection,
+    manifest_collection,
+};
 
 /// Default read lease duration: 3 days (259,200 seconds).
 pub const DEFAULT_LEASE_TTL_SECS: u64 = 3 * 24 * 60 * 60;
@@ -70,24 +70,6 @@ pub async fn require_can_create_repo(svc: &KnotService, actor: &AccountDid) -> C
     Ok(())
 }
 
-#[derive(Deserialize)]
-struct ManifestSpindle {
-    #[serde(default)]
-    spindle: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct IndexerAllowTtl {
-    #[serde(default)]
-    ttl: Option<u64>,
-}
-
-#[derive(Deserialize)]
-struct IndexerAllowLxm {
-    #[serde(default)]
-    lxm: Option<Vec<String>>,
-}
-
 /// Reads the `spindle` DID configured in a repository's `manifest/self` CBOR
 /// record, if present.
 pub async fn repo_spindle(svc: &KnotService, repo: &RepoDid) -> CoreResult<Option<String>> {
@@ -98,10 +80,7 @@ pub async fn repo_spindle(svc: &KnotService, repo: &RepoDid) -> CoreResult<Optio
     else {
         return Ok(None);
     };
-    let Ok(manifest) = serde_ipld_dagcbor::from_slice::<ManifestSpindle>(&rec.body) else {
-        return Ok(None);
-    };
-    Ok(manifest.spindle.filter(|s| !s.is_empty()))
+    Ok(decode_manifest_spindle(&rec.body))
 }
 
 /// Reads the repository's configured spindle DID from `manifest/self`,
@@ -236,12 +215,10 @@ pub async fn allowed_indexers_for_repo(
         if blocked.contains(&did) {
             continue;
         }
-        let mut ttl = DEFAULT_LEASE_TTL_SECS;
-        if let Ok(allow) = serde_ipld_dagcbor::from_slice::<IndexerAllowTtl>(&rec.body)
-            && let Some(secs) = allow.ttl
-        {
-            ttl = secs.clamp(MIN_INDEXER_TTL_SECS, MAX_INDEXER_TTL_SECS);
-        }
+        let ttl = decode_indexer_allow(&rec.body)
+            .and_then(|allow| allow.ttl)
+            .map(|secs| secs.clamp(MIN_INDEXER_TTL_SECS, MAX_INDEXER_TTL_SECS))
+            .unwrap_or(DEFAULT_LEASE_TTL_SECS);
         map.insert(did, ttl);
     }
 
@@ -258,7 +235,7 @@ pub fn indexer_allow_permits_method(
     method: Option<&str>,
 ) -> bool {
     if let Some(rec) = allow_rec {
-        let Ok(allow) = serde_ipld_dagcbor::from_slice::<IndexerAllowLxm>(&rec.body) else {
+        let Some(allow) = decode_indexer_allow(&rec.body) else {
             return false;
         };
         if let Some(items) = allow.lxm {
@@ -423,6 +400,40 @@ pub async fn has_active_lease(
         .any(|lease| &lease.indexer == service && lease.expires_at > now))
 }
 
+enum MemberReadAccess {
+    Allowed,
+    Denied,
+    CheckService,
+}
+
+async fn evaluate_member_read_access(
+    svc: &KnotService,
+    repo: &HostedRepo,
+    actor: Option<&AccountDid>,
+) -> CoreResult<MemberReadAccess> {
+    if repo.visibility == Visibility::Public {
+        return Ok(MemberReadAccess::Allowed);
+    }
+    let Some(actor) = actor else {
+        return Ok(MemberReadAccess::Denied);
+    };
+    if svc.is_admin(actor) {
+        return Ok(MemberReadAccess::Allowed);
+    }
+    if is_account_blocked(svc, actor).await? {
+        return Ok(MemberReadAccess::Denied);
+    }
+    if actor == &repo.owner {
+        return Ok(MemberReadAccess::Allowed);
+    }
+    let standing = svc.meta.social_standing(&repo.did, actor).await?;
+    if !standing.blocked && standing.role.can_push() {
+        Ok(MemberReadAccess::Allowed)
+    } else {
+        Ok(MemberReadAccess::CheckService)
+    }
+}
+
 /// Checks whether `actor` can read `repo` as a human member/owner/admin or
 /// collaborator (excluding leased indexers and spindles).
 pub async fn can_read_repo_as_member(
@@ -430,24 +441,10 @@ pub async fn can_read_repo_as_member(
     repo: &HostedRepo,
     actor: Option<&AccountDid>,
 ) -> CoreResult<bool> {
-    if repo.visibility == Visibility::Public {
-        return Ok(true);
-    }
-    let Some(actor) = actor else {
-        return Ok(false);
-    };
-    if svc.is_admin(actor) {
-        return Ok(true);
-    }
-    if is_account_blocked(svc, actor).await? {
-        return Ok(false);
-    }
-    if actor == &repo.owner {
-        return Ok(true);
-    }
-    let standing = svc.meta.social_standing(&repo.did, actor).await?;
-
-    Ok(!standing.blocked && standing.role.can_push())
+    Ok(matches!(
+        evaluate_member_read_access(svc, repo, actor).await?,
+        MemberReadAccess::Allowed
+    ))
 }
 
 async fn can_read_repo_inner(
@@ -457,27 +454,15 @@ async fn can_read_repo_inner(
     method: Option<&str>,
     check_spindle: bool,
 ) -> CoreResult<bool> {
-    if repo.visibility == Visibility::Public {
-        return Ok(true);
+    match evaluate_member_read_access(svc, repo, actor).await? {
+        MemberReadAccess::Allowed => return Ok(true),
+        MemberReadAccess::Denied => return Ok(false),
+        MemberReadAccess::CheckService => {}
     }
+
     let Some(actor) = actor else {
         return Ok(false);
     };
-    if svc.is_admin(actor) {
-        return Ok(true);
-    }
-    if is_account_blocked(svc, actor).await? {
-        return Ok(false);
-    }
-    if actor == &repo.owner {
-        return Ok(true);
-    }
-
-    let standing = svc.meta.social_standing(&repo.did, actor).await?;
-    if !standing.blocked && standing.role.can_push() {
-        return Ok(true);
-    }
-
     let service = ServiceDid::from(actor);
 
     let (spindle, indexer_allowed, active_lease) = futures::try_join!(

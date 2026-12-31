@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 
 use futures::executor::block_on;
 use http::{StatusCode, header};
-use prusik_atrepo::{decode_car, decode_frame};
+use prusik_atproto::repo::{decode_car, decode_frame};
 use prusik_ports::FirehoseReplay;
 use prusik_types::{BlobCid, ObjectFormat, Oid};
 use serde::Deserialize;

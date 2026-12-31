@@ -5,54 +5,19 @@ use std::collections::HashMap;
 use bytes::Bytes;
 use gix_imara_diff::{Algorithm, Diff, InternedInput};
 use prusik_ports::PortError;
-use prusik_types::{ObjectFormat, ObjectKind, Oid, RepoPath};
+use prusik_types::{ObjectFormat, Oid, RepoPath};
 
+use crate::GitReadEngine;
+use crate::cache::{TreeCache, dedup_oids, validate_blob_batch, validate_blob_sizes};
 use crate::error::ReadsError;
 use crate::objects::{EntryKind, MAX_TREE_DEPTH, Tree, TreeEntry, is_binary};
 use crate::wire::{
     ByteChangesOut, DiffHunkOut, DiffOut, DiffSrcOut, DiffStatOut, FileDiffOut, GetDiffParams,
     LinePairOut,
 };
-use crate::{GitReadEngine, TreeCache, dedup_oids};
 
 const UNIFIED_CONTEXT_LINES: u32 = 3;
 const DIFF_BATCH_FILES: usize = 32;
-
-/// Line operation in a unified diff hunk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LineOp {
-    Context,
-    Delete,
-    Add,
-}
-
-/// Text diff hunk with 1-based line starts and per-line edit operations.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Hunk {
-    old_start: u32,
-    new_start: u32,
-    lines: Vec<LineOp>,
-}
-
-impl Hunk {
-    fn added(&self) -> u32 {
-        self.lines
-            .iter()
-            .filter(|&&op| op == LineOp::Add)
-            .count()
-            .try_into()
-            .unwrap_or(u32::MAX)
-    }
-
-    fn deleted(&self) -> u32 {
-        self.lines
-            .iter()
-            .filter(|&&op| op == LineOp::Delete)
-            .count()
-            .try_into()
-            .unwrap_or(u32::MAX)
-    }
-}
 
 /// Classification of a file change in a diff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,268 +27,125 @@ enum PatchStatus {
     Modified,
 }
 
-/// Byte sizes of a binary diff before and after the change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct BinarySizes {
-    old: u64,
-    new: u64,
-}
-
-/// Binary diff payload representation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum BinaryDiff {
-    Omitted(BinarySizes),
-    Unchanged,
-}
-
-/// Text or binary body of a [`FilePatch`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PatchBody {
-    Text(Vec<Hunk>),
-    Binary(BinaryDiff),
-}
-
-/// Structured file patch produced by diffing two trees.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FilePatch {
-    status: PatchStatus,
-    path: RepoPath,
-    old_oid: Oid,
-    new_oid: Oid,
-    old_kind: Option<EntryKind>,
-    new_kind: Option<EntryKind>,
-    old_size: u64,
-    new_size: u64,
-    body: PatchBody,
-}
-
-impl FilePatch {
-    fn is_binary(&self) -> bool {
-        matches!(self.body, PatchBody::Binary(_))
-    }
-
-    fn hunks(&self) -> &[Hunk] {
-        match &self.body {
-            PatchBody::Text(hunks) => hunks,
-            PatchBody::Binary(_) => &[],
-        }
-    }
-
-    /// Converts this patch into Tangled 1.0 `org.tangled.git.defs#fileDiff`
-    /// wire shape.
-    fn to_wire(&self) -> FileDiffOut {
-        let is_binary = self.is_binary();
-        let lhs_path = match self.status {
-            PatchStatus::Added => String::new(),
-            PatchStatus::Deleted | PatchStatus::Modified => self.path.as_str().to_string(),
-        };
-        let rhs_path = match self.status {
-            PatchStatus::Deleted => String::new(),
-            PatchStatus::Added | PatchStatus::Modified => self.path.as_str().to_string(),
-        };
-        let lhs_src = DiffSrcOut {
-            path: lhs_path,
-            oid: self.old_oid,
-            size: i64::try_from(self.old_size).unwrap_or(i64::MAX),
-            is_binary,
-            is_submodule: self.old_kind == Some(EntryKind::Commit),
-        };
-        let rhs_src = DiffSrcOut {
-            path: rhs_path,
-            oid: self.new_oid,
-            size: i64::try_from(self.new_size).unwrap_or(i64::MAX),
-            is_binary,
-            is_submodule: self.new_kind == Some(EntryKind::Commit),
-        };
-        let hunks: Vec<DiffHunkOut> = self.hunks().iter().map(hunk_to_wire).collect();
-        let has_byte_changes = match &self.body {
-            PatchBody::Binary(BinaryDiff::Omitted(sizes)) => Some(ByteChangesOut {
-                lhs: sizes.old,
-                rhs: sizes.new,
-            }),
-            PatchBody::Binary(BinaryDiff::Unchanged) | PatchBody::Text(_) => None,
-        };
-        let has_syntactic_changes = self
-            .hunks()
-            .iter()
-            .any(|hunk| hunk.added() > 0 || hunk.deleted() > 0);
-
-        FileDiffOut {
-            lhs_src,
-            rhs_src,
-            hunks,
-            has_byte_changes,
-            has_syntactic_changes,
-        }
-    }
-}
-
-fn hunk_to_wire(hunk: &Hunk) -> DiffHunkOut {
-    let mut novel_lhs = Vec::new();
-    let mut novel_rhs = Vec::new();
-    let mut lines = Vec::with_capacity(hunk.lines.len());
-    let mut lhs = hunk.old_start.saturating_sub(1);
-    let mut rhs = hunk.new_start.saturating_sub(1);
-    for &op in &hunk.lines {
-        match op {
-            LineOp::Context => {
-                lines.push(LinePairOut {
-                    lhs: Some(lhs),
-                    rhs: Some(rhs),
-                });
-                lhs += 1;
-                rhs += 1;
-            }
-            LineOp::Delete => {
-                novel_lhs.push(lhs);
-                lines.push(LinePairOut {
-                    lhs: Some(lhs),
-                    rhs: None,
-                });
-                lhs += 1;
-            }
-            LineOp::Add => {
-                novel_rhs.push(rhs);
-                lines.push(LinePairOut {
-                    lhs: None,
-                    rhs: Some(rhs),
-                });
-                rhs += 1;
-            }
-        }
-    }
-
-    DiffHunkOut {
-        novel_lhs,
-        novel_rhs,
-        lines,
-    }
-}
-
-/// Converts a slice of [`FilePatch`]es into the Tangled 1.0 [`DiffOut`] JSON
-/// structure.
-fn patches_to_diff_out(patches: &[FilePatch]) -> DiffOut {
-    let insertions: i64 = patches
-        .iter()
-        .flat_map(|patch| patch.hunks().iter())
-        .map(|hunk| i64::from(hunk.added()))
-        .sum();
-    let deletions: i64 = patches
-        .iter()
-        .flat_map(|patch| patch.hunks().iter())
-        .map(|hunk| i64::from(hunk.deleted()))
-        .sum();
-    let diffs: Vec<FileDiffOut> = patches.iter().map(FilePatch::to_wire).collect();
-
-    DiffOut {
-        stats: Some(DiffStatOut {
-            insertions,
-            deletions,
-            files_changed: patches.len() as i64,
-        }),
-        diffs,
-    }
-}
-
 fn subproject_line(oid: Oid) -> Vec<u8> {
     format!("Subproject commit {}\n", oid.to_hex()).into_bytes()
 }
 
-/// Computes unified text diff hunks with 3 lines of context using
-/// `gix-imara-diff`.
-fn text_hunks(old: &[u8], new: &[u8], algorithm: Algorithm) -> Vec<Hunk> {
-    let input = InternedInput::new(old, new);
-    let diff = Diff::compute(algorithm, &input);
-    let mut hunks = Vec::new();
-    let mut ctx_pos: Option<u32> = None;
-    let mut before_start = 0u32;
-    let mut before_len = 0u32;
-    let mut after_start = 0u32;
-    let mut after_len = 0u32;
-    let mut lines: Vec<LineOp> = Vec::new();
+struct TextDiffResult {
+    hunks: Vec<DiffHunkOut>,
+    insertions: i64,
+    deletions: i64,
+}
 
-    let flush = |hunks: &mut Vec<Hunk>,
-                 lines: &mut Vec<LineOp>,
-                 before_start: u32,
-                 before_len: &mut u32,
-                 after_start: u32,
-                 after_len: &mut u32,
-                 pos: u32| {
-        if *before_len == 0 && *after_len == 0 {
-            return;
-        }
-        let end = (pos + UNIFIED_CONTEXT_LINES).min(input.before.len() as u32);
-        let trail = end - pos;
-        lines.resize(lines.len() + trail as usize, LineOp::Context);
-        *before_len += trail;
-        *after_len += trail;
-        hunks.push(Hunk {
-            old_start: if *before_len == 0 {
-                before_start
-            } else {
-                before_start + 1
-            },
-            new_start: if *after_len == 0 {
-                after_start
-            } else {
-                after_start + 1
-            },
-            lines: std::mem::take(lines),
-        });
-        *before_len = 0;
-        *after_len = 0;
-    };
+/// Builds Tangled 1.0 unified [`DiffHunkOut`]s (3 lines of context) and line
+/// change totals in a single pass over `gix_imara_diff::Diff`.
+struct TextHunkBuilder {
+    before_total: u32,
+    hunks: Vec<DiffHunkOut>,
+    insertions: i64,
+    deletions: i64,
+    lhs: u32,
+    rhs: u32,
+    novel_lhs: Vec<u32>,
+    novel_rhs: Vec<u32>,
+    lines: Vec<LinePairOut>,
+}
 
-    for change in diff.hunks() {
-        let pos = match ctx_pos {
-            Some(prev) if change.before.start - prev > 2 * UNIFIED_CONTEXT_LINES => {
-                flush(
-                    &mut hunks,
-                    &mut lines,
-                    before_start,
-                    &mut before_len,
-                    after_start,
-                    &mut after_len,
-                    prev,
-                );
-                let next = change.before.start - UNIFIED_CONTEXT_LINES;
-                before_start = next;
-                after_start = change.after.start - UNIFIED_CONTEXT_LINES;
-                next
-            }
-            Some(prev) => prev,
-            None => {
-                let next = change.before.start.saturating_sub(UNIFIED_CONTEXT_LINES);
-                before_start = next;
-                after_start = change.after.start.saturating_sub(UNIFIED_CONTEXT_LINES);
-                next
-            }
+impl TextHunkBuilder {
+    fn compute(old: &[u8], new: &[u8], algorithm: Algorithm) -> TextDiffResult {
+        let input = InternedInput::new(old, new);
+        let diff = Diff::compute(algorithm, &input);
+        let mut builder = Self {
+            before_total: input.before.len() as u32,
+            hunks: Vec::new(),
+            insertions: 0,
+            deletions: 0,
+            lhs: 0,
+            rhs: 0,
+            novel_lhs: Vec::new(),
+            novel_rhs: Vec::new(),
+            lines: Vec::new(),
         };
 
-        let lead = change.before.start - pos;
-        let del = change.before.end - change.before.start;
-        let add = change.after.end - change.after.start;
-        lines.resize(lines.len() + lead as usize, LineOp::Context);
-        lines.resize(lines.len() + del as usize, LineOp::Delete);
-        lines.resize(lines.len() + add as usize, LineOp::Add);
-        before_len += lead + del;
-        after_len += lead + add;
-        ctx_pos = Some(change.before.end);
+        let mut active = false;
+        for change in diff.hunks() {
+            if active && change.before.start - builder.lhs > 2 * UNIFIED_CONTEXT_LINES {
+                builder.flush();
+                active = false;
+            }
+            if !active {
+                let lead_ctx = change.before.start.min(UNIFIED_CONTEXT_LINES);
+                builder.lhs = change.before.start - lead_ctx;
+                builder.rhs = change.after.start - lead_ctx;
+                active = true;
+            }
+            builder.push_context(change.before.start - builder.lhs);
+            builder.push_deletes(change.before.end - change.before.start);
+            builder.push_adds(change.after.end - change.after.start);
+        }
+        if active {
+            builder.flush();
+        }
+
+        TextDiffResult {
+            hunks: builder.hunks,
+            insertions: builder.insertions,
+            deletions: builder.deletions,
+        }
     }
 
-    if let Some(pos) = ctx_pos {
-        flush(
-            &mut hunks,
-            &mut lines,
-            before_start,
-            &mut before_len,
-            after_start,
-            &mut after_len,
-            pos,
-        );
+    fn push_context(&mut self, count: u32) {
+        self.lines.reserve(count as usize);
+        for _ in 0..count {
+            self.lines.push(LinePairOut {
+                lhs: Some(self.lhs),
+                rhs: Some(self.rhs),
+            });
+            self.lhs += 1;
+            self.rhs += 1;
+        }
     }
 
-    hunks
+    fn push_deletes(&mut self, count: u32) {
+        self.novel_lhs.reserve(count as usize);
+        self.lines.reserve(count as usize);
+        for _ in 0..count {
+            self.novel_lhs.push(self.lhs);
+            self.lines.push(LinePairOut {
+                lhs: Some(self.lhs),
+                rhs: None,
+            });
+            self.lhs += 1;
+        }
+        self.deletions += i64::from(count);
+    }
+
+    fn push_adds(&mut self, count: u32) {
+        self.novel_rhs.reserve(count as usize);
+        self.lines.reserve(count as usize);
+        for _ in 0..count {
+            self.novel_rhs.push(self.rhs);
+            self.lines.push(LinePairOut {
+                lhs: None,
+                rhs: Some(self.rhs),
+            });
+            self.rhs += 1;
+        }
+        self.insertions += i64::from(count);
+    }
+
+    fn flush(&mut self) {
+        if self.lines.is_empty() {
+            return;
+        }
+        let trail = (self.lhs + UNIFIED_CONTEXT_LINES).min(self.before_total) - self.lhs;
+        self.push_context(trail);
+        self.hunks.push(DiffHunkOut {
+            novel_lhs: std::mem::take(&mut self.novel_lhs),
+            novel_rhs: std::mem::take(&mut self.novel_rhs),
+            lines: std::mem::take(&mut self.lines),
+        });
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -367,6 +189,124 @@ struct ChangedFile {
     path: RepoPath,
     old: Side,
     new: Side,
+}
+
+struct DiffAccumulator {
+    diffs: Vec<FileDiffOut>,
+    insertions: i64,
+    deletions: i64,
+}
+
+impl DiffAccumulator {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            diffs: Vec::with_capacity(cap),
+            insertions: 0,
+            deletions: 0,
+        }
+    }
+
+    fn push_from_blobs(
+        &mut self,
+        changed: &ChangedFile,
+        null: Oid,
+        blobs: &HashMap<Oid, Bytes>,
+    ) -> Result<(), ReadsError> {
+        let same_oid = matches!(
+            (changed.old, changed.new),
+            (Side::Present { oid: a, .. }, Side::Present { oid: b, .. }) if a == b
+        );
+        let (old_size, old_content) = side_content_from_map(changed.old, blobs)?;
+        let (new_size, new_content) = side_content_from_map(changed.new, blobs)?;
+
+        if is_binary(&old_content) || is_binary(&new_content) {
+            let (lhs_src, rhs_src) = build_diff_srcs(changed, null, old_size, new_size, true);
+            let has_byte_changes = (!same_oid).then_some(ByteChangesOut {
+                lhs: old_size,
+                rhs: new_size,
+            });
+            self.diffs.push(FileDiffOut {
+                lhs_src,
+                rhs_src,
+                hunks: Vec::new(),
+                has_byte_changes,
+                has_syntactic_changes: false,
+            });
+        } else {
+            let text = TextHunkBuilder::compute(&old_content, &new_content, Algorithm::Histogram);
+            self.insertions += text.insertions;
+            self.deletions += text.deletions;
+            let (lhs_src, rhs_src) = build_diff_srcs(changed, null, old_size, new_size, false);
+            self.diffs.push(FileDiffOut {
+                lhs_src,
+                rhs_src,
+                hunks: text.hunks,
+                has_byte_changes: None,
+                has_syntactic_changes: text.insertions > 0 || text.deletions > 0,
+            });
+        }
+
+        Ok(())
+    }
+
+    fn push_oversized(&mut self, changed: &ChangedFile, null: Oid, old_size: u64, new_size: u64) {
+        let (lhs_src, rhs_src) = build_diff_srcs(changed, null, old_size, new_size, true);
+        self.diffs.push(FileDiffOut {
+            lhs_src,
+            rhs_src,
+            hunks: Vec::new(),
+            has_byte_changes: Some(ByteChangesOut {
+                lhs: old_size,
+                rhs: new_size,
+            }),
+            has_syntactic_changes: false,
+        });
+    }
+
+    fn finish(self) -> DiffOut {
+        let files_changed = self.diffs.len() as i64;
+        DiffOut {
+            stats: Some(DiffStatOut {
+                insertions: self.insertions,
+                deletions: self.deletions,
+                files_changed,
+            }),
+            diffs: self.diffs,
+        }
+    }
+}
+
+fn build_diff_srcs(
+    changed: &ChangedFile,
+    null: Oid,
+    old_size: u64,
+    new_size: u64,
+    is_binary: bool,
+) -> (DiffSrcOut, DiffSrcOut) {
+    let lhs_path = match changed.status {
+        PatchStatus::Added => String::new(),
+        PatchStatus::Deleted | PatchStatus::Modified => changed.path.as_str().to_string(),
+    };
+    let rhs_path = match changed.status {
+        PatchStatus::Deleted => String::new(),
+        PatchStatus::Added | PatchStatus::Modified => changed.path.as_str().to_string(),
+    };
+    let lhs_src = DiffSrcOut {
+        path: lhs_path,
+        oid: changed.old.oid(null),
+        size: i64::try_from(old_size).unwrap_or(i64::MAX),
+        is_binary,
+        is_submodule: changed.old.kind() == Some(EntryKind::Commit),
+    };
+    let rhs_src = DiffSrcOut {
+        path: rhs_path,
+        oid: changed.new.oid(null),
+        size: i64::try_from(new_size).unwrap_or(i64::MAX),
+        is_binary,
+        is_submodule: changed.new.kind() == Some(EntryKind::Commit),
+    };
+
+    (lhs_src, rhs_src)
 }
 
 fn git_tree_entry_cmp(a: &TreeEntry, b: &TreeEntry) -> Ordering {
@@ -433,54 +373,6 @@ fn join_path(prefix: &str, name: &str) -> String {
     }
 }
 
-fn validate_blob_batch(
-    oids: &[Oid],
-    raw: &HashMap<Oid, (ObjectKind, Bytes)>,
-) -> Result<HashMap<Oid, Bytes>, ReadsError> {
-    let mut blobs = HashMap::with_capacity(oids.len());
-    for &oid in oids {
-        match raw.get(&oid) {
-            Some((ObjectKind::Blob, bytes)) => {
-                blobs.insert(oid, bytes.clone());
-            }
-            Some((actual, _)) => {
-                return Err(ReadsError::ObjectType {
-                    oid,
-                    expected: ObjectKind::Blob,
-                    actual: *actual,
-                });
-            }
-            None => return Err(ReadsError::ObjectNotFound(oid)),
-        }
-    }
-
-    Ok(blobs)
-}
-
-fn validate_blob_sizes(
-    oids: &[Oid],
-    headers: &HashMap<Oid, (ObjectKind, u64)>,
-) -> Result<HashMap<Oid, u64>, ReadsError> {
-    let mut sizes = HashMap::with_capacity(oids.len());
-    for &oid in oids {
-        match headers.get(&oid) {
-            Some(&(ObjectKind::Blob, size)) => {
-                sizes.insert(oid, size);
-            }
-            Some(&(actual, _)) => {
-                return Err(ReadsError::ObjectType {
-                    oid,
-                    expected: ObjectKind::Blob,
-                    actual,
-                });
-            }
-            None => return Err(ReadsError::ObjectNotFound(oid)),
-        }
-    }
-
-    Ok(sizes)
-}
-
 fn side_size_from_map(side: Side, sizes: &HashMap<Oid, u64>) -> Result<u64, ReadsError> {
     match side.blob_oid() {
         Some(oid) => sizes
@@ -509,54 +401,6 @@ fn side_content_from_map<'a>(
             let bytes = blobs.get(&oid).ok_or(ReadsError::ObjectNotFound(oid))?;
             Ok((bytes.len() as u64, Cow::Borrowed(bytes.as_ref())))
         }
-    }
-}
-
-fn build_file_patch_from_blobs(
-    changed: ChangedFile,
-    null: Oid,
-    blobs: &HashMap<Oid, Bytes>,
-) -> Result<FilePatch, ReadsError> {
-    let same_oid = matches!(
-        (changed.old, changed.new),
-        (Side::Present { oid: a, .. }, Side::Present { oid: b, .. }) if a == b
-    );
-    let (old_size, old_content) = side_content_from_map(changed.old, blobs)?;
-    let (new_size, new_content) = side_content_from_map(changed.new, blobs)?;
-    let body = build_patch_body(&old_content, &new_content, same_oid);
-
-    Ok(FilePatch {
-        status: changed.status,
-        path: changed.path,
-        old_oid: changed.old.oid(null),
-        new_oid: changed.new.oid(null),
-        old_kind: changed.old.kind(),
-        new_kind: changed.new.kind(),
-        old_size,
-        new_size,
-        body,
-    })
-}
-
-fn build_oversized_file_patch(
-    changed: ChangedFile,
-    null: Oid,
-    old_size: u64,
-    new_size: u64,
-) -> FilePatch {
-    FilePatch {
-        status: changed.status,
-        path: changed.path,
-        old_oid: changed.old.oid(null),
-        new_oid: changed.new.oid(null),
-        old_kind: changed.old.kind(),
-        new_kind: changed.new.kind(),
-        old_size,
-        new_size,
-        body: PatchBody::Binary(BinaryDiff::Omitted(BinarySizes {
-            old: old_size,
-            new: new_size,
-        })),
     }
 }
 
@@ -691,21 +535,6 @@ fn diff_tree_pair<'a>(
     batch
 }
 
-fn build_patch_body(old_content: &[u8], new_content: &[u8], same_oid: bool) -> PatchBody {
-    if is_binary(old_content) || is_binary(new_content) {
-        if same_oid {
-            PatchBody::Binary(BinaryDiff::Unchanged)
-        } else {
-            PatchBody::Binary(BinaryDiff::Omitted(BinarySizes {
-                old: old_content.len() as u64,
-                new: new_content.len() as u64,
-            }))
-        }
-    } else {
-        PatchBody::Text(text_hunks(old_content, new_content, Algorithm::Histogram))
-    }
-}
-
 impl GitReadEngine {
     /// Computes structured Tangled 1.0 diff between `base` and `head` revisions
     /// (`org.tangled.git.getDiff`).
@@ -727,66 +556,43 @@ impl GitReadEngine {
         let head = self
             .resolve_commit_with_refs(Some(&params.head), &snapshot)
             .await?;
-        let patches = self
-            .diff_commit_patches(Some(base), head, &params.paths)
-            .await?;
-
-        Ok(patches_to_diff_out(&patches))
-    }
-
-    /// Computes structured [`FilePatch`]es between an optional `base` commit
-    /// and `head` commit.
-    async fn diff_commit_patches(
-        &self,
-        base: Option<Oid>,
-        head: Oid,
-        paths: &[String],
-    ) -> Result<Vec<FilePatch>, ReadsError> {
+        let old_tree = self.commit_tree(base).await?;
         let new_tree = self.commit_tree(head).await?;
-        let old_tree = match base {
-            Some(base_commit) => Some(self.commit_tree(base_commit).await?),
-            None => None,
-        };
-        self.diff_trees(old_tree, new_tree, head.format(), paths)
+
+        self.diff_trees(old_tree, new_tree, head.format(), &params.paths)
             .await
     }
 
-    /// Computes structured [`FilePatch`]es directly between two Git trees
+    /// Computes structured [`DiffOut`] directly between two Git trees
     /// (supports both SHA-1 and SHA-256).
     async fn diff_trees(
         &self,
-        old_tree: Option<Oid>,
+        old_tree: Oid,
         new_tree: Oid,
         format: ObjectFormat,
         paths: &[String],
-    ) -> Result<Vec<FilePatch>, ReadsError> {
+    ) -> Result<DiffOut, ReadsError> {
         let filters = normalize_filters(paths);
         let changed = self
-            .collect_tree_changes(old_tree, Some(new_tree), &filters)
+            .collect_tree_changes(old_tree, new_tree, &filters)
             .await?;
         let null = format.null_oid();
         let cap = self.budgets.max_diff_blob_bytes;
-        let mut patches = Vec::with_capacity(changed.len());
+        let mut acc = DiffAccumulator::with_capacity(changed.len());
 
-        let mut iter = changed.into_iter();
-        loop {
-            let chunk: Vec<ChangedFile> = iter.by_ref().take(DIFF_BATCH_FILES).collect();
-            if chunk.is_empty() {
-                break;
-            }
-            self.build_chunk_patches(chunk, null, cap, &mut patches)
-                .await?;
+        for chunk in changed.chunks(DIFF_BATCH_FILES) {
+            self.emit_chunk_diffs(chunk, null, cap, &mut acc).await?;
         }
 
-        Ok(patches)
+        Ok(acc.finish())
     }
 
-    async fn build_chunk_patches(
+    async fn emit_chunk_diffs(
         &self,
-        chunk: Vec<ChangedFile>,
+        chunk: &[ChangedFile],
         null: Oid,
         cap: u64,
-        out: &mut Vec<FilePatch>,
+        acc: &mut DiffAccumulator,
     ) -> Result<(), ReadsError> {
         let blob_oids = dedup_oids(
             &chunk
@@ -799,7 +605,7 @@ impl GitReadEngine {
         if blob_oids.is_empty() {
             let empty = HashMap::new();
             for change in chunk {
-                out.push(build_file_patch_from_blobs(change, null, &empty)?);
+                acc.push_from_blobs(change, null, &empty)?;
             }
             return Ok(());
         }
@@ -808,13 +614,13 @@ impl GitReadEngine {
             Ok(raw) => {
                 let blobs = validate_blob_batch(&blob_oids, &raw)?;
                 for change in chunk {
-                    out.push(build_file_patch_from_blobs(change, null, &blobs)?);
+                    acc.push_from_blobs(change, null, &blobs)?;
                 }
 
                 Ok(())
             }
             Err(PortError::TooLarge { .. }) => {
-                self.build_chunk_patches_with_oversized(chunk, &blob_oids, null, cap, out)
+                self.emit_chunk_diffs_with_oversized(chunk, &blob_oids, null, cap, acc)
                     .await
             }
             Err(err) => Err(ReadsError::Port(err)),
@@ -824,21 +630,21 @@ impl GitReadEngine {
     /// Fallback when at least one blob in `chunk` exceeds `cap`: inspects
     /// headers once so oversized files are omitted cleanly and only in-budget
     /// file pairs are read.
-    async fn build_chunk_patches_with_oversized(
+    async fn emit_chunk_diffs_with_oversized(
         &self,
-        chunk: Vec<ChangedFile>,
+        chunk: &[ChangedFile],
         blob_oids: &[Oid],
         null: Oid,
         cap: u64,
-        out: &mut Vec<FilePatch>,
+        acc: &mut DiffAccumulator,
     ) -> Result<(), ReadsError> {
-        enum SizedChange {
+        enum SizedChange<'a> {
             Oversized {
-                change: ChangedFile,
+                change: &'a ChangedFile,
                 old_size: u64,
                 new_size: u64,
             },
-            InBudget(ChangedFile),
+            InBudget(&'a ChangedFile),
         }
 
         let headers = self.objects.headers(blob_oids).await?;
@@ -880,9 +686,9 @@ impl GitReadEngine {
                     change,
                     old_size,
                     new_size,
-                } => out.push(build_oversized_file_patch(change, null, old_size, new_size)),
+                } => acc.push_oversized(change, null, old_size, new_size),
                 SizedChange::InBudget(change) => {
-                    out.push(build_file_patch_from_blobs(change, null, &blobs)?);
+                    acc.push_from_blobs(change, null, &blobs)?;
                 }
             }
         }
@@ -905,18 +711,23 @@ impl GitReadEngine {
 
     async fn collect_tree_changes(
         &self,
-        old_root: Option<Oid>,
-        new_root: Option<Oid>,
+        old_root: Oid,
+        new_root: Oid,
         filters: &[String],
     ) -> Result<Vec<ChangedFile>, ReadsError> {
+        if old_root == new_root {
+            return Ok(Vec::new());
+        }
+
         let mut tree_cache = TreeCache::new(self.budgets.max_object_cache_entries);
-        let initial_oids: Vec<Oid> = [old_root, new_root].into_iter().flatten().collect();
-        tree_cache.preload(self, &initial_oids, None).await?;
+        tree_cache
+            .preload(self, &[old_root, new_root], None)
+            .await?;
 
         let mut stack = vec![DiffWorkItem::Subtree {
             prefix: String::new(),
-            old_tree: old_root,
-            new_tree: new_root,
+            old_tree: Some(old_root),
+            new_tree: Some(new_root),
             depth: 0,
         }];
         let mut results = Vec::new();

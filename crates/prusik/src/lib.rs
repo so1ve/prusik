@@ -34,11 +34,12 @@ pub use self::compute::{
 };
 pub use self::http::{
     DEFAULT_COMPACTION_SWEEP_INTERVAL, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_CONCURRENT_REQUESTS,
-    DEFAULT_REQUEST_TIMEOUT, DEFAULT_XRPC_MAX_BODY_BYTES, NativeKnot, SqliteFirehoseHub, router,
-    serve,
+    DEFAULT_REQUEST_TIMEOUT, DEFAULT_XRPC_MAX_BODY_BYTES, MaintenanceSweepSummary, NativeKnot,
+    SqliteFirehoseHub, router, serve,
 };
 pub use self::http_proxy::serve_http_proxy;
 pub use self::runtime::{HttpLimits, OsEntropy, ReqwestHttpClient, SystemClock};
 pub use self::storage::{
-    DEFAULT_MAX_OPEN_REPOS, ObjectStoreAdapter, S3Config, SqliteRegistryStore, SqliteRepoMetaStore,
+    DEFAULT_MAX_OPEN_REPOS, ObjectStoreAdapter, S3Config, SqliteRegistryStore,
+    SqliteRegistryTransport, SqliteRepoMetaStore, SqliteRepoTransport,
 };

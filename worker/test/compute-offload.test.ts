@@ -1,7 +1,7 @@
 import { SELF, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES, buildKnotConfig } from "../src/config.js";
+import { DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES, buildKnotConfigJson } from "../src/config.js";
 import { ComputeContainer } from "../src/do/compute-container.js";
 import { commitPushWithBucket, type RepoDO } from "../src/do/repo/index.js";
 import { stageGitSnapshot } from "../src/do/repo/snapshot.js";
@@ -14,7 +14,7 @@ import {
   mapComputeHttpStatus,
   type StreamingReceivePackPlanDto,
 } from "../src/runtime/offload.js";
-import { runRepoCompaction } from "../src/runtime/wasm.js";
+import { runRepoMaintenanceTick } from "../src/runtime/wasm.js";
 import {
   PKT_FLUSH,
   TEST_BASE,
@@ -772,17 +772,15 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
 
     const seeded = await seedRepoWithBasePack(alice, "offload-compact-repo");
     const offloadEnv = makeOffloadEnv();
-    const compactSummary = await runRepoCompaction(
+    const stub = env.REPO_DO.getByName(seeded.repoDid);
+    expectOk(await stub.rpc("scheduleCompaction", JSON.stringify({ delay_secs: 0 })));
+    const tickOutcome = await runRepoMaintenanceTick(
       seeded.repoDid,
-      JSON.stringify(buildKnotConfig(offloadEnv)),
+      buildKnotConfigJson(offloadEnv),
       offloadEnv.PRUSIK_SIGNING_KEY_HEX!,
       createHostBridge(offloadEnv),
     );
-    expect(compactSummary).toMatchObject({
-      new_pack_id: "l1-offload-1",
-      packs_retired: 1,
-      objects_pruned: 1,
-    });
+    expect(tickOutcome.compaction_ran).toBe(true);
     expect(compactCalls).toHaveLength(1);
     expect(compactCalls[0]?.auth).toBe(`Bearer ${OFFLOAD_SECRET}`);
     expect((capturedCompactSnapshot as TestRepoGitSnapshot | null)?.refs["refs/tngl/keep/pr-offload"]).toBe(
@@ -790,7 +788,6 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     );
     expect(await env.OBJECTS.head(capturedCompactSnapshotKey!)).toBeNull();
 
-    const stub = env.REPO_DO.getByName(seeded.repoDid);
     const packsAfter = expectOk<PackMetaDto[]>(await stub.rpc("listPacks", "{}"));
     expect(
       packsAfter.filter((p) => p.state === "Active" && p.level === 1).map((p) => p.pack_id),
@@ -1057,7 +1054,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
       snapshotKey: string;
       snapshotExisted: boolean;
     }[] = [];
-    let uploadPackMode: "ok" | "413" | "404" | "409" | "timeout_body" = "ok";
+    let uploadPackMode: "ok" | "413" | "404" | "409" | "422" | "401" | "400_plain" | "timeout_body" = "ok";
     let archiveMode: "ok" | "413_archive_too_large" = "ok";
 
     const fakeUploadPackReply = concatBytes(
@@ -1103,6 +1100,15 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
             }
             if (uploadPackMode === "409") {
               return Response.json({ error: "Conflict", message: "concurrent write" }, { status: 409 });
+            }
+            if (uploadPackMode === "422") {
+              return Response.json({ error: "UnprocessableWant", message: "invalid shallow request" }, { status: 422 });
+            }
+            if (uploadPackMode === "401") {
+              return Response.json({ error: "AuthenticationRequired", message: "bad internal secret" }, { status: 401 });
+            }
+            if (uploadPackMode === "400_plain") {
+              return new Response("malformed gateway response", { status: 400 });
             }
             if (uploadPackMode === "timeout_body") {
               return failingStreamResponse(
@@ -1218,11 +1224,14 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     expect(new Uint8Array(await gitArchResp.arrayBuffer())).toEqual(fakeGitArchiveReply);
     expect(archiveCalls.at(-1)?.body.mode).toBe("git_upload_archive");
 
-    // 4. Upstream 413/404/409 and mid-body TimeoutError (504)
+    // 4. Direct 4xx WireError passthrough (413/404/409/422), internal 401 -> 503, non-JSON 400 -> 502, and mid-body TimeoutError (504)
     for (const [mode, expectedStatus, expectedError] of [
       ["413", 413, "RequestTooLarge"],
       ["404", 404, "NotFound"],
       ["409", 409, "Conflict"],
+      ["422", 422, "UnprocessableWant"],
+      ["401", 503, "UpstreamUnavailable"],
+      ["400_plain", 502, "UpstreamFailure"],
       ["timeout_body", 504, "UpstreamUnavailable"],
     ] as const) {
       uploadPackMode = mode;
@@ -1232,7 +1241,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     }
 
     const allCalls = [...uploadPackCalls, ...archiveCalls];
-    expect(allCalls).toHaveLength(10);
+    expect(allCalls).toHaveLength(13);
     for (const call of allCalls) {
       expect(call.snapshotExisted, call.snapshotKey).toBe(true);
       expect(await env.OBJECTS.head(call.snapshotKey), call.snapshotKey).toBeNull();
@@ -1785,7 +1794,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     await runInDurableObject(stub, async (_instance, state) => {
       let gen = 0;
       let reads = 0;
-      await stageGitSnapshot(state.storage, createSqlHost(state.storage), env.OBJECTS, retrySnapKey, true, () => {
+      await stageGitSnapshot(createSqlHost(state.storage), env.OBJECTS, retrySnapKey, true, () => {
         reads++;
         if (reads === 3 && gen === 0) {
           state.storage.sql.exec(
@@ -1809,7 +1818,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
       let gen = 0;
       let reads = 0;
       try {
-        await stageGitSnapshot(state.storage, createSqlHost(state.storage), env.OBJECTS, conflictSnapKey, true, () => {
+        await stageGitSnapshot(createSqlHost(state.storage), env.OBJECTS, conflictSnapKey, true, () => {
           reads++;
           if (reads === 3 || reads === 6) gen += 1;
           return gen;
@@ -1927,20 +1936,22 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     const repoDid = initial.repoDid;
     const stub = env.REPO_DO.getByName(repoDid);
 
-    const compactSummary = await runRepoCompaction(
+    expectOk(await stub.rpc("scheduleCompaction", JSON.stringify({ delay_secs: 0 })));
+    const tickOutcome = await runRepoMaintenanceTick(
       repoDid,
-      JSON.stringify(buildKnotConfig(env)),
+      buildKnotConfigJson(env),
       env.PRUSIK_SIGNING_KEY_HEX!,
       createHostBridge(env),
     );
-    expect(compactSummary.bytes_written).toBeGreaterThan(65_515);
+    expect(tickOutcome.compaction_ran).toBe(true);
 
     const activeCleanPacks = expectOk<PackMetaDto[]>(await stub.rpc("listPackHeaders", "{}")).filter((p) => p.state === "Active");
     expect(activeCleanPacks).toHaveLength(1);
     expect(activeCleanPacks[0]!.clean).toBe(true);
+    expect(activeCleanPacks[0]!.byte_size).toBeGreaterThan(65_515);
 
     const rawCleanPack = new Uint8Array(
-      await (await env.OBJECTS.get(`packs/${repoDid}/${compactSummary.new_pack_id!}.pack`))!.arrayBuffer(),
+      await (await env.OBJECTS.get(`packs/${repoDid}/${activeCleanPacks[0]!.pack_id}.pack`))!.arrayBuffer(),
     );
     expect(readPackHeader(rawCleanPack)).toEqual({ magic: "PACK", version: 2, count: 4 });
 

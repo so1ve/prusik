@@ -29,22 +29,12 @@ impl WasmHttpRequest {
     pub fn into_core_request(self, body: Vec<u8>) -> Result<CoreRequest, String> {
         let method = Method::from_str(&self.method)
             .map_err(|err| format!("invalid HTTP method {:?}: {err}", self.method))?;
-        let mut headers = HeaderMap::with_capacity(self.headers.len());
-        for (name, value) in self.headers {
-            let Ok(hname) = HeaderName::from_bytes(name.as_bytes()) else {
-                continue;
-            };
-            let Ok(hval) = HeaderValue::from_str(&value) else {
-                continue;
-            };
-            headers.append(hname, hval);
-        }
 
         Ok(CoreRequest {
             method,
             path: self.path,
             query: self.query,
-            headers,
+            headers: header_map_from_pairs(self.headers),
             body: Bytes::from(body),
         })
     }
@@ -61,19 +51,9 @@ pub struct R2StreamSpec {
     pub length: Option<u64>,
 }
 
-/// Serializes an [`http::HeaderMap`] into JSON `[[name, value], ...]`.
-pub fn serialize_headers_json(headers: &HeaderMap) -> Result<String, String> {
-    let pairs: Vec<(&str, String)> = headers
-        .iter()
-        .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str(), s.to_owned())))
-        .collect();
-    serde_json::to_string(&pairs).map_err(|err| format!("failed to serialize headers: {err}"))
-}
-
-/// Parses JSON `[[name, value], ...]` into an [`http::HeaderMap`].
-pub fn deserialize_headers_json(raw: &str) -> Result<HeaderMap, PortError> {
-    let pairs: Vec<(String, String)> = serde_json::from_str(raw)
-        .map_err(|err| PortError::Corrupt(format!("invalid headersJson: {err}")))?;
+/// Converts `(name, value)` pairs into an [`http::HeaderMap`], skipping invalid
+/// header names or values.
+pub fn header_map_from_pairs(pairs: Vec<(String, String)>) -> HeaderMap {
     let mut headers = HeaderMap::with_capacity(pairs.len());
     for (name, value) in pairs {
         let Ok(hname) = HeaderName::from_bytes(name.as_bytes()) else {
@@ -85,7 +65,34 @@ pub fn deserialize_headers_json(raw: &str) -> Result<HeaderMap, PortError> {
         headers.append(hname, hval);
     }
 
-    Ok(headers)
+    headers
+}
+
+/// Converts an [`http::HeaderMap`] into UTF-8 `(name, value)` pairs.
+pub fn header_map_to_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter_map(|(k, v)| {
+            v.to_str()
+                .ok()
+                .map(|s| (k.as_str().to_owned(), s.to_owned()))
+        })
+        .collect()
+}
+
+/// Serializes an [`http::HeaderMap`] into JSON `[[name, value], ...]`.
+pub fn serialize_headers_json(headers: &HeaderMap) -> Result<String, String> {
+    let pairs = header_map_to_pairs(headers);
+
+    serde_json::to_string(&pairs).map_err(|err| format!("failed to serialize headers: {err}"))
+}
+
+/// Parses JSON `[[name, value], ...]` into an [`http::HeaderMap`].
+pub fn deserialize_headers_json(raw: &str) -> Result<HeaderMap, PortError> {
+    let pairs: Vec<(String, String)> = serde_json::from_str(raw)
+        .map_err(|err| PortError::Corrupt(format!("invalid headersJson: {err}")))?;
+
+    Ok(header_map_from_pairs(pairs))
 }
 
 /// Outbound HTTP request descriptor passed to `HostBridge::http_fetch`.

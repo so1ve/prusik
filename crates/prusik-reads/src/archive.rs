@@ -7,21 +7,62 @@ use bytes::Bytes;
 use chrono::{DateTime, Datelike, Timelike};
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use prusik_ports::PortError;
-use prusik_types::{ObjectFormat, ObjectKind, Oid};
+use prusik_ports::{ObjectHeader, PortError};
+use prusik_types::{ObjectFormat, Oid};
 use zip::write::SimpleFileOptions;
 
-use crate::error::ReadsError;
-use crate::objects::{EntryKind, MAX_TREE_DEPTH, TreeEntry};
-use crate::wire::{
-    ArchiveData, ArchiveFormat, ArchivePrefix, GetArchiveParams, archive_etag, content_disposition,
+use crate::GitReadEngine;
+use crate::cache::{
+    TreeCache, dedup_oids, next_bounded_batch, validate_blob_batch, validate_blob_size,
 };
-use crate::{GitReadEngine, TreeCache, dedup_oids};
+use crate::error::ReadsError;
+use crate::http_util::{archive_etag, content_disposition};
+use crate::objects::{EntryKind, MAX_TREE_DEPTH, TreeEntry};
+use crate::wire::{ArchiveData, ArchiveFormat, ArchivePrefix, GetArchiveParams};
 
 const TAR_BLOCK: u64 = 512;
 const ARCHIVE_TREE_BATCH: usize = 64;
 const ARCHIVE_BLOB_BATCH_COUNT: usize = 64;
 const ARCHIVE_BLOB_BATCH_BYTES: u64 = 4 * 1024 * 1024;
+
+struct OverflowGuard {
+    flag: Arc<AtomicBool>,
+    limit: u64,
+}
+
+impl OverflowGuard {
+    fn is_overflowed(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    fn check(&self) -> Result<(), ReadsError> {
+        if self.is_overflowed() {
+            Err(ReadsError::ArchiveTooLarge { limit: self.limit })
+        } else {
+            Ok(())
+        }
+    }
+
+    fn map_io(&self, err: &std::io::Error) -> ReadsError {
+        if self.is_overflowed() {
+            ReadsError::ArchiveTooLarge { limit: self.limit }
+        } else {
+            ReadsError::ArchiveError(err.to_string())
+        }
+    }
+
+    fn map_zip(&self, err: zip::result::ZipError) -> ReadsError {
+        if self.is_overflowed() {
+            return ReadsError::ArchiveTooLarge { limit: self.limit };
+        }
+        match err {
+            zip::result::ZipError::Io(io_err) if io_err.kind() == std::io::ErrorKind::WriteZero => {
+                ReadsError::ArchiveTooLarge { limit: self.limit }
+            }
+            other => ReadsError::ArchiveError(other.to_string()),
+        }
+    }
+}
 
 /// In-memory `Write + Seek` sink that aborts immediately if output exceeds
 /// `limit` bytes.
@@ -32,15 +73,19 @@ struct BoundedCursor {
 }
 
 impl BoundedCursor {
-    fn new(limit: u64) -> (Self, Arc<AtomicBool>) {
+    fn new(limit: u64) -> (Self, OverflowGuard) {
         let overflowed = Arc::new(AtomicBool::new(false));
+        let guard = OverflowGuard {
+            flag: Arc::clone(&overflowed),
+            limit,
+        };
         let cursor = Self {
             inner: Cursor::new(Vec::new()),
             limit,
-            overflowed: Arc::clone(&overflowed),
+            overflowed,
         };
 
-        (cursor, overflowed)
+        (cursor, guard)
     }
 
     fn finish(self) -> Result<Vec<u8>, ReadsError> {
@@ -73,6 +118,37 @@ impl Write for BoundedCursor {
 impl Seek for BoundedCursor {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
         self.inner.seek(pos)
+    }
+}
+
+enum TarSink {
+    Plain(BoundedCursor),
+    Gzip(Box<GzEncoder<BoundedCursor>>),
+}
+
+impl Write for TarSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(cursor) => cursor.write(buf),
+            Self::Gzip(encoder) => encoder.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(cursor) => cursor.flush(),
+            Self::Gzip(encoder) => encoder.flush(),
+        }
+    }
+}
+
+impl TarSink {
+    fn finish(self, guard: &OverflowGuard) -> Result<Vec<u8>, ReadsError> {
+        let cursor = match self {
+            Self::Plain(cursor) => cursor,
+            Self::Gzip(encoder) => (*encoder).finish().map_err(|err| guard.map_io(&err))?,
+        };
+        cursor.finish()
     }
 }
 
@@ -128,7 +204,7 @@ impl ArchiveWalkState {
         dir: &str,
         depth: usize,
         entry: &TreeEntry,
-        headers: &HashMap<Oid, (ObjectKind, u64)>,
+        headers: &HashMap<Oid, ObjectHeader>,
         expanded: &mut ExpandedArchiveTree,
     ) -> Result<(), ReadsError> {
         let full_path = format!("{dir}/{}", entry.name);
@@ -164,7 +240,7 @@ impl ArchiveWalkState {
                 }));
             }
             EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => {
-                let size = validated_blob_size(headers, entry.oid)?;
+                let size = validate_blob_size(headers, entry.oid)?;
                 let padded = size
                     .checked_next_multiple_of(TAR_BLOCK)
                     .ok_or(ReadsError::ArchiveTooLarge { limit: self.limit })?;
@@ -180,43 +256,6 @@ impl ArchiveWalkState {
 
         Ok(())
     }
-}
-
-fn validated_blob_size(
-    headers: &HashMap<Oid, (ObjectKind, u64)>,
-    oid: Oid,
-) -> Result<u64, ReadsError> {
-    match headers.get(&oid) {
-        Some(&(ObjectKind::Blob, size)) => Ok(size),
-        Some(&(actual, _)) => Err(ReadsError::ObjectType {
-            oid,
-            expected: ObjectKind::Blob,
-            actual,
-        }),
-        None => Err(ReadsError::ObjectNotFound(oid)),
-    }
-}
-
-fn next_archive_batch(entries: &[ArchiveEntry]) -> &[ArchiveEntry] {
-    let mut blobs = 0usize;
-    let mut bytes = 0u64;
-    let mut end = 0usize;
-    while end < entries.len() {
-        let entry = &entries[end];
-        if entry.kind.is_blob_or_link() {
-            if blobs > 0
-                && (blobs >= ARCHIVE_BLOB_BATCH_COUNT
-                    || bytes.saturating_add(entry.size) > ARCHIVE_BLOB_BATCH_BYTES)
-            {
-                break;
-            }
-            blobs += 1;
-            bytes = bytes.saturating_add(entry.size);
-        }
-        end += 1;
-    }
-
-    &entries[..end]
 }
 
 fn zip_datetime(unix_secs: i64) -> zip::DateTime {
@@ -236,12 +275,59 @@ fn zip_datetime(unix_secs: i64) -> zip::DateTime {
     .unwrap_or_default()
 }
 
-fn map_archive_io(err: &std::io::Error, overflowed: bool, limit: u64) -> ReadsError {
-    if overflowed {
-        ReadsError::ArchiveTooLarge { limit }
-    } else {
-        ReadsError::ArchiveError(err.to_string())
+fn write_tar_entry(
+    builder: &mut tar::Builder<TarSink>,
+    entry: LoadedArchiveEntry<'_>,
+    mtime: u64,
+) -> Result<(), ReadsError> {
+    let mut header = tar::Header::new_gnu();
+    header.set_mtime(mtime);
+    header.set_uid(0);
+    header.set_gid(0);
+    match entry {
+        LoadedArchiveEntry::Dir(path) => {
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_mode(0o755);
+            header.set_size(0);
+            builder
+                .append_data(&mut header, format!("{path}/"), &[][..])
+                .map_err(|err| ReadsError::ArchiveError(err.to_string()))
+        }
+        LoadedArchiveEntry::File {
+            path,
+            executable,
+            bytes,
+        } => {
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_mode(if executable { 0o755 } else { 0o644 });
+            header.set_size(bytes.len() as u64);
+            builder
+                .append_data(&mut header, path, &bytes[..])
+                .map_err(|err| ReadsError::ArchiveError(err.to_string()))
+        }
+        LoadedArchiveEntry::Link { path, bytes } => {
+            let target = String::from_utf8_lossy(&bytes);
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_mode(0o777);
+            header.set_size(0);
+            builder
+                .append_link(&mut header, path, target.as_ref())
+                .map_err(|err| ReadsError::ArchiveError(err.to_string()))
+        }
     }
+}
+
+fn write_zip_file<W: Write + Seek>(
+    writer: &mut zip::ZipWriter<W>,
+    path: &str,
+    bytes: &[u8],
+    opts: SimpleFileOptions,
+    guard: &OverflowGuard,
+) -> Result<(), ReadsError> {
+    writer
+        .start_file(path, opts)
+        .map_err(|err| guard.map_zip(err))?;
+    writer.write_all(bytes).map_err(|err| guard.map_io(&err))
 }
 
 impl GitReadEngine {
@@ -271,13 +357,15 @@ impl GitReadEngine {
             .await?;
 
         let raw_bytes = match params.format {
-            ArchiveFormat::TarGz => {
-                self.build_tar_gz(&entries, prefix.as_str(), modified_secs, limit)
-                    .await?
-            }
-            ArchiveFormat::Tar => {
-                self.build_tar(&entries, prefix.as_str(), modified_secs, limit)
-                    .await?
+            ArchiveFormat::TarGz | ArchiveFormat::Tar => {
+                self.build_tar(
+                    &entries,
+                    prefix.as_str(),
+                    modified_secs,
+                    limit,
+                    params.format == ArchiveFormat::TarGz,
+                )
+                .await?
             }
             ArchiveFormat::Zip => {
                 self.build_zip(&entries, prefix.as_str(), modified_secs, limit)
@@ -393,8 +481,9 @@ impl GitReadEngine {
                 .map(|e| e.oid)
                 .collect::<Vec<_>>(),
         );
-        let mut blobs = HashMap::with_capacity(unique.len());
-        if !unique.is_empty() {
+        let blobs = if unique.is_empty() {
+            HashMap::new()
+        } else {
             let raw = match self.objects.read_batch(&unique, limit).await {
                 Ok(map) => map,
                 Err(PortError::TooLarge { .. }) => {
@@ -402,47 +491,29 @@ impl GitReadEngine {
                 }
                 Err(err) => return Err(ReadsError::Port(err)),
             };
-            for oid in unique {
-                match raw.get(&oid) {
-                    Some((ObjectKind::Blob, bytes)) => {
-                        blobs.insert(oid, bytes.clone());
-                    }
-                    Some((actual, _)) => {
-                        return Err(ReadsError::ObjectType {
-                            oid,
-                            expected: ObjectKind::Blob,
-                            actual: *actual,
-                        });
-                    }
-                    None => return Err(ReadsError::ObjectNotFound(oid)),
-                }
-            }
-        }
+            validate_blob_batch(&unique, &raw)?
+        };
 
         let mut loaded = Vec::with_capacity(batch.len());
         for entry in batch {
-            let item = match entry.kind {
-                EntryKind::Tree | EntryKind::Commit => LoadedArchiveEntry::Dir(&entry.path),
-                EntryKind::Blob | EntryKind::BlobExecutable => {
-                    let bytes = blobs
-                        .get(&entry.oid)
-                        .ok_or(ReadsError::ObjectNotFound(entry.oid))?
-                        .clone();
-                    LoadedArchiveEntry::File {
+            let item = if matches!(entry.kind, EntryKind::Tree | EntryKind::Commit) {
+                LoadedArchiveEntry::Dir(&entry.path)
+            } else {
+                let bytes = blobs
+                    .get(&entry.oid)
+                    .ok_or(ReadsError::ObjectNotFound(entry.oid))?
+                    .clone();
+                match entry.kind {
+                    EntryKind::Link => LoadedArchiveEntry::Link {
+                        path: &entry.path,
+                        bytes,
+                    },
+                    EntryKind::Blob | EntryKind::BlobExecutable => LoadedArchiveEntry::File {
                         path: &entry.path,
                         executable: entry.kind == EntryKind::BlobExecutable,
                         bytes,
-                    }
-                }
-                EntryKind::Link => {
-                    let bytes = blobs
-                        .get(&entry.oid)
-                        .ok_or(ReadsError::ObjectNotFound(entry.oid))?
-                        .clone();
-                    LoadedArchiveEntry::Link {
-                        path: &entry.path,
-                        bytes,
-                    }
+                    },
+                    EntryKind::Tree | EntryKind::Commit => unreachable!(),
                 }
             };
             loaded.push(item);
@@ -451,68 +522,23 @@ impl GitReadEngine {
         Ok(loaded)
     }
 
-    async fn write_tar_entries<W: Write>(
+    async fn drive_archive_batches(
         &self,
-        builder: &mut tar::Builder<W>,
         entries: &[ArchiveEntry],
-        prefix: &str,
-        modified_secs: i64,
         limit: u64,
+        mut emit: impl FnMut(LoadedArchiveEntry<'_>) -> Result<(), ReadsError>,
     ) -> Result<(), ReadsError> {
-        let mtime = modified_secs.max(0) as u64;
-
-        let mut root_header = tar::Header::new_gnu();
-        root_header.set_entry_type(tar::EntryType::Directory);
-        root_header.set_mode(0o755);
-        root_header.set_size(0);
-        root_header.set_mtime(mtime);
-        root_header.set_uid(0);
-        root_header.set_gid(0);
-        builder
-            .append_data(&mut root_header, format!("{prefix}/"), &[][..])
-            .map_err(|err| ReadsError::ArchiveError(err.to_string()))?;
-
         let mut rest = entries;
         while !rest.is_empty() {
-            let batch = next_archive_batch(rest);
+            let batch = next_bounded_batch(
+                rest,
+                ARCHIVE_BLOB_BATCH_COUNT,
+                ARCHIVE_BLOB_BATCH_BYTES,
+                |entry| entry.kind.is_blob_or_link().then_some(entry.size),
+            );
             rest = &rest[batch.len()..];
-
             for entry in self.load_archive_batch(batch, limit).await? {
-                let mut header = tar::Header::new_gnu();
-                header.set_mtime(mtime);
-                header.set_uid(0);
-                header.set_gid(0);
-                match entry {
-                    LoadedArchiveEntry::Dir(path) => {
-                        header.set_entry_type(tar::EntryType::Directory);
-                        header.set_mode(0o755);
-                        header.set_size(0);
-                        builder
-                            .append_data(&mut header, format!("{path}/"), &[][..])
-                            .map_err(|err| ReadsError::ArchiveError(err.to_string()))?;
-                    }
-                    LoadedArchiveEntry::File {
-                        path,
-                        executable,
-                        bytes,
-                    } => {
-                        header.set_entry_type(tar::EntryType::Regular);
-                        header.set_mode(if executable { 0o755 } else { 0o644 });
-                        header.set_size(bytes.len() as u64);
-                        builder
-                            .append_data(&mut header, path, &bytes[..])
-                            .map_err(|err| ReadsError::ArchiveError(err.to_string()))?;
-                    }
-                    LoadedArchiveEntry::Link { path, bytes } => {
-                        let target = String::from_utf8_lossy(&bytes);
-                        header.set_entry_type(tar::EntryType::Symlink);
-                        header.set_mode(0o777);
-                        header.set_size(0);
-                        builder
-                            .append_link(&mut header, path, target.as_ref())
-                            .map_err(|err| ReadsError::ArchiveError(err.to_string()))?;
-                    }
-                }
+                emit(entry)?;
             }
         }
 
@@ -525,48 +551,31 @@ impl GitReadEngine {
         prefix: &str,
         modified_secs: i64,
         limit: u64,
+        gzip: bool,
     ) -> Result<Vec<u8>, ReadsError> {
-        let (sink, overflowed) = BoundedCursor::new(limit);
+        let mtime = modified_secs.max(0) as u64;
+        let (cursor, guard) = BoundedCursor::new(limit);
+        let sink = if gzip {
+            TarSink::Gzip(Box::new(GzEncoder::new(cursor, Compression::default())))
+        } else {
+            TarSink::Plain(cursor)
+        };
         let mut builder = tar::Builder::new(sink);
-        let write_res = self
-            .write_tar_entries(&mut builder, entries, prefix, modified_secs, limit)
-            .await;
-        if overflowed.load(Ordering::SeqCst) {
-            return Err(ReadsError::ArchiveTooLarge { limit });
+
+        let write_res = async {
+            write_tar_entry(&mut builder, LoadedArchiveEntry::Dir(prefix), mtime)?;
+            self.drive_archive_batches(entries, limit, |entry| {
+                write_tar_entry(&mut builder, entry, mtime)
+            })
+            .await
         }
+        .await;
+        guard.check()?;
         write_res?;
-        let sink = builder
-            .into_inner()
-            .map_err(|io_err| map_archive_io(&io_err, overflowed.load(Ordering::SeqCst), limit))?;
 
-        sink.finish()
-    }
+        let sink = builder.into_inner().map_err(|err| guard.map_io(&err))?;
 
-    async fn build_tar_gz(
-        &self,
-        entries: &[ArchiveEntry],
-        prefix: &str,
-        modified_secs: i64,
-        limit: u64,
-    ) -> Result<Vec<u8>, ReadsError> {
-        let (sink, overflowed) = BoundedCursor::new(limit);
-        let encoder = GzEncoder::new(sink, Compression::default());
-        let mut builder = tar::Builder::new(encoder);
-        let write_res = self
-            .write_tar_entries(&mut builder, entries, prefix, modified_secs, limit)
-            .await;
-        if overflowed.load(Ordering::SeqCst) {
-            return Err(ReadsError::ArchiveTooLarge { limit });
-        }
-        write_res?;
-        let encoder = builder
-            .into_inner()
-            .map_err(|io_err| map_archive_io(&io_err, overflowed.load(Ordering::SeqCst), limit))?;
-        let sink = encoder
-            .finish()
-            .map_err(|io_err| map_archive_io(&io_err, overflowed.load(Ordering::SeqCst), limit))?;
-
-        sink.finish()
+        sink.finish(&guard)
     }
 
     async fn build_zip(
@@ -582,92 +591,43 @@ impl GitReadEngine {
             .last_modified_time(dt);
         let dir_opts = base_opts.unix_permissions(0o040755);
 
-        let (sink, overflowed) = BoundedCursor::new(limit);
+        let (sink, guard) = BoundedCursor::new(limit);
         let mut writer = zip::ZipWriter::new(sink);
 
-        if let Err(err) = writer.add_directory(format!("{prefix}/"), dir_opts) {
-            return Err(map_zip_err(err, overflowed.load(Ordering::SeqCst), limit));
-        }
+        writer
+            .add_directory(format!("{prefix}/"), dir_opts)
+            .map_err(|err| guard.map_zip(err))?;
 
-        let mut rest = entries;
-        while !rest.is_empty() {
-            let batch = next_archive_batch(rest);
-            rest = &rest[batch.len()..];
-
-            for entry in self.load_archive_batch(batch, limit).await? {
-                match entry {
-                    LoadedArchiveEntry::Dir(path) => {
-                        if let Err(err) = writer.add_directory(format!("{path}/"), dir_opts) {
-                            return Err(map_zip_err(err, overflowed.load(Ordering::SeqCst), limit));
-                        }
-                    }
-                    LoadedArchiveEntry::File {
-                        path,
-                        executable,
-                        bytes,
-                    } => {
-                        let mode = if executable { 0o100755 } else { 0o100644 };
-                        write_zip_file(
-                            &mut writer,
-                            path,
-                            &bytes,
-                            base_opts.unix_permissions(mode),
-                            &overflowed,
-                            limit,
-                        )?;
-                    }
-                    LoadedArchiveEntry::Link { path, bytes } => {
-                        write_zip_file(
-                            &mut writer,
-                            path,
-                            &bytes,
-                            base_opts.unix_permissions(0o120777),
-                            &overflowed,
-                            limit,
-                        )?;
-                    }
-                }
+        self.drive_archive_batches(entries, limit, |entry| match entry {
+            LoadedArchiveEntry::Dir(path) => writer
+                .add_directory(format!("{path}/"), dir_opts)
+                .map_err(|err| guard.map_zip(err)),
+            LoadedArchiveEntry::File {
+                path,
+                executable,
+                bytes,
+            } => {
+                let mode = if executable { 0o100755 } else { 0o100644 };
+                write_zip_file(
+                    &mut writer,
+                    path,
+                    &bytes,
+                    base_opts.unix_permissions(mode),
+                    &guard,
+                )
             }
-        }
+            LoadedArchiveEntry::Link { path, bytes } => write_zip_file(
+                &mut writer,
+                path,
+                &bytes,
+                base_opts.unix_permissions(0o120777),
+                &guard,
+            ),
+        })
+        .await?;
 
-        let sink = writer
-            .finish()
-            .map_err(|err| map_zip_err(err, overflowed.load(Ordering::SeqCst), limit))?;
+        let sink = writer.finish().map_err(|err| guard.map_zip(err))?;
 
         sink.finish()
-    }
-}
-
-fn write_zip_file<W: Write + Seek>(
-    writer: &mut zip::ZipWriter<W>,
-    path: &str,
-    bytes: &[u8],
-    opts: SimpleFileOptions,
-    overflowed: &AtomicBool,
-    limit: u64,
-) -> Result<(), ReadsError> {
-    if let Err(err) = writer.start_file(path, opts) {
-        return Err(map_zip_err(err, overflowed.load(Ordering::SeqCst), limit));
-    }
-    if let Err(err) = writer.write_all(bytes) {
-        return Err(map_archive_io(
-            &err,
-            overflowed.load(Ordering::SeqCst),
-            limit,
-        ));
-    }
-
-    Ok(())
-}
-
-fn map_zip_err(err: zip::result::ZipError, overflowed: bool, limit: u64) -> ReadsError {
-    if overflowed {
-        return ReadsError::ArchiveTooLarge { limit };
-    }
-    match err {
-        zip::result::ZipError::Io(io_err) if io_err.kind() == std::io::ErrorKind::WriteZero => {
-            ReadsError::ArchiveTooLarge { limit }
-        }
-        other => ReadsError::ArchiveError(other.to_string()),
     }
 }

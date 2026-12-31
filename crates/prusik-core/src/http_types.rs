@@ -4,17 +4,19 @@
 use std::ops::Range;
 use std::time::{Duration, UNIX_EPOCH};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
-use futures::StreamExt;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
-use prusik_git::{FLUSH_PKT, MAX_SIDEBAND_DATA, SidebandChannel, push_hex_len};
-use prusik_ports::{ArchiveComputeRequest, ByteStream};
+use prusik_git::{FLUSH_PKT, MAX_SIDEBAND_DATA};
+use prusik_ports::ArchiveComputeRequest;
+pub use prusik_protocol::format_attachment_content_disposition;
 use prusik_protocol::http_preconditions::{
     RangeError, etag_matches, if_match_fails, if_range_allows, parse_single_byte_range,
 };
 use prusik_protocol::lfs::{BATCH_MEDIA_TYPE, LfsError, LfsErrorBody};
 use prusik_types::{ObjectFormat, RepoDid, WireError};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::access::links::VerifiedLink;
 
@@ -187,84 +189,78 @@ impl GitPackStreamFraming {
             } => 995,
         }
     }
+
+    /// Wire trailer emitted after the final sideband data packet on clean EOF.
+    pub const fn trailer_bytes(self) -> &'static [u8] {
+        FLUSH_PKT
+    }
 }
 
 /// Direct object-storage Git packfile stream specification returned via
 /// [`CoreBody::GitPackStream`] when a full-clone `git-upload-pack` request can
 /// stream a single clean packfile from object storage without waking compute or
 /// staging a snapshot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Serializes both typed `framing` and protocol-agnostic `prefix_b64`,
+/// `max_chunk_bytes`, and `trailer_b64` wire fields so thin host runtimes (such
+/// as Cloudflare Workers JS streams) never hardcode Git protocol preambles or
+/// chunk ceilings.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitPackStreamSpec {
     pub key: String,
     pub framing: GitPackStreamFraming,
 }
 
-enum PackFrameState {
-    Prefix { stream: ByteStream },
-    Data { stream: ByteStream, pending: Bytes },
-    Done,
+impl GitPackStreamSpec {
+    pub fn prefix_bytes(&self) -> &'static [u8] {
+        self.framing.prefix_bytes()
+    }
+
+    pub fn max_chunk_bytes(&self) -> usize {
+        self.framing.max_chunk_bytes()
+    }
+
+    pub fn trailer_bytes(&self) -> &'static [u8] {
+        self.framing.trailer_bytes()
+    }
 }
 
-fn encode_sideband_data_pkt(slice: &[u8]) -> Bytes {
-    let mut out = Vec::with_capacity(slice.len() + 5);
-    push_hex_len(&mut out, slice.len() + 5);
-    out.push(SidebandChannel::Data.as_byte());
-    out.extend_from_slice(slice);
-    Bytes::from(out)
+#[derive(Serialize)]
+struct GitPackStreamSpecWire<'a> {
+    key: &'a str,
+    framing: GitPackStreamFraming,
+    prefix_b64: String,
+    max_chunk_bytes: usize,
+    trailer_b64: String,
 }
 
-/// Wraps a raw packfile [`ByteStream`] in Git Smart HTTP sideband channel-1
-/// (`0x01`) pkt-line framing: emits [`GitPackStreamFraming::prefix_bytes`],
-/// slices every non-empty raw chunk into `<= max_chunk_bytes()` sideband
-/// packets, and terminates with a `0000` flush packet on clean EOF (propagating
-/// stream errors without emitting a trailing flush).
-pub fn frame_git_pack_stream(raw_stream: ByteStream, framing: GitPackStreamFraming) -> ByteStream {
-    let max_chunk = framing.max_chunk_bytes();
-    let framed = futures::stream::unfold(
-        PackFrameState::Prefix { stream: raw_stream },
-        move |state| async move {
-            match state {
-                PackFrameState::Prefix { stream } => Some((
-                    Ok(Bytes::from_static(framing.prefix_bytes())),
-                    PackFrameState::Data {
-                        stream,
-                        pending: Bytes::new(),
-                    },
-                )),
-                PackFrameState::Data {
-                    mut stream,
-                    mut pending,
-                } => {
-                    while pending.is_empty() {
-                        match stream.next().await {
-                            Some(Ok(chunk)) => {
-                                if !chunk.is_empty() {
-                                    pending = chunk;
-                                }
-                            }
-                            Some(Err(err)) => return Some((Err(err), PackFrameState::Done)),
-                            None => {
-                                return Some((
-                                    Ok(Bytes::from_static(FLUSH_PKT)),
-                                    PackFrameState::Done,
-                                ));
-                            }
-                        }
-                    }
+#[derive(Deserialize)]
+struct GitPackStreamSpecDe {
+    key: String,
+    framing: GitPackStreamFraming,
+}
 
-                    let take = pending.len().min(max_chunk);
-                    let slice = pending.split_to(take);
-                    Some((
-                        Ok(encode_sideband_data_pkt(&slice)),
-                        PackFrameState::Data { stream, pending },
-                    ))
-                }
-                PackFrameState::Done => None,
-            }
-        },
-    );
+impl Serialize for GitPackStreamSpec {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        GitPackStreamSpecWire {
+            key: &self.key,
+            framing: self.framing,
+            prefix_b64: BASE64_STANDARD.encode(self.framing.prefix_bytes()),
+            max_chunk_bytes: self.framing.max_chunk_bytes(),
+            trailer_b64: BASE64_STANDARD.encode(self.framing.trailer_bytes()),
+        }
+        .serialize(serializer)
+    }
+}
 
-    Box::pin(framed)
+impl<'de> Deserialize<'de> for GitPackStreamSpec {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = GitPackStreamSpecDe::deserialize(deserializer)?;
+        Ok(Self {
+            key: raw.key,
+            framing: raw.framing,
+        })
+    }
 }
 
 /// Framework-agnostic outbound HTTP response body.
@@ -297,6 +293,21 @@ pub enum CoreBody {
 impl CoreBody {
     pub fn empty() -> Self {
         Self::Bytes(Bytes::new())
+    }
+
+    pub fn object_range(key: String, range: Option<Range<u64>>) -> Self {
+        match range {
+            Some(r) => Self::ObjectRange {
+                key,
+                offset: Some(r.start),
+                length: Some(r.end - r.start),
+            },
+            None => Self::ObjectRange {
+                key,
+                offset: None,
+                length: None,
+            },
+        }
     }
 
     pub fn compute_stream(spec: ComputeStreamSpec) -> Self {
@@ -482,52 +493,30 @@ impl CoreResponse {
     }
 }
 
-const UPPER_HEX: &[u8; 16] = b"0123456789ABCDEF";
+/// Evaluates HTTP `If-Match` (`412 Precondition Failed`) and `If-None-Match`
+/// (`304 Not Modified`) headers against `etag`, attaching `ETag`,
+/// `Cache-Control`, and optional `Link` headers on short-circuit responses.
+pub fn check_etag_preconditions(
+    headers: &HeaderMap,
+    etag: &str,
+    cache_control: &'static str,
+    link: Option<&str>,
+) -> Option<CoreResponse> {
+    let status = if if_match_fails(headers, etag) {
+        StatusCode::PRECONDITION_FAILED
+    } else if etag_matches(headers, etag) {
+        StatusCode::NOT_MODIFIED
+    } else {
+        return None;
+    };
 
-const fn is_safe_ascii_filename_byte(b: u8) -> bool {
-    matches!(b, 0x20..=0x7E) && b != b'"' && b != b'\\'
-}
-
-const fn is_rfc5987_attr_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
-        )
-}
-
-/// Formats an RFC 6266 / RFC 5987 `Content-Disposition: attachment` header
-/// value guaranteed to be pure printable ASCII (`HeaderValue`-safe) for every
-/// UTF-8 filename.
-pub fn format_attachment_content_disposition(filename: &str) -> String {
-    if !filename.is_empty() && filename.bytes().all(is_safe_ascii_filename_byte) {
-        return format!("attachment; filename=\"{filename}\"");
+    let mut resp = CoreResponse::empty(status)
+        .with_header(header::ETAG, etag)
+        .with_static_header(header::CACHE_CONTROL, cache_control);
+    if let Some(link) = link {
+        resp = resp.with_header(header::LINK, link);
     }
-
-    let mut fallback = String::with_capacity(filename.len());
-    for ch in filename.chars() {
-        if ch.is_ascii() && is_safe_ascii_filename_byte(ch as u8) {
-            fallback.push(ch);
-        } else {
-            fallback.push('_');
-        }
-    }
-    if fallback.is_empty() || fallback.bytes().all(|b| b == b'_') {
-        fallback = "download".to_owned();
-    }
-
-    let mut encoded = String::with_capacity(filename.len().saturating_mul(3));
-    for b in filename.bytes() {
-        if is_rfc5987_attr_char(b) {
-            encoded.push(b as char);
-        } else {
-            encoded.push('%');
-            encoded.push(UPPER_HEX[(b >> 4) as usize] as char);
-            encoded.push(UPPER_HEX[(b & 0x0F) as usize] as char);
-        }
-    }
-
-    format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
+    Some(resp)
 }
 
 /// Applies the three security headers required on every response to a request
@@ -540,7 +529,8 @@ pub fn apply_link_token_security_headers(resp: CoreResponse) -> CoreResponse {
 }
 
 /// Parameters controlling conditional GET (`304`) and single byte-range
-/// (`206` / `416`) responses shared between `getArchive` and Git LFS GET/HEAD.
+/// (`206` / `416`) responses shared between `getArchive`, `sync.getBlob`, and
+/// Git LFS GET/HEAD.
 #[derive(Clone, Copy)]
 pub struct ConditionalRangeSpec<'a> {
     pub content_type: &'static str,
@@ -551,7 +541,6 @@ pub struct ConditionalRangeSpec<'a> {
     pub emit_last_modified: bool,
     pub content_disposition: Option<&'a str>,
     pub link: Option<&'a str>,
-    pub is_head: bool,
 }
 
 /// Builds a `412 Precondition Failed`, `304 Not Modified`, `206 Partial
@@ -562,26 +551,13 @@ pub fn conditional_range_response(
     spec: ConditionalRangeSpec<'_>,
     make_body: impl FnOnce(Option<Range<u64>>) -> CoreBody,
 ) -> CoreResponse {
-    if if_match_fails(&req.headers, spec.etag) {
-        let mut resp = CoreResponse::empty(StatusCode::PRECONDITION_FAILED)
-            .with_header(header::ETAG, spec.etag)
-            .with_static_header(header::CACHE_CONTROL, spec.cache_control);
-        if let Some(link) = spec.link {
-            resp = resp.with_header(header::LINK, link);
-        }
+    if let Some(resp) =
+        check_etag_preconditions(&req.headers, spec.etag, spec.cache_control, spec.link)
+    {
         return resp;
     }
 
-    if etag_matches(&req.headers, spec.etag) {
-        let mut resp = CoreResponse::empty(StatusCode::NOT_MODIFIED)
-            .with_header(header::ETAG, spec.etag)
-            .with_static_header(header::CACHE_CONTROL, spec.cache_control);
-        if let Some(link) = spec.link {
-            resp = resp.with_header(header::LINK, link);
-        }
-        return resp;
-    }
-
+    let is_head = req.method == Method::HEAD;
     let last_modified = if spec.emit_last_modified {
         spec.last_modified_secs.map(|secs| {
             httpdate::fmt_http_date(UNIX_EPOCH + Duration::from_secs(secs.max(0) as u64))
@@ -630,7 +606,7 @@ pub fn conditional_range_response(
                     range.end - 1,
                     spec.total_size
                 );
-                let body = if spec.is_head {
+                let body = if is_head {
                     CoreBody::empty()
                 } else {
                     make_body(Some(range))
@@ -648,7 +624,7 @@ pub fn conditional_range_response(
         }
     }
 
-    let body = if spec.is_head {
+    let body = if is_head {
         CoreBody::empty()
     } else {
         make_body(None)

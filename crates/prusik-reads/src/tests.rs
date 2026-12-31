@@ -15,15 +15,15 @@ use prusik_ports::{
 use prusik_testutil::git_fixtures::{
     compute_object_oid, make_commit_with_author, make_tag, make_tree,
 };
-use prusik_testutil::{ManualClock, MemRepoMetaStore};
+use prusik_testutil::{ManualClock, MemRepoMetaStore, MemRepoTransport};
 use prusik_types::{
     ObjectFormat, ObjectKind, Oid, RefName, RepoDid, RepoPath, WireError, lowercase_hex,
 };
 use sha2::{Digest, Sha256};
 
-use crate::history::HistoryCache;
+use crate::cache::HistoryCache;
+use crate::http_util::{content_disposition, fold_subject};
 use crate::objects::MAX_TAG_DEPTH;
-use crate::wire::{content_disposition, fold_subject};
 use crate::{
     ArchiveFormat, ArchivePrefix, BlameRunOut, ByteChangesOut, GetArchiveParams, GetBlameParams,
     GetBlobParams, GetBranchParams, GetDiffParams, GetEntryParams, GetTagParams, GitReadEngine,
@@ -296,7 +296,7 @@ impl MiniRepo {
     fn new(format: ObjectFormat) -> Self {
         let objects = MemoryObjectReader::new();
         let repo_did = RepoDid::new(TEST_REPO_DID).unwrap();
-        let meta = Arc::new(MemRepoMetaStore::with_repo(repo_did.clone(), "main"));
+        let meta = Arc::new(MemRepoTransport::with_repo(repo_did.clone(), "main").into_store());
         let engine = GitReadEngine::new(
             repo_did.clone(),
             Arc::clone(&objects) as Arc<dyn GitObjectReader>,
@@ -347,7 +347,7 @@ impl MiniRepo {
         if indexed {
             self.meta.add_commit(
                 &self.repo_did,
-                CommitRow {
+                &CommitRow {
                     oid: cid,
                     tree_oid: root,
                     parents: parents.to_vec(),
@@ -427,7 +427,7 @@ impl SeededRepo {
         for (oid, tree_oid, parents, ts, summary) in rows {
             self.meta.add_commit(
                 &self.repo_did,
-                CommitRow {
+                &CommitRow {
                     oid,
                     tree_oid,
                     parents,
@@ -442,14 +442,14 @@ impl SeededRepo {
 }
 
 fn set_ref(meta: &MemRepoMetaStore, repo: &RepoDid, name: &str, oid: Oid) {
-    meta.set_ref(repo, RefName::new(name).unwrap(), oid);
+    meta.set_ref(repo, &RefName::new(name).unwrap(), oid);
 }
 
 /// Builds a realistic 4-commit repository in either SHA-1 or SHA-256 format.
 fn build_seeded_repo(format: ObjectFormat) -> SeededRepo {
     let objects = MemoryObjectReader::new();
     let repo_did = RepoDid::new(TEST_REPO_DID).unwrap();
-    let meta = Arc::new(MemRepoMetaStore::with_repo(repo_did.clone(), "main"));
+    let meta = Arc::new(MemRepoTransport::with_repo(repo_did.clone(), "main").into_store());
 
     // Commit 1 (2026-06-01T12:30:00+02:00 = 1780309800): README.md
     let readme_v1 = objects.put_blob(format, b"# coral\n\nhello\n");
@@ -2015,7 +2015,7 @@ fn diff_filters_paths_submodules_oversized_blobs_and_binary_mode_changes() {
         let format = ObjectFormat::Sha1;
         let objects = MemoryObjectReader::new();
         let repo_did = RepoDid::new(TEST_REPO_DID).unwrap();
-        let meta = Arc::new(MemRepoMetaStore::with_repo(repo_did.clone(), "main"));
+        let meta = Arc::new(MemRepoTransport::with_repo(repo_did.clone(), "main").into_store());
 
         let sub_a = Oid::from_hex(&"1".repeat(40)).unwrap();
         let sub_b = Oid::from_hex(&"2".repeat(40)).unwrap();
@@ -2135,7 +2135,7 @@ fn blame_follows_merges_renames_run_caps_and_rejects_deep_tag_chains() {
         let format = ObjectFormat::Sha1;
         let objects = MemoryObjectReader::new();
         let repo_did = RepoDid::new(TEST_REPO_DID).unwrap();
-        let meta = Arc::new(MemRepoMetaStore::with_repo(repo_did.clone(), "main"));
+        let meta = Arc::new(MemRepoTransport::with_repo(repo_did.clone(), "main").into_store());
 
         // 1. Exact rename history: old.txt -> new.txt -> append line3
         let v1 = objects.put_blob(format, b"line1\nline2\n");
@@ -2430,9 +2430,7 @@ fn peel_inspects_headers_without_reading_large_blobs_or_tagged_commits() {
         let c2 = repo.commit_root("tmp", t1, &[c1], 20, "c2\n", true);
         // Replace branch ref with an annotated tag ref so reachability must go
         // through `peel_public_tag_starts`.
-        repo.meta.with_repo_state_mut(&repo.repo_did, |s| {
-            s.refs.clear();
-        });
+        repo.meta.clear_refs(&repo.repo_did);
         let tag_to_c2 = repo.objects.put_tag(
             ObjectFormat::Sha1,
             (c2, ObjectKind::Commit),
@@ -2577,7 +2575,7 @@ fn index_first_list_branches_and_list_tags_only_read_page_objects() {
         let format = ObjectFormat::Sha1;
         let objects = MemoryObjectReader::new();
         let repo_did = RepoDid::new(TEST_REPO_DID).unwrap();
-        let meta = Arc::new(MemRepoMetaStore::with_repo(repo_did.clone(), "b6"));
+        let meta = Arc::new(MemRepoTransport::with_repo(repo_did.clone(), "b6").into_store());
 
         let mut commits = Vec::new();
         let mut prev: Option<Oid> = None;
@@ -2595,7 +2593,7 @@ fn index_first_list_branches_and_list_tags_only_read_page_objects() {
             );
             meta.add_commit(
                 &repo_did,
-                CommitRow {
+                &CommitRow {
                     oid: cid,
                     tree_oid: tree,
                     parents,
@@ -2737,7 +2735,7 @@ fn history_walkers_batch_prefetch_trees_in_last_commits_path_log_and_blame() {
         let format = ObjectFormat::Sha1;
         let objects = MemoryObjectReader::new();
         let repo_did = RepoDid::new(TEST_REPO_DID).unwrap();
-        let meta = Arc::new(MemRepoMetaStore::with_repo(repo_did.clone(), "main"));
+        let meta = Arc::new(MemRepoTransport::with_repo(repo_did.clone(), "main").into_store());
 
         let alpha_v1 = objects.put_blob(format, b"line1\nline2\n");
         let alpha_v2 = objects.put_blob(format, b"line1\nline2\nline3\n");
@@ -2773,7 +2771,7 @@ fn history_walkers_batch_prefetch_trees_in_last_commits_path_log_and_blame() {
             );
             meta.add_commit(
                 &repo_did,
-                CommitRow {
+                &CommitRow {
                     oid: cid,
                     tree_oid: root,
                     parents,

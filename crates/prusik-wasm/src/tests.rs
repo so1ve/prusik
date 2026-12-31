@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -5,23 +6,28 @@ use http::{HeaderMap, HeaderValue, StatusCode};
 use prusik_atproto::parse_service_jwt;
 use prusik_core::{
     ComputeStreamSpec, CoreBody, CoreResponse, GitPackStreamFraming, GitPackStreamSpec,
+    KnotSettings, MaintenanceTickOutcome, RuntimeProfile,
 };
 use prusik_ports::{
     ArchiveComputeRequest, ArchiveWireMode, CompactionRequest, CompactionSummary, ComputeOffload,
-    HttpClient, HttpRequest, NotifyRetryJob, NotifyRetryQueue, ObjectStore,
+    FirehoseHub, HttpClient, HttpRequest, NotifyRetryJob, NotifyRetryQueue, ObjectStore,
     OffloadedCompactionResult, PortError, PresignMethod, PresignRequest, PresignedUrl,
-    RepoMetaStore, portable_async_trait,
+    RegistryStore, RepoMaintenanceState, RepoMetaStore, portable_async_trait,
 };
 use prusik_sqlite::rpc_util::{RpcEnvelope, encode_b64};
-use prusik_types::{ObjectFormat, RepoDid, ServiceDid, Sha256Digest, Visibility};
+use prusik_sqlite::{RegistryStoreClient, RepoStoreClient};
+use prusik_types::{
+    AccountDid, ObjectFormat, RepoDid, ServiceDid, Sha256Digest, Tid, UnixSeconds, Visibility,
+};
 
 use crate::adapters::BridgePorts;
 use crate::bridge::{HostBridge, RawHttpFetchResponse};
-use crate::core_runtime::{
-    build_service, core_response_to_outcome, handle_http_bridge, parse_signing_key,
-    run_repo_maintenance, sign_knot_jwt,
-};
 use crate::dto::{R2StreamSpec, WasmHttpRequest};
+use crate::runtime::{
+    WasmBody, build_service, core_response_to_outcome, parse_core_request,
+    parse_knot_settings_env_json, parse_signing_key, run_repo_maintenance_tick_bridge,
+    sign_knot_jwt,
+};
 
 const TEST_SIGNING_KEY_HEX: &str =
     "0303030303030303030303030303030303030303030303030303030303030303";
@@ -36,6 +42,11 @@ struct StubState {
     presign_response: Option<Option<String>>,
     repo_rpc_calls: Vec<(String, String, String)>,
     repo_rpc_response: Option<String>,
+    repo_rpc_by_method: BTreeMap<String, String>,
+    registry_rpc_calls: Vec<(String, String)>,
+    registry_rpc_response: Option<String>,
+    firehose_rpc_calls: Vec<(String, String)>,
+    firehose_rpc_response: Option<String>,
     compute_rpc_calls: Vec<(String, String)>,
     compute_rpc_response: Option<String>,
     notify_retry_jobs: Vec<String>,
@@ -94,6 +105,9 @@ impl HostBridge for StubHostBridge {
         guard
             .repo_rpc_calls
             .push((repo_did.to_owned(), method.to_owned(), payload_json));
+        if let Some(resp) = guard.repo_rpc_by_method.get(method) {
+            return Ok(resp.clone());
+        }
         let resp = guard
             .repo_rpc_response
             .clone()
@@ -102,13 +116,29 @@ impl HostBridge for StubHostBridge {
         Ok(resp)
     }
 
-    async fn registry_rpc(&self, method: &str, _payload_json: String) -> Result<String, PortError> {
+    async fn registry_rpc(&self, method: &str, payload_json: String) -> Result<String, PortError> {
+        let mut guard = self.state.lock().unwrap();
+        guard
+            .registry_rpc_calls
+            .push((method.to_owned(), payload_json));
+        if let Some(resp) = guard.registry_rpc_response.clone() {
+            return Ok(resp);
+        }
+
         Err(PortError::Unsupported(format!(
             "unexpected registryRpc: {method}"
         )))
     }
 
-    async fn firehose_rpc(&self, method: &str, _payload_json: String) -> Result<String, PortError> {
+    async fn firehose_rpc(&self, method: &str, payload_json: String) -> Result<String, PortError> {
+        let mut guard = self.state.lock().unwrap();
+        guard
+            .firehose_rpc_calls
+            .push((method.to_owned(), payload_json));
+        if let Some(resp) = guard.firehose_rpc_response.clone() {
+            return Ok(resp);
+        }
+
         Err(PortError::Unsupported(format!(
             "unexpected firehoseRpc: {method}"
         )))
@@ -161,7 +191,7 @@ impl HostBridge for StubHostBridge {
 }
 
 #[test]
-fn core_response_to_outcome_marshals_bytes_and_r2_stream_specs() {
+fn core_response_to_outcome_marshals_bytes_and_stream_specs() {
     let mut headers = HeaderMap::new();
     headers.insert("content-type", HeaderValue::from_static("image/png"));
     headers.insert("content-length", HeaderValue::from_static("2048"));
@@ -173,10 +203,7 @@ fn core_response_to_outcome_marshals_bytes_and_r2_stream_specs() {
     })
     .unwrap();
     assert_eq!(bytes_out.status, 200);
-    assert_eq!(bytes_out.body, b"hello");
-    assert_eq!(bytes_out.r2_stream_json, None);
-    assert_eq!(bytes_out.compute_stream_json, None);
-    assert_eq!(bytes_out.git_pack_stream_json, None);
+    assert_eq!(bytes_out.body, WasmBody::Bytes(b"hello".to_vec()));
     let pairs: Vec<(String, String)> = serde_json::from_str(&bytes_out.headers_json).unwrap();
     assert!(pairs.contains(&("content-type".to_owned(), "image/png".to_owned())));
 
@@ -191,11 +218,10 @@ fn core_response_to_outcome_marshals_bytes_and_r2_stream_specs() {
     })
     .unwrap();
     assert_eq!(range_out.status, 206);
-    assert!(range_out.body.is_empty());
-    assert_eq!(range_out.compute_stream_json, None);
-    assert_eq!(range_out.git_pack_stream_json, None);
-    let spec: R2StreamSpec =
-        serde_json::from_str(range_out.r2_stream_json.as_deref().unwrap()).unwrap();
+    let WasmBody::ObjectRange(range_json) = range_out.body else {
+        panic!("expected WasmBody::ObjectRange");
+    };
+    let spec: R2StreamSpec = serde_json::from_str(&range_json).unwrap();
     assert_eq!(
         spec,
         R2StreamSpec {
@@ -218,11 +244,10 @@ fn core_response_to_outcome_marshals_bytes_and_r2_stream_specs() {
     })
     .unwrap();
     assert_eq!(upload_pack_out.status, 200);
-    assert!(upload_pack_out.body.is_empty());
-    assert_eq!(upload_pack_out.r2_stream_json, None);
-    assert_eq!(upload_pack_out.git_pack_stream_json, None);
-    let decoded_up: ComputeStreamSpec =
-        serde_json::from_str(upload_pack_out.compute_stream_json.as_deref().unwrap()).unwrap();
+    let WasmBody::ComputeStream(up_json) = upload_pack_out.body else {
+        panic!("expected WasmBody::ComputeStream");
+    };
+    let decoded_up: ComputeStreamSpec = serde_json::from_str(&up_json).unwrap();
     assert_eq!(decoded_up, upload_pack_spec);
 
     let archive_spec = ComputeStreamSpec::Archive(ArchiveComputeRequest {
@@ -248,11 +273,10 @@ fn core_response_to_outcome_marshals_bytes_and_r2_stream_specs() {
     })
     .unwrap();
     assert_eq!(archive_out.status, 200);
-    assert!(archive_out.body.is_empty());
-    assert_eq!(archive_out.r2_stream_json, None);
-    assert_eq!(archive_out.git_pack_stream_json, None);
-    let archive_val: serde_json::Value =
-        serde_json::from_str(archive_out.compute_stream_json.as_deref().unwrap()).unwrap();
+    let WasmBody::ComputeStream(archive_json) = archive_out.body else {
+        panic!("expected WasmBody::ComputeStream");
+    };
+    let archive_val: serde_json::Value = serde_json::from_str(&archive_json).unwrap();
     assert_eq!(archive_val["kind"], serde_json::json!("archive"));
     assert_eq!(archive_val["mode"], serde_json::json!("xrpc"));
     assert_eq!(archive_val["if_match"], serde_json::json!("\"match\""));
@@ -269,7 +293,10 @@ fn core_response_to_outcome_marshals_bytes_and_r2_stream_specs() {
             },
             serde_json::json!({
                 "key": "packs/did:plc:wasmstream000000000001/l1-v2-plain.pack",
-                "framing": { "protocol": "v2_fetch", "sideband_all": false }
+                "framing": { "protocol": "v2_fetch", "sideband_all": false },
+                "prefix_b64": encode_b64(b"000dpackfile\n"),
+                "max_chunk_bytes": 65_515,
+                "trailer_b64": encode_b64(b"0000"),
             }),
         ),
         (
@@ -279,7 +306,10 @@ fn core_response_to_outcome_marshals_bytes_and_r2_stream_specs() {
             },
             serde_json::json!({
                 "key": "packs/did:plc:wasmstream000000000001/l1-v2-sb.pack",
-                "framing": { "protocol": "v2_fetch", "sideband_all": true }
+                "framing": { "protocol": "v2_fetch", "sideband_all": true },
+                "prefix_b64": encode_b64(b"000e\x01packfile\n"),
+                "max_chunk_bytes": 65_515,
+                "trailer_b64": encode_b64(b"0000"),
             }),
         ),
         (
@@ -289,7 +319,10 @@ fn core_response_to_outcome_marshals_bytes_and_r2_stream_specs() {
             },
             serde_json::json!({
                 "key": "packs/did:plc:wasmstream000000000001/l1-v1-64k.pack",
-                "framing": { "protocol": "v1", "sideband_64k": true }
+                "framing": { "protocol": "v1", "sideband_64k": true },
+                "prefix_b64": encode_b64(b"0008NAK\n"),
+                "max_chunk_bytes": 65_515,
+                "trailer_b64": encode_b64(b"0000"),
             }),
         ),
         (
@@ -301,7 +334,10 @@ fn core_response_to_outcome_marshals_bytes_and_r2_stream_specs() {
             },
             serde_json::json!({
                 "key": "packs/did:plc:wasmstream000000000001/l1-v1-std.pack",
-                "framing": { "protocol": "v1", "sideband_64k": false }
+                "framing": { "protocol": "v1", "sideband_64k": false },
+                "prefix_b64": encode_b64(b"0008NAK\n"),
+                "max_chunk_bytes": 995,
+                "trailer_b64": encode_b64(b"0000"),
             }),
         ),
     ];
@@ -313,15 +349,55 @@ fn core_response_to_outcome_marshals_bytes_and_r2_stream_specs() {
         })
         .unwrap();
         assert_eq!(pack_out.status, 200);
-        assert!(pack_out.body.is_empty());
-        assert_eq!(pack_out.r2_stream_json, None);
-        assert_eq!(pack_out.compute_stream_json, None);
-        let raw_json = pack_out.git_pack_stream_json.as_deref().unwrap();
-        let val: serde_json::Value = serde_json::from_str(raw_json).unwrap();
+        let WasmBody::GitPackStream(raw_json) = pack_out.body else {
+            panic!("expected WasmBody::GitPackStream");
+        };
+        let val: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
         assert_eq!(val, expected_json);
-        let decoded: GitPackStreamSpec = serde_json::from_str(raw_json).unwrap();
+        let decoded: GitPackStreamSpec = serde_json::from_str(&raw_json).unwrap();
         assert_eq!(decoded, pack_spec);
     }
+}
+
+#[test]
+fn parse_knot_settings_env_roundtrips_with_build_service_and_fails_fast() {
+    let env_json = serde_json::json!({
+        "PRUSIK_HOSTNAME": "knot.example.com",
+        "PRUSIK_SERVICE_URL": "https://knot.example.com",
+        "PRUSIK_ADMINS": "did:plc:admin000000000000000001",
+        "PRUSIK_OBJECT_FORMAT": "sha256",
+        "PRUSIK_OPEN_ADMISSION": "true",
+        "PRUSIK_QUOTA_REPO_BYTES": "1048576",
+        "PRUSIK_COMPACTION_MIN_L0_PACKS": "8",
+        "PRUSIK_ADMIN_SECRET": "  s3cr3t  ",
+        "PRUSIK_UNRELATED_WORKER_VAR": "ignored"
+    })
+    .to_string();
+
+    let canonical_json = parse_knot_settings_env_json(&env_json).unwrap();
+    let parsed =
+        KnotSettings::from_json_for_profile(&canonical_json, RuntimeProfile::Wasm).unwrap();
+    assert_eq!(parsed.hostname, "knot.example.com");
+    assert_eq!(parsed.default_object_format, ObjectFormat::Sha256);
+    assert_eq!(parsed.compaction_policy.min_l0_packs, 8);
+    assert_eq!(parsed.storage_quota.max_repo_bytes, Some(1_048_576));
+    assert_eq!(parsed.admin_secret.as_deref(), Some("s3cr3t"));
+
+    let bridge = Arc::new(StubHostBridge::default()) as Arc<dyn HostBridge>;
+    let service = build_service(&canonical_json, TEST_SIGNING_KEY_HEX, bridge).unwrap();
+    assert_eq!(service.config.settings, parsed);
+
+    for (key, bad_val) in [
+        ("PRUSIK_QUOTA_REPO_BYTES", "1GB"),
+        ("PRUSIK_OBJECT_FORMAT", "md5"),
+        ("PRUSIK_OPEN_ADMISSION", "maybe"),
+        ("PRUSIK_COMPACTION_MIN_L0_PACKS", "1.5"),
+    ] {
+        let bad_env = serde_json::json!({ key: bad_val }).to_string();
+        let err = parse_knot_settings_env_json(&bad_env).unwrap_err();
+        assert!(err.contains(key), "expected {key} in error: {err}");
+    }
+    assert!(parse_knot_settings_env_json("not-json").is_err());
 }
 
 #[test]
@@ -418,31 +494,16 @@ fn sign_service_jwt_and_wasm_boundary_parsers_reject_invalid_inputs() {
         .is_err()
     );
 
-    let bridge = Arc::new(StubHostBridge::default()) as Arc<dyn HostBridge>;
-    futures::executor::block_on(async {
-        let bad_req = handle_http_bridge(
-            "{not-json",
-            Vec::new(),
-            "{}",
-            TEST_SIGNING_KEY_HEX,
-            Arc::clone(&bridge),
-        )
-        .await;
-        assert!(bad_req.is_err());
+    assert!(parse_core_request("{not-json", Vec::new()).is_err());
 
-        let bad_method = serde_json::to_string(&WasmHttpRequest {
-            method: "BAD METHOD".to_owned(),
-            path: "/".to_owned(),
-            query: None,
-            headers: Vec::new(),
-        })
-        .unwrap();
-        assert!(
-            handle_http_bridge(&bad_method, Vec::new(), "{}", TEST_SIGNING_KEY_HEX, bridge)
-                .await
-                .is_err()
-        );
-    });
+    let bad_method = serde_json::to_string(&WasmHttpRequest {
+        method: "BAD METHOD".to_owned(),
+        path: "/".to_owned(),
+        query: None,
+        headers: Vec::new(),
+    })
+    .unwrap();
+    assert!(parse_core_request(&bad_method, Vec::new()).is_err());
 }
 
 #[test]
@@ -450,7 +511,11 @@ fn bridge_ports_boundary_decodes_envelopes_base64_presign_compute_and_notify_wir
     let bridge = Arc::new(StubHostBridge::default());
     let dyn_bridge = Arc::clone(&bridge) as Arc<dyn HostBridge>;
     let ports = BridgePorts::new(Arc::clone(&dyn_bridge));
+    let repo_store = RepoStoreClient::new(ports.clone());
+    let registry_store = RegistryStoreClient::new(ports.clone());
     let repo = RepoDid::new("did:plc:wasmbound0000000000001").unwrap();
+    let actor = AccountDid::new("did:plc:wasmactor0000000000001").unwrap();
+    let rev = Tid::from_parts(1_700_000_000_000_001, 1).unwrap();
     let d1 = Sha256Digest::hash(b"lfs-boundary");
 
     futures::executor::block_on(async {
@@ -469,7 +534,7 @@ fn bridge_ports_boundary_decodes_envelopes_base64_presign_compute_and_notify_wir
             .unwrap(),
         );
         assert_eq!(
-            ports
+            repo_store
                 .stage_git_snapshot(&repo, "staging/snapshots/k.ndjson.gz", false)
                 .await
                 .unwrap_err(),
@@ -478,7 +543,10 @@ fn bridge_ports_boundary_decodes_envelopes_base64_presign_compute_and_notify_wir
 
         bridge.state.lock().unwrap().repo_rpc_response = Some("not-json".to_owned());
         assert!(matches!(
-            ports.lookup_lfs_objects(&repo, &[d1]).await.unwrap_err(),
+            repo_store
+                .lookup_lfs_objects(&repo, &[d1])
+                .await
+                .unwrap_err(),
             PortError::Corrupt(_)
         ));
 
@@ -487,16 +555,31 @@ fn bridge_ports_boundary_decodes_envelopes_base64_presign_compute_and_notify_wir
         bridge.state.lock().unwrap().repo_rpc_response =
             Some(serde_json::to_string(&RpcEnvelope::Ok(Some(encode_b64(b"car-bytes")))).unwrap());
         assert_eq!(
-            ports.export_car(&repo, None).await.unwrap(),
+            repo_store.export_car(&repo, None).await.unwrap(),
             Some(Bytes::from_static(b"car-bytes"))
         );
 
         bridge.state.lock().unwrap().repo_rpc_response =
             Some(serde_json::to_string(&RpcEnvelope::Ok(Some("!!!not-base64!!!"))).unwrap());
         assert!(matches!(
-            ports.export_car(&repo, None).await.unwrap_err(),
+            repo_store.export_car(&repo, None).await.unwrap_err(),
             PortError::Corrupt(_)
         ));
+
+        // RegistryOpTransport + FirehoseHub typed RPC forwarding.
+        bridge.state.lock().unwrap().registry_rpc_response =
+            Some(serde_json::to_string(&RpcEnvelope::Ok(true)).unwrap());
+        assert!(registry_store.is_member(&actor).await.unwrap());
+
+        bridge.state.lock().unwrap().firehose_rpc_response =
+            Some(serde_json::to_string(&RpcEnvelope::Ok(42i64)).unwrap());
+        assert_eq!(
+            ports
+                .deliver_public_frame(&repo, &rev, Bytes::from_static(b"frame"))
+                .await
+                .unwrap(),
+            42
+        );
 
         // Presign request/response marshalling (Some & None).
         let presigned_resp = PresignedUrl {
@@ -563,32 +646,6 @@ fn bridge_ports_boundary_decodes_envelopes_base64_presign_compute_and_notify_wir
         };
         ports.enqueue(job.clone()).await.unwrap();
 
-        // Maintenance runner validates RepoDid before building service and
-        // serializes outcome JSON.
-        assert!(
-            run_repo_maintenance(
-                "not-a-did",
-                TEST_CONFIG_JSON,
-                TEST_SIGNING_KEY_HEX,
-                Arc::clone(&dyn_bridge),
-                "TestOutcome",
-                |_svc, _did| async { Ok::<u32, PortError>(1) },
-            )
-            .await
-            .is_err()
-        );
-        let ok_maint = run_repo_maintenance(
-            repo.as_str(),
-            TEST_CONFIG_JSON,
-            TEST_SIGNING_KEY_HEX,
-            Arc::clone(&dyn_bridge),
-            "TestOutcome",
-            |_svc, did| async move { Ok::<String, PortError>(did.as_str().to_owned()) },
-        )
-        .await
-        .unwrap();
-        assert_eq!(ok_maint, serde_json::to_string(repo.as_str()).unwrap());
-
         let state = bridge.state.lock().unwrap();
         assert_eq!(state.repo_rpc_calls[0].1, "stageGitSnapshot");
         assert_eq!(
@@ -598,6 +655,12 @@ fn bridge_ports_boundary_decodes_envelopes_base64_presign_compute_and_notify_wir
                 "include_commits": false,
             })
         );
+        assert_eq!(state.registry_rpc_calls[0].0, "isMember");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&state.registry_rpc_calls[0].1).unwrap(),
+            serde_json::json!({ "did": actor.as_str() })
+        );
+        assert_eq!(state.firehose_rpc_calls[0].0, "deliverPublicFrame");
         assert_eq!(state.compute_rpc_calls[0].0, "runCompaction");
         assert_eq!(
             serde_json::from_str::<NotifyRetryJob>(&state.notify_retry_jobs[0]).unwrap(),
@@ -616,26 +679,116 @@ fn bridge_ports_boundary_decodes_envelopes_base64_presign_compute_and_notify_wir
     assert!(svc_without_offload.config.compute_offload.is_none());
 }
 
+#[test]
+fn run_repo_maintenance_tick_bridge_dispatches_typed_maintenance_rpcs() {
+    let bridge = Arc::new(StubHostBridge::default());
+    let dyn_bridge = Arc::clone(&bridge) as Arc<dyn HostBridge>;
+    let repo = RepoDid::new("did:plc:wasmmaint0000000000001").unwrap();
+
+    {
+        let mut state = bridge.state.lock().unwrap();
+        state.repo_rpc_by_method.insert(
+            "getMaintenanceState".to_owned(),
+            serde_json::to_string(&RpcEnvelope::Ok(RepoMaintenanceState::default())).unwrap(),
+        );
+        state.repo_rpc_by_method.insert(
+            "listPendingOutbox".to_owned(),
+            serde_json::to_string(&RpcEnvelope::Ok(Vec::<serde_json::Value>::new())).unwrap(),
+        );
+        state.repo_rpc_by_method.insert(
+            "takeDueCompaction".to_owned(),
+            serde_json::to_string(&RpcEnvelope::Ok(false)).unwrap(),
+        );
+        state.repo_rpc_by_method.insert(
+            "expiredRetiringPacks".to_owned(),
+            serde_json::to_string(&RpcEnvelope::Ok(Vec::<serde_json::Value>::new())).unwrap(),
+        );
+        state.repo_rpc_by_method.insert(
+            "nextMaintenanceDueAt".to_owned(),
+            serde_json::to_string(&RpcEnvelope::Ok(Some(UnixSeconds::new(1_700_005_000)))).unwrap(),
+        );
+    }
+
+    futures::executor::block_on(async {
+        assert!(
+            run_repo_maintenance_tick_bridge(
+                "not-a-did",
+                TEST_CONFIG_JSON,
+                TEST_SIGNING_KEY_HEX,
+                Arc::clone(&dyn_bridge),
+            )
+            .await
+            .is_err()
+        );
+
+        let raw = run_repo_maintenance_tick_bridge(
+            repo.as_str(),
+            TEST_CONFIG_JSON,
+            TEST_SIGNING_KEY_HEX,
+            Arc::clone(&dyn_bridge),
+        )
+        .await
+        .unwrap();
+        let outcome: MaintenanceTickOutcome = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            outcome,
+            MaintenanceTickOutcome {
+                outbox_flushed: 0,
+                compaction_ran: false,
+                retired_packs_deleted: 0,
+                lfs_unverified_deleted: 0,
+                lfs_unreferenced_deleted: 0,
+                next_due_at: Some(UnixSeconds::new(1_700_005_000)),
+            }
+        );
+    });
+
+    let methods: Vec<String> = bridge
+        .state
+        .lock()
+        .unwrap()
+        .repo_rpc_calls
+        .iter()
+        .map(|(_, method, _)| method.clone())
+        .collect();
+    assert_eq!(
+        methods,
+        vec![
+            "getMaintenanceState",
+            "listPendingOutbox",
+            "takeDueCompaction",
+            "expiredRetiringPacks",
+            "nextMaintenanceDueAt",
+        ]
+    );
+}
+
 mod do_bridge_tests {
     use std::cell::RefCell;
     use std::collections::VecDeque;
 
     use prusik_ports::{
-        HostedRepo, PackIndex, PackMeta, PackState, PortError, PushCommitTx, PushPack, RefUpdate,
+        CommitRow, HostedRepo, PackIndex, PackLocation, PackMeta, PackState, PortError,
+        PushCommitTx, PushPack, RefUpdate, encode_staged_pack_index_ndjson,
     };
     use prusik_sqlite::codec::encode_rows;
     use prusik_sqlite::firehose::{
         MAX_SYNC_REPLAY_BYTES, MAX_SYNC_REPLAY_FRAMES, ReplayPlan, plan_sync_replay_window,
     };
     use prusik_sqlite::migrations::REPO_MIGRATIONS;
+    use prusik_sqlite::repo::rpc::{CreateRepoReq, dispatch_repo_rpc};
+    use prusik_sqlite::repo::snapshot::{
+        cleanup_staged_index, encode_snapshot_commits_page_ndjson, encode_snapshot_header_ndjson,
+        encode_snapshot_objects_page_ndjson, ingest_staged_index_chunk,
+    };
     use prusik_sqlite::rpc_util::RpcEnvelope;
     use prusik_sqlite::{
-        MAX_PORTABLE_SQL_INT, MAX_SQL_BIND_PARAMS, MIN_PORTABLE_SQL_INT, SqlParam, SqlRow,
-        SqlSession, SqlValue,
+        MAX_PORTABLE_SQL_INT, MAX_SQL_BIND_PARAMS, MIN_PORTABLE_SQL_INT, RpcMethod,
+        RusqliteSession, SqlParam, SqlRow, SqlSession, SqlValue, open_sqlite,
     };
     use prusik_types::{
-        AccountDid, BranchName, ContributionPolicy, ObjectFormat, Oid, RefName, RefTransition,
-        RepoDid, RepoName, RepoRkey, Tid, Visibility,
+        AccountDid, BranchName, ContributionPolicy, ObjectFormat, ObjectKind, Oid, RefName,
+        RefTransition, RepoDid, RepoName, RepoRkey, Tid, UnixSeconds, Visibility,
     };
     use serde::de::DeserializeOwned;
 
@@ -679,7 +832,7 @@ mod do_bridge_tests {
         exec_calls: Vec<(String, Vec<OwnedParam>)>,
         query_calls: Vec<(String, Vec<OwnedParam>)>,
         batch_calls: Vec<String>,
-        exec_responses: VecDeque<Result<usize, String>>,
+        exec_responses: VecDeque<Result<(), String>>,
         query_responses: VecDeque<Result<Vec<u8>, String>>,
         batch_responses: VecDeque<Result<(), String>>,
         tx_behavior: TxBehavior,
@@ -694,7 +847,7 @@ mod do_bridge_tests {
     }
 
     impl MockSqlHost {
-        fn push_exec(&self, res: Result<usize, String>) {
+        fn push_exec(&self, res: Result<(), String>) {
             self.state.borrow_mut().exec_responses.push_back(res);
         }
 
@@ -719,13 +872,13 @@ mod do_bridge_tests {
     }
 
     impl SqlHostBridge for MockSqlHost {
-        fn exec(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<usize, String> {
+        fn exec(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<(), String> {
             let mut state = self.state.borrow_mut();
             state.exec_calls.push((
                 sql.to_owned(),
                 params.iter().map(OwnedParam::from).collect(),
             ));
-            state.exec_responses.pop_front().unwrap_or(Ok(1))
+            state.exec_responses.pop_front().unwrap_or(Ok(()))
         }
 
         fn query_raw(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<Vec<u8>, String> {
@@ -778,6 +931,44 @@ mod do_bridge_tests {
         }
     }
 
+    /// Real in-memory SQLite host implementing [`SqlHostBridge`] via
+    /// [`RusqliteSession`] + binary row encoding so snapshot/staging bridge
+    /// paths exercise end-to-end SQL + wire codecs.
+    struct RusqliteSqlHost<'a> {
+        inner: RusqliteSession<'a>,
+    }
+
+    impl SqlHostBridge for RusqliteSqlHost<'_> {
+        fn exec(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<(), String> {
+            self.inner.exec(sql, params).map_err(|err| err.to_string())
+        }
+
+        fn query_raw(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<Vec<u8>, String> {
+            let rows = self
+                .inner
+                .query(sql, params)
+                .map_err(|err| err.to_string())?;
+
+            Ok(encode_rows(&rows))
+        }
+
+        fn exec_batch(&self, sql: &str) -> Result<(), String> {
+            self.inner.exec_batch(sql).map_err(|err| err.to_string())
+        }
+
+        fn transaction_sync(
+            &self,
+            f: &mut dyn FnMut() -> Result<(), String>,
+        ) -> Result<(), String> {
+            self.inner
+                .transaction(|_| f().map_err(PortError::Internal))
+                .map_err(|err| match err {
+                    PortError::Internal(msg) => msg,
+                    other => other.to_string(),
+                })
+        }
+    }
+
     fn decode_envelope<T: DeserializeOwned>(json: &str) -> Result<T, PortError> {
         let env: RpcEnvelope<T> = serde_json::from_str(json).unwrap();
         env.into_result()
@@ -797,7 +988,7 @@ mod do_bridge_tests {
                 Some(desc) => SqlValue::Text(desc.clone()),
                 None => SqlValue::Null,
             },
-            SqlValue::Int(repo.created_at_secs),
+            SqlValue::Int(repo.created_at_secs.get()),
         ])
     }
 
@@ -827,8 +1018,8 @@ mod do_bridge_tests {
         assert!(host.state.borrow().query_calls.is_empty());
 
         // Exact boundaries pass through with all parameter variants.
-        host.push_exec(Ok(3));
-        let affected = session
+        host.push_exec(Ok(()));
+        session
             .exec(
                 "INSERT INTO t VALUES (?, ?, ?, ?, ?)",
                 &[
@@ -840,7 +1031,6 @@ mod do_bridge_tests {
                 ],
             )
             .unwrap();
-        assert_eq!(affected, 3);
         assert_eq!(
             host.state.borrow().exec_calls[0].1,
             vec![
@@ -990,6 +1180,7 @@ mod do_bridge_tests {
 
     #[test]
     fn do_bridge_migrate_preflight_and_firehose_input_validation() {
+        let now = UnixSeconds::new(1_700_000_000);
         let repo = HostedRepo {
             did: RepoDid::new("did:plc:wasmdo0000000000000001").unwrap(),
             owner: AccountDid::new("did:plc:wasmowner0000000000001").unwrap(),
@@ -1000,7 +1191,7 @@ mod do_bridge_tests {
             contribution_policy: ContributionPolicy::Anyone,
             default_branch: BranchName::new("main").unwrap(),
             description: Some("DO bridge test repo".to_owned()),
-            created_at_secs: 1_700_000_000,
+            created_at_secs: now,
         };
 
         // migrate_repo_bridge runs schema migrations and initializes transient
@@ -1009,7 +1200,7 @@ mod do_bridge_tests {
         for _ in REPO_MIGRATIONS {
             migrate_host.push_rows(&[SqlRow(vec![SqlValue::Int(1)])]);
         }
-        migrate_repo_bridge(&migrate_host, 1_700_000_000).unwrap();
+        migrate_repo_bridge(&migrate_host, now).unwrap();
         assert!(
             migrate_host
                 .state
@@ -1037,7 +1228,7 @@ mod do_bridge_tests {
                     object_count: 10,
                     inline_bytes: None,
                     state: PackState::Active,
-                    created_at_secs: 1_700_000_300,
+                    created_at_secs: UnixSeconds::new(1_700_000_300),
                     clean: false,
                 },
                 index: PackIndex::Staged {
@@ -1070,21 +1261,162 @@ mod do_bridge_tests {
         let fh_host = MockSqlHost::default();
         let rev = Tid::from_parts(1_700_000_000_000_001, 1).unwrap();
         assert!(matches!(
-            firehose_deliver_bridge(&fh_host, "bad-did", rev.as_str(), b"frame", 1_700_000_000),
+            firehose_deliver_bridge(&fh_host, "bad-did", rev.as_str(), b"frame", now),
             Err(PortError::InvalidInput(_))
         ));
         assert!(matches!(
-            firehose_deliver_bridge(
-                &fh_host,
-                repo.did.as_str(),
-                "bad-rev",
-                b"frame",
-                1_700_000_000
-            ),
+            firehose_deliver_bridge(&fh_host, repo.did.as_str(), "bad-rev", b"frame", now),
             Err(PortError::InvalidInput(_))
         ));
         assert!(fh_host.state.borrow().query_calls.is_empty());
         assert!(fh_host.state.borrow().exec_calls.is_empty());
+    }
+
+    #[test]
+    fn do_bridge_snapshot_export_and_staged_index_ingest_roundtrip() {
+        let now = UnixSeconds::new(1_700_000_000);
+        let conn = open_sqlite(None, &[], false, now).unwrap();
+        let host = RusqliteSqlHost {
+            inner: RusqliteSession::new(&conn),
+        };
+        migrate_repo_bridge(&host, now).unwrap();
+        let session = HostSqlSession::new(&host);
+
+        let repo = HostedRepo {
+            did: RepoDid::new("did:plc:wasmsnap00000000000001").unwrap(),
+            owner: AccountDid::new("did:plc:wasmowner0000000000001").unwrap(),
+            rkey: RepoRkey::new("snap-repo").unwrap(),
+            name: RepoName::new("snap-repo").unwrap(),
+            object_format: ObjectFormat::Sha1,
+            visibility: Visibility::Public,
+            contribution_policy: ContributionPolicy::Anyone,
+            default_branch: BranchName::new("main").unwrap(),
+            description: None,
+            created_at_secs: now,
+        };
+        let create_payload = serde_json::to_string(&CreateRepoReq(repo)).unwrap();
+        let create_out = dispatch_repo_rpc(
+            &session,
+            CreateRepoReq::METHOD,
+            &create_payload,
+            now,
+            1_700_000_000_000_000,
+            None,
+        );
+        decode_envelope::<()>(&create_out.envelope_json).unwrap();
+
+        let blob_oid = Oid::from_hex(&"1".repeat(40)).unwrap();
+        let tree_oid = Oid::from_hex(&"2".repeat(40)).unwrap();
+        let commit_oid = Oid::from_hex(&"3".repeat(40)).unwrap();
+        let objects = vec![
+            PackLocation {
+                oid: blob_oid,
+                kind: ObjectKind::Blob,
+                pack_id: "p-stage".to_owned(),
+                pack_offset: 12,
+                compressed_len: 10,
+                uncompressed_len: 20,
+                delta_base: None,
+            },
+            PackLocation {
+                oid: commit_oid,
+                kind: ObjectKind::Commit,
+                pack_id: "p-stage".to_owned(),
+                pack_offset: 32,
+                compressed_len: 40,
+                uncompressed_len: 80,
+                delta_base: None,
+            },
+        ];
+        let commits = vec![CommitRow {
+            oid: commit_oid,
+            tree_oid,
+            parents: Vec::new(),
+            author_time: 1_700_000_010,
+            committer_time: 1_700_000_010,
+            author_line: "Alice <a@example.test>".to_owned(),
+            summary: "initial commit".to_owned(),
+        }];
+
+        let ndjson_bytes = encode_staged_pack_index_ndjson(&objects, &commits).unwrap();
+        let ndjson = std::str::from_utf8(&ndjson_bytes).unwrap();
+        let stage_id = "stage-1";
+        let ingested = ingest_staged_index_chunk(&session, stage_id, ndjson).unwrap();
+        assert_eq!(ingested, 3);
+
+        // Corrupt chunk fails cleanly with PortError::Corrupt.
+        assert!(matches!(
+            ingest_staged_index_chunk(&session, "stage-bad", "[\"o\",\"bad\",9,0,0,0,null]\n"),
+            Err(PortError::Corrupt(_))
+        ));
+
+        // Commit staged push via dispatch_repo_rpc.
+        let push_tx = PushCommitTx {
+            ref_updates: vec![RefUpdate {
+                name: RefName::new("refs/heads/main").unwrap(),
+                transition: RefTransition::Create { new: commit_oid },
+            }],
+            new_default_branch: None,
+            pack: Some(PushPack {
+                meta: PackMeta {
+                    pack_id: "p-stage".to_owned(),
+                    level: 0,
+                    byte_size: 256,
+                    object_count: 2,
+                    inline_bytes: None,
+                    state: PackState::Active,
+                    created_at_secs: now,
+                    clean: true,
+                },
+                index: PackIndex::Staged {
+                    index_key: "staging/indexes/demo/p-stage.ndjson".to_owned(),
+                },
+            }),
+            record_writes: Vec::new(),
+            at_commit: None,
+            outbox: None,
+        };
+        let push_out = dispatch_repo_rpc(
+            &session,
+            PushCommitTx::METHOD,
+            &serde_json::to_string(&push_tx).unwrap(),
+            now,
+            1_700_000_000_000_000,
+            Some(stage_id),
+        );
+        decode_envelope::<()>(&push_out.envelope_json).unwrap();
+
+        // Snapshot header, object page, and commit page export cleanly over
+        // HostSqlSession.
+        let header = encode_snapshot_header_ndjson(&session, true).unwrap();
+        let header_val: serde_json::Value = serde_json::from_str(header.trim()).unwrap();
+        assert_eq!(header_val[0], serde_json::json!("h"));
+        assert_eq!(header_val[1], serde_json::json!("sha1"));
+        assert_eq!(
+            header_val[3]["refs/heads/main"],
+            serde_json::json!(commit_oid.to_hex())
+        );
+
+        let obj_page = encode_snapshot_objects_page_ndjson(&session, 0, 1).unwrap();
+        assert_eq!(obj_page.count, 1);
+        let obj_page2 =
+            encode_snapshot_objects_page_ndjson(&session, obj_page.last_rowid, 10).unwrap();
+        assert_eq!(obj_page2.count, 1);
+
+        let commit_page = encode_snapshot_commits_page_ndjson(&session, 0, 10).unwrap();
+        assert_eq!(commit_page.count, 1);
+        assert!(commit_page.ndjson.contains("initial commit"));
+
+        // Cleanup staged rows removes abandoned staging data.
+        ingest_staged_index_chunk(&session, "stage-cleanup", ndjson).unwrap();
+        cleanup_staged_index(&session, "stage-cleanup").unwrap();
+        let remaining = session
+            .query(
+                "SELECT COUNT(*) FROM _staged_git_objects WHERE stage_id = ?",
+                &[SqlParam::Text("stage-cleanup")],
+            )
+            .unwrap();
+        assert_eq!(remaining[0].0[0], SqlValue::Int(0));
     }
 
     #[test]

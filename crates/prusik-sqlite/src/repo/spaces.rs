@@ -1,31 +1,21 @@
 //! Private repository space read-lease queries.
 
-use prusik_macros::FromRow;
 use prusik_ports::{PortError, SpaceLease};
-use prusik_types::{ServiceDid, UnixSeconds};
+use prusik_types::UnixSeconds;
 
-use crate::session::{SqlExt, SqlParam, SqlSession, clamping_u64, sat_i64};
+use crate::session::{
+    FromRow, RowCursor, SqlExt, SqlParam, SqlRow, SqlSession, clamping_u64, sat_i64,
+};
 
-#[derive(FromRow)]
-struct SpaceLeaseRow {
-    #[row(from_str)]
-    indexer: ServiceDid,
-    #[row(map(from = "i64", with = "UnixSeconds::new"))]
-    expires_at: UnixSeconds,
-    #[row(map(from = "i64", with = "clamping_u64"))]
-    lease_seconds: u64,
-    #[row(map(from = "i64", with = "clamping_u64"))]
-    lease_version: u64,
-}
-
-impl From<SpaceLeaseRow> for SpaceLease {
-    fn from(row: SpaceLeaseRow) -> Self {
-        Self {
-            indexer: row.indexer,
-            expires_at: row.expires_at,
-            lease_seconds: row.lease_seconds,
-            lease_version: row.lease_version,
-        }
+impl FromRow for SpaceLease {
+    fn from_row(row: &SqlRow) -> Result<Self, PortError> {
+        let mut cur = RowCursor::new(row);
+        Ok(Self {
+            indexer: cur.next()?,
+            expires_at: cur.next()?,
+            lease_seconds: clamping_u64(cur.next::<i64>()?),
+            lease_version: clamping_u64(cur.next::<i64>()?),
+        })
     }
 }
 
@@ -38,7 +28,7 @@ pub fn upsert_lease<S: SqlSession + ?Sized>(
          VALUES (?, ?, ?, NULL, ?)",
         &[
             SqlParam::Text(lease.indexer.as_str()),
-            SqlParam::Int(lease.expires_at.get()),
+            SqlParam::from(lease.expires_at),
             SqlParam::Int(sat_i64(lease.lease_seconds)),
             SqlParam::Int(sat_i64(lease.lease_version)),
         ],
@@ -47,12 +37,11 @@ pub fn upsert_lease<S: SqlSession + ?Sized>(
 }
 
 pub fn list_leases<S: SqlSession + ?Sized>(session: &S) -> Result<Vec<SpaceLease>, PortError> {
-    let rows = session.fetch_all::<SpaceLeaseRow>(
+    session.fetch_all(
         "SELECT indexer_did, expires_at, lease_seconds, lease_version \
          FROM private_leases ORDER BY indexer_did ASC",
         &[],
-    )?;
-    Ok(rows.into_iter().map(SpaceLease::from).collect())
+    )
 }
 
 pub fn revoke_expired_leases<S: SqlSession + ?Sized>(
@@ -61,7 +50,7 @@ pub fn revoke_expired_leases<S: SqlSession + ?Sized>(
 ) -> Result<u64, PortError> {
     let deleted = session.fetch_all::<i64>(
         "DELETE FROM private_leases WHERE expires_at <= ? RETURNING 1",
-        &[SqlParam::Int(now.get())],
+        &[SqlParam::from(now)],
     )?;
     Ok(deleted.len() as u64)
 }

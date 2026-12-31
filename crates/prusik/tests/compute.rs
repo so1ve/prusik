@@ -27,7 +27,8 @@ use prusik_testutil::git_fixtures::{
 };
 use prusik_testutil::{encode_git_snapshot_ndjson_gz, write_pack_from_objects};
 use prusik_types::{
-    BranchName, ObjectFormat, ObjectKind, Oid, PackLimits, RefName, RepoDid, Tid, Visibility,
+    BranchName, ObjectFormat, ObjectKind, Oid, PackLimits, RefName, RepoDid, Tid, UnixSeconds,
+    Visibility,
 };
 use serde_json::Value;
 use tokio::net::TcpListener;
@@ -231,7 +232,7 @@ async fn compute_serves_health_h2c_multi_gz_and_if_match_412_without_signing_key
                     object_count: ingested.object_count,
                     inline_bytes: None,
                     state: PackState::Active,
-                    created_at_secs: 1_700_000_000,
+                    created_at_secs: UnixSeconds::new(1_700_000_000),
                     clean: false,
                 }],
                 objects: ingested.objects,

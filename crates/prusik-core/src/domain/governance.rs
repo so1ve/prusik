@@ -15,7 +15,6 @@ use prusik_protocol::xrpc::{
     CreateRecord, DeleteRecord, KNOT_BLOCK_COLLECTION, KNOT_MEMBER_COLLECTION, NotFoundStyle,
     XrpcEndpoint, is_git_linkable, is_xrpc_linkable,
 };
-use prusik_social::{WriteRecordInput, collaborator_collection};
 use prusik_types::{
     AccountDid, Nsid, RecordBody, RecordRkey, RepoDid, RepoRkey, ServiceDid, WireError,
     lowercase_hex,
@@ -25,9 +24,10 @@ use serde_json::{Map, Value};
 
 use crate::KnotService;
 use crate::access::{links, policy};
-use crate::domain::spaces;
 use crate::http_types::CoreResult;
-use crate::store::commit;
+use crate::social::{WriteRecordInput, collaborator_collection};
+use crate::store::commit::{self, CommitOptions};
+use crate::store::publish;
 
 const INVITE_TTL_SECS: i64 = 2 * 24 * 60 * 60;
 const INVITE_REDIRECT_BASE: &str = "https://tangled.org/invite";
@@ -151,6 +151,22 @@ fn is_valid_invite_code(code: &str) -> bool {
         && code
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn governance_created_out<T: Serialize>(
+    svc: &KnotService,
+    collection: &str,
+    subject: &AccountDid,
+    record: &T,
+) -> CoreResult<KnotGovernanceOutcome> {
+    let body = RecordBody::from_cbor(record).map_err(|e| WireError::internal(e.to_string()))?;
+    Ok(KnotGovernanceOutcome::Created(CreateRecordOut {
+        uri: format!("at://{}/{collection}/{subject}", svc.knot_id),
+        cid: body.cid().to_string(),
+        commit: None,
+        validation_status: Some("valid".to_owned()),
+        change_id: None,
+    }))
 }
 
 /// Parses a target service audience string of the form `did:...` or
@@ -310,16 +326,7 @@ pub async fn apply_knot_governance_record(
                 subject: subject.clone(),
                 created_at: Some(now.to_rfc3339_utc()),
             };
-            let body =
-                RecordBody::from_cbor(&record).map_err(|e| WireError::internal(e.to_string()))?;
-
-            Ok(KnotGovernanceOutcome::Created(CreateRecordOut {
-                uri: format!("at://{}/{KNOT_MEMBER_COLLECTION}/{subject}", svc.knot_id),
-                cid: body.cid().to_string(),
-                commit: None,
-                validation_status: Some("valid".to_owned()),
-                change_id: None,
-            }))
+            governance_created_out(svc, KNOT_MEMBER_COLLECTION, &subject, &record)
         }
         (KNOT_MEMBER_COLLECTION, KnotGovernanceOp::Delete) => {
             svc.registry.remove_member(&subject).await?;
@@ -353,16 +360,7 @@ pub async fn apply_knot_governance_record(
                 reason: reason.filter(|r| !r.is_empty()),
                 created_at: Some(now.to_rfc3339_utc()),
             };
-            let body =
-                RecordBody::from_cbor(&record).map_err(|e| WireError::internal(e.to_string()))?;
-
-            Ok(KnotGovernanceOutcome::Created(CreateRecordOut {
-                uri: format!("at://{}/{KNOT_BLOCK_COLLECTION}/{subject}", svc.knot_id),
-                cid: body.cid().to_string(),
-                commit: None,
-                validation_status: Some("valid".to_owned()),
-                change_id: None,
-            }))
+            governance_created_out(svc, KNOT_BLOCK_COLLECTION, &subject, &record)
         }
         (KNOT_BLOCK_COLLECTION, KnotGovernanceOp::Delete) => {
             svc.registry.unblock_account(&subject).await?;
@@ -418,14 +416,12 @@ async fn cascade_remove_collaborator(svc: &KnotService, subject: &AccountDid) {
             rkey.clone(),
             SwapCondition::Any,
         )];
-        if let Err(err) = spaces::commit_records_and_notify(
+        if let Err(err) = publish::commit_records_and_notify(
             svc,
             &repo.did,
             repo.visibility,
             writes,
-            None,
-            None,
-            false,
+            CommitOptions::default(),
         )
         .await
         {
@@ -488,17 +484,16 @@ pub async fn reserve_key(
 }
 
 /// Mints a short-lived delegated repository-signed `ES256K` Service JWT
-/// targeting the repository's named spindle or an allowed indexer
+/// targeting the repository's named spindle or an allowed indexer for a
+/// non-blocked caller with pre-validated `aud_did`
 /// (`org.tangled.repo.mintToken`).
 pub async fn mint_token(
     svc: &KnotService,
     repo: &HostedRepo,
     actor: &AccountDid,
+    aud_did: &ServiceDid,
     input: MintTokenInput,
 ) -> CoreResult<MintTokenOut> {
-    let (aud_did, _fragment) = parse_did_service(&input.aud)?;
-
-    policy::ensure_not_blocked(svc, actor).await?;
     policy::require_xrpc_member_read(svc, repo, Some(actor), NotFoundStyle::Repo404).await?;
 
     let method_str = input.lxm.as_str();
@@ -521,8 +516,7 @@ pub async fn mint_token(
                 "this token only goes to the spindle this repo names",
             ));
         }
-    } else if !policy::is_indexer_allowed_on_repo_for_method(svc, &repo.did, &aud_did, None).await?
-    {
+    } else if !policy::is_indexer_allowed_on_repo_for_method(svc, &repo.did, aud_did, None).await? {
         return Err(WireError::forbidden(
             "this token only goes to an indexer this repo allows",
         ));
@@ -558,16 +552,15 @@ pub async fn mint_token(
     Ok(MintTokenOut { token })
 }
 
-/// Mints a short-lived signed read link URL (`tangled-link+jwt`) for an
-/// authorized repository member (`org.tangled.repo.mintLink`).
+/// Mints a short-lived signed read link URL (`tangled-link+jwt`) for a
+/// non-blocked repository member with a pre-validated linkable method
+/// (`org.tangled.repo.mintLink`).
 pub async fn mint_link(
     svc: &KnotService,
     repo: &HostedRepo,
     actor: &AccountDid,
     input: MintLinkInput,
 ) -> CoreResult<MintLinkOut> {
-    validate_mint_link_method(input.method.as_str())?;
-    policy::ensure_not_blocked(svc, actor).await?;
     policy::require_xrpc_member_read(svc, repo, Some(actor), NotFoundStyle::Repo404).await?;
 
     let minted = links::mint_read_link(

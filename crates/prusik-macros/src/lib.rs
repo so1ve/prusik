@@ -5,9 +5,7 @@
 //!   and `#[async_trait(?Send)]` on `wasm32`.
 //! - [`XrpcQuery`]: derives `DecodeQuery` and `EncodeQuery` for typed XRPC
 //!   query parameter structs.
-//! - [`FromRow`]: derives positional SQLite row decoding into domain types.
 
-mod from_row;
 mod portable_async_trait;
 mod xrpc_query;
 
@@ -47,34 +45,6 @@ pub fn portable_async_trait(attr: TokenStream, item: TokenStream) -> TokenStream
 #[proc_macro_derive(XrpcQuery, attributes(query))]
 pub fn derive_xrpc_query(input: TokenStream) -> TokenStream {
     xrpc_query::expand(input.into())
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
-}
-
-/// Derives positional SQLite row decoding (`FromRow`) for a struct.
-///
-/// Container attribute (`#[from_row(...)]`):
-/// - `crate = "path::to::session"`: module exporting `FromRow`, `SqlRow`, and
-///   `PortError` (defaults to `crate::session`)
-///
-/// Field attributes (`#[row(...)]`):
-/// - *(none)*: `row.get::<T>(idx)?`
-/// - `from_str`: reads `String` (or `Option<String>` for `Option<T>`) and
-///   parses via `FromStr`
-/// - `try_from = "RawTy"`: reads `RawTy` (or `Option<RawTy>`) and converts via
-///   `TryFrom`
-/// - `map(from = "RawTy", with = "fn_path")`: reads `RawTy` (or
-///   `Option<RawTy>`) and applies infallible `fn_path` (`from = "&[u8]"` reads
-///   `Vec<u8>` and passes a byte slice)
-/// - `parse(from = "RawTy", with = "fn_path")`: reads `RawTy` (or
-///   `Option<RawTy>`) and applies fallible `fn_path` (`from = "&[u8]"` reads
-///   `Vec<u8>` and passes a byte slice)
-/// - `bytes`: reads `Vec<u8>` (or `Option<Vec<u8>>`) and converts via
-///   `From<Vec<u8>>` (e.g. `bytes::Bytes`)
-/// - `bool_int`: reads `i64` (or `Option<i64>`) and converts via `!= 0`
-#[proc_macro_derive(FromRow, attributes(from_row, row))]
-pub fn derive_from_row(input: TokenStream) -> TokenStream {
-    from_row::expand(input.into())
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }

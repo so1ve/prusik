@@ -1,6 +1,7 @@
 //! Runtime configuration and serializable settings shared across native
 //! (`prusik`) and Cloudflare Workers (`prusik-wasm`) deployments.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
@@ -49,22 +50,6 @@ fn default_service_url() -> Url {
     Url::parse("http://localhost").unwrap()
 }
 
-fn deserialize_compaction_policy<'de, D>(deserializer: D) -> Result<CompactionPolicy, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let Some(patch) =
-        Option::<serde_json::Map<String, serde_json::Value>>::deserialize(deserializer)?
-    else {
-        return Ok(CompactionPolicy::default());
-    };
-    let mut merged = serde_json::to_value(CompactionPolicy::default()).unwrap();
-    if let Some(obj) = merged.as_object_mut() {
-        obj.extend(patch);
-    }
-    serde_json::from_value(merged).map_err(serde::de::Error::custom)
-}
-
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct RawKnotSettings {
@@ -80,8 +65,7 @@ struct RawKnotSettings {
     terms_of_service_url: Option<String>,
     trusted_indexers: Vec<ServiceDid>,
     storage_quota: Option<StorageQuota>,
-    #[serde(deserialize_with = "deserialize_compaction_policy")]
-    compaction_policy: CompactionPolicy,
+    compaction_policy: Option<CompactionPolicy>,
     compute_offload_threshold_bytes: Option<u64>,
     admin_secret: Option<String>,
     ssh_gateway_secret: Option<String>,
@@ -107,13 +91,76 @@ impl RawKnotSettings {
             storage_quota: self.storage_quota.unwrap_or_else(StorageQuota::unlimited),
             pack_limits: profile.default_pack_limits(),
             read_budgets: profile.default_read_budgets(),
-            compaction_policy: self.compaction_policy,
+            compaction_policy: self.compaction_policy.unwrap_or_default(),
             compute_offload_threshold_bytes: self
                 .compute_offload_threshold_bytes
                 .unwrap_or(DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES),
             admin_secret: self.admin_secret.filter(|s| !s.is_empty()),
             ssh_gateway_secret: self.ssh_gateway_secret.filter(|s| !s.is_empty()),
         }
+    }
+}
+
+fn env_trimmed<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    env.get(key).map(|s| s.trim()).filter(|s| !s.is_empty())
+}
+
+fn env_csv(env: &BTreeMap<String, String>, key: &str) -> Vec<String> {
+    let Some(raw) = env.get(key) else {
+        return Vec::new();
+    };
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn parse_env_non_negative_u64(
+    env: &BTreeMap<String, String>,
+    key: &str,
+) -> Result<Option<u64>, String> {
+    let Some(trimmed) = env_trimmed(env, key) else {
+        return Ok(None);
+    };
+    if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "invalid {key}: expected non-negative integer, got {trimmed:?}"
+        ));
+    }
+    trimmed
+        .parse::<u64>()
+        .map(Some)
+        .map_err(|_| format!("invalid {key}: integer out of range, got {trimmed:?}"))
+}
+
+fn parse_env_object_format(env: &BTreeMap<String, String>) -> Result<ObjectFormat, String> {
+    let Some(raw) = env_trimmed(env, "PRUSIK_OBJECT_FORMAT") else {
+        return Ok(ObjectFormat::Sha1);
+    };
+    if raw.eq_ignore_ascii_case("sha1") {
+        Ok(ObjectFormat::Sha1)
+    } else if raw.eq_ignore_ascii_case("sha256") {
+        Ok(ObjectFormat::Sha256)
+    } else {
+        Err(format!(
+            "invalid PRUSIK_OBJECT_FORMAT: expected \"sha1\" or \"sha256\", got {raw:?}"
+        ))
+    }
+}
+
+fn parse_env_admission(env: &BTreeMap<String, String>) -> Result<AdmissionPolicy, String> {
+    let Some(raw) = env_trimmed(env, "PRUSIK_OPEN_ADMISSION") else {
+        return Ok(AdmissionPolicy::Closed);
+    };
+    if raw.eq_ignore_ascii_case("false") {
+        Ok(AdmissionPolicy::Closed)
+    } else if raw.eq_ignore_ascii_case("true") {
+        Ok(AdmissionPolicy::Open)
+    } else {
+        Err(format!(
+            "invalid PRUSIK_OPEN_ADMISSION: expected \"true\" or \"false\", got {raw:?}"
+        ))
     }
 }
 
@@ -225,6 +272,102 @@ impl KnotSettings {
     ) -> Result<Self, serde_json::Error> {
         let raw: RawKnotSettings = serde_json::from_str(json)?;
         Ok(raw.resolve(profile))
+    }
+
+    /// Parses all shared `PRUSIK_*` environment variables into a validated
+    /// [`KnotSettings`] using `profile`'s default `pack_limits` and
+    /// `read_budgets`.
+    ///
+    /// Fails fast with errors naming the offending `PRUSIK_*` variable when
+    /// any configured value is malformed.
+    pub fn from_env_map(
+        env: &BTreeMap<String, String>,
+        profile: RuntimeProfile,
+    ) -> Result<Self, String> {
+        let hostname = env_trimmed(env, "PRUSIK_HOSTNAME")
+            .unwrap_or_default()
+            .to_owned();
+        let service_url = match env_trimmed(env, "PRUSIK_SERVICE_URL") {
+            Some(raw) => {
+                Some(Url::parse(raw).map_err(|err| format!("invalid PRUSIK_SERVICE_URL: {err}"))?)
+            }
+            None => None,
+        };
+
+        let admins = env_csv(env, "PRUSIK_ADMINS")
+            .into_iter()
+            .map(|raw| {
+                AccountDid::new(&raw)
+                    .map_err(|err| format!("invalid PRUSIK_ADMINS entry {raw:?}: {err}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let trusted_indexers = env_csv(env, "PRUSIK_TRUSTED_INDEXERS")
+            .into_iter()
+            .map(|raw| {
+                ServiceDid::new(&raw)
+                    .map_err(|err| format!("invalid PRUSIK_TRUSTED_INDEXERS entry {raw:?}: {err}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let default_object_format = parse_env_object_format(env)?;
+        let admission = parse_env_admission(env)?;
+
+        let max_repo_bytes = parse_env_non_negative_u64(env, "PRUSIK_QUOTA_REPO_BYTES")?;
+        let max_owner_bytes = parse_env_non_negative_u64(env, "PRUSIK_QUOTA_OWNER_BYTES")?;
+        let storage_quota =
+            (max_repo_bytes.is_some() || max_owner_bytes.is_some()).then_some(StorageQuota {
+                max_repo_bytes,
+                max_owner_bytes,
+            });
+
+        let compute_offload_threshold_bytes =
+            parse_env_non_negative_u64(env, "PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES")?;
+
+        let mut compaction_policy = CompactionPolicy::default();
+        if let Some(min_l0_packs) =
+            parse_env_non_negative_u64(env, "PRUSIK_COMPACTION_MIN_L0_PACKS")?
+        {
+            compaction_policy.min_l0_packs = usize::try_from(min_l0_packs).map_err(|_| {
+                format!("invalid PRUSIK_COMPACTION_MIN_L0_PACKS: out of range ({min_l0_packs})")
+            })?;
+        }
+        if let Some(max_l0_bytes) =
+            parse_env_non_negative_u64(env, "PRUSIK_COMPACTION_MAX_L0_BYTES")?
+        {
+            compaction_policy.max_l0_bytes = max_l0_bytes;
+        }
+        if let Some(retire_grace_secs) =
+            parse_env_non_negative_u64(env, "PRUSIK_COMPACTION_RETIRE_GRACE_SECS")?
+        {
+            compaction_policy.retire_grace_secs =
+                i64::try_from(retire_grace_secs).map_err(|_| {
+                    format!(
+                        "invalid PRUSIK_COMPACTION_RETIRE_GRACE_SECS: out of range ({retire_grace_secs})"
+                    )
+                })?;
+        }
+
+        Ok(RawKnotSettings {
+            hostname,
+            service_url,
+            admins,
+            plc_url: env_trimmed(env, "PRUSIK_PLC_URL").map(str::to_owned),
+            default_object_format: Some(default_object_format),
+            admission: Some(admission),
+            crawlers: env_csv(env, "PRUSIK_CRAWLERS"),
+            contact_email: env_trimmed(env, "PRUSIK_CONTACT_EMAIL").map(str::to_owned),
+            privacy_policy_url: env_trimmed(env, "PRUSIK_PRIVACY_POLICY_URL").map(str::to_owned),
+            terms_of_service_url: env_trimmed(env, "PRUSIK_TERMS_OF_SERVICE_URL")
+                .map(str::to_owned),
+            trusted_indexers,
+            storage_quota,
+            compaction_policy: Some(compaction_policy),
+            compute_offload_threshold_bytes,
+            admin_secret: env_trimmed(env, "PRUSIK_ADMIN_SECRET").map(str::to_owned),
+            ssh_gateway_secret: env_trimmed(env, "PRUSIK_SSH_GATEWAY_SECRET").map(str::to_owned),
+        }
+        .resolve(profile))
     }
 
     /// Returns the PLC directory URL used for identity resolution.

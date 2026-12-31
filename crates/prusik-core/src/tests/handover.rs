@@ -6,7 +6,7 @@ use base64::Engine;
 use bytes::Bytes;
 use futures::executor::block_on;
 use http::{HeaderMap, StatusCode, header};
-use prusik_atrepo::{Ipld, encode as encode_cbor};
+use prusik_atproto::repo::{Ipld, encode as encode_cbor};
 use prusik_ports::{HttpResponse, RepoMetaStore, Signer};
 use prusik_types::{HandoverPhase, RecordCollection, RecordRkey, RepoDid};
 use serde_json::json;

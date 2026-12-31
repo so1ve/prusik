@@ -14,6 +14,7 @@ pub mod ids;
 pub mod policy;
 pub mod record;
 pub mod tid;
+pub mod time;
 
 pub use error::{ParseError, WireError, WireErrorDetail};
 pub use git::{
@@ -23,7 +24,7 @@ pub use git::{
 pub use hex::{decode_hex, decode_hex_byte, lowercase_hex};
 pub use ids::{
     AccountDid, AtUri, ClonePath, DidRkey, Handle, KnotId, LabelKey, Nsid, RecordCollection,
-    RecordRkey, RepoDid, RepoRkey, ServiceDid, UnixSeconds,
+    RecordRkey, RepoDid, RepoRkey, ServiceDid,
 };
 pub use policy::{
     AdmissionPolicy, Capability, ContributionPolicy, HandoverPhase, ImportStatusKind, RepoRole,
@@ -35,6 +36,7 @@ pub use record::{
     dag_cbor_cid,
 };
 pub use tid::{Tid, TidClock};
+pub use time::UnixSeconds;
 
 /// Constant-time byte-slice comparison avoiding early-return timing leaks.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

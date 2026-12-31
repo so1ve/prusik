@@ -160,30 +160,79 @@ async fn resolve_knot_did(client: &XrpcClient<'_>) -> Result<KnotId, String> {
         .map_err(|e| format!("{} failed: {e}", DescribeKnot::NSID))
 }
 
-async fn call_admin<P: XrpcProcedure>(
-    client: &XrpcClient<'_>,
-    input: &P::Input,
-    auth: XrpcAuth<'_>,
+struct AdminSession<'a> {
+    client: &'a XrpcClient<'a>,
+    auth: XrpcAuth<'a>,
     raw_json: bool,
-    format_human: impl FnOnce(P::Output) -> Result<String, String>,
-) -> Result<String, String> {
-    let resp = client
-        .call_raw::<P>(input, auth)
-        .await
-        .map_err(|e| e.to_string())?;
-    if raw_json {
-        return Ok(raw_json_output(&resp.body));
+}
+
+impl<'a> AdminSession<'a> {
+    async fn call<P: XrpcProcedure>(
+        self,
+        input: &P::Input,
+        format_human: impl FnOnce(P::Output) -> Result<String, String>,
+    ) -> Result<String, String> {
+        let resp = self
+            .client
+            .call_raw::<P>(input, self.auth)
+            .await
+            .map_err(|e| e.to_string())?;
+        if self.raw_json {
+            return Ok(raw_json_output(&resp.body));
+        }
+
+        let slice = if resp.body.iter().all(u8::is_ascii_whitespace) {
+            b"{}".as_slice()
+        } else {
+            &resp.body
+        };
+        let parsed: P::Output = serde_json::from_slice(slice)
+            .map_err(|e| format!("invalid {} response: {e}", P::NSID))?;
+
+        format_human(parsed)
     }
 
-    let slice = if resp.body.iter().all(u8::is_ascii_whitespace) {
-        b"{}".as_slice()
-    } else {
-        &resp.body
-    };
-    let parsed: P::Output =
-        serde_json::from_slice(slice).map_err(|e| format!("invalid {} response: {e}", P::NSID))?;
+    async fn create_knot_record<R: serde::Serialize>(
+        self,
+        collection: &str,
+        account_did: &AccountDid,
+        record: R,
+        record_kind: &str,
+        action: &str,
+    ) -> Result<String, String> {
+        let knot_did = resolve_knot_did(self.client).await?;
+        let record = serde_json::to_value(record)
+            .map_err(|e| format!("failed to serialize {record_kind} record: {e}"))?;
+        let input = CreateRecordInput {
+            repo: knot_did.as_str().to_owned(),
+            collection: collection.to_owned(),
+            rkey: Some(account_did.as_str().to_owned()),
+            record,
+            swap_commit: None,
+        };
+        self.call::<CreateRecord>(&input, |out| {
+            Ok(format!("{action} {account_did} ({})", out.uri))
+        })
+        .await
+    }
 
-    format_human(parsed)
+    async fn delete_knot_record(
+        self,
+        collection: &str,
+        account_did: &AccountDid,
+        action: &str,
+    ) -> Result<String, String> {
+        let knot_did = resolve_knot_did(self.client).await?;
+        let input = DeleteRecordInput {
+            repo: knot_did.as_str().to_owned(),
+            collection: collection.to_owned(),
+            rkey: account_did.as_str().to_owned(),
+            swap_record: None,
+            swap_commit: None,
+        };
+        self.call::<DeleteRecord>(&input, |_| Ok(format!("{action} {account_did}")))
+            .await
+    }
 }
 
 /// Executes a `prusik admin` command against a remote knot and returns the
@@ -205,106 +254,79 @@ pub async fn run(args: &AdminArgs) -> Result<String, String> {
     let client = XrpcClient::new(&http, base_url.clone())
         .map_err(|e| e.to_string())?
         .with_user_agent(format!("prusik/{}", env!("CARGO_PKG_VERSION")));
+    let session = AdminSession {
+        client: &client,
+        auth,
+        raw_json: args.json,
+    };
 
     match &args.command {
         AdminCommand::CreateInviteCode { max_uses } => {
             let input = CreateInviteCodeInput {
                 max_uses: *max_uses,
             };
-            call_admin::<CreateInviteCode>(&client, &input, auth, args.json, |out| {
-                let invite_url = out.url.or(out.uri).unwrap_or_else(|| {
-                    join_url_path_and_query(base_url, &format!("invite/{}", out.code)).into()
-                });
-                let expires_at = out.expires_at.unwrap_or_else(|| "-".to_owned());
+            session
+                .call::<CreateInviteCode>(&input, |out| {
+                    let invite_url = out.url.or(out.uri).unwrap_or_else(|| {
+                        join_url_path_and_query(base_url, &format!("invite/{}", out.code)).into()
+                    });
+                    let expires_at = out.expires_at.unwrap_or_else(|| "-".to_owned());
 
-                Ok(format!(
-                    "code: {}\nurl: {invite_url}\nexpiresAt: {expires_at}",
-                    out.code
-                ))
-            })
-            .await
-        }
-
-        AdminCommand::Member { command } => {
-            let knot_did = resolve_knot_did(&client).await?;
-            match command {
-                MemberCommand::Add { account_did } => {
-                    let record = serde_json::to_value(KnotMemberRecord::new(account_did.clone()))
-                        .map_err(|e| format!("failed to serialize member record: {e}"))?;
-                    let input = CreateRecordInput {
-                        repo: knot_did.as_str().to_owned(),
-                        collection: KNOT_MEMBER_COLLECTION.to_owned(),
-                        rkey: Some(account_did.as_str().to_owned()),
-                        record,
-                        swap_commit: None,
-                    };
-                    call_admin::<CreateRecord>(&client, &input, auth, args.json, |out| {
-                        Ok(format!("added member {account_did} ({})", out.uri))
-                    })
-                    .await
-                }
-                MemberCommand::Remove { account_did } => {
-                    let input = DeleteRecordInput {
-                        repo: knot_did.as_str().to_owned(),
-                        collection: KNOT_MEMBER_COLLECTION.to_owned(),
-                        rkey: account_did.as_str().to_owned(),
-                        swap_record: None,
-                        swap_commit: None,
-                    };
-                    call_admin::<DeleteRecord>(&client, &input, auth, args.json, |_| {
-                        Ok(format!("removed member {account_did}"))
-                    })
-                    .await
-                }
-            }
-        }
-
-        AdminCommand::User { command } => {
-            let knot_did = resolve_knot_did(&client).await?;
-            match command {
-                UserCommand::Ban {
-                    account_did,
-                    reason,
-                } => {
-                    let record = serde_json::to_value(KnotBlockRecord::new(
-                        account_did.clone(),
-                        reason.clone(),
+                    Ok(format!(
+                        "code: {}\nurl: {invite_url}\nexpiresAt: {expires_at}",
+                        out.code
                     ))
-                    .map_err(|e| format!("failed to serialize block record: {e}"))?;
-                    let input = CreateRecordInput {
-                        repo: knot_did.as_str().to_owned(),
-                        collection: KNOT_BLOCK_COLLECTION.to_owned(),
-                        rkey: Some(account_did.as_str().to_owned()),
-                        record,
-                        swap_commit: None,
-                    };
-                    call_admin::<CreateRecord>(&client, &input, auth, args.json, |out| {
-                        Ok(format!("banned user {account_did} ({})", out.uri))
-                    })
-                    .await
-                }
-                UserCommand::Unban { account_did } => {
-                    let input = DeleteRecordInput {
-                        repo: knot_did.as_str().to_owned(),
-                        collection: KNOT_BLOCK_COLLECTION.to_owned(),
-                        rkey: account_did.as_str().to_owned(),
-                        swap_record: None,
-                        swap_commit: None,
-                    };
-                    call_admin::<DeleteRecord>(&client, &input, auth, args.json, |_| {
-                        Ok(format!("unbanned user {account_did}"))
-                    })
-                    .await
-                }
-            }
+                })
+                .await
         }
+
+        AdminCommand::Member { command } => match command {
+            MemberCommand::Add { account_did } => {
+                session
+                    .create_knot_record(
+                        KNOT_MEMBER_COLLECTION,
+                        account_did,
+                        KnotMemberRecord::new(account_did.clone()),
+                        "member",
+                        "added member",
+                    )
+                    .await
+            }
+            MemberCommand::Remove { account_did } => {
+                session
+                    .delete_knot_record(KNOT_MEMBER_COLLECTION, account_did, "removed member")
+                    .await
+            }
+        },
+
+        AdminCommand::User { command } => match command {
+            UserCommand::Ban {
+                account_did,
+                reason,
+            } => {
+                session
+                    .create_knot_record(
+                        KNOT_BLOCK_COLLECTION,
+                        account_did,
+                        KnotBlockRecord::new(account_did.clone(), reason.clone()),
+                        "block",
+                        "banned user",
+                    )
+                    .await
+            }
+            UserCommand::Unban { account_did } => {
+                session
+                    .delete_knot_record(KNOT_BLOCK_COLLECTION, account_did, "unbanned user")
+                    .await
+            }
+        },
 
         AdminCommand::RepairHandover { repo_did } => {
             let input = RepairHandoverInput {
                 repo: repo_did.clone(),
             };
-            call_admin::<RepairHandover>(&client, &input, auth, args.json, |out| {
-                match (repo_did, out) {
+            session
+                .call::<RepairHandover>(&input, |out| match (repo_did, out) {
                     (Some(_), RepairHandoverOut::Repo { repo, records }) => {
                         Ok(format!("repo: {repo}\nrecords: {records}"))
                     }
@@ -312,9 +334,8 @@ pub async fn run(args: &AdminArgs) -> Result<String, String> {
                         Ok(format!("sweeping: {sweeping}"))
                     }
                     _ => Err(format!("invalid {} response", RepairHandover::NSID)),
-                }
-            })
-            .await
+                })
+                .await
         }
     }
 }

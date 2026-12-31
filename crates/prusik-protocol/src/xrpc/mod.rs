@@ -7,6 +7,9 @@ pub mod types;
 
 #[doc(hidden)]
 pub mod __private {
+    use std::fmt;
+    use std::str::FromStr;
+
     pub use prusik_types::WireError;
     pub use url;
 
@@ -19,6 +22,140 @@ pub mod __private {
 
     pub fn first_non_empty_param<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
         first_param(pairs, key).filter(|v| !v.is_empty())
+    }
+
+    pub fn decode_required<T>(pairs: &[(String, String)], key: &str) -> Result<T, WireError>
+    where
+        T: FromStr,
+        T::Err: fmt::Display,
+    {
+        let raw = first_non_empty_param(pairs, key)
+            .ok_or_else(|| WireError::invalid_request(format!("missing {key} parameter")))?;
+        raw.parse::<T>()
+            .map_err(|err| WireError::invalid_request(format!("invalid {key} parameter: {err}")))
+    }
+
+    pub fn decode_optional<T>(pairs: &[(String, String)], key: &str) -> Result<Option<T>, WireError>
+    where
+        T: FromStr,
+        T::Err: fmt::Display,
+    {
+        match first_non_empty_param(pairs, key) {
+            None => Ok(None),
+            Some(raw) => raw.parse::<T>().map(Some).map_err(|err| {
+                WireError::invalid_request(format!("invalid {key} parameter: {err}"))
+            }),
+        }
+    }
+
+    pub fn decode_default<T>(pairs: &[(String, String)], key: &str) -> Result<T, WireError>
+    where
+        T: Default + FromStr,
+        T::Err: fmt::Display,
+    {
+        match first_non_empty_param(pairs, key) {
+            None => Ok(T::default()),
+            Some(raw) => raw.parse::<T>().map_err(|err| {
+                WireError::invalid_request(format!("invalid {key} parameter: {err}"))
+            }),
+        }
+    }
+
+    pub fn decode_default_bool(pairs: &[(String, String)], key: &str) -> bool {
+        matches!(first_param(pairs, key), Some("true" | "1"))
+    }
+
+    pub fn decode_limit<T>(
+        pairs: &[(String, String)],
+        key: &str,
+        default: T,
+        max: T,
+        strict: bool,
+    ) -> Result<T, WireError>
+    where
+        T: FromStr + Ord + Copy + fmt::Display + From<u8>,
+    {
+        let Some(raw) = first_non_empty_param(pairs, key) else {
+            return Ok(default);
+        };
+        let parsed = raw
+            .parse::<T>()
+            .map_err(|_| WireError::invalid_request(format!("{key} must be a positive integer")))?;
+        let one = T::from(1u8);
+        if strict {
+            if parsed < one || parsed > max {
+                return Err(WireError::invalid_request(format!(
+                    "{key} must be between 1 and {max}"
+                )));
+            }
+            Ok(parsed)
+        } else {
+            Ok(parsed.clamp(one, max))
+        }
+    }
+
+    pub fn decode_opt_limit<T>(
+        pairs: &[(String, String)],
+        key: &str,
+    ) -> Result<Option<T>, WireError>
+    where
+        T: FromStr,
+    {
+        match first_non_empty_param(pairs, key) {
+            None => Ok(None),
+            Some(raw) => raw
+                .parse::<T>()
+                .map(Some)
+                .map_err(|_| WireError::invalid_request(format!("{key} must be an integer"))),
+        }
+    }
+
+    pub fn decode_csv<T>(
+        pairs: &[(String, String)],
+        key: &str,
+        non_empty: bool,
+        max: Option<usize>,
+    ) -> Result<Vec<T>, WireError>
+    where
+        T: FromStr,
+    {
+        let mut items = Vec::new();
+        for (k, v) in pairs {
+            if k != key {
+                continue;
+            }
+            for part in v.split(',') {
+                let seg = part.trim();
+                if seg.is_empty() {
+                    continue;
+                }
+                if let Some(limit) = max
+                    && items.len() >= limit
+                {
+                    return Err(WireError::invalid_request(format!(
+                        "requested {key} exceeds limit {limit}"
+                    )));
+                }
+                let parsed = seg
+                    .parse::<T>()
+                    .map_err(|_| WireError::invalid_request(format!("invalid {key}: {seg}")))?;
+                items.push(parsed);
+            }
+        }
+        if non_empty && items.is_empty() {
+            return Err(WireError::invalid_request(format!(
+                "missing {key} parameter"
+            )));
+        }
+        Ok(items)
+    }
+
+    pub fn append_query_param<T: fmt::Display>(
+        ser: &mut url::form_urlencoded::Serializer<'_, String>,
+        key: &str,
+        value: &T,
+    ) {
+        ser.append_pair(key, &value.to_string());
     }
 }
 

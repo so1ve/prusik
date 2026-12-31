@@ -1,26 +1,17 @@
 //! Pure HTTP-free domain logic for Tangled 1.0 social records, ATProto blob
 //! uploads, record version history, and patch submissions.
 
-use std::collections::BTreeSet;
-
 use bytes::Bytes;
 use http::StatusCode;
 use prusik_ports::{
-    HostedRepo, ListRecordVersionsQuery, ListRecordsQuery, PortError, PushCommitTx, PutOptions,
-    RecordWriteKind, RefUpdate, RepoPatch, SocialStanding, StoredBlobMeta, SwapCondition,
+    CommitHead, HostedRepo, ListRecordVersionsQuery, PortError, PutOptions, RefUpdate, RepoPatch,
+    SocialStanding, StoredBlobMeta,
 };
 use prusik_protocol::xrpc::NotFoundStyle;
 use prusik_protocol::xrpc::types::{CommitMeta, CreateRecordOut, DeleteRecordOut, EmptyObject};
-use prusik_social::{
-    COLLABORATOR_COLLECTION, ClaimedBlob, INDEXER_ALLOW_COLLECTION, INDEXER_BLOCKS_COLLECTION,
-    PreparedRecordWrite, SocialActor, SubmitPatchInput, TICKET_COLLECTION, WriteRecordInput,
-    blob_object_key, decode_indexer_blocks, indexer_allow_collection, indexer_blocks_collection,
-    is_versioned_social_collection, plan_create_record, plan_delete_record, plan_put_record,
-    plan_submit_patch, validate_upload_blob,
-};
 use prusik_types::{
-    AccountDid, AtUri, ContributionPolicy, RecordAddress, RecordCollection, RecordRkey,
-    RefTransition, RepoDid, ServiceDid, UnixSeconds, Visibility, WireError,
+    AccountDid, AtUri, RecordAddress, RecordCid, RecordCollection, RecordRkey, RefTransition,
+    RepoDid, ServiceDid, UnixSeconds, Visibility, WireError,
 };
 use serde::{Serialize, Serializer};
 use serde_json::Value;
@@ -29,7 +20,15 @@ use crate::KnotService;
 use crate::access::policy;
 use crate::domain::spaces;
 use crate::http_types::CoreResult;
-use crate::store::commit;
+use crate::social::acl::contributes;
+use crate::social::{
+    COLLABORATOR_COLLECTION, ClaimedBlob, INDEXER_ALLOW_COLLECTION, INDEXER_BLOCKS_COLLECTION,
+    PreparedRecordWrite, SocialActor, SubmitPatchInput, TICKET_COLLECTION, WriteRecordInput,
+    blob_object_key, plan_create_record, plan_delete_record, plan_put_record, plan_submit_patch,
+    validate_upload_blob,
+};
+use crate::store::commit::CommitOptions;
+use crate::store::publish;
 
 pub const RECORD_VERSIONS_DEFAULT: u32 = 100;
 pub const RECORD_VERSIONS_MAX: u32 = 500;
@@ -80,6 +79,37 @@ pub enum RecordWriteOutcome {
     Created(CreateRecordOut),
     Deleted(DeleteRecordOut),
     Empty,
+}
+
+impl RecordWriteOutcome {
+    fn no_op(repo: &RepoDid, address: &RecordAddress, cid: RecordCid) -> Self {
+        Self::Created(CreateRecordOut {
+            uri: address.at_uri(repo).as_str().to_owned(),
+            cid: cid.to_string(),
+            commit: None,
+            validation_status: Some("valid".to_owned()),
+            change_id: None,
+        })
+    }
+
+    fn committed(
+        repo: &RepoDid,
+        address: &RecordAddress,
+        cid: RecordCid,
+        head: &CommitHead,
+        change_id: Option<String>,
+    ) -> Self {
+        Self::Created(CreateRecordOut {
+            uri: address.at_uri(repo).as_str().to_owned(),
+            cid: cid.to_string(),
+            commit: Some(CommitMeta {
+                cid: head.cid.to_string(),
+                rev: head.rev.as_str().to_owned(),
+            }),
+            validation_status: Some("valid".to_owned()),
+            change_id,
+        })
+    }
 }
 
 impl Serialize for RecordWriteOutcome {
@@ -170,7 +200,7 @@ pub async fn upload_and_register_blob(
                 mime_type: claimed.mime_type.clone(),
                 size: claimed.size,
                 rev: head.map(|h| h.head.rev),
-                created_at_secs: svc.clock.now_unix_seconds(),
+                created_at_secs: svc.now_unix_seconds(),
             },
         )
         .await?;
@@ -196,9 +226,7 @@ pub async fn upload_blob(
         && (actor == &hosted.owner
             || svc.is_admin(actor)
             || standing.role.can_push()
-            || (hosted.visibility == Visibility::Public
-                && (standing.contribution_policy == ContributionPolicy::Anyone
-                    || standing.contribution_policy.allows(standing.role))));
+            || (hosted.visibility == Visibility::Public && contributes(&standing)));
     if !allowed {
         return Err(WireError::forbidden(
             "actor is not permitted to upload blobs to this repository",
@@ -208,22 +236,14 @@ pub async fn upload_blob(
     upload_and_register_blob(svc, hosted, body, content_type_hint).await
 }
 
-/// Lists historical versions for a versioned Tangled social record
+/// Lists historical versions for a validated versioned Tangled social record
 /// (`org.tangled.repo.listRecordVersions`), returning `404 NotFound` when no
 /// versions exist.
 pub async fn list_record_versions(
     svc: &KnotService,
     repo: &HostedRepo,
-    uri: &str,
     query: ListRecordVersionsQuery,
 ) -> CoreResult<ListRecordVersionsOut> {
-    if !is_versioned_social_collection(query.collection.as_str()) {
-        return Err(WireError::invalid_request(format!(
-            "{} isn't a collection this knot keeps version chains for",
-            query.collection
-        )));
-    }
-
     let canonical_uri = format!(
         "at://{}/{}/{}",
         repo.did.as_str(),
@@ -234,15 +254,6 @@ pub async fn list_record_versions(
     let offset = query.offset;
 
     let page = svc.meta.list_record_versions(&repo.did, query).await?;
-
-    if !uri.is_empty() && uri != canonical_uri {
-        tracing::debug!(
-            raw_uri = %uri,
-            canonical_uri = %canonical_uri,
-            "canonicalized record version URI"
-        );
-    }
-
     if page.total == 0 {
         return Err(WireError::not_found(format!(
             "no record at {canonical_uri}"
@@ -385,13 +396,7 @@ async fn try_write_repo_record_once(
 
     match prepared_write {
         PreparedRecordWrite::NoOpExisting { address, cid } => {
-            Ok(RecordWriteOutcome::Created(CreateRecordOut {
-                uri: address.at_uri(&hosted.did).as_str().to_owned(),
-                cid: cid.to_string(),
-                commit: None,
-                validation_status: Some("valid".to_owned()),
-                change_id: None,
-            }))
+            Ok(RecordWriteOutcome::no_op(&hosted.did, &address, cid))
         }
         PreparedRecordWrite::Write(plan) => {
             let publish = plan
@@ -413,131 +418,57 @@ async fn try_write_repo_record_once(
                     })
             });
 
-            let is_lease_policy_change = hosted.visibility == Visibility::Private
+            let mut lease_policy_snapshot = if hosted.visibility == Visibility::Private
                 && (publish
                     || matches!(
                         collection_str.as_str(),
                         INDEXER_ALLOW_COLLECTION | INDEXER_BLOCKS_COLLECTION
-                    ));
-            let mut affected_indexers = BTreeSet::new();
-            let mut max_lease_ver = 0u64;
-            if is_lease_policy_change {
-                match svc.meta.list_leases(&hosted.did).await {
-                    Ok(leases) => {
-                        for lease in leases {
-                            max_lease_ver = max_lease_ver.max(lease.lease_version);
-                            if lease.expires_at > now {
-                                affected_indexers.insert(lease.indexer);
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            repo = %hosted.did,
-                            error = %err,
-                            "failed to snapshot leases before private space policy change"
-                        );
-                    }
-                }
+                    )) {
+                Some(
+                    spaces::prepare_lease_policy_change(
+                        svc,
+                        &hosted.did,
+                        collection_str.as_str(),
+                        plan.address.rkey().as_str(),
+                        &plan.write.kind,
+                        now,
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
 
-                if collection_str == INDEXER_ALLOW_COLLECTION
-                    && let Ok(indexer) = ServiceDid::new(plan.address.rkey().as_str())
-                {
-                    affected_indexers.insert(indexer);
-                }
-                if collection_str == INDEXER_BLOCKS_COLLECTION {
-                    affected_indexers.extend(svc.config.trusted_indexers.iter().cloned());
-                    match policy::blocked_indexers_for_repo(svc, &hosted.did).await {
-                        Ok(prev_blocked) => affected_indexers.extend(prev_blocked),
-                        Err(err) => {
-                            tracing::warn!(
-                                repo = %hosted.did,
-                                error = %err,
-                                "failed to read previous blocked indexers before blocks update"
-                            );
-                        }
-                    }
-                    if let RecordWriteKind::Put { body, .. } = &plan.write.kind
-                        && let Ok(new_blocked) = decode_indexer_blocks(body)
-                    {
-                        affected_indexers.extend(new_blocked);
-                    }
-                }
-            }
-
-            let mut writes = Vec::new();
-            if hosted.visibility == Visibility::Private && publish {
-                let allow_col = indexer_allow_collection();
-                let mut cursor: Option<String> = None;
-                loop {
-                    let page = svc
-                        .meta
-                        .list_records(
-                            &hosted.did,
-                            ListRecordsQuery {
-                                collection: allow_col.clone(),
-                                limit: 100,
-                                cursor: cursor.clone(),
-                                reverse: true,
-                            },
-                        )
-                        .await?;
-                    let page_len = page.len();
-                    let mut next_cursor: Option<String> = None;
-                    for rec in page {
-                        let rkey_str = rec.rkey.as_str().to_owned();
-                        if let Ok(indexer) = ServiceDid::new(&rkey_str) {
-                            affected_indexers.insert(indexer);
-                        }
-                        writes.push(commit::delete_record_write(
-                            allow_col.clone(),
-                            rec.rkey,
-                            SwapCondition::Any,
-                        ));
-                        next_cursor = Some(rkey_str);
-                    }
-                    if page_len < 100 {
-                        break;
-                    }
-                    match next_cursor {
-                        Some(next) if Some(&next) != cursor.as_ref() => cursor = Some(next),
-                        _ => break,
-                    }
-                }
-
-                let blocks_col = indexer_blocks_collection();
-                if svc
-                    .meta
-                    .record(&hosted.did, &blocks_col, &RecordRkey::self_key())
-                    .await?
-                    .is_some()
-                {
-                    writes.push(commit::delete_record_write(
-                        blocks_col,
-                        RecordRkey::self_key(),
-                        SwapCondition::Any,
-                    ));
-                }
-            }
+            let mut writes = if hosted.visibility == Visibility::Private && publish {
+                let affected = &mut lease_policy_snapshot
+                    .as_mut()
+                    .expect("publish on private repo captures lease snapshot")
+                    .affected_indexers;
+                spaces::build_publish_cleanup_writes(svc, &hosted.did, affected).await?
+            } else {
+                Vec::new()
+            };
             writes.push(plan.write);
 
-            let committed = spaces::commit_records_and_notify(
+            let committed = publish::commit_records_and_notify(
                 svc,
                 &hosted.did,
                 post_visibility,
                 writes,
-                Some((actor, now)),
-                repo_patch,
-                publish,
+                CommitOptions {
+                    version_stamp: Some((actor, now)),
+                    repo_patch,
+                    onboarding: publish,
+                },
             )
             .await?;
 
-            if is_lease_policy_change {
-                spaces::notify_policy_lease_change(
+            if let Some(snapshot) = lease_policy_snapshot {
+                publish::notify_policy_lease_change(
                     svc,
                     &hosted.did,
-                    &affected_indexers,
-                    max_lease_ver,
+                    &snapshot.affected_indexers,
+                    snapshot.max_lease_version,
                 )
                 .await;
             }
@@ -559,16 +490,13 @@ async fn try_write_repo_record_once(
                 .cid
                 .ok_or_else(|| WireError::internal("missing cid on put/create write"))?;
 
-            Ok(RecordWriteOutcome::Created(CreateRecordOut {
-                uri: plan.address.at_uri(&hosted.did).as_str().to_owned(),
-                cid: cid.to_string(),
-                commit: Some(CommitMeta {
-                    cid: committed.head.cid.to_string(),
-                    rev: committed.head.rev.as_str().to_owned(),
-                }),
-                validation_status: Some("valid".to_owned()),
-                change_id: committed.last_change_id,
-            }))
+            Ok(RecordWriteOutcome::committed(
+                &hosted.did,
+                &plan.address,
+                cid,
+                &committed.head,
+                committed.last_change_id,
+            ))
         }
     }
 }
@@ -603,13 +531,7 @@ pub async fn submit_patch(
 
     match prepared {
         PreparedRecordWrite::NoOpExisting { address, cid } => {
-            Ok(RecordWriteOutcome::Created(CreateRecordOut {
-                uri: address.at_uri(&hosted.did).as_str().to_owned(),
-                cid: cid.to_string(),
-                commit: None,
-                validation_status: Some("valid".to_owned()),
-                change_id: None,
-            }))
+            Ok(RecordWriteOutcome::no_op(&hosted.did, &address, cid))
         }
         PreparedRecordWrite::Write(plan) => {
             let current_refs = svc.meta.list_refs(&hosted.did).await?;
@@ -631,53 +553,27 @@ pub async fn submit_patch(
                 }
             }
 
-            let mut writes = vec![plan.write];
-            let prepared_commit = commit::prepare_at_commit(
+            let committed = publish::commit_push_and_notify(
                 svc,
                 &hosted.did,
                 hosted.visibility,
-                &mut writes,
+                vec![plan.write],
+                ref_updates,
                 Some((actor, now)),
             )
             .await?;
-            let change_id = prepared_commit.last_change_id;
-            let head = prepared_commit.signed.head.clone();
-
-            svc.meta
-                .commit_push(
-                    &hosted.did,
-                    PushCommitTx {
-                        ref_updates,
-                        new_default_branch: None,
-                        pack: None,
-                        record_writes: writes,
-                        at_commit: Some(prepared_commit.signed),
-                        outbox: Some(prepared_commit.notify.outbox.clone()),
-                    },
-                )
-                .await?;
-
-            if hosted.visibility == Visibility::Public {
-                commit::deliver_public_commit(svc, &hosted.did, &prepared_commit.notify, false)
-                    .await;
-            } else {
-                spaces::notify_private_write(svc, &hosted.did, &prepared_commit.notify).await;
-            }
 
             let cid = plan
                 .cid
                 .ok_or_else(|| WireError::internal("missing patch record cid"))?;
 
-            Ok(RecordWriteOutcome::Created(CreateRecordOut {
-                uri: plan.address.at_uri(&hosted.did).as_str().to_owned(),
-                cid: cid.to_string(),
-                commit: Some(CommitMeta {
-                    cid: head.cid.to_string(),
-                    rev: head.rev.as_str().to_owned(),
-                }),
-                validation_status: Some("valid".to_owned()),
-                change_id,
-            }))
+            Ok(RecordWriteOutcome::committed(
+                &hosted.did,
+                &plan.address,
+                cid,
+                &committed.head,
+                committed.last_change_id,
+            ))
         }
     }
 }

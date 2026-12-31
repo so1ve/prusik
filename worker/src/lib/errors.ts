@@ -121,9 +121,33 @@ export class PortBridgeError extends Error {
   }
 }
 
+/**
+ * Normalizes a thrown `fetch()` / body-stream error into a `PortBridgeError`,
+ * preserving existing `PortBridgeError` instances and mapping `TimeoutError` /
+ * `AbortError` to `timeout` and other network failures to `unavailable`.
+ */
+export function mapFetchTransportError(err: unknown, context: string): PortBridgeError {
+  if (err instanceof PortBridgeError) {
+    return err;
+  }
+  if (err instanceof DOMException && (err.name === "TimeoutError" || err.name === "AbortError")) {
+    return PortBridgeError.timeout(`${context} timed out: ${err.message}`);
+  }
+  return PortBridgeError.unavailable(
+    `${context} failed: ${err instanceof Error ? err.message : String(err)}`,
+  );
+}
+
 function errorToPortDto(err: unknown): PortErrorDto {
   if (err instanceof PortBridgeError) {
     return err.toDto();
+  }
+  if (err instanceof Error && "portErrorJson" in err && typeof err.portErrorJson === "string") {
+    try {
+      return JSON.parse(err.portErrorJson) as PortErrorDto;
+    } catch {
+      // Fall through to generic error mapping.
+    }
   }
   const message = err instanceof Error ? err.message : String(err);
   if (

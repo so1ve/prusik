@@ -1,5 +1,3 @@
-use std::ops::ControlFlow;
-
 use gix_actor::SignatureRef;
 use gix_object::bstr::ByteSlice;
 use prusik_types::{BranchName, ObjectFormat, ObjectKind, Oid, RepoPath, UnixSeconds};
@@ -101,6 +99,12 @@ pub struct Tree {
     pub entries: Vec<TreeEntry>,
 }
 
+impl Tree {
+    pub fn find_entry(&self, name: &str) -> Option<&TreeEntry> {
+        self.entries.iter().find(|entry| entry.name == name)
+    }
+}
+
 /// Entry resolved by walking a path inside a tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PathEntry {
@@ -181,22 +185,12 @@ fn parse_identity(signature: SignatureRef<'_>) -> Result<Identity, ReadsError> {
     })
 }
 
-fn parse_hex_oid(raw: &gix_object::bstr::BStr) -> Result<Oid, ReadsError> {
-    gix_hash::ObjectId::from_hex(raw)
-        .map(Oid::from)
-        .map_err(decode_err)
-}
-
 /// Parses raw Git commit object bytes using the hash format implied by `id`.
 pub fn parse_commit(id: Oid, data: &[u8]) -> Result<Commit, ReadsError> {
     let kind = id.format().kind();
     let decoded = gix_object::CommitRef::from_bytes(data, kind).map_err(decode_err)?;
-    let tree = parse_hex_oid(decoded.tree)?;
-    let parents = decoded
-        .parents
-        .iter()
-        .map(|raw| parse_hex_oid(raw))
-        .collect::<Result<Vec<_>, _>>()?;
+    let tree = Oid::from(decoded.tree());
+    let parents: Vec<Oid> = decoded.parents().map(Oid::from).collect();
     let author = parse_identity(decoded.author().map_err(decode_err)?)?;
     let committer = parse_identity(decoded.committer().map_err(decode_err)?)?;
 
@@ -243,56 +237,47 @@ pub fn parse_tag(format: ObjectFormat, data: &[u8]) -> Result<ParsedTag, ReadsEr
     })
 }
 
-fn strip_config_comment(line: &str) -> String {
-    let flow = line.chars().try_fold(
-        (String::new(), false, false),
-        |(mut out, quoted, escaped), ch| match (escaped, quoted, ch) {
-            (false, false, '#' | ';') => ControlFlow::Break(out),
-            (false, _, '"') => {
-                out.push(ch);
-                ControlFlow::Continue((out, !quoted, false))
+fn strip_config_comment(line: &str) -> &str {
+    let mut quoted = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+        } else {
+            match ch {
+                '#' | ';' if !quoted => return &line[..idx],
+                '"' => quoted = !quoted,
+                '\\' => escaped = true,
+                _ => {}
             }
-            (false, _, '\\') => {
-                out.push(ch);
-                ControlFlow::Continue((out, quoted, true))
-            }
-            _ => {
-                out.push(ch);
-                ControlFlow::Continue((out, quoted, false))
-            }
-        },
-    );
-    match flow {
-        ControlFlow::Continue((out, ..)) | ControlFlow::Break(out) => out,
+        }
     }
+
+    line
 }
 
 fn unquote_config_value(raw: &str) -> String {
-    raw.trim()
-        .chars()
-        .fold((String::new(), false), |(mut out, escaped), ch| {
-            match (escaped, ch) {
-                (true, 'n') => {
-                    out.push('\n');
-                    (out, false)
-                }
-                (true, 't') => {
-                    out.push('\t');
-                    (out, false)
-                }
-                (true, 'b') => {
-                    out.push('\u{0008}');
-                    (out, false)
-                }
-                (false, '\\') => (out, true),
-                (false, '"') => (out, false),
-                (_, other) => {
-                    out.push(other);
-                    (out, false)
-                }
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in raw.trim().chars() {
+        if escaped {
+            out.push(match ch {
+                'n' => '\n',
+                't' => '\t',
+                'b' => '\u{0008}',
+                other => other,
+            });
+            escaped = false;
+        } else {
+            match ch {
+                '\\' => escaped = true,
+                '"' => {}
+                other => out.push(other),
             }
-        })
-        .0
+        }
+    }
+
+    out
 }
 
 /// Parses `.gitmodules` INI content into structured submodule entries.
@@ -320,8 +305,7 @@ pub fn parse_gitmodules(content: &str) -> Vec<Submodule> {
     let mut current: Option<Partial> = None;
 
     for raw_line in content.lines() {
-        let stripped = strip_config_comment(raw_line);
-        let line = stripped.trim();
+        let line = strip_config_comment(raw_line).trim();
         if let Some(rest) = line.strip_prefix("[submodule \"")
             && let Some(name) = rest.strip_suffix("\"]")
         {

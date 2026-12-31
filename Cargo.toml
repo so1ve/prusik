@@ -39,14 +39,12 @@ p256 = { version = "0.14", default-features = false, features = ["alloc", "ecdsa
 percent-encoding = "2"
 proc-macro2 = "1"
 prusik-atproto = { path = "crates/prusik-atproto" }
-prusik-atrepo = { path = "crates/prusik-atrepo" }
 prusik-core = { path = "crates/prusik-core" }
 prusik-git = { path = "crates/prusik-git" }
 prusik-macros = { path = "crates/prusik-macros" }
 prusik-ports = { path = "crates/prusik-ports" }
 prusik-protocol = { path = "crates/prusik-protocol" }
 prusik-reads = { path = "crates/prusik-reads" }
-prusik-social = { path = "crates/prusik-social" }
 prusik-sqlite = { path = "crates/prusik-sqlite" }
 prusik-ssh = { path = "crates/prusik-ssh" }
 prusik-testutil = { path = "crates/prusik-testutil" }

@@ -4,11 +4,11 @@ use bytes::Bytes;
 use gengo_language::{Category, Language};
 use prusik_types::{ObjectKind, Oid};
 
+use crate::GitReadEngine;
+use crate::cache::{BudgetTracker, dedup_oids, next_bounded_batch};
 use crate::error::ReadsError;
-use crate::history::BudgetTracker;
 use crate::objects::{EntryKind, MAX_TREE_DEPTH, TreeEntry};
 use crate::wire::{LanguageOut, LanguagesOut, ListLanguagesParams};
-use crate::{GitReadEngine, dedup_oids};
 
 const SAMPLE_READ_LIMIT: usize = 16 * 1024;
 const CONTENT_SIZE_LIMIT: u64 = 256 * 1024;
@@ -35,6 +35,21 @@ const GENERATED_FILENAMES: &[&str] = &[
     "flake.lock",
     "module.bazel.lock",
     ".terraform.lock.hcl",
+];
+
+const GENERATED_SUFFIXES: &[&str] = &[
+    ".d.ts",
+    ".min.js",
+    "-min.js",
+    ".min.css",
+    "-min.css",
+    ".designer.cs",
+    ".designer.vb",
+    ".feature.cs",
+    ".nib",
+    ".xcworkspacedata",
+    ".xcuserstate",
+    ".esy.lock",
 ];
 
 const VENDOR_DIRS: &[&str] = &[
@@ -83,114 +98,100 @@ const DOC_BASENAME_PREFIXES: &[&str] = &[
     "citation",
 ];
 
-fn is_dotfile(path: &str) -> bool {
-    path.rsplit('/')
-        .next()
-        .is_some_and(|base| base.starts_with('.') && base != ".")
+fn contains_ascii_ci(list: &[&str], value: &str) -> bool {
+    list.iter().any(|item| item.eq_ignore_ascii_case(value))
+}
+
+fn ends_with_ascii_ci(haystack: &str, suffix: &str) -> bool {
+    haystack
+        .len()
+        .checked_sub(suffix.len())
+        .and_then(|start| haystack.get(start..))
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+}
+
+fn has_dot_prefix_ascii_ci(base: &str, prefix: &str) -> bool {
+    base.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        && (base.len() == prefix.len() || base.as_bytes().get(prefix.len()) == Some(&b'.'))
+}
+
+fn is_dotfile_name(name: &str) -> bool {
+    name.starts_with('.') && name != "."
+}
+
+fn is_vendor_dir_pair(parent: &str, child: &str) -> bool {
+    (parent.eq_ignore_ascii_case("gradle") && child.eq_ignore_ascii_case("wrapper"))
+        || (parent.eq_ignore_ascii_case(".mvn") && child.eq_ignore_ascii_case("wrapper"))
+        || (contains_ascii_ci(&["spec", "specs", "test", "tests"], parent)
+            && child.eq_ignore_ascii_case("fixtures"))
+        || (contains_ascii_ci(&["doc", "docs"], parent)
+            && contains_ascii_ci(
+                &[
+                    "_build",
+                    "build",
+                    "_static",
+                    "static",
+                    "_templates",
+                    "templates",
+                    "_themes",
+                    "themes",
+                ],
+                child,
+            ))
 }
 
 fn is_vendor_dir(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    let segments: Vec<&str> = lower.split('/').collect();
-    if let Some(&first) = segments.first()
-        && TOP_LEVEL_VENDOR_DIRS.contains(&first)
-    {
-        return true;
-    }
-    if segments.iter().any(|seg| VENDOR_DIRS.contains(seg)) {
-        return true;
-    }
-    for pair in segments.windows(2) {
-        if matches!(
-            (pair[0], pair[1]),
-            ("gradle", "wrapper")
-                | (".mvn", "wrapper")
-                | ("spec" | "specs" | "test" | "tests", "fixtures")
-                | (
-                    "doc" | "docs",
-                    "_build"
-                        | "build"
-                        | "_static"
-                        | "static"
-                        | "_templates"
-                        | "templates"
-                        | "_themes"
-                        | "themes"
-                )
-        ) {
+    let mut prev: Option<&str> = None;
+    for (idx, seg) in path.split('/').enumerate() {
+        if idx == 0 && contains_ascii_ci(TOP_LEVEL_VENDOR_DIRS, seg) {
             return true;
         }
+        if contains_ascii_ci(VENDOR_DIRS, seg) {
+            return true;
+        }
+        if let Some(p) = prev
+            && is_vendor_dir_pair(p, seg)
+        {
+            return true;
+        }
+        prev = Some(seg);
     }
     false
 }
 
 fn is_doc_dir(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    let mut segments = lower.split('/');
+    let mut segments = path.split('/');
     let Some(first) = segments.next() else {
         return false;
     };
-    DOC_TOP_DIRS.contains(&first)
-        || DOC_ANY_DIRS.contains(&first)
-        || segments.any(|seg| DOC_ANY_DIRS.contains(&seg))
-}
-
-fn is_documentation_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    let mut segments = lower.split('/');
-    let Some(first) = segments.next() else {
-        return false;
-    };
-    let has_slash = lower.contains('/');
-    if has_slash && DOC_TOP_DIRS.contains(&first) {
-        return true;
-    }
-    if lower
-        .split('/')
-        .rev()
-        .skip(1)
-        .any(|seg| DOC_ANY_DIRS.contains(&seg))
-    {
-        return true;
-    }
-    let base = lower.rsplit('/').next().unwrap_or(&lower);
-    DOC_BASENAME_PREFIXES.iter().any(|prefix| {
-        base == *prefix
-            || base
-                .strip_prefix(prefix)
-                .is_some_and(|rest| rest.starts_with('.'))
-    })
-}
-
-fn is_generated_or_vendor_file(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    let base = lower.rsplit('/').next().unwrap_or(&lower);
-    if GENERATED_FILENAMES.contains(&base) {
-        return true;
-    }
-    if lower.ends_with(".d.ts")
-        || lower.ends_with(".min.js")
-        || lower.ends_with("-min.js")
-        || lower.ends_with(".min.css")
-        || lower.ends_with("-min.css")
-        || lower.ends_with(".designer.cs")
-        || lower.ends_with(".designer.vb")
-        || lower.ends_with(".feature.cs")
-        || lower.ends_with(".nib")
-        || lower.ends_with(".xcworkspacedata")
-        || lower.ends_with(".xcuserstate")
-        || lower.ends_with(".esy.lock")
-    {
-        return true;
-    }
-    if is_vendor_dir(path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("")) {
-        return true;
-    }
-    false
+    contains_ascii_ci(DOC_TOP_DIRS, first)
+        || contains_ascii_ci(DOC_ANY_DIRS, first)
+        || segments.any(|seg| contains_ascii_ci(DOC_ANY_DIRS, seg))
 }
 
 fn is_skipped_path(path: &str) -> bool {
-    is_dotfile(path) || is_documentation_path(path) || is_generated_or_vendor_file(path)
+    let (parent, base) = match path.rsplit_once('/') {
+        Some((dir, base)) => (Some(dir), base),
+        None => (None, path),
+    };
+    if is_dotfile_name(base) {
+        return true;
+    }
+    if DOC_BASENAME_PREFIXES
+        .iter()
+        .any(|prefix| has_dot_prefix_ascii_ci(base, prefix))
+    {
+        return true;
+    }
+    if contains_ascii_ci(GENERATED_FILENAMES, base)
+        || GENERATED_SUFFIXES
+            .iter()
+            .any(|suffix| ends_with_ascii_ci(base, suffix))
+    {
+        return true;
+    }
+    parent.is_some_and(|dir| is_doc_dir(dir) || is_vendor_dir(dir))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -252,35 +253,16 @@ enum PathClassification {
 }
 
 fn classify_candidates(candidates: &[Language]) -> PathClassification {
-    match candidates {
-        [] => PathClassification::Ignore,
-        [only] => match counted_language(*only) {
-            Some(counted) => PathClassification::Unambiguous(counted),
-            None => PathClassification::Ignore,
-        },
-        many => {
-            let mut first: Option<Option<CountedLanguage>> = None;
-            let mut all_same = true;
-            for &lang in many {
-                let group = counted_language(lang);
-                match first {
-                    None => first = Some(group),
-                    Some(prev) if prev != group => {
-                        all_same = false;
-                        break;
-                    }
-                    Some(_) => {}
-                }
-            }
-            if all_same {
-                match first.flatten() {
-                    Some(counted) => PathClassification::Unambiguous(counted),
-                    None => PathClassification::Ignore,
-                }
-            } else {
-                PathClassification::NeedsSample
-            }
-        }
+    let mut groups = candidates.iter().copied().map(counted_language);
+    let Some(first) = groups.next() else {
+        return PathClassification::Ignore;
+    };
+    if !groups.all(|group| group == first) {
+        return PathClassification::NeedsSample;
+    }
+    match first {
+        Some(counted) => PathClassification::Unambiguous(counted),
+        None => PathClassification::Ignore,
     }
 }
 
@@ -487,7 +469,8 @@ impl GitReadEngine {
 
             match entry.kind {
                 EntryKind::Tree => {
-                    if !is_vendor_dir(&path) && !is_dotfile(&path) && !is_doc_dir(&path) {
+                    if !is_dotfile_name(&entry.name) && !is_vendor_dir(&path) && !is_doc_dir(&path)
+                    {
                         next_level.push((path, entry.oid));
                     }
                 }
@@ -583,23 +566,17 @@ impl GitReadEngine {
         budget: &BudgetTracker,
     ) -> Result<HashMap<Oid, Bytes>, ReadsError> {
         let mut samples = HashMap::with_capacity(to_read.len());
-        let mut idx = 0usize;
+        let mut rest = to_read;
 
-        while idx < to_read.len() && !budget.is_timed_out() {
-            let mut chunk_oids = Vec::new();
-            let mut chunk_bytes = 0u64;
-            while idx < to_read.len() {
-                let (oid, size) = to_read[idx];
-                if !chunk_oids.is_empty()
-                    && (chunk_oids.len() >= LANG_SAMPLE_BATCH
-                        || chunk_bytes.saturating_add(size) > LANG_READ_BATCH_BYTES)
-                {
-                    break;
-                }
-                chunk_oids.push(oid);
-                chunk_bytes = chunk_bytes.saturating_add(size);
-                idx += 1;
-            }
+        while !rest.is_empty() && !budget.is_timed_out() {
+            let batch = next_bounded_batch(
+                rest,
+                LANG_SAMPLE_BATCH,
+                LANG_READ_BATCH_BYTES,
+                |&(_, size)| Some(size),
+            );
+            rest = &rest[batch.len()..];
+            let chunk_oids: Vec<Oid> = batch.iter().map(|&(oid, _)| oid).collect();
 
             let raw = self
                 .objects

@@ -20,4 +20,4 @@ pub mod lfs;
 pub mod ssh;
 pub mod xrpc;
 
-pub use http_preconditions::if_match_fails;
+pub use http_preconditions::{format_attachment_content_disposition, if_match_fails};

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use prusik_atproto::{K256Signer, multikey_secp256k1};
-use prusik_core::KnotConfig;
+use prusik_core::{KnotConfig, KnotSettings};
 use prusik_ports::Entropy;
 use prusik_ssh::{
     HostKeyOrigin, InProcessSshBackend, SshServerConfig, TrustedProxies, load_or_generate_host_key,
@@ -188,16 +188,14 @@ pub fn build_config(cli: &ServeArgs) -> Result<KnotConfig, String> {
         }
     };
 
-    let mut admins = Vec::new();
-    for raw in &cli.admins {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let did =
-            AccountDid::new(trimmed).map_err(|e| format!("invalid admin DID {trimmed:?}: {e}"))?;
-        admins.push(did);
-    }
+    let admins = cli
+        .admins
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| AccountDid::new(raw).map_err(|e| format!("invalid admin DID {raw:?}: {e}")))
+        .collect::<Result<Vec<_>, _>>()?;
 
     let crawlers = cli
         .crawlers
@@ -207,48 +205,52 @@ pub fn build_config(cli: &ServeArgs) -> Result<KnotConfig, String> {
         .map(str::to_owned)
         .collect();
 
-    let mut trusted_indexers = Vec::new();
-    for raw in &cli.trusted_indexers {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let did = ServiceDid::new(trimmed)
-            .map_err(|e| format!("invalid trusted indexer DID {trimmed:?}: {e}"))?;
-        trusted_indexers.push(did);
-    }
-
-    let mut config = KnotConfig::new(&cli.hostname, service_url);
-    config.admins = admins;
-    config.plc_url = cli.plc_url.clone();
-    config.default_object_format = cli.object_format;
-    config.admission = if cli.open_admission {
-        AdmissionPolicy::Open
-    } else {
-        AdmissionPolicy::Closed
-    };
-    config.crawlers = crawlers;
-    config.contact_email = cli.contact_email.clone();
-    config.privacy_policy_url = cli.privacy_policy_url.clone();
-    config.terms_of_service_url = cli.terms_of_service_url.clone();
-    config.admin_secret = cli
-        .admin_secret
-        .as_deref()
+    let trusted_indexers = cli
+        .trusted_indexers
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    config.ssh_gateway_secret = cli
-        .ssh_gateway_secret
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    config.trusted_indexers = trusted_indexers;
-    config.storage_quota = StorageQuota {
-        max_repo_bytes: cli.quota_repo_bytes,
-        max_owner_bytes: cli.quota_owner_bytes,
-    };
-    config.compaction_policy = cli.compaction.compaction_policy();
+        .map(|raw| {
+            ServiceDid::new(raw).map_err(|e| format!("invalid trusted indexer DID {raw:?}: {e}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
-    Ok(config)
+    let settings = KnotSettings {
+        hostname: cli.hostname.clone(),
+        service_url,
+        admins,
+        plc_url: cli.plc_url.clone(),
+        default_object_format: cli.object_format,
+        admission: if cli.open_admission {
+            AdmissionPolicy::Open
+        } else {
+            AdmissionPolicy::Closed
+        },
+        crawlers,
+        contact_email: cli.contact_email.clone(),
+        privacy_policy_url: cli.privacy_policy_url.clone(),
+        terms_of_service_url: cli.terms_of_service_url.clone(),
+        trusted_indexers,
+        storage_quota: StorageQuota {
+            max_repo_bytes: cli.quota_repo_bytes,
+            max_owner_bytes: cli.quota_owner_bytes,
+        },
+        compaction_policy: cli.compaction.compaction_policy(),
+        admin_secret: cli
+            .admin_secret
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        ssh_gateway_secret: cli
+            .ssh_gateway_secret
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        ..KnotSettings::default()
+    };
+
+    KnotConfig::from_settings(settings)
 }
 
 fn build_object_store(storage: &StorageArgs) -> Result<(ObjectStoreAdapter, String), String> {

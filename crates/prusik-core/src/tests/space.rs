@@ -7,8 +7,8 @@ use futures::FutureExt;
 use futures::executor::block_on;
 use http::{HeaderMap, StatusCode, header};
 use p256::ecdsa::signature::Signer;
+use prusik_atproto::repo::decode as decode_cbor;
 use prusik_atproto::{K256Signer, KeyCodec, encode_multikey};
-use prusik_atrepo::decode as decode_cbor;
 use prusik_ports::{HttpResponse, PortError, RegistryStore, RepoMetaStore};
 use prusik_types::{
     AccountDid, ContributionPolicy, ObjectFormat, Oid, RecordCollection, RecordRkey, RepoDid,
@@ -328,8 +328,12 @@ fn spaces_leases_list_repo_ops_and_notify_handshake() {
         assert!(!anon_err["message"].as_str().unwrap().contains(&priv_did));
 
         let priv_repo_did = RepoDid::new(&priv_did).unwrap();
-        h.meta.with_repo_state_mut(&priv_repo_did, |state| {
-            state.outbox.remove(0);
+        h.meta.with_repo_session(&priv_repo_did, |s| {
+            s.exec(
+                "DELETE FROM outbox WHERE rev = (SELECT MIN(rev) FROM outbox)",
+                &[],
+            )
+            .unwrap();
         });
         let very_old = Tid::from_parts(1, 0).unwrap();
         let old_ops = h
@@ -599,7 +603,8 @@ fn private_repo_defaults_and_indexer_spindle_write_link_isolation() {
             .await
             .unwrap()
             .unwrap();
-        let manifest_json = prusik_atrepo::ipld_to_json(&decode_cbor(&manifest_rec.body).unwrap());
+        let manifest_json =
+            prusik_atproto::repo::ipld_to_json(&decode_cbor(&manifest_rec.body).unwrap());
         assert_eq!(manifest_json["contributionPolicy"], "collaborators");
 
         let (c1, c2, pack) = build_two_commit_pack(ObjectFormat::Sha1);
@@ -953,14 +958,14 @@ fn tangled_interop_service_dids_without_pds_spindle_reads_and_mirror_indexer() {
             .meta
             .record(
                 &priv_did,
-                &prusik_social::indexer_blocks_collection(),
+                &crate::social::indexer_blocks_collection(),
                 &RecordRkey::self_key(),
             )
             .await
             .unwrap()
             .unwrap();
         assert!(
-            prusik_social::decode_indexer_blocks(&seeded_blocks.body)
+            crate::social::decode_indexer_blocks(&seeded_blocks.body)
                 .unwrap()
                 .is_empty()
         );
@@ -968,14 +973,14 @@ fn tangled_interop_service_dids_without_pds_spindle_reads_and_mirror_indexer() {
             .meta
             .record(
                 &priv_did,
-                &prusik_social::indexer_allow_collection(),
+                &crate::social::indexer_allow_collection(),
                 &RecordRkey::new(mirror_did.as_str()).unwrap(),
             )
             .await
             .unwrap()
             .unwrap();
         let seeded_allow_json =
-            prusik_atrepo::ipld_to_json(&decode_cbor(&seeded_allow.body).unwrap());
+            prusik_atproto::repo::ipld_to_json(&decode_cbor(&seeded_allow.body).unwrap());
         let seeded_lxms: Vec<&str> = seeded_allow_json["lxm"]
             .as_array()
             .unwrap()
@@ -1331,7 +1336,7 @@ fn tangled_interop_indexer_allow_blocks_and_require_listening() {
             .meta
             .record(
                 &priv_did,
-                &prusik_social::indexer_blocks_collection(),
+                &crate::social::indexer_blocks_collection(),
                 &RecordRkey::self_key(),
             )
             .await
@@ -1405,15 +1410,25 @@ fn tangled_interop_indexer_allow_blocks_and_require_listening() {
         //    blocks still permits `config.trusted_indexers`.
         let legacy_did_str = h.create_repo("legacy-priv", true, "ig-cr-legacy").await;
         let legacy_did = RepoDid::new(&legacy_did_str).unwrap();
-        h.meta.with_repo_state_mut(&legacy_did, |state| {
-            state.records.remove(&(
-                prusik_social::indexer_blocks_collection(),
-                RecordRkey::self_key(),
-            ));
-            state.records.remove(&(
-                prusik_social::indexer_allow_collection(),
-                RecordRkey::new(mirror_did.as_str()).unwrap(),
-            ));
+        let blocks_col = crate::social::indexer_blocks_collection();
+        let allow_col = crate::social::indexer_allow_collection();
+        h.meta.with_repo_session(&legacy_did, |s| {
+            s.exec(
+                "DELETE FROM at_records WHERE collection = ? AND rkey = ?",
+                &[
+                    SqlParam::Text(blocks_col.as_str()),
+                    SqlParam::Text(RecordRkey::self_key().as_str()),
+                ],
+            )
+            .unwrap();
+            s.exec(
+                "DELETE FROM at_records WHERE collection = ? AND rkey = ?",
+                &[
+                    SqlParam::Text(allow_col.as_str()),
+                    SqlParam::Text(mirror_did.as_str()),
+                ],
+            )
+            .unwrap();
         });
         assert_eq!(
             h.post_xrpc_authed(
@@ -1485,7 +1500,7 @@ fn lease_version_monotonicity_across_repos_skewed_isolates_throttle_and_deletes(
                     .unwrap()
                     .unwrap()
                     .is_none()
-                    && meta_clone.with_repo_state(&deleted_did, |_| ()).is_none();
+                    && !meta_clone.has_repo(&deleted_did);
                 dn_clone.lock().unwrap().push((body, already_deleted));
                 return Some(Ok(prusik_testutil::ok_bytes_response(&b"{}"[..])));
             }
@@ -1772,11 +1787,12 @@ fn lease_version_monotonicity_across_repos_skewed_isolates_throttle_and_deletes(
 fn go_public_erases_indexer_records_notifies_indexers_and_onboards_without_rev_collision() {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use prusik_atrepo::{decode_car, decode_frame, read_tree};
+    use prusik_atproto::repo::{decode_car, decode_frame, read_tree};
     use prusik_ports::ListRecordsQuery;
-    use prusik_social::{indexer_allow_collection, indexer_blocks_collection};
     use prusik_types::Visibility;
     use serde::Deserialize;
+
+    use crate::social::{indexer_allow_collection, indexer_blocks_collection};
 
     #[derive(Deserialize)]
     struct CommitDataRoot {
@@ -2271,7 +2287,7 @@ fn private_indexer_allow_and_blocks_mutations_push_notify_lease_changed() {
             .meta
             .record(
                 &priv_did,
-                &prusik_social::indexer_blocks_collection(),
+                &crate::social::indexer_blocks_collection(),
                 &RecordRkey::self_key(),
             )
             .await

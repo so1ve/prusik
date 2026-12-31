@@ -1,23 +1,31 @@
-use std::borrow::Cow;
+use std::sync::{Arc, Mutex};
 
 use prusik_ports::{
     BlockRecord, HostedRepo, InviteCodeRecord, KeyReservation, MemberRecord, NotifyRegistration,
-    PortError, RepoListPage, RepoPatch,
+    PortError, RegistryStore, RepoListPage, RepoPatch, portable_async_trait,
 };
 use prusik_types::{AccountDid, RepoDid, RepoName, RepoRkey, ServiceDid, UnixSeconds, Visibility};
 use serde_json::json;
 
-use super::rpc::{CurrentLeaseVersionReq, DidReq, UpdateRepoStorageReq, dispatch_registry_rpc};
+use super::rpc::{
+    CurrentLeaseVersionReq, GetRepoReq, KnotAdmitJtiReq, RegisterRepoReq, RegistryExecCtx,
+    RegistryOp, RegistryOpTransport, RegistryStoreClient, UpdateRepoStorageReq,
+    dispatch_registry_rpc,
+};
+use crate::migrations::REGISTRY_MIGRATIONS;
 use crate::registry;
+use crate::rpc_util::{AdmitJtiReq, RpcMethod};
+use crate::rusqlite_session::{RusqliteSession as ConnSession, open_sqlite};
 use crate::session::MAX_PORTABLE_SQL_INT;
-use crate::test_support::{RusqliteSession, decode_err, decode_ok, sample_repo};
+use crate::test_support::{RusqliteSession, block_on, decode_err, decode_ok, sample_repo};
 
 const NOW_SECS: i64 = 1_700_000_000;
+const NOW: UnixSeconds = UnixSeconds::new(NOW_SECS);
 const NOW_MICROS: u64 = 1_700_000_000_000_000;
 
 fn setup_registry() -> RusqliteSession {
     let session = RusqliteSession::in_memory(false);
-    registry::migrate_registry(&session, NOW_SECS).unwrap();
+    registry::migrate_registry(&session, NOW).unwrap();
     session
 }
 
@@ -26,9 +34,13 @@ fn call(session: &RusqliteSession, method: &str, payload: &impl serde::Serialize
         session,
         method,
         &serde_json::to_string(payload).unwrap(),
-        NOW_SECS,
+        NOW,
         NOW_MICROS,
     )
+}
+
+fn call_typed<M: RpcMethod>(session: &RusqliteSession, req: &M) -> M::Response {
+    decode_ok(&call(session, M::METHOD, req))
 }
 
 #[test]
@@ -54,7 +66,7 @@ fn registry_repo_crud_tombstones_unregister_unique_and_pagination() {
         "gamma",
     );
 
-    decode_ok::<()>(&call(&session, "registerRepo", &r1));
+    call_typed(&session, &RegisterRepoReq(r1.clone()));
     decode_ok::<()>(&call(&session, "registerRepo", &r2));
     decode_ok::<()>(&call(&session, "registerRepo", &r3));
 
@@ -75,7 +87,12 @@ fn registry_repo_crud_tombstones_unregister_unique_and_pagination() {
     ));
 
     // getRepo & getRepoByName (exact rkey > case-insensitive rkey > exact name)
-    let got: Option<HostedRepo> = decode_ok(&call(&session, "getRepo", &DidReq { did: &r1.did }));
+    let got = call_typed(
+        &session,
+        &GetRepoReq {
+            did: r1.did.clone(),
+        },
+    );
     assert_eq!(got, Some(r1.clone()));
 
     let by_ci_rkey: Option<HostedRepo> = decode_ok(&call(
@@ -132,7 +149,7 @@ fn registry_repo_crud_tombstones_unregister_unique_and_pagination() {
         &session,
         "updateRepoStorageBytes",
         &UpdateRepoStorageReq {
-            repo_did: Cow::Borrowed(&r1.did),
+            repo_did: r1.did.clone(),
             total_bytes: 1000,
         },
     ));
@@ -390,17 +407,15 @@ fn registry_governance_invites_reservations_notify_jti_and_lease_version() {
     ));
     assert_eq!(targets, vec![reg_updated]);
 
-    // Knot JTI admission & replay protection.
-    assert!(decode_ok::<bool>(&call(
-        &session,
-        "admitKnotJti",
-        &json!({ "issuer": admin, "jti": "knot-jti-1", "expires_micros": NOW_MICROS + 1000 }),
-    )));
-    assert!(!decode_ok::<bool>(&call(
-        &session,
-        "admitKnotJti",
-        &json!({ "issuer": admin, "jti": "knot-jti-1", "expires_micros": NOW_MICROS + 1000 }),
-    )));
+    // Knot JTI admission & replay protection (typed KnotAdmitJtiReq over shared
+    // AdmitJtiReq).
+    let knot_jti = KnotAdmitJtiReq(AdmitJtiReq {
+        issuer: admin,
+        jti: "knot-jti-1".to_owned(),
+        expires_micros: NOW_MICROS + 1000,
+    });
+    assert!(call_typed(&session, &knot_jti));
+    assert!(!call_typed(&session, &knot_jti));
 
     // Lease version counter: init, raise floor, advance monotonically, and
     // clamp huge u64 floors to MAX_PORTABLE_SQL_INT.
@@ -459,4 +474,64 @@ fn registry_governance_invites_reservations_notify_jti_and_lease_version() {
         decode_err(&call(&session, "unknownRegistryMethod", &json!({}))),
         PortError::Unsupported(_)
     ));
+}
+
+struct InMemRegistryTransport {
+    conn: Mutex<rusqlite::Connection>,
+}
+
+impl InMemRegistryTransport {
+    fn new() -> Self {
+        let conn = open_sqlite(None, REGISTRY_MIGRATIONS, false, NOW).unwrap();
+        Self {
+            conn: Mutex::new(conn),
+        }
+    }
+}
+
+#[portable_async_trait]
+impl RegistryOpTransport for InMemRegistryTransport {
+    async fn exec_registry<O: RegistryOp>(&self, op: O) -> Result<O::Response, PortError> {
+        let conn = self.conn.lock().unwrap();
+        op.execute(
+            &ConnSession::new(&conn),
+            RegistryExecCtx {
+                now: NOW,
+                now_micros: NOW_MICROS,
+            },
+        )
+    }
+}
+
+#[test]
+fn registry_store_client_executes_ops_over_in_memory_transport() {
+    let transport = Arc::new(InMemRegistryTransport::new());
+    let client = RegistryStoreClient::new(transport);
+    let owner = AccountDid::new("did:plc:owner0000000000000000009").unwrap();
+    let repo = sample_repo(
+        "did:plc:regclient000000000000001",
+        owner.as_str(),
+        "demo",
+        "demo",
+    );
+
+    block_on(client.register_repo(repo.clone())).unwrap();
+    assert_eq!(
+        block_on(client.get_repo(&repo.did)).unwrap(),
+        Some(repo.clone())
+    );
+    assert_eq!(
+        block_on(client.get_repo_by_name(&owner, "demo")).unwrap(),
+        Some(repo.clone())
+    );
+    block_on(client.update_repo_storage_bytes(&repo.did, 4096)).unwrap();
+    assert_eq!(block_on(client.owner_storage_bytes(&owner)).unwrap(), 4096);
+    assert!(block_on(client.admit_knot_jti(&owner, "k-1", NOW_MICROS + 1000)).unwrap());
+    assert!(!block_on(client.admit_knot_jti(&owner, "k-1", NOW_MICROS + 1000)).unwrap());
+    assert_eq!(block_on(client.current_lease_version(1, 3)).unwrap(), 3);
+    assert_eq!(block_on(client.advance_lease_version(1)).unwrap(), 4);
+
+    block_on(client.delete_repo(&repo.did)).unwrap();
+    assert!(block_on(client.is_deleted(&repo.did)).unwrap());
+    assert_eq!(block_on(client.get_repo(&repo.did)).unwrap(), None);
 }

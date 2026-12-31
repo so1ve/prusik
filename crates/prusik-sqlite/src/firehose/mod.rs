@@ -4,14 +4,15 @@
 pub mod rpc;
 
 use bytes::Bytes;
-use prusik_atrepo::{error_frame, info_frame, stamp_frame_seq};
-use prusik_macros::FromRow;
+use prusik_atproto::repo::{error_frame, info_frame, stamp_frame_seq};
 use prusik_ports::{FirehoseFrame, PortError};
-use prusik_types::{RepoDid, Tid};
+use prusik_types::{RepoDid, Tid, UnixSeconds};
 use serde::{Deserialize, Serialize};
 
 use crate::migrations::FIREHOSE_MIGRATIONS;
-use crate::session::{SqlExt, SqlParam, SqlSession, apply_migrations, clamping_u64, sat_i64};
+use crate::session::{
+    SqlExt, SqlParam, SqlSession, apply_migrations, clamping_u64, impl_from_row, sat_i64,
+};
 
 /// Default retained age window for firehose frames (72 hours).
 pub const FIREHOSE_RETENTION_SECS: i64 = 72 * 3_600;
@@ -27,6 +28,26 @@ pub const MAX_SYNC_REPLAY_FRAMES: u32 = 2_000;
 pub const MAX_SYNC_REPLAY_BYTES: u64 = 16 * 1024 * 1024;
 
 const PRUNE_BATCH_SIZE: i64 = 512;
+
+/// Age and total-byte retention limits enforced on `firehose_frames`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionLimits {
+    pub max_age_secs: i64,
+    pub max_retained_bytes: u64,
+}
+
+impl RetentionLimits {
+    pub const DEFAULT: Self = Self {
+        max_age_secs: FIREHOSE_RETENTION_SECS,
+        max_retained_bytes: MAX_RETAINED_BYTES,
+    };
+}
+
+impl Default for RetentionLimits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
 
 /// Retained sequence bounds for the public firehose log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,47 +90,19 @@ pub enum ReplayPlan {
     },
 }
 
-#[derive(FromRow)]
-struct ExistingFrameRow {
-    seq: i64,
-    #[row(bytes)]
-    bytes: Bytes,
-}
-
-#[derive(FromRow)]
-struct FirehoseFrameRow {
-    seq: i64,
-    #[row(from_str)]
-    repo_did: RepoDid,
-    #[row(from_str)]
-    rev: Tid,
-    #[row(bytes)]
-    bytes: Bytes,
-}
-
-impl From<FirehoseFrameRow> for FirehoseFrame {
-    fn from(row: FirehoseFrameRow) -> Self {
-        Self {
-            seq: row.seq,
-            repo_did: row.repo_did,
-            rev: row.rev,
-            bytes: row.bytes,
-        }
-    }
-}
-
-#[derive(FromRow)]
-struct SeqSizeRow {
-    seq: i64,
-    size: i64,
-}
+impl_from_row!(FirehoseFrame {
+    seq,
+    repo_did,
+    rev,
+    bytes,
+});
 
 /// Applies canonical firehose schema migrations (`sql/firehose/`).
 pub fn migrate_firehose<S: SqlSession + ?Sized>(
     session: &S,
-    now_secs: i64,
+    now: UnixSeconds,
 ) -> Result<(), PortError> {
-    apply_migrations(session, FIREHOSE_MIGRATIONS, now_secs)
+    apply_migrations(session, FIREHOSE_MIGRATIONS, now)
 }
 
 /// Returns the highest sequence number ever assigned (`0` if empty).
@@ -136,18 +129,17 @@ pub fn bounds<S: SqlSession + ?Sized>(session: &S) -> Result<FirehoseBounds, Por
     })
 }
 
-/// Enforces both age (`max_age_secs`) and total retained byte
-/// (`max_retained_bytes`) caps on `firehose_frames`, pruning oldest frames
-/// first while always retaining `keep_seq` and maintaining
+/// Enforces both age (`limits.max_age_secs`) and total retained byte
+/// (`limits.max_retained_bytes`) caps on `firehose_frames`, pruning oldest
+/// frames first while always retaining `keep_seq` and maintaining
 /// `firehose_meta.total_bytes`.
 pub fn prune_retained_frames<S: SqlSession + ?Sized>(
     session: &S,
-    now_secs: i64,
+    now: UnixSeconds,
     keep_seq: i64,
-    max_age_secs: i64,
-    max_retained_bytes: u64,
+    limits: RetentionLimits,
 ) -> Result<(), PortError> {
-    let cutoff = now_secs.saturating_sub(max_age_secs.max(0)).max(0);
+    let cutoff = now.get().saturating_sub(limits.max_age_secs.max(0)).max(0);
     let age_deleted = session.fetch_all::<i64>(
         "DELETE FROM firehose_frames WHERE created_at < ? AND seq < ? RETURNING LENGTH(bytes)",
         &[SqlParam::Int(cutoff), SqlParam::Int(keep_seq)],
@@ -169,20 +161,20 @@ pub fn prune_retained_frames<S: SqlSession + ?Sized>(
     };
 
     let mut size_deleted_bytes: u64 = 0;
-    while total_bytes > max_retained_bytes {
-        let batch = session.fetch_all::<SeqSizeRow>(
+    while total_bytes > limits.max_retained_bytes {
+        let batch = session.fetch_all::<(i64, i64)>(
             "SELECT seq, LENGTH(bytes) FROM firehose_frames WHERE seq < ? ORDER BY seq ASC LIMIT ?",
             &[SqlParam::Int(keep_seq), SqlParam::Int(PRUNE_BATCH_SIZE)],
         )?;
-        let Some(first) = batch.first() else {
+        let Some(&(first_seq, _)) = batch.first() else {
             break;
         };
         let mut bytes_to_drop: u64 = 0;
-        let mut cutoff_seq = first.seq;
-        for row in &batch {
-            bytes_to_drop = bytes_to_drop.saturating_add(clamping_u64(row.size));
-            cutoff_seq = row.seq;
-            if total_bytes.saturating_sub(bytes_to_drop) <= max_retained_bytes {
+        let mut cutoff_seq = first_seq;
+        for &(seq, size) in &batch {
+            bytes_to_drop = bytes_to_drop.saturating_add(clamping_u64(size));
+            cutoff_seq = seq;
+            if total_bytes.saturating_sub(bytes_to_drop) <= limits.max_retained_bytes {
                 break;
             }
         }
@@ -213,46 +205,37 @@ pub fn prune_retained_frames<S: SqlSession + ?Sized>(
 }
 
 /// Idempotently sequences, stamps, stores, and evicts retained frames using
-/// the default 72h age and 128 MiB byte retention caps.
+/// [`RetentionLimits::DEFAULT`] (72h age and 128 MiB byte retention caps).
 pub fn deliver_public_frame<S: SqlSession + ?Sized>(
     session: &S,
     repo: &RepoDid,
     rev: &Tid,
     frame: &[u8],
-    now_secs: i64,
+    now: UnixSeconds,
 ) -> Result<DeliveredFrame, PortError> {
-    deliver_public_frame_with_limits(
-        session,
-        repo,
-        rev,
-        frame,
-        now_secs,
-        FIREHOSE_RETENTION_SECS,
-        MAX_RETAINED_BYTES,
-    )
+    deliver_public_frame_with_limits(session, repo, rev, frame, now, RetentionLimits::DEFAULT)
 }
 
 /// Idempotently sequences, stamps `seq` into the CBOR frame body via
-/// [`prusik_atrepo::stamp_frame_seq`], stores the stamped frame, updates
+/// [`prusik_atproto::repo::stamp_frame_seq`], stores the stamped frame, updates
 /// `firehose_meta`, and enforces custom retention age and byte limits.
 pub fn deliver_public_frame_with_limits<S: SqlSession + ?Sized>(
     session: &S,
     repo: &RepoDid,
     rev: &Tid,
     frame: &[u8],
-    now_secs: i64,
-    max_age_secs: i64,
-    max_retained_bytes: u64,
+    now: UnixSeconds,
+    limits: RetentionLimits,
 ) -> Result<DeliveredFrame, PortError> {
     session.transaction(|tx| {
-        if let Some(existing) = tx.fetch_opt::<ExistingFrameRow>(
+        if let Some((seq, frame_bytes)) = tx.fetch_opt::<(i64, Bytes)>(
             "SELECT seq, bytes FROM firehose_frames WHERE repo_did = ? AND rev = ?",
             &[SqlParam::Text(repo.as_str()), SqlParam::Text(rev.as_str())],
         )? {
             return Ok(DeliveredFrame {
-                seq: existing.seq,
+                seq,
                 is_new: false,
-                frame_bytes: existing.bytes,
+                frame_bytes,
             });
         }
 
@@ -268,7 +251,7 @@ pub fn deliver_public_frame_with_limits<S: SqlSession + ?Sized>(
                 SqlParam::Text(repo.as_str()),
                 SqlParam::Text(rev.as_str()),
                 SqlParam::Blob(&stamped),
-                SqlParam::Int(now_secs),
+                SqlParam::from(now),
             ],
         )?;
 
@@ -280,7 +263,7 @@ pub fn deliver_public_frame_with_limits<S: SqlSession + ?Sized>(
             &[SqlParam::Int(seq), SqlParam::Int(stamped_len)],
         )?;
 
-        prune_retained_frames(tx, now_secs, seq, max_age_secs, max_retained_bytes)?;
+        prune_retained_frames(tx, now, seq, limits)?;
 
         Ok(DeliveredFrame {
             seq,
@@ -297,11 +280,10 @@ pub fn replay_frames<S: SqlSession + ?Sized>(
     after_seq: i64,
     limit: u32,
 ) -> Result<Vec<FirehoseFrame>, PortError> {
-    let rows = session.fetch_all::<FirehoseFrameRow>(
+    session.fetch_all(
         "SELECT seq, repo_did, rev, bytes FROM firehose_frames WHERE seq > ? ORDER BY seq ASC LIMIT ?",
         &[SqlParam::Int(after_seq), SqlParam::Int(i64::from(limit))],
-    )?;
-    Ok(rows.into_iter().map(FirehoseFrame::from).collect())
+    )
 }
 
 /// Plans a bounded synchronous replay window for a `subscribeRepos` subscriber
@@ -342,7 +324,7 @@ pub fn plan_sync_replay_window<S: SqlSession + ?Sized>(
 
     let bounded_frames = max_frames.max(1) as usize;
     let bounded_bytes = max_bytes.max(1);
-    let rows = session.fetch_all::<SeqSizeRow>(
+    let rows = session.fetch_all::<(i64, i64)>(
         "SELECT seq, LENGTH(bytes) FROM firehose_frames WHERE seq > ? ORDER BY seq DESC LIMIT ?",
         &[
             SqlParam::Int(cursor),
@@ -356,16 +338,16 @@ pub fn plan_sync_replay_window<S: SqlSession + ?Sized>(
         let mut truncated = rows.len() > bounded_frames;
         let scan_count = rows.len().min(bounded_frames);
         let mut accum_bytes: u64 = 0;
-        let mut window_start_seq = rows[0].seq;
+        let mut window_start_seq = rows[0].0;
 
-        for (i, row) in rows[..scan_count].iter().enumerate() {
-            let size = clamping_u64(row.size);
+        for (i, &(seq, raw_size)) in rows[..scan_count].iter().enumerate() {
+            let size = clamping_u64(raw_size);
             if i > 0 && accum_bytes.saturating_add(size) > bounded_bytes {
                 truncated = true;
                 break;
             }
             accum_bytes = accum_bytes.saturating_add(size);
-            window_start_seq = row.seq;
+            window_start_seq = seq;
         }
 
         let after = if truncated {

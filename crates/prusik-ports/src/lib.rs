@@ -81,9 +81,9 @@ pub use repo_meta::{
     BlobListPage, HandoverRecord, HistoricalRecordBlock, HostedRepo, ImportState,
     ListRecordVersionsQuery, ListRecordsQuery, OutboxEntry, PrivateOp, PrivateOpsPage,
     PushCommitTx, RecordCidEntry, RecordCommitTx, RecordVersionEntry, RecordVersionWrite,
-    RecordVersionsPage, RecordWrite, RecordWriteKind, RepoMetaStore, RepoPatch, SignedAtCommit,
-    SocialIndexEntry, SocialRecordMeta, SocialStanding, SpaceLease, StoredBlobMeta,
-    StoredLfsObject, StoredRecord, SwapCondition,
+    RecordVersionsPage, RecordWrite, RecordWriteKind, RepoMaintenanceState, RepoMetaStore,
+    RepoPatch, SignedAtCommit, SocialIndexEntry, SocialRecordMeta, SocialStanding, SpaceLease,
+    StoredBlobMeta, StoredLfsObject, StoredRecord, SwapCondition,
 };
 pub use runtime::{
     Clock, Entropy, HttpClient, HttpRequest, HttpResponse, NotifyRetryJob, NotifyRetryQueue, Signer,

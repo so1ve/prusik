@@ -517,10 +517,8 @@ async fn read_verified_lfs_body_aborts_promptly_on_unbounded_oversize_stream() {
     write_data(&mut small_over, b"0123456789abcdef").unwrap();
     write_flush(&mut small_over);
     assert!(matches!(
-        read_verified_lfs_body(&mut small_over.as_slice(), &oid, 1)
-            .await
-            .unwrap(),
-        Err((400, _))
+        read_verified_lfs_body(&mut small_over.as_slice(), &oid, 1).await,
+        Err(LfsErr::Client { code: 400, .. })
     ));
 
     let mut huge = Vec::new();
@@ -530,7 +528,7 @@ async fn read_verified_lfs_body_aborts_promptly_on_unbounded_oversize_stream() {
     }
     assert!(matches!(
         read_verified_lfs_body(&mut huge.as_slice(), &oid, 1).await,
-        Err(WireBridgeError::TooLarge)
+        Err(LfsErr::Wire(WireBridgeError::TooLarge))
     ));
 }
 

@@ -17,9 +17,10 @@ use serde_json::json;
 
 use crate::domain::compute;
 use crate::tests::harness::{
-    CustomStores, FaultMetaStore, Harness, LocalComputeOffload, ManualClock, MemMeta, MemObjects,
-    MemRegistry, MockHttp, body_bytes, build_receive_pack_body, compute_object_oid,
-    install_mock_git_v2_remote, json_body, make_commit, make_tree, write_pack_from_objects,
+    CustomStores, FaultMetaStore, FaultRepoTransport, Harness, LocalComputeOffload, ManualClock,
+    MemObjects, MemRegistryTransport, MemRepoTransport, MockHttp, body_bytes,
+    build_receive_pack_body, compute_object_oid, install_mock_git_v2_remote, json_body,
+    make_commit, make_tree, write_pack_from_objects,
 };
 use crate::transport::transfer;
 use crate::{ComputeStreamSpec, CoreBody, CoreRequest};
@@ -84,12 +85,15 @@ fn build_harness(
     let clock = Arc::new(ManualClock::new((now_secs as u64) * 1_000_000));
     let objects = Arc::new(MemObjects::new());
     let inner_meta = Arc::new(
-        MemMeta::with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
-            .with_objects(Arc::clone(&objects) as Arc<dyn ObjectStore>),
+        MemRepoTransport::with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+            .with_objects(Arc::clone(&objects) as Arc<dyn ObjectStore>)
+            .into_store(),
     );
     let meta_wrapper =
-        FaultMetaStore::with_objects(Arc::clone(&inner_meta), Some(Arc::clone(&objects)));
-    let registry = Arc::new(MemRegistry::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
+        FaultRepoTransport::with_objects(Arc::clone(&inner_meta), Some(Arc::clone(&objects)));
+    let registry = Arc::new(
+        MemRegistryTransport::with_clock(Arc::clone(&clock) as Arc<dyn Clock>).into_store(),
+    );
     let offload = LocalComputeOffload::new(Arc::clone(&objects), worker_http, Arc::clone(&clock));
     let offload_for_cfg = Arc::clone(&offload);
     let h = Harness::with_custom_stores(

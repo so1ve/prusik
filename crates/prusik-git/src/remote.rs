@@ -9,9 +9,9 @@ use prusik_types::{BranchName, ObjectFormat, Oid, PackLimits};
 use url::Url;
 
 use crate::error::GitError;
-use crate::pack::{PACK_MAGIC, empty_pack};
+use crate::pack_format::{PACK_HEADER_LEN, PACK_MAGIC, empty_pack};
 use crate::pkt::{self, PktLine, SidebandChannel};
-use crate::wire::{DEFAULT_AGENT, parse_typed_oid};
+use crate::wire::{DEFAULT_AGENT, decode_utf8_line, parse_typed_oid, trim_lf_bytes};
 
 const GIT_PROTOCOL_HEADER: HeaderName = HeaderName::from_static("git-protocol");
 const UPLOAD_PACK_REQUEST_MIME: &str = "application/x-git-upload-pack-request";
@@ -110,6 +110,203 @@ impl RemoteDiscovery {
     }
 }
 
+struct RemoteClient<'a> {
+    http: &'a dyn HttpClient,
+    url: &'a Url,
+    auth: &'a RemoteSyncAuth,
+}
+
+impl RemoteClient<'_> {
+    async fn get_info_refs(&self) -> Result<Bytes, GitError> {
+        let info_url = endpoint_url(self.url, "info/refs", Some("service=git-upload-pack"))?;
+        let mut req = HttpRequest::get(info_url);
+        apply_common_headers(&mut req, self.auth, true)?;
+        req.headers.insert(
+            header::ACCEPT,
+            HeaderValue::from_static(UPLOAD_PACK_ADVERT_MIME),
+        );
+
+        let resp = self.http.execute(req).await?;
+        if !resp.status.is_success() {
+            return Err(http_status_error("info/refs", resp.status, &resp.body));
+        }
+        Ok(resp.body)
+    }
+
+    async fn post_upload_pack(
+        &self,
+        stage: &str,
+        body: Vec<u8>,
+        protocol_v2: bool,
+        max_response_bytes: Option<u64>,
+    ) -> Result<Bytes, GitError> {
+        let upload_url = endpoint_url(self.url, "git-upload-pack", None)?;
+        let mut req = HttpRequest::post(upload_url, Bytes::from(body));
+        if let Some(limit) = max_response_bytes {
+            req = req.with_max_response_bytes(limit);
+        }
+        apply_common_headers(&mut req, self.auth, protocol_v2)?;
+        req.headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(UPLOAD_PACK_REQUEST_MIME),
+        );
+        req.headers.insert(
+            header::ACCEPT,
+            HeaderValue::from_static(UPLOAD_PACK_RESULT_MIME),
+        );
+
+        let resp = self.http.execute(req).await?;
+        if !resp.status.is_success() {
+            return Err(http_status_error(stage, resp.status, &resp.body));
+        }
+        Ok(resp.body)
+    }
+
+    async fn discover_v2_ls_refs(&self, cap_lines: &[&[u8]]) -> Result<RemoteDiscovery, GitError> {
+        let mut capabilities = Vec::with_capacity(cap_lines.len());
+        let mut object_format = ObjectFormat::Sha1;
+
+        for raw in cap_lines {
+            let line = decode_remote_line(raw)?;
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(val) = line.strip_prefix("object-format=") {
+                object_format = ObjectFormat::from_capability(val).ok_or_else(|| {
+                    GitError::Protocol(format!("remote advertised unknown object-format={val}"))
+                })?;
+            }
+            capabilities.push(line.to_string());
+        }
+
+        let mut discovery = RemoteDiscovery {
+            protocol: RemoteProtocol::V2,
+            object_format,
+            capabilities,
+            head_symref: None,
+            refs: Vec::new(),
+        };
+
+        let mut body = write_v2_command_header("ls-refs", &discovery)?;
+        pkt::write_str(&mut body, "peel\n")?;
+        pkt::write_str(&mut body, "symrefs\n")?;
+        if discovery.ls_refs_has_unborn() {
+            pkt::write_str(&mut body, "unborn\n")?;
+        }
+        pkt::write_flush(&mut body);
+
+        let resp_body = self.post_upload_pack("ls-refs", body, true, None).await?;
+        for frame in pkt::parse_pkt_lines(&resp_body, None) {
+            let (pkt, _) = frame?;
+            match pkt {
+                PktLine::Flush | PktLine::ResponseEnd => break,
+                PktLine::Delim => continue,
+                PktLine::Data(raw) => {
+                    if let Some((remote_ref, head_symref)) = parse_ls_refs_line(raw, object_format)?
+                    {
+                        if let Some(symref) = head_symref {
+                            discovery.head_symref = Some(symref);
+                        }
+                        discovery.refs.push(remote_ref);
+                    }
+                }
+            }
+        }
+
+        Ok(discovery)
+    }
+
+    async fn fetch_v2_pack(
+        &self,
+        discovery: &RemoteDiscovery,
+        wants: &[Oid],
+        haves: &[Oid],
+        limits: &PackLimits,
+    ) -> Result<Bytes, GitError> {
+        let mut body = write_v2_command_header("fetch", discovery)?;
+        pkt::write_str(&mut body, "ofs-delta\n")?;
+        pkt::write_str(&mut body, "no-progress\n")?;
+        for oid in wants {
+            pkt::write_str(&mut body, &format!("want {oid}\n"))?;
+        }
+        for oid in haves {
+            pkt::write_str(&mut body, &format!("have {oid}\n"))?;
+        }
+        pkt::write_str(&mut body, "done\n")?;
+        pkt::write_flush(&mut body);
+
+        let resp_body = self
+            .post_upload_pack(
+                "v2 fetch",
+                body,
+                true,
+                Some(upload_pack_response_limit(limits.max_pack_bytes)),
+            )
+            .await?;
+
+        parse_v2_fetch_response(&resp_body, limits)
+    }
+
+    async fn fetch_v1_pack(
+        &self,
+        discovery: &RemoteDiscovery,
+        wants: &[Oid],
+        haves: &[Oid],
+        limits: &PackLimits,
+    ) -> Result<Bytes, GitError> {
+        let mut caps = Vec::new();
+        let use_sideband = if discovery.has_capability("side-band-64k") {
+            caps.push("side-band-64k".to_string());
+            true
+        } else if discovery.has_capability("side-band") {
+            caps.push("side-band".to_string());
+            true
+        } else {
+            false
+        };
+        if discovery.has_capability("ofs-delta") {
+            caps.push("ofs-delta".to_string());
+        }
+        if discovery.has_capability("no-progress") {
+            caps.push("no-progress".to_string());
+        }
+        if discovery.has_capability("object-format") {
+            caps.push(format!(
+                "object-format={}",
+                discovery.object_format.capability()
+            ));
+        }
+        if discovery.has_capability("agent") {
+            caps.push(format!("agent={DEFAULT_AGENT}"));
+        }
+
+        let mut body = Vec::new();
+        for (idx, oid) in wants.iter().enumerate() {
+            if idx == 0 && !caps.is_empty() {
+                pkt::write_str(&mut body, &format!("want {oid} {}\n", caps.join(" ")))?;
+            } else {
+                pkt::write_str(&mut body, &format!("want {oid}\n"))?;
+            }
+        }
+        pkt::write_flush(&mut body);
+        for oid in haves {
+            pkt::write_str(&mut body, &format!("have {oid}\n"))?;
+        }
+        pkt::write_str(&mut body, "done\n")?;
+
+        let resp_body = self
+            .post_upload_pack(
+                "v1 upload-pack",
+                body,
+                false,
+                Some(upload_pack_response_limit(limits.max_pack_bytes)),
+            )
+            .await?;
+
+        parse_v1_upload_pack_response(&resp_body, use_sideband, limits)
+    }
+}
+
 /// Discovers protocol version, object format, capabilities, and advertised
 /// references of a remote Git repository via Smart HTTP.
 ///
@@ -126,24 +323,14 @@ pub async fn discover_remote_refs(
     url: &Url,
     auth: &RemoteSyncAuth,
 ) -> Result<RemoteDiscovery, GitError> {
-    let info_url = endpoint_url(url, "info/refs", Some("service=git-upload-pack"))?;
-    let mut req = HttpRequest::get(info_url);
-    apply_common_headers(&mut req, auth, true)?;
-    req.headers.insert(
-        header::ACCEPT,
-        HeaderValue::from_static(UPLOAD_PACK_ADVERT_MIME),
-    );
+    let client = RemoteClient { http, url, auth };
+    let body = client.get_info_refs().await?;
 
-    let resp = http.execute(req).await?;
-    if !resp.status.is_success() {
-        return Err(http_status_error("info/refs", resp.status, &resp.body));
-    }
-
-    let advert_lines = parse_info_refs_lines(&resp.body)?;
+    let advert_lines = parse_info_refs_lines(&body)?;
     if let Some(first) = advert_lines.first()
-        && trim_lf(first) == b"version 2"
+        && trim_lf_bytes(first) == b"version 2"
     {
-        return discover_v2_ls_refs(http, url, auth, &advert_lines[1..]).await;
+        return client.discover_v2_ls_refs(&advert_lines[1..]).await;
     }
 
     parse_v1_discovery(&advert_lines)
@@ -170,34 +357,8 @@ pub async fn fetch_remote_pack(
     limits: &PackLimits,
 ) -> Result<Bytes, GitError> {
     let format = discovery.object_format;
-
-    let mut seen_wants = HashSet::new();
-    let mut unique_wants = Vec::new();
-    for &oid in wants {
-        if oid.format() != format {
-            return Err(GitError::UnsupportedObjectFormat {
-                expected: format,
-                actual: oid.format(),
-            });
-        }
-        if !oid.is_null() && seen_wants.insert(oid) {
-            unique_wants.push(oid);
-        }
-    }
-
-    let mut seen_haves = HashSet::new();
-    let mut unique_haves = Vec::new();
-    for &oid in haves {
-        if oid.format() != format {
-            return Err(GitError::UnsupportedObjectFormat {
-                expected: format,
-                actual: oid.format(),
-            });
-        }
-        if !oid.is_null() && seen_haves.insert(oid) {
-            unique_haves.push(oid);
-        }
-    }
+    let unique_wants = validate_unique_oids(wants, format)?;
+    let unique_haves = validate_unique_oids(haves, format)?;
 
     if unique_wants.is_empty() {
         let (pack, _) = empty_pack(format);
@@ -206,35 +367,21 @@ pub async fn fetch_remote_pack(
         return Ok(pack);
     }
 
-    let upload_url = endpoint_url(url, "git-upload-pack", None)?;
+    let client = RemoteClient { http, url, auth };
     let pack = match discovery.protocol {
         RemoteProtocol::V2 => {
-            fetch_v2_pack(
-                http,
-                upload_url,
-                auth,
-                discovery,
-                &unique_wants,
-                &unique_haves,
-                limits,
-            )
-            .await?
+            client
+                .fetch_v2_pack(discovery, &unique_wants, &unique_haves, limits)
+                .await?
         }
         RemoteProtocol::V1 => {
-            fetch_v1_pack(
-                http,
-                upload_url,
-                auth,
-                discovery,
-                &unique_wants,
-                &unique_haves,
-                limits,
-            )
-            .await?
+            client
+                .fetch_v1_pack(discovery, &unique_wants, &unique_haves, limits)
+                .await?
         }
     };
 
-    let min_pack_len = 12 + format.hash_len();
+    let min_pack_len = PACK_HEADER_LEN + format.hash_len();
     if pack.len() < min_pack_len || !pack.starts_with(PACK_MAGIC) {
         return Err(GitError::Pack(
             "remote upload-pack response did not contain a valid Git PACK".into(),
@@ -245,94 +392,28 @@ pub async fn fetch_remote_pack(
     Ok(pack)
 }
 
-async fn discover_v2_ls_refs(
-    http: &dyn HttpClient,
-    url: &Url,
-    auth: &RemoteSyncAuth,
-    cap_lines: &[&[u8]],
-) -> Result<RemoteDiscovery, GitError> {
-    let mut capabilities = Vec::with_capacity(cap_lines.len());
-    let mut object_format = ObjectFormat::Sha1;
-
-    for raw in cap_lines {
-        let line = trim_lf_str(raw)?;
-        if line.is_empty() {
-            continue;
+fn validate_unique_oids(oids: &[Oid], format: ObjectFormat) -> Result<Vec<Oid>, GitError> {
+    let mut seen = HashSet::with_capacity(oids.len());
+    let mut unique = Vec::with_capacity(oids.len());
+    for &oid in oids {
+        if oid.format() != format {
+            return Err(GitError::UnsupportedObjectFormat {
+                expected: format,
+                actual: oid.format(),
+            });
         }
-        if let Some(val) = line.strip_prefix("object-format=") {
-            object_format = ObjectFormat::from_capability(val).ok_or_else(|| {
-                GitError::Protocol(format!("remote advertised unknown object-format={val}"))
-            })?;
-        }
-        capabilities.push(line.to_string());
-    }
-
-    let mut discovery = RemoteDiscovery {
-        protocol: RemoteProtocol::V2,
-        object_format,
-        capabilities,
-        head_symref: None,
-        refs: Vec::new(),
-    };
-
-    let mut body = Vec::new();
-    pkt::write_str(&mut body, "command=ls-refs\n")?;
-    pkt::write_str(&mut body, &format!("agent={DEFAULT_AGENT}\n"))?;
-    if discovery.has_capability("object-format") {
-        pkt::write_str(
-            &mut body,
-            &format!("object-format={}\n", object_format.capability()),
-        )?;
-    }
-    pkt::write_delim(&mut body);
-    pkt::write_str(&mut body, "peel\n")?;
-    pkt::write_str(&mut body, "symrefs\n")?;
-    if discovery.ls_refs_has_unborn() {
-        pkt::write_str(&mut body, "unborn\n")?;
-    }
-    pkt::write_flush(&mut body);
-
-    let upload_url = endpoint_url(url, "git-upload-pack", None)?;
-    let mut req = HttpRequest::post(upload_url, Bytes::from(body));
-    apply_common_headers(&mut req, auth, true)?;
-    req.headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(UPLOAD_PACK_REQUEST_MIME),
-    );
-    req.headers.insert(
-        header::ACCEPT,
-        HeaderValue::from_static(UPLOAD_PACK_RESULT_MIME),
-    );
-
-    let resp = http.execute(req).await?;
-    if !resp.status.is_success() {
-        return Err(http_status_error("ls-refs", resp.status, &resp.body));
-    }
-
-    for frame in pkt::parse_pkt_lines(&resp.body, None) {
-        let (pkt, _) = frame?;
-        match pkt {
-            PktLine::Flush | PktLine::ResponseEnd => break,
-            PktLine::Delim => continue,
-            PktLine::Data(raw) => {
-                if let Some((remote_ref, head_symref)) = parse_ls_refs_line(raw, object_format)? {
-                    if let Some(symref) = head_symref {
-                        discovery.head_symref = Some(symref);
-                    }
-                    discovery.refs.push(remote_ref);
-                }
-            }
+        if !oid.is_null() && seen.insert(oid) {
+            unique.push(oid);
         }
     }
-
-    Ok(discovery)
+    Ok(unique)
 }
 
 fn parse_ls_refs_line(
     raw: &[u8],
     object_format: ObjectFormat,
 ) -> Result<Option<(RemoteRef, Option<String>)>, GitError> {
-    let line = trim_lf_str(raw)?;
+    let line = decode_remote_line(raw)?;
     if let Some(err_msg) = line.strip_prefix("ERR ") {
         return Err(GitError::Protocol(format!(
             "remote ls-refs error: {}",
@@ -403,7 +484,7 @@ fn parse_v1_discovery(lines: &[&[u8]]) -> Result<RemoteDiscovery, GitError> {
     let mut head_symref = None;
 
     if let Some(cap_bytes) = cap_bytes {
-        let cap_text = trim_lf_str(cap_bytes)?;
+        let cap_text = decode_remote_line(cap_bytes)?;
         for token in cap_text.split_whitespace() {
             if let Some(val) = token.strip_prefix("object-format=") {
                 object_format = ObjectFormat::from_capability(val).ok_or_else(|| {
@@ -420,7 +501,7 @@ fn parse_v1_discovery(lines: &[&[u8]]) -> Result<RemoteDiscovery, GitError> {
 
     // Parse first ref line (ignoring the empty-repo `capabilities^{}`
     // placeholder).
-    let first_ref_line = trim_lf_str(first_ref_bytes)?;
+    let first_ref_line = decode_remote_line(first_ref_bytes)?;
     if let Some(err_msg) = first_ref_line.strip_prefix("ERR ") {
         return Err(GitError::Protocol(format!(
             "remote info/refs error: {}",
@@ -440,7 +521,7 @@ fn parse_v1_discovery(lines: &[&[u8]]) -> Result<RemoteDiscovery, GitError> {
     }
 
     for &raw in rest {
-        let line = trim_lf_str(raw)?;
+        let line = decode_remote_line(raw)?;
         if line.is_empty() {
             continue;
         }
@@ -466,56 +547,6 @@ fn parse_v1_discovery(lines: &[&[u8]]) -> Result<RemoteDiscovery, GitError> {
         head_symref,
         refs,
     })
-}
-
-async fn fetch_v2_pack(
-    http: &dyn HttpClient,
-    upload_url: Url,
-    auth: &RemoteSyncAuth,
-    discovery: &RemoteDiscovery,
-    wants: &[Oid],
-    haves: &[Oid],
-    limits: &PackLimits,
-) -> Result<Bytes, GitError> {
-    let mut body = Vec::new();
-    pkt::write_str(&mut body, "command=fetch\n")?;
-    pkt::write_str(&mut body, &format!("agent={DEFAULT_AGENT}\n"))?;
-    if discovery.has_capability("object-format") {
-        pkt::write_str(
-            &mut body,
-            &format!("object-format={}\n", discovery.object_format.capability()),
-        )?;
-    }
-    pkt::write_delim(&mut body);
-    pkt::write_str(&mut body, "ofs-delta\n")?;
-    pkt::write_str(&mut body, "no-progress\n")?;
-    for oid in wants {
-        pkt::write_str(&mut body, &format!("want {oid}\n"))?;
-    }
-    for oid in haves {
-        pkt::write_str(&mut body, &format!("have {oid}\n"))?;
-    }
-    pkt::write_str(&mut body, "done\n")?;
-    pkt::write_flush(&mut body);
-
-    let mut req = HttpRequest::post(upload_url, Bytes::from(body))
-        .with_max_response_bytes(upload_pack_response_limit(limits.max_pack_bytes));
-    apply_common_headers(&mut req, auth, true)?;
-    req.headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(UPLOAD_PACK_REQUEST_MIME),
-    );
-    req.headers.insert(
-        header::ACCEPT,
-        HeaderValue::from_static(UPLOAD_PACK_RESULT_MIME),
-    );
-
-    let resp = http.execute(req).await?;
-    if !resp.status.is_success() {
-        return Err(http_status_error("v2 fetch", resp.status, &resp.body));
-    }
-
-    parse_v2_fetch_response(&resp.body, limits)
 }
 
 fn parse_v2_fetch_response(body: &[u8], limits: &PackLimits) -> Result<Bytes, GitError> {
@@ -557,14 +588,10 @@ fn parse_v2_fetch_response(body: &[u8], limits: &PackLimits) -> Result<Bytes, Gi
                     None => raw,
                 };
 
-                if let Some(err_bytes) = inner.strip_prefix(b"ERR ") {
-                    let msg = String::from_utf8_lossy(err_bytes).trim().to_string();
-
-                    return Err(GitError::Protocol(format!("remote error: {msg}")));
-                }
+                check_remote_err_prefix(inner)?;
 
                 if section == Section::Header {
-                    let header_name = trim_lf(inner);
+                    let header_name = trim_lf_bytes(inner);
                     if header_name == b"packfile" {
                         section = Section::Packfile;
                         saw_packfile = true;
@@ -583,75 +610,6 @@ fn parse_v2_fetch_response(body: &[u8], limits: &PackLimits) -> Result<Bytes, Gi
     }
 
     Ok(Bytes::from(pack_buf))
-}
-
-async fn fetch_v1_pack(
-    http: &dyn HttpClient,
-    upload_url: Url,
-    auth: &RemoteSyncAuth,
-    discovery: &RemoteDiscovery,
-    wants: &[Oid],
-    haves: &[Oid],
-    limits: &PackLimits,
-) -> Result<Bytes, GitError> {
-    let mut caps = Vec::new();
-    let use_sideband = if discovery.has_capability("side-band-64k") {
-        caps.push("side-band-64k".to_string());
-        true
-    } else if discovery.has_capability("side-band") {
-        caps.push("side-band".to_string());
-        true
-    } else {
-        false
-    };
-    if discovery.has_capability("ofs-delta") {
-        caps.push("ofs-delta".to_string());
-    }
-    if discovery.has_capability("no-progress") {
-        caps.push("no-progress".to_string());
-    }
-    if discovery.has_capability("object-format") {
-        caps.push(format!(
-            "object-format={}",
-            discovery.object_format.capability()
-        ));
-    }
-    if discovery.has_capability("agent") {
-        caps.push(format!("agent={DEFAULT_AGENT}"));
-    }
-
-    let mut body = Vec::new();
-    for (idx, oid) in wants.iter().enumerate() {
-        if idx == 0 && !caps.is_empty() {
-            pkt::write_str(&mut body, &format!("want {oid} {}\n", caps.join(" ")))?;
-        } else {
-            pkt::write_str(&mut body, &format!("want {oid}\n"))?;
-        }
-    }
-    pkt::write_flush(&mut body);
-    for oid in haves {
-        pkt::write_str(&mut body, &format!("have {oid}\n"))?;
-    }
-    pkt::write_str(&mut body, "done\n")?;
-
-    let mut req = HttpRequest::post(upload_url, Bytes::from(body))
-        .with_max_response_bytes(upload_pack_response_limit(limits.max_pack_bytes));
-    apply_common_headers(&mut req, auth, false)?;
-    req.headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(UPLOAD_PACK_REQUEST_MIME),
-    );
-    req.headers.insert(
-        header::ACCEPT,
-        HeaderValue::from_static(UPLOAD_PACK_RESULT_MIME),
-    );
-
-    let resp = http.execute(req).await?;
-    if !resp.status.is_success() {
-        return Err(http_status_error("v1 upload-pack", resp.status, &resp.body));
-    }
-
-    parse_v1_upload_pack_response(&resp.body, use_sideband, limits)
 }
 
 fn parse_v1_upload_pack_response(
@@ -704,12 +662,8 @@ fn parse_v1_upload_pack_response(
                     continue;
                 }
 
-                let line = trim_lf(raw);
-                if let Some(err_bytes) = line.strip_prefix(b"ERR ") {
-                    let msg = String::from_utf8_lossy(err_bytes).trim().to_string();
-
-                    return Err(GitError::Protocol(format!("remote error: {msg}")));
-                }
+                let line = trim_lf_bytes(raw);
+                check_remote_err_prefix(line)?;
                 // Consume standard v1 negotiation lines (`NAK`, `ACK ...`,
                 // `shallow ...`, `unshallow ...`).
                 if line == b"NAK"
@@ -739,7 +693,7 @@ fn parse_info_refs_lines(body: &[u8]) -> Result<Vec<&[u8]>, GitError> {
     if let Some(Ok((PktLine::Data(payload), _))) = frames.peek()
         && payload.starts_with(b"# ")
     {
-        let line = trim_lf(payload);
+        let line = trim_lf_bytes(payload);
         if line != b"# service=git-upload-pack" {
             return Err(GitError::Protocol(format!(
                 "unexpected Smart HTTP service preamble: {}",
@@ -886,15 +840,33 @@ const fn upload_pack_response_limit(max_pack_bytes: u64) -> u64 {
         .saturating_add(64 * 1024)
 }
 
-fn trim_lf(bytes: &[u8]) -> &[u8] {
-    bytes.strip_suffix(b"\n").unwrap_or(bytes)
+fn write_v2_command_header(
+    command: &str,
+    discovery: &RemoteDiscovery,
+) -> Result<Vec<u8>, GitError> {
+    let mut body = Vec::new();
+    pkt::write_str(&mut body, &format!("command={command}\n"))?;
+    pkt::write_str(&mut body, &format!("agent={DEFAULT_AGENT}\n"))?;
+    if discovery.has_capability("object-format") {
+        pkt::write_str(
+            &mut body,
+            &format!("object-format={}\n", discovery.object_format.capability()),
+        )?;
+    }
+    pkt::write_delim(&mut body);
+    Ok(body)
 }
 
-fn trim_lf_str(bytes: &[u8]) -> Result<&str, GitError> {
-    let s = std::str::from_utf8(trim_lf(bytes))
-        .map_err(|_| GitError::Protocol("non-UTF-8 line in remote Git response".into()))?;
+fn check_remote_err_prefix(line: &[u8]) -> Result<(), GitError> {
+    if let Some(err_bytes) = line.strip_prefix(b"ERR ") {
+        let msg = String::from_utf8_lossy(err_bytes).trim().to_string();
+        return Err(GitError::Protocol(format!("remote error: {msg}")));
+    }
+    Ok(())
+}
 
-    Ok(s)
+fn decode_remote_line(bytes: &[u8]) -> Result<&str, GitError> {
+    decode_utf8_line(bytes, "line in remote Git response")
 }
 
 #[cfg(test)]

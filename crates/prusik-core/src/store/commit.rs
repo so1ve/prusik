@@ -1,19 +1,18 @@
 //! Acyclic ATProto v3 repository commit signing, record version stamping,
 //! atomic record/push commits, and public outbox / firehose / crawler delivery.
 //!
-//! Private-space `notifyWrite` delivery intentionally lives in Layer 3
-//! (`domain::spaces`) so [`commit_records`] and [`commit_refs_push`] return
-//! [`CommittedRecords`] / [`CommittedPush`] without importing `space` or any
-//! domain module.
+//! Private-space `notifyWrite` publication lives alongside this module in
+//! [`super::publish`] so domain modules never depend on `domain::spaces` for
+//! persistence or notifications.
 
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use cid::Cid;
-use prusik_atrepo::{
-    AtrepoError, CommitFrameParams, FrameOp, PushEventEdit, PushEventFrameParams, account_frame,
-    commit_frame, commit_records as build_at_commit, diff, identity_frame, push_event_frame,
-    sync_frame,
+use prusik_atproto::AtprotoError;
+use prusik_atproto::repo::{
+    CommitFrameParams, FrameOp, PushEventEdit, PushEventFrameParams, account_frame, commit_frame,
+    commit_records as build_at_commit, diff, identity_frame, push_event_frame, sync_frame,
 };
 use prusik_ports::{
     CommitHead, OutboxEntry, PushCommitTx, PushPack, RecordCommitTx, RecordVersionWrite,
@@ -21,16 +20,24 @@ use prusik_ports::{
 };
 use prusik_protocol::xrpc::types::RequestCrawlInput;
 use prusik_protocol::xrpc::{RequestCrawl, XrpcAuth};
-use prusik_social::{RefsRecord, git_refs_collection, is_versioned_social_collection};
 use prusik_types::{
     AccountDid, BranchName, Oid, RecordCid, RecordCollection, RecordRkey, RepoDid, Tid,
     UnixSeconds, Visibility, WireError, lowercase_hex,
 };
 use sha2::{Digest, Sha256};
-use url::Url;
 
 use crate::KnotService;
 use crate::http_types::CoreResult;
+use crate::social::{RefsRecord, git_refs_collection, is_versioned_social_collection};
+
+/// Optional metadata and post-commit behavior for [`commit_records`] and
+/// [`super::publish::commit_records_and_notify`].
+#[derive(Default)]
+pub struct CommitOptions<'a> {
+    pub version_stamp: Option<(&'a AccountDid, UnixSeconds)>,
+    pub repo_patch: Option<RepoPatch>,
+    pub onboarding: bool,
+}
 
 /// Builds a `Put` [`RecordWrite`] with empty social/version sidecars (filled in
 /// by [`prepare_at_commit`] when applicable).
@@ -126,8 +133,8 @@ pub struct RefsPushCommit {
 ///
 /// When `visibility == Visibility::Public`, public firehose/outbox delivery has
 /// already been performed best-effort. When `visibility ==
-/// Visibility::Private`, callers in Layer 3 (`domain::spaces`) may pass
-/// `notify` to private-space webhook delivery.
+/// Visibility::Private`, callers in [`super::publish`] pass `notify` to
+/// private-space webhook delivery.
 pub struct CommittedRecords {
     pub head: CommitHead,
     pub visibility: Visibility,
@@ -137,10 +144,6 @@ pub struct CommittedRecords {
 
 /// Result of an atomic Git ref/pack push commit returned by
 /// [`commit_refs_push`].
-///
-/// Public outbox/firehose delivery has already run best-effort when
-/// `visibility == Visibility::Public`; private repositories receive `notify`
-/// for Layer 3 private-space webhook delivery.
 pub struct CommittedPush {
     pub refs_cid: RecordCid,
     pub visibility: Visibility,
@@ -264,7 +267,7 @@ pub async fn prepare_at_commit(
         frame: Bytes::from(frame),
         delivered: false,
         attempts: 0,
-        next_retry_at_secs: svc.clock.now_unix_seconds(),
+        next_retry_at_secs: svc.now_unix_seconds(),
     };
 
     Ok(PreparedAtCommit {
@@ -281,24 +284,19 @@ pub async fn prepare_at_commit(
 }
 
 /// Atomically commits `writes` to `repo` (stamping versioned social records
-/// when `version_stamp` is `Some`), optionally applies `repo_patch` to both
-/// [`prusik_ports::RepoMetaStore`] and [`prusik_ports::RegistryStore`], and
-/// delivers public outbox/firehose frames when `visibility ==
+/// when `opts.version_stamp` is `Some`), optionally applies `opts.repo_patch`
+/// to both [`prusik_ports::RepoMetaStore`] and [`prusik_ports::RegistryStore`],
+/// and delivers public outbox/firehose frames when `visibility ==
 /// Visibility::Public`.
-///
-/// Private repositories never emit to the public firehose; callers inspect the
-/// returned [`CommittedRecords`] to deliver private-space `notifyWrite`
-/// webhooks.
 pub async fn commit_records(
     svc: &KnotService,
     repo: &RepoDid,
     visibility: Visibility,
     mut writes: Vec<RecordWrite>,
-    version_stamp: Option<(&AccountDid, UnixSeconds)>,
-    repo_patch: Option<RepoPatch>,
-    onboarding: bool,
+    opts: CommitOptions<'_>,
 ) -> CoreResult<CommittedRecords> {
-    let prepared = prepare_at_commit(svc, repo, visibility, &mut writes, version_stamp).await?;
+    let prepared =
+        prepare_at_commit(svc, repo, visibility, &mut writes, opts.version_stamp).await?;
     let head = prepared.signed.head.clone();
     svc.meta
         .commit_records(
@@ -311,13 +309,13 @@ pub async fn commit_records(
         )
         .await?;
 
-    if let Some(patch) = repo_patch {
+    if let Some(patch) = opts.repo_patch {
         svc.meta.update_repo(repo, patch.clone()).await?;
         svc.registry.update_repo(repo, patch).await?;
     }
 
     if visibility == Visibility::Public {
-        deliver_public_commit(svc, repo, &prepared.notify, onboarding).await;
+        deliver_public_commit(svc, repo, &prepared.notify, opts.onboarding).await;
     }
 
     Ok(CommittedRecords {
@@ -441,7 +439,7 @@ pub async fn deliver_public_frame_best_effort(
     repo: &RepoDid,
     rev: &Tid,
     kind: &'static str,
-    frame: Result<Vec<u8>, AtrepoError>,
+    frame: Result<Vec<u8>, AtprotoError>,
 ) {
     match frame {
         Ok(bytes) => {
@@ -489,7 +487,7 @@ pub async fn try_deliver_public_outbox(svc: &KnotService, entry: &OutboxEntry) {
         Ok(_) => {
             if let Err(err) = svc
                 .meta
-                .mark_outbox_delivered(&entry.repo_did, &entry.rev)
+                .mark_outbox_delivered(&entry.repo_did, entry.rev)
                 .await
             {
                 tracing::warn!(
@@ -564,27 +562,8 @@ pub async fn notify_crawlers_best_effort(svc: &KnotService) {
         hostname: svc.config.hostname.clone(),
     };
     for crawler in &svc.config.crawlers {
-        let base_url = match Url::parse(crawler) {
-            Ok(url) => url,
-            Err(err) => {
-                tracing::warn!(
-                    crawler = %crawler,
-                    error = %err,
-                    "ignoring invalid crawler URL"
-                );
-                continue;
-            }
-        };
-        let client = match svc.xrpc(base_url) {
-            Ok(client) => client,
-            Err(err) => {
-                tracing::warn!(
-                    crawler = %crawler,
-                    error = %err,
-                    "ignoring invalid crawler base URL"
-                );
-                continue;
-            }
+        let Some(client) = svc.xrpc_from_str(crawler, "crawler") else {
+            continue;
         };
         if let Err(err) = client
             .call_raw::<RequestCrawl>(&input, XrpcAuth::None)

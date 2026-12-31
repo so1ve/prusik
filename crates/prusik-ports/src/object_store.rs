@@ -1,6 +1,7 @@
 use std::ops::Range;
 
 use bytes::Bytes;
+use prusik_types::UnixSeconds;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -11,7 +12,7 @@ use crate::{ByteStream, MaybeSend, PortError, portable_async_trait};
 pub struct ObjectMeta {
     pub key: String,
     pub size: u64,
-    pub last_modified_secs: Option<i64>,
+    pub last_modified_secs: Option<UnixSeconds>,
 }
 
 /// Write options passed to [`ObjectStore::put`].

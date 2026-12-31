@@ -4,11 +4,11 @@ use bytes::Bytes;
 use prusik_ports::PackLocation;
 use prusik_types::{ObjectFormat, ObjectKind, Oid, PackLimits};
 
-use crate::delta::apply_delta;
+use crate::delta::apply_delta_bounded;
 use crate::error::GitError;
-use crate::pack::{
+use crate::pack_format::{
     RawEntryKind, begin_pack, compress_entry, decode_entry_header, empty_pack, encode_entry_header,
-    estimate_pack_capacity, finish_pack, inflate_bounded,
+    estimate_pack_capacity, finish_pack, inflate_bounded, validate_delta_base,
 };
 use crate::reader::PackObjectReader;
 
@@ -109,6 +109,13 @@ struct UnwoundDeltaChain {
     deltas: Vec<(Oid, Vec<u8>)>,
 }
 
+/// Reconstructs `depth_breaks` objects from already-fetched `raw_entries` and
+/// `reconstructed` objects in base-first `ordered` sequence.
+///
+/// Each broken node is at most `limits.max_delta_depth + 1` hops from an
+/// already-materialized base or prior depth-break node, so this avoids both
+/// redundant storage RPCs and `DeltaDepth` failures on cross-pack chains whose
+/// raw metadata depth exceeds `limits.max_delta_depth`.
 struct DepthBreakMaterializer<'a> {
     loc_by_oid: &'a HashMap<Oid, PackLocation>,
     raw_entries: &'a HashMap<Oid, Bytes>,
@@ -134,10 +141,12 @@ impl DepthBreakMaterializer<'_> {
                 deltas: mut delta_stack,
             } = self.unwind_delta_chain(target)?;
             while let Some((oid, delta)) = delta_stack.pop() {
-                let data = apply_delta(&current_obj.1, &delta, self.limits)?;
-                self.total_inflated = self.total_inflated.saturating_add(data.len() as u64);
-                self.limits
-                    .check_total_inflated_bytes(self.total_inflated)?;
+                let data = apply_delta_bounded(
+                    &current_obj.1,
+                    &delta,
+                    self.limits,
+                    &mut self.total_inflated,
+                )?;
                 current_obj = (current_obj.0, Bytes::from(data));
                 self.materialized.insert(oid, current_obj.clone());
             }
@@ -189,7 +198,11 @@ impl DepthBreakMaterializer<'_> {
                 });
             }
 
-            let base_oid = validate_delta_base(cur, entry_kind, self.loc_by_oid)?;
+            let loc = self
+                .loc_by_oid
+                .get(&cur)
+                .ok_or(GitError::MissingObject(cur))?;
+            let base_oid = validate_delta_base(loc, entry_kind)?;
             delta_stack.push((cur, payload));
             if delta_stack.len() > max_hops {
                 return Err(GitError::CorruptObject {
@@ -200,59 +213,6 @@ impl DepthBreakMaterializer<'_> {
             cur = base_oid;
         }
     }
-}
-
-fn validate_delta_base(
-    oid: Oid,
-    entry_kind: RawEntryKind,
-    loc_by_oid: &HashMap<Oid, PackLocation>,
-) -> Result<Oid, GitError> {
-    let base_oid = loc_by_oid
-        .get(&oid)
-        .and_then(|l| l.delta_base)
-        .ok_or_else(|| GitError::CorruptObject {
-            oid: Some(oid),
-            message: "on-disk delta contradicts metadata delta_base=None".into(),
-        })?;
-    if let RawEntryKind::RefDelta { base_oid: raw_base } = entry_kind
-        && raw_base != base_oid
-    {
-        return Err(GitError::CorruptObject {
-            oid: Some(oid),
-            message: format!("on-disk REF_DELTA base {raw_base} contradicts metadata {base_oid}"),
-        });
-    }
-
-    Ok(base_oid)
-}
-
-/// Reconstructs `depth_breaks` objects from already-fetched `raw_entries` and
-/// `reconstructed` objects in base-first `ordered` sequence.
-///
-/// Each broken node is at most `limits.max_delta_depth + 1` hops from an
-/// already-materialized base or prior depth-break node, so this avoids both
-/// redundant storage RPCs and `DeltaDepth` failures on cross-pack chains whose
-/// raw metadata depth exceeds `limits.max_delta_depth`.
-fn materialize_depth_breaks(
-    ordered: &[Oid],
-    depth_breaks: &HashSet<Oid>,
-    loc_by_oid: &HashMap<Oid, PackLocation>,
-    raw_entries: &HashMap<Oid, Bytes>,
-    reconstructed: &mut HashMap<Oid, (ObjectKind, Bytes)>,
-    format: ObjectFormat,
-    limits: PackLimits,
-) -> Result<(), GitError> {
-    let mut materializer = DepthBreakMaterializer {
-        loc_by_oid,
-        raw_entries,
-        reconstructed,
-        materialized: HashMap::new(),
-        total_inflated: 0,
-        format,
-        limits,
-    };
-
-    materializer.materialize_all(ordered, depth_breaks)
 }
 
 /// Emits a self-contained Git PACK v2 for `oids` using zero-decompress raw
@@ -318,15 +278,16 @@ pub async fn emit_pack_from_locations(
     };
 
     if !depth_breaks.is_empty() {
-        materialize_depth_breaks(
-            &ordered,
-            &depth_breaks,
+        DepthBreakMaterializer {
             loc_by_oid,
-            &raw_entries,
-            &mut reconstructed,
+            raw_entries: &raw_entries,
+            reconstructed: &mut reconstructed,
+            materialized: HashMap::new(),
+            total_inflated: 0,
             format,
             limits,
-        )?;
+        }
+        .materialize_all(&ordered, &depth_breaks)?;
     }
 
     let capacity =
@@ -341,49 +302,40 @@ pub async fn emit_pack_from_locations(
         let loc = loc_by_oid.get(&oid).ok_or(GitError::MissingObject(oid))?;
         let offset = out.len() as u64;
 
-        let (kind, uncompressed_len, delta_base) = if let Some((reconstructed_kind, bytes)) =
-            reconstructed.get(&oid)
-        {
-            compress_entry(*reconstructed_kind, bytes, &mut out)?;
-            (*reconstructed_kind, bytes.len() as u64, None)
-        } else {
-            let raw = raw_entries.get(&oid).ok_or(GitError::MissingObject(oid))?;
-            if let Some(base_oid) = loc.delta_base {
-                let (raw_kind, declared_size, hdr_len) = decode_entry_header(raw, format)?;
-                match raw_kind {
-                    RawEntryKind::Base(disk_kind) => {
+        let (kind, uncompressed_len, delta_base) =
+            if let Some((reconstructed_kind, bytes)) = reconstructed.get(&oid) {
+                compress_entry(*reconstructed_kind, bytes, &mut out)?;
+                (*reconstructed_kind, bytes.len() as u64, None)
+            } else {
+                let raw = raw_entries.get(&oid).ok_or(GitError::MissingObject(oid))?;
+                if loc.delta_base.is_some() {
+                    let (raw_kind, declared_size, hdr_len) = decode_entry_header(raw, format)?;
+                    if let RawEntryKind::Base(disk_kind) = raw_kind {
                         out.extend_from_slice(raw);
                         (disk_kind, loc.uncompressed_len, None)
-                    }
-                    RawEntryKind::RefDelta { base_oid: raw_base } if raw_base == base_oid => {
-                        out.extend_from_slice(raw);
+                    } else {
+                        let base_oid = validate_delta_base(loc, raw_kind)?;
+                        match raw_kind {
+                            RawEntryKind::RefDelta { .. } => out.extend_from_slice(raw),
+                            RawEntryKind::OfsDelta { .. } => {
+                                // Fast-path: re-header in-pack OFS_DELTA as
+                                // REF_DELTA reusing the raw compressed zlib
+                                // delta stream (zero inflate/deflate).
+                                encode_entry_header(7, declared_size, &mut out);
+                                out.extend_from_slice(base_oid.as_bytes());
+                                out.extend_from_slice(&raw[hdr_len..]);
+                            }
+                            RawEntryKind::Base(_) => unreachable!("handled above"),
+                        }
                         (loc.kind, loc.uncompressed_len, Some(base_oid))
                     }
-                    RawEntryKind::OfsDelta { .. } => {
-                        // Fast-path: re-header in-pack OFS_DELTA as REF_DELTA
-                        // reusing the raw compressed zlib delta stream (zero
-                        // inflate/deflate).
-                        encode_entry_header(7, declared_size, &mut out);
-                        out.extend_from_slice(base_oid.as_bytes());
-                        out.extend_from_slice(&raw[hdr_len..]);
-                        (loc.kind, loc.uncompressed_len, Some(base_oid))
-                    }
-                    RawEntryKind::RefDelta { base_oid: raw_base } => {
-                        return Err(GitError::CorruptObject {
-                            oid: Some(oid),
-                            message: format!(
-                                "on-disk REF_DELTA base {raw_base} contradicts metadata {base_oid}"
-                            ),
-                        });
-                    }
+                } else {
+                    // Fast-path: verbatim copy of raw compressed non-delta base
+                    // entry (zero inflate/deflate, no entry-header re-decode).
+                    out.extend_from_slice(raw);
+                    (loc.kind, loc.uncompressed_len, None)
                 }
-            } else {
-                // Fast-path: verbatim copy of raw compressed non-delta base
-                // entry (zero inflate/deflate, no entry-header re-decode).
-                out.extend_from_slice(raw);
-                (loc.kind, loc.uncompressed_len, None)
-            }
-        };
+            };
 
         if let Some(pack_id) = record_pack_id {
             limits.check_pack_bytes((out.len() + format.hash_len()) as u64)?;

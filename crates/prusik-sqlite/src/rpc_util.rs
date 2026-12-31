@@ -1,12 +1,37 @@
-//! Shared JSON RPC envelope encoding, request deserialization, and Base64
-//! helpers for `repo::rpc`, `registry::rpc`, and `firehose::rpc`.
+//! Shared typed JSON RPC contract ([`RpcMethod`]), envelope encoding, request
+//! deserialization, shared request DTOs, and Base64 helpers for `repo::rpc`,
+//! `registry::rpc`, and `firehose::rpc`.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use prusik_ports::PortError;
+use prusik_types::AccountDid;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+
+/// Compile-time contract pairing a JSON RPC request payload with its wire
+/// method name and decoded response type.
+pub trait RpcMethod: Serialize {
+    const METHOD: &'static str;
+    type Response: DeserializeOwned;
+}
+
+/// Shared request payload for single-use JWT `jti` replay admission (`admitJti`
+/// on `RepoDO` and `admitKnotJti` on `RegistryDO`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdmitJtiReq {
+    pub issuer: AccountDid,
+    pub jti: String,
+    pub expires_micros: u64,
+}
+
+/// Transparent wrapper serializing `Option<Bytes>` identically to
+/// `Option<String>` (`null` or a standard Base64 string) so RPC callers pass
+/// typed bytes without manual Base64 encoding or decoding.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct OptB64Bytes(#[serde(with = "opt_b64_bytes")] pub Option<Bytes>);
 
 /// Standard JSON RPC response envelope returned by `repoRpc`, `registryRpc`,
 /// `firehoseRpc`, and `computeRpc`.

@@ -5,6 +5,49 @@ use std::ops::Range;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::{HeaderMap, header};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+
+const RFC5987_ATTR_CHAR_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'!')
+    .remove(b'#')
+    .remove(b'$')
+    .remove(b'&')
+    .remove(b'+')
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'^')
+    .remove(b'_')
+    .remove(b'`')
+    .remove(b'|')
+    .remove(b'~');
+
+const fn is_safe_ascii_filename_byte(b: u8) -> bool {
+    matches!(b, 0x20..=0x7E) && b != b'"' && b != b'\\'
+}
+
+/// Formats an RFC 6266 / RFC 5987 `Content-Disposition: attachment` header
+/// value guaranteed to be pure printable ASCII (`HeaderValue`-safe) for every
+/// UTF-8 filename.
+pub fn format_attachment_content_disposition(filename: &str) -> String {
+    if !filename.is_empty() && filename.bytes().all(is_safe_ascii_filename_byte) {
+        return format!("attachment; filename=\"{filename}\"");
+    }
+
+    let mut fallback = String::with_capacity(filename.len());
+    for ch in filename.chars() {
+        if ch.is_ascii() && is_safe_ascii_filename_byte(ch as u8) {
+            fallback.push(ch);
+        } else {
+            fallback.push('_');
+        }
+    }
+    if fallback.is_empty() || fallback.bytes().all(|b| b == b'_') {
+        fallback = "download".to_owned();
+    }
+
+    let encoded = utf8_percent_encode(filename, RFC5987_ATTR_CHAR_ENCODE_SET);
+    format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
+}
 
 /// Half-open byte range (`start..end_exclusive`) parsed from a single HTTP
 /// `Range: bytes=...` header.
@@ -301,5 +344,52 @@ mod tests {
             parse_single_byte_range("bytes=0-0", 0),
             Err(RangeError::Unsatisfiable { total_size: 0 })
         );
+    }
+
+    #[test]
+    fn format_attachment_content_disposition_matches_rfc5987_and_header_safety() {
+        assert_eq!(
+            format_attachment_content_disposition("readme.txt"),
+            "attachment; filename=\"readme.txt\""
+        );
+        assert_eq!(
+            format_attachment_content_disposition("my report (1).pdf"),
+            "attachment; filename=\"my report (1).pdf\""
+        );
+        assert_eq!(
+            format_attachment_content_disposition("说明.txt"),
+            "attachment; filename=\"__.txt\"; filename*=UTF-8''%E8%AF%B4%E6%98%8E.txt"
+        );
+        assert_eq!(
+            format_attachment_content_disposition("中文"),
+            "attachment; filename=\"download\"; filename*=UTF-8''%E4%B8%AD%E6%96%87"
+        );
+        assert_eq!(
+            format_attachment_content_disposition("a\"b\\c.txt"),
+            "attachment; filename=\"a_b_c.txt\"; filename*=UTF-8''a%22b%5Cc.txt"
+        );
+        assert_eq!(
+            format_attachment_content_disposition(""),
+            "attachment; filename=\"download\"; filename*=UTF-8''"
+        );
+        assert_eq!(
+            format_attachment_content_disposition("a!#$&+-.^_`|~z\n"),
+            "attachment; filename=\"a!#$&+-.^_`|~z_\"; filename*=UTF-8''a!#$&+-.^_`|~z%0A"
+        );
+
+        for sample in [
+            "",
+            "plain.tar.gz",
+            "line1\r\nInjected: bad",
+            "null\0byte",
+            "\"\"\"\\\\\\",
+            "🚀-release.zip",
+        ] {
+            let disp = format_attachment_content_disposition(sample);
+            assert!(
+                HeaderValue::from_str(&disp).is_ok(),
+                "Content-Disposition must always be a valid HeaderValue: {disp}"
+            );
+        }
     }
 }

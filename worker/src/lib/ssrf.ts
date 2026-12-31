@@ -1,5 +1,5 @@
 import { BlockList, isIP } from "node:net";
-import { PortBridgeError } from "./errors.js";
+import { PortBridgeError, mapFetchTransportError } from "./errors.js";
 import { readBoundedBody } from "./streams.js";
 
 export const DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
@@ -173,14 +173,6 @@ export async function guardedHttpFetch(
       body,
     };
   } catch (err) {
-    if (err instanceof PortBridgeError) {
-      throw err;
-    }
-    if (err instanceof DOMException && (err.name === "TimeoutError" || err.name === "AbortError")) {
-      throw PortBridgeError.timeout(`outbound HTTP request timed out: ${err.message}`);
-    }
-    throw PortBridgeError.unavailable(
-      `outbound HTTP request failed: ${err instanceof Error ? err.message : String(err)}`,
-    );
+    throw mapFetchTransportError(err, "outbound HTTP request");
   }
 }

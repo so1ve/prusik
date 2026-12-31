@@ -1,8 +1,9 @@
-use prusik_ports::{ReceivePackCaps, RefUpdate, ReportStatusMode, SideBandMode};
+use prusik_ports::{ReceivePackCaps, RefUpdate, ReportStatusMode};
 use prusik_types::{ObjectFormat, Oid, RefName, RefTransition};
 
 use super::{
-    parse_object_format_cap, parse_typed_oid, sanitize_report_text, sanitize_truncated, trim_lf,
+    apply_sideband_cap, decode_utf8_line, parse_object_format_cap, parse_typed_oid,
+    sanitize_truncated, sideband_max_chunk, write_sideband_progress,
 };
 use crate::error::GitError;
 use crate::pkt::{self, PktLine, SidebandChannel};
@@ -59,42 +60,46 @@ pub struct ReceivePackRequest<'a> {
     pub pack: &'a [u8],
 }
 
+fn read_flush_section<'a>(
+    input: &'a [u8],
+    section: &str,
+) -> Result<(Vec<&'a [u8]>, usize), GitError> {
+    let mut lines = Vec::new();
+    for frame in pkt::parse_pkt_lines(input, Some(1)) {
+        let (pkt, end) = frame?;
+        match pkt {
+            PktLine::Data(payload) => lines.push(payload),
+            PktLine::Flush => return Ok((lines, end)),
+            PktLine::Delim | PktLine::ResponseEnd => {
+                return Err(GitError::Protocol(format!(
+                    "unexpected control packet in receive-pack {section}"
+                )));
+            }
+        }
+    }
+
+    Err(GitError::Protocol(format!(
+        "missing flush packet after receive-pack {section}"
+    )))
+}
+
 /// Parses an incoming `POST git-receive-pack` body into commands, capabilities,
 /// push options, and the raw trailing packfile slice.
 pub fn parse_receive_pack_request(
     body: &[u8],
     expected_format: ObjectFormat,
 ) -> Result<ReceivePackRequest<'_>, GitError> {
+    let (command_section, after_commands) = read_flush_section(body, "commands")?;
     let mut shallow = Vec::new();
     let mut raw_commands: Vec<&[u8]> = Vec::new();
-    let mut first_flush_end: Option<usize> = None;
-
-    for frame in pkt::parse_pkt_lines(body, Some(1)) {
-        let (pkt, end) = frame?;
-        match pkt {
-            PktLine::Data(payload) => {
-                if let Some(rest) = payload.strip_prefix(b"shallow ") {
-                    let hex = std::str::from_utf8(rest)
-                        .map_err(|_| GitError::Protocol("non-UTF-8 shallow line".into()))?;
-                    shallow.push(parse_typed_oid(trim_lf(hex), expected_format)?);
-                } else {
-                    raw_commands.push(payload);
-                }
-            }
-            PktLine::Flush => {
-                first_flush_end = Some(end);
-            }
-            PktLine::Delim | PktLine::ResponseEnd => {
-                return Err(GitError::Protocol(
-                    "unexpected v2 control packet in receive-pack request".into(),
-                ));
-            }
+    for payload in command_section {
+        if let Some(rest) = payload.strip_prefix(b"shallow ") {
+            let hex = decode_utf8_line(rest, "shallow line")?;
+            shallow.push(parse_typed_oid(hex, expected_format)?);
+        } else {
+            raw_commands.push(payload);
         }
     }
-
-    let after_commands = first_flush_end.ok_or_else(|| {
-        GitError::Protocol("missing flush packet after receive-pack commands".into())
-    })?;
 
     let mut caps = ReceivePackCaps::default();
     let mut commands = Vec::with_capacity(raw_commands.len());
@@ -113,10 +118,7 @@ pub fn parse_receive_pack_request(
             caps = parse_receive_caps(cap_bytes, expected_format)?;
         }
 
-        let cmd_text = trim_lf(
-            std::str::from_utf8(cmd_bytes)
-                .map_err(|_| GitError::Protocol("non-UTF-8 receive-pack command line".into()))?,
-        );
+        let cmd_text = decode_utf8_line(cmd_bytes, "receive-pack command line")?;
         let mut parts = cmd_text.splitn(3, ' ');
         let old_hex = parts
             .next()
@@ -150,30 +152,12 @@ pub fn parse_receive_pack_request(
 
     let mut push_options = Vec::new();
     let pack_start = if caps.push_options {
-        let mut second_flush_end = None;
-        for frame in pkt::parse_pkt_lines(&body[after_commands..], Some(1)) {
-            let (pkt, rel_end) = frame?;
-            match pkt {
-                PktLine::Data(payload) => {
-                    let opt = trim_lf(
-                        std::str::from_utf8(payload)
-                            .map_err(|_| GitError::Protocol("non-UTF-8 push option".into()))?,
-                    );
-                    push_options.push(opt.to_string());
-                }
-                PktLine::Flush => {
-                    second_flush_end = Some(after_commands + rel_end);
-                }
-                PktLine::Delim | PktLine::ResponseEnd => {
-                    return Err(GitError::Protocol(
-                        "unexpected control packet in push-options section".into(),
-                    ));
-                }
-            }
+        let (opt_lines, rel_end) = read_flush_section(&body[after_commands..], "push-options")?;
+        for payload in opt_lines {
+            let opt = decode_utf8_line(payload, "push option")?;
+            push_options.push(opt.to_string());
         }
-        second_flush_end.ok_or_else(|| {
-            GitError::Protocol("missing flush packet after receive-pack push-options".into())
-        })?
+        after_commands + rel_end
     } else {
         after_commands
     };
@@ -191,12 +175,12 @@ fn parse_receive_caps(
     cap_bytes: &[u8],
     expected_format: ObjectFormat,
 ) -> Result<ReceivePackCaps, GitError> {
-    let text = trim_lf(
-        std::str::from_utf8(cap_bytes)
-            .map_err(|_| GitError::Protocol("non-UTF-8 receive-pack capabilities".into()))?,
-    );
+    let text = decode_utf8_line(cap_bytes, "receive-pack capabilities")?;
     let mut caps = ReceivePackCaps::default();
     for token in text.split_whitespace() {
+        if apply_sideband_cap(&mut caps.side_band, token) {
+            continue;
+        }
         match token {
             "report-status" => {
                 if caps.report_status == ReportStatusMode::None {
@@ -204,12 +188,6 @@ fn parse_receive_caps(
                 }
             }
             "report-status-v2" => caps.report_status = ReportStatusMode::V2,
-            "side-band" => {
-                if caps.side_band == SideBandMode::None {
-                    caps.side_band = SideBandMode::Standard;
-                }
-            }
-            "side-band-64k" => caps.side_band = SideBandMode::Large64k,
             "quiet" => caps.quiet = true,
             "atomic" => caps.atomic = true,
             "push-options" => caps.push_options = true,
@@ -292,24 +270,14 @@ pub fn format_receive_pack_report(
     }
     pkt::write_flush(&mut report);
 
-    let max_chunk = match caps.side_band {
-        SideBandMode::None => return report,
-        SideBandMode::Standard => pkt::MAX_STANDARD_SIDEBAND_DATA,
-        SideBandMode::Large64k => pkt::MAX_SIDEBAND_DATA,
+    let Some(max_chunk) = sideband_max_chunk(caps.side_band) else {
+        return report;
     };
 
     let mut muxed = Vec::new();
     pkt::write_band_chunks_capped(&mut muxed, SidebandChannel::Data, &report, max_chunk);
     if !caps.quiet {
-        for msg in progress_messages {
-            let line = format!("{}\n", sanitize_report_text(msg));
-            pkt::write_band_chunks_capped(
-                &mut muxed,
-                SidebandChannel::Progress,
-                line.as_bytes(),
-                max_chunk,
-            );
-        }
+        write_sideband_progress(&mut muxed, progress_messages, max_chunk);
     }
     pkt::write_flush(&mut muxed);
     muxed

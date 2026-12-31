@@ -3,7 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use http::StatusCode;
 use prusik::{NativeKnot, ObjectStoreAdapter, serve};
-use prusik_atproto::{K256Signer, mint_service_jwt};
+use prusik_atproto::{K256Signer, ServiceJwtClaims, mint_service_jwt};
 use prusik_core::KnotConfig;
 use prusik_ports::HttpClient;
 use prusik_types::AccountDid;
@@ -23,10 +23,20 @@ pub fn now_secs() -> i64 {
 
 pub fn sign_jwt(signer: &K256Signer, issuer: &str, audience: &str, lxm: &str, jti: &str) -> String {
     let now = now_secs();
-    mint_service_jwt(signer, issuer, audience, lxm, jti, now, now + 240)
-        .unwrap()
-        .as_str()
-        .to_owned()
+    mint_service_jwt(
+        signer,
+        ServiceJwtClaims {
+            iss: issuer,
+            aud: audience,
+            lxm,
+            jti,
+            iat: now,
+            exp: now + 240,
+        },
+    )
+    .unwrap()
+    .as_str()
+    .to_owned()
 }
 
 pub struct LiveKnot {

@@ -1,23 +1,19 @@
 //! Runtime trait implementations ([`ComputeOffload`], [`FirehoseHub`],
-//! [`HttpClient`], [`NotifyRetryQueue`], [`Clock`], and [`Entropy`]) for
-//! [`BridgePorts`].
-
-use std::borrow::Cow;
+//! [`HttpClient`], and [`NotifyRetryQueue`]) for [`BridgePorts`].
 
 use bytes::Bytes;
 use http::StatusCode;
 use prusik_ports::{
-    Clock, CompactionRequest, ComputeOffload, Entropy, FirehoseHub, HttpClient, HttpRequest,
-    HttpResponse, LocalForkRequest, NotifyRetryJob, NotifyRetryQueue, OffloadedCompactionResult,
-    PortError, RemoteSyncRequest, RemoteSyncSummary, portable_async_trait,
+    CompactionRequest, ComputeOffload, FirehoseHub, HttpClient, HttpRequest, HttpResponse,
+    LocalForkRequest, NotifyRetryJob, NotifyRetryQueue, OffloadedCompactionResult, PortError,
+    RemoteSyncRequest, RemoteSyncSummary, portable_async_trait,
 };
+use prusik_sqlite::RpcMethod;
 use prusik_sqlite::firehose::rpc::DeliverPublicFrameReq;
-use prusik_sqlite::rpc_util::encode_b64;
 use prusik_types::{RepoDid, Tid};
 
-use super::{BridgePorts, encode_payload};
-use crate::bridge::{platform_fill_random_bytes, platform_now_unix_micros};
-use crate::dto::{HttpFetchRequestDto, deserialize_headers_json};
+use super::{BridgePorts, call_rpc, call_typed_rpc, encode_payload};
+use crate::dto::{HttpFetchRequestDto, deserialize_headers_json, header_map_to_pairs};
 
 #[portable_async_trait]
 impl ComputeOffload for BridgePorts {
@@ -25,18 +21,27 @@ impl ComputeOffload for BridgePorts {
         &self,
         req: CompactionRequest,
     ) -> Result<OffloadedCompactionResult, PortError> {
-        self.call_compute("runCompaction", &req).await
+        call_rpc("runCompaction", &req, |payload| {
+            self.bridge.compute_rpc("runCompaction", payload)
+        })
+        .await
     }
 
     async fn run_remote_sync(
         &self,
         req: RemoteSyncRequest,
     ) -> Result<RemoteSyncSummary, PortError> {
-        self.call_compute("runRemoteSync", &req).await
+        call_rpc("runRemoteSync", &req, |payload| {
+            self.bridge.compute_rpc("runRemoteSync", payload)
+        })
+        .await
     }
 
     async fn run_local_fork(&self, req: LocalForkRequest) -> Result<RemoteSyncSummary, PortError> {
-        self.call_compute("runLocalFork", &req).await
+        call_rpc("runLocalFork", &req, |payload| {
+            self.bridge.compute_rpc("runLocalFork", payload)
+        })
+        .await
     }
 }
 
@@ -48,12 +53,15 @@ impl FirehoseHub for BridgePorts {
         rev: &Tid,
         frame: Bytes,
     ) -> Result<i64, PortError> {
-        self.call_firehose(
-            "deliverPublicFrame",
+        call_typed_rpc(
             &DeliverPublicFrameReq {
-                repo_did: Cow::Borrowed(repo),
+                repo_did: repo.clone(),
                 rev: *rev,
-                frame_b64: encode_b64(&frame),
+                frame,
+            },
+            |payload| {
+                self.bridge
+                    .firehose_rpc(DeliverPublicFrameReq::METHOD, payload)
             },
         )
         .await
@@ -63,24 +71,14 @@ impl FirehoseHub for BridgePorts {
 #[portable_async_trait]
 impl HttpClient for BridgePorts {
     async fn execute(&self, req: HttpRequest) -> Result<HttpResponse, PortError> {
-        let headers: Vec<(String, String)> = req
-            .headers
-            .iter()
-            .filter_map(|(k, v)| {
-                v.to_str()
-                    .ok()
-                    .map(|s| (k.as_str().to_owned(), s.to_owned()))
-            })
-            .collect();
         let body = req.body.unwrap_or_default();
         let req_dto = HttpFetchRequestDto {
             method: req.method.as_str().to_owned(),
             url: req.url.to_string(),
-            headers,
+            headers: header_map_to_pairs(&req.headers),
             max_response_bytes: req.max_response_bytes,
         };
-        let req_json = serde_json::to_string(&req_dto)
-            .map_err(|err| PortError::Internal(format!("serialize HttpRequest: {err}")))?;
+        let req_json = encode_payload("HttpRequest", &req_dto)?;
         let raw = self.bridge.http_fetch(req_json, body).await?;
         let status = StatusCode::from_u16(raw.status).map_err(|err| {
             PortError::Corrupt(format!("invalid HTTP status {}: {err}", raw.status))
@@ -101,17 +99,5 @@ impl NotifyRetryQueue for BridgePorts {
         let job_json = encode_payload("enqueueNotifyRetry", &job)?;
 
         self.bridge.enqueue_notify_retry(job_json).await
-    }
-}
-
-impl Clock for BridgePorts {
-    fn now_unix_micros(&self) -> u64 {
-        platform_now_unix_micros()
-    }
-}
-
-impl Entropy for BridgePorts {
-    fn fill_bytes(&self, dest: &mut [u8]) -> Result<(), PortError> {
-        platform_fill_random_bytes(dest)
     }
 }

@@ -1,8 +1,7 @@
 use proc_macro2::TokenStream;
 use quote::quote;
-use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
-use syn::{DeriveInput, Expr, Fields, Ident, LitStr, Path, Token, Type};
+use syn::{DeriveInput, Expr, Fields, Ident, LitStr, Path, Type};
 
 use crate::{extract_generic_inner, is_ident_type};
 
@@ -79,93 +78,6 @@ impl FieldOpts {
     }
 }
 
-struct LimitArgs {
-    default: Expr,
-    max: Expr,
-    strict: bool,
-}
-
-impl Parse for LimitArgs {
-    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        let mut default: Option<Expr> = None;
-        let mut max: Option<Expr> = None;
-        let mut strict = false;
-
-        while !input.is_empty() {
-            let key: Ident = input.parse()?;
-            match key.to_string().as_str() {
-                "default" => {
-                    input.parse::<Token![=]>()?;
-                    default = Some(input.parse()?);
-                }
-                "max" => {
-                    input.parse::<Token![=]>()?;
-                    max = Some(input.parse()?);
-                }
-                "strict" => {
-                    strict = true;
-                }
-                other => {
-                    return Err(syn::Error::new_spanned(
-                        key,
-                        format!("unknown limit option `{other}` (expected default, max, strict)"),
-                    ));
-                }
-            }
-            if input.peek(Token![,]) {
-                input.parse::<Token![,]>()?;
-            }
-        }
-
-        let default = default
-            .ok_or_else(|| syn::Error::new(input.span(), "limit(...) requires `default = ...`"))?;
-        let max =
-            max.ok_or_else(|| syn::Error::new(input.span(), "limit(...) requires `max = ...`"))?;
-
-        Ok(Self {
-            default,
-            max,
-            strict,
-        })
-    }
-}
-
-struct CsvArgs {
-    non_empty: bool,
-    max: Option<Expr>,
-}
-
-impl Parse for CsvArgs {
-    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        let mut non_empty = false;
-        let mut max: Option<Expr> = None;
-
-        while !input.is_empty() {
-            let key: Ident = input.parse()?;
-            match key.to_string().as_str() {
-                "non_empty" => {
-                    non_empty = true;
-                }
-                "max" => {
-                    input.parse::<Token![=]>()?;
-                    max = Some(input.parse()?);
-                }
-                other => {
-                    return Err(syn::Error::new_spanned(
-                        key,
-                        format!("unknown csv option `{other}` (expected non_empty or max)"),
-                    ));
-                }
-            }
-            if input.peek(Token![,]) {
-                input.parse::<Token![,]>()?;
-            }
-        }
-
-        Ok(Self { non_empty, max })
-    }
-}
-
 fn parse_container_opts(attrs: &[syn::Attribute]) -> syn::Result<ContainerOpts> {
     let mut opts = ContainerOpts::default();
     for attr in attrs {
@@ -214,26 +126,51 @@ fn parse_field_opts(attrs: &[syn::Attribute]) -> syn::Result<FieldOpts> {
             } else if meta.path.is_ident("opt_limit") {
                 opts.set_mode(FieldMode::OptLimit, span)
             } else if meta.path.is_ident("limit") {
-                let content;
-                syn::parenthesized!(content in meta.input);
-                let args: LimitArgs = content.parse()?;
+                let mut default: Option<Expr> = None;
+                let mut max: Option<Expr> = None;
+                let mut strict = false;
+                meta.parse_nested_meta(|nested| {
+                    if nested.path.is_ident("default") {
+                        default = Some(nested.value()?.parse()?);
+                        Ok(())
+                    } else if nested.path.is_ident("max") {
+                        max = Some(nested.value()?.parse()?);
+                        Ok(())
+                    } else if nested.path.is_ident("strict") {
+                        strict = true;
+                        Ok(())
+                    } else {
+                        Err(nested.error("unknown limit option (expected default, max, strict)"))
+                    }
+                })?;
+                let default = default
+                    .ok_or_else(|| syn::Error::new(span, "limit(...) requires `default = ...`"))?;
+                let max =
+                    max.ok_or_else(|| syn::Error::new(span, "limit(...) requires `max = ...`"))?;
                 opts.set_mode(
                     FieldMode::Limit {
-                        default: Box::new(args.default),
-                        max: Box::new(args.max),
-                        strict: args.strict,
+                        default: Box::new(default),
+                        max: Box::new(max),
+                        strict,
                     },
                     span,
                 )
             } else if meta.path.is_ident("csv") {
-                let (non_empty, max) = if meta.input.peek(syn::token::Paren) {
-                    let content;
-                    syn::parenthesized!(content in meta.input);
-                    let args: CsvArgs = content.parse()?;
-                    (args.non_empty, args.max.map(Box::new))
-                } else {
-                    (false, None)
-                };
+                let mut non_empty = false;
+                let mut max: Option<Box<Expr>> = None;
+                if meta.input.peek(syn::token::Paren) {
+                    meta.parse_nested_meta(|nested| {
+                        if nested.path.is_ident("non_empty") {
+                            non_empty = true;
+                            Ok(())
+                        } else if nested.path.is_ident("max") {
+                            max = Some(Box::new(nested.value()?.parse()?));
+                            Ok(())
+                        } else {
+                            Err(nested.error("unknown csv option (expected non_empty or max)"))
+                        }
+                    })?;
+                }
                 opts.set_mode(FieldMode::Csv { non_empty, max }, span)
             } else if meta.path.is_ident("parse") {
                 let lit: LitStr = meta.value()?.parse()?;
@@ -248,10 +185,6 @@ fn parse_field_opts(attrs: &[syn::Attribute]) -> syn::Result<FieldOpts> {
     Ok(opts)
 }
 
-fn escape_fmt_braces(s: &str) -> String {
-    s.replace('{', "{{").replace('}', "}}")
-}
-
 fn generate_decode_field(
     ident: &Ident,
     ty: &Type,
@@ -259,7 +192,6 @@ fn generate_decode_field(
     mode: &FieldMode,
 ) -> syn::Result<TokenStream> {
     let priv_mod = quote! { ::prusik_protocol::xrpc::__private };
-    let key_fmt = escape_fmt_braces(key);
 
     match mode {
         FieldMode::Default => {
@@ -271,27 +203,11 @@ fn generate_decode_field(
             }
             if is_ident_type(ty, "bool") {
                 Ok(quote! {
-                    let #ident: bool = match #priv_mod::first_param(pairs, #key) {
-                        ::core::option::Option::Some("true" | "1") => true,
-                        _ => false,
-                    };
-                })
-            } else if is_ident_type(ty, "String") {
-                Ok(quote! {
-                    let #ident: #ty = match #priv_mod::first_param(pairs, #key) {
-                        ::core::option::Option::Some(raw) => ::std::borrow::ToOwned::to_owned(raw),
-                        ::core::option::Option::None => ::std::string::String::new(),
-                    };
+                    let #ident: bool = #priv_mod::decode_default_bool(pairs, #key);
                 })
             } else {
-                let invalid_fmt = format!("invalid {key_fmt} parameter: {{err}}");
                 Ok(quote! {
-                    let #ident: #ty = match #priv_mod::first_non_empty_param(pairs, #key) {
-                        ::core::option::Option::None => ::core::default::Default::default(),
-                        ::core::option::Option::Some(raw) => raw.parse::<#ty>().map_err(|err| {
-                            #priv_mod::WireError::invalid_request(format!(#invalid_fmt))
-                        })?,
-                    };
+                    let #ident: #ty = #priv_mod::decode_default(pairs, #key)?;
                 })
             }
         }
@@ -299,122 +215,33 @@ fn generate_decode_field(
             default,
             max,
             strict,
-        } => {
-            let parse_err_msg = format!("{key} must be a positive integer");
-            let body = if *strict {
-                let range_fmt = format!("{key_fmt} must be between 1 and {{max}}");
-                quote! {
-                    let max: #ty = #max;
-                    if parsed < 1 || parsed > max {
-                        return ::core::result::Result::Err(
-                            #priv_mod::WireError::invalid_request(format!(#range_fmt)),
-                        );
-                    }
-                    parsed
-                }
-            } else {
-                quote! {
-                    let max: #ty = #max;
-                    parsed.clamp(1, max)
-                }
-            };
-            Ok(quote! {
-                let #ident: #ty = match #priv_mod::first_non_empty_param(pairs, #key) {
-                    ::core::option::Option::None => #default,
-                    ::core::option::Option::Some(raw) => {
-                        let parsed: #ty = raw.parse().map_err(|_| {
-                            #priv_mod::WireError::invalid_request(#parse_err_msg)
-                        })?;
-                        #body
-                    }
-                };
-            })
-        }
+        } => Ok(quote! {
+            let #ident: #ty = #priv_mod::decode_limit(pairs, #key, #default, #max, #strict)?;
+        }),
         FieldMode::OptLimit => {
-            let Some(inner) = extract_generic_inner(ty, "Option") else {
+            if extract_generic_inner(ty, "Option").is_none() {
                 return Err(syn::Error::new_spanned(
                     ty,
                     "#[query(opt_limit)] requires an Option<T> field",
                 ));
-            };
-            let err_msg = format!("{key} must be an integer");
+            }
             Ok(quote! {
-                let #ident: #ty = match #priv_mod::first_non_empty_param(pairs, #key) {
-                    ::core::option::Option::None => ::core::option::Option::None,
-                    ::core::option::Option::Some(raw) => ::core::option::Option::Some(
-                        raw.parse::<#inner>().map_err(|_| {
-                            #priv_mod::WireError::invalid_request(#err_msg)
-                        })?,
-                    ),
-                };
+                let #ident: #ty = #priv_mod::decode_opt_limit(pairs, #key)?;
             })
         }
         FieldMode::Csv { non_empty, max } => {
-            let Some(elem_ty) = extract_generic_inner(ty, "Vec") else {
+            if extract_generic_inner(ty, "Vec").is_none() {
                 return Err(syn::Error::new_spanned(
                     ty,
                     "#[query(csv)] requires a Vec<T> field",
                 ));
-            };
-            let push_item = if is_ident_type(elem_ty, "String") {
-                quote! { items.push(::std::borrow::ToOwned::to_owned(seg)); }
-            } else {
-                let invalid_fmt = format!("invalid {key_fmt}: {{seg}}");
-                quote! {
-                    let parsed = seg.parse::<#elem_ty>().map_err(|_| {
-                        #priv_mod::WireError::invalid_request(format!(#invalid_fmt))
-                    })?;
-                    items.push(parsed);
-                }
-            };
-            let non_empty_check = if *non_empty {
-                let missing_msg = format!("missing {key} parameter");
-                quote! {
-                    if items.is_empty() {
-                        return ::core::result::Result::Err(
-                            #priv_mod::WireError::invalid_request(#missing_msg),
-                        );
-                    }
-                }
-            } else {
-                quote! {}
-            };
-            let max_init = match max {
-                Some(max_expr) => quote! { let max: usize = #max_expr; },
-                None => quote! {},
-            };
-            let max_guard = if max.is_some() {
-                let max_fmt = format!("requested {key_fmt} exceeds limit {{max}}");
-                quote! {
-                    if items.len() >= max {
-                        return ::core::result::Result::Err(
-                            #priv_mod::WireError::invalid_request(format!(#max_fmt)),
-                        );
-                    }
-                }
-            } else {
-                quote! {}
+            }
+            let max_arg = match max {
+                Some(expr) => quote! { ::core::option::Option::Some(#expr) },
+                None => quote! { ::core::option::Option::None },
             };
             Ok(quote! {
-                let #ident: #ty = {
-                    let mut items = ::std::vec::Vec::new();
-                    #max_init
-                    for (k, v) in pairs {
-                        if k != #key {
-                            continue;
-                        }
-                        for part in v.split(',') {
-                            let seg = part.trim();
-                            if seg.is_empty() {
-                                continue;
-                            }
-                            #max_guard
-                            #push_item
-                        }
-                    }
-                    #non_empty_check
-                    items
-                };
+                let #ident: #ty = #priv_mod::decode_csv(pairs, #key, #non_empty, #max_arg)?;
             })
         }
         FieldMode::Parse(fn_path) => Ok(quote! {
@@ -422,42 +249,13 @@ fn generate_decode_field(
                 .map_err(::core::convert::Into::<#priv_mod::WireError>::into)?;
         }),
         FieldMode::Standard => {
-            if let Some(inner) = extract_generic_inner(ty, "Option") {
-                if is_ident_type(inner, "String") {
-                    Ok(quote! {
-                        let #ident: #ty = #priv_mod::first_non_empty_param(pairs, #key)
-                            .map(::std::borrow::ToOwned::to_owned);
-                    })
-                } else {
-                    let invalid_fmt = format!("invalid {key_fmt} parameter: {{err}}");
-                    Ok(quote! {
-                        let #ident: #ty = match #priv_mod::first_non_empty_param(pairs, #key) {
-                            ::core::option::Option::None => ::core::option::Option::None,
-                            ::core::option::Option::Some(raw) => ::core::option::Option::Some(
-                                raw.parse::<#inner>().map_err(|err| {
-                                    #priv_mod::WireError::invalid_request(format!(#invalid_fmt))
-                                })?,
-                            ),
-                        };
-                    })
-                }
-            } else if is_ident_type(ty, "String") {
-                let missing_msg = format!("missing {key} parameter");
+            if extract_generic_inner(ty, "Option").is_some() {
                 Ok(quote! {
-                    let #ident: #ty = #priv_mod::first_non_empty_param(pairs, #key)
-                        .ok_or_else(|| #priv_mod::WireError::invalid_request(#missing_msg))?
-                        .to_owned();
+                    let #ident: #ty = #priv_mod::decode_optional(pairs, #key)?;
                 })
             } else {
-                let missing_msg = format!("missing {key} parameter");
-                let invalid_fmt = format!("invalid {key_fmt} parameter: {{err}}");
                 Ok(quote! {
-                    let #ident: #ty = #priv_mod::first_non_empty_param(pairs, #key)
-                        .ok_or_else(|| #priv_mod::WireError::invalid_request(#missing_msg))?
-                        .parse::<#ty>()
-                        .map_err(|err| {
-                            #priv_mod::WireError::invalid_request(format!(#invalid_fmt))
-                        })?;
+                    let #ident: #ty = #priv_mod::decode_required(pairs, #key)?;
                 })
             }
         }
@@ -477,27 +275,16 @@ fn generate_encode_field(
         ));
     }
 
-    if let Some(inner) = extract_generic_inner(ty, "Option") {
-        if is_ident_type(inner, "String") {
-            Ok(quote! {
-                if let ::core::option::Option::Some(val) = &self.#ident {
-                    ser.append_pair(#key, val);
-                }
-            })
-        } else {
-            Ok(quote! {
-                if let ::core::option::Option::Some(val) = &self.#ident {
-                    ser.append_pair(#key, &::std::string::ToString::to_string(val));
-                }
-            })
-        }
-    } else if is_ident_type(ty, "String") {
+    let priv_mod = quote! { ::prusik_protocol::xrpc::__private };
+    if extract_generic_inner(ty, "Option").is_some() {
         Ok(quote! {
-            ser.append_pair(#key, &self.#ident);
+            if let ::core::option::Option::Some(val) = &self.#ident {
+                #priv_mod::append_query_param(ser, #key, val);
+            }
         })
     } else {
         Ok(quote! {
-            ser.append_pair(#key, &::std::string::ToString::to_string(&self.#ident));
+            #priv_mod::append_query_param(ser, #key, &self.#ident);
         })
     }
 }

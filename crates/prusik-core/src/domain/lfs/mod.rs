@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use bytes::Bytes;
-pub use gc::{sweep_unreferenced_lfs, sweep_unverified_lfs};
+pub use gc::{UNVERIFIED_LFS_INITIAL_DELAY_SECS, sweep_unreferenced_lfs, sweep_unverified_lfs};
 use http::StatusCode;
 use prusik_atproto::verify_secp256k1;
 use prusik_ports::{HostedRepo, ObjectStore, PortError, PresignMethod, PresignRequest, PutOptions};
@@ -20,13 +20,14 @@ use prusik_protocol::lfs::{
     HashAlgo, LfsError, LfsOid, LfsVerifyRequest, MAX_BATCH_OBJECTS, TransferAdapter,
     VERIFY_TOKEN_EXPIRES_SECS,
 };
-use prusik_types::{RepoDid, Sha256Digest, Visibility};
+use prusik_types::{RepoDid, Sha256Digest, UnixSeconds, Visibility, WireError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::KnotService;
 use crate::access::transfer::ResolvedGitTarget;
+use crate::domain::compute;
 
 /// Maximum single-object byte size accepted on the direct knot-hosted LFS
 /// `PUT` fallback path (256 MiB). Presigned object-storage uploads continue to
@@ -93,7 +94,22 @@ pub(crate) fn parse_batch_request(body: &[u8]) -> Result<BatchRequest, LfsError>
     }
     let request: BatchRequest =
         serde_json::from_slice(body).map_err(|err| LfsError::InvalidBatch(err.to_string()))?;
-    validate_batch_request(&request)?;
+    if request.objects.len() > MAX_BATCH_OBJECTS {
+        return Err(LfsError::TooManyObjects {
+            count: request.objects.len(),
+            limit: MAX_BATCH_OBJECTS,
+        });
+    }
+    if !request.transfers.is_empty() && !request.transfers.iter().any(TransferAdapter::is_basic) {
+        return Err(LfsError::UnsupportedTransfer);
+    }
+    if let Some(algo) = &request.hash_algo
+        && !algo.is_sha256()
+    {
+        return Err(LfsError::UnsupportedHashAlgo {
+            algo: algo.as_str().to_owned(),
+        });
+    }
     Ok(request)
 }
 
@@ -117,40 +133,11 @@ pub(crate) fn parse_verify_request(body: &[u8]) -> Result<LfsVerifyRequest, LfsE
     Ok(request)
 }
 
-fn validate_batch_request(request: &BatchRequest) -> Result<(), LfsError> {
-    if request.objects.len() > MAX_BATCH_OBJECTS {
-        return Err(LfsError::TooManyObjects {
-            count: request.objects.len(),
-            limit: MAX_BATCH_OBJECTS,
-        });
-    }
-    if !request.transfers.is_empty() && !request.transfers.iter().any(TransferAdapter::is_basic) {
-        return Err(LfsError::UnsupportedTransfer);
-    }
-    if let Some(algo) = &request.hash_algo
-        && !algo.is_sha256()
-    {
-        return Err(LfsError::UnsupportedHashAlgo {
-            algo: algo.as_str().to_owned(),
-        });
-    }
-    Ok(())
-}
-
-fn object_href(base: &Url, repo_path: &str, oid: &LfsOid) -> Result<Url, LfsError> {
+fn lfs_route_url(base: &Url, repo_path: &str, suffix: &str) -> Result<Url, LfsError> {
     let base_trimmed = base.as_str().trim_end_matches('/');
     let path_trimmed = repo_path.trim_matches('/');
     Url::parse(&format!(
-        "{base_trimmed}/{path_trimmed}/info/lfs/objects/{oid}"
-    ))
-    .map_err(|err| LfsError::InvalidUrl(err.to_string()))
-}
-
-fn verify_href(base: &Url, repo_path: &str) -> Result<Url, LfsError> {
-    let base_trimmed = base.as_str().trim_end_matches('/');
-    let path_trimmed = repo_path.trim_matches('/');
-    Url::parse(&format!(
-        "{base_trimmed}/{path_trimmed}/info/lfs/objects/verify"
+        "{base_trimmed}/{path_trimmed}/info/lfs/objects/{suffix}"
     ))
     .map_err(|err| LfsError::InvalidUrl(err.to_string()))
 }
@@ -160,6 +147,14 @@ fn headers_to_map(headers: Vec<(String, String)>) -> Option<BTreeMap<String, Str
         None
     } else {
         Some(headers.into_iter().collect())
+    }
+}
+
+fn map_quota_err(err: &WireError) -> LfsError {
+    if err.status() == StatusCode::INSUFFICIENT_STORAGE {
+        LfsError::InsufficientStorage(err.message().to_owned())
+    } else {
+        LfsError::Storage(err.message().to_owned())
     }
 }
 
@@ -174,7 +169,7 @@ async fn try_presign(
             expires_in: Some(DEFAULT_PRESIGN_EXPIRES_SECS),
         })),
         Ok(None) | Err(PortError::Unsupported(_)) => Ok(None),
-        Err(err) => Err(LfsError::Storage(err.to_string())),
+        Err(err) => Err(LfsError::from(err)),
     }
 }
 
@@ -228,33 +223,6 @@ fn mint_lfs_verify_token(
     Ok(format!("{LFS_VERIFY_AUTH_PREFIX}{payload_b64}.{sig_b64}"))
 }
 
-fn verify_lfs_verify_token(
-    svc: &KnotService,
-    header_value: &str,
-    expected_repo: &RepoDid,
-) -> Option<LfsVerifyClaims> {
-    let token = header_value.trim().strip_prefix(LFS_VERIFY_AUTH_PREFIX)?;
-    let (payload_b64, sig_b64) = token.split_once('.')?;
-    if payload_b64.is_empty() || sig_b64.is_empty() || sig_b64.contains('.') {
-        return None;
-    }
-    let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
-    let sig_bytes = URL_SAFE_NO_PAD.decode(sig_b64).ok()?;
-    if sig_bytes.len() != 64 {
-        return None;
-    }
-    let signing_input = lfs_verify_signing_input(&payload_bytes);
-    let pubkey = svc.signer.public_key_compressed();
-    verify_secp256k1(&pubkey, &signing_input, &sig_bytes).ok()?;
-
-    let claims: LfsVerifyClaims = serde_json::from_slice(&payload_bytes).ok()?;
-    let now = svc.clock.now_unix_seconds();
-    if claims.e < now || claims.r != expected_repo.as_str() {
-        return None;
-    }
-    Some(claims)
-}
-
 /// Verified `PrusikLfsVerify` capability token bound to a specific `(oid,
 /// size)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -277,28 +245,34 @@ pub(crate) fn verify_lfs_capability_token(
     auth_header: &str,
     repo: &RepoDid,
 ) -> Result<VerifiedLfsToken, &'static str> {
-    let Some(claims) = verify_lfs_verify_token(svc, auth_header, repo) else {
-        return Err("invalid LFS verify authorization token");
-    };
+    const INVALID: &str = "invalid LFS verify authorization token";
+
+    let token = auth_header
+        .trim()
+        .strip_prefix(LFS_VERIFY_AUTH_PREFIX)
+        .ok_or(INVALID)?;
+    let (payload_b64, sig_b64) = token.split_once('.').ok_or(INVALID)?;
+    if payload_b64.is_empty() || sig_b64.is_empty() || sig_b64.contains('.') {
+        return Err(INVALID);
+    }
+    let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64).map_err(|_| INVALID)?;
+    let sig_bytes = URL_SAFE_NO_PAD.decode(sig_b64).map_err(|_| INVALID)?;
+    if sig_bytes.len() != 64 {
+        return Err(INVALID);
+    }
+    let signing_input = lfs_verify_signing_input(&payload_bytes);
+    let pubkey = svc.signer.public_key_compressed();
+    verify_secp256k1(&pubkey, &signing_input, &sig_bytes).map_err(|_| INVALID)?;
+
+    let claims: LfsVerifyClaims = serde_json::from_slice(&payload_bytes).map_err(|_| INVALID)?;
+    let now = svc.clock.now_unix_seconds();
+    if claims.e < now || claims.r != repo.as_str() {
+        return Err(INVALID);
+    }
     Ok(VerifiedLfsToken {
         oid: claims.o,
         size: claims.s,
     })
-}
-
-async fn delete_lfs_object_best_effort(svc: &KnotService, repo: &RepoDid, key: &str) {
-    if let Err(err) = svc
-        .objects
-        .delete_batch(std::slice::from_ref(&key.to_owned()))
-        .await
-    {
-        tracing::warn!(
-            repo = %repo,
-            key = %key,
-            error = %err,
-            "failed to delete unverified LFS object"
-        );
-    }
 }
 
 async fn plan_download_batch(
@@ -312,8 +286,7 @@ async fn plan_download_batch(
         let unique_oids = unique_batch_digests(&objects_req);
         svc.meta
             .lookup_lfs_objects(&target.repo.did, &unique_oids)
-            .await
-            .map_err(|err| LfsError::Storage(err.to_string()))?
+            .await?
     };
 
     let mut objects = Vec::with_capacity(objects_req.len());
@@ -366,7 +339,11 @@ async fn plan_download_batch(
                 error: None,
             },
             None => {
-                let href = object_href(&svc.config.service_url, &target.route_prefix, &object.oid)?;
+                let href = lfs_route_url(
+                    &svc.config.service_url,
+                    &target.route_prefix,
+                    object.oid.as_str(),
+                )?;
                 let authenticated = match target.repo.visibility {
                     Visibility::Public => Some(true),
                     // Private repos require `git-lfs` to send
@@ -400,6 +377,174 @@ async fn plan_download_batch(
     })
 }
 
+/// Reconciles an interrupted presigned upload that already landed in object
+/// storage before the client called `verify`.
+///
+/// Returns `Ok(Some(response_object))` when reconciled (either recorded as
+/// already-present or rejected with `507`), or `Ok(None)` when no matching
+/// staged blob exists and a fresh upload should be planned.
+async fn reconcile_staged_upload(
+    svc: &KnotService,
+    repo: &HostedRepo,
+    object: &BatchObject,
+    digest: Sha256Digest,
+    key: &str,
+    cumulative_bytes: u64,
+    recorded: &mut HashMap<Sha256Digest, u64>,
+) -> Result<Option<BatchResponseObject>, LfsError> {
+    let Some(meta) = svc.objects.head(key).await? else {
+        return Ok(None);
+    };
+    if meta.size != object.size {
+        // Remove stale mismatched unverified blob so fresh upload with
+        // `If-None-Match: *` can proceed cleanly.
+        compute::delete_staged_objects_best_effort(svc, &repo.did, &[key.to_owned()]).await;
+        return Ok(None);
+    }
+
+    match svc
+        .enforce_storage_quota(repo, cumulative_bytes.saturating_add(meta.size))
+        .await
+    {
+        Ok(()) => {
+            svc.meta
+                .record_lfs_object(&repo.did, digest, meta.size)
+                .await?;
+            svc.sync_repo_storage_bytes(&repo.did).await;
+            recorded.insert(digest, meta.size);
+            Ok(Some(BatchResponseObject {
+                oid: object.oid.clone(),
+                size: meta.size,
+                authenticated: Some(true),
+                actions: None,
+                error: None,
+            }))
+        }
+        Err(err) => match map_quota_err(&err) {
+            LfsError::InsufficientStorage(msg) => {
+                compute::delete_staged_objects_best_effort(svc, &repo.did, &[key.to_owned()]).await;
+                Ok(Some(batch_object_error(
+                    object.oid.clone(),
+                    object.size,
+                    507,
+                    msg,
+                )))
+            }
+            other => Err(other),
+        },
+    }
+}
+
+/// Plans a fresh presigned or direct knot-hosted upload action for `object`,
+/// returning `(planned_object, minted_presigned, accepted_for_quota)`.
+async fn plan_fresh_upload_action(
+    svc: &KnotService,
+    target: &ResolvedGitTarget,
+    object: BatchObject,
+    digest: Sha256Digest,
+    key: String,
+    next_cumulative: u64,
+) -> Result<(BatchResponseObject, bool, bool), LfsError> {
+    if let Err(err) = svc
+        .enforce_storage_quota(&target.repo, next_cumulative)
+        .await
+    {
+        return match map_quota_err(&err) {
+            LfsError::InsufficientStorage(msg) => Ok((
+                batch_object_error(object.oid, object.size, 507, msg),
+                false,
+                false,
+            )),
+            other => Err(other),
+        };
+    }
+
+    let checksum_sha256_b64 = BASE64_STANDARD.encode(digest.bytes());
+    let presigned = try_presign(
+        svc.objects.as_ref(),
+        PresignRequest {
+            method: PresignMethod::Put,
+            key,
+            expires_secs: DEFAULT_PRESIGN_EXPIRES_SECS,
+            content_type: Some("application/octet-stream".to_owned()),
+            content_length: Some(object.size),
+            checksum_sha256_b64: Some(checksum_sha256_b64),
+            if_none_match_star: true,
+        },
+    )
+    .await?;
+
+    match presigned {
+        Some(upload_action) => {
+            let verify_url =
+                lfs_route_url(&svc.config.service_url, &target.route_prefix, "verify")?;
+            let verify_token =
+                mint_lfs_verify_token(svc, &target.repo.did, &object.oid, object.size)?;
+            let planned = BatchResponseObject {
+                oid: object.oid,
+                size: object.size,
+                authenticated: Some(true),
+                actions: Some(BatchActions {
+                    download: None,
+                    upload: Some(upload_action),
+                    // Real `git-lfs` skips its credential helper when
+                    // `authenticated: true`, so embed a short-lived
+                    // knot-signed verify capability token scoped to
+                    // `(repo_did, oid, size, exp)`.
+                    verify: Some(BatchAction {
+                        href: verify_url,
+                        header: Some(BTreeMap::from([("Authorization".to_owned(), verify_token)])),
+                        expires_in: Some(VERIFY_TOKEN_EXPIRES_SECS),
+                    }),
+                }),
+                error: None,
+            };
+            Ok((planned, true, true))
+        }
+        None => {
+            if object.size > DIRECT_UPLOAD_MAX_BYTES {
+                return Ok((
+                    batch_object_error(
+                        object.oid,
+                        object.size,
+                        413,
+                        format!(
+                            "direct upload object size {} exceeds limit {DIRECT_UPLOAD_MAX_BYTES}",
+                            object.size
+                        ),
+                    ),
+                    false,
+                    false,
+                ));
+            }
+            let href = lfs_route_url(
+                &svc.config.service_url,
+                &target.route_prefix,
+                object.oid.as_str(),
+            )?;
+            let planned = BatchResponseObject {
+                oid: object.oid,
+                size: object.size,
+                // Omit `authenticated` when returning a knot-hosted upload URL
+                // so `git-lfs` re-sends the batch request's `Authorization`
+                // header on the subsequent `PUT`.
+                authenticated: None,
+                actions: Some(BatchActions {
+                    download: None,
+                    upload: Some(BatchAction {
+                        href,
+                        header: None,
+                        expires_in: None,
+                    }),
+                    verify: None,
+                }),
+                error: None,
+            };
+            Ok((planned, false, true))
+        }
+    }
+}
+
 async fn plan_upload_batch(
     svc: &KnotService,
     target: &ResolvedGitTarget,
@@ -411,11 +556,11 @@ async fn plan_upload_batch(
         let unique_oids = unique_batch_digests(&objects_req);
         svc.meta
             .lookup_lfs_objects(&target.repo.did, &unique_oids)
-            .await
-            .map_err(|err| LfsError::Storage(err.to_string()))?
+            .await?
     };
 
     let mut cumulative_bytes = 0u64;
+    let mut minted_any_presigned = false;
     let mut pending_uploads: HashMap<Sha256Digest, BatchResponseObject> = HashMap::new();
     let mut objects = Vec::with_capacity(objects_req.len());
 
@@ -472,153 +617,34 @@ async fn plan_upload_batch(
         }
 
         let key = lfs_object_key(&target.repo.did, &object.oid);
-
-        // Reconcile an interrupted presigned upload that reached object
-        // storage before the client called `verify`.
-        let existing = svc
-            .objects
-            .head(&key)
-            .await
-            .map_err(|err| LfsError::Storage(err.to_string()))?;
-        if let Some(meta) = existing {
-            if meta.size == object.size {
-                match svc
-                    .enforce_storage_quota(&target.repo, cumulative_bytes.saturating_add(meta.size))
-                    .await
-                {
-                    Ok(()) => {
-                        svc.meta
-                            .record_lfs_object(&target.repo.did, &digest, meta.size)
-                            .await
-                            .map_err(|err| LfsError::Storage(err.to_string()))?;
-                        svc.sync_repo_storage_bytes(&target.repo.did).await;
-                        recorded.insert(digest, meta.size);
-                        objects.push(BatchResponseObject {
-                            oid: object.oid,
-                            size: meta.size,
-                            authenticated: Some(true),
-                            actions: None,
-                            error: None,
-                        });
-                        continue;
-                    }
-                    Err(err) if err.status() == StatusCode::INSUFFICIENT_STORAGE => {
-                        delete_lfs_object_best_effort(svc, &target.repo.did, &key).await;
-                        objects.push(batch_object_error(
-                            object.oid,
-                            object.size,
-                            507,
-                            err.message().to_owned(),
-                        ));
-                        continue;
-                    }
-                    Err(err) => return Err(LfsError::Storage(err.message().to_owned())),
-                }
-            }
-            // Remove stale mismatched unverified blob so fresh upload
-            // with `If-None-Match: *` can proceed cleanly.
-            delete_lfs_object_best_effort(svc, &target.repo.did, &key).await;
-        }
-
-        // Enforce cumulative storage quota BEFORE issuing upload URLs.
-        let next_cumulative = cumulative_bytes.saturating_add(object.size);
-        if let Err(err) = svc
-            .enforce_storage_quota(&target.repo, next_cumulative)
-            .await
-        {
-            if err.status() == StatusCode::INSUFFICIENT_STORAGE {
-                objects.push(batch_object_error(
-                    object.oid,
-                    object.size,
-                    507,
-                    err.message().to_owned(),
-                ));
-                continue;
-            }
-            return Err(LfsError::Storage(err.message().to_owned()));
-        }
-
-        let checksum_sha256_b64 = BASE64_STANDARD.encode(digest.bytes());
-        let presigned = try_presign(
-            svc.objects.as_ref(),
-            PresignRequest {
-                method: PresignMethod::Put,
-                key,
-                expires_secs: DEFAULT_PRESIGN_EXPIRES_SECS,
-                content_type: Some("application/octet-stream".to_owned()),
-                content_length: Some(object.size),
-                checksum_sha256_b64: Some(checksum_sha256_b64),
-                if_none_match_star: true,
-            },
+        if let Some(reconciled) = reconcile_staged_upload(
+            svc,
+            &target.repo,
+            &object,
+            digest,
+            &key,
+            cumulative_bytes,
+            &mut recorded,
         )
-        .await?;
+        .await?
+        {
+            objects.push(reconciled);
+            continue;
+        }
 
-        let planned = match presigned {
-            Some(upload_action) => {
-                let verify_url = verify_href(&svc.config.service_url, &target.route_prefix)?;
-                let verify_token =
-                    mint_lfs_verify_token(svc, &target.repo.did, &object.oid, object.size)?;
-                BatchResponseObject {
-                    oid: object.oid,
-                    size: object.size,
-                    authenticated: Some(true),
-                    actions: Some(BatchActions {
-                        download: None,
-                        upload: Some(upload_action),
-                        // Real `git-lfs` skips its credential helper when
-                        // `authenticated: true`, so embed a short-lived
-                        // knot-signed verify capability token scoped to
-                        // `(repo_did, oid, size, exp)`.
-                        verify: Some(BatchAction {
-                            href: verify_url,
-                            header: Some(BTreeMap::from([(
-                                "Authorization".to_owned(),
-                                verify_token,
-                            )])),
-                            expires_in: Some(VERIFY_TOKEN_EXPIRES_SECS),
-                        }),
-                    }),
-                    error: None,
-                }
-            }
-            None => {
-                if object.size > DIRECT_UPLOAD_MAX_BYTES {
-                    objects.push(batch_object_error(
-                        object.oid,
-                        object.size,
-                        413,
-                        format!(
-                            "direct upload object size {} exceeds limit {DIRECT_UPLOAD_MAX_BYTES}",
-                            object.size
-                        ),
-                    ));
-                    continue;
-                }
-                let href = object_href(&svc.config.service_url, &target.route_prefix, &object.oid)?;
-                BatchResponseObject {
-                    oid: object.oid,
-                    size: object.size,
-                    // Omit `authenticated` when returning a knot-hosted
-                    // upload URL so `git-lfs` re-sends the batch request's
-                    // `Authorization` header on the subsequent `PUT`.
-                    authenticated: None,
-                    actions: Some(BatchActions {
-                        download: None,
-                        upload: Some(BatchAction {
-                            href,
-                            header: None,
-                            expires_in: None,
-                        }),
-                        verify: None,
-                    }),
-                    error: None,
-                }
-            }
-        };
-
-        cumulative_bytes = next_cumulative;
-        pending_uploads.insert(digest, planned.clone());
+        let next_cumulative = cumulative_bytes.saturating_add(object.size);
+        let (planned, minted_presigned, accepted) =
+            plan_fresh_upload_action(svc, target, object, digest, key, next_cumulative).await?;
+        if accepted {
+            cumulative_bytes = next_cumulative;
+            minted_any_presigned |= minted_presigned;
+            pending_uploads.insert(digest, planned.clone());
+        }
         objects.push(planned);
+    }
+
+    if minted_any_presigned {
+        gc::schedule_unverified_lfs_sweep_best_effort(svc, &target.repo.did).await;
     }
 
     Ok(BatchResponse {
@@ -629,44 +655,33 @@ async fn plan_upload_batch(
 }
 
 /// Plans a Git LFS Batch API v1 upload or download response for an already
-/// authorized request against `target`.
+/// validated and authorized request against `target`.
 pub(crate) async fn process_batch(
     svc: &KnotService,
     target: &ResolvedGitTarget,
     request: BatchRequest,
 ) -> Result<BatchResponse, LfsError> {
-    validate_batch_request(&request)?;
     match request.operation {
         BatchOperation::Download => plan_download_batch(svc, target, request.objects).await,
         BatchOperation::Upload => plan_upload_batch(svc, target, request.objects).await,
     }
 }
 
-/// Completes a Git LFS Batch API post-upload verification callback: verifies
-/// the staged object exists with the declared size, enforces repository/owner
-/// storage quota (deleting the staged object on `507`), records the verified
-/// object in `lfs_objects`, and syncs repository storage usage.
+/// Completes a Git LFS Batch API post-upload verification callback for an
+/// already validated [`LfsVerifyRequest`]: verifies the staged object exists
+/// with the declared size, enforces repository/owner storage quota (deleting
+/// the staged object on `507`), records the verified object in `lfs_objects`,
+/// and syncs repository storage usage.
 pub(crate) async fn complete_verify(
     svc: &KnotService,
     repo: &HostedRepo,
     request: LfsVerifyRequest,
 ) -> Result<(), LfsError> {
-    if request.size > DEFAULT_MAX_OBJECT_BYTES {
-        return Err(LfsError::SizeLimitExceeded {
-            declared: request.size,
-            limit: DEFAULT_MAX_OBJECT_BYTES,
-        });
-    }
-
     let digest = request.oid.digest();
 
     // Idempotent fast-path: already recorded in authoritative `lfs_objects`
     // (0 object-store calls).
-    let recorded = svc
-        .meta
-        .lookup_lfs_objects(&repo.did, &[digest])
-        .await
-        .map_err(|err| LfsError::Storage(err.to_string()))?;
+    let recorded = svc.meta.lookup_lfs_objects(&repo.did, &[digest]).await?;
     if let Some(&recorded_size) = recorded.get(&digest) {
         if recorded_size == request.size {
             return Ok(());
@@ -678,12 +693,7 @@ pub(crate) async fn complete_verify(
     }
 
     let key = lfs_object_key(&repo.did, &request.oid);
-    let Some(meta) = svc
-        .objects
-        .head(&key)
-        .await
-        .map_err(|err| LfsError::Storage(err.to_string()))?
-    else {
+    let Some(meta) = svc.objects.head(&key).await? else {
         return Err(LfsError::NotFound);
     };
     if meta.size != request.size {
@@ -694,17 +704,16 @@ pub(crate) async fn complete_verify(
     }
 
     if let Err(err) = svc.enforce_storage_quota(repo, meta.size).await {
-        if err.status() == StatusCode::INSUFFICIENT_STORAGE {
-            delete_lfs_object_best_effort(svc, &repo.did, &key).await;
-            return Err(LfsError::InsufficientStorage(err.message().to_owned()));
+        let mapped = map_quota_err(&err);
+        if matches!(mapped, LfsError::InsufficientStorage(_)) {
+            compute::delete_staged_objects_best_effort(svc, &repo.did, &[key]).await;
         }
-        return Err(LfsError::Storage(err.message().to_owned()));
+        return Err(mapped);
     }
 
     svc.meta
-        .record_lfs_object(&repo.did, &digest, meta.size)
-        .await
-        .map_err(|err| LfsError::Storage(err.to_string()))?;
+        .record_lfs_object(&repo.did, digest, meta.size)
+        .await?;
     svc.sync_repo_storage_bytes(&repo.did).await;
     Ok(())
 }
@@ -717,35 +726,27 @@ pub(crate) async fn resolve_object_download(
     oid: &LfsOid,
 ) -> Result<LfsObjectHead, LfsError> {
     let digest = oid.digest();
-    let recorded = svc
-        .meta
-        .lookup_lfs_objects(&repo.did, &[digest])
-        .await
-        .map_err(|err| LfsError::Storage(err.to_string()))?;
+    let recorded = svc.meta.lookup_lfs_objects(&repo.did, &[digest]).await?;
     if !recorded.contains_key(&digest) {
         return Err(LfsError::NotFound);
     }
 
     let key = lfs_object_key(&repo.did, oid);
-    let Some(meta) = svc
-        .objects
-        .head(&key)
-        .await
-        .map_err(|err| LfsError::Storage(err.to_string()))?
-    else {
+    let Some(meta) = svc.objects.head(&key).await? else {
         return Err(LfsError::NotFound);
     };
 
     Ok(LfsObjectHead {
         key,
         size: meta.size,
-        last_modified_secs: meta.last_modified_secs,
+        last_modified_secs: meta.last_modified_secs.map(UnixSeconds::get),
     })
 }
 
 /// Verifies SHA-256 content addressing and storage quota for a direct LFS
-/// object upload, persists the object to object storage, records it in
-/// `lfs_objects`, and syncs repository storage usage.
+/// object upload (size pre-checked at the HTTP boundary), persists the object
+/// to object storage, records it in `lfs_objects`, and syncs repository
+/// storage usage.
 pub(crate) async fn put_object(
     svc: &KnotService,
     repo: &HostedRepo,
@@ -753,13 +754,6 @@ pub(crate) async fn put_object(
     body: Bytes,
 ) -> Result<(), LfsError> {
     let received = body.len() as u64;
-    if received > DIRECT_UPLOAD_MAX_BYTES {
-        return Err(LfsError::SizeLimitExceeded {
-            declared: received,
-            limit: DIRECT_UPLOAD_MAX_BYTES,
-        });
-    }
-
     let computed = LfsOid::from_digest(Sha256Digest::new(Sha256::digest(&body).into()));
     if computed != *oid {
         return Err(LfsError::HashMismatch {
@@ -768,13 +762,9 @@ pub(crate) async fn put_object(
         });
     }
 
-    if let Err(err) = svc.enforce_storage_quota(repo, received).await {
-        return Err(if err.status() == StatusCode::INSUFFICIENT_STORAGE {
-            LfsError::InsufficientStorage(err.message().to_owned())
-        } else {
-            LfsError::Storage(err.message().to_owned())
-        });
-    }
+    svc.enforce_storage_quota(repo, received)
+        .await
+        .map_err(|err| map_quota_err(&err))?;
 
     let key = lfs_object_key(&repo.did, oid);
     let opts = PutOptions {
@@ -784,21 +774,18 @@ pub(crate) async fn put_object(
     };
     match svc.objects.put(&key, body, opts).await {
         Ok(()) | Err(PortError::AlreadyExists(_)) => {}
-        Err(PortError::QuotaExceeded(msg)) => return Err(LfsError::InsufficientStorage(msg)),
         Err(PortError::TooLarge { limit }) => {
             return Err(LfsError::SizeLimitExceeded {
                 declared: received,
                 limit,
             });
         }
-        Err(err) => return Err(LfsError::Storage(err.to_string())),
+        Err(err) => return Err(LfsError::from(err)),
     }
 
-    let oid_digest = oid.digest();
     svc.meta
-        .record_lfs_object(&repo.did, &oid_digest, received)
-        .await
-        .map_err(|err| LfsError::Storage(err.to_string()))?;
+        .record_lfs_object(&repo.did, oid.digest(), received)
+        .await?;
     svc.sync_repo_storage_bytes(&repo.did).await;
     Ok(())
 }

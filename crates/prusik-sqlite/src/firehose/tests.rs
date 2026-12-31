@@ -1,27 +1,25 @@
-use std::borrow::Cow;
-
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
-use prusik_atrepo::{Ipld, decode_frame, identity_frame, sync_frame};
+use prusik_atproto::repo::{Ipld, decode_frame, identity_frame, sync_frame};
 use prusik_ports::PortError;
-use prusik_types::{RepoDid, Tid};
+use prusik_types::{RepoDid, Tid, UnixSeconds};
 
-use super::rpc::{DeliverPublicFrameReq, dispatch_firehose_rpc};
+use super::rpc::{DeliverPublicFrameReq, FirehoseBoundsReq, dispatch_firehose_rpc};
 use super::{
     FIREHOSE_RETENTION_SECS, FirehoseBounds, MAX_SYNC_REPLAY_BYTES, MAX_SYNC_REPLAY_FRAMES,
-    ReplayPlan,
+    ReplayPlan, RetentionLimits,
 };
 use crate::firehose;
 use crate::migrations::FIREHOSE_MIGRATIONS;
+use crate::rpc_util::RpcMethod;
 use crate::session::{SqlExt, apply_migrations};
 use crate::test_support::{RusqliteSession, decode_err, decode_ok};
 
 const NOW_SECS: i64 = 1_700_000_000;
+const NOW: UnixSeconds = UnixSeconds::new(NOW_SECS);
 
 fn setup_firehose() -> RusqliteSession {
     let session = RusqliteSession::in_memory(false);
-    firehose::migrate_firehose(&session, NOW_SECS).unwrap();
+    firehose::migrate_firehose(&session, NOW).unwrap();
     session
 }
 
@@ -65,16 +63,13 @@ fn idempotent_delivery_monotonic_seq_stamping_and_rpc_broadcast() {
 
     let raw1 = make_identity(repo.as_str());
     let req1 = DeliverPublicFrameReq {
-        repo_did: Cow::Borrowed(&repo),
+        repo_did: repo.clone(),
         rev: rev1,
-        frame_b64: BASE64_STANDARD.encode(&raw1),
+        frame: raw1,
     };
-    let out1 = dispatch_firehose_rpc(
-        &session,
-        "deliverPublicFrame",
-        &serde_json::to_string(&req1).unwrap(),
-        NOW_SECS,
-    );
+    let req1_json = serde_json::to_string(&req1).unwrap();
+    assert!(req1_json.contains("\"frame_b64\""));
+    let out1 = dispatch_firehose_rpc(&session, DeliverPublicFrameReq::METHOD, &req1_json, NOW);
     assert_eq!(decode_ok::<i64>(&out1.envelope_json), 1);
     let b1 = out1.broadcast.expect("new frame should emit broadcast");
     assert_eq!(b1.seq, 1);
@@ -93,9 +88,9 @@ fn idempotent_delivery_monotonic_seq_stamping_and_rpc_broadcast() {
     // total_bytes untouched.
     let dup = dispatch_firehose_rpc(
         &session,
-        "deliverPublicFrame",
-        &serde_json::to_string(&req1).unwrap(),
-        NOW_SECS + 5,
+        DeliverPublicFrameReq::METHOD,
+        &req1_json,
+        UnixSeconds::new(NOW_SECS + 5),
     );
     assert_eq!(decode_ok::<i64>(&dup.envelope_json), 1);
     assert!(dup.broadcast.is_none());
@@ -107,15 +102,22 @@ fn idempotent_delivery_monotonic_seq_stamping_and_rpc_broadcast() {
         &repo,
         &rev2,
         &make_identity(repo.as_str()),
-        NOW_SECS + 10,
+        UnixSeconds::new(NOW_SECS + 10),
     )
     .unwrap();
     assert_eq!(d2.seq, 2);
     assert!(d2.is_new);
     assert_eq!(read_total_bytes(&session), sum_actual_bytes(&session));
 
-    let b: FirehoseBounds =
-        decode_ok(&dispatch_firehose_rpc(&session, "bounds", "{}", NOW_SECS).envelope_json);
+    let b: FirehoseBounds = decode_ok(
+        &dispatch_firehose_rpc(
+            &session,
+            FirehoseBoundsReq::METHOD,
+            &serde_json::to_string(&FirehoseBoundsReq {}).unwrap(),
+            NOW,
+        )
+        .envelope_json,
+    );
     assert_eq!(
         b,
         FirehoseBounds {
@@ -136,7 +138,7 @@ fn idempotent_delivery_monotonic_seq_stamping_and_rpc_broadcast() {
                 &session,
                 "replayFrames",
                 r#"{"after_seq":1,"limit":10}"#,
-                NOW_SECS
+                NOW
             )
             .envelope_json
         ),
@@ -144,7 +146,7 @@ fn idempotent_delivery_monotonic_seq_stamping_and_rpc_broadcast() {
     ));
     assert!(matches!(
         decode_err(
-            &dispatch_firehose_rpc(&session, "planSyncReplayWindow", "{}", NOW_SECS).envelope_json
+            &dispatch_firehose_rpc(&session, "planSyncReplayWindow", "{}", NOW).envelope_json
         ),
         PortError::Unsupported(_)
     ));
@@ -152,14 +154,14 @@ fn idempotent_delivery_monotonic_seq_stamping_and_rpc_broadcast() {
     // Malformed CBOR frame fails cleanly with InvalidInput.
     let bad = dispatch_firehose_rpc(
         &session,
-        "deliverPublicFrame",
+        DeliverPublicFrameReq::METHOD,
         &serde_json::to_string(&DeliverPublicFrameReq {
-            repo_did: Cow::Borrowed(&repo),
+            repo_did: repo,
             rev: Tid::from_parts(1_700_000_000_000_003, 1).unwrap(),
-            frame_b64: BASE64_STANDARD.encode(b"\xff\xfe"),
+            frame: Bytes::from_static(b"\xff\xfe"),
         })
         .unwrap(),
-        NOW_SECS,
+        NOW,
     );
     assert!(matches!(
         decode_err(&bad.envelope_json),
@@ -181,7 +183,7 @@ fn age_and_byte_budget_eviction_maintain_exact_total_bytes_and_never_drop_keep_s
         &repo,
         &rev1,
         &make_identity(repo.as_str()),
-        1_000,
+        UnixSeconds::new(1_000),
     )
     .unwrap();
     assert_eq!(f1.seq, 1);
@@ -190,7 +192,7 @@ fn age_and_byte_budget_eviction_maintain_exact_total_bytes_and_never_drop_keep_s
         &repo,
         &rev2,
         &make_identity(repo.as_str()),
-        1_000 + FIREHOSE_RETENTION_SECS + 1,
+        UnixSeconds::new(1_000 + FIREHOSE_RETENTION_SECS + 1),
     )
     .unwrap();
     assert_eq!(f2.seq, 2);
@@ -202,6 +204,10 @@ fn age_and_byte_budget_eviction_maintain_exact_total_bytes_and_never_drop_keep_s
     // 2. Byte-budget eviction: cap to 1500 bytes, insert 5 frames of ~500 bytes
     //    each.
     let t_base = 1_000 + FIREHOSE_RETENTION_SECS + 10;
+    let tight_limits = RetentionLimits {
+        max_age_secs: FIREHOSE_RETENTION_SECS,
+        max_retained_bytes: 1_500,
+    };
     for i in 3u64..=7 {
         let rev = Tid::from_parts(1_700_000_000_000_000 + i, 1).unwrap();
         let frame = make_sized_sync(repo.as_str(), rev.as_str(), 450);
@@ -210,9 +216,8 @@ fn age_and_byte_budget_eviction_maintain_exact_total_bytes_and_never_drop_keep_s
             &repo,
             &rev,
             &frame,
-            t_base + i as i64,
-            FIREHOSE_RETENTION_SECS,
-            1_500,
+            UnixSeconds::new(t_base + i as i64),
+            tight_limits,
         )
         .unwrap();
         assert!(read_total_bytes(&session) <= 1_500);
@@ -231,9 +236,8 @@ fn age_and_byte_budget_eviction_maintain_exact_total_bytes_and_never_drop_keep_s
         &repo,
         &rev8,
         &huge,
-        t_base + 20,
-        FIREHOSE_RETENTION_SECS,
-        1_500,
+        UnixSeconds::new(t_base + 20),
+        tight_limits,
     )
     .unwrap();
     assert_eq!(d8.seq, 8);
@@ -245,7 +249,7 @@ fn age_and_byte_budget_eviction_maintain_exact_total_bytes_and_never_drop_keep_s
 #[test]
 fn v1_to_v2_migration_backfills_total_bytes() {
     let session = RusqliteSession::in_memory(false);
-    apply_migrations(&session, &[FIREHOSE_MIGRATIONS[0]], NOW_SECS).unwrap();
+    apply_migrations(&session, &[FIREHOSE_MIGRATIONS[0]], NOW).unwrap();
     session.with_conn(|conn| {
         conn.execute(
             "INSERT INTO firehose_frames (repo_did, rev, bytes, created_at) VALUES (?1, ?2, ?3, ?4)",
@@ -261,7 +265,7 @@ fn v1_to_v2_migration_backfills_total_bytes() {
             .unwrap();
     });
 
-    firehose::migrate_firehose(&session, NOW_SECS).unwrap();
+    firehose::migrate_firehose(&session, NOW).unwrap();
     assert_eq!(read_total_bytes(&session), 12);
 }
 
@@ -275,7 +279,14 @@ fn plan_sync_replay_window_covers_live_future_exact_outdated_and_truncation() {
     for i in 1u64..=5 {
         let rev = Tid::from_parts(1_700_000_000_000_000 + i, 1).unwrap();
         let frame = make_sized_sync(repo.as_str(), rev.as_str(), 100);
-        firehose::deliver_public_frame(&session, &repo, &rev, &frame, NOW_SECS + i as i64).unwrap();
+        firehose::deliver_public_frame(
+            &session,
+            &repo,
+            &rev,
+            &frame,
+            UnixSeconds::new(NOW_SECS + i as i64),
+        )
+        .unwrap();
     }
     session.with_conn(|conn| {
         conn.execute("DELETE FROM firehose_frames WHERE seq <= 2", [])

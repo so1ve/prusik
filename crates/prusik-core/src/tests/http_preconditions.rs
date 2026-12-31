@@ -2,13 +2,13 @@ use bytes::Bytes;
 use futures::executor::block_on;
 use http::{HeaderValue, StatusCode, header};
 use prusik_ports::{ObjectStore, PutOptions, RepoMetaStore, StoredBlobMeta};
-use prusik_social::blob_object_key;
-use prusik_social::blobs::BLOB_CSP;
 use prusik_types::{BlobCid, ObjectFormat, Oid, RepoDid};
 use serde_json::json;
 use url::Url;
 
 use crate::http_types::format_attachment_content_disposition;
+use crate::social::blob_object_key;
+use crate::social::blobs::BLOB_CSP;
 use crate::tests::harness::{Harness, body_bytes, build_two_commit_pack, json_body};
 use crate::{CoreBody, CoreRequest};
 
@@ -346,7 +346,7 @@ fn sync_get_blob_ranges_if_range_cache_control_and_magic_mime_only() {
                     mime_type: "text/javascript".to_owned(),
                     size: js_payload.len() as u64,
                     rev: None,
-                    created_at_secs: h.now_secs,
+                    created_at_secs: prusik_types::UnixSeconds::new(h.now_secs),
                 },
             )
             .await
@@ -396,7 +396,7 @@ fn sync_get_blob_ranges_if_range_cache_control_and_magic_mime_only() {
                     mime_type: "text/javascript".to_owned(),
                     size: png.len() as u64,
                     rev: None,
-                    created_at_secs: h.now_secs,
+                    created_at_secs: prusik_types::UnixSeconds::new(h.now_secs),
                 },
             )
             .await

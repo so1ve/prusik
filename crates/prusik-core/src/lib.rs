@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 //! Cloud-agnostic Tangled 1.0 Knot service orchestrator.
 //!
-//! Wires `prusik-atrepo`, `prusik-atproto`, `prusik-git`, `prusik-reads`,
-//! `prusik-social`, and built-in Git LFS support behind a single
+//! Wires `prusik-atproto`, `prusik-git`, `prusik-reads`, integrated social
+//! record validation ([`social`]), and built-in Git LFS support behind a single
 //! framework-agnostic HTTP entrypoint ([`KnotService::handle_http`]), shared
-//! compute executors ([`domain::compute`]), firehose replay helpers
-//! ([`store::firehose`]), and thin transport entrypoints ([`transport`]).
+//! compute executors ([`domain::compute`]), unified per-repo maintenance
+//! ([`domain::maintenance`]), firehose replay helpers ([`store::firehose`]),
+//! and thin transport entrypoints ([`transport`]).
 //!
 //! Contains zero runtime/server dependencies (`axum`, `tokio`, `worker`) and
 //! compiles cleanly on both native multi-threaded targets (`Send + Sync`) and
@@ -15,6 +16,7 @@ mod access;
 mod config;
 pub mod domain;
 mod http_types;
+pub mod social;
 pub mod store;
 pub mod transport;
 
@@ -23,9 +25,12 @@ use std::sync::Arc;
 pub use config::{
     DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES, KnotConfig, KnotSettings, RuntimeProfile,
 };
+pub use domain::maintenance::{
+    MaintenanceTickOutcome, flush_repo_outbox, run_repo_maintenance_tick,
+};
 pub use http_types::{
     ComputeStreamSpec, CoreBody, CoreRequest, CoreResponse, CoreResult, GitPackStreamFraming,
-    GitPackStreamSpec, finalize_response, frame_git_pack_stream,
+    GitPackStreamSpec, finalize_response,
 };
 use prusik_atproto::IdentityCache;
 use prusik_git::PackObjectReader;
@@ -36,6 +41,7 @@ use prusik_ports::{
 use prusik_protocol::xrpc::{XrpcAuth, XrpcClient, XrpcError};
 use prusik_reads::GitReadEngine;
 use prusik_types::{AccountDid, KnotId, RepoDid, Tid, TidClock, UnixSeconds, WireError};
+pub use transport::transfer::frame_git_pack_stream;
 use url::Url;
 
 /// Default maximum archive size in bytes for native server / compute
@@ -140,6 +146,35 @@ impl KnotService {
     /// and targeting `base_url`.
     pub fn xrpc(&self, base_url: Url) -> Result<XrpcClient<'_>, XrpcError> {
         XrpcClient::new(self.http.as_ref(), base_url)
+    }
+
+    /// Parses `raw_url` and constructs an [`XrpcClient`], logging a warning and
+    /// returning `None` on malformed URLs.
+    pub(crate) fn xrpc_from_str(&self, raw_url: &str, context: &str) -> Option<XrpcClient<'_>> {
+        let base_url = match Url::parse(raw_url) {
+            Ok(url) => url,
+            Err(err) => {
+                tracing::warn!(
+                    context,
+                    url = %raw_url,
+                    error = %err,
+                    "ignoring invalid outbound XRPC URL"
+                );
+                return None;
+            }
+        };
+        match self.xrpc(base_url) {
+            Ok(client) => Some(client),
+            Err(err) => {
+                tracing::warn!(
+                    context,
+                    url = %raw_url,
+                    error = %err,
+                    "ignoring invalid outbound XRPC base URL"
+                );
+                None
+            }
+        }
     }
 
     /// Builds an [`XrpcAuth::KnotServiceJwt`] authenticator backed by this

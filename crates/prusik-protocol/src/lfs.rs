@@ -5,6 +5,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use http::StatusCode;
+use prusik_ports::PortError;
 use prusik_types::{ParseError, RefName, Sha256Digest, UnixSeconds, decode_hex, lowercase_hex};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use url::Url;
@@ -268,74 +269,54 @@ impl LfsErrorBody {
 }
 
 /// Errors produced by Git LFS Batch API and object transfer operations.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LfsError {
+    #[error("batch request body of {len} bytes exceeds {limit} byte limit")]
     BatchTooLarge { len: usize, limit: usize },
+    #[error("verify request body of {len} bytes exceeds {limit} byte limit")]
     VerifyTooLarge { len: usize, limit: usize },
+    #[error("invalid batch request: {0}")]
     InvalidBatch(String),
+    #[error("invalid verify request: {0}")]
     InvalidVerify(String),
+    #[error("batch exceeds {limit} objects (got {count})")]
     TooManyObjects { count: usize, limit: usize },
+    #[error("no mutually supported transfer adapter, this server serves basic")]
     UnsupportedTransfer,
+    #[error("unsupported hash algorithm {algo:?}")]
     UnsupportedHashAlgo { algo: String },
+    #[error("object not found")]
     NotFound,
+    #[error("content-length is required for an lfs object upload")]
     LengthRequired,
+    #[error("object size {declared} exceeds limit {limit}")]
     SizeLimitExceeded { declared: u64, limit: u64 },
+    #[error("payload exceeds {limit} byte limit")]
+    PayloadTooLarge { limit: u64 },
+    #[error("size mismatch, declared {declared}, received {received}")]
     SizeMismatch { declared: u64, received: u64 },
+    #[error("oid mismatch, declared {declared}, computed {computed}")]
     HashMismatch { declared: LfsOid, computed: LfsOid },
+    #[error("insufficient storage: {0}")]
     InsufficientStorage(String),
+    #[error("cannot derive object href: {0}")]
     InvalidUrl(String),
+    #[error("object store error: {0}")]
     Storage(String),
+    #[error("{0}")]
     Internal(String),
 }
 
-impl fmt::Display for LfsError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::BatchTooLarge { len, limit } => {
-                write!(
-                    f,
-                    "batch request body of {len} bytes exceeds {limit} byte limit"
-                )
-            }
-            Self::VerifyTooLarge { len, limit } => {
-                write!(
-                    f,
-                    "verify request body of {len} bytes exceeds {limit} byte limit"
-                )
-            }
-            Self::InvalidBatch(msg) => write!(f, "invalid batch request: {msg}"),
-            Self::InvalidVerify(msg) => write!(f, "invalid verify request: {msg}"),
-            Self::TooManyObjects { count, limit } => {
-                write!(f, "batch exceeds {limit} objects (got {count})")
-            }
-            Self::UnsupportedTransfer => {
-                f.write_str("no mutually supported transfer adapter, this server serves basic")
-            }
-            Self::UnsupportedHashAlgo { algo } => {
-                write!(f, "unsupported hash algorithm {algo:?}")
-            }
-            Self::NotFound => f.write_str("object not found"),
-            Self::LengthRequired => {
-                f.write_str("content-length is required for an lfs object upload")
-            }
-            Self::SizeLimitExceeded { declared, limit } => {
-                write!(f, "object size {declared} exceeds limit {limit}")
-            }
-            Self::SizeMismatch { declared, received } => {
-                write!(f, "size mismatch, declared {declared}, received {received}")
-            }
-            Self::HashMismatch { declared, computed } => {
-                write!(f, "oid mismatch, declared {declared}, computed {computed}")
-            }
-            Self::InsufficientStorage(msg) => write!(f, "insufficient storage: {msg}"),
-            Self::InvalidUrl(msg) => write!(f, "cannot derive object href: {msg}"),
-            Self::Storage(msg) => write!(f, "object store error: {msg}"),
-            Self::Internal(msg) => f.write_str(msg),
+impl From<PortError> for LfsError {
+    fn from(err: PortError) -> Self {
+        match err {
+            PortError::QuotaExceeded(msg) => Self::InsufficientStorage(msg),
+            PortError::NotFound(_) => Self::NotFound,
+            PortError::TooLarge { limit } => Self::PayloadTooLarge { limit },
+            other => Self::Storage(other.to_string()),
         }
     }
 }
-
-impl std::error::Error for LfsError {}
 
 impl LfsError {
     /// Canonical HTTP status code per Git LFS Batch & Transfer specifications.
@@ -352,7 +333,8 @@ impl LfsError {
             Self::LengthRequired => StatusCode::LENGTH_REQUIRED,
             Self::BatchTooLarge { .. }
             | Self::VerifyTooLarge { .. }
-            | Self::SizeLimitExceeded { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+            | Self::SizeLimitExceeded { .. }
+            | Self::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             Self::InsufficientStorage(_) => StatusCode::INSUFFICIENT_STORAGE,
             Self::InvalidUrl(_) | Self::Storage(_) | Self::Internal(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -452,5 +434,28 @@ mod tests {
                 .unwrap(),
             json!({ "message": "nope" })
         );
+    }
+
+    #[test]
+    fn port_error_converts_cleanly_to_lfs_error() {
+        let quota = LfsError::from(PortError::QuotaExceeded("full".into()));
+        assert_eq!(quota, LfsError::InsufficientStorage("full".into()));
+        assert_eq!(quota.status(), StatusCode::INSUFFICIENT_STORAGE);
+
+        let missing = LfsError::from(PortError::NotFound("gone".into()));
+        assert_eq!(missing, LfsError::NotFound);
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let large = LfsError::from(PortError::TooLarge { limit: 4096 });
+        assert_eq!(large, LfsError::PayloadTooLarge { limit: 4096 });
+        assert_eq!(large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(large.to_string(), "payload exceeds 4096 byte limit");
+
+        let storage = LfsError::from(PortError::Unavailable("r2 down".into()));
+        assert_eq!(
+            storage,
+            LfsError::Storage("service unavailable: r2 down".into())
+        );
+        assert_eq!(storage.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

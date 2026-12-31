@@ -1,21 +1,16 @@
 import { concatChunks } from "./encoding.js";
 import { PortBridgeError } from "./errors.js";
 
-const TEXT_ENCODER = new TextEncoder();
-const GIT_PACK_PREFIX_V2_PLAIN = TEXT_ENCODER.encode("000dpackfile\n");
-const GIT_PACK_PREFIX_V2_SIDEBAND_ALL = TEXT_ENCODER.encode("000e\x01packfile\n");
-const GIT_PACK_PREFIX_V1 = TEXT_ENCODER.encode("0008NAK\n");
-const GIT_PKT_FLUSH = TEXT_ENCODER.encode("0000");
-const GIT_SIDEBAND_64K_MAX_CHUNK_BYTES = 65_515;
-const GIT_SIDEBAND_STANDARD_MAX_CHUNK_BYTES = 995;
+const MAX_PKT_SIDEBAND_CHUNK_BYTES = 65_515;
 
-export type GitPackStreamFraming =
-  | { protocol: "v2_fetch"; sideband_all: boolean }
-  | { protocol: "v1"; sideband_64k: boolean };
+export interface GitPackSidebandFraming {
+  prefix_b64: string;
+  max_chunk_bytes: number;
+  trailer_b64: string;
+}
 
-export interface GitPackStreamSpec {
+export interface GitPackStreamSpec extends GitPackSidebandFraming {
   key: string;
-  framing: GitPackStreamFraming;
 }
 
 type BoundedOrSpillBody =
@@ -35,27 +30,29 @@ function encodeSidebandDataHeader(payloadLen: number): Uint8Array {
 
 /**
  * Wraps a raw R2 packfile stream in Git Smart HTTP sideband channel-1 (`0x01`)
- * pkt-line framing with zero payload copy: emits the protocol preamble, slices
- * every non-empty input chunk into `<= maxChunkBytes` sideband data frames, and
- * appends a `0000` flush packet on clean EOF.
+ * pkt-line framing with zero payload copy, using protocol-agnostic framing
+ * parameters (`prefix_b64`, `max_chunk_bytes`, `trailer_b64`) computed by
+ * `prusik-core`.
  */
 export function createGitPackSidebandTransform(
-  framing: GitPackStreamFraming,
+  spec: GitPackSidebandFraming,
 ): TransformStream<Uint8Array, Uint8Array> {
-  const prefix =
-    framing.protocol === "v2_fetch"
-      ? framing.sideband_all
-        ? GIT_PACK_PREFIX_V2_SIDEBAND_ALL
-        : GIT_PACK_PREFIX_V2_PLAIN
-      : GIT_PACK_PREFIX_V1;
-  const maxChunkBytes =
-    framing.protocol === "v2_fetch" || framing.sideband_64k
-      ? GIT_SIDEBAND_64K_MAX_CHUNK_BYTES
-      : GIT_SIDEBAND_STANDARD_MAX_CHUNK_BYTES;
+  const prefix = Uint8Array.fromBase64(spec.prefix_b64);
+  const trailer = Uint8Array.fromBase64(spec.trailer_b64);
+  const maxChunkBytes = spec.max_chunk_bytes;
+  if (
+    !Number.isSafeInteger(maxChunkBytes) ||
+    maxChunkBytes <= 0 ||
+    maxChunkBytes > MAX_PKT_SIDEBAND_CHUNK_BYTES
+  ) {
+    throw PortBridgeError.invalidInput(`invalid git sideband max_chunk_bytes: ${maxChunkBytes}`);
+  }
 
   return new TransformStream<Uint8Array, Uint8Array>({
     start(controller) {
-      controller.enqueue(prefix.slice());
+      if (prefix.byteLength > 0) {
+        controller.enqueue(prefix.slice());
+      }
     },
     transform(chunk, controller) {
       for (let offset = 0; offset < chunk.byteLength; offset += maxChunkBytes) {
@@ -66,7 +63,9 @@ export function createGitPackSidebandTransform(
       }
     },
     flush(controller) {
-      controller.enqueue(GIT_PKT_FLUSH.slice());
+      if (trailer.byteLength > 0) {
+        controller.enqueue(trailer.slice());
+      }
     },
   });
 }

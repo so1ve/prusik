@@ -1,17 +1,17 @@
 use std::collections::{HashMap, HashSet};
 
 use bytes::Bytes;
-use gix_object::tree::EntryKind;
 use prusik_ports::{
     CommitRow, CompactionIndex, CompactionPlan, CompactionSwapTx, PackLocation, PackMeta, PackState,
 };
 use prusik_types::{ObjectFormat, ObjectKind, Oid, UnixSeconds};
 use serde::{Deserialize, Serialize};
 
+use crate::commit_cache::CommitCache;
 use crate::emit::emit_pack_from_locations;
 use crate::error::GitError;
-use crate::hash::kind_from_gix;
-use crate::pack::{empty_pack, extract_commit_row};
+use crate::object::{iter_tree_children, parse_tag_header};
+use crate::pack_format::empty_pack;
 use crate::reader::PackObjectReader;
 
 /// Default minimum number of active L0 packs required to trigger compaction.
@@ -29,11 +29,11 @@ pub const DEFAULT_RETIRE_GRACE_SECS: i64 = 900;
 pub const DEFAULT_INLINE_PACK_THRESHOLD_BYTES: u64 = 64 * 1024;
 
 const LOOKUP_BATCH_SIZE: usize = 512;
-const COMMIT_PREFETCH_LIMIT: usize = 4096;
 
 /// Policy thresholds and retirement grace period governing LSM packfile
 /// compaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CompactionPolicy {
     /// Minimum active L0 pack count that triggers compaction (default: 16).
     pub min_l0_packs: usize,
@@ -99,7 +99,7 @@ impl CompactedPack {
     ///
     /// When `byte_size <= inline_threshold_bytes`, `inline_bytes` is populated
     /// so small repositories remain zero-object-store on reads.
-    fn to_pack_meta(&self, created_at_secs: i64, inline_threshold_bytes: u64) -> PackMeta {
+    fn to_pack_meta(&self, created_at_secs: UnixSeconds, inline_threshold_bytes: u64) -> PackMeta {
         let inline_bytes = if self.byte_size <= inline_threshold_bytes {
             Some(self.pack_bytes.clone())
         } else {
@@ -121,7 +121,7 @@ impl CompactedPack {
     /// Consumes this compacted pack to produce a stateless [`CompactionPlan`]
     /// carrying inline object locations.
     pub fn into_plan(self, now: UnixSeconds, inline_threshold_bytes: u64) -> CompactionPlan {
-        let new_pack = self.to_pack_meta(now.get(), inline_threshold_bytes);
+        let new_pack = self.to_pack_meta(now, inline_threshold_bytes);
         CompactionPlan {
             new_pack,
             objects: CompactionIndex::Inline {
@@ -285,7 +285,7 @@ struct ReachabilityWalker {
     visited: HashSet<Oid>,
     expected_kinds: HashMap<Oid, ObjectKind>,
     locations: HashMap<Oid, PackLocation>,
-    commit_cache: HashMap<Oid, CommitRow>,
+    commit_cache: CommitCache,
     commits: Vec<Oid>,
     tags: Vec<Oid>,
     trees: Vec<Oid>,
@@ -299,7 +299,7 @@ impl ReachabilityWalker {
             visited: HashSet::new(),
             expected_kinds: HashMap::new(),
             locations: HashMap::new(),
-            commit_cache: HashMap::new(),
+            commit_cache: CommitCache::default(),
             commits: Vec::new(),
             tags: Vec::new(),
             trees: Vec::new(),
@@ -438,51 +438,14 @@ impl ReachabilityWalker {
         if commits.is_empty() {
             return Ok(());
         }
-
-        let uncached: Vec<Oid> = commits
-            .iter()
-            .copied()
-            .filter(|oid| !self.commit_cache.contains_key(oid))
-            .collect();
-        if !uncached.is_empty() {
-            let limit = COMMIT_PREFETCH_LIMIT.max(uncached.len());
-            let rows = reader
-                .meta()
-                .prefetch_commit_graph(reader.repo(), &uncached, &[], limit)
-                .await?;
-            for row in rows {
-                self.commit_cache.entry(row.oid).or_insert(row);
-            }
-        }
-
-        let mut unindexed_commits = Vec::new();
+        self.commit_cache.load_batch(reader, &commits).await?;
         for commit_oid in commits {
-            if let Some(row) = self.commit_cache.get(&commit_oid).cloned() {
-                self.enqueue_commit_children(&row, next_frontier)?;
-            } else {
-                unindexed_commits.push(commit_oid);
-            }
-        }
-
-        if unindexed_commits.is_empty() {
-            return Ok(());
-        }
-
-        let fetched = reader.read_batch(&unindexed_commits).await?;
-        for commit_oid in unindexed_commits {
-            let Some((kind, bytes)) = fetched.get(&commit_oid) else {
-                return Err(GitError::MissingObject(commit_oid));
-            };
-            if *kind != ObjectKind::Commit {
-                return Err(GitError::ObjectTypeMismatch {
-                    oid: commit_oid,
-                    expected: ObjectKind::Commit,
-                    actual: *kind,
-                });
-            }
-            let row = extract_commit_row(commit_oid, bytes, self.format)?;
+            let row = self
+                .commit_cache
+                .get(&commit_oid)
+                .cloned()
+                .ok_or(GitError::MissingObject(commit_oid))?;
             self.enqueue_commit_children(&row, next_frontier)?;
-            self.commit_cache.insert(commit_oid, row);
         }
 
         Ok(())
@@ -511,14 +474,7 @@ impl ReachabilityWalker {
                     actual: *kind,
                 });
             }
-            let tag = gix_object::TagRef::from_bytes(bytes, self.format.kind()).map_err(|e| {
-                GitError::CorruptObject {
-                    oid: Some(tag_oid),
-                    message: format!("invalid tag object: {e}"),
-                }
-            })?;
-            let target = Oid::from(tag.target());
-            let target_kind = kind_from_gix(tag.target_kind);
+            let (target, target_kind) = parse_tag_header(tag_oid, bytes, self.format)?;
             self.enqueue_child(target, target_kind, next_frontier)?;
         }
 
@@ -549,19 +505,8 @@ impl ReachabilityWalker {
                     actual: *kind,
                 });
             }
-            for entry in gix_object::TreeRefIter::from_bytes(bytes, self.format.kind()) {
-                let entry = entry.map_err(|e| GitError::CorruptObject {
-                    oid: Some(tree_oid),
-                    message: format!("invalid tree entry: {e}"),
-                })?;
-                let child_kind = match entry.mode.kind() {
-                    EntryKind::Commit => continue, // Submodule gitlink (160000)
-                    EntryKind::Tree => ObjectKind::Tree,
-                    EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => {
-                        ObjectKind::Blob
-                    }
-                };
-                let child_oid = Oid::from(entry.oid.to_owned());
+            for child in iter_tree_children(tree_oid, bytes, self.format) {
+                let (child_oid, child_kind) = child?;
                 self.enqueue_child(child_oid, child_kind, next_frontier)?;
             }
         }

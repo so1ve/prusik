@@ -8,11 +8,10 @@ use bytes::Bytes;
 use cid::Cid;
 use http::StatusCode;
 use prusik_atproto::did_document;
-use prusik_atrepo::{build as build_mst, car, decode as decode_cbor, ipld_to_json};
+use prusik_atproto::repo::{build as build_mst, car, decode as decode_cbor, ipld_to_json};
 use prusik_ports::{HostedRepo, ListRecordsQuery, PortError};
 use prusik_protocol::xrpc::NotFoundStyle;
 use prusik_protocol::xrpc::types::GetRecordOut;
-use prusik_social::blob_object_key;
 use prusik_types::{
     BlobCid, RecordCid, RecordCollection, RecordRkey, RepoDid, Tid, Visibility, WireError,
 };
@@ -22,6 +21,8 @@ use serde_json::Value;
 use crate::KnotService;
 use crate::access::jwt::masked_not_found;
 use crate::http_types::CoreResult;
+use crate::social::blob_object_key;
+use crate::social::blobs::{OCTET_STREAM, SNIFF_BYTES, sniff_mime};
 
 pub const SYNC_LIST_DEFAULT: u32 = 500;
 pub const SYNC_LIST_MAX: u32 = 1000;
@@ -272,16 +273,6 @@ pub async fn get_record_car(
 /// Exports a CAR v1 archive containing requested commit, MST, live record, and
 /// historical versioned record blocks (`com.atproto.sync.getBlocks`).
 pub async fn get_blocks_car(svc: &KnotService, repo: &RepoDid, cids: &[Cid]) -> CoreResult<Bytes> {
-    if cids.is_empty() {
-        return Err(WireError::invalid_request("missing cids parameter"));
-    }
-    if cids.len() > MAX_GET_BLOCKS_CIDS {
-        return Err(WireError::invalid_request(format!(
-            "requested {} cids exceeds limit {MAX_GET_BLOCKS_CIDS}",
-            cids.len()
-        )));
-    }
-
     let head = svc
         .meta
         .head(repo)
@@ -340,10 +331,7 @@ pub async fn list_blobs(
 ) -> CoreResult<ListBlobsOut> {
     let since = since.filter(|s| !s.is_empty()).map(Tid::new).transpose()?;
     let cursor = cursor.filter(|s| !s.is_empty());
-    let page = svc
-        .meta
-        .list_blobs(repo, since.as_ref(), cursor, limit)
-        .await?;
+    let page = svc.meta.list_blobs(repo, since, cursor, limit).await?;
     let cids = page.cids.into_iter().map(|c| c.to_string()).collect();
     Ok(ListBlobsOut {
         cids,
@@ -365,7 +353,7 @@ pub async fn resolve_blob_download(
         .await?
         .ok_or_else(atproto_blob_not_found)?;
 
-    let sniff_len = obj_meta.size.min(prusik_social::blobs::SNIFF_BYTES as u64);
+    let sniff_len = obj_meta.size.min(SNIFF_BYTES as u64);
     let prefix = if sniff_len > 0 {
         match svc.objects.get_range(&key, 0..sniff_len).await {
             Ok(bytes) => bytes,
@@ -375,8 +363,7 @@ pub async fn resolve_blob_download(
     } else {
         Bytes::new()
     };
-    let mime_type =
-        prusik_social::blobs::sniff_mime(&prefix).unwrap_or(prusik_social::blobs::OCTET_STREAM);
+    let mime_type = sniff_mime(&prefix).unwrap_or(OCTET_STREAM);
     let etag = format!("\"{}\"", cid.digest().to_hex());
 
     Ok(BlobDownload {

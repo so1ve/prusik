@@ -30,12 +30,6 @@ const WS_CLOSE_POLICY_VIOLATION: u16 = 1008;
 const WS_CLOSE_GOING_AWAY: u16 = 1001;
 const WS_CLOSE_TRY_AGAIN_LATER: u16 = 1013;
 
-enum SendOutcome {
-    Sent,
-    Shutdown,
-    Closed,
-}
-
 fn extract_cursor_param(uri: &Uri) -> Option<String> {
     let raw = uri.query()?;
     url::form_urlencoded::parse(raw.as_bytes())
@@ -86,18 +80,13 @@ pub async fn handle_subscribe_repos(
     })
 }
 
-async fn send_ws(
-    socket: &mut WebSocket,
-    msg: Message,
-    shutdown: &CancellationToken,
-) -> SendOutcome {
+async fn send_ws(socket: &mut WebSocket, msg: Message, shutdown: &CancellationToken) -> bool {
     tokio::select! {
         biased;
-        () = shutdown.cancelled() => SendOutcome::Shutdown,
-        res = tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(msg)) => match res {
-            Ok(Ok(())) => SendOutcome::Sent,
-            Ok(Err(_)) | Err(_) => SendOutcome::Closed,
-        },
+        () = shutdown.cancelled() => false,
+        res = tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(msg)) => {
+            matches!(res, Ok(Ok(())))
+        }
     }
 }
 
@@ -137,10 +126,7 @@ async fn send_replay_batch(
         // at delivery time, so replay frames are sent verbatim without CBOR
         // re-encoding.
         *last_sent_seq = frame.seq;
-        if !matches!(
-            send_ws(socket, Message::Binary(frame.bytes), shutdown).await,
-            SendOutcome::Sent
-        ) {
+        if !send_ws(socket, Message::Binary(frame.bytes), shutdown).await {
             return false;
         }
     }
@@ -228,10 +214,7 @@ async fn replay_history(
 
     match outcome {
         FirehoseReplayOutcome::FutureCursor(err_frame) => {
-            if matches!(
-                send_ws(socket, Message::Binary(err_frame), shutdown).await,
-                SendOutcome::Sent
-            ) {
+            if send_ws(socket, Message::Binary(err_frame), shutdown).await {
                 send_close(
                     socket,
                     WS_CLOSE_POLICY_VIOLATION,
@@ -244,10 +227,7 @@ async fn replay_history(
         FirehoseReplayOutcome::LiveOnly => true,
         FirehoseReplayOutcome::Replay { info_frame, frames } => {
             if let Some(info) = info_frame
-                && !matches!(
-                    send_ws(socket, Message::Binary(info), shutdown).await,
-                    SendOutcome::Sent
-                )
+                && !send_ws(socket, Message::Binary(info), shutdown).await
             {
                 return false;
             }
@@ -349,10 +329,7 @@ async fn stream_live(
                             continue;
                         }
                         *last_sent_seq = frame.seq;
-                        if !matches!(
-                            send_ws(socket, Message::Binary(frame.bytes), shutdown).await,
-                            SendOutcome::Sent
-                        ) {
+                        if !send_ws(socket, Message::Binary(frame.bytes), shutdown).await {
                             break;
                         }
                     }
@@ -384,15 +361,12 @@ async fn stream_live(
                 match inbound {
                     Some(Ok(Message::Text(text))) => {
                         if text.as_str() == "ping"
-                            && !matches!(
-                                send_ws(
-                                    socket,
-                                    Message::Text(Utf8Bytes::from_static("pong")),
-                                    shutdown,
-                                )
-                                .await,
-                                SendOutcome::Sent
+                            && !send_ws(
+                                socket,
+                                Message::Text(Utf8Bytes::from_static("pong")),
+                                shutdown,
                             )
+                            .await
                         {
                             break;
                         }
@@ -404,10 +378,7 @@ async fn stream_live(
                 }
             }
             _ = ping_interval.tick() => {
-                if !matches!(
-                    send_ws(socket, Message::Ping(Bytes::new()), shutdown).await,
-                    SendOutcome::Sent
-                ) {
+                if !send_ws(socket, Message::Ping(Bytes::new()), shutdown).await {
                     break;
                 }
             }
@@ -472,7 +443,7 @@ async fn handle_firehose_socket(
 mod tests {
     use futures::{SinkExt, StreamExt};
     use http::StatusCode;
-    use prusik_atrepo::{Ipld, decode_frame, identity_frame};
+    use prusik_atproto::repo::{Ipld, decode_frame, identity_frame};
     use prusik_types::{RepoDid, Tid};
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::Message as WsMsg;

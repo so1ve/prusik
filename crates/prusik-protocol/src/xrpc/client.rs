@@ -7,7 +7,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use http::{HeaderValue, StatusCode, header};
-use prusik_atproto::{AtprotoError, JwtError, mint_service_jwt};
+use prusik_atproto::{AtprotoError, JwtError, ServiceJwtClaims, mint_service_jwt};
 use prusik_ports::{Clock, Entropy, HttpClient, HttpRequest, HttpResponse, PortError, Signer};
 use prusik_types::{KnotId, Nsid, lowercase_hex};
 use serde::Deserialize;
@@ -43,12 +43,14 @@ pub fn sign_knot_service_jwt(
     let jti = lowercase_hex(&nonce);
     let jwt = mint_service_jwt(
         signer,
-        knot_id.as_str(),
-        audience,
-        lxm_nsid.as_str(),
-        &jti,
-        now,
-        now.saturating_add(KNOT_SERVICE_JWT_TTL_SECS),
+        ServiceJwtClaims {
+            iss: knot_id.as_str(),
+            aud: audience,
+            lxm: lxm_nsid.as_str(),
+            jti: &jti,
+            iat: now,
+            exp: now.saturating_add(KNOT_SERVICE_JWT_TTL_SECS),
+        },
     )?;
 
     Ok(jwt.as_str().to_owned())

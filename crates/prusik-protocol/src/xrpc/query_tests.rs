@@ -223,3 +223,38 @@ fn custom_parse_camel_case_and_unit_struct_work_cleanly() {
     assert_eq!(EmptyParams::decode_query(&pairs).unwrap(), EmptyParams);
     assert_eq!(encode_query_str(&EmptyParams), "");
 }
+
+#[test]
+fn private_query_helpers_cover_direct_decode_and_encode_contracts() {
+    use super::__private::{
+        append_query_param, decode_csv, decode_default, decode_default_bool, decode_limit,
+        decode_opt_limit, decode_optional, decode_required,
+    };
+
+    let pairs = parse_query_str("a=42&b=&flag=1&list=1,2,3");
+    assert_eq!(decode_required::<u32>(&pairs, "a").unwrap(), 42);
+    assert_eq!(
+        decode_required::<u32>(&pairs, "b").unwrap_err().message(),
+        "missing b parameter"
+    );
+    assert_eq!(decode_optional::<u32>(&pairs, "b").unwrap(), None);
+    assert_eq!(decode_default::<u32>(&pairs, "b").unwrap(), 0);
+    assert!(decode_default_bool(&pairs, "flag"));
+    assert!(!decode_default_bool(&pairs, "missing"));
+    assert_eq!(decode_limit::<u32>(&pairs, "a", 10, 20, false).unwrap(), 20);
+    assert_eq!(
+        decode_limit::<u32>(&pairs, "a", 10, 20, true)
+            .unwrap_err()
+            .message(),
+        "a must be between 1 and 20"
+    );
+    assert_eq!(decode_opt_limit::<u32>(&pairs, "a").unwrap(), Some(42));
+    assert_eq!(
+        decode_csv::<u32>(&pairs, "list", true, Some(3)).unwrap(),
+        vec![1, 2, 3]
+    );
+
+    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    append_query_param(&mut ser, "k", &42u32);
+    assert_eq!(ser.finish(), "k=42");
+}

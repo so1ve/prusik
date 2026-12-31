@@ -41,6 +41,12 @@ struct CachedClaim {
     outcome: ClaimResolution,
 }
 
+struct CachedDecision {
+    user: String,
+    wire_blob: Vec<u8>,
+    verdict: Verdict,
+}
+
 pub struct PrusikSshServer {
     pub backend: Arc<dyn SshBackendOps>,
     pub tracker: TaskTracker,
@@ -76,7 +82,7 @@ pub struct PrusikSshSession {
     peer: Option<IpAddr>,
     credential: Option<Credential>,
     cached_claim: Option<CachedClaim>,
-    decided: Option<(String, Vec<u8>, Verdict)>,
+    decided: Option<CachedDecision>,
     channels: HashMap<ChannelId, Channel<Msg>>,
     channel_cancels: HashMap<ChannelId, CancellationToken>,
     protocol_v2_channels: HashSet<ChannelId>,
@@ -105,18 +111,22 @@ impl PrusikSshSession {
         let wire_blob = public_key.to_bytes().ok()?;
         validate_ssh_wire_blob(&wire_blob).ok()?;
 
-        if let Some((asked_user, asked_blob, verdict)) = &self.decided
-            && asked_user == user
-            && *asked_blob == wire_blob
+        if let Some(cached) = &self.decided
+            && cached.user == user
+            && cached.wire_blob == wire_blob
         {
-            return Some((verdict.clone(), wire_blob));
+            return Some((cached.verdict.clone(), wire_blob));
         }
 
         let verdict = match OwnerClaim::parse(user) {
             Some(claim) => self.decide_asserted(claim, &wire_blob).await,
             None => Verdict::Offered,
         };
-        self.decided = Some((user.to_owned(), wire_blob.clone(), verdict.clone()));
+        self.decided = Some(CachedDecision {
+            user: user.to_owned(),
+            wire_blob: wire_blob.clone(),
+            verdict: verdict.clone(),
+        });
 
         Some((verdict, wire_blob))
     }

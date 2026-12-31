@@ -35,7 +35,7 @@ use crate::http_util::{
 };
 use crate::{
     HttpLimits, ObjectStoreAdapter, OsEntropy, ReqwestHttpClient, SqliteFirehoseHub,
-    SqliteRegistryStore, SqliteRepoMetaStore,
+    SqliteRegistryStore, SqliteRegistryTransport, SqliteRepoMetaStore, SqliteRepoTransport,
 };
 
 /// Default maximum HTTP request body size accepted on large-payload routes
@@ -129,8 +129,8 @@ impl NativeKnot {
         Self::from_parts(
             config,
             objects,
-            SqliteRepoMetaStore::open(dir)?,
-            SqliteRegistryStore::open(dir)?,
+            SqliteRepoTransport::open(dir)?,
+            SqliteRegistryTransport::open(dir)?,
             SqliteFirehoseHub::open(dir)?,
             http,
             signer,
@@ -158,8 +158,8 @@ impl NativeKnot {
         Self::from_parts(
             config,
             ObjectStoreAdapter::in_memory(),
-            SqliteRepoMetaStore::in_memory(),
-            SqliteRegistryStore::in_memory()?,
+            SqliteRepoTransport::in_memory(),
+            SqliteRegistryTransport::in_memory()?,
             SqliteFirehoseHub::in_memory()?,
             http,
             signer,
@@ -312,14 +312,16 @@ where
             compact_interval,
             shutdown_token.clone(),
             |knot, token| async move {
-                let compacted = knot.sweep_compactions_until(&token).await;
-                let deleted = if token.is_cancelled() {
-                    0
-                } else {
-                    knot.sweep_retired_packs_until(&token).await
-                };
-                if compacted > 0 || deleted > 0 {
-                    tracing::debug!(compacted, deleted, "completed pack maintenance sweep");
+                let summary = knot.sweep_maintenance_until(&token).await;
+                if summary.has_activity() {
+                    tracing::debug!(
+                        outbox_flushed = summary.outbox_flushed,
+                        compacted = summary.repos_compacted,
+                        retired_packs_deleted = summary.retired_packs_deleted,
+                        lfs_unverified_deleted = summary.lfs_unverified_deleted,
+                        lfs_unreferenced_deleted = summary.lfs_unreferenced_deleted,
+                        "completed repository maintenance sweep"
+                    );
                 }
             },
         );

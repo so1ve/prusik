@@ -20,6 +20,12 @@ pub mod session;
 #[cfg(test)]
 mod test_support;
 
+pub use registry::rpc::{RegistryExecCtx, RegistryOp, RegistryOpTransport, RegistryStoreClient};
+pub use repo::rpc::{
+    MissingRepoPolicy, RepoExecCtx, RepoOp, RepoOpEffect, RepoOpPolicy, RepoOpTransport,
+    RepoStoreClient, run_repo_op,
+};
+pub use rpc_util::{OptB64Bytes, RpcMethod};
 #[cfg(any(test, feature = "rusqlite"))]
 pub use rusqlite_session::{RusqliteSession, map_sql, open_sqlite};
 pub use session::{

@@ -2,80 +2,40 @@
 //! replay guard, governance (invites, members, blocklist), key reservations,
 //! notify webhook targets, owner storage accounting, and knot lease version.
 
+pub mod client;
 pub mod rpc;
 
-use prusik_macros::FromRow;
 use prusik_ports::{
     BlockRecord, HostedRepo, InviteCodeRecord, KeyReservation, MemberRecord, NotifyRegistration,
     PortError, RepoListPage, RepoPatch,
 };
-use prusik_types::{AccountDid, RepoDid, ServiceDid, UnixSeconds};
+use prusik_types::{AccountDid, RepoDid, UnixSeconds};
 
 use crate::migrations::REGISTRY_MIGRATIONS;
 use crate::session::{
-    FromRow, JtiTable, SqlExt, SqlParam, SqlRow, SqlSession, admit_jti_in_table, apply_migrations,
-    clamping_u64, sat_i64,
+    JtiTable, SqlExt, SqlParam, SqlSession, admit_jti_in_table, apply_migrations, clamping_u64,
+    impl_from_row, paginate_page, sat_i64,
 };
 
-#[derive(FromRow)]
-struct KeyReservationRow {
-    #[row(from_str)]
-    repo_did: RepoDid,
-    #[row(from_str)]
-    owner: AccountDid,
-    #[row(map(from = "i64", with = "UnixSeconds::new"))]
-    expires_at: UnixSeconds,
-}
+impl_from_row!(KeyReservation {
+    repo_did,
+    owner,
+    expires_at,
+});
 
-impl From<KeyReservationRow> for KeyReservation {
-    fn from(row: KeyReservationRow) -> Self {
-        Self {
-            repo_did: row.repo_did,
-            owner: row.owner,
-            expires_at: row.expires_at,
-        }
-    }
-}
-
-impl FromRow for KeyReservation {
-    fn from_row(row: &SqlRow) -> Result<Self, PortError> {
-        KeyReservationRow::from_row(row).map(Self::from)
-    }
-}
-
-#[derive(FromRow)]
-struct NotifyRegistrationRow {
-    #[row(from_str)]
-    service: ServiceDid,
-    endpoint: String,
-    token_hash: Option<String>,
-    #[row(map(from = "i64", with = "UnixSeconds::new"))]
-    registered_at: UnixSeconds,
-}
-
-impl From<NotifyRegistrationRow> for NotifyRegistration {
-    fn from(row: NotifyRegistrationRow) -> Self {
-        Self {
-            service: row.service,
-            endpoint: row.endpoint,
-            token_hash: row.token_hash,
-            registered_at: row.registered_at,
-        }
-    }
-}
-
-impl FromRow for NotifyRegistration {
-    fn from_row(row: &SqlRow) -> Result<Self, PortError> {
-        NotifyRegistrationRow::from_row(row).map(Self::from)
-    }
-}
+impl_from_row!(NotifyRegistration {
+    service,
+    endpoint,
+    token_hash,
+    registered_at,
+});
 
 /// Applies canonical registry schema migrations (`sql/registry/`).
 pub fn migrate_registry<S: SqlSession + ?Sized>(
     session: &S,
-    now_secs: i64,
+    now: UnixSeconds,
 ) -> Result<(), PortError> {
-    apply_migrations(session, REGISTRY_MIGRATIONS, now_secs)
+    apply_migrations(session, REGISTRY_MIGRATIONS, now)
 }
 
 pub fn get_repo<S: SqlSession + ?Sized>(
@@ -119,7 +79,7 @@ pub fn list_repos<S: SqlSession + ?Sized>(
 ) -> Result<RepoListPage, PortError> {
     let limit_usize = limit.max(1) as usize;
     let cursor_param = SqlParam::from(cursor);
-    let mut repos = session.fetch_all::<HostedRepo>(
+    let rows = session.fetch_all::<HostedRepo>(
         "SELECT did, owner, rkey, name, object_format, visibility, contribution_policy, default_branch, description, created_at \
          FROM repos WHERE (? IS NULL OR did > ?) ORDER BY did ASC LIMIT ?",
         &[
@@ -128,15 +88,7 @@ pub fn list_repos<S: SqlSession + ?Sized>(
             SqlParam::Int(i64::from(limit.max(1)) + 1),
         ],
     )?;
-    let has_more = repos.len() > limit_usize;
-    if has_more {
-        repos.truncate(limit_usize);
-    }
-    let next_cursor = if has_more {
-        repos.last().map(|r| r.did.as_str().to_owned())
-    } else {
-        None
-    };
+    let (repos, next_cursor) = paginate_page(rows, limit_usize, |r| r.did.as_str().to_owned());
 
     Ok(RepoListPage { repos, next_cursor })
 }
@@ -170,10 +122,9 @@ pub fn register_repo<S: SqlSession + ?Sized>(
                 SqlParam::Text(repo.contribution_policy.as_str()),
                 SqlParam::Text(repo.default_branch.as_str()),
                 SqlParam::from(repo.description.as_deref()),
-                SqlParam::Int(repo.created_at_secs),
+                SqlParam::from(repo.created_at_secs),
             ],
-        )?;
-        Ok(())
+        )
     })
 }
 
@@ -207,7 +158,7 @@ pub fn update_repo<S: SqlSession + ?Sized>(
 pub fn delete_repo<S: SqlSession + ?Sized>(
     session: &S,
     did: &RepoDid,
-    now_secs: i64,
+    now: UnixSeconds,
 ) -> Result<(), PortError> {
     session.transaction(|tx| {
         let deleted = tx.fetch_opt::<i64>(
@@ -217,14 +168,13 @@ pub fn delete_repo<S: SqlSession + ?Sized>(
         if deleted.is_some() {
             tx.exec(
                 "INSERT OR REPLACE INTO deleted_repos (did, deleted_at) VALUES (?, ?)",
-                &[SqlParam::Text(did.as_str()), SqlParam::Int(now_secs)],
+                &[SqlParam::Text(did.as_str()), SqlParam::from(now)],
             )?;
         }
         tx.exec(
             "DELETE FROM repo_storage_usage WHERE repo_did = ?",
             &[SqlParam::Text(did.as_str())],
-        )?;
-        Ok(())
+        )
     })
 }
 
@@ -240,8 +190,7 @@ pub fn unregister_repo<S: SqlSession + ?Sized>(
         tx.exec(
             "DELETE FROM repo_storage_usage WHERE repo_did = ?",
             &[SqlParam::Text(did.as_str())],
-        )?;
-        Ok(())
+        )
     })
 }
 
@@ -274,14 +223,13 @@ pub fn create_invite_code<S: SqlSession + ?Sized>(
         &[
             SqlParam::Text(&record.code),
             SqlParam::Text(record.created_by.as_str()),
-            SqlParam::Int(record.created_at.get()),
-            SqlParam::from(record.expires_at.map(UnixSeconds::get)),
+            SqlParam::from(record.created_at),
+            SqlParam::from(record.expires_at),
             SqlParam::Int(i64::from(record.max_uses)),
             SqlParam::Int(i64::from(record.uses)),
             SqlParam::from(record.revoked),
         ],
-    )?;
-    Ok(())
+    )
 }
 
 pub fn redeem_invite_code<S: SqlSession + ?Sized>(
@@ -296,7 +244,7 @@ pub fn redeem_invite_code<S: SqlSession + ?Sized>(
              WHERE code = ? AND revoked = 0 AND uses < max_uses \
                AND (expires_at IS NULL OR expires_at > ?) \
              RETURNING created_by",
-            &[SqlParam::Text(code), SqlParam::Int(now.get())],
+            &[SqlParam::Text(code), SqlParam::from(now)],
         )?
         else {
             return Err(PortError::NotFound(
@@ -308,10 +256,9 @@ pub fn redeem_invite_code<S: SqlSession + ?Sized>(
             &[
                 SqlParam::Text(redeemed_by.as_str()),
                 SqlParam::Text(&created_by),
-                SqlParam::Int(now.get()),
+                SqlParam::from(now),
             ],
-        )?;
-        Ok(())
+        )
     })
 }
 
@@ -324,10 +271,9 @@ pub fn add_member<S: SqlSession + ?Sized>(
         &[
             SqlParam::Text(member.did.as_str()),
             SqlParam::from(member.invited_by.as_ref().map(AccountDid::as_str)),
-            SqlParam::Int(member.created_at.get()),
+            SqlParam::from(member.created_at),
         ],
-    )?;
-    Ok(())
+    )
 }
 
 pub fn remove_member<S: SqlSession + ?Sized>(
@@ -337,8 +283,7 @@ pub fn remove_member<S: SqlSession + ?Sized>(
     session.exec(
         "DELETE FROM members WHERE did = ?",
         &[SqlParam::Text(did.as_str())],
-    )?;
-    Ok(())
+    )
 }
 
 pub fn is_member<S: SqlSession + ?Sized>(session: &S, did: &AccountDid) -> Result<bool, PortError> {
@@ -357,10 +302,9 @@ pub fn block_account<S: SqlSession + ?Sized>(
         &[
             SqlParam::Text(record.did.as_str()),
             SqlParam::from(record.reason.as_deref()),
-            SqlParam::Int(record.created_at.get()),
+            SqlParam::from(record.created_at),
         ],
-    )?;
-    Ok(())
+    )
 }
 
 pub fn unblock_account<S: SqlSession + ?Sized>(
@@ -370,8 +314,7 @@ pub fn unblock_account<S: SqlSession + ?Sized>(
     session.exec(
         "DELETE FROM blocked_accounts WHERE did = ?",
         &[SqlParam::Text(did.as_str())],
-    )?;
-    Ok(())
+    )
 }
 
 pub fn is_blocked<S: SqlSession + ?Sized>(
@@ -392,7 +335,7 @@ pub fn put_reservation<S: SqlSession + ?Sized>(
     session.transaction(|tx| {
         tx.exec(
             "DELETE FROM key_reservations WHERE expires_at <= ?",
-            &[SqlParam::Int(now.get())],
+            &[SqlParam::from(now)],
         )?;
         let existing_owner = tx.fetch_opt::<String>(
             "SELECT owner FROM key_reservations WHERE repo_did = ?",
@@ -412,10 +355,9 @@ pub fn put_reservation<S: SqlSession + ?Sized>(
             &[
                 SqlParam::Text(reservation.repo_did.as_str()),
                 SqlParam::Text(reservation.owner.as_str()),
-                SqlParam::Int(reservation.expires_at.get()),
+                SqlParam::from(reservation.expires_at),
             ],
-        )?;
-        Ok(())
+        )
     })
 }
 
@@ -432,7 +374,7 @@ pub fn take_reservation<S: SqlSession + ?Sized>(
         &[
             SqlParam::Text(repo_did.as_str()),
             SqlParam::Text(owner.as_str()),
-            SqlParam::Int(now.get()),
+            SqlParam::from(now),
         ],
     )
 }
@@ -444,7 +386,7 @@ pub fn get_reservation<S: SqlSession + ?Sized>(
 ) -> Result<Option<KeyReservation>, PortError> {
     session.fetch_opt(
         "SELECT repo_did, owner, expires_at FROM key_reservations WHERE repo_did = ? AND expires_at > ?",
-        &[SqlParam::Text(repo_did.as_str()), SqlParam::Int(now.get())],
+        &[SqlParam::Text(repo_did.as_str()), SqlParam::from(now)],
     )
 }
 
@@ -464,7 +406,7 @@ pub fn register_notify<S: SqlSession + ?Sized>(
             SqlParam::Text(registration.service.as_str()),
             SqlParam::Text(&registration.endpoint),
             SqlParam::from(registration.token_hash.as_deref()),
-            SqlParam::Int(registration.registered_at.get()),
+            SqlParam::from(registration.registered_at),
         ],
     )?;
     Ok(changed.is_some())
@@ -500,17 +442,16 @@ pub fn update_repo_storage_bytes<S: SqlSession + ?Sized>(
     session: &S,
     repo: &RepoDid,
     total_bytes: u64,
-    now_secs: i64,
+    now: UnixSeconds,
 ) -> Result<(), PortError> {
     session.exec(
         "INSERT OR REPLACE INTO repo_storage_usage (repo_did, total_bytes, updated_at) VALUES (?, ?, ?)",
         &[
             SqlParam::Text(repo.as_str()),
             SqlParam::Int(sat_i64(total_bytes)),
-            SqlParam::Int(now_secs),
+            SqlParam::from(now),
         ],
-    )?;
-    Ok(())
+    )
 }
 
 pub fn current_lease_version<S: SqlSession + ?Sized>(

@@ -197,7 +197,7 @@ async fn e2e_sqlite_compaction_preserves_keep_refs_and_gcs_retired_packs_from_di
         contribution_policy: prusik_types::ContributionPolicy::Anyone,
         default_branch: prusik_types::BranchName::new("main").unwrap(),
         description: None,
-        created_at_secs: now_secs(),
+        created_at_secs: prusik_types::UnixSeconds::new(now_secs()),
     };
     knot.service.meta.create_repo(repo.clone()).await.unwrap();
     knot.service
@@ -263,7 +263,7 @@ async fn e2e_sqlite_compaction_preserves_keep_refs_and_gcs_retired_packs_from_di
                         object_count: ing1.object_count,
                         inline_bytes: None,
                         state: PackState::Active,
-                        created_at_secs: now_secs(),
+                        created_at_secs: prusik_types::UnixSeconds::new(now_secs()),
                         clean: false,
                     },
                     index: PackIndex::Inline {
@@ -331,7 +331,7 @@ async fn e2e_sqlite_compaction_preserves_keep_refs_and_gcs_retired_packs_from_di
                         object_count: ing2.object_count,
                         inline_bytes: None,
                         state: PackState::Active,
-                        created_at_secs: now_secs(),
+                        created_at_secs: prusik_types::UnixSeconds::new(now_secs()),
                         clean: false,
                     },
                     index: PackIndex::Inline {
@@ -347,21 +347,16 @@ async fn e2e_sqlite_compaction_preserves_keep_refs_and_gcs_retired_packs_from_di
         .await
         .unwrap();
 
-    // Background compaction merges both L0 packs into 1 L1 pack and marks L0s
-    // retiring.
-    assert_eq!(knot.sweep_compactions().await, 1);
-    let packs_after = knot.service.meta.list_packs(&repo.did).await.unwrap();
-    assert_eq!(packs_after.len(), 3);
-    assert_eq!(
-        packs_after
-            .iter()
-            .filter(|p| p.state == PackState::Active && p.level == 1)
-            .count(),
-        1
-    );
-
-    // Retired-pack GC deletes expired L0 `.pack` files from LocalFS & SQLite.
-    assert_eq!(knot.sweep_retired_packs().await, 2);
+    // Background maintenance merges both L0 packs into 1 L1 pack and GCs the
+    // expired L0 `.pack` files from LocalFS & SQLite.
+    knot.service
+        .meta
+        .schedule_compaction(&repo.did, 0)
+        .await
+        .unwrap();
+    let summary = knot.sweep_maintenance().await;
+    assert_eq!(summary.repos_compacted, 1);
+    assert_eq!(summary.retired_packs_deleted, 2);
     assert!(
         knot.service
             .objects
@@ -378,10 +373,10 @@ async fn e2e_sqlite_compaction_preserves_keep_refs_and_gcs_retired_packs_from_di
             .unwrap()
             .is_none()
     );
-    assert_eq!(
-        knot.service.meta.list_packs(&repo.did).await.unwrap().len(),
-        1
-    );
+    let packs_after = knot.service.meta.list_packs(&repo.did).await.unwrap();
+    assert_eq!(packs_after.len(), 1);
+    assert_eq!(packs_after[0].state, PackState::Active);
+    assert_eq!(packs_after[0].level, 1);
 
     // Surviving branch + `refs/tngl/keep/pr-1` objects read back cleanly;
     // unreachable orphan is gone.
@@ -1459,7 +1454,7 @@ async fn stateless_compute_remote_sync_fetches_from_live_knot_and_persists_pack(
     .await
     .unwrap();
     assert_eq!(ingested.object_count, 3);
-    let verify_meta = Arc::new(MemRepoMetaStore::new());
+    let verify_meta = Arc::new(MemRepoMetaStore::default());
     verify_meta.add_repo(prusik_ports::HostedRepo {
         did: target_repo.clone(),
         owner: origin_owner,
@@ -1470,7 +1465,7 @@ async fn stateless_compute_remote_sync_fetches_from_live_knot_and_persists_pack(
         contribution_policy: prusik_types::ContributionPolicy::Anyone,
         default_branch: BranchName::new("main").unwrap(),
         description: None,
-        created_at_secs: 1_700_000_500,
+        created_at_secs: prusik_types::UnixSeconds::new(1_700_000_500),
     });
     verify_meta
         .commit_push(
@@ -1489,7 +1484,7 @@ async fn stateless_compute_remote_sync_fetches_from_live_knot_and_persists_pack(
                         object_count: ingested.object_count,
                         inline_bytes: None,
                         state: PackState::Active,
-                        created_at_secs: 1_700_000_500,
+                        created_at_secs: prusik_types::UnixSeconds::new(1_700_000_500),
                         clean: false,
                     },
                     index: PackIndex::Inline {

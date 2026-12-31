@@ -15,8 +15,8 @@ use crate::ids::{AtUri, RecordCollection, RecordRkey, RepoDid};
 /// Maximum byte length of a validated ATProto record MST key
 /// (`<collection>/<rkey>`).
 ///
-/// This caps locally constructed [`RecordAddress`] keys; the `prusik-atrepo`
-/// MST decoder enforces a larger structural ceiling
+/// This caps locally constructed [`RecordAddress`] keys; the
+/// `prusik-atproto::repo` MST decoder enforces a larger structural ceiling
 /// (`DECODE_MST_KEY_MAX_BYTES = 1024`) when reading arbitrary CAR/MST blocks.
 pub const MST_KEY_MAX_BYTES: usize = 256;
 

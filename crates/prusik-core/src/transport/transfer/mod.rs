@@ -7,22 +7,17 @@ mod lfs;
 
 pub use git::{
     StreamingReceivePackPlan, commit_streaming_receive_pack, format_git_upload_archive_response,
-    prepare_streaming_receive_pack,
+    frame_git_pack_stream, prepare_streaming_receive_pack,
 };
 use http::{Method, StatusCode};
-use prusik_protocol::lfs::{BATCH_MEDIA_TYPE, LfsError, LfsErrorBody};
+use prusik_protocol::lfs::{BATCH_MEDIA_TYPE, BatchRequest, LfsError, LfsErrorBody};
 use prusik_types::{AccountDid, WireError};
 
 use crate::KnotService;
 use crate::access::transfer::{self, ResolvedGitTarget, TransferAuth, TransferAuthError};
+use crate::domain::git_transfer::GitInfoRefsService;
 use crate::domain::lfs as domain_lfs;
 use crate::http_types::{CoreRequest, CoreResponse, CoreResult, decode_path_segment};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum GitInfoRefsService {
-    UploadPack,
-    ReceivePack,
-}
 
 fn parse_info_refs_service(req: &CoreRequest) -> CoreResult<GitInfoRefsService> {
     let Some(service) = req.query_param("service") else {
@@ -42,7 +37,7 @@ fn parse_info_refs_service(req: &CoreRequest) -> CoreResult<GitInfoRefsService> 
 /// Transfer protocol surface mapping domain [`TransferAuthError`] values onto
 /// Git Smart HTTP or Git LFS HTTP error responses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TransferSurface {
+pub(super) enum TransferSurface {
     Git,
     Lfs,
 }
@@ -88,7 +83,7 @@ impl TransferSurface {
     }
 }
 
-async fn authorize_read(
+pub(super) async fn authorize_read(
     svc: &KnotService,
     req: &CoreRequest,
     target: &ResolvedGitTarget,
@@ -100,7 +95,7 @@ async fn authorize_read(
         .map_err(|err| surface.auth_error(err))
 }
 
-async fn authorize_write(
+pub(super) async fn authorize_write(
     svc: &KnotService,
     req: &CoreRequest,
     target: &ResolvedGitTarget,
@@ -112,43 +107,96 @@ async fn authorize_write(
         .map_err(|err| surface.auth_error(err))
 }
 
-/// Parsed Git Smart HTTP or Git LFS route target (`/{did}/...` or
-/// `/{owner}/{name}/...`).
-enum GitLfsRoute {
-    InfoRefs {
-        seg1: String,
-        seg2: Option<String>,
-    },
-    UploadPack {
-        seg1: String,
-        seg2: Option<String>,
-    },
-    ReceivePack {
-        seg1: String,
-        seg2: Option<String>,
-    },
-    UploadArchive {
-        seg1: String,
-        seg2: Option<String>,
-    },
-    LfsBatch {
-        seg1: String,
-        seg2: Option<String>,
-    },
-    LfsVerify {
-        seg1: String,
-        seg2: Option<String>,
-    },
-    LfsObject {
-        seg1: String,
-        seg2: Option<String>,
-        oid: String,
-    },
+/// Resolves a Git Smart HTTP or LFS route target, emitting identical `401`
+/// Basic challenges for anonymous callers on missing repositories to avoid
+/// private-repo existence probes.
+pub(super) async fn resolve_route_repo_for_surface(
+    svc: &KnotService,
+    seg1: &str,
+    seg2: Option<&str>,
+    has_caller_auth: bool,
+    surface: TransferSurface,
+) -> Result<ResolvedGitTarget, CoreResponse> {
+    transfer::resolve_git_route_repo(svc, seg1, seg2)
+        .await
+        .map_err(|err| {
+            if !has_caller_auth {
+                surface.unauthorized("authentication required")
+            } else if surface == TransferSurface::Lfs {
+                CoreResponse::lfs_error(&LfsError::NotFound)
+            } else {
+                CoreResponse::wire_error(&err)
+            }
+        })
+}
+
+pub(super) enum TransferRouteKind {
+    InfoRefs,
+    UploadPack,
+    ReceivePack,
+    UploadArchive,
+    LfsBatch,
+    LfsVerify,
+    LfsObject { oid: String },
+}
+
+impl TransferRouteKind {
+    const fn surface(&self) -> TransferSurface {
+        match self {
+            Self::InfoRefs | Self::UploadPack | Self::ReceivePack | Self::UploadArchive => {
+                TransferSurface::Git
+            }
+            Self::LfsBatch | Self::LfsVerify | Self::LfsObject { .. } => TransferSurface::Lfs,
+        }
+    }
+
+    fn allows_method(&self, method: &Method) -> bool {
+        match self {
+            Self::InfoRefs => *method == Method::GET,
+            Self::UploadPack
+            | Self::ReceivePack
+            | Self::UploadArchive
+            | Self::LfsBatch
+            | Self::LfsVerify => *method == Method::POST,
+            Self::LfsObject { .. } => matches!(*method, Method::GET | Method::HEAD | Method::PUT),
+        }
+    }
+}
+
+pub(super) struct ParsedTransferRoute {
+    pub(super) seg1: String,
+    pub(super) seg2: Option<String>,
+    pub(super) kind: TransferRouteKind,
+}
+
+enum ValidatedTransferRoute {
+    InfoRefs(GitInfoRefsService),
+    UploadPack,
+    ReceivePack,
+    UploadArchive,
+    LfsBatch(BatchRequest),
+    LfsVerify,
+    LfsObject { oid: String },
+}
+
+fn parse_route_suffix(suffix: &[&str]) -> Option<TransferRouteKind> {
+    match suffix {
+        ["info", "refs"] => Some(TransferRouteKind::InfoRefs),
+        ["git-upload-pack"] => Some(TransferRouteKind::UploadPack),
+        ["git-receive-pack"] => Some(TransferRouteKind::ReceivePack),
+        ["git-upload-archive"] => Some(TransferRouteKind::UploadArchive),
+        ["info", "lfs", "objects", "batch"] => Some(TransferRouteKind::LfsBatch),
+        ["info", "lfs", "objects", "verify"] => Some(TransferRouteKind::LfsVerify),
+        ["info", "lfs", "objects", oid] if !oid.is_empty() => Some(TransferRouteKind::LfsObject {
+            oid: (*oid).to_owned(),
+        }),
+        _ => None,
+    }
 }
 
 /// Decodes and classifies a URL path against Git Smart HTTP and Git LFS route
 /// patterns (`/{did}/...` and `/{owner}/{name}/...`).
-fn parse_git_lfs_route(path: &str) -> CoreResult<Option<GitLfsRoute>> {
+pub(super) fn parse_git_lfs_route(path: &str) -> CoreResult<Option<ParsedTransferRoute>> {
     let trimmed = path.trim_start_matches('/');
     let raw_segments: Vec<&str> = trimmed.split('/').collect();
     let mut segments = Vec::with_capacity(raw_segments.len());
@@ -157,88 +205,30 @@ fn parse_git_lfs_route(path: &str) -> CoreResult<Option<GitLfsRoute>> {
     }
     let segs: Vec<&str> = segments.iter().map(String::as_str).collect();
 
-    let route = match segs.as_slice() {
-        [s1, "info", "refs"] if !s1.is_empty() => Some(GitLfsRoute::InfoRefs {
-            seg1: (*s1).to_owned(),
+    if segs.len() >= 2
+        && !segs[0].is_empty()
+        && let Some(kind) = parse_route_suffix(&segs[1..])
+    {
+        return Ok(Some(ParsedTransferRoute {
+            seg1: segs[0].to_owned(),
             seg2: None,
-        }),
-        [s1, s2, "info", "refs"] if !s1.is_empty() && !s2.is_empty() => {
-            Some(GitLfsRoute::InfoRefs {
-                seg1: (*s1).to_owned(),
-                seg2: Some((*s2).to_owned()),
-            })
-        }
-        [s1, "git-upload-pack"] if !s1.is_empty() => Some(GitLfsRoute::UploadPack {
-            seg1: (*s1).to_owned(),
-            seg2: None,
-        }),
-        [s1, s2, "git-upload-pack"] if !s1.is_empty() && !s2.is_empty() => {
-            Some(GitLfsRoute::UploadPack {
-                seg1: (*s1).to_owned(),
-                seg2: Some((*s2).to_owned()),
-            })
-        }
-        [s1, "git-receive-pack"] if !s1.is_empty() => Some(GitLfsRoute::ReceivePack {
-            seg1: (*s1).to_owned(),
-            seg2: None,
-        }),
-        [s1, s2, "git-receive-pack"] if !s1.is_empty() && !s2.is_empty() => {
-            Some(GitLfsRoute::ReceivePack {
-                seg1: (*s1).to_owned(),
-                seg2: Some((*s2).to_owned()),
-            })
-        }
-        [s1, "git-upload-archive"] if !s1.is_empty() => Some(GitLfsRoute::UploadArchive {
-            seg1: (*s1).to_owned(),
-            seg2: None,
-        }),
-        [s1, s2, "git-upload-archive"] if !s1.is_empty() && !s2.is_empty() => {
-            Some(GitLfsRoute::UploadArchive {
-                seg1: (*s1).to_owned(),
-                seg2: Some((*s2).to_owned()),
-            })
-        }
-        [s1, "info", "lfs", "objects", "batch"] if !s1.is_empty() => Some(GitLfsRoute::LfsBatch {
-            seg1: (*s1).to_owned(),
-            seg2: None,
-        }),
-        [s1, s2, "info", "lfs", "objects", "batch"] if !s1.is_empty() && !s2.is_empty() => {
-            Some(GitLfsRoute::LfsBatch {
-                seg1: (*s1).to_owned(),
-                seg2: Some((*s2).to_owned()),
-            })
-        }
-        [s1, "info", "lfs", "objects", "verify"] if !s1.is_empty() => {
-            Some(GitLfsRoute::LfsVerify {
-                seg1: (*s1).to_owned(),
-                seg2: None,
-            })
-        }
-        [s1, s2, "info", "lfs", "objects", "verify"] if !s1.is_empty() && !s2.is_empty() => {
-            Some(GitLfsRoute::LfsVerify {
-                seg1: (*s1).to_owned(),
-                seg2: Some((*s2).to_owned()),
-            })
-        }
-        [s1, "info", "lfs", "objects", oid] if !s1.is_empty() && !oid.is_empty() => {
-            Some(GitLfsRoute::LfsObject {
-                seg1: (*s1).to_owned(),
-                seg2: None,
-                oid: (*oid).to_owned(),
-            })
-        }
-        [s1, s2, "info", "lfs", "objects", oid]
-            if !s1.is_empty() && !s2.is_empty() && !oid.is_empty() =>
-        {
-            Some(GitLfsRoute::LfsObject {
-                seg1: (*s1).to_owned(),
-                seg2: Some((*s2).to_owned()),
-                oid: (*oid).to_owned(),
-            })
-        }
-        _ => None,
-    };
-    Ok(route)
+            kind,
+        }));
+    }
+
+    if segs.len() >= 3
+        && !segs[0].is_empty()
+        && !segs[1].is_empty()
+        && let Some(kind) = parse_route_suffix(&segs[2..])
+    {
+        return Ok(Some(ParsedTransferRoute {
+            seg1: segs[0].to_owned(),
+            seg2: Some(segs[1].to_owned()),
+            kind,
+        }));
+    }
+
+    Ok(None)
 }
 
 /// Returns `true` when `(method, path)` targets a large-payload Git Smart HTTP
@@ -249,11 +239,37 @@ pub(crate) fn is_large_body_transfer_route(method: &Method, path: &str) -> bool 
         return false;
     }
     match parse_git_lfs_route(path) {
-        Ok(Some(GitLfsRoute::ReceivePack { .. } | GitLfsRoute::UploadPack { .. })) => {
-            *method == Method::POST
-        }
-        Ok(Some(GitLfsRoute::LfsObject { .. })) => *method == Method::PUT,
+        Ok(Some(ParsedTransferRoute {
+            kind: TransferRouteKind::ReceivePack | TransferRouteKind::UploadPack,
+            ..
+        })) => *method == Method::POST,
+        Ok(Some(ParsedTransferRoute {
+            kind: TransferRouteKind::LfsObject { .. },
+            ..
+        })) => *method == Method::PUT,
         _ => false,
+    }
+}
+
+/// Validates request syntax before repository lookup so malformed `?service=`
+/// queries or LFS batch bodies cannot distinguish missing repositories from
+/// existing private repositories.
+fn validate_transfer_route(
+    kind: TransferRouteKind,
+    req: &CoreRequest,
+) -> Result<ValidatedTransferRoute, CoreResponse> {
+    match kind {
+        TransferRouteKind::InfoRefs => parse_info_refs_service(req)
+            .map(ValidatedTransferRoute::InfoRefs)
+            .map_err(|err| CoreResponse::wire_error(&err)),
+        TransferRouteKind::UploadPack => Ok(ValidatedTransferRoute::UploadPack),
+        TransferRouteKind::ReceivePack => Ok(ValidatedTransferRoute::ReceivePack),
+        TransferRouteKind::UploadArchive => Ok(ValidatedTransferRoute::UploadArchive),
+        TransferRouteKind::LfsBatch => domain_lfs::parse_batch_request(&req.body)
+            .map(ValidatedTransferRoute::LfsBatch)
+            .map_err(|err| CoreResponse::lfs_error(&err)),
+        TransferRouteKind::LfsVerify => Ok(ValidatedTransferRoute::LfsVerify),
+        TransferRouteKind::LfsObject { oid } => Ok(ValidatedTransferRoute::LfsObject { oid }),
     }
 }
 
@@ -263,53 +279,20 @@ pub(crate) async fn dispatch(
     req: &CoreRequest,
     auth: TransferAuth<'_>,
 ) -> CoreResponse {
-    let route = match parse_git_lfs_route(&req.path) {
+    let parsed = match parse_git_lfs_route(&req.path) {
         Ok(Some(route)) => route,
         Ok(None) => return CoreResponse::wire_error(&WireError::not_found("route not found")),
         Err(err) => return CoreResponse::wire_error(&err),
     };
 
-    let (seg1, seg2, is_lfs) = match &route {
-        GitLfsRoute::InfoRefs { seg1, seg2 }
-        | GitLfsRoute::UploadPack { seg1, seg2 }
-        | GitLfsRoute::ReceivePack { seg1, seg2 }
-        | GitLfsRoute::UploadArchive { seg1, seg2 } => (seg1.as_str(), seg2.as_deref(), false),
-        GitLfsRoute::LfsBatch { seg1, seg2 }
-        | GitLfsRoute::LfsVerify { seg1, seg2 }
-        | GitLfsRoute::LfsObject { seg1, seg2, .. } => (seg1.as_str(), seg2.as_deref(), true),
-    };
-
-    let method_ok = match &route {
-        GitLfsRoute::InfoRefs { .. } => req.method == Method::GET,
-        GitLfsRoute::UploadPack { .. }
-        | GitLfsRoute::ReceivePack { .. }
-        | GitLfsRoute::UploadArchive { .. }
-        | GitLfsRoute::LfsBatch { .. }
-        | GitLfsRoute::LfsVerify { .. } => req.method == Method::POST,
-        GitLfsRoute::LfsObject { .. } => {
-            matches!(req.method, Method::GET | Method::HEAD | Method::PUT)
-        }
-    };
-    if !method_ok {
+    if !parsed.kind.allows_method(&req.method) {
         return CoreResponse::empty(StatusCode::METHOD_NOT_ALLOWED);
     }
 
-    // Validate request syntax that would otherwise run before authorization so
-    // malformed `?service=` queries or LFS batch bodies cannot distinguish
-    // missing repositories from existing private repositories.
-    let info_refs_service = match &route {
-        GitLfsRoute::InfoRefs { .. } => match parse_info_refs_service(req) {
-            Ok(service) => Some(service),
-            Err(err) => return CoreResponse::wire_error(&err),
-        },
-        _ => None,
-    };
-    let lfs_batch_req = match &route {
-        GitLfsRoute::LfsBatch { .. } => match domain_lfs::parse_batch_request(&req.body) {
-            Ok(batch_req) => Some(batch_req),
-            Err(err) => return CoreResponse::lfs_error(&err),
-        },
-        _ => None,
+    let surface = parsed.kind.surface();
+    let validated = match validate_transfer_route(parsed.kind, req) {
+        Ok(route) => route,
+        Err(resp) => return resp,
     };
 
     let has_caller_auth = match auth {
@@ -317,54 +300,37 @@ pub(crate) async fn dispatch(
         TransferAuth::InProcessSsh(actor) => actor.is_some(),
     };
 
-    let target = match transfer::resolve_git_route_repo(svc, seg1, seg2).await {
-        Ok(t) => t,
-        Err(err) => {
-            // Anonymous requests to missing repos receive the same 401 Basic
-            // challenge as private repos so callers cannot probe private-repo
-            // existence.
-            if !has_caller_auth {
-                return if is_lfs {
-                    CoreResponse::lfs_unauthorized("authentication required")
-                } else {
-                    CoreResponse::git_unauthorized("authentication required")
-                };
-            }
-
-            return if is_lfs {
-                CoreResponse::lfs_error(&LfsError::NotFound)
-            } else {
-                CoreResponse::wire_error(&err)
-            };
-        }
+    let target = match resolve_route_repo_for_surface(
+        svc,
+        &parsed.seg1,
+        parsed.seg2.as_deref(),
+        has_caller_auth,
+        surface,
+    )
+    .await
+    {
+        Ok(target) => target,
+        Err(resp) => return resp,
     };
 
-    match route {
-        GitLfsRoute::InfoRefs { .. } => {
-            let Some(service) = info_refs_service else {
-                return CoreResponse::wire_error(&WireError::internal(
-                    "missing parsed git info/refs service",
-                ));
-            };
+    match validated {
+        ValidatedTransferRoute::InfoRefs(service) => {
             git::handle_git_info_refs(svc, req, target, service, auth).await
         }
-        GitLfsRoute::UploadPack { .. } => git::handle_git_upload_pack(svc, req, target, auth).await,
-        GitLfsRoute::ReceivePack { .. } => {
+        ValidatedTransferRoute::UploadPack => {
+            git::handle_git_upload_pack(svc, req, target, auth).await
+        }
+        ValidatedTransferRoute::ReceivePack => {
             git::handle_git_receive_pack(svc, req, target, auth).await
         }
-        GitLfsRoute::UploadArchive { .. } => {
+        ValidatedTransferRoute::UploadArchive => {
             git::handle_git_upload_archive(svc, req, target, auth).await
         }
-        GitLfsRoute::LfsBatch { .. } => {
-            let Some(batch_req) = lfs_batch_req else {
-                return CoreResponse::wire_error(&WireError::internal(
-                    "missing parsed LFS batch request",
-                ));
-            };
+        ValidatedTransferRoute::LfsBatch(batch_req) => {
             lfs::handle_lfs_batch(svc, req, target, batch_req, auth).await
         }
-        GitLfsRoute::LfsVerify { .. } => lfs::handle_lfs_verify(svc, req, target, auth).await,
-        GitLfsRoute::LfsObject { oid, .. } => {
+        ValidatedTransferRoute::LfsVerify => lfs::handle_lfs_verify(svc, req, target, auth).await,
+        ValidatedTransferRoute::LfsObject { oid } => {
             lfs::handle_lfs_object(svc, req, target, &oid, auth).await
         }
     }

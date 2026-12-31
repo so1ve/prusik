@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Comprehensive real-`git` CLI end-to-end integration test suite against the
 //! full `prusik` stack (`prusik` SQLite + LocalFS + Axum HTTP/WS +
-//! `prusik-core` + `prusik-git` + `prusik-reads` + `prusik-social`).
+//! `prusik-core` + `prusik-git` + `prusik-reads`).
 
 mod common;
 
@@ -18,7 +18,7 @@ use futures::StreamExt;
 use http::{StatusCode, header};
 use prusik::NativeKnot;
 use prusik_atproto::K256Signer;
-use prusik_atrepo::{Ipld, decode_car, decode_frame};
+use prusik_atproto::repo::{Ipld, decode_car, decode_frame};
 use prusik_ports::HttpClient;
 use prusik_testutil::MockHttpClient;
 use prusik_types::{
@@ -1148,7 +1148,7 @@ async fn pds_social_submit_patch_and_live_ws_firehose_end_to_end() {
     assert_eq!(
         snap.refs
             .keys()
-            .filter(|r| r.as_str().starts_with(prusik_social::KEEP_REF_PREFIX))
+            .filter(|r| r.as_str().starts_with(prusik_core::social::KEEP_REF_PREFIX))
             .count(),
         2
     );
@@ -1626,7 +1626,7 @@ async fn clean_compacted_pack_streams_via_git_pack_stream_to_real_git_cli() {
         .schedule_compaction(&repo_did, 0)
         .await
         .unwrap();
-    assert_eq!(srv.knot.sweep_compactions().await, 1);
+    assert_eq!(srv.knot.sweep_maintenance().await.repos_compacted, 1);
 
     let active_packs: Vec<_> = srv
         .knot

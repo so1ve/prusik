@@ -6,17 +6,18 @@ use futures::executor::block_on;
 use prusik_ports::{
     HostedRepo, RefSnapshot, RefUpdate, RegistryStore, RepoMetaStore, RepoPatch, SwapCondition,
 };
-use prusik_social::{ManifestMeta, ManifestRecord, manifest_collection};
 use prusik_testutil::{MemRegistry, MemRepoMetaStore, ok_json_response};
 use prusik_types::{
     AccountDid, BranchName, ContributionPolicy, ObjectFormat, Oid, RecordRkey, RefName,
-    RefTransition, RepoDid, RepoName, RepoRkey, Visibility,
+    RefTransition, RepoDid, RepoName, RepoRkey, UnixSeconds, Visibility,
 };
 use serde_json::json;
 
 use super::harness::Harness;
+use crate::social::{ManifestMeta, ManifestRecord, manifest_collection};
 use crate::store::commit::{
-    RefsPushCommit, commit_records, commit_refs_push, emit_push_event_best_effort, put_record_write,
+    CommitOptions, RefsPushCommit, commit_records, commit_refs_push, emit_push_event_best_effort,
+    put_record_write,
 };
 
 async fn seed_repo(
@@ -37,7 +38,7 @@ async fn seed_repo(
         contribution_policy: ContributionPolicy::Anyone,
         default_branch: BranchName::new("main").unwrap(),
         description: None,
-        created_at_secs: 1_780_500_000,
+        created_at_secs: UnixSeconds::new(1_780_500_000),
     };
     registry.register_repo(hosted.clone()).await.unwrap();
     meta.create_repo(hosted.clone()).await.unwrap();
@@ -99,9 +100,11 @@ fn public_onboarding_emits_ordered_frames_and_pings_crawlers_via_xrpc() {
             &repo.did,
             Visibility::Public,
             writes,
-            Some((&owner, now)),
-            Some(patch),
-            true,
+            CommitOptions {
+                version_stamp: Some((&owner, now)),
+                repo_patch: Some(patch),
+                onboarding: true,
+            },
         )
         .await
         .unwrap();
@@ -226,9 +229,11 @@ fn private_commits_and_pushes_never_touch_public_firehose() {
             &repo.did,
             Visibility::Private,
             writes,
-            Some((&owner, now)),
-            None,
-            true,
+            CommitOptions {
+                version_stamp: Some((&owner, now)),
+                repo_patch: None,
+                onboarding: true,
+            },
         )
         .await
         .unwrap();

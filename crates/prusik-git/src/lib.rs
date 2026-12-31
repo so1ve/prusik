@@ -4,13 +4,16 @@
 //! filtering.
 
 mod builder;
+mod commit_cache;
 mod compact;
 mod delta;
 mod emit;
 mod error;
 mod filter;
 mod hash;
+mod object;
 mod pack;
+mod pack_format;
 mod pack_stream;
 mod pkt;
 mod reader;
@@ -24,10 +27,8 @@ pub use compact::{
 };
 pub use error::GitError;
 pub use filter::FetchFilter;
-pub use pack::{
-    IngestedPack, ParsedTreeEntry, extract_commit_row, gunzip_bounded, ingest_pack,
-    parse_tag_target, parse_tree_entries,
-};
+pub use object::{ParsedTreeEntry, extract_commit_row, parse_tag_target, parse_tree_entries};
+pub use pack::{IngestedPack, ingest_pack};
 pub use pack_stream::{PackFeedStatus, PackStreamFramer};
 pub use pkt::{
     DELIM_PKT, FLUSH_PKT, MAX_PKT_DATA, MAX_PKT_LEN, MAX_SIDEBAND_DATA, PktLine, RESPONSE_END_PKT,
@@ -45,6 +46,6 @@ pub use wire::{
     advertise_receive_pack, advertise_upload_pack_v1, advertise_upload_pack_v2,
     format_ls_refs_response, format_object_info_response, format_receive_pack_report,
     format_v1_upload_pack_acks_only, format_v1_upload_pack_response, format_v2_error,
-    format_v2_fetch_acks_only, format_v2_fetch_response, is_protocol_v2,
+    format_v2_fetch_acks_only, format_v2_fetch_response, gunzip_bounded, is_protocol_v2,
     parse_receive_pack_request, parse_upload_pack_request,
 };

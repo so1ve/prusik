@@ -9,7 +9,7 @@ use flate2::write::GzEncoder;
 use futures::StreamExt;
 use futures::executor::block_on;
 use http::{Method, StatusCode, header};
-use prusik_atrepo::decode_car;
+use prusik_atproto::repo::decode_car;
 use prusik_git::{
     DEFAULT_INLINE_PACK_THRESHOLD_BYTES, MAX_SIDEBAND_DATA, PktLine, SideBandMode, SidebandChannel,
     V1UploadCaps, V2FetchResponseOpts, format_v1_upload_pack_response, format_v2_fetch_response,
@@ -1496,12 +1496,7 @@ fn inline_lsm_compaction_schedules_and_preserves_keep_refs() {
             StatusCode::OK
         );
 
-        assert!(
-            h.meta
-                .with_repo_state(&repo_did, |s| s.compaction_scheduled)
-                .unwrap()
-                >= 1
-        );
+        assert!(h.meta.compaction_scheduled_count(&repo_did) >= 1);
 
         let keep_ingested = prusik_git::ingest_pack(
             pack_keep.clone(),
@@ -1530,7 +1525,7 @@ fn inline_lsm_compaction_schedules_and_preserves_keep_refs() {
                             object_count: keep_ingested.object_count,
                             inline_bytes: Some(pack_keep),
                             state: PackState::Active,
-                            created_at_secs: h.now_secs,
+                            created_at_secs: UnixSeconds::new(h.now_secs),
                             clean: false,
                         },
                         index: PackIndex::Inline {
@@ -2538,7 +2533,7 @@ fn git_lfs_authoritative_index_zero_head_downloads_and_blocks_unverified() {
             verified_bytes.clone(),
         );
         h.meta
-            .record_lfs_object(&repo_typed, &verified_digest, verified_bytes.len() as u64)
+            .record_lfs_object(&repo_typed, verified_digest, verified_bytes.len() as u64)
             .await
             .unwrap();
 
@@ -2765,12 +2760,14 @@ fn git_lfs_orphan_gc_sweeps_unverified_and_unreferenced_objects() {
         h.objects.insert_with_last_modified(
             &verified_old_key,
             verified_old_bytes.clone(),
-            Some(h.now_secs - lfs::LFS_UNVERIFIED_GRACE_SECS - 100),
+            Some(UnixSeconds::new(
+                h.now_secs - lfs::LFS_UNVERIFIED_GRACE_SECS - 100,
+            )),
         );
         h.meta
             .record_lfs_object(
                 &repo_did,
-                &verified_old_digest,
+                verified_old_digest,
                 verified_old_bytes.len() as u64,
             )
             .await
@@ -2781,7 +2778,9 @@ fn git_lfs_orphan_gc_sweeps_unverified_and_unreferenced_objects() {
         h.objects.insert_with_last_modified(
             &fresh_unverified_key,
             b"fresh".as_slice(),
-            Some(h.now_secs - lfs::LFS_UNVERIFIED_GRACE_SECS + 10),
+            Some(UnixSeconds::new(
+                h.now_secs - lfs::LFS_UNVERIFIED_GRACE_SECS + 10,
+            )),
         );
 
         let stale_unverified_oid = Sha256Digest::hash(b"stale-unverified").to_hex();
@@ -2789,7 +2788,9 @@ fn git_lfs_orphan_gc_sweeps_unverified_and_unreferenced_objects() {
         h.objects.insert_with_last_modified(
             &stale_unverified_key,
             b"stale".as_slice(),
-            Some(h.now_secs - lfs::LFS_UNVERIFIED_GRACE_SECS),
+            Some(UnixSeconds::new(
+                h.now_secs - lfs::LFS_UNVERIFIED_GRACE_SECS,
+            )),
         );
 
         let no_ts_unverified_oid = Sha256Digest::hash(b"no-ts-unverified").to_hex();
@@ -2921,7 +2922,7 @@ fn git_lfs_orphan_gc_sweeps_unverified_and_unreferenced_objects() {
                             object_count: keep_ingested.object_count,
                             inline_bytes: Some(keep_pack),
                             state: PackState::Active,
-                            created_at_secs: h.now_secs,
+                            created_at_secs: UnixSeconds::new(h.now_secs),
                             clean: false,
                         },
                         index: PackIndex::Inline {
@@ -2961,7 +2962,7 @@ fn git_lfs_orphan_gc_sweeps_unverified_and_unreferenced_objects() {
         h.meta
             .record_lfs_object(
                 &repo_did,
-                &fresh_orphan_digest,
+                fresh_orphan_digest,
                 fresh_orphan_bytes.len() as u64,
             )
             .await
@@ -3452,12 +3453,21 @@ fn git_lfs_sweep_outcomes_report_exact_next_due_at_and_truncation() {
             "lfs/{repo_did_str}/{}",
             Sha256Digest::hash(b"due-later").to_hex()
         );
-        h.objects
-            .insert_with_last_modified(&stale_key, b"s".as_slice(), Some(ts_stale));
-        h.objects
-            .insert_with_last_modified(&earlier_key, b"e".as_slice(), Some(ts_earlier));
-        h.objects
-            .insert_with_last_modified(&later_key, b"l".as_slice(), Some(ts_later));
+        h.objects.insert_with_last_modified(
+            &stale_key,
+            b"s".as_slice(),
+            Some(UnixSeconds::new(ts_stale)),
+        );
+        h.objects.insert_with_last_modified(
+            &earlier_key,
+            b"e".as_slice(),
+            Some(UnixSeconds::new(ts_earlier)),
+        );
+        h.objects.insert_with_last_modified(
+            &later_key,
+            b"l".as_slice(),
+            Some(UnixSeconds::new(ts_later)),
+        );
 
         let pass1 = domain_lfs::sweep_unverified_lfs(&h.service, &repo_did)
             .await
@@ -3512,7 +3522,9 @@ fn git_lfs_sweep_outcomes_report_exact_next_due_at_and_truncation() {
             h.objects.insert_with_last_modified(
                 format!("lfs/{repo_did_str}/{oid}"),
                 b"x".as_slice(),
-                Some(cap_now - lfs::LFS_UNVERIFIED_GRACE_SECS - 1),
+                Some(UnixSeconds::new(
+                    cap_now - lfs::LFS_UNVERIFIED_GRACE_SECS - 1,
+                )),
             );
         }
         let capped = domain_lfs::sweep_unverified_lfs(&h.service, &repo_did)
@@ -3549,7 +3561,7 @@ fn git_lfs_sweep_outcomes_report_exact_next_due_at_and_truncation() {
             b"first".as_slice(),
         );
         h.meta
-            .record_lfs_object(&repo_did, &d_first, 5)
+            .record_lfs_object(&repo_did, d_first, 5)
             .await
             .unwrap();
 
@@ -3557,10 +3569,7 @@ fn git_lfs_sweep_outcomes_report_exact_next_due_at_and_truncation() {
             format!("lfs/{repo_did_str}/{}", d_ref.to_hex()),
             b"ref".as_slice(),
         );
-        h.meta
-            .record_lfs_object(&repo_did, &d_ref, 3)
-            .await
-            .unwrap();
+        h.meta.record_lfs_object(&repo_did, d_ref, 3).await.unwrap();
 
         // Push a commit referencing `d_ref`.
         let pointer = format!(
@@ -3591,7 +3600,7 @@ fn git_lfs_sweep_outcomes_report_exact_next_due_at_and_truncation() {
             b"second".as_slice(),
         );
         h.meta
-            .record_lfs_object(&repo_did, &d_second, 6)
+            .record_lfs_object(&repo_did, d_second, 6)
             .await
             .unwrap();
 
@@ -3716,7 +3725,7 @@ fn run_compaction_stateless_offload_stamps_control_plane_retiring_at() {
         assert_eq!(
             retired.state,
             PackState::Retiring {
-                retiring_at_secs: expected_retiring_at,
+                retiring_at_secs: UnixSeconds::new(expected_retiring_at),
             },
             "control-plane run_compaction must stamp retiring_at from compaction_policy.retire_grace_secs"
         );
@@ -3819,7 +3828,7 @@ fn large_repo_upload_pack_and_archive_return_compute_stream_and_execute_stateles
                             object_count: ingested.object_count,
                             inline_bytes: Some(pack.clone()),
                             state: PackState::Active,
-                            created_at_secs: h_big.now_secs,
+                            created_at_secs: UnixSeconds::new(h_big.now_secs),
                             clean: false,
                         },
                         index: PackIndex::Inline {
@@ -4814,11 +4823,14 @@ fn sweep_unreferenced_lfs_deletes_meta_rows_before_object_store_blobs() {
         let raw_objects = Arc::new(MemObjects::new());
         let spy_objects = SpyObjectStore::new(Arc::clone(&raw_objects));
         let inner_meta = Arc::new(
-            MemMeta::with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
-                .with_objects(Arc::clone(&spy_objects) as Arc<dyn ObjectStore>),
+            MemRepoTransport::with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+                .with_objects(Arc::clone(&spy_objects) as Arc<dyn ObjectStore>)
+                .into_store(),
         );
-        let spy_meta = FaultMetaStore::new(Arc::clone(&inner_meta));
-        let registry = Arc::new(MemRegistry::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
+        let spy_meta = FaultRepoTransport::new(Arc::clone(&inner_meta));
+        let registry = Arc::new(
+            MemRegistryTransport::with_clock(Arc::clone(&clock) as Arc<dyn Clock>).into_store(),
+        );
 
         let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
         {

@@ -212,7 +212,7 @@ mod tests {
     use prusik_ports::{
         PackMeta, PackState, decode_git_snapshot_ndjson_gz, encode_staged_pack_index_ndjson,
     };
-    use prusik_types::{BranchName, ObjectFormat, RefName};
+    use prusik_types::{BranchName, ObjectFormat, RefName, UnixSeconds};
 
     use super::*;
 
@@ -253,7 +253,7 @@ mod tests {
                 object_count: 2,
                 inline_bytes: Some(Bytes::from_static(b"PACK")),
                 state: PackState::Active,
-                created_at_secs: 1_700_000_000,
+                created_at_secs: UnixSeconds::new(1_700_000_000),
                 clean: false,
             },
             PackMeta {
@@ -263,9 +263,9 @@ mod tests {
                 object_count: 3,
                 inline_bytes: None,
                 state: PackState::Retiring {
-                    retiring_at_secs: 1_700_000_900,
+                    retiring_at_secs: UnixSeconds::new(1_700_000_900),
                 },
-                created_at_secs: 1_700_000_100,
+                created_at_secs: UnixSeconds::new(1_700_000_100),
                 clean: false,
             },
         ];

@@ -18,6 +18,7 @@ use prusik_ports::{
     ByteStream, ListPage, ObjectMeta, ObjectStore, PortError, PresignMethod, PresignRequest,
     PresignedUrl, PutOptions, portable_async_trait,
 };
+use prusik_types::UnixSeconds;
 
 /// Configuration for S3- or Cloudflare R2-compatible object storage.
 #[derive(Debug, Clone)]
@@ -129,7 +130,7 @@ fn to_object_meta(meta: &object_store::ObjectMeta) -> ObjectMeta {
     ObjectMeta {
         key: meta.location.to_string(),
         size: meta.size,
-        last_modified_secs: Some(meta.last_modified.timestamp()),
+        last_modified_secs: Some(UnixSeconds::new(meta.last_modified.timestamp())),
     }
 }
 
@@ -204,45 +205,48 @@ impl ObjectStore for ObjectStoreAdapter {
         start: u64,
         end_exclusive: Option<u64>,
     ) -> Result<Option<ByteStream>, PortError> {
-        let range = match end_exclusive {
-            None if start == 0 => {
-                let path = parse_path(key)?;
-                return match self.inner.get(&path).await {
-                    Ok(result) => {
-                        let stream: ByteStream =
-                            Box::pin(result.into_stream().map_err(map_os_error));
-                        Ok(Some(stream))
-                    }
-                    Err(object_store::Error::NotFound { .. }) => Ok(None),
-                    Err(err) => Err(map_os_error(err)),
-                };
-            }
-            Some(end) if end < start => {
-                return Err(PortError::InvalidInput(format!(
-                    "invalid byte range {start}..{end}"
-                )));
-            }
-            Some(end) if end == start => {
-                let path = parse_path(key)?;
-                return match self.inner.head(&path).await {
-                    Ok(_) => Ok(Some(Box::pin(futures::stream::empty()) as ByteStream)),
-                    Err(object_store::Error::NotFound { .. }) => Ok(None),
-                    Err(err) => Err(map_os_error(err)),
-                };
-            }
-            Some(end) => GetRange::Bounded(start..end),
-            None => GetRange::Offset(start),
-        };
+        if let Some(end) = end_exclusive
+            && end < start
+        {
+            return Err(PortError::InvalidInput(format!(
+                "invalid byte range {start}..{end}"
+            )));
+        }
         let path = parse_path(key)?;
-        let opts = GetOptions {
-            range: Some(range),
-            ..GetOptions::default()
-        };
-        match self.inner.get_opts(&path, opts).await {
-            Ok(result) => {
-                let stream: ByteStream = Box::pin(result.into_stream().map_err(map_os_error));
-                Ok(Some(stream))
+        if end_exclusive == Some(start) {
+            return match self.inner.head(&path).await {
+                Ok(_) => Ok(Some(Box::pin(futures::stream::empty()) as ByteStream)),
+                Err(object_store::Error::NotFound { .. }) => Ok(None),
+                Err(err) => Err(map_os_error(err)),
+            };
+        }
+        let get_res = match end_exclusive {
+            None if start == 0 => self.inner.get(&path).await,
+            Some(end) => {
+                self.inner
+                    .get_opts(
+                        &path,
+                        GetOptions {
+                            range: Some(GetRange::Bounded(start..end)),
+                            ..GetOptions::default()
+                        },
+                    )
+                    .await
             }
+            None => {
+                self.inner
+                    .get_opts(
+                        &path,
+                        GetOptions {
+                            range: Some(GetRange::Offset(start)),
+                            ..GetOptions::default()
+                        },
+                    )
+                    .await
+            }
+        };
+        match get_res {
+            Ok(result) => Ok(Some(Box::pin(result.into_stream().map_err(map_os_error)))),
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(err) => Err(map_os_error(err)),
         }
@@ -308,60 +312,45 @@ impl ObjectStore for ObjectStoreAdapter {
             });
         }
         let clean_prefix = prefix.trim_start_matches('/');
-        let list_dir = if clean_prefix.is_empty() {
-            None
-        } else if let Some(dir) = clean_prefix.strip_suffix('/') {
-            let dir = dir.trim_end_matches('/');
-            if dir.is_empty() {
-                None
-            } else {
-                Some(parse_path(dir)?)
+        let list_dir = match clean_prefix.rsplit_once('/') {
+            Some((dir, _)) => {
+                let dir = dir.trim_end_matches('/');
+                (!dir.is_empty()).then(|| parse_path(dir)).transpose()?
             }
-        } else if let Some((dir, _)) = clean_prefix.rsplit_once('/') {
-            let dir = dir.trim_end_matches('/');
-            if dir.is_empty() {
-                None
-            } else {
-                Some(parse_path(dir)?)
+            None => None,
+        };
+
+        let limit_usize = limit as usize;
+        let stop_after = self.ordered_listing.then_some(limit_usize + 1);
+        let offset_result = if let Some(offset) = cursor.and_then(|c| StorePath::parse(c).ok()) {
+            match collect_list_stream(
+                self.inner.list_with_offset(list_dir.as_ref(), &offset),
+                clean_prefix,
+                cursor,
+                stop_after,
+            )
+            .await
+            {
+                Ok(items) => Some(items),
+                Err(
+                    object_store::Error::NotSupported { .. }
+                    | object_store::Error::NotImplemented { .. },
+                ) => None,
+                Err(err) => return Err(map_os_error(err)),
             }
         } else {
             None
         };
-
-        let limit_usize = limit as usize;
-        let offset_path = cursor.and_then(|c| StorePath::parse(c).ok());
-        let mut objects = if let Some(offset) = offset_path.as_ref() {
-            match collect_list_stream(
-                self.inner.list_with_offset(list_dir.as_ref(), offset),
-                clean_prefix,
-                cursor,
-                self.ordered_listing.then_some(limit_usize + 1),
-            )
-            .await
-            {
-                Ok(items) => items,
-                Err(
-                    object_store::Error::NotSupported { .. }
-                    | object_store::Error::NotImplemented { .. },
-                ) => collect_list_stream(
-                    self.inner.list(list_dir.as_ref()),
-                    clean_prefix,
-                    cursor,
-                    self.ordered_listing.then_some(limit_usize + 1),
-                )
-                .await
-                .map_err(map_os_error)?,
-                Err(err) => return Err(map_os_error(err)),
-            }
-        } else {
-            collect_list_stream(
+        let mut objects = match offset_result {
+            Some(items) => items,
+            None => collect_list_stream(
                 self.inner.list(list_dir.as_ref()),
                 clean_prefix,
                 cursor,
-                self.ordered_listing.then_some(limit_usize + 1),
+                stop_after,
             )
             .await
-            .map_err(map_os_error)?
+            .map_err(map_os_error)?,
         };
 
         if !self.ordered_listing {
