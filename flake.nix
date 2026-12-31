@@ -55,11 +55,22 @@
             pkg-config
           ];
 
+          buildInputs = with pkgs; [
+            aws-lc
+            sqlite
+          ];
+
           nativeCheckInputs = with pkgs; [
+            cacert
             git
+            openssh
             python3
             unzip
           ];
+
+          preCheck = ''
+            export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+          '';
 
           postInstall = ''
             install -Dm644 LICENSE $out/share/doc/prusik/LICENSE
