@@ -59,6 +59,14 @@ pub struct WriteRecordInput {
     pub swap_commit: Option<Value>,
 }
 
+/// Authenticated actor and their resolved repository standing for a social
+/// record write operation.
+#[derive(Debug, Clone, Copy)]
+pub struct SocialActor<'a> {
+    pub did: &'a AccountDid,
+    pub standing: SocialStanding,
+}
+
 /// Concrete validated mutation ready to commit via
 /// [`RepoMetaStore::commit_records`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,12 +147,6 @@ fn read_created_at(body: &[u8], fallback_now: UnixSeconds) -> String {
 }
 
 // Meta store lookup helpers
-
-async fn load_repo(meta: &dyn RepoMetaStore, repo: &RepoDid) -> SocialResult<HostedRepo> {
-    meta.get_repo(repo)
-        .await?
-        .ok_or_else(|| WireError::not_found("No such repository on this knot"))
-}
 
 async fn load_live_social(
     meta: &dyn RepoMetaStore,
@@ -356,16 +358,20 @@ async fn load_authorized_social_target(
     meta: &dyn RepoMetaStore,
     repo: &RepoDid,
     address: RecordAddress,
-    actor: &AccountDid,
-    standing: &SocialStanding,
+    actor: SocialActor<'_>,
     action: SocialAction,
     expected_cid: RecordCid,
 ) -> SocialResult<AuthorizedSocialTarget> {
     let uri = address.at_uri(repo);
     let (current, entry) =
         load_live_social(meta, repo, address.collection(), address.rkey(), false).await?;
-    let is_author = entry.as_ref().is_some_and(|e| e.author == *actor);
-    authorize(standing, address.collection().as_str(), action, is_author)?;
+    let is_author = entry.as_ref().is_some_and(|e| e.author == *actor.did);
+    authorize(
+        &actor.standing,
+        address.collection().as_str(),
+        action,
+        is_author,
+    )?;
     verify_swap_cid(uri.as_str(), expected_cid, current.cid)?;
 
     Ok(AuthorizedSocialTarget {
@@ -539,7 +545,7 @@ fn validate_write_collection(
 }
 
 struct WriteCtx<'a> {
-    repo: RepoDid,
+    repo: &'a RepoDid,
     actor: &'a AccountDid,
     standing: SocialStanding,
     now: UnixSeconds,
@@ -573,7 +579,7 @@ impl WriteCtx<'_> {
     }
 
     async fn verify_blobs(&self, claimed: &[ClaimedBlob]) -> SocialResult<()> {
-        verify_blob_admission(&self.repo, claimed, self.objects, self.meta).await
+        verify_blob_admission(self.repo, claimed, self.objects, self.meta).await
     }
 
     async fn load_edit_target(
@@ -583,10 +589,12 @@ impl WriteCtx<'_> {
     ) -> SocialResult<AuthorizedSocialTarget> {
         load_authorized_social_target(
             self.meta,
-            &self.repo,
+            self.repo,
             address,
-            self.actor,
-            &self.standing,
+            SocialActor {
+                did: self.actor,
+                standing: self.standing,
+            },
             SocialAction::Edit,
             from,
         )
@@ -605,10 +613,10 @@ impl WriteCtx<'_> {
             SocialAction::Edit,
             true,
         )?;
-        let uri = address.at_uri(&self.repo);
+        let uri = address.at_uri(self.repo);
         let current = self
             .meta
-            .record(&self.repo, address.collection(), address.rkey())
+            .record(self.repo, address.collection(), address.rkey())
             .await?
             .ok_or_else(|| WireError::not_found(format!("no record at {uri}")))?;
         verify_swap_cid(uri.as_str(), from, current.cid)?;
@@ -643,7 +651,7 @@ impl WriteCtx<'_> {
                 Some((parse_rkey_address(ticket_collection(), rkey)?, from))
             }
         };
-        let draft = TicketDraft::parse(&self.repo, record_val, edit_address.is_none())?;
+        let draft = TicketDraft::parse(self.repo, record_val, edit_address.is_none())?;
 
         let (edit, wanted_state, created_at, explicit_same_state) = match edit_address {
             None => {
@@ -686,7 +694,7 @@ impl WriteCtx<'_> {
         self.verify_blobs(&draft.claimed_blobs()).await?;
         vet_ticket_scope(
             self.meta,
-            &self.repo,
+            self.repo,
             draft.target_branch.as_ref(),
             draft.tangled_labels.as_deref(),
         )
@@ -700,14 +708,14 @@ impl WriteCtx<'_> {
                 if body.cid() == edit.current.cid && explicit_same_state {
                     return Err(WireError::conflict(format!(
                         "ticket at {} is already {wanted_state}",
-                        edit.address.at_uri(&self.repo)
+                        edit.address.at_uri(self.repo)
                     )));
                 }
 
                 Ok(finish_social_edit(edit, body, from))
             }
             None => {
-                let rkey = next_ticket_rkey(self.meta, &self.repo).await?;
+                let rkey = next_ticket_rkey(self.meta, self.repo).await?;
                 let address = RecordAddress::new(ticket_collection(), rkey)
                     .map_err(|err| WireError::internal(err.to_string()))?;
 
@@ -723,11 +731,11 @@ impl WriteCtx<'_> {
     ) -> SocialResult<PreparedRecordWrite> {
         match mode {
             WriteMode::Create { mint_tid, .. } => {
-                let draft = CommentDraft::parse(&self.repo, record_val)?;
+                let draft = CommentDraft::parse(self.repo, record_val)?;
                 self.verify_blobs(&draft.claimed_blobs()).await?;
-                verify_strong_ref_live(self.meta, &self.repo, &draft.subject, "subject").await?;
+                verify_strong_ref_live(self.meta, self.repo, &draft.subject, "subject").await?;
                 if let Some(reply) = &draft.reply_to {
-                    verify_strong_ref_live(self.meta, &self.repo, reply, "reply").await?;
+                    verify_strong_ref_live(self.meta, self.repo, reply, "reply").await?;
                 }
 
                 let parent = draft.subject.address.mst_key().as_str().to_owned();
@@ -746,7 +754,7 @@ impl WriteCtx<'_> {
             }
             WriteMode::Put { rkey, from } => {
                 let address = parse_rkey_address(comment_collection(), rkey)?;
-                let draft = CommentDraft::parse(&self.repo, record_val)?;
+                let draft = CommentDraft::parse(self.repo, record_val)?;
                 let edit = self.load_edit_target(address, from).await?;
 
                 let stored: StoredCommentFields =
@@ -792,7 +800,7 @@ impl WriteCtx<'_> {
 
         let (edit, created_at) = match mode {
             WriteMode::Create { .. } => {
-                ensure_label_def_slot_available(self.meta, &self.repo, &address).await?;
+                ensure_label_def_slot_available(self.meta, self.repo, &address).await?;
                 (None, self.created_at())
             }
             WriteMode::Put { from, .. } => {
@@ -824,7 +832,7 @@ impl WriteCtx<'_> {
                 if let Some(blocks_rec) = self
                     .meta
                     .record(
-                        &self.repo,
+                        self.repo,
                         &indexer_blocks_collection(),
                         &RecordRkey::self_key(),
                     )
@@ -839,13 +847,13 @@ impl WriteCtx<'_> {
                 }
                 if self
                     .meta
-                    .record(&self.repo, address.collection(), address.rkey())
+                    .record(self.repo, address.collection(), address.rkey())
                     .await?
                     .is_some()
                 {
                     return Err(WireError::conflict(format!(
                         "an indexer allow entry already exists at {}",
-                        address.at_uri(&self.repo)
+                        address.at_uri(self.repo)
                     )));
                 }
                 let body =
@@ -880,15 +888,15 @@ impl WriteCtx<'_> {
         record_val: Value,
         mint_tid: impl FnOnce() -> Tid,
     ) -> SocialResult<PreparedRecordWrite> {
-        let draft = ReactionDraft::parse(&self.repo, record_val)?;
-        verify_strong_ref_live(self.meta, &self.repo, &draft.subject, "subject").await?;
+        let draft = ReactionDraft::parse(self.repo, record_val)?;
+        verify_strong_ref_live(self.meta, self.repo, &draft.subject, "subject").await?;
         let parent = draft.subject.address.mst_key().as_str().to_owned();
 
         // Idempotency: same actor + same emoji on the same subject returns
         // existing record.
         if let Some((address, cid)) = find_existing_reaction(
             self.meta,
-            &self.repo,
+            self.repo,
             self.actor,
             &parent,
             draft.reaction.as_str(),
@@ -949,16 +957,16 @@ impl WriteCtx<'_> {
 }
 
 async fn plan_write_record<F: FnOnce() -> Tid>(
+    hosted: &HostedRepo,
     input: WriteRecordInput,
-    actor: &AccountDid,
-    standing: SocialStanding,
+    actor: SocialActor<'_>,
     now: UnixSeconds,
     mint_tid: Option<F>,
     meta: &dyn RepoMetaStore,
     objects: &dyn ObjectStore,
 ) -> SocialResult<PreparedRecordWrite> {
     let WriteRecordInput {
-        repo,
+        repo: _,
         collection,
         rkey,
         record,
@@ -983,7 +991,6 @@ async fn plan_write_record<F: FnOnce() -> Tid>(
         }
     };
     let record_val = record.ok_or_else(|| WireError::invalid_request("missing record"))?;
-    let hosted = load_repo(meta, &repo).await?;
 
     if hosted.visibility != Visibility::Private {
         match collection.as_str() {
@@ -1002,13 +1009,13 @@ async fn plan_write_record<F: FnOnce() -> Tid>(
     }
 
     if matches!(mode, WriteMode::Create { .. }) {
-        authorize(&standing, &collection, SocialAction::Open, true)?;
+        authorize(&actor.standing, &collection, SocialAction::Open, true)?;
     }
 
     let ctx = WriteCtx {
-        repo,
-        actor,
-        standing,
+        repo: &hosted.did,
+        actor: actor.did,
+        standing: actor.standing,
         now,
         meta,
         objects,
@@ -1041,7 +1048,8 @@ async fn plan_write_record<F: FnOnce() -> Tid>(
                 .await?;
             let address = RecordAddress::new(artifact_collection(), RecordRkey::minted(mint_tid()))
                 .map_err(|err| WireError::internal(err.to_string()))?;
-            let body = ArtifactRecord::from_draft(draft, ctx.created_at(), actor.clone()).body()?;
+            let body =
+                ArtifactRecord::from_draft(draft, ctx.created_at(), actor.did.clone()).body()?;
 
             Ok(ctx.build_social_create(address, body, None))
         }
@@ -1056,7 +1064,7 @@ async fn plan_write_record<F: FnOnce() -> Tid>(
             ctx.plan_direct_put(address, from, |current| {
                 let created_at = read_created_at(&current.body, now);
                 let body =
-                    IndexerBlocksRecord::from_draft(draft, created_at, actor.clone()).body()?;
+                    IndexerBlocksRecord::from_draft(draft, created_at, actor.did.clone()).body()?;
 
                 Ok((body, None))
             })
@@ -1073,31 +1081,31 @@ async fn plan_write_record<F: FnOnce() -> Tid>(
 /// Validates and plans a `com.atproto.repo.createRecord` mutation for Tangled
 /// 1.0 collections.
 pub async fn plan_create_record(
+    hosted: &HostedRepo,
     input: WriteRecordInput,
-    actor: &AccountDid,
-    standing: SocialStanding,
+    actor: SocialActor<'_>,
     now: UnixSeconds,
     mint_tid: impl FnOnce() -> Tid,
     meta: &dyn RepoMetaStore,
     objects: &dyn ObjectStore,
 ) -> SocialResult<PreparedRecordWrite> {
-    plan_write_record(input, actor, standing, now, Some(mint_tid), meta, objects).await
+    plan_write_record(hosted, input, actor, now, Some(mint_tid), meta, objects).await
 }
 
 /// Validates and plans a `com.atproto.repo.putRecord` mutation with strict
 /// `swapRecord` CAS.
 pub async fn plan_put_record(
+    hosted: &HostedRepo,
     input: WriteRecordInput,
-    actor: &AccountDid,
-    standing: SocialStanding,
+    actor: SocialActor<'_>,
     now: UnixSeconds,
     meta: &dyn RepoMetaStore,
     objects: &dyn ObjectStore,
 ) -> SocialResult<PreparedRecordWrite> {
     plan_write_record(
+        hosted,
         input,
         actor,
-        standing,
         now,
         None::<fn() -> Tid>,
         meta,
@@ -1110,9 +1118,9 @@ pub async fn plan_put_record(
 
 /// Validates and plans a `com.atproto.repo.deleteRecord` mutation.
 pub async fn plan_delete_record(
+    hosted: &HostedRepo,
     input: WriteRecordInput,
-    actor: &AccountDid,
-    standing: SocialStanding,
+    actor: SocialActor<'_>,
     meta: &dyn RepoMetaStore,
 ) -> SocialResult<PreparedRecordWrite> {
     reject_swap_commit(input.swap_commit.as_ref())?;
@@ -1149,11 +1157,11 @@ pub async fn plan_delete_record(
         }
     }
 
-    let _hosted = load_repo(meta, &input.repo).await?;
+    let repo = &hosted.did;
 
     if collection_str == COLLABORATOR_COLLECTION {
         authorize(
-            &standing,
+            &actor.standing,
             COLLABORATOR_COLLECTION,
             SocialAction::Erase,
             true,
@@ -1162,10 +1170,10 @@ pub async fn plan_delete_record(
         let swap = match optional_swap_record(input.swap_record.as_ref())? {
             Some(expected) => {
                 if let Some(current) = meta
-                    .record(&input.repo, address.collection(), address.rkey())
+                    .record(repo, address.collection(), address.rkey())
                     .await?
                 {
-                    verify_swap_cid(address.at_uri(&input.repo).as_str(), expected, current.cid)?;
+                    verify_swap_cid(address.at_uri(repo).as_str(), expected, current.cid)?;
                 }
                 SwapCondition::Matches(expected)
             }
@@ -1181,23 +1189,16 @@ pub async fn plan_delete_record(
         .ok_or_else(|| WireError::invalid_request("missing rkey"))?;
     let from = require_swap_record(input.swap_record.as_ref())?;
     let address = parse_rkey_address(RecordCollection::new(collection_str)?, rkey_raw)?;
-    let target = load_authorized_social_target(
-        meta,
-        &input.repo,
-        address,
-        actor,
-        &standing,
-        SocialAction::Erase,
-        from,
-    )
-    .await?;
+    let target =
+        load_authorized_social_target(meta, repo, address, actor, SocialAction::Erase, from)
+            .await?;
 
     let social = Some(SocialRecordMeta {
         author: target
             .entry
             .as_ref()
             .map(|e| e.author.clone())
-            .unwrap_or_else(|| actor.clone()),
+            .unwrap_or_else(|| actor.did.clone()),
         parent: target.entry.and_then(|e| e.parent),
         erased: true,
     });
@@ -1241,16 +1242,15 @@ pub async fn is_ancestor_in_meta(
 /// Validates and plans an `org.tangled.review.submitPatch` operation against
 /// [`RepoMetaStore`].
 pub async fn plan_submit_patch(
+    hosted: &HostedRepo,
     input: SubmitPatchInput,
-    actor: &AccountDid,
-    standing: SocialStanding,
+    actor: SocialActor<'_>,
     now: UnixSeconds,
     meta: &dyn RepoMetaStore,
 ) -> SocialResult<PreparedRecordWrite> {
-    let repo = input.repo;
+    let repo = &hosted.did;
     let validated: ValidatedSubmitPatch = input.patch.validate()?;
-    let hosted = load_repo(meta, &repo).await?;
-    authorize(&standing, PATCH_COLLECTION, SocialAction::Open, true)?;
+    authorize(&actor.standing, PATCH_COLLECTION, SocialAction::Open, true)?;
 
     if validated.base.format() != hosted.object_format {
         return Err(WireError::invalid_request(format!(
@@ -1262,7 +1262,7 @@ pub async fn plan_submit_patch(
 
     let ticket_col = ticket_collection();
     let (_ticket_record, ticket_entry) =
-        load_live_social(meta, &repo, &ticket_col, &validated.ticket, true).await?;
+        load_live_social(meta, repo, &ticket_col, &validated.ticket, true).await?;
     if let Some(ref entry) = ticket_entry
         && entry.parent.is_some()
     {
@@ -1273,18 +1273,20 @@ pub async fn plan_submit_patch(
             validated.ticket.as_str()
         )));
     }
-    let is_ticket_author = ticket_entry.as_ref().is_some_and(|e| e.author == *actor);
-    if !Opening::Contribution.admits_edit(&standing, is_ticket_author) {
+    let is_ticket_author = ticket_entry
+        .as_ref()
+        .is_some_and(|e| e.author == *actor.did);
+    if !Opening::Contribution.admits_edit(&actor.standing, is_ticket_author) {
         return Err(WireError::forbidden(NOT_PATCH_AUTHORITY));
     }
 
-    if meta.get_commit(&repo, validated.base).await?.is_none() {
+    if meta.get_commit(repo, validated.base).await?.is_none() {
         return Err(WireError::invalid_request(format!(
             "the patch's base {} isn't a commit in this repository",
             validated.base
         )));
     }
-    if meta.get_commit(&repo, validated.head).await?.is_none() {
+    if meta.get_commit(repo, validated.head).await?.is_none() {
         return Err(WireError::invalid_request(format!(
             "the patch's head {} isn't a commit in this repository",
             validated.head
@@ -1292,7 +1294,7 @@ pub async fn plan_submit_patch(
     }
     if !is_ancestor_in_meta(
         meta,
-        &repo,
+        repo,
         validated.base,
         validated.head,
         MAX_ANCESTRY_WALK,
@@ -1305,17 +1307,17 @@ pub async fn plan_submit_patch(
         )));
     }
 
-    if validated.source_repo == repo
+    if validated.source_repo == *repo
         && let Some(branch) = &validated.source_branch
     {
-        let refs = meta.list_refs(&repo).await?;
+        let refs = meta.list_refs(repo).await?;
         let Some(&tip) = refs.refs.get(&branch.head_ref()) else {
             return Err(WireError::invalid_request(format!(
                 "the patch's source branch {} isn't a branch of this repository",
                 branch.as_str()
             )));
         };
-        if !is_ancestor_in_meta(meta, &repo, validated.head, tip, MAX_ANCESTRY_WALK).await? {
+        if !is_ancestor_in_meta(meta, repo, validated.head, tip, MAX_ANCESTRY_WALK).await? {
             return Err(WireError::invalid_request(format!(
                 "the patch's head {} isn't on its source branch {}",
                 validated.head,
@@ -1334,12 +1336,12 @@ pub async fn plan_submit_patch(
         validated.head,
         source,
         now,
-        actor.clone(),
+        actor.did.clone(),
     );
     let (address, body, cid) = record.encode_addressed()?;
 
     match meta
-        .get_social_entry(&repo, address.collection(), address.rkey())
+        .get_social_entry(repo, address.collection(), address.rkey())
         .await?
     {
         Some(entry) if !entry.erased => {
@@ -1348,13 +1350,13 @@ pub async fn plan_submit_patch(
         Some(_) => {
             return Err(WireError::conflict(format!(
                 "a patch was erased at {}, and an erased patch's key stays retired",
-                address.at_uri(&repo)
+                address.at_uri(repo)
             )));
         }
         None => {}
     }
 
-    let keep_refs = patch_keep_refs(&repo, address.rkey(), validated.base, validated.head)?;
+    let keep_refs = patch_keep_refs(repo, address.rkey(), validated.base, validated.head)?;
     let parent = format!("{TICKET_COLLECTION}/{}", validated.ticket.as_str());
 
     Ok(build_put_plan(
@@ -1362,7 +1364,7 @@ pub async fn plan_submit_patch(
         body,
         SwapCondition::MustNotExist,
         Some(SocialRecordMeta {
-            author: actor.clone(),
+            author: actor.did.clone(),
             parent: Some(parent),
             erased: false,
         }),

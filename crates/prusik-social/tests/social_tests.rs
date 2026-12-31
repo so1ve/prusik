@@ -13,7 +13,7 @@ use prusik_social::{
     IndexerBlocksRecord, LABEL_DEF_COLLECTION, MANIFEST_COLLECTION, ManifestMeta, ManifestRecord,
     MarkdownMarkup, MarkupEmbed, Opening, PATCH_COLLECTION, PatchRecord, PatchSource,
     PreparedRecordWrite, REACTION_COLLECTION, ReactionKind, ReactionRecord, RecordWritePlan,
-    RefsRecord, SELF_RKEY, SocialAction, SocialResult, StrongRef, SubmitPatchInput,
+    RefsRecord, SELF_RKEY, SocialAction, SocialActor, SocialResult, StrongRef, SubmitPatchInput,
     TICKET_COLLECTION, TicketRecord, TicketState, VIDEO_EMBED_TYPE, WriteRecordInput,
     blob_object_key, comment_collection, decode_indexer_blocks, detect_mime, encode_ref_component,
     encode_refs_bytes, indexer_allow_collection, indexer_blocks_collection, is_ancestor_in_meta,
@@ -75,6 +75,7 @@ fn expect_write(prepared: PreparedRecordWrite) -> Box<RecordWritePlan> {
 }
 
 struct TestEnv {
+    hosted: HostedRepo,
     meta: MemRepoMetaStore,
     objects: MemObjectStore,
     tids: TidClock,
@@ -86,7 +87,7 @@ impl TestEnv {
         let objects = MemObjectStore::new();
         let did = repo_did();
         let owner = owner_did();
-        meta.add_repo(HostedRepo {
+        let hosted = HostedRepo {
             did: did.clone(),
             owner: owner.clone(),
             rkey: RepoRkey::new("anemone").unwrap(),
@@ -97,7 +98,8 @@ impl TestEnv {
             default_branch: BranchName::new("main").unwrap(),
             description: Some("tidepool".into()),
             created_at_secs: 1_755_090_096,
-        });
+        };
+        meta.add_repo(hosted.clone());
         meta.set_standing(
             &did,
             collab_did(),
@@ -134,6 +136,7 @@ impl TestEnv {
             None,
         );
         Self {
+            hosted,
             meta,
             objects,
             tids: TidClock::new(1),
@@ -156,9 +159,12 @@ impl TestEnv {
         let input = write_input(collection, rkey, Some(record), None);
         let standing = self.meta.social_standing(&input.repo, actor).await?;
         prusik_social::plan_create_record(
+            &self.hosted,
             input,
-            actor,
-            standing,
+            SocialActor {
+                did: actor,
+                standing,
+            },
             UnixSeconds::new(now_secs),
             || self.tids.next(1_000),
             &self.meta,
@@ -179,9 +185,12 @@ impl TestEnv {
         let input = write_input(collection, Some(rkey), Some(record), Some(swap));
         let standing = self.meta.social_standing(&input.repo, actor).await?;
         prusik_social::plan_put_record(
+            &self.hosted,
             input,
-            actor,
-            standing,
+            SocialActor {
+                did: actor,
+                standing,
+            },
             UnixSeconds::new(now_secs),
             &self.meta,
             &self.objects,
@@ -198,7 +207,16 @@ impl TestEnv {
     ) -> SocialResult<PreparedRecordWrite> {
         let input = write_input(collection, Some(rkey), None, swap);
         let standing = self.meta.social_standing(&input.repo, actor).await?;
-        prusik_social::plan_delete_record(input, actor, standing, &self.meta).await
+        prusik_social::plan_delete_record(
+            &self.hosted,
+            input,
+            SocialActor {
+                did: actor,
+                standing,
+            },
+            &self.meta,
+        )
+        .await
     }
 
     async fn submit_patch(
@@ -209,9 +227,12 @@ impl TestEnv {
     ) -> SocialResult<PreparedRecordWrite> {
         let standing = self.meta.social_standing(&input.repo, actor).await?;
         prusik_social::plan_submit_patch(
+            &self.hosted,
             input,
-            actor,
-            standing,
+            SocialActor {
+                did: actor,
+                standing,
+            },
             UnixSeconds::new(now_secs),
             &self.meta,
         )
@@ -846,10 +867,14 @@ fn ticket_lifecycle_labels_branches_assignees_and_swap_errors() {
             .social_standing(&repo_did(), &stranger_did())
             .await
             .unwrap();
+        let stranger = stranger_did();
         let err = prusik_social::plan_put_record(
+            &env.hosted,
             with_swap_commit,
-            &stranger_did(),
-            standing,
+            SocialActor {
+                did: &stranger,
+                standing,
+            },
             UnixSeconds::new(20),
             &env.meta,
             &env.objects,
@@ -1552,16 +1577,7 @@ fn acl_opening_matrix() {
         false,
         ContributionPolicy::Collaborators,
     );
-    let admin_outsider = standing(
-        RepoRole::KnotAdmin { is_member: false },
-        false,
-        ContributionPolicy::Members,
-    );
-    let admin_member = standing(
-        RepoRole::KnotAdmin { is_member: true },
-        false,
-        ContributionPolicy::Members,
-    );
+    let admin = standing(RepoRole::KnotAdmin, false, ContributionPolicy::Members);
     let member = standing(RepoRole::Member, false, ContributionPolicy::Members);
     let stranger = standing(RepoRole::Stranger, false, ContributionPolicy::Anyone);
 
@@ -1620,7 +1636,7 @@ fn acl_opening_matrix() {
         (
             "knot admin cannot open label def",
             Opening::Collaboration,
-            &admin_member,
+            &admin,
             SocialAction::Open,
             false,
             false,
@@ -1646,7 +1662,7 @@ fn acl_opening_matrix() {
         (
             "moderator erases artifact",
             Opening::Triage,
-            &admin_outsider,
+            &admin,
             SocialAction::Erase,
             false,
             true,
@@ -1728,7 +1744,7 @@ fn acl_opening_matrix() {
         (
             "moderator erases contribution",
             Opening::Contribution,
-            &admin_outsider,
+            &admin,
             SocialAction::Erase,
             false,
             true,

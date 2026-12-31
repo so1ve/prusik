@@ -10,11 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_with::base64::Base64;
 use serde_with::{DisplayFromStr, IfIsHumanReadable, serde_as};
 
-use crate::git_meta::{
-    CommitHead, CommitRow, CompactionSwapTx, GitMetaReader, PackLocation, PackMeta, RefSnapshot,
-    RefUpdate,
-};
-use crate::{MaybeSend, PortError, RepoGitSnapshot, portable_async_trait};
+use crate::git_meta::{CommitHead, CompactionSwapTx, GitMetaReader, PushPack, RefUpdate};
+use crate::{MaybeSend, PortError, portable_async_trait};
 
 /// Core metadata for a repository hosted on this knot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,24 +190,11 @@ pub struct RecordWrite {
 pub struct PushCommitTx {
     pub ref_updates: Vec<RefUpdate>,
     pub new_default_branch: Option<BranchName>,
-    pub pack: Option<PackMeta>,
-    pub objects: Vec<PackLocation>,
-    pub commits: Vec<CommitRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack: Option<PushPack>,
     pub record_writes: Vec<RecordWrite>,
     pub at_commit: Option<SignedAtCommit>,
     pub outbox: Option<OutboxEntry>,
-    /// Optional object-store key containing NDJSON-encoded object and commit
-    /// index rows when the pack index was spilled out-of-band to shared object
-    /// storage.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub index_key: Option<String>,
-}
-
-/// Result of a committed Git push transaction.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PushCommitResult {
-    pub refs: RefSnapshot,
-    pub commit_head: Option<CommitHead>,
 }
 
 /// Atomic ATProto record write transaction with `swapRecord` CAS, signed
@@ -220,12 +204,6 @@ pub struct RecordCommitTx {
     pub writes: Vec<RecordWrite>,
     pub at_commit: SignedAtCommit,
     pub outbox: Option<OutboxEntry>,
-}
-
-/// Result of a committed ATProto record write transaction.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecordCommitResult {
-    pub head: CommitHead,
 }
 
 /// Stored canonical DAG-CBOR ATProto record.
@@ -365,14 +343,12 @@ pub struct SpaceLease {
     pub indexer: ServiceDid,
     pub expires_at: UnixSeconds,
     pub lease_seconds: u64,
-    pub notify_url: Option<String>,
     pub lease_version: u64,
 }
 
 /// Persisted status of an asynchronous repository import or fork operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportState {
-    pub repo: RepoDid,
     pub source_url: String,
     pub status: ImportStatusKind,
     pub message: Option<String>,
@@ -393,7 +369,6 @@ pub struct StoredLfsObject {
 /// handover.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoverRecord {
-    pub repo: RepoDid,
     pub target_knot: KnotId,
     pub target_url: String,
     pub phase: HandoverPhase,
@@ -412,17 +387,9 @@ pub trait RepoMetaStore: GitMetaReader + MaybeSend + 'static {
 
     async fn delete_repo(&self, repo: &RepoDid) -> Result<(), PortError>;
 
-    async fn commit_push(
-        &self,
-        repo: &RepoDid,
-        tx: PushCommitTx,
-    ) -> Result<PushCommitResult, PortError>;
+    async fn commit_push(&self, repo: &RepoDid, tx: PushCommitTx) -> Result<(), PortError>;
 
-    async fn commit_records(
-        &self,
-        repo: &RepoDid,
-        tx: RecordCommitTx,
-    ) -> Result<RecordCommitResult, PortError>;
+    async fn commit_records(&self, repo: &RepoDid, tx: RecordCommitTx) -> Result<(), PortError>;
 
     async fn record(
         &self,
@@ -604,37 +571,23 @@ pub trait RepoMetaStore: GitMetaReader + MaybeSend + 'static {
         oids: &[Sha256Digest],
     ) -> Result<u64, PortError>;
 
-    /// Exports a consistent point-in-time snapshot of all Git metadata
-    /// (format, default branch, refs, packs including inline pack bytes,
-    /// object locations, and commit-graph rows) for stateless remote compute.
-    async fn export_git_snapshot(&self, repo: &RepoDid) -> Result<RepoGitSnapshot, PortError>;
-
-    /// Returns `true` when this store can stream NDJSON-encoded staged pack
-    /// indexes (`index_key`) directly from shared object storage during
-    /// [`Self::commit_push`] and [`Self::apply_compaction`] instead of
-    /// requiring callers to decode them inline first.
-    fn supports_staged_indexes(&self) -> bool {
-        false
-    }
-
-    /// Streams a repository's [`RepoGitSnapshot`] directly to shared object
-    /// storage at `snapshot_key` without crossing an RPC boundary.
-    ///
-    /// Returns `Ok(true)` when staged directly, or `Ok(false)` when callers
-    /// should fall back to [`Self::export_git_snapshot`] + `ObjectStore::put`.
-    async fn stage_git_snapshot_direct(
+    /// Stages a consistent point-in-time [`crate::RepoGitSnapshot`] of `repo`
+    /// directly to shared object storage at `snapshot_key`.
+    async fn stage_git_snapshot(
         &self,
         _repo: &RepoDid,
         _snapshot_key: &str,
-    ) -> Result<bool, PortError> {
-        Ok(false)
+    ) -> Result<(), PortError> {
+        Err(PortError::Unsupported(
+            "git snapshot staging is not supported by this metadata store".into(),
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FirehoseFrame, PackState};
+    use crate::{FirehoseFrame, PackMeta, PackState};
 
     #[test]
     fn repo_patch_opt_nullable_and_apply_patch() {

@@ -1,4 +1,4 @@
-use prusik_types::{AccountDid, RepoDid, RepoRkey, ServiceDid, UnixSeconds};
+use prusik_types::{AccountDid, RepoDid, ServiceDid, UnixSeconds};
 use serde::{Deserialize, Serialize};
 
 use crate::{HostedRepo, MaybeSend, PortError, RepoPatch, portable_async_trait};
@@ -52,14 +52,12 @@ pub struct BlockRecord {
     pub created_at: UnixSeconds,
 }
 
-/// Temporary key reservation binding a pre-allocated repository DID and signing
-/// key prior to `org.tangled.repo.createRepo`.
+/// Temporary key reservation binding a pre-allocated repository DID prior to
+/// `org.tangled.repo.createRepo`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyReservation {
     pub repo_did: RepoDid,
     pub owner: AccountDid,
-    pub rkey: RepoRkey,
-    pub signing_key_multibase: String,
     pub expires_at: UnixSeconds,
 }
 
@@ -107,14 +105,14 @@ pub trait RegistryStore: MaybeSend + 'static {
     async fn create_invite_code(&self, record: InviteCodeRecord) -> Result<(), PortError>;
 
     /// Atomically validates an invite code (exists, not revoked, not expired at
-    /// `now`, `uses < max_uses`), increments `uses`, admits `redeemed_by` as a
-    /// member if not already one, and returns the updated record.
+    /// `now`, `uses < max_uses`), increments `uses`, and admits `redeemed_by`
+    /// as a member if not already one.
     async fn redeem_invite_code(
         &self,
         code: &str,
         redeemed_by: &AccountDid,
         now: UnixSeconds,
-    ) -> Result<InviteCodeRecord, PortError>;
+    ) -> Result<(), PortError>;
 
     /// Adds (or idempotently retains) an account in the knot member roster.
     async fn add_member(&self, member: MemberRecord) -> Result<(), PortError>;
@@ -165,11 +163,10 @@ pub trait RegistryStore: MaybeSend + 'static {
     /// registration already existed.
     async fn register_notify(&self, registration: NotifyRegistration) -> Result<bool, PortError>;
 
-    /// Lists registered notify endpoints, optionally filtered to a single
-    /// `service` DID (`None` returns all registered targets).
+    /// Lists registered notify endpoints for `service`.
     async fn list_notify_targets(
         &self,
-        service: Option<&ServiceDid>,
+        service: &str,
     ) -> Result<Vec<NotifyRegistration>, PortError>;
 
     /// Returns the total storage bytes attributed to `owner` across all

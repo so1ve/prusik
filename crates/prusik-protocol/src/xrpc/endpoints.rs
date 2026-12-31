@@ -156,7 +156,6 @@ define_inbound! {
         AudiencePolicy::RepoOnly,
         NotFoundStyle::AtprotoRepo400,
     )
-        .with_repo_param("repo")
         .with_flags(AccessFlags::LARGE_BODY),
 
     // ── Repo lifecycle & Git auth probes ─────────────────────────────────────
@@ -251,7 +250,6 @@ define_inbound! {
         .with_not_found(NotFoundStyle::Repo404),
     SeedRepo => "org.tangled.temp.server.seedRepo" => admin_post(),
     FosterUploadBlob => "org.tangled.temp.server.uploadBlob" => admin_post()
-        .with_repo_param("repoDid")
         .with_not_found(NotFoundStyle::Repo404)
         .with_flags(AccessFlags::LARGE_BODY),
     ReMintShadow => "org.tangled.temp.server.reMintShadow" => admin_post()

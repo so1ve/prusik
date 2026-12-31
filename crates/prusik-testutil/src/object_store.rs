@@ -15,7 +15,6 @@ type Presigner =
 
 struct StoredObject {
     bytes: Bytes,
-    content_type: Option<String>,
     last_modified_secs: Option<i64>,
 }
 
@@ -26,7 +25,6 @@ pub struct MemObjectStore {
     gets: AtomicUsize,
     range_reads: AtomicUsize,
     default_last_modified: Option<i64>,
-    put_error: Option<PortError>,
     presigner: Option<Presigner>,
 }
 
@@ -43,7 +41,6 @@ impl MemObjectStore {
             gets: AtomicUsize::new(0),
             range_reads: AtomicUsize::new(0),
             default_last_modified: Some(1_700_000_000),
-            put_error: None,
             presigner: None,
         }
     }
@@ -57,12 +54,6 @@ impl MemObjectStore {
         + 'static,
     ) -> Self {
         self.presigner = Some(Box::new(presigner));
-        self
-    }
-
-    #[must_use]
-    pub fn with_put_error(mut self, err: PortError) -> Self {
-        self.put_error = Some(err);
         self
     }
 
@@ -80,7 +71,6 @@ impl MemObjectStore {
             key.into(),
             StoredObject {
                 bytes: body.into(),
-                content_type: Some("application/octet-stream".to_owned()),
                 last_modified_secs,
             },
         );
@@ -88,10 +78,6 @@ impl MemObjectStore {
 
     pub fn contains(&self, key: &str) -> bool {
         self.items.lock().unwrap().contains_key(key)
-    }
-
-    pub fn get_sync(&self, key: &str) -> Option<Bytes> {
-        self.items.lock().unwrap().get(key).map(|i| i.bytes.clone())
     }
 
     pub fn get_count(&self) -> usize {
@@ -114,8 +100,6 @@ impl ObjectStore for MemObjectStore {
         let meta = self.items.lock().unwrap().get(key).map(|item| ObjectMeta {
             key: key.to_owned(),
             size: item.bytes.len() as u64,
-            etag: None,
-            content_type: item.content_type.clone(),
             last_modified_secs: item.last_modified_secs,
         });
         Ok(meta)
@@ -149,9 +133,6 @@ impl ObjectStore for MemObjectStore {
     }
 
     async fn put(&self, key: &str, body: Bytes, opts: PutOptions) -> Result<(), PortError> {
-        if let Some(err) = self.put_error.clone() {
-            return Err(err);
-        }
         let mut map = self.items.lock().unwrap();
         if opts.if_not_exists && map.contains_key(key) {
             return Err(PortError::AlreadyExists(key.to_owned()));
@@ -160,9 +141,6 @@ impl ObjectStore for MemObjectStore {
             key.to_owned(),
             StoredObject {
                 bytes: body,
-                content_type: opts
-                    .content_type
-                    .or_else(|| Some("application/octet-stream".to_owned())),
                 last_modified_secs: self.default_last_modified,
             },
         );
@@ -194,8 +172,6 @@ impl ObjectStore for MemObjectStore {
             .map(|(k, v)| ObjectMeta {
                 key: k.clone(),
                 size: v.bytes.len() as u64,
-                etag: None,
-                content_type: v.content_type.clone(),
                 last_modified_secs: v.last_modified_secs,
             })
             .collect();

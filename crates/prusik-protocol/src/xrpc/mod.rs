@@ -280,11 +280,6 @@ impl EndpointSpec {
         self
     }
 
-    pub const fn with_repo_param(mut self, repo_param: &'static str) -> Self {
-        self.repo_param = Some(repo_param);
-        self
-    }
-
     pub const fn with_flags(mut self, flags: AccessFlags) -> Self {
         self.flags = flags;
         self

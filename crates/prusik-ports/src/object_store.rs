@@ -11,8 +11,6 @@ use crate::{ByteStream, MaybeSend, PortError, portable_async_trait};
 pub struct ObjectMeta {
     pub key: String,
     pub size: u64,
-    pub etag: Option<String>,
-    pub content_type: Option<String>,
     pub last_modified_secs: Option<i64>,
 }
 
@@ -74,7 +72,6 @@ pub struct PresignRequest {
 pub struct PresignedUrl {
     pub url: Url,
     pub headers: Vec<(String, String)>,
-    pub expires_at_secs: i64,
 }
 
 /// Unified asynchronous object storage port (Cloudflare R2, S3, GCS, local
@@ -84,14 +81,6 @@ pub trait ObjectStore: MaybeSend + 'static {
     async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, PortError>;
 
     async fn get(&self, key: &str) -> Result<Option<Bytes>, PortError>;
-
-    async fn get_stream(&self, key: &str) -> Result<Option<ByteStream>, PortError> {
-        let Some(bytes) = self.get(key).await? else {
-            return Ok(None);
-        };
-        let stream: ByteStream = Box::pin(futures::stream::once(async move { Ok(bytes) }));
-        Ok(Some(stream))
-    }
 
     async fn get_range(&self, key: &str, range: Range<u64>) -> Result<Bytes, PortError>;
 
@@ -105,7 +94,13 @@ pub trait ObjectStore: MaybeSend + 'static {
         end_exclusive: Option<u64>,
     ) -> Result<Option<ByteStream>, PortError> {
         let range = match end_exclusive {
-            None if start == 0 => return self.get_stream(key).await,
+            None if start == 0 => {
+                let Some(bytes) = self.get(key).await? else {
+                    return Ok(None);
+                };
+                let stream: ByteStream = Box::pin(futures::stream::once(async move { Ok(bytes) }));
+                return Ok(Some(stream));
+            }
             Some(end) if end < start => {
                 return Err(PortError::InvalidInput(format!(
                     "invalid byte range {start}..{end}"

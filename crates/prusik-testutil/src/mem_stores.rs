@@ -5,15 +5,15 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use prusik_ports::{
     BlobListPage, BlockRecord, Clock, CommitGraphPage, CommitGraphQuery, CommitRow,
-    CompactionSwapTx, GitMetaReader, HandoverRecord, HistoricalRecordBlock, HostedRepo,
-    ImportState, InviteCodeRecord, KeyReservation, ListRecordVersionsQuery, ListRecordsQuery,
-    MemberRecord, NotifyRegistration, OutboxEntry, PackLocation, PackMeta, PackState, PortError,
-    PrivateOp, PrivateOpsPage, PushCommitResult, PushCommitTx, RecordCidEntry, RecordCommitResult,
-    RecordCommitTx, RecordVersionEntry, RecordVersionsPage, RecordWrite, RecordWriteKind,
-    RefSnapshot, RegistryStore, RepoGitSnapshot, RepoListPage, RepoMetaStore, RepoPatch,
-    SignedAtCommit, SocialIndexEntry, SocialStanding, SpaceLease, StoredBlobMeta, StoredLfsObject,
-    StoredRecord, SwapCondition, paginate_commits, portable_async_trait,
-    walk_commit_graph_from_tip,
+    CompactionIndex, CompactionSwapTx, GitMetaReader, HandoverRecord, HistoricalRecordBlock,
+    HostedRepo, ImportState, InviteCodeRecord, KeyReservation, ListRecordVersionsQuery,
+    ListRecordsQuery, MemberRecord, NotifyRegistration, ObjectStore, OutboxEntry, PackIndex,
+    PackLocation, PackMeta, PackState, PortError, PrivateOp, PrivateOpsPage, PushCommitTx,
+    PushPack, PutOptions, RecordCidEntry, RecordCommitTx, RecordVersionEntry, RecordVersionsPage,
+    RecordWrite, RecordWriteKind, RefSnapshot, RegistryStore, RepoGitSnapshot, RepoListPage,
+    RepoMetaStore, RepoPatch, SignedAtCommit, SocialIndexEntry, SocialStanding, SpaceLease,
+    StoredBlobMeta, StoredLfsObject, StoredRecord, SwapCondition, decode_staged_pack_index_ndjson,
+    paginate_commits, portable_async_trait, walk_commit_graph_from_tip,
 };
 use prusik_types::{
     AccountDid, BlobCid, BranchName, ContributionPolicy, ObjectFormat, Oid, RecordCid,
@@ -98,10 +98,9 @@ pub struct MemRepoMetaStore {
     lookup_with_bases_calls: AtomicUsize,
     prefetch_calls: AtomicUsize,
     query_commits_calls: AtomicUsize,
-    all_records_calls: AtomicUsize,
-    list_record_cids_calls: AtomicUsize,
     fail_delete_repo: AtomicBool,
     clock: Option<Arc<dyn Clock>>,
+    objects: Option<Arc<dyn ObjectStore>>,
 }
 
 impl MemRepoMetaStore {
@@ -114,6 +113,12 @@ impl MemRepoMetaStore {
             clock: Some(clock),
             ..Self::default()
         }
+    }
+
+    #[must_use]
+    pub fn with_objects(mut self, objects: Arc<dyn ObjectStore>) -> Self {
+        self.objects = Some(objects);
+        self
     }
 
     /// Creates a store pre-seeded with a minimal repository entry for `repo`
@@ -130,13 +135,6 @@ impl MemRepoMetaStore {
             .lock()
             .unwrap()
             .insert(did, MemRepoState::new(repo));
-    }
-
-    /// Ensures a minimal repository entry exists for `repo` (default branch
-    /// `"main"`) without overwriting an existing entry.
-    pub fn ensure_repo(&self, repo: &RepoDid) {
-        let mut guard = self.repos.lock().unwrap();
-        Self::ensure_repo_mut(&mut guard, repo);
     }
 
     fn ensure_repo_mut<'a>(
@@ -263,21 +261,11 @@ impl MemRepoMetaStore {
         self.query_commits_calls.load(Ordering::SeqCst)
     }
 
-    pub fn all_records_calls(&self) -> usize {
-        self.all_records_calls.load(Ordering::SeqCst)
-    }
-
-    pub fn list_record_cids_calls(&self) -> usize {
-        self.list_record_cids_calls.load(Ordering::SeqCst)
-    }
-
     pub fn reset_counts(&self) {
         self.lookup_calls.store(0, Ordering::SeqCst);
         self.lookup_with_bases_calls.store(0, Ordering::SeqCst);
         self.prefetch_calls.store(0, Ordering::SeqCst);
         self.query_commits_calls.store(0, Ordering::SeqCst);
-        self.all_records_calls.store(0, Ordering::SeqCst);
-        self.list_record_cids_calls.store(0, Ordering::SeqCst);
     }
 
     pub fn set_fail_delete_repo(&self, fail: bool) {
@@ -585,16 +573,29 @@ impl RepoMetaStore for MemRepoMetaStore {
         Ok(())
     }
 
-    async fn commit_push(
-        &self,
-        repo: &RepoDid,
-        tx: PushCommitTx,
-    ) -> Result<PushCommitResult, PortError> {
-        if tx.index_key.is_some() {
-            return Err(PortError::Unsupported(
-                "unresolved staged pack index_key is not supported by MemRepoMetaStore".into(),
-            ));
-        }
+    async fn commit_push(&self, repo: &RepoDid, tx: PushCommitTx) -> Result<(), PortError> {
+        let resolved_pack = match tx.pack {
+            Some(PushPack { meta, index }) => {
+                let (objects, commits) = match index {
+                    PackIndex::Inline { objects, commits } => (objects, commits),
+                    PackIndex::Staged { index_key } => {
+                        let Some(objects_store) = self.objects.as_deref() else {
+                            return Err(PortError::Unsupported(
+                                "staged pack index resolution requires MemRepoMetaStore::with_objects"
+                                    .into(),
+                            ));
+                        };
+                        let raw = objects_store.get(&index_key).await?.ok_or_else(|| {
+                            PortError::NotFound(format!("staged pack index {index_key}"))
+                        })?;
+                        decode_staged_pack_index_ndjson(&meta.pack_id, &raw)?
+                    }
+                };
+                Some((meta, objects, commits))
+            }
+            None => None,
+        };
+
         let mut map = self.repos.lock().unwrap();
         let state = map
             .get_mut(repo)
@@ -639,56 +640,41 @@ impl RepoMetaStore for MemRepoMetaStore {
         if let Some(branch) = tx.new_default_branch {
             state.hosted.default_branch = branch;
         }
-        if let Some(pack) = tx.pack {
+        if let Some((pack, objects, commits)) = resolved_pack {
             if let Some(existing) = state.packs.iter_mut().find(|p| p.pack_id == pack.pack_id) {
                 *existing = pack;
             } else {
                 state.packs.push(pack);
             }
-        }
-        for loc in tx.objects {
-            state.objects.entry(loc.oid).or_insert(loc);
-        }
-        for row in tx.commits {
-            state.commits.entry(row.oid).or_insert(row);
+            for loc in objects {
+                state.objects.entry(loc.oid).or_insert(loc);
+            }
+            for row in commits {
+                state.commits.entry(row.oid).or_insert(row);
+            }
         }
         Self::apply_validated_writes(state, tx.record_writes);
-        let commit_head = if let Some(at_commit) = tx.at_commit {
-            let h = at_commit.head.clone();
+        if let Some(at_commit) = tx.at_commit {
             state.head = Some(at_commit);
-            Some(h)
-        } else {
-            None
-        };
+        }
         if let Some(entry) = tx.outbox {
             state.outbox.push(entry);
         }
-        Ok(PushCommitResult {
-            refs: RefSnapshot {
-                default_branch: state.hosted.default_branch.clone(),
-                refs: state.refs.clone(),
-            },
-            commit_head,
-        })
+        Ok(())
     }
 
-    async fn commit_records(
-        &self,
-        repo: &RepoDid,
-        tx: RecordCommitTx,
-    ) -> Result<RecordCommitResult, PortError> {
+    async fn commit_records(&self, repo: &RepoDid, tx: RecordCommitTx) -> Result<(), PortError> {
         let mut map = self.repos.lock().unwrap();
         let state = map
             .get_mut(repo)
             .ok_or_else(|| PortError::NotFound(repo.to_string()))?;
         Self::validate_writes(state, &tx.writes)?;
         Self::apply_validated_writes(state, tx.writes);
-        let head = tx.at_commit.head.clone();
         state.head = Some(tx.at_commit);
         if let Some(entry) = tx.outbox {
             state.outbox.push(entry);
         }
-        Ok(RecordCommitResult { head })
+        Ok(())
     }
 
     async fn record(
@@ -741,7 +727,6 @@ impl RepoMetaStore for MemRepoMetaStore {
     }
 
     async fn all_records(&self, repo: &RepoDid) -> Result<Vec<StoredRecord>, PortError> {
-        self.all_records_calls.fetch_add(1, Ordering::SeqCst);
         let out = self
             .repos
             .lock()
@@ -753,7 +738,6 @@ impl RepoMetaStore for MemRepoMetaStore {
     }
 
     async fn list_record_cids(&self, repo: &RepoDid) -> Result<Vec<RecordCidEntry>, PortError> {
-        self.list_record_cids_calls.fetch_add(1, Ordering::SeqCst);
         let out = self
             .repos
             .lock()
@@ -860,10 +844,25 @@ impl RepoMetaStore for MemRepoMetaStore {
 
     async fn export_car(
         &self,
-        _repo: &RepoDid,
-        _path_filter: Option<&str>,
+        repo: &RepoDid,
+        path_filter: Option<&str>,
     ) -> Result<Option<Bytes>, PortError> {
-        Ok(None)
+        let guard = self.repos.lock().unwrap();
+        let Some(state) = guard.get(repo) else {
+            return Ok(None);
+        };
+        let Some(commit) = state.head.as_ref() else {
+            return Ok(None);
+        };
+        let records: Vec<StoredRecord> = state.records.values().cloned().collect();
+        let car_bytes = prusik_atrepo::export_repo_car(
+            commit.head.cid.cid(),
+            &commit.commit_bytes,
+            &records,
+            path_filter,
+        )
+        .map_err(|e| PortError::Internal(e.to_string()))?;
+        Ok(Some(Bytes::from(car_bytes)))
     }
 
     async fn register_blob(&self, repo: &RepoDid, blob: StoredBlobMeta) -> Result<(), PortError> {
@@ -1095,11 +1094,8 @@ impl RepoMetaStore for MemRepoMetaStore {
 
     async fn mark_outbox_delivered(&self, repo: &RepoDid, rev: &Tid) -> Result<(), PortError> {
         if let Some(s) = self.repos.lock().unwrap().get_mut(repo) {
-            for e in &mut s.outbox {
-                if &e.rev == rev {
-                    e.delivered = true;
-                }
-            }
+            s.outbox
+                .retain(|e| !(e.rev == *rev && e.visibility == Visibility::Public));
         }
         Ok(())
     }
@@ -1181,11 +1177,23 @@ impl RepoMetaStore for MemRepoMetaStore {
         repo: &RepoDid,
         tx: CompactionSwapTx,
     ) -> Result<(), PortError> {
-        if tx.index_key.is_some() {
-            return Err(PortError::Unsupported(
-                "unresolved staged pack index_key is not supported by MemRepoMetaStore".into(),
-            ));
-        }
+        let new_objects = match tx.objects {
+            CompactionIndex::Inline { objects } => objects,
+            CompactionIndex::Staged { index_key } => {
+                let Some(objects_store) = self.objects.as_deref() else {
+                    return Err(PortError::Unsupported(
+                        "staged compaction index resolution requires MemRepoMetaStore::with_objects"
+                            .into(),
+                    ));
+                };
+                let raw = objects_store.get(&index_key).await?.ok_or_else(|| {
+                    PortError::NotFound(format!("staged compaction index {index_key}"))
+                })?;
+                let (objects, _) = decode_staged_pack_index_ndjson(&tx.new_pack.pack_id, &raw)?;
+                objects
+            }
+        };
+
         let mut map = self.repos.lock().unwrap();
         let Some(s) = map.get_mut(repo) else {
             return Err(PortError::NotFound(repo.to_string()));
@@ -1197,7 +1205,7 @@ impl RepoMetaStore for MemRepoMetaStore {
             s.packs.push(tx.new_pack);
         }
 
-        for loc in tx.new_objects {
+        for loc in new_objects {
             s.objects.insert(loc.oid, loc);
         }
 
@@ -1317,8 +1325,18 @@ impl RepoMetaStore for MemRepoMetaStore {
         Ok(deleted)
     }
 
-    async fn export_git_snapshot(&self, repo: &RepoDid) -> Result<RepoGitSnapshot, PortError> {
-        self.repos
+    async fn stage_git_snapshot(
+        &self,
+        repo: &RepoDid,
+        snapshot_key: &str,
+    ) -> Result<(), PortError> {
+        let Some(objects_store) = self.objects.as_deref() else {
+            return Err(PortError::Unsupported(
+                "git snapshot staging requires MemRepoMetaStore::with_objects".into(),
+            ));
+        };
+        let snapshot = self
+            .repos
             .lock()
             .unwrap()
             .get(repo)
@@ -1330,7 +1348,20 @@ impl RepoMetaStore for MemRepoMetaStore {
                 objects: s.objects.values().cloned().collect(),
                 commits: s.commits.values().cloned().collect(),
             })
-            .ok_or_else(|| PortError::NotFound(repo.to_string()))
+            .ok_or_else(|| PortError::NotFound(repo.to_string()))?;
+        let body = serde_json::to_vec(&snapshot).map_err(|err| {
+            PortError::Internal(format!("failed to serialize git snapshot: {err}"))
+        })?;
+        objects_store
+            .put(
+                snapshot_key,
+                Bytes::from(body),
+                PutOptions {
+                    content_type: Some("application/json".into()),
+                    ..PutOptions::default()
+                },
+            )
+            .await
     }
 }
 
@@ -1363,10 +1394,6 @@ impl MemRegistry {
             clock: Some(clock),
             ..Self::default()
         }
-    }
-
-    pub fn is_blocked_calls(&self) -> usize {
-        self.is_blocked_calls.load(Ordering::SeqCst)
     }
 
     pub fn reset_is_blocked_calls(&self) {
@@ -1542,7 +1569,7 @@ impl RegistryStore for MemRegistry {
         code: &str,
         redeemed_by: &AccountDid,
         now: UnixSeconds,
-    ) -> Result<InviteCodeRecord, PortError> {
+    ) -> Result<(), PortError> {
         let mut invites = self.invites.lock().unwrap();
         let Some(rec) = invites.get_mut(code) else {
             return Err(PortError::NotFound("invite not found".into()));
@@ -1552,16 +1579,16 @@ impl RegistryStore for MemRegistry {
             return Err(PortError::InvalidInput("invite invalid".into()));
         }
         rec.uses += 1;
-        let out = rec.clone();
+        let created_by = rec.created_by.clone();
         let mut members = self.members.lock().unwrap();
         members
             .entry(redeemed_by.clone())
             .or_insert_with(|| MemberRecord {
                 did: redeemed_by.clone(),
-                invited_by: Some(out.created_by.clone()),
+                invited_by: Some(created_by),
                 created_at: now,
             });
-        Ok(out)
+        Ok(())
     }
 
     async fn add_member(&self, member: MemberRecord) -> Result<(), PortError> {
@@ -1677,14 +1704,14 @@ impl RegistryStore for MemRegistry {
 
     async fn list_notify_targets(
         &self,
-        service: Option<&ServiceDid>,
+        service: &str,
     ) -> Result<Vec<NotifyRegistration>, PortError> {
         let out = self
             .notify_targets
             .lock()
             .unwrap()
             .iter()
-            .filter(|t| service.is_none_or(|s| &t.service == s))
+            .filter(|t| t.service.as_str() == service)
             .cloned()
             .collect();
         Ok(out)
@@ -2037,6 +2064,257 @@ mod tests {
             assert_eq!(
                 meta.max_numeric_social_rkey(&repo, &tickets).await.unwrap(),
                 12
+            );
+        });
+    }
+
+    #[test]
+    fn mem_repo_meta_stages_snapshots_resolves_staged_indexes_exports_car_and_prunes_public_outbox()
+    {
+        futures::executor::block_on(async {
+            let repo = RepoDid::new("did:plc:repo55555555555555555555").unwrap();
+            let objects = Arc::new(crate::MemObjectStore::new());
+
+            // Without attached ObjectStore, staging returns Unsupported.
+            let unattached = MemRepoMetaStore::with_repo(repo.clone(), "main");
+            assert!(matches!(
+                unattached.stage_git_snapshot(&repo, "snap/1.json").await,
+                Err(PortError::Unsupported(_))
+            ));
+
+            let meta = MemRepoMetaStore::with_repo(repo.clone(), "main")
+                .with_objects(Arc::clone(&objects) as Arc<dyn ObjectStore>);
+
+            // Staged commit_push resolves NDJSON index from ObjectStore.
+            let blob_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, b"hello");
+            let commit_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, b"c1");
+            let loc = PackLocation {
+                oid: blob_oid,
+                kind: ObjectKind::Blob,
+                pack_id: "p-staged".into(),
+                pack_offset: 12,
+                compressed_len: 10,
+                uncompressed_len: 5,
+                delta_base: None,
+            };
+            let crow = CommitRow {
+                oid: commit_oid,
+                tree_oid: ObjectFormat::Sha1.empty_tree(),
+                parents: Vec::new(),
+                author_time: 100,
+                committer_time: 100,
+                author_line: "alice <a@example.com>".into(),
+                summary: "init".into(),
+            };
+            let idx_key = prusik_ports::staged_index_key(&repo, "p-staged");
+            let ndjson = prusik_ports::encode_staged_pack_index_ndjson(
+                std::slice::from_ref(&loc),
+                std::slice::from_ref(&crow),
+            )
+            .unwrap();
+            objects.insert(&idx_key, ndjson);
+
+            let rev = Tid::from_parts(1_700_000_000_000_000, 1).unwrap();
+            let commit_bytes = Bytes::from(
+                prusik_atrepo::encode(&prusik_atrepo::Ipld::String("commit".into())).unwrap(),
+            );
+            let commit_cid = RecordCid::new(prusik_types::dag_cbor_cid(&commit_bytes)).unwrap();
+            let ticket_col = RecordCollection::new("org.tangled.track.ticket").unwrap();
+            let ticket_body = prusik_types::RecordBody::from_cbor(&"t1").unwrap();
+            let ticket_cid = ticket_body.cid();
+
+            meta.commit_push(
+                &repo,
+                PushCommitTx {
+                    ref_updates: vec![prusik_ports::RefUpdate {
+                        name: RefName::new("refs/heads/main").unwrap(),
+                        transition: RefTransition::Create { new: commit_oid },
+                    }],
+                    new_default_branch: None,
+                    pack: Some(PushPack {
+                        meta: PackMeta {
+                            pack_id: "p-staged".into(),
+                            level: 0,
+                            byte_size: 64,
+                            object_count: 1,
+                            inline_bytes: None,
+                            state: PackState::Active,
+                            created_at_secs: 100,
+                        },
+                        index: PackIndex::Staged { index_key: idx_key },
+                    }),
+                    record_writes: vec![RecordWrite {
+                        collection: ticket_col.clone(),
+                        rkey: RecordRkey::new("1").unwrap(),
+                        swap: SwapCondition::MustNotExist,
+                        kind: RecordWriteKind::Put {
+                            cid: ticket_cid,
+                            body: Bytes::from(ticket_body.into_bytes()),
+                        },
+                        social: None,
+                        version: None,
+                    }],
+                    at_commit: Some(SignedAtCommit {
+                        head: prusik_ports::CommitHead {
+                            cid: commit_cid,
+                            rev,
+                            data_cid: commit_cid,
+                        },
+                        commit_bytes,
+                    }),
+                    outbox: Some(OutboxEntry {
+                        repo_did: repo.clone(),
+                        rev,
+                        visibility: Visibility::Public,
+                        frame: Bytes::from_static(b"pub"),
+                        delivered: false,
+                        attempts: 0,
+                        next_retry_at_secs: 100,
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(
+                meta.lookup_objects(&repo, &[blob_oid], 0).await.unwrap(),
+                vec![loc]
+            );
+            assert_eq!(
+                meta.get_commit(&repo, commit_oid).await.unwrap(),
+                Some(crow)
+            );
+
+            // export_car returns a valid CAR v1 archive containing commit +
+            // record.
+            let car = meta.export_car(&repo, None).await.unwrap().unwrap();
+            let decoded = prusik_atrepo::decode_car(&car).unwrap();
+            assert_eq!(decoded.roots, vec![commit_cid.cid()]);
+            assert!(decoded.blocks.iter().any(|(c, _)| *c == ticket_cid.cid()));
+
+            // stage_git_snapshot writes JSON RepoGitSnapshot into ObjectStore.
+            meta.stage_git_snapshot(&repo, "snapshots/r5.json")
+                .await
+                .unwrap();
+            let snap_bytes = objects.get("snapshots/r5.json").await.unwrap().unwrap();
+            let snap: RepoGitSnapshot = serde_json::from_slice(&snap_bytes).unwrap();
+            assert_eq!(snap.packs.len(), 1);
+            assert_eq!(snap.objects.len(), 1);
+            assert_eq!(snap.commits.len(), 1);
+
+            // Staged apply_compaction resolves CompactionIndex::Staged and
+            // retires old pack.
+            let l1_loc = PackLocation {
+                oid: blob_oid,
+                kind: ObjectKind::Blob,
+                pack_id: "l1-staged".into(),
+                pack_offset: 12,
+                compressed_len: 10,
+                uncompressed_len: 5,
+                delta_base: None,
+            };
+            let l1_idx_key = prusik_ports::staged_index_key(&repo, "l1-staged");
+            let l1_ndjson =
+                prusik_ports::encode_staged_pack_index_ndjson(std::slice::from_ref(&l1_loc), &[])
+                    .unwrap();
+            objects.insert(&l1_idx_key, l1_ndjson);
+
+            meta.apply_compaction(
+                &repo,
+                CompactionSwapTx {
+                    new_pack: PackMeta {
+                        pack_id: "l1-staged".into(),
+                        level: 1,
+                        byte_size: 48,
+                        object_count: 1,
+                        inline_bytes: None,
+                        state: PackState::Active,
+                        created_at_secs: 200,
+                    },
+                    objects: CompactionIndex::Staged {
+                        index_key: l1_idx_key,
+                    },
+                    retire_pack_ids: vec!["p-staged".into()],
+                    retiring_at: UnixSeconds::new(1_100),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                meta.lookup_objects(&repo, &[blob_oid], 0).await.unwrap(),
+                vec![l1_loc]
+            );
+
+            // mark_outbox_delivered physically removes matching Public entry
+            // while keeping Private.
+            meta.with_repo_state_mut(&repo, |s| {
+                s.outbox.push(OutboxEntry {
+                    repo_did: repo.clone(),
+                    rev,
+                    visibility: Visibility::Private,
+                    frame: Bytes::from_static(b"priv"),
+                    delivered: false,
+                    attempts: 0,
+                    next_retry_at_secs: 100,
+                });
+            });
+            meta.mark_outbox_delivered(&repo, &rev).await.unwrap();
+            let remaining = meta.with_repo_state(&repo, |s| s.outbox.clone()).unwrap();
+            assert_eq!(remaining.len(), 1);
+            assert_eq!(remaining[0].visibility, Visibility::Private);
+        });
+    }
+
+    #[test]
+    fn mem_registry_invite_redeem_and_notify_targets_filter_by_service_str() {
+        futures::executor::block_on(async {
+            let reg = MemRegistry::new();
+            let admin = AccountDid::new("did:plc:admin1111111111111111111").unwrap();
+            let bob = AccountDid::new("did:plc:bob111111111111111111111").unwrap();
+            let now = UnixSeconds::new(1_700_000_000);
+
+            reg.create_invite_code(InviteCodeRecord {
+                code: "INV-1".into(),
+                created_by: admin,
+                created_at: now,
+                expires_at: None,
+                max_uses: 1,
+                uses: 0,
+                revoked: false,
+            })
+            .await
+            .unwrap();
+            reg.redeem_invite_code("INV-1", &bob, now).await.unwrap();
+            assert!(reg.is_member(&bob).await.unwrap());
+            assert!(reg.redeem_invite_code("INV-1", &bob, now).await.is_err());
+
+            let svc1 = ServiceDid::new("did:web:idx1.example.com").unwrap();
+            let svc2 = ServiceDid::new("did:web:idx2.example.com").unwrap();
+            reg.register_notify(NotifyRegistration {
+                service: svc1.clone(),
+                endpoint: "https://idx1.example.com/notify".into(),
+                token_hash: None,
+                registered_at: now,
+            })
+            .await
+            .unwrap();
+            reg.register_notify(NotifyRegistration {
+                service: svc2,
+                endpoint: "https://idx2.example.com/notify".into(),
+                token_hash: None,
+                registered_at: now,
+            })
+            .await
+            .unwrap();
+
+            let targets = reg.list_notify_targets(svc1.as_str()).await.unwrap();
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets[0].service, svc1);
+            assert!(
+                reg.list_notify_targets("did:web:missing.example.com")
+                    .await
+                    .unwrap()
+                    .is_empty()
             );
         });
     }

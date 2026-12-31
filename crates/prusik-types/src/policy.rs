@@ -16,14 +16,6 @@ pub enum Visibility {
 }
 
 impl Visibility {
-    pub const fn is_public(self) -> bool {
-        matches!(self, Self::Public)
-    }
-
-    pub const fn is_private(self) -> bool {
-        matches!(self, Self::Private)
-    }
-
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Public => "public",
@@ -74,9 +66,8 @@ impl ContributionPolicy {
         match (self, role) {
             (_, RepoRole::Owner | RepoRole::Collaborator)
             | (Self::Anyone, _)
-            | (Self::Members, RepoRole::Member | RepoRole::KnotAdmin { is_member: true }) => true,
-            (Self::Members, RepoRole::KnotAdmin { is_member: false } | RepoRole::Stranger)
-            | (Self::Collaborators, _) => false,
+            | (Self::Members, RepoRole::Member | RepoRole::KnotAdmin) => true,
+            (Self::Members, RepoRole::Stranger) | (Self::Collaborators, _) => false,
         }
     }
 
@@ -114,9 +105,7 @@ impl FromStr for ContributionPolicy {
 pub enum RepoRole {
     Owner,
     Collaborator,
-    KnotAdmin {
-        is_member: bool,
-    },
+    KnotAdmin,
     Member,
     #[default]
     Stranger,
@@ -128,10 +117,7 @@ impl RepoRole {
     }
 
     pub const fn can_moderate(self) -> bool {
-        matches!(
-            self,
-            Self::Owner | Self::Collaborator | Self::KnotAdmin { .. }
-        )
+        matches!(self, Self::Owner | Self::Collaborator | Self::KnotAdmin)
     }
 }
 
@@ -282,27 +268,22 @@ impl FromStr for ImportStatusKind {
 }
 
 /// State machine phase for a Tangled foster-knot repository handover.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HandoverPhase {
-    #[default]
-    None,
     Pending,
     Acked,
     Completed,
     Cancelled,
-    Quarantined,
 }
 
 impl HandoverPhase {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::None => "none",
             Self::Pending => "pending",
             Self::Acked => "acked",
             Self::Completed => "completed",
             Self::Cancelled => "cancelled",
-            Self::Quarantined => "quarantined",
         }
     }
 
@@ -322,12 +303,10 @@ impl FromStr for HandoverPhase {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "none" => Ok(Self::None),
             "pending" => Ok(Self::Pending),
             "acked" => Ok(Self::Acked),
             "completed" => Ok(Self::Completed),
             "cancelled" => Ok(Self::Cancelled),
-            "quarantined" => Ok(Self::Quarantined),
             _ => Err(ParseError::invalid("handover phase", s)),
         }
     }
@@ -378,14 +357,6 @@ impl StorageUsage {
             .saturating_add(self.lfs_bytes)
             .saturating_add(self.blob_bytes)
     }
-
-    pub const fn saturating_add(self, other: Self) -> Self {
-        Self {
-            pack_bytes: self.pack_bytes.saturating_add(other.pack_bytes),
-            lfs_bytes: self.lfs_bytes.saturating_add(other.lfs_bytes),
-            blob_bytes: self.blob_bytes.saturating_add(other.blob_bytes),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -393,27 +364,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn contribution_policy_respects_knot_admin_membership() {
-        let admin_member = RepoRole::KnotAdmin { is_member: true };
-        let admin_outsider = RepoRole::KnotAdmin { is_member: false };
+    fn contribution_policy_respects_knot_admin_privileges() {
+        assert!(RepoRole::KnotAdmin.can_moderate());
+        assert!(!RepoRole::KnotAdmin.can_push());
 
-        assert!(admin_member.can_moderate());
-        assert!(admin_outsider.can_moderate());
-        assert!(!admin_member.can_push());
-        assert!(!admin_outsider.can_push());
-
-        assert!(ContributionPolicy::Members.allows(admin_member));
-        assert!(!ContributionPolicy::Members.allows(admin_outsider));
+        assert!(ContributionPolicy::Members.allows(RepoRole::KnotAdmin));
         assert!(ContributionPolicy::Members.allows(RepoRole::Member));
         assert!(ContributionPolicy::Members.allows(RepoRole::Owner));
         assert!(ContributionPolicy::Members.allows(RepoRole::Collaborator));
         assert!(!ContributionPolicy::Members.allows(RepoRole::Stranger));
 
-        assert!(ContributionPolicy::Anyone.allows(admin_outsider));
+        assert!(ContributionPolicy::Anyone.allows(RepoRole::KnotAdmin));
         assert!(ContributionPolicy::Anyone.allows(RepoRole::Stranger));
 
-        assert!(!ContributionPolicy::Collaborators.allows(admin_member));
+        assert!(!ContributionPolicy::Collaborators.allows(RepoRole::KnotAdmin));
         assert!(ContributionPolicy::Collaborators.allows(RepoRole::Owner));
         assert!(ContributionPolicy::Collaborators.allows(RepoRole::Collaborator));
+    }
+
+    #[test]
+    fn handover_phase_round_trips_and_rejects_removed_variants() {
+        for (phase, raw, active) in [
+            (HandoverPhase::Pending, "pending", true),
+            (HandoverPhase::Acked, "acked", true),
+            (HandoverPhase::Completed, "completed", false),
+            (HandoverPhase::Cancelled, "cancelled", false),
+        ] {
+            assert_eq!(phase.as_str(), raw);
+            assert_eq!(phase.to_string(), raw);
+            assert_eq!(phase.is_active(), active);
+            assert_eq!(raw.parse::<HandoverPhase>().unwrap(), phase);
+            let encoded = serde_json::to_string(&phase).unwrap();
+            assert_eq!(encoded, format!("\"{raw}\""));
+            assert_eq!(
+                serde_json::from_str::<HandoverPhase>(&encoded).unwrap(),
+                phase
+            );
+        }
+
+        for removed in ["none", "quarantined"] {
+            assert!(removed.parse::<HandoverPhase>().is_err());
+            assert!(serde_json::from_str::<HandoverPhase>(&format!("\"{removed}\"")).is_err());
+        }
     }
 }

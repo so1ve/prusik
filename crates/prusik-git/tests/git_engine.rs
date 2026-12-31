@@ -18,9 +18,9 @@ use prusik_git::{
     format_v1_upload_pack_acks_only, format_v1_upload_pack_response, format_v2_error,
     format_v2_fetch_acks_only, format_v2_fetch_response, gunzip_bounded, inflate_bounded,
     ingest_pack, is_protocol_v2, pack_object_key, parse_hex_len, parse_pkt_lines,
-    parse_receive_pack_request, parse_sideband, parse_upload_pack_request, push_hex_len,
-    should_compact, verify_connectivity, write_band_chunks, write_data, write_delim, write_flush,
-    write_str,
+    parse_receive_pack_request, parse_sideband, parse_tag_target, parse_tree_entries,
+    parse_upload_pack_request, push_hex_len, should_compact, verify_connectivity,
+    write_band_chunks, write_data, write_delim, write_flush, write_str,
 };
 use prusik_ports::{
     GitMetaReader, GitObjectReader, HttpResponse, ObjectStore, PackLocation, PackMeta, PackState,
@@ -2844,11 +2844,29 @@ fn compaction_handles_zero_refs_and_rejects_pack_id_collision_sha256() {
 
         let policy = CompactionPolicy::default();
         let now = UnixSeconds::new(1_700_000_300);
-        let swap_tx = compacted.into_swap_tx(now, &policy, 64 * 1024);
+        let retiring_at = now.saturating_add_secs(policy.retire_grace_secs);
+        let plan = compacted.clone().into_plan(now, 64 * 1024);
+        assert_eq!(plan.new_pack.level, 1);
+        assert!(plan.new_pack.inline_bytes.is_some());
+        assert_eq!(plan.retire_pack_ids, vec!["l0-only"]);
+        assert_eq!(
+            plan.objects,
+            prusik_ports::CompactionIndex::Inline {
+                objects: Vec::new()
+            }
+        );
+
+        let swap_tx = compacted.into_swap_tx(now, retiring_at, 64 * 1024);
         assert_eq!(swap_tx.new_pack.level, 1);
         assert!(swap_tx.new_pack.inline_bytes.is_some());
         assert_eq!(swap_tx.retire_pack_ids, vec!["l0-only"]);
         assert_eq!(swap_tx.retiring_at, UnixSeconds::new(1_700_001_200));
+        assert_eq!(
+            swap_tx.objects,
+            prusik_ports::CompactionIndex::Inline {
+                objects: Vec::new()
+            }
+        );
     });
 }
 
@@ -3541,4 +3559,58 @@ fn delta_parser_rejects_truncated_malformed_and_expansion_bomb_streams() {
             limit: 32_768
         }))
     ));
+}
+
+#[test]
+fn parse_tag_target_and_parse_tree_entries_handle_sha1_sha256_and_special_modes() {
+    for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+        let other_format = match format {
+            ObjectFormat::Sha1 => ObjectFormat::Sha256,
+            ObjectFormat::Sha256 => ObjectFormat::Sha1,
+        };
+        let blob_oid = compute_object_oid(format, ObjectKind::Blob, b"hello");
+        let exec_oid = compute_object_oid(format, ObjectKind::Blob, b"#!/bin/sh");
+        let link_oid = compute_object_oid(format, ObjectKind::Blob, b"README.md");
+        let sub_oid = compute_object_oid(format, ObjectKind::Commit, b"sub");
+        let tree_oid = compute_object_oid(format, ObjectKind::Tree, b"");
+
+        let tag_bytes = make_tag(blob_oid, ObjectKind::Blob, "v1", "msg\n");
+        assert_eq!(parse_tag_target(&tag_bytes, format), Some(blob_oid));
+        assert_eq!(parse_tag_target(&tag_bytes, other_format), None);
+        assert_eq!(parse_tag_target(b"not a tag", format), None);
+
+        let tree_bytes = make_tree(&[
+            ("100644", "file.txt", blob_oid),
+            ("100755", "run.sh", exec_oid),
+            ("120000", "sym", link_oid),
+            ("40000", "dir", tree_oid),
+            ("160000", "submod", sub_oid),
+        ]);
+        let entries = parse_tree_entries(&tree_bytes, format).unwrap();
+        assert_eq!(entries.len(), 5);
+
+        let by_name = |name: &[u8]| entries.iter().find(|e| e.name == name).copied().unwrap();
+        let file = by_name(b"file.txt");
+        assert_eq!(file.oid, blob_oid);
+        assert!(file.is_blob && !file.is_tree);
+
+        let exec = by_name(b"run.sh");
+        assert_eq!(exec.oid, exec_oid);
+        assert!(exec.is_blob && !exec.is_tree);
+
+        let sym = by_name(b"sym");
+        assert_eq!(sym.oid, link_oid);
+        assert!(sym.is_blob && !sym.is_tree);
+
+        let dir = by_name(b"dir");
+        assert_eq!(dir.oid, tree_oid);
+        assert!(dir.is_tree && !dir.is_blob);
+
+        let sub = by_name(b"submod");
+        assert_eq!(sub.oid, sub_oid);
+        assert!(!sub.is_tree && !sub.is_blob);
+
+        // Truncated tree bytes fail cleanly.
+        assert!(parse_tree_entries(&tree_bytes[..tree_bytes.len() - 1], format).is_err());
+    }
 }

@@ -99,19 +99,73 @@ pub struct CommitHead {
     pub data_cid: RecordCid,
 }
 
+/// Pack object and commit index carried either inline or spilled out-of-band
+/// to shared object storage as NDJSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PackIndex {
+    Inline {
+        #[serde(default)]
+        objects: Vec<PackLocation>,
+        #[serde(default)]
+        commits: Vec<CommitRow>,
+    },
+    Staged {
+        index_key: String,
+    },
+}
+
+/// Self-contained packfile metadata and object/commit index committed as part
+/// of a Git push transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushPack {
+    pub meta: PackMeta,
+    pub index: PackIndex,
+}
+
+/// Compacted pack object index carried either inline or spilled out-of-band to
+/// shared object storage as NDJSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CompactionIndex {
+    Inline {
+        #[serde(default)]
+        objects: Vec<PackLocation>,
+    },
+    Staged {
+        index_key: String,
+    },
+}
+
+/// Stateless LSM packfile compaction plan produced before the authoritative
+/// metadata store assigns a retirement deadline and commits the swap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionPlan {
+    pub new_pack: PackMeta,
+    pub objects: CompactionIndex,
+    pub retire_pack_ids: Vec<String>,
+}
+
+impl CompactionPlan {
+    pub fn into_swap_tx(self, retiring_at: UnixSeconds) -> CompactionSwapTx {
+        CompactionSwapTx {
+            new_pack: self.new_pack,
+            objects: self.objects,
+            retire_pack_ids: self.retire_pack_ids,
+            retiring_at,
+        }
+    }
+}
+
 /// Atomic LSM packfile compaction swap: installs a consolidated L1 pack,
 /// re-indexes surviving object locations, and marks superseded L0 packs as
 /// [`PackState::Retiring`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionSwapTx {
     pub new_pack: PackMeta,
-    pub new_objects: Vec<PackLocation>,
+    pub objects: CompactionIndex,
     pub retire_pack_ids: Vec<String>,
     pub retiring_at: UnixSeconds,
-    /// Optional object-store key containing NDJSON-encoded object index rows
-    /// when `new_objects` was spilled out-of-band to shared object storage.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub index_key: Option<String>,
 }
 
 /// Read-only Git metadata index port consumed by pack readers, read engines,

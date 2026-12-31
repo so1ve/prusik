@@ -54,18 +54,19 @@ pub type ByteStream =
     Pin<Box<dyn futures::Stream<Item = Result<Bytes, error::PortError>> + 'static>>;
 
 pub use compute::{
-    CompactionRequest, CompactionSummary, ComputeOffload, HeavyIngestRequest, LocalForkRequest,
-    OffloadedReceivePackResult, PreparedPackSummary, ReceivePackCaps, RejectedRefCommand,
-    RemoteSyncAuth, RemoteSyncRequest, RemoteSyncSummary, RepoGitSnapshot, ReportStatusMode,
-    STAGED_INDEX_SPILL_THRESHOLD, SideBandMode, decode_staged_pack_index_ndjson,
-    encode_staged_pack_index_ndjson, staged_index_key,
+    ArchiveComputeRequest, ArchiveWireMode, CompactionRequest, CompactionSummary, ComputeOffload,
+    LocalForkRequest, OffloadedCompactionResult, OffloadedReceivePackResult, PreparedPackSummary,
+    ReceivePackCaps, RejectedRefCommand, RemoteSyncAuth, RemoteSyncRequest, RemoteSyncSummary,
+    RepoGitSnapshot, ReportStatusMode, STAGED_INDEX_SPILL_THRESHOLD, SideBandMode,
+    decode_staged_pack_index_ndjson, encode_staged_pack_index_ndjson, staged_index_key,
 };
 pub use error::PortError;
 pub use firehose::{FirehoseFrame, FirehoseHub, FirehoseReplay};
 pub use git_meta::{
-    CommitGraphPage, CommitGraphQuery, CommitHead, CommitRow, CompactionSwapTx, GitMetaReader,
-    GitObjectReader, ObjectData, ObjectHeader, PackLocation, PackMeta, PackState, RefSnapshot,
-    RefUpdate, paginate_commits, walk_commit_graph_from_tip,
+    CommitGraphPage, CommitGraphQuery, CommitHead, CommitRow, CompactionIndex, CompactionPlan,
+    CompactionSwapTx, GitMetaReader, GitObjectReader, ObjectData, ObjectHeader, PackIndex,
+    PackLocation, PackMeta, PackState, PushPack, RefSnapshot, RefUpdate, paginate_commits,
+    walk_commit_graph_from_tip,
 };
 pub use object_store::{
     ListPage, ObjectMeta, ObjectStore, PresignMethod, PresignRequest, PresignedUrl, PutOptions,
@@ -78,10 +79,10 @@ pub use registry::{
 pub use repo_meta::{
     BlobListPage, HandoverRecord, HistoricalRecordBlock, HostedRepo, ImportState,
     ListRecordVersionsQuery, ListRecordsQuery, OutboxEntry, PrivateOp, PrivateOpsPage,
-    PushCommitResult, PushCommitTx, RecordCidEntry, RecordCommitResult, RecordCommitTx,
-    RecordVersionEntry, RecordVersionWrite, RecordVersionsPage, RecordWrite, RecordWriteKind,
-    RepoMetaStore, RepoPatch, SignedAtCommit, SocialIndexEntry, SocialRecordMeta, SocialStanding,
-    SpaceLease, StoredBlobMeta, StoredLfsObject, StoredRecord, SwapCondition,
+    PushCommitTx, RecordCidEntry, RecordCommitTx, RecordVersionEntry, RecordVersionWrite,
+    RecordVersionsPage, RecordWrite, RecordWriteKind, RepoMetaStore, RepoPatch, SignedAtCommit,
+    SocialIndexEntry, SocialRecordMeta, SocialStanding, SpaceLease, StoredBlobMeta,
+    StoredLfsObject, StoredRecord, SwapCondition,
 };
 pub use runtime::{
     Clock, Entropy, HttpClient, HttpRequest, HttpResponse, NotifyRetryJob, NotifyRetryQueue, Signer,

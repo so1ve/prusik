@@ -98,7 +98,7 @@ pub use blobs::{
     validate_blob_mime, validate_upload_blob, verify_blob_admission,
 };
 pub use engine::{
-    PreparedRecordWrite, RecordWritePlan, WriteRecordInput, is_ancestor_in_meta,
+    PreparedRecordWrite, RecordWritePlan, SocialActor, WriteRecordInput, is_ancestor_in_meta,
     plan_create_record, plan_delete_record, plan_put_record, plan_submit_patch,
 };
 pub use patch::{

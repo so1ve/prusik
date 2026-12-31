@@ -2,11 +2,11 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use bytes::Bytes;
-use prusik_types::{BranchName, ObjectFormat, ObjectKind, Oid, RefName, RepoDid};
+use prusik_types::{BranchName, ObjectFormat, ObjectKind, Oid, RefName, RepoDid, Visibility};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CommitRow, CompactionSwapTx, MaybeSend, PackLocation, PackMeta, PortError, RefUpdate,
+    CommitRow, CompactionPlan, MaybeSend, PackIndex, PackLocation, PackMeta, PortError, RefUpdate,
     portable_async_trait,
 };
 
@@ -268,25 +268,6 @@ pub struct RepoGitSnapshot {
     pub commits: Vec<CommitRow>,
 }
 
-/// Offloaded heavy packfile ingestion request (e.g., packs exceeding Worker
-/// isolate memory), executable by Cloudflare Containers or external HTTP
-/// compute workers (Cloud Run / AWS Lambda).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HeavyIngestRequest {
-    pub repo_did: RepoDid,
-    pub object_format: ObjectFormat,
-    /// Optional object-store staging key containing the raw incoming packfile.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub staging_key: Option<String>,
-    /// Ref compare-and-swap commands accompanying this push.
-    #[serde(default)]
-    pub ref_commands: Vec<RefUpdate>,
-    /// Optional object-store key containing a JSON-encoded
-    /// [`RepoGitSnapshot`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snapshot_key: Option<String>,
-}
-
 /// Summary returned after an offloaded pack ingest writes a self-contained
 /// packfile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,20 +275,7 @@ pub struct PreparedPackSummary {
     pub pack_id: String,
     pub byte_size: u64,
     pub object_count: u64,
-    /// Object-store key where the self-contained packfile was persisted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pack_key: Option<String>,
-    /// Indexed object locations inside the persisted packfile.
-    #[serde(default)]
-    pub objects: Vec<PackLocation>,
-    /// Indexed commit-graph rows parsed from commits in the packfile.
-    #[serde(default)]
-    pub commits: Vec<CommitRow>,
-    /// Optional object-store key containing NDJSON-encoded object and commit
-    /// index rows when the pack index exceeded [`STAGED_INDEX_SPILL_THRESHOLD`]
-    /// and was spilled out-of-band to shared object storage.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub index_key: Option<String>,
+    pub index: PackIndex,
 }
 
 /// Negotiated `report-status` capability mode in `git-receive-pack`.
@@ -376,15 +344,13 @@ pub struct OffloadedReceivePackResult {
     pub unpack_error: Option<String>,
 }
 
-/// Request dispatched to a compute worker/container for LSM packfile
+/// Request dispatched to a stateless compute worker/container for LSM packfile
 /// compaction and reachability GC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionRequest {
     pub repo_did: RepoDid,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub object_format: Option<ObjectFormat>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snapshot_key: Option<String>,
+    pub object_format: ObjectFormat,
+    pub snapshot_key: String,
 }
 
 /// Summary returned after LSM packfile compaction and reachability GC.
@@ -394,7 +360,6 @@ pub struct CompactionSummary {
     /// was skipped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_pack_id: Option<String>,
-    pub packs_merged: usize,
     pub packs_retired: usize,
     pub objects_kept: u64,
     #[serde(default)]
@@ -404,11 +369,48 @@ pub struct CompactionSummary {
     /// window.
     #[serde(default)]
     pub bytes_reclaimed: u64,
-    /// Atomic compaction swap returned when compaction ran statelessly against
-    /// a supplied [`RepoGitSnapshot`], allowing the authoritative metadata
-    /// store (`RepoDO` / primary knot) to commit the swap transactionally.
+}
+
+/// Result returned by an offloaded stateless compaction worker, pairing
+/// human-readable metrics with an optional [`CompactionPlan`] for the
+/// authoritative metadata store to commit.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OffloadedCompactionResult {
+    pub summary: CompactionSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub swap_tx: Option<CompactionSwapTx>,
+    pub plan: Option<CompactionPlan>,
+}
+
+/// Wire framing mode for an offloaded archive compute request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ArchiveWireMode {
+    GitUploadArchive,
+    Xrpc {
+        visibility: Visibility,
+        service_url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        if_none_match: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        if_range: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range: Option<String>,
+    },
+}
+
+/// Request dispatched to a stateless compute worker/container to build and
+/// stream a Git archive over either `git-upload-archive` or XRPC
+/// `org.tangled.git.getArchive`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveComputeRequest {
+    pub repo_did: RepoDid,
+    pub object_format: ObjectFormat,
+    pub snapshot_key: String,
+    pub refspec: String,
+    pub prefix: String,
+    pub format: String,
+    #[serde(flatten)]
+    pub wire: ArchiveWireMode,
 }
 
 /// Optional HTTP authentication credentials for a remote Git fetch during fork
@@ -451,8 +453,6 @@ pub struct RemoteSyncRequest {
     pub object_format: Option<ObjectFormat>,
     #[serde(default)]
     pub auth: RemoteSyncAuth,
-    #[serde(default)]
-    pub ref_prefixes: Vec<String>,
 }
 
 /// Offloaded local repository fork request: builds a self-contained packfile
@@ -484,12 +484,10 @@ pub struct RemoteSyncSummary {
 /// execution).
 #[portable_async_trait]
 pub trait ComputeOffload: MaybeSend + 'static {
-    async fn ingest_heavy_pack(
+    async fn run_compaction(
         &self,
-        req: HeavyIngestRequest,
-    ) -> Result<PreparedPackSummary, PortError>;
-
-    async fn run_compaction(&self, req: CompactionRequest) -> Result<CompactionSummary, PortError>;
+        req: CompactionRequest,
+    ) -> Result<OffloadedCompactionResult, PortError>;
 
     /// Offloads a remote Git smart-HTTP fetch and pack indexing job for fork or
     /// import workflows.
@@ -790,32 +788,133 @@ mod tests {
     }
 
     #[test]
-    fn prepared_pack_summary_index_key_serde_omits_none_and_defaults() {
-        let base = PreparedPackSummary {
+    fn prepared_pack_summary_pack_index_serde_round_trips() {
+        let inline = PreparedPackSummary {
             pack_id: "p1".into(),
             byte_size: 42,
             object_count: 3,
-            pack_key: Some("packs/repo/p1.pack".into()),
-            objects: Vec::new(),
-            commits: Vec::new(),
-            index_key: None,
+            index: PackIndex::Inline {
+                objects: Vec::new(),
+                commits: Vec::new(),
+            },
         };
-        let without_key = serde_json::to_value(&base).unwrap();
-        assert!(without_key.get("index_key").is_none());
+        let inline_json = serde_json::to_value(&inline).unwrap();
+        assert_eq!(inline_json["index"]["kind"], "inline");
         assert_eq!(
-            serde_json::from_value::<PreparedPackSummary>(without_key).unwrap(),
-            base
+            serde_json::from_value::<PreparedPackSummary>(inline_json).unwrap(),
+            inline
         );
 
         let spilled = PreparedPackSummary {
-            index_key: Some("staging/indexes/did:plc:r/p1.ndjson".into()),
-            ..base
+            pack_id: "p1".into(),
+            byte_size: 42,
+            object_count: 3,
+            index: PackIndex::Staged {
+                index_key: "staging/indexes/did:plc:r/p1.ndjson".into(),
+            },
         };
-        let with_key = serde_json::to_value(&spilled).unwrap();
-        assert_eq!(with_key["index_key"], "staging/indexes/did:plc:r/p1.ndjson");
+        let spilled_json = serde_json::to_value(&spilled).unwrap();
+        assert_eq!(spilled_json["index"]["kind"], "staged");
         assert_eq!(
-            serde_json::from_value::<PreparedPackSummary>(with_key).unwrap(),
+            spilled_json["index"]["index_key"],
+            "staging/indexes/did:plc:r/p1.ndjson"
+        );
+        assert_eq!(
+            serde_json::from_value::<PreparedPackSummary>(spilled_json).unwrap(),
             spilled
+        );
+    }
+
+    #[test]
+    fn archive_compute_request_and_offloaded_compaction_result_round_trip() {
+        let repo_did = RepoDid::new("did:plc:repo11111111111111111111").unwrap();
+        let git_req = ArchiveComputeRequest {
+            repo_did: repo_did.clone(),
+            object_format: ObjectFormat::Sha1,
+            snapshot_key: "snapshots/a.json".into(),
+            refspec: "HEAD".into(),
+            prefix: "repo/".into(),
+            format: "tar.gz".into(),
+            wire: ArchiveWireMode::GitUploadArchive,
+        };
+        let git_json = serde_json::to_value(&git_req).unwrap();
+        assert_eq!(git_json["mode"], "git_upload_archive");
+        assert_eq!(
+            serde_json::from_value::<ArchiveComputeRequest>(git_json).unwrap(),
+            git_req
+        );
+
+        let xrpc_req = ArchiveComputeRequest {
+            repo_did,
+            object_format: ObjectFormat::Sha256,
+            snapshot_key: "snapshots/b.json".into(),
+            refspec: "main".into(),
+            prefix: "repo-main".into(),
+            format: "zip".into(),
+            wire: ArchiveWireMode::Xrpc {
+                visibility: Visibility::Private,
+                service_url: "https://knot.example.com".into(),
+                if_none_match: Some("\"etag\"".into()),
+                if_range: None,
+                range: Some("bytes=0-10".into()),
+            },
+        };
+        let xrpc_json = serde_json::to_value(&xrpc_req).unwrap();
+        assert_eq!(xrpc_json["mode"], "xrpc");
+        assert_eq!(xrpc_json["visibility"], "private");
+        assert!(xrpc_json.get("if_range").is_none());
+        assert_eq!(
+            serde_json::from_value::<ArchiveComputeRequest>(xrpc_json).unwrap(),
+            xrpc_req
+        );
+
+        let empty_res = OffloadedCompactionResult::default();
+        let empty_json = serde_json::to_value(&empty_res).unwrap();
+        assert!(empty_json.get("plan").is_none());
+        assert_eq!(
+            serde_json::from_value::<OffloadedCompactionResult>(empty_json).unwrap(),
+            empty_res
+        );
+
+        let plan = CompactionPlan {
+            new_pack: PackMeta {
+                pack_id: "l1-1".into(),
+                level: 1,
+                byte_size: 100,
+                object_count: 5,
+                inline_bytes: None,
+                state: crate::PackState::Active,
+                created_at_secs: 10,
+            },
+            objects: crate::CompactionIndex::Staged {
+                index_key: "staging/indexes/did:plc:r/l1-1.ndjson".into(),
+            },
+            retire_pack_ids: vec!["l0-1".into()],
+        };
+        let swap = plan
+            .clone()
+            .into_swap_tx(prusik_types::UnixSeconds::new(910));
+        assert_eq!(swap.new_pack, plan.new_pack);
+        assert_eq!(swap.objects, plan.objects);
+        assert_eq!(swap.retire_pack_ids, plan.retire_pack_ids);
+        assert_eq!(swap.retiring_at, prusik_types::UnixSeconds::new(910));
+
+        let with_plan = OffloadedCompactionResult {
+            summary: CompactionSummary {
+                new_pack_id: Some("l1-1".into()),
+                packs_retired: 1,
+                objects_kept: 5,
+                objects_pruned: 2,
+                bytes_written: 100,
+                bytes_reclaimed: 50,
+            },
+            plan: Some(plan),
+        };
+        let plan_json = serde_json::to_value(&with_plan).unwrap();
+        assert_eq!(plan_json["plan"]["objects"]["kind"], "staged");
+        assert_eq!(
+            serde_json::from_value::<OffloadedCompactionResult>(plan_json).unwrap(),
+            with_plan
         );
     }
 }

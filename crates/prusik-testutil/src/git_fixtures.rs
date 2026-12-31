@@ -135,7 +135,7 @@ pub fn zlib_compress(data: &[u8]) -> Vec<u8> {
 }
 
 /// Encodes a Git packfile entry type+size varint header.
-pub fn encode_pack_entry_header(kind_code: u8, mut size: u64, out: &mut Vec<u8>) {
+fn encode_pack_entry_header(kind_code: u8, mut size: u64, out: &mut Vec<u8>) {
     let mut first = ((kind_code & 0x07) << 4) | ((size & 0x0f) as u8);
     size >>= 4;
     if size != 0 {

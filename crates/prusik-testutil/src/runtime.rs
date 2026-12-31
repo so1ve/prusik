@@ -23,16 +23,9 @@ impl ManualClock {
         (self.now_unix_micros() / 1_000_000) as i64
     }
 
-    pub fn advance_micros(&self, delta: u64) {
-        self.micros.fetch_add(delta, Ordering::SeqCst);
-    }
-
     pub fn advance_secs(&self, secs: u64) {
-        self.advance_micros(secs.saturating_mul(1_000_000));
-    }
-
-    pub fn set_micros(&self, micros: u64) {
-        self.micros.store(micros, Ordering::SeqCst);
+        self.micros
+            .fetch_add(secs.saturating_mul(1_000_000), Ordering::SeqCst);
     }
 }
 
@@ -100,13 +93,7 @@ mod tests {
         clock.advance_secs(5);
         assert_eq!(clock.now_unix_secs(), 6);
         assert_eq!(dyn_clock.now_unix_seconds(), 6);
-
-        clock.advance_micros(500_000);
-        assert_eq!(clock.now_unix_micros(), 7_000_000);
-        assert_eq!(clock.now_unix_secs(), 7);
-
-        clock.set_micros(42_000_000);
-        assert_eq!(clock.now_unix_secs(), 42);
+        assert_eq!(clock.now_unix_micros(), 6_500_000);
     }
 
     #[test]

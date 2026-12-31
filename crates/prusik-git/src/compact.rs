@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 
 use bytes::Bytes;
 use gix_object::tree::EntryKind;
-use prusik_ports::{CommitRow, CompactionSwapTx, PackLocation, PackMeta, PackState};
+use prusik_ports::{
+    CommitRow, CompactionIndex, CompactionPlan, CompactionSwapTx, PackLocation, PackMeta, PackState,
+};
 use prusik_types::{ObjectFormat, ObjectKind, Oid, UnixSeconds};
 use serde::{Deserialize, Serialize};
 
@@ -109,25 +111,30 @@ impl CompactedPack {
         }
     }
 
+    /// Consumes this compacted pack to produce a stateless [`CompactionPlan`]
+    /// carrying inline object locations.
+    pub fn into_plan(self, now: UnixSeconds, inline_threshold_bytes: u64) -> CompactionPlan {
+        let new_pack = self.to_pack_meta(now.get(), inline_threshold_bytes);
+        CompactionPlan {
+            new_pack,
+            objects: CompactionIndex::Inline {
+                objects: self.objects,
+            },
+            retire_pack_ids: self.retire_pack_ids,
+        }
+    }
+
     /// Consumes this plan to produce an atomic [`CompactionSwapTx`] for
     /// [`prusik_ports::RepoMetaStore::apply_compaction`], scheduling
-    /// `retire_pack_ids` for tombstone removal at `now +
-    /// policy.retire_grace_secs`.
+    /// `retire_pack_ids` for tombstone removal at `retiring_at`.
     pub fn into_swap_tx(
         self,
         now: UnixSeconds,
-        policy: &CompactionPolicy,
+        retiring_at: UnixSeconds,
         inline_threshold_bytes: u64,
     ) -> CompactionSwapTx {
-        let new_pack = self.to_pack_meta(now.get(), inline_threshold_bytes);
-        let retiring_at = now.saturating_add_secs(policy.retire_grace_secs);
-        CompactionSwapTx {
-            new_pack,
-            new_objects: self.objects,
-            retire_pack_ids: self.retire_pack_ids,
-            retiring_at,
-            index_key: None,
-        }
+        self.into_plan(now, inline_threshold_bytes)
+            .into_swap_tx(retiring_at)
     }
 }
 

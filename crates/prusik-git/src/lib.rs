@@ -26,9 +26,9 @@ pub use error::GitError;
 pub use filter::{FetchFilter, NormalizedFilter};
 pub use hash::{PackHasher, try_compute_object_oid};
 pub use pack::{
-    IngestedPack, PACK_MAGIC, PACK_VERSION, RawEntryKind, compress_entry, decode_entry_header,
-    empty_pack, encode_entry_header, extract_commit_row, gunzip_bounded, inflate_bounded,
-    ingest_pack, verify_connectivity,
+    IngestedPack, PACK_MAGIC, PACK_VERSION, ParsedTreeEntry, RawEntryKind, compress_entry,
+    decode_entry_header, empty_pack, encode_entry_header, extract_commit_row, gunzip_bounded,
+    inflate_bounded, ingest_pack, parse_tag_target, parse_tree_entries, verify_connectivity,
 };
 pub use pack_stream::{PackFeedStatus, PackStreamFramer};
 pub use pkt::{
