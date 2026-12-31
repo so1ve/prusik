@@ -5,8 +5,26 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use prusik_ports::PortError;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+/// Standard JSON RPC response envelope returned by `repoRpc`, `registryRpc`,
+/// `firehoseRpc`, and `computeRpc`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RpcEnvelope<T> {
+    Ok(T),
+    Err(PortError),
+}
+
+impl<T> RpcEnvelope<T> {
+    pub fn into_result(self) -> Result<T, PortError> {
+        match self {
+            Self::Ok(val) => Ok(val),
+            Self::Err(err) => Err(err),
+        }
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]

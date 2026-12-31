@@ -1,5 +1,5 @@
 //! Generic HTTP conditional request and single byte-range precondition helpers
-//! (RFC 9110 `If-None-Match`, `If-Range`, and `Range: bytes=...`).
+//! (RFC 9110 `If-Match`, `If-None-Match`, `If-Range`, and `Range: bytes=...`).
 
 use std::ops::Range;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -18,12 +18,73 @@ pub enum RangeError {
     Unsatisfiable { total_size: u64 },
 }
 
+fn is_strong_etag(tag: &str) -> bool {
+    tag.len() >= 2
+        && tag.starts_with('"')
+        && tag.ends_with('"')
+        && !tag[1..tag.len() - 1].contains('"')
+}
+
+fn split_entity_tags(value: &str) -> Vec<&str> {
+    let mut tags = Vec::new();
+    let mut in_quotes = false;
+    let mut start = 0usize;
+    for (idx, b) in value.bytes().enumerate() {
+        match b {
+            b'"' => in_quotes = !in_quotes,
+            b',' if !in_quotes => {
+                let part = value[start..idx].trim();
+                if !part.is_empty() {
+                    tags.push(part);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = value[start..].trim();
+    if !tail.is_empty() {
+        tags.push(tail);
+    }
+    tags
+}
+
+/// Evaluates RFC 9110 §13.1.1 strong `If-Match` preconditions against
+/// `current_etag`.
+///
+/// Returns `false` when no `If-Match` header is present, when `*` is listed,
+/// or when `current_etag` is strong and byte-equal to any strong entity-tag in
+/// `If-Match`. Otherwise returns `true` (`412 Precondition Failed`).
+pub fn if_match_fails(headers: &HeaderMap, current_etag: &str) -> bool {
+    let mut values = headers.get_all(header::IF_MATCH).iter().peekable();
+    if values.peek().is_none() {
+        return false;
+    }
+    let current_is_strong = is_strong_etag(current_etag);
+    for val in values {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        for candidate in split_entity_tags(raw) {
+            if candidate == "*" {
+                return false;
+            }
+            if current_is_strong && is_strong_etag(candidate) && candidate == current_etag {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Evaluates a single `If-None-Match` header value against a quoted strong
 /// `etag` using weak comparison (`*`, exact quoted match, or `W/` weak tag).
 pub fn etag_matches_value(if_none_match: &str, etag: &str) -> bool {
-    if_none_match.split(',').map(str::trim).any(|candidate| {
-        candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == etag
-    })
+    split_entity_tags(if_none_match)
+        .into_iter()
+        .any(|candidate| {
+            candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == etag
+        })
 }
 
 /// Evaluates all HTTP `If-None-Match` header values in `headers` against a
@@ -147,6 +208,7 @@ mod tests {
         assert!(etag_matches_value("W/\"abc123\"", etag));
         assert!(etag_matches_value("*", etag));
         assert!(etag_matches_value("\"other\", W/\"abc123\"", etag));
+        assert!(etag_matches_value("\"a,b\", \"c\"", "\"a,b\""));
         assert!(!etag_matches_value("\"other\"", etag));
 
         let mut headers = HeaderMap::new();
@@ -157,6 +219,37 @@ mod tests {
             HeaderValue::from_static("W/\"abc123\""),
         );
         assert!(etag_matches(&headers, etag));
+    }
+
+    #[test]
+    fn if_match_enforces_strong_comparison_wildcard_and_quoted_commas() {
+        assert!(!if_match_fails(&HeaderMap::new(), "\"abc\""));
+
+        let mut wildcard = HeaderMap::new();
+        wildcard.insert(header::IF_MATCH, HeaderValue::from_static("*"));
+        assert!(!if_match_fails(&wildcard, "\"abc\""));
+        assert!(!if_match_fails(&wildcard, "W/\"abc\""));
+
+        let mut list = HeaderMap::new();
+        list.insert(
+            header::IF_MATCH,
+            HeaderValue::from_static("W/\"weak\", \"a,b\", \"c\""),
+        );
+        assert!(!if_match_fails(&list, "\"a,b\""));
+        assert!(!if_match_fails(&list, "\"c\""));
+        assert!(if_match_fails(&list, "\"weak\""));
+        assert!(if_match_fails(&list, "\"a\""));
+        assert!(if_match_fails(&list, "W/\"a,b\""));
+
+        let mut multi = HeaderMap::new();
+        multi.append(header::IF_MATCH, HeaderValue::from_static("\"first\""));
+        multi.append(header::IF_MATCH, HeaderValue::from_static("\"second\""));
+        assert!(!if_match_fails(&multi, "\"second\""));
+        assert!(if_match_fails(&multi, "\"third\""));
+
+        let mut empty = HeaderMap::new();
+        empty.insert(header::IF_MATCH, HeaderValue::from_static(""));
+        assert!(if_match_fails(&empty, "\"abc\""));
     }
 
     #[test]

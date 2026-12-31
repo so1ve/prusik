@@ -1,21 +1,28 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use bytes::Bytes;
-use http::{StatusCode, header};
+use http::{HeaderMap, StatusCode, header};
 use prusik_atproto::{K256Signer, KeyCodec, PublicKey, mint_service_jwt, parse_service_jwt};
 use prusik_atrepo::decode_frame;
+use prusik_git::{
+    format_ls_refs_response, format_v2_fetch_response, parse_upload_pack_request, write_str,
+};
 use prusik_ports::{
-    BlobListPage, Clock, CommitGraphPage, CommitGraphQuery, CommitRow, CompactionSwapTx,
+    BlobListPage, Clock, CommitGraphPage, CommitGraphQuery, CommitRow, CompactionIndex,
+    CompactionPlan, CompactionRequest, CompactionSummary, CompactionSwapTx, ComputeOffload,
     FirehoseFrame, FirehoseHub, FirehoseReplay, GitMetaReader, HandoverRecord,
-    HistoricalRecordBlock, HostedRepo, HttpClient, ImportState, ListRecordVersionsQuery,
-    ListRecordsQuery, NotifyRetryJob, NotifyRetryQueue, ObjectStore, PackLocation, PackMeta,
-    PortError, PrivateOpsPage, PushCommitTx, RecordCidEntry, RecordCommitTx, RecordVersionsPage,
-    RefSnapshot, RegistryStore, RepoMetaStore, RepoPatch, SignedAtCommit, SocialIndexEntry,
-    SocialStanding, SpaceLease, StoredBlobMeta, StoredLfsObject, StoredRecord,
-    portable_async_trait,
+    HistoricalRecordBlock, HostedRepo, HttpClient, HttpResponse, ImportState, ListPage,
+    ListRecordVersionsQuery, ListRecordsQuery, LocalForkRequest, NotifyRetryJob, NotifyRetryQueue,
+    ObjectMeta, ObjectStore, OffloadedCompactionResult, PackIndex, PackLocation, PackMeta,
+    PackState, PortError, PreparedPackSummary, PresignRequest, PresignedUrl, PrivateOpsPage,
+    PushCommitTx, PutOptions, RecordCidEntry, RecordCommitTx, RecordVersionsPage, RefSnapshot,
+    RegistryStore, RemoteSyncRequest, RemoteSyncSummary, RepoMetaStore, RepoPatch, SignedAtCommit,
+    SocialIndexEntry, SocialStanding, SpaceLease, StoredBlobMeta, StoredLfsObject, StoredRecord,
+    decode_git_snapshot_ndjson_gz, portable_async_trait,
 };
 use prusik_social::COLLABORATOR_COLLECTION;
 pub(super) use prusik_testutil::git_fixtures::{
@@ -26,13 +33,14 @@ pub(super) use prusik_testutil::{
     MockHttpClient as MockHttp, SeededEntropy, write_pack_from_objects,
 };
 use prusik_types::{
-    AccountDid, AdmissionPolicy, BlobCid, ObjectFormat, Oid, RecordCid, RecordCollection,
-    RecordRkey, RepoDid, Sha256Digest, StorageUsage, Tid, UnixSeconds,
+    AccountDid, AdmissionPolicy, BlobCid, BranchName, ObjectFormat, ObjectKind, Oid, PackLimits,
+    RecordCid, RecordCollection, RecordRkey, RefName, RepoDid, Sha256Digest, StorageUsage, Tid,
+    UnixSeconds,
 };
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::domain::compute::ComputeContext;
+use crate::domain::compute::{self, ComputeContext};
 use crate::{CoreBody, CoreRequest, CoreResponse, KnotConfig, KnotPorts, KnotService};
 
 #[derive(Default)]
@@ -178,23 +186,53 @@ pub(super) async fn resolve_body(body: &CoreBody, objects: &dyn ObjectStore) -> 
 
 type CommitRecordsHook =
     Box<dyn Fn(&MemMeta, &RepoDid, &RecordCommitTx) -> Option<PortError> + Send + Sync>;
+type DeleteLfsHook = Box<dyn Fn(&RepoDid, &[Sha256Digest]) + Send + Sync>;
+type DeleteObjectsHook = Box<dyn Fn(&[String]) + Send + Sync>;
 
 pub(super) struct FaultMetaStore {
     inner: Arc<MemMeta>,
+    objects: Option<Arc<MemObjects>>,
     fail_create_repo: AtomicBool,
     fail_commit_records: AtomicBool,
+    fail_commit_push: AtomicBool,
+    fail_apply_compaction: AtomicBool,
+    fail_list_private_ops: AtomicBool,
     commit_records_calls: AtomicUsize,
+    lookup_objects_calls: AtomicUsize,
+    list_leases_calls: AtomicUsize,
+    pub(super) stage_snapshot_calls: AtomicUsize,
     commit_records_hook: Mutex<Option<CommitRecordsHook>>,
+    on_delete_lfs_objects: Mutex<Option<DeleteLfsHook>>,
+    stage_snapshot_records: Mutex<Vec<(bool, usize)>>,
+    commit_push_indexes: Mutex<Vec<Option<PackIndex>>>,
+    apply_compaction_txs: Mutex<Vec<CompactionSwapTx>>,
+    list_private_ops_limits: Mutex<Vec<u32>>,
 }
 
 impl FaultMetaStore {
     pub(super) fn new(inner: Arc<MemMeta>) -> Arc<Self> {
+        Self::with_objects(inner, None)
+    }
+
+    pub(super) fn with_objects(inner: Arc<MemMeta>, objects: Option<Arc<MemObjects>>) -> Arc<Self> {
         Arc::new(Self {
             inner,
+            objects,
             fail_create_repo: AtomicBool::new(false),
             fail_commit_records: AtomicBool::new(false),
+            fail_commit_push: AtomicBool::new(false),
+            fail_apply_compaction: AtomicBool::new(false),
+            fail_list_private_ops: AtomicBool::new(false),
             commit_records_calls: AtomicUsize::new(0),
+            lookup_objects_calls: AtomicUsize::new(0),
+            list_leases_calls: AtomicUsize::new(0),
+            stage_snapshot_calls: AtomicUsize::new(0),
             commit_records_hook: Mutex::new(None),
+            on_delete_lfs_objects: Mutex::new(None),
+            stage_snapshot_records: Mutex::new(Vec::new()),
+            commit_push_indexes: Mutex::new(Vec::new()),
+            apply_compaction_txs: Mutex::new(Vec::new()),
+            list_private_ops_limits: Mutex::new(Vec::new()),
         })
     }
 
@@ -206,6 +244,18 @@ impl FaultMetaStore {
         self.fail_commit_records.store(fail, Ordering::SeqCst);
     }
 
+    pub(super) fn set_fail_commit_push(&self, fail: bool) {
+        self.fail_commit_push.store(fail, Ordering::SeqCst);
+    }
+
+    pub(super) fn set_fail_apply_compaction(&self, fail: bool) {
+        self.fail_apply_compaction.store(fail, Ordering::SeqCst);
+    }
+
+    pub(super) fn set_fail_list_private_ops(&self, fail: bool) {
+        self.fail_list_private_ops.store(fail, Ordering::SeqCst);
+    }
+
     pub(super) fn commit_records_calls(&self) -> usize {
         self.commit_records_calls.load(Ordering::SeqCst)
     }
@@ -214,11 +264,57 @@ impl FaultMetaStore {
         self.commit_records_calls.store(0, Ordering::SeqCst);
     }
 
+    pub(super) fn lookup_objects_calls(&self) -> usize {
+        self.lookup_objects_calls.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn reset_lookup_objects_calls(&self) {
+        self.lookup_objects_calls.store(0, Ordering::SeqCst);
+    }
+
+    pub(super) fn list_leases_calls(&self) -> usize {
+        self.list_leases_calls.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn reset_list_leases_calls(&self) {
+        self.list_leases_calls.store(0, Ordering::SeqCst);
+    }
+
+    pub(super) fn take_stage_snapshot_records(&self) -> Vec<(bool, usize)> {
+        std::mem::take(&mut *self.stage_snapshot_records.lock().unwrap())
+    }
+
+    pub(super) fn take_commit_push_indexes(&self) -> Vec<Option<PackIndex>> {
+        std::mem::take(&mut *self.commit_push_indexes.lock().unwrap())
+    }
+
+    pub(super) fn take_apply_compaction_indexes(&self) -> Vec<CompactionIndex> {
+        self.take_apply_compaction_txs()
+            .into_iter()
+            .map(|tx| tx.objects)
+            .collect()
+    }
+
+    pub(super) fn take_apply_compaction_txs(&self) -> Vec<CompactionSwapTx> {
+        std::mem::take(&mut *self.apply_compaction_txs.lock().unwrap())
+    }
+
+    pub(super) fn take_list_private_ops_limits(&self) -> Vec<u32> {
+        std::mem::take(&mut *self.list_private_ops_limits.lock().unwrap())
+    }
+
     pub(super) fn set_commit_records_hook(
         &self,
         hook: impl Fn(&MemMeta, &RepoDid, &RecordCommitTx) -> Option<PortError> + Send + Sync + 'static,
     ) {
         *self.commit_records_hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    pub(super) fn set_on_delete_lfs_objects(
+        &self,
+        hook: impl Fn(&RepoDid, &[Sha256Digest]) + Send + Sync + 'static,
+    ) {
+        *self.on_delete_lfs_objects.lock().unwrap() = Some(Box::new(hook));
     }
 }
 
@@ -234,6 +330,7 @@ impl GitMetaReader for FaultMetaStore {
         oids: &[Oid],
         max_delta_depth: usize,
     ) -> Result<Vec<PackLocation>, PortError> {
+        self.lookup_objects_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.lookup_objects(repo, oids, max_delta_depth).await
     }
 
@@ -294,6 +391,15 @@ impl RepoMetaStore for FaultMetaStore {
     }
 
     async fn commit_push(&self, repo: &RepoDid, tx: PushCommitTx) -> Result<(), PortError> {
+        self.commit_push_indexes
+            .lock()
+            .unwrap()
+            .push(tx.pack.as_ref().map(|p| p.index.clone()));
+        if self.fail_commit_push.load(Ordering::SeqCst) {
+            return Err(PortError::Unavailable(
+                "injected commit_push failure".into(),
+            ));
+        }
         self.inner.commit_push(repo, tx).await
     }
 
@@ -446,6 +552,12 @@ impl RepoMetaStore for FaultMetaStore {
         since: Option<&Tid>,
         limit: u32,
     ) -> Result<PrivateOpsPage, PortError> {
+        self.list_private_ops_limits.lock().unwrap().push(limit);
+        if self.fail_list_private_ops.load(Ordering::SeqCst) {
+            return Err(PortError::Unavailable(
+                "injected list_private_ops failure".into(),
+            ));
+        }
         self.inner.list_private_ops(repo, since, limit).await
     }
 
@@ -466,6 +578,7 @@ impl RepoMetaStore for FaultMetaStore {
     }
 
     async fn list_leases(&self, repo: &RepoDid) -> Result<Vec<SpaceLease>, PortError> {
+        self.list_leases_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.list_leases(repo).await
     }
 
@@ -498,6 +611,12 @@ impl RepoMetaStore for FaultMetaStore {
         repo: &RepoDid,
         tx: CompactionSwapTx,
     ) -> Result<(), PortError> {
+        self.apply_compaction_txs.lock().unwrap().push(tx.clone());
+        if self.fail_apply_compaction.load(Ordering::SeqCst) {
+            return Err(PortError::Unavailable(
+                "injected apply_compaction failure".into(),
+            ));
+        }
         self.inner.apply_compaction(repo, tx).await
     }
 
@@ -531,6 +650,9 @@ impl RepoMetaStore for FaultMetaStore {
         repo: &RepoDid,
         oids: &[Sha256Digest],
     ) -> Result<u64, PortError> {
+        if let Some(hook) = self.on_delete_lfs_objects.lock().unwrap().as_ref() {
+            hook(repo, oids);
+        }
         self.inner.delete_lfs_objects(repo, oids).await
     }
 
@@ -540,10 +662,352 @@ impl RepoMetaStore for FaultMetaStore {
         snapshot_key: &str,
         include_commits: bool,
     ) -> Result<(), PortError> {
+        self.stage_snapshot_calls.fetch_add(1, Ordering::SeqCst);
         self.inner
             .stage_git_snapshot(repo, snapshot_key, include_commits)
-            .await
+            .await?;
+        if let Some(objects) = &self.objects {
+            let commit_count = objects
+                .get(snapshot_key)
+                .await?
+                .and_then(|bytes| decode_git_snapshot_ndjson_gz(&bytes).ok())
+                .map(|snap| snap.commits.len())
+                .unwrap_or(0);
+            self.stage_snapshot_records
+                .lock()
+                .unwrap()
+                .push((include_commits, commit_count));
+        }
+        Ok(())
     }
+}
+
+pub(super) struct SpyObjectStore {
+    inner: Arc<MemObjects>,
+    heads: AtomicUsize,
+    fail_deletes: AtomicBool,
+    on_delete_batch: Mutex<Option<DeleteObjectsHook>>,
+}
+
+impl SpyObjectStore {
+    pub(super) fn new(inner: Arc<MemObjects>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            heads: AtomicUsize::new(0),
+            fail_deletes: AtomicBool::new(false),
+            on_delete_batch: Mutex::new(None),
+        })
+    }
+
+    pub(super) fn head_count(&self) -> usize {
+        self.heads.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn reset_heads(&self) {
+        self.heads.store(0, Ordering::SeqCst);
+    }
+
+    pub(super) fn set_fail_deletes(&self, fail: bool) {
+        self.fail_deletes.store(fail, Ordering::SeqCst);
+    }
+
+    pub(super) fn set_on_delete_batch(&self, hook: impl Fn(&[String]) + Send + Sync + 'static) {
+        *self.on_delete_batch.lock().unwrap() = Some(Box::new(hook));
+    }
+}
+
+#[portable_async_trait]
+impl ObjectStore for SpyObjectStore {
+    async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, PortError> {
+        self.heads.fetch_add(1, Ordering::SeqCst);
+        self.inner.head(key).await
+    }
+
+    async fn get(&self, key: &str) -> Result<Option<Bytes>, PortError> {
+        self.inner.get(key).await
+    }
+
+    async fn get_range(&self, key: &str, range: Range<u64>) -> Result<Bytes, PortError> {
+        self.inner.get_range(key, range).await
+    }
+
+    async fn put(&self, key: &str, body: Bytes, opts: PutOptions) -> Result<(), PortError> {
+        self.inner.put(key, body, opts).await
+    }
+
+    async fn delete_batch(&self, keys: &[String]) -> Result<(), PortError> {
+        if let Some(hook) = self.on_delete_batch.lock().unwrap().as_ref() {
+            hook(keys);
+        }
+        if self.fail_deletes.load(Ordering::SeqCst) {
+            return Err(PortError::Unavailable(
+                "injected object delete error".into(),
+            ));
+        }
+        self.inner.delete_batch(keys).await
+    }
+
+    async fn list(
+        &self,
+        prefix: &str,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<ListPage, PortError> {
+        self.inner.list(prefix, cursor, limit).await
+    }
+
+    async fn presign(&self, req: PresignRequest) -> Result<Option<PresignedUrl>, PortError> {
+        self.inner.presign(req).await
+    }
+}
+
+pub(super) struct LocalComputeOffload {
+    pub(super) objects: Arc<MemObjects>,
+    http: Arc<MockHttp>,
+    clock: Arc<ManualClock>,
+    pub(super) remote_sync_calls: AtomicUsize,
+    pub(super) local_fork_calls: AtomicUsize,
+    pub(super) last_remote_sync_index_key: Mutex<Option<String>>,
+    pub(super) last_compact_index_key: Mutex<Option<String>>,
+    pub(super) last_local_fork_index_key: Mutex<Option<String>>,
+}
+
+impl LocalComputeOffload {
+    pub(super) fn new(
+        objects: Arc<MemObjects>,
+        http: Arc<MockHttp>,
+        clock: Arc<ManualClock>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            objects,
+            http,
+            clock,
+            remote_sync_calls: AtomicUsize::new(0),
+            local_fork_calls: AtomicUsize::new(0),
+            last_remote_sync_index_key: Mutex::new(None),
+            last_compact_index_key: Mutex::new(None),
+            last_local_fork_index_key: Mutex::new(None),
+        })
+    }
+
+    pub(super) fn context(&self) -> ComputeContext {
+        ComputeContext {
+            objects: Arc::clone(&self.objects) as Arc<dyn ObjectStore>,
+            http: Arc::clone(&self.http) as Arc<dyn HttpClient>,
+            clock: Arc::clone(&self.clock) as Arc<dyn Clock>,
+            entropy: Arc::new(SeededEntropy::new(41)),
+            pack_limits: PackLimits::native_default(),
+        }
+    }
+}
+
+#[portable_async_trait]
+impl ComputeOffload for LocalComputeOffload {
+    async fn run_compaction(
+        &self,
+        req: CompactionRequest,
+    ) -> Result<OffloadedCompactionResult, PortError> {
+        let res = compute::execute_compact(&self.context(), req)
+            .await
+            .map_err(|e| PortError::Internal(e.to_string()))?;
+        *self.last_compact_index_key.lock().unwrap() = match res.plan.as_ref().map(|p| &p.objects) {
+            Some(CompactionIndex::Staged { index_key }) => Some(index_key.clone()),
+            _ => None,
+        };
+        Ok(res)
+    }
+
+    async fn run_remote_sync(
+        &self,
+        req: RemoteSyncRequest,
+    ) -> Result<RemoteSyncSummary, PortError> {
+        self.remote_sync_calls.fetch_add(1, Ordering::SeqCst);
+        let summary = compute::execute_remote_sync(&self.context(), req)
+            .await
+            .map_err(|e| PortError::Internal(e.to_string()))?;
+        *self.last_remote_sync_index_key.lock().unwrap() = match summary.pack.as_ref() {
+            Some(PreparedPackSummary {
+                index: PackIndex::Staged { index_key },
+                ..
+            }) => Some(index_key.clone()),
+            _ => None,
+        };
+        Ok(summary)
+    }
+
+    async fn run_local_fork(&self, req: LocalForkRequest) -> Result<RemoteSyncSummary, PortError> {
+        self.local_fork_calls.fetch_add(1, Ordering::SeqCst);
+        let summary = compute::execute_local_fork(&self.context(), req)
+            .await
+            .map_err(|e| PortError::Internal(e.to_string()))?;
+        *self.last_local_fork_index_key.lock().unwrap() = match summary.pack.as_ref() {
+            Some(PreparedPackSummary {
+                index: PackIndex::Staged { index_key },
+                ..
+            }) => Some(index_key.clone()),
+            _ => None,
+        };
+        Ok(summary)
+    }
+}
+
+pub(super) struct StubCompactionOffload {
+    pub(super) compact_calls: AtomicI64,
+    expected_oid: Oid,
+    retire_pack_id: Mutex<String>,
+}
+
+impl StubCompactionOffload {
+    pub(super) fn new(expected_oid: Oid) -> Arc<Self> {
+        Arc::new(Self {
+            compact_calls: AtomicI64::new(0),
+            expected_oid,
+            retire_pack_id: Mutex::new("offload-pack-1".into()),
+        })
+    }
+
+    pub(super) fn set_retire_pack_id(&self, pack_id: String) {
+        *self.retire_pack_id.lock().unwrap() = pack_id;
+    }
+}
+
+#[portable_async_trait]
+impl ComputeOffload for StubCompactionOffload {
+    async fn run_compaction(
+        &self,
+        _req: CompactionRequest,
+    ) -> Result<OffloadedCompactionResult, PortError> {
+        self.compact_calls.fetch_add(1, Ordering::SeqCst);
+        let oid = self.expected_oid;
+        let retire_id = self.retire_pack_id.lock().unwrap().clone();
+        Ok(OffloadedCompactionResult {
+            summary: CompactionSummary {
+                new_pack_id: Some("offload-l1".into()),
+                packs_retired: 1,
+                objects_kept: 1,
+                objects_pruned: 0,
+                bytes_written: 1024,
+                bytes_reclaimed: 0,
+            },
+            plan: Some(CompactionPlan {
+                new_pack: PackMeta {
+                    pack_id: "offload-l1".into(),
+                    level: 1,
+                    byte_size: 1024,
+                    object_count: 1,
+                    inline_bytes: None,
+                    state: PackState::Active,
+                    created_at_secs: 1_780_000_000,
+                    clean: true,
+                },
+                objects: CompactionIndex::Inline {
+                    objects: vec![PackLocation {
+                        oid,
+                        kind: ObjectKind::Commit,
+                        pack_id: "offload-l1".into(),
+                        pack_offset: 12,
+                        compressed_len: 10,
+                        uncompressed_len: 20,
+                        delta_base: None,
+                    }],
+                },
+                retire_pack_ids: vec![retire_id],
+            }),
+        })
+    }
+
+    async fn run_remote_sync(
+        &self,
+        _req: RemoteSyncRequest,
+    ) -> Result<RemoteSyncSummary, PortError> {
+        Err(PortError::Unsupported("unused".into()))
+    }
+
+    async fn run_local_fork(&self, _req: LocalForkRequest) -> Result<RemoteSyncSummary, PortError> {
+        Err(PortError::Unsupported("unused".into()))
+    }
+}
+
+pub(super) fn install_mock_git_v2_remote(
+    http: &MockHttp,
+    host: &str,
+    format: ObjectFormat,
+    tip: Oid,
+    pack_bytes: Bytes,
+    fail_flag: Option<Arc<AtomicBool>>,
+) {
+    let host_owned = host.to_owned();
+    let format_str = match format {
+        ObjectFormat::Sha1 => "sha1",
+        ObjectFormat::Sha256 => "sha256",
+    };
+    http.set_handler(move |req| {
+        if req.url.host_str() != Some(host_owned.as_str()) {
+            return None;
+        }
+        if fail_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        {
+            return Some(Ok(HttpResponse {
+                status: StatusCode::BAD_GATEWAY,
+                headers: HeaderMap::new(),
+                body: Bytes::from_static(b"upstream down"),
+            }));
+        }
+        if req.url.path().ends_with("/info/refs") {
+            let mut body = Vec::new();
+            write_str(&mut body, "# service=git-upload-pack\n").unwrap();
+            body.extend_from_slice(b"0000");
+            write_str(&mut body, "version 2\n").unwrap();
+            write_str(&mut body, "ls-refs=unborn\n").unwrap();
+            write_str(&mut body, "fetch=shallow filter\n").unwrap();
+            write_str(&mut body, &format!("object-format={format_str}\n")).unwrap();
+            body.extend_from_slice(b"0000");
+            return Some(Ok(HttpResponse {
+                status: StatusCode::OK,
+                headers: HeaderMap::new(),
+                body: Bytes::from(body),
+            }));
+        }
+        if req.url.path().ends_with("/git-upload-pack") {
+            let parsed =
+                parse_upload_pack_request(req.body.as_deref().unwrap_or(&[]), format).unwrap();
+            let reply = match parsed {
+                prusik_git::UploadPackRequest::V2LsRefs(ls_req) => {
+                    let mut refs = BTreeMap::new();
+                    refs.insert(RefName::new("refs/heads/main").unwrap(), tip);
+                    format_ls_refs_response(
+                        &ls_req,
+                        &RefSnapshot {
+                            default_branch: BranchName::new("main").unwrap(),
+                            refs,
+                        },
+                        &BTreeMap::new(),
+                    )
+                }
+                prusik_git::UploadPackRequest::V2Fetch(fetch_req) => format_v2_fetch_response(
+                    &prusik_git::V2FetchResponseOpts {
+                        emit_acks_ready: false,
+                        common_haves: &[],
+                        shallow: &[],
+                        unshallow: &[],
+                        sideband_all: fetch_req.sideband_all,
+                        no_progress: fetch_req.no_progress,
+                        progress_messages: &[],
+                    },
+                    &pack_bytes,
+                ),
+                other => panic!("unexpected upload-pack request: {other:?}"),
+            };
+            return Some(Ok(HttpResponse {
+                status: StatusCode::OK,
+                headers: HeaderMap::new(),
+                body: Bytes::from(reply),
+            }));
+        }
+        None
+    });
 }
 
 pub(super) struct CustomStores {

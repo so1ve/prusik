@@ -584,3 +584,63 @@ fn ticket_create_retries_on_concurrent_invalid_swap_without_masking_explicit_swa
         assert_eq!(fault_meta.commit_records_calls(), 0);
     });
 }
+
+#[test]
+fn private_social_write_and_blob_upload_check_blocklist_only_once() {
+    use prusik_social::TICKET_COLLECTION;
+
+    block_on(async {
+        let h = Harness::new();
+        let priv_did = h.create_repo("single-block-chk", true, "sbc-cr").await;
+        h.add_collaborator(&priv_did, &h.bob, "sbc-collab").await;
+
+        // 1. createRecord on private repo calls registry.is_blocked at most
+        //    once (call #2 is configured to fail).
+        h.registry.reset_is_blocked_calls();
+        h.registry.set_fail_is_blocked_from_call(Some(2));
+        let created = h
+            .post_xrpc_authed(
+                "com.atproto.repo.createRecord",
+                &json!({
+                    "repo": priv_did,
+                    "collection": TICKET_COLLECTION,
+                    "record": {
+                        "$type": TICKET_COLLECTION,
+                        "title": "Single blocklist check",
+                    }
+                }),
+                &h.bob_signer,
+                &h.bob,
+                &priv_did,
+                "sbc-ticket",
+            )
+            .await;
+        assert_eq!(created.status, StatusCode::OK, "body: {:?}", created.body);
+
+        // 2. uploadBlob on private repo also calls registry.is_blocked at most
+        //    once.
+        h.registry.reset_is_blocked_calls();
+        h.registry.set_fail_is_blocked_from_call(Some(2));
+        let upload_tok = h.jwt(
+            &h.bob_signer,
+            &h.bob,
+            &priv_did,
+            "com.atproto.repo.uploadBlob",
+            "sbc-blob",
+        );
+        let uploaded = h
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    "/xrpc/com.atproto.repo.uploadBlob",
+                    b"\x89PNG\r\n\x1a\nfake-png-bytes".to_vec(),
+                )
+                .with_query(format!("repo={priv_did}"))
+                .with_header(header::AUTHORIZATION, &format!("Bearer {upload_tok}"))
+                .with_header(header::CONTENT_TYPE, "image/png"),
+            )
+            .await;
+        assert_eq!(uploaded.status, StatusCode::OK, "body: {:?}", uploaded.body);
+        h.registry.set_fail_is_blocked_from_call(None);
+    });
+}

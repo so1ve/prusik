@@ -1,10 +1,12 @@
 //! JSON RPC dispatcher for the global Public Firehose Durable Object.
 
+use std::borrow::Cow;
+
 use prusik_ports::PortError;
 use prusik_types::{RepoDid, Tid};
 use serde::{Deserialize, Serialize};
 
-use crate::firehose::{self, DeliveredFrame, MAX_SYNC_REPLAY_BYTES, MAX_SYNC_REPLAY_FRAMES};
+use crate::firehose::{self, DeliveredFrame};
 use crate::rpc_util::{decode_b64, encode_err, encode_ok, parse_payload};
 use crate::session::SqlSession;
 
@@ -37,35 +39,11 @@ impl FirehoseRpcOutcome {
     }
 }
 
-#[derive(Deserialize)]
-struct DeliverPublicFrameReq {
-    repo_did: RepoDid,
-    rev: Tid,
-    frame_b64: String,
-}
-
-#[derive(Deserialize)]
-struct ReplayFramesReq {
-    after_seq: i64,
-    limit: u32,
-}
-
-const fn default_max_sync_replay_frames() -> u32 {
-    MAX_SYNC_REPLAY_FRAMES
-}
-
-const fn default_max_sync_replay_bytes() -> u64 {
-    MAX_SYNC_REPLAY_BYTES
-}
-
-#[derive(Deserialize)]
-struct PlanSyncReplayReq {
-    #[serde(default)]
-    cursor: Option<i64>,
-    #[serde(default = "default_max_sync_replay_frames")]
-    max_frames: u32,
-    #[serde(default = "default_max_sync_replay_bytes")]
-    max_bytes: u64,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliverPublicFrameReq<'a> {
+    pub repo_did: Cow<'a, RepoDid>,
+    pub rev: Tid,
+    pub frame_b64: String,
 }
 
 /// Dispatches a `FirehoseDO` JSON RPC method against `session`.
@@ -89,7 +67,7 @@ fn dispatch_firehose_rpc_inner<S: SqlSession + ?Sized>(
 ) -> Result<FirehoseRpcOutcome, PortError> {
     match method {
         "deliverPublicFrame" => {
-            let req: DeliverPublicFrameReq = parse_payload(method, payload_json)?;
+            let req: DeliverPublicFrameReq<'static> = parse_payload(method, payload_json)?;
             let frame_bytes = decode_b64(&req.frame_b64)?;
             let delivered = firehose::deliver_public_frame(
                 session,
@@ -109,21 +87,6 @@ fn dispatch_firehose_rpc_inner<S: SqlSession + ?Sized>(
         "bounds" => {
             let b = firehose::bounds(session)?;
             Ok(FirehoseRpcOutcome::ok(&b, None))
-        }
-        "replayFrames" => {
-            let req: ReplayFramesReq = parse_payload(method, payload_json)?;
-            let frames = firehose::replay_frames(session, req.after_seq, req.limit)?;
-            Ok(FirehoseRpcOutcome::ok(&frames, None))
-        }
-        "planSyncReplayWindow" => {
-            let req: PlanSyncReplayReq = parse_payload(method, payload_json)?;
-            let plan = firehose::plan_sync_replay_window(
-                session,
-                req.cursor,
-                req.max_frames,
-                req.max_bytes,
-            )?;
-            Ok(FirehoseRpcOutcome::ok(&plan, None))
         }
         _ => Err(PortError::Unsupported(format!(
             "unknown FirehoseDO firehoseRpc method: {method}"

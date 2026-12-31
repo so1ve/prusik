@@ -13,12 +13,12 @@ use prusik_ports::{
     Clock, Entropy, FirehoseHub, HttpClient, ObjectStore, PortError, RegistryStore, RepoMetaStore,
     Signer,
 };
+use prusik_sqlite::rpc_util::RpcEnvelope;
 use prusik_types::RepoDid;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::bridge::HostBridge;
-use crate::dto::RpcEnvelope;
 
 /// Concrete adapter implementing every `prusik-ports` trait over one shared
 /// `Arc<dyn HostBridge>` with zero per-port wrapper allocations.

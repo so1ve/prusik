@@ -18,6 +18,7 @@ const TAG_NULL: u8 = 0;
 const TAG_INT: u8 = 1;
 const TAG_TEXT: u8 = 2;
 const TAG_BLOB: u8 = 3;
+#[cfg(any(test, feature = "test-support"))]
 const HEADER_LEN: usize = 6;
 
 /// Encodes a slice of [`SqlRow`]s into the compact little-endian binary wire
@@ -27,6 +28,7 @@ const HEADER_LEN: usize = 6;
 ///
 /// Panics if rows have mismatched column counts, or if row/column/cell lengths
 /// exceed the binary frame integer limits (`u32` / `u16`).
+#[cfg(any(test, feature = "test-support"))]
 pub fn encode_rows(rows: &[SqlRow]) -> Vec<u8> {
     let row_count = u32::try_from(rows.len()).expect("row count exceeds u32::MAX");
     let col_count_usize = rows.first().map(SqlRow::len).unwrap_or(0);

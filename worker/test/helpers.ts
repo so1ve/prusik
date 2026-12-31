@@ -1,13 +1,15 @@
-import { SELF, createExecutionContext, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
+import { SELF, createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { expect, vi } from "vitest";
 import type { RepoDO } from "../src/do/repo/index.js";
 import worker from "../src/index.js";
 import type { RpcEnvelope } from "../src/lib/errors.js";
+import { handleNotifyQueue, type NotifyQueueMessage } from "../src/runtime/queue.js";
 import type { HostedRepoDto, VisibilityStr } from "../src/types.js";
 
-export type ObjectKindStr = "commit" | "tree" | "blob" | "tag";
-export type PackStateDto = "Active" | { Retiring: { retiring_at_secs: number } };
+type ObjectKindStr = "commit" | "tree" | "blob" | "tag";
+type PackStateDto = "Active" | { Retiring: { retiring_at_secs: number } };
+type RpcErrorDto = Extract<RpcEnvelope<never>, { err: unknown }>["err"];
 
 export interface PackMetaDto {
   pack_id: string;
@@ -50,31 +52,31 @@ export interface RefSnapshotDto {
   refs: Record<string, string>;
 }
 
-export type RefTransitionDto =
+type RefTransitionDto =
   | { kind: "create"; new: string }
   | { kind: "advance"; old: string; new: string }
   | { kind: "delete"; old: string };
 
-export interface RefUpdateDto {
+interface RefUpdateDto {
   name: string;
   transition: RefTransitionDto;
 }
 
-export type PackIndexDto =
+type PackIndexDto =
   | { kind: "inline"; objects: PackLocationDto[]; commits: CommitRowDto[] }
   | { kind: "staged"; index_key: string };
 
-export interface PushPackDto {
+interface PushPackDto {
   meta: PackMetaDto;
   index: PackIndexDto;
 }
 
-export interface SignedAtCommitDto {
+interface SignedAtCommitDto {
   head: { cid: string; rev: string; data_cid: string };
   commit_bytes_b64: string;
 }
 
-export interface OutboxEntryDto {
+interface OutboxEntryDto {
   repo_did: string;
   rev: string;
   visibility: VisibilityStr;
@@ -84,7 +86,7 @@ export interface OutboxEntryDto {
   next_retry_at_secs: number;
 }
 
-export interface RecordWriteDto {
+interface RecordWriteDto {
   collection: string;
   rkey: string;
   swap: { kind: "any" } | { kind: "must_not_exist" } | { kind: "matches"; cid: string };
@@ -100,22 +102,6 @@ export interface StoredRecordDto {
   body_b64: string;
 }
 
-export interface RecordCidEntryDto {
-  collection: string;
-  rkey: string;
-  cid: string;
-}
-
-export interface BlobListPageDto {
-  cids: string[];
-  cursor: string | null;
-}
-
-export interface PrivateOpsPageDto {
-  ops: { seq: number; rev: string; frame_b64: string }[];
-  next_cursor: string | null;
-}
-
 export interface StoredLfsObjectDto {
   oid: string;
   size: number;
@@ -125,6 +111,13 @@ export interface StoredLfsObjectDto {
 export const TEST_BASE = "https://knot.test.local";
 export const TEST_KNOT_DID = "did:web:knot.test.local";
 export const TEST_ADMIN_DID = "did:plc:admin000000000000000000000";
+
+export const TEST_R2_S3_CREDS = {
+  accountId: "0123456789abcdef0123456789abcdef",
+  accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+  secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+  bucketName: "prusik-objects",
+} as const;
 
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
@@ -165,16 +158,20 @@ export function testRecordCid(seed: number): string {
   return encodeCidV1(0x71, seed);
 }
 
-/** Deterministic valid CIDv1 raw (`bafkrei...`) for contract tests. */
-export function testBlobCid(seed: number): string {
-  return encodeCidV1(0x55, seed);
-}
-
 /** Deterministic valid 13-char ATProto TID (strictly monotonic for 0..1023). */
 export function testTid(n: number): string {
   const hi = BASE32_SORTABLE_ALPHABET[(n >> 5) & 0x1f]!;
   const lo = BASE32_SORTABLE_ALPHABET[n & 0x1f]!;
   return `3lubrptx57d${hi}${lo}`;
+}
+
+export function syntheticOid(
+  prefix: number,
+  idx: number,
+  format: GitHashFormat = "sha256",
+): string {
+  const hexLen = format === "sha256" ? 64 : 40;
+  return `${prefix.toString(16).padStart(2, "0")}${idx.toString(16).padStart(hexLen - 2, "0")}`;
 }
 
 function base58Encode(bytes: Uint8Array): string {
@@ -342,13 +339,72 @@ export async function fetchWithEnv(request: Request, envOverride: Env): Promise<
   return resp;
 }
 
-export type FetchInterceptor = (
+export function presignEnv(baseEnv: Env = env, overrides: Partial<Env> = {}): Env {
+  return {
+    ...baseEnv,
+    PRUSIK_S3_ACCOUNT_ID: TEST_R2_S3_CREDS.accountId,
+    PRUSIK_S3_ACCESS_KEY_ID: TEST_R2_S3_CREDS.accessKeyId,
+    PRUSIK_S3_SECRET_ACCESS_KEY: TEST_R2_S3_CREDS.secretAccessKey,
+    PRUSIK_S3_BUCKET: TEST_R2_S3_CREDS.bucketName,
+    ...overrides,
+  };
+}
+
+export function wrapR2Bucket(
+  base: R2Bucket,
+  overrides: Partial<Pick<R2Bucket, "head" | "get" | "put" | "delete" | "list">>,
+): R2Bucket {
+  return {
+    head: overrides.head ?? base.head.bind(base),
+    get: overrides.get ?? base.get.bind(base),
+    put: overrides.put ?? base.put.bind(base),
+    delete: overrides.delete ?? base.delete.bind(base),
+    list: overrides.list ?? base.list.bind(base),
+  } as unknown as R2Bucket;
+}
+
+export function makeNotifyQueueHarness() {
+  const enqueued: NotifyQueueMessage[] = [];
+  const queue = {
+    async send(msg: NotifyQueueMessage) {
+      enqueued.push(msg);
+    },
+  } as unknown as Queue<NotifyQueueMessage>;
+
+  async function runBatch(
+    targetEnv: Env,
+    items: readonly { id: string; body: NotifyQueueMessage; attempts?: number }[],
+  ): Promise<string[]> {
+    const actions: string[] = [];
+    const batch: MessageBatch<NotifyQueueMessage> = {
+      queue: "prusik-notify-retries",
+      metadata: { metrics: { backlogCount: 0, backlogBytes: 0 } },
+      messages: items.map(({ id, body, attempts = 1 }) => ({
+        id,
+        timestamp: new Date(),
+        body,
+        attempts,
+        ack: () => actions.push(`ack:${id}`),
+        retry: (opts) => actions.push(`retry:${id}:${opts?.delaySeconds ?? 0}`),
+      })),
+      ackAll: () => {},
+      retryAll: () => {},
+    };
+    const qCtx = createExecutionContext();
+    await handleNotifyQueue(batch, targetEnv, qCtx);
+    await waitOnExecutionContext(qCtx);
+    return actions;
+  }
+
+  return { enqueued, queue, runBatch };
+}
+
+type FetchInterceptor = (
   url: URL,
   init?: RequestInit,
 ) => Promise<Response | null> | Response | null;
 
-export interface MockPlcOptions {
-  declarationExists?: boolean;
+interface MockPlcOptions {
   extraDidDocs?: Record<string, Record<string, unknown>>;
   interceptors?: readonly FetchInterceptor[];
 }
@@ -409,12 +465,6 @@ export function installMockPlc(
     }
 
     if (pdsOrigins.has(url.origin) && url.pathname === "/xrpc/com.atproto.repo.getRecord") {
-      if (opts.declarationExists) {
-        return new Response(JSON.stringify({ uri: "at://exists", cid: "bafy", value: {} }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
-      }
       return new Response(JSON.stringify({ error: "RecordNotFound", message: "not found" }), {
         status: 400,
         headers: { "content-type": "application/json" },
@@ -454,8 +504,8 @@ export function basicAuth(user: string, password: string): string {
 // Real Git Object, Packfile (SHA-1 & SHA-256), Thin-Pack (REF_DELTA) & Pkt-line
 // ---------------------------------------------------------------------------
 
-export type GitHashFormat = "sha1" | "sha256";
-export type GitObjType = "commit" | "tree" | "blob" | "tag";
+type GitHashFormat = "sha1" | "sha256";
+type GitObjType = "commit" | "tree" | "blob" | "tag";
 
 export interface BuiltGitObject {
   type: GitObjType;
@@ -480,7 +530,7 @@ export async function hashGitObject(
   };
 }
 
-export interface TreeEntryInput {
+interface TreeEntryInput {
   mode: string; // e.g. "100644" or "40000"
   name: string;
   oidBytes: Uint8Array;
@@ -617,9 +667,18 @@ export function encodeGitDelta(baseBytes: Uint8Array, targetBytes: Uint8Array): 
   return concatBytes(...parts);
 }
 
-export type PackInputEntry =
+type PackInputEntry =
   | { kind: "object"; obj: BuiltGitObject }
   | { kind: "ref_delta"; baseOidBytes: Uint8Array; deltaBytes: Uint8Array };
+
+interface PackEntryLocation {
+  oid: string;
+  kind: ObjectKindStr;
+  pack_offset: number;
+  compressed_len: number;
+  uncompressed_len: number;
+  delta_base: string | null;
+}
 
 function gitObjTypeNum(t: GitObjType): number {
   switch (t) {
@@ -637,7 +696,7 @@ function gitObjTypeNum(t: GitObjType): number {
 export async function buildPackfile(
   format: GitHashFormat,
   entries: readonly PackInputEntry[],
-): Promise<Uint8Array> {
+): Promise<{ pack: Uint8Array; entryLocations: PackEntryLocation[] }> {
   const header = new Uint8Array(12);
   header.set(TEXT_ENCODER.encode("PACK"), 0);
   const view = new DataView(header.buffer);
@@ -645,20 +704,38 @@ export async function buildPackfile(
   view.setUint32(8, entries.length, false);
 
   const bodyParts: Uint8Array[] = [header];
+  const entryLocations: PackEntryLocation[] = [];
+  let offset = header.byteLength;
+
   for (const entry of entries) {
     if (entry.kind === "object") {
-      bodyParts.push(encodePackEntryHeader(gitObjTypeNum(entry.obj.type), entry.obj.payload.byteLength));
-      bodyParts.push(await zlibDeflate(entry.obj.payload));
+      const entryHeader = encodePackEntryHeader(
+        gitObjTypeNum(entry.obj.type),
+        entry.obj.payload.byteLength,
+      );
+      const compressed = await zlibDeflate(entry.obj.payload);
+      const compressedLen = entryHeader.byteLength + compressed.byteLength;
+      entryLocations.push({
+        oid: entry.obj.oidHex,
+        kind: entry.obj.type,
+        pack_offset: offset,
+        compressed_len: compressedLen,
+        uncompressed_len: entry.obj.payload.byteLength,
+        delta_base: null,
+      });
+      bodyParts.push(entryHeader, compressed);
+      offset += compressedLen;
     } else {
-      bodyParts.push(encodePackEntryHeader(7, entry.deltaBytes.byteLength)); // OBJ_REF_DELTA = 7
-      bodyParts.push(entry.baseOidBytes);
-      bodyParts.push(await zlibDeflate(entry.deltaBytes));
+      const entryHeader = encodePackEntryHeader(7, entry.deltaBytes.byteLength); // OBJ_REF_DELTA = 7
+      const compressed = await zlibDeflate(entry.deltaBytes);
+      bodyParts.push(entryHeader, entry.baseOidBytes, compressed);
+      offset += entryHeader.byteLength + entry.baseOidBytes.byteLength + compressed.byteLength;
     }
   }
 
   const withoutTrailer = concatBytes(...bodyParts);
   const checksum = format === "sha256" ? await sha256(withoutTrailer) : await sha1(withoutTrailer);
-  return concatBytes(withoutTrailer, checksum);
+  return { pack: concatBytes(withoutTrailer, checksum), entryLocations };
 }
 
 export function pktLine(data: string | Uint8Array): Uint8Array {
@@ -783,6 +860,32 @@ export function parseSidebandPackResponse(
   expect(sawFlush).toBe(true);
   expect(pos).toBe(responseBytes.byteLength);
   return { chunkSizes, packBytes: concatBytes(...chunks) };
+}
+
+/**
+ * Strictly parses a sideband-framed `git-receive-pack` report-status response
+ * into channel-1 data text and channel-2 progress lines.
+ */
+export function parseReceivePackSideband(
+  wire: Uint8Array,
+): { dataText: string; progressLines: string[] } {
+  const dataChunks: Uint8Array[] = [];
+  const progressLines: string[] = [];
+  const items = parsePktLines(wire);
+  expect(items.at(-1)?.kind).toBe("flush");
+  for (const item of items) {
+    if (item.kind !== "data" || !item.data) continue;
+    const channel = item.data[0];
+    const chunk = item.data.subarray(1);
+    if (channel === 0x01) {
+      dataChunks.push(chunk);
+    } else if (channel === 0x02) {
+      progressLines.push(TEXT_DECODER.decode(chunk));
+    } else {
+      throw new Error(`unexpected sideband channel ${String(channel)}`);
+    }
+  }
+  return { dataText: TEXT_DECODER.decode(concatBytes(...dataChunks)), progressLines };
 }
 
 interface ParsedPktItem {
@@ -1034,11 +1137,23 @@ export function nullOidHex(format: GitHashFormat): string {
 // Shared RPC, JWT, Repo Creation, and Pack-Push Test Helpers
 // ---------------------------------------------------------------------------
 
-export function parseEnvelope<T>(raw: string): RpcEnvelope<T> {
-  return JSON.parse(raw) as RpcEnvelope<T>;
+export function expectOk<T = unknown>(raw: string): T {
+  const parsed = JSON.parse(raw) as RpcEnvelope<T>;
+  if (!("ok" in parsed)) {
+    throw new Error(`expected ok RPC envelope, got err: ${JSON.stringify(parsed.err)}`);
+  }
+  return parsed.ok;
 }
 
-export interface PartialCommitPushTx {
+export function expectErr(raw: string): RpcErrorDto {
+  const parsed = JSON.parse(raw) as RpcEnvelope<unknown>;
+  if (!("err" in parsed)) {
+    throw new Error(`expected err RPC envelope, got ok: ${JSON.stringify(parsed.ok)}`);
+  }
+  return parsed.err;
+}
+
+interface PartialCommitPushTx {
   ref_updates?: RefUpdateDto[];
   new_default_branch?: string | null;
   pack?: PushPackDto | null;
@@ -1047,11 +1162,11 @@ export interface PartialCommitPushTx {
   outbox?: OutboxEntryDto | null;
 }
 
-export async function rpcCommitPush<T = null>(
+export async function rpcCommitPush(
   stub: DurableObjectStub<RepoDO>,
   partial: PartialCommitPushTx,
-): Promise<RpcEnvelope<T>> {
-  const raw = await stub.rpc(
+): Promise<string> {
+  return stub.rpc(
     "commitPush",
     JSON.stringify({
       ref_updates: partial.ref_updates ?? [],
@@ -1062,18 +1177,14 @@ export async function rpcCommitPush<T = null>(
       outbox: partial.outbox ?? null,
     }),
   );
-  return parseEnvelope<T>(raw);
 }
 
 export async function firehoseLatestSeq(): Promise<number> {
   const firehose = env.FIREHOSE_DO.getByName("global");
-  const res = parseEnvelope<{ oldest_seq: number | null; latest_seq: number }>(
+  const bounds = expectOk<{ oldest_seq: number | null; latest_seq: number }>(
     await firehose.firehoseRpc("bounds", "{}"),
   );
-  if (!("ok" in res)) {
-    throw new Error(`firehose bounds RPC failed: ${JSON.stringify(res.err)}`);
-  }
-  return res.ok.latest_seq;
+  return bounds.latest_seq;
 }
 
 export function decodeJwtClaims(token: string): Record<string, unknown> {
@@ -1131,13 +1242,11 @@ export async function postSignedXrpc(
   opts: {
     aud?: string;
     env?: Env;
-    base?: string;
   } = {},
 ): Promise<Response> {
-  const base = opts.base ?? TEST_BASE;
   const tok = await account.mintJwt(opts.aud ?? TEST_KNOT_DID, nsid);
   return sendWorkerRequest(
-    new Request(`${base}/xrpc/${nsid}`, {
+    new Request(`${TEST_BASE}/xrpc/${nsid}`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${tok}`,
@@ -1149,7 +1258,7 @@ export async function postSignedXrpc(
   );
 }
 
-export interface CreateRepoInput {
+interface CreateRepoInput {
   name: string;
   description?: string;
   private?: boolean;
@@ -1161,7 +1270,7 @@ export interface CreateRepoInput {
 export async function createRepo(
   account: TestAccount,
   input: CreateRepoInput,
-  opts: { env?: Env; base?: string } = {},
+  opts: { env?: Env } = {},
 ): Promise<{ did: string; key: string; response: Response }> {
   const response = await postSignedXrpc(
     account,
@@ -1174,12 +1283,13 @@ export async function createRepo(
   return { did: created.did, key: created.key, response };
 }
 
-export interface SimpleCommitPackResult {
+interface SimpleCommitPackResult {
   blobs: Record<string, BuiltGitObject>;
   extraBlobs: BuiltGitObject[];
   tree: BuiltGitObject;
   commit: BuiltGitObject;
   pack: Uint8Array;
+  locationsForPack(packId: string): PackLocationDto[];
 }
 
 export async function buildSimpleCommitPack(params: {
@@ -1229,8 +1339,17 @@ export async function buildSimpleCommitPack(params: {
   );
 
   packEntries.push({ kind: "object", obj: tree }, { kind: "object", obj: commit });
-  const pack = await buildPackfile(format, packEntries);
-  return { blobs, extraBlobs, tree, commit, pack };
+  const { pack, entryLocations } = await buildPackfile(format, packEntries);
+  return {
+    blobs,
+    extraBlobs,
+    tree,
+    commit,
+    pack,
+    locationsForPack(packId: string): PackLocationDto[] {
+      return entryLocations.map((loc) => ({ ...loc, pack_id: packId }));
+    },
+  };
 }
 
 export async function pushPack(
@@ -1245,7 +1364,6 @@ export async function pushPack(
     format?: GitHashFormat;
     authMode?: "bearer" | "basic";
     env?: Env;
-    base?: string;
   },
 ): Promise<Response> {
   const format = params.format ?? "sha256";
@@ -1254,9 +1372,8 @@ export async function pushPack(
     params.commands ?? [`${params.oldOid ?? nullOidHex(format)} ${params.newOid!} ${ref}`];
   const tok = await account.mintJwt(repoDid, "org.tangled.git.receivePack");
   const authHeader = params.authMode === "basic" ? basicAuth("git", tok) : `Bearer ${tok}`;
-  const base = params.base ?? TEST_BASE;
   return sendWorkerRequest(
-    new Request(`${base}/${repoDid}/git-receive-pack`, {
+    new Request(`${TEST_BASE}/${repoDid}/git-receive-pack`, {
       method: "POST",
       headers: {
         Authorization: authHeader,
@@ -1285,7 +1402,6 @@ export async function pushSimpleCommit(
     message?: string;
     authMode?: "bearer" | "basic";
     env?: Env;
-    base?: string;
   },
 ): Promise<SimpleCommitPackResult> {
   const ref = opts.ref ?? "refs/heads/main";
@@ -1308,7 +1424,6 @@ export async function pushSimpleCommit(
     format: opts.format,
     authMode: opts.authMode,
     env: opts.env,
-    base: opts.base,
   });
   expect(pushResp.status).toBe(200);
   const report = await pushResp.text();
@@ -1317,7 +1432,7 @@ export async function pushSimpleCommit(
   return built;
 }
 
-export interface CreateRepoAndPushResult extends SimpleCommitPackResult {
+interface CreateRepoAndPushResult extends SimpleCommitPackResult {
   repoDid: string;
   key: string;
 }
@@ -1333,7 +1448,6 @@ export async function createRepoAndPush(
     message?: string;
     authMode?: "bearer" | "basic";
     env?: Env;
-    base?: string;
   },
 ): Promise<CreateRepoAndPushResult> {
   const created = await createRepo(
@@ -1346,7 +1460,7 @@ export async function createRepoAndPush(
       spindle: opts.spindle,
       source: opts.source,
     },
-    { env: opts.env, base: opts.base },
+    { env: opts.env },
   );
   const pushed = await pushSimpleCommit(account, created.did, {
     files: opts.files,
@@ -1357,7 +1471,6 @@ export async function createRepoAndPush(
     message: opts.message,
     authMode: opts.authMode,
     env: opts.env,
-    base: opts.base,
   });
   return {
     repoDid: created.did,

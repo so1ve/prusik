@@ -4,6 +4,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ParseError;
+use crate::ids::validated_id;
 
 /// Git object hash format supported by a repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -262,72 +263,13 @@ fn is_valid_repo_path(value: &str) -> bool {
             .all(|part| !part.is_empty() && part != "." && part != ".." && !part.contains('\0'))
 }
 
-macro_rules! validated_git_string {
-    ($name:ident, $label:literal, $validate:expr) => {
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name(String);
-
-        impl $name {
-            pub fn new(value: impl Into<String>) -> Result<Self, ParseError> {
-                let value = value.into();
-                if $validate(&value) {
-                    Ok(Self(value))
-                } else {
-                    Err(ParseError::invalid($label, value))
-                }
-            }
-
-            pub fn as_str(&self) -> &str {
-                &self.0
-            }
-
-            pub fn into_string(self) -> String {
-                self.0
-            }
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.pad(&self.0)
-            }
-        }
-
-        impl AsRef<str> for $name {
-            fn as_ref(&self) -> &str {
-                &self.0
-            }
-        }
-
-        impl FromStr for $name {
-            type Err = ParseError;
-
-            fn from_str(s: &str) -> Result<Self, Self::Err> {
-                Self::new(s)
-            }
-        }
-
-        impl Serialize for $name {
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serializer.serialize_str(&self.0)
-            }
-        }
-
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                let raw = String::deserialize(deserializer)?;
-                Self::new(raw).map_err(serde::de::Error::custom)
-            }
-        }
-    };
-}
-
-validated_git_string!(RefName, "ref name", is_valid_ref_name);
-validated_git_string!(RepoName, "repo name", is_valid_repo_name);
-validated_git_string!(RepoPath, "repo path", is_valid_repo_path);
-validated_git_string!(BranchName, "branch name", |value: &str| {
+validated_id!(RefName, "ref name", check is_valid_ref_name);
+validated_id!(RepoName, "repo name", check is_valid_repo_name);
+validated_id!(RepoPath, "repo path", check is_valid_repo_path);
+validated_id!(BranchName, "branch name", check |value: &str| {
     value.len() <= 244 && is_valid_ref_name(&format!("refs/heads/{value}"))
 });
-validated_git_string!(TagName, "tag name", |value: &str| {
+validated_id!(TagName, "tag name", check |value: &str| {
     is_valid_ref_name(&format!("refs/tags/{value}"))
 });
 

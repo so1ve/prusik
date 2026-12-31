@@ -675,11 +675,7 @@ impl GitReadEngine {
     async fn peel(&self, mut oid: Oid) -> Result<Peeled, ReadsError> {
         let mut expected: Option<ObjectKind> = None;
         for _ in 0..MAX_TAG_DEPTH {
-            let Some((kind, bytes)) = self
-                .objects
-                .read(&oid, crate::MAX_METADATA_OBJECT_BYTES)
-                .await?
-            else {
+            let Some((kind, _)) = self.objects.header(&oid).await? else {
                 return Err(ReadsError::ObjectNotFound(oid));
             };
             if let Some(want) = expected
@@ -696,6 +692,20 @@ impl GitReadEngine {
                 ObjectKind::Tree => return Ok(Peeled::Tree(oid)),
                 ObjectKind::Blob => return Ok(Peeled::Blob(oid)),
                 ObjectKind::Tag => {
+                    let Some((read_kind, bytes)) = self
+                        .objects
+                        .read(&oid, crate::MAX_METADATA_OBJECT_BYTES)
+                        .await?
+                    else {
+                        return Err(ReadsError::ObjectNotFound(oid));
+                    };
+                    if read_kind != ObjectKind::Tag {
+                        return Err(ReadsError::ObjectType {
+                            oid,
+                            expected: ObjectKind::Tag,
+                            actual: read_kind,
+                        });
+                    }
                     let tag = parse_tag(oid.format(), &bytes)?;
                     oid = tag.target;
                     expected = Some(tag.target_kind);
@@ -706,13 +716,6 @@ impl GitReadEngine {
     }
 
     pub(crate) async fn peel_to_commit(&self, oid: Oid) -> Result<Oid, ReadsError> {
-        // Fast check via header if already a commit (avoids reading tag chain).
-        if matches!(
-            self.objects.header(&oid).await?,
-            Some((ObjectKind::Commit, _))
-        ) {
-            return Ok(oid);
-        }
         match self.peel(oid).await? {
             Peeled::Commit(commit) => Ok(commit),
             other => Err(ReadsError::ObjectType {
@@ -757,11 +760,11 @@ impl GitReadEngine {
 
         let headers = self.objects.headers(&public_oids).await?;
         let mut starts = Vec::new();
-        let mut pending_tags: Vec<(Oid, Option<ObjectKind>)> = Vec::new();
+        let mut pending_tags: Vec<Oid> = Vec::new();
         for oid in public_oids {
             match headers.get(&oid) {
                 Some(&(ObjectKind::Commit, _)) => starts.push(oid),
-                Some(&(ObjectKind::Tag, _)) => pending_tags.push((oid, Some(ObjectKind::Tag))),
+                Some(&(ObjectKind::Tag, _)) => pending_tags.push(oid),
                 _ => {}
             }
         }
@@ -779,53 +782,57 @@ impl GitReadEngine {
 
     async fn peel_public_tag_starts(
         &self,
-        mut pending_tags: Vec<(Oid, Option<ObjectKind>)>,
+        mut pending_tags: Vec<Oid>,
         target: Oid,
         starts: &mut Vec<Oid>,
     ) -> Result<bool, ReadsError> {
-        let mut loaded = HashMap::new();
+        let mut seen_tags: HashSet<Oid> = HashSet::new();
         for _ in 0..MAX_TAG_DEPTH {
-            if pending_tags.is_empty() {
+            let tag_oids: Vec<Oid> = dedup_oids(&pending_tags)
+                .into_iter()
+                .filter(|oid| seen_tags.insert(*oid))
+                .collect();
+            if tag_oids.is_empty() {
                 break;
             }
-            let needed: Vec<Oid> = dedup_oids(
-                &pending_tags
-                    .iter()
-                    .map(|(oid, _)| *oid)
-                    .filter(|oid| !loaded.contains_key(oid))
-                    .collect::<Vec<_>>(),
-            );
-            if !needed.is_empty() {
-                let more = self
-                    .objects
-                    .read_batch(&needed, crate::MAX_METADATA_OBJECT_BYTES)
-                    .await?;
-                loaded.extend(more);
-            }
+            let raw_tags = self
+                .objects
+                .read_batch(&tag_oids, crate::MAX_METADATA_OBJECT_BYTES)
+                .await?;
 
-            let mut next_tags = Vec::new();
-            for (oid, expected) in pending_tags {
-                let Some((kind, bytes)) = loaded.get(&oid) else {
+            let mut stepped: Vec<(Oid, ObjectKind)> = Vec::new();
+            for oid in tag_oids {
+                let Some((ObjectKind::Tag, bytes)) = raw_tags.get(&oid) else {
                     continue;
                 };
-                if let Some(want) = expected
-                    && *kind != want
-                {
+                let tag = parse_tag(oid.format(), bytes)?;
+                if matches!(tag.target_kind, ObjectKind::Commit | ObjectKind::Tag) {
+                    stepped.push((tag.target, tag.target_kind));
+                }
+            }
+            if stepped.is_empty() {
+                break;
+            }
+
+            let target_oids = dedup_oids(&stepped.iter().map(|&(oid, _)| oid).collect::<Vec<_>>());
+            let target_headers = self.objects.headers(&target_oids).await?;
+
+            let mut next_tags = Vec::new();
+            for (oid, expected_kind) in stepped {
+                let Some(&(actual_kind, _)) = target_headers.get(&oid) else {
+                    continue;
+                };
+                if actual_kind != expected_kind {
                     continue;
                 }
-                match *kind {
+                match actual_kind {
                     ObjectKind::Commit => {
                         if oid == target {
                             return Ok(true);
                         }
                         starts.push(oid);
                     }
-                    ObjectKind::Tag => {
-                        let tag = parse_tag(oid.format(), bytes)?;
-                        if matches!(tag.target_kind, ObjectKind::Commit | ObjectKind::Tag) {
-                            next_tags.push((tag.target, Some(tag.target_kind)));
-                        }
-                    }
+                    ObjectKind::Tag => next_tags.push(oid),
                     ObjectKind::Tree | ObjectKind::Blob => {}
                 }
             }

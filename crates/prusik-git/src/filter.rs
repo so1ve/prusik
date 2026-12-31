@@ -79,7 +79,7 @@ impl FetchFilter {
 
     /// Evaluates this filter (including any `Combine` tree) into its canonical
     /// [`NormalizedFilter`].
-    pub fn normalize(&self) -> NormalizedFilter {
+    pub(crate) fn normalize(&self) -> NormalizedFilter {
         match self {
             Self::None => NormalizedFilter::NONE,
             Self::BlobNone => NormalizedFilter {

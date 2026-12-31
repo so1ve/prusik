@@ -6,7 +6,7 @@
  * types are generated into `.cloudflare/types/index.d.ts` via
  * `pnpm exec cf workers types` (and automatically by `cf dev` / `cf build`).
  */
-interface OptionalRuntimeSecrets {
+interface OptionalRuntimeEnv {
   PRUSIK_SIGNING_KEY_HEX?: string;
   PRUSIK_ADMIN_SECRET?: string;
   PRUSIK_SSH_GATEWAY_SECRET?: string;
@@ -17,12 +17,12 @@ interface OptionalRuntimeSecrets {
   PRUSIK_S3_SECRET_ACCESS_KEY?: string;
   PRUSIK_S3_BUCKET?: string;
   PRUSIK_COMPUTE_SECRET?: string;
-  NOTIFY_QUEUE?: Queue<import("./runtime/queue.js").SpaceNotifyQueueMessage>;
+  NOTIFY_QUEUE?: Queue<import("./runtime/queue.js").NotifyQueueMessage>;
   PRUSIK_ALLOW_INSECURE_LOOPBACK_FETCH?: string;
 }
 
 declare namespace Cloudflare {
-  interface Env extends OptionalRuntimeSecrets {}
+  interface Env extends OptionalRuntimeEnv {}
 }
 
 declare module "*.wasm" {

@@ -16,11 +16,11 @@ use crate::pack::{RawEntryKind, decode_entry_header, inflate_bounded};
 
 /// Default maximum gap between adjacent pack entries to coalesce into one range
 /// read (64 KiB).
-pub const DEFAULT_COALESCE_GAP_BYTES: u64 = 64 * 1024;
+const DEFAULT_COALESCE_GAP_BYTES: u64 = 64 * 1024;
 
-/// Default maximum byte span of a single coalesced range read window for the
-/// WASM profile (256 KiB).
-pub const DEFAULT_MAX_COALESCE_SPAN_BYTES: u64 = 256 * 1024;
+/// Maximum byte span of a single coalesced range read window for the WASM
+/// profile (256 KiB).
+const WASM_MAX_COALESCE_SPAN_BYTES: u64 = 256 * 1024;
 
 /// `max_pack_bytes` threshold separating the memory-constrained WASM profile
 /// from native / compute container profiles (16 MiB).
@@ -62,7 +62,7 @@ impl ReaderTuning {
             Self {
                 max_whole_pack_cache_bytes: WASM_MAX_WHOLE_PACK_CACHE_BYTES,
                 max_total_pack_cache_bytes: WASM_MAX_TOTAL_PACK_CACHE_BYTES,
-                max_coalesce_span_bytes: DEFAULT_MAX_COALESCE_SPAN_BYTES,
+                max_coalesce_span_bytes: WASM_MAX_COALESCE_SPAN_BYTES,
                 max_concurrent_range_reads: WASM_MAX_CONCURRENT_RANGE_READS,
             }
         } else {
@@ -91,7 +91,7 @@ pub fn pack_object_key(repo: &RepoDid, pack_id: &str) -> String {
 ///
 /// Adjacent ranges are merged whenever `next.start <= current.end + max_gap`
 /// AND `next.end - current.start <= max_span`.
-pub fn coalesce_ranges(ranges: &[Range<u64>], max_gap: u64, max_span: u64) -> Vec<Range<u64>> {
+fn coalesce_ranges(ranges: &[Range<u64>], max_gap: u64, max_span: u64) -> Vec<Range<u64>> {
     if ranges.is_empty() {
         return Vec::new();
     }
@@ -449,7 +449,7 @@ impl PackObjectReader {
     /// Fetches raw on-disk PACK v2 entry bytes (`[pack_offset .. pack_offset +
     /// compressed_len]`) for a batch of [`PackLocation`]s using inline packs
     /// and coalesced range reads.
-    pub async fn read_raw_entries(
+    pub(crate) async fn read_raw_entries(
         &self,
         locations: &[PackLocation],
     ) -> Result<HashMap<Oid, Bytes>, GitError> {
@@ -464,20 +464,11 @@ impl PackObjectReader {
         Ok(out)
     }
 
-    /// Peels an annotated tag (including chained tags) to its underlying
-    /// non-tag target OID.
-    ///
-    /// Returns `Ok(None)` if `oid` is not a tag object or does not exist.
-    pub async fn peel_tag(&self, oid: Oid) -> Result<Option<Oid>, GitError> {
-        match self.peel_tag_chain(oid).await {
-            Ok(Some((_, _, target))) => Ok(Some(target)),
-            Ok(None) | Err(GitError::MissingObject(_)) => Ok(None),
-            Err(err) => Err(err),
-        }
-    }
-
     /// Peels a tag (or chained tags) starting at `oid`, returning every tag
     /// OID traversed alongside `(target_kind, target_oid)`.
+    ///
+    /// Checks object headers before reading object bytes so non-tag targets
+    /// (commits, trees, blobs) are never downloaded or inflated.
     ///
     /// Returns `Ok(None)` when `oid` does not exist or is not a tag, and
     /// `Err(GitError::MissingObject(_))` when a tag points to a missing target.
@@ -508,7 +499,14 @@ impl PackObjectReader {
                     message: format!("invalid tag object: {e}"),
                 }
             })?;
-            current = Oid::from(tag.target());
+            let next = Oid::from(tag.target());
+            let Some((next_kind, _)) = self.header(&next).await? else {
+                return Err(GitError::MissingObject(next));
+            };
+            if next_kind != ObjectKind::Tag {
+                return Ok(Some((tag_oids, next_kind, next)));
+            }
+            current = next;
         }
         Err(GitError::CorruptObject {
             oid: Some(oid),
@@ -985,5 +983,113 @@ impl GitObjectReader for PackObjectReader {
 
     fn prefer_whole_pack_cache(&self) {
         Self::prefer_whole_pack_cache(self);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use prusik_ports::{PackMeta, PackState};
+    use prusik_testutil::git_fixtures::{compute_object_oid, make_tag};
+    use prusik_testutil::{MemObjectStore, MemRepoMetaStore, write_pack_from_objects};
+
+    use super::*;
+    use crate::pack::ingest_pack;
+
+    #[test]
+    fn coalesce_ranges_merges_nearby_windows_within_span_limit() {
+        let ranges = vec![100..200, 250..300, 1000..1100, 1120..1200];
+        assert_eq!(
+            coalesce_ranges(&ranges, 100, 500),
+            vec![100..300, 1000..1200]
+        );
+    }
+
+    #[test]
+    fn peel_tag_chain_checks_target_header_without_reading_non_tag_bytes() {
+        futures::executor::block_on(async {
+            let format = ObjectFormat::Sha1;
+            let repo = RepoDid::new("did:plc:abcdefghijklmnopqrstuvwx").unwrap();
+            let meta = Arc::new(MemRepoMetaStore::with_repo(repo.clone(), "main"));
+            let objects = Arc::new(MemObjectStore::new());
+            let limits = PackLimits::native_default();
+
+            // Store target blob in a remote pack so any read() hits
+            // ObjectStore.
+            let blob = b"remote tagged blob payload\n".repeat(16);
+            let blob_oid = compute_object_oid(format, ObjectKind::Blob, &blob);
+            let (blob_pack, _) = write_pack_from_objects(format, &[(ObjectKind::Blob, &blob)]);
+            let blob_ing = ingest_pack(blob_pack, "blob-remote", format, limits, None, &[])
+                .await
+                .unwrap();
+            objects.insert(
+                pack_object_key(&repo, "blob-remote"),
+                blob_ing.pack_bytes.clone(),
+            );
+            meta.add_pack(
+                &repo,
+                PackMeta {
+                    pack_id: "blob-remote".into(),
+                    level: 0,
+                    byte_size: blob_ing.pack_bytes.len() as u64,
+                    object_count: blob_ing.object_count,
+                    inline_bytes: None,
+                    state: PackState::Active,
+                    created_at_secs: 1_700_000_000,
+                    clean: false,
+                },
+                blob_ing.objects,
+                Vec::new(),
+            );
+
+            // Store chained annotated tags inline so reading the tags performs
+            // 0 ObjectStore operations.
+            let inner_tag = make_tag(blob_oid, ObjectKind::Blob, "inner", None, "inner\n");
+            let inner_oid = compute_object_oid(format, ObjectKind::Tag, &inner_tag);
+            let outer_tag = make_tag(inner_oid, ObjectKind::Tag, "outer", None, "outer\n");
+            let outer_oid = compute_object_oid(format, ObjectKind::Tag, &outer_tag);
+            let (tag_pack, _) = write_pack_from_objects(
+                format,
+                &[(ObjectKind::Tag, &inner_tag), (ObjectKind::Tag, &outer_tag)],
+            );
+            let tag_ing = ingest_pack(tag_pack, "tags-inline", format, limits, None, &[])
+                .await
+                .unwrap();
+            meta.add_pack(
+                &repo,
+                PackMeta {
+                    pack_id: "tags-inline".into(),
+                    level: 0,
+                    byte_size: tag_ing.pack_bytes.len() as u64,
+                    object_count: tag_ing.object_count,
+                    inline_bytes: Some(tag_ing.pack_bytes),
+                    state: PackState::Active,
+                    created_at_secs: 1_700_000_001,
+                    clean: false,
+                },
+                tag_ing.objects,
+                Vec::new(),
+            );
+
+            let reader = PackObjectReader::new(
+                repo,
+                format,
+                Arc::clone(&meta) as Arc<dyn GitMetaReader>,
+                Arc::clone(&objects) as Arc<dyn ObjectStore>,
+                limits,
+            );
+
+            objects.reset_counts();
+            let peeled = reader.peel_tag_chain(outer_oid).await.unwrap().unwrap();
+            assert_eq!(
+                peeled,
+                (vec![outer_oid, inner_oid], ObjectKind::Blob, blob_oid)
+            );
+            assert_eq!(objects.get_count(), 0);
+            assert_eq!(objects.range_read_count(), 0);
+
+            assert_eq!(reader.peel_tag_chain(blob_oid).await.unwrap(), None);
+            assert_eq!(objects.get_count(), 0);
+            assert_eq!(objects.range_read_count(), 0);
+        });
     }
 }

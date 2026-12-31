@@ -2,7 +2,6 @@ import { DurableObject } from "cloudflare:workers";
 import { PortBridgeError, errJson, okJson } from "../../lib/errors.js";
 import {
   doMigrateRepo,
-  doRepoAlarmRpc,
   doRepoClearStaged,
   doRepoPreflightPush,
   doRepoRpc,
@@ -38,33 +37,25 @@ function parseJsonOrNull(raw: string): unknown {
   }
 }
 
-function stagedPushIndexKey(payloadJson: string): string | null {
+function extractStagedIndexKey(payloadJson: string, field: "pack" | "objects"): string | null {
+  if (!payloadJson.includes('"staged"')) {
+    return null;
+  }
   const parsed = parseJsonOrNull(payloadJson);
   if (typeof parsed !== "object" || parsed === null) {
     return null;
   }
-  const pack = (parsed as { pack?: unknown }).pack;
-  if (typeof pack !== "object" || pack === null) {
+  let container: unknown = (parsed as Record<string, unknown>)[field];
+  if (field === "pack") {
+    if (typeof container !== "object" || container === null) {
+      return null;
+    }
+    container = (container as { index?: unknown }).index;
+  }
+  if (typeof container !== "object" || container === null) {
     return null;
   }
-  const index = (pack as { index?: unknown }).index;
-  if (typeof index !== "object" || index === null) {
-    return null;
-  }
-  const rec = index as { kind?: unknown; index_key?: unknown };
-  return rec.kind === "staged" && typeof rec.index_key === "string" ? rec.index_key : null;
-}
-
-function stagedCompactionIndexKey(payloadJson: string): string | null {
-  const parsed = parseJsonOrNull(payloadJson);
-  if (typeof parsed !== "object" || parsed === null) {
-    return null;
-  }
-  const objects = (parsed as { objects?: unknown }).objects;
-  if (typeof objects !== "object" || objects === null) {
-    return null;
-  }
-  const rec = objects as { kind?: unknown; index_key?: unknown };
+  const rec = container as { kind?: unknown; index_key?: unknown };
   return rec.kind === "staged" && typeof rec.index_key === "string" ? rec.index_key : null;
 }
 
@@ -113,6 +104,7 @@ async function executeStagedRpc(
   payloadJson: string,
   indexKey: string,
   replace: boolean,
+  onGitWrite?: () => void,
 ): Promise<string> {
   const stageId = crypto.randomUUID();
   try {
@@ -127,6 +119,8 @@ async function executeStagedRpc(
     );
     if (outcome.envelopeJson.startsWith('{"err":')) {
       doRepoClearStaged(sqlHost, stageId);
+    } else {
+      onGitWrite?.();
     }
     return await finalizeRepoRpcOutcome(storage, sqlHost, method, outcome);
   } catch (err) {
@@ -146,15 +140,25 @@ export async function commitPushWithBucket(
   bucket: Pick<R2Bucket, "get">,
   payloadJson: string,
   sqlHost: SqlHost = createSqlHost(storage),
+  onGitWrite?: () => void,
 ): Promise<string> {
-  const indexKey = stagedPushIndexKey(payloadJson);
+  const indexKey = extractStagedIndexKey(payloadJson, "pack");
   if (indexKey !== null) {
     const preflightEnv = doRepoPreflightPush(sqlHost, payloadJson);
     if (preflightEnv.startsWith('{"err":')) {
       logUnexpectedRpcEnvelopeError("RepoDO RPC", "commitPush", preflightEnv);
       return preflightEnv;
     }
-    return executeStagedRpc(storage, sqlHost, bucket, "commitPush", payloadJson, indexKey, false);
+    return executeStagedRpc(
+      storage,
+      sqlHost,
+      bucket,
+      "commitPush",
+      payloadJson,
+      indexKey,
+      false,
+      onGitWrite,
+    );
   }
 
   const outcome = doRepoRpc(
@@ -165,6 +169,9 @@ export async function commitPushWithBucket(
     nowUnixMicros(),
     null,
   );
+  if (!outcome.envelopeJson.startsWith('{"err":')) {
+    onGitWrite?.();
+  }
   return finalizeRepoRpcOutcome(storage, sqlHost, "commitPush", outcome);
 }
 
@@ -177,6 +184,7 @@ export async function commitPushWithBucket(
  */
 export class RepoDO extends DurableObject<Env> {
   private readonly sqlHost: SqlHost;
+  private gitWriteGen = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -185,6 +193,10 @@ export class RepoDO extends DurableObject<Env> {
       doMigrateRepo(this.sqlHost, nowUnixSecs());
     });
   }
+
+  private bumpGitWriteGen = (): void => {
+    this.gitWriteGen += 1;
+  };
 
   /**
    * Unified JSON RPC dispatcher called by `HostBridge.repoRpc`.
@@ -219,6 +231,7 @@ export class RepoDO extends DurableObject<Env> {
           this.env.OBJECTS,
           snapshotKey as string,
           includeCommits,
+          () => this.gitWriteGen,
         );
         return okJson(null);
       } catch (err) {
@@ -229,13 +242,26 @@ export class RepoDO extends DurableObject<Env> {
     }
 
     if (method === "commitPush") {
-      return commitPushWithBucket(this.ctx.storage, this.env.OBJECTS, payloadJson, this.sqlHost);
+      return commitPushWithBucket(
+        this.ctx.storage,
+        this.env.OBJECTS,
+        payloadJson,
+        this.sqlHost,
+        this.bumpGitWriteGen,
+      );
     }
 
     if (method === "applyCompaction") {
-      const indexKey = stagedCompactionIndexKey(payloadJson);
+      const indexKey = extractStagedIndexKey(payloadJson, "objects");
       if (indexKey !== null) {
-        const metaEnv = doRepoAlarmRpc(this.sqlHost, "loadRepoMeta", "{}", nowUnixSecs());
+        const metaEnv = doRepoRpc(
+          this.sqlHost,
+          "getRepo",
+          "{}",
+          nowUnixSecs(),
+          nowUnixMicros(),
+          null,
+        ).envelopeJson;
         if (metaEnv.startsWith('{"err":')) {
           logUnexpectedRpcEnvelopeError("RepoDO RPC", method, metaEnv);
           return metaEnv;
@@ -252,6 +278,7 @@ export class RepoDO extends DurableObject<Env> {
           payloadJson,
           indexKey,
           true,
+          this.bumpGitWriteGen,
         );
       }
     }
@@ -264,12 +291,18 @@ export class RepoDO extends DurableObject<Env> {
       nowUnixMicros(),
       null,
     );
+    if (
+      (method === "applyCompaction" || method === "deleteRepo") &&
+      !outcome.envelopeJson.startsWith('{"err":')
+    ) {
+      this.bumpGitWriteGen();
+    }
     return finalizeRepoRpcOutcome(this.ctx.storage, this.sqlHost, method, outcome);
   }
 
   override async alarm(): Promise<void> {
     const meta = unwrapRpcEnvelope<HostedRepoDto | null>(
-      doRepoAlarmRpc(this.sqlHost, "loadRepoMeta", "{}", nowUnixSecs()),
+      doRepoRpc(this.sqlHost, "getRepo", "{}", nowUnixSecs(), nowUnixMicros(), null).envelopeJson,
     );
     if (!meta) {
       return;

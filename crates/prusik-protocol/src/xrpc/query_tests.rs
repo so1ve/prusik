@@ -28,7 +28,6 @@ fn derived_protocol_query_types_round_trip_and_validate() {
             .unwrap();
     assert_eq!(decoded_no_cid.cid, None);
 
-    // Missing or empty required field fails with `missing <key> parameter`.
     let missing_rkey =
         decode_query_str::<GetRecordParams>("repo=did:plc:a&collection=app.bsky.a").unwrap_err();
     assert_eq!(missing_rkey.code(), "InvalidRequest");
@@ -50,10 +49,6 @@ fn derived_protocol_query_types_round_trip_and_validate() {
         sync
     );
 
-    let sync_no_since: SyncGetRepoParams =
-        decode_query_str(&format!("did={}", did.as_str())).unwrap();
-    assert_eq!(sync_no_since.since, None);
-
     let bad_did = decode_query_str::<SyncGetRepoParams>("did=not-a-did").unwrap_err();
     assert_eq!(bad_did.code(), "InvalidRequest");
     assert!(bad_did.message().contains("invalid did parameter"));
@@ -66,6 +61,7 @@ fn derived_protocol_query_types_round_trip_and_validate() {
 }
 
 #[derive(Debug, PartialEq, Eq, XrpcQuery)]
+#[query(decode_only)]
 struct ListRecordsLike {
     collection: RecordCollection,
     rkey: Option<RecordRkey>,
@@ -83,20 +79,11 @@ fn limit_clamping_and_default_bool_behave_as_specified() {
     assert_eq!(defaults.limit, 50);
     assert_eq!(defaults.cursor, None);
     assert!(!defaults.reverse);
-    // `false` bool is omitted on encode.
-    assert_eq!(
-        encode_query_str(&defaults),
-        "collection=org.tangled.track.ticket&limit=50"
-    );
 
     let clamped_low: ListRecordsLike =
         decode_query_str("collection=org.tangled.track.ticket&limit=0&reverse=1").unwrap();
     assert_eq!(clamped_low.limit, 1);
     assert!(clamped_low.reverse);
-    assert_eq!(
-        encode_query_str(&clamped_low),
-        "collection=org.tangled.track.ticket&limit=1&reverse=true"
-    );
 
     let clamped_high: ListRecordsLike =
         decode_query_str("collection=org.tangled.track.ticket&limit=9999&reverse=true").unwrap();
@@ -115,43 +102,37 @@ fn limit_clamping_and_default_bool_behave_as_specified() {
 }
 
 #[derive(Debug, PartialEq, Eq, XrpcQuery)]
+#[query(decode_only)]
 struct StrictLimitAndOptLimit {
     #[query(limit(default = 100, max = 1000, strict))]
     limit: usize,
+    #[query(limit(default = 10, max = 100, strict))]
+    signed_limit: i32,
     #[query(rename = "pageSize", opt_limit)]
     page_size: Option<usize>,
     #[query(rename = "ref", default)]
     refspec: String,
-    #[query(skip)]
-    internal_cap: Option<u64>,
 }
 
 #[test]
-fn strict_limit_opt_limit_default_string_rename_and_skip() {
+fn strict_limit_rejects_zero_negative_and_overflow() {
     let def: StrictLimitAndOptLimit = decode_query_str("").unwrap();
     assert_eq!(
         def,
         StrictLimitAndOptLimit {
             limit: 100,
+            signed_limit: 10,
             page_size: None,
             refspec: String::new(),
-            internal_cap: None,
         }
     );
-    assert_eq!(encode_query_str(&def), "limit=100");
 
     let custom: StrictLimitAndOptLimit =
-        decode_query_str("limit=250&pageSize=25&ref=main").unwrap();
-    assert_eq!(
-        custom,
-        StrictLimitAndOptLimit {
-            limit: 250,
-            page_size: Some(25),
-            refspec: "main".to_owned(),
-            internal_cap: None,
-        }
-    );
-    assert_eq!(encode_query_str(&custom), "limit=250&pageSize=25&ref=main");
+        decode_query_str("limit=250&signed_limit=1&pageSize=25&ref=main").unwrap();
+    assert_eq!(custom.limit, 250);
+    assert_eq!(custom.signed_limit, 1);
+    assert_eq!(custom.page_size, Some(25));
+    assert_eq!(custom.refspec, "main");
 
     let zero = decode_query_str::<StrictLimitAndOptLimit>("limit=0").unwrap_err();
     assert_eq!(zero.message(), "limit must be between 1 and 1000");
@@ -159,11 +140,15 @@ fn strict_limit_opt_limit_default_string_rename_and_skip() {
     let over = decode_query_str::<StrictLimitAndOptLimit>("limit=1001").unwrap_err();
     assert_eq!(over.message(), "limit must be between 1 and 1000");
 
+    let negative = decode_query_str::<StrictLimitAndOptLimit>("signed_limit=-5").unwrap_err();
+    assert_eq!(negative.message(), "signed_limit must be between 1 and 100");
+
     let bad_opt = decode_query_str::<StrictLimitAndOptLimit>("pageSize=abc").unwrap_err();
     assert_eq!(bad_opt.message(), "pageSize must be an integer");
 }
 
 #[derive(Debug, PartialEq, Eq, XrpcQuery)]
+#[query(decode_only)]
 struct CsvParams {
     #[query(csv)]
     paths: Vec<String>,
@@ -172,26 +157,24 @@ struct CsvParams {
 }
 
 #[test]
-fn csv_splitting_limits_and_round_trip() {
+fn csv_splitting_bails_before_parsing_past_max() {
     let parsed: CsvParams =
-        decode_query_str("paths=src/a.rs,+src/b.rs,&paths=README.md&ids=1,2&ids=3").unwrap();
+        decode_query_str("paths=src/a.rs,+src/b.rs,&paths=README.md&ids=1,2&ids=3,,,").unwrap();
     assert_eq!(parsed.paths, vec!["src/a.rs", "src/b.rs", "README.md"]);
     assert_eq!(parsed.ids, vec![1, 2, 3]);
-
-    let encoded = encode_query_str(&parsed);
-    assert_eq!(decode_query_str::<CsvParams>(&encoded).unwrap(), parsed);
-
-    // Optional `paths` may be empty; `ids` is `non_empty`.
-    let no_paths: CsvParams = decode_query_str("ids=7").unwrap();
-    assert!(no_paths.paths.is_empty());
-    assert_eq!(no_paths.ids, vec![7]);
-    assert_eq!(encode_query_str(&no_paths), "ids=7");
 
     let missing_ids = decode_query_str::<CsvParams>("paths=a&ids=,,").unwrap_err();
     assert_eq!(missing_ids.message(), "missing ids parameter");
 
-    let too_many = decode_query_str::<CsvParams>("ids=1,2,3,4").unwrap_err();
-    assert_eq!(too_many.message(), "requested 4 ids exceeds limit 3");
+    // Must reject on item max + 1 BEFORE calling seg.parse::<u32>() so an
+    // invalid item after `max` valid items triggers the max-exceeded error
+    // rather than a parse error.
+    let too_many_with_invalid_tail =
+        decode_query_str::<CsvParams>("ids=1,2,3,not-a-number").unwrap_err();
+    assert_eq!(
+        too_many_with_invalid_tail.message(),
+        "requested ids exceeds limit 3"
+    );
 
     let bad_id = decode_query_str::<CsvParams>("ids=1,oops").unwrap_err();
     assert_eq!(bad_id.message(), "invalid ids: oops");
@@ -219,8 +202,11 @@ struct CustomParserQuery {
     sort_order: SortOrder,
 }
 
+#[derive(Debug, PartialEq, Eq, XrpcQuery)]
+struct EmptyParams;
+
 #[test]
-fn custom_parse_rename_all_and_decode_only() {
+fn custom_parse_camel_case_and_unit_struct_work_cleanly() {
     let parsed: CustomParserQuery =
         decode_query_str("repoDid=did%3Aplc%3Aabc&sortOrder=desc").unwrap();
     assert_eq!(parsed.repo_did.as_str(), "did:plc:abc");
@@ -232,24 +218,8 @@ fn custom_parse_rename_all_and_decode_only() {
     let bad = decode_query_str::<CustomParserQuery>("repoDid=did%3Aplc%3Aabc&sortOrder=sideways")
         .unwrap_err();
     assert_eq!(bad.message(), "order must be 'asc' or 'desc'");
-}
 
-#[derive(Debug, PartialEq, Eq, XrpcQuery)]
-struct EmptyParams;
-
-#[derive(Debug, PartialEq, Eq, XrpcQuery)]
-struct AllSkippedParams {
-    #[query(skip)]
-    flag: bool,
-}
-
-#[test]
-fn unit_and_all_skipped_structs_work_cleanly() {
     let pairs = parse_query_str("ignored=1");
     assert_eq!(EmptyParams::decode_query(&pairs).unwrap(), EmptyParams);
     assert_eq!(encode_query_str(&EmptyParams), "");
-
-    let skipped = AllSkippedParams::decode_query(&pairs).unwrap();
-    assert_eq!(skipped, AllSkippedParams { flag: false });
-    assert_eq!(encode_query_str(&skipped), "");
 }

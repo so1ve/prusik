@@ -28,7 +28,6 @@ pub struct LsRefsRequest {
     pub peel: bool,
     pub unborn: bool,
     pub ref_prefixes: Vec<String>,
-    pub agent: Option<String>,
     pub object_format: Option<ObjectFormat>,
 }
 
@@ -67,8 +66,6 @@ pub enum FetchNegotiation {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PackTransferOptions {
     pub ofs_delta: bool,
-    pub thin_pack: bool,
-    pub include_tag: bool,
 }
 
 /// Parsed protocol v2 `command=fetch` request.
@@ -83,7 +80,6 @@ pub struct FetchRequest {
     pub filter: FetchFilter,
     pub shallow: Vec<Oid>,
     pub deepen: DeepenSpec,
-    pub agent: Option<String>,
     pub object_format: Option<ObjectFormat>,
 }
 
@@ -93,7 +89,6 @@ pub struct ObjectInfoRequest {
     pub size: bool,
     pub object_type: bool,
     pub oids: Vec<Oid>,
-    pub agent: Option<String>,
     pub object_format: Option<ObjectFormat>,
 }
 
@@ -103,7 +98,6 @@ pub struct ObjectInfoRequest {
 pub enum MultiAckMode {
     #[default]
     None,
-    Basic,
     Detailed,
 }
 
@@ -115,9 +109,7 @@ pub struct V1UploadCaps {
     pub pack_options: PackTransferOptions,
     pub no_done: bool,
     pub no_progress: bool,
-    pub filter: bool,
     pub object_format: Option<ObjectFormat>,
-    pub agent: Option<String>,
 }
 
 impl V1UploadCaps {
@@ -175,7 +167,6 @@ fn parse_v2_request(
     expected_format: ObjectFormat,
 ) -> Result<UploadPackRequest, GitError> {
     let mut command: Option<&str> = None;
-    let mut agent: Option<String> = None;
     let mut object_format: Option<ObjectFormat> = None;
 
     for raw in caps {
@@ -190,8 +181,6 @@ fn parse_v2_request(
                 ));
             }
             command = Some(cmd);
-        } else if let Some(val) = line.strip_prefix("agent=") {
-            agent = Some(val.to_string());
         } else if let Some(val) = line.strip_prefix("object-format=") {
             object_format = Some(parse_object_format_cap(val, expected_format)?);
         }
@@ -199,14 +188,12 @@ fn parse_v2_request(
 
     match command {
         Some("ls-refs") => {
-            parse_v2_ls_refs_args(args, agent, object_format).map(UploadPackRequest::V2LsRefs)
+            parse_v2_ls_refs_args(args, object_format).map(UploadPackRequest::V2LsRefs)
         }
-        Some("fetch") => parse_v2_fetch_args(args, expected_format, agent, object_format)
+        Some("fetch") => parse_v2_fetch_args(args, expected_format, object_format)
             .map(UploadPackRequest::V2Fetch),
-        Some("object-info") => {
-            parse_v2_object_info_args(args, expected_format, agent, object_format)
-                .map(UploadPackRequest::V2ObjectInfo)
-        }
+        Some("object-info") => parse_v2_object_info_args(args, expected_format, object_format)
+            .map(UploadPackRequest::V2ObjectInfo),
         Some(other) => Err(GitError::Protocol(format!(
             "unsupported protocol v2 command: {other}"
         ))),
@@ -218,11 +205,9 @@ fn parse_v2_request(
 
 fn parse_v2_ls_refs_args(
     args: &[&[u8]],
-    agent: Option<String>,
     object_format: Option<ObjectFormat>,
 ) -> Result<LsRefsRequest, GitError> {
     let mut req = LsRefsRequest {
-        agent,
         object_format,
         ..LsRefsRequest::default()
     };
@@ -253,7 +238,6 @@ fn parse_v2_ls_refs_args(
 fn parse_v2_fetch_args(
     args: &[&[u8]],
     expected_format: ObjectFormat,
-    agent: Option<String>,
     object_format: Option<ObjectFormat>,
 ) -> Result<FetchRequest, GitError> {
     let mut wants = Vec::new();
@@ -274,15 +258,13 @@ fn parse_v2_fetch_args(
             wait_for_done = true;
         } else if line == "ofs-delta" {
             pack_options.ofs_delta = true;
-        } else if line == "thin-pack" {
-            pack_options.thin_pack = true;
         } else if line == "no-progress" {
             no_progress = true;
         } else if line == "sideband-all" {
             sideband_all = true;
-        } else if line == "include-tag" {
-            pack_options.include_tag = true;
-        } else if common.try_parse_line(line, expected_format)? {
+        } else if matches!(line, "thin-pack" | "include-tag")
+            || common.try_parse_line(line, expected_format)?
+        {
         } else if line.starts_with("want-ref ") || line.starts_with("packfile-uris ") {
             return Err(GitError::Protocol(format!(
                 "unsupported fetch argument: {line}"
@@ -312,7 +294,6 @@ fn parse_v2_fetch_args(
         filter: common.filter,
         shallow: common.shallow,
         deepen: common.deepen,
-        agent,
         object_format,
     })
 }
@@ -320,11 +301,9 @@ fn parse_v2_fetch_args(
 fn parse_v2_object_info_args(
     args: &[&[u8]],
     expected_format: ObjectFormat,
-    agent: Option<String>,
     object_format: Option<ObjectFormat>,
 ) -> Result<ObjectInfoRequest, GitError> {
     let mut req = ObjectInfoRequest {
-        agent,
         object_format,
         ..ObjectInfoRequest::default()
     };
@@ -407,11 +386,6 @@ fn parse_v1_caps<'a>(
 
     for cap in tokens {
         match cap {
-            "multi_ack" => {
-                if caps.multi_ack == MultiAckMode::None {
-                    caps.multi_ack = MultiAckMode::Basic;
-                }
-            }
             "multi_ack_detailed" => caps.multi_ack = MultiAckMode::Detailed,
             "no-done" => caps.no_done = true,
             "side-band" => {
@@ -421,15 +395,11 @@ fn parse_v1_caps<'a>(
             }
             "side-band-64k" => caps.side_band = SideBandMode::Large64k,
             "ofs-delta" => caps.pack_options.ofs_delta = true,
-            "thin-pack" => caps.pack_options.thin_pack = true,
             "no-progress" => caps.no_progress = true,
-            "include-tag" => caps.pack_options.include_tag = true,
-            "filter" => caps.filter = true,
+            "multi_ack" | "thin-pack" | "include-tag" | "filter" => {}
             other => {
                 if let Some(val) = other.strip_prefix("object-format=") {
                     caps.object_format = Some(parse_object_format_cap(val, expected_format)?);
-                } else if let Some(val) = other.strip_prefix("agent=") {
-                    caps.agent = Some(val.to_string());
                 }
             }
         }
@@ -726,11 +696,21 @@ pub fn format_v1_upload_pack_response(
         pkt::write_line_truncated(&mut out, "NAK");
     }
 
-    if caps.uses_sideband() {
-        pkt::write_band_chunks(&mut out, SidebandChannel::Data, pack_bytes);
-        pkt::write_flush(&mut out);
-    } else {
-        out.extend_from_slice(pack_bytes);
+    match caps.side_band {
+        SideBandMode::None => out.extend_from_slice(pack_bytes),
+        SideBandMode::Standard => {
+            pkt::write_band_chunks_capped(
+                &mut out,
+                SidebandChannel::Data,
+                pack_bytes,
+                pkt::MAX_STANDARD_SIDEBAND_DATA,
+            );
+            pkt::write_flush(&mut out);
+        }
+        SideBandMode::Large64k => {
+            pkt::write_band_chunks(&mut out, SidebandChannel::Data, pack_bytes);
+            pkt::write_flush(&mut out);
+        }
     }
 
     out

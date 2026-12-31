@@ -53,14 +53,6 @@ impl RefsRecord {
         )
     }
 
-    pub fn record_type(&self) -> &str {
-        &self.record_type
-    }
-
-    pub fn default_branch(&self) -> &BranchName {
-        &self.default_branch
-    }
-
     /// Encodes the record to canonical DAG-CBOR.
     pub fn to_record_body(&self) -> SocialResult<RecordBody> {
         RecordBody::from_cbor(self).map_err(|err| WireError::internal(err.to_string()))

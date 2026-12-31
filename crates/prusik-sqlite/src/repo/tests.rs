@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use base64::Engine;
@@ -11,7 +12,7 @@ use prusik_ports::{
     PackState, PortError, PrivateOpsPage, PushCommitTx, PushPack, RecordCidEntry, RecordCommitTx,
     RecordVersionWrite, RecordVersionsPage, RecordWrite, RecordWriteKind, RefSnapshot, RefUpdate,
     RepoPatch, SignedAtCommit, SocialIndexEntry, SocialStanding, SpaceLease, StoredBlobMeta,
-    StoredLfsObject, StoredRecord, SwapCondition,
+    StoredLfsObject, StoredRecord, SwapCondition, refs_snapshot_digest,
 };
 use prusik_types::{
     AccountDid, BlobCid, BranchName, ContributionPolicy, HandoverPhase, ImportStatusKind, KnotId,
@@ -21,12 +22,13 @@ use prusik_types::{
 use serde_json::json;
 
 use super::rpc::{
-    FailedImportInfo, OutboxFailureInfo, RepoAlarmHints, RepoRpcOutcome,
-    UNREFERENCED_LFS_GRACE_SECS, dispatch_repo_alarm_rpc, dispatch_repo_rpc, preflight_staged_push,
+    BlobCidReq, FailedImportInfo, LookupObjectsReq, OutboxFailureInfo, RepoAlarmHints,
+    RepoRpcOutcome, UNREFERENCED_LFS_GRACE_SECS, dispatch_repo_alarm_rpc, dispatch_repo_rpc,
+    preflight_staged_push,
 };
 use super::{atproto, git, lfs, lifecycle, maintenance, schema};
 use crate::migrations::REPO_MIGRATIONS;
-use crate::session::{SqlExt, SqlParam, SqlSession, apply_migrations};
+use crate::session::{MAX_PORTABLE_SQL_INT, SqlExt, SqlParam, SqlSession, apply_migrations};
 use crate::test_support::{RusqliteSession, decode_err, decode_ok, sample_repo, sha1_oid};
 
 const NOW_SECS: i64 = 1_700_000_000;
@@ -310,7 +312,10 @@ fn inline_push_respects_100_param_cap_delta_upgrade_lookup_and_empty_inline_byte
         &rpc_call(
             &session,
             "lookupObjects",
-            &json!({ "oids": query_oids, "max_delta_depth": 0 }),
+            &LookupObjectsReq {
+                oids: Cow::Borrowed(&query_oids),
+                max_delta_depth: 0,
+            },
             None,
         )
         .envelope_json,
@@ -579,6 +584,7 @@ fn staged_index_preflight_atomic_merge_cas_rollback_and_compaction() {
         },
         retire_pack_ids: vec!["pack-staged-l0".to_owned()],
         retiring_at: UnixSeconds::new(NOW_SECS + 300),
+        expected_refs_digest: None,
     };
     let compact_out = rpc_call(&session, "applyCompaction", &swap_tx, Some(compact_stage));
     decode_ok::<()>(&compact_out.envelope_json);
@@ -1186,13 +1192,7 @@ fn atproto_records_versions_export_car_blobs_social_spaces_jti_and_private_ops()
         );
     }
     let meta1: Option<StoredBlobMeta> = decode_ok(
-        &rpc_call(
-            &session,
-            "getBlobMeta",
-            &json!({ "cid": blob1.to_string() }),
-            None,
-        )
-        .envelope_json,
+        &rpc_call(&session, "getBlobMeta", &BlobCidReq { cid: blob1 }, None).envelope_json,
     );
     assert_eq!(meta1.unwrap().size, 8);
     let page: BlobListPage = decode_ok(
@@ -1296,13 +1296,27 @@ fn lfs_hints_and_all_alarm_maintenance_rpcs() {
     let oid1 = Sha256Digest::hash(b"lfs-1");
     let oid2 = Sha256Digest::hash(b"lfs-2");
 
-    // Initially no LFS objects and no alarms.
-    assert!(!decode_ok::<bool>(&dispatch_repo_alarm_rpc(
-        &session,
-        "hasLfsObjects",
-        "{}",
-        NOW_SECS
-    )));
+    // Initially no LFS objects and no alarms; dead alarm RPCs return
+    // Unsupported.
+    assert!(!lfs::has_lfs_objects(&session).unwrap());
+    assert!(matches!(
+        decode_err(&dispatch_repo_alarm_rpc(
+            &session,
+            "hasLfsObjects",
+            "{}",
+            NOW_SECS
+        )),
+        PortError::Unsupported(_)
+    ));
+    assert!(matches!(
+        decode_err(&dispatch_repo_alarm_rpc(
+            &session,
+            "loadRepoMeta",
+            "{}",
+            NOW_SECS
+        )),
+        PortError::Unsupported(_)
+    ));
     assert_eq!(
         decode_ok::<Option<i64>>(&dispatch_repo_alarm_rpc(
             &session,
@@ -1410,16 +1424,9 @@ fn lfs_hints_and_all_alarm_maintenance_rpcs() {
     );
     assert_eq!(deleted_lfs, 1);
 
-    // Alarm queries: loadRepoMeta, pendingOutbox, recordOutboxFailure,
-    // markOutboxDelivered, scheduleCompaction/takeDueCompaction,
-    // expiredRetiringPacks, deferRetiringPacks, deleteRetiredPacks,
-    // nextAlarmAtSecs.
-    let meta: Option<HostedRepo> = decode_ok(&dispatch_repo_alarm_rpc(
-        &session,
-        "loadRepoMeta",
-        "{}",
-        NOW_SECS,
-    ));
+    // Repo metadata loads through canonical repoRpc("getRepo").
+    let meta: Option<HostedRepo> =
+        decode_ok(&rpc_call(&session, "getRepo", &json!({}), None).envelope_json);
     assert_eq!(meta.unwrap().did, repo.did);
 
     let rev = Tid::from_parts(NOW_MICROS, 7).unwrap();
@@ -1966,6 +1973,7 @@ fn apply_compaction_pack_clean_invariants() {
             },
             retire_pack_ids: retire,
             retiring_at: UnixSeconds::new(NOW_SECS + 900),
+            expected_refs_digest: None,
         }
     };
 
@@ -2062,4 +2070,320 @@ fn apply_compaction_pack_clean_invariants() {
         .collect();
     assert_eq!(active_keep.len(), 1);
     assert!(!active_keep[0].clean);
+}
+
+#[test]
+fn apply_compaction_forces_clean_false_on_concurrent_ref_delete_or_force_push() {
+    let c1 = sha1_oid(0x71, 1);
+    let c2 = sha1_oid(0x71, 2);
+
+    let seed_two_refs = || -> (RusqliteSession, String) {
+        let (session, _) = setup_repo();
+        git::commit_push(
+            &session,
+            NOW_SECS,
+            &PushCommitTx {
+                ref_updates: vec![
+                    RefUpdate {
+                        name: RefName::new("refs/heads/main").unwrap(),
+                        transition: RefTransition::Create { new: c2 },
+                    },
+                    RefUpdate {
+                        name: RefName::new("refs/heads/feat").unwrap(),
+                        transition: RefTransition::Create { new: c1 },
+                    },
+                ],
+                new_default_branch: None,
+                pack: Some(PushPack {
+                    meta: PackMeta {
+                        pack_id: "l0-base".to_owned(),
+                        level: 0,
+                        byte_size: 1024,
+                        object_count: 2,
+                        inline_bytes: None,
+                        state: PackState::Active,
+                        created_at_secs: NOW_SECS,
+                        clean: true,
+                    },
+                    index: PackIndex::Inline {
+                        objects: vec![
+                            PackLocation {
+                                oid: c1,
+                                kind: ObjectKind::Commit,
+                                pack_id: "l0-base".to_owned(),
+                                pack_offset: 12,
+                                compressed_len: 10,
+                                uncompressed_len: 10,
+                                delta_base: None,
+                            },
+                            PackLocation {
+                                oid: c2,
+                                kind: ObjectKind::Commit,
+                                pack_id: "l0-base".to_owned(),
+                                pack_offset: 24,
+                                compressed_len: 10,
+                                uncompressed_len: 10,
+                                delta_base: None,
+                            },
+                        ],
+                        commits: vec![],
+                    },
+                }),
+                record_writes: vec![],
+                at_commit: None,
+                outbox: None,
+            },
+            None,
+        )
+        .unwrap();
+
+        let snap = git::list_refs(&session).unwrap();
+        let digest = refs_snapshot_digest(snap.refs.iter().map(|(name, oid)| (name.as_str(), oid)));
+        (session, digest)
+    };
+
+    let make_swap = |pack_id: &str, expected_digest: String| CompactionSwapTx {
+        new_pack: PackMeta {
+            pack_id: pack_id.to_owned(),
+            level: 1,
+            byte_size: 512,
+            object_count: 2,
+            inline_bytes: None,
+            state: PackState::Active,
+            created_at_secs: NOW_SECS + 10,
+            clean: true,
+        },
+        objects: CompactionIndex::Inline {
+            objects: vec![
+                PackLocation {
+                    oid: c1,
+                    kind: ObjectKind::Commit,
+                    pack_id: pack_id.to_owned(),
+                    pack_offset: 12,
+                    compressed_len: 10,
+                    uncompressed_len: 10,
+                    delta_base: None,
+                },
+                PackLocation {
+                    oid: c2,
+                    kind: ObjectKind::Commit,
+                    pack_id: pack_id.to_owned(),
+                    pack_offset: 24,
+                    compressed_len: 10,
+                    uncompressed_len: 10,
+                    delta_base: None,
+                },
+            ],
+        },
+        retire_pack_ids: vec!["l0-base".to_owned()],
+        retiring_at: UnixSeconds::new(NOW_SECS + 900),
+        expected_refs_digest: Some(expected_digest),
+    };
+
+    // 1. Unchanged refs -> matching digest preserves clean = true.
+    let (s_match, digest_match) = seed_two_refs();
+    git::apply_compaction(&s_match, &make_swap("l1-match", digest_match), None).unwrap();
+    let active_match: Vec<PackMeta> = git::list_pack_headers(&s_match)
+        .unwrap()
+        .into_iter()
+        .filter(|p| p.state == PackState::Active)
+        .collect();
+    assert_eq!(active_match.len(), 1);
+    assert!(active_match[0].clean);
+
+    // 2. Concurrent ref delete between snapshot and apply_compaction forces
+    //    clean = false.
+    let (s_del, digest_del) = seed_two_refs();
+    git::commit_push(
+        &s_del,
+        NOW_SECS + 5,
+        &PushCommitTx {
+            ref_updates: vec![RefUpdate {
+                name: RefName::new("refs/heads/feat").unwrap(),
+                transition: RefTransition::Delete { old: c1 },
+            }],
+            new_default_branch: None,
+            pack: None,
+            record_writes: vec![],
+            at_commit: None,
+            outbox: None,
+        },
+        None,
+    )
+    .unwrap();
+    git::apply_compaction(&s_del, &make_swap("l1-after-del", digest_del), None).unwrap();
+    let active_del: Vec<PackMeta> = git::list_pack_headers(&s_del)
+        .unwrap()
+        .into_iter()
+        .filter(|p| p.state == PackState::Active)
+        .collect();
+    assert_eq!(active_del.len(), 1);
+    assert!(!active_del[0].clean);
+
+    // 3. Concurrent ref-only force-push rewind between snapshot and
+    //    apply_compaction forces clean = false.
+    let (s_rewind, digest_rewind) = seed_two_refs();
+    git::commit_push(
+        &s_rewind,
+        NOW_SECS + 5,
+        &PushCommitTx {
+            ref_updates: vec![RefUpdate {
+                name: RefName::new("refs/heads/main").unwrap(),
+                transition: RefTransition::Advance { old: c2, new: c1 },
+            }],
+            new_default_branch: None,
+            pack: None,
+            record_writes: vec![],
+            at_commit: None,
+            outbox: None,
+        },
+        None,
+    )
+    .unwrap();
+    git::apply_compaction(
+        &s_rewind,
+        &make_swap("l1-after-rewind", digest_rewind),
+        None,
+    )
+    .unwrap();
+    let active_rewind: Vec<PackMeta> = git::list_pack_headers(&s_rewind)
+        .unwrap()
+        .into_iter()
+        .filter(|p| p.state == PackState::Active)
+        .collect();
+    assert_eq!(active_rewind.len(), 1);
+    assert!(!active_rewind[0].clean);
+}
+
+#[test]
+fn lookup_objects_chunks_over_512_oids_and_resolves_deltas() {
+    let (session, _) = setup_repo();
+    let count = 600u32;
+    let objects: Vec<PackLocation> = (0u32..count)
+        .map(|i| PackLocation {
+            oid: sha1_oid(0x88, i),
+            kind: ObjectKind::Blob,
+            pack_id: "pack-big".to_owned(),
+            pack_offset: 12 + u64::from(i) * 20,
+            compressed_len: 16,
+            uncompressed_len: 12,
+            delta_base: match i {
+                599 => Some(sha1_oid(0x88, 550)),
+                550 => Some(sha1_oid(0x88, 10)),
+                _ => None,
+            },
+        })
+        .collect();
+
+    git::commit_push(
+        &session,
+        NOW_SECS,
+        &PushCommitTx {
+            ref_updates: vec![],
+            new_default_branch: None,
+            pack: Some(PushPack {
+                meta: PackMeta {
+                    pack_id: "pack-big".to_owned(),
+                    level: 0,
+                    byte_size: 16_384,
+                    object_count: u64::from(count),
+                    inline_bytes: None,
+                    state: PackState::Active,
+                    created_at_secs: NOW_SECS,
+                    clean: false,
+                },
+                index: PackIndex::Inline {
+                    objects: objects.clone(),
+                    commits: vec![],
+                },
+            }),
+            record_writes: vec![],
+            at_commit: None,
+            outbox: None,
+        },
+        None,
+    )
+    .unwrap();
+
+    let mut query: Vec<Oid> = objects.iter().map(|o| o.oid).collect();
+    for missing in 0u32..5 {
+        query.push(sha1_oid(0xef, missing));
+    }
+    let found = git::lookup_objects(&session, &query, 0).unwrap();
+    assert_eq!(found.len(), count as usize);
+    let found_oids: HashSet<Oid> = found.iter().map(|o| o.oid).collect();
+    let expected_oids: HashSet<Oid> = objects.iter().map(|o| o.oid).collect();
+    assert_eq!(found_oids, expected_oids);
+
+    let chain = git::lookup_objects(&session, &[sha1_oid(0x88, 599)], 4).unwrap();
+    let chain_oids: HashSet<Oid> = chain.iter().map(|o| o.oid).collect();
+    assert_eq!(
+        chain_oids,
+        HashSet::from([sha1_oid(0x88, 599), sha1_oid(0x88, 550), sha1_oid(0x88, 10)])
+    );
+}
+
+#[test]
+fn portable_sql_int_clamping_for_offset_and_compaction_delay() {
+    let (session, repo) = setup_repo();
+
+    // Huge delay_secs clamps scheduled_at to MAX_PORTABLE_SQL_INT instead of
+    // violating safe-int bounds.
+    git::schedule_compaction(&session, NOW_SECS, u64::MAX).unwrap();
+    assert_eq!(
+        maintenance::next_repo_alarm_at_secs(&session).unwrap(),
+        Some(MAX_PORTABLE_SQL_INT)
+    );
+
+    // Huge list_record_versions offset clamps cleanly without safe-int error.
+    let col = RecordCollection::new("org.tangled.track.ticket").unwrap();
+    let rkey = RecordRkey::new("1").unwrap();
+    let alice = AccountDid::new("did:plc:alice0000000000000000001").unwrap();
+    let (cid, body) = cbor_record("v1");
+    let rev = Tid::from_parts(NOW_MICROS, 1).unwrap();
+    let commit = signed_commit_for(
+        &repo.did,
+        rev,
+        &[StoredRecord {
+            collection: col.clone(),
+            rkey: rkey.clone(),
+            cid,
+            body: body.clone(),
+        }],
+    );
+    atproto::commit_records(
+        &session,
+        NOW_SECS,
+        &RecordCommitTx {
+            writes: vec![RecordWrite {
+                collection: col.clone(),
+                rkey: rkey.clone(),
+                swap: SwapCondition::Any,
+                kind: RecordWriteKind::Put { cid, body },
+                social: None,
+                version: Some(RecordVersionWrite {
+                    change_id: "c-1".to_owned(),
+                    editor: alice,
+                    created_at: "2026-01-01T00:00:00Z".to_owned(),
+                }),
+            }],
+            at_commit: commit,
+            outbox: None,
+        },
+    )
+    .unwrap();
+
+    let page = atproto::list_record_versions(
+        &session,
+        &ListRecordVersionsQuery {
+            collection: col,
+            rkey,
+            limit: 10,
+            offset: usize::MAX,
+            newest_first: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(page.total, 1);
+    assert!(page.versions.is_empty());
 }

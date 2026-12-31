@@ -1,503 +1,28 @@
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use futures::executor::block_on;
-use http::{HeaderMap, StatusCode, header};
-use prusik_git::{
-    format_ls_refs_response, format_v2_fetch_response, parse_upload_pack_request, write_str,
-};
+use http::{StatusCode, header};
+use prusik_git::write_str;
 use prusik_ports::{
-    BlobListPage, Clock, CommitGraphPage, CommitGraphQuery, CommitRow, CompactionIndex,
-    CompactionRequest, CompactionSwapTx, ComputeOffload, GitMetaReader, HandoverRecord,
-    HistoricalRecordBlock, HostedRepo, HttpClient, HttpResponse, ImportState,
-    ListRecordVersionsQuery, ListRecordsQuery, LocalForkRequest, ObjectStore,
-    OffloadedCompactionResult, OffloadedReceivePackResult, PackIndex, PackLocation, PackMeta,
-    PortError, PreparedPackSummary, PrivateOpsPage, PushCommitTx, PutOptions, ReceivePackCaps,
-    RecordCidEntry, RecordCommitTx, RecordVersionsPage, RefSnapshot, RefUpdate, RejectedRefCommand,
-    RemoteSyncRequest, RemoteSyncSummary, RepoGitSnapshot, RepoMetaStore, RepoPatch,
-    ReportStatusMode, STAGED_INDEX_SPILL_THRESHOLD, SignedAtCommit, SocialIndexEntry,
-    SocialStanding, SpaceLease, StoredBlobMeta, StoredLfsObject, StoredRecord,
-    decode_git_snapshot_ndjson_gz, encode_staged_pack_index_ndjson, portable_async_trait,
+    Clock, CompactionIndex, ComputeOffload, GitMetaReader, ObjectStore, OffloadedReceivePackResult,
+    PackIndex, PackLocation, PreparedPackSummary, PutOptions, ReceivePackCaps, RefUpdate,
+    RejectedRefCommand, RepoGitSnapshot, RepoMetaStore, ReportStatusMode,
+    STAGED_INDEX_SPILL_THRESHOLD, decode_git_snapshot_ndjson_gz, encode_staged_pack_index_ndjson,
     staged_index_key,
 };
-use prusik_types::{
-    AccountDid, BlobCid, BranchName, ObjectFormat, ObjectKind, Oid, PackLimits, RecordCid,
-    RecordCollection, RecordRkey, RefName, RefTransition, RepoDid, Sha256Digest, StorageUsage, Tid,
-    UnixSeconds,
-};
+use prusik_types::{ObjectFormat, ObjectKind, Oid, RefName, RefTransition, RepoDid};
 use serde_json::json;
 
-use crate::domain::compute::{self, ComputeContext};
+use crate::domain::compute;
 use crate::tests::harness::{
-    CustomStores, Harness, ManualClock, MemMeta, MemObjects, MemRegistry, MockHttp, SeededEntropy,
-    body_bytes, build_receive_pack_body, compute_object_oid, json_body, make_commit, make_tree,
-    write_pack_from_objects,
+    CustomStores, FaultMetaStore, Harness, LocalComputeOffload, ManualClock, MemMeta, MemObjects,
+    MemRegistry, MockHttp, body_bytes, build_receive_pack_body, compute_object_oid,
+    install_mock_git_v2_remote, json_body, make_commit, make_tree, write_pack_from_objects,
 };
 use crate::transport::transfer;
 use crate::{ComputeStreamSpec, CoreBody, CoreRequest};
-
-struct RecordingMeta {
-    inner: Arc<MemMeta>,
-    objects: Arc<MemObjects>,
-    fail_commit_push: AtomicBool,
-    fail_apply_compaction: AtomicBool,
-    stage_snapshot_calls: AtomicUsize,
-    stage_snapshot_records: Mutex<Vec<(bool, usize)>>,
-    commit_push_indexes: Mutex<Vec<Option<PackIndex>>>,
-    apply_compaction_indexes: Mutex<Vec<CompactionIndex>>,
-}
-
-impl RecordingMeta {
-    fn new(inner: Arc<MemMeta>, objects: Arc<MemObjects>) -> Arc<Self> {
-        Arc::new(Self {
-            inner,
-            objects,
-            fail_commit_push: AtomicBool::new(false),
-            fail_apply_compaction: AtomicBool::new(false),
-            stage_snapshot_calls: AtomicUsize::new(0),
-            stage_snapshot_records: Mutex::new(Vec::new()),
-            commit_push_indexes: Mutex::new(Vec::new()),
-            apply_compaction_indexes: Mutex::new(Vec::new()),
-        })
-    }
-
-    fn take_stage_snapshot_records(&self) -> Vec<(bool, usize)> {
-        std::mem::take(&mut *self.stage_snapshot_records.lock().unwrap())
-    }
-
-    fn set_fail_commit_push(&self, fail: bool) {
-        self.fail_commit_push.store(fail, Ordering::SeqCst);
-    }
-
-    fn set_fail_apply_compaction(&self, fail: bool) {
-        self.fail_apply_compaction.store(fail, Ordering::SeqCst);
-    }
-
-    fn take_commit_push_indexes(&self) -> Vec<Option<PackIndex>> {
-        std::mem::take(&mut *self.commit_push_indexes.lock().unwrap())
-    }
-
-    fn take_apply_compaction_indexes(&self) -> Vec<CompactionIndex> {
-        std::mem::take(&mut *self.apply_compaction_indexes.lock().unwrap())
-    }
-}
-
-#[portable_async_trait]
-impl GitMetaReader for RecordingMeta {
-    async fn list_refs(&self, repo: &RepoDid) -> Result<RefSnapshot, PortError> {
-        self.inner.list_refs(repo).await
-    }
-
-    async fn lookup_objects(
-        &self,
-        repo: &RepoDid,
-        oids: &[Oid],
-        max_delta_depth: usize,
-    ) -> Result<Vec<PackLocation>, PortError> {
-        self.inner.lookup_objects(repo, oids, max_delta_depth).await
-    }
-
-    async fn list_packs(&self, repo: &RepoDid) -> Result<Vec<PackMeta>, PortError> {
-        self.inner.list_packs(repo).await
-    }
-
-    async fn list_pack_headers(&self, repo: &RepoDid) -> Result<Vec<PackMeta>, PortError> {
-        self.inner.list_pack_headers(repo).await
-    }
-
-    async fn prefetch_commit_graph(
-        &self,
-        repo: &RepoDid,
-        starts: &[Oid],
-        stop_at: &[Oid],
-        limit: usize,
-    ) -> Result<Vec<CommitRow>, PortError> {
-        self.inner
-            .prefetch_commit_graph(repo, starts, stop_at, limit)
-            .await
-    }
-
-    async fn query_commits(
-        &self,
-        repo: &RepoDid,
-        query: CommitGraphQuery,
-    ) -> Result<CommitGraphPage, PortError> {
-        self.inner.query_commits(repo, query).await
-    }
-
-    async fn count_reachable_commits(&self, repo: &RepoDid, tip: Oid) -> Result<u64, PortError> {
-        self.inner.count_reachable_commits(repo, tip).await
-    }
-}
-
-#[portable_async_trait]
-impl RepoMetaStore for RecordingMeta {
-    async fn create_repo(&self, repo: HostedRepo) -> Result<(), PortError> {
-        self.inner.create_repo(repo).await
-    }
-
-    async fn get_repo(&self, repo: &RepoDid) -> Result<Option<HostedRepo>, PortError> {
-        self.inner.get_repo(repo).await
-    }
-
-    async fn update_repo(&self, repo: &RepoDid, patch: RepoPatch) -> Result<HostedRepo, PortError> {
-        self.inner.update_repo(repo, patch).await
-    }
-
-    async fn delete_repo(&self, repo: &RepoDid) -> Result<(), PortError> {
-        self.inner.delete_repo(repo).await
-    }
-
-    async fn commit_push(&self, repo: &RepoDid, tx: PushCommitTx) -> Result<(), PortError> {
-        self.commit_push_indexes
-            .lock()
-            .unwrap()
-            .push(tx.pack.as_ref().map(|p| p.index.clone()));
-        if self.fail_commit_push.load(Ordering::SeqCst) {
-            return Err(PortError::Unavailable(
-                "injected commit_push failure".into(),
-            ));
-        }
-        self.inner.commit_push(repo, tx).await
-    }
-
-    async fn commit_records(&self, repo: &RepoDid, tx: RecordCommitTx) -> Result<(), PortError> {
-        self.inner.commit_records(repo, tx).await
-    }
-
-    async fn record(
-        &self,
-        repo: &RepoDid,
-        collection: &RecordCollection,
-        rkey: &RecordRkey,
-    ) -> Result<Option<StoredRecord>, PortError> {
-        self.inner.record(repo, collection, rkey).await
-    }
-
-    async fn list_records(
-        &self,
-        repo: &RepoDid,
-        query: ListRecordsQuery,
-    ) -> Result<Vec<StoredRecord>, PortError> {
-        self.inner.list_records(repo, query).await
-    }
-
-    async fn all_records(&self, repo: &RepoDid) -> Result<Vec<StoredRecord>, PortError> {
-        self.inner.all_records(repo).await
-    }
-
-    async fn list_record_cids(&self, repo: &RepoDid) -> Result<Vec<RecordCidEntry>, PortError> {
-        self.inner.list_record_cids(repo).await
-    }
-
-    async fn list_record_versions(
-        &self,
-        repo: &RepoDid,
-        query: ListRecordVersionsQuery,
-    ) -> Result<RecordVersionsPage, PortError> {
-        self.inner.list_record_versions(repo, query).await
-    }
-
-    async fn historical_record_blocks(
-        &self,
-        repo: &RepoDid,
-        cids: &[RecordCid],
-    ) -> Result<Vec<HistoricalRecordBlock>, PortError> {
-        self.inner.historical_record_blocks(repo, cids).await
-    }
-
-    async fn collections(&self, repo: &RepoDid) -> Result<Vec<RecordCollection>, PortError> {
-        self.inner.collections(repo).await
-    }
-
-    async fn head(&self, repo: &RepoDid) -> Result<Option<SignedAtCommit>, PortError> {
-        self.inner.head(repo).await
-    }
-
-    async fn export_car(
-        &self,
-        repo: &RepoDid,
-        path_filter: Option<&str>,
-    ) -> Result<Option<Bytes>, PortError> {
-        self.inner.export_car(repo, path_filter).await
-    }
-
-    async fn register_blob(&self, repo: &RepoDid, blob: StoredBlobMeta) -> Result<(), PortError> {
-        self.inner.register_blob(repo, blob).await
-    }
-
-    async fn get_blob_meta(
-        &self,
-        repo: &RepoDid,
-        cid: BlobCid,
-    ) -> Result<Option<StoredBlobMeta>, PortError> {
-        self.inner.get_blob_meta(repo, cid).await
-    }
-
-    async fn list_blobs(
-        &self,
-        repo: &RepoDid,
-        since: Option<&Tid>,
-        cursor: Option<&str>,
-        limit: u32,
-    ) -> Result<BlobListPage, PortError> {
-        self.inner.list_blobs(repo, since, cursor, limit).await
-    }
-
-    async fn admit_jti(
-        &self,
-        repo: &RepoDid,
-        issuer: &AccountDid,
-        jti: &str,
-        expires_micros: u64,
-    ) -> Result<bool, PortError> {
-        self.inner
-            .admit_jti(repo, issuer, jti, expires_micros)
-            .await
-    }
-
-    async fn social_standing(
-        &self,
-        repo: &RepoDid,
-        actor: &AccountDid,
-    ) -> Result<SocialStanding, PortError> {
-        self.inner.social_standing(repo, actor).await
-    }
-
-    async fn get_social_entry(
-        &self,
-        repo: &RepoDid,
-        collection: &RecordCollection,
-        rkey: &RecordRkey,
-    ) -> Result<Option<SocialIndexEntry>, PortError> {
-        self.inner.get_social_entry(repo, collection, rkey).await
-    }
-
-    async fn list_social_entries(
-        &self,
-        repo: &RepoDid,
-        collection: &RecordCollection,
-    ) -> Result<Vec<SocialIndexEntry>, PortError> {
-        self.inner.list_social_entries(repo, collection).await
-    }
-
-    async fn max_numeric_social_rkey(
-        &self,
-        repo: &RepoDid,
-        collection: &RecordCollection,
-    ) -> Result<u32, PortError> {
-        self.inner.max_numeric_social_rkey(repo, collection).await
-    }
-
-    async fn list_private_ops(
-        &self,
-        repo: &RepoDid,
-        since: Option<&Tid>,
-        limit: u32,
-    ) -> Result<PrivateOpsPage, PortError> {
-        self.inner.list_private_ops(repo, since, limit).await
-    }
-
-    async fn schedule_compaction(&self, repo: &RepoDid, delay_secs: u64) -> Result<(), PortError> {
-        self.inner.schedule_compaction(repo, delay_secs).await
-    }
-
-    async fn mark_outbox_delivered(&self, repo: &RepoDid, rev: &Tid) -> Result<(), PortError> {
-        self.inner.mark_outbox_delivered(repo, rev).await
-    }
-
-    async fn upsert_lease(
-        &self,
-        repo: &RepoDid,
-        lease: SpaceLease,
-    ) -> Result<SpaceLease, PortError> {
-        self.inner.upsert_lease(repo, lease).await
-    }
-
-    async fn list_leases(&self, repo: &RepoDid) -> Result<Vec<SpaceLease>, PortError> {
-        self.inner.list_leases(repo).await
-    }
-
-    async fn revoke_expired_leases(
-        &self,
-        repo: &RepoDid,
-        now: UnixSeconds,
-    ) -> Result<u64, PortError> {
-        self.inner.revoke_expired_leases(repo, now).await
-    }
-
-    async fn get_import_state(&self, repo: &RepoDid) -> Result<Option<ImportState>, PortError> {
-        self.inner.get_import_state(repo).await
-    }
-
-    async fn put_import_state(&self, repo: &RepoDid, state: ImportState) -> Result<(), PortError> {
-        self.inner.put_import_state(repo, state).await
-    }
-
-    async fn get_handover(&self, repo: &RepoDid) -> Result<Option<HandoverRecord>, PortError> {
-        self.inner.get_handover(repo).await
-    }
-
-    async fn put_handover(&self, repo: &RepoDid, record: HandoverRecord) -> Result<(), PortError> {
-        self.inner.put_handover(repo, record).await
-    }
-
-    async fn apply_compaction(
-        &self,
-        repo: &RepoDid,
-        tx: CompactionSwapTx,
-    ) -> Result<(), PortError> {
-        self.apply_compaction_indexes
-            .lock()
-            .unwrap()
-            .push(tx.objects.clone());
-        if self.fail_apply_compaction.load(Ordering::SeqCst) {
-            return Err(PortError::Unavailable(
-                "injected apply_compaction failure".into(),
-            ));
-        }
-        self.inner.apply_compaction(repo, tx).await
-    }
-
-    async fn storage_usage(&self, repo: &RepoDid) -> Result<StorageUsage, PortError> {
-        self.inner.storage_usage(repo).await
-    }
-
-    async fn record_lfs_object(
-        &self,
-        repo: &RepoDid,
-        oid: &Sha256Digest,
-        size: u64,
-    ) -> Result<(), PortError> {
-        self.inner.record_lfs_object(repo, oid, size).await
-    }
-
-    async fn lookup_lfs_objects(
-        &self,
-        repo: &RepoDid,
-        oids: &[Sha256Digest],
-    ) -> Result<HashMap<Sha256Digest, u64>, PortError> {
-        self.inner.lookup_lfs_objects(repo, oids).await
-    }
-
-    async fn list_lfs_objects(&self, repo: &RepoDid) -> Result<Vec<StoredLfsObject>, PortError> {
-        self.inner.list_lfs_objects(repo).await
-    }
-
-    async fn delete_lfs_objects(
-        &self,
-        repo: &RepoDid,
-        oids: &[Sha256Digest],
-    ) -> Result<u64, PortError> {
-        self.inner.delete_lfs_objects(repo, oids).await
-    }
-
-    async fn stage_git_snapshot(
-        &self,
-        repo: &RepoDid,
-        snapshot_key: &str,
-        include_commits: bool,
-    ) -> Result<(), PortError> {
-        self.stage_snapshot_calls.fetch_add(1, Ordering::SeqCst);
-        self.inner
-            .stage_git_snapshot(repo, snapshot_key, include_commits)
-            .await?;
-        let commit_count = self
-            .objects
-            .get(snapshot_key)
-            .await?
-            .and_then(|bytes| decode_git_snapshot_ndjson_gz(&bytes).ok())
-            .map(|snap| snap.commits.len())
-            .unwrap_or(0);
-        self.stage_snapshot_records
-            .lock()
-            .unwrap()
-            .push((include_commits, commit_count));
-        Ok(())
-    }
-}
-
-struct RecordingOffload {
-    objects: Arc<MemObjects>,
-    http: Arc<MockHttp>,
-    clock: Arc<ManualClock>,
-    last_remote_sync_index_key: Mutex<Option<String>>,
-    last_compact_index_key: Mutex<Option<String>>,
-    last_local_fork_index_key: Mutex<Option<String>>,
-}
-
-impl RecordingOffload {
-    fn new(objects: Arc<MemObjects>, http: Arc<MockHttp>, clock: Arc<ManualClock>) -> Arc<Self> {
-        Arc::new(Self {
-            objects,
-            http,
-            clock,
-            last_remote_sync_index_key: Mutex::new(None),
-            last_compact_index_key: Mutex::new(None),
-            last_local_fork_index_key: Mutex::new(None),
-        })
-    }
-
-    fn context(&self) -> ComputeContext {
-        ComputeContext {
-            objects: Arc::clone(&self.objects) as Arc<dyn ObjectStore>,
-            http: Arc::clone(&self.http) as Arc<dyn HttpClient>,
-            clock: Arc::clone(&self.clock) as Arc<dyn Clock>,
-            entropy: Arc::new(SeededEntropy::new(77)),
-            pack_limits: PackLimits::native_default(),
-        }
-    }
-}
-
-#[portable_async_trait]
-impl ComputeOffload for RecordingOffload {
-    async fn run_compaction(
-        &self,
-        req: CompactionRequest,
-    ) -> Result<OffloadedCompactionResult, PortError> {
-        let res = compute::execute_compact(&self.context(), req)
-            .await
-            .map_err(|e| PortError::Internal(e.to_string()))?;
-        *self.last_compact_index_key.lock().unwrap() = match res.plan.as_ref().map(|p| &p.objects) {
-            Some(CompactionIndex::Staged { index_key }) => Some(index_key.clone()),
-            _ => None,
-        };
-        Ok(res)
-    }
-
-    async fn run_remote_sync(
-        &self,
-        req: RemoteSyncRequest,
-    ) -> Result<RemoteSyncSummary, PortError> {
-        let summary = compute::execute_remote_sync(&self.context(), req)
-            .await
-            .map_err(|e| PortError::Internal(e.to_string()))?;
-        *self.last_remote_sync_index_key.lock().unwrap() = match summary.pack.as_ref() {
-            Some(PreparedPackSummary {
-                index: PackIndex::Staged { index_key },
-                ..
-            }) => Some(index_key.clone()),
-            _ => None,
-        };
-        Ok(summary)
-    }
-
-    async fn run_local_fork(&self, req: LocalForkRequest) -> Result<RemoteSyncSummary, PortError> {
-        let summary = compute::execute_local_fork(&self.context(), req)
-            .await
-            .map_err(|e| PortError::Internal(e.to_string()))?;
-        *self.last_local_fork_index_key.lock().unwrap() = match summary.pack.as_ref() {
-            Some(PreparedPackSummary {
-                index: PackIndex::Staged { index_key },
-                ..
-            }) => Some(index_key.clone()),
-            _ => None,
-        };
-        Ok(summary)
-    }
-}
 
 struct LargePackFixture {
     commit_oid: Oid,
@@ -547,75 +72,12 @@ fn build_large_pack_fixture(blob_count: usize) -> LargePackFixture {
     }
 }
 
-fn install_mock_git_remote(http: &MockHttp, host: &str, tip: Oid, pack_bytes: Bytes) {
-    let host_owned = host.to_owned();
-    http.set_handler(move |req| {
-        if req.url.host_str() != Some(host_owned.as_str()) {
-            return None;
-        }
-        if req.url.path().ends_with("/info/refs") {
-            let mut body = Vec::new();
-            write_str(&mut body, "# service=git-upload-pack\n").unwrap();
-            body.extend_from_slice(b"0000");
-            write_str(&mut body, "version 2\n").unwrap();
-            write_str(&mut body, "agent=git/test-spilled\n").unwrap();
-            write_str(&mut body, "ls-refs\n").unwrap();
-            write_str(&mut body, "fetch=shallow filter\n").unwrap();
-            write_str(&mut body, "object-format=sha1\n").unwrap();
-            body.extend_from_slice(b"0000");
-            return Some(Ok(HttpResponse {
-                status: StatusCode::OK,
-                headers: HeaderMap::new(),
-                body: Bytes::from(body),
-            }));
-        }
-        if req.url.path().ends_with("/git-upload-pack") {
-            let parsed =
-                parse_upload_pack_request(req.body.as_deref().unwrap_or(&[]), ObjectFormat::Sha1)
-                    .unwrap();
-            let reply = match parsed {
-                prusik_git::UploadPackRequest::V2LsRefs(ls_req) => {
-                    let mut refs = std::collections::BTreeMap::new();
-                    refs.insert(RefName::new("refs/heads/main").unwrap(), tip);
-                    format_ls_refs_response(
-                        &ls_req,
-                        &RefSnapshot {
-                            default_branch: BranchName::new("main").unwrap(),
-                            refs,
-                        },
-                        &std::collections::BTreeMap::new(),
-                    )
-                }
-                prusik_git::UploadPackRequest::V2Fetch(fetch_req) => format_v2_fetch_response(
-                    &prusik_git::V2FetchResponseOpts {
-                        emit_acks_ready: false,
-                        common_haves: &[],
-                        shallow: &[],
-                        unshallow: &[],
-                        sideband_all: fetch_req.sideband_all,
-                        no_progress: fetch_req.no_progress,
-                        progress_messages: &[],
-                    },
-                    &pack_bytes,
-                ),
-                other => panic!("unexpected upload-pack request: {other:?}"),
-            };
-            return Some(Ok(HttpResponse {
-                status: StatusCode::OK,
-                headers: HeaderMap::new(),
-                body: Bytes::from(reply),
-            }));
-        }
-        None
-    });
-}
-
 fn build_harness(
     worker_http: Arc<MockHttp>,
 ) -> (
     Harness,
-    Arc<RecordingMeta>,
-    Arc<RecordingOffload>,
+    Arc<FaultMetaStore>,
+    Arc<LocalComputeOffload>,
     Arc<MemObjects>,
 ) {
     let now_secs = 1_780_309_900i64;
@@ -625,9 +87,10 @@ fn build_harness(
         MemMeta::with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
             .with_objects(Arc::clone(&objects) as Arc<dyn ObjectStore>),
     );
-    let meta_wrapper = RecordingMeta::new(Arc::clone(&inner_meta), Arc::clone(&objects));
+    let meta_wrapper =
+        FaultMetaStore::with_objects(Arc::clone(&inner_meta), Some(Arc::clone(&objects)));
     let registry = Arc::new(MemRegistry::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
-    let offload = RecordingOffload::new(Arc::clone(&objects), worker_http, Arc::clone(&clock));
+    let offload = LocalComputeOffload::new(Arc::clone(&objects), worker_http, Arc::clone(&clock));
     let offload_for_cfg = Arc::clone(&offload);
     let h = Harness::with_custom_stores(
         CustomStores {
@@ -695,11 +158,13 @@ fn spilled_remote_sync_and_compaction_pass_staged_index_and_clean_up_on_success_
         assert!(fixture.total_objects > STAGED_INDEX_SPILL_THRESHOLD);
 
         let worker_http = Arc::new(MockHttp::new());
-        install_mock_git_remote(
+        install_mock_git_v2_remote(
             &worker_http,
             "large.staged.example",
+            ObjectFormat::Sha1,
             fixture.commit_oid,
             fixture.pack_bytes.clone(),
+            None,
         );
         let (h, meta_wrapper, offload, objects) = build_harness(Arc::clone(&worker_http));
 
@@ -1273,5 +738,122 @@ fn snapshot_staging_omits_commits_for_receive_pack_and_archives_only() {
             "local fork must pass include_commits=true"
         );
         assert_eq!(fork_records[0].1, 2);
+    });
+}
+
+#[test]
+fn offloaded_get_archive_forwards_multiline_if_match_and_compaction_sets_expected_refs_digest() {
+    block_on(async {
+        let worker_http = Arc::new(MockHttp::new());
+        let (h, meta_wrapper, ..) = build_harness(worker_http);
+        let repo_did_str = h.create_repo("if-match-compact", false, "imc-cr").await;
+        let repo_did = RepoDid::new(&repo_did_str).unwrap();
+
+        let (c1, c2, pack) = crate::tests::harness::build_two_commit_pack(ObjectFormat::Sha1);
+        assert_eq!(
+            h.push_pack(
+                &repo_did_str,
+                Oid::null(ObjectFormat::Sha1),
+                c2,
+                "refs/heads/main",
+                &pack,
+                "imc-push",
+            )
+            .await
+            .status,
+            StatusCode::OK
+        );
+
+        // 1. Multi-line If-Match headers are joined and forwarded on
+        //    ArchiveWireMode::Xrpc; absent If-Match stays None.
+        let mut req = CoreRequest::get("/xrpc/org.tangled.git.getArchive").with_query(format!(
+            "repo={repo_did_str}&ref=main&prefix=imc&format=tar.gz"
+        ));
+        req.headers.append(
+            header::IF_MATCH,
+            http::HeaderValue::from_static("\"etag-a\""),
+        );
+        req.headers.append(
+            header::IF_MATCH,
+            http::HeaderValue::from_static("\"etag-b\""),
+        );
+        let arch_with_im = h.service.handle_http(req).await;
+        assert_eq!(arch_with_im.status, StatusCode::OK);
+        let CoreBody::ComputeStream(spec) = arch_with_im.body else {
+            panic!("expected ComputeStream for offloaded getArchive");
+        };
+        let ComputeStreamSpec::Archive(arch_req) = *spec else {
+            panic!("expected Archive spec");
+        };
+        let prusik_ports::ArchiveWireMode::Xrpc { if_match, .. } = arch_req.wire else {
+            panic!("expected ArchiveWireMode::Xrpc");
+        };
+        assert_eq!(if_match.as_deref(), Some("\"etag-a\", \"etag-b\""));
+
+        let arch_no_im = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.git.getArchive").with_query(format!(
+                    "repo={repo_did_str}&ref=main&prefix=imc&format=tar.gz"
+                )),
+            )
+            .await;
+        let CoreBody::ComputeStream(spec_none) = arch_no_im.body else {
+            panic!("expected ComputeStream");
+        };
+        let ComputeStreamSpec::Archive(arch_none_req) = *spec_none else {
+            panic!("expected Archive spec");
+        };
+        let prusik_ports::ArchiveWireMode::Xrpc { if_match, .. } = arch_none_req.wire else {
+            panic!("expected ArchiveWireMode::Xrpc");
+        };
+        assert_eq!(if_match, None);
+
+        // 2. Both offloaded and local `run_compaction` populate
+        //    `CompactionSwapTx::expected_refs_digest` from the snapshot's refs.
+        let live_refs = h.meta.list_refs(&repo_did).await.unwrap();
+        let expected_digest =
+            prusik_ports::refs_snapshot_digest(live_refs.refs.iter().map(|(k, v)| (k.as_str(), v)));
+        let _ = meta_wrapper.take_apply_compaction_txs();
+        compute::run_compaction(&h.service, &repo_did)
+            .await
+            .unwrap();
+        let offloaded_txs = meta_wrapper.take_apply_compaction_txs();
+        assert_eq!(offloaded_txs.len(), 1);
+        assert_eq!(
+            offloaded_txs[0].expected_refs_digest.as_deref(),
+            Some(expected_digest.as_str())
+        );
+
+        let (h_local, local_meta) = Harness::with_fault_meta(|_| {});
+        let local_did_str = h_local.create_repo("local-digest", false, "ld-cr").await;
+        let local_did = RepoDid::new(&local_did_str).unwrap();
+        assert_eq!(
+            h_local
+                .push_pack(
+                    &local_did_str,
+                    Oid::null(ObjectFormat::Sha1),
+                    c1,
+                    "refs/heads/main",
+                    &pack,
+                    "ld-push",
+                )
+                .await
+                .status,
+            StatusCode::OK
+        );
+        let local_refs = h_local.meta.list_refs(&local_did).await.unwrap();
+        let local_expected_digest = prusik_ports::refs_snapshot_digest(
+            local_refs.refs.iter().map(|(k, v)| (k.as_str(), v)),
+        );
+        compute::run_compaction(&h_local.service, &local_did)
+            .await
+            .unwrap();
+        let local_txs = local_meta.take_apply_compaction_txs();
+        assert_eq!(local_txs.len(), 1);
+        assert_eq!(
+            local_txs[0].expected_refs_digest.as_deref(),
+            Some(local_expected_digest.as_str())
+        );
     });
 }

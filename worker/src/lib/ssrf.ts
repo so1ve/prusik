@@ -157,16 +157,25 @@ export async function guardedHttpFetch(
     upperMethod !== "GET" &&
     upperMethod !== "HEAD";
 
-  let resp: Response;
   try {
-    resp = await fetch(url.toString(), {
+    const resp = await fetch(url.toString(), {
       method: upperMethod,
       headers,
       body: hasBody ? req.body : undefined,
       redirect: "manual",
       signal: AbortSignal.timeout(timeoutMs),
     });
+    const body = await readBoundedBody(resp.headers, resp.body, maxBytes);
+
+    return {
+      status: resp.status,
+      headers: [...resp.headers],
+      body,
+    };
   } catch (err) {
+    if (err instanceof PortBridgeError) {
+      throw err;
+    }
     if (err instanceof DOMException && (err.name === "TimeoutError" || err.name === "AbortError")) {
       throw PortBridgeError.timeout(`outbound HTTP request timed out: ${err.message}`);
     }
@@ -174,12 +183,4 @@ export async function guardedHttpFetch(
       `outbound HTTP request failed: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
-
-  const body = await readBoundedBody(resp.headers, resp.body, maxBytes);
-
-  return {
-    status: resp.status,
-    headers: [...resp.headers],
-    body,
-  };
 }

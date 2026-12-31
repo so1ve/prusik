@@ -108,7 +108,7 @@ pub fn parse_exec_command(command: &[u8]) -> Option<(SshCommand, RepoPathTarget)
 }
 
 /// Parses a Tangled 1.0 repository clone path argument.
-pub fn parse_repo_path(raw: &str) -> Option<RepoPathTarget> {
+fn parse_repo_path(raw: &str) -> Option<RepoPathTarget> {
     let path = raw
         .trim()
         .trim_matches('\'')

@@ -17,11 +17,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use crate::backend::{
-    BackendHttpBody, BackendHttpRequest, BackendHttpResponse, SshBackend, SshBackendError,
+    BackendHttpBody, BackendHttpRequest, BackendHttpResponse, SshBackendError, SshBackendOps,
 };
 use crate::command::RepoPathTarget;
 
-const MAX_UPLOAD_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PKT_CONTROL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ARCHIVE_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_ADVERTISEMENT_BYTES: usize = 16 * 1024 * 1024;
 const RECEIVE_BODY_DEADLINE: Duration = Duration::from_secs(1800);
@@ -39,6 +39,8 @@ pub enum WireBridgeError {
     TooLarge,
     #[error("storage quota exceeded")]
     QuotaExceeded,
+    #[error("shallow fetch over SSH requires Git protocol v2")]
+    ShallowV1Unsupported,
     #[error("protocol error: {0}")]
     Protocol(String),
     #[error("transfer timed out")]
@@ -46,7 +48,16 @@ pub enum WireBridgeError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("backend error: {0}")]
-    Backend(#[from] SshBackendError),
+    Backend(SshBackendError),
+}
+
+impl From<SshBackendError> for WireBridgeError {
+    fn from(err: SshBackendError) -> Self {
+        match err {
+            SshBackendError::BodyTooLarge { .. } => Self::TooLarge,
+            other => Self::Backend(other),
+        }
+    }
 }
 
 impl WireBridgeError {
@@ -57,6 +68,7 @@ impl WireBridgeError {
             Self::PushForbidden => "knot: not authorized to push to this repository",
             Self::TooLarge => "knot: push exceeds size limit",
             Self::QuotaExceeded => "knot: storage quota exceeded",
+            Self::ShallowV1Unsupported => "knot: shallow fetch over SSH requires Git protocol v2",
             Self::Timeout => "knot: transfer timed out",
             Self::Protocol(_) => "knot: malformed git protocol request",
             Self::Io(_) | Self::Backend(_) => "knot: transfer failed",
@@ -71,7 +83,6 @@ pub enum OwnedPktLine {
     Flush,
     Delim,
     ResponseEnd,
-    Eof,
 }
 
 impl OwnedPktLine {
@@ -86,22 +97,22 @@ impl OwnedPktLine {
                 push_hex_len(out, len);
                 out.extend_from_slice(payload);
             }
-            Self::Eof => {}
         }
     }
 }
 
-/// Reads a single pkt-line frame asynchronously from `reader`.
+/// Reads a single pkt-line frame asynchronously from `reader`, returning
+/// `Ok(None)` on clean EOF at a frame boundary.
 pub async fn read_pkt_line<R: AsyncRead + Unpin>(
     reader: &mut R,
-) -> Result<OwnedPktLine, WireBridgeError> {
+) -> Result<Option<OwnedPktLine>, WireBridgeError> {
     let mut prefix = [0u8; 4];
     let mut filled = 0usize;
     while filled < 4 {
         let n = reader.read(&mut prefix[filled..]).await?;
         if n == 0 {
             if filled == 0 {
-                return Ok(OwnedPktLine::Eof);
+                return Ok(None);
             }
             return Err(WireBridgeError::Protocol(
                 "truncated pkt-line length prefix".to_owned(),
@@ -112,9 +123,9 @@ pub async fn read_pkt_line<R: AsyncRead + Unpin>(
 
     let len = parse_hex_len(&prefix).map_err(|err| WireBridgeError::Protocol(err.to_string()))?;
     match len {
-        0 => Ok(OwnedPktLine::Flush),
-        1 => Ok(OwnedPktLine::Delim),
-        2 => Ok(OwnedPktLine::ResponseEnd),
+        0 => Ok(Some(OwnedPktLine::Flush)),
+        1 => Ok(Some(OwnedPktLine::Delim)),
+        2 => Ok(Some(OwnedPktLine::ResponseEnd)),
         3 => Err(WireBridgeError::Protocol(
             "reserved pkt-line length 0003".to_owned(),
         )),
@@ -131,7 +142,7 @@ pub async fn read_pkt_line<R: AsyncRead + Unpin>(
                 }
             })?;
 
-            Ok(OwnedPktLine::Data(payload))
+            Ok(Some(OwnedPktLine::Data(payload)))
         }
     }
 }
@@ -180,7 +191,64 @@ pub fn strip_http_service_preamble<'a>(
     Ok(&body[second.1..])
 }
 
-fn map_http_status_error(status: StatusCode, is_write: bool) -> WireBridgeError {
+/// Removes protocol v0/v1 shallow capabilities from the first pkt-line of an
+/// SSH `git-upload-pack` advertisement. Stateless Smart HTTP v1 does not
+/// support SSH's interactive pre-`have` shallow-info round, whereas protocol v2
+/// over SSH advertises and supports `fetch=shallow` natively.
+fn strip_v1_shallow_capabilities(raw_advert: &[u8]) -> Vec<u8> {
+    let Some(Ok((PktLine::Data(first_payload), next_offset))) =
+        parse_pkt_lines(raw_advert, Some(1)).next()
+    else {
+        return raw_advert.to_vec();
+    };
+    let Some(nul_pos) = first_payload.iter().position(|&b| b == 0) else {
+        return raw_advert.to_vec();
+    };
+    let Ok(caps_raw) = std::str::from_utf8(&first_payload[nul_pos + 1..]) else {
+        return raw_advert.to_vec();
+    };
+    let has_lf = caps_raw.ends_with('\n');
+    let filtered_caps: Vec<&str> = caps_raw
+        .trim_end_matches('\n')
+        .split_whitespace()
+        .filter(|cap| {
+            !matches!(
+                *cap,
+                "shallow" | "deepen-since" | "deepen-not" | "deepen-relative"
+            )
+        })
+        .collect();
+
+    let mut rebuilt_payload = Vec::with_capacity(first_payload.len());
+    rebuilt_payload.extend_from_slice(&first_payload[..=nul_pos]);
+    for (idx, cap) in filtered_caps.iter().enumerate() {
+        if idx > 0 {
+            rebuilt_payload.push(b' ');
+        }
+        rebuilt_payload.extend_from_slice(cap.as_bytes());
+    }
+    if has_lf {
+        rebuilt_payload.push(b'\n');
+    }
+
+    let mut out = Vec::with_capacity(raw_advert.len());
+    OwnedPktLine::Data(rebuilt_payload).encode_into(&mut out);
+    out.extend_from_slice(&raw_advert[next_offset..]);
+    out
+}
+
+fn is_v1_deepen_line(payload: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(payload) else {
+        return false;
+    };
+    let line = text.strip_suffix('\n').unwrap_or(text);
+    line.starts_with("deepen ")
+        || line.starts_with("deepen-since ")
+        || line.starts_with("deepen-not ")
+        || line == "deepen-relative"
+}
+
+pub fn map_http_status_error(status: StatusCode, is_write: bool) -> WireBridgeError {
     match status {
         StatusCode::NOT_FOUND => WireBridgeError::RepoNotFound,
         StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => {
@@ -216,7 +284,7 @@ async fn stream_response_to_writer<W: AsyncWrite + Unpin>(
 /// Bridges `git-upload-pack` over SSH (protocol v2 when `protocol_v2 == true`,
 /// stateful protocol v0/v1 otherwise) against Smart HTTP endpoints.
 pub async fn serve_upload_pack<R, W>(
-    backend: &Arc<dyn SshBackend>,
+    backend: &Arc<dyn SshBackendOps>,
     actor: Option<&AccountDid>,
     target: &RepoPathTarget,
     protocol_v2: bool,
@@ -239,7 +307,12 @@ where
     }
     let advert_bytes = advert_resp.body.into_bytes(MAX_ADVERTISEMENT_BYTES).await?;
     let raw_advert = strip_http_service_preamble(&advert_bytes, "git-upload-pack")?;
-    writer.write_all(raw_advert).await?;
+    if protocol_v2 {
+        writer.write_all(raw_advert).await?;
+    } else {
+        let v1_advert = strip_v1_shallow_capabilities(raw_advert);
+        writer.write_all(&v1_advert).await?;
+    }
     writer.flush().await?;
 
     if protocol_v2 {
@@ -250,7 +323,7 @@ where
 }
 
 async fn serve_upload_pack_v2_loop<R, W>(
-    backend: &Arc<dyn SshBackend>,
+    backend: &Arc<dyn SshBackendOps>,
     actor: Option<&AccountDid>,
     target: &RepoPathTarget,
     reader: &mut R,
@@ -265,9 +338,8 @@ where
         let mut cmd_buf = Vec::new();
         let mut saw_any = false;
         loop {
-            let pkt = read_pkt_line(reader).await?;
-            match pkt {
-                OwnedPktLine::Eof => {
+            match read_pkt_line(reader).await? {
+                None => {
                     if !saw_any {
                         return Ok(());
                     }
@@ -275,7 +347,7 @@ where
                         "EOF inside protocol v2 upload-pack command".to_owned(),
                     ));
                 }
-                OwnedPktLine::Flush => {
+                Some(OwnedPktLine::Flush) => {
                     if !saw_any {
                         // Bare `0000` cleanly terminates a v2 session.
                         return Ok(());
@@ -283,10 +355,16 @@ where
                     cmd_buf.extend_from_slice(FLUSH_PKT);
                     break;
                 }
-                other => {
+                Some(OwnedPktLine::ResponseEnd) => {
+                    return Err(WireBridgeError::Protocol(
+                        "unexpected response-end frame in protocol v2 upload-pack request"
+                            .to_owned(),
+                    ));
+                }
+                Some(frame @ (OwnedPktLine::Data(_) | OwnedPktLine::Delim)) => {
                     saw_any = true;
-                    other.encode_into(&mut cmd_buf);
-                    if cmd_buf.len() > MAX_UPLOAD_REQUEST_BYTES {
+                    frame.encode_into(&mut cmd_buf);
+                    if cmd_buf.len() > MAX_PKT_CONTROL_BYTES {
                         return Err(WireBridgeError::TooLarge);
                     }
                 }
@@ -314,7 +392,7 @@ where
 #[derive(Default)]
 struct V1ResponseInspector {
     buf: Vec<u8>,
-    saw_ready_or_post_nak_data: bool,
+    pack_started: bool,
     saw_nak: bool,
     inspect_done: bool,
 }
@@ -326,7 +404,7 @@ impl V1ResponseInspector {
         }
         if self.saw_nak {
             if !chunk.is_empty() {
-                self.saw_ready_or_post_nak_data = true;
+                self.pack_started = true;
                 self.inspect_done = true;
             }
             return;
@@ -337,7 +415,7 @@ impl V1ResponseInspector {
                 break;
             }
             let Ok(len) = parse_hex_len(&self.buf[..4]) else {
-                self.saw_ready_or_post_nak_data = true;
+                self.pack_started = true;
                 self.inspect_done = true;
                 break;
             };
@@ -348,7 +426,7 @@ impl V1ResponseInspector {
                 continue;
             }
             if !(4..=MAX_PKT_LEN).contains(&len) {
-                self.saw_ready_or_post_nak_data = true;
+                self.pack_started = true;
                 self.inspect_done = true;
                 break;
             }
@@ -364,13 +442,13 @@ impl V1ResponseInspector {
                     self.saw_nak = true;
                     self.buf.drain(..len);
                     if !self.buf.is_empty() {
-                        self.saw_ready_or_post_nak_data = true;
+                        self.pack_started = true;
                         self.inspect_done = true;
                     }
                     break;
                 }
                 Some(text) if text.starts_with("ACK ") && text.ends_with(" ready") => {
-                    self.saw_ready_or_post_nak_data = true;
+                    self.pack_started = true;
                     self.inspect_done = true;
                     break;
                 }
@@ -383,7 +461,7 @@ impl V1ResponseInspector {
                 }
                 _ => {
                     // Non-ACK/NAK frame (e.g. raw packfile or sideband data).
-                    self.saw_ready_or_post_nak_data = true;
+                    self.pack_started = true;
                     self.inspect_done = true;
                     break;
                 }
@@ -393,7 +471,7 @@ impl V1ResponseInspector {
 }
 
 async fn serve_upload_pack_v1_loop<R, W>(
-    backend: &Arc<dyn SshBackend>,
+    backend: &Arc<dyn SshBackendOps>,
     actor: Option<&AccountDid>,
     target: &RepoPathTarget,
     reader: &mut R,
@@ -403,18 +481,20 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    // Phase 1: read wants / shallow / deepen / filter preamble up to `0000`.
+    // Phase 1: read wants / shallow / filter preamble up to `0000`.
     let mut wants_preamble = Vec::new();
     let mut seen_first_want = false;
     let mut multi_ack_detailed = false;
     let mut no_done = false;
 
     loop {
-        let pkt = read_pkt_line(reader).await?;
-        match pkt {
-            OwnedPktLine::Eof => return Ok(()),
-            OwnedPktLine::Flush => break,
-            OwnedPktLine::Data(payload) => {
+        match read_pkt_line(reader).await? {
+            None => return Ok(()),
+            Some(OwnedPktLine::Flush) => break,
+            Some(OwnedPktLine::Data(payload)) => {
+                if is_v1_deepen_line(&payload) {
+                    return Err(WireBridgeError::ShallowV1Unsupported);
+                }
                 if !seen_first_want
                     && let Ok(text) = std::str::from_utf8(&payload)
                     && let Some(rest) = text
@@ -432,12 +512,14 @@ where
                     }
                 }
                 OwnedPktLine::Data(payload).encode_into(&mut wants_preamble);
-                if wants_preamble.len() > MAX_UPLOAD_REQUEST_BYTES {
+                if wants_preamble.len() > MAX_PKT_CONTROL_BYTES {
                     return Err(WireBridgeError::TooLarge);
                 }
             }
-            other => {
-                other.encode_into(&mut wants_preamble);
+            Some(OwnedPktLine::Delim | OwnedPktLine::ResponseEnd) => {
+                return Err(WireBridgeError::Protocol(
+                    "unexpected control pkt-line in v1 upload-pack wants".to_owned(),
+                ));
             }
         }
     }
@@ -456,31 +538,29 @@ where
         let mut saw_round_packet = false;
 
         loop {
-            let pkt = read_pkt_line(reader).await?;
-            match pkt {
-                OwnedPktLine::Eof => {
+            match read_pkt_line(reader).await? {
+                None => {
                     if !saw_round_packet {
                         return Ok(());
                     }
                     break;
                 }
-                OwnedPktLine::Flush => {
-                    break;
-                }
-                OwnedPktLine::Data(payload) => {
+                Some(OwnedPktLine::Flush) => break,
+                Some(OwnedPktLine::Data(payload)) => {
                     saw_round_packet = true;
                     if payload == b"done\n" || payload == b"done" {
                         is_done = true;
                         break;
                     }
                     OwnedPktLine::Data(payload).encode_into(&mut accumulated_haves);
-                    if wants_preamble.len() + accumulated_haves.len() > MAX_UPLOAD_REQUEST_BYTES {
+                    if wants_preamble.len() + accumulated_haves.len() > MAX_PKT_CONTROL_BYTES {
                         return Err(WireBridgeError::TooLarge);
                     }
                 }
-                other => {
-                    saw_round_packet = true;
-                    other.encode_into(&mut accumulated_haves);
+                Some(OwnedPktLine::Delim | OwnedPktLine::ResponseEnd) => {
+                    return Err(WireBridgeError::Protocol(
+                        "unexpected control pkt-line in v1 upload-pack negotiation".to_owned(),
+                    ));
                 }
             }
         }
@@ -522,7 +602,7 @@ where
         }
         writer.flush().await?;
 
-        if check_for_pack && inspector.saw_ready_or_post_nak_data {
+        if check_for_pack && inspector.pack_started {
             return Ok(());
         }
     }
@@ -539,10 +619,18 @@ fn is_all_zero_hex(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b == b'0')
 }
 
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Bridges `git-receive-pack` over SSH to streaming `POST
 /// /{repo}/git-receive-pack`.
 pub async fn serve_receive_pack<R, W>(
-    backend: &Arc<dyn SshBackend>,
+    backend: &Arc<dyn SshBackendOps>,
     actor: Option<&AccountDid>,
     target: &RepoPathTarget,
     pack_limits: PackLimits,
@@ -576,7 +664,7 @@ where
             .await
             .map_err(|_| WireBridgeError::Timeout)??;
         match pkt {
-            OwnedPktLine::Eof => {
+            None => {
                 if command_count == 0 {
                     return Ok(());
                 }
@@ -584,11 +672,11 @@ where
                     "EOF before receive-pack command flush".to_owned(),
                 ));
             }
-            OwnedPktLine::Flush => {
+            Some(OwnedPktLine::Flush) => {
                 header_bytes.extend_from_slice(FLUSH_PKT);
                 break;
             }
-            OwnedPktLine::Data(payload) => {
+            Some(OwnedPktLine::Data(payload)) => {
                 let is_first = command_count == 0;
                 if !payload.starts_with(b"shallow ") {
                     let (cmd_part, cap_part) = if is_first {
@@ -626,12 +714,14 @@ where
                     command_count += 1;
                 }
                 OwnedPktLine::Data(payload).encode_into(&mut header_bytes);
-                if header_bytes.len() > MAX_UPLOAD_REQUEST_BYTES {
+                if header_bytes.len() > MAX_PKT_CONTROL_BYTES {
                     return Err(WireBridgeError::TooLarge);
                 }
             }
-            other => {
-                other.encode_into(&mut header_bytes);
+            Some(OwnedPktLine::Delim | OwnedPktLine::ResponseEnd) => {
+                return Err(WireBridgeError::Protocol(
+                    "unexpected control pkt-line in receive-pack commands".to_owned(),
+                ));
             }
         }
     }
@@ -647,17 +737,17 @@ where
                 .await
                 .map_err(|_| WireBridgeError::Timeout)??;
             match pkt {
-                OwnedPktLine::Flush => {
+                Some(OwnedPktLine::Flush) => {
                     header_bytes.extend_from_slice(FLUSH_PKT);
                     break;
                 }
-                OwnedPktLine::Data(payload) => {
+                Some(OwnedPktLine::Data(payload)) => {
                     OwnedPktLine::Data(payload).encode_into(&mut header_bytes);
-                    if header_bytes.len() > MAX_UPLOAD_REQUEST_BYTES {
+                    if header_bytes.len() > MAX_PKT_CONTROL_BYTES {
                         return Err(WireBridgeError::TooLarge);
                     }
                 }
-                OwnedPktLine::Eof | OwnedPktLine::Delim | OwnedPktLine::ResponseEnd => {
+                None | Some(OwnedPktLine::Delim | OwnedPktLine::ResponseEnd) => {
                     return Err(WireBridgeError::Protocol(
                         "unexpected frame in receive-pack push-options".to_owned(),
                     ));
@@ -696,11 +786,11 @@ where
 
         let backend_cloned = Arc::clone(backend);
         let actor_owned = actor.cloned();
-        let http_task = tokio::spawn(async move {
+        let mut http_task = AbortOnDrop(tokio::spawn(async move {
             backend_cloned
                 .git_http_request(actor_owned.as_ref(), req)
                 .await
-        });
+        }));
 
         let pump_result: Result<(), WireBridgeError> =
             tokio::time::timeout(RECEIVE_BODY_DEADLINE, async {
@@ -739,13 +829,9 @@ where
             .map_err(|_| WireBridgeError::Timeout)?;
 
         drop(tx);
+        pump_result?;
 
-        if let Err(err) = pump_result {
-            http_task.abort();
-            return Err(err);
-        }
-
-        http_task.await.map_err(|err| {
+        (&mut http_task.0).await.map_err(|err| {
             WireBridgeError::Protocol(format!("receive-pack task panicked: {err}"))
         })??
     };
@@ -759,7 +845,7 @@ where
 
 /// Bridges `git-upload-archive` over SSH to `POST /{repo}/git-upload-archive`.
 pub async fn serve_upload_archive<R, W>(
-    backend: &Arc<dyn SshBackend>,
+    backend: &Arc<dyn SshBackendOps>,
     actor: Option<&AccountDid>,
     target: &RepoPathTarget,
     reader: &mut R,
@@ -772,24 +858,27 @@ where
     let req_bytes = tokio::time::timeout(ARCHIVE_REQUEST_DEADLINE, async {
         let mut buf = Vec::new();
         loop {
-            let pkt = read_pkt_line(reader).await?;
-            match pkt {
-                OwnedPktLine::Flush => {
+            match read_pkt_line(reader).await? {
+                Some(OwnedPktLine::Flush) => {
                     buf.extend_from_slice(FLUSH_PKT);
                     return Ok(buf);
                 }
-                OwnedPktLine::Data(payload) => {
+                Some(OwnedPktLine::Data(payload)) => {
                     OwnedPktLine::Data(payload).encode_into(&mut buf);
                     if buf.len() > MAX_ARCHIVE_REQUEST_BYTES {
                         return Err(WireBridgeError::TooLarge);
                     }
                 }
-                OwnedPktLine::Eof => {
+                None => {
                     return Err(WireBridgeError::Protocol(
                         "EOF before upload-archive request flush".to_owned(),
                     ));
                 }
-                other => other.encode_into(&mut buf),
+                Some(OwnedPktLine::Delim | OwnedPktLine::ResponseEnd) => {
+                    return Err(WireBridgeError::Protocol(
+                        "unexpected control pkt-line in upload-archive request".to_owned(),
+                    ));
+                }
             }
         }
     })
@@ -834,11 +923,115 @@ pub async fn write_raw_pkt_data<W: AsyncWrite + Unpin>(
 
 #[cfg(test)]
 mod tests {
-    use prusik_git::{advertise_receive_pack, advertise_upload_pack_v2};
-    use prusik_ports::RefSnapshot;
-    use prusik_types::BranchName;
+    use std::collections::BTreeMap;
+    use std::io::Cursor;
+
+    use prusik_atproto::{ResolvedIdentity, SshPublicKey};
+    use prusik_git::{
+        advertise_receive_pack, advertise_upload_pack_v1, advertise_upload_pack_v2, write_flush,
+        write_str,
+    };
+    use prusik_ports::{RefSnapshot, portable_async_trait};
+    use prusik_protocol::ssh::SshRepoAccessResponse;
+    use prusik_testutil::git_fixtures::{build_receive_pack_body, compute_object_oid};
+    use prusik_testutil::write_pack_from_objects;
+    use prusik_types::{BranchName, ObjectKind, Oid, RefName};
 
     use super::*;
+    use crate::backend::ExternalHttpRequest;
+    use crate::identity::OwnerClaim;
+
+    struct StubWireBackend {
+        upload_advert: Bytes,
+        receive_advert: Bytes,
+        post_body_limit: Option<usize>,
+    }
+
+    impl StubWireBackend {
+        fn new(refs: &RefSnapshot, post_body_limit: Option<usize>) -> Self {
+            Self {
+                upload_advert: Bytes::from(advertise_upload_pack_v1(
+                    ObjectFormat::Sha1,
+                    refs,
+                    &BTreeMap::new(),
+                    None,
+                )),
+                receive_advert: Bytes::from(advertise_receive_pack(ObjectFormat::Sha1, refs, None)),
+                post_body_limit,
+            }
+        }
+    }
+
+    #[portable_async_trait]
+    impl SshBackendOps for StubWireBackend {
+        fn knot_hostname(&self) -> &'static str {
+            "stub.test"
+        }
+
+        async fn resolve_identity_and_keys(
+            &self,
+            _claim: &OwnerClaim,
+        ) -> Result<(ResolvedIdentity, Vec<SshPublicKey>), SshBackendError> {
+            unreachable!()
+        }
+
+        async fn resolve_identity_by_did(
+            &self,
+            _did: &AccountDid,
+        ) -> Result<ResolvedIdentity, SshBackendError> {
+            unreachable!()
+        }
+
+        async fn repo_access(
+            &self,
+            _seg1: &str,
+            _seg2: Option<&str>,
+        ) -> Result<Option<SshRepoAccessResponse>, SshBackendError> {
+            unreachable!()
+        }
+
+        async fn git_http_request(
+            &self,
+            _actor: Option<&AccountDid>,
+            req: BackendHttpRequest,
+        ) -> Result<BackendHttpResponse, SshBackendError> {
+            if req.path_and_query.contains("service=git-upload-pack") {
+                return Ok(BackendHttpResponse {
+                    status: StatusCode::OK,
+                    headers: http::HeaderMap::new(),
+                    body: BackendHttpBody::Bytes(self.upload_advert.clone()),
+                });
+            }
+            if req.path_and_query.contains("service=git-receive-pack") {
+                return Ok(BackendHttpResponse {
+                    status: StatusCode::OK,
+                    headers: http::HeaderMap::new(),
+                    body: BackendHttpBody::Bytes(self.receive_advert.clone()),
+                });
+            }
+            let limit = self.post_body_limit.unwrap_or(1024 * 1024);
+            let _ = req.body.into_bytes(limit).await?;
+            Ok(BackendHttpResponse {
+                status: StatusCode::OK,
+                headers: http::HeaderMap::new(),
+                body: BackendHttpBody::Bytes(Bytes::from_static(b"000eunpack ok\n0000")),
+            })
+        }
+
+        async fn external_http_request(
+            &self,
+            _req: ExternalHttpRequest,
+        ) -> Result<BackendHttpResponse, SshBackendError> {
+            unreachable!()
+        }
+    }
+
+    fn test_target() -> RepoPathTarget {
+        RepoPathTarget {
+            seg1: "did:plc:limitstest01".to_owned(),
+            seg2: None,
+        }
+    }
 
     #[test]
     fn strip_http_service_preamble_removes_service_header_and_flush() {
@@ -849,7 +1042,7 @@ mod tests {
 
         let refs = RefSnapshot {
             default_branch: BranchName::new("main").unwrap(),
-            refs: std::collections::BTreeMap::new(),
+            refs: BTreeMap::new(),
         };
         let rp = advertise_receive_pack(ObjectFormat::Sha1, &refs, None);
         let rp_stripped = strip_http_service_preamble(&rp, "git-receive-pack").unwrap();
@@ -861,13 +1054,13 @@ mod tests {
     fn v1_response_inspector_distinguishes_acks_only_from_ready_and_pack() {
         let mut acks_only = V1ResponseInspector::default();
         acks_only.feed(b"0038ACK 1111111111111111111111111111111111111111 common\n0008NAK\n");
-        assert!(!acks_only.saw_ready_or_post_nak_data);
+        assert!(!acks_only.pack_started);
 
         let mut ready = V1ResponseInspector::default();
         ready.feed(
             b"0037ACK 1111111111111111111111111111111111111111 ready\n0008NAK\n0031ACK 1111111111111111111111111111111111111111\nPACK...",
         );
-        assert!(ready.saw_ready_or_post_nak_data);
+        assert!(ready.pack_started);
     }
 
     #[test]
@@ -879,11 +1072,11 @@ mod tests {
         for chunk in negotiation.chunks(2) {
             acks_only.feed(chunk);
         }
-        assert!(!acks_only.saw_ready_or_post_nak_data);
+        assert!(!acks_only.pack_started);
 
         // Post-NAK bytes arriving in a later chunk flip the detector to true.
         acks_only.feed(b"PACK");
-        assert!(acks_only.saw_ready_or_post_nak_data);
+        assert!(acks_only.pack_started);
 
         // Split 4-byte header on `ACK <oid> ready\n` detects readiness cleanly.
         let ready_wire = b"0037ACK 1111111111111111111111111111111111111111 ready\n0008NAK\n";
@@ -891,94 +1084,17 @@ mod tests {
         for chunk in ready_wire.chunks(1) {
             ready.feed(chunk);
         }
-        assert!(ready.saw_ready_or_post_nak_data);
+        assert!(ready.pack_started);
     }
 
     #[tokio::test]
-    async fn serve_receive_pack_enforces_configured_pack_limits() {
-        use std::io::Cursor;
-
-        use prusik_atproto::{ResolvedIdentity, SshPublicKey};
-        use prusik_ports::portable_async_trait;
-        use prusik_protocol::ssh::SshRepoAccessResponse;
-        use prusik_testutil::git_fixtures::{build_receive_pack_body, compute_object_oid};
-        use prusik_testutil::write_pack_from_objects;
-        use prusik_types::{ObjectKind, Oid};
-
-        use crate::backend::ExternalHttpRequest;
-        use crate::identity::OwnerClaim;
-
-        struct StubReceiveBackend {
-            advert: Bytes,
-        }
-
-        #[portable_async_trait]
-        impl SshBackend for StubReceiveBackend {
-            fn knot_hostname(&self) -> &'static str {
-                "stub.test"
-            }
-
-            async fn resolve_identity_and_keys(
-                &self,
-                _claim: &OwnerClaim,
-            ) -> Result<(ResolvedIdentity, Vec<SshPublicKey>), SshBackendError> {
-                unreachable!()
-            }
-
-            async fn resolve_identity_by_did(
-                &self,
-                _did: &AccountDid,
-            ) -> Result<ResolvedIdentity, SshBackendError> {
-                unreachable!()
-            }
-
-            async fn repo_access(
-                &self,
-                _seg1: &str,
-                _seg2: Option<&str>,
-            ) -> Result<Option<SshRepoAccessResponse>, SshBackendError> {
-                unreachable!()
-            }
-
-            async fn git_http_request(
-                &self,
-                _actor: Option<&AccountDid>,
-                req: BackendHttpRequest,
-            ) -> Result<BackendHttpResponse, SshBackendError> {
-                if req.path_and_query.contains("info/refs") {
-                    Ok(BackendHttpResponse {
-                        status: StatusCode::OK,
-                        headers: http::HeaderMap::new(),
-                        body: BackendHttpBody::Bytes(self.advert.clone()),
-                    })
-                } else {
-                    let _ = req.body.into_bytes(1024 * 1024).await;
-                    Ok(BackendHttpResponse {
-                        status: StatusCode::OK,
-                        headers: http::HeaderMap::new(),
-                        body: BackendHttpBody::Bytes(Bytes::from_static(b"000eunpack ok\n0000")),
-                    })
-                }
-            }
-
-            async fn external_http_request(
-                &self,
-                _req: ExternalHttpRequest,
-            ) -> Result<BackendHttpResponse, SshBackendError> {
-                unreachable!()
-            }
-        }
-
+    async fn serve_receive_pack_enforces_pack_limits_and_maps_backend_body_too_large() {
         let refs = RefSnapshot {
             default_branch: BranchName::new("main").unwrap(),
-            refs: std::collections::BTreeMap::new(),
+            refs: BTreeMap::new(),
         };
-        let advert = Bytes::from(advertise_receive_pack(ObjectFormat::Sha1, &refs, None));
-        let backend: Arc<dyn SshBackend> = Arc::new(StubReceiveBackend { advert });
-        let target = RepoPathTarget {
-            seg1: "did:plc:limitstest01".to_owned(),
-            seg2: None,
-        };
+        let backend: Arc<dyn SshBackendOps> = Arc::new(StubWireBackend::new(&refs, None));
+        let target = test_target();
 
         let payload = vec![b'x'; 2048];
         let oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, &payload);
@@ -1005,6 +1121,25 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, WireBridgeError::TooLarge));
 
+        // Backend `BodyTooLarge` (e.g. `InProcessSshBackend` max_body_bytes)
+        // must also map to `WireBridgeError::TooLarge` rather than generic
+        // error.
+        let tiny_backend: Arc<dyn SshBackendOps> = Arc::new(StubWireBackend::new(&refs, Some(16)));
+        let mut reader_tiny = Cursor::new(wire.clone());
+        let mut writer_tiny = Vec::new();
+        let err_tiny = serve_receive_pack(
+            &tiny_backend,
+            None,
+            &target,
+            PackLimits::native_default(),
+            &mut reader_tiny,
+            &mut writer_tiny,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_tiny, WireBridgeError::TooLarge));
+        assert_eq!(err_tiny.client_message(), "knot: push exceeds size limit");
+
         let mut reader_ok = Cursor::new(wire);
         let mut writer_ok = Vec::new();
         serve_receive_pack(
@@ -1017,5 +1152,117 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn control_frames_0001_and_0002_rejected_across_v1_receive_pack_and_archive() {
+        let oid = Oid::from_hex(&"1".repeat(40)).unwrap();
+        let refs = RefSnapshot {
+            default_branch: BranchName::new("main").unwrap(),
+            refs: BTreeMap::from([(RefName::new("refs/heads/main").unwrap(), oid)]),
+        };
+        let backend: Arc<dyn SshBackendOps> = Arc::new(StubWireBackend::new(&refs, None));
+        let target = test_target();
+
+        for ctrl in [DELIM_PKT, RESPONSE_END_PKT] {
+            // v1 upload-pack Phase 1
+            let mut out = Vec::new();
+            let err = serve_upload_pack(&backend, None, &target, false, &mut &ctrl[..], &mut out)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, WireBridgeError::Protocol(_)));
+
+            // v1 upload-pack Phase 2 (after valid want + flush)
+            let mut phase2 = Vec::new();
+            write_str(&mut phase2, &format!("want {oid}\n")).unwrap();
+            write_flush(&mut phase2);
+            phase2.extend_from_slice(ctrl);
+            let mut out2 = Vec::new();
+            let err2 = serve_upload_pack(
+                &backend,
+                None,
+                &target,
+                false,
+                &mut phase2.as_slice(),
+                &mut out2,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err2, WireBridgeError::Protocol(_)));
+
+            // receive-pack commands
+            let mut out_rp = Vec::new();
+            let err_rp = serve_receive_pack(
+                &backend,
+                None,
+                &target,
+                PackLimits::native_default(),
+                &mut &ctrl[..],
+                &mut out_rp,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err_rp, WireBridgeError::Protocol(_)));
+
+            // upload-archive request
+            let mut out_arch = Vec::new();
+            let err_arch =
+                serve_upload_archive(&backend, None, &target, &mut &ctrl[..], &mut out_arch)
+                    .await
+                    .unwrap_err();
+            assert!(matches!(err_arch, WireBridgeError::Protocol(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn v1_upload_pack_strips_shallow_caps_and_rejects_deepen_without_deadlock() {
+        let oid = Oid::from_hex(&"a".repeat(40)).unwrap();
+        let refs = RefSnapshot {
+            default_branch: BranchName::new("main").unwrap(),
+            refs: BTreeMap::from([(RefName::new("refs/heads/main").unwrap(), oid)]),
+        };
+        let backend: Arc<dyn SshBackendOps> = Arc::new(StubWireBackend::new(&refs, None));
+        let target = test_target();
+
+        // Simulate a stateful SSH v0/v1 client that sends `want` + `deepen 1` +
+        // `0000` and then blocks waiting for the server's shallow-info reply
+        // (never sending `have`/`done` or closing stdin).
+        let (mut client_w, mut server_r) = tokio::io::duplex(4096);
+        let mut req = Vec::new();
+        write_str(&mut req, &format!("want {oid} multi_ack_detailed\n")).unwrap();
+        write_str(&mut req, "deepen 1\n").unwrap();
+        write_flush(&mut req);
+        client_w.write_all(&req).await.unwrap();
+
+        let mut server_w = Vec::new();
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            serve_upload_pack(&backend, None, &target, false, &mut server_r, &mut server_w),
+        )
+        .await
+        .expect("v1 deepen request must fail fast rather than deadlocking")
+        .unwrap_err();
+        assert!(matches!(err, WireBridgeError::ShallowV1Unsupported));
+        assert!(err.client_message().contains("protocol v2"));
+
+        // Verify the emitted SSH v1 advertisement stripped shallow/deepen caps
+        // while keeping standard capabilities intact.
+        let first_pkt = parse_pkt_lines(&server_w, Some(1))
+            .next()
+            .unwrap()
+            .unwrap()
+            .0;
+        let PktLine::Data(first_line) = first_pkt else {
+            panic!("expected v1 ref advertisement pkt-line");
+        };
+        let text = std::str::from_utf8(first_line).unwrap();
+        let (_, caps) = text.split_once('\0').unwrap();
+        let tokens: Vec<&str> = caps.split_whitespace().collect();
+        assert!(tokens.contains(&"multi_ack_detailed"));
+        assert!(tokens.contains(&"side-band-64k"));
+        assert!(tokens.contains(&"filter"));
+        assert!(!tokens.contains(&"shallow"));
+        assert!(!tokens.contains(&"deepen-since"));
+        assert!(!tokens.contains(&"deepen-not"));
     }
 }

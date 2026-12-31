@@ -1,12 +1,13 @@
+use std::borrow::Cow;
+
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use prusik_atrepo::{Ipld, decode_frame, identity_frame, sync_frame};
-use prusik_ports::{FirehoseFrame, PortError};
+use prusik_ports::PortError;
 use prusik_types::{RepoDid, Tid};
-use serde_json::json;
 
-use super::rpc::dispatch_firehose_rpc;
+use super::rpc::{DeliverPublicFrameReq, dispatch_firehose_rpc};
 use super::{
     FIREHOSE_RETENTION_SECS, FirehoseBounds, MAX_SYNC_REPLAY_BYTES, MAX_SYNC_REPLAY_FRAMES,
     ReplayPlan,
@@ -63,15 +64,15 @@ fn idempotent_delivery_monotonic_seq_stamping_and_rpc_broadcast() {
     );
 
     let raw1 = make_identity(repo.as_str());
+    let req1 = DeliverPublicFrameReq {
+        repo_did: Cow::Borrowed(&repo),
+        rev: rev1,
+        frame_b64: BASE64_STANDARD.encode(&raw1),
+    };
     let out1 = dispatch_firehose_rpc(
         &session,
         "deliverPublicFrame",
-        &serde_json::to_string(&json!({
-            "repo_did": repo,
-            "rev": rev1,
-            "frame_b64": BASE64_STANDARD.encode(&raw1)
-        }))
-        .unwrap(),
+        &serde_json::to_string(&req1).unwrap(),
         NOW_SECS,
     );
     assert_eq!(decode_ok::<i64>(&out1.envelope_json), 1);
@@ -93,12 +94,7 @@ fn idempotent_delivery_monotonic_seq_stamping_and_rpc_broadcast() {
     let dup = dispatch_firehose_rpc(
         &session,
         "deliverPublicFrame",
-        &serde_json::to_string(&json!({
-            "repo_did": repo,
-            "rev": rev1,
-            "frame_b64": BASE64_STANDARD.encode(&raw1)
-        }))
-        .unwrap(),
+        &serde_json::to_string(&req1).unwrap(),
         NOW_SECS + 5,
     );
     assert_eq!(decode_ok::<i64>(&dup.envelope_json), 1);
@@ -128,28 +124,40 @@ fn idempotent_delivery_monotonic_seq_stamping_and_rpc_broadcast() {
         }
     );
 
-    let replayed: Vec<FirehoseFrame> = decode_ok(
-        &dispatch_firehose_rpc(
-            &session,
-            "replayFrames",
-            r#"{"after_seq":1,"limit":10}"#,
-            NOW_SECS,
-        )
-        .envelope_json,
-    );
+    let replayed = firehose::replay_frames(&session, 1, 10).unwrap();
     assert_eq!(replayed.len(), 1);
     assert_eq!(replayed[0].seq, 2);
     assert_eq!(replayed[0].bytes, d2.frame_bytes);
+
+    // Dead RPC ops return Unsupported.
+    assert!(matches!(
+        decode_err(
+            &dispatch_firehose_rpc(
+                &session,
+                "replayFrames",
+                r#"{"after_seq":1,"limit":10}"#,
+                NOW_SECS
+            )
+            .envelope_json
+        ),
+        PortError::Unsupported(_)
+    ));
+    assert!(matches!(
+        decode_err(
+            &dispatch_firehose_rpc(&session, "planSyncReplayWindow", "{}", NOW_SECS).envelope_json
+        ),
+        PortError::Unsupported(_)
+    ));
 
     // Malformed CBOR frame fails cleanly with InvalidInput.
     let bad = dispatch_firehose_rpc(
         &session,
         "deliverPublicFrame",
-        &serde_json::to_string(&json!({
-            "repo_did": repo,
-            "rev": Tid::from_parts(1_700_000_000_000_003, 1).unwrap(),
-            "frame_b64": BASE64_STANDARD.encode(b"\xff\xfe")
-        }))
+        &serde_json::to_string(&DeliverPublicFrameReq {
+            repo_did: Cow::Borrowed(&repo),
+            rev: Tid::from_parts(1_700_000_000_000_003, 1).unwrap(),
+            frame_b64: BASE64_STANDARD.encode(b"\xff\xfe"),
+        })
         .unwrap(),
         NOW_SECS,
     );
@@ -275,9 +283,13 @@ fn plan_sync_replay_window_covers_live_future_exact_outdated_and_truncation() {
     });
 
     // 1. Live (cursor = None)
-    let live: ReplayPlan = decode_ok(
-        &dispatch_firehose_rpc(&session, "planSyncReplayWindow", "{}", NOW_SECS).envelope_json,
-    );
+    let live = firehose::plan_sync_replay_window(
+        &session,
+        None,
+        MAX_SYNC_REPLAY_FRAMES,
+        MAX_SYNC_REPLAY_BYTES,
+    )
+    .unwrap();
     assert_eq!(live, ReplayPlan::Live { latest_seq: 5 });
 
     // 2. FutureCursor (cursor = 6 > latest 5)

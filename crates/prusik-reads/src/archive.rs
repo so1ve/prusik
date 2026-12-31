@@ -12,11 +12,11 @@ use prusik_types::{ObjectFormat, ObjectKind, Oid};
 use zip::write::SimpleFileOptions;
 
 use crate::error::ReadsError;
-use crate::objects::{EntryKind, MAX_TREE_DEPTH, Tree, TreeEntry};
+use crate::objects::{EntryKind, MAX_TREE_DEPTH, TreeEntry};
 use crate::wire::{
     ArchiveData, ArchiveFormat, ArchivePrefix, GetArchiveParams, archive_etag, content_disposition,
 };
-use crate::{GitReadEngine, dedup_oids};
+use crate::{GitReadEngine, TreeCache, dedup_oids};
 
 const TAR_BLOCK: u64 = 512;
 const ARCHIVE_TREE_BATCH: usize = 64;
@@ -110,8 +110,7 @@ struct ArchiveWalkState {
     format: ObjectFormat,
     limit: u64,
     remaining: u64,
-    max_cache: usize,
-    tree_cache: HashMap<Oid, Tree>,
+    tree_cache: TreeCache,
 }
 
 impl ArchiveWalkState {
@@ -140,7 +139,7 @@ impl ArchiveWalkState {
             EntryKind::Tree => {
                 if depth < MAX_TREE_DEPTH
                     && entry.oid != self.format.empty_tree()
-                    && !self.tree_cache.contains_key(&entry.oid)
+                    && !self.tree_cache.contains(&entry.oid)
                 {
                     expanded.child_trees.push(entry.oid);
                 }
@@ -311,8 +310,7 @@ impl GitReadEngine {
             format: root_tree.format(),
             limit,
             remaining: limit,
-            max_cache: self.budgets.max_object_cache_entries.max(64),
-            tree_cache: HashMap::new(),
+            tree_cache: TreeCache::new(self.budgets.max_object_cache_entries),
         };
         let mut entries = Vec::new();
         let mut stack = vec![ArchiveWorkItem::Tree {
@@ -352,10 +350,7 @@ impl GitReadEngine {
             return Ok(Vec::new());
         }
 
-        let tree = match state.tree_cache.get(&oid) {
-            Some(cached) => cached.clone(),
-            None => self.load_tree(oid).await?,
-        };
+        let tree = state.tree_cache.get_or_load_cloned(self, oid).await?;
         let blob_oids = dedup_oids(
             &tree
                 .entries
@@ -378,31 +373,12 @@ impl GitReadEngine {
             state.expand_entry(dir, depth, entry, &headers, &mut expanded)?;
         }
 
-        self.preload_archive_trees(&expanded.child_trees, state)
+        state
+            .tree_cache
+            .preload(self, &expanded.child_trees, Some(ARCHIVE_TREE_BATCH))
             .await?;
 
         Ok(expanded.items)
-    }
-
-    async fn preload_archive_trees(
-        &self,
-        child_trees: &[Oid],
-        state: &mut ArchiveWalkState,
-    ) -> Result<(), ReadsError> {
-        if child_trees.is_empty() {
-            return Ok(());
-        }
-
-        let unique_children = dedup_oids(child_trees);
-        for chunk in unique_children.chunks(ARCHIVE_TREE_BATCH) {
-            let loaded = self.load_trees_batch(chunk).await?;
-            if state.tree_cache.len().saturating_add(loaded.len()) > state.max_cache {
-                state.tree_cache.clear();
-            }
-            state.tree_cache.extend(loaded);
-        }
-
-        Ok(())
     }
 
     async fn load_archive_batch<'a>(

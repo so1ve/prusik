@@ -129,12 +129,12 @@ pub fn platform_fill_random_bytes(dest: &mut [u8]) -> Result<(), PortError> {
 mod js {
     use bytes::Bytes;
     use prusik_ports::{PortError, portable_async_trait};
+    use prusik_sqlite::MAX_PORTABLE_SQL_INT;
     use wasm_bindgen::prelude::wasm_bindgen;
     use wasm_bindgen::{JsCast, JsValue};
 
     use super::{HostBridge, RawHttpFetchResponse};
 
-    const MAX_SAFE_JS_INT: u64 = (1u64 << 53) - 1;
     const MAX_CRYPTO_CHUNK: usize = 65_536;
 
     #[wasm_bindgen]
@@ -342,12 +342,8 @@ mod js {
         }
 
         async fn r2_get_range(&self, key: &str, start: u64, end: u64) -> Result<Bytes, PortError> {
-            if start > end {
-                return Err(PortError::InvalidInput(format!(
-                    "invalid byte range {start}..{end}"
-                )));
-            }
-            if start > MAX_SAFE_JS_INT || end > MAX_SAFE_JS_INT {
+            let max_safe = MAX_PORTABLE_SQL_INT as u64;
+            if start > max_safe || end > max_safe {
                 return Err(PortError::InvalidInput(format!(
                     "r2GetRange bounds {start}..{end} exceed JS safe integer range"
                 )));

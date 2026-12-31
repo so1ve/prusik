@@ -4,6 +4,7 @@ import { guardedHttpFetch } from "../lib/ssrf.js";
 import { signServiceJwt } from "./wasm.js";
 
 const NOTIFY_WEBHOOK_TIMEOUT_MS = 10_000;
+const NOTIFY_MAX_RESPONSE_BYTES = 64 * 1024;
 const MAX_RETRY_DELAY_SECS = 60;
 const TEXT_ENCODER = new TextEncoder();
 
@@ -16,7 +17,7 @@ export interface NotifyRetryJobDto {
   rev?: string;
 }
 
-export interface SpaceNotifyQueueMessage {
+export interface NotifyQueueMessage {
   kind: "space_notify";
   audience: string;
   url: string;
@@ -30,8 +31,8 @@ function isRetryableStatus(status: number): boolean {
   return status === 408 || status === 429 || status >= 500;
 }
 
-export async function enqueueSpaceNotifyRetry(
-  queue: Queue<SpaceNotifyQueueMessage>,
+export async function enqueueNotifyRetry(
+  queue: Queue<NotifyQueueMessage>,
   job: NotifyRetryJobDto,
 ): Promise<void> {
   try {
@@ -64,7 +65,7 @@ function retryDelaySeconds(attempts: number): number {
   return Math.min(MAX_RETRY_DELAY_SECS, 5 * (1 << exp));
 }
 
-function isValidNotifyMessage(body: unknown): body is SpaceNotifyQueueMessage {
+function isValidNotifyMessage(body: unknown): body is NotifyQueueMessage {
   if (!body || typeof body !== "object") {
     return false;
   }
@@ -92,7 +93,7 @@ function isValidNotifyMessage(body: unknown): body is SpaceNotifyQueueMessage {
  * backoff, and acknowledges permanent 4xx / blocked-host errors.
  */
 export async function handleNotifyQueue(
-  batch: MessageBatch<SpaceNotifyQueueMessage>,
+  batch: MessageBatch<NotifyQueueMessage>,
   env: Env,
   _ctx: ExecutionContext,
 ): Promise<void> {
@@ -134,6 +135,7 @@ export async function handleNotifyQueue(
         {
           allowLoopback,
           timeoutMs: NOTIFY_WEBHOOK_TIMEOUT_MS,
+          maxResponseBytes: NOTIFY_MAX_RESPONSE_BYTES,
         },
       );
 

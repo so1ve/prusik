@@ -8,44 +8,11 @@
 
 use std::str::FromStr;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use prusik_core::CoreRequest;
 use prusik_ports::PortError;
 use serde::{Deserialize, Serialize};
-
-/// Encodes raw bytes as standard padded Base64.
-pub fn encode_b64(bytes: &[u8]) -> String {
-    BASE64_STANDARD.encode(bytes)
-}
-
-/// Decodes a standard padded Base64 string into [`Bytes`].
-pub fn decode_b64(raw: &str) -> Result<Bytes, PortError> {
-    BASE64_STANDARD
-        .decode(raw)
-        .map(Bytes::from)
-        .map_err(|err| PortError::Corrupt(format!("invalid base64 payload: {err}")))
-}
-
-/// Standard JSON envelope returned by `repoRpc`, `registryRpc`, `firehoseRpc`,
-/// and `computeRpc`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RpcEnvelope<T> {
-    Ok(T),
-    Err(PortError),
-}
-
-impl<T> RpcEnvelope<T> {
-    pub fn into_result(self) -> Result<T, PortError> {
-        match self {
-            Self::Ok(val) => Ok(val),
-            Self::Err(err) => Err(err),
-        }
-    }
-}
 
 /// Inbound HTTP request descriptor passed to `handle_http`.
 #[derive(Debug, Clone, Serialize, Deserialize)]

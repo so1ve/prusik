@@ -12,14 +12,16 @@ use prusik_ports::{
     CommitRow, GitMetaReader, GitObjectReader, ObjectData, ObjectHeader, PortError,
     portable_async_trait,
 };
-use prusik_protocol::http_preconditions::etag_matches_value;
 use prusik_testutil::git_fixtures::{
     compute_object_oid, make_commit_with_author, make_tag, make_tree,
 };
 use prusik_testutil::{ManualClock, MemRepoMetaStore};
-use prusik_types::{ObjectFormat, ObjectKind, Oid, RefName, RepoDid, WireError, lowercase_hex};
+use prusik_types::{
+    ObjectFormat, ObjectKind, Oid, RefName, RepoDid, RepoPath, WireError, lowercase_hex,
+};
 use sha2::{Digest, Sha256};
 
+use crate::history::HistoryCache;
 use crate::objects::MAX_TAG_DEPTH;
 use crate::wire::{content_disposition, fold_subject};
 use crate::{
@@ -31,10 +33,13 @@ use crate::{
 
 const TEST_REPO_DID: &str = "did:plc:7iza6de2dwap2sbkpav7c6c6";
 
-/// In-memory `GitObjectReader` fixture with call counting and fault injection.
+/// In-memory `GitObjectReader` fixture with call counting, fault injection, and
+/// optional header-size overrides for testing large-object bounds without
+/// allocating multi-megabyte buffers.
 #[derive(Default)]
 struct MemoryObjectReader {
     objects: Mutex<HashMap<Oid, (ObjectKind, Bytes)>>,
+    size_overrides: Mutex<HashMap<Oid, u64>>,
     fail_oids: Mutex<HashSet<Oid>>,
     header_calls: AtomicUsize,
     headers_calls: AtomicUsize,
@@ -61,6 +66,15 @@ impl MemoryObjectReader {
 
     fn put_blob(&self, format: ObjectFormat, data: &[u8]) -> Oid {
         self.put(format, ObjectKind::Blob, data.to_vec())
+    }
+
+    fn put_sized_blob(&self, format: ObjectFormat, data: &[u8], reported_size: u64) -> Oid {
+        let oid = self.put_blob(format, data);
+        self.size_overrides
+            .lock()
+            .unwrap()
+            .insert(oid, reported_size);
+        oid
     }
 
     fn put_tree(&self, format: ObjectFormat, entries: &[(&str, &str, Oid)]) -> Oid {
@@ -149,6 +163,15 @@ impl MemoryObjectReader {
     fn read_oids(&self) -> Vec<Oid> {
         self.read_oids.lock().unwrap().clone()
     }
+
+    fn reported_size(&self, oid: &Oid, actual: usize) -> u64 {
+        self.size_overrides
+            .lock()
+            .unwrap()
+            .get(oid)
+            .copied()
+            .unwrap_or(actual as u64)
+    }
 }
 
 #[portable_async_trait]
@@ -161,12 +184,13 @@ impl GitObjectReader for MemoryObjectReader {
                 "injected failure for {oid}"
             )))
         } else {
-            Ok(self
+            let entry = self
                 .objects
                 .lock()
                 .unwrap()
                 .get(oid)
-                .map(|(k, b)| (*k, b.len() as u64)))
+                .map(|(k, b)| (*k, b.len()));
+            Ok(entry.map(|(k, len)| (k, self.reported_size(oid, len))))
         }
     }
 
@@ -182,10 +206,12 @@ impl GitObjectReader for MemoryObjectReader {
         }
         drop(fail_oids);
         let guard = self.objects.lock().unwrap();
+        let overrides = self.size_overrides.lock().unwrap();
         let mut out = HashMap::with_capacity(oids.len());
         for &oid in oids {
             if let Some((k, b)) = guard.get(&oid) {
-                out.insert(oid, (*k, b.len() as u64));
+                let len = overrides.get(&oid).copied().unwrap_or(b.len() as u64);
+                out.insert(oid, (*k, len));
             }
         }
         Ok(out)
@@ -200,13 +226,15 @@ impl GitObjectReader for MemoryObjectReader {
                 "injected failure for {oid}"
             )))
         } else {
-            match self.objects.lock().unwrap().get(oid) {
+            let entry = self.objects.lock().unwrap().get(oid).cloned();
+            match entry {
                 None => Ok(None),
                 Some((k, b)) => {
-                    if b.len() as u64 > max_bytes {
+                    let size = self.reported_size(oid, b.len());
+                    if size > max_bytes {
                         Err(PortError::TooLarge { limit: max_bytes })
                     } else {
-                        Ok(Some((*k, b.clone())))
+                        Ok(Some((k, b)))
                     }
                 }
             }
@@ -229,6 +257,7 @@ impl GitObjectReader for MemoryObjectReader {
         }
         drop(fail_oids);
         let guard = self.objects.lock().unwrap();
+        let overrides = self.size_overrides.lock().unwrap();
         let mut recorded = self.read_oids.lock().unwrap();
         let mut out = HashMap::with_capacity(oids.len());
         for &oid in oids {
@@ -237,7 +266,8 @@ impl GitObjectReader for MemoryObjectReader {
             }
             recorded.push(oid);
             if let Some((k, b)) = guard.get(&oid) {
-                if b.len() as u64 > max_bytes {
+                let size = overrides.get(&oid).copied().unwrap_or(b.len() as u64);
+                if size > max_bytes {
                     return Err(PortError::TooLarge { limit: max_bytes });
                 }
                 out.insert(oid, (*k, b.clone()));
@@ -249,6 +279,116 @@ impl GitObjectReader for MemoryObjectReader {
     fn prefer_whole_pack_cache(&self) {
         self.prefer_whole_pack_cache_calls
             .fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Compact mini-repository builder for single-branch / multi-branch test
+/// fixtures (languages, blame, peel, history cache).
+struct MiniRepo {
+    format: ObjectFormat,
+    repo_did: RepoDid,
+    objects: Arc<MemoryObjectReader>,
+    meta: Arc<MemRepoMetaStore>,
+    engine: GitReadEngine,
+}
+
+impl MiniRepo {
+    fn new(format: ObjectFormat) -> Self {
+        let objects = MemoryObjectReader::new();
+        let repo_did = RepoDid::new(TEST_REPO_DID).unwrap();
+        let meta = Arc::new(MemRepoMetaStore::with_repo(repo_did.clone(), "main"));
+        let engine = GitReadEngine::new(
+            repo_did.clone(),
+            Arc::clone(&objects) as Arc<dyn GitObjectReader>,
+            Arc::clone(&meta) as Arc<dyn GitMetaReader>,
+        );
+        Self {
+            format,
+            repo_did,
+            objects,
+            meta,
+            engine,
+        }
+    }
+
+    fn engine_with_budgets(&self, budgets: ReadBudgets) -> GitReadEngine {
+        GitReadEngine::new(
+            self.repo_did.clone(),
+            Arc::clone(&self.objects) as Arc<dyn GitObjectReader>,
+            Arc::clone(&self.meta) as Arc<dyn GitMetaReader>,
+        )
+        .with_budgets(budgets)
+    }
+
+    fn put_blob(&self, data: &[u8]) -> Oid {
+        self.objects.put_blob(self.format, data)
+    }
+
+    fn put_tree(&self, entries: &[(&str, &str, Oid)]) -> Oid {
+        self.objects.put_tree(self.format, entries)
+    }
+
+    fn commit_root(
+        &self,
+        branch: &str,
+        root: Oid,
+        parents: &[Oid],
+        ts: i64,
+        msg: &str,
+        indexed: bool,
+    ) -> Oid {
+        let cid = self.objects.put_commit(
+            self.format,
+            root,
+            parents,
+            ("dev", "dev@example.com", ts, "+0000"),
+            msg,
+        );
+        if indexed {
+            self.meta.add_commit(
+                &self.repo_did,
+                CommitRow {
+                    oid: cid,
+                    tree_oid: root,
+                    parents: parents.to_vec(),
+                    author_time: ts,
+                    committer_time: ts,
+                    author_line: "dev <dev@example.com>".into(),
+                    summary: msg.trim().into(),
+                },
+            );
+        }
+        set_ref(
+            &self.meta,
+            &self.repo_did,
+            &format!("refs/heads/{branch}"),
+            cid,
+        );
+        cid
+    }
+
+    /// Creates a flat root tree of `(mode, name, bytes)` files, commits it to
+    /// `branch`, and returns `(root_tree_oid, commit_oid, file_oids_by_name)`.
+    fn commit_files(
+        &self,
+        branch: &str,
+        files: &[(&str, &str, &[u8])],
+        ts: i64,
+        indexed: bool,
+    ) -> (Oid, Oid, HashMap<String, Oid>) {
+        let mut by_name = HashMap::with_capacity(files.len());
+        let mut entries: Vec<(&str, &str, Oid)> = files
+            .iter()
+            .map(|&(mode, name, data)| {
+                let oid = self.put_blob(data);
+                by_name.insert(name.to_string(), oid);
+                (mode, name, oid)
+            })
+            .collect();
+        entries.sort_by_key(|&(_, name, _)| name);
+        let root = self.put_tree(&entries);
+        let commit = self.commit_root(branch, root, &[], ts, &format!("{branch}\n"), indexed);
+        (root, commit, by_name)
     }
 }
 
@@ -465,13 +605,11 @@ fn build_seeded_repo(format: ObjectFormat) -> SeededRepo {
 }
 
 #[test]
-fn full_tangled_read_surface_works_on_sha1() {
+fn rev_resolution_handles_refs_peels_ancestors_and_rejects_hidden() {
     block_on(async {
         let seeded = build_seeded_repo(ObjectFormat::Sha1);
         let engine = &seeded.engine;
 
-        // 1. Revision resolution: HEAD, branch, tag, full OID, peeled tag,
-        //    rev~N, rev^N
         for (spec, expected) in [
             (None, seeded.c4),
             (Some("HEAD"), seeded.c4),
@@ -513,9 +651,17 @@ fn full_tangled_read_surface_works_on_sha1() {
                 "forbidden ref {forbidden} must not resolve"
             );
         }
+    });
+}
 
-        // 2. get_tree: root & subdir, exact modes, sizes, and lastCommit
-        //    attribution
+#[test]
+fn get_tree_and_list_commits_return_entries_attribution_and_paginated_logs() {
+    block_on(async {
+        let seeded = build_seeded_repo(ObjectFormat::Sha1);
+        let engine = &seeded.engine;
+
+        // get_tree: root & subdir, exact modes, sizes, and lastCommit
+        // attribution
         let tree = engine
             .get_tree(TreeParams {
                 refspec: Some("main".into()),
@@ -564,7 +710,7 @@ fn full_tangled_read_surface_works_on_sha1() {
             );
         }
 
-        // 3. list_commits: fallback pagination + path filtering
+        // list_commits: fallback pagination + path filtering
         let p1 = engine
             .list_commits(ListCommitsParams {
                 refspec: "main".into(),
@@ -619,8 +765,16 @@ fn full_tangled_read_surface_works_on_sha1() {
         assert_eq!(rp2.commits.len(), 1);
         assert_eq!(rp2.commits[0].hash, seeded.c1);
         assert_eq!(rp2.cursor, None);
+    });
+}
 
-        // 4. list_branches & get_branch
+#[test]
+fn list_branches_tags_and_refs_return_sorted_paginated_metadata() {
+    block_on(async {
+        let seeded = build_seeded_repo(ObjectFormat::Sha1);
+        let engine = &seeded.engine;
+
+        // list_branches & get_branch
         let branches = engine
             .list_branches(ListBranchesParams::default())
             .await
@@ -647,7 +801,7 @@ fn full_tangled_read_surface_works_on_sha1() {
             Err(ReadsError::BranchNotFound)
         );
 
-        // 5. list_tags & get_tag
+        // list_tags & get_tag
         let tags = engine.list_tags(ListTagsParams::default()).await.unwrap();
         assert_eq!(tags.total, 2);
         let ann = tags
@@ -688,8 +842,67 @@ fn full_tangled_read_surface_works_on_sha1() {
             Err(ReadsError::RefNotFound)
         );
 
-        // 6. get_blob & get_entry (text, binary, symlink, submodule +
-        //    .gitmodules)
+        // list_refs: public refs only, lexicographical order, pagination &
+        // defaultBranch
+        let refs_all = engine.list_refs(ListRefsParams::default()).await.unwrap();
+        let ref_names: Vec<&str> = refs_all.refs.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            ref_names,
+            vec![
+                "refs/heads/feature",
+                "refs/heads/hidden",
+                "refs/heads/main",
+                "refs/tags/lightweight",
+                "refs/tags/v1.0.0",
+            ]
+        );
+        assert_eq!(
+            refs_all.default_branch.as_ref().unwrap().name.as_str(),
+            "refs/heads/main"
+        );
+        assert_eq!(
+            refs_all.default_branch.as_ref().unwrap().head,
+            Some(seeded.c4)
+        );
+        assert!(refs_all.cursor.is_none());
+
+        let refs_page1 = engine
+            .list_refs(ListRefsParams {
+                limit: Some(2),
+                cursor: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(refs_page1.refs.len(), 2);
+        assert_eq!(refs_page1.cursor.as_deref(), Some("2"));
+        let refs_page2 = engine
+            .list_refs(ListRefsParams {
+                limit: Some(2),
+                cursor: refs_page1.cursor,
+            })
+            .await
+            .unwrap();
+        assert_eq!(refs_page2.refs.len(), 2);
+        assert_eq!(refs_page2.cursor.as_deref(), Some("4"));
+        let refs_page3 = engine
+            .list_refs(ListRefsParams {
+                limit: Some(2),
+                cursor: refs_page2.cursor,
+            })
+            .await
+            .unwrap();
+        assert_eq!(refs_page3.refs.len(), 1);
+        assert!(refs_page3.cursor.is_none());
+    });
+}
+
+#[test]
+fn get_blob_get_entry_and_get_diff_handle_text_binary_symlinks_and_submodules() {
+    block_on(async {
+        let seeded = build_seeded_repo(ObjectFormat::Sha1);
+        let engine = &seeded.engine;
+
+        // get_blob & get_entry (text, binary, symlink, submodule + .gitmodules)
         let expected_readme = b"# coral\n\nhello reef\n";
         let blob = engine
             .get_blob(GetBlobParams {
@@ -701,10 +914,6 @@ fn full_tangled_read_surface_works_on_sha1() {
         assert_eq!(blob.bytes.as_ref(), expected_readme);
         let expected_etag = format!("\"{}\"", lowercase_hex(&Sha256::digest(expected_readme)));
         assert_eq!(blob.etag, expected_etag);
-        assert!(etag_matches_value(
-            &format!("W/{expected_etag}"),
-            &blob.etag
-        ));
 
         let bin_blob = engine
             .get_blob(GetBlobParams {
@@ -744,7 +953,7 @@ fn full_tangled_read_surface_works_on_sha1() {
         assert_eq!(sub.url, "https://example.com/lib.git");
         assert_eq!(sub.branch.unwrap().as_str(), "stable");
 
-        // 7. get_diff (exact Tangled 1.0 JSON shape + binary diff)
+        // get_diff (exact Tangled 1.0 JSON shape + binary diff)
         let diff = engine
             .get_diff(GetDiffParams {
                 base: "HEAD~1".into(),
@@ -798,8 +1007,17 @@ fn full_tangled_read_surface_works_on_sha1() {
                 rhs: b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRbinary".len() as u64,
             })
         );
+    });
+}
 
-        // 8. get_blame
+#[test]
+fn get_blame_get_archive_and_list_languages_work_on_seeded_repo() {
+    block_on(async {
+        let seeded = build_seeded_repo(ObjectFormat::Sha1);
+        let engine = &seeded.engine;
+        let expected_readme = b"# coral\n\nhello reef\n";
+
+        // get_blame
         let blame = engine
             .get_blame(GetBlameParams {
                 refspec: "main".into(),
@@ -830,7 +1048,7 @@ fn full_tangled_read_surface_works_on_sha1() {
         assert_eq!(c4_blame.subject, "update readme");
         assert_eq!(c4_blame.authored_at, "2026-06-01T12:33:00+02:00");
 
-        // 9. get_archive: tar.gz and zip decompression verification
+        // get_archive: tar.gz and zip decompression verification
         let tar_gz = engine
             .get_archive(GetArchiveParams {
                 refspec: "main".into(),
@@ -904,7 +1122,7 @@ fn full_tangled_read_surface_works_on_sha1() {
         let run_zip = zip_reader.by_name("coral-main/scripts/run.sh").unwrap();
         assert_eq!(run_zip.unix_mode().unwrap() & 0o777, 0o755);
 
-        // 10. list_languages
+        // list_languages
         let langs = engine
             .list_languages(ListLanguagesParams {
                 refspec: Some("main".into()),
@@ -917,58 +1135,6 @@ fn full_tangled_read_surface_works_on_sha1() {
         assert!(!langs.languages.iter().any(|l| l.name == "Markdown"));
         assert_eq!(langs.total_files, Some(2));
         assert!(langs.total_size.unwrap() > 0);
-
-        // 11. list_refs: public refs only, lexicographical order, pagination &
-        //     defaultBranch
-        let refs_all = engine.list_refs(ListRefsParams::default()).await.unwrap();
-        let ref_names: Vec<&str> = refs_all.refs.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(
-            ref_names,
-            vec![
-                "refs/heads/feature",
-                "refs/heads/hidden",
-                "refs/heads/main",
-                "refs/tags/lightweight",
-                "refs/tags/v1.0.0",
-            ]
-        );
-        assert_eq!(
-            refs_all.default_branch.as_ref().unwrap().name.as_str(),
-            "refs/heads/main"
-        );
-        assert_eq!(
-            refs_all.default_branch.as_ref().unwrap().head,
-            Some(seeded.c4)
-        );
-        assert!(refs_all.cursor.is_none());
-
-        let refs_page1 = engine
-            .list_refs(ListRefsParams {
-                limit: Some(2),
-                cursor: None,
-            })
-            .await
-            .unwrap();
-        assert_eq!(refs_page1.refs.len(), 2);
-        assert_eq!(refs_page1.cursor.as_deref(), Some("2"));
-        let refs_page2 = engine
-            .list_refs(ListRefsParams {
-                limit: Some(2),
-                cursor: refs_page1.cursor,
-            })
-            .await
-            .unwrap();
-        assert_eq!(refs_page2.refs.len(), 2);
-        assert_eq!(refs_page2.cursor.as_deref(), Some("4"));
-        let refs_page3 = engine
-            .list_refs(ListRefsParams {
-                limit: Some(2),
-                cursor: refs_page2.cursor,
-            })
-            .await
-            .unwrap();
-        assert_eq!(refs_page3.refs.len(), 1);
-        assert!(refs_page3.cursor.is_none());
     });
 }
 
@@ -1461,72 +1627,79 @@ fn size_limits_and_budgets_return_exact_tangled_errors() {
 }
 
 #[test]
-fn languages_group_tsx_fallback_typst_and_skip_vendor_and_empty_files() {
+fn languages_detect_tsx_typst_and_prune_vendor_doc_dirs_and_empty_files() {
     block_on(async {
-        let format = ObjectFormat::Sha256;
-        let objects = MemoryObjectReader::new();
-        let repo_did = RepoDid::new(TEST_REPO_DID).unwrap();
-        let meta = Arc::new(MemRepoMetaStore::with_repo(repo_did.clone(), "main"));
+        let repo = MiniRepo::new(ObjectFormat::Sha256);
 
-        let tsx = objects.put_blob(format, b"export const App = () => <div/>;\n");
-        let typ = objects.put_blob(format, b"= Hello Typst\n");
-        let empty_rs = objects.put_blob(format, b"");
-        let lockfile = objects.put_blob(format, b"version = 3\n");
-        let vendor_js = objects.put_blob(format, b"console.log('vendored');\n");
-        let nm_tree = objects.put_tree(format, &[("100644", "dep.js", vendor_js)]);
-        let root = objects.put_tree(
-            format,
-            &[
-                ("100644", "App.tsx", tsx),
-                ("100644", "Cargo.lock", lockfile),
-                ("100644", "doc.typ", typ),
-                ("100644", "empty.rs", empty_rs),
-                ("40000", "node_modules", nm_tree),
-            ],
-        );
-        let commit = objects.put_commit(format, root, &[], ("a", "a@b", 100, "+0000"), "init\n");
-        set_ref(&meta, &repo_did, "refs/heads/main", commit);
+        let tsx = repo.put_blob(b"export const App = () => <div/>;\n");
+        let typ = repo.put_blob(b"= Hello Typst\n");
+        let janet = repo.put_blob(b"(print \"hi\")\n");
+        let empty_rs = repo.put_blob(b"");
+        let lockfile = repo.put_blob(b"version = 3\n");
+        let vendor_js = repo.put_blob(b"console.log('vendored');\n");
+        let doc_rs = repo.put_blob(b"fn doc_example() {}\n");
 
-        let engine = GitReadEngine::new(
-            repo_did.clone(),
-            Arc::clone(&objects) as Arc<dyn GitObjectReader>,
-            Arc::clone(&meta) as Arc<dyn GitMetaReader>,
-        );
-        let out = engine
+        let nm_tree = repo.put_tree(&[("100644", "dep.js", vendor_js)]);
+        let docs_tree = repo.put_tree(&[("100644", "guide.rs", doc_rs)]);
+        let nested_doc_tree = repo.put_tree(&[("100644", "api.rs", doc_rs)]);
+        let src_tree = repo.put_tree(&[
+            ("100644", "App.tsx", tsx),
+            ("40000", "documentation", nested_doc_tree),
+        ]);
+
+        // Inject faults on vendor + doc subtrees to prove they are pruned at
+        // `EntryKind::Tree` without ever being loaded.
+        repo.objects.fail_on(nm_tree);
+        repo.objects.fail_on(docs_tree);
+        repo.objects.fail_on(nested_doc_tree);
+
+        let root = repo.put_tree(&[
+            ("100644", "Cargo.lock", lockfile),
+            ("100644", "doc.typ", typ),
+            ("40000", "docs", docs_tree),
+            ("100644", "empty.rs", empty_rs),
+            ("40000", "node_modules", nm_tree),
+            ("100644", "script.janet", janet),
+            ("40000", "src", src_tree),
+        ]);
+        repo.commit_root("main", root, &[], 100, "init\n", true);
+
+        let out = repo
+            .engine
             .list_languages(ListLanguagesParams {
                 refspec: Some("main".into()),
             })
             .await
             .unwrap();
         let names: Vec<&str> = out.languages.iter().map(|l| l.name.as_str()).collect();
-        assert_eq!(names, vec!["TypeScript", "Typst"]);
-        assert_eq!(out.total_files, Some(2));
+        assert_eq!(names, vec!["TypeScript", "Typst", "Janet"]);
+        assert_eq!(out.total_files, Some(3));
         assert_eq!(
             out.total_size,
-            Some((b"export const App = () => <div/>;\n".len() + b"= Hello Typst\n".len()) as u64)
+            Some(
+                (b"export const App = () => <div/>;\n".len()
+                    + b"= Hello Typst\n".len()
+                    + b"(print \"hi\")\n".len()) as u64
+            )
         );
-        assert_eq!(out.languages[0].file_count, Some(1));
         assert_eq!(
             out.languages[0].color.as_deref(),
             Some(Language::Typescript.hex())
         );
-        assert_eq!(out.languages[1].file_count, Some(1));
         assert_eq!(
             out.languages[1].color.as_deref(),
             Some(Language::Typst.hex())
         );
+        assert_eq!(
+            out.languages[2].color.as_deref(),
+            Some(Language::Janet.hex())
+        );
 
         // Blank-only repo omits totalSize and totalFiles (never NaN).
-        let blank_root = objects.put_tree(format, &[("100644", "empty.rs", empty_rs)]);
-        let blank_commit = objects.put_commit(
-            format,
-            blank_root,
-            &[],
-            ("a", "a@b", 200, "+0000"),
-            "blank\n",
-        );
-        set_ref(&meta, &repo_did, "refs/heads/blank", blank_commit);
-        let blank_out = engine
+        let blank_root = repo.put_tree(&[("100644", "empty.rs", empty_rs)]);
+        repo.commit_root("blank", blank_root, &[], 200, "blank\n", false);
+        let blank_out = repo
+            .engine
             .list_languages(ListLanguagesParams {
                 refspec: Some("blank".into()),
             })
@@ -1535,6 +1708,304 @@ fn languages_group_tsx_fallback_typst_and_skip_vendor_and_empty_files() {
         assert!(blank_out.languages.is_empty());
         assert!(blank_out.total_size.is_none());
         assert!(blank_out.total_files.is_none());
+    });
+}
+
+#[test]
+fn languages_zero_blob_read_fast_path_and_ambiguous_sample_classification() {
+    block_on(async {
+        let repo = MiniRepo::new(ObjectFormat::Sha1);
+
+        // 1. Purely unambiguous counted files + non-counted/binary files: must
+        //    perform ZERO blob reads and ZERO headers() calls on ignored files.
+        let (root_fast, _, fast_oids) = repo.commit_files(
+            "main",
+            &[
+                ("100644", "Cargo.toml", b"[package]\nname = \"x\"\n"),
+                ("100644", "Dockerfile", b"FROM alpine:3.20\n"),
+                ("100644", "Makefile", b"all:\n\techo ok\n"),
+                ("100644", "app.py", b"print('hi')\n"),
+                ("100644", "config.yaml", b"key: value\n"),
+                ("100644", "data.json", b"{\"ok\":true}\n"),
+                ("100644", "flake.nix", b"{ pkgs }: pkgs.hello\n"),
+                ("100644", "font.woff2", b"wOF2\x00font"),
+                ("100644", "go.mod", b"module example.com/app\n"),
+                ("100644", "index.js", b"export const x = 1;\n"),
+                ("100644", "logo.png", b"\x89PNG\r\n\x1a\n\x00binary"),
+                ("100644", "main.rs", b"fn main() {}\n"),
+                ("100644", "notes.typ", b"= Title\n"),
+                ("100644", "server.go", b"package main\nfunc main() {}\n"),
+                ("100644", "styles.css", b"body { color: red; }\n"),
+            ],
+            100,
+            true,
+        );
+        for ignored in [
+            "logo.png",
+            "data.json",
+            "Cargo.toml",
+            "config.yaml",
+            "font.woff2",
+            "go.mod",
+        ] {
+            repo.objects.fail_on(fast_oids[ignored]);
+        }
+
+        repo.objects.reset_counts();
+        let fast_out = repo
+            .engine
+            .list_languages(ListLanguagesParams {
+                refspec: Some("main".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(fast_out.total_files, Some(9));
+        let fast_names: HashSet<&str> =
+            fast_out.languages.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(
+            fast_names,
+            HashSet::from([
+                "Rust",
+                "Go",
+                "Python",
+                "Nix",
+                "CSS",
+                "JavaScript",
+                "Docker",
+                "Makefile",
+                "Typst",
+            ])
+        );
+        assert_eq!(repo.objects.read_calls(), 0);
+        assert_eq!(repo.objects.read_batch_calls(), 1);
+        assert_eq!(repo.objects.read_oids(), vec![root_fast]);
+
+        // 2. Mixed repo with ambiguous extensions (`.h`, `.v`, `.ts`, `.html`)
+        //    and extensionless shebang script: reads ONLY the ambiguous
+        //    samples.
+        let (root_mixed, _, mixed_oids) = repo.commit_files(
+            "mixed",
+            &[
+                ("100644", "app.ts", b"export const answer: number = 42;\n"),
+                ("100644", "chip.v", b"module top(input clk);\nendmodule\n"),
+                ("100644", "logo.png", b"\x89PNG\r\n\x1a\n\x00binary"),
+                ("100644", "main.rs", b"fn main() {}\n"),
+                ("100644", "page.html", b"<h1>Hello</h1>\n"),
+                (
+                    "100644",
+                    "proof.v",
+                    b"Require Import Coq.Init.Logic.\nTheorem t : True. Proof. exact I. Qed.\n",
+                ),
+                ("100755", "runner", b"#!/usr/bin/env python3\nprint(1)\n"),
+                ("100644", "sys.h", b"#include <stdio.h>\nvoid hi(void);\n"),
+                ("100644", "tpl.html", b"{% extends \"base.html\" %}\n"),
+                (
+                    "100644",
+                    "widget.h",
+                    b"#include <iostream>\nnamespace ui {\nclass Widget {};\n}\n",
+                ),
+            ],
+            200,
+            true,
+        );
+
+        repo.objects.reset_counts();
+        let mixed_out = repo
+            .engine
+            .list_languages(ListLanguagesParams {
+                refspec: Some("mixed".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(mixed_out.total_files, Some(9));
+        let mixed_names: HashSet<&str> = mixed_out
+            .languages
+            .iter()
+            .map(|l| l.name.as_str())
+            .collect();
+        assert_eq!(
+            mixed_names,
+            HashSet::from([
+                "Rust",
+                "C",
+                "C++",
+                "Verilog",
+                "Rocq Prover",
+                "TypeScript",
+                "HTML",
+                "Jinja-like",
+                "Python",
+            ])
+        );
+        let read_set: HashSet<Oid> = repo.objects.read_oids().into_iter().collect();
+        assert!(!read_set.contains(&mixed_oids["main.rs"]));
+        assert!(!read_set.contains(&mixed_oids["logo.png"]));
+        assert_eq!(
+            read_set,
+            HashSet::from([
+                root_mixed,
+                mixed_oids["sys.h"],
+                mixed_oids["widget.h"],
+                mixed_oids["chip.v"],
+                mixed_oids["proof.v"],
+                mixed_oids["app.ts"],
+                mixed_oids["page.html"],
+                mixed_oids["tpl.html"],
+                mixed_oids["runner"],
+            ])
+        );
+    });
+}
+
+#[test]
+fn languages_wire_json_reports_file_count_and_canonical_colors() {
+    block_on(async {
+        let repo = MiniRepo::new(ObjectFormat::Sha1);
+        repo.commit_files(
+            "main",
+            &[
+                ("100644", "App.tsx", b"export const App = () => <main />;\n"),
+                ("100644", "app.ts", b"export const answer: number = 42;\n"),
+                ("100644", "init.fish", b"set -gx FOO bar\n"),
+                (
+                    "100644",
+                    "lib.rs",
+                    b"pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+                ),
+                ("100644", "main.rs", b"fn main() { println!(\"hi\"); }\n"),
+                ("100644", "prog.zena", b"let x = 1\n"),
+                (
+                    "100644",
+                    "proof.v",
+                    b"Require Import Coq.Init.Logic.\nTheorem t : True. Proof. exact I. Qed.\n",
+                ),
+                ("100755", "run.sh", b"#!/bin/sh\necho ok\n"),
+                ("100644", "server.go", b"package main\nfunc main() {}\n"),
+                ("100644", "styles.css", b"body { color: #333; }\n"),
+            ],
+            100,
+            false,
+        );
+
+        let out = repo
+            .engine
+            .list_languages(ListLanguagesParams {
+                refspec: Some("main".into()),
+            })
+            .await
+            .unwrap();
+        let json = serde_json::to_value(&out).unwrap();
+        let langs = json["languages"].as_array().unwrap();
+        let by_name: HashMap<&str, &serde_json::Value> = langs
+            .iter()
+            .map(|entry| (entry["name"].as_str().unwrap(), entry))
+            .collect();
+
+        for entry in langs {
+            assert!(
+                entry.get("file_count").is_none(),
+                "wire JSON must use camelCase fileCount"
+            );
+        }
+
+        for (name, count, color) in [
+            ("Rust", 2, Some(Language::Rust.hex())),
+            ("Go", 1, Some(Language::Go.hex())),
+            ("TypeScript", 2, Some(Language::Typescript.hex())),
+            ("CSS", 1, Some(Language::Css.hex())),
+            ("Shell", 2, Some(Language::Shell.hex())),
+            ("Rocq Prover", 1, Some(Language::Coq.hex())),
+            ("Zena", 1, None),
+        ] {
+            assert_eq!(by_name[name]["fileCount"], count, "{name} fileCount");
+            assert_eq!(by_name[name].get("color").and_then(|v| v.as_str()), color);
+        }
+        assert_eq!(by_name["Go"]["color"], "#00ADD8");
+
+        let file_count_sum: i64 = langs
+            .iter()
+            .map(|entry| entry["fileCount"].as_i64().unwrap())
+            .sum();
+        assert_eq!(file_count_sum, 10);
+        assert_eq!(json["totalFiles"], file_count_sum);
+        assert_eq!(out.total_files, Some(file_count_sum));
+
+        let legacy: LanguageOut =
+            serde_json::from_str(r#"{"name":"Rust","size":42,"percentage":100}"#).unwrap();
+        assert_eq!(legacy.file_count, None);
+        assert_eq!(legacy.color, None);
+    });
+}
+
+#[test]
+fn languages_oversized_files_skip_blob_reads_and_sample_small_shebangs() {
+    block_on(async {
+        let repo = MiniRepo::new(ObjectFormat::Sha1);
+        let oversized_len = 300 * 1024;
+        let pad = |prefix: &[u8]| {
+            let mut buf = prefix.to_vec();
+            buf.resize(oversized_len, b' ');
+            buf
+        };
+
+        let big_rs = pad(b"fn main() {}\n");
+        let big_go = pad(b"package main\nfunc main() {}\n");
+        // > 256 KiB `.h` with C++ heuristics inside: must NOT be sampled, so it
+        // falls back to gengo's default `.h` priority (`C`, not `C++`).
+        let big_h = pad(b"#include <iostream>\nnamespace ui {\nclass Widget {};\n}\n");
+        // > 256 KiB extensionless Python shebang script: must NOT be sampled
+        // and must be excluded (`Language::pick` returns `None`).
+        let big_extless = pad(b"#!/usr/bin/env python3\nprint('huge')\n");
+        let small_shebang = b"#!/usr/bin/env python3\nprint('ok')\n";
+
+        let (root, _, oids) = repo.commit_files(
+            "main",
+            &[
+                ("100644", "big.go", &big_go),
+                ("100644", "big.h", &big_h),
+                ("100644", "big.rs", &big_rs),
+                ("100755", "big_script", &big_extless),
+                ("100755", "small_script", small_shebang),
+            ],
+            100,
+            true,
+        );
+
+        repo.objects.reset_counts();
+        let out = repo
+            .engine
+            .list_languages(ListLanguagesParams {
+                refspec: Some("main".into()),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(repo.objects.read_calls(), 0);
+        let read_set: HashSet<Oid> = repo.objects.read_oids().into_iter().collect();
+        assert_eq!(read_set, HashSet::from([root, oids["small_script"]]));
+
+        let by_name: HashMap<&str, &LanguageOut> = out
+            .languages
+            .iter()
+            .map(|lang| (lang.name.as_str(), lang))
+            .collect();
+        assert_eq!(by_name.len(), 4);
+        assert!(!by_name.contains_key("C++"));
+        for (name, size, hex) in [
+            ("Rust", oversized_len as u64, Language::Rust.hex()),
+            ("Go", oversized_len as u64, Language::Go.hex()),
+            ("C", oversized_len as u64, Language::C.hex()),
+            ("Python", small_shebang.len() as u64, Language::Python.hex()),
+        ] {
+            assert_eq!(by_name[name].size, size);
+            assert_eq!(by_name[name].file_count, Some(1));
+            assert_eq!(by_name[name].color.as_deref(), Some(hex));
+        }
+        assert_eq!(out.total_files, Some(4));
+        assert_eq!(
+            out.total_size,
+            Some((3 * oversized_len + small_shebang.len()) as u64)
+        );
     });
 }
 
@@ -1819,6 +2290,206 @@ fn blame_follows_merges_renames_run_caps_and_rejects_deep_tag_chains() {
 }
 
 #[test]
+fn blame_succeeds_on_exact_max_blame_steps_budget() {
+    block_on(async {
+        let repo = MiniRepo::new(ObjectFormat::Sha1);
+
+        // Commit 1 introduces both `replaced.txt` and `appended.txt`.
+        let old_rep = repo.put_blob(b"old-a\nold-b\n");
+        let old_app = repo.put_blob(b"line1\n");
+        let t1 = repo.put_tree(&[
+            ("100644", "appended.txt", old_app),
+            ("100644", "replaced.txt", old_rep),
+        ]);
+        let c1 = repo.commit_root("main", t1, &[], 10, "c1\n", true);
+
+        // Commit 2 completely replaces `replaced.txt` (finishes in 1 step,
+        // exercising `diff_and_carve_origins` + post-loop check at steps == 1)
+        // and appends to `appended.txt` (finishes in exactly 2 steps).
+        let new_rep = repo.put_blob(b"brand-new-1\nbrand-new-2\n");
+        let new_app = repo.put_blob(b"line1\nline2\n");
+        let t2 = repo.put_tree(&[
+            ("100644", "appended.txt", new_app),
+            ("100644", "replaced.txt", new_rep),
+        ]);
+        let c2 = repo.commit_root("main", t2, &[c1], 20, "c2\n", true);
+
+        let one_step_engine = repo.engine_with_budgets(ReadBudgets {
+            max_blame_steps: 1,
+            ..ReadBudgets::default()
+        });
+        let rep_blame = one_step_engine
+            .get_blame(GetBlameParams {
+                refspec: "main".into(),
+                path: "replaced.txt".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            rep_blame.runs,
+            vec![BlameRunOut {
+                start: 1,
+                count: 2,
+                commit: c2,
+            }]
+        );
+
+        // `appended.txt` requires 2 steps: rejected with budget 1, succeeds
+        // with budget 2.
+        assert_eq!(
+            one_step_engine
+                .get_blame(GetBlameParams {
+                    refspec: "main".into(),
+                    path: "appended.txt".into(),
+                })
+                .await,
+            Err(ReadsError::BlameTimeout)
+        );
+
+        let two_step_engine = repo.engine_with_budgets(ReadBudgets {
+            max_blame_steps: 2,
+            ..ReadBudgets::default()
+        });
+        let app_blame = two_step_engine
+            .get_blame(GetBlameParams {
+                refspec: "main".into(),
+                path: "appended.txt".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            app_blame.runs,
+            vec![
+                BlameRunOut {
+                    start: 1,
+                    count: 1,
+                    commit: c1,
+                },
+                BlameRunOut {
+                    start: 2,
+                    count: 1,
+                    commit: c2,
+                },
+            ]
+        );
+    });
+}
+
+#[test]
+fn peel_inspects_headers_without_reading_large_blobs_or_tagged_commits() {
+    block_on(async {
+        let repo = MiniRepo::new(ObjectFormat::Sha1);
+
+        // 1. Stub a 20 MiB blob (> 16 MiB MAX_METADATA_OBJECT_BYTES, within 25
+        //    MiB max_blob_bytes) and an annotated tag pointing to it.
+        let big_blob =
+            repo.objects
+                .put_sized_blob(ObjectFormat::Sha1, b"stub-20mib-blob", 20 * 1024 * 1024);
+        let tag_to_blob = repo.objects.put_tag(
+            ObjectFormat::Sha1,
+            (big_blob, ObjectKind::Blob),
+            "big-asset",
+            None,
+            "large blob tag\n",
+        );
+        set_ref(
+            &repo.meta,
+            &repo.repo_did,
+            "refs/tags/big-asset",
+            tag_to_blob,
+        );
+
+        repo.objects.reset_counts();
+        // Resolving a >16 MiB blob directly, via annotated tag, or via `^{}` /
+        // `^{blob}` must inspect headers only and return RefNotFound (NOT
+        // PortError::TooLarge) without reading the blob bytes.
+        for spec in [
+            big_blob.to_hex(),
+            "big-asset".to_string(),
+            "big-asset^{}".to_string(),
+            "big-asset^{blob}".to_string(),
+        ] {
+            assert_eq!(
+                repo.engine.resolve_commit(Some(&spec)).await,
+                Err(ReadsError::RefNotFound),
+                "peeling {spec} must not fail with PortError::TooLarge"
+            );
+        }
+        let reads: HashSet<Oid> = repo.objects.read_oids().into_iter().collect();
+        assert!(
+            !reads.contains(&big_blob),
+            "peel must check target header instead of reading >16 MiB blob bytes"
+        );
+        assert!(reads.contains(&tag_to_blob));
+
+        // 2. Raw-OID reachability via annotated public tag checks commit
+        //    headers instead of calling read_batch on the tagged commit.
+        let b1 = repo.put_blob(b"one\n");
+        let t1 = repo.put_tree(&[("100644", "a.txt", b1)]);
+        let c1 = repo.commit_root("tmp", t1, &[], 10, "c1\n", true);
+        let c2 = repo.commit_root("tmp", t1, &[c1], 20, "c2\n", true);
+        // Replace branch ref with an annotated tag ref so reachability must go
+        // through `peel_public_tag_starts`.
+        repo.meta.with_repo_state_mut(&repo.repo_did, |s| {
+            s.refs.clear();
+        });
+        let tag_to_c2 = repo.objects.put_tag(
+            ObjectFormat::Sha1,
+            (c2, ObjectKind::Commit),
+            "v2",
+            None,
+            "release 2\n",
+        );
+        set_ref(&repo.meta, &repo.repo_did, "refs/tags/v2", tag_to_c2);
+
+        repo.objects.reset_counts();
+        assert_eq!(
+            repo.engine
+                .resolve_commit(Some(&c1.to_hex()))
+                .await
+                .unwrap(),
+            c1
+        );
+        let reads: HashSet<Oid> = repo.objects.read_oids().into_iter().collect();
+        assert_eq!(
+            reads,
+            HashSet::from([tag_to_c2]),
+            "peel_public_tag_starts must read only tag objects, not tagged commits"
+        );
+    });
+}
+
+#[test]
+fn history_cache_set_dir_invalidates_dir_resolutions_across_directories() {
+    block_on(async {
+        let repo = MiniRepo::new(ObjectFormat::Sha1);
+        let blob_a = repo.put_blob(b"a\n");
+        let blob_b = repo.put_blob(b"b\n");
+        let tree_a = repo.put_tree(&[("100644", "a.txt", blob_a)]);
+        let tree_b = repo.put_tree(&[("100644", "b.txt", blob_b)]);
+        let root = repo.put_tree(&[("40000", "dir_a", tree_a), ("40000", "dir_b", tree_b)]);
+
+        let mut cache = HistoryCache::new(64).with_dir(Some(RepoPath::new("dir_a").unwrap()));
+        assert_eq!(
+            cache.resolve_dir(&repo.engine, root).await.unwrap(),
+            Some(tree_a)
+        );
+
+        cache.set_dir(Some(RepoPath::new("dir_b").unwrap()));
+        assert_eq!(
+            cache.resolve_dir(&repo.engine, root).await.unwrap(),
+            Some(tree_b)
+        );
+
+        cache.set_dir(None);
+        assert_eq!(
+            cache.resolve_dir(&repo.engine, root).await.unwrap(),
+            Some(root)
+        );
+    });
+}
+
+#[test]
 fn wire_error_mapping_and_helpers_match_tangled_contract() {
     let cases: &[(ReadsError, StatusCode, &str)] = &[
         (
@@ -1898,13 +2569,6 @@ fn wire_error_mapping_and_helpers_match_tangled_contract() {
         fold_subject("first line\nsecond line\n\nbody paragraph\n"),
         "first line second line"
     );
-}
-
-#[test]
-fn wasm_fast_path_unifies_max_blob_bytes_to_25_mib() {
-    let expected = 25 * 1024 * 1024;
-    assert_eq!(ReadBudgets::native_default().max_blob_bytes, expected);
-    assert_eq!(ReadBudgets::wasm_fast_path().max_blob_bytes, expected);
 }
 
 #[test]
@@ -2063,445 +2727,6 @@ fn index_first_list_branches_and_list_tags_only_read_page_objects() {
         assert!(
             !mixed_reads.contains(&commits[0]),
             "off-page annotated tag target must not be peeled"
-        );
-    });
-}
-
-#[test]
-fn languages_zero_blob_read_fast_path_and_ambiguous_sample_classification() {
-    block_on(async {
-        let format = ObjectFormat::Sha1;
-        let objects = MemoryObjectReader::new();
-        let repo_did = RepoDid::new(TEST_REPO_DID).unwrap();
-        let meta = Arc::new(MemRepoMetaStore::with_repo(repo_did.clone(), "main"));
-
-        // 1. Purely unambiguous counted files + non-counted/binary files: must
-        //    perform ZERO blob reads and ZERO headers() calls on ignored files.
-        let rs_blob = objects.put_blob(format, b"fn main() {}\n");
-        let go_blob = objects.put_blob(format, b"package main\nfunc main() {}\n");
-        let py_blob = objects.put_blob(format, b"print('hi')\n");
-        let nix_blob = objects.put_blob(format, b"{ pkgs }: pkgs.hello\n");
-        let css_blob = objects.put_blob(format, b"body { color: red; }\n");
-        let js_blob = objects.put_blob(format, b"export const x = 1;\n");
-        let dockerfile = objects.put_blob(format, b"FROM alpine:3.20\n");
-        let makefile = objects.put_blob(format, b"all:\n\techo ok\n");
-        let typ_blob = objects.put_blob(format, b"= Title\n");
-
-        // Ignored / non-Programming / non-Markup files: inject faults to prove
-        // neither headers() nor read_batch() touches them.
-        let png_blob = objects.put_blob(format, b"\x89PNG\r\n\x1a\n\x00binary");
-        let json_blob = objects.put_blob(format, b"{\"ok\":true}\n");
-        let toml_blob = objects.put_blob(format, b"[package]\nname = \"x\"\n");
-        let yaml_blob = objects.put_blob(format, b"key: value\n");
-        let woff2_blob = objects.put_blob(format, b"wOF2\x00font");
-        let gomod_blob = objects.put_blob(format, b"module example.com/app\n");
-        for ignored in [
-            png_blob, json_blob, toml_blob, yaml_blob, woff2_blob, gomod_blob,
-        ] {
-            objects.fail_on(ignored);
-        }
-
-        let root_fast = objects.put_tree(
-            format,
-            &[
-                ("100644", "Cargo.toml", toml_blob),
-                ("100644", "Dockerfile", dockerfile),
-                ("100644", "Makefile", makefile),
-                ("100644", "app.py", py_blob),
-                ("100644", "config.yaml", yaml_blob),
-                ("100644", "data.json", json_blob),
-                ("100644", "flake.nix", nix_blob),
-                ("100644", "font.woff2", woff2_blob),
-                ("100644", "go.mod", gomod_blob),
-                ("100644", "index.js", js_blob),
-                ("100644", "logo.png", png_blob),
-                ("100644", "main.rs", rs_blob),
-                ("100644", "notes.typ", typ_blob),
-                ("100644", "server.go", go_blob),
-                ("100644", "styles.css", css_blob),
-            ],
-        );
-        let c_fast = objects.put_commit(
-            format,
-            root_fast,
-            &[],
-            ("dev", "dev@example.com", 100, "+0000"),
-            "unambiguous files\n",
-        );
-        meta.add_commit(
-            &repo_did,
-            CommitRow {
-                oid: c_fast,
-                tree_oid: root_fast,
-                parents: vec![],
-                author_time: 100,
-                committer_time: 100,
-                author_line: "dev <dev@example.com>".into(),
-                summary: "unambiguous files".into(),
-            },
-        );
-        set_ref(&meta, &repo_did, "refs/heads/main", c_fast);
-
-        let engine = GitReadEngine::new(
-            repo_did.clone(),
-            Arc::clone(&objects) as Arc<dyn GitObjectReader>,
-            Arc::clone(&meta) as Arc<dyn GitMetaReader>,
-        );
-
-        objects.reset_counts();
-        let fast_out = engine
-            .list_languages(ListLanguagesParams {
-                refspec: Some("main".into()),
-            })
-            .await
-            .unwrap();
-        assert_eq!(fast_out.total_files, Some(9));
-        let fast_names: HashSet<&str> =
-            fast_out.languages.iter().map(|l| l.name.as_str()).collect();
-        assert_eq!(
-            fast_names,
-            HashSet::from([
-                "Rust",
-                "Go",
-                "Python",
-                "Nix",
-                "CSS",
-                "JavaScript",
-                "Docker",
-                "Makefile",
-                "Typst",
-            ])
-        );
-        assert_eq!(objects.read_calls(), 0);
-        // Only the single root tree batch was read; ZERO blob reads occurred.
-        assert_eq!(objects.read_batch_calls(), 1);
-        assert_eq!(objects.read_oids(), vec![root_fast]);
-
-        // 2. Mixed repo with ambiguous extensions (`.h`, `.v`, `.ts`, `.html`)
-        //    and extensionless shebang script: reads ONLY the
-        //    ambiguous/extensionless samples, classifies them accurately, and
-        //    skips unambiguous `.rs` and ignored `.png`.
-        let c_header = objects.put_blob(format, b"#include <stdio.h>\nvoid hi(void);\n");
-        let cpp_header = objects.put_blob(
-            format,
-            b"#include <iostream>\nnamespace ui {\nclass Widget {};\n}\n",
-        );
-        let verilog_v = objects.put_blob(format, b"module top(input clk);\nendmodule\n");
-        let coq_v = objects.put_blob(
-            format,
-            b"Require Import Coq.Init.Logic.\nTheorem t : True. Proof. exact I. Qed.\n",
-        );
-        let ts_code = objects.put_blob(format, b"export const answer: number = 42;\n");
-        let plain_html = objects.put_blob(format, b"<h1>Hello</h1>\n");
-        let jinja_html = objects.put_blob(format, b"{% extends \"base.html\" %}\n");
-        let shebang_py = objects.put_blob(format, b"#!/usr/bin/env python3\nprint(1)\n");
-
-        let root_mixed = objects.put_tree(
-            format,
-            &[
-                ("100644", "app.ts", ts_code),
-                ("100644", "chip.v", verilog_v),
-                ("100644", "logo.png", png_blob),
-                ("100644", "main.rs", rs_blob),
-                ("100644", "page.html", plain_html),
-                ("100644", "proof.v", coq_v),
-                ("100755", "runner", shebang_py),
-                ("100644", "sys.h", c_header),
-                ("100644", "tpl.html", jinja_html),
-                ("100644", "widget.h", cpp_header),
-            ],
-        );
-        let c_mixed = objects.put_commit(
-            format,
-            root_mixed,
-            &[],
-            ("dev", "dev@example.com", 200, "+0000"),
-            "mixed files\n",
-        );
-        meta.add_commit(
-            &repo_did,
-            CommitRow {
-                oid: c_mixed,
-                tree_oid: root_mixed,
-                parents: vec![],
-                author_time: 200,
-                committer_time: 200,
-                author_line: "dev <dev@example.com>".into(),
-                summary: "mixed files".into(),
-            },
-        );
-        set_ref(&meta, &repo_did, "refs/heads/mixed", c_mixed);
-
-        objects.reset_counts();
-        let mixed_out = engine
-            .list_languages(ListLanguagesParams {
-                refspec: Some("mixed".into()),
-            })
-            .await
-            .unwrap();
-        assert_eq!(mixed_out.total_files, Some(9));
-        let mixed_names: HashSet<&str> = mixed_out
-            .languages
-            .iter()
-            .map(|l| l.name.as_str())
-            .collect();
-        assert_eq!(
-            mixed_names,
-            HashSet::from([
-                "Rust",
-                "C",
-                "C++",
-                "Verilog",
-                "Rocq Prover",
-                "TypeScript",
-                "HTML",
-                "Jinja-like",
-                "Python",
-            ])
-        );
-        let read_set: HashSet<Oid> = objects.read_oids().into_iter().collect();
-        assert!(!read_set.contains(&rs_blob));
-        assert!(!read_set.contains(&png_blob));
-        assert_eq!(
-            read_set,
-            HashSet::from([
-                root_mixed, c_header, cpp_header, verilog_v, coq_v, ts_code, plain_html,
-                jinja_html, shebang_py,
-            ])
-        );
-    });
-}
-
-#[test]
-fn languages_wire_json_reports_file_count_and_canonical_colors() {
-    block_on(async {
-        let format = ObjectFormat::Sha1;
-        let objects = MemoryObjectReader::new();
-        let repo_did = RepoDid::new(TEST_REPO_DID).unwrap();
-        let meta = Arc::new(MemRepoMetaStore::with_repo(repo_did.clone(), "main"));
-
-        let main_rs = objects.put_blob(format, b"fn main() { println!(\"hi\"); }\n");
-        let lib_rs = objects.put_blob(format, b"pub fn add(a: i32, b: i32) -> i32 { a + b }\n");
-        let server_go = objects.put_blob(format, b"package main\nfunc main() {}\n");
-        let app_ts = objects.put_blob(format, b"export const answer: number = 42;\n");
-        let app_tsx = objects.put_blob(format, b"export const App = () => <main />;\n");
-        let styles_css = objects.put_blob(format, b"body { color: #333; }\n");
-        let run_sh = objects.put_blob(format, b"#!/bin/sh\necho ok\n");
-        let init_fish = objects.put_blob(format, b"set -gx FOO bar\n");
-        let proof_v = objects.put_blob(
-            format,
-            b"Require Import Coq.Init.Logic.\nTheorem t : True. Proof. exact I. Qed.\n",
-        );
-        let prog_zena = objects.put_blob(format, b"let x = 1\n");
-
-        let root = objects.put_tree(
-            format,
-            &[
-                ("100644", "App.tsx", app_tsx),
-                ("100644", "app.ts", app_ts),
-                ("100644", "init.fish", init_fish),
-                ("100644", "lib.rs", lib_rs),
-                ("100644", "main.rs", main_rs),
-                ("100644", "prog.zena", prog_zena),
-                ("100644", "proof.v", proof_v),
-                ("100755", "run.sh", run_sh),
-                ("100644", "server.go", server_go),
-                ("100644", "styles.css", styles_css),
-            ],
-        );
-        let commit = objects.put_commit(
-            format,
-            root,
-            &[],
-            ("dev", "dev@example.com", 100, "+0000"),
-            "languages\n",
-        );
-        set_ref(&meta, &repo_did, "refs/heads/main", commit);
-
-        let engine = GitReadEngine::new(
-            repo_did,
-            Arc::clone(&objects) as Arc<dyn GitObjectReader>,
-            Arc::clone(&meta) as Arc<dyn GitMetaReader>,
-        );
-
-        let out = engine
-            .list_languages(ListLanguagesParams {
-                refspec: Some("main".into()),
-            })
-            .await
-            .unwrap();
-        let json = serde_json::to_value(&out).unwrap();
-        let langs = json["languages"].as_array().unwrap();
-
-        let by_name: HashMap<&str, &serde_json::Value> = langs
-            .iter()
-            .map(|entry| (entry["name"].as_str().unwrap(), entry))
-            .collect();
-
-        for entry in langs {
-            assert!(
-                entry.get("file_count").is_none(),
-                "wire JSON must use camelCase fileCount"
-            );
-        }
-
-        assert_eq!(by_name["Rust"]["fileCount"], 2);
-        assert_eq!(by_name["Rust"]["color"], Language::Rust.hex());
-
-        assert_eq!(by_name["Go"]["fileCount"], 1);
-        assert_eq!(by_name["Go"]["color"], Language::Go.hex());
-        assert_eq!(by_name["Go"]["color"], "#00ADD8");
-
-        assert_eq!(by_name["TypeScript"]["fileCount"], 2);
-        assert_eq!(by_name["TypeScript"]["color"], Language::Typescript.hex());
-
-        assert_eq!(by_name["CSS"]["fileCount"], 1);
-        assert_eq!(by_name["CSS"]["color"], Language::Css.hex());
-
-        assert_eq!(by_name["Shell"]["fileCount"], 2);
-        assert_eq!(by_name["Shell"]["color"], Language::Shell.hex());
-
-        assert_eq!(by_name["Rocq Prover"]["fileCount"], 1);
-        assert_eq!(by_name["Rocq Prover"]["color"], Language::Coq.hex());
-
-        assert_eq!(by_name["Zena"]["fileCount"], 1);
-        assert!(by_name["Zena"].get("color").is_none());
-
-        let file_count_sum: i64 = langs
-            .iter()
-            .map(|entry| entry["fileCount"].as_i64().unwrap())
-            .sum();
-        assert_eq!(file_count_sum, 10);
-        assert_eq!(json["totalFiles"], file_count_sum);
-        assert_eq!(out.total_files, Some(file_count_sum));
-
-        let legacy: LanguageOut =
-            serde_json::from_str(r#"{"name":"Rust","size":42,"percentage":100}"#).unwrap();
-        assert_eq!(legacy.file_count, None);
-        assert_eq!(legacy.color, None);
-    });
-}
-
-#[test]
-fn languages_oversized_files_skip_blob_reads_and_sample_small_shebangs() {
-    block_on(async {
-        let format = ObjectFormat::Sha1;
-        let objects = MemoryObjectReader::new();
-        let repo_did = RepoDid::new(TEST_REPO_DID).unwrap();
-        let meta = Arc::new(MemRepoMetaStore::with_repo(repo_did.clone(), "main"));
-
-        let oversized_len = 300 * 1024;
-
-        let mut big_rs_bytes = b"fn main() {}\n".to_vec();
-        big_rs_bytes.resize(oversized_len, b' ');
-        let big_rs = objects.put_blob(format, &big_rs_bytes);
-
-        let mut big_go_bytes = b"package main\nfunc main() {}\n".to_vec();
-        big_go_bytes.resize(oversized_len, b' ');
-        let big_go = objects.put_blob(format, &big_go_bytes);
-
-        // > 256 KiB `.h` with C++ heuristics inside: must NOT be sampled, so it
-        // falls back to gengo's default `.h` priority (`C`, not `C++`).
-        let mut big_h_bytes =
-            b"#include <iostream>\nnamespace ui {\nclass Widget {};\n}\n".to_vec();
-        big_h_bytes.resize(oversized_len, b' ');
-        let big_h = objects.put_blob(format, &big_h_bytes);
-
-        // > 256 KiB extensionless Python shebang script: must NOT be sampled
-        // and must be excluded (`Language::pick` returns `None`).
-        let mut big_extless_bytes = b"#!/usr/bin/env python3\nprint('huge')\n".to_vec();
-        big_extless_bytes.resize(oversized_len, b' ');
-        let big_extless = objects.put_blob(format, &big_extless_bytes);
-
-        // <= 256 KiB extensionless Python shebang script: IS sampled and
-        // counted with Python's fileCount and hex color.
-        let small_shebang_bytes = b"#!/usr/bin/env python3\nprint('ok')\n";
-        let small_shebang = objects.put_blob(format, small_shebang_bytes);
-
-        let root = objects.put_tree(
-            format,
-            &[
-                ("100644", "big.go", big_go),
-                ("100644", "big.h", big_h),
-                ("100644", "big.rs", big_rs),
-                ("100755", "big_script", big_extless),
-                ("100755", "small_script", small_shebang),
-            ],
-        );
-        let commit = objects.put_commit(
-            format,
-            root,
-            &[],
-            ("dev", "dev@example.com", 100, "+0000"),
-            "oversized\n",
-        );
-        meta.add_commit(
-            &repo_did,
-            CommitRow {
-                oid: commit,
-                tree_oid: root,
-                parents: vec![],
-                author_time: 100,
-                committer_time: 100,
-                author_line: "dev <dev@example.com>".into(),
-                summary: "oversized".into(),
-            },
-        );
-        set_ref(&meta, &repo_did, "refs/heads/main", commit);
-
-        let engine = GitReadEngine::new(
-            repo_did,
-            Arc::clone(&objects) as Arc<dyn GitObjectReader>,
-            Arc::clone(&meta) as Arc<dyn GitMetaReader>,
-        );
-
-        objects.reset_counts();
-        let out = engine
-            .list_languages(ListLanguagesParams {
-                refspec: Some("main".into()),
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(objects.read_calls(), 0);
-        let read_set: HashSet<Oid> = objects.read_oids().into_iter().collect();
-        assert!(!read_set.contains(&big_rs));
-        assert!(!read_set.contains(&big_go));
-        assert!(!read_set.contains(&big_h));
-        assert!(!read_set.contains(&big_extless));
-        assert_eq!(read_set, HashSet::from([root, small_shebang]));
-
-        let by_name: HashMap<&str, &LanguageOut> = out
-            .languages
-            .iter()
-            .map(|lang| (lang.name.as_str(), lang))
-            .collect();
-        assert_eq!(by_name.len(), 4);
-        assert!(!by_name.contains_key("C++"));
-
-        assert_eq!(by_name["Rust"].size, oversized_len as u64);
-        assert_eq!(by_name["Rust"].file_count, Some(1));
-        assert_eq!(by_name["Rust"].color.as_deref(), Some(Language::Rust.hex()));
-
-        assert_eq!(by_name["Go"].size, oversized_len as u64);
-        assert_eq!(by_name["Go"].file_count, Some(1));
-        assert_eq!(by_name["Go"].color.as_deref(), Some(Language::Go.hex()));
-
-        assert_eq!(by_name["C"].size, oversized_len as u64);
-        assert_eq!(by_name["C"].file_count, Some(1));
-        assert_eq!(by_name["C"].color.as_deref(), Some(Language::C.hex()));
-
-        assert_eq!(by_name["Python"].size, small_shebang_bytes.len() as u64);
-        assert_eq!(by_name["Python"].file_count, Some(1));
-        assert_eq!(
-            by_name["Python"].color.as_deref(),
-            Some(Language::Python.hex())
-        );
-
-        assert_eq!(out.total_files, Some(4));
-        assert_eq!(
-            out.total_size,
-            Some((3 * oversized_len + small_shebang_bytes.len()) as u64)
         );
     });
 }

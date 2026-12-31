@@ -74,18 +74,47 @@ impl TrustedProxies {
 /// headers starting with `'P'` so a misbehaving proxy connection is dropped
 /// immediately.
 pub async fn read_v1(stream: &mut TcpStream) -> Result<Option<IpAddr>, MalformedProxyHeader> {
-    let mut first = [0u8; 1];
-    match tokio::time::timeout(HEADER_TIMEOUT, stream.peek(&mut first)).await {
-        Ok(Ok(1)) if first[0] == b'P' => {}
+    let mut peek_buf = [0u8; MAX_V1_HEADER];
+    let first_n = match tokio::time::timeout(HEADER_TIMEOUT, stream.peek(&mut peek_buf)).await {
+        Ok(Ok(n)) if n > 0 && peek_buf[0] == b'P' => n,
         _ => return Ok(None),
-    }
+    };
 
     let mut line = Vec::with_capacity(MAX_V1_HEADER);
     let read = async {
-        while !line.ends_with(b"\r\n") && line.len() < MAX_V1_HEADER {
-            line.push(stream.read_u8().await.map_err(|_| MalformedProxyHeader)?);
+        let mut peeked = Some(first_n);
+        while line.len() < MAX_V1_HEADER {
+            let got = match peeked.take() {
+                Some(n) => n,
+                None => {
+                    let remaining = MAX_V1_HEADER - line.len();
+                    stream
+                        .peek(&mut peek_buf[..remaining])
+                        .await
+                        .map_err(|_| MalformedProxyHeader)?
+                }
+            };
+            if got == 0 {
+                return Err(MalformedProxyHeader);
+            }
+            let take = if line.ends_with(b"\r") && peek_buf[0] == b'\n' {
+                1
+            } else if let Some(pos) = peek_buf[..got].windows(2).position(|w| w == b"\r\n") {
+                pos + 2
+            } else {
+                got
+            };
+            let old_len = line.len();
+            line.resize(old_len + take, 0);
+            stream
+                .read_exact(&mut line[old_len..])
+                .await
+                .map_err(|_| MalformedProxyHeader)?;
+            if line.ends_with(b"\r\n") {
+                return Ok(());
+            }
         }
-        Ok::<(), MalformedProxyHeader>(())
+        Err(MalformedProxyHeader)
     };
     tokio::time::timeout(HEADER_TIMEOUT, read)
         .await
@@ -95,7 +124,7 @@ pub async fn read_v1(stream: &mut TcpStream) -> Result<Option<IpAddr>, Malformed
 }
 
 /// Parses a single PROXY protocol v1 header line terminated by `\r\n`.
-pub fn parse_v1(line: &[u8]) -> Result<Option<IpAddr>, MalformedProxyHeader> {
+fn parse_v1(line: &[u8]) -> Result<Option<IpAddr>, MalformedProxyHeader> {
     if line.len() > MAX_V1_HEADER {
         return Err(MalformedProxyHeader);
     }
@@ -213,7 +242,7 @@ mod tests {
         }
     }
 
-    async fn stream_with(payload: &'static [u8]) -> TcpStream {
+    async fn stream_with(payload: &[u8]) -> TcpStream {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let mut client = TcpStream::connect(addr).await.unwrap();
@@ -232,6 +261,30 @@ mod tests {
         stream.read_to_end(&mut rest).await.unwrap();
         assert_eq!(rest, b"SSH-2.0-OpenSSH\r\n");
 
+        // Fragmented write splitting `\r` and `\n` across segments must also
+        // leave trailing SSH bytes intact.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let writer = tokio::spawn(async move {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client
+                .write_all(b"PROXY TCP4 198.51.100.9 203.0.113.1 51234 22\r")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            client.write_all(b"\nSSH-2.0-Split\r\n").await.unwrap();
+            client.shutdown().await.unwrap();
+        });
+        let mut split_stream = listener.accept().await.unwrap().0;
+        assert_eq!(
+            read_v1(&mut split_stream).await,
+            Ok(Some(ip("198.51.100.9")))
+        );
+        let mut split_rest = Vec::new();
+        split_stream.read_to_end(&mut split_rest).await.unwrap();
+        assert_eq!(split_rest, b"SSH-2.0-Split\r\n");
+        writer.await.unwrap();
+
         let mut plain = stream_with(b"SSH-2.0-OpenSSH\r\n").await;
         assert_eq!(read_v1(&mut plain).await, Ok(None));
         let mut plain_rest = Vec::new();
@@ -248,12 +301,7 @@ mod tests {
             b"PRAXY TCP4 198.51.100.4 203.0.113.1 51234 22\r\n".as_slice(),
             overlong.as_bytes(),
         ] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let mut client = TcpStream::connect(addr).await.unwrap();
-            client.write_all(payload).await.unwrap();
-            client.shutdown().await.unwrap();
-            let mut server = listener.accept().await.unwrap().0;
+            let mut server = stream_with(payload).await;
             assert_eq!(
                 read_v1(&mut server).await,
                 Err(MalformedProxyHeader),

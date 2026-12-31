@@ -284,36 +284,3 @@ pub fn decode_indexer_blocks(cbor_body: &[u8]) -> SocialResult<Vec<ServiceDid>> 
 
     Ok(dedup_preserving_order(stored.indexers))
 }
-
-#[cfg(test)]
-mod tests {
-    use prusik_protocol::xrpc::{
-        DescribeRepo, GetRecord, ListRecords, ListRepoOps, ListSpaces, SyncGetBlocks,
-        SyncGetLatestCommit, SyncGetRepo, UploadPackProbe, XrpcEndpoint, default_indexer_read_lxms,
-    };
-    use prusik_types::{AccountDid, Nsid, UnixSeconds};
-
-    use super::IndexerAllowRecord;
-
-    #[test]
-    fn default_for_seeding_matches_protocol_registry_in_order() {
-        let editor = AccountDid::new("did:plc:owner1111111111111111111").unwrap();
-        let seeded = IndexerAllowRecord::default_for_seeding(UnixSeconds::new(1), editor);
-        let seeded_lxms: Vec<&str> = seeded.lxm.iter().map(Nsid::as_str).collect();
-        let from_protocol: Vec<&str> = default_indexer_read_lxms().collect();
-        let expected = [
-            SyncGetLatestCommit::NSID,
-            SyncGetRepo::NSID,
-            SyncGetBlocks::NSID,
-            GetRecord::NSID,
-            ListRecords::NSID,
-            DescribeRepo::NSID,
-            UploadPackProbe::NSID,
-            ListSpaces::NSID,
-            ListRepoOps::NSID,
-        ];
-
-        assert_eq!(seeded_lxms.as_slice(), from_protocol.as_slice());
-        assert_eq!(seeded_lxms.as_slice(), expected.as_slice());
-    }
-}

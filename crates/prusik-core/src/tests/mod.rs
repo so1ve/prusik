@@ -16,22 +16,17 @@ mod staged_index;
 use bytes::Bytes;
 use futures::executor::block_on;
 use http::{Method, StatusCode, header};
-use prusik_ports::{
-    ArchiveComputeRequest, ArchiveWireMode, ObjectStore, PutOptions, RegistryStore,
-};
+use prusik_ports::{ObjectStore, PutOptions, RegistryStore};
 use prusik_protocol::xrpc::{INBOUND_ENDPOINTS, XrpcMethod};
 use prusik_reads::ReadBudgets;
-use prusik_types::{BlobCid, ObjectFormat, PackLimits, RepoDid, Visibility};
+use prusik_types::{BlobCid, ObjectFormat, PackLimits, RepoDid};
 use serde_json::json;
 use url::Url;
 
 use crate::domain::identity::KNOT_VERSION;
-use crate::tests::harness::{Harness, body_bytes, json_body};
+use crate::tests::harness::{Harness, SpyObjectStore, body_bytes, json_body};
 use crate::transport::is_large_body_route;
-use crate::{
-    ComputeStreamSpec, CoreBody, CoreRequest, CoreResponse, KnotConfig, KnotSettings,
-    RuntimeProfile,
-};
+use crate::{CoreBody, CoreRequest, CoreResponse, KnotConfig, KnotSettings, RuntimeProfile};
 
 #[test]
 fn knot_settings_defaults_runtime_profiles_secrets_and_partial_compaction_policy() {
@@ -93,39 +88,6 @@ fn knot_settings_defaults_runtime_profiles_secrets_and_partial_compaction_policy
 
     // Empty hostname is rejected by KnotConfig::from_settings.
     assert!(KnotConfig::from_settings(KnotSettings::default()).is_err());
-
-    // ComputeStreamSpec::Archive round-trips through JSON for both wire modes.
-    let repo_did = RepoDid::new("did:plc:repo1234567890abcdefghij").unwrap();
-    for spec in [
-        ComputeStreamSpec::Archive(ArchiveComputeRequest {
-            repo_did: repo_did.clone(),
-            object_format: ObjectFormat::Sha1,
-            snapshot_key: "staging/snapshots/s1.ndjson.gz".into(),
-            refspec: "main".into(),
-            prefix: "demo".into(),
-            format: "tar".into(),
-            wire: ArchiveWireMode::GitUploadArchive,
-        }),
-        ComputeStreamSpec::Archive(ArchiveComputeRequest {
-            repo_did,
-            object_format: ObjectFormat::Sha256,
-            snapshot_key: "staging/snapshots/s2.ndjson.gz".into(),
-            refspec: "v1".into(),
-            prefix: "demo-v1".into(),
-            format: "tar.gz".into(),
-            wire: ArchiveWireMode::Xrpc {
-                visibility: Visibility::Private,
-                service_url: "https://knot.example.com".into(),
-                if_none_match: Some("\"etag\"".into()),
-                if_range: None,
-                range: Some("bytes=0-15".into()),
-            },
-        }),
-    ] {
-        let encoded = serde_json::to_string(&spec).unwrap();
-        let decoded: ComputeStreamSpec = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(decoded, spec);
-    }
 }
 
 #[test]
@@ -610,80 +572,13 @@ fn xrpc_dispatcher_bijects_all_56_inbound_endpoints_and_rejects_wrong_methods() 
 
 #[test]
 fn delete_repo_checks_pds_http_status_deletes_registry_meta_before_objects_and_cleans_staging() {
-    use std::ops::Range;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use http::HeaderMap;
-    use prusik_ports::{
-        Clock, HttpResponse, ListPage, ObjectMeta, PortError, PresignRequest, PresignedUrl,
-        RepoMetaStore, portable_async_trait,
-    };
+    use prusik_ports::{Clock, HttpResponse, RepoMetaStore};
 
     use crate::tests::harness::{CustomStores, ManualClock, MemMeta, MemObjects, MemRegistry};
-
-    struct OrderCheckingObjects {
-        inner: Arc<MemObjects>,
-        registry: Arc<MemRegistry>,
-        meta: Arc<MemMeta>,
-        watched: std::sync::Mutex<Option<RepoDid>>,
-        saw_cleanup: AtomicBool,
-        registry_live_during_cleanup: AtomicBool,
-        meta_live_during_cleanup: AtomicBool,
-        fail_deletes: AtomicBool,
-    }
-
-    #[portable_async_trait]
-    impl ObjectStore for OrderCheckingObjects {
-        async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, PortError> {
-            self.inner.head(key).await
-        }
-
-        async fn get(&self, key: &str) -> Result<Option<Bytes>, PortError> {
-            self.inner.get(key).await
-        }
-
-        async fn get_range(&self, key: &str, range: Range<u64>) -> Result<Bytes, PortError> {
-            self.inner.get_range(key, range).await
-        }
-
-        async fn put(&self, key: &str, body: Bytes, opts: PutOptions) -> Result<(), PortError> {
-            self.inner.put(key, body, opts).await
-        }
-
-        async fn delete_batch(&self, keys: &[String]) -> Result<(), PortError> {
-            let watched = self.watched.lock().unwrap().clone();
-            if let Some(did) = watched {
-                self.saw_cleanup.store(true, Ordering::SeqCst);
-                if self.registry.get_repo(&did).await?.is_some() {
-                    self.registry_live_during_cleanup
-                        .store(true, Ordering::SeqCst);
-                }
-                if self.meta.get_repo(&did).await?.is_some() {
-                    self.meta_live_during_cleanup.store(true, Ordering::SeqCst);
-                }
-            }
-            if self.fail_deletes.load(Ordering::SeqCst) {
-                return Err(PortError::Unavailable(
-                    "injected object delete error".into(),
-                ));
-            }
-            self.inner.delete_batch(keys).await
-        }
-
-        async fn list(
-            &self,
-            prefix: &str,
-            cursor: Option<&str>,
-            limit: u32,
-        ) -> Result<ListPage, PortError> {
-            self.inner.list(prefix, cursor, limit).await
-        }
-
-        async fn presign(&self, req: PresignRequest) -> Result<Option<PresignedUrl>, PortError> {
-            self.inner.presign(req).await
-        }
-    }
 
     block_on(async {
         let now_secs = 1_780_309_900i64;
@@ -694,22 +589,46 @@ fn delete_repo_checks_pds_http_status_deletes_registry_meta_before_objects_and_c
                 .with_objects(Arc::clone(&objects) as Arc<dyn ObjectStore>),
         );
         let registry = Arc::new(MemRegistry::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
-        let checker = Arc::new(OrderCheckingObjects {
-            inner: Arc::clone(&objects),
-            registry: Arc::clone(&registry),
-            meta: Arc::clone(&meta),
-            watched: std::sync::Mutex::new(None),
-            saw_cleanup: AtomicBool::new(false),
-            registry_live_during_cleanup: AtomicBool::new(false),
-            meta_live_during_cleanup: AtomicBool::new(false),
-            fail_deletes: AtomicBool::new(false),
-        });
+        let watched = Arc::new(Mutex::new(None::<RepoDid>));
+        let saw_cleanup = Arc::new(AtomicBool::new(false));
+        let registry_live_during_cleanup = Arc::new(AtomicBool::new(false));
+        let meta_live_during_cleanup = Arc::new(AtomicBool::new(false));
+
+        let spy_objects = SpyObjectStore::new(Arc::clone(&objects));
+        {
+            let watched = Arc::clone(&watched);
+            let saw_cleanup = Arc::clone(&saw_cleanup);
+            let registry_live = Arc::clone(&registry_live_during_cleanup);
+            let meta_live = Arc::clone(&meta_live_during_cleanup);
+            let registry = Arc::clone(&registry);
+            let meta = Arc::clone(&meta);
+            spy_objects.set_on_delete_batch(move |_keys| {
+                let maybe_did = watched.lock().unwrap().clone();
+                if let Some(did) = maybe_did {
+                    saw_cleanup.store(true, Ordering::SeqCst);
+                    if futures::FutureExt::now_or_never(registry.get_repo(&did))
+                        .unwrap()
+                        .unwrap()
+                        .is_some()
+                    {
+                        registry_live.store(true, Ordering::SeqCst);
+                    }
+                    if futures::FutureExt::now_or_never(meta.get_repo(&did))
+                        .unwrap()
+                        .unwrap()
+                        .is_some()
+                    {
+                        meta_live.store(true, Ordering::SeqCst);
+                    }
+                }
+            });
+        }
         let h = Harness::with_custom_stores(
             CustomStores {
                 clock,
                 now_secs,
                 objects: Arc::clone(&objects),
-                object_store: Arc::clone(&checker) as Arc<dyn ObjectStore>,
+                object_store: Arc::clone(&spy_objects) as Arc<dyn ObjectStore>,
                 meta: Arc::clone(&meta),
                 meta_store: Arc::clone(&meta) as Arc<dyn RepoMetaStore>,
                 registry: Arc::clone(&registry),
@@ -771,7 +690,7 @@ fn delete_repo_checks_pds_http_status_deletes_registry_meta_before_objects_and_c
 
         // 404 Not Found -> proceeds, removes registry & meta BEFORE deleting
         // all 5 prefixes.
-        *checker.watched.lock().unwrap() = Some(repo1.clone());
+        *watched.lock().unwrap() = Some(repo1.clone());
         pds_status.store(404, Ordering::SeqCst);
         let del1 = h
             .post_xrpc_authed(
@@ -784,13 +703,13 @@ fn delete_repo_checks_pds_http_status_deletes_registry_meta_before_objects_and_c
             )
             .await;
         assert_eq!(del1.status, StatusCode::OK);
-        assert!(checker.saw_cleanup.load(Ordering::SeqCst));
+        assert!(saw_cleanup.load(Ordering::SeqCst));
         assert!(
-            !checker.registry_live_during_cleanup.load(Ordering::SeqCst),
+            !registry_live_during_cleanup.load(Ordering::SeqCst),
             "registry entry must be removed before object deletion"
         );
         assert!(
-            !checker.meta_live_during_cleanup.load(Ordering::SeqCst),
+            !meta_live_during_cleanup.load(Ordering::SeqCst),
             "meta entry must be removed before object deletion"
         );
         assert!(registry.is_deleted(&repo1).await.unwrap());
@@ -809,8 +728,8 @@ fn delete_repo_checks_pds_http_status_deletes_registry_meta_before_objects_and_c
             format!("staging/snapshots/{repo2_str}/snap2.ndjson.gz"),
             b"x".as_slice(),
         );
-        *checker.watched.lock().unwrap() = Some(repo2.clone());
-        checker.fail_deletes.store(true, Ordering::SeqCst);
+        *watched.lock().unwrap() = Some(repo2.clone());
+        spy_objects.set_fail_deletes(true);
         pds_status.store(400, Ordering::SeqCst);
         let del2 = h
             .post_xrpc_authed(

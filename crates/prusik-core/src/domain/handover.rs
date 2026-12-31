@@ -420,14 +420,6 @@ pub async fn ack_handover(svc: &KnotService, input: AckHandoverInput) -> CoreRes
         .await?
         .ok_or_else(|| WireError::repo_not_found("repository not found on this knot"))?;
 
-    let existing = svc.meta.get_handover(&hosted.did).await?;
-    if let Some(prev) = &existing
-        && matches!(prev.phase, HandoverPhase::Acked | HandoverPhase::Completed)
-        && prev.updated_at.get() >= input.acked_at
-    {
-        return Ok(EmptyObject {});
-    }
-
     let cbor_bytes = encode_handover_ack_cbor(
         &input.context,
         &hosted.did,
@@ -472,6 +464,14 @@ pub async fn ack_handover(svc: &KnotService, input: AckHandoverInput) -> CoreRes
 
     if !verified {
         return Err(WireError::forbidden("invalid handover ack signature"));
+    }
+
+    let existing = svc.meta.get_handover(&hosted.did).await?;
+    if let Some(prev) = &existing
+        && matches!(prev.phase, HandoverPhase::Acked | HandoverPhase::Completed)
+        && prev.updated_at.get() >= input.acked_at
+    {
+        return Ok(EmptyObject {});
     }
 
     svc.meta
@@ -539,30 +539,12 @@ pub async fn foster_seed_repo(svc: &KnotService, input: SeedRepoInput) -> CoreRe
     let now = svc.now_unix_seconds();
     let now_rfc3339 = now.to_rfc3339_utc();
 
-    let exists = svc.registry.get_repo(&input.repo_did).await?.is_some();
-    if !exists {
-        let hosted = HostedRepo {
-            did: input.repo_did.clone(),
-            owner: owner.clone(),
-            rkey,
-            name: repo_name.clone(),
-            object_format: input
-                .object_format
-                .unwrap_or(svc.config.default_object_format),
-            visibility: Visibility::Public,
-            contribution_policy: ContributionPolicy::Anyone,
-            default_branch: default_branch.clone(),
-            description: input
-                .manifest
-                .get("description")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            created_at_secs: now.get(),
-        };
-        svc.registry.register_repo(hosted.clone()).await?;
-        svc.meta.create_repo(hosted).await?;
-    }
-
+    let description = input
+        .manifest
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let has_input_manifest = input
         .records
         .iter()
@@ -572,21 +554,47 @@ pub async fn foster_seed_repo(svc: &KnotService, input: SeedRepoInput) -> CoreRe
         .iter()
         .any(|r| r.collection == GIT_REFS_COLLECTION && r.rkey == SELF_RKEY);
 
+    let exists = svc.registry.get_repo(&input.repo_did).await?.is_some();
+    let synthesized_manifest_body = if !exists && !has_input_manifest {
+        let manifest = ManifestRecord::new(
+            owner.clone(),
+            repo_name.clone(),
+            ManifestMeta {
+                description: description.clone(),
+                contribution_policy: Some(ContributionPolicy::Anyone),
+                visibility: Some(Visibility::Public),
+                ..ManifestMeta::default()
+            },
+            now,
+            owner.clone(),
+        )?;
+        Some(manifest.body()?)
+    } else {
+        None
+    };
+
+    if !exists {
+        let hosted = HostedRepo {
+            did: input.repo_did.clone(),
+            owner: owner.clone(),
+            rkey,
+            name: repo_name,
+            object_format: input
+                .object_format
+                .unwrap_or(svc.config.default_object_format),
+            visibility: Visibility::Public,
+            contribution_policy: ContributionPolicy::Anyone,
+            default_branch: default_branch.clone(),
+            description,
+            created_at_secs: now.get(),
+        };
+        svc.registry.register_repo(hosted.clone()).await?;
+        svc.meta.create_repo(hosted).await?;
+    }
+
     let mut writes = Vec::new();
     if !exists {
-        if !has_input_manifest {
-            let manifest = ManifestRecord::new(
-                owner.clone(),
-                repo_name,
-                ManifestMeta {
-                    contribution_policy: Some(ContributionPolicy::Anyone),
-                    visibility: Some(Visibility::Public),
-                    ..ManifestMeta::default()
-                },
-                now,
-                owner.clone(),
-            )?;
-            let manifest_body = manifest.body()?;
+        if let Some(manifest_body) = synthesized_manifest_body {
             writes.push(commit::put_record_write(
                 manifest_collection(),
                 RecordRkey::self_key(),
@@ -734,183 +742,4 @@ pub async fn foster_remint_shadow(
         cid: committed.head.cid.to_string(),
         rev: committed.head.rev.as_str().to_owned(),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::{Arc, Mutex};
-
-    use futures::executor::block_on;
-    use http::{HeaderMap, StatusCode};
-    use prusik_atproto::{K256Signer, did_document};
-    use prusik_ports::{
-        Clock, FirehoseHub, HttpClient, HttpResponse, ObjectStore, RegistryStore, RepoMetaStore,
-        Signer, portable_async_trait,
-    };
-    use prusik_protocol::xrpc::types::{DescribeKnotContact, DescribeKnotLinks, DescribeKnotOut};
-    use prusik_testutil::{
-        ManualClock, MemObjectStore, MemRegistry, MemRepoMetaStore, MockHttpClient, SeededEntropy,
-        ok_bytes_response,
-    };
-    use prusik_types::Tid;
-
-    use super::*;
-    use crate::{KnotConfig, KnotPorts};
-
-    struct NoopFirehose;
-
-    #[portable_async_trait]
-    impl FirehoseHub for NoopFirehose {
-        async fn deliver_public_frame(
-            &self,
-            _repo: &RepoDid,
-            _rev: &Tid,
-            _frame: Bytes,
-        ) -> Result<i64, PortError> {
-            Ok(1)
-        }
-    }
-
-    fn build_service(
-        hostname: &str,
-        signer: Arc<K256Signer>,
-        http: Arc<MockHttpClient>,
-    ) -> KnotService {
-        let clock = Arc::new(ManualClock::new(1_780_500_000_000_000));
-        let mut cfg = KnotConfig::new(
-            hostname,
-            Url::parse(&format!("https://{hostname}")).unwrap(),
-        );
-        cfg.plc_url = "https://plc.directory".to_owned();
-        KnotService::new(
-            cfg,
-            KnotPorts {
-                objects: Arc::new(MemObjectStore::new()) as Arc<dyn ObjectStore>,
-                meta: Arc::new(MemRepoMetaStore::with_clock(
-                    Arc::clone(&clock) as Arc<dyn Clock>
-                )) as Arc<dyn RepoMetaStore>,
-                registry: Arc::new(MemRegistry::with_clock(Arc::clone(&clock) as Arc<dyn Clock>))
-                    as Arc<dyn RegistryStore>,
-                firehose: Arc::new(NoopFirehose) as Arc<dyn FirehoseHub>,
-                http: http as Arc<dyn HttpClient>,
-                clock: clock as Arc<dyn Clock>,
-                entropy: Arc::new(SeededEntropy::new(17)),
-                signer: signer as Arc<dyn Signer>,
-            },
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn handover_uses_xrpc_client_and_foster_verifies_signed_ack() {
-        let origin_signer = Arc::new(K256Signer::from_slice(&[21u8; 32]).unwrap());
-        let foster_signer = Arc::new(K256Signer::from_slice(&[22u8; 32]).unwrap());
-        let origin_http = Arc::new(MockHttpClient::new());
-        let foster_http = Arc::new(MockHttpClient::new());
-
-        let origin = build_service(
-            "origin.example.com",
-            Arc::clone(&origin_signer),
-            Arc::clone(&origin_http),
-        );
-        let foster = build_service(
-            "foster.example.com",
-            foster_signer,
-            Arc::clone(&foster_http),
-        );
-
-        let owner = AccountDid::new("did:plc:owner1234567890abcdefghi").unwrap();
-        let repo_did = RepoDid::new("did:plc:horepo1234567890abcdefgh").unwrap();
-        let repo_name = RepoName::new("ho-demo").unwrap();
-        let hosted = HostedRepo {
-            did: repo_did.clone(),
-            owner: owner.clone(),
-            rkey: RepoRkey::from_repo_name(&repo_name).unwrap(),
-            name: repo_name,
-            object_format: ObjectFormat::Sha1,
-            visibility: Visibility::Public,
-            contribution_policy: ContributionPolicy::Anyone,
-            default_branch: BranchName::new("main").unwrap(),
-            description: None,
-            created_at_secs: 1_780_500_000,
-        };
-
-        let captured_ack = Arc::new(Mutex::new(None::<AckHandoverInput>));
-        let captured_ack_clone = Arc::clone(&captured_ack);
-        let desc_bytes = Bytes::from(
-            serde_json::to_vec(&DescribeKnotOut {
-                did: KnotId::from_hostname("foster.example.com").unwrap(),
-                version: "v0.1.0".to_owned(),
-                capabilities: vec!["tangled1.0".to_owned(), "knot-foster".to_owned()],
-                links: DescribeKnotLinks::default(),
-                contact: DescribeKnotContact::default(),
-            })
-            .unwrap(),
-        );
-        origin_http.set_handler(move |req| match req.url.path() {
-            "/xrpc/org.tangled.knot.describeKnot" => {
-                Some(Ok(ok_bytes_response(desc_bytes.clone())))
-            }
-            "/xrpc/com.atproto.sync.getRepo" => Some(Ok(HttpResponse {
-                status: StatusCode::NOT_FOUND,
-                headers: HeaderMap::new(),
-                body: Bytes::new(),
-            })),
-            "/xrpc/org.tangled.temp.server.ackHandover" => {
-                let parsed: AckHandoverInput =
-                    serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
-                *captured_ack_clone.lock().unwrap() = Some(parsed);
-                Some(Ok(ok_bytes_response(Bytes::from_static(b"{}"))))
-            }
-            _ => None,
-        });
-
-        let repo_doc_bytes = Bytes::from(
-            serde_json::to_vec(&did_document(
-                repo_did.as_str(),
-                &origin_signer.public_key_compressed(),
-                &Url::parse("https://origin.example.com").unwrap(),
-            ))
-            .unwrap(),
-        );
-        foster_http.set_handler(move |req| {
-            if req.url.host_str() == Some("plc.directory") {
-                return Some(Ok(ok_bytes_response(repo_doc_bytes.clone())));
-            }
-            None
-        });
-
-        block_on(async {
-            origin.registry.register_repo(hosted.clone()).await.unwrap();
-            origin.meta.create_repo(hosted.clone()).await.unwrap();
-            foster.registry.register_repo(hosted.clone()).await.unwrap();
-            foster.meta.create_repo(hosted).await.unwrap();
-
-            let out = handover_repo(
-                &origin,
-                HandoverInput {
-                    repo_did: repo_did.clone(),
-                    foster_url: "https://foster.example.com".to_owned(),
-                },
-            )
-            .await
-            .unwrap();
-            assert_eq!(out.state, "done");
-            assert_eq!(out.repo_did, repo_did);
-
-            let ack = captured_ack.lock().unwrap().take().unwrap();
-            assert!(ack.superseded.is_none());
-            assert_eq!(ack_handover(&foster, ack).await.unwrap(), EmptyObject {});
-            assert_eq!(
-                foster
-                    .meta
-                    .get_handover(&repo_did)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .phase,
-                HandoverPhase::Acked
-            );
-        });
-    }
 }

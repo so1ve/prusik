@@ -1134,7 +1134,7 @@ fn tangled_interop_service_dids_without_pds_spindle_reads_and_mirror_indexer() {
 }
 
 #[test]
-fn tangled_interop_indexer_allow_blocks_require_listening_and_legacy_fallback() {
+fn tangled_interop_indexer_allow_blocks_and_require_listening() {
     block_on(async {
         let mirror_did = ServiceDid::new("did:web:mirror.tangled.network").unwrap();
         let mirror_acc = AccountDid::from(&mirror_did);
@@ -2346,5 +2346,121 @@ fn private_indexer_allow_and_blocks_mutations_push_notify_lease_changed() {
             let v = notices[0].1["version"].as_u64().unwrap();
             assert!(v > last_ver);
         }
+    });
+}
+
+#[test]
+fn list_repo_ops_pages_by_limit_and_propagates_retention_check_errors() {
+    block_on(async {
+        let (h, fault_meta) = Harness::with_fault_meta(|_| {});
+        let priv_did = h.create_repo("paged-ops", true, "po-cr").await;
+
+        for i in 0..5 {
+            let resp = h
+                .post_xrpc_authed(
+                    "com.atproto.repo.createRecord",
+                    &json!({
+                        "repo": priv_did,
+                        "collection": "org.tangled.track.ticket",
+                        "record": {
+                            "$type": "org.tangled.track.ticket",
+                            "title": format!("ticket-{i}"),
+                        }
+                    }),
+                    &h.alice_signer,
+                    &h.alice,
+                    &priv_did,
+                    &format!("po-t-{i}"),
+                )
+                .await;
+            assert_eq!(resp.status, StatusCode::OK);
+        }
+
+        // Request limit=2 and walk all pages; `list_private_ops` must never
+        // request the full 5,001-frame retention window.
+        let _ = fault_meta.take_list_private_ops_limits();
+        let mut cursor: Option<String> = None;
+        let mut seen_tickets = 0usize;
+        for page_idx in 0..10 {
+            let query = match &cursor {
+                Some(c) => format!("space={priv_did}&limit=2&cursor={c}"),
+                None => format!("space={priv_did}&limit=2"),
+            };
+            let resp = h
+                .get_xrpc_authed(
+                    "org.tangled.space.listRepoOps",
+                    Some(&query),
+                    &h.alice_signer,
+                    &h.alice,
+                    &priv_did,
+                    &format!("po-page-{page_idx}"),
+                )
+                .await;
+            assert_eq!(resp.status, StatusCode::OK, "body: {:?}", resp.body);
+            let body = json_body(&resp);
+            let ops = body["ops"].as_array().unwrap();
+            seen_tickets += ops
+                .iter()
+                .filter(|op| op["collection"] == "org.tangled.track.ticket")
+                .count();
+            cursor = body["cursor"].as_str().map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(seen_tickets, 5);
+        let fetched_limits = fault_meta.take_list_private_ops_limits();
+        assert!(!fetched_limits.is_empty());
+        assert!(
+            fetched_limits.iter().all(|&lim| lim <= 2),
+            "expected paged list_private_ops limits <= 2, got {fetched_limits:?}"
+        );
+
+        // Storage errors on the retention earliest-frame check must propagate
+        // (5xx) rather than being swallowed.
+        fault_meta.set_fail_list_private_ops(true);
+        let since = Tid::from_parts(1, 0).unwrap();
+        let err_resp = h
+            .get_xrpc_authed(
+                "org.tangled.space.listRepoOps",
+                Some(&format!("space={priv_did}&since={since}&limit=2")),
+                &h.alice_signer,
+                &h.alice,
+                &priv_did,
+                "po-err",
+            )
+            .await;
+        assert!(
+            err_resp.status.is_server_error(),
+            "expected 5xx error propagation, got {}",
+            err_resp.status
+        );
+    });
+}
+
+#[test]
+fn private_repo_collaborator_read_short_circuits_before_lease_lookup() {
+    block_on(async {
+        let (h, fault_meta) = Harness::with_fault_meta(|_| {});
+        let priv_did = h.create_repo("collab-fast-read", true, "cfr-cr").await;
+        h.add_collaborator(&priv_did, &h.bob, "cfr-collab").await;
+
+        fault_meta.reset_list_leases_calls();
+        let resp = h
+            .get_xrpc_authed(
+                "org.tangled.git.listRefs",
+                Some(&format!("repo={priv_did}")),
+                &h.bob_signer,
+                &h.bob,
+                &priv_did,
+                "cfr-read",
+            )
+            .await;
+        assert_eq!(resp.status, StatusCode::OK, "body: {:?}", resp.body);
+        assert_eq!(
+            fault_meta.list_leases_calls(),
+            0,
+            "collaborator read must short-circuit before scanning leases"
+        );
     });
 }

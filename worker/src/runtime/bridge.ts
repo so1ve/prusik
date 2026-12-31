@@ -5,7 +5,7 @@ import {
 } from "../config.js";
 import { guardedHttpFetch } from "../lib/ssrf.js";
 import { handleComputeRpc } from "./offload.js";
-import { enqueueSpaceNotifyRetry, type NotifyRetryJobDto } from "./queue.js";
+import { enqueueNotifyRetry, type NotifyRetryJobDto } from "./queue.js";
 import {
   R2ObjectStoreBridge,
   type PresignRequestDto,
@@ -124,7 +124,7 @@ export function createHostBridge(env: Env, opts: HostBridgeOptions = {}): HostBr
   if (env.NOTIFY_QUEUE !== undefined) {
     const notifyQueue = env.NOTIFY_QUEUE;
     bridge.enqueueNotifyRetry = (jobJson) =>
-      withJsonArg(jobJson, (job: NotifyRetryJobDto) => enqueueSpaceNotifyRetry(notifyQueue, job));
+      withJsonArg(jobJson, (job: NotifyRetryJobDto) => enqueueNotifyRetry(notifyQueue, job));
   }
 
   return bridge;

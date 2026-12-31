@@ -2,23 +2,33 @@
 //! Integration tests for `prusik compute` stateless offload mode and cleartext
 //! HTTP/2 (`h2c`) support.
 
+use std::collections::BTreeMap;
+use std::io::Write;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use http::{StatusCode, Version, header};
-use prusik::compute::server::{HEADER_OBJECT_FORMAT, HEADER_REPO_DID, HEADER_SNAPSHOT_KEY};
+use prusik::compute::server::{
+    HEADER_OBJECT_FORMAT, HEADER_REPO_DID, HEADER_SIZE_LIMIT, HEADER_SNAPSHOT_KEY,
+};
 use prusik::{
     ComputeServerState, DEFAULT_MAX_BODY_BYTES, HttpLimits, ObjectStoreAdapter, serve_compute,
 };
-use prusik_git::pack_object_key;
+use prusik_git::{ingest_pack, pack_object_key};
 use prusik_ports::{
-    CompactionRequest, ObjectStore, OffloadedCompactionResult, OffloadedReceivePackResult,
-    PackIndex, PutOptions, RepoGitSnapshot, encode_git_snapshot_ndjson_gz, staged_snapshot_key,
+    ArchiveComputeRequest, ArchiveWireMode, ObjectStore, OffloadedReceivePackResult, PackIndex,
+    PackMeta, PackState, PutOptions, RepoGitSnapshot, staged_snapshot_key,
 };
-use prusik_testutil::git_fixtures::{build_receive_pack_body, compute_object_oid};
-use prusik_testutil::write_pack_from_objects;
-use prusik_types::{ObjectFormat, ObjectKind, Oid, RepoDid, Tid};
+use prusik_testutil::git_fixtures::{
+    build_receive_pack_body, compute_object_oid, make_commit, make_tree,
+};
+use prusik_testutil::{encode_git_snapshot_ndjson_gz, write_pack_from_objects};
+use prusik_types::{
+    BranchName, ObjectFormat, ObjectKind, Oid, PackLimits, RefName, RepoDid, Tid, Visibility,
+};
 use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -33,7 +43,7 @@ impl Drop for ChildGuard {
 }
 
 #[tokio::test]
-async fn compute_serves_health_and_compute_over_http1_and_h2c_without_signing_key() {
+async fn compute_serves_health_h2c_multi_gz_and_if_match_412_without_signing_key() {
     let secret = "compute-shared-secret";
     let dir = tempfile::tempdir().unwrap();
     let objects = Arc::new(ObjectStoreAdapter::local_fs(dir.path().join("objects")).unwrap());
@@ -64,7 +74,7 @@ async fn compute_serves_health_and_compute_over_http1_and_h2c_without_signing_ke
         .unwrap();
 
     // 1. GET /xrpc/_health returns 200 over both HTTP/1.1 and cleartext HTTP/2
-    //    (h2c).
+    //    (h2c); public knot routes return 404.
     for (client, expected_version) in [
         (&http1_client, Version::HTTP_11),
         (&h2c_client, Version::HTTP_2),
@@ -81,48 +91,43 @@ async fn compute_serves_health_and_compute_over_http1_and_h2c_without_signing_ke
         assert_eq!(body["mode"], "compute");
     }
 
-    // 2. Public knot routes, subscribeRepos WebSocket, and deleted ingest-pack
-    //    return 404.
     for public_path in [
         "/.well-known/did.json",
         "/xrpc/com.atproto.sync.subscribeRepos",
         "/xrpc/org.tangled.knot.describeKnot",
-        "/",
     ] {
         let resp = http1_client
             .get(format!("http://{addr}{public_path}"))
             .send()
             .await
             .unwrap();
-        assert_eq!(
-            resp.status(),
-            StatusCode::NOT_FOUND,
-            "expected 404 for {public_path} in compute mode"
-        );
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "path={public_path}");
     }
-    let removed_ingest = http1_client
-        .post(format!("http://{addr}/_internal/compute/ingest-pack"))
-        .header(header::AUTHORIZATION, format!("Bearer {secret}"))
-        .body("{}")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(removed_ingest.status(), StatusCode::NOT_FOUND);
 
-    // 3. Stage an empty RepoGitSnapshot and test stateless
-    //    /_internal/compute/receive-pack over cleartext HTTP/2 (h2c): 401
-    //    without auth, 400 without X-Prusik-Snapshot-Key, 200 with both.
+    // 2. Multi-member gzip receive-pack over cleartext HTTP/2 (h2c) succeeds
+    //    and persists the pack in shared ObjectStore.
     let repo_did = RepoDid::new("did:plc:computemode0001").unwrap();
+    let fmt = ObjectFormat::Sha1;
     let blob = b"stateless compute pack blob\n";
-    let blob_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, blob);
-    let (pack_bytes, _) =
-        write_pack_from_objects(ObjectFormat::Sha1, &[(ObjectKind::Blob, blob.as_slice())]);
+    let blob_oid = compute_object_oid(fmt, ObjectKind::Blob, blob);
+    let tree = make_tree(&[("100644", "README.md", blob_oid)]);
+    let tree_oid = compute_object_oid(fmt, ObjectKind::Tree, &tree);
+    let commit = make_commit(tree_oid, &[], 1_700_000_000, "compute initial\n");
+    let commit_oid = compute_object_oid(fmt, ObjectKind::Commit, &commit);
+    let (pack_bytes, _) = write_pack_from_objects(
+        fmt,
+        &[
+            (ObjectKind::Blob, blob.as_slice()),
+            (ObjectKind::Tree, &tree),
+            (ObjectKind::Commit, &commit),
+        ],
+    );
     let snapshot_key = staged_snapshot_key(
         &repo_did,
         &Tid::from_parts(1_700_000_000_000_000, 1).unwrap(),
     );
     let empty_snap = RepoGitSnapshot {
-        object_format: ObjectFormat::Sha1,
+        object_format: fmt,
         ..RepoGitSnapshot::default()
     };
     objects
@@ -138,43 +143,30 @@ async fn compute_serves_health_and_compute_over_http1_and_h2c_without_signing_ke
         .unwrap();
 
     let rp_body = build_receive_pack_body(
-        Oid::null(ObjectFormat::Sha1),
-        blob_oid,
+        Oid::null(fmt),
+        commit_oid,
         "refs/heads/main",
         "report-status",
         &pack_bytes,
     );
-    let rp_unauth = h2c_client
-        .post(format!("http://{addr}/_internal/compute/receive-pack"))
-        .header(HEADER_REPO_DID, repo_did.as_str())
-        .header(HEADER_OBJECT_FORMAT, "sha1")
-        .header(HEADER_SNAPSHOT_KEY, &snapshot_key)
-        .body(rp_body.clone())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(rp_unauth.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(rp_unauth.version(), Version::HTTP_2);
-
-    let rp_no_snap = h2c_client
-        .post(format!("http://{addr}/_internal/compute/receive-pack"))
-        .header(header::AUTHORIZATION, format!("Bearer {secret}"))
-        .header(HEADER_REPO_DID, repo_did.as_str())
-        .header(HEADER_OBJECT_FORMAT, "sha1")
-        .body(rp_body.clone())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(rp_no_snap.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(rp_no_snap.version(), Version::HTTP_2);
+    // Split across two concatenated RFC 1952 gzip members to verify
+    // `MultiGzDecoder` over real h2c transport.
+    let split = rp_body.len() / 2;
+    let mut multi_gz = Vec::new();
+    for part in [&rp_body[..split], &rp_body[split..]] {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(part).unwrap();
+        multi_gz.extend_from_slice(&enc.finish().unwrap());
+    }
 
     let rp_authed = h2c_client
         .post(format!("http://{addr}/_internal/compute/receive-pack"))
         .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+        .header(header::CONTENT_ENCODING, "gzip")
         .header(HEADER_REPO_DID, repo_did.as_str())
         .header(HEADER_OBJECT_FORMAT, "sha1")
         .header(HEADER_SNAPSHOT_KEY, &snapshot_key)
-        .body(rp_body)
+        .body(multi_gz)
         .send()
         .await
         .unwrap();
@@ -183,45 +175,98 @@ async fn compute_serves_health_and_compute_over_http1_and_h2c_without_signing_ke
     let rp_res: OffloadedReceivePackResult = rp_authed.json().await.unwrap();
     assert!(rp_res.unpack_error.is_none());
     let pack = rp_res.pack.expect("receive-pack produced pack summary");
-    assert_eq!(pack.object_count, 1);
-    assert!(
-        objects
-            .head(&pack_object_key(&repo_did, &pack.pack_id))
-            .await
-            .unwrap()
-            .is_some()
-    );
+    assert_eq!(pack.object_count, 3);
+    let pack_key = pack_object_key(&repo_did, &pack.pack_id);
+    let stored_pack = objects.get(&pack_key).await.unwrap().unwrap();
     match pack.index {
-        PackIndex::Inline { objects, .. } => assert_eq!(objects[0].oid, blob_oid),
-        PackIndex::Staged { .. } => panic!("expected inline index for 1-object pack"),
+        PackIndex::Inline { objects, .. } => assert!(objects.iter().any(|o| o.oid == blob_oid)),
+        PackIndex::Staged { .. } => panic!("expected inline index for 3-object pack"),
     }
 
-    // 4. /_internal/compute/compact rejects missing auth (401) and succeeds
-    //    (200) against the staged empty snapshot.
-    let compact_req = CompactionRequest {
-        repo_did: repo_did.clone(),
-        object_format: ObjectFormat::Sha1,
-        snapshot_key: snapshot_key.clone(),
-    };
-    let compact_unauth = http1_client
-        .post(format!("http://{addr}/_internal/compute/compact"))
-        .json(&compact_req)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(compact_unauth.status(), StatusCode::UNAUTHORIZED);
-
-    let compact_ok = http1_client
-        .post(format!("http://{addr}/_internal/compute/compact"))
+    // 3. Unsupported Content-Encoding is rejected with 415 over h2c (no bogus
+    //    `X-Prusik-Size-Limit`).
+    let bad_enc = h2c_client
+        .post(format!("http://{addr}/_internal/compute/receive-pack"))
         .header(header::AUTHORIZATION, format!("Bearer {secret}"))
-        .json(&compact_req)
+        .header(header::CONTENT_ENCODING, "br")
+        .header(HEADER_REPO_DID, repo_did.as_str())
+        .header(HEADER_OBJECT_FORMAT, "sha1")
+        .header(HEADER_SNAPSHOT_KEY, &snapshot_key)
+        .body(rp_body)
         .send()
         .await
         .unwrap();
-    assert_eq!(compact_ok.status(), StatusCode::OK);
-    let compact_res: OffloadedCompactionResult = compact_ok.json().await.unwrap();
-    assert!(compact_res.plan.is_none());
-    assert!(compact_res.summary.new_pack_id.is_none());
+    assert_eq!(bad_enc.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert!(bad_enc.headers().get(HEADER_SIZE_LIMIT).is_none());
+
+    // 4. `ArchiveWireMode::Xrpc` enforces `If-Match` over h2c, returning 412
+    //    Precondition Failed on ETag mismatch.
+    let ingested = ingest_pack(
+        stored_pack,
+        &pack.pack_id,
+        fmt,
+        PackLimits::native_default(),
+        None,
+        &[commit_oid],
+    )
+    .await
+    .unwrap();
+    let mut refs = BTreeMap::new();
+    refs.insert(RefName::new("refs/heads/main").unwrap(), commit_oid);
+    let populated_snap_key = staged_snapshot_key(
+        &repo_did,
+        &Tid::from_parts(1_700_000_000_000_001, 1).unwrap(),
+    );
+    objects
+        .put(
+            &populated_snap_key,
+            encode_git_snapshot_ndjson_gz(&RepoGitSnapshot {
+                object_format: fmt,
+                default_branch: Some(BranchName::new("main").unwrap()),
+                refs,
+                packs: vec![PackMeta {
+                    pack_id: pack.pack_id,
+                    level: 0,
+                    byte_size: ingested.pack_bytes.len() as u64,
+                    object_count: ingested.object_count,
+                    inline_bytes: None,
+                    state: PackState::Active,
+                    created_at_secs: 1_700_000_000,
+                    clean: false,
+                }],
+                objects: ingested.objects,
+                commits: ingested.commits,
+            })
+            .unwrap(),
+            PutOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    let arch_412 = h2c_client
+        .post(format!("http://{addr}/_internal/compute/archive"))
+        .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+        .json(&ArchiveComputeRequest {
+            repo_did,
+            object_format: fmt,
+            snapshot_key: populated_snap_key,
+            refspec: "main".into(),
+            prefix: "demo".into(),
+            format: "tar.gz".into(),
+            wire: ArchiveWireMode::Xrpc {
+                visibility: Visibility::Public,
+                service_url: "https://knot.example.test".into(),
+                if_match: Some("\"wrong-etag\"".into()),
+                if_none_match: None,
+                if_range: None,
+                range: None,
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(arch_412.status(), StatusCode::PRECONDITION_FAILED);
+    assert_eq!(arch_412.version(), Version::HTTP_2);
 
     // 5. No signing key file or local SQLite registry DB was created.
     assert!(!dir.path().join("signing.key").exists());

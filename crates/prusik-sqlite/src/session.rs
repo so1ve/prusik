@@ -13,6 +13,40 @@ use prusik_types::{
 /// Object SQLite and respected uniformly on native SQLite).
 pub const MAX_SQL_BIND_PARAMS: usize = 100;
 
+/// Maximum signed integer representable losslessly across both native SQLite
+/// and Cloudflare Durable Object SQLite (`2^53 - 1`, JavaScript
+/// `Number.MAX_SAFE_INTEGER`).
+pub const MAX_PORTABLE_SQL_INT: i64 = (1i64 << 53) - 1;
+
+/// Minimum signed integer representable losslessly across both native SQLite
+/// and Cloudflare Durable Object SQLite (`-(2^53 - 1)`, JavaScript
+/// `Number.MIN_SAFE_INTEGER`).
+pub const MIN_PORTABLE_SQL_INT: i64 = -MAX_PORTABLE_SQL_INT;
+
+/// Validates that bound SQL parameters satisfy portable limits shared by native
+/// `rusqlite` and Cloudflare Durable Object SQLite: at most
+/// [`MAX_SQL_BIND_PARAMS`] parameters and all integers within
+/// `[MIN_PORTABLE_SQL_INT, MAX_PORTABLE_SQL_INT]`.
+pub fn validate_sql_params(params: &[SqlParam<'_>]) -> Result<(), PortError> {
+    if params.len() > MAX_SQL_BIND_PARAMS {
+        return Err(PortError::InvalidInput(format!(
+            "SQL statement exceeded {MAX_SQL_BIND_PARAMS} bound parameters (got {})",
+            params.len()
+        )));
+    }
+    for param in params {
+        if let SqlParam::Int(v) = *param
+            && !(MIN_PORTABLE_SQL_INT..=MAX_PORTABLE_SQL_INT).contains(&v)
+        {
+            return Err(PortError::InvalidInput(format!(
+                "SQL integer parameter {v} outside portable safe integer range [{MIN_PORTABLE_SQL_INT}, {MAX_PORTABLE_SQL_INT}]"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 /// Single bound SQL parameter passed into [`SqlSession::exec`] or
 /// [`SqlSession::query`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,10 +147,6 @@ impl SqlRow {
 
     pub fn values(&self) -> &[SqlValue] {
         &self.0
-    }
-
-    pub fn into_values(self) -> Vec<SqlValue> {
-        self.0
     }
 
     /// Decodes the cell at positional index `idx` into `T`.
@@ -285,9 +315,11 @@ pub fn clamping_u64(v: i64) -> u64 {
     v.max(0) as u64
 }
 
-/// Saturating `u64 -> i64` conversion for SQLite integer columns.
+/// Saturating `u64 -> i64` conversion clamped to [`MAX_PORTABLE_SQL_INT`] so
+/// SQLite integer bind parameters stay within JavaScript safe integer bounds on
+/// Cloudflare Durable Object SQLite as well as native `rusqlite`.
 pub(crate) fn sat_i64(v: u64) -> i64 {
-    i64::try_from(v).unwrap_or(i64::MAX)
+    v.min(MAX_PORTABLE_SQL_INT as u64) as i64
 }
 
 fn build_row_placeholder(cols_per_row: usize) -> String {
@@ -416,32 +448,36 @@ pub fn apply_migrations<S: SqlSession + ?Sized>(
     })
 }
 
-/// Records a single-use JWT `jti` in `table` (`"jti_seen"` or `"knot_jti"`),
-/// pruning expired entries as of `now_micros`.
+/// Target SQLite table for [`admit_jti_in_table`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JtiTable {
+    /// Per-repository `jti_seen` replay table.
+    Repo,
+    /// Knot-wide registry `knot_jti` replay table.
+    Knot,
+}
+
+/// Records a single-use JWT `jti` in `table`, pruning expired entries as of
+/// `now_micros`.
 ///
 /// Returns `Ok(true)` if newly admitted, or `Ok(false)` on replay.
-pub fn admit_jti_in_table<S: SqlSession + ?Sized>(
+pub(crate) fn admit_jti_in_table<S: SqlSession + ?Sized>(
     session: &S,
-    table: &str,
+    table: JtiTable,
     issuer: &AccountDid,
     jti: &str,
     expires_micros: u64,
     now_micros: u64,
 ) -> Result<bool, PortError> {
     let (delete_sql, insert_sql) = match table {
-        "jti_seen" => (
+        JtiTable::Repo => (
             "DELETE FROM jti_seen WHERE expires_micros <= ?",
             "INSERT OR IGNORE INTO jti_seen (issuer, jti, expires_micros) VALUES (?, ?, ?) RETURNING 1",
         ),
-        "knot_jti" => (
+        JtiTable::Knot => (
             "DELETE FROM knot_jti WHERE expires_micros <= ?",
             "INSERT OR IGNORE INTO knot_jti (issuer, jti, expires_micros) VALUES (?, ?, ?) RETURNING 1",
         ),
-        other => {
-            return Err(PortError::InvalidInput(format!(
-                "unsupported JTI table: {other}"
-            )));
-        }
     };
 
     session.exec(delete_sql, &[SqlParam::Int(sat_i64(now_micros))])?;

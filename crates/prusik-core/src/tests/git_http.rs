@@ -1,6 +1,5 @@
 use std::io::Write;
-use std::ops::Range;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
@@ -17,13 +16,11 @@ use prusik_git::{
     pack_object_key, parse_pkt_lines, parse_sideband, write_delim, write_flush, write_str,
 };
 use prusik_ports::{
-    ArchiveWireMode, ByteStream, Clock, CompactionIndex, CompactionPlan, CompactionRequest,
-    CompactionSummary, ComputeOffload, GitMetaReader, ListPage, LocalForkRequest, ObjectMeta,
-    ObjectStore, OffloadedCompactionResult, OffloadedReceivePackResult, PackIndex, PackLocation,
-    PackMeta, PackState, PortError, PreparedPackSummary, PresignMethod, PresignRequest,
-    PresignedUrl, PushCommitTx, PushPack, PutOptions, ReceivePackCaps, RegistryStore,
-    RejectedRefCommand, RemoteSyncRequest, RemoteSyncSummary, RepoMetaStore, ReportStatusMode,
-    decode_git_snapshot_ndjson_gz, portable_async_trait,
+    ArchiveWireMode, ByteStream, Clock, CompactionRequest, GitMetaReader, ObjectStore,
+    OffloadedReceivePackResult, PackIndex, PackLocation, PackMeta, PackState, PortError,
+    PreparedPackSummary, PresignMethod, PresignRequest, PresignedUrl, PushCommitTx, PushPack,
+    PutOptions, ReceivePackCaps, RegistryStore, RejectedRefCommand, RepoMetaStore,
+    ReportStatusMode, decode_git_snapshot_ndjson_gz,
 };
 use prusik_protocol::lfs::{self, LfsSweepOutcome};
 use prusik_types::{
@@ -1437,83 +1434,6 @@ fn git_upload_pack_v1_no_done_waits_for_common_haves_before_sending_pack() {
     });
 }
 
-struct StubOffload {
-    compact_calls: AtomicI64,
-    expected_oid: Oid,
-    retire_pack_id: Mutex<String>,
-}
-
-impl StubOffload {
-    fn new(expected_oid: Oid) -> Arc<Self> {
-        Arc::new(Self {
-            compact_calls: AtomicI64::new(0),
-            expected_oid,
-            retire_pack_id: Mutex::new("offload-pack-1".into()),
-        })
-    }
-
-    fn set_retire_pack_id(&self, pack_id: String) {
-        *self.retire_pack_id.lock().unwrap() = pack_id;
-    }
-}
-
-#[portable_async_trait]
-impl ComputeOffload for StubOffload {
-    async fn run_compaction(
-        &self,
-        _req: CompactionRequest,
-    ) -> Result<OffloadedCompactionResult, PortError> {
-        self.compact_calls.fetch_add(1, Ordering::SeqCst);
-        let oid = self.expected_oid;
-        let retire_id = self.retire_pack_id.lock().unwrap().clone();
-        Ok(OffloadedCompactionResult {
-            summary: CompactionSummary {
-                new_pack_id: Some("offload-l1".into()),
-                packs_retired: 1,
-                objects_kept: 1,
-                objects_pruned: 0,
-                bytes_written: 1024,
-                bytes_reclaimed: 0,
-            },
-            plan: Some(CompactionPlan {
-                new_pack: PackMeta {
-                    pack_id: "offload-l1".into(),
-                    level: 1,
-                    byte_size: 1024,
-                    object_count: 1,
-                    inline_bytes: None,
-                    state: PackState::Active,
-                    created_at_secs: 1_780_000_000,
-                    clean: true,
-                },
-                objects: CompactionIndex::Inline {
-                    objects: vec![PackLocation {
-                        oid,
-                        kind: ObjectKind::Commit,
-                        pack_id: "offload-l1".into(),
-                        pack_offset: 12,
-                        compressed_len: 10,
-                        uncompressed_len: 20,
-                        delta_base: None,
-                    }],
-                },
-                retire_pack_ids: vec![retire_id],
-            }),
-        })
-    }
-
-    async fn run_remote_sync(
-        &self,
-        _req: RemoteSyncRequest,
-    ) -> Result<RemoteSyncSummary, PortError> {
-        Err(PortError::Unsupported("unused".into()))
-    }
-
-    async fn run_local_fork(&self, _req: LocalForkRequest) -> Result<RemoteSyncSummary, PortError> {
-        Err(PortError::Unsupported("unused".into()))
-    }
-}
-
 fn make_single_file_commit(filename: &str, content: &[u8], msg: &str) -> (Oid, Bytes) {
     let b_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, content);
     let tree = make_tree(&[("100644", filename, b_oid)]);
@@ -1663,7 +1583,7 @@ fn inline_lsm_compaction_schedules_and_preserves_keep_refs() {
 fn compute_offload_delegates_compaction_and_cleans_staging() {
     block_on(async {
         let (c1, pack1) = make_single_file_commit("a.txt", b"v1", "c1");
-        let offload = StubOffload::new(c1);
+        let offload = StubCompactionOffload::new(c1);
         let offload_clone = Arc::clone(&offload);
         let h_off = Harness::with_config(move |cfg| {
             cfg.compute_offload = Some(offload_clone);
@@ -1728,7 +1648,7 @@ fn streaming_receive_pack_enforces_auth_reserved_refs_cas_and_atomic_rollback() 
     block_on(async {
         let (c1, pack1) = make_single_file_commit("a.txt", b"v1", "c1");
         let (c2, _pack2) = make_single_file_commit("b.txt", b"v2", "c2");
-        let offload = StubOffload::new(c1);
+        let offload = StubCompactionOffload::new(c1);
         let h_off = Harness::with_config(move |cfg| {
             cfg.compute_offload = Some(offload);
             cfg.compute_offload_threshold_bytes = 1;
@@ -2159,65 +2079,6 @@ fn stateless_compute_compact_reads_snapshot_and_returns_plan() {
     });
 }
 
-struct CountingObjectStore {
-    inner: Arc<MemObjects>,
-    heads: AtomicUsize,
-}
-
-impl CountingObjectStore {
-    fn new(inner: Arc<MemObjects>) -> Arc<Self> {
-        Arc::new(Self {
-            inner,
-            heads: AtomicUsize::new(0),
-        })
-    }
-
-    fn head_count(&self) -> usize {
-        self.heads.load(Ordering::SeqCst)
-    }
-
-    fn reset_heads(&self) {
-        self.heads.store(0, Ordering::SeqCst);
-    }
-}
-
-#[portable_async_trait]
-impl ObjectStore for CountingObjectStore {
-    async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, PortError> {
-        self.heads.fetch_add(1, Ordering::SeqCst);
-        self.inner.head(key).await
-    }
-
-    async fn get(&self, key: &str) -> Result<Option<Bytes>, PortError> {
-        self.inner.get(key).await
-    }
-
-    async fn get_range(&self, key: &str, range: Range<u64>) -> Result<Bytes, PortError> {
-        self.inner.get_range(key, range).await
-    }
-
-    async fn put(&self, key: &str, body: Bytes, opts: PutOptions) -> Result<(), PortError> {
-        self.inner.put(key, body, opts).await
-    }
-
-    async fn delete_batch(&self, keys: &[String]) -> Result<(), PortError> {
-        self.inner.delete_batch(keys).await
-    }
-
-    async fn list(
-        &self,
-        prefix: &str,
-        cursor: Option<&str>,
-        limit: u32,
-    ) -> Result<ListPage, PortError> {
-        self.inner.list(prefix, cursor, limit).await
-    }
-
-    async fn presign(&self, req: PresignRequest) -> Result<Option<PresignedUrl>, PortError> {
-        self.inner.presign(req).await
-    }
-}
-
 #[test]
 fn git_lfs_presigned_upload_binds_sigv4_constraints_verify_action_and_batch_quota() {
     block_on(async {
@@ -2370,7 +2231,7 @@ fn git_lfs_presigned_upload_binds_sigv4_constraints_verify_action_and_batch_quot
 fn git_lfs_verify_auth_validation_quota_commit_and_idempotency() {
     block_on(async {
         let raw_objects = Arc::new(MemObjects::new());
-        let counting = CountingObjectStore::new(Arc::clone(&raw_objects));
+        let counting = SpyObjectStore::new(Arc::clone(&raw_objects));
         let h = Harness::with_object_store_and_config(
             Arc::clone(&raw_objects),
             Arc::clone(&counting) as Arc<dyn ObjectStore>,
@@ -2659,7 +2520,7 @@ fn git_lfs_authoritative_index_zero_head_downloads_and_blocks_unverified() {
                 headers: Vec::new(),
             }))
         }));
-        let counting = CountingObjectStore::new(Arc::clone(&raw_objects));
+        let counting = SpyObjectStore::new(Arc::clone(&raw_objects));
         let h = Harness::with_object_store_and_config(
             Arc::clone(&raw_objects),
             Arc::clone(&counting) as Arc<dyn ObjectStore>,
@@ -2775,7 +2636,7 @@ fn git_lfs_batch_upload_reconciles_interrupted_presigned_upload() {
                 headers: Vec::new(),
             }))
         }));
-        let counting = CountingObjectStore::new(Arc::clone(&raw_objects));
+        let counting = SpyObjectStore::new(Arc::clone(&raw_objects));
         let h = Harness::with_object_store_and_config(
             Arc::clone(&raw_objects),
             Arc::clone(&counting) as Arc<dyn ObjectStore>,
@@ -3805,7 +3666,7 @@ fn git_lfs_sweep_outcomes_report_exact_next_due_at_and_truncation() {
 fn run_compaction_stateless_offload_stamps_control_plane_retiring_at() {
     block_on(async {
         let (c1, pack1) = make_single_file_commit("a.txt", b"v1", "c1");
-        let offload = StubOffload::new(c1);
+        let offload = StubCompactionOffload::new(c1);
         let offload_clone = Arc::clone(&offload);
         let grace_secs = 4321i64;
         let h = Harness::with_config(move |cfg| {
@@ -3869,7 +3730,7 @@ fn large_repo_upload_pack_and_archive_return_compute_stream_and_execute_stateles
 
         // 1. Small repo stays on the fast local path (CoreBody::Bytes) even
         //    when compute_offload is configured.
-        let offload_small = StubOffload::new(c2);
+        let offload_small = StubCompactionOffload::new(c2);
         let h_small = Harness::with_config(move |cfg| {
             cfg.compute_offload = Some(offload_small);
             cfg.compute_offload_threshold_bytes = 8 * 1024 * 1024;
@@ -3921,7 +3782,7 @@ fn large_repo_upload_pack_and_archive_return_compute_stream_and_execute_stateles
         // 2. Repo exceeding threshold returns CoreBody::ComputeStream for
         //    git-upload-pack fetch, XRPC getArchive, and git-upload-archive,
         //    while keeping v2 ls-refs local!
-        let offload_big = StubOffload::new(c2);
+        let offload_big = StubCompactionOffload::new(c2);
         let h_big = Harness::with_config(move |cfg| {
             cfg.compute_offload = Some(offload_big);
             cfg.compute_offload_threshold_bytes = 1;
@@ -4254,7 +4115,7 @@ fn clean_pack_upload_pack_passthrough_streams_v2_and_v1_with_exact_parity_and_fa
         // Configure compute offload with a 1-byte threshold so any
         // non-passthrough full fetch would immediately offload
         // (CoreBody::ComputeStream) and stage a snapshot.
-        let offload = StubOffload::new(c2);
+        let offload = StubCompactionOffload::new(c2);
         let offload_for_cfg = Arc::clone(&offload);
         let h = Harness::with_config(move |cfg| {
             cfg.compute_offload = Some(offload_for_cfg);
@@ -4790,32 +4651,281 @@ fn clean_pack_upload_pack_passthrough_streams_v2_and_v1_with_exact_parity_and_fa
             ],
             "stream error must stop immediately with NO trailing 0000 flush"
         );
+    });
+}
 
-        for spec in [
-            GitPackStreamSpec {
-                key: "packs/did:plc:x/p1.pack".into(),
-                framing: GitPackStreamFraming::V2Fetch {
-                    sideband_all: false,
-                },
-            },
-            GitPackStreamSpec {
-                key: "packs/did:plc:x/p2.pack".into(),
-                framing: GitPackStreamFraming::V2Fetch { sideband_all: true },
-            },
-            GitPackStreamSpec {
-                key: "packs/did:plc:x/p3.pack".into(),
-                framing: GitPackStreamFraming::V1 { sideband_64k: true },
-            },
-            GitPackStreamSpec {
-                key: "packs/did:plc:x/p4.pack".into(),
-                framing: GitPackStreamFraming::V1 {
-                    sideband_64k: false,
-                },
-            },
-        ] {
-            let encoded = serde_json::to_string(&spec).unwrap();
-            let decoded: GitPackStreamSpec = serde_json::from_str(&encoded).unwrap();
-            assert_eq!(decoded, spec);
+#[test]
+fn private_repo_existence_oracle_closed_on_malformed_info_refs_and_lfs_batch() {
+    block_on(async {
+        let h = Harness::new();
+        let priv_did = h.create_repo("oracle-secret", true, "orc-cr").await;
+        let missing_did = "did:plc:missing00000000000000000";
+
+        let bob_git_tok = h.jwt(
+            &h.bob_signer,
+            &h.bob,
+            &priv_did,
+            "org.tangled.git.uploadPack",
+            "orc-git-bob",
+        );
+        let bob_missing_tok = h.jwt(
+            &h.bob_signer,
+            &h.bob,
+            missing_did,
+            "org.tangled.git.uploadPack",
+            "orc-git-miss",
+        );
+
+        // Missing `?service=` and invalid `?service=` must return identical
+        // 400 InvalidRequest for both missing and existing private repos,
+        // whether anonymous or authenticated as an outsider.
+        for query in [None, Some("service=git-bogus-pack")] {
+            for (did, tok) in [
+                (priv_did.as_str(), None),
+                (missing_did, None),
+                (priv_did.as_str(), Some(bob_git_tok.as_str())),
+                (missing_did, Some(bob_missing_tok.as_str())),
+            ] {
+                let mut req = CoreRequest::get(format!("/{did}/info/refs"));
+                if let Some(q) = query {
+                    req = req.with_query(q);
+                }
+                if let Some(t) = tok {
+                    req = req.with_header(header::AUTHORIZATION, &format!("Bearer {t}"));
+                }
+                let resp = h.service.handle_http(req).await;
+                assert_eq!(
+                    resp.status,
+                    StatusCode::BAD_REQUEST,
+                    "did={did} query={query:?} authed={}",
+                    tok.is_some()
+                );
+            }
         }
+
+        // Malformed LFS batch JSON (`{}`) must return identical 422
+        // InvalidBatch for both missing and existing private repos.
+        for (did, tok) in [
+            (priv_did.as_str(), None),
+            (missing_did, None),
+            (priv_did.as_str(), Some(bob_git_tok.as_str())),
+            (missing_did, Some(bob_missing_tok.as_str())),
+        ] {
+            let mut req =
+                CoreRequest::post(format!("/{did}/info/lfs/objects/batch"), b"{}".as_slice());
+            if let Some(t) = tok {
+                req = req.with_header(header::AUTHORIZATION, &format!("Bearer {t}"));
+            }
+            let resp = h.service.handle_http(req).await;
+            assert_eq!(
+                resp.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "LFS batch oracle did={did} authed={}",
+                tok.is_some()
+            );
+        }
+    });
+}
+
+#[test]
+fn atomic_receive_pack_rejects_empty_ref_transition_on_both_local_and_offloaded_paths() {
+    block_on(async {
+        let h = Harness::new();
+        let repo_did_str = h.create_repo("atomic-empty-trans", false, "aet-cr").await;
+        let repo_did = RepoDid::new(&repo_did_str).unwrap();
+        let (c1, pack) = make_single_file_commit("a.txt", b"hello\n", "init");
+        let null = Oid::null(ObjectFormat::Sha1);
+
+        let mut body = Vec::new();
+        write_str(
+            &mut body,
+            &format!("{null} {c1} refs/heads/ok-branch\0atomic report-status\n"),
+        )
+        .unwrap();
+        write_str(
+            &mut body,
+            &format!("{null} {null} refs/heads/empty-trans\n"),
+        )
+        .unwrap();
+        write_flush(&mut body);
+        body.extend_from_slice(&pack);
+
+        // 1. Local receive-pack rejects entire atomic push.
+        let tok_local = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            &repo_did_str,
+            "org.tangled.git.receivePack",
+            "aet-local",
+        );
+        let local_resp = h
+            .service
+            .handle_http(
+                CoreRequest::post(format!("/{repo_did_str}/git-receive-pack"), body.clone())
+                    .with_header(header::AUTHORIZATION, &format!("Bearer {tok_local}")),
+            )
+            .await;
+        assert_eq!(local_resp.status, StatusCode::OK);
+        let local_text = String::from_utf8_lossy(body_bytes(&local_resp));
+        assert!(local_text.contains("ng refs/heads/ok-branch atomic push failed"));
+        assert!(local_text.contains("ng refs/heads/empty-trans empty ref transition"));
+        assert!(h.meta.list_refs(&repo_did).await.unwrap().refs.is_empty());
+
+        // 2. Offloaded receive-pack matches local atomic rejection.
+        let snap_key = compute::stage_git_snapshot(&h.service, &repo_did, false)
+            .await
+            .unwrap();
+        let offloaded = compute::execute_receive_pack(
+            &h.compute_context(),
+            repo_did.clone(),
+            ObjectFormat::Sha1,
+            &snap_key,
+            Bytes::from(body),
+        )
+        .await
+        .unwrap();
+        let tok_off = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            &repo_did_str,
+            "org.tangled.git.receivePack",
+            "aet-off",
+        );
+        let off_resp = transfer::commit_streaming_receive_pack(
+            &h.service,
+            CoreRequest::post(format!("/{repo_did_str}/git-receive-pack"), Vec::new())
+                .with_header(header::AUTHORIZATION, &format!("Bearer {tok_off}")),
+            offloaded,
+        )
+        .await;
+        assert_eq!(off_resp.status, StatusCode::OK);
+        let off_text = String::from_utf8_lossy(body_bytes(&off_resp));
+        assert!(off_text.contains("ng refs/heads/ok-branch atomic push failed"));
+        assert!(off_text.contains("ng refs/heads/empty-trans empty ref transition"));
+        assert!(h.meta.list_refs(&repo_did).await.unwrap().refs.is_empty());
+    });
+}
+
+#[test]
+fn sweep_unreferenced_lfs_deletes_meta_rows_before_object_store_blobs() {
+    block_on(async {
+        let now_secs = 1_780_309_900i64;
+        let clock = Arc::new(ManualClock::new((now_secs as u64) * 1_000_000));
+        let raw_objects = Arc::new(MemObjects::new());
+        let spy_objects = SpyObjectStore::new(Arc::clone(&raw_objects));
+        let inner_meta = Arc::new(
+            MemMeta::with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+                .with_objects(Arc::clone(&spy_objects) as Arc<dyn ObjectStore>),
+        );
+        let spy_meta = FaultMetaStore::new(Arc::clone(&inner_meta));
+        let registry = Arc::new(MemRegistry::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
+
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        {
+            let order = Arc::clone(&order);
+            spy_meta.set_on_delete_lfs_objects(move |_, _| {
+                order.lock().unwrap().push("meta");
+            });
+        }
+        {
+            let order = Arc::clone(&order);
+            spy_objects.set_on_delete_batch(move |_| {
+                order.lock().unwrap().push("objects");
+            });
+        }
+
+        let h = Harness::with_custom_stores(
+            CustomStores {
+                clock,
+                now_secs,
+                objects: Arc::clone(&raw_objects),
+                object_store: Arc::clone(&spy_objects) as Arc<dyn ObjectStore>,
+                meta: Arc::clone(&inner_meta),
+                meta_store: Arc::clone(&spy_meta) as Arc<dyn RepoMetaStore>,
+                registry,
+            },
+            |_| {},
+        );
+        let repo_did_str = h.create_repo("lfs-del-order", false, "ldo-cr").await;
+        let repo_did = RepoDid::new(&repo_did_str).unwrap();
+
+        let payload = b"orphan-lfs-payload";
+        let digest = Sha256Digest::hash(payload);
+        let tok = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            &repo_did_str,
+            "org.tangled.git.receivePack",
+            "ldo-put",
+        );
+        let put = h
+            .service
+            .handle_http(
+                CoreRequest::put(
+                    format!("/{repo_did_str}/info/lfs/objects/{}", digest.to_hex()),
+                    payload.as_slice(),
+                )
+                .with_header(header::AUTHORIZATION, &format!("Bearer {tok}"))
+                .with_header(header::CONTENT_LENGTH, &payload.len().to_string()),
+            )
+            .await;
+        assert_eq!(put.status, StatusCode::OK);
+
+        h.clock.advance_secs((lfs::LFS_GC_GRACE_SECS + 1) as u64);
+        let outcome = domain_lfs::sweep_unreferenced_lfs(&h.service, &repo_did)
+            .await
+            .unwrap();
+        assert_eq!(outcome.deleted, 1);
+        assert_eq!(*order.lock().unwrap(), vec!["meta", "objects"]);
+    });
+}
+
+#[test]
+fn local_upload_pack_with_compute_offload_runs_find_common_haves_only_once() {
+    block_on(async {
+        let (c1, pack) = make_single_file_commit("file.txt", b"hello\n", "init");
+        let offload = StubCompactionOffload::new(c1);
+        let (h, fault_meta) = Harness::with_fault_meta(|cfg| {
+            cfg.compute_offload = Some(offload);
+            // Large threshold so this tiny repo stays on the local path.
+            cfg.compute_offload_threshold_bytes = 64 * 1024 * 1024;
+        });
+        let repo_did_str = h.create_repo("single-have-lookup", false, "shl-cr").await;
+        assert_eq!(
+            h.push_pack(
+                &repo_did_str,
+                Oid::null(ObjectFormat::Sha1),
+                c1,
+                "refs/heads/main",
+                &pack,
+                "shl-push",
+            )
+            .await
+            .status,
+            StatusCode::OK
+        );
+
+        let unknown_have = Oid::from_hex(&"4".repeat(40)).unwrap();
+        let mut fetch_body = Vec::new();
+        write_str(&mut fetch_body, "command=fetch\n").unwrap();
+        write_delim(&mut fetch_body);
+        write_str(&mut fetch_body, &format!("want {c1}\n")).unwrap();
+        write_str(&mut fetch_body, &format!("have {unknown_have}\n")).unwrap();
+        write_flush(&mut fetch_body);
+
+        fault_meta.reset_lookup_objects_calls();
+        let resp = h
+            .service
+            .handle_http(CoreRequest::post(
+                format!("/{repo_did_str}/git-upload-pack"),
+                fetch_body,
+            ))
+            .await;
+        assert_eq!(resp.status, StatusCode::OK);
+        assert_eq!(
+            fault_meta.lookup_objects_calls(),
+            1,
+            "local upload-pack must not run find_common_haves twice when compute_offload is set"
+        );
     });
 }

@@ -1,5 +1,4 @@
 use std::fmt;
-use std::str::FromStr;
 
 use chrono::{DateTime, FixedOffset, SecondsFormat};
 use serde::{Deserialize, Serialize};
@@ -177,36 +176,38 @@ fn is_ported_did_web(value: &str) -> bool {
 
 macro_rules! impl_string_wire_traits {
     ($name:ident) => {
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        impl ::core::fmt::Display for $name {
+            fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
                 f.pad(self.as_str())
             }
         }
 
-        impl AsRef<str> for $name {
+        impl ::core::convert::AsRef<str> for $name {
             fn as_ref(&self) -> &str {
                 self.as_str()
             }
         }
 
-        impl FromStr for $name {
-            type Err = ParseError;
+        impl ::core::str::FromStr for $name {
+            type Err = $crate::error::ParseError;
 
             fn from_str(s: &str) -> Result<Self, Self::Err> {
                 Self::new(s)
             }
         }
 
-        impl Serialize for $name {
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        impl ::serde::Serialize for $name {
+            fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
                 serializer.serialize_str(self.as_str())
             }
         }
 
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        impl<'de> ::serde::Deserialize<'de> for $name {
+            fn deserialize<D: ::serde::Deserializer<'de>>(
+                deserializer: D,
+            ) -> Result<Self, D::Error> {
                 let raw = String::deserialize(deserializer)?;
-                Self::new(raw).map_err(serde::de::Error::custom)
+                Self::new(raw).map_err(::serde::de::Error::custom)
             }
         }
     };
@@ -214,23 +215,23 @@ macro_rules! impl_string_wire_traits {
 
 macro_rules! validated_id {
     ($name:ident, $label:literal, check $f:expr) => {
-        validated_id!(@define $name, $label, |raw: String| {
+        $crate::ids::validated_id!(@define $name, $label, |raw: String| {
             if ($f)(&raw) { Ok(raw) } else { Err(raw) }
         });
     };
     ($name:ident, $label:literal, transform $f:expr) => {
-        validated_id!(@define $name, $label, |raw: String| ($f)(&raw).ok_or(raw));
+        $crate::ids::validated_id!(@define $name, $label, |raw: String| ($f)(&raw).ok_or(raw));
     };
     (@define $name:ident, $label:literal, $validate:expr) => {
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(String);
 
         impl $name {
-            pub fn new(value: impl Into<String>) -> Result<Self, ParseError> {
+            pub fn new(value: impl Into<String>) -> Result<Self, $crate::error::ParseError> {
                 let raw = value.into();
                 ($validate)(raw)
                     .map(Self)
-                    .map_err(|bad| ParseError::invalid($label, bad))
+                    .map_err(|bad| $crate::error::ParseError::invalid($label, bad))
             }
 
             pub fn as_str(&self) -> &str {
@@ -242,9 +243,12 @@ macro_rules! validated_id {
             }
         }
 
-        impl_string_wire_traits!($name);
+        $crate::ids::impl_string_wire_traits!($name);
     };
 }
+
+pub(crate) use impl_string_wire_traits;
+pub(crate) use validated_id;
 
 validated_id!(RepoDid, "repo DID", transform validate_did);
 validated_id!(AccountDid, "account DID", transform validate_did);

@@ -15,7 +15,29 @@ use prusik_types::{AccountDid, WireError};
 
 use crate::KnotService;
 use crate::access::transfer::{self, ResolvedGitTarget, TransferAuth, TransferAuthError};
+use crate::domain::lfs as domain_lfs;
 use crate::http_types::{CoreRequest, CoreResponse, CoreResult, decode_path_segment};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GitInfoRefsService {
+    UploadPack,
+    ReceivePack,
+}
+
+fn parse_info_refs_service(req: &CoreRequest) -> CoreResult<GitInfoRefsService> {
+    let Some(service) = req.query_param("service") else {
+        return Err(WireError::invalid_request(
+            "missing service query parameter",
+        ));
+    };
+    match service.as_str() {
+        "git-upload-pack" => Ok(GitInfoRefsService::UploadPack),
+        "git-receive-pack" => Ok(GitInfoRefsService::ReceivePack),
+        _ => Err(WireError::invalid_request(format!(
+            "unsupported git service: {service}"
+        ))),
+    }
+}
 
 /// Transfer protocol surface mapping domain [`TransferAuthError`] values onto
 /// Git Smart HTTP or Git LFS HTTP error responses.
@@ -272,6 +294,24 @@ pub(crate) async fn dispatch(
         return CoreResponse::empty(StatusCode::METHOD_NOT_ALLOWED);
     }
 
+    // Validate request syntax that would otherwise run before authorization so
+    // malformed `?service=` queries or LFS batch bodies cannot distinguish
+    // missing repositories from existing private repositories.
+    let info_refs_service = match &route {
+        GitLfsRoute::InfoRefs { .. } => match parse_info_refs_service(req) {
+            Ok(service) => Some(service),
+            Err(err) => return CoreResponse::wire_error(&err),
+        },
+        _ => None,
+    };
+    let lfs_batch_req = match &route {
+        GitLfsRoute::LfsBatch { .. } => match domain_lfs::parse_batch_request(&req.body) {
+            Ok(batch_req) => Some(batch_req),
+            Err(err) => return CoreResponse::lfs_error(&err),
+        },
+        _ => None,
+    };
+
     let has_caller_auth = match auth {
         TransferAuth::Http => req.has_authorization(),
         TransferAuth::InProcessSsh(actor) => actor.is_some(),
@@ -300,7 +340,14 @@ pub(crate) async fn dispatch(
     };
 
     match route {
-        GitLfsRoute::InfoRefs { .. } => git::handle_git_info_refs(svc, req, target, auth).await,
+        GitLfsRoute::InfoRefs { .. } => {
+            let Some(service) = info_refs_service else {
+                return CoreResponse::wire_error(&WireError::internal(
+                    "missing parsed git info/refs service",
+                ));
+            };
+            git::handle_git_info_refs(svc, req, target, service, auth).await
+        }
         GitLfsRoute::UploadPack { .. } => git::handle_git_upload_pack(svc, req, target, auth).await,
         GitLfsRoute::ReceivePack { .. } => {
             git::handle_git_receive_pack(svc, req, target, auth).await
@@ -308,7 +355,14 @@ pub(crate) async fn dispatch(
         GitLfsRoute::UploadArchive { .. } => {
             git::handle_git_upload_archive(svc, req, target, auth).await
         }
-        GitLfsRoute::LfsBatch { .. } => lfs::handle_lfs_batch(svc, req, target, auth).await,
+        GitLfsRoute::LfsBatch { .. } => {
+            let Some(batch_req) = lfs_batch_req else {
+                return CoreResponse::wire_error(&WireError::internal(
+                    "missing parsed LFS batch request",
+                ));
+            };
+            lfs::handle_lfs_batch(svc, req, target, batch_req, auth).await
+        }
         GitLfsRoute::LfsVerify { .. } => lfs::handle_lfs_verify(svc, req, target, auth).await,
         GitLfsRoute::LfsObject { oid, .. } => {
             lfs::handle_lfs_object(svc, req, target, &oid, auth).await

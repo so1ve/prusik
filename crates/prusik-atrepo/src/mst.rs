@@ -13,8 +13,10 @@ use crate::{AtrepoError, encode, link, map};
 /// pathologically deep.
 const MAX_MST_DEPTH: usize = 64;
 
-/// Maximum decoded MST key byte length.
-const MAX_MST_KEY_BYTES: usize = 1024;
+/// Structural decoding ceiling for MST keys when reading arbitrary CAR/MST
+/// blocks (intentionally larger than [`prusik_types::MST_KEY_MAX_BYTES`] =
+/// 256, which caps locally constructed record addresses).
+const DECODE_MST_KEY_MAX_BYTES: usize = 1024;
 
 /// Built ATProto Merkle Search Tree (MST) containing its root CID and all node
 /// blocks.
@@ -226,9 +228,9 @@ fn decode_mst_node(bytes: &[u8]) -> Result<DecodedNode, AtrepoError> {
             .p
             .checked_add(entry.k.len())
             .ok_or_else(|| AtrepoError::Record("MST key length overflow".into()))?;
-        if full_len > MAX_MST_KEY_BYTES {
+        if full_len > DECODE_MST_KEY_MAX_BYTES {
             return Err(AtrepoError::Record(format!(
-                "MST key length {full_len} exceeds limit of {MAX_MST_KEY_BYTES} bytes"
+                "MST key length {full_len} exceeds limit of {DECODE_MST_KEY_MAX_BYTES} bytes"
             )));
         }
         let mut full_key = Vec::with_capacity(full_len);

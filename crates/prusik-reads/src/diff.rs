@@ -13,7 +13,7 @@ use crate::wire::{
     ByteChangesOut, DiffHunkOut, DiffOut, DiffSrcOut, DiffStatOut, FileDiffOut, GetDiffParams,
     LinePairOut,
 };
-use crate::{GitReadEngine, dedup_oids};
+use crate::{GitReadEngine, TreeCache, dedup_oids};
 
 const UNIFIED_CONTEXT_LINES: u32 = 3;
 const DIFF_BATCH_FILES: usize = 32;
@@ -762,7 +762,7 @@ impl GitReadEngine {
     ) -> Result<Vec<FilePatch>, ReadsError> {
         let filters = normalize_filters(paths);
         let changed = self
-            .collect_tree_changes(old_tree, Some(new_tree), format, &filters)
+            .collect_tree_changes(old_tree, Some(new_tree), &filters)
             .await?;
         let null = format.null_oid();
         let cap = self.budgets.max_diff_blob_bytes;
@@ -893,64 +893,25 @@ impl GitReadEngine {
     async fn load_tree_or_empty(
         &self,
         oid: Option<Oid>,
-        format: ObjectFormat,
-        cache: &mut HashMap<Oid, Tree>,
+        cache: &TreeCache,
     ) -> Result<Tree, ReadsError> {
-        let Some(oid) = oid else {
-            return Ok(Tree {
+        match oid {
+            Some(oid) => cache.get_or_load_cloned(self, oid).await,
+            None => Ok(Tree {
                 entries: Vec::new(),
-            });
-        };
-        if oid == format.empty_tree() {
-            return Ok(Tree {
-                entries: Vec::new(),
-            });
+            }),
         }
-        if let Some(tree) = cache.get(&oid) {
-            return Ok(tree.clone());
-        }
-
-        self.load_tree(oid).await
-    }
-
-    async fn preload_trees(
-        &self,
-        oids: &[Oid],
-        format: ObjectFormat,
-        cache: &mut HashMap<Oid, Tree>,
-        max_cache: usize,
-    ) -> Result<(), ReadsError> {
-        let missing: Vec<Oid> = dedup_oids(
-            &oids
-                .iter()
-                .copied()
-                .filter(|&oid| oid != format.empty_tree() && !cache.contains_key(&oid))
-                .collect::<Vec<_>>(),
-        );
-        if missing.is_empty() {
-            return Ok(());
-        }
-        let loaded = self.load_trees_batch(&missing).await?;
-        if cache.len().saturating_add(loaded.len()) > max_cache {
-            cache.clear();
-        }
-        cache.extend(loaded);
-
-        Ok(())
     }
 
     async fn collect_tree_changes(
         &self,
         old_root: Option<Oid>,
         new_root: Option<Oid>,
-        format: ObjectFormat,
         filters: &[String],
     ) -> Result<Vec<ChangedFile>, ReadsError> {
-        let max_cache = self.budgets.max_object_cache_entries.max(64);
-        let mut tree_cache: HashMap<Oid, Tree> = HashMap::new();
+        let mut tree_cache = TreeCache::new(self.budgets.max_object_cache_entries);
         let initial_oids: Vec<Oid> = [old_root, new_root].into_iter().flatten().collect();
-        self.preload_trees(&initial_oids, format, &mut tree_cache, max_cache)
-            .await?;
+        tree_cache.preload(self, &initial_oids, None).await?;
 
         let mut stack = vec![DiffWorkItem::Subtree {
             prefix: String::new(),
@@ -981,17 +942,12 @@ impl GitReadEngine {
                 continue;
             }
 
-            let old = self
-                .load_tree_or_empty(old_tree, format, &mut tree_cache)
-                .await?;
-            let new = self
-                .load_tree_or_empty(new_tree, format, &mut tree_cache)
-                .await?;
+            let old = self.load_tree_or_empty(old_tree, &tree_cache).await?;
+            let new = self.load_tree_or_empty(new_tree, &tree_cache).await?;
             let batch = diff_tree_pair(&prefix, &old, &new, depth, filters);
 
             if !batch.child_trees.is_empty() {
-                self.preload_trees(&batch.child_trees, format, &mut tree_cache, max_cache)
-                    .await?;
+                tree_cache.preload(self, &batch.child_trees, None).await?;
             }
             stack.extend(batch.items.into_iter().rev());
         }

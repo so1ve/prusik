@@ -137,6 +137,108 @@ pub(crate) fn dedup_oids(oids: &[Oid]) -> Vec<Oid> {
     unique
 }
 
+/// Bounded clear-on-overflow cache of parsed Git trees shared across archive,
+/// diff, and history walkers.
+#[derive(Default)]
+pub(crate) struct TreeCache {
+    entries: HashMap<Oid, Tree>,
+    max_entries: usize,
+}
+
+impl TreeCache {
+    pub(crate) fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_entries: max_entries.max(64),
+        }
+    }
+
+    pub(crate) fn contains(&self, oid: &Oid) -> bool {
+        self.entries.contains_key(oid)
+    }
+
+    pub(crate) fn get(&self, oid: &Oid) -> Option<&Tree> {
+        self.entries.get(oid)
+    }
+
+    pub(crate) fn insert_batch(&mut self, loaded: Vec<(Oid, Tree)>) {
+        if loaded.is_empty() {
+            return;
+        }
+        if self.entries.len().saturating_add(loaded.len()) > self.max_entries {
+            self.entries.clear();
+        }
+        self.entries.extend(loaded);
+    }
+
+    /// Batch-loads any uncached tree OIDs into the cache (in chunks of
+    /// `batch_size` when provided).
+    pub(crate) async fn preload(
+        &mut self,
+        engine: &GitReadEngine,
+        oids: &[Oid],
+        batch_size: Option<usize>,
+    ) -> Result<(), ReadsError> {
+        let missing: Vec<Oid> = dedup_oids(
+            &oids
+                .iter()
+                .copied()
+                .filter(|oid| !self.entries.contains_key(oid))
+                .collect::<Vec<_>>(),
+        );
+        if missing.is_empty() {
+            return Ok(());
+        }
+        match batch_size {
+            Some(size) => {
+                for chunk in missing.chunks(size) {
+                    let loaded = engine.load_trees_batch(chunk).await?;
+                    self.insert_batch(loaded);
+                }
+            }
+            None => {
+                let loaded = engine.load_trees_batch(&missing).await?;
+                self.insert_batch(loaded);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Returns a cloned cached tree or loads it (short-circuiting empty trees).
+    pub(crate) async fn get_or_load_cloned(
+        &self,
+        engine: &GitReadEngine,
+        oid: Oid,
+    ) -> Result<Tree, ReadsError> {
+        if oid == oid.format().empty_tree() {
+            return Ok(Tree {
+                entries: Vec::new(),
+            });
+        }
+        if let Some(tree) = self.entries.get(&oid) {
+            return Ok(tree.clone());
+        }
+
+        engine.load_tree(oid).await
+    }
+
+    /// Ensures `oid` is present in the cache and returns a reference to it.
+    pub(crate) async fn load(
+        &mut self,
+        engine: &GitReadEngine,
+        oid: Oid,
+    ) -> Result<&Tree, ReadsError> {
+        if !self.entries.contains_key(&oid) {
+            self.preload(engine, &[oid], None).await?;
+        }
+
+        self.entries
+            .get(&oid)
+            .ok_or(ReadsError::ObjectNotFound(oid))
+    }
+}
+
 /// Async Tangled 1.0 Git read engine for a single repository.
 pub struct GitReadEngine {
     pub(crate) repo: RepoDid,

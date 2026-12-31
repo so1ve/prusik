@@ -131,10 +131,6 @@ pub struct StrongRef {
 }
 
 impl StrongRef {
-    pub fn new(address: RecordAddress, cid: RecordCid) -> Self {
-        Self { address, cid }
-    }
-
     pub(super) fn parse_in(
         raw: StrongRefIn,
         repo: &RepoDid,

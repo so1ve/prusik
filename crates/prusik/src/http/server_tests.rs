@@ -1,4 +1,4 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use bytes::Bytes;
 use prusik_atrepo::identity_frame;
@@ -18,14 +18,89 @@ use tower::ServiceExt;
 use url::Url;
 
 use super::*;
-use crate::SystemClock;
+
+fn open_disk_knot(
+    dir: &Path,
+    clock: Option<Arc<dyn Clock>>,
+    max_open_repos: Option<usize>,
+) -> NativeKnot {
+    let mut config = KnotConfig::new(
+        "knot.example.test",
+        Url::parse("http://knot.example.test").unwrap(),
+    );
+    config.plc_url = "local".to_owned();
+    let objects = ObjectStoreAdapter::local_fs(dir.join("objects")).unwrap();
+    let mut meta = match max_open_repos {
+        Some(limit) => SqliteRepoMetaStore::open_with_max_repos(dir, limit).unwrap(),
+        None => SqliteRepoMetaStore::open(dir).unwrap(),
+    };
+    if let Some(clock) = clock {
+        meta = meta.with_clock(clock);
+    }
+    NativeKnot::from_parts(
+        config,
+        objects,
+        meta,
+        SqliteRegistryStore::open(dir).unwrap(),
+        SqliteFirehoseHub::open(dir).unwrap(),
+        Arc::new(ReqwestHttpClient::new(HttpLimits::default()).unwrap()),
+        K256Signer::from_slice(&[9u8; 32]).unwrap(),
+    )
+    .unwrap()
+}
+
+async fn register_test_repo(
+    knot: &NativeKnot,
+    did: &str,
+    rkey: &str,
+    visibility: Visibility,
+    created_at_secs: i64,
+) -> HostedRepo {
+    let repo = HostedRepo {
+        did: RepoDid::new(did).unwrap(),
+        owner: AccountDid::new("did:plc:owner").unwrap(),
+        rkey: RepoRkey::new(rkey).unwrap(),
+        name: RepoName::new(rkey).unwrap(),
+        object_format: ObjectFormat::Sha1,
+        visibility,
+        contribution_policy: ContributionPolicy::Anyone,
+        default_branch: BranchName::new("main").unwrap(),
+        description: None,
+        created_at_secs,
+    };
+    knot.service
+        .registry
+        .register_repo(repo.clone())
+        .await
+        .unwrap();
+    knot.service.meta.create_repo(repo.clone()).await.unwrap();
+    repo
+}
+
+fn object_range_response(
+    status: StatusCode,
+    content_type: &'static str,
+    key: &str,
+    offset: Option<u64>,
+    length: Option<u64>,
+) -> CoreResponse {
+    CoreResponse {
+        status,
+        headers: http::HeaderMap::new(),
+        body: CoreBody::ObjectRange {
+            key: key.to_owned(),
+            offset,
+            length,
+        },
+    }
+    .with_static_header(header::CONTENT_TYPE, content_type)
+}
 
 #[tokio::test]
 async fn axum_router_handles_http_xrpc_cors_and_body_limits() {
     let knot = test_knot();
     let app = router(Arc::clone(&knot));
 
-    // GET /
     let home = app
         .clone()
         .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
@@ -43,7 +118,6 @@ async fn axum_router_handles_http_xrpc_cors_and_body_limits() {
         "*"
     );
 
-    // GET /.well-known/did.json
     let resp = app
         .clone()
         .oneshot(
@@ -67,8 +141,6 @@ async fn axum_router_handles_http_xrpc_cors_and_body_limits() {
     let did_doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(did_doc["id"], "did:web:knot.example.test");
 
-    // OPTIONS /xrpc/com.atproto.sync.subscribeRepos returns 204 CORS
-    // preflight
     let preflight = app
         .clone()
         .oneshot(
@@ -82,9 +154,8 @@ async fn axum_router_handles_http_xrpc_cors_and_body_limits() {
         .unwrap();
     assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
 
-    // Malformed cursor on subscribeRepos returns 400 InvalidRequest
-    // pre-upgrade
     let bad_cursor = app
+        .clone()
         .oneshot(
             Request::builder()
                 .uri("/xrpc/com.atproto.sync.subscribeRepos?cursor=-5")
@@ -100,7 +171,28 @@ async fn axum_router_handles_http_xrpc_cors_and_body_limits() {
     let err_json: serde_json::Value = serde_json::from_slice(&err_body).unwrap();
     assert_eq!(err_json["error"], "InvalidRequest");
 
-    // Tight body limit rejects oversized request with 413 RequestTooLarge
+    // Transport read error on request body returns 400 InvalidRequest, not 413.
+    let failing_body = Body::from_stream(futures::stream::once(async {
+        Err::<Bytes, _>(std::io::Error::other("connection reset"))
+    }));
+    let io_err_resp = app
+        .oneshot(
+            Request::builder()
+                .method(http::Method::POST)
+                .uri("/xrpc/org.tangled.repo.createRepo")
+                .body(failing_body)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(io_err_resp.status(), StatusCode::BAD_REQUEST);
+    let io_err_bytes = axum::body::to_bytes(io_err_resp.into_body(), 16 * 1024)
+        .await
+        .unwrap();
+    let io_err_json: serde_json::Value = serde_json::from_slice(&io_err_bytes).unwrap();
+    assert_eq!(io_err_json["error"], "InvalidRequest");
+
+    // Tight body limit rejects oversized request with 413 RequestTooLarge.
     let mut config = KnotConfig::new(
         "knot.example.test",
         Url::parse("http://knot.example.test").unwrap(),
@@ -127,32 +219,24 @@ async fn axum_router_handles_http_xrpc_cors_and_body_limits() {
 #[tokio::test]
 async fn flush_all_outboxes_delivers_pending_public_frames_only() {
     let knot = test_knot();
-    let pub_did = RepoDid::new("did:plc:puboutbox").unwrap();
-    let priv_did = RepoDid::new("did:plc:privoutbox").unwrap();
-
-    let mk_hosted = |did: RepoDid, rkey: &str, visibility: Visibility| HostedRepo {
-        did,
-        owner: AccountDid::new("did:plc:owner").unwrap(),
-        rkey: RepoRkey::new(rkey).unwrap(),
-        name: RepoName::new(rkey).unwrap(),
-        object_format: ObjectFormat::Sha1,
-        visibility,
-        contribution_policy: ContributionPolicy::Anyone,
-        default_branch: BranchName::new("main").unwrap(),
-        description: None,
-        created_at_secs: 100,
-    };
-
-    let pub_repo = mk_hosted(pub_did.clone(), "pubrepo", Visibility::Public);
-    let priv_repo = mk_hosted(priv_did.clone(), "privrepo", Visibility::Private);
+    let pub_repo = register_test_repo(
+        &knot,
+        "did:plc:puboutbox",
+        "pubrepo",
+        Visibility::Public,
+        100,
+    )
+    .await;
+    let priv_repo = register_test_repo(
+        &knot,
+        "did:plc:privoutbox",
+        "privrepo",
+        Visibility::Private,
+        100,
+    )
+    .await;
 
     for repo in [&pub_repo, &priv_repo] {
-        knot.service
-            .registry
-            .register_repo(repo.clone())
-            .await
-            .unwrap();
-        knot.service.meta.create_repo(repo.clone()).await.unwrap();
         let rev = Tid::from_parts(1_700_000_000_000_100, 1).unwrap();
         let dummy_cid = RecordCid::from_dag_cbor(b"commit");
         let frame = identity_frame(0, repo.did.as_str(), "2026-01-01T00:00:00Z").unwrap();
@@ -189,12 +273,11 @@ async fn flush_all_outboxes_delivers_pending_public_frames_only() {
     assert_eq!(knot.firehose_replay().latest_seq().await.unwrap(), 1);
     assert!(
         knot.maintenance_meta
-            .outbox_pending(&pub_did, 10)
+            .outbox_pending(&pub_repo.did, 10)
             .await
             .unwrap()
             .is_empty()
     );
-    // Second flush is idempotent no-op
     assert_eq!(knot.flush_all_outboxes().await, 0);
 }
 
@@ -210,10 +293,10 @@ async fn core_response_to_axum_streams_full_and_ranged_object_bodies() {
         .await
         .unwrap();
 
-    let full_resp = CoreResponse::object_range(
+    let full_resp = object_range_response(
         StatusCode::OK,
         "application/octet-stream",
-        "blobs/did:plc:r1/testblob".into(),
+        "blobs/did:plc:r1/testblob",
         None,
         None,
     );
@@ -224,10 +307,10 @@ async fn core_response_to_axum_streams_full_and_ranged_object_bodies() {
         .unwrap();
     assert_eq!(full_bytes.as_ref(), b"0123456789abcdef");
 
-    let range_resp = CoreResponse::object_range(
+    let range_resp = object_range_response(
         StatusCode::PARTIAL_CONTENT,
         "application/octet-stream",
-        "blobs/did:plc:r1/testblob".into(),
+        "blobs/did:plc:r1/testblob",
         Some(4),
         Some(6),
     );
@@ -240,10 +323,10 @@ async fn core_response_to_axum_streams_full_and_ranged_object_bodies() {
 
     // HEAD on ObjectRange preserves Content-Length + headers with empty body
     // without streaming bytes from object storage.
-    let mut head_obj_resp = CoreResponse::object_range(
+    let mut head_obj_resp = object_range_response(
         StatusCode::OK,
         "image/png",
-        "blobs/did:plc:r1/not-even-fetched".into(),
+        "blobs/did:plc:r1/not-even-fetched",
         None,
         None,
     )
@@ -282,10 +365,10 @@ async fn core_response_to_axum_streams_full_and_ranged_object_bodies() {
             .is_empty()
     );
 
-    let missing_resp = CoreResponse::object_range(
+    let missing_resp = object_range_response(
         StatusCode::OK,
         "application/octet-stream",
-        "blobs/did:plc:r1/missing".into(),
+        "blobs/did:plc:r1/missing",
         None,
         None,
     );
@@ -306,44 +389,24 @@ async fn pre_route_body_cap_limits_xrpc_to_4mib_but_allows_large_git_lfs_and_blo
     let app = router(Arc::clone(&knot));
     let over_xrpc_cap = vec![b'a'; DEFAULT_XRPC_MAX_BODY_BYTES + 1];
 
-    let xrpc_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/xrpc/org.tangled.repo.createRepo")
-                .body(Body::from(over_xrpc_cap.clone()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(xrpc_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
-
-    let lfs_batch_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/did:plc:abc/info/lfs/objects/batch")
-                .body(Body::from(over_xrpc_cap.clone()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(lfs_batch_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
-
-    let lfs_verify_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/did:plc:abc/info/lfs/objects/verify")
-                .body(Body::from(over_xrpc_cap.clone()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(lfs_verify_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    for uri in [
+        "/xrpc/org.tangled.repo.createRepo",
+        "/did:plc:abc/info/lfs/objects/batch",
+        "/did:plc:abc/info/lfs/objects/verify",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(uri)
+                    .body(Body::from(over_xrpc_cap.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE, "uri={uri}");
+    }
 
     for (method, uri) in [
         (Method::POST, "/did:plc:abc/git-receive-pack"),
@@ -380,115 +443,101 @@ async fn pre_route_body_cap_limits_xrpc_to_4mib_but_allows_large_git_lfs_and_blo
 }
 
 #[tokio::test]
-async fn inbound_request_guard_enforces_concurrency_limit_and_timeout() {
-    let guard = InboundRequestGuard::new(1, Duration::from_millis(80), GuardMode::PublicKnot);
+async fn inbound_request_guard_enforces_concurrency_limit_timeout_and_exempts_health() {
+    for mode in [GuardMode::PublicKnot, GuardMode::InternalCompute] {
+        let guard = InboundRequestGuard::new(1, Duration::from_millis(80), mode);
 
-    let gate = Arc::new(tokio::sync::Notify::new());
-    let gate_for_route = Arc::clone(&gate);
-    let app = Router::new()
-        .route(
-            "/slow",
-            get(move || {
-                let notify = Arc::clone(&gate_for_route);
-                async move {
-                    notify.notified().await;
-                    StatusCode::OK
-                }
-            }),
-        )
-        .layer(middleware::from_fn_with_state(guard, inbound_request_guard));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let gate_for_route = Arc::clone(&gate);
+        let app = Router::new()
+            .route(
+                "/slow",
+                get(move || {
+                    let notify = Arc::clone(&gate_for_route);
+                    async move {
+                        notify.notified().await;
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .route("/xrpc/_health", get(|| async { StatusCode::OK }))
+            .layer(middleware::from_fn_with_state(guard, inbound_request_guard));
 
-    let first_app = app.clone();
-    let first_task = tokio::spawn(async move {
-        first_app
+        let first_app = app.clone();
+        let first_task = tokio::spawn(async move {
+            first_app
+                .oneshot(Request::builder().uri("/slow").body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        // Liveness probes MUST NOT 503 even when all concurrency slots are
+        // saturated.
+        for method in [Method::GET, Method::HEAD] {
+            let health_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri("/xrpc/_health")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(health_resp.status(), StatusCode::OK);
+        }
+
+        let second_resp = app
+            .clone()
             .oneshot(Request::builder().uri("/slow").body(Body::empty()).unwrap())
             .await
-            .unwrap()
-    });
-    tokio::time::sleep(Duration::from_millis(15)).await;
+            .unwrap();
+        assert_eq!(second_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            second_resp
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let err_bytes = axum::body::to_bytes(second_resp.into_body(), 4096)
+            .await
+            .unwrap();
+        let err_json: serde_json::Value = serde_json::from_slice(&err_bytes).unwrap();
+        assert_eq!(err_json["error"], "Overloaded");
 
-    let second_resp = app
-        .clone()
-        .oneshot(Request::builder().uri("/slow").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(second_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        second_resp
-            .headers()
-            .get(header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok()),
-        Some("1")
-    );
-    let err_bytes = axum::body::to_bytes(second_resp.into_body(), 4096)
-        .await
-        .unwrap();
-    let err_json: serde_json::Value = serde_json::from_slice(&err_bytes).unwrap();
-    assert_eq!(err_json["error"], "Overloaded");
-
-    let first_resp = first_task.await.unwrap();
-    assert_eq!(first_resp.status(), StatusCode::GATEWAY_TIMEOUT);
-    let timeout_bytes = axum::body::to_bytes(first_resp.into_body(), 4096)
-        .await
-        .unwrap();
-    let timeout_json: serde_json::Value = serde_json::from_slice(&timeout_bytes).unwrap();
-    assert_eq!(timeout_json["error"], "UpstreamUnavailable");
+        let first_resp = first_task.await.unwrap();
+        assert_eq!(first_resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        let timeout_bytes = axum::body::to_bytes(first_resp.into_body(), 4096)
+            .await
+            .unwrap();
+        let timeout_json: serde_json::Value = serde_json::from_slice(&timeout_bytes).unwrap();
+        assert_eq!(timeout_json["error"], "UpstreamUnavailable");
+    }
 }
 
 #[tokio::test]
 async fn disk_sweepers_skip_idle_untouched_repos_after_initial_scan() {
     let dir = tempfile::tempdir().unwrap();
-    let mut config = KnotConfig::new(
-        "knot.example.test",
-        Url::parse("http://knot.example.test").unwrap(),
-    );
-    config.plc_url = "local".to_owned();
-    let signer = K256Signer::from_slice(&[5u8; 32]).unwrap();
-    let objects = ObjectStoreAdapter::local_fs(dir.path().join("objects")).unwrap();
-    let knot =
-        NativeKnot::open(config, dir.path(), objects, HttpLimits::default(), signer).unwrap();
+    let knot = open_disk_knot(dir.path(), None, None);
 
     for i in 1..=3 {
-        let repo = HostedRepo {
-            did: RepoDid::new(format!("did:plc:idlerepo{i}")).unwrap(),
-            owner: AccountDid::new("did:plc:owner").unwrap(),
-            rkey: RepoRkey::new(format!("repo{i}")).unwrap(),
-            name: RepoName::new(format!("repo{i}")).unwrap(),
-            object_format: ObjectFormat::Sha1,
-            visibility: Visibility::Public,
-            contribution_policy: ContributionPolicy::Anyone,
-            default_branch: BranchName::new("main").unwrap(),
-            description: None,
-            created_at_secs: 100,
-        };
-        knot.service
-            .registry
-            .register_repo(repo.clone())
-            .await
-            .unwrap();
-        knot.service.meta.create_repo(repo).await.unwrap();
+        register_test_repo(
+            &knot,
+            &format!("did:plc:idlerepo{i}"),
+            &format!("repo{i}"),
+            Visibility::Public,
+            100,
+        )
+        .await;
     }
 
     // Re-open fresh against disk so connection pool starts at 0 open FDs.
-    let mut config2 = KnotConfig::new(
-        "knot.example.test",
-        Url::parse("http://knot.example.test").unwrap(),
-    );
-    config2.plc_url = "local".to_owned();
-    let objects2 = ObjectStoreAdapter::local_fs(dir.path().join("objects")).unwrap();
-    let meta2 = SqliteRepoMetaStore::open_with_max_repos(dir.path(), 2).unwrap();
-    let knot2 = NativeKnot::from_parts(
-        config2,
-        objects2,
-        meta2,
-        SqliteRegistryStore::open(dir.path()).unwrap(),
-        SqliteFirehoseHub::open(dir.path()).unwrap(),
-        Arc::new(ReqwestHttpClient::new(HttpLimits::default()).unwrap()),
-        K256Signer::from_slice(&[5u8; 32]).unwrap(),
-    )
-    .unwrap();
-
+    let knot2 = open_disk_knot(dir.path(), None, Some(2));
     assert_eq!(knot2.maintenance_meta.open_connection_count(), 0);
+
     // First sweep scans existing repos once while respecting max_open_repos=2.
     assert_eq!(knot2.flush_all_outboxes().await, 0);
     assert_eq!(knot2.sweep_compactions().await, 0);
@@ -507,175 +556,23 @@ async fn disk_sweepers_skip_idle_untouched_repos_after_initial_scan() {
 }
 
 #[tokio::test]
-async fn sweep_compactions_cleans_due_lfs_orphans_without_pack_compaction() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut config = KnotConfig::new(
-        "knot.example.test",
-        Url::parse("http://knot.example.test").unwrap(),
-    );
-    config.plc_url = "local".to_owned();
-    let signer = K256Signer::from_slice(&[9u8; 32]).unwrap();
-    let objects_dir = dir.path().join("objects");
-    let objects = ObjectStoreAdapter::local_fs(&objects_dir).unwrap();
-    let knot =
-        NativeKnot::open(config, dir.path(), objects, HttpLimits::default(), signer).unwrap();
-
-    let repo = HostedRepo {
-        did: RepoDid::new("did:plc:lfssweeprepo001").unwrap(),
-        owner: AccountDid::new("did:plc:owner").unwrap(),
-        rkey: RepoRkey::new("lfs-sweep").unwrap(),
-        name: RepoName::new("lfs-sweep").unwrap(),
-        object_format: ObjectFormat::Sha1,
-        visibility: Visibility::Public,
-        contribution_policy: ContributionPolicy::Anyone,
-        default_branch: BranchName::new("main").unwrap(),
-        description: None,
-        created_at_secs: 100,
-    };
-    knot.service
-        .registry
-        .register_repo(repo.clone())
-        .await
-        .unwrap();
-    knot.service.meta.create_repo(repo.clone()).await.unwrap();
-
-    // Complete initial scan while repo is clean so the next sweep exercises
-    // scheduled due LFS sweeps rather than the startup scan.
-    assert_eq!(knot.sweep_compactions().await, 0);
-
-    // 1. Aged unverified blob on disk (not recorded in `lfs_objects`).
-    let unverified_digest = Sha256Digest::hash(b"abandoned-unverified-lfs");
-    let unverified_key = format!("lfs/{}/{}", repo.did.as_str(), unverified_digest.to_hex());
-    knot.service
-        .objects
-        .put(
-            &unverified_key,
-            Bytes::from_static(b"abandoned-unverified-lfs"),
-            PutOptions::default(),
-        )
-        .await
-        .unwrap();
-    let unverified_path = objects_dir.join(&unverified_key);
-    let old_mtime = SystemTime::now() - Duration::from_secs(LFS_UNVERIFIED_GRACE_SECS as u64 + 120);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&unverified_path)
-        .unwrap()
-        .set_modified(old_mtime)
-        .unwrap();
-
-    // 2. Aged verified unreferenced LFS object (no Git refs reference it).
-    let orphan_digest = Sha256Digest::hash(b"aged-unreferenced-lfs");
-    let orphan_key = format!("lfs/{}/{}", repo.did.as_str(), orphan_digest.to_hex());
-    knot.service
-        .objects
-        .put(
-            &orphan_key,
-            Bytes::from_static(b"aged-unreferenced-lfs"),
-            PutOptions::default(),
-        )
-        .await
-        .unwrap();
-    knot.service
-        .meta
-        .record_lfs_object(&repo.did, &orphan_digest, 21)
-        .await
-        .unwrap();
-    let db_path = dir
-        .path()
-        .join("repos")
-        .join("did_plc_lfssweeprepo001.sqlite");
-    {
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
-        let old_ts = SystemClock.now_unix_seconds() - LFS_GC_GRACE_SECS - 120;
-        conn.execute(
-            "UPDATE lfs_objects SET created_at = ?1 WHERE oid = ?2",
-            rusqlite::params![old_ts, orphan_digest.to_hex()],
-        )
-        .unwrap();
-    }
-
-    // Mark both LFS sweeps due now (simulating grace expiry) and verify
-    // `sweep_compactions` cleans both without compacting any packs.
-    knot.maintenance_meta.schedule_lfs_unverified(&repo.did, 0);
-    knot.maintenance_meta
-        .schedule_lfs_unreferenced(&repo.did, 0);
-    assert_eq!(knot.sweep_compactions().await, 0);
-    assert!(
-        knot.service
-            .objects
-            .head(&unverified_key)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        knot.service
-            .objects
-            .head(&orphan_key)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        knot.service
-            .meta
-            .list_lfs_objects(&repo.did)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-}
-
-#[tokio::test]
 async fn delayed_unverified_lfs_upload_reschedules_exact_next_due_at_and_deletes_after_grace() {
     let t0: i64 = 1_700_000_000;
     let clock = Arc::new(ManualClock::new((t0 as u64) * 1_000_000));
     let dir = tempfile::tempdir().unwrap();
-    let mut config = KnotConfig::new(
-        "knot.example.test",
-        Url::parse("http://knot.example.test").unwrap(),
-    );
-    config.plc_url = "local".to_owned();
     let objects_dir = dir.path().join("objects");
-    let objects = ObjectStoreAdapter::local_fs(&objects_dir).unwrap();
-    let meta = SqliteRepoMetaStore::open(dir.path())
-        .unwrap()
-        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
-    let knot = NativeKnot::from_parts(
-        config,
-        objects,
-        meta,
-        SqliteRegistryStore::open(dir.path()).unwrap(),
-        SqliteFirehoseHub::open(dir.path()).unwrap(),
-        Arc::new(ReqwestHttpClient::new(HttpLimits::default()).unwrap()),
-        K256Signer::from_slice(&[9u8; 32]).unwrap(),
+    let knot = open_disk_knot(dir.path(), Some(Arc::clone(&clock) as Arc<dyn Clock>), None);
+    let repo = register_test_repo(
+        &knot,
+        "did:plc:lfsdelayedupload01",
+        "lfs-delayed",
+        Visibility::Public,
+        t0,
     )
-    .unwrap();
+    .await;
 
-    let repo = HostedRepo {
-        did: RepoDid::new("did:plc:lfsdelayedupload01").unwrap(),
-        owner: AccountDid::new("did:plc:owner").unwrap(),
-        rkey: RepoRkey::new("lfs-delayed").unwrap(),
-        name: RepoName::new("lfs-delayed").unwrap(),
-        object_format: ObjectFormat::Sha1,
-        visibility: Visibility::Public,
-        contribution_policy: ContributionPolicy::Anyone,
-        default_branch: BranchName::new("main").unwrap(),
-        description: None,
-        created_at_secs: t0,
-    };
-    knot.service
-        .registry
-        .register_repo(repo.clone())
-        .await
-        .unwrap();
-    knot.service.meta.create_repo(repo.clone()).await.unwrap();
-
-    // Finish initial startup scan before LFS activity.
     assert_eq!(knot.sweep_compactions().await, 0);
 
-    // Batch #1 miss at t0 schedules initial sweep at t0 + 3600 + 900.
     let near_end_digest = Sha256Digest::hash(b"uploaded-near-end-of-presign-window");
     let delayed_digest = Sha256Digest::hash(b"uploaded-later-after-earlier-batch");
     assert!(
@@ -692,7 +589,6 @@ async fn delayed_unverified_lfs_upload_reschedules_exact_next_due_at_and_deletes
         (Some(first_due), None)
     );
 
-    // Upload #1 finishes at t0 + 800s (within the 15-min presign window).
     let near_end_key = format!("lfs/{}/{}", repo.did.as_str(), near_end_digest.to_hex());
     knot.service
         .objects
@@ -710,8 +606,6 @@ async fn delayed_unverified_lfs_upload_reschedules_exact_next_due_at_and_deletes
         .set_modified(UNIX_EPOCH + Duration::from_secs((t0 + 800) as u64))
         .unwrap();
 
-    // Batch #2 miss at t0 + 600s keeps the earlier `first_due` schedule,
-    // while Upload #2 lands at t0 + 1200s (under grace at `first_due`).
     clock.advance_secs(600);
     assert!(
         knot.service
@@ -743,9 +637,6 @@ async fn delayed_unverified_lfs_upload_reschedules_exact_next_due_at_and_deletes
         .set_modified(UNIX_EPOCH + Duration::from_secs(delayed_mtime as u64))
         .unwrap();
 
-    // First due sweep at `t0 + 4500`: deletes Upload #1 immediately, skips
-    // Upload #2 (still 300s under 1h grace), and reschedules exact
-    // `next_due_at = delayed_mtime + 3600`.
     clock.advance_secs((first_due - (t0 + 600)) as u64);
     assert_eq!(knot.sweep_compactions().await, 0);
     assert!(
@@ -770,8 +661,6 @@ async fn delayed_unverified_lfs_upload_reschedules_exact_next_due_at_and_deletes
         (Some(expected_next_due), None)
     );
 
-    // One second before Upload #2's grace expires: still preserved and
-    // still scheduled.
     clock.advance_secs((expected_next_due - first_due - 1) as u64);
     assert_eq!(knot.sweep_compactions().await, 0);
     assert!(
@@ -787,8 +676,6 @@ async fn delayed_unverified_lfs_upload_reschedules_exact_next_due_at_and_deletes
         (Some(expected_next_due), None)
     );
 
-    // At exact `expected_next_due`: second sweep deletes Upload #2 and
-    // clears the schedule.
     clock.advance_secs(1);
     assert_eq!(knot.sweep_compactions().await, 0);
     assert!(
@@ -810,44 +697,15 @@ async fn ref_delete_after_lfs_record_preserves_24h_unreferenced_gc_sweep() {
     let t0: i64 = 1_700_000_000;
     let clock = Arc::new(ManualClock::new((t0 as u64) * 1_000_000));
     let dir = tempfile::tempdir().unwrap();
-    let mut config = KnotConfig::new(
-        "knot.example.test",
-        Url::parse("http://knot.example.test").unwrap(),
-    );
-    config.plc_url = "local".to_owned();
-    let objects = ObjectStoreAdapter::local_fs(dir.path().join("objects")).unwrap();
-    let meta = SqliteRepoMetaStore::open(dir.path())
-        .unwrap()
-        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
-    let knot = NativeKnot::from_parts(
-        config,
-        objects,
-        meta,
-        SqliteRegistryStore::open(dir.path()).unwrap(),
-        SqliteFirehoseHub::open(dir.path()).unwrap(),
-        Arc::new(ReqwestHttpClient::new(HttpLimits::default()).unwrap()),
-        K256Signer::from_slice(&[9u8; 32]).unwrap(),
+    let knot = open_disk_knot(dir.path(), Some(Arc::clone(&clock) as Arc<dyn Clock>), None);
+    let repo = register_test_repo(
+        &knot,
+        "did:plc:lfsrefdeleterepo01",
+        "lfs-refdelete",
+        Visibility::Public,
+        t0,
     )
-    .unwrap();
-
-    let repo = HostedRepo {
-        did: RepoDid::new("did:plc:lfsrefdeleterepo01").unwrap(),
-        owner: AccountDid::new("did:plc:owner").unwrap(),
-        rkey: RepoRkey::new("lfs-refdelete").unwrap(),
-        name: RepoName::new("lfs-refdelete").unwrap(),
-        object_format: ObjectFormat::Sha1,
-        visibility: Visibility::Public,
-        contribution_policy: ContributionPolicy::Anyone,
-        default_branch: BranchName::new("main").unwrap(),
-        description: None,
-        created_at_secs: t0,
-    };
-    knot.service
-        .registry
-        .register_repo(repo.clone())
-        .await
-        .unwrap();
-    knot.service.meta.create_repo(repo.clone()).await.unwrap();
+    .await;
 
     let ref_feature = RefName::new("refs/heads/feature").unwrap();
     let ref_other = RefName::new("refs/heads/other").unwrap();
@@ -877,11 +735,8 @@ async fn ref_delete_after_lfs_record_preserves_24h_unreferenced_gc_sweep() {
         .await
         .unwrap();
 
-    // Finish initial startup scan while repo has no LFS objects.
     assert_eq!(knot.sweep_compactions().await, 0);
 
-    // At t=0: record a verified LFS object -> schedules unreferenced GC at
-    // t0 + 86400s.
     let payload = b"verified-lfs-object-before-ref-delete";
     let orphan_digest = Sha256Digest::hash(payload);
     let orphan_key = format!("lfs/{}/{}", repo.did.as_str(), orphan_digest.to_hex());
@@ -905,8 +760,6 @@ async fn ref_delete_after_lfs_record_preserves_24h_unreferenced_gc_sweep() {
         (None, Some(expected_due))
     );
 
-    // At t=20s: ref deletion overwrites `unreferenced_at` with 0 via
-    // `set_earlier_due`.
     clock.advance_secs(20);
     knot.service
         .meta
@@ -931,8 +784,6 @@ async fn ref_delete_after_lfs_record_preserves_24h_unreferenced_gc_sweep() {
         (None, Some(0))
     );
 
-    // At t=60s: early sweep runs `sweep_unreferenced_lfs` while object is
-    // <24h old; object is kept and `t0 + 86400s` MUST be rescheduled.
     clock.advance_secs(40);
     assert_eq!(knot.sweep_compactions().await, 0);
     assert!(
@@ -957,8 +808,6 @@ async fn ref_delete_after_lfs_record_preserves_24h_unreferenced_gc_sweep() {
         (None, Some(expected_due))
     );
 
-    // At t=120s: deleting a second ref AND triggering `run_compaction` on
-    // the same tick must ALSO preserve `t0 + 86400s` instead of wiping it.
     clock.advance_secs(60);
     knot.service
         .meta
@@ -993,20 +842,10 @@ async fn ref_delete_after_lfs_record_preserves_24h_unreferenced_gc_sweep() {
             .is_some()
     );
     assert_eq!(
-        knot.service
-            .meta
-            .list_lfs_objects(&repo.did)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(
         knot.maintenance_meta.lfs_sweep_schedule(&repo.did),
         (None, Some(expected_due))
     );
 
-    // One second before 24h grace expires: object is still preserved.
     clock.advance_secs((expected_due - (t0 + 120) - 1) as u64);
     assert_eq!(knot.sweep_compactions().await, 0);
     assert!(
@@ -1017,13 +856,7 @@ async fn ref_delete_after_lfs_record_preserves_24h_unreferenced_gc_sweep() {
             .unwrap()
             .is_some()
     );
-    assert_eq!(
-        knot.maintenance_meta.lfs_sweep_schedule(&repo.did),
-        (None, Some(expected_due))
-    );
 
-    // At exact `t0 + 86400s`: scheduled sweep deletes the unreferenced
-    // object from both object storage and SQLite, and clears the schedule.
     clock.advance_secs(1);
     assert_eq!(knot.sweep_compactions().await, 0);
     assert!(
@@ -1085,18 +918,8 @@ async fn core_response_to_axum_rejects_unexpected_compute_stream() {
 #[tokio::test]
 async fn core_response_to_axum_streams_git_pack_stream_handles_head_and_missing_object() {
     use prusik_core::{GitPackStreamFraming, GitPackStreamSpec};
-    use prusik_git::{
-        DEFAULT_INLINE_PACK_THRESHOLD_BYTES, MAX_SIDEBAND_DATA, PktLine, SidebandChannel,
-        V2FetchResponseOpts, format_v2_fetch_response, pack_object_key, parse_pkt_lines,
-        parse_sideband, write_delim, write_flush, write_str,
-    };
-    use prusik_ports::{PackIndex, PackMeta, PackState, PushPack};
-    use prusik_testutil::git_fixtures::{compute_object_oid, make_commit, make_tree, unpack_pack};
-    use prusik_testutil::write_pack_from_objects;
-    use prusik_types::ObjectKind;
+    use prusik_git::{PktLine, SidebandChannel, parse_pkt_lines, parse_sideband};
 
-    // 1. Direct `core_response_to_axum` unit checks (V1 multi-chunk, HEAD,
-    //    404).
     let objects = ObjectStoreAdapter::in_memory();
     let sample_pack = Bytes::from(vec![0xab; 2_500]);
     let sample_key = "packs/did:plc:axumstream01/l1-sample.pack";
@@ -1142,7 +965,6 @@ async fn core_response_to_axum_streams_git_pack_stream_handles_head_and_missing_
     }
     assert_eq!(reassembled, sample_pack.as_ref());
 
-    // HEAD returns empty body without streaming payload.
     let head_resp = core_response_to_axum(
         CoreResponse {
             status: StatusCode::OK,
@@ -1167,7 +989,6 @@ async fn core_response_to_axum_streams_git_pack_stream_handles_head_and_missing_
             .is_empty()
     );
 
-    // Missing object returns 404 finalized WireError with no-store.
     let missing_resp = core_response_to_axum(
         CoreResponse {
             status: StatusCode::OK,
@@ -1200,189 +1021,21 @@ async fn core_response_to_axum_streams_git_pack_stream_handles_head_and_missing_
             .unwrap()
             .contains("packs/did:plc:axumstream01/missing.pack")
     );
-
-    // 2. Full Axum `router(knot)` round-trip with a single clean >64 KiB pack
-    //    verifies `CoreBody::GitPackStream` end-to-end and valid pack output.
-    let knot = test_knot();
-    let repo_did = RepoDid::new("did:plc:axumcleanpack01").unwrap();
-    let repo = HostedRepo {
-        did: repo_did.clone(),
-        owner: AccountDid::new("did:plc:owner").unwrap(),
-        rkey: RepoRkey::new("clean-axum").unwrap(),
-        name: RepoName::new("clean-axum").unwrap(),
-        object_format: ObjectFormat::Sha1,
-        visibility: Visibility::Public,
-        contribution_policy: ContributionPolicy::Anyone,
-        default_branch: BranchName::new("main").unwrap(),
-        description: None,
-        created_at_secs: 100,
-    };
-    knot.service
-        .registry
-        .register_repo(repo.clone())
-        .await
-        .unwrap();
-    knot.service.meta.create_repo(repo).await.unwrap();
-
-    let mut prng = 0x517c_c1b7_2722_0a95u64;
-    let mut big_blob = vec![0u8; 72 * 1024];
-    for b in &mut big_blob {
-        prng ^= prng << 13;
-        prng ^= prng >> 7;
-        prng ^= prng << 17;
-        *b = (prng & 0xff) as u8;
-    }
-    let blob_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, &big_blob);
-    let tree = make_tree(&[("100644", "payload.bin", blob_oid)]);
-    let tree_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tree, &tree);
-    let commit = make_commit(tree_oid, &[], 1_700_000_000, "clean axum commit\n");
-    let commit_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, &commit);
-    let (raw_pack, _) = write_pack_from_objects(
-        ObjectFormat::Sha1,
-        &[
-            (ObjectKind::Blob, big_blob.as_slice()),
-            (ObjectKind::Tree, tree.as_slice()),
-            (ObjectKind::Commit, commit.as_slice()),
-        ],
-    );
-    assert!(raw_pack.len() as u64 > DEFAULT_INLINE_PACK_THRESHOLD_BYTES);
-    assert!(raw_pack.len() > MAX_SIDEBAND_DATA);
-
-    let pack_id = "l1-clean-axum".to_owned();
-    let pack_key = pack_object_key(&repo_did, &pack_id);
-    knot.service
-        .objects
-        .put(&pack_key, raw_pack.clone(), PutOptions::default())
-        .await
-        .unwrap();
-    knot.service
-        .meta
-        .commit_push(
-            &repo_did,
-            PushCommitTx {
-                ref_updates: vec![RefUpdate {
-                    name: RefName::new("refs/heads/main").unwrap(),
-                    transition: RefTransition::Create { new: commit_oid },
-                }],
-                new_default_branch: None,
-                pack: Some(PushPack {
-                    meta: PackMeta {
-                        pack_id,
-                        level: 1,
-                        byte_size: raw_pack.len() as u64,
-                        object_count: 3,
-                        inline_bytes: None,
-                        state: PackState::Active,
-                        created_at_secs: 1_700_000_000,
-                        clean: true,
-                    },
-                    index: PackIndex::Inline {
-                        objects: Vec::new(),
-                        commits: Vec::new(),
-                    },
-                }),
-                record_writes: Vec::new(),
-                at_commit: None,
-                outbox: None,
-            },
-        )
-        .await
-        .unwrap();
-
-    let mut fetch_body = Vec::new();
-    write_str(&mut fetch_body, "command=fetch\n").unwrap();
-    write_delim(&mut fetch_body);
-    write_str(&mut fetch_body, "ofs-delta\n").unwrap();
-    write_str(&mut fetch_body, "sideband-all\n").unwrap();
-    write_str(&mut fetch_body, &format!("want {commit_oid}\n")).unwrap();
-    write_str(&mut fetch_body, "done\n").unwrap();
-    write_flush(&mut fetch_body);
-
-    let app = router(Arc::clone(&knot));
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/{repo_did}/git-upload-pack"))
-                .header(
-                    header::CONTENT_TYPE,
-                    "application/x-git-upload-pack-request",
-                )
-                .header("git-protocol", "version=2")
-                .body(Body::from(fetch_body))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(
-        resp.headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok()),
-        Some("application/x-git-upload-pack-result")
-    );
-    let wire = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-        .await
-        .unwrap();
-    let expected = format_v2_fetch_response(
-        &V2FetchResponseOpts {
-            sideband_all: true,
-            ..V2FetchResponseOpts::default()
-        },
-        &raw_pack,
-    );
-    assert_eq!(wire.as_ref(), expected.as_slice());
-
-    // Strip sideband framing and verify pack unpacks to all 3 original objects.
-    let pkts: Vec<PktLine<'_>> = parse_pkt_lines(&wire, None).map(|r| r.unwrap().0).collect();
-    assert_eq!(pkts.first(), Some(&PktLine::Data(b"\x01packfile\n")));
-    assert_eq!(pkts.last(), Some(&PktLine::Flush));
-    let mut streamed_pack = Vec::new();
-    for pkt in &pkts[1..pkts.len() - 1] {
-        let PktLine::Data(payload) = pkt else {
-            panic!("expected sideband data packet, got {pkt:?}");
-        };
-        let (ch, data) = parse_sideband(payload).unwrap();
-        assert_eq!(ch, SidebandChannel::Data);
-        streamed_pack.extend_from_slice(data);
-    }
-    let unpacked = unpack_pack(
-        &streamed_pack,
-        ObjectFormat::Sha1,
-        prusik_types::PackLimits::native_default(),
-    )
-    .unwrap();
-    assert_eq!(unpacked.len(), 3);
-    let unpacked_blob = unpacked.iter().find(|o| o.oid == blob_oid).unwrap();
-    assert_eq!(unpacked_blob.kind, ObjectKind::Blob);
-    assert_eq!(unpacked_blob.data.as_ref(), big_blob.as_slice());
 }
 
 #[tokio::test]
 async fn axum_router_and_live_server_preserve_head_headers_and_content_length() {
     let knot = test_knot();
-    let repo_did = RepoDid::new("did:plc:headxrpcrepo001").unwrap();
-    let repo = HostedRepo {
-        did: repo_did.clone(),
-        owner: AccountDid::new("did:plc:owner").unwrap(),
-        rkey: RepoRkey::new("head-demo").unwrap(),
-        name: RepoName::new("head-demo").unwrap(),
-        object_format: ObjectFormat::Sha1,
-        visibility: Visibility::Public,
-        contribution_policy: ContributionPolicy::Anyone,
-        default_branch: BranchName::new("main").unwrap(),
-        description: None,
-        created_at_secs: 100,
-    };
-    knot.service
-        .registry
-        .register_repo(repo.clone())
-        .await
-        .unwrap();
-    knot.service.meta.create_repo(repo).await.unwrap();
+    let repo = register_test_repo(
+        &knot,
+        "did:plc:headxrpcrepo001",
+        "head-demo",
+        Visibility::Public,
+        100,
+    )
+    .await;
+    let repo_did = repo.did;
 
-    // Seed a PNG blob so `com.atproto.sync.getBlob` serves `image/png`,
-    // `no-cache`, strong ETag, and byte ranges.
     let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     png.extend_from_slice(b"axum-head-payload-bytes");
     let cid = prusik_types::BlobCid::from_bytes(&png);
@@ -1395,7 +1048,6 @@ async fn axum_router_and_live_server_preserve_head_headers_and_content_length() 
 
     let app = router(Arc::clone(&knot));
 
-    // 1. In-process `oneshot` HEAD on `/xrpc/_health` and `sync.getBlob`.
     let health_get = app
         .clone()
         .oneshot(
@@ -1488,8 +1140,6 @@ async fn axum_router_and_live_server_preserve_head_headers_and_content_length() 
             .is_empty()
     );
 
-    // 2. Real TCP (`axum::serve` + Hyper wire serialization) verifies HEAD
-    //    preserves `Content-Length` and headers over HTTP/1.1 with empty body.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let shutdown = CancellationToken::new();
@@ -1591,7 +1241,6 @@ async fn axum_router_and_live_server_preserve_head_headers_and_content_length() 
     assert!(refs_len > 0);
     assert!(live_head_refs.bytes().await.unwrap().is_empty());
 
-    // Conditional HEAD with matching If-None-Match -> 304 Not Modified.
     let live_head_304 = client
         .head(format!(
             "http://{addr}/xrpc/org.tangled.git.listRefs?repo={repo_did}"

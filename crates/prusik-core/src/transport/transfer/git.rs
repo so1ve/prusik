@@ -24,7 +24,10 @@ use prusik_reads::{ArchiveFormat, GetArchiveParams};
 use prusik_types::{AccountDid, ObjectFormat, Oid, RepoDid, WireError};
 use serde::{Deserialize, Serialize};
 
-use super::{GitLfsRoute, TransferSurface, authorize_read, authorize_write, parse_git_lfs_route};
+use super::{
+    GitInfoRefsService, GitLfsRoute, TransferSurface, authorize_read, authorize_write,
+    parse_git_lfs_route,
+};
 use crate::KnotService;
 use crate::access::transfer::{self, ResolvedGitTarget, TransferAuth};
 use crate::domain::{compute, spaces};
@@ -58,13 +61,21 @@ enum ReceivePackSource {
     },
 }
 
+/// Precondition enforcement state for [`commit_receive_pack_push`].
+enum ReceivePackPreconditions {
+    AlreadyChecked,
+    Pending {
+        had_rejected_command: bool,
+        unpack_error: Option<String>,
+    },
+}
+
 /// Validated receive-pack command state ready for precondition enforcement and
 /// atomic metadata commit.
 struct ReceivePackCommitInput {
     ref_updates: Vec<RefUpdate>,
     statuses: Vec<RefStatus>,
-    had_rejected_command: bool,
-    unpack_error: Option<String>,
+    preconditions: ReceivePackPreconditions,
     source: ReceivePackSource,
 }
 
@@ -145,7 +156,7 @@ pub fn format_git_upload_archive_response(archive_bytes: &[u8]) -> CoreResponse 
 
 // Git Smart HTTP helpers.
 
-fn make_active_pack_meta(
+fn pushed_l0_pack_meta(
     svc: &KnotService,
     pack_id: String,
     byte_size: u64,
@@ -384,13 +395,19 @@ async fn commit_receive_pack_push(
     };
 
     let resp = run_with_pack_cleanup(svc, &target.repo.did, remote_pack_cleanup, || async {
-        let statuses = check_receive_pack_preconditions(
-            caps,
-            input.statuses,
-            input.ref_updates.is_empty(),
-            input.had_rejected_command,
-            input.unpack_error.as_deref(),
-        )?;
+        let statuses = match input.preconditions {
+            ReceivePackPreconditions::AlreadyChecked => input.statuses,
+            ReceivePackPreconditions::Pending {
+                had_rejected_command,
+                unpack_error,
+            } => check_receive_pack_preconditions(
+                caps,
+                input.statuses,
+                input.ref_updates.is_empty(),
+                had_rejected_command,
+                unpack_error.as_deref(),
+            )?,
+        };
 
         let (statuses, pack) = match input.source {
             ReceivePackSource::Offloaded(summary) => {
@@ -400,7 +417,7 @@ async fn commit_receive_pack_push(
                 {
                     return Err(CoreResponse::wire_error(&err));
                 }
-                let meta = make_active_pack_meta(
+                let meta = pushed_l0_pack_meta(
                     svc,
                     summary.pack_id,
                     summary.byte_size,
@@ -486,8 +503,10 @@ async fn commit_streaming_receive_pack_inner(
         ReceivePackCommitInput {
             ref_updates: result.ref_updates,
             statuses,
-            had_rejected_command,
-            unpack_error: result.unpack_error,
+            preconditions: ReceivePackPreconditions::Pending {
+                had_rejected_command,
+                unpack_error: result.unpack_error,
+            },
             source,
         },
     )
@@ -673,17 +692,11 @@ async fn try_passthrough_upload_pack(
     Ok(Some(resp))
 }
 
-async fn maybe_offload_upload_pack(
+async fn offload_upload_pack(
     svc: &KnotService,
     repo: &HostedRepo,
     request_body: &[u8],
-) -> CoreResult<Option<CoreResponse>> {
-    if svc.config.compute_offload.is_none()
-        || !compute::repo_exceeds_local_pack_budget(svc, &repo.did).await?
-    {
-        return Ok(None);
-    }
-
+) -> CoreResult<CoreResponse> {
     let snapshot_key = compute::stage_git_snapshot(svc, &repo.did, true).await?;
     let mut resp = CoreResponse {
         status: StatusCode::OK,
@@ -697,7 +710,7 @@ async fn maybe_offload_upload_pack(
     }
     .with_static_header(header::CONTENT_TYPE, "application/x-git-upload-pack-result");
     apply_git_no_cache_headers(&mut resp.headers);
-    Ok(Some(resp))
+    Ok(resp)
 }
 
 // Git Smart HTTP handlers.
@@ -707,16 +720,11 @@ pub(super) async fn handle_git_info_refs(
     svc: &KnotService,
     req: &CoreRequest,
     target: ResolvedGitTarget,
+    service: GitInfoRefsService,
     auth: TransferAuth<'_>,
 ) -> CoreResponse {
-    let Some(service) = req.query_param("service") else {
-        return CoreResponse::wire_error(&WireError::invalid_request(
-            "missing service query parameter",
-        ));
-    };
-
-    let (content_type, body) = match service.as_str() {
-        "git-upload-pack" => {
+    let (content_type, body) = match service {
+        GitInfoRefsService::UploadPack => {
             if let Err(resp) = authorize_read(svc, req, &target, TransferSurface::Git, auth).await {
                 return resp;
             }
@@ -734,7 +742,7 @@ pub(super) async fn handle_git_info_refs(
             };
             ("application/x-git-upload-pack-advertisement", bytes)
         }
-        "git-receive-pack" => {
+        GitInfoRefsService::ReceivePack => {
             if let Err(resp) = authorize_write(svc, req, &target, TransferSurface::Git, auth).await
             {
                 return resp;
@@ -745,11 +753,6 @@ pub(super) async fn handle_git_info_refs(
             };
             let bytes = advertise_receive_pack(target.repo.object_format, &refs, None);
             ("application/x-git-receive-pack-advertisement", bytes)
-        }
-        _ => {
-            return CoreResponse::wire_error(&WireError::invalid_request(format!(
-                "unsupported git service: {service}"
-            )));
         }
     };
 
@@ -784,32 +787,52 @@ pub(super) async fn handle_git_upload_pack(
     }
 
     let reader = svc.pack_reader(&target.repo);
-    if svc.config.compute_offload.is_some() {
-        let needs_pack_build = match &parsed {
-            UploadPackRequest::V2Fetch(fetch_req) => match fetch_req.negotiation {
-                FetchNegotiation::Done => true,
-                FetchNegotiation::WaitForDone => false,
-                FetchNegotiation::Continue => {
-                    !compute::find_common_haves(&reader, &fetch_req.haves)
-                        .await
-                        .is_empty()
-                }
-            },
-            UploadPackRequest::V1(v1_req) => {
-                v1_req.done
-                    || (v1_req.caps.multi_ack == MultiAckMode::Detailed
-                        && v1_req.caps.no_done
-                        && !compute::find_common_haves(&reader, &v1_req.haves)
-                            .await
-                            .is_empty())
-            }
-            UploadPackRequest::V2LsRefs(_) | UploadPackRequest::V2ObjectInfo(_) => false,
-        };
-        if needs_pack_build {
-            match maybe_offload_upload_pack(svc, &target.repo, &body).await {
-                Ok(Some(resp)) => return resp,
-                Ok(None) => {}
+    let mut precomputed_common: Option<Vec<Oid>> = None;
+    let may_need_pack_build = match &parsed {
+        UploadPackRequest::V2Fetch(fetch_req) => {
+            !matches!(fetch_req.negotiation, FetchNegotiation::WaitForDone)
+        }
+        UploadPackRequest::V1(v1_req) => {
+            v1_req.done || (v1_req.caps.multi_ack == MultiAckMode::Detailed && v1_req.caps.no_done)
+        }
+        UploadPackRequest::V2LsRefs(_) | UploadPackRequest::V2ObjectInfo(_) => false,
+    };
+
+    if may_need_pack_build && svc.config.compute_offload.is_some() {
+        let exceeds_budget =
+            match compute::repo_exceeds_local_pack_budget(svc, &target.repo.did).await {
+                Ok(v) => v,
                 Err(err) => return CoreResponse::wire_error(&err),
+            };
+        if exceeds_budget {
+            let needs_pack_build = match &parsed {
+                UploadPackRequest::V2Fetch(fetch_req) => match fetch_req.negotiation {
+                    FetchNegotiation::Done => true,
+                    FetchNegotiation::WaitForDone => false,
+                    FetchNegotiation::Continue => {
+                        let common = compute::find_common_haves(&reader, &fetch_req.haves).await;
+                        let has_common = !common.is_empty();
+                        precomputed_common = Some(common);
+                        has_common
+                    }
+                },
+                UploadPackRequest::V1(v1_req) => {
+                    if v1_req.done {
+                        true
+                    } else {
+                        let common = compute::find_common_haves(&reader, &v1_req.haves).await;
+                        let has_common = !common.is_empty();
+                        precomputed_common = Some(common);
+                        has_common
+                    }
+                }
+                UploadPackRequest::V2LsRefs(_) | UploadPackRequest::V2ObjectInfo(_) => false,
+            };
+            if needs_pack_build {
+                return match offload_upload_pack(svc, &target.repo, &body).await {
+                    Ok(resp) => resp,
+                    Err(err) => CoreResponse::wire_error(&err),
+                };
             }
         }
     }
@@ -819,6 +842,7 @@ pub(super) async fn handle_git_upload_pack(
         &target.repo.did,
         &reader,
         parsed,
+        precomputed_common,
     )
     .await
     {
@@ -859,11 +883,12 @@ pub(super) async fn handle_git_receive_pack(
     let classified = compute::classify_receive_commands(&parsed.commands);
     let valid_updates = classified.ref_updates;
     let required_targets = classified.required_targets;
+    let had_rejected_command = !classified.rejected_commands.is_empty();
     let statuses = match check_receive_pack_preconditions(
         &parsed.caps,
         classified.statuses,
         valid_updates.is_empty(),
-        classified.had_rejected_command,
+        had_rejected_command,
         None,
     ) {
         Ok(s) => s,
@@ -923,7 +948,7 @@ pub(super) async fn handle_git_receive_pack(
                         }
                         (None, Some((pack_id.clone(), key)))
                     };
-                let meta = make_active_pack_meta(
+                let meta = pushed_l0_pack_meta(
                     svc,
                     pack_id,
                     byte_size,
@@ -960,8 +985,7 @@ pub(super) async fn handle_git_receive_pack(
         ReceivePackCommitInput {
             ref_updates: valid_updates,
             statuses,
-            had_rejected_command: classified.had_rejected_command,
-            unpack_error: None,
+            preconditions: ReceivePackPreconditions::AlreadyChecked,
             source,
         },
     )

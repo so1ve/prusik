@@ -1,9 +1,9 @@
 //! Git Smart HTTP / wire protocol v0/v1/v2 advertisement, `upload-pack`, and
 //! `receive-pack` codecs.
 
-pub mod advertise;
-pub mod receive_pack;
-pub mod upload_pack;
+mod advertise;
+mod receive_pack;
+mod upload_pack;
 
 pub use advertise::{advertise_receive_pack, advertise_upload_pack_v1, advertise_upload_pack_v2};
 use prusik_types::{ObjectFormat, Oid};
@@ -33,7 +33,7 @@ pub fn is_protocol_v2(git_protocol_header: Option<&str>) -> bool {
     git_protocol_header.is_some_and(|hdr| hdr.split(':').any(|token| token.trim() == "version=2"))
 }
 
-pub(crate) fn parse_typed_oid(hex: &str, expected_format: ObjectFormat) -> Result<Oid, GitError> {
+pub fn parse_typed_oid(hex: &str, expected_format: ObjectFormat) -> Result<Oid, GitError> {
     let oid = Oid::from_hex(hex)
         .map_err(|_| GitError::Protocol(format!("malformed object id: {hex:?}")))?;
     if oid.format() != expected_format {
@@ -46,7 +46,7 @@ pub(crate) fn parse_typed_oid(hex: &str, expected_format: ObjectFormat) -> Resul
     Ok(oid)
 }
 
-pub(super) fn parse_object_format_cap(
+fn parse_object_format_cap(
     val: &str,
     expected_format: ObjectFormat,
 ) -> Result<ObjectFormat, GitError> {
@@ -62,14 +62,14 @@ pub(super) fn parse_object_format_cap(
     Ok(fmt)
 }
 
-pub(super) fn trim_lf(s: &str) -> &str {
+fn trim_lf(s: &str) -> &str {
     s.strip_suffix('\n').unwrap_or(s)
 }
 
-pub(super) fn sanitize_report_text(s: &str) -> String {
+fn sanitize_report_text(s: &str) -> String {
     s.replace(['\r', '\n', '\0'], " ")
 }
 
-pub(super) fn sanitize_truncated(s: &str, max_bytes: usize) -> String {
+fn sanitize_truncated(s: &str, max_bytes: usize) -> String {
     sanitize_report_text(crate::pkt::truncate_utf8(s, max_bytes))
 }

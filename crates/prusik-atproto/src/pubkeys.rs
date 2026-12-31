@@ -44,8 +44,7 @@ fn is_valid_algorithm_name(name: &[u8]) -> bool {
     !name.is_empty() && name.iter().all(|b| b.is_ascii_graphic() && *b != b',')
 }
 
-/// Strictly validates a decoded OpenSSH wire-format public key blob (matching
-/// `knot2`'s `OfferedKey::from_blob`):
+/// Strictly validates a decoded OpenSSH wire-format public key blob:
 /// - Parses as `2..=8` non-empty `u32` big-endian length-prefixed fields
 ///   consuming the exact byte length (no truncated fields or trailing garbage)
 /// - Field 0 (key algorithm name) consists solely of ASCII graphic characters

@@ -1,7 +1,6 @@
-//! Shared HTTP URL normalization, hop-by-hop header filtering, inbound
+//! Shared HTTP URL normalization, bounded request-body reading, inbound
 //! concurrency/timeout guard middleware, and Axum wire-error response helpers.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,15 +8,13 @@ use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use http::{HeaderMap, HeaderName, Method, StatusCode, header};
+use bytes::Bytes;
+use futures::StreamExt;
+use http::{HeaderMap, Method, StatusCode, header};
 use prusik_core::{CoreResponse, finalize_response};
 use prusik_types::WireError;
 use tokio::sync::Semaphore;
 use url::Url;
-
-const PROXY_AUTHENTICATE: HeaderName = HeaderName::from_static("proxy-authenticate");
-const PROXY_AUTHORIZATION: HeaderName = HeaderName::from_static("proxy-authorization");
-const KEEP_ALIVE: HeaderName = HeaderName::from_static("keep-alive");
 
 /// Validates that `url` uses `http://` or `https://` and contains a host.
 pub fn validate_http_base_url(url: &Url, label: &str) -> Result<(), String> {
@@ -45,34 +42,60 @@ pub fn join_url_path_and_query(base: &Url, path_and_query: &str) -> Url {
     url
 }
 
-/// Parses any header names nominated as hop-by-hop in `Connection` headers.
-pub fn connection_listed_headers(headers: &HeaderMap) -> HashSet<String> {
-    let mut set = HashSet::new();
-    for val in headers.get_all(header::CONNECTION) {
-        if let Ok(s) = val.to_str() {
-            for token in s.split(',') {
-                let trimmed = token.trim();
-                if !trimmed.is_empty() {
-                    set.insert(trimmed.to_ascii_lowercase());
-                }
-            }
-        }
-    }
-    set
+/// Failure modes returned by [`read_bounded_body`], separating byte-limit
+/// violations (`413 Payload Too Large`) from transport/stream read errors
+/// (`400 Bad Request`).
+pub enum BoundedBodyError {
+    TooLarge { limit: usize },
+    Read(axum::Error),
 }
 
-/// Returns `true` when `name` is an RFC 9110 hop-by-hop header or listed in
-/// `Connection`.
-pub fn is_hop_by_hop(name: &HeaderName, connection_tokens: &HashSet<String>) -> bool {
-    *name == header::CONNECTION
-        || *name == KEEP_ALIVE
-        || *name == PROXY_AUTHENTICATE
-        || *name == PROXY_AUTHORIZATION
-        || *name == header::TE
-        || *name == header::TRAILER
-        || *name == header::TRANSFER_ENCODING
-        || *name == header::UPGRADE
-        || connection_tokens.contains(name.as_str())
+/// Reads an Axum request [`Body`] up to `limit` bytes, pre-checking
+/// `Content-Length` and streaming chunks so transport I/O errors are never
+/// misclassified as `413 RequestTooLarge`.
+pub async fn read_bounded_body(
+    headers: &HeaderMap,
+    body: Body,
+    limit: usize,
+) -> Result<Bytes, BoundedBodyError> {
+    if headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .is_some_and(|len| len > limit)
+    {
+        return Err(BoundedBodyError::TooLarge { limit });
+    }
+
+    let mut stream = body.into_data_stream();
+    let mut single: Option<Bytes> = None;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut total = 0usize;
+
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(BoundedBodyError::Read)?;
+        if chunk.is_empty() {
+            continue;
+        }
+        total = total.saturating_add(chunk.len());
+        if total > limit {
+            return Err(BoundedBodyError::TooLarge { limit });
+        }
+        if let Some(first) = single.take() {
+            buf.reserve(first.len() + chunk.len());
+            buf.extend_from_slice(&first);
+            buf.extend_from_slice(&chunk);
+        } else if buf.is_empty() {
+            single = Some(chunk);
+        } else {
+            buf.extend_from_slice(&chunk);
+        }
+    }
+
+    Ok(match single {
+        Some(chunk) => chunk,
+        None => Bytes::from(buf),
+    })
 }
 
 /// Converts a buffered [`CoreResponse`] into an Axum [`Response`].
@@ -111,7 +134,7 @@ pub enum GuardMode {
     /// Public knot router: bypasses `subscribeRepos` WebSocket upgrades and
     /// finalizes error responses with CORS / `Cache-Control: no-store`.
     PublicKnot,
-    /// Internal compute router: guards every route and emits internal wire
+    /// Internal compute router: guards compute routes and emits internal wire
     /// error responses without public CORS finalization.
     InternalCompute,
 }
@@ -134,25 +157,40 @@ impl InboundRequestGuard {
     }
 }
 
+fn is_health_probe(req: &Request) -> bool {
+    matches!(*req.method(), Method::GET | Method::HEAD) && req.uri().path() == "/xrpc/_health"
+}
+
 fn is_subscribe_repos_ws_upgrade(req: &Request) -> bool {
-    req.method() == Method::GET
-        && req.uri().path() == "/xrpc/com.atproto.sync.subscribeRepos"
-        && req
+    if req.uri().path() != "/xrpc/com.atproto.sync.subscribeRepos" {
+        return false;
+    }
+    if req.method() == Method::GET {
+        return req
             .headers()
             .get(header::UPGRADE)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    }
+
+    req.method() == Method::CONNECT
 }
 
 /// Enforces maximum concurrent in-flight requests (`503 Overloaded` with
 /// `Retry-After: 1`) and per-request wall-clock timeout (`504
 /// UpstreamUnavailable`) for both `prusik serve` and `prusik compute`.
+///
+/// Always exempts `GET`/`HEAD /xrpc/_health` liveness probes and public
+/// `subscribeRepos` WebSocket upgrades (which enforce their own dedicated
+/// connection cap).
 pub async fn inbound_request_guard(
     State(guard): State<InboundRequestGuard>,
     req: Request,
     next: Next,
 ) -> Response {
-    if matches!(guard.mode, GuardMode::PublicKnot) && is_subscribe_repos_ws_upgrade(&req) {
+    if is_health_probe(&req)
+        || (matches!(guard.mode, GuardMode::PublicKnot) && is_subscribe_repos_ws_upgrade(&req))
+    {
         return next.run(req).await;
     }
 

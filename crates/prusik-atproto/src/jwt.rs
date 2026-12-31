@@ -315,35 +315,34 @@ impl ParsedServiceJwt {
             _ => Err(JwtError::KeyAlgMismatch { alg: self.alg }),
         }
     }
-}
 
-/// Full verification flow using [`IdentityCache`]: parses, checks claims,
-/// verifies signature, and refreshes the cached DID document once on signature
-/// failure (to handle key rotation).
-pub async fn verify_service_jwt(
-    http: &dyn HttpClient,
-    cache: &IdentityCache,
-    token: &str,
-    expected_audiences: &[&str],
-    allowed_methods: &[&str],
-) -> Result<VerifiedServiceJwt, AtprotoError> {
-    let parsed = parse_service_jwt(token)?;
-    let now = cache.now_unix_seconds();
-    let (jti, lxm) = parsed.check_claims(expected_audiences, allowed_methods, now)?;
+    /// Validates claims, resolves the issuer DID document via `cache`,
+    /// verifies the signature, and refreshes the cached DID document once on
+    /// signature failure (to handle key rotation).
+    pub async fn verify(
+        &self,
+        http: &dyn HttpClient,
+        cache: &IdentityCache,
+        expected_audiences: &[&str],
+        allowed_methods: &[&str],
+    ) -> Result<VerifiedServiceJwt, AtprotoError> {
+        let now = cache.now_unix_seconds();
+        let (jti, lxm) = self.check_claims(expected_audiences, allowed_methods, now)?;
 
-    let identity = cache.resolve(http, &parsed.claims.iss).await?;
-    if parsed.verify_signature(&identity.signing_key).is_err() {
-        let refreshed = cache.refresh(http, &parsed.claims.iss).await?;
-        parsed.verify_signature(&refreshed.signing_key)?;
+        let identity = cache.resolve(http, &self.claims.iss).await?;
+        if self.verify_signature(&identity.signing_key).is_err() {
+            let refreshed = cache.refresh(http, &self.claims.iss).await?;
+            self.verify_signature(&refreshed.signing_key)?;
+        }
+
+        Ok(VerifiedServiceJwt {
+            issuer: self.claims.iss.clone(),
+            aud_did: self.claims.aud_did.clone(),
+            lxm,
+            jti,
+            exp: self.claims.exp,
+        })
     }
-
-    Ok(VerifiedServiceJwt {
-        issuer: parsed.claims.iss,
-        aud_did: parsed.claims.aud_did,
-        lxm,
-        jti,
-        exp: parsed.claims.exp,
-    })
 }
 
 /// Signs an `ES256K` JWT with the given `typ` header and JSON claims payload.
@@ -640,7 +639,9 @@ mod tests {
             // Prime cache with old key
             let old_jwt =
                 mint_service_jwt(&old_key, ISS, KNOT, METHOD, "old-1", 1_000, 1_060).unwrap();
-            verify_service_jwt(&http, &cache, old_jwt.as_str(), &[KNOT], &[METHOD])
+            parse_service_jwt(old_jwt.as_str())
+                .unwrap()
+                .verify(&http, &cache, &[KNOT], &[METHOD])
                 .await
                 .unwrap();
 
@@ -655,7 +656,9 @@ mod tests {
             );
             let new_jwt =
                 mint_service_jwt(&new_key, ISS, KNOT, METHOD, "new-1", 1_000, 1_060).unwrap();
-            let verified = verify_service_jwt(&http, &cache, new_jwt.as_str(), &[KNOT], &[METHOD])
+            let verified = parse_service_jwt(new_jwt.as_str())
+                .unwrap()
+                .verify(&http, &cache, &[KNOT], &[METHOD])
                 .await
                 .unwrap();
             assert_eq!(verified.issuer.as_str(), ISS);
@@ -689,14 +692,14 @@ mod tests {
                 "exp": 1_060,
             }),
         );
-        let verified = futures::executor::block_on(verify_service_jwt(
-            &http,
-            &cache,
-            &spindle_jwt,
-            &[KNOT],
-            &["com.atproto.repo.getRecord"],
-        ))
-        .unwrap();
+        let verified =
+            futures::executor::block_on(parse_service_jwt(&spindle_jwt).unwrap().verify(
+                &http,
+                &cache,
+                &[KNOT],
+                &["com.atproto.repo.getRecord"],
+            ))
+            .unwrap();
         assert_eq!(verified.issuer.as_str(), spindle_did);
     }
 

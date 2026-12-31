@@ -12,12 +12,17 @@ pub mod firehose;
 pub mod migrations;
 pub mod registry;
 pub mod repo;
-mod rpc_util;
+pub mod rpc_util;
+#[cfg(any(test, feature = "rusqlite"))]
+pub mod rusqlite_session;
 pub mod session;
 
 #[cfg(test)]
 mod test_support;
 
+#[cfg(any(test, feature = "rusqlite"))]
+pub use rusqlite_session::{RusqliteSession, map_sql, open_sqlite};
 pub use session::{
-    FromRow, FromSqlValue, MAX_SQL_BIND_PARAMS, SqlExt, SqlParam, SqlRow, SqlSession, SqlValue,
+    FromRow, FromSqlValue, MAX_PORTABLE_SQL_INT, MAX_SQL_BIND_PARAMS, MIN_PORTABLE_SQL_INT, SqlExt,
+    SqlParam, SqlRow, SqlSession, SqlValue, validate_sql_params,
 };

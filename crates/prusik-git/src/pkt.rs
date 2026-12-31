@@ -7,9 +7,13 @@ pub const MAX_PKT_LEN: usize = 65_520;
 /// Maximum data payload bytes in a single pkt-line (`MAX_PKT_LEN - 4`).
 pub const MAX_PKT_DATA: usize = MAX_PKT_LEN - 4;
 
-/// Maximum payload bytes in a single sideband packet (`MAX_PKT_DATA - 1`
+/// Maximum payload bytes in a single sideband-64k packet (`MAX_PKT_DATA - 1`
 /// channel byte).
 pub const MAX_SIDEBAND_DATA: usize = MAX_PKT_DATA - 1;
+
+/// Maximum payload bytes in a single standard `side-band` packet (`1000 - 4`
+/// length prefix `- 1` channel byte).
+pub const MAX_STANDARD_SIDEBAND_DATA: usize = 995;
 
 pub const FLUSH_PKT: &[u8; 4] = b"0000";
 pub const DELIM_PKT: &[u8; 4] = b"0001";
@@ -41,7 +45,7 @@ impl SidebandChannel {
         self as u8
     }
 
-    pub const fn from_byte(byte: u8) -> Option<Self> {
+    pub(crate) const fn from_byte(byte: u8) -> Option<Self> {
         match byte {
             1 => Some(Self::Data),
             2 => Some(Self::Progress),
@@ -206,13 +210,26 @@ pub fn write_delim(out: &mut Vec<u8>) {
 }
 
 /// Writes arbitrary-length `data` split across one or more sideband packets on
-/// `channel`.
-pub fn write_band_chunks(out: &mut Vec<u8>, channel: SidebandChannel, data: &[u8]) {
-    for chunk in data.chunks(MAX_SIDEBAND_DATA) {
+/// `channel` using at most `max_chunk` data bytes per packet (clamped to
+/// `1..=MAX_SIDEBAND_DATA`).
+pub fn write_band_chunks_capped(
+    out: &mut Vec<u8>,
+    channel: SidebandChannel,
+    data: &[u8],
+    max_chunk: usize,
+) {
+    let chunk_size = max_chunk.clamp(1, MAX_SIDEBAND_DATA);
+    for chunk in data.chunks(chunk_size) {
         push_hex_len(out, chunk.len() + 5);
         out.push(channel.as_byte());
         out.extend_from_slice(chunk);
     }
+}
+
+/// Writes arbitrary-length `data` split across one or more sideband-64k packets
+/// on `channel`.
+pub fn write_band_chunks(out: &mut Vec<u8>, channel: SidebandChannel, data: &[u8]) {
+    write_band_chunks_capped(out, channel, data, MAX_SIDEBAND_DATA);
 }
 
 /// Splits a sideband data pkt-line payload into its channel and inner bytes.

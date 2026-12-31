@@ -10,7 +10,7 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use prusik_git::{FLUSH_PKT, MAX_SIDEBAND_DATA, SidebandChannel, push_hex_len};
 use prusik_ports::{ArchiveComputeRequest, ByteStream};
 use prusik_protocol::http_preconditions::{
-    RangeError, etag_matches, if_range_allows, parse_single_byte_range,
+    RangeError, etag_matches, if_match_fails, if_range_allows, parse_single_byte_range,
 };
 use prusik_protocol::lfs::{BATCH_MEDIA_TYPE, LfsError, LfsErrorBody};
 use prusik_types::{ObjectFormat, RepoDid, WireError};
@@ -155,15 +155,6 @@ pub enum ComputeStreamSpec {
         request_body_b64: String,
     },
     Archive(ArchiveComputeRequest),
-}
-
-impl ComputeStreamSpec {
-    pub fn snapshot_key(&self) -> &str {
-        match self {
-            Self::UploadPack { snapshot_key, .. } => snapshot_key,
-            Self::Archive(req) => &req.snapshot_key,
-        }
-    }
 }
 
 /// Wire framing parameters used to stream a self-contained packfile directly
@@ -316,50 +307,29 @@ impl CoreBody {
         Self::GitPackStream(Box::new(spec))
     }
 
-    pub fn as_bytes(&self) -> Option<&[u8]> {
-        match self {
-            Self::Bytes(bytes) => Some(bytes.as_ref()),
-            Self::ObjectRange { .. } | Self::ComputeStream(_) | Self::GitPackStream(_) => None,
-        }
-    }
-
     pub fn into_bytes(self) -> Option<Bytes> {
         match self {
             Self::Bytes(bytes) => Some(bytes),
             Self::ObjectRange { .. } | Self::ComputeStream(_) | Self::GitPackStream(_) => None,
         }
     }
+}
 
-    pub fn is_empty(&self) -> bool {
+#[cfg(test)]
+impl CoreBody {
+    pub(crate) fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Bytes(bytes) => Some(bytes.as_ref()),
+            Self::ObjectRange { .. } | Self::ComputeStream(_) | Self::GitPackStream(_) => None,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
         match self {
             Self::Bytes(bytes) => bytes.is_empty(),
             Self::ObjectRange { length, .. } => *length == Some(0),
             Self::ComputeStream(_) | Self::GitPackStream(_) => false,
         }
-    }
-}
-
-impl Default for CoreBody {
-    fn default() -> Self {
-        Self::empty()
-    }
-}
-
-impl From<Bytes> for CoreBody {
-    fn from(bytes: Bytes) -> Self {
-        Self::Bytes(bytes)
-    }
-}
-
-impl From<Vec<u8>> for CoreBody {
-    fn from(bytes: Vec<u8>) -> Self {
-        Self::Bytes(Bytes::from(bytes))
-    }
-}
-
-impl From<&'static [u8]> for CoreBody {
-    fn from(bytes: &'static [u8]) -> Self {
-        Self::Bytes(Bytes::from_static(bytes))
     }
 }
 
@@ -388,28 +358,6 @@ impl CoreResponse {
             status,
             headers,
             body: CoreBody::Bytes(body.into()),
-        }
-    }
-
-    pub fn object_range(
-        status: StatusCode,
-        content_type: &str,
-        key: String,
-        offset: Option<u64>,
-        length: Option<u64>,
-    ) -> Self {
-        let mut headers = HeaderMap::new();
-        if let Ok(val) = HeaderValue::from_str(content_type) {
-            headers.insert(header::CONTENT_TYPE, val);
-        }
-        Self {
-            status,
-            headers,
-            body: CoreBody::ObjectRange {
-                key,
-                offset,
-                length,
-            },
         }
     }
 
@@ -525,8 +473,11 @@ impl CoreResponse {
         }
         apply_link_token_security_headers(self)
     }
+}
 
-    pub fn header_str(&self, name: &HeaderName) -> Option<&str> {
+#[cfg(test)]
+impl CoreResponse {
+    pub(crate) fn header_str(&self, name: &HeaderName) -> Option<&str> {
         self.headers.get(name).and_then(|v| v.to_str().ok())
     }
 }
@@ -586,65 +537,6 @@ pub fn apply_link_token_security_headers(resp: CoreResponse) -> CoreResponse {
     resp.with_static_header(header::CACHE_CONTROL, "no-store")
         .with_static_header(header::REFERRER_POLICY, "no-referrer")
         .with_static_header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-}
-
-fn is_strong_etag(tag: &str) -> bool {
-    tag.len() >= 2
-        && tag.starts_with('"')
-        && tag.ends_with('"')
-        && !tag[1..tag.len() - 1].contains('"')
-}
-
-fn split_entity_tags(value: &str) -> Vec<&str> {
-    let mut tags = Vec::new();
-    let mut in_quotes = false;
-    let mut start = 0usize;
-    for (idx, b) in value.bytes().enumerate() {
-        match b {
-            b'"' => in_quotes = !in_quotes,
-            b',' if !in_quotes => {
-                let part = value[start..idx].trim();
-                if !part.is_empty() {
-                    tags.push(part);
-                }
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    let tail = value[start..].trim();
-    if !tail.is_empty() {
-        tags.push(tail);
-    }
-    tags
-}
-
-/// Evaluates RFC 9110 §13.1.1 strong `If-Match` preconditions against
-/// `current_etag`.
-///
-/// Returns `false` when no `If-Match` header is present, when `*` is listed,
-/// or when `current_etag` is strong and byte-equal to any strong entity-tag in
-/// `If-Match`. Otherwise returns `true` (`412 Precondition Failed`).
-pub fn if_match_fails(headers: &HeaderMap, current_etag: &str) -> bool {
-    let mut values = headers.get_all(header::IF_MATCH).iter().peekable();
-    if values.peek().is_none() {
-        return false;
-    }
-    let current_is_strong = is_strong_etag(current_etag);
-    for val in values {
-        let Ok(raw) = val.to_str() else {
-            continue;
-        };
-        for candidate in split_entity_tags(raw) {
-            if candidate == "*" {
-                return false;
-            }
-            if current_is_strong && is_strong_etag(candidate) && candidate == current_etag {
-                return false;
-            }
-        }
-    }
-    true
 }
 
 /// Parameters controlling conditional GET (`304`) and single byte-range

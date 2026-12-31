@@ -7,7 +7,7 @@ use prusik_ports::{OutboxEntry, PackMeta, PortError};
 use prusik_types::{RepoDid, Tid, Visibility};
 
 use super::git::PackMetaRow;
-use crate::session::{SqlExt, SqlParam, SqlSession};
+use crate::session::{MAX_PORTABLE_SQL_INT, MIN_PORTABLE_SQL_INT, SqlExt, SqlParam, SqlSession};
 
 /// Maximum exponential backoff delay in seconds for failed public outbox
 /// deliveries.
@@ -76,7 +76,9 @@ pub fn record_outbox_failure<S: SqlSession + ?Sized>(
         };
         let next_attempts = (attempts.max(0) as u32).saturating_add(1);
         let backoff_secs = (1i64 << next_attempts.min(12)).min(MAX_OUTBOX_BACKOFF_SECS);
-        let next_retry_at = now_secs.saturating_add(backoff_secs);
+        let next_retry_at = now_secs
+            .saturating_add(backoff_secs)
+            .clamp(MIN_PORTABLE_SQL_INT, MAX_PORTABLE_SQL_INT);
         tx.exec(
             "UPDATE outbox SET attempts = ?, next_retry_at = ? WHERE rev = ? AND visibility = 'public'",
             &[

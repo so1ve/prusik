@@ -13,7 +13,7 @@ use prusik_types::{AccountDid, RepoDid, ServiceDid, UnixSeconds};
 
 use crate::migrations::REGISTRY_MIGRATIONS;
 use crate::session::{
-    FromRow, SqlExt, SqlParam, SqlRow, SqlSession, admit_jti_in_table, apply_migrations,
+    FromRow, JtiTable, SqlExt, SqlParam, SqlRow, SqlSession, admit_jti_in_table, apply_migrations,
     clamping_u64, sat_i64,
 };
 
@@ -125,7 +125,7 @@ pub fn list_repos<S: SqlSession + ?Sized>(
         &[
             cursor_param,
             cursor_param,
-            SqlParam::Int((limit_usize + 1) as i64),
+            SqlParam::Int(i64::from(limit.max(1)) + 1),
         ],
     )?;
     let has_more = repos.len() > limit_usize;
@@ -260,7 +260,7 @@ pub fn admit_knot_jti<S: SqlSession + ?Sized>(
     now_micros: u64,
 ) -> Result<bool, PortError> {
     session.transaction(|tx| {
-        admit_jti_in_table(tx, "knot_jti", issuer, jti, expires_micros, now_micros)
+        admit_jti_in_table(tx, JtiTable::Knot, issuer, jti, expires_micros, now_micros)
     })
 }
 

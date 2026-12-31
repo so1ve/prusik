@@ -68,48 +68,42 @@ impl ReadsError {
             self
         }
     }
-
-    /// Converts this read error into the exact Tangled 1.0 HTTP/XRPC
-    /// [`WireError`].
-    pub fn into_wire_error(self) -> WireError {
-        let message = self.to_string();
-        match self {
-            Self::RepoNotFound => WireError::named(StatusCode::NOT_FOUND, "RepoNotFound", message),
-            Self::RefNotFound => WireError::named(StatusCode::NOT_FOUND, "RefNotFound", message),
-            Self::BranchNotFound => {
-                WireError::named(StatusCode::NOT_FOUND, "BranchNotFound", message)
-            }
-            Self::PathNotFound => WireError::named(StatusCode::NOT_FOUND, "PathNotFound", message),
-            Self::FileNotFound => WireError::named(StatusCode::NOT_FOUND, "FileNotFound", message),
-            Self::EntryNotFound => {
-                WireError::named(StatusCode::NOT_FOUND, "EntryNotFound", message)
-            }
-            Self::BlobTooLarge { .. } => {
-                WireError::named(StatusCode::PAYLOAD_TOO_LARGE, "BlobTooLarge", message)
-            }
-            Self::BlameTooLarge(_) => {
-                WireError::named(StatusCode::PAYLOAD_TOO_LARGE, "BlameTooLarge", message)
-            }
-            Self::BlameTimeout => {
-                WireError::named(StatusCode::SERVICE_UNAVAILABLE, "BlameTimeout", message)
-            }
-            Self::ArchiveTooLarge { .. } => WireError::archive_too_large(message),
-            Self::ArchiveError(_) => {
-                WireError::named(StatusCode::BAD_REQUEST, "ArchiveError", message)
-            }
-            Self::InvalidRequest(msg) => WireError::invalid_request(msg),
-            Self::HistoryTimeout => WireError::overloaded(message),
-            Self::ObjectNotFound(_)
-            | Self::ObjectType { .. }
-            | Self::Decode(_)
-            | Self::DepthExceeded(_) => WireError::internal(message),
-            Self::Port(err) => err.into(),
-        }
-    }
 }
 
 impl From<ReadsError> for WireError {
     fn from(err: ReadsError) -> Self {
-        err.into_wire_error()
+        let message = err.to_string();
+        match err {
+            ReadsError::RepoNotFound => Self::named(StatusCode::NOT_FOUND, "RepoNotFound", message),
+            ReadsError::RefNotFound => Self::named(StatusCode::NOT_FOUND, "RefNotFound", message),
+            ReadsError::BranchNotFound => {
+                Self::named(StatusCode::NOT_FOUND, "BranchNotFound", message)
+            }
+            ReadsError::PathNotFound => Self::named(StatusCode::NOT_FOUND, "PathNotFound", message),
+            ReadsError::FileNotFound => Self::named(StatusCode::NOT_FOUND, "FileNotFound", message),
+            ReadsError::EntryNotFound => {
+                Self::named(StatusCode::NOT_FOUND, "EntryNotFound", message)
+            }
+            ReadsError::BlobTooLarge { .. } => {
+                Self::named(StatusCode::PAYLOAD_TOO_LARGE, "BlobTooLarge", message)
+            }
+            ReadsError::BlameTooLarge(_) => {
+                Self::named(StatusCode::PAYLOAD_TOO_LARGE, "BlameTooLarge", message)
+            }
+            ReadsError::BlameTimeout => {
+                Self::named(StatusCode::SERVICE_UNAVAILABLE, "BlameTimeout", message)
+            }
+            ReadsError::ArchiveTooLarge { .. } => Self::archive_too_large(message),
+            ReadsError::ArchiveError(_) => {
+                Self::named(StatusCode::BAD_REQUEST, "ArchiveError", message)
+            }
+            ReadsError::InvalidRequest(msg) => Self::invalid_request(msg),
+            ReadsError::HistoryTimeout => Self::overloaded(message),
+            ReadsError::ObjectNotFound(_)
+            | ReadsError::ObjectType { .. }
+            | ReadsError::Decode(_)
+            | ReadsError::DepthExceeded(_) => Self::internal(message),
+            ReadsError::Port(port_err) => port_err.into(),
+        }
     }
 }

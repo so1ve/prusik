@@ -58,8 +58,8 @@ pub use compute::{
     LocalForkRequest, OffloadedCompactionResult, OffloadedReceivePackResult, PreparedPackSummary,
     ReceivePackCaps, RejectedRefCommand, RemoteSyncAuth, RemoteSyncRequest, RemoteSyncSummary,
     RepoGitSnapshot, ReportStatusMode, STAGED_INDEX_SPILL_THRESHOLD, SideBandMode,
-    decode_git_snapshot_ndjson_gz, decode_staged_pack_index_ndjson, encode_git_snapshot_ndjson_gz,
-    encode_staged_pack_index_ndjson, staged_index_key, staged_snapshot_key,
+    decode_git_snapshot_ndjson_gz, encode_staged_pack_index_ndjson, staged_index_key,
+    staged_snapshot_key,
 };
 pub use error::PortError;
 pub use firehose::{FirehoseFrame, FirehoseHub, FirehoseReplay};
@@ -67,7 +67,7 @@ pub use git_meta::{
     CommitGraphPage, CommitGraphQuery, CommitHead, CommitRow, CompactionIndex, CompactionPlan,
     CompactionSwapTx, GitMetaReader, GitObjectReader, ObjectData, ObjectHeader, PackIndex,
     PackLocation, PackMeta, PackState, PushPack, RefSnapshot, RefUpdate, paginate_commits,
-    walk_commit_graph_from_tip,
+    refs_snapshot_digest, walk_commit_graph_from_tip,
 };
 pub use object_store::{
     ListPage, ObjectMeta, ObjectStore, PresignMethod, PresignRequest, PresignedUrl, PutOptions,

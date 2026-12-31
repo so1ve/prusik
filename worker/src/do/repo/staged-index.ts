@@ -1,4 +1,4 @@
-import { toSqlBlob } from "../../lib/encoding.js";
+import { concatChunks, toSqlBlob } from "../../lib/encoding.js";
 import { PortBridgeError } from "../../lib/errors.js";
 
 // Cloudflare DO SQLite caps bound parameters at 100 per `sql.exec`:
@@ -40,13 +40,7 @@ function decodeOidHex(hex: string): Uint8Array {
 function encodeParentsBlob(parents: readonly string[]): Uint8Array {
   const parentBytes = parents.map(decodeOidHex);
   const totalBytes = parentBytes.reduce((sum, b) => sum + b.byteLength, 0);
-  const out = new Uint8Array(totalBytes);
-  let off = 0;
-  for (const pb of parentBytes) {
-    out.set(pb, off);
-    off += pb.byteLength;
-  }
-  return out;
+  return concatChunks(parentBytes, totalBytes);
 }
 
 function insertBatch<T>(

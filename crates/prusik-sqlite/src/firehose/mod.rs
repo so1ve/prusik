@@ -346,7 +346,7 @@ pub fn plan_sync_replay_window<S: SqlSession + ?Sized>(
         "SELECT seq, LENGTH(bytes) FROM firehose_frames WHERE seq > ? ORDER BY seq DESC LIMIT ?",
         &[
             SqlParam::Int(cursor),
-            SqlParam::Int((bounded_frames + 1) as i64),
+            SqlParam::Int(i64::from(max_frames.max(1)) + 1),
         ],
     )?;
 

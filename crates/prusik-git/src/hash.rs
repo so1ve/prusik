@@ -43,7 +43,7 @@ pub fn try_compute_object_oid(
         })
 }
 
-pub const fn kind_to_gix(kind: ObjectKind) -> gix_object::Kind {
+const fn kind_to_gix(kind: ObjectKind) -> gix_object::Kind {
     match kind {
         ObjectKind::Commit => gix_object::Kind::Commit,
         ObjectKind::Tree => gix_object::Kind::Tree,

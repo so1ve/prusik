@@ -11,7 +11,6 @@ use crate::{
     REACTION_COLLECTION, REMEDY, SocialResult, TICKET_COLLECTION,
 };
 
-pub const NOT_STATE_AUTHORITY: &str = "State changes belong to the ticket's author or a maintainer";
 pub const NOT_ASSIGN_AUTHORITY: &str = "Assignees belong to a maintainer";
 pub const NOT_PATCH_AUTHORITY: &str = "Patches on a ticket belong to its author or a maintainer";
 pub const SETTINGS_DENIED: &str = "settings belong to the repository's owner alone";

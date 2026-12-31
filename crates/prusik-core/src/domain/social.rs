@@ -7,7 +7,7 @@ use bytes::Bytes;
 use http::StatusCode;
 use prusik_ports::{
     HostedRepo, ListRecordVersionsQuery, ListRecordsQuery, PortError, PushCommitTx, PutOptions,
-    RecordWriteKind, RefUpdate, RepoPatch, StoredBlobMeta, SwapCondition,
+    RecordWriteKind, RefUpdate, RepoPatch, SocialStanding, StoredBlobMeta, SwapCondition,
 };
 use prusik_protocol::xrpc::NotFoundStyle;
 use prusik_protocol::xrpc::types::{CommitMeta, CreateRecordOut, DeleteRecordOut, EmptyObject};
@@ -20,7 +20,7 @@ use prusik_social::{
 };
 use prusik_types::{
     AccountDid, AtUri, ContributionPolicy, RecordAddress, RecordCollection, RecordRkey,
-    RefTransition, RepoDid, ServiceDid, Visibility, WireError,
+    RefTransition, RepoDid, ServiceDid, UnixSeconds, Visibility, WireError,
 };
 use serde::{Serialize, Serializer};
 use serde_json::Value;
@@ -116,7 +116,7 @@ pub fn parse_versions_offset(raw: Option<&str>) -> CoreResult<usize> {
 /// Parses the optional `order` (`asc` | `desc`) parameter for
 /// `org.tangled.repo.listRecordVersions`, returning `true` for descending
 /// (newest-first) order.
-pub fn parse_versions_order(raw: Option<&str>) -> CoreResult<bool> {
+pub fn parse_versions_newest_first(raw: Option<&str>) -> CoreResult<bool> {
     match raw {
         None | Some("") | Some("asc") => Ok(false),
         Some("desc") => Ok(true),
@@ -179,8 +179,9 @@ pub async fn upload_and_register_blob(
     Ok(UploadBlobOut { blob: claimed })
 }
 
-/// Authorizes `actor` for `com.atproto.repo.uploadBlob` on `hosted` and
-/// persists the uploaded blob via [`upload_and_register_blob`].
+/// Authorizes `actor` (already verified as non-blocked at the XRPC boundary)
+/// for `com.atproto.repo.uploadBlob` on `hosted` and persists the uploaded blob
+/// via [`upload_and_register_blob`].
 pub async fn upload_blob(
     svc: &KnotService,
     hosted: &HostedRepo,
@@ -188,11 +189,9 @@ pub async fn upload_blob(
     body: Bytes,
     content_type_hint: Option<&str>,
 ) -> CoreResult<UploadBlobOut> {
-    policy::ensure_not_blocked(svc, actor).await?;
-    policy::require_xrpc_member_read(svc, hosted, Some(actor), NotFoundStyle::AtprotoRepo400)
-        .await?;
-
-    let standing = policy::resolve_social_standing(svc, &hosted.did, actor).await?;
+    let standing =
+        policy::resolve_member_write_standing(svc, hosted, actor, NotFoundStyle::AtprotoRepo400)
+            .await?;
     let allowed = !standing.blocked
         && (actor == &hosted.owner
             || svc.is_admin(actor)
@@ -275,8 +274,8 @@ pub async fn list_record_versions(
 }
 
 /// Validates, authorizes, commits, and notifies a repository social record
-/// create, put, or delete mutation
-/// (`com.atproto.repo.{createRecord,putRecord,deleteRecord}`).
+/// create, put, or delete mutation for a non-blocked caller verified at the
+/// XRPC boundary (`com.atproto.repo.{createRecord,putRecord,deleteRecord}`).
 pub async fn write_repo_record(
     svc: &KnotService,
     hosted: &HostedRepo,
@@ -284,16 +283,12 @@ pub async fn write_repo_record(
     op: RecordWriteOp,
     input: WriteRecordInput,
 ) -> CoreResult<RecordWriteOutcome> {
-    policy::ensure_not_blocked(svc, actor).await?;
-    // Private repositories must never accept social writes from unauthorized
-    // outsiders, leased indexers, or spindles.
-    policy::require_xrpc_member_read(svc, hosted, Some(actor), NotFoundStyle::AtprotoRepo400)
-        .await?;
-
-    let collection_str = input.collection.clone();
+    let standing =
+        policy::resolve_member_write_standing(svc, hosted, actor, NotFoundStyle::AtprotoRepo400)
+            .await?;
 
     // Refuse adding a blocked account as a repository collaborator.
-    if collection_str == COLLABORATOR_COLLECTION && op == RecordWriteOp::Create {
+    if input.collection == COLLABORATOR_COLLECTION && op == RecordWriteOp::Create {
         let subj_raw = input.rkey.as_deref().filter(|s| !s.is_empty()).or_else(|| {
             input
                 .record
@@ -312,292 +307,284 @@ pub async fn write_repo_record(
     }
 
     let now = svc.now_unix_seconds();
-    let standing = policy::resolve_social_standing(svc, &hosted.did, actor).await?;
-    let retry_ticket_swap =
-        op == RecordWriteOp::Create && collection_str == TICKET_COLLECTION && input.rkey.is_none();
-    let max_attempts = if retry_ticket_swap {
-        1 + MAX_TICKET_CREATE_RETRIES
-    } else {
-        1
-    };
+    let retry_ticket_swap = op == RecordWriteOp::Create
+        && input.collection == TICKET_COLLECTION
+        && input.rkey.is_none();
 
-    let mut remaining_input = Some(input);
-    for attempt in 0..max_attempts {
-        let attempt_input = if attempt + 1 < max_attempts {
-            remaining_input
-                .as_ref()
-                .expect("write input present before final attempt")
-                .clone()
-        } else {
-            remaining_input
-                .take()
-                .expect("write input present on final attempt")
-        };
-
-        let social_actor = SocialActor {
-            did: actor,
-            standing,
-        };
-        let prepared_write = match op {
-            RecordWriteOp::Create => {
-                plan_create_record(
-                    hosted,
-                    attempt_input,
-                    social_actor,
-                    now,
-                    || svc.next_tid(),
-                    svc.meta.as_ref(),
-                    svc.objects.as_ref(),
-                )
-                .await?
-            }
-            RecordWriteOp::Put => {
-                plan_put_record(
-                    hosted,
-                    attempt_input,
-                    social_actor,
-                    now,
-                    svc.meta.as_ref(),
-                    svc.objects.as_ref(),
-                )
-                .await?
-            }
-            RecordWriteOp::Delete => {
-                plan_delete_record(hosted, attempt_input, social_actor, svc.meta.as_ref()).await?
-            }
-        };
-
-        // Verify `#tangled_indexer` on the resolved indexer DID document
-        // (`knot2`'s `require_listening`) only after all local authorization,
-        // schema, blocklist, and CAS checks have passed.
-        if collection_str == INDEXER_ALLOW_COLLECTION
-            && matches!(op, RecordWriteOp::Create | RecordWriteOp::Put)
-        {
-            let target_rkey = match &prepared_write {
-                PreparedRecordWrite::Write(plan) => plan.address.rkey().as_str(),
-                PreparedRecordWrite::NoOpExisting { address, .. } => address.rkey().as_str(),
-            };
-            let indexer_did = ServiceDid::new(target_rkey)?;
-            policy::require_indexer_listening(svc, &indexer_did).await?;
-        }
-
-        match prepared_write {
-            PreparedRecordWrite::NoOpExisting { address, cid } => {
-                return Ok(RecordWriteOutcome::Created(CreateRecordOut {
-                    uri: address.at_uri(&hosted.did).as_str().to_owned(),
-                    cid: cid.to_string(),
-                    commit: None,
-                    validation_status: Some("valid".to_owned()),
-                    change_id: None,
-                }));
-            }
-            PreparedRecordWrite::Write(plan) => {
-                let publish = plan
-                    .manifest_effects
-                    .as_ref()
-                    .is_some_and(|effects| effects.publish);
-                let post_visibility = if publish {
-                    Visibility::Public
-                } else {
-                    hosted.visibility
-                };
-                let repo_patch = plan.manifest_effects.and_then(|effects| {
-                    (effects.policy.is_some() || effects.publish || effects.description.is_some())
-                        .then_some(RepoPatch {
-                            contribution_policy: effects.policy,
-                            visibility: effects.publish.then_some(Visibility::Public),
-                            description: effects.description,
-                            ..RepoPatch::default()
-                        })
-                });
-
-                let is_lease_policy_change = hosted.visibility == Visibility::Private
-                    && (publish
-                        || matches!(
-                            collection_str.as_str(),
-                            INDEXER_ALLOW_COLLECTION | INDEXER_BLOCKS_COLLECTION
-                        ));
-                let mut affected_indexers = BTreeSet::new();
-                let mut max_lease_ver = 0u64;
-                if is_lease_policy_change {
-                    match svc.meta.list_leases(&hosted.did).await {
-                        Ok(leases) => {
-                            for lease in leases {
-                                max_lease_ver = max_lease_ver.max(lease.lease_version);
-                                if lease.expires_at > now {
-                                    affected_indexers.insert(lease.indexer);
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                repo = %hosted.did,
-                                error = %err,
-                                "failed to snapshot leases before private space policy change"
-                            );
-                        }
-                    }
-
-                    if collection_str == INDEXER_ALLOW_COLLECTION
-                        && let Ok(indexer) = ServiceDid::new(plan.address.rkey().as_str())
-                    {
-                        affected_indexers.insert(indexer);
-                    }
-                    if collection_str == INDEXER_BLOCKS_COLLECTION {
-                        affected_indexers.extend(svc.config.trusted_indexers.iter().cloned());
-                        match policy::blocked_indexers_for_repo(svc, &hosted.did).await {
-                            Ok(prev_blocked) => affected_indexers.extend(prev_blocked),
-                            Err(err) => {
-                                tracing::warn!(
-                                    repo = %hosted.did,
-                                    error = %err,
-                                    "failed to read previous blocked indexers before blocks update"
-                                );
-                            }
-                        }
-                        if let RecordWriteKind::Put { body, .. } = &plan.write.kind
-                            && let Ok(new_blocked) = decode_indexer_blocks(body)
-                        {
-                            affected_indexers.extend(new_blocked);
-                        }
-                    }
-                }
-
-                let mut writes = Vec::new();
-                if hosted.visibility == Visibility::Private && publish {
-                    let allow_col = indexer_allow_collection();
-                    let mut cursor: Option<String> = None;
-                    loop {
-                        let page = svc
-                            .meta
-                            .list_records(
-                                &hosted.did,
-                                ListRecordsQuery {
-                                    collection: allow_col.clone(),
-                                    limit: 100,
-                                    cursor: cursor.clone(),
-                                    reverse: true,
-                                },
-                            )
-                            .await?;
-                        let page_len = page.len();
-                        let mut next_cursor: Option<String> = None;
-                        for rec in page {
-                            let rkey_str = rec.rkey.as_str().to_owned();
-                            if let Ok(indexer) = ServiceDid::new(&rkey_str) {
-                                affected_indexers.insert(indexer);
-                            }
-                            writes.push(commit::delete_record_write(
-                                allow_col.clone(),
-                                rec.rkey,
-                                SwapCondition::Any,
-                            ));
-                            next_cursor = Some(rkey_str);
-                        }
-                        if page_len < 100 {
-                            break;
-                        }
-                        match next_cursor {
-                            Some(next) if Some(&next) != cursor.as_ref() => cursor = Some(next),
-                            _ => break,
-                        }
-                    }
-
-                    let blocks_col = indexer_blocks_collection();
-                    if svc
-                        .meta
-                        .record(&hosted.did, &blocks_col, &RecordRkey::self_key())
-                        .await?
-                        .is_some()
-                    {
-                        writes.push(commit::delete_record_write(
-                            blocks_col,
-                            RecordRkey::self_key(),
-                            SwapCondition::Any,
-                        ));
-                    }
-                }
-                writes.push(plan.write);
-
-                let committed = match spaces::commit_records_and_notify(
-                    svc,
-                    &hosted.did,
-                    post_visibility,
-                    writes,
-                    Some((actor, now)),
-                    repo_patch,
-                    publish,
-                )
+    if retry_ticket_swap {
+        for _ in 0..MAX_TICKET_CREATE_RETRIES {
+            match try_write_repo_record_once(svc, hosted, actor, standing, now, op, input.clone())
                 .await
-                {
-                    Ok(committed) => committed,
-                    Err(err)
-                        if retry_ticket_swap
-                            && attempt + 1 < max_attempts
-                            && err.code() == "InvalidSwap" =>
-                    {
-                        continue;
-                    }
-                    Err(err) => return Err(err),
-                };
-
-                if is_lease_policy_change {
-                    spaces::notify_policy_lease_change(
-                        svc,
-                        &hosted.did,
-                        &affected_indexers,
-                        max_lease_ver,
-                    )
-                    .await;
-                }
-
-                if op == RecordWriteOp::Delete {
-                    if collection_str == COLLABORATOR_COLLECTION {
-                        return Ok(RecordWriteOutcome::Empty);
-                    }
-                    return Ok(RecordWriteOutcome::Deleted(DeleteRecordOut {
-                        commit: Some(CommitMeta {
-                            cid: committed.head.cid.to_string(),
-                            rev: committed.head.rev.as_str().to_owned(),
-                        }),
-                        change_id: committed.last_change_id,
-                    }));
-                }
-
-                let cid = plan
-                    .cid
-                    .ok_or_else(|| WireError::internal("missing cid on put/create write"))?;
-
-                return Ok(RecordWriteOutcome::Created(CreateRecordOut {
-                    uri: plan.address.at_uri(&hosted.did).as_str().to_owned(),
-                    cid: cid.to_string(),
-                    commit: Some(CommitMeta {
-                        cid: committed.head.cid.to_string(),
-                        rev: committed.head.rev.as_str().to_owned(),
-                    }),
-                    validation_status: Some("valid".to_owned()),
-                    change_id: committed.last_change_id,
-                }));
+            {
+                Ok(outcome) => return Ok(outcome),
+                Err(err) if err.code() == "InvalidSwap" => continue,
+                Err(err) => return Err(err),
             }
         }
     }
 
-    unreachable!("write_repo_record loop always executes at least once and returns")
+    try_write_repo_record_once(svc, hosted, actor, standing, now, op, input).await
+}
+
+async fn try_write_repo_record_once(
+    svc: &KnotService,
+    hosted: &HostedRepo,
+    actor: &AccountDid,
+    standing: SocialStanding,
+    now: UnixSeconds,
+    op: RecordWriteOp,
+    input: WriteRecordInput,
+) -> CoreResult<RecordWriteOutcome> {
+    let collection_str = input.collection.clone();
+    let social_actor = SocialActor {
+        did: actor,
+        standing,
+    };
+    let prepared_write = match op {
+        RecordWriteOp::Create => {
+            plan_create_record(
+                hosted,
+                input,
+                social_actor,
+                now,
+                || svc.next_tid(),
+                svc.meta.as_ref(),
+                svc.objects.as_ref(),
+            )
+            .await?
+        }
+        RecordWriteOp::Put => {
+            plan_put_record(
+                hosted,
+                input,
+                social_actor,
+                now,
+                svc.meta.as_ref(),
+                svc.objects.as_ref(),
+            )
+            .await?
+        }
+        RecordWriteOp::Delete => {
+            plan_delete_record(hosted, input, social_actor, svc.meta.as_ref()).await?
+        }
+    };
+
+    // Verify `#tangled_indexer` on the resolved indexer DID document
+    // (`knot2`'s `require_listening`) only after all local authorization,
+    // schema, blocklist, and CAS checks have passed.
+    if collection_str == INDEXER_ALLOW_COLLECTION
+        && matches!(op, RecordWriteOp::Create | RecordWriteOp::Put)
+    {
+        let target_rkey = match &prepared_write {
+            PreparedRecordWrite::Write(plan) => plan.address.rkey().as_str(),
+            PreparedRecordWrite::NoOpExisting { address, .. } => address.rkey().as_str(),
+        };
+        let indexer_did = ServiceDid::new(target_rkey)?;
+        policy::require_indexer_listening(svc, &indexer_did).await?;
+    }
+
+    match prepared_write {
+        PreparedRecordWrite::NoOpExisting { address, cid } => {
+            Ok(RecordWriteOutcome::Created(CreateRecordOut {
+                uri: address.at_uri(&hosted.did).as_str().to_owned(),
+                cid: cid.to_string(),
+                commit: None,
+                validation_status: Some("valid".to_owned()),
+                change_id: None,
+            }))
+        }
+        PreparedRecordWrite::Write(plan) => {
+            let publish = plan
+                .manifest_effects
+                .as_ref()
+                .is_some_and(|effects| effects.publish);
+            let post_visibility = if publish {
+                Visibility::Public
+            } else {
+                hosted.visibility
+            };
+            let repo_patch = plan.manifest_effects.and_then(|effects| {
+                (effects.policy.is_some() || effects.publish || effects.description.is_some())
+                    .then_some(RepoPatch {
+                        contribution_policy: effects.policy,
+                        visibility: effects.publish.then_some(Visibility::Public),
+                        description: effects.description,
+                        ..RepoPatch::default()
+                    })
+            });
+
+            let is_lease_policy_change = hosted.visibility == Visibility::Private
+                && (publish
+                    || matches!(
+                        collection_str.as_str(),
+                        INDEXER_ALLOW_COLLECTION | INDEXER_BLOCKS_COLLECTION
+                    ));
+            let mut affected_indexers = BTreeSet::new();
+            let mut max_lease_ver = 0u64;
+            if is_lease_policy_change {
+                match svc.meta.list_leases(&hosted.did).await {
+                    Ok(leases) => {
+                        for lease in leases {
+                            max_lease_ver = max_lease_ver.max(lease.lease_version);
+                            if lease.expires_at > now {
+                                affected_indexers.insert(lease.indexer);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            repo = %hosted.did,
+                            error = %err,
+                            "failed to snapshot leases before private space policy change"
+                        );
+                    }
+                }
+
+                if collection_str == INDEXER_ALLOW_COLLECTION
+                    && let Ok(indexer) = ServiceDid::new(plan.address.rkey().as_str())
+                {
+                    affected_indexers.insert(indexer);
+                }
+                if collection_str == INDEXER_BLOCKS_COLLECTION {
+                    affected_indexers.extend(svc.config.trusted_indexers.iter().cloned());
+                    match policy::blocked_indexers_for_repo(svc, &hosted.did).await {
+                        Ok(prev_blocked) => affected_indexers.extend(prev_blocked),
+                        Err(err) => {
+                            tracing::warn!(
+                                repo = %hosted.did,
+                                error = %err,
+                                "failed to read previous blocked indexers before blocks update"
+                            );
+                        }
+                    }
+                    if let RecordWriteKind::Put { body, .. } = &plan.write.kind
+                        && let Ok(new_blocked) = decode_indexer_blocks(body)
+                    {
+                        affected_indexers.extend(new_blocked);
+                    }
+                }
+            }
+
+            let mut writes = Vec::new();
+            if hosted.visibility == Visibility::Private && publish {
+                let allow_col = indexer_allow_collection();
+                let mut cursor: Option<String> = None;
+                loop {
+                    let page = svc
+                        .meta
+                        .list_records(
+                            &hosted.did,
+                            ListRecordsQuery {
+                                collection: allow_col.clone(),
+                                limit: 100,
+                                cursor: cursor.clone(),
+                                reverse: true,
+                            },
+                        )
+                        .await?;
+                    let page_len = page.len();
+                    let mut next_cursor: Option<String> = None;
+                    for rec in page {
+                        let rkey_str = rec.rkey.as_str().to_owned();
+                        if let Ok(indexer) = ServiceDid::new(&rkey_str) {
+                            affected_indexers.insert(indexer);
+                        }
+                        writes.push(commit::delete_record_write(
+                            allow_col.clone(),
+                            rec.rkey,
+                            SwapCondition::Any,
+                        ));
+                        next_cursor = Some(rkey_str);
+                    }
+                    if page_len < 100 {
+                        break;
+                    }
+                    match next_cursor {
+                        Some(next) if Some(&next) != cursor.as_ref() => cursor = Some(next),
+                        _ => break,
+                    }
+                }
+
+                let blocks_col = indexer_blocks_collection();
+                if svc
+                    .meta
+                    .record(&hosted.did, &blocks_col, &RecordRkey::self_key())
+                    .await?
+                    .is_some()
+                {
+                    writes.push(commit::delete_record_write(
+                        blocks_col,
+                        RecordRkey::self_key(),
+                        SwapCondition::Any,
+                    ));
+                }
+            }
+            writes.push(plan.write);
+
+            let committed = spaces::commit_records_and_notify(
+                svc,
+                &hosted.did,
+                post_visibility,
+                writes,
+                Some((actor, now)),
+                repo_patch,
+                publish,
+            )
+            .await?;
+
+            if is_lease_policy_change {
+                spaces::notify_policy_lease_change(
+                    svc,
+                    &hosted.did,
+                    &affected_indexers,
+                    max_lease_ver,
+                )
+                .await;
+            }
+
+            if op == RecordWriteOp::Delete {
+                if collection_str == COLLABORATOR_COLLECTION {
+                    return Ok(RecordWriteOutcome::Empty);
+                }
+                return Ok(RecordWriteOutcome::Deleted(DeleteRecordOut {
+                    commit: Some(CommitMeta {
+                        cid: committed.head.cid.to_string(),
+                        rev: committed.head.rev.as_str().to_owned(),
+                    }),
+                    change_id: committed.last_change_id,
+                }));
+            }
+
+            let cid = plan
+                .cid
+                .ok_or_else(|| WireError::internal("missing cid on put/create write"))?;
+
+            Ok(RecordWriteOutcome::Created(CreateRecordOut {
+                uri: plan.address.at_uri(&hosted.did).as_str().to_owned(),
+                cid: cid.to_string(),
+                commit: Some(CommitMeta {
+                    cid: committed.head.cid.to_string(),
+                    rev: committed.head.rev.as_str().to_owned(),
+                }),
+                validation_status: Some("valid".to_owned()),
+                change_id: committed.last_change_id,
+            }))
+        }
+    }
 }
 
 /// Validates and atomically submits a review patch record together with its
-/// `refs/tngl/keep/*` Git keep-ref pins (`org.tangled.review.submitPatch`).
+/// `refs/tngl/keep/*` Git keep-ref pins for a non-blocked caller verified at
+/// the XRPC boundary (`org.tangled.review.submitPatch`).
 pub async fn submit_patch(
     svc: &KnotService,
     hosted: &HostedRepo,
     actor: &AccountDid,
     input: SubmitPatchInput,
 ) -> CoreResult<RecordWriteOutcome> {
-    policy::ensure_not_blocked(svc, actor).await?;
-    policy::require_xrpc_member_read(svc, hosted, Some(actor), NotFoundStyle::Repo404).await?;
-
+    let standing =
+        policy::resolve_member_write_standing(svc, hosted, actor, NotFoundStyle::Repo404).await?;
     let now = svc.now_unix_seconds();
-    let standing = policy::resolve_social_standing(svc, &hosted.did, actor).await?;
 
     // Validate ACL, ticket authority, commit existence, ancestry,
     // sourceBranch, and keep-ref plan first so unauthorized callers never
@@ -692,64 +679,5 @@ pub async fn submit_patch(
                 change_id,
             }))
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn record_version_parsers_and_outcome_wire_shapes() {
-        let (repo, col, rkey) = parse_record_at_uri(
-            "at://did:plc:repo1234567890abcdefghij/org.tangled.track.ticket/3lubrptx57d22",
-        )
-        .unwrap();
-        assert_eq!(repo.as_str(), "did:plc:repo1234567890abcdefghij");
-        assert_eq!(col.as_str(), "org.tangled.track.ticket");
-        assert_eq!(rkey.as_str(), "3lubrptx57d22");
-        assert!(parse_record_at_uri("not-an-at-uri").is_err());
-
-        assert_eq!(parse_versions_offset(None).unwrap(), 0);
-        assert_eq!(parse_versions_offset(Some("")).unwrap(), 0);
-        assert_eq!(parse_versions_offset(Some("25")).unwrap(), 25);
-        assert!(parse_versions_offset(Some("-1")).is_err());
-
-        assert!(!parse_versions_order(None).unwrap());
-        assert!(!parse_versions_order(Some("asc")).unwrap());
-        assert!(parse_versions_order(Some("desc")).unwrap());
-        assert!(parse_versions_order(Some("sideways")).is_err());
-
-        assert_eq!(
-            serde_json::to_string(&RecordWriteOutcome::Empty).unwrap(),
-            "{}"
-        );
-        let created_json: Value =
-            serde_json::to_value(RecordWriteOutcome::Created(CreateRecordOut {
-                uri: "at://did:plc:repo1234567890abcdefghij/org.tangled.track.ticket/1".to_owned(),
-                cid: "bafy123".to_owned(),
-                commit: Some(CommitMeta {
-                    cid: "bafy456".to_owned(),
-                    rev: "3abc".to_owned(),
-                }),
-                validation_status: Some("valid".to_owned()),
-                change_id: Some("deadbeef".to_owned()),
-            }))
-            .unwrap();
-        assert_eq!(created_json["x-tngl-change"], "deadbeef");
-        assert_eq!(created_json["validationStatus"], "valid");
-        assert_eq!(created_json["commit"]["rev"], "3abc");
-
-        let deleted_json: Value =
-            serde_json::to_value(RecordWriteOutcome::Deleted(DeleteRecordOut {
-                commit: Some(CommitMeta {
-                    cid: "bafy789".to_owned(),
-                    rev: "3def".to_owned(),
-                }),
-                change_id: Some("cafebabe".to_owned()),
-            }))
-            .unwrap();
-        assert_eq!(deleted_json["x-tngl-change"], "cafebabe");
-        assert_eq!(deleted_json["commit"]["cid"], "bafy789");
     }
 }

@@ -16,10 +16,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Router, middleware};
 use bytes::Bytes;
-use flate2::write::GzDecoder;
+use flate2::write::MultiGzDecoder;
 use futures::StreamExt;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
-use prusik_core::CoreRequest;
 use prusik_core::domain::compute::{
     ComputeContext, execute_archive, execute_compact, execute_local_fork, execute_receive_pack,
     execute_remote_sync, execute_upload_pack,
@@ -27,18 +26,18 @@ use prusik_core::domain::compute::{
 use prusik_core::domain::identity::KNOT_VERSION;
 use prusik_core::transport::format_xrpc_archive_response;
 use prusik_core::transport::transfer::format_git_upload_archive_response;
+use prusik_core::{CoreRequest, NATIVE_MAX_ARCHIVE_BYTES};
 use prusik_ports::{
     ArchiveComputeRequest, ArchiveWireMode, Clock, CompactionRequest, Entropy, HttpClient,
     LocalForkRequest, ObjectStore, PortError, RemoteSyncRequest,
 };
-use prusik_reads::ReadBudgets;
 use prusik_types::{ObjectFormat, PackLimits, RepoDid, WireError, constant_time_eq};
 use serde::Serialize;
 use tower_http::trace::TraceLayer;
 
 use crate::http_util::{
-    GuardMode, InboundRequestGuard, core_bytes_response_to_axum, inbound_request_guard,
-    wire_error_response,
+    BoundedBodyError, GuardMode, InboundRequestGuard, core_bytes_response_to_axum,
+    inbound_request_guard, read_bounded_body, wire_error_response,
 };
 use crate::{
     DEFAULT_MAX_CONCURRENT_REQUESTS, DEFAULT_REQUEST_TIMEOUT, DEFAULT_XRPC_MAX_BODY_BYTES,
@@ -51,7 +50,7 @@ use crate::{
 pub const DEFAULT_COMPUTE_MAX_BODY_BYTES: usize = 1024 * 1024 * 1024 + 1024 * 1024;
 
 const MAX_UPLOAD_PACK_REQUEST_BYTES: usize = 16 * 1024 * 1024;
-const RECEIVE_PACK_PKT_HEADER_HEADROOM_BYTES: u64 = 64 * 1024;
+const RECEIVE_PACK_PKT_HEADER_HEADROOM_BYTES: u64 = 1024 * 1024;
 
 /// Header carrying the target repository DID on streaming binary compute
 /// endpoints (`receive-pack`, `upload-pack`).
@@ -187,28 +186,22 @@ async fn read_json_body<T: serde::de::DeserializeOwned>(
     let (parts, body) = req.into_parts();
     verify_compute_auth(&parts.headers, &state.shared_secret)?;
     let json_limit = state.max_body_bytes.min(DEFAULT_XRPC_MAX_BODY_BYTES);
-    if parts
-        .headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .is_some_and(|len| len > json_limit)
-    {
-        return Err(wire_error_with_size_limit(
-            &WireError::request_too_large(format!(
-                "compute request body exceeds {json_limit} byte limit"
-            )),
-            Some(json_limit as u64),
-        ));
-    }
-    let bytes = axum::body::to_bytes(body, json_limit).await.map_err(|_| {
-        wire_error_with_size_limit(
-            &WireError::request_too_large(format!(
-                "compute request body exceeds {json_limit} byte limit"
-            )),
-            Some(json_limit as u64),
-        )
-    })?;
+    let bytes = match read_bounded_body(&parts.headers, body, json_limit).await {
+        Ok(bytes) => bytes,
+        Err(BoundedBodyError::TooLarge { limit }) => {
+            return Err(wire_error_with_size_limit(
+                &WireError::request_too_large(format!(
+                    "compute request body exceeds {limit} byte limit"
+                )),
+                Some(limit as u64),
+            ));
+        }
+        Err(BoundedBodyError::Read(err)) => {
+            return Err(wire_error_response(&WireError::invalid_request(format!(
+                "failed to read compute request body: {err}"
+            ))));
+        }
+    };
 
     serde_json::from_slice(&bytes)
         .map_err(|e| wire_error_response(&WireError::invalid_request(format!("invalid JSON: {e}"))))
@@ -245,6 +238,46 @@ impl Write for BoundedVecWriter {
     }
 }
 
+enum RequestEncoding {
+    Identity,
+    Gzip,
+}
+
+fn parse_content_encoding(headers: &HeaderMap, label: &str) -> Result<RequestEncoding, Response> {
+    let mut encodings = Vec::new();
+    for val in headers.get_all(header::CONTENT_ENCODING) {
+        let Ok(raw) = val.to_str() else {
+            return Err(wire_error_response(&WireError::named(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "UnsupportedMediaType",
+                format!("invalid Content-Encoding header for {label}"),
+            )));
+        };
+        for token in raw.split(',') {
+            let trimmed = token.trim();
+            if !trimmed.is_empty() {
+                encodings.push(trimmed);
+            }
+        }
+    }
+
+    match encodings.as_slice() {
+        [] => Ok(RequestEncoding::Identity),
+        [enc] if enc.eq_ignore_ascii_case("identity") => Ok(RequestEncoding::Identity),
+        [enc] if enc.eq_ignore_ascii_case("gzip") || enc.eq_ignore_ascii_case("x-gzip") => {
+            Ok(RequestEncoding::Gzip)
+        }
+        other => Err(wire_error_response(&WireError::named(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "UnsupportedMediaType",
+            format!(
+                "unsupported Content-Encoding {:?} for {label}",
+                other.join(", ")
+            ),
+        ))),
+    }
+}
+
 async fn read_streaming_body(
     headers: &HeaderMap,
     body: Body,
@@ -252,38 +285,31 @@ async fn read_streaming_body(
     max_decompressed_bytes: usize,
     label: &str,
 ) -> Result<Bytes, Response> {
-    if headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .is_some_and(|len| len > max_compressed_bytes)
-    {
-        return Err(wire_error_with_size_limit(
-            &WireError::request_too_large(format!(
-                "{label} body exceeds {max_compressed_bytes} byte limit"
-            )),
-            Some(max_compressed_bytes as u64),
-        ));
-    }
-
-    let is_gzip = headers
-        .get(header::CONTENT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|enc| enc.trim().eq_ignore_ascii_case("gzip"));
-
-    let mut stream = body.into_data_stream();
-    let mut compressed_seen = 0usize;
-
-    if is_gzip {
-        let mut decoder = GzDecoder::new(BoundedVecWriter::new(max_decompressed_bytes));
-        while let Some(chunk_res) = stream.next().await {
-            let chunk = chunk_res.map_err(|err| {
-                wire_error_response(&WireError::invalid_request(format!(
-                    "failed to read {label} request body: {err}"
-                )))
-            })?;
-            compressed_seen = compressed_seen.saturating_add(chunk.len());
-            if compressed_seen > max_compressed_bytes {
+    match parse_content_encoding(headers, label)? {
+        RequestEncoding::Identity => {
+            let effective_limit = max_compressed_bytes.min(max_decompressed_bytes);
+            match read_bounded_body(headers, body, effective_limit).await {
+                Ok(bytes) => Ok(bytes),
+                Err(BoundedBodyError::TooLarge { limit }) => Err(wire_error_with_size_limit(
+                    &WireError::request_too_large(format!(
+                        "{label} body exceeds {limit} byte limit"
+                    )),
+                    Some(limit as u64),
+                )),
+                Err(BoundedBodyError::Read(err)) => {
+                    Err(wire_error_response(&WireError::invalid_request(format!(
+                        "failed to read {label} request body: {err}"
+                    ))))
+                }
+            }
+        }
+        RequestEncoding::Gzip => {
+            if headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .is_some_and(|len| len > max_compressed_bytes)
+            {
                 return Err(wire_error_with_size_limit(
                     &WireError::request_too_large(format!(
                         "{label} body exceeds {max_compressed_bytes} byte limit"
@@ -291,9 +317,43 @@ async fn read_streaming_body(
                     Some(max_compressed_bytes as u64),
                 ));
             }
-            if !chunk.is_empty()
-                && let Err(err) = decoder.write_all(&chunk)
-            {
+
+            let mut stream = body.into_data_stream();
+            let mut compressed_seen = 0usize;
+            let mut decoder = MultiGzDecoder::new(BoundedVecWriter::new(max_decompressed_bytes));
+
+            while let Some(chunk_res) = stream.next().await {
+                let chunk = chunk_res.map_err(|err| {
+                    wire_error_response(&WireError::invalid_request(format!(
+                        "failed to read {label} request body: {err}"
+                    )))
+                })?;
+                compressed_seen = compressed_seen.saturating_add(chunk.len());
+                if compressed_seen > max_compressed_bytes {
+                    return Err(wire_error_with_size_limit(
+                        &WireError::request_too_large(format!(
+                            "{label} body exceeds {max_compressed_bytes} byte limit"
+                        )),
+                        Some(max_compressed_bytes as u64),
+                    ));
+                }
+                if !chunk.is_empty()
+                    && let Err(err) = decoder.write_all(&chunk)
+                {
+                    if decoder.get_ref().exceeded {
+                        return Err(wire_error_with_size_limit(
+                            &WireError::request_too_large(format!(
+                                "decompressed {label} body exceeds {max_decompressed_bytes} byte limit"
+                            )),
+                            Some(max_decompressed_bytes as u64),
+                        ));
+                    }
+                    return Err(wire_error_response(&WireError::invalid_request(format!(
+                        "invalid gzip {label} body: {err}"
+                    ))));
+                }
+            }
+            if let Err(err) = decoder.try_finish() {
                 if decoder.get_ref().exceeded {
                     return Err(wire_error_with_size_limit(
                         &WireError::request_too_large(format!(
@@ -306,46 +366,13 @@ async fn read_streaming_body(
                     "invalid gzip {label} body: {err}"
                 ))));
             }
-        }
-        if let Err(err) = decoder.try_finish() {
-            if decoder.get_ref().exceeded {
-                return Err(wire_error_with_size_limit(
-                    &WireError::request_too_large(format!(
-                        "decompressed {label} body exceeds {max_decompressed_bytes} byte limit"
-                    )),
-                    Some(max_decompressed_bytes as u64),
-                ));
-            }
-            return Err(wire_error_response(&WireError::invalid_request(format!(
-                "invalid gzip {label} body: {err}"
-            ))));
-        }
-        let writer = decoder.finish().map_err(|err| {
-            wire_error_response(&WireError::invalid_request(format!(
-                "invalid gzip {label} body: {err}"
-            )))
-        })?;
-        Ok(Bytes::from(writer.buf))
-    } else {
-        let mut raw = Vec::new();
-        while let Some(chunk_res) = stream.next().await {
-            let chunk = chunk_res.map_err(|err| {
+            let writer = decoder.finish().map_err(|err| {
                 wire_error_response(&WireError::invalid_request(format!(
-                    "failed to read {label} request body: {err}"
+                    "invalid gzip {label} body: {err}"
                 )))
             })?;
-            compressed_seen = compressed_seen.saturating_add(chunk.len());
-            if compressed_seen > max_compressed_bytes {
-                return Err(wire_error_with_size_limit(
-                    &WireError::request_too_large(format!(
-                        "{label} body exceeds {max_compressed_bytes} byte limit"
-                    )),
-                    Some(max_compressed_bytes as u64),
-                ));
-            }
-            raw.extend_from_slice(&chunk);
+            Ok(Bytes::from(writer.buf))
         }
-        Ok(Bytes::from(raw))
     }
 }
 
@@ -575,10 +602,7 @@ async fn handle_archive(State(state): State<Arc<ComputeServerState>>, req: Reque
     let archive = match execute_archive(&ctx, &payload).await {
         Ok(archive) => archive,
         Err(err) => {
-            return wire_error_with_size_limit(
-                &err,
-                Some(ReadBudgets::native_default().max_archive_bytes),
-            );
+            return wire_error_with_size_limit(&err, Some(NATIVE_MAX_ARCHIVE_BYTES));
         }
     };
 
@@ -587,25 +611,23 @@ async fn handle_archive(State(state): State<Arc<ComputeServerState>>, req: Reque
         ArchiveWireMode::Xrpc {
             visibility,
             service_url,
+            if_match,
             if_none_match,
             if_range,
             range,
         } => {
             let mut synthetic_headers = HeaderMap::new();
-            if let Some(val) = if_none_match.as_deref()
-                && let Ok(hv) = HeaderValue::from_str(val)
-            {
-                synthetic_headers.insert(header::IF_NONE_MATCH, hv);
-            }
-            if let Some(val) = if_range.as_deref()
-                && let Ok(hv) = HeaderValue::from_str(val)
-            {
-                synthetic_headers.insert(header::IF_RANGE, hv);
-            }
-            if let Some(val) = range.as_deref()
-                && let Ok(hv) = HeaderValue::from_str(val)
-            {
-                synthetic_headers.insert(header::RANGE, hv);
+            for (name, raw) in [
+                (header::IF_MATCH, if_match.as_deref()),
+                (header::IF_NONE_MATCH, if_none_match.as_deref()),
+                (header::IF_RANGE, if_range.as_deref()),
+                (header::RANGE, range.as_deref()),
+            ] {
+                if let Some(val) = raw
+                    && let Ok(hv) = HeaderValue::from_str(val)
+                {
+                    synthetic_headers.insert(name, hv);
+                }
             }
             let synthetic_req = CoreRequest {
                 method: http::Method::GET,
@@ -634,12 +656,12 @@ mod tests {
     use prusik_git::{ingest_pack, pack_object_key, write_flush, write_str};
     use prusik_ports::{
         OffloadedCompactionResult, OffloadedReceivePackResult, PackMeta, PackState, PutOptions,
-        RemoteSyncSummary, RepoGitSnapshot, encode_git_snapshot_ndjson_gz, staged_snapshot_key,
+        RemoteSyncSummary, RepoGitSnapshot, staged_snapshot_key,
     };
     use prusik_testutil::git_fixtures::{
         build_receive_pack_body, compute_object_oid, make_commit, make_tree,
     };
-    use prusik_testutil::write_pack_from_objects;
+    use prusik_testutil::{encode_git_snapshot_ndjson_gz, write_pack_from_objects};
     use prusik_types::{BranchName, ObjectFormat, ObjectKind, Oid, RefName, Tid, Visibility};
     use tower::ServiceExt;
 
@@ -1155,6 +1177,7 @@ mod tests {
             wire: ArchiveWireMode::Xrpc {
                 visibility: Visibility::Public,
                 service_url: "https://knot.example.test".into(),
+                if_match: None,
                 if_none_match: None,
                 if_range: None,
                 range: None,
@@ -1191,11 +1214,46 @@ mod tests {
             .unwrap();
         assert!(arch_bytes.starts_with(&[0x1f, 0x8b]));
 
+        // Conditional If-Match mismatch returns 412 Precondition Failed, and
+        // matching If-Match succeeds with 200 OK.
+        let if_match_fail_req = ArchiveComputeRequest {
+            wire: ArchiveWireMode::Xrpc {
+                visibility: Visibility::Public,
+                service_url: "https://knot.example.test".into(),
+                if_match: Some("\"stale-etag\"".into()),
+                if_none_match: None,
+                if_range: None,
+                range: None,
+            },
+            ..xrpc_req.clone()
+        };
+        let if_match_fail_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(http::Method::POST)
+                    .uri("/_internal/compute/archive")
+                    .header(header::AUTHORIZATION, "Bearer stream-secret")
+                    .body(Body::from(serde_json::to_vec(&if_match_fail_req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(if_match_fail_resp.status(), StatusCode::PRECONDITION_FAILED);
+        assert_eq!(
+            if_match_fail_resp
+                .headers()
+                .get(header::ETAG)
+                .and_then(|v| v.to_str().ok()),
+            Some(etag.as_str())
+        );
+
         // Conditional If-None-Match returns 304 Not Modified.
         let cond_req = ArchiveComputeRequest {
             wire: ArchiveWireMode::Xrpc {
                 visibility: Visibility::Public,
                 service_url: "https://knot.example.test".into(),
+                if_match: Some(etag.clone()),
                 if_none_match: Some(etag),
                 if_range: None,
                 range: None,
@@ -1250,5 +1308,90 @@ mod tests {
             .await
             .unwrap();
         assert!(git_wire_bytes.starts_with(b"0008ACK\n0000"));
+    }
+
+    #[tokio::test]
+    async fn streaming_body_supports_multi_member_gzip_rejects_bad_encoding_and_maps_io_to_400() {
+        use std::io::Write as _;
+
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        // 1. Multi-member RFC 1952 gzip stream decompresses completely.
+        let mut multi_gz = Vec::new();
+        for part in [&b"first-member-"[..], &b"second-member"[..]] {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(part).unwrap();
+            multi_gz.extend_from_slice(&enc.finish().unwrap());
+        }
+        let mut gz_headers = HeaderMap::new();
+        gz_headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        let decoded = read_streaming_body(
+            &gz_headers,
+            Body::from(multi_gz),
+            4096,
+            4096,
+            "receive-pack",
+        )
+        .await
+        .unwrap();
+        assert_eq!(decoded.as_ref(), b"first-member-second-member");
+
+        // 2. Unsupported Content-Encoding (`deflate`, `br`) returns 415.
+        for enc in ["deflate", "br", "gzip, gzip"] {
+            let mut bad_headers = HeaderMap::new();
+            bad_headers.insert(
+                header::CONTENT_ENCODING,
+                HeaderValue::from_str(enc).unwrap(),
+            );
+            let err_resp =
+                read_streaming_body(&bad_headers, Body::from("raw"), 4096, 4096, "receive-pack")
+                    .await
+                    .unwrap_err();
+            assert_eq!(
+                err_resp.status(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "enc={enc}"
+            );
+        }
+
+        // 3. Uncompressed branch enforces
+        //    `max_compressed.min(max_decompressed)`.
+        let too_large = read_streaming_body(
+            &HeaderMap::new(),
+            Body::from(vec![b'x'; 20]),
+            1024,
+            16,
+            "receive-pack",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            too_large
+                .headers()
+                .get(HEADER_SIZE_LIMIT)
+                .and_then(|v| v.to_str().ok()),
+            Some("16")
+        );
+
+        // 4. Transport I/O error on JSON and streaming bodies returns 400
+        //    without `X-Prusik-Size-Limit` (never misclassified as 413).
+        let app = compute_router(test_compute_state("io-secret", 4096));
+        let failing_stream =
+            futures::stream::once(async { Err::<Bytes, _>(std::io::Error::other("rst_stream")) });
+        let json_io_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(http::Method::POST)
+                    .uri("/_internal/compute/compact")
+                    .header(header::AUTHORIZATION, "Bearer io-secret")
+                    .body(Body::from_stream(failing_stream))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(json_io_resp.status(), StatusCode::BAD_REQUEST);
+        assert!(json_io_resp.headers().get(HEADER_SIZE_LIMIT).is_none());
     }
 }

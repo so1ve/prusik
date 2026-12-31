@@ -1,6 +1,8 @@
 //! JSON RPC dispatchers for per-repository Durable Object operations and alarm
 //! maintenance queries.
 
+use std::borrow::Cow;
+
 use prusik_ports::{
     CommitGraphQuery, CompactionSwapTx, HandoverRecord, HostedRepo, ImportState,
     ListRecordVersionsQuery, ListRecordsQuery, PackIndex, PackState, PortError, PushCommitTx,
@@ -14,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{atproto, git, lfs, lifecycle, maintenance, schema, social, spaces};
 use crate::rpc_util::{encode_b64, encode_err, encode_ok, encode_result, parse_payload};
-use crate::session::{SqlSession, admit_jti_in_table};
+use crate::session::{JtiTable, SqlSession, admit_jti_in_table};
 
 /// Default grace period (seconds) before sweeping newly recorded LFS objects
 /// that are not referenced by any live Git ref.
@@ -80,104 +82,104 @@ pub struct OutboxFailureInfo {
     pub next_retry_at_secs: i64,
 }
 
-#[derive(Deserialize)]
-struct LookupObjectsReq {
-    oids: Vec<Oid>,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LookupObjectsReq<'a> {
+    pub oids: Cow<'a, [Oid]>,
     #[serde(default)]
-    max_delta_depth: usize,
+    pub max_delta_depth: usize,
 }
 
-#[derive(Deserialize)]
-struct PrefetchCommitGraphReq {
-    starts: Vec<Oid>,
-    stop_at: Vec<Oid>,
-    limit: usize,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrefetchCommitGraphReq<'a> {
+    pub starts: Cow<'a, [Oid]>,
+    pub stop_at: Cow<'a, [Oid]>,
+    pub limit: usize,
 }
 
-#[derive(Deserialize)]
-struct TipReq {
-    tip: Oid,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TipReq {
+    pub tip: Oid,
 }
 
-#[derive(Deserialize)]
-struct ScheduleCompactionReq {
-    delay_secs: u64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleCompactionReq {
+    pub delay_secs: u64,
 }
 
-#[derive(Deserialize)]
-struct RecordLfsObjectReq {
-    oid: Sha256Digest,
-    size: u64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordLfsObjectReq {
+    pub oid: Sha256Digest,
+    pub size: u64,
 }
 
-#[derive(Deserialize)]
-struct LfsOidsReq {
-    oids: Vec<Sha256Digest>,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LfsOidsReq<'a> {
+    pub oids: Cow<'a, [Sha256Digest]>,
 }
 
-#[derive(Deserialize)]
-struct RecordKeyReq {
-    collection: RecordCollection,
-    rkey: RecordRkey,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordKeyReq<'a> {
+    pub collection: Cow<'a, RecordCollection>,
+    pub rkey: Cow<'a, RecordRkey>,
 }
 
-#[derive(Deserialize)]
-struct HistoricalRecordBlocksReq {
-    cids: Vec<RecordCid>,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoricalRecordBlocksReq<'a> {
+    pub cids: Cow<'a, [RecordCid]>,
 }
 
-#[derive(Deserialize)]
-struct ExportCarReq {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportCarReq<'a> {
     #[serde(default)]
-    path_filter: Option<String>,
+    pub path_filter: Option<Cow<'a, str>>,
 }
 
-#[derive(Deserialize)]
-struct BlobCidReq {
-    cid: BlobCid,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobCidReq {
+    pub cid: BlobCid,
 }
 
-#[derive(Deserialize)]
-struct ListBlobsReq {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListBlobsReq<'a> {
     #[serde(default)]
-    since: Option<Tid>,
+    pub since: Option<Tid>,
     #[serde(default)]
-    cursor: Option<String>,
-    limit: u32,
+    pub cursor: Option<Cow<'a, str>>,
+    pub limit: u32,
 }
 
-#[derive(Deserialize)]
-struct AdmitJtiReq {
-    issuer: AccountDid,
-    jti: String,
-    expires_micros: u64,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdmitJtiReq<'a> {
+    pub issuer: Cow<'a, AccountDid>,
+    pub jti: Cow<'a, str>,
+    pub expires_micros: u64,
 }
 
-#[derive(Deserialize)]
-struct ActorReq {
-    actor: AccountDid,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActorReq<'a> {
+    pub actor: Cow<'a, AccountDid>,
 }
 
-#[derive(Deserialize)]
-struct CollectionReq {
-    collection: RecordCollection,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollectionReq<'a> {
+    pub collection: Cow<'a, RecordCollection>,
 }
 
-#[derive(Deserialize)]
-struct ListPrivateOpsReq {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListPrivateOpsReq {
     #[serde(default)]
-    since: Option<Tid>,
-    limit: u32,
+    pub since: Option<Tid>,
+    pub limit: u32,
 }
 
-#[derive(Deserialize)]
-struct RevReq {
-    rev: Tid,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevReq {
+    pub rev: Tid,
 }
 
-#[derive(Deserialize)]
-struct NowReq {
-    now: UnixSeconds,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NowReq {
+    pub now: UnixSeconds,
 }
 
 /// Validates a staged `commitPush` payload before streaming its out-of-band
@@ -330,7 +332,7 @@ fn dispatch_repo_rpc_inner<S: SqlSession + ?Sized>(
             Ok(RepoRpcOutcome::ok(&refs, hints, None))
         }
         "lookupObjects" => {
-            let req: LookupObjectsReq = parse_payload(method, payload_json)?;
+            let req: LookupObjectsReq<'static> = parse_payload(method, payload_json)?;
             schema::require_repo_meta(session)?;
             let locs = git::lookup_objects(session, &req.oids, req.max_delta_depth)?;
             Ok(RepoRpcOutcome::ok(&locs, hints, None))
@@ -346,7 +348,7 @@ fn dispatch_repo_rpc_inner<S: SqlSession + ?Sized>(
             Ok(RepoRpcOutcome::ok(&packs, hints, None))
         }
         "prefetchCommitGraph" => {
-            let req: PrefetchCommitGraphReq = parse_payload(method, payload_json)?;
+            let req: PrefetchCommitGraphReq<'static> = parse_payload(method, payload_json)?;
             schema::require_repo_meta(session)?;
             let rows = git::prefetch_commit_graph(session, &req.starts, &req.stop_at, req.limit)?;
             Ok(RepoRpcOutcome::ok(&rows, hints, None))
@@ -391,7 +393,7 @@ fn dispatch_repo_rpc_inner<S: SqlSession + ?Sized>(
             Ok(RepoRpcOutcome::ok(&(), hints, None))
         }
         "lookupLfsObjects" => {
-            let req: LfsOidsReq = parse_payload(method, payload_json)?;
+            let req: LfsOidsReq<'static> = parse_payload(method, payload_json)?;
             schema::require_repo_meta(session)?;
             let found = lfs::lookup_lfs_objects(session, &req.oids)?;
             if req.oids.iter().any(|oid| !found.contains_key(oid)) {
@@ -406,7 +408,7 @@ fn dispatch_repo_rpc_inner<S: SqlSession + ?Sized>(
             Ok(RepoRpcOutcome::ok(&objs, hints, None))
         }
         "deleteLfsObjects" => {
-            let req: LfsOidsReq = parse_payload(method, payload_json)?;
+            let req: LfsOidsReq<'static> = parse_payload(method, payload_json)?;
             schema::require_repo_meta(session)?;
             let deleted = lfs::delete_lfs_objects(session, &req.oids)?;
             Ok(RepoRpcOutcome::ok(&deleted, hints, None))
@@ -426,8 +428,8 @@ fn dispatch_repo_rpc_inner<S: SqlSession + ?Sized>(
             Ok(RepoRpcOutcome::ok(&(), hints, None))
         }
         "getRecord" => {
-            let req: RecordKeyReq = parse_payload(method, payload_json)?;
-            let rec = atproto::record(session, req.collection, req.rkey)?;
+            let req: RecordKeyReq<'static> = parse_payload(method, payload_json)?;
+            let rec = atproto::record(session, req.collection.into_owned(), req.rkey.into_owned())?;
             Ok(RepoRpcOutcome::ok(&rec, hints, None))
         }
         "listRecords" => {
@@ -449,7 +451,7 @@ fn dispatch_repo_rpc_inner<S: SqlSession + ?Sized>(
             Ok(RepoRpcOutcome::ok(&page, hints, None))
         }
         "historicalRecordBlocks" => {
-            let req: HistoricalRecordBlocksReq = parse_payload(method, payload_json)?;
+            let req: HistoricalRecordBlocksReq<'static> = parse_payload(method, payload_json)?;
             let blocks = atproto::historical_record_blocks(session, &req.cids)?;
             Ok(RepoRpcOutcome::ok(&blocks, hints, None))
         }
@@ -462,7 +464,7 @@ fn dispatch_repo_rpc_inner<S: SqlSession + ?Sized>(
             Ok(RepoRpcOutcome::ok(&head, hints, None))
         }
         "exportCar" => {
-            let req: ExportCarReq = parse_payload(method, payload_json)?;
+            let req: ExportCarReq<'static> = parse_payload(method, payload_json)?;
             let car = atproto::export_car(session, req.path_filter.as_deref())?;
             let car_b64 = car.as_deref().map(encode_b64);
             Ok(RepoRpcOutcome::ok(&car_b64, hints, None))
@@ -479,18 +481,18 @@ fn dispatch_repo_rpc_inner<S: SqlSession + ?Sized>(
             Ok(RepoRpcOutcome::ok(&meta, hints, None))
         }
         "listBlobs" => {
-            let req: ListBlobsReq = parse_payload(method, payload_json)?;
+            let req: ListBlobsReq<'static> = parse_payload(method, payload_json)?;
             schema::require_repo_meta(session)?;
             let page = atproto::list_blobs(session, req.since, req.cursor.as_deref(), req.limit)?;
             Ok(RepoRpcOutcome::ok(&page, hints, None))
         }
         "admitJti" => {
-            let req: AdmitJtiReq = parse_payload(method, payload_json)?;
+            let req: AdmitJtiReq<'static> = parse_payload(method, payload_json)?;
             let admitted = session.transaction(|tx| {
                 schema::require_repo_meta(tx)?;
                 admit_jti_in_table(
                     tx,
-                    "jti_seen",
+                    JtiTable::Repo,
                     &req.issuer,
                     &req.jti,
                     req.expires_micros,
@@ -500,22 +502,26 @@ fn dispatch_repo_rpc_inner<S: SqlSession + ?Sized>(
             Ok(RepoRpcOutcome::ok(&admitted, hints, None))
         }
         "socialStanding" => {
-            let req: ActorReq = parse_payload(method, payload_json)?;
+            let req: ActorReq<'static> = parse_payload(method, payload_json)?;
             let standing = social::social_standing(session, &req.actor)?;
             Ok(RepoRpcOutcome::ok(&standing, hints, None))
         }
         "getSocialEntry" => {
-            let req: RecordKeyReq = parse_payload(method, payload_json)?;
-            let entry = social::get_social_entry(session, req.collection, req.rkey)?;
+            let req: RecordKeyReq<'static> = parse_payload(method, payload_json)?;
+            let entry = social::get_social_entry(
+                session,
+                req.collection.into_owned(),
+                req.rkey.into_owned(),
+            )?;
             Ok(RepoRpcOutcome::ok(&entry, hints, None))
         }
         "listSocialEntries" => {
-            let req: CollectionReq = parse_payload(method, payload_json)?;
+            let req: CollectionReq<'static> = parse_payload(method, payload_json)?;
             let entries = social::list_social_entries(session, &req.collection)?;
             Ok(RepoRpcOutcome::ok(&entries, hints, None))
         }
         "maxNumericSocialRkey" => {
-            let req: CollectionReq = parse_payload(method, payload_json)?;
+            let req: CollectionReq<'static> = parse_payload(method, payload_json)?;
             let max_rkey = social::max_numeric_social_rkey(session, &req.collection)?;
             Ok(RepoRpcOutcome::ok(&max_rkey, hints, None))
         }
@@ -561,27 +567,27 @@ const fn default_outbox_alarm_batch() -> u32 {
     DEFAULT_OUTBOX_ALARM_BATCH
 }
 
-#[derive(Deserialize)]
-struct PendingOutboxAlarmReq {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingOutboxAlarmReq {
     #[serde(default = "default_outbox_alarm_batch")]
-    limit: u32,
+    pub limit: u32,
 }
 
-#[derive(Deserialize)]
-struct ExpiredRetiringPacksReq {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpiredRetiringPacksReq {
     #[serde(default)]
-    limit: Option<u32>,
+    pub limit: Option<u32>,
 }
 
-#[derive(Deserialize)]
-struct PackIdsReq {
-    pack_ids: Vec<String>,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackIdsReq {
+    pub pack_ids: Vec<String>,
 }
 
-#[derive(Deserialize)]
-struct DeferRetiringPacksReq {
-    pack_ids: Vec<String>,
-    next_retiring_at_secs: i64,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeferRetiringPacksReq {
+    pub pack_ids: Vec<String>,
+    pub next_retiring_at_secs: i64,
 }
 
 /// Dispatches `RepoDO` alarm/maintenance SQL queries and returns a JSON
@@ -593,7 +599,6 @@ pub fn dispatch_repo_alarm_rpc<S: SqlSession + ?Sized>(
     now_secs: i64,
 ) -> String {
     match method {
-        "loadRepoMeta" => encode_result(&schema::load_repo_meta(session)),
         "pendingOutbox" => encode_result(
             &parse_payload::<PendingOutboxAlarmReq>(method, payload_json).and_then(|req| {
                 let Some(meta) = schema::load_repo_meta(session)? else {
@@ -633,7 +638,6 @@ pub fn dispatch_repo_alarm_rpc<S: SqlSession + ?Sized>(
             }),
         ),
         "nextAlarmAtSecs" => encode_result(&maintenance::next_repo_alarm_at_secs(session)),
-        "hasLfsObjects" => encode_result(&lfs::has_lfs_objects(session)),
         _ => encode_err(&PortError::Unsupported(format!(
             "unknown RepoDO alarm RPC method: {method}"
         ))),

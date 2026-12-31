@@ -4,10 +4,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
-use futures::StreamExt;
 use prusik_ports::{
-    ByteStream, ListPage, ObjectMeta, ObjectStore, PortError, PresignRequest, PresignedUrl,
-    PutOptions, portable_async_trait,
+    ListPage, ObjectMeta, ObjectStore, PortError, PresignRequest, PresignedUrl, PutOptions,
+    portable_async_trait,
 };
 
 type Presigner =
@@ -198,21 +197,6 @@ impl ObjectStore for MemObjectStore {
     }
 }
 
-/// Drains a [`ByteStream`] into a single contiguous [`Bytes`] buffer up to
-/// `max_bytes`.
-pub async fn collect_bounded(mut stream: ByteStream, max_bytes: u64) -> Result<Bytes, PortError> {
-    let mut out = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        let new_len = (out.len() as u64).saturating_add(chunk.len() as u64);
-        if new_len > max_bytes {
-            return Err(PortError::TooLarge { limit: max_bytes });
-        }
-        out.extend_from_slice(&chunk);
-    }
-    Ok(Bytes::from(out))
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -220,25 +204,6 @@ mod tests {
     use prusik_ports::PresignMethod;
 
     use super::*;
-
-    #[test]
-    fn collect_bounded_concatenates_chunks_and_enforces_limit() {
-        futures::executor::block_on(async {
-            let chunks: ByteStream = Box::pin(futures::stream::iter([
-                Ok(Bytes::from_static(b"hello ")),
-                Ok(Bytes::from_static(b"world")),
-            ]));
-            let body = collect_bounded(chunks, 11).await.unwrap();
-            assert_eq!(body.as_ref(), b"hello world");
-
-            let chunks_over: ByteStream = Box::pin(futures::stream::iter([
-                Ok(Bytes::from_static(b"hello ")),
-                Ok(Bytes::from_static(b"world")),
-            ]));
-            let err = collect_bounded(chunks_over, 10).await.unwrap_err();
-            assert!(matches!(err, PortError::TooLarge { limit: 10 }));
-        });
-    }
 
     #[test]
     fn list_preserves_last_modified_and_presign_forwards_request() {

@@ -2,10 +2,10 @@
 //! [`prusik_protocol::xrpc::lookup_inbound`].
 
 use cid::Cid;
-use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use prusik_atproto::{VerifiedServiceJwt, extract_auth_jwt, parse_service_jwt};
 use prusik_ports::{ArchiveComputeRequest, ArchiveWireMode, HostedRepo, ListRecordVersionsQuery};
-use prusik_protocol::http_preconditions::etag_matches;
+use prusik_protocol::http_preconditions::{etag_matches, if_match_fails};
 use prusik_protocol::xrpc::types::{
     AckHandoverInput, CreateInviteCodeInput, EmptyObject, RepairHandoverInput,
 };
@@ -15,11 +15,11 @@ use prusik_protocol::xrpc::{
     EndpointAuth, EndpointSpec, FosterUploadBlob, GetImportStatus, GetRecord, GitGetArchive,
     GitGetBlame, GitGetBlob, GitGetBranch, GitGetDiff, GitGetEntry, GitGetTag, GitGetTree,
     GitListBranches, GitListCommits, GitListLanguages, GitListRefs, GitListTags, HandoverRepo,
-    ListRecordVersions, ListRecords, ListRepoOps, ListSpaces, MintLink, MintToken, PutRecord,
-    ReMintShadow, ReceivePackProbe, RedeemInviteCode, RefreshLease, RegisterNotify, RepairHandover,
-    ReserveKey, ResolveHandle, SeedRepo, SetDefaultBranch, SubmitPatch, SyncGetBlob, SyncGetBlocks,
-    SyncGetLatestCommit, SyncGetRecord, SyncGetRepo, SyncGetRepoStatus, SyncListBlobs,
-    SyncListRepos, UploadBlob, UploadPackProbe, XrpcEndpoint, XrpcMethod, XrpcQuery,
+    ListRecordVersions, ListRecords, ListRepoOps, ListSpaces, MintLink, MintToken, NotFoundStyle,
+    PutRecord, ReMintShadow, ReceivePackProbe, RedeemInviteCode, RefreshLease, RegisterNotify,
+    RepairHandover, ReserveKey, ResolveHandle, SeedRepo, SetDefaultBranch, SubmitPatch,
+    SyncGetBlob, SyncGetBlocks, SyncGetLatestCommit, SyncGetRecord, SyncGetRepo, SyncGetRepoStatus,
+    SyncListBlobs, SyncListRepos, UploadBlob, UploadPackProbe, XrpcEndpoint, XrpcMethod, XrpcQuery,
     lookup_inbound,
 };
 use prusik_reads::{
@@ -44,7 +44,7 @@ use crate::domain::social::{self, RecordWriteOp};
 use crate::domain::{compute, handover, identity, repo, spaces, sync};
 use crate::http_types::{
     ComputeStreamSpec, ConditionalRangeSpec, CoreBody, CoreRequest, CoreResponse, CoreResult,
-    apply_link_token_security_headers, conditional_range_response, if_match_fails, parse_json_body,
+    apply_link_token_security_headers, conditional_range_response, parse_json_body,
     parse_optional_json_body,
 };
 
@@ -346,8 +346,8 @@ struct ListRecordVersionsQueryParams {
     limit: u32,
     #[query(parse = "social::parse_versions_offset")]
     cursor: usize,
-    #[query(parse = "social::parse_versions_order")]
-    order: bool,
+    #[query(rename = "order", parse = "social::parse_versions_newest_first")]
+    newest_first: bool,
 }
 
 const fn git_read_cache_control(visibility: Visibility) -> &'static str {
@@ -518,9 +518,6 @@ async fn dispatch_xrpc(
     };
 
     resp = resp.with_verified_link(verified_link.as_ref());
-    if req.method == Method::HEAD {
-        strip_body_for_head(&mut resp);
-    }
 
     Ok(resp)
 }
@@ -569,7 +566,7 @@ async fn dispatch_atproto_sync(
                 return Ok(CoreResponse::ok_json(&sync::repo_status_deleted(&did)));
             }
 
-            Err(sync::atproto_repo_not_found())
+            Err(jwt::masked_not_found(NotFoundStyle::AtprotoRepo400))
         }
         SyncGetRepo::NSID => {
             let (repo, _) = pre_auth.into_repo_read(spec.nsid)?;
@@ -750,7 +747,7 @@ async fn dispatch_atproto_repo(
                 .registry
                 .get_repo(&repo_did)
                 .await?
-                .ok_or_else(sync::atproto_repo_not_found)?;
+                .ok_or_else(|| jwt::masked_not_found(NotFoundStyle::AtprotoRepo400))?;
             let out = social::upload_blob(
                 svc,
                 &hosted,
@@ -967,6 +964,13 @@ pub fn format_xrpc_archive_response(
     )
 }
 
+fn combined_header_values(headers: &HeaderMap, name: &HeaderName) -> Option<String> {
+    let mut iter = headers.get_all(name).iter().peekable();
+    iter.peek()?;
+    let parts: Vec<&str> = iter.filter_map(|v| v.to_str().ok()).collect();
+    Some(parts.join(", "))
+}
+
 async fn handle_git_get_archive(
     svc: &KnotService,
     req: &CoreRequest,
@@ -991,7 +995,8 @@ async fn handle_git_get_archive(
                 wire: ArchiveWireMode::Xrpc {
                     visibility: repo.visibility,
                     service_url: svc.config.service_url.as_str().to_owned(),
-                    if_none_match: req.header_str(&header::IF_NONE_MATCH).map(str::to_owned),
+                    if_match: combined_header_values(&req.headers, &header::IF_MATCH),
+                    if_none_match: combined_header_values(&req.headers, &header::IF_NONE_MATCH),
                     if_range: req.header_str(&header::IF_RANGE).map(str::to_owned),
                     range: req.header_str(&header::RANGE).map(str::to_owned),
                 },
@@ -1265,7 +1270,7 @@ async fn dispatch_tangled_misc(
                     rkey,
                     limit: q.limit,
                     offset: q.cursor,
-                    newest_first: q.order,
+                    newest_first: q.newest_first,
                 },
             )
             .await?;
@@ -1303,94 +1308,5 @@ async fn dispatch_tangled_misc(
             Ok(CoreResponse::ok_json(&out).with_static_header(header::CACHE_CONTROL, "no-store"))
         }
         other => Err(unknown_xrpc_method(req, other)),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn git_json_read_response_sets_etag_cache_control_and_handles_304_and_412() {
-        let payload = serde_json::json!({ "entries": ["a", "b"] });
-
-        let pub_req = CoreRequest::get("/xrpc/org.tangled.git.getTree");
-        let pub_resp =
-            git_json_read_response(&pub_req, Visibility::Public, false, &payload).unwrap();
-        assert_eq!(pub_resp.status, StatusCode::OK);
-        assert_eq!(
-            pub_resp.header_str(&header::CACHE_CONTROL),
-            Some("public, max-age=15, stale-while-revalidate=60")
-        );
-        let etag = pub_resp
-            .header_str(&header::ETAG)
-            .expect("missing ETag")
-            .to_owned();
-        assert!(etag.starts_with('"') && etag.ends_with('"'));
-        let expected_len = pub_resp.body.as_bytes().unwrap().len().to_string();
-        assert_eq!(
-            pub_resp.header_str(&header::CONTENT_LENGTH),
-            Some(expected_len.as_str())
-        );
-
-        let imm_resp =
-            git_json_read_response(&pub_req, Visibility::Public, true, &payload).unwrap();
-        assert_eq!(imm_resp.status, StatusCode::OK);
-        assert_eq!(
-            imm_resp.header_str(&header::CACHE_CONTROL),
-            Some("public, max-age=31536000, immutable")
-        );
-        assert_eq!(imm_resp.header_str(&header::ETAG), Some(etag.as_str()));
-
-        let priv_resp =
-            git_json_read_response(&pub_req, Visibility::Private, true, &payload).unwrap();
-        assert_eq!(priv_resp.status, StatusCode::OK);
-        assert_eq!(
-            priv_resp.header_str(&header::CACHE_CONTROL),
-            Some("private, no-store")
-        );
-        assert_eq!(priv_resp.header_str(&header::ETAG), Some(etag.as_str()));
-
-        // Matching If-None-Match -> 304 preserving Cache-Control.
-        let inm_req = CoreRequest::get("/xrpc/org.tangled.git.getTree")
-            .with_header(header::IF_NONE_MATCH, &etag);
-        let not_mod =
-            git_json_read_response(&inm_req, Visibility::Private, false, &payload).unwrap();
-        assert_eq!(not_mod.status, StatusCode::NOT_MODIFIED);
-        assert_eq!(
-            not_mod.header_str(&header::CACHE_CONTROL),
-            Some("private, no-store")
-        );
-        assert!(not_mod.body.as_bytes().unwrap().is_empty());
-
-        // Mismatched or weak If-Match -> 412 Precondition Failed even if
-        // If-None-Match also matches.
-        let weak_etag = format!("W/{etag}");
-        for bad_im in ["\"deadbeef\"", weak_etag.as_str()] {
-            let im_req = CoreRequest::get("/xrpc/org.tangled.git.getTree")
-                .with_header(header::IF_MATCH, bad_im)
-                .with_header(header::IF_NONE_MATCH, &etag);
-            let precond =
-                git_json_read_response(&im_req, Visibility::Private, false, &payload).unwrap();
-            assert_eq!(precond.status, StatusCode::PRECONDITION_FAILED);
-            assert_eq!(
-                precond.header_str(&header::CACHE_CONTROL),
-                Some("private, no-store")
-            );
-            assert_eq!(precond.header_str(&header::ETAG), Some(etag.as_str()));
-            assert!(precond.body.as_bytes().unwrap().is_empty());
-        }
-
-        // Exact OID matching respects ObjectFormat and rejects names/prefixes.
-        let sha1 = "a".repeat(40);
-        let sha256 = "b".repeat(64);
-        assert!(is_exact_commit_oid(Some(&sha1), ObjectFormat::Sha1));
-        assert!(!is_exact_commit_oid(Some(&sha1), ObjectFormat::Sha256));
-        assert!(is_exact_commit_oid(Some(&sha256), ObjectFormat::Sha256));
-        assert!(!is_exact_commit_oid(Some(&sha256), ObjectFormat::Sha1));
-        assert!(!is_exact_commit_oid(Some(&sha1[..7]), ObjectFormat::Sha1));
-        assert!(!is_exact_commit_oid(Some("main"), ObjectFormat::Sha1));
-        assert!(!is_exact_commit_oid(Some(""), ObjectFormat::Sha1));
-        assert!(!is_exact_commit_oid(None, ObjectFormat::Sha1));
     }
 }

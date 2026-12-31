@@ -17,9 +17,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::acl::{
-    NOT_ASSIGN_AUTHORITY, NOT_PATCH_AUTHORITY, NOT_STATE_AUTHORITY, Opening, SocialAction,
-    authorize, collection_noun, moderates, optional_swap_record, reject_swap_commit,
-    require_swap_record, verify_swap_cid,
+    NOT_ASSIGN_AUTHORITY, NOT_PATCH_AUTHORITY, Opening, SocialAction, authorize, collection_noun,
+    moderates, optional_swap_record, reject_swap_commit, require_swap_record, verify_swap_cid,
 };
 use crate::blobs::{ClaimedBlob, verify_blob_admission};
 use crate::patch::{
@@ -351,7 +350,6 @@ struct AuthorizedSocialTarget {
     address: RecordAddress,
     current: StoredRecord,
     entry: Option<SocialIndexEntry>,
-    is_author: bool,
 }
 
 async fn load_authorized_social_target(
@@ -378,7 +376,6 @@ async fn load_authorized_social_target(
         address,
         current,
         entry,
-        is_author,
     })
 }
 
@@ -668,13 +665,6 @@ impl WriteCtx<'_> {
                         WireError::internal(format!("stored ticket failed to decode: {err}"))
                     })?;
                 let wanted_state = draft.state.unwrap_or(stored.state);
-                let state_changed = draft.state.is_some_and(|sent| sent != stored.state);
-                if state_changed
-                    && !(edit.is_author && !self.standing.blocked)
-                    && !moderates(&self.standing)
-                {
-                    return Err(WireError::forbidden(NOT_STATE_AUTHORITY));
-                }
                 if assignee_set(draft.assignees.as_deref())
                     != assignee_set(stored.assignees.as_deref())
                     && !moderates(&self.standing)
@@ -1215,7 +1205,7 @@ pub async fn plan_delete_record(
 /// Checks whether `ancestor` is reachable from `descendant` by walking
 /// commit-graph parent edges indexed in
 /// [`RepoMetaStore::prefetch_commit_graph`].
-pub async fn is_ancestor_in_meta(
+async fn is_ancestor_in_meta(
     meta: &dyn RepoMetaStore,
     repo: &RepoDid,
     ancestor: Oid,

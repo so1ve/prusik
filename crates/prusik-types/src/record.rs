@@ -12,7 +12,12 @@ use crate::error::ParseError;
 use crate::hex::{decode_hex, lowercase_hex};
 use crate::ids::{AtUri, RecordCollection, RecordRkey, RepoDid};
 
-/// Maximum ATProto MST key length in bytes.
+/// Maximum byte length of a validated ATProto record MST key
+/// (`<collection>/<rkey>`).
+///
+/// This caps locally constructed [`RecordAddress`] keys; the `prusik-atrepo`
+/// MST decoder enforces a larger structural ceiling
+/// (`DECODE_MST_KEY_MAX_BYTES = 1024`) when reading arbitrary CAR/MST blocks.
 pub const MST_KEY_MAX_BYTES: usize = 256;
 
 /// Standard TID record key byte length.
@@ -358,14 +363,6 @@ pub struct MstKeyTooLong(pub usize);
 pub struct MstKey(String);
 
 impl MstKey {
-    pub fn new(key: String) -> Result<Self, MstKeyTooLong> {
-        if key.len() > MST_KEY_MAX_BYTES {
-            Err(MstKeyTooLong(key.len()))
-        } else {
-            Ok(Self(key))
-        }
-    }
-
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -377,7 +374,7 @@ impl fmt::Display for MstKey {
     }
 }
 
-/// Error parsing a record address from a path or AT-URI.
+/// Error parsing a record address from an AT-URI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum AddressParseError {
     #[error("URI authority must be a repo DID")]
@@ -411,13 +408,6 @@ impl RecordAddress {
 
     pub const fn rkey(&self) -> &RecordRkey {
         &self.rkey
-    }
-
-    pub fn parse_path(path: &str) -> Result<Self, AddressParseError> {
-        let (col, rkey) = path.split_once('/').ok_or(AddressParseError::Collection)?;
-        let collection = RecordCollection::new(col).map_err(|_| AddressParseError::Collection)?;
-        let rkey = RecordRkey::new(rkey).map_err(|_| AddressParseError::RecordKey)?;
-        Self::new(collection, rkey).map_err(|_| AddressParseError::RecordKey)
     }
 
     pub fn mst_key(&self) -> MstKey {
@@ -594,7 +584,11 @@ mod tests {
     #[test]
     fn record_address_round_trips() {
         let repo = RepoDid::new("did:plc:squid").unwrap();
-        let addr = RecordAddress::parse_path("org.tangled.track.ticket/3lubrptx57d22").unwrap();
+        let addr = RecordAddress::new(
+            RecordCollection::new("org.tangled.track.ticket").unwrap(),
+            RecordRkey::new("3lubrptx57d22").unwrap(),
+        )
+        .unwrap();
         let uri = addr.at_uri(&repo);
         assert_eq!(
             uri.as_str(),

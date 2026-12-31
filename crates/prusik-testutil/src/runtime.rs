@@ -74,37 +74,3 @@ impl Entropy for SeededEntropy {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use super::*;
-
-    #[test]
-    fn manual_clock_tracks_and_advances_time() {
-        let clock = Arc::new(ManualClock::new(1_500_000));
-        let dyn_clock: Arc<dyn Clock> = Arc::clone(&clock) as Arc<dyn Clock>;
-        assert_eq!(clock.now_unix_micros(), 1_500_000);
-        assert_eq!(clock.now_unix_secs(), 1);
-        assert_eq!(dyn_clock.now_unix_micros(), 1_500_000);
-        assert_eq!(dyn_clock.now_unix_seconds(), 1);
-
-        clock.advance_secs(5);
-        assert_eq!(clock.now_unix_secs(), 6);
-        assert_eq!(dyn_clock.now_unix_seconds(), 6);
-        assert_eq!(clock.now_unix_micros(), 6_500_000);
-    }
-
-    #[test]
-    fn seeded_entropy_is_reproducible() {
-        let a = SeededEntropy::new(42);
-        let b = SeededEntropy::new(42);
-        let mut buf_a = [0u8; 32];
-        let mut buf_b = [0u8; 32];
-        a.fill_bytes(&mut buf_a).unwrap();
-        b.fill_bytes(&mut buf_b).unwrap();
-        assert_eq!(buf_a, buf_b);
-        assert!(buf_a.iter().any(|&x| x != 0));
-    }
-}

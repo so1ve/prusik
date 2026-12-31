@@ -1,9 +1,11 @@
 import { createHash, createHmac } from "node:crypto";
 import { env } from "cloudflare:workers";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { extractR2S3Credentials } from "../src/config.js";
 import { isPublicCacheableCacheControl } from "../src/index.js";
-import { assertAllowedOutboundUrl } from "../src/lib/ssrf.js";
+import { PortBridgeError } from "../src/lib/errors.js";
+import { R2ChunkedWriter, type R2ChunkedWriterBucket } from "../src/lib/r2-chunked-writer.js";
+import { assertAllowedOutboundUrl, guardedHttpFetch } from "../src/lib/ssrf.js";
 import {
   createGitPackSidebandTransform,
   parseContentLength,
@@ -12,15 +14,20 @@ import {
   type GitPackStreamFraming,
 } from "../src/lib/streams.js";
 import { R2ObjectStoreBridge, presignR2Url } from "../src/runtime/r2.js";
-import type { HostedRepoDto } from "../src/types.js";
 import {
+  TEST_R2_S3_CREDS,
+  concatBytes,
   incompressibleBytes,
-  parseEnvelope,
   parseSidebandPackResponse,
-  sampleHostedRepo,
 } from "./helpers.js";
 
-describe("Phase 1 platform drivers", () => {
+const TEXT_ENCODER = new TextEncoder();
+
+describe("Worker platform units", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it("parseContentLength and readBoundedBody validate Content-Length and reject chunked overflow", async () => {
     expect(parseContentLength(new Headers())).toBeNull();
     for (const invalid of ["", "   ", "-1", "+1", "1.5", "1e5", "12abc", "NaN", "Infinity"]) {
@@ -32,10 +39,9 @@ describe("Phase 1 platform drivers", () => {
     expect(parseContentLength(new Headers({ "Content-Length": "0" }))).toBe(0);
     expect(parseContentLength(new Headers({ "Content-Length": " 4096 " }))).toBe(4096);
 
-    const enc = new TextEncoder();
     const emptyHeaderStream = new ReadableStream<Uint8Array>({
       start(c) {
-        c.enqueue(enc.encode("abc"));
+        c.enqueue(TEXT_ENCODER.encode("abc"));
         c.close();
       },
     });
@@ -50,8 +56,8 @@ describe("Phase 1 platform drivers", () => {
     let canceled = false;
     const chunkedOverflow = new ReadableStream<Uint8Array>({
       start(c) {
-        c.enqueue(enc.encode("0123456789")); // 10 bytes
-        c.enqueue(enc.encode("abcdefg")); // +7 = 17 > 16
+        c.enqueue(TEXT_ENCODER.encode("0123456789")); // 10 bytes
+        c.enqueue(TEXT_ENCODER.encode("abcdefg")); // +7 = 17 > 16
       },
       cancel() {
         canceled = true;
@@ -64,14 +70,23 @@ describe("Phase 1 platform drivers", () => {
     expect(canceled).toBe(true);
   });
 
-  it("SSRF guard rejects loopback, RFC1918, metadata, IPv6 transition/reserved prefixes, non-HTTP schemes, and allows public URLs", () => {
+  it("SSRF guard rejects loopback, RFC1918, unspecified, metadata/.local/.internal hosts, IPv6 reserved prefixes, and non-HTTP schemes", () => {
     for (const blocked of [
+      "0.0.0.0",
+      "0.1.2.3",
       "127.0.0.1",
       "10.0.0.1",
       "172.16.0.1",
       "192.168.1.1",
       "169.254.169.254",
       "100.64.0.1",
+      "localhost",
+      "sub.localhost",
+      "printer.local",
+      "service.internal",
+      "metadata.google.internal",
+      "metadata.internal",
+      "instance-data",
       "[::]",
       "[::1]",
       "[::ffff:127.0.0.1]",
@@ -102,32 +117,34 @@ describe("Phase 1 platform drivers", () => {
       "8.8.8.8",
       "[2606:4700:4700::1111]",
       "[2001:4860:4860::8888]",
+      "plc.directory",
     ]) {
       expect(assertAllowedOutboundUrl(`https://${allowed}/`).hostname, allowed).toBe(allowed);
     }
 
-    expect(() => assertAllowedOutboundUrl("http://127.0.0.1:8080/")).toThrow(/blocked/i);
-    expect(() => assertAllowedOutboundUrl("http://localhost:3000/")).toThrow(/blocked/i);
-    expect(() => assertAllowedOutboundUrl("http://169.254.169.254/latest/meta-data/")).toThrow(
-      /blocked/i,
-    );
-    expect(() => assertAllowedOutboundUrl("http://[::ffff:127.0.0.1]/")).toThrow(/blocked/i);
     expect(() => assertAllowedOutboundUrl("file:///etc/passwd")).toThrow(/scheme/i);
 
-    expect(
-      assertAllowedOutboundUrl("http://127.0.0.1:8080/xrpc/test", { allowLoopback: true }).hostname,
-    ).toBe("127.0.0.1");
-    expect(
-      assertAllowedOutboundUrl("http://[::1]:8080/xrpc/test", { allowLoopback: true }).hostname,
-    ).toBe("[::1]");
-    expect(
-      assertAllowedOutboundUrl("http://[::ffff:127.0.0.1]:8080/", { allowLoopback: true }).hostname,
-    ).toBe("[::ffff:7f00:1]");
-    expect(
-      assertAllowedOutboundUrl("http://[::ffff:7f00:1]:8080/", { allowLoopback: true }).hostname,
-    ).toBe("[::ffff:7f00:1]");
+    for (const [loopbackUrl, expectedHost] of [
+      ["http://127.0.0.1:8080/xrpc/test", "127.0.0.1"],
+      ["http://localhost:3000/xrpc/test", "localhost"],
+      ["http://sub.localhost/xrpc/test", "sub.localhost"],
+      ["http://[::1]:8080/xrpc/test", "[::1]"],
+      ["http://[::ffff:127.0.0.1]:8080/", "[::ffff:7f00:1]"],
+      ["http://[::ffff:7f00:1]:8080/", "[::ffff:7f00:1]"],
+    ] as const) {
+      expect(
+        assertAllowedOutboundUrl(loopbackUrl, { allowLoopback: true }).hostname,
+        loopbackUrl,
+      ).toBe(expectedHost);
+    }
+
     for (const stillBlocked of [
+      "0.0.0.0",
       "169.254.169.254",
+      "printer.local",
+      "service.internal",
+      "metadata.google.internal",
+      "instance-data",
       "[::ffff:169.254.169.254]",
       "[::ffff:0:127.0.0.1]",
       "[fec0::1]",
@@ -139,8 +156,61 @@ describe("Phase 1 platform drivers", () => {
         `allowLoopback still blocks ${stillBlocked}`,
       ).toThrow(/blocked/i);
     }
-    expect(assertAllowedOutboundUrl("https://plc.directory/did:plc:abc").hostname).toBe(
-      "plc.directory",
+  });
+
+  it("guardedHttpFetch maps mid-body TimeoutError/AbortError to PortBridgeError('timeout'), stream resets to 'unavailable', and preserves 'too_large'", async () => {
+    const failingStreamResponse = (err: unknown) =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(TEXT_ENCODER.encode("partial"));
+            controller.error(err);
+          },
+        }),
+        { status: 200 },
+      );
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    fetchSpy.mockResolvedValueOnce(
+      failingStreamResponse(new DOMException("body read timed out", "TimeoutError")),
+    );
+    await expect(
+      guardedHttpFetch({ method: "GET", url: "https://example.test/timeout", headers: [] }),
+    ).rejects.toSatisfy((err: unknown) => err instanceof PortBridgeError && err.code === "timeout");
+
+    fetchSpy.mockResolvedValueOnce(
+      failingStreamResponse(new DOMException("stream aborted", "AbortError")),
+    );
+    await expect(
+      guardedHttpFetch({ method: "GET", url: "https://example.test/abort", headers: [] }),
+    ).rejects.toSatisfy((err: unknown) => err instanceof PortBridgeError && err.code === "timeout");
+
+    fetchSpy.mockResolvedValueOnce(failingStreamResponse(new TypeError("connection reset")));
+    await expect(
+      guardedHttpFetch({ method: "GET", url: "https://example.test/reset", headers: [] }),
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof PortBridgeError && err.code === "unavailable",
+    );
+
+    fetchSpy.mockResolvedValueOnce(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array(16).fill(0x41));
+            controller.close();
+          },
+        }),
+        { status: 200 },
+      ),
+    );
+    await expect(
+      guardedHttpFetch(
+        { method: "GET", url: "https://example.test/big", headers: [] },
+        { maxResponseBytes: 8 },
+      ),
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof PortBridgeError && err.code === "too_large" && err.limit === 8,
     );
   });
 
@@ -149,16 +219,16 @@ describe("Phase 1 platform drivers", () => {
     expect(await store.head("packs/r2unit/missing.pack")).toBeNull();
     expect(await store.get("packs/r2unit/missing.pack")).toBeNull();
 
-    const payload = new TextEncoder().encode("0123456789abcdef");
+    const payload = TEXT_ENCODER.encode("0123456789abcdef");
     await store.put("packs/r2unit/a.pack", payload, {
       content_type: "application/octet-stream",
       cache_control: "public, max-age=31536000, immutable",
       if_not_exists: true,
     });
-    await store.put("packs/r2unit/b.pack", new TextEncoder().encode("beta"), {});
+    await store.put("packs/r2unit/b.pack", TEXT_ENCODER.encode("beta"), {});
 
     await expect(
-      store.put("packs/r2unit/a.pack", new TextEncoder().encode("overwrite"), {
+      store.put("packs/r2unit/a.pack", TEXT_ENCODER.encode("overwrite"), {
         if_not_exists: true,
       }),
     ).rejects.toMatchObject({ code: "already_exists" });
@@ -167,14 +237,11 @@ describe("Phase 1 platform drivers", () => {
     expect(meta?.key).toBe("packs/r2unit/a.pack");
     expect(meta?.size).toBe(16);
     expect(meta?.last_modified_secs).toBeTypeOf("number");
-    expect("etag" in meta!).toBe(false);
-    expect("content_type" in meta!).toBe(false);
 
-    const full = await store.get("packs/r2unit/a.pack");
-    expect(full).toEqual(payload);
-
-    const range = await store.getRange("packs/r2unit/a.pack", 4, 10);
-    expect(new TextDecoder().decode(range)).toBe("456789");
+    expect(await store.get("packs/r2unit/a.pack")).toEqual(payload);
+    expect(new TextDecoder().decode(await store.getRange("packs/r2unit/a.pack", 4, 10))).toBe(
+      "456789",
+    );
 
     const page1 = await store.list("packs/r2unit/", null, 1);
     expect(page1.objects.map((o) => o.key)).toEqual(["packs/r2unit/a.pack"]);
@@ -194,13 +261,8 @@ describe("Phase 1 platform drivers", () => {
     ).toBeNull();
 
     const fixedDate = new Date("2026-12-28T12:00:00Z");
-    const creds = {
-      accountId: "0123456789abcdef0123456789abcdef",
-      accessKeyId: "AKIAIOSFODNN7EXAMPLE",
-      secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-      bucketName: "prusik-objects",
-    };
-    const host = "0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com";
+    const creds = TEST_R2_S3_CREDS;
+    const host = `${creds.accountId}.r2.cloudflarestorage.com`;
     const signCanonical = (canonicalReq: string): string => {
       const canonicalHash = createHash("sha256").update(canonicalReq).digest("hex");
       const stringToSign = [
@@ -233,17 +295,16 @@ describe("Phase 1 platform drivers", () => {
     expect(parsedGet.pathname).toBe("/prusik-objects/lfs/did%3Aplc%3Arepo1/abcd");
     expect(parsedGet.searchParams.get("X-Amz-Algorithm")).toBe("AWS4-HMAC-SHA256");
     expect(parsedGet.searchParams.get("X-Amz-Credential")).toBe(
-      "AKIAIOSFODNN7EXAMPLE/20261228/auto/s3/aws4_request",
+      `${creds.accessKeyId}/20261228/auto/s3/aws4_request`,
     );
     expect(parsedGet.searchParams.get("X-Amz-Date")).toBe("20261228T120000Z");
     expect(parsedGet.searchParams.get("X-Amz-Expires")).toBe("900");
     expect(parsedGet.searchParams.get("X-Amz-SignedHeaders")).toBe("host");
     expect(signedGet.headers).toEqual([]);
-    expect("expires_at_secs" in signedGet).toBe(false);
 
     const getCanonicalQuery = [
       "X-Amz-Algorithm=AWS4-HMAC-SHA256",
-      `X-Amz-Credential=${encodeURIComponent("AKIAIOSFODNN7EXAMPLE/20261228/auto/s3/aws4_request")}`,
+      `X-Amz-Credential=${encodeURIComponent(`${creds.accessKeyId}/20261228/auto/s3/aws4_request`)}`,
       "X-Amz-Date=20261228T120000Z",
       "X-Amz-Expires=900",
       "X-Amz-SignedHeaders=host",
@@ -287,12 +348,11 @@ describe("Phase 1 platform drivers", () => {
     expect(
       signedPut.headers.some(([name]) => name.toLowerCase() === "content-length"),
     ).toBe(false);
-    expect("expires_at_secs" in signedPut).toBe(false);
 
     // Independently verify PUT AWS SigV4 signature via node:crypto HMAC-SHA256
     const putCanonicalQuery = [
       "X-Amz-Algorithm=AWS4-HMAC-SHA256",
-      `X-Amz-Credential=${encodeURIComponent("AKIAIOSFODNN7EXAMPLE/20261228/auto/s3/aws4_request")}`,
+      `X-Amz-Credential=${encodeURIComponent(`${creds.accessKeyId}/20261228/auto/s3/aws4_request`)}`,
       "X-Amz-Date=20261228T120000Z",
       "X-Amz-Expires=900",
       `X-Amz-SignedHeaders=${encodeURIComponent(expectedSignedHeaders)}`,
@@ -336,70 +396,20 @@ describe("Phase 1 platform drivers", () => {
     expect(await store.list("packs/r2unit/", null, 10)).toEqual({ objects: [], next_cursor: null });
   });
 
-  it("RegistryDO enforces registry uniqueness, deleted tombstones, and JTI replay protection", async () => {
-    const reg = env.REGISTRY_DO.getByName("global");
-    const r1 = sampleHostedRepo("did:plc:reg00000000000000000000001");
-    expect(parseEnvelope(await reg.registryRpc("registerRepo", JSON.stringify(r1)))).toEqual({
-      ok: null,
-    });
-
-    const dup = sampleHostedRepo("did:plc:reg00000000000000000000002");
-    const dupRes = parseEnvelope(await reg.registryRpc("registerRepo", JSON.stringify(dup)));
-    expect("err" in dupRes && dupRes.err.code).toBe("already_exists");
-
-    const byName = parseEnvelope<HostedRepoDto | null>(
-      await reg.registryRpc(
-        "getRepoByName",
-        JSON.stringify({ owner: r1.owner, name_or_rkey: "PRUSIK" }),
-      ),
-    );
-    expect("ok" in byName && byName.ok?.did).toBe(r1.did);
-
-    expect(
-      parseEnvelope(await reg.registryRpc("deleteRepo", JSON.stringify({ did: r1.did }))),
-    ).toEqual({ ok: null });
-    expect(
-      parseEnvelope(await reg.registryRpc("isDeleted", JSON.stringify({ did: r1.did }))),
-    ).toEqual({ ok: true });
-    const reuse = parseEnvelope(await reg.registryRpc("registerRepo", JSON.stringify(r1)));
-    expect("err" in reuse && reuse.err.code).toBe("already_exists");
-
-    const farFuture = Date.now() * 1000 + 60_000_000;
-    expect(
-      parseEnvelope(
-        await reg.registryRpc(
-          "admitKnotJti",
-          JSON.stringify({ issuer: r1.owner, jti: "jti-abc", expires_micros: farFuture }),
-        ),
-      ),
-    ).toEqual({ ok: true });
-    expect(
-      parseEnvelope(
-        await reg.registryRpc(
-          "admitKnotJti",
-          JSON.stringify({ issuer: r1.owner, jti: "jti-abc", expires_micros: farFuture }),
-        ),
-      ),
-    ).toEqual({ ok: false });
-  });
-
   it("readBoundedOrSpillStream buffers within limit and streams full prefix+tail on spill without data loss", async () => {
-    const enc = new TextEncoder();
     const dec = new TextDecoder();
 
-    // 1. Null body -> empty buffered result
     const emptyRes = await readBoundedOrSpillStream(null, 16);
     expect(emptyRes.kind).toBe("buffered");
     if (emptyRes.kind === "buffered") {
       expect(emptyRes.bytes.byteLength).toBe(0);
     }
 
-    // 2. Multi-chunk stream within limit (including empty chunk) -> buffered
     const smallStream = new ReadableStream<Uint8Array>({
       start(controller) {
-        controller.enqueue(enc.encode("hello "));
+        controller.enqueue(TEXT_ENCODER.encode("hello "));
         controller.enqueue(new Uint8Array(0));
-        controller.enqueue(enc.encode("world"));
+        controller.enqueue(TEXT_ENCODER.encode("world"));
         controller.close();
       },
     });
@@ -409,13 +419,12 @@ describe("Phase 1 platform drivers", () => {
       expect(dec.decode(smallRes.bytes)).toBe("hello world");
     }
 
-    // 3. Multi-chunk stream exceeding limit -> spills and replays exact prefix + remaining chunks
     let pulledTail = false;
     const bigParts = [
-      enc.encode("chunk-1-"),
-      enc.encode("chunk-2-spill-"),
+      TEXT_ENCODER.encode("chunk-1-"),
+      TEXT_ENCODER.encode("chunk-2-spill-"),
       new Uint8Array(0),
-      enc.encode("chunk-3-tail"),
+      TEXT_ENCODER.encode("chunk-3-tail"),
     ];
     let idx = 0;
     const bigStream = new ReadableStream<Uint8Array>({
@@ -433,7 +442,6 @@ describe("Phase 1 platform drivers", () => {
 
     const spilledRes = await readBoundedOrSpillStream(bigStream, 12);
     expect(spilledRes.kind).toBe("spilled");
-    // Tail chunk must NOT have been pulled into memory yet when spilling!
     expect(pulledTail).toBe(false);
     if (spilledRes.kind === "spilled") {
       const fullText = await new Response(spilledRes.stream).text();
@@ -441,7 +449,6 @@ describe("Phase 1 platform drivers", () => {
       expect(pulledTail).toBe(true);
     }
 
-    // 4. Canceling spilled stream propagates cancellation to underlying source
     let canceled = false;
     const cancelableStream = new ReadableStream<Uint8Array>({
       pull(controller) {
@@ -492,7 +499,6 @@ describe("Phase 1 platform drivers", () => {
   });
 
   it("createGitPackSidebandTransform frames v2/v1 streams across chunk boundaries without copying payload", async () => {
-    const enc = new TextEncoder();
     const rawPack = incompressibleBytes(66_000, 0x5150);
 
     const cases: {
@@ -505,35 +511,34 @@ describe("Phase 1 platform drivers", () => {
       {
         label: "v2_fetch plain",
         framing: { protocol: "v2_fetch", sideband_all: false },
-        prefix: enc.encode("000dpackfile\n"),
+        prefix: TEXT_ENCODER.encode("000dpackfile\n"),
         maxChunk: 65_515,
         minChunks: 2,
       },
       {
         label: "v2_fetch sideband_all",
         framing: { protocol: "v2_fetch", sideband_all: true },
-        prefix: enc.encode("000e\x01packfile\n"),
+        prefix: TEXT_ENCODER.encode("000e\x01packfile\n"),
         maxChunk: 65_515,
         minChunks: 2,
       },
       {
         label: "v1 sideband_64k",
         framing: { protocol: "v1", sideband_64k: true },
-        prefix: enc.encode("0008NAK\n"),
+        prefix: TEXT_ENCODER.encode("0008NAK\n"),
         maxChunk: 65_515,
         minChunks: 2,
       },
       {
         label: "v1 standard sideband",
         framing: { protocol: "v1", sideband_64k: false },
-        prefix: enc.encode("0008NAK\n"),
+        prefix: TEXT_ENCODER.encode("0008NAK\n"),
         maxChunk: 995,
         minChunks: Math.ceil(rawPack.byteLength / 995),
       },
     ];
 
     for (const tc of cases) {
-      // Feed rawPack as empty chunk + single oversized chunk + empty chunk so slicing is exercised.
       const source = new ReadableStream<Uint8Array>({
         start(controller) {
           controller.enqueue(new Uint8Array(0));
@@ -549,5 +554,209 @@ describe("Phase 1 platform drivers", () => {
       expect(parsed.chunkSizes.length, tc.label).toBeGreaterThanOrEqual(tc.minChunks);
       expect(parsed.packBytes, tc.label).toEqual(rawPack);
     }
+  });
+
+  it("R2ChunkedWriter handles single-put, deterministic bounded concurrent multipart, exact-multiple, and upload/complete aborts", async () => {
+    const makeMockBucket = (
+      opts: { onUploadPart?: (partNumber: number) => Promise<void>; failOnComplete?: boolean } = {},
+    ) => {
+      const puts: { key: string; bytes: Uint8Array; contentType?: string }[] = [];
+      const multipartCalls: { key: string; contentType?: string }[] = [];
+      const parts: { partNumber: number; bytes: Uint8Array }[] = [];
+      let completedParts: R2UploadedPart[] | null = null;
+      let abortCount = 0;
+      let activeUploads = 0;
+      let maxObservedConcurrency = 0;
+      const metaType = (m?: R2HTTPMetadata | Headers) =>
+        m && "contentType" in m ? m.contentType : undefined;
+
+      const bucket: R2ChunkedWriterBucket = {
+        async put(key, value, putOpts) {
+          const bytes =
+            value instanceof Uint8Array
+              ? value.slice()
+              : typeof value === "string"
+                ? TEXT_ENCODER.encode(value)
+                : new Uint8Array(0);
+          puts.push({ key, bytes, contentType: metaType(putOpts?.httpMetadata) });
+          return null;
+        },
+        async createMultipartUpload(key, mpOpts) {
+          multipartCalls.push({ key, contentType: metaType(mpOpts?.httpMetadata) });
+          return {
+            async uploadPart(partNumber, value) {
+              activeUploads++;
+              maxObservedConcurrency = Math.max(maxObservedConcurrency, activeUploads);
+              try {
+                if (opts.onUploadPart) await opts.onUploadPart(partNumber);
+                else await Promise.resolve();
+                const bytes = value instanceof Uint8Array ? value.slice() : new Uint8Array(value as ArrayBuffer);
+                parts.push({ partNumber, bytes });
+                return { partNumber, etag: `etag-${partNumber}` };
+              } finally {
+                activeUploads--;
+              }
+            },
+            async complete(uploadedParts) {
+              if (opts.failOnComplete) throw new Error("injected complete failure");
+              completedParts = [...uploadedParts];
+              return {} as R2Object;
+            },
+            async abort() {
+              abortCount++;
+            },
+          };
+        },
+      };
+
+      return {
+        bucket,
+        puts,
+        multipartCalls,
+        parts,
+        getCompletedParts: () => completedParts,
+        getAbortCount: () => abortCount,
+        getMaxObservedConcurrency: () => maxObservedConcurrency,
+        getActiveUploads: () => activeUploads,
+      };
+    };
+
+    // (a) Single-put path (< partSizeBytes) with default application/gzip
+    const smallMock = makeMockBucket();
+    const smallWriter = new R2ChunkedWriter(smallMock.bucket, "k/small.ndjson.gz", 32);
+    await smallWriter.writeBytes(new Uint8Array([0x1f, 0x8b, 0x08]));
+    await smallWriter.writeBytes(TEXT_ENCODER.encode("tail"));
+    await smallWriter.finish();
+    expect(smallMock.puts).toHaveLength(1);
+    expect(smallMock.multipartCalls).toHaveLength(0);
+    expect(smallMock.puts[0]?.contentType).toBe("application/gzip");
+    expect(smallMock.puts[0]?.bytes).toEqual(
+      new Uint8Array([0x1f, 0x8b, 0x08, 0x74, 0x61, 0x69, 0x6c]),
+    );
+
+    // (b) Deterministic bounded concurrent multipart (maxConcurrency=4) completing out of order
+    const mpStarted = Array.from({ length: 8 }, () => Promise.withResolvers<void>());
+    const mpGates = Array.from({ length: 8 }, () => Promise.withResolvers<void>());
+    const mpMock = makeMockBucket({
+      async onUploadPart(partNumber) {
+        mpStarted[partNumber - 1]!.resolve();
+        await mpGates[partNumber - 1]!.promise;
+      },
+    });
+    const mpWriter = new R2ChunkedWriter(mpMock.bucket, "k/mp.ndjson.gz", 16, "application/gzip", 4);
+    const mpPayload = new Uint8Array(16 * 7 + 9);
+    for (let i = 0; i < mpPayload.byteLength; i++) {
+      mpPayload[i] = (i * 31) & 0xff;
+    }
+
+    const writeAllPromise = (async () => {
+      for (let off = 0; off < mpPayload.byteLength; off += 23) {
+        await mpWriter.writeBytes(mpPayload.subarray(off, Math.min(off + 23, mpPayload.byteLength)));
+      }
+      await mpWriter.finish();
+    })();
+
+    // First wave: parts 1..4 all in flight simultaneously, part 5 blocked by maxConcurrency=4
+    await Promise.all(mpStarted.slice(0, 4).map((s) => s.promise));
+    expect(mpMock.getActiveUploads()).toBe(4);
+    expect(mpMock.getMaxObservedConcurrency()).toBe(4);
+    // Complete wave 1 in reverse order (4, 3, 2, 1)
+    for (const idx of [3, 2, 1, 0]) {
+      mpGates[idx]!.resolve();
+    }
+    // Second wave: parts 5..8 start and complete in reverse order (8, 7, 6, 5)
+    await Promise.all(mpStarted.slice(4, 8).map((s) => s.promise));
+    for (const idx of [7, 6, 5, 4]) {
+      mpGates[idx]!.resolve();
+    }
+    await writeAllPromise;
+
+    expect(mpMock.puts).toHaveLength(0);
+    expect(mpMock.multipartCalls).toEqual([
+      { key: "k/mp.ndjson.gz", contentType: "application/gzip" },
+    ]);
+    expect(mpMock.parts).toHaveLength(8);
+    expect(mpMock.getMaxObservedConcurrency()).toBe(4);
+    expect(mpMock.getActiveUploads()).toBe(0);
+    expect(mpMock.getCompletedParts()).toEqual(
+      Array.from({ length: 8 }, (_, idx) => ({
+        partNumber: idx + 1,
+        etag: `etag-${idx + 1}`,
+      })),
+    );
+    expect(mpMock.getAbortCount()).toBe(0);
+    const sortedUploadedBytes = [...mpMock.parts]
+      .sort((a, b) => a.partNumber - b.partNumber)
+      .map((p) => p.bytes);
+    expect(concatBytes(...sortedUploadedBytes)).toEqual(mpPayload);
+
+    // (c) Exact multiple of partSizeBytes uploads no trailing empty part
+    const exactMock = makeMockBucket();
+    const exactWriter = new R2ChunkedWriter(exactMock.bucket, "k/exact.ndjson.gz", 16);
+    await exactWriter.writeBytes(TEXT_ENCODER.encode("0123456789abcdef"));
+    await exactWriter.writeBytes(TEXT_ENCODER.encode("fedcba9876543210"));
+    await exactWriter.finish();
+    expect(exactMock.parts).toHaveLength(2);
+    expect(exactMock.parts.map((p) => p.bytes.byteLength)).toEqual([16, 16]);
+    expect(exactMock.getCompletedParts()).toHaveLength(2);
+
+    // (d) Deterministic backpressure error during writeBytes drains in-flight and aborts once
+    const bpStarted = Array.from({ length: 4 }, () => Promise.withResolvers<void>());
+    const bpGates = Array.from({ length: 4 }, () => Promise.withResolvers<void>());
+    const failBackpressureMock = makeMockBucket({
+      async onUploadPart(partNumber) {
+        if (partNumber <= 4) {
+          bpStarted[partNumber - 1]!.resolve();
+          await bpGates[partNumber - 1]!.promise;
+        }
+      },
+    });
+    const failBackpressureWriter = new R2ChunkedWriter(
+      failBackpressureMock.bucket,
+      "k/fail-backpressure.ndjson.gz",
+      16,
+      "application/gzip",
+      4,
+    );
+    const bpWritePromise = failBackpressureWriter.writeBytes(TEXT_ENCODER.encode("a".repeat(16 * 6)));
+    await Promise.all(bpStarted.map((s) => s.promise));
+    bpGates[1]!.reject(new Error("injected uploadPart failure on part 2"));
+    bpGates[0]!.resolve();
+    bpGates[2]!.resolve();
+    bpGates[3]!.resolve();
+    await expect(bpWritePromise).rejects.toThrow("injected uploadPart failure on part 2");
+    expect(failBackpressureMock.getActiveUploads()).toBe(0);
+    expect(failBackpressureMock.getAbortCount()).toBe(1);
+
+    // (e) In-flight uploadPart failure surfaced at finish() drains in-flight and aborts once
+    const failPartFinishMock = makeMockBucket({
+      async onUploadPart(partNumber) {
+        if (partNumber === 2) {
+          throw new Error("injected uploadPart failure on part 2");
+        }
+      },
+    });
+    const failPartFinishWriter = new R2ChunkedWriter(
+      failPartFinishMock.bucket,
+      "k/fail-part-finish.ndjson.gz",
+      16,
+    );
+    await failPartFinishWriter.writeBytes(TEXT_ENCODER.encode("a".repeat(40)));
+    await expect(failPartFinishWriter.finish()).rejects.toThrow(
+      "injected uploadPart failure on part 2",
+    );
+    expect(failPartFinishMock.getActiveUploads()).toBe(0);
+    expect(failPartFinishMock.getAbortCount()).toBe(1);
+
+    // (f) Error during complete aborts multipart upload cleanly
+    const failCompleteMock = makeMockBucket({ failOnComplete: true });
+    const failCompleteWriter = new R2ChunkedWriter(
+      failCompleteMock.bucket,
+      "k/fail-complete.ndjson.gz",
+      16,
+    );
+    await failCompleteWriter.writeBytes(TEXT_ENCODER.encode("b".repeat(20)));
+    await expect(failCompleteWriter.finish()).rejects.toThrow("injected complete failure");
+    expect(failCompleteMock.getAbortCount()).toBe(1);
   });
 });

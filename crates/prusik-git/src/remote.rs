@@ -53,7 +53,7 @@ pub struct RemoteDiscovery {
 impl RemoteDiscovery {
     /// Returns `true` if the server advertised capability `name` (either as a
     /// bare token `"name"` or key-value `"name=..."`).
-    pub fn has_capability(&self, name: &str) -> bool {
+    fn has_capability(&self, name: &str) -> bool {
         self.capabilities.iter().any(|cap| {
             cap == name
                 || cap
@@ -64,7 +64,7 @@ impl RemoteDiscovery {
 
     /// Returns the value portion `<val>` of a `"<name>=<val>"` server
     /// capability if present.
-    pub fn capability_value(&self, name: &str) -> Option<&str> {
+    fn capability_value(&self, name: &str) -> Option<&str> {
         self.capabilities.iter().find_map(|cap| {
             cap.strip_prefix(name)
                 .and_then(|rest| rest.strip_prefix('='))
@@ -72,7 +72,7 @@ impl RemoteDiscovery {
     }
 
     /// Returns `true` if the server advertised `ls-refs=unborn`.
-    pub fn ls_refs_has_unborn(&self) -> bool {
+    fn ls_refs_has_unborn(&self) -> bool {
         self.capability_value("ls-refs")
             .is_some_and(|v| v.split_whitespace().any(|tok| tok == "unborn"))
     }

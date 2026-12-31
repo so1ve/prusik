@@ -23,9 +23,10 @@ import {
   dispatchComputeStream,
   dispatchStreamingReceivePack,
   mapComputeHttpStatus,
+  readComputeBody,
   type ComputeStreamSpecDto,
 } from "./runtime/offload.js";
-import { handleNotifyQueue, type SpaceNotifyQueueMessage } from "./runtime/queue.js";
+import { handleNotifyQueue, type NotifyQueueMessage } from "./runtime/queue.js";
 import {
   commitStreamingReceivePack,
   handleHttp,
@@ -56,6 +57,8 @@ interface RouteBodyPolicy {
 
 export const MAX_DEFAULT_BODY_BYTES = 4 * 1024 * 1024;
 export const MAX_LARGE_BODY_BYTES = 64 * 1024 * 1024;
+const EDGE_CACHE_MAX_STREAM_BYTES = 16 * 1024 * 1024;
+const TEXT_DECODER = new TextDecoder();
 
 export function isPublicCacheableCacheControl(headerValue: string | null): boolean {
   if (!headerValue) {
@@ -232,6 +235,18 @@ async function handleComputeStreamResponse(
     let computeResp: Response;
     try {
       computeResp = await dispatchComputeStream(env, spec);
+      if (
+        !computeResp.ok &&
+        computeResp.status !== 304 &&
+        computeResp.status !== 412 &&
+        computeResp.status !== 416
+      ) {
+        throw mapComputeHttpStatus(
+          computeResp.status,
+          await readComputeBody(computeResp),
+          computeResp.headers,
+        );
+      }
     } catch (err) {
       if (err instanceof PortBridgeError) {
         const mapped = computeErrorToHttp(err);
@@ -240,15 +255,9 @@ async function handleComputeStreamResponse(
       throw err;
     }
 
-    if (!computeResp.ok && computeResp.status !== 304 && computeResp.status !== 416) {
-      const mapped = computeErrorToHttp(
-        mapComputeHttpStatus(computeResp.status, await computeResp.bytes(), computeResp.headers),
-      );
-      return jsonError(mapped.status, mapped.error, mapped.message, hasAuth);
-    }
-
     const mergedHeaders = mergeComputeStreamHeaders(outcome.headersJson, computeResp.headers);
-    const omitBody = method === "HEAD" || isNullBodyStatus(computeResp.status);
+    const omitBody =
+      method === "HEAD" || isNullBodyStatus(computeResp.status) || computeResp.status === 412;
     if (omitBody) {
       await computeResp.body?.cancel().catch(() => {});
     }
@@ -298,16 +307,19 @@ async function handleStreamingReceivePack(
   const { plan } = prepared;
   try {
     // 2. Stream packfile body directly to stateless `/_internal/compute/receive-pack`.
-    let computeResp: Response;
+    let offloadedJson: string;
     try {
-      computeResp = await dispatchStreamingReceivePack(env, plan, bodyStream, contentEncoding);
+      const computeResp = await dispatchStreamingReceivePack(
+        env,
+        plan,
+        bodyStream,
+        contentEncoding,
+      );
+      const bodyBytes = await readComputeBody(computeResp);
       if (!computeResp.ok) {
-        throw mapComputeHttpStatus(
-          computeResp.status,
-          await computeResp.bytes(),
-          computeResp.headers,
-        );
+        throw mapComputeHttpStatus(computeResp.status, bodyBytes, computeResp.headers);
       }
+      offloadedJson = TEXT_DECODER.decode(bodyBytes);
     } catch (err) {
       if (err instanceof PortBridgeError) {
         const mapped = computeErrorToHttp(err);
@@ -315,8 +327,6 @@ async function handleStreamingReceivePack(
       }
       throw err;
     }
-
-    const offloadedJson = await computeResp.text();
 
     // 3. Re-verify ACLs/quota and atomically commit refs/pack/objects/commits +
     //    ATProto pushEvent/Firehose into authoritative RepoDO.
@@ -422,7 +432,7 @@ async function handleRequest(
     const { limitBytes, isReceivePack } = classifyRequestBodyRoute(method, url.pathname);
     let buffered: Uint8Array | null = null;
     if (isReceivePack && isComputeOffloadEnabled(env)) {
-      const offloadThreshold = Math.min(
+      const receivePackBufferLimitBytes = Math.min(
         DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES,
         resolveComputeOffloadThresholdBytes(env),
       );
@@ -430,7 +440,7 @@ async function handleRequest(
       const declaredLen = parseContentLength(request.headers);
       if (
         contentEncoding?.trim().toLowerCase() === "gzip" ||
-        (declaredLen !== null && declaredLen > offloadThreshold)
+        (declaredLen !== null && declaredLen > receivePackBufferLimitBytes)
       ) {
         return handleStreamingReceivePack(
           env,
@@ -443,7 +453,7 @@ async function handleRequest(
           hasAuth,
         );
       }
-      const bodyResult = await readBoundedOrSpillStream(request.body, offloadThreshold);
+      const bodyResult = await readBoundedOrSpillStream(request.body, receivePackBufferLimitBytes);
       if (bodyResult.kind === "spilled") {
         return handleStreamingReceivePack(
           env,
@@ -520,13 +530,30 @@ async function handleRequest(
     response = buildWasmResponse(outcome, method === "HEAD");
   }
 
+  const isStreamingPassthrough = Boolean(outcome.computeStreamJson || outcome.r2StreamJson);
+  const contentLength = parseContentLength(response.headers);
+  const withinCacheStreamLimit =
+    !isStreamingPassthrough ||
+    (contentLength !== null && contentLength <= EDGE_CACHE_MAX_STREAM_BYTES);
+
   if (
     cache &&
     cacheKey &&
     response.status === 200 &&
+    withinCacheStreamLimit &&
     isPublicCacheableCacheControl(response.headers.get("Cache-Control"))
   ) {
-    ctx.waitUntil(cache.put(cacheKey, response.clone()));
+    ctx.waitUntil(
+      cache.put(cacheKey, response.clone()).catch((err) => {
+        console.error(
+          JSON.stringify({
+            event: "edge_cache_put_failed",
+            path: url.pathname,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      }),
+    );
   }
 
   return response;
@@ -571,10 +598,10 @@ export default {
     }
   },
   queue(
-    batch: MessageBatch<SpaceNotifyQueueMessage>,
+    batch: MessageBatch<NotifyQueueMessage>,
     env: Env,
     ctx: ExecutionContext,
   ): Promise<void> {
     return handleNotifyQueue(batch, env, ctx);
   },
-} satisfies ExportedHandler<Env, SpaceNotifyQueueMessage>;
+} satisfies ExportedHandler<Env, NotifyQueueMessage>;

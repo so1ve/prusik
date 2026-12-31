@@ -16,9 +16,9 @@ use prusik_social::{
     RefsRecord, SELF_RKEY, SocialAction, SocialActor, SocialResult, StrongRef, SubmitPatchInput,
     TICKET_COLLECTION, TicketRecord, TicketState, VIDEO_EMBED_TYPE, WriteRecordInput,
     blob_object_key, comment_collection, decode_indexer_blocks, detect_mime, encode_ref_component,
-    encode_refs_bytes, indexer_allow_collection, indexer_blocks_collection, is_ancestor_in_meta,
-    is_html_mime, keep_ref, label_def_collection, manifest_collection, patch_collection,
-    patch_keep_refs, reaction_collection, sniff_mime, ticket_collection, validate_upload_blob,
+    encode_refs_bytes, indexer_allow_collection, indexer_blocks_collection, is_html_mime, keep_ref,
+    label_def_collection, manifest_collection, patch_collection, patch_keep_refs,
+    reaction_collection, sniff_mime, ticket_collection, validate_upload_blob,
     verify_blob_admission,
 };
 use prusik_testutil::{MemObjectStore, MemRepoMetaStore};
@@ -246,14 +246,14 @@ impl TestEnv {
 fn frozen_dag_cbor_vectors_match_knot2_byte_for_byte() {
     let editor = AccountDid::new("did:plc:3fwecdnvtcscjnrx2p4n7alz").unwrap();
     let squid = RepoDid::new("did:plc:squid").unwrap();
-    let subject = StrongRef::new(
-        RecordAddress::new(
+    let subject = StrongRef {
+        address: RecordAddress::new(
             ticket_collection(),
             RecordRkey::new("3lubrptx57d22").unwrap(),
         )
         .unwrap(),
-        RecordCid::new(dag_cbor_cid(b"subject")).unwrap(),
-    );
+        cid: RecordCid::new(dag_cbor_cid(b"subject")).unwrap(),
+    };
 
     // Ticket frozen vector from knot2/crates/knot-record/src/ticket.rs
     let ticket = TicketRecord {
@@ -514,6 +514,16 @@ fn manifest_enforces_owner_self_rkey_immutable_declaration_and_visibility() {
 
 #[test]
 fn git_refs_encode_filters_internal_supports_sha1_sha256_and_blocks_direct_writes() {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct WireRefs {
+        #[serde(rename = "$type")]
+        record_type: String,
+        default_branch: String,
+        #[serde(with = "serde_bytes")]
+        refs: Vec<u8>,
+    }
+
     let sha1 = Oid::from_hex(&"1".repeat(40)).unwrap();
     let sha256 = Oid::from_hex(&"2".repeat(64)).unwrap();
     let mut map = BTreeMap::new();
@@ -532,8 +542,10 @@ fn git_refs_encode_filters_internal_supports_sha1_sha256_and_blocks_direct_write
     let body = record.to_record_body().unwrap();
     let back: RefsRecord = serde_ipld_dagcbor::from_slice(body.as_bytes()).unwrap();
     assert_eq!(back, record);
-    assert_eq!(back.record_type(), GIT_REFS_COLLECTION);
-    assert_eq!(back.default_branch().as_str(), "main");
+    let wire: WireRefs = serde_ipld_dagcbor::from_slice(body.as_bytes()).unwrap();
+    assert_eq!(wire.record_type, GIT_REFS_COLLECTION);
+    assert_eq!(wire.default_branch, "main");
+    assert_eq!(wire.refs, expected.as_bytes());
 
     // Direct user writes to org.tangled.git.refs are forbidden
     block_on(async {
@@ -1186,7 +1198,6 @@ fn keep_ref_encoding_submit_patch_and_batched_ancestry() {
         let head = Oid::from_hex(&"3".repeat(40)).unwrap();
         let tip = Oid::from_hex(&"4".repeat(40)).unwrap();
         let unrelated = Oid::from_hex(&"5".repeat(40)).unwrap();
-        let missing = Oid::from_hex(&"6".repeat(40)).unwrap();
         let tree = Oid::from_hex(&"9".repeat(40)).unwrap();
 
         let mk_commit = |oid, parents| CommitRow {
@@ -1206,35 +1217,6 @@ fn keep_ref_encoding_submit_patch_and_batched_ancestry() {
             .add_commit(&repo_did(), mk_commit(unrelated, vec![]));
         env.meta
             .set_ref(&repo_did(), RefName::new("refs/heads/feat").unwrap(), tip);
-
-        // Batched ancestry check uses a single prefetch_commit_graph RPC
-        env.meta.reset_counts();
-        assert!(
-            is_ancestor_in_meta(&env.meta, &repo_did(), base, tip, 100)
-                .await
-                .unwrap()
-        );
-        assert_eq!(env.meta.prefetch_calls(), 1);
-        assert!(
-            is_ancestor_in_meta(&env.meta, &repo_did(), base, base, 100)
-                .await
-                .unwrap()
-        );
-        assert!(
-            !is_ancestor_in_meta(&env.meta, &repo_did(), missing, missing, 100)
-                .await
-                .unwrap()
-        );
-        assert!(
-            !is_ancestor_in_meta(&env.meta, &repo_did(), base, tip, 2)
-                .await
-                .unwrap()
-        );
-        assert!(
-            !is_ancestor_in_meta(&env.meta, &repo_did(), unrelated, tip, 100)
-                .await
-                .unwrap()
-        );
 
         let t1 = expect_write(
             env.create(

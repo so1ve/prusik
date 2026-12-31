@@ -361,7 +361,7 @@ impl GitReadEngine {
             )));
         }
 
-        if ctx.budget.is_exhausted() {
+        if ctx.budget.is_timed_out() {
             return Err(ReadsError::BlameTimeout);
         }
 
@@ -440,10 +440,9 @@ impl GitReadEngine {
         &self,
         cache: &mut HistoryCache,
         root_tree: Oid,
-        dir: Option<&RepoPath>,
         file_name: &str,
     ) -> Result<Option<Oid>, ReadsError> {
-        let Some(dir_oid) = cache.resolve_dir(self, root_tree, dir).await? else {
+        let Some(dir_oid) = cache.resolve_dir(self, root_tree).await? else {
             return Ok(None);
         };
         let tree = cache.load_tree(self, dir_oid).await?;
@@ -463,7 +462,7 @@ impl GitReadEngine {
         suspect_oid: Oid,
         exclude_name: &str,
     ) -> Result<Option<RepoPath>, ReadsError> {
-        let Some(dir_oid) = cache.resolve_dir(self, parent_root, dir).await? else {
+        let Some(dir_oid) = cache.resolve_dir(self, parent_root).await? else {
             return Ok(None);
         };
         let tree = cache.load_tree(self, dir_oid).await?;
@@ -498,6 +497,7 @@ impl GitReadEngine {
             dir: path.parent(),
             file_name: path.file_name(),
         };
+        ctx.cache.set_dir(target_path.dir.clone());
         let mut queue = self.seed_blame_queue(starts, &mut ctx.cache).await?;
 
         while let Some(step) = queue.pop() {
@@ -544,20 +544,18 @@ impl GitReadEngine {
     ) -> Result<(), ReadsError> {
         let lite = ctx.cache.commit_lite(self, step.commit).await?;
         ctx.cache.ensure_commits(self, &lite.parents).await?;
-        let dir = target_path.dir.as_ref();
-        if ctx.cache.needs_step_trees(&lite, dir) {
+        if ctx.cache.needs_step_trees(&lite) {
             ctx.cache
                 .prefetch_frontier_trees(
                     self,
                     step.commit,
                     queue.iter_commits(),
-                    dir,
                     ctx.budget.remaining_steps().saturating_add(1),
                 )
                 .await;
         }
         let Some(suspect_blob) = self
-            .file_blob_at(&mut ctx.cache, lite.tree, dir, target_path.file_name)
+            .file_blob_at(&mut ctx.cache, lite.tree, target_path.file_name)
             .await?
         else {
             ctx.attribute(step.commit, step.spans);
@@ -566,7 +564,7 @@ impl GitReadEngine {
 
         // Fast path: first-parent TREESAME check without reading blobs.
         if let Some((first_parent, committer_time)) = self
-            .try_first_parent_treesame(&mut ctx.cache, &lite, dir)
+            .try_first_parent_treesame(&mut ctx.cache, &lite)
             .await?
         {
             queue.push(first_parent, committer_time, step.spans);
@@ -597,15 +595,14 @@ impl GitReadEngine {
         &self,
         cache: &mut HistoryCache,
         lite: &CommitLite,
-        dir: Option<&RepoPath>,
     ) -> Result<Option<(Oid, i64)>, ReadsError> {
         let Some(&first_parent) = lite.parents.first() else {
             return Ok(None);
         };
         let parent_lite = cache.commit_lite(self, first_parent).await?;
         let same = parent_lite.tree == lite.tree
-            || cache.resolve_dir(self, parent_lite.tree, dir).await?
-                == cache.resolve_dir(self, lite.tree, dir).await?;
+            || cache.resolve_dir(self, parent_lite.tree).await?
+                == cache.resolve_dir(self, lite.tree).await?;
 
         Ok(same.then_some((first_parent, parent_lite.committer_time)))
     }
@@ -622,7 +619,7 @@ impl GitReadEngine {
         for &parent_oid in &lite.parents {
             let parent_lite = cache.commit_lite(self, parent_oid).await?;
             if let Some(blob) = self
-                .file_blob_at(cache, parent_lite.tree, dir, target_path.file_name)
+                .file_blob_at(cache, parent_lite.tree, target_path.file_name)
                 .await?
             {
                 origins.push(Origin::SamePath {
@@ -698,7 +695,7 @@ impl GitReadEngine {
         queue: &mut BlameQueue,
         ctx: &mut BlameTraceCtx,
     ) -> Result<(), ReadsError> {
-        if ctx.budget.is_exhausted() {
+        if ctx.budget.is_timed_out() {
             return Err(ReadsError::BlameTimeout);
         }
 
@@ -716,7 +713,7 @@ impl GitReadEngine {
                 continue;
             }
             seen_blobs.push(origin.blob());
-            if ctx.budget.is_exhausted() {
+            if ctx.budget.is_timed_out() {
                 return Err(ReadsError::BlameTimeout);
             }
 

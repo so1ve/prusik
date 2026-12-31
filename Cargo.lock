@@ -468,10 +468,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
 dependencies = [
  "iana-time-zone",
- "js-sys",
  "num-traits",
  "serde",
- "wasm-bindgen",
  "windows-link 0.2.1",
 ]
 
@@ -2704,7 +2702,6 @@ dependencies = [
  "prusik-git",
  "prusik-ports",
  "prusik-protocol",
- "prusik-reads",
  "prusik-social",
  "prusik-sqlite",
  "prusik-ssh",
@@ -2843,6 +2840,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
+ "sha2",
  "thiserror",
  "url",
 ]
@@ -2885,7 +2883,6 @@ dependencies = [
  "http",
  "percent-encoding",
  "prusik-ports",
- "prusik-protocol",
  "prusik-testutil",
  "prusik-types",
  "serde",
@@ -2973,6 +2970,7 @@ dependencies = [
  "prusik-atrepo",
  "prusik-ports",
  "prusik-types",
+ "serde",
  "serde_json",
  "unsigned-varint",
 ]
@@ -2998,13 +2996,11 @@ dependencies = [
 name = "prusik-wasm"
 version = "0.1.0"
 dependencies = [
- "base64 0.23.1",
  "bytes",
  "futures",
  "http",
  "js-sys",
  "prusik-atproto",
- "prusik-atrepo",
  "prusik-core",
  "prusik-ports",
  "prusik-protocol",

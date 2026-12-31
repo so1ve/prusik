@@ -35,12 +35,8 @@ pub const SELF_RKEY: &str = "self";
 // Tangled 1.0 lexicon $type identifiers
 
 pub const MANIFEST_DECLARATION_TYPE: &str = "org.tangled.repo.manifest#declaration";
-pub const SOURCE_TANGLED_TYPE: &str = "org.tangled.repo.defs#sourceTangled";
-pub const SOURCE_EXTERNAL_TYPE: &str = "org.tangled.repo.defs#sourceExternal";
 pub const INLINE_MARKUP_TYPE: &str = "org.tangled.markup.markdown#inline";
 pub const MARKDOWN_TYPE: &str = "org.tangled.markup.markdown";
-pub const MENTION_USER_TYPE: &str = "org.tangled.markup.markdown#mentionUser";
-pub const MENTION_RECORD_TYPE: &str = "org.tangled.markup.markdown#mentionRecord";
 pub const IMAGE_EMBED_TYPE: &str = "org.tangled.markup.embed.image";
 pub const VIDEO_EMBED_TYPE: &str = "org.tangled.markup.embed.video";
 pub const COMMIT_EMBED_TYPE: &str = "org.tangled.embed.commit";
@@ -98,8 +94,8 @@ pub use blobs::{
     validate_blob_mime, validate_upload_blob, verify_blob_admission,
 };
 pub use engine::{
-    PreparedRecordWrite, RecordWritePlan, SocialActor, WriteRecordInput, is_ancestor_in_meta,
-    plan_create_record, plan_delete_record, plan_put_record, plan_submit_patch,
+    PreparedRecordWrite, RecordWritePlan, SocialActor, WriteRecordInput, plan_create_record,
+    plan_delete_record, plan_put_record, plan_submit_patch,
 };
 pub use patch::{
     KEEP_REF_PREFIX, PatchRecord, PatchSource, SubmitPatchDraft, SubmitPatchInput,

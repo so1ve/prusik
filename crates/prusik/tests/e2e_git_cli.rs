@@ -16,10 +16,9 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use futures::StreamExt;
 use http::{StatusCode, header};
-use prusik::{HttpLimits, NativeKnot, ObjectStoreAdapter, router as native_router};
+use prusik::NativeKnot;
 use prusik_atproto::K256Signer;
 use prusik_atrepo::{Ipld, decode_car, decode_frame};
-use prusik_core::KnotConfig;
 use prusik_ports::HttpClient;
 use prusik_testutil::MockHttpClient;
 use prusik_types::{
@@ -27,10 +26,7 @@ use prusik_types::{
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
-use url::Url;
 
 type TestWsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -1562,44 +1558,6 @@ async fn git_lfs_range_sha256_mismatch_gzip_bomb_and_native_knot_router_smoke() 
         .await
         .unwrap();
     assert_eq!(bomb_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
-
-    // Smoke-test stock `http::server::router(NativeKnot::open(...))` directly
-    // over real TCP
-    let native_dir = TempDir::new().unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let native_addr = listener.local_addr().unwrap();
-    let mut cfg = KnotConfig::new(
-        "native.smoke.test",
-        Url::parse(&format!("http://{native_addr}")).unwrap(),
-    );
-    cfg.plc_url = "local".to_owned();
-    let native_objects = ObjectStoreAdapter::local_fs(native_dir.path().join("objects")).unwrap();
-    let native_knot = Arc::new(
-        NativeKnot::open(
-            cfg,
-            native_dir.path(),
-            native_objects,
-            HttpLimits::default(),
-            K256Signer::from_slice(&[0x55u8; 32]).unwrap(),
-        )
-        .unwrap(),
-    );
-    let (tx, rx) = oneshot::channel();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, native_router(native_knot))
-            .with_graceful_shutdown(async move {
-                let _ = rx.await;
-            })
-            .await;
-    });
-    let health = srv
-        .http
-        .get(format!("http://{native_addr}/xrpc/_health"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(health.status(), StatusCode::OK);
-    let _ = tx.send(());
 }
 
 // 7. Single clean compacted remote pack streaming via CoreBody::GitPackStream

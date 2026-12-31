@@ -7,7 +7,8 @@ use prusik_atproto::AtprotoError;
 use prusik_ports::{HostedRepo, ListRecordsQuery, SocialStanding, StoredRecord};
 use prusik_protocol::xrpc::{AccessFlags, EndpointSpec, NotFoundStyle, is_spindle_read};
 use prusik_social::{
-    decode_indexer_blocks, indexer_allow_collection, indexer_blocks_collection, manifest_collection,
+    MAX_INDEXER_TTL_SECS, MIN_INDEXER_TTL_SECS, decode_indexer_blocks, indexer_allow_collection,
+    indexer_blocks_collection, manifest_collection,
 };
 use prusik_types::{
     AccountDid, AdmissionPolicy, RecordRkey, RepoDid, RepoRole, ServiceDid, UnixSeconds,
@@ -22,10 +23,6 @@ use crate::http_types::CoreResult;
 
 /// Default read lease duration: 3 days (259,200 seconds).
 pub const DEFAULT_LEASE_TTL_SECS: u64 = 3 * 24 * 60 * 60;
-/// Minimum allowed lease TTL: 1 day.
-pub const MIN_LEASE_TTL_SECS: u64 = 24 * 60 * 60;
-/// Maximum allowed lease TTL: 30 days.
-pub const MAX_LEASE_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 
 /// Returns `true` when `spindle` (either a bare DID or a `did#fragment`
 /// service identifier) refers to `actor`.
@@ -243,7 +240,7 @@ pub async fn allowed_indexers_for_repo(
         if let Ok(allow) = serde_ipld_dagcbor::from_slice::<IndexerAllowTtl>(&rec.body)
             && let Some(secs) = allow.ttl
         {
-            ttl = secs.clamp(MIN_LEASE_TTL_SECS, MAX_LEASE_TTL_SECS);
+            ttl = secs.clamp(MIN_INDEXER_TTL_SECS, MAX_INDEXER_TTL_SECS);
         }
         map.insert(did, ttl);
     }
@@ -476,15 +473,14 @@ async fn can_read_repo_inner(
         return Ok(true);
     }
 
+    let standing = svc.meta.social_standing(&repo.did, actor).await?;
+    if !standing.blocked && standing.role.can_push() {
+        return Ok(true);
+    }
+
     let service = ServiceDid::from(actor);
 
-    let (standing, spindle, indexer_allowed, active_lease) = futures::try_join!(
-        async {
-            svc.meta
-                .social_standing(&repo.did, actor)
-                .await
-                .map_err(WireError::from)
-        },
+    let (spindle, indexer_allowed, active_lease) = futures::try_join!(
         async {
             if check_spindle {
                 repo_spindle(svc, &repo.did).await
@@ -496,9 +492,6 @@ async fn can_read_repo_inner(
         has_active_lease(svc, &repo.did, &service),
     )?;
 
-    if !standing.blocked && standing.role.can_push() {
-        return Ok(true);
-    }
     if let Some(spindle) = spindle
         && matches_spindle(&spindle, actor)
     {
@@ -575,27 +568,34 @@ pub async fn can_push_repo(
     Ok(!standing.blocked && standing.role.can_push())
 }
 
-/// Resolves effective repository social standing by elevating configured knot
-/// administrators and blending knot-wide member/blocklist state from
-/// [`prusik_ports::RegistryStore`].
-pub async fn resolve_social_standing(
+/// Resolves effective repository social standing for an actor already verified
+/// as non-blocked at the request boundary, enforcing private-repo member-read
+/// masking with a single `social_standing` lookup and zero redundant
+/// `registry.is_blocked` calls.
+pub async fn resolve_member_write_standing(
     svc: &KnotService,
-    repo: &RepoDid,
+    hosted: &HostedRepo,
     actor: &AccountDid,
+    not_found: NotFoundStyle,
 ) -> CoreResult<SocialStanding> {
-    let mut standing = svc.meta.social_standing(repo, actor).await?;
+    let mut standing = svc.meta.social_standing(&hosted.did, actor).await?;
     if svc.is_admin(actor) {
         standing.blocked = false;
         if matches!(standing.role, RepoRole::Stranger | RepoRole::Member) {
             standing.role = RepoRole::KnotAdmin;
         }
-    } else {
-        if svc.registry.is_blocked(actor).await? {
-            standing.blocked = true;
-        }
-        if standing.role == RepoRole::Stranger && svc.registry.is_member(actor).await? {
-            standing.role = RepoRole::Member;
-        }
+        return Ok(standing);
+    }
+
+    if hosted.visibility == Visibility::Private
+        && actor != &hosted.owner
+        && (standing.blocked || !standing.role.can_push())
+    {
+        return Err(masked_not_found(not_found));
+    }
+
+    if standing.role == RepoRole::Stranger && svc.registry.is_member(actor).await? {
+        standing.role = RepoRole::Member;
     }
 
     Ok(standing)

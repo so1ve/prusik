@@ -200,11 +200,6 @@ impl<'a> XrpcClient<'a> {
         self
     }
 
-    /// Returns the validated base URL.
-    pub fn base_url(&self) -> &Url {
-        &self.base_url
-    }
-
     /// Resolves the full `/xrpc/<NSID>` URL for endpoint `E`, preserving any
     /// base path prefix, attaching an optional pre-encoded query string, and
     /// stripping fragments.

@@ -26,7 +26,6 @@ zip.workspace = true
 
 [dev-dependencies]
 futures.workspace = true
-prusik-protocol.workspace = true
 prusik-testutil.workspace = true
 serde_json.workspace = true
 

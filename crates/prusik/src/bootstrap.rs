@@ -1,9 +1,11 @@
 //! Runtime bootstrap helpers for `prusik serve`, `prusik compute`, and
 //! `prusik ssh-gateway`: signing key loading/generation, S3/local object store
-//! construction, config building, and dual-listener shutdown orchestration.
+//! construction, config building, TCP/SSH listener setup, and dual-listener
+//! shutdown orchestration.
 
 use std::future::Future;
-use std::path::Path;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,19 +13,51 @@ use prusik_atproto::{K256Signer, multikey_secp256k1};
 use prusik_core::KnotConfig;
 use prusik_ports::Entropy;
 use prusik_ssh::{
-    InProcessSshBackend, SshBackend, SshError, SshServerConfig, TrustedProxies,
-    load_or_generate_host_key, serve as serve_ssh, write_secret_file,
+    HostKeyOrigin, InProcessSshBackend, SshServerConfig, TrustedProxies, load_or_generate_host_key,
+    serve as serve_ssh, write_secret_file,
 };
 use prusik_types::{AccountDid, AdmissionPolicy, ServiceDid, StorageQuota, lowercase_hex};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::cli::{ComputeArgs, ServeArgs, StorageArgs};
+use crate::cli::{ComputeArgs, ServeArgs, SshHostArgs, StorageArgs};
+use crate::http_util::validate_http_base_url;
 use crate::{
     ComputeServerState, HttpLimits, NativeKnot, ObjectStoreAdapter, OsEntropy, S3Config, serve,
     serve_compute,
 };
+
+pub async fn bind_tcp(addr: SocketAddr, label: &str) -> Result<(TcpListener, SocketAddr), String> {
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(|err| format!("failed to bind {label} {addr}: {err}"))?;
+    let local_addr = listener
+        .local_addr()
+        .map_err(|err| format!("failed to inspect {label} bind addr: {err}"))?;
+
+    Ok((listener, local_addr))
+}
+
+pub async fn prepare_ssh_listener(
+    listen: SocketAddr,
+    host: &SshHostArgs,
+    default_key_file: Option<PathBuf>,
+) -> Result<(TcpListener, SocketAddr, HostKeyOrigin, SshServerConfig), String> {
+    let proxies = TrustedProxies::parse_entries(&host.ssh_proxy_protocol_from)?;
+    let host_key_src = host.resolve_host_key_source(default_key_file);
+    let (host_key, key_origin) =
+        load_or_generate_host_key(&host_key_src).map_err(|err| err.to_string())?;
+    if key_origin.is_ephemeral() {
+        tracing::warn!(
+            "generated ephemeral SSH host key; configure PRUSIK_SSH_HOST_KEY_PEM or PRUSIK_SSH_HOST_KEY_FILE for stable host identity"
+        );
+    }
+    let (listener, local_addr) = bind_tcp(listen, "SSH listener").await?;
+    let cfg = SshServerConfig::new(host_key).with_proxy_protocol_from(proxies);
+
+    Ok((listener, local_addr, key_origin, cfg))
+}
 
 pub async fn run_until_shutdown<F, Fut, T>(
     shutdown: F,
@@ -121,7 +155,7 @@ pub fn load_or_generate_signer(
                     );
                     return Ok((signer, format!("generated:{}", key_path.display())));
                 }
-                Err(SshError::Io(err)) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                     let winner = read_signing_key_file(&key_path)?;
                     return Ok((winner, format!("file:{}", key_path.display())));
                 }
@@ -140,7 +174,10 @@ pub fn load_or_generate_signer(
 
 pub fn build_config(cli: &ServeArgs) -> Result<KnotConfig, String> {
     let service_url = match &cli.service_url {
-        Some(url) => url.clone(),
+        Some(url) => {
+            validate_http_base_url(url, "--service-url")?;
+            url.clone()
+        }
         None => {
             let raw = if cli.hostname.contains(':') {
                 format!("http://{}", cli.hostname)
@@ -214,7 +251,7 @@ pub fn build_config(cli: &ServeArgs) -> Result<KnotConfig, String> {
     Ok(config)
 }
 
-pub fn build_object_store(storage: &StorageArgs) -> Result<(ObjectStoreAdapter, String), String> {
+fn build_object_store(storage: &StorageArgs) -> Result<(ObjectStoreAdapter, String), String> {
     if let Some(bucket) = storage
         .s3_bucket
         .as_deref()
@@ -241,12 +278,6 @@ pub fn build_object_store(storage: &StorageArgs) -> Result<(ObjectStoreAdapter, 
 }
 
 pub fn build_compute_state(cli: &ComputeArgs) -> Result<(Arc<ComputeServerState>, String), String> {
-    if cli.compute_secret.trim().is_empty() {
-        return Err(
-            "prusik compute requires a non-empty --compute-secret (PRUSIK_COMPUTE_SECRET)"
-                .to_owned(),
-        );
-    }
     let (objects, storage_desc) = build_object_store(&cli.storage)?;
     let http_limits = cli.runtime.http_limits(HttpLimits::compute_default());
     let state = ComputeServerState::stateless(
@@ -262,17 +293,13 @@ pub fn build_compute_state(cli: &ComputeArgs) -> Result<(Arc<ComputeServerState>
     Ok((Arc::new(state), storage_desc))
 }
 
-pub async fn serve_compute_node<F>(cli: ComputeArgs, shutdown: F) -> Result<(), String>
+/// Runs `prusik compute` until `shutdown` resolves.
+pub async fn run_compute<F>(cli: ComputeArgs, shutdown: F) -> Result<(), String>
 where
     F: Future<Output = ()> + Send + 'static,
 {
     let (state, storage_desc) = build_compute_state(&cli)?;
-    let listener = TcpListener::bind(cli.listen)
-        .await
-        .map_err(|e| format!("failed to bind {}: {e}", cli.listen))?;
-    let local_addr = listener
-        .local_addr()
-        .map_err(|e| format!("failed to inspect local bind addr: {e}"))?;
+    let (listener, local_addr) = bind_tcp(cli.listen, "compute listener").await?;
 
     tracing::info!(
         mode = "compute",
@@ -290,7 +317,9 @@ where
     Ok(())
 }
 
-pub async fn serve_knot_node<F>(cli: ServeArgs, shutdown: F) -> Result<(), String>
+/// Runs `prusik serve` (and optional embedded SSH listener) until `shutdown`
+/// resolves.
+pub async fn run_serve<F>(cli: ServeArgs, shutdown: F) -> Result<(), String>
 where
     F: Future<Output = ()> + Send + 'static,
 {
@@ -319,32 +348,19 @@ where
             .with_compaction_interval(Duration::from_secs(cli.compaction_interval_secs.max(1))),
     );
 
-    let listener = TcpListener::bind(cli.listen)
-        .await
-        .map_err(|e| format!("failed to bind {}: {e}", cli.listen))?;
-    let local_addr = listener
-        .local_addr()
-        .map_err(|e| format!("failed to inspect local bind addr: {e}"))?;
+    let (listener, local_addr) = bind_tcp(cli.listen, "HTTP listener").await?;
 
     let ssh_setup = match cli.ssh_listen {
         Some(ssh_addr) => {
-            let proxies = TrustedProxies::parse_entries(&cli.ssh_host.ssh_proxy_protocol_from)?;
-            let host_key_src = cli
-                .ssh_host
-                .resolve_host_key_source(Some(cli.storage.data_dir.join("ssh_host_ed25519")));
-            let (host_key, ssh_key_source) =
-                load_or_generate_host_key(&host_key_src).map_err(|e| e.to_string())?;
-            let ssh_listener = TcpListener::bind(ssh_addr)
-                .await
-                .map_err(|e| format!("failed to bind SSH listener {ssh_addr}: {e}"))?;
-            let bound_ssh_addr = ssh_listener
-                .local_addr()
-                .map_err(|e| format!("failed to inspect SSH bind addr: {e}"))?;
-            let ssh_backend: Arc<dyn SshBackend> = Arc::new(
+            let (ssh_listener, bound_ssh_addr, ssh_key_source, ssh_cfg) = prepare_ssh_listener(
+                ssh_addr,
+                &cli.ssh_host,
+                Some(cli.storage.data_dir.join("ssh_host_ed25519")),
+            )
+            .await?;
+            let ssh_backend =
                 InProcessSshBackend::new(Arc::clone(&knot.service), cli.max_body_bytes)
-                    .map_err(|e| e.to_string())?,
-            );
-            let ssh_cfg = SshServerConfig::new(host_key).with_proxy_protocol_from(proxies);
+                    .map_err(|e| e.to_string())?;
             Some((
                 ssh_listener,
                 bound_ssh_addr,
@@ -363,7 +379,7 @@ where
         key_source = %key_source,
         listen = %local_addr,
         ssh_listen = ?ssh_setup.as_ref().map(|(_, addr, _, _, _)| *addr),
-        ssh_key_source = ?ssh_setup.as_ref().map(|(_, _, src, _, _)| src.as_str()),
+        ssh_key_source = ?ssh_setup.as_ref().map(|(_, _, src, _, _)| src.to_string()),
         service_url = %knot.service.config.service_url,
         data_dir = %cli.storage.data_dir.display(),
         storage = %storage_desc,

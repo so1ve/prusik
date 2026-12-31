@@ -20,11 +20,15 @@ use prusik_protocol::ssh::{
 use prusik_types::AccountDid;
 use url::Url;
 
+use crate::SshError;
 use crate::identity::{IdentityKeyResolver, OwnerClaim};
 
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(120);
+const REPO_ACCESS_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_REPO_ACCESS_BODY_BYTES: usize = 1024 * 1024;
 
-/// Errors returned by [`SshBackend`] operations.
+/// Errors returned by internal [`SshBackendOps`] operations.
 #[derive(Debug, thiserror::Error)]
 pub enum SshBackendError {
     #[error(transparent)]
@@ -37,8 +41,6 @@ pub enum SshBackendError {
     UpstreamStatus { status: u16, message: String },
     #[error("request or response body exceeds {limit} byte limit")]
     BodyTooLarge { limit: usize },
-    #[error("invalid SSH backend configuration: {0}")]
-    InvalidConfig(String),
     #[error("failed to decode upstream response: {0}")]
     Decode(String),
 }
@@ -187,12 +189,46 @@ impl BackendHttpResponse {
     }
 }
 
-/// Backend abstraction shared by embedded `prusik serve` and standalone
-/// `prusik ssh-gateway`.
+/// Opaque SSH backend handle passed to [`crate::serve`], constructed from
+/// [`InProcessSshBackend`] or [`HttpSshBackend`].
+#[derive(Clone)]
+pub struct SshBackend(Arc<dyn SshBackendOps>);
+
+impl SshBackend {
+    pub(crate) fn into_ops(self) -> Arc<dyn SshBackendOps> {
+        self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_ops(ops: Arc<dyn SshBackendOps>) -> Self {
+        Self(ops)
+    }
+}
+
+impl From<InProcessSshBackend> for SshBackend {
+    fn from(backend: InProcessSshBackend) -> Self {
+        Self(Arc::new(backend))
+    }
+}
+
+impl From<HttpSshBackend> for SshBackend {
+    fn from(backend: HttpSshBackend) -> Self {
+        Self(Arc::new(backend))
+    }
+}
+
+/// Internal backend abstraction shared by embedded `prusik serve` and
+/// standalone `prusik ssh-gateway`.
 #[portable_async_trait]
-pub trait SshBackend: Send + Sync + 'static {
+pub trait SshBackendOps: Send + Sync + 'static {
     /// Public knot hostname shown in SSH greetings and diagnostics.
     fn knot_hostname(&self) -> &str;
+
+    /// Optional per-request direct upload body limit enforced before spooling
+    /// non-presigned LFS uploads.
+    fn max_direct_upload_bytes(&self) -> Option<u64> {
+        None
+    }
 
     /// Resolves an ATProto DID or handle and returns its cached (30s TTL)
     /// authentication-capable PDS SSH public keys.
@@ -231,14 +267,14 @@ pub trait SshBackend: Send + Sync + 'static {
     ) -> Result<BackendHttpResponse, SshBackendError>;
 }
 
-fn build_streaming_reqwest_client() -> Result<reqwest::Client, SshBackendError> {
+fn build_streaming_reqwest_client() -> Result<reqwest::Client, SshError> {
     reqwest::Client::builder()
         .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
+        .read_timeout(UPSTREAM_READ_TIMEOUT)
+        .no_gzip()
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|err| {
-            SshBackendError::InvalidConfig(format!("failed to build HTTP client: {err}"))
-        })
+        .map_err(|err| SshError::InvalidConfig(format!("failed to build HTTP client: {err}")))
 }
 
 async fn execute_reqwest(
@@ -287,7 +323,7 @@ pub struct InProcessSshBackend {
 }
 
 impl InProcessSshBackend {
-    pub fn new(service: Arc<KnotService>, max_body_bytes: usize) -> Result<Self, SshBackendError> {
+    pub fn new(service: Arc<KnotService>, max_body_bytes: usize) -> Result<Self, SshError> {
         let resolver = IdentityKeyResolver::new(
             Arc::clone(&service.identities),
             Arc::clone(&service.http),
@@ -305,9 +341,13 @@ impl InProcessSshBackend {
 }
 
 #[portable_async_trait]
-impl SshBackend for InProcessSshBackend {
+impl SshBackendOps for InProcessSshBackend {
     fn knot_hostname(&self) -> &str {
         &self.service.config.hostname
+    }
+
+    fn max_direct_upload_bytes(&self) -> Option<u64> {
+        Some(self.max_body_bytes as u64)
     }
 
     async fn resolve_identity_and_keys(
@@ -445,15 +485,15 @@ impl HttpSshBackend {
         plc_url: Url,
         identity_http: Arc<dyn HttpClient>,
         clock: Arc<dyn Clock>,
-    ) -> Result<Self, SshBackendError> {
+    ) -> Result<Self, SshError> {
         if !matches!(upstream_url.scheme(), "http" | "https") || !upstream_url.has_host() {
-            return Err(SshBackendError::InvalidConfig(format!(
+            return Err(SshError::InvalidConfig(format!(
                 "upstream URL must be http:// or https:// with a host, got {upstream_url}"
             )));
         }
         let gateway_secret = gateway_secret.into();
         if gateway_secret.trim().is_empty() {
-            return Err(SshBackendError::InvalidConfig(
+            return Err(SshError::InvalidConfig(
                 "SSH gateway secret must not be empty".to_owned(),
             ));
         }
@@ -473,7 +513,7 @@ impl HttpSshBackend {
         })
     }
 
-    fn build_upstream_url(&self, path_and_query: &str) -> Result<Url, SshBackendError> {
+    fn build_upstream_url(&self, path_and_query: &str) -> Url {
         let (path, query) = match path_and_query.split_once('?') {
             Some((p, q)) => (p, Some(q)),
             None => (path_and_query, None),
@@ -485,12 +525,12 @@ impl HttpSshBackend {
         url.set_query(query);
         url.set_fragment(None);
 
-        Ok(url)
+        url
     }
 }
 
 #[portable_async_trait]
-impl SshBackend for HttpSshBackend {
+impl SshBackendOps for HttpSshBackend {
     fn knot_hostname(&self) -> &str {
         &self.knot_hostname
     }
@@ -514,7 +554,7 @@ impl SshBackend for HttpSshBackend {
         seg1: &str,
         seg2: Option<&str>,
     ) -> Result<Option<SshRepoAccessResponse>, SshBackendError> {
-        let mut url = self.build_upstream_url("/_internal/ssh/repo-access")?;
+        let mut url = self.build_upstream_url("/_internal/ssh/repo-access");
         {
             let mut pairs = url.query_pairs_mut();
             pairs.append_pair("seg1", seg1);
@@ -533,6 +573,7 @@ impl SshBackend for HttpSshBackend {
         let resp = self
             .client
             .get(url)
+            .timeout(REPO_ACCESS_TIMEOUT)
             .header(header::AUTHORIZATION, auth)
             .send()
             .await
@@ -542,10 +583,17 @@ impl SshBackend for HttpSshBackend {
         if status == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|err| SshBackendError::Http(err.to_string()))?;
+        let mut stream = resp.bytes_stream();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|err| SshBackendError::Http(err.to_string()))?;
+            if bytes.len().saturating_add(chunk.len()) > MAX_REPO_ACCESS_BODY_BYTES {
+                return Err(SshBackendError::BodyTooLarge {
+                    limit: MAX_REPO_ACCESS_BODY_BYTES,
+                });
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         if !status.is_success() {
             return Err(SshBackendError::UpstreamStatus {
                 status: status.as_u16(),
@@ -564,7 +612,7 @@ impl SshBackend for HttpSshBackend {
         actor: Option<&AccountDid>,
         req: BackendHttpRequest,
     ) -> Result<BackendHttpResponse, SshBackendError> {
-        let url = self.build_upstream_url(&req.path_and_query)?;
+        let url = self.build_upstream_url(&req.path_and_query);
         let mut headers = req.headers;
         headers.remove(header::AUTHORIZATION);
         headers.remove(header::HOST);
@@ -582,7 +630,7 @@ impl SshBackend for HttpSshBackend {
                 },
             );
             let val = HeaderValue::from_str(&token)
-                .map_err(|err| SshBackendError::InvalidConfig(err.to_string()))?;
+                .map_err(|err| SshBackendError::Http(format!("invalid gateway token: {err}")))?;
             headers.insert(header::AUTHORIZATION, val);
         }
 
@@ -628,23 +676,26 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn in_process_backend_streams_object_ranges_and_maps_missing_to_404() {
+    async fn test_in_process_backend(
+        seed: u64,
+        owner: &str,
+        repo_did: &str,
+        name: &str,
+    ) -> (
+        InProcessSshBackend,
+        Arc<MemObjectStore>,
+        Arc<MemRepoMetaStore>,
+        RepoDid,
+    ) {
         let objects = Arc::new(MemObjectStore::new());
         let meta = Arc::new(MemRepoMetaStore::new());
         let registry = Arc::new(MemRegistry::new());
-        let http = Arc::new(MockHttpClient::new());
-        let clock = Arc::new(ManualClock::new(1_700_000_000_000_000));
-        let entropy = Arc::new(SeededEntropy::new(1));
-        let signer = Arc::new(K256Signer::from_slice(&[7u8; 32]).unwrap());
-
-        let owner = AccountDid::new("did:plc:alice1234567890").unwrap();
-        let repo_did = RepoDid::new("did:plc:repo12345678901").unwrap();
+        let repo_did = RepoDid::new(repo_did).unwrap();
         let hosted = HostedRepo {
             did: repo_did.clone(),
-            owner,
-            rkey: RepoRkey::new("demo").unwrap(),
-            name: RepoName::new("demo").unwrap(),
+            owner: AccountDid::new(owner).unwrap(),
+            rkey: RepoRkey::new(name).unwrap(),
+            name: RepoName::new(name).unwrap(),
             object_format: ObjectFormat::Sha1,
             visibility: Visibility::Public,
             contribution_policy: ContributionPolicy::default(),
@@ -654,6 +705,36 @@ mod tests {
         };
         meta.add_repo(hosted.clone());
         registry.register_repo(hosted).await.unwrap();
+
+        let service = Arc::new(
+            KnotService::new(
+                KnotConfig::new("knot.test", Url::parse("https://knot.test").unwrap()),
+                KnotPorts {
+                    objects: Arc::clone(&objects) as Arc<dyn ObjectStore>,
+                    meta: Arc::clone(&meta) as Arc<dyn RepoMetaStore>,
+                    registry,
+                    firehose: Arc::new(NoopFirehose),
+                    http: Arc::new(MockHttpClient::new()),
+                    clock: Arc::new(ManualClock::new(1_700_000_000_000_000)),
+                    entropy: Arc::new(SeededEntropy::new(seed)),
+                    signer: Arc::new(K256Signer::from_slice(&[seed as u8 + 6; 32]).unwrap()),
+                },
+            )
+            .unwrap(),
+        );
+        let backend = InProcessSshBackend::new(service, 1024 * 1024).unwrap();
+        (backend, objects, meta, repo_did)
+    }
+
+    #[tokio::test]
+    async fn in_process_backend_streams_object_ranges_and_maps_missing_to_404() {
+        let (backend, objects, meta, repo_did) = test_in_process_backend(
+            1,
+            "did:plc:alice1234567890",
+            "did:plc:repo12345678901",
+            "demo",
+        )
+        .await;
 
         let payload = b"0123456789abcdef";
         let digest = Sha256Digest::hash(payload);
@@ -667,23 +748,6 @@ mod tests {
             .await
             .unwrap();
 
-        let service = Arc::new(
-            KnotService::new(
-                KnotConfig::new("knot.test", Url::parse("https://knot.test").unwrap()),
-                KnotPorts {
-                    objects: Arc::clone(&objects) as Arc<dyn ObjectStore>,
-                    meta: Arc::clone(&meta) as Arc<dyn RepoMetaStore>,
-                    registry,
-                    firehose: Arc::new(NoopFirehose),
-                    http,
-                    clock,
-                    entropy,
-                    signer,
-                },
-            )
-            .unwrap(),
-        );
-        let backend = InProcessSshBackend::new(service, 1024 * 1024).unwrap();
         let path = format!("/{repo_did}/info/lfs/objects/{oid}");
 
         // Full GET streams entire payload.
@@ -747,30 +811,13 @@ mod tests {
         use prusik_testutil::write_pack_from_objects;
         use prusik_types::{ObjectKind, RefName, RefTransition};
 
-        let objects = Arc::new(MemObjectStore::new());
-        let meta = Arc::new(MemRepoMetaStore::new());
-        let registry = Arc::new(MemRegistry::new());
-        let http = Arc::new(MockHttpClient::new());
-        let clock = Arc::new(ManualClock::new(1_700_000_000_000_000));
-        let entropy = Arc::new(SeededEntropy::new(2));
-        let signer = Arc::new(K256Signer::from_slice(&[8u8; 32]).unwrap());
-
-        let owner = AccountDid::new("did:plc:alicepack12345678").unwrap();
-        let repo_did = RepoDid::new("did:plc:repopack123456789").unwrap();
-        let hosted = HostedRepo {
-            did: repo_did.clone(),
-            owner,
-            rkey: RepoRkey::new("clean-pack").unwrap(),
-            name: RepoName::new("clean-pack").unwrap(),
-            object_format: ObjectFormat::Sha1,
-            visibility: Visibility::Public,
-            contribution_policy: ContributionPolicy::default(),
-            default_branch: BranchName::new("main").unwrap(),
-            description: None,
-            created_at_secs: 1_700_000_000,
-        };
-        meta.add_repo(hosted.clone());
-        registry.register_repo(hosted).await.unwrap();
+        let (backend, objects, meta, repo_did) = test_in_process_backend(
+            2,
+            "did:plc:alicepack12345678",
+            "did:plc:repopack123456789",
+            "clean-pack",
+        )
+        .await;
 
         // Build an incompressible >64 KiB + >MAX_SIDEBAND_DATA pack so
         // sideband framing exercises multiple packets on both v2 and v1.
@@ -836,23 +883,6 @@ mod tests {
         .await
         .unwrap();
 
-        let service = Arc::new(
-            KnotService::new(
-                KnotConfig::new("knot.test", Url::parse("https://knot.test").unwrap()),
-                KnotPorts {
-                    objects: Arc::clone(&objects) as Arc<dyn ObjectStore>,
-                    meta: Arc::clone(&meta) as Arc<dyn RepoMetaStore>,
-                    registry,
-                    firehose: Arc::new(NoopFirehose),
-                    http,
-                    clock,
-                    entropy,
-                    signer,
-                },
-            )
-            .unwrap(),
-        );
-        let backend = InProcessSshBackend::new(service, 1024 * 1024).unwrap();
         let upload_path = format!("/{repo_did}/git-upload-pack");
 
         let build_v2_fetch = |sideband_all: bool| {
@@ -1001,7 +1031,7 @@ mod tests {
                 Arc::clone(&http),
                 Arc::clone(&clock),
             ),
-            Err(SshBackendError::InvalidConfig(_))
+            Err(SshError::InvalidConfig(_))
         ));
         assert!(matches!(
             HttpSshBackend::new(
@@ -1011,7 +1041,7 @@ mod tests {
                 Arc::clone(&http),
                 Arc::clone(&clock),
             ),
-            Err(SshBackendError::InvalidConfig(_))
+            Err(SshError::InvalidConfig(_))
         ));
 
         let ok = HttpSshBackend::new(

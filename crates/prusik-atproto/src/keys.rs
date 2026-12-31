@@ -1,10 +1,9 @@
 use k256::ecdsa::signature::{Signer as _, Verifier};
-use prusik_ports::{Entropy, PortError, Signer};
+use prusik_ports::{PortError, Signer};
 
 const SECP256K1_MULTICODEC: u64 = 0xe7;
 const P256_MULTICODEC: u64 = 0x1200;
 const ED25519_MULTICODEC: u64 = 0xed;
-const MAX_SCALAR_ATTEMPTS: usize = 64;
 
 /// Supported cryptographic key algorithms in ATProto DID documents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -173,20 +172,6 @@ impl K256Signer {
         Self::from_slice(&bytes)
     }
 
-    pub fn generate(entropy: &dyn Entropy) -> Result<Self, PortError> {
-        for _ in 0..MAX_SCALAR_ATTEMPTS {
-            let mut bytes = [0u8; 32];
-            entropy.fill_bytes(&mut bytes)?;
-            if let Ok(key) = k256::ecdsa::SigningKey::from_slice(&bytes) {
-                return Ok(Self { key });
-            }
-        }
-
-        Err(PortError::Internal(
-            "entropy failed to yield valid secp256k1 scalar".into(),
-        ))
-    }
-
     pub fn multikey(&self) -> String {
         multikey_secp256k1(&self.public_key_compressed())
     }
@@ -212,13 +197,11 @@ impl Signer for K256Signer {
 
 #[cfg(test)]
 mod tests {
-    use prusik_testutil::SeededEntropy;
-
     use super::*;
 
     #[test]
     fn multikey_round_trips_secp256k1_p256_and_ed25519() {
-        let signer = K256Signer::generate(&SeededEntropy::new(1)).unwrap();
+        let signer = K256Signer::from_slice(&[1u8; 32]).unwrap();
         let compressed = signer.public_key_compressed();
         let mk = multikey_secp256k1(&compressed);
         assert!(mk.starts_with("zQ3sh"));

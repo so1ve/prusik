@@ -22,13 +22,16 @@ use prusik_ports::{
     Signer,
 };
 use prusik_types::WireError;
+use tokio::sync::Semaphore;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use tower_http::trace::TraceLayer;
 
 use super::firehose_ws::handle_subscribe_repos;
+use crate::bootstrap::run_until_shutdown;
 use crate::http_util::{
-    GuardMode, InboundRequestGuard, finalized_wire_error_response, inbound_request_guard,
+    BoundedBodyError, GuardMode, InboundRequestGuard, finalized_wire_error_response,
+    inbound_request_guard, read_bounded_body,
 };
 use crate::{
     HttpLimits, ObjectStoreAdapter, OsEntropy, ReqwestHttpClient, SqliteFirehoseHub,
@@ -51,8 +54,12 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 /// admitted by [`router`].
 pub const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 256;
 
+/// Default maximum number of concurrent `subscribeRepos` WebSocket subscribers
+/// admitted by [`router`].
+const DEFAULT_MAX_CONCURRENT_WS: usize = 256;
+
 /// Default periodic interval for background transactional outbox flushing.
-pub const DEFAULT_OUTBOX_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+const DEFAULT_OUTBOX_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Default periodic interval for background pack compaction and retired-pack GC
 /// sweeps.
@@ -67,6 +74,7 @@ pub struct NativeKnot {
     pub max_body_bytes: usize,
     pub request_timeout: Duration,
     pub max_concurrent_requests: usize,
+    pub max_concurrent_ws: usize,
     pub compaction_interval: Duration,
 }
 
@@ -102,6 +110,7 @@ impl NativeKnot {
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
+            max_concurrent_ws: DEFAULT_MAX_CONCURRENT_WS,
             compaction_interval: DEFAULT_COMPACTION_SWEEP_INTERVAL,
         })
     }
@@ -183,6 +192,13 @@ impl NativeKnot {
         self
     }
 
+    /// Overrides the maximum concurrent `subscribeRepos` WebSocket subscribers
+    /// admitted by [`router`].
+    pub fn with_max_concurrent_ws(mut self, max_concurrent_ws: usize) -> Self {
+        self.max_concurrent_ws = max_concurrent_ws.max(1);
+        self
+    }
+
     /// Configures the periodic background compaction & retired-pack GC sweep
     /// interval.
     pub fn with_compaction_interval(mut self, interval: Duration) -> Self {
@@ -195,6 +211,7 @@ impl NativeKnot {
 pub(super) struct AxumAppState {
     pub knot: Arc<NativeKnot>,
     pub shutdown: CancellationToken,
+    pub ws_connections: Arc<Semaphore>,
 }
 
 fn router_inner(knot: Arc<NativeKnot>, shutdown: CancellationToken) -> Router {
@@ -203,12 +220,19 @@ fn router_inner(knot: Arc<NativeKnot>, shutdown: CancellationToken) -> Router {
         knot.request_timeout,
         GuardMode::PublicKnot,
     );
-    let state = AxumAppState { knot, shutdown };
+    let ws_connections = Arc::new(Semaphore::new(knot.max_concurrent_ws.max(1)));
+    let state = AxumAppState {
+        knot,
+        shutdown,
+        ws_connections,
+    };
 
     Router::new()
         .route(
             "/xrpc/com.atproto.sync.subscribeRepos",
-            get(handle_subscribe_repos).fallback(handle_http_fallback),
+            get(handle_subscribe_repos)
+                .connect(handle_subscribe_repos)
+                .fallback(handle_http_fallback),
         )
         .fallback(handle_http_fallback)
         .with_state(state)
@@ -230,7 +254,7 @@ fn spawn_periodic_task<F, Fut>(
     mut on_tick: F,
 ) -> tokio::task::JoinHandle<()>
 where
-    F: FnMut(Arc<NativeKnot>) -> Fut + Send + 'static,
+    F: FnMut(Arc<NativeKnot>, CancellationToken) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send,
 {
     tokio::spawn(async move {
@@ -240,7 +264,7 @@ where
         ticker.tick().await;
         loop {
             tokio::select! {
-                _ = ticker.tick() => on_tick(Arc::clone(&knot)).await,
+                _ = ticker.tick() => on_tick(Arc::clone(&knot), shutdown.clone()).await,
                 () = shutdown.cancelled() => break,
             }
         }
@@ -258,64 +282,63 @@ pub async fn serve<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let shutdown_token = CancellationToken::new();
-    let signal_token = shutdown_token.clone();
-    let signal_task = tokio::spawn(async move {
-        shutdown.await;
-        signal_token.cancel();
-    });
+    run_until_shutdown(shutdown, move |shutdown_token| async move {
+        let crawl_task = (!knot.service.config.crawlers.is_empty()).then(|| {
+            let knot = Arc::clone(&knot);
+            let token = shutdown_token.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    () = knot.service.notify_crawlers() => {}
+                    () = token.cancelled() => {}
+                }
+            })
+        });
 
-    let crawl_task = (!knot.service.config.crawlers.is_empty()).then(|| {
-        let knot = Arc::clone(&knot);
-        let token = shutdown_token.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                () = knot.service.notify_crawlers() => {}
-                () = token.cancelled() => {}
-            }
-        })
-    });
+        let flush_task = spawn_periodic_task(
+            Arc::clone(&knot),
+            DEFAULT_OUTBOX_FLUSH_INTERVAL,
+            shutdown_token.clone(),
+            |knot, token| async move {
+                let delivered = knot.flush_all_outboxes_until(&token).await;
+                if delivered > 0 {
+                    tracing::debug!(delivered, "flushed pending public outbox frames");
+                }
+            },
+        );
 
-    let flush_task = spawn_periodic_task(
-        Arc::clone(&knot),
-        DEFAULT_OUTBOX_FLUSH_INTERVAL,
-        shutdown_token.clone(),
-        |knot| async move {
-            let delivered = knot.flush_all_outboxes().await;
-            if delivered > 0 {
-                tracing::debug!(delivered, "flushed pending public outbox frames");
-            }
-        },
-    );
+        let compact_interval = knot.compaction_interval.max(Duration::from_secs(1));
+        let compact_task = spawn_periodic_task(
+            Arc::clone(&knot),
+            compact_interval,
+            shutdown_token.clone(),
+            |knot, token| async move {
+                let compacted = knot.sweep_compactions_until(&token).await;
+                let deleted = if token.is_cancelled() {
+                    0
+                } else {
+                    knot.sweep_retired_packs_until(&token).await
+                };
+                if compacted > 0 || deleted > 0 {
+                    tracing::debug!(compacted, deleted, "completed pack maintenance sweep");
+                }
+            },
+        );
 
-    let compact_interval = knot.compaction_interval.max(Duration::from_secs(1));
-    let compact_task = spawn_periodic_task(
-        Arc::clone(&knot),
-        compact_interval,
-        shutdown_token.clone(),
-        |knot| async move {
-            let compacted = knot.sweep_compactions().await;
-            let deleted = knot.sweep_retired_packs().await;
-            if compacted > 0 || deleted > 0 {
-                tracing::debug!(compacted, deleted, "completed pack maintenance sweep");
-            }
-        },
-    );
+        let app = router_inner(knot, shutdown_token.clone());
+        let serve_res = axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_token.clone().cancelled_owned())
+            .await;
 
-    let app = router_inner(knot, shutdown_token.clone());
-    let serve_res = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_token.clone().cancelled_owned())
-        .await;
+        shutdown_token.cancel();
+        if let Some(t) = crawl_task {
+            let _ = t.await;
+        }
+        let _ = flush_task.await;
+        let _ = compact_task.await;
 
-    shutdown_token.cancel();
-    signal_task.abort();
-    if let Some(t) = crawl_task {
-        let _ = t.await;
-    }
-    let _ = flush_task.await;
-    let _ = compact_task.await;
-
-    serve_res
+        serve_res
+    })
+    .await
 }
 
 async fn core_response_to_axum(
@@ -435,29 +458,20 @@ async fn handle_http_fallback(State(state): State<AxumAppState>, req: Request) -
     let had_auth = parts.headers.contains_key(header::AUTHORIZATION);
     let body_limit = body_limit_for_request(&parts.method, parts.uri.path(), knot.max_body_bytes);
 
-    if parts
-        .headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .is_some_and(|len| len > body_limit)
-    {
-        return finalized_wire_error_response(
-            &WireError::request_too_large(format!(
-                "request body exceeds limit of {body_limit} bytes"
-            )),
-            had_auth,
-        );
-    }
-
-    let body_bytes = match axum::body::to_bytes(body, body_limit).await {
+    let body_bytes = match read_bounded_body(&parts.headers, body, body_limit).await {
         Ok(bytes) => bytes,
-        Err(err) => {
-            tracing::debug!(error = %err, limit = body_limit, "request body rejected");
+        Err(BoundedBodyError::TooLarge { limit }) => {
             return finalized_wire_error_response(
                 &WireError::request_too_large(format!(
-                    "request body exceeds limit of {body_limit} bytes"
+                    "request body exceeds limit of {limit} bytes"
                 )),
+                had_auth,
+            );
+        }
+        Err(BoundedBodyError::Read(err)) => {
+            tracing::debug!(error = %err, "request body transport read failed");
+            return finalized_wire_error_response(
+                &WireError::invalid_request(format!("failed to read request body: {err}")),
                 had_auth,
             );
         }
@@ -477,7 +491,7 @@ async fn handle_http_fallback(State(state): State<AxumAppState>, req: Request) -
 }
 
 #[cfg(test)]
-pub(super) fn test_knot() -> Arc<NativeKnot> {
+pub(crate) fn test_knot() -> Arc<NativeKnot> {
     let mut config = KnotConfig::new(
         "knot.example.test",
         url::Url::parse("http://knot.example.test").unwrap(),

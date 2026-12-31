@@ -112,3 +112,66 @@ pub fn apply_delta(base: &[u8], delta: &[u8], limits: PackLimits) -> Result<Vec<
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use prusik_testutil::{encode_copy_insert_delta, encode_varint};
+    use prusik_types::PackLimitExceeded;
+
+    use super::*;
+
+    #[test]
+    fn delta_parser_rejects_truncated_malformed_and_expansion_bomb_streams() {
+        let base = b"hello world from prusik delta parser";
+        let limits = PackLimits::native_default();
+        let valid = encode_copy_insert_delta(base.len(), 0, base.len(), b"!");
+        assert_eq!(
+            apply_delta(base, &valid, limits).unwrap(),
+            b"hello world from prusik delta parser!"
+        );
+
+        for len in 0..valid.len() {
+            assert!(
+                apply_delta(base, &valid[..len], limits).is_err(),
+                "expected error on delta truncated to {len} bytes"
+            );
+        }
+
+        let malformed: &[&[u8]] = &[
+            &[],
+            &[0x80, 0x00, 0x01, 0x01, b'a'], // non-canonical base varint
+            &[base.len() as u8, 0x01, 0x00], // reserved opcode 0x00
+            &[(base.len() as u8) + 1, 0x01, 0x01, b'a'], // base length mismatch
+            &[base.len() as u8, 0x05, 0x81], // truncated copy offset byte
+            &[base.len() as u8, 0x05, 0x90], // truncated copy size byte
+            &[base.len() as u8, 0x10, 0x91, 0xfe, 0x10], // copy offset out of bounds
+            &[base.len() as u8, 0x05, 0x05, b'a', b'b'], // truncated insert payload
+            &[base.len() as u8, 0x01, 0x02, b'a', b'b'], // insert exceeds declared result len
+        ];
+        for input in malformed {
+            assert!(apply_delta(base, input, limits).is_err());
+        }
+
+        // Delta expansion bomb: 1 KiB base + tiny delta claiming 256 KiB via
+        // copies.
+        let bomb_base = vec![b'Z'; 1024];
+        let mut bomb_delta = Vec::new();
+        encode_varint(bomb_base.len() as u64, &mut bomb_delta);
+        encode_varint(256 * 1024, &mut bomb_delta);
+        for _ in 0..256 {
+            bomb_delta.push(0x80 | 0x20);
+            bomb_delta.push(0x04);
+        }
+        let tight = PackLimits {
+            max_object_bytes: 32 * 1024,
+            ..limits
+        };
+        assert!(matches!(
+            apply_delta(&bomb_base, &bomb_delta, tight),
+            Err(GitError::LimitExceeded(PackLimitExceeded::ObjectBytes {
+                actual: 262_144,
+                limit: 32_768
+            }))
+        ));
+    }
+}

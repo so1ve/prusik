@@ -99,7 +99,7 @@ impl CompactedPack {
     ///
     /// When `byte_size <= inline_threshold_bytes`, `inline_bytes` is populated
     /// so small repositories remain zero-object-store on reads.
-    pub fn to_pack_meta(&self, created_at_secs: i64, inline_threshold_bytes: u64) -> PackMeta {
+    fn to_pack_meta(&self, created_at_secs: i64, inline_threshold_bytes: u64) -> PackMeta {
         let inline_bytes = if self.byte_size <= inline_threshold_bytes {
             Some(self.pack_bytes.clone())
         } else {

@@ -20,17 +20,10 @@ impl Default for ContainerOpts {
 
 enum RowMode {
     Direct,
-    Skip,
     FromStr,
     TryFrom(Box<Type>),
-    Map {
-        from: Box<Type>,
-        with: Box<Path>,
-    },
-    Parse {
-        from: Option<Box<Type>>,
-        with: Box<Path>,
-    },
+    Map { from: Box<Type>, with: Box<Path> },
+    Parse { from: Box<Type>, with: Box<Path> },
     Bytes,
     BoolInt,
 }
@@ -131,9 +124,7 @@ fn parse_field_opts(attrs: &[syn::Attribute]) -> syn::Result<FieldOpts> {
         }
         attr.parse_nested_meta(|meta| {
             let span = meta.path.span();
-            if meta.path.is_ident("skip") || meta.path.is_ident("default") {
-                opts.set_mode(RowMode::Skip, span)
-            } else if meta.path.is_ident("from_str") {
+            if meta.path.is_ident("from_str") {
                 opts.set_mode(RowMode::FromStr, span)
             } else if meta.path.is_ident("bytes") {
                 opts.set_mode(RowMode::Bytes, span)
@@ -155,28 +146,16 @@ fn parse_field_opts(attrs: &[syn::Attribute]) -> syn::Result<FieldOpts> {
                     span,
                 )
             } else if meta.path.is_ident("parse") {
-                if meta.input.peek(syn::token::Paren) {
-                    let content;
-                    syn::parenthesized!(content in meta.input);
-                    let args: FromWithArgs = content.parse()?;
-                    opts.set_mode(
-                        RowMode::Parse {
-                            from: Some(Box::new(args.from)),
-                            with: Box::new(args.with),
-                        },
-                        span,
-                    )
-                } else {
-                    let lit: LitStr = meta.value()?.parse()?;
-                    let path: Path = lit.parse()?;
-                    opts.set_mode(
-                        RowMode::Parse {
-                            from: None,
-                            with: Box::new(path),
-                        },
-                        span,
-                    )
-                }
+                let content;
+                syn::parenthesized!(content in meta.input);
+                let args: FromWithArgs = content.parse()?;
+                opts.set_mode(
+                    RowMode::Parse {
+                        from: Box::new(args.from),
+                        with: Box::new(args.with),
+                    },
+                    span,
+                )
             } else {
                 Err(meta.error("unknown #[row(...)] field attribute"))
             }
@@ -186,21 +165,21 @@ fn parse_field_opts(attrs: &[syn::Attribute]) -> syn::Result<FieldOpts> {
     Ok(opts)
 }
 
-fn split_sql_source(from: &Type) -> (TokenStream, TokenStream) {
-    if let Type::Reference(reference) = from
-        && reference.mutability.is_none()
-    {
-        if is_ident_type(&reference.elem, "str") {
-            return (quote! { ::std::string::String }, quote! { raw.as_str() });
-        }
-        if let Type::Slice(slice) = &*reference.elem
+fn split_sql_source(from: &Type) -> syn::Result<(TokenStream, TokenStream)> {
+    if let Type::Reference(reference) = from {
+        if reference.mutability.is_none()
+            && let Type::Slice(slice) = &*reference.elem
             && is_ident_type(&slice.elem, "u8")
         {
-            return (quote! { ::std::vec::Vec<u8> }, quote! { raw.as_slice() });
+            return Ok((quote! { ::std::vec::Vec<u8> }, quote! { raw.as_slice() }));
         }
+        return Err(syn::Error::new_spanned(
+            from,
+            "only `&[u8]` borrowed SQL source types are supported",
+        ));
     }
 
-    (quote! { #from }, quote! { raw })
+    Ok((quote! { #from }, quote! { raw }))
 }
 
 fn generate_field_decode(
@@ -209,17 +188,14 @@ fn generate_field_decode(
     idx: usize,
     mode: &RowMode,
     krate: &Path,
-) -> TokenStream {
+) -> syn::Result<TokenStream> {
     match mode {
-        RowMode::Skip => quote! {
-            let #ident: #ty = ::core::default::Default::default();
-        },
-        RowMode::Direct => quote! {
+        RowMode::Direct => Ok(quote! {
             let #ident: #ty = row.get::<#ty>(#idx)?;
-        },
+        }),
         RowMode::FromStr => {
             if let Some(inner) = extract_generic_inner(ty, "Option") {
-                quote! {
+                Ok(quote! {
                     let #ident: #ty = match row
                         .get::<::core::option::Option<::std::string::String>>(#idx)?
                     {
@@ -230,21 +206,21 @@ fn generate_field_decode(
                         ),
                         ::core::option::Option::None => ::core::option::Option::None,
                     };
-                }
+                })
             } else {
-                quote! {
+                Ok(quote! {
                     let #ident: #ty = {
                         let raw: ::std::string::String = row.get::<::std::string::String>(#idx)?;
                         <#ty as ::core::str::FromStr>::from_str(&raw).map_err(|err| {
                             #krate::PortError::Corrupt(::std::string::ToString::to_string(&err))
                         })?
                     };
-                }
+                })
             }
         }
         RowMode::TryFrom(raw_ty) => {
             if let Some(inner) = extract_generic_inner(ty, "Option") {
-                quote! {
+                Ok(quote! {
                     let #ident: #ty = match row
                         .get::<::core::option::Option<#raw_ty>>(#idx)?
                     {
@@ -259,42 +235,39 @@ fn generate_field_decode(
                         ),
                         ::core::option::Option::None => ::core::option::Option::None,
                     };
-                }
+                })
             } else {
-                quote! {
+                Ok(quote! {
                     let #ident: #ty = {
                         let raw: #raw_ty = row.get::<#raw_ty>(#idx)?;
                         <#ty as ::core::convert::TryFrom<#raw_ty>>::try_from(raw).map_err(|err| {
                             #krate::PortError::Corrupt(::std::string::ToString::to_string(&err))
                         })?
                     };
-                }
+                })
             }
         }
         RowMode::Map { from, with } => {
-            let (sql_ty, arg) = split_sql_source(from);
+            let (sql_ty, arg) = split_sql_source(from)?;
             if extract_generic_inner(ty, "Option").is_some() {
-                quote! {
+                Ok(quote! {
                     let #ident: #ty = row
                         .get::<::core::option::Option<#sql_ty>>(#idx)?
                         .map(|raw| (#with)(#arg));
-                }
+                })
             } else {
-                quote! {
+                Ok(quote! {
                     let #ident: #ty = {
                         let raw: #sql_ty = row.get::<#sql_ty>(#idx)?;
                         (#with)(#arg)
                     };
-                }
+                })
             }
         }
         RowMode::Parse { from, with } => {
-            let (sql_ty, arg) = match from {
-                Some(t) => split_sql_source(t),
-                None => (quote! { _ }, quote! { raw }),
-            };
+            let (sql_ty, arg) = split_sql_source(from)?;
             if extract_generic_inner(ty, "Option").is_some() {
-                quote! {
+                Ok(quote! {
                     let #ident: #ty = match row
                         .get::<::core::option::Option<#sql_ty>>(#idx)?
                     {
@@ -305,44 +278,44 @@ fn generate_field_decode(
                         ),
                         ::core::option::Option::None => ::core::option::Option::None,
                     };
-                }
+                })
             } else {
-                quote! {
+                Ok(quote! {
                     let #ident: #ty = {
                         let raw: #sql_ty = row.get::<#sql_ty>(#idx)?;
                         (#with)(#arg).map_err(|err| {
                             #krate::PortError::Corrupt(::std::string::ToString::to_string(&err))
                         })?
                     };
-                }
+                })
             }
         }
         RowMode::Bytes => {
             if let Some(inner) = extract_generic_inner(ty, "Option") {
-                quote! {
+                Ok(quote! {
                     let #ident: #ty = row
                         .get::<::core::option::Option<::std::vec::Vec<u8>>>(#idx)?
                         .map(<#inner as ::core::convert::From<::std::vec::Vec<u8>>>::from);
-                }
+                })
             } else {
-                quote! {
+                Ok(quote! {
                     let #ident: #ty = <#ty as ::core::convert::From<::std::vec::Vec<u8>>>::from(
                         row.get::<::std::vec::Vec<u8>>(#idx)?,
                     );
-                }
+                })
             }
         }
         RowMode::BoolInt => {
             if extract_generic_inner(ty, "Option").is_some() {
-                quote! {
+                Ok(quote! {
                     let #ident: #ty = row
                         .get::<::core::option::Option<i64>>(#idx)?
                         .map(|v| v != 0);
-                }
+                })
             } else {
-                quote! {
+                Ok(quote! {
                     let #ident: #ty = row.get::<i64>(#idx)? != 0;
-                }
+                })
             }
         }
     }
@@ -368,17 +341,13 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
 
     let mut stmts = Vec::with_capacity(fields.named.len());
     let mut field_idents = Vec::with_capacity(fields.named.len());
-    let mut col_idx = 0usize;
 
-    for field in &fields.named {
+    for (col_idx, field) in fields.named.iter().enumerate() {
         let Some(ident) = &field.ident else {
             continue;
         };
         let opts = parse_field_opts(&field.attrs)?;
-        let stmt = generate_field_decode(ident, &field.ty, col_idx, &opts.mode, &container.krate);
-        if !matches!(opts.mode, RowMode::Skip) {
-            col_idx += 1;
-        }
+        let stmt = generate_field_decode(ident, &field.ty, col_idx, &opts.mode, &container.krate)?;
         stmts.push(stmt);
         field_idents.push(ident);
     }
@@ -386,7 +355,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let krate = &container.krate;
     let struct_ident = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-    let row_binding = if col_idx == 0 {
+    let row_binding = if field_idents.is_empty() {
         quote! { _row }
     } else {
         quote! { row }
@@ -411,7 +380,7 @@ mod tests {
     use super::expand;
 
     #[test]
-    fn rejects_invalid_targets_and_conflicting_attributes() {
+    fn rejects_invalid_targets_dead_modes_and_conflicting_attributes() {
         assert!(expand(quote! { enum Bad { A } }).is_err());
         assert!(expand(quote! { struct Tuple(i64); }).is_err());
         assert!(
@@ -427,6 +396,42 @@ mod tests {
             expand(quote! {
                 #[from_row(unknown = "foo")]
                 struct BadContainer { a: i64 }
+            })
+            .is_err()
+        );
+        assert!(
+            expand(quote! {
+                struct DeadSkip {
+                    #[row(skip)]
+                    a: i64,
+                }
+            })
+            .is_err()
+        );
+        assert!(
+            expand(quote! {
+                struct DeadDefault {
+                    #[row(default)]
+                    a: i64,
+                }
+            })
+            .is_err()
+        );
+        assert!(
+            expand(quote! {
+                struct DeadShorthandParse {
+                    #[row(parse = "my_fn")]
+                    a: i64,
+                }
+            })
+            .is_err()
+        );
+        assert!(
+            expand(quote! {
+                struct DeadStrRefParse {
+                    #[row(parse(from = "&str", with = "my_fn"))]
+                    a: i64,
+                }
             })
             .is_err()
         );

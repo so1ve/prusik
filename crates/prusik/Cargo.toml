@@ -29,8 +29,7 @@ prusik-core.workspace = true
 prusik-git.workspace = true
 prusik-ports.workspace = true
 prusik-protocol.workspace = true
-prusik-reads.workspace = true
-prusik-sqlite.workspace = true
+prusik-sqlite = { workspace = true, features = ["rusqlite"] }
 prusik-ssh.workspace = true
 prusik-types.workspace = true
 reqwest.workspace = true

@@ -103,6 +103,19 @@ pub fn document_url(did: &AccountDid, plc_directory: &Url) -> Result<Url, Atprot
     }
 }
 
+fn is_invalid_web_path_segment(seg: &str) -> bool {
+    if seg.is_empty()
+        || seg
+            .as_bytes()
+            .windows(3)
+            .any(|w| w.eq_ignore_ascii_case(b"%2f"))
+    {
+        return true;
+    }
+    let normalized = seg.replace("%2e", ".").replace("%2E", ".");
+    matches!(normalized.as_str(), "." | "..")
+}
+
 fn web_document_url(rest: &str) -> Option<Url> {
     let mut segments = rest.split(':');
     let authority = segments.next().filter(|s| !s.is_empty())?;
@@ -110,7 +123,7 @@ fn web_document_url(rest: &str) -> Option<Url> {
     let path: Vec<&str> = segments.collect();
     let tail = if path.is_empty() {
         ".well-known/did.json".to_owned()
-    } else if path.iter().any(|seg| seg.is_empty()) {
+    } else if path.iter().any(|seg| is_invalid_web_path_segment(seg)) {
         return None;
     } else {
         format!("{}/did.json", path.join("/"))
@@ -524,6 +537,24 @@ impl IdentityCache {
         self.clock.now_unix_seconds()
     }
 
+    async fn resolve_with_cache_status(
+        &self,
+        http: &dyn HttpClient,
+        did: &AccountDid,
+    ) -> Result<(ResolvedIdentity, bool), AtprotoError> {
+        let now = self.clock.now_unix_seconds();
+        if let Some(outcome) = self.dids.lock().unwrap().get(did, now) {
+            return match outcome {
+                CachedOutcome::Found(identity) => Ok((identity, true)),
+                CachedOutcome::Negative => {
+                    Err(AtprotoError::NegativelyCached(did.as_str().to_owned()))
+                }
+            };
+        }
+
+        self.refresh(http, did).await.map(|id| (id, false))
+    }
+
     /// Resolves `did` using the TTL cache, fetching from PLC / `did:web` on
     /// miss or expiry.
     pub async fn resolve(
@@ -531,17 +562,9 @@ impl IdentityCache {
         http: &dyn HttpClient,
         did: &AccountDid,
     ) -> Result<ResolvedIdentity, AtprotoError> {
-        let now = self.clock.now_unix_seconds();
-        if let Some(outcome) = self.dids.lock().unwrap().get(did, now) {
-            return match outcome {
-                CachedOutcome::Found(identity) => Ok(identity),
-                CachedOutcome::Negative => {
-                    Err(AtprotoError::NegativelyCached(did.as_str().to_owned()))
-                }
-            };
-        }
-
-        self.refresh(http, did).await
+        self.resolve_with_cache_status(http, did)
+            .await
+            .map(|(identity, _)| identity)
     }
 
     /// Bypasses the cache and fetches a fresh DID document (used on JWT
@@ -586,22 +609,13 @@ impl IdentityCache {
     ) -> Result<ResolvedIdentity, AtprotoError> {
         let now = self.clock.now_unix_seconds();
         let cached_did = self.handles.lock().unwrap().get(handle, now);
-        let did = match cached_did {
-            Some(CachedOutcome::Found(did)) => did,
+        let (did, handle_was_cached) = match cached_did {
+            Some(CachedOutcome::Found(did)) => (did, true),
             Some(CachedOutcome::Negative) => {
                 return Err(AtprotoError::NegativelyCached(handle.as_str().to_owned()));
             }
             None => match resolve_handle_did(http, handle).await {
-                Ok(did) => {
-                    let now = self.clock.now_unix_seconds();
-                    self.handles.lock().unwrap().insert(
-                        handle.clone(),
-                        CachedOutcome::Found(did.clone()),
-                        now.saturating_add(DEFAULT_POSITIVE_TTL_SECS),
-                        now,
-                    );
-                    did
-                }
+                Ok(did) => (did, false),
                 Err(err) => {
                     if err.warrants_negative_cache() {
                         let now = self.clock.now_unix_seconds();
@@ -617,12 +631,35 @@ impl IdentityCache {
             },
         };
 
-        let identity = self.resolve(http, &did).await?;
+        let (mut identity, did_from_cache) = self.resolve_with_cache_status(http, &did).await?;
+        if !identity.claims_handle(handle) && did_from_cache {
+            identity = self.refresh(http, &did).await?;
+        }
         if !identity.claims_handle(handle) {
-            return Err(AtprotoError::HandleMismatch {
+            let err = AtprotoError::HandleMismatch {
                 handle: handle.clone(),
                 did,
-            });
+            };
+            if err.warrants_negative_cache() {
+                let now = self.clock.now_unix_seconds();
+                self.handles.lock().unwrap().insert(
+                    handle.clone(),
+                    CachedOutcome::Negative,
+                    now.saturating_add(DEFAULT_NEGATIVE_TTL_SECS),
+                    now,
+                );
+            }
+            return Err(err);
+        }
+
+        if !handle_was_cached {
+            let now = self.clock.now_unix_seconds();
+            self.handles.lock().unwrap().insert(
+                handle.clone(),
+                CachedOutcome::Found(did),
+                now.saturating_add(DEFAULT_POSITIVE_TTL_SECS),
+                now,
+            );
         }
 
         Ok(identity)

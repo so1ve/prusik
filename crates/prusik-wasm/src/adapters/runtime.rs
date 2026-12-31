@@ -2,6 +2,8 @@
 //! [`HttpClient`], [`NotifyRetryQueue`], [`Clock`], and [`Entropy`]) for
 //! [`BridgePorts`].
 
+use std::borrow::Cow;
+
 use bytes::Bytes;
 use http::StatusCode;
 use prusik_ports::{
@@ -9,19 +11,13 @@ use prusik_ports::{
     HttpResponse, LocalForkRequest, NotifyRetryJob, NotifyRetryQueue, OffloadedCompactionResult,
     PortError, RemoteSyncRequest, RemoteSyncSummary, portable_async_trait,
 };
+use prusik_sqlite::firehose::rpc::DeliverPublicFrameReq;
+use prusik_sqlite::rpc_util::encode_b64;
 use prusik_types::{RepoDid, Tid};
-use serde::Serialize;
 
 use super::{BridgePorts, encode_payload};
 use crate::bridge::{platform_fill_random_bytes, platform_now_unix_micros};
-use crate::dto::{HttpFetchRequestDto, deserialize_headers_json, encode_b64};
-
-#[derive(Serialize)]
-struct DeliverPublicFrameReq<'a> {
-    repo_did: &'a RepoDid,
-    rev: &'a Tid,
-    frame_b64: String,
-}
+use crate::dto::{HttpFetchRequestDto, deserialize_headers_json};
 
 #[portable_async_trait]
 impl ComputeOffload for BridgePorts {
@@ -55,8 +51,8 @@ impl FirehoseHub for BridgePorts {
         self.call_firehose(
             "deliverPublicFrame",
             &DeliverPublicFrameReq {
-                repo_did: repo,
-                rev,
+                repo_did: Cow::Borrowed(repo),
+                rev: *rev,
                 frame_b64: encode_b64(&frame),
             },
         )

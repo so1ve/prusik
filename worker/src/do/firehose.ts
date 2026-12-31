@@ -94,50 +94,60 @@ export class FirehoseDO extends DurableObject<Env> {
       return badRequest("com.atproto.sync.subscribeRepos requires a WebSocket upgrade");
     }
 
-    let cursor: number | null = null;
+    let cursor: bigint | undefined;
     try {
-      const parsed = parseFirehoseCursor(url.searchParams.get("cursor"));
-      cursor = parsed !== undefined ? Number(parsed) : null;
+      cursor = parseFirehoseCursor(url.searchParams.get("cursor"));
     } catch (err) {
       return badRequest(
         err instanceof Error ? err.message : "cursor must be a non-negative integer",
       );
     }
 
+    // Plan replay synchronously before accepting the WebSocket so storage
+    // errors never leave a zombie accepted socket, while zero `await`s keep
+    // the replay-to-live handoff atomic.
+    const plan = doFirehosePlanReplay(this.sqlHost, cursor);
+
     const webSocketPair = new WebSocketPair();
     const client = webSocketPair[0];
     const server = webSocketPair[1];
 
-    // Synchronous accept + replay + attachment update guarantees zero missed or
-    // duplicated frames across the replay-to-live boundary.
     this.ctx.acceptWebSocket(server);
 
-    const plan = doFirehosePlanReplay(this.sqlHost, cursor);
-    if (plan.kind === "live") {
-      server.serializeAttachment({ lastSeq: plan.latestSeq } satisfies WsAttachment);
-    } else if (plan.kind === "future_cursor") {
-      server.send(plan.errorFrame);
-      server.close(WS_CLOSE_POLICY_VIOLATION, "FutureCursor");
-      server.serializeAttachment({ lastSeq: plan.latestSeq } satisfies WsAttachment);
-    } else {
-      if (plan.infoFrame) {
-        server.send(plan.infoFrame);
-      }
-      let lastSeq = plan.afterSeq;
-      let replayedCount = 0;
-      while (replayedCount < MAX_SYNC_REPLAY_FRAMES) {
-        const batchLimit = Math.min(WS_REPLAY_BATCH_SIZE, MAX_SYNC_REPLAY_FRAMES - replayedCount);
-        const batch = doFirehoseReplayBatch(this.sqlHost, lastSeq, batchLimit);
-        for (const frame of batch) {
-          server.send(frame.frameBytes);
-          lastSeq = frame.seq;
-          replayedCount += 1;
+    try {
+      if (plan.kind === "live") {
+        server.serializeAttachment({ lastSeq: plan.latestSeq } satisfies WsAttachment);
+      } else if (plan.kind === "future_cursor") {
+        server.send(plan.errorFrame);
+        server.close(WS_CLOSE_POLICY_VIOLATION, "FutureCursor");
+        server.serializeAttachment({ lastSeq: plan.latestSeq } satisfies WsAttachment);
+      } else {
+        if (plan.infoFrame) {
+          server.send(plan.infoFrame);
         }
-        if (batch.length < batchLimit) {
-          break;
+        let lastSeq = plan.afterSeq;
+        let replayedCount = 0;
+        while (replayedCount < MAX_SYNC_REPLAY_FRAMES) {
+          const batchLimit = Math.min(WS_REPLAY_BATCH_SIZE, MAX_SYNC_REPLAY_FRAMES - replayedCount);
+          const batch = doFirehoseReplayBatch(this.sqlHost, lastSeq, batchLimit);
+          for (const frame of batch) {
+            server.send(frame.frameBytes);
+            lastSeq = frame.seq;
+            replayedCount += 1;
+          }
+          if (batch.length < batchLimit) {
+            break;
+          }
         }
+        server.serializeAttachment({ lastSeq } satisfies WsAttachment);
       }
-      server.serializeAttachment({ lastSeq } satisfies WsAttachment);
+    } catch (err) {
+      try {
+        server.close(1011, "replay failed");
+      } catch {
+        // Socket already closed.
+      }
+      throw err;
     }
 
     return new Response(null, {

@@ -5,6 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+rusqlite = ["dep:rusqlite"]
+test-support = []
+
 [dependencies]
 base64.workspace = true
 bytes.workspace = true
@@ -12,6 +17,7 @@ prusik-atrepo.workspace = true
 prusik-macros.workspace = true
 prusik-ports.workspace = true
 prusik-types.workspace = true
+rusqlite = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 

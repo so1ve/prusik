@@ -11,7 +11,7 @@ use crate::objects::{Commit, Tree, TreeEntry, parse_commit, parse_tree};
 use crate::wire::{
     CommitOut, ListCommitsOut, ListCommitsParams, TreeEntryOut, TreeOut, TreeParams, clamp_limit,
 };
-use crate::{DEFAULT_PAGE, GitReadEngine, MAX_PAGE, dedup_oids};
+use crate::{DEFAULT_PAGE, GitReadEngine, MAX_PAGE, TreeCache, dedup_oids};
 
 const TREE_PREFETCH_BATCH: usize = 64;
 
@@ -225,7 +225,8 @@ pub struct CommitLite {
 #[derive(Default)]
 pub struct HistoryCache {
     commits: HashMap<Oid, CommitLite>,
-    trees: HashMap<Oid, Tree>,
+    trees: TreeCache,
+    dir: Option<RepoPath>,
     dir_resolutions: HashMap<Oid, Option<Oid>>,
     max_entries: usize,
     prefetch_limit: usize,
@@ -236,7 +237,8 @@ impl HistoryCache {
         let max_entries = max_entries.max(64);
         Self {
             commits: HashMap::new(),
-            trees: HashMap::new(),
+            trees: TreeCache::new(max_entries),
+            dir: None,
             dir_resolutions: HashMap::new(),
             max_entries,
             prefetch_limit: max_entries.min(512),
@@ -246,6 +248,20 @@ impl HistoryCache {
     pub fn with_prefetch_limit(mut self, limit: usize) -> Self {
         self.prefetch_limit = limit.clamp(1, self.max_entries);
         self
+    }
+
+    pub fn with_dir(mut self, dir: Option<RepoPath>) -> Self {
+        self.dir = dir;
+        self
+    }
+
+    /// Updates the tracked directory for [`Self::resolve_dir`], invalidating
+    /// cached directory resolutions whenever `dir` changes.
+    pub fn set_dir(&mut self, dir: Option<RepoPath>) {
+        if self.dir != dir {
+            self.dir = dir;
+            self.dir_resolutions.clear();
+        }
     }
 
     pub async fn prefetch_commits(
@@ -355,23 +371,7 @@ impl HistoryCache {
         engine: &GitReadEngine,
         oids: &[Oid],
     ) -> Result<(), ReadsError> {
-        let missing: Vec<Oid> = dedup_oids(
-            &oids
-                .iter()
-                .copied()
-                .filter(|oid| !self.trees.contains_key(oid))
-                .collect::<Vec<_>>(),
-        );
-        if missing.is_empty() {
-            return Ok(());
-        }
-        let loaded = engine.load_trees_batch(&missing).await?;
-        if self.trees.len().saturating_add(loaded.len()) > self.max_entries {
-            self.trees.clear();
-        }
-        self.trees.extend(loaded);
-
-        Ok(())
+        self.trees.preload(engine, oids, None).await
     }
 
     pub fn cached_tree(&self, oid: &Oid) -> Option<&Tree> {
@@ -383,20 +383,15 @@ impl HistoryCache {
         engine: &GitReadEngine,
         oid: Oid,
     ) -> Result<&Tree, ReadsError> {
-        if !self.trees.contains_key(&oid) {
-            self.ensure_trees(engine, &[oid]).await?;
-        }
-
-        self.trees.get(&oid).ok_or(ReadsError::ObjectNotFound(oid))
+        self.trees.load(engine, oid).await
     }
 
     pub async fn resolve_dir(
         &mut self,
         engine: &GitReadEngine,
         root: Oid,
-        dir: Option<&RepoPath>,
     ) -> Result<Option<Oid>, ReadsError> {
-        let Some(dir) = dir else {
+        let Some(dir) = self.dir.clone() else {
             return Ok(Some(root));
         };
         if let Some(&cached) = self.dir_resolutions.get(&root) {
@@ -405,7 +400,7 @@ impl HistoryCache {
         let mut current = root;
         let mut resolved = Some(root);
         for component in dir.components() {
-            let tree = self.load_tree(engine, current).await?;
+            let tree = self.trees.load(engine, current).await?;
             let next = tree
                 .entries
                 .iter()
@@ -430,23 +425,23 @@ impl HistoryCache {
         Ok(resolved)
     }
 
-    fn needs_dir_tree(&self, root: Oid, dir: Option<&RepoPath>) -> bool {
-        match dir {
-            None => !self.trees.contains_key(&root),
+    fn needs_dir_tree(&self, root: Oid) -> bool {
+        match self.dir {
+            None => !self.trees.contains(&root),
             Some(_) => match self.dir_resolutions.get(&root) {
                 None => true,
-                Some(Some(dir_oid)) => !self.trees.contains_key(dir_oid),
+                Some(Some(dir_oid)) => !self.trees.contains(dir_oid),
                 Some(None) => false,
             },
         }
     }
 
-    pub fn needs_step_trees(&self, lite: &CommitLite, dir: Option<&RepoPath>) -> bool {
-        self.needs_dir_tree(lite.tree, dir)
+    pub fn needs_step_trees(&self, lite: &CommitLite) -> bool {
+        self.needs_dir_tree(lite.tree)
             || lite.parents.iter().any(|parent| {
                 self.commits
                     .get(parent)
-                    .is_some_and(|p| self.needs_dir_tree(p.tree, dir))
+                    .is_some_and(|p| self.needs_dir_tree(p.tree))
             })
     }
 
@@ -454,9 +449,9 @@ impl HistoryCache {
     ///
     /// Walks already-cached commits in newest-first `committer_time` order
     /// starting at `current` and `queued`, then loads their uncached root trees
-    /// and every directory level down to `dir` in batched `read_batch` calls so
-    /// subsequent `resolve_dir` / `load_tree` calls hit memory instead of
-    /// issuing serial 1-tree R2 RTTs.
+    /// and every directory level down to `self.dir` in batched `read_batch`
+    /// calls so subsequent `resolve_dir` / `load_tree` calls hit memory
+    /// instead of issuing serial 1-tree R2 RTTs.
     ///
     /// Errors on speculative future trees are intentionally ignored here so
     /// unvisited commits never fail a request early; any real error on a
@@ -467,10 +462,13 @@ impl HistoryCache {
         engine: &GitReadEngine,
         current: Oid,
         queued: impl IntoIterator<Item = Oid>,
-        dir: Option<&RepoPath>,
         max_commits: usize,
     ) {
-        let dir_depth = dir.map(|d| d.components().count()).unwrap_or(0);
+        let dir_depth = self
+            .dir
+            .as_ref()
+            .map(|d| d.components().count())
+            .unwrap_or(0);
         let cache_safe_batch =
             (self.max_entries / (dir_depth + 2).max(2)).clamp(1, TREE_PREFETCH_BATCH);
         let commit_limit = max_commits.clamp(1, cache_safe_batch);
@@ -497,13 +495,13 @@ impl HistoryCache {
                 continue;
             };
             expanded += 1;
-            if self.needs_dir_tree(lite.tree, dir) && seen_trees.insert(lite.tree) {
+            if self.needs_dir_tree(lite.tree) && seen_trees.insert(lite.tree) {
                 root_trees.push(lite.tree);
             }
             for &parent in &lite.parents {
                 if let Some(parent_lite) = self.commits.get(&parent) {
                     if root_trees.len() < cache_safe_batch
-                        && self.needs_dir_tree(parent_lite.tree, dir)
+                        && self.needs_dir_tree(parent_lite.tree)
                         && seen_trees.insert(parent_lite.tree)
                     {
                         root_trees.push(parent_lite.tree);
@@ -519,16 +517,11 @@ impl HistoryCache {
             return;
         }
 
-        self.prefetch_dir_trees(engine, &root_trees, dir).await;
+        self.prefetch_dir_trees(engine, &root_trees).await;
     }
 
-    async fn prefetch_dir_trees(
-        &mut self,
-        engine: &GitReadEngine,
-        root_trees: &[Oid],
-        dir: Option<&RepoPath>,
-    ) {
-        let Some(dir) = dir else {
+    async fn prefetch_dir_trees(&mut self, engine: &GitReadEngine, root_trees: &[Oid]) {
+        let Some(dir) = self.dir.clone() else {
             self.prefetch_trees_best_effort(engine, root_trees).await;
             return;
         };
@@ -538,7 +531,7 @@ impl HistoryCache {
         for &root in root_trees {
             match self.dir_resolutions.get(&root) {
                 Some(&Some(leaf)) => {
-                    if !self.trees.contains_key(&leaf) {
+                    if !self.trees.contains(&leaf) {
                         leaf_trees.push(leaf);
                     }
                 }
@@ -600,7 +593,7 @@ impl HistoryCache {
             &oids
                 .iter()
                 .copied()
-                .filter(|oid| !self.trees.contains_key(oid))
+                .filter(|oid| !self.trees.contains(oid))
                 .collect::<Vec<_>>(),
         );
         if missing.is_empty() {
@@ -637,12 +630,7 @@ impl HistoryCache {
             }
         }
 
-        if !parsed.is_empty() {
-            if self.trees.len().saturating_add(parsed.len()) > self.max_entries {
-                self.trees.clear();
-            }
-            self.trees.extend(parsed);
-        }
+        self.trees.insert_batch(parsed);
     }
 }
 
@@ -657,7 +645,6 @@ fn stale_cursor_err() -> ReadsError {
 }
 
 struct PathLogWalker<'a> {
-    dir: Option<RepoPath>,
     entry_name: &'a str,
     cache: HistoryCache,
     seen: HashSet<Oid>,
@@ -676,7 +663,8 @@ impl<'a> PathLogWalker<'a> {
             .max_path_log_steps
             .min(engine.budgets.max_object_cache_entries);
         let mut cache = HistoryCache::new(engine.budgets.max_object_cache_entries)
-            .with_prefetch_limit(prefetch_limit);
+            .with_prefetch_limit(prefetch_limit)
+            .with_dir(path.parent());
         cache
             .prefetch_commits(engine, &[resumed], &[], prefetch_limit)
             .await?;
@@ -687,7 +675,6 @@ impl<'a> PathLogWalker<'a> {
         queue.push(resumed, resumed_lite.committer_time);
 
         Ok(Self {
-            dir: path.parent(),
             entry_name: path.file_name(),
             cache,
             seen,
@@ -718,14 +705,12 @@ impl<'a> PathLogWalker<'a> {
 
         let lite = self.cache.commit_lite(engine, commit_oid).await?;
         self.cache.ensure_commits(engine, &lite.parents).await?;
-        let dir = self.dir.as_ref();
-        if self.cache.needs_step_trees(&lite, dir) {
+        if self.cache.needs_step_trees(&lite) {
             self.cache
                 .prefetch_frontier_trees(
                     engine,
                     commit_oid,
                     self.queue.iter_oids(),
-                    dir,
                     remaining_steps.saturating_add(1),
                 )
                 .await;
@@ -763,10 +748,7 @@ impl<'a> PathLogWalker<'a> {
         if parent_tree == lite_tree {
             return Ok(true);
         }
-        let there_dir = self
-            .cache
-            .resolve_dir(engine, parent_tree, self.dir.as_ref())
-            .await?;
+        let there_dir = self.cache.resolve_dir(engine, parent_tree).await?;
         if here_dir == there_dir {
             return Ok(true);
         }
@@ -800,10 +782,7 @@ impl<'a> PathLogWalker<'a> {
         engine: &GitReadEngine,
         lite: &CommitLite,
     ) -> Result<bool, ReadsError> {
-        let here_dir = self
-            .cache
-            .resolve_dir(engine, lite.tree, self.dir.as_ref())
-            .await?;
+        let here_dir = self.cache.resolve_dir(engine, lite.tree).await?;
 
         if lite.parents.is_empty() {
             let present = match here_dir {
@@ -936,7 +915,8 @@ impl GitReadEngine {
             .max_tree_last_commit_steps
             .min(self.budgets.max_object_cache_entries);
         let mut cache = HistoryCache::new(self.budgets.max_object_cache_entries)
-            .with_prefetch_limit(prefetch_limit);
+            .with_prefetch_limit(prefetch_limit)
+            .with_dir(dir.cloned());
         cache
             .prefetch_commits(self, &[start], &[], prefetch_limit)
             .await?;
@@ -968,18 +948,17 @@ impl GitReadEngine {
 
             let lite = cache.commit_lite(self, commit_oid).await?;
             cache.ensure_commits(self, &lite.parents).await?;
-            if cache.needs_step_trees(&lite, dir) {
+            if cache.needs_step_trees(&lite) {
                 cache
                     .prefetch_frontier_trees(
                         self,
                         commit_oid,
                         queue.iter_oids(),
-                        dir,
                         budget.remaining_steps().saturating_add(1),
                     )
                     .await;
             }
-            let here_dir = cache.resolve_dir(self, lite.tree, dir).await?;
+            let here_dir = cache.resolve_dir(self, lite.tree).await?;
 
             if lite.parents.is_empty() {
                 // Root commit: every open entry present in this directory
@@ -1007,7 +986,7 @@ impl GitReadEngine {
                 let same = if parent_lite.tree == lite.tree {
                     unresolved.clone()
                 } else {
-                    let there_dir = cache.resolve_dir(self, parent_lite.tree, dir).await?;
+                    let there_dir = cache.resolve_dir(self, parent_lite.tree).await?;
                     if here_dir == there_dir {
                         unresolved.clone()
                     } else {

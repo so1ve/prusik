@@ -8,7 +8,7 @@ use prusik_types::{
 };
 use serde::{Deserialize, Serialize};
 use serde_with::base64::Base64;
-use serde_with::{DisplayFromStr, IfIsHumanReadable, serde_as};
+use serde_with::{DisplayFromStr, serde_as};
 
 use crate::git_meta::{CommitHead, CompactionSwapTx, GitMetaReader, PushPack, RefUpdate};
 use crate::{MaybeSend, PortError, portable_async_trait};
@@ -79,7 +79,7 @@ pub struct RepoPatch {
 pub struct SignedAtCommit {
     pub head: CommitHead,
     #[serde(rename = "commit_bytes_b64")]
-    #[serde_as(as = "IfIsHumanReadable<Base64>")]
+    #[serde_as(as = "Base64")]
     pub commit_bytes: Bytes,
 }
 
@@ -92,7 +92,7 @@ pub struct OutboxEntry {
     pub rev: Tid,
     pub visibility: Visibility,
     #[serde(rename = "frame_b64")]
-    #[serde_as(as = "IfIsHumanReadable<Base64>")]
+    #[serde_as(as = "Base64")]
     pub frame: Bytes,
     pub delivered: bool,
     pub attempts: u32,
@@ -147,7 +147,7 @@ pub enum RecordWriteKind {
     Put {
         cid: RecordCid,
         #[serde(rename = "body_b64")]
-        #[serde_as(as = "IfIsHumanReadable<Base64>")]
+        #[serde_as(as = "Base64")]
         body: Bytes,
     },
     Delete,
@@ -214,7 +214,7 @@ pub struct StoredRecord {
     pub rkey: RecordRkey,
     pub cid: RecordCid,
     #[serde(rename = "body_b64")]
-    #[serde_as(as = "IfIsHumanReadable<Base64>")]
+    #[serde_as(as = "Base64")]
     pub body: Bytes,
 }
 
@@ -271,7 +271,7 @@ pub struct RecordVersionsPage {
 pub struct HistoricalRecordBlock {
     pub cid: RecordCid,
     #[serde(rename = "body_b64")]
-    #[serde_as(as = "IfIsHumanReadable<Base64>")]
+    #[serde_as(as = "Base64")]
     pub body: Bytes,
 }
 
@@ -279,7 +279,7 @@ pub struct HistoricalRecordBlock {
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredBlobMeta {
-    #[serde_as(as = "IfIsHumanReadable<DisplayFromStr>")]
+    #[serde_as(as = "DisplayFromStr")]
     pub cid: BlobCid,
     pub mime_type: String,
     pub size: u64,
@@ -293,7 +293,7 @@ pub struct StoredBlobMeta {
 #[serde_as]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobListPage {
-    #[serde_as(as = "Vec<IfIsHumanReadable<DisplayFromStr>>")]
+    #[serde_as(as = "Vec<DisplayFromStr>")]
     pub cids: Vec<BlobCid>,
     pub next_cursor: Option<String>,
 }
@@ -324,7 +324,7 @@ pub struct SocialStanding {
 pub struct PrivateOp {
     pub rev: Tid,
     #[serde(rename = "frame_b64")]
-    #[serde_as(as = "IfIsHumanReadable<Base64>")]
+    #[serde_as(as = "Base64")]
     pub frame: Bytes,
     pub created_at_secs: i64,
 }
@@ -359,7 +359,7 @@ pub struct ImportState {
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredLfsObject {
-    #[serde_as(as = "IfIsHumanReadable<DisplayFromStr>")]
+    #[serde_as(as = "DisplayFromStr")]
     pub oid: Sha256Digest,
     pub size: u64,
     pub created_at: UnixSeconds,
@@ -731,8 +731,8 @@ mod tests {
         );
 
         // Omitting `clean` in wire JSON defaults to `false`.
-        let legacy_pack: PackMeta = serde_json::from_value(serde_json::json!({
-            "pack_id": "p-legacy",
+        let minimal_pack: PackMeta = serde_json::from_value(serde_json::json!({
+            "pack_id": "p-minimal",
             "level": 0,
             "byte_size": 10,
             "object_count": 1,
@@ -740,7 +740,7 @@ mod tests {
             "created_at_secs": 1_700_000_000
         }))
         .unwrap();
-        assert!(!legacy_pack.clean);
+        assert!(!minimal_pack.clean);
 
         let blob_meta = StoredBlobMeta {
             cid: blob1,

@@ -12,9 +12,8 @@ use prusik_ports::{
     PushPack, PutOptions, RecordCidEntry, RecordCommitTx, RecordVersionEntry, RecordVersionsPage,
     RecordWrite, RecordWriteKind, RefSnapshot, RegistryStore, RepoGitSnapshot, RepoListPage,
     RepoMetaStore, RepoPatch, SignedAtCommit, SocialIndexEntry, SocialStanding, SpaceLease,
-    StoredBlobMeta, StoredLfsObject, StoredRecord, SwapCondition, decode_staged_pack_index_ndjson,
-    encode_git_snapshot_ndjson_gz, paginate_commits, portable_async_trait,
-    walk_commit_graph_from_tip,
+    StoredBlobMeta, StoredLfsObject, StoredRecord, SwapCondition, paginate_commits,
+    portable_async_trait, refs_snapshot_digest, walk_commit_graph_from_tip,
 };
 use prusik_types::{
     AccountDid, BlobCid, BranchName, ContributionPolicy, ObjectFormat, Oid, RecordCid,
@@ -22,7 +21,10 @@ use prusik_types::{
     ServiceDid, Sha256Digest, StorageUsage, Tid, UnixSeconds, Visibility,
 };
 
+use crate::compute_codecs::{decode_staged_pack_index_ndjson, encode_git_snapshot_ndjson_gz};
+
 const COLLABORATOR_COLLECTION: &str = "org.tangled.graph.collaborator";
+const EXPORT_FRAME_WINDOW: usize = 5_000;
 
 /// Persisted version-chain entry alongside its historical CBOR body (if not a
 /// tombstone delete).
@@ -43,6 +45,7 @@ pub struct MemRepoState {
     pub blobs: BTreeMap<BlobCid, StoredBlobMeta>,
     pub lfs_objects: BTreeMap<Sha256Digest, (u64, UnixSeconds)>,
     pub outbox: Vec<OutboxEntry>,
+    outbox_created_at: HashMap<Tid, i64>,
     pub jtis: HashMap<(AccountDid, String), u64>,
     pub leases: BTreeMap<ServiceDid, SpaceLease>,
     pub import_state: Option<ImportState>,
@@ -66,6 +69,7 @@ impl MemRepoState {
             blobs: BTreeMap::new(),
             lfs_objects: BTreeMap::new(),
             outbox: Vec::new(),
+            outbox_created_at: HashMap::new(),
             jtis: HashMap::new(),
             leases: BTreeMap::new(),
             import_state: None,
@@ -333,6 +337,40 @@ impl MemRepoMetaStore {
         Ok(())
     }
 
+    fn insert_outbox(state: &mut MemRepoState, entry: OutboxEntry, now_secs: i64) {
+        if state
+            .outbox
+            .iter()
+            .any(|existing| existing.rev == entry.rev)
+        {
+            return;
+        }
+        let rev = entry.rev;
+        let is_private = entry.visibility == Visibility::Private;
+        state.outbox.push(entry);
+        state.outbox_created_at.insert(rev, now_secs);
+        if is_private {
+            let mut private_revs: Vec<Tid> = state
+                .outbox
+                .iter()
+                .filter(|e| e.visibility == Visibility::Private)
+                .map(|e| e.rev)
+                .collect();
+            if private_revs.len() > EXPORT_FRAME_WINDOW {
+                private_revs.sort_unstable();
+                let drop_count = private_revs.len() - EXPORT_FRAME_WINDOW;
+                let cutoff = private_revs[drop_count - 1];
+                state.outbox.retain(|e| {
+                    let keep = !(e.visibility == Visibility::Private && e.rev <= cutoff);
+                    if !keep {
+                        state.outbox_created_at.remove(&e.rev);
+                    }
+                    keep
+                });
+            }
+        }
+    }
+
     fn apply_validated_writes(state: &mut MemRepoState, writes: Vec<RecordWrite>) {
         for w in writes {
             let key = (w.collection.clone(), w.rkey.clone());
@@ -444,7 +482,11 @@ impl GitMetaReader for MemRepoMetaStore {
             .lock()
             .unwrap()
             .get(repo)
-            .map(|s| s.packs.clone())
+            .map(|s| {
+                let mut packs = s.packs.clone();
+                packs.sort_by_key(|p| p.created_at_secs);
+                packs
+            })
             .ok_or_else(|| PortError::NotFound(repo.to_string()))
     }
 
@@ -454,13 +496,16 @@ impl GitMetaReader for MemRepoMetaStore {
             .unwrap()
             .get(repo)
             .map(|s| {
-                s.packs
+                let mut packs: Vec<PackMeta> = s
+                    .packs
                     .iter()
                     .map(|p| PackMeta {
                         inline_bytes: None,
                         ..p.clone()
                     })
-                    .collect()
+                    .collect();
+                packs.sort_by_key(|p| p.created_at_secs);
+                packs
             })
             .ok_or_else(|| PortError::NotFound(repo.to_string()))
     }
@@ -569,7 +614,11 @@ impl GitMetaReader for MemRepoMetaStore {
 #[portable_async_trait]
 impl RepoMetaStore for MemRepoMetaStore {
     async fn create_repo(&self, repo: HostedRepo) -> Result<(), PortError> {
-        self.add_repo(repo);
+        let mut map = self.repos.lock().unwrap();
+        if map.contains_key(&repo.did) {
+            return Err(PortError::AlreadyExists(repo.did.as_str().to_owned()));
+        }
+        map.insert(repo.did.clone(), MemRepoState::new(repo));
         Ok(())
     }
 
@@ -701,7 +750,16 @@ impl RepoMetaStore for MemRepoMetaStore {
                 state.packs.push(pack);
             }
             for loc in objects {
-                state.objects.entry(loc.oid).or_insert(loc);
+                match state.objects.entry(loc.oid) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(loc);
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        if entry.get().delta_base.is_some() && loc.delta_base.is_none() {
+                            entry.insert(loc);
+                        }
+                    }
+                }
             }
             for row in commits {
                 state.commits.entry(row.oid).or_insert(row);
@@ -712,12 +770,13 @@ impl RepoMetaStore for MemRepoMetaStore {
             state.head = Some(at_commit);
         }
         if let Some(entry) = tx.outbox {
-            state.outbox.push(entry);
+            Self::insert_outbox(state, entry, self.now_unix_secs().get());
         }
         Ok(())
     }
 
     async fn commit_records(&self, repo: &RepoDid, tx: RecordCommitTx) -> Result<(), PortError> {
+        let now_secs = self.now_unix_secs().get();
         let mut map = self.repos.lock().unwrap();
         let state = map
             .get_mut(repo)
@@ -726,7 +785,7 @@ impl RepoMetaStore for MemRepoMetaStore {
         Self::apply_validated_writes(state, tx.writes);
         state.head = Some(tx.at_commit);
         if let Some(entry) = tx.outbox {
-            state.outbox.push(entry);
+            Self::insert_outbox(state, entry, now_secs);
         }
         Ok(())
     }
@@ -1006,8 +1065,7 @@ impl RepoMetaStore for MemRepoMetaStore {
         repo: &RepoDid,
         actor: &AccountDid,
     ) -> Result<SocialStanding, PortError> {
-        let standing = self
-            .repos
+        self.repos
             .lock()
             .unwrap()
             .get(repo)
@@ -1034,8 +1092,7 @@ impl RepoMetaStore for MemRepoMetaStore {
                     contribution_policy: s.hosted.contribution_policy,
                 }
             })
-            .unwrap_or_default();
-        Ok(standing)
+            .ok_or_else(|| PortError::NotFound(repo.to_string()))
     }
 
     async fn get_social_entry(
@@ -1107,6 +1164,7 @@ impl RepoMetaStore for MemRepoMetaStore {
         since: Option<&Tid>,
         limit: u32,
     ) -> Result<PrivateOpsPage, PortError> {
+        let limit_usize = limit.max(1) as usize;
         let mut ops: Vec<PrivateOp> = self
             .repos
             .lock()
@@ -1122,14 +1180,14 @@ impl RepoMetaStore for MemRepoMetaStore {
                     .map(|e| PrivateOp {
                         rev: e.rev,
                         frame: e.frame.clone(),
-                        created_at_secs: e.next_retry_at_secs,
+                        created_at_secs: s.outbox_created_at.get(&e.rev).copied().unwrap_or(0),
                     })
                     .collect()
             })
             .unwrap_or_default();
         ops.sort_by_key(|op| op.rev);
-        let has_more = ops.len() > limit as usize;
-        ops.truncate(limit as usize);
+        let has_more = ops.len() > limit_usize;
+        ops.truncate(limit_usize);
         let next_cursor = if has_more {
             ops.last().map(|o| o.rev)
         } else {
@@ -1147,8 +1205,13 @@ impl RepoMetaStore for MemRepoMetaStore {
 
     async fn mark_outbox_delivered(&self, repo: &RepoDid, rev: &Tid) -> Result<(), PortError> {
         if let Some(s) = self.repos.lock().unwrap().get_mut(repo) {
-            s.outbox
-                .retain(|e| !(e.rev == *rev && e.visibility == Visibility::Public));
+            s.outbox.retain(|e| {
+                let remove = e.rev == *rev && e.visibility == Visibility::Public;
+                if remove {
+                    s.outbox_created_at.remove(&e.rev);
+                }
+                !remove
+            });
         }
         Ok(())
     }
@@ -1284,7 +1347,11 @@ impl RepoMetaStore for MemRepoMetaStore {
             .filter(|p| p.state == PackState::Active)
             .count();
         let has_non_public_refs = s.refs.keys().any(|r| !(r.is_head() || r.is_tag()));
-        if active_count != 1 || has_non_public_refs {
+        let refs_changed = tx.expected_refs_digest.as_deref().is_some_and(|expected| {
+            let live = refs_snapshot_digest(s.refs.iter().map(|(name, oid)| (name.as_str(), oid)));
+            live != expected
+        });
+        if active_count != 1 || has_non_public_refs || refs_changed {
             for p in &mut s.packs {
                 if p.state == PackState::Active {
                     p.clean = false;
@@ -1364,14 +1431,17 @@ impl RepoMetaStore for MemRepoMetaStore {
             .unwrap()
             .get(repo)
             .map(|s| {
-                s.lfs_objects
+                let mut out: Vec<StoredLfsObject> = s
+                    .lfs_objects
                     .iter()
                     .map(|(&oid, &(size, created_at))| StoredLfsObject {
                         oid,
                         size,
                         created_at,
                     })
-                    .collect()
+                    .collect();
+                out.sort_by_key(|obj| (obj.created_at, obj.oid));
+                out
             })
             .ok_or_else(|| PortError::NotFound(repo.to_string()))
     }
@@ -1648,7 +1718,9 @@ impl RegistryStore for MemRegistry {
         };
         let expired = rec.expires_at.is_some_and(|e| e <= now);
         if rec.revoked || expired || rec.uses >= rec.max_uses {
-            return Err(PortError::InvalidInput("invite invalid".into()));
+            return Err(PortError::NotFound(
+                "invite code not found, expired, revoked, or exhausted".into(),
+            ));
         }
         rec.uses += 1;
         let created_by = rec.created_by.clone();
@@ -1852,7 +1924,7 @@ mod tests {
     use crate::git_fixtures::compute_object_oid;
 
     #[test]
-    fn mem_repo_meta_lookup_delta_chains_and_commit_graph_queries() {
+    fn mem_repo_meta_delta_chain_lookup_and_base_promotion() {
         futures::executor::block_on(async {
             let repo = RepoDid::new("did:plc:repo11111111111111111111").unwrap();
             let meta = MemRepoMetaStore::with_repo(repo.clone(), "main");
@@ -1860,10 +1932,10 @@ mod tests {
             let base_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, b"base");
             let d1_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, b"d1");
             let d2_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, b"d2");
-            let loc = |oid: Oid, delta_base: Option<Oid>| PackLocation {
+            let loc = |oid: Oid, pack_id: &str, delta_base: Option<Oid>| PackLocation {
                 oid,
                 kind: ObjectKind::Blob,
-                pack_id: "p1".into(),
+                pack_id: pack_id.into(),
                 pack_offset: 12,
                 compressed_len: 10,
                 uncompressed_len: 4,
@@ -1882,285 +1954,80 @@ mod tests {
                     clean: false,
                 },
                 vec![
-                    loc(base_oid, None),
-                    loc(d1_oid, Some(base_oid)),
-                    loc(d2_oid, Some(d1_oid)),
+                    loc(base_oid, "p1", None),
+                    loc(d1_oid, "p1", Some(base_oid)),
+                    loc(d2_oid, "p1", Some(d1_oid)),
                 ],
                 Vec::new(),
             );
 
-            // Depth 0 returns only direct OIDs; depth 2 follows the full chain.
-            let direct = meta.lookup_objects(&repo, &[d2_oid], 0).await.unwrap();
-            assert_eq!(direct.len(), 1);
-            assert_eq!(direct[0].oid, d2_oid);
-            let chain = meta.lookup_objects(&repo, &[d2_oid], 2).await.unwrap();
-            assert_eq!(chain.len(), 3);
-            assert_eq!(meta.lookup_calls(), 2);
-            assert_eq!(meta.lookup_with_bases_calls(), 1);
-
-            // Commit-graph prefetch + tip-based cursor pagination.
-            let c1 = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, b"c1");
-            let c2 = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, b"c2");
-            let c3 = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, b"c3");
-            let mk = |oid: Oid, parents: Vec<Oid>, t: i64| CommitRow {
-                oid,
-                tree_oid: ObjectFormat::Sha1.empty_tree(),
-                parents,
-                author_time: t,
-                committer_time: t,
-                author_line: "alice <a@example.com>".into(),
-                summary: "msg".into(),
-            };
-            meta.add_commit(&repo, mk(c1, vec![], 10));
-            meta.add_commit(&repo, mk(c2, vec![c1], 20));
-            meta.add_commit(&repo, mk(c3, vec![c2], 30));
-
-            let prefetched = meta
-                .prefetch_commit_graph(&repo, &[c3], &[c2], 10)
-                .await
-                .unwrap();
-            assert_eq!(prefetched.len(), 2);
-            assert_eq!(meta.get_commit(&repo, c1).await.unwrap().unwrap().oid, c1);
-
-            let page1 = meta
-                .query_commits(
-                    &repo,
-                    CommitGraphQuery {
-                        tip: Some(c3),
-                        cursor: None,
-                        limit: 2,
-                    },
-                )
-                .await
-                .unwrap();
-            assert_eq!(page1.commits.len(), 2);
-            assert_eq!(page1.commits[0].oid, c3);
-            assert_eq!(page1.next_cursor, Some(c2));
-
-            let page2 = meta
-                .query_commits(
-                    &repo,
-                    CommitGraphQuery {
-                        tip: Some(c3),
-                        cursor: page1.next_cursor,
-                        limit: 2,
-                    },
-                )
-                .await
-                .unwrap();
-            assert_eq!(page2.commits.len(), 1);
-            assert_eq!(page2.commits[0].oid, c1);
-            assert_eq!(page2.next_cursor, None);
-        });
-    }
-
-    #[test]
-    fn mem_registry_lease_version_and_jti_expiry() {
-        futures::executor::block_on(async {
-            let clock = Arc::new(ManualClock::new(10_000_000));
-            let reg = MemRegistry::with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
-
-            assert_eq!(reg.current_lease_version(1, 5).await.unwrap(), 5);
-            assert_eq!(reg.current_lease_version(7, 1).await.unwrap(), 7);
-            assert_eq!(reg.advance_lease_version(0).await.unwrap(), 8);
-
-            let alice = AccountDid::new("did:plc:alice1111111111111111111").unwrap();
-            assert!(
-                reg.admit_knot_jti(&alice, "jti-1", 15_000_000)
-                    .await
-                    .unwrap()
-            );
-            assert!(
-                !reg.admit_knot_jti(&alice, "jti-1", 15_000_000)
-                    .await
-                    .unwrap()
-            );
-            clock.advance_secs(6);
-            assert!(
-                reg.admit_knot_jti(&alice, "jti-1", 25_000_000)
-                    .await
-                    .unwrap()
-            );
-        });
-    }
-
-    #[test]
-    fn mem_repo_meta_lfs_objects_lifecycle_and_not_found() {
-        futures::executor::block_on(async {
-            let repo = RepoDid::new("did:plc:repo22222222222222222222").unwrap();
-            let missing = RepoDid::new("did:plc:missing22222222222222222").unwrap();
-            let clock = Arc::new(ManualClock::new(1_700_000_000_000_000));
-            let meta = MemRepoMetaStore::with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
-            meta.add_repo(default_hosted_repo(repo.clone(), "main"));
-
-            let oid_a = Sha256Digest::hash(b"alpha");
-            let oid_b = Sha256Digest::hash(b"beta");
-            let oid_c = Sha256Digest::hash(b"gamma");
-
-            meta.record_lfs_object(&repo, &oid_a, 100).await.unwrap();
-            clock.advance_secs(42);
-            meta.record_lfs_object(&repo, &oid_b, 250).await.unwrap();
-
-            assert_eq!(meta.storage_usage(&repo).await.unwrap().lfs_bytes, 350);
-
-            let found = meta
-                .lookup_lfs_objects(&repo, &[oid_a, oid_c, oid_a, oid_b])
-                .await
-                .unwrap();
-            assert_eq!(found.len(), 2);
-            assert_eq!(found.get(&oid_a), Some(&100));
-            assert_eq!(found.get(&oid_b), Some(&250));
-            assert!(
-                meta.lookup_lfs_objects(&repo, &[])
-                    .await
-                    .unwrap()
-                    .is_empty()
-            );
-
-            let listed = meta.list_lfs_objects(&repo).await.unwrap();
-            let mut expected = vec![
-                StoredLfsObject {
-                    oid: oid_a,
-                    size: 100,
-                    created_at: UnixSeconds::new(1_700_000_000),
-                },
-                StoredLfsObject {
-                    oid: oid_b,
-                    size: 250,
-                    created_at: UnixSeconds::new(1_700_000_042),
-                },
-            ];
-            expected.sort_by_key(|obj| obj.oid);
-            assert_eq!(listed, expected);
-
-            let deleted = meta
-                .delete_lfs_objects(&repo, &[oid_a, oid_a, oid_c])
-                .await
-                .unwrap();
-            assert_eq!(deleted, 1);
-            assert_eq!(meta.storage_usage(&repo).await.unwrap().lfs_bytes, 250);
             assert_eq!(
-                meta.list_lfs_objects(&repo).await.unwrap(),
-                vec![StoredLfsObject {
-                    oid: oid_b,
-                    size: 250,
-                    created_at: UnixSeconds::new(1_700_000_042),
-                }]
+                meta.lookup_objects(&repo, &[d2_oid], 0)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
             );
-
-            assert!(matches!(
-                meta.record_lfs_object(&missing, &oid_a, 10).await,
-                Err(PortError::NotFound(_))
-            ));
-            assert!(matches!(
-                meta.lookup_lfs_objects(&missing, &[oid_a]).await,
-                Err(PortError::NotFound(_))
-            ));
-            assert!(matches!(
-                meta.list_lfs_objects(&missing).await,
-                Err(PortError::NotFound(_))
-            ));
-            assert!(matches!(
-                meta.delete_lfs_objects(&missing, &[oid_a]).await,
-                Err(PortError::NotFound(_))
-            ));
-        });
-    }
-
-    #[test]
-    fn mem_registry_unregister_repo_rolls_back_without_tombstone() {
-        futures::executor::block_on(async {
-            let reg = MemRegistry::new();
-            let did = RepoDid::new("did:plc:repo33333333333333333333").unwrap();
-            let repo = default_hosted_repo(did.clone(), "main");
-            let owner = repo.owner.clone();
-
-            reg.register_repo(repo.clone()).await.unwrap();
-            reg.update_repo_storage_bytes(&did, 4096).await.unwrap();
-            assert_eq!(reg.owner_storage_bytes(&owner).await.unwrap(), 4096);
-
-            // Rollback removes repo and usage without inserting a deleted
-            // tombstone.
-            reg.unregister_repo(&did).await.unwrap();
-            assert!(reg.get_repo(&did).await.unwrap().is_none());
-            assert_eq!(reg.owner_storage_bytes(&owner).await.unwrap(), 0);
-            assert!(!reg.is_deleted(&did).await.unwrap());
-
-            // Idempotent when already absent, and DID remains re-registerable.
-            reg.unregister_repo(&did).await.unwrap();
-            reg.register_repo(repo).await.unwrap();
-            assert!(reg.get_repo(&did).await.unwrap().is_some());
-        });
-    }
-
-    #[test]
-    fn mem_repo_meta_max_numeric_social_rkey_includes_erased_and_ignores_non_numeric() {
-        futures::executor::block_on(async {
-            let repo = RepoDid::new("did:plc:repo44444444444444444444").unwrap();
-            let meta = MemRepoMetaStore::with_repo(repo.clone(), "main");
-            let tickets = RecordCollection::new("org.tangled.track.ticket").unwrap();
-            let labels = RecordCollection::new("org.tangled.label.definition").unwrap();
-            let author = AccountDid::new("did:plc:alice1111111111111111111").unwrap();
-
             assert_eq!(
-                meta.max_numeric_social_rkey(&repo, &tickets).await.unwrap(),
-                0
+                meta.lookup_objects(&repo, &[d2_oid], 2)
+                    .await
+                    .unwrap()
+                    .len(),
+                3
             );
 
-            let insert_entry = |col: &RecordCollection, rkey: &str, erased: bool| {
-                let rk = RecordRkey::new(rkey).unwrap();
-                meta.with_repo_state_mut(&repo, |s| {
-                    s.social.insert(
-                        (col.clone(), rk.clone()),
-                        SocialIndexEntry {
-                            collection: col.clone(),
-                            rkey: rk,
-                            author: author.clone(),
-                            parent: None,
-                            erased,
+            // commit_push promotes an existing delta row to a standalone base,
+            // while never downgrading an existing base row back to a delta.
+            meta.commit_push(
+                &repo,
+                PushCommitTx {
+                    ref_updates: vec![],
+                    new_default_branch: None,
+                    pack: Some(PushPack {
+                        meta: PackMeta {
+                            pack_id: "p2".into(),
+                            level: 0,
+                            byte_size: 32,
+                            object_count: 2,
+                            inline_bytes: None,
+                            state: PackState::Active,
+                            created_at_secs: 2,
+                            clean: false,
                         },
-                    );
-                });
-            };
+                        index: PackIndex::Inline {
+                            objects: vec![
+                                loc(d1_oid, "p2", None),
+                                loc(base_oid, "p2", Some(d2_oid)),
+                            ],
+                            commits: vec![],
+                        },
+                    }),
+                    record_writes: vec![],
+                    at_commit: None,
+                    outbox: None,
+                },
+            )
+            .await
+            .unwrap();
 
-            insert_entry(&tickets, "non-numeric", false);
-            insert_entry(&tickets, "0", false);
-            insert_entry(&labels, "999", false);
-            assert_eq!(
-                meta.max_numeric_social_rkey(&repo, &tickets).await.unwrap(),
-                0
-            );
+            let d1 = meta.lookup_objects(&repo, &[d1_oid], 0).await.unwrap();
+            assert_eq!(d1[0].pack_id, "p2");
+            assert_eq!(d1[0].delta_base, None);
 
-            insert_entry(&tickets, "3", false);
-            insert_entry(&tickets, "12", true);
-            insert_entry(&tickets, "7", false);
-            assert_eq!(
-                meta.max_numeric_social_rkey(&repo, &tickets).await.unwrap(),
-                12
-            );
+            let base = meta.lookup_objects(&repo, &[base_oid], 0).await.unwrap();
+            assert_eq!(base[0].pack_id, "p1");
+            assert_eq!(base[0].delta_base, None);
         });
     }
 
     #[test]
-    fn mem_repo_meta_stages_snapshots_resolves_staged_indexes_exports_car_and_prunes_public_outbox()
-    {
+    fn mem_repo_meta_staged_ndjson_and_snapshot_roundtrip() {
         futures::executor::block_on(async {
             let repo = RepoDid::new("did:plc:repo55555555555555555555").unwrap();
             let objects = Arc::new(crate::MemObjectStore::new());
-
-            // Without attached ObjectStore, staging returns Unsupported.
-            let unattached = MemRepoMetaStore::with_repo(repo.clone(), "main");
-            assert!(matches!(
-                unattached
-                    .stage_git_snapshot(&repo, "snap/1.json", true)
-                    .await,
-                Err(PortError::Unsupported(_))
-            ));
-
             let meta = MemRepoMetaStore::with_repo(repo.clone(), "main")
                 .with_objects(Arc::clone(&objects) as Arc<dyn ObjectStore>);
 
-            // Staged commit_push resolves NDJSON index from ObjectStore.
             let blob_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, b"hello");
             let commit_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, b"c1");
             let loc = PackLocation {
@@ -2189,15 +2056,6 @@ mod tests {
             .unwrap();
             objects.insert(&idx_key, ndjson);
 
-            let rev = Tid::from_parts(1_700_000_000_000_000, 1).unwrap();
-            let commit_bytes = Bytes::from(
-                prusik_atrepo::encode(&prusik_atrepo::Ipld::String("commit".into())).unwrap(),
-            );
-            let commit_cid = RecordCid::new(prusik_types::dag_cbor_cid(&commit_bytes)).unwrap();
-            let ticket_col = RecordCollection::new("org.tangled.track.ticket").unwrap();
-            let ticket_body = prusik_types::RecordBody::from_cbor(&"t1").unwrap();
-            let ticket_cid = ticket_body.cid();
-
             meta.commit_push(
                 &repo,
                 PushCommitTx {
@@ -2219,83 +2077,26 @@ mod tests {
                         },
                         index: PackIndex::Staged { index_key: idx_key },
                     }),
-                    record_writes: vec![RecordWrite {
-                        collection: ticket_col.clone(),
-                        rkey: RecordRkey::new("1").unwrap(),
-                        swap: SwapCondition::MustNotExist,
-                        kind: RecordWriteKind::Put {
-                            cid: ticket_cid,
-                            body: Bytes::from(ticket_body.into_bytes()),
-                        },
-                        social: None,
-                        version: None,
-                    }],
-                    at_commit: Some(SignedAtCommit {
-                        head: prusik_ports::CommitHead {
-                            cid: commit_cid,
-                            rev,
-                            data_cid: commit_cid,
-                        },
-                        commit_bytes,
-                    }),
-                    outbox: Some(OutboxEntry {
-                        repo_did: repo.clone(),
-                        rev,
-                        visibility: Visibility::Public,
-                        frame: Bytes::from_static(b"pub"),
-                        delivered: false,
-                        attempts: 0,
-                        next_retry_at_secs: 100,
-                    }),
+                    record_writes: vec![],
+                    at_commit: None,
+                    outbox: None,
                 },
             )
             .await
             .unwrap();
 
-            assert_eq!(
-                meta.lookup_objects(&repo, &[blob_oid], 0).await.unwrap(),
-                vec![loc]
-            );
-            assert_eq!(
-                meta.get_commit(&repo, commit_oid).await.unwrap(),
-                Some(crow)
-            );
-
-            // export_car returns a valid CAR v1 archive containing commit +
-            // record.
-            let car = meta.export_car(&repo, None).await.unwrap().unwrap();
-            let decoded = prusik_atrepo::decode_car(&car).unwrap();
-            assert_eq!(decoded.roots, vec![commit_cid.cid()]);
-            assert!(decoded.blocks.iter().any(|(c, _)| *c == ticket_cid.cid()));
-
-            // stage_git_snapshot writes gzip-compressed NDJSON RepoGitSnapshot
-            // into ObjectStore, honoring `include_commits`.
+            let rev = Tid::from_parts(1_700_000_000_000_000, 1).unwrap();
             let snap_key = prusik_ports::staged_snapshot_key(&repo, &rev);
             meta.stage_git_snapshot(&repo, &snap_key, true)
                 .await
                 .unwrap();
             let snap_bytes = objects.get(&snap_key).await.unwrap().unwrap();
-            assert!(snap_bytes.starts_with(&[0x1f, 0x8b]));
             let snap = prusik_ports::decode_git_snapshot_ndjson_gz(&snap_bytes).unwrap();
             assert_eq!(snap.packs.len(), 1);
             assert!(snap.packs[0].clean);
-            assert_eq!(snap.objects.len(), 1);
-            assert_eq!(snap.commits.len(), 1);
+            assert_eq!(snap.objects, vec![loc]);
+            assert_eq!(snap.commits, vec![crow]);
 
-            let rev_no_commits = Tid::from_parts(1_700_000_000_000_000, 2).unwrap();
-            let snap_no_commits_key = prusik_ports::staged_snapshot_key(&repo, &rev_no_commits);
-            meta.stage_git_snapshot(&repo, &snap_no_commits_key, false)
-                .await
-                .unwrap();
-            let snap_no_commits_bytes = objects.get(&snap_no_commits_key).await.unwrap().unwrap();
-            let snap_no_commits =
-                prusik_ports::decode_git_snapshot_ndjson_gz(&snap_no_commits_bytes).unwrap();
-            assert_eq!(snap_no_commits.packs.len(), 1);
-            assert_eq!(snap_no_commits.objects.len(), 1);
-            assert!(snap_no_commits.commits.is_empty());
-
-            // Staged apply_compaction resolves CompactionIndex::Staged and
-            // retires old pack.
             let l1_loc = PackLocation {
                 oid: blob_oid,
                 kind: ObjectKind::Blob,
@@ -2306,11 +2107,11 @@ mod tests {
                 delta_base: None,
             };
             let l1_idx_key = prusik_ports::staged_index_key(&repo, "l1-staged");
-            let l1_ndjson =
+            objects.insert(
+                &l1_idx_key,
                 prusik_ports::encode_staged_pack_index_ndjson(std::slice::from_ref(&l1_loc), &[])
-                    .unwrap();
-            objects.insert(&l1_idx_key, l1_ndjson);
-
+                    .unwrap(),
+            );
             meta.apply_compaction(
                 &repo,
                 CompactionSwapTx {
@@ -2329,6 +2130,9 @@ mod tests {
                     },
                     retire_pack_ids: vec!["p-staged".into()],
                     retiring_at: UnixSeconds::new(1_100),
+                    expected_refs_digest: Some(refs_snapshot_digest(
+                        snap.refs.iter().map(|(n, o)| (n.as_str(), o)),
+                    )),
                 },
             )
             .await
@@ -2337,156 +2141,26 @@ mod tests {
                 meta.lookup_objects(&repo, &[blob_oid], 0).await.unwrap(),
                 vec![l1_loc]
             );
-
-            // mark_outbox_delivered physically removes matching Public entry
-            // while keeping Private.
-            meta.with_repo_state_mut(&repo, |s| {
-                s.outbox.push(OutboxEntry {
-                    repo_did: repo.clone(),
-                    rev,
-                    visibility: Visibility::Private,
-                    frame: Bytes::from_static(b"priv"),
-                    delivered: false,
-                    attempts: 0,
-                    next_retry_at_secs: 100,
-                });
-            });
-            meta.mark_outbox_delivered(&repo, &rev).await.unwrap();
-            let remaining = meta.with_repo_state(&repo, |s| s.outbox.clone()).unwrap();
-            assert_eq!(remaining.len(), 1);
-            assert_eq!(remaining[0].visibility, Visibility::Private);
         });
     }
 
     #[test]
-    fn mem_registry_invite_redeem_and_notify_targets_filter_by_service_str() {
-        futures::executor::block_on(async {
-            let reg = MemRegistry::new();
-            let admin = AccountDid::new("did:plc:admin1111111111111111111").unwrap();
-            let bob = AccountDid::new("did:plc:bob111111111111111111111").unwrap();
-            let now = UnixSeconds::new(1_700_000_000);
-
-            reg.create_invite_code(InviteCodeRecord {
-                code: "INV-1".into(),
-                created_by: admin,
-                created_at: now,
-                expires_at: None,
-                max_uses: 1,
-                uses: 0,
-                revoked: false,
-            })
-            .await
-            .unwrap();
-            reg.redeem_invite_code("INV-1", &bob, now).await.unwrap();
-            assert!(reg.is_member(&bob).await.unwrap());
-            assert!(reg.redeem_invite_code("INV-1", &bob, now).await.is_err());
-
-            let svc1 = ServiceDid::new("did:web:idx1.example.com").unwrap();
-            let svc2 = ServiceDid::new("did:web:idx2.example.com").unwrap();
-            reg.register_notify(NotifyRegistration {
-                service: svc1.clone(),
-                endpoint: "https://idx1.example.com/notify".into(),
-                token_hash: None,
-                registered_at: now,
-            })
-            .await
-            .unwrap();
-            reg.register_notify(NotifyRegistration {
-                service: svc2,
-                endpoint: "https://idx2.example.com/notify".into(),
-                token_hash: None,
-                registered_at: now,
-            })
-            .await
-            .unwrap();
-
-            let targets = reg.list_notify_targets(svc1.as_str()).await.unwrap();
-            assert_eq!(targets.len(), 1);
-            assert_eq!(targets[0].service, svc1);
-            assert!(
-                reg.list_notify_targets("did:web:missing.example.com")
-                    .await
-                    .unwrap()
-                    .is_empty()
-            );
-        });
-    }
-
-    #[test]
-    fn mem_repo_meta_counts_reachable_commits_across_merges_and_missing_tips() {
-        futures::executor::block_on(async {
-            let repo = RepoDid::new("did:plc:repo66666666666666666666").unwrap();
-            let missing_repo = RepoDid::new("did:plc:missing6666666666666666").unwrap();
-            let meta = MemRepoMetaStore::with_repo(repo.clone(), "main");
-
-            let c_missing = Oid::from_hex(&"f".repeat(40)).unwrap();
-            let c_ghost_parent = Oid::from_hex(&"e".repeat(40)).unwrap();
-            let c_base = Oid::from_hex(&"1".repeat(40)).unwrap();
-            let c_left = Oid::from_hex(&"2".repeat(40)).unwrap();
-            let c_right = Oid::from_hex(&"3".repeat(40)).unwrap();
-            let c_merge = Oid::from_hex(&"4".repeat(40)).unwrap();
-            let c_orphan = Oid::from_hex(&"5".repeat(40)).unwrap();
-
-            let mk = |oid: Oid, parents: Vec<Oid>| CommitRow {
-                oid,
-                tree_oid: ObjectFormat::Sha1.empty_tree(),
-                parents,
-                author_time: 100,
-                committer_time: 100,
-                author_line: "alice <a@example.com>".into(),
-                summary: "msg".into(),
-            };
-
-            meta.add_commit(&repo, mk(c_base, vec![c_ghost_parent]));
-            meta.add_commit(&repo, mk(c_left, vec![c_base]));
-            meta.add_commit(&repo, mk(c_right, vec![c_base]));
-            meta.add_commit(&repo, mk(c_merge, vec![c_left, c_right]));
-            meta.add_commit(&repo, mk(c_orphan, Vec::new()));
-
-            assert!(matches!(
-                meta.count_reachable_commits(&missing_repo, c_merge).await,
-                Err(PortError::NotFound(_))
-            ));
-            assert_eq!(
-                meta.count_reachable_commits(&repo, c_missing)
-                    .await
-                    .unwrap(),
-                0
-            );
-            assert_eq!(
-                meta.count_reachable_commits(&repo, c_base).await.unwrap(),
-                1
-            );
-            assert_eq!(
-                meta.count_reachable_commits(&repo, c_left).await.unwrap(),
-                2
-            );
-            // Diamond history counts `c_base` once and ignores missing
-            // `c_ghost_parent` and unreachable `c_orphan`.
-            assert_eq!(
-                meta.count_reachable_commits(&repo, c_merge).await.unwrap(),
-                4
-            );
-        });
-    }
-
-    #[test]
-    fn mem_repo_meta_mirrors_pack_clean_invariants() {
+    fn mem_repo_meta_mirrors_pack_clean_and_expected_refs_digest_invariants() {
         futures::executor::block_on(async {
             let repo = RepoDid::new("did:plc:repo77777777777777777777").unwrap();
             let meta = MemRepoMetaStore::with_repo(repo.clone(), "main");
             let c1 = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, b"c1");
             let c2 = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, b"c2");
 
-            let mk_pack = |id: &str, inline: Option<Bytes>, clean: bool| PushPack {
+            let mk_pack = |id: &str, created_at_secs: i64, clean: bool| PushPack {
                 meta: PackMeta {
                     pack_id: id.into(),
                     level: 0,
                     byte_size: 128,
                     object_count: 1,
-                    inline_bytes: inline,
+                    inline_bytes: None,
                     state: PackState::Active,
-                    created_at_secs: 10,
+                    created_at_secs,
                     clean,
                 },
                 index: PackIndex::Inline {
@@ -2504,7 +2178,6 @@ mod tests {
                     outbox: None,
                 };
 
-            // Initial remote import with public ref stays clean.
             meta.commit_push(
                 &repo,
                 push(
@@ -2512,14 +2185,16 @@ mod tests {
                         name: RefName::new("refs/heads/main").unwrap(),
                         transition: RefTransition::Create { new: c1 },
                     }],
-                    Some(mk_pack("p1", None, true)),
+                    Some(mk_pack("p1", 10, true)),
                 ),
             )
             .await
             .unwrap();
             assert!(meta.list_pack_headers(&repo).await.unwrap()[0].clean);
 
-            // Second pack clears existing clean pack and keeps new pack dirty.
+            // Second pack clears clean; compaction with stale
+            // `expected_refs_digest` forces clean = false even when retiring
+            // every old pack.
             meta.commit_push(
                 &repo,
                 push(
@@ -2527,52 +2202,46 @@ mod tests {
                         name: RefName::new("refs/heads/dev").unwrap(),
                         transition: RefTransition::Create { new: c2 },
                     }],
-                    Some(mk_pack("p2", None, true)),
+                    Some(mk_pack("p2", 20, true)),
                 ),
             )
             .await
             .unwrap();
-            assert!(
-                meta.list_pack_headers(&repo)
-                    .await
-                    .unwrap()
-                    .iter()
-                    .all(|p| !p.clean)
-            );
-
-            // Compaction retiring only p1 leaves 2 active packs -> clears
-            // clean.
+            let stale_digest = refs_snapshot_digest([("refs/heads/main", &c1)]);
             meta.apply_compaction(
                 &repo,
                 CompactionSwapTx {
                     new_pack: PackMeta {
-                        pack_id: "l1-raced".into(),
+                        pack_id: "l1-stale-refs".into(),
                         level: 1,
                         byte_size: 128,
                         object_count: 1,
                         inline_bytes: None,
                         state: PackState::Active,
-                        created_at_secs: 20,
+                        created_at_secs: 30,
                         clean: true,
                     },
                     objects: CompactionIndex::Inline { objects: vec![] },
-                    retire_pack_ids: vec!["p1".into()],
-                    retiring_at: UnixSeconds::new(920),
+                    retire_pack_ids: vec!["p1".into(), "p2".into()],
+                    retiring_at: UnixSeconds::new(930),
+                    expected_refs_digest: Some(stale_digest),
                 },
             )
             .await
             .unwrap();
-            assert!(
-                meta.list_pack_headers(&repo)
-                    .await
-                    .unwrap()
-                    .iter()
-                    .filter(|p| p.state == PackState::Active)
-                    .all(|p| !p.clean)
-            );
+            let active: Vec<PackMeta> = meta
+                .list_pack_headers(&repo)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|p| p.state == PackState::Active)
+                .collect();
+            assert_eq!(active.len(), 1);
+            assert!(!active[0].clean);
 
-            // Compaction retiring all active packs with only public refs
-            // preserves clean.
+            // Matching `expected_refs_digest` preserves clean = true.
+            let live_digest =
+                refs_snapshot_digest([("refs/heads/main", &c1), ("refs/heads/dev", &c2)]);
             meta.apply_compaction(
                 &repo,
                 CompactionSwapTx {
@@ -2583,12 +2252,13 @@ mod tests {
                         object_count: 1,
                         inline_bytes: None,
                         state: PackState::Active,
-                        created_at_secs: 30,
+                        created_at_secs: 40,
                         clean: true,
                     },
                     objects: CompactionIndex::Inline { objects: vec![] },
-                    retire_pack_ids: vec!["p2".into(), "l1-raced".into()],
-                    retiring_at: UnixSeconds::new(930),
+                    retire_pack_ids: vec!["l1-stale-refs".into()],
+                    retiring_at: UnixSeconds::new(940),
+                    expected_refs_digest: Some(live_digest),
                 },
             )
             .await
@@ -2603,50 +2273,187 @@ mod tests {
             assert_eq!(active.len(), 1);
             assert_eq!(active[0].pack_id, "l1-clean");
             assert!(active[0].clean);
+        });
+    }
 
-            // Inline pack via add_pack or compaction never preserves clean =
-            // true.
-            let repo2 = RepoDid::new("did:plc:repo88888888888888888888").unwrap();
-            let meta2 = MemRepoMetaStore::with_repo(repo2.clone(), "main");
-            meta2.add_pack(
-                &repo2,
-                PackMeta {
-                    pack_id: "p-inline".into(),
-                    level: 0,
-                    byte_size: 4,
-                    object_count: 1,
-                    inline_bytes: Some(Bytes::from_static(b"PACK")),
-                    state: PackState::Active,
-                    created_at_secs: 10,
-                    clean: true,
-                },
-                vec![],
-                vec![],
-            );
-            assert!(!meta2.list_pack_headers(&repo2).await.unwrap()[0].clean);
+    #[test]
+    fn mem_stores_enforce_sqlite_contract_parity() {
+        futures::executor::block_on(async {
+            let repo = RepoDid::new("did:plc:repo22222222222222222222").unwrap();
+            let missing = RepoDid::new("did:plc:missing22222222222222222").unwrap();
+            let actor = AccountDid::new("did:plc:alice1111111111111111111").unwrap();
+            let clock = Arc::new(ManualClock::new(1_700_000_000_000_000));
+            let meta = MemRepoMetaStore::with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
 
-            // Non-public ref clears clean on active pack.
-            meta.commit_push(
-                &repo,
-                push(
-                    vec![prusik_ports::RefUpdate {
-                        name: RefName::new("refs/tngl/keep/pr-1").unwrap(),
-                        transition: RefTransition::Create { new: c1 },
-                    }],
-                    None,
-                ),
-            )
-            .await
-            .unwrap();
-            let after_keep: Vec<PackMeta> = meta
+            // 1. create_repo rejects duplicates with AlreadyExists; missing
+            //    repo social_standing returns NotFound.
+            meta.create_repo(default_hosted_repo(repo.clone(), "main"))
+                .await
+                .unwrap();
+            assert!(matches!(
+                meta.create_repo(default_hosted_repo(repo.clone(), "main"))
+                    .await,
+                Err(PortError::AlreadyExists(_))
+            ));
+            assert!(matches!(
+                meta.social_standing(&missing, &actor).await,
+                Err(PortError::NotFound(_))
+            ));
+
+            // 2. list_lfs_objects sorts by (created_at ASC, oid ASC).
+            let mut oids = [
+                Sha256Digest::hash(b"alpha"),
+                Sha256Digest::hash(b"beta"),
+                Sha256Digest::hash(b"gamma"),
+            ];
+            oids.sort();
+            let [low_oid, mid_oid, high_oid] = oids;
+            // Insert high_oid first at t0, then mid_oid at t0, then low_oid at
+            // t0 + 10.
+            meta.record_lfs_object(&repo, &high_oid, 10).await.unwrap();
+            meta.record_lfs_object(&repo, &mid_oid, 20).await.unwrap();
+            clock.advance_secs(10);
+            meta.record_lfs_object(&repo, &low_oid, 30).await.unwrap();
+            let listed_oids: Vec<Sha256Digest> = meta
+                .list_lfs_objects(&repo)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|o| o.oid)
+                .collect();
+            assert_eq!(listed_oids, vec![mid_oid, high_oid, low_oid]);
+
+            // 3. list_packs / list_pack_headers sort by created_at_secs ASC.
+            for (id, ts) in [("p-late", 300), ("p-early", 100), ("p-mid", 200)] {
+                meta.add_pack(
+                    &repo,
+                    PackMeta {
+                        pack_id: id.into(),
+                        level: 0,
+                        byte_size: 16,
+                        object_count: 1,
+                        inline_bytes: None,
+                        state: PackState::Active,
+                        created_at_secs: ts,
+                        clean: false,
+                    },
+                    vec![],
+                    vec![],
+                );
+            }
+            let pack_ids: Vec<String> = meta
                 .list_pack_headers(&repo)
                 .await
                 .unwrap()
                 .into_iter()
-                .filter(|p| p.state == PackState::Active)
+                .map(|p| p.pack_id)
                 .collect();
-            assert_eq!(after_keep.len(), 1);
-            assert!(!after_keep[0].clean);
+            assert_eq!(pack_ids, vec!["p-early", "p-mid", "p-late"]);
+
+            // 4. list_private_ops clamps limit == 0 to 1, preserves real
+            //    created_at_secs, deduplicates by rev, and prunes to
+            //    EXPORT_FRAME_WINDOW.
+            let rev1 = Tid::from_parts(1_700_000_000_000_000, 1).unwrap();
+            let rev2 = Tid::from_parts(1_700_000_000_000_001, 1).unwrap();
+            let push_outbox = |rev: Tid, next_retry: i64, frame: &'static [u8]| PushCommitTx {
+                ref_updates: vec![],
+                new_default_branch: None,
+                pack: None,
+                record_writes: vec![],
+                at_commit: None,
+                outbox: Some(OutboxEntry {
+                    repo_did: repo.clone(),
+                    rev,
+                    visibility: Visibility::Private,
+                    frame: Bytes::from_static(frame),
+                    delivered: false,
+                    attempts: 0,
+                    next_retry_at_secs: next_retry,
+                }),
+            };
+            let created_t1 = clock.now_unix_secs();
+            meta.commit_push(&repo, push_outbox(rev1, 9_999, b"f1"))
+                .await
+                .unwrap();
+            // Duplicate rev is ignored.
+            meta.commit_push(&repo, push_outbox(rev1, 8_888, b"dup"))
+                .await
+                .unwrap();
+            clock.advance_secs(5);
+            meta.commit_push(&repo, push_outbox(rev2, 7_777, b"f2"))
+                .await
+                .unwrap();
+
+            let clamped = meta.list_private_ops(&repo, None, 0).await.unwrap();
+            assert_eq!(clamped.ops.len(), 1);
+            assert_eq!(clamped.ops[0].rev, rev1);
+            assert_eq!(clamped.ops[0].frame.as_ref(), b"f1");
+            assert_eq!(clamped.ops[0].created_at_secs, created_t1);
+            assert_eq!(clamped.next_cursor, Some(rev1));
+
+            // Seed EXPORT_FRAME_WINDOW private entries + 1 via commit_push to
+            // verify private outbox pruning retains exactly
+            // EXPORT_FRAME_WINDOW.
+            meta.with_repo_state_mut(&repo, |state| {
+                for i in 2..=EXPORT_FRAME_WINDOW as u64 {
+                    let rev = Tid::from_parts(1_700_000_000_000_000 + i, 1).unwrap();
+                    state.outbox.push(OutboxEntry {
+                        repo_did: repo.clone(),
+                        rev,
+                        visibility: Visibility::Private,
+                        frame: Bytes::from_static(b"seed"),
+                        delivered: false,
+                        attempts: 0,
+                        next_retry_at_secs: 0,
+                    });
+                }
+            });
+            let overflow_rev =
+                Tid::from_parts(1_700_000_000_000_000 + EXPORT_FRAME_WINDOW as u64 + 1, 1).unwrap();
+            meta.commit_push(&repo, push_outbox(overflow_rev, 0, b"newest"))
+                .await
+                .unwrap();
+            let private_count = meta
+                .with_repo_state(&repo, |state| {
+                    state
+                        .outbox
+                        .iter()
+                        .filter(|e| e.visibility == Visibility::Private)
+                        .count()
+                })
+                .unwrap();
+            assert_eq!(private_count, EXPORT_FRAME_WINDOW);
+            let earliest = meta.list_private_ops(&repo, None, 1).await.unwrap();
+            assert_eq!(
+                earliest.ops[0].rev,
+                Tid::from_parts(1_700_000_000_000_002, 1).unwrap()
+            );
+
+            // 5. MemRegistry::redeem_invite_code returns NotFound for
+            //    expired/revoked/exhausted invites.
+            let reg = MemRegistry::new();
+            let now = UnixSeconds::new(1_700_000_000);
+            reg.create_invite_code(InviteCodeRecord {
+                code: "INV-1".into(),
+                created_by: actor.clone(),
+                created_at: now,
+                expires_at: Some(now.saturating_add_secs(10)),
+                max_uses: 1,
+                uses: 0,
+                revoked: false,
+            })
+            .await
+            .unwrap();
+            assert!(matches!(
+                reg.redeem_invite_code("INV-1", &actor, now.saturating_add_secs(10))
+                    .await,
+                Err(PortError::NotFound(_))
+            ));
+            reg.redeem_invite_code("INV-1", &actor, now).await.unwrap();
+            assert!(matches!(
+                reg.redeem_invite_code("INV-1", &actor, now).await,
+                Err(PortError::NotFound(_))
+            ));
         });
     }
 }

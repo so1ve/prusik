@@ -27,7 +27,7 @@ use axum::response::IntoResponse;
 use axum::routing::post;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD};
-use common::{LiveKnot, now_secs, sign_jwt as common_sign_jwt};
+use common::{LiveKnot, now_secs, sign_jwt};
 use http::{StatusCode, header};
 use prusik::{
     ComputeServerState, HttpLimits, NativeKnot, ObjectStoreAdapter, ReqwestHttpClient,
@@ -44,7 +44,7 @@ use prusik_ports::{
 use prusik_testutil::git_fixtures::{
     build_receive_pack_body as build_rp_body, compute_object_oid, make_commit, make_tree,
 };
-use prusik_testutil::{MockHttpClient, unpack_pack, write_pack_from_objects};
+use prusik_testutil::{MemRepoMetaStore, MockHttpClient, write_pack_from_objects};
 use prusik_types::{
     AccountDid, AdmissionPolicy, BranchName, ObjectFormat, ObjectKind, Oid, PackLimits, RefName,
     RefTransition, RepoDid, ServiceDid, StorageQuota,
@@ -89,22 +89,13 @@ impl HttpClient for HybridHttpClient {
     }
 }
 
-struct TestServer {
-    live: LiveKnot,
-    base_url: Url,
-    knot_did: String,
-    meta: Arc<dyn RepoMetaStore>,
-    signer: Arc<K256Signer>,
-}
-
 async fn spawn_test_knot(
     hostname: &str,
     signer: K256Signer,
     http: Arc<HybridHttpClient>,
     configure: impl FnOnce(&mut KnotConfig),
-) -> TestServer {
-    let saved_signer = Arc::new(signer.clone());
-    let live = LiveKnot::start(
+) -> LiveKnot {
+    LiveKnot::start(
         hostname,
         signer,
         http as Arc<dyn HttpClient>,
@@ -114,22 +105,7 @@ async fn spawn_test_knot(
         },
         Some(64 * 1024 * 1024),
     )
-    .await;
-    let base_url = live.base_url.clone();
-    let knot_did = live.knot_did.clone();
-    let meta = Arc::clone(&live.knot.service.meta);
-
-    TestServer {
-        live,
-        base_url,
-        knot_did,
-        meta,
-        signer: saved_signer,
-    }
-}
-
-fn sign_jwt(issuer: &str, audience: &str, lxm: &str, jti: &str, signer: &K256Signer) -> String {
-    common_sign_jwt(signer, issuer, audience, lxm, jti)
+    .await
 }
 
 fn build_receive_pack_body(
@@ -160,11 +136,11 @@ struct PushRefSpec<'a> {
 
 async fn push_commit_http(client: &reqwest::Client, base_url: &Url, spec: &PushRefSpec<'_>) {
     let jwt = sign_jwt(
+        spec.owner_signer,
         spec.owner_did,
         spec.repo_did,
         "org.tangled.git.receivePack",
         spec.jti,
-        spec.owner_signer,
     );
     let body = build_receive_pack_body(spec.old_oid, spec.new_oid, spec.ref_name, spec.pack_bytes);
     let resp = client
@@ -536,11 +512,11 @@ async fn e2e_private_space_leases_notify_handshake_and_outbound_webhook() {
     // 1. Indexer calls `registerNotify` -> knot performs live `confirmNotify`
     //    challenge handshake!
     let reg_jwt = sign_jwt(
+        &indexer_signer,
         indexer_did,
         &knot.knot_did,
         "org.tangled.space.registerNotify",
         "reg-notify-1",
-        &indexer_signer,
     );
     let token_b64 = URL_SAFE_NO_PAD.encode(b"0123456789abcdef01234567");
     let reg_resp = client
@@ -562,11 +538,11 @@ async fn e2e_private_space_leases_notify_handshake_and_outbound_webhook() {
 
     // 2. Owner creates a private repo.
     let create_jwt = sign_jwt(
+        &alice_signer,
         alice_did,
         &knot.knot_did,
         "org.tangled.repo.createRepo",
         "create-priv-1",
-        &alice_signer,
     );
     let create_resp = client
         .post(format!("{}xrpc/org.tangled.repo.createRepo", knot.base_url))
@@ -583,11 +559,11 @@ async fn e2e_private_space_leases_notify_handshake_and_outbound_webhook() {
 
     // 3. Owner calls `refreshLease` -> grants lease to trusted indexer.
     let lease_jwt = sign_jwt(
+        &alice_signer,
         alice_did,
         &repo_did,
         "org.tangled.space.refreshLease",
         "lease-1",
-        &alice_signer,
     );
     let lease_resp = client
         .post(format!(
@@ -605,11 +581,11 @@ async fn e2e_private_space_leases_notify_handshake_and_outbound_webhook() {
 
     // 4. Indexer calls `listSpaces` and sees the leased private repo + version.
     let ls_jwt = sign_jwt(
+        &indexer_signer,
         indexer_did,
         &knot.knot_did,
         "org.tangled.space.listSpaces",
         "list-spaces-1",
-        &indexer_signer,
     );
     let ls_resp = client
         .get(format!(
@@ -628,11 +604,11 @@ async fn e2e_private_space_leases_notify_handshake_and_outbound_webhook() {
     // 5. Owner writes a private ticket -> fires `notifyWrite` webhook to
     //    indexer, zero public Firehose leakage!
     let ticket_jwt = sign_jwt(
+        &alice_signer,
         alice_did,
         &repo_did,
         "com.atproto.repo.createRecord",
         "priv-ticket-1",
-        &alice_signer,
     );
     let ticket_resp = client
         .post(format!(
@@ -656,10 +632,7 @@ async fn e2e_private_space_leases_notify_handshake_and_outbound_webhook() {
     assert_eq!(ticket_resp.status(), StatusCode::OK);
 
     // Verify zero frames leaked onto public FirehoseHub.
-    assert_eq!(
-        knot.live.knot.firehose_replay().latest_seq().await.unwrap(),
-        0
-    );
+    assert_eq!(knot.knot.firehose_replay().latest_seq().await.unwrap(), 0);
 
     // Verify outbound `notifyWrite` webhook arrived at the live indexer server.
     let hooks = received_webhooks.lock().unwrap().clone();
@@ -673,11 +646,11 @@ async fn e2e_private_space_leases_notify_handshake_and_outbound_webhook() {
     // 6. Indexer polls `listRepoOps` successfully; unauthorized stranger gets
     //    `400 SpaceNotFound`.
     let ops_jwt = sign_jwt(
+        &indexer_signer,
         indexer_did,
         &repo_did,
         "org.tangled.space.listRepoOps",
         "list-ops-1",
-        &indexer_signer,
     );
     let ops_resp = client
         .get(format!(
@@ -693,11 +666,11 @@ async fn e2e_private_space_leases_notify_handshake_and_outbound_webhook() {
     assert!(!ops_json["ops"].as_array().unwrap().is_empty());
 
     let stranger_jwt = sign_jwt(
+        &stranger_signer,
         stranger_did,
         &repo_did,
         "org.tangled.space.listRepoOps",
         "stranger-ops-1",
-        &stranger_signer,
     );
     let denied = client
         .get(format!(
@@ -732,15 +705,20 @@ async fn e2e_governance_credentials_invites_blocklist_and_quota() {
     http.register_did(carol_did, &carol_signer, Some("https://pds.example.test"));
 
     let knot_signer = K256Signer::from_slice(&[34u8; 32]).unwrap();
-    let knot = spawn_test_knot("gov.example.test", knot_signer, Arc::clone(&http), |cfg| {
-        cfg.admins = vec![AccountDid::new(admin_did).unwrap()];
-        cfg.admission = AdmissionPolicy::Closed;
-        cfg.admin_secret = Some("admin-pw-123".to_owned());
-        cfg.storage_quota = StorageQuota {
-            max_repo_bytes: Some(2_048),
-            max_owner_bytes: None,
-        };
-    })
+    let knot = spawn_test_knot(
+        "gov.example.test",
+        knot_signer.clone(),
+        Arc::clone(&http),
+        |cfg| {
+            cfg.admins = vec![AccountDid::new(admin_did).unwrap()];
+            cfg.admission = AdmissionPolicy::Closed;
+            cfg.admin_secret = Some("admin-pw-123".to_owned());
+            cfg.storage_quota = StorageQuota {
+                max_repo_bytes: Some(2_048),
+                max_owner_bytes: None,
+            };
+        },
+    )
     .await;
 
     let client = reqwest::Client::new();
@@ -765,11 +743,11 @@ async fn e2e_governance_credentials_invites_blocklist_and_quota() {
         .to_owned();
 
     let redeem_bob = sign_jwt(
+        &bob_signer,
         bob_did,
         &knot.knot_did,
         "org.tangled.temp.server.redeemInviteCode",
         "redeem-1",
-        &bob_signer,
     );
     let r1 = client
         .post(format!(
@@ -784,11 +762,11 @@ async fn e2e_governance_credentials_invites_blocklist_and_quota() {
     assert_eq!(r1.status(), StatusCode::OK);
 
     let redeem_carol = sign_jwt(
+        &carol_signer,
         carol_did,
         &knot.knot_did,
         "org.tangled.temp.server.redeemInviteCode",
         "redeem-2",
-        &carol_signer,
     );
     let r2 = client
         .post(format!(
@@ -807,11 +785,11 @@ async fn e2e_governance_credentials_invites_blocklist_and_quota() {
     //    knot's `#atproto` key & `#atproto_pds`, and creates repo with `did`.
     let reserved_did = "did:plc:preallocatedrepo1";
     let res_jwt = sign_jwt(
+        &bob_signer,
         bob_did,
         &knot.knot_did,
         "org.tangled.repo.reserveKey",
         "reserve-1",
-        &bob_signer,
     );
     let res_resp = client
         .post(format!("{}xrpc/org.tangled.repo.reserveKey", knot.base_url))
@@ -822,20 +800,20 @@ async fn e2e_governance_credentials_invites_blocklist_and_quota() {
         .unwrap();
     assert_eq!(res_resp.status(), StatusCode::OK);
     let res_json: Value = res_resp.json().await.unwrap();
-    assert_eq!(res_json["key"], knot.signer.multikey());
+    assert_eq!(res_json["key"], knot_signer.multikey());
 
     http.register_did(
         reserved_did,
-        &knot.signer,
+        &knot_signer,
         Some(knot.base_url.as_str().trim_end_matches('/')),
     );
 
     let create_jwt = sign_jwt(
+        &bob_signer,
         bob_did,
         &knot.knot_did,
         "org.tangled.repo.createRepo",
         "create-res-1",
-        &bob_signer,
     );
     let create_resp = client
         .post(format!("{}xrpc/org.tangled.repo.createRepo", knot.base_url))
@@ -858,11 +836,11 @@ async fn e2e_governance_credentials_invites_blocklist_and_quota() {
     // 3. `mintToken` with `#fragment` audience
     //    (`did:web:spindle.example.test#ci`).
     let mt_jwt = sign_jwt(
+        &bob_signer,
         bob_did,
         reserved_did,
         "org.tangled.repo.mintToken",
         "mint-tok-1",
-        &bob_signer,
     );
     let mt_resp = client
         .post(format!("{}xrpc/org.tangled.repo.mintToken", knot.base_url))
@@ -889,11 +867,11 @@ async fn e2e_governance_credentials_invites_blocklist_and_quota() {
     // 4. `mintLink` for private repo `describeRepo` -> unauthenticated GET
     //    succeeds with `Cache-Control: no-store`.
     let ml_jwt = sign_jwt(
+        &bob_signer,
         bob_did,
         reserved_did,
         "org.tangled.repo.mintLink",
         "mint-link-1",
-        &bob_signer,
     );
     let ml_resp = client
         .post(format!("{}xrpc/org.tangled.repo.mintLink", knot.base_url))
@@ -924,11 +902,11 @@ async fn e2e_governance_credentials_invites_blocklist_and_quota() {
     // 5. Storage quota enforcement: uploading a 4 KiB blob into a repo capped
     //    at 2 KiB returns `507 QuotaExceeded`.
     let blob_jwt = sign_jwt(
+        &bob_signer,
         bob_did,
         reserved_did,
         "com.atproto.repo.uploadBlob",
         "blob-quota-1",
-        &bob_signer,
     );
     let over_quota = client
         .post(format!(
@@ -950,11 +928,11 @@ async fn e2e_governance_credentials_invites_blocklist_and_quota() {
     // 6. Blocklist: banning an admin is forbidden (403); banning Bob succeeds
     //    and denies subsequent repo creation.
     let ban_admin_jwt = sign_jwt(
+        &admin_signer,
         admin_did,
         &knot.knot_did,
         "com.atproto.repo.createRecord",
         "ban-admin",
-        &admin_signer,
     );
     let ban_admin = client
         .post(format!(
@@ -974,11 +952,11 @@ async fn e2e_governance_credentials_invites_blocklist_and_quota() {
     assert_eq!(ban_admin.status(), StatusCode::FORBIDDEN);
 
     let ban_bob_jwt = sign_jwt(
+        &admin_signer,
         admin_did,
         &knot.knot_did,
         "com.atproto.repo.createRecord",
         "ban-bob",
-        &admin_signer,
     );
     let ban_bob = client
         .post(format!(
@@ -998,11 +976,11 @@ async fn e2e_governance_credentials_invites_blocklist_and_quota() {
     assert_eq!(ban_bob.status(), StatusCode::OK);
 
     let blocked_create = sign_jwt(
+        &bob_signer,
         bob_did,
         &knot.knot_did,
         "org.tangled.repo.createRepo",
         "bob-blocked-create",
-        &bob_signer,
     );
     let denied = client
         .post(format!("{}xrpc/org.tangled.repo.createRepo", knot.base_url))
@@ -1033,11 +1011,11 @@ async fn e2e_local_fork_and_real_http_remote_git_import() {
 
     // Create upstream repo and push a real commit with README.md.
     let create_src = sign_jwt(
+        &alice_signer,
         alice_did,
         &knot.knot_did,
         "org.tangled.repo.createRepo",
         "create-src",
-        &alice_signer,
     );
     let src_did = client
         .post(format!("{}xrpc/org.tangled.repo.createRepo", knot.base_url))
@@ -1087,11 +1065,11 @@ async fn e2e_local_fork_and_real_http_remote_git_import() {
 
     // 1. Local Fork (`sourceTangled`).
     let fork_jwt = sign_jwt(
+        &alice_signer,
         alice_did,
         &knot.knot_did,
         "org.tangled.repo.createRepo",
         "create-fork",
-        &alice_signer,
     );
     let fork_resp = client
         .post(format!("{}xrpc/org.tangled.repo.createRepo", knot.base_url))
@@ -1126,11 +1104,11 @@ async fn e2e_local_fork_and_real_http_remote_git_import() {
     // 2. Real loopback HTTP Remote Git Import (`sourceExternal`) fetching from
     //    the live Axum server's Git Smart HTTP endpoint!
     let import_jwt = sign_jwt(
+        &alice_signer,
         alice_did,
         &knot.knot_did,
         "org.tangled.repo.createRepo",
         "create-import",
-        &alice_signer,
     );
     let import_url = format!("{}{src_did}", knot.base_url);
     let import_resp = client
@@ -1192,7 +1170,7 @@ async fn e2e_two_node_handover_and_signature_verification() {
 
     let origin = spawn_test_knot(
         "origin.example.test",
-        origin_signer,
+        origin_signer.clone(),
         Arc::clone(&shared_http),
         |cfg| {
             cfg.admins = vec![AccountDid::new(admin_did).unwrap()];
@@ -1215,11 +1193,11 @@ async fn e2e_two_node_handover_and_signature_verification() {
 
     // 1. Create public repo on Origin.
     let create_jwt = sign_jwt(
+        &admin_signer,
         admin_did,
         &origin.knot_did,
         "org.tangled.repo.createRepo",
         "ho-create",
-        &admin_signer,
     );
     let repo_did = client
         .post(format!(
@@ -1242,7 +1220,7 @@ async fn e2e_two_node_handover_and_signature_verification() {
     // Foster verifies Origin's secp256k1 DAG-CBOR signature.
     shared_http.register_did(
         &repo_did,
-        &origin.signer,
+        &origin_signer,
         Some(origin.base_url.as_str().trim_end_matches('/')),
     );
 
@@ -1288,11 +1266,11 @@ async fn e2e_two_node_handover_and_signature_verification() {
 
     // 4. Admin triggers `handoverRepo` on Origin targeting Foster's live URL.
     let ho_jwt = sign_jwt(
+        &admin_signer,
         admin_did,
         &origin.knot_did,
         "org.tangled.temp.server.handoverRepo",
         "ho-start",
-        &admin_signer,
     );
     let ho_resp = client
         .post(format!(
@@ -1315,6 +1293,8 @@ async fn e2e_two_node_handover_and_signature_verification() {
     let repo_id = RepoDid::new(&repo_did).unwrap();
     assert_eq!(
         origin
+            .knot
+            .service
             .meta
             .get_handover(&repo_id)
             .await
@@ -1325,6 +1305,8 @@ async fn e2e_two_node_handover_and_signature_verification() {
     );
     assert_eq!(
         foster
+            .knot
+            .service
             .meta
             .get_handover(&repo_id)
             .await
@@ -1380,7 +1362,6 @@ async fn stateless_compute_remote_sync_fetches_from_live_knot_and_persists_pack(
 
     let http = reqwest::Client::new();
     let origin_repo_did = origin_srv
-        .live
         .create_repo(
             &origin_owner,
             &origin_owner_signer,
@@ -1467,13 +1448,72 @@ async fn stateless_compute_remote_sync_fetches_from_live_knot_and_persists_pack(
         .await
         .unwrap()
         .expect("pack stored in shared ObjectStore");
-    let unpacked = unpack_pack(&stored, fmt, PackLimits::native_default()).unwrap();
-    assert_eq!(unpacked.len(), 3);
-    assert!(
-        unpacked
-            .iter()
-            .any(|o| o.oid == blob_oid && o.data.as_ref() == blob)
+    let ingested = ingest_pack(
+        stored,
+        &prepared.pack_id,
+        fmt,
+        PackLimits::native_default(),
+        None,
+        &[commit_oid],
+    )
+    .await
+    .unwrap();
+    assert_eq!(ingested.object_count, 3);
+    let verify_meta = Arc::new(MemRepoMetaStore::new());
+    verify_meta.add_repo(prusik_ports::HostedRepo {
+        did: target_repo.clone(),
+        owner: origin_owner,
+        rkey: prusik_types::RepoRkey::new("target").unwrap(),
+        name: prusik_types::RepoName::new("target").unwrap(),
+        object_format: fmt,
+        visibility: prusik_types::Visibility::Public,
+        contribution_policy: prusik_types::ContributionPolicy::Anyone,
+        default_branch: BranchName::new("main").unwrap(),
+        description: None,
+        created_at_secs: 1_700_000_500,
+    });
+    verify_meta
+        .commit_push(
+            &target_repo,
+            PushCommitTx {
+                ref_updates: vec![RefUpdate {
+                    name: RefName::new("refs/heads/main").unwrap(),
+                    transition: RefTransition::Create { new: commit_oid },
+                }],
+                new_default_branch: None,
+                pack: Some(PushPack {
+                    meta: PackMeta {
+                        pack_id: prepared.pack_id,
+                        level: 0,
+                        byte_size: ingested.pack_bytes.len() as u64,
+                        object_count: ingested.object_count,
+                        inline_bytes: None,
+                        state: PackState::Active,
+                        created_at_secs: 1_700_000_500,
+                        clean: false,
+                    },
+                    index: PackIndex::Inline {
+                        objects: ingested.objects,
+                        commits: ingested.commits,
+                    },
+                }),
+                record_writes: Vec::new(),
+                at_commit: None,
+                outbox: None,
+            },
+        )
+        .await
+        .unwrap();
+    let reader = PackObjectReader::new(
+        target_repo,
+        fmt,
+        verify_meta as Arc<dyn GitMetaReader>,
+        shared_objects as Arc<dyn ObjectStore>,
+        PackLimits::native_default(),
     );
+    let (fetched_kind, fetched_data) = reader.read(&blob_oid, 4096).await.unwrap().unwrap();
+    assert_eq!(fetched_kind, ObjectKind::Blob);
+    assert_eq!(fetched_data.as_ref(), blob);
 
     compute_task.abort();
 }

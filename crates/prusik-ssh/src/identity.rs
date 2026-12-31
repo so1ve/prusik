@@ -93,10 +93,7 @@ impl IdentityKeyResolver {
         }
     }
 
-    pub async fn resolve_identity(
-        &self,
-        claim: &OwnerClaim,
-    ) -> Result<ResolvedIdentity, AtprotoError> {
+    async fn resolve_identity(&self, claim: &OwnerClaim) -> Result<ResolvedIdentity, AtprotoError> {
         match claim {
             OwnerClaim::Did(did) => self.identities.resolve(self.http.as_ref(), did).await,
             OwnerClaim::Handle(handle) => {

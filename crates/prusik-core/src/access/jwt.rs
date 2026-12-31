@@ -112,34 +112,15 @@ pub async fn verify_parsed_jwt(
         AudienceScope::KnotOrRepo(repo) => vec![knot_did, repo.as_str()],
     };
 
-    let now = svc.identities.now_unix_seconds();
-    let (jti, lxm) = parsed
-        .check_claims(&expected_audiences, allowed_methods, now)
-        .map_err(|err| AtprotoError::from(err).into_auth_wire_error())?;
-
-    let identity = svc
-        .identities
-        .resolve(svc.http.as_ref(), &parsed.claims.iss)
+    let verified = parsed
+        .verify(
+            svc.http.as_ref(),
+            &svc.identities,
+            &expected_audiences,
+            allowed_methods,
+        )
         .await
         .map_err(|err| err.into_auth_wire_error())?;
-    if parsed.verify_signature(&identity.signing_key).is_err() {
-        let refreshed = svc
-            .identities
-            .refresh(svc.http.as_ref(), &parsed.claims.iss)
-            .await
-            .map_err(|err| err.into_auth_wire_error())?;
-        parsed
-            .verify_signature(&refreshed.signing_key)
-            .map_err(|err| AtprotoError::from(err).into_auth_wire_error())?;
-    }
-
-    let verified = VerifiedServiceJwt {
-        issuer: parsed.claims.iss,
-        aud_did: parsed.claims.aud_did,
-        lxm,
-        jti,
-        exp: parsed.claims.exp,
-    };
 
     if replay == ReplayMode::SingleUse {
         let expires_secs = verified.exp.saturating_add(CLOCK_SKEW_SECS).max(0) as u64;

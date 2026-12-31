@@ -44,7 +44,7 @@ pub struct IngestedPack {
 }
 
 /// Allocates a PACK v2 output buffer initialized with the 12-byte header.
-pub(crate) fn begin_pack(count: u32, estimated_capacity: usize) -> Vec<u8> {
+pub fn begin_pack(count: u32, estimated_capacity: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(estimated_capacity);
     out.extend_from_slice(PACK_MAGIC);
     out.extend_from_slice(&PACK_VERSION.to_be_bytes());
@@ -53,7 +53,7 @@ pub(crate) fn begin_pack(count: u32, estimated_capacity: usize) -> Vec<u8> {
 }
 
 /// Estimates initial output buffer capacity for emitting `locs` into a PACK v2.
-pub(crate) fn estimate_pack_capacity<'a>(
+pub fn estimate_pack_capacity<'a>(
     locs: impl Iterator<Item = &'a PackLocation>,
     format: ObjectFormat,
 ) -> usize {
@@ -64,10 +64,7 @@ pub(crate) fn estimate_pack_capacity<'a>(
 
 /// Appends the trailing SHA-1 / SHA-256 pack checksum to `out`, returning
 /// `(pack_bytes, checksum)`.
-pub(crate) fn finish_pack(
-    format: ObjectFormat,
-    mut out: Vec<u8>,
-) -> Result<(Bytes, Oid), GitError> {
+pub fn finish_pack(format: ObjectFormat, mut out: Vec<u8>) -> Result<(Bytes, Oid), GitError> {
     let mut hasher = PackHasher::new(format);
     hasher.update(&out);
     let checksum = hasher.try_finalize()?;
@@ -621,20 +618,6 @@ pub async fn ingest_pack(
         objects: locations,
         commits,
     })
-}
-
-/// Verifies that every OID in `targets` exists and every object reachable
-/// within `incoming` has all referenced parents, trees, tag targets, and blobs
-/// present in either `incoming` or `meta` (ignoring submodule gitlink entries
-/// with mode `160000`).
-pub async fn verify_connectivity(
-    targets: &[Oid],
-    incoming: &HashMap<Oid, (ObjectKind, Bytes)>,
-    meta: Option<(&dyn GitMetaReader, &RepoDid)>,
-    format: ObjectFormat,
-) -> Result<(), GitError> {
-    let empty_blobs = HashSet::new();
-    verify_connectivity_with_blobs(targets, incoming, &empty_blobs, meta, format).await
 }
 
 async fn verify_connectivity_with_blobs(

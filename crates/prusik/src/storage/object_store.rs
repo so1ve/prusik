@@ -441,9 +441,22 @@ impl ObjectStore for ObjectStoreAdapter {
 
 #[cfg(test)]
 mod tests {
-    use prusik_testutil::collect_bounded;
-
     use super::*;
+
+    async fn collect_bounded(mut stream: ByteStream, limit: usize) -> Result<Bytes, PortError> {
+        let mut out = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            if out.len().saturating_add(chunk.len()) > limit {
+                return Err(PortError::TooLarge {
+                    limit: limit as u64,
+                });
+            }
+            out.extend_from_slice(&chunk);
+        }
+
+        Ok(Bytes::from(out))
+    }
 
     async fn exercise_store(store: &ObjectStoreAdapter) {
         assert!(store.head("packs/missing.pack").await.unwrap().is_none());

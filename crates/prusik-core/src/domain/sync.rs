@@ -10,6 +10,7 @@ use http::StatusCode;
 use prusik_atproto::did_document;
 use prusik_atrepo::{build as build_mst, car, decode as decode_cbor, ipld_to_json};
 use prusik_ports::{HostedRepo, ListRecordsQuery, PortError};
+use prusik_protocol::xrpc::NotFoundStyle;
 use prusik_protocol::xrpc::types::GetRecordOut;
 use prusik_social::blob_object_key;
 use prusik_types::{
@@ -19,6 +20,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::KnotService;
+use crate::access::jwt::masked_not_found;
 use crate::http_types::CoreResult;
 
 pub const SYNC_LIST_DEFAULT: u32 = 500;
@@ -113,15 +115,6 @@ pub fn is_knot_subject(svc: &KnotService, raw: &str) -> bool {
     raw == svc.knot_id.as_str() || raw.eq_ignore_ascii_case(&svc.config.hostname)
 }
 
-/// Returns the canonical ATProto `400 RepoNotFound` error.
-pub fn atproto_repo_not_found() -> WireError {
-    WireError::named(
-        StatusCode::BAD_REQUEST,
-        "RepoNotFound",
-        "repository not found on this knot",
-    )
-}
-
 fn atproto_blob_not_found() -> WireError {
     WireError::named(StatusCode::NOT_FOUND, "BlobNotFound", "blob not found")
 }
@@ -142,7 +135,7 @@ async fn export_car(
     svc.meta
         .export_car(repo, path_filter)
         .await?
-        .ok_or_else(atproto_repo_not_found)
+        .ok_or_else(|| masked_not_found(NotFoundStyle::AtprotoRepo400))
 }
 
 /// Lists active public repositories with their latest ATProto commit head
@@ -204,7 +197,7 @@ pub async fn get_latest_commit(
         .meta
         .head(&repo.did)
         .await?
-        .ok_or_else(atproto_repo_not_found)?;
+        .ok_or_else(|| masked_not_found(NotFoundStyle::AtprotoRepo400))?;
     Ok(LatestCommitOut {
         cid: head.head.cid.to_string(),
         rev: head.head.rev.as_str().to_owned(),
@@ -293,7 +286,7 @@ pub async fn get_blocks_car(svc: &KnotService, repo: &RepoDid, cids: &[Cid]) -> 
         .meta
         .head(repo)
         .await?
-        .ok_or_else(atproto_repo_not_found)?;
+        .ok_or_else(|| masked_not_found(NotFoundStyle::AtprotoRepo400))?;
     let records = svc.meta.all_records(repo).await?;
     let mut all_blocks: BTreeMap<Cid, Bytes> = BTreeMap::new();
     all_blocks.insert(head.head.cid.cid(), head.commit_bytes);

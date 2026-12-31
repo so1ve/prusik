@@ -11,11 +11,12 @@ use prusik_core::domain::lfs::{sweep_unreferenced_lfs, sweep_unverified_lfs};
 use prusik_git::{pack_object_key, should_compact};
 use prusik_ports::{HostedRepo, PortError};
 use prusik_types::{RepoDid, Visibility};
+use tokio_util::sync::CancellationToken;
 
 use super::server::NativeKnot;
 use crate::storage::repo::MaintenanceKind;
 
-const RETIRED_PACK_RETRY_BACKOFF_SECS: i64 = 60;
+const MAINTENANCE_RETRY_BACKOFF_SECS: i64 = 60;
 
 #[derive(Clone, Copy)]
 enum LfsSweepKind {
@@ -33,7 +34,12 @@ impl LfsSweepKind {
 }
 
 impl NativeKnot {
-    async fn sweep_repos<F, Fut>(&self, task: &'static str, mut on_repo: F) -> (usize, bool)
+    async fn sweep_repos<F, Fut>(
+        &self,
+        task: &'static str,
+        shutdown: &CancellationToken,
+        mut on_repo: F,
+    ) -> (usize, bool)
     where
         F: FnMut(HostedRepo) -> Fut,
         Fut: Future<Output = usize>,
@@ -43,6 +49,10 @@ impl NativeKnot {
         let mut completed = true;
 
         loop {
+            if shutdown.is_cancelled() {
+                completed = false;
+                break;
+            }
             let page = match self
                 .service
                 .registry
@@ -57,7 +67,14 @@ impl NativeKnot {
                 }
             };
             for repo in page.repos {
+                if shutdown.is_cancelled() {
+                    completed = false;
+                    break;
+                }
                 total += on_repo(repo).await;
+            }
+            if !completed {
+                break;
             }
             let Some(next) = page.next_cursor else {
                 break;
@@ -72,6 +89,7 @@ impl NativeKnot {
         &self,
         kind: MaintenanceKind,
         task: &'static str,
+        shutdown: &CancellationToken,
         mut on_repo: F,
     ) -> usize
     where
@@ -81,6 +99,9 @@ impl NativeKnot {
         if let Some(candidates) = self.maintenance_meta.snapshot_dirty(kind) {
             let mut total = 0usize;
             for (repo_did, seen_gen) in candidates {
+                if shutdown.is_cancelled() {
+                    break;
+                }
                 total += on_repo(repo_did, Some(seen_gen), None).await;
             }
 
@@ -88,7 +109,9 @@ impl NativeKnot {
         }
 
         let (total, completed) = self
-            .sweep_repos(task, |repo| on_repo(repo.did, None, Some(repo.visibility)))
+            .sweep_repos(task, shutdown, |repo| {
+                on_repo(repo.did, None, Some(repo.visibility))
+            })
             .await;
         if completed {
             self.maintenance_meta.finish_initial_scan(kind);
@@ -158,7 +181,7 @@ impl NativeKnot {
                     .defer_retiring_packs(
                         repo_did,
                         pack_ids,
-                        now_secs.saturating_add(RETIRED_PACK_RETRY_BACKOFF_SECS),
+                        now_secs.saturating_add(MAINTENANCE_RETRY_BACKOFF_SECS),
                     )
                     .await;
                 self.maintenance_meta
@@ -201,11 +224,17 @@ impl NativeKnot {
     ///
     /// Returns the total number of retired pack rows permanently removed.
     pub async fn sweep_retired_packs(&self) -> usize {
+        self.sweep_retired_packs_until(&CancellationToken::new())
+            .await
+    }
+
+    pub(super) async fn sweep_retired_packs_until(&self, shutdown: &CancellationToken) -> usize {
         let now_secs = self.service.clock.now_unix_seconds();
 
         self.run_maintenance_sweep(
             MaintenanceKind::RetiredPacks,
             "retired pack GC",
+            shutdown,
             |repo_did, seen_gen, _| async move {
                 self.sweep_retired_packs_for_repo(&repo_did, now_secs, seen_gen)
                     .await
@@ -323,7 +352,7 @@ impl NativeKnot {
                     let _ = self
                         .service
                         .meta
-                        .schedule_compaction(repo_did, RETIRED_PACK_RETRY_BACKOFF_SECS as u64)
+                        .schedule_compaction(repo_did, MAINTENANCE_RETRY_BACKOFF_SECS as u64)
                         .await;
                 }
                 if seen_gen.is_none() && err.status() != StatusCode::NOT_FOUND {
@@ -331,7 +360,7 @@ impl NativeKnot {
                         .service
                         .clock
                         .now_unix_seconds()
-                        .saturating_add(RETIRED_PACK_RETRY_BACKOFF_SECS);
+                        .saturating_add(MAINTENANCE_RETRY_BACKOFF_SECS);
                     self.maintenance_meta
                         .schedule_lfs_unverified(repo_did, retry_at);
                     self.maintenance_meta
@@ -399,7 +428,7 @@ impl NativeKnot {
                         .service
                         .clock
                         .now_unix_seconds()
-                        .saturating_add(RETIRED_PACK_RETRY_BACKOFF_SECS);
+                        .saturating_add(MAINTENANCE_RETRY_BACKOFF_SECS);
                     self.schedule_lfs_sweep(repo_did, kind, retry_at);
                 }
             }
@@ -429,11 +458,17 @@ impl NativeKnot {
     ///
     /// Returns the number of repositories compacted.
     pub async fn sweep_compactions(&self) -> usize {
+        self.sweep_compactions_until(&CancellationToken::new())
+            .await
+    }
+
+    pub(super) async fn sweep_compactions_until(&self, shutdown: &CancellationToken) -> usize {
         let now_secs = self.service.clock.now_unix_seconds();
         let compacted = self
             .run_maintenance_sweep(
                 MaintenanceKind::Compaction,
                 "compaction sweep",
+                shutdown,
                 |repo_did, seen_gen, _| async move {
                     self.sweep_compaction_for_repo(&repo_did, now_secs, seen_gen)
                         .await
@@ -444,6 +479,9 @@ impl NativeKnot {
         for (repo_did, run_unverified, run_unreferenced) in
             self.maintenance_meta.take_due_lfs_sweeps(now_secs)
         {
+            if shutdown.is_cancelled() {
+                break;
+            }
             self.sweep_lfs_for_repo(&repo_did, run_unverified, run_unreferenced)
                 .await;
         }
@@ -570,9 +608,15 @@ impl NativeKnot {
     /// Returns the total number of outbox entries delivered across all
     /// repositories.
     pub async fn flush_all_outboxes(&self) -> usize {
+        self.flush_all_outboxes_until(&CancellationToken::new())
+            .await
+    }
+
+    pub(super) async fn flush_all_outboxes_until(&self, shutdown: &CancellationToken) -> usize {
         self.run_maintenance_sweep(
             MaintenanceKind::Outbox,
             "outbox sweep",
+            shutdown,
             |repo_did, seen_gen, visibility| async move {
                 self.flush_outbox_for_repo(&repo_did, visibility, seen_gen)
                     .await

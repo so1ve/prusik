@@ -6,11 +6,11 @@ use prusik_ports::{
     NotifyRegistration, PortError, RegistryStore, RepoListPage, RepoPatch, portable_async_trait,
 };
 use prusik_sqlite::migrations::REGISTRY_MIGRATIONS;
-use prusik_sqlite::registry;
+use prusik_sqlite::{RusqliteSession, registry};
 use prusik_types::{AccountDid, RepoDid, UnixSeconds};
 use rusqlite::Connection;
 
-use super::sqlite_util::{RusqliteSession, open_sqlite, spawn_db};
+use super::sqlite_util::{open_sqlite, spawn_db};
 use crate::SystemClock;
 
 /// SQLite-backed implementation of [`RegistryStore`] for knot-wide repo

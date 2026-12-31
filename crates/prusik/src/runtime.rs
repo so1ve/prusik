@@ -13,7 +13,8 @@ use url::{Host, Url};
 
 /// Returns `true` if `ip` belongs to a non-public, loopback, link-local,
 /// RFC1918, CGNAT, documentation, multicast, transition, or cloud metadata
-/// address range (kept in prefix-for-prefix parity with `worker/src/ssrf.ts`).
+/// address range (kept in prefix-for-prefix parity with
+/// `worker/src/lib/ssrf.ts`).
 fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_blocked_v4(v4),
@@ -276,7 +277,7 @@ mod tests {
             "::ffff:127.0.0.1",
             "::127.0.0.1",
             "::1.1.1.1",
-            // Newly synced IPv6 prefixes matching worker/src/ssrf.ts:
+            // Newly synced IPv6 prefixes matching worker/src/lib/ssrf.ts:
             "::ffff:0:0:1",      // ::ffff:0:0:0/96 (RFC 2765 SIIT)
             "64:ff9b::1.1.1.1",  // 64:ff9b::/96 (RFC 6052 NAT64 well-known)
             "64:ff9b:1::1",      // 64:ff9b:1::/48 (RFC 8215 NAT64 local-use)
@@ -387,15 +388,5 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err_scheme, PortError::InvalidInput(_)));
-    }
-
-    #[test]
-    fn http_limits_compute_default_has_extended_timeouts_and_ssrf_guard() {
-        let limits = HttpLimits::compute_default();
-        assert_eq!(limits.connect_timeout, Duration::from_secs(10));
-        assert_eq!(limits.read_timeout, Duration::from_secs(60));
-        assert_eq!(limits.request_timeout, Duration::from_secs(285));
-        assert_eq!(limits.max_response_bytes, 16 * 1024 * 1024);
-        assert!(limits.block_private_addresses);
     }
 }

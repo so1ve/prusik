@@ -9,13 +9,18 @@ use prusik_macros::FromRow;
 use prusik_ports::{
     CommitGraphPage, CommitGraphQuery, CommitRow, CompactionIndex, CompactionSwapTx, PackIndex,
     PackLocation, PackMeta, PackState, PortError, PushCommitTx, RefSnapshot, RefUpdate,
+    refs_snapshot_digest,
 };
 use prusik_types::{BranchName, ObjectKind, Oid, RefName, RefTransition};
 
 use super::{atproto, schema};
-use crate::session::{FromRow, SqlExt, SqlParam, SqlRow, SqlSession, insert_batch, sat_i64};
+use crate::session::{
+    FromRow, MAX_PORTABLE_SQL_INT, MIN_PORTABLE_SQL_INT, SqlExt, SqlParam, SqlRow, SqlSession,
+    insert_batch, sat_i64,
+};
 
 const COMMIT_GRAPH_BATCH_SIZE: usize = 256;
+const OBJECT_LOOKUP_BATCH_SIZE: usize = 512;
 
 #[derive(FromRow)]
 struct GitRefRow {
@@ -62,38 +67,6 @@ impl PackMetaRow {
             byte_size: self.byte_size,
             object_count: self.object_count,
             inline_bytes: self.inline_bytes,
-            state,
-            created_at_secs: self.created_at_secs,
-            clean: self.clean,
-        })
-    }
-}
-
-#[derive(FromRow)]
-struct PackHeaderRow {
-    pack_id: String,
-    #[row(try_from = "i64")]
-    level: u8,
-    #[row(try_from = "i64")]
-    byte_size: u64,
-    #[row(try_from = "i64")]
-    object_count: u64,
-    state: String,
-    retiring_at: Option<i64>,
-    created_at_secs: i64,
-    #[row(bool_int)]
-    clean: bool,
-}
-
-impl PackHeaderRow {
-    fn into_pack_meta(self) -> Result<PackMeta, PortError> {
-        let state = parse_pack_state(&self.state, self.retiring_at)?;
-        Ok(PackMeta {
-            pack_id: self.pack_id,
-            level: self.level,
-            byte_size: self.byte_size,
-            object_count: self.object_count,
-            inline_bytes: None,
             state,
             created_at_secs: self.created_at_secs,
             clean: self.clean,
@@ -351,6 +324,7 @@ fn insert_commits<S: SqlSession + ?Sized>(
 
 /// Inserts a batch of staged Git object index rows into `_staged_git_objects`
 /// respecting the 100 bound-parameter SQLite limit (14 rows x 7 columns = 98).
+#[cfg(any(test, feature = "test-support"))]
 pub fn insert_staged_objects<S: SqlSession + ?Sized>(
     session: &S,
     stage_id: &str,
@@ -388,6 +362,7 @@ pub fn insert_staged_objects<S: SqlSession + ?Sized>(
 
 /// Inserts a batch of staged commit-graph rows into `_staged_git_commits`
 /// respecting the 100 bound-parameter SQLite limit (12 rows x 8 columns = 96).
+#[cfg(any(test, feature = "test-support"))]
 pub fn insert_staged_commits<S: SqlSession + ?Sized>(
     session: &S,
     stage_id: &str,
@@ -530,13 +505,18 @@ fn query_objects_batch<S: SqlSession + ?Sized>(
     if oids.is_empty() {
         return Ok(Vec::new());
     }
-    let hex_json = serde_json::to_string(oids)
-        .map_err(|e| PortError::Internal(format!("serialize oid batch: {e}")))?;
-    session.fetch_all(
-        "SELECT oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base \
-         FROM git_objects WHERE oid IN (SELECT unhex(value) FROM json_each(?))",
-        &[SqlParam::Text(&hex_json)],
-    )
+    let mut out = Vec::new();
+    for chunk in oids.chunks(OBJECT_LOOKUP_BATCH_SIZE) {
+        let hex_json = serde_json::to_string(chunk)
+            .map_err(|e| PortError::Internal(format!("serialize oid batch: {e}")))?;
+        let rows: Vec<PackLocation> = session.fetch_all(
+            "SELECT oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base \
+             FROM git_objects WHERE oid IN (SELECT unhex(value) FROM json_each(?))",
+            &[SqlParam::Text(&hex_json)],
+        )?;
+        out.extend(rows);
+    }
+    Ok(out)
 }
 
 pub fn lookup_objects<S: SqlSession + ?Sized>(
@@ -591,13 +571,13 @@ pub fn list_packs<S: SqlSession + ?Sized>(session: &S) -> Result<Vec<PackMeta>, 
 
 pub fn list_pack_headers<S: SqlSession + ?Sized>(session: &S) -> Result<Vec<PackMeta>, PortError> {
     session
-        .fetch_all::<PackHeaderRow>(
-            "SELECT pack_id, level, byte_size, object_count, state, retiring_at, created_at, clean \
+        .fetch_all::<PackMetaRow>(
+            "SELECT pack_id, level, byte_size, object_count, NULL AS inline_bytes, state, retiring_at, created_at, clean \
              FROM git_packs ORDER BY created_at ASC",
             &[],
         )?
         .into_iter()
-        .map(PackHeaderRow::into_pack_meta)
+        .map(PackMetaRow::into_pack_meta)
         .collect()
 }
 
@@ -810,11 +790,12 @@ pub fn query_commits<S: SqlSession + ?Sized>(
         return Ok(finish_commit_page(collected, limit));
     }
 
+    let limit_param = i64::from(query.limit.max(1)) + 1;
     let commits = match query.cursor {
         None => session.fetch_all::<CommitRow>(
             "SELECT oid, tree_oid, parents, author_time, committer_time, author_line, summary \
              FROM git_commits ORDER BY committer_time DESC, oid ASC LIMIT ?",
-            &[SqlParam::Int((limit + 1) as i64)],
+            &[SqlParam::Int(limit_param)],
         )?,
         Some(cursor_oid) => {
             let Some(cursor_time) = session.fetch_opt::<i64>(
@@ -833,7 +814,7 @@ pub fn query_commits<S: SqlSession + ?Sized>(
                     SqlParam::Int(cursor_time),
                     SqlParam::Int(cursor_time),
                     SqlParam::Blob(cursor_oid.as_bytes()),
-                    SqlParam::Int((limit + 1) as i64),
+                    SqlParam::Int(limit_param),
                 ],
             )?
         }
@@ -1072,14 +1053,26 @@ pub fn apply_compaction<S: SqlSession + ?Sized>(
             )?;
         }
 
-        // 4. Invalidate `clean` if concurrent packs or non-public refs exist.
+        // 4. Invalidate `clean` if concurrent packs, non-public refs, or
+        //    concurrent ref mutations since the compaction snapshot exist.
         let active_count: i64 =
             tx.fetch_one("SELECT COUNT(*) FROM git_packs WHERE state = 'active'", &[])?;
         let has_non_public_refs: i64 = tx.fetch_one(
             "SELECT EXISTS(SELECT 1 FROM git_refs WHERE name NOT LIKE 'refs/heads/%' AND name NOT LIKE 'refs/tags/%')",
             &[],
         )?;
-        if active_count != 1 || has_non_public_refs != 0 {
+        let refs_changed = if let Some(expected) = swap_tx.expected_refs_digest.as_deref() {
+            let live_refs = tx.fetch_all::<GitRefRow>(
+                "SELECT name, oid FROM git_refs ORDER BY name ASC",
+                &[],
+            )?;
+            let live =
+                refs_snapshot_digest(live_refs.iter().map(|row| (row.name.as_str(), &row.oid)));
+            live != expected
+        } else {
+            false
+        };
+        if active_count != 1 || has_non_public_refs != 0 || refs_changed {
             tx.exec("UPDATE git_packs SET clean = 0 WHERE state = 'active'", &[])?;
         }
 
@@ -1101,7 +1094,9 @@ pub fn schedule_compaction<S: SqlSession + ?Sized>(
     now_secs: i64,
     delay_secs: u64,
 ) -> Result<(), PortError> {
-    let at = now_secs.saturating_add(sat_i64(delay_secs));
+    let at = now_secs
+        .saturating_add(sat_i64(delay_secs))
+        .clamp(MIN_PORTABLE_SQL_INT, MAX_PORTABLE_SQL_INT);
     session.exec(
         "INSERT OR REPLACE INTO compaction_schedule (id, scheduled_at) VALUES (1, ?)",
         &[SqlParam::Int(at)],

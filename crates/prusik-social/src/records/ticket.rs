@@ -73,10 +73,6 @@ impl TargetBranch {
     pub fn head_ref(&self) -> RefName {
         self.0.head_ref()
     }
-
-    pub fn branch(&self) -> &BranchName {
-        &self.0
-    }
 }
 
 impl<'de> Deserialize<'de> for TargetBranch {
@@ -90,12 +86,6 @@ impl<'de> Deserialize<'de> for TargetBranch {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LabelToken {
     pub key: LabelKey,
-}
-
-impl LabelToken {
-    pub fn new(key: LabelKey) -> Self {
-        Self { key }
-    }
 }
 
 impl Serialize for LabelToken {

@@ -10,8 +10,8 @@ use bytes::Bytes;
 use cid::Cid;
 use http::StatusCode;
 use prusik_ports::{
-    HostedRepo, NotifyRegistration, NotifyRetryJob, PortError, RecordWrite, RefUpdate, RepoPatch,
-    SpaceLease,
+    HostedRepo, HttpResponse, NotifyRegistration, NotifyRetryJob, PortError, RecordWrite,
+    RefUpdate, RepoPatch, SpaceLease,
 };
 use prusik_protocol::xrpc::types::{
     BytesValue, ConfirmNotifyInput, NotifyEventInput, NotifyEventOutput, NotifyLeaseChangedInput,
@@ -19,9 +19,9 @@ use prusik_protocol::xrpc::types::{
 };
 use prusik_protocol::xrpc::{
     ConfirmNotify, ListSpaces, NotifyEvent, NotifyLeaseChanged, NotifySpaceDeleted, NotifyWrite,
-    XrpcEndpoint, XrpcError,
+    XrpcClient, XrpcEndpoint, XrpcError,
 };
-use prusik_social::indexer_allow_collection;
+use prusik_social::{MAX_INDEXER_TTL_SECS, MIN_INDEXER_TTL_SECS, indexer_allow_collection};
 use prusik_types::{
     AccountDid, RecordRkey, RepoDid, ServiceDid, Tid, UnixSeconds, Visibility, WireError,
     lowercase_hex,
@@ -32,7 +32,7 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::KnotService;
-use crate::access::policy::{self, MAX_LEASE_TTL_SECS, MIN_LEASE_TTL_SECS};
+use crate::access::policy;
 use crate::http_types::{CoreResult, url_is_https_or_loopback};
 use crate::store::commit::{
     self, CommitNotification, CommittedPush, CommittedRecords, RefsPushCommit,
@@ -50,7 +50,6 @@ pub const MAX_SPINDLE_EVENT_BYTES: usize = 8 * 1024;
 /// `git-receive-pack` sideband channel 2.
 pub const MAX_SPINDLE_MESSAGE_CHARS: usize = 1_000;
 
-const EXPORT_FRAME_WINDOW: usize = 5_000;
 /// Minimum elapsed seconds before an active lease with unchanged TTL is
 /// rewritten on `refreshLease` (matches `knot2`'s 1-hour renewal throttle).
 const LEASE_RENEW_AFTER_SECS: i64 = 3_600;
@@ -279,6 +278,35 @@ fn extract_frame_ops(rev: &Tid, frame: &[u8]) -> Option<(Vec<OpEntry>, bool)> {
     Some((entries, has_prev))
 }
 
+async fn collect_indexer_space_candidates(
+    svc: &KnotService,
+    caller_service: &ServiceDid,
+    now: UnixSeconds,
+    checks: Vec<(RepoDid, Vec<SpaceLease>, bool)>,
+    candidates: &mut BTreeMap<RepoDid, SpaceCandidate>,
+    max_version: &mut u64,
+) {
+    for (repo_did, leases, allowed) in checks {
+        let mut has_expired = false;
+        for lease in leases {
+            *max_version = (*max_version).max(lease.lease_version);
+            if lease.expires_at <= now {
+                has_expired = true;
+            } else if &lease.indexer == caller_service && allowed {
+                candidates.insert(
+                    repo_did.clone(),
+                    SpaceCandidate {
+                        expires_at: Some(lease.expires_at),
+                    },
+                );
+            }
+        }
+        if has_expired {
+            policy::prune_expired_leases_best_effort(svc, &repo_did, now).await;
+        }
+    }
+}
+
 /// Lists private spaces visible to `caller` (either as an authorized indexer
 /// with active leases + monotonic knot-wide `version`, or as a human member /
 /// collaborator / knot admin) (`org.tangled.space.listSpaces`).
@@ -339,45 +367,36 @@ pub async fn list_spaces(
         };
 
         let caller_ref = &caller_service;
-        let checks = futures::future::try_join_all(private_repos.iter().map(|repo| async move {
-            let (leases, allowed) = futures::try_join!(
-                async {
-                    svc.meta
-                        .list_leases(&repo.did)
-                        .await
-                        .map_err(WireError::from)
-                },
-                policy::is_indexer_allowed_on_repo_for_method(
-                    svc,
-                    &repo.did,
-                    caller_ref,
-                    Some(ListSpaces::NSID),
-                ),
-            )?;
+        let checks =
+            futures::future::try_join_all(private_repos.into_iter().map(|repo| async move {
+                let (leases, allowed) = futures::try_join!(
+                    async {
+                        svc.meta
+                            .list_leases(&repo.did)
+                            .await
+                            .map_err(WireError::from)
+                    },
+                    policy::is_indexer_allowed_on_repo_for_method(
+                        svc,
+                        &repo.did,
+                        caller_ref,
+                        Some(ListSpaces::NSID),
+                    ),
+                )?;
 
-            Ok::<_, WireError>((repo, leases, allowed))
-        }))
-        .await?;
+                Ok::<_, WireError>((repo.did, leases, allowed))
+            }))
+            .await?;
 
-        for (repo, leases, allowed) in checks {
-            let mut has_expired = false;
-            for lease in leases {
-                max_version = max_version.max(lease.lease_version);
-                if lease.expires_at <= now {
-                    has_expired = true;
-                } else if lease.indexer == caller_service && allowed {
-                    candidates.insert(
-                        repo.did.clone(),
-                        SpaceCandidate {
-                            expires_at: Some(lease.expires_at),
-                        },
-                    );
-                }
-            }
-            if has_expired {
-                policy::prune_expired_leases_best_effort(svc, &repo.did, now).await;
-            }
-        }
+        collect_indexer_space_candidates(
+            svc,
+            &caller_service,
+            now,
+            checks,
+            &mut candidates,
+            &mut max_version,
+        )
+        .await;
         true
     } else {
         // Single registry scan: determine whether caller is a listed indexer on
@@ -434,30 +453,20 @@ pub async fn list_spaces(
                         );
                     let leases = svc.meta.list_leases(&repo.did).await?;
 
-                    Ok::<_, WireError>((repo, leases, allowed))
+                    Ok::<_, WireError>((repo.did, leases, allowed))
                 },
             ))
             .await?;
 
-            for (repo, leases, allowed) in lease_checks {
-                let mut has_expired = false;
-                for lease in leases {
-                    max_version = max_version.max(lease.lease_version);
-                    if lease.expires_at <= now {
-                        has_expired = true;
-                    } else if lease.indexer == caller_service && allowed {
-                        candidates.insert(
-                            repo.did.clone(),
-                            SpaceCandidate {
-                                expires_at: Some(lease.expires_at),
-                            },
-                        );
-                    }
-                }
-                if has_expired {
-                    policy::prune_expired_leases_best_effort(svc, &repo.did, now).await;
-                }
-            }
+            collect_indexer_space_candidates(
+                svc,
+                &caller_service,
+                now,
+                lease_checks,
+                &mut candidates,
+                &mut max_version,
+            )
+            .await;
         } else {
             let member_checks =
                 futures::future::try_join_all(selected.into_iter().map(|(repo, ..)| async move {
@@ -534,58 +543,73 @@ pub async fn list_repo_ops(
     }
 
     let after = cursor.or(since);
-    // Fetch up to EXPORT_FRAME_WINDOW + 1 frames to detect window overflow.
-    let fetch_limit = (EXPORT_FRAME_WINDOW + 1) as u32;
-    let private_page = match svc
-        .meta
-        .list_private_ops(&repo.did, after, fetch_limit)
-        .await
-    {
-        Ok(page) => page,
-        Err(PortError::InvalidInput(msg))
-            if msg.contains("SinceTooOld") || msg.contains("since") =>
-        {
-            return Err(since_too_old_err());
-        }
-        Err(err) => return Err(WireError::from(err)),
-    };
-
-    if private_page.ops.len() > EXPORT_FRAME_WINDOW {
-        return Err(since_too_old_err());
-    }
 
     // If the earliest retained frame has a `prev` pointer and `after` is
     // strictly older than our earliest retained commit, the retention window
     // was truncated past `since`.
-    if let Some(since_tid) = after
-        && let Ok(earliest_page) = svc.meta.list_private_ops(&repo.did, None, 1).await
-        && let Some(earliest) = earliest_page.ops.first()
-        && *since_tid < earliest.rev
-        && extract_frame_ops(&earliest.rev, &earliest.frame).is_some_and(|(_, has_prev)| has_prev)
-    {
-        return Err(since_too_old_err());
+    if let Some(since_tid) = after {
+        let earliest_page = svc.meta.list_private_ops(&repo.did, None, 1).await?;
+        if let Some(earliest) = earliest_page.ops.first()
+            && *since_tid < earliest.rev
+            && extract_frame_ops(&earliest.rev, &earliest.frame)
+                .is_some_and(|(_, has_prev)| has_prev)
+        {
+            return Err(since_too_old_err());
+        }
     }
 
     let mut ops = Vec::new();
-    let mut next_cursor: Option<String> = None;
+    let mut page_after = after.copied();
+    let mut saw_private_frames = false;
 
-    if !private_page.ops.is_empty() {
-        let total_frames = private_page.ops.len();
-        for (idx, frame) in private_page.ops.into_iter().enumerate() {
+    loop {
+        let page_limit = limit.saturating_sub(ops.len()).max(1) as u32;
+        let page = match svc
+            .meta
+            .list_private_ops(&repo.did, page_after.as_ref(), page_limit)
+            .await
+        {
+            Ok(page) => page,
+            Err(PortError::InvalidInput(msg))
+                if msg.contains("SinceTooOld") || msg.contains("since") =>
+            {
+                return Err(since_too_old_err());
+            }
+            Err(err) => return Err(WireError::from(err)),
+        };
+
+        if page.ops.is_empty() {
+            break;
+        }
+        saw_private_frames = true;
+
+        let total_frames = page.ops.len();
+        let has_more_pages = page.next_cursor.is_some();
+        for (idx, frame) in page.ops.into_iter().enumerate() {
             if let Some((frame_ops, _)) = extract_frame_ops(&frame.rev, &frame.frame) {
                 ops.extend(frame_ops);
             }
             if ops.len() >= limit {
-                if idx + 1 < total_frames || private_page.next_cursor.is_some() {
-                    next_cursor = Some(frame.rev.as_str().to_owned());
-                }
-                break;
+                let next_cursor = if idx + 1 < total_frames || has_more_pages {
+                    Some(frame.rev.as_str().to_owned())
+                } else {
+                    None
+                };
+                return Ok(OpsPage {
+                    ops,
+                    cursor: next_cursor,
+                });
             }
         }
-        return Ok(OpsPage {
-            ops,
-            cursor: next_cursor,
-        });
+
+        match page.next_cursor {
+            Some(next) if page_after != Some(next) => page_after = Some(next),
+            _ => break,
+        }
+    }
+
+    if saw_private_frames {
+        return Ok(OpsPage { ops, cursor: None });
     }
 
     // Fallback for public repositories (whose commit frames go to the public
@@ -661,7 +685,7 @@ pub async fn refresh_lease(
     let mut newly_granted: Vec<(ServiceDid, u64)> = Vec::new();
 
     for (indexer, ttl_secs) in chosen {
-        let clamped_ttl = ttl_secs.clamp(MIN_LEASE_TTL_SECS, MAX_LEASE_TTL_SECS);
+        let clamped_ttl = ttl_secs.clamp(MIN_INDEXER_TTL_SECS, MAX_INDEXER_TTL_SECS);
         let active_existing = existing
             .iter()
             .find(|l| l.indexer == indexer && l.expires_at > now);
@@ -850,6 +874,82 @@ async fn enqueue_notify_retry_best_effort(svc: &KnotService, job: NotifyRetryJob
     }
 }
 
+async fn post_notify_xrpc_best_effort<E: XrpcEndpoint>(
+    svc: &KnotService,
+    client: &XrpcClient<'_>,
+    audience: &ServiceDid,
+    endpoint: &str,
+    repo_did: &RepoDid,
+    rev: Option<&str>,
+    body_json: String,
+) -> Option<HttpResponse> {
+    let target_url = client.endpoint_url::<E>(None);
+    match client
+        .post_json_raw::<E>(
+            Bytes::copy_from_slice(body_json.as_bytes()),
+            svc.knot_jwt_auth(audience.as_str()),
+        )
+        .await
+    {
+        Ok(resp) => Some(resp),
+        Err(err) => {
+            let retryable = match &err {
+                XrpcError::Http { status, .. } => {
+                    tracing::warn!(
+                        repo = %repo_did,
+                        audience = %audience,
+                        endpoint = %endpoint,
+                        lxm = E::NSID,
+                        status = status.as_u16(),
+                        "outbound notify webhook returned non-success status"
+                    );
+                    is_retryable_notify_status(*status)
+                }
+                XrpcError::Transport(port_err) => {
+                    tracing::warn!(
+                        repo = %repo_did,
+                        audience = %audience,
+                        endpoint = %endpoint,
+                        lxm = E::NSID,
+                        error = %port_err,
+                        "best-effort outbound notify webhook delivery failed"
+                    );
+                    !matches!(
+                        port_err,
+                        PortError::BlockedHost(_) | PortError::InvalidInput(_)
+                    )
+                }
+                _ => {
+                    tracing::warn!(
+                        repo = %repo_did,
+                        audience = %audience,
+                        endpoint = %endpoint,
+                        lxm = E::NSID,
+                        error = %err,
+                        "failed to sign outbound notify webhook request"
+                    );
+                    false
+                }
+            };
+            if retryable {
+                enqueue_notify_retry_best_effort(
+                    svc,
+                    NotifyRetryJob {
+                        audience: audience.clone(),
+                        url: target_url.as_str().to_owned(),
+                        lxm: E::NSID.to_owned(),
+                        body_json,
+                        repo_did: repo_did.clone(),
+                        rev: rev.map(str::to_owned),
+                    },
+                )
+                .await;
+            }
+            None
+        }
+    }
+}
+
 async fn deliver_notify_webhook_best_effort<E: XrpcEndpoint>(
     svc: &KnotService,
     indexer: &ServiceDid,
@@ -884,62 +984,17 @@ async fn deliver_notify_webhook_best_effort<E: XrpcEndpoint>(
             return;
         }
     };
-    let target_url = client.endpoint_url::<E>(None);
 
-    let retryable = match client
-        .post_json_raw::<E>(
-            Bytes::copy_from_slice(body_json.as_bytes()),
-            svc.knot_jwt_auth(indexer.as_str()),
-        )
-        .await
-    {
-        Ok(_) => false,
-        Err(XrpcError::Http { status, .. }) => {
-            tracing::warn!(
-                indexer = %indexer,
-                endpoint = %endpoint,
-                lxm = E::NSID,
-                status = status.as_u16(),
-                "private-space notify webhook returned non-success status"
-            );
-            is_retryable_notify_status(status)
-        }
-        Err(XrpcError::Transport(err)) => {
-            tracing::warn!(
-                indexer = %indexer,
-                endpoint = %endpoint,
-                lxm = E::NSID,
-                error = %err,
-                "best-effort private-space notify webhook delivery failed"
-            );
-            !matches!(err, PortError::BlockedHost(_) | PortError::InvalidInput(_))
-        }
-        Err(err) => {
-            tracing::warn!(
-                indexer = %indexer,
-                endpoint = %endpoint,
-                lxm = E::NSID,
-                error = %err,
-                "failed to sign private-space notify webhook request"
-            );
-            false
-        }
-    };
-
-    if retryable {
-        enqueue_notify_retry_best_effort(
-            svc,
-            NotifyRetryJob {
-                audience: indexer.clone(),
-                url: target_url.as_str().to_owned(),
-                lxm: E::NSID.to_owned(),
-                body_json: body_json.to_owned(),
-                repo_did: repo_did.clone(),
-                rev: rev.map(str::to_owned),
-            },
-        )
-        .await;
-    }
+    let _ = post_notify_xrpc_best_effort::<E>(
+        svc,
+        &client,
+        indexer,
+        endpoint,
+        repo_did,
+        rev,
+        body_json.to_owned(),
+    )
+    .await;
 }
 
 /// Snapshot of private-space lease and spindle state captured before
@@ -1006,7 +1061,6 @@ pub async fn notify_spindle_push_best_effort(
             return Vec::new();
         }
     };
-    let target_url = client.endpoint_url::<NotifyEvent>(None);
     let null = repo.object_format.null_oid();
     let mut progress_messages = Vec::new();
 
@@ -1070,86 +1124,38 @@ pub async fn notify_spindle_push_best_effort(
             continue;
         }
 
-        let retryable = match client
-            .post_json_raw::<NotifyEvent>(
-                Bytes::copy_from_slice(body_json.as_bytes()),
-                svc.knot_jwt_auth(spindle.as_str()),
-            )
-            .await
+        if let Some(resp) = post_notify_xrpc_best_effort::<NotifyEvent>(
+            svc,
+            &client,
+            &spindle,
+            &endpoint_str,
+            &repo.did,
+            None,
+            body_json,
+        )
+        .await
+            && !resp.body.iter().all(u8::is_ascii_whitespace)
         {
-            Ok(resp) => {
-                if !resp.body.iter().all(u8::is_ascii_whitespace) {
-                    match serde_json::from_slice::<NotifyEventOutput>(&resp.body) {
-                        Ok(out) => {
-                            if let Some(msg) = out.ci.and_then(|c| c.message) {
-                                let capped = cap_chars(&msg, MAX_SPINDLE_MESSAGE_CHARS);
-                                if !capped.trim().is_empty() {
-                                    for line in capped.lines() {
-                                        progress_messages.push(line.to_owned());
-                                    }
-                                }
+            match serde_json::from_slice::<NotifyEventOutput>(&resp.body) {
+                Ok(out) => {
+                    if let Some(msg) = out.ci.and_then(|c| c.message) {
+                        let capped = cap_chars(&msg, MAX_SPINDLE_MESSAGE_CHARS);
+                        if !capped.trim().is_empty() {
+                            for line in capped.lines() {
+                                progress_messages.push(line.to_owned());
                             }
-                        }
-                        Err(err) => {
-                            tracing::debug!(
-                                repo = %repo.did,
-                                spindle = %spindle,
-                                error = %err,
-                                "ignoring malformed JSON response from spindle notifyEvent"
-                            );
                         }
                     }
                 }
-                false
+                Err(err) => {
+                    tracing::debug!(
+                        repo = %repo.did,
+                        spindle = %spindle,
+                        error = %err,
+                        "ignoring malformed JSON response from spindle notifyEvent"
+                    );
+                }
             }
-            Err(XrpcError::Http { status, .. }) => {
-                tracing::warn!(
-                    repo = %repo.did,
-                    spindle = %spindle,
-                    endpoint = %endpoint_str,
-                    lxm = NotifyEvent::NSID,
-                    status = status.as_u16(),
-                    "spindle notifyEvent returned non-success status"
-                );
-                is_retryable_notify_status(status)
-            }
-            Err(XrpcError::Transport(err)) => {
-                tracing::warn!(
-                    repo = %repo.did,
-                    spindle = %spindle,
-                    endpoint = %endpoint_str,
-                    lxm = NotifyEvent::NSID,
-                    error = %err,
-                    "best-effort spindle notifyEvent delivery failed"
-                );
-                !matches!(err, PortError::BlockedHost(_) | PortError::InvalidInput(_))
-            }
-            Err(err) => {
-                tracing::warn!(
-                    repo = %repo.did,
-                    spindle = %spindle,
-                    endpoint = %endpoint_str,
-                    lxm = NotifyEvent::NSID,
-                    error = %err,
-                    "failed to sign spindle notifyEvent request"
-                );
-                false
-            }
-        };
-
-        if retryable {
-            enqueue_notify_retry_best_effort(
-                svc,
-                NotifyRetryJob {
-                    audience: spindle.clone(),
-                    url: target_url.as_str().to_owned(),
-                    lxm: NotifyEvent::NSID.to_owned(),
-                    body_json,
-                    repo_did: repo.did.clone(),
-                    rev: None,
-                },
-            )
-            .await;
         }
     }
 

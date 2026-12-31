@@ -161,26 +161,7 @@ pub struct KnotSettings {
 
 impl Default for KnotSettings {
     fn default() -> Self {
-        Self {
-            hostname: String::new(),
-            service_url: default_service_url(),
-            admins: Vec::new(),
-            plc_url: DEFAULT_PLC_DIRECTORY.to_owned(),
-            default_object_format: ObjectFormat::Sha1,
-            admission: AdmissionPolicy::Closed,
-            crawlers: Vec::new(),
-            contact_email: None,
-            privacy_policy_url: None,
-            terms_of_service_url: None,
-            trusted_indexers: Vec::new(),
-            storage_quota: StorageQuota::unlimited(),
-            pack_limits: PackLimits::native_default(),
-            read_budgets: ReadBudgets::default(),
-            compaction_policy: CompactionPolicy::default(),
-            compute_offload_threshold_bytes: DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES,
-            admin_secret: None,
-            ssh_gateway_secret: None,
-        }
+        RawKnotSettings::default().resolve(RuntimeProfile::Native)
     }
 }
 

@@ -1,6 +1,7 @@
 //! [`GitMetaReader`] and [`RepoMetaStore`] implementation for [`BridgePorts`]
 //! over `HostBridge::repo_rpc`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use bytes::Bytes;
@@ -12,6 +13,12 @@ use prusik_ports::{
     SignedAtCommit, SocialIndexEntry, SocialStanding, SpaceLease, StoredBlobMeta, StoredLfsObject,
     StoredRecord, portable_async_trait,
 };
+use prusik_sqlite::repo::rpc::{
+    ActorReq, AdmitJtiReq, BlobCidReq, CollectionReq, ExportCarReq, HistoricalRecordBlocksReq,
+    LfsOidsReq, ListBlobsReq, ListPrivateOpsReq, LookupObjectsReq, NowReq, PrefetchCommitGraphReq,
+    RecordKeyReq, RecordLfsObjectReq, RevReq, ScheduleCompactionReq, TipReq,
+};
+use prusik_sqlite::rpc_util::decode_b64;
 use prusik_types::{
     AccountDid, BlobCid, Oid, RecordCid, RecordCollection, RecordRkey, RepoDid, Sha256Digest,
     StorageUsage, Tid, UnixSeconds,
@@ -19,102 +26,6 @@ use prusik_types::{
 use serde::Serialize;
 
 use super::BridgePorts;
-use crate::dto::decode_b64;
-
-#[derive(Serialize)]
-struct LookupObjectsReq<'a> {
-    oids: &'a [Oid],
-    max_delta_depth: usize,
-}
-
-#[derive(Serialize)]
-struct PrefetchCommitGraphReq<'a> {
-    starts: &'a [Oid],
-    stop_at: &'a [Oid],
-    limit: usize,
-}
-
-#[derive(Serialize)]
-struct RecordKeyReq<'a> {
-    collection: &'a RecordCollection,
-    rkey: &'a RecordRkey,
-}
-
-#[derive(Serialize)]
-struct HistoricalRecordBlocksReq<'a> {
-    cids: &'a [RecordCid],
-}
-
-#[derive(Serialize)]
-struct ExportCarReq<'a> {
-    path_filter: Option<&'a str>,
-}
-
-#[derive(Serialize)]
-struct BlobCidReq {
-    cid: String,
-}
-
-#[derive(Serialize)]
-struct ListBlobsReq<'a> {
-    since: Option<&'a Tid>,
-    cursor: Option<&'a str>,
-    limit: u32,
-}
-
-#[derive(Serialize)]
-struct AdmitJtiReq<'a> {
-    issuer: &'a AccountDid,
-    jti: &'a str,
-    expires_micros: u64,
-}
-
-#[derive(Serialize)]
-struct ActorReq<'a> {
-    actor: &'a AccountDid,
-}
-
-#[derive(Serialize)]
-struct CollectionReq<'a> {
-    collection: &'a RecordCollection,
-}
-
-#[derive(Serialize)]
-struct ListPrivateOpsReq<'a> {
-    since: Option<&'a Tid>,
-    limit: u32,
-}
-
-#[derive(Serialize)]
-struct ScheduleCompactionReq {
-    delay_secs: u64,
-}
-
-#[derive(Serialize)]
-struct RevReq<'a> {
-    rev: &'a Tid,
-}
-
-#[derive(Serialize)]
-struct NowReq {
-    now: UnixSeconds,
-}
-
-#[derive(Serialize)]
-struct RecordLfsObjectReq<'a> {
-    oid: &'a Sha256Digest,
-    size: u64,
-}
-
-#[derive(Serialize)]
-struct LfsOidsReq<'a> {
-    oids: &'a [Sha256Digest],
-}
-
-#[derive(Serialize)]
-struct TipReq {
-    tip: Oid,
-}
 
 #[derive(Serialize)]
 struct StageGitSnapshotReq<'a> {
@@ -138,7 +49,7 @@ impl GitMetaReader for BridgePorts {
             repo,
             "lookupObjects",
             &LookupObjectsReq {
-                oids,
+                oids: Cow::Borrowed(oids),
                 max_delta_depth,
             },
         )
@@ -164,8 +75,8 @@ impl GitMetaReader for BridgePorts {
             repo,
             "prefetchCommitGraph",
             &PrefetchCommitGraphReq {
-                starts,
-                stop_at,
+                starts: Cow::Borrowed(starts),
+                stop_at: Cow::Borrowed(stop_at),
                 limit,
             },
         )
@@ -218,8 +129,15 @@ impl RepoMetaStore for BridgePorts {
         collection: &RecordCollection,
         rkey: &RecordRkey,
     ) -> Result<Option<StoredRecord>, PortError> {
-        self.call_repo(repo, "getRecord", &RecordKeyReq { collection, rkey })
-            .await
+        self.call_repo(
+            repo,
+            "getRecord",
+            &RecordKeyReq {
+                collection: Cow::Borrowed(collection),
+                rkey: Cow::Borrowed(rkey),
+            },
+        )
+        .await
     }
 
     async fn list_records(
@@ -254,7 +172,9 @@ impl RepoMetaStore for BridgePorts {
         self.call_repo(
             repo,
             "historicalRecordBlocks",
-            &HistoricalRecordBlocksReq { cids },
+            &HistoricalRecordBlocksReq {
+                cids: Cow::Borrowed(cids),
+            },
         )
         .await
     }
@@ -273,10 +193,23 @@ impl RepoMetaStore for BridgePorts {
         path_filter: Option<&str>,
     ) -> Result<Option<Bytes>, PortError> {
         let b64: Option<String> = self
-            .call_repo(repo, "exportCar", &ExportCarReq { path_filter })
+            .call_repo(
+                repo,
+                "exportCar",
+                &ExportCarReq {
+                    path_filter: path_filter.map(Cow::Borrowed),
+                },
+            )
             .await?;
 
-        b64.as_deref().map(decode_b64).transpose()
+        b64.as_deref()
+            .map(|raw| {
+                decode_b64(raw).map_err(|err| match err {
+                    PortError::InvalidInput(msg) => PortError::Corrupt(msg),
+                    other => other,
+                })
+            })
+            .transpose()
     }
 
     async fn register_blob(&self, repo: &RepoDid, blob: StoredBlobMeta) -> Result<(), PortError> {
@@ -288,14 +221,8 @@ impl RepoMetaStore for BridgePorts {
         repo: &RepoDid,
         cid: BlobCid,
     ) -> Result<Option<StoredBlobMeta>, PortError> {
-        self.call_repo(
-            repo,
-            "getBlobMeta",
-            &BlobCidReq {
-                cid: cid.to_string(),
-            },
-        )
-        .await
+        self.call_repo(repo, "getBlobMeta", &BlobCidReq { cid })
+            .await
     }
 
     async fn list_blobs(
@@ -309,8 +236,8 @@ impl RepoMetaStore for BridgePorts {
             repo,
             "listBlobs",
             &ListBlobsReq {
-                since,
-                cursor,
+                since: since.copied(),
+                cursor: cursor.map(Cow::Borrowed),
                 limit,
             },
         )
@@ -328,8 +255,8 @@ impl RepoMetaStore for BridgePorts {
             repo,
             "admitJti",
             &AdmitJtiReq {
-                issuer,
-                jti,
+                issuer: Cow::Borrowed(issuer),
+                jti: Cow::Borrowed(jti),
                 expires_micros,
             },
         )
@@ -341,8 +268,14 @@ impl RepoMetaStore for BridgePorts {
         repo: &RepoDid,
         actor: &AccountDid,
     ) -> Result<SocialStanding, PortError> {
-        self.call_repo(repo, "socialStanding", &ActorReq { actor })
-            .await
+        self.call_repo(
+            repo,
+            "socialStanding",
+            &ActorReq {
+                actor: Cow::Borrowed(actor),
+            },
+        )
+        .await
     }
 
     async fn get_social_entry(
@@ -351,8 +284,15 @@ impl RepoMetaStore for BridgePorts {
         collection: &RecordCollection,
         rkey: &RecordRkey,
     ) -> Result<Option<SocialIndexEntry>, PortError> {
-        self.call_repo(repo, "getSocialEntry", &RecordKeyReq { collection, rkey })
-            .await
+        self.call_repo(
+            repo,
+            "getSocialEntry",
+            &RecordKeyReq {
+                collection: Cow::Borrowed(collection),
+                rkey: Cow::Borrowed(rkey),
+            },
+        )
+        .await
     }
 
     async fn list_social_entries(
@@ -360,8 +300,14 @@ impl RepoMetaStore for BridgePorts {
         repo: &RepoDid,
         collection: &RecordCollection,
     ) -> Result<Vec<SocialIndexEntry>, PortError> {
-        self.call_repo(repo, "listSocialEntries", &CollectionReq { collection })
-            .await
+        self.call_repo(
+            repo,
+            "listSocialEntries",
+            &CollectionReq {
+                collection: Cow::Borrowed(collection),
+            },
+        )
+        .await
     }
 
     async fn max_numeric_social_rkey(
@@ -369,8 +315,14 @@ impl RepoMetaStore for BridgePorts {
         repo: &RepoDid,
         collection: &RecordCollection,
     ) -> Result<u32, PortError> {
-        self.call_repo(repo, "maxNumericSocialRkey", &CollectionReq { collection })
-            .await
+        self.call_repo(
+            repo,
+            "maxNumericSocialRkey",
+            &CollectionReq {
+                collection: Cow::Borrowed(collection),
+            },
+        )
+        .await
     }
 
     async fn list_private_ops(
@@ -379,8 +331,15 @@ impl RepoMetaStore for BridgePorts {
         since: Option<&Tid>,
         limit: u32,
     ) -> Result<PrivateOpsPage, PortError> {
-        self.call_repo(repo, "listPrivateOps", &ListPrivateOpsReq { since, limit })
-            .await
+        self.call_repo(
+            repo,
+            "listPrivateOps",
+            &ListPrivateOpsReq {
+                since: since.copied(),
+                limit,
+            },
+        )
+        .await
     }
 
     async fn schedule_compaction(&self, repo: &RepoDid, delay_secs: u64) -> Result<(), PortError> {
@@ -393,7 +352,7 @@ impl RepoMetaStore for BridgePorts {
     }
 
     async fn mark_outbox_delivered(&self, repo: &RepoDid, rev: &Tid) -> Result<(), PortError> {
-        self.call_repo(repo, "markOutboxDelivered", &RevReq { rev })
+        self.call_repo(repo, "markOutboxDelivered", &RevReq { rev: *rev })
             .await
     }
 
@@ -452,8 +411,12 @@ impl RepoMetaStore for BridgePorts {
         oid: &Sha256Digest,
         size: u64,
     ) -> Result<(), PortError> {
-        self.call_repo(repo, "recordLfsObject", &RecordLfsObjectReq { oid, size })
-            .await
+        self.call_repo(
+            repo,
+            "recordLfsObject",
+            &RecordLfsObjectReq { oid: *oid, size },
+        )
+        .await
     }
 
     async fn lookup_lfs_objects(
@@ -461,8 +424,14 @@ impl RepoMetaStore for BridgePorts {
         repo: &RepoDid,
         oids: &[Sha256Digest],
     ) -> Result<HashMap<Sha256Digest, u64>, PortError> {
-        self.call_repo(repo, "lookupLfsObjects", &LfsOidsReq { oids })
-            .await
+        self.call_repo(
+            repo,
+            "lookupLfsObjects",
+            &LfsOidsReq {
+                oids: Cow::Borrowed(oids),
+            },
+        )
+        .await
     }
 
     async fn list_lfs_objects(&self, repo: &RepoDid) -> Result<Vec<StoredLfsObject>, PortError> {
@@ -474,8 +443,14 @@ impl RepoMetaStore for BridgePorts {
         repo: &RepoDid,
         oids: &[Sha256Digest],
     ) -> Result<u64, PortError> {
-        self.call_repo(repo, "deleteLfsObjects", &LfsOidsReq { oids })
-            .await
+        self.call_repo(
+            repo,
+            "deleteLfsObjects",
+            &LfsOidsReq {
+                oids: Cow::Borrowed(oids),
+            },
+        )
+        .await
     }
 
     async fn stage_git_snapshot(

@@ -292,16 +292,23 @@ pub fn format_receive_pack_report(
     }
     pkt::write_flush(&mut report);
 
-    if !caps.uses_sideband() {
-        return report;
-    }
+    let max_chunk = match caps.side_band {
+        SideBandMode::None => return report,
+        SideBandMode::Standard => pkt::MAX_STANDARD_SIDEBAND_DATA,
+        SideBandMode::Large64k => pkt::MAX_SIDEBAND_DATA,
+    };
 
     let mut muxed = Vec::new();
-    pkt::write_band_chunks(&mut muxed, SidebandChannel::Data, &report);
+    pkt::write_band_chunks_capped(&mut muxed, SidebandChannel::Data, &report, max_chunk);
     if !caps.quiet {
         for msg in progress_messages {
             let line = format!("{}\n", sanitize_report_text(msg));
-            pkt::write_band_chunks(&mut muxed, SidebandChannel::Progress, line.as_bytes());
+            pkt::write_band_chunks_capped(
+                &mut muxed,
+                SidebandChannel::Progress,
+                line.as_bytes(),
+                max_chunk,
+            );
         }
     }
     pkt::write_flush(&mut muxed);

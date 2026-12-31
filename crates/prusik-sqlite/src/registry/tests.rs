@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use prusik_ports::{
     BlockRecord, HostedRepo, InviteCodeRecord, KeyReservation, MemberRecord, NotifyRegistration,
     PortError, RepoListPage, RepoPatch,
@@ -5,8 +7,9 @@ use prusik_ports::{
 use prusik_types::{AccountDid, RepoDid, RepoName, RepoRkey, ServiceDid, UnixSeconds, Visibility};
 use serde_json::json;
 
-use super::rpc::dispatch_registry_rpc;
+use super::rpc::{CurrentLeaseVersionReq, DidReq, UpdateRepoStorageReq, dispatch_registry_rpc};
 use crate::registry;
+use crate::session::MAX_PORTABLE_SQL_INT;
 use crate::test_support::{RusqliteSession, decode_err, decode_ok, sample_repo};
 
 const NOW_SECS: i64 = 1_700_000_000;
@@ -72,7 +75,7 @@ fn registry_repo_crud_tombstones_unregister_unique_and_pagination() {
     ));
 
     // getRepo & getRepoByName (exact rkey > case-insensitive rkey > exact name)
-    let got: Option<HostedRepo> = decode_ok(&call(&session, "getRepo", &json!({ "did": r1.did })));
+    let got: Option<HostedRepo> = decode_ok(&call(&session, "getRepo", &DidReq { did: &r1.did }));
     assert_eq!(got, Some(r1.clone()));
 
     let by_ci_rkey: Option<HostedRepo> = decode_ok(&call(
@@ -128,7 +131,10 @@ fn registry_repo_crud_tombstones_unregister_unique_and_pagination() {
     decode_ok::<()>(&call(
         &session,
         "updateRepoStorageBytes",
-        &json!({ "repo_did": r1.did, "total_bytes": 1000 }),
+        &UpdateRepoStorageReq {
+            repo_did: Cow::Borrowed(&r1.did),
+            total_bytes: 1000,
+        },
     ));
     decode_ok::<()>(&call(
         &session,
@@ -396,12 +402,16 @@ fn registry_governance_invites_reservations_notify_jti_and_lease_version() {
         &json!({ "issuer": admin, "jti": "knot-jti-1", "expires_micros": NOW_MICROS + 1000 }),
     )));
 
-    // Lease version counter: init, raise floor, advance monotonically.
+    // Lease version counter: init, raise floor, advance monotonically, and
+    // clamp huge u64 floors to MAX_PORTABLE_SQL_INT.
     assert_eq!(
         decode_ok::<u64>(&call(
             &session,
             "currentLeaseVersion",
-            &json!({ "min_floor": 1, "initial_floor": 5 }),
+            &CurrentLeaseVersionReq {
+                min_floor: 1,
+                initial_floor: 5,
+            },
         )),
         5
     );
@@ -409,7 +419,10 @@ fn registry_governance_invites_reservations_notify_jti_and_lease_version() {
         decode_ok::<u64>(&call(
             &session,
             "currentLeaseVersion",
-            &json!({ "min_floor": 8, "initial_floor": 1 }),
+            &CurrentLeaseVersionReq {
+                min_floor: 8,
+                initial_floor: 1,
+            },
         )),
         8
     );
@@ -428,6 +441,17 @@ fn registry_governance_invites_reservations_notify_jti_and_lease_version() {
             &json!({ "min_version": 20 }),
         )),
         20
+    );
+    assert_eq!(
+        decode_ok::<u64>(&call(
+            &session,
+            "currentLeaseVersion",
+            &CurrentLeaseVersionReq {
+                min_floor: u64::MAX,
+                initial_floor: u64::MAX,
+            },
+        )),
+        MAX_PORTABLE_SQL_INT as u64
     );
 
     // Unknown method returns Unsupported.

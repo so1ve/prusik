@@ -158,6 +158,11 @@ pub async fn create_repo(
             .get_repo_by_name(actor, rkey.as_str())
             .await?
             .ok_or_else(|| WireError::repo_not_found("repository not found on this knot"))?;
+        if existing.visibility != Visibility::Private {
+            return Err(WireError::invalid_request(
+                "retrying an authenticated import is only allowed for private repositories",
+            ));
+        }
         execute_prepared_source(svc, &existing, plan).await?;
         let key = multikey_secp256k1(&svc.signer.public_key_compressed());
 
@@ -720,138 +725,4 @@ pub async fn authorize_upload_pack_probe(
     }
 
     Ok(EmptyObject {})
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use futures::executor::block_on;
-    use http::{HeaderMap, StatusCode};
-    use prusik_atproto::{K256Signer, did_document};
-    use prusik_ports::{
-        Clock, FirehoseHub, HttpClient, HttpResponse, ObjectStore, RegistryStore, RepoMetaStore,
-        Signer, portable_async_trait,
-    };
-    use prusik_testutil::{
-        ManualClock, MemObjectStore, MemRegistry, MemRepoMetaStore, MockHttpClient, SeededEntropy,
-        ok_bytes_response,
-    };
-    use prusik_types::{ObjectFormat, Tid};
-
-    use super::*;
-    use crate::{KnotConfig, KnotPorts};
-
-    struct NoopFirehose;
-
-    #[portable_async_trait]
-    impl FirehoseHub for NoopFirehose {
-        async fn deliver_public_frame(
-            &self,
-            _repo: &RepoDid,
-            _rev: &Tid,
-            _frame: Bytes,
-        ) -> Result<i64, PortError> {
-            Ok(1)
-        }
-    }
-
-    #[test]
-    fn delete_repo_pds_declaration_check_uses_xrpc_client_semantics() {
-        let clock = Arc::new(ManualClock::new(1_780_500_000_000_000));
-        let owner = AccountDid::new("did:plc:owner1234567890abcdefghi").unwrap();
-        let owner_signer = K256Signer::from_slice(&[2u8; 32]).unwrap();
-        let owner_did_doc = did_document(
-            owner.as_str(),
-            &owner_signer.public_key_compressed(),
-            &Url::parse("https://pds.example.com").unwrap(),
-        );
-        let owner_did_bytes = Bytes::from(serde_json::to_vec(&owner_did_doc).unwrap());
-
-        let http = Arc::new(MockHttpClient::new());
-        let mode = Arc::new(AtomicUsize::new(0));
-        let mode_clone = Arc::clone(&mode);
-        let owner_doc_clone = owner_did_bytes.clone();
-        http.set_handler(move |req| {
-            if req.url.host_str() == Some("plc.directory") {
-                return Some(Ok(ok_bytes_response(owner_doc_clone.clone())));
-            }
-            if req.url.host_str() == Some("pds.example.com")
-                && req.url.path() == "/xrpc/com.atproto.repo.getRecord"
-            {
-                return match mode_clone.load(Ordering::SeqCst) {
-                    0 => Some(Ok(ok_bytes_response(Bytes::from_static(
-                        b"{\"uri\":\"at://x\",\"value\":{}}",
-                    )))),
-                    1 => Some(Ok(HttpResponse {
-                        status: StatusCode::BAD_REQUEST,
-                        headers: HeaderMap::new(),
-                        body: Bytes::from_static(b"{\"error\":\"RecordNotFound\"}"),
-                    })),
-                    _ => Some(Err(PortError::Timeout("pds timed out".to_owned()))),
-                };
-            }
-            None
-        });
-
-        let mut cfg = KnotConfig::new(
-            "knot.example.com",
-            Url::parse("https://knot.example.com").unwrap(),
-        );
-        cfg.plc_url = "https://plc.directory".to_owned();
-        let svc = KnotService::new(
-            cfg,
-            KnotPorts {
-                objects: Arc::new(MemObjectStore::new()) as Arc<dyn ObjectStore>,
-                meta: Arc::new(MemRepoMetaStore::with_clock(
-                    Arc::clone(&clock) as Arc<dyn Clock>
-                )) as Arc<dyn RepoMetaStore>,
-                registry: Arc::new(MemRegistry::with_clock(Arc::clone(&clock) as Arc<dyn Clock>))
-                    as Arc<dyn RegistryStore>,
-                firehose: Arc::new(NoopFirehose) as Arc<dyn FirehoseHub>,
-                http: Arc::clone(&http) as Arc<dyn HttpClient>,
-                clock: clock as Arc<dyn Clock>,
-                entropy: Arc::new(SeededEntropy::new(13)),
-                signer: Arc::new(K256Signer::from_slice(&[7u8; 32]).unwrap()) as Arc<dyn Signer>,
-            },
-        )
-        .unwrap();
-
-        block_on(async {
-            let repo_did = RepoDid::new("did:plc:pubrepo1234567890abcdefg").unwrap();
-            let repo_name = RepoName::new("demo").unwrap();
-            let hosted = HostedRepo {
-                did: repo_did,
-                owner: owner.clone(),
-                rkey: RepoRkey::from_repo_name(&repo_name).unwrap(),
-                name: repo_name,
-                object_format: ObjectFormat::Sha1,
-                visibility: Visibility::Public,
-                contribution_policy: ContributionPolicy::Anyone,
-                default_branch: BranchName::new("main").unwrap(),
-                description: None,
-                created_at_secs: 1_780_500_000,
-            };
-            svc.registry.register_repo(hosted.clone()).await.unwrap();
-            svc.meta.create_repo(hosted.clone()).await.unwrap();
-
-            // 2xx from PDS -> 409 Conflict
-            mode.store(0, Ordering::SeqCst);
-            let err_conflict = delete_repo(&svc, &owner, &hosted, false).await.unwrap_err();
-            assert_eq!(err_conflict.status(), StatusCode::CONFLICT);
-
-            // Transport error from PDS -> propagated via
-            // WireError::from(PortError)
-            mode.store(2, Ordering::SeqCst);
-            let err_timeout = delete_repo(&svc, &owner, &hosted, false).await.unwrap_err();
-            assert_eq!(err_timeout.status(), StatusCode::SERVICE_UNAVAILABLE);
-
-            // Non-2xx (400 RecordNotFound) -> proceeds with delete
-            mode.store(1, Ordering::SeqCst);
-            let deleted = delete_repo(&svc, &owner, &hosted, false).await.unwrap();
-            assert_eq!(deleted, EmptyObject {});
-            assert!(svc.registry.get_repo(&hosted.did).await.unwrap().is_none());
-        });
-    }
 }

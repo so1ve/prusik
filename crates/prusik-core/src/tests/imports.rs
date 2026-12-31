@@ -1,16 +1,11 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use bytes::Bytes;
 use futures::executor::block_on;
-use http::{HeaderMap, StatusCode};
-use prusik_git::{
-    CompactionPolicy, DEFAULT_INLINE_PACK_THRESHOLD_BYTES, should_compact, write_flush, write_str,
-};
+use http::StatusCode;
+use prusik_git::{CompactionPolicy, DEFAULT_INLINE_PACK_THRESHOLD_BYTES, should_compact};
 use prusik_ports::{
-    Clock, CompactionRequest, ComputeOffload, GitMetaReader, HttpClient, HttpResponse,
-    LocalForkRequest, ObjectStore, OffloadedCompactionResult, PackIndex, PortError, PushPack,
-    RegistryStore, RemoteSyncRequest, RemoteSyncSummary, RepoMetaStore, portable_async_trait,
+    Clock, GitMetaReader, ObjectStore, PackIndex, PushPack, RegistryStore, RepoMetaStore,
 };
 use prusik_reads::ReadBudgets;
 use prusik_types::{ObjectFormat, ObjectKind, Oid, PackLimits, RepoDid, StorageQuota};
@@ -18,71 +13,6 @@ use serde_json::json;
 
 use super::harness::*;
 use crate::CoreRequest;
-use crate::domain::compute::{self, ComputeContext};
-
-fn install_mock_git_v2_remote(
-    http: &MockHttp,
-    host: &'static str,
-    format: ObjectFormat,
-    commit_oid: Oid,
-    pack: Bytes,
-    fail_flag: Arc<AtomicBool>,
-) {
-    let format_str = match format {
-        ObjectFormat::Sha1 => "sha1",
-        ObjectFormat::Sha256 => "sha256",
-    };
-    http.set_handler(move |req| {
-        if req.url.host_str() != Some(host) {
-            return None;
-        }
-        if fail_flag.load(Ordering::SeqCst) {
-            return Some(Ok(HttpResponse {
-                status: StatusCode::BAD_GATEWAY,
-                headers: HeaderMap::new(),
-                body: Bytes::from_static(b"upstream down"),
-            }));
-        }
-        if req.url.path().ends_with("/info/refs") {
-            let mut body = Vec::new();
-            write_str(&mut body, "# service=git-upload-pack\n").unwrap();
-            write_flush(&mut body);
-            write_str(&mut body, "version 2\n").unwrap();
-            write_str(&mut body, "ls-refs=unborn\n").unwrap();
-            write_str(&mut body, "fetch=shallow\n").unwrap();
-            write_str(&mut body, &format!("object-format={format_str}\n")).unwrap();
-            write_flush(&mut body);
-            return Some(Ok(HttpResponse {
-                status: StatusCode::OK,
-                headers: HeaderMap::new(),
-                body: Bytes::from(body),
-            }));
-        }
-        if req.url.path().ends_with("/git-upload-pack") {
-            let req_str = String::from_utf8_lossy(req.body.as_ref().unwrap());
-            let mut body = Vec::new();
-            if req_str.contains("command=ls-refs") {
-                write_str(
-                    &mut body,
-                    &format!("{commit_oid} HEAD symref-target:refs/heads/main\n"),
-                )
-                .unwrap();
-                write_str(&mut body, &format!("{commit_oid} refs/heads/main\n")).unwrap();
-                write_flush(&mut body);
-            } else {
-                write_str(&mut body, "packfile\n").unwrap();
-                prusik_git::write_band_chunks(&mut body, prusik_git::SidebandChannel::Data, &pack);
-                write_flush(&mut body);
-            }
-            return Some(Ok(HttpResponse {
-                status: StatusCode::OK,
-                headers: HeaderMap::new(),
-                body: Bytes::from(body),
-            }));
-        }
-        None
-    });
-}
 
 #[test]
 fn local_fork_external_import_retry_and_import_status() {
@@ -228,7 +158,7 @@ fn local_fork_external_import_retry_and_import_status() {
             ObjectFormat::Sha1,
             commit_oid,
             pack,
-            Arc::clone(&fail_remote),
+            Some(Arc::clone(&fail_remote)),
         );
 
         let imp1 = h
@@ -323,7 +253,7 @@ fn sha256_external_import_local_fork_and_format_mismatch() {
             ObjectFormat::Sha256,
             c2_sha256,
             pack_sha256,
-            Arc::clone(&fail_remote),
+            Some(Arc::clone(&fail_remote)),
         );
 
         let imp256 = h
@@ -468,65 +398,6 @@ fn sha256_external_import_local_fork_and_format_mismatch() {
     });
 }
 
-struct StatelessComputeOffload {
-    objects: Arc<MemObjects>,
-    http: Arc<MockHttp>,
-    clock: Arc<ManualClock>,
-    remote_sync_calls: AtomicUsize,
-    local_fork_calls: AtomicUsize,
-}
-
-impl StatelessComputeOffload {
-    fn new(objects: Arc<MemObjects>, http: Arc<MockHttp>, clock: Arc<ManualClock>) -> Arc<Self> {
-        Arc::new(Self {
-            objects,
-            http,
-            clock,
-            remote_sync_calls: AtomicUsize::new(0),
-            local_fork_calls: AtomicUsize::new(0),
-        })
-    }
-
-    fn context(&self) -> ComputeContext {
-        ComputeContext {
-            objects: Arc::clone(&self.objects) as Arc<dyn ObjectStore>,
-            http: Arc::clone(&self.http) as Arc<dyn HttpClient>,
-            clock: Arc::clone(&self.clock) as Arc<dyn Clock>,
-            entropy: Arc::new(SeededEntropy::new(41)),
-            pack_limits: PackLimits::native_default(),
-        }
-    }
-}
-
-#[portable_async_trait]
-impl ComputeOffload for StatelessComputeOffload {
-    async fn run_compaction(
-        &self,
-        req: CompactionRequest,
-    ) -> Result<OffloadedCompactionResult, PortError> {
-        compute::execute_compact(&self.context(), req)
-            .await
-            .map_err(|e| PortError::Internal(e.to_string()))
-    }
-
-    async fn run_remote_sync(
-        &self,
-        req: RemoteSyncRequest,
-    ) -> Result<RemoteSyncSummary, PortError> {
-        self.remote_sync_calls.fetch_add(1, Ordering::SeqCst);
-        compute::execute_remote_sync(&self.context(), req)
-            .await
-            .map_err(|e| PortError::Internal(e.to_string()))
-    }
-
-    async fn run_local_fork(&self, req: LocalForkRequest) -> Result<RemoteSyncSummary, PortError> {
-        self.local_fork_calls.fetch_add(1, Ordering::SeqCst);
-        compute::execute_local_fork(&self.context(), req)
-            .await
-            .map_err(|e| PortError::Internal(e.to_string()))
-    }
-}
-
 #[test]
 fn wasm_profile_with_compute_offload_discovers_sha256_and_uses_worker_limits() {
     block_on(async {
@@ -548,10 +419,10 @@ fn wasm_profile_with_compute_offload_discovers_sha256_and_uses_worker_limits() {
             ObjectFormat::Sha256,
             c2_sha256,
             pack_sha256.clone(),
-            Arc::clone(&fail_flag),
+            Some(Arc::clone(&fail_flag)),
         );
 
-        let offload = StatelessComputeOffload::new(
+        let offload = LocalComputeOffload::new(
             Arc::clone(&objects),
             Arc::clone(&worker_http),
             Arc::clone(&clock),
@@ -585,7 +456,7 @@ fn wasm_profile_with_compute_offload_discovers_sha256_and_uses_worker_limits() {
             ObjectFormat::Sha256,
             c2_sha256,
             pack_sha256,
-            fail_flag,
+            Some(fail_flag),
         );
 
         let knot_id = h.service.knot_id.as_str().to_owned();
@@ -658,7 +529,7 @@ fn local_fork_offloads_when_exceeding_budget_and_stays_inline_when_small() {
         let reg_small = Arc::new(MemRegistry::with_clock(
             Arc::clone(&clock_small) as Arc<dyn Clock>
         ));
-        let offload_small = StatelessComputeOffload::new(
+        let offload_small = LocalComputeOffload::new(
             Arc::clone(&objs_small),
             Arc::new(MockHttp::new()),
             Arc::clone(&clock_small),
@@ -724,7 +595,7 @@ fn local_fork_offloads_when_exceeding_budget_and_stays_inline_when_small() {
         let reg_big = Arc::new(MemRegistry::with_clock(
             Arc::clone(&clock_big) as Arc<dyn Clock>
         ));
-        let offload_big = StatelessComputeOffload::new(
+        let offload_big = LocalComputeOffload::new(
             Arc::clone(&objs_big),
             Arc::new(MockHttp::new()),
             Arc::clone(&clock_big),
@@ -810,7 +681,7 @@ fn local_fork_offloads_when_exceeding_budget_and_stays_inline_when_small() {
         let reg_q = Arc::new(MemRegistry::with_clock(
             Arc::clone(&clock_q) as Arc<dyn Clock>
         ));
-        let offload_q = StatelessComputeOffload::new(
+        let offload_q = LocalComputeOffload::new(
             Arc::clone(&objs_q),
             Arc::new(MockHttp::new()),
             Arc::clone(&clock_q),
@@ -968,7 +839,7 @@ fn initial_import_and_fork_install_l1_pack_so_tiny_followup_push_does_not_trigge
             ObjectFormat::Sha1,
             c1,
             big_pack,
-            fail_flag,
+            Some(fail_flag),
         );
 
         // 1. Remote external import creates a single level-1 clean pack.
@@ -1068,5 +939,49 @@ fn initial_import_and_fork_install_l1_pack_so_tiny_followup_push_does_not_trigge
                 .unwrap(),
             0
         );
+    });
+}
+
+#[test]
+fn retry_import_rejects_existing_public_repo_with_authenticated_source() {
+    block_on(async {
+        let h = Harness::new();
+        let knot_id = h.service.knot_id.as_str().to_owned();
+
+        let (_, c2, pack) = build_two_commit_pack(ObjectFormat::Sha1);
+        install_mock_git_v2_remote(
+            &h.http,
+            "secret.retry.example",
+            ObjectFormat::Sha1,
+            c2,
+            pack,
+            None,
+        );
+
+        let pub_did_str = h.create_repo("pub-retry-target", false, "prt-cr").await;
+        let pub_did = RepoDid::new(&pub_did_str).unwrap();
+
+        let resp = h
+            .post_xrpc_authed(
+                "org.tangled.repo.createRepo",
+                &json!({
+                    "name": "pub-retry-target",
+                    "private": true,
+                    "retryImport": true,
+                    "source": {
+                        "$type": "org.tangled.repo.defs#sourceExternal",
+                        "uri": "https://user:secret-token@secret.retry.example/org/private.git",
+                    }
+                }),
+                &h.alice_signer,
+                &h.alice,
+                &knot_id,
+                "prt-retry",
+            )
+            .await;
+        assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+        assert_eq!(json_body(&resp)["error"], "InvalidRequest");
+        assert!(h.meta.list_refs(&pub_did).await.unwrap().refs.is_empty());
+        assert!(h.meta.list_pack_headers(&pub_did).await.unwrap().is_empty());
     });
 }

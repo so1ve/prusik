@@ -98,7 +98,7 @@ fn extract_external_credentials(uri: &Url) -> CoreResult<(Url, RemoteSyncAuth)> 
     Ok((clean, RemoteSyncAuth::Basic { username, password }))
 }
 
-fn active_pack_meta(
+fn imported_l1_pack_meta(
     svc: &KnotService,
     pack_id: String,
     byte_size: u64,
@@ -503,7 +503,7 @@ async fn apply_offloaded_sync_summary(
             .filter(|(name, _)| name.is_head() || name.is_tag())
             .collect();
         let imported_pack = summary.pack.map(|p| PushPack {
-            meta: active_pack_meta(svc, p.pack_id, p.byte_size, p.object_count, None),
+            meta: imported_l1_pack_meta(svc, p.pack_id, p.byte_size, p.object_count, None),
             index: p.index,
         });
         commit_imported_state(
@@ -618,7 +618,8 @@ async fn install_imported_pack_and_refs(
             .await?;
         (None, Some(key))
     };
-    let pack_meta = active_pack_meta(svc, pack_id, byte_size, ingested.object_count, inline_bytes);
+    let pack_meta =
+        imported_l1_pack_meta(svc, pack_id, byte_size, ingested.object_count, inline_bytes);
 
     let res = commit_imported_state(
         svc,

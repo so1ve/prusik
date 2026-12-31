@@ -26,8 +26,8 @@ use prusik_ports::{
     CompactionSummary, CompactionSwapTx, Entropy, GitMetaReader, HttpClient, ObjectStore,
     PackLocation, PackMeta, PackState, PortError, PutOptions, RefSnapshot, RefUpdate,
     RejectedRefCommand, RemoteSyncAuth, RepoGitSnapshot, RepoMetaStore,
-    decode_git_snapshot_ndjson_gz, paginate_commits, portable_async_trait, staged_snapshot_key,
-    walk_commit_graph_from_tip,
+    decode_git_snapshot_ndjson_gz, paginate_commits, portable_async_trait, refs_snapshot_digest,
+    staged_snapshot_key, walk_commit_graph_from_tip,
 };
 use prusik_types::{
     BranchName, ObjectFormat, Oid, PackLimits, RefName, RefTransition, RepoDid, Tid, UnixSeconds,
@@ -46,38 +46,41 @@ use crate::http_types::CoreResult;
 /// object storage with zero local SQLite state.
 pub struct SnapshotGitMetaReader {
     repo_did: RepoDid,
-    snapshot: RepoGitSnapshot,
     default_branch: BranchName,
+    refs: BTreeMap<RefName, Oid>,
+    packs: Vec<PackMeta>,
     objects: HashMap<Oid, PackLocation>,
     commits: HashMap<Oid, CommitRow>,
 }
 
 impl SnapshotGitMetaReader {
     pub fn new(repo_did: RepoDid, snapshot: RepoGitSnapshot) -> Self {
-        let default_branch = snapshot
-            .default_branch
-            .clone()
-            .unwrap_or_else(|| BranchName::new("main").unwrap());
-        let mut objects = HashMap::with_capacity(snapshot.objects.len());
-        for loc in &snapshot.objects {
-            objects.insert(loc.oid, loc.clone());
+        let RepoGitSnapshot {
+            object_format: _,
+            default_branch,
+            refs,
+            packs,
+            objects: snapshot_objects,
+            commits: snapshot_commits,
+        } = snapshot;
+        let default_branch = default_branch.unwrap_or_else(|| BranchName::new("main").unwrap());
+        let mut objects = HashMap::with_capacity(snapshot_objects.len());
+        for loc in snapshot_objects {
+            objects.insert(loc.oid, loc);
         }
-        let mut commits = HashMap::with_capacity(snapshot.commits.len());
-        for row in &snapshot.commits {
-            commits.insert(row.oid, row.clone());
+        let mut commits = HashMap::with_capacity(snapshot_commits.len());
+        for row in snapshot_commits {
+            commits.insert(row.oid, row);
         }
 
         Self {
             repo_did,
-            snapshot,
             default_branch,
+            refs,
+            packs,
             objects,
             commits,
         }
-    }
-
-    pub const fn object_format(&self) -> ObjectFormat {
-        self.snapshot.object_format
     }
 }
 
@@ -89,7 +92,7 @@ impl GitMetaReader for SnapshotGitMetaReader {
         }
         Ok(RefSnapshot {
             default_branch: self.default_branch.clone(),
-            refs: self.snapshot.refs.clone(),
+            refs: self.refs.clone(),
         })
     }
 
@@ -136,7 +139,7 @@ impl GitMetaReader for SnapshotGitMetaReader {
         if repo != &self.repo_did {
             return Err(PortError::NotFound(repo.as_str().to_owned()));
         }
-        Ok(self.snapshot.packs.clone())
+        Ok(self.packs.clone())
     }
 
     async fn list_pack_headers(&self, repo: &RepoDid) -> Result<Vec<PackMeta>, PortError> {
@@ -144,7 +147,6 @@ impl GitMetaReader for SnapshotGitMetaReader {
             return Err(PortError::NotFound(repo.as_str().to_owned()));
         }
         Ok(self
-            .snapshot
             .packs
             .iter()
             .map(|p| PackMeta {
@@ -356,7 +358,6 @@ pub(crate) struct ClassifiedReceiveCommands {
     pub(crate) rejected_commands: Vec<RejectedRefCommand>,
     pub(crate) required_targets: Vec<Oid>,
     pub(crate) statuses: Vec<RefStatus>,
-    pub(crate) had_rejected_command: bool,
 }
 
 pub(crate) fn classify_receive_commands(commands: &[ReceiveCommand]) -> ClassifiedReceiveCommands {
@@ -364,12 +365,10 @@ pub(crate) fn classify_receive_commands(commands: &[ReceiveCommand]) -> Classifi
     let mut rejected_commands = Vec::new();
     let mut required_targets = Vec::new();
     let mut statuses = Vec::with_capacity(commands.len());
-    let mut had_rejected_command = false;
 
     for cmd in commands {
         match &cmd.classification {
             RefClassification::Reserved(_) => {
-                had_rejected_command = true;
                 let reason = "ref namespace is reserved by knot";
                 rejected_commands.push(RejectedRefCommand {
                     raw_ref: cmd.raw_ref.clone(),
@@ -378,7 +377,6 @@ pub(crate) fn classify_receive_commands(commands: &[ReceiveCommand]) -> Classifi
                 statuses.push(RefStatus::ng(&cmd.raw_ref, reason));
             }
             RefClassification::Invalid(_) => {
-                had_rejected_command = true;
                 let reason = "invalid ref name";
                 rejected_commands.push(RejectedRefCommand {
                     raw_ref: cmd.raw_ref.clone(),
@@ -410,7 +408,6 @@ pub(crate) fn classify_receive_commands(commands: &[ReceiveCommand]) -> Classifi
         rejected_commands,
         required_targets,
         statuses,
-        had_rejected_command,
     }
 }
 
@@ -558,6 +555,10 @@ pub(crate) async fn repo_exceeds_local_pack_budget(
         || active_objects > svc.config.pack_limits.max_objects as u64)
 }
 
+fn snapshot_refs_digest(refs: &RefSnapshot) -> String {
+    refs_snapshot_digest(refs.refs.iter().map(|(k, v)| (k.as_str(), v)))
+}
+
 /// Runs LSM packfile compaction and reachability GC for `repo`.
 ///
 /// Delegates to [`prusik_ports::ComputeOffload::run_compaction`] when
@@ -573,6 +574,7 @@ pub async fn run_compaction(svc: &KnotService, repo: &RepoDid) -> CoreResult<Com
         .ok_or_else(|| WireError::repo_not_found("repository not found on this knot"))?;
 
     if let Some(offload) = &svc.config.compute_offload {
+        let expected_refs_digest = snapshot_refs_digest(&svc.meta.list_refs(repo).await?);
         let snapshot_key = stage_git_snapshot(svc, repo, true).await?;
         let req = CompactionRequest {
             repo_did: repo.clone(),
@@ -592,7 +594,8 @@ pub async fn run_compaction(svc: &KnotService, repo: &RepoDid) -> CoreResult<Com
                     .now_unix_seconds()
                     .saturating_add(svc.config.compaction_policy.retire_grace_secs),
             );
-            let swap_tx = plan.into_swap_tx(retiring_at);
+            let mut swap_tx = plan.into_swap_tx(retiring_at);
+            swap_tx.expected_refs_digest = Some(expected_refs_digest);
             let apply_res =
                 apply_compaction_or_cleanup(svc.meta.as_ref(), svc.objects.as_ref(), repo, swap_tx)
                     .await;
@@ -618,6 +621,7 @@ pub async fn run_compaction(svc: &KnotService, repo: &RepoDid) -> CoreResult<Com
         return Ok(CompactionSummary::default());
     }
 
+    let expected_refs_digest = snapshot_refs_digest(&svc.meta.list_refs(repo).await?);
     let new_pack_id = format!("l1-{}", svc.next_tid());
     let reader = svc.pack_reader(&hosted);
     let compacted = compact_packs(&reader, &new_pack_id, &[]).await?;
@@ -641,7 +645,8 @@ pub async fn run_compaction(svc: &KnotService, repo: &RepoDid) -> CoreResult<Com
 
     let now = svc.now_unix_seconds();
     let retiring_at = now.saturating_add_secs(svc.config.compaction_policy.retire_grace_secs);
-    let swap_tx = compacted.into_swap_tx(now, retiring_at, DEFAULT_INLINE_PACK_THRESHOLD_BYTES);
+    let mut swap_tx = compacted.into_swap_tx(now, retiring_at, DEFAULT_INLINE_PACK_THRESHOLD_BYTES);
+    swap_tx.expected_refs_digest = Some(expected_refs_digest);
 
     apply_compaction_or_cleanup(svc.meta.as_ref(), svc.objects.as_ref(), repo, swap_tx).await?;
     svc.sync_repo_storage_bytes(repo).await;

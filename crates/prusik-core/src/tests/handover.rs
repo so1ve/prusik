@@ -481,3 +481,112 @@ fn foster_seed_preserves_manifest_and_record_versions_and_ack_omits_empty_supers
         }
     });
 }
+
+#[test]
+fn ack_handover_verifies_signature_before_idempotent_return_and_seed_preserves_description() {
+    block_on(async {
+        let origin = Harness::new();
+        let foster = Harness::with_config(|cfg| {
+            cfg.hostname = "foster.example.com".to_owned();
+            cfg.service_url = Url::parse("https://foster.example.com").unwrap();
+            cfg.admin_secret = Some("foster-secret".to_owned());
+        });
+
+        let repo_did_str = origin.create_repo("desc-ack-demo", false, "da-cr").await;
+        let repo_did = RepoDid::new(&repo_did_str).unwrap();
+
+        foster.register_actor_with_pds(
+            &repo_did_str,
+            "desc-ack.example.com",
+            &origin.knot_signer,
+            "https://knot.example.com",
+            Some("https://knot.example.com"),
+        );
+
+        let foster_auth = basic_header("admin", "foster-secret");
+        let desc = "Seeded foster description";
+        let seed_resp = foster
+            .service
+            .handle_http(
+                CoreRequest::post(
+                    "/xrpc/org.tangled.temp.server.seedRepo",
+                    serde_json::to_vec(&json!({
+                        "repoDid": repo_did_str,
+                        "manifest": {
+                            "owner": origin.alice.as_str(),
+                            "name": "desc-ack-demo",
+                            "description": desc,
+                        },
+                        "records": []
+                    }))
+                    .unwrap(),
+                )
+                .with_header(header::AUTHORIZATION, &foster_auth),
+            )
+            .await;
+        assert_eq!(seed_resp.status, StatusCode::OK);
+
+        // Both HostedRepo and the synthesized manifest/self record preserve
+        // `manifest.description`.
+        let hosted = foster.meta.get_repo(&repo_did).await.unwrap().unwrap();
+        assert_eq!(hosted.description.as_deref(), Some(desc));
+        let manifest_resp = foster
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/com.atproto.repo.getRecord").with_query(format!(
+                    "repo={repo_did_str}&collection=org.tangled.repo.manifest&rkey=self"
+                )),
+            )
+            .await;
+        assert_eq!(manifest_resp.status, StatusCode::OK);
+        assert_eq!(json_body(&manifest_resp)["value"]["description"], desc);
+
+        // Valid signed ack succeeds and retires the shadow repo.
+        let ack_cbor = encode_cbor(&Ipld::Map(BTreeMap::from([
+            ("ackedAt".to_owned(), Ipld::Integer(origin.now_secs.into())),
+            (
+                "context".to_owned(),
+                Ipld::String("org.tangled.temp.handover.ack.v1".to_owned()),
+            ),
+            ("records".to_owned(), Ipld::Integer(2)),
+            ("repoDid".to_owned(), Ipld::String(repo_did_str.clone())),
+        ])))
+        .unwrap();
+        let sig_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(origin.knot_signer.sign_secp256k1(&ack_cbor).unwrap());
+        let ok_ack = foster
+            .service
+            .handle_http(CoreRequest::post(
+                "/xrpc/org.tangled.temp.server.ackHandover",
+                serde_json::to_vec(&json!({
+                    "context": "org.tangled.temp.handover.ack.v1",
+                    "repoDid": repo_did_str,
+                    "records": 2,
+                    "ackedAt": origin.now_secs,
+                    "signature": sig_b64,
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert_eq!(ok_ack.status, StatusCode::OK);
+
+        // Bogus signature with older `ackedAt: 0` MUST be rejected with 403
+        // instead of hitting the idempotent Acked early return.
+        let bogus_sig = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x55u8; 64]);
+        let bad_ack = foster
+            .service
+            .handle_http(CoreRequest::post(
+                "/xrpc/org.tangled.temp.server.ackHandover",
+                serde_json::to_vec(&json!({
+                    "context": "org.tangled.temp.handover.ack.v1",
+                    "repoDid": repo_did_str,
+                    "records": 2,
+                    "ackedAt": 0,
+                    "signature": bogus_sig,
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert_eq!(bad_ack.status, StatusCode::FORBIDDEN);
+    });
+}

@@ -116,13 +116,6 @@ fn parse_non_empty_blob(bytes: &[u8]) -> Result<usize, &'static str> {
     }
 }
 
-fn parse_prefixed_num(raw: &str) -> Result<u32, String> {
-    raw.strip_prefix('n')
-        .ok_or_else(|| format!("missing prefix in {raw}"))?
-        .parse::<u32>()
-        .map_err(|e| e.to_string())
-}
-
 fn parse_positive_i64(raw: i64) -> Result<u32, &'static str> {
     u32::try_from(raw)
         .ok()
@@ -140,70 +133,43 @@ struct SampleRow {
     opt_tag: Option<Tag>,
     #[row(try_from = "i64")]
     size: u64,
-    #[row(try_from = "i64")]
-    opt_count: Option<u32>,
-    #[row(map(from = "i64", with = "Stamp::new"))]
-    created: Stamp,
     #[row(map(from = "i64", with = "Stamp::new"))]
     expires: Option<Stamp>,
     #[row(bytes)]
     payload: BlobBuf,
-    #[row(bytes)]
-    opt_payload: Option<BlobBuf>,
     #[row(bool_int)]
     active: bool,
-    #[row(bool_int)]
-    opt_flag: Option<bool>,
     #[row(parse(from = "&[u8]", with = "parse_non_empty_blob"))]
     blob_len: usize,
-    #[row(parse(from = "&str", with = "parse_prefixed_num"))]
-    opt_num: Option<u32>,
-    #[row(parse = "parse_positive_i64")]
-    level: u32,
-    #[row(skip)]
-    skipped: u8,
-    #[row(default)]
-    defaulted: Option<String>,
+    #[row(parse(from = "i64", with = "parse_positive_i64"))]
+    level: Option<u32>,
 }
 
 #[test]
-fn from_row_decodes_all_modes_and_optional_nulls() {
+fn from_row_decodes_live_modes_optional_nulls_and_corrupt_errors() {
     let row = SqlRow(vec![
         Cell::Text("r1".into()),
         Cell::Text("tag:42".into()),
         Cell::Text("tag:7".into()),
         Cell::Int(1024),
-        Cell::Int(9),
-        Cell::Int(1_700_000_000),
         Cell::Int(1_700_000_500),
         Cell::Blob(vec![1, 2, 3]),
-        Cell::Blob(vec![4, 5]),
         Cell::Int(1),
-        Cell::Int(0),
         Cell::Blob(vec![9, 9, 9, 9]),
-        Cell::Text("n55".into()),
         Cell::Int(3),
     ]);
-    let decoded = <SampleRow as MockFromRow>::from_row(&row).unwrap();
     assert_eq!(
-        decoded,
+        <SampleRow as MockFromRow>::from_row(&row).unwrap(),
         SampleRow {
             id: "r1".into(),
             tag: Tag(42),
             opt_tag: Some(Tag(7)),
             size: 1024,
-            opt_count: Some(9),
-            created: Stamp(1_700_000_000),
             expires: Some(Stamp(1_700_000_500)),
             payload: BlobBuf(vec![1, 2, 3]),
-            opt_payload: Some(BlobBuf(vec![4, 5])),
             active: true,
-            opt_flag: Some(false),
             blob_len: 4,
-            opt_num: Some(55),
-            level: 3,
-            skipped: 0,
-            defaulted: None,
+            level: Some(3),
         }
     );
 
@@ -213,104 +179,36 @@ fn from_row_decodes_all_modes_and_optional_nulls() {
         Cell::Null,
         Cell::Int(0),
         Cell::Null,
-        Cell::Int(10),
-        Cell::Null,
         Cell::Blob(vec![]),
-        Cell::Null,
         Cell::Int(0),
-        Cell::Null,
         Cell::Blob(vec![7]),
         Cell::Null,
-        Cell::Int(1),
     ]);
     let decoded_nulls = SampleRow::from_row(&with_nulls).unwrap();
     assert_eq!(decoded_nulls.opt_tag, None);
-    assert_eq!(decoded_nulls.opt_count, None);
     assert_eq!(decoded_nulls.expires, None);
-    assert_eq!(decoded_nulls.opt_payload, None);
     assert!(!decoded_nulls.active);
-    assert_eq!(decoded_nulls.opt_flag, None);
-    assert_eq!(decoded_nulls.opt_num, None);
-}
+    assert_eq!(decoded_nulls.level, None);
 
-#[test]
-fn from_row_maps_parse_and_try_from_errors_to_corrupt() {
-    let bad_tag = SqlRow(vec![
-        Cell::Text("r1".into()),
-        Cell::Text("nope".into()),
-        Cell::Null,
-        Cell::Int(1),
-        Cell::Null,
-        Cell::Int(1),
-        Cell::Null,
-        Cell::Blob(vec![]),
-        Cell::Null,
-        Cell::Int(0),
-        Cell::Null,
-        Cell::Blob(vec![1]),
-        Cell::Null,
-        Cell::Int(1),
-    ]);
-    assert!(matches!(
-        SampleRow::from_row(&bad_tag),
-        Err(PortError::Corrupt(_))
-    ));
-
-    let neg_size = SqlRow(vec![
-        Cell::Text("r1".into()),
-        Cell::Text("tag:1".into()),
-        Cell::Null,
-        Cell::Int(-5),
-        Cell::Null,
-        Cell::Int(1),
-        Cell::Null,
-        Cell::Blob(vec![]),
-        Cell::Null,
-        Cell::Int(0),
-        Cell::Null,
-        Cell::Blob(vec![1]),
-        Cell::Null,
-        Cell::Int(1),
-    ]);
-    assert!(matches!(
-        SampleRow::from_row(&neg_size),
-        Err(PortError::Corrupt(_))
-    ));
-
-    let empty_blob = SqlRow(vec![
-        Cell::Text("r1".into()),
-        Cell::Text("tag:1".into()),
-        Cell::Null,
-        Cell::Int(5),
-        Cell::Null,
-        Cell::Int(1),
-        Cell::Null,
-        Cell::Blob(vec![]),
-        Cell::Null,
-        Cell::Int(0),
-        Cell::Null,
-        Cell::Blob(vec![]),
-        Cell::Null,
-        Cell::Int(1),
-    ]);
-    assert!(matches!(
-        SampleRow::from_row(&empty_blob),
-        Err(PortError::Corrupt(_))
-    ));
-}
-
-#[derive(Debug, PartialEq, Eq, FromRow)]
-#[from_row(crate = "mock_sql")]
-struct AllSkippedRow {
-    #[row(skip)]
-    a: u32,
-}
-
-#[test]
-fn all_skipped_row_compiles_without_unused_row_warning() {
-    let row = SqlRow(vec![]);
-    assert_eq!(
-        AllSkippedRow::from_row(&row).unwrap(),
-        AllSkippedRow { a: 0 }
-    );
+    // Invalid FromStr, TryFrom, and parse values map to PortError::Corrupt.
+    for mut bad in [
+        with_nulls.0.clone(),
+        with_nulls.0.clone(),
+        with_nulls.0.clone(),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, mut cells)| {
+        match i {
+            0 => cells[1] = Cell::Text("nope".into()),
+            1 => cells[3] = Cell::Int(-5),
+            _ => cells[7] = Cell::Blob(vec![]),
+        }
+        cells
+    }) {
+        assert!(matches!(
+            SampleRow::from_row(&SqlRow(std::mem::take(&mut bad))),
+            Err(PortError::Corrupt(_))
+        ));
+    }
 }

@@ -368,7 +368,7 @@ impl FramerCounters {
 
                 Ok(StepOutcome::Transition(self.next_entry_or_trailer()))
             }
-            FlateStatus::BufError if consumed_in == 0 && produced_out == 0 => {
+            FlateStatus::Ok | FlateStatus::BufError if consumed_in == 0 && produced_out == 0 => {
                 Ok(StepOutcome::NeedMore)
             }
             FlateStatus::Ok | FlateStatus::BufError => Ok(StepOutcome::Stay),

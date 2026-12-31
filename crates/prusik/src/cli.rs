@@ -1,7 +1,6 @@
 //! CLI arguments and command dispatch for `prusik serve` and `prusik compute`,
 //! plus shared storage and SSH host-key argument groups.
 
-use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -14,7 +13,7 @@ use prusik_ssh::HostKeySource;
 use prusik_types::ObjectFormat;
 use url::Url;
 
-use crate::bootstrap::{serve_compute_node, serve_knot_node};
+pub use crate::bootstrap::{run_compute, run_serve};
 use crate::{
     DEFAULT_COMPACTION_SWEEP_INTERVAL, DEFAULT_COMPUTE_MAX_BODY_BYTES, DEFAULT_MAX_BODY_BYTES,
     DEFAULT_MAX_CONCURRENT_REQUESTS, DEFAULT_REQUEST_TIMEOUT, HttpLimits,
@@ -256,8 +255,9 @@ pub struct ServeArgs {
     #[arg(long, env = "PRUSIK_OPEN_ADMISSION", default_value_t = false)]
     pub open_admission: bool,
 
-    /// Comma-separated relay / AppView crawler hostnames notified on repo
-    /// creation.
+    /// Comma-separated relay / AppView crawler hostnames or base URLs (for
+    /// example `https://index.tangled.network`) notified via `requestCrawl` on
+    /// server startup and repository creation.
     #[arg(long, env = "PRUSIK_CRAWLERS", value_delimiter = ',')]
     pub crawlers: Vec<String>,
 
@@ -365,23 +365,6 @@ pub struct ComputeArgs {
     pub log_json: bool,
 }
 
-/// Runs `prusik compute` until `shutdown` resolves.
-pub async fn run_compute<F>(cli: ComputeArgs, shutdown: F) -> Result<(), String>
-where
-    F: Future<Output = ()> + Send + 'static,
-{
-    serve_compute_node(cli, shutdown).await
-}
-
-/// Runs `prusik serve` (and optional embedded SSH listener) until `shutdown`
-/// resolves.
-pub async fn run_serve<F>(cli: ServeArgs, shutdown: F) -> Result<(), String>
-where
-    F: Future<Output = ()> + Send + 'static,
-{
-    serve_knot_node(cli, shutdown).await
-}
-
 #[cfg(test)]
 mod tests {
     use clap::Parser;
@@ -414,17 +397,12 @@ mod tests {
         // Invalid object format is rejected at CLI parse time.
         assert!(TestServeCli::try_parse_from(["serve", "--object-format", "md5"]).is_err());
 
-        // Compute-offload flags are not accepted by native `prusik serve`.
-        for removed_flag in [
-            "--compute-offload-url",
-            "--compute-offload-threshold-bytes",
-            "--compute-secret",
-        ] {
-            assert!(
-                TestServeCli::try_parse_from(["serve", removed_flag, "value"]).is_err(),
-                "serve must reject {removed_flag}"
-            );
-        }
+        // Non-HTTP service URL fails validation.
+        let bad_service_url =
+            TestServeCli::try_parse_from(["serve", "--service-url", "ftp://knot.example.com"])
+                .unwrap()
+                .args;
+        assert!(build_config(&bad_service_url).is_err());
 
         // Compaction policy flags are not accepted by stateless `prusik
         // compute`.

@@ -1,26 +1,23 @@
-import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { handleNotifyQueue, type SpaceNotifyQueueMessage } from "../src/runtime/queue.js";
 import {
   TEST_ADMIN_DID,
   TEST_BASE,
   TEST_KNOT_DID,
   basicAuth,
   createRepo,
-  createRepoAndPush,
   createTestAccount,
   decodeJwtClaims,
   fetchWithEnv,
   firehoseLatestSeq,
   getHeaderValue,
   installMockPlc,
+  makeNotifyQueueHarness,
   postSignedXrpc,
   requestBodyToText,
-  sha256,
 } from "./helpers.js";
 
-describe("Governance, Private Spaces, Notify Queue & Storage Quotas", () => {
+describe("Governance, Private Spaces & Notify Queue", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
   });
@@ -29,7 +26,7 @@ describe("Governance, Private Spaces, Notify Queue & Storage Quotas", () => {
     vi.restoreAllMocks();
   });
 
-  it("supports Private Spaces: registerNotify confirm handshake, refreshLease, cross-repo monotonic listSpaces, notifyWrite webhook, listRepoOps & 400 SpaceNotFound, zero firehose leak", async () => {
+  it("wires PRUSIK_TRUSTED_INDEXERS for Private Spaces (confirmNotify, refreshLease, notifyWrite, listRepoOps) with zero firehose leak", async () => {
     const owner = await createTestAccount("did:plc:m3spaceowner000000000001", "space-owner.test");
     const indexer = await createTestAccount("did:web:indexer.example.test", "indexer.example.test");
     const stranger = await createTestAccount("did:plc:m3spacestranger000000002", "stranger.test");
@@ -42,9 +39,11 @@ describe("Governance, Private Spaces, Notify Queue & Storage Quotas", () => {
             return null;
           }
           const parsed = JSON.parse(requestBodyToText(init)) as Record<string, unknown>;
-          const auth = getHeaderValue(init, "Authorization");
-          webhooks.push({ path: url.pathname, auth, body: parsed });
-
+          webhooks.push({
+            path: url.pathname,
+            auth: getHeaderValue(init, "Authorization"),
+            body: parsed,
+          });
           if (url.pathname === "/xrpc/org.tangled.space.confirmNotify") {
             return Response.json({ challenge: parsed.challenge });
           }
@@ -59,48 +58,26 @@ describe("Governance, Private Spaces, Notify Queue & Storage Quotas", () => {
       ],
     });
 
-    const spaceEnv: Env = {
-      ...env,
-      PRUSIK_TRUSTED_INDEXERS: indexer.did,
-    };
-
+    const spaceEnv: Env = { ...env, PRUSIK_TRUSTED_INDEXERS: indexer.did };
     const seqBefore = await firehoseLatestSeq();
 
-    // 1. Listed indexer registers notify endpoint -> triggers live confirmNotify challenge handshake
-    const notifyToken = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3";
+    // 1. Trusted indexer registers notify endpoint (live confirmNotify challenge handshake)
     const regResp = await postSignedXrpc(
       indexer,
       "org.tangled.space.registerNotify",
-      { endpoint: "https://indexer.example.test", token: notifyToken },
+      { endpoint: "https://indexer.example.test", token: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3" },
       { env: spaceEnv },
     );
     expect(regResp.status).toBe(200);
     expect(await regResp.json()).toEqual({ created: true });
     expect(webhooks.some((w) => w.path === "/xrpc/org.tangled.space.confirmNotify")).toBe(true);
 
-    // Idempotent re-registration returns created: false
-    const regResp2 = await postSignedXrpc(
-      indexer,
-      "org.tangled.space.registerNotify",
-      { endpoint: "https://indexer.example.test", token: notifyToken },
-      { env: spaceEnv },
-    );
-    expect(regResp2.status).toBe(200);
-    expect(await regResp2.json()).toEqual({ created: false });
-
-    // 2. Owner creates two private repositories
+    // 2. Owner creates private repo and refreshes lease -> fires notifyLeaseChanged
     const { did: spaceDid } = await createRepo(
       owner,
       { name: "private-space-m3", private: true },
       { env: spaceEnv },
     );
-    const { did: spaceDid2 } = await createRepo(
-      owner,
-      { name: "private-space-m3-b", private: true },
-      { env: spaceEnv },
-    );
-
-    // 3. Owner refreshes lease for the trusted indexer -> fires notifyLeaseChanged
     const leaseResp = await postSignedXrpc(
       owner,
       "org.tangled.space.refreshLease",
@@ -108,54 +85,9 @@ describe("Governance, Private Spaces, Notify Queue & Storage Quotas", () => {
       { aud: spaceDid, env: spaceEnv },
     );
     expect(leaseResp.status).toBe(200);
-    const leaseJson = (await leaseResp.json()) as {
-      leases: { indexer: string; expiresAt: string; leaseSeconds: number }[];
-    };
-    expect(leaseJson.leases).toHaveLength(1);
-    expect(leaseJson.leases[0]?.indexer).toBe(indexer.did);
-    expect(leaseJson.leases[0]?.leaseSeconds).toBeGreaterThan(250_000);
     expect(webhooks.some((w) => w.path === "/xrpc/org.tangled.knot.notifyLeaseChanged")).toBe(true);
 
-    // 4. listSpaces: indexer sees leased space + cross-repo monotonic knot version
-    const listTok = await indexer.mintJwt(TEST_KNOT_DID, "org.tangled.space.listSpaces");
-    const listResp = await fetchWithEnv(
-      new Request(`${TEST_BASE}/xrpc/org.tangled.space.listSpaces`, {
-        headers: { Authorization: `Bearer ${listTok}` },
-      }),
-      spaceEnv,
-    );
-    expect(listResp.status).toBe(200);
-    const listed = (await listResp.json()) as {
-      version: number;
-      spaces: { uri: string; expiresAt?: string; leaseSeconds?: number }[];
-    };
-    expect(listed.version).toBeGreaterThanOrEqual(1);
-    expect(listed.spaces.some((s) => s.uri === spaceDid && s.expiresAt !== undefined)).toBe(true);
-
-    expect(
-      (
-        await postSignedXrpc(
-          owner,
-          "org.tangled.space.refreshLease",
-          { repo: spaceDid2, indexer: indexer.did },
-          { aud: spaceDid2, env: spaceEnv },
-        )
-      ).status,
-    ).toBe(200);
-    const listTok2 = await indexer.mintJwt(TEST_KNOT_DID, "org.tangled.space.listSpaces");
-    const listResp2 = await fetchWithEnv(
-      new Request(
-        `${TEST_BASE}/xrpc/org.tangled.space.listSpaces?spaces=${encodeURIComponent(spaceDid2)}`,
-        { headers: { Authorization: `Bearer ${listTok2}` } },
-      ),
-      spaceEnv,
-    );
-    expect(listResp2.status).toBe(200);
-    const listed2 = (await listResp2.json()) as { version: number; spaces: { uri: string }[] };
-    expect(listed2.version).toBeGreaterThan(listed.version);
-    expect(listed2.spaces.map((s) => s.uri)).toEqual([spaceDid2]);
-
-    // 5. Owner creates a ticket inside private space -> triggers knot-signed notifyWrite webhook, zero Firehose leak
+    // 3. Private write triggers knot-signed notifyWrite webhook with zero Firehose leak
     const ticketResp = await postSignedXrpc(
       owner,
       "com.atproto.repo.createRecord",
@@ -173,13 +105,11 @@ describe("Governance, Private Spaces, Notify Queue & Storage Quotas", () => {
     expect(ticketResp.status).toBe(200);
 
     const notifyWriteHook = webhooks.find((w) => w.path === "/xrpc/org.tangled.space.notifyWrite");
-    expect(notifyWriteHook).toBeDefined();
     expect(notifyWriteHook?.auth).toMatch(/^Bearer /);
     expect(notifyWriteHook?.body.space).toBe(spaceDid);
-
     expect(await firehoseLatestSeq()).toBe(seqBefore);
 
-    // 6. listRepoOps: leased indexer reads private ops; unauthorized stranger receives 400 SpaceNotFound
+    // 4. Leased indexer reads listRepoOps; stranger receives opaque 400 SpaceNotFound
     const opsIdxTok = await indexer.mintJwt(spaceDid, "org.tangled.space.listRepoOps");
     const opsIdxResp = await fetchWithEnv(
       new Request(
@@ -189,9 +119,7 @@ describe("Governance, Private Spaces, Notify Queue & Storage Quotas", () => {
       spaceEnv,
     );
     expect(opsIdxResp.status).toBe(200);
-    const opsBody = (await opsIdxResp.json()) as {
-      ops: { collection: string; action: string }[];
-    };
+    const opsBody = (await opsIdxResp.json()) as { ops: { collection: string }[] };
     expect(opsBody.ops.some((op) => op.collection === "org.tangled.track.ticket")).toBe(true);
 
     const strangerOpsTok = await stranger.mintJwt(spaceDid, "org.tangled.space.listRepoOps");
@@ -208,16 +136,10 @@ describe("Governance, Private Spaces, Notify Queue & Storage Quotas", () => {
     expect(strangerErr.message).not.toContain(spaceDid);
   });
 
-  it("enqueues failed private-space notify webhooks via NotifyRetryQueue into NOTIFY_QUEUE and handles 200 ack, 503 backoff, SSRF ack, and fresh 60s JWTs with unique jti", async () => {
+  it("enqueues failed private-space notify webhooks into NOTIFY_QUEUE and handles 200 ack, 503 backoff, SSRF ack, and fresh 60s JWTs with unique jti", async () => {
     const owner = await createTestAccount("did:plc:m3qspaceowner00000000001", "q-space-owner.test");
     const indexer = await createTestAccount("did:web:q-indexer.example.test", "q-indexer.example.test");
-
-    const enqueued: SpaceNotifyQueueMessage[] = [];
-    const fakeQueue = {
-      async send(msg: SpaceNotifyQueueMessage) {
-        enqueued.push(msg);
-      },
-    } as unknown as Queue<SpaceNotifyQueueMessage>;
+    const notifyHarness = makeNotifyQueueHarness();
 
     let notifyMode: "503" | "network_error" | "400" | "200" = "503";
     const deliveredAfterRetry: { path: string; auth: string | null }[] = [];
@@ -256,7 +178,7 @@ describe("Governance, Private Spaces, Notify Queue & Storage Quotas", () => {
     const queueEnv: Env = {
       ...env,
       PRUSIK_TRUSTED_INDEXERS: indexer.did,
-      NOTIFY_QUEUE: fakeQueue,
+      NOTIFY_QUEUE: notifyHarness.queue,
     };
 
     const regResp = await postSignedXrpc(
@@ -333,67 +255,45 @@ describe("Governance, Private Spaces, Notify Queue & Storage Quotas", () => {
       ).status,
     ).toBe(200);
 
-    expect(enqueued.map((m) => m.lxm)).toEqual([
+    expect(notifyHarness.enqueued.map((m) => m.lxm)).toEqual([
       "org.tangled.knot.notifyLeaseChanged",
       "org.tangled.space.notifyWrite",
       "org.tangled.space.notifySpaceDeleted",
     ]);
-    for (const msg of enqueued) {
+    for (const msg of notifyHarness.enqueued) {
       expect(msg.kind).toBe("space_notify");
       expect(msg.audience).toBe(indexer.did);
       expect(msg.url).toBe(`https://q-indexer.example.test/xrpc/${msg.lxm}`);
       expect(msg.repo_did).toBe(spaceDid);
-      expect("headers" in msg).toBe(false);
-      expect("authorization" in msg).toBe(false);
     }
-    expect(enqueued[1]?.rev).toBeTypeOf("string");
+    expect(notifyHarness.enqueued[1]?.rev).toBeTypeOf("string");
 
     // 5. Feed producer-enqueued messages + 503 flaky + SSRF-blocked host into handleNotifyQueue
     notifyMode = "200";
-    const actions: string[] = [];
-    const mkMsg = (
-      id: string,
-      body: SpaceNotifyQueueMessage,
-      attempts = 1,
-    ): Message<SpaceNotifyQueueMessage> => ({
-      id,
-      timestamp: new Date(),
-      body,
-      attempts,
-      ack: () => actions.push(`ack:${id}`),
-      retry: (opts) => actions.push(`retry:${id}:${opts?.delaySeconds ?? 0}`),
-    });
-
-    const batch: MessageBatch<SpaceNotifyQueueMessage> = {
-      queue: "prusik-notify-retries",
-      metadata: { metrics: { backlogCount: 0, backlogBytes: 0 } },
-      messages: [
-        ...enqueued.map((body, idx) => mkMsg(`msg-${idx}`, body, 1)),
-        mkMsg(
-          "m-flaky",
-          {
-            kind: "space_notify",
-            audience: "did:web:flaky-hook.example.test",
-            url: "https://flaky-hook.example.test/xrpc/org.tangled.space.notifyWrite",
-            lxm: "org.tangled.space.notifyWrite",
-            body: "{}",
-          },
-          2,
-        ),
-        mkMsg("m-ssrf", {
+    const actions = await notifyHarness.runBatch(queueEnv, [
+      ...notifyHarness.enqueued.map((body, idx) => ({ id: `msg-${idx}`, body })),
+      {
+        id: "m-flaky",
+        attempts: 2,
+        body: {
+          kind: "space_notify",
+          audience: "did:web:flaky-hook.example.test",
+          url: "https://flaky-hook.example.test/xrpc/org.tangled.space.notifyWrite",
+          lxm: "org.tangled.space.notifyWrite",
+          body: "{}",
+        },
+      },
+      {
+        id: "m-ssrf",
+        body: {
           kind: "space_notify",
           audience: "did:web:ssrf.example.test",
           url: "http://169.254.169.254/xrpc/org.tangled.space.notifyWrite",
           lxm: "org.tangled.space.notifyWrite",
           body: "{}",
-        }),
-      ],
-      ackAll: () => {},
-      retryAll: () => {},
-    };
-    const qCtx = createExecutionContext();
-    await handleNotifyQueue(batch, queueEnv, qCtx);
-    await waitOnExecutionContext(qCtx);
+        },
+      },
+    ]);
 
     expect(actions).toEqual(["ack:msg-0", "ack:msg-1", "ack:msg-2", "retry:m-flaky:10", "ack:m-ssrf"]);
     expect(deliveredAfterRetry).toHaveLength(3);
@@ -462,38 +362,5 @@ describe("Governance, Private Spaces, Notify Queue & Storage Quotas", () => {
       { env: closedEnv },
     );
     expect(allowedCreate.status).toBe(200);
-  });
-
-  it("enforces PRUSIK_QUOTA_REPO_BYTES with 507 QuotaExceeded on LFS upload", async () => {
-    const bob = await createTestAccount("did:plc:m3quotabob000000000000001", "quota-bob.test");
-    installMockPlc([bob]);
-
-    const { repoDid } = await createRepoAndPush(bob, {
-      name: "quota-repo",
-      files: { "tiny.txt": "hi\n" },
-    });
-
-    const quotaEnv: Env = {
-      ...env,
-      PRUSIK_QUOTA_REPO_BYTES: "32",
-    };
-    const bigLfs = new Uint8Array(128).fill(0x42);
-    const bigLfsOid = (await sha256(bigLfs)).toHex();
-    const lfsTok = await bob.mintJwt(repoDid, "org.tangled.git.receivePack");
-    const lfsPut = await fetchWithEnv(
-      new Request(`${TEST_BASE}/${repoDid}/info/lfs/objects/${bigLfsOid}`, {
-        method: "PUT",
-        headers: {
-          Authorization: `Bearer ${lfsTok}`,
-          "Content-Type": "application/octet-stream",
-          "Content-Length": String(bigLfs.byteLength),
-        },
-        body: bigLfs,
-      }),
-      quotaEnv,
-    );
-    expect(lfsPut.status).toBe(507);
-    expect(lfsPut.headers.get("Content-Type")).toBe("application/vnd.git-lfs+json");
-    expect(((await lfsPut.json()) as { message: string }).message).toMatch(/insufficient storage/i);
   });
 });

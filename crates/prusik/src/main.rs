@@ -3,8 +3,8 @@
 //! - `prusik serve`: full Knot HTTP/WebSocket (and optional embedded SSH)
 //!   server
 //! - `prusik compute`: stateless compute-offload node
-//! - `prusik ssh-gateway`: stateless SSH gateway (and optional Topology B
-//!   HTTP/WebSocket reverse proxy)
+//! - `prusik ssh-gateway`: stateless SSH gateway (and optional HTTP/WebSocket
+//!   reverse proxy)
 //! - `prusik admin`: remote Knot administration CLI
 
 use clap::{Parser, Subcommand};

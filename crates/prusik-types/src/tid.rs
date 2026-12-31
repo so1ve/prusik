@@ -76,8 +76,9 @@ impl Tid {
     }
 
     /// Encodes a 64-bit unsigned integer into a 13-character base32-sortable
-    /// TID.
-    pub fn from_u64(mut value: u64) -> Self {
+    /// TID, clearing bit 63 so the result is always a valid ATProto TID.
+    fn from_u64(value: u64) -> Self {
+        let mut value = value & !(1u64 << 63);
         let mut buf = [0u8; TID_LEN];
         for i in (0..TID_LEN).rev() {
             buf[i] = ALPHABET[(value & 0x1f) as usize];
@@ -101,11 +102,6 @@ impl Tid {
     /// Returns the timestamp component in Unix microseconds.
     pub fn timestamp_micros(self) -> u64 {
         (self.as_u64() & !(1u64 << 63)) >> 10
-    }
-
-    /// Returns the 10-bit clock identifier.
-    pub fn clock_id(self) -> u16 {
-        (self.as_u64() & u64::from(MAX_TID_CLOCK_ID)) as u16
     }
 
     pub fn as_str(&self) -> &str {
@@ -168,10 +164,6 @@ impl TidClock {
         }
     }
 
-    pub fn clock_id(&self) -> u16 {
-        self.clock_id
-    }
-
     /// Mints the next strictly monotonic TID given the current Unix microsecond
     /// timestamp.
     pub fn next(&self, now_micros: u64) -> Tid {
@@ -230,9 +222,16 @@ mod tests {
         let clock_id = 777u16;
         let tid = Tid::from_parts(ts, clock_id).unwrap();
         assert_eq!(tid.timestamp_micros(), ts);
-        assert_eq!(tid.clock_id(), clock_id);
+        assert_eq!(
+            (tid.as_u64() & u64::from(MAX_TID_CLOCK_ID)) as u16,
+            clock_id
+        );
         assert_eq!(tid.as_str().len(), TID_LEN);
         assert_eq!(Tid::new(tid.as_str()).unwrap(), tid);
+
+        // Internal encoder always masks bit 63 to guarantee a valid TID.
+        let masked = Tid::from_u64(u64::MAX);
+        assert_eq!(Tid::new(masked.as_str()).unwrap(), masked);
 
         assert!(Tid::from_parts(MAX_TID_TIMESTAMP_MICROS + 1, 0).is_err());
         assert!(Tid::from_parts(100, MAX_TID_CLOCK_ID + 1).is_err());

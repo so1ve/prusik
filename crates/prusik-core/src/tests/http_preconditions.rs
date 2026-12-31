@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use futures::executor::block_on;
-use http::{HeaderMap, HeaderValue, StatusCode, header};
+use http::{HeaderValue, StatusCode, header};
 use prusik_ports::{ObjectStore, PutOptions, RepoMetaStore, StoredBlobMeta};
 use prusik_social::blob_object_key;
 use prusik_social::blobs::BLOB_CSP;
@@ -8,46 +8,12 @@ use prusik_types::{BlobCid, ObjectFormat, Oid, RepoDid};
 use serde_json::json;
 use url::Url;
 
-use crate::http_types::{format_attachment_content_disposition, if_match_fails};
+use crate::http_types::format_attachment_content_disposition;
 use crate::tests::harness::{Harness, body_bytes, build_two_commit_pack, json_body};
 use crate::{CoreBody, CoreRequest};
 
 #[test]
-fn if_match_and_rfc5987_content_disposition_edge_cases() {
-    // No If-Match header -> does not fail.
-    assert!(!if_match_fails(&HeaderMap::new(), "\"abc\""));
-
-    // Wildcard matches any existing representation, even weak.
-    let mut wildcard = HeaderMap::new();
-    wildcard.insert(header::IF_MATCH, HeaderValue::from_static(" * "));
-    assert!(!if_match_fails(&wildcard, "\"abc\""));
-    assert!(!if_match_fails(&wildcard, "W/\"abc\""));
-
-    // Strong exact match and comma-separated list respecting quoted commas.
-    let mut list = HeaderMap::new();
-    list.insert(
-        header::IF_MATCH,
-        HeaderValue::from_static("\"a,b\", W/\"weak\", \"c\""),
-    );
-    assert!(!if_match_fails(&list, "\"a,b\""));
-    assert!(!if_match_fails(&list, "\"c\""));
-    assert!(if_match_fails(&list, "\"weak\""));
-    assert!(if_match_fails(&list, "\"a\""));
-    assert!(if_match_fails(&list, "W/\"a,b\""));
-
-    // Multiple If-Match header lines are combined.
-    let mut multi = HeaderMap::new();
-    multi.append(header::IF_MATCH, HeaderValue::from_static("\"first\""));
-    multi.append(header::IF_MATCH, HeaderValue::from_static("\"second\""));
-    assert!(!if_match_fails(&multi, "\"second\""));
-    assert!(if_match_fails(&multi, "\"third\""));
-
-    // Empty If-Match header fails precondition.
-    let mut empty = HeaderMap::new();
-    empty.insert(header::IF_MATCH, HeaderValue::from_static(""));
-    assert!(if_match_fails(&empty, "\"abc\""));
-
-    // RFC 5987 Content-Disposition formatting.
+fn rfc5987_content_disposition_edge_cases() {
     assert_eq!(
         format_attachment_content_disposition("readme.txt"),
         "attachment; filename=\"readme.txt\""

@@ -4,13 +4,21 @@ import {
   R2ChunkedWriter,
   type R2ChunkedWriterBucket,
 } from "../../lib/r2-chunked-writer.js";
-import { doRepoAlarmRpc, doRepoRpc } from "../../runtime/wasm.js";
+import { doRepoRpc } from "../../runtime/wasm.js";
 import type { HostedRepoDto } from "../../types.js";
 import { nowUnixMicros, nowUnixSecs, unwrapRpcEnvelope, type SqlHost } from "../sql-host.js";
 
 const SNAPSHOT_PAGE_SIZE = 2_000;
 const SNAPSHOT_TEXT_FLUSH_CHARS = 64 * 1024;
+const MAX_SNAPSHOT_ATTEMPTS = 2;
 const TEXT_ENCODER = new TextEncoder();
+
+class SnapshotStaleError extends Error {
+  constructor() {
+    super("repository changed while staging git snapshot");
+    this.name = "SnapshotStaleError";
+  }
+}
 
 type SnapshotObjectRow = {
   rowid: number;
@@ -46,29 +54,29 @@ function decodeParentsHex(hashLen: number, parentsBuf: ArrayBuffer): string[] {
   return parents;
 }
 
-/**
- * Streams a repository's Git metadata (`repo_meta`, refs, packs, paginated
- * `git_objects`, and optionally paginated `git_commits`) directly into R2 as a
- * gzip-compressed compact NDJSON snapshot while keeping peak DO memory bounded.
- */
-export async function stageGitSnapshot(
+async function stageGitSnapshotOnce(
   storage: DurableObjectStorage,
   sqlHost: SqlHost,
   bucket: R2ChunkedWriterBucket,
   snapshotKey: string,
-  includeCommits = true,
+  includeCommits: boolean,
+  readGitWriteGen?: () => number,
 ): Promise<void> {
+  const startGen = readGitWriteGen?.() ?? 0;
+  const assertUnchanged = (): void => {
+    if (readGitWriteGen !== undefined && readGitWriteGen() !== startGen) {
+      throw new SnapshotStaleError();
+    }
+  };
+
   const nowSecs = nowUnixSecs();
   const nowMicros = nowUnixMicros();
 
   const meta = unwrapRpcEnvelope<HostedRepoDto | null>(
-    doRepoAlarmRpc(sqlHost, "loadRepoMeta", "{}", nowSecs),
+    doRepoRpc(sqlHost, "getRepo", "{}", nowSecs, nowMicros, null).envelopeJson,
   );
   if (!meta) {
     throw PortBridgeError.notFound("repository not found");
-  }
-  if (typeof snapshotKey !== "string" || snapshotKey.length === 0) {
-    throw PortBridgeError.invalidInput("snapshot_key must be a non-empty string");
   }
 
   const refSnapshot = unwrapRpcEnvelope<{ refs: Record<string, string> }>(
@@ -77,6 +85,7 @@ export async function stageGitSnapshot(
   const packs = unwrapRpcEnvelope<unknown[]>(
     doRepoRpc(sqlHost, "listPacks", "{}", nowSecs, nowMicros, null).envelopeJson,
   );
+  assertUnchanged();
 
   const writer = new R2ChunkedWriter(
     bucket,
@@ -134,11 +143,13 @@ export async function stageGitSnapshot(
       await writeText((i > 0 ? "," : "") + JSON.stringify(packs[i]));
     }
     await writeText("]]\n");
+    assertUnchanged();
 
     // Object rows (8 elements):
     // ["o","<oid_hex>",<kind_u8>,"<pack_id>",<pack_offset>,<compressed_len>,<uncompressed_len>,"<delta_base_hex>"|null]\n
     let lastObjectRowid = 0;
     while (true) {
+      assertUnchanged();
       const rows = storage.sql
         .exec<SnapshotObjectRow>(
           "SELECT rowid, oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base FROM git_objects WHERE rowid > ? ORDER BY rowid ASC LIMIT ?",
@@ -146,6 +157,7 @@ export async function stageGitSnapshot(
           SNAPSHOT_PAGE_SIZE,
         )
         .toArray();
+      assertUnchanged();
       if (rows.length === 0) {
         break;
       }
@@ -172,6 +184,7 @@ export async function stageGitSnapshot(
       if (buf.length > 0) {
         await writeText(buf);
       }
+      assertUnchanged();
       lastObjectRowid = rows[rows.length - 1]!.rowid;
       if (rows.length < SNAPSHOT_PAGE_SIZE) {
         break;
@@ -183,6 +196,7 @@ export async function stageGitSnapshot(
     if (includeCommits) {
       let lastCommitRowid = 0;
       while (true) {
+        assertUnchanged();
         const rows = storage.sql
           .exec<SnapshotCommitRow>(
             "SELECT rowid, oid, tree_oid, parents, author_time, committer_time, author_line, summary FROM git_commits WHERE rowid > ? ORDER BY rowid ASC LIMIT ?",
@@ -190,6 +204,7 @@ export async function stageGitSnapshot(
             SNAPSHOT_PAGE_SIZE,
           )
           .toArray();
+        assertUnchanged();
         if (rows.length === 0) {
           break;
         }
@@ -216,6 +231,7 @@ export async function stageGitSnapshot(
         if (buf.length > 0) {
           await writeText(buf);
         }
+        assertUnchanged();
         lastCommitRowid = rows[rows.length - 1]!.rowid;
         if (rows.length < SNAPSHOT_PAGE_SIZE) {
           break;
@@ -223,9 +239,11 @@ export async function stageGitSnapshot(
       }
     }
 
+    assertUnchanged();
     await gzWriter.close();
     gzClosed = true;
     await pumpCompressed;
+    assertUnchanged();
     await writer.finish();
   } catch (err) {
     const rootErr = hasPumpError ? pumpError : err;
@@ -237,5 +255,49 @@ export async function stageGitSnapshot(
     throw rootErr;
   } finally {
     gzWriter.releaseLock();
+  }
+}
+
+/**
+ * Streams a repository's Git metadata (`repo_meta`, refs, packs, paginated
+ * `git_objects`, and optionally paginated `git_commits`) directly into R2 as a
+ * gzip-compressed compact NDJSON snapshot while keeping peak DO memory bounded.
+ *
+ * Detects concurrent `RepoDO` Git writes across async R2/stream awaits via
+ * `readGitWriteGen`, aborting and retrying once cleanly before failing with
+ * `PortBridgeError.casConflict` so torn snapshots are never published.
+ */
+export async function stageGitSnapshot(
+  storage: DurableObjectStorage,
+  sqlHost: SqlHost,
+  bucket: R2ChunkedWriterBucket,
+  snapshotKey: string,
+  includeCommits = true,
+  readGitWriteGen?: () => number,
+): Promise<void> {
+  if (typeof snapshotKey !== "string" || snapshotKey.length === 0) {
+    throw PortBridgeError.invalidInput("snapshot_key must be a non-empty string");
+  }
+
+  for (let attempt = 0; attempt < MAX_SNAPSHOT_ATTEMPTS; attempt++) {
+    try {
+      await stageGitSnapshotOnce(
+        storage,
+        sqlHost,
+        bucket,
+        snapshotKey,
+        includeCommits,
+        readGitWriteGen,
+      );
+      return;
+    } catch (err) {
+      if (err instanceof SnapshotStaleError) {
+        if (attempt + 1 < MAX_SNAPSHOT_ATTEMPTS) {
+          continue;
+        }
+        throw PortBridgeError.casConflict("repository changed while staging git snapshot");
+      }
+      throw err;
+    }
   }
 }

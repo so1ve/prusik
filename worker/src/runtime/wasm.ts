@@ -1,6 +1,5 @@
 import {
   commit_streaming_receive_pack,
-  do_firehose_bounds,
   do_firehose_deliver,
   do_firehose_plan_replay,
   do_firehose_replay_batch,
@@ -149,7 +148,7 @@ export const doFirehoseRpc = do_firehose_rpc as (
 
 export const doFirehosePlanReplay = do_firehose_plan_replay as (
   sqlHost: SqlHost,
-  cursor?: number | null,
+  cursor?: bigint | null,
 ) => FirehoseReplayPlan;
 
 export const doFirehoseReplayBatch = do_firehose_replay_batch as (
@@ -157,8 +156,6 @@ export const doFirehoseReplayBatch = do_firehose_replay_batch as (
   afterSeq: number,
   limit: number,
 ) => FirehoseReplayFrame[];
-
-export const doFirehoseBounds = do_firehose_bounds as (sqlHost: SqlHost) => string;
 
 export const handleHttp = handle_http as (
   reqJson: string,

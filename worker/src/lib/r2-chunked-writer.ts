@@ -3,7 +3,6 @@ import { PortBridgeError } from "./errors.js";
 
 export const DEFAULT_R2_MULTIPART_PART_BYTES = 5 * 1024 * 1024;
 const DEFAULT_R2_MULTIPART_CONCURRENCY = 4;
-const TEXT_ENCODER = new TextEncoder();
 
 export interface R2ChunkedWriterBucket {
   put(
@@ -18,7 +17,7 @@ export interface R2ChunkedWriterBucket {
 }
 
 /**
- * Streaming binary/UTF-8 writer targeting R2: writes a single `bucket.put()`
+ * Streaming binary writer targeting R2: writes a single `bucket.put()`
  * when the total payload stays below `partSizeBytes`, or lazily switches to a
  * bounded-concurrency R2 multipart upload (`maxConcurrency = 4` by default)
  * once buffered bytes reach `partSizeBytes`, sorting `{ partNumber, etag }`
@@ -156,20 +155,6 @@ export class R2ChunkedWriter {
       await this.abort();
       throw err;
     }
-  }
-
-  async write(text: string): Promise<void> {
-    if (this.closed) {
-      throw PortBridgeError.invalidInput("R2ChunkedWriter is already closed");
-    }
-    if (text.length === 0) {
-      if (this.hasError) {
-        await this.abort();
-        throw this.firstError;
-      }
-      return;
-    }
-    await this.writeBytes(TEXT_ENCODER.encode(text));
   }
 
   async finish(): Promise<void> {

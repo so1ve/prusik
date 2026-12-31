@@ -10,9 +10,9 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use prusik_git::{
-    DEFAULT_INLINE_PACK_THRESHOLD_BYTES, DeepenSpec, FetchFilter, FetchNegotiation, MultiAckMode,
-    PackBuildRequest, PackObjectReader, UploadPackRequest, V2FetchResponseOpts, build_pack,
-    compact_packs, format_ls_refs_response, format_object_info_response,
+    DEFAULT_INLINE_PACK_THRESHOLD_BYTES, DeepenSpec, FetchFilter, FetchNegotiation, IngestedPack,
+    MultiAckMode, PackBuildRequest, PackObjectReader, UploadPackRequest, V2FetchResponseOpts,
+    build_pack, compact_packs, format_ls_refs_response, format_object_info_response,
     format_v1_upload_pack_acks_only, format_v1_upload_pack_response, format_v2_error,
     format_v2_fetch_acks_only, format_v2_fetch_response, ingest_pack, pack_object_key,
     parse_receive_pack_request, parse_tag_target, parse_upload_pack_request,
@@ -47,18 +47,15 @@ async fn delete_uploaded_pack_best_effort(ctx: &ComputeContext, repo_did: &RepoD
     }
 }
 
-async fn spill_pack_index_if_large(
+async fn spill_index_ndjson(
     ctx: &ComputeContext,
     repo_did: &RepoDid,
     pack_id: &str,
-    objects: Vec<PackLocation>,
-    commits: Vec<CommitRow>,
-) -> CoreResult<PackIndex> {
-    if objects.len().saturating_add(commits.len()) <= STAGED_INDEX_SPILL_THRESHOLD {
-        return Ok(PackIndex::Inline { objects, commits });
-    }
+    objects: &[PackLocation],
+    commits: &[CommitRow],
+) -> CoreResult<String> {
     let index_key = staged_index_key(repo_did, pack_id);
-    let ndjson = encode_staged_pack_index_ndjson(&objects, &commits)?;
+    let ndjson = encode_staged_pack_index_ndjson(objects, commits)?;
     ctx.objects
         .put(
             &index_key,
@@ -70,7 +67,57 @@ async fn spill_pack_index_if_large(
         )
         .await?;
 
+    Ok(index_key)
+}
+
+async fn spill_pack_index_if_large(
+    ctx: &ComputeContext,
+    repo_did: &RepoDid,
+    pack_id: &str,
+    objects: Vec<PackLocation>,
+    commits: Vec<CommitRow>,
+) -> CoreResult<PackIndex> {
+    if objects.len().saturating_add(commits.len()) <= STAGED_INDEX_SPILL_THRESHOLD {
+        return Ok(PackIndex::Inline { objects, commits });
+    }
+    let index_key = spill_index_ndjson(ctx, repo_did, pack_id, &objects, &commits).await?;
+
     Ok(PackIndex::Staged { index_key })
+}
+
+async fn persist_prepared_pack(
+    ctx: &ComputeContext,
+    repo_did: &RepoDid,
+    pack_id: String,
+    ingested: IngestedPack,
+) -> CoreResult<PreparedPackSummary> {
+    let byte_size = ingested.pack_bytes.len() as u64;
+    let pack_key = pack_object_key(repo_did, &pack_id);
+    ctx.objects
+        .put(&pack_key, ingested.pack_bytes, PutOptions::default())
+        .await?;
+    let index = match spill_pack_index_if_large(
+        ctx,
+        repo_did,
+        &pack_id,
+        ingested.objects,
+        ingested.commits,
+    )
+    .await
+    {
+        Ok(index) => index,
+        Err(err) => {
+            delete_uploaded_pack_best_effort(ctx, repo_did, &pack_key).await;
+            return Err(err);
+        }
+    };
+
+    Ok(PreparedPackSummary {
+        pack_id,
+        byte_size,
+        object_count: ingested.object_count,
+        index,
+    })
 }
 
 /// Peels annotated public tag refs up to `MAX_TAG_PEEL_DEPTH` hops to their
@@ -176,6 +223,7 @@ pub async fn build_upload_pack_reply(
     repo_did: &RepoDid,
     reader: &PackObjectReader,
     parsed: UploadPackRequest,
+    precomputed_common: Option<Vec<Oid>>,
 ) -> CoreResult<Bytes> {
     let reply = match parsed {
         UploadPackRequest::V2LsRefs(ls_req) => {
@@ -204,7 +252,10 @@ pub async fn build_upload_pack_reply(
             format_object_info_response(&info_req, &entries)
         }
         UploadPackRequest::V2Fetch(fetch_req) => {
-            let common = find_common_haves(reader, &fetch_req.haves).await;
+            let common = match precomputed_common {
+                Some(common) => common,
+                None => find_common_haves(reader, &fetch_req.haves).await,
+            };
             let send_acks_only = match fetch_req.negotiation {
                 FetchNegotiation::Done => false,
                 FetchNegotiation::WaitForDone => true,
@@ -238,7 +289,10 @@ pub async fn build_upload_pack_reply(
             }
         }
         UploadPackRequest::V1(v1_req) => {
-            let common = find_common_haves(reader, &v1_req.haves).await;
+            let common = match precomputed_common {
+                Some(common) => common,
+                None => find_common_haves(reader, &v1_req.haves).await,
+            };
             let send_pack = v1_req.done
                 || (v1_req.caps.multi_ack == MultiAckMode::Detailed
                     && v1_req.caps.no_done
@@ -335,38 +389,14 @@ pub async fn execute_receive_pack(
         }
     };
 
-    let byte_size = ingested.pack_bytes.len() as u64;
-    let pack_key = pack_object_key(&repo_did, &pack_id);
-    ctx.objects
-        .put(&pack_key, ingested.pack_bytes, PutOptions::default())
-        .await?;
-    let index = match spill_pack_index_if_large(
-        ctx,
-        &repo_did,
-        &pack_id,
-        ingested.objects,
-        ingested.commits,
-    )
-    .await
-    {
-        Ok(index) => index,
-        Err(err) => {
-            delete_uploaded_pack_best_effort(ctx, &repo_did, &pack_key).await;
-            return Err(err);
-        }
-    };
+    let pack = persist_prepared_pack(ctx, &repo_did, pack_id, ingested).await?;
 
     Ok(OffloadedReceivePackResult {
         ref_updates: classified.ref_updates,
         rejected_commands: classified.rejected_commands,
         caps,
         push_options,
-        pack: Some(PreparedPackSummary {
-            pack_id,
-            byte_size,
-            object_count: ingested.object_count,
-            index,
-        }),
+        pack: Some(pack),
         unpack_error: None,
     })
 }
@@ -438,28 +468,16 @@ pub async fn execute_compact(
     if let CompactionIndex::Inline { ref objects } = plan.objects
         && objects.len() > STAGED_INDEX_SPILL_THRESHOLD
     {
-        let index_key = staged_index_key(&req.repo_did, &new_pack_id);
-        let spill_res: CoreResult<()> = async {
-            let ndjson = encode_staged_pack_index_ndjson(objects, &[])?;
-            ctx.objects
-                .put(
-                    &index_key,
-                    ndjson,
-                    PutOptions {
-                        content_type: Some("application/x-ndjson".to_owned()),
-                        ..PutOptions::default()
-                    },
-                )
-                .await?;
-            Ok(())
-        }
-        .await;
-        if let Err(err) = spill_res {
-            if let Some(pack_key) = uploaded_pack_key.as_deref() {
-                delete_uploaded_pack_best_effort(ctx, &req.repo_did, pack_key).await;
-            }
-            return Err(err);
-        }
+        let index_key =
+            match spill_index_ndjson(ctx, &req.repo_did, &new_pack_id, objects, &[]).await {
+                Ok(key) => key,
+                Err(err) => {
+                    if let Some(pack_key) = uploaded_pack_key.as_deref() {
+                        delete_uploaded_pack_best_effort(ctx, &req.repo_did, pack_key).await;
+                    }
+                    return Err(err);
+                }
+            };
         plan.objects = CompactionIndex::Staged { index_key };
     }
 
@@ -517,36 +535,12 @@ pub async fn execute_remote_sync(
     )
     .await?;
 
-    let byte_size = ingested.pack_bytes.len() as u64;
-    let pack_key = pack_object_key(&req.repo_did, &pack_id);
-    ctx.objects
-        .put(&pack_key, ingested.pack_bytes, PutOptions::default())
-        .await?;
-    let index = match spill_pack_index_if_large(
-        ctx,
-        &req.repo_did,
-        &pack_id,
-        ingested.objects,
-        ingested.commits,
-    )
-    .await
-    {
-        Ok(index) => index,
-        Err(err) => {
-            delete_uploaded_pack_best_effort(ctx, &req.repo_did, &pack_key).await;
-            return Err(err);
-        }
-    };
+    let pack = persist_prepared_pack(ctx, &req.repo_did, pack_id, ingested).await?;
 
     Ok(RemoteSyncSummary {
         object_format: fetched.object_format,
         default_branch: fetched.default_branch,
-        pack: Some(PreparedPackSummary {
-            pack_id,
-            byte_size,
-            object_count: ingested.object_count,
-            index,
-        }),
+        pack: Some(pack),
         refs: fetched.refs,
     })
 }
@@ -629,36 +623,12 @@ pub async fn execute_local_fork(
     )
     .await?;
 
-    let byte_size = ingested.pack_bytes.len() as u64;
-    let pack_key = pack_object_key(&req.dest_repo_did, &pack_id);
-    ctx.objects
-        .put(&pack_key, ingested.pack_bytes, PutOptions::default())
-        .await?;
-    let index = match spill_pack_index_if_large(
-        ctx,
-        &req.dest_repo_did,
-        &pack_id,
-        ingested.objects,
-        ingested.commits,
-    )
-    .await
-    {
-        Ok(index) => index,
-        Err(err) => {
-            delete_uploaded_pack_best_effort(ctx, &req.dest_repo_did, &pack_key).await;
-            return Err(err);
-        }
-    };
+    let pack = persist_prepared_pack(ctx, &req.dest_repo_did, pack_id, ingested).await?;
 
     Ok(RemoteSyncSummary {
         object_format: req.object_format,
         default_branch: Some(src_refs.default_branch),
-        pack: Some(PreparedPackSummary {
-            pack_id,
-            byte_size,
-            object_count: ingested.object_count,
-            index,
-        }),
+        pack: Some(pack),
         refs: public_refs,
     })
 }
@@ -683,7 +653,7 @@ pub async fn execute_upload_pack(
         ctx.pack_limits,
     );
 
-    build_upload_pack_reply(meta.as_ref(), &repo_did, &reader, parsed).await
+    build_upload_pack_reply(meta.as_ref(), &repo_did, &reader, parsed, None).await
 }
 
 /// Executes a repository archive build (`tar.gz`, `zip`, or `tar`) against a

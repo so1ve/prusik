@@ -14,7 +14,7 @@ use prusik_types::{
 };
 
 use super::schema;
-use crate::session::{SqlExt, SqlParam, SqlSession, admit_jti_in_table, sat_i64};
+use crate::session::{JtiTable, SqlExt, SqlParam, SqlSession, admit_jti_in_table, sat_i64};
 
 /// Maximum number of retained private outbox frames per repository.
 pub const EXPORT_FRAME_WINDOW: usize = 5_000;
@@ -446,7 +446,7 @@ pub fn list_record_versions<S: SqlSession + ?Sized>(
             SqlParam::Text(query.collection.as_str()),
             SqlParam::Text(query.rkey.as_str()),
             SqlParam::Int(i64::from(query.limit)),
-            SqlParam::Int(i64::try_from(query.offset).unwrap_or(i64::MAX)),
+            SqlParam::Int(sat_i64(query.offset as u64)),
         ],
     )?;
 
@@ -591,7 +591,7 @@ pub fn list_blobs<S: SqlSession + ?Sized>(
                 since_param,
                 cursor_param,
                 cursor_param,
-                SqlParam::Int((limit_usize + 1) as i64),
+                SqlParam::Int(i64::from(limit.max(1)) + 1),
             ],
         )?
         .into_iter()
@@ -618,7 +618,7 @@ pub fn admit_jti<S: SqlSession + ?Sized>(
     now_micros: u64,
 ) -> Result<bool, PortError> {
     session.transaction(|tx| {
-        admit_jti_in_table(tx, "jti_seen", issuer, jti, expires_micros, now_micros)
+        admit_jti_in_table(tx, JtiTable::Repo, issuer, jti, expires_micros, now_micros)
     })
 }
 
@@ -637,7 +637,7 @@ pub fn list_private_ops<S: SqlSession + ?Sized>(
             &[
                 since_param,
                 since_param,
-                SqlParam::Int((limit_usize + 1) as i64),
+                SqlParam::Int(i64::from(limit.max(1)) + 1),
             ],
         )?
         .into_iter()
@@ -660,12 +660,9 @@ pub fn mark_outbox_delivered<S: SqlSession + ?Sized>(
     session: &S,
     rev: Tid,
 ) -> Result<(), PortError> {
-    session.transaction(|tx| {
-        tx.exec(
-            "DELETE FROM outbox WHERE rev = ? AND visibility = 'public'",
-            &[SqlParam::Text(rev.as_str())],
-        )?;
-        prune_private_outbox(tx)?;
-        Ok(())
-    })
+    session.exec(
+        "DELETE FROM outbox WHERE rev = ? AND visibility = 'public'",
+        &[SqlParam::Text(rev.as_str())],
+    )?;
+    Ok(())
 }

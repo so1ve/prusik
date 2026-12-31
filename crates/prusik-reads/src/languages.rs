@@ -124,6 +124,17 @@ fn is_vendor_dir(path: &str) -> bool {
     false
 }
 
+fn is_doc_dir(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let mut segments = lower.split('/');
+    let Some(first) = segments.next() else {
+        return false;
+    };
+    DOC_TOP_DIRS.contains(&first)
+        || DOC_ANY_DIRS.contains(&first)
+        || segments.any(|seg| DOC_ANY_DIRS.contains(&seg))
+}
+
 fn is_documentation_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     let mut segments = lower.split('/');
@@ -182,127 +193,44 @@ fn is_skipped_path(path: &str) -> bool {
     is_dotfile(path) || is_documentation_path(path) || is_generated_or_vendor_file(path)
 }
 
-fn fallback_language(path: &str) -> Option<(&'static str, Category)> {
-    if path.ends_with(".janet") {
-        Some(("Janet", Category::Programming))
-    } else if path.ends_with(".zena") {
-        Some(("Zena", Category::Programming))
-    } else if path.ends_with(".typ") {
-        Some(("Typst", Category::Markup))
-    } else if path.ends_with(".jam") {
-        Some(("Jam", Category::Programming))
-    } else if path.ends_with(".blood") {
-        Some(("Blood", Category::Programming))
-    } else if path.ends_with(".hln") {
-        Some(("H", Category::Programming))
-    } else {
-        None
-    }
-}
-
-fn group_language(name: &'static str) -> &'static str {
-    match name {
-        "Alpine Abuild" | "Gentoo Ebuild" | "Gentoo Eclass" | "OpenRC runscript" | "Tcsh"
-        | "fish" => "Shell",
-        "Apollo Guidance Computer" | "Motorola 68K Assembly" | "Unix Assembly" => "Assembly",
-        "BibTeX" => "TeX",
-        "Bison" | "Jison" => "Yacc",
-        "Bluespec BH" => "Bluespec",
-        "C2hs Haskell" | "Literate Haskell" => "Haskell",
-        "Cairo" | "Cairo Zero" => "Cairo",
-        "CameLIGO" | "LigoLANG" | "ReasonLIGO" => "LigoLANG",
-        "ColdFusion CFC" => "ColdFusion",
-        "Coq" => "Rocq Prover",
-        "Cylc" | "EditorConfig" | "Git Config" | "NPM Config" | "Readline Config"
-        | "SSH Config" | "Wget Config" | "cURL Config" | "nanorc" => "INI",
-        "ECLiPSe" => "Prolog",
-        "Easybuild" | "NumPy" | "Python console" | "Python traceback" | "Snakemake" => "Python",
-        "Ecere Projects" | "Glimmer JS" | "JavaScript+ERB" => "JavaScript",
-        "Ecmarkup" | "HTML+ECR" | "HTML+EEX" | "HTML+ERB" | "HTML+PHP" | "HTML+Razor" => "HTML",
-        "Elvish Transcript" => "Elvish",
-        "Filterscript" => "RenderScript",
-        "Fortran" | "Fortran Free Form" => "Fortran",
-        "Glimmer TS" | "TSX" => "TypeScript",
-        "Gradle Kotlin DSL" => "Gradle",
-        "Groovy Server Pages" => "Groovy",
-        "Isabelle ROOT" => "Isabelle",
-        "JFlex" | "Jison Lex" => "Lex",
-        "JSON with Comments" => "JSON",
-        "Java Server Pages" | "Java Template Engine" => "Java",
-        "Julia REPL" => "Julia",
-        "Lean 4" => "Lean",
-        "Literate Agda" => "Agda",
-        "Literate CoffeeScript" => "CoffeeScript",
-        "M4Sugar" => "M4",
-        "MUF" => "Forth",
-        "Maven POM" | "XML Property List" => "XML",
-        "OASv2-json" | "OASv2-yaml" => "OpenAPI Specification v2",
-        "OASv3-json" | "OASv3-yaml" => "OpenAPI Specification v3",
-        "OpenCL" | "Unified Parallel C" | "X BitMap" | "X PixMap" => "C",
-        "Parrot Assembly" | "Parrot Internal Representation" => "Parrot",
-        "Pic" | "Roff Manpage" => "Roff",
-        "PostCSS" => "CSS",
-        "RBS" => "Ruby",
-        "STON" => "Smalltalk",
-        "Simple File Verification" => "Checksums",
-        "Terraform Template" => "HCL",
-        other => other,
-    }
-}
-
-fn lookup_gengo_language(name: &str) -> Option<Language> {
-    if name == ".Env" {
-        return "Dotenv".parse::<Language>().ok();
-    }
-    let normalized = name
-        .replace(['-', '\''], " ")
-        .replace('+', " Plus")
-        .replace('#', " Sharp");
-    let mut variant = String::with_capacity(normalized.len());
-    for word in normalized.split([' ', '.']).filter(|word| !word.is_empty()) {
-        let mut chars = word.chars();
-        if let Some(first) = chars.next() {
-            variant.extend(first.to_uppercase());
-            for ch in chars {
-                variant.extend(ch.to_lowercase());
-            }
-        }
-    }
-    variant.parse::<Language>().ok()
-}
-
-fn category_of(name: &str, fallback: Category) -> Category {
-    lookup_gengo_language(name)
-        .map(|language| language.category())
-        .unwrap_or(fallback)
-}
-
-fn color_of(name: &str, fallback: Option<&'static str>) -> Option<&'static str> {
-    lookup_gengo_language(name)
-        .map(|language| language.hex())
-        .or(fallback)
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CountedLanguage {
     name: &'static str,
     color: Option<&'static str>,
 }
 
-fn counted_group(
-    name: &'static str,
-    fallback_category: Category,
-    fallback_color: Option<&'static str>,
-) -> Option<CountedLanguage> {
-    let grouped = group_language(name);
-    matches!(
-        category_of(grouped, fallback_category),
-        Category::Programming | Category::Markup
-    )
-    .then(|| CountedLanguage {
-        name: grouped,
-        color: color_of(grouped, fallback_color),
-    })
+fn fallback_language(path: &str) -> Option<CountedLanguage> {
+    let name = if path.ends_with(".zena") {
+        "Zena"
+    } else if path.ends_with(".jam") {
+        "Jam"
+    } else if path.ends_with(".blood") {
+        "Blood"
+    } else if path.ends_with(".hln") {
+        "H"
+    } else {
+        return None;
+    };
+    Some(CountedLanguage { name, color: None })
+}
+
+fn counted_language(lang: Language) -> Option<CountedLanguage> {
+    match lang {
+        Language::Fish => Some(CountedLanguage {
+            name: "Shell",
+            color: Some(Language::Shell.hex()),
+        }),
+        Language::Coq => Some(CountedLanguage {
+            name: "Rocq Prover",
+            color: Some(Language::Coq.hex()),
+        }),
+        other => matches!(other.category(), Category::Programming | Category::Markup).then(|| {
+            CountedLanguage {
+                name: other.name(),
+                color: Some(other.hex()),
+            }
+        }),
+    }
 }
 
 fn strip_suffix_extensions(mut path: &str) -> &str {
@@ -326,15 +254,15 @@ enum PathClassification {
 fn classify_candidates(candidates: &[Language]) -> PathClassification {
     match candidates {
         [] => PathClassification::Ignore,
-        [only] => match counted_group(only.name(), only.category(), Some(only.hex())) {
+        [only] => match counted_language(*only) {
             Some(counted) => PathClassification::Unambiguous(counted),
             None => PathClassification::Ignore,
         },
         many => {
             let mut first: Option<Option<CountedLanguage>> = None;
             let mut all_same = true;
-            for lang in many {
-                let group = counted_group(lang.name(), lang.category(), Some(lang.hex()));
+            for &lang in many {
+                let group = counted_language(lang);
                 match first {
                     None => first = Some(group),
                     Some(prev) if prev != group => {
@@ -380,11 +308,8 @@ fn classify_path(path: &str) -> PathClassification {
         if !by_ext.is_empty() {
             return classify_candidates(&by_ext);
         }
-        if let Some((name, cat)) = fallback_language(stripped) {
-            return match counted_group(name, cat, None) {
-                Some(counted) => PathClassification::Unambiguous(counted),
-                None => PathClassification::Ignore,
-            };
+        if let Some(counted) = fallback_language(stripped) {
+            return PathClassification::Unambiguous(counted);
         }
         return PathClassification::Ignore;
     }
@@ -425,17 +350,11 @@ fn tally_language(
     if head.contains(&0) {
         return;
     }
-    let Some((detected_name, detected_cat, detected_color)) =
-        Language::pick(path, head, SAMPLE_READ_LIMIT)
-            .map(|lang| (lang.name(), lang.category(), Some(lang.hex())))
-            .or_else(|| {
-                fallback_language(strip_suffix_extensions(path))
-                    .map(|(name, cat)| (name, cat, None))
-            })
-    else {
-        return;
+    let counted = match Language::pick(path, head, SAMPLE_READ_LIMIT) {
+        Some(lang) => counted_language(lang),
+        None => fallback_language(strip_suffix_extensions(path)),
     };
-    let Some(counted) = counted_group(detected_name, detected_cat, detected_color) else {
+    let Some(counted) = counted else {
         return;
     };
     record_language_stat(counted, size, stats);
@@ -568,7 +487,7 @@ impl GitReadEngine {
 
             match entry.kind {
                 EntryKind::Tree => {
-                    if !is_vendor_dir(&path) && !is_dotfile(&path) {
+                    if !is_vendor_dir(&path) && !is_dotfile(&path) && !is_doc_dir(&path) {
                         next_level.push((path, entry.oid));
                     }
                 }

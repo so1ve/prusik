@@ -3,7 +3,7 @@
 
 use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode, header};
-use prusik_protocol::lfs::{BATCH_MEDIA_TYPE, BatchOperation, LfsError, LfsOid};
+use prusik_protocol::lfs::{BATCH_MEDIA_TYPE, BatchOperation, BatchRequest, LfsError, LfsOid};
 use prusik_types::WireError;
 
 use super::{TransferSurface, authorize_read, authorize_write};
@@ -34,13 +34,9 @@ pub(super) async fn handle_lfs_batch(
     svc: &KnotService,
     req: &CoreRequest,
     target: ResolvedGitTarget,
+    batch_req: BatchRequest,
     auth: TransferAuth<'_>,
 ) -> CoreResponse {
-    let batch_req = match lfs::parse_batch_request(&req.body) {
-        Ok(r) => r,
-        Err(err) => return CoreResponse::lfs_error(&err),
-    };
-
     match batch_req.operation {
         BatchOperation::Upload => {
             if let Err(resp) = authorize_write(svc, req, &target, TransferSurface::Lfs, auth).await

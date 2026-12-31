@@ -204,8 +204,7 @@ pub struct PushEventFrameParams<'a> {
 ///
 /// The signature is computed over the unsigned payload `{repo, pusher, edits,
 /// time, options?}` (excluding `seq` and `sig`), with each edit always carrying
-/// `"name"`, `"old"`, and `"new"` (`Null` when absent), matching `knot2`'s
-/// `UnsignedPushEventMessage`.
+/// `"name"`, `"old"`, and `"new"` (`Null` when absent).
 pub fn push_event_frame(
     params: PushEventFrameParams<'_>,
     signer: &dyn Signer,

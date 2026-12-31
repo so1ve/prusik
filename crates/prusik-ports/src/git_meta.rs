@@ -7,7 +7,8 @@ use prusik_types::{
 };
 use serde::{Deserialize, Serialize};
 use serde_with::base64::Base64;
-use serde_with::{IfIsHumanReadable, serde_as};
+use serde_with::serde_as;
+use sha2::{Digest, Sha256};
 
 use crate::{MaybeSend, PortError, portable_async_trait};
 
@@ -28,7 +29,7 @@ pub struct PackMeta {
     pub object_count: u64,
     /// Optional raw bytes for small inline hot packs (<64 KiB).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[serde_as(as = "Option<IfIsHumanReadable<Base64>>")]
+    #[serde_as(as = "Option<Base64>")]
     pub inline_bytes: Option<Bytes>,
     pub state: PackState,
     pub created_at_secs: i64,
@@ -158,8 +159,29 @@ impl CompactionPlan {
             objects: self.objects,
             retire_pack_ids: self.retire_pack_ids,
             retiring_at,
+            expected_refs_digest: None,
         }
     }
+}
+
+/// Computes a deterministic lowercase SHA-256 hex digest over a repository's
+/// `(ref_name, oid)` entries so `apply_compaction` can detect concurrent ref
+/// mutations since the compaction snapshot was taken.
+pub fn refs_snapshot_digest<'a>(refs: impl IntoIterator<Item = (&'a str, &'a Oid)>) -> String {
+    let mut sorted: Vec<(&'a str, &'a Oid)> = refs.into_iter().collect();
+    sorted.sort_unstable_by(|(a_name, a_oid), (b_name, b_oid)| {
+        a_name.cmp(b_name).then_with(|| a_oid.cmp(b_oid))
+    });
+
+    let mut hasher = Sha256::new();
+    for (name, oid) in sorted {
+        hasher.update(name.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(oid.to_hex().as_bytes());
+        hasher.update(b"\n");
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    prusik_types::lowercase_hex(&digest)
 }
 
 /// Atomic LSM packfile compaction swap: installs a consolidated L1 pack,
@@ -171,6 +193,11 @@ pub struct CompactionSwapTx {
     pub objects: CompactionIndex,
     pub retire_pack_ids: Vec<String>,
     pub retiring_at: UnixSeconds,
+    /// Optional SHA-256 digest of the repository's `git_refs` snapshot from
+    /// [`refs_snapshot_digest`]; when present and mismatched against live
+    /// `git_refs` during `apply_compaction`, `clean` is forced to `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_refs_digest: Option<String>,
 }
 
 /// Read-only Git metadata index port consumed by pack readers, read engines,
@@ -533,5 +560,24 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, PortError::Unavailable(_)));
+    }
+
+    #[test]
+    fn refs_snapshot_digest_is_order_independent_and_sensitive_to_changes() {
+        let a = oid("a");
+        let b = oid("b");
+
+        let d1 = refs_snapshot_digest([("refs/heads/main", &a), ("refs/tags/v1", &b)]);
+        let d2 = refs_snapshot_digest([("refs/tags/v1", &b), ("refs/heads/main", &a)]);
+        assert_eq!(d1, d2);
+        assert_eq!(d1.len(), 64);
+        assert!(d1.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
+
+        let moved = refs_snapshot_digest([("refs/heads/main", &b), ("refs/tags/v1", &b)]);
+        let deleted = refs_snapshot_digest([("refs/heads/main", &a)]);
+        let renamed = refs_snapshot_digest([("refs/heads/trunk", &a), ("refs/tags/v1", &b)]);
+        assert_ne!(d1, moved);
+        assert_ne!(d1, deleted);
+        assert_ne!(d1, renamed);
     }
 }

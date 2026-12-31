@@ -1,97 +1,20 @@
 //! [`RegistryStore`] implementation for [`BridgePorts`] over
 //! `HostBridge::registry_rpc`.
 
+use std::borrow::Cow;
+
 use prusik_ports::{
     BlockRecord, HostedRepo, InviteCodeRecord, KeyReservation, MemberRecord, NotifyRegistration,
     PortError, RegistryStore, RepoListPage, RepoPatch, portable_async_trait,
 };
+use prusik_sqlite::registry::rpc::{
+    AdmitKnotJtiReq, AdvanceLeaseVersionReq, CurrentLeaseVersionReq, DidReq, GetRepoByNameReq,
+    GetReservationReq, ListNotifyTargetsReq, ListReposReq, OwnerReq, PutReservationReq,
+    RedeemInviteCodeReq, TakeReservationReq, UpdateRepoReq, UpdateRepoStorageReq,
+};
 use prusik_types::{AccountDid, RepoDid, UnixSeconds};
-use serde::Serialize;
 
 use super::BridgePorts;
-
-#[derive(Serialize)]
-struct DidReq<'a, T: Serialize> {
-    did: &'a T,
-}
-
-#[derive(Serialize)]
-struct GetRepoByNameReq<'a> {
-    owner: &'a AccountDid,
-    name_or_rkey: &'a str,
-}
-
-#[derive(Serialize)]
-struct ListReposReq<'a> {
-    cursor: Option<&'a str>,
-    limit: u32,
-}
-
-#[derive(Serialize)]
-struct UpdateRepoReq<'a> {
-    did: &'a RepoDid,
-    patch: RepoPatch,
-}
-
-#[derive(Serialize)]
-struct AdmitKnotJtiReq<'a> {
-    issuer: &'a AccountDid,
-    jti: &'a str,
-    expires_micros: u64,
-}
-
-#[derive(Serialize)]
-struct RedeemInviteCodeReq<'a> {
-    code: &'a str,
-    redeemed_by: &'a AccountDid,
-    now: UnixSeconds,
-}
-
-#[derive(Serialize)]
-struct PutReservationReq {
-    reservation: KeyReservation,
-    now: UnixSeconds,
-}
-
-#[derive(Serialize)]
-struct TakeReservationReq<'a> {
-    repo_did: &'a RepoDid,
-    owner: &'a AccountDid,
-    now: UnixSeconds,
-}
-
-#[derive(Serialize)]
-struct GetReservationReq<'a> {
-    repo_did: &'a RepoDid,
-    now: UnixSeconds,
-}
-
-#[derive(Serialize)]
-struct ListNotifyTargetsReq<'a> {
-    service: &'a str,
-}
-
-#[derive(Serialize)]
-struct OwnerReq<'a> {
-    owner: &'a AccountDid,
-}
-
-#[derive(Serialize)]
-struct UpdateRepoStorageReq<'a> {
-    repo_did: &'a RepoDid,
-    total_bytes: u64,
-}
-
-#[derive(Serialize)]
-struct CurrentLeaseVersionReq {
-    min_floor: u64,
-    initial_floor: u64,
-}
-
-#[derive(Serialize)]
-struct AdvanceLeaseVersionReq {
-    min_version: u64,
-}
 
 #[portable_async_trait]
 impl RegistryStore for BridgePorts {
@@ -107,8 +30,8 @@ impl RegistryStore for BridgePorts {
         self.call_registry(
             "getRepoByName",
             &GetRepoByNameReq {
-                owner,
-                name_or_rkey,
+                owner: Cow::Borrowed(owner),
+                name_or_rkey: Cow::Borrowed(name_or_rkey),
             },
         )
         .await
@@ -119,8 +42,14 @@ impl RegistryStore for BridgePorts {
         cursor: Option<&str>,
         limit: u32,
     ) -> Result<RepoListPage, PortError> {
-        self.call_registry("listRepos", &ListReposReq { cursor, limit })
-            .await
+        self.call_registry(
+            "listRepos",
+            &ListReposReq {
+                cursor: cursor.map(Cow::Borrowed),
+                limit,
+            },
+        )
+        .await
     }
 
     async fn register_repo(&self, repo: HostedRepo) -> Result<(), PortError> {
@@ -128,8 +57,14 @@ impl RegistryStore for BridgePorts {
     }
 
     async fn update_repo(&self, did: &RepoDid, patch: RepoPatch) -> Result<HostedRepo, PortError> {
-        self.call_registry("updateRepo", &UpdateRepoReq { did, patch })
-            .await
+        self.call_registry(
+            "updateRepo",
+            &UpdateRepoReq {
+                did: Cow::Borrowed(did),
+                patch,
+            },
+        )
+        .await
     }
 
     async fn delete_repo(&self, did: &RepoDid) -> Result<(), PortError> {
@@ -153,8 +88,8 @@ impl RegistryStore for BridgePorts {
         self.call_registry(
             "admitKnotJti",
             &AdmitKnotJtiReq {
-                issuer,
-                jti,
+                issuer: Cow::Borrowed(issuer),
+                jti: Cow::Borrowed(jti),
                 expires_micros,
             },
         )
@@ -174,8 +109,8 @@ impl RegistryStore for BridgePorts {
         self.call_registry(
             "redeemInviteCode",
             &RedeemInviteCodeReq {
-                code,
-                redeemed_by,
+                code: Cow::Borrowed(code),
+                redeemed_by: Cow::Borrowed(redeemed_by),
                 now,
             },
         )
@@ -224,8 +159,8 @@ impl RegistryStore for BridgePorts {
         self.call_registry(
             "takeReservation",
             &TakeReservationReq {
-                repo_did,
-                owner,
+                repo_did: Cow::Borrowed(repo_did),
+                owner: Cow::Borrowed(owner),
                 now,
             },
         )
@@ -237,8 +172,14 @@ impl RegistryStore for BridgePorts {
         repo_did: &RepoDid,
         now: UnixSeconds,
     ) -> Result<Option<KeyReservation>, PortError> {
-        self.call_registry("getReservation", &GetReservationReq { repo_did, now })
-            .await
+        self.call_registry(
+            "getReservation",
+            &GetReservationReq {
+                repo_did: Cow::Borrowed(repo_did),
+                now,
+            },
+        )
+        .await
     }
 
     async fn register_notify(&self, registration: NotifyRegistration) -> Result<bool, PortError> {
@@ -249,13 +190,23 @@ impl RegistryStore for BridgePorts {
         &self,
         service: &str,
     ) -> Result<Vec<NotifyRegistration>, PortError> {
-        self.call_registry("listNotifyTargets", &ListNotifyTargetsReq { service })
-            .await
+        self.call_registry(
+            "listNotifyTargets",
+            &ListNotifyTargetsReq {
+                service: Cow::Borrowed(service),
+            },
+        )
+        .await
     }
 
     async fn owner_storage_bytes(&self, owner: &AccountDid) -> Result<u64, PortError> {
-        self.call_registry("ownerStorageBytes", &OwnerReq { owner })
-            .await
+        self.call_registry(
+            "ownerStorageBytes",
+            &OwnerReq {
+                owner: Cow::Borrowed(owner),
+            },
+        )
+        .await
     }
 
     async fn update_repo_storage_bytes(
@@ -266,7 +217,7 @@ impl RegistryStore for BridgePorts {
         self.call_registry(
             "updateRepoStorageBytes",
             &UpdateRepoStorageReq {
-                repo_did: repo,
+                repo_did: Cow::Borrowed(repo),
                 total_bytes,
             },
         )

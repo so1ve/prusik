@@ -8,7 +8,13 @@ import {
   runUnverifiedLfsSweep,
 } from "../../runtime/wasm.js";
 import type { HostedRepoDto } from "../../types.js";
-import { createSqlHost, nowUnixSecs, unwrapRpcEnvelope, type SqlHost } from "../sql-host.js";
+import {
+  createSqlHost,
+  nowUnixMicros,
+  nowUnixSecs,
+  unwrapRpcEnvelope,
+  type SqlHost,
+} from "../sql-host.js";
 
 const COMPACTION_BASE_BACKOFF_SECS = 30;
 const MAX_COMPACTION_BACKOFF_SECS = 3600;
@@ -83,12 +89,12 @@ export async function clearRepoAlarms(storage: DurableObjectStorage): Promise<vo
 async function updateLfsDueAfterSweep(
   storage: DurableObjectStorage,
   key: string,
-  now: number,
+  nowSecs: number,
   nextDueAt: number | null,
 ): Promise<void> {
   const current = await storage.get<number>(key);
   let target = nextDueAt;
-  if (current !== undefined && current > now) {
+  if (current !== undefined && current > nowSecs) {
     target = target === null ? current : Math.min(current, target);
   }
   if (target !== null) {
@@ -101,7 +107,7 @@ async function updateLfsDueAfterSweep(
 async function scheduleCompactionRetry(
   storage: DurableObjectStorage,
   sqlHost: SqlHost,
-  now: number,
+  nowSecs: number,
   repoDid: string,
   reason: string,
 ): Promise<void> {
@@ -111,15 +117,15 @@ async function scheduleCompactionRetry(
     MAX_COMPACTION_BACKOFF_SECS,
     COMPACTION_BASE_BACKOFF_SECS * (1 << Math.min(nextAttempts - 1, 8)),
   );
-  const nextRetryAt = now + backoffSecs;
+  const nextRetryAt = nowSecs + backoffSecs;
   await storage.put(COMPACTION_RETRY_KEY, nextAttempts);
   unwrapRpcEnvelope<null>(
     doRepoRpc(
       sqlHost,
       "scheduleCompaction",
       JSON.stringify({ delay_secs: backoffSecs }),
-      now,
-      now * 1000,
+      nowSecs,
+      nowUnixMicros(),
       null,
     ).envelopeJson,
   );
@@ -175,14 +181,14 @@ async function runWasmLfsSweep(
   meta: HostedRepoDto,
   localRpc: (method: string, payloadJson: string) => Promise<string>,
   dueKey: string,
-  now: number,
+  nowSecs: number,
   kind: "unverified" | "unreferenced",
 ): Promise<void> {
   const logPrefix = kind === "unverified" ? "repo_do_unverified_lfs_gc" : "repo_do_lfs_gc";
   const signingKeyHex = env.PRUSIK_SIGNING_KEY_HEX?.trim();
   if (!signingKeyHex) {
-    const retryAt = now + LFS_SWEEP_RETRY_BACKOFF_SECS;
-    await updateLfsDueAfterSweep(storage, dueKey, now, retryAt);
+    const retryAt = nowSecs + LFS_SWEEP_RETRY_BACKOFF_SECS;
+    await updateLfsDueAfterSweep(storage, dueKey, nowSecs, retryAt);
     console.error(
       JSON.stringify({
         event: `${logPrefix}_retry_scheduled`,
@@ -203,7 +209,7 @@ async function runWasmLfsSweep(
       kind === "unverified"
         ? await runUnverifiedLfsSweep(meta.did, configJson, signingKeyHex, bridge)
         : await runLfsGc(meta.did, configJson, signingKeyHex, bridge);
-    await updateLfsDueAfterSweep(storage, dueKey, now, outcome.next_due_at ?? null);
+    await updateLfsDueAfterSweep(storage, dueKey, nowSecs, outcome.next_due_at ?? null);
     if (outcome.deleted > 0) {
       console.log(
         JSON.stringify({
@@ -215,8 +221,8 @@ async function runWasmLfsSweep(
       );
     }
   } catch (err) {
-    const retryAt = now + LFS_SWEEP_RETRY_BACKOFF_SECS;
-    await updateLfsDueAfterSweep(storage, dueKey, now, retryAt);
+    const retryAt = nowSecs + LFS_SWEEP_RETRY_BACKOFF_SECS;
+    await updateLfsDueAfterSweep(storage, dueKey, nowSecs, retryAt);
     console.error(
       JSON.stringify({
         event: `${logPrefix}_failed`,
@@ -235,14 +241,14 @@ export async function runRepoAlarm(
   localRpc: (method: string, payloadJson: string) => Promise<string>,
   sqlHost: SqlHost = createSqlHost(storage),
 ): Promise<void> {
-  const now = nowUnixSecs();
+  const nowSecs = nowUnixSecs();
 
   // 1. Retry undelivered PUBLIC outbox frames to FIREHOSE_DO with exponential backoff.
   const pendingOutbox = alarmRpc<PendingOutboxEntry[]>(
     sqlHost,
     "pendingOutbox",
     { limit: OUTBOX_ALARM_BATCH },
-    now,
+    nowSecs,
   );
   if (pendingOutbox.length > 0) {
     const firehose = env.FIREHOSE_DO.getByName("global");
@@ -253,13 +259,13 @@ export async function runRepoAlarm(
           entry.rev,
           Uint8Array.fromBase64(entry.frame_b64),
         );
-        alarmRpc<null>(sqlHost, "markOutboxDelivered", { rev: entry.rev }, now);
+        alarmRpc<null>(sqlHost, "markOutboxDelivered", { rev: entry.rev }, nowSecs);
       } catch (err) {
         const failure = alarmRpc<OutboxFailureInfo | null>(
           sqlHost,
           "recordOutboxFailure",
           { rev: entry.rev },
-          now,
+          nowSecs,
         );
         console.error(
           JSON.stringify({
@@ -267,7 +273,7 @@ export async function runRepoAlarm(
             repo: meta.did,
             rev: entry.rev,
             attempts: failure?.attempts ?? entry.attempts + 1,
-            next_retry_at: failure?.next_retry_at_secs ?? now,
+            next_retry_at: failure?.next_retry_at_secs ?? nowSecs,
             error: err instanceof Error ? err.message : String(err),
           }),
         );
@@ -276,9 +282,9 @@ export async function runRepoAlarm(
   }
 
   // 2. Run due LSM packfile compaction via WASM (or offload.ts when configured).
-  if (alarmRpc<boolean>(sqlHost, "takeDueCompaction", {}, now)) {
+  if (alarmRpc<boolean>(sqlHost, "takeDueCompaction", {}, nowSecs)) {
     const packs = unwrapRpcEnvelope<PackAlarmMeta[]>(
-      doRepoRpc(sqlHost, "listPackHeaders", "{}", now, now * 1000, null).envelopeJson,
+      doRepoRpc(sqlHost, "listPackHeaders", "{}", nowSecs, nowUnixMicros(), null).envelopeJson,
     );
     const hasActivePacks = packs.some((p) => p.state === "Active");
     if (!hasActivePacks) {
@@ -289,7 +295,7 @@ export async function runRepoAlarm(
         await scheduleCompactionRetry(
           storage,
           sqlHost,
-          now,
+          nowSecs,
           meta.did,
           "PRUSIK_SIGNING_KEY_HEX secret is not configured",
         );
@@ -317,7 +323,7 @@ export async function runRepoAlarm(
           await scheduleCompactionRetry(
             storage,
             sqlHost,
-            now,
+            nowSecs,
             meta.did,
             err instanceof Error ? err.message : String(err),
           );
@@ -326,12 +332,12 @@ export async function runRepoAlarm(
     }
   }
 
-  // 3. Delete retired packs past `retiring_at <= now` from R2 and SQLite.
+  // 3. Delete retired packs past `retiring_at <= nowSecs` from R2 and SQLite.
   const retiredPacks = alarmRpc<PackAlarmMeta[]>(
     sqlHost,
     "expiredRetiringPacks",
     { limit: RETIRED_PACK_ALARM_BATCH },
-    now,
+    nowSecs,
   );
   if (retiredPacks.length > 0) {
     const packIds = retiredPacks.map((p) => p.pack_id);
@@ -342,14 +348,14 @@ export async function runRepoAlarm(
       if (remoteKeys.length > 0) {
         await env.OBJECTS.delete(remoteKeys);
       }
-      alarmRpc<number>(sqlHost, "deleteRetiredPacks", { pack_ids: packIds }, now);
+      alarmRpc<number>(sqlHost, "deleteRetiredPacks", { pack_ids: packIds }, nowSecs);
     } catch (err) {
-      const retryAt = now + RETIRED_PACK_RETRY_BACKOFF_SECS;
+      const retryAt = nowSecs + RETIRED_PACK_RETRY_BACKOFF_SECS;
       alarmRpc<number>(
         sqlHost,
         "deferRetiringPacks",
         { pack_ids: packIds, next_retiring_at_secs: retryAt },
-        now,
+        nowSecs,
       );
       console.error(
         JSON.stringify({
@@ -365,28 +371,28 @@ export async function runRepoAlarm(
 
   // 3b. Sweep abandoned unverified R2 LFS blobs when due.
   const lfsUnverifiedDueAt = await storage.get<number>(LFS_UNVERIFIED_DUE_KEY);
-  if (lfsUnverifiedDueAt !== undefined && lfsUnverifiedDueAt <= now) {
+  if (lfsUnverifiedDueAt !== undefined && lfsUnverifiedDueAt <= nowSecs) {
     await runWasmLfsSweep(
       storage,
       env,
       meta,
       localRpc,
       LFS_UNVERIFIED_DUE_KEY,
-      now,
+      nowSecs,
       "unverified",
     );
   }
 
   // 3c. Garbage-collect verified unreferenced LFS objects when due.
   const lfsUnreferencedDueAt = await storage.get<number>(LFS_UNREFERENCED_DUE_KEY);
-  if (lfsUnreferencedDueAt !== undefined && lfsUnreferencedDueAt <= now) {
+  if (lfsUnreferencedDueAt !== undefined && lfsUnreferencedDueAt <= nowSecs) {
     await runWasmLfsSweep(
       storage,
       env,
       meta,
       localRpc,
       LFS_UNREFERENCED_DUE_KEY,
-      now,
+      nowSecs,
       "unreferenced",
     );
   }

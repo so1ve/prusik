@@ -74,6 +74,25 @@ fn document_url_handles_did_plc_and_did_web_variants() {
             .as_str(),
         "https://localhost:3000/.well-known/did.json"
     );
+
+    for bad in [
+        "did:web:example.com:.",
+        "did:web:example.com:..",
+        "did:web:example.com:users:..:admin",
+        "did:web:example.com:a%2fb",
+        "did:web:example.com:a%2Fb",
+        "did:web:example.com:%2e%2e",
+        "did:web:example.com:.%2E",
+    ] {
+        let did = AccountDid::new(bad).unwrap();
+        assert!(
+            matches!(
+                document_url(&did, &plc),
+                Err(AtprotoError::UnresolvableDid(_))
+            ),
+            "expected UnresolvableDid for {bad}"
+        );
+    }
 }
 
 #[test]
@@ -242,6 +261,89 @@ fn resolve_handle_enforces_bidirectional_also_known_as() {
             .await
             .unwrap_err();
         assert!(matches!(err, AtprotoError::HandleMismatch { .. }));
+
+        // Persistent HandleMismatch is negatively cached without issuing new
+        // HTTP requests until the negative TTL expires.
+        let reqs_after_mismatch = http.recorded_requests().len();
+        let neg = cache
+            .resolve_handle(&http, &Handle::new("impostor.example.com").unwrap())
+            .await
+            .unwrap_err();
+        assert!(matches!(neg, AtprotoError::NegativelyCached(_)));
+        assert_eq!(http.recorded_requests().len(), reqs_after_mismatch);
+    });
+}
+
+#[test]
+fn resolve_handle_refreshes_stale_cached_did_once_and_recovers_on_handle_rename() {
+    let signer = K256Signer::from_slice(&[12u8; 32]).unwrap();
+    let did = AccountDid::new("did:plc:alice").unwrap();
+    let old_handle = Handle::new("old.example.com").unwrap();
+    let new_handle = Handle::new("new.example.com").unwrap();
+
+    let http = mock_doh_actor(
+        did.as_str(),
+        old_handle.as_str(),
+        &signer.multikey(),
+        Some("did:plc:alice"),
+        |_req| Ok(status_response(http::StatusCode::NOT_FOUND)),
+    );
+    let clock = Arc::new(ManualClock::new(1_000_000_000));
+    let cache = new_cache(&clock);
+
+    futures::executor::block_on(async {
+        // Warm DID cache with the old handle.
+        let initial = cache.resolve(&http, &did).await.unwrap();
+        assert!(initial.claims_handle(&old_handle));
+
+        // Actor renames handle in PLC document; cached DID doc is now stale.
+        http.register_did_actor(
+            did.as_str(),
+            new_handle.as_str(),
+            &signer.multikey(),
+            Some("https://pds.example.com"),
+            None,
+        );
+
+        let recovered = cache.resolve_handle(&http, &new_handle).await.unwrap();
+        assert_eq!(recovered.did, did);
+        assert!(recovered.claims_handle(&new_handle));
+
+        // Subsequent lookup hits both caches with zero HTTP calls.
+        let reqs_after_recover = http.recorded_requests().len();
+        let cached = cache.resolve_handle(&http, &new_handle).await.unwrap();
+        assert_eq!(cached.did, did);
+        assert_eq!(http.recorded_requests().len(), reqs_after_recover);
+
+        // Now resolve an unclaimed handle against a fresh (uncached) DID: no
+        // redundant refresh, and the mismatch is immediately negatively cached.
+        let eve_did = AccountDid::new("did:plc:eve").unwrap();
+        let impostor = Handle::new("fake.example.com").unwrap();
+        let http2 = mock_doh_actor(
+            eve_did.as_str(),
+            "eve.example.com",
+            &signer.multikey(),
+            Some("did:plc:eve"),
+            |_req| Ok(status_response(http::StatusCode::NOT_FOUND)),
+        );
+        let cache2 = new_cache(&clock);
+        assert!(matches!(
+            cache2.resolve_handle(&http2, &impostor).await.unwrap_err(),
+            AtprotoError::HandleMismatch { .. }
+        ));
+        let plc_fetches = http2
+            .recorded_requests()
+            .iter()
+            .filter(|r| r.url.path() == "/did:plc:eve")
+            .count();
+        assert_eq!(plc_fetches, 1);
+
+        let total_before_neg = http2.recorded_requests().len();
+        assert!(matches!(
+            cache2.resolve_handle(&http2, &impostor).await.unwrap_err(),
+            AtprotoError::NegativelyCached(_)
+        ));
+        assert_eq!(http2.recorded_requests().len(), total_before_neg);
     });
 }
 

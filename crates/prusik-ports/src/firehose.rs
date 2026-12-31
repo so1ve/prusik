@@ -2,7 +2,7 @@ use bytes::Bytes;
 use prusik_types::{RepoDid, Tid};
 use serde::{Deserialize, Serialize};
 use serde_with::base64::Base64;
-use serde_with::{IfIsHumanReadable, serde_as};
+use serde_with::serde_as;
 
 use crate::{MaybeSend, PortError, portable_async_trait};
 
@@ -14,7 +14,7 @@ pub struct FirehoseFrame {
     pub repo_did: RepoDid,
     pub rev: Tid,
     #[serde(rename = "bytes_b64")]
-    #[serde_as(as = "IfIsHumanReadable<Base64>")]
+    #[serde_as(as = "Base64")]
     pub bytes: Bytes,
 }
 

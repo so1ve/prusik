@@ -359,12 +359,6 @@ pub fn is_indexer_read(nsid: &str) -> bool {
     lookup_endpoint(nsid).is_some_and(|spec| spec.flags.contains(AccessFlags::INDEXER_READ))
 }
 
-/// Returns `true` when `nsid` is one of the 9 default read methods seeded into
-/// `org.tangled.space.indexer.allow` for newly created private repositories.
-pub fn is_default_indexer_read(nsid: &str) -> bool {
-    lookup_endpoint(nsid).is_some_and(|spec| spec.flags.contains(AccessFlags::DEFAULT_INDEXER_READ))
-}
-
 /// Returns `true` when `(method, path)` targets a large-payload XRPC upload
 /// endpoint (`POST /xrpc/com.atproto.repo.uploadBlob` or
 /// `POST /xrpc/org.tangled.temp.server.uploadBlob`).
@@ -490,9 +484,7 @@ mod tests {
         assert!(!is_git_linkable(ReceivePackProbe::NSID));
 
         assert!(is_indexer_read(ListSpaces::NSID));
-        assert!(is_default_indexer_read(ListSpaces::NSID));
         assert!(is_indexer_read(GitGetTree::NSID));
-        assert!(!is_default_indexer_read(GitGetTree::NSID));
         assert!(!is_indexer_read(CreateRepo::NSID));
 
         assert!(is_large_body_xrpc(

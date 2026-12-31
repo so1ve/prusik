@@ -37,9 +37,9 @@ pub use endpoints::{
     RedeemInviteCode, RefreshLease, RegisterNotify, RepairHandover, RequestCrawl, ReserveKey,
     ResolveHandle, SeedRepo, SetDefaultBranch, SubmitPatch, SyncGetBlob, SyncGetBlocks,
     SyncGetLatestCommit, SyncGetRecord, SyncGetRepo, SyncGetRepoStatus, SyncListBlobs,
-    SyncListRepos, UploadBlob, UploadPackProbe, default_indexer_read_lxms, is_default_indexer_read,
-    is_git_linkable, is_indexer_read, is_large_body_xrpc, is_spindle_read, is_xrpc_linkable,
-    lookup_endpoint, lookup_inbound,
+    SyncListRepos, UploadBlob, UploadPackProbe, default_indexer_read_lxms, is_git_linkable,
+    is_indexer_read, is_large_body_xrpc, is_spindle_read, is_xrpc_linkable, lookup_endpoint,
+    lookup_inbound,
 };
 pub use prusik_macros::XrpcQuery;
 use prusik_types::WireError;
@@ -142,10 +142,6 @@ impl AccessFlags {
 
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
-    }
-
-    pub const fn bits(self) -> u8 {
-        self.0
     }
 }
 

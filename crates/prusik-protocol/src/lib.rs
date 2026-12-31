@@ -5,8 +5,8 @@
 //!   policy flags, shared wire DTOs, and portable [`xrpc::XrpcClient`].
 //! - [`lfs`]: pure Git LFS Batch API v1 protocol DTOs, constants, and error
 //!   types.
-//! - [`http_preconditions`]: RFC 9110 `If-None-Match`, `If-Range`, and single
-//!   byte-range HTTP precondition helpers.
+//! - [`http_preconditions`]: RFC 9110 `If-Match`, `If-None-Match`, `If-Range`,
+//!   and single byte-range HTTP precondition helpers.
 //! - [`ssh`]: `PrusikSsh` internal HMAC-SHA256 SSH gateway authentication
 //!   protocol.
 //!
@@ -19,3 +19,5 @@ pub mod http_preconditions;
 pub mod lfs;
 pub mod ssh;
 pub mod xrpc;
+
+pub use http_preconditions::if_match_fails;

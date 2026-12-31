@@ -100,25 +100,34 @@ export function buildContainerEnv(env: Env): Record<string, string> {
  */
 export class ComputeContainer extends DurableObject<Env> {
   private readyPromise: Promise<void> | null = null;
+  private isReady = false;
 
   private async ensureReady(container: Container): Promise<Fetcher> {
     const port = container.getTcpPort(CONTAINER_PORT);
     if (!container.running) {
+      this.isReady = false;
+    }
+
+    if (!this.isReady) {
       this.readyPromise ??= (async () => {
-        container.start({
-          entrypoint: ["/usr/local/bin/prusik", "compute"],
-          env: buildContainerEnv(this.env),
-          enableInternet: true,
-        });
+        if (!container.running) {
+          container.start({
+            entrypoint: ["/usr/local/bin/prusik", "compute"],
+            env: buildContainerEnv(this.env),
+            enableInternet: true,
+          });
+        }
 
         // Wait briefly for `prusik compute` to bind `:8080` before streaming the
         // caller's request body so cold-start POST payloads are not lost.
         const ready = await waitForContainerReady(port);
         if (!ready) {
+          this.isReady = false;
           throw new ContainerUnavailableError(
             `compute container failed to become ready on /xrpc/_health after ${STARTUP_POLL_ATTEMPTS} attempts`,
           );
         }
+        this.isReady = true;
       })().finally(() => {
         this.readyPromise = null;
       });

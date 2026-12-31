@@ -23,18 +23,15 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub use backend::{
-    BackendHttpBody, BackendHttpRequest, BackendHttpResponse, ExternalHttpRequest, HttpSshBackend,
-    InProcessSshBackend, SshBackend, SshBackendError,
-};
-pub use host_key::{HostKeySource, load_or_generate_host_key, write_secret_file};
-pub use identity::OwnerClaim;
+pub use backend::{HttpSshBackend, InProcessSshBackend, SshBackend};
+pub use host_key::{HostKeyOrigin, HostKeySource, load_or_generate_host_key, write_secret_file};
 pub use proxy::TrustedProxies;
 use prusik_types::PackLimits;
 use russh::keys::PrivateKey;
 use russh::server::{Config, Server};
 use russh::{MethodKind, MethodSet, Preferred, SshId, compression, kex};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -45,6 +42,8 @@ const DEFAULT_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const DEFAULT_AUTH_REJECTION_TIME: Duration = Duration::from_millis(250);
 const DEFAULT_DRAIN_GRACE: Duration = Duration::from_secs(30);
+const DEFAULT_MAX_CONNECTIONS: usize = 256;
+const DEFAULT_MAX_CHANNELS: usize = 32;
 
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(250);
 const EVENT_BUFFER_SIZE: usize = 64;
@@ -60,8 +59,13 @@ const PQ_KEX: &[kex::Name] = &[
 /// Errors returned while initializing or running the SSH server.
 #[derive(Debug, thiserror::Error)]
 pub enum SshError {
-    #[error("SSH host key {path}: {message}")]
-    HostKey { path: String, message: String },
+    #[error("SSH host key ({origin}): {message}")]
+    HostKey {
+        origin: HostKeyOrigin,
+        message: String,
+    },
+    #[error("invalid SSH backend configuration: {0}")]
+    InvalidConfig(String),
     #[error("SSH server I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -70,11 +74,11 @@ pub enum SshError {
 pub struct SshServerConfig {
     pub host_key: PrivateKey,
     pub proxy_protocol_from: TrustedProxies,
-    pub inactivity_timeout: Duration,
-    pub keepalive_interval: Duration,
     pub auth_rejection_time: Duration,
     pub drain_grace: Duration,
     pub pack_limits: PackLimits,
+    pub max_connections: usize,
+    pub max_channels: usize,
 }
 
 impl SshServerConfig {
@@ -82,21 +86,16 @@ impl SshServerConfig {
         Self {
             host_key,
             proxy_protocol_from: TrustedProxies::default(),
-            inactivity_timeout: DEFAULT_INACTIVITY_TIMEOUT,
-            keepalive_interval: DEFAULT_KEEPALIVE_INTERVAL,
             auth_rejection_time: DEFAULT_AUTH_REJECTION_TIME,
             drain_grace: DEFAULT_DRAIN_GRACE,
             pack_limits: PackLimits::native_default(),
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            max_channels: DEFAULT_MAX_CHANNELS,
         }
     }
 
     pub fn with_proxy_protocol_from(mut self, proxies: TrustedProxies) -> Self {
         self.proxy_protocol_from = proxies;
-        self
-    }
-
-    pub fn with_pack_limits(mut self, pack_limits: PackLimits) -> Self {
-        self.pack_limits = pack_limits;
         self
     }
 }
@@ -113,9 +112,10 @@ fn build_russh_config(cfg: &SshServerConfig) -> Arc<Config> {
     russh_cfg.server_id = SshId::Standard(Cow::Borrowed("SSH-2.0-prusik"));
     russh_cfg.keys = vec![cfg.host_key.clone()];
     russh_cfg.methods = MethodSet::from(&[MethodKind::PublicKey][..]);
-    russh_cfg.inactivity_timeout = Some(cfg.inactivity_timeout);
-    russh_cfg.keepalive_interval = Some(cfg.keepalive_interval);
+    russh_cfg.inactivity_timeout = Some(DEFAULT_INACTIVITY_TIMEOUT);
+    russh_cfg.keepalive_interval = Some(DEFAULT_KEEPALIVE_INTERVAL);
     russh_cfg.auth_rejection_time = cfg.auth_rejection_time;
+    russh_cfg.max_channels = cfg.max_channels.max(1);
     russh_cfg.event_buffer_size = EVENT_BUFFER_SIZE;
     russh_cfg.preferred = Preferred {
         kex: Cow::Owned(pq_first(PQ_KEX, &Preferred::DEFAULT.kex)),
@@ -140,17 +140,27 @@ fn is_transient_accept_error(err: &std::io::Error) -> bool {
 /// `config.drain_grace`.
 pub async fn serve(
     listener: TcpListener,
-    backend: Arc<dyn SshBackend>,
+    backend: impl Into<SshBackend>,
     config: SshServerConfig,
     shutdown: CancellationToken,
 ) -> Result<(), SshError> {
+    let backend = backend.into().into_ops();
     let russh_cfg = build_russh_config(&config);
     let trusted_proxies = Arc::new(config.proxy_protocol_from);
+    let conn_limit = Arc::new(Semaphore::new(config.max_connections.max(1)));
     let drain_grace = config.drain_grace;
     let pack_limits = config.pack_limits;
     let tracker = TaskTracker::new();
 
     loop {
+        let permit = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            res = Arc::clone(&conn_limit).acquire_owned() => match res {
+                Ok(permit) => permit,
+                Err(_) => break,
+            },
+        };
         let accepted = tokio::select! {
             biased;
             () = shutdown.cancelled() => break,
@@ -160,6 +170,7 @@ pub async fn serve(
             Ok(pair) => pair,
             Err(err) if is_transient_accept_error(&err) => continue,
             Err(err) => {
+                drop(permit);
                 tracing::warn!(error = %err, "SSH accept failed; backing off");
                 tokio::select! {
                     biased;
@@ -174,11 +185,18 @@ pub async fn serve(
         let backend = Arc::clone(&backend);
         let trusted_proxies = Arc::clone(&trusted_proxies);
         let session_tracker = tracker.clone();
+        let session_shutdown = shutdown.child_token();
 
         tracker.spawn(async move {
+            let _permit = permit;
             let _ = stream.set_nodelay(true);
             if trusted_proxies.contains(peer.ip()) {
-                match proxy::read_v1(&mut stream).await {
+                let proxy_res = tokio::select! {
+                    biased;
+                    () = session_shutdown.cancelled() => return,
+                    res = proxy::read_v1(&mut stream) => res,
+                };
+                match proxy_res {
                     Ok(Some(client_ip)) => peer.set_ip(client_ip),
                     Ok(None) => {}
                     Err(MalformedProxyHeader) => {
@@ -191,11 +209,22 @@ pub async fn serve(
                 backend,
                 tracker: session_tracker,
                 pack_limits,
+                shutdown: session_shutdown.clone(),
             };
             let handler = server.new_client(Some(peer));
-            if let Ok(session) = russh::server::run_stream(russh_cfg, stream, handler).await {
-                let _ = session.await;
+            let started = tokio::select! {
+                biased;
+                () = session_shutdown.cancelled() => return,
+                res = russh::server::start_stream(russh_cfg, stream, handler) => res,
+            };
+            if let Ok((_handle, session_fut)) = started {
+                tokio::select! {
+                    biased;
+                    () = session_shutdown.cancelled() => {}
+                    _ = session_fut => {}
+                }
             }
+            session_shutdown.cancel();
         });
     }
 

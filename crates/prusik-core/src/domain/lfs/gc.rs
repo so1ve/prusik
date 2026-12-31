@@ -366,12 +366,12 @@ pub async fn sweep_unreferenced_lfs(
 
     let mut deleted = 0u64;
     for chunk in unreferenced.chunks(LFS_GC_DELETE_BATCH_SIZE) {
+        deleted = deleted.saturating_add(svc.meta.delete_lfs_objects(repo, chunk).await?);
         let keys: Vec<String> = chunk
             .iter()
             .map(|digest| lfs_object_key(repo, &LfsOid::from_digest(*digest)))
             .collect();
         svc.objects.delete_batch(&keys).await?;
-        deleted = deleted.saturating_add(svc.meta.delete_lfs_objects(repo, chunk).await?);
     }
     svc.sync_repo_storage_bytes(repo).await;
     Ok(LfsSweepOutcome {

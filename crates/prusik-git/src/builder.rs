@@ -497,6 +497,9 @@ async fn walk_commits_standard(
                     .await?;
             }
             Paint::Uninteresting => {
+                if client_shallow.contains(&oid) {
+                    continue;
+                }
                 walk.expand_uninteresting(reader, parents, &shallow_stops, cache)
                     .await?;
             }
@@ -521,26 +524,44 @@ async fn walk_commits_shallow(
     let shallow_stops: Vec<Oid> = client_shallow.iter().copied().collect();
 
     // 1. Collect `deepen-not` commits and all their ancestors (excluded from
-    //    the shallow walk).
+    //    the shallow walk), peeling annotated tags to their target commit.
     let mut excluded: HashSet<Oid> = HashSet::new();
     if !deepen.not.is_empty() {
         let refs = reader.meta().list_refs(reader.repo()).await?;
-        let mut not_queue: VecDeque<Oid> = VecDeque::new();
+        let mut raw_not_oids: Vec<Oid> = Vec::new();
         for spec in &deepen.not {
             if let Ok(oid) = Oid::from_hex(spec) {
-                if excluded.insert(oid) {
-                    not_queue.push_back(oid);
-                }
+                raw_not_oids.push(oid);
             } else {
                 for (name, &oid) in &refs.refs {
-                    if (name.as_str() == spec
+                    if name.as_str() == spec
                         || name.as_str().strip_prefix("refs/heads/") == Some(spec)
-                        || name.as_str().strip_prefix("refs/tags/") == Some(spec))
-                        && excluded.insert(oid)
+                        || name.as_str().strip_prefix("refs/tags/") == Some(spec)
                     {
-                        not_queue.push_back(oid);
+                        raw_not_oids.push(oid);
                     }
                 }
+            }
+        }
+        raw_not_oids.sort_unstable();
+        raw_not_oids.dedup();
+
+        let mut not_queue: VecDeque<Oid> = VecDeque::new();
+        let not_locs = reader.lookup_locations(&raw_not_oids).await?;
+        for (oid, loc) in raw_not_oids.into_iter().zip(not_locs) {
+            let Some(loc) = loc else {
+                continue;
+            };
+            let target_oid = match loc.kind {
+                ObjectKind::Commit => oid,
+                ObjectKind::Tag => match reader.peel_tag_chain(oid).await? {
+                    Some((_, ObjectKind::Commit, target)) => target,
+                    Some(_) | None => continue,
+                },
+                ObjectKind::Tree | ObjectKind::Blob => continue,
+            };
+            if excluded.insert(target_oid) {
+                not_queue.push_back(target_oid);
             }
         }
         let not_starts: Vec<Oid> = not_queue.iter().copied().collect();
@@ -764,7 +785,12 @@ async fn walk_filtered_trees(
         if selected_set.insert(tree_oid) {
             selected_oids.push(tree_oid);
         }
-        frontier.push((tree_oid, rem));
+        // Leaf-depth trees (`rem == Some(1)`) are included in the pack, but
+        // neither their child subtrees nor child blobs are permitted, so do not
+        // fetch and discard their bytes.
+        if budget > 1 {
+            frontier.push((tree_oid, rem));
+        }
     }
 
     for _depth in 0..MAX_TREE_NESTING {
@@ -778,11 +804,10 @@ async fn walk_filtered_trees(
         for (tree_oid, rem) in frontier {
             let next_rem = rem.map(|d| d.saturating_sub(1));
             let next_budget = next_rem.unwrap_or(u32::MAX);
-            // If next_budget == 0, neither child subtrees nor child blobs at
-            // depth+1 are permitted.
-            if next_budget == 0 {
-                continue;
-            }
+            debug_assert!(
+                next_budget > 0,
+                "leaf-depth trees are not pushed to frontier"
+            );
             let Some((kind, bytes)) = fetched.get(&tree_oid) else {
                 return Err(GitError::MissingObject(tree_oid));
             };
@@ -817,7 +842,9 @@ async fn walk_filtered_trees(
                         if selected_set.insert(child) {
                             selected_oids.push(child);
                         }
-                        next_frontier.push((child, next_rem));
+                        if next_budget > 1 {
+                            next_frontier.push((child, next_rem));
+                        }
                     }
                     EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => {
                         if !takes_blobs || selected_set.contains(&child) || !blob_seen.insert(child)

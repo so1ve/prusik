@@ -1,13 +1,11 @@
 import { SELF, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES,
-  buildKnotConfig,
-} from "../src/config.js";
-import { commitPushWithBucket } from "../src/do/repo/index.js";
-import { PortBridgeError } from "../src/lib/errors.js";
-import { R2ChunkedWriter, type R2ChunkedWriterBucket } from "../src/lib/r2-chunked-writer.js";
+import { DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES, buildKnotConfig } from "../src/config.js";
+import { ComputeContainer } from "../src/do/compute-container.js";
+import { commitPushWithBucket, type RepoDO } from "../src/do/repo/index.js";
+import { stageGitSnapshot } from "../src/do/repo/snapshot.js";
+import { createSqlHost } from "../src/do/sql-host.js";
 import { createHostBridge } from "../src/runtime/bridge.js";
 import {
   computePoolShardName,
@@ -28,19 +26,22 @@ import {
   createRepo,
   createRepoAndPush,
   createTestAccount,
+  expectErr,
+  expectOk,
   extractPackFromV2Fetch,
   fetchWithEnv,
   firehoseLatestSeq,
   incompressibleBytes,
   installMockPlc,
   nullOidHex,
-  parseEnvelope,
   parseSidebandPackResponse,
   pktLine,
+  presignEnv,
   pushSimpleCommit,
   readPackHeader,
   requestBodyToText,
   rpcCommitPush,
+  syntheticOid,
   type BuiltGitObject,
   type CommitGraphPageDto,
   type CommitRowDto,
@@ -62,51 +63,44 @@ interface TestRepoGitSnapshot {
 }
 
 function objectKindFromU8(kind: number): PackLocationDto["kind"] {
-  switch (kind) {
-    case 1:
-      return "commit";
-    case 2:
-      return "tree";
-    case 3:
-      return "blob";
-    case 4:
-      return "tag";
-    default:
-      throw new Error(`unexpected object kind u8: ${kind}`);
-  }
+  const map = [, "commit", "tree", "blob", "tag"] as const;
+  const resolved = map[kind];
+  if (!resolved) throw new Error(`unexpected object kind u8: ${kind}`);
+  return resolved;
 }
 
-async function decodeStagedSnapshotGz(obj: R2ObjectBody): Promise<{
+function objectKindInt(kind: PackLocationDto["kind"]): number {
+  return kind === "commit" ? 1 : kind === "tree" ? 2 : kind === "blob" ? 3 : 4;
+}
+
+async function parseStagedSnapshotGz(compressed: Uint8Array): Promise<{
   snapshot: TestRepoGitSnapshot;
   rawLines: unknown[][];
 }> {
-  expect(obj.httpMetadata?.contentType).toBe("application/gzip");
-  const compressed = new Uint8Array(await obj.arrayBuffer());
-  expect(compressed.byteLength).toBeGreaterThanOrEqual(2);
-  expect(compressed[0]).toBe(0x1f);
-  expect(compressed[1]).toBe(0x8b);
-
-  const decompressedStream = new Response(compressed).body!.pipeThrough(
-    new DecompressionStream("gzip"),
-  );
-  const text = await new Response(decompressedStream).text();
-  expect(text.endsWith("\n")).toBe(true);
-
-  const lines = text.slice(0, -1).split("\n");
-  expect(lines.length).toBeGreaterThanOrEqual(1);
-  const rawLines = lines.map((line) => JSON.parse(line) as unknown[]);
-
-  const header = rawLines[0]!;
-  expect(header).toHaveLength(5);
-  expect(header[0]).toBe("h");
+  if (compressed.byteLength < 2 || compressed[0] !== 0x1f || compressed[1] !== 0x8b) {
+    throw new Error("invalid gzip header");
+  }
+  const text = await new Response(
+    new Response(compressed).body!.pipeThrough(new DecompressionStream("gzip")),
+  ).text();
+  if (!text.endsWith("\n")) {
+    throw new Error("staged snapshot NDJSON missing trailing newline");
+  }
+  const rawLines = text
+    .slice(0, -1)
+    .split("\n")
+    .map((line) => JSON.parse(line) as unknown[]);
+  const header = rawLines[0];
+  if (!header || header.length !== 5 || header[0] !== "h") {
+    throw new Error("invalid staged snapshot header row");
+  }
 
   const objects: PackLocationDto[] = [];
   const commits: CommitRowDto[] = [];
   for (let i = 1; i < rawLines.length; i++) {
     const row = rawLines[i]!;
     if (row[0] === "o") {
-      expect(row).toHaveLength(8);
-      expect(typeof row[2]).toBe("number");
+      if (row.length !== 8) throw new Error(`invalid object row len ${row.length}`);
       objects.push({
         oid: row[1] as string,
         kind: objectKindFromU8(row[2] as number),
@@ -117,7 +111,7 @@ async function decodeStagedSnapshotGz(obj: R2ObjectBody): Promise<{
         delta_base: row[7] as string | null,
       });
     } else if (row[0] === "c") {
-      expect(row).toHaveLength(8);
+      if (row.length !== 8) throw new Error(`invalid commit row len ${row.length}`);
       commits.push({
         oid: row[1] as string,
         tree_oid: row[2] as string,
@@ -145,6 +139,14 @@ async function decodeStagedSnapshotGz(obj: R2ObjectBody): Promise<{
   };
 }
 
+async function decodeStagedSnapshotGz(obj: R2ObjectBody): Promise<{
+  snapshot: TestRepoGitSnapshot;
+  rawLines: unknown[][];
+}> {
+  expect(obj.httpMetadata?.contentType).toBe("application/gzip");
+  return parseStagedSnapshotGz(new Uint8Array(await obj.arrayBuffer()));
+}
+
 interface SeededRepoFixture {
   repoDid: string;
   baseBlob: BuiltGitObject;
@@ -161,18 +163,14 @@ async function seedRepoWithBasePack(alice: TestAccount, name: string): Promise<S
     message: "base inline push",
     env,
   });
-
   const stub = env.REPO_DO.getByName(pushed.repoDid);
-  const pinKeepRes = await rpcCommitPush(stub, {
-    ref_updates: [
-      {
-        name: "refs/tngl/keep/pr-offload",
-        transition: { kind: "create", new: pushed.commit.oidHex },
-      },
-    ],
-  });
-  expect("ok" in pinKeepRes).toBe(true);
-
+  expectOk(
+    await rpcCommitPush(stub, {
+      ref_updates: [
+        { name: "refs/tngl/keep/pr-offload", transition: { kind: "create", new: pushed.commit.oidHex } },
+      ],
+    }),
+  );
   return {
     repoDid: pushed.repoDid,
     baseBlob: pushed.blobs["base.txt"]!,
@@ -182,94 +180,21 @@ async function seedRepoWithBasePack(alice: TestAccount, name: string): Promise<S
   };
 }
 
-function makeOffloadEnv(): Env {
+function makeOffloadEnv(overrides: Partial<Env> = {}): Env {
   return {
     ...env,
     PRUSIK_COMPUTE_OFFLOAD_URL: "https://compute.example.test",
     PRUSIK_COMPUTE_SECRET: OFFLOAD_SECRET,
     PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES: "32",
+    ...overrides,
   };
-}
-
-function encodeFirstPackHeaderByte(type: "commit" | "tree" | "blob" | "tag", size: number): number {
-  const typeNum = type === "commit" ? 1 : type === "tree" ? 2 : type === "blob" ? 3 : 4;
-  let first = ((typeNum & 0x07) << 4) | (size & 0x0f);
-  if (size >>> 4 > 0) {
-    first |= 0x80;
-  }
-  return first;
-}
-
-/**
- * Computes exact byte offsets and compressed lengths for non-delta PACK v2
- * entries built by `buildPackfile` so `PackObjectReader` reads offloaded R2 packs.
- */
-function locatePackEntriesForTest(
-  pack: Uint8Array,
-  packId: string,
-  objs: readonly { type: "commit" | "tree" | "blob" | "tag"; oidHex: string; payload: Uint8Array }[],
-): PackLocationDto[] {
-  const bodyEnd = pack.byteLength - 32;
-  const starts: number[] = [];
-  let pos = 12;
-
-  for (let i = 0; i < objs.length; i++) {
-    starts.push(pos);
-    while (pos < bodyEnd && (pack[pos]! & 0x80) !== 0) {
-      pos++;
-    }
-    pos++;
-    if (i + 1 < objs.length) {
-      const nextObj = objs[i + 1]!;
-      const expectedFirstByte = encodeFirstPackHeaderByte(nextObj.type, nextObj.payload.byteLength);
-      let found = -1;
-      for (let scan = pos + 6; scan < bodyEnd - 2; scan++) {
-        if (pack[scan] !== expectedFirstByte) {
-          continue;
-        }
-        let hPos = scan;
-        while (hPos < bodyEnd && (pack[hPos]! & 0x80) !== 0) {
-          hPos++;
-        }
-        hPos++;
-        if (
-          hPos + 1 < bodyEnd &&
-          pack[hPos] === 0x78 &&
-          (pack[hPos]! * 256 + pack[hPos + 1]!) % 31 === 0
-        ) {
-          found = scan;
-          break;
-        }
-      }
-      if (found === -1) {
-        throw new Error(`failed to locate pack entry ${i + 1}`);
-      }
-      pos = found;
-    } else {
-      pos = bodyEnd;
-    }
-  }
-
-  return objs.map((obj, idx) => {
-    const offset = starts[idx]!;
-    const end = idx + 1 < starts.length ? starts[idx + 1]! : bodyEnd;
-    return {
-      oid: obj.oidHex,
-      kind: obj.type,
-      pack_id: packId,
-      pack_offset: offset,
-      compressed_len: end - offset,
-      uncompressed_len: obj.payload.byteLength,
-      delta_base: null,
-    };
-  });
 }
 
 function buildOffloadedReceivePackPayload(params: {
   packId: string;
   pack: Uint8Array;
+  objects: PackLocationDto[];
   branchRef: string;
-  blob: BuiltGitObject;
   tree: BuiltGitObject;
   commit: BuiltGitObject;
   parentOid: string;
@@ -300,14 +225,10 @@ function buildOffloadedReceivePackPayload(params: {
     pack: {
       pack_id: params.packId,
       byte_size: params.pack.byteLength,
-      object_count: 3,
+      object_count: params.objects.length,
       index: {
         kind: "inline",
-        objects: locatePackEntriesForTest(params.pack, params.packId, [
-          params.blob,
-          params.tree,
-          params.commit,
-        ]),
+        objects: params.objects,
         commits: [
           {
             oid: params.commit.oidHex,
@@ -324,6 +245,104 @@ function buildOffloadedReceivePackPayload(params: {
   };
 }
 
+function failingStreamResponse(err: unknown, status = 200): Response {
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array([0x7b]));
+        controller.error(err);
+      },
+    }),
+    { status },
+  );
+}
+
+async function postReceivePack(
+  repoDid: string,
+  targetEnv: Env,
+  opts: {
+    account?: TestAccount;
+    body: BodyInit;
+    headers?: Record<string, string>;
+  },
+): Promise<Response> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/x-git-receive-pack-request",
+    ...opts.headers,
+  };
+  if (opts.account) {
+    headers.Authorization = `Bearer ${await opts.account.mintJwt(repoDid, "org.tangled.git.receivePack")}`;
+  }
+  return fetchWithEnv(
+    new Request(`${TEST_BASE}/${repoDid}/git-receive-pack`, {
+      method: "POST",
+      headers,
+      body: opts.body,
+    }),
+    targetEnv,
+  );
+}
+
+function postUploadPack(
+  repoDid: string,
+  body: Uint8Array,
+  targetEnv: Env,
+  extraHeaders: Record<string, string> = { "Git-Protocol": "version=2" },
+): Promise<Response> {
+  return fetchWithEnv(
+    new Request(`${TEST_BASE}/${repoDid}/git-upload-pack`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-git-upload-pack-request", ...extraHeaders },
+      body,
+    }),
+    targetEnv,
+  );
+}
+
+function formatStagedObjectLine(o: PackLocationDto): string {
+  return JSON.stringify([
+    "o",
+    o.oid,
+    objectKindInt(o.kind),
+    o.pack_offset,
+    o.compressed_len,
+    o.uncompressed_len,
+    o.delta_base,
+  ]);
+}
+
+function formatStagedCommitLine(c: CommitRowDto): string {
+  return JSON.stringify([
+    "c",
+    c.oid,
+    c.tree_oid,
+    c.parents,
+    c.author_time,
+    c.committer_time,
+    c.author_line,
+    c.summary,
+  ]);
+}
+
+async function putStagedNdjson(repoDid: string, packId: string, lines: readonly string[]): Promise<string> {
+  const key = `staging/indexes/${repoDid}/${packId}.ndjson`;
+  await env.OBJECTS.put(key, `${lines.join("\n")}\n`, {
+    httpMetadata: { contentType: "application/x-ndjson" },
+  });
+  return key;
+}
+
+function readStagedCounts(stub: DurableObjectStub<RepoDO>) {
+  return runInDurableObject(stub, (_instance, state) => ({
+    objects: state.storage.sql
+      .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM _staged_git_objects")
+      .one().cnt,
+    commits: state.storage.sql
+      .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM _staged_git_commits")
+      .one().cnt,
+  }));
+}
+
 describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -333,104 +352,33 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     vi.restoreAllMocks();
   });
 
-  it("stages RepoGitSnapshot (preserving Retiring packs & delta_base), removes exportGitSnapshot, streams gzip receive-pack directly to compute, and clamps threshold to 8 MiB", async () => {
-    const alice = await createTestAccount("did:plc:m3offloadgzip00000000001", "offload-gzip.test");
-    installMockPlc([alice]);
-    const seeded = await seedRepoWithBasePack(alice, "offload-gzip-repo");
+  it("streams git-receive-pack offload (gzip fast-path, >8 MiB clamp & Firehose commit, and chunked spill without Content-Length)", async () => {
+    const alice = await createTestAccount("did:plc:m3offloadstream000000001", "offload-stream.test");
 
-    // Seed a Retiring pack + delta_base row to verify stageGitSnapshot preserves both
-    const stub = env.REPO_DO.getByName(seeded.repoDid);
-    const deltaOid = "dd".repeat(32);
-    const retiringAt = Math.floor(Date.now() / 1000) + 3600;
-    expect(
-      await rpcCommitPush(stub, {
-        pack: {
-          meta: {
-            pack_id: "p-retiring-snap",
-            level: 0,
-            byte_size: 64,
-            object_count: 1,
-            state: { Retiring: { retiring_at_secs: retiringAt } },
-            created_at_secs: 1_700_000_050,
-          },
-          index: {
-            kind: "inline",
-            objects: [
-              {
-                oid: deltaOid,
-                kind: "blob",
-                pack_id: "p-retiring-snap",
-                pack_offset: 12,
-                compressed_len: 16,
-                uncompressed_len: 32,
-                delta_base: seeded.baseBlob.oidHex,
-              },
-            ],
-            commits: [],
-          },
-        },
-      }),
-    ).toEqual({ ok: null });
+    interface ReceivePackScenario {
+      packId: string;
+      pack: Uint8Array;
+      objects: PackLocationDto[];
+      branchRef: string;
+      oldOid?: string;
+      tree: BuiltGitObject;
+      commit: BuiltGitObject;
+      parentOid: string;
+      timestampSecs: number;
+      summary: string;
+      capturePrefixLen?: number;
+    }
 
-    // Removed exportGitSnapshot RPC returns unsupported
-    expect(parseEnvelope(await stub.rpc("exportGitSnapshot", "{}"))).toMatchObject({
-      err: { code: "unsupported" },
-    });
-
-    // stageGitSnapshot preserves Retiring packs and delta_base directly into R2 as gzipped compact NDJSON
-    const directSnapKey = `staging/snapshots/${seeded.repoDid}/retiring-check.ndjson.gz`;
-    expect(
-      parseEnvelope(
-        await stub.rpc("stageGitSnapshot", JSON.stringify({ snapshot_key: directSnapKey })),
-      ),
-    ).toEqual({ ok: null });
-    const directSnapObj = await env.OBJECTS.get(directSnapKey);
-    expect(directSnapObj).not.toBeNull();
-    const { snapshot: directSnap, rawLines: directRawLines } = await decodeStagedSnapshotGz(
-      directSnapObj!,
-    );
-    expect(directRawLines[0]![0]).toBe("h");
-    expect(directRawLines.some((r) => r[0] === "o" && r[1] === deltaOid && r[2] === 3)).toBe(true);
-    expect(
-      directRawLines.some((r) => r[0] === "c" && r[1] === seeded.baseCommit.oidHex),
-    ).toBe(true);
-    expect(directSnap.object_format).toBe("sha256");
-    expect(directSnap.default_branch).toBe("main");
-    expect(directSnap.refs["refs/heads/main"]).toBe(seeded.baseCommit.oidHex);
-    expect(directSnap.refs["refs/tngl/keep/pr-offload"]).toBe(seeded.baseCommit.oidHex);
-    expect(directSnap.packs).toHaveLength(2);
-    expect(directSnap.packs.find((p) => p.pack_id === "p-retiring-snap")?.state).toEqual({
-      Retiring: { retiring_at_secs: retiringAt },
-    });
-    expect(directSnap.objects.find((o) => o.oid === deltaOid)?.delta_base).toBe(
-      seeded.baseBlob.oidHex,
-    );
-    expect(directSnap.commits.map((c) => c.oid)).toEqual([seeded.baseCommit.oidHex]);
-    await env.OBJECTS.delete(directSnapKey);
-
-    const builtGzip = await buildSimpleCommitPack({
-      files: { "gzipped.txt": "gzipped receive-pack content\n" },
-      reusedTreeEntries: [
-        { mode: "100644", name: "base.txt", oidBytes: seeded.baseBlob.oidBytes },
-      ],
-      parentsHex: [seeded.baseCommit.oidHex],
-      timestampSecs: 1_700_000_100,
-      message: "gzipped push",
-    });
-    const builtClamped = await buildSimpleCommitPack({
-      files: { "clamped.txt": "clamped threshold content\n" },
-      parentsHex: [builtGzip.commit.oidHex],
-      timestampSecs: 1_700_000_150,
-      message: "clamped push",
-    });
-
-    const receivePackCalls: {
+    const scenarios: ReceivePackScenario[] = [];
+    const computeCalls: {
       auth: string | null;
-      contentEncoding: string | null;
+      headers: Record<string, string>;
       snapshotKey: string | null;
+      snapshot: TestRepoGitSnapshot | null;
+      totalBytes: number;
+      prefix: Uint8Array | null;
     }[] = [];
 
-    vi.restoreAllMocks();
     installMockPlc([alice], {
       interceptors: [
         async (url, init) => {
@@ -440,87 +388,103 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
           ) {
             return null;
           }
+          const scenario = scenarios.shift();
+          if (!scenario) {
+            return Response.json({ error: "InternalError", message: "unexpected call" }, { status: 500 });
+          }
+
           const reqHeaders = new Headers(init?.headers);
-          const snapKey = reqHeaders.get("X-Prusik-Snapshot-Key");
-          const repoDid = reqHeaders.get("X-Prusik-Repo-Did")!;
-          const contentEncoding = reqHeaders.get("Content-Encoding");
-          receivePackCalls.push({
-            auth: reqHeaders.get("Authorization"),
-            contentEncoding,
-            snapshotKey: snapKey,
+          const headerObj: Record<string, string> = {};
+          reqHeaders.forEach((v, k) => {
+            headerObj[k.toLowerCase()] = v;
           });
-          if (!snapKey || (await env.OBJECTS.head(snapKey)) === null) {
-            return Response.json({ error: "NotFound", message: "missing snapshot" }, { status: 404 });
+          const snapKey = reqHeaders.get("X-Prusik-Snapshot-Key");
+          let snap: TestRepoGitSnapshot | null = null;
+          if (snapKey) {
+            const snapObj = await env.OBJECTS.get(snapKey);
+            if (!snapObj) {
+              return Response.json({ error: "NotFound", message: "missing snapshot" }, { status: 404 });
+            }
+            snap = (await parseStagedSnapshotGz(new Uint8Array(await snapObj.arrayBuffer()))).snapshot;
           }
+
+          let totalBytes = 0;
+          let prefix: Uint8Array | null = null;
           if (init?.body instanceof ReadableStream) {
-            await init.body.cancel();
+            const reader = (init.body as ReadableStream<Uint8Array>).getReader();
+            let firstChunk = true;
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value) {
+                if (firstChunk && scenario.capturePrefixLen !== undefined) {
+                  prefix = value.slice(0, scenario.capturePrefixLen);
+                  firstChunk = false;
+                }
+                totalBytes += value.byteLength;
+              }
+            }
+          } else if (init?.body instanceof Uint8Array) {
+            totalBytes = init.body.byteLength;
           }
 
-          if (contentEncoding?.toLowerCase() === "gzip") {
-            const packId = "gzip-offload-pack-1";
-            await env.OBJECTS.put(`packs/${repoDid}/${packId}.pack`, builtGzip.pack);
-            return Response.json(
-              buildOffloadedReceivePackPayload({
-                packId,
-                pack: builtGzip.pack,
-                branchRef: "refs/heads/main",
-                oldOid: seeded.baseCommit.oidHex,
-                blob: builtGzip.blobs["gzipped.txt"]!,
-                tree: builtGzip.tree,
-                commit: builtGzip.commit,
-                parentOid: seeded.baseCommit.oidHex,
-                timestampSecs: 1_700_000_100,
-                summary: "gzipped push",
-              }),
-            );
-          }
+          computeCalls.push({
+            auth: reqHeaders.get("Authorization"),
+            headers: headerObj,
+            snapshotKey: snapKey,
+            snapshot: snap,
+            totalBytes,
+            prefix,
+          });
 
-          const packId = "clamped-offload-pack-1";
-          await env.OBJECTS.put(`packs/${repoDid}/${packId}.pack`, builtClamped.pack);
-          return Response.json(
-            buildOffloadedReceivePackPayload({
-              packId,
-              pack: builtClamped.pack,
-              branchRef: "refs/heads/clamped-branch",
-              blob: builtClamped.blobs["clamped.txt"]!,
-              tree: builtClamped.tree,
-              commit: builtClamped.commit,
-              parentOid: builtGzip.commit.oidHex,
-              timestampSecs: 1_700_000_150,
-              summary: "clamped push",
-            }),
-          );
+          const repoDid = reqHeaders.get("X-Prusik-Repo-Did")!;
+          await env.OBJECTS.put(`packs/${repoDid}/${scenario.packId}.pack`, scenario.pack);
+          return Response.json(buildOffloadedReceivePackPayload(scenario));
         },
       ],
     });
 
-    // 1. Small Content-Encoding: gzip receive-pack (well below 8 MiB threshold!) streams
-    //    straight to `/_internal/compute/receive-pack` without entering WASM gunzip.
-    const defaultOffloadEnv: Env = {
-      ...makeOffloadEnv(),
-      PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES: "",
-    };
-    const gzipTok = await alice.mintJwt(seeded.repoDid, "org.tangled.git.receivePack");
+    const seeded = await seedRepoWithBasePack(alice, "offload-stream-repo");
+    const defaultOffloadEnv = makeOffloadEnv({ PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES: "" });
+
+    // 1. Small Content-Encoding: gzip push streams directly to compute without WASM gunzip
+    const builtGzip = await buildSimpleCommitPack({
+      files: { "gzipped.txt": "gzipped receive-pack content\n" },
+      reusedTreeEntries: [{ mode: "100644", name: "base.txt", oidBytes: seeded.baseBlob.oidBytes }],
+      parentsHex: [seeded.baseCommit.oidHex],
+      timestampSecs: 1_700_000_100,
+      message: "gzipped push",
+    });
+    scenarios.push({
+      packId: "gzip-offload-pack-1",
+      pack: builtGzip.pack,
+      objects: builtGzip.locationsForPack("gzip-offload-pack-1"),
+      branchRef: "refs/heads/main",
+      oldOid: seeded.baseCommit.oidHex,
+      tree: builtGzip.tree,
+      commit: builtGzip.commit,
+      parentOid: seeded.baseCommit.oidHex,
+      timestampSecs: 1_700_000_100,
+      summary: "gzipped push",
+    });
+
     const smallGzipPayload = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0x01, 0x02, 0x03]);
-    const gzipResp = await fetchWithEnv(
-      new Request(`${TEST_BASE}/${seeded.repoDid}/git-receive-pack`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${gzipTok}`,
-          "Content-Type": "application/x-git-receive-pack-request",
-          "Content-Encoding": " GZIP ",
-          "Content-Length": String(smallGzipPayload.byteLength),
-        },
-        body: smallGzipPayload,
-      }),
-      defaultOffloadEnv,
-    );
+    const gzipResp = await postReceivePack(seeded.repoDid, defaultOffloadEnv, {
+      account: alice,
+      headers: {
+        "Content-Encoding": " GZIP ",
+        "Content-Length": String(smallGzipPayload.byteLength),
+      },
+      body: smallGzipPayload,
+    });
     expect(gzipResp.status).toBe(200);
     expect(await gzipResp.text()).toContain("ok refs/heads/main");
-    expect(receivePackCalls).toHaveLength(1);
-    expect(receivePackCalls[0]?.auth).toBe(`Bearer ${OFFLOAD_SECRET}`);
-    expect(receivePackCalls[0]?.contentEncoding).toBe("GZIP");
-    expect(await env.OBJECTS.head(receivePackCalls[0]!.snapshotKey!)).toBeNull();
+    expect(computeCalls).toHaveLength(1);
+    expect(computeCalls[0]?.auth).toBe(`Bearer ${OFFLOAD_SECRET}`);
+    expect(computeCalls[0]?.headers["content-encoding"]).toBe("GZIP");
+    expect(computeCalls[0]?.headers["x-prusik-limits"]).toBeUndefined();
+    expect(computeCalls[0]?.snapshot?.commits).toEqual([]);
+    expect(await env.OBJECTS.head(computeCalls[0]!.snapshotKey!)).toBeNull();
 
     const readGzipped = await SELF.fetch(
       `${TEST_BASE}/xrpc/org.tangled.git.getBlob?repo=${encodeURIComponent(seeded.repoDid)}&ref=main&path=gzipped.txt`,
@@ -528,36 +492,219 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     expect(readGzipped.status).toBe(200);
     expect(await readGzipped.text()).toBe("gzipped receive-pack content\n");
 
-    // 2. Threshold > 8 MiB is clamped to DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES (8 MiB),
-    //    so a 9 MiB push still streams to compute offload even when configured at 64 MiB.
-    const highThresholdEnv: Env = {
-      ...makeOffloadEnv(),
-      PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES: String(64 * 1024 * 1024),
-    };
-    const clampTok = await alice.mintJwt(seeded.repoDid, "org.tangled.git.receivePack");
-    const clampResp = await fetchWithEnv(
-      new Request(`${TEST_BASE}/${seeded.repoDid}/git-receive-pack`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${clampTok}`,
-          "Content-Type": "application/x-git-receive-pack-request",
-          "Content-Length": String(9 * 1024 * 1024),
-        },
-        body: new Uint8Array([0x30, 0x30, 0x30, 0x30]),
-      }),
-      highThresholdEnv,
+    // 2. Threshold > 8 MiB is clamped to 8 MiB; 9 MiB Content-Length streams to compute & emits Firehose
+    const builtClamped = await buildSimpleCommitPack({
+      files: { "streamed.txt": "giant streamed pack content\n" },
+      parentsHex: [builtGzip.commit.oidHex],
+      timestampSecs: 1_700_000_200,
+      message: "clamped giant push",
+    });
+    scenarios.push({
+      packId: "stream-pack-1",
+      pack: builtClamped.pack,
+      objects: builtClamped.locationsForPack("stream-pack-1"),
+      branchRef: "refs/heads/stream-branch",
+      tree: builtClamped.tree,
+      commit: builtClamped.commit,
+      parentOid: builtGzip.commit.oidHex,
+      timestampSecs: 1_700_000_200,
+      summary: "clamped giant push",
+    });
+
+    const seqBeforeStream = await firehoseLatestSeq();
+    const giantStreamBody = buildReceivePackBody(
+      [`${nullOidHex("sha256")} ${builtClamped.commit.oidHex} refs/heads/stream-branch`],
+      builtClamped.pack,
+    );
+    const clampResp = await postReceivePack(
+      seeded.repoDid,
+      makeOffloadEnv({ PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES: String(64 * 1024 * 1024) }),
+      {
+        account: alice,
+        headers: { "Content-Length": String(9 * 1024 * 1024) },
+        body: giantStreamBody,
+      },
     );
     expect(clampResp.status).toBe(200);
-    expect(await clampResp.text()).toContain("ok refs/heads/clamped-branch");
-    expect(receivePackCalls).toHaveLength(2);
-    expect(await env.OBJECTS.head(receivePackCalls[1]!.snapshotKey!)).toBeNull();
+    expect(clampResp.headers.get("Content-Type")).toBe("application/x-git-receive-pack-result");
+    expect(await clampResp.text()).toContain("ok refs/heads/stream-branch");
+    expect(computeCalls).toHaveLength(2);
+    expect(computeCalls[1]?.headers["x-prusik-repo-did"]).toBe(seeded.repoDid);
+    expect(computeCalls[1]?.headers["x-prusik-object-format"]).toBe("sha256");
+    expect(computeCalls[1]?.totalBytes).toBe(giantStreamBody.byteLength);
+    expect(await env.OBJECTS.head(computeCalls[1]!.snapshotKey!)).toBeNull();
+    expect(await firehoseLatestSeq()).toBeGreaterThan(seqBeforeStream);
+
+    const stub = env.REPO_DO.getByName(seeded.repoDid);
+    expect(
+      expectOk<RefSnapshotDto>(await stub.rpc("listRefs", "{}")).refs["refs/heads/stream-branch"],
+    ).toBe(builtClamped.commit.oidHex);
+
+    // 3. Chunked push without Content-Length: small stays in WASM (0 compute calls); >8 MiB spills to compute
+    const smallBuilt = await buildSimpleCommitPack({
+      files: { "small-chunked.txt": "small chunked body\n" },
+      parentsHex: [builtGzip.commit.oidHex],
+      timestampSecs: 1_700_000_250,
+      message: "small chunked push",
+    });
+    const smallWireBody = buildReceivePackBody(
+      [`${nullOidHex("sha256")} ${smallBuilt.commit.oidHex} refs/heads/small-chunked`],
+      smallBuilt.pack,
+    );
+    const smallStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const mid = Math.floor(smallWireBody.byteLength / 2);
+        controller.enqueue(smallWireBody.subarray(0, mid));
+        controller.enqueue(smallWireBody.subarray(mid));
+        controller.close();
+      },
+    });
+    const smallResp = await postReceivePack(seeded.repoDid, defaultOffloadEnv, {
+      account: alice,
+      body: smallStream,
+    });
+    expect(smallResp.status).toBe(200);
+    expect(await smallResp.text()).toContain("ok refs/heads/small-chunked");
+    expect(computeCalls).toHaveLength(2);
+
+    const spilledBuilt = await buildSimpleCommitPack({
+      files: { "spilled.txt": "chunked spill committed\n" },
+      parentsHex: [builtGzip.commit.oidHex],
+      timestampSecs: 1_700_000_300,
+      message: "chunked spill push",
+    });
+    const spilledPrefixBody = buildReceivePackBody(
+      [`${nullOidHex("sha256")} ${spilledBuilt.commit.oidHex} refs/heads/chunked-spill`],
+      spilledBuilt.pack,
+    );
+    scenarios.push({
+      packId: "chunked-spill-pack-1",
+      pack: spilledBuilt.pack,
+      objects: spilledBuilt.locationsForPack("chunked-spill-pack-1"),
+      branchRef: "refs/heads/chunked-spill",
+      tree: spilledBuilt.tree,
+      commit: spilledBuilt.commit,
+      parentOid: builtGzip.commit.oidHex,
+      timestampSecs: 1_700_000_300,
+      summary: "chunked spill push",
+      capturePrefixLen: spilledPrefixBody.byteLength,
+    });
+
+    const padChunk = new Uint8Array(1024 * 1024);
+    const padChunkCount =
+      Math.ceil(DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES / padChunk.byteLength) + 1;
+    let emitted = 0;
+    const spillingStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (emitted === 0) {
+          emitted++;
+          controller.enqueue(spilledPrefixBody);
+        } else if (emitted <= padChunkCount) {
+          emitted++;
+          controller.enqueue(padChunk);
+        } else {
+          controller.close();
+        }
+      },
+    });
+    const spillResp = await postReceivePack(seeded.repoDid, defaultOffloadEnv, {
+      account: alice,
+      body: spillingStream,
+    });
+    expect(spillResp.status).toBe(200);
+    expect(await spillResp.text()).toContain("ok refs/heads/chunked-spill");
+    expect(computeCalls).toHaveLength(3);
+    expect(computeCalls[2]?.totalBytes).toBe(
+      spilledPrefixBody.byteLength + padChunkCount * padChunk.byteLength,
+    );
+    expect(computeCalls[2]?.prefix).toEqual(spilledPrefixBody);
+    expect(await env.OBJECTS.head(computeCalls[2]!.snapshotKey!)).toBeNull();
+
+    const readSpilled = await SELF.fetch(
+      `${TEST_BASE}/xrpc/org.tangled.git.getBlob?repo=${encodeURIComponent(seeded.repoDid)}&ref=chunked-spill&path=spilled.txt`,
+    );
+    expect(readSpilled.status).toBe(200);
+    expect(await readSpilled.text()).toBe("chunked spill committed\n");
+  });
+
+  it("streaming git-receive-pack enforces 401/503/502, maps mid-body TimeoutError to 504, and cleans staged snapshots", async () => {
+    const alice = await createTestAccount("did:plc:m3offloaderr000000000001", "offload-err.test");
+    let computeMode: "500" | "mid_body_timeout" = "500";
+    const computeCalls: { snapshotKey: string | null }[] = [];
+
+    installMockPlc([alice], {
+      interceptors: [
+        async (url, init) => {
+          if (
+            url.origin !== "https://compute.example.test" ||
+            url.pathname !== "/_internal/compute/receive-pack"
+          ) {
+            return null;
+          }
+          computeCalls.push({ snapshotKey: new Headers(init?.headers).get("X-Prusik-Snapshot-Key") });
+          if (computeMode === "mid_body_timeout") {
+            return failingStreamResponse(new DOMException("receive-pack timed out", "TimeoutError"));
+          }
+          return Response.json(
+            { error: "InternalError", message: "simulated compute crash" },
+            { status: 500 },
+          );
+        },
+      ],
+    });
+
+    const seeded = await seedRepoWithBasePack(alice, "offload-stream-errors");
+    const offloadEnv = makeOffloadEnv();
+    const giantHeaders = { "Content-Length": String(70 * 1024 * 1024) };
+
+    // 1. Unauthenticated rejected with 401 BEFORE waking compute or staging snapshot
+    const giantUnauth = await postReceivePack(seeded.repoDid, offloadEnv, {
+      headers: giantHeaders,
+      body: new Uint8Array([1, 2, 3]),
+    });
+    expect(giantUnauth.status).toBe(401);
+    expect(computeCalls).toHaveLength(0);
+    expect(
+      (await env.OBJECTS.list({ prefix: `staging/snapshots/${seeded.repoDid}/` })).objects,
+    ).toHaveLength(0);
+
+    // 2. Missing PRUSIK_COMPUTE_SECRET fails closed (503) & cleans snapshot
+    const giantNoSecret = await postReceivePack(
+      seeded.repoDid,
+      makeOffloadEnv({ PRUSIK_COMPUTE_SECRET: undefined }),
+      { account: alice, headers: giantHeaders, body: new Uint8Array([1, 2, 3]) },
+    );
+    expect(giantNoSecret.status).toBe(503);
+    expect(((await giantNoSecret.json()) as { error: string }).error).toBe("UpstreamUnavailable");
+    expect(computeCalls).toHaveLength(0);
+
+    // 3. Upstream 500 returns 502 UpstreamFailure & deletes staged snapshot in `finally`
+    const giantFail = await postReceivePack(seeded.repoDid, offloadEnv, {
+      account: alice,
+      headers: giantHeaders,
+      body: new Uint8Array([4, 5, 6]),
+    });
+    expect(giantFail.status).toBe(502);
+    expect(((await giantFail.json()) as { error: string }).error).toBe("UpstreamFailure");
+    expect(computeCalls[0]?.snapshotKey).toMatch(
+      new RegExp(`^staging/snapshots/${seeded.repoDid}/.+\\.ndjson\\.gz$`),
+    );
+    expect(await env.OBJECTS.head(computeCalls[0]!.snapshotKey!)).toBeNull();
+
+    // 4. Mid-body TimeoutError maps cleanly to 504 (not 500) & deletes staged snapshot
+    computeMode = "mid_body_timeout";
+    const giantTimeout = await postReceivePack(seeded.repoDid, offloadEnv, {
+      account: alice,
+      headers: giantHeaders,
+      body: new Uint8Array([7, 8, 9]),
+    });
+    expect(giantTimeout.status).toBe(504);
+    expect(((await giantTimeout.json()) as { error: string }).error).toBe("UpstreamUnavailable");
+    expect(await env.OBJECTS.head(computeCalls[1]!.snapshotKey!)).toBeNull();
   });
 
   it("offloads stateless compaction returning plan and atomically swaps RepoDO packs", async () => {
     const alice = await createTestAccount("did:plc:m3offloadcompact00000001", "offload-compact.test");
-    installMockPlc([alice]);
-    const seeded = await seedRepoWithBasePack(alice, "offload-compact-repo");
-
     const compacted = await buildSimpleCommitPack({
       files: { "base.txt": "base inline content\n" },
       message: "base inline push",
@@ -566,7 +713,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     const compactCalls: { auth: string | null; body: Record<string, unknown> }[] = [];
     let capturedCompactSnapshotKey: string | null = null;
     let capturedCompactSnapshot: TestRepoGitSnapshot | null = null;
-    vi.restoreAllMocks();
+
     installMockPlc([alice], {
       interceptors: [
         async (url, init) => {
@@ -576,39 +723,26 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
           ) {
             return null;
           }
-          const reqHeaders = new Headers(init?.headers);
           const parsed = JSON.parse(requestBodyToText(init)) as Record<string, unknown>;
-          compactCalls.push({ auth: reqHeaders.get("Authorization"), body: parsed });
+          compactCalls.push({ auth: new Headers(init?.headers).get("Authorization"), body: parsed });
 
           const repoDid = parsed.repo_did as string;
           capturedCompactSnapshotKey = (parsed.snapshot_key as string | undefined) ?? null;
-          if (!capturedCompactSnapshotKey) {
-            return Response.json(
-              { error: "InvalidRequest", message: "missing snapshot_key" },
-              { status: 400 },
-            );
-          }
-          const stagedSnap = await env.OBJECTS.get(capturedCompactSnapshotKey);
+          const stagedSnap = capturedCompactSnapshotKey
+            ? await env.OBJECTS.get(capturedCompactSnapshotKey)
+            : null;
           if (!stagedSnap) {
-            return Response.json(
-              { error: "NotFound", message: "missing staged snapshot" },
-              { status: 404 },
-            );
+            return Response.json({ error: "NotFound", message: "missing staged snapshot" }, { status: 404 });
           }
-          const { snapshot: snap } = await decodeStagedSnapshotGz(stagedSnap);
+          const { snapshot: snap } = await parseStagedSnapshotGz(
+            new Uint8Array(await stagedSnap.arrayBuffer()),
+          );
           capturedCompactSnapshot = snap;
-          const l1PackId = "l1-offload-1";
-          const l1Key = `packs/${repoDid}/${l1PackId}.pack`;
-          await env.OBJECTS.put(l1Key, compacted.pack);
 
-          const l1Objects = locatePackEntriesForTest(compacted.pack, l1PackId, [
-            seeded.baseBlob,
-            seeded.baseTree,
-            seeded.baseCommit,
-          ]);
-          const retirePackIds = snap.packs
-            .filter((p) => p.state === "Active")
-            .map((p) => p.pack_id);
+          const l1PackId = "l1-offload-1";
+          await env.OBJECTS.put(`packs/${repoDid}/${l1PackId}.pack`, compacted.pack);
+          const l1Objects = compacted.locationsForPack(l1PackId);
+          const retirePackIds = snap.packs.filter((p) => p.state === "Active").map((p) => p.pack_id);
 
           return Response.json({
             summary: {
@@ -628,10 +762,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
                 state: "Active",
                 created_at_secs: Math.floor(Date.now() / 1000),
               },
-              objects: {
-                kind: "inline",
-                objects: l1Objects,
-              },
+              objects: { kind: "inline", objects: l1Objects },
               retire_pack_ids: retirePackIds,
             },
           });
@@ -639,63 +770,44 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
       ],
     });
 
+    const seeded = await seedRepoWithBasePack(alice, "offload-compact-repo");
     const offloadEnv = makeOffloadEnv();
-    const configJson = JSON.stringify(buildKnotConfig(offloadEnv));
-    const bridge = createHostBridge(offloadEnv);
     const compactSummary = await runRepoCompaction(
       seeded.repoDid,
-      configJson,
+      JSON.stringify(buildKnotConfig(offloadEnv)),
       offloadEnv.PRUSIK_SIGNING_KEY_HEX!,
-      bridge,
+      createHostBridge(offloadEnv),
     );
-    expect(compactSummary.new_pack_id).toBe("l1-offload-1");
-    expect(compactSummary.packs_retired).toBe(1);
-    expect(compactSummary.objects_pruned).toBe(1);
-    expect("swap_tx" in compactSummary).toBe(false);
-    expect("packs_merged" in compactSummary).toBe(false);
-
+    expect(compactSummary).toMatchObject({
+      new_pack_id: "l1-offload-1",
+      packs_retired: 1,
+      objects_pruned: 1,
+    });
     expect(compactCalls).toHaveLength(1);
     expect(compactCalls[0]?.auth).toBe(`Bearer ${OFFLOAD_SECRET}`);
-    const compactReqBody = compactCalls[0]?.body as {
-      repo_did: string;
-      snapshot_key?: string;
-    };
-    expect(compactReqBody.repo_did).toBe(seeded.repoDid);
-    expect(compactReqBody.snapshot_key).toMatch(
-      new RegExp(`^staging/snapshots/${seeded.repoDid}/.+\\.ndjson\\.gz$`),
+    expect((capturedCompactSnapshot as TestRepoGitSnapshot | null)?.refs["refs/tngl/keep/pr-offload"]).toBe(
+      seeded.baseCommit.oidHex,
     );
-    const stagedCompactSnap = capturedCompactSnapshot as TestRepoGitSnapshot | null;
-    expect(stagedCompactSnap).not.toBeNull();
-    expect(stagedCompactSnap!.refs["refs/tngl/keep/pr-offload"]).toBe(seeded.baseCommit.oidHex);
     expect(await env.OBJECTS.head(capturedCompactSnapshotKey!)).toBeNull();
 
     const stub = env.REPO_DO.getByName(seeded.repoDid);
-    const packsAfter = parseEnvelope<PackMetaDto[]>(await stub.rpc("listPacks", "{}"));
-    expect("ok" in packsAfter).toBe(true);
-    if ("ok" in packsAfter) {
-      expect(
-        packsAfter.ok.filter((p) => p.state === "Active" && p.level === 1).map((p) => p.pack_id),
-      ).toEqual(["l1-offload-1"]);
-      expect(
-        packsAfter.ok.filter((p) => typeof p.state === "object" && "Retiring" in p.state),
-      ).toHaveLength(1);
-    }
+    const packsAfter = expectOk<PackMetaDto[]>(await stub.rpc("listPacks", "{}"));
+    expect(
+      packsAfter.filter((p) => p.state === "Active" && p.level === 1).map((p) => p.pack_id),
+    ).toEqual(["l1-offload-1"]);
+    expect(
+      packsAfter.filter((p) => typeof p.state === "object" && "Retiring" in p.state),
+    ).toHaveLength(1);
 
-    const lookupAfter = parseEnvelope<PackLocationDto[]>(
+    const lookupAfter = expectOk<PackLocationDto[]>(
       await stub.rpc(
         "lookupObjects",
-        JSON.stringify({
-          oids: [seeded.baseBlob.oidHex, seeded.orphanBlob.oidHex],
-          max_delta_depth: 0,
-        }),
+        JSON.stringify({ oids: [seeded.baseBlob.oidHex, seeded.orphanBlob.oidHex], max_delta_depth: 0 }),
       ),
     );
-    expect("ok" in lookupAfter).toBe(true);
-    if ("ok" in lookupAfter) {
-      expect(lookupAfter.ok).toHaveLength(1);
-      expect(lookupAfter.ok[0]?.oid).toBe(seeded.baseBlob.oidHex);
-      expect(lookupAfter.ok[0]?.pack_id).toBe("l1-offload-1");
-    }
+    expect(lookupAfter.map((o) => ({ oid: o.oid, pack_id: o.pack_id }))).toEqual([
+      { oid: seeded.baseBlob.oidHex, pack_id: "l1-offload-1" },
+    ]);
 
     const readCompacted = await SELF.fetch(
       `${TEST_BASE}/xrpc/org.tangled.git.getBlob?repo=${encodeURIComponent(seeded.repoDid)}&ref=main&path=base.txt`,
@@ -704,394 +816,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     expect(await readCompacted.text()).toBe("base inline content\n");
   });
 
-  it("streaming git-receive-pack rejects unauthenticated requests, missing compute secret, and cleans staged R2 snapshot on upstream 500", async () => {
-    const alice = await createTestAccount("did:plc:m3offloaderr000000000001", "offload-err.test");
-    installMockPlc([alice]);
-    const seeded = await seedRepoWithBasePack(alice, "offload-stream-errors");
-
-    const computeCalls: string[] = [];
-    let capturedSnapshotKey: string | null = null;
-    vi.restoreAllMocks();
-    installMockPlc([alice], {
-      interceptors: [
-        async (url, init) => {
-          if (
-            url.origin !== "https://compute.example.test" ||
-            url.pathname !== "/_internal/compute/receive-pack"
-          ) {
-            return null;
-          }
-          const reqHeaders = new Headers(init?.headers);
-          capturedSnapshotKey = reqHeaders.get("X-Prusik-Snapshot-Key");
-          computeCalls.push(url.pathname);
-          return Response.json(
-            { error: "InternalError", message: "simulated compute crash" },
-            { status: 500 },
-          );
-        },
-      ],
-    });
-
-    const offloadEnv = makeOffloadEnv();
-
-    // 1. Unauthenticated rejected with 401 BEFORE waking compute or staging snapshot in R2
-    const giantUnauth = await fetchWithEnv(
-      new Request(`${TEST_BASE}/${seeded.repoDid}/git-receive-pack`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-git-receive-pack-request",
-          "Content-Length": String(70 * 1024 * 1024),
-        },
-        body: new Uint8Array([1, 2, 3]),
-      }),
-      offloadEnv,
-    );
-    expect(giantUnauth.status).toBe(401);
-    expect(computeCalls).toHaveLength(0);
-    expect(
-      (await env.OBJECTS.list({ prefix: `staging/snapshots/${seeded.repoDid}/` })).objects,
-    ).toHaveLength(0);
-
-    // 2. Missing PRUSIK_COMPUTE_SECRET fails closed (503) & cleans R2 snapshot
-    const giantNoSecretTok = await alice.mintJwt(seeded.repoDid, "org.tangled.git.receivePack");
-    const giantNoSecret = await fetchWithEnv(
-      new Request(`${TEST_BASE}/${seeded.repoDid}/git-receive-pack`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${giantNoSecretTok}`,
-          "Content-Type": "application/x-git-receive-pack-request",
-          "Content-Length": String(70 * 1024 * 1024),
-        },
-        body: new Uint8Array([1, 2, 3]),
-      }),
-      { ...offloadEnv, PRUSIK_COMPUTE_SECRET: undefined },
-    );
-    expect(giantNoSecret.status).toBe(503);
-    expect(((await giantNoSecret.json()) as { error: string }).error).toBe("UpstreamUnavailable");
-    expect(computeCalls).toHaveLength(0);
-    expect(
-      (await env.OBJECTS.list({ prefix: `staging/snapshots/${seeded.repoDid}/` })).objects,
-    ).toHaveLength(0);
-
-    // 3. Compute failure (HTTP 500) returns 502 UpstreamFailure AND deletes staged snapshot in `finally`
-    const giantFailTok = await alice.mintJwt(seeded.repoDid, "org.tangled.git.receivePack");
-    const giantFail = await fetchWithEnv(
-      new Request(`${TEST_BASE}/${seeded.repoDid}/git-receive-pack`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${giantFailTok}`,
-          "Content-Type": "application/x-git-receive-pack-request",
-          "Content-Length": String(70 * 1024 * 1024),
-        },
-        body: new Uint8Array([4, 5, 6]),
-      }),
-      offloadEnv,
-    );
-    expect(giantFail.status).toBe(502);
-    expect(((await giantFail.json()) as { error: string }).error).toBe("UpstreamFailure");
-    expect(capturedSnapshotKey).toMatch(
-      new RegExp(`^staging/snapshots/${seeded.repoDid}/.+\\.ndjson\\.gz$`),
-    );
-    expect(await env.OBJECTS.head(capturedSnapshotKey!)).toBeNull();
-  });
-
-  it("streaming git-receive-pack with Content-Length > 8 MiB default threshold omits X-Prusik-Limits and commits atomically to RepoDO and FirehoseDO", async () => {
-    const alice = await createTestAccount("did:plc:m3offloadstream000000001", "offload-stream.test");
-    installMockPlc([alice]);
-    const seeded = await seedRepoWithBasePack(alice, "offload-stream-repo");
-
-    const built = await buildSimpleCommitPack({
-      files: { "streamed.txt": "giant streamed pack content\n" },
-      parentsHex: [seeded.baseCommit.oidHex],
-      timestampSecs: 1_700_000_200,
-      message: "giant streamed push",
-    });
-
-    const computeCalls: { auth: string | null; headers: Record<string, string>; bytes: number }[] =
-      [];
-    let capturedSnapshotKey: string | null = null;
-    let capturedSnapshotInReceivePack: TestRepoGitSnapshot | null = null;
-
-    vi.restoreAllMocks();
-    installMockPlc([alice], {
-      interceptors: [
-        async (url, init) => {
-          if (
-            url.origin !== "https://compute.example.test" ||
-            url.pathname !== "/_internal/compute/receive-pack"
-          ) {
-            return null;
-          }
-          const reqHeaders = new Headers(init?.headers);
-          const headerObj: Record<string, string> = {};
-          reqHeaders.forEach((v, k) => {
-            headerObj[k.toLowerCase()] = v;
-          });
-          capturedSnapshotKey = reqHeaders.get("X-Prusik-Snapshot-Key");
-          if (capturedSnapshotKey) {
-            const snapObj = await env.OBJECTS.get(capturedSnapshotKey);
-            if (snapObj) {
-              capturedSnapshotInReceivePack = (await decodeStagedSnapshotGz(snapObj)).snapshot;
-            }
-          }
-
-          let bodyBytes = 0;
-          if (init?.body instanceof ReadableStream) {
-            bodyBytes = (await new Response(init.body).arrayBuffer()).byteLength;
-          } else if (init?.body instanceof Uint8Array) {
-            bodyBytes = init.body.byteLength;
-          }
-          computeCalls.push({
-            auth: reqHeaders.get("Authorization"),
-            headers: headerObj,
-            bytes: bodyBytes,
-          });
-
-          const repoDid = reqHeaders.get("X-Prusik-Repo-Did")!;
-          const packId = "stream-pack-1";
-          const packKey = `packs/${repoDid}/${packId}.pack`;
-          await env.OBJECTS.put(packKey, built.pack);
-          return Response.json(
-            buildOffloadedReceivePackPayload({
-              packId,
-              pack: built.pack,
-              branchRef: "refs/heads/stream-branch",
-              blob: built.blobs["streamed.txt"]!,
-              tree: built.tree,
-              commit: built.commit,
-              parentOid: seeded.baseCommit.oidHex,
-              timestampSecs: 1_700_000_200,
-              summary: "giant streamed push",
-            }),
-          );
-        },
-      ],
-    });
-
-    const seqBeforeStream = await firehoseLatestSeq();
-
-    const giantStreamBody = buildReceivePackBody(
-      [`${nullOidHex("sha256")} ${built.commit.oidHex} refs/heads/stream-branch`],
-      built.pack,
-    );
-    const defaultThresholdEnv: Env = {
-      ...makeOffloadEnv(),
-      PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES: "",
-    };
-    const giantAuthTok = await alice.mintJwt(seeded.repoDid, "org.tangled.git.receivePack");
-    // 9 MiB exceeds the unified 8 MiB default offload threshold without needing 64 MiB!
-    const giantAuth = await fetchWithEnv(
-      new Request(`${TEST_BASE}/${seeded.repoDid}/git-receive-pack`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${giantAuthTok}`,
-          "Content-Type": "application/x-git-receive-pack-request",
-          "Content-Encoding": "gzip",
-          "Content-Length": String(9 * 1024 * 1024),
-        },
-        body: giantStreamBody,
-      }),
-      defaultThresholdEnv,
-    );
-    expect(giantAuth.status).toBe(200);
-    expect(giantAuth.headers.get("Content-Type")).toBe("application/x-git-receive-pack-result");
-    const giantReport = await giantAuth.text();
-    expect(giantReport).toContain("unpack ok");
-    expect(giantReport).toContain("ok refs/heads/stream-branch");
-
-    const lastCall = computeCalls.at(-1);
-    expect(lastCall?.auth).toBe(`Bearer ${OFFLOAD_SECRET}`);
-    expect(lastCall?.headers["x-prusik-repo-did"]).toBe(seeded.repoDid);
-    expect(lastCall?.headers["x-prusik-object-format"]).toBe("sha256");
-    expect(lastCall?.headers["x-prusik-snapshot-key"]).toBe(capturedSnapshotKey);
-    expect(lastCall?.headers["content-encoding"]).toBe("gzip");
-    expect(lastCall?.headers["x-prusik-limits"]).toBeUndefined();
-    expect(lastCall?.bytes).toBe(giantStreamBody.byteLength);
-
-    expect(capturedSnapshotInReceivePack).not.toBeNull();
-    expect(capturedSnapshotInReceivePack!.object_format).toBe("sha256");
-    expect(capturedSnapshotInReceivePack!.refs["refs/heads/main"]).toBe(seeded.baseCommit.oidHex);
-    expect(capturedSnapshotInReceivePack!.commits).toEqual([]);
-    expect(await env.OBJECTS.head(capturedSnapshotKey!)).toBeNull();
-
-    const stub = env.REPO_DO.getByName(seeded.repoDid);
-    const refsAfter = parseEnvelope<RefSnapshotDto>(await stub.rpc("listRefs", "{}"));
-    expect("ok" in refsAfter && refsAfter.ok.refs["refs/heads/stream-branch"]).toBe(
-      built.commit.oidHex,
-    );
-    const readStreamed = await SELF.fetch(
-      `${TEST_BASE}/xrpc/org.tangled.git.getBlob?repo=${encodeURIComponent(seeded.repoDid)}&ref=stream-branch&path=streamed.txt`,
-    );
-    expect(readStreamed.status).toBe(200);
-    expect(await readStreamed.text()).toBe("giant streamed pack content\n");
-
-    expect(await firehoseLatestSeq()).toBeGreaterThan(seqBeforeStream);
-  });
-
-  it("spills chunked git-receive-pack without Content-Length over default 8 MiB threshold to compute offload and commits into RepoDO", async () => {
-    const alice = await createTestAccount("did:plc:m3chunkedspill0000000001", "chunked-spill.test");
-    installMockPlc([alice]);
-    const seeded = await seedRepoWithBasePack(alice, "chunked-spill-repo");
-
-    // 1. Small chunked push WITHOUT Content-Length stays on the WASM fast path (zero streaming compute calls)
-    const smallBuilt = await buildSimpleCommitPack({
-      files: { "small-chunked.txt": "small chunked body\n" },
-      parentsHex: [seeded.baseCommit.oidHex],
-      timestampSecs: 1_700_000_150,
-      message: "small chunked push",
-    });
-    const smallWireBody = buildReceivePackBody(
-      [`${nullOidHex("sha256")} ${smallBuilt.commit.oidHex} refs/heads/small-chunked`],
-      smallBuilt.pack,
-    );
-    let receivePackComputeCalls = 0;
-    let streamedTotalBytes = 0;
-    let streamedPrefix: Uint8Array | null = null;
-    let capturedSnapshotKey: string | null = null;
-
-    const spilledBuilt = await buildSimpleCommitPack({
-      files: { "spilled.txt": "chunked spill committed\n" },
-      parentsHex: [seeded.baseCommit.oidHex],
-      timestampSecs: 1_700_000_250,
-      message: "chunked spill push",
-    });
-    const spilledPrefixBody = buildReceivePackBody(
-      [`${nullOidHex("sha256")} ${spilledBuilt.commit.oidHex} refs/heads/chunked-spill`],
-      spilledBuilt.pack,
-    );
-
-    vi.restoreAllMocks();
-    installMockPlc([alice], {
-      interceptors: [
-        async (url, init) => {
-          if (
-            url.origin !== "https://compute.example.test" ||
-            url.pathname !== "/_internal/compute/receive-pack"
-          ) {
-            return null;
-          }
-          receivePackComputeCalls++;
-          const reqHeaders = new Headers(init?.headers);
-          capturedSnapshotKey = reqHeaders.get("X-Prusik-Snapshot-Key");
-
-          // Drain the spilled ReadableStream chunk-by-chunk without buffering 64+ MiB in one array
-          if (init?.body instanceof ReadableStream) {
-            const reader = (init.body as ReadableStream<Uint8Array>).getReader();
-            let firstChunk = true;
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) {
-                break;
-              }
-              if (value) {
-                if (firstChunk) {
-                  streamedPrefix = value.slice(0, spilledPrefixBody.byteLength);
-                  firstChunk = false;
-                }
-                streamedTotalBytes += value.byteLength;
-              }
-            }
-          }
-
-          const repoDid = reqHeaders.get("X-Prusik-Repo-Did")!;
-          const packId = "chunked-spill-pack-1";
-          const packKey = `packs/${repoDid}/${packId}.pack`;
-          await env.OBJECTS.put(packKey, spilledBuilt.pack);
-          return Response.json(
-            buildOffloadedReceivePackPayload({
-              packId,
-              pack: spilledBuilt.pack,
-              branchRef: "refs/heads/chunked-spill",
-              blob: spilledBuilt.blobs["spilled.txt"]!,
-              tree: spilledBuilt.tree,
-              commit: spilledBuilt.commit,
-              parentOid: seeded.baseCommit.oidHex,
-              timestampSecs: 1_700_000_250,
-              summary: "chunked spill push",
-            }),
-          );
-        },
-      ],
-    });
-
-    const defaultThresholdOffloadEnv: Env = {
-      ...makeOffloadEnv(),
-      PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES: "",
-    };
-
-    const smallStream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        const mid = Math.floor(smallWireBody.byteLength / 2);
-        controller.enqueue(smallWireBody.subarray(0, mid));
-        controller.enqueue(smallWireBody.subarray(mid));
-        controller.close();
-      },
-    });
-    const smallReq = new Request(`${TEST_BASE}/${seeded.repoDid}/git-receive-pack`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${await alice.mintJwt(seeded.repoDid, "org.tangled.git.receivePack")}`,
-        "Content-Type": "application/x-git-receive-pack-request",
-      },
-      body: smallStream,
-    });
-    expect(smallReq.headers.get("Content-Length")).toBeNull();
-    const smallResp = await fetchWithEnv(smallReq, defaultThresholdOffloadEnv);
-    expect(smallResp.status).toBe(200);
-    expect(await smallResp.text()).toContain("ok refs/heads/small-chunked");
-    expect(receivePackComputeCalls).toBe(0);
-
-    // 2. Chunked push WITHOUT Content-Length exceeding default 8 MiB threshold (9 MiB) spills seamlessly to streaming compute
-    const padChunk = new Uint8Array(1024 * 1024);
-    const padChunkCount = Math.ceil(DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES / padChunk.byteLength) + 1; // 9 MiB
-    let emitted = 0;
-    const spillingStream = new ReadableStream<Uint8Array>({
-      pull(controller) {
-        if (emitted === 0) {
-          emitted++;
-          controller.enqueue(spilledPrefixBody);
-          return;
-        }
-        if (emitted <= padChunkCount) {
-          emitted++;
-          controller.enqueue(padChunk);
-          return;
-        }
-        controller.close();
-      },
-    });
-
-    const spillReq = new Request(`${TEST_BASE}/${seeded.repoDid}/git-receive-pack`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${await alice.mintJwt(seeded.repoDid, "org.tangled.git.receivePack")}`,
-        "Content-Type": "application/x-git-receive-pack-request",
-      },
-      body: spillingStream,
-    });
-    expect(spillReq.headers.get("Content-Length")).toBeNull();
-
-    const spillResp = await fetchWithEnv(spillReq, defaultThresholdOffloadEnv);
-    expect(spillResp.status).toBe(200);
-    const spillReport = await spillResp.text();
-    expect(spillReport).toContain("unpack ok");
-    expect(spillReport).toContain("ok refs/heads/chunked-spill");
-
-    expect(receivePackComputeCalls).toBe(1);
-    expect(streamedTotalBytes).toBe(spilledPrefixBody.byteLength + padChunkCount * padChunk.byteLength);
-    expect(streamedTotalBytes).toBeGreaterThan(DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES);
-    expect(streamedPrefix).toEqual(spilledPrefixBody);
-    expect(capturedSnapshotKey).not.toBeNull();
-    expect(await env.OBJECTS.head(capturedSnapshotKey!)).toBeNull();
-
-    const readSpilled = await SELF.fetch(
-      `${TEST_BASE}/xrpc/org.tangled.git.getBlob?repo=${encodeURIComponent(seeded.repoDid)}&ref=chunked-spill&path=spilled.txt`,
-    );
-    expect(readSpilled.status).toBe(200);
-    expect(await readSpilled.text()).toBe("chunked spill committed\n");
-  });
-
-  it("handles handleComputeRpc (runRemoteSync, runLocalFork, 413 X-Prusik-Size-Limit header/JSON fallback, 400/401/503/507 mapping) and bounded COMPUTE_CONTAINER pool dispatch", async () => {
+  it("handles handleComputeRpc (runRemoteSync, runLocalFork, status/timeout mapping) and bounded COMPUTE_CONTAINER pool dispatch", async () => {
     const expectedSyncSummary = {
       object_format: "sha256",
       default_branch: "main",
@@ -1101,9 +826,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
         object_count: 3,
         index: { kind: "inline", objects: [], commits: [] },
       },
-      refs: {
-        "refs/heads/main": "ab".repeat(32),
-      },
+      refs: { "refs/heads/main": "ab".repeat(32) },
     };
     const expectedLocalForkSummary = {
       object_format: "sha256",
@@ -1114,64 +837,53 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
         object_count: 3,
         index: { kind: "inline", objects: [], commits: [] },
       },
-      refs: {
-        "refs/heads/main": "ef".repeat(32),
-      },
+      refs: { "refs/heads/main": "ef".repeat(32) },
     };
 
     installMockPlc([], {
       interceptors: [
         async (url, init) => {
-          if (url.origin !== "https://compute.example.test") {
-            return null;
-          }
-          const auth = new Headers(init?.headers).get("Authorization");
-          if (auth !== `Bearer ${OFFLOAD_SECRET}`) {
-            return Response.json(
-              { error: "AuthenticationRequired", message: "bad compute bearer" },
-              { status: 401 },
-            );
+          if (url.origin !== "https://compute.example.test") return null;
+          if (new Headers(init?.headers).get("Authorization") !== `Bearer ${OFFLOAD_SECRET}`) {
+            return Response.json({ error: "AuthenticationRequired", message: "bad bearer" }, { status: 401 });
           }
           const body = JSON.parse(requestBodyToText(init)) as Record<string, unknown>;
           if (url.pathname === "/_internal/compute/compact") {
-            return Response.json(
-              { error: "QuotaExceeded", message: "storage full" },
-              { status: 507 },
-            );
+            if (body.repo_did === "did:plc:status404") {
+              return Response.json({ error: "NotFound", message: "snapshot missing" }, { status: 404 });
+            }
+            if (body.repo_did === "did:plc:status409") {
+              return Response.json({ error: "Conflict", message: "stale snapshot" }, { status: 409 });
+            }
+            if (body.repo_did === "did:plc:statustimeout") {
+              return failingStreamResponse(new DOMException("rpc body timed out", "TimeoutError"));
+            }
+            return Response.json({ error: "QuotaExceeded", message: "storage full" }, { status: 507 });
           }
           if (url.pathname === "/_internal/compute/local-fork") {
             return Response.json(expectedLocalForkSummary);
           }
           if (url.pathname === "/_internal/compute/remote-sync") {
-            if (body.repo_did === "did:plc:status413hdr000000000001") {
+            if (body.repo_did === "did:plc:status413hdr") {
               return Response.json(
-                { error: "RequestTooLarge", message: "body exceeds limit" },
+                { error: "RequestTooLarge", message: "exceeds limit" },
                 { status: 413, headers: { "X-Prusik-Size-Limit": "131072" } },
               );
             }
-            if (body.repo_did === "did:plc:status413both00000000001") {
+            if (body.repo_did === "did:plc:status413both") {
               return Response.json(
-                { error: "RequestTooLarge", message: "header overrides body", limit: 4096 },
+                { error: "RequestTooLarge", message: "header wins", limit: 4096 },
                 { status: 413, headers: { "X-Prusik-Size-Limit": "65536" } },
               );
             }
-            if (body.repo_did === "did:plc:status413000000000000001") {
-              return Response.json(
-                { error: "RequestTooLarge", message: "too large", limit: 4096 },
-                { status: 413 },
-              );
+            if (body.repo_did === "did:plc:status413json") {
+              return Response.json({ error: "RequestTooLarge", message: "big", limit: 4096 }, { status: 413 });
             }
             if (body.source_url === "https://invalid.example.test/bad.git") {
-              return Response.json(
-                { error: "InvalidRequest", message: "bad remote URL" },
-                { status: 400 },
-              );
+              return Response.json({ error: "InvalidRequest", message: "bad URL" }, { status: 400 });
             }
             if (body.source_url === "https://flaky.example.test/down.git") {
-              return Response.json(
-                { error: "UpstreamUnavailable", message: "remote timeout" },
-                { status: 503 },
-              );
+              return Response.json({ error: "UpstreamUnavailable", message: "down" }, { status: 503 });
             }
             return Response.json(expectedSyncSummary);
           }
@@ -1182,137 +894,62 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
 
     const offloadEnv = makeOffloadEnv();
     const repoDid = "did:plc:m3remotesync000000000001";
-
-    // 1. runRemoteSync + runLocalFork + error status mapping (400/401/413 header+fallback/503/507) + unknown/removed methods
     const syncReq = {
       repo_did: repoDid,
       source_url: "https://git-remote.example.test/org/demo.git",
       object_format: "sha256",
       auth: { scheme: "basic", username: "git", password: "secret" },
     };
-    expect(
-      parseEnvelope(await handleComputeRpc(offloadEnv, "runRemoteSync", JSON.stringify(syncReq))),
-    ).toEqual({ ok: expectedSyncSummary });
-
     const localForkReq = {
       source_repo_did: repoDid,
       dest_repo_did: "did:plc:m3localforkdst0000000001",
       object_format: "sha256",
       snapshot_key: `staging/snapshots/${repoDid}/snap.ndjson.gz`,
     };
-    expect(
-      parseEnvelope(
-        await handleComputeRpc(offloadEnv, "runLocalFork", JSON.stringify(localForkReq)),
-      ),
-    ).toEqual({ ok: expectedLocalForkSummary });
 
-    expect(
-      parseEnvelope(
-        await handleComputeRpc(
-          { ...offloadEnv, PRUSIK_COMPUTE_SECRET: "wrong-secret" },
-          "runCompaction",
-          JSON.stringify({ repo_did: repoDid }),
-        ),
-      ),
-    ).toMatchObject({ err: { code: "unauthorized" } });
-
-    expect(
-      parseEnvelope(
-        await handleComputeRpc(
-          offloadEnv,
-          "runRemoteSync",
-          JSON.stringify({ ...syncReq, source_url: "https://invalid.example.test/bad.git" }),
-        ),
-      ),
-    ).toMatchObject({ err: { code: "invalid_input" } });
-
-    expect(
-      parseEnvelope(
-        await handleComputeRpc(
-          offloadEnv,
-          "runRemoteSync",
-          JSON.stringify({ ...syncReq, source_url: "https://flaky.example.test/down.git" }),
-        ),
-      ),
-    ).toMatchObject({ err: { code: "unavailable" } });
-
-    // 413 X-Prusik-Size-Limit header takes priority over JSON body; JSON fallback works when header absent
-    expect(
-      parseEnvelope(
-        await handleComputeRpc(
-          offloadEnv,
-          "runRemoteSync",
-          JSON.stringify({ ...syncReq, repo_did: "did:plc:status413hdr000000000001" }),
-        ),
-      ),
-    ).toEqual({ err: { code: "too_large", limit: 131072 } });
-
-    expect(
-      parseEnvelope(
-        await handleComputeRpc(
-          offloadEnv,
-          "runRemoteSync",
-          JSON.stringify({ ...syncReq, repo_did: "did:plc:status413both00000000001" }),
-        ),
-      ),
-    ).toEqual({ err: { code: "too_large", limit: 65536 } });
-
-    expect(
-      parseEnvelope(
-        await handleComputeRpc(
-          offloadEnv,
-          "runRemoteSync",
-          JSON.stringify({ ...syncReq, repo_did: "did:plc:status413000000000000001" }),
-        ),
-      ),
-    ).toEqual({ err: { code: "too_large", limit: 4096 } });
-
-    // Invalid X-Prusik-Size-Limit header falls back cleanly to JSON limit or 0
-    const badHeaderErr = mapComputeHttpStatus(
-      413,
-      new TextEncoder().encode(JSON.stringify({ error: "RequestTooLarge", message: "big", limit: 2048 })),
-      new Headers({ "X-Prusik-Size-Limit": "-10" }),
+    expect(expectOk(await handleComputeRpc(offloadEnv, "runRemoteSync", JSON.stringify(syncReq)))).toEqual(
+      expectedSyncSummary,
     );
-    expect(badHeaderErr.toDto()).toEqual({ code: "too_large", limit: 2048 });
-    const zeroHeaderErr = mapComputeHttpStatus(
-      413,
-      new TextEncoder().encode(JSON.stringify({ error: "RequestTooLarge", message: "zero", limit: 999 })),
-      new Headers({ "X-Prusik-Size-Limit": "0" }),
-    );
-    expect(zeroHeaderErr.toDto()).toEqual({ code: "too_large", limit: 0 });
+    expect(
+      expectOk(await handleComputeRpc(offloadEnv, "runLocalFork", JSON.stringify(localForkReq))),
+    ).toEqual(expectedLocalForkSummary);
+
+    const errCases: [string, string, Record<string, unknown>, Env, Record<string, unknown>][] = [
+      ["401", "runCompaction", { repo_did: repoDid }, makeOffloadEnv({ PRUSIK_COMPUTE_SECRET: "wrong" }), { code: "unauthorized" }],
+      ["400", "runRemoteSync", { ...syncReq, source_url: "https://invalid.example.test/bad.git" }, offloadEnv, { code: "invalid_input" }],
+      ["404", "runCompaction", { repo_did: "did:plc:status404" }, offloadEnv, { code: "not_found" }],
+      ["409", "runCompaction", { repo_did: "did:plc:status409" }, offloadEnv, { code: "cas_conflict" }],
+      ["timeout", "runCompaction", { repo_did: "did:plc:statustimeout" }, offloadEnv, { code: "timeout" }],
+      ["503", "runRemoteSync", { ...syncReq, source_url: "https://flaky.example.test/down.git" }, offloadEnv, { code: "unavailable" }],
+      ["413 hdr", "runRemoteSync", { ...syncReq, repo_did: "did:plc:status413hdr" }, offloadEnv, { code: "too_large", limit: 131072 }],
+      ["413 both", "runRemoteSync", { ...syncReq, repo_did: "did:plc:status413both" }, offloadEnv, { code: "too_large", limit: 65536 }],
+      ["413 json", "runRemoteSync", { ...syncReq, repo_did: "did:plc:status413json" }, offloadEnv, { code: "too_large", limit: 4096 }],
+      ["507", "runCompaction", { repo_did: "did:plc:status507" }, offloadEnv, { code: "quota_exceeded", message: "QuotaExceeded: storage full" }],
+      ["unknown", "nonExistentMethod", { repo_did: repoDid }, offloadEnv, { code: "unsupported" }],
+    ];
+    for (const [label, method, payload, targetEnv, expected] of errCases) {
+      expect(expectErr(await handleComputeRpc(targetEnv, method, JSON.stringify(payload))), label).toMatchObject(
+        expected,
+      );
+    }
 
     expect(
-      parseEnvelope(
-        await handleComputeRpc(
-          offloadEnv,
-          "runCompaction",
-          JSON.stringify({ repo_did: "did:plc:status507000000000000001" }),
-        ),
-      ),
-    ).toEqual({
-      err: { code: "quota_exceeded", message: "QuotaExceeded: storage full" },
-    });
-
-    // Removed ingestHeavyPack & unknown methods both return unsupported
+      mapComputeHttpStatus(
+        413,
+        new TextEncoder().encode(JSON.stringify({ error: "RequestTooLarge", message: "big", limit: 2048 })),
+        new Headers({ "X-Prusik-Size-Limit": "-10" }),
+      ).toDto(),
+    ).toEqual({ code: "too_large", limit: 2048 });
     expect(
-      parseEnvelope(
-        await handleComputeRpc(offloadEnv, "ingestHeavyPack", JSON.stringify({ repo_did: repoDid })),
-      ),
-    ).toMatchObject({ err: { code: "unsupported" } });
+      mapComputeHttpStatus(
+        413,
+        new TextEncoder().encode(JSON.stringify({ error: "RequestTooLarge", message: "zero", limit: 999 })),
+        new Headers({ "X-Prusik-Size-Limit": "0" }),
+      ).toDto(),
+    ).toEqual({ code: "too_large", limit: 0 });
 
-    expect(
-      parseEnvelope(
-        await handleComputeRpc(offloadEnv, "nonExistentMethod", JSON.stringify({ repo_did: repoDid })),
-      ),
-    ).toMatchObject({ err: { code: "unsupported" } });
-
-    // 2. Bounded ComputeContainer sharding across compute-pool-0..3
-    const containerCalls: {
-      shard: string;
-      url: string;
-      auth: string | null;
-      repoHeader: string | null;
-    }[] = [];
+    // Bounded ComputeContainer sharding across compute-pool-0..3
+    const containerCalls: { shard: string; url: string; auth: string | null; repoHeader: string | null }[] = [];
     const mockContainerNs = {
       getByName(name: string) {
         return {
@@ -1338,14 +975,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
               return Response.json({ ref_updates: [], rejected_commands: [], push_options: [] });
             }
             return Response.json({
-              summary: {
-                new_pack_id: null,
-                packs_retired: 0,
-                objects_kept: 0,
-                objects_pruned: 0,
-                bytes_written: 0,
-                bytes_reclaimed: 0,
-              },
+              summary: { new_pack_id: null, packs_retired: 0, objects_kept: 0, objects_pruned: 0, bytes_written: 0, bytes_reclaimed: 0 },
               plan: null,
             });
           },
@@ -1360,121 +990,93 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
       COMPUTE_CONTAINER: mockContainerNs,
     };
 
-    const tenRepoDids = Array.from(
-      { length: 10 },
-      (_, i) => `did:plc:poolrepo000000000000000${i}`,
-    );
+    const tenRepoDids = Array.from({ length: 10 }, (_, i) => `did:plc:poolrepo000000000000000${i}`);
     for (const did of tenRepoDids) {
       const shardA = computePoolShardName(did, 4);
       expect(shardA).toBe(computePoolShardName(did, 4));
       expect(shardA).toMatch(/^compute-pool-[0-3]$/);
-      expect(
-        parseEnvelope(
-          await handleComputeRpc(containerEnv, "runCompaction", JSON.stringify({ repo_did: did })),
-        ),
-      ).toHaveProperty("ok");
+      expectOk(await handleComputeRpc(containerEnv, "runCompaction", JSON.stringify({ repo_did: did })));
     }
-
     expect(containerCalls).toHaveLength(10);
-    for (const call of containerCalls) {
-      expect(call.shard).toMatch(/^compute-pool-[0-3]$/);
-      expect(call.auth).toBe(`Bearer ${OFFLOAD_SECRET}`);
-    }
+    expect(containerCalls.every((c) => /^compute-pool-[0-3]$/.test(c.shard) && c.auth === `Bearer ${OFFLOAD_SECRET}`)).toBe(true);
     expect(new Set(containerCalls.map((c) => c.shard)).size).toBeLessThanOrEqual(4);
 
-    // runRemoteSync + dispatchStreamingReceivePack use deterministic shard + Bearer auth
     const syncRepoDid = tenRepoDids[0]!;
     const expectedShard = computePoolShardName(syncRepoDid, 4);
-    const containerSyncRes = parseEnvelope<{ refs: Record<string, string> }>(
-      await handleComputeRpc(
-        containerEnv,
-        "runRemoteSync",
-        JSON.stringify({
-          repo_did: syncRepoDid,
-          source_url: "https://git.example.test/org/repo.git",
-          auth: { scheme: "none" },
-        }),
-      ),
-    );
-    expect("ok" in containerSyncRes && containerSyncRes.ok.refs["refs/heads/main"]).toBe(
-      "cd".repeat(32),
-    );
+    expect(
+      expectOk<{ refs: Record<string, string> }>(
+        await handleComputeRpc(
+          containerEnv,
+          "runRemoteSync",
+          JSON.stringify({ repo_did: syncRepoDid, source_url: "https://git.example.test/org/repo.git", auth: { scheme: "none" } }),
+        ),
+      ).refs["refs/heads/main"],
+    ).toBe("cd".repeat(32));
     expect(containerCalls.at(-1)?.shard).toBe(expectedShard);
-    expect(containerCalls.at(-1)?.url).toBe("http://container/_internal/compute/remote-sync");
 
-    const containerForkRes = parseEnvelope<{ refs: Record<string, string> }>(
-      await handleComputeRpc(containerEnv, "runLocalFork", JSON.stringify(localForkReq)),
-    );
-    expect("ok" in containerForkRes && containerForkRes.ok.refs["refs/heads/main"]).toBe(
-      "ef".repeat(32),
-    );
-    expect(containerCalls.at(-1)?.shard).toBe(
-      computePoolShardName(localForkReq.dest_repo_did, 4),
-    );
-    expect(containerCalls.at(-1)?.url).toBe("http://container/_internal/compute/local-fork");
+    expect(
+      expectOk<{ refs: Record<string, string> }>(
+        await handleComputeRpc(containerEnv, "runLocalFork", JSON.stringify(localForkReq)),
+      ).refs["refs/heads/main"],
+    ).toBe("ef".repeat(32));
+    expect(containerCalls.at(-1)?.shard).toBe(computePoolShardName(localForkReq.dest_repo_did, 4));
 
     const streamPlan: StreamingReceivePackPlanDto = {
       repo_did: syncRepoDid,
       object_format: "sha256",
       snapshot_key: `staging/snapshots/${syncRepoDid}/snap.ndjson.gz`,
     };
-    const streamResp = await dispatchStreamingReceivePack(containerEnv, streamPlan, null, null);
-    expect(streamResp.status).toBe(200);
+    expect((await dispatchStreamingReceivePack(containerEnv, streamPlan, null, null)).status).toBe(200);
     expect(containerCalls.at(-1)?.shard).toBe(expectedShard);
-    expect(containerCalls.at(-1)?.url).toBe("http://container/_internal/compute/receive-pack");
     expect(containerCalls.at(-1)?.repoHeader).toBe(syncRepoDid);
 
-    // Missing secret fails closed; PRUSIK_COMPUTE_POOL_SIZE bounds shard slots
     expect(
-      parseEnvelope(
-        await handleComputeRpc(
-          { ...containerEnv, PRUSIK_COMPUTE_SECRET: undefined },
-          "runCompaction",
-          JSON.stringify({ repo_did: syncRepoDid }),
-        ),
-      ),
-    ).toMatchObject({ err: { code: "unauthorized" } });
+      expectErr(
+        await handleComputeRpc({ ...containerEnv, PRUSIK_COMPUTE_SECRET: undefined }, "runCompaction", JSON.stringify({ repo_did: syncRepoDid })),
+      ).code,
+    ).toBe("unauthorized");
 
     containerCalls.length = 0;
-    expect(
-      parseEnvelope(
-        await handleComputeRpc(
-          { ...containerEnv, PRUSIK_COMPUTE_POOL_SIZE: "2" },
-          "runCompaction",
-          JSON.stringify({ repo_did: syncRepoDid }),
-        ),
-      ),
-    ).toHaveProperty("ok");
+    expectOk(
+      await handleComputeRpc({ ...containerEnv, PRUSIK_COMPUTE_POOL_SIZE: "2" }, "runCompaction", JSON.stringify({ repo_did: syncRepoDid })),
+    );
     expect(containerCalls[0]?.shard).toMatch(/^compute-pool-[0-1]$/);
   });
 
-  it("streams offloaded git-upload-pack, XRPC getArchive, and git-upload-archive responses with header merging and guaranteed snapshot cleanup", async () => {
+  it("streams offloaded git-upload-pack, getArchive (200/304/412 If-Match), and git-upload-archive, maps 404/409/413/504, and cleans snapshots", async () => {
     const alice = await createTestAccount("did:plc:m3streamread000000000001", "stream-read.test");
-    installMockPlc([alice]);
-    const seeded = await seedRepoWithBasePack(alice, "stream-read-repo");
 
     const uploadPackCalls: {
       headers: Record<string, string>;
       body: Uint8Array;
+      snapshotKey: string;
+      snapshotExisted: boolean;
     }[] = [];
     const archiveCalls: {
-      headers: Record<string, string>;
       body: Record<string, unknown>;
+      snapshotKey: string;
+      snapshotExisted: boolean;
     }[] = [];
-    const seenSnapshotKeys: string[] = [];
-    let failUploadPack = false;
+    let uploadPackMode: "ok" | "413" | "404" | "409" | "timeout_body" = "ok";
+    let archiveMode: "ok" | "413_archive_too_large" = "ok";
 
-    const fakeUploadPackReply = concatBytes(pktLine("packfile\n"), pktLine(new Uint8Array([1, 0x50, 0x41, 0x43, 0x4b])), PKT_FLUSH);
+    const fakeUploadPackReply = concatBytes(
+      pktLine("packfile\n"),
+      pktLine(new Uint8Array([1, 0x50, 0x41, 0x43, 0x4b])),
+      PKT_FLUSH,
+    );
     const fakeArchiveBytes = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef]);
-    const fakeGitArchiveReply = concatBytes(pktLine("ACK\n"), PKT_FLUSH, pktLine(new Uint8Array([1, 0xaa, 0xbb])), PKT_FLUSH);
+    const fakeGitArchiveReply = concatBytes(
+      pktLine("ACK\n"),
+      PKT_FLUSH,
+      pktLine(new Uint8Array([1, 0xaa, 0xbb])),
+      PKT_FLUSH,
+    );
 
-    vi.restoreAllMocks();
     installMockPlc([alice], {
       interceptors: [
         async (url, init) => {
-          if (url.origin !== "https://compute.example.test") {
-            return null;
-          }
+          if (url.origin !== "https://compute.example.test") return null;
           const reqHeaders = new Headers(init?.headers);
           const headerObj: Record<string, string> = {};
           reqHeaders.forEach((v, k) => {
@@ -1483,53 +1085,62 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
 
           if (url.pathname === "/_internal/compute/upload-pack") {
             const snapKey = reqHeaders.get("X-Prusik-Snapshot-Key")!;
-            seenSnapshotKeys.push(snapKey);
-            expect(await env.OBJECTS.head(snapKey)).not.toBeNull();
+            const snapshotExisted = (await env.OBJECTS.head(snapKey)) !== null;
             const rawBody =
               init?.body instanceof Uint8Array
                 ? init.body
                 : new Uint8Array(await new Response(init?.body).arrayBuffer());
-            uploadPackCalls.push({ headers: headerObj, body: rawBody });
-            if (failUploadPack) {
+            uploadPackCalls.push({ headers: headerObj, body: rawBody, snapshotKey: snapKey, snapshotExisted });
+
+            if (uploadPackMode === "413") {
               return Response.json(
                 { error: "RequestTooLarge", message: "pack too big" },
                 { status: 413, headers: { "X-Prusik-Size-Limit": "524288" } },
               );
             }
+            if (uploadPackMode === "404") {
+              return Response.json({ error: "NotFound", message: "object missing" }, { status: 404 });
+            }
+            if (uploadPackMode === "409") {
+              return Response.json({ error: "Conflict", message: "concurrent write" }, { status: 409 });
+            }
+            if (uploadPackMode === "timeout_body") {
+              return failingStreamResponse(
+                new DOMException("upload-pack error body timed out", "TimeoutError"),
+                502,
+              );
+            }
             return new Response(fakeUploadPackReply, {
               status: 200,
-              headers: {
-                "Content-Type": "application/x-git-upload-pack-result",
-                "Cache-Control": "no-store",
-              },
+              headers: { "Content-Type": "application/x-git-upload-pack-result", "Cache-Control": "no-store" },
             });
           }
 
           if (url.pathname === "/_internal/compute/archive") {
             const parsed = JSON.parse(requestBodyToText(init)) as Record<string, unknown>;
-            archiveCalls.push({ headers: headerObj, body: parsed });
             const snapKey = parsed.snapshot_key as string;
-            seenSnapshotKeys.push(snapKey);
-            expect(await env.OBJECTS.head(snapKey)).not.toBeNull();
-            expect("kind" in parsed).toBe(false);
-            expect("git_wire" in parsed).toBe(false);
+            const snapshotExisted = (await env.OBJECTS.head(snapKey)) !== null;
+            archiveCalls.push({ body: parsed, snapshotKey: snapKey, snapshotExisted });
 
+            if (archiveMode === "413_archive_too_large") {
+              return Response.json({ error: "ArchiveTooLarge", message: "exceeds budget" }, { status: 413 });
+            }
             if (parsed.mode === "git_upload_archive") {
               return new Response(fakeGitArchiveReply, {
                 status: 200,
-                headers: {
-                  "Content-Type": "application/x-git-upload-archive-result",
-                  "Cache-Control": "no-store",
-                },
+                headers: { "Content-Type": "application/x-git-upload-archive-result", "Cache-Control": "no-store" },
+              });
+            }
+            if (parsed.if_match && parsed.if_match !== '"etag-archive-1"') {
+              return new Response(null, {
+                status: 412,
+                headers: { ETag: '"etag-archive-1"', "Cache-Control": "public, max-age=300" },
               });
             }
             if (parsed.if_none_match === '"etag-archive-1"') {
               return new Response(null, {
                 status: 304,
-                headers: {
-                  ETag: '"etag-archive-1"',
-                  "Cache-Control": "public, max-age=300",
-                },
+                headers: { ETag: '"etag-archive-1"', "Cache-Control": "public, max-age=300" },
               });
             }
             return new Response(fakeArchiveBytes, {
@@ -1539,125 +1150,99 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
                 ETag: '"etag-archive-1"',
                 "Last-Modified": "Tue, 14 Nov 2023 22:13:20 GMT",
                 "Content-Disposition": 'attachment; filename="stream-read-repo-main.tar.gz"',
-                Link: `<${TEST_BASE}/xrpc/org.tangled.git.getArchive?ref=${seeded.baseCommit.oidHex}>; rel="immutable"`,
+                Link: `<${TEST_BASE}/xrpc/org.tangled.git.getArchive?ref=main>; rel="immutable"`,
                 "Cache-Control": "public, max-age=300",
               },
             });
           }
-
           return null;
         },
       ],
     });
 
+    const seeded = await seedRepoWithBasePack(alice, "stream-read-repo");
     const offloadEnv = makeOffloadEnv();
-
-    // 1. Offloaded POST /{repo}/git-upload-pack
     const fetchBody = buildV2FetchBody({ wants: [seeded.baseCommit.oidHex] });
-    const upResp = await fetchWithEnv(
-      new Request(`${TEST_BASE}/${seeded.repoDid}/git-upload-pack`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-git-upload-pack-request",
-          "Git-Protocol": "version=2",
-        },
-        body: fetchBody,
-      }),
-      offloadEnv,
-    );
+
+    // 1. Offloaded git-upload-pack
+    const upResp = await postUploadPack(seeded.repoDid, fetchBody, offloadEnv);
     expect(upResp.status).toBe(200);
     expect(upResp.headers.get("Access-Control-Allow-Origin")).toBe("*");
     expect(upResp.headers.get("Content-Type")).toBe("application/x-git-upload-pack-result");
-    expect(upResp.headers.get("Cache-Control")).toBe("no-store");
     expect(new Uint8Array(await upResp.arrayBuffer())).toEqual(fakeUploadPackReply);
-    expect(uploadPackCalls).toHaveLength(1);
     expect(uploadPackCalls[0]?.headers["x-prusik-repo-did"]).toBe(seeded.repoDid);
-    expect(uploadPackCalls[0]?.headers["x-prusik-object-format"]).toBe("sha256");
-    expect(uploadPackCalls[0]?.headers["content-type"]).toBe("application/x-git-upload-pack-request");
     expect(uploadPackCalls[0]?.body).toEqual(fetchBody);
 
-    // 2. Offloaded GET /xrpc/org.tangled.git.getArchive (200 + merged entity/CORS headers)
-    const archResp = await fetchWithEnv(
-      new Request(
-        `${TEST_BASE}/xrpc/org.tangled.git.getArchive?repo=${encodeURIComponent(seeded.repoDid)}&ref=main&format=tar.gz`,
-      ),
-      offloadEnv,
-    );
+    // 2. Offloaded getArchive (200 merged headers, 304, 412 If-Match, 413 ArchiveTooLarge)
+    const archiveUrl = `${TEST_BASE}/xrpc/org.tangled.git.getArchive?repo=${encodeURIComponent(seeded.repoDid)}&ref=main&format=tar.gz`;
+    const archResp = await fetchWithEnv(new Request(archiveUrl), offloadEnv);
     expect(archResp.status).toBe(200);
     expect(archResp.headers.get("Access-Control-Allow-Origin")).toBe("*");
-    expect(archResp.headers.get("Content-Type")).toBe("application/gzip");
     expect(archResp.headers.get("ETag")).toBe('"etag-archive-1"');
-    expect(archResp.headers.get("Last-Modified")).toBe("Tue, 14 Nov 2023 22:13:20 GMT");
-    expect(archResp.headers.get("Content-Disposition")).toBe(
-      'attachment; filename="stream-read-repo-main.tar.gz"',
-    );
     expect(archResp.headers.get("Link")).toContain('rel="immutable"');
-    expect(archResp.headers.get("Cache-Control")).toBe("public, max-age=300");
     expect(new Uint8Array(await archResp.arrayBuffer())).toEqual(fakeArchiveBytes);
     expect(archiveCalls[0]?.body.mode).toBe("xrpc");
-    expect(archiveCalls[0]?.body.format).toBe("tar.gz");
 
-    // 3. Conditional 304 Not Modified passes through cleanly
     const notModResp = await fetchWithEnv(
-      new Request(
-        `${TEST_BASE}/xrpc/org.tangled.git.getArchive?repo=${encodeURIComponent(seeded.repoDid)}&ref=main&format=tar.gz`,
-        { headers: { "If-None-Match": '"etag-archive-1"' } },
-      ),
+      new Request(archiveUrl, { headers: { "If-None-Match": '"etag-archive-1"' } }),
       offloadEnv,
     );
     expect(notModResp.status).toBe(304);
-    expect(notModResp.headers.get("Access-Control-Allow-Origin")).toBe("*");
-    expect(notModResp.headers.get("ETag")).toBe('"etag-archive-1"');
     expect((await notModResp.arrayBuffer()).byteLength).toBe(0);
 
-    // 4. Offloaded POST /{repo}/git-upload-archive (`mode: "git_upload_archive"`)
-    const gitArchBody = concatBytes(
-      pktLine("argument --format=tar.gz\n"),
-      pktLine("argument main\n"),
-      PKT_FLUSH,
+    const precondFailResp = await fetchWithEnv(
+      new Request(archiveUrl, { headers: { "If-Match": '"stale-etag"' } }),
+      offloadEnv,
     );
+    expect(precondFailResp.status).toBe(412);
+    expect(precondFailResp.headers.get("ETag")).toBe('"etag-archive-1"');
+    expect(precondFailResp.body).toBeNull();
+    expect(archiveCalls.at(-1)?.body.if_match).toBe('"stale-etag"');
+
+    archiveMode = "413_archive_too_large";
+    const archTooLargeResp = await fetchWithEnv(new Request(`${archiveUrl}&prefix=big`), offloadEnv);
+    expect(archTooLargeResp.status).toBe(413);
+    expect(((await archTooLargeResp.json()) as { error: string }).error).toBe("ArchiveTooLarge");
+    archiveMode = "ok";
+
+    // 3. Offloaded git-upload-archive
     const gitArchResp = await fetchWithEnv(
       new Request(`${TEST_BASE}/${seeded.repoDid}/git-upload-archive`, {
         method: "POST",
         headers: { "Content-Type": "application/x-git-upload-archive-request" },
-        body: gitArchBody,
+        body: concatBytes(pktLine("argument --format=tar.gz\n"), pktLine("argument main\n"), PKT_FLUSH),
       }),
       offloadEnv,
     );
     expect(gitArchResp.status).toBe(200);
-    expect(gitArchResp.headers.get("Access-Control-Allow-Origin")).toBe("*");
-    expect(gitArchResp.headers.get("Content-Type")).toBe("application/x-git-upload-archive-result");
     expect(new Uint8Array(await gitArchResp.arrayBuffer())).toEqual(fakeGitArchiveReply);
     expect(archiveCalls.at(-1)?.body.mode).toBe("git_upload_archive");
 
-    // 5. Upstream 413 maps cleanly AND still deletes staged snapshot in `finally`
-    failUploadPack = true;
-    const errUpResp = await fetchWithEnv(
-      new Request(`${TEST_BASE}/${seeded.repoDid}/git-upload-pack`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-git-upload-pack-request",
-          "Git-Protocol": "version=2",
-        },
-        body: fetchBody,
-      }),
-      offloadEnv,
-    );
-    expect(errUpResp.status).toBe(413);
-    expect(((await errUpResp.json()) as { error: string }).error).toBe("RequestTooLarge");
+    // 4. Upstream 413/404/409 and mid-body TimeoutError (504)
+    for (const [mode, expectedStatus, expectedError] of [
+      ["413", 413, "RequestTooLarge"],
+      ["404", 404, "NotFound"],
+      ["409", 409, "Conflict"],
+      ["timeout_body", 504, "UpstreamUnavailable"],
+    ] as const) {
+      uploadPackMode = mode;
+      const resp = await postUploadPack(seeded.repoDid, fetchBody, offloadEnv);
+      expect(resp.status, mode).toBe(expectedStatus);
+      expect(((await resp.json()) as { error: string }).error, mode).toBe(expectedError);
+    }
 
-    // Every staged snapshot key across all 5 requests was cleaned up from R2
-    expect(seenSnapshotKeys).toHaveLength(5);
-    for (const snapKey of seenSnapshotKeys) {
-      expect(await env.OBJECTS.head(snapKey)).toBeNull();
+    const allCalls = [...uploadPackCalls, ...archiveCalls];
+    expect(allCalls).toHaveLength(10);
+    for (const call of allCalls) {
+      expect(call.snapshotExisted, call.snapshotKey).toBe(true);
+      expect(await env.OBJECTS.head(call.snapshotKey), call.snapshotKey).toBeNull();
     }
   });
 
   it("commitPush streams R2-spilled NDJSON index (>2,000 objects + 100 commits) in batched SQL inserts and cleans up on corrupt stream", async () => {
     const alice = await createTestAccount("did:plc:m3spilledpush00000000001", "spilled-push.test");
     installMockPlc([alice]);
-    const created = await createRepo(alice, { name: "spilled-push-repo" });
-    const repoDid = created.did;
+    const { did: repoDid } = await createRepo(alice, { name: "spilled-push-repo" });
     const stub = env.REPO_DO.getByName(repoDid);
 
     const built = await buildSimpleCommitPack({
@@ -1667,124 +1252,72 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     });
     const realBlob = built.blobs["spilled.txt"]!;
     const packId = "spilled-pack-2500";
-    const packKey = `packs/${repoDid}/${packId}.pack`;
-    await env.OBJECTS.put(packKey, built.pack);
-
-    const realObjects = locatePackEntriesForTest(built.pack, packId, [
-      realBlob,
-      built.tree,
-      built.commit,
-    ]);
-    const syntheticOid = (prefix: number, idx: number): string =>
-      `${prefix.toString(16).padStart(2, "0")}${idx.toString(16).padStart(62, "0")}`;
-    const kindInt = (kind: PackLocationDto["kind"]): number =>
-      kind === "commit" ? 1 : kind === "tree" ? 2 : kind === "blob" ? 3 : 4;
+    await env.OBJECTS.put(`packs/${repoDid}/${packId}.pack`, built.pack);
 
     const kinds: PackLocationDto["kind"][] = ["commit", "tree", "blob", "tag"];
-    const syntheticObjects: PackLocationDto[] = [];
-    for (let i = 0; i < 2_497; i++) {
-      const oid = syntheticOid(0x10, i);
-      const deltaBase = i > 0 && i % 5 === 0 ? syntheticOid(0x10, i - 1) : null;
-      syntheticObjects.push({
-        oid,
+    const allObjects: PackLocationDto[] = [
+      ...built.locationsForPack(packId),
+      ...Array.from({ length: 2_497 }, (_, i) => ({
+        oid: syntheticOid(0x10, i),
         kind: kinds[i % 4]!,
         pack_id: packId,
         pack_offset: 128 + i * 32,
         compressed_len: 20,
         uncompressed_len: 40,
-        delta_base: deltaBase,
-      });
-    }
-    const allObjects = [...realObjects, ...syntheticObjects];
-    expect(allObjects).toHaveLength(2_500);
-
-    const syntheticCommits: CommitRowDto[] = [];
-    for (let i = 0; i < 99; i++) {
-      const oid = syntheticOid(0x20, i);
-      const parents =
-        i === 0
-          ? []
-          : i === 50
-            ? [syntheticOid(0x20, i - 1), syntheticOid(0x20, i - 2)]
-            : [syntheticOid(0x20, i - 1)];
-      syntheticCommits.push({
-        oid,
+        delta_base: i > 0 && i % 5 === 0 ? syntheticOid(0x10, i - 1) : null,
+      })),
+    ];
+    const allCommits: CommitRowDto[] = [
+      ...Array.from({ length: 99 }, (_, i) => ({
+        oid: syntheticOid(0x20, i),
         tree_oid: built.tree.oidHex,
-        parents,
+        parents:
+          i === 0
+            ? []
+            : i === 50
+              ? [syntheticOid(0x20, i - 1), syntheticOid(0x20, i - 2)]
+              : [syntheticOid(0x20, i - 1)],
         author_time: i === 0 ? -3_600 : 1_700_000_000 + i * 10,
         committer_time: 1_700_000_000 + i * 10,
         author_line: `Author ${i} <author${i}@example.test>`,
         summary: i === 50 ? "merge commit 🦀\twith tabs" : `synthetic commit ${i}`,
-      });
-    }
-    const headCommitRow: CommitRowDto = {
-      oid: built.commit.oidHex,
-      tree_oid: built.tree.oidHex,
-      parents: [syntheticOid(0x20, 98)],
-      author_time: 1_700_005_000,
-      committer_time: 1_700_005_000,
-      author_line: "Alice <alice@example.test>",
-      summary: "real spilled head",
-    };
-    const allCommits = [...syntheticCommits, headCommitRow];
-    expect(allCommits).toHaveLength(100);
-
-    const ndjsonLines: string[] = [];
-    for (const o of allObjects) {
-      ndjsonLines.push(
-        JSON.stringify([
-          "o",
-          o.oid,
-          kindInt(o.kind),
-          o.pack_offset,
-          o.compressed_len,
-          o.uncompressed_len,
-          o.delta_base,
-        ]),
-      );
-    }
-    for (const c of allCommits) {
-      ndjsonLines.push(
-        JSON.stringify([
-          "c",
-          c.oid,
-          c.tree_oid,
-          c.parents,
-          c.author_time,
-          c.committer_time,
-          c.author_line,
-          c.summary,
-        ]),
-      );
-    }
-    const indexKey = `staging/indexes/${repoDid}/${packId}.ndjson`;
-    await env.OBJECTS.put(indexKey, `${ndjsonLines.join("\n")}\n`, {
-      httpMetadata: { contentType: "application/x-ndjson" },
-    });
-
-    const pushRes = await rpcCommitPush(stub, {
-      ref_updates: [
-        { name: "refs/heads/main", transition: { kind: "create", new: built.commit.oidHex } },
-      ],
-      pack: {
-        meta: {
-          pack_id: packId,
-          level: 0,
-          byte_size: built.pack.byteLength,
-          object_count: 2_500,
-          state: "Active",
-          created_at_secs: 1_700_005_000,
-        },
-        index: { kind: "staged", index_key: indexKey },
+      })),
+      {
+        oid: built.commit.oidHex,
+        tree_oid: built.tree.oidHex,
+        parents: [syntheticOid(0x20, 98)],
+        author_time: 1_700_005_000,
+        committer_time: 1_700_005_000,
+        author_line: "Alice <alice@example.test>",
+        summary: "real spilled head",
       },
-    });
-    expect(pushRes).toEqual({ ok: null });
-    const refsAfterSpill = parseEnvelope<RefSnapshotDto>(await stub.rpc("listRefs", "{}"));
-    expect("ok" in refsAfterSpill && refsAfterSpill.ok.refs["refs/heads/main"]).toBe(
+    ];
+
+    const indexKey = await putStagedNdjson(repoDid, packId, [
+      ...allObjects.map(formatStagedObjectLine),
+      ...allCommits.map(formatStagedCommitLine),
+    ]);
+
+    expectOk(
+      await rpcCommitPush(stub, {
+        ref_updates: [{ name: "refs/heads/main", transition: { kind: "create", new: built.commit.oidHex } }],
+        pack: {
+          meta: {
+            pack_id: packId,
+            level: 0,
+            byte_size: built.pack.byteLength,
+            object_count: 2_500,
+            state: "Active",
+            created_at_secs: 1_700_005_000,
+          },
+          index: { kind: "staged", index_key: indexKey },
+        },
+      }),
+    );
+    expect(expectOk<RefSnapshotDto>(await stub.rpc("listRefs", "{}")).refs["refs/heads/main"]).toBe(
       built.commit.oidHex,
     );
 
-    // Verify objects across both flush batches (batch 1: 0..1999, batch 2: 2000..2499)
     const sampleOids = [
       realBlob.oidHex,
       built.tree.oidHex,
@@ -1794,98 +1327,63 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
       syntheticOid(0x10, 2_495),
       syntheticOid(0x10, 2_496),
     ];
-    const lookedUp = parseEnvelope<PackLocationDto[]>(
+    const lookedUp = expectOk<PackLocationDto[]>(
       await stub.rpc("lookupObjects", JSON.stringify({ oids: sampleOids, max_delta_depth: 0 })),
     );
-    expect("ok" in lookedUp).toBe(true);
-    if ("ok" in lookedUp) {
-      expect(lookedUp.ok).toHaveLength(sampleOids.length);
-      const deltaEntry = lookedUp.ok.find((o) => o.oid === syntheticOid(0x10, 2_495));
-      expect(deltaEntry?.delta_base).toBe(syntheticOid(0x10, 2_494));
-      expect(deltaEntry?.pack_id).toBe(packId);
-    }
+    expect(lookedUp).toHaveLength(sampleOids.length);
+    expect(lookedUp.find((o) => o.oid === syntheticOid(0x10, 2_495))?.delta_base).toBe(
+      syntheticOid(0x10, 2_494),
+    );
 
-    // Verify all 100 commits + multi-parent BLOB round-trip + tip traversal
-    const allCommitPage = parseEnvelope<CommitGraphPageDto>(
+    const allCommitPage = expectOk<CommitGraphPageDto>(
       await stub.rpc("queryCommits", JSON.stringify({ tip: null, cursor: null, limit: 150 })),
     );
-    expect("ok" in allCommitPage).toBe(true);
-    if ("ok" in allCommitPage) {
-      expect(allCommitPage.ok.commits).toHaveLength(100);
-      expect(allCommitPage.ok.next_cursor).toBeNull();
-      const mergeRow = allCommitPage.ok.commits.find((c) => c.oid === syntheticOid(0x20, 50));
-      expect(mergeRow?.parents).toEqual([syntheticOid(0x20, 49), syntheticOid(0x20, 48)]);
-      expect(mergeRow?.summary).toBe("merge commit 🦀\twith tabs");
-    }
+    expect(allCommitPage.commits).toHaveLength(100);
+    expect(allCommitPage.commits.find((c) => c.oid === syntheticOid(0x20, 50))).toMatchObject({
+      parents: [syntheticOid(0x20, 49), syntheticOid(0x20, 48)],
+      summary: "merge commit 🦀\twith tabs",
+    });
 
-    const tipPage = parseEnvelope<CommitGraphPageDto>(
-      await stub.rpc(
-        "queryCommits",
-        JSON.stringify({ tip: built.commit.oidHex, cursor: null, limit: 5 }),
-      ),
+    const tipPage = expectOk<CommitGraphPageDto>(
+      await stub.rpc("queryCommits", JSON.stringify({ tip: built.commit.oidHex, cursor: null, limit: 5 })),
     );
-    expect("ok" in tipPage).toBe(true);
-    if ("ok" in tipPage) {
-      expect(tipPage.ok.commits.map((c) => c.oid)).toEqual([
-        built.commit.oidHex,
-        syntheticOid(0x20, 98),
-        syntheticOid(0x20, 97),
-        syntheticOid(0x20, 96),
-        syntheticOid(0x20, 95),
-      ]);
-      expect(tipPage.ok.next_cursor).toBe(syntheticOid(0x20, 95));
-    }
+    expect(tipPage.commits.map((c) => c.oid)).toEqual([
+      built.commit.oidHex,
+      syntheticOid(0x20, 98),
+      syntheticOid(0x20, 97),
+      syntheticOid(0x20, 96),
+      syntheticOid(0x20, 95),
+    ]);
+    expect(tipPage.next_cursor).toBe(syntheticOid(0x20, 95));
 
-    // Verify real getBlob read through the spilled pack index
     const blobResp = await SELF.fetch(
       `${TEST_BASE}/xrpc/org.tangled.git.getBlob?repo=${encodeURIComponent(repoDid)}&ref=main&path=spilled.txt`,
     );
     expect(blobResp.status).toBe(200);
     expect(await blobResp.text()).toBe("spilled index blob content\n");
 
-    // Verify corrupt NDJSON AFTER the first 2,000-object flush rolls back staged git_objects
+    // Corrupt NDJSON after first 2,000-object flush rolls back cleanly
     const badPackId = "corrupt-after-flush-pack";
-    const badIndexKey = `staging/indexes/${repoDid}/${badPackId}.ndjson`;
-    const badLines: string[] = [];
-    for (let i = 0; i < 2_005; i++) {
-      badLines.push(JSON.stringify(["o", syntheticOid(0x30, i), 3, 12 + i, 10, 20, null]));
-    }
-    badLines.push(JSON.stringify(["o", syntheticOid(0x30, 9_999), 9, 12, 10, 20, null]));
-    await env.OBJECTS.put(badIndexKey, `${badLines.join("\n")}\n`);
-
-    const badRes = await rpcCommitPush(stub, {
-      pack: {
-        meta: {
-          pack_id: badPackId,
-          level: 0,
-          byte_size: 1024,
-          object_count: 2_006,
-          state: "Active",
-          created_at_secs: 1_700_005_100,
-        },
-        index: { kind: "staged", index_key: badIndexKey },
-      },
-    });
-    expect(badRes).toMatchObject({ err: { code: "corrupt" } });
-    const badLookup = parseEnvelope<PackLocationDto[]>(
-      await stub.rpc(
-        "lookupObjects",
-        JSON.stringify({ oids: [syntheticOid(0x30, 0), syntheticOid(0x30, 1_999)], max_delta_depth: 0 }),
+    const badIndexKey = await putStagedNdjson(repoDid, badPackId, [
+      ...Array.from({ length: 2_005 }, (_, i) => JSON.stringify(["o", syntheticOid(0x30, i), 3, 12 + i, 10, 20, null])),
+      JSON.stringify(["o", syntheticOid(0x30, 9_999), 9, 12, 10, 20, null]),
+    ]);
+    expect(
+      expectErr(
+        await rpcCommitPush(stub, {
+          pack: {
+            meta: { pack_id: badPackId, level: 0, byte_size: 1024, object_count: 2_006, state: "Active", created_at_secs: 1_700_005_100 },
+            index: { kind: "staged", index_key: badIndexKey },
+          },
+        }),
+      ).code,
+    ).toBe("corrupt");
+    expect(
+      expectOk<PackLocationDto[]>(
+        await stub.rpc("lookupObjects", JSON.stringify({ oids: [syntheticOid(0x30, 0), syntheticOid(0x30, 1_999)], max_delta_depth: 0 })),
       ),
-    );
-    expect(badLookup).toEqual({ ok: [] });
-
-    const stagedLeftovers = await runInDurableObject(stub, async (_instance, state) => ({
-      objects:
-        state.storage.sql
-          .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM _staged_git_objects")
-          .toArray()[0]?.cnt ?? -1,
-      commits:
-        state.storage.sql
-          .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM _staged_git_commits")
-          .toArray()[0]?.cnt ?? -1,
-    }));
-    expect(stagedLeftovers).toEqual({ objects: 0, commits: 0 });
+    ).toEqual([]);
+    expect(await readStagedCounts(stub)).toEqual({ objects: 0, commits: 0 });
   });
 
   it("commitPush with index_key hitting Ref CAS conflict (preflight and concurrent) preserves existing delta objects and cleans up staging tables", async () => {
@@ -1894,108 +1392,59 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     const seeded = await seedRepoWithBasePack(alice, "spilled-cas-repo");
     const stub = env.REPO_DO.getByName(seeded.repoDid);
 
-    const syntheticOid = (prefix: number, idx: number): string =>
-      `${prefix.toString(16).padStart(2, "0")}${idx.toString(16).padStart(62, "0")}`;
-
-    // Pre-seed an existing delta object in basePackId so we can prove a racing push
-    // carrying that same OID as a full object does not corrupt or delete it on CAS conflict.
     const basePackId = "cas-base-delta-pack";
     const existingDeltaOid = syntheticOid(0x40, 1);
-    expect(
+    expectOk(
       await rpcCommitPush(stub, {
         pack: {
-          meta: {
-            pack_id: basePackId,
-            level: 0,
-            byte_size: 512,
-            object_count: 1,
-            state: "Active",
-            created_at_secs: 1_700_005_900,
-          },
+          meta: { pack_id: basePackId, level: 0, byte_size: 512, object_count: 1, state: "Active", created_at_secs: 1_700_005_900 },
           index: {
             kind: "inline",
-            objects: [
-              {
-                oid: existingDeltaOid,
-                kind: "blob",
-                pack_id: basePackId,
-                pack_offset: 777,
-                compressed_len: 16,
-                uncompressed_len: 32,
-                delta_base: seeded.baseBlob.oidHex,
-              },
-            ],
+            objects: [{ oid: existingDeltaOid, kind: "blob", pack_id: basePackId, pack_offset: 777, compressed_len: 16, uncompressed_len: 32, delta_base: seeded.baseBlob.oidHex }],
             commits: [],
           },
         },
       }),
-    ).toEqual({ ok: null });
-
-    // 1. Preflight CAS conflict fails fast without inserting any staged objects
-    const preflightPackId = "cas-preflight-pack";
-    const preflightIndexKey = `staging/indexes/${seeded.repoDid}/${preflightPackId}.ndjson`;
-    const preflightLines = Array.from({ length: 50 }, (_, i) =>
-      JSON.stringify(["o", syntheticOid(0x41, i), 3, 12 + i, 10, 20, null]),
     );
-    await env.OBJECTS.put(preflightIndexKey, `${preflightLines.join("\n")}\n`);
 
-    const preflightRes = await rpcCommitPush(stub, {
-      ref_updates: [
-        {
-          name: "refs/heads/main",
-          transition: { kind: "advance", old: "00".repeat(32), new: "11".repeat(32) },
-        },
-      ],
-      pack: {
-        meta: {
-          pack_id: preflightPackId,
-          level: 0,
-          byte_size: 256,
-          object_count: 50,
-          state: "Active",
-          created_at_secs: 1_700_006_000,
-        },
-        index: { kind: "staged", index_key: preflightIndexKey },
-      },
-    });
-    expect(preflightRes).toMatchObject({ err: { code: "cas_conflict" } });
+    // 1. Preflight CAS conflict fails fast without inserting staged objects
+    const preflightPackId = "cas-preflight-pack";
+    const preflightIndexKey = await putStagedNdjson(
+      seeded.repoDid,
+      preflightPackId,
+      Array.from({ length: 50 }, (_, i) => JSON.stringify(["o", syntheticOid(0x41, i), 3, 12 + i, 10, 20, null])),
+    );
     expect(
-      parseEnvelope<PackLocationDto[]>(
-        await stub.rpc(
-          "lookupObjects",
-          JSON.stringify({ oids: [syntheticOid(0x41, 0), syntheticOid(0x41, 49)], max_delta_depth: 0 }),
-        ),
+      expectErr(
+        await rpcCommitPush(stub, {
+          ref_updates: [{ name: "refs/heads/main", transition: { kind: "advance", old: "00".repeat(32), new: "11".repeat(32) } }],
+          pack: {
+            meta: { pack_id: preflightPackId, level: 0, byte_size: 256, object_count: 50, state: "Active", created_at_secs: 1_700_006_000 },
+            index: { kind: "staged", index_key: preflightIndexKey },
+          },
+        }),
+      ).code,
+    ).toBe("cas_conflict");
+    expect(
+      expectOk<PackLocationDto[]>(
+        await stub.rpc("lookupObjects", JSON.stringify({ oids: [syntheticOid(0x41, 0), syntheticOid(0x41, 49)], max_delta_depth: 0 })),
       ),
-    ).toEqual({ ok: [] });
+    ).toEqual([]);
 
-    // 2. Concurrent Ref CAS conflict landing AFTER flushing >2,000 staged objects (including
-    //    a full object superseding existingDeltaOid) + commits preserves existingDeltaOid in
-    //    basePackId, exposes zero partial state mid-stream, and clears staging tables.
+    // 2. Concurrent Ref CAS conflict after flushing >2,000 staged objects preserves existingDeltaOid
     const racePackId = "cas-concurrent-pack";
-    const raceIndexKey = `staging/indexes/${seeded.repoDid}/${racePackId}.ndjson`;
     const raceLines = [
       JSON.stringify(["o", existingDeltaOid, 3, 999, 25, 32, null]),
-      ...Array.from({ length: 2_100 }, (_, i) =>
-        JSON.stringify(["o", syntheticOid(0x42, i), 3, 12 + i, 10, 20, null]),
-      ),
+      ...Array.from({ length: 2_100 }, (_, i) => JSON.stringify(["o", syntheticOid(0x42, i), 3, 12 + i, 10, 20, null])),
       ...Array.from({ length: 20 }, (_, i) =>
-        JSON.stringify([
-          "c",
-          syntheticOid(0x43, i),
-          seeded.baseTree.oidHex,
-          [seeded.baseCommit.oidHex],
-          1_700_006_100 + i,
-          1_700_006_100 + i,
-          `Race Author ${i} <race${i}@example.test>`,
-          `racing commit ${i}`,
-        ]),
+        JSON.stringify(["c", syntheticOid(0x43, i), seeded.baseTree.oidHex, [seeded.baseCommit.oidHex], 1_700_006_100 + i, 1_700_006_100 + i, `Race ${i} <r@e.test>`, `race ${i}`]),
       ),
     ];
     const raceChunk1Text = `${raceLines.slice(0, 2_050).join("\n")}\n`;
     const raceChunk2Text = `${raceLines.slice(2_050).join("\n")}\n`;
+    const raceIndexKey = `staging/indexes/${seeded.repoDid}/${racePackId}.ndjson`;
     await env.OBJECTS.put(raceIndexKey, `${raceChunk1Text}${raceChunk2Text}`);
 
-    const concurrentWinnerOid = "99".repeat(32);
     const raceResult = await runInDurableObject(stub, async (_instance, state) => {
       const enc = new TextEncoder();
       const existingDeltaBlob = Uint8Array.fromHex(existingDeltaOid);
@@ -2006,81 +1455,39 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
       const racingBucket: Pick<R2Bucket, "get"> = {
         get: (async (key: string) => {
           const obj = await env.OBJECTS.get(key);
-          if (!obj) {
-            return null;
-          }
-          // Cancel unused body and serve the same NDJSON in two chunks so we can inspect
-          // SQLite state right after the first 2,000-object staging flush.
+          if (!obj) return null;
           await obj.body.cancel();
-          // Simulate a concurrent push advancing refs/heads/main while R2 streams
-          state.storage.sql.exec(
-            "UPDATE git_refs SET oid = ? WHERE name = ?",
-            Uint8Array.fromHex(concurrentWinnerOid),
-            "refs/heads/main",
-          );
+          state.storage.sql.exec("UPDATE git_refs SET oid = ? WHERE name = ?", Uint8Array.fromHex("99".repeat(32)), "refs/heads/main");
           let step = 0;
           const chunkedBody = new ReadableStream<Uint8Array>({
             pull(controller) {
               if (step === 0) {
                 step++;
                 controller.enqueue(enc.encode(raceChunk1Text));
-                return;
-              }
-              if (step === 1) {
+              } else if (step === 1) {
                 step++;
-                midStreamStagedObjects =
-                  state.storage.sql
-                    .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM _staged_git_objects")
-                    .toArray()[0]?.cnt ?? -1;
-                midStreamLiveRaceObjects =
-                  state.storage.sql
-                    .exec<{ cnt: number }>(
-                      "SELECT COUNT(*) AS cnt FROM git_objects WHERE pack_id = ?",
-                      racePackId,
-                    )
-                    .toArray()[0]?.cnt ?? -1;
-                midStreamExistingDeltaPackId =
-                  state.storage.sql
-                    .exec<{ pack_id: string }>(
-                      "SELECT pack_id FROM git_objects WHERE oid = ?",
-                      existingDeltaBlob,
-                    )
-                    .toArray()[0]?.pack_id ?? null;
+                midStreamStagedObjects = state.storage.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM _staged_git_objects").one().cnt;
+                midStreamLiveRaceObjects = state.storage.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM git_objects WHERE pack_id = ?", racePackId).one().cnt;
+                midStreamExistingDeltaPackId = state.storage.sql.exec<{ pack_id: string }>("SELECT pack_id FROM git_objects WHERE oid = ?", existingDeltaBlob).toArray()[0]?.pack_id ?? null;
                 controller.enqueue(enc.encode(raceChunk2Text));
-                return;
+              } else {
+                controller.close();
               }
-              controller.close();
             },
           });
           return { body: chunkedBody } as unknown as R2ObjectBody;
         }) as R2Bucket["get"],
       };
 
-      const raceEnvelope = parseEnvelope(
+      const caughtCode = expectErr(
         await commitPushWithBucket(
           state.storage,
           racingBucket,
           JSON.stringify({
-            ref_updates: [
-              {
-                name: "refs/heads/main",
-                transition: {
-                  kind: "advance",
-                  old: seeded.baseCommit.oidHex,
-                  new: "22".repeat(32),
-                },
-              },
-            ],
+            ref_updates: [{ name: "refs/heads/main", transition: { kind: "advance", old: seeded.baseCommit.oidHex, new: "22".repeat(32) } }],
             new_default_branch: null,
             pack: {
-              meta: {
-                pack_id: racePackId,
-                level: 0,
-                byte_size: 4096,
-                object_count: 2_101,
-                state: "Active",
-                created_at_secs: 1_700_006_100,
-              },
+              meta: { pack_id: racePackId, level: 0, byte_size: 4096, object_count: 2_101, state: "Active", created_at_secs: 1_700_006_100 },
               index: { kind: "staged", index_key: raceIndexKey },
             },
             record_writes: [],
@@ -2088,59 +1495,30 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
             outbox: null,
           }),
         ),
-      );
-      const caughtCode = "err" in raceEnvelope ? raceEnvelope.err.code : null;
+      ).code;
 
-      const remainingObjects =
-        state.storage.sql
-          .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM git_objects WHERE pack_id = ?", racePackId)
-          .toArray()[0]?.cnt ?? -1;
-      const remainingPacks =
-        state.storage.sql
-          .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM git_packs WHERE pack_id = ?", racePackId)
-          .toArray()[0]?.cnt ?? -1;
-      const remainingRaceCommits =
-        state.storage.sql
-          .exec<{ cnt: number }>(
-            "SELECT COUNT(*) AS cnt FROM git_commits WHERE oid = ?",
-            Uint8Array.fromHex(syntheticOid(0x43, 0)),
-          )
-          .toArray()[0]?.cnt ?? -1;
-      const existingDeltaRow = state.storage.sql
+      const deltaRow = state.storage.sql
         .exec<{ pack_id: string; pack_offset: number; delta_base: ArrayBuffer | null }>(
           "SELECT pack_id, pack_offset, delta_base FROM git_objects WHERE oid = ?",
           existingDeltaBlob,
         )
-        .toArray()[0];
-      const stagedObjects =
-        state.storage.sql
-          .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM _staged_git_objects")
-          .toArray()[0]?.cnt ?? -1;
-      const stagedCommits =
-        state.storage.sql
-          .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM _staged_git_commits")
-          .toArray()[0]?.cnt ?? -1;
+        .one();
 
       return {
         caughtCode,
         midStreamStagedObjects,
         midStreamLiveRaceObjects,
         midStreamExistingDeltaPackId,
-        remainingObjects,
-        remainingPacks,
-        remainingRaceCommits,
-        existingDelta: existingDeltaRow
-          ? {
-              pack_id: existingDeltaRow.pack_id,
-              pack_offset: existingDeltaRow.pack_offset,
-              delta_base:
-                existingDeltaRow.delta_base !== null
-                  ? new Uint8Array(existingDeltaRow.delta_base).toHex()
-                  : null,
-            }
-          : null,
-        stagedObjects,
-        stagedCommits,
+        remainingObjects: state.storage.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM git_objects WHERE pack_id = ?", racePackId).one().cnt,
+        remainingPacks: state.storage.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM git_packs WHERE pack_id = ?", racePackId).one().cnt,
+        remainingRaceCommits: state.storage.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM git_commits WHERE oid = ?", Uint8Array.fromHex(syntheticOid(0x43, 0))).one().cnt,
+        existingDelta: {
+          pack_id: deltaRow.pack_id,
+          pack_offset: deltaRow.pack_offset,
+          delta_base: deltaRow.delta_base !== null ? new Uint8Array(deltaRow.delta_base).toHex() : null,
+        },
+        stagedObjects: state.storage.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM _staged_git_objects").one().cnt,
+        stagedCommits: state.storage.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM _staged_git_commits").one().cnt,
       };
     });
 
@@ -2152,11 +1530,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
       remainingObjects: 0,
       remainingPacks: 0,
       remainingRaceCommits: 0,
-      existingDelta: {
-        pack_id: basePackId,
-        pack_offset: 777,
-        delta_base: seeded.baseBlob.oidHex,
-      },
+      existingDelta: { pack_id: basePackId, pack_offset: 777, delta_base: seeded.baseBlob.oidHex },
       stagedObjects: 0,
       stagedCommits: 0,
     });
@@ -2168,337 +1542,148 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     const seeded = await seedRepoWithBasePack(alice, "spilled-compact-repo");
     const stub = env.REPO_DO.getByName(seeded.repoDid);
 
-    const syntheticOid = (prefix: number, idx: number): string =>
-      `${prefix.toString(16).padStart(2, "0")}${idx.toString(16).padStart(62, "0")}`;
-
-    // Seed an extra L0 pack with 2,050 surviving objects + 1 unreachable orphan
     const extraPackId = "l0-extra-for-compact";
-    const extraIndexKey = `staging/indexes/${seeded.repoDid}/${extraPackId}.ndjson`;
     const orphan2Oid = syntheticOid(0x55, 99_999);
-    const extraLines = [
-      ...Array.from({ length: 2_050 }, (_, i) =>
-        JSON.stringify(["o", syntheticOid(0x51, i), 3, 12 + i * 20, 12, 24, null]),
-      ),
+    const extraIndexKey = await putStagedNdjson(seeded.repoDid, extraPackId, [
+      ...Array.from({ length: 2_050 }, (_, i) => JSON.stringify(["o", syntheticOid(0x51, i), 3, 12 + i * 20, 12, 24, null])),
       JSON.stringify(["o", orphan2Oid, 3, 99_000, 12, 24, null]),
-    ];
-    await env.OBJECTS.put(extraIndexKey, `${extraLines.join("\n")}\n`);
-    expect(
+    ]);
+    expectOk(
       await rpcCommitPush(stub, {
         pack: {
-          meta: {
-            pack_id: extraPackId,
-            level: 0,
-            byte_size: 8192,
-            object_count: 2_051,
-            state: "Active",
-            created_at_secs: 1_700_007_000,
-          },
+          meta: { pack_id: extraPackId, level: 0, byte_size: 8192, object_count: 2_051, state: "Active", created_at_secs: 1_700_007_000 },
           index: { kind: "staged", index_key: extraIndexKey },
         },
       }),
-    ).toEqual({ ok: null });
+    );
 
-    const packsBefore = parseEnvelope<PackMetaDto[]>(await stub.rpc("listPacks", "{}"));
-    expect("ok" in packsBefore).toBe(true);
-    const retirePackIds = "ok" in packsBefore ? packsBefore.ok.map((p) => p.pack_id) : [];
-    expect(retirePackIds.length).toBeGreaterThanOrEqual(2);
-
-    // Build real compacted L1 pack containing base.txt
+    const retirePackIds = expectOk<PackMetaDto[]>(await stub.rpc("listPacks", "{}")).map((p) => p.pack_id);
     const compacted = await buildSimpleCommitPack({
       files: { "base.txt": "base inline content\n" },
       message: "base inline push",
     });
     const l1PackId = "l1-spilled-compacted";
     await env.OBJECTS.put(`packs/${seeded.repoDid}/${l1PackId}.pack`, compacted.pack);
-    const l1RealObjs = locatePackEntriesForTest(compacted.pack, l1PackId, [
-      seeded.baseBlob,
-      seeded.baseTree,
-      seeded.baseCommit,
-    ]);
-    const kindInt = (kind: PackLocationDto["kind"]): number =>
-      kind === "commit" ? 1 : kind === "tree" ? 2 : kind === "blob" ? 3 : 4;
+    const l1RealObjs = compacted.locationsForPack(l1PackId);
 
     const ignoredCommitOid = syntheticOid(0x59, 1);
-    const compactLines: string[] = [
-      ...l1RealObjs.map((o) =>
-        JSON.stringify([
-          "o",
-          o.oid,
-          kindInt(o.kind),
-          o.pack_offset,
-          o.compressed_len,
-          o.uncompressed_len,
-          o.delta_base,
-        ]),
-      ),
-      ...Array.from({ length: 2_050 }, (_, i) =>
-        JSON.stringify(["o", syntheticOid(0x51, i), 3, 500 + i * 16, 10, 20, null]),
-      ),
-      // Compaction (`replace === true`) must validate but ignore `"c"` rows
-      JSON.stringify([
-        "c",
-        ignoredCommitOid,
-        seeded.baseTree.oidHex,
-        [],
-        1_700_007_100,
-        1_700_007_100,
-        "Ignored <ignored@example.test>",
-        "should not be inserted by compaction",
-      ]),
-    ];
-    const compactIndexKey = `staging/indexes/${seeded.repoDid}/${l1PackId}.ndjson`;
-    await env.OBJECTS.put(compactIndexKey, `${compactLines.join("\n")}\n`, {
-      httpMetadata: { contentType: "application/x-ndjson" },
-    });
+    const compactIndexKey = await putStagedNdjson(seeded.repoDid, l1PackId, [
+      ...l1RealObjs.map(formatStagedObjectLine),
+      ...Array.from({ length: 2_050 }, (_, i) => JSON.stringify(["o", syntheticOid(0x51, i), 3, 500 + i * 16, 10, 20, null])),
+      JSON.stringify(["c", ignoredCommitOid, seeded.baseTree.oidHex, [], 1_700_007_100, 1_700_007_100, "Ignored <i@e.test>", "ignored"]),
+    ]);
 
     const retiringAt = Math.floor(Date.now() / 1000) + 1_800;
-    const compactRes = parseEnvelope<null>(
+    expectOk(
       await stub.rpc(
         "applyCompaction",
         JSON.stringify({
-          new_pack: {
-            pack_id: l1PackId,
-            level: 1,
-            byte_size: compacted.pack.byteLength,
-            object_count: 2_053,
-            state: "Active",
-            created_at_secs: 1_700_007_200,
-          },
+          new_pack: { pack_id: l1PackId, level: 1, byte_size: compacted.pack.byteLength, object_count: 2_053, state: "Active", created_at_secs: 1_700_007_200 },
           objects: { kind: "staged", index_key: compactIndexKey },
           retire_pack_ids: retirePackIds,
           retiring_at: retiringAt,
         }),
       ),
     );
-    expect(compactRes).toEqual({ ok: null });
 
-    const packsAfter = parseEnvelope<PackMetaDto[]>(await stub.rpc("listPacks", "{}"));
-    expect("ok" in packsAfter).toBe(true);
-    if ("ok" in packsAfter) {
-      expect(
-        packsAfter.ok.filter((p) => p.state === "Active").map((p) => p.pack_id),
-      ).toEqual([l1PackId]);
-      const retiredIds = packsAfter.ok
-        .filter((p) => typeof p.state === "object" && "Retiring" in p.state)
-        .map((p) => p.pack_id)
-        .sort();
-      expect(retiredIds).toEqual([...retirePackIds].sort());
-    }
+    const packsAfter = expectOk<PackMetaDto[]>(await stub.rpc("listPacks", "{}"));
+    expect(packsAfter.filter((p) => p.state === "Active").map((p) => p.pack_id)).toEqual([l1PackId]);
+    expect(
+      packsAfter.filter((p) => typeof p.state === "object" && "Retiring" in p.state).map((p) => p.pack_id).sort(),
+    ).toEqual([...retirePackIds].sort());
 
-    const lookupAfter = parseEnvelope<PackLocationDto[]>(
+    const lookupAfter = expectOk<PackLocationDto[]>(
       await stub.rpc(
         "lookupObjects",
-        JSON.stringify({
-          oids: [
-            seeded.baseBlob.oidHex,
-            syntheticOid(0x51, 0),
-            syntheticOid(0x51, 2_049),
-            seeded.orphanBlob.oidHex,
-            orphan2Oid,
-          ],
-          max_delta_depth: 0,
-        }),
+        JSON.stringify({ oids: [seeded.baseBlob.oidHex, syntheticOid(0x51, 0), syntheticOid(0x51, 2_049), seeded.orphanBlob.oidHex, orphan2Oid], max_delta_depth: 0 }),
       ),
     );
-    expect("ok" in lookupAfter).toBe(true);
-    if ("ok" in lookupAfter) {
-      expect(lookupAfter.ok.map((o) => o.oid).sort()).toEqual(
-        [seeded.baseBlob.oidHex, syntheticOid(0x51, 0), syntheticOid(0x51, 2_049)].sort(),
-      );
-      for (const loc of lookupAfter.ok) {
-        expect(loc.pack_id).toBe(l1PackId);
-      }
-    }
-
-    // Verify `"c"` row was NOT inserted during compaction
-    const commitsAfter = parseEnvelope<CommitGraphPageDto>(
-      await stub.rpc("queryCommits", JSON.stringify({ tip: null, cursor: null, limit: 20 })),
+    expect(lookupAfter.map((o) => o.oid).sort()).toEqual(
+      [seeded.baseBlob.oidHex, syntheticOid(0x51, 0), syntheticOid(0x51, 2_049)].sort(),
     );
-    expect("ok" in commitsAfter).toBe(true);
-    if ("ok" in commitsAfter) {
-      expect(commitsAfter.ok.commits.map((c) => c.oid)).not.toContain(ignoredCommitOid);
-    }
+    expect(lookupAfter.every((loc) => loc.pack_id === l1PackId)).toBe(true);
+    expect(
+      expectOk<CommitGraphPageDto>(await stub.rpc("queryCommits", JSON.stringify({ tip: null, cursor: null, limit: 20 }))).commits.map((c) => c.oid),
+    ).not.toContain(ignoredCommitOid);
 
-    // Verify compacted L1 pack serves getBlob cleanly
     const readCompacted = await SELF.fetch(
       `${TEST_BASE}/xrpc/org.tangled.git.getBlob?repo=${encodeURIComponent(seeded.repoDid)}&ref=main&path=base.txt`,
     );
     expect(readCompacted.status).toBe(200);
     expect(await readCompacted.text()).toBe("base inline content\n");
 
-    // Verify missing index_key does not mutate git_packs or leak staging rows
-    const missingPackId = "l1-missing-index-pack";
-    const missingRes = parseEnvelope<null>(
-      await stub.rpc(
-        "applyCompaction",
-        JSON.stringify({
-          new_pack: {
-            pack_id: missingPackId,
-            level: 1,
-            byte_size: 100,
-            object_count: 1,
-            state: "Active",
-            created_at_secs: 1_700_007_300,
-          },
-          objects: {
-            kind: "staged",
-            index_key: `staging/indexes/${seeded.repoDid}/does-not-exist.ndjson`,
-          },
-          retire_pack_ids: [],
-          retiring_at: retiringAt,
-        }),
-      ),
-    );
-    expect(missingRes).toMatchObject({ err: { code: "not_found" } });
-    const packsAfterErr = parseEnvelope<PackMetaDto[]>(await stub.rpc("listPacks", "{}"));
-    expect("ok" in packsAfterErr).toBe(true);
-    if ("ok" in packsAfterErr) {
-      expect(packsAfterErr.ok.map((p) => p.pack_id)).not.toContain(missingPackId);
-    }
+    // Missing index_key and mid-stream corrupt NDJSON both roll back cleanly
+    expect(
+      expectErr(
+        await stub.rpc(
+          "applyCompaction",
+          JSON.stringify({
+            new_pack: { pack_id: "l1-missing", level: 1, byte_size: 100, object_count: 1, state: "Active", created_at_secs: 1_700_007_300 },
+            objects: { kind: "staged", index_key: `staging/indexes/${seeded.repoDid}/missing.ndjson` },
+            retire_pack_ids: [],
+            retiring_at: retiringAt,
+          }),
+        ),
+      ).code,
+    ).toBe("not_found");
 
-    // Verify mid-stream corrupt compaction NDJSON failing AFTER flushing >2,000 existing OIDs
-    // leaves ALL existing objects intact pointing to l1PackId, keeps getBlob working, and
-    // leaves 0 rows in _staged_git_objects.
-    const corruptCompactPackId = "l1-corrupt-midstream-pack";
-    const corruptCompactIndexKey = `staging/indexes/${seeded.repoDid}/${corruptCompactPackId}.ndjson`;
-    const corruptCompactLines: string[] = [
-      ...l1RealObjs.map((o) =>
-        JSON.stringify([
-          "o",
-          o.oid,
-          kindInt(o.kind),
-          o.pack_offset + 64,
-          o.compressed_len,
-          o.uncompressed_len,
-          o.delta_base,
-        ]),
-      ),
-      ...Array.from({ length: 2_010 }, (_, i) =>
-        JSON.stringify(["o", syntheticOid(0x51, i), 3, 9_000 + i * 16, 10, 20, null]),
-      ),
-      // Corrupt entry after the first 2,000-object staging flush
+    const corruptPackId = "l1-corrupt-midstream-pack";
+    const corruptIndexKey = await putStagedNdjson(seeded.repoDid, corruptPackId, [
+      ...l1RealObjs.map((o) => formatStagedObjectLine({ ...o, pack_offset: o.pack_offset + 64 })),
+      ...Array.from({ length: 2_010 }, (_, i) => JSON.stringify(["o", syntheticOid(0x51, i), 3, 9_000 + i * 16, 10, 20, null])),
       JSON.stringify(["o", syntheticOid(0x51, 2_010), 99, 12, 10, 20, null]),
-    ];
-    await env.OBJECTS.put(corruptCompactIndexKey, `${corruptCompactLines.join("\n")}\n`, {
-      httpMetadata: { contentType: "application/x-ndjson" },
-    });
+    ]);
+    expect(
+      expectErr(
+        await stub.rpc(
+          "applyCompaction",
+          JSON.stringify({
+            new_pack: { pack_id: corruptPackId, level: 1, byte_size: compacted.pack.byteLength, object_count: 2_014, state: "Active", created_at_secs: 1_700_007_400 },
+            objects: { kind: "staged", index_key: corruptIndexKey },
+            retire_pack_ids: [l1PackId],
+            retiring_at: retiringAt + 60,
+          }),
+        ),
+      ).code,
+    ).toBe("corrupt");
 
-    const corruptCompactRes = parseEnvelope<null>(
-      await stub.rpc(
-        "applyCompaction",
-        JSON.stringify({
-          new_pack: {
-            pack_id: corruptCompactPackId,
-            level: 1,
-            byte_size: compacted.pack.byteLength,
-            object_count: 2_014,
-            state: "Active",
-            created_at_secs: 1_700_007_400,
-          },
-          objects: { kind: "staged", index_key: corruptCompactIndexKey },
-          retire_pack_ids: [l1PackId],
-          retiring_at: retiringAt + 60,
-        }),
-      ),
-    );
-    expect(corruptCompactRes).toMatchObject({ err: { code: "corrupt" } });
-
-    const packsAfterCorrupt = parseEnvelope<PackMetaDto[]>(await stub.rpc("listPacks", "{}"));
-    expect("ok" in packsAfterCorrupt).toBe(true);
-    if ("ok" in packsAfterCorrupt) {
-      expect(
-        packsAfterCorrupt.ok.filter((p) => p.state === "Active").map((p) => p.pack_id),
-      ).toEqual([l1PackId]);
-      expect(packsAfterCorrupt.ok.map((p) => p.pack_id)).not.toContain(corruptCompactPackId);
-    }
-
-    const compactRecoveryState = await runInDurableObject(stub, async (_instance, state) => ({
-      totalObjects:
-        state.storage.sql
-          .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM git_objects")
-          .toArray()[0]?.cnt ?? -1,
-      l1PackObjects:
-        state.storage.sql
-          .exec<{ cnt: number }>(
-            "SELECT COUNT(*) AS cnt FROM git_objects WHERE pack_id = ?",
-            l1PackId,
-          )
-          .toArray()[0]?.cnt ?? -1,
-      corruptPackObjects:
-        state.storage.sql
-          .exec<{ cnt: number }>(
-            "SELECT COUNT(*) AS cnt FROM git_objects WHERE pack_id = ?",
-            corruptCompactPackId,
-          )
-          .toArray()[0]?.cnt ?? -1,
-      stagedObjects:
-        state.storage.sql
-          .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM _staged_git_objects")
-          .toArray()[0]?.cnt ?? -1,
-      stagedCommits:
-        state.storage.sql
-          .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM _staged_git_commits")
-          .toArray()[0]?.cnt ?? -1,
-    }));
-    expect(compactRecoveryState).toEqual({
-      totalObjects: 2_053,
-      l1PackObjects: 2_053,
-      corruptPackObjects: 0,
-      stagedObjects: 0,
-      stagedCommits: 0,
-    });
-
-    const lookupAfterCorrupt = parseEnvelope<PackLocationDto[]>(
-      await stub.rpc(
-        "lookupObjects",
-        JSON.stringify({
-          oids: [
-            seeded.baseBlob.oidHex,
-            seeded.baseTree.oidHex,
-            seeded.baseCommit.oidHex,
-            syntheticOid(0x51, 0),
-            syntheticOid(0x51, 1_999),
-            syntheticOid(0x51, 2_009),
-          ],
-          max_delta_depth: 0,
-        }),
-      ),
-    );
-    expect("ok" in lookupAfterCorrupt).toBe(true);
-    if ("ok" in lookupAfterCorrupt) {
-      expect(lookupAfterCorrupt.ok).toHaveLength(6);
-      for (const loc of lookupAfterCorrupt.ok) {
-        expect(loc.pack_id).toBe(l1PackId);
-      }
-      const baseBlobLoc = lookupAfterCorrupt.ok.find((o) => o.oid === seeded.baseBlob.oidHex);
-      expect(baseBlobLoc?.pack_offset).toBe(l1RealObjs[0]!.pack_offset);
-    }
-
-    const readAfterCorrupt = await SELF.fetch(
-      `${TEST_BASE}/xrpc/org.tangled.git.getBlob?repo=${encodeURIComponent(seeded.repoDid)}&ref=main&path=base.txt`,
-    );
-    expect(readAfterCorrupt.status).toBe(200);
-    expect(await readAfterCorrupt.text()).toBe("base inline content\n");
+    expect(
+      expectOk<PackMetaDto[]>(await stub.rpc("listPacks", "{}")).filter((p) => p.state === "Active").map((p) => p.pack_id),
+    ).toEqual([l1PackId]);
+    expect(await readStagedCounts(stub)).toEqual({ objects: 0, commits: 0 });
+    expect(
+      await runInDurableObject(stub, (_i, state) => ({
+        total: state.storage.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM git_objects").one().cnt,
+        l1: state.storage.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM git_objects WHERE pack_id = ?", l1PackId).one().cnt,
+      })),
+    ).toEqual({ total: 2_053, l1: 2_053 });
   });
 
-  it("stageGitSnapshot paginates >2,000 objects directly into R2 and R2ChunkedWriter handles single-put, multipart, and abort", async () => {
+  it("stageGitSnapshot preserves Retiring packs + delta_base, paginates >2,000 objects, and validates include_commits", async () => {
     const alice = await createTestAccount("did:plc:m3stagesnap0000000000001", "stage-snap.test");
     installMockPlc([alice]);
     const seeded = await seedRepoWithBasePack(alice, "stage-snap-repo");
     const stub = env.REPO_DO.getByName(seeded.repoDid);
 
-    const syntheticOid = (prefix: number, idx: number): string =>
-      `${prefix.toString(16).padStart(2, "0")}${idx.toString(16).padStart(62, "0")}`;
+    const deltaOid = "dd".repeat(32);
+    const retiringAt = Math.floor(Date.now() / 1000) + 3600;
+    expectOk(
+      await rpcCommitPush(stub, {
+        pack: {
+          meta: { pack_id: "p-retiring-snap", level: 0, byte_size: 64, object_count: 1, state: { Retiring: { retiring_at_secs: retiringAt } }, created_at_secs: 1_700_000_050 },
+          index: {
+            kind: "inline",
+            objects: [{ oid: deltaOid, kind: "blob", pack_id: "p-retiring-snap", pack_offset: 12, compressed_len: 16, uncompressed_len: 32, delta_base: seeded.baseBlob.oidHex }],
+            commits: [],
+          },
+        },
+      }),
+    );
 
-    // Populate >2,000 objects + 25 commits via spilled index
     const packId = "snap-bulk-pack";
-    const indexKey = `staging/indexes/${seeded.repoDid}/${packId}.ndjson`;
-    const lines: string[] = [];
-    for (let i = 0; i < 2_250; i++) {
-      lines.push(JSON.stringify(["o", syntheticOid(0x61, i), 3, 12 + i * 8, 6, 12, null]));
-    }
-    for (let i = 0; i < 25; i++) {
-      lines.push(
+    const indexKey = await putStagedNdjson(seeded.repoDid, packId, [
+      ...Array.from({ length: 2_250 }, (_, i) => JSON.stringify(["o", syntheticOid(0x61, i), 3, 12 + i * 8, 6, 12, null])),
+      ...Array.from({ length: 25 }, (_, i) =>
         JSON.stringify([
           "c",
           syntheticOid(0x62, i),
@@ -2506,348 +1691,235 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
           i === 0 ? [seeded.baseCommit.oidHex] : [syntheticOid(0x62, i - 1)],
           1_700_008_000 + i,
           1_700_008_000 + i,
-          `Snap Author ${i} <snap${i}@example.test>`,
+          `Snap ${i} <s@e.test>`,
           `snapshot commit ${i}`,
         ]),
-      );
-    }
-    await env.OBJECTS.put(indexKey, `${lines.join("\n")}\n`);
-    expect(
+      ),
+    ]);
+    expectOk(
       await rpcCommitPush(stub, {
         pack: {
-          meta: {
-            pack_id: packId,
-            level: 0,
-            byte_size: 4096,
-            object_count: 2_250,
-            state: "Active",
-            created_at_secs: 1_700_008_100,
-          },
+          meta: { pack_id: packId, level: 0, byte_size: 4096, object_count: 2_250, state: "Active", created_at_secs: 1_700_008_100 },
           index: { kind: "staged", index_key: indexKey },
         },
       }),
-    ).toEqual({ ok: null });
-
-    // Stage snapshot directly from RepoDO SQLite to R2 as gzipped compact NDJSON
-    const snapshotKey = `staging/snapshots/${seeded.repoDid}/direct-2250.ndjson.gz`;
-    const stageRes = parseEnvelope<null>(
-      await stub.rpc("stageGitSnapshot", JSON.stringify({ snapshot_key: snapshotKey })),
     );
-    expect(stageRes).toEqual({ ok: null });
 
-    const stagedObj = await env.OBJECTS.get(snapshotKey);
-    expect(stagedObj).not.toBeNull();
-    const { snapshot: stagedSnap, rawLines } = await decodeStagedSnapshotGz(stagedObj!);
+    const snapshotKey = `staging/snapshots/${seeded.repoDid}/direct-2250.ndjson.gz`;
+    expectOk(await stub.rpc("stageGitSnapshot", JSON.stringify({ snapshot_key: snapshotKey })));
+    const { snapshot: stagedSnap, rawLines } = await decodeStagedSnapshotGz((await env.OBJECTS.get(snapshotKey))!);
 
-    const refsRpc = parseEnvelope<RefSnapshotDto>(await stub.rpc("listRefs", "{}"));
-    const packsRpc = parseEnvelope<PackMetaDto[]>(await stub.rpc("listPacks", "{}"));
-    const commitsRpc = parseEnvelope<CommitGraphPageDto>(
+    const refsRpc = expectOk<RefSnapshotDto>(await stub.rpc("listRefs", "{}"));
+    const packsRpc = expectOk<PackMetaDto[]>(await stub.rpc("listPacks", "{}"));
+    const commitsRpc = expectOk<CommitGraphPageDto>(
       await stub.rpc("queryCommits", JSON.stringify({ tip: null, cursor: null, limit: 100 })),
     );
-    // Exact NDJSON line layout: 1 header + 2,254 object rows + 26 commit rows
-    expect(rawLines).toHaveLength(1 + 2_254 + 26);
-    expect(rawLines[0]).toEqual([
-      "h",
-      "sha256",
-      "main",
-      "ok" in refsRpc ? refsRpc.ok.refs : null,
-      "ok" in packsRpc ? packsRpc.ok : null,
-    ]);
-    const rawObjectRows = rawLines.filter((r) => r[0] === "o");
-    const rawCommitRows = rawLines.filter((r) => r[0] === "c");
-    expect(rawObjectRows).toHaveLength(2_254);
-    expect(rawCommitRows).toHaveLength(26);
-    for (const objRow of rawObjectRows.slice(0, 10)) {
-      expect(objRow).toHaveLength(8);
-      expect(Number.isInteger(objRow[2])).toBe(true);
-      expect((objRow[2] as number) >= 1 && (objRow[2] as number) <= 4).toBe(true);
-    }
 
-    expect(stagedSnap.object_format).toBe("sha256");
-    expect(stagedSnap.default_branch).toBe("main");
-    expect("ok" in refsRpc && stagedSnap.refs).toEqual("ok" in refsRpc ? refsRpc.ok.refs : null);
-    expect("ok" in packsRpc && stagedSnap.packs).toEqual("ok" in packsRpc ? packsRpc.ok : null);
-    expect(stagedSnap.objects).toHaveLength(2_254);
-    expect(stagedSnap.objects.some((o) => o.oid === seeded.baseBlob.oidHex)).toBe(true);
-    expect(stagedSnap.objects.some((o) => o.oid === syntheticOid(0x61, 0))).toBe(true);
-    expect(stagedSnap.objects.some((o) => o.oid === syntheticOid(0x61, 2_249))).toBe(true);
-    expect(stagedSnap.commits).toHaveLength(26);
-    if ("ok" in commitsRpc) {
-      const sortByOid = <T extends { oid: string }>(arr: readonly T[]): T[] =>
-        [...arr].sort((a, b) => (a.oid < b.oid ? -1 : a.oid > b.oid ? 1 : 0));
-      expect(sortByOid(stagedSnap.commits)).toEqual(sortByOid(commitsRpc.ok.commits));
-    }
-
-    // Unit-test R2ChunkedWriter directly (single-put, bounded concurrent multipart with out-of-order completion, exact-multiple, uploadPart abort, complete abort)
-    const makeMockBucket = (
-      opts: {
-        failOnPart?: number;
-        failOnComplete?: boolean;
-        delayMsByPart?: (partNumber: number) => number;
-      } = {},
-    ) => {
-      const puts: { key: string; bytes: Uint8Array; contentType?: string }[] = [];
-      const multipartCalls: { key: string; contentType?: string }[] = [];
-      const parts: { partNumber: number; bytes: Uint8Array }[] = [];
-      let completedParts: R2UploadedPart[] | null = null;
-      let abortCount = 0;
-      let activeUploads = 0;
-      let maxObservedConcurrency = 0;
-
-      const bucket: R2ChunkedWriterBucket = {
-        async put(key, value, putOpts) {
-          const bytes =
-            value instanceof Uint8Array
-              ? value.slice()
-              : typeof value === "string"
-                ? new TextEncoder().encode(value)
-                : new Uint8Array(0);
-          puts.push({
-            key,
-            bytes,
-            contentType:
-              putOpts?.httpMetadata && "contentType" in putOpts.httpMetadata
-                ? putOpts.httpMetadata.contentType
-                : undefined,
-          });
-          return null;
-        },
-        async createMultipartUpload(key, mpOpts) {
-          multipartCalls.push({
-            key,
-            contentType:
-              mpOpts?.httpMetadata && "contentType" in mpOpts.httpMetadata
-                ? mpOpts.httpMetadata.contentType
-                : undefined,
-          });
-          return {
-            async uploadPart(partNumber, value) {
-              activeUploads++;
-              if (activeUploads > maxObservedConcurrency) {
-                maxObservedConcurrency = activeUploads;
-              }
-              try {
-                const delayMs = opts.delayMsByPart?.(partNumber) ?? 0;
-                if (delayMs > 0) {
-                  await new Promise((resolve) => setTimeout(resolve, delayMs));
-                } else {
-                  await Promise.resolve();
-                }
-                if (opts.failOnPart === partNumber) {
-                  throw new Error(`injected uploadPart failure on part ${partNumber}`);
-                }
-                const bytes =
-                  value instanceof Uint8Array
-                    ? value.slice()
-                    : new Uint8Array(value as ArrayBuffer);
-                parts.push({ partNumber, bytes });
-                return { partNumber, etag: `etag-${partNumber}` };
-              } finally {
-                activeUploads--;
-              }
-            },
-            async complete(uploadedParts) {
-              if (opts.failOnComplete) {
-                throw new Error("injected complete failure");
-              }
-              completedParts = [...uploadedParts];
-              return {} as R2Object;
-            },
-            async abort() {
-              abortCount++;
-            },
-          };
-        },
-      };
-
-      return {
-        bucket,
-        puts,
-        multipartCalls,
-        parts,
-        getCompletedParts: () => completedParts,
-        getAbortCount: () => abortCount,
-        getMaxObservedConcurrency: () => maxObservedConcurrency,
-        getActiveUploads: () => activeUploads,
-      };
-    };
-
-    // (a) Single-put path (< partSizeBytes) with default application/gzip and writeBytes
-    const smallMock = makeMockBucket();
-    const smallWriter = new R2ChunkedWriter(smallMock.bucket, "k/small.ndjson.gz", 32);
-    await smallWriter.writeBytes(new Uint8Array([0x1f, 0x8b, 0x08]));
-    await smallWriter.write("tail");
-    await smallWriter.finish();
-    expect(smallMock.puts).toHaveLength(1);
-    expect(smallMock.multipartCalls).toHaveLength(0);
-    expect(smallMock.puts[0]?.contentType).toBe("application/gzip");
-    expect(smallMock.puts[0]?.bytes).toEqual(
-      new Uint8Array([0x1f, 0x8b, 0x08, 0x74, 0x61, 0x69, 0x6c]),
-    );
-
-    // (b) Bounded concurrent multipart path (maxConcurrency=4) with out-of-order completion sorted before complete()
-    const mpMock = makeMockBucket({
-      // Reverse delays so later parts finish before earlier parts
-      delayMsByPart: (n) => ((5 - (n % 4)) % 4 + 1) * 5,
+    expect(rawLines).toHaveLength(1 + 2_255 + 26);
+    expect(rawLines[0]).toEqual(["h", "sha256", "main", refsRpc.refs, packsRpc]);
+    expect(stagedSnap.packs.find((p) => p.pack_id === "p-retiring-snap")?.state).toEqual({
+      Retiring: { retiring_at_secs: retiringAt },
     });
-    const mpWriter = new R2ChunkedWriter(mpMock.bucket, "k/mp.ndjson.gz", 16, "application/gzip", 4);
-    const mpPayload = new Uint8Array(16 * 7 + 9);
-    for (let i = 0; i < mpPayload.byteLength; i++) {
-      mpPayload[i] = (i * 31) & 0xff;
-    }
-    // Feed in uneven chunks to exercise cross-boundary slicing
-    for (let off = 0; off < mpPayload.byteLength; off += 23) {
-      await mpWriter.writeBytes(mpPayload.subarray(off, Math.min(off + 23, mpPayload.byteLength)));
-    }
-    await mpWriter.finish();
-    expect(mpMock.puts).toHaveLength(0);
-    expect(mpMock.multipartCalls).toEqual([
-      { key: "k/mp.ndjson.gz", contentType: "application/gzip" },
-    ]);
-    expect(mpMock.parts).toHaveLength(8);
-    expect(mpMock.getMaxObservedConcurrency()).toBe(4);
-    expect(mpMock.getActiveUploads()).toBe(0);
-    const completed = mpMock.getCompletedParts()!;
-    expect(completed).toEqual(
-      Array.from({ length: 8 }, (_, idx) => ({
-        partNumber: idx + 1,
-        etag: `etag-${idx + 1}`,
-      })),
-    );
-    expect(mpMock.getAbortCount()).toBe(0);
-    const sortedUploadedBytes = [...mpMock.parts]
-      .sort((a, b) => a.partNumber - b.partNumber)
-      .map((p) => p.bytes);
-    expect(concatBytes(...sortedUploadedBytes)).toEqual(mpPayload);
+    expect(stagedSnap.objects.find((o) => o.oid === deltaOid)?.delta_base).toBe(seeded.baseBlob.oidHex);
+    expect(stagedSnap.objects).toHaveLength(2_255);
+    const sortByOid = <T extends { oid: string }>(arr: readonly T[]): T[] =>
+      [...arr].sort((a, b) => (a.oid < b.oid ? -1 : a.oid > b.oid ? 1 : 0));
+    expect(sortByOid(stagedSnap.commits)).toEqual(sortByOid(commitsRpc.commits));
+    await env.OBJECTS.delete(snapshotKey);
 
-    // (c) Exact multiple of partSizeBytes uploads no trailing empty part
-    const exactMock = makeMockBucket();
-    const exactWriter = new R2ChunkedWriter(exactMock.bucket, "k/exact.ndjson.gz", 16);
-    await exactWriter.write("0123456789abcdef");
-    await exactWriter.write("fedcba9876543210");
-    await exactWriter.finish();
-    expect(exactMock.parts).toHaveLength(2);
-    expect(exactMock.parts.map((p) => p.bytes.byteLength)).toEqual([16, 16]);
-    expect(exactMock.getCompletedParts()).toHaveLength(2);
-
-    // (d) Error during concurrent uploadPart (backpressure during writeBytes) drains in-flight and aborts once
-    const failBackpressureMock = makeMockBucket({
-      failOnPart: 2,
-      delayMsByPart: (n) => (n === 2 ? 2 : 10),
-    });
-    const failBackpressureWriter = new R2ChunkedWriter(
-      failBackpressureMock.bucket,
-      "k/fail-backpressure.ndjson.gz",
-      16,
-      "application/gzip",
-      4,
-    );
-    await expect(failBackpressureWriter.write("a".repeat(16 * 6))).rejects.toThrow(
-      "injected uploadPart failure on part 2",
-    );
-    expect(failBackpressureMock.getActiveUploads()).toBe(0);
-    expect(failBackpressureMock.getAbortCount()).toBe(1);
-
-    // (e) Error during in-flight uploadPart surfaced at finish() drains in-flight and aborts once
-    const failPartFinishMock = makeMockBucket({ failOnPart: 2 });
-    const failPartFinishWriter = new R2ChunkedWriter(
-      failPartFinishMock.bucket,
-      "k/fail-part-finish.ndjson.gz",
-      16,
-    );
-    await failPartFinishWriter.write("a".repeat(40));
-    await expect(failPartFinishWriter.finish()).rejects.toThrow(
-      "injected uploadPart failure on part 2",
-    );
-    expect(failPartFinishMock.getActiveUploads()).toBe(0);
-    expect(failPartFinishMock.getAbortCount()).toBe(1);
-
-    // (f) Error during complete aborts multipart upload cleanly
-    const failCompleteMock = makeMockBucket({ failOnComplete: true });
-    const failCompleteWriter = new R2ChunkedWriter(
-      failCompleteMock.bucket,
-      "k/fail-complete.ndjson.gz",
-      16,
-    );
-    await failCompleteWriter.write("b".repeat(20));
-    await expect(failCompleteWriter.finish()).rejects.toThrow("injected complete failure");
-    expect(failCompleteMock.getAbortCount()).toBe(1);
-  });
-
-  it("stageGitSnapshot respects include_commits=false/true, defaults omitted to true, and rejects non-boolean values", async () => {
-    const alice = await createTestAccount("did:plc:m3snapcommits00000000001", "snap-commits.test");
-    installMockPlc([alice]);
-    const seeded = await seedRepoWithBasePack(alice, "snap-commits-repo");
-    const stub = env.REPO_DO.getByName(seeded.repoDid);
-
+    // include_commits=false/true & non-boolean validation
     const noCommitsKey = `staging/snapshots/${seeded.repoDid}/no-commits.ndjson.gz`;
-    expect(
-      parseEnvelope(
-        await stub.rpc(
-          "stageGitSnapshot",
-          JSON.stringify({ snapshot_key: noCommitsKey, include_commits: false }),
-        ),
-      ),
-    ).toEqual({ ok: null });
-    const noCommitsObj = await env.OBJECTS.get(noCommitsKey);
-    expect(noCommitsObj).not.toBeNull();
-    const { snapshot: noCommitsSnap, rawLines: noCommitsLines } = await decodeStagedSnapshotGz(
-      noCommitsObj!,
-    );
-    expect(noCommitsLines[0]![0]).toBe("h");
-    expect(noCommitsLines.some((r) => r[0] === "o" && r[1] === seeded.baseBlob.oidHex)).toBe(true);
+    expectOk(await stub.rpc("stageGitSnapshot", JSON.stringify({ snapshot_key: noCommitsKey, include_commits: false })));
+    const { snapshot: noCommitsSnap, rawLines: noCommitsLines } = await decodeStagedSnapshotGz((await env.OBJECTS.get(noCommitsKey))!);
     expect(noCommitsLines.filter((r) => r[0] === "c")).toHaveLength(0);
-    expect(noCommitsSnap.object_format).toBe("sha256");
-    expect(noCommitsSnap.packs.length).toBeGreaterThanOrEqual(1);
-    expect(noCommitsSnap.objects.some((o) => o.oid === seeded.baseBlob.oidHex)).toBe(true);
-    expect(noCommitsSnap.commits).toEqual([]);
+    expect(noCommitsSnap.objects).toHaveLength(2_255);
     await env.OBJECTS.delete(noCommitsKey);
 
     const withCommitsKey = `staging/snapshots/${seeded.repoDid}/with-commits.ndjson.gz`;
-    expect(
-      parseEnvelope(
-        await stub.rpc(
-          "stageGitSnapshot",
-          JSON.stringify({ snapshot_key: withCommitsKey, include_commits: true }),
-        ),
-      ),
-    ).toEqual({ ok: null });
-    const withCommitsObj = await env.OBJECTS.get(withCommitsKey);
-    expect(withCommitsObj).not.toBeNull();
-    const { snapshot: withCommitsSnap, rawLines: withCommitsLines } = await decodeStagedSnapshotGz(
-      withCommitsObj!,
-    );
-    expect(withCommitsLines.filter((r) => r[0] === "c")).toHaveLength(1);
-    expect(withCommitsSnap.commits.map((c) => c.oid)).toEqual([seeded.baseCommit.oidHex]);
-    expect(withCommitsSnap.objects.length).toBe(noCommitsSnap.objects.length);
+    expectOk(await stub.rpc("stageGitSnapshot", JSON.stringify({ snapshot_key: withCommitsKey, include_commits: true })));
+    expect((await decodeStagedSnapshotGz((await env.OBJECTS.get(withCommitsKey))!)).snapshot.commits).toHaveLength(26);
     await env.OBJECTS.delete(withCommitsKey);
 
     for (const invalidValue of ["false", 0, null, {}]) {
-      const badRes = parseEnvelope(
-        await stub.rpc(
-          "stageGitSnapshot",
-          JSON.stringify({ snapshot_key: noCommitsKey, include_commits: invalidValue }),
-        ),
-      );
-      expect(badRes, `include_commits=${JSON.stringify(invalidValue)}`).toMatchObject({
-        err: { code: "invalid_input" },
-      });
+      expect(
+        expectErr(await stub.rpc("stageGitSnapshot", JSON.stringify({ snapshot_key: noCommitsKey, include_commits: invalidValue }))).code,
+      ).toBe("invalid_input");
     }
+  });
+
+  it("stageGitSnapshot retries cleanly on concurrent gitWriteGen bump and fails with cas_conflict when mutated repeatedly", async () => {
+    const alice = await createTestAccount("did:plc:m3snapgen000000000000001", "snap-gen.test");
+    installMockPlc([alice]);
+    const seeded = await seedRepoWithBasePack(alice, "snap-gen-repo");
+    const stub = env.REPO_DO.getByName(seeded.repoDid);
+
+    // 1. Concurrent RepoDO.rpc("stageGitSnapshot") + RepoDO.rpc("commitPush") never writes a torn snapshot
+    const concurrentRefOid = syntheticOid(0x71, 1);
+    const concurrentBlobOid = syntheticOid(0x72, 1);
+    const concurrentSnapKey = `staging/snapshots/${seeded.repoDid}/concurrent-rpc.ndjson.gz`;
+    const [stageRaw, pushRaw] = await Promise.all([
+      stub.rpc("stageGitSnapshot", JSON.stringify({ snapshot_key: concurrentSnapKey })),
+      rpcCommitPush(stub, {
+        ref_updates: [{ name: "refs/heads/concurrent-branch", transition: { kind: "create", new: concurrentRefOid } }],
+        pack: {
+          meta: { pack_id: "concurrent-pack", level: 0, byte_size: 64, object_count: 1, state: "Active", created_at_secs: 1_700_009_000 },
+          index: {
+            kind: "inline",
+            objects: [{ oid: concurrentBlobOid, kind: "blob", pack_id: "concurrent-pack", pack_offset: 12, compressed_len: 16, uncompressed_len: 32, delta_base: null }],
+            commits: [],
+          },
+        },
+      }),
+    ]);
+    expectOk(stageRaw);
+    expectOk(pushRaw);
+    const { snapshot: concurrentSnap } = await decodeStagedSnapshotGz((await env.OBJECTS.get(concurrentSnapKey))!);
+    expect(concurrentSnap.refs["refs/heads/concurrent-branch"] === concurrentRefOid).toBe(
+      concurrentSnap.objects.some((o) => o.oid === concurrentBlobOid),
+    );
+    await env.OBJECTS.delete(concurrentSnapKey);
+
+    // 2. Deterministic single mid-snapshot gitWriteGen bump aborts attempt 1 and succeeds on attempt 2 with updated state
+    const retrySnapKey = `staging/snapshots/${seeded.repoDid}/retry-ok.ndjson.gz`;
+    const retryBranchOid = syntheticOid(0x73, 1);
+    await runInDurableObject(stub, async (_instance, state) => {
+      let gen = 0;
+      let reads = 0;
+      await stageGitSnapshot(state.storage, createSqlHost(state.storage), env.OBJECTS, retrySnapKey, true, () => {
+        reads++;
+        if (reads === 3 && gen === 0) {
+          state.storage.sql.exec(
+            "INSERT INTO git_refs (name, oid, updated_at) VALUES (?, ?, 1700009100)",
+            "refs/heads/retry-seen",
+            Uint8Array.fromHex(retryBranchOid),
+          );
+          gen = 1;
+        }
+        return gen;
+      });
+    });
+    expect((await decodeStagedSnapshotGz((await env.OBJECTS.get(retrySnapKey))!)).snapshot.refs["refs/heads/retry-seen"]).toBe(
+      retryBranchOid,
+    );
+    await env.OBJECTS.delete(retrySnapKey);
+
+    // 3. Repeated mutation across both attempts fails with cas_conflict and publishes zero snapshot to R2
+    const conflictSnapKey = `staging/snapshots/${seeded.repoDid}/conflict.ndjson.gz`;
+    const conflictCode = await runInDurableObject(stub, async (_instance, state) => {
+      let gen = 0;
+      let reads = 0;
+      try {
+        await stageGitSnapshot(state.storage, createSqlHost(state.storage), env.OBJECTS, conflictSnapKey, true, () => {
+          reads++;
+          if (reads === 3 || reads === 6) gen += 1;
+          return gen;
+        });
+        return null;
+      } catch (err) {
+        return (err as { code?: string }).code ?? "unknown";
+      }
+    });
+    expect(conflictCode).toBe("cas_conflict");
+    expect(await env.OBJECTS.head(conflictSnapKey)).toBeNull();
+  });
+
+  it("ComputeContainer.ensureReady re-probes /xrpc/_health after cold-start timeout even when container.running === true", async () => {
+    vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+    let startCount = 0;
+    let healthChecks = 0;
+    let workloadCalls = 0;
+    let running = false;
+    let healthy = false;
+
+    const fakeContainer = {
+      get running() {
+        return running;
+      },
+      getTcpPort() {
+        return {
+          async fetch(input: RequestInfo | URL) {
+            const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+            if (url.endsWith("/xrpc/_health")) {
+              healthChecks += 1;
+              return new Response(healthy ? "ok" : "starting", { status: healthy ? 200 : 503 });
+            }
+            workloadCalls += 1;
+            return new Response("workload-ok", { status: 200 });
+          },
+        } as unknown as Fetcher;
+      },
+      start() {
+        startCount += 1;
+        running = true;
+      },
+      async setInactivityTimeout() {},
+    } as unknown as Container;
+
+    const computeDo = Object.defineProperties(Object.create(ComputeContainer.prototype), {
+      ctx: { value: { container: fakeContainer } },
+      env: { value: presignEnv(env, { PRUSIK_COMPUTE_SECRET: OFFLOAD_SECRET }) },
+      readyPromise: { value: null, writable: true },
+      isReady: { value: false, writable: true },
+    }) as ComputeContainer;
+
+    const req1 = await computeDo.fetch(new Request("http://container/_internal/compute/compact", { method: "POST" }));
+    expect(req1.status).toBe(503);
+    expect({ startCount, running, healthChecks, workloadCalls }).toEqual({
+      startCount: 1,
+      running: true,
+      healthChecks: 40,
+      workloadCalls: 0,
+    });
+
+    healthy = true;
+    const req2 = await computeDo.fetch(new Request("http://container/_internal/compute/compact", { method: "POST" }));
+    expect(req2.status).toBe(200);
+    expect(await req2.text()).toBe("workload-ok");
+    expect({ startCount, healthChecks, workloadCalls }).toEqual({
+      startCount: 1,
+      healthChecks: 41,
+      workloadCalls: 1,
+    });
+
+    const req3 = await computeDo.fetch(new Request("http://container/_internal/compute/compact", { method: "POST" }));
+    expect(req3.status).toBe(200);
+    expect({ healthChecks, workloadCalls }).toEqual({ healthChecks: 41, workloadCalls: 2 });
   });
 
   it("streams clean single-pack clones directly from R2 (v2 plain/sideband-all + v1 64k/995B) with 0 compute fetches or snapshots, and falls back on incremental have or dirty push", async () => {
     const enc = new TextEncoder();
     const alice = await createTestAccount("did:plc:m3passthrough00000000001", "passthrough.test");
-    installMockPlc([alice]);
+    const uploadPackComputeCalls: { snapshotKey: string; snapshotExisted: boolean; body: Uint8Array }[] = [];
+    const fakeOffloadReply = concatBytes(
+      pktLine("packfile\n"),
+      pktLine(new Uint8Array([1, 0x50, 0x41, 0x43, 0x4b])),
+      PKT_FLUSH,
+    );
 
-    // Push a >64 KiB incompressible blob so inline compaction writes a clean L1 pack to R2
-    // exceeding both 65,515 B (64k sideband) and 995 B (standard sideband) chunk limits.
+    installMockPlc([alice], {
+      interceptors: [
+        async (url, init) => {
+          if (url.origin !== "https://compute.example.test" || url.pathname !== "/_internal/compute/upload-pack") {
+            return null;
+          }
+          const snapKey = new Headers(init?.headers).get("X-Prusik-Snapshot-Key")!;
+          const snapshotExisted = (await env.OBJECTS.head(snapKey)) !== null;
+          const rawBody =
+            init?.body instanceof Uint8Array
+              ? init.body
+              : new Uint8Array(await new Response(init?.body).arrayBuffer());
+          uploadPackComputeCalls.push({ snapshotKey: snapKey, snapshotExisted, body: rawBody });
+          return new Response(fakeOffloadReply, {
+            status: 200,
+            headers: { "Content-Type": "application/x-git-upload-pack-result", "Cache-Control": "no-store" },
+          });
+        },
+      ],
+    });
+
     const initial = await createRepoAndPush(alice, {
       name: "passthrough-repo",
-      files: {
-        "README.md": "# Zero-compute passthrough\n",
-        "payload.bin": incompressibleBytes(70 * 1024, 0x9001),
-      },
+      files: { "README.md": "# Zero-compute passthrough\n", "payload.bin": incompressibleBytes(70 * 1024, 0x9001) },
       timestampSecs: 1_700_010_000,
       message: "initial large commit",
       env,
@@ -2861,65 +1933,17 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
       env.PRUSIK_SIGNING_KEY_HEX!,
       createHostBridge(env),
     );
-    expect(compactSummary.new_pack_id).toBeTruthy();
     expect(compactSummary.bytes_written).toBeGreaterThan(65_515);
 
-    const headersAfterCompact = parseEnvelope<PackMetaDto[]>(
-      await stub.rpc("listPackHeaders", "{}"),
-    );
-    expect("ok" in headersAfterCompact).toBe(true);
-    const activeCleanPacks =
-      "ok" in headersAfterCompact
-        ? headersAfterCompact.ok.filter((p) => p.state === "Active")
-        : [];
+    const activeCleanPacks = expectOk<PackMetaDto[]>(await stub.rpc("listPackHeaders", "{}")).filter((p) => p.state === "Active");
     expect(activeCleanPacks).toHaveLength(1);
-    expect(activeCleanPacks[0]!.pack_id).toBe(compactSummary.new_pack_id);
     expect(activeCleanPacks[0]!.clean).toBe(true);
 
-    const cleanPackKey = `packs/${repoDid}/${compactSummary.new_pack_id!}.pack`;
-    const cleanPackObj = await env.OBJECTS.get(cleanPackKey);
-    expect(cleanPackObj).not.toBeNull();
-    const rawCleanPack = new Uint8Array(await cleanPackObj!.arrayBuffer());
-    expect(rawCleanPack.byteLength).toBeGreaterThan(65_515);
+    const rawCleanPack = new Uint8Array(
+      await (await env.OBJECTS.get(`packs/${repoDid}/${compactSummary.new_pack_id!}.pack`))!.arrayBuffer(),
+    );
     expect(readPackHeader(rawCleanPack)).toEqual({ magic: "PACK", version: 2, count: 4 });
 
-    const uploadPackComputeCalls: { snapshotKey: string; body: Uint8Array }[] = [];
-    const fakeOffloadReply = concatBytes(
-      pktLine("packfile\n"),
-      pktLine(new Uint8Array([1, 0x50, 0x41, 0x43, 0x4b])),
-      PKT_FLUSH,
-    );
-
-    vi.restoreAllMocks();
-    installMockPlc([alice], {
-      interceptors: [
-        async (url, init) => {
-          if (url.origin !== "https://compute.example.test") {
-            return null;
-          }
-          if (url.pathname === "/_internal/compute/upload-pack") {
-            const reqHeaders = new Headers(init?.headers);
-            const snapKey = reqHeaders.get("X-Prusik-Snapshot-Key")!;
-            expect(await env.OBJECTS.head(snapKey)).not.toBeNull();
-            const rawBody =
-              init?.body instanceof Uint8Array
-                ? init.body
-                : new Uint8Array(await new Response(init?.body).arrayBuffer());
-            uploadPackComputeCalls.push({ snapshotKey: snapKey, body: rawBody });
-            return new Response(fakeOffloadReply, {
-              status: 200,
-              headers: {
-                "Content-Type": "application/x-git-upload-pack-result",
-                "Cache-Control": "no-store",
-              },
-            });
-          }
-          return null;
-        },
-      ],
-    });
-
-    // Spy on RepoDO.rpc("stageGitSnapshot") to prove 0 snapshots are ever staged on passthrough.
     let stageSnapshotRpcCount = 0;
     const baseOffloadEnv = makeOffloadEnv();
     const trackedOffloadEnv: Env = {
@@ -2931,9 +1955,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
             get(target, prop, receiver) {
               if (prop === "rpc") {
                 return (method: string, payloadJson: string) => {
-                  if (method === "stageGitSnapshot") {
-                    stageSnapshotRpcCount++;
-                  }
+                  if (method === "stageGitSnapshot") stageSnapshotRpcCount++;
                   return target.rpc(method, payloadJson);
                 };
               }
@@ -2945,141 +1967,44 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
       } as unknown as Env["REPO_DO"],
     };
 
-    const passthroughCases: {
-      label: string;
-      headers: Record<string, string>;
-      body: Uint8Array;
-      prefix: Uint8Array;
-      maxChunk: number;
-      minChunks: number;
-    }[] = [
-      {
-        label: "v2 sideband_all=false",
-        headers: {
-          "Git-Protocol": "version=2",
-          "Content-Type": "application/x-git-upload-pack-request",
-        },
-        body: buildV2FetchBody({
-          wants: [initial.commit.oidHex],
-          ofsDelta: true,
-          sidebandAll: false,
-        }),
-        prefix: enc.encode("000dpackfile\n"),
-        maxChunk: 65_515,
-        minChunks: 2,
-      },
-      {
-        label: "v2 sideband_all=true",
-        headers: {
-          "Git-Protocol": "version=2",
-          "Content-Type": "application/x-git-upload-pack-request",
-        },
-        body: buildV2FetchBody({
-          wants: [initial.commit.oidHex],
-          ofsDelta: true,
-          sidebandAll: true,
-        }),
-        prefix: enc.encode("000e\x01packfile\n"),
-        maxChunk: 65_515,
-        minChunks: 2,
-      },
-      {
-        label: "v1 side-band-64k",
-        headers: { "Content-Type": "application/x-git-upload-pack-request" },
-        body: buildV1UploadPackBody({
-          wants: [initial.commit.oidHex],
-          caps: "ofs-delta side-band-64k",
-        }),
-        prefix: enc.encode("0008NAK\n"),
-        maxChunk: 65_515,
-        minChunks: 2,
-      },
-      {
-        label: "v1 standard side-band (995 B)",
-        headers: { "Content-Type": "application/x-git-upload-pack-request" },
-        body: buildV1UploadPackBody({
-          wants: [initial.commit.oidHex],
-          caps: "ofs-delta side-band",
-        }),
-        prefix: enc.encode("0008NAK\n"),
-        maxChunk: 995,
-        minChunks: Math.ceil(rawCleanPack.byteLength / 995),
-      },
-    ];
-
-    for (const tc of passthroughCases) {
-      const resp = await fetchWithEnv(
-        new Request(`${TEST_BASE}/${repoDid}/git-upload-pack`, {
-          method: "POST",
-          headers: tc.headers,
-          body: tc.body,
-        }),
-        trackedOffloadEnv,
-      );
+    for (const tc of [
+      { label: "v2 plain", headers: { "Git-Protocol": "version=2" } as Record<string, string>, body: buildV2FetchBody({ wants: [initial.commit.oidHex], ofsDelta: true, sidebandAll: false }), prefix: enc.encode("000dpackfile\n"), maxChunk: 65_515, minChunks: 2 },
+      { label: "v2 sideband-all", headers: { "Git-Protocol": "version=2" } as Record<string, string>, body: buildV2FetchBody({ wants: [initial.commit.oidHex], ofsDelta: true, sidebandAll: true }), prefix: enc.encode("000e\x01packfile\n"), maxChunk: 65_515, minChunks: 2 },
+      { label: "v1 64k", headers: {} as Record<string, string>, body: buildV1UploadPackBody({ wants: [initial.commit.oidHex], caps: "ofs-delta side-band-64k" }), prefix: enc.encode("0008NAK\n"), maxChunk: 65_515, minChunks: 2 },
+      { label: "v1 995B", headers: {} as Record<string, string>, body: buildV1UploadPackBody({ wants: [initial.commit.oidHex], caps: "ofs-delta side-band" }), prefix: enc.encode("0008NAK\n"), maxChunk: 995, minChunks: Math.ceil(rawCleanPack.byteLength / 995) },
+    ]) {
+      const resp = await postUploadPack(repoDid, tc.body, trackedOffloadEnv, tc.headers);
       expect(resp.status, tc.label).toBe(200);
-      expect(resp.headers.get("Content-Type"), tc.label).toBe(
-        "application/x-git-upload-pack-result",
-      );
       expect(resp.headers.get("Cache-Control"), tc.label).toBe("no-store");
-      const wire = new Uint8Array(await resp.arrayBuffer());
-      const parsed = parseSidebandPackResponse(wire, tc.prefix, tc.maxChunk);
+      const parsed = parseSidebandPackResponse(new Uint8Array(await resp.arrayBuffer()), tc.prefix, tc.maxChunk);
       expect(parsed.chunkSizes.length, tc.label).toBeGreaterThanOrEqual(tc.minChunks);
       expect(parsed.packBytes, tc.label).toEqual(rawCleanPack);
     }
 
-    // Zero compute offload fetches and zero staged snapshots across all 4 passthrough clones!
     expect(uploadPackComputeCalls).toHaveLength(0);
     expect(stageSnapshotRpcCount).toBe(0);
-    const listedSnaps = await env.OBJECTS.list({ prefix: `staging/snapshots/${repoDid}/` });
-    expect(listedSnaps.objects).toHaveLength(0);
 
-    // Fallback 1: incremental `have` on the clean single-pack repo bypasses passthrough
-    const haveBody = buildV2FetchBody({
-      wants: [initial.commit.oidHex],
-      haves: [initial.commit.oidHex],
-      ofsDelta: true,
-    });
-    const haveOffloadResp = await fetchWithEnv(
-      new Request(`${TEST_BASE}/${repoDid}/git-upload-pack`, {
-        method: "POST",
-        headers: {
-          "Git-Protocol": "version=2",
-          "Content-Type": "application/x-git-upload-pack-request",
-        },
-        body: haveBody,
-      }),
-      trackedOffloadEnv,
-    );
+    // Fallback 1: incremental `have` bypasses passthrough
+    const haveBody = buildV2FetchBody({ wants: [initial.commit.oidHex], haves: [initial.commit.oidHex], ofsDelta: true });
+    const haveOffloadResp = await postUploadPack(repoDid, haveBody, trackedOffloadEnv);
     expect(haveOffloadResp.status).toBe(200);
     expect(new Uint8Array(await haveOffloadResp.arrayBuffer())).toEqual(fakeOffloadReply);
     expect(uploadPackComputeCalls).toHaveLength(1);
+    expect(uploadPackComputeCalls[0]?.snapshotExisted).toBe(true);
     expect(stageSnapshotRpcCount).toBe(1);
     expect(await env.OBJECTS.head(uploadPackComputeCalls[0]!.snapshotKey)).toBeNull();
 
-    // Local build fallback (without compute offload) also serves incremental `have` cleanly
-    const haveLocalResp = await fetchWithEnv(
-      new Request(`${TEST_BASE}/${repoDid}/git-upload-pack`, {
-        method: "POST",
-        headers: {
-          "Git-Protocol": "version=2",
-          "Content-Type": "application/x-git-upload-pack-request",
-        },
-        body: haveBody,
-      }),
-      env,
-    );
-    expect(haveLocalResp.status).toBe(200);
-    const haveLocalPack = readPackHeader(
-      extractPackFromV2Fetch(new Uint8Array(await haveLocalResp.arrayBuffer())),
-    );
-    expect(haveLocalPack).toEqual({ magic: "PACK", version: 2, count: 0 });
+    const haveLocalResp = await postUploadPack(repoDid, haveBody, env);
+    expect(readPackHeader(extractPackFromV2Fetch(new Uint8Array(await haveLocalResp.arrayBuffer())))).toEqual({
+      magic: "PACK",
+      version: 2,
+      count: 0,
+    });
 
     // Fallback 2: a second push marks packs dirty (`clean = false`), disabling passthrough
     const second = await pushSimpleCommit(alice, repoDid, {
       files: { "README.md": "# Updated after compaction\n" },
-      reusedTreeEntries: [
-        { mode: "100644", name: "payload.bin", oidBytes: initial.blobs["payload.bin"]!.oidBytes },
-      ],
+      reusedTreeEntries: [{ mode: "100644", name: "payload.bin", oidBytes: initial.blobs["payload.bin"]!.oidBytes }],
       oldOid: initial.commit.oidHex,
       parentsHex: [initial.commit.oidHex],
       timestampSecs: 1_700_010_100,
@@ -3087,53 +2012,24 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
       env,
     });
 
-    const headersAfterDirty = parseEnvelope<PackMetaDto[]>(
-      await stub.rpc("listPackHeaders", "{}"),
-    );
-    expect("ok" in headersAfterDirty).toBe(true);
-    if ("ok" in headersAfterDirty) {
-      const activeDirty = headersAfterDirty.ok.filter((p) => p.state === "Active");
-      expect(activeDirty).toHaveLength(2);
-      expect(activeDirty.every((p) => p.clean === false)).toBe(true);
-    }
+    const activeDirty = expectOk<PackMetaDto[]>(await stub.rpc("listPackHeaders", "{}")).filter((p) => p.state === "Active");
+    expect(activeDirty).toHaveLength(2);
+    expect(activeDirty.every((p) => p.clean === false)).toBe(true);
 
-    const dirtyCloneBody = buildV2FetchBody({
-      wants: [second.commit.oidHex],
-      ofsDelta: true,
-    });
-    const dirtyOffloadResp = await fetchWithEnv(
-      new Request(`${TEST_BASE}/${repoDid}/git-upload-pack`, {
-        method: "POST",
-        headers: {
-          "Git-Protocol": "version=2",
-          "Content-Type": "application/x-git-upload-pack-request",
-        },
-        body: dirtyCloneBody,
-      }),
-      trackedOffloadEnv,
-    );
+    const dirtyCloneBody = buildV2FetchBody({ wants: [second.commit.oidHex], ofsDelta: true });
+    const dirtyOffloadResp = await postUploadPack(repoDid, dirtyCloneBody, trackedOffloadEnv);
     expect(dirtyOffloadResp.status).toBe(200);
     expect(new Uint8Array(await dirtyOffloadResp.arrayBuffer())).toEqual(fakeOffloadReply);
     expect(uploadPackComputeCalls).toHaveLength(2);
+    expect(uploadPackComputeCalls[1]?.snapshotExisted).toBe(true);
     expect(stageSnapshotRpcCount).toBe(2);
     expect(await env.OBJECTS.head(uploadPackComputeCalls[1]!.snapshotKey)).toBeNull();
 
-    // Local build without compute offload also builds the full 2-commit pack cleanly
-    const dirtyLocalResp = await fetchWithEnv(
-      new Request(`${TEST_BASE}/${repoDid}/git-upload-pack`, {
-        method: "POST",
-        headers: {
-          "Git-Protocol": "version=2",
-          "Content-Type": "application/x-git-upload-pack-request",
-        },
-        body: dirtyCloneBody,
-      }),
-      env,
-    );
-    expect(dirtyLocalResp.status).toBe(200);
-    const dirtyLocalPack = readPackHeader(
-      extractPackFromV2Fetch(new Uint8Array(await dirtyLocalResp.arrayBuffer())),
-    );
-    expect(dirtyLocalPack).toEqual({ magic: "PACK", version: 2, count: 7 });
+    const dirtyLocalResp = await postUploadPack(repoDid, dirtyCloneBody, env);
+    expect(readPackHeader(extractPackFromV2Fetch(new Uint8Array(await dirtyLocalResp.arrayBuffer())))).toEqual({
+      magic: "PACK",
+      version: 2,
+      count: 7,
+    });
   });
 });

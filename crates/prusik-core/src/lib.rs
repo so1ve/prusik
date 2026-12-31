@@ -38,6 +38,11 @@ use prusik_reads::GitReadEngine;
 use prusik_types::{AccountDid, KnotId, RepoDid, Tid, TidClock, UnixSeconds, WireError};
 use url::Url;
 
+/// Default maximum archive size in bytes for native server / compute
+/// execution.
+pub const NATIVE_MAX_ARCHIVE_BYTES: u64 =
+    prusik_reads::ReadBudgets::native_default().max_archive_bytes;
+
 /// Shared port handles wired into a [`KnotService`].
 #[derive(Clone)]
 pub struct KnotPorts {

@@ -50,6 +50,7 @@ export type ComputeStreamSpecDto =
       mode: "xrpc";
       visibility: VisibilityStr;
       service_url: string;
+      if_match?: string | null;
       if_none_match?: string | null;
       if_range?: string | null;
       range?: string | null;
@@ -166,14 +167,49 @@ export function computeErrorToHttp(err: PortBridgeError): {
     case "unauthorized":
     case "unsupported":
       return { status: 503, error: "UpstreamUnavailable", message: err.message };
-    case "too_large":
-      return { status: 413, error: "RequestTooLarge", message: err.message };
+    case "not_found":
+      return { status: 404, error: "NotFound", message: err.message };
+    case "cas_conflict":
+      return { status: 409, error: "Conflict", message: err.message };
+    case "too_large": {
+      const isArchiveTooLarge = err.message.startsWith("ArchiveTooLarge:");
+      return {
+        status: 413,
+        error: isArchiveTooLarge ? "ArchiveTooLarge" : "RequestTooLarge",
+        message: err.message,
+      };
+    }
     case "quota_exceeded":
       return { status: 507, error: "QuotaExceeded", message: err.message };
     case "invalid_input":
       return { status: 400, error: "InvalidRequest", message: err.message };
     default:
       return { status: 502, error: "UpstreamFailure", message: err.message };
+  }
+}
+
+function mapComputeTransportError(err: unknown, context: string): PortBridgeError {
+  if (err instanceof PortBridgeError) {
+    return err;
+  }
+  if (err instanceof DOMException && (err.name === "TimeoutError" || err.name === "AbortError")) {
+    return PortBridgeError.timeout(`${context} timed out: ${err.message}`);
+  }
+  return PortBridgeError.unavailable(
+    `${context} failed: ${err instanceof Error ? err.message : String(err)}`,
+  );
+}
+
+/**
+ * Reads a compute response body to completion, mapping mid-body `AbortSignal`
+ * timeouts to `PortBridgeError.timeout` (504) and stream resets to
+ * `PortBridgeError.unavailable` (503).
+ */
+export async function readComputeBody(resp: Response): Promise<Uint8Array> {
+  try {
+    return await resp.bytes();
+  } catch (err) {
+    throw mapComputeTransportError(err, "compute response body read");
   }
 }
 
@@ -232,12 +268,7 @@ async function postCompute(
         signal: AbortSignal.timeout(DEFAULT_COMPUTE_TIMEOUT_MS),
       });
     } catch (err) {
-      if (err instanceof DOMException && (err.name === "TimeoutError" || err.name === "AbortError")) {
-        throw PortBridgeError.timeout(`compute offload request timed out: ${err.message}`);
-      }
-      throw PortBridgeError.unavailable(
-        `compute offload request failed: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      throw mapComputeTransportError(err, "compute offload request");
     }
   }
 
@@ -266,17 +297,7 @@ async function postCompute(
         }),
       );
     } catch (err) {
-      if (
-        err instanceof DOMException &&
-        (err.name === "TimeoutError" || err.name === "AbortError")
-      ) {
-        throw PortBridgeError.timeout(
-          `Cloudflare Container compute call timed out: ${err.message}`,
-        );
-      }
-      throw PortBridgeError.unavailable(
-        `Cloudflare Container compute call failed: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      throw mapComputeTransportError(err, "Cloudflare Container compute call");
     }
   }
 
@@ -326,8 +347,9 @@ export async function handleComputeRpc(
       payloadJson,
     );
 
+    const bodyBytes = await readComputeBody(resp);
     if (!resp.ok) {
-      const mapped = mapComputeHttpStatus(resp.status, await resp.bytes(), resp.headers);
+      const mapped = mapComputeHttpStatus(resp.status, bodyBytes, resp.headers);
       console.error(
         JSON.stringify({
           event: "compute_rpc_http_error",
@@ -341,7 +363,7 @@ export async function handleComputeRpc(
       return errJson(mapped);
     }
 
-    const bodyText = await resp.text();
+    const bodyText = TEXT_DECODER.decode(bodyBytes);
     let parsed: unknown;
     try {
       parsed = JSON.parse(bodyText);

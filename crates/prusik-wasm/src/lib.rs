@@ -5,16 +5,23 @@
 //! Compiles as both `cdylib` (for `wasm32-unknown-unknown`) and `rlib` (so
 //! native unit tests exercise boundary marshalling without a JS runtime).
 
-pub mod adapters;
-pub mod bridge;
-pub mod do_bridge;
-pub mod dto;
+#[cfg(any(target_arch = "wasm32", test))]
+mod adapters;
+#[cfg(any(target_arch = "wasm32", test))]
+mod bridge;
+#[cfg(any(target_arch = "wasm32", test))]
+mod do_bridge;
+#[cfg(any(target_arch = "wasm32", test))]
+mod dto;
 
-pub mod core_runtime {
+#[cfg(any(target_arch = "wasm32", test))]
+mod core_runtime {
     #[cfg(target_arch = "wasm32")]
     use std::cell::RefCell;
     #[cfg(target_arch = "wasm32")]
     use std::collections::HashMap;
+    use std::fmt::Display;
+    use std::future::Future;
     use std::sync::Arc;
 
     #[cfg(target_arch = "wasm32")]
@@ -25,6 +32,7 @@ pub mod core_runtime {
     };
     use prusik_ports::{Clock, ComputeOffload, Entropy, NotifyRetryQueue, PortError, Signer};
     use prusik_types::{KnotId, RepoDid};
+    use serde::Serialize;
 
     use crate::adapters::BridgePorts;
     use crate::bridge::{HostBridge, platform_fill_random_bytes, platform_now_unix_micros};
@@ -238,36 +246,25 @@ pub mod core_runtime {
         core_response_to_outcome(resp)
     }
 
-    pub async fn run_lfs_gc_bridge(
+    pub async fn run_repo_maintenance<T, E, F, Fut>(
         repo_did: &str,
         config_json: &str,
         signing_key_hex: &str,
         bridge: Arc<dyn HostBridge>,
-    ) -> Result<String, String> {
+        label: &str,
+        op: F,
+    ) -> Result<String, String>
+    where
+        T: Serialize,
+        E: Display,
+        F: FnOnce(KnotService, RepoDid) -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+    {
         let did = RepoDid::new(repo_did).map_err(|err| format!("invalid repo_did: {err}"))?;
         let service = build_service(config_json, signing_key_hex, bridge)?;
-        let outcome = prusik_core::domain::lfs::sweep_unreferenced_lfs(&service, &did)
-            .await
-            .map_err(|err| err.to_string())?;
+        let outcome = op(service, did).await.map_err(|err| err.to_string())?;
 
-        serde_json::to_string(&outcome)
-            .map_err(|err| format!("failed to serialize LfsSweepOutcome: {err}"))
-    }
-
-    pub async fn run_unverified_lfs_sweep_bridge(
-        repo_did: &str,
-        config_json: &str,
-        signing_key_hex: &str,
-        bridge: Arc<dyn HostBridge>,
-    ) -> Result<String, String> {
-        let did = RepoDid::new(repo_did).map_err(|err| format!("invalid repo_did: {err}"))?;
-        let service = build_service(config_json, signing_key_hex, bridge)?;
-        let outcome = prusik_core::domain::lfs::sweep_unverified_lfs(&service, &did)
-            .await
-            .map_err(|err| err.to_string())?;
-
-        serde_json::to_string(&outcome)
-            .map_err(|err| format!("failed to serialize LfsSweepOutcome: {err}"))
+        serde_json::to_string(&outcome).map_err(|err| format!("failed to serialize {label}: {err}"))
     }
 
     pub fn sign_knot_jwt(
@@ -298,26 +295,33 @@ mod wasm_exports {
     use std::sync::Arc;
 
     use prusik_ports::OffloadedReceivePackResult;
-    use prusik_sqlite::firehose::ReplayPlan;
-    use prusik_types::RepoDid;
+    use prusik_sqlite::firehose::rpc::dispatch_firehose_rpc;
+    use prusik_sqlite::firehose::{
+        self, MAX_SYNC_REPLAY_BYTES, MAX_SYNC_REPLAY_FRAMES, ReplayPlan,
+    };
+    use prusik_sqlite::registry;
+    use prusik_sqlite::repo::rpc::{dispatch_repo_alarm_rpc, dispatch_repo_rpc};
+    use prusik_sqlite::repo::schema::clear_staged_index;
     use wasm_bindgen::JsValue;
     use wasm_bindgen::prelude::wasm_bindgen;
 
     use crate::bridge::{HostBridge, JsHostBridge};
     use crate::core_runtime::{
         WasmHttpOutcome, build_service, core_response_to_outcome, handle_http_bridge,
-        parse_core_request, run_lfs_gc_bridge, run_unverified_lfs_sweep_bridge, sign_knot_jwt,
+        parse_core_request, run_repo_maintenance, sign_knot_jwt,
     };
     use crate::do_bridge::{
-        JsSqlHost, firehose_bounds_bridge, firehose_deliver_bridge, firehose_plan_replay_bridge,
-        firehose_replay_batch_bridge, firehose_rpc_bridge, js_f64_to_i64, js_f64_to_u64,
-        migrate_firehose_bridge, migrate_registry_bridge, migrate_repo_bridge, registry_rpc_bridge,
-        repo_alarm_rpc_bridge, repo_clear_staged_bridge, repo_preflight_push_bridge,
-        repo_rpc_bridge, safe_i64_to_f64, safe_u64_to_f64,
+        HostSqlSession, JsSqlHost, firehose_deliver_bridge, js_f64_to_i64, js_f64_to_u64,
+        migrate_repo_bridge, repo_preflight_push_bridge, safe_i64_to_f64, safe_u64_to_f64,
     };
 
     fn to_js_error(msg: &str) -> JsValue {
         js_sys::Error::new(msg).into()
+    }
+
+    fn set_prop(obj: &js_sys::Object, key: &str, value: impl Into<JsValue>) -> Result<(), JsValue> {
+        js_sys::Reflect::set(obj, &JsValue::from_str(key), &value.into())?;
+        Ok(())
     }
 
     fn js_bridge_arc(bridge: JsValue) -> Result<Arc<dyn HostBridge>, JsValue> {
@@ -329,38 +333,21 @@ mod wasm_exports {
 
     fn outcome_to_js(outcome: WasmHttpOutcome) -> Result<JsValue, JsValue> {
         let obj = js_sys::Object::new();
-        js_sys::Reflect::set(
+        set_prop(&obj, "status", f64::from(outcome.status))?;
+        set_prop(&obj, "headersJson", outcome.headers_json)?;
+        set_prop(
             &obj,
-            &JsValue::from_str("status"),
-            &JsValue::from_f64(f64::from(outcome.status)),
+            "body",
+            js_sys::Uint8Array::from(outcome.body.as_slice()),
         )?;
-        js_sys::Reflect::set(
-            &obj,
-            &JsValue::from_str("headersJson"),
-            &JsValue::from_str(&outcome.headers_json),
-        )?;
-        let body_arr = js_sys::Uint8Array::from(outcome.body.as_slice());
-        js_sys::Reflect::set(&obj, &JsValue::from_str("body"), &body_arr.into())?;
         if let Some(stream_json) = outcome.r2_stream_json {
-            js_sys::Reflect::set(
-                &obj,
-                &JsValue::from_str("r2StreamJson"),
-                &JsValue::from_str(&stream_json),
-            )?;
+            set_prop(&obj, "r2StreamJson", stream_json)?;
         }
         if let Some(stream_json) = outcome.compute_stream_json {
-            js_sys::Reflect::set(
-                &obj,
-                &JsValue::from_str("computeStreamJson"),
-                &JsValue::from_str(&stream_json),
-            )?;
+            set_prop(&obj, "computeStreamJson", stream_json)?;
         }
         if let Some(stream_json) = outcome.git_pack_stream_json {
-            js_sys::Reflect::set(
-                &obj,
-                &JsValue::from_str("gitPackStreamJson"),
-                &JsValue::from_str(&stream_json),
-            )?;
+            set_prop(&obj, "gitPackStreamJson", stream_json)?;
         }
 
         Ok(obj.into())
@@ -403,16 +390,18 @@ mod wasm_exports {
         signing_key_hex: String,
         bridge: JsValue,
     ) -> Result<String, JsValue> {
-        let did = RepoDid::new(&repo_did)
-            .map_err(|err| to_js_error(&format!("invalid repo_did: {err}")))?;
-        let service = build_service(&config_json, &signing_key_hex, js_bridge_arc(bridge)?)
-            .map_err(|err| to_js_error(&err))?;
-        let summary = prusik_core::domain::compute::run_compaction(&service, &did)
-            .await
-            .map_err(|err| to_js_error(&err.to_string()))?;
-
-        serde_json::to_string(&summary)
-            .map_err(|err| to_js_error(&format!("failed to serialize CompactionSummary: {err}")))
+        run_repo_maintenance(
+            &repo_did,
+            &config_json,
+            &signing_key_hex,
+            js_bridge_arc(bridge)?,
+            "CompactionSummary",
+            |service, did| async move {
+                prusik_core::domain::compute::run_compaction(&service, &did).await
+            },
+        )
+        .await
+        .map_err(|err| to_js_error(&err))
     }
 
     /// Garbage-collects verified LFS objects older than the GC grace period
@@ -425,11 +414,15 @@ mod wasm_exports {
         signing_key_hex: String,
         bridge: JsValue,
     ) -> Result<String, JsValue> {
-        run_lfs_gc_bridge(
+        run_repo_maintenance(
             &repo_did,
             &config_json,
             &signing_key_hex,
             js_bridge_arc(bridge)?,
+            "LfsSweepOutcome",
+            |service, did| async move {
+                prusik_core::domain::lfs::sweep_unreferenced_lfs(&service, &did).await
+            },
         )
         .await
         .map_err(|err| to_js_error(&err))
@@ -445,11 +438,15 @@ mod wasm_exports {
         signing_key_hex: String,
         bridge: JsValue,
     ) -> Result<String, JsValue> {
-        run_unverified_lfs_sweep_bridge(
+        run_repo_maintenance(
             &repo_did,
             &config_json,
             &signing_key_hex,
             js_bridge_arc(bridge)?,
+            "LfsSweepOutcome",
+            |service, did| async move {
+                prusik_core::domain::lfs::sweep_unverified_lfs(&service, &did).await
+            },
         )
         .await
         .map_err(|err| to_js_error(&err))
@@ -482,21 +479,13 @@ mod wasm_exports {
             Ok(plan) => {
                 let plan_json = serde_json::to_string(&plan)
                     .map_err(|err| to_js_error(&format!("failed to serialize plan: {err}")))?;
-                js_sys::Reflect::set(&obj, &JsValue::from_str("ok"), &JsValue::TRUE)?;
-                js_sys::Reflect::set(
-                    &obj,
-                    &JsValue::from_str("planJson"),
-                    &JsValue::from_str(&plan_json),
-                )?;
+                set_prop(&obj, "ok", true)?;
+                set_prop(&obj, "planJson", plan_json)?;
             }
             Err(resp) => {
                 let outcome = core_response_to_outcome(resp).map_err(|err| to_js_error(&err))?;
-                js_sys::Reflect::set(&obj, &JsValue::from_str("ok"), &JsValue::FALSE)?;
-                js_sys::Reflect::set(
-                    &obj,
-                    &JsValue::from_str("response"),
-                    &outcome_to_js(outcome)?,
-                )?;
+                set_prop(&obj, "ok", false)?;
+                set_prop(&obj, "response", outcome_to_js(outcome)?)?;
             }
         }
 
@@ -571,7 +560,8 @@ mod wasm_exports {
         let host = js_sql_host(sql_host)?;
         let now = js_f64_to_i64(now_secs, "now_secs").map_err(|err| to_js_error(&err))?;
 
-        migrate_registry_bridge(&host, now).map_err(|err| to_js_error(&err.to_string()))
+        registry::migrate_registry(&HostSqlSession::new(&host), now)
+            .map_err(|err| to_js_error(&err.to_string()))
     }
 
     /// Runs `FirehoseDO` schema migrations (`sql/firehose/`).
@@ -580,7 +570,8 @@ mod wasm_exports {
         let host = js_sql_host(sql_host)?;
         let now = js_f64_to_i64(now_secs, "now_secs").map_err(|err| to_js_error(&err))?;
 
-        migrate_firehose_bridge(&host, now).map_err(|err| to_js_error(&err.to_string()))
+        firehose::migrate_firehose(&HostSqlSession::new(&host), now)
+            .map_err(|err| to_js_error(&err.to_string()))
     }
 
     /// Dispatches a `RepoDO` JSON RPC method against a Durable Object
@@ -601,9 +592,8 @@ mod wasm_exports {
         let host = js_sql_host(sql_host)?;
         let now_s = js_f64_to_i64(now_secs, "now_secs").map_err(|err| to_js_error(&err))?;
         let now_us = js_f64_to_u64(now_micros, "now_micros").map_err(|err| to_js_error(&err))?;
-
-        let outcome = repo_rpc_bridge(
-            &host,
+        let outcome = dispatch_repo_rpc(
+            &HostSqlSession::new(&host),
             &method,
             &payload_json,
             now_s,
@@ -612,43 +602,27 @@ mod wasm_exports {
         );
 
         let obj = js_sys::Object::new();
-        js_sys::Reflect::set(
+        set_prop(&obj, "envelopeJson", outcome.envelope_json)?;
+        set_prop(
             &obj,
-            &JsValue::from_str("envelopeJson"),
-            &JsValue::from_str(&outcome.envelope_json),
+            "scheduleNextAlarm",
+            outcome.alarm_hints.schedule_next_alarm,
         )?;
-        js_sys::Reflect::set(
-            &obj,
-            &JsValue::from_str("scheduleNextAlarm"),
-            &JsValue::from_bool(outcome.alarm_hints.schedule_next_alarm),
-        )?;
-        js_sys::Reflect::set(
-            &obj,
-            &JsValue::from_str("clearAlarms"),
-            &JsValue::from_bool(outcome.alarm_hints.clear_alarms),
-        )?;
+        set_prop(&obj, "clearAlarms", outcome.alarm_hints.clear_alarms)?;
         if let Some(delay_secs) = outcome.alarm_hints.schedule_unreferenced_lfs_delay_secs {
             let delay_f64 = safe_u64_to_f64(delay_secs, "scheduleUnreferencedLfsDelaySecs")
                 .map_err(|err| to_js_error(&err))?;
-            js_sys::Reflect::set(
-                &obj,
-                &JsValue::from_str("scheduleUnreferencedLfsDelaySecs"),
-                &JsValue::from_f64(delay_f64),
-            )?;
+            set_prop(&obj, "scheduleUnreferencedLfsDelaySecs", delay_f64)?;
         }
-        js_sys::Reflect::set(
+        set_prop(
             &obj,
-            &JsValue::from_str("scheduleUnverifiedLfs"),
-            &JsValue::from_bool(outcome.alarm_hints.schedule_unverified_lfs),
+            "scheduleUnverifiedLfs",
+            outcome.alarm_hints.schedule_unverified_lfs,
         )?;
         if let Some(failed_import) = outcome.failed_import {
             let failed_json = serde_json::to_string(&failed_import)
                 .map_err(|err| to_js_error(&format!("failed to serialize failedImport: {err}")))?;
-            js_sys::Reflect::set(
-                &obj,
-                &JsValue::from_str("failedImportJson"),
-                &JsValue::from_str(&failed_json),
-            )?;
+            set_prop(&obj, "failedImportJson", failed_json)?;
         }
 
         Ok(obj.into())
@@ -672,7 +646,8 @@ mod wasm_exports {
     pub fn do_repo_clear_staged(sql_host: JsValue, stage_id: String) -> Result<(), JsValue> {
         let host = js_sql_host(sql_host)?;
 
-        repo_clear_staged_bridge(&host, &stage_id).map_err(|err| to_js_error(&err.to_string()))
+        clear_staged_index(&HostSqlSession::new(&host), &stage_id)
+            .map_err(|err| to_js_error(&err.to_string()))
     }
 
     /// Dispatches a `RepoDO` alarm/maintenance SQL RPC method and returns an
@@ -687,7 +662,12 @@ mod wasm_exports {
         let host = js_sql_host(sql_host)?;
         let now = js_f64_to_i64(now_secs, "now_secs").map_err(|err| to_js_error(&err))?;
 
-        Ok(repo_alarm_rpc_bridge(&host, &method, &payload_json, now))
+        Ok(dispatch_repo_alarm_rpc(
+            &HostSqlSession::new(&host),
+            &method,
+            &payload_json,
+            now,
+        ))
     }
 
     /// Dispatches a `RegistryDO` JSON RPC method and returns an `RpcEnvelope`
@@ -704,8 +684,8 @@ mod wasm_exports {
         let now_s = js_f64_to_i64(now_secs, "now_secs").map_err(|err| to_js_error(&err))?;
         let now_us = js_f64_to_u64(now_micros, "now_micros").map_err(|err| to_js_error(&err))?;
 
-        Ok(registry_rpc_bridge(
-            &host,
+        Ok(registry::rpc::dispatch_registry_rpc(
+            &HostSqlSession::new(&host),
             &method,
             &payload_json,
             now_s,
@@ -731,14 +711,13 @@ mod wasm_exports {
 
         let seq_f64 = safe_i64_to_f64(delivered.seq, "seq").map_err(|err| to_js_error(&err))?;
         let obj = js_sys::Object::new();
-        js_sys::Reflect::set(&obj, &JsValue::from_str("seq"), &JsValue::from_f64(seq_f64))?;
-        js_sys::Reflect::set(
+        set_prop(&obj, "seq", seq_f64)?;
+        set_prop(&obj, "isNew", delivered.is_new)?;
+        set_prop(
             &obj,
-            &JsValue::from_str("isNew"),
-            &JsValue::from_bool(delivered.is_new),
+            "frameBytes",
+            js_sys::Uint8Array::from(delivered.frame_bytes.as_ref()),
         )?;
-        let bytes = js_sys::Uint8Array::from(delivered.frame_bytes.as_ref());
-        js_sys::Reflect::set(&obj, &JsValue::from_str("frameBytes"), &bytes.into())?;
 
         Ok(obj.into())
     }
@@ -755,24 +734,20 @@ mod wasm_exports {
     ) -> Result<JsValue, JsValue> {
         let host = js_sql_host(sql_host)?;
         let now = js_f64_to_i64(now_secs, "now_secs").map_err(|err| to_js_error(&err))?;
-        let outcome = firehose_rpc_bridge(&host, &method, &payload_json, now);
+        let outcome =
+            dispatch_firehose_rpc(&HostSqlSession::new(&host), &method, &payload_json, now);
 
         let obj = js_sys::Object::new();
-        js_sys::Reflect::set(
-            &obj,
-            &JsValue::from_str("envelopeJson"),
-            &JsValue::from_str(&outcome.envelope_json),
-        )?;
+        set_prop(&obj, "envelopeJson", outcome.envelope_json)?;
         if let Some(delivered) = outcome.broadcast {
             let seq_f64 =
                 safe_i64_to_f64(delivered.seq, "broadcastSeq").map_err(|err| to_js_error(&err))?;
-            js_sys::Reflect::set(
+            set_prop(&obj, "broadcastSeq", seq_f64)?;
+            set_prop(
                 &obj,
-                &JsValue::from_str("broadcastSeq"),
-                &JsValue::from_f64(seq_f64),
+                "broadcastFrame",
+                js_sys::Uint8Array::from(delivered.frame_bytes.as_ref()),
             )?;
-            let frame = js_sys::Uint8Array::from(delivered.frame_bytes.as_ref());
-            js_sys::Reflect::set(&obj, &JsValue::from_str("broadcastFrame"), &frame.into())?;
         }
 
         Ok(obj.into())
@@ -781,33 +756,34 @@ mod wasm_exports {
     /// Plans a bounded synchronous replay window for a
     /// `com.atproto.sync.subscribeRepos` subscriber.
     ///
+    /// Accepts an optional signed 64-bit `bigint` cursor directly from
+    /// `parse_firehose_cursor` so cursors `> 2^53 - 1` cleanly yield
+    /// `FutureCursor` without losing precision or failing JS safe-int checks.
+    ///
     /// Returns `{ kind: "live" | "future_cursor" | "replay", latestSeq?:
     /// number, infoFrame?: Uint8Array, errorFrame?: Uint8Array, afterSeq?:
     /// number, truncated?: boolean }`.
     #[wasm_bindgen]
     pub fn do_firehose_plan_replay(
         sql_host: JsValue,
-        cursor: Option<f64>,
+        cursor: Option<i64>,
     ) -> Result<JsValue, JsValue> {
         let host = js_sql_host(sql_host)?;
-        let parsed_cursor = match cursor {
-            Some(c) => Some(js_f64_to_i64(c, "cursor").map_err(|err| to_js_error(&err))?),
-            None => None,
-        };
-        let plan = firehose_plan_replay_bridge(&host, parsed_cursor)
-            .map_err(|err| to_js_error(&err.to_string()))?;
+        let plan = firehose::plan_sync_replay_window(
+            &HostSqlSession::new(&host),
+            cursor,
+            MAX_SYNC_REPLAY_FRAMES,
+            MAX_SYNC_REPLAY_BYTES,
+        )
+        .map_err(|err| to_js_error(&err.to_string()))?;
 
         let obj = js_sys::Object::new();
         match plan {
             ReplayPlan::Live { latest_seq } => {
                 let latest_f64 =
                     safe_i64_to_f64(latest_seq, "latestSeq").map_err(|err| to_js_error(&err))?;
-                js_sys::Reflect::set(&obj, &JsValue::from_str("kind"), &JsValue::from_str("live"))?;
-                js_sys::Reflect::set(
-                    &obj,
-                    &JsValue::from_str("latestSeq"),
-                    &JsValue::from_f64(latest_f64),
-                )?;
+                set_prop(&obj, "kind", "live")?;
+                set_prop(&obj, "latestSeq", latest_f64)?;
             }
             ReplayPlan::FutureCursor {
                 latest_seq,
@@ -815,18 +791,13 @@ mod wasm_exports {
             } => {
                 let latest_f64 =
                     safe_i64_to_f64(latest_seq, "latestSeq").map_err(|err| to_js_error(&err))?;
-                js_sys::Reflect::set(
+                set_prop(&obj, "kind", "future_cursor")?;
+                set_prop(&obj, "latestSeq", latest_f64)?;
+                set_prop(
                     &obj,
-                    &JsValue::from_str("kind"),
-                    &JsValue::from_str("future_cursor"),
+                    "errorFrame",
+                    js_sys::Uint8Array::from(error_frame.as_ref()),
                 )?;
-                js_sys::Reflect::set(
-                    &obj,
-                    &JsValue::from_str("latestSeq"),
-                    &JsValue::from_f64(latest_f64),
-                )?;
-                let err_arr = js_sys::Uint8Array::from(error_frame.as_ref());
-                js_sys::Reflect::set(&obj, &JsValue::from_str("errorFrame"), &err_arr.into())?;
             }
             ReplayPlan::Replay {
                 after_seq,
@@ -835,24 +806,11 @@ mod wasm_exports {
             } => {
                 let after_f64 =
                     safe_i64_to_f64(after_seq, "afterSeq").map_err(|err| to_js_error(&err))?;
-                js_sys::Reflect::set(
-                    &obj,
-                    &JsValue::from_str("kind"),
-                    &JsValue::from_str("replay"),
-                )?;
-                js_sys::Reflect::set(
-                    &obj,
-                    &JsValue::from_str("afterSeq"),
-                    &JsValue::from_f64(after_f64),
-                )?;
-                js_sys::Reflect::set(
-                    &obj,
-                    &JsValue::from_str("truncated"),
-                    &JsValue::from_bool(truncated),
-                )?;
+                set_prop(&obj, "kind", "replay")?;
+                set_prop(&obj, "afterSeq", after_f64)?;
+                set_prop(&obj, "truncated", truncated)?;
                 if let Some(info) = info_frame {
-                    let info_arr = js_sys::Uint8Array::from(info.as_ref());
-                    js_sys::Reflect::set(&obj, &JsValue::from_str("infoFrame"), &info_arr.into())?;
+                    set_prop(&obj, "infoFrame", js_sys::Uint8Array::from(info.as_ref()))?;
                 }
             }
         }
@@ -870,35 +828,23 @@ mod wasm_exports {
     ) -> Result<JsValue, JsValue> {
         let host = js_sql_host(sql_host)?;
         let after = js_f64_to_i64(after_seq, "after_seq").map_err(|err| to_js_error(&err))?;
-        let frames = firehose_replay_batch_bridge(&host, after, limit)
+        let frames = firehose::replay_frames(&HostSqlSession::new(&host), after, limit)
             .map_err(|err| to_js_error(&err.to_string()))?;
 
         let arr = js_sys::Array::new_with_length(frames.len() as u32);
         for (idx, frame) in frames.into_iter().enumerate() {
             let seq_f64 = safe_i64_to_f64(frame.seq, "seq").map_err(|err| to_js_error(&err))?;
             let item = js_sys::Object::new();
-            js_sys::Reflect::set(
+            set_prop(&item, "seq", seq_f64)?;
+            set_prop(
                 &item,
-                &JsValue::from_str("seq"),
-                &JsValue::from_f64(seq_f64),
+                "frameBytes",
+                js_sys::Uint8Array::from(frame.bytes.as_ref()),
             )?;
-            let bytes = js_sys::Uint8Array::from(frame.bytes.as_ref());
-            js_sys::Reflect::set(&item, &JsValue::from_str("frameBytes"), &bytes.into())?;
             arr.set(idx as u32, item.into());
         }
 
         Ok(arr.into())
-    }
-
-    /// Returns JSON `{"oldest_seq":...,"latest_seq":...}` for the public
-    /// firehose log.
-    #[wasm_bindgen]
-    pub fn do_firehose_bounds(sql_host: JsValue) -> Result<String, JsValue> {
-        let host = js_sql_host(sql_host)?;
-        let b = firehose_bounds_bridge(&host).map_err(|err| to_js_error(&err.to_string()))?;
-
-        serde_json::to_string(&b)
-            .map_err(|err| to_js_error(&format!("failed to serialize FirehoseBounds: {err}")))
     }
 }
 
