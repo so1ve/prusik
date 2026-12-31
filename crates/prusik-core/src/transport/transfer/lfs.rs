@@ -143,7 +143,8 @@ async fn handle_lfs_get_or_head(
     let etag = oid.etag();
     let key = head.key;
     conditional_range_response(
-        req,
+        &req.method,
+        &req.headers,
         ConditionalRangeSpec {
             content_type: "application/octet-stream",
             etag: &etag,

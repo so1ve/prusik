@@ -3,8 +3,9 @@
 
 use http::{Method, StatusCode, header};
 use prusik_ports::ListRecordsQuery;
-use prusik_protocol::ssh::{SshGatewayClaims, SshRepoAccessResponse, verify_ssh_gateway_token};
-use prusik_protocol::xrpc::XrpcQuery;
+use prusik_protocol::ssh::{
+    SshGatewayClaims, SshRepoAccessQuery, SshRepoAccessResponse, verify_ssh_gateway_token,
+};
 use prusik_types::{AccountDid, RepoDid, WireError};
 
 use crate::KnotService;
@@ -13,13 +14,6 @@ use crate::http_types::{CoreRequest, CoreResponse, CoreResult};
 use crate::social::collaborator_collection;
 
 const COLLABORATOR_PAGE_LIMIT: u32 = 100;
-
-#[derive(XrpcQuery)]
-#[query(decode_only)]
-struct RepoAccessQuery {
-    seg1: String,
-    seg2: Option<String>,
-}
 
 /// Lists all active, non-blocked collaborator account DIDs recorded in
 /// `org.tangled.graph.collaborator` for `repo_did` (excluding `owner`).
@@ -117,7 +111,7 @@ pub(crate) async fn handle_repo_access(svc: &KnotService, req: &CoreRequest) -> 
         ));
     };
 
-    let q: RepoAccessQuery = match req.parse_query() {
+    let q: SshRepoAccessQuery = match req.parse_query() {
         Ok(q) => q,
         Err(err) => return CoreResponse::wire_error(&err),
     };

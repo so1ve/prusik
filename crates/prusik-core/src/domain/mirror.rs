@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use prusik_git::{discover_remote_refs, fetch_remote_pack, ingest_pack, should_compact};
+use prusik_git::{discover_remote_refs, fetch_remote_pack, ingest_pack};
 use prusik_ports::{
     HostedRepo, PackIndex, PackMeta, PackState, PullMirrorState, PullMirrorSyncStatus, PushPack,
     RefSnapshot, RefUpdate, ReflogContext, ReflogSource, RemoteSyncAuth, RepoPatch,
@@ -34,19 +34,11 @@ pub const MAX_MIRROR_INTERVAL_SECS: u64 = 30 * 86_400;
 /// incremental mirror fetch.
 const MAX_MIRROR_HAVES: usize = 64;
 
-fn auth_scheme_name(auth: &RemoteSyncAuth) -> &'static str {
-    match auth {
-        RemoteSyncAuth::None => "none",
-        RemoteSyncAuth::Bearer { .. } => "bearer",
-        RemoteSyncAuth::Basic { .. } => "basic",
-    }
-}
-
 fn to_wire_out(repo: RepoDid, state: &PullMirrorState) -> PullMirrorOut {
     PullMirrorOut {
         repo,
         remote_url: state.remote_url.clone(),
-        auth_scheme: auth_scheme_name(&state.auth).to_owned(),
+        auth_scheme: state.auth.scheme().to_owned(),
         interval_secs: state.interval_secs,
         emit_push_event: state.emit_push_event,
         next_sync_at: state.next_sync_at.to_rfc3339_utc(),
@@ -137,10 +129,7 @@ fn validate_mirror_target(
 
 /// Rejects direct repository write mutations while a pull mirror is active so
 /// mirrored repositories stay strictly read-only until the mirror is removed.
-pub async fn ensure_not_pull_mirror(
-    svc: &KnotService,
-    repo_did: &RepoDid,
-) -> CoreResult<()> {
+pub async fn ensure_not_pull_mirror(svc: &KnotService, repo_did: &RepoDid) -> CoreResult<()> {
     if let Some(mirror) = svc.meta.get_pull_mirror(repo_did).await? {
         return Err(WireError::forbidden(format!(
             "repository is a read-only pull mirror of {}",
@@ -599,25 +588,7 @@ async fn fetch_and_apply_mirror(
     }
 
     svc.sync_repo_storage_bytes(&repo.did).await;
-    match svc.meta.list_pack_headers(&repo.did).await {
-        Ok(packs) if should_compact(&packs, &svc.config.compaction_policy) => {
-            if let Err(err) = svc.meta.schedule_compaction(&repo.did, 300).await {
-                tracing::warn!(
-                    repo = %repo.did,
-                    error = %err,
-                    "failed to schedule pack compaction after pull mirror sync"
-                );
-            }
-        }
-        Ok(_) => {}
-        Err(err) => {
-            tracing::warn!(
-                repo = %repo.did,
-                error = %err,
-                "failed to inspect pack headers after pull mirror sync"
-            );
-        }
-    }
+    maintenance::schedule_compaction_if_needed(svc, &repo.did, "pull mirror sync").await;
 
     if mirror.emit_push_event && !ref_updates.is_empty() {
         commit::emit_push_event_best_effort(

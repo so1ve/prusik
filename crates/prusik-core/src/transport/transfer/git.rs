@@ -4,15 +4,17 @@
 
 use bytes::Bytes;
 use futures::StreamExt;
-use http::{HeaderMap, HeaderName, Method, StatusCode, header};
+use http::{HeaderMap, Method, StatusCode, header};
 use prusik_git::{
-    FLUSH_PKT, MAX_PKT_DATA, PktLine, SidebandChannel, format_receive_pack_report, gunzip_bounded,
-    parse_pkt_lines, push_hex_len, truncate_utf8, write_band_chunks, write_flush,
-    write_line_truncated,
+    FLUSH_PKT, GIT_PROTOCOL_HEADER, MAX_PKT_DATA, PktLine, RECEIVE_PACK_RESULT_MIME,
+    SidebandChannel, UPLOAD_ARCHIVE_RESULT_MIME, UPLOAD_PACK_RESULT_MIME,
+    format_receive_pack_report, gunzip_bounded, parse_pkt_lines, push_hex_len, truncate_utf8,
+    write_band_chunks, write_flush, write_line_truncated,
 };
 use prusik_ports::{ByteStream, OffloadedReceivePackResult};
 use prusik_reads::ArchiveFormat;
-use prusik_types::{AccountDid, WireError};
+use prusik_types::{AccountDid, ObjectFormat, RepoDid, WireError};
+use serde::{Deserialize, Serialize};
 
 use super::{
     ParsedTransferRoute, TransferRouteKind, TransferSurface, authorize_read, authorize_write,
@@ -21,7 +23,6 @@ use super::{
 use crate::KnotService;
 use crate::access::transfer::{ResolvedGitTarget, TransferAuth};
 use crate::domain::compute;
-pub use crate::domain::git_transfer::StreamingReceivePackPlan;
 use crate::domain::git_transfer::{
     self, GitInfoRefsService, ReceivePackOutcome, ReceivePackReport, UploadArchiveOutcome,
     UploadPackOutcome,
@@ -31,7 +32,18 @@ use crate::http_types::{
     apply_git_no_cache_headers, finalize_response,
 };
 
-const MAX_UPLOAD_PACK_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum incoming `git-upload-pack` request body size (16 MiB).
+pub const MAX_UPLOAD_PACK_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+
+/// Plan returned by [`prepare_streaming_receive_pack`] after authenticating
+/// the pusher, resolving the target repository, and staging a consistent
+/// [`prusik_ports::RepoGitSnapshot`] to [`prusik_ports::ObjectStore`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamingReceivePackPlan {
+    pub repo_did: RepoDid,
+    pub object_format: ObjectFormat,
+    pub snapshot_key: String,
+}
 
 // Git sideband packfile stream framing.
 
@@ -205,7 +217,7 @@ pub fn format_git_upload_archive_response(archive_bytes: &[u8]) -> CoreResponse 
     write_band_chunks(&mut out, SidebandChannel::Data, archive_bytes);
     write_flush(&mut out);
 
-    git_bytes_response("application/x-git-upload-archive-result", out)
+    git_bytes_response(UPLOAD_ARCHIVE_RESULT_MIME, out)
 }
 
 // Git Smart HTTP framing & parsing helpers.
@@ -241,7 +253,7 @@ fn receive_pack_outcome_response(outcome: ReceivePackOutcome) -> CoreResponse {
             };
             let report =
                 format_receive_pack_report(unpack_result, &statuses, &caps, &progress_messages);
-            git_bytes_response("application/x-git-receive-pack-result", report)
+            git_bytes_response(RECEIVE_PACK_RESULT_MIME, report)
         }
         ReceivePackOutcome::WireError(err) => CoreResponse::wire_error(&err),
     }
@@ -309,7 +321,7 @@ fn archive_nack(reason: &str) -> CoreResponse {
         truncate_utf8(reason, MAX_PKT_DATA - "NACK \n".len()).replace(['\r', '\n', '\0'], " ");
     write_line_truncated(&mut out, &format!("NACK {clean}"));
     write_flush(&mut out);
-    git_bytes_response("application/x-git-upload-archive-result", out)
+    git_bytes_response(UPLOAD_ARCHIVE_RESULT_MIME, out)
 }
 
 // Git Smart HTTP handlers.
@@ -336,7 +348,7 @@ pub(super) async fn handle_git_info_refs(
         }
     }
 
-    let git_proto = req.header_str(&HeaderName::from_static("git-protocol"));
+    let git_proto = req.header_str(&GIT_PROTOCOL_HEADER);
     match git_transfer::advertise_info_refs(svc, &target.repo, service, git_proto).await {
         Ok((content_type, body)) => git_bytes_response(content_type, body),
         Err(err) => CoreResponse::wire_error(&err),
@@ -350,8 +362,6 @@ pub(super) async fn handle_git_upload_pack(
     target: ResolvedGitTarget,
     auth: TransferAuth<'_>,
 ) -> CoreResponse {
-    const CONTENT_TYPE: &str = "application/x-git-upload-pack-result";
-
     if let Err(resp) = authorize_read(svc, req, &target, TransferSurface::Git, auth).await {
         return resp;
     }
@@ -362,12 +372,12 @@ pub(super) async fn handle_git_upload_pack(
 
     match git_transfer::execute_upload_pack(svc, &target.repo, &body).await {
         Ok(UploadPackOutcome::Passthrough(spec)) => {
-            git_stream_response(CONTENT_TYPE, CoreBody::git_pack_stream(spec))
+            git_stream_response(UPLOAD_PACK_RESULT_MIME, CoreBody::git_pack_stream(spec))
         }
         Ok(UploadPackOutcome::Offload(spec)) => {
-            git_stream_response(CONTENT_TYPE, CoreBody::compute_stream(*spec))
+            git_stream_response(UPLOAD_PACK_RESULT_MIME, CoreBody::compute_stream(*spec))
         }
-        Ok(UploadPackOutcome::Inline(bytes)) => git_bytes_response(CONTENT_TYPE, bytes),
+        Ok(UploadPackOutcome::Inline(bytes)) => git_bytes_response(UPLOAD_PACK_RESULT_MIME, bytes),
         Err(err) => CoreResponse::wire_error(&err),
     }
 }
@@ -411,10 +421,9 @@ pub(super) async fn handle_git_upload_archive(
     };
 
     match git_transfer::execute_upload_archive(svc, &target.repo, refspec, prefix, format).await {
-        Ok(UploadArchiveOutcome::Offload(spec)) => git_stream_response(
-            "application/x-git-upload-archive-result",
-            CoreBody::compute_stream(spec),
-        ),
+        Ok(UploadArchiveOutcome::Offload(spec)) => {
+            git_stream_response(UPLOAD_ARCHIVE_RESULT_MIME, CoreBody::compute_stream(spec))
+        }
         Ok(UploadArchiveOutcome::Local(archive)) => {
             format_git_upload_archive_response(&archive.bytes)
         }

@@ -8,7 +8,7 @@ use bytes::Bytes;
 use prusik_git::{
     GitError, PackObjectReader, extract_commit_row, parse_tag_target, parse_tree_entries,
 };
-use prusik_ports::{CommitRow, HostedRepo};
+use prusik_ports::{CommitRow, HostedRepo, UNVERIFIED_LFS_INITIAL_DELAY_SECS, lfs_repo_prefix};
 use prusik_protocol::lfs::{LFS_GC_GRACE_SECS, LFS_UNVERIFIED_GRACE_SECS, LfsOid, LfsSweepOutcome};
 use prusik_types::{ObjectKind, Oid, RepoDid, Sha256Digest, UnixSeconds, WireError};
 
@@ -18,10 +18,6 @@ use crate::http_types::CoreResult;
 
 const LFS_UNVERIFIED_SWEEP_DELETE_CAP: usize = 512;
 const LFS_SWEEP_TRUNCATED_RETRY_SECS: i64 = 60;
-
-/// Initial delay before sweeping abandoned unverified presigned LFS uploads
-/// (1 hour grace + 15 minute presign TTL = 4,500 seconds).
-pub const UNVERIFIED_LFS_INITIAL_DELAY_SECS: i64 = 3_600 + 900;
 
 /// Best-effort fold of `lfs_unverified_due_at` into `repo_maintenance_state`
 /// whenever presigned LFS upload URLs are minted, preserving any earlier
@@ -260,7 +256,7 @@ pub async fn sweep_unverified_lfs(
     svc: &KnotService,
     repo: &RepoDid,
 ) -> CoreResult<LfsSweepOutcome> {
-    let prefix = format!("lfs/{}/", repo.as_str());
+    let prefix = lfs_repo_prefix(repo);
     let first_page = svc.objects.list(&prefix, None, 500).await?;
     if first_page.objects.is_empty() && first_page.next_cursor.is_none() {
         return Ok(LfsSweepOutcome::default());

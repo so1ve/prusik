@@ -24,13 +24,14 @@ use std::sync::Arc;
 
 pub use config::{
     DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES, KnotConfig, KnotSettings, RuntimeProfile,
+    resolve_plc_directory_url,
 };
 pub use domain::maintenance::{
     MaintenanceTickOutcome, flush_repo_outbox, run_repo_maintenance_tick,
 };
 pub use http_types::{
     ComputeStreamSpec, CoreBody, CoreRequest, CoreResponse, CoreResult, GitPackStreamFraming,
-    GitPackStreamSpec, finalize_response,
+    GitPackStreamSpec, apply_git_no_cache_headers, finalize_response,
 };
 use prusik_atproto::IdentityCache;
 use prusik_git::PackObjectReader;

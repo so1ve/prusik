@@ -14,9 +14,10 @@ use prusik_core::transport::ssh_gateway::resolve_ssh_repo_access;
 use prusik_core::{CoreBody, CoreRequest, KnotService};
 use prusik_ports::{ByteStream, Clock, HttpClient, PortError, portable_async_trait};
 use prusik_protocol::ssh::{
-    SSH_REPO_ACCESS_TOKEN_TTL_SECS, SSH_TRANSFER_TOKEN_TTL_SECS, SshGatewayClaims,
-    SshRepoAccessResponse, sign_ssh_gateway_token,
+    SSH_REPO_ACCESS_ENDPOINT, SSH_REPO_ACCESS_TOKEN_TTL_SECS, SSH_TRANSFER_TOKEN_TTL_SECS,
+    SshGatewayClaims, SshRepoAccessQuery, SshRepoAccessResponse, sign_ssh_gateway_token,
 };
+use prusik_protocol::xrpc::encode_query_str;
 use prusik_types::AccountDid;
 use url::Url;
 
@@ -549,14 +550,11 @@ impl SshBackendOps for HttpSshBackend {
         seg1: &str,
         seg2: Option<&str>,
     ) -> Result<Option<SshRepoAccessResponse>, SshBackendError> {
-        let mut url = self.build_upstream_url("/_internal/ssh/repo-access");
-        {
-            let mut pairs = url.query_pairs_mut();
-            pairs.append_pair("seg1", seg1);
-            if let Some(seg2) = seg2 {
-                pairs.append_pair("seg2", seg2);
-            }
-        }
+        let query = encode_query_str(&SshRepoAccessQuery {
+            seg1: seg1.to_owned(),
+            seg2: seg2.map(str::to_owned),
+        });
+        let url = self.build_upstream_url(&format!("{SSH_REPO_ACCESS_ENDPOINT}?{query}"));
 
         let exp = self
             .clock

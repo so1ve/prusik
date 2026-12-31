@@ -4,19 +4,18 @@
 use std::ops::Range;
 use std::time::{Duration, UNIX_EPOCH};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use prusik_git::{FLUSH_PKT, MAX_SIDEBAND_DATA};
 use prusik_ports::ArchiveComputeRequest;
-pub use prusik_protocol::format_attachment_content_disposition;
+use prusik_protocol::format_attachment_content_disposition;
 use prusik_protocol::http_preconditions::{
     RangeError, etag_matches, if_match_fails, if_range_allows, parse_single_byte_range,
 };
 use prusik_protocol::lfs::{BATCH_MEDIA_TYPE, LfsError, LfsErrorBody};
+use prusik_protocol::xrpc::parse_query_str;
 use prusik_types::{ObjectFormat, RepoDid, WireError};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::Serialize;
 
 use crate::access::links::VerifiedLink;
 
@@ -26,6 +25,7 @@ pub const CORS_ALLOW_METHODS: &str = "GET, POST, OPTIONS";
 pub const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type";
 pub const CORS_MAX_AGE: &str = "86400";
 pub const GIT_WWW_AUTHENTICATE: &str = "Basic realm=\"knot\"";
+pub const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 
 /// Framework-agnostic inbound HTTP request passed into
 /// [`crate::KnotService::handle_http`].
@@ -66,12 +66,10 @@ impl CoreRequest {
 
     /// Decodes all `key=value` pairs from the URL query string.
     pub fn query_pairs(&self) -> Vec<(String, String)> {
-        let Some(raw) = self.query.as_deref() else {
-            return Vec::new();
-        };
-        url::form_urlencoded::parse(raw.as_bytes())
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect()
+        self.query
+            .as_deref()
+            .map(parse_query_str)
+            .unwrap_or_default()
     }
 
     /// Returns `true` if the URL query string contains at least one parameter
@@ -147,22 +145,20 @@ impl CoreRequest {
 /// [`CoreBody::ComputeStream`] so host runtimes can stream large-repo
 /// `git-upload-pack` and archive responses directly from compute workers
 /// without buffering inside WASM isolates.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComputeStreamSpec {
     UploadPack {
         repo_did: RepoDid,
         object_format: ObjectFormat,
         snapshot_key: String,
-        request_body_b64: String,
+        request_body: Bytes,
     },
     Archive(ArchiveComputeRequest),
 }
 
 /// Wire framing parameters used to stream a self-contained packfile directly
 /// from object storage to a Git Smart HTTP client.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "protocol", rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GitPackStreamFraming {
     V2Fetch { sideband_all: bool },
     V1 { sideband_64k: bool },
@@ -200,11 +196,6 @@ impl GitPackStreamFraming {
 /// [`CoreBody::GitPackStream`] when a full-clone `git-upload-pack` request can
 /// stream a single clean packfile from object storage without waking compute or
 /// staging a snapshot.
-///
-/// Serializes both typed `framing` and protocol-agnostic `prefix_b64`,
-/// `max_chunk_bytes`, and `trailer_b64` wire fields so thin host runtimes (such
-/// as Cloudflare Workers JS streams) never hardcode Git protocol preambles or
-/// chunk ceilings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitPackStreamSpec {
     pub key: String,
@@ -222,44 +213,6 @@ impl GitPackStreamSpec {
 
     pub fn trailer_bytes(&self) -> &'static [u8] {
         self.framing.trailer_bytes()
-    }
-}
-
-#[derive(Serialize)]
-struct GitPackStreamSpecWire<'a> {
-    key: &'a str,
-    framing: GitPackStreamFraming,
-    prefix_b64: String,
-    max_chunk_bytes: usize,
-    trailer_b64: String,
-}
-
-#[derive(Deserialize)]
-struct GitPackStreamSpecDe {
-    key: String,
-    framing: GitPackStreamFraming,
-}
-
-impl Serialize for GitPackStreamSpec {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        GitPackStreamSpecWire {
-            key: &self.key,
-            framing: self.framing,
-            prefix_b64: BASE64_STANDARD.encode(self.framing.prefix_bytes()),
-            max_chunk_bytes: self.framing.max_chunk_bytes(),
-            trailer_b64: BASE64_STANDARD.encode(self.framing.trailer_bytes()),
-        }
-        .serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for GitPackStreamSpec {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = GitPackStreamSpecDe::deserialize(deserializer)?;
-        Ok(Self {
-            key: raw.key,
-            framing: raw.framing,
-        })
     }
 }
 
@@ -544,20 +497,20 @@ pub struct ConditionalRangeSpec<'a> {
 }
 
 /// Builds a `412 Precondition Failed`, `304 Not Modified`, `206 Partial
-/// Content`, `416 Range Not Satisfiable`, or `200 OK` response from `req`
-/// headers and `spec`.
+/// Content`, `416 Range Not Satisfiable`, or `200 OK` response from `method`,
+/// `headers`, and `spec`.
 pub fn conditional_range_response(
-    req: &CoreRequest,
+    method: &Method,
+    headers: &HeaderMap,
     spec: ConditionalRangeSpec<'_>,
     make_body: impl FnOnce(Option<Range<u64>>) -> CoreBody,
 ) -> CoreResponse {
-    if let Some(resp) =
-        check_etag_preconditions(&req.headers, spec.etag, spec.cache_control, spec.link)
+    if let Some(resp) = check_etag_preconditions(headers, spec.etag, spec.cache_control, spec.link)
     {
         return resp;
     }
 
-    let is_head = req.method == Method::HEAD;
+    let is_head = *method == Method::HEAD;
     let last_modified = if spec.emit_last_modified {
         spec.last_modified_secs.map(|secs| {
             httpdate::fmt_http_date(UNIX_EPOCH + Duration::from_secs(secs.max(0) as u64))
@@ -594,8 +547,8 @@ pub fn conditional_range_response(
             resp
         };
 
-    if let Some(range_val) = req.header_str(&header::RANGE)
-        && if_range_allows(&req.headers, spec.etag, spec.last_modified_secs)
+    if let Some(range_val) = headers.get(&header::RANGE).and_then(|v| v.to_str().ok())
+        && if_range_allows(headers, spec.etag, spec.last_modified_secs)
     {
         match parse_single_byte_range(range_val, spec.total_size) {
             Ok(Some(range)) => {

@@ -13,6 +13,7 @@ use prusik_core::store::firehose::{
     FirehoseReplayOutcome, parse_firehose_cursor, subscribe_replay_frames,
 };
 use prusik_ports::{FirehoseFrame, FirehoseReplay};
+use prusik_protocol::xrpc::SUBSCRIBE_REPOS_WS_REQUIRED_MSG;
 use prusik_types::WireError;
 use tokio::sync::broadcast;
 use tokio::time::{Interval, MissedTickBehavior};
@@ -20,12 +21,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::firehose::SqliteFirehoseHub;
 use super::server::{AxumAppState, NativeKnot};
-use crate::http_util::finalized_wire_error_response;
+use crate::http_util::{finalized_wire_error_response, send_close_bounded, send_ws_bounded};
 
 const WS_REPLAY_BATCH_SIZE: u32 = 1000;
 const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
-const WS_SEND_TIMEOUT: Duration = Duration::from_secs(15);
-const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 const WS_CLOSE_POLICY_VIOLATION: u16 = 1008;
 const WS_CLOSE_GOING_AWAY: u16 = 1001;
 const WS_CLOSE_TRY_AGAIN_LATER: u16 = 1013;
@@ -52,9 +51,7 @@ pub async fn handle_subscribe_repos(
 
     let Ok(ws) = ws else {
         return finalized_wire_error_response(
-            &WireError::invalid_request(
-                "com.atproto.sync.subscribeRepos requires a WebSocket upgrade",
-            ),
+            &WireError::invalid_request(SUBSCRIBE_REPOS_WS_REQUIRED_MSG),
             had_auth,
         );
     };
@@ -81,22 +78,16 @@ pub async fn handle_subscribe_repos(
 }
 
 async fn send_ws(socket: &mut WebSocket, msg: Message, shutdown: &CancellationToken) -> bool {
-    tokio::select! {
-        biased;
-        () = shutdown.cancelled() => false,
-        res = tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(msg)) => {
-            matches!(res, Ok(Ok(())))
-        }
-    }
+    send_ws_bounded(socket, msg, shutdown).await
 }
 
 async fn send_close(socket: &mut WebSocket, code: u16, reason: impl Into<Utf8Bytes>) {
-    let _ = tokio::time::timeout(
-        WS_CLOSE_TIMEOUT,
-        socket.send(Message::Close(Some(CloseFrame {
+    send_close_bounded(
+        socket,
+        Message::Close(Some(CloseFrame {
             code,
             reason: reason.into(),
-        }))),
+        })),
     )
     .await;
 }

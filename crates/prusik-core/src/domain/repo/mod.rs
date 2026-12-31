@@ -12,7 +12,7 @@ use prusik_atproto::repo::account_frame;
 use prusik_atproto::{KeyCodec, multikey_secp256k1, prepare_repo_did, submit_plc_operation};
 use prusik_ports::{
     HostedRepo, KeyReservation, PortError, RecordWrite, RefUpdate, ReflogContext, ReflogSource,
-    RemoteSyncAuth, RepoPatch, SwapCondition,
+    RemoteSyncAuth, RepoPatch, SwapCondition, repo_object_prefixes,
 };
 use prusik_protocol::xrpc::types::{EmptyObject, GetRecordParams};
 use prusik_protocol::xrpc::{
@@ -34,9 +34,9 @@ use crate::access::policy;
 use crate::domain::{compute, spindle};
 use crate::http_types::CoreResult;
 use crate::social::{
-    IndexerAllowRecord, IndexerBlocksRecord, ManifestMeta, ManifestRecord, ManifestSource,
-    RefsRecord, git_refs_collection, indexer_allow_collection, indexer_blocks_collection,
-    manifest_collection,
+    GIT_REFS_COLLECTION, IndexerAllowRecord, IndexerBlocksRecord, ManifestMeta, ManifestRecord,
+    ManifestSource, RefsRecord, SELF_RKEY, git_refs_collection, indexer_allow_collection,
+    indexer_blocks_collection, manifest_collection,
 };
 use crate::store::commit::{self, CommitOptions, RefsPushCommit};
 use crate::store::publish;
@@ -491,14 +491,7 @@ pub async fn delete_repo(
     // Best-effort cleanup of stored packs, ATProto blobs, LFS objects, and
     // temporary staging artifacts after metadata and registry removal so a
     // transient object-store error never leaves a hollow live repository.
-    for prefix in [
-        format!("packs/{}/", hosted.did),
-        format!("bundles/{}/", hosted.did),
-        format!("blobs/{}/", hosted.did),
-        format!("lfs/{}/", hosted.did),
-        format!("staging/snapshots/{}/", hosted.did),
-        format!("staging/indexes/{}/", hosted.did),
-    ] {
+    for prefix in repo_object_prefixes(&hosted.did) {
         if let Err(err) = delete_object_prefix(svc, &prefix).await {
             tracing::warn!(
                 repo = %hosted.did,
@@ -677,7 +670,7 @@ pub async fn set_default_branch(
     svc.registry.update_repo(&hosted.did, patch).await?;
 
     Ok(SetDefaultBranchOut {
-        uri: format!("at://{}/org.tangled.git.refs/self", hosted.did),
+        uri: format!("at://{}/{GIT_REFS_COLLECTION}/{SELF_RKEY}", hosted.did),
         cid: committed.refs_cid.to_string(),
     })
 }

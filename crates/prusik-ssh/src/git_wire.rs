@@ -6,10 +6,12 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::StreamExt;
-use http::{HeaderName, StatusCode, header};
+use http::{StatusCode, header};
 use prusik_git::{
-    DELIM_PKT, FLUSH_PKT, GitError, MAX_PKT_DATA, MAX_PKT_LEN, PackFeedStatus, PackStreamFramer,
-    PktLine, RESPONSE_END_PKT, parse_hex_len, parse_pkt_lines, push_hex_len,
+    DELIM_PKT, FLUSH_PKT, GIT_PROTOCOL_HEADER, GIT_PROTOCOL_V2, GitError, MAX_PKT_DATA,
+    MAX_PKT_LEN, PackFeedStatus, PackStreamFramer, PktLine, RECEIVE_PACK_REQUEST_MIME,
+    RESPONSE_END_PKT, UPLOAD_ARCHIVE_REQUEST_MIME, UPLOAD_PACK_REQUEST_MIME, parse_hex_len,
+    parse_pkt_lines, push_hex_len,
 };
 use prusik_ports::{ByteStream, PortError};
 use prusik_types::{AccountDid, ObjectFormat, PackLimits};
@@ -294,7 +296,7 @@ async fn fetch_service_advertisement(
     let mut req =
         BackendHttpRequest::get(target.http_path(&format!("info/refs?service={service}")));
     if protocol_v2 {
-        req = req.with_static_header(HeaderName::from_static("git-protocol"), "version=2");
+        req = req.with_static_header(GIT_PROTOCOL_HEADER, GIT_PROTOCOL_V2);
     }
     let resp = backend.git_http_request(actor, req).await?;
     if !resp.status.is_success() {
@@ -431,11 +433,8 @@ where
 
         let req =
             BackendHttpRequest::post(&post_path, BackendHttpBody::Bytes(Bytes::from(cmd_buf)))
-                .with_static_header(
-                    header::CONTENT_TYPE,
-                    "application/x-git-upload-pack-request",
-                )
-                .with_static_header(HeaderName::from_static("git-protocol"), "version=2");
+                .with_static_header(header::CONTENT_TYPE, UPLOAD_PACK_REQUEST_MIME)
+                .with_static_header(GIT_PROTOCOL_HEADER, GIT_PROTOCOL_V2);
         let resp = backend.git_http_request(actor, req).await?;
         if !resp.status.is_success() {
             return Err(map_http_status_error(resp.status, false));
@@ -634,10 +633,7 @@ where
         }
 
         let req = BackendHttpRequest::post(&post_path, BackendHttpBody::Bytes(Bytes::from(body)))
-            .with_static_header(
-                header::CONTENT_TYPE,
-                "application/x-git-upload-pack-request",
-            );
+            .with_static_header(header::CONTENT_TYPE, UPLOAD_PACK_REQUEST_MIME);
         let resp = backend.git_http_request(actor, req).await?;
         if !resp.status.is_success() {
             return Err(map_http_status_error(resp.status, false));
@@ -807,10 +803,7 @@ async fn post_streaming_receive_pack<R: AsyncRead + Unpin>(
     }));
 
     let req = BackendHttpRequest::post(post_path, BackendHttpBody::Stream(body_stream))
-        .with_static_header(
-            header::CONTENT_TYPE,
-            "application/x-git-receive-pack-request",
-        );
+        .with_static_header(header::CONTENT_TYPE, RECEIVE_PACK_REQUEST_MIME);
 
     let backend_cloned = Arc::clone(backend);
     let actor_owned = actor.cloned();
@@ -896,10 +889,7 @@ where
         // Pure delete push: no trailing packfile; send immediately.
         let req =
             BackendHttpRequest::post(post_path, BackendHttpBody::Bytes(Bytes::from(header.bytes)))
-                .with_static_header(
-                    header::CONTENT_TYPE,
-                    "application/x-git-receive-pack-request",
-                );
+                .with_static_header(header::CONTENT_TYPE, RECEIVE_PACK_REQUEST_MIME);
         backend.git_http_request(actor, req).await?
     };
 
@@ -936,10 +926,7 @@ where
         target.http_path("git-upload-archive"),
         BackendHttpBody::Bytes(Bytes::from(req_bytes)),
     )
-    .with_static_header(
-        header::CONTENT_TYPE,
-        "application/x-git-upload-archive-request",
-    );
+    .with_static_header(header::CONTENT_TYPE, UPLOAD_ARCHIVE_REQUEST_MIME);
     let resp = backend.git_http_request(actor, req).await?;
     if !resp.status.is_success() {
         return Err(map_http_status_error(resp.status, false));
@@ -954,20 +941,14 @@ pub async fn write_raw_pkt_data<W: AsyncWrite + Unpin>(
     writer: &mut W,
     payload: &[u8],
 ) -> Result<(), WireBridgeError> {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     if payload.len() > MAX_PKT_DATA {
         return Err(WireBridgeError::Protocol(format!(
             "pkt-line payload {} exceeds {MAX_PKT_DATA}",
             payload.len()
         )));
     }
-    let len = payload.len() + 4;
-    let header = [
-        HEX[(len >> 12) & 0xf],
-        HEX[(len >> 8) & 0xf],
-        HEX[(len >> 4) & 0xf],
-        HEX[len & 0xf],
-    ];
+    let mut header = Vec::with_capacity(4);
+    push_hex_len(&mut header, payload.len() + 4);
     writer.write_all(&header).await?;
     writer.write_all(payload).await?;
 

@@ -237,16 +237,8 @@ pub fn build_config(cli: &ServeArgs) -> Result<KnotConfig, String> {
             max_owner_bytes: cli.quota_owner_bytes,
         },
         compaction_policy: cli.compaction.compaction_policy(),
-        admin_secret: cli
-            .admin_secret
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
-        ssh_gateway_secret: cli
-            .ssh_gateway_secret
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
+        admin_secret: cli.admin_secret.clone(),
+        ssh_gateway_secret: cli.ssh_gateway_secret.clone(),
         ..KnotSettings::default()
     };
 

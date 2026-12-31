@@ -3897,19 +3897,16 @@ fn large_repo_upload_pack_and_archive_return_compute_stream_and_execute_stateles
             repo_did: up_repo,
             object_format: up_fmt,
             snapshot_key: up_snap,
-            request_body_b64,
+            request_body,
         } = *up_spec
         else {
             panic!("expected UploadPack spec, got {up_spec:?}");
         };
         assert_eq!(up_repo, big_did);
         assert_eq!(up_fmt, ObjectFormat::Sha1);
-        let decoded_req = base64::engine::general_purpose::STANDARD
-            .decode(&request_body_b64)
-            .unwrap();
-        assert_eq!(decoded_req, fetch_body);
+        assert_eq!(request_body.as_ref(), fetch_body.as_slice());
         let wire_reply =
-            compute::execute_upload_pack(&stateless_ctx, up_repo, up_fmt, &up_snap, &decoded_req)
+            compute::execute_upload_pack(&stateless_ctx, up_repo, up_fmt, &up_snap, &request_body)
                 .await
                 .unwrap();
         assert!(wire_reply.windows(4).any(|w| w == b"PACK"));

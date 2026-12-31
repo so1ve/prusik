@@ -8,22 +8,33 @@ mod spaces;
 mod sync;
 
 pub use git::format_xrpc_archive_response;
-use http::{HeaderValue, Method, StatusCode, header};
+use http::Method;
 use prusik_atproto::VerifiedServiceJwt;
 use prusik_ports::HostedRepo;
-use prusik_protocol::xrpc::{
-    DescribeKnot, DescribeServer, EndpointSpec, ResolveHandle, XrpcEndpoint, XrpcMethod,
-    lookup_inbound,
-};
+use prusik_protocol::xrpc::{EndpointFamily, EndpointSpec, lookup_inbound};
 use prusik_types::{RepoDid, Visibility, WireError};
 
 use crate::KnotService;
 use crate::access::links::VerifiedLink;
 use crate::access::{jwt, policy};
-use crate::domain::identity;
 use crate::http_types::{
-    CoreBody, CoreRequest, CoreResponse, CoreResult, apply_link_token_security_headers,
+    CoreRequest, CoreResponse, CoreResult, IMMUTABLE_CACHE_CONTROL,
+    apply_link_token_security_headers,
 };
+
+pub(super) const PUBLIC_MUTABLE_CACHE_CONTROL: &str =
+    "public, max-age=15, stale-while-revalidate=60";
+
+pub(super) const fn json_read_cache_control(
+    visibility: Visibility,
+    immutable: bool,
+) -> &'static str {
+    match (visibility, immutable) {
+        (Visibility::Public, true) => IMMUTABLE_CACHE_CONTROL,
+        (Visibility::Public, false) => PUBLIC_MUTABLE_CACHE_CONTROL,
+        (Visibility::Private, _) => "private, no-store",
+    }
+}
 
 pub(super) const fn git_read_cache_control(visibility: Visibility) -> &'static str {
     match visibility {
@@ -59,47 +70,18 @@ pub(super) async fn auth_and_load_repo(
     Ok((auth, hosted))
 }
 
-fn strip_body_for_head(resp: &mut CoreResponse) {
-    match &resp.body {
-        CoreBody::Bytes(bytes) => {
-            if !resp.headers.contains_key(header::CONTENT_LENGTH)
-                && (!bytes.is_empty() || resp.status == StatusCode::OK)
-            {
-                resp.headers
-                    .insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
-            }
-            resp.body = CoreBody::empty();
-        }
-        CoreBody::ObjectRange { .. } | CoreBody::GitPackStream(_) => {
-            resp.body = CoreBody::empty();
-        }
-        CoreBody::ComputeStream(_) => {}
-    }
-}
-
-/// Top-level HTTP entrypoint for `/xrpc/*` routes (handling CORS preflight,
-/// `GET`/`HEAD /xrpc/_health`, and all 56 canonical inbound XRPC endpoints).
+/// Top-level HTTP entrypoint for `/xrpc/*` routes (handling CORS preflight and
+/// all canonical inbound XRPC endpoints).
 pub async fn handle_xrpc_http(svc: &KnotService, req: &CoreRequest, nsid: &str) -> CoreResponse {
     if req.method == Method::OPTIONS {
         return CoreResponse::cors_preflight();
     }
-    let mut resp = if (req.method == Method::GET || req.method == Method::HEAD) && nsid == "_health"
-    {
-        match identity::health(svc).await {
-            Ok(out) => CoreResponse::ok_json(&out),
-            Err(msg) => CoreResponse::text(StatusCode::SERVICE_UNAVAILABLE, msg),
-        }
-    } else {
-        dispatch_xrpc(svc, req, nsid)
-            .await
-            .unwrap_or_else(|err| CoreResponse::wire_error(&err))
-    };
+    let mut resp = dispatch_xrpc(svc, req, nsid)
+        .await
+        .unwrap_or_else(|err| CoreResponse::wire_error(&err));
 
     if req.has_query_param("token") {
         resp = apply_link_token_security_headers(resp);
-    }
-    if req.method == Method::HEAD {
-        strip_body_for_head(&mut resp);
     }
 
     resp
@@ -116,21 +98,12 @@ async fn dispatch_xrpc(
 
     let mut verified_link: Option<VerifiedLink> = None;
 
-    let resp = if spec.nsid.starts_with("com.atproto.sync.") {
-        sync::dispatch(svc, req, spec, &mut verified_link).await?
-    } else if spec.nsid.starts_with("org.tangled.git.") && spec.method == XrpcMethod::Get {
-        git::dispatch(svc, req, spec, &mut verified_link).await?
-    } else if spec.nsid.starts_with("org.tangled.space.") {
-        spaces::dispatch(svc, req, spec, &mut verified_link).await?
-    } else if spec.nsid.starts_with("org.tangled.temp.server.")
-        || matches!(
-            spec.nsid,
-            DescribeKnot::NSID | DescribeServer::NSID | ResolveHandle::NSID
-        )
-    {
-        server::dispatch(svc, req, spec).await?
-    } else {
-        repo::dispatch(svc, req, spec, &mut verified_link).await?
+    let resp = match spec.family {
+        EndpointFamily::Sync => sync::dispatch(svc, req, spec, &mut verified_link).await?,
+        EndpointFamily::GitRead => git::dispatch(svc, req, spec, &mut verified_link).await?,
+        EndpointFamily::Spaces => spaces::dispatch(svc, req, spec, &mut verified_link).await?,
+        EndpointFamily::Server => server::dispatch(svc, req, spec).await?,
+        EndpointFamily::Repo => repo::dispatch(svc, req, spec, &mut verified_link).await?,
     };
 
     Ok(resp.with_verified_link(verified_link.as_ref()))

@@ -306,7 +306,7 @@ async fn core_response_to_axum_streams_full_and_ranged_object_bodies() {
         None,
         None,
     );
-    let axum_full = core_response_to_axum(full_resp, &objects, false, &Method::GET).await;
+    let axum_full = core_response_to_axum(full_resp, &objects, false).await;
     assert_eq!(axum_full.status(), StatusCode::OK);
     let full_bytes = axum::body::to_bytes(axum_full.into_body(), 1024)
         .await
@@ -320,56 +320,12 @@ async fn core_response_to_axum_streams_full_and_ranged_object_bodies() {
         Some(4),
         Some(6),
     );
-    let axum_range = core_response_to_axum(range_resp, &objects, false, &Method::GET).await;
+    let axum_range = core_response_to_axum(range_resp, &objects, false).await;
     assert_eq!(axum_range.status(), StatusCode::PARTIAL_CONTENT);
     let range_bytes = axum::body::to_bytes(axum_range.into_body(), 1024)
         .await
         .unwrap();
     assert_eq!(range_bytes.as_ref(), b"456789");
-
-    // HEAD on ObjectRange preserves Content-Length + headers with empty body
-    // without streaming bytes from object storage.
-    let mut head_obj_resp = object_range_response(
-        StatusCode::OK,
-        "image/png",
-        "blobs/did:plc:r1/not-even-fetched",
-        None,
-        None,
-    )
-    .with_header(header::ETAG, "\"abcd\"")
-    .with_static_header(header::CACHE_CONTROL, "no-cache");
-    head_obj_resp
-        .headers
-        .insert(header::CONTENT_LENGTH, http::HeaderValue::from(16u64));
-    let axum_head = core_response_to_axum(head_obj_resp, &objects, false, &Method::HEAD).await;
-    assert_eq!(axum_head.status(), StatusCode::OK);
-    assert_eq!(
-        axum_head
-            .headers()
-            .get(header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok()),
-        Some("16")
-    );
-    assert_eq!(
-        axum_head
-            .headers()
-            .get(header::ETAG)
-            .and_then(|v| v.to_str().ok()),
-        Some("\"abcd\"")
-    );
-    assert_eq!(
-        axum_head
-            .headers()
-            .get(header::CACHE_CONTROL)
-            .and_then(|v| v.to_str().ok()),
-        Some("no-cache")
-    );
-    assert!(
-        axum::body::to_bytes(axum_head.into_body(), 1024)
-            .await
-            .unwrap()
-            .is_empty()
-    );
 
     let missing_resp = object_range_response(
         StatusCode::OK,
@@ -378,7 +334,7 @@ async fn core_response_to_axum_streams_full_and_ranged_object_bodies() {
         None,
         None,
     );
-    let axum_missing = core_response_to_axum(missing_resp, &objects, true, &Method::GET).await;
+    let axum_missing = core_response_to_axum(missing_resp, &objects, true).await;
     assert_eq!(axum_missing.status(), StatusCode::NOT_FOUND);
     assert_eq!(
         axum_missing
@@ -995,7 +951,6 @@ async fn core_response_to_axum_rejects_unexpected_compute_stream() {
         },
         &objects,
         true,
-        &Method::GET,
     )
     .await;
     assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
@@ -1008,7 +963,7 @@ async fn core_response_to_axum_rejects_unexpected_compute_stream() {
 }
 
 #[tokio::test]
-async fn core_response_to_axum_streams_git_pack_stream_handles_head_and_missing_object() {
+async fn core_response_to_axum_streams_git_pack_stream_and_handles_missing_object() {
     use prusik_core::{GitPackStreamFraming, GitPackStreamSpec};
     use prusik_git::{PktLine, SidebandChannel, parse_pkt_lines, parse_sideband};
 
@@ -1033,7 +988,6 @@ async fn core_response_to_axum_streams_git_pack_stream_handles_head_and_missing_
         },
         &objects,
         false,
-        &Method::POST,
     )
     .await;
     assert_eq!(v1_resp.status(), StatusCode::OK);
@@ -1057,30 +1011,6 @@ async fn core_response_to_axum_streams_git_pack_stream_handles_head_and_missing_
     }
     assert_eq!(reassembled, sample_pack.as_ref());
 
-    let head_resp = core_response_to_axum(
-        CoreResponse {
-            status: StatusCode::OK,
-            headers: http::HeaderMap::new(),
-            body: CoreBody::git_pack_stream(GitPackStreamSpec {
-                key: "packs/did:plc:axumstream01/nonexistent.pack".to_owned(),
-                framing: GitPackStreamFraming::V2Fetch {
-                    sideband_all: false,
-                },
-            }),
-        },
-        &objects,
-        false,
-        &Method::HEAD,
-    )
-    .await;
-    assert_eq!(head_resp.status(), StatusCode::OK);
-    assert!(
-        axum::body::to_bytes(head_resp.into_body(), 1024)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-
     let missing_resp = core_response_to_axum(
         CoreResponse {
             status: StatusCode::OK,
@@ -1092,7 +1022,6 @@ async fn core_response_to_axum_streams_git_pack_stream_handles_head_and_missing_
         },
         &objects,
         true,
-        &Method::POST,
     )
     .await;
     assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);

@@ -6,10 +6,11 @@ mod git;
 mod lfs;
 
 pub use git::{
-    StreamingReceivePackPlan, commit_streaming_receive_pack, format_git_upload_archive_response,
-    frame_git_pack_stream, prepare_streaming_receive_pack,
+    MAX_UPLOAD_PACK_REQUEST_BYTES, StreamingReceivePackPlan, commit_streaming_receive_pack,
+    format_git_upload_archive_response, frame_git_pack_stream, prepare_streaming_receive_pack,
 };
 use http::{Method, StatusCode};
+pub use prusik_git::{RECEIVE_PACK_REQUEST_MIME, UPLOAD_PACK_REQUEST_MIME};
 use prusik_protocol::lfs::{BATCH_MEDIA_TYPE, BatchRequest, LfsError, LfsErrorBody};
 use prusik_types::{AccountDid, WireError};
 
@@ -229,26 +230,6 @@ pub(super) fn parse_git_lfs_route(path: &str) -> CoreResult<Option<ParsedTransfe
     }
 
     Ok(None)
-}
-
-/// Returns `true` when `(method, path)` targets a large-payload Git Smart HTTP
-/// or Git LFS upload route (`git-receive-pack`, `git-upload-pack`, or LFS
-/// object `PUT`).
-pub(crate) fn is_large_body_transfer_route(method: &Method, path: &str) -> bool {
-    if !matches!(*method, Method::POST | Method::PUT) {
-        return false;
-    }
-    match parse_git_lfs_route(path) {
-        Ok(Some(ParsedTransferRoute {
-            kind: TransferRouteKind::ReceivePack | TransferRouteKind::UploadPack,
-            ..
-        })) => *method == Method::POST,
-        Ok(Some(ParsedTransferRoute {
-            kind: TransferRouteKind::LfsObject { .. },
-            ..
-        })) => *method == Method::PUT,
-        _ => false,
-    }
 }
 
 /// Validates request syntax before repository lookup so malformed `?service=`

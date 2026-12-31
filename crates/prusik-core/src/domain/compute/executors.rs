@@ -36,7 +36,7 @@ use super::{
     load_snapshot_reader, repo_exceeds_local_pack_budget, stage_git_snapshot,
 };
 use crate::KnotService;
-use crate::http_types::{ComputeStreamSpec, CoreResult};
+use crate::http_types::{ComputeStreamSpec, CoreResult, IMMUTABLE_CACHE_CONTROL};
 
 const MAX_TAG_PEEL_DEPTH: usize = 16;
 
@@ -95,9 +95,7 @@ pub async fn run_compact_pass(
                                 bundle_bytes,
                                 PutOptions {
                                     content_type: Some("application/x-git-bundle".to_owned()),
-                                    cache_control: Some(
-                                        "public, max-age=31536000, immutable".to_owned(),
-                                    ),
+                                    cache_control: Some(IMMUTABLE_CACHE_CONTROL.to_owned()),
                                     if_not_exists: false,
                                 },
                             )

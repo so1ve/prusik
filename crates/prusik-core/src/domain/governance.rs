@@ -13,7 +13,7 @@ use prusik_protocol::xrpc::types::{
 };
 use prusik_protocol::xrpc::{
     CreateRecord, DeleteRecord, KNOT_BLOCK_COLLECTION, KNOT_MEMBER_COLLECTION, NotFoundStyle,
-    XrpcEndpoint, is_git_linkable, is_xrpc_linkable,
+    NotifyEvent, XrpcEndpoint,
 };
 use prusik_types::{
     AccountDid, Nsid, RecordBody, RecordRkey, RepoDid, RepoRkey, ServiceDid, WireError,
@@ -48,7 +48,7 @@ const SPINDLE_REPO_PUSH_METHODS: &[&str] = &[
     "org.tangled.ci.approvePipeline",
     "org.tangled.ci.cancelPipeline",
     "org.tangled.ci.retryPipeline",
-    "org.tangled.event.notifyEvent",
+    NotifyEvent::NSID,
     "org.tangled.secret.addSecret",
     "org.tangled.secret.listSecrets",
     "org.tangled.secret.removeSecret",
@@ -122,14 +122,6 @@ pub struct MintLinkInput {
     pub download: Option<String>,
 }
 
-/// Response payload for `org.tangled.repo.mintLink`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MintLinkOut {
-    pub url: String,
-    pub expires_at: String,
-}
-
 #[derive(Serialize)]
 struct MintTokenAct<'a> {
     sub: &'a str,
@@ -186,19 +178,6 @@ pub fn parse_did_service(raw: &str) -> CoreResult<(ServiceDid, Option<String>)> 
             Ok((did, Some(fragment.to_owned())))
         }
         None => Ok((ServiceDid::new(raw)?, None)),
-    }
-}
-
-/// Validates whether `method` is eligible for `org.tangled.repo.mintLink`
-/// (either a Git read link or a linkable XRPC read method) before caller
-/// authentication.
-pub fn validate_mint_link_method(method: &str) -> CoreResult<()> {
-    if is_git_linkable(method) || is_xrpc_linkable(method) {
-        Ok(())
-    } else {
-        Err(WireError::invalid_request(format!(
-            "{method} isn't a method a link can open"
-        )))
     }
 }
 
@@ -560,20 +539,15 @@ pub async fn mint_link(
     repo: &HostedRepo,
     actor: &AccountDid,
     input: MintLinkInput,
-) -> CoreResult<MintLinkOut> {
+) -> CoreResult<links::MintedLink> {
     policy::require_xrpc_member_read(svc, repo, Some(actor), NotFoundStyle::Repo404).await?;
 
-    let minted = links::mint_read_link(
+    links::mint_read_link(
         svc,
         &repo.did,
         actor,
         &input.method,
         input.params,
         input.download.as_deref(),
-    )?;
-
-    Ok(MintLinkOut {
-        url: minted.url,
-        expires_at: minted.expires_at,
-    })
+    )
 }

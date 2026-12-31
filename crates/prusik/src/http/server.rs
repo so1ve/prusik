@@ -13,7 +13,7 @@ use axum::routing::get;
 use axum::{Router, middleware};
 use http::{Method, StatusCode, header};
 use prusik_atproto::K256Signer;
-use prusik_core::transport::is_large_body_route;
+use prusik_core::transport::classify_http_route;
 use prusik_core::{
     CoreBody, CoreRequest, CoreResponse, CoreResult, KnotConfig, KnotPorts, KnotService,
 };
@@ -21,6 +21,7 @@ use prusik_ports::{
     Entropy, FirehoseHub, FirehoseReplay, HttpClient, ObjectStore, RegistryStore, RepoMetaStore,
     Signer,
 };
+use prusik_protocol::xrpc::SUBSCRIBE_REPOS_PATH;
 use prusik_types::WireError;
 use tokio::sync::Semaphore;
 use tokio::time::MissedTickBehavior;
@@ -229,7 +230,7 @@ fn router_inner(knot: Arc<NativeKnot>, shutdown: CancellationToken) -> Router {
 
     Router::new()
         .route(
-            "/xrpc/com.atproto.sync.subscribeRepos",
+            SUBSCRIBE_REPOS_PATH,
             get(handle_subscribe_repos)
                 .connect(handle_subscribe_repos)
                 .fallback(handle_http_fallback),
@@ -347,87 +348,59 @@ async fn core_response_to_axum(
     resp: CoreResponse,
     objects: &(impl ObjectStore + ?Sized),
     had_auth: bool,
-    method: &Method,
 ) -> Response {
     let CoreResponse {
         status,
-        mut headers,
+        headers,
         body,
     } = resp;
-    let is_head = *method == Method::HEAD;
     let axum_body = match body {
-        CoreBody::Bytes(bytes) => {
-            if is_head {
-                if !headers.contains_key(header::CONTENT_LENGTH)
-                    && (!bytes.is_empty() || status == StatusCode::OK)
-                {
-                    headers.insert(header::CONTENT_LENGTH, http::HeaderValue::from(bytes.len()));
-                }
-                Body::empty()
-            } else {
-                Body::from(bytes)
-            }
-        }
+        CoreBody::Bytes(bytes) => Body::from(bytes),
         CoreBody::ObjectRange {
             key,
             offset,
             length,
         } => {
-            if is_head {
-                if !headers.contains_key(header::CONTENT_LENGTH)
-                    && let Some(len) = length
-                {
-                    headers.insert(header::CONTENT_LENGTH, http::HeaderValue::from(len));
-                }
-                Body::empty()
-            } else {
-                let start = offset.unwrap_or(0);
-                let end_exclusive = match length {
-                    Some(len) => match start.checked_add(len) {
-                        Some(end) => Some(end),
-                        None => {
-                            return finalized_wire_error_response(
-                                &WireError::invalid_request("byte range overflow"),
-                                had_auth,
-                            );
-                        }
-                    },
-                    None => None,
-                };
-                match objects.get_range_stream(&key, start, end_exclusive).await {
-                    Ok(Some(stream)) => Body::from_stream(stream),
-                    Ok(None) => {
+            let start = offset.unwrap_or(0);
+            let end_exclusive = match length {
+                Some(len) => match start.checked_add(len) {
+                    Some(end) => Some(end),
+                    None => {
                         return finalized_wire_error_response(
-                            &WireError::not_found(format!("object {key} not found")),
+                            &WireError::invalid_request("byte range overflow"),
                             had_auth,
                         );
                     }
-                    Err(err) => {
-                        return finalized_wire_error_response(&WireError::from(err), had_auth);
-                    }
+                },
+                None => None,
+            };
+            match objects.get_range_stream(&key, start, end_exclusive).await {
+                Ok(Some(stream)) => Body::from_stream(stream),
+                Ok(None) => {
+                    return finalized_wire_error_response(
+                        &WireError::not_found(format!("object {key} not found")),
+                        had_auth,
+                    );
+                }
+                Err(err) => {
+                    return finalized_wire_error_response(&WireError::from(err), had_auth);
                 }
             }
         }
-        CoreBody::GitPackStream(spec) => {
-            if is_head {
-                Body::empty()
-            } else {
-                match objects.get_range_stream(&spec.key, 0, None).await {
-                    Ok(Some(stream)) => {
-                        Body::from_stream(prusik_core::frame_git_pack_stream(stream, spec.framing))
-                    }
-                    Ok(None) => {
-                        return finalized_wire_error_response(
-                            &WireError::not_found(format!("object {} not found", spec.key)),
-                            had_auth,
-                        );
-                    }
-                    Err(err) => {
-                        return finalized_wire_error_response(&WireError::from(err), had_auth);
-                    }
-                }
+        CoreBody::GitPackStream(spec) => match objects.get_range_stream(&spec.key, 0, None).await {
+            Ok(Some(stream)) => {
+                Body::from_stream(prusik_core::frame_git_pack_stream(stream, spec.framing))
             }
-        }
+            Ok(None) => {
+                return finalized_wire_error_response(
+                    &WireError::not_found(format!("object {} not found", spec.key)),
+                    had_auth,
+                );
+            }
+            Err(err) => {
+                return finalized_wire_error_response(&WireError::from(err), had_auth);
+            }
+        },
         CoreBody::ComputeStream(_) => {
             return finalized_wire_error_response(
                 &WireError::internal("unexpected compute stream response in native knot server"),
@@ -447,7 +420,7 @@ async fn core_response_to_axum(
 }
 
 fn body_limit_for_request(method: &Method, path: &str, max_body_bytes: usize) -> usize {
-    if is_large_body_route(method, path) {
+    if classify_http_route(method, path).is_large_body {
         max_body_bytes
     } else {
         max_body_bytes.min(DEFAULT_XRPC_MAX_BODY_BYTES)
@@ -479,9 +452,8 @@ async fn handle_http_fallback(State(state): State<AxumAppState>, req: Request) -
         }
     };
 
-    let method = parts.method;
     let core_req = CoreRequest {
-        method: method.clone(),
+        method: parts.method,
         path: parts.uri.path().to_owned(),
         query: parts.uri.query().map(str::to_owned),
         headers: parts.headers,
@@ -489,7 +461,7 @@ async fn handle_http_fallback(State(state): State<AxumAppState>, req: Request) -
     };
     let core_resp = knot.service.handle_http(core_req).await;
 
-    core_response_to_axum(core_resp, knot.service.objects.as_ref(), had_auth, &method).await
+    core_response_to_axum(core_resp, knot.service.objects.as_ref(), had_auth).await
 }
 
 #[cfg(test)]

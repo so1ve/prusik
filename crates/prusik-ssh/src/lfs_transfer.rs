@@ -14,6 +14,7 @@ use prusik_ports::{ByteStream, PortError};
 use prusik_protocol::lfs::{
     BATCH_MEDIA_TYPE, BatchAction, BatchObject, BatchOperation, BatchRef, BatchRequest,
     BatchResponse, BatchResponseObject, DEFAULT_MAX_OBJECT_BYTES, HASH_ALGO_SHA256, HashAlgo,
+    LFS_BATCH_ROUTE_SUFFIX, LFS_OBJECTS_ROUTE_PREFIX, LFS_VERIFY_ROUTE_SUFFIX, LfsErrorBody,
     LfsOid, LfsVerifyRequest, MAX_BATCH_OBJECTS, TransferAdapter,
 };
 use prusik_types::{AccountDid, RefName, lowercase_hex};
@@ -157,7 +158,7 @@ pub async fn post_lfs_batch(
     let payload =
         serde_json::to_vec(&batch_req).map_err(|err| WireBridgeError::Protocol(err.to_string()))?;
     let req = BackendHttpRequest::post(
-        target.http_path("info/lfs/objects/batch"),
+        target.http_path(LFS_BATCH_ROUTE_SUFFIX),
         BackendHttpBody::Bytes(Bytes::from(payload)),
     )
     .with_static_header(header::CONTENT_TYPE, BATCH_MEDIA_TYPE)
@@ -444,7 +445,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
     async fn head_lfs_object(&self, oid: &LfsOid) -> Result<Option<u64>, LfsErr> {
         let req = BackendHttpRequest::new(
             Method::HEAD,
-            self.target.http_path(&format!("info/lfs/objects/{oid}")),
+            self.target
+                .http_path(&format!("{LFS_OBJECTS_ROUTE_PREFIX}/{oid}")),
             BackendHttpBody::empty(),
         );
         let resp = self
@@ -480,7 +482,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
         headers.insert(header::ACCEPT, HeaderValue::from_static(BATCH_MEDIA_TYPE));
 
         let mut req = BackendHttpRequest::post(
-            self.target.http_path("info/lfs/objects/verify"),
+            self.target.http_path(LFS_VERIFY_ROUTE_SUFFIX),
             BackendHttpBody::Bytes(Bytes::from(payload)),
         );
         req.headers = headers;
@@ -525,7 +527,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
             // so embedded and gateway modes both avoid public DNS hairpinning.
             let mut req = BackendHttpRequest::new(
                 method,
-                self.target.http_path(&format!("info/lfs/objects/{oid}")),
+                self.target
+                    .http_path(&format!("{LFS_OBJECTS_ROUTE_PREFIX}/{oid}")),
                 body,
             );
             if let Some(len) = content_length {
@@ -1023,10 +1026,10 @@ fn action_headers(action: &BatchAction) -> Result<HeaderMap, WireBridgeError> {
 }
 
 fn extract_lfs_error_message(body: &[u8], status: u16) -> String {
-    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(body)
-        && let Some(msg) = json.get("message").and_then(|v| v.as_str())
+    if let Ok(parsed) = serde_json::from_slice::<LfsErrorBody>(body)
+        && !parsed.message.is_empty()
     {
-        return msg.to_owned();
+        return parsed.message;
     }
 
     let text = String::from_utf8_lossy(body).trim().to_owned();

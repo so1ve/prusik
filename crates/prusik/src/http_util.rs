@@ -9,12 +9,55 @@ use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use futures::StreamExt;
+use futures::{Sink, SinkExt, StreamExt};
 use http::{HeaderMap, Method, StatusCode, header};
 use prusik_core::{CoreResponse, finalize_response};
+use prusik_protocol::xrpc::{HEALTH_PATH, SUBSCRIBE_REPOS_PATH};
 use prusik_types::WireError;
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 use url::Url;
+
+/// Per-frame WebSocket write timeout shared across Firehose and WS reverse
+/// proxy connections so stalled peers are dropped promptly.
+pub const WS_SEND_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Best-effort WebSocket close-handshake timeout on graceful shutdown or
+/// disconnect.
+pub const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Parses a valid non-negative integer `Content-Length` header value.
+pub fn parse_content_length(headers: &HeaderMap) -> Option<usize> {
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+}
+
+/// Sends a single WebSocket message with [`WS_SEND_TIMEOUT`], aborting early
+/// when `shutdown` is cancelled.
+pub async fn send_ws_bounded<S, Item, E>(
+    sink: &mut S,
+    item: Item,
+    shutdown: &CancellationToken,
+) -> bool
+where
+    S: Sink<Item, Error = E> + Unpin,
+{
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => false,
+        res = tokio::time::timeout(WS_SEND_TIMEOUT, sink.send(item)) => matches!(res, Ok(Ok(()))),
+    }
+}
+
+/// Sends a WebSocket close frame best-effort bounded by [`WS_CLOSE_TIMEOUT`].
+pub async fn send_close_bounded<S, Item, E>(sink: &mut S, item: Item)
+where
+    S: Sink<Item, Error = E> + Unpin,
+{
+    let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, sink.send(item)).await;
+}
 
 /// Validates that `url` uses `http://` or `https://` and contains a host.
 pub fn validate_http_base_url(url: &Url, label: &str) -> Result<(), String> {
@@ -58,12 +101,7 @@ pub async fn read_bounded_body(
     body: Body,
     limit: usize,
 ) -> Result<Bytes, BoundedBodyError> {
-    if headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .is_some_and(|len| len > limit)
-    {
+    if parse_content_length(headers).is_some_and(|len| len > limit) {
         return Err(BoundedBodyError::TooLarge { limit });
     }
 
@@ -158,11 +196,11 @@ impl InboundRequestGuard {
 }
 
 fn is_health_probe(req: &Request) -> bool {
-    matches!(*req.method(), Method::GET | Method::HEAD) && req.uri().path() == "/xrpc/_health"
+    matches!(*req.method(), Method::GET | Method::HEAD) && req.uri().path() == HEALTH_PATH
 }
 
 fn is_subscribe_repos_ws_upgrade(req: &Request) -> bool {
-    if req.uri().path() != "/xrpc/com.atproto.sync.subscribeRepos" {
+    if req.uri().path() != SUBSCRIBE_REPOS_PATH {
         return false;
     }
     if req.method() == Method::GET {

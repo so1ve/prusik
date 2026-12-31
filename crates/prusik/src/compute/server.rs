@@ -25,19 +25,26 @@ use prusik_core::domain::compute::{
 };
 use prusik_core::domain::identity::KNOT_VERSION;
 use prusik_core::transport::format_xrpc_archive_response;
-use prusik_core::transport::transfer::format_git_upload_archive_response;
-use prusik_core::{CoreRequest, NATIVE_MAX_ARCHIVE_BYTES};
-use prusik_ports::{
-    ArchiveComputeRequest, ArchiveWireMode, Clock, CompactionRequest, Entropy, HttpClient,
-    LocalForkRequest, ObjectStore, PortError, RemoteSyncRequest,
+use prusik_core::transport::transfer::{
+    MAX_UPLOAD_PACK_REQUEST_BYTES, format_git_upload_archive_response,
 };
+use prusik_core::{NATIVE_MAX_ARCHIVE_BYTES, apply_git_no_cache_headers};
+use prusik_git::UPLOAD_PACK_RESULT_MIME;
+use prusik_ports::{
+    ArchiveComputeRequest, ArchiveWireMode, COMPUTE_ENDPOINT_ARCHIVE, COMPUTE_ENDPOINT_COMPACT,
+    COMPUTE_ENDPOINT_LOCAL_FORK, COMPUTE_ENDPOINT_RECEIVE_PACK, COMPUTE_ENDPOINT_REMOTE_SYNC,
+    COMPUTE_ENDPOINT_UPLOAD_PACK, COMPUTE_HEADER_OBJECT_FORMAT, COMPUTE_HEADER_REPO_DID,
+    COMPUTE_HEADER_SIZE_LIMIT, COMPUTE_HEADER_SNAPSHOT_KEY, Clock, CompactionRequest, Entropy,
+    HttpClient, LocalForkRequest, ObjectStore, PortError, RemoteSyncRequest,
+};
+use prusik_protocol::xrpc::HEALTH_PATH;
 use prusik_types::{ObjectFormat, PackLimits, RepoDid, WireError, constant_time_eq};
 use serde::Serialize;
 use tower_http::trace::TraceLayer;
 
 use crate::http_util::{
     BoundedBodyError, GuardMode, InboundRequestGuard, core_bytes_response_to_axum,
-    inbound_request_guard, read_bounded_body, wire_error_response,
+    inbound_request_guard, parse_content_length, read_bounded_body, wire_error_response,
 };
 use crate::{
     DEFAULT_MAX_CONCURRENT_REQUESTS, DEFAULT_REQUEST_TIMEOUT, DEFAULT_XRPC_MAX_BODY_BYTES,
@@ -49,20 +56,7 @@ use crate::{
 /// streaming pushes reach [`PackLimits::native_default`].
 pub const DEFAULT_COMPUTE_MAX_BODY_BYTES: usize = 1024 * 1024 * 1024 + 1024 * 1024;
 
-const MAX_UPLOAD_PACK_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const RECEIVE_PACK_PKT_HEADER_HEADROOM_BYTES: u64 = 1024 * 1024;
-
-/// Header carrying the target repository DID on streaming binary compute
-/// endpoints (`receive-pack`, `upload-pack`).
-pub const HEADER_REPO_DID: &str = "x-prusik-repo-did";
-/// Header carrying the repository Git object format (`sha1` or `sha256`) on
-/// streaming binary compute endpoints (`receive-pack`, `upload-pack`).
-pub const HEADER_OBJECT_FORMAT: &str = "x-prusik-object-format";
-/// Required header carrying the shared object-store key of a gzip-compressed
-/// NDJSON `RepoGitSnapshot` on streaming binary compute endpoints.
-pub const HEADER_SNAPSHOT_KEY: &str = "x-prusik-snapshot-key";
-/// Structured header carrying the violated byte limit on HTTP `413` responses.
-pub const HEADER_SIZE_LIMIT: &str = "x-prusik-size-limit";
 
 /// Shared stateless state backing server-side `/_internal/compute/*` handlers.
 #[derive(Clone)]
@@ -163,7 +157,7 @@ fn wire_error_with_size_limit(err: &WireError, size_limit: Option<u64>) -> Respo
         && let Some(limit) = size_limit
     {
         resp.headers_mut().insert(
-            HeaderName::from_static(HEADER_SIZE_LIMIT),
+            HeaderName::from_static(COMPUTE_HEADER_SIZE_LIMIT),
             HeaderValue::from(limit),
         );
     }
@@ -325,12 +319,7 @@ async fn read_streaming_body(
             }
         }
         RequestEncoding::Gzip => {
-            if headers
-                .get(header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<usize>().ok())
-                .is_some_and(|len| len > max_compressed_bytes)
-            {
+            if parse_content_length(headers).is_some_and(|len| len > max_compressed_bytes) {
                 return Err(too_large_response(
                     format_args!("{label} body"),
                     max_compressed_bytes,
@@ -350,7 +339,7 @@ async fn read_streaming_body(
                 compressed_seen = compressed_seen.saturating_add(chunk.len());
                 if compressed_seen > max_compressed_bytes {
                     return Err(too_large_response(
-                        format!("{label} body exceeds {max_compressed_bytes} byte limit"),
+                        format_args!("{label} body"),
                         max_compressed_bytes,
                     ));
                 }
@@ -395,18 +384,21 @@ fn required_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, Re
 }
 
 fn parse_repo_headers(headers: &HeaderMap) -> Result<(RepoDid, ObjectFormat, String), Response> {
-    let repo_did = RepoDid::new(required_header(headers, HEADER_REPO_DID)?).map_err(|err| {
-        wire_error_response(&WireError::invalid_request(format!(
-            "invalid {HEADER_REPO_DID} header: {err}"
-        )))
-    })?;
-    let object_format = ObjectFormat::from_str(required_header(headers, HEADER_OBJECT_FORMAT)?)
-        .map_err(|err| {
+    let repo_did =
+        RepoDid::new(required_header(headers, COMPUTE_HEADER_REPO_DID)?).map_err(|err| {
             wire_error_response(&WireError::invalid_request(format!(
-                "invalid {HEADER_OBJECT_FORMAT} header: {err}"
+                "invalid {COMPUTE_HEADER_REPO_DID} header: {err}"
             )))
         })?;
-    let snapshot_key = required_header(headers, HEADER_SNAPSHOT_KEY)?.to_owned();
+    let object_format =
+        ObjectFormat::from_str(required_header(headers, COMPUTE_HEADER_OBJECT_FORMAT)?).map_err(
+            |err| {
+                wire_error_response(&WireError::invalid_request(format!(
+                    "invalid {COMPUTE_HEADER_OBJECT_FORMAT} header: {err}"
+                )))
+            },
+        )?;
+    let snapshot_key = required_header(headers, COMPUTE_HEADER_SNAPSHOT_KEY)?.to_owned();
 
     Ok((repo_did, object_format, snapshot_key))
 }
@@ -422,12 +414,12 @@ async fn handle_compute_health() -> Response {
 /// `/_internal/compute/*` endpoints protected by bearer-token authentication.
 pub fn compute_router(state: Arc<ComputeServerState>) -> Router {
     Router::new()
-        .route("/_internal/compute/receive-pack", post(handle_receive_pack))
-        .route("/_internal/compute/compact", post(handle_compact))
-        .route("/_internal/compute/remote-sync", post(handle_remote_sync))
-        .route("/_internal/compute/local-fork", post(handle_local_fork))
-        .route("/_internal/compute/upload-pack", post(handle_upload_pack))
-        .route("/_internal/compute/archive", post(handle_archive))
+        .route(COMPUTE_ENDPOINT_RECEIVE_PACK, post(handle_receive_pack))
+        .route(COMPUTE_ENDPOINT_COMPACT, post(handle_compact))
+        .route(COMPUTE_ENDPOINT_REMOTE_SYNC, post(handle_remote_sync))
+        .route(COMPUTE_ENDPOINT_LOCAL_FORK, post(handle_local_fork))
+        .route(COMPUTE_ENDPOINT_UPLOAD_PACK, post(handle_upload_pack))
+        .route(COMPUTE_ENDPOINT_ARCHIVE, post(handle_archive))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             require_compute_auth,
@@ -446,7 +438,7 @@ pub fn compute_service_router(state: Arc<ComputeServerState>) -> Router {
         GuardMode::InternalCompute,
     );
     Router::new()
-        .route("/xrpc/_health", get(handle_compute_health))
+        .route(HEALTH_PATH, get(handle_compute_health))
         .merge(compute_router(state))
         .layer(middleware::from_fn_with_state(guard, inbound_request_guard))
         .layer(TraceLayer::new_for_http())
@@ -618,14 +610,12 @@ async fn handle_upload_pack(
     )
     .await
     {
-        Ok(reply) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "application/x-git-upload-pack-result")
-            .header(header::CACHE_CONTROL, "no-cache")
-            .header(header::PRAGMA, "no-cache")
-            .header(header::EXPIRES, "Fri, 01 Jan 1980 00:00:00 GMT")
-            .body(Body::from(reply))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Ok(reply) => {
+            let mut resp =
+                prusik_core::CoreResponse::bytes(StatusCode::OK, UPLOAD_PACK_RESULT_MIME, reply);
+            apply_git_no_cache_headers(&mut resp.headers);
+            core_bytes_response_to_axum(resp)
+        }
         Err(err) => wire_error_with_size_limit(&err, Some(ctx.pack_limits.max_pack_bytes)),
     }
 }
@@ -667,15 +657,9 @@ async fn handle_archive(State(state): State<Arc<ComputeServerState>>, req: Reque
                     synthetic_headers.insert(name, hv);
                 }
             }
-            let synthetic_req = CoreRequest {
-                method: http::Method::GET,
-                path: "/xrpc/org.tangled.git.getArchive".to_owned(),
-                query: None,
-                headers: synthetic_headers,
-                body: Bytes::new(),
-            };
             format_xrpc_archive_response(
-                &synthetic_req,
+                &http::Method::GET,
+                &synthetic_headers,
                 &payload.repo_did,
                 *visibility,
                 service_url,
@@ -781,8 +765,8 @@ mod tests {
                     .method(http::Method::POST)
                     .uri("/_internal/compute/receive-pack")
                     .header(header::AUTHORIZATION, "Bearer s3cr3t-compute")
-                    .header(HEADER_REPO_DID, "did:plc:nosnapshot")
-                    .header(HEADER_OBJECT_FORMAT, "sha1")
+                    .header(COMPUTE_HEADER_REPO_DID, "did:plc:nosnapshot")
+                    .header(COMPUTE_HEADER_OBJECT_FORMAT, "sha1")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -834,7 +818,7 @@ mod tests {
         assert_eq!(
             oversized
                 .headers()
-                .get(HEADER_SIZE_LIMIT)
+                .get(COMPUTE_HEADER_SIZE_LIMIT)
                 .and_then(|v| v.to_str().ok()),
             Some("64")
         );
@@ -868,7 +852,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(
             resp.headers()
-                .get(HEADER_SIZE_LIMIT)
+                .get(COMPUTE_HEADER_SIZE_LIMIT)
                 .and_then(|v| v.to_str().ok()),
             Some(DEFAULT_XRPC_MAX_BODY_BYTES.to_string().as_str())
         );
@@ -944,9 +928,9 @@ mod tests {
                     .method(http::Method::POST)
                     .uri("/_internal/compute/receive-pack")
                     .header(header::AUTHORIZATION, "Bearer gzip-secret")
-                    .header(HEADER_REPO_DID, repo_did.as_str())
-                    .header(HEADER_OBJECT_FORMAT, "sha1")
-                    .header(HEADER_SNAPSHOT_KEY, &snapshot_key)
+                    .header(COMPUTE_HEADER_REPO_DID, repo_did.as_str())
+                    .header(COMPUTE_HEADER_OBJECT_FORMAT, "sha1")
+                    .header(COMPUTE_HEADER_SNAPSHOT_KEY, &snapshot_key)
                     .header(header::CONTENT_ENCODING, "gzip")
                     .body(Body::from_stream(futures::stream::iter(chunked)))
                     .unwrap(),
@@ -970,7 +954,7 @@ mod tests {
         );
 
         // 2. Small compressed gzip bomb expanding past 32 KiB fails with 413 +
-        //    HEADER_SIZE_LIMIT.
+        //    COMPUTE_HEADER_SIZE_LIMIT.
         let mut bomb_gz = GzEncoder::new(Vec::new(), Compression::fast());
         bomb_gz.write_all(&vec![0u8; 96 * 1024]).unwrap();
         let bomb_bytes = bomb_gz.finish().unwrap();
@@ -982,9 +966,9 @@ mod tests {
                     .method(http::Method::POST)
                     .uri("/_internal/compute/receive-pack")
                     .header(header::AUTHORIZATION, "Bearer gzip-secret")
-                    .header(HEADER_REPO_DID, repo_did.as_str())
-                    .header(HEADER_OBJECT_FORMAT, "sha1")
-                    .header(HEADER_SNAPSHOT_KEY, &snapshot_key)
+                    .header(COMPUTE_HEADER_REPO_DID, repo_did.as_str())
+                    .header(COMPUTE_HEADER_OBJECT_FORMAT, "sha1")
+                    .header(COMPUTE_HEADER_SNAPSHOT_KEY, &snapshot_key)
                     .header(header::CONTENT_ENCODING, "gzip")
                     .body(Body::from(bomb_bytes))
                     .unwrap(),
@@ -995,7 +979,7 @@ mod tests {
         assert_eq!(
             bomb_resp
                 .headers()
-                .get(HEADER_SIZE_LIMIT)
+                .get(COMPUTE_HEADER_SIZE_LIMIT)
                 .and_then(|v| v.to_str().ok()),
             Some("32768")
         );
@@ -1177,9 +1161,9 @@ mod tests {
                     .method(http::Method::POST)
                     .uri("/_internal/compute/upload-pack")
                     .header(header::AUTHORIZATION, "Bearer stream-secret")
-                    .header(HEADER_REPO_DID, src_did.as_str())
-                    .header(HEADER_OBJECT_FORMAT, "sha1")
-                    .header(HEADER_SNAPSHOT_KEY, &snapshot_key)
+                    .header(COMPUTE_HEADER_REPO_DID, src_did.as_str())
+                    .header(COMPUTE_HEADER_OBJECT_FORMAT, "sha1")
+                    .header(COMPUTE_HEADER_SNAPSHOT_KEY, &snapshot_key)
                     .body(Body::from(up_req))
                     .unwrap(),
             )
@@ -1198,7 +1182,7 @@ mod tests {
                 .headers()
                 .get(header::CACHE_CONTROL)
                 .and_then(|v| v.to_str().ok()),
-            Some("no-cache")
+            Some("no-store")
         );
         let up_body = axum::body::to_bytes(up_resp.into_body(), 64 * 1024)
             .await
@@ -1410,7 +1394,7 @@ mod tests {
         assert_eq!(
             too_large
                 .headers()
-                .get(HEADER_SIZE_LIMIT)
+                .get(COMPUTE_HEADER_SIZE_LIMIT)
                 .and_then(|v| v.to_str().ok()),
             Some("16")
         );
@@ -1432,6 +1416,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(json_io_resp.status(), StatusCode::BAD_REQUEST);
-        assert!(json_io_resp.headers().get(HEADER_SIZE_LIMIT).is_none());
+        assert!(
+            json_io_resp
+                .headers()
+                .get(COMPUTE_HEADER_SIZE_LIMIT)
+                .is_none()
+        );
     }
 }

@@ -8,13 +8,12 @@
 //! 3. Expired retired packfile GC from object storage and SQLite
 //! 4. Due unverified and unreferenced Git LFS garbage collection sweeps
 
-use prusik_git::{bundle_object_key, pack_object_key};
+use prusik_git::{bundle_object_key, pack_object_key, should_compact};
 use prusik_ports::PackState;
 use prusik_types::{RepoDid, UnixSeconds};
 use serde::{Deserialize, Serialize};
 
 use crate::KnotService;
-pub use crate::domain::lfs::UNVERIFIED_LFS_INITIAL_DELAY_SECS;
 use crate::domain::{compute, lfs, mirror};
 use crate::http_types::CoreResult;
 
@@ -23,6 +22,7 @@ const RETIRED_PACKS_GC_BATCH_LIMIT: u32 = 64;
 const BASE_RETRY_BACKOFF_SECS: i64 = 30;
 const MAX_RETRY_BACKOFF_SECS: i64 = 3_600;
 const LFS_SWEEP_RETRY_BACKOFF_SECS: i64 = 60;
+const COMPACTION_SCHEDULE_DELAY_SECS: u64 = 300;
 
 /// Summary returned by [`run_repo_maintenance_tick`] for scheduling the next
 /// per-repository wake-up (native scheduler or Durable Object alarm).
@@ -45,6 +45,41 @@ pub(crate) fn retry_backoff_secs(attempts: u32) -> i64 {
     BASE_RETRY_BACKOFF_SECS
         .saturating_mul(1i64 << shift)
         .min(MAX_RETRY_BACKOFF_SECS)
+}
+
+/// Inspects active pack headers for `repo_did` and schedules LSM compaction
+/// best-effort when the configured [`prusik_git::CompactionPolicy`] thresholds
+/// are met.
+pub(crate) async fn schedule_compaction_if_needed(
+    svc: &KnotService,
+    repo_did: &RepoDid,
+    context: &str,
+) {
+    match svc.meta.list_pack_headers(repo_did).await {
+        Ok(packs) if should_compact(&packs, &svc.config.compaction_policy) => {
+            if let Err(err) = svc
+                .meta
+                .schedule_compaction(repo_did, COMPACTION_SCHEDULE_DELAY_SECS)
+                .await
+            {
+                tracing::warn!(
+                    repo = %repo_did,
+                    context,
+                    error = %err,
+                    "failed to schedule pack compaction"
+                );
+            }
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(
+                repo = %repo_did,
+                context,
+                error = %err,
+                "failed to inspect pack headers for compaction scheduling"
+            );
+        }
+    }
 }
 
 /// Flushes up to 32 due undelivered public outbox frames for `repo_did` to

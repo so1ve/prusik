@@ -1,7 +1,7 @@
 //! `org.tangled.git.*` read-only XRPC HTTP handlers (13 GET endpoints) and
 //! conditional/range XRPC archive response formatting.
 
-use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use prusik_ports::{ArchiveWireMode, HostedRepo};
 use prusik_protocol::xrpc::{
     EndpointSpec, GitGetArchive, GitGetBlame, GitGetBlob, GitGetBranch, GitGetDiff, GitGetEntry,
@@ -17,7 +17,7 @@ use prusik_types::{ObjectFormat, Oid, RepoDid, Visibility, WireError, lowercase_
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::{git_read_cache_control, unknown_xrpc_method};
+use super::{git_read_cache_control, json_read_cache_control, unknown_xrpc_method};
 use crate::KnotService;
 use crate::access::jwt;
 use crate::access::links::VerifiedLink;
@@ -129,12 +129,16 @@ fn is_exact_commit_oid(refspec: Option<&str>, format: ObjectFormat) -> bool {
     })
 }
 
-const fn git_json_cache_control(visibility: Visibility, immutable_ref: bool) -> &'static str {
-    match (visibility, immutable_ref) {
-        (Visibility::Public, true) => "public, max-age=31536000, immutable",
-        (Visibility::Public, false) => "public, max-age=15, stale-while-revalidate=60",
-        (Visibility::Private, _) => "private, no-store",
-    }
+fn is_immutable_commit_ref(refspec: &str, format: ObjectFormat) -> bool {
+    let base = match refspec.split_once('~') {
+        Some((prefix, suffix))
+            if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            prefix
+        }
+        _ => refspec,
+    };
+    is_exact_commit_oid(Some(base), format)
 }
 
 fn git_json_read_response<T: Serialize>(
@@ -146,7 +150,7 @@ fn git_json_read_response<T: Serialize>(
     let bytes = serde_json::to_vec(value)
         .map_err(|err| WireError::internal(format!("failed to serialize response JSON: {err}")))?;
     let etag = format!("\"{}\"", lowercase_hex(&Sha256::digest(&bytes)));
-    let cache = git_json_cache_control(visibility, immutable_ref);
+    let cache = json_read_cache_control(visibility, immutable_ref);
 
     if let Some(resp) = check_etag_preconditions(&req.headers, &etag, cache, None) {
         return Ok(resp);
@@ -171,7 +175,8 @@ fn combined_header_values(headers: &HeaderMap, name: &HeaderName) -> Option<Stri
 /// Formats an already-built repository archive into a conditional/range-aware
 /// HTTP [`CoreResponse`] for `org.tangled.git.getArchive`.
 pub fn format_xrpc_archive_response(
-    req: &CoreRequest,
+    method: &Method,
+    headers: &HeaderMap,
     repo_did: &RepoDid,
     visibility: Visibility,
     service_url: &str,
@@ -195,7 +200,8 @@ pub fn format_xrpc_archive_response(
     let total_size = archive.bytes.len() as u64;
     let bytes = archive.bytes;
     conditional_range_response(
-        req,
+        method,
+        headers,
         ConditionalRangeSpec {
             content_type: archive.content_type,
             etag: &archive.etag,
@@ -248,7 +254,8 @@ async fn handle_git_get_archive(
         .await?;
 
     Ok(format_xrpc_archive_response(
-        req,
+        &req.method,
+        &req.headers,
         &repo.did,
         repo.visibility,
         svc.config.service_url.as_str(),
@@ -369,7 +376,7 @@ pub(super) async fn dispatch(
         GitGetDiff::NSID => {
             let q: GitGetDiffQuery = req.parse_query()?;
             let immutable = (q.base.is_empty()
-                || is_exact_commit_oid(Some(&q.base), repo.object_format))
+                || is_immutable_commit_ref(&q.base, repo.object_format))
                 && is_exact_commit_oid(Some(&q.head), repo.object_format);
             let out = engine
                 .get_diff(GetDiffParams {

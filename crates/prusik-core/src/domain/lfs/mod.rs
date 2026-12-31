@@ -10,15 +10,17 @@ use std::collections::{BTreeMap, HashMap};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use bytes::Bytes;
-pub use gc::{UNVERIFIED_LFS_INITIAL_DELAY_SECS, sweep_unreferenced_lfs, sweep_unverified_lfs};
+pub use gc::{sweep_unreferenced_lfs, sweep_unverified_lfs};
 use http::StatusCode;
 use prusik_atproto::verify_secp256k1;
-use prusik_ports::{HostedRepo, ObjectStore, PortError, PresignMethod, PresignRequest, PutOptions};
+use prusik_ports::{
+    HostedRepo, ObjectStore, PortError, PresignMethod, PresignRequest, PutOptions, lfs_repo_prefix,
+};
 use prusik_protocol::lfs::{
     BatchAction, BatchActions, BatchObject, BatchObjectError, BatchOperation, BatchRequest,
     BatchResponse, BatchResponseObject, DEFAULT_MAX_OBJECT_BYTES, DEFAULT_PRESIGN_EXPIRES_SECS,
-    HashAlgo, LfsError, LfsOid, LfsVerifyRequest, MAX_BATCH_OBJECTS, TransferAdapter,
-    VERIFY_TOKEN_EXPIRES_SECS,
+    HashAlgo, LFS_OBJECTS_ROUTE_PREFIX, LfsError, LfsOid, LfsVerifyRequest, MAX_BATCH_OBJECTS,
+    TransferAdapter, VERIFY_TOKEN_EXPIRES_SECS,
 };
 use prusik_types::{RepoDid, Sha256Digest, UnixSeconds, Visibility, WireError};
 use serde::{Deserialize, Serialize};
@@ -28,6 +30,7 @@ use url::Url;
 use crate::KnotService;
 use crate::access::transfer::ResolvedGitTarget;
 use crate::domain::compute;
+use crate::http_types::IMMUTABLE_CACHE_CONTROL;
 
 /// Maximum single-object byte size accepted on the direct knot-hosted LFS
 /// `PUT` fallback path (256 MiB). Presigned object-storage uploads continue to
@@ -36,7 +39,6 @@ pub const DIRECT_UPLOAD_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 const MAX_BATCH_BODY_BYTES: usize = 1024 * 1024;
 const MAX_VERIFY_BODY_BYTES: usize = 4 * 1024;
-const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 const PRIVATE_CACHE_CONTROL: &str = "no-store";
 
 const LFS_VERIFY_AUTH_PREFIX: &str = "PrusikLfsVerify ";
@@ -63,7 +65,7 @@ struct LfsVerifyClaims {
 /// Canonical object-store key for a repository's LFS object:
 /// `lfs/<repo_did>/<oid>`.
 pub(super) fn lfs_object_key(repo: &RepoDid, oid: &LfsOid) -> String {
-    format!("lfs/{}/{oid}", repo.as_str())
+    format!("{}{oid}", lfs_repo_prefix(repo))
 }
 
 /// Returns the HTTP `Cache-Control` header policy for a direct LFS object
@@ -137,7 +139,7 @@ fn lfs_route_url(base: &Url, repo_path: &str, suffix: &str) -> Result<Url, LfsEr
     let base_trimmed = base.as_str().trim_end_matches('/');
     let path_trimmed = repo_path.trim_matches('/');
     Url::parse(&format!(
-        "{base_trimmed}/{path_trimmed}/info/lfs/objects/{suffix}"
+        "{base_trimmed}/{path_trimmed}/{LFS_OBJECTS_ROUTE_PREFIX}/{suffix}"
     ))
     .map_err(|err| LfsError::InvalidUrl(err.to_string()))
 }

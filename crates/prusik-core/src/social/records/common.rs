@@ -121,17 +121,17 @@ pub(super) fn parse_did_rkey<D>(
 
 /// Serializes a [`RecordCid`] as a plain text string in BOTH JSON and DAG-CBOR,
 /// matching ATProto Lexicon `string (format: cid)` (e.g. `strongRef.cid`).
+fn serialize_cid_str<S: Serializer>(cid: &RecordCid, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(cid)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CidString(RecordCid);
 
 impl Serialize for CidString {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(&self.0)
+        serialize_cid_str(&self.0, serializer)
     }
-}
-
-fn serialize_cid_str<S: Serializer>(cid: &RecordCid, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.collect_str(cid)
 }
 
 #[derive(Deserialize)]

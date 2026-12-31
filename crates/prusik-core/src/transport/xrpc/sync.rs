@@ -8,7 +8,7 @@ use prusik_protocol::xrpc::{
 };
 use prusik_types::{BlobCid, RecordCollection, RecordRkey, RepoDid, WireError};
 
-use super::{git_read_cache_control, unknown_xrpc_method};
+use super::{PUBLIC_MUTABLE_CACHE_CONTROL, git_read_cache_control, unknown_xrpc_method};
 use crate::KnotService;
 use crate::access::links::VerifiedLink;
 use crate::access::{jwt, policy};
@@ -78,7 +78,8 @@ pub(super) async fn dispatch(
         SyncListRepos::NSID => {
             let q: SyncListReposQuery = req.parse_query()?;
             let out = sync::list_repos(svc, q.limit, q.cursor).await?;
-            Ok(CoreResponse::ok_json(&out))
+            Ok(CoreResponse::ok_json(&out)
+                .with_static_header(header::CACHE_CONTROL, PUBLIC_MUTABLE_CACHE_CONTROL))
         }
         SyncGetRepoStatus::NSID => {
             let q: SyncGetRepoStatusQuery = req.parse_query()?;
@@ -163,7 +164,8 @@ pub(super) async fn dispatch(
                     let cache_control = git_read_cache_control(blob.visibility);
                     let key = blob.key;
                     let resp = conditional_range_response(
-                        req,
+                        &req.method,
+                        &req.headers,
                         ConditionalRangeSpec {
                             content_type: blob.mime_type,
                             etag: &blob.etag,

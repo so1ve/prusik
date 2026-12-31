@@ -2,7 +2,7 @@
 //! helper.
 
 use bytes::Bytes;
-use prusik_atproto::repo::{error_frame, info_frame};
+use prusik_atproto::repo::{future_cursor_frame, outdated_cursor_frame, stamp_frame_seq};
 use prusik_ports::{FirehoseFrame, FirehoseReplay};
 use prusik_types::WireError;
 
@@ -46,17 +46,6 @@ pub fn parse_firehose_cursor(raw: Option<&str>) -> CoreResult<Option<i64>> {
     Ok(Some(seq))
 }
 
-/// Rewrites the `"seq"` field inside a binary CBOR firehose frame's body map
-/// (preserving header).
-///
-/// Useful for adapters / firehose sequencers stamping the assigned global `seq`
-/// onto pre-rendered outbox frames.
-pub fn stamp_frame_seq(frame_bytes: &[u8], seq: i64) -> CoreResult<Bytes> {
-    prusik_atproto::repo::stamp_frame_seq(frame_bytes, seq)
-        .map(Bytes::from)
-        .map_err(WireError::from)
-}
-
 /// Validates `cursor` against `FirehoseReplay::{latest_seq, oldest_seq}` and
 /// fetches replay frames, returning exact `FutureCursor` (`op = -1`) or
 /// `OutdatedCursor` (`#info`) frames.
@@ -76,31 +65,23 @@ pub async fn subscribe_replay_frames(
 
     let latest = firehose.latest_seq().await?;
     if cursor > latest {
-        let frame = error_frame(
-            "FutureCursor",
-            &format!("cursor {cursor} is ahead of latest sequence {latest}"),
-        )?;
-        return Ok(FirehoseReplayOutcome::FutureCursor(Bytes::from(frame)));
+        return Ok(FirehoseReplayOutcome::FutureCursor(Bytes::from(
+            future_cursor_frame(cursor, latest)?,
+        )));
     }
 
     let oldest = firehose.oldest_seq().await?;
     let outdated_info = if let Some(oldest_seq) = oldest
         && cursor < oldest_seq.saturating_sub(1)
     {
-        let info = info_frame(
-            "OutdatedCursor",
-            &format!(
-                "requested cursor {cursor} is older than earliest retained sequence {oldest_seq}"
-            ),
-        )?;
-        Some(Bytes::from(info))
+        Some(Bytes::from(outdated_cursor_frame(cursor, oldest_seq)?))
     } else {
         None
     };
 
     let mut frames = firehose.replay_frames(cursor, limit).await?;
     for frame in &mut frames {
-        frame.bytes = stamp_frame_seq(&frame.bytes, frame.seq)?;
+        frame.bytes = Bytes::from(stamp_frame_seq(&frame.bytes, frame.seq)?);
     }
 
     Ok(FirehoseReplayOutcome::Replay {

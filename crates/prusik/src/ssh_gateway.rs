@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use clap::Args;
 use prusik_atproto::DEFAULT_PLC_DIRECTORY;
+use prusik_core::resolve_plc_directory_url;
 use prusik_ports::{Clock, HttpClient};
 use prusik_ssh::{HttpSshBackend, serve as serve_ssh};
 use url::Url;
@@ -15,7 +16,6 @@ use url::Url;
 use crate::bootstrap::{bind_tcp, prepare_ssh_listener, run_dual_listeners, run_until_shutdown};
 use crate::cli::SshHostArgs;
 use crate::http_proxy::serve_http_proxy;
-use crate::http_util::validate_http_base_url;
 use crate::{HttpLimits, ReqwestHttpClient, SystemClock};
 
 /// Arguments for `prusik ssh-gateway`.
@@ -41,7 +41,7 @@ pub struct SshGatewayArgs {
 
     /// PLC directory base URL used for ATProto DID/handle identity resolution
     /// (use "local" for offline / air-gapped testing).
-    #[arg(long, env = "PRUSIK_PLC_URL", default_value = "https://plc.directory")]
+    #[arg(long, env = "PRUSIK_PLC_URL", default_value = DEFAULT_PLC_DIRECTORY)]
     pub plc_url: String,
 
     /// Optional address and port for the HTTP+WebSocket reverse proxy (e.g.
@@ -59,25 +59,13 @@ pub struct SshGatewayArgs {
     pub log_json: bool,
 }
 
-fn resolve_plc_url(raw: &str) -> Result<Url, String> {
-    let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("local") || trimmed.eq_ignore_ascii_case("offline") {
-        return Url::parse(DEFAULT_PLC_DIRECTORY)
-            .map_err(|err| format!("invalid default PLC directory URL: {err}"));
-    }
-    let url = Url::parse(trimmed).map_err(|err| format!("invalid --plc-url {raw:?}: {err}"))?;
-    validate_http_base_url(&url, "--plc-url")?;
-
-    Ok(url)
-}
-
 /// Runs the stateless SSH gateway (and optional HTTP+WebSocket reverse proxy)
 /// until `shutdown` resolves.
 pub async fn run<F>(args: SshGatewayArgs, shutdown: F) -> Result<(), String>
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let plc_url = resolve_plc_url(&args.plc_url)?;
+    let plc_url = resolve_plc_directory_url(&args.plc_url)?;
     let (ssh_listener, ssh_addr, key_source, ssh_cfg) =
         prepare_ssh_listener(args.ssh_listen, &args.ssh_host, None).await?;
     let proxy_protocol_enabled = !ssh_cfg.proxy_protocol_from.is_empty();
@@ -151,20 +139,20 @@ mod tests {
     #[test]
     fn resolve_plc_url_accepts_local_and_http_urls_and_rejects_invalid() {
         assert_eq!(
-            resolve_plc_url("local").unwrap().as_str(),
+            resolve_plc_directory_url("local").unwrap().as_str(),
             "https://plc.directory/"
         );
         assert_eq!(
-            resolve_plc_url("OFFLINE").unwrap().as_str(),
+            resolve_plc_directory_url("OFFLINE").unwrap().as_str(),
             "https://plc.directory/"
         );
         assert_eq!(
-            resolve_plc_url("https://plc.example.test")
+            resolve_plc_directory_url("https://plc.example.test")
                 .unwrap()
                 .as_str(),
             "https://plc.example.test/"
         );
-        assert!(resolve_plc_url("ftp://plc.example.test").is_err());
-        assert!(resolve_plc_url("not-a-url").is_err());
+        assert!(resolve_plc_directory_url("ftp://plc.example.test").is_err());
+        assert!(resolve_plc_directory_url("not-a-url").is_err());
     }
 }

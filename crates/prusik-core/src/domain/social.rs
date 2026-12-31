@@ -328,7 +328,7 @@ pub async fn write_repo_record(
                 .await
             {
                 Ok(outcome) => return Ok(outcome),
-                Err(err) if err.code() == "InvalidSwap" => continue,
+                Err(err) if err.is_invalid_swap() => continue,
                 Err(err) => return Err(err),
             }
         }

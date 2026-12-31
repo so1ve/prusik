@@ -19,7 +19,7 @@ use axum::extract::ws::{
 };
 use axum::extract::{ConnectInfo, Request, State};
 use axum::response::{IntoResponse, Response};
-use futures::{Sink, SinkExt, StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -30,11 +30,11 @@ use tokio_util::sync::CancellationToken;
 use tower_http::trace::TraceLayer;
 use url::Url;
 
-use crate::http_util::{join_url_path_and_query, validate_http_base_url};
+use crate::http_util::{
+    join_url_path_and_query, send_close_bounded, send_ws_bounded, validate_http_base_url,
+};
 
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const WS_SEND_TIMEOUT: Duration = Duration::from_secs(15);
-const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 const PROXY_AUTHENTICATE: HeaderName = HeaderName::from_static("proxy-authenticate");
 const PROXY_AUTHORIZATION: HeaderName = HeaderName::from_static("proxy-authorization");
@@ -357,31 +357,6 @@ async fn handle_websocket_proxy(
     ws_upgrade.on_upgrade(move |client_ws| bridge_websockets(client_ws, upstream_ws, shutdown))
 }
 
-async fn send_ws_bounded<S, Item, E>(
-    sink: &mut S,
-    item: Item,
-    shutdown: &CancellationToken,
-) -> Result<(), ()>
-where
-    S: Sink<Item, Error = E> + Unpin,
-{
-    tokio::select! {
-        biased;
-        () = shutdown.cancelled() => Err(()),
-        res = tokio::time::timeout(WS_SEND_TIMEOUT, sink.send(item)) => match res {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) | Err(_) => Err(()),
-        },
-    }
-}
-
-async fn send_close_bounded<S, Item, E>(sink: &mut S, item: Item)
-where
-    S: Sink<Item, Error = E> + Unpin,
-{
-    let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, sink.send(item)).await;
-}
-
 async fn bridge_websockets(
     client_ws: WebSocket,
     upstream_ws: tokio_tungstenite::WebSocketStream<
@@ -419,9 +394,7 @@ async fn bridge_websockets(
                     Some(Ok(msg)) => {
                         let is_close = matches!(msg, AxumWsMessage::Close(_));
                         if let Some(mapped) = axum_to_tungstenite(msg)
-                            && send_ws_bounded(&mut upstream_tx, mapped, &shutdown)
-                                .await
-                                .is_err()
+                            && !send_ws_bounded(&mut upstream_tx, mapped, &shutdown).await
                         {
                             break;
                         }
@@ -440,9 +413,7 @@ async fn bridge_websockets(
                     Some(Ok(msg)) => {
                         let is_close = matches!(msg, TungWsMessage::Close(_));
                         if let Some(mapped) = tungstenite_to_axum(msg)
-                            && send_ws_bounded(&mut client_tx, mapped, &shutdown)
-                                .await
-                                .is_err()
+                            && !send_ws_bounded(&mut client_tx, mapped, &shutdown).await
                         {
                             break;
                         }
@@ -489,6 +460,7 @@ fn tungstenite_to_axum(msg: TungWsMessage) -> Option<AxumWsMessage> {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
+    use futures::SinkExt;
     use http::Version;
     use prusik_atproto::repo::{Ipld, decode_frame, identity_frame};
     use prusik_types::{RepoDid, Tid};

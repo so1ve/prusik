@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::Args;
+use prusik_atproto::DEFAULT_PLC_DIRECTORY;
 use prusik_git::{
     CompactionPolicy, DEFAULT_MAX_L0_BYTES, DEFAULT_MIN_L0_PACKS, DEFAULT_RETIRE_GRACE_SECS,
 };
@@ -237,7 +238,7 @@ pub struct ServeArgs {
     pub admins: Vec<String>,
 
     /// PLC directory base URL (use "local" for offline / air-gapped testing).
-    #[arg(long, env = "PRUSIK_PLC_URL", default_value = "https://plc.directory")]
+    #[arg(long, env = "PRUSIK_PLC_URL", default_value = DEFAULT_PLC_DIRECTORY)]
     pub plc_url: String,
 
     /// Default Git object hash format for newly created repositories (`sha1`

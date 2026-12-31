@@ -11,16 +11,15 @@ use std::time::Duration;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use http::{StatusCode, Version, header};
-use prusik::compute::server::{
-    HEADER_OBJECT_FORMAT, HEADER_REPO_DID, HEADER_SIZE_LIMIT, HEADER_SNAPSHOT_KEY,
-};
 use prusik::{
     ComputeServerState, DEFAULT_MAX_BODY_BYTES, HttpLimits, ObjectStoreAdapter, serve_compute,
 };
 use prusik_git::{ingest_pack, pack_object_key};
 use prusik_ports::{
-    ArchiveComputeRequest, ArchiveWireMode, ObjectStore, OffloadedReceivePackResult, PackIndex,
-    PackMeta, PackState, PutOptions, RepoGitSnapshot, staged_snapshot_key,
+    ArchiveComputeRequest, ArchiveWireMode, COMPUTE_HEADER_OBJECT_FORMAT, COMPUTE_HEADER_REPO_DID,
+    COMPUTE_HEADER_SIZE_LIMIT, COMPUTE_HEADER_SNAPSHOT_KEY, ObjectStore,
+    OffloadedReceivePackResult, PackIndex, PackMeta, PackState, PutOptions, RepoGitSnapshot,
+    staged_snapshot_key,
 };
 use prusik_testutil::git_fixtures::{
     build_receive_pack_body, compute_object_oid, make_commit, make_tree,
@@ -164,9 +163,9 @@ async fn compute_serves_health_h2c_multi_gz_and_if_match_412_without_signing_key
         .post(format!("http://{addr}/_internal/compute/receive-pack"))
         .header(header::AUTHORIZATION, format!("Bearer {secret}"))
         .header(header::CONTENT_ENCODING, "gzip")
-        .header(HEADER_REPO_DID, repo_did.as_str())
-        .header(HEADER_OBJECT_FORMAT, "sha1")
-        .header(HEADER_SNAPSHOT_KEY, &snapshot_key)
+        .header(COMPUTE_HEADER_REPO_DID, repo_did.as_str())
+        .header(COMPUTE_HEADER_OBJECT_FORMAT, "sha1")
+        .header(COMPUTE_HEADER_SNAPSHOT_KEY, &snapshot_key)
         .body(multi_gz)
         .send()
         .await
@@ -190,15 +189,15 @@ async fn compute_serves_health_h2c_multi_gz_and_if_match_412_without_signing_key
         .post(format!("http://{addr}/_internal/compute/receive-pack"))
         .header(header::AUTHORIZATION, format!("Bearer {secret}"))
         .header(header::CONTENT_ENCODING, "br")
-        .header(HEADER_REPO_DID, repo_did.as_str())
-        .header(HEADER_OBJECT_FORMAT, "sha1")
-        .header(HEADER_SNAPSHOT_KEY, &snapshot_key)
+        .header(COMPUTE_HEADER_REPO_DID, repo_did.as_str())
+        .header(COMPUTE_HEADER_OBJECT_FORMAT, "sha1")
+        .header(COMPUTE_HEADER_SNAPSHOT_KEY, &snapshot_key)
         .body(rp_body)
         .send()
         .await
         .unwrap();
     assert_eq!(bad_enc.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
-    assert!(bad_enc.headers().get(HEADER_SIZE_LIMIT).is_none());
+    assert!(bad_enc.headers().get(COMPUTE_HEADER_SIZE_LIMIT).is_none());
 
     // 4. `ArchiveWireMode::Xrpc` enforces `If-Match` over h2c, returning 412
     //    Precondition Failed on ETag mismatch.

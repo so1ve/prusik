@@ -71,22 +71,47 @@ struct RawKnotSettings {
     ssh_gateway_secret: Option<String>,
 }
 
+fn trim_non_empty(opt: Option<String>) -> Option<String> {
+    opt.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
+/// Resolves a PLC directory setting (`"local"` / `"offline"` or an explicit
+/// `http://`/`https://` URL) into a validated base [`Url`].
+pub fn resolve_plc_directory_url(raw: &str) -> Result<Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("local")
+        || trimmed.eq_ignore_ascii_case("offline")
+    {
+        return Url::parse(DEFAULT_PLC_DIRECTORY)
+            .map_err(|err| format!("invalid default PLC directory URL: {err}"));
+    }
+    let url = Url::parse(trimmed).map_err(|err| format!("invalid PLC URL {raw:?}: {err}"))?;
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+        return Err(format!(
+            "PLC URL must use http:// or https:// with a host, got {url}"
+        ));
+    }
+
+    Ok(url)
+}
+
 impl RawKnotSettings {
     fn resolve(self, profile: RuntimeProfile) -> KnotSettings {
         KnotSettings {
             hostname: self.hostname,
             service_url: self.service_url.unwrap_or_else(default_service_url),
             admins: self.admins,
-            plc_url: self
-                .plc_url
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| DEFAULT_PLC_DIRECTORY.to_owned()),
+            plc_url: self.plc_url.unwrap_or_default(),
             default_object_format: self.default_object_format.unwrap_or(ObjectFormat::Sha1),
             admission: self.admission.unwrap_or_default(),
             crawlers: self.crawlers,
-            contact_email: self.contact_email.filter(|s| !s.is_empty()),
-            privacy_policy_url: self.privacy_policy_url.filter(|s| !s.is_empty()),
-            terms_of_service_url: self.terms_of_service_url.filter(|s| !s.is_empty()),
+            contact_email: self.contact_email,
+            privacy_policy_url: self.privacy_policy_url,
+            terms_of_service_url: self.terms_of_service_url,
             trusted_indexers: self.trusted_indexers,
             storage_quota: self.storage_quota.unwrap_or_else(StorageQuota::unlimited),
             pack_limits: profile.default_pack_limits(),
@@ -95,9 +120,10 @@ impl RawKnotSettings {
             compute_offload_threshold_bytes: self
                 .compute_offload_threshold_bytes
                 .unwrap_or(DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES),
-            admin_secret: self.admin_secret.filter(|s| !s.is_empty()),
-            ssh_gateway_secret: self.ssh_gateway_secret.filter(|s| !s.is_empty()),
+            admin_secret: self.admin_secret,
+            ssh_gateway_secret: self.ssh_gateway_secret,
         }
+        .normalize()
     }
 }
 
@@ -138,15 +164,11 @@ fn parse_env_object_format(env: &BTreeMap<String, String>) -> Result<ObjectForma
     let Some(raw) = env_trimmed(env, "PRUSIK_OBJECT_FORMAT") else {
         return Ok(ObjectFormat::Sha1);
     };
-    if raw.eq_ignore_ascii_case("sha1") {
-        Ok(ObjectFormat::Sha1)
-    } else if raw.eq_ignore_ascii_case("sha256") {
-        Ok(ObjectFormat::Sha256)
-    } else {
-        Err(format!(
-            "invalid PRUSIK_OBJECT_FORMAT: expected \"sha1\" or \"sha256\", got {raw:?}"
-        ))
-    }
+    raw.to_ascii_lowercase()
+        .parse::<ObjectFormat>()
+        .map_err(|_| {
+            format!("invalid PRUSIK_OBJECT_FORMAT: expected \"sha1\" or \"sha256\", got {raw:?}")
+        })
 }
 
 fn parse_env_admission(env: &BTreeMap<String, String>) -> Result<AdmissionPolicy, String> {
@@ -370,9 +392,27 @@ impl KnotSettings {
         .resolve(profile))
     }
 
+    /// Normalizes whitespace-only optional fields and defaults an empty
+    /// `plc_url` to [`DEFAULT_PLC_DIRECTORY`].
+    pub fn normalize(mut self) -> Self {
+        self.hostname = self.hostname.trim().to_owned();
+        if self.plc_url.trim().is_empty() {
+            self.plc_url = DEFAULT_PLC_DIRECTORY.to_owned();
+        } else {
+            self.plc_url = self.plc_url.trim().to_owned();
+        }
+        self.contact_email = trim_non_empty(self.contact_email);
+        self.privacy_policy_url = trim_non_empty(self.privacy_policy_url);
+        self.terms_of_service_url = trim_non_empty(self.terms_of_service_url);
+        self.admin_secret = trim_non_empty(self.admin_secret);
+        self.ssh_gateway_secret = trim_non_empty(self.ssh_gateway_secret);
+        self
+    }
+
     /// Returns the PLC directory URL used for identity resolution.
     pub fn plc_directory_url(&self) -> Url {
-        Url::parse(&self.plc_url).unwrap_or_else(|_| Url::parse(DEFAULT_PLC_DIRECTORY).unwrap())
+        resolve_plc_directory_url(&self.plc_url)
+            .unwrap_or_else(|_| Url::parse(DEFAULT_PLC_DIRECTORY).unwrap())
     }
 
     /// Returns `Some(url)` when external PLC genesis submission is enabled, or
@@ -441,7 +481,8 @@ impl KnotConfig {
     /// Validates and wraps a deserialized [`KnotSettings`] into a
     /// [`KnotConfig`].
     pub fn from_settings(settings: KnotSettings) -> Result<Self, String> {
-        if settings.hostname.trim().is_empty() {
+        let settings = settings.normalize();
+        if settings.hostname.is_empty() {
             return Err("hostname must not be empty".to_owned());
         }
         Ok(Self {

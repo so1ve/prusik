@@ -2,11 +2,11 @@ use bytes::Bytes;
 use futures::executor::block_on;
 use http::{HeaderValue, StatusCode, header};
 use prusik_ports::{ObjectStore, PutOptions, RepoMetaStore, StoredBlobMeta};
+use prusik_protocol::format_attachment_content_disposition;
 use prusik_types::{BlobCid, ObjectFormat, Oid, RepoDid};
 use serde_json::json;
 use url::Url;
 
-use crate::http_types::format_attachment_content_disposition;
 use crate::social::blob_object_key;
 use crate::social::blobs::BLOB_CSP;
 use crate::tests::harness::{Harness, body_bytes, build_two_commit_pack, json_body};
@@ -910,6 +910,10 @@ fn public_git_json_xrpc_reads_return_etag_short_cache_control_304_and_412() {
                 format!("repo={pub_did}&base={c1}&head={c2}"),
             ),
             (
+                "org.tangled.git.getDiff",
+                format!("repo={pub_did}&base={c2}~1&head={c2}"),
+            ),
+            (
                 "org.tangled.git.listLanguages",
                 format!("repo={pub_did}&ref={c2}"),
             ),
@@ -1110,6 +1114,51 @@ fn public_git_json_xrpc_reads_return_etag_short_cache_control_304_and_412() {
         assert_eq!(priv_link_resp.status, StatusCode::OK);
         assert_eq!(
             priv_link_resp.header_str(&header::CACHE_CONTROL),
+            Some("no-store")
+        );
+
+        // Public repo catalog & record reads emit short-lived public caching,
+        // while private record reads stay `no-store`.
+        for (path, query) in [
+            ("/xrpc/com.atproto.sync.listRepos", String::new()),
+            (
+                "/xrpc/com.atproto.repo.getRecord",
+                format!("repo={pub_did}&collection=org.tangled.repo.manifest&rkey=self"),
+            ),
+            (
+                "/xrpc/com.atproto.repo.listRecords",
+                format!("repo={pub_did}&collection=org.tangled.repo.manifest"),
+            ),
+        ] {
+            let req = if query.is_empty() {
+                CoreRequest::get(path)
+            } else {
+                CoreRequest::get(path).with_query(&query)
+            };
+            let resp = h.service.handle_http(req).await;
+            assert_eq!(resp.status, StatusCode::OK, "{path} should return 200");
+            assert_eq!(
+                resp.header_str(&header::CACHE_CONTROL),
+                Some("public, max-age=15, stale-while-revalidate=60"),
+                "{path} public Cache-Control"
+            );
+        }
+
+        let priv_manifest = h
+            .get_xrpc_authed(
+                "com.atproto.repo.getRecord",
+                Some(&format!(
+                    "repo={priv_did}&collection=org.tangled.repo.manifest&rkey=self"
+                )),
+                &h.alice_signer,
+                &h.alice,
+                &priv_did,
+                "jrpr-manifest-1",
+            )
+            .await;
+        assert_eq!(priv_manifest.status, StatusCode::OK);
+        assert_eq!(
+            priv_manifest.header_str(&header::CACHE_CONTROL),
             Some("no-store")
         );
     });

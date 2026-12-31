@@ -27,7 +27,7 @@ use url::Url;
 
 use crate::domain::identity::KNOT_VERSION;
 use crate::tests::harness::{Harness, SpyObjectStore, body_bytes, json_body};
-use crate::transport::is_large_body_route;
+use crate::transport::{HttpRouteClass, HttpRouteKind, classify_http_route};
 use crate::{CoreBody, CoreRequest, CoreResponse, KnotConfig, KnotSettings, RuntimeProfile};
 
 #[test]
@@ -240,10 +240,7 @@ fn knot_settings_from_env_map_parses_defaults_overrides_and_rejects_malformed_va
 }
 
 #[test]
-fn git_pack_stream_spec_serializes_protocol_agnostic_wire_fields_and_round_trips() {
-    use base64::Engine as _;
-    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-
+fn git_pack_stream_spec_exposes_protocol_agnostic_framing_fields() {
     use crate::{GitPackStreamFraming, GitPackStreamSpec};
 
     let cases = [
@@ -281,78 +278,124 @@ fn git_pack_stream_spec_serializes_protocol_agnostic_wire_fields_and_round_trips
         assert_eq!(spec.prefix_bytes(), expected_prefix);
         assert_eq!(spec.max_chunk_bytes(), expected_max_chunk);
         assert_eq!(spec.trailer_bytes(), b"0000");
-
-        let value = serde_json::to_value(&spec).unwrap();
-        assert_eq!(value["key"], "packs/did:plc:demo/l1.pack");
-        assert_eq!(value["prefix_b64"], BASE64_STANDARD.encode(expected_prefix));
-        assert_eq!(value["max_chunk_bytes"], expected_max_chunk);
-        assert_eq!(value["trailer_b64"], BASE64_STANDARD.encode(b"0000"));
-
-        let decoded: GitPackStreamSpec = serde_json::from_value(value).unwrap();
-        assert_eq!(decoded, spec);
     }
 }
 
 #[test]
-fn is_large_body_route_matches_streaming_upload_routes_only() {
+fn classify_http_route_matches_backend_and_streaming_upload_routes() {
     let oid = "a".repeat(64);
-    assert!(is_large_body_route(
-        &Method::POST,
-        "/did:plc:repo1234567890abcdefghij/git-receive-pack"
-    ));
-    assert!(is_large_body_route(
-        &Method::POST,
-        "/alice.example.com/demo.git/git-receive-pack"
-    ));
-    assert!(is_large_body_route(
-        &Method::POST,
-        "/did:plc:repo1234567890abcdefghij/git-upload-pack"
-    ));
-    assert!(is_large_body_route(
-        &Method::PUT,
-        &format!("/did:plc:repo1234567890abcdefghij/info/lfs/objects/{oid}")
-    ));
-    assert!(is_large_body_route(
-        &Method::PUT,
-        &format!("/alice.example.com/demo.git/info/lfs/objects/{oid}")
-    ));
-    assert!(is_large_body_route(
-        &Method::POST,
-        "/xrpc/com.atproto.repo.uploadBlob"
-    ));
-    assert!(is_large_body_route(
-        &Method::POST,
-        "/xrpc/org.tangled.temp.server.uploadBlob"
-    ));
+    for (method, path) in [
+        (
+            Method::POST,
+            "/did:plc:repo1234567890abcdefghij/git-receive-pack".to_owned(),
+        ),
+        (
+            Method::POST,
+            "/alice.example.com/demo.git/git-receive-pack".to_owned(),
+        ),
+        (
+            Method::POST,
+            "/did:plc:repo1234567890abcdefghij/git-upload-pack".to_owned(),
+        ),
+        (
+            Method::PUT,
+            format!("/did:plc:repo1234567890abcdefghij/info/lfs/objects/{oid}"),
+        ),
+        (
+            Method::PUT,
+            format!("/alice.example.com/demo.git/info/lfs/objects/{oid}"),
+        ),
+        (Method::POST, "/xrpc/com.atproto.repo.uploadBlob".to_owned()),
+        (
+            Method::POST,
+            "/xrpc/org.tangled.temp.server.uploadBlob".to_owned(),
+        ),
+    ] {
+        assert!(
+            classify_http_route(&method, &path).is_large_body,
+            "expected large-body route: {method} {path}"
+        );
+    }
 
-    assert!(!is_large_body_route(
-        &Method::GET,
-        "/did:plc:repo1234567890abcdefghij/git-receive-pack"
-    ));
-    assert!(!is_large_body_route(
-        &Method::POST,
-        "/did:plc:repo1234567890abcdefghij/git-upload-archive"
-    ));
-    assert!(!is_large_body_route(
-        &Method::POST,
-        "/did:plc:repo1234567890abcdefghij/info/lfs/objects/batch"
-    ));
-    assert!(!is_large_body_route(
-        &Method::POST,
-        "/did:plc:repo1234567890abcdefghij/info/lfs/objects/verify"
-    ));
-    assert!(!is_large_body_route(
-        &Method::POST,
-        "/alice.example.com/demo.git/info/lfs/objects/verify"
-    ));
-    assert!(!is_large_body_route(
-        &Method::GET,
-        &format!("/did:plc:repo1234567890abcdefghij/info/lfs/objects/{oid}")
-    ));
-    assert!(!is_large_body_route(
-        &Method::POST,
-        "/xrpc/org.tangled.repo.createRepo"
-    ));
+    for (method, path) in [
+        (
+            Method::GET,
+            "/did:plc:repo1234567890abcdefghij/git-receive-pack".to_owned(),
+        ),
+        (
+            Method::POST,
+            "/did:plc:repo1234567890abcdefghij/git-upload-archive".to_owned(),
+        ),
+        (
+            Method::POST,
+            "/did:plc:repo1234567890abcdefghij/info/lfs/objects/batch".to_owned(),
+        ),
+        (
+            Method::POST,
+            "/did:plc:repo1234567890abcdefghij/info/lfs/objects/verify".to_owned(),
+        ),
+        (
+            Method::POST,
+            "/alice.example.com/demo.git/info/lfs/objects/verify".to_owned(),
+        ),
+        (
+            Method::GET,
+            format!("/did:plc:repo1234567890abcdefghij/info/lfs/objects/{oid}"),
+        ),
+        (Method::POST, "/xrpc/org.tangled.repo.createRepo".to_owned()),
+        (Method::POST, "/%FF/git-receive-pack".to_owned()),
+    ] {
+        assert!(
+            !classify_http_route(&method, &path).is_large_body,
+            "expected non-large-body route: {method} {path}"
+        );
+    }
+
+    assert_eq!(
+        classify_http_route(&Method::POST, "/alice.test/demo/git-receive-pack"),
+        HttpRouteClass {
+            kind: HttpRouteKind::Backend,
+            is_large_body: true,
+            is_receive_pack: true,
+        }
+    );
+    assert_eq!(
+        classify_http_route(&Method::POST, "/%FF/git-receive-pack"),
+        HttpRouteClass {
+            kind: HttpRouteKind::Frontend,
+            is_large_body: false,
+            is_receive_pack: false,
+        }
+    );
+    assert_eq!(
+        classify_http_route(&Method::GET, "/xrpc/com.atproto.sync.subscribeRepos"),
+        HttpRouteClass {
+            kind: HttpRouteKind::SubscribeRepos,
+            is_large_body: false,
+            is_receive_pack: false,
+        }
+    );
+    assert!(!classify_http_route(&Method::GET, "/").kind.is_backend());
+    assert!(
+        !classify_http_route(&Method::GET, "/so1ve.dev/prusik/blob/info/refs")
+            .kind
+            .is_backend()
+    );
+    assert!(
+        classify_http_route(&Method::GET, "/so1ve.dev/prusik/info/refs")
+            .kind
+            .is_backend()
+    );
+    assert!(
+        classify_http_route(&Method::GET, "/invite/abc123")
+            .kind
+            .is_backend()
+    );
+    assert!(
+        !classify_http_route(&Method::GET, "/invite/abc/extra")
+            .kind
+            .is_backend()
+    );
 }
 
 #[test]

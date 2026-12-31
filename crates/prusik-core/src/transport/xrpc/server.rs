@@ -171,8 +171,8 @@ pub(super) async fn dispatch(
             .await
         }
         SetPullMirror::NSID => {
-            run_admin_json_op(svc, req, spec, |_, input: SetPullMirrorInput| async move {
-                mirror::set_pull_mirror(svc, input).await
+            run_admin_json_op(svc, req, spec, |_, input: SetPullMirrorInput| {
+                mirror::set_pull_mirror(svc, input)
             })
             .await
         }
@@ -183,19 +183,14 @@ pub(super) async fn dispatch(
             Ok(CoreResponse::ok_json(&out))
         }
         DeletePullMirror::NSID => {
-            run_admin_json_op(
-                svc,
-                req,
-                spec,
-                |_, input: DeletePullMirrorInput| async move {
-                    mirror::delete_pull_mirror(svc, input).await
-                },
-            )
+            run_admin_json_op(svc, req, spec, |_, input: DeletePullMirrorInput| {
+                mirror::delete_pull_mirror(svc, input)
+            })
             .await
         }
         SyncPullMirror::NSID => {
-            run_admin_json_op(svc, req, spec, |_, input: SyncPullMirrorInput| async move {
-                mirror::sync_pull_mirror(svc, input).await
+            run_admin_json_op(svc, req, spec, |_, input: SyncPullMirrorInput| {
+                mirror::sync_pull_mirror(svc, input)
             })
             .await
         }

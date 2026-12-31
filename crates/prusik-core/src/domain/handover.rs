@@ -14,8 +14,9 @@ use prusik_protocol::xrpc::types::{
 };
 use prusik_protocol::xrpc::{AckHandover, DescribeKnot, SyncGetRepo, XrpcAuth, XrpcClient};
 use prusik_types::{
-    AccountDid, BranchName, ContributionPolicy, HandoverPhase, KnotId, ObjectFormat, RecordBody,
-    RecordCollection, RecordRkey, RepoDid, RepoName, RepoRkey, UnixSeconds, Visibility, WireError,
+    AccountDid, BranchName, Capability, ContributionPolicy, HandoverPhase, KnotId, ObjectFormat,
+    RecordBody, RecordCollection, RecordRkey, RepoDid, RepoName, RepoRkey, UnixSeconds, Visibility,
+    WireError,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -286,7 +287,11 @@ pub async fn handover_repo(svc: &KnotService, input: HandoverInput) -> CoreResul
         .query::<DescribeKnot>(&(), XrpcAuth::None)
         .await
         .map_err(|err| WireError::bad_gateway(err.to_string()))?;
-    if !foster_desc.capabilities.iter().any(|c| c == "knot-foster") {
+    if !foster_desc
+        .capabilities
+        .iter()
+        .any(|c| c == Capability::KnotFoster.token())
+    {
         return Err(WireError::invalid_request(
             "target foster knot does not advertise knot-foster capability",
         ));

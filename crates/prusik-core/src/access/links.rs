@@ -28,11 +28,34 @@ pub struct VerifiedLink {
     pub download: Option<String>,
 }
 
-/// Output of [`mint_read_link`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Output of [`mint_read_link`] (also the canonical wire payload for
+/// `org.tangled.repo.mintLink`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MintedLink {
     pub url: String,
     pub expires_at: String,
+}
+
+/// Target surface authorized by a minted read link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkKind {
+    Git,
+    Xrpc,
+}
+
+/// Classifies `method` as a linkable Git or XRPC read method, or rejects it
+/// with `400 InvalidRequest`.
+pub fn classify_link_method(method: &str) -> CoreResult<LinkKind> {
+    if is_git_linkable(method) {
+        Ok(LinkKind::Git)
+    } else if is_xrpc_linkable(method) {
+        Ok(LinkKind::Xrpc)
+    } else {
+        Err(WireError::invalid_request(format!(
+            "{method} isn't a method a link can open"
+        )))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -211,16 +234,12 @@ pub fn mint_read_link(
     params: Map<String, Value>,
     download: Option<&str>,
 ) -> CoreResult<MintedLink> {
-    let is_git = is_git_linkable(method.as_str());
+    let kind = classify_link_method(method.as_str())?;
+    let is_git = kind == LinkKind::Git;
     if is_git && (!params.is_empty() || download.is_some()) {
         return Err(WireError::invalid_request(
             "a git read link takes no params or download name",
         ));
-    }
-    if !is_git && !is_xrpc_linkable(method.as_str()) {
-        return Err(WireError::invalid_request(format!(
-            "{method} isn't a method a link can open"
-        )));
     }
 
     let canonical_query = parse_link_params(params)?;

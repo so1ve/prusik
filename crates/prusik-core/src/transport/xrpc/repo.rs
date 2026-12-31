@@ -13,10 +13,10 @@ use prusik_protocol::xrpc::{
 };
 use prusik_types::{BranchName, RecordCid, RecordCollection, RecordRkey, RepoDid, WireError};
 
-use super::{auth_and_load_repo, unknown_xrpc_method};
+use super::{auth_and_load_repo, json_read_cache_control, unknown_xrpc_method};
 use crate::KnotService;
 use crate::access::jwt::{self, AuthScheme};
-use crate::access::links::VerifiedLink;
+use crate::access::links::{self, VerifiedLink};
 use crate::access::policy;
 use crate::domain::governance::{self, KnotGovernanceOp};
 use crate::domain::social::{self, RecordWriteOp};
@@ -82,7 +82,10 @@ pub(super) async fn dispatch(
             *verified_link = link;
             let q: GetRecordQuery = req.parse_query()?;
             let out = sync::get_record(svc, &repo, &q.collection, &q.rkey, q.cid.as_ref()).await?;
-            Ok(CoreResponse::ok_json(&out))
+            Ok(CoreResponse::ok_json(&out).with_static_header(
+                header::CACHE_CONTROL,
+                json_read_cache_control(repo.visibility, false),
+            ))
         }
         ListRecords::NSID => {
             let (repo, _, link) = jwt::resolve_readable_xrpc_repo(svc, req, spec).await?;
@@ -90,7 +93,10 @@ pub(super) async fn dispatch(
             let q: ListRecordsQuery = req.parse_query()?;
             let out =
                 sync::list_records(svc, &repo, &q.collection, q.limit, q.cursor, q.reverse).await?;
-            Ok(CoreResponse::ok_json(&out))
+            Ok(CoreResponse::ok_json(&out).with_static_header(
+                header::CACHE_CONTROL,
+                json_read_cache_control(repo.visibility, false),
+            ))
         }
         DescribeRepo::NSID => {
             let q: DescribeRepoQuery = req.parse_query()?;
@@ -275,7 +281,7 @@ pub(super) async fn dispatch(
         }
         MintLink::NSID => {
             let input: governance::MintLinkInput = parse_json_body(&req.body)?;
-            governance::validate_mint_link_method(input.method.as_str())?;
+            links::classify_link_method(input.method.as_str())?;
             let (auth, hosted) = auth_and_load_repo(svc, req, spec, &input.repo, true).await?;
             let out = governance::mint_link(svc, &hosted, &auth.issuer, input).await?;
             Ok(CoreResponse::ok_json(&out).with_static_header(header::CACHE_CONTROL, "no-store"))

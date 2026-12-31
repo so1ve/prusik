@@ -5,7 +5,7 @@ use http::StatusCode;
 use prusik_git::pack_object_key;
 use prusik_ports::{
     Clock, ObjectStore, PackIndex, PackMeta, PackState, PresignedUrl, PushCommitTx, PushPack,
-    PutOptions, RefUpdate, RepoMaintenanceState, RepoMetaStore,
+    PutOptions, RefUpdate, RepoMaintenanceState, RepoMetaStore, UNVERIFIED_LFS_INITIAL_DELAY_SECS,
 };
 use prusik_protocol::lfs::{LFS_GC_GRACE_SECS, LFS_UNVERIFIED_GRACE_SECS};
 use prusik_types::{ObjectFormat, RefName, RefTransition, RepoDid, Sha256Digest, UnixSeconds};
@@ -17,8 +17,7 @@ use super::harness::{
     SpyObjectStore, build_two_commit_pack,
 };
 use crate::domain::maintenance::{
-    MaintenanceTickOutcome, UNVERIFIED_LFS_INITIAL_DELAY_SECS, flush_repo_outbox,
-    retry_backoff_secs, run_repo_maintenance_tick,
+    MaintenanceTickOutcome, flush_repo_outbox, retry_backoff_secs, run_repo_maintenance_tick,
 };
 
 #[test]

@@ -10,42 +10,28 @@
 use std::collections::HashSet;
 use std::future::Future;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use http::StatusCode;
 use prusik_git::{
-    BundleUriEntry, FetchFilter, FetchNegotiation, RefStatus, SideBandMode, UploadPackRequest,
-    advertise_receive_pack, advertise_upload_pack_v1, advertise_upload_pack_v2, bundle_object_key,
+    BundleUriEntry, FetchFilter, FetchNegotiation, RECEIVE_PACK_ADVERT_MIME, RefStatus,
+    SideBandMode, UPLOAD_PACK_ADVERT_MIME, UploadPackRequest, advertise_receive_pack,
+    advertise_upload_pack_v1, advertise_upload_pack_v2, bundle_object_key,
     format_bundle_uri_response, ingest_pack, is_protocol_v2, pack_object_key,
-    parse_receive_pack_request, parse_upload_pack_request, should_compact,
+    parse_receive_pack_request, parse_upload_pack_request,
 };
 use prusik_ports::{
-    ArchiveWireMode, HostedRepo, OffloadedReceivePackResult, PackIndex, PackMeta, PackState,
-    PreparedPackSummary, PresignMethod, PresignRequest, PushPack, ReceivePackCaps, RefUpdate,
-    ReflogContext, ReflogSource,
+    ArchiveWireMode, DEFAULT_PRESIGN_EXPIRES_SECS, HostedRepo, OffloadedReceivePackResult,
+    PackIndex, PackMeta, PackState, PreparedPackSummary, PresignMethod, PresignRequest, PushPack,
+    ReceivePackCaps, RefUpdate, ReflogContext, ReflogSource,
 };
 use prusik_reads::{ArchiveData, ArchiveFormat, GetArchiveParams};
-use prusik_types::{AccountDid, ObjectFormat, Oid, RepoDid, WireError};
-use serde::{Deserialize, Serialize};
+use prusik_types::{AccountDid, Oid, RepoDid, WireError};
 
 use crate::KnotService;
-use crate::domain::{compute, mirror, spindle};
+use crate::domain::{compute, maintenance, mirror, spindle};
 use crate::http_types::{ComputeStreamSpec, CoreResult, GitPackStreamFraming, GitPackStreamSpec};
 use crate::store::commit::{self, RefsPushCommit};
 use crate::store::publish;
-
-/// Plan returned by
-/// [`crate::transport::transfer::prepare_streaming_receive_pack`] after
-/// authenticating the pusher, resolving the target repository, and staging a
-/// consistent [`prusik_ports::RepoGitSnapshot`] to
-/// [`prusik_ports::ObjectStore`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StreamingReceivePackPlan {
-    pub repo_did: RepoDid,
-    pub object_format: ObjectFormat,
-    pub snapshot_key: String,
-}
 
 /// Git Smart HTTP `info/refs` service selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -356,25 +342,7 @@ async fn finish_receive_pack_commit(
     // Sync owner storage accounting and schedule LSM compaction when L0
     // thresholds are met.
     svc.sync_repo_storage_bytes(&repo.did).await;
-    match svc.meta.list_pack_headers(&repo.did).await {
-        Ok(packs) if should_compact(&packs, &svc.config.compaction_policy) => {
-            if let Err(err) = svc.meta.schedule_compaction(&repo.did, 300).await {
-                tracing::warn!(
-                    repo = %repo.did,
-                    error = %err,
-                    "failed to schedule pack compaction after push"
-                );
-            }
-        }
-        Ok(_) => {}
-        Err(err) => {
-            tracing::warn!(
-                repo = %repo.did,
-                error = %err,
-                "failed to inspect pack headers for compaction scheduling after push"
-            );
-        }
-    }
+    maintenance::schedule_compaction_if_needed(svc, &repo.did, "push").await;
 
     // Public repos ONLY: emit signed `org.tangled.git.pushEvent`.
     commit::emit_push_event_best_effort(
@@ -594,18 +562,16 @@ pub async fn advertise_info_refs(
                 let peeled = compute::peel_public_tags(&reader, &refs).await;
                 advertise_upload_pack_v1(repo.object_format, &refs, &peeled, None)
             };
-            Ok(("application/x-git-upload-pack-advertisement", bytes))
+            Ok((UPLOAD_PACK_ADVERT_MIME, bytes))
         }
         GitInfoRefsService::ReceivePack => {
             mirror::ensure_not_pull_mirror(svc, &repo.did).await?;
             let refs = svc.meta.list_refs(&repo.did).await?;
             let bytes = advertise_receive_pack(repo.object_format, &refs, None);
-            Ok(("application/x-git-receive-pack-advertisement", bytes))
+            Ok((RECEIVE_PACK_ADVERT_MIME, bytes))
         }
     }
 }
-
-const BUNDLE_URI_PRESIGN_TTL_SECS: u64 = 900;
 
 async fn resolve_bundle_uri_reply(svc: &KnotService, repo: &HostedRepo) -> CoreResult<Bytes> {
     let packs = svc.meta.list_pack_headers(&repo.did).await?;
@@ -637,7 +603,7 @@ async fn resolve_bundle_uri_reply(svc: &KnotService, repo: &HostedRepo) -> CoreR
         .presign(PresignRequest {
             method: PresignMethod::Get,
             key,
-            expires_secs: BUNDLE_URI_PRESIGN_TTL_SECS,
+            expires_secs: DEFAULT_PRESIGN_EXPIRES_SECS,
             content_type: None,
             content_length: None,
             checksum_sha256_b64: None,
@@ -688,7 +654,7 @@ pub async fn execute_upload_pack(
                 repo_did: repo.did.clone(),
                 object_format: repo.object_format,
                 snapshot_key,
-                request_body_b64: BASE64_STANDARD.encode(body),
+                request_body: Bytes::copy_from_slice(body),
             },
         )));
     }
