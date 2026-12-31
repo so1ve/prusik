@@ -124,5 +124,28 @@ bump version:
     echo "Next: review diff, then run:"
     echo "  git add Cargo.toml Cargo.lock worker/package.json CHANGELOG.md"
     echo "  git commit -m \"chore(release): v${ver}\""
-    echo "  git-cliff --tag v${ver} --latest --strip header | git tag -a --cleanup=verbatim v${ver} -F -"
+    echo "  just tag ${ver}"
     echo "  git push origin main v${ver}"
+
+# Print plain-text release notes for a Tangled annotated tag
+tag-notes version="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ver="{{version}}"
+    args=(--latest --strip header)
+    if [ -n "$ver" ]; then
+        args=(--tag "v${ver#v}" "${args[@]}")
+    fi
+    git-cliff "${args[@]}" --body 'Release {{{{ version }} ({{{{ timestamp | date(format="%Y-%m-%d") }})
+    {% for group, commits in commits | group_by(attribute="group") %}
+    {{{{ group | striptags | trim | upper_first }}:
+    {% for commit in commits %}- {% if commit.scope %}{{{{ commit.scope }}: {% endif %}{% if commit.breaking %}[breaking] {% endif %}{{{{ commit.message | upper_first }} ({{{{ commit.id | truncate(length=7, end="") }})
+    {% endfor %}{% endfor %}'
+
+# Create an annotated release tag with plain-text git-cliff notes (for Tangled /tags)
+tag version:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ver="{{version}}"
+    ver="${ver#v}"
+    just tag-notes "$ver" | git tag -a --cleanup=verbatim "v${ver}" -F -
