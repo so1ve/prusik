@@ -11,7 +11,7 @@ use crate::wire::{LanguageOut, LanguagesOut, ListLanguagesParams};
 use crate::{GitReadEngine, dedup_oids};
 
 const SAMPLE_READ_LIMIT: usize = 16 * 1024;
-const CONTENT_SIZE_LIMIT: u64 = 1024 * 1024;
+const CONTENT_SIZE_LIMIT: u64 = 256 * 1024;
 const LANG_TREE_BATCH: usize = 64;
 const LANG_FILE_BATCH: usize = 256;
 const LANG_SAMPLE_BATCH: usize = 64;
@@ -250,19 +250,59 @@ fn group_language(name: &'static str) -> &'static str {
     }
 }
 
-fn category_of(name: &'static str, fallback: Category) -> Category {
-    name.parse::<Language>()
+fn lookup_gengo_language(name: &str) -> Option<Language> {
+    if name == ".Env" {
+        return "Dotenv".parse::<Language>().ok();
+    }
+    let normalized = name
+        .replace(['-', '\''], " ")
+        .replace('+', " Plus")
+        .replace('#', " Sharp");
+    let mut variant = String::with_capacity(normalized.len());
+    for word in normalized.split([' ', '.']).filter(|word| !word.is_empty()) {
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            variant.extend(first.to_uppercase());
+            for ch in chars {
+                variant.extend(ch.to_lowercase());
+            }
+        }
+    }
+    variant.parse::<Language>().ok()
+}
+
+fn category_of(name: &str, fallback: Category) -> Category {
+    lookup_gengo_language(name)
         .map(|language| language.category())
         .unwrap_or(fallback)
 }
 
-fn counted_group(name: &'static str, fallback: Category) -> Option<&'static str> {
+fn color_of(name: &str, fallback: Option<&'static str>) -> Option<&'static str> {
+    lookup_gengo_language(name)
+        .map(|language| language.hex())
+        .or(fallback)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CountedLanguage {
+    name: &'static str,
+    color: Option<&'static str>,
+}
+
+fn counted_group(
+    name: &'static str,
+    fallback_category: Category,
+    fallback_color: Option<&'static str>,
+) -> Option<CountedLanguage> {
     let grouped = group_language(name);
     matches!(
-        category_of(grouped, fallback),
+        category_of(grouped, fallback_category),
         Category::Programming | Category::Markup
     )
-    .then_some(grouped)
+    .then(|| CountedLanguage {
+        name: grouped,
+        color: color_of(grouped, fallback_color),
+    })
 }
 
 fn strip_suffix_extensions(mut path: &str) -> &str {
@@ -278,7 +318,7 @@ fn strip_suffix_extensions(mut path: &str) -> &str {
 }
 
 enum PathClassification {
-    Unambiguous(&'static str),
+    Unambiguous(CountedLanguage),
     NeedsSample,
     Ignore,
 }
@@ -286,15 +326,15 @@ enum PathClassification {
 fn classify_candidates(candidates: &[Language]) -> PathClassification {
     match candidates {
         [] => PathClassification::Ignore,
-        [only] => match counted_group(only.name(), only.category()) {
-            Some(grouped) => PathClassification::Unambiguous(grouped),
+        [only] => match counted_group(only.name(), only.category(), Some(only.hex())) {
+            Some(counted) => PathClassification::Unambiguous(counted),
             None => PathClassification::Ignore,
         },
         many => {
-            let mut first: Option<Option<&'static str>> = None;
+            let mut first: Option<Option<CountedLanguage>> = None;
             let mut all_same = true;
             for lang in many {
-                let group = counted_group(lang.name(), lang.category());
+                let group = counted_group(lang.name(), lang.category(), Some(lang.hex()));
                 match first {
                     None => first = Some(group),
                     Some(prev) if prev != group => {
@@ -306,7 +346,7 @@ fn classify_candidates(candidates: &[Language]) -> PathClassification {
             }
             if all_same {
                 match first.flatten() {
-                    Some(grouped) => PathClassification::Unambiguous(grouped),
+                    Some(counted) => PathClassification::Unambiguous(counted),
                     None => PathClassification::Ignore,
                 }
             } else {
@@ -341,8 +381,8 @@ fn classify_path(path: &str) -> PathClassification {
             return classify_candidates(&by_ext);
         }
         if let Some((name, cat)) = fallback_language(stripped) {
-            return match counted_group(name, cat) {
-                Some(grouped) => PathClassification::Unambiguous(grouped),
+            return match counted_group(name, cat, None) {
+                Some(counted) => PathClassification::Unambiguous(counted),
                 None => PathClassification::Ignore,
             };
         }
@@ -352,50 +392,64 @@ fn classify_path(path: &str) -> PathClassification {
     PathClassification::NeedsSample
 }
 
-fn record_language_size(
-    grouped: &'static str,
+struct LanguageStat {
     size: u64,
-    sizes: &mut HashMap<&'static str, u64>,
-    total_files: &mut usize,
+    file_count: usize,
+    color: Option<&'static str>,
+}
+
+fn record_language_stat(
+    counted: CountedLanguage,
+    size: u64,
+    stats: &mut HashMap<&'static str, LanguageStat>,
 ) {
-    let slot = sizes.entry(grouped).or_insert(0);
-    *slot = slot.saturating_add(size);
-    *total_files += 1;
+    let slot = stats.entry(counted.name).or_insert(LanguageStat {
+        size: 0,
+        file_count: 0,
+        color: counted.color,
+    });
+    slot.size = slot.size.saturating_add(size);
+    slot.file_count += 1;
+    if slot.color.is_none() {
+        slot.color = counted.color;
+    }
 }
 
 fn tally_language(
     path: &str,
     size: u64,
     sample: &[u8],
-    sizes: &mut HashMap<&'static str, u64>,
-    total_files: &mut usize,
+    stats: &mut HashMap<&'static str, LanguageStat>,
 ) {
     let head = &sample[..sample.len().min(SAMPLE_READ_LIMIT)];
     if head.contains(&0) {
         return;
     }
-    let Some((detected_name, detected_cat)) = Language::pick(path, head, SAMPLE_READ_LIMIT)
-        .map(|lang| (lang.name(), lang.category()))
-        .or_else(|| fallback_language(strip_suffix_extensions(path)))
+    let Some((detected_name, detected_cat, detected_color)) =
+        Language::pick(path, head, SAMPLE_READ_LIMIT)
+            .map(|lang| (lang.name(), lang.category(), Some(lang.hex())))
+            .or_else(|| {
+                fallback_language(strip_suffix_extensions(path))
+                    .map(|(name, cat)| (name, cat, None))
+            })
     else {
         return;
     };
-    let Some(grouped) = counted_group(detected_name, detected_cat) else {
+    let Some(counted) = counted_group(detected_name, detected_cat, detected_color) else {
         return;
     };
-    record_language_size(grouped, size, sizes, total_files);
+    record_language_stat(counted, size, stats);
 }
 
 struct PendingLanguageFile {
     path: String,
     oid: Oid,
-    known_group: Option<&'static str>,
+    known_language: Option<CountedLanguage>,
 }
 
 struct LanguageScan {
     budget: BudgetTracker,
-    sizes: HashMap<&'static str, u64>,
-    total_files: usize,
+    stats: HashMap<&'static str, LanguageStat>,
     pending_files: Vec<PendingLanguageFile>,
 }
 
@@ -421,8 +475,7 @@ impl GitReadEngine {
                 self.budgets.language_timeout_micros,
                 self.budgets.max_language_files,
             ),
-            sizes: HashMap::new(),
-            total_files: 0,
+            stats: HashMap::new(),
             pending_files: Vec::new(),
         };
 
@@ -447,15 +500,23 @@ impl GitReadEngine {
             self.flush_language_batch(&remaining, &mut scan).await?;
         }
 
-        let total_size: u64 = scan.sizes.values().copied().sum();
+        let total_size: u64 = scan.stats.values().map(|stat| stat.size).sum();
+        let total_files: usize = scan
+            .stats
+            .values()
+            .filter(|stat| stat.size > 0)
+            .map(|stat| stat.file_count)
+            .sum();
         let mut languages: Vec<LanguageOut> = scan
-            .sizes
+            .stats
             .into_iter()
-            .filter(|&(_, size)| size > 0)
-            .map(|(name, size)| LanguageOut {
+            .filter(|(_, stat)| stat.size > 0)
+            .map(|(name, stat)| LanguageOut {
                 name: name.to_string(),
-                size,
-                percentage: ((size as f64) / (total_size as f64) * 100.0).round() as i64,
+                size: stat.size,
+                percentage: ((stat.size as f64) / (total_size as f64) * 100.0).round() as i64,
+                file_count: Some(stat.file_count as i64),
+                color: stat.color.map(str::to_owned),
             })
             .collect();
         languages.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
@@ -464,7 +525,7 @@ impl GitReadEngine {
             refspec: params.refspec.unwrap_or_default(),
             languages,
             total_size: (total_size > 0).then_some(total_size),
-            total_files: (total_size > 0).then_some(scan.total_files as i64),
+            total_files: (total_size > 0).then_some(total_files as i64),
         })
     }
 
@@ -515,8 +576,8 @@ impl GitReadEngine {
                     if is_skipped_path(&path) {
                         continue;
                     }
-                    let known_group = match classify_path(&path) {
-                        PathClassification::Unambiguous(grouped) => Some(grouped),
+                    let known_language = match classify_path(&path) {
+                        PathClassification::Unambiguous(counted) => Some(counted),
                         PathClassification::NeedsSample => None,
                         PathClassification::Ignore => continue,
                     };
@@ -526,7 +587,7 @@ impl GitReadEngine {
                     scan.pending_files.push(PendingLanguageFile {
                         path,
                         oid: entry.oid,
-                        known_group,
+                        known_language,
                     });
                     if scan.pending_files.len() >= LANG_FILE_BATCH {
                         let batch = std::mem::take(&mut scan.pending_files);
@@ -555,7 +616,7 @@ impl GitReadEngine {
         let sample_oids = dedup_oids(
             &batch
                 .iter()
-                .filter(|item| item.known_group.is_none())
+                .filter(|item| item.known_language.is_none())
                 .map(|item| item.oid)
                 .collect::<Vec<_>>(),
         );
@@ -582,27 +643,15 @@ impl GitReadEngine {
             if size == 0 {
                 continue;
             }
-            if let Some(grouped) = item.known_group {
-                record_language_size(grouped, size, &mut scan.sizes, &mut scan.total_files);
+            if let Some(counted) = item.known_language {
+                record_language_stat(counted, size, &mut scan.stats);
             } else if size <= CONTENT_SIZE_LIMIT {
                 let Some(bytes) = samples.get(&item.oid) else {
                     continue;
                 };
-                tally_language(
-                    &item.path,
-                    size,
-                    bytes,
-                    &mut scan.sizes,
-                    &mut scan.total_files,
-                );
+                tally_language(&item.path, size, bytes, &mut scan.stats);
             } else {
-                tally_language(
-                    &item.path,
-                    size,
-                    &[],
-                    &mut scan.sizes,
-                    &mut scan.total_files,
-                );
+                tally_language(&item.path, size, &[], &mut scan.stats);
             }
         }
 

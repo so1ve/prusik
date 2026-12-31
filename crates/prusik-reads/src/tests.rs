@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use flate2::read::GzDecoder;
 use futures::executor::block_on;
+use gengo_language::Language;
 use http::StatusCode;
 use prusik_ports::{
     CommitRow, GitMetaReader, GitObjectReader, ObjectData, ObjectHeader, PortError,
@@ -24,8 +25,8 @@ use crate::wire::{content_disposition, fold_subject};
 use crate::{
     ArchiveFormat, ArchivePrefix, BlameRunOut, ByteChangesOut, GetArchiveParams, GetBlameParams,
     GetBlobParams, GetBranchParams, GetDiffParams, GetEntryParams, GetTagParams, GitReadEngine,
-    ListBranchesParams, ListCommitsParams, ListLanguagesParams, ListRefsParams, ListTagsParams,
-    ReadBudgets, ReadsError, TreeParams,
+    LanguageOut, ListBranchesParams, ListCommitsParams, ListLanguagesParams, ListRefsParams,
+    ListTagsParams, ReadBudgets, ReadsError, TreeParams,
 };
 
 const TEST_REPO_DID: &str = "did:plc:7iza6de2dwap2sbkpav7c6c6";
@@ -1504,6 +1505,16 @@ fn languages_group_tsx_fallback_typst_and_skip_vendor_and_empty_files() {
             out.total_size,
             Some((b"export const App = () => <div/>;\n".len() + b"= Hello Typst\n".len()) as u64)
         );
+        assert_eq!(out.languages[0].file_count, Some(1));
+        assert_eq!(
+            out.languages[0].color.as_deref(),
+            Some(Language::Typescript.hex())
+        );
+        assert_eq!(out.languages[1].file_count, Some(1));
+        assert_eq!(
+            out.languages[1].color.as_deref(),
+            Some(Language::Typst.hex())
+        );
 
         // Blank-only repo omits totalSize and totalFiles (never NaN).
         let blank_root = objects.put_tree(format, &[("100644", "empty.rs", empty_rs)]);
@@ -2257,6 +2268,240 @@ fn languages_zero_blob_read_fast_path_and_ambiguous_sample_classification() {
                 root_mixed, c_header, cpp_header, verilog_v, coq_v, ts_code, plain_html,
                 jinja_html, shebang_py,
             ])
+        );
+    });
+}
+
+#[test]
+fn languages_wire_json_reports_file_count_and_canonical_colors() {
+    block_on(async {
+        let format = ObjectFormat::Sha1;
+        let objects = MemoryObjectReader::new();
+        let repo_did = RepoDid::new(TEST_REPO_DID).unwrap();
+        let meta = Arc::new(MemRepoMetaStore::with_repo(repo_did.clone(), "main"));
+
+        let main_rs = objects.put_blob(format, b"fn main() { println!(\"hi\"); }\n");
+        let lib_rs = objects.put_blob(format, b"pub fn add(a: i32, b: i32) -> i32 { a + b }\n");
+        let server_go = objects.put_blob(format, b"package main\nfunc main() {}\n");
+        let app_ts = objects.put_blob(format, b"export const answer: number = 42;\n");
+        let app_tsx = objects.put_blob(format, b"export const App = () => <main />;\n");
+        let styles_css = objects.put_blob(format, b"body { color: #333; }\n");
+        let run_sh = objects.put_blob(format, b"#!/bin/sh\necho ok\n");
+        let init_fish = objects.put_blob(format, b"set -gx FOO bar\n");
+        let proof_v = objects.put_blob(
+            format,
+            b"Require Import Coq.Init.Logic.\nTheorem t : True. Proof. exact I. Qed.\n",
+        );
+        let prog_zena = objects.put_blob(format, b"let x = 1\n");
+
+        let root = objects.put_tree(
+            format,
+            &[
+                ("100644", "App.tsx", app_tsx),
+                ("100644", "app.ts", app_ts),
+                ("100644", "init.fish", init_fish),
+                ("100644", "lib.rs", lib_rs),
+                ("100644", "main.rs", main_rs),
+                ("100644", "prog.zena", prog_zena),
+                ("100644", "proof.v", proof_v),
+                ("100755", "run.sh", run_sh),
+                ("100644", "server.go", server_go),
+                ("100644", "styles.css", styles_css),
+            ],
+        );
+        let commit = objects.put_commit(
+            format,
+            root,
+            &[],
+            ("dev", "dev@example.com", 100, "+0000"),
+            "languages\n",
+        );
+        set_ref(&meta, &repo_did, "refs/heads/main", commit);
+
+        let engine = GitReadEngine::new(
+            repo_did,
+            Arc::clone(&objects) as Arc<dyn GitObjectReader>,
+            Arc::clone(&meta) as Arc<dyn GitMetaReader>,
+        );
+
+        let out = engine
+            .list_languages(ListLanguagesParams {
+                refspec: Some("main".into()),
+            })
+            .await
+            .unwrap();
+        let json = serde_json::to_value(&out).unwrap();
+        let langs = json["languages"].as_array().unwrap();
+
+        let by_name: HashMap<&str, &serde_json::Value> = langs
+            .iter()
+            .map(|entry| (entry["name"].as_str().unwrap(), entry))
+            .collect();
+
+        for entry in langs {
+            assert!(
+                entry.get("file_count").is_none(),
+                "wire JSON must use camelCase fileCount"
+            );
+        }
+
+        assert_eq!(by_name["Rust"]["fileCount"], 2);
+        assert_eq!(by_name["Rust"]["color"], Language::Rust.hex());
+
+        assert_eq!(by_name["Go"]["fileCount"], 1);
+        assert_eq!(by_name["Go"]["color"], Language::Go.hex());
+        assert_eq!(by_name["Go"]["color"], "#00ADD8");
+
+        assert_eq!(by_name["TypeScript"]["fileCount"], 2);
+        assert_eq!(by_name["TypeScript"]["color"], Language::Typescript.hex());
+
+        assert_eq!(by_name["CSS"]["fileCount"], 1);
+        assert_eq!(by_name["CSS"]["color"], Language::Css.hex());
+
+        assert_eq!(by_name["Shell"]["fileCount"], 2);
+        assert_eq!(by_name["Shell"]["color"], Language::Shell.hex());
+
+        assert_eq!(by_name["Rocq Prover"]["fileCount"], 1);
+        assert_eq!(by_name["Rocq Prover"]["color"], Language::Coq.hex());
+
+        assert_eq!(by_name["Zena"]["fileCount"], 1);
+        assert!(by_name["Zena"].get("color").is_none());
+
+        let file_count_sum: i64 = langs
+            .iter()
+            .map(|entry| entry["fileCount"].as_i64().unwrap())
+            .sum();
+        assert_eq!(file_count_sum, 10);
+        assert_eq!(json["totalFiles"], file_count_sum);
+        assert_eq!(out.total_files, Some(file_count_sum));
+
+        let legacy: LanguageOut =
+            serde_json::from_str(r#"{"name":"Rust","size":42,"percentage":100}"#).unwrap();
+        assert_eq!(legacy.file_count, None);
+        assert_eq!(legacy.color, None);
+    });
+}
+
+#[test]
+fn languages_oversized_files_skip_blob_reads_and_sample_small_shebangs() {
+    block_on(async {
+        let format = ObjectFormat::Sha1;
+        let objects = MemoryObjectReader::new();
+        let repo_did = RepoDid::new(TEST_REPO_DID).unwrap();
+        let meta = Arc::new(MemRepoMetaStore::with_repo(repo_did.clone(), "main"));
+
+        let oversized_len = 300 * 1024;
+
+        let mut big_rs_bytes = b"fn main() {}\n".to_vec();
+        big_rs_bytes.resize(oversized_len, b' ');
+        let big_rs = objects.put_blob(format, &big_rs_bytes);
+
+        let mut big_go_bytes = b"package main\nfunc main() {}\n".to_vec();
+        big_go_bytes.resize(oversized_len, b' ');
+        let big_go = objects.put_blob(format, &big_go_bytes);
+
+        // > 256 KiB `.h` with C++ heuristics inside: must NOT be sampled, so it
+        // falls back to gengo's default `.h` priority (`C`, not `C++`).
+        let mut big_h_bytes =
+            b"#include <iostream>\nnamespace ui {\nclass Widget {};\n}\n".to_vec();
+        big_h_bytes.resize(oversized_len, b' ');
+        let big_h = objects.put_blob(format, &big_h_bytes);
+
+        // > 256 KiB extensionless Python shebang script: must NOT be sampled
+        // and must be excluded (`Language::pick` returns `None`).
+        let mut big_extless_bytes = b"#!/usr/bin/env python3\nprint('huge')\n".to_vec();
+        big_extless_bytes.resize(oversized_len, b' ');
+        let big_extless = objects.put_blob(format, &big_extless_bytes);
+
+        // <= 256 KiB extensionless Python shebang script: IS sampled and
+        // counted with Python's fileCount and hex color.
+        let small_shebang_bytes = b"#!/usr/bin/env python3\nprint('ok')\n";
+        let small_shebang = objects.put_blob(format, small_shebang_bytes);
+
+        let root = objects.put_tree(
+            format,
+            &[
+                ("100644", "big.go", big_go),
+                ("100644", "big.h", big_h),
+                ("100644", "big.rs", big_rs),
+                ("100755", "big_script", big_extless),
+                ("100755", "small_script", small_shebang),
+            ],
+        );
+        let commit = objects.put_commit(
+            format,
+            root,
+            &[],
+            ("dev", "dev@example.com", 100, "+0000"),
+            "oversized\n",
+        );
+        meta.add_commit(
+            &repo_did,
+            CommitRow {
+                oid: commit,
+                tree_oid: root,
+                parents: vec![],
+                author_time: 100,
+                committer_time: 100,
+                author_line: "dev <dev@example.com>".into(),
+                summary: "oversized".into(),
+            },
+        );
+        set_ref(&meta, &repo_did, "refs/heads/main", commit);
+
+        let engine = GitReadEngine::new(
+            repo_did,
+            Arc::clone(&objects) as Arc<dyn GitObjectReader>,
+            Arc::clone(&meta) as Arc<dyn GitMetaReader>,
+        );
+
+        objects.reset_counts();
+        let out = engine
+            .list_languages(ListLanguagesParams {
+                refspec: Some("main".into()),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(objects.read_calls(), 0);
+        let read_set: HashSet<Oid> = objects.read_oids().into_iter().collect();
+        assert!(!read_set.contains(&big_rs));
+        assert!(!read_set.contains(&big_go));
+        assert!(!read_set.contains(&big_h));
+        assert!(!read_set.contains(&big_extless));
+        assert_eq!(read_set, HashSet::from([root, small_shebang]));
+
+        let by_name: HashMap<&str, &LanguageOut> = out
+            .languages
+            .iter()
+            .map(|lang| (lang.name.as_str(), lang))
+            .collect();
+        assert_eq!(by_name.len(), 4);
+        assert!(!by_name.contains_key("C++"));
+
+        assert_eq!(by_name["Rust"].size, oversized_len as u64);
+        assert_eq!(by_name["Rust"].file_count, Some(1));
+        assert_eq!(by_name["Rust"].color.as_deref(), Some(Language::Rust.hex()));
+
+        assert_eq!(by_name["Go"].size, oversized_len as u64);
+        assert_eq!(by_name["Go"].file_count, Some(1));
+        assert_eq!(by_name["Go"].color.as_deref(), Some(Language::Go.hex()));
+
+        assert_eq!(by_name["C"].size, oversized_len as u64);
+        assert_eq!(by_name["C"].file_count, Some(1));
+        assert_eq!(by_name["C"].color.as_deref(), Some(Language::C.hex()));
+
+        assert_eq!(by_name["Python"].size, small_shebang_bytes.len() as u64);
+        assert_eq!(by_name["Python"].file_count, Some(1));
+        assert_eq!(
+            by_name["Python"].color.as_deref(),
+            Some(Language::Python.hex())
+        );
+
+        assert_eq!(out.total_files, Some(4));
+        assert_eq!(
+            out.total_size,
+            Some((3 * oversized_len + small_shebang_bytes.len()) as u64)
         );
     });
 }
