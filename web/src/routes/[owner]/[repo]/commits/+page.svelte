@@ -4,6 +4,7 @@
 	import RefSwitcher from '#lib/components/RefSwitcher.svelte';
 	import StateBox from '#lib/components/StateBox.svelte';
 	import { listCommits } from '#lib/knot/git.ts';
+	import { getAuthorProfile } from '#lib/knot/identity.svelte.ts';
 	import type { CommitSummary } from '#lib/knot/types.ts';
 	import { useRepoContext } from '#lib/state/repo-context.svelte.ts';
 	import { uiState } from '#lib/state/ui.svelte.ts';
@@ -83,13 +84,15 @@
 	let filtered = $derived.by(() => {
 		const q = filter.trim().toLowerCase();
 		if (!q) return commits;
-		return commits.filter(
-			(c) =>
+		return commits.filter((c) => {
+			const handle = c.authorHandle ?? getAuthorProfile(c.authorKey)?.handle;
+			return (
 				c.message.toLowerCase().includes(q) ||
 				c.author.toLowerCase().includes(q) ||
-				(c.authorHandle && c.authorHandle.toLowerCase().includes(q)) ||
+				(handle && handle.toLowerCase().includes(q)) ||
 				c.fullSha.toLowerCase().startsWith(q)
-		);
+			);
+		});
 	});
 </script>
 

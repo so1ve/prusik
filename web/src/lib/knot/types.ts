@@ -22,7 +22,7 @@ export interface LanguageStat {
 export interface GitRef {
 	name: string;
 	sha: string;
-	updatedAt: string;
+	updatedAt?: string;
 	isDefault?: boolean;
 }
 
@@ -44,6 +44,7 @@ export interface CommitMeta {
 	fullSha: string;
 	message: string;
 	author: string;
+	authorKey?: string;
 	authorHandle?: string;
 	authorAvatar?: string;
 	date: string;
@@ -149,10 +150,10 @@ export interface Repo {
 	name: string;
 	description: string;
 	defaultBranch: string;
+	headOid?: string;
 	isEmpty: boolean;
 	updatedAt: string;
-	lastCommit?: CommitMeta;
-	languages: LanguageStat[];
+	createdAtMs: number;
 	cloneUrl: string;
 	didCloneUrl: string;
 	externalUrl?: string;

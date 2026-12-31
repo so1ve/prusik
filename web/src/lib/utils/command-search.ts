@@ -1,3 +1,4 @@
+import { peekRepoLanguages } from '#lib/knot/git.ts';
 import type { GitRef, OwnerProfile, Repo } from '#lib/knot/types.ts';
 import type { Theme } from '#lib/state/theme.svelte.ts';
 import { fuzzyMatch, splitHighlights, type TextSpan } from './fuzzy.ts';
@@ -128,7 +129,7 @@ export function buildCommandPalette(input: CommandSearchInput): {
 			kind: 'repo',
 			title: r.name,
 			detail: r.owner,
-			badge: r.languages[0]?.name,
+			badge: peekRepoLanguages(r.id, r.headOid ?? r.defaultBranch)?.[0]?.name,
 			fullText: `${r.owner}/${r.name}`,
 			titleStart: r.owner.length + 1,
 			run: () => actions.go(`/${encodeURIComponent(r.owner)}/${encodeURIComponent(r.name)}`)

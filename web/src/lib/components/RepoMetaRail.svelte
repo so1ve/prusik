@@ -10,6 +10,8 @@
 	let gitRef = $derived(repoCtx.gitRef);
 	let branches = $derived(repoCtx.branches);
 	let tags = $derived(repoCtx.tags);
+	let languages = $derived(repoCtx.languages);
+	let updatedAt = $derived(repoCtx.headCommit?.date || repo.updatedAt);
 	let visibleTags = $derived(tags.slice(0, 4));
 </script>
 
@@ -26,10 +28,10 @@
 					{/if}
 				</li>
 			{/if}
-			{#if repo.updatedAt}
+			{#if updatedAt}
 				<li class="detail-row">
 					<Clock size={13.5} strokeWidth={1.75} />
-					<span class="detail-val">Updated {repo.updatedAt}</span>
+					<span class="detail-val">Updated {updatedAt}</span>
 				</li>
 			{/if}
 		</ul>
@@ -70,10 +72,10 @@
 		</section>
 	{/if}
 
-	{#if repo.languages.length > 0}
+	{#if languages.length > 0}
 		<section class="meta-section">
 			<h2 class="meta-heading">Languages</h2>
-			<LanguageBar languages={repo.languages} variant="rail" />
+			<LanguageBar {languages} variant="rail" />
 		</section>
 	{/if}
 </div>

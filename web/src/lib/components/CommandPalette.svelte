@@ -20,7 +20,7 @@
 	import MaterialIcon from '#lib/components/MaterialIcon.svelte';
 	import ScrollArea from '#lib/components/ScrollArea.svelte';
 	import { getCachedFiles, getFileIndexStatus, indexRepoFiles } from '#lib/knot/file-index.ts';
-	import { listBranches, listOwners, listRepos, listTags } from '#lib/knot/git.ts';
+	import { getRepoRefs, listOwners, listRepos } from '#lib/knot/git.ts';
 	import type { GitRef, OwnerProfile, Repo } from '#lib/knot/types.ts';
 	import { themeState } from '#lib/state/theme.svelte.ts';
 	import { uiState } from '#lib/state/ui.svelte.ts';
@@ -98,14 +98,14 @@
 		const ref = activeRef;
 		const ac = new AbortController();
 
-		Promise.all([listBranches(repoId).catch(() => []), listTags(repoId).catch(() => [])]).then(
-			([b, t]) => {
+		getRepoRefs(repoId)
+			.catch(() => ({ defaultBranch: 'main', branches: [] as GitRef[], tags: [] as GitRef[] }))
+			.then(({ branches: b, tags: t }) => {
 				if (!ac.signal.aborted) {
 					branches = b;
 					tags = t;
 				}
-			}
-		);
+			});
 
 		const initialStatus = getFileIndexStatus(repoId, ref);
 		indexCapped = initialStatus.capped;

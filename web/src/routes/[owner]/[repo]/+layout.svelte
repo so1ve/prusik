@@ -10,8 +10,9 @@
 	import {
 		getArchiveLinks,
 		getOwner,
-		listBranches,
-		listTags,
+		getRepoHeadCommit,
+		getRepoLanguages,
+		getRepoRefs,
 		resolveRepo
 	} from '#lib/knot/git.ts';
 	import { listIssues, listPulls } from '#lib/knot/social.ts';
@@ -38,21 +39,35 @@
 	let repo = $derived(repoReq.data);
 
 	const refsReq = new AsyncResource(
+		() => (repo && !repo.isEmpty ? getRepoRefs(repo.id).catch(() => undefined) : null),
+		''
+	);
+
+	const headCommitReq = new AsyncResource(
 		() =>
 			repo && !repo.isEmpty
-				? Promise.all([
-						listBranches(repo.id).catch(() => []),
-						listTags(repo.id).catch(() => [])
-					])
+				? getRepoHeadCommit(repo.id, repo.headOid ?? repo.defaultBranch).catch(() => undefined)
 				: null,
 		''
 	);
 
-	const metaReq = new AsyncResource(
+	const langsReq = new AsyncResource(
+		() =>
+			repo && !repo.isEmpty
+				? getRepoLanguages(repo.id, repo.headOid ?? repo.defaultBranch).catch(() => [])
+				: null,
+		''
+	);
+
+	const ownerReq = new AsyncResource(
+		() => (repo ? getOwner(repo.ownerDid).catch(() => undefined) : null),
+		''
+	);
+
+	const socialReq = new AsyncResource(
 		() =>
 			repo
 				? Promise.all([
-						getOwner(repo.ownerDid).catch(() => undefined),
 						listIssues(repo.id, repo.defaultBranch).catch(() => []),
 						listPulls(repo.id, repo.defaultBranch).catch(() => [])
 					])
@@ -60,19 +75,21 @@
 		''
 	);
 
-	let ownerProfile = $derived(metaReq.data?.[0]);
+	let ownerProfile = $derived(ownerReq.data);
 	let openIssuesCount = $derived(
-		metaReq.data ? metaReq.data[1].filter((i) => i.state === 'open').length : undefined
+		socialReq.data ? socialReq.data[0].filter((i) => i.state === 'open').length : undefined
 	);
 	let openPullsCount = $derived(
-		metaReq.data ? metaReq.data[2].filter((p) => p.state === 'open').length : undefined
+		socialReq.data ? socialReq.data[1].filter((p) => p.state === 'open').length : undefined
 	);
 
 	setRepoContext({
 		getRepo: () => repo!,
-		getBranches: () => refsReq.data?.[0] ?? [],
-		getTags: () => refsReq.data?.[1] ?? [],
-		getRefsLoading: () => refsReq.loading
+		getBranches: () => refsReq.data?.branches ?? [],
+		getTags: () => refsReq.data?.tags ?? [],
+		getRefsLoading: () => refsReq.loading,
+		getLanguages: () => langsReq.data ?? [],
+		getHeadCommit: () => headCommitReq.data
 	});
 
 	let activeTab = $derived.by(() => {

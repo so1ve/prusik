@@ -18,6 +18,7 @@
 		<div class="commit-left">
 			<AuthorChip
 				author={commit.author}
+				authorKey={commit.authorKey}
 				handle={commit.authorHandle}
 				avatar={commit.authorAvatar}
 				size={18}

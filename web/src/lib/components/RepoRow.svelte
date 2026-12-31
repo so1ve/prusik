@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { ArrowUpRight } from '@lucide/svelte';
+	import { getRepoHeadCommit, getRepoLanguages } from '#lib/knot/git.ts';
 	import type { Repo } from '#lib/knot/types.ts';
+	import { AsyncResource } from '#lib/state/async.svelte.ts';
 	import { ownerHref, repoHref } from '#lib/utils/format.ts';
 
 	interface Props {
@@ -13,6 +15,22 @@
 
 	let ownerUrl = $derived(ownerHref(repo.owner));
 	let repoUrl = $derived(repoHref(repo.owner, repo.name));
+	let headRef = $derived(repo.headOid ?? repo.defaultBranch);
+
+	const headCommitReq = new AsyncResource(
+		() => (repo.isEmpty ? null : getRepoHeadCommit(repo.id, headRef).catch(() => undefined)),
+		''
+	);
+	const langsReq = new AsyncResource(
+		() => (repo.isEmpty ? null : getRepoLanguages(repo.id, headRef).catch(() => [])),
+		''
+	);
+
+	let headCommit = $derived(headCommitReq.data);
+	let topLang = $derived(langsReq.data?.[0]);
+	let commitSha = $derived(headCommit?.sha ?? repo.headOid?.slice(0, 7));
+	let commitFullSha = $derived(headCommit?.fullSha ?? repo.headOid);
+	let updatedLabel = $derived(headCommit?.date || (repo.isEmpty ? repo.updatedAt : ''));
 </script>
 
 <div class="typo-row repo-row {standalone ? 'is-card' : ''}">
@@ -34,29 +52,33 @@
 		{/if}
 
 		<div class="meta-row repo-meta">
-			{#if repo.languages[0]}
+			{#if topLang}
 				<span class="lang-item">
-					<span class="lang-dot" style="background:{repo.languages[0].color};"></span>
-					<span>{repo.languages[0].name}</span>
+					<span class="lang-dot" style="background:{topLang.color};"></span>
+					<span>{topLang.name}</span>
 				</span>
 			{/if}
-			{#if repo.lastCommit}
+			{#if repo.isEmpty}
+				<span>Empty repository</span>
+			{:else if commitFullSha && commitSha}
 				<a
-					href="{repoUrl}/commits/{repo.lastCommit.fullSha}"
+					href="{repoUrl}/commits/{commitFullSha}"
 					class="mono sha-link hover-underline row-above"
 				>
-					{repo.lastCommit.sha}
+					{commitSha}
 				</a>
-				<span class="commit-msg truncate">{repo.lastCommit.message}</span>
-			{:else}
-				<span>Empty repository</span>
+				{#if headCommit}
+					<span class="commit-msg truncate">{headCommit.message}</span>
+				{:else if headCommitReq.loading}
+					<span class="skel commit-skel" aria-hidden="true"></span>
+				{/if}
 			{/if}
 		</div>
 	</div>
 
 	<div class="repo-right">
-		{#if repo.updatedAt}
-			<span class="updated mono tabular">{repo.updatedAt}</span>
+		{#if updatedLabel}
+			<span class="updated mono tabular">{updatedLabel}</span>
 		{/if}
 		<span class="open-cue" aria-hidden="true">
 			<ArrowUpRight size={14} strokeWidth={1.75} />
@@ -139,9 +161,17 @@
 		display: none;
 		max-width: 448px;
 	}
+	.commit-skel {
+		display: none;
+		height: 11px;
+		width: 180px;
+	}
 	@media (min-width: 640px) {
 		.commit-msg {
 			display: inline;
+		}
+		.commit-skel {
+			display: inline-block;
 		}
 	}
 	.repo-right {

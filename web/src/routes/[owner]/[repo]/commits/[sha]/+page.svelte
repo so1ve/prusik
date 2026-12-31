@@ -80,6 +80,7 @@
 			<div class="meta-row commit-author-row">
 				<AuthorChip
 					author={commit.author}
+					authorKey={commit.authorKey}
 					handle={commit.authorHandle}
 					avatar={commit.authorAvatar}
 					size={20}

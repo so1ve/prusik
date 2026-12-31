@@ -20,6 +20,7 @@
 	let repo = $derived(repoCtx.repo);
 	let repoBase = $derived(repoCtx.base);
 	let gitRef = $derived(repoCtx.gitRef);
+	let languages = $derived(repoCtx.languages);
 	let parentDir = $derived(
 		dirPath.includes('/') ? dirPath.slice(0, dirPath.lastIndexOf('/')) : ''
 	);
@@ -29,7 +30,10 @@
 		'Failed to load files.'
 	);
 	let listing = $derived(listingReq.data);
-	let topCommit = $derived(listing?.lastCommit ?? repo.lastCommit);
+	let topCommit = $derived(
+		listing?.lastCommit ??
+			(dirPath === '' && gitRef === repo.defaultBranch ? repoCtx.headCommit : undefined)
+	);
 </script>
 
 {#if repo.isEmpty}
@@ -40,7 +44,7 @@
 	</StateBox>
 {:else}
 	<div class="file-table">
-		<CommitStrip commit={topCommit} {repoBase} />
+		<CommitStrip commit={topCommit} loading={listingReq.loading && !topCommit} {repoBase} />
 
 		<ScrollArea class="rows-scroll" x="hidden" y="scroll">
 			<div class="rows">
@@ -109,8 +113,8 @@
 			</div>
 		</ScrollArea>
 
-		{#if showLanguages && repo.languages.length > 0}
-			<LanguageBar languages={repo.languages} variant="strip" />
+		{#if showLanguages && languages.length > 0}
+			<LanguageBar {languages} variant="strip" />
 		{/if}
 	</div>
 {/if}

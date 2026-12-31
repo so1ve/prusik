@@ -24,11 +24,15 @@
 	});
 
 	const profileReq = new AsyncResource(
-		() => (handle ? Promise.all([getOwner(handle), listRepos(handle)]) : null),
-		'Failed to load profile.'
+		() => (handle ? getOwner(handle).catch(() => null) : null),
+		''
 	);
-	let profile = $derived(profileReq.data?.[0] ?? null);
-	let repos = $derived(profileReq.data?.[1] ?? []);
+	const reposReq = new AsyncResource(
+		() => (handle ? listRepos(handle) : null),
+		'Failed to load repositories.'
+	);
+	let profile = $derived(profileReq.data ?? null);
+	let repos = $derived(reposReq.data ?? []);
 
 	const activityReq = new AsyncResource(
 		() => (activityRequested && handle ? listOwnerCommits(handle) : null),
@@ -89,7 +93,7 @@
 
 	<FolderTabs
 		items={[
-			{ id: 'repos', label: 'Repositories', count: profileReq.loading ? undefined : repos.length },
+			{ id: 'repos', label: 'Repositories', count: reposReq.loading ? undefined : repos.length },
 			{ id: 'activity', label: 'Activity' }
 		]}
 		activeId={tab}
@@ -101,7 +105,7 @@
 		{#key tab}
 			<div class={switched ? 'view-fade' : ''}>
 				{#if tab === 'repos'}
-					{#if profileReq.loading && repos.length === 0}
+					{#if reposReq.loading && repos.length === 0}
 						<div class="list-divided">
 							{#each [0, 1] as i (i)}
 								<div class="skel-repo">
@@ -110,11 +114,11 @@
 								</div>
 							{/each}
 						</div>
-					{:else if profileReq.error}
+					{:else if reposReq.error}
 						<StateBox
-							message={profileReq.error}
+							message={reposReq.error}
 							actionLabel="Retry"
-							onaction={() => profileReq.retry()}
+							onaction={() => reposReq.retry()}
 						/>
 					{:else if repos.length === 0}
 						<StateBox message="No public repositories hosted on this knot." />

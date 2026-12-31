@@ -1,5 +1,5 @@
 import { formatRelativeTime, parseTimestampMs } from '#lib/utils/time.ts';
-import { resolveOwnerByDid } from './identity.ts';
+import { resolveOwnerByDid } from './identity.svelte.ts';
 import type { Comment, Issue, OwnerProfile, PullRequest } from './types.ts';
 import { CONCURRENCY, HttpError, cached, mapConcurrent, paginateXrpc } from './xrpc.ts';
 

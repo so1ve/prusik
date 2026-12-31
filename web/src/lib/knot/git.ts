@@ -1,14 +1,14 @@
 import { formatBytes, splitCommitMessage } from '#lib/utils/format.ts';
 import { formatRelativeTime, parseTimestampMs } from '#lib/utils/time.ts';
 import {
-	enrichCommitMeta,
-	enrichCommitSummaries,
+	commitMetaFromWire,
+	commitSummariesFromWire,
 	resolveHandleToDid,
 	resolveOwnerByDid,
+	resolveOwnerHandle,
 	tangledUrl,
-	type WireCommit,
-	type WireSignature
-} from './identity.ts';
+	type WireCommit
+} from './identity.svelte.ts';
 import type {
 	ArchiveLink,
 	BlobContent,
@@ -38,11 +38,15 @@ import {
 } from './xrpc.ts';
 
 const MAX_LIST_REPOS_PAGES = 5;
+const MAX_LIST_REFS_PAGES = 3;
 const MAX_TEXT_BLOB_BYTES = 1_500_000;
 const MAX_IMAGE_BLOB_BYTES = 5_000_000;
 const MAX_DIFF_FILE_BYTES = 512_000;
 const MAX_HYDRATED_DIFF_FILES = 40;
+const HEAD_TS_STORAGE_KEY = 'prusik:head-ts:v1';
+const MAX_STORED_HEAD_TS = 64;
 
+const EXACT_OID_RE = /^[0-9a-f]{40}([0-9a-f]{24})?$/i;
 const UTF8 = new TextDecoder();
 
 const IMAGE_MIME: Record<string, string> = {
@@ -70,24 +74,10 @@ interface WireManifestRecord {
 	};
 }
 
-interface WireListBranches {
-	branches: {
-		name: string;
-		oid: string;
-		message: string;
-		author: WireSignature;
-		committer: WireSignature;
-	}[];
-	defaultBranch?: string;
-}
-
-interface WireListTags {
-	tags: {
-		name: string;
-		oid: string;
-		author: WireSignature;
-		annotation?: { tagger?: WireSignature };
-	}[];
+interface WireListRefs {
+	refs: { ref: string; sha: string }[];
+	cursor?: string;
+	defaultBranch?: { ref: string; head?: string };
 }
 
 interface WireListLanguages {
@@ -140,8 +130,32 @@ interface WireDiffOut {
 	stats?: { insertions: number; deletions: number };
 }
 
-const branchesCache = new Map<string, Promise<WireListBranches>>();
-const tagsCache = new Map<string, Promise<GitRef[]>>();
+interface RepoStub {
+	id: string;
+	owner: string;
+	ownerDid: string;
+	name: string;
+	description: string;
+	createdAt?: string;
+	createdAtMs: number;
+	cloneUrl: string;
+	didCloneUrl: string;
+	externalUrl?: string;
+}
+
+export interface RepoRefs {
+	defaultBranch: string;
+	headOid?: string;
+	branches: GitRef[];
+	tags: GitRef[];
+}
+
+const refsCache = new Map<string, Promise<RepoRefs>>();
+const refOidMap = new Map<string, Map<string, string>>();
+const repoHydrateCache = new Map<string, Promise<Repo>>();
+const languagesCache = new Map<string, Promise<LanguageStat[]>>();
+const languagesSyncCache = new Map<string, LanguageStat[]>();
+const headCommitCache = new Map<string, Promise<CommitSummary | undefined>>();
 const treeCache = new Map<string, Promise<TreeListing>>();
 const blobCache = new Map<string, Promise<BlobContent | undefined>>();
 const imageUrlCache = new Map<string, Promise<string | undefined>>();
@@ -150,6 +164,57 @@ const commitsCache = new Map<string, Promise<CommitPage>>();
 const fileLastCommitCache = new Map<string, Promise<CommitMeta | undefined>>();
 const commitDetailCache = new Map<string, Promise<CommitDetail | undefined>>();
 const diffCache = new Map<string, Promise<{ files: DiffFile[]; added: number; removed: number }>>();
+
+let headTsLoaded = false;
+const headTimestampCache = new Map<string, number>();
+
+function ensureHeadTimestampsLoaded(): void {
+	if (headTsLoaded || typeof localStorage === 'undefined') return;
+	headTsLoaded = true;
+	try {
+		const raw = localStorage.getItem(HEAD_TS_STORAGE_KEY);
+		if (!raw) return;
+		const parsed = JSON.parse(raw) as Record<string, unknown>;
+		if (!parsed || typeof parsed !== 'object') return;
+		for (const [oid, ts] of Object.entries(parsed)) {
+			if (typeof ts === 'number' && Number.isFinite(ts)) {
+				headTimestampCache.set(oid, ts);
+			}
+		}
+	} catch {
+		// ignore storage errors
+	}
+}
+
+function peekHeadTimestampMs(oid?: string): number | undefined {
+	if (!oid) return undefined;
+	ensureHeadTimestampsLoaded();
+	return headTimestampCache.get(oid);
+}
+
+function rememberHeadTimestamp(oid: string, timestampMs: number): void {
+	if (!oid || !Number.isFinite(timestampMs) || timestampMs <= 0) return;
+	ensureHeadTimestampsLoaded();
+	if (headTimestampCache.get(oid) === timestampMs) return;
+	headTimestampCache.set(oid, timestampMs);
+	if (headTimestampCache.size > MAX_STORED_HEAD_TS) {
+		const oldest = headTimestampCache.keys().next().value;
+		if (oldest) headTimestampCache.delete(oldest);
+	}
+	if (typeof localStorage === 'undefined') return;
+	try {
+		localStorage.setItem(
+			HEAD_TS_STORAGE_KEY,
+			JSON.stringify(Object.fromEntries(headTimestampCache))
+		);
+	} catch {
+		// ignore quota/private-mode errors
+	}
+}
+
+function resolveReadRef(repoId: string, ref: string): string {
+	return refOidMap.get(repoId)?.get(ref) ?? ref;
+}
 
 function isBinaryBytes(bytes: Uint8Array): boolean {
 	const limit = Math.min(bytes.length, 8192);
@@ -166,10 +231,14 @@ function imageMimeFor(path: string): { ext: string; mime?: string } {
 
 async function fetchBlobBytes(
 	repoId: string,
-	ref: string,
+	resolvedRef: string,
 	cleanPath: string
 ): Promise<{ rawUrl: string; bytes: Uint8Array } | undefined> {
-	const rawUrl = xrpcUrl('org.tangled.git.getBlob', { repo: repoId, ref, path: cleanPath });
+	const rawUrl = xrpcUrl('org.tangled.git.getBlob', {
+		repo: repoId,
+		ref: resolvedRef,
+		path: cleanPath
+	});
 	const res = await fetch(rawUrl);
 	if (res.status === 404) return undefined;
 	if (!res.ok) throw new HttpError(res.status, `Failed to load ${cleanPath} (${res.status})`);
@@ -239,12 +308,6 @@ function hydrateFileDiffLines(
 	return { lines, added, removed };
 }
 
-function fetchBranchesRaw(repoId: string): Promise<WireListBranches> {
-	return cached(branchesCache, repoId, () =>
-		fetchJson<WireListBranches>('org.tangled.git.listBranches', { repo: repoId, limit: 100 })
-	);
-}
-
 function formatLanguages(langsOut: WireListLanguages): LanguageStat[] {
 	const totalSize =
 		langsOut.totalSize ?? langsOut.languages.reduce((acc, item) => acc + item.size, 0);
@@ -273,7 +336,85 @@ function formatLanguages(langsOut: WireListLanguages): LanguageStat[] {
 	return languages;
 }
 
-const loadAllRepos = cachedOnce<Repo[]>(async () => {
+export function getRepoRefs(repoId: string): Promise<RepoRefs> {
+	return cached(refsCache, repoId, async () => {
+		const allRefs: { ref: string; sha: string }[] = [];
+		let defaultRef: string | undefined;
+		let defaultHead: string | undefined;
+		let cursor: string | undefined;
+
+		for (let page = 0; page < MAX_LIST_REFS_PAGES; page++) {
+			const res = await fetchJson<WireListRefs>('org.tangled.git.listRefs', {
+				repo: repoId,
+				limit: 1000,
+				cursor
+			});
+			if (page === 0 && res.defaultBranch) {
+				defaultRef = res.defaultBranch.ref;
+				defaultHead = res.defaultBranch.head;
+			}
+			allRefs.push(...res.refs);
+			if (!res.cursor || res.refs.length === 0) break;
+			cursor = res.cursor;
+		}
+
+		const oidLookup = new Map<string, string>();
+		const rawBranches: { name: string; fullSha: string }[] = [];
+		const rawTags: { name: string; fullSha: string }[] = [];
+
+		for (const item of allRefs) {
+			if (item.ref.startsWith('refs/heads/')) {
+				const name = item.ref.slice('refs/heads/'.length);
+				rawBranches.push({ name, fullSha: item.sha });
+			} else if (item.ref.startsWith('refs/tags/')) {
+				const name = item.ref.slice('refs/tags/'.length);
+				rawTags.push({ name, fullSha: item.sha });
+			}
+		}
+
+		for (const tag of rawTags) {
+			oidLookup.set(tag.name, tag.fullSha);
+			oidLookup.set(`refs/tags/${tag.name}`, tag.fullSha);
+		}
+		for (const branch of rawBranches) {
+			oidLookup.set(branch.name, branch.fullSha);
+			oidLookup.set(`refs/heads/${branch.name}`, branch.fullSha);
+		}
+		refOidMap.set(repoId, oidLookup);
+
+		const strippedDefault = defaultRef?.startsWith('refs/heads/')
+			? defaultRef.slice('refs/heads/'.length)
+			: defaultRef;
+		const defaultBranch = strippedDefault || rawBranches[0]?.name || 'main';
+		const headOid =
+			defaultHead ||
+			rawBranches.find((b) => b.name === defaultBranch)?.fullSha ||
+			rawBranches[0]?.fullSha;
+
+		const branches: GitRef[] = rawBranches
+			.map((b) => ({
+				name: b.name,
+				sha: b.fullSha.slice(0, 7),
+				isDefault: b.name === defaultBranch
+			}))
+			.sort((a, b) => {
+				if (a.isDefault && !b.isDefault) return -1;
+				if (!a.isDefault && b.isDefault) return 1;
+				return a.name.localeCompare(b.name);
+			});
+
+		const tags: GitRef[] = rawTags
+			.map((t) => ({
+				name: t.name,
+				sha: t.fullSha.slice(0, 7)
+			}))
+			.sort((a, b) => b.name.localeCompare(a.name, undefined, { numeric: true }));
+
+		return { defaultBranch, headOid, branches, tags };
+	});
+}
+
+const loadRepoManifests = cachedOnce<RepoStub[]>(async () => {
 	const entries = await paginateXrpc<{ did: string; active?: boolean }, WireListRepos>(
 		'com.atproto.sync.listRepos',
 		{ limit: 100 },
@@ -283,10 +424,18 @@ const loadAllRepos = cachedOnce<Repo[]>(async () => {
 	const dids = entries.filter((e) => e.active !== false).map((e) => e.did);
 	const origin = originForLinks();
 
-	const hydrated = await mapConcurrent(
+	const manifests = await mapConcurrent(
 		dids,
 		CONCURRENCY,
-		async (repoDid): Promise<{ repo: Repo; updatedAtMs: number } | null> => {
+		async (
+			repoDid
+		): Promise<{
+			repoDid: string;
+			name: string;
+			ownerDid: string;
+			description: string;
+			createdAt?: string;
+		} | null> => {
 			try {
 				const manifest = await fetchJson<WireManifestRecord>('com.atproto.repo.getRecord', {
 					repo: repoDid,
@@ -296,53 +445,12 @@ const loadAllRepos = cachedOnce<Repo[]>(async () => {
 				const name = manifest.value.declaration?.name?.trim();
 				const ownerDid = manifest.value.declaration?.owner?.trim();
 				if (!name || !ownerDid) return null;
-
-				const [ownerProfile, branchesOut, langsOut] = await Promise.all([
-					resolveOwnerByDid(ownerDid),
-					fetchBranchesRaw(repoDid).catch((): WireListBranches => ({ branches: [] })),
-					fetchJson<WireListLanguages>('org.tangled.git.listLanguages', { repo: repoDid }).catch(
-						(): WireListLanguages => ({ languages: [] })
-					)
-				]);
-
-				const defaultBranchName =
-					branchesOut.defaultBranch || branchesOut.branches[0]?.name || 'main';
-				const defaultBranchInfo =
-					branchesOut.branches.find((b) => b.name === defaultBranchName) ?? branchesOut.branches[0];
-
-				const lastCommit = defaultBranchInfo
-					? await enrichCommitMeta(
-							defaultBranchInfo.oid,
-							defaultBranchInfo.message,
-							defaultBranchInfo.author,
-							defaultBranchInfo.committer,
-							ownerProfile.handle
-						)
-					: undefined;
-
-				const updatedIso =
-					defaultBranchInfo?.committer.when ||
-					defaultBranchInfo?.author.when ||
-					manifest.value.createdAt;
-				const ownerHandle = ownerProfile.handle;
-
 				return {
-					updatedAtMs: parseTimestampMs(updatedIso),
-					repo: {
-						id: repoDid,
-						owner: ownerHandle,
-						ownerDid,
-						name,
-						description: manifest.value.description?.trim() ?? '',
-						defaultBranch: defaultBranchName,
-						isEmpty: branchesOut.branches.length === 0,
-						updatedAt: formatRelativeTime(updatedIso),
-						lastCommit,
-						languages: formatLanguages(langsOut),
-						cloneUrl: `${origin}/${ownerHandle}/${name}`,
-						didCloneUrl: `${origin}/${repoDid}`,
-						externalUrl: tangledUrl(ownerHandle, name)
-					}
+					repoDid,
+					name,
+					ownerDid,
+					description: manifest.value.description?.trim() ?? '',
+					createdAt: manifest.value.createdAt
 				};
 			} catch {
 				return null;
@@ -350,37 +458,95 @@ const loadAllRepos = cachedOnce<Repo[]>(async () => {
 		}
 	);
 
-	return hydrated
-		.filter((item): item is { repo: Repo; updatedAtMs: number } => item !== null)
-		.sort((a, b) => b.updatedAtMs - a.updatedAtMs || a.repo.name.localeCompare(b.repo.name))
-		.map((item) => item.repo);
+	const valid = manifests.filter((m): m is NonNullable<typeof m> => m !== null);
+	const uniqueOwnerDids = [...new Set(valid.map((m) => m.ownerDid))];
+	const ownerHandles = new Map<string, string>();
+	await mapConcurrent(uniqueOwnerDids, CONCURRENCY, async (did) => {
+		ownerHandles.set(did, await resolveOwnerHandle(did));
+	});
+
+	return valid.map((m) => {
+		const ownerHandle = ownerHandles.get(m.ownerDid) ?? m.ownerDid;
+		return {
+			id: m.repoDid,
+			owner: ownerHandle,
+			ownerDid: m.ownerDid,
+			name: m.name,
+			description: m.description,
+			createdAt: m.createdAt,
+			createdAtMs: parseTimestampMs(m.createdAt),
+			cloneUrl: `${origin}/${ownerHandle}/${m.name}`,
+			didCloneUrl: `${origin}/${m.repoDid}`,
+			externalUrl: tangledUrl(ownerHandle, m.name)
+		};
+	});
 });
 
-export function listRepos(owner?: string): Promise<Repo[]> {
-	const all = loadAllRepos();
-	if (!owner) return all;
-	const needle = owner.toLowerCase();
-	return all.then((repos) =>
-		repos.filter((r) => r.owner.toLowerCase() === needle || r.ownerDid.toLowerCase() === needle)
+function hydrateRepo(stub: RepoStub): Promise<Repo> {
+	return cached(repoHydrateCache, stub.id, async () => {
+		const refs = await getRepoRefs(stub.id).catch(
+			(): RepoRefs => ({ defaultBranch: 'main', branches: [], tags: [] })
+		);
+		return {
+			id: stub.id,
+			owner: stub.owner,
+			ownerDid: stub.ownerDid,
+			name: stub.name,
+			description: stub.description,
+			defaultBranch: refs.defaultBranch,
+			headOid: refs.headOid,
+			isEmpty: refs.branches.length === 0,
+			updatedAt: formatRelativeTime(stub.createdAt),
+			createdAtMs: stub.createdAtMs,
+			cloneUrl: stub.cloneUrl,
+			didCloneUrl: stub.didCloneUrl,
+			externalUrl: stub.externalUrl
+		};
+	});
+}
+
+export async function listRepos(owner?: string): Promise<Repo[]> {
+	const stubs = await loadRepoManifests();
+	const needle = owner?.toLowerCase();
+	const matched = needle
+		? stubs.filter(
+				(s) => s.owner.toLowerCase() === needle || s.ownerDid.toLowerCase() === needle
+			)
+		: stubs;
+	const repos = await mapConcurrent(matched, CONCURRENCY, hydrateRepo);
+	return repos.sort(
+		(a, b) =>
+			(peekHeadTimestampMs(b.headOid) ?? b.createdAtMs) -
+				(peekHeadTimestampMs(a.headOid) ?? a.createdAtMs) || a.name.localeCompare(b.name)
 	);
 }
 
 export async function resolveRepo(owner: string, name: string): Promise<Repo | undefined> {
-	return (await listRepos(owner)).find((r) => r.name === name);
+	const stubs = await loadRepoManifests();
+	const needle = owner.toLowerCase();
+	const match = stubs.find(
+		(s) =>
+			s.name === name && (s.owner.toLowerCase() === needle || s.ownerDid.toLowerCase() === needle)
+	);
+	return match ? hydrateRepo(match) : undefined;
 }
 
 export async function listOwners(): Promise<OwnerProfile[]> {
-	const repos = await listRepos();
-	const uniqueDids = [...new Set(repos.map((r) => r.ownerDid))];
+	const stubs = await loadRepoManifests();
+	const uniqueDids = [...new Set(stubs.map((s) => s.ownerDid))];
 	return Promise.all(uniqueDids.map((did) => resolveOwnerByDid(did)));
 }
 
 export async function getOwner(handleOrDid: string): Promise<OwnerProfile> {
 	const target = handleOrDid.trim();
 	if (target.startsWith('did:')) return resolveOwnerByDid(target);
-	await listRepos().catch(() => []);
 	const did = await resolveHandleToDid(target);
 	if (did) return resolveOwnerByDid(did);
+
+	const stubs = await loadRepoManifests().catch(() => []);
+	const match = stubs.find((s) => s.owner.toLowerCase() === target.toLowerCase());
+	if (match) return resolveOwnerByDid(match.ownerDid);
+
 	return {
 		handle: target,
 		displayName: target,
@@ -388,36 +554,56 @@ export async function getOwner(handleOrDid: string): Promise<OwnerProfile> {
 	};
 }
 
-export async function listBranches(repoId: string): Promise<GitRef[]> {
-	const data = await fetchBranchesRaw(repoId);
-	return data.branches.map((b) => ({
-		name: b.name,
-		sha: b.oid.slice(0, 7),
-		updatedAt: formatRelativeTime(b.author.when || b.committer.when),
-		isDefault: b.name === data.defaultBranch
-	}));
+export function getRepoLanguages(repoId: string, ref: string): Promise<LanguageStat[]> {
+	const resolvedRef = resolveReadRef(repoId, ref);
+	const key = `${repoId}\0${resolvedRef}`;
+	return cached(languagesCache, key, async () => {
+		const data = await fetchJson<WireListLanguages>('org.tangled.git.listLanguages', {
+			repo: repoId,
+			ref: resolvedRef
+		});
+		const formatted = formatLanguages(data);
+		languagesSyncCache.set(key, formatted);
+		languagesSyncCache.set(repoId, formatted);
+		return formatted;
+	});
 }
 
-export function listTags(repoId: string): Promise<GitRef[]> {
-	return cached(tagsCache, repoId, async () => {
-		const data = await fetchJson<WireListTags>('org.tangled.git.listTags', {
+export function peekRepoLanguages(repoId: string, ref?: string): LanguageStat[] | undefined {
+	if (ref) {
+		const resolvedRef = resolveReadRef(repoId, ref);
+		const hit = languagesSyncCache.get(`${repoId}\0${resolvedRef}`);
+		if (hit) return hit;
+	}
+	return languagesSyncCache.get(repoId);
+}
+
+export function getRepoHeadCommit(
+	repoId: string,
+	ref: string
+): Promise<CommitSummary | undefined> {
+	const resolvedRef = resolveReadRef(repoId, ref);
+	return cached(headCommitCache, `${repoId}\0${resolvedRef}`, async () => {
+		const data = await fetchJson<WireListCommits>('org.tangled.git.listCommits', {
 			repo: repoId,
-			limit: 100
+			ref: resolvedRef,
+			limit: 1
 		});
-		return data.tags.map((t) => ({
-			name: t.name,
-			sha: t.oid.slice(0, 7),
-			updatedAt: formatRelativeTime(t.annotation?.tagger?.when || t.author.when)
-		}));
+		const first = data.commits[0];
+		if (!first) return undefined;
+		const [summary] = commitSummariesFromWire([first]);
+		rememberHeadTimestamp(summary.fullSha, summary.timestampMs);
+		return summary;
 	});
 }
 
 export function getTree(repoId: string, ref: string, dirPath = ''): Promise<TreeListing> {
 	const cleanDir = dirPath.replace(/^\/+|\/+$/g, '');
-	return cached(treeCache, `${repoId}\0${ref}\0${cleanDir}`, async () => {
+	const resolvedRef = resolveReadRef(repoId, ref);
+	return cached(treeCache, `${repoId}\0${resolvedRef}\0${cleanDir}`, async () => {
 		const data = await fetchJson<WireTreeOut>('org.tangled.git.getTree', {
 			repo: repoId,
-			ref,
+			ref: resolvedRef,
 			path: cleanDir || undefined
 		});
 
@@ -441,10 +627,15 @@ export function getTree(repoId: string, ref: string, dirPath = ''): Promise<Tree
 			return a.name.localeCompare(b.name);
 		});
 
+		if (data.lastCommit) {
+			const when = data.lastCommit.author.when || data.lastCommit.committer.when;
+			rememberHeadTimestamp(data.lastCommit.hash, parseTimestampMs(when));
+		}
+
 		return {
 			entries,
 			lastCommit: data.lastCommit
-				? await enrichCommitMeta(
+				? commitMetaFromWire(
 						data.lastCommit.hash,
 						data.lastCommit.message,
 						data.lastCommit.author,
@@ -463,9 +654,10 @@ export function getBlob(
 	filePath: string
 ): Promise<BlobContent | undefined> {
 	const cleanPath = filePath.replace(/^\/+/, '');
-	const key = `${repoId}\0${ref}\0${cleanPath}`;
+	const resolvedRef = resolveReadRef(repoId, ref);
+	const key = `${repoId}\0${resolvedRef}\0${cleanPath}`;
 	return cached(blobCache, key, async () => {
-		const loaded = await fetchBlobBytes(repoId, ref, cleanPath);
+		const loaded = await fetchBlobBytes(repoId, resolvedRef, cleanPath);
 		if (!loaded) return undefined;
 
 		const { rawUrl, bytes } = loaded;
@@ -496,8 +688,9 @@ export function getImageUrl(
 	const cleanPath = filePath.replace(/^\/+/, '');
 	const { mime } = imageMimeFor(cleanPath);
 	if (!mime) return Promise.resolve(undefined);
-	return cached(imageUrlCache, `${repoId}\0${ref}\0${cleanPath}`, async () => {
-		const loaded = await fetchBlobBytes(repoId, ref, cleanPath).catch(() => undefined);
+	const resolvedRef = resolveReadRef(repoId, ref);
+	return cached(imageUrlCache, `${repoId}\0${resolvedRef}\0${cleanPath}`, async () => {
+		const loaded = await fetchBlobBytes(repoId, resolvedRef, cleanPath).catch(() => undefined);
 		if (!loaded || loaded.bytes.byteLength > MAX_IMAGE_BLOB_BYTES) return undefined;
 		return URL.createObjectURL(new Blob([loaded.bytes as BlobPart], { type: mime }));
 	});
@@ -505,8 +698,9 @@ export function getImageUrl(
 
 function fetchRawText(repoId: string, ref: string, filePath: string): Promise<string> {
 	const cleanPath = filePath.replace(/^\/+/, '');
-	return cached(rawTextCache, `${repoId}\0${ref}\0${cleanPath}`, async () => {
-		const loaded = await fetchBlobBytes(repoId, ref, cleanPath).catch(() => undefined);
+	const resolvedRef = resolveReadRef(repoId, ref);
+	return cached(rawTextCache, `${repoId}\0${resolvedRef}\0${cleanPath}`, async () => {
+		const loaded = await fetchBlobBytes(repoId, resolvedRef, cleanPath).catch(() => undefined);
 		if (!loaded || loaded.bytes.byteLength > MAX_DIFF_FILE_BYTES || isBinaryBytes(loaded.bytes)) {
 			return '';
 		}
@@ -524,17 +718,23 @@ export function getArchiveLinks(repo: Repo, ref: string): ArchiveLink[] {
 }
 
 export function listCommits(repoId: string, ref: string, cursor?: string): Promise<CommitPage> {
-	return cached(commitsCache, `${repoId}\0${ref}\0${cursor ?? ''}`, async () => {
+	const resolvedRef = resolveReadRef(repoId, ref);
+	return cached(commitsCache, `${repoId}\0${resolvedRef}\0${cursor ?? ''}`, async () => {
 		const data = await fetchJson<WireListCommits>('org.tangled.git.listCommits', {
 			repo: repoId,
-			ref,
+			ref: resolvedRef,
 			limit: 50,
 			cursor
 		});
-		return {
-			commits: await enrichCommitSummaries(data.commits),
-			cursor: data.cursor
-		};
+		const commits = commitSummariesFromWire(data.commits);
+		if (!cursor && commits[0]) {
+			rememberHeadTimestamp(commits[0].fullSha, commits[0].timestampMs);
+			const headKey = `${repoId}\0${resolvedRef}`;
+			if (!headCommitCache.has(headKey)) {
+				headCommitCache.set(headKey, Promise.resolve(commits[0]));
+			}
+		}
+		return { commits, cursor: data.cursor };
 	});
 }
 
@@ -545,16 +745,17 @@ export function getFileLastCommit(
 ): Promise<CommitMeta | undefined> {
 	const cleanPath = filePath.replace(/^\/+/, '');
 	if (!cleanPath) return Promise.resolve(undefined);
-	return cached(fileLastCommitCache, `${repoId}\0${ref}\0${cleanPath}`, async () => {
+	const resolvedRef = resolveReadRef(repoId, ref);
+	return cached(fileLastCommitCache, `${repoId}\0${resolvedRef}\0${cleanPath}`, async () => {
 		const data = await fetchJson<WireListCommits>('org.tangled.git.listCommits', {
 			repo: repoId,
-			ref,
+			ref: resolvedRef,
 			path: cleanPath,
 			limit: 1
 		});
 		const first = data.commits[0];
 		return first
-			? enrichCommitMeta(
+			? commitMetaFromWire(
 					first.hash,
 					first.message,
 					first.author,
@@ -590,61 +791,73 @@ export function getDiff(
 	base: string,
 	head: string
 ): Promise<{ files: DiffFile[]; added: number; removed: number }> {
-	return cached(diffCache, `${repoId}\0${base}\0${head}`, async () => {
+	const resolvedBase = resolveReadRef(repoId, base);
+	const resolvedHead = resolveReadRef(repoId, head);
+	return cached(diffCache, `${repoId}\0${resolvedBase}\0${resolvedHead}`, async () => {
 		const diffOut = await fetchJson<WireDiffOut>('org.tangled.git.getDiff', {
 			repo: repoId,
-			base,
-			head
+			base: resolvedBase,
+			head: resolvedHead
 		});
 
-		const files = await mapConcurrent(diffOut.diffs, CONCURRENCY, async (diff, idx): Promise<DiffFile> => {
-			const path = diff.rhsSrc.path || diff.lhsSrc.path;
-			const oldPath =
-				diff.lhsSrc.path && diff.rhsSrc.path && diff.lhsSrc.path !== diff.rhsSrc.path
-					? diff.lhsSrc.path
-					: undefined;
-			const change: DiffFile['change'] = !diff.lhsSrc.path
-				? 'added'
-				: !diff.rhsSrc.path
-					? 'deleted'
-					: oldPath
-						? 'renamed'
-						: 'modified';
+		const files = await mapConcurrent(
+			diffOut.diffs,
+			CONCURRENCY,
+			async (diff, idx): Promise<DiffFile> => {
+				const path = diff.rhsSrc.path || diff.lhsSrc.path;
+				const oldPath =
+					diff.lhsSrc.path && diff.rhsSrc.path && diff.lhsSrc.path !== diff.rhsSrc.path
+						? diff.lhsSrc.path
+						: undefined;
+				const change: DiffFile['change'] = !diff.lhsSrc.path
+					? 'added'
+					: !diff.rhsSrc.path
+						? 'deleted'
+						: oldPath
+							? 'renamed'
+							: 'modified';
 
-			if (diff.lhsSrc.isSubmodule || diff.rhsSrc.isSubmodule) {
-				return { path, oldPath, change, added: 0, removed: 0, status: 'submodule', lines: [] };
-			}
-			if (diff.lhsSrc.isBinary || diff.rhsSrc.isBinary) {
-				return { path, oldPath, change, added: 0, removed: 0, status: 'binary', lines: [] };
-			}
-
-			const overByteLimit =
-				diff.lhsSrc.size > MAX_DIFF_FILE_BYTES || diff.rhsSrc.size > MAX_DIFF_FILE_BYTES;
-			const deferred = !overByteLimit && idx >= MAX_HYDRATED_DIFF_FILES;
-			if (overByteLimit || deferred || diff.hunks.length === 0) {
-				let added = 0;
-				let removed = 0;
-				for (const hunk of diff.hunks) {
-					added += hunk.novelRhs.length;
-					removed += hunk.novelLhs.length;
+				if (diff.lhsSrc.isSubmodule || diff.rhsSrc.isSubmodule) {
+					return { path, oldPath, change, added: 0, removed: 0, status: 'submodule', lines: [] };
 				}
+				if (diff.lhsSrc.isBinary || diff.rhsSrc.isBinary) {
+					return { path, oldPath, change, added: 0, removed: 0, status: 'binary', lines: [] };
+				}
+
+				const overByteLimit =
+					diff.lhsSrc.size > MAX_DIFF_FILE_BYTES || diff.rhsSrc.size > MAX_DIFF_FILE_BYTES;
+				const deferred = !overByteLimit && idx >= MAX_HYDRATED_DIFF_FILES;
+				if (overByteLimit || deferred || diff.hunks.length === 0) {
+					let added = 0;
+					let removed = 0;
+					for (const hunk of diff.hunks) {
+						added += hunk.novelRhs.length;
+						removed += hunk.novelLhs.length;
+					}
+					return {
+						path,
+						oldPath,
+						change,
+						added,
+						removed,
+						status: (overByteLimit || deferred) && diff.hunks.length > 0 ? 'truncated' : undefined,
+						lines: [],
+						loadDiff:
+							deferred && diff.hunks.length > 0
+								? async () =>
+										(await hydrateDiffFromWire(repoId, resolvedBase, resolvedHead, diff)).lines
+								: undefined
+					};
+				}
+
 				return {
 					path,
 					oldPath,
 					change,
-					added,
-					removed,
-					status: (overByteLimit || deferred) && diff.hunks.length > 0 ? 'truncated' : undefined,
-					lines: [],
-					loadDiff:
-						deferred && diff.hunks.length > 0
-							? async () => (await hydrateDiffFromWire(repoId, base, head, diff)).lines
-							: undefined
+					...(await hydrateDiffFromWire(repoId, resolvedBase, resolvedHead, diff))
 				};
 			}
-
-			return { path, oldPath, change, ...(await hydrateDiffFromWire(repoId, base, head, diff)) };
-		});
+		);
 
 		const added = diffOut.stats?.insertions ?? files.reduce((acc, f) => acc + f.added, 0);
 		const removed = diffOut.stats?.deletions ?? files.reduce((acc, f) => acc + f.removed, 0);
@@ -652,32 +865,47 @@ export function getDiff(
 	});
 }
 
+async function fetchCommitDiffOrRoot(
+	repoId: string,
+	fullSha: string
+): Promise<
+	| { isRootCommit: true; files: DiffFile[]; added: number; removed: number }
+	| { isRootCommit?: false; files: DiffFile[]; added: number; removed: number }
+> {
+	try {
+		return await getDiff(repoId, `${fullSha}~1`, fullSha);
+	} catch (err) {
+		if (err instanceof HttpError && (err.status === 400 || err.status === 404)) {
+			return { added: 0, removed: 0, files: [], isRootCommit: true };
+		}
+		throw err;
+	}
+}
+
 export function getCommit(repoId: string, sha: string): Promise<CommitDetail | undefined> {
 	return cached(commitDetailCache, `${repoId}\0${sha}`, async () => {
-		let list: WireListCommits;
-		try {
-			list = await fetchJson<WireListCommits>('org.tangled.git.listCommits', {
-				repo: repoId,
-				ref: sha,
-				limit: 1
-			});
-		} catch (err) {
-			if (err instanceof HttpError && (err.status === 400 || err.status === 404)) return undefined;
-			throw err;
-		}
-		const first = list.commits[0];
-		if (!first) return undefined;
-		const [summary] = await enrichCommitSummaries([first]);
-
-		try {
-			const diff = await getDiff(repoId, `${summary.fullSha}~1`, summary.fullSha);
-			return { ...summary, ...diff };
-		} catch (err) {
+		const isFullSha = EXACT_OID_RE.test(sha);
+		const metaPromise = fetchJson<WireListCommits>('org.tangled.git.listCommits', {
+			repo: repoId,
+			ref: sha,
+			limit: 1
+		}).catch((err) => {
 			if (err instanceof HttpError && (err.status === 400 || err.status === 404)) {
-				return { ...summary, added: 0, removed: 0, files: [], isRootCommit: true };
+				return undefined;
 			}
 			throw err;
-		}
+		});
+
+		const diffPromise = isFullSha ? fetchCommitDiffOrRoot(repoId, sha) : undefined;
+		const list = await metaPromise;
+		const first = list?.commits[0];
+		if (!first) return undefined;
+
+		const [summary] = commitSummariesFromWire([first]);
+		const diff = diffPromise
+			? await diffPromise
+			: await fetchCommitDiffOrRoot(repoId, summary.fullSha);
+		return { ...summary, ...diff };
 	});
 }
 
@@ -687,7 +915,7 @@ export async function listOwnerCommits(
 	const repos = (await listRepos(handleOrDid)).filter((r) => !r.isEmpty).slice(0, 8);
 	const pages = await mapConcurrent(repos, CONCURRENCY, async (repo) => {
 		try {
-			const page = await listCommits(repo.id, repo.defaultBranch);
+			const page = await listCommits(repo.id, repo.headOid ?? repo.defaultBranch);
 			return page.commits.slice(0, 10).map((commit) => ({ repo, commit }));
 		} catch {
 			return [];

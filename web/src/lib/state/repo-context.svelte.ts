@@ -1,6 +1,6 @@
 import { getContext, setContext } from 'svelte';
 import { goto } from '$app/navigation';
-import type { GitRef, Repo } from '#lib/knot/types.ts';
+import type { CommitSummary, GitRef, LanguageStat, Repo } from '#lib/knot/types.ts';
 import { repoHref } from '#lib/utils/format.ts';
 import { uiState } from './ui.svelte.ts';
 
@@ -13,6 +13,8 @@ interface RepoContext {
 	readonly branches: GitRef[];
 	readonly tags: GitRef[];
 	readonly refsLoading: boolean;
+	readonly languages: LanguageStat[];
+	readonly headCommit: CommitSummary | undefined;
 	browseAt(ref: string): void;
 }
 
@@ -21,6 +23,8 @@ export function setRepoContext(opts: {
 	getBranches: () => GitRef[];
 	getTags: () => GitRef[];
 	getRefsLoading: () => boolean;
+	getLanguages: () => LanguageStat[];
+	getHeadCommit: () => CommitSummary | undefined;
 }) {
 	setContext<RepoContext>(REPO_CTX, {
 		get repo() {
@@ -42,6 +46,12 @@ export function setRepoContext(opts: {
 		},
 		get refsLoading() {
 			return opts.getRefsLoading();
+		},
+		get languages() {
+			return opts.getLanguages();
+		},
+		get headCommit() {
+			return opts.getHeadCommit();
 		},
 		browseAt(ref: string) {
 			const r = opts.getRepo();
