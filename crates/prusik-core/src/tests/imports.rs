@@ -4,11 +4,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use bytes::Bytes;
 use futures::executor::block_on;
 use http::{HeaderMap, StatusCode};
-use prusik_git::{write_flush, write_str};
+use prusik_git::{
+    CompactionPolicy, DEFAULT_INLINE_PACK_THRESHOLD_BYTES, should_compact, write_flush, write_str,
+};
 use prusik_ports::{
-    Clock, CompactionRequest, ComputeOffload, HttpClient, HttpResponse, LocalForkRequest,
-    ObjectStore, OffloadedCompactionResult, PackIndex, PortError, PushPack, RegistryStore,
-    RemoteSyncRequest, RemoteSyncSummary, RepoMetaStore, portable_async_trait,
+    Clock, CompactionRequest, ComputeOffload, GitMetaReader, HttpClient, HttpResponse,
+    LocalForkRequest, ObjectStore, OffloadedCompactionResult, PackIndex, PortError, PushPack,
+    RegistryStore, RemoteSyncRequest, RemoteSyncSummary, RepoMetaStore, portable_async_trait,
 };
 use prusik_reads::ReadBudgets;
 use prusik_types::{ObjectFormat, ObjectKind, Oid, PackLimits, RepoDid, StorageQuota};
@@ -863,6 +865,7 @@ fn local_fork_offloads_when_exceeding_budget_and_stays_inline_when_small() {
                             inline_bytes: Some(pack),
                             state: prusik_ports::PackState::Active,
                             created_at_secs: now_secs,
+                            clean: false,
                         },
                         index: PackIndex::Inline {
                             objects: ingested.objects,
@@ -909,6 +912,161 @@ fn local_fork_offloads_when_exceeding_budget_and_stays_inline_when_small() {
                 .unwrap()
                 .objects
                 .is_empty()
+        );
+    });
+}
+
+fn deterministic_incompressible_blob(len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    for _ in 0..len {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        out.push((state >> 32) as u8);
+    }
+    out
+}
+
+#[test]
+fn initial_import_and_fork_install_l1_pack_so_tiny_followup_push_does_not_trigger_compaction() {
+    block_on(async {
+        let policy = CompactionPolicy {
+            min_l0_packs: 2,
+            max_l0_bytes: 32 * 1024,
+            retire_grace_secs: 900,
+        };
+        let h = Harness::with_config(move |cfg| {
+            cfg.compaction_policy = policy;
+        });
+        let knot_id = h.service.knot_id.as_str().to_owned();
+
+        // Build an incompressible remote pack (> 64 KiB inline threshold and >
+        // 32 KiB max_l0_bytes).
+        let big_blob = deterministic_incompressible_blob(
+            (DEFAULT_INLINE_PACK_THRESHOLD_BYTES as usize) + 8 * 1024,
+        );
+        let blob_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, &big_blob);
+        let tree = make_tree(&[("100644", "payload.bin", blob_oid)]);
+        let tree_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tree, &tree);
+        let c1_bytes = make_commit(tree_oid, &[], 1_780_000_000, "initial import\n");
+        let c1 = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, &c1_bytes);
+        let (big_pack, _) = write_pack_from_objects(
+            ObjectFormat::Sha1,
+            &[
+                (ObjectKind::Blob, big_blob.as_slice()),
+                (ObjectKind::Tree, tree.as_slice()),
+                (ObjectKind::Commit, c1_bytes.as_slice()),
+            ],
+        );
+        assert!(big_pack.len() as u64 > DEFAULT_INLINE_PACK_THRESHOLD_BYTES);
+
+        let fail_flag = Arc::new(AtomicBool::new(false));
+        install_mock_git_v2_remote(
+            &h.http,
+            "l1.remote.example",
+            ObjectFormat::Sha1,
+            c1,
+            big_pack,
+            fail_flag,
+        );
+
+        // 1. Remote external import creates a single level-1 clean pack.
+        let imp = h
+            .post_xrpc_authed(
+                "org.tangled.repo.createRepo",
+                &json!({
+                    "name": "l1-imported",
+                    "source": {
+                        "$type": "org.tangled.repo.defs#sourceExternal",
+                        "uri": "https://l1.remote.example/org/repo.git",
+                    }
+                }),
+                &h.alice_signer,
+                &h.alice,
+                &knot_id,
+                "l1-imp-1",
+            )
+            .await;
+        assert_eq!(imp.status, StatusCode::OK, "body: {:?}", imp.body);
+        let imp_did_str = json_body(&imp)["did"].as_str().unwrap().to_owned();
+        let imp_did = RepoDid::new(&imp_did_str).unwrap();
+
+        let imp_packs = h.meta.list_packs(&imp_did).await.unwrap();
+        assert_eq!(imp_packs.len(), 1);
+        assert_eq!(imp_packs[0].level, 1);
+        assert!(imp_packs[0].inline_bytes.is_none());
+        assert!(imp_packs[0].clean);
+
+        // 2. Local fork of that repo also creates a level-1 clean pack.
+        let fork = h
+            .post_xrpc_authed(
+                "org.tangled.repo.createRepo",
+                &json!({
+                    "name": "l1-forked",
+                    "source": {
+                        "$type": "org.tangled.repo.defs#sourceTangled",
+                        "did": imp_did_str,
+                    }
+                }),
+                &h.bob_signer,
+                &h.bob,
+                &knot_id,
+                "l1-fork-1",
+            )
+            .await;
+        assert_eq!(fork.status, StatusCode::OK, "body: {:?}", fork.body);
+        let fork_did_str = json_body(&fork)["did"].as_str().unwrap().to_owned();
+        let fork_did = RepoDid::new(&fork_did_str).unwrap();
+
+        let fork_packs = h.meta.list_packs(&fork_did).await.unwrap();
+        assert_eq!(fork_packs.len(), 1);
+        assert_eq!(fork_packs[0].level, 1);
+        assert!(fork_packs[0].inline_bytes.is_none());
+        assert!(fork_packs[0].clean);
+
+        // 3. Tiny follow-up push creates a small L0 pack alongside the large L1
+        //    imported pack; `should_compact` stays false and no compaction is
+        //    scheduled!
+        let tiny_blob = b"tiny edit\n";
+        let tiny_blob_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, tiny_blob);
+        let tree2 = make_tree(&[
+            ("100644", "README.md", tiny_blob_oid),
+            ("100644", "payload.bin", blob_oid),
+        ]);
+        let tree2_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tree, &tree2);
+        let c2_bytes = make_commit(tree2_oid, &[c1], 1_780_000_060, "tiny followup\n");
+        let c2 = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, &c2_bytes);
+        let (tiny_pack, _) = write_pack_from_objects(
+            ObjectFormat::Sha1,
+            &[
+                (ObjectKind::Blob, tiny_blob.as_slice()),
+                (ObjectKind::Tree, tree2.as_slice()),
+                (ObjectKind::Commit, c2_bytes.as_slice()),
+            ],
+        );
+        assert!((tiny_pack.len() as u64) < policy.max_l0_bytes);
+
+        let push_resp = h
+            .push_pack(
+                &imp_did_str,
+                c1,
+                c2,
+                "refs/heads/main",
+                &tiny_pack,
+                "l1-followup-push",
+            )
+            .await;
+        assert_eq!(push_resp.status, StatusCode::OK);
+
+        let after_packs = h.meta.list_pack_headers(&imp_did).await.unwrap();
+        assert_eq!(after_packs.len(), 2);
+        assert!(!should_compact(&after_packs, &policy));
+        assert_eq!(
+            h.meta
+                .with_repo_state(&imp_did, |s| s.compaction_scheduled)
+                .unwrap(),
+            0
         );
     });
 }

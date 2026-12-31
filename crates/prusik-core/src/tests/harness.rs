@@ -170,8 +170,8 @@ pub(super) async fn resolve_body(body: &CoreBody, objects: &dyn ObjectStore) -> 
             }
             (None, Some(len)) => objects.get_range(key, 0..len).await.unwrap(),
         },
-        CoreBody::ComputeStream(_) => {
-            panic!("expected buffered or ObjectRange response, got ComputeStream")
+        CoreBody::ComputeStream(_) | CoreBody::GitPackStream(_) => {
+            panic!("expected buffered or ObjectRange response, got streaming body")
         }
     }
 }
@@ -538,8 +538,11 @@ impl RepoMetaStore for FaultMetaStore {
         &self,
         repo: &RepoDid,
         snapshot_key: &str,
+        include_commits: bool,
     ) -> Result<(), PortError> {
-        self.inner.stage_git_snapshot(repo, snapshot_key).await
+        self.inner
+            .stage_git_snapshot(repo, snapshot_key, include_commits)
+            .await
     }
 }
 

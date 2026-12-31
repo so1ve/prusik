@@ -29,7 +29,6 @@ use prusik_types::{
 };
 use serde_json::json;
 
-use crate::CoreRequest;
 use crate::domain::compute::{self, ComputeContext};
 use crate::tests::harness::{
     CustomStores, Harness, ManualClock, MemMeta, MemObjects, MemRegistry, MockHttp, SeededEntropy,
@@ -37,26 +36,35 @@ use crate::tests::harness::{
     write_pack_from_objects,
 };
 use crate::transport::transfer;
+use crate::{ComputeStreamSpec, CoreBody, CoreRequest};
 
 struct RecordingMeta {
     inner: Arc<MemMeta>,
+    objects: Arc<MemObjects>,
     fail_commit_push: AtomicBool,
     fail_apply_compaction: AtomicBool,
     stage_snapshot_calls: AtomicUsize,
+    stage_snapshot_records: Mutex<Vec<(bool, usize)>>,
     commit_push_indexes: Mutex<Vec<Option<PackIndex>>>,
     apply_compaction_indexes: Mutex<Vec<CompactionIndex>>,
 }
 
 impl RecordingMeta {
-    fn new(inner: Arc<MemMeta>) -> Arc<Self> {
+    fn new(inner: Arc<MemMeta>, objects: Arc<MemObjects>) -> Arc<Self> {
         Arc::new(Self {
             inner,
+            objects,
             fail_commit_push: AtomicBool::new(false),
             fail_apply_compaction: AtomicBool::new(false),
             stage_snapshot_calls: AtomicUsize::new(0),
+            stage_snapshot_records: Mutex::new(Vec::new()),
             commit_push_indexes: Mutex::new(Vec::new()),
             apply_compaction_indexes: Mutex::new(Vec::new()),
         })
+    }
+
+    fn take_stage_snapshot_records(&self) -> Vec<(bool, usize)> {
+        std::mem::take(&mut *self.stage_snapshot_records.lock().unwrap())
     }
 
     fn set_fail_commit_push(&self, fail: bool) {
@@ -390,9 +398,24 @@ impl RepoMetaStore for RecordingMeta {
         &self,
         repo: &RepoDid,
         snapshot_key: &str,
+        include_commits: bool,
     ) -> Result<(), PortError> {
         self.stage_snapshot_calls.fetch_add(1, Ordering::SeqCst);
-        self.inner.stage_git_snapshot(repo, snapshot_key).await
+        self.inner
+            .stage_git_snapshot(repo, snapshot_key, include_commits)
+            .await?;
+        let commit_count = self
+            .objects
+            .get(snapshot_key)
+            .await?
+            .and_then(|bytes| decode_git_snapshot_ndjson_gz(&bytes).ok())
+            .map(|snap| snap.commits.len())
+            .unwrap_or(0);
+        self.stage_snapshot_records
+            .lock()
+            .unwrap()
+            .push((include_commits, commit_count));
+        Ok(())
     }
 }
 
@@ -602,7 +625,7 @@ fn build_harness(
         MemMeta::with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
             .with_objects(Arc::clone(&objects) as Arc<dyn ObjectStore>),
     );
-    let meta_wrapper = RecordingMeta::new(Arc::clone(&inner_meta));
+    let meta_wrapper = RecordingMeta::new(Arc::clone(&inner_meta), Arc::clone(&objects));
     let registry = Arc::new(MemRegistry::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
     let offload = RecordingOffload::new(Arc::clone(&objects), worker_http, Arc::clone(&clock));
     let offload_for_cfg = Arc::clone(&offload);
@@ -632,7 +655,7 @@ fn stage_git_snapshot_writes_ndjson_gz_snapshot_and_rejects_plain_json() {
         let repo_did_str = h.create_repo("snap-direct", false, "sd-create").await;
         let repo_did = RepoDid::new(&repo_did_str).unwrap();
 
-        let snap_key = compute::stage_git_snapshot(&h.service, &repo_did)
+        let snap_key = compute::stage_git_snapshot(&h.service, &repo_did, true)
             .await
             .unwrap();
         assert!(snap_key.starts_with(&format!("staging/snapshots/{repo_did}/")));
@@ -888,7 +911,7 @@ fn spilled_streaming_receive_pack_and_local_fork_pass_staged_index_and_clean_up(
         //    PackIndex::Staged above threshold, passes it through to
         //    `commit_push`, indexes all objects, and cleans up
         //    `staging/indexes/`.
-        let snap_key = compute::stage_git_snapshot(&h.service, &repo_did)
+        let snap_key = compute::stage_git_snapshot(&h.service, &repo_did, false)
             .await
             .unwrap();
         let stream_body = build_receive_pack_body(
@@ -1079,5 +1102,176 @@ fn spilled_streaming_receive_pack_and_local_fork_pass_staged_index_and_clean_up(
             objects.head(&abort_pack_key).await.unwrap().is_none(),
             "atomic abort must delete uncommitted remote pack"
         );
+    });
+}
+
+#[test]
+fn snapshot_staging_omits_commits_for_receive_pack_and_archives_only() {
+    block_on(async {
+        let worker_http = Arc::new(MockHttp::new());
+        let (h, meta_wrapper, offload, objects) = build_harness(worker_http);
+        let repo_did_str = h.create_repo("snap-commits", false, "sc-cr").await;
+        let repo_did = RepoDid::new(&repo_did_str).unwrap();
+
+        let (_, c2, pack) = crate::tests::harness::build_two_commit_pack(ObjectFormat::Sha1);
+        assert_eq!(
+            h.push_pack(
+                &repo_did_str,
+                Oid::null(ObjectFormat::Sha1),
+                c2,
+                "refs/heads/main",
+                &pack,
+                "sc-push",
+            )
+            .await
+            .status,
+            StatusCode::OK
+        );
+        let _ = meta_wrapper.take_stage_snapshot_records();
+
+        // 1. prepare_streaming_receive_pack stages WITHOUT commits.
+        let recv_tok = h.jwt(
+            &h.alice_signer,
+            &h.alice,
+            &repo_did_str,
+            "org.tangled.git.receivePack",
+            "sc-recv-prep",
+        );
+        let plan = transfer::prepare_streaming_receive_pack(
+            &h.service,
+            CoreRequest::post(format!("/{repo_did_str}/git-receive-pack"), Vec::new())
+                .with_header(header::AUTHORIZATION, &format!("Bearer {recv_tok}")),
+        )
+        .await
+        .expect("prepare_streaming_receive_pack should succeed");
+        assert_eq!(
+            meta_wrapper.take_stage_snapshot_records(),
+            vec![(false, 0)],
+            "prepare_streaming_receive_pack must stage snapshot with include_commits=false"
+        );
+        let recv_snap =
+            decode_git_snapshot_ndjson_gz(&objects.get(&plan.snapshot_key).await.unwrap().unwrap())
+                .unwrap();
+        assert!(recv_snap.commits.is_empty());
+
+        // 2. Offloaded XRPC getArchive stages WITHOUT commits and still
+        //    executes.
+        let xrpc_arch = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.git.getArchive").with_query(format!(
+                    "repo={repo_did_str}&ref=main&prefix=sc&format=tar.gz"
+                )),
+            )
+            .await;
+        assert_eq!(xrpc_arch.status, StatusCode::OK);
+        let CoreBody::ComputeStream(xrpc_spec) = xrpc_arch.body else {
+            panic!("expected ComputeStream for offloaded getArchive");
+        };
+        let ComputeStreamSpec::Archive(xrpc_req) = *xrpc_spec else {
+            panic!("expected Archive compute spec");
+        };
+        assert_eq!(
+            meta_wrapper.take_stage_snapshot_records(),
+            vec![(false, 0)],
+            "offloaded getArchive must stage snapshot with include_commits=false"
+        );
+        let built_xrpc = compute::execute_archive(&offload.context(), &xrpc_req)
+            .await
+            .unwrap();
+        assert_eq!(built_xrpc.commit, c2);
+
+        // 3. Offloaded git-upload-archive stages WITHOUT commits and still
+        //    executes.
+        let mut git_arch_body = Vec::new();
+        write_str(&mut git_arch_body, "argument --format=tar\n").unwrap();
+        write_str(&mut git_arch_body, "argument --prefix=sc\n").unwrap();
+        write_str(&mut git_arch_body, "argument main\n").unwrap();
+        prusik_git::write_flush(&mut git_arch_body);
+        let git_arch = h
+            .service
+            .handle_http(CoreRequest::post(
+                format!("/{repo_did_str}/git-upload-archive"),
+                git_arch_body,
+            ))
+            .await;
+        assert_eq!(git_arch.status, StatusCode::OK);
+        let CoreBody::ComputeStream(git_arch_spec) = git_arch.body else {
+            panic!("expected ComputeStream for offloaded git-upload-archive");
+        };
+        let ComputeStreamSpec::Archive(git_arch_req) = *git_arch_spec else {
+            panic!("expected Archive compute spec");
+        };
+        assert_eq!(
+            meta_wrapper.take_stage_snapshot_records(),
+            vec![(false, 0)],
+            "offloaded git-upload-archive must stage snapshot with include_commits=false"
+        );
+        let built_git_arch = compute::execute_archive(&offload.context(), &git_arch_req)
+            .await
+            .unwrap();
+        assert_eq!(built_git_arch.commit, c2);
+
+        // 4. Offloaded git-upload-pack stages WITH commits.
+        let mut fetch_body = Vec::new();
+        write_str(&mut fetch_body, "command=fetch\n").unwrap();
+        prusik_git::write_delim(&mut fetch_body);
+        write_str(&mut fetch_body, &format!("want {c2}\n")).unwrap();
+        write_str(&mut fetch_body, "done\n").unwrap();
+        prusik_git::write_flush(&mut fetch_body);
+        let up_resp = h
+            .service
+            .handle_http(CoreRequest::post(
+                format!("/{repo_did_str}/git-upload-pack"),
+                fetch_body,
+            ))
+            .await;
+        assert_eq!(up_resp.status, StatusCode::OK);
+        assert!(matches!(up_resp.body, CoreBody::ComputeStream(_)));
+        let up_records = meta_wrapper.take_stage_snapshot_records();
+        assert_eq!(up_records.len(), 1);
+        assert!(
+            up_records[0].0,
+            "upload-pack must pass include_commits=true"
+        );
+        assert_eq!(up_records[0].1, 2);
+
+        // 5. Offloaded compaction stages WITH commits.
+        compute::run_compaction(&h.service, &repo_did)
+            .await
+            .unwrap();
+        let compact_records = meta_wrapper.take_stage_snapshot_records();
+        assert_eq!(compact_records.len(), 1);
+        assert!(
+            compact_records[0].0,
+            "compaction must pass include_commits=true"
+        );
+        assert_eq!(compact_records[0].1, 2);
+
+        // 6. Offloaded local fork stages WITH commits.
+        let fork_resp = h
+            .post_xrpc_authed(
+                "org.tangled.repo.createRepo",
+                &json!({
+                    "name": "snap-commits-fork",
+                    "source": {
+                        "$type": "org.tangled.repo.defs#sourceTangled",
+                        "did": repo_did_str,
+                    }
+                }),
+                &h.bob_signer,
+                &h.bob,
+                h.service.knot_id.as_str(),
+                "sc-fork",
+            )
+            .await;
+        assert_eq!(fork_resp.status, StatusCode::OK);
+        let fork_records = meta_wrapper.take_stage_snapshot_records();
+        assert_eq!(fork_records.len(), 1);
+        assert!(
+            fork_records[0].0,
+            "local fork must pass include_commits=true"
+        );
+        assert_eq!(fork_records[0].1, 2);
     });
 }

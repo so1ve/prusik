@@ -7,17 +7,22 @@ use base64::Engine;
 use bytes::Bytes;
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use futures::StreamExt;
 use futures::executor::block_on;
 use http::{Method, StatusCode, header};
 use prusik_atrepo::decode_car;
-use prusik_git::{write_flush, write_str};
+use prusik_git::{
+    DEFAULT_INLINE_PACK_THRESHOLD_BYTES, MAX_SIDEBAND_DATA, PktLine, SideBandMode, SidebandChannel,
+    V1UploadCaps, V2FetchResponseOpts, format_v1_upload_pack_response, format_v2_fetch_response,
+    pack_object_key, parse_pkt_lines, parse_sideband, write_delim, write_flush, write_str,
+};
 use prusik_ports::{
-    ArchiveWireMode, Clock, CompactionIndex, CompactionPlan, CompactionRequest, CompactionSummary,
-    ComputeOffload, GitMetaReader, ListPage, LocalForkRequest, ObjectMeta, ObjectStore,
-    OffloadedCompactionResult, OffloadedReceivePackResult, PackIndex, PackLocation, PackMeta,
-    PackState, PortError, PreparedPackSummary, PresignMethod, PresignRequest, PresignedUrl,
-    PushCommitTx, PushPack, PutOptions, ReceivePackCaps, RegistryStore, RejectedRefCommand,
-    RemoteSyncRequest, RemoteSyncSummary, RepoMetaStore, ReportStatusMode,
+    ArchiveWireMode, ByteStream, Clock, CompactionIndex, CompactionPlan, CompactionRequest,
+    CompactionSummary, ComputeOffload, GitMetaReader, ListPage, LocalForkRequest, ObjectMeta,
+    ObjectStore, OffloadedCompactionResult, OffloadedReceivePackResult, PackIndex, PackLocation,
+    PackMeta, PackState, PortError, PreparedPackSummary, PresignMethod, PresignRequest,
+    PresignedUrl, PushCommitTx, PushPack, PutOptions, ReceivePackCaps, RegistryStore,
+    RejectedRefCommand, RemoteSyncRequest, RemoteSyncSummary, RepoMetaStore, ReportStatusMode,
     decode_git_snapshot_ndjson_gz, portable_async_trait,
 };
 use prusik_protocol::lfs::{self, LfsSweepOutcome};
@@ -33,7 +38,10 @@ use url::Url;
 use super::harness::*;
 use crate::domain::{compute, lfs as domain_lfs};
 use crate::transport::transfer;
-use crate::{ComputeStreamSpec, CoreBody, CoreRequest};
+use crate::{
+    ComputeStreamSpec, CoreBody, CoreRequest, GitPackStreamFraming, GitPackStreamSpec,
+    frame_git_pack_stream,
+};
 
 #[derive(Deserialize)]
 struct RefsRecordBlock {
@@ -1476,6 +1484,7 @@ impl ComputeOffload for StubOffload {
                     inline_bytes: None,
                     state: PackState::Active,
                     created_at_secs: 1_780_000_000,
+                    clean: true,
                 },
                 objects: CompactionIndex::Inline {
                     objects: vec![PackLocation {
@@ -1602,6 +1611,7 @@ fn inline_lsm_compaction_schedules_and_preserves_keep_refs() {
                             inline_bytes: Some(pack_keep),
                             state: PackState::Active,
                             created_at_secs: h.now_secs,
+                            clean: false,
                         },
                         index: PackIndex::Inline {
                             objects: keep_ingested.objects,
@@ -2101,7 +2111,7 @@ fn stateless_compute_compact_reads_snapshot_and_returns_plan() {
 
         // Stage snapshot in ObjectStore -> stateless compaction succeeds and
         // returns populated CompactionPlan.
-        let snap_key = compute::stage_git_snapshot(&h.service, &repo_did)
+        let snap_key = compute::stage_git_snapshot(&h.service, &repo_did, true)
             .await
             .unwrap();
         assert!(snap_key.ends_with(".ndjson.gz"));
@@ -3051,6 +3061,7 @@ fn git_lfs_orphan_gc_sweeps_unverified_and_unreferenced_objects() {
                             inline_bytes: Some(keep_pack),
                             state: PackState::Active,
                             created_at_secs: h.now_secs,
+                            clean: false,
                         },
                         index: PackIndex::Inline {
                             objects: keep_ingested.objects,
@@ -3948,6 +3959,7 @@ fn large_repo_upload_pack_and_archive_return_compute_stream_and_execute_stateles
                             inline_bytes: Some(pack.clone()),
                             state: PackState::Active,
                             created_at_secs: h_big.now_secs,
+                            clean: false,
                         },
                         index: PackIndex::Inline {
                             objects: ingested.objects,
@@ -4178,5 +4190,632 @@ fn git_lfs_direct_upload_enforces_direct_cap_while_presigned_allows_5gib() {
                 .as_str()
                 .is_some()
         );
+    });
+}
+
+fn pseudo_random_bytes(seed: u64, len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut state = seed;
+    for _ in 0..len {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        out.push((state >> 32) as u8);
+    }
+    out
+}
+
+async fn collect_stream_bytes(mut stream: ByteStream) -> Result<Vec<u8>, PortError> {
+    let mut out = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        out.extend_from_slice(&chunk?);
+    }
+    Ok(out)
+}
+
+#[test]
+fn clean_pack_upload_pack_passthrough_streams_v2_and_v1_with_exact_parity_and_fallbacks() {
+    block_on(async {
+        // Build a two-commit pack larger than both
+        // DEFAULT_INLINE_PACK_THRESHOLD_BYTES (64 KiB) and MAX_SIDEBAND_DATA
+        // (65_515 B) so compaction produces a single clean remote L1 pack and
+        // `frame_git_pack_stream` exercises multi-packet sideband framing.
+        let blob1 = pseudo_random_bytes(0x1111_2222_3333_4444, 70 * 1024);
+        let blob1_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, &blob1);
+        let tree1 = make_tree(&[("100644", "big.bin", blob1_oid)]);
+        let tree1_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tree, &tree1);
+        let c1_bytes = make_commit(tree1_oid, &[], 1_780_000_000, "c1\n");
+        let c1 = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, &c1_bytes);
+
+        let blob2 = b"second commit note\n";
+        let blob2_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, blob2);
+        let tree2 = make_tree(&[
+            ("100644", "README.md", blob2_oid),
+            ("100644", "big.bin", blob1_oid),
+        ]);
+        let tree2_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tree, &tree2);
+        let c2_bytes = make_commit(tree2_oid, &[c1], 1_780_000_060, "c2\n");
+        let c2 = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, &c2_bytes);
+
+        let (pack, _) = write_pack_from_objects(
+            ObjectFormat::Sha1,
+            &[
+                (ObjectKind::Blob, blob1.as_slice()),
+                (ObjectKind::Tree, tree1.as_slice()),
+                (ObjectKind::Commit, c1_bytes.as_slice()),
+                (ObjectKind::Blob, blob2.as_slice()),
+                (ObjectKind::Tree, tree2.as_slice()),
+                (ObjectKind::Commit, c2_bytes.as_slice()),
+            ],
+        );
+        assert!(pack.len() as u64 > DEFAULT_INLINE_PACK_THRESHOLD_BYTES);
+        assert!(pack.len() > MAX_SIDEBAND_DATA);
+
+        // Configure compute offload with a 1-byte threshold so any
+        // non-passthrough full fetch would immediately offload
+        // (CoreBody::ComputeStream) and stage a snapshot.
+        let offload = StubOffload::new(c2);
+        let offload_for_cfg = Arc::clone(&offload);
+        let h = Harness::with_config(move |cfg| {
+            cfg.compute_offload = Some(offload_for_cfg);
+            cfg.compute_offload_threshold_bytes = 1;
+        });
+
+        let repo_did_str = h.create_repo("passthrough-repo", false, "pt-cr").await;
+        let repo_did = RepoDid::new(&repo_did_str).unwrap();
+
+        // Push `refs/heads/main` -> c2 and `refs/heads/base` -> c1, plus a tag
+        // `refs/tags/v1` -> c2 (duplicate tip OID).
+        assert_eq!(
+            h.push_pack(
+                &repo_did_str,
+                Oid::null(ObjectFormat::Sha1),
+                c2,
+                "refs/heads/main",
+                &pack,
+                "pt-push-main",
+            )
+            .await
+            .status,
+            StatusCode::OK
+        );
+        assert_eq!(
+            h.push_pack(
+                &repo_did_str,
+                Oid::null(ObjectFormat::Sha1),
+                c1,
+                "refs/heads/base",
+                &[],
+                "pt-push-base",
+            )
+            .await
+            .status,
+            StatusCode::OK
+        );
+        assert_eq!(
+            h.push_pack(
+                &repo_did_str,
+                Oid::null(ObjectFormat::Sha1),
+                c2,
+                "refs/tags/v1",
+                &[],
+                "pt-push-tag",
+            )
+            .await
+            .status,
+            StatusCode::OK
+        );
+
+        // Before compaction, the single pack from git-receive-pack is dirty
+        // (`clean == false`), so a full v2 clone MUST fall back (not
+        // passthrough).
+        let build_v2_fetch = |extra: &[&str], wants: &[Oid], done: bool| {
+            let mut body = Vec::new();
+            write_str(&mut body, "command=fetch\n").unwrap();
+            write_delim(&mut body);
+            for line in extra {
+                write_str(&mut body, &format!("{line}\n")).unwrap();
+            }
+            for oid in wants {
+                write_str(&mut body, &format!("want {oid}\n")).unwrap();
+            }
+            if done {
+                write_str(&mut body, "done\n").unwrap();
+            }
+            write_flush(&mut body);
+            body
+        };
+
+        let dirty_resp = h
+            .service
+            .handle_http(CoreRequest::post(
+                format!("/{repo_did_str}/git-upload-pack"),
+                build_v2_fetch(&["ofs-delta"], &[c1, c2], true),
+            ))
+            .await;
+        assert_eq!(dirty_resp.status, StatusCode::OK);
+        assert!(
+            matches!(dirty_resp.body, CoreBody::ComputeStream(_)),
+            "dirty single pack must fall back to compute offload"
+        );
+        // Clean up staged snapshots before verifying 0 snapshots on
+        // passthrough.
+        let staged_keys: Vec<String> = h
+            .objects
+            .list("staging/snapshots/", None, 100)
+            .await
+            .unwrap()
+            .objects
+            .into_iter()
+            .map(|o| o.key)
+            .collect();
+        h.objects.delete_batch(&staged_keys).await.unwrap();
+
+        // Compact locally (bypassing StubOffload via `compact_packs` +
+        // `apply_compaction`) to install a real single clean remote L1 pack!
+        let hosted = h.registry.get_repo(&repo_did).await.unwrap().unwrap();
+        let reader = h.service.pack_reader(&hosted);
+        let compacted = prusik_git::compact_packs(&reader, "l1-clean-pt", &[])
+            .await
+            .unwrap();
+        assert!(compacted.clean);
+        assert!(compacted.byte_size > DEFAULT_INLINE_PACK_THRESHOLD_BYTES);
+        let clean_pack_key = pack_object_key(&repo_did, "l1-clean-pt");
+        h.objects
+            .put(
+                &clean_pack_key,
+                compacted.pack_bytes.clone(),
+                PutOptions::default(),
+            )
+            .await
+            .unwrap();
+        let raw_clean_pack = compacted.pack_bytes.clone();
+        let swap_tx = compacted.into_swap_tx(
+            UnixSeconds::new(h.now_secs),
+            UnixSeconds::new(h.now_secs + 900),
+            DEFAULT_INLINE_PACK_THRESHOLD_BYTES,
+        );
+        h.meta.apply_compaction(&repo_did, swap_tx).await.unwrap();
+
+        let headers_after = h.meta.list_pack_headers(&repo_did).await.unwrap();
+        let active_after: Vec<&PackMeta> = headers_after
+            .iter()
+            .filter(|p| p.state == PackState::Active)
+            .collect();
+        assert_eq!(active_after.len(), 1);
+        assert!(active_after[0].clean);
+
+        let offload_calls_before = offload.compact_calls.load(Ordering::SeqCst);
+
+        // 1. V2Fetch (sideband_all: false) -> passthrough + exact byte parity.
+        let v2_plain_resp = h
+            .service
+            .handle_http(CoreRequest::post(
+                format!("/{repo_did_str}/git-upload-pack"),
+                build_v2_fetch(&["ofs-delta"], &[c1, c2], true),
+            ))
+            .await;
+        assert_eq!(v2_plain_resp.status, StatusCode::OK);
+        assert_eq!(
+            v2_plain_resp.header_str(&header::CONTENT_TYPE),
+            Some("application/x-git-upload-pack-result")
+        );
+        assert_eq!(
+            v2_plain_resp.header_str(&header::CACHE_CONTROL),
+            Some("no-store")
+        );
+        assert_eq!(v2_plain_resp.header_str(&header::PRAGMA), Some("no-cache"));
+        assert!(!v2_plain_resp.body.is_empty());
+        assert!(v2_plain_resp.body.as_bytes().is_none());
+        let CoreBody::GitPackStream(v2_plain_spec) = v2_plain_resp.body else {
+            panic!("expected CoreBody::GitPackStream for v2 fetch");
+        };
+        assert_eq!(
+            *v2_plain_spec,
+            GitPackStreamSpec {
+                key: clean_pack_key.clone(),
+                framing: GitPackStreamFraming::V2Fetch {
+                    sideband_all: false
+                },
+            }
+        );
+        let v2_plain_raw = h
+            .objects
+            .get_range_stream(&v2_plain_spec.key, 0, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let v2_plain_wire =
+            collect_stream_bytes(frame_git_pack_stream(v2_plain_raw, v2_plain_spec.framing))
+                .await
+                .unwrap();
+        let v2_plain_expected = format_v2_fetch_response(
+            &V2FetchResponseOpts {
+                sideband_all: false,
+                ..V2FetchResponseOpts::default()
+            },
+            &raw_clean_pack,
+        );
+        assert_eq!(v2_plain_wire, v2_plain_expected);
+
+        // 2. V2Fetch (sideband_all: true) -> passthrough + exact byte parity.
+        let v2_sb_resp = h
+            .service
+            .handle_http(CoreRequest::post(
+                format!("/{repo_did_str}/git-upload-pack"),
+                build_v2_fetch(&["ofs-delta", "sideband-all"], &[c2, c1, c2], true),
+            ))
+            .await;
+        assert_eq!(v2_sb_resp.status, StatusCode::OK);
+        let CoreBody::GitPackStream(v2_sb_spec) = v2_sb_resp.body else {
+            panic!("expected CoreBody::GitPackStream for v2 sideband-all fetch");
+        };
+        assert_eq!(
+            v2_sb_spec.framing,
+            GitPackStreamFraming::V2Fetch { sideband_all: true }
+        );
+        let v2_sb_raw = h
+            .objects
+            .get_range_stream(&v2_sb_spec.key, 0, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let v2_sb_wire = collect_stream_bytes(frame_git_pack_stream(v2_sb_raw, v2_sb_spec.framing))
+            .await
+            .unwrap();
+        let v2_sb_expected = format_v2_fetch_response(
+            &V2FetchResponseOpts {
+                sideband_all: true,
+                ..V2FetchResponseOpts::default()
+            },
+            &raw_clean_pack,
+        );
+        assert_eq!(v2_sb_wire, v2_sb_expected);
+
+        // 3. V1 (side-band-64k) -> passthrough + exact byte parity.
+        let build_v1 = |caps: &str, wants: &[Oid], haves: &[Oid], done: bool| {
+            let mut body = Vec::new();
+            for (i, oid) in wants.iter().enumerate() {
+                if i == 0 {
+                    write_str(&mut body, &format!("want {oid} {caps}\n")).unwrap();
+                } else {
+                    write_str(&mut body, &format!("want {oid}\n")).unwrap();
+                }
+            }
+            write_flush(&mut body);
+            for oid in haves {
+                write_str(&mut body, &format!("have {oid}\n")).unwrap();
+            }
+            if done {
+                write_str(&mut body, "done\n").unwrap();
+            }
+            body
+        };
+
+        let v1_64k_resp = h
+            .service
+            .handle_http(CoreRequest::post(
+                format!("/{repo_did_str}/git-upload-pack"),
+                build_v1("ofs-delta side-band-64k", &[c1, c2], &[], true),
+            ))
+            .await;
+        assert_eq!(v1_64k_resp.status, StatusCode::OK);
+        let CoreBody::GitPackStream(v1_64k_spec) = v1_64k_resp.body else {
+            panic!("expected CoreBody::GitPackStream for v1 side-band-64k");
+        };
+        assert_eq!(
+            v1_64k_spec.framing,
+            GitPackStreamFraming::V1 { sideband_64k: true }
+        );
+        let v1_64k_raw = h
+            .objects
+            .get_range_stream(&v1_64k_spec.key, 0, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let v1_64k_wire =
+            collect_stream_bytes(frame_git_pack_stream(v1_64k_raw, v1_64k_spec.framing))
+                .await
+                .unwrap();
+        let v1_64k_expected = format_v1_upload_pack_response(
+            &V1UploadCaps {
+                side_band: SideBandMode::Large64k,
+                ..V1UploadCaps::default()
+            },
+            &[],
+            true,
+            &[],
+            &[],
+            &raw_clean_pack,
+        );
+        assert_eq!(v1_64k_wire, v1_64k_expected);
+
+        // 4. V1 (standard side-band, 995-byte data chunks) -> passthrough.
+        let v1_std_resp = h
+            .service
+            .handle_http(CoreRequest::post(
+                format!("/{repo_did_str}/git-upload-pack"),
+                build_v1("ofs-delta side-band", &[c1, c2], &[], true),
+            ))
+            .await;
+        assert_eq!(v1_std_resp.status, StatusCode::OK);
+        let CoreBody::GitPackStream(v1_std_spec) = v1_std_resp.body else {
+            panic!("expected CoreBody::GitPackStream for v1 side-band");
+        };
+        assert_eq!(
+            v1_std_spec.framing,
+            GitPackStreamFraming::V1 {
+                sideband_64k: false
+            }
+        );
+        let v1_std_raw = h
+            .objects
+            .get_range_stream(&v1_std_spec.key, 0, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let v1_std_wire =
+            collect_stream_bytes(frame_git_pack_stream(v1_std_raw, v1_std_spec.framing))
+                .await
+                .unwrap();
+        assert!(v1_std_wire.starts_with(b"0008NAK\n"));
+        let mut reassembled = Vec::new();
+        let mut saw_flush = false;
+        for frame in parse_pkt_lines(&v1_std_wire[8..], None) {
+            match frame.unwrap().0 {
+                PktLine::Data(payload) => {
+                    let (ch, data) = parse_sideband(payload).unwrap();
+                    assert_eq!(ch, SidebandChannel::Data);
+                    assert!(data.len() <= 995);
+                    reassembled.extend_from_slice(data);
+                }
+                PktLine::Flush => saw_flush = true,
+                other => panic!("unexpected pkt-line in v1 sideband stream: {other:?}"),
+            }
+        }
+        assert!(saw_flush);
+        assert_eq!(reassembled.as_slice(), raw_clean_pack.as_ref());
+
+        // Small pack V1 standard side-band also matches
+        // format_v1_upload_pack_response byte-for-byte.
+        let tiny_payload = Bytes::from_static(b"PACK-small-test-payload");
+        let tiny_stream: ByteStream = Box::pin(futures::stream::iter([
+            Ok(Bytes::new()),
+            Ok(tiny_payload.clone()),
+            Ok(Bytes::new()),
+        ]));
+        let tiny_framed = collect_stream_bytes(frame_git_pack_stream(
+            tiny_stream,
+            GitPackStreamFraming::V1 {
+                sideband_64k: false,
+            },
+        ))
+        .await
+        .unwrap();
+        let tiny_expected = format_v1_upload_pack_response(
+            &V1UploadCaps {
+                side_band: SideBandMode::Standard,
+                ..V1UploadCaps::default()
+            },
+            &[],
+            true,
+            &[],
+            &[],
+            &tiny_payload,
+        );
+        assert_eq!(tiny_framed, tiny_expected);
+
+        // Zero compute offload calls and zero staged snapshots across all 4
+        // passthroughs!
+        assert_eq!(
+            offload.compact_calls.load(Ordering::SeqCst),
+            offload_calls_before
+        );
+        assert!(
+            h.objects
+                .list("staging/snapshots/", None, 100)
+                .await
+                .unwrap()
+                .objects
+                .is_empty(),
+            "passthrough clones must stage 0 snapshots"
+        );
+
+        // 5. Fallback cases on the clean single-pack repo:
+        //    - have
+        //    - filter
+        //    - deepen
+        //    - subset wants
+        //    - missing ofs-delta (v2 and v1)
+        //    - v1 missing side-band
+        //    - v2 without done
+        let mut v2_with_have = build_v2_fetch(&["ofs-delta"], &[c1, c2], false);
+        // Replace trailing flush with have + done + flush.
+        v2_with_have.truncate(v2_with_have.len() - 4);
+        write_str(&mut v2_with_have, &format!("have {c1}\n")).unwrap();
+        write_str(&mut v2_with_have, "done\n").unwrap();
+        write_flush(&mut v2_with_have);
+
+        let fallback_bodies = [
+            ("v2 have", v2_with_have),
+            (
+                "v1 have",
+                build_v1("ofs-delta side-band-64k", &[c1, c2], &[c1], true),
+            ),
+            (
+                "v2 filter",
+                build_v2_fetch(&["ofs-delta", "filter blob:none"], &[c1, c2], true),
+            ),
+            (
+                "v2 deepen",
+                build_v2_fetch(&["ofs-delta", "deepen 1"], &[c1, c2], true),
+            ),
+            (
+                "v2 subset wants",
+                build_v2_fetch(&["ofs-delta"], &[c2], true),
+            ),
+            ("v2 missing ofs-delta", build_v2_fetch(&[], &[c1, c2], true)),
+            (
+                "v1 missing ofs-delta",
+                build_v1("side-band-64k", &[c1, c2], &[], true),
+            ),
+            (
+                "v1 missing side-band",
+                build_v1("ofs-delta", &[c1, c2], &[], true),
+            ),
+            (
+                "v2 without done",
+                build_v2_fetch(&["ofs-delta"], &[c1, c2], false),
+            ),
+        ];
+        for (label, body) in fallback_bodies {
+            let resp = h
+                .service
+                .handle_http(CoreRequest::post(
+                    format!("/{repo_did_str}/git-upload-pack"),
+                    body,
+                ))
+                .await;
+            assert_eq!(resp.status, StatusCode::OK, "fallback {label}");
+            assert!(
+                !matches!(resp.body, CoreBody::GitPackStream(_)),
+                "case {label:?} must NOT use passthrough"
+            );
+        }
+
+        // 6. Fallback when a non-public `refs/tngl/*` ref is present (even if
+        //    we manually keep a clean flag or add a keep ref).
+        let keep_push = PushCommitTx {
+            ref_updates: vec![prusik_ports::RefUpdate {
+                name: RefName::new("refs/tngl/keep/pr-1").unwrap(),
+                transition: RefTransition::Create { new: c1 },
+            }],
+            new_default_branch: None,
+            pack: None,
+            record_writes: Vec::new(),
+            at_commit: None,
+            outbox: None,
+        };
+        h.meta.commit_push(&repo_did, keep_push).await.unwrap();
+        let tngl_resp = h
+            .service
+            .handle_http(CoreRequest::post(
+                format!("/{repo_did_str}/git-upload-pack"),
+                build_v2_fetch(&["ofs-delta"], &[c1, c2], true),
+            ))
+            .await;
+        assert!(
+            matches!(tngl_resp.body, CoreBody::ComputeStream(_)),
+            "repo with refs/tngl/* must not use passthrough"
+        );
+
+        // 7. Fallback on multi-pack repo: create a second repo with 2 active
+        //    packs.
+        let multi_did_str = h
+            .create_repo("passthrough-multi", false, "pt-multi-cr")
+            .await;
+        let multi_did = RepoDid::new(&multi_did_str).unwrap();
+        let (mc1, mpack1) = make_single_file_commit("m1.txt", b"one", "m1");
+        let (mc2, mpack2) = make_single_file_commit("m2.txt", b"two", "m2");
+        assert_eq!(
+            h.push_pack(
+                &multi_did_str,
+                Oid::null(ObjectFormat::Sha1),
+                mc1,
+                "refs/heads/main",
+                &mpack1,
+                "pt-m1",
+            )
+            .await
+            .status,
+            StatusCode::OK
+        );
+        assert_eq!(
+            h.push_pack(
+                &multi_did_str,
+                Oid::null(ObjectFormat::Sha1),
+                mc2,
+                "refs/heads/other",
+                &mpack2,
+                "pt-m2",
+            )
+            .await
+            .status,
+            StatusCode::OK
+        );
+        assert_eq!(h.meta.list_pack_headers(&multi_did).await.unwrap().len(), 2);
+        let multi_resp = h
+            .service
+            .handle_http(CoreRequest::post(
+                format!("/{multi_did_str}/git-upload-pack"),
+                build_v2_fetch(&["ofs-delta"], &[mc1, mc2], true),
+            ))
+            .await;
+        assert!(
+            matches!(multi_resp.body, CoreBody::ComputeStream(_)),
+            "multi-pack repo must not use passthrough"
+        );
+
+        // 8. `frame_git_pack_stream` error propagation emits NO trailing flush,
+        //    and serde round-trip for GitPackStreamFraming / GitPackStreamSpec.
+        let err_stream: ByteStream = Box::pin(futures::stream::iter([
+            Ok(Bytes::from_static(b"PACK")),
+            Err(PortError::Unavailable("r2 stream reset".into())),
+            Ok(Bytes::from_static(b"unreachable")),
+        ]));
+        let mut framed = frame_git_pack_stream(
+            err_stream,
+            GitPackStreamFraming::V2Fetch {
+                sideband_all: false,
+            },
+        );
+        let mut yielded = Vec::new();
+        let mut saw_err = false;
+        while let Some(item) = framed.next().await {
+            match item {
+                Ok(chunk) => yielded.push(chunk),
+                Err(PortError::Unavailable(msg)) => {
+                    assert_eq!(msg, "r2 stream reset");
+                    saw_err = true;
+                }
+                Err(other) => panic!("unexpected error variant: {other:?}"),
+            }
+        }
+        assert!(saw_err);
+        assert_eq!(
+            yielded,
+            vec![
+                Bytes::from_static(b"000dpackfile\n"),
+                Bytes::from_static(b"0009\x01PACK"),
+            ],
+            "stream error must stop immediately with NO trailing 0000 flush"
+        );
+
+        for spec in [
+            GitPackStreamSpec {
+                key: "packs/did:plc:x/p1.pack".into(),
+                framing: GitPackStreamFraming::V2Fetch {
+                    sideband_all: false,
+                },
+            },
+            GitPackStreamSpec {
+                key: "packs/did:plc:x/p2.pack".into(),
+                framing: GitPackStreamFraming::V2Fetch { sideband_all: true },
+            },
+            GitPackStreamSpec {
+                key: "packs/did:plc:x/p3.pack".into(),
+                framing: GitPackStreamFraming::V1 { sideband_64k: true },
+            },
+            GitPackStreamSpec {
+                key: "packs/did:plc:x/p4.pack".into(),
+                framing: GitPackStreamFraming::V1 {
+                    sideband_64k: false,
+                },
+            },
+        ] {
+            let encoded = serde_json::to_string(&spec).unwrap();
+            let decoded: GitPackStreamSpec = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, spec);
+        }
     });
 }

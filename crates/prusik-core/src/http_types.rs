@@ -5,8 +5,10 @@ use std::ops::Range;
 use std::time::{Duration, UNIX_EPOCH};
 
 use bytes::Bytes;
+use futures::StreamExt;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
-use prusik_ports::ArchiveComputeRequest;
+use prusik_git::{FLUSH_PKT, MAX_SIDEBAND_DATA, SidebandChannel, push_hex_len};
+use prusik_ports::{ArchiveComputeRequest, ByteStream};
 use prusik_protocol::http_preconditions::{
     RangeError, etag_matches, if_range_allows, parse_single_byte_range,
 };
@@ -164,12 +166,123 @@ impl ComputeStreamSpec {
     }
 }
 
+/// Wire framing parameters used to stream a self-contained packfile directly
+/// from object storage to a Git Smart HTTP client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "protocol", rename_all = "snake_case")]
+pub enum GitPackStreamFraming {
+    V2Fetch { sideband_all: bool },
+    V1 { sideband_64k: bool },
+}
+
+impl GitPackStreamFraming {
+    /// Wire preamble emitted before sideband channel-1 packfile packets.
+    pub const fn prefix_bytes(self) -> &'static [u8] {
+        match self {
+            Self::V2Fetch {
+                sideband_all: false,
+            } => b"000dpackfile\n",
+            Self::V2Fetch { sideband_all: true } => b"000e\x01packfile\n",
+            Self::V1 { .. } => b"0008NAK\n",
+        }
+    }
+
+    /// Maximum raw packfile payload bytes carried per sideband pkt-line.
+    pub const fn max_chunk_bytes(self) -> usize {
+        match self {
+            Self::V2Fetch { .. } | Self::V1 { sideband_64k: true } => MAX_SIDEBAND_DATA,
+            Self::V1 {
+                sideband_64k: false,
+            } => 995,
+        }
+    }
+}
+
+/// Direct object-storage Git packfile stream specification returned via
+/// [`CoreBody::GitPackStream`] when a full-clone `git-upload-pack` request can
+/// stream a single clean packfile from object storage without waking compute or
+/// staging a snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitPackStreamSpec {
+    pub key: String,
+    pub framing: GitPackStreamFraming,
+}
+
+enum PackFrameState {
+    Prefix { stream: ByteStream },
+    Data { stream: ByteStream, pending: Bytes },
+    Done,
+}
+
+fn encode_sideband_data_pkt(slice: &[u8]) -> Bytes {
+    let mut out = Vec::with_capacity(slice.len() + 5);
+    push_hex_len(&mut out, slice.len() + 5);
+    out.push(SidebandChannel::Data.as_byte());
+    out.extend_from_slice(slice);
+    Bytes::from(out)
+}
+
+/// Wraps a raw packfile [`ByteStream`] in Git Smart HTTP sideband channel-1
+/// (`0x01`) pkt-line framing: emits [`GitPackStreamFraming::prefix_bytes`],
+/// slices every non-empty raw chunk into `<= max_chunk_bytes()` sideband
+/// packets, and terminates with a `0000` flush packet on clean EOF (propagating
+/// stream errors without emitting a trailing flush).
+pub fn frame_git_pack_stream(raw_stream: ByteStream, framing: GitPackStreamFraming) -> ByteStream {
+    let max_chunk = framing.max_chunk_bytes();
+    let framed = futures::stream::unfold(
+        PackFrameState::Prefix { stream: raw_stream },
+        move |state| async move {
+            match state {
+                PackFrameState::Prefix { stream } => Some((
+                    Ok(Bytes::from_static(framing.prefix_bytes())),
+                    PackFrameState::Data {
+                        stream,
+                        pending: Bytes::new(),
+                    },
+                )),
+                PackFrameState::Data {
+                    mut stream,
+                    mut pending,
+                } => {
+                    while pending.is_empty() {
+                        match stream.next().await {
+                            Some(Ok(chunk)) => {
+                                if !chunk.is_empty() {
+                                    pending = chunk;
+                                }
+                            }
+                            Some(Err(err)) => return Some((Err(err), PackFrameState::Done)),
+                            None => {
+                                return Some((
+                                    Ok(Bytes::from_static(FLUSH_PKT)),
+                                    PackFrameState::Done,
+                                ));
+                            }
+                        }
+                    }
+
+                    let take = pending.len().min(max_chunk);
+                    let slice = pending.split_to(take);
+                    Some((
+                        Ok(encode_sideband_data_pkt(&slice)),
+                        PackFrameState::Data { stream, pending },
+                    ))
+                }
+                PackFrameState::Done => None,
+            }
+        },
+    );
+
+    Box::pin(framed)
+}
+
 /// Framework-agnostic outbound HTTP response body.
 ///
 /// Allows `prusik-core` to return eager in-memory bytes, a zero-copy
 /// object-storage read descriptor (`ObjectRange`) that native Axum streams from
 /// [`prusik_ports::ObjectStore`] and Cloudflare Workers stream directly from
-/// R2, or a deferred compute-worker stream descriptor (`ComputeStream`).
+/// R2, a deferred compute-worker stream descriptor (`ComputeStream`), or a
+/// direct object-storage Git packfile sideband stream (`GitPackStream`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreBody {
     /// Eagerly buffered response bytes.
@@ -185,6 +298,9 @@ pub enum CoreBody {
     /// responses (boxed so `CoreBody` and `CoreResponse` stay compact on WASM
     /// stacks and inside `Result<_, CoreResponse>`).
     ComputeStream(Box<ComputeStreamSpec>),
+    /// Direct object-storage Git packfile stream framed into Git Smart HTTP
+    /// sideband pkt-lines (boxed for compact `CoreBody` size).
+    GitPackStream(Box<GitPackStreamSpec>),
 }
 
 impl CoreBody {
@@ -196,17 +312,21 @@ impl CoreBody {
         Self::ComputeStream(Box::new(spec))
     }
 
+    pub fn git_pack_stream(spec: GitPackStreamSpec) -> Self {
+        Self::GitPackStream(Box::new(spec))
+    }
+
     pub fn as_bytes(&self) -> Option<&[u8]> {
         match self {
             Self::Bytes(bytes) => Some(bytes.as_ref()),
-            Self::ObjectRange { .. } | Self::ComputeStream(_) => None,
+            Self::ObjectRange { .. } | Self::ComputeStream(_) | Self::GitPackStream(_) => None,
         }
     }
 
     pub fn into_bytes(self) -> Option<Bytes> {
         match self {
             Self::Bytes(bytes) => Some(bytes),
-            Self::ObjectRange { .. } | Self::ComputeStream(_) => None,
+            Self::ObjectRange { .. } | Self::ComputeStream(_) | Self::GitPackStream(_) => None,
         }
     }
 
@@ -214,7 +334,7 @@ impl CoreBody {
         match self {
             Self::Bytes(bytes) => bytes.is_empty(),
             Self::ObjectRange { length, .. } => *length == Some(0),
-            Self::ComputeStream(_) => false,
+            Self::ComputeStream(_) | Self::GitPackStream(_) => false,
         }
     }
 }

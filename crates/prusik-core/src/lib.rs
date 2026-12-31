@@ -24,7 +24,8 @@ pub use config::{
     DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES, KnotConfig, KnotSettings, RuntimeProfile,
 };
 pub use http_types::{
-    ComputeStreamSpec, CoreBody, CoreRequest, CoreResponse, CoreResult, finalize_response,
+    ComputeStreamSpec, CoreBody, CoreRequest, CoreResponse, CoreResult, GitPackStreamFraming,
+    GitPackStreamSpec, finalize_response, frame_git_pack_stream,
 };
 use prusik_atproto::IdentityCache;
 use prusik_git::PackObjectReader;

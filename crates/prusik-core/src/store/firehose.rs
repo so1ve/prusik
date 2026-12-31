@@ -2,10 +2,9 @@
 //! helper.
 
 use bytes::Bytes;
-use prusik_atrepo::{Ipld, decode_frame, encode, error_frame, info_frame};
+use prusik_atrepo::{error_frame, info_frame};
 use prusik_ports::{FirehoseFrame, FirehoseReplay};
 use prusik_types::WireError;
-use serde::Serialize;
 
 use crate::http_types::CoreResult;
 
@@ -47,32 +46,15 @@ pub fn parse_firehose_cursor(raw: Option<&str>) -> CoreResult<Option<i64>> {
     Ok(Some(seq))
 }
 
-#[derive(Serialize)]
-struct FrameHeader<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    t: Option<&'a str>,
-    op: i64,
-}
-
 /// Rewrites the `"seq"` field inside a binary CBOR firehose frame's body map
 /// (preserving header).
 ///
 /// Useful for adapters / firehose sequencers stamping the assigned global `seq`
 /// onto pre-rendered outbox frames.
 pub fn stamp_frame_seq(frame_bytes: &[u8], seq: i64) -> CoreResult<Bytes> {
-    let mut decoded = decode_frame(frame_bytes)?;
-    if let Ipld::Map(ref mut body) = decoded.body {
-        body.insert("seq".to_owned(), Ipld::Integer(seq.into()));
-    }
-    let mut out = serde_ipld_dagcbor::to_vec(&FrameHeader {
-        t: decoded.event_type.as_deref(),
-        op: decoded.op,
-    })
-    .map_err(|err| WireError::internal(format!("dag-cbor encode failed: {err}")))?;
-    let body_bytes = encode(&decoded.body)?;
-    out.extend_from_slice(&body_bytes);
-
-    Ok(Bytes::from(out))
+    prusik_atrepo::stamp_frame_seq(frame_bytes, seq)
+        .map(Bytes::from)
+        .map_err(WireError::from)
 }
 
 /// Validates `cursor` against `FirehoseReplay::{latest_seq, oldest_seq}` and
@@ -130,7 +112,7 @@ pub async fn subscribe_replay_frames(
 #[cfg(test)]
 mod tests {
     use futures::executor::block_on;
-    use prusik_atrepo::identity_frame;
+    use prusik_atrepo::{decode_frame, identity_frame};
     use prusik_ports::{FirehoseHub, PortError, portable_async_trait};
     use prusik_types::{RepoDid, Tid};
     use serde::Deserialize;

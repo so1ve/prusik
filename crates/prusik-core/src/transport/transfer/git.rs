@@ -9,8 +9,8 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, Method, StatusCode, header};
 use prusik_git::{
-    DEFAULT_INLINE_PACK_THRESHOLD_BYTES, FetchNegotiation, MAX_PKT_DATA, MultiAckMode, PktLine,
-    RefStatus, SidebandChannel, UploadPackRequest, advertise_receive_pack,
+    DEFAULT_INLINE_PACK_THRESHOLD_BYTES, FetchFilter, FetchNegotiation, MAX_PKT_DATA, MultiAckMode,
+    PktLine, RefStatus, SideBandMode, SidebandChannel, UploadPackRequest, advertise_receive_pack,
     advertise_upload_pack_v1, advertise_upload_pack_v2, format_receive_pack_report, gunzip_bounded,
     ingest_pack, is_protocol_v2, pack_object_key, parse_pkt_lines, parse_receive_pack_request,
     parse_upload_pack_request, should_compact, truncate_utf8, write_band_chunks, write_flush,
@@ -29,8 +29,8 @@ use crate::KnotService;
 use crate::access::transfer::{self, ResolvedGitTarget, TransferAuth};
 use crate::domain::{compute, spaces};
 use crate::http_types::{
-    ComputeStreamSpec, CoreBody, CoreRequest, CoreResponse, CoreResult, apply_git_no_cache_headers,
-    finalize_response,
+    ComputeStreamSpec, CoreBody, CoreRequest, CoreResponse, CoreResult, GitPackStreamFraming,
+    GitPackStreamSpec, apply_git_no_cache_headers, finalize_response,
 };
 use crate::store::commit::{self, RefsPushCommit};
 
@@ -95,7 +95,7 @@ pub async fn prepare_streaming_receive_pack(
         Err(resp) => return Err(finalize_response(resp, had_auth)),
     };
 
-    let snapshot_key = match compute::stage_git_snapshot(svc, &target.repo.did).await {
+    let snapshot_key = match compute::stage_git_snapshot(svc, &target.repo.did, false).await {
         Ok(key) => key,
         Err(err) => {
             return Err(finalize_response(CoreResponse::wire_error(&err), had_auth));
@@ -160,6 +160,7 @@ fn make_active_pack_meta(
         inline_bytes,
         state: PackState::Active,
         created_at_secs: svc.clock.now_unix_seconds(),
+        clean: false,
     }
 }
 
@@ -558,6 +559,93 @@ async fn finish_receive_pack_commit(
     Ok(receive_pack_report_response(Ok(()), &push.statuses, caps))
 }
 
+async fn try_passthrough_upload_pack(
+    svc: &KnotService,
+    repo: &HostedRepo,
+    parsed: &UploadPackRequest,
+) -> CoreResult<Option<CoreResponse>> {
+    let (wants, framing) = match parsed {
+        UploadPackRequest::V2Fetch(f)
+            if f.negotiation == FetchNegotiation::Done
+                && f.haves.is_empty()
+                && f.filter == FetchFilter::None
+                && f.shallow.is_empty()
+                && f.deepen.is_empty()
+                && !f.wants.is_empty()
+                && f.pack_options.ofs_delta =>
+        {
+            (
+                f.wants.as_slice(),
+                GitPackStreamFraming::V2Fetch {
+                    sideband_all: f.sideband_all,
+                },
+            )
+        }
+        UploadPackRequest::V1(v)
+            if v.done
+                && v.haves.is_empty()
+                && v.filter == FetchFilter::None
+                && v.shallow.is_empty()
+                && v.deepen.is_empty()
+                && !v.wants.is_empty()
+                && v.caps.side_band != SideBandMode::None
+                && v.caps.pack_options.ofs_delta =>
+        {
+            (
+                v.wants.as_slice(),
+                GitPackStreamFraming::V1 {
+                    sideband_64k: v.caps.side_band == SideBandMode::Large64k,
+                },
+            )
+        }
+        _ => return Ok(None),
+    };
+
+    let packs = svc.meta.list_pack_headers(&repo.did).await?;
+    let mut active_packs = packs.iter().filter(|p| p.state == PackState::Active);
+    let Some(pack) = active_packs.next() else {
+        return Ok(None);
+    };
+    if active_packs.next().is_some() || !pack.clean || pack.byte_size == 0 {
+        return Ok(None);
+    }
+
+    let ref_snapshot = svc.meta.list_refs(&repo.did).await?;
+    if ref_snapshot.refs.is_empty()
+        || !ref_snapshot
+            .refs
+            .keys()
+            .all(|name| name.is_head() || name.is_tag())
+    {
+        return Ok(None);
+    }
+    let public_tips: HashSet<Oid> = ref_snapshot
+        .refs
+        .values()
+        .copied()
+        .filter(|oid| !oid.is_null())
+        .collect();
+    if public_tips.is_empty() {
+        return Ok(None);
+    }
+    let want_set: HashSet<Oid> = wants.iter().copied().collect();
+    if want_set != public_tips {
+        return Ok(None);
+    }
+
+    let mut resp = CoreResponse {
+        status: StatusCode::OK,
+        headers: HeaderMap::new(),
+        body: CoreBody::git_pack_stream(GitPackStreamSpec {
+            key: pack_object_key(&repo.did, &pack.pack_id),
+            framing,
+        }),
+    }
+    .with_static_header(header::CONTENT_TYPE, "application/x-git-upload-pack-result");
+    apply_git_no_cache_headers(&mut resp.headers);
+    Ok(Some(resp))
+}
+
 async fn maybe_offload_upload_pack(
     svc: &KnotService,
     repo: &HostedRepo,
@@ -569,7 +657,7 @@ async fn maybe_offload_upload_pack(
         return Ok(None);
     }
 
-    let snapshot_key = compute::stage_git_snapshot(svc, &repo.did).await?;
+    let snapshot_key = compute::stage_git_snapshot(svc, &repo.did, true).await?;
     let mut resp = CoreResponse {
         status: StatusCode::OK,
         headers: HeaderMap::new(),
@@ -661,6 +749,12 @@ pub(super) async fn handle_git_upload_pack(
         Ok(p) => p,
         Err(err) => return CoreResponse::wire_error(&WireError::from(err)),
     };
+
+    match try_passthrough_upload_pack(svc, &target.repo, &parsed).await {
+        Ok(Some(resp)) => return resp,
+        Ok(None) => {}
+        Err(err) => return CoreResponse::wire_error(&err),
+    }
 
     let reader = svc.pack_reader(&target.repo);
     if svc.config.compute_offload.is_some() {
@@ -899,7 +993,7 @@ pub(super) async fn handle_git_upload_archive(
 
     if svc.config.compute_offload.is_some() {
         match compute::repo_exceeds_local_pack_budget(svc, &target.repo.did).await {
-            Ok(true) => match compute::stage_git_snapshot(svc, &target.repo.did).await {
+            Ok(true) => match compute::stage_git_snapshot(svc, &target.repo.did, false).await {
                 Ok(snapshot_key) => {
                     let mut resp = CoreResponse {
                         status: StatusCode::OK,

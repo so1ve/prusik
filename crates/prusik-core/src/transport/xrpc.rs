@@ -29,8 +29,8 @@ use prusik_reads::{
 };
 use prusik_social::{SubmitPatchInput, WriteRecordInput, is_versioned_social_collection};
 use prusik_types::{
-    AccountDid, BlobCid, BranchName, RecordCid, RecordCollection, RecordRkey, RepoDid, Tid,
-    Visibility, WireError, lowercase_hex,
+    AccountDid, BlobCid, BranchName, ObjectFormat, Oid, RecordCid, RecordCollection, RecordRkey,
+    RepoDid, Tid, Visibility, WireError, lowercase_hex,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -357,22 +357,32 @@ const fn git_read_cache_control(visibility: Visibility) -> &'static str {
     }
 }
 
-const fn git_json_cache_control(visibility: Visibility) -> &'static str {
-    match visibility {
-        Visibility::Public => "public, max-age=15, stale-while-revalidate=60",
-        Visibility::Private => "private, no-store",
+fn is_exact_commit_oid(refspec: Option<&str>, format: ObjectFormat) -> bool {
+    refspec.is_some_and(|raw| {
+        Oid::from_hex(raw)
+            .ok()
+            .is_some_and(|oid| oid.format() == format)
+    })
+}
+
+const fn git_json_cache_control(visibility: Visibility, immutable_ref: bool) -> &'static str {
+    match (visibility, immutable_ref) {
+        (Visibility::Public, true) => "public, max-age=31536000, immutable",
+        (Visibility::Public, false) => "public, max-age=15, stale-while-revalidate=60",
+        (Visibility::Private, _) => "private, no-store",
     }
 }
 
 fn git_json_read_response<T: Serialize>(
     req: &CoreRequest,
     visibility: Visibility,
+    immutable_ref: bool,
     value: &T,
 ) -> CoreResult<CoreResponse> {
     let bytes = serde_json::to_vec(value)
         .map_err(|err| WireError::internal(format!("failed to serialize response JSON: {err}")))?;
     let etag = format!("\"{}\"", lowercase_hex(&Sha256::digest(&bytes)));
-    let cache = git_json_cache_control(visibility);
+    let cache = git_json_cache_control(visibility, immutable_ref);
 
     if if_match_fails(&req.headers, &etag) {
         return Ok(CoreResponse::empty(StatusCode::PRECONDITION_FAILED)
@@ -405,7 +415,7 @@ fn strip_body_for_head(resp: &mut CoreResponse) {
             }
             resp.body = CoreBody::empty();
         }
-        CoreBody::ObjectRange { .. } => {
+        CoreBody::ObjectRange { .. } | CoreBody::GitPackStream(_) => {
             resp.body = CoreBody::empty();
         }
         CoreBody::ComputeStream(_) => {}
@@ -770,16 +780,18 @@ async fn dispatch_tangled_git_reads(
     match spec.nsid {
         GitGetTree::NSID => {
             let q: GitGetTreeQuery = req.parse_query()?;
+            let immutable = is_exact_commit_oid(q.refspec.as_deref(), repo.object_format);
             let out = engine
                 .get_tree(TreeParams {
                     refspec: q.refspec,
                     path: q.path,
                 })
                 .await?;
-            git_json_read_response(req, repo.visibility, &out)
+            git_json_read_response(req, repo.visibility, immutable, &out)
         }
         GitListCommits::NSID => {
             let q: GitListCommitsQuery = req.parse_query()?;
+            let immutable = is_exact_commit_oid(Some(&q.refspec), repo.object_format);
             let out = engine
                 .list_commits(ListCommitsParams {
                     refspec: q.refspec,
@@ -788,7 +800,7 @@ async fn dispatch_tangled_git_reads(
                     cursor: q.cursor,
                 })
                 .await?;
-            git_json_read_response(req, repo.visibility, &out)
+            git_json_read_response(req, repo.visibility, immutable, &out)
         }
         GitListBranches::NSID => {
             let q: GitListBranchesQuery = req.parse_query()?;
@@ -798,12 +810,12 @@ async fn dispatch_tangled_git_reads(
                     cursor: q.cursor,
                 })
                 .await?;
-            git_json_read_response(req, repo.visibility, &out)
+            git_json_read_response(req, repo.visibility, false, &out)
         }
         GitGetBranch::NSID => {
             let q: GitGetBranchQuery = req.parse_query()?;
             let out = engine.get_branch(GetBranchParams { name: q.name }).await?;
-            git_json_read_response(req, repo.visibility, &out)
+            git_json_read_response(req, repo.visibility, false, &out)
         }
         GitListTags::NSID => {
             let q: GitListTagsQuery = req.parse_query()?;
@@ -813,12 +825,12 @@ async fn dispatch_tangled_git_reads(
                     cursor: q.cursor,
                 })
                 .await?;
-            git_json_read_response(req, repo.visibility, &out)
+            git_json_read_response(req, repo.visibility, false, &out)
         }
         GitGetTag::NSID => {
             let q: GitGetTagQuery = req.parse_query()?;
             let out = engine.get_tag(GetTagParams { tag: q.tag }).await?;
-            git_json_read_response(req, repo.visibility, &out)
+            git_json_read_response(req, repo.visibility, false, &out)
         }
         GitGetBlob::NSID => {
             let q: GitGetBlobQuery = req.parse_query()?;
@@ -852,26 +864,31 @@ async fn dispatch_tangled_git_reads(
         }
         GitGetEntry::NSID => {
             let q: GitGetEntryQuery = req.parse_query()?;
+            let immutable = is_exact_commit_oid(q.refspec.as_deref(), repo.object_format);
             let out = engine
                 .get_entry(GetEntryParams {
                     refspec: q.refspec,
                     path: q.path,
                 })
                 .await?;
-            git_json_read_response(req, repo.visibility, &out)
+            git_json_read_response(req, repo.visibility, immutable, &out)
         }
         GitGetBlame::NSID => {
             let q: GitGetBlameQuery = req.parse_query()?;
+            let immutable = is_exact_commit_oid(Some(&q.refspec), repo.object_format);
             let out = engine
                 .get_blame(GetBlameParams {
                     refspec: q.refspec,
                     path: q.path,
                 })
                 .await?;
-            git_json_read_response(req, repo.visibility, &out)
+            git_json_read_response(req, repo.visibility, immutable, &out)
         }
         GitGetDiff::NSID => {
             let q: GitGetDiffQuery = req.parse_query()?;
+            let immutable = (q.base.is_empty()
+                || is_exact_commit_oid(Some(&q.base), repo.object_format))
+                && is_exact_commit_oid(Some(&q.head), repo.object_format);
             let out = engine
                 .get_diff(GetDiffParams {
                     base: q.base,
@@ -879,15 +896,16 @@ async fn dispatch_tangled_git_reads(
                     paths: q.paths,
                 })
                 .await?;
-            git_json_read_response(req, repo.visibility, &out)
+            git_json_read_response(req, repo.visibility, immutable, &out)
         }
         GitGetArchive::NSID => handle_git_get_archive(svc, req, &repo, &engine).await,
         GitListLanguages::NSID => {
             let q: GitListLanguagesQuery = req.parse_query()?;
+            let immutable = is_exact_commit_oid(q.refspec.as_deref(), repo.object_format);
             let out = engine
                 .list_languages(ListLanguagesParams { refspec: q.refspec })
                 .await?;
-            git_json_read_response(req, repo.visibility, &out)
+            git_json_read_response(req, repo.visibility, immutable, &out)
         }
         GitListRefs::NSID => {
             let q: GitListRefsQuery = req.parse_query()?;
@@ -897,7 +915,7 @@ async fn dispatch_tangled_git_reads(
                     cursor: q.cursor,
                 })
                 .await?;
-            git_json_read_response(req, repo.visibility, &out)
+            git_json_read_response(req, repo.visibility, false, &out)
         }
         other => Err(unknown_xrpc_method(req, other)),
     }
@@ -959,7 +977,7 @@ async fn handle_git_get_archive(
     if svc.config.compute_offload.is_some()
         && compute::repo_exceeds_local_pack_budget(svc, &repo.did).await?
     {
-        let snapshot_key = compute::stage_git_snapshot(svc, &repo.did).await?;
+        let snapshot_key = compute::stage_git_snapshot(svc, &repo.did, false).await?;
         return Ok(CoreResponse {
             status: StatusCode::OK,
             headers: HeaderMap::new(),
@@ -1297,7 +1315,8 @@ mod tests {
         let payload = serde_json::json!({ "entries": ["a", "b"] });
 
         let pub_req = CoreRequest::get("/xrpc/org.tangled.git.getTree");
-        let pub_resp = git_json_read_response(&pub_req, Visibility::Public, &payload).unwrap();
+        let pub_resp =
+            git_json_read_response(&pub_req, Visibility::Public, false, &payload).unwrap();
         assert_eq!(pub_resp.status, StatusCode::OK);
         assert_eq!(
             pub_resp.header_str(&header::CACHE_CONTROL),
@@ -1314,7 +1333,17 @@ mod tests {
             Some(expected_len.as_str())
         );
 
-        let priv_resp = git_json_read_response(&pub_req, Visibility::Private, &payload).unwrap();
+        let imm_resp =
+            git_json_read_response(&pub_req, Visibility::Public, true, &payload).unwrap();
+        assert_eq!(imm_resp.status, StatusCode::OK);
+        assert_eq!(
+            imm_resp.header_str(&header::CACHE_CONTROL),
+            Some("public, max-age=31536000, immutable")
+        );
+        assert_eq!(imm_resp.header_str(&header::ETAG), Some(etag.as_str()));
+
+        let priv_resp =
+            git_json_read_response(&pub_req, Visibility::Private, true, &payload).unwrap();
         assert_eq!(priv_resp.status, StatusCode::OK);
         assert_eq!(
             priv_resp.header_str(&header::CACHE_CONTROL),
@@ -1325,7 +1354,8 @@ mod tests {
         // Matching If-None-Match -> 304 preserving Cache-Control.
         let inm_req = CoreRequest::get("/xrpc/org.tangled.git.getTree")
             .with_header(header::IF_NONE_MATCH, &etag);
-        let not_mod = git_json_read_response(&inm_req, Visibility::Private, &payload).unwrap();
+        let not_mod =
+            git_json_read_response(&inm_req, Visibility::Private, false, &payload).unwrap();
         assert_eq!(not_mod.status, StatusCode::NOT_MODIFIED);
         assert_eq!(
             not_mod.header_str(&header::CACHE_CONTROL),
@@ -1340,7 +1370,8 @@ mod tests {
             let im_req = CoreRequest::get("/xrpc/org.tangled.git.getTree")
                 .with_header(header::IF_MATCH, bad_im)
                 .with_header(header::IF_NONE_MATCH, &etag);
-            let precond = git_json_read_response(&im_req, Visibility::Private, &payload).unwrap();
+            let precond =
+                git_json_read_response(&im_req, Visibility::Private, false, &payload).unwrap();
             assert_eq!(precond.status, StatusCode::PRECONDITION_FAILED);
             assert_eq!(
                 precond.header_str(&header::CACHE_CONTROL),
@@ -1349,5 +1380,17 @@ mod tests {
             assert_eq!(precond.header_str(&header::ETAG), Some(etag.as_str()));
             assert!(precond.body.as_bytes().unwrap().is_empty());
         }
+
+        // Exact OID matching respects ObjectFormat and rejects names/prefixes.
+        let sha1 = "a".repeat(40);
+        let sha256 = "b".repeat(64);
+        assert!(is_exact_commit_oid(Some(&sha1), ObjectFormat::Sha1));
+        assert!(!is_exact_commit_oid(Some(&sha1), ObjectFormat::Sha256));
+        assert!(is_exact_commit_oid(Some(&sha256), ObjectFormat::Sha256));
+        assert!(!is_exact_commit_oid(Some(&sha256), ObjectFormat::Sha1));
+        assert!(!is_exact_commit_oid(Some(&sha1[..7]), ObjectFormat::Sha1));
+        assert!(!is_exact_commit_oid(Some("main"), ObjectFormat::Sha1));
+        assert!(!is_exact_commit_oid(Some(""), ObjectFormat::Sha1));
+        assert!(!is_exact_commit_oid(None, ObjectFormat::Sha1));
     }
 }

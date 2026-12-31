@@ -817,10 +817,15 @@ fn public_git_json_xrpc_reads_return_etag_short_cache_control_304_and_412() {
             StatusCode::OK
         );
 
-        let endpoints = [
+        let mutable_endpoints = [
             (
                 "org.tangled.git.getTree",
                 format!("repo={pub_did}&ref=main"),
+            ),
+            ("org.tangled.git.getTree", format!("repo={pub_did}")),
+            (
+                "org.tangled.git.getTree",
+                format!("repo={pub_did}&ref=v1.0"),
             ),
             (
                 "org.tangled.git.listCommits",
@@ -843,7 +848,11 @@ fn public_git_json_xrpc_reads_return_etag_short_cache_control_304_and_412() {
             ),
             (
                 "org.tangled.git.getDiff",
-                format!("repo={pub_did}&base={c1}&head={c2}"),
+                format!("repo={pub_did}&base={c1}&head=main"),
+            ),
+            (
+                "org.tangled.git.getDiff",
+                format!("repo={pub_did}&base=v1.0&head={c2}"),
             ),
             (
                 "org.tangled.git.listLanguages",
@@ -852,17 +861,21 @@ fn public_git_json_xrpc_reads_return_etag_short_cache_control_304_and_412() {
             ("org.tangled.git.listRefs", format!("repo={pub_did}")),
         ];
 
-        for (nsid, query) in &endpoints {
+        for (nsid, query) in &mutable_endpoints {
             let path = format!("/xrpc/{nsid}");
             let ok = h
                 .service
                 .handle_http(CoreRequest::get(&path).with_query(query))
                 .await;
-            assert_eq!(ok.status, StatusCode::OK, "{nsid} should return 200");
+            assert_eq!(
+                ok.status,
+                StatusCode::OK,
+                "{nsid} ({query}) should return 200"
+            );
             assert_eq!(
                 ok.header_str(&header::CACHE_CONTROL),
                 Some("public, max-age=15, stale-while-revalidate=60"),
-                "{nsid} public Cache-Control"
+                "{nsid} ({query}) public mutable Cache-Control"
             );
             let etag = ok
                 .header_str(&header::ETAG)
@@ -907,12 +920,165 @@ fn public_git_json_xrpc_reads_return_etag_short_cache_control_304_and_412() {
             assert!(body_bytes(&precond).is_empty());
         }
 
-        // Authenticated private repo JSON Git reads never serve public
-        // Cache-Control and still support ETag / 304 / 412.
+        // Exact commit OIDs on public JSON Git read endpoints emit long-lived
+        // immutable Cache-Control (and preserve it across 304 / 412).
+        let immutable_endpoints = [
+            (
+                "org.tangled.git.getTree",
+                format!("repo={pub_did}&ref={c2}"),
+            ),
+            (
+                "org.tangled.git.listCommits",
+                format!("repo={pub_did}&ref={c2}"),
+            ),
+            (
+                "org.tangled.git.getEntry",
+                format!("repo={pub_did}&ref={c2}&path=README.md"),
+            ),
+            (
+                "org.tangled.git.getBlame",
+                format!("repo={pub_did}&ref={c2}&path=README.md"),
+            ),
+            (
+                "org.tangled.git.getDiff",
+                format!("repo={pub_did}&base={c1}&head={c2}"),
+            ),
+            (
+                "org.tangled.git.listLanguages",
+                format!("repo={pub_did}&ref={c2}"),
+            ),
+        ];
+
+        for (nsid, query) in &immutable_endpoints {
+            let path = format!("/xrpc/{nsid}");
+            let ok = h
+                .service
+                .handle_http(CoreRequest::get(&path).with_query(query))
+                .await;
+            assert_eq!(
+                ok.status,
+                StatusCode::OK,
+                "{nsid} ({query}) should return 200"
+            );
+            assert_eq!(
+                ok.header_str(&header::CACHE_CONTROL),
+                Some("public, max-age=31536000, immutable"),
+                "{nsid} ({query}) public immutable Cache-Control"
+            );
+            let etag = ok.header_str(&header::ETAG).unwrap().to_owned();
+
+            let not_mod = h
+                .service
+                .handle_http(
+                    CoreRequest::get(&path)
+                        .with_query(query)
+                        .with_header(header::IF_NONE_MATCH, &etag),
+                )
+                .await;
+            assert_eq!(not_mod.status, StatusCode::NOT_MODIFIED);
+            assert_eq!(
+                not_mod.header_str(&header::CACHE_CONTROL),
+                Some("public, max-age=31536000, immutable")
+            );
+        }
+
+        // getBlob and getArchive keep `no-cache` on Public even for exact OIDs.
+        let blob_oid_resp = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.git.getBlob")
+                    .with_query(format!("repo={pub_did}&ref={c2}&path=README.md")),
+            )
+            .await;
+        assert_eq!(blob_oid_resp.status, StatusCode::OK);
+        assert_eq!(
+            blob_oid_resp.header_str(&header::CACHE_CONTROL),
+            Some("no-cache")
+        );
+        let arch_oid_resp = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.git.getArchive")
+                    .with_query(format!("repo={pub_did}&ref={c2}&prefix=demo")),
+            )
+            .await;
+        assert_eq!(arch_oid_resp.status, StatusCode::OK);
+        assert_eq!(
+            arch_oid_resp.header_str(&header::CACHE_CONTROL),
+            Some("no-cache")
+        );
+
+        // Authenticated public request with exact commit OID MUST NOT emit
+        // immutable (`finalize_response` forces `no-store`).
+        let authed_pub_tree = h
+            .get_xrpc_authed(
+                "org.tangled.git.getTree",
+                Some(&format!("repo={pub_did}&ref={c2}")),
+                &h.alice_signer,
+                &h.alice,
+                &pub_did,
+                "jrp-authed-imm",
+            )
+            .await;
+        assert_eq!(authed_pub_tree.status, StatusCode::OK);
+        assert_eq!(
+            authed_pub_tree.header_str(&header::CACHE_CONTROL),
+            Some("no-store")
+        );
+
+        // Public request carrying `?token=` (valid minted link or invalid
+        // token) with exact commit OID MUST NOT emit immutable (`no-store`).
+        let pub_link = h
+            .post_xrpc_authed(
+                "org.tangled.repo.mintLink",
+                &json!({
+                    "repo": pub_did,
+                    "method": "org.tangled.git.getTree",
+                    "params": {
+                        "repo": pub_did,
+                        "ref": c2.to_hex(),
+                    },
+                }),
+                &h.alice_signer,
+                &h.alice,
+                &pub_did,
+                "jrp-mint-imm",
+            )
+            .await;
+        assert_eq!(pub_link.status, StatusCode::OK);
+        let pub_link_url = Url::parse(json_body(&pub_link)["url"].as_str().unwrap()).unwrap();
+        let pub_link_resp = h
+            .service
+            .handle_http(
+                CoreRequest::get(pub_link_url.path()).with_query(pub_link_url.query().unwrap()),
+            )
+            .await;
+        assert_eq!(pub_link_resp.status, StatusCode::OK);
+        assert_eq!(
+            pub_link_resp.header_str(&header::CACHE_CONTROL),
+            Some("no-store")
+        );
+
+        let bogus_tok_resp = h
+            .service
+            .handle_http(
+                CoreRequest::get("/xrpc/org.tangled.git.getTree")
+                    .with_query(format!("repo={pub_did}&ref={c2}&token=bogus")),
+            )
+            .await;
+        assert_eq!(bogus_tok_resp.status, StatusCode::OK);
+        assert_eq!(
+            bogus_tok_resp.header_str(&header::CACHE_CONTROL),
+            Some("no-store")
+        );
+
+        // Authenticated private repo JSON Git reads never serve public or
+        // immutable Cache-Control (even for exact commit OIDs) and still
+        // support ETag / 304 / 412.
         let priv_tree = h
             .get_xrpc_authed(
                 "org.tangled.git.getTree",
-                Some(&format!("repo={priv_did}&ref=main")),
+                Some(&format!("repo={priv_did}&ref={c2}")),
                 &h.alice_signer,
                 &h.alice,
                 &priv_did,
@@ -937,7 +1103,7 @@ fn public_git_json_xrpc_reads_return_etag_short_cache_control_304_and_412() {
             .service
             .handle_http(
                 CoreRequest::get("/xrpc/org.tangled.git.getTree")
-                    .with_query(format!("repo={priv_did}&ref=main"))
+                    .with_query(format!("repo={priv_did}&ref={c2}"))
                     .with_header(header::AUTHORIZATION, &format!("Bearer {priv_tok}"))
                     .with_header(header::IF_NONE_MATCH, &priv_etag),
             )
@@ -945,6 +1111,39 @@ fn public_git_json_xrpc_reads_return_etag_short_cache_control_304_and_412() {
         assert_eq!(priv_304.status, StatusCode::NOT_MODIFIED);
         assert_eq!(
             priv_304.header_str(&header::CACHE_CONTROL),
+            Some("no-store")
+        );
+
+        // Private repo accessed via minted `?token=` with exact commit OID
+        // also emits `no-store`.
+        let priv_link = h
+            .post_xrpc_authed(
+                "org.tangled.repo.mintLink",
+                &json!({
+                    "repo": priv_did,
+                    "method": "org.tangled.git.getTree",
+                    "params": {
+                        "repo": priv_did,
+                        "ref": c2.to_hex(),
+                    },
+                }),
+                &h.alice_signer,
+                &h.alice,
+                &priv_did,
+                "jrpr-mint-imm",
+            )
+            .await;
+        assert_eq!(priv_link.status, StatusCode::OK);
+        let priv_link_url = Url::parse(json_body(&priv_link)["url"].as_str().unwrap()).unwrap();
+        let priv_link_resp = h
+            .service
+            .handle_http(
+                CoreRequest::get(priv_link_url.path()).with_query(priv_link_url.query().unwrap()),
+            )
+            .await;
+        assert_eq!(priv_link_resp.status, StatusCode::OK);
+        assert_eq!(
+            priv_link_resp.header_str(&header::CACHE_CONTROL),
             Some("no-store")
         );
     });

@@ -105,14 +105,16 @@ fn active_pack_meta(
     object_count: u64,
     inline_bytes: Option<Bytes>,
 ) -> PackMeta {
+    let clean = inline_bytes.is_none() && byte_size > 0;
     PackMeta {
         pack_id,
-        level: 0,
+        level: 1,
         byte_size,
         object_count,
         inline_bytes,
         state: PackState::Active,
         created_at_secs: svc.clock.now_unix_seconds(),
+        clean,
     }
 }
 
@@ -418,7 +420,7 @@ async fn copy_local_repo_data(
     if let Some(offload) = &svc.config.compute_offload
         && compute::repo_exceeds_local_pack_budget(svc, &source.did).await?
     {
-        let snapshot_key = compute::stage_git_snapshot(svc, &source.did).await?;
+        let snapshot_key = compute::stage_git_snapshot(svc, &source.did, true).await?;
         let offload_res = offload
             .run_local_fork(LocalForkRequest {
                 source_repo_did: source.did.clone(),

@@ -506,9 +506,15 @@ pub(crate) async fn fetch_remote_pack_and_refs(
 
 /// Stages a consistent point-in-time [`RepoGitSnapshot`] of `repo` into
 /// [`ObjectStore`] at `staging/snapshots/<repo>/<tid>.ndjson.gz`.
-pub(crate) async fn stage_git_snapshot(svc: &KnotService, repo: &RepoDid) -> CoreResult<String> {
+pub(crate) async fn stage_git_snapshot(
+    svc: &KnotService,
+    repo: &RepoDid,
+    include_commits: bool,
+) -> CoreResult<String> {
     let snapshot_key = staged_snapshot_key(repo, &svc.next_tid());
-    svc.meta.stage_git_snapshot(repo, &snapshot_key).await?;
+    svc.meta
+        .stage_git_snapshot(repo, &snapshot_key, include_commits)
+        .await?;
     Ok(snapshot_key)
 }
 
@@ -567,7 +573,7 @@ pub async fn run_compaction(svc: &KnotService, repo: &RepoDid) -> CoreResult<Com
         .ok_or_else(|| WireError::repo_not_found("repository not found on this knot"))?;
 
     if let Some(offload) = &svc.config.compute_offload {
-        let snapshot_key = stage_git_snapshot(svc, repo).await?;
+        let snapshot_key = stage_git_snapshot(svc, repo, true).await?;
         let req = CompactionRequest {
             repo_did: repo.clone(),
             object_format: hosted.object_format,
