@@ -1,30 +1,30 @@
 //! Canonical SQLite schema migrations shared across native `rusqlite` and
 //! Cloudflare Workers Durable Object SQLite stores.
+//!
+//! Generated at compile time by `build.rs` from
+//! `sql/{repo,registry,firehose}/`.
 
-/// Per-repository SQLite schema migrations (`sql/repo/`).
-pub const REPO_MIGRATIONS: &[(i64, &str)] = &[
-    (1, include_str!("../../../sql/repo/0001_init.sql")),
-    (
-        2,
-        include_str!("../../../sql/repo/0002_record_versions.sql"),
-    ),
-    (3, include_str!("../../../sql/repo/0003_pack_clean.sql")),
-];
+include!(concat!(env!("OUT_DIR"), "/migrations.rs"));
 
-/// Global knot registry SQLite schema migrations (`sql/registry/`).
-pub const REGISTRY_MIGRATIONS: &[(i64, &str)] = &[
-    (1, include_str!("../../../sql/registry/0001_init.sql")),
-    (
-        2,
-        include_str!("../../../sql/registry/0002_lease_version.sql"),
-    ),
-];
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Public ATProto firehose SQLite schema migrations (`sql/firehose/`).
-pub const FIREHOSE_MIGRATIONS: &[(i64, &str)] = &[
-    (1, include_str!("../../../sql/firehose/0001_init.sql")),
-    (
-        2,
-        include_str!("../../../sql/firehose/0002_total_bytes.sql"),
-    ),
-];
+    #[test]
+    fn generated_migrations_are_non_empty_and_sequential() {
+        for (name, list) in [
+            ("repo", REPO_MIGRATIONS),
+            ("registry", REGISTRY_MIGRATIONS),
+            ("firehose", FIREHOSE_MIGRATIONS),
+        ] {
+            assert!(!list.is_empty(), "{name} migrations must not be empty");
+            for (idx, &(version, sql)) in list.iter().enumerate() {
+                assert_eq!(version, (idx + 1) as i64, "{name} version mismatch");
+                assert!(
+                    !sql.trim().is_empty(),
+                    "{name} migration v{version} SQL must not be empty"
+                );
+            }
+        }
+    }
+}
