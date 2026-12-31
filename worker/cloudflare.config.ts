@@ -121,6 +121,11 @@ export default defineConfig((ctx) => {
       compatibilityDate: COMPATIBILITY_DATE,
       compatibilityFlags: ["nodejs_compat"],
       entrypoint,
+      assets: {
+        runWorkerFirst: ["/*", "!/_app/*", "!/_icons/*"],
+        htmlHandling: "none",
+        notFoundHandling: "none",
+      },
       placement: { mode: "smart" },
       ...(domains.length > 0 ? { domains } : {}),
       observability: {
@@ -130,6 +135,7 @@ export default defineConfig((ctx) => {
       },
       exports: self.exports,
       env: {
+        ASSETS: bindings.assets(),
         OBJECTS: bindings.r2({ name: "prusik-objects" }),
         REPO_DO: bindings.durableObject({ worker: self, exportName: "RepoDO" }),
         REGISTRY_DO: bindings.durableObject({ worker: self, exportName: "RegistryDO" }),
