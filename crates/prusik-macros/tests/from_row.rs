@@ -6,7 +6,6 @@ mod mock_sql {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum PortError {
         Corrupt(String),
-        Internal(String),
     }
 
     #[derive(Debug, Clone)]
@@ -17,46 +16,39 @@ mod mock_sql {
         Null,
     }
 
-    #[derive(Debug)]
-    pub struct SqlErr(pub String);
-
-    pub fn map_sql(err: SqlErr) -> PortError {
-        PortError::Internal(err.0)
-    }
-
     pub trait FromCell: Sized {
-        fn from_cell(cell: &Cell) -> Result<Self, SqlErr>;
+        fn from_cell(cell: &Cell) -> Result<Self, PortError>;
     }
 
     impl FromCell for String {
-        fn from_cell(cell: &Cell) -> Result<Self, SqlErr> {
+        fn from_cell(cell: &Cell) -> Result<Self, PortError> {
             match cell {
                 Cell::Text(s) => Ok(s.clone()),
-                _ => Err(SqlErr("expected text".into())),
+                _ => Err(PortError::Corrupt("expected text".into())),
             }
         }
     }
 
     impl FromCell for i64 {
-        fn from_cell(cell: &Cell) -> Result<Self, SqlErr> {
+        fn from_cell(cell: &Cell) -> Result<Self, PortError> {
             match cell {
                 Cell::Int(v) => Ok(*v),
-                _ => Err(SqlErr("expected int".into())),
+                _ => Err(PortError::Corrupt("expected int".into())),
             }
         }
     }
 
     impl FromCell for Vec<u8> {
-        fn from_cell(cell: &Cell) -> Result<Self, SqlErr> {
+        fn from_cell(cell: &Cell) -> Result<Self, PortError> {
             match cell {
                 Cell::Blob(b) => Ok(b.clone()),
-                _ => Err(SqlErr("expected blob".into())),
+                _ => Err(PortError::Corrupt("expected blob".into())),
             }
         }
     }
 
     impl<T: FromCell> FromCell for Option<T> {
-        fn from_cell(cell: &Cell) -> Result<Self, SqlErr> {
+        fn from_cell(cell: &Cell) -> Result<Self, PortError> {
             match cell {
                 Cell::Null => Ok(None),
                 other => T::from_cell(other).map(Some),
@@ -64,25 +56,24 @@ mod mock_sql {
         }
     }
 
-    pub struct Row<'a>(pub &'a [Cell]);
+    pub struct SqlRow(pub Vec<Cell>);
 
-    impl Row<'_> {
-        pub fn get<I: Into<usize>, T: FromCell>(&self, idx: I) -> Result<T, SqlErr> {
-            let idx = idx.into();
+    impl SqlRow {
+        pub fn get<T: FromCell>(&self, idx: usize) -> Result<T, PortError> {
             let cell = self
                 .0
                 .get(idx)
-                .ok_or_else(|| SqlErr(format!("column {idx} out of bounds")))?;
+                .ok_or_else(|| PortError::Corrupt(format!("column {idx} out of bounds")))?;
             T::from_cell(cell)
         }
     }
 
     pub trait FromRow: Sized {
-        fn from_row(row: &Row<'_>) -> Result<Self, PortError>;
+        fn from_row(row: &SqlRow) -> Result<Self, PortError>;
     }
 }
 
-use mock_sql::{Cell, FromRow as MockFromRow, PortError, Row};
+use mock_sql::{Cell, FromRow as MockFromRow, PortError, SqlRow};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Tag(u16);
@@ -177,7 +168,7 @@ struct SampleRow {
 
 #[test]
 fn from_row_decodes_all_modes_and_optional_nulls() {
-    let row = Row(&[
+    let row = SqlRow(vec![
         Cell::Text("r1".into()),
         Cell::Text("tag:42".into()),
         Cell::Text("tag:7".into()),
@@ -216,7 +207,7 @@ fn from_row_decodes_all_modes_and_optional_nulls() {
         }
     );
 
-    let with_nulls = Row(&[
+    let with_nulls = SqlRow(vec![
         Cell::Text("r2".into()),
         Cell::Text("tag:1".into()),
         Cell::Null,
@@ -244,7 +235,7 @@ fn from_row_decodes_all_modes_and_optional_nulls() {
 
 #[test]
 fn from_row_maps_parse_and_try_from_errors_to_corrupt() {
-    let bad_tag = Row(&[
+    let bad_tag = SqlRow(vec![
         Cell::Text("r1".into()),
         Cell::Text("nope".into()),
         Cell::Null,
@@ -265,7 +256,7 @@ fn from_row_maps_parse_and_try_from_errors_to_corrupt() {
         Err(PortError::Corrupt(_))
     ));
 
-    let neg_size = Row(&[
+    let neg_size = SqlRow(vec![
         Cell::Text("r1".into()),
         Cell::Text("tag:1".into()),
         Cell::Null,
@@ -286,7 +277,7 @@ fn from_row_maps_parse_and_try_from_errors_to_corrupt() {
         Err(PortError::Corrupt(_))
     ));
 
-    let empty_blob = Row(&[
+    let empty_blob = SqlRow(vec![
         Cell::Text("r1".into()),
         Cell::Text("tag:1".into()),
         Cell::Null,
@@ -317,7 +308,7 @@ struct AllSkippedRow {
 
 #[test]
 fn all_skipped_row_compiles_without_unused_row_warning() {
-    let row = Row(&[]);
+    let row = SqlRow(vec![]);
     assert_eq!(
         AllSkippedRow::from_row(&row).unwrap(),
         AllSkippedRow { a: 0 }

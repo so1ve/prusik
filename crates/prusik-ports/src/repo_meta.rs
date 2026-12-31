@@ -573,10 +573,14 @@ pub trait RepoMetaStore: GitMetaReader + MaybeSend + 'static {
 
     /// Stages a consistent point-in-time [`crate::RepoGitSnapshot`] of `repo`
     /// directly to shared object storage at `snapshot_key`.
+    ///
+    /// When `include_commits` is `false`, the `commits` array is omitted
+    /// (empty) in the staged snapshot.
     async fn stage_git_snapshot(
         &self,
         _repo: &RepoDid,
         _snapshot_key: &str,
+        _include_commits: bool,
     ) -> Result<(), PortError> {
         Err(PortError::Unsupported(
             "git snapshot staging is not supported by this metadata store".into(),
@@ -703,9 +707,11 @@ mod tests {
             inline_bytes: Some(Bytes::from_static(b"world")),
             state: PackState::Active,
             created_at_secs: 1_700_000_000,
+            clean: false,
         };
         let pack_json = serde_json::to_value(&pack_with_inline).unwrap();
         assert_eq!(pack_json["inline_bytes"], "d29ybGQ=");
+        assert_eq!(pack_json["clean"], false);
         assert_eq!(
             serde_json::from_value::<PackMeta>(pack_json).unwrap(),
             pack_with_inline
@@ -713,14 +719,28 @@ mod tests {
 
         let pack_without_inline = PackMeta {
             inline_bytes: None,
+            clean: true,
             ..pack_with_inline
         };
         let pack_absent_json = serde_json::to_value(&pack_without_inline).unwrap();
         assert!(pack_absent_json.get("inline_bytes").is_none());
+        assert_eq!(pack_absent_json["clean"], true);
         assert_eq!(
             serde_json::from_value::<PackMeta>(pack_absent_json).unwrap(),
             pack_without_inline
         );
+
+        // Omitting `clean` in wire JSON defaults to `false`.
+        let legacy_pack: PackMeta = serde_json::from_value(serde_json::json!({
+            "pack_id": "p-legacy",
+            "level": 0,
+            "byte_size": 10,
+            "object_count": 1,
+            "state": "Active",
+            "created_at_secs": 1_700_000_000
+        }))
+        .unwrap();
+        assert!(!legacy_pack.clean);
 
         let blob_meta = StoredBlobMeta {
             cid: blob1,

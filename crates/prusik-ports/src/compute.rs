@@ -971,6 +971,7 @@ mod tests {
                 inline_bytes: Some(Bytes::from_static(b"PACK")),
                 state: crate::PackState::Active,
                 created_at_secs: 1_700_000_000,
+                clean: false,
             },
             PackMeta {
                 pack_id: "l1-retiring".into(),
@@ -982,6 +983,7 @@ mod tests {
                     retiring_at_secs: 1_700_000_900,
                 },
                 created_at_secs: 1_700_000_100,
+                clean: false,
             },
         ];
 
@@ -1584,6 +1586,7 @@ mod tests {
                 inline_bytes: None,
                 state: crate::PackState::Active,
                 created_at_secs: 10,
+                clean: true,
             },
             objects: crate::CompactionIndex::Staged {
                 index_key: "staging/indexes/did:plc:r/l1-1.ndjson".into(),

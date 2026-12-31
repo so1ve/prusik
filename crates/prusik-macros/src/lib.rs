@@ -53,11 +53,11 @@ pub fn derive_xrpc_query(input: TokenStream) -> TokenStream {
 /// Derives positional SQLite row decoding (`FromRow`) for a struct.
 ///
 /// Container attribute (`#[from_row(...)]`):
-/// - `crate = "path::to::sqlite_util"`: module exporting `FromRow`, `Row`,
-///   `PortError`, and `map_sql` (defaults to `crate::storage::sqlite_util`)
+/// - `crate = "path::to::session"`: module exporting `FromRow`, `SqlRow`, and
+///   `PortError` (defaults to `crate::session`)
 ///
 /// Field attributes (`#[row(...)]`):
-/// - *(none)*: `row.get(idx).map_err(map_sql)?`
+/// - *(none)*: `row.get::<T>(idx)?`
 /// - `from_str`: reads `String` (or `Option<String>` for `Option<T>`) and
 ///   parses via `FromStr`
 /// - `try_from = "RawTy"`: reads `RawTy` (or `Option<RawTy>`) and converts via

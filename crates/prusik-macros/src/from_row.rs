@@ -13,7 +13,7 @@ struct ContainerOpts {
 impl Default for ContainerOpts {
     fn default() -> Self {
         Self {
-            krate: syn::parse_quote!(crate::storage::sqlite_util),
+            krate: syn::parse_quote!(crate::session),
         }
     }
 }
@@ -215,14 +215,13 @@ fn generate_field_decode(
             let #ident: #ty = ::core::default::Default::default();
         },
         RowMode::Direct => quote! {
-            let #ident: #ty = row.get(#idx).map_err(#krate::map_sql)?;
+            let #ident: #ty = row.get::<#ty>(#idx)?;
         },
         RowMode::FromStr => {
             if let Some(inner) = extract_generic_inner(ty, "Option") {
                 quote! {
                     let #ident: #ty = match row
-                        .get::<_, ::core::option::Option<::std::string::String>>(#idx)
-                        .map_err(#krate::map_sql)?
+                        .get::<::core::option::Option<::std::string::String>>(#idx)?
                     {
                         ::core::option::Option::Some(raw) => ::core::option::Option::Some(
                             <#inner as ::core::str::FromStr>::from_str(&raw).map_err(|err| {
@@ -235,7 +234,7 @@ fn generate_field_decode(
             } else {
                 quote! {
                     let #ident: #ty = {
-                        let raw: ::std::string::String = row.get(#idx).map_err(#krate::map_sql)?;
+                        let raw: ::std::string::String = row.get::<::std::string::String>(#idx)?;
                         <#ty as ::core::str::FromStr>::from_str(&raw).map_err(|err| {
                             #krate::PortError::Corrupt(::std::string::ToString::to_string(&err))
                         })?
@@ -247,8 +246,7 @@ fn generate_field_decode(
             if let Some(inner) = extract_generic_inner(ty, "Option") {
                 quote! {
                     let #ident: #ty = match row
-                        .get::<_, ::core::option::Option<#raw_ty>>(#idx)
-                        .map_err(#krate::map_sql)?
+                        .get::<::core::option::Option<#raw_ty>>(#idx)?
                     {
                         ::core::option::Option::Some(raw) => ::core::option::Option::Some(
                             <#inner as ::core::convert::TryFrom<#raw_ty>>::try_from(raw).map_err(
@@ -265,7 +263,7 @@ fn generate_field_decode(
             } else {
                 quote! {
                     let #ident: #ty = {
-                        let raw: #raw_ty = row.get(#idx).map_err(#krate::map_sql)?;
+                        let raw: #raw_ty = row.get::<#raw_ty>(#idx)?;
                         <#ty as ::core::convert::TryFrom<#raw_ty>>::try_from(raw).map_err(|err| {
                             #krate::PortError::Corrupt(::std::string::ToString::to_string(&err))
                         })?
@@ -278,14 +276,13 @@ fn generate_field_decode(
             if extract_generic_inner(ty, "Option").is_some() {
                 quote! {
                     let #ident: #ty = row
-                        .get::<_, ::core::option::Option<#sql_ty>>(#idx)
-                        .map_err(#krate::map_sql)?
+                        .get::<::core::option::Option<#sql_ty>>(#idx)?
                         .map(|raw| (#with)(#arg));
                 }
             } else {
                 quote! {
                     let #ident: #ty = {
-                        let raw: #sql_ty = row.get(#idx).map_err(#krate::map_sql)?;
+                        let raw: #sql_ty = row.get::<#sql_ty>(#idx)?;
                         (#with)(#arg)
                     };
                 }
@@ -299,8 +296,7 @@ fn generate_field_decode(
             if extract_generic_inner(ty, "Option").is_some() {
                 quote! {
                     let #ident: #ty = match row
-                        .get::<_, ::core::option::Option<#sql_ty>>(#idx)
-                        .map_err(#krate::map_sql)?
+                        .get::<::core::option::Option<#sql_ty>>(#idx)?
                     {
                         ::core::option::Option::Some(raw) => ::core::option::Option::Some(
                             (#with)(#arg).map_err(|err| {
@@ -313,7 +309,7 @@ fn generate_field_decode(
             } else {
                 quote! {
                     let #ident: #ty = {
-                        let raw: #sql_ty = row.get(#idx).map_err(#krate::map_sql)?;
+                        let raw: #sql_ty = row.get::<#sql_ty>(#idx)?;
                         (#with)(#arg).map_err(|err| {
                             #krate::PortError::Corrupt(::std::string::ToString::to_string(&err))
                         })?
@@ -325,14 +321,13 @@ fn generate_field_decode(
             if let Some(inner) = extract_generic_inner(ty, "Option") {
                 quote! {
                     let #ident: #ty = row
-                        .get::<_, ::core::option::Option<::std::vec::Vec<u8>>>(#idx)
-                        .map_err(#krate::map_sql)?
+                        .get::<::core::option::Option<::std::vec::Vec<u8>>>(#idx)?
                         .map(<#inner as ::core::convert::From<::std::vec::Vec<u8>>>::from);
                 }
             } else {
                 quote! {
                     let #ident: #ty = <#ty as ::core::convert::From<::std::vec::Vec<u8>>>::from(
-                        row.get::<_, ::std::vec::Vec<u8>>(#idx).map_err(#krate::map_sql)?,
+                        row.get::<::std::vec::Vec<u8>>(#idx)?,
                     );
                 }
             }
@@ -341,13 +336,12 @@ fn generate_field_decode(
             if extract_generic_inner(ty, "Option").is_some() {
                 quote! {
                     let #ident: #ty = row
-                        .get::<_, ::core::option::Option<i64>>(#idx)
-                        .map_err(#krate::map_sql)?
+                        .get::<::core::option::Option<i64>>(#idx)?
                         .map(|v| v != 0);
                 }
             } else {
                 quote! {
-                    let #ident: #ty = row.get::<_, i64>(#idx).map_err(#krate::map_sql)? != 0;
+                    let #ident: #ty = row.get::<i64>(#idx)? != 0;
                 }
             }
         }
@@ -401,7 +395,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     Ok(quote! {
         impl #impl_generics #krate::FromRow for #struct_ident #ty_generics #where_clause {
             fn from_row(
-                #row_binding: &#krate::Row<'_>,
+                #row_binding: &#krate::SqlRow,
             ) -> ::core::result::Result<Self, #krate::PortError> {
                 #(#stmts)*
                 ::core::result::Result::Ok(Self { #(#field_idents),* })

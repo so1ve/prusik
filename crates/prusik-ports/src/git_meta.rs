@@ -32,6 +32,11 @@ pub struct PackMeta {
     pub inline_bytes: Option<Bytes>,
     pub state: PackState,
     pub created_at_secs: i64,
+    /// Whether this packfile is a single self-contained, non-inline pack whose
+    /// objects are exclusively reachable from public `refs/heads/*` and
+    /// `refs/tags/*` refs.
+    #[serde(default)]
+    pub clean: bool,
 }
 
 /// Byte location of a single Git object within a stored packfile.

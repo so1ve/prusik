@@ -2702,11 +2702,11 @@ dependencies = [
  "prusik-atrepo",
  "prusik-core",
  "prusik-git",
- "prusik-macros",
  "prusik-ports",
  "prusik-protocol",
  "prusik-reads",
  "prusik-social",
+ "prusik-sqlite",
  "prusik-ssh",
  "prusik-testutil",
  "prusik-types",
@@ -2916,6 +2916,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "prusik-sqlite"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "prusik-atrepo",
+ "prusik-macros",
+ "prusik-ports",
+ "prusik-types",
+ "rusqlite",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "prusik-ssh"
 version = "0.1.0"
 dependencies = [
@@ -2993,6 +3008,7 @@ dependencies = [
  "prusik-core",
  "prusik-ports",
  "prusik-protocol",
+ "prusik-sqlite",
  "prusik-types",
  "serde",
  "serde_json",

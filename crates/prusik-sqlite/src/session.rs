@@ -1,0 +1,503 @@
+//! Backend-agnostic SQLite session trait, parameter/value types, row decoding,
+//! multi-row batching, schema migrations, and shared SQL helpers.
+
+use prusik_macros::FromRow;
+use prusik_ports::HostedRepo;
+pub use prusik_ports::PortError;
+use prusik_types::{
+    AccountDid, BranchName, ContributionPolicy, ObjectFormat, RepoDid, RepoName, RepoRkey,
+    Visibility,
+};
+
+/// Maximum bound parameters per SQL statement (enforced by Cloudflare Durable
+/// Object SQLite and respected uniformly on native SQLite).
+pub const MAX_SQL_BIND_PARAMS: usize = 100;
+
+/// Single bound SQL parameter passed into [`SqlSession::exec`] or
+/// [`SqlSession::query`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlParam<'a> {
+    Null,
+    Int(i64),
+    Text(&'a str),
+    Blob(&'a [u8]),
+}
+
+impl From<i64> for SqlParam<'_> {
+    fn from(value: i64) -> Self {
+        Self::Int(value)
+    }
+}
+
+impl From<bool> for SqlParam<'_> {
+    fn from(value: bool) -> Self {
+        Self::Int(i64::from(value))
+    }
+}
+
+impl<'a> From<&'a str> for SqlParam<'a> {
+    fn from(value: &'a str) -> Self {
+        Self::Text(value)
+    }
+}
+
+impl<'a> From<&'a [u8]> for SqlParam<'a> {
+    fn from(value: &'a [u8]) -> Self {
+        Self::Blob(value)
+    }
+}
+
+impl<'a> From<Option<&'a str>> for SqlParam<'a> {
+    fn from(value: Option<&'a str>) -> Self {
+        match value {
+            Some(s) => Self::Text(s),
+            None => Self::Null,
+        }
+    }
+}
+
+impl<'a> From<Option<&'a [u8]>> for SqlParam<'a> {
+    fn from(value: Option<&'a [u8]>) -> Self {
+        match value {
+            Some(b) => Self::Blob(b),
+            None => Self::Null,
+        }
+    }
+}
+
+impl From<Option<i64>> for SqlParam<'_> {
+    fn from(value: Option<i64>) -> Self {
+        match value {
+            Some(v) => Self::Int(v),
+            None => Self::Null,
+        }
+    }
+}
+
+/// Owned SQLite cell value returned by [`SqlSession::query`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SqlValue {
+    Null,
+    Int(i64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+impl SqlValue {
+    const fn type_name(&self) -> &'static str {
+        match self {
+            Self::Null => "null",
+            Self::Int(_) => "integer",
+            Self::Text(_) => "text",
+            Self::Blob(_) => "blob",
+        }
+    }
+}
+
+/// Positional SQLite result row returned by [`SqlSession::query`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlRow(pub Vec<SqlValue>);
+
+impl SqlRow {
+    pub const fn new(values: Vec<SqlValue>) -> Self {
+        Self(values)
+    }
+
+    pub const fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn values(&self) -> &[SqlValue] {
+        &self.0
+    }
+
+    pub fn into_values(self) -> Vec<SqlValue> {
+        self.0
+    }
+
+    /// Decodes the cell at positional index `idx` into `T`.
+    pub fn get<T: FromSqlValue>(&self, idx: usize) -> Result<T, PortError> {
+        let value = self.0.get(idx).ok_or_else(|| {
+            PortError::Corrupt(format!(
+                "sql column index {idx} out of bounds (row len {})",
+                self.0.len()
+            ))
+        })?;
+        T::from_sql_value(value)
+    }
+}
+
+/// Typed decoder for a single [`SqlValue`] cell.
+pub trait FromSqlValue: Sized {
+    fn from_sql_value(value: &SqlValue) -> Result<Self, PortError>;
+}
+
+impl FromSqlValue for i64 {
+    fn from_sql_value(value: &SqlValue) -> Result<Self, PortError> {
+        match value {
+            SqlValue::Int(v) => Ok(*v),
+            other => Err(PortError::Corrupt(format!(
+                "expected integer column, got {}",
+                other.type_name()
+            ))),
+        }
+    }
+}
+
+impl FromSqlValue for u64 {
+    fn from_sql_value(value: &SqlValue) -> Result<Self, PortError> {
+        let raw = i64::from_sql_value(value)?;
+        Self::try_from(raw)
+            .map_err(|_| PortError::Corrupt(format!("negative integer column value: {raw}")))
+    }
+}
+
+impl FromSqlValue for bool {
+    fn from_sql_value(value: &SqlValue) -> Result<Self, PortError> {
+        let raw = i64::from_sql_value(value)?;
+        Ok(raw != 0)
+    }
+}
+
+impl FromSqlValue for String {
+    fn from_sql_value(value: &SqlValue) -> Result<Self, PortError> {
+        match value {
+            SqlValue::Text(s) => Ok(s.clone()),
+            other => Err(PortError::Corrupt(format!(
+                "expected text column, got {}",
+                other.type_name()
+            ))),
+        }
+    }
+}
+
+impl FromSqlValue for Vec<u8> {
+    fn from_sql_value(value: &SqlValue) -> Result<Self, PortError> {
+        match value {
+            SqlValue::Blob(b) => Ok(b.clone()),
+            other => Err(PortError::Corrupt(format!(
+                "expected blob column, got {}",
+                other.type_name()
+            ))),
+        }
+    }
+}
+
+impl<T: FromSqlValue> FromSqlValue for Option<T> {
+    fn from_sql_value(value: &SqlValue) -> Result<Self, PortError> {
+        match value {
+            SqlValue::Null => Ok(None),
+            other => T::from_sql_value(other).map(Some),
+        }
+    }
+}
+
+/// Typed decoder for a complete [`SqlRow`].
+pub trait FromRow: Sized {
+    fn from_row(row: &SqlRow) -> Result<Self, PortError>;
+}
+
+macro_rules! impl_scalar_from_row {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl FromRow for $ty {
+                fn from_row(row: &SqlRow) -> Result<Self, PortError> {
+                    row.get::<Self>(0)
+                }
+            }
+        )+
+    };
+}
+
+impl_scalar_from_row!(bool, i64, u64, String, Vec<u8>, Option<String>, Option<i64>);
+
+/// Synchronous SQLite execution backend implemented by both native `rusqlite`
+/// connections and Cloudflare Durable Object `SqlStorage` bridges.
+pub trait SqlSession {
+    fn exec(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<usize, PortError>;
+    fn query(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<Vec<SqlRow>, PortError>;
+    fn exec_batch(&self, sql: &str) -> Result<(), PortError>;
+    fn transaction<T>(&self, f: impl FnOnce(&Self) -> Result<T, PortError>)
+    -> Result<T, PortError>;
+}
+
+/// Typed query convenience helpers automatically available on any
+/// [`SqlSession`].
+pub trait SqlExt {
+    fn fetch_one<T: FromRow>(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<T, PortError>;
+
+    fn fetch_opt<T: FromRow>(
+        &self,
+        sql: &str,
+        params: &[SqlParam<'_>],
+    ) -> Result<Option<T>, PortError>;
+
+    fn fetch_all<T: FromRow>(
+        &self,
+        sql: &str,
+        params: &[SqlParam<'_>],
+    ) -> Result<Vec<T>, PortError>;
+}
+
+impl<S: SqlSession + ?Sized> SqlExt for S {
+    fn fetch_one<T: FromRow>(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<T, PortError> {
+        let rows = self.query(sql, params)?;
+        let Some(first) = rows.first() else {
+            return Err(PortError::Internal(
+                "expected one SQL row, got none".to_owned(),
+            ));
+        };
+        T::from_row(first)
+    }
+
+    fn fetch_opt<T: FromRow>(
+        &self,
+        sql: &str,
+        params: &[SqlParam<'_>],
+    ) -> Result<Option<T>, PortError> {
+        let rows = self.query(sql, params)?;
+        match rows.first() {
+            Some(first) => T::from_row(first).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn fetch_all<T: FromRow>(
+        &self,
+        sql: &str,
+        params: &[SqlParam<'_>],
+    ) -> Result<Vec<T>, PortError> {
+        let rows = self.query(sql, params)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(T::from_row(row)?);
+        }
+        Ok(out)
+    }
+}
+
+/// Clamps a signed SQLite integer aggregate to an unsigned byte count.
+pub fn clamping_u64(v: i64) -> u64 {
+    v.max(0) as u64
+}
+
+/// Saturating `u64 -> i64` conversion for SQLite integer columns.
+pub(crate) fn sat_i64(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn build_row_placeholder(cols_per_row: usize) -> String {
+    let mut out = String::with_capacity(cols_per_row * 3 + 2);
+    out.push('(');
+    for col in 0..cols_per_row {
+        if col > 0 {
+            out.push_str(", ");
+        }
+        out.push('?');
+    }
+    out.push(')');
+    out
+}
+
+fn build_batch_sql(prefix: &str, suffix: &str, row_placeholder: &str, row_count: usize) -> String {
+    let mut sql = String::with_capacity(
+        prefix.len() + suffix.len() + row_count * (row_placeholder.len() + 2),
+    );
+    sql.push_str(prefix);
+    for i in 0..row_count {
+        if i > 0 {
+            sql.push_str(", ");
+        }
+        sql.push_str(row_placeholder);
+    }
+    sql.push_str(suffix);
+    sql
+}
+
+/// Executes a chunked multi-row `INSERT` respecting [`MAX_SQL_BIND_PARAMS`] so
+/// both native SQLite and Cloudflare Durable Object SQLite stay within the 100
+/// bound-parameter cap per statement.
+///
+/// `prefix` must end with `VALUES ` (for example `"INSERT INTO t (a, b) VALUES
+/// "`), and `suffix` may be empty or an `ON CONFLICT ...` clause.
+pub fn insert_batch<'a, S, T, F>(
+    session: &S,
+    prefix: &str,
+    suffix: &str,
+    cols_per_row: usize,
+    items: &'a [T],
+    mut append_params: F,
+) -> Result<(), PortError>
+where
+    S: SqlSession + ?Sized,
+    F: FnMut(&'a T, &mut Vec<SqlParam<'a>>),
+{
+    if items.is_empty() {
+        return Ok(());
+    }
+    if cols_per_row == 0 || cols_per_row > MAX_SQL_BIND_PARAMS {
+        return Err(PortError::Internal(format!(
+            "invalid cols_per_row {cols_per_row} for insert_batch"
+        )));
+    }
+
+    let max_rows_per_stmt = MAX_SQL_BIND_PARAMS / cols_per_row;
+    let row_placeholder = build_row_placeholder(cols_per_row);
+    let full_sql = if items.len() >= max_rows_per_stmt {
+        Some(build_batch_sql(
+            prefix,
+            suffix,
+            &row_placeholder,
+            max_rows_per_stmt,
+        ))
+    } else {
+        None
+    };
+
+    let mut params = Vec::with_capacity(max_rows_per_stmt * cols_per_row);
+    for chunk in items.chunks(max_rows_per_stmt) {
+        params.clear();
+        for item in chunk {
+            append_params(item, &mut params);
+        }
+        debug_assert_eq!(params.len(), chunk.len() * cols_per_row);
+        let tail_sql;
+        let sql = match (&full_sql, chunk.len() == max_rows_per_stmt) {
+            (Some(cached), true) => cached.as_str(),
+            _ => {
+                tail_sql = build_batch_sql(prefix, suffix, &row_placeholder, chunk.len());
+                tail_sql.as_str()
+            }
+        };
+        session.exec(sql, &params)?;
+    }
+
+    Ok(())
+}
+
+/// Applies versioned SQL migrations transactionally, tracking applied versions
+/// in `_schema_migrations`.
+pub fn apply_migrations<S: SqlSession + ?Sized>(
+    session: &S,
+    migrations: &[(i64, &str)],
+    now_secs: i64,
+) -> Result<(), PortError> {
+    let mut ordered: Vec<(i64, &str)> = migrations.to_vec();
+    ordered.sort_by_key(|(version, _)| *version);
+
+    session.transaction(|tx| {
+        tx.exec_batch(
+            "CREATE TABLE IF NOT EXISTS _schema_migrations (\
+                 version INTEGER PRIMARY KEY,\
+                 applied_at INTEGER NOT NULL\
+             );",
+        )?;
+
+        for &(version, sql) in &ordered {
+            let already_applied = tx.fetch_one::<bool>(
+                "SELECT EXISTS(SELECT 1 FROM _schema_migrations WHERE version = ?)",
+                &[SqlParam::Int(version)],
+            )?;
+            if already_applied {
+                continue;
+            }
+            tx.exec_batch(sql)?;
+            tx.exec(
+                "INSERT INTO _schema_migrations (version, applied_at) VALUES (?, ?)",
+                &[SqlParam::Int(version), SqlParam::Int(now_secs)],
+            )?;
+        }
+
+        Ok(())
+    })
+}
+
+/// Records a single-use JWT `jti` in `table` (`"jti_seen"` or `"knot_jti"`),
+/// pruning expired entries as of `now_micros`.
+///
+/// Returns `Ok(true)` if newly admitted, or `Ok(false)` on replay.
+pub fn admit_jti_in_table<S: SqlSession + ?Sized>(
+    session: &S,
+    table: &str,
+    issuer: &AccountDid,
+    jti: &str,
+    expires_micros: u64,
+    now_micros: u64,
+) -> Result<bool, PortError> {
+    let (delete_sql, insert_sql) = match table {
+        "jti_seen" => (
+            "DELETE FROM jti_seen WHERE expires_micros <= ?",
+            "INSERT OR IGNORE INTO jti_seen (issuer, jti, expires_micros) VALUES (?, ?, ?) RETURNING 1",
+        ),
+        "knot_jti" => (
+            "DELETE FROM knot_jti WHERE expires_micros <= ?",
+            "INSERT OR IGNORE INTO knot_jti (issuer, jti, expires_micros) VALUES (?, ?, ?) RETURNING 1",
+        ),
+        other => {
+            return Err(PortError::InvalidInput(format!(
+                "unsupported JTI table: {other}"
+            )));
+        }
+    };
+
+    session.exec(delete_sql, &[SqlParam::Int(sat_i64(now_micros))])?;
+    let admitted = session.fetch_opt::<i64>(
+        insert_sql,
+        &[
+            SqlParam::Text(issuer.as_str()),
+            SqlParam::Text(jti),
+            SqlParam::Int(sat_i64(expires_micros)),
+        ],
+    )?;
+
+    Ok(admitted.is_some())
+}
+
+#[derive(FromRow)]
+struct HostedRepoRow {
+    #[row(from_str)]
+    did: RepoDid,
+    #[row(from_str)]
+    owner: AccountDid,
+    #[row(from_str)]
+    rkey: RepoRkey,
+    #[row(from_str)]
+    name: RepoName,
+    #[row(from_str)]
+    object_format: ObjectFormat,
+    #[row(from_str)]
+    visibility: Visibility,
+    #[row(from_str)]
+    contribution_policy: ContributionPolicy,
+    #[row(from_str)]
+    default_branch: BranchName,
+    description: Option<String>,
+    created_at_secs: i64,
+}
+
+impl From<HostedRepoRow> for HostedRepo {
+    fn from(row: HostedRepoRow) -> Self {
+        Self {
+            did: row.did,
+            owner: row.owner,
+            rkey: row.rkey,
+            name: row.name,
+            object_format: row.object_format,
+            visibility: row.visibility,
+            contribution_policy: row.contribution_policy,
+            default_branch: row.default_branch,
+            description: row.description,
+            created_at_secs: row.created_at_secs,
+        }
+    }
+}
+
+impl FromRow for HostedRepo {
+    fn from_row(row: &SqlRow) -> Result<Self, PortError> {
+        HostedRepoRow::from_row(row).map(Self::from)
+    }
+}

@@ -89,6 +89,7 @@ fn store_ingested_pack(
             inline_bytes,
             state: PackState::Active,
             created_at_secs: 1_700_000_000,
+            clean: false,
         },
         ingested.objects.clone(),
         ingested.commits.clone(),
@@ -2389,6 +2390,7 @@ fn build_pack_breaks_cross_pack_ref_delta_chains_exceeding_max_delta_depth() {
                 inline_bytes: None,
                 state: PackState::Active,
                 created_at_secs: 1_700_000_500,
+                clean: false,
             },
             new_only_locs,
             ingested2.commits,
@@ -2449,6 +2451,7 @@ fn compaction_policy_defaults_and_should_compact_rules() {
         inline_bytes: None,
         state,
         created_at_secs: 1_700_000_000,
+        clean: false,
     };
 
     assert!(!should_compact(&[], &policy));
@@ -2672,6 +2675,7 @@ fn compaction_merges_l0_packs_prunes_orphans_preserves_keep_refs_and_batches_com
                     retiring_at_secs: 1_700_000_500,
                 },
                 created_at_secs: 1_699_999_000,
+                clean: false,
             },
             Vec::new(),
             Vec::new(),
@@ -2710,6 +2714,7 @@ fn compaction_merges_l0_packs_prunes_orphans_preserves_keep_refs_and_batches_com
         assert_eq!(objects.range_read_count(), 0);
 
         assert_eq!(compacted.pack_id, "pack-l1-compacted");
+        assert!(!compacted.clean);
         assert_eq!(compacted.byte_size, compacted.pack_bytes.len() as u64);
         assert_eq!(
             compacted.retire_pack_ids,
@@ -2805,6 +2810,7 @@ fn compaction_merges_l0_packs_prunes_orphans_preserves_keep_refs_and_batches_com
         let l1_meta = compacted.to_pack_meta(1_700_000_200, 0);
         assert_eq!(l1_meta.level, 1);
         assert!(l1_meta.inline_bytes.is_none());
+        assert!(!l1_meta.clean);
         post_objects.insert(
             pack_object_key(&repo, &compacted.pack_id),
             compacted.pack_bytes.clone(),
@@ -2873,6 +2879,7 @@ fn compaction_handles_zero_refs_and_rejects_pack_id_collision_sha256() {
 
         let compacted = compact_packs(&reader, "l1-empty", &[]).await.unwrap();
         assert_eq!(compacted.object_count, 0);
+        assert!(!compacted.clean);
         assert_eq!(compacted.pruned_objects, 1);
         assert_eq!(compacted.retire_pack_ids, vec!["l0-only"]);
         assert_eq!(compacted.pack_bytes, empty_pack(format).0);
@@ -2888,6 +2895,7 @@ fn compaction_handles_zero_refs_and_rejects_pack_id_collision_sha256() {
         let plan = compacted.clone().into_plan(now, 64 * 1024);
         assert_eq!(plan.new_pack.level, 1);
         assert!(plan.new_pack.inline_bytes.is_some());
+        assert!(!plan.new_pack.clean);
         assert_eq!(plan.retire_pack_ids, vec!["l0-only"]);
         assert_eq!(
             plan.objects,
@@ -2907,6 +2915,81 @@ fn compaction_handles_zero_refs_and_rejects_pack_id_collision_sha256() {
                 objects: Vec::new()
             }
         );
+    });
+}
+
+#[test]
+fn compaction_clean_flag_reflects_public_refs_inline_and_keep_refs() {
+    futures::executor::block_on(async {
+        let format = ObjectFormat::Sha1;
+        let repo = test_repo_did();
+        let meta = new_meta(&repo);
+        let objects = Arc::new(MemObjectStore::new());
+        let limits = PackLimits::native_default();
+
+        let blob = b"clean compaction fixture payload\n";
+        let blob_oid = compute_object_oid(format, ObjectKind::Blob, blob);
+        let tree = make_tree(&[("100644", "README.md", blob_oid)]);
+        let tree_oid = compute_object_oid(format, ObjectKind::Tree, &tree);
+        let commit = make_commit(tree_oid, &[], 1_700_000_000, "initial\n");
+        let commit_oid = compute_object_oid(format, ObjectKind::Commit, &commit);
+        let tag = make_tag(commit_oid, ObjectKind::Commit, "v1.0", "release 1.0\n");
+        let tag_oid = compute_object_oid(format, ObjectKind::Tag, &tag);
+
+        let (pack_bytes, _) = write_pack_from_objects(
+            format,
+            &[
+                (ObjectKind::Blob, blob.as_slice()),
+                (ObjectKind::Tree, tree.as_slice()),
+                (ObjectKind::Commit, commit.as_slice()),
+                (ObjectKind::Tag, tag.as_slice()),
+            ],
+        );
+        let ingested = ingest_pack(pack_bytes, "l0-public", format, limits, None, &[])
+            .await
+            .unwrap();
+        store_ingested_pack(&repo, "l0-public", &ingested, &meta, &objects, false);
+
+        meta.set_ref(&repo, RefName::new("refs/heads/main").unwrap(), commit_oid);
+        meta.set_ref(&repo, RefName::new("refs/tags/v1.0").unwrap(), tag_oid);
+
+        let reader = PackObjectReader::new(
+            repo.clone(),
+            format,
+            Arc::clone(&meta) as Arc<dyn GitMetaReader>,
+            Arc::clone(&objects) as Arc<dyn ObjectStore>,
+            limits,
+        );
+
+        // 1. Public refs only, no extra_roots: compacted.clean is true;
+        //    to_pack_meta().clean is true for remote packs and false when
+        //    inline.
+        let public_compacted = compact_packs(&reader, "l1-public", &[]).await.unwrap();
+        assert!(public_compacted.clean);
+        let remote_meta = public_compacted.to_pack_meta(1_700_000_100, 0);
+        assert!(remote_meta.inline_bytes.is_none());
+        assert!(remote_meta.clean);
+        let inline_meta = public_compacted.to_pack_meta(1_700_000_100, 64 * 1024);
+        assert!(inline_meta.inline_bytes.is_some());
+        assert!(!inline_meta.clean);
+
+        // 2. Caller-supplied extra_roots disqualifies clean even with public
+        //    refs.
+        let extra_root_compacted = compact_packs(&reader, "l1-extra", &[blob_oid])
+            .await
+            .unwrap();
+        assert!(!extra_root_compacted.clean);
+        assert!(!extra_root_compacted.to_pack_meta(1_700_000_100, 0).clean);
+
+        // 3. Adding a reserved `refs/tngl/keep/*` ref disqualifies clean.
+        meta.set_ref(
+            &repo,
+            RefName::new("refs/tngl/keep/pr-1").unwrap(),
+            commit_oid,
+        );
+        let keep_compacted = compact_packs(&reader, "l1-keep", &[]).await.unwrap();
+        assert!(!keep_compacted.clean);
+        assert!(!keep_compacted.to_pack_meta(1_700_000_100, 0).clean);
     });
 }
 
@@ -4051,6 +4134,7 @@ fn compaction_preserves_intra_pack_deltas_and_reconstructs_pruned_or_overdeep_ch
                     inline_bytes: None,
                     state: PackState::Active,
                     created_at_secs: 1_700_000_500,
+                    clean: false,
                 },
                 new_only_locs,
                 ingested2.commits,

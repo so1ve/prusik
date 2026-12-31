@@ -87,6 +87,10 @@ pub struct CompactedPack {
     pub pruned_objects: u64,
     /// Active pack IDs superseded by this compacted L1 pack.
     pub retire_pack_ids: Vec<String>,
+    /// Whether this compacted pack contains only objects reachable from public
+    /// `refs/heads/*` and `refs/tags/*` refs (no internal refs, no
+    /// `extra_roots`, and at least one object).
+    pub clean: bool,
 }
 
 impl CompactedPack {
@@ -101,6 +105,7 @@ impl CompactedPack {
         } else {
             None
         };
+        let clean = self.clean && inline_bytes.is_none();
         PackMeta {
             pack_id: self.pack_id.clone(),
             level: 1,
@@ -109,6 +114,7 @@ impl CompactedPack {
             inline_bytes,
             state: PackState::Active,
             created_at_secs,
+            clean,
         }
     }
 
@@ -208,6 +214,7 @@ pub async fn compact_packs(
             byte_size,
             pruned_objects: active_pack_objects,
             retire_pack_ids,
+            clean: false,
         });
     }
 
@@ -232,6 +239,7 @@ pub async fn compact_packs(
         byte_size,
         pruned_objects,
         retire_pack_ids,
+        clean: reachable.all_refs_public && total_objects > 0,
     })
 }
 
@@ -262,6 +270,7 @@ async fn collect_active_packs(
 struct ReachableObjects {
     emit_order: Vec<Oid>,
     locations: HashMap<Oid, PackLocation>,
+    all_refs_public: bool,
 }
 
 #[derive(Default)]
@@ -303,7 +312,8 @@ impl ReachabilityWalker {
         reader: &PackObjectReader,
         extra_roots: &[Oid],
     ) -> Result<ReachableObjects, GitError> {
-        let mut frontier = self.collect_initial_frontier(reader, extra_roots).await?;
+        let (mut frontier, all_refs_public) =
+            self.collect_initial_frontier(reader, extra_roots).await?;
 
         // Iterative BFS reachability walk (no recursion, safe on WASM stacks).
         while !frontier.is_empty() {
@@ -333,6 +343,7 @@ impl ReachabilityWalker {
         Ok(ReachableObjects {
             emit_order,
             locations: self.locations,
+            all_refs_public,
         })
     }
 
@@ -340,11 +351,14 @@ impl ReachabilityWalker {
         &mut self,
         reader: &PackObjectReader,
         extra_roots: &[Oid],
-    ) -> Result<Vec<Oid>, GitError> {
+    ) -> Result<(Vec<Oid>, bool), GitError> {
         // Collect EVERY ref in the repository — intentionally NOT filtering out
         // reserved namespaces so `refs/tngl/keep/*` and internal refs always
         // pin their reachable subgraphs against GC.
         let ref_snapshot = reader.meta().list_refs(reader.repo()).await?;
+        let all_refs_public = !ref_snapshot.refs.is_empty()
+            && extra_roots.is_empty()
+            && ref_snapshot.refs.keys().all(|r| r.is_head() || r.is_tag());
         let mut frontier = Vec::new();
 
         for &oid in ref_snapshot.refs.values().chain(extra_roots.iter()) {
@@ -362,7 +376,7 @@ impl ReachabilityWalker {
             }
         }
 
-        Ok(frontier)
+        Ok((frontier, all_refs_public))
     }
 
     async fn classify_frontier(

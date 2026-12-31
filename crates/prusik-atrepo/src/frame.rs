@@ -267,6 +267,20 @@ pub fn decode_frame(bytes: &[u8]) -> Result<DecodedFrame, AtrepoError> {
     })
 }
 
+/// Rewrites the `"seq"` field inside a binary CBOR firehose frame's body map
+/// (preserving the header).
+pub fn stamp_frame_seq(frame_bytes: &[u8], seq: i64) -> Result<Vec<u8>, AtrepoError> {
+    let mut decoded = decode_frame(frame_bytes)?;
+    if let Ipld::Map(ref mut body) = decoded.body {
+        body.insert("seq".to_owned(), Ipld::Integer(seq.into()));
+    }
+    let mut header = fields([("op", Ipld::Integer(decoded.op.into()))]);
+    if let Some(event_type) = decoded.event_type {
+        header.insert("t".to_owned(), Ipld::String(event_type));
+    }
+    framed(&Ipld::Map(header), &decoded.body)
+}
+
 #[cfg(test)]
 mod tests {
     use k256::ecdsa::signature::Verifier;
@@ -522,5 +536,32 @@ mod tests {
         let mut trailing = valid_frame;
         trailing.extend_from_slice(&encode(&Ipld::Integer(0)).unwrap());
         assert!(decode_frame(&trailing).is_err());
+    }
+
+    #[test]
+    fn stamp_frame_seq_rewrites_seq_and_preserves_header_and_fields() {
+        let raw = identity_frame(0, "did:plc:repo", "2026-12-28T00:00:00Z").unwrap();
+        let stamped = stamp_frame_seq(&raw, 42).unwrap();
+        let decoded = decode_frame(&stamped).unwrap();
+        assert_eq!(decoded.op, 1);
+        assert_eq!(decoded.event_type.as_deref(), Some("#identity"));
+        let body = body_map(decoded);
+        assert_eq!(body.get("seq"), Some(&Ipld::Integer(42)));
+        assert_eq!(body.get("did"), Some(&Ipld::String("did:plc:repo".into())));
+        assert_eq!(
+            body.get("time"),
+            Some(&Ipld::String("2026-12-28T00:00:00Z".into()))
+        );
+
+        // Header without `t` (op = -1 error frame) stays header-compatible.
+        let err_raw = error_frame("FutureCursor", "ahead").unwrap();
+        let err_stamped = stamp_frame_seq(&err_raw, 9).unwrap();
+        let err_decoded = decode_frame(&err_stamped).unwrap();
+        assert_eq!(err_decoded.op, -1);
+        assert_eq!(err_decoded.event_type, None);
+        assert_eq!(body_map(err_decoded).get("seq"), Some(&Ipld::Integer(9)));
+
+        // Malformed input returns Decode error.
+        assert!(stamp_frame_seq(&[0xff], 1).is_err());
     }
 }

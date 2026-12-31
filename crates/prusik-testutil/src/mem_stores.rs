@@ -170,10 +170,11 @@ impl MemRepoMetaStore {
     pub fn add_pack(
         &self,
         repo: &RepoDid,
-        meta: PackMeta,
+        mut meta: PackMeta,
         locations: Vec<PackLocation>,
         commits: Vec<CommitRow>,
     ) {
+        meta.clean = meta.clean && meta.inline_bytes.is_none();
         let mut guard = self.repos.lock().unwrap();
         let state = Self::ensure_repo_mut(&mut guard, repo);
         state.packs.push(meta);
@@ -668,7 +669,32 @@ impl RepoMetaStore for MemRepoMetaStore {
         if let Some(branch) = tx.new_default_branch {
             state.hosted.default_branch = branch;
         }
-        if let Some((pack, objects, commits)) = resolved_pack {
+        let existing_active_packs = state
+            .packs
+            .iter()
+            .filter(|p| p.state == PackState::Active)
+            .count();
+        let has_dirty_ref_op = tx.ref_updates.iter().any(|u| {
+            !(u.name.is_head() || u.name.is_tag())
+                || matches!(
+                    u.transition,
+                    RefTransition::Delete { .. } | RefTransition::Advance { .. }
+                )
+        });
+        if has_dirty_ref_op || (resolved_pack.is_some() && existing_active_packs > 0) {
+            for p in &mut state.packs {
+                if p.state == PackState::Active {
+                    p.clean = false;
+                }
+            }
+        }
+        if let Some((mut pack, objects, commits)) = resolved_pack {
+            let has_non_public_refs = state.refs.keys().any(|r| !(r.is_head() || r.is_tag()));
+            pack.clean = pack.clean
+                && pack.inline_bytes.is_none()
+                && existing_active_packs == 0
+                && !has_dirty_ref_op
+                && !has_non_public_refs;
             if let Some(existing) = state.packs.iter_mut().find(|p| p.pack_id == pack.pack_id) {
                 *existing = pack;
             } else {
@@ -1227,10 +1253,12 @@ impl RepoMetaStore for MemRepoMetaStore {
             return Err(PortError::NotFound(repo.to_string()));
         };
         let new_pack_id = tx.new_pack.pack_id.clone();
+        let mut new_pack = tx.new_pack;
+        new_pack.clean = new_pack.clean && new_pack.inline_bytes.is_none();
         if let Some(existing) = s.packs.iter_mut().find(|p| p.pack_id == new_pack_id) {
-            *existing = tx.new_pack;
+            *existing = new_pack;
         } else {
-            s.packs.push(tx.new_pack);
+            s.packs.push(new_pack);
         }
 
         for loc in new_objects {
@@ -1247,6 +1275,20 @@ impl RepoMetaStore for MemRepoMetaStore {
                     p.state = PackState::Retiring {
                         retiring_at_secs: tx.retiring_at.get(),
                     };
+                }
+            }
+        }
+
+        let active_count = s
+            .packs
+            .iter()
+            .filter(|p| p.state == PackState::Active)
+            .count();
+        let has_non_public_refs = s.refs.keys().any(|r| !(r.is_head() || r.is_tag()));
+        if active_count != 1 || has_non_public_refs {
+            for p in &mut s.packs {
+                if p.state == PackState::Active {
+                    p.clean = false;
                 }
             }
         }
@@ -1357,6 +1399,7 @@ impl RepoMetaStore for MemRepoMetaStore {
         &self,
         repo: &RepoDid,
         snapshot_key: &str,
+        include_commits: bool,
     ) -> Result<(), PortError> {
         let Some(objects_store) = self.objects.as_deref() else {
             return Err(PortError::Unsupported(
@@ -1374,7 +1417,11 @@ impl RepoMetaStore for MemRepoMetaStore {
                 refs: s.refs.clone(),
                 packs: s.packs.clone(),
                 objects: s.objects.values().cloned().collect(),
-                commits: s.commits.values().cloned().collect(),
+                commits: if include_commits {
+                    s.commits.values().cloned().collect()
+                } else {
+                    Vec::new()
+                },
             })
             .ok_or_else(|| PortError::NotFound(repo.to_string()))?;
         let body = encode_git_snapshot_ndjson_gz(&snapshot)?;
@@ -1833,6 +1880,7 @@ mod tests {
                     inline_bytes: None,
                     state: PackState::Active,
                     created_at_secs: 1,
+                    clean: false,
                 },
                 vec![
                     loc(base_oid, None),
@@ -2104,7 +2152,9 @@ mod tests {
             // Without attached ObjectStore, staging returns Unsupported.
             let unattached = MemRepoMetaStore::with_repo(repo.clone(), "main");
             assert!(matches!(
-                unattached.stage_git_snapshot(&repo, "snap/1.json").await,
+                unattached
+                    .stage_git_snapshot(&repo, "snap/1.json", true)
+                    .await,
                 Err(PortError::Unsupported(_))
             ));
 
@@ -2166,6 +2216,7 @@ mod tests {
                             inline_bytes: None,
                             state: PackState::Active,
                             created_at_secs: 100,
+                            clean: true,
                         },
                         index: PackIndex::Staged { index_key: idx_key },
                     }),
@@ -2219,15 +2270,30 @@ mod tests {
             assert!(decoded.blocks.iter().any(|(c, _)| *c == ticket_cid.cid()));
 
             // stage_git_snapshot writes gzip-compressed NDJSON RepoGitSnapshot
-            // into ObjectStore.
+            // into ObjectStore, honoring `include_commits`.
             let snap_key = prusik_ports::staged_snapshot_key(&repo, &rev);
-            meta.stage_git_snapshot(&repo, &snap_key).await.unwrap();
+            meta.stage_git_snapshot(&repo, &snap_key, true)
+                .await
+                .unwrap();
             let snap_bytes = objects.get(&snap_key).await.unwrap().unwrap();
             assert!(snap_bytes.starts_with(&[0x1f, 0x8b]));
             let snap = prusik_ports::decode_git_snapshot_ndjson_gz(&snap_bytes).unwrap();
             assert_eq!(snap.packs.len(), 1);
+            assert!(snap.packs[0].clean);
             assert_eq!(snap.objects.len(), 1);
             assert_eq!(snap.commits.len(), 1);
+
+            let rev_no_commits = Tid::from_parts(1_700_000_000_000_000, 2).unwrap();
+            let snap_no_commits_key = prusik_ports::staged_snapshot_key(&repo, &rev_no_commits);
+            meta.stage_git_snapshot(&repo, &snap_no_commits_key, false)
+                .await
+                .unwrap();
+            let snap_no_commits_bytes = objects.get(&snap_no_commits_key).await.unwrap().unwrap();
+            let snap_no_commits =
+                prusik_ports::decode_git_snapshot_ndjson_gz(&snap_no_commits_bytes).unwrap();
+            assert_eq!(snap_no_commits.packs.len(), 1);
+            assert_eq!(snap_no_commits.objects.len(), 1);
+            assert!(snap_no_commits.commits.is_empty());
 
             // Staged apply_compaction resolves CompactionIndex::Staged and
             // retires old pack.
@@ -2257,6 +2323,7 @@ mod tests {
                         inline_bytes: None,
                         state: PackState::Active,
                         created_at_secs: 200,
+                        clean: true,
                     },
                     objects: CompactionIndex::Staged {
                         index_key: l1_idx_key,
@@ -2401,6 +2468,186 @@ mod tests {
                 meta.count_reachable_commits(&repo, c_merge).await.unwrap(),
                 4
             );
+        });
+    }
+
+    #[test]
+    fn mem_repo_meta_mirrors_pack_clean_invariants() {
+        futures::executor::block_on(async {
+            let repo = RepoDid::new("did:plc:repo77777777777777777777").unwrap();
+            let meta = MemRepoMetaStore::with_repo(repo.clone(), "main");
+            let c1 = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, b"c1");
+            let c2 = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, b"c2");
+
+            let mk_pack = |id: &str, inline: Option<Bytes>, clean: bool| PushPack {
+                meta: PackMeta {
+                    pack_id: id.into(),
+                    level: 0,
+                    byte_size: 128,
+                    object_count: 1,
+                    inline_bytes: inline,
+                    state: PackState::Active,
+                    created_at_secs: 10,
+                    clean,
+                },
+                index: PackIndex::Inline {
+                    objects: vec![],
+                    commits: vec![],
+                },
+            };
+            let push =
+                |ref_updates: Vec<prusik_ports::RefUpdate>, pack: Option<PushPack>| PushCommitTx {
+                    ref_updates,
+                    new_default_branch: None,
+                    pack,
+                    record_writes: vec![],
+                    at_commit: None,
+                    outbox: None,
+                };
+
+            // Initial remote import with public ref stays clean.
+            meta.commit_push(
+                &repo,
+                push(
+                    vec![prusik_ports::RefUpdate {
+                        name: RefName::new("refs/heads/main").unwrap(),
+                        transition: RefTransition::Create { new: c1 },
+                    }],
+                    Some(mk_pack("p1", None, true)),
+                ),
+            )
+            .await
+            .unwrap();
+            assert!(meta.list_pack_headers(&repo).await.unwrap()[0].clean);
+
+            // Second pack clears existing clean pack and keeps new pack dirty.
+            meta.commit_push(
+                &repo,
+                push(
+                    vec![prusik_ports::RefUpdate {
+                        name: RefName::new("refs/heads/dev").unwrap(),
+                        transition: RefTransition::Create { new: c2 },
+                    }],
+                    Some(mk_pack("p2", None, true)),
+                ),
+            )
+            .await
+            .unwrap();
+            assert!(
+                meta.list_pack_headers(&repo)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|p| !p.clean)
+            );
+
+            // Compaction retiring only p1 leaves 2 active packs -> clears
+            // clean.
+            meta.apply_compaction(
+                &repo,
+                CompactionSwapTx {
+                    new_pack: PackMeta {
+                        pack_id: "l1-raced".into(),
+                        level: 1,
+                        byte_size: 128,
+                        object_count: 1,
+                        inline_bytes: None,
+                        state: PackState::Active,
+                        created_at_secs: 20,
+                        clean: true,
+                    },
+                    objects: CompactionIndex::Inline { objects: vec![] },
+                    retire_pack_ids: vec!["p1".into()],
+                    retiring_at: UnixSeconds::new(920),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                meta.list_pack_headers(&repo)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .filter(|p| p.state == PackState::Active)
+                    .all(|p| !p.clean)
+            );
+
+            // Compaction retiring all active packs with only public refs
+            // preserves clean.
+            meta.apply_compaction(
+                &repo,
+                CompactionSwapTx {
+                    new_pack: PackMeta {
+                        pack_id: "l1-clean".into(),
+                        level: 1,
+                        byte_size: 128,
+                        object_count: 1,
+                        inline_bytes: None,
+                        state: PackState::Active,
+                        created_at_secs: 30,
+                        clean: true,
+                    },
+                    objects: CompactionIndex::Inline { objects: vec![] },
+                    retire_pack_ids: vec!["p2".into(), "l1-raced".into()],
+                    retiring_at: UnixSeconds::new(930),
+                },
+            )
+            .await
+            .unwrap();
+            let active: Vec<PackMeta> = meta
+                .list_pack_headers(&repo)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|p| p.state == PackState::Active)
+                .collect();
+            assert_eq!(active.len(), 1);
+            assert_eq!(active[0].pack_id, "l1-clean");
+            assert!(active[0].clean);
+
+            // Inline pack via add_pack or compaction never preserves clean =
+            // true.
+            let repo2 = RepoDid::new("did:plc:repo88888888888888888888").unwrap();
+            let meta2 = MemRepoMetaStore::with_repo(repo2.clone(), "main");
+            meta2.add_pack(
+                &repo2,
+                PackMeta {
+                    pack_id: "p-inline".into(),
+                    level: 0,
+                    byte_size: 4,
+                    object_count: 1,
+                    inline_bytes: Some(Bytes::from_static(b"PACK")),
+                    state: PackState::Active,
+                    created_at_secs: 10,
+                    clean: true,
+                },
+                vec![],
+                vec![],
+            );
+            assert!(!meta2.list_pack_headers(&repo2).await.unwrap()[0].clean);
+
+            // Non-public ref clears clean on active pack.
+            meta.commit_push(
+                &repo,
+                push(
+                    vec![prusik_ports::RefUpdate {
+                        name: RefName::new("refs/tngl/keep/pr-1").unwrap(),
+                        transition: RefTransition::Create { new: c1 },
+                    }],
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+            let after_keep: Vec<PackMeta> = meta
+                .list_pack_headers(&repo)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|p| p.state == PackState::Active)
+                .collect();
+            assert_eq!(after_keep.len(), 1);
+            assert!(!after_keep[0].clean);
         });
     }
 }
