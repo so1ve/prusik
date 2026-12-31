@@ -597,7 +597,7 @@ async fn install_imported_pack_and_refs(
     let required_targets: Vec<Oid> = public_refs.values().copied().collect();
     let pack_id = svc.next_tid().to_string();
     let ingested = ingest_pack(
-        &pack_bytes,
+        pack_bytes,
         &pack_id,
         object_format,
         svc.config.pack_limits,

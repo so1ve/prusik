@@ -19,7 +19,8 @@ use prusik_ports::{
     RemoteSyncRequest, RemoteSyncSummary, RepoGitSnapshot, RepoMetaStore, RepoPatch,
     ReportStatusMode, STAGED_INDEX_SPILL_THRESHOLD, SignedAtCommit, SocialIndexEntry,
     SocialStanding, SpaceLease, StoredBlobMeta, StoredLfsObject, StoredRecord,
-    encode_staged_pack_index_ndjson, portable_async_trait, staged_index_key,
+    decode_git_snapshot_ndjson_gz, encode_staged_pack_index_ndjson, portable_async_trait,
+    staged_index_key,
 };
 use prusik_types::{
     AccountDid, BlobCid, BranchName, ObjectFormat, ObjectKind, Oid, PackLimits, RecordCid,
@@ -116,6 +117,10 @@ impl GitMetaReader for RecordingMeta {
         query: CommitGraphQuery,
     ) -> Result<CommitGraphPage, PortError> {
         self.inner.query_commits(repo, query).await
+    }
+
+    async fn count_reachable_commits(&self, repo: &RepoDid, tip: Oid) -> Result<u64, PortError> {
+        self.inner.count_reachable_commits(repo, tip).await
     }
 }
 
@@ -620,7 +625,7 @@ fn build_harness(
 }
 
 #[test]
-fn stage_git_snapshot_writes_snapshot_json_to_object_store() {
+fn stage_git_snapshot_writes_ndjson_gz_snapshot_and_rejects_plain_json() {
     block_on(async {
         let worker_http = Arc::new(MockHttp::new());
         let (h, meta_wrapper, _, objects) = build_harness(worker_http);
@@ -631,10 +636,32 @@ fn stage_git_snapshot_writes_snapshot_json_to_object_store() {
             .await
             .unwrap();
         assert!(snap_key.starts_with(&format!("staging/snapshots/{repo_did}/")));
+        assert!(
+            snap_key.ends_with(".ndjson.gz"),
+            "snapshot key must use .ndjson.gz suffix: {snap_key}"
+        );
         assert_eq!(meta_wrapper.stage_snapshot_calls.load(Ordering::SeqCst), 1);
         let snap_bytes = objects.get(&snap_key).await.unwrap().unwrap();
-        let snap: RepoGitSnapshot = serde_json::from_slice(&snap_bytes).unwrap();
+        let snap = decode_git_snapshot_ndjson_gz(&snap_bytes).unwrap();
         assert_eq!(snap.object_format, ObjectFormat::Sha1);
+
+        // Legacy uncompressed JSON snapshots must be strictly rejected.
+        let legacy_key = format!("staging/snapshots/{repo_did}/legacy.json");
+        let legacy_json = serde_json::to_vec(&RepoGitSnapshot::default()).unwrap();
+        objects
+            .put(&legacy_key, Bytes::from(legacy_json), PutOptions::default())
+            .await
+            .unwrap();
+        let err = compute::load_snapshot_reader(
+            &h.compute_context(),
+            &repo_did,
+            &legacy_key,
+            Some(ObjectFormat::Sha1),
+        )
+        .await
+        .err()
+        .expect("uncompressed JSON snapshot must be rejected");
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
     });
 }
 
@@ -876,7 +903,7 @@ fn spilled_streaming_receive_pack_and_local_fork_pass_staged_index_and_clean_up(
             repo_did.clone(),
             ObjectFormat::Sha1,
             &snap_key,
-            &stream_body,
+            Bytes::from(stream_body),
         )
         .await
         .unwrap();

@@ -70,6 +70,14 @@ impl CoreRequest {
             .collect()
     }
 
+    /// Returns `true` if the URL query string contains at least one parameter
+    /// named `key`.
+    pub fn has_query_param(&self, key: &str) -> bool {
+        self.query
+            .as_deref()
+            .is_some_and(|raw| url::form_urlencoded::parse(raw.as_bytes()).any(|(k, _)| k == key))
+    }
+
     /// Returns the first decoded query parameter matching `key`.
     pub fn query_param(&self, key: &str) -> Option<String> {
         let raw = self.query.as_deref()?;
@@ -98,6 +106,10 @@ impl CoreRequest {
 
     pub(crate) fn get(path: impl Into<String>) -> Self {
         Self::new(Method::GET, path)
+    }
+
+    pub(crate) fn head(path: impl Into<String>) -> Self {
+        Self::new(Method::HEAD, path)
     }
 
     pub(crate) fn post(path: impl Into<String>, body: impl Into<Bytes>) -> Self {
@@ -380,7 +392,7 @@ impl CoreResponse {
     /// Applies security headers required on every response served via a
     /// `mintLink` token when `link` is `Some` (`Cache-Control: no-store`,
     /// `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, and
-    /// optional `Content-Disposition: attachment` on 2xx responses).
+    /// optional RFC 5987 `Content-Disposition: attachment` on 2xx responses).
     pub(crate) fn with_verified_link(mut self, link: Option<&VerifiedLink>) -> Self {
         let Some(link) = link else {
             return self;
@@ -388,17 +400,131 @@ impl CoreResponse {
         if self.status.is_success()
             && let Some(filename) = link.download.as_deref()
         {
-            let disposition = format!("attachment; filename=\"{filename}\"");
+            let disposition = format_attachment_content_disposition(filename);
             self = self.with_header(header::CONTENT_DISPOSITION, &disposition);
         }
-        self.with_static_header(header::CACHE_CONTROL, "no-store")
-            .with_static_header(header::REFERRER_POLICY, "no-referrer")
-            .with_static_header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        apply_link_token_security_headers(self)
     }
 
     pub fn header_str(&self, name: &HeaderName) -> Option<&str> {
         self.headers.get(name).and_then(|v| v.to_str().ok())
     }
+}
+
+const UPPER_HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+const fn is_safe_ascii_filename_byte(b: u8) -> bool {
+    matches!(b, 0x20..=0x7E) && b != b'"' && b != b'\\'
+}
+
+const fn is_rfc5987_attr_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+        )
+}
+
+/// Formats an RFC 6266 / RFC 5987 `Content-Disposition: attachment` header
+/// value guaranteed to be pure printable ASCII (`HeaderValue`-safe) for every
+/// UTF-8 filename.
+pub fn format_attachment_content_disposition(filename: &str) -> String {
+    if !filename.is_empty() && filename.bytes().all(is_safe_ascii_filename_byte) {
+        return format!("attachment; filename=\"{filename}\"");
+    }
+
+    let mut fallback = String::with_capacity(filename.len());
+    for ch in filename.chars() {
+        if ch.is_ascii() && is_safe_ascii_filename_byte(ch as u8) {
+            fallback.push(ch);
+        } else {
+            fallback.push('_');
+        }
+    }
+    if fallback.is_empty() || fallback.bytes().all(|b| b == b'_') {
+        fallback = "download".to_owned();
+    }
+
+    let mut encoded = String::with_capacity(filename.len().saturating_mul(3));
+    for b in filename.bytes() {
+        if is_rfc5987_attr_char(b) {
+            encoded.push(b as char);
+        } else {
+            encoded.push('%');
+            encoded.push(UPPER_HEX[(b >> 4) as usize] as char);
+            encoded.push(UPPER_HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+
+    format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
+}
+
+/// Applies the three security headers required on every response to a request
+/// carrying a `?token=` read-link query parameter (`Cache-Control: no-store`,
+/// `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`).
+pub fn apply_link_token_security_headers(resp: CoreResponse) -> CoreResponse {
+    resp.with_static_header(header::CACHE_CONTROL, "no-store")
+        .with_static_header(header::REFERRER_POLICY, "no-referrer")
+        .with_static_header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+}
+
+fn is_strong_etag(tag: &str) -> bool {
+    tag.len() >= 2
+        && tag.starts_with('"')
+        && tag.ends_with('"')
+        && !tag[1..tag.len() - 1].contains('"')
+}
+
+fn split_entity_tags(value: &str) -> Vec<&str> {
+    let mut tags = Vec::new();
+    let mut in_quotes = false;
+    let mut start = 0usize;
+    for (idx, b) in value.bytes().enumerate() {
+        match b {
+            b'"' => in_quotes = !in_quotes,
+            b',' if !in_quotes => {
+                let part = value[start..idx].trim();
+                if !part.is_empty() {
+                    tags.push(part);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = value[start..].trim();
+    if !tail.is_empty() {
+        tags.push(tail);
+    }
+    tags
+}
+
+/// Evaluates RFC 9110 §13.1.1 strong `If-Match` preconditions against
+/// `current_etag`.
+///
+/// Returns `false` when no `If-Match` header is present, when `*` is listed,
+/// or when `current_etag` is strong and byte-equal to any strong entity-tag in
+/// `If-Match`. Otherwise returns `true` (`412 Precondition Failed`).
+pub fn if_match_fails(headers: &HeaderMap, current_etag: &str) -> bool {
+    let mut values = headers.get_all(header::IF_MATCH).iter().peekable();
+    if values.peek().is_none() {
+        return false;
+    }
+    let current_is_strong = is_strong_etag(current_etag);
+    for val in values {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        for candidate in split_entity_tags(raw) {
+            if candidate == "*" {
+                return false;
+            }
+            if current_is_strong && is_strong_etag(candidate) && candidate == current_etag {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Parameters controlling conditional GET (`304`) and single byte-range
@@ -416,13 +542,24 @@ pub struct ConditionalRangeSpec<'a> {
     pub is_head: bool,
 }
 
-/// Builds a `304 Not Modified`, `206 Partial Content`, `416 Range Not
-/// Satisfiable`, or `200 OK` response from `req` headers and `spec`.
+/// Builds a `412 Precondition Failed`, `304 Not Modified`, `206 Partial
+/// Content`, `416 Range Not Satisfiable`, or `200 OK` response from `req`
+/// headers and `spec`.
 pub fn conditional_range_response(
     req: &CoreRequest,
     spec: ConditionalRangeSpec<'_>,
     make_body: impl FnOnce(Option<Range<u64>>) -> CoreBody,
 ) -> CoreResponse {
+    if if_match_fails(&req.headers, spec.etag) {
+        let mut resp = CoreResponse::empty(StatusCode::PRECONDITION_FAILED)
+            .with_header(header::ETAG, spec.etag)
+            .with_static_header(header::CACHE_CONTROL, spec.cache_control);
+        if let Some(link) = spec.link {
+            resp = resp.with_header(header::LINK, link);
+        }
+        return resp;
+    }
+
     if etag_matches(&req.headers, spec.etag) {
         let mut resp = CoreResponse::empty(StatusCode::NOT_MODIFIED)
             .with_header(header::ETAG, spec.etag)

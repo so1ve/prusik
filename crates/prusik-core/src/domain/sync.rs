@@ -74,7 +74,8 @@ pub struct ListBlobsOut {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlobDownload {
     pub key: String,
-    pub mime_type: String,
+    pub mime_type: &'static str,
+    pub etag: String,
     pub size: u64,
     pub visibility: Visibility,
 }
@@ -357,9 +358,8 @@ pub async fn list_blobs(
     })
 }
 
-/// Resolves an ATProto blob's object-store key, sanitized non-HTML MIME type
-/// (with magic-byte sniffing fallback), size, and repository visibility
-/// (`com.atproto.sync.getBlob`).
+/// Resolves an ATProto blob's object-store key, magic-byte-sniffed MIME type,
+/// strong ETag, size, and repository visibility (`com.atproto.sync.getBlob`).
 pub async fn resolve_blob_download(
     svc: &KnotService,
     repo: &HostedRepo,
@@ -372,35 +372,24 @@ pub async fn resolve_blob_download(
         .await?
         .ok_or_else(atproto_blob_not_found)?;
 
-    let stored_mime = svc
-        .meta
-        .get_blob_meta(&repo.did, *cid)
-        .await?
-        .map(|m| m.mime_type)
-        .filter(|m| !m.trim().is_empty() && !prusik_social::blobs::is_html_mime(m));
-
-    let mime_type = match stored_mime {
-        Some(mime) => mime,
-        None => {
-            let sniff_len = obj_meta.size.min(prusik_social::blobs::SNIFF_BYTES as u64);
-            let prefix = if sniff_len > 0 {
-                match svc.objects.get_range(&key, 0..sniff_len).await {
-                    Ok(bytes) => bytes,
-                    Err(PortError::NotFound(_)) => return Err(atproto_blob_not_found()),
-                    Err(err) => return Err(WireError::from(err)),
-                }
-            } else {
-                Bytes::new()
-            };
-            prusik_social::blobs::sniff_mime(&prefix)
-                .unwrap_or(prusik_social::blobs::OCTET_STREAM)
-                .to_owned()
+    let sniff_len = obj_meta.size.min(prusik_social::blobs::SNIFF_BYTES as u64);
+    let prefix = if sniff_len > 0 {
+        match svc.objects.get_range(&key, 0..sniff_len).await {
+            Ok(bytes) => bytes,
+            Err(PortError::NotFound(_)) => return Err(atproto_blob_not_found()),
+            Err(err) => return Err(WireError::from(err)),
         }
+    } else {
+        Bytes::new()
     };
+    let mime_type =
+        prusik_social::blobs::sniff_mime(&prefix).unwrap_or(prusik_social::blobs::OCTET_STREAM);
+    let etag = format!("\"{}\"", cid.digest().to_hex());
 
     Ok(BlobDownload {
         key,
         mime_type,
+        etag,
         size: obj_meta.size,
         visibility: repo.visibility,
     })

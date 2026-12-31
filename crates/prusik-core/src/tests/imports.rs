@@ -836,7 +836,7 @@ fn local_fork_offloads_when_exceeding_budget_and_stays_inline_when_small() {
         let src_q = h_q.create_repo("src-quota", false, "lf-q-src").await;
         let src_q_did = RepoDid::new(&src_q).unwrap();
         let ingested = prusik_git::ingest_pack(
-            &pack,
+            pack.clone(),
             "seed-q",
             ObjectFormat::Sha1,
             PackLimits::native_default(),

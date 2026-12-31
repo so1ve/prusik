@@ -4,6 +4,7 @@ mod git_http;
 mod governance;
 mod handover;
 mod harness;
+mod http_preconditions;
 mod imports;
 mod pds;
 mod social;
@@ -98,7 +99,7 @@ fn knot_settings_defaults_runtime_profiles_secrets_and_partial_compaction_policy
         ComputeStreamSpec::Archive(ArchiveComputeRequest {
             repo_did: repo_did.clone(),
             object_format: ObjectFormat::Sha1,
-            snapshot_key: "staging/snapshots/s1.json".into(),
+            snapshot_key: "staging/snapshots/s1.ndjson.gz".into(),
             refspec: "main".into(),
             prefix: "demo".into(),
             format: "tar".into(),
@@ -107,7 +108,7 @@ fn knot_settings_defaults_runtime_profiles_secrets_and_partial_compaction_policy
         ComputeStreamSpec::Archive(ArchiveComputeRequest {
             repo_did,
             object_format: ObjectFormat::Sha256,
-            snapshot_key: "staging/snapshots/s2.json".into(),
+            snapshot_key: "staging/snapshots/s2.ndjson.gz".into(),
             refspec: "v1".into(),
             prefix: "demo-v1".into(),
             format: "tar.gz".into(),
@@ -663,7 +664,7 @@ fn delete_repo_checks_pds_http_status_deletes_registry_meta_before_objects_and_c
             format!("packs/{repo1_str}/p1.pack"),
             format!("blobs/{repo1_str}/b1"),
             format!("lfs/{repo1_str}/l1"),
-            format!("staging/snapshots/{repo1_str}/snap1.json"),
+            format!("staging/snapshots/{repo1_str}/snap1.ndjson.gz"),
             format!("staging/indexes/{repo1_str}/idx1.ndjson"),
         ];
         for key in &seeded_keys {
@@ -730,7 +731,7 @@ fn delete_repo_checks_pds_http_status_deletes_registry_meta_before_objects_and_c
         let repo2_str = h.create_repo("del-pds-400", false, "dps-cr-2").await;
         let repo2 = RepoDid::new(&repo2_str).unwrap();
         objects.insert(
-            format!("staging/snapshots/{repo2_str}/snap2.json"),
+            format!("staging/snapshots/{repo2_str}/snap2.ndjson.gz"),
             b"x".as_slice(),
         );
         *checker.watched.lock().unwrap() = Some(repo2.clone());

@@ -30,8 +30,10 @@ use prusik_reads::{
 use prusik_social::{SubmitPatchInput, WriteRecordInput, is_versioned_social_collection};
 use prusik_types::{
     AccountDid, BlobCid, BranchName, RecordCid, RecordCollection, RecordRkey, RepoDid, Tid,
-    Visibility, WireError,
+    Visibility, WireError, lowercase_hex,
 };
+use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::KnotService;
 use crate::access::jwt::{self, AuthScheme};
@@ -42,7 +44,8 @@ use crate::domain::social::{self, RecordWriteOp};
 use crate::domain::{compute, handover, identity, repo, spaces, sync};
 use crate::http_types::{
     ComputeStreamSpec, ConditionalRangeSpec, CoreBody, CoreRequest, CoreResponse, CoreResult,
-    conditional_range_response, parse_json_body, parse_optional_json_body,
+    apply_link_token_security_headers, conditional_range_response, if_match_fails, parse_json_body,
+    parse_optional_json_body,
 };
 
 const RAW_BLOB_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
@@ -354,6 +357,61 @@ const fn git_read_cache_control(visibility: Visibility) -> &'static str {
     }
 }
 
+const fn git_json_cache_control(visibility: Visibility) -> &'static str {
+    match visibility {
+        Visibility::Public => "public, max-age=15, stale-while-revalidate=60",
+        Visibility::Private => "private, no-store",
+    }
+}
+
+fn git_json_read_response<T: Serialize>(
+    req: &CoreRequest,
+    visibility: Visibility,
+    value: &T,
+) -> CoreResult<CoreResponse> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|err| WireError::internal(format!("failed to serialize response JSON: {err}")))?;
+    let etag = format!("\"{}\"", lowercase_hex(&Sha256::digest(&bytes)));
+    let cache = git_json_cache_control(visibility);
+
+    if if_match_fails(&req.headers, &etag) {
+        return Ok(CoreResponse::empty(StatusCode::PRECONDITION_FAILED)
+            .with_header(header::ETAG, &etag)
+            .with_static_header(header::CACHE_CONTROL, cache));
+    }
+    if etag_matches(&req.headers, &etag) {
+        return Ok(CoreResponse::empty(StatusCode::NOT_MODIFIED)
+            .with_header(header::ETAG, &etag)
+            .with_static_header(header::CACHE_CONTROL, cache));
+    }
+
+    let content_len = bytes.len();
+    let mut resp = CoreResponse::bytes(StatusCode::OK, "application/json", bytes)
+        .with_header(header::ETAG, &etag)
+        .with_static_header(header::CACHE_CONTROL, cache);
+    resp.headers
+        .insert(header::CONTENT_LENGTH, HeaderValue::from(content_len));
+    Ok(resp)
+}
+
+fn strip_body_for_head(resp: &mut CoreResponse) {
+    match &resp.body {
+        CoreBody::Bytes(bytes) => {
+            if !resp.headers.contains_key(header::CONTENT_LENGTH)
+                && (!bytes.is_empty() || resp.status == StatusCode::OK)
+            {
+                resp.headers
+                    .insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+            }
+            resp.body = CoreBody::empty();
+        }
+        CoreBody::ObjectRange { .. } => {
+            resp.body = CoreBody::empty();
+        }
+        CoreBody::ComputeStream(_) => {}
+    }
+}
+
 /// Server-side pre-authentication hoisting for inbound XRPC endpoints.
 ///
 /// Endpoints with special validation/resolution order (the four custom-order
@@ -397,21 +455,31 @@ async fn pre_authenticate(
 }
 
 /// Top-level HTTP entrypoint for `/xrpc/*` routes (handling CORS preflight,
-/// `GET /xrpc/_health`, and all 56 canonical inbound XRPC endpoints).
+/// `GET`/`HEAD /xrpc/_health`, and all 56 canonical inbound XRPC endpoints).
 pub async fn handle_xrpc_http(svc: &KnotService, req: &CoreRequest, nsid: &str) -> CoreResponse {
     if req.method == Method::OPTIONS {
         return CoreResponse::cors_preflight();
     }
-    if req.method == Method::GET && nsid == "_health" {
-        return match identity::health(svc).await {
+    let mut resp = if (req.method == Method::GET || req.method == Method::HEAD) && nsid == "_health"
+    {
+        match identity::health(svc).await {
             Ok(out) => CoreResponse::ok_json(&out),
             Err(msg) => CoreResponse::text(StatusCode::SERVICE_UNAVAILABLE, msg),
-        };
+        }
+    } else {
+        dispatch_xrpc(svc, req, nsid)
+            .await
+            .unwrap_or_else(|err| CoreResponse::wire_error(&err))
+    };
+
+    if req.has_query_param("token") {
+        resp = apply_link_token_security_headers(resp);
+    }
+    if req.method == Method::HEAD {
+        strip_body_for_head(&mut resp);
     }
 
-    dispatch_xrpc(svc, req, nsid)
-        .await
-        .unwrap_or_else(|err| CoreResponse::wire_error(&err))
+    resp
 }
 
 async fn dispatch_xrpc(
@@ -425,7 +493,7 @@ async fn dispatch_xrpc(
 
     let (pre_auth, mut verified_link) = pre_authenticate(svc, req, spec).await?;
 
-    let resp = if spec.nsid.starts_with("com.atproto.sync.") {
+    let mut resp = if spec.nsid.starts_with("com.atproto.sync.") {
         dispatch_atproto_sync(svc, req, spec, pre_auth, &mut verified_link).await?
     } else if spec.nsid.starts_with("com.atproto.repo.") {
         dispatch_atproto_repo(svc, req, spec, pre_auth, &mut verified_link).await?
@@ -439,7 +507,12 @@ async fn dispatch_xrpc(
         dispatch_tangled_misc(svc, req, spec, pre_auth, &mut verified_link).await?
     };
 
-    Ok(resp.with_verified_link(verified_link.as_ref()))
+    resp = resp.with_verified_link(verified_link.as_ref());
+    if req.method == Method::HEAD {
+        strip_body_for_head(&mut resp);
+    }
+
+    Ok(resp)
 }
 
 // 1. com.atproto.sync.* (8 endpoints).
@@ -539,20 +612,39 @@ async fn dispatch_atproto_sync(
             let (repo, _) = pre_auth.into_repo_read(spec.nsid)?;
             let q: SyncGetBlobQuery = req.parse_query()?;
             let blob = sync::resolve_blob_download(svc, &repo, &q.cid).await?;
-            let cache_control = match blob.visibility {
-                Visibility::Public => "public, max-age=31536000, immutable",
-                Visibility::Private => "private, no-store",
-            };
-            let mut resp =
-                CoreResponse::object_range(StatusCode::OK, &blob.mime_type, blob.key, None, None)
-                    .with_static_header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-                    .with_static_header(
-                        header::CONTENT_SECURITY_POLICY,
-                        prusik_social::blobs::BLOB_CSP,
-                    )
-                    .with_static_header(header::CACHE_CONTROL, cache_control);
-            resp.headers
-                .insert(header::CONTENT_LENGTH, HeaderValue::from(blob.size));
+            let cache_control = git_read_cache_control(blob.visibility);
+            let key = blob.key;
+            let resp = conditional_range_response(
+                req,
+                ConditionalRangeSpec {
+                    content_type: blob.mime_type,
+                    etag: &blob.etag,
+                    cache_control,
+                    total_size: blob.size,
+                    last_modified_secs: None,
+                    emit_last_modified: false,
+                    content_disposition: None,
+                    link: None,
+                    is_head: req.method == Method::HEAD,
+                },
+                |range| match range {
+                    Some(r) => CoreBody::ObjectRange {
+                        key,
+                        offset: Some(r.start),
+                        length: Some(r.end - r.start),
+                    },
+                    None => CoreBody::ObjectRange {
+                        key,
+                        offset: None,
+                        length: None,
+                    },
+                },
+            )
+            .with_static_header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+            .with_static_header(
+                header::CONTENT_SECURITY_POLICY,
+                prusik_social::blobs::BLOB_CSP,
+            );
 
             Ok(resp)
         }
@@ -684,7 +776,7 @@ async fn dispatch_tangled_git_reads(
                     path: q.path,
                 })
                 .await?;
-            Ok(CoreResponse::ok_json(&out))
+            git_json_read_response(req, repo.visibility, &out)
         }
         GitListCommits::NSID => {
             let q: GitListCommitsQuery = req.parse_query()?;
@@ -696,7 +788,7 @@ async fn dispatch_tangled_git_reads(
                     cursor: q.cursor,
                 })
                 .await?;
-            Ok(CoreResponse::ok_json(&out))
+            git_json_read_response(req, repo.visibility, &out)
         }
         GitListBranches::NSID => {
             let q: GitListBranchesQuery = req.parse_query()?;
@@ -706,12 +798,12 @@ async fn dispatch_tangled_git_reads(
                     cursor: q.cursor,
                 })
                 .await?;
-            Ok(CoreResponse::ok_json(&out))
+            git_json_read_response(req, repo.visibility, &out)
         }
         GitGetBranch::NSID => {
             let q: GitGetBranchQuery = req.parse_query()?;
             let out = engine.get_branch(GetBranchParams { name: q.name }).await?;
-            Ok(CoreResponse::ok_json(&out))
+            git_json_read_response(req, repo.visibility, &out)
         }
         GitListTags::NSID => {
             let q: GitListTagsQuery = req.parse_query()?;
@@ -721,12 +813,12 @@ async fn dispatch_tangled_git_reads(
                     cursor: q.cursor,
                 })
                 .await?;
-            Ok(CoreResponse::ok_json(&out))
+            git_json_read_response(req, repo.visibility, &out)
         }
         GitGetTag::NSID => {
             let q: GitGetTagQuery = req.parse_query()?;
             let out = engine.get_tag(GetTagParams { tag: q.tag }).await?;
-            Ok(CoreResponse::ok_json(&out))
+            git_json_read_response(req, repo.visibility, &out)
         }
         GitGetBlob::NSID => {
             let q: GitGetBlobQuery = req.parse_query()?;
@@ -737,18 +829,26 @@ async fn dispatch_tangled_git_reads(
                 })
                 .await?;
             let cache = git_read_cache_control(repo.visibility);
+            if if_match_fails(&req.headers, &blob.etag) {
+                return Ok(CoreResponse::empty(StatusCode::PRECONDITION_FAILED)
+                    .with_header(header::ETAG, &blob.etag)
+                    .with_static_header(header::CACHE_CONTROL, cache));
+            }
             if etag_matches(&req.headers, &blob.etag) {
                 return Ok(CoreResponse::empty(StatusCode::NOT_MODIFIED)
                     .with_header(header::ETAG, &blob.etag)
                     .with_static_header(header::CACHE_CONTROL, cache));
             }
-            Ok(
+            let content_len = blob.bytes.len();
+            let mut resp =
                 CoreResponse::bytes(StatusCode::OK, "application/octet-stream", blob.bytes)
                     .with_header(header::ETAG, &blob.etag)
                     .with_static_header(header::CACHE_CONTROL, cache)
                     .with_static_header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-                    .with_static_header(header::CONTENT_SECURITY_POLICY, RAW_BLOB_CSP),
-            )
+                    .with_static_header(header::CONTENT_SECURITY_POLICY, RAW_BLOB_CSP);
+            resp.headers
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(content_len));
+            Ok(resp)
         }
         GitGetEntry::NSID => {
             let q: GitGetEntryQuery = req.parse_query()?;
@@ -758,7 +858,7 @@ async fn dispatch_tangled_git_reads(
                     path: q.path,
                 })
                 .await?;
-            Ok(CoreResponse::ok_json(&out))
+            git_json_read_response(req, repo.visibility, &out)
         }
         GitGetBlame::NSID => {
             let q: GitGetBlameQuery = req.parse_query()?;
@@ -768,7 +868,7 @@ async fn dispatch_tangled_git_reads(
                     path: q.path,
                 })
                 .await?;
-            Ok(CoreResponse::ok_json(&out))
+            git_json_read_response(req, repo.visibility, &out)
         }
         GitGetDiff::NSID => {
             let q: GitGetDiffQuery = req.parse_query()?;
@@ -779,7 +879,7 @@ async fn dispatch_tangled_git_reads(
                     paths: q.paths,
                 })
                 .await?;
-            Ok(CoreResponse::ok_json(&out))
+            git_json_read_response(req, repo.visibility, &out)
         }
         GitGetArchive::NSID => handle_git_get_archive(svc, req, &repo, &engine).await,
         GitListLanguages::NSID => {
@@ -787,7 +887,7 @@ async fn dispatch_tangled_git_reads(
             let out = engine
                 .list_languages(ListLanguagesParams { refspec: q.refspec })
                 .await?;
-            Ok(CoreResponse::ok_json(&out))
+            git_json_read_response(req, repo.visibility, &out)
         }
         GitListRefs::NSID => {
             let q: GitListRefsQuery = req.parse_query()?;
@@ -797,7 +897,7 @@ async fn dispatch_tangled_git_reads(
                     cursor: q.cursor,
                 })
                 .await?;
-            Ok(CoreResponse::ok_json(&out))
+            git_json_read_response(req, repo.visibility, &out)
         }
         other => Err(unknown_xrpc_method(req, other)),
     }
@@ -840,7 +940,7 @@ pub fn format_xrpc_archive_response(
             emit_last_modified: true,
             content_disposition: Some(&archive.content_disposition),
             link: Some(&link),
-            is_head: false,
+            is_head: req.method == Method::HEAD,
         },
         |range| match range {
             Some(r) => CoreBody::Bytes(bytes.slice(r.start as usize..r.end as usize)),
@@ -1185,5 +1285,69 @@ async fn dispatch_tangled_misc(
             Ok(CoreResponse::ok_json(&out).with_static_header(header::CACHE_CONTROL, "no-store"))
         }
         other => Err(unknown_xrpc_method(req, other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_json_read_response_sets_etag_cache_control_and_handles_304_and_412() {
+        let payload = serde_json::json!({ "entries": ["a", "b"] });
+
+        let pub_req = CoreRequest::get("/xrpc/org.tangled.git.getTree");
+        let pub_resp = git_json_read_response(&pub_req, Visibility::Public, &payload).unwrap();
+        assert_eq!(pub_resp.status, StatusCode::OK);
+        assert_eq!(
+            pub_resp.header_str(&header::CACHE_CONTROL),
+            Some("public, max-age=15, stale-while-revalidate=60")
+        );
+        let etag = pub_resp
+            .header_str(&header::ETAG)
+            .expect("missing ETag")
+            .to_owned();
+        assert!(etag.starts_with('"') && etag.ends_with('"'));
+        let expected_len = pub_resp.body.as_bytes().unwrap().len().to_string();
+        assert_eq!(
+            pub_resp.header_str(&header::CONTENT_LENGTH),
+            Some(expected_len.as_str())
+        );
+
+        let priv_resp = git_json_read_response(&pub_req, Visibility::Private, &payload).unwrap();
+        assert_eq!(priv_resp.status, StatusCode::OK);
+        assert_eq!(
+            priv_resp.header_str(&header::CACHE_CONTROL),
+            Some("private, no-store")
+        );
+        assert_eq!(priv_resp.header_str(&header::ETAG), Some(etag.as_str()));
+
+        // Matching If-None-Match -> 304 preserving Cache-Control.
+        let inm_req = CoreRequest::get("/xrpc/org.tangled.git.getTree")
+            .with_header(header::IF_NONE_MATCH, &etag);
+        let not_mod = git_json_read_response(&inm_req, Visibility::Private, &payload).unwrap();
+        assert_eq!(not_mod.status, StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            not_mod.header_str(&header::CACHE_CONTROL),
+            Some("private, no-store")
+        );
+        assert!(not_mod.body.as_bytes().unwrap().is_empty());
+
+        // Mismatched or weak If-Match -> 412 Precondition Failed even if
+        // If-None-Match also matches.
+        let weak_etag = format!("W/{etag}");
+        for bad_im in ["\"deadbeef\"", weak_etag.as_str()] {
+            let im_req = CoreRequest::get("/xrpc/org.tangled.git.getTree")
+                .with_header(header::IF_MATCH, bad_im)
+                .with_header(header::IF_NONE_MATCH, &etag);
+            let precond = git_json_read_response(&im_req, Visibility::Private, &payload).unwrap();
+            assert_eq!(precond.status, StatusCode::PRECONDITION_FAILED);
+            assert_eq!(
+                precond.header_str(&header::CACHE_CONTROL),
+                Some("private, no-store")
+            );
+            assert_eq!(precond.header_str(&header::ETAG), Some(etag.as_str()));
+            assert!(precond.body.as_bytes().unwrap().is_empty());
+        }
     }
 }

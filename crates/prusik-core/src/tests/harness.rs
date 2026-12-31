@@ -264,6 +264,10 @@ impl GitMetaReader for FaultMetaStore {
     ) -> Result<CommitGraphPage, PortError> {
         self.inner.query_commits(repo, query).await
     }
+
+    async fn count_reachable_commits(&self, repo: &RepoDid, tip: Oid) -> Result<u64, PortError> {
+        self.inner.count_reachable_commits(repo, tip).await
+    }
 }
 
 #[portable_async_trait]

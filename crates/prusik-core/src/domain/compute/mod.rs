@@ -25,8 +25,9 @@ use prusik_ports::{
     Clock, CommitGraphPage, CommitGraphQuery, CommitRow, CompactionIndex, CompactionRequest,
     CompactionSummary, CompactionSwapTx, Entropy, GitMetaReader, HttpClient, ObjectStore,
     PackLocation, PackMeta, PackState, PortError, PutOptions, RefSnapshot, RefUpdate,
-    RejectedRefCommand, RemoteSyncAuth, RepoGitSnapshot, RepoMetaStore, paginate_commits,
-    portable_async_trait, walk_commit_graph_from_tip,
+    RejectedRefCommand, RemoteSyncAuth, RepoGitSnapshot, RepoMetaStore,
+    decode_git_snapshot_ndjson_gz, paginate_commits, portable_async_trait, staged_snapshot_key,
+    walk_commit_graph_from_tip,
 };
 use prusik_types::{
     BranchName, ObjectFormat, Oid, PackLimits, RefName, RefTransition, RepoDid, Tid, UnixSeconds,
@@ -222,6 +223,32 @@ impl GitMetaReader for SnapshotGitMetaReader {
             )
         }
     }
+
+    async fn count_reachable_commits(&self, repo: &RepoDid, tip: Oid) -> Result<u64, PortError> {
+        if repo != &self.repo_did {
+            return Err(PortError::NotFound(repo.as_str().to_owned()));
+        }
+        if !self.commits.contains_key(&tip) {
+            return Ok(0);
+        }
+        let mut seen: HashSet<Oid> = HashSet::new();
+        let mut queue: VecDeque<Oid> = VecDeque::new();
+        seen.insert(tip);
+        queue.push_back(tip);
+        let mut count = 0u64;
+        while let Some(oid) = queue.pop_front() {
+            let Some(row) = self.commits.get(&oid) else {
+                continue;
+            };
+            count += 1;
+            for &parent in &row.parents {
+                if seen.insert(parent) {
+                    queue.push_back(parent);
+                }
+            }
+        }
+        Ok(count)
+    }
 }
 
 // Compaction commit rollback helper.
@@ -304,10 +331,8 @@ pub async fn load_snapshot_reader(
     let bytes = ctx.objects.get(snapshot_key).await?.ok_or_else(|| {
         WireError::not_found(format!("git snapshot object {snapshot_key:?} not found"))
     })?;
-    let snapshot: RepoGitSnapshot = serde_json::from_slice(&bytes).map_err(|e| {
-        WireError::invalid_request(format!(
-            "invalid git snapshot JSON at {snapshot_key:?}: {e}"
-        ))
+    let snapshot = decode_git_snapshot_ndjson_gz(&bytes).map_err(|e| {
+        WireError::invalid_request(format!("invalid git snapshot at {snapshot_key:?}: {e}"))
     })?;
     if let Some(expected) = expected_format
         && snapshot.object_format != expected
@@ -480,9 +505,9 @@ pub(crate) async fn fetch_remote_pack_and_refs(
 // Service snapshot staging, local budget check & compaction orchestration.
 
 /// Stages a consistent point-in-time [`RepoGitSnapshot`] of `repo` into
-/// [`ObjectStore`] at `staging/snapshots/<repo>/<tid>.json`.
+/// [`ObjectStore`] at `staging/snapshots/<repo>/<tid>.ndjson.gz`.
 pub(crate) async fn stage_git_snapshot(svc: &KnotService, repo: &RepoDid) -> CoreResult<String> {
-    let snapshot_key = format!("staging/snapshots/{repo}/{}.json", svc.next_tid());
+    let snapshot_key = staged_snapshot_key(repo, &svc.next_tid());
     svc.meta.stage_git_snapshot(repo, &snapshot_key).await?;
     Ok(snapshot_key)
 }

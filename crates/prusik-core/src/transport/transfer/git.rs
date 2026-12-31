@@ -81,7 +81,7 @@ struct PreparedPush {
 /// Authenticates a streaming `POST /{repo}/git-receive-pack` request, verifies
 /// push permission, exports a consistent [`prusik_ports::RepoGitSnapshot`], and
 /// stages it to [`prusik_ports::ObjectStore`] at
-/// `staging/snapshots/<repo_did>/<tid>.json`.
+/// `staging/snapshots/<repo_did>/<tid>.ndjson.gz`.
 ///
 /// Returns `Err(CoreResponse)` immediately on 401/403/404/405/400 without
 /// waking compute or writing anything to object storage.
@@ -749,19 +749,19 @@ pub(super) async fn handle_git_receive_pack(
         Err(resp) => return resp,
     };
 
-    if !parsed.pack.is_empty()
-        && let Err(err) = svc
-            .enforce_storage_quota(&target.repo, parsed.pack.len() as u64)
-            .await
+    let pack_len = parsed.pack.len() as u64;
+    if pack_len > 0
+        && let Err(err) = svc.enforce_storage_quota(&target.repo, pack_len).await
     {
         return CoreResponse::wire_error(&err);
     }
 
-    let source = if !parsed.pack.is_empty() {
+    let source = if pack_len > 0 {
+        let pack_bytes = body.slice_ref(parsed.pack);
         let pack_id = svc.next_tid().to_string();
         let reader = svc.pack_reader(&target.repo);
         match ingest_pack(
-            parsed.pack,
+            pack_bytes,
             &pack_id,
             target.repo.object_format,
             svc.config.pack_limits,
@@ -772,7 +772,7 @@ pub(super) async fn handle_git_receive_pack(
         {
             Ok(ingested) => {
                 let byte_size = ingested.pack_bytes.len() as u64;
-                if byte_size > parsed.pack.len() as u64
+                if byte_size > pack_len
                     && let Err(err) = svc.enforce_storage_quota(&target.repo, byte_size).await
                 {
                     return CoreResponse::wire_error(&err);

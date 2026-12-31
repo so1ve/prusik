@@ -420,8 +420,14 @@ fn pds_reads_writes_invalid_swap_blobs_and_private_write_isolation() {
         assert_eq!(got_blob.header_str(&header::CONTENT_LENGTH), Some("16"));
         assert_eq!(
             got_blob.header_str(&header::CONTENT_TYPE),
-            Some("text/plain")
+            Some("application/octet-stream")
         );
+        assert_eq!(
+            got_blob.header_str(&header::CACHE_CONTROL),
+            Some("no-cache")
+        );
+        assert_eq!(got_blob.header_str(&header::ACCEPT_RANGES), Some("bytes"));
+        assert!(got_blob.header_str(&header::ETAG).is_some());
         assert_eq!(
             h.resolve_body(&got_blob.body).await.as_ref(),
             b"plain blob bytes"

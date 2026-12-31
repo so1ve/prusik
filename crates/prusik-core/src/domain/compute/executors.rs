@@ -277,12 +277,12 @@ pub async fn execute_receive_pack(
     repo_did: RepoDid,
     object_format: ObjectFormat,
     snapshot_key: &str,
-    body: &[u8],
+    body: Bytes,
 ) -> CoreResult<OffloadedReceivePackResult> {
     let meta: Arc<dyn GitMetaReader> =
         load_snapshot_reader(ctx, &repo_did, snapshot_key, Some(object_format)).await?;
 
-    let parsed = parse_receive_pack_request(body, object_format)?;
+    let parsed = parse_receive_pack_request(&body, object_format)?;
     let classified = classify_receive_commands(&parsed.commands);
 
     let caps = parsed.caps;
@@ -302,6 +302,7 @@ pub async fn execute_receive_pack(
         });
     }
 
+    let pack_bytes = body.slice_ref(parsed.pack);
     let pack_id = ctx.next_pack_id();
     let reader = PackObjectReader::new(
         repo_did.clone(),
@@ -312,7 +313,7 @@ pub async fn execute_receive_pack(
     );
 
     let ingested = match ingest_pack(
-        parsed.pack,
+        pack_bytes,
         &pack_id,
         object_format,
         ctx.pack_limits,
@@ -507,7 +508,7 @@ pub async fn execute_remote_sync(
 
     let pack_id = ctx.next_pack_id();
     let ingested = ingest_pack(
-        &pack_bytes,
+        pack_bytes,
         &pack_id,
         fetched.object_format,
         ctx.pack_limits,
@@ -619,7 +620,7 @@ pub async fn execute_local_fork(
 
     let pack_id = ctx.next_pack_id();
     let ingested = ingest_pack(
-        &built.pack_bytes,
+        built.pack_bytes,
         &pack_id,
         req.object_format,
         ctx.pack_limits,
@@ -702,14 +703,16 @@ pub async fn execute_archive(
         Some(req.object_format),
     )
     .await?;
-    #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
-    let reader: Arc<dyn GitObjectReader> = Arc::new(PackObjectReader::new(
+    let pack_reader = PackObjectReader::new(
         req.repo_did.clone(),
         req.object_format,
         Arc::clone(&meta),
         Arc::clone(&ctx.objects),
         ctx.pack_limits,
-    ));
+    );
+    pack_reader.prefer_whole_pack_cache();
+    #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
+    let reader: Arc<dyn GitObjectReader> = Arc::new(pack_reader);
     let engine = GitReadEngine::new(req.repo_did.clone(), reader, meta)
         .with_clock(Arc::clone(&ctx.clock))
         .with_budgets(ReadBudgets::native_default());

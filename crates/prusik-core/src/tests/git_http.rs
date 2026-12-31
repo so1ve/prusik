@@ -17,8 +17,8 @@ use prusik_ports::{
     OffloadedCompactionResult, OffloadedReceivePackResult, PackIndex, PackLocation, PackMeta,
     PackState, PortError, PreparedPackSummary, PresignMethod, PresignRequest, PresignedUrl,
     PushCommitTx, PushPack, PutOptions, ReceivePackCaps, RegistryStore, RejectedRefCommand,
-    RemoteSyncRequest, RemoteSyncSummary, RepoGitSnapshot, RepoMetaStore, ReportStatusMode,
-    portable_async_trait,
+    RemoteSyncRequest, RemoteSyncSummary, RepoMetaStore, ReportStatusMode,
+    decode_git_snapshot_ndjson_gz, portable_async_trait,
 };
 use prusik_protocol::lfs::{self, LfsSweepOutcome};
 use prusik_types::{
@@ -1575,7 +1575,7 @@ fn inline_lsm_compaction_schedules_and_preserves_keep_refs() {
         );
 
         let keep_ingested = prusik_git::ingest_pack(
-            &pack_keep,
+            pack_keep.clone(),
             "keep-l0",
             ObjectFormat::Sha1,
             h.service.config.pack_limits,
@@ -1775,13 +1775,14 @@ fn streaming_receive_pack_enforces_auth_reserved_refs_cas_and_atomic_rollback() 
         .await
         .unwrap();
         assert_eq!(plan.repo_did, off_did);
-        let staged_json = h_off
+        assert!(plan.snapshot_key.ends_with(".ndjson.gz"));
+        let staged_bytes = h_off
             .objects
             .get(&plan.snapshot_key)
             .await
             .unwrap()
             .unwrap();
-        let staged_snap: RepoGitSnapshot = serde_json::from_slice(&staged_json).unwrap();
+        let staged_snap = decode_git_snapshot_ndjson_gz(&staged_bytes).unwrap();
         assert_eq!(
             staged_snap
                 .refs
@@ -2091,7 +2092,7 @@ fn stateless_compute_compact_reads_snapshot_and_returns_plan() {
             CompactionRequest {
                 repo_did: repo_did.clone(),
                 object_format: ObjectFormat::Sha1,
-                snapshot_key: "staging/snapshots/missing.json".into(),
+                snapshot_key: "staging/snapshots/missing.ndjson.gz".into(),
             },
         )
         .await
@@ -2103,6 +2104,7 @@ fn stateless_compute_compact_reads_snapshot_and_returns_plan() {
         let snap_key = compute::stage_git_snapshot(&h.service, &repo_did)
             .await
             .unwrap();
+        assert!(snap_key.ends_with(".ndjson.gz"));
         let res = compute::execute_compact(
             &stateless_ctx,
             CompactionRequest {
@@ -2119,13 +2121,29 @@ fn stateless_compute_compact_reads_snapshot_and_returns_plan() {
             .expect("stateless execute_compact must return CompactionPlan");
         assert_eq!(plan.retire_pack_ids.len(), 2);
 
-        // Verify SnapshotGitMetaReader returns Err(NotFound) on repo mismatch.
+        // Verify SnapshotGitMetaReader count_reachable_commits and NotFound on
+        // repo mismatch.
         let snap_bytes = h.objects.get(&snap_key).await.unwrap().unwrap();
-        let snapshot: RepoGitSnapshot = serde_json::from_slice(&snap_bytes).unwrap();
+        let snapshot = decode_git_snapshot_ndjson_gz(&snap_bytes).unwrap();
         let reader = compute::SnapshotGitMetaReader::new(repo_did.clone(), snapshot);
+        assert_eq!(
+            reader.count_reachable_commits(&repo_did, c1).await.unwrap(),
+            1
+        );
+        assert_eq!(
+            reader
+                .count_reachable_commits(&repo_did, Oid::null(ObjectFormat::Sha1))
+                .await
+                .unwrap(),
+            0
+        );
         let other = RepoDid::new("did:plc:otherrepo000000000000000").unwrap();
         assert!(matches!(
             reader.get_commit(&other, c1).await,
+            Err(PortError::NotFound(_))
+        ));
+        assert!(matches!(
+            reader.count_reachable_commits(&other, c1).await,
             Err(PortError::NotFound(_))
         ));
     });
@@ -3006,7 +3024,7 @@ fn git_lfs_orphan_gc_sweeps_unverified_and_unreferenced_objects() {
         let (keep_commit, keep_pack) =
             make_single_file_commit("keep.bin", keep_pointer.as_bytes(), "keep lfs");
         let keep_ingested = prusik_git::ingest_pack(
-            &keep_pack,
+            keep_pack.clone(),
             "keep-lfs-l0",
             ObjectFormat::Sha1,
             h.service.config.pack_limits,
@@ -3902,7 +3920,7 @@ fn large_repo_upload_pack_and_archive_return_compute_stream_and_execute_stateles
         // Seed pack directly via `meta.commit_push` so it has real objects for
         // stateless `execute_upload_pack` / `execute_archive`.
         let ingested = prusik_git::ingest_pack(
-            &pack,
+            pack.clone(),
             "big-p1",
             ObjectFormat::Sha1,
             h_big.service.config.pack_limits,
