@@ -546,7 +546,7 @@ pub async fn resolve_social_standing(
     if svc.is_admin(actor) {
         standing.blocked = false;
         if matches!(standing.role, RepoRole::Stranger | RepoRole::Member) {
-            standing.role = RepoRole::KnotAdmin { is_member: true };
+            standing.role = RepoRole::KnotAdmin;
         }
     } else {
         if svc.registry.is_blocked(actor).await? {

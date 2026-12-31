@@ -10,9 +10,9 @@ use prusik_git::{
     RemoteDiscovery, build_pack, discover_remote_refs, ingest_pack, pack_object_key,
 };
 use prusik_ports::{
-    CommitRow, HostedRepo, ImportState, LocalForkRequest, PackLocation, PackMeta, PackState,
-    PutOptions, RefSnapshot, RefUpdate, RemoteSyncAuth, RemoteSyncRequest, RemoteSyncSummary,
-    RepoPatch,
+    HostedRepo, ImportState, LocalForkRequest, PackIndex, PackMeta, PackState, PreparedPackSummary,
+    PushPack, PutOptions, RefSnapshot, RefUpdate, RemoteSyncAuth, RemoteSyncRequest,
+    RemoteSyncSummary, RepoPatch,
 };
 use prusik_social::ManifestSource;
 use prusik_types::{
@@ -400,7 +400,6 @@ async fn set_import_state(
         .put_import_state(
             repo,
             ImportState {
-                repo: repo.clone(),
                 source_url: source_url.to_owned(),
                 status,
                 message,
@@ -469,26 +468,22 @@ async fn copy_local_repo_data(
     .await
 }
 
-struct ImportedPack {
-    meta: PackMeta,
-    objects: Vec<PackLocation>,
-    commits: Vec<CommitRow>,
-    index_key: Option<String>,
-}
-
 async fn apply_offloaded_sync_summary(
     svc: &KnotService,
     dest: &HostedRepo,
     summary: RemoteSyncSummary,
 ) -> CoreResult<()> {
-    let remote_pack_key = summary.pack.as_ref().and_then(|p| {
-        let canonical = pack_object_key(&dest.did, &p.pack_id);
-        p.pack_key
-            .as_deref()
-            .filter(|k| *k == canonical)
-            .map(|_| canonical)
-    });
-    let index_key = summary.pack.as_ref().and_then(|p| p.index_key.clone());
+    let remote_pack_key = summary
+        .pack
+        .as_ref()
+        .map(|p| pack_object_key(&dest.did, &p.pack_id));
+    let index_key = match &summary.pack {
+        Some(PreparedPackSummary {
+            index: PackIndex::Staged { index_key },
+            ..
+        }) => Some(index_key.clone()),
+        _ => None,
+    };
 
     let res = async {
         if summary.object_format != dest.object_format {
@@ -505,11 +500,9 @@ async fn apply_offloaded_sync_summary(
             .into_iter()
             .filter(|(name, _)| name.is_head() || name.is_tag())
             .collect();
-        let imported_pack = summary.pack.map(|p| ImportedPack {
+        let imported_pack = summary.pack.map(|p| PushPack {
             meta: active_pack_meta(svc, p.pack_id, p.byte_size, p.object_count, None),
-            objects: p.objects,
-            commits: p.commits,
-            index_key: p.index_key,
+            index: p.index,
         });
         commit_imported_state(
             svc,
@@ -549,11 +542,6 @@ async fn fetch_and_apply_remote(
             source_url: clean_url.as_str().to_owned(),
             object_format: Some(dest.object_format),
             auth: auth.clone(),
-            ref_prefixes: vec![
-                "HEAD".to_owned(),
-                "refs/heads/".to_owned(),
-                "refs/tags/".to_owned(),
-            ],
         };
         let summary = offload.run_remote_sync(req).await?;
         return apply_offloaded_sync_summary(svc, dest, summary).await;
@@ -565,8 +553,6 @@ async fn fetch_and_apply_remote(
         auth,
         RemoteFetchOptions {
             expected_format: Some(dest.object_format),
-            ref_prefixes: &[],
-            public_heads_and_tags_only: true,
             limits: &svc.config.pack_limits,
             prefetched,
         },
@@ -574,13 +560,8 @@ async fn fetch_and_apply_remote(
     .await?;
 
     let Some(pack_bytes) = fetched.pack_bytes else {
-        if let Some(branch) = fetched.default_branch {
-            let patch = RepoPatch {
-                default_branch: Some(branch),
-                ..RepoPatch::default()
-            };
-            svc.meta.update_repo(&dest.did, patch.clone()).await?;
-            svc.registry.update_repo(&dest.did, patch).await?;
+        if fetched.default_branch.is_some() || !fetched.refs.is_empty() {
+            commit_imported_state(svc, dest, None, fetched.refs, fetched.default_branch).await?;
         }
         return Ok(());
     };
@@ -640,11 +621,12 @@ async fn install_imported_pack_and_refs(
     let res = commit_imported_state(
         svc,
         dest,
-        Some(ImportedPack {
+        Some(PushPack {
             meta: pack_meta,
-            objects: ingested.objects,
-            commits: ingested.commits,
-            index_key: None,
+            index: PackIndex::Inline {
+                objects: ingested.objects,
+                commits: ingested.commits,
+            },
         }),
         public_refs,
         default_branch,
@@ -662,7 +644,7 @@ async fn install_imported_pack_and_refs(
 async fn commit_imported_state(
     svc: &KnotService,
     dest: &HostedRepo,
-    imported_pack: Option<ImportedPack>,
+    imported_pack: Option<PushPack>,
     public_refs: BTreeMap<RefName, Oid>,
     default_branch: Option<BranchName>,
 ) -> CoreResult<()> {
@@ -697,11 +679,6 @@ async fn commit_imported_state(
         refs: next_refs,
     };
 
-    let (pack, objects, commits, index_key) = match imported_pack {
-        Some(p) => (Some(p.meta), p.objects, p.commits, p.index_key),
-        None => (None, Vec::new(), Vec::new(), None),
-    };
-
     spaces::commit_refs_push_and_notify(
         svc,
         &dest.did,
@@ -710,10 +687,7 @@ async fn commit_imported_state(
             next_refs: snapshot,
             ref_updates,
             new_default_branch: default_branch.clone(),
-            pack,
-            objects,
-            commits,
-            index_key,
+            pack: imported_pack,
         },
     )
     .await?;

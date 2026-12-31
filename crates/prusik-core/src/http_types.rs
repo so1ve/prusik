@@ -6,11 +6,12 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use prusik_ports::ArchiveComputeRequest;
 use prusik_protocol::http_preconditions::{
     RangeError, etag_matches, if_range_allows, parse_single_byte_range,
 };
 use prusik_protocol::lfs::{BATCH_MEDIA_TYPE, LfsError, LfsErrorBody};
-use prusik_types::{ObjectFormat, RepoDid, Visibility, WireError};
+use prusik_types::{ObjectFormat, RepoDid, WireError};
 use serde::{Deserialize, Serialize};
 
 use crate::access::links::VerifiedLink;
@@ -139,39 +140,14 @@ pub enum ComputeStreamSpec {
         snapshot_key: String,
         request_body_b64: String,
     },
-    Archive {
-        repo_did: RepoDid,
-        object_format: ObjectFormat,
-        snapshot_key: String,
-        refspec: String,
-        prefix: String,
-        format: String,
-        git_wire: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        visibility: Option<Visibility>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        service_url: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        if_none_match: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        if_range: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        range: Option<String>,
-    },
+    Archive(ArchiveComputeRequest),
 }
 
 impl ComputeStreamSpec {
     pub fn snapshot_key(&self) -> &str {
         match self {
-            Self::UploadPack { snapshot_key, .. } | Self::Archive { snapshot_key, .. } => {
-                snapshot_key
-            }
-        }
-    }
-
-    pub fn repo_did(&self) -> &RepoDid {
-        match self {
-            Self::UploadPack { repo_did, .. } | Self::Archive { repo_did, .. } => repo_did,
+            Self::UploadPack { snapshot_key, .. } => snapshot_key,
+            Self::Archive(req) => &req.snapshot_key,
         }
     }
 }

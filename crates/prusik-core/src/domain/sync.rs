@@ -8,9 +8,7 @@ use bytes::Bytes;
 use cid::Cid;
 use http::StatusCode;
 use prusik_atproto::did_document;
-use prusik_atrepo::{
-    build as build_mst, car, decode as decode_cbor, export_repo_car as build_repo_car, ipld_to_json,
-};
+use prusik_atrepo::{build as build_mst, car, decode as decode_cbor, ipld_to_json};
 use prusik_ports::{HostedRepo, ListRecordsQuery, PortError};
 use prusik_protocol::xrpc::types::GetRecordOut;
 use prusik_social::blob_object_key;
@@ -140,23 +138,10 @@ async fn export_car(
     repo: &RepoDid,
     path_filter: Option<&str>,
 ) -> CoreResult<Bytes> {
-    if let Some(exported) = svc.meta.export_car(repo, path_filter).await? {
-        return Ok(exported);
-    }
-    let head = svc
-        .meta
-        .head(repo)
+    svc.meta
+        .export_car(repo, path_filter)
         .await?
-        .ok_or_else(atproto_repo_not_found)?;
-    let records = svc.meta.all_records(repo).await?;
-    let bytes = build_repo_car(
-        head.head.cid.cid(),
-        head.commit_bytes.as_ref(),
-        &records,
-        path_filter,
-    )?;
-
-    Ok(Bytes::from(bytes))
+        .ok_or_else(atproto_repo_not_found)
 }
 
 /// Lists active public repositories with their latest ATProto commit head

@@ -14,36 +14,41 @@ mod staged_index;
 use bytes::Bytes;
 use futures::executor::block_on;
 use http::{Method, StatusCode, header};
-use prusik_ports::{ObjectStore, PutOptions, RegistryStore};
+use prusik_ports::{
+    ArchiveComputeRequest, ArchiveWireMode, ObjectStore, PutOptions, RegistryStore,
+};
 use prusik_protocol::xrpc::{INBOUND_ENDPOINTS, XrpcMethod};
 use prusik_reads::ReadBudgets;
-use prusik_types::{BlobCid, ObjectFormat, PackLimits, RepoDid};
+use prusik_types::{BlobCid, ObjectFormat, PackLimits, RepoDid, Visibility};
 use serde_json::json;
 use url::Url;
 
 use crate::domain::identity::KNOT_VERSION;
 use crate::tests::harness::{Harness, body_bytes, json_body};
 use crate::transport::is_large_body_route;
-use crate::{CoreBody, CoreRequest, CoreResponse, KnotConfig, KnotSettings, RuntimeProfile};
+use crate::{
+    ComputeStreamSpec, CoreBody, CoreRequest, CoreResponse, KnotConfig, KnotSettings,
+    RuntimeProfile,
+};
 
 #[test]
 fn knot_settings_defaults_runtime_profiles_secrets_and_partial_compaction_policy() {
     let default_settings = KnotSettings::default();
     assert_eq!(default_settings.default_object_format, ObjectFormat::Sha1);
-    assert_eq!(default_settings.runtime_profile, RuntimeProfile::Native);
+    assert_eq!(default_settings.pack_limits, PackLimits::native_default());
+    assert_eq!(default_settings.read_budgets, ReadBudgets::native_default());
 
     let cfg = KnotConfig::new(
         "knot.example.com",
         Url::parse("https://knot.example.com").unwrap(),
     );
     assert_eq!(cfg.default_object_format, ObjectFormat::Sha1);
-    assert_eq!(cfg.runtime_profile, RuntimeProfile::Native);
     assert_eq!(cfg.pack_limits, PackLimits::native_default());
+    assert_eq!(cfg.read_budgets, ReadBudgets::native_default());
 
     let wasm_json = json!({
         "hostname": "knot.example.com",
         "service_url": "https://knot.example.com",
-        "runtime_profile": "wasm",
         "admin_secret": "top-secret-password",
         "ssh_gateway_secret": "top-secret-ssh-gateway",
         "compaction_policy": { "min_l0_packs": 7 }
@@ -52,7 +57,6 @@ fn knot_settings_defaults_runtime_profiles_secrets_and_partial_compaction_policy
     let wasm_settings =
         KnotSettings::from_json_for_profile(&wasm_json, RuntimeProfile::Wasm).unwrap();
     assert_eq!(wasm_settings.default_object_format, ObjectFormat::Sha1);
-    assert_eq!(wasm_settings.runtime_profile, RuntimeProfile::Wasm);
     assert_eq!(wasm_settings.compaction_policy.min_l0_packs, 7);
     assert_eq!(
         wasm_settings.compaction_policy.retire_grace_secs,
@@ -87,6 +91,39 @@ fn knot_settings_defaults_runtime_profiles_secrets_and_partial_compaction_policy
 
     // Empty hostname is rejected by KnotConfig::from_settings.
     assert!(KnotConfig::from_settings(KnotSettings::default()).is_err());
+
+    // ComputeStreamSpec::Archive round-trips through JSON for both wire modes.
+    let repo_did = RepoDid::new("did:plc:repo1234567890abcdefghij").unwrap();
+    for spec in [
+        ComputeStreamSpec::Archive(ArchiveComputeRequest {
+            repo_did: repo_did.clone(),
+            object_format: ObjectFormat::Sha1,
+            snapshot_key: "staging/snapshots/s1.json".into(),
+            refspec: "main".into(),
+            prefix: "demo".into(),
+            format: "tar".into(),
+            wire: ArchiveWireMode::GitUploadArchive,
+        }),
+        ComputeStreamSpec::Archive(ArchiveComputeRequest {
+            repo_did,
+            object_format: ObjectFormat::Sha256,
+            snapshot_key: "staging/snapshots/s2.json".into(),
+            refspec: "v1".into(),
+            prefix: "demo-v1".into(),
+            format: "tar.gz".into(),
+            wire: ArchiveWireMode::Xrpc {
+                visibility: Visibility::Private,
+                service_url: "https://knot.example.com".into(),
+                if_none_match: Some("\"etag\"".into()),
+                if_range: None,
+                range: Some("bytes=0-15".into()),
+            },
+        }),
+    ] {
+        let encoded = serde_json::to_string(&spec).unwrap();
+        let decoded: ComputeStreamSpec = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, spec);
+    }
 }
 
 #[test]
@@ -576,7 +613,10 @@ fn delete_repo_checks_pds_http_status_deletes_registry_meta_before_objects_and_c
         let now_secs = 1_780_309_900i64;
         let clock = Arc::new(ManualClock::new((now_secs as u64) * 1_000_000));
         let objects = Arc::new(MemObjects::new());
-        let meta = Arc::new(MemMeta::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
+        let meta = Arc::new(
+            MemMeta::with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+                .with_objects(Arc::clone(&objects) as Arc<dyn ObjectStore>),
+        );
         let registry = Arc::new(MemRegistry::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
         let checker = Arc::new(OrderCheckingObjects {
             inner: Arc::clone(&objects),
@@ -623,7 +663,6 @@ fn delete_repo_checks_pds_http_status_deletes_registry_meta_before_objects_and_c
             format!("packs/{repo1_str}/p1.pack"),
             format!("blobs/{repo1_str}/b1"),
             format!("lfs/{repo1_str}/l1"),
-            format!("staging/packs/{repo1_str}/sp1.pack"),
             format!("staging/snapshots/{repo1_str}/snap1.json"),
             format!("staging/indexes/{repo1_str}/idx1.ndjson"),
         ];
@@ -691,7 +730,7 @@ fn delete_repo_checks_pds_http_status_deletes_registry_meta_before_objects_and_c
         let repo2_str = h.create_repo("del-pds-400", false, "dps-cr-2").await;
         let repo2 = RepoDid::new(&repo2_str).unwrap();
         objects.insert(
-            format!("staging/packs/{repo2_str}/sp2.pack"),
+            format!("staging/snapshots/{repo2_str}/snap2.json"),
             b"x".as_slice(),
         );
         *checker.watched.lock().unwrap() = Some(repo2.clone());

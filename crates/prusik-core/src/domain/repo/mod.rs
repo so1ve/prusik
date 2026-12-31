@@ -449,7 +449,6 @@ pub async fn delete_repo(
         format!("packs/{}/", hosted.did),
         format!("blobs/{}/", hosted.did),
         format!("lfs/{}/", hosted.did),
-        format!("staging/packs/{}/", hosted.did),
         format!("staging/snapshots/{}/", hosted.did),
         format!("staging/indexes/{}/", hosted.did),
     ] {
@@ -625,9 +624,6 @@ pub async fn set_default_branch(
             ref_updates: Vec::new(),
             new_default_branch: Some(branch.clone()),
             pack: None,
-            objects: Vec::new(),
-            commits: Vec::new(),
-            index_key: None,
         },
     )
     .await?;
@@ -686,9 +682,6 @@ pub async fn delete_branch(
             ref_updates: vec![ref_update.clone()],
             new_default_branch: None,
             pack: None,
-            objects: Vec::new(),
-            commits: Vec::new(),
-            index_key: None,
         },
     )
     .await?;

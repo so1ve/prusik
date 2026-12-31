@@ -57,7 +57,6 @@ fn prusik_ssh_transfer_auth_enforces_git_lfs_acls_and_never_works_on_xrpc() {
                     indexer: ServiceDid::from(&indexer),
                     expires_at: UnixSeconds::new(h.now_secs + 3600),
                     lease_seconds: 3600,
-                    notify_url: None,
                     lease_version: 1,
                 },
             )

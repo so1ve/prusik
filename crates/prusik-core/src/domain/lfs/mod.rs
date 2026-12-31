@@ -20,7 +20,7 @@ use prusik_protocol::lfs::{
     HashAlgo, LfsError, LfsOid, LfsVerifyRequest, MAX_BATCH_OBJECTS, TransferAdapter,
     VERIFY_TOKEN_EXPIRES_SECS,
 };
-use prusik_types::{AccountDid, RepoDid, Sha256Digest, Visibility};
+use prusik_types::{RepoDid, Sha256Digest, Visibility};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -633,7 +633,6 @@ async fn plan_upload_batch(
 pub(crate) async fn process_batch(
     svc: &KnotService,
     target: &ResolvedGitTarget,
-    _actor: Option<&AccountDid>,
     request: BatchRequest,
 ) -> Result<BatchResponse, LfsError> {
     validate_batch_request(&request)?;

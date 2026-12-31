@@ -14,19 +14,19 @@ use std::sync::Arc;
 use bytes::Bytes;
 pub(crate) use executors::{build_upload_pack_reply, find_common_haves, peel_public_tags};
 pub use executors::{
-    execute_archive, execute_compact, execute_ingest_pack, execute_local_fork,
-    execute_receive_pack, execute_remote_sync, execute_upload_pack,
+    execute_archive, execute_compact, execute_local_fork, execute_receive_pack,
+    execute_remote_sync, execute_upload_pack,
 };
 use prusik_git::{
-    CompactionPolicy, ReceiveCommand, RefClassification, RefStatus, RemoteDiscovery,
-    discover_remote_refs, fetch_remote_pack, pack_object_key,
+    DEFAULT_INLINE_PACK_THRESHOLD_BYTES, ReceiveCommand, RefClassification, RefStatus,
+    RemoteDiscovery, compact_packs, discover_remote_refs, fetch_remote_pack, pack_object_key,
 };
 use prusik_ports::{
-    Clock, CommitGraphPage, CommitGraphQuery, CommitRow, CompactionRequest, CompactionSummary,
-    CompactionSwapTx, Entropy, GitMetaReader, HttpClient, ObjectStore, PackLocation, PackMeta,
-    PackState, PortError, PutOptions, RefSnapshot, RefUpdate, RegistryStore, RejectedRefCommand,
-    RemoteSyncAuth, RepoGitSnapshot, RepoMetaStore, decode_staged_pack_index_ndjson,
-    paginate_commits, portable_async_trait, walk_commit_graph_from_tip,
+    Clock, CommitGraphPage, CommitGraphQuery, CommitRow, CompactionIndex, CompactionRequest,
+    CompactionSummary, CompactionSwapTx, Entropy, GitMetaReader, HttpClient, ObjectStore,
+    PackLocation, PackMeta, PackState, PortError, PutOptions, RefSnapshot, RefUpdate,
+    RejectedRefCommand, RemoteSyncAuth, RepoGitSnapshot, RepoMetaStore, paginate_commits,
+    portable_async_trait, walk_commit_graph_from_tip,
 };
 use prusik_types::{
     BranchName, ObjectFormat, Oid, PackLimits, RefName, RefTransition, RepoDid, Tid, UnixSeconds,
@@ -224,46 +224,16 @@ impl GitMetaReader for SnapshotGitMetaReader {
     }
 }
 
-// Shared storage-usage sync & compaction commit rollback helpers.
-
-/// Best-effort sync of a repository's exact `StorageUsage::total_bytes` into
-/// [`RegistryStore::update_repo_storage_bytes`].
-pub(super) async fn sync_repo_storage_bytes(
-    meta: &dyn RepoMetaStore,
-    registry: &dyn RegistryStore,
-    repo: &RepoDid,
-) {
-    match meta.storage_usage(repo).await {
-        Ok(usage) => {
-            if let Err(err) = registry
-                .update_repo_storage_bytes(repo, usage.total_bytes())
-                .await
-            {
-                tracing::warn!(
-                    repo = %repo,
-                    error = %err,
-                    "failed to sync repo storage bytes to registry"
-                );
-            }
-        }
-        Err(err) => {
-            tracing::warn!(
-                repo = %repo,
-                error = %err,
-                "failed to read repo storage usage for registry sync"
-            );
-        }
-    }
-}
+// Compaction commit rollback helper.
 
 /// Applies `swap_tx` via [`RepoMetaStore::apply_compaction`], deleting any
 /// newly uploaded remote L1 pack object best-effort if the metadata commit
 /// fails.
-pub(super) async fn apply_compaction_or_cleanup(
+async fn apply_compaction_or_cleanup(
     meta: &dyn RepoMetaStore,
     objects: &dyn ObjectStore,
     repo: &RepoDid,
-    mut swap_tx: CompactionSwapTx,
+    swap_tx: CompactionSwapTx,
 ) -> CoreResult<()> {
     let remote_key = swap_tx
         .new_pack
@@ -271,23 +241,7 @@ pub(super) async fn apply_compaction_or_cleanup(
         .is_none()
         .then(|| pack_object_key(repo, &swap_tx.new_pack.pack_id));
 
-    let res: CoreResult<()> = async {
-        if !meta.supports_staged_indexes()
-            && let Some(index_key) = swap_tx.index_key.take()
-        {
-            let bytes = objects.get(&index_key).await?.ok_or_else(|| {
-                WireError::not_found(format!("staged pack index object {index_key:?} not found"))
-            })?;
-            let (new_objects, _) =
-                decode_staged_pack_index_ndjson(&swap_tx.new_pack.pack_id, &bytes)?;
-            swap_tx.new_objects = new_objects;
-        }
-        meta.apply_compaction(repo, swap_tx).await?;
-        Ok(())
-    }
-    .await;
-
-    if let Err(err) = res {
+    if let Err(err) = meta.apply_compaction(repo, swap_tx).await {
         if let Some(key) = remote_key
             && let Err(del_err) = objects.delete_batch(std::slice::from_ref(&key)).await
         {
@@ -298,28 +252,25 @@ pub(super) async fn apply_compaction_or_cleanup(
                 "failed to delete uncommitted compacted pack after apply_compaction error"
             );
         }
-        return Err(err);
+        return Err(WireError::from(err));
     }
 
     Ok(())
 }
 
-// ComputeContext & metadata resolution.
+// Stateless ComputeContext & snapshot loading.
 
-/// Shared execution context passed into the unified compute executors by both
-/// [`crate::KnotService`] and native compute HTTP servers.
+/// Pure stateless execution context passed into the unified compute executors
+/// by native compute HTTP servers (`/_internal/compute/*`) and SSH backends.
 ///
-/// Stateless `prusik compute` deployments leave `meta` and `registry` as `None`
-/// and operate solely over staged [`RepoGitSnapshot`] objects in `objects`.
+/// Operates solely over staged [`RepoGitSnapshot`] objects and shared object
+/// storage without any metadata store or registry dependency.
 #[derive(Clone)]
 pub struct ComputeContext {
     pub objects: Arc<dyn ObjectStore>,
-    pub meta: Option<Arc<dyn RepoMetaStore>>,
-    pub registry: Option<Arc<dyn RegistryStore>>,
     pub http: Arc<dyn HttpClient>,
     pub clock: Arc<dyn Clock>,
     pub entropy: Arc<dyn Entropy>,
-    pub compaction_policy: CompactionPolicy,
     pub pack_limits: PackLimits,
 }
 
@@ -342,77 +293,35 @@ impl ComputeContext {
     }
 }
 
-/// Builds a [`ComputeContext`] backed by `svc`'s port handles.
-pub fn compute_context(svc: &KnotService) -> ComputeContext {
-    ComputeContext {
-        objects: Arc::clone(&svc.objects),
-        meta: Some(Arc::clone(&svc.meta)),
-        registry: Some(Arc::clone(&svc.registry)),
-        http: Arc::clone(&svc.http),
-        clock: Arc::clone(&svc.clock),
-        entropy: Arc::clone(&svc.entropy),
-        compaction_policy: svc.config.compaction_policy,
-        pack_limits: svc.config.pack_limits,
-    }
-}
-
-pub(super) enum ResolvedComputeMeta {
-    Stateless { reader: Arc<SnapshotGitMetaReader> },
-    Local { meta: Arc<dyn RepoMetaStore> },
-}
-
-impl ResolvedComputeMeta {
-    pub(super) fn reader(&self) -> Arc<dyn GitMetaReader> {
-        match self {
-            Self::Stateless { reader } => Arc::clone(reader) as Arc<dyn GitMetaReader>,
-            Self::Local { meta } => Arc::clone(meta) as Arc<dyn GitMetaReader>,
-        }
-    }
-
-    pub(super) fn snapshot_format(&self) -> Option<ObjectFormat> {
-        match self {
-            Self::Stateless { reader } => Some(reader.object_format()),
-            Self::Local { .. } => None,
-        }
-    }
-}
-
-pub(super) async fn resolve_compute_meta(
+/// Loads and validates a staged [`RepoGitSnapshot`] from object storage into a
+/// [`SnapshotGitMetaReader`].
+pub async fn load_snapshot_reader(
     ctx: &ComputeContext,
     repo_did: &RepoDid,
-    snapshot_key: Option<String>,
+    snapshot_key: &str,
     expected_format: Option<ObjectFormat>,
-) -> CoreResult<ResolvedComputeMeta> {
-    if let Some(key) = snapshot_key {
-        let bytes = ctx.objects.get(&key).await?.ok_or_else(|| {
-            WireError::not_found(format!("git snapshot object {key:?} not found"))
-        })?;
-        let snapshot: RepoGitSnapshot = serde_json::from_slice(&bytes).map_err(|e| {
-            WireError::invalid_request(format!("invalid git snapshot JSON at {key:?}: {e}"))
-        })?;
-        if let Some(expected) = expected_format
-            && snapshot.object_format != expected
-        {
-            return Err(WireError::invalid_request(format!(
-                "git snapshot object_format {} does not match request format {expected}",
-                snapshot.object_format
-            )));
-        }
-
-        return Ok(ResolvedComputeMeta::Stateless {
-            reader: Arc::new(SnapshotGitMetaReader::new(repo_did.clone(), snapshot)),
-        });
+) -> CoreResult<Arc<SnapshotGitMetaReader>> {
+    let bytes = ctx.objects.get(snapshot_key).await?.ok_or_else(|| {
+        WireError::not_found(format!("git snapshot object {snapshot_key:?} not found"))
+    })?;
+    let snapshot: RepoGitSnapshot = serde_json::from_slice(&bytes).map_err(|e| {
+        WireError::invalid_request(format!(
+            "invalid git snapshot JSON at {snapshot_key:?}: {e}"
+        ))
+    })?;
+    if let Some(expected) = expected_format
+        && snapshot.object_format != expected
+    {
+        return Err(WireError::invalid_request(format!(
+            "git snapshot object_format {} does not match request format {expected}",
+            snapshot.object_format
+        )));
     }
 
-    let Some(meta) = &ctx.meta else {
-        return Err(WireError::invalid_request(
-            "stateless compute request requires a git snapshot_key",
-        ));
-    };
-
-    Ok(ResolvedComputeMeta::Local {
-        meta: Arc::clone(meta),
-    })
+    Ok(Arc::new(SnapshotGitMetaReader::new(
+        repo_did.clone(),
+        snapshot,
+    )))
 }
 
 // Shared receive-pack classification, ref preview & remote-sync helpers.
@@ -510,8 +419,6 @@ pub(crate) struct FetchedRemoteRepo {
 
 pub(crate) struct RemoteFetchOptions<'a> {
     pub(crate) expected_format: Option<ObjectFormat>,
-    pub(crate) ref_prefixes: &'a [String],
-    pub(crate) public_heads_and_tags_only: bool,
     pub(crate) limits: &'a PackLimits,
     pub(crate) prefetched: Option<RemoteDiscovery>,
 }
@@ -542,18 +449,10 @@ pub(crate) async fn fetch_remote_pack_and_refs(
         let Some(oid) = remote_ref.oid else {
             continue;
         };
-        if !opts.ref_prefixes.is_empty()
-            && !opts
-                .ref_prefixes
-                .iter()
-                .any(|prefix| remote_ref.name.starts_with(prefix))
-        {
-            continue;
-        }
         let Ok(ref_name) = RefName::new(&remote_ref.name) else {
             continue;
         };
-        if opts.public_heads_and_tags_only && !(ref_name.is_head() || ref_name.is_tag()) {
+        if !(ref_name.is_head() || ref_name.is_tag()) {
             continue;
         }
         refs.insert(ref_name, oid);
@@ -580,33 +479,11 @@ pub(crate) async fn fetch_remote_pack_and_refs(
 
 // Service snapshot staging, local budget check & compaction orchestration.
 
-/// Exports a repository's Git metadata snapshot and uploads it to
-/// [`ObjectStore`] at `staging/snapshots/<repo>/<tid>.json`, preferring
-/// [`RepoMetaStore::stage_git_snapshot_direct`] when the metadata backend can
-/// stream directly to object storage without crossing an RPC boundary.
+/// Stages a consistent point-in-time [`RepoGitSnapshot`] of `repo` into
+/// [`ObjectStore`] at `staging/snapshots/<repo>/<tid>.json`.
 pub(crate) async fn stage_git_snapshot(svc: &KnotService, repo: &RepoDid) -> CoreResult<String> {
     let snapshot_key = format!("staging/snapshots/{repo}/{}.json", svc.next_tid());
-    if svc
-        .meta
-        .stage_git_snapshot_direct(repo, &snapshot_key)
-        .await?
-    {
-        return Ok(snapshot_key);
-    }
-    let snapshot = svc.meta.export_git_snapshot(repo).await?;
-    let snapshot_bytes = serde_json::to_vec(&snapshot)
-        .map_err(|err| WireError::internal(format!("failed to serialize git snapshot: {err}")))?;
-    svc.objects
-        .put(
-            &snapshot_key,
-            Bytes::from(snapshot_bytes),
-            PutOptions {
-                content_type: Some("application/json".to_owned()),
-                ..PutOptions::default()
-            },
-        )
-        .await?;
-
+    svc.meta.stage_git_snapshot(repo, &snapshot_key).await?;
     Ok(snapshot_key)
 }
 
@@ -653,11 +530,10 @@ pub(crate) async fn repo_exceeds_local_pack_budget(
 /// Runs LSM packfile compaction and reachability GC for `repo`.
 ///
 /// Delegates to [`prusik_ports::ComputeOffload::run_compaction`] when
-/// configured, or runs [`execute_compact`] locally otherwise. Preserves all
-/// refs including `refs/tngl/keep/*`, uploads consolidated L1 packs above
-/// [`prusik_git::DEFAULT_INLINE_PACK_THRESHOLD_BYTES`] to [`ObjectStore`],
-/// commits the swap atomically via [`RepoMetaStore::apply_compaction`], and
-/// runs best-effort unverified and unreferenced Git LFS cleanup sweeps.
+/// configured, or compacts locally against `svc.pack_reader(&hosted)`.
+/// Preserves all refs including `refs/tngl/keep/*`, uploads consolidated L1
+/// packs above [`DEFAULT_INLINE_PACK_THRESHOLD_BYTES`] to [`ObjectStore`], and
+/// commits the swap atomically via [`RepoMetaStore::apply_compaction`].
 pub async fn run_compaction(svc: &KnotService, repo: &RepoDid) -> CoreResult<CompactionSummary> {
     let hosted = svc
         .registry
@@ -665,23 +541,27 @@ pub async fn run_compaction(svc: &KnotService, repo: &RepoDid) -> CoreResult<Com
         .await?
         .ok_or_else(|| WireError::repo_not_found("repository not found on this knot"))?;
 
-    let summary = if let Some(offload) = &svc.config.compute_offload {
+    if let Some(offload) = &svc.config.compute_offload {
         let snapshot_key = stage_git_snapshot(svc, repo).await?;
         let req = CompactionRequest {
             repo_did: repo.clone(),
-            object_format: Some(hosted.object_format),
-            snapshot_key: Some(snapshot_key.clone()),
+            object_format: hosted.object_format,
+            snapshot_key: snapshot_key.clone(),
         };
         let offload_res = offload.run_compaction(req).await;
         delete_staged_objects_best_effort(svc, repo, &[snapshot_key]).await;
-        let mut summary = offload_res?;
-        if let Some(mut swap_tx) = summary.swap_tx.take() {
-            swap_tx.retiring_at = UnixSeconds::new(
+        let res = offload_res?;
+        if let Some(plan) = res.plan {
+            let index_key = match &plan.objects {
+                CompactionIndex::Inline { .. } => None,
+                CompactionIndex::Staged { index_key } => Some(index_key.clone()),
+            };
+            let retiring_at = UnixSeconds::new(
                 svc.clock
                     .now_unix_seconds()
                     .saturating_add(svc.config.compaction_policy.retire_grace_secs),
             );
-            let index_key = swap_tx.index_key.clone();
+            let swap_tx = plan.into_swap_tx(retiring_at);
             let apply_res =
                 apply_compaction_or_cleanup(svc.meta.as_ref(), svc.objects.as_ref(), repo, swap_tx)
                     .await;
@@ -691,56 +571,56 @@ pub async fn run_compaction(svc: &KnotService, repo: &RepoDid) -> CoreResult<Com
             apply_res?;
         }
         svc.sync_repo_storage_bytes(repo).await;
-        summary
-    } else {
-        let ctx = compute_context(svc);
-        execute_compact(
-            &ctx,
-            CompactionRequest {
-                repo_did: repo.clone(),
-                object_format: Some(hosted.object_format),
-                snapshot_key: None,
-            },
-        )
-        .await?
-    };
-
-    match crate::domain::lfs::sweep_unverified_lfs(svc, repo).await {
-        Ok(outcome) if outcome.deleted > 0 => {
-            tracing::debug!(
-                repo = %repo,
-                deleted = outcome.deleted,
-                next_due_at = ?outcome.next_due_at,
-                "swept unverified LFS objects after compaction"
-            );
-        }
-        Ok(_) => {}
-        Err(err) => {
-            tracing::warn!(
-                repo = %repo,
-                error = %err,
-                "best-effort sweep_unverified_lfs failed after compaction"
-            );
-        }
-    }
-    match crate::domain::lfs::sweep_unreferenced_lfs(svc, repo).await {
-        Ok(outcome) if outcome.deleted > 0 => {
-            tracing::debug!(
-                repo = %repo,
-                deleted = outcome.deleted,
-                next_due_at = ?outcome.next_due_at,
-                "swept unreferenced LFS objects after compaction"
-            );
-        }
-        Ok(_) => {}
-        Err(err) => {
-            tracing::warn!(
-                repo = %repo,
-                error = %err,
-                "best-effort sweep_unreferenced_lfs failed after compaction"
-            );
-        }
+        return Ok(res.summary);
     }
 
-    Ok(summary)
+    let packs = svc.meta.list_pack_headers(repo).await?;
+    let mut active_packs = 0usize;
+    let mut old_active_bytes = 0u64;
+    for pack in &packs {
+        if pack.state == PackState::Active {
+            active_packs += 1;
+            old_active_bytes = old_active_bytes.saturating_add(pack.byte_size);
+        }
+    }
+    if active_packs == 0 {
+        return Ok(CompactionSummary::default());
+    }
+
+    let new_pack_id = format!("l1-{}", svc.next_tid());
+    let reader = svc.pack_reader(&hosted);
+    let compacted = compact_packs(&reader, &new_pack_id, &[]).await?;
+
+    if compacted.byte_size > DEFAULT_INLINE_PACK_THRESHOLD_BYTES {
+        let pack_key = pack_object_key(repo, &new_pack_id);
+        svc.objects
+            .put(
+                &pack_key,
+                compacted.pack_bytes.clone(),
+                PutOptions::default(),
+            )
+            .await?;
+    }
+
+    let objects_kept = compacted.object_count;
+    let objects_pruned = compacted.pruned_objects;
+    let bytes_written = compacted.byte_size;
+    let packs_retired = compacted.retire_pack_ids.len();
+    let bytes_reclaimed = old_active_bytes.saturating_sub(bytes_written);
+
+    let now = svc.now_unix_seconds();
+    let retiring_at = now.saturating_add_secs(svc.config.compaction_policy.retire_grace_secs);
+    let swap_tx = compacted.into_swap_tx(now, retiring_at, DEFAULT_INLINE_PACK_THRESHOLD_BYTES);
+
+    apply_compaction_or_cleanup(svc.meta.as_ref(), svc.objects.as_ref(), repo, swap_tx).await?;
+    svc.sync_repo_storage_bytes(repo).await;
+
+    Ok(CompactionSummary {
+        new_pack_id: Some(new_pack_id),
+        packs_retired,
+        objects_kept,
+        objects_pruned,
+        bytes_written,
+        bytes_reclaimed,
+    })
 }

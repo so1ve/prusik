@@ -11,9 +11,9 @@ use prusik_protocol::xrpc::NotFoundStyle;
 use prusik_protocol::xrpc::types::{CommitMeta, CreateRecordOut, DeleteRecordOut, EmptyObject};
 use prusik_social::{
     COLLABORATOR_COLLECTION, ClaimedBlob, INDEXER_ALLOW_COLLECTION, INDEXER_BLOCKS_COLLECTION,
-    PreparedRecordWrite, SubmitPatchInput, TICKET_COLLECTION, WriteRecordInput, blob_object_key,
-    is_versioned_social_collection, plan_create_record, plan_delete_record, plan_put_record,
-    plan_submit_patch, validate_upload_blob,
+    PreparedRecordWrite, SocialActor, SubmitPatchInput, TICKET_COLLECTION, WriteRecordInput,
+    blob_object_key, is_versioned_social_collection, plan_create_record, plan_delete_record,
+    plan_put_record, plan_submit_patch, validate_upload_blob,
 };
 use prusik_types::{
     AccountDid, AtUri, ContributionPolicy, RecordAddress, RecordCollection, RecordRkey,
@@ -331,12 +331,16 @@ pub async fn write_repo_record(
                 .expect("write input present on final attempt")
         };
 
+        let social_actor = SocialActor {
+            did: actor,
+            standing,
+        };
         let prepared_write = match op {
             RecordWriteOp::Create => {
                 plan_create_record(
+                    hosted,
                     attempt_input,
-                    actor,
-                    standing,
+                    social_actor,
                     now,
                     || svc.next_tid(),
                     svc.meta.as_ref(),
@@ -346,9 +350,9 @@ pub async fn write_repo_record(
             }
             RecordWriteOp::Put => {
                 plan_put_record(
+                    hosted,
                     attempt_input,
-                    actor,
-                    standing,
+                    social_actor,
                     now,
                     svc.meta.as_ref(),
                     svc.objects.as_ref(),
@@ -356,7 +360,7 @@ pub async fn write_repo_record(
                 .await?
             }
             RecordWriteOp::Delete => {
-                plan_delete_record(attempt_input, actor, standing, svc.meta.as_ref()).await?
+                plan_delete_record(hosted, attempt_input, social_actor, svc.meta.as_ref()).await?
             }
         };
 
@@ -448,8 +452,8 @@ pub async fn write_repo_record(
                     }
                     return Ok(RecordWriteOutcome::Deleted(DeleteRecordOut {
                         commit: Some(CommitMeta {
-                            cid: committed.result.head.cid.to_string(),
-                            rev: committed.result.head.rev.as_str().to_owned(),
+                            cid: committed.head.cid.to_string(),
+                            rev: committed.head.rev.as_str().to_owned(),
                         }),
                         change_id: committed.last_change_id,
                     }));
@@ -463,8 +467,8 @@ pub async fn write_repo_record(
                     uri: plan.address.at_uri(&hosted.did).as_str().to_owned(),
                     cid: cid.to_string(),
                     commit: Some(CommitMeta {
-                        cid: committed.result.head.cid.to_string(),
-                        rev: committed.result.head.rev.as_str().to_owned(),
+                        cid: committed.head.cid.to_string(),
+                        rev: committed.head.rev.as_str().to_owned(),
                     }),
                     validation_status: Some("valid".to_owned()),
                     change_id: committed.last_change_id,
@@ -493,7 +497,17 @@ pub async fn submit_patch(
     // Validate ACL, ticket authority, commit existence, ancestry,
     // sourceBranch, and keep-ref plan first so unauthorized callers never
     // probe Git objects.
-    let prepared = plan_submit_patch(input, actor, standing, now, svc.meta.as_ref()).await?;
+    let prepared = plan_submit_patch(
+        hosted,
+        input,
+        SocialActor {
+            did: actor,
+            standing,
+        },
+        now,
+        svc.meta.as_ref(),
+    )
+    .await?;
 
     match prepared {
         PreparedRecordWrite::NoOpExisting { address, cid } => {
@@ -535,21 +549,18 @@ pub async fn submit_patch(
             )
             .await?;
             let change_id = prepared_commit.last_change_id;
+            let head = prepared_commit.signed.head.clone();
 
-            let result = svc
-                .meta
+            svc.meta
                 .commit_push(
                     &hosted.did,
                     PushCommitTx {
                         ref_updates,
                         new_default_branch: None,
                         pack: None,
-                        objects: Vec::new(),
-                        commits: Vec::new(),
                         record_writes: writes,
                         at_commit: Some(prepared_commit.signed),
                         outbox: Some(prepared_commit.notify.outbox.clone()),
-                        index_key: None,
                     },
                 )
                 .await?;
@@ -564,15 +575,14 @@ pub async fn submit_patch(
             let cid = plan
                 .cid
                 .ok_or_else(|| WireError::internal("missing patch record cid"))?;
-            let commit_meta = result.commit_head.map(|head| CommitMeta {
-                cid: head.cid.to_string(),
-                rev: head.rev.as_str().to_owned(),
-            });
 
             Ok(RecordWriteOutcome::Created(CreateRecordOut {
                 uri: plan.address.at_uri(&hosted.did).as_str().to_owned(),
                 cid: cid.to_string(),
-                commit: commit_meta,
+                commit: Some(CommitMeta {
+                    cid: head.cid.to_string(),
+                    rev: head.rev.as_str().to_owned(),
+                }),
                 validation_status: Some("valid".to_owned()),
                 change_id,
             }))

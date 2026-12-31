@@ -41,22 +41,21 @@ pub(super) async fn handle_lfs_batch(
         Err(err) => return CoreResponse::lfs_error(&err),
     };
 
-    let actor = match batch_req.operation {
+    match batch_req.operation {
         BatchOperation::Upload => {
-            match authorize_write(svc, req, &target, TransferSurface::Lfs, auth).await {
-                Ok(actor) => Some(actor),
-                Err(resp) => return resp,
+            if let Err(resp) = authorize_write(svc, req, &target, TransferSurface::Lfs, auth).await
+            {
+                return resp;
             }
         }
         BatchOperation::Download => {
-            match authorize_read(svc, req, &target, TransferSurface::Lfs, auth).await {
-                Ok(actor) => actor,
-                Err(resp) => return resp,
+            if let Err(resp) = authorize_read(svc, req, &target, TransferSurface::Lfs, auth).await {
+                return resp;
             }
         }
-    };
+    }
 
-    match lfs::process_batch(svc, &target, actor.as_ref(), batch_req).await {
+    match lfs::process_batch(svc, &target, batch_req).await {
         Ok(batch_resp) => match serde_json::to_vec(&batch_resp) {
             Ok(bytes) => CoreResponse::bytes(StatusCode::OK, BATCH_MEDIA_TYPE, bytes),
             Err(err) => CoreResponse::wire_error(&WireError::internal(err.to_string())),

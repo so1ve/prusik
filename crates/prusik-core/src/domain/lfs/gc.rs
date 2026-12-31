@@ -4,10 +4,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use prusik_git::{GitError, extract_commit_row};
+use prusik_git::{GitError, extract_commit_row, parse_tag_target, parse_tree_entries};
 use prusik_ports::CommitRow;
 use prusik_protocol::lfs::{LFS_GC_GRACE_SECS, LFS_UNVERIFIED_GRACE_SECS, LfsOid, LfsSweepOutcome};
-use prusik_types::{ObjectFormat, ObjectKind, Oid, RepoDid, Sha256Digest, UnixSeconds, WireError};
+use prusik_types::{ObjectKind, Oid, RepoDid, Sha256Digest, UnixSeconds, WireError};
 
 use super::lfs_object_key;
 use crate::KnotService;
@@ -42,87 +42,6 @@ fn parse_lfs_pointer_oid(bytes: &[u8]) -> Option<Sha256Digest> {
         }
     }
     None
-}
-
-fn parse_tree_child_oids(
-    tree_oid: Oid,
-    bytes: &[u8],
-    format: ObjectFormat,
-) -> Result<Vec<Oid>, GitError> {
-    let hash_len = format.hash_len();
-    let mut pos = 0usize;
-    let mut children = Vec::new();
-    while pos < bytes.len() {
-        let Some(space_rel) = bytes[pos..].iter().position(|&b| b == b' ') else {
-            return Err(GitError::CorruptObject {
-                oid: Some(tree_oid),
-                message: "invalid tree entry: missing mode separator".to_owned(),
-            });
-        };
-        let mode = &bytes[pos..pos + space_rel];
-        let name_start = pos + space_rel + 1;
-        let Some(nul_rel) = bytes[name_start..].iter().position(|&b| b == 0) else {
-            return Err(GitError::CorruptObject {
-                oid: Some(tree_oid),
-                message: "invalid tree entry: missing NUL terminator".to_owned(),
-            });
-        };
-        let oid_start = name_start + nul_rel + 1;
-        let Some(oid_end) = oid_start.checked_add(hash_len) else {
-            return Err(GitError::CorruptObject {
-                oid: Some(tree_oid),
-                message: "invalid tree entry: hash range overflow".to_owned(),
-            });
-        };
-        if oid_end > bytes.len() {
-            return Err(GitError::CorruptObject {
-                oid: Some(tree_oid),
-                message: "invalid tree entry: truncated object ID".to_owned(),
-            });
-        }
-        // Skip submodule gitlinks (`160000`), which reference commits in other
-        // repositories.
-        if mode != b"160000" {
-            let child = Oid::from_bytes(&bytes[oid_start..oid_end]).map_err(|e| {
-                GitError::CorruptObject {
-                    oid: Some(tree_oid),
-                    message: format!("invalid tree entry OID: {e}"),
-                }
-            })?;
-            children.push(child);
-        }
-        pos = oid_end;
-    }
-    Ok(children)
-}
-
-fn parse_tag_target_oid(tag_oid: Oid, bytes: &[u8], format: ObjectFormat) -> Result<Oid, GitError> {
-    for line in bytes.split(|&b| b == b'\n') {
-        if line.is_empty() {
-            break;
-        }
-        if let Some(hex_bytes) = line.strip_prefix(b"object ") {
-            let hex = std::str::from_utf8(hex_bytes).map_err(|e| GitError::CorruptObject {
-                oid: Some(tag_oid),
-                message: format!("invalid tag object header: {e}"),
-            })?;
-            let target = Oid::from_hex(hex).map_err(|e| GitError::CorruptObject {
-                oid: Some(tag_oid),
-                message: format!("invalid tag target OID: {e}"),
-            })?;
-            if target.format() != format {
-                return Err(GitError::UnsupportedObjectFormat {
-                    expected: format,
-                    actual: target.format(),
-                });
-            }
-            return Ok(target);
-        }
-    }
-    Err(GitError::CorruptObject {
-        oid: Some(tag_oid),
-        message: "invalid tag object: missing object header".to_owned(),
-    })
 }
 
 fn fold_earlier_due(current: Option<UnixSeconds>, candidate: UnixSeconds) -> Option<UnixSeconds> {
@@ -383,7 +302,11 @@ pub async fn sweep_unreferenced_lfs(
                         actual: *kind,
                     }));
                 }
-                let target = parse_tag_target_oid(tag_oid, bytes, format)?;
+                let target =
+                    parse_tag_target(bytes, format).ok_or_else(|| GitError::CorruptObject {
+                        oid: Some(tag_oid),
+                        message: "invalid tag object".to_owned(),
+                    })?;
                 if visited.insert(target) {
                     next_frontier.push(target);
                 }
@@ -403,9 +326,9 @@ pub async fn sweep_unreferenced_lfs(
                         actual: *kind,
                     }));
                 }
-                for child in parse_tree_child_oids(tree_oid, bytes, format)? {
-                    if visited.insert(child) {
-                        next_frontier.push(child);
+                for entry in parse_tree_entries(bytes, format)? {
+                    if (entry.is_tree || entry.is_blob) && visited.insert(entry.oid) {
+                        next_frontier.push(entry.oid);
                     }
                 }
             }

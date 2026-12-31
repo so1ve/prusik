@@ -16,9 +16,8 @@ use prusik_atrepo::{
     sync_frame,
 };
 use prusik_ports::{
-    CommitHead, CommitRow, OutboxEntry, PackLocation, PackMeta, PushCommitTx, RecordCommitResult,
-    RecordCommitTx, RecordVersionWrite, RecordWrite, RecordWriteKind, RefSnapshot, RefUpdate,
-    RepoPatch, SignedAtCommit, SwapCondition, decode_staged_pack_index_ndjson,
+    CommitHead, OutboxEntry, PushCommitTx, PushPack, RecordCommitTx, RecordVersionWrite,
+    RecordWrite, RecordWriteKind, RefSnapshot, RefUpdate, RepoPatch, SignedAtCommit, SwapCondition,
 };
 use prusik_protocol::xrpc::types::RequestCrawlInput;
 use prusik_protocol::xrpc::{RequestCrawl, XrpcAuth};
@@ -120,10 +119,7 @@ pub struct RefsPushCommit {
     pub next_refs: RefSnapshot,
     pub ref_updates: Vec<RefUpdate>,
     pub new_default_branch: Option<BranchName>,
-    pub pack: Option<PackMeta>,
-    pub objects: Vec<PackLocation>,
-    pub commits: Vec<CommitRow>,
-    pub index_key: Option<String>,
+    pub pack: Option<PushPack>,
 }
 
 /// Result of an atomic ATProto record commit returned by [`commit_records`].
@@ -133,7 +129,7 @@ pub struct RefsPushCommit {
 /// Visibility::Private`, callers in Layer 3 (`domain::spaces`) may pass
 /// `notify` to private-space webhook delivery.
 pub struct CommittedRecords {
-    pub result: RecordCommitResult,
+    pub head: CommitHead,
     pub visibility: Visibility,
     pub notify: CommitNotification,
     pub last_change_id: Option<String>,
@@ -303,8 +299,8 @@ pub async fn commit_records(
     onboarding: bool,
 ) -> CoreResult<CommittedRecords> {
     let prepared = prepare_at_commit(svc, repo, visibility, &mut writes, version_stamp).await?;
-    let result = svc
-        .meta
+    let head = prepared.signed.head.clone();
+    svc.meta
         .commit_records(
             repo,
             RecordCommitTx {
@@ -325,7 +321,7 @@ pub async fn commit_records(
     }
 
     Ok(CommittedRecords {
-        result,
+        head,
         visibility,
         notify: prepared.notify,
         last_change_id: prepared.last_change_id,
@@ -355,12 +351,9 @@ pub async fn prepare_refs_push_tx(
         ref_updates: push.ref_updates,
         new_default_branch: push.new_default_branch,
         pack: push.pack,
-        objects: push.objects,
-        commits: push.commits,
         record_writes: writes,
         at_commit: Some(prepared.signed),
         outbox: Some(prepared.notify.outbox.clone()),
-        index_key: push.index_key,
     };
 
     Ok((refs_cid, tx, prepared.notify))
@@ -374,25 +367,8 @@ pub async fn commit_refs_push(
     visibility: Visibility,
     push: RefsPushCommit,
 ) -> CoreResult<CommittedPush> {
-    let (refs_cid, mut tx, notify) = prepare_refs_push_tx(svc, repo, visibility, push).await?;
-    if !svc.meta.supports_staged_indexes()
-        && let Some(index_key) = tx.index_key.take()
-    {
-        let pack_id = tx
-            .pack
-            .as_ref()
-            .map(|p| p.pack_id.as_str())
-            .ok_or_else(|| {
-                WireError::internal("staged pack index key present without pack metadata")
-            })?;
-        let bytes = svc.objects.get(&index_key).await?.ok_or_else(|| {
-            WireError::not_found(format!("staged pack index object {index_key:?} not found"))
-        })?;
-        let (objects, commits) = decode_staged_pack_index_ndjson(pack_id, &bytes)?;
-        tx.objects = objects;
-        tx.commits = commits;
-    }
-    let _ = svc.meta.commit_push(repo, tx).await?;
+    let (refs_cid, tx, notify) = prepare_refs_push_tx(svc, repo, visibility, push).await?;
+    svc.meta.commit_push(repo, tx).await?;
     if visibility == Visibility::Public {
         deliver_public_commit(svc, repo, &notify, false).await;
     }

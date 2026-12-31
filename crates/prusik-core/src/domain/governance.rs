@@ -247,8 +247,7 @@ pub async fn redeem_invite_code(
     policy::ensure_not_blocked(svc, actor).await?;
 
     let now = svc.now_unix_seconds();
-    let redeemed = svc
-        .registry
+    svc.registry
         .redeem_invite_code(&input.code, actor, now)
         .await
         .map_err(|err| match err {
@@ -257,23 +256,6 @@ pub async fn redeem_invite_code(
             ),
             other => WireError::from(other),
         })?;
-
-    // Ensure idempotent membership even if a custom store only consumes `uses`
-    // inside `redeem_invite_code`.
-    if !policy::is_account_member(svc, actor).await? {
-        match svc
-            .registry
-            .add_member(MemberRecord {
-                did: actor.clone(),
-                invited_by: Some(redeemed.created_by),
-                created_at: now,
-            })
-            .await
-        {
-            Ok(()) | Err(PortError::AlreadyExists(_)) => {}
-            Err(err) => return Err(WireError::from(err)),
-        }
-    }
 
     Ok(EmptyObject {})
 }
@@ -480,25 +462,15 @@ pub async fn reserve_key(
         return Err(WireError::conflict("repository DID was previously deleted"));
     }
 
-    let now = svc.now_unix_seconds();
-    if let Some(existing) = svc.registry.get_reservation(&input.repo, now).await?
-        && existing.owner != *actor
-    {
-        return Err(WireError::conflict(
-            "that repo DID is reserved by another account",
-        ));
+    if let Some(raw) = input.rkey.as_deref().filter(|s| !s.is_empty()) {
+        let _ = RepoRkey::new(raw)?;
     }
 
-    let rkey = match input.rkey.as_deref() {
-        Some(raw) if !raw.is_empty() => RepoRkey::new(raw)?,
-        _ => RepoRkey::new("reserved")?,
-    };
+    let now = svc.now_unix_seconds();
     let key = multikey_secp256k1(&svc.signer.public_key_compressed());
     let reservation = KeyReservation {
         repo_did: input.repo.clone(),
         owner: actor.clone(),
-        rkey,
-        signing_key_multibase: key.clone(),
         expires_at: now.saturating_add_secs(RESERVATION_TTL_SECS),
     };
     svc.registry

@@ -12,10 +12,10 @@ use prusik_ports::{
     FirehoseFrame, FirehoseHub, FirehoseReplay, GitMetaReader, HandoverRecord,
     HistoricalRecordBlock, HostedRepo, HttpClient, ImportState, ListRecordVersionsQuery,
     ListRecordsQuery, NotifyRetryJob, NotifyRetryQueue, ObjectStore, PackLocation, PackMeta,
-    PortError, PrivateOpsPage, PushCommitResult, PushCommitTx, RecordCidEntry, RecordCommitResult,
-    RecordCommitTx, RecordVersionsPage, RefSnapshot, RegistryStore, RepoGitSnapshot, RepoMetaStore,
-    RepoPatch, SignedAtCommit, SocialIndexEntry, SocialStanding, SpaceLease, StoredBlobMeta,
-    StoredLfsObject, StoredRecord, portable_async_trait,
+    PortError, PrivateOpsPage, PushCommitTx, RecordCidEntry, RecordCommitTx, RecordVersionsPage,
+    RefSnapshot, RegistryStore, RepoMetaStore, RepoPatch, SignedAtCommit, SocialIndexEntry,
+    SocialStanding, SpaceLease, StoredBlobMeta, StoredLfsObject, StoredRecord,
+    portable_async_trait,
 };
 use prusik_social::COLLABORATOR_COLLECTION;
 pub(super) use prusik_testutil::git_fixtures::{
@@ -32,6 +32,7 @@ use prusik_types::{
 use serde_json::{Value, json};
 use url::Url;
 
+use crate::domain::compute::ComputeContext;
 use crate::{CoreBody, CoreRequest, CoreResponse, KnotConfig, KnotPorts, KnotService};
 
 #[derive(Default)]
@@ -288,19 +289,11 @@ impl RepoMetaStore for FaultMetaStore {
         self.inner.delete_repo(repo).await
     }
 
-    async fn commit_push(
-        &self,
-        repo: &RepoDid,
-        tx: PushCommitTx,
-    ) -> Result<PushCommitResult, PortError> {
+    async fn commit_push(&self, repo: &RepoDid, tx: PushCommitTx) -> Result<(), PortError> {
         self.inner.commit_push(repo, tx).await
     }
 
-    async fn commit_records(
-        &self,
-        repo: &RepoDid,
-        tx: RecordCommitTx,
-    ) -> Result<RecordCommitResult, PortError> {
+    async fn commit_records(&self, repo: &RepoDid, tx: RecordCommitTx) -> Result<(), PortError> {
         self.commit_records_calls.fetch_add(1, Ordering::SeqCst);
         if self.fail_commit_records.load(Ordering::SeqCst) {
             return Err(PortError::Unavailable(
@@ -537,8 +530,12 @@ impl RepoMetaStore for FaultMetaStore {
         self.inner.delete_lfs_objects(repo, oids).await
     }
 
-    async fn export_git_snapshot(&self, repo: &RepoDid) -> Result<RepoGitSnapshot, PortError> {
-        self.inner.export_git_snapshot(repo).await
+    async fn stage_git_snapshot(
+        &self,
+        repo: &RepoDid,
+        snapshot_key: &str,
+    ) -> Result<(), PortError> {
+        self.inner.stage_git_snapshot(repo, snapshot_key).await
     }
 }
 
@@ -592,7 +589,10 @@ impl Harness {
     ) -> Self {
         let now_secs = 1_780_309_900i64;
         let clock = Arc::new(ManualClock::new((now_secs as u64) * 1_000_000));
-        let meta = Arc::new(MemMeta::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
+        let meta = Arc::new(
+            MemMeta::with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+                .with_objects(Arc::clone(&object_store)),
+        );
         let meta_store = Arc::clone(&meta) as Arc<dyn RepoMetaStore>;
         let registry = Arc::new(MemRegistry::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
         Self::with_custom_stores(
@@ -616,7 +616,10 @@ impl Harness {
         let clock = Arc::new(ManualClock::new((now_secs as u64) * 1_000_000));
         let objects = Arc::new(MemObjects::new());
         let object_store = Arc::clone(&objects) as Arc<dyn ObjectStore>;
-        let meta = Arc::new(MemMeta::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
+        let meta = Arc::new(
+            MemMeta::with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+                .with_objects(Arc::clone(&object_store)),
+        );
         let fault_meta = FaultMetaStore::new(Arc::clone(&meta));
         let meta_store = Arc::clone(&fault_meta) as Arc<dyn RepoMetaStore>;
         let registry = Arc::new(MemRegistry::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
@@ -770,6 +773,16 @@ impl Harness {
             }))
             .unwrap(),
         );
+    }
+
+    pub(super) fn compute_context(&self) -> ComputeContext {
+        ComputeContext {
+            objects: Arc::clone(&self.service.objects),
+            http: Arc::clone(&self.service.http),
+            clock: Arc::clone(&self.service.clock),
+            entropy: Arc::clone(&self.service.entropy),
+            pack_limits: self.service.config.pack_limits,
+        }
     }
 
     pub(super) async fn resolve_body(&self, body: &CoreBody) -> Bytes {

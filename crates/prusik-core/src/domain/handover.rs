@@ -207,7 +207,6 @@ pub async fn handover_repo(svc: &KnotService, input: HandoverInput) -> CoreResul
 
     let now = svc.now_unix_seconds();
     let mut record = HandoverRecord {
-        repo: hosted.did.clone(),
         target_knot: foster_desc.did,
         target_url: foster_base.clone(),
         phase: HandoverPhase::Pending,
@@ -312,11 +311,6 @@ pub async fn cancel_handover(
             "no handover job exists for this repository",
         ));
     };
-    if record.phase == HandoverPhase::None {
-        return Err(WireError::not_found(
-            "no handover job exists for this repository",
-        ));
-    }
 
     record.phase = HandoverPhase::Cancelled;
     record.updated_at = svc.now_unix_seconds();
@@ -484,7 +478,6 @@ pub async fn ack_handover(svc: &KnotService, input: AckHandoverInput) -> CoreRes
         .put_handover(
             &hosted.did,
             HandoverRecord {
-                repo: hosted.did.clone(),
                 target_knot: origin_knot,
                 target_url: origin_url,
                 phase: HandoverPhase::Acked,
@@ -515,11 +508,7 @@ async fn ensure_shadow_not_retired(svc: &KnotService, repo_did: &RepoDid) -> Cor
 
 /// Seeds or updates a foster shadow repository with manifest, records, and
 /// deletions (`org.tangled.temp.server.seedRepo`).
-pub async fn foster_seed_repo(
-    svc: &KnotService,
-    _actor: &AccountDid,
-    input: SeedRepoInput,
-) -> CoreResult<SeedRepoOut> {
+pub async fn foster_seed_repo(svc: &KnotService, input: SeedRepoInput) -> CoreResult<SeedRepoOut> {
     if input.records.len() > MAX_SEED_RECORDS {
         return Err(WireError::invalid_request(format!(
             "seedRepo accepts at most {MAX_SEED_RECORDS} records per request"
@@ -742,8 +731,8 @@ pub async fn foster_remint_shadow(
     Ok(ReMintShadowOut {
         did: hosted.did,
         key,
-        cid: committed.result.head.cid.to_string(),
-        rev: committed.result.head.rev.as_str().to_owned(),
+        cid: committed.head.cid.to_string(),
+        rev: committed.head.rev.as_str().to_owned(),
     })
 }
 

@@ -12,12 +12,13 @@ use http::{Method, StatusCode, header};
 use prusik_atrepo::decode_car;
 use prusik_git::{write_flush, write_str};
 use prusik_ports::{
-    Clock, CompactionRequest, CompactionSummary, CompactionSwapTx, ComputeOffload, GitMetaReader,
-    HeavyIngestRequest, ListPage, LocalForkRequest, ObjectMeta, ObjectStore,
-    OffloadedReceivePackResult, PackLocation, PackMeta, PackState, PortError, PreparedPackSummary,
-    PresignMethod, PresignRequest, PresignedUrl, PushCommitTx, PutOptions, ReceivePackCaps,
-    RegistryStore, RejectedRefCommand, RemoteSyncRequest, RemoteSyncSummary, RepoGitSnapshot,
-    RepoMetaStore, ReportStatusMode, portable_async_trait,
+    ArchiveWireMode, Clock, CompactionIndex, CompactionPlan, CompactionRequest, CompactionSummary,
+    ComputeOffload, GitMetaReader, ListPage, LocalForkRequest, ObjectMeta, ObjectStore,
+    OffloadedCompactionResult, OffloadedReceivePackResult, PackIndex, PackLocation, PackMeta,
+    PackState, PortError, PreparedPackSummary, PresignMethod, PresignRequest, PresignedUrl,
+    PushCommitTx, PushPack, PutOptions, ReceivePackCaps, RegistryStore, RejectedRefCommand,
+    RemoteSyncRequest, RemoteSyncSummary, RepoGitSnapshot, RepoMetaStore, ReportStatusMode,
+    portable_async_trait,
 };
 use prusik_protocol::lfs::{self, LfsSweepOutcome};
 use prusik_types::{
@@ -665,7 +666,6 @@ fn git_lfs_batch_presigned_fallback_and_validation_limits() {
             Ok(Some(PresignedUrl {
                 url: Url::parse(&format!("https://r2.example.com/{verb}/{}", req.key)).unwrap(),
                 headers: vec![("x-presigned-sig".into(), "sig123".into())],
-                expires_at_secs: 1_780_309_900 + req.expires_secs as i64,
             }))
         }));
         let hp = Harness::with_objects_and_config(presigned_objects, |_| {});
@@ -1430,88 +1430,44 @@ fn git_upload_pack_v1_no_done_waits_for_common_haves_before_sending_pack() {
 }
 
 struct StubOffload {
-    ingest_calls: AtomicI64,
     compact_calls: AtomicI64,
     expected_oid: Oid,
-    reported_bytes: u64,
-    write_pack_to: Option<Arc<MemObjects>>,
+    retire_pack_id: Mutex<String>,
 }
 
 impl StubOffload {
     fn new(expected_oid: Oid) -> Arc<Self> {
         Arc::new(Self {
-            ingest_calls: AtomicI64::new(0),
             compact_calls: AtomicI64::new(0),
             expected_oid,
-            reported_bytes: 128,
-            write_pack_to: None,
+            retire_pack_id: Mutex::new("offload-pack-1".into()),
         })
     }
 
-    fn expanding(expected_oid: Oid, reported_bytes: u64, objects: Arc<MemObjects>) -> Arc<Self> {
-        Arc::new(Self {
-            ingest_calls: AtomicI64::new(0),
-            compact_calls: AtomicI64::new(0),
-            expected_oid,
-            reported_bytes,
-            write_pack_to: Some(objects),
-        })
+    fn set_retire_pack_id(&self, pack_id: String) {
+        *self.retire_pack_id.lock().unwrap() = pack_id;
     }
 }
 
 #[portable_async_trait]
 impl ComputeOffload for StubOffload {
-    async fn ingest_heavy_pack(
-        &self,
-        req: HeavyIngestRequest,
-    ) -> Result<PreparedPackSummary, PortError> {
-        self.ingest_calls.fetch_add(1, Ordering::SeqCst);
-        let oid = self.expected_oid;
-        let byte_size = self.reported_bytes;
-        let pack_key = format!("packs/{}/offload-pack-1.pack", req.repo_did);
-        if let Some(store) = &self.write_pack_to {
-            store
-                .put(
-                    &pack_key,
-                    Bytes::from_static(b"OFFLOAD-PACK"),
-                    PutOptions::default(),
-                )
-                .await?;
-        }
-        Ok(PreparedPackSummary {
-            pack_id: "offload-pack-1".into(),
-            byte_size,
-            object_count: 1,
-            pack_key: Some(pack_key),
-            objects: vec![PackLocation {
-                oid,
-                kind: ObjectKind::Commit,
-                pack_id: "offload-pack-1".into(),
-                pack_offset: 12,
-                compressed_len: 10,
-                uncompressed_len: 20,
-                delta_base: None,
-            }],
-            commits: Vec::new(),
-            index_key: None,
-        })
-    }
-
     async fn run_compaction(
         &self,
         _req: CompactionRequest,
-    ) -> Result<CompactionSummary, PortError> {
+    ) -> Result<OffloadedCompactionResult, PortError> {
         self.compact_calls.fetch_add(1, Ordering::SeqCst);
         let oid = self.expected_oid;
-        Ok(CompactionSummary {
-            new_pack_id: Some("offload-l1".into()),
-            packs_merged: 1,
-            packs_retired: 1,
-            objects_kept: 1,
-            objects_pruned: 0,
-            bytes_written: 1024,
-            bytes_reclaimed: 0,
-            swap_tx: Some(CompactionSwapTx {
+        let retire_id = self.retire_pack_id.lock().unwrap().clone();
+        Ok(OffloadedCompactionResult {
+            summary: CompactionSummary {
+                new_pack_id: Some("offload-l1".into()),
+                packs_retired: 1,
+                objects_kept: 1,
+                objects_pruned: 0,
+                bytes_written: 1024,
+                bytes_reclaimed: 0,
+            },
+            plan: Some(CompactionPlan {
                 new_pack: PackMeta {
                     pack_id: "offload-l1".into(),
                     level: 1,
@@ -1521,18 +1477,18 @@ impl ComputeOffload for StubOffload {
                     state: PackState::Active,
                     created_at_secs: 1_780_000_000,
                 },
-                new_objects: vec![PackLocation {
-                    oid,
-                    kind: ObjectKind::Commit,
-                    pack_id: "offload-l1".into(),
-                    pack_offset: 12,
-                    compressed_len: 10,
-                    uncompressed_len: 20,
-                    delta_base: None,
-                }],
-                retire_pack_ids: vec!["offload-pack-1".into()],
-                retiring_at: UnixSeconds::new(1_780_000_900),
-                index_key: None,
+                objects: CompactionIndex::Inline {
+                    objects: vec![PackLocation {
+                        oid,
+                        kind: ObjectKind::Commit,
+                        pack_id: "offload-l1".into(),
+                        pack_offset: 12,
+                        compressed_len: 10,
+                        uncompressed_len: 20,
+                        delta_base: None,
+                    }],
+                },
+                retire_pack_ids: vec![retire_id],
             }),
         })
     }
@@ -1637,21 +1593,24 @@ fn inline_lsm_compaction_schedules_and_preserves_keep_refs() {
                         transition: RefTransition::Create { new: keep_c },
                     }],
                     new_default_branch: None,
-                    pack: Some(PackMeta {
-                        pack_id: "keep-l0".into(),
-                        level: 0,
-                        byte_size: pack_keep.len() as u64,
-                        object_count: keep_ingested.object_count,
-                        inline_bytes: Some(pack_keep),
-                        state: PackState::Active,
-                        created_at_secs: h.now_secs,
+                    pack: Some(PushPack {
+                        meta: PackMeta {
+                            pack_id: "keep-l0".into(),
+                            level: 0,
+                            byte_size: pack_keep.len() as u64,
+                            object_count: keep_ingested.object_count,
+                            inline_bytes: Some(pack_keep),
+                            state: PackState::Active,
+                            created_at_secs: h.now_secs,
+                        },
+                        index: PackIndex::Inline {
+                            objects: keep_ingested.objects,
+                            commits: keep_ingested.commits,
+                        },
                     }),
-                    objects: keep_ingested.objects,
-                    commits: keep_ingested.commits,
                     record_writes: Vec::new(),
                     at_commit: None,
                     outbox: None,
-                    index_key: None,
                 },
             )
             .await
@@ -1691,7 +1650,7 @@ fn inline_lsm_compaction_schedules_and_preserves_keep_refs() {
 }
 
 #[test]
-fn compute_offload_delegates_ingest_compaction_and_cleans_staging() {
+fn compute_offload_delegates_compaction_and_cleans_staging() {
     block_on(async {
         let (c1, pack1) = make_single_file_commit("a.txt", b"v1", "c1");
         let offload = StubOffload::new(c1);
@@ -1714,16 +1673,16 @@ fn compute_offload_delegates_ingest_compaction_and_cleans_staging() {
             )
             .await;
         assert_eq!(off_push.status, StatusCode::OK);
-        assert_eq!(offload.ingest_calls.load(Ordering::SeqCst), 1);
-        assert!(
-            h_off
-                .objects
-                .list("staging/", None, 100)
-                .await
-                .unwrap()
-                .objects
-                .is_empty()
-        );
+        let pushed_pack_id = h_off
+            .meta
+            .list_pack_headers(&off_did)
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .pack_id;
+        offload.set_retire_pack_id(pushed_pack_id.clone());
 
         let off_cmp = compute::run_compaction(&h_off.service, &off_did)
             .await
@@ -1739,7 +1698,6 @@ fn compute_offload_delegates_ingest_compaction_and_cleans_staging() {
                 .is_empty()
         );
         assert_eq!(off_cmp.new_pack_id.as_deref(), Some("offload-l1"));
-        assert!(off_cmp.swap_tx.is_none());
 
         let off_packs = h_off.meta.list_packs(&off_did).await.unwrap();
         assert!(
@@ -1750,7 +1708,7 @@ fn compute_offload_delegates_ingest_compaction_and_cleans_staging() {
         assert!(
             off_packs
                 .iter()
-                .any(|p| p.pack_id == "offload-pack-1" && p.state != PackState::Active)
+                .any(|p| p.pack_id == pushed_pack_id && p.state != PackState::Active)
         );
     });
 }
@@ -1866,18 +1824,18 @@ fn streaming_receive_pack_enforces_auth_reserved_refs_cas_and_atomic_rollback() 
                     pack_id: "atomic-abort-p1".into(),
                     byte_size: 11,
                     object_count: 1,
-                    pack_key: Some(atomic_pack_key.clone()),
-                    objects: vec![PackLocation {
-                        oid: c2,
-                        kind: ObjectKind::Commit,
-                        pack_id: "atomic-abort-p1".into(),
-                        pack_offset: 12,
-                        compressed_len: 10,
-                        uncompressed_len: 20,
-                        delta_base: None,
-                    }],
-                    commits: Vec::new(),
-                    index_key: None,
+                    index: PackIndex::Inline {
+                        objects: vec![PackLocation {
+                            oid: c2,
+                            kind: ObjectKind::Commit,
+                            pack_id: "atomic-abort-p1".into(),
+                            pack_offset: 12,
+                            compressed_len: 10,
+                            uncompressed_len: 20,
+                            delta_base: None,
+                        }],
+                        commits: Vec::new(),
+                    },
                 }),
                 unpack_error: None,
             },
@@ -1963,18 +1921,18 @@ fn streaming_receive_pack_enforces_auth_reserved_refs_cas_and_atomic_rollback() 
                     pack_id: "stream-p1".into(),
                     byte_size: 256,
                     object_count: 1,
-                    pack_key: Some(format!("packs/{off_did}/stream-p1.pack")),
-                    objects: vec![PackLocation {
-                        oid: c2,
-                        kind: ObjectKind::Commit,
-                        pack_id: "stream-p1".into(),
-                        pack_offset: 12,
-                        compressed_len: 20,
-                        uncompressed_len: 40,
-                        delta_base: None,
-                    }],
-                    commits: Vec::new(),
-                    index_key: None,
+                    index: PackIndex::Inline {
+                        objects: vec![PackLocation {
+                            oid: c2,
+                            kind: ObjectKind::Commit,
+                            pack_id: "stream-p1".into(),
+                            pack_offset: 12,
+                            compressed_len: 20,
+                            uncompressed_len: 40,
+                            delta_base: None,
+                        }],
+                        commits: Vec::new(),
+                    },
                 }),
                 unpack_error: None,
             },
@@ -2012,16 +1970,12 @@ fn streaming_receive_pack_enforces_auth_reserved_refs_cas_and_atomic_rollback() 
 }
 
 #[test]
-fn post_ingest_quota_rejects_expanded_offload_pack_and_cleans_up_r2() {
+fn streaming_receive_pack_quota_rejects_oversized_pack_and_cleans_up_r2() {
     block_on(async {
-        let (c1, pack1) = make_single_file_commit("a.txt", b"v1", "c1");
-        assert!(pack1.len() < 2048);
+        let (c1, _pack1) = make_single_file_commit("a.txt", b"v1", "c1");
 
         let quota_objects = Arc::new(MemObjects::new());
-        let expanding = StubOffload::expanding(c1, 4096, Arc::clone(&quota_objects));
-        let h_quota = Harness::with_objects_and_config(Arc::clone(&quota_objects), move |cfg| {
-            cfg.compute_offload = Some(expanding);
-            cfg.compute_offload_threshold_bytes = 1;
+        let h_quota = Harness::with_objects_and_config(Arc::clone(&quota_objects), |cfg| {
             cfg.storage_quota = StorageQuota {
                 max_repo_bytes: Some(2048),
                 max_owner_bytes: None,
@@ -2029,29 +1983,66 @@ fn post_ingest_quota_rejects_expanded_offload_pack_and_cleans_up_r2() {
         });
 
         let q_did = h_quota.create_repo("quota-expand", false, "qexp-cr").await;
-        let q_push = h_quota
-            .push_pack(
-                &q_did,
-                Oid::null(ObjectFormat::Sha1),
-                c1,
-                "refs/heads/main",
-                &pack1,
-                "qexp-push",
-            )
-            .await;
-        assert_eq!(q_push.status, StatusCode::INSUFFICIENT_STORAGE);
-        assert!(
-            quota_objects
-                .head(&format!("packs/{q_did}/offload-pack-1.pack"))
-                .await
-                .unwrap()
-                .is_none()
+        let q_tok = h_quota.jwt(
+            &h_quota.alice_signer,
+            &h_quota.alice,
+            &q_did,
+            "org.tangled.git.receivePack",
+            "qexp-push",
         );
+        let pack_key = format!("packs/{q_did}/offload-pack-1.pack");
+        quota_objects
+            .put(
+                &pack_key,
+                Bytes::from_static(b"OFFLOAD-PACK"),
+                PutOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        let q_push = transfer::commit_streaming_receive_pack(
+            &h_quota.service,
+            CoreRequest::post(format!("/{q_did}/git-receive-pack"), Vec::new())
+                .with_header(header::AUTHORIZATION, &format!("Bearer {q_tok}")),
+            OffloadedReceivePackResult {
+                ref_updates: vec![prusik_ports::RefUpdate {
+                    name: RefName::new("refs/heads/main").unwrap(),
+                    transition: RefTransition::Create { new: c1 },
+                }],
+                rejected_commands: Vec::new(),
+                caps: ReceivePackCaps {
+                    report_status: ReportStatusMode::V1,
+                    ..ReceivePackCaps::default()
+                },
+                push_options: Vec::new(),
+                pack: Some(PreparedPackSummary {
+                    pack_id: "offload-pack-1".into(),
+                    byte_size: 4096,
+                    object_count: 1,
+                    index: PackIndex::Inline {
+                        objects: vec![PackLocation {
+                            oid: c1,
+                            kind: ObjectKind::Commit,
+                            pack_id: "offload-pack-1".into(),
+                            pack_offset: 12,
+                            compressed_len: 10,
+                            uncompressed_len: 20,
+                            delta_base: None,
+                        }],
+                        commits: Vec::new(),
+                    },
+                }),
+                unpack_error: None,
+            },
+        )
+        .await;
+        assert_eq!(q_push.status, StatusCode::INSUFFICIENT_STORAGE);
+        assert!(quota_objects.head(&pack_key).await.unwrap().is_none());
     });
 }
 
 #[test]
-fn stateless_compute_compact_requires_snapshot_and_returns_swap_tx() {
+fn stateless_compute_compact_reads_snapshot_and_returns_plan() {
     block_on(async {
         let h = Harness::with_config(|cfg| {
             cfg.compaction_policy = prusik_git::CompactionPolicy {
@@ -2092,47 +2083,45 @@ fn stateless_compute_compact_requires_snapshot_and_returns_swap_tx() {
             StatusCode::OK
         );
 
-        let mut stateless_ctx = compute::compute_context(&h.service);
-        stateless_ctx.meta = None;
-        stateless_ctx.registry = None;
+        let stateless_ctx = h.compute_context();
 
-        // Without local meta AND without snapshot_key -> fails fast with 400.
+        // Missing snapshot object -> fails fast with 404.
         let missing_err = compute::execute_compact(
             &stateless_ctx,
             CompactionRequest {
                 repo_did: repo_did.clone(),
-                object_format: Some(ObjectFormat::Sha1),
-                snapshot_key: None,
+                object_format: ObjectFormat::Sha1,
+                snapshot_key: "staging/snapshots/missing.json".into(),
             },
         )
         .await
         .unwrap_err();
-        assert_eq!(missing_err.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(missing_err.status(), StatusCode::NOT_FOUND);
 
         // Stage snapshot in ObjectStore -> stateless compaction succeeds and
-        // returns populated swap_tx.
+        // returns populated CompactionPlan.
         let snap_key = compute::stage_git_snapshot(&h.service, &repo_did)
             .await
             .unwrap();
-        let summary = compute::execute_compact(
+        let res = compute::execute_compact(
             &stateless_ctx,
             CompactionRequest {
                 repo_did: repo_did.clone(),
-                object_format: Some(ObjectFormat::Sha1),
-                snapshot_key: Some(snap_key),
+                object_format: ObjectFormat::Sha1,
+                snapshot_key: snap_key.clone(),
             },
         )
         .await
         .unwrap();
-        assert_eq!(summary.packs_retired, 2);
-        assert_eq!(summary.packs_merged, 2);
-        let swap_tx = summary
-            .swap_tx
-            .expect("stateless execute_compact must return swap_tx");
-        assert_eq!(swap_tx.retire_pack_ids.len(), 2);
+        assert_eq!(res.summary.packs_retired, 2);
+        let plan = res
+            .plan
+            .expect("stateless execute_compact must return CompactionPlan");
+        assert_eq!(plan.retire_pack_ids.len(), 2);
 
         // Verify SnapshotGitMetaReader returns Err(NotFound) on repo mismatch.
-        let snapshot = h.meta.export_git_snapshot(&repo_did).await.unwrap();
+        let snap_bytes = h.objects.get(&snap_key).await.unwrap().unwrap();
+        let snapshot: RepoGitSnapshot = serde_json::from_slice(&snap_bytes).unwrap();
         let reader = compute::SnapshotGitMetaReader::new(repo_did.clone(), snapshot);
         let other = RepoDid::new("did:plc:otherrepo000000000000000").unwrap();
         assert!(matches!(
@@ -2221,7 +2210,6 @@ fn git_lfs_presigned_upload_binds_sigv4_constraints_verify_action_and_batch_quot
             Ok(Some(PresignedUrl {
                 url: Url::parse(&format!("https://r2.example.com/put/{}", req.key)).unwrap(),
                 headers,
-                expires_at_secs: 1_780_309_900 + req.expires_secs as i64,
             }))
         }));
 
@@ -2641,7 +2629,6 @@ fn git_lfs_authoritative_index_zero_head_downloads_and_blocks_unverified() {
             Ok(Some(PresignedUrl {
                 url: Url::parse(&format!("https://r2.example.com/get/{}", req.key)).unwrap(),
                 headers: Vec::new(),
-                expires_at_secs: 1_780_309_900 + req.expires_secs as i64,
             }))
         }));
         let counting = CountingObjectStore::new(Arc::clone(&raw_objects));
@@ -2758,7 +2745,6 @@ fn git_lfs_batch_upload_reconciles_interrupted_presigned_upload() {
             Ok(Some(PresignedUrl {
                 url: Url::parse(&format!("https://r2.example.com/put/{}", req.key)).unwrap(),
                 headers: Vec::new(),
-                expires_at_secs: 1_780_309_900 + req.expires_secs as i64,
             }))
         }));
         let counting = CountingObjectStore::new(Arc::clone(&raw_objects));
@@ -2868,7 +2854,7 @@ fn git_lfs_batch_upload_reconciles_interrupted_presigned_upload() {
 }
 
 #[test]
-fn git_lfs_orphan_gc_sweeps_unverified_and_unreferenced_objects_in_compaction() {
+fn git_lfs_orphan_gc_sweeps_unverified_and_unreferenced_objects() {
     block_on(async {
         let h = Harness::new();
         let repo_did_str = h.create_repo("lfs-gc", false, "lfs-gc-cr").await;
@@ -3038,21 +3024,24 @@ fn git_lfs_orphan_gc_sweeps_unverified_and_unreferenced_objects_in_compaction() 
                         transition: RefTransition::Create { new: keep_commit },
                     }],
                     new_default_branch: None,
-                    pack: Some(PackMeta {
-                        pack_id: "keep-lfs-l0".into(),
-                        level: 0,
-                        byte_size: keep_pack.len() as u64,
-                        object_count: keep_ingested.object_count,
-                        inline_bytes: Some(keep_pack),
-                        state: PackState::Active,
-                        created_at_secs: h.now_secs,
+                    pack: Some(PushPack {
+                        meta: PackMeta {
+                            pack_id: "keep-lfs-l0".into(),
+                            level: 0,
+                            byte_size: keep_pack.len() as u64,
+                            object_count: keep_ingested.object_count,
+                            inline_bytes: Some(keep_pack),
+                            state: PackState::Active,
+                            created_at_secs: h.now_secs,
+                        },
+                        index: PackIndex::Inline {
+                            objects: keep_ingested.objects,
+                            commits: keep_ingested.commits,
+                        },
                     }),
-                    objects: keep_ingested.objects,
-                    commits: keep_ingested.commits,
                     record_writes: Vec::new(),
                     at_commit: None,
                     outbox: None,
-                    index_key: None,
                 },
             )
             .await
@@ -3093,14 +3082,25 @@ fn git_lfs_orphan_gc_sweeps_unverified_and_unreferenced_objects_in_compaction() 
         // old!
         h.clock.advance_secs(1);
 
-        // `run_compaction` automatically runs both `sweep_unverified_lfs` and
-        // `sweep_unreferenced_lfs` best-effort and updates storage usage!
+        // `run_compaction` is decoupled from LFS GC sweeps and leaves LFS
+        // cleanup to dedicated callers (`RepoDO.alarm` / native maintenance).
         let summary = compute::run_compaction(&h.service, &repo_did)
             .await
             .unwrap();
         assert!(summary.new_pack_id.is_some());
+        assert!(h.objects.contains(&fresh_unverified_key));
+        assert!(h.objects.contains(&verified_old_key));
 
-        // Stale unverified object swept during compaction:
+        let unverified_after = domain_lfs::sweep_unverified_lfs(&h.service, &repo_did)
+            .await
+            .unwrap();
+        assert_eq!(unverified_after.deleted, 1);
+        let unreferenced_after = domain_lfs::sweep_unreferenced_lfs(&h.service, &repo_did)
+            .await
+            .unwrap();
+        assert_eq!(unreferenced_after.deleted, 1);
+
+        // Stale unverified object swept:
         assert!(!h.objects.contains(&fresh_unverified_key));
         // Old unreferenced LFS object swept from both R2 and `lfs_objects`:
         assert!(!h.objects.contains(&verified_old_key));
@@ -3149,7 +3149,6 @@ fn git_lfs_presigned_verify_capability_token_roundtrip_and_rejections() {
             Ok(Some(PresignedUrl {
                 url: Url::parse(&format!("https://r2.example.com/put/{}", req.key)).unwrap(),
                 headers: Vec::new(),
-                expires_at_secs: 1_780_309_900 + req.expires_secs as i64,
             }))
         }));
         let h = Harness::with_objects_and_config(Arc::clone(&objects), |_| {});
@@ -3802,17 +3801,27 @@ fn run_compaction_stateless_offload_stamps_control_plane_retiring_at() {
             StatusCode::OK
         );
 
+        let pushed_pack_id = h
+            .meta
+            .list_pack_headers(&repo_did)
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .pack_id;
+        offload.set_retire_pack_id(pushed_pack_id.clone());
+
         let expected_retiring_at = h.clock.now_unix_seconds() + grace_secs;
         let summary = compute::run_compaction(&h.service, &repo_did)
             .await
             .unwrap();
         assert_eq!(summary.new_pack_id.as_deref(), Some("offload-l1"));
-        assert!(summary.swap_tx.is_none());
 
         let packs = h.meta.list_pack_headers(&repo_did).await.unwrap();
         let retired = packs
             .iter()
-            .find(|p| p.pack_id == "offload-pack-1")
+            .find(|p| p.pack_id == pushed_pack_id)
             .expect("retired pack must exist");
         assert_eq!(
             retired.state,
@@ -3912,21 +3921,24 @@ fn large_repo_upload_pack_and_archive_return_compute_stream_and_execute_stateles
                         transition: RefTransition::Create { new: c2 },
                     }],
                     new_default_branch: None,
-                    pack: Some(PackMeta {
-                        pack_id: "big-p1".into(),
-                        level: 0,
-                        byte_size: pack.len() as u64,
-                        object_count: ingested.object_count,
-                        inline_bytes: Some(pack.clone()),
-                        state: PackState::Active,
-                        created_at_secs: h_big.now_secs,
+                    pack: Some(PushPack {
+                        meta: PackMeta {
+                            pack_id: "big-p1".into(),
+                            level: 0,
+                            byte_size: pack.len() as u64,
+                            object_count: ingested.object_count,
+                            inline_bytes: Some(pack.clone()),
+                            state: PackState::Active,
+                            created_at_secs: h_big.now_secs,
+                        },
+                        index: PackIndex::Inline {
+                            objects: ingested.objects,
+                            commits: ingested.commits,
+                        },
                     }),
-                    objects: ingested.objects,
-                    commits: ingested.commits,
                     record_writes: Vec::new(),
                     at_commit: None,
                     outbox: None,
-                    index_key: None,
                 },
             )
             .await
@@ -3956,9 +3968,7 @@ fn large_repo_upload_pack_and_archive_return_compute_stream_and_execute_stateles
                 .is_empty()
         );
 
-        let mut stateless_ctx = compute::compute_context(&h_big.service);
-        stateless_ctx.meta = None;
-        stateless_ctx.registry = None;
+        let stateless_ctx = h_big.compute_context();
 
         // v2 fetch returns ComputeStreamSpec::UploadPack and executes
         // statelessly!
@@ -3995,19 +4005,14 @@ fn large_repo_upload_pack_and_archive_return_compute_stream_and_execute_stateles
             .decode(&request_body_b64)
             .unwrap();
         assert_eq!(decoded_req, fetch_body);
-        let wire_reply = compute::execute_upload_pack(
-            &stateless_ctx,
-            up_repo,
-            up_fmt,
-            Some(up_snap),
-            &decoded_req,
-        )
-        .await
-        .unwrap();
+        let wire_reply =
+            compute::execute_upload_pack(&stateless_ctx, up_repo, up_fmt, &up_snap, &decoded_req)
+                .await
+                .unwrap();
         assert!(wire_reply.windows(4).any(|w| w == b"PACK"));
 
-        // XRPC getArchive returns ComputeStreamSpec::Archive (git_wire: false)
-        // and executes statelessly via compute::execute_archive!
+        // XRPC getArchive returns ComputeStreamSpec::Archive (Xrpc) and
+        // executes statelessly via compute::execute_archive!
         let xrpc_arch = h_big
             .service
             .handle_http(
@@ -4025,46 +4030,29 @@ fn large_repo_upload_pack_and_archive_return_compute_stream_and_execute_stateles
                 xrpc_arch.body
             );
         };
-        let ComputeStreamSpec::Archive {
-            repo_did: ar_repo,
-            object_format: ar_fmt,
-            snapshot_key: ar_snap,
-            refspec,
-            prefix,
-            format,
-            git_wire,
-            range,
-            ..
-        } = *ar_spec
-        else {
+        let ComputeStreamSpec::Archive(ar_req) = *ar_spec else {
             panic!("expected Archive spec, got {ar_spec:?}");
         };
-        assert_eq!(ar_repo, big_did);
-        assert_eq!(ar_fmt, ObjectFormat::Sha1);
-        assert!(!git_wire);
-        assert_eq!(refspec, "main");
-        assert_eq!(prefix, "big-main");
-        assert_eq!(format, "tar.gz");
-        assert_eq!(range.as_deref(), Some("bytes=0-15"));
-        let built_archive = compute::execute_archive(
-            &stateless_ctx,
-            ar_repo,
-            ar_fmt,
-            Some(ar_snap),
-            prusik_reads::GetArchiveParams {
-                refspec,
-                prefix,
-                format: prusik_reads::ArchiveFormat::TarGz,
-                max_archive_bytes: None,
-            },
-        )
-        .await
-        .unwrap();
+        assert_eq!(ar_req.repo_did, big_did);
+        assert_eq!(ar_req.object_format, ObjectFormat::Sha1);
+        assert_eq!(ar_req.refspec, "main");
+        assert_eq!(ar_req.prefix, "big-main");
+        assert_eq!(ar_req.format, "tar.gz");
+        assert!(matches!(
+            ar_req.wire,
+            ArchiveWireMode::Xrpc {
+                range: Some(ref r),
+                ..
+            } if r == "bytes=0-15"
+        ));
+        let built_archive = compute::execute_archive(&stateless_ctx, &ar_req)
+            .await
+            .unwrap();
         assert!(!built_archive.bytes.is_empty());
         assert_eq!(built_archive.commit, c2);
 
-        // git-upload-archive returns ComputeStreamSpec::Archive (git_wire:
-        // true)!
+        // git-upload-archive returns ComputeStreamSpec::Archive
+        // (GitUploadArchive) and executes statelessly too!
         let mut git_arch_body = Vec::new();
         write_str(&mut git_arch_body, "argument --format=tar\n").unwrap();
         write_str(&mut git_arch_body, "argument --prefix=wire-root\n").unwrap();
@@ -4078,11 +4066,18 @@ fn large_repo_upload_pack_and_archive_return_compute_stream_and_execute_stateles
             ))
             .await;
         assert_eq!(git_arch.status, StatusCode::OK);
-        assert!(matches!(
-            git_arch.body,
-            CoreBody::ComputeStream(ref spec)
-                if matches!(spec.as_ref(), ComputeStreamSpec::Archive { git_wire: true, .. })
-        ));
+        let CoreBody::ComputeStream(git_ar_spec) = git_arch.body else {
+            panic!("expected ComputeStream(Archive), got {:?}", git_arch.body);
+        };
+        let ComputeStreamSpec::Archive(git_ar_req) = *git_ar_spec else {
+            panic!("expected Archive spec, got {git_ar_spec:?}");
+        };
+        assert!(matches!(git_ar_req.wire, ArchiveWireMode::GitUploadArchive));
+        let built_git_archive = compute::execute_archive(&stateless_ctx, &git_ar_req)
+            .await
+            .unwrap();
+        assert!(!built_git_archive.bytes.is_empty());
+        assert_eq!(built_git_archive.commit, c2);
     });
 }
 
@@ -4130,7 +4125,6 @@ fn git_lfs_direct_upload_enforces_direct_cap_while_presigned_allows_5gib() {
             Ok(Some(PresignedUrl {
                 url: Url::parse(&format!("https://r2.example.com/put/{}", req.key)).unwrap(),
                 headers: Vec::new(),
-                expires_at_secs: 1_780_309_900 + req.expires_secs as i64,
             }))
         }));
         let h_presign = Harness::with_objects_and_config(presigned_objects, |_| {});

@@ -688,7 +688,6 @@ pub async fn refresh_lease(
                     indexer: indexer.clone(),
                     expires_at,
                     lease_seconds: clamped_ttl,
-                    notify_url: None,
                     lease_version: next_version,
                 },
             )
@@ -764,7 +763,7 @@ pub async fn register_notify(
     }
     let normalized_endpoint = endpoint_url.as_str().trim_end_matches('/').to_owned();
 
-    let existing = svc.registry.list_notify_targets(Some(&service)).await?;
+    let existing = svc.registry.list_notify_targets(service.as_str()).await?;
     if let Some(found) = existing
         .iter()
         .find(|r| r.endpoint.trim_end_matches('/') == normalized_endpoint)
@@ -813,7 +812,7 @@ pub async fn register_notify(
 }
 
 async fn notify_endpoints_for_service(svc: &KnotService, service: &ServiceDid) -> Vec<String> {
-    match svc.registry.list_notify_targets(Some(service)).await {
+    match svc.registry.list_notify_targets(service.as_str()).await {
         Ok(targets) => targets.into_iter().map(|t| t.endpoint).collect(),
         Err(err) => {
             tracing::warn!(

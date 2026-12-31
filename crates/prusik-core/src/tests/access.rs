@@ -474,7 +474,6 @@ fn policy_enforces_spindle_leased_indexer_admin_and_standing() {
                     indexer: fx.indexer.clone(),
                     expires_at: UnixSeconds::new(fx.now + 300),
                     lease_seconds: 300,
-                    notify_url: None,
                     lease_version: 1,
                 },
             )
@@ -565,7 +564,7 @@ fn policy_enforces_spindle_leased_indexer_admin_and_standing() {
         let admin_standing = policy::resolve_social_standing(&fx.svc, &repo.did, &fx.admin)
             .await
             .unwrap();
-        assert_eq!(admin_standing.role, RepoRole::KnotAdmin { is_member: true });
+        assert_eq!(admin_standing.role, RepoRole::KnotAdmin);
         assert!(!admin_standing.blocked);
 
         fx.registry

@@ -4,7 +4,7 @@
 use cid::Cid;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use prusik_atproto::{VerifiedServiceJwt, extract_auth_jwt, parse_service_jwt};
-use prusik_ports::{HostedRepo, ListRecordVersionsQuery};
+use prusik_ports::{ArchiveComputeRequest, ArchiveWireMode, HostedRepo, ListRecordVersionsQuery};
 use prusik_protocol::http_preconditions::etag_matches;
 use prusik_protocol::xrpc::types::{
     AckHandoverInput, CreateInviteCodeInput, EmptyObject, RepairHandoverInput,
@@ -863,20 +863,21 @@ async fn handle_git_get_archive(
         return Ok(CoreResponse {
             status: StatusCode::OK,
             headers: HeaderMap::new(),
-            body: CoreBody::compute_stream(ComputeStreamSpec::Archive {
+            body: CoreBody::compute_stream(ComputeStreamSpec::Archive(ArchiveComputeRequest {
                 repo_did: repo.did.clone(),
                 object_format: repo.object_format,
                 snapshot_key,
                 refspec: q.refspec,
                 prefix: q.prefix,
                 format: q.format.as_str().to_owned(),
-                git_wire: false,
-                visibility: Some(repo.visibility),
-                service_url: Some(svc.config.service_url.as_str().to_owned()),
-                if_none_match: req.header_str(&header::IF_NONE_MATCH).map(str::to_owned),
-                if_range: req.header_str(&header::IF_RANGE).map(str::to_owned),
-                range: req.header_str(&header::RANGE).map(str::to_owned),
-            }),
+                wire: ArchiveWireMode::Xrpc {
+                    visibility: repo.visibility,
+                    service_url: svc.config.service_url.as_str().to_owned(),
+                    if_none_match: req.header_str(&header::IF_NONE_MATCH).map(str::to_owned),
+                    if_range: req.header_str(&header::IF_RANGE).map(str::to_owned),
+                    range: req.header_str(&header::RANGE).map(str::to_owned),
+                },
+            })),
         });
     }
 
@@ -1005,9 +1006,9 @@ async fn dispatch_tangled_temp_server(
             Ok(CoreResponse::ok_json(&out))
         }
         SeedRepo::NSID => {
-            let admin = pre_auth.into_admin(spec.nsid)?;
+            let _admin = pre_auth.into_admin(spec.nsid)?;
             let input: handover::SeedRepoInput = parse_json_body(&req.body)?;
-            let out = handover::foster_seed_repo(svc, &admin, input).await?;
+            let out = handover::foster_seed_repo(svc, input).await?;
 
             Ok(CoreResponse::ok_json(&out))
         }

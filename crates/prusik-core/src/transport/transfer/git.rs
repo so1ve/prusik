@@ -17,14 +17,15 @@ use prusik_git::{
     write_line_truncated,
 };
 use prusik_ports::{
-    CommitRow, HeavyIngestRequest, HostedRepo, OffloadedReceivePackResult, PackLocation, PackMeta,
-    PackState, PreparedPackSummary, PutOptions, ReceivePackCaps, RefUpdate,
+    ArchiveComputeRequest, ArchiveWireMode, HostedRepo, OffloadedReceivePackResult, PackIndex,
+    PackMeta, PackState, PreparedPackSummary, PushPack, PutOptions, ReceivePackCaps, RefUpdate,
 };
 use prusik_reads::{ArchiveFormat, GetArchiveParams};
-use prusik_types::{AccountDid, ObjectFormat, Oid, PackLimits, RepoDid, WireError};
+use prusik_types::{AccountDid, ObjectFormat, Oid, RepoDid, WireError};
 use serde::{Deserialize, Serialize};
 
 use super::{GitLfsRoute, TransferSurface, authorize_read, authorize_write, parse_git_lfs_route};
+use crate::KnotService;
 use crate::access::transfer::{self, ResolvedGitTarget, TransferAuth};
 use crate::domain::{compute, spaces};
 use crate::http_types::{
@@ -32,10 +33,8 @@ use crate::http_types::{
     finalize_response,
 };
 use crate::store::commit::{self, RefsPushCommit};
-use crate::{KnotService, RuntimeProfile};
 
 const MAX_UPLOAD_PACK_REQUEST_BYTES: usize = 16 * 1024 * 1024;
-const MAX_WASM_OFFLOAD_DECODE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Plan returned by [`prepare_streaming_receive_pack`] after authenticating the
 /// pusher, resolving the target repository, and staging a consistent
@@ -49,14 +48,9 @@ pub struct StreamingReceivePackPlan {
 
 /// Pack payload source entering the unified receive-pack commit pipeline.
 enum ReceivePackSource {
-    Offloaded {
-        summary: PreparedPackSummary,
-        already_checked_bytes: u64,
-    },
+    Offloaded(PreparedPackSummary),
     Local {
-        meta: PackMeta,
-        objects: Vec<PackLocation>,
-        commits: Vec<CommitRow>,
+        pack: PushPack,
         remote_pack_cleanup: Option<(String, String)>,
     },
     NoPack {
@@ -79,17 +73,7 @@ struct ReceivePackCommitInput {
 struct PreparedPush {
     ref_updates: Vec<RefUpdate>,
     statuses: Vec<RefStatus>,
-    pack: Option<PackMeta>,
-    objects: Vec<PackLocation>,
-    commits: Vec<CommitRow>,
-    index_key: Option<String>,
-}
-
-struct PreparedOffloadedPack {
-    meta: PackMeta,
-    objects: Vec<PackLocation>,
-    commits: Vec<CommitRow>,
-    index_key: Option<String>,
+    pack: Option<PushPack>,
 }
 
 // Streaming receive-pack offload entrypoints.
@@ -207,18 +191,6 @@ fn mark_ok_statuses_ng(statuses: Vec<RefStatus>, reason: &str) -> Vec<RefStatus>
         .collect()
 }
 
-fn canonical_remote_pack_cleanup(
-    repo_did: &RepoDid,
-    summary: &PreparedPackSummary,
-) -> Option<(String, String)> {
-    let canonical = pack_object_key(repo_did, &summary.pack_id);
-    summary
-        .pack_key
-        .as_deref()
-        .filter(|k| *k == canonical)
-        .map(|_| (summary.pack_id.clone(), canonical))
-}
-
 fn decode_git_request_body(req: &CoreRequest, limit: usize) -> CoreResult<Bytes> {
     let is_gzip = req
         .header_str(&header::CONTENT_ENCODING)
@@ -260,18 +232,6 @@ fn check_receive_pack_preconditions(
     }
 
     Ok(statuses)
-}
-
-fn receive_pack_decode_limit_bytes(svc: &KnotService) -> u64 {
-    if svc.config.compute_offload.is_some() {
-        if svc.config.runtime_profile == RuntimeProfile::Wasm {
-            MAX_WASM_OFFLOAD_DECODE_BYTES
-        } else {
-            PackLimits::native_default().max_pack_bytes
-        }
-    } else {
-        svc.config.pack_limits.max_pack_bytes
-    }
 }
 
 async fn verify_required_targets_exist(
@@ -385,32 +345,6 @@ where
     }
 }
 
-async fn prepare_offloaded_pack_for_commit(
-    svc: &KnotService,
-    repo: &HostedRepo,
-    summary: PreparedPackSummary,
-    already_checked_bytes: u64,
-) -> Result<PreparedOffloadedPack, CoreResponse> {
-    if summary.byte_size > already_checked_bytes
-        && let Err(err) = svc.enforce_storage_quota(repo, summary.byte_size).await
-    {
-        return Err(CoreResponse::wire_error(&err));
-    }
-    let meta = make_active_pack_meta(
-        svc,
-        summary.pack_id,
-        summary.byte_size,
-        summary.object_count,
-        None,
-    );
-    Ok(PreparedOffloadedPack {
-        meta,
-        objects: summary.objects,
-        commits: summary.commits,
-        index_key: summary.index_key,
-    })
-}
-
 async fn commit_receive_pack_push(
     svc: &KnotService,
     target: &ResolvedGitTarget,
@@ -420,9 +354,10 @@ async fn commit_receive_pack_push(
     input: ReceivePackCommitInput,
 ) -> CoreResponse {
     let remote_pack_cleanup = match &input.source {
-        ReceivePackSource::Offloaded { summary, .. } => {
-            canonical_remote_pack_cleanup(&target.repo.did, summary)
-        }
+        ReceivePackSource::Offloaded(summary) => Some((
+            summary.pack_id.clone(),
+            pack_object_key(&target.repo.did, &summary.pack_id),
+        )),
         ReceivePackSource::Local {
             remote_pack_cleanup,
             ..
@@ -430,8 +365,13 @@ async fn commit_receive_pack_push(
         ReceivePackSource::NoPack { .. } => None,
     };
     let staged_index_cleanup = match &input.source {
-        ReceivePackSource::Offloaded { summary, .. } => summary.index_key.clone(),
-        ReceivePackSource::Local { .. } | ReceivePackSource::NoPack { .. } => None,
+        ReceivePackSource::Offloaded(PreparedPackSummary {
+            index: PackIndex::Staged { index_key },
+            ..
+        }) => Some(index_key.clone()),
+        ReceivePackSource::Offloaded(_)
+        | ReceivePackSource::Local { .. }
+        | ReceivePackSource::NoPack { .. } => None,
     };
 
     let resp = run_with_pack_cleanup(svc, &target.repo.did, remote_pack_cleanup, || async {
@@ -443,32 +383,30 @@ async fn commit_receive_pack_push(
             input.unpack_error.as_deref(),
         )?;
 
-        let (statuses, pack, objects, commits, index_key) = match input.source {
-            ReceivePackSource::Offloaded {
-                summary,
-                already_checked_bytes,
-            } => {
-                let prepared = prepare_offloaded_pack_for_commit(
+        let (statuses, pack) = match input.source {
+            ReceivePackSource::Offloaded(summary) => {
+                if let Err(err) = svc
+                    .enforce_storage_quota(&target.repo, summary.byte_size)
+                    .await
+                {
+                    return Err(CoreResponse::wire_error(&err));
+                }
+                let meta = make_active_pack_meta(
                     svc,
-                    &target.repo,
-                    summary,
-                    already_checked_bytes,
-                )
-                .await?;
+                    summary.pack_id,
+                    summary.byte_size,
+                    summary.object_count,
+                    None,
+                );
                 (
                     statuses,
-                    Some(prepared.meta),
-                    prepared.objects,
-                    prepared.commits,
-                    prepared.index_key,
+                    Some(PushPack {
+                        meta,
+                        index: summary.index,
+                    }),
                 )
             }
-            ReceivePackSource::Local {
-                meta,
-                objects,
-                commits,
-                ..
-            } => (statuses, Some(meta), objects, commits, None),
+            ReceivePackSource::Local { pack, .. } => (statuses, Some(pack)),
             ReceivePackSource::NoPack { required_targets } => {
                 let statuses = verify_required_targets_exist(
                     svc,
@@ -478,7 +416,7 @@ async fn commit_receive_pack_push(
                     caps,
                 )
                 .await?;
-                (statuses, None, Vec::new(), Vec::new(), None)
+                (statuses, None)
             }
         };
 
@@ -486,9 +424,6 @@ async fn commit_receive_pack_push(
             ref_updates: input.ref_updates,
             statuses,
             pack,
-            objects,
-            commits,
-            index_key,
         };
         finish_receive_pack_commit(svc, target, pusher, caps, push_options, push).await
     })
@@ -529,10 +464,7 @@ async fn commit_streaming_receive_pack_inner(
     }
     let had_rejected_command = !result.rejected_commands.is_empty();
     let source = match result.pack {
-        Some(summary) => ReceivePackSource::Offloaded {
-            summary,
-            already_checked_bytes: 0,
-        },
+        Some(summary) => ReceivePackSource::Offloaded(summary),
         None => ReceivePackSource::NoPack { required_targets },
     };
 
@@ -577,9 +509,6 @@ async fn finish_receive_pack_commit(
             ref_updates: push.ref_updates.clone(),
             new_default_branch: None,
             pack: push.pack,
-            objects: push.objects,
-            commits: push.commits,
-            index_key: push.index_key,
         },
     )
     .await
@@ -796,8 +725,7 @@ pub(super) async fn handle_git_receive_pack(
         Ok(actor) => actor,
         Err(resp) => return resp,
     };
-    let decode_limit_u64 = receive_pack_decode_limit_bytes(svc);
-    let decode_limit = usize::try_from(decode_limit_u64).unwrap_or(usize::MAX);
+    let decode_limit = usize::try_from(svc.config.pack_limits.max_pack_bytes).unwrap_or(usize::MAX);
     let body = match decode_git_request_body(req, decode_limit) {
         Ok(b) => b,
         Err(err) => return CoreResponse::wire_error(&err),
@@ -829,67 +757,8 @@ pub(super) async fn handle_git_receive_pack(
         return CoreResponse::wire_error(&err);
     }
 
-    let pack_id = svc.next_tid().to_string();
-    let should_offload = !parsed.pack.is_empty()
-        && (parsed.pack.len() as u64) > svc.config.compute_offload_threshold_bytes
-        && svc.config.compute_offload.is_some();
-
-    let source = if should_offload && let Some(offload) = &svc.config.compute_offload {
-        let snapshot_key = match compute::stage_git_snapshot(svc, &target.repo.did).await {
-            Ok(key) => key,
-            Err(err) => return CoreResponse::wire_error(&err),
-        };
-        let staging_key = format!("staging/packs/{}/{pack_id}.pack", target.repo.did);
-        if let Err(err) = svc
-            .objects
-            .put(
-                &staging_key,
-                Bytes::copy_from_slice(parsed.pack),
-                PutOptions::default(),
-            )
-            .await
-        {
-            compute::delete_staged_objects_best_effort(svc, &target.repo.did, &[snapshot_key])
-                .await;
-            let fail_statuses: Vec<RefStatus> = statuses
-                .into_iter()
-                .map(|s| RefStatus::ng(s.ref_name, format!("pack staging failed: {err}")))
-                .collect();
-            return receive_pack_report_response(
-                Err("pack storage error"),
-                &fail_statuses,
-                &parsed.caps,
-            );
-        }
-
-        let offload_req = HeavyIngestRequest {
-            repo_did: target.repo.did.clone(),
-            object_format: target.repo.object_format,
-            staging_key: Some(staging_key.clone()),
-            ref_commands: valid_updates.clone(),
-            snapshot_key: Some(snapshot_key.clone()),
-        };
-        let ingest_res = offload.ingest_heavy_pack(offload_req).await;
-        compute::delete_staged_objects_best_effort(
-            svc,
-            &target.repo.did,
-            &[staging_key, snapshot_key],
-        )
-        .await;
-
-        let summary = match ingest_res {
-            Ok(summary) => summary,
-            Err(err) => {
-                let msg = err.to_string();
-                let fail_statuses = mark_ok_statuses_ng(statuses, "unpack failed");
-                return receive_pack_report_response(Err(&msg), &fail_statuses, &parsed.caps);
-            }
-        };
-        ReceivePackSource::Offloaded {
-            summary,
-            already_checked_bytes: parsed.pack.len() as u64,
-        }
-    } else if !parsed.pack.is_empty() {
+    let source = if !parsed.pack.is_empty() {
+        let pack_id = svc.next_tid().to_string();
         let reader = svc.pack_reader(&target.repo);
         match ingest_pack(
             parsed.pack,
@@ -940,9 +809,13 @@ pub(super) async fn handle_git_receive_pack(
                     inline_bytes,
                 );
                 ReceivePackSource::Local {
-                    meta,
-                    objects: ingested.objects,
-                    commits: ingested.commits,
+                    pack: PushPack {
+                        meta,
+                        index: PackIndex::Inline {
+                            objects: ingested.objects,
+                            commits: ingested.commits,
+                        },
+                    },
                     remote_pack_cleanup,
                 }
             }
@@ -1031,20 +904,17 @@ pub(super) async fn handle_git_upload_archive(
                     let mut resp = CoreResponse {
                         status: StatusCode::OK,
                         headers: HeaderMap::new(),
-                        body: CoreBody::compute_stream(ComputeStreamSpec::Archive {
-                            repo_did: target.repo.did.clone(),
-                            object_format: target.repo.object_format,
-                            snapshot_key,
-                            refspec,
-                            prefix,
-                            format: format.as_str().to_owned(),
-                            git_wire: true,
-                            visibility: None,
-                            service_url: None,
-                            if_none_match: None,
-                            if_range: None,
-                            range: None,
-                        }),
+                        body: CoreBody::compute_stream(ComputeStreamSpec::Archive(
+                            ArchiveComputeRequest {
+                                repo_did: target.repo.did.clone(),
+                                object_format: target.repo.object_format,
+                                snapshot_key,
+                                refspec,
+                                prefix,
+                                format: format.as_str().to_owned(),
+                                wire: ArchiveWireMode::GitUploadArchive,
+                            },
+                        )),
                     }
                     .with_static_header(
                         header::CONTENT_TYPE,

@@ -4,10 +4,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use bytes::Bytes;
 use futures::executor::block_on;
 use http::{HeaderMap, StatusCode};
-use prusik_git::{CompactionPolicy, write_flush, write_str};
+use prusik_git::{write_flush, write_str};
 use prusik_ports::{
-    Clock, CompactionRequest, CompactionSummary, ComputeOffload, HeavyIngestRequest, HttpClient,
-    HttpResponse, LocalForkRequest, ObjectStore, PortError, PreparedPackSummary, RegistryStore,
+    Clock, CompactionRequest, ComputeOffload, HttpClient, HttpResponse, LocalForkRequest,
+    ObjectStore, OffloadedCompactionResult, PackIndex, PortError, PushPack, RegistryStore,
     RemoteSyncRequest, RemoteSyncSummary, RepoMetaStore, portable_async_trait,
 };
 use prusik_reads::ReadBudgets;
@@ -15,8 +15,8 @@ use prusik_types::{ObjectFormat, ObjectKind, Oid, PackLimits, RepoDid, StorageQu
 use serde_json::json;
 
 use super::harness::*;
+use crate::CoreRequest;
 use crate::domain::compute::{self, ComputeContext};
-use crate::{CoreRequest, RuntimeProfile};
 
 fn install_mock_git_v2_remote(
     http: &MockHttp,
@@ -488,12 +488,9 @@ impl StatelessComputeOffload {
     fn context(&self) -> ComputeContext {
         ComputeContext {
             objects: Arc::clone(&self.objects) as Arc<dyn ObjectStore>,
-            meta: None,
-            registry: None,
             http: Arc::clone(&self.http) as Arc<dyn HttpClient>,
             clock: Arc::clone(&self.clock) as Arc<dyn Clock>,
             entropy: Arc::new(SeededEntropy::new(41)),
-            compaction_policy: CompactionPolicy::default(),
             pack_limits: PackLimits::native_default(),
         }
     }
@@ -501,16 +498,10 @@ impl StatelessComputeOffload {
 
 #[portable_async_trait]
 impl ComputeOffload for StatelessComputeOffload {
-    async fn ingest_heavy_pack(
+    async fn run_compaction(
         &self,
-        req: HeavyIngestRequest,
-    ) -> Result<PreparedPackSummary, PortError> {
-        compute::execute_ingest_pack(&self.context(), req)
-            .await
-            .map_err(|e| PortError::Internal(e.to_string()))
-    }
-
-    async fn run_compaction(&self, req: CompactionRequest) -> Result<CompactionSummary, PortError> {
+        req: CompactionRequest,
+    ) -> Result<OffloadedCompactionResult, PortError> {
         compute::execute_compact(&self.context(), req)
             .await
             .map_err(|e| PortError::Internal(e.to_string()))
@@ -540,7 +531,10 @@ fn wasm_profile_with_compute_offload_discovers_sha256_and_uses_worker_limits() {
         let now_secs = 1_780_309_900i64;
         let clock = Arc::new(ManualClock::new((now_secs as u64) * 1_000_000));
         let objects = Arc::new(MemObjects::new());
-        let meta = Arc::new(MemMeta::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
+        let meta = Arc::new(
+            MemMeta::with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+                .with_objects(Arc::clone(&objects) as Arc<dyn ObjectStore>),
+        );
         let registry = Arc::new(MemRegistry::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
         let worker_http = Arc::new(MockHttp::new());
 
@@ -572,7 +566,6 @@ fn wasm_profile_with_compute_offload_discovers_sha256_and_uses_worker_limits() {
                 registry,
             },
             move |cfg| {
-                cfg.runtime_profile = RuntimeProfile::Wasm;
                 // Deliberately tiny control-plane pack limits (smaller than the
                 // 6-object remote pack) so leaking control-plane limits into
                 // `run_remote_sync` would fail ingestion!
@@ -656,9 +649,10 @@ fn local_fork_offloads_when_exceeding_budget_and_stays_inline_when_small() {
         let now_secs = 1_780_309_900i64;
         let clock_small = Arc::new(ManualClock::new((now_secs as u64) * 1_000_000));
         let objs_small = Arc::new(MemObjects::new());
-        let meta_small = Arc::new(MemMeta::with_clock(
-            Arc::clone(&clock_small) as Arc<dyn Clock>
-        ));
+        let meta_small = Arc::new(
+            MemMeta::with_clock(Arc::clone(&clock_small) as Arc<dyn Clock>)
+                .with_objects(Arc::clone(&objs_small) as Arc<dyn ObjectStore>),
+        );
         let reg_small = Arc::new(MemRegistry::with_clock(
             Arc::clone(&clock_small) as Arc<dyn Clock>
         ));
@@ -721,7 +715,10 @@ fn local_fork_offloads_when_exceeding_budget_and_stays_inline_when_small() {
         //    cleans up the staged snapshot!
         let clock_big = Arc::new(ManualClock::new((now_secs as u64) * 1_000_000));
         let objs_big = Arc::new(MemObjects::new());
-        let meta_big = Arc::new(MemMeta::with_clock(Arc::clone(&clock_big) as Arc<dyn Clock>));
+        let meta_big = Arc::new(
+            MemMeta::with_clock(Arc::clone(&clock_big) as Arc<dyn Clock>)
+                .with_objects(Arc::clone(&objs_big) as Arc<dyn ObjectStore>),
+        );
         let reg_big = Arc::new(MemRegistry::with_clock(
             Arc::clone(&clock_big) as Arc<dyn Clock>
         ));
@@ -804,7 +801,10 @@ fn local_fork_offloads_when_exceeding_budget_and_stays_inline_when_small() {
         //    remote pack object!
         let clock_q = Arc::new(ManualClock::new((now_secs as u64) * 1_000_000));
         let objs_q = Arc::new(MemObjects::new());
-        let meta_q = Arc::new(MemMeta::with_clock(Arc::clone(&clock_q) as Arc<dyn Clock>));
+        let meta_q = Arc::new(
+            MemMeta::with_clock(Arc::clone(&clock_q) as Arc<dyn Clock>)
+                .with_objects(Arc::clone(&objs_q) as Arc<dyn ObjectStore>),
+        );
         let reg_q = Arc::new(MemRegistry::with_clock(
             Arc::clone(&clock_q) as Arc<dyn Clock>
         ));
@@ -854,21 +854,24 @@ fn local_fork_offloads_when_exceeding_budget_and_stays_inline_when_small() {
                         transition: prusik_types::RefTransition::Create { new: c2 },
                     }],
                     new_default_branch: None,
-                    pack: Some(prusik_ports::PackMeta {
-                        pack_id: "seed-q".into(),
-                        level: 0,
-                        byte_size: pack.len() as u64,
-                        object_count: ingested.object_count,
-                        inline_bytes: Some(pack),
-                        state: prusik_ports::PackState::Active,
-                        created_at_secs: now_secs,
+                    pack: Some(PushPack {
+                        meta: prusik_ports::PackMeta {
+                            pack_id: "seed-q".into(),
+                            level: 0,
+                            byte_size: pack.len() as u64,
+                            object_count: ingested.object_count,
+                            inline_bytes: Some(pack),
+                            state: prusik_ports::PackState::Active,
+                            created_at_secs: now_secs,
+                        },
+                        index: PackIndex::Inline {
+                            objects: ingested.objects,
+                            commits: ingested.commits,
+                        },
                     }),
-                    objects: ingested.objects,
-                    commits: ingested.commits,
                     record_writes: Vec::new(),
                     at_commit: None,
                     outbox: None,
-                    index_key: None,
                 },
             )
             .await

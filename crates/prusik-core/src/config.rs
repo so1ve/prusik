@@ -19,10 +19,8 @@ use url::Url;
 /// delegates ingestion to [`ComputeOffload`] when configured (8 MiB).
 pub const DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Target runtime environment profile controlling default resource limits and
-/// compute-offload decode ceilings.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// Target runtime environment profile controlling default resource limits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RuntimeProfile {
     #[default]
     Native,
@@ -85,17 +83,13 @@ struct RawKnotSettings {
     storage_quota: Option<StorageQuota>,
     #[serde(deserialize_with = "deserialize_compaction_policy")]
     compaction_policy: CompactionPolicy,
-    compute_offload_enabled: bool,
     compute_offload_threshold_bytes: Option<u64>,
-    runtime_profile: Option<RuntimeProfile>,
     admin_secret: Option<String>,
     ssh_gateway_secret: Option<String>,
 }
 
 impl RawKnotSettings {
-    fn resolve(self, default_profile: RuntimeProfile) -> KnotSettings {
-        let runtime_profile = self.runtime_profile.unwrap_or(default_profile);
-
+    fn resolve(self, profile: RuntimeProfile) -> KnotSettings {
         KnotSettings {
             hostname: self.hostname,
             service_url: self.service_url.unwrap_or_else(default_service_url),
@@ -112,14 +106,12 @@ impl RawKnotSettings {
             terms_of_service_url: self.terms_of_service_url.filter(|s| !s.is_empty()),
             trusted_indexers: self.trusted_indexers,
             storage_quota: self.storage_quota.unwrap_or_else(StorageQuota::unlimited),
-            pack_limits: runtime_profile.default_pack_limits(),
-            read_budgets: runtime_profile.default_read_budgets(),
+            pack_limits: profile.default_pack_limits(),
+            read_budgets: profile.default_read_budgets(),
             compaction_policy: self.compaction_policy,
-            compute_offload_enabled: self.compute_offload_enabled,
             compute_offload_threshold_bytes: self
                 .compute_offload_threshold_bytes
                 .unwrap_or(DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES),
-            runtime_profile,
             admin_secret: self.admin_secret.filter(|s| !s.is_empty()),
             ssh_gateway_secret: self.ssh_gateway_secret.filter(|s| !s.is_empty()),
         }
@@ -130,7 +122,7 @@ impl RawKnotSettings {
 /// Workers (`prusik-wasm`) deployments.
 ///
 /// Defaults `default_object_format` to [`ObjectFormat::Sha1`], and derives
-/// `pack_limits` and `read_budgets` from `runtime_profile`.
+/// `pack_limits` and `read_budgets` from the target [`RuntimeProfile`].
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct KnotSettings {
     pub hostname: String,
@@ -156,13 +148,10 @@ pub struct KnotSettings {
     pub read_budgets: ReadBudgets,
     /// Thresholds and retirement grace window for LSM packfile compaction.
     pub compaction_policy: CompactionPolicy,
-    /// Indicates whether compute offload should be wired when available in the
-    /// host runtime (e.g., Cloudflare Containers / external HTTP offload).
-    pub compute_offload_enabled: bool,
-    /// Incoming packfile size threshold for delegating `git-receive-pack` to
-    /// [`KnotConfig::compute_offload`] (default: 8 MiB).
+    /// Incoming packfile / active pack size threshold for offloading heavy Git
+    /// reads, forks, and pushes to [`KnotConfig::compute_offload`] (default:
+    /// 8 MiB).
     pub compute_offload_threshold_bytes: u64,
-    pub runtime_profile: RuntimeProfile,
     /// Optional HTTP Basic admin password (`admin:<secret>`) enabling admin and
     /// foster endpoints.
     pub admin_secret: Option<String>,
@@ -189,9 +178,7 @@ impl Default for KnotSettings {
             pack_limits: PackLimits::native_default(),
             read_budgets: ReadBudgets::default(),
             compaction_policy: CompactionPolicy::default(),
-            compute_offload_enabled: false,
             compute_offload_threshold_bytes: DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES,
-            runtime_profile: RuntimeProfile::Native,
             admin_secret: None,
             ssh_gateway_secret: None,
         }
@@ -223,12 +210,10 @@ impl fmt::Debug for KnotSettings {
             .field("pack_limits", &self.pack_limits)
             .field("read_budgets", &self.read_budgets)
             .field("compaction_policy", &self.compaction_policy)
-            .field("compute_offload_enabled", &self.compute_offload_enabled)
             .field(
                 "compute_offload_threshold_bytes",
                 &self.compute_offload_threshold_bytes,
             )
-            .field("runtime_profile", &self.runtime_profile)
             .field(
                 "admin_secret",
                 &self.admin_secret.as_ref().map(|_| "<redacted>"),
@@ -252,15 +237,14 @@ impl KnotSettings {
         }
     }
 
-    /// Deserializes [`KnotSettings`] from JSON, falling back to
-    /// `default_profile` (and its default `pack_limits` / `read_budgets`) when
-    /// `runtime_profile` is omitted from the JSON payload.
+    /// Deserializes [`KnotSettings`] from JSON using `profile`'s default
+    /// `pack_limits` and `read_budgets`.
     pub fn from_json_for_profile(
         json: &str,
-        default_profile: RuntimeProfile,
+        profile: RuntimeProfile,
     ) -> Result<Self, serde_json::Error> {
         let raw: RawKnotSettings = serde_json::from_str(json)?;
-        Ok(raw.resolve(default_profile))
+        Ok(raw.resolve(profile))
     }
 
     /// Returns the PLC directory URL used for identity resolution.
