@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en" data-theme="dark" data-overlayscrollbars-initialize>
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+		<script>
+			(function () {
+				try {
+					var saved = localStorage.getItem('prusik:theme');
+					var theme =
+						saved === 'light' || saved === 'dark'
+							? saved
+							: window.matchMedia('(prefers-color-scheme: light)').matches
+								? 'light'
+								: 'dark';
+					document.documentElement.dataset.theme = theme;
+				} catch (e) {}
+			})();
+		</script>
+		%sveltekit.head%
+	</head>
+	<body data-overlayscrollbars-initialize>
+		<div style="display: contents">%sveltekit.body%</div>
+	</body>
+</html>

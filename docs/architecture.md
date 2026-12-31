@@ -13,7 +13,8 @@
 
 - `crates/` — Twelve production crates plus shared test support: nine portable WASM-compatible crates (`prusik-types`, `prusik-ports`, `prusik-atproto`, `prusik-protocol`, `prusik-git`, `prusik-reads`, `prusik-sqlite`, `prusik-core`, and the `prusik-wasm` edge bridge, with `crates/prusik-core/src/` organized into `access/`, `domain/`, `social/`, `store/`, and `transport/`), the `prusik-macros` proc-macro crate, native SSH transport (`prusik-ssh`), the unified native crate (`crates/prusik`, organized into `http/`, `compute/`, `storage/`, `ssh_gateway.rs`, `http_proxy.rs`, and `admin.rs`), and shared dev test support (`prusik-testutil`).
 - `sql/` — Shared SQLite schemas for per-repo (`sql/repo/`, `0001_init.sql` through `0004_maintenance_state.sql`), registry (`sql/registry/`), and firehose (`sql/firehose/`) stores, embedded as canonical migrations by `crates/prusik-sqlite`.
-- `worker/` — Zero-dependency Cloudflare Worker (`prusik-knot`) organized under `worker/src/` into `do/` (Durable Objects: `sql-host.ts` binary row bridge, `repo/{index,alarm,snapshot,staged-index}.ts`, `registry.ts`, `firehose.ts`, and `compute-container.ts`), `runtime/` (WASM, R2, compute offload, streaming HTTP, and queue bridges), `lib/` (encoding, errors, `r2-chunked-writer.ts`, SSRF, and stream helpers), and generated `wasm-pkg/`.
+- `worker/` — Zero-dependency Cloudflare Worker (`prusik-knot`) organized under `worker/src/` into `do/` (Durable Objects: `sql-host.ts` binary row bridge, `repo/{index,alarm,snapshot,staged-index}.ts`, `registry.ts`, `firehose.ts`, and `compute-container.ts`), `runtime/` (WASM, R2, compute offload, streaming HTTP, and queue bridges), `lib/` (encoding, errors, `r2-chunked-writer.ts`, SSRF, and stream helpers), and generated `wasm-pkg/`, plus Workers Static Assets serving `web/build/` for browser HTML navigation while preserving plain-text `curl /`, XRPC, ATProto, Git Smart HTTP, and Git LFS routes.
+- `web/` — Optional read-only SvelteKit 5 SPA (`prusik-web`) talking strictly to public Tangled 1.0 XRPC endpoints (`describeKnot`, `sync.listRepos`, `repo.getRecord`, `repo.listRecords`, `org.tangled.git.*`), built as static assets (`web/build/`) with zero Rust core dependencies.
 - [`Dockerfile`](../Dockerfile) — Single multi-stage distroless build producing `/usr/local/bin/prusik` (`ENTRYPOINT ["/usr/local/bin/prusik"]`, default `CMD ["serve"]`) for standalone Docker, Cloudflare Containers (`prusik compute`), Google Cloud Run (`prusik compute`), and Fly.io (`prusik ssh-gateway`).
 - `deploy/` — Production manifests: [`deploy/r2-lifecycle.json`](../deploy/r2-lifecycle.json) for 24-hour R2 `staging/` orphan cleanup, [`deploy/cloud-run.yaml`](../deploy/cloud-run.yaml) for scale-to-zero Cloud Run `prusik compute` offload, and [`deploy/fly.toml`](../deploy/fly.toml) for Fly.io `prusik ssh-gateway` deployment.
 - `docs/` — Architecture, configuration, and deployment guides (see [`docs/deploy/README.md`](deploy/README.md)).
@@ -43,10 +44,12 @@
 All Rust, Nix, and Worker checks run inside the Nix `devenv` shell:
 
 ```bash
+devenv shell -- pnpm --dir web install         # install Web UI dependencies (first run or after lockfile changes)
 devenv shell -- pnpm --dir worker install      # install Worker dev dependencies (first run or after lockfile changes)
-devenv shell -- just ci                        # full CI: Rust/Nix/TOML/actionlint/wasm32 checks + build-wasm + worker-ci
+devenv shell -- just ci                        # full CI: Rust/Nix/TOML/actionlint/wasm32 checks + build-wasm + web-ci + worker-ci
 devenv shell -- just ci-rust                   # Rust fmt, clippy, nixfmt, tombi, actionlint, wasm32 check+clippy (9 crates), cargo tests
 devenv shell -- just build-wasm                # compile and optimize prusik-wasm into worker/src/wasm-pkg/
+devenv shell -- just web-ci                    # Web UI svelte-check and static SPA build into web/build/
 devenv shell -- just worker-ci                 # Worker typecheck, vitest, cf build, cf deploy --prebuilt --dry-run
 devenv shell -- pnpm --dir worker run typecheck
 devenv shell -- pnpm --dir worker test         # workerd integration tests

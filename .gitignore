@@ -13,4 +13,7 @@ dist/
 worker/node_modules/
 worker/.cloudflare/
 worker/src/wasm-pkg/
+web/node_modules/
+web/.svelte-kit/
+web/build/
 prusik-data/

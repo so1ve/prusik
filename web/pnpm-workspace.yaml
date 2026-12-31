@@ -1,0 +1,7 @@
+minimumReleaseAgeExclude:
+  - '@fontsource-variable/geist-mono@6.0.2'
+  - '@fontsource-variable/geist@6.0.2'
+  - '@lucide/svelte@1.97.0'
+  - bits-ui@2.24.5
+  - limn-hl@0.11.0
+  - svelte@5.64.0

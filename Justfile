@@ -67,7 +67,16 @@ build-wasm:
 test:
     cargo test --workspace --locked
 
-# Run Worker typecheck, tests, build, and dry-run deploy (requires built WASM bundle)
+# Typecheck and build the read-only SvelteKit web UI into web/build/
+web-ci:
+    pnpm --dir web run check
+    pnpm --dir web run build
+
+# Build the read-only SvelteKit web UI into web/build/
+build-web:
+    pnpm --dir web run build
+
+# Run Worker typecheck, tests, build, and dry-run deploy (requires built WASM and web bundles)
 worker-ci:
     pnpm --dir worker run typecheck
     pnpm --dir worker test
@@ -77,8 +86,8 @@ worker-ci:
 # Run Rust, Nix, TOML, GitHub Actions, and WASM compile checks
 ci-rust: lint nixfmt-check tombi actionlint check-wasm test
 
-# Run full local CI checks (Rust + WASM build + Worker)
-ci: ci-rust build-wasm worker-ci
+# Run full local CI checks (Rust + WASM build + Web UI + Worker)
+ci: ci-rust build-wasm web-ci worker-ci
 
 # Regenerate CHANGELOG.md using git-cliff (optionally previewing a release tag like 0.2.0)
 changelog version="":
@@ -114,15 +123,17 @@ bump version:
         throw new Error("failed to update workspace.package.version in Cargo.toml");
       }
       fs.writeFileSync("Cargo.toml", updated);
-      const pkg = JSON.parse(fs.readFileSync("worker/package.json", "utf8"));
-      pkg.version = ver;
-      fs.writeFileSync("worker/package.json", JSON.stringify(pkg, null, 2) + "\n");
+      for (const pkgPath of ["worker/package.json", "web/package.json"]) {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+        pkg.version = ver;
+        fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n");
+      }
     ' "$ver"
     cargo update --workspace --offline
     git-cliff --tag "v${ver}" -o CHANGELOG.md
-    echo "Updated Cargo.toml, Cargo.lock, worker/package.json, and CHANGELOG.md to ${ver}."
+    echo "Updated Cargo.toml, Cargo.lock, worker/package.json, web/package.json, and CHANGELOG.md to ${ver}."
     echo "Next: review diff, then run:"
-    echo "  git add Cargo.toml Cargo.lock worker/package.json CHANGELOG.md"
+    echo "  git add Cargo.toml Cargo.lock worker/package.json web/package.json CHANGELOG.md"
     echo "  git commit -m \"chore(release): v${ver}\""
     echo "  just tag ${ver}"
     echo "  git push origin main v${ver}"
