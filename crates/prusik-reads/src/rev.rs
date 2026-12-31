@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use prusik_ports::RefSnapshot;
+use prusik_ports::{ObjectData, RefSnapshot};
 use prusik_types::{BranchName, ObjectKind, Oid, RefName, TagName, UnixSeconds};
 
 use crate::error::ReadsError;
-use crate::objects::{Commit, MAX_TAG_DEPTH, Peeled, parse_commit, parse_tag};
+use crate::objects::{Commit, MAX_TAG_DEPTH, ParsedTag, Peeled, parse_commit, parse_tag};
 use crate::wire::{
     AnnotationOut, BranchInfoOut, BranchOut, DefaultBranchOut, GetBranchParams, GetTagParams,
     ListBranchesOut, ListBranchesParams, ListRefsOut, ListRefsParams, ListTagsOut, ListTagsParams,
@@ -38,56 +38,72 @@ fn is_valid_revspec_chars(raw: &str) -> bool {
             .all(|c| !c.is_control() && !c.is_whitespace() && c != '\0')
 }
 
-fn decode_branch_tip(
-    name: BranchName,
-    target: Oid,
-    kind: ObjectKind,
-    bytes: &[u8],
-) -> Result<(UnixSeconds, BranchInfoOut), ReadsError> {
-    match kind {
-        ObjectKind::Commit => {
-            let commit: Commit = parse_commit(target, bytes)?;
-            let created_at = commit.committer.time;
-            Ok((
-                created_at,
-                BranchInfoOut {
-                    name,
-                    oid: commit.id,
-                    message: commit.message,
-                    author: SignatureOut::of(&commit.author),
-                    committer: SignatureOut::of(&commit.committer),
-                },
-            ))
+enum ParsedBranchTip {
+    Commit(Commit),
+    Tag(ParsedTag),
+    Other,
+}
+
+impl ParsedBranchTip {
+    fn parse(target: Oid, kind: ObjectKind, bytes: &[u8]) -> Result<Self, ReadsError> {
+        match kind {
+            ObjectKind::Commit => Ok(Self::Commit(parse_commit(target, bytes)?)),
+            ObjectKind::Tag => Ok(Self::Tag(parse_tag(target.format(), bytes)?)),
+            ObjectKind::Tree | ObjectKind::Blob => Ok(Self::Other),
         }
-        ObjectKind::Tag => {
-            let tag = parse_tag(target.format(), bytes)?;
-            let created_at = tag
+    }
+
+    fn created_at(&self) -> UnixSeconds {
+        match self {
+            Self::Commit(commit) => commit.committer.time,
+            Self::Tag(tag) => tag
                 .tagger
                 .as_ref()
                 .map(|t| t.time)
-                .unwrap_or(UnixSeconds::new(0));
-            Ok((
-                created_at,
-                BranchInfoOut {
-                    name,
-                    oid: target,
-                    message: tag.message.trim_end().to_owned(),
-                    author: SignatureOut::zero(),
-                    committer: SignatureOut::zero(),
-                },
-            ))
+                .unwrap_or(UnixSeconds::new(0)),
+            Self::Other => UnixSeconds::new(0),
         }
-        _ => Ok((
-            UnixSeconds::new(0),
-            BranchInfoOut {
+    }
+
+    fn to_branch_info(&self, name: BranchName, target: Oid) -> BranchInfoOut {
+        match self {
+            Self::Commit(commit) => BranchInfoOut {
+                name,
+                oid: commit.id,
+                message: commit.message.clone(),
+                author: SignatureOut::of(&commit.author),
+                committer: SignatureOut::of(&commit.committer),
+            },
+            Self::Tag(tag) => BranchInfoOut {
+                name,
+                oid: target,
+                message: tag.message.trim_end().to_owned(),
+                author: SignatureOut::zero(),
+                committer: SignatureOut::zero(),
+            },
+            Self::Other => BranchInfoOut {
                 name,
                 oid: target,
                 message: String::new(),
                 author: SignatureOut::zero(),
                 committer: SignatureOut::zero(),
             },
-        )),
+        }
     }
+}
+
+enum TagSlot {
+    Resolved(UnixSeconds, TagInfoOut),
+    Annotated {
+        name: TagName,
+        target: Oid,
+        created_at: UnixSeconds,
+        raw_message: String,
+        annotation: AnnotationOut,
+        cur_oid: Oid,
+        expected_kind: Option<ObjectKind>,
+        peeled: Option<(Oid, String, SignatureOut)>,
+    },
 }
 
 impl GitReadEngine {
@@ -151,32 +167,98 @@ impl GitReadEngine {
             .filter_map(|(ref_name, &target)| ref_name.branch_name().map(|branch| (branch, target)))
             .collect();
 
-        let targets: Vec<Oid> =
-            dedup_oids(&branch_refs.iter().map(|(_, oid)| *oid).collect::<Vec<_>>());
-        let loaded = if targets.is_empty() {
-            HashMap::new()
-        } else {
-            self.objects
-                .read_batch(&targets, crate::MAX_METADATA_OBJECT_BYTES)
-                .await?
-        };
-
-        let mut branches: Vec<(UnixSeconds, BranchInfoOut)> = Vec::with_capacity(branch_refs.len());
-        for (branch_name, target) in branch_refs {
-            let Some((kind, bytes)) = loaded.get(&target) else {
-                return Err(ReadsError::ObjectNotFound(target));
-            };
-            branches.push(decode_branch_tip(branch_name, target, *kind, bytes)?);
+        if branch_refs.is_empty() {
+            return Ok(ListBranchesOut {
+                branches: Vec::new(),
+                cursor: None,
+                total: 0,
+                default_branch: Some(snapshot.default_branch),
+            });
         }
 
-        branches.sort_by(|(t_a, a), (t_b, b)| t_b.cmp(t_a).then_with(|| a.name.cmp(&b.name)));
-        let total = branches.len();
-        let page = branches
+        let targets = dedup_oids(&branch_refs.iter().map(|(_, oid)| *oid).collect::<Vec<_>>());
+        let mut timestamps: HashMap<Oid, UnixSeconds> = self
+            .meta
+            .prefetch_commit_graph(&self.repo, &targets, &targets, targets.len())
+            .await?
+            .into_iter()
+            .map(|row| (row.oid, UnixSeconds::new(row.committer_time)))
+            .collect();
+
+        // Defensive fallback for any branch tip missing from `git_commits`
+        // (e.g. unindexed repo or branch pointing to a non-commit object).
+        let missing_targets: Vec<Oid> = targets
+            .iter()
+            .copied()
+            .filter(|oid| !timestamps.contains_key(oid))
+            .collect();
+        let mut fallback_tips: HashMap<Oid, ParsedBranchTip> =
+            HashMap::with_capacity(missing_targets.len());
+        if !missing_targets.is_empty() {
+            let loaded = self
+                .objects
+                .read_batch(&missing_targets, crate::MAX_METADATA_OBJECT_BYTES)
+                .await?;
+            for oid in missing_targets {
+                let Some((kind, bytes)) = loaded.get(&oid) else {
+                    return Err(ReadsError::ObjectNotFound(oid));
+                };
+                let parsed = ParsedBranchTip::parse(oid, *kind, bytes)?;
+                timestamps.insert(oid, parsed.created_at());
+                fallback_tips.insert(oid, parsed);
+            }
+        }
+
+        let mut ranked: Vec<(UnixSeconds, BranchName, Oid)> = branch_refs
+            .into_iter()
+            .map(|(name, target)| {
+                let created_at = timestamps
+                    .get(&target)
+                    .copied()
+                    .unwrap_or(UnixSeconds::new(0));
+                (created_at, name, target)
+            })
+            .collect();
+
+        ranked.sort_by(|(t_a, name_a, _), (t_b, name_b, _)| {
+            t_b.cmp(t_a).then_with(|| name_a.cmp(name_b))
+        });
+        let total = ranked.len();
+        let page_entries: Vec<(BranchName, Oid)> = ranked
             .into_iter()
             .skip(offset)
             .take(limit)
-            .map(|(_, info)| info)
+            .map(|(_, name, target)| (name, target))
             .collect();
+
+        let page_needed = dedup_oids(
+            &page_entries
+                .iter()
+                .map(|(_, oid)| *oid)
+                .filter(|oid| !fallback_tips.contains_key(oid))
+                .collect::<Vec<_>>(),
+        );
+        let page_loaded = if page_needed.is_empty() {
+            HashMap::new()
+        } else {
+            self.objects
+                .read_batch(&page_needed, crate::MAX_METADATA_OBJECT_BYTES)
+                .await?
+        };
+
+        let mut page = Vec::with_capacity(page_entries.len());
+        for (name, target) in page_entries {
+            if let Some(parsed) = fallback_tips.get(&target) {
+                page.push(parsed.to_branch_info(name, target));
+            } else {
+                let Some((kind, bytes)) = page_loaded.get(&target) else {
+                    return Err(ReadsError::ObjectNotFound(target));
+                };
+                page.push(
+                    ParsedBranchTip::parse(target, *kind, bytes)?.to_branch_info(name, target),
+                );
+            }
+        }
 
         Ok(ListBranchesOut {
             branches: page,
@@ -209,7 +291,7 @@ impl GitReadEngine {
             .load_commit(tip)
             .await
             .map_err(|err| err.map_domain_miss(|| ReadsError::BranchNotFound))?;
-        let total_commits = self.count_reachable_commits(tip).await?;
+        let total_commits = self.count_reachable_commits(tip, &commit.parents).await?;
 
         Ok(BranchOut {
             name: branch,
@@ -233,13 +315,81 @@ impl GitReadEngine {
             .filter_map(|(ref_name, &target)| ref_name.tag_name().map(|tag| (tag, target)))
             .collect();
 
-        let mut tags = self.read_tags_batch(tag_refs).await?;
-        tags.sort_by(|(t_a, a), (t_b, b)| t_b.cmp(t_a).then_with(|| a.name.cmp(&b.name)));
-        let total = tags.len();
-        let page = tags
+        if tag_refs.is_empty() {
+            return Ok(ListTagsOut {
+                tags: Vec::new(),
+                cursor: None,
+                total: 0,
+            });
+        }
+
+        let targets = dedup_oids(&tag_refs.iter().map(|(_, oid)| *oid).collect::<Vec<_>>());
+        let mut timestamps: HashMap<Oid, UnixSeconds> = self
+            .meta
+            .prefetch_commit_graph(&self.repo, &targets, &targets, targets.len())
+            .await?
+            .into_iter()
+            .map(|row| (row.oid, UnixSeconds::new(row.committer_time)))
+            .collect();
+
+        // Read object bodies only for targets absent from `git_commits`
+        // (annotated tags, unindexed commits, or non-commit targets).
+        let missing_targets: Vec<Oid> = targets
+            .iter()
+            .copied()
+            .filter(|oid| !timestamps.contains_key(oid))
+            .collect();
+        let loaded = if missing_targets.is_empty() {
+            HashMap::new()
+        } else {
+            let map = self
+                .objects
+                .read_batch(&missing_targets, crate::MAX_METADATA_OBJECT_BYTES)
+                .await?;
+            for oid in missing_targets {
+                let Some((kind, bytes)) = map.get(&oid) else {
+                    return Err(ReadsError::ObjectNotFound(oid));
+                };
+                let created_at = match *kind {
+                    ObjectKind::Tag => parse_tag(oid.format(), bytes)?
+                        .tagger
+                        .as_ref()
+                        .map(|t| t.time)
+                        .unwrap_or(UnixSeconds::new(0)),
+                    ObjectKind::Commit => parse_commit(oid, bytes)?.committer.time,
+                    ObjectKind::Tree | ObjectKind::Blob => UnixSeconds::new(0),
+                };
+                timestamps.insert(oid, created_at);
+            }
+            map
+        };
+
+        let mut ranked: Vec<(UnixSeconds, TagName, Oid)> = tag_refs
+            .into_iter()
+            .map(|(name, target)| {
+                let created_at = timestamps
+                    .get(&target)
+                    .copied()
+                    .unwrap_or(UnixSeconds::new(0));
+                (created_at, name, target)
+            })
+            .collect();
+
+        ranked.sort_by(|(t_a, name_a, _), (t_b, name_b, _)| {
+            t_b.cmp(t_a).then_with(|| name_a.cmp(name_b))
+        });
+        let total = ranked.len();
+        let page_refs: Vec<(TagName, Oid)> = ranked
             .into_iter()
             .skip(offset)
             .take(limit)
+            .map(|(_, name, target)| (name, target))
+            .collect();
+
+        let page = self
+            .read_tags_with_loaded(page_refs, loaded)
+            .await?
+            .into_iter()
             .map(|(_, info)| info)
             .collect();
 
@@ -268,7 +418,7 @@ impl GitReadEngine {
             .copied()
             .ok_or(ReadsError::RefNotFound)?;
         let (_, info) = self
-            .read_tags_batch(vec![(tag_name, target)])
+            .read_tags_with_loaded(vec![(tag_name, target)], HashMap::new())
             .await?
             .into_iter()
             .next()
@@ -754,44 +904,33 @@ impl GitReadEngine {
         Ok(false)
     }
 
-    async fn count_reachable_commits(&self, tip: Oid) -> Result<usize, ReadsError> {
-        let batch_limit = self.budgets.max_object_cache_entries.max(256);
+    async fn count_reachable_commits(
+        &self,
+        tip: Oid,
+        tip_parents: &[Oid],
+    ) -> Result<usize, ReadsError> {
+        let indexed = self.meta.count_reachable_commits(&self.repo, tip).await?;
+        if indexed > 0 {
+            return Ok(usize::try_from(indexed).unwrap_or(usize::MAX));
+        }
+
+        // Fallback when `tip` is absent from the commit-graph index: walk
+        // commit objects level-by-level in batches.
         let mut seen: HashSet<Oid> = HashSet::from([tip]);
-        let mut frontier: Vec<Oid> = vec![tip];
-
+        let mut frontier: Vec<Oid> = Vec::new();
+        for &parent in tip_parents {
+            if seen.insert(parent) {
+                frontier.push(parent);
+            }
+        }
         while !frontier.is_empty() {
-            let mut parents_map: HashMap<Oid, Vec<Oid>> = HashMap::new();
-            let rows = self
-                .meta
-                .prefetch_commit_graph(&self.repo, &frontier, &[], batch_limit)
-                .await?;
-            for row in rows {
-                parents_map.entry(row.oid).or_insert(row.parents);
-            }
-
-            let still_missing: Vec<Oid> = frontier
-                .iter()
-                .copied()
-                .filter(|oid| !parents_map.contains_key(oid))
-                .collect();
-            if !still_missing.is_empty() {
-                let commits = self.load_commits_batch(&still_missing).await?;
-                for commit in commits {
-                    parents_map.insert(commit.id, commit.parents);
-                }
-            }
-
-            let mut in_mem: VecDeque<Oid> = frontier.into();
-            let mut next_frontier: Vec<Oid> = Vec::new();
-            while let Some(cur) = in_mem.pop_front() {
-                if let Some(parents) = parents_map.remove(&cur) {
-                    for parent in parents {
-                        if seen.insert(parent) {
-                            in_mem.push_back(parent);
-                        }
+            let commits = self.load_commits_batch(&frontier).await?;
+            let mut next_frontier = Vec::new();
+            for commit in commits {
+                for parent in commit.parents {
+                    if seen.insert(parent) {
+                        next_frontier.push(parent);
                     }
-                } else {
-                    next_frontier.push(cur);
                 }
             }
             frontier = next_frontier;
@@ -800,33 +939,41 @@ impl GitReadEngine {
         Ok(seen.len())
     }
 
-    async fn read_tags_batch(
+    async fn read_tags_with_loaded(
         &self,
         items: Vec<(TagName, Oid)>,
+        mut loaded: HashMap<Oid, ObjectData>,
     ) -> Result<Vec<(UnixSeconds, TagInfoOut)>, ReadsError> {
-        enum TagSlot {
-            Resolved(UnixSeconds, TagInfoOut),
-            Annotated {
-                name: TagName,
-                target: Oid,
-                created_at: UnixSeconds,
-                raw_message: String,
-                annotation: AnnotationOut,
-                cur_oid: Oid,
-                expected_kind: Option<ObjectKind>,
-                peeled: Option<(Oid, String, SignatureOut)>,
-            },
-        }
-
         if items.is_empty() {
             return Ok(Vec::new());
         }
 
-        let targets = dedup_oids(&items.iter().map(|(_, oid)| *oid).collect::<Vec<_>>());
-        let mut loaded = self
-            .objects
-            .read_batch(&targets, crate::MAX_METADATA_OBJECT_BYTES)
-            .await?;
+        // Batch-fetch both unfetched tag targets (indexed lightweight commits
+        // on the page) and the first peel target of any already-loaded
+        // annotated tags in one RPC.
+        let mut initial_needed = Vec::new();
+        for &(_, target) in &items {
+            if let Some((kind, bytes)) = loaded.get(&target) {
+                if *kind == ObjectKind::Tag {
+                    let tag = parse_tag(target.format(), bytes)?;
+                    if matches!(tag.target_kind, ObjectKind::Commit | ObjectKind::Tag)
+                        && !loaded.contains_key(&tag.target)
+                    {
+                        initial_needed.push(tag.target);
+                    }
+                }
+            } else {
+                initial_needed.push(target);
+            }
+        }
+        if !initial_needed.is_empty() {
+            let needed = dedup_oids(&initial_needed);
+            let more = self
+                .objects
+                .read_batch(&needed, crate::MAX_METADATA_OBJECT_BYTES)
+                .await?;
+            loaded.extend(more);
+        }
 
         let mut slots = Vec::with_capacity(items.len());
         for (name, target) in items {

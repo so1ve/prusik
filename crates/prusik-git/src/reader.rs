@@ -18,19 +18,69 @@ use crate::pack::{RawEntryKind, decode_entry_header, inflate_bounded};
 /// read (64 KiB).
 pub const DEFAULT_COALESCE_GAP_BYTES: u64 = 64 * 1024;
 
-/// Default maximum byte span of a single coalesced range read window (256 KiB).
+/// Default maximum byte span of a single coalesced range read window for the
+/// WASM profile (256 KiB).
 pub const DEFAULT_MAX_COALESCE_SPAN_BYTES: u64 = 256 * 1024;
 
-/// Maximum single remote packfile byte size eligible for per-request whole-pack
-/// caching when accessed across multiple ranges or tree levels (4 MiB).
-const MAX_WHOLE_PACK_CACHE_BYTES: u64 = 4 * 1024 * 1024;
+/// `max_pack_bytes` threshold separating the memory-constrained WASM profile
+/// from native / compute container profiles (16 MiB).
+const WASM_PACK_LIMIT_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Per-reader memory cap for cached remote packfiles (8 MiB).
-const MAX_TOTAL_PACK_CACHE_BYTES: u64 = 8 * 1024 * 1024;
+/// Maximum single remote packfile byte size eligible for whole-pack caching on
+/// the WASM profile (4 MiB).
+const WASM_MAX_WHOLE_PACK_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Maximum concurrent remote pack/range fetches issued to object storage
-/// (matches Cloudflare Workers' 6 simultaneous outbound connections limit).
-const MAX_CONCURRENT_RANGE_READS: usize = 6;
+/// Per-reader memory cap for cached remote packfiles on the WASM profile
+/// (8 MiB).
+const WASM_MAX_TOTAL_PACK_CACHE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Maximum concurrent remote pack/range fetches on the WASM profile (matches
+/// Cloudflare Workers' 6 simultaneous outbound connections limit).
+const WASM_MAX_CONCURRENT_RANGE_READS: usize = 6;
+
+/// Upper bound on total per-reader remote pack cache on native / container
+/// profiles (2 GiB).
+const NATIVE_MAX_TOTAL_PACK_CACHE_CAP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Maximum coalesced range read window on native / container profiles (4 MiB).
+const NATIVE_MAX_COALESCE_SPAN_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Maximum concurrent remote pack/range fetches on native / container profiles.
+const NATIVE_MAX_CONCURRENT_RANGE_READS: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReaderTuning {
+    max_whole_pack_cache_bytes: u64,
+    max_total_pack_cache_bytes: u64,
+    max_coalesce_span_bytes: u64,
+    max_concurrent_range_reads: usize,
+}
+
+impl ReaderTuning {
+    const fn from_limits(limits: PackLimits) -> Self {
+        if limits.max_pack_bytes <= WASM_PACK_LIMIT_THRESHOLD_BYTES {
+            Self {
+                max_whole_pack_cache_bytes: WASM_MAX_WHOLE_PACK_CACHE_BYTES,
+                max_total_pack_cache_bytes: WASM_MAX_TOTAL_PACK_CACHE_BYTES,
+                max_coalesce_span_bytes: DEFAULT_MAX_COALESCE_SPAN_BYTES,
+                max_concurrent_range_reads: WASM_MAX_CONCURRENT_RANGE_READS,
+            }
+        } else {
+            let doubled = limits.max_pack_bytes.saturating_mul(2);
+            let max_total_pack_cache_bytes = if doubled < NATIVE_MAX_TOTAL_PACK_CACHE_CAP_BYTES {
+                doubled
+            } else {
+                NATIVE_MAX_TOTAL_PACK_CACHE_CAP_BYTES
+            };
+            Self {
+                max_whole_pack_cache_bytes: limits.max_pack_bytes,
+                max_total_pack_cache_bytes,
+                max_coalesce_span_bytes: NATIVE_MAX_COALESCE_SPAN_BYTES,
+                max_concurrent_range_reads: NATIVE_MAX_CONCURRENT_RANGE_READS,
+            }
+        }
+    }
+}
 
 /// Canonical object-store key for a repository packfile.
 pub fn pack_object_key(repo: &RepoDid, pack_id: &str) -> String {
@@ -174,6 +224,7 @@ pub struct PackObjectReader {
     meta: Arc<dyn GitMetaReader>,
     objects: Arc<dyn ObjectStore>,
     limits: PackLimits,
+    tuning: ReaderTuning,
     cache: Mutex<PackCache>,
 }
 
@@ -185,12 +236,14 @@ impl PackObjectReader {
         objects: Arc<dyn ObjectStore>,
         limits: PackLimits,
     ) -> Self {
+        let tuning = ReaderTuning::from_limits(limits);
         Self {
             repo,
             format,
             meta,
             objects,
             limits,
+            tuning,
             cache: Mutex::new(PackCache {
                 loaded: false,
                 eager_whole_pack: false,
@@ -717,8 +770,8 @@ impl PackObjectReader {
             .saturating_add(*planned_whole_bytes)
             .saturating_add(pack_size);
         if pack_size > 0
-            && pack_size <= MAX_WHOLE_PACK_CACHE_BYTES
-            && projected <= MAX_TOTAL_PACK_CACHE_BYTES
+            && pack_size <= self.tuning.max_whole_pack_cache_bytes
+            && projected <= self.tuning.max_total_pack_cache_bytes
         {
             *planned_whole_bytes = planned_whole_bytes.saturating_add(pack_size);
             true
@@ -730,8 +783,9 @@ impl PackObjectReader {
     fn store_cached_remote_pack(&self, pack_id: &str, data: Bytes) {
         let mut guard = self.lock_cache();
         let len = data.len() as u64;
-        if len > MAX_WHOLE_PACK_CACHE_BYTES
-            || guard.cached_remote_bytes.saturating_add(len) > MAX_TOTAL_PACK_CACHE_BYTES
+        if len > self.tuning.max_whole_pack_cache_bytes
+            || guard.cached_remote_bytes.saturating_add(len)
+                > self.tuning.max_total_pack_cache_bytes
         {
             return;
         }
@@ -803,7 +857,7 @@ impl PackObjectReader {
             let coalesced = coalesce_ranges(
                 &ranges,
                 DEFAULT_COALESCE_GAP_BYTES,
-                DEFAULT_MAX_COALESCE_SPAN_BYTES,
+                self.tuning.max_coalesce_span_bytes,
             );
             let key = pack_object_key(&self.repo, pack_id);
 
@@ -835,7 +889,7 @@ impl PackObjectReader {
                 let objects = Arc::clone(&objects);
                 async move { fetch_remote_job(&objects, job).await }
             })
-            .buffer_unordered(MAX_CONCURRENT_RANGE_READS)
+            .buffer_unordered(self.tuning.max_concurrent_range_reads)
             .try_collect()
             .await?;
 
@@ -862,16 +916,16 @@ impl PackObjectReader {
         }
 
         for (pack_id, pack_locs) in range_pack_locs {
-            let fetched_windows = windows_by_pack
-                .get(pack_id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
+            let mut fetched_windows = windows_by_pack.remove(pack_id).unwrap_or_default();
+            fetched_windows.sort_unstable_by_key(|(w, _)| (w.start, w.end));
             for loc in pack_locs {
                 let entry_start = loc.pack_offset;
                 let entry_end = loc.pack_offset.saturating_add(loc.compressed_len);
-                let (win_range, win_bytes) = fetched_windows
-                    .iter()
-                    .find(|(w, _)| w.start <= entry_start && entry_end <= w.end)
+                let idx = fetched_windows.partition_point(|(w, _)| w.start <= entry_start);
+                let (win_range, win_bytes) = idx
+                    .checked_sub(1)
+                    .and_then(|i| fetched_windows.get(i))
+                    .filter(|(w, _)| w.start <= entry_start && entry_end <= w.end)
                     .ok_or_else(|| {
                         GitError::Pack(format!(
                             "coalesced window missing entry {entry_start}..{entry_end} in {pack_id}"

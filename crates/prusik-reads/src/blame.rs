@@ -120,6 +120,10 @@ impl BlameQueue {
 
         None
     }
+
+    fn iter_commits(&self) -> impl Iterator<Item = Oid> + '_ {
+        self.queue.iter_oids()
+    }
 }
 
 struct BlameTraceCtx {
@@ -539,7 +543,19 @@ impl GitReadEngine {
         ctx: &mut BlameTraceCtx,
     ) -> Result<(), ReadsError> {
         let lite = ctx.cache.commit_lite(self, step.commit).await?;
+        ctx.cache.ensure_commits(self, &lite.parents).await?;
         let dir = target_path.dir.as_ref();
+        if ctx.cache.needs_step_trees(&lite, dir) {
+            ctx.cache
+                .prefetch_frontier_trees(
+                    self,
+                    step.commit,
+                    queue.iter_commits(),
+                    dir,
+                    ctx.budget.remaining_steps().saturating_add(1),
+                )
+                .await;
+        }
         let Some(suspect_blob) = self
             .file_blob_at(&mut ctx.cache, lite.tree, dir, target_path.file_name)
             .await?
@@ -547,8 +563,6 @@ impl GitReadEngine {
             ctx.attribute(step.commit, step.spans);
             return Ok(());
         };
-
-        ctx.cache.ensure_commits(self, &lite.parents).await?;
 
         // Fast path: first-parent TREESAME check without reading blobs.
         if let Some((first_parent, committer_time)) = self
@@ -603,15 +617,6 @@ impl GitReadEngine {
         target_path: &BlamePath<'_>,
         suspect_blob: Oid,
     ) -> Result<Vec<Origin>, ReadsError> {
-        if lite.parents.len() > 1 {
-            let mut parent_trees = Vec::with_capacity(lite.parents.len());
-            for &parent_oid in &lite.parents {
-                let parent_lite = cache.commit_lite(self, parent_oid).await?;
-                parent_trees.push(parent_lite.tree);
-            }
-            cache.ensure_trees(self, &parent_trees).await?;
-        }
-
         let dir = target_path.dir.as_ref();
         let mut origins = Vec::with_capacity(lite.parents.len());
         for &parent_oid in &lite.parents {

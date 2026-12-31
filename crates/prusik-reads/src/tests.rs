@@ -1179,8 +1179,11 @@ fn batched_reads_eliminate_n_plus_one_rpcs_and_enable_pack_cache() {
         assert_eq!(seeded.objects.read_calls(), 0);
         assert!(seeded.objects.read_batch_calls() <= 2);
 
-        // get_branch: count_reachable_commits uses prefetch_commit_graph (no
-        // per-commit N+1 reads)
+        // get_branch: count_reachable_commits uses 1-RPC GitMetaReader method
+        // (no prefetch_commit_graph loop and no ancestor object reads)
+        let saved_c1 = seeded.objects.remove(&seeded.c1).unwrap();
+        let saved_c2 = seeded.objects.remove(&seeded.c2).unwrap();
+        let saved_c3 = seeded.objects.remove(&seeded.c3).unwrap();
         seeded.objects.reset_counts();
         seeded.meta.reset_counts();
         let branch = engine
@@ -1190,9 +1193,12 @@ fn batched_reads_eliminate_n_plus_one_rpcs_and_enable_pack_cache() {
             .await
             .unwrap();
         assert_eq!(branch.total_commits, 4);
-        assert_eq!(seeded.meta.prefetch_calls(), 1);
+        assert_eq!(seeded.meta.prefetch_calls(), 0);
         assert_eq!(seeded.objects.read_calls(), 1); // only tip commit body
         assert_eq!(seeded.objects.read_batch_calls(), 0);
+        seeded.objects.restore(seeded.c1, saved_c1);
+        seeded.objects.restore(seeded.c2, saved_c2);
+        seeded.objects.restore(seeded.c3, saved_c3);
 
         // get_archive: enables whole-pack cache and batches headers + blobs
         seeded.objects.reset_counts();
@@ -1881,4 +1887,515 @@ fn wire_error_mapping_and_helpers_match_tangled_contract() {
         fold_subject("first line\nsecond line\n\nbody paragraph\n"),
         "first line second line"
     );
+}
+
+#[test]
+fn wasm_fast_path_unifies_max_blob_bytes_to_25_mib() {
+    let expected = 25 * 1024 * 1024;
+    assert_eq!(ReadBudgets::native_default().max_blob_bytes, expected);
+    assert_eq!(ReadBudgets::wasm_fast_path().max_blob_bytes, expected);
+}
+
+#[test]
+fn index_first_list_branches_and_list_tags_only_read_page_objects() {
+    block_on(async {
+        let format = ObjectFormat::Sha1;
+        let objects = MemoryObjectReader::new();
+        let repo_did = RepoDid::new(TEST_REPO_DID).unwrap();
+        let meta = Arc::new(MemRepoMetaStore::with_repo(repo_did.clone(), "b6"));
+
+        let mut commits = Vec::new();
+        let mut prev: Option<Oid> = None;
+        for i in 1..=6u64 {
+            let blob = objects.put_blob(format, format!("v{i}\n").as_bytes());
+            let tree = objects.put_tree(format, &[("100644", "file.txt", blob)]);
+            let parents: Vec<Oid> = prev.into_iter().collect();
+            let ts = 1_780_000_000 + (i as i64) * 60;
+            let cid = objects.put_commit(
+                format,
+                tree,
+                &parents,
+                ("dev", "dev@example.com", ts, "+0000"),
+                &format!("commit {i}\n"),
+            );
+            meta.add_commit(
+                &repo_did,
+                CommitRow {
+                    oid: cid,
+                    tree_oid: tree,
+                    parents,
+                    author_time: ts,
+                    committer_time: ts,
+                    author_line: "dev <dev@example.com>".into(),
+                    summary: format!("commit {i}"),
+                },
+            );
+            set_ref(&meta, &repo_did, &format!("refs/heads/b{i}"), cid);
+            set_ref(&meta, &repo_did, &format!("refs/tags/t{i}"), cid);
+            commits.push(cid);
+            prev = Some(cid);
+        }
+
+        let engine = GitReadEngine::new(
+            repo_did.clone(),
+            Arc::clone(&objects) as Arc<dyn GitObjectReader>,
+            Arc::clone(&meta) as Arc<dyn GitMetaReader>,
+        );
+
+        // 1. list_branches(limit=2): sorts via 1 prefetch_commit_graph RPC and
+        //    only reads the 2 returned page commits from object storage.
+        objects.reset_counts();
+        meta.reset_counts();
+        let page1 = engine
+            .list_branches(ListBranchesParams {
+                limit: Some(2),
+                cursor: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(page1.total, 6);
+        assert_eq!(page1.cursor.as_deref(), Some("2"));
+        let names1: Vec<&str> = page1.branches.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names1, vec!["b6", "b5"]);
+        assert_eq!(meta.prefetch_calls(), 1);
+        assert_eq!(objects.read_calls(), 0);
+        assert_eq!(objects.read_batch_calls(), 1);
+        let read_page1: HashSet<Oid> = objects.read_oids().into_iter().collect();
+        assert_eq!(read_page1, HashSet::from([commits[5], commits[4]]));
+
+        // Page 2 reads only commits 4 and 3.
+        objects.reset_counts();
+        meta.reset_counts();
+        let page2 = engine
+            .list_branches(ListBranchesParams {
+                limit: Some(2),
+                cursor: page1.cursor,
+            })
+            .await
+            .unwrap();
+        let names2: Vec<&str> = page2.branches.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names2, vec!["b4", "b3"]);
+        assert_eq!(meta.prefetch_calls(), 1);
+        assert_eq!(objects.read_batch_calls(), 1);
+        let read_page2: HashSet<Oid> = objects.read_oids().into_iter().collect();
+        assert_eq!(read_page2, HashSet::from([commits[3], commits[2]]));
+
+        // 2. list_tags(limit=2) with all lightweight tags indexed: only reads
+        //    the 2 page commits.
+        objects.reset_counts();
+        meta.reset_counts();
+        let tag_page = engine
+            .list_tags(ListTagsParams {
+                limit: Some(2),
+                cursor: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(tag_page.total, 6);
+        let tnames: Vec<&str> = tag_page.tags.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(tnames, vec!["t6", "t5"]);
+        assert_eq!(meta.prefetch_calls(), 1);
+        assert_eq!(objects.read_calls(), 0);
+        assert_eq!(objects.read_batch_calls(), 1);
+        let read_tags: HashSet<Oid> = objects.read_oids().into_iter().collect();
+        assert_eq!(read_tags, HashSet::from([commits[5], commits[4]]));
+
+        // 3. Mix of indexed lightweight tags + annotated tags (1 newest on-page
+        //    pointing to c2, 1 oldest off-page pointing to c1): off-page
+        //    annotated tag is read only for timestamp (NOT peeled to c1), and
+        //    off-page lightweight tags (c3, c4, c5) are NEVER read.
+        let ann_old = objects.put_tag(
+            format,
+            (commits[0], ObjectKind::Commit),
+            "v0.1",
+            Some(("dev", "dev@example.com", 1_779_000_000, "+0000")),
+            "old release\n",
+        );
+        let ann_new = objects.put_tag(
+            format,
+            (commits[1], ObjectKind::Commit),
+            "v9.0",
+            Some(("dev", "dev@example.com", 1_790_000_000, "+0000")),
+            "newest release\n",
+        );
+        set_ref(&meta, &repo_did, "refs/tags/v0.1", ann_old);
+        set_ref(&meta, &repo_did, "refs/tags/v9.0", ann_new);
+
+        objects.reset_counts();
+        meta.reset_counts();
+        let mixed = engine
+            .list_tags(ListTagsParams {
+                limit: Some(2),
+                cursor: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(mixed.total, 8);
+        assert_eq!(mixed.tags[0].name.as_str(), "v9.0");
+        assert_eq!(mixed.tags[0].oid, commits[1]);
+        assert_eq!(
+            mixed.tags[0].annotation.as_ref().unwrap().message,
+            "newest release"
+        );
+        assert_eq!(mixed.tags[1].name.as_str(), "t6");
+        assert_eq!(mixed.tags[1].oid, commits[5]);
+        assert_eq!(meta.prefetch_calls(), 1);
+        assert_eq!(objects.read_calls(), 0);
+        // 1 batch for unindexed tag objects [ann_old, ann_new], 1 combined
+        // batch for page targets [commits[1], commits[5]].
+        assert_eq!(objects.read_batch_calls(), 2);
+        let mixed_reads: HashSet<Oid> = objects.read_oids().into_iter().collect();
+        assert_eq!(
+            mixed_reads,
+            HashSet::from([ann_old, ann_new, commits[1], commits[5]])
+        );
+        assert!(
+            !mixed_reads.contains(&commits[0]),
+            "off-page annotated tag target must not be peeled"
+        );
+    });
+}
+
+#[test]
+fn languages_zero_blob_read_fast_path_and_ambiguous_sample_classification() {
+    block_on(async {
+        let format = ObjectFormat::Sha1;
+        let objects = MemoryObjectReader::new();
+        let repo_did = RepoDid::new(TEST_REPO_DID).unwrap();
+        let meta = Arc::new(MemRepoMetaStore::with_repo(repo_did.clone(), "main"));
+
+        // 1. Purely unambiguous counted files + non-counted/binary files: must
+        //    perform ZERO blob reads and ZERO headers() calls on ignored files.
+        let rs_blob = objects.put_blob(format, b"fn main() {}\n");
+        let go_blob = objects.put_blob(format, b"package main\nfunc main() {}\n");
+        let py_blob = objects.put_blob(format, b"print('hi')\n");
+        let nix_blob = objects.put_blob(format, b"{ pkgs }: pkgs.hello\n");
+        let css_blob = objects.put_blob(format, b"body { color: red; }\n");
+        let js_blob = objects.put_blob(format, b"export const x = 1;\n");
+        let dockerfile = objects.put_blob(format, b"FROM alpine:3.20\n");
+        let makefile = objects.put_blob(format, b"all:\n\techo ok\n");
+        let typ_blob = objects.put_blob(format, b"= Title\n");
+
+        // Ignored / non-Programming / non-Markup files: inject faults to prove
+        // neither headers() nor read_batch() touches them.
+        let png_blob = objects.put_blob(format, b"\x89PNG\r\n\x1a\n\x00binary");
+        let json_blob = objects.put_blob(format, b"{\"ok\":true}\n");
+        let toml_blob = objects.put_blob(format, b"[package]\nname = \"x\"\n");
+        let yaml_blob = objects.put_blob(format, b"key: value\n");
+        let woff2_blob = objects.put_blob(format, b"wOF2\x00font");
+        let gomod_blob = objects.put_blob(format, b"module example.com/app\n");
+        for ignored in [
+            png_blob, json_blob, toml_blob, yaml_blob, woff2_blob, gomod_blob,
+        ] {
+            objects.fail_on(ignored);
+        }
+
+        let root_fast = objects.put_tree(
+            format,
+            &[
+                ("100644", "Cargo.toml", toml_blob),
+                ("100644", "Dockerfile", dockerfile),
+                ("100644", "Makefile", makefile),
+                ("100644", "app.py", py_blob),
+                ("100644", "config.yaml", yaml_blob),
+                ("100644", "data.json", json_blob),
+                ("100644", "flake.nix", nix_blob),
+                ("100644", "font.woff2", woff2_blob),
+                ("100644", "go.mod", gomod_blob),
+                ("100644", "index.js", js_blob),
+                ("100644", "logo.png", png_blob),
+                ("100644", "main.rs", rs_blob),
+                ("100644", "notes.typ", typ_blob),
+                ("100644", "server.go", go_blob),
+                ("100644", "styles.css", css_blob),
+            ],
+        );
+        let c_fast = objects.put_commit(
+            format,
+            root_fast,
+            &[],
+            ("dev", "dev@example.com", 100, "+0000"),
+            "unambiguous files\n",
+        );
+        meta.add_commit(
+            &repo_did,
+            CommitRow {
+                oid: c_fast,
+                tree_oid: root_fast,
+                parents: vec![],
+                author_time: 100,
+                committer_time: 100,
+                author_line: "dev <dev@example.com>".into(),
+                summary: "unambiguous files".into(),
+            },
+        );
+        set_ref(&meta, &repo_did, "refs/heads/main", c_fast);
+
+        let engine = GitReadEngine::new(
+            repo_did.clone(),
+            Arc::clone(&objects) as Arc<dyn GitObjectReader>,
+            Arc::clone(&meta) as Arc<dyn GitMetaReader>,
+        );
+
+        objects.reset_counts();
+        let fast_out = engine
+            .list_languages(ListLanguagesParams {
+                refspec: Some("main".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(fast_out.total_files, Some(9));
+        let fast_names: HashSet<&str> =
+            fast_out.languages.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(
+            fast_names,
+            HashSet::from([
+                "Rust",
+                "Go",
+                "Python",
+                "Nix",
+                "CSS",
+                "JavaScript",
+                "Docker",
+                "Makefile",
+                "Typst",
+            ])
+        );
+        assert_eq!(objects.read_calls(), 0);
+        // Only the single root tree batch was read; ZERO blob reads occurred.
+        assert_eq!(objects.read_batch_calls(), 1);
+        assert_eq!(objects.read_oids(), vec![root_fast]);
+
+        // 2. Mixed repo with ambiguous extensions (`.h`, `.v`, `.ts`, `.html`)
+        //    and extensionless shebang script: reads ONLY the
+        //    ambiguous/extensionless samples, classifies them accurately, and
+        //    skips unambiguous `.rs` and ignored `.png`.
+        let c_header = objects.put_blob(format, b"#include <stdio.h>\nvoid hi(void);\n");
+        let cpp_header = objects.put_blob(
+            format,
+            b"#include <iostream>\nnamespace ui {\nclass Widget {};\n}\n",
+        );
+        let verilog_v = objects.put_blob(format, b"module top(input clk);\nendmodule\n");
+        let coq_v = objects.put_blob(
+            format,
+            b"Require Import Coq.Init.Logic.\nTheorem t : True. Proof. exact I. Qed.\n",
+        );
+        let ts_code = objects.put_blob(format, b"export const answer: number = 42;\n");
+        let plain_html = objects.put_blob(format, b"<h1>Hello</h1>\n");
+        let jinja_html = objects.put_blob(format, b"{% extends \"base.html\" %}\n");
+        let shebang_py = objects.put_blob(format, b"#!/usr/bin/env python3\nprint(1)\n");
+
+        let root_mixed = objects.put_tree(
+            format,
+            &[
+                ("100644", "app.ts", ts_code),
+                ("100644", "chip.v", verilog_v),
+                ("100644", "logo.png", png_blob),
+                ("100644", "main.rs", rs_blob),
+                ("100644", "page.html", plain_html),
+                ("100644", "proof.v", coq_v),
+                ("100755", "runner", shebang_py),
+                ("100644", "sys.h", c_header),
+                ("100644", "tpl.html", jinja_html),
+                ("100644", "widget.h", cpp_header),
+            ],
+        );
+        let c_mixed = objects.put_commit(
+            format,
+            root_mixed,
+            &[],
+            ("dev", "dev@example.com", 200, "+0000"),
+            "mixed files\n",
+        );
+        meta.add_commit(
+            &repo_did,
+            CommitRow {
+                oid: c_mixed,
+                tree_oid: root_mixed,
+                parents: vec![],
+                author_time: 200,
+                committer_time: 200,
+                author_line: "dev <dev@example.com>".into(),
+                summary: "mixed files".into(),
+            },
+        );
+        set_ref(&meta, &repo_did, "refs/heads/mixed", c_mixed);
+
+        objects.reset_counts();
+        let mixed_out = engine
+            .list_languages(ListLanguagesParams {
+                refspec: Some("mixed".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(mixed_out.total_files, Some(9));
+        let mixed_names: HashSet<&str> = mixed_out
+            .languages
+            .iter()
+            .map(|l| l.name.as_str())
+            .collect();
+        assert_eq!(
+            mixed_names,
+            HashSet::from([
+                "Rust",
+                "C",
+                "C++",
+                "Verilog",
+                "Rocq Prover",
+                "TypeScript",
+                "HTML",
+                "Jinja-like",
+                "Python",
+            ])
+        );
+        let read_set: HashSet<Oid> = objects.read_oids().into_iter().collect();
+        assert!(!read_set.contains(&rs_blob));
+        assert!(!read_set.contains(&png_blob));
+        assert_eq!(
+            read_set,
+            HashSet::from([
+                root_mixed, c_header, cpp_header, verilog_v, coq_v, ts_code, plain_html,
+                jinja_html, shebang_py,
+            ])
+        );
+    });
+}
+
+#[test]
+fn history_walkers_batch_prefetch_trees_in_last_commits_path_log_and_blame() {
+    block_on(async {
+        let format = ObjectFormat::Sha1;
+        let objects = MemoryObjectReader::new();
+        let repo_did = RepoDid::new(TEST_REPO_DID).unwrap();
+        let meta = Arc::new(MemRepoMetaStore::with_repo(repo_did.clone(), "main"));
+
+        let alpha_v1 = objects.put_blob(format, b"line1\nline2\n");
+        let alpha_v2 = objects.put_blob(format, b"line1\nline2\nline3\n");
+        let beta_v1 = objects.put_blob(format, b"beta1\n");
+        let beta_v2 = objects.put_blob(format, b"beta2\n");
+
+        let mut commits = Vec::new();
+        let mut prev: Option<Oid> = None;
+        for i in 1..=20u64 {
+            let alpha_oid = if i == 20 { alpha_v2 } else { alpha_v1 };
+            let beta_oid = if i >= 12 { beta_v2 } else { beta_v1 };
+            let core_tree = objects.put_tree(
+                format,
+                &[
+                    ("100644", "alpha.rs", alpha_oid),
+                    ("100644", "beta.rs", beta_oid),
+                ],
+            );
+            let pkg_tree = objects.put_tree(format, &[("40000", "core", core_tree)]);
+            let noise = objects.put_blob(format, format!("noise {i}\n").as_bytes());
+            let root = objects.put_tree(
+                format,
+                &[("100644", "noise.txt", noise), ("40000", "pkg", pkg_tree)],
+            );
+            let parents: Vec<Oid> = prev.into_iter().collect();
+            let ts = 1_780_100_000 + (i as i64) * 60;
+            let cid = objects.put_commit(
+                format,
+                root,
+                &parents,
+                ("dev", "dev@example.com", ts, "+0000"),
+                &format!("step {i}\n"),
+            );
+            meta.add_commit(
+                &repo_did,
+                CommitRow {
+                    oid: cid,
+                    tree_oid: root,
+                    parents,
+                    author_time: ts,
+                    committer_time: ts,
+                    author_line: "dev <dev@example.com>".into(),
+                    summary: format!("step {i}"),
+                },
+            );
+            commits.push(cid);
+            prev = Some(cid);
+        }
+        set_ref(&meta, &repo_did, "refs/heads/main", commits[19]);
+
+        let engine = GitReadEngine::new(
+            repo_did,
+            Arc::clone(&objects) as Arc<dyn GitObjectReader>,
+            Arc::clone(&meta) as Arc<dyn GitMetaReader>,
+        );
+
+        // 1. get_tree(pkg/core): last_commits walks 20 commits at depth 2 using
+        //    batched level-by-level tree prefetch instead of 40+ serial reads.
+        objects.reset_counts();
+        let tree = engine
+            .get_tree(TreeParams {
+                refspec: Some("main".into()),
+                path: Some("pkg/core".into()),
+            })
+            .await
+            .unwrap();
+        let alpha_entry = tree.entries.iter().find(|e| e.name == "alpha.rs").unwrap();
+        let beta_entry = tree.entries.iter().find(|e| e.name == "beta.rs").unwrap();
+        assert_eq!(alpha_entry.last_commit.as_ref().unwrap().hash, commits[19]);
+        assert_eq!(beta_entry.last_commit.as_ref().unwrap().hash, commits[11]);
+        // 3 tree-level batches (root, pkg, core) + 1 commit-body batch = 4.
+        assert!(
+            objects.read_batch_calls() <= 4,
+            "expected batched tree prefetch, got {} read_batch calls",
+            objects.read_batch_calls()
+        );
+
+        // 2. list_commits(path=pkg/core/alpha.rs): PathLogWalker traverses 20
+        //    commits in batched tree reads and finds exact commits [c20, c1].
+        objects.reset_counts();
+        let log = engine
+            .list_commits(ListCommitsParams {
+                refspec: "main".into(),
+                path: Some("pkg/core/alpha.rs".into()),
+                limit: Some(10),
+                cursor: None,
+            })
+            .await
+            .unwrap();
+        let log_oids: Vec<Oid> = log.commits.iter().map(|c| c.hash).collect();
+        assert_eq!(log_oids, vec![commits[19], commits[0]]);
+        assert_eq!(objects.read_calls(), 0);
+        assert!(
+            objects.read_batch_calls() <= 4,
+            "expected batched tree prefetch in PathLogWalker, got {} read_batch calls",
+            objects.read_batch_calls()
+        );
+
+        // 3. get_blame(pkg/core/alpha.rs): blame traverses 20 commits at depth
+        //    2 using batched tree prefetch and attributes lines to c1 and c20.
+        objects.reset_counts();
+        let blame = engine
+            .get_blame(GetBlameParams {
+                refspec: "main".into(),
+                path: "pkg/core/alpha.rs".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            blame.runs,
+            vec![
+                BlameRunOut {
+                    start: 1,
+                    count: 2,
+                    commit: commits[0],
+                },
+                BlameRunOut {
+                    start: 3,
+                    count: 1,
+                    commit: commits[19],
+                },
+            ]
+        );
+        // 3 tree-level batches + 1 parent-blob batch + 1 commit-body batch = 5.
+        assert!(
+            objects.read_batch_calls() <= 5,
+            "expected batched tree prefetch in blame, got {} read_batch calls",
+            objects.read_batch_calls()
+        );
+    });
 }

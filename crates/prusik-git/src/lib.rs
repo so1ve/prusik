@@ -6,6 +6,7 @@
 pub mod builder;
 pub mod compact;
 pub mod delta;
+mod emit;
 pub mod error;
 pub mod filter;
 pub mod hash;

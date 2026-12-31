@@ -13,7 +13,8 @@ use crate::{GitReadEngine, dedup_oids};
 const SAMPLE_READ_LIMIT: usize = 16 * 1024;
 const CONTENT_SIZE_LIMIT: u64 = 1024 * 1024;
 const LANG_TREE_BATCH: usize = 64;
-const LANG_FILE_BATCH: usize = 64;
+const LANG_FILE_BATCH: usize = 256;
+const LANG_SAMPLE_BATCH: usize = 64;
 const LANG_READ_BATCH_BYTES: u64 = 4 * 1024 * 1024;
 
 const GENERATED_FILENAMES: &[&str] = &[
@@ -255,6 +256,113 @@ fn category_of(name: &'static str, fallback: Category) -> Category {
         .unwrap_or(fallback)
 }
 
+fn counted_group(name: &'static str, fallback: Category) -> Option<&'static str> {
+    let grouped = group_language(name);
+    matches!(
+        category_of(grouped, fallback),
+        Category::Programming | Category::Markup
+    )
+    .then_some(grouped)
+}
+
+fn strip_suffix_extensions(mut path: &str) -> &str {
+    loop {
+        if let Some(stripped) = path.strip_suffix(".bak") {
+            path = stripped;
+        } else if let Some(stripped) = path.strip_suffix(".example") {
+            path = stripped;
+        } else {
+            return path;
+        }
+    }
+}
+
+enum PathClassification {
+    Unambiguous(&'static str),
+    NeedsSample,
+    Ignore,
+}
+
+fn classify_candidates(candidates: &[Language]) -> PathClassification {
+    match candidates {
+        [] => PathClassification::Ignore,
+        [only] => match counted_group(only.name(), only.category()) {
+            Some(grouped) => PathClassification::Unambiguous(grouped),
+            None => PathClassification::Ignore,
+        },
+        many => {
+            let mut first: Option<Option<&'static str>> = None;
+            let mut all_same = true;
+            for lang in many {
+                let group = counted_group(lang.name(), lang.category());
+                match first {
+                    None => first = Some(group),
+                    Some(prev) if prev != group => {
+                        all_same = false;
+                        break;
+                    }
+                    Some(_) => {}
+                }
+            }
+            if all_same {
+                match first.flatten() {
+                    Some(grouped) => PathClassification::Unambiguous(grouped),
+                    None => PathClassification::Ignore,
+                }
+            } else {
+                PathClassification::NeedsSample
+            }
+        }
+    }
+}
+
+fn classify_path(path: &str) -> PathClassification {
+    let stripped = strip_suffix_extensions(path);
+    let file_name = stripped.rsplit('/').next().unwrap_or(stripped);
+
+    let by_filename = Language::from_filename(file_name);
+    if !by_filename.is_empty() {
+        return classify_candidates(&by_filename);
+    }
+
+    let by_glob = Language::from_glob(stripped);
+    if !by_glob.is_empty() {
+        return classify_candidates(&by_glob);
+    }
+
+    let ext = file_name
+        .rsplit_once('.')
+        .filter(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
+        .map(|(_, ext)| ext);
+
+    if let Some(ext) = ext {
+        let by_ext = Language::from_extension(ext);
+        if !by_ext.is_empty() {
+            return classify_candidates(&by_ext);
+        }
+        if let Some((name, cat)) = fallback_language(stripped) {
+            return match counted_group(name, cat) {
+                Some(grouped) => PathClassification::Unambiguous(grouped),
+                None => PathClassification::Ignore,
+            };
+        }
+        return PathClassification::Ignore;
+    }
+
+    PathClassification::NeedsSample
+}
+
+fn record_language_size(
+    grouped: &'static str,
+    size: u64,
+    sizes: &mut HashMap<&'static str, u64>,
+    total_files: &mut usize,
+) {
+    let slot = sizes.entry(grouped).or_insert(0);
+    *slot = slot.saturating_add(size);
+    *total_files += 1;
+}
+
 fn tally_language(
     path: &str,
     size: u64,
@@ -268,27 +376,27 @@ fn tally_language(
     }
     let Some((detected_name, detected_cat)) = Language::pick(path, head, SAMPLE_READ_LIMIT)
         .map(|lang| (lang.name(), lang.category()))
-        .or_else(|| fallback_language(path))
+        .or_else(|| fallback_language(strip_suffix_extensions(path)))
     else {
         return;
     };
-    let grouped = group_language(detected_name);
-    if !matches!(
-        category_of(grouped, detected_cat),
-        Category::Programming | Category::Markup
-    ) {
+    let Some(grouped) = counted_group(detected_name, detected_cat) else {
         return;
-    }
-    let slot = sizes.entry(grouped).or_insert(0);
-    *slot = slot.saturating_add(size);
-    *total_files += 1;
+    };
+    record_language_size(grouped, size, sizes, total_files);
+}
+
+struct PendingLanguageFile {
+    path: String,
+    oid: Oid,
+    known_group: Option<&'static str>,
 }
 
 struct LanguageScan {
     budget: BudgetTracker,
     sizes: HashMap<&'static str, u64>,
     total_files: usize,
-    pending_files: Vec<(String, Oid)>,
+    pending_files: Vec<PendingLanguageFile>,
 }
 
 impl GitReadEngine {
@@ -407,10 +515,19 @@ impl GitReadEngine {
                     if is_skipped_path(&path) {
                         continue;
                     }
+                    let known_group = match classify_path(&path) {
+                        PathClassification::Unambiguous(grouped) => Some(grouped),
+                        PathClassification::NeedsSample => None,
+                        PathClassification::Ignore => continue,
+                    };
                     if !scan.budget.tick() {
                         break;
                     }
-                    scan.pending_files.push((path, entry.oid));
+                    scan.pending_files.push(PendingLanguageFile {
+                        path,
+                        oid: entry.oid,
+                        known_group,
+                    });
                     if scan.pending_files.len() >= LANG_FILE_BATCH {
                         let batch = std::mem::take(&mut scan.pending_files);
                         self.flush_language_batch(&batch, scan).await?;
@@ -425,18 +542,25 @@ impl GitReadEngine {
 
     async fn flush_language_batch(
         &self,
-        batch: &[(String, Oid)],
+        batch: &[PendingLanguageFile],
         scan: &mut LanguageScan,
     ) -> Result<(), ReadsError> {
         if batch.is_empty() || scan.budget.is_timed_out() {
             return Ok(());
         }
 
-        let unique_oids = dedup_oids(&batch.iter().map(|(_, oid)| *oid).collect::<Vec<_>>());
+        let unique_oids = dedup_oids(&batch.iter().map(|item| item.oid).collect::<Vec<_>>());
         let headers = self.objects.headers(&unique_oids).await?;
 
+        let sample_oids = dedup_oids(
+            &batch
+                .iter()
+                .filter(|item| item.known_group.is_none())
+                .map(|item| item.oid)
+                .collect::<Vec<_>>(),
+        );
         let mut to_read: Vec<(Oid, u64)> = Vec::new();
-        for oid in unique_oids {
+        for oid in sample_oids {
             if let Some(&(ObjectKind::Blob, size)) = headers.get(&oid)
                 && size > 0
                 && size <= CONTENT_SIZE_LIMIT
@@ -445,22 +569,40 @@ impl GitReadEngine {
             }
         }
 
-        let samples = self.read_language_samples(&to_read, &scan.budget).await?;
+        let samples = if to_read.is_empty() {
+            HashMap::new()
+        } else {
+            self.read_language_samples(&to_read, &scan.budget).await?
+        };
 
-        for (path, oid) in batch {
-            let Some(&(ObjectKind::Blob, size)) = headers.get(oid) else {
+        for item in batch {
+            let Some(&(ObjectKind::Blob, size)) = headers.get(&item.oid) else {
                 continue;
             };
             if size == 0 {
                 continue;
             }
-            if size <= CONTENT_SIZE_LIMIT {
-                let Some(bytes) = samples.get(oid) else {
+            if let Some(grouped) = item.known_group {
+                record_language_size(grouped, size, &mut scan.sizes, &mut scan.total_files);
+            } else if size <= CONTENT_SIZE_LIMIT {
+                let Some(bytes) = samples.get(&item.oid) else {
                     continue;
                 };
-                tally_language(path, size, bytes, &mut scan.sizes, &mut scan.total_files);
+                tally_language(
+                    &item.path,
+                    size,
+                    bytes,
+                    &mut scan.sizes,
+                    &mut scan.total_files,
+                );
             } else {
-                tally_language(path, size, &[], &mut scan.sizes, &mut scan.total_files);
+                tally_language(
+                    &item.path,
+                    size,
+                    &[],
+                    &mut scan.sizes,
+                    &mut scan.total_files,
+                );
             }
         }
 
@@ -481,7 +623,7 @@ impl GitReadEngine {
             while idx < to_read.len() {
                 let (oid, size) = to_read[idx];
                 if !chunk_oids.is_empty()
-                    && (chunk_oids.len() >= LANG_FILE_BATCH
+                    && (chunk_oids.len() >= LANG_SAMPLE_BATCH
                         || chunk_bytes.saturating_add(size) > LANG_READ_BATCH_BYTES)
                 {
                     break;

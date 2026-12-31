@@ -1,8 +1,13 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::io::Write;
+use std::ops::Range;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use flate2::Compression;
@@ -23,8 +28,9 @@ use prusik_git::{
     write_band_chunks, write_data, write_delim, write_flush, write_str,
 };
 use prusik_ports::{
-    GitMetaReader, GitObjectReader, HttpResponse, ObjectStore, PackLocation, PackMeta, PackState,
-    PortError, ReceivePackCaps, RefSnapshot, RemoteSyncAuth, ReportStatusMode, SideBandMode,
+    GitMetaReader, GitObjectReader, HttpResponse, ListPage, ObjectMeta, ObjectStore, PackLocation,
+    PackMeta, PackState, PortError, PutOptions, ReceivePackCaps, RefSnapshot, RemoteSyncAuth,
+    ReportStatusMode, SideBandMode, portable_async_trait,
 };
 use prusik_testutil::git_fixtures::{
     compute_object_oid, finalize_pack, make_commit, make_tag as build_tag, make_tree, zlib_compress,
@@ -871,7 +877,7 @@ fn packfile_ingest_sha1_and_sha256_with_ofs_and_ref_deltas() {
             let pack = finalize_pack(format, 6, &entries);
 
             let ingested = ingest_pack(
-                &pack,
+                pack.clone(),
                 "p1",
                 format,
                 PackLimits::native_default(),
@@ -897,7 +903,7 @@ fn packfile_ingest_sha1_and_sha256_with_ofs_and_ref_deltas() {
             bad_pack[last] ^= 0xff;
             assert!(matches!(
                 ingest_pack(
-                    &bad_pack,
+                    Bytes::from(bad_pack),
                     "p1",
                     format,
                     PackLimits::native_default(),
@@ -914,7 +920,7 @@ fn packfile_ingest_sha1_and_sha256_with_ofs_and_ref_deltas() {
                 ..PackLimits::native_default()
             };
             assert!(matches!(
-                ingest_pack(&pack, "p1", format, tight_depth, None, &[]).await,
+                ingest_pack(pack, "p1", format, tight_depth, None, &[]).await,
                 Err(GitError::LimitExceeded(PackLimitExceeded::DeltaDepth {
                     actual: 2,
                     limit: 1
@@ -942,7 +948,7 @@ fn decompression_bomb_and_limit_guards_abort_immediately() {
             max_delta_depth: 50,
         };
         assert!(matches!(
-            ingest_pack(&bomb_pack, "b", format, tight_obj_limits, None, &[]).await,
+            ingest_pack(bomb_pack, "b", format, tight_obj_limits, None, &[]).await,
             Err(GitError::LimitExceeded(PackLimitExceeded::ObjectBytes {
                 actual: 2_097_152,
                 limit: 65_536
@@ -964,13 +970,21 @@ fn decompression_bomb_and_limit_guards_abort_immediately() {
             max_delta_depth: 50,
         };
         assert!(matches!(
-            ingest_pack(&forged_pack, "b", format, tiny_limits, None, &[]).await,
+            ingest_pack(forged_pack.clone(), "b", format, tiny_limits, None, &[]).await,
             Err(GitError::LimitExceeded(
                 PackLimitExceeded::ObjectBytes { .. }
             ))
         ));
         assert!(matches!(
-            ingest_pack(&forged_pack, "b", format, PackLimits::native_default(), None, &[]).await,
+            ingest_pack(
+                forged_pack,
+                "b",
+                format,
+                PackLimits::native_default(),
+                None,
+                &[]
+            )
+            .await,
             Err(GitError::Pack(msg)) if msg.contains("declared header size")
         ));
 
@@ -994,7 +1008,7 @@ fn decompression_bomb_and_limit_guards_abort_immediately() {
             max_delta_depth: 50,
         };
         assert!(matches!(
-            ingest_pack(&multi_pack, "b", format, total_limits, None, &[]).await,
+            ingest_pack(multi_pack.clone(), "b", format, total_limits, None, &[]).await,
             Err(GitError::LimitExceeded(
                 PackLimitExceeded::TotalInflatedBytes { .. }
             ))
@@ -1005,7 +1019,7 @@ fn decompression_bomb_and_limit_guards_abort_immediately() {
             ..PackLimits::native_default()
         };
         assert!(matches!(
-            ingest_pack(&multi_pack, "b", format, obj_count_limits, None, &[]).await,
+            ingest_pack(multi_pack.clone(), "b", format, obj_count_limits, None, &[]).await,
             Err(GitError::LimitExceeded(PackLimitExceeded::Objects {
                 actual: 3,
                 limit: 2
@@ -1017,7 +1031,7 @@ fn decompression_bomb_and_limit_guards_abort_immediately() {
             ..PackLimits::native_default()
         };
         assert!(matches!(
-            ingest_pack(&multi_pack, "b", format, pack_size_limits, None, &[]).await,
+            ingest_pack(multi_pack, "b", format, pack_size_limits, None, &[]).await,
             Err(GitError::LimitExceeded(PackLimitExceeded::PackBytes { .. }))
         ));
     });
@@ -1056,7 +1070,7 @@ fn thin_pack_completion_emits_self_contained_pack_and_extracts_commits() {
                 ],
             );
             let ingested1 = ingest_pack(
-                &pack1,
+                pack1,
                 "pack-1",
                 format,
                 PackLimits::native_default(),
@@ -1098,14 +1112,22 @@ fn thin_pack_completion_emits_self_contained_pack_and_extracts_commits() {
 
             // Without reader, thin pack fails on missing external base.
             assert!(matches!(
-                ingest_pack(&thin_pack, "pack-2", format, PackLimits::native_default(), None, &[]).await,
+                ingest_pack(
+                    thin_pack.clone(),
+                    "pack-2",
+                    format,
+                    PackLimits::native_default(),
+                    None,
+                    &[]
+                )
+                .await,
                 Err(GitError::MissingDeltaBase(oid)) if oid == b1_oid
             ));
 
             // With reader, ingest_pack repairs the thin pack by appending
             // b1_oid.
             let ingested2 = ingest_pack(
-                &thin_pack,
+                thin_pack,
                 "pack-2",
                 format,
                 PackLimits::native_default(),
@@ -1300,7 +1322,7 @@ fn reader_inline_hot_packs_coalesced_reads_and_git_object_reader_trait() {
         let inline_oid = compute_object_oid(format, ObjectKind::Blob, &inline_blob);
         let (hot_pack, _) = write_pack_from_objects(format, &[(ObjectKind::Blob, &inline_blob)]);
         let hot_ingested = ingest_pack(
-            &hot_pack,
+            hot_pack,
             "inline-1",
             format,
             PackLimits::native_default(),
@@ -1330,7 +1352,7 @@ fn reader_inline_hot_packs_coalesced_reads_and_git_object_reader_trait() {
             .collect();
         let (remote_pack, _) = write_pack_from_objects(format, &raw_refs);
         let remote_ingested = ingest_pack(
-            &remote_pack,
+            remote_pack,
             "remote-1",
             format,
             PackLimits::native_default(),
@@ -1422,7 +1444,7 @@ fn reader_read_max_bytes_applies_to_target_not_larger_delta_base_and_fails_fast_
         let pack = finalize_pack(format, 2, &entries);
 
         let ingested = ingest_pack(
-            &pack,
+            pack,
             "delta-large-base",
             format,
             PackLimits::native_default(),
@@ -1560,7 +1582,7 @@ fn build_pack_filters_haves_deepen_and_tag_peeling() {
             ],
         );
         let ingested = ingest_pack(
-            &seed_pack,
+            seed_pack,
             "seed",
             format,
             PackLimits::native_default(),
@@ -1772,7 +1794,7 @@ fn build_pack_filters_haves_deepen_and_tag_peeling() {
         let tag_oid = compute_object_oid(format, ObjectKind::Tag, &tag_bytes);
         let (tag_pack, _) = write_pack_from_objects(format, &[(ObjectKind::Tag, &tag_bytes)]);
         let tag_ingested = ingest_pack(
-            &tag_pack,
+            tag_pack,
             "tag-pack",
             format,
             PackLimits::native_default(),
@@ -1846,7 +1868,7 @@ fn shallow_deepening_with_have_deepen_relative_and_deepen_not() {
             raw_objs.iter().map(|(k, d)| (*k, d.as_slice())).collect();
         let (seed, _) = write_pack_from_objects(format, &refs_slice);
         let ingested = ingest_pack(
-            &seed,
+            seed,
             "shallow-seed",
             format,
             PackLimits::native_default(),
@@ -1992,7 +2014,7 @@ fn build_pack_prefetches_commit_graph_caches_remote_pack_and_tracks_unindexed() 
             .collect();
         let (pack_bytes, _) = write_pack_from_objects(format, &obj_refs);
         let ingested = ingest_pack(
-            &pack_bytes,
+            pack_bytes,
             "remote-chain",
             format,
             PackLimits::native_default(),
@@ -2115,7 +2137,7 @@ fn run_delta_single_rpc_and_ref_delta_fast_path(format: ObjectFormat) {
 
         let raw_pack = finalize_pack(format, 8, &body);
         let ingested = ingest_pack(
-            &raw_pack,
+            raw_pack,
             "delta-remote",
             format,
             PackLimits::native_default(),
@@ -2300,7 +2322,7 @@ fn build_pack_breaks_cross_pack_ref_delta_chains_exceeding_max_delta_depth() {
         p1_body.extend_from_slice(&zlib_compress(&chain_deltas[1]));
         let pack1 = finalize_pack(format, 3, &p1_body);
 
-        let ingested1 = ingest_pack(&pack1, "pack-1", format, tight_depth, None, &[])
+        let ingested1 = ingest_pack(pack1, "pack-1", format, tight_depth, None, &[])
             .await
             .unwrap();
         store_ingested_pack(&repo, "pack-1", &ingested1, &meta, &objects, false);
@@ -2336,7 +2358,7 @@ fn build_pack_breaks_cross_pack_ref_delta_chains_exceeding_max_delta_depth() {
             tight_depth,
         );
         let ingested2 = ingest_pack(
-            &pack2,
+            pack2,
             "pack-2",
             format,
             tight_depth,
@@ -2514,7 +2536,7 @@ fn compaction_merges_l0_packs_prunes_orphans_preserves_keep_refs_and_batches_com
         compress_entry(ObjectKind::Commit, &orphan_commit, &mut p1_body).unwrap();
         let pack1_bytes = finalize_pack(format, 7, &p1_body);
 
-        let ingested1 = ingest_pack(&pack1_bytes, "pack-l0-1", format, limits, None, &[])
+        let ingested1 = ingest_pack(pack1_bytes, "pack-l0-1", format, limits, None, &[])
             .await
             .unwrap();
         store_ingested_pack(&repo, "pack-l0-1", &ingested1, &meta, &objects, true);
@@ -2583,7 +2605,7 @@ fn compaction_merges_l0_packs_prunes_orphans_preserves_keep_refs_and_batches_com
             limits,
         );
         let ingested2 = ingest_pack(
-            &pack2_bytes,
+            pack2_bytes,
             "pack-l0-2",
             format,
             limits,
@@ -2625,7 +2647,7 @@ fn compaction_merges_l0_packs_prunes_orphans_preserves_keep_refs_and_batches_com
         let pack3_bytes = finalize_pack(format, 4, &p3_body);
 
         let ingested3 = ingest_pack(
-            &pack3_bytes,
+            pack3_bytes,
             "pack-l0-3",
             format,
             limits,
@@ -2725,8 +2747,26 @@ fn compaction_merges_l0_packs_prunes_orphans_preserves_keep_refs_and_batches_com
             compacted
                 .objects
                 .iter()
-                .all(|loc| loc.pack_id == "pack-l1-compacted" && loc.delta_base.is_none())
+                .all(|loc| loc.pack_id == "pack-l1-compacted")
         );
+        let compacted_locs: HashMap<Oid, &PackLocation> =
+            compacted.objects.iter().map(|l| (l.oid, l)).collect();
+        // `keep_blob` is a REF_DELTA on surviving `blob1` -> preserved as an
+        // intra-pack delta emitted after its base without decompression.
+        assert_eq!(compacted_locs[&keep_blob_oid].delta_base, Some(blob1_oid));
+        assert!(
+            compacted_locs[&keep_blob_oid].pack_offset > compacted_locs[&blob1_oid].pack_offset
+        );
+        // `blob2` was an OFS_DELTA on pruned `orphan_delta_base` ->
+        // reconstructed as a standalone base entry.
+        assert_eq!(compacted_locs[&blob2_oid].delta_base, None);
+        assert!(compacted.objects.iter().all(|loc| {
+            if loc.oid == keep_blob_oid {
+                loc.delta_base == Some(blob1_oid)
+            } else {
+                loc.delta_base.is_none()
+            }
+        }));
 
         // Verify zero-recompression verbatim copy of `verbatim_blob`.
         let verbatim_loc = compacted
@@ -2809,7 +2849,7 @@ fn compaction_handles_zero_refs_and_rejects_pack_id_collision_sha256() {
         let orphan = b"all refs deleted";
         let (pack_bytes, _) =
             write_pack_from_objects(format, &[(ObjectKind::Blob, orphan.as_slice())]);
-        let ingested = ingest_pack(&pack_bytes, "l0-only", format, limits, None, &[])
+        let ingested = ingest_pack(pack_bytes, "l0-only", format, limits, None, &[])
             .await
             .unwrap();
         store_ingested_pack(&repo, "l0-only", &ingested, &meta, &objects, true);
@@ -3434,7 +3474,7 @@ fn pack_parser_rejects_every_truncation_and_malformed_entry_without_panicking() 
         let valid_pack = finalize_pack(format, 3, &entries);
 
         assert_eq!(
-            ingest_pack(&valid_pack, "ok", format, limits, None, &[])
+            ingest_pack(valid_pack.clone(), "ok", format, limits, None, &[])
                 .await
                 .unwrap()
                 .object_count,
@@ -3444,7 +3484,7 @@ fn pack_parser_rejects_every_truncation_and_malformed_entry_without_panicking() 
         // Every strict prefix truncation must return Err cleanly.
         for len in 0..valid_pack.len() {
             assert!(
-                ingest_pack(&valid_pack[..len], "trunc", format, limits, None, &[])
+                ingest_pack(valid_pack.slice(..len), "trunc", format, limits, None, &[])
                     .await
                     .is_err(),
                 "expected error on pack truncated to {len} of {} bytes",
@@ -3456,7 +3496,7 @@ fn pack_parser_rejects_every_truncation_and_malformed_entry_without_panicking() 
         let mut bad_magic = valid_pack.to_vec();
         bad_magic[0..4].copy_from_slice(b"NOPE");
         assert!(
-            ingest_pack(&bad_magic, "m", format, limits, None, &[])
+            ingest_pack(Bytes::from(bad_magic), "m", format, limits, None, &[])
                 .await
                 .is_err()
         );
@@ -3464,7 +3504,7 @@ fn pack_parser_rejects_every_truncation_and_malformed_entry_without_panicking() 
         let mut bad_version = valid_pack.to_vec();
         bad_version[4..8].copy_from_slice(&3u32.to_be_bytes());
         assert!(
-            ingest_pack(&bad_version, "v", format, limits, None, &[])
+            ingest_pack(Bytes::from(bad_version), "v", format, limits, None, &[])
                 .await
                 .is_err()
         );
@@ -3476,7 +3516,7 @@ fn pack_parser_rejects_every_truncation_and_malformed_entry_without_panicking() 
             raw.extend_from_slice(&zlib_compress(b"abcd"));
             let pack = finalize_pack(format, 1, &raw);
             assert!(
-                ingest_pack(&pack, "t", format, limits, None, &[])
+                ingest_pack(pack, "t", format, limits, None, &[])
                     .await
                     .is_err()
             );
@@ -3487,7 +3527,7 @@ fn pack_parser_rejects_every_truncation_and_malformed_entry_without_panicking() 
         corrupt_zlib.extend_from_slice(&[0xff, 0x00, 0xde, 0xad, 0xbe, 0xef]);
         let pack = finalize_pack(format, 1, &corrupt_zlib);
         assert!(
-            ingest_pack(&pack, "z", format, limits, None, &[])
+            ingest_pack(pack, "z", format, limits, None, &[])
                 .await
                 .is_err()
         );
@@ -3499,7 +3539,7 @@ fn pack_parser_rejects_every_truncation_and_malformed_entry_without_panicking() 
         bad_ofs.extend_from_slice(&zlib_compress(&ofs_delta));
         let pack = finalize_pack(format, 1, &bad_ofs);
         assert!(
-            ingest_pack(&pack, "o", format, limits, None, &[])
+            ingest_pack(pack, "o", format, limits, None, &[])
                 .await
                 .is_err()
         );
@@ -3613,4 +3653,702 @@ fn parse_tag_target_and_parse_tree_entries_handle_sha1_sha256_and_special_modes(
         // Truncated tree bytes fail cleanly.
         assert!(parse_tree_entries(&tree_bytes[..tree_bytes.len() - 1], format).is_err());
     }
+}
+
+// 9. P0 Scaling, Zero-Decompress Compaction, & O(N) Zero-Copy Pack Ingestion
+
+struct YieldOnce {
+    yielded: bool,
+}
+
+impl Future for YieldOnce {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.yielded {
+            Poll::Ready(())
+        } else {
+            self.yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+}
+
+struct ConcurrencyTrackingObjectStore {
+    inner: Arc<MemObjectStore>,
+    in_flight: AtomicUsize,
+    peak_in_flight: AtomicUsize,
+}
+
+impl ConcurrencyTrackingObjectStore {
+    fn new(inner: Arc<MemObjectStore>) -> Self {
+        Self {
+            inner,
+            in_flight: AtomicUsize::new(0),
+            peak_in_flight: AtomicUsize::new(0),
+        }
+    }
+
+    fn reset_counts(&self) {
+        self.inner.reset_counts();
+        self.in_flight.store(0, Ordering::SeqCst);
+        self.peak_in_flight.store(0, Ordering::SeqCst);
+    }
+
+    fn peak_in_flight(&self) -> usize {
+        self.peak_in_flight.load(Ordering::SeqCst)
+    }
+
+    fn get_count(&self) -> usize {
+        self.inner.get_count()
+    }
+
+    fn range_read_count(&self) -> usize {
+        self.inner.range_read_count()
+    }
+}
+
+#[portable_async_trait]
+impl ObjectStore for ConcurrencyTrackingObjectStore {
+    async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, PortError> {
+        self.inner.head(key).await
+    }
+
+    async fn get(&self, key: &str) -> Result<Option<Bytes>, PortError> {
+        self.inner.get(key).await
+    }
+
+    async fn get_range(&self, key: &str, range: Range<u64>) -> Result<Bytes, PortError> {
+        let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak_in_flight.fetch_max(cur, Ordering::SeqCst);
+        YieldOnce { yielded: false }.await;
+        let result = self.inner.get_range(key, range).await;
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        result
+    }
+
+    async fn put(&self, key: &str, body: Bytes, opts: PutOptions) -> Result<(), PortError> {
+        self.inner.put(key, body, opts).await
+    }
+
+    async fn delete_batch(&self, keys: &[String]) -> Result<(), PortError> {
+        self.inner.delete_batch(keys).await
+    }
+
+    async fn list(
+        &self,
+        prefix: &str,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<ListPage, PortError> {
+        self.inner.list(prefix, cursor, limit).await
+    }
+}
+
+fn push_uncompressed_pack_entry(kind: ObjectKind, data: &[u8], out: &mut Vec<u8>) {
+    encode_entry_header(kind.as_u8(), data.len() as u64, out);
+    let mut enc = ZlibEncoder::new(out, Compression::none());
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap();
+}
+
+#[test]
+fn reader_scales_cache_coalesce_and_concurrency_by_pack_limits() {
+    futures::executor::block_on(async {
+        let format = ObjectFormat::Sha1;
+        let repo = test_repo_did();
+        let meta = new_meta(&repo);
+        let mem_objects = Arc::new(MemObjectStore::new());
+        let objects = Arc::new(ConcurrencyTrackingObjectStore::new(Arc::clone(
+            &mem_objects,
+        )));
+
+        // Build a ~4.6 MiB pack (> 4 MiB WASM whole-pack cache cap, < 8 MiB
+        // WASM max_pack_bytes): 10 small target blobs separated by 40 KiB
+        // spacers (~360 KiB span: > 256 KiB WASM coalesce span, <= 4 MiB
+        // native coalesce span) plus a 4.2 MiB tail spacer.
+        let mut big_body = Vec::new();
+        let mut target_blobs: Vec<(Oid, Vec<u8>)> = Vec::new();
+        let mut entry_count = 0u32;
+        for i in 0..10u8 {
+            let target = format!("target-blob-payload-{i:02}\n").into_bytes();
+            let target_oid = compute_object_oid(format, ObjectKind::Blob, &target);
+            push_uncompressed_pack_entry(ObjectKind::Blob, &target, &mut big_body);
+            target_blobs.push((target_oid, target));
+            entry_count += 1;
+
+            if i < 9 {
+                let spacer = vec![b'a'.wrapping_add(i); 40 * 1024];
+                push_uncompressed_pack_entry(ObjectKind::Blob, &spacer, &mut big_body);
+                entry_count += 1;
+            }
+        }
+        let tail_spacer = vec![b'Z'; 4_300_000];
+        push_uncompressed_pack_entry(ObjectKind::Blob, &tail_spacer, &mut big_body);
+        entry_count += 1;
+
+        let big_pack = finalize_pack(format, entry_count, &big_body);
+        assert!(big_pack.len() > 4 * 1024 * 1024);
+        assert!(big_pack.len() < 8 * 1024 * 1024);
+
+        let big_ingested = ingest_pack(
+            big_pack,
+            "pack-large",
+            format,
+            PackLimits::native_default(),
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+        store_ingested_pack(
+            &repo,
+            "pack-large",
+            &big_ingested,
+            &meta,
+            &mem_objects,
+            false,
+        );
+
+        let target_oids: Vec<Oid> = target_blobs.iter().map(|(oid, _)| *oid).collect();
+
+        // 1. Native profile with `prefer_whole_pack_cache()` caches the >4 MiB
+        //    pack in 1 single `get()` call and 0 range reads.
+        let native_cached_reader = PackObjectReader::new(
+            repo.clone(),
+            format,
+            Arc::clone(&meta) as Arc<dyn GitMetaReader>,
+            Arc::clone(&objects) as Arc<dyn ObjectStore>,
+            PackLimits::native_default(),
+        );
+        native_cached_reader.prefer_whole_pack_cache();
+        objects.reset_counts();
+        let fetched = native_cached_reader.read_batch(&target_oids).await.unwrap();
+        assert_eq!(objects.get_count(), 1);
+        assert_eq!(objects.range_read_count(), 0);
+        for (oid, expected) in &target_blobs {
+            assert_eq!(fetched[oid].1.as_ref(), expected.as_slice());
+        }
+
+        // 2. Native profile without eager whole-pack cache coalesces the ~360
+        //    KiB span (40 KiB gaps <= 64 KiB) into 1 range read (<= 4 MiB
+        //    span).
+        let native_range_reader = PackObjectReader::new(
+            repo.clone(),
+            format,
+            Arc::clone(&meta) as Arc<dyn GitMetaReader>,
+            Arc::clone(&objects) as Arc<dyn ObjectStore>,
+            PackLimits::native_default(),
+        );
+        objects.reset_counts();
+        let fetched_range = native_range_reader.read_batch(&target_oids).await.unwrap();
+        assert_eq!(objects.get_count(), 0);
+        assert_eq!(objects.range_read_count(), 1);
+        for (oid, expected) in &target_blobs {
+            assert_eq!(fetched_range[oid].1.as_ref(), expected.as_slice());
+        }
+
+        // 3. WASM profile refuses to whole-pack cache the >4 MiB pack and
+        //    splits the ~360 KiB span at 256 KiB into 2 range reads, slicing
+        //    all 10 entries accurately via binary-searched windows.
+        let wasm_reader = PackObjectReader::new(
+            repo.clone(),
+            format,
+            Arc::clone(&meta) as Arc<dyn GitMetaReader>,
+            Arc::clone(&objects) as Arc<dyn ObjectStore>,
+            PackLimits::wasm_fast_path(),
+        );
+        wasm_reader.prefer_whole_pack_cache();
+        objects.reset_counts();
+        let fetched_wasm = wasm_reader.read_batch(&target_oids).await.unwrap();
+        assert_eq!(objects.get_count(), 0);
+        assert_eq!(objects.range_read_count(), 2);
+        for (oid, expected) in &target_blobs {
+            assert_eq!(fetched_wasm[oid].1.as_ref(), expected.as_slice());
+        }
+
+        // 4. Range-read concurrency scales from 6 (WASM) to 32 (Native): 12
+        //    disjoint single-blob packs run 6-wide on WASM and 12-wide on
+        //    Native.
+        let mut fanout_oids = Vec::with_capacity(12);
+        for i in 0..12u8 {
+            let blob = format!("fanout-pack-blob-{i:02}").into_bytes();
+            let oid = compute_object_oid(format, ObjectKind::Blob, &blob);
+            let (pack, _) = write_pack_from_objects(format, &[(ObjectKind::Blob, blob.as_slice())]);
+            let pack_id = format!("fanout-{i:02}");
+            let ingested = ingest_pack(
+                pack,
+                &pack_id,
+                format,
+                PackLimits::native_default(),
+                None,
+                &[],
+            )
+            .await
+            .unwrap();
+            store_ingested_pack(&repo, &pack_id, &ingested, &meta, &mem_objects, false);
+            fanout_oids.push((oid, blob));
+        }
+        let fanout_oid_list: Vec<Oid> = fanout_oids.iter().map(|(oid, _)| *oid).collect();
+
+        let wasm_fanout = PackObjectReader::new(
+            repo.clone(),
+            format,
+            Arc::clone(&meta) as Arc<dyn GitMetaReader>,
+            Arc::clone(&objects) as Arc<dyn ObjectStore>,
+            PackLimits::wasm_fast_path(),
+        );
+        objects.reset_counts();
+        let got_wasm = wasm_fanout.read_batch(&fanout_oid_list).await.unwrap();
+        assert_eq!(got_wasm.len(), 12);
+        assert_eq!(objects.range_read_count(), 12);
+        assert_eq!(objects.peak_in_flight(), 6);
+
+        let native_fanout = PackObjectReader::new(
+            repo,
+            format,
+            Arc::clone(&meta) as Arc<dyn GitMetaReader>,
+            Arc::clone(&objects) as Arc<dyn ObjectStore>,
+            PackLimits::native_default(),
+        );
+        objects.reset_counts();
+        let got_native = native_fanout.read_batch(&fanout_oid_list).await.unwrap();
+        assert_eq!(got_native.len(), 12);
+        assert_eq!(objects.range_read_count(), 12);
+        assert_eq!(objects.peak_in_flight(), 12);
+    });
+}
+
+#[test]
+fn compaction_preserves_intra_pack_deltas_and_reconstructs_pruned_or_overdeep_chains() {
+    futures::executor::block_on(async {
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            let repo = test_repo_did();
+            let meta = new_meta(&repo);
+            let objects = Arc::new(MemObjectStore::new());
+            let tight_depth = PackLimits {
+                max_delta_depth: 2,
+                ..PackLimits::native_default()
+            };
+
+            // Chain: base <- OFS d1 <- REF d2 <- REF d3 <- REF d4 (depth 4).
+            // With `max_delta_depth = 2`, compaction must keep d1 (depth 1) and
+            // d2 (depth 2) as deltas, reconstruct d3 as full Base (depth 0),
+            // and keep d4 as delta on d3 (depth 1).
+            let base: Vec<u8> = (0u8..=255).cycle().take(1024).collect();
+            let base_oid = compute_object_oid(format, ObjectKind::Blob, &base);
+
+            let mut chain_data = vec![base];
+            let mut chain_oids = vec![base_oid];
+            let mut chain_deltas = Vec::new();
+            for hop in 1..=4usize {
+                let prev = chain_data.last().unwrap();
+                let suffix = format!("compact-hop-{hop}\n");
+                let delta = encode_copy_insert_delta(prev.len(), 0, prev.len(), suffix.as_bytes());
+                let mut next = prev.clone();
+                next.extend_from_slice(suffix.as_bytes());
+                let next_oid = compute_object_oid(format, ObjectKind::Blob, &next);
+                chain_deltas.push(delta);
+                chain_data.push(next);
+                chain_oids.push(next_oid);
+            }
+
+            // Plus an unreachable base with a reachable OFS_DELTA child that
+            // must be reconstructed as a standalone Base when its base is
+            // pruned.
+            let orphan_base: Vec<u8> = (0u8..=255).rev().cycle().take(1024).collect();
+            let orphan_base_oid = compute_object_oid(format, ObjectKind::Blob, &orphan_base);
+            let pruned_suffix = b"from-pruned-base\n";
+            let from_pruned_delta =
+                encode_copy_insert_delta(orphan_base.len(), 0, orphan_base.len(), pruned_suffix);
+            let mut from_pruned = orphan_base.clone();
+            from_pruned.extend_from_slice(pruned_suffix);
+            let from_pruned_oid = compute_object_oid(format, ObjectKind::Blob, &from_pruned);
+
+            // Pack 1: base, d1 (OFS -> base), d2 (REF -> d1), orphan_base,
+            // from_pruned (OFS -> orphan_base).
+            let mut p1_body = Vec::new();
+            let base_off = 12u64;
+            compress_entry(ObjectKind::Blob, &chain_data[0], &mut p1_body).unwrap();
+            let d1_off = 12u64 + p1_body.len() as u64;
+            encode_entry_header(6, chain_deltas[0].len() as u64, &mut p1_body);
+            encode_ofs_delta_offset(d1_off - base_off, &mut p1_body);
+            p1_body.extend_from_slice(&zlib_compress(&chain_deltas[0]));
+            encode_entry_header(7, chain_deltas[1].len() as u64, &mut p1_body);
+            p1_body.extend_from_slice(chain_oids[1].as_bytes());
+            p1_body.extend_from_slice(&zlib_compress(&chain_deltas[1]));
+            let orphan_off = 12u64 + p1_body.len() as u64;
+            compress_entry(ObjectKind::Blob, &orphan_base, &mut p1_body).unwrap();
+            let pruned_delta_off = 12u64 + p1_body.len() as u64;
+            encode_entry_header(6, from_pruned_delta.len() as u64, &mut p1_body);
+            encode_ofs_delta_offset(pruned_delta_off - orphan_off, &mut p1_body);
+            p1_body.extend_from_slice(&zlib_compress(&from_pruned_delta));
+            let pack1 = finalize_pack(format, 5, &p1_body);
+
+            let ingested1 = ingest_pack(pack1, "l0-1", format, tight_depth, None, &[])
+                .await
+                .unwrap();
+            store_ingested_pack(&repo, "l0-1", &ingested1, &meta, &objects, false);
+
+            // Pack 2 (thin): d3 (REF -> d2), d4 (REF -> d3), tree, commit.
+            let tree = make_tree(&[
+                ("100644", "b0.bin", chain_oids[0]),
+                ("100644", "b1.bin", chain_oids[1]),
+                ("100644", "b2.bin", chain_oids[2]),
+                ("100644", "b3.bin", chain_oids[3]),
+                ("100644", "b4.bin", chain_oids[4]),
+                ("100644", "pruned.bin", from_pruned_oid),
+            ]);
+            let tree_oid = compute_object_oid(format, ObjectKind::Tree, &tree);
+            let commit = make_commit(tree_oid, &[], 1_700_000_500, "delta compaction\n");
+            let commit_oid = compute_object_oid(format, ObjectKind::Commit, &commit);
+
+            let mut p2_body = Vec::new();
+            encode_entry_header(7, chain_deltas[2].len() as u64, &mut p2_body);
+            p2_body.extend_from_slice(chain_oids[2].as_bytes());
+            p2_body.extend_from_slice(&zlib_compress(&chain_deltas[2]));
+            encode_entry_header(7, chain_deltas[3].len() as u64, &mut p2_body);
+            p2_body.extend_from_slice(chain_oids[3].as_bytes());
+            p2_body.extend_from_slice(&zlib_compress(&chain_deltas[3]));
+            compress_entry(ObjectKind::Tree, &tree, &mut p2_body).unwrap();
+            compress_entry(ObjectKind::Commit, &commit, &mut p2_body).unwrap();
+            let pack2 = finalize_pack(format, 4, &p2_body);
+
+            let ingest_reader = PackObjectReader::new(
+                repo.clone(),
+                format,
+                Arc::clone(&meta) as Arc<dyn GitMetaReader>,
+                Arc::clone(&objects) as Arc<dyn ObjectStore>,
+                tight_depth,
+            );
+            let ingested2 = ingest_pack(
+                pack2,
+                "l0-2",
+                format,
+                tight_depth,
+                Some(&ingest_reader),
+                &[commit_oid],
+            )
+            .await
+            .unwrap();
+
+            // Persist Pack 2 with INSERT OR IGNORE semantics so `d2` keeps
+            // pointing to Pack 1 (`delta_base: Some(d1)`).
+            objects.insert(pack_object_key(&repo, "l0-2"), ingested2.pack_bytes.clone());
+            let new_only_locs: Vec<PackLocation> = ingested2
+                .objects
+                .into_iter()
+                .filter(|loc| loc.oid != chain_oids[2])
+                .collect();
+            meta.add_pack(
+                &repo,
+                PackMeta {
+                    pack_id: "l0-2".into(),
+                    level: 0,
+                    byte_size: ingested2.pack_bytes.len() as u64,
+                    object_count: ingested2.object_count,
+                    inline_bytes: None,
+                    state: PackState::Active,
+                    created_at_secs: 1_700_000_500,
+                },
+                new_only_locs,
+                ingested2.commits,
+            );
+            meta.set_ref(&repo, RefName::new("refs/heads/main").unwrap(), commit_oid);
+
+            let compact_reader = PackObjectReader::new(
+                repo.clone(),
+                format,
+                Arc::clone(&meta) as Arc<dyn GitMetaReader>,
+                Arc::clone(&objects) as Arc<dyn ObjectStore>,
+                tight_depth,
+            );
+            objects.reset_counts();
+            let compacted = compact_packs(&compact_reader, "l1-deltas", &[])
+                .await
+                .unwrap();
+            assert_eq!(objects.get_count(), 2);
+            assert_eq!(objects.range_read_count(), 0);
+            assert_eq!(compacted.object_count, 8);
+
+            let loc_by_oid: HashMap<Oid, &PackLocation> =
+                compacted.objects.iter().map(|l| (l.oid, l)).collect();
+            assert!(!loc_by_oid.contains_key(&orphan_base_oid));
+            assert_eq!(loc_by_oid[&chain_oids[0]].delta_base, None);
+            assert_eq!(loc_by_oid[&chain_oids[1]].delta_base, Some(chain_oids[0]));
+            assert_eq!(loc_by_oid[&chain_oids[2]].delta_base, Some(chain_oids[1]));
+            assert_eq!(loc_by_oid[&chain_oids[3]].delta_base, None);
+            assert_eq!(loc_by_oid[&chain_oids[4]].delta_base, Some(chain_oids[3]));
+            assert_eq!(loc_by_oid[&from_pruned_oid].delta_base, None);
+
+            // Bases must precede dependents in output pack offsets.
+            assert!(
+                loc_by_oid[&chain_oids[0]].pack_offset < loc_by_oid[&chain_oids[1]].pack_offset
+            );
+            assert!(
+                loc_by_oid[&chain_oids[1]].pack_offset < loc_by_oid[&chain_oids[2]].pack_offset
+            );
+            assert!(
+                loc_by_oid[&chain_oids[3]].pack_offset < loc_by_oid[&chain_oids[4]].pack_offset
+            );
+
+            // Preserved deltas must stay compact (zero expansion of 1024-byte
+            // incompressible blobs).
+            for idx in [1usize, 2, 4] {
+                let loc = loc_by_oid[&chain_oids[idx]];
+                assert!(
+                    loc.compressed_len < 128,
+                    "delta hop {idx} expanded unexpectedly to {} bytes",
+                    loc.compressed_len
+                );
+                assert_eq!(loc.uncompressed_len, chain_data[idx].len() as u64);
+            }
+
+            let (base_count, ref_delta_count, ofs_delta_count) =
+                scan_pack_entry_kinds(&compacted.pack_bytes, format, compacted.object_count as u32);
+            assert_eq!(ofs_delta_count, 0);
+            assert_eq!(ref_delta_count, 3);
+            assert_eq!(base_count, 5);
+
+            // Unpacks standalone under tight_depth and reads back via
+            // PackObjectReader backed solely by the compacted L1 pack.
+            let unpacked: HashMap<Oid, Bytes> =
+                unpack_pack(&compacted.pack_bytes, format, tight_depth)
+                    .unwrap()
+                    .into_iter()
+                    .map(|u| (u.oid, u.data))
+                    .collect();
+            for (oid, expected) in chain_oids.iter().zip(chain_data.iter()) {
+                assert_eq!(unpacked[oid].as_ref(), expected.as_slice());
+            }
+            assert_eq!(unpacked[&from_pruned_oid].as_ref(), from_pruned.as_slice());
+
+            let post_meta = new_meta(&repo);
+            let post_objects = Arc::new(MemObjectStore::new());
+            post_objects.insert(
+                pack_object_key(&repo, &compacted.pack_id),
+                compacted.pack_bytes.clone(),
+            );
+            post_meta.add_pack(
+                &repo,
+                compacted.to_pack_meta(1_700_000_600, 0),
+                compacted.objects.clone(),
+                Vec::new(),
+            );
+            let post_reader = PackObjectReader::new(
+                repo,
+                format,
+                Arc::clone(&post_meta) as Arc<dyn GitMetaReader>,
+                Arc::clone(&post_objects) as Arc<dyn ObjectStore>,
+                tight_depth,
+            );
+            for (oid, expected) in chain_oids.iter().zip(chain_data.iter()) {
+                let (_, data) = post_reader
+                    .read(oid, tight_depth.max_object_bytes)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(data.as_ref(), expected.as_slice());
+            }
+            let (_, got_pruned_child) = post_reader
+                .read(&from_pruned_oid, tight_depth.max_object_bytes)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(got_pruned_child.as_ref(), from_pruned.as_slice());
+            assert!(
+                post_reader
+                    .read(&orphan_base_oid, tight_depth.max_object_bytes)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    });
+}
+
+#[test]
+fn ingest_pack_zero_copy_bytes_reverse_ref_delta_chain_and_blob_connectivity() {
+    futures::executor::block_on(async {
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            // Build a 40-hop REF_DELTA chain b0 <- b1 <- ... <- b39, plus a
+            // fan-out REF_DELTA `b1_alt` on `b0` and an OFS_DELTA `b0_ofs` on
+            // `b0`, serialized in REVERSE order (b39 down to b1, then b1_alt,
+            // then b0, then b0_ofs).
+            let mut chain_data: Vec<Vec<u8>> = Vec::with_capacity(40);
+            let mut chain_oids: Vec<Oid> = Vec::with_capacity(40);
+            let mut chain_deltas: Vec<Vec<u8>> = Vec::with_capacity(39);
+
+            let base = b"reverse-chain-base-blob-content-0000\n".repeat(8);
+            chain_oids.push(compute_object_oid(format, ObjectKind::Blob, &base));
+            chain_data.push(base);
+
+            for hop in 1..40usize {
+                let prev = &chain_data[hop - 1];
+                let suffix = format!("rev-hop-{hop:02}\n");
+                let delta = encode_copy_insert_delta(prev.len(), 0, prev.len(), suffix.as_bytes());
+                let mut next = prev.clone();
+                next.extend_from_slice(suffix.as_bytes());
+                chain_oids.push(compute_object_oid(format, ObjectKind::Blob, &next));
+                chain_data.push(next);
+                chain_deltas.push(delta);
+            }
+
+            let alt_suffix = b"fanout-ref-delta\n";
+            let alt_delta =
+                encode_copy_insert_delta(chain_data[0].len(), 0, chain_data[0].len(), alt_suffix);
+            let mut alt_blob = chain_data[0].clone();
+            alt_blob.extend_from_slice(alt_suffix);
+            let alt_oid = compute_object_oid(format, ObjectKind::Blob, &alt_blob);
+
+            let ofs_suffix = b"fanout-ofs-delta\n";
+            let ofs_delta =
+                encode_copy_insert_delta(chain_data[0].len(), 0, chain_data[0].len(), ofs_suffix);
+            let mut ofs_blob = chain_data[0].clone();
+            ofs_blob.extend_from_slice(ofs_suffix);
+            let ofs_oid = compute_object_oid(format, ObjectKind::Blob, &ofs_blob);
+
+            let mut tree_entries: Vec<(&str, String, Oid)> = chain_oids
+                .iter()
+                .enumerate()
+                .map(|(i, &oid)| ("100644", format!("f{i:02}.txt"), oid))
+                .collect();
+            tree_entries.push(("100644", "alt.txt".into(), alt_oid));
+            tree_entries.push(("100644", "ofs.txt".into(), ofs_oid));
+            let tree_refs: Vec<(&str, &str, Oid)> = tree_entries
+                .iter()
+                .map(|(m, n, oid)| (*m, n.as_str(), *oid))
+                .collect();
+            let tree_bytes = make_tree(&tree_refs);
+            let tree_oid = compute_object_oid(format, ObjectKind::Tree, &tree_bytes);
+            let commit_bytes = make_commit(tree_oid, &[], 1_700_000_000, "reverse chain\n");
+            let commit_oid = compute_object_oid(format, ObjectKind::Commit, &commit_bytes);
+            let tag_bytes = make_tag(commit_oid, ObjectKind::Commit, "v-rev", "rev tag\n");
+            let tag_oid = compute_object_oid(format, ObjectKind::Tag, &tag_bytes);
+
+            let mut entries = Vec::new();
+            // Emit REF_DELTA entries in strict reverse order: b39 -> ... -> b1.
+            for hop in (1..40usize).rev() {
+                let delta = &chain_deltas[hop - 1];
+                encode_entry_header(7, delta.len() as u64, &mut entries);
+                entries.extend_from_slice(chain_oids[hop - 1].as_bytes());
+                entries.extend_from_slice(&zlib_compress(delta));
+            }
+            // Emit fan-out REF_DELTA on b0 before b0 itself.
+            encode_entry_header(7, alt_delta.len() as u64, &mut entries);
+            entries.extend_from_slice(chain_oids[0].as_bytes());
+            entries.extend_from_slice(&zlib_compress(&alt_delta));
+
+            let base_off = 12u64 + entries.len() as u64;
+            compress_entry(ObjectKind::Blob, &chain_data[0], &mut entries).unwrap();
+
+            let ofs_off = 12u64 + entries.len() as u64;
+            encode_entry_header(6, ofs_delta.len() as u64, &mut entries);
+            encode_ofs_delta_offset(ofs_off - base_off, &mut entries);
+            entries.extend_from_slice(&zlib_compress(&ofs_delta));
+
+            compress_entry(ObjectKind::Tree, &tree_bytes, &mut entries).unwrap();
+            compress_entry(ObjectKind::Commit, &commit_bytes, &mut entries).unwrap();
+            compress_entry(ObjectKind::Tag, &tag_bytes, &mut entries).unwrap();
+
+            let pack = finalize_pack(format, 45, &entries);
+            let original_ptr = pack.as_ptr();
+
+            let ingested = ingest_pack(
+                pack,
+                "rev-chain",
+                format,
+                PackLimits::native_default(),
+                None,
+                &[tag_oid],
+            )
+            .await
+            .unwrap();
+
+            // Zero-copy: self-contained pack returns the exact input Bytes
+            // allocation without copying.
+            assert_eq!(ingested.pack_bytes.as_ptr(), original_ptr);
+            assert_eq!(ingested.object_count, 45);
+            assert_eq!(ingested.objects.len(), 45);
+            assert_eq!(ingested.commits.len(), 1);
+            assert_eq!(ingested.commits[0].oid, commit_oid);
+
+            let locs: HashMap<Oid, PackLocation> =
+                ingested.objects.into_iter().map(|l| (l.oid, l)).collect();
+            assert_eq!(locs[&chain_oids[0]].delta_base, None);
+            assert_eq!(
+                locs[&chain_oids[0]].uncompressed_len,
+                chain_data[0].len() as u64
+            );
+            for hop in 1..40usize {
+                assert_eq!(locs[&chain_oids[hop]].delta_base, Some(chain_oids[hop - 1]));
+                assert_eq!(
+                    locs[&chain_oids[hop]].uncompressed_len,
+                    chain_data[hop].len() as u64
+                );
+            }
+            assert_eq!(locs[&alt_oid].delta_base, Some(chain_oids[0]));
+            assert_eq!(locs[&alt_oid].uncompressed_len, alt_blob.len() as u64);
+            assert_eq!(locs[&ofs_oid].delta_base, Some(chain_oids[0]));
+            assert_eq!(locs[&ofs_oid].uncompressed_len, ofs_blob.len() as u64);
+
+            // Connectivity still detects type confusion against incoming blobs
+            // even though blob plaintext was dropped.
+            let bad_commit = make_commit(chain_oids[39], &[], 1_700_000_001, "blob as tree\n");
+            let bad_commit_oid = compute_object_oid(format, ObjectKind::Commit, &bad_commit);
+            let (confused_pack, _) = write_pack_from_objects(
+                format,
+                &[
+                    (ObjectKind::Blob, &chain_data[39]),
+                    (ObjectKind::Commit, &bad_commit),
+                ],
+            );
+            let err = ingest_pack(
+                confused_pack,
+                "bad-type",
+                format,
+                PackLimits::native_default(),
+                None,
+                &[bad_commit_oid],
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                GitError::ObjectTypeMismatch {
+                    oid,
+                    expected: ObjectKind::Tree,
+                    actual: ObjectKind::Blob,
+                } if oid == chain_oids[39]
+            ));
+
+            // Connectivity detects missing blobs referenced by incoming trees.
+            let missing_blob_oid = compute_object_oid(format, ObjectKind::Blob, b"absent-blob");
+            let dangling_tree = make_tree(&[("100644", "missing.txt", missing_blob_oid)]);
+            let dangling_tree_oid = compute_object_oid(format, ObjectKind::Tree, &dangling_tree);
+            let dangling_commit =
+                make_commit(dangling_tree_oid, &[], 1_700_000_002, "missing blob\n");
+            let dangling_commit_oid =
+                compute_object_oid(format, ObjectKind::Commit, &dangling_commit);
+            let (dangling_pack, _) = write_pack_from_objects(
+                format,
+                &[
+                    (ObjectKind::Tree, &dangling_tree),
+                    (ObjectKind::Commit, &dangling_commit),
+                ],
+            );
+            let missing_err = ingest_pack(
+                dangling_pack,
+                "missing-blob",
+                format,
+                PackLimits::native_default(),
+                None,
+                &[dangling_commit_oid],
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(missing_err, GitError::MissingObject(oid) if oid == missing_blob_oid));
+        }
+    });
 }

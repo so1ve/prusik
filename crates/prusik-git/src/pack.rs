@@ -391,9 +391,11 @@ struct ParsedEntry {
 struct ResolvedEntry {
     oid: Oid,
     kind: ObjectKind,
-    data: Bytes,
+    uncompressed_len: u64,
+    data: Option<Bytes>,
     depth: usize,
     delta_base: Option<Oid>,
+    remaining_deps: usize,
 }
 
 struct ParsedPack {
@@ -482,33 +484,37 @@ fn parse_raw_pack(
 /// 2. Performs thin-pack completion (`fix_thin`): fetches missing `REF_DELTA`
 ///    base objects from `reader` and appends them to emit a self-contained
 ///    valid PACK v2 with an updated object count, verified trailing checksum,
-///    and exact [`PackLocation`] offsets.
+///    and exact [`PackLocation`] offsets (returning `pack` zero-copy when no
+///    external bases are appended).
 /// 3. Extracts [`CommitRow`] metadata for every commit object.
 /// 4. When `required_targets` is non-empty, verifies full object
 ///    connectivity/completeness against the incoming objects and repository
-///    metadata store.
+///    metadata store without retaining inflated blob plaintext.
 pub async fn ingest_pack(
-    pack: &[u8],
+    pack: Bytes,
     pack_id: &str,
     format: ObjectFormat,
     limits: PackLimits,
     reader: Option<&PackObjectReader>,
     required_targets: &[Oid],
 ) -> Result<IngestedPack, GitError> {
-    let mut parsed = parse_raw_pack(pack, format, limits)?;
-    let mut external_bases: HashMap<Oid, (ObjectKind, Bytes)> = HashMap::new();
-    let mut appended_order: Vec<Oid> = Vec::new();
-    let mut resolved: Vec<Option<ResolvedEntry>> =
-        (0..parsed.entries.len()).map(|_| None).collect();
+    let parsed = parse_raw_pack(&pack, format, limits)?;
+    let entry_count = parsed.entries.len();
+    let payload_end = parsed.payload_end;
+    let retain_structured = !required_targets.is_empty();
 
-    let mut missing = resolve_entries(
-        &mut parsed.entries,
-        &mut resolved,
+    let mut resolver = PackResolver::new(
+        parsed.entries,
         format,
         limits,
-        &mut parsed.total_inflated,
-        &external_bases,
+        parsed.total_inflated,
+        retain_structured,
     )?;
+    let mut external_bases: HashMap<Oid, (ObjectKind, Bytes)> = HashMap::new();
+    let mut appended_order: Vec<Oid> = Vec::new();
+
+    resolver.drain_ready(&external_bases)?;
+    let mut missing = resolver.missing_ref_bases();
 
     // Resolve thin-pack external REF_DELTA bases asynchronously (supporting
     // multi-hop chains).
@@ -533,70 +539,46 @@ pub async fn ingest_pack(
                 continue;
             };
             limits.check_object_bytes(bytes.len() as u64)?;
-            parsed.total_inflated = parsed.total_inflated.saturating_add(bytes.len() as u64);
-            limits.check_total_inflated_bytes(parsed.total_inflated)?;
+            resolver.add_inflated_bytes(bytes.len() as u64)?;
             external_bases.insert(*oid, (*kind, bytes.clone()));
             appended_order.push(*oid);
+            resolver.unlock_external_base(*oid);
             added_any = true;
         }
         if !added_any {
             return Err(GitError::MissingDeltaBase(to_fetch[0]));
         }
 
-        missing = resolve_entries(
-            &mut parsed.entries,
-            &mut resolved,
-            format,
-            limits,
-            &mut parsed.total_inflated,
-            &external_bases,
-        )?;
+        resolver.drain_ready(&external_bases)?;
+        missing = resolver.missing_ref_bases();
     }
 
-    let mut incoming_objects: HashMap<Oid, (ObjectKind, Bytes)> =
-        HashMap::with_capacity(parsed.entries.len());
-    let mut commits = Vec::new();
-    let mut seen_commits = HashSet::new();
-    let mut locations = Vec::with_capacity(parsed.entries.len() + appended_order.len());
-    let mut seen_location_oids =
-        HashSet::with_capacity(parsed.entries.len() + appended_order.len());
-
-    for (entry, res) in parsed.entries.iter().zip(resolved) {
-        let res = res.ok_or_else(|| {
-            GitError::Pack("unresolvable delta cycle or missing base in packfile".into())
-        })?;
-        if res.kind == ObjectKind::Commit && seen_commits.insert(res.oid) {
-            commits.push(extract_commit_row(res.oid, &res.data, format)?);
-        }
-        incoming_objects.insert(res.oid, (res.kind, res.data.clone()));
-        if seen_location_oids.insert(res.oid) {
-            locations.push(PackLocation {
-                oid: res.oid,
-                kind: res.kind,
-                pack_id: pack_id.to_string(),
-                pack_offset: entry.offset,
-                compressed_len: entry.compressed_len,
-                uncompressed_len: res.data.len() as u64,
-                delta_base: res.delta_base,
-            });
-        }
-    }
+    let ResolvedPack {
+        commits,
+        mut locations,
+        mut seen_location_oids,
+        incoming_objects,
+        incoming_blobs,
+    } = resolver.into_resolved(pack_id, appended_order.len())?;
 
     // Verify connectivity before finalizing if pushed targets were supplied.
     if !required_targets.is_empty() {
-        verify_connectivity(
+        verify_connectivity_with_blobs(
             required_targets,
             &incoming_objects,
+            &incoming_blobs,
             reader.map(|r| (r.meta().as_ref(), r.repo())),
             format,
         )
         .await?;
     }
+    drop(incoming_objects);
+    drop(incoming_blobs);
 
     let (pack_bytes, object_count) = if appended_order.is_empty() {
-        (Bytes::copy_from_slice(pack), parsed.entries.len() as u64)
+        (pack, entry_count as u64)
     } else {
-        let new_count = parsed.entries.len() + appended_order.len();
+        let new_count = entry_count + appended_order.len();
         limits.check_objects(new_count)?;
         let count_u32 = u32::try_from(new_count)
             .map_err(|_| GitError::Pack("repaired pack object count overflows u32".into()))?;
@@ -604,7 +586,7 @@ pub async fn ingest_pack(
         let mut out = begin_pack(count_u32, pack.len() + appended_order.len() * 128);
         // Copy all original entries at identical offsets so every OFS_DELTA
         // stays valid.
-        out.extend_from_slice(&pack[12..parsed.payload_end]);
+        out.extend_from_slice(&pack[12..payload_end]);
 
         for &base_oid in &appended_order {
             let (base_kind, base_bytes) = external_bases
@@ -651,6 +633,17 @@ pub async fn verify_connectivity(
     meta: Option<(&dyn GitMetaReader, &RepoDid)>,
     format: ObjectFormat,
 ) -> Result<(), GitError> {
+    let empty_blobs = HashSet::new();
+    verify_connectivity_with_blobs(targets, incoming, &empty_blobs, meta, format).await
+}
+
+async fn verify_connectivity_with_blobs(
+    targets: &[Oid],
+    incoming: &HashMap<Oid, (ObjectKind, Bytes)>,
+    incoming_blobs: &HashSet<Oid>,
+    meta: Option<(&dyn GitMetaReader, &RepoDid)>,
+    format: ObjectFormat,
+) -> Result<(), GitError> {
     let mut visited_incoming: HashSet<Oid> = HashSet::new();
     let mut queue: VecDeque<(Oid, Option<ObjectKind>)> = VecDeque::new();
     let mut external_demands: HashMap<Oid, Vec<ObjectKind>> = HashMap::new();
@@ -663,7 +656,11 @@ pub async fn verify_connectivity(
     }
 
     while let Some((oid, expected_kind)) = queue.pop_front() {
-        let Some((kind, data)) = incoming.get(&oid) else {
+        let (kind, data) = if let Some((kind, data)) = incoming.get(&oid) {
+            (*kind, Some(data.as_ref()))
+        } else if incoming_blobs.contains(&oid) {
+            (ObjectKind::Blob, None)
+        } else {
             if meta.is_none() {
                 return Err(GitError::MissingObject(oid));
             }
@@ -687,16 +684,18 @@ pub async fn verify_connectivity(
             continue;
         };
         if let Some(expected) = expected_kind
-            && *kind != expected
+            && kind != expected
         {
             return Err(GitError::ObjectTypeMismatch {
                 oid,
                 expected,
-                actual: *kind,
+                actual: kind,
             });
         }
-        if visited_incoming.insert(oid) {
-            collect_object_refs(oid, *kind, data, format, &mut queue)?;
+        if visited_incoming.insert(oid)
+            && let Some(data) = data
+        {
+            collect_object_refs(oid, kind, data, format, &mut queue)?;
         }
     }
 
@@ -785,112 +784,291 @@ fn collect_object_refs(
     }
 }
 
-fn resolve_entries(
-    entries: &mut [ParsedEntry],
-    resolved: &mut [Option<ResolvedEntry>],
+enum ReadyItem {
+    Base { idx: usize, kind: ObjectKind },
+    DeltaFromEntry { idx: usize, base_idx: usize },
+    DeltaFromExternal { idx: usize, base_oid: Oid },
+}
+
+struct ResolvedPack {
+    commits: Vec<CommitRow>,
+    locations: Vec<PackLocation>,
+    seen_location_oids: HashSet<Oid>,
+    incoming_objects: HashMap<Oid, (ObjectKind, Bytes)>,
+    incoming_blobs: HashSet<Oid>,
+}
+
+/// Dependency-indexed $O(N)$ packfile delta resolver.
+///
+/// Pre-indexes every `OFS_DELTA` and `REF_DELTA` dependency once, processes
+/// ready entries in DFS order so delta children consume and release their base
+/// blob immediately, and drops inflated blob plaintext as soon as no unresolved
+/// dependent still references it.
+struct PackResolver {
+    entries: Vec<ParsedEntry>,
+    resolved: Vec<Option<ResolvedEntry>>,
+    ofs_waiting: Vec<Vec<usize>>,
+    ref_waiting: HashMap<Oid, Vec<usize>>,
+    ready: Vec<ReadyItem>,
+    commits: Vec<(usize, CommitRow)>,
+    seen_commits: HashSet<Oid>,
     format: ObjectFormat,
     limits: PackLimits,
-    total_inflated: &mut u64,
-    external_bases: &HashMap<Oid, (ObjectKind, Bytes)>,
-) -> Result<Vec<Oid>, GitError> {
-    let by_offset: HashMap<u64, usize> = entries
-        .iter()
-        .enumerate()
-        .map(|(idx, e)| (e.offset, idx))
-        .collect();
+    total_inflated: u64,
+    retain_structured: bool,
+}
 
-    let mut by_oid: HashMap<Oid, usize> = HashMap::new();
-    for (idx, item) in resolved.iter().enumerate() {
-        if let Some(res) = item {
-            by_oid.insert(res.oid, idx);
-        }
-    }
+impl PackResolver {
+    fn new(
+        entries: Vec<ParsedEntry>,
+        format: ObjectFormat,
+        limits: PackLimits,
+        total_inflated: u64,
+        retain_structured: bool,
+    ) -> Result<Self, GitError> {
+        let len = entries.len();
+        let by_offset: HashMap<u64, usize> = entries
+            .iter()
+            .enumerate()
+            .map(|(idx, e)| (e.offset, idx))
+            .collect();
 
-    let mut progressed = true;
-    while progressed {
-        progressed = false;
-        for idx in 0..entries.len() {
-            if resolved[idx].is_some() {
-                continue;
-            }
-            let base_info = match entries[idx].kind {
+        let mut ofs_waiting: Vec<Vec<usize>> = (0..len).map(|_| Vec::new()).collect();
+        let mut ref_waiting: HashMap<Oid, Vec<usize>> = HashMap::new();
+        let mut ready = Vec::new();
+
+        for (idx, entry) in entries.iter().enumerate() {
+            match entry.kind {
                 RawEntryKind::Base(kind) => {
-                    let data = std::mem::take(&mut entries[idx].payload);
-                    let oid = try_compute_object_oid(format, kind, &data)?;
-                    by_oid.insert(oid, idx);
-                    resolved[idx] = Some(ResolvedEntry {
-                        oid,
-                        kind,
-                        data: Bytes::from(data),
-                        depth: 0,
-                        delta_base: None,
-                    });
-                    progressed = true;
-                    continue;
+                    ready.push(ReadyItem::Base { idx, kind });
                 }
                 RawEntryKind::OfsDelta { back_offset } => {
-                    let base_offset =
-                        entries[idx]
-                            .offset
-                            .checked_sub(back_offset)
-                            .ok_or_else(|| {
-                                GitError::Pack("OFS_DELTA offset points before pack start".into())
-                            })?;
+                    let base_offset = entry.offset.checked_sub(back_offset).ok_or_else(|| {
+                        GitError::Pack("OFS_DELTA offset points before pack start".into())
+                    })?;
                     let Some(&base_idx) = by_offset.get(&base_offset) else {
                         return Err(GitError::Pack(format!(
                             "OFS_DELTA base offset {base_offset} does not match any pack entry"
                         )));
                     };
-                    resolved[base_idx]
-                        .as_ref()
-                        .map(|b| (b.oid, b.kind, b.data.clone(), b.depth))
+                    ofs_waiting[base_idx].push(idx);
                 }
                 RawEntryKind::RefDelta { base_oid } => {
-                    if let Some(&base_idx) = by_oid.get(&base_oid) {
-                        resolved[base_idx]
-                            .as_ref()
-                            .map(|b| (base_oid, b.kind, b.data.clone(), b.depth))
-                    } else {
-                        external_bases
-                            .get(&base_oid)
-                            .map(|(k, d)| (base_oid, *k, d.clone(), 0usize))
-                    }
+                    ref_waiting.entry(base_oid).or_default().push(idx);
                 }
-            };
+            }
+        }
 
-            if let Some((base_oid, base_kind, base_data, base_depth)) = base_info {
-                let depth = base_depth + 1;
-                limits.check_delta_depth(depth)?;
-                let reconstructed = apply_delta(&base_data, &entries[idx].payload, limits)?;
-                *total_inflated = total_inflated.saturating_add(reconstructed.len() as u64);
-                limits.check_total_inflated_bytes(*total_inflated)?;
-                entries[idx].payload.clear();
-                let oid = try_compute_object_oid(format, base_kind, &reconstructed)?;
-                by_oid.insert(oid, idx);
-                resolved[idx] = Some(ResolvedEntry {
-                    oid,
-                    kind: base_kind,
-                    data: Bytes::from(reconstructed),
-                    depth,
-                    delta_base: Some(base_oid),
-                });
-                progressed = true;
+        // Reverse initial bases so DFS pops in original pack order while still
+        // draining each base's dependent delta subtree immediately.
+        ready.reverse();
+
+        Ok(Self {
+            entries,
+            resolved: (0..len).map(|_| None).collect(),
+            ofs_waiting,
+            ref_waiting,
+            ready,
+            commits: Vec::new(),
+            seen_commits: HashSet::new(),
+            format,
+            limits,
+            total_inflated,
+            retain_structured,
+        })
+    }
+
+    fn should_keep_bytes(&self, kind: ObjectKind) -> bool {
+        self.retain_structured && kind != ObjectKind::Blob
+    }
+
+    fn add_inflated_bytes(&mut self, bytes: u64) -> Result<(), GitError> {
+        self.total_inflated = self.total_inflated.saturating_add(bytes);
+        self.limits
+            .check_total_inflated_bytes(self.total_inflated)?;
+        Ok(())
+    }
+
+    fn unlock_external_base(&mut self, base_oid: Oid) {
+        if let Some(children) = self.ref_waiting.remove(&base_oid) {
+            for idx in children.into_iter().rev() {
+                self.ready
+                    .push(ReadyItem::DeltaFromExternal { idx, base_oid });
             }
         }
     }
 
-    let mut missing = Vec::new();
-    let mut missing_seen = HashSet::new();
-    for (idx, item) in resolved.iter().enumerate() {
-        if item.is_none()
-            && let RawEntryKind::RefDelta { base_oid } = entries[idx].kind
-            && !by_oid.contains_key(&base_oid)
-            && !external_bases.contains_key(&base_oid)
-            && missing_seen.insert(base_oid)
-        {
-            missing.push(base_oid);
-        }
+    fn missing_ref_bases(&self) -> Vec<Oid> {
+        let mut waiting: Vec<(usize, Oid)> = self
+            .ref_waiting
+            .iter()
+            .filter_map(|(&oid, children)| {
+                children.first().copied().map(|first_idx| (first_idx, oid))
+            })
+            .collect();
+        waiting.sort_unstable_by_key(|(first_idx, _)| *first_idx);
+        waiting.into_iter().map(|(_, oid)| oid).collect()
     }
 
-    Ok(missing)
+    fn drain_ready(
+        &mut self,
+        external_bases: &HashMap<Oid, (ObjectKind, Bytes)>,
+    ) -> Result<(), GitError> {
+        while let Some(item) = self.ready.pop() {
+            match item {
+                ReadyItem::Base { idx, kind } => {
+                    let data = std::mem::take(&mut self.entries[idx].payload);
+                    let oid = try_compute_object_oid(self.format, kind, &data)?;
+                    self.finish_entry(idx, oid, kind, Bytes::from(data), 0, None)?;
+                }
+                ReadyItem::DeltaFromEntry { idx, base_idx } => {
+                    let (base_oid, base_kind, depth, reconstructed) = {
+                        let base = self.resolved[base_idx]
+                            .as_ref()
+                            .expect("queued delta base must be resolved");
+                        let depth = base.depth + 1;
+                        self.limits.check_delta_depth(depth)?;
+                        let base_bytes = base
+                            .data
+                            .as_ref()
+                            .expect("base bytes retained while dependents remain");
+                        let delta_payload = std::mem::take(&mut self.entries[idx].payload);
+                        let reconstructed = apply_delta(base_bytes, &delta_payload, self.limits)?;
+                        (base.oid, base.kind, depth, reconstructed)
+                    };
+
+                    let should_keep_base = self.should_keep_bytes(base_kind);
+                    if let Some(base) = self.resolved[base_idx].as_mut() {
+                        base.remaining_deps = base.remaining_deps.saturating_sub(1);
+                        if base.remaining_deps == 0 && !should_keep_base {
+                            base.data = None;
+                        }
+                    }
+
+                    self.add_inflated_bytes(reconstructed.len() as u64)?;
+                    let oid = try_compute_object_oid(self.format, base_kind, &reconstructed)?;
+                    self.finish_entry(
+                        idx,
+                        oid,
+                        base_kind,
+                        Bytes::from(reconstructed),
+                        depth,
+                        Some(base_oid),
+                    )?;
+                }
+                ReadyItem::DeltaFromExternal { idx, base_oid } => {
+                    let (base_kind, base_bytes) = external_bases
+                        .get(&base_oid)
+                        .ok_or(GitError::MissingDeltaBase(base_oid))?;
+                    let depth = 1usize;
+                    self.limits.check_delta_depth(depth)?;
+                    let delta_payload = std::mem::take(&mut self.entries[idx].payload);
+                    let reconstructed = apply_delta(base_bytes, &delta_payload, self.limits)?;
+                    self.add_inflated_bytes(reconstructed.len() as u64)?;
+                    let oid = try_compute_object_oid(self.format, *base_kind, &reconstructed)?;
+                    self.finish_entry(
+                        idx,
+                        oid,
+                        *base_kind,
+                        Bytes::from(reconstructed),
+                        depth,
+                        Some(base_oid),
+                    )?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn finish_entry(
+        &mut self,
+        idx: usize,
+        oid: Oid,
+        kind: ObjectKind,
+        data: Bytes,
+        depth: usize,
+        delta_base: Option<Oid>,
+    ) -> Result<(), GitError> {
+        let uncompressed_len = data.len() as u64;
+        if kind == ObjectKind::Commit && self.seen_commits.insert(oid) {
+            let row = extract_commit_row(oid, &data, self.format)?;
+            self.commits.push((idx, row));
+        }
+
+        let ofs_children = std::mem::take(&mut self.ofs_waiting[idx]);
+        let ref_children = self.ref_waiting.remove(&oid).unwrap_or_default();
+        let remaining_deps = ofs_children.len() + ref_children.len();
+        let stored_data = if remaining_deps > 0 || self.should_keep_bytes(kind) {
+            Some(data)
+        } else {
+            None
+        };
+
+        self.resolved[idx] = Some(ResolvedEntry {
+            oid,
+            kind,
+            uncompressed_len,
+            data: stored_data,
+            depth,
+            delta_base,
+            remaining_deps,
+        });
+
+        for child_idx in ofs_children.into_iter().chain(ref_children).rev() {
+            self.ready.push(ReadyItem::DeltaFromEntry {
+                idx: child_idx,
+                base_idx: idx,
+            });
+        }
+
+        Ok(())
+    }
+
+    fn into_resolved(
+        mut self,
+        pack_id: &str,
+        appended_len: usize,
+    ) -> Result<ResolvedPack, GitError> {
+        let total_capacity = self.entries.len() + appended_len;
+        let mut locations = Vec::with_capacity(total_capacity);
+        let mut seen_location_oids = HashSet::with_capacity(total_capacity);
+        let mut incoming_objects: HashMap<Oid, (ObjectKind, Bytes)> = HashMap::new();
+        let mut incoming_blobs: HashSet<Oid> = HashSet::new();
+
+        for (entry, res) in self.entries.iter().zip(self.resolved) {
+            let res = res.ok_or_else(|| {
+                GitError::Pack("unresolvable delta cycle or missing base in packfile".into())
+            })?;
+            if self.retain_structured {
+                if res.kind == ObjectKind::Blob {
+                    incoming_blobs.insert(res.oid);
+                } else if let Some(data) = res.data {
+                    incoming_objects.insert(res.oid, (res.kind, data));
+                }
+            }
+            if seen_location_oids.insert(res.oid) {
+                locations.push(PackLocation {
+                    oid: res.oid,
+                    kind: res.kind,
+                    pack_id: pack_id.to_string(),
+                    pack_offset: entry.offset,
+                    compressed_len: entry.compressed_len,
+                    uncompressed_len: res.uncompressed_len,
+                    delta_base: res.delta_base,
+                });
+            }
+        }
+
+        self.commits.sort_unstable_by_key(|(idx, _)| *idx);
+        let commits = self.commits.into_iter().map(|(_, row)| row).collect();
+
+        Ok(ResolvedPack {
+            commits,
+            locations,
+            seen_location_oids,
+            incoming_objects,
+            incoming_blobs,
+        })
+    }
 }

@@ -8,11 +8,10 @@ use prusik_ports::{
 use prusik_types::{ObjectFormat, ObjectKind, Oid, UnixSeconds};
 use serde::{Deserialize, Serialize};
 
+use crate::emit::emit_pack_from_locations;
 use crate::error::GitError;
 use crate::hash::kind_from_gix;
-use crate::pack::{
-    begin_pack, compress_entry, empty_pack, estimate_pack_capacity, extract_commit_row, finish_pack,
-};
+use crate::pack::{empty_pack, extract_commit_row};
 use crate::reader::PackObjectReader;
 
 /// Default minimum number of active L0 packs required to trigger compaction.
@@ -75,7 +74,9 @@ pub struct CompactedPack {
     /// Self-contained valid Git PACK v2 bytes with verified trailing checksum.
     pub pack_bytes: Bytes,
     /// Exact byte locations of every retained reachable object inside
-    /// `pack_bytes` (all stored as non-delta base entries, `delta_base: None`).
+    /// `pack_bytes` (preserving `delta_base: Some(base_oid)` for
+    /// zero-decompress intra-pack deltas and `delta_base: None` for base or
+    /// reconstructed entries).
     pub objects: Vec<PackLocation>,
     /// Number of reachable objects encoded in `pack_bytes`.
     pub object_count: u64,
@@ -164,10 +165,13 @@ pub fn should_compact(packs: &[PackMeta], policy: &CompactionPolicy) -> bool {
 /// - Any caller-supplied `extra_roots` (such as in-flight leases or pinned
 ///   patch tips).
 ///
-/// Non-delta base entries are copied verbatim from their source packs without
-/// zlib recompression whenever possible; delta-compressed entries are
-/// reconstructed and written as standalone base entries so the resulting L1
-/// pack is 100% self-contained with zero delta-chain hops.
+/// Non-delta base entries and surviving intra-pack deltas within
+/// `reader.limits().max_delta_depth` are copied verbatim without zlib
+/// inflate/deflate (`OFS_DELTA` entries re-headered as `REF_DELTA` reusing the
+/// raw compressed stream), emitting bases before dependents; deltas whose base
+/// was pruned or whose chain depth exceeds `max_delta_depth` are reconstructed
+/// and written as standalone base entries so the resulting L1 pack is 100%
+/// self-contained.
 pub async fn compact_packs(
     reader: &PackObjectReader,
     new_pack_id: &str,
@@ -207,14 +211,14 @@ pub async fn compact_packs(
         });
     }
 
-    let (pack_bytes, new_locations) = emit_compacted_pack(
+    let emitted = emit_pack_from_locations(
         reader,
-        new_pack_id,
-        reachable.emit_order,
+        &reachable.emit_order,
         &reachable.locations,
+        Some(new_pack_id),
     )
     .await?;
-    let byte_size = pack_bytes.len() as u64;
+    let byte_size = emitted.pack_bytes.len() as u64;
     limits.check_pack_bytes(byte_size)?;
 
     let object_count = total_objects as u64;
@@ -222,8 +226,8 @@ pub async fn compact_packs(
 
     Ok(CompactedPack {
         pack_id: new_pack_id.to_string(),
-        pack_bytes,
-        objects: new_locations,
+        pack_bytes: emitted.pack_bytes,
+        objects: emitted.locations,
         object_count,
         byte_size,
         pruned_objects,
@@ -603,80 +607,4 @@ impl ReachabilityWalker {
 
         Ok(())
     }
-}
-
-async fn emit_compacted_pack(
-    reader: &PackObjectReader,
-    new_pack_id: &str,
-    emit_order: Vec<Oid>,
-    locations: &HashMap<Oid, PackLocation>,
-) -> Result<(Bytes, Vec<PackLocation>), GitError> {
-    let format = reader.format();
-    let limits = reader.limits();
-    let total_objects = emit_order.len();
-    let count_u32 = u32::try_from(total_objects)
-        .map_err(|_| GitError::Pack("compacted pack object count overflows u32".into()))?;
-
-    let mut raw_copy_locs = Vec::new();
-    let mut delta_oids = Vec::new();
-    for &oid in &emit_order {
-        let loc = locations.get(&oid).ok_or(GitError::MissingObject(oid))?;
-        if loc.delta_base.is_none() {
-            raw_copy_locs.push(loc.clone());
-        } else {
-            delta_oids.push(oid);
-        }
-    }
-
-    let raw_entries = if !raw_copy_locs.is_empty() {
-        reader.read_raw_entries(&raw_copy_locs).await?
-    } else {
-        HashMap::new()
-    };
-
-    let reconstructed = if !delta_oids.is_empty() {
-        reader.read_batch(&delta_oids).await?
-    } else {
-        HashMap::new()
-    };
-
-    let capacity = estimate_pack_capacity(
-        emit_order.iter().filter_map(|oid| locations.get(oid)),
-        format,
-    );
-    let mut out = begin_pack(count_u32, capacity);
-    let mut new_locations = Vec::with_capacity(total_objects);
-
-    for oid in emit_order {
-        let loc = locations.get(&oid).ok_or(GitError::MissingObject(oid))?;
-        let offset = out.len() as u64;
-        let (kind, compressed_len, uncompressed_len) = if let Some(raw) = raw_entries.get(&oid) {
-            // Fast path: verbatim copy of raw compressed PACK v2 base entry
-            // (zero inflate/deflate).
-            out.extend_from_slice(raw);
-            (loc.kind, raw.len() as u64, loc.uncompressed_len)
-        } else {
-            let (reconstructed_kind, bytes) = reconstructed
-                .get(&oid)
-                .ok_or(GitError::MissingObject(oid))?;
-            compress_entry(*reconstructed_kind, bytes, &mut out)?;
-            let compressed_len = (out.len() as u64) - offset;
-            (*reconstructed_kind, compressed_len, bytes.len() as u64)
-        };
-
-        limits.check_pack_bytes((out.len() + format.hash_len()) as u64)?;
-        new_locations.push(PackLocation {
-            oid,
-            kind,
-            pack_id: new_pack_id.to_string(),
-            pack_offset: offset,
-            compressed_len,
-            uncompressed_len,
-            delta_base: None,
-        });
-    }
-
-    let (pack_bytes, _) = finish_pack(format, out)?;
-
-    Ok((pack_bytes, new_locations))
 }

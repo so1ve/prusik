@@ -47,7 +47,6 @@ const MAX_DIFF_BLOB_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_BLAME_BYTES: u64 = 1024 * 1024;
 const MAX_BLAME_RUNS: usize = 50_000;
 const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
-const WASM_MAX_BLOB_BYTES: u64 = 16 * 1024 * 1024;
 const WASM_MAX_DIFF_BLOB_BYTES: u64 = 8 * 1024 * 1024;
 const WASM_MAX_ARCHIVE_BYTES: u64 = 32 * 1024 * 1024;
 pub(crate) const MAX_METADATA_OBJECT_BYTES: u64 = 16 * 1024 * 1024;
@@ -97,7 +96,7 @@ impl ReadBudgets {
     /// (128 MB isolate memory cap).
     pub const fn wasm_fast_path() -> Self {
         Self {
-            max_blob_bytes: WASM_MAX_BLOB_BYTES,
+            max_blob_bytes: MAX_BLOB_BYTES,
             max_diff_blob_bytes: WASM_MAX_DIFF_BLOB_BYTES,
             max_blame_bytes: MAX_BLAME_BYTES,
             max_blame_runs: MAX_BLAME_RUNS,
