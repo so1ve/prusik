@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_with::base64::Base64;
 use serde_with::{DisplayFromStr, serde_as};
 
+use crate::compute::RemoteSyncAuth;
 use crate::git_meta::{CommitHead, CompactionSwapTx, GitMetaReader, PushPack, RefUpdate};
 use crate::{MaybeSend, PortError, portable_async_trait};
 
@@ -225,6 +226,51 @@ pub struct ListReflogQuery {
     pub limit: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_id: Option<i64>,
+}
+
+/// Outcome of the most recent pull mirror sync attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PullMirrorSyncStatus {
+    Ok,
+    Failed,
+}
+
+impl PullMirrorSyncStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "ok" => Some(Self::Ok),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
+/// Persisted per-repository scheduled Git pull mirror configuration and status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullMirrorState {
+    pub remote_url: String,
+    #[serde(default)]
+    pub auth: RemoteSyncAuth,
+    pub interval_secs: u64,
+    #[serde(default)]
+    pub emit_push_event: bool,
+    pub next_sync_at: UnixSeconds,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_at: Option<UnixSeconds>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_status: Option<PullMirrorSyncStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub consecutive_failures: u32,
 }
 
 /// Atomic Git push transaction: ref CAS + pack/object/commit-graph index +
@@ -713,6 +759,21 @@ pub trait RepoMetaStore: GitMetaReader + MaybeSend + 'static {
         repo: &RepoDid,
         query: ListReflogQuery,
     ) -> Result<Vec<ReflogEntry>, PortError>;
+
+    /// Returns the persisted pull mirror configuration and status for `repo`,
+    /// if configured.
+    async fn get_pull_mirror(&self, repo: &RepoDid) -> Result<Option<PullMirrorState>, PortError>;
+
+    /// Persists or updates the pull mirror configuration and status for `repo`.
+    async fn put_pull_mirror(
+        &self,
+        repo: &RepoDid,
+        state: PullMirrorState,
+    ) -> Result<(), PortError>;
+
+    /// Removes any pull mirror configuration for `repo`, returning `true` if a
+    /// mirror was configured and removed.
+    async fn delete_pull_mirror(&self, repo: &RepoDid) -> Result<bool, PortError>;
 
     /// Stages a consistent point-in-time [`crate::RepoGitSnapshot`] of `repo`
     /// directly to shared object storage at `snapshot_key`.

@@ -102,6 +102,7 @@ fn maintenance_tick_flushes_outbox_with_exponential_backoff_and_recovery() {
                 retired_packs_deleted: 0,
                 lfs_unverified_deleted: 0,
                 lfs_unreferenced_deleted: 0,
+                mirror_synced: false,
                 next_due_at: None,
             }
         );
@@ -406,6 +407,359 @@ fn maintenance_tick_sweeps_due_unverified_and_unreferenced_lfs_and_presign_sched
         assert_eq!(
             h.meta.get_maintenance_state(&repo_did).await.unwrap(),
             RepoMaintenanceState::default()
+        );
+    });
+}
+
+#[test]
+fn maintenance_tick_runs_scheduled_pull_mirror_backoff_and_enforces_read_only_guard() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use bytes::Bytes;
+    use prusik_ports::{GitMetaReader, HttpRequest, HttpResponse, RegistryStore};
+    use prusik_protocol::xrpc::types::{
+        DeletePullMirrorInput, GetPullMirrorParams, RestoreReflogInput, SetPullMirrorInput,
+        SyncPullMirrorInput,
+    };
+    use prusik_testutil::git_fixtures::{compute_object_oid, make_commit, make_tree};
+    use prusik_types::{BranchName, ObjectKind, Oid};
+
+    use crate::domain::git_transfer::{
+        GitInfoRefsService, ReceivePackOutcome, advertise_info_refs, execute_receive_pack,
+    };
+    use crate::domain::mirror::{
+        delete_pull_mirror, get_pull_mirror, set_pull_mirror, sync_pull_mirror,
+    };
+    use crate::domain::reflog::restore_reflog;
+    use crate::domain::repo::{authorize_receive_pack_probe, delete_branch, set_default_branch};
+
+    block_on(async {
+        let h = Harness::new();
+        let repo_did_str = h.create_repo("mirrored", false, "mirror-cr").await;
+        let repo_did = RepoDid::new(&repo_did_str).unwrap();
+        let hosted = h.registry.get_repo(&repo_did).await.unwrap().unwrap();
+
+        // Build two commits for upstream state transitions:
+        // state 0: main=c1, feat=c1, HEAD -> refs/heads/main
+        // state 1: trunk=c2, main & feat deleted, HEAD -> refs/heads/trunk
+        let make_commit_pack = |content: &[u8], msg: &str, parents: &[Oid]| {
+            let blob_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, content);
+            let tree = make_tree(&[("100644", "README.md", blob_oid)]);
+            let tree_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tree, &tree);
+            let commit = make_commit(tree_oid, parents, 1_700_000_050, msg);
+            let commit_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, &commit);
+            let (pack, _) = prusik_testutil::write_pack_from_objects(
+                ObjectFormat::Sha1,
+                &[
+                    (ObjectKind::Blob, content),
+                    (ObjectKind::Tree, tree.as_slice()),
+                    (ObjectKind::Commit, commit.as_slice()),
+                ],
+            );
+            (commit_oid, pack)
+        };
+        let (c1, pack1) = make_commit_pack(b"hello v1\n", "v1\n", &[]);
+        let (c2, pack2) = make_commit_pack(b"hello v2\n", "v2\n", &[c1]);
+
+        let fail_remote = Arc::new(AtomicBool::new(false));
+        let remote_phase = Arc::new(AtomicUsize::new(0));
+        let upload_pack_calls = Arc::new(AtomicUsize::new(0));
+
+        let fail_flag = Arc::clone(&fail_remote);
+        let phase_flag = Arc::clone(&remote_phase);
+        let upload_calls = Arc::clone(&upload_pack_calls);
+        let p1 = pack1.clone();
+        let p2 = pack2.clone();
+
+        h.http.set_handler(move |req: &HttpRequest| {
+            if !req
+                .url
+                .as_str()
+                .starts_with("https://upstream.example/org/repo")
+            {
+                return None;
+            }
+            if fail_flag.load(Ordering::SeqCst) {
+                return Some(Ok(HttpResponse {
+                    status: http::StatusCode::SERVICE_UNAVAILABLE,
+                    headers: http::HeaderMap::new(),
+                    body: Bytes::from_static(b"upstream down"),
+                }));
+            }
+
+            let phase = phase_flag.load(Ordering::SeqCst);
+            let path = req.url.path();
+            if path.ends_with("/info/refs") {
+                let mut body = Vec::new();
+                prusik_git::write_str(&mut body, "# service=git-upload-pack\n").unwrap();
+                prusik_git::write_flush(&mut body);
+                if phase == 0 {
+                    prusik_git::write_str(
+                        &mut body,
+                        &format!(
+                            "{c1} refs/heads/main\0side-band-64k ofs-delta symref=HEAD:refs/heads/main\n"
+                        ),
+                    )
+                    .unwrap();
+                    prusik_git::write_str(&mut body, &format!("{c1} refs/heads/feat\n")).unwrap();
+                } else {
+                    prusik_git::write_str(
+                        &mut body,
+                        &format!(
+                            "{c2} refs/heads/trunk\0side-band-64k ofs-delta symref=HEAD:refs/heads/trunk\n"
+                        ),
+                    )
+                    .unwrap();
+                }
+                prusik_git::write_flush(&mut body);
+                return Some(Ok(HttpResponse {
+                    status: http::StatusCode::OK,
+                    headers: http::HeaderMap::new(),
+                    body: Bytes::from(body),
+                }));
+            }
+
+            if path.ends_with("/git-upload-pack") {
+                upload_calls.fetch_add(1, Ordering::SeqCst);
+                let pack = if phase == 0 { &p1 } else { &p2 };
+                let mut resp = Vec::new();
+                prusik_git::write_str(&mut resp, "NAK\n").unwrap();
+                let mut framed = Vec::with_capacity(pack.len() + 1);
+                framed.push(1);
+                framed.extend_from_slice(pack);
+                prusik_git::write_data(&mut resp, &framed).unwrap();
+                prusik_git::write_flush(&mut resp);
+                return Some(Ok(HttpResponse {
+                    status: http::StatusCode::OK,
+                    headers: http::HeaderMap::new(),
+                    body: Bytes::from(resp),
+                }));
+            }
+
+            Some(Ok(HttpResponse {
+                status: http::StatusCode::NOT_FOUND,
+                headers: http::HeaderMap::new(),
+                body: Bytes::new(),
+            }))
+        });
+
+        // 1. Configure pull mirror (credentials stripped & redacted in output).
+        let set_out = set_pull_mirror(
+            &h.service,
+            SetPullMirrorInput {
+                repo: repo_did.clone(),
+                remote_url: "https://git:secret-pat@upstream.example/org/repo".to_owned(),
+                interval_secs: Some(300),
+                bearer_token: None,
+                username: None,
+                password: None,
+                emit_push_event: Some(false),
+                sync_now: Some(false),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            set_out.mirror.remote_url,
+            "https://upstream.example/org/repo"
+        );
+        assert_eq!(set_out.mirror.auth_scheme, "basic");
+        assert!(set_out.sync.is_none());
+
+        // Strict read-only guard blocks all write paths while mirror is active.
+        assert_eq!(
+            advertise_info_refs(&h.service, &hosted, GitInfoRefsService::ReceivePack, None)
+                .await
+                .unwrap_err()
+                .status(),
+            http::StatusCode::FORBIDDEN
+        );
+        assert!(matches!(
+            execute_receive_pack(&h.service, &hosted, &h.alice, Bytes::new()).await,
+            ReceivePackOutcome::WireError(err) if err.status() == http::StatusCode::FORBIDDEN
+        ));
+        assert_eq!(
+            authorize_receive_pack_probe(&h.service, &hosted, &h.alice)
+                .await
+                .unwrap_err()
+                .status(),
+            http::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            set_default_branch(
+                &h.service,
+                &h.alice,
+                &hosted,
+                &BranchName::new("dev").unwrap(),
+            )
+            .await
+            .unwrap_err()
+            .status(),
+            http::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            delete_branch(
+                &h.service,
+                &h.alice,
+                &hosted,
+                &BranchName::new("feat").unwrap(),
+            )
+            .await
+            .unwrap_err()
+            .status(),
+            http::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            restore_reflog(
+                &h.service,
+                &h.alice,
+                RestoreReflogInput {
+                    repo: repo_did.clone(),
+                    ref_name: RefName::new("refs/heads/main").unwrap(),
+                    target_oid: c1.to_hex(),
+                },
+            )
+            .await
+            .unwrap_err()
+            .status(),
+            http::StatusCode::FORBIDDEN
+        );
+
+        // 2. Maintenance tick runs due mirror sync immediately (next_sync_at ==
+        //    now).
+        let t0 = h.clock.now_unix_seconds();
+        let tick1 = run_repo_maintenance_tick(&h.service, &repo_did)
+            .await
+            .unwrap();
+        assert!(tick1.mirror_synced);
+        assert_eq!(tick1.next_due_at, Some(UnixSeconds::new(t0 + 300)));
+        assert_eq!(upload_pack_calls.load(Ordering::SeqCst), 1);
+
+        let refs = h.meta.list_refs(&repo_did).await.unwrap();
+        assert_eq!(
+            refs.refs.get(&RefName::new("refs/heads/main").unwrap()),
+            Some(&c1)
+        );
+        assert_eq!(
+            refs.refs.get(&RefName::new("refs/heads/feat").unwrap()),
+            Some(&c1)
+        );
+
+        // Reflog recorded `mirror-sync` entries.
+        let reflog = h
+            .meta
+            .list_reflog(
+                &repo_did,
+                prusik_ports::ListReflogQuery {
+                    ref_name: None,
+                    limit: 10,
+                    before_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(reflog.len(), 2);
+        assert!(
+            reflog
+                .iter()
+                .all(|e| e.source == prusik_ports::ReflogSource::MirrorSync && e.actor.is_none())
+        );
+
+        // 3. Re-syncing while upstream is unchanged performs zero
+        //    `git-upload-pack` fetches.
+        let noop = sync_pull_mirror(
+            &h.service,
+            SyncPullMirrorInput {
+                repo: repo_did.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(noop.refs_updated, 0);
+        assert_eq!(noop.objects_fetched, 0);
+        assert_eq!(upload_pack_calls.load(Ordering::SeqCst), 1);
+
+        // 4. Transient upstream outage records failure + 30s backoff without
+        //    failing the tick.
+        h.clock.advance_secs(300);
+        fail_remote.store(true, Ordering::SeqCst);
+        let t_fail = h.clock.now_unix_seconds();
+        let fail_tick = run_repo_maintenance_tick(&h.service, &repo_did)
+            .await
+            .unwrap();
+        assert!(!fail_tick.mirror_synced);
+        assert_eq!(fail_tick.next_due_at, Some(UnixSeconds::new(t_fail + 30)));
+        let status_failed = get_pull_mirror(
+            &h.service,
+            GetPullMirrorParams {
+                repo: repo_did.clone(),
+            },
+        )
+        .await
+        .unwrap()
+        .mirror
+        .unwrap();
+        assert_eq!(status_failed.last_status.as_deref(), Some("failed"));
+        assert_eq!(status_failed.consecutive_failures, 1);
+
+        // 5. Upstream recovers in phase 1 (default branch switched to `trunk`,
+        //    old branches deleted).
+        fail_remote.store(false, Ordering::SeqCst);
+        remote_phase.store(1, Ordering::SeqCst);
+        h.clock.advance_secs(30);
+        let t_recover = h.clock.now_unix_seconds();
+        let recover_tick = run_repo_maintenance_tick(&h.service, &repo_did)
+            .await
+            .unwrap();
+        assert!(recover_tick.mirror_synced);
+        assert_eq!(
+            recover_tick.next_due_at,
+            Some(UnixSeconds::new(t_recover + 300))
+        );
+        let refs_after = h.meta.list_refs(&repo_did).await.unwrap();
+        assert_eq!(refs_after.default_branch.as_str(), "trunk");
+        assert!(
+            !refs_after
+                .refs
+                .contains_key(&RefName::new("refs/heads/main").unwrap())
+        );
+        assert!(
+            !refs_after
+                .refs
+                .contains_key(&RefName::new("refs/heads/feat").unwrap())
+        );
+        assert_eq!(
+            refs_after
+                .refs
+                .get(&RefName::new("refs/heads/trunk").unwrap()),
+            Some(&c2)
+        );
+        let reg_after = h.registry.get_repo(&repo_did).await.unwrap().unwrap();
+        assert_eq!(reg_after.default_branch.as_str(), "trunk");
+
+        // 6. Removing the mirror clears the schedule and restores writability.
+        let removed = delete_pull_mirror(
+            &h.service,
+            DeletePullMirrorInput {
+                repo: repo_did.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(removed.removed);
+        assert_eq!(
+            h.meta.next_maintenance_due_at(&repo_did).await.unwrap(),
+            None
+        );
+        assert!(
+            advertise_info_refs(
+                &h.service,
+                &reg_after,
+                GitInfoRefsService::ReceivePack,
+                None
+            )
+            .await
+            .is_ok()
         );
     });
 }

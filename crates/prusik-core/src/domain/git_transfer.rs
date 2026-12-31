@@ -30,7 +30,7 @@ use prusik_types::{AccountDid, ObjectFormat, Oid, RepoDid, WireError};
 use serde::{Deserialize, Serialize};
 
 use crate::KnotService;
-use crate::domain::{compute, spindle};
+use crate::domain::{compute, mirror, spindle};
 use crate::http_types::{ComputeStreamSpec, CoreResult, GitPackStreamFraming, GitPackStreamSpec};
 use crate::store::commit::{self, RefsPushCommit};
 use crate::store::publish;
@@ -287,6 +287,10 @@ async fn finish_receive_pack_commit(
     push_options: &[String],
     mut push: PreparedPush,
 ) -> Result<ReceivePackReport, ReceivePackOutcome> {
+    if let Err(err) = mirror::ensure_not_pull_mirror(svc, &repo.did).await {
+        return Err(ReceivePackOutcome::WireError(err));
+    }
+
     let current_refs = svc
         .meta
         .list_refs(&repo.did)
@@ -593,6 +597,7 @@ pub async fn advertise_info_refs(
             Ok(("application/x-git-upload-pack-advertisement", bytes))
         }
         GitInfoRefsService::ReceivePack => {
+            mirror::ensure_not_pull_mirror(svc, &repo.did).await?;
             let refs = svc.meta.list_refs(&repo.did).await?;
             let bytes = advertise_receive_pack(repo.object_format, &refs, None);
             Ok(("application/x-git-receive-pack-advertisement", bytes))
@@ -701,6 +706,10 @@ pub async fn execute_receive_pack(
     pusher: &AccountDid,
     body: Bytes,
 ) -> ReceivePackOutcome {
+    if let Err(err) = mirror::ensure_not_pull_mirror(svc, &repo.did).await {
+        return ReceivePackOutcome::WireError(err);
+    }
+
     let parsed = match parse_receive_pack_request(&body, repo.object_format) {
         Ok(p) => p,
         Err(err) => return ReceivePackOutcome::WireError(WireError::from(err)),

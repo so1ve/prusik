@@ -704,6 +704,10 @@ fn run_repo_maintenance_tick_bridge_dispatches_typed_maintenance_rpcs() {
             serde_json::to_string(&RpcEnvelope::Ok(Vec::<serde_json::Value>::new())).unwrap(),
         );
         state.repo_rpc_by_method.insert(
+            "getPullMirror".to_owned(),
+            serde_json::to_string(&RpcEnvelope::Ok(Option::<serde_json::Value>::None)).unwrap(),
+        );
+        state.repo_rpc_by_method.insert(
             "nextMaintenanceDueAt".to_owned(),
             serde_json::to_string(&RpcEnvelope::Ok(Some(UnixSeconds::new(1_700_005_000)))).unwrap(),
         );
@@ -738,6 +742,7 @@ fn run_repo_maintenance_tick_bridge_dispatches_typed_maintenance_rpcs() {
                 retired_packs_deleted: 0,
                 lfs_unverified_deleted: 0,
                 lfs_unreferenced_deleted: 0,
+                mirror_synced: false,
                 next_due_at: Some(UnixSeconds::new(1_700_005_000)),
             }
         );
@@ -758,6 +763,7 @@ fn run_repo_maintenance_tick_bridge_dispatches_typed_maintenance_rpcs() {
             "listPendingOutbox",
             "takeDueCompaction",
             "expiredRetiringPacks",
+            "getPullMirror",
             "nextMaintenanceDueAt",
         ]
     );

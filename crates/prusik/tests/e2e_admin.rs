@@ -10,10 +10,12 @@ use std::sync::Arc;
 use common::{LiveKnot, sign_jwt};
 use http::{StatusCode, header};
 use prusik::admin::{
-    AdminArgs, AdminCommand, MemberCommand, ReflogCommand, UserCommand, run as run_admin,
+    AdminArgs, AdminCommand, MemberCommand, MirrorCommand, ReflogCommand, UserCommand,
+    run as run_admin,
 };
+use prusik::runtime::{HttpLimits, ReqwestHttpClient};
 use prusik_atproto::K256Signer;
-use prusik_ports::HttpClient;
+use prusik_ports::{HttpClient, HttpRequest, HttpResponse, PortError, portable_async_trait};
 use prusik_testutil::MockHttpClient;
 use prusik_types::{AccountDid, AdmissionPolicy, ObjectFormat, ObjectKind, Oid, RefName, RepoDid};
 use serde_json::Value;
@@ -572,6 +574,318 @@ async fn admin_cli_full_lifecycle_against_live_server() {
     .await
     .unwrap_err();
     assert!(missing_oid_err.contains("404"), "got: {missing_oid_err}");
+
+    drop(live);
+}
+
+struct LoopbackOrMockHttp {
+    mock: Arc<MockHttpClient>,
+    real: ReqwestHttpClient,
+}
+
+#[portable_async_trait]
+impl HttpClient for LoopbackOrMockHttp {
+    async fn execute(&self, req: HttpRequest) -> Result<HttpResponse, PortError> {
+        if matches!(req.url.host_str(), Some("127.0.0.1" | "localhost" | "::1")) {
+            self.real.execute(req).await
+        } else {
+            self.mock.execute(req).await
+        }
+    }
+}
+
+#[tokio::test]
+async fn admin_pull_mirror_sync_and_read_only_guard_e2e() {
+    let knot_signer = K256Signer::from_slice(&[0x41; 32]).unwrap();
+    let admin_signer = K256Signer::from_slice(&[0x42; 32]).unwrap();
+    let admin_did = AccountDid::new("did:plc:adminmirror00000000001").unwrap();
+
+    let mock_http = Arc::new(MockHttpClient::new());
+    mock_http.register_did_actor(
+        admin_did.as_str(),
+        "admin.example.com",
+        &admin_signer.multikey(),
+        None,
+        None,
+    );
+    let real_http = ReqwestHttpClient::new(HttpLimits {
+        block_private_addresses: false,
+        ..HttpLimits::default()
+    })
+    .unwrap();
+    let routing_http: Arc<dyn HttpClient> = Arc::new(LoopbackOrMockHttp {
+        mock: mock_http,
+        real: real_http,
+    });
+
+    let admin_did_cfg = admin_did.clone();
+    let live = LiveKnot::start(
+        KNOT_HOST,
+        knot_signer,
+        routing_http,
+        move |cfg| {
+            cfg.admins = vec![admin_did_cfg];
+            cfg.admission = AdmissionPolicy::Open;
+            cfg.admin_secret = Some(ADMIN_SECRET.to_owned());
+        },
+        None,
+    )
+    .await;
+
+    let base_url = live.base_url.as_str().trim_end_matches('/').to_owned();
+    let create_repo = |name: &'static str, jti: &'static str| {
+        let http = live.http.clone();
+        let base = base_url.clone();
+        let tok = sign_jwt(
+            &admin_signer,
+            admin_did.as_str(),
+            live.knot_did.as_str(),
+            "org.tangled.repo.createRepo",
+            jti,
+        );
+        async move {
+            let resp = http
+                .post(format!("{base}/xrpc/org.tangled.repo.createRepo"))
+                .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                .json(&serde_json::json!({ "name": name }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let out: Value = resp.json().await.unwrap();
+            RepoDid::new(out["did"].as_str().unwrap()).unwrap()
+        }
+    };
+
+    let upstream_did = create_repo("upstream", "mirror-create-upstream").await;
+    let mirror_did = create_repo("downstream", "mirror-create-downstream").await;
+
+    let make_commit_pack = |content: &[u8], msg: &str, parents: &[Oid]| {
+        let blob_oid = prusik_testutil::git_fixtures::compute_object_oid(
+            ObjectFormat::Sha1,
+            ObjectKind::Blob,
+            content,
+        );
+        let tree = prusik_testutil::git_fixtures::make_tree(&[("100644", "file.txt", blob_oid)]);
+        let tree_oid = prusik_testutil::git_fixtures::compute_object_oid(
+            ObjectFormat::Sha1,
+            ObjectKind::Tree,
+            &tree,
+        );
+        let commit =
+            prusik_testutil::git_fixtures::make_commit(tree_oid, parents, 1_700_000_010, msg);
+        let commit_oid = prusik_testutil::git_fixtures::compute_object_oid(
+            ObjectFormat::Sha1,
+            ObjectKind::Commit,
+            &commit,
+        );
+        let (pack, _) = prusik_testutil::write_pack_from_objects(
+            ObjectFormat::Sha1,
+            &[
+                (ObjectKind::Blob, content),
+                (ObjectKind::Tree, tree.as_slice()),
+                (ObjectKind::Commit, commit.as_slice()),
+            ],
+        );
+        (commit_oid, pack)
+    };
+
+    let null = Oid::null(ObjectFormat::Sha1);
+    let main_ref = RefName::new("refs/heads/main").unwrap();
+    let (c1, pack1) = make_commit_pack(b"upstream v1\n", "v1\n", &[]);
+    let (c2, pack2) = make_commit_pack(b"upstream v2\n", "v2\n", &[c1]);
+
+    // Seed upstream repo with c1.
+    let push_body1 = prusik_testutil::git_fixtures::build_receive_pack_body(
+        null,
+        c1,
+        "refs/heads/main",
+        "report-status",
+        &pack1,
+    );
+    let tok = sign_jwt(
+        &admin_signer,
+        admin_did.as_str(),
+        upstream_did.as_str(),
+        "org.tangled.git.receivePack",
+        "upstream-push-1",
+    );
+    let push1 = live
+        .http
+        .post(format!("{base_url}/{upstream_did}/git-receive-pack"))
+        .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+        .body(push_body1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(push1.status(), StatusCode::OK);
+
+    let admin_args = |command: AdminCommand, json: bool| AdminArgs {
+        service_url: Some(live.base_url.clone()),
+        admin_secret: Some(ADMIN_SECRET.to_owned()),
+        token: None,
+        json,
+        command,
+    };
+
+    // Configure pull mirror with `--sync-now` over real Smart HTTP v2.
+    let upstream_url = format!("{base_url}/{upstream_did}");
+    let set_json_str = run_admin(&admin_args(
+        AdminCommand::Mirror {
+            command: MirrorCommand::Set {
+                repo_did: mirror_did.clone(),
+                remote_url: upstream_url.clone(),
+                interval: Some(120),
+                bearer_token: None,
+                username: None,
+                password: None,
+                emit_push_event: false,
+                sync_now: true,
+            },
+        },
+        true,
+    ))
+    .await
+    .unwrap();
+    let set_json: Value = serde_json::from_str(&set_json_str).unwrap();
+    assert_eq!(set_json["sync"]["refsUpdated"], 1);
+    assert_eq!(set_json["sync"]["objectsFetched"], 3);
+    assert_eq!(set_json["mirror"]["lastStatus"], "ok");
+    assert_eq!(
+        live.knot
+            .service
+            .meta
+            .list_refs(&mirror_did)
+            .await
+            .unwrap()
+            .refs
+            .get(&main_ref),
+        Some(&c1)
+    );
+
+    // Direct `git push` advertisement to the mirrored repo is rejected with
+    // 403.
+    let push_tok = sign_jwt(
+        &admin_signer,
+        admin_did.as_str(),
+        mirror_did.as_str(),
+        "org.tangled.git.receivePack",
+        "mirror-push-blocked",
+    );
+    let blocked_advert = live
+        .http
+        .get(format!(
+            "{base_url}/{mirror_did}/info/refs?service=git-receive-pack"
+        ))
+        .header(header::AUTHORIZATION, format!("Bearer {push_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_advert.status(), StatusCode::FORBIDDEN);
+    assert!(
+        blocked_advert
+            .text()
+            .await
+            .unwrap()
+            .contains("read-only pull mirror")
+    );
+
+    // Push c2 to upstream and run `prusik admin mirror sync` for incremental
+    // fetch.
+    let push_body2 = prusik_testutil::git_fixtures::build_receive_pack_body(
+        c1,
+        c2,
+        "refs/heads/main",
+        "report-status",
+        &pack2,
+    );
+    let tok2 = sign_jwt(
+        &admin_signer,
+        admin_did.as_str(),
+        upstream_did.as_str(),
+        "org.tangled.git.receivePack",
+        "upstream-push-2",
+    );
+    assert_eq!(
+        live.http
+            .post(format!("{base_url}/{upstream_did}/git-receive-pack"))
+            .header(header::AUTHORIZATION, format!("Bearer {tok2}"))
+            .body(push_body2)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let sync_out = run_admin(&admin_args(
+        AdminCommand::Mirror {
+            command: MirrorCommand::Sync {
+                repo_did: mirror_did.clone(),
+            },
+        },
+        false,
+    ))
+    .await
+    .unwrap();
+    assert!(sync_out.contains("1 refs updated, 3 objects fetched"));
+    assert_eq!(
+        live.knot
+            .service
+            .meta
+            .list_refs(&mirror_did)
+            .await
+            .unwrap()
+            .refs
+            .get(&main_ref),
+        Some(&c2)
+    );
+
+    // Check `prusik admin mirror status` and `remove`.
+    let status_out = run_admin(&admin_args(
+        AdminCommand::Mirror {
+            command: MirrorCommand::Status {
+                repo_did: mirror_did.clone(),
+            },
+        },
+        false,
+    ))
+    .await
+    .unwrap();
+    assert!(status_out.contains(&upstream_url));
+    assert!(status_out.contains("lastStatus: ok"));
+
+    let remove_out = run_admin(&admin_args(
+        AdminCommand::Mirror {
+            command: MirrorCommand::Remove {
+                repo_did: mirror_did.clone(),
+            },
+        },
+        false,
+    ))
+    .await
+    .unwrap();
+    assert!(remove_out.contains("removed pull mirror"));
+
+    // After removing the mirror, `git-receive-pack` advertisement succeeds
+    // again.
+    let push_tok2 = sign_jwt(
+        &admin_signer,
+        admin_did.as_str(),
+        mirror_did.as_str(),
+        "org.tangled.git.receivePack",
+        "mirror-push-unblocked",
+    );
+    let unblocked = live
+        .http
+        .get(format!(
+            "{base_url}/{mirror_did}/info/refs?service=git-receive-pack"
+        ))
+        .header(header::AUTHORIZATION, format!("Bearer {push_tok2}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unblocked.status(), StatusCode::OK);
 
     drop(live);
 }

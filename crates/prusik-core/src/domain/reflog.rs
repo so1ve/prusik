@@ -9,7 +9,7 @@ use prusik_protocol::xrpc::types::{
 use prusik_types::{AccountDid, Oid, RefTransition, WireError};
 
 use crate::KnotService;
-use crate::domain::{compute, spindle};
+use crate::domain::{compute, mirror, spindle};
 use crate::http_types::CoreResult;
 use crate::store::commit::{self, RefsPushCommit};
 use crate::store::publish;
@@ -68,6 +68,7 @@ pub async fn restore_reflog(
         .get_repo(&input.repo)
         .await?
         .ok_or_else(|| WireError::repo_not_found("repository not found on this knot"))?;
+    mirror::ensure_not_pull_mirror(svc, &hosted.did).await?;
 
     if !input.ref_name.is_public() {
         return Err(WireError::invalid_request(

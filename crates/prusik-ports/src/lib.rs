@@ -54,14 +54,11 @@ pub type ByteStream =
     Pin<Box<dyn futures::Stream<Item = Result<Bytes, error::PortError>> + 'static>>;
 
 pub use compute::{
-    ArchiveComputeRequest, ArchiveWireMode, COMPUTE_ENDPOINT_ARCHIVE, COMPUTE_ENDPOINT_COMPACT,
-    COMPUTE_ENDPOINT_LOCAL_FORK, COMPUTE_ENDPOINT_RECEIVE_PACK, COMPUTE_ENDPOINT_REMOTE_SYNC,
-    COMPUTE_ENDPOINT_UPLOAD_PACK, COMPUTE_HEADER_OBJECT_FORMAT, COMPUTE_HEADER_REPO_DID,
-    COMPUTE_HEADER_SIZE_LIMIT, COMPUTE_HEADER_SNAPSHOT_KEY, CompactionRequest, CompactionSummary,
-    ComputeOffload, LocalForkRequest, OffloadedCompactionResult, OffloadedReceivePackResult,
-    PreparedPackSummary, ReceivePackCaps, RejectedRefCommand, RemoteSyncAuth, RemoteSyncRequest,
-    RemoteSyncSummary, RepoGitSnapshot, ReportStatusMode, STAGED_INDEX_SPILL_THRESHOLD,
-    SideBandMode, decode_git_snapshot_ndjson_gz, encode_staged_pack_index_ndjson, staged_index_key,
+    ArchiveComputeRequest, ArchiveWireMode, CompactionRequest, CompactionSummary, ComputeOffload,
+    LocalForkRequest, OffloadedCompactionResult, OffloadedReceivePackResult, PreparedPackSummary,
+    ReceivePackCaps, RejectedRefCommand, RemoteSyncAuth, RemoteSyncRequest, RemoteSyncSummary,
+    RepoGitSnapshot, ReportStatusMode, STAGED_INDEX_SPILL_THRESHOLD, SideBandMode,
+    decode_git_snapshot_ndjson_gz, encode_staged_pack_index_ndjson, staged_index_key,
     staged_snapshot_key,
 };
 pub use error::PortError;
@@ -83,11 +80,11 @@ pub use registry::{
 pub use repo_meta::{
     BlobListPage, HandoverRecord, HistoricalRecordBlock, HostedRepo, ImportState,
     ListRecordVersionsQuery, ListRecordsQuery, ListReflogQuery, OutboxEntry, PrivateOp,
-    PrivateOpsPage, PushCommitTx, RecordCidEntry, RecordCommitTx, RecordVersionEntry,
-    RecordVersionWrite, RecordVersionsPage, RecordWrite, RecordWriteKind, ReflogContext,
-    ReflogEntry, ReflogSource, RepoMaintenanceState, RepoMetaStore, RepoPatch, SignedAtCommit,
-    SocialIndexEntry, SocialRecordMeta, SocialStanding, SpaceLease, StoredBlobMeta,
-    StoredLfsObject, StoredRecord, SwapCondition,
+    PrivateOpsPage, PullMirrorState, PullMirrorSyncStatus, PushCommitTx, RecordCidEntry,
+    RecordCommitTx, RecordVersionEntry, RecordVersionWrite, RecordVersionsPage, RecordWrite,
+    RecordWriteKind, ReflogContext, ReflogEntry, ReflogSource, RepoMaintenanceState, RepoMetaStore,
+    RepoPatch, SignedAtCommit, SocialIndexEntry, SocialRecordMeta, SocialStanding, SpaceLease,
+    StoredBlobMeta, StoredLfsObject, StoredRecord, SwapCondition,
 };
 pub use runtime::{
     Clock, Entropy, HttpClient, HttpRequest, HttpResponse, NotifyRetryJob, NotifyRetryQueue, Signer,

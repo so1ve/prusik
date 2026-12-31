@@ -701,7 +701,7 @@ fn homepage_returns_minimal_plain_text_banner() {
 #[test]
 fn xrpc_dispatcher_bijects_all_inbound_endpoints_and_rejects_wrong_methods() {
     block_on(async {
-        assert_eq!(INBOUND_ENDPOINTS.len(), 58);
+        assert_eq!(INBOUND_ENDPOINTS.len(), 62);
         let h = Harness::new();
 
         for spec in INBOUND_ENDPOINTS {

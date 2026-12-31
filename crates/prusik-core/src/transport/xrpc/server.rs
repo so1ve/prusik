@@ -6,13 +6,15 @@ use std::future::Future;
 
 use http::header;
 use prusik_protocol::xrpc::types::{
-    AckHandoverInput, CreateInviteCodeInput, ListReflogParams, RepairHandoverInput,
-    RestoreReflogInput,
+    AckHandoverInput, CreateInviteCodeInput, DeletePullMirrorInput, GetPullMirrorParams,
+    ListReflogParams, RepairHandoverInput, RestoreReflogInput, SetPullMirrorInput,
+    SyncPullMirrorInput,
 };
 use prusik_protocol::xrpc::{
-    AckHandover, CancelHandover, CreateInviteCode, DescribeKnot, DescribeServer, EndpointSpec,
-    FosterUploadBlob, HandoverRepo, ListReflog, ReMintShadow, RedeemInviteCode, RepairHandover,
-    ResolveHandle, RestoreReflog, SeedRepo, XrpcEndpoint, XrpcQuery,
+    AckHandover, CancelHandover, CreateInviteCode, DeletePullMirror, DescribeKnot, DescribeServer,
+    EndpointSpec, FosterUploadBlob, GetPullMirror, HandoverRepo, ListReflog, ReMintShadow,
+    RedeemInviteCode, RepairHandover, ResolveHandle, RestoreReflog, SeedRepo, SetPullMirror,
+    SyncPullMirror, XrpcEndpoint, XrpcQuery,
 };
 use prusik_types::{AccountDid, RepoDid};
 use serde::Serialize;
@@ -21,7 +23,7 @@ use serde::de::DeserializeOwned;
 use super::unknown_xrpc_method;
 use crate::KnotService;
 use crate::access::jwt;
-use crate::domain::{governance, handover, identity, reflog};
+use crate::domain::{governance, handover, identity, mirror, reflog};
 use crate::http_types::{
     CoreRequest, CoreResponse, CoreResult, parse_json_body, parse_optional_json_body,
 };
@@ -166,6 +168,35 @@ pub(super) async fn dispatch(
                     reflog::restore_reflog(svc, &admin, input).await
                 },
             )
+            .await
+        }
+        SetPullMirror::NSID => {
+            run_admin_json_op(svc, req, spec, |_, input: SetPullMirrorInput| async move {
+                mirror::set_pull_mirror(svc, input).await
+            })
+            .await
+        }
+        GetPullMirror::NSID => {
+            let _admin = jwt::authenticate_admin_jwt_or_basic(svc, req, spec).await?;
+            let q: GetPullMirrorParams = req.parse_query()?;
+            let out = mirror::get_pull_mirror(svc, q).await?;
+            Ok(CoreResponse::ok_json(&out))
+        }
+        DeletePullMirror::NSID => {
+            run_admin_json_op(
+                svc,
+                req,
+                spec,
+                |_, input: DeletePullMirrorInput| async move {
+                    mirror::delete_pull_mirror(svc, input).await
+                },
+            )
+            .await
+        }
+        SyncPullMirror::NSID => {
+            run_admin_json_op(svc, req, spec, |_, input: SyncPullMirrorInput| async move {
+                mirror::sync_pull_mirror(svc, input).await
+            })
             .await
         }
         other => Err(unknown_xrpc_method(req, other)),

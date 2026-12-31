@@ -56,7 +56,7 @@ fn has_userinfo(url: &Url) -> bool {
     !url.username().is_empty() || url.password().is_some()
 }
 
-fn extract_external_credentials(uri: &Url) -> CoreResult<(Url, RemoteSyncAuth)> {
+pub fn extract_external_credentials(uri: &Url) -> CoreResult<(Url, RemoteSyncAuth)> {
     if !url_is_https_or_loopback(uri) {
         return Err(WireError::invalid_request(
             "external source must be an https URL",

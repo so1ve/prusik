@@ -10,10 +10,10 @@ use prusik_ports::{
     BlobListPage, CommitGraphPage, CommitGraphQuery, CommitRow, CompactionSwapTx, GitMetaReader,
     HandoverRecord, HistoricalRecordBlock, HostedRepo, ImportState, ListRecordVersionsQuery,
     ListRecordsQuery, ListReflogQuery, MaybeSend, OutboxEntry, PackLocation, PackMeta, PortError,
-    PrivateOpsPage, PushCommitTx, RecordCidEntry, RecordCommitTx, RecordVersionsPage, RefSnapshot,
-    ReflogEntry, RepoMaintenanceState, RepoMetaStore, RepoPatch, SignedAtCommit, SocialIndexEntry,
-    SocialStanding, SpaceLease, StoredBlobMeta, StoredLfsObject, StoredRecord,
-    portable_async_trait,
+    PrivateOpsPage, PullMirrorState, PushCommitTx, RecordCidEntry, RecordCommitTx,
+    RecordVersionsPage, RefSnapshot, ReflogEntry, RepoMaintenanceState, RepoMetaStore, RepoPatch,
+    SignedAtCommit, SocialIndexEntry, SocialStanding, SpaceLease, StoredBlobMeta, StoredLfsObject,
+    StoredRecord, portable_async_trait,
 };
 use prusik_types::{
     AccountDid, BlobCid, Oid, RecordCid, RecordCollection, RecordRkey, RepoDid, Sha256Digest,
@@ -22,15 +22,15 @@ use prusik_types::{
 
 use super::rpc::{
     ActorReq, AdmitJtiReq, AllRecordsReq, BlobCidReq, CollectionsReq, CreateRepoReq,
-    DeferRetiringPacksReq, DeleteLfsObjectsReq, DeleteRepoReq, DeleteRetiredPacksReq,
-    ExpiredRetiringPacksReq, ExportCarReq, GetHandoverReq, GetImportStateReq,
-    GetMaintenanceStateReq, GetRecordReq, GetRepoReq, GetSocialEntryReq, HeadReq,
-    HistoricalRecordBlocksReq, ListBlobsReq, ListLeasesReq, ListLfsObjectsReq, ListPackHeadersReq,
-    ListPacksReq, ListPendingOutboxReq, ListPrivateOpsReq, ListRecordCidsReq, ListRefsReq,
-    ListSocialEntriesReq, LookupLfsObjectsReq, LookupObjectsReq, MaxNumericSocialRkeyReq,
-    NextMaintenanceDueAtReq, PrefetchCommitGraphReq, RecordLfsObjectReq, RecordOutboxFailureReq,
-    RepoOp, RevReq, RevokeExpiredLeasesReq, ScheduleCompactionReq, StorageUsageReq,
-    TakeDueCompactionReq, TipReq,
+    DeferRetiringPacksReq, DeleteLfsObjectsReq, DeletePullMirrorReq, DeleteRepoReq,
+    DeleteRetiredPacksReq, ExpiredRetiringPacksReq, ExportCarReq, GetHandoverReq,
+    GetImportStateReq, GetMaintenanceStateReq, GetPullMirrorReq, GetRecordReq, GetRepoReq,
+    GetSocialEntryReq, HeadReq, HistoricalRecordBlocksReq, ListBlobsReq, ListLeasesReq,
+    ListLfsObjectsReq, ListPackHeadersReq, ListPacksReq, ListPendingOutboxReq, ListPrivateOpsReq,
+    ListRecordCidsReq, ListRefsReq, ListSocialEntriesReq, LookupLfsObjectsReq, LookupObjectsReq,
+    MaxNumericSocialRkeyReq, NextMaintenanceDueAtReq, PrefetchCommitGraphReq, RecordLfsObjectReq,
+    RecordOutboxFailureReq, RepoOp, RevReq, RevokeExpiredLeasesReq, ScheduleCompactionReq,
+    StorageUsageReq, TakeDueCompactionReq, TipReq,
 };
 
 /// Single-method execution transport backing [`RepoStoreClient`].
@@ -599,6 +599,22 @@ impl<T: RepoOpTransport> RepoMetaStore for RepoStoreClient<T> {
         query: ListReflogQuery,
     ) -> Result<Vec<ReflogEntry>, PortError> {
         self.0.exec_repo(repo, query).await
+    }
+
+    async fn get_pull_mirror(&self, repo: &RepoDid) -> Result<Option<PullMirrorState>, PortError> {
+        self.0.exec_repo(repo, GetPullMirrorReq {}).await
+    }
+
+    async fn put_pull_mirror(
+        &self,
+        repo: &RepoDid,
+        state: PullMirrorState,
+    ) -> Result<(), PortError> {
+        self.0.exec_repo(repo, state).await
+    }
+
+    async fn delete_pull_mirror(&self, repo: &RepoDid) -> Result<bool, PortError> {
+        self.0.exec_repo(repo, DeletePullMirrorReq {}).await
     }
 
     async fn stage_git_snapshot(

@@ -5,13 +5,15 @@ use std::time::Duration;
 
 use clap::{Args, Subcommand};
 use prusik_protocol::xrpc::types::{
-    CreateInviteCodeInput, CreateRecordInput, DeleteRecordInput, KnotBlockRecord, KnotMemberRecord,
-    ListReflogParams, RepairHandoverInput, RepairHandoverOut, RestoreReflogInput,
+    CreateInviteCodeInput, CreateRecordInput, DeletePullMirrorInput, DeleteRecordInput,
+    GetPullMirrorParams, KnotBlockRecord, KnotMemberRecord, ListReflogParams, PullMirrorOut,
+    RepairHandoverInput, RepairHandoverOut, RestoreReflogInput, SetPullMirrorInput,
+    SyncPullMirrorInput,
 };
 use prusik_protocol::xrpc::{
-    CreateInviteCode, CreateRecord, DeleteRecord, DescribeKnot, KNOT_BLOCK_COLLECTION,
-    KNOT_MEMBER_COLLECTION, ListReflog, RepairHandover, RestoreReflog, XrpcAuth, XrpcClient,
-    XrpcEndpoint, XrpcProcedure, XrpcQuery,
+    CreateInviteCode, CreateRecord, DeletePullMirror, DeleteRecord, DescribeKnot, GetPullMirror,
+    KNOT_BLOCK_COLLECTION, KNOT_MEMBER_COLLECTION, ListReflog, RepairHandover, RestoreReflog,
+    SetPullMirror, SyncPullMirror, XrpcAuth, XrpcClient, XrpcEndpoint, XrpcProcedure, XrpcQuery,
 };
 use prusik_types::{AccountDid, KnotId, RefName, RepoDid};
 use url::Url;
@@ -90,6 +92,72 @@ pub enum AdminCommand {
     Reflog {
         #[command(subcommand)]
         command: ReflogCommand,
+    },
+
+    /// Configure, inspect, sync, or remove scheduled Git pull mirrors.
+    Mirror {
+        #[command(subcommand)]
+        command: MirrorCommand,
+    },
+}
+
+/// Pull mirror subcommands under `prusik admin mirror`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum MirrorCommand {
+    /// Configure or update a read-only scheduled pull mirror for a repository.
+    Set {
+        #[arg(value_name = "REPO_DID")]
+        repo_did: RepoDid,
+
+        /// Upstream Git Smart HTTP URL to mirror from.
+        #[arg(long = "url", value_name = "URL")]
+        remote_url: String,
+
+        /// Sync interval in seconds (default 3600, minimum 60).
+        #[arg(long, value_parser = clap::value_parser!(u64).range(60..=2_592_000))]
+        interval: Option<u64>,
+
+        /// Optional HTTP Bearer token for authenticating to the upstream
+        /// remote.
+        #[arg(long, hide_env_values = true, conflicts_with_all = ["username", "password"])]
+        bearer_token: Option<String>,
+
+        /// Optional HTTP Basic username for authenticating to the upstream
+        /// remote.
+        #[arg(long)]
+        username: Option<String>,
+
+        /// Optional HTTP Basic password/PAT for authenticating to the upstream
+        /// remote.
+        #[arg(long, hide_env_values = true, requires = "username")]
+        password: Option<String>,
+
+        /// Emit `org.tangled.git.pushEvent` / Spindle notifications on mirror
+        /// syncs.
+        #[arg(long, default_value_t = false)]
+        emit_push_event: bool,
+
+        /// Immediately run a pull mirror sync before returning.
+        #[arg(long, default_value_t = false)]
+        sync_now: bool,
+    },
+
+    /// Show pull mirror configuration and last sync status for a repository.
+    Status {
+        #[arg(value_name = "REPO_DID")]
+        repo_did: RepoDid,
+    },
+
+    /// Trigger an immediate pull mirror sync for a repository.
+    Sync {
+        #[arg(value_name = "REPO_DID")]
+        repo_did: RepoDid,
+    },
+
+    /// Remove the pull mirror from a repository, restoring normal writability.
+    Remove {
+        #[arg(value_name = "REPO_DID")]
+        repo_did: RepoDid,
     },
 }
 
@@ -297,6 +365,33 @@ impl<'a> AdminSession<'a> {
     }
 }
 
+fn format_pull_mirror_summary(mirror: &PullMirrorOut) -> String {
+    let mut lines = vec![
+        format!("repo: {}", mirror.repo),
+        format!("remote: {}", mirror.remote_url),
+        format!("auth: {}", mirror.auth_scheme),
+        format!("interval: {}s", mirror.interval_secs),
+        format!("emitPushEvent: {}", mirror.emit_push_event),
+        format!("nextSyncAt: {}", mirror.next_sync_at),
+    ];
+    if let Some(last) = &mirror.last_sync_at {
+        lines.push(format!("lastSyncAt: {last}"));
+    }
+    if let Some(status) = &mirror.last_status {
+        lines.push(format!("lastStatus: {status}"));
+    }
+    if let Some(err) = &mirror.last_error {
+        lines.push(format!("lastError: {err}"));
+    }
+    if mirror.consecutive_failures > 0 {
+        lines.push(format!(
+            "consecutiveFailures: {}",
+            mirror.consecutive_failures
+        ));
+    }
+    lines.join("\n")
+}
+
 /// Executes a `prusik admin` command against a remote knot and returns the
 /// formatted stdout output (raw JSON when `--json` is set, or human-readable
 /// text otherwise).
@@ -450,6 +545,84 @@ pub async fn run(args: &AdminArgs) -> Result<String, String> {
                             "{status} {} on {}: {} -> {}",
                             out.ref_name, out.repo, old, out.new_oid
                         ))
+                    })
+                    .await
+            }
+        },
+
+        AdminCommand::Mirror { command } => match command {
+            MirrorCommand::Set {
+                repo_did,
+                remote_url,
+                interval,
+                bearer_token,
+                username,
+                password,
+                emit_push_event,
+                sync_now,
+            } => {
+                let input = SetPullMirrorInput {
+                    repo: repo_did.clone(),
+                    remote_url: remote_url.clone(),
+                    interval_secs: *interval,
+                    bearer_token: bearer_token.clone(),
+                    username: username.clone(),
+                    password: password.clone(),
+                    emit_push_event: Some(*emit_push_event),
+                    sync_now: Some(*sync_now),
+                };
+                session
+                    .call::<SetPullMirror>(&input, |out| {
+                        let summary = format_pull_mirror_summary(&out.mirror);
+                        if let Some(stats) = out.sync {
+                            Ok(format!(
+                                "{summary}\nsynced: {} refs, {} objects",
+                                stats.refs_updated, stats.objects_fetched
+                            ))
+                        } else {
+                            Ok(summary)
+                        }
+                    })
+                    .await
+            }
+            MirrorCommand::Status { repo_did } => {
+                let params = GetPullMirrorParams {
+                    repo: repo_did.clone(),
+                };
+                session
+                    .query::<GetPullMirror>(&params, |out| match out.mirror {
+                        Some(mirror) => Ok(format_pull_mirror_summary(&mirror)),
+                        None => Ok(format!("no pull mirror configured for {}", out.repo)),
+                    })
+                    .await
+            }
+            MirrorCommand::Sync { repo_did } => {
+                let input = SyncPullMirrorInput {
+                    repo: repo_did.clone(),
+                };
+                session
+                    .call::<SyncPullMirror>(&input, |out| {
+                        Ok(format!(
+                            "synced {}: {} refs updated, {} objects fetched\n{}",
+                            out.repo,
+                            out.refs_updated,
+                            out.objects_fetched,
+                            format_pull_mirror_summary(&out.mirror)
+                        ))
+                    })
+                    .await
+            }
+            MirrorCommand::Remove { repo_did } => {
+                let input = DeletePullMirrorInput {
+                    repo: repo_did.clone(),
+                };
+                session
+                    .call::<DeletePullMirror>(&input, |out| {
+                        if out.removed {
+                            Ok(format!("removed pull mirror for {}", out.repo))
+                        } else {
+                            Ok(format!("no pull mirror configured for {}", out.repo))
+                        }
                     })
                     .await
             }

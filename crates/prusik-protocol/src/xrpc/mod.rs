@@ -164,19 +164,19 @@ pub use client::{
 };
 pub use endpoints::{
     AckHandover, CancelHandover, ConfirmNotify, CreateInviteCode, CreateRecord, CreateRepo,
-    DeleteBranch, DeleteRecord, DeleteRepo, DescribeKnot, DescribeRepo, DescribeServer,
-    FosterUploadBlob, GetImportStatus, GetRecord, GitGetArchive, GitGetBlame, GitGetBlob,
-    GitGetBranch, GitGetDiff, GitGetEntry, GitGetTag, GitGetTree, GitListBranches, GitListCommits,
-    GitListLanguages, GitListRefs, GitListTags, HandoverRepo, INBOUND_ENDPOINTS,
-    KNOT_BLOCK_COLLECTION, KNOT_MEMBER_COLLECTION, ListRecordVersions, ListRecords, ListReflog,
-    ListRepoOps, ListSpaces, MintLink, MintToken, NotifyEvent, NotifyLeaseChanged,
-    NotifySpaceDeleted, NotifyWrite, PutRecord, REPO_DECLARATION_COLLECTION, ReMintShadow,
-    ReceivePackProbe, RedeemInviteCode, RefreshLease, RegisterNotify, RepairHandover, RequestCrawl,
-    ReserveKey, ResolveHandle, RestoreReflog, SeedRepo, SetDefaultBranch, SubmitPatch, SyncGetBlob,
-    SyncGetBlocks, SyncGetLatestCommit, SyncGetRecord, SyncGetRepo, SyncGetRepoStatus,
-    SyncListBlobs, SyncListRepos, UploadBlob, UploadPackProbe, default_indexer_read_lxms,
-    is_git_linkable, is_indexer_read, is_large_body_xrpc, is_spindle_read, is_xrpc_linkable,
-    lookup_endpoint, lookup_inbound,
+    DeleteBranch, DeletePullMirror, DeleteRecord, DeleteRepo, DescribeKnot, DescribeRepo,
+    DescribeServer, FosterUploadBlob, GetImportStatus, GetPullMirror, GetRecord, GitGetArchive,
+    GitGetBlame, GitGetBlob, GitGetBranch, GitGetDiff, GitGetEntry, GitGetTag, GitGetTree,
+    GitListBranches, GitListCommits, GitListLanguages, GitListRefs, GitListTags, HandoverRepo,
+    INBOUND_ENDPOINTS, KNOT_BLOCK_COLLECTION, KNOT_MEMBER_COLLECTION, ListRecordVersions,
+    ListRecords, ListReflog, ListRepoOps, ListSpaces, MintLink, MintToken, NotifyEvent,
+    NotifyLeaseChanged, NotifySpaceDeleted, NotifyWrite, PutRecord, REPO_DECLARATION_COLLECTION,
+    ReMintShadow, ReceivePackProbe, RedeemInviteCode, RefreshLease, RegisterNotify, RepairHandover,
+    RequestCrawl, ReserveKey, ResolveHandle, RestoreReflog, SeedRepo, SetDefaultBranch,
+    SetPullMirror, SubmitPatch, SyncGetBlob, SyncGetBlocks, SyncGetLatestCommit, SyncGetRecord,
+    SyncGetRepo, SyncGetRepoStatus, SyncListBlobs, SyncListRepos, SyncPullMirror, UploadBlob,
+    UploadPackProbe, default_indexer_read_lxms, is_git_linkable, is_indexer_read,
+    is_large_body_xrpc, is_spindle_read, is_xrpc_linkable, lookup_endpoint, lookup_inbound,
 };
 pub use prusik_macros::XrpcQuery;
 use prusik_types::WireError;

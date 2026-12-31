@@ -292,6 +292,133 @@ pub struct RestoreReflogOut {
     pub changed: bool,
 }
 
+/// Request payload for `org.tangled.temp.server.setPullMirror`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetPullMirrorInput {
+    pub repo: RepoDid,
+    pub remote_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bearer_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emit_push_event: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_now: Option<bool>,
+}
+
+impl std::fmt::Debug for SetPullMirrorInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetPullMirrorInput")
+            .field("repo", &self.repo)
+            .field("remote_url", &self.remote_url)
+            .field("interval_secs", &self.interval_secs)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("emit_push_event", &self.emit_push_event)
+            .field("sync_now", &self.sync_now)
+            .finish()
+    }
+}
+
+/// Public, credential-redacted pull mirror status returned by
+/// `org.tangled.temp.server.*PullMirror`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullMirrorOut {
+    pub repo: RepoDid,
+    pub remote_url: String,
+    pub auth_scheme: String,
+    pub interval_secs: u64,
+    pub emit_push_event: bool,
+    pub next_sync_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub consecutive_failures: u32,
+}
+
+/// Summary metrics for a completed pull mirror sync pass.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullMirrorSyncStats {
+    pub refs_updated: u64,
+    pub objects_fetched: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+}
+
+/// Response payload for `org.tangled.temp.server.setPullMirror`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetPullMirrorOut {
+    pub mirror: PullMirrorOut,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<PullMirrorSyncStats>,
+}
+
+/// Query parameters for `org.tangled.temp.server.getPullMirror`.
+#[derive(Debug, Clone, PartialEq, Eq, XrpcQuery)]
+#[query(rename_all = "camelCase")]
+pub struct GetPullMirrorParams {
+    pub repo: RepoDid,
+}
+
+/// Response payload for `org.tangled.temp.server.getPullMirror`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetPullMirrorOut {
+    pub repo: RepoDid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<PullMirrorOut>,
+}
+
+/// Request payload for `org.tangled.temp.server.deletePullMirror`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeletePullMirrorInput {
+    pub repo: RepoDid,
+}
+
+/// Response payload for `org.tangled.temp.server.deletePullMirror`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeletePullMirrorOut {
+    pub repo: RepoDid,
+    pub removed: bool,
+}
+
+/// Request payload for `org.tangled.temp.server.syncPullMirror`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPullMirrorInput {
+    pub repo: RepoDid,
+}
+
+/// Response payload for `org.tangled.temp.server.syncPullMirror`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPullMirrorOut {
+    pub repo: RepoDid,
+    pub refs_updated: u64,
+    pub objects_fetched: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+    pub mirror: PullMirrorOut,
+}
+
 /// Request payload for `org.tangled.temp.server.ackHandover`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

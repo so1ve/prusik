@@ -645,6 +645,7 @@ pub async fn set_default_branch(
             "only the repository owner can change the default branch",
         ));
     }
+    crate::domain::mirror::ensure_not_pull_mirror(svc, &hosted.did).await?;
 
     let mut snapshot = svc.meta.list_refs(&hosted.did).await?;
     let has_branches = snapshot.refs.keys().any(|r| r.is_head());
@@ -695,6 +696,7 @@ pub async fn delete_branch(
             "only repository owners or collaborators can delete branches",
         ));
     }
+    crate::domain::mirror::ensure_not_pull_mirror(svc, &hosted.did).await?;
 
     let mut snapshot = svc.meta.list_refs(&hosted.did).await?;
     let ref_name = branch.head_ref();
@@ -755,6 +757,7 @@ pub async fn authorize_receive_pack_probe(
             "actor is not authorized to push to this repository",
         ));
     }
+    crate::domain::mirror::ensure_not_pull_mirror(svc, &hosted.did).await?;
 
     Ok(EmptyObject {})
 }

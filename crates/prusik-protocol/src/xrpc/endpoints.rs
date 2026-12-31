@@ -260,6 +260,16 @@ define_inbound! {
         .with_not_found(NotFoundStyle::Repo404),
     RestoreReflog => "org.tangled.temp.server.restoreReflog" => admin_post()
         .with_not_found(NotFoundStyle::Repo404),
+
+    // ── Pull Mirror Administration ───────────────────────────────────────────
+    SetPullMirror => "org.tangled.temp.server.setPullMirror" => admin_post()
+        .with_not_found(NotFoundStyle::Repo404),
+    GetPullMirror => "org.tangled.temp.server.getPullMirror" => admin_get()
+        .with_not_found(NotFoundStyle::Repo404),
+    DeletePullMirror => "org.tangled.temp.server.deletePullMirror" => admin_post()
+        .with_not_found(NotFoundStyle::Repo404),
+    SyncPullMirror => "org.tangled.temp.server.syncPullMirror" => admin_post()
+        .with_not_found(NotFoundStyle::Repo404),
 }
 
 define_outbound! {
@@ -321,6 +331,26 @@ impl XrpcQuery for ListReflog {
 impl XrpcProcedure for RestoreReflog {
     type Input = types::RestoreReflogInput;
     type Output = types::RestoreReflogOut;
+}
+
+impl XrpcProcedure for SetPullMirror {
+    type Input = types::SetPullMirrorInput;
+    type Output = types::SetPullMirrorOut;
+}
+
+impl XrpcQuery for GetPullMirror {
+    type Params = types::GetPullMirrorParams;
+    type Output = types::GetPullMirrorOut;
+}
+
+impl XrpcProcedure for DeletePullMirror {
+    type Input = types::DeletePullMirrorInput;
+    type Output = types::DeletePullMirrorOut;
+}
+
+impl XrpcProcedure for SyncPullMirror {
+    type Input = types::SyncPullMirrorInput;
+    type Output = types::SyncPullMirrorOut;
 }
 
 impl XrpcProcedure for AckHandover {
@@ -405,7 +435,7 @@ mod tests {
 
     #[test]
     fn inbound_registry_has_expected_unique_valid_nsids_and_exact_flag_counts() {
-        assert_eq!(INBOUND_ENDPOINTS.len(), 58);
+        assert_eq!(INBOUND_ENDPOINTS.len(), 62);
 
         let mut seen = BTreeSet::new();
         for spec in INBOUND_ENDPOINTS {
@@ -451,7 +481,7 @@ mod tests {
         assert_eq!(count_auth(EndpointAuth::Public), 4);
         assert_eq!(count_auth(EndpointAuth::OptionalReader), 26);
         assert_eq!(count_auth(EndpointAuth::RequiredJwt), 18);
-        assert_eq!(count_auth(EndpointAuth::AdminJwtOrBasic), 9);
+        assert_eq!(count_auth(EndpointAuth::AdminJwtOrBasic), 13);
         assert_eq!(count_auth(EndpointAuth::BodySigned), 1);
     }
 

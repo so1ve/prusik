@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::KnotService;
 pub use crate::domain::lfs::UNVERIFIED_LFS_INITIAL_DELAY_SECS;
-use crate::domain::{compute, lfs};
+use crate::domain::{compute, lfs, mirror};
 use crate::http_types::CoreResult;
 
 const OUTBOX_FLUSH_BATCH_LIMIT: u32 = 32;
@@ -33,6 +33,8 @@ pub struct MaintenanceTickOutcome {
     pub retired_packs_deleted: u64,
     pub lfs_unverified_deleted: u64,
     pub lfs_unreferenced_deleted: u64,
+    #[serde(default)]
+    pub mirror_synced: bool,
     pub next_due_at: Option<UnixSeconds>,
 }
 
@@ -310,7 +312,10 @@ pub async fn run_repo_maintenance_tick(
         svc.meta.put_maintenance_state(repo_did, state).await?;
     }
 
-    // 5. Authoritative next maintenance timestamp across all tables.
+    // 5. Due scheduled pull mirror sync.
+    let mirror_synced = mirror::sync_due_pull_mirror(svc, repo_did, now).await?;
+
+    // 6. Authoritative next maintenance timestamp across all tables.
     let next_due_at = svc.meta.next_maintenance_due_at(repo_did).await?;
 
     Ok(MaintenanceTickOutcome {
@@ -319,6 +324,7 @@ pub async fn run_repo_maintenance_tick(
         retired_packs_deleted,
         lfs_unverified_deleted,
         lfs_unreferenced_deleted,
+        mirror_synced,
         next_due_at,
     })
 }

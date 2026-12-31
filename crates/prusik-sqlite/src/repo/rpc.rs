@@ -8,7 +8,7 @@ use prusik_ports::{
     BlobListPage, CommitGraphPage, CommitGraphQuery, CommitRow, CompactionSwapTx, HandoverRecord,
     HistoricalRecordBlock, HostedRepo, ImportState, ListRecordVersionsQuery, ListRecordsQuery,
     ListReflogQuery, OutboxEntry, PackIndex, PackLocation, PackMeta, PortError, PrivateOpsPage,
-    PushCommitTx, RecordCidEntry, RecordCommitTx, RecordVersionsPage, RefSnapshot, ReflogEntry,
+    PullMirrorState, PushCommitTx, RecordCidEntry, RecordCommitTx, RecordVersionsPage, RefSnapshot, ReflogEntry,
     RepoMaintenanceState, RepoPatch, SignedAtCommit, SocialIndexEntry, SocialStanding, SpaceLease,
     StoredBlobMeta, StoredLfsObject, StoredRecord,
 };
@@ -302,6 +302,8 @@ define_empty_repo_reqs!(
     StorageUsageReq,
     GetImportStateReq,
     GetHandoverReq,
+    GetPullMirrorReq,
+    DeletePullMirrorReq,
     ListRefsReq,
     ListPacksReq,
     ListPackHeadersReq,
@@ -568,6 +570,15 @@ impl_repo_op!(GetHandoverReq => ("getHandover", Option<HandoverRecord>, RepoOpPo
 });
 impl_repo_op!(HandoverRecord => ("putHandover", (), RepoOpPolicy::ERROR_META) |record, session, _| {
     lifecycle::put_handover(session, &record)
+});
+impl_repo_op!(GetPullMirrorReq => ("getPullMirror", Option<PullMirrorState>, RepoOpPolicy::ERROR_META) |_, session, _| {
+    lifecycle::get_pull_mirror(session)
+});
+impl_repo_op!(PullMirrorState => ("putPullMirror", (), RepoOpPolicy::ERROR_META_ALARM) |state, session, _| {
+    lifecycle::put_pull_mirror(session, &state)
+});
+impl_repo_op!(DeletePullMirrorReq => ("deletePullMirror", bool, RepoOpPolicy::ERROR_META_ALARM) |_, session, _| {
+    lifecycle::delete_pull_mirror(session)
 });
 
 // Git transport, objects, packs & compaction
@@ -913,6 +924,9 @@ fn dispatch_repo_rpc_inner<S: SqlSession + ?Sized>(
             ImportState,
             GetHandoverReq,
             HandoverRecord,
+            GetPullMirrorReq,
+            PullMirrorState,
+            DeletePullMirrorReq,
             // Git transport, objects, packs & compaction
             PushCommitTx,
             ListRefsReq,

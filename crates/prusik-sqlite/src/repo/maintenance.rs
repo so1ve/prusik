@@ -110,6 +110,7 @@ struct NextMaintenanceDueRow {
     outbox_due: Option<UnixSeconds>,
     compaction_due: Option<UnixSeconds>,
     retiring_due: Option<UnixSeconds>,
+    pull_mirror_due: Option<UnixSeconds>,
     compaction_retry_due: Option<UnixSeconds>,
     lfs_unverified_due: Option<UnixSeconds>,
     lfs_unreferenced_due: Option<UnixSeconds>,
@@ -120,6 +121,7 @@ impl_from_row!(NextMaintenanceDueRow {
     outbox_due,
     compaction_due,
     retiring_due,
+    pull_mirror_due,
     compaction_retry_due,
     lfs_unverified_due,
     lfs_unreferenced_due,
@@ -127,8 +129,8 @@ impl_from_row!(NextMaintenanceDueRow {
 });
 
 /// Computes the earliest pending Unix timestamp across undelivered public
-/// outbox retries, scheduled compaction, retiring packs, and persisted
-/// maintenance retry/LFS timers, or `None` when idle.
+/// outbox retries, scheduled compaction, retiring packs, scheduled pull
+/// mirrors, and persisted maintenance retry/LFS timers, or `None` when idle.
 ///
 /// Uses a single `SELECT` with scalar subqueries and a `LEFT JOIN` (zero
 /// `UNION ALL` terms) to stay within Cloudflare Durable Object SQLite's
@@ -141,6 +143,7 @@ pub fn next_maintenance_due_at<S: SqlSession + ?Sized>(
              (SELECT MIN(next_retry_at) FROM outbox WHERE delivered = 0 AND visibility = 'public'), \
              (SELECT scheduled_at FROM compaction_schedule WHERE id = 1), \
              (SELECT MIN(retiring_at) FROM git_packs WHERE state = 'retiring' AND retiring_at IS NOT NULL), \
+             (SELECT next_sync_at FROM repo_pull_mirror WHERE id = 1), \
              s.compaction_next_retry_at, \
              s.lfs_unverified_due_at, \
              s.lfs_unreferenced_due_at, \
@@ -153,6 +156,7 @@ pub fn next_maintenance_due_at<S: SqlSession + ?Sized>(
         row.outbox_due,
         row.compaction_due,
         row.retiring_due,
+        row.pull_mirror_due,
         row.compaction_retry_due,
         row.lfs_unverified_due,
         row.lfs_unreferenced_due,
