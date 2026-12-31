@@ -56,13 +56,14 @@ const baseExports = {
  *   (`ComputeContainer` running `prusik compute` from `../Dockerfile`).
  *
  * Optional build-time environment overrides (`process.env`):
- * - `PRUSIK_HOSTNAME`, `PRUSIK_SERVICE_URL`, `PRUSIK_ADMINS`, `PRUSIK_OBJECT_FORMAT`,
- *   `PRUSIK_OPEN_ADMISSION`, `PRUSIK_TRUSTED_INDEXERS`, `PRUSIK_CRAWLERS`,
- *   `PRUSIK_CONTACT_EMAIL`, `PRUSIK_QUOTA_REPO_BYTES`, `PRUSIK_QUOTA_OWNER_BYTES`,
- *   `PRUSIK_COMPUTE_OFFLOAD_URL`, `PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES`,
- *   `PRUSIK_COMPUTE_POOL_SIZE`, `PRUSIK_COMPACTION_MIN_L0_PACKS`,
- *   `PRUSIK_COMPACTION_MAX_L0_BYTES`, `PRUSIK_COMPACTION_RETIRE_GRACE_SECS`,
- *   `PRUSIK_MAX_BODY_BYTES`, `PRUSIK_HTTP_REQUEST_TIMEOUT_SECS`
+ * - `PRUSIK_HOSTNAME`, `PRUSIK_SERVICE_URL`, `PRUSIK_ADMINS`, `PRUSIK_PLC_URL`,
+ *   `PRUSIK_OBJECT_FORMAT`, `PRUSIK_OPEN_ADMISSION`, `PRUSIK_TRUSTED_INDEXERS`,
+ *   `PRUSIK_CRAWLERS`, `PRUSIK_CONTACT_EMAIL`, `PRUSIK_QUOTA_REPO_BYTES`,
+ *   `PRUSIK_QUOTA_OWNER_BYTES`, `PRUSIK_COMPUTE_OFFLOAD_URL`,
+ *   `PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES`, `PRUSIK_COMPUTE_POOL_SIZE`,
+ *   `PRUSIK_COMPACTION_MIN_L0_PACKS`, `PRUSIK_COMPACTION_MAX_L0_BYTES`,
+ *   `PRUSIK_COMPACTION_RETIRE_GRACE_SECS`, `PRUSIK_MAX_BODY_BYTES`,
+ *   `PRUSIK_HTTP_REQUEST_TIMEOUT_SECS`
  * - `PRUSIK_DOMAINS`: comma-separated Custom Domain hostnames (sets `worker.domains`)
  * - `PRUSIK_CONTAINER_IMAGE_REF`: pre-pushed registry image reference for `containers` mode
  *
@@ -70,6 +71,8 @@ const baseExports = {
  * `cf deploy --secrets-file <PATH>`):
  * - `PRUSIK_SIGNING_KEY_HEX` (required): 32-byte hex secp256k1 private key
  * - `PRUSIK_ADMIN_SECRET` (optional): enables HTTP Basic admin/foster routes (`prusik admin`)
+ * - `PRUSIK_SSH_GATEWAY_SECRET` (optional; required with `prusik ssh-gateway`): shared HMAC-SHA256
+ *   secret authenticating internal transfer and `/_internal/ssh/repo-access` calls
  * - `PRUSIK_COMPUTE_SECRET` (required with `PRUSIK_COMPUTE_OFFLOAD_URL` or `--mode containers`)
  * - `PRUSIK_S3_ACCOUNT_ID`, `PRUSIK_S3_ACCESS_KEY_ID`, `PRUSIK_S3_SECRET_ACCESS_KEY`, `PRUSIK_S3_BUCKET`:
  *   optional in default mode (direct R2 SigV4 LFS URLs); required in `containers` mode

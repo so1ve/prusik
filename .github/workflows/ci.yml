@@ -84,21 +84,15 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
           cache: pnpm
           cache-dependency-path: worker/pnpm-lock.yaml
       - name: Build prusik-wasm
         run: just build-wasm
       - name: Install worker dependencies
         run: pnpm --dir worker install --frozen-lockfile
-      - name: Typecheck worker
-        run: pnpm --dir worker run typecheck
-      - name: Run worker tests
-        run: pnpm --dir worker test
-      - name: Build worker bundle
-        run: pnpm --dir worker exec cf build
-      - name: Dry-run worker deploy
-        run: pnpm --dir worker exec cf deploy --prebuilt --dry-run
+      - name: Run worker CI checks
+        run: just worker-ci
 
   nix:
     name: Nix
@@ -107,7 +101,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v31
       - run: nix fmt -- --ci
-      - run: nix flake check --all-systems
+      - run: nix flake check --no-build --all-systems
 
   build:
     name: Build ${{ matrix.system }}

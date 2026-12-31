@@ -7,7 +7,7 @@ Run all commands below from the repository root.
 ## 1. Prerequisites
 
 - A Cloudflare account on the **Workers Paid** plan.
-- The Nix `devenv` shell, or Rust, `wasm-bindgen`, `wasm-opt`, `just`, Node.js 22.18+, and `pnpm` on your `PATH`.
+- The Nix `devenv` shell, or Rust, `wasm-bindgen`, `wasm-opt`, `just`, Node.js 22.19+, and `pnpm` on your `PATH`.
 - Your public knot hostname, such as `knot.example.com`, and at least one admin `did:plc:...` account.
 - A 32-byte hex signing key in your shell:
 

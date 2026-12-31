@@ -64,7 +64,6 @@
             cacert
             git
             openssh
-            python3
             unzip
           ];
 

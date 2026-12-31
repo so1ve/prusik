@@ -24,7 +24,7 @@ Every CLI flag on `prusik serve` can also be set via its `PRUSIK_*` environment 
 | `--s3-access-key-id` | `PRUSIK_S3_ACCESS_KEY_ID` | — | S3/R2 access key ID |
 | `--s3-secret-access-key` | `PRUSIK_S3_SECRET_ACCESS_KEY` | — | S3/R2 secret access key |
 | `--s3-allow-http` | `PRUSIK_S3_ALLOW_HTTP` | `false` | Permit plain HTTP for local S3-compatible endpoints (e.g. MinIO/Garage) |
-| `--crawlers` | `PRUSIK_CRAWLERS` | — | Comma-separated relay/crawler hostnames notified on repo creation (e.g. `https://index.tangled.network`) |
+| `--crawlers` | `PRUSIK_CRAWLERS` | — | Comma-separated relay/crawler base URLs notified on server startup and public repo creation (e.g. `https://index.tangled.network`) |
 | `--contact-email` | `PRUSIK_CONTACT_EMAIL` | — | Contact email for `org.tangled.knot.describeKnot` |
 | `--privacy-policy-url` | `PRUSIK_PRIVACY_POLICY_URL` | — | Privacy policy URL for `org.tangled.knot.describeKnot` |
 | `--terms-of-service-url` | `PRUSIK_TERMS_OF_SERVICE_URL` | — | Terms of service URL for `org.tangled.knot.describeKnot` |
@@ -142,7 +142,7 @@ Most fields in [`worker/cloudflare.config.ts`](../worker/cloudflare.config.ts) r
 | `PRUSIK_HOSTNAME` | `knot.example.com` | Yes | Public knot hostname (`did:web:<hostname>`); set before deploying |
 | `PRUSIK_SERVICE_URL` | `https://knot.example.com` | Yes | Public base URL; set before deploying |
 | `PRUSIK_ADMINS` | `""` | Yes | Comma-separated admin account DIDs |
-| `PRUSIK_PLC_URL` | `https://plc.directory` | No | PLC directory URL |
+| `PRUSIK_PLC_URL` | `https://plc.directory` | Yes | PLC directory URL |
 | `PRUSIK_OBJECT_FORMAT` | `sha1` | Yes | Default Git hash format (`sha1` or `sha256`) |
 | `PRUSIK_OPEN_ADMISSION` | `false` | Yes | Set `"true"` to allow any authenticated ATProto account to create repos |
 | `PRUSIK_CRAWLERS` | `""` | Yes | Comma-separated relay/crawler URLs notified on repo creation (use `https://index.tangled.network` for Tangled) |
