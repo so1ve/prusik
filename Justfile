@@ -124,5 +124,5 @@ bump version:
     echo "Next: review diff, then run:"
     echo "  git add Cargo.toml Cargo.lock worker/package.json CHANGELOG.md"
     echo "  git commit -m \"chore(release): v${ver}\""
-    echo "  git-cliff --tag v${ver} --latest --strip header | git tag -a v${ver} -F -"
+    echo "  git-cliff --tag v${ver} --latest --strip header | git tag -a --cleanup=verbatim v${ver} -F -"
     echo "  git push origin main v${ver}"
