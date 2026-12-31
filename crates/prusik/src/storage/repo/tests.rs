@@ -895,7 +895,7 @@ async fn leases_import_handover_lfs_storage_and_atomic_compaction() {
     // rejects unresolved staged pack indexes.
     assert!(matches!(
         store
-            .stage_git_snapshot(&repo.did, "staging/snapshots/unused.json")
+            .stage_git_snapshot(&repo.did, "staging/snapshots/unused.ndjson.gz")
             .await,
         Err(PortError::Unsupported(_))
     ));
@@ -2161,4 +2161,148 @@ async fn concurrent_cold_disk_opens_share_single_pooled_connection() {
         assert_eq!(h.await.unwrap().as_str(), "prusik");
     }
     assert_eq!(fresh.open_connection_count(), 1);
+}
+
+#[tokio::test]
+async fn count_reachable_commits_handles_linear_diamond_batch_missing_tip_and_missing_repo() {
+    let store = SqliteRepoMetaStore::in_memory();
+    let repo = sample_repo("did:plc:countcommits0001");
+    let missing_repo = RepoDid::new("did:plc:countcommitsmiss").unwrap();
+    store.create_repo(repo.clone()).await.unwrap();
+
+    let oid_u32 = |n: u32| -> Oid {
+        let mut raw = [0u8; 20];
+        raw[16..20].copy_from_slice(&n.to_be_bytes());
+        Oid::from_bytes(&raw).unwrap()
+    };
+    let tree = oid_u32(0xffff_ffff);
+    let mk_commit = |n: u32, parents: Vec<Oid>| CommitRow {
+        oid: oid_u32(n),
+        tree_oid: tree,
+        parents,
+        author_time: 1_700_000_000 + i64::from(n),
+        committer_time: 1_700_000_000 + i64::from(n),
+        author_line: "Ray <ray@example.com>".into(),
+        summary: format!("commit {n}"),
+    };
+
+    // 1. Linear history: c1 <- c2 <- c3.
+    let c1 = oid_u32(1);
+    let c2 = oid_u32(2);
+    let c3 = oid_u32(3);
+
+    // 2. Diamond merge DAG rooted at c3: c3 <- left, c3 <- right, (left, right)
+    //    <- merge.
+    let left = oid_u32(4);
+    let right = oid_u32(5);
+    let merge = oid_u32(6);
+
+    // 3. Unrelated orphan branch that must not be counted from `merge`.
+    let unrelated = oid_u32(7);
+
+    // 4. Wide octopus merge with 300 distinct parents (> 256 batch size) to
+    //    exercise multi-batch `json_each` + `unhex` traversal.
+    let mut commits = vec![
+        mk_commit(1, vec![]),
+        mk_commit(2, vec![c1]),
+        mk_commit(3, vec![c2]),
+        mk_commit(4, vec![c3]),
+        mk_commit(5, vec![c3]),
+        mk_commit(6, vec![left, right]),
+        mk_commit(7, vec![]),
+    ];
+    let mut wide_parents = Vec::with_capacity(300);
+    for i in 100..400u32 {
+        wide_parents.push(oid_u32(i));
+        commits.push(mk_commit(i, vec![c1]));
+    }
+    let wide_merge = oid_u32(500);
+    commits.push(mk_commit(500, wide_parents));
+
+    store
+        .commit_push(
+            &repo.did,
+            PushCommitTx {
+                ref_updates: vec![RefUpdate {
+                    name: RefName::new("refs/heads/main").unwrap(),
+                    transition: RefTransition::Create { new: merge },
+                }],
+                new_default_branch: None,
+                pack: Some(PushPack {
+                    meta: PackMeta {
+                        pack_id: "p-count".into(),
+                        level: 0,
+                        byte_size: 1024,
+                        object_count: commits.len() as u64,
+                        inline_bytes: None,
+                        state: PackState::Active,
+                        created_at_secs: 1_700_000_000,
+                    },
+                    index: PackIndex::Inline {
+                        objects: vec![],
+                        commits,
+                    },
+                }),
+                record_writes: vec![],
+                at_commit: None,
+                outbox: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Linear counts.
+    assert_eq!(
+        store.count_reachable_commits(&repo.did, c1).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        store.count_reachable_commits(&repo.did, c2).await.unwrap(),
+        2
+    );
+    assert_eq!(
+        store.count_reachable_commits(&repo.did, c3).await.unwrap(),
+        3
+    );
+
+    // Diamond merge counts each ancestor once and excludes `unrelated`.
+    assert_eq!(
+        store
+            .count_reachable_commits(&repo.did, merge)
+            .await
+            .unwrap(),
+        6
+    );
+    assert_eq!(
+        store
+            .count_reachable_commits(&repo.did, unrelated)
+            .await
+            .unwrap(),
+        1
+    );
+
+    // Multi-batch (>256) merge counts wide_merge + 300 parents + shared c1 =
+    // 302.
+    assert_eq!(
+        store
+            .count_reachable_commits(&repo.did, wide_merge)
+            .await
+            .unwrap(),
+        302
+    );
+
+    // Absent tip returns 0.
+    assert_eq!(
+        store
+            .count_reachable_commits(&repo.did, oid_u32(9_999))
+            .await
+            .unwrap(),
+        0
+    );
+
+    // Missing repository returns PortError::NotFound.
+    assert!(matches!(
+        store.count_reachable_commits(&missing_repo, c1).await,
+        Err(PortError::NotFound(_))
+    ));
 }

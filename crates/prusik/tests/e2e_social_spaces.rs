@@ -251,7 +251,7 @@ async fn e2e_sqlite_compaction_preserves_keep_refs_and_gcs_retired_packs_from_di
         ],
     );
     let ing1 = ingest_pack(
-        &p1_bytes,
+        p1_bytes,
         "l0-1",
         fmt,
         PackLimits::native_default(),
@@ -318,7 +318,7 @@ async fn e2e_sqlite_compaction_preserves_keep_refs_and_gcs_retired_packs_from_di
         ],
     );
     let ing2 = ingest_pack(
-        &p2_bytes,
+        p2_bytes,
         "l0-2",
         fmt,
         PackLimits::native_default(),

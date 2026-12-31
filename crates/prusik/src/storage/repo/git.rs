@@ -195,6 +195,15 @@ impl FromRow for CommitRow {
     }
 }
 
+const COMMIT_COUNT_BATCH_SIZE: usize = 256;
+
+#[derive(FromRow)]
+struct CommitParentsRow {
+    #[row(parse(from = "&[u8]", with = "Oid::from_bytes"))]
+    oid: Oid,
+    parents_blob: Vec<u8>,
+}
+
 fn upsert_pack(tx: &Transaction<'_>, pack: &PackMeta) -> Result<(), PortError> {
     let (state_str, retiring_at) = match pack.state {
         PackState::Active => ("active", None),
@@ -429,6 +438,51 @@ pub(super) fn query_commits(
         |row| row.oid,
         |row| row,
     )
+}
+
+pub(super) fn count_reachable_commits(conn: &Connection, tip: Oid) -> Result<u64, PortError> {
+    let mut seen: HashSet<Oid> = HashSet::new();
+    let mut frontier: VecDeque<Oid> = VecDeque::new();
+    seen.insert(tip);
+    frontier.push_back(tip);
+
+    let mut count: u64 = 0;
+    let mut batch: Vec<Oid> = Vec::with_capacity(COMMIT_COUNT_BATCH_SIZE);
+
+    while !frontier.is_empty() {
+        batch.clear();
+        while batch.len() < COMMIT_COUNT_BATCH_SIZE
+            && let Some(oid) = frontier.pop_front()
+        {
+            batch.push(oid);
+        }
+
+        let hex_json = serde_json::to_string(&batch)
+            .map_err(|e| PortError::Internal(format!("serialize commit oid batch: {e}")))?;
+        let rows: Vec<CommitParentsRow> = conn.fetch_all(
+            "SELECT oid, parents FROM git_commits WHERE oid IN (SELECT unhex(value) FROM json_each(?1))",
+            params![hex_json],
+        )?;
+
+        for row in rows {
+            count += 1;
+            let hash_len = row.oid.format().hash_len();
+            if !row.parents_blob.len().is_multiple_of(hash_len) {
+                return Err(PortError::Corrupt(
+                    "malformed parents blob in git_commits".into(),
+                ));
+            }
+            for chunk in row.parents_blob.chunks_exact(hash_len) {
+                let parent =
+                    Oid::from_bytes(chunk).map_err(|e| PortError::Corrupt(e.to_string()))?;
+                if seen.insert(parent) {
+                    frontier.push_back(parent);
+                }
+            }
+        }
+    }
+
+    Ok(count)
 }
 
 fn insert_commits(tx: &Transaction<'_>, commits: &[CommitRow]) -> Result<(), PortError> {

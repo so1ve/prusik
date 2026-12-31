@@ -43,6 +43,7 @@ type RepoRpcPayloads = {
   listPackHeaders: Record<string, never>;
   prefetchCommitGraph: { starts: string[]; stop_at: string[]; limit: number };
   queryCommits: git.CommitGraphQueryDto;
+  countReachableCommits: { tip: string };
   scheduleCompaction: { delay_secs: number };
   applyCompaction: git.CompactionSwapTxDto;
   stageGitSnapshot: { snapshot_key: string };
@@ -253,6 +254,10 @@ function buildRepoRpcHandlers(
     queryCommits: (query) => {
       lifecycle.requireRepoMeta(storage.sql);
       return git.queryCommits(storage.sql, query);
+    },
+    countReachableCommits: (p) => {
+      lifecycle.requireRepoMeta(storage.sql);
+      return git.countReachableCommits(storage.sql, p.tip);
     },
     scheduleCompaction: async (p) => {
       lifecycle.requireRepoMeta(storage.sql);

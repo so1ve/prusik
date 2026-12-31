@@ -14,7 +14,9 @@ const STAGED_OBJECT_FLUSH_BATCH = 2_000;
 const STAGED_COMMIT_FLUSH_BATCH = 1_000;
 const SNAPSHOT_PAGE_SIZE = 2_000;
 const SNAPSHOT_TEXT_FLUSH_CHARS = 64 * 1024;
+const COMMIT_GRAPH_BATCH_SIZE = 256;
 const DEFAULT_R2_MULTIPART_PART_BYTES = 5 * 1024 * 1024;
+const DEFAULT_R2_MULTIPART_CONCURRENCY = 4;
 const TEXT_ENCODER = new TextEncoder();
 
 type ObjectKindStr = "commit" | "tree" | "blob" | "tag";
@@ -177,11 +179,8 @@ function decodePackLocation(oidHex: string, row: SqlPackObjectRow): PackLocation
   };
 }
 
-function decodeCommitRow(row: SqlCommitRow): CommitRowDto {
-  const oid = new Uint8Array(row.oid);
-  const treeOid = new Uint8Array(row.tree_oid);
-  const parentsBlob = new Uint8Array(row.parents);
-  const hashLen = oid.byteLength;
+function decodeParentsBlob(hashLen: number, parentsBuf: ArrayBuffer): string[] {
+  const parentsBlob = new Uint8Array(parentsBuf);
   if (hashLen === 0 || parentsBlob.byteLength % hashLen !== 0) {
     throw PortBridgeError.corrupt("malformed parents blob in git_commits");
   }
@@ -189,6 +188,13 @@ function decodeCommitRow(row: SqlCommitRow): CommitRowDto {
   for (let offset = 0; offset < parentsBlob.byteLength; offset += hashLen) {
     parents.push(parentsBlob.subarray(offset, offset + hashLen).toHex());
   }
+  return parents;
+}
+
+function decodeCommitRow(row: SqlCommitRow): CommitRowDto {
+  const oid = new Uint8Array(row.oid);
+  const treeOid = new Uint8Array(row.tree_oid);
+  const parents = decodeParentsBlob(oid.byteLength, row.parents);
   return {
     oid: oid.toHex(),
     tree_oid: treeOid.toHex(),
@@ -211,6 +217,10 @@ class CommitMaxHeap {
 
   get size(): number {
     return this.items.length;
+  }
+
+  peekAll(): readonly HeapItem[] {
+    return this.items;
   }
 
   private higherPriority(a: HeapItem, b: HeapItem): boolean {
@@ -924,14 +934,67 @@ export function lookupObjects(
   return Array.from(out.values());
 }
 
-function getCommit(sql: SqlStorage, oidBytes: Uint8Array): CommitRowDto | null {
-  const row = sql
-    .exec<SqlCommitRow>(
-      "SELECT oid, tree_oid, parents, author_time, committer_time, author_line, summary FROM git_commits WHERE oid = ?",
-      toSqlBlob(oidBytes),
-    )
-    .toArray()[0];
-  return row ? decodeCommitRow(row) : null;
+function fetchCommitsBatch(
+  sql: SqlStorage,
+  oids: readonly string[],
+  cache: Map<string, CommitRowDto | null>,
+): void {
+  for (let i = 0; i < oids.length; i += COMMIT_GRAPH_BATCH_SIZE) {
+    const batch = oids.slice(i, i + COMMIT_GRAPH_BATCH_SIZE);
+    for (const hex of batch) {
+      if (!cache.has(hex)) {
+        cache.set(hex, null);
+      }
+    }
+    const rows = sql
+      .exec<SqlCommitRow>(
+        "SELECT oid, tree_oid, parents, author_time, committer_time, author_line, summary FROM git_commits WHERE oid IN (SELECT unhex(value) FROM json_each(?))",
+        JSON.stringify(batch),
+      )
+      .toArray();
+    for (const row of rows) {
+      const decoded = decodeCommitRow(row);
+      cache.set(decoded.oid, decoded);
+    }
+  }
+}
+
+export function countReachableCommits(sql: SqlStorage, tip: string): number {
+  const tipLower = tip.toLowerCase();
+  const seen = new Set<string>([tipLower]);
+  let queue: string[] = [tipLower];
+  let head = 0;
+  let count = 0;
+
+  while (head < queue.length) {
+    const batchEnd = Math.min(head + COMMIT_GRAPH_BATCH_SIZE, queue.length);
+    const batch = queue.slice(head, batchEnd);
+    head = batchEnd;
+    if (head >= 4096 && head * 2 >= queue.length) {
+      queue = queue.slice(head);
+      head = 0;
+    }
+
+    const rows = sql
+      .exec<{ oid: ArrayBuffer; parents: ArrayBuffer }>(
+        "SELECT oid, parents FROM git_commits WHERE oid IN (SELECT unhex(value) FROM json_each(?))",
+        JSON.stringify(batch),
+      )
+      .toArray();
+
+    for (const row of rows) {
+      count++;
+      const parents = decodeParentsBlob(row.oid.byteLength, row.parents);
+      for (const parentHex of parents) {
+        if (!seen.has(parentHex)) {
+          seen.add(parentHex);
+          queue.push(parentHex);
+        }
+      }
+    }
+  }
+
+  return count;
 }
 
 export function prefetchCommitGraph(
@@ -1002,39 +1065,82 @@ export function queryCommits(sql: SqlStorage, query: CommitGraphQueryDto): Commi
   const cursorHex = query.cursor ?? null;
 
   if (query.tip !== null && query.tip !== undefined) {
+    const tipHex = query.tip.toLowerCase();
+    const normalizedCursor = cursorHex !== null ? cursorHex.toLowerCase() : null;
     const heap = new CommitMaxHeap();
     const visited = new Set<string>();
+    const cache = new Map<string, CommitRowDto | null>();
     let arrival = 0;
-    const first = getCommit(sql, Uint8Array.fromHex(query.tip));
+
+    fetchCommitsBatch(sql, [tipHex], cache);
+    const first = cache.get(tipHex) ?? null;
     if (first !== null) {
       visited.add(first.oid);
       arrival += 1;
       heap.push({ row: first, arrival });
     }
 
-    let pastCursor = cursorHex === null;
+    let pastCursor = normalizedCursor === null;
     const collected: CommitRowDto[] = [];
     while (heap.size > 0) {
       const { row } = heap.pop()!;
+
+      if (!pastCursor) {
+        if (normalizedCursor === row.oid) {
+          pastCursor = true;
+        }
+      } else {
+        collected.push(row);
+        if (collected.length > limit) {
+          break;
+        }
+      }
+
+      const unvisitedParents: string[] = [];
       for (const pHex of row.parents) {
         if (!visited.has(pHex)) {
           visited.add(pHex);
-          const pRow = getCommit(sql, Uint8Array.fromHex(pHex));
-          if (pRow) {
-            arrival += 1;
-            heap.push({ row: pRow, arrival });
-          }
+          unvisitedParents.push(pHex);
         }
       }
-      if (!pastCursor) {
-        if (cursorHex === row.oid) {
-          pastCursor = true;
-        }
+      if (unvisitedParents.length === 0) {
         continue;
       }
-      collected.push(row);
-      if (collected.length > limit) {
-        break;
+
+      const toFetch: string[] = [];
+      const queuedFetch = new Set<string>();
+      for (const pHex of unvisitedParents) {
+        if (!cache.has(pHex) && !queuedFetch.has(pHex)) {
+          queuedFetch.add(pHex);
+          toFetch.push(pHex);
+        }
+      }
+      if (toFetch.length > 0) {
+        if (toFetch.length < COMMIT_GRAPH_BATCH_SIZE) {
+          for (const item of heap.peekAll()) {
+            for (const hp of item.row.parents) {
+              if (!visited.has(hp) && !cache.has(hp) && !queuedFetch.has(hp)) {
+                queuedFetch.add(hp);
+                toFetch.push(hp);
+                if (toFetch.length >= COMMIT_GRAPH_BATCH_SIZE) {
+                  break;
+                }
+              }
+            }
+            if (toFetch.length >= COMMIT_GRAPH_BATCH_SIZE) {
+              break;
+            }
+          }
+        }
+        fetchCommitsBatch(sql, toFetch, cache);
+      }
+
+      for (const pHex of unvisitedParents) {
+        const pRow = cache.get(pHex);
+        if (pRow) {
+          arrival += 1;
+          heap.push({ row: pRow, arrival });
+        }
       }
     }
 
@@ -1138,20 +1244,25 @@ export interface R2ChunkedWriterBucket {
 }
 
 /**
- * Streaming UTF-8 writer targeting R2: writes a single `bucket.put()` when the
- * total payload stays below `partSizeBytes`, or lazily switches to an R2
- * multipart upload once buffered bytes reach `partSizeBytes`, aborting the
- * upload on any failure.
+ * Streaming binary/UTF-8 writer targeting R2: writes a single `bucket.put()`
+ * when the total payload stays below `partSizeBytes`, or lazily switches to a
+ * bounded-concurrency R2 multipart upload (`maxConcurrency = 4` by default)
+ * once buffered bytes reach `partSizeBytes`, sorting `{ partNumber, etag }`
+ * before `complete()` and cleanly awaiting/aborting on any failure.
  */
 export class R2ChunkedWriter {
   private readonly bucket: R2ChunkedWriterBucket;
   private readonly key: string;
   private readonly partSizeBytes: number;
   private readonly contentType: string;
+  private readonly maxConcurrency: number;
   private chunks: Uint8Array[] = [];
   private bufferedBytes = 0;
   private upload: Pick<R2MultipartUpload, "uploadPart" | "complete" | "abort"> | null = null;
   private uploadedParts: R2UploadedPart[] = [];
+  private readonly inFlight = new Set<Promise<void>>();
+  private hasError = false;
+  private firstError: unknown = null;
   private nextPartNumber = 1;
   private closed = false;
 
@@ -1159,15 +1270,22 @@ export class R2ChunkedWriter {
     bucket: R2ChunkedWriterBucket,
     key: string,
     partSizeBytes = DEFAULT_R2_MULTIPART_PART_BYTES,
-    contentType = "application/json",
+    contentType = "application/gzip",
+    maxConcurrency = DEFAULT_R2_MULTIPART_CONCURRENCY,
   ) {
     if (!Number.isSafeInteger(partSizeBytes) || partSizeBytes <= 0) {
       throw PortBridgeError.invalidInput(`invalid R2ChunkedWriter partSizeBytes: ${partSizeBytes}`);
+    }
+    if (!Number.isSafeInteger(maxConcurrency) || maxConcurrency <= 0) {
+      throw PortBridgeError.invalidInput(
+        `invalid R2ChunkedWriter maxConcurrency: ${maxConcurrency}`,
+      );
     }
     this.bucket = bucket;
     this.key = key;
     this.partSizeBytes = partSizeBytes;
     this.contentType = contentType;
+    this.maxConcurrency = maxConcurrency;
   }
 
   private takeExactPart(): Uint8Array {
@@ -1194,32 +1312,90 @@ export class R2ChunkedWriter {
     return part;
   }
 
-  async write(text: string): Promise<void> {
+  private recordError(err: unknown): void {
+    if (!this.hasError) {
+      this.hasError = true;
+      this.firstError = err;
+    }
+  }
+
+  private schedulePartUpload(partNumber: number, partBytes: Uint8Array): void {
+    const upload = this.upload!;
+    let rawPromise: Promise<R2UploadedPart>;
+    try {
+      rawPromise = upload.uploadPart(partNumber, partBytes);
+    } catch (err) {
+      this.recordError(err);
+      return;
+    }
+    let task!: Promise<void>;
+    task = rawPromise.then(
+      (uploaded) => {
+        this.uploadedParts.push(uploaded);
+        this.inFlight.delete(task);
+      },
+      (err: unknown) => {
+        this.recordError(err);
+        this.inFlight.delete(task);
+      },
+    );
+    this.inFlight.add(task);
+  }
+
+  async writeBytes(bytes: Uint8Array): Promise<void> {
     if (this.closed) {
       throw PortBridgeError.invalidInput("R2ChunkedWriter is already closed");
     }
-    if (text.length === 0) {
+    if (this.hasError) {
+      await this.abort();
+      throw this.firstError;
+    }
+    if (bytes.byteLength === 0) {
       return;
     }
-    const encoded = TEXT_ENCODER.encode(text);
-    this.chunks.push(encoded);
-    this.bufferedBytes += encoded.byteLength;
+    this.chunks.push(bytes);
+    this.bufferedBytes += bytes.byteLength;
 
     try {
       while (this.bufferedBytes >= this.partSizeBytes) {
+        if (this.hasError) {
+          throw this.firstError;
+        }
+        while (this.inFlight.size >= this.maxConcurrency) {
+          await Promise.race(this.inFlight);
+          if (this.hasError) {
+            throw this.firstError;
+          }
+        }
         if (this.upload === null) {
           this.upload = await this.bucket.createMultipartUpload(this.key, {
             httpMetadata: { contentType: this.contentType },
           });
         }
         const partBytes = this.takeExactPart();
-        const uploaded = await this.upload.uploadPart(this.nextPartNumber++, partBytes);
-        this.uploadedParts.push(uploaded);
+        this.schedulePartUpload(this.nextPartNumber++, partBytes);
+        if (this.hasError) {
+          throw this.firstError;
+        }
       }
     } catch (err) {
       await this.abort();
       throw err;
     }
+  }
+
+  async write(text: string): Promise<void> {
+    if (this.closed) {
+      throw PortBridgeError.invalidInput("R2ChunkedWriter is already closed");
+    }
+    if (text.length === 0) {
+      if (this.hasError) {
+        await this.abort();
+        throw this.firstError;
+      }
+      return;
+    }
+    await this.writeBytes(TEXT_ENCODER.encode(text));
   }
 
   async finish(): Promise<void> {
@@ -1229,6 +1405,10 @@ export class R2ChunkedWriter {
     this.closed = true;
 
     try {
+      if (this.hasError) {
+        throw this.firstError;
+      }
+
       if (this.upload === null) {
         const body = concatChunks(this.chunks, this.bufferedBytes);
         this.chunks = [];
@@ -1240,15 +1420,29 @@ export class R2ChunkedWriter {
       }
 
       if (this.bufferedBytes > 0) {
+        while (this.inFlight.size >= this.maxConcurrency) {
+          await Promise.race(this.inFlight);
+          if (this.hasError) {
+            throw this.firstError;
+          }
+        }
         const finalPart = concatChunks(this.chunks, this.bufferedBytes);
         this.chunks = [];
         this.bufferedBytes = 0;
-        const uploaded = await this.upload.uploadPart(this.nextPartNumber++, finalPart);
-        this.uploadedParts.push(uploaded);
+        this.schedulePartUpload(this.nextPartNumber++, finalPart);
       }
 
+      if (this.inFlight.size > 0) {
+        await Promise.all(this.inFlight);
+      }
+      if (this.hasError) {
+        throw this.firstError;
+      }
+
+      this.uploadedParts.sort((a, b) => a.partNumber - b.partNumber);
       await this.upload.complete(this.uploadedParts);
       this.upload = null;
+      this.uploadedParts = [];
     } catch (err) {
       await this.abort();
       throw err;
@@ -1261,6 +1455,10 @@ export class R2ChunkedWriter {
     this.bufferedBytes = 0;
     const upload = this.upload;
     this.upload = null;
+    if (this.inFlight.size > 0) {
+      await Promise.all(this.inFlight);
+    }
+    this.uploadedParts = [];
     if (upload !== null) {
       try {
         await upload.abort();
@@ -1286,21 +1484,66 @@ export async function stageGitSnapshot(
     packs: loadPacks(storage.sql),
   }));
 
-  const writer = new R2ChunkedWriter(bucket, snapshotKey);
+  const writer = new R2ChunkedWriter(
+    bucket,
+    snapshotKey,
+    DEFAULT_R2_MULTIPART_PART_BYTES,
+    "application/gzip",
+  );
+  const compressor = new CompressionStream("gzip");
+  const gzWriter = compressor.writable.getWriter();
+  const gzReader = compressor.readable.getReader();
+
+  let hasPumpError = false;
+  let pumpError: unknown = null;
+  const pumpCompressed = (async () => {
+    try {
+      while (true) {
+        const { done, value } = await gzReader.read();
+        if (done) {
+          break;
+        }
+        if (value && value.byteLength > 0) {
+          await writer.writeBytes(value);
+        }
+      }
+    } catch (err) {
+      hasPumpError = true;
+      pumpError = err;
+      await gzReader.cancel(err).catch(() => {});
+      throw err;
+    } finally {
+      gzReader.releaseLock();
+    }
+  })();
+  // Prevent unhandled rejection if the producer fails before awaiting pumpCompressed.
+  pumpCompressed.catch(() => {});
+
+  const writeText = async (text: string): Promise<void> => {
+    if (text.length === 0) {
+      return;
+    }
+    if (hasPumpError) {
+      throw pumpError;
+    }
+    await gzWriter.write(TEXT_ENCODER.encode(text));
+  };
+
+  let gzClosed = false;
   try {
-    await writer.write(
-      `{"object_format":${JSON.stringify(meta.object_format)}` +
-        `,"default_branch":${JSON.stringify(meta.default_branch)}` +
-        `,"refs":${JSON.stringify(refSnapshot.refs)}` +
-        `,"packs":[`,
+    // Line 1 (header, 5 elements):
+    // ["h","<object_format>","<default_branch>"|null,{<refs_map>},[<packs_array>]]\n
+    await writeText(
+      `["h",${JSON.stringify(meta.object_format)},${JSON.stringify(meta.default_branch)},${JSON.stringify(refSnapshot.refs)},[`,
     );
     for (let i = 0; i < packs.length; i++) {
-      await writer.write((i > 0 ? "," : "") + JSON.stringify(packs[i]));
+      await writeText((i > 0 ? "," : "") + JSON.stringify(packs[i]));
     }
-    await writer.write(`],"objects":[`);
+    await writeText("]]\n");
 
+    // Object rows (8 elements):
+    // ["o","<oid_hex>",<kind_u8>,"<pack_id>",<pack_offset>,<compressed_len>,<uncompressed_len>,"<delta_base_hex>"|null]\n
     let lastObjectRowid = 0;
-    let wroteAnyObject = false;
     while (true) {
       const rows = storage.sql
         .exec<SqlPackObjectRow & { rowid: number; oid: ArrayBuffer }>(
@@ -1314,16 +1557,26 @@ export async function stageGitSnapshot(
       }
       let buf = "";
       for (const row of rows) {
-        const loc = decodePackLocation(new Uint8Array(row.oid).toHex(), row);
-        buf += (wroteAnyObject ? "," : "") + JSON.stringify(loc);
-        wroteAnyObject = true;
+        const oidHex = new Uint8Array(row.oid).toHex();
+        const deltaBaseHex =
+          row.delta_base !== null ? new Uint8Array(row.delta_base).toHex() : null;
+        buf += `${JSON.stringify([
+          "o",
+          oidHex,
+          row.kind,
+          row.pack_id,
+          row.pack_offset,
+          row.compressed_len,
+          row.uncompressed_len,
+          deltaBaseHex,
+        ])}\n`;
         if (buf.length >= SNAPSHOT_TEXT_FLUSH_CHARS) {
-          await writer.write(buf);
+          await writeText(buf);
           buf = "";
         }
       }
       if (buf.length > 0) {
-        await writer.write(buf);
+        await writeText(buf);
       }
       lastObjectRowid = rows[rows.length - 1]!.rowid;
       if (rows.length < SNAPSHOT_PAGE_SIZE) {
@@ -1331,10 +1584,9 @@ export async function stageGitSnapshot(
       }
     }
 
-    await writer.write(`],"commits":[`);
-
+    // Commit rows (8 elements):
+    // ["c","<oid_hex>","<tree_oid_hex>",["<parent_hex>",...],<author_time>,<committer_time>,"<author_line>","<summary>"]\n
     let lastCommitRowid = 0;
-    let wroteAnyCommit = false;
     while (true) {
       const rows = storage.sql
         .exec<SqlCommitRow & { rowid: number }>(
@@ -1349,15 +1601,23 @@ export async function stageGitSnapshot(
       let buf = "";
       for (const row of rows) {
         const commit = decodeCommitRow(row);
-        buf += (wroteAnyCommit ? "," : "") + JSON.stringify(commit);
-        wroteAnyCommit = true;
+        buf += `${JSON.stringify([
+          "c",
+          commit.oid,
+          commit.tree_oid,
+          commit.parents,
+          commit.author_time,
+          commit.committer_time,
+          commit.author_line,
+          commit.summary,
+        ])}\n`;
         if (buf.length >= SNAPSHOT_TEXT_FLUSH_CHARS) {
-          await writer.write(buf);
+          await writeText(buf);
           buf = "";
         }
       }
       if (buf.length > 0) {
-        await writer.write(buf);
+        await writeText(buf);
       }
       lastCommitRowid = rows[rows.length - 1]!.rowid;
       if (rows.length < SNAPSHOT_PAGE_SIZE) {
@@ -1365,10 +1625,19 @@ export async function stageGitSnapshot(
       }
     }
 
-    await writer.write(`]}`);
+    await gzWriter.close();
+    gzClosed = true;
+    await pumpCompressed;
     await writer.finish();
   } catch (err) {
+    const rootErr = hasPumpError ? pumpError : err;
+    if (!gzClosed) {
+      await gzWriter.abort(rootErr).catch(() => {});
+    }
+    await pumpCompressed.catch(() => {});
     await writer.abort();
-    throw err;
+    throw rootErr;
+  } finally {
+    gzWriter.releaseLock();
   }
 }

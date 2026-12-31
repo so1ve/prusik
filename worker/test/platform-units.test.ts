@@ -2,6 +2,7 @@ import { createHash, createHmac } from "node:crypto";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { extractR2S3Credentials } from "../src/config.js";
+import { isPublicCacheableCacheControl } from "../src/index.js";
 import { assertAllowedOutboundUrl } from "../src/lib/ssrf.js";
 import {
   parseContentLength,
@@ -448,6 +449,38 @@ describe("Phase 1 platform drivers", () => {
     if (cancelRes.kind === "spilled") {
       await cancelRes.stream.cancel("auth rejected");
       expect(canceled).toBe(true);
+    }
+  });
+
+  it("isPublicCacheableCacheControl allows public immutable/max-age>0 and rejects no-cache, no-store, private, and max-age=0", () => {
+    for (const cacheable of [
+      "public, max-age=15, stale-while-revalidate=60",
+      "public, max-age=31536000, immutable",
+      "public, immutable",
+      'PUBLIC, MAX-AGE="60"',
+      "public, max-age=300",
+    ]) {
+      expect(isPublicCacheableCacheControl(cacheable), cacheable).toBe(true);
+    }
+
+    for (const uncacheable of [
+      null,
+      "",
+      "no-cache",
+      "no-store",
+      "private, no-store",
+      "private, max-age=60",
+      "public, max-age=0",
+      "public, max-age=-5",
+      "public, max-age=abc",
+      "public, no-cache, max-age=60",
+      'public, no-cache="Set-Cookie", max-age=60',
+      "public, no-store, immutable",
+      "public, private, immutable",
+      "max-age=60",
+      "immutable",
+    ]) {
+      expect(isPublicCacheableCacheControl(uncacheable), String(uncacheable)).toBe(false);
     }
   });
 });

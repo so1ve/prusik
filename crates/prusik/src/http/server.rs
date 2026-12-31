@@ -308,42 +308,64 @@ async fn core_response_to_axum(
     resp: CoreResponse,
     objects: &(impl ObjectStore + ?Sized),
     had_auth: bool,
+    method: &Method,
 ) -> Response {
     let CoreResponse {
         status,
-        headers,
+        mut headers,
         body,
     } = resp;
+    let is_head = *method == Method::HEAD;
     let axum_body = match body {
-        CoreBody::Bytes(bytes) => Body::from(bytes),
+        CoreBody::Bytes(bytes) => {
+            if is_head {
+                if !headers.contains_key(header::CONTENT_LENGTH)
+                    && (!bytes.is_empty() || status == StatusCode::OK)
+                {
+                    headers.insert(header::CONTENT_LENGTH, http::HeaderValue::from(bytes.len()));
+                }
+                Body::empty()
+            } else {
+                Body::from(bytes)
+            }
+        }
         CoreBody::ObjectRange {
             key,
             offset,
             length,
         } => {
-            let start = offset.unwrap_or(0);
-            let end_exclusive = match length {
-                Some(len) => match start.checked_add(len) {
-                    Some(end) => Some(end),
-                    None => {
+            if is_head {
+                if !headers.contains_key(header::CONTENT_LENGTH)
+                    && let Some(len) = length
+                {
+                    headers.insert(header::CONTENT_LENGTH, http::HeaderValue::from(len));
+                }
+                Body::empty()
+            } else {
+                let start = offset.unwrap_or(0);
+                let end_exclusive = match length {
+                    Some(len) => match start.checked_add(len) {
+                        Some(end) => Some(end),
+                        None => {
+                            return finalized_wire_error_response(
+                                &WireError::invalid_request("byte range overflow"),
+                                had_auth,
+                            );
+                        }
+                    },
+                    None => None,
+                };
+                match objects.get_range_stream(&key, start, end_exclusive).await {
+                    Ok(Some(stream)) => Body::from_stream(stream),
+                    Ok(None) => {
                         return finalized_wire_error_response(
-                            &WireError::invalid_request("byte range overflow"),
+                            &WireError::not_found(format!("object {key} not found")),
                             had_auth,
                         );
                     }
-                },
-                None => None,
-            };
-            match objects.get_range_stream(&key, start, end_exclusive).await {
-                Ok(Some(stream)) => Body::from_stream(stream),
-                Ok(None) => {
-                    return finalized_wire_error_response(
-                        &WireError::not_found(format!("object {key} not found")),
-                        had_auth,
-                    );
-                }
-                Err(err) => {
-                    return finalized_wire_error_response(&WireError::from(err), had_auth);
+                    Err(err) => {
+                        return finalized_wire_error_response(&WireError::from(err), had_auth);
+                    }
                 }
             }
         }
@@ -407,8 +429,9 @@ async fn handle_http_fallback(State(state): State<AxumAppState>, req: Request) -
         }
     };
 
+    let method = parts.method;
     let core_req = CoreRequest {
-        method: parts.method,
+        method: method.clone(),
         path: parts.uri.path().to_owned(),
         query: parts.uri.query().map(str::to_owned),
         headers: parts.headers,
@@ -416,7 +439,7 @@ async fn handle_http_fallback(State(state): State<AxumAppState>, req: Request) -
     };
     let core_resp = knot.service.handle_http(core_req).await;
 
-    core_response_to_axum(core_resp, knot.service.objects.as_ref(), had_auth).await
+    core_response_to_axum(core_resp, knot.service.objects.as_ref(), had_auth, &method).await
 }
 
 #[cfg(test)]

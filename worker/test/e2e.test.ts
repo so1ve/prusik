@@ -1,4 +1,4 @@
-import { SELF } from "cloudflare:test";
+import { SELF, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -225,7 +225,7 @@ describe("Cloudflare Worker + prusik-wasm E2E", () => {
     ).toBe(2);
   });
 
-  it("serves Worker Git Read boundaries (listCommits via RepoDO.queryCommits and getBlob + ETag/304 null body)", async () => {
+  it("serves public Git JSON reads with ETag/304/412/HEAD/Edge Cache and org.tangled.git.getBlob with If-Match 412, HEAD, RFC 5987 mintLink, and ?token= security headers", async () => {
     const initial = await createRepoAndPush(alice, {
       name: "prusik-git-reads",
       files: {
@@ -250,34 +250,232 @@ describe("Cloudflare Worker + prusik-wasm E2E", () => {
     });
     const commit2 = updated.commit;
 
-    const commitsResp = await SELF.fetch(
-      `${TEST_BASE}/xrpc/org.tangled.git.listCommits?repo=${encodeURIComponent(repoDid)}&ref=main`,
-    );
+    // 1. Public Git JSON XRPC reads: ETag, Cache-Control: public, max-age=15, stale-while-revalidate=60,
+    //    Edge Cache hit on repeat GET, 304 on If-None-Match, 412 on mismatched/weak If-Match, and HEAD.
+    const commitsUrl = `${TEST_BASE}/xrpc/org.tangled.git.listCommits?repo=${encodeURIComponent(repoDid)}&ref=main`;
+    const commitsResp = await fetchWithEnv(new Request(commitsUrl), env);
     expect(commitsResp.status).toBe(200);
-    const commitsJson = (await commitsResp.json()) as {
+    expect(commitsResp.headers.get("Cache-Control")).toBe(
+      "public, max-age=15, stale-while-revalidate=60",
+    );
+    const commitsEtag = commitsResp.headers.get("ETag");
+    expect(commitsEtag).toMatch(/^"[0-9a-f]{64}"$/);
+    const commitsText = await commitsResp.text();
+    expect(commitsResp.headers.get("Content-Length")).toBe(
+      String(TEXT_ENCODER.encode(commitsText).byteLength),
+    );
+    const commitsJson = JSON.parse(commitsText) as {
       commits: { hash: string; message: string }[];
     };
     expect(commitsJson.commits.map((c) => c.hash)).toEqual([commit2.oidHex, commit1.oidHex]);
 
-    // getBlob + ETag + 304 Not Modified (null body)
-    const blobResp = await SELF.fetch(
-      `${TEST_BASE}/xrpc/org.tangled.git.getBlob?repo=${encodeURIComponent(repoDid)}&ref=main&path=lib.rs`,
-    );
-    expect(blobResp.status).toBe(200);
-    expect(await blobResp.text()).toBe("pub fn answer() -> u32 {\n    42\n}\n");
-    const blobEtag = blobResp.headers.get("ETag");
-    expect(blobEtag).toBeTruthy();
+    // Edge Cache populated for public Git JSON read; second anonymous GET serves from cache without touching DO/R2
+    expect(await caches.default.match(new Request(commitsUrl, { method: "GET" }))).toBeDefined();
+    const failOnTouchEnv = {
+      ...env,
+      REPO_DO: {
+        getByName() {
+          throw new Error("REPO_DO should not run on Edge Cache hit");
+        },
+      },
+      OBJECTS: {
+        head() {
+          throw new Error("OBJECTS should not run on Edge Cache hit");
+        },
+        get() {
+          throw new Error("OBJECTS should not run on Edge Cache hit");
+        },
+      },
+    } as unknown as Env;
+    const cachedCommits = await fetchWithEnv(new Request(commitsUrl), failOnTouchEnv);
+    expect(cachedCommits.status).toBe(200);
+    expect(await cachedCommits.text()).toBe(commitsText);
 
-    const blob304 = await SELF.fetch(
-      `${TEST_BASE}/xrpc/org.tangled.git.getBlob?repo=${encodeURIComponent(repoDid)}&ref=main&path=lib.rs`,
-      { headers: { "If-None-Match": blobEtag! } },
+    // If-None-Match -> 304 (bypasses cache.match)
+    const commits304 = await fetchWithEnv(
+      new Request(commitsUrl, { headers: { "If-None-Match": commitsEtag! } }),
+      env,
+    );
+    expect(commits304.status).toBe(304);
+    expect(commits304.headers.get("ETag")).toBe(commitsEtag);
+    expect(commits304.headers.get("Cache-Control")).toBe(
+      "public, max-age=15, stale-while-revalidate=60",
+    );
+    expect(commits304.body).toBeNull();
+
+    // If-Match mismatch / weak ETag -> 412 (bypasses cache.match even while cached!)
+    for (const badIm of ['"wrong-etag"', `W/${commitsEtag!}`]) {
+      const commits412 = await fetchWithEnv(
+        new Request(commitsUrl, { headers: { "If-Match": badIm } }),
+        env,
+      );
+      expect(commits412.status).toBe(412);
+      expect(commits412.headers.get("ETag")).toBe(commitsEtag);
+      expect(commits412.body).toBeNull();
+    }
+
+    // HEAD on public Git JSON read preserves headers with empty body
+    const commitsHead = await fetchWithEnv(new Request(commitsUrl, { method: "HEAD" }), env);
+    expect(commitsHead.status).toBe(200);
+    expect(commitsHead.headers.get("Content-Type")).toBe("application/json");
+    expect(commitsHead.headers.get("Content-Length")).toBe(
+      String(TEXT_ENCODER.encode(commitsText).byteLength),
+    );
+    expect(commitsHead.headers.get("ETag")).toBe(commitsEtag);
+    expect(commitsHead.headers.get("Cache-Control")).toBe(
+      "public, max-age=15, stale-while-revalidate=60",
+    );
+    expect(commitsHead.body).toBeNull();
+
+    // Also verify getTree returns same strong ETag + Cache-Control + 304
+    const treeUrl = `${TEST_BASE}/xrpc/org.tangled.git.getTree?repo=${encodeURIComponent(repoDid)}&ref=main`;
+    const treeResp = await fetchWithEnv(new Request(treeUrl), env);
+    expect(treeResp.status).toBe(200);
+    expect(treeResp.headers.get("Cache-Control")).toBe(
+      "public, max-age=15, stale-while-revalidate=60",
+    );
+    const treeEtag = treeResp.headers.get("ETag")!;
+    expect(treeEtag).toMatch(/^"[0-9a-f]{64}"$/);
+    const tree304 = await fetchWithEnv(
+      new Request(treeUrl, { headers: { "If-None-Match": treeEtag } }),
+      env,
+    );
+    expect(tree304.status).toBe(304);
+
+    // 2. org.tangled.git.getBlob: no-cache (NOT edge-cached), ETag, 304, If-Match 412, HEAD
+    const gitBlobUrl = `${TEST_BASE}/xrpc/org.tangled.git.getBlob?repo=${encodeURIComponent(repoDid)}&ref=main&path=lib.rs`;
+    const blobResp = await fetchWithEnv(new Request(gitBlobUrl), env);
+    expect(blobResp.status).toBe(200);
+    const expectedBlobBody = "pub fn answer() -> u32 {\n    42\n}\n";
+    expect(blobResp.headers.get("Cache-Control")).toBe("no-cache");
+    expect(blobResp.headers.get("Content-Length")).toBe(
+      String(TEXT_ENCODER.encode(expectedBlobBody).byteLength),
+    );
+    expect(await blobResp.text()).toBe(expectedBlobBody);
+    const blobEtag = blobResp.headers.get("ETag")!;
+    expect(blobEtag).toBeTruthy();
+    expect(await caches.default.match(new Request(gitBlobUrl, { method: "GET" }))).toBeUndefined();
+
+    const blob304 = await fetchWithEnv(
+      new Request(gitBlobUrl, { headers: { "If-None-Match": blobEtag } }),
+      env,
     );
     expect(blob304.status).toBe(304);
     expect(blob304.body).toBeNull();
+
+    for (const badIm of ['"mismatch"', `W/${blobEtag}`]) {
+      const blob412 = await fetchWithEnv(
+        new Request(gitBlobUrl, {
+          headers: { "If-Match": badIm, "If-None-Match": blobEtag },
+        }),
+        env,
+      );
+      expect(blob412.status).toBe(412);
+      expect(blob412.headers.get("ETag")).toBe(blobEtag);
+      expect(blob412.headers.get("Cache-Control")).toBe("no-cache");
+      expect(blob412.body).toBeNull();
+    }
+
+    const blobHead = await fetchWithEnv(new Request(gitBlobUrl, { method: "HEAD" }), env);
+    expect(blobHead.status).toBe(200);
+    expect(blobHead.headers.get("Content-Type")).toBe("application/octet-stream");
+    expect(blobHead.headers.get("Content-Length")).toBe(
+      String(TEXT_ENCODER.encode(expectedBlobBody).byteLength),
+    );
+    expect(blobHead.headers.get("ETag")).toBe(blobEtag);
+    expect(blobHead.headers.get("Cache-Control")).toBe("no-cache");
+    expect(blobHead.body).toBeNull();
+
+    // 3. RFC 5987 non-ASCII mintLink download + invalid ?token= security headers
+    const { repoDid: privDid } = await createRepoAndPush(alice, {
+      name: "prusik-mintlink-priv",
+      private: true,
+      files: { "notes.txt": "private notes\n" },
+      message: "private init",
+    });
+
+    const mintZhResp = await postSignedXrpc(
+      alice,
+      "org.tangled.repo.mintLink",
+      {
+        repo: privDid,
+        method: "org.tangled.git.getBlob",
+        params: { repo: privDid, ref: "main", path: "notes.txt" },
+        download: "使用说明.txt",
+      },
+      { aud: privDid },
+    );
+    expect(mintZhResp.status).toBe(200);
+    const { url: zhLinkUrl } = (await mintZhResp.json()) as { url: string };
+
+    const zhDownloadResp = await fetchWithEnv(new Request(zhLinkUrl), env);
+    expect(zhDownloadResp.status).toBe(200);
+    expect(zhDownloadResp.headers.get("Content-Disposition")).toBe(
+      "attachment; filename=\"____.txt\"; filename*=UTF-8''%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.txt",
+    );
+    expect(zhDownloadResp.headers.get("Cache-Control")).toBe("no-store");
+    expect(zhDownloadResp.headers.get("Referrer-Policy")).toBe("no-referrer");
+    expect(zhDownloadResp.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(await zhDownloadResp.text()).toBe("private notes\n");
+    expect(await caches.default.match(new Request(zhLinkUrl, { method: "GET" }))).toBeUndefined();
+
+    const zhHeadResp = await fetchWithEnv(new Request(zhLinkUrl, { method: "HEAD" }), env);
+    expect(zhHeadResp.status).toBe(200);
+    expect(zhHeadResp.headers.get("Content-Disposition")).toBe(
+      "attachment; filename=\"____.txt\"; filename*=UTF-8''%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.txt",
+    );
+    expect(zhHeadResp.headers.get("Content-Length")).toBe(
+      String(TEXT_ENCODER.encode("private notes\n").byteLength),
+    );
+    expect(zhHeadResp.body).toBeNull();
+
+    // Pure non-ASCII filename falls back to filename="download"
+    const mintPureResp = await postSignedXrpc(
+      alice,
+      "org.tangled.repo.mintLink",
+      {
+        repo: privDid,
+        method: "org.tangled.git.getBlob",
+        params: { repo: privDid, ref: "main", path: "notes.txt" },
+        download: "秘密",
+      },
+      { aud: privDid },
+    );
+    expect(mintPureResp.status).toBe(200);
+    const { url: pureLinkUrl } = (await mintPureResp.json()) as { url: string };
+    const pureDownloadResp = await fetchWithEnv(new Request(pureLinkUrl), env);
+    expect(pureDownloadResp.status).toBe(200);
+    expect(pureDownloadResp.headers.get("Content-Disposition")).toBe(
+      "attachment; filename=\"download\"; filename*=UTF-8''%E7%A7%98%E5%AF%86",
+    );
+
+    // Invalid ?token= MUST always emit security headers across 404, 400, and degraded public 200
+    for (const [badTokenUrl, expectedStatus] of [
+      [
+        `${TEST_BASE}/xrpc/org.tangled.git.getBlob?repo=${encodeURIComponent(privDid)}&ref=main&path=notes.txt&token=bogus`,
+        404,
+      ],
+      [`${TEST_BASE}/xrpc/org.tangled.git.getBlob?token=bogus`, 400],
+      [
+        `${TEST_BASE}/xrpc/org.tangled.git.getTree?repo=${encodeURIComponent(repoDid)}&ref=main&token=bogus`,
+        200,
+      ],
+    ] as const) {
+      const badTokResp = await fetchWithEnv(new Request(badTokenUrl), env);
+      expect(badTokResp.status, badTokenUrl).toBe(expectedStatus);
+      expect(badTokResp.headers.get("Cache-Control"), badTokenUrl).toBe("no-store");
+      expect(badTokResp.headers.get("Referrer-Policy"), badTokenUrl).toBe("no-referrer");
+      expect(badTokResp.headers.get("X-Content-Type-Options"), badTokenUrl).toBe("nosniff");
+      expect(await caches.default.match(new Request(badTokenUrl, { method: "GET" }))).toBeUndefined();
+    }
   });
 
-  it("uploads blobs, serves zero-copy R2 sync.getBlob with Edge Cache hits, and handles anonymous + authenticated R2 TOCTOU 404", async () => {
+  it("serves com.atproto.sync.getBlob with 206/416/If-Range/304/412/HEAD, magic-byte-only MIME, no-cache/no-store non-caching, and TOCTOU 404", async () => {
     const { did: repoDid } = await createRepo(alice, { name: "prusik-blobs-cache" });
+    const { did: privRepoDid } = await createRepo(alice, {
+      name: "prusik-blobs-private",
+      private: true,
+    });
 
     const pngBytes = new Uint8Array([
       0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
@@ -300,44 +498,181 @@ describe("Cloudflare Worker + prusik-wasm E2E", () => {
     expect(uploaded.blob.mimeType).toBe("image/png");
     expect(uploaded.blob.size).toBe(pngBytes.byteLength);
 
-    // 1. First anonymous GET streams zero-copy from R2 and populates Edge Cache
+    // Upload a JS-looking text blob and spoof its DB mime_type to "text/javascript"
+    const jsBytes = TEXT_ENCODER.encode("console.log('spoofed');");
+    const jsUploadTok = await alice.mintJwt(repoDid, "com.atproto.repo.uploadBlob");
+    const jsUploadResp = await SELF.fetch(`${TEST_BASE}/xrpc/com.atproto.repo.uploadBlob`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${jsUploadTok}`,
+        "Content-Type": "text/plain",
+      },
+      body: jsBytes,
+    });
+    expect(jsUploadResp.status).toBe(200);
+    const jsCid = ((await jsUploadResp.json()) as { blob: { ref: { $link: string } } }).blob.ref
+      .$link;
+    const repoStub = env.REPO_DO.getByName(repoDid);
+    await runInDurableObject(repoStub, (_instance, state) => {
+      state.storage.sql.exec(
+        "UPDATE blobs SET mime_type = 'text/javascript' WHERE cid IN (?, ?)",
+        blobCid,
+        jsCid,
+      );
+    });
+
+    // 1. Magic-byte-only MIME: spoofed DB mime_type is ignored on both JS (octet-stream) and PNG (image/png)
+    const jsUrl = `${TEST_BASE}/xrpc/com.atproto.sync.getBlob?did=${encodeURIComponent(repoDid)}&cid=${encodeURIComponent(jsCid)}`;
+    const jsResp = await fetchWithEnv(new Request(jsUrl), env);
+    expect(jsResp.status).toBe(200);
+    expect(jsResp.headers.get("Content-Type")).toBe("application/octet-stream");
+    expect(jsResp.headers.get("Cache-Control")).toBe("no-cache");
+    expect(jsResp.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(jsResp.headers.get("Content-Security-Policy")).toContain("sandbox");
+    expect(new Uint8Array(await jsResp.arrayBuffer())).toEqual(jsBytes);
+    expect(await caches.default.match(new Request(jsUrl, { method: "GET" }))).toBeUndefined();
+
+    // 2. Public PNG sync.getBlob: no-cache (NOT edge-cached), strong ETag, Accept-Ranges: bytes
     const syncBlobUrl = `${TEST_BASE}/xrpc/com.atproto.sync.getBlob?did=${encodeURIComponent(repoDid)}&cid=${encodeURIComponent(blobCid)}`;
     const firstResp = await fetchWithEnv(new Request(syncBlobUrl), env);
     expect(firstResp.status).toBe(200);
     expect(firstResp.headers.get("Content-Type")).toBe("image/png");
     expect(firstResp.headers.get("Content-Length")).toBe(String(pngBytes.byteLength));
-    expect(firstResp.headers.get("Cache-Control")).toContain("public");
-    expect(firstResp.headers.get("Cache-Control")).toContain("immutable");
+    expect(firstResp.headers.get("Accept-Ranges")).toBe("bytes");
+    expect(firstResp.headers.get("Cache-Control")).toBe("no-cache");
+    const pngEtag = firstResp.headers.get("ETag")!;
+    expect(pngEtag).toMatch(/^"[0-9a-f]{64}"$/);
     expect(new Uint8Array(await firstResp.arrayBuffer())).toEqual(pngBytes);
+    expect(await caches.default.match(new Request(syncBlobUrl, { method: "GET" }))).toBeUndefined();
 
-    const cachedEntry = await caches.default.match(new Request(syncBlobUrl, { method: "GET" }));
-    expect(cachedEntry).toBeDefined();
+    // 3. 206 Partial Content (explicit & suffix), 416 Range Not Satisfiable, If-Range, 304, 412
+    const rangeResp = await fetchWithEnv(
+      new Request(syncBlobUrl, { headers: { Range: "bytes=0-7" } }),
+      env,
+    );
+    expect(rangeResp.status).toBe(206);
+    expect(rangeResp.headers.get("Content-Length")).toBe("8");
+    expect(rangeResp.headers.get("Content-Range")).toBe(`bytes 0-7/${pngBytes.byteLength}`);
+    expect(rangeResp.headers.get("Accept-Ranges")).toBe("bytes");
+    expect(new Uint8Array(await rangeResp.arrayBuffer())).toEqual(pngBytes.subarray(0, 8));
 
-    // 2. Second anonymous GET hits Edge Cache directly without touching R2
-    let r2Touched = false;
-    const failOnTouchObjects = {
-      head: async () => {
-        r2Touched = true;
-        throw new Error("R2 head should not run on Edge Cache hit");
-      },
-      get: async () => {
-        r2Touched = true;
-        throw new Error("R2 get should not run on Edge Cache hit");
+    const suffixResp = await fetchWithEnv(
+      new Request(syncBlobUrl, { headers: { Range: "bytes=-6" } }),
+      env,
+    );
+    expect(suffixResp.status).toBe(206);
+    expect(new Uint8Array(await suffixResp.arrayBuffer())).toEqual(pngBytes.subarray(-6));
+
+    const unsatResp = await fetchWithEnv(
+      new Request(syncBlobUrl, { headers: { Range: "bytes=999-1000" } }),
+      env,
+    );
+    expect(unsatResp.status).toBe(416);
+    expect(unsatResp.headers.get("Content-Range")).toBe(`bytes */${pngBytes.byteLength}`);
+    expect(unsatResp.headers.get("Accept-Ranges")).toBe("bytes");
+    expect(unsatResp.body).toBeNull();
+
+    const ifRangeMatch = await fetchWithEnv(
+      new Request(syncBlobUrl, {
+        headers: { Range: "bytes=0-3", "If-Range": pngEtag },
+      }),
+      env,
+    );
+    expect(ifRangeMatch.status).toBe(206);
+    expect(new Uint8Array(await ifRangeMatch.arrayBuffer())).toEqual(pngBytes.subarray(0, 4));
+
+    for (const badIfRange of ['"stale-etag"', `W/${pngEtag}`]) {
+      const ifRangeFallback = await fetchWithEnv(
+        new Request(syncBlobUrl, {
+          headers: { Range: "bytes=0-3", "If-Range": badIfRange },
+        }),
+        env,
+      );
+      expect(ifRangeFallback.status).toBe(200);
+      expect(ifRangeFallback.headers.get("Content-Length")).toBe(String(pngBytes.byteLength));
+      expect(new Uint8Array(await ifRangeFallback.arrayBuffer())).toEqual(pngBytes);
+    }
+
+    const blob304 = await fetchWithEnv(
+      new Request(syncBlobUrl, { headers: { "If-None-Match": pngEtag } }),
+      env,
+    );
+    expect(blob304.status).toBe(304);
+    expect(blob304.headers.get("ETag")).toBe(pngEtag);
+    expect(blob304.headers.get("Cache-Control")).toBe("no-cache");
+    expect(blob304.body).toBeNull();
+
+    const blob412 = await fetchWithEnv(
+      new Request(syncBlobUrl, { headers: { "If-Match": '"wrong-etag"' } }),
+      env,
+    );
+    expect(blob412.status).toBe(412);
+    expect(blob412.headers.get("ETag")).toBe(pngEtag);
+    expect(blob412.headers.get("Cache-Control")).toBe("no-cache");
+    expect(blob412.body).toBeNull();
+
+    // 4. HEAD (full & ranged) preserves headers with empty body and NEVER fetches full R2 body
+    let fullR2GetCalls = 0;
+    const headSpyObjects = {
+      head: (key: string) => env.OBJECTS.head(key),
+      get: (key: string, options?: R2GetOptions) => {
+        if (!options?.range) {
+          fullR2GetCalls++;
+        }
+        return env.OBJECTS.get(key, options);
       },
       put: env.OBJECTS.put.bind(env.OBJECTS),
       delete: env.OBJECTS.delete.bind(env.OBJECTS),
       list: env.OBJECTS.list.bind(env.OBJECTS),
     } as unknown as R2Bucket;
 
-    const cachedResp = await fetchWithEnv(new Request(syncBlobUrl), {
+    const headFull = await fetchWithEnv(new Request(syncBlobUrl, { method: "HEAD" }), {
       ...env,
-      OBJECTS: failOnTouchObjects,
+      OBJECTS: headSpyObjects,
     });
-    expect(cachedResp.status).toBe(200);
-    expect(new Uint8Array(await cachedResp.arrayBuffer())).toEqual(pngBytes);
-    expect(r2Touched).toBe(false);
+    expect(headFull.status).toBe(200);
+    expect(headFull.headers.get("Content-Length")).toBe(String(pngBytes.byteLength));
+    expect(headFull.headers.get("Content-Type")).toBe("image/png");
+    expect(headFull.headers.get("Accept-Ranges")).toBe("bytes");
+    expect(headFull.headers.get("ETag")).toBe(pngEtag);
+    expect(headFull.headers.get("Cache-Control")).toBe("no-cache");
+    expect(headFull.body).toBeNull();
 
-    // 3. Missing R2 deferred object (TOCTOU between head and deferred get):
+    const headRange = await fetchWithEnv(
+      new Request(syncBlobUrl, { method: "HEAD", headers: { Range: "bytes=0-7" } }),
+      { ...env, OBJECTS: headSpyObjects },
+    );
+    expect(headRange.status).toBe(206);
+    expect(headRange.headers.get("Content-Length")).toBe("8");
+    expect(headRange.headers.get("Content-Range")).toBe(`bytes 0-7/${pngBytes.byteLength}`);
+    expect(headRange.body).toBeNull();
+    expect(fullR2GetCalls).toBe(0);
+
+    // 5. Private repo sync.getBlob returns Cache-Control: no-store and is never edge-cached
+    const privUploadTok = await alice.mintJwt(privRepoDid, "com.atproto.repo.uploadBlob");
+    const privUploadResp = await SELF.fetch(`${TEST_BASE}/xrpc/com.atproto.repo.uploadBlob`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${privUploadTok}`,
+        "Content-Type": "image/png",
+      },
+      body: pngBytes,
+    });
+    expect(privUploadResp.status).toBe(200);
+    const privCid = ((await privUploadResp.json()) as { blob: { ref: { $link: string } } }).blob.ref
+      .$link;
+    const privBlobUrl = `${TEST_BASE}/xrpc/com.atproto.sync.getBlob?did=${encodeURIComponent(privRepoDid)}&cid=${encodeURIComponent(privCid)}`;
+    const privGetTok = await alice.mintJwt(privRepoDid, "com.atproto.sync.getBlob");
+    const privBlobResp = await fetchWithEnv(
+      new Request(privBlobUrl, { headers: { Authorization: `Bearer ${privGetTok}` } }),
+      env,
+    );
+    expect(privBlobResp.status).toBe(200);
+    expect(privBlobResp.headers.get("Content-Type")).toBe("image/png");
+    expect(privBlobResp.headers.get("Cache-Control")).toBe("no-store");
+    expect(await caches.default.match(new Request(privBlobUrl, { method: "GET" }))).toBeUndefined();
+
+    // 6. Missing R2 deferred object (TOCTOU between head/sniff and deferred get):
     //    anonymous returns 404 (not cached), authenticated includes Cache-Control: no-store
     const missingBytes = TEXT_ENCODER.encode("vanishing blob");
     const uploadTok2 = await alice.mintJwt(repoDid, "com.atproto.repo.uploadBlob");
@@ -357,7 +692,13 @@ describe("Cloudflare Worker + prusik-wasm E2E", () => {
     const missingUrl = `${TEST_BASE}/xrpc/com.atproto.sync.getBlob?did=${encodeURIComponent(repoDid)}&cid=${encodeURIComponent(missingCid)}`;
     const toctouObjects = {
       head: (key: string) => env.OBJECTS.head(key),
-      get: async () => null,
+      get: async (key: string, options?: R2GetOptions) => {
+        // Allow the bounded sniff read during resolve_blob_download, then vanish on deferred stream get.
+        if (options?.range) {
+          return env.OBJECTS.get(key, options);
+        }
+        return null;
+      },
       put: env.OBJECTS.put.bind(env.OBJECTS),
       delete: env.OBJECTS.delete.bind(env.OBJECTS),
       list: env.OBJECTS.list.bind(env.OBJECTS),

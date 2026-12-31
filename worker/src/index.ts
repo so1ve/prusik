@@ -55,18 +55,43 @@ interface RouteBodyPolicy {
 export const MAX_DEFAULT_BODY_BYTES = 4 * 1024 * 1024;
 export const MAX_LARGE_BODY_BYTES = 64 * 1024 * 1024;
 
-function isPublicImmutableCacheControl(headerValue: string | null): boolean {
+export function isPublicCacheableCacheControl(headerValue: string | null): boolean {
   if (!headerValue) {
     return false;
   }
-  const tokens = headerValue
+  const directives = headerValue
     .toLowerCase()
     .split(",")
-    .map((t) => t.trim());
-  const isPublic = tokens.includes("public");
-  const isImmutable = tokens.includes("immutable");
-  const isPrivateOrNoStore = tokens.includes("private") || tokens.includes("no-store");
-  return isPublic && isImmutable && !isPrivateOrNoStore;
+    .map((t) => t.trim())
+    .filter((t) => t.length > 0);
+
+  let isPublic = false;
+  let hasPositiveMaxAgeOrImmutable = false;
+
+  for (const directive of directives) {
+    const eqIdx = directive.indexOf("=");
+    const name = eqIdx === -1 ? directive : directive.slice(0, eqIdx).trim();
+    const rawValue = eqIdx === -1 ? null : directive.slice(eqIdx + 1).trim();
+
+    if (name === "private" || name === "no-store" || name === "no-cache") {
+      return false;
+    }
+    if (name === "public") {
+      isPublic = true;
+    } else if (name === "immutable") {
+      hasPositiveMaxAgeOrImmutable = true;
+    } else if (name === "max-age" && rawValue !== null) {
+      const unquoted =
+        rawValue.length >= 2 && rawValue.startsWith('"') && rawValue.endsWith('"')
+          ? rawValue.slice(1, -1)
+          : rawValue;
+      if (/^\d+$/.test(unquoted) && Number(unquoted) > 0) {
+        hasPositiveMaxAgeOrImmutable = true;
+      }
+    }
+  }
+
+  return isPublic && hasPositiveMaxAgeOrImmutable;
 }
 
 function isNullBodyStatus(status: number): boolean {
@@ -364,12 +389,13 @@ async function handleRequest(
   const hasAuth = request.headers.has("Authorization");
   const hasRange = request.headers.has("Range");
   const hasIfNoneMatch = request.headers.has("If-None-Match");
+  const hasIfMatch = request.headers.has("If-Match");
 
   const cache = edgeCacheOrNull();
   const cacheEligible = method === "GET" && !hasAuth && !hasRange;
   const cacheKey = cacheEligible ? new Request(request.url, { method: "GET" }) : null;
 
-  if (cache && cacheKey && !hasIfNoneMatch) {
+  if (cache && cacheKey && !hasIfNoneMatch && !hasIfMatch) {
     const cached = await cache.match(cacheKey);
     if (cached) {
       return cached;
@@ -485,7 +511,7 @@ async function handleRequest(
     cache &&
     cacheKey &&
     response.status === 200 &&
-    isPublicImmutableCacheControl(response.headers.get("Cache-Control"))
+    isPublicCacheableCacheControl(response.headers.get("Cache-Control"))
   ) {
     ctx.waitUntil(cache.put(cacheKey, response.clone()));
   }

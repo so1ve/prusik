@@ -234,7 +234,7 @@ fn core_response_to_outcome_marshals_bytes_and_r2_stream_specs() {
     let upload_pack_spec = ComputeStreamSpec::UploadPack {
         repo_did: RepoDid::new("did:plc:wasmstream000000000001").unwrap(),
         object_format: ObjectFormat::Sha256,
-        snapshot_key: "staging/snapshots/did:plc:wasmstream000000000001/snap.json".to_owned(),
+        snapshot_key: "staging/snapshots/did:plc:wasmstream000000000001/snap.ndjson.gz".to_owned(),
         request_body_b64: "MDAwMA==".to_owned(),
     };
     let upload_pack_out = core_response_to_outcome(CoreResponse {
@@ -253,7 +253,7 @@ fn core_response_to_outcome_marshals_bytes_and_r2_stream_specs() {
     let archive_spec = ComputeStreamSpec::Archive(ArchiveComputeRequest {
         repo_did: RepoDid::new("did:plc:wasmstream000000000001").unwrap(),
         object_format: ObjectFormat::Sha1,
-        snapshot_key: "staging/snapshots/did:plc:wasmstream000000000001/arch.json".to_owned(),
+        snapshot_key: "staging/snapshots/did:plc:wasmstream000000000001/arch.ndjson.gz".to_owned(),
         refspec: "main".to_owned(),
         prefix: "demo/".to_owned(),
         format: "tar.gz".to_owned(),
@@ -705,7 +705,8 @@ fn unregister_repo_max_numeric_social_rkey_and_run_local_fork_marshal_wire_paylo
             source_repo_did: repo.clone(),
             dest_repo_did: dest_repo.clone(),
             object_format: ObjectFormat::Sha256,
-            snapshot_key: "staging/snapshots/did:plc:wasmnewrpc000000000001/snap.json".to_owned(),
+            snapshot_key: "staging/snapshots/did:plc:wasmnewrpc000000000001/snap.ndjson.gz"
+                .to_owned(),
         };
         let summary = ports.run_local_fork(fork_req.clone()).await.unwrap();
         assert_eq!(summary, expected_summary);
@@ -818,7 +819,7 @@ fn repo_meta_stage_git_snapshot_and_updated_port_adapters_marshal_wire_payloads(
     let repo = RepoDid::new("did:plc:wasmstaged00000000000001").unwrap();
     let actor = AccountDid::new("did:plc:wasminvitee0000000000001").unwrap();
     let service = ServiceDid::new("did:web:indexer.example.com").unwrap();
-    let snapshot_key = "staging/snapshots/did:plc:wasmstaged00000000000001/snap.json";
+    let snapshot_key = "staging/snapshots/did:plc:wasmstaged00000000000001/snap.ndjson.gz";
 
     futures::executor::block_on(async {
         bridge.state.lock().unwrap().repo_rpc_response =
@@ -961,4 +962,40 @@ fn repo_meta_stage_git_snapshot_and_updated_port_adapters_marshal_wire_payloads(
         list_payload,
         serde_json::json!({ "service": service.as_str() })
     );
+}
+
+#[test]
+fn count_reachable_commits_adapter_marshals_wire_payloads() {
+    let bridge = Arc::new(StubHostBridge::default());
+    let ports = BridgePorts::new(Arc::clone(&bridge) as Arc<dyn HostBridge>);
+    let repo = RepoDid::new("did:plc:wasmcount0000000000001").unwrap();
+    let tip = Oid::from_hex(&"c".repeat(64)).unwrap();
+
+    futures::executor::block_on(async {
+        bridge.state.lock().unwrap().repo_rpc_response =
+            Some(serde_json::to_string(&RpcEnvelope::Ok(123u64)).unwrap());
+        let count = ports.count_reachable_commits(&repo, tip).await.unwrap();
+        assert_eq!(count, 123);
+
+        bridge.state.lock().unwrap().repo_rpc_response =
+            Some(serde_json::to_string(&RpcEnvelope::Ok(0u64)).unwrap());
+        let missing_tip_count = ports.count_reachable_commits(&repo, tip).await.unwrap();
+        assert_eq!(missing_tip_count, 0);
+
+        bridge.state.lock().unwrap().repo_rpc_response = Some(
+            serde_json::to_string(&RpcEnvelope::<u64>::Err(PortError::NotFound(
+                "missing repo".into(),
+            )))
+            .unwrap(),
+        );
+        let err = ports.count_reachable_commits(&repo, tip).await.unwrap_err();
+        assert_eq!(err, PortError::NotFound("missing repo".into()));
+    });
+
+    let state = bridge.state.lock().unwrap();
+    assert_eq!(state.repo_rpc_calls.len(), 3);
+    assert_eq!(state.repo_rpc_calls[0].0, repo.as_str());
+    assert_eq!(state.repo_rpc_calls[0].1, "countReachableCommits");
+    let payload: serde_json::Value = serde_json::from_str(&state.repo_rpc_calls[0].2).unwrap();
+    assert_eq!(payload, serde_json::json!({ "tip": tip.to_hex() }));
 }

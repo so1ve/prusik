@@ -6,7 +6,6 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
 use http::{StatusCode, Version, header};
 use prusik::compute::server::{HEADER_OBJECT_FORMAT, HEADER_REPO_DID, HEADER_SNAPSHOT_KEY};
 use prusik::{
@@ -15,11 +14,11 @@ use prusik::{
 use prusik_git::pack_object_key;
 use prusik_ports::{
     CompactionRequest, ObjectStore, OffloadedCompactionResult, OffloadedReceivePackResult,
-    PackIndex, PutOptions, RepoGitSnapshot,
+    PackIndex, PutOptions, RepoGitSnapshot, encode_git_snapshot_ndjson_gz, staged_snapshot_key,
 };
 use prusik_testutil::git_fixtures::{build_receive_pack_body, compute_object_oid};
 use prusik_testutil::write_pack_from_objects;
-use prusik_types::{ObjectFormat, ObjectKind, Oid, RepoDid};
+use prusik_types::{ObjectFormat, ObjectKind, Oid, RepoDid, Tid};
 use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -118,7 +117,10 @@ async fn compute_serves_health_and_compute_over_http1_and_h2c_without_signing_ke
     let blob_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, blob);
     let (pack_bytes, _) =
         write_pack_from_objects(ObjectFormat::Sha1, &[(ObjectKind::Blob, blob.as_slice())]);
-    let snapshot_key = format!("staging/snapshots/{repo_did}/empty.json");
+    let snapshot_key = staged_snapshot_key(
+        &repo_did,
+        &Tid::from_parts(1_700_000_000_000_000, 1).unwrap(),
+    );
     let empty_snap = RepoGitSnapshot {
         object_format: ObjectFormat::Sha1,
         ..RepoGitSnapshot::default()
@@ -126,8 +128,11 @@ async fn compute_serves_health_and_compute_over_http1_and_h2c_without_signing_ke
     objects
         .put(
             &snapshot_key,
-            Bytes::from(serde_json::to_vec(&empty_snap).unwrap()),
-            PutOptions::default(),
+            encode_git_snapshot_ndjson_gz(&empty_snap).unwrap(),
+            PutOptions {
+                content_type: Some("application/gzip".into()),
+                ..PutOptions::default()
+            },
         )
         .await
         .unwrap();

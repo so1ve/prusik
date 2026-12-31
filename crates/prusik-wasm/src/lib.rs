@@ -452,7 +452,7 @@ mod wasm_exports {
 
     /// Authenticates a streaming `POST /{repo}/git-receive-pack` request,
     /// verifies push authorization, exports `RepoGitSnapshot` from `RepoDO`,
-    /// and stages it to R2 at `staging/snapshots/<repo_did>/<tid>.json`.
+    /// and stages it to R2 at `staging/snapshots/<repo_did>/<tid>.ndjson.gz`.
     ///
     /// Resolves to either:
     /// - `{ ok: true, planJson: string }` (JSON-encoded

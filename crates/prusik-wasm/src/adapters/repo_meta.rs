@@ -112,6 +112,11 @@ struct LfsOidsReq<'a> {
 }
 
 #[derive(Serialize)]
+struct TipReq {
+    tip: Oid,
+}
+
+#[derive(Serialize)]
 struct StageGitSnapshotReq<'a> {
     snapshot_key: &'a str,
 }
@@ -172,6 +177,11 @@ impl GitMetaReader for BridgePorts {
         query: CommitGraphQuery,
     ) -> Result<CommitGraphPage, PortError> {
         self.call_repo(repo, "queryCommits", &query).await
+    }
+
+    async fn count_reachable_commits(&self, repo: &RepoDid, tip: Oid) -> Result<u64, PortError> {
+        self.call_repo(repo, "countReachableCommits", &TipReq { tip })
+            .await
     }
 }
 

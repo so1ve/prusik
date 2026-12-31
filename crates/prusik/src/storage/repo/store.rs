@@ -716,6 +716,11 @@ impl GitMetaReader for SqliteRepoMetaStore {
         self.with_repo(repo, move |conn| git::query_commits(conn, &query))
             .await
     }
+
+    async fn count_reachable_commits(&self, repo: &RepoDid, tip: Oid) -> Result<u64, PortError> {
+        self.with_repo(repo, move |conn| git::count_reachable_commits(conn, tip))
+            .await
+    }
 }
 
 #[portable_async_trait]

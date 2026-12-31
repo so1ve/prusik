@@ -217,7 +217,7 @@ async fn core_response_to_axum_streams_full_and_ranged_object_bodies() {
         None,
         None,
     );
-    let axum_full = core_response_to_axum(full_resp, &objects, false).await;
+    let axum_full = core_response_to_axum(full_resp, &objects, false, &Method::GET).await;
     assert_eq!(axum_full.status(), StatusCode::OK);
     let full_bytes = axum::body::to_bytes(axum_full.into_body(), 1024)
         .await
@@ -231,12 +231,56 @@ async fn core_response_to_axum_streams_full_and_ranged_object_bodies() {
         Some(4),
         Some(6),
     );
-    let axum_range = core_response_to_axum(range_resp, &objects, false).await;
+    let axum_range = core_response_to_axum(range_resp, &objects, false, &Method::GET).await;
     assert_eq!(axum_range.status(), StatusCode::PARTIAL_CONTENT);
     let range_bytes = axum::body::to_bytes(axum_range.into_body(), 1024)
         .await
         .unwrap();
     assert_eq!(range_bytes.as_ref(), b"456789");
+
+    // HEAD on ObjectRange preserves Content-Length + headers with empty body
+    // without streaming bytes from object storage.
+    let mut head_obj_resp = CoreResponse::object_range(
+        StatusCode::OK,
+        "image/png",
+        "blobs/did:plc:r1/not-even-fetched".into(),
+        None,
+        None,
+    )
+    .with_header(header::ETAG, "\"abcd\"")
+    .with_static_header(header::CACHE_CONTROL, "no-cache");
+    head_obj_resp
+        .headers
+        .insert(header::CONTENT_LENGTH, http::HeaderValue::from(16u64));
+    let axum_head = core_response_to_axum(head_obj_resp, &objects, false, &Method::HEAD).await;
+    assert_eq!(axum_head.status(), StatusCode::OK);
+    assert_eq!(
+        axum_head
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+        Some("16")
+    );
+    assert_eq!(
+        axum_head
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok()),
+        Some("\"abcd\"")
+    );
+    assert_eq!(
+        axum_head
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+    assert!(
+        axum::body::to_bytes(axum_head.into_body(), 1024)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     let missing_resp = CoreResponse::object_range(
         StatusCode::OK,
@@ -245,7 +289,7 @@ async fn core_response_to_axum_streams_full_and_ranged_object_bodies() {
         None,
         None,
     );
-    let axum_missing = core_response_to_axum(missing_resp, &objects, true).await;
+    let axum_missing = core_response_to_axum(missing_resp, &objects, true, &Method::GET).await;
     assert_eq!(axum_missing.status(), StatusCode::NOT_FOUND);
     assert_eq!(
         axum_missing
@@ -1017,7 +1061,7 @@ async fn core_response_to_axum_rejects_unexpected_compute_stream() {
             body: CoreBody::compute_stream(ComputeStreamSpec::Archive(ArchiveComputeRequest {
                 repo_did: RepoDid::new("did:plc:streamhttp01").unwrap(),
                 object_format: ObjectFormat::Sha1,
-                snapshot_key: "staging/snapshots/unused.json".into(),
+                snapshot_key: "staging/snapshots/unused.ndjson.gz".into(),
                 refspec: "main".into(),
                 prefix: "repo".into(),
                 format: "tar.gz".into(),
@@ -1026,6 +1070,7 @@ async fn core_response_to_axum_rejects_unexpected_compute_stream() {
         },
         &objects,
         true,
+        &Method::GET,
     )
     .await;
     assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
@@ -1035,4 +1080,253 @@ async fn core_response_to_axum_rejects_unexpected_compute_stream() {
             .and_then(|v| v.to_str().ok()),
         Some("no-store")
     );
+}
+
+#[tokio::test]
+async fn axum_router_and_live_server_preserve_head_headers_and_content_length() {
+    let knot = test_knot();
+    let repo_did = RepoDid::new("did:plc:headxrpcrepo001").unwrap();
+    let repo = HostedRepo {
+        did: repo_did.clone(),
+        owner: AccountDid::new("did:plc:owner").unwrap(),
+        rkey: RepoRkey::new("head-demo").unwrap(),
+        name: RepoName::new("head-demo").unwrap(),
+        object_format: ObjectFormat::Sha1,
+        visibility: Visibility::Public,
+        contribution_policy: ContributionPolicy::Anyone,
+        default_branch: BranchName::new("main").unwrap(),
+        description: None,
+        created_at_secs: 100,
+    };
+    knot.service
+        .registry
+        .register_repo(repo.clone())
+        .await
+        .unwrap();
+    knot.service.meta.create_repo(repo).await.unwrap();
+
+    // Seed a PNG blob so `com.atproto.sync.getBlob` serves `image/png`,
+    // `no-cache`, strong ETag, and byte ranges.
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    png.extend_from_slice(b"axum-head-payload-bytes");
+    let cid = prusik_types::BlobCid::from_bytes(&png);
+    let blob_key = prusik_social::blob_object_key(&repo_did, cid);
+    knot.service
+        .objects
+        .put(&blob_key, Bytes::from(png.clone()), PutOptions::default())
+        .await
+        .unwrap();
+
+    let app = router(Arc::clone(&knot));
+
+    // 1. In-process `oneshot` HEAD on `/xrpc/_health` and `sync.getBlob`.
+    let health_get = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/xrpc/_health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let health_len = axum::body::to_bytes(health_get.into_body(), 16 * 1024)
+        .await
+        .unwrap()
+        .len()
+        .to_string();
+
+    let health_head = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::HEAD)
+                .uri("/xrpc/_health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_head.status(), StatusCode::OK);
+    assert_eq!(
+        health_head
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+        Some(health_len.as_str())
+    );
+    assert!(
+        axum::body::to_bytes(health_head.into_body(), 16 * 1024)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let blob_uri = format!("/xrpc/com.atproto.sync.getBlob?did={repo_did}&cid={cid}");
+    let expected_etag = format!("\"{}\"", cid.digest().to_hex());
+    let blob_head = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::HEAD)
+                .uri(&blob_uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blob_head.status(), StatusCode::OK);
+    assert_eq!(
+        blob_head
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    assert_eq!(
+        blob_head
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+        Some(png.len().to_string().as_str())
+    );
+    assert_eq!(
+        blob_head
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok()),
+        Some(expected_etag.as_str())
+    );
+    assert_eq!(
+        blob_head
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+    assert!(
+        axum::body::to_bytes(blob_head.into_body(), 16 * 1024)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // 2. Real TCP (`axum::serve` + Hyper wire serialization) verifies HEAD
+    //    preserves `Content-Length` and headers over HTTP/1.1 with empty body.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let shutdown = CancellationToken::new();
+    let server_shutdown = shutdown.clone();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(server_shutdown.cancelled_owned())
+            .await;
+    });
+
+    let client = reqwest::Client::new();
+    let live_head = client
+        .head(format!("http://{addr}{blob_uri}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(live_head.status(), StatusCode::OK);
+    assert_eq!(
+        live_head
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+        Some(png.len().to_string().as_str())
+    );
+    assert_eq!(
+        live_head
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok()),
+        Some(expected_etag.as_str())
+    );
+    assert_eq!(
+        live_head
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+    assert_eq!(
+        live_head
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    assert!(live_head.bytes().await.unwrap().is_empty());
+
+    let live_head_range = client
+        .head(format!("http://{addr}{blob_uri}"))
+        .header(header::RANGE, "bytes=0-7")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(live_head_range.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        live_head_range
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+        Some("8")
+    );
+    assert_eq!(
+        live_head_range
+            .headers()
+            .get(header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("bytes 0-7/{}", png.len()).as_str())
+    );
+    assert!(live_head_range.bytes().await.unwrap().is_empty());
+
+    let live_head_refs = client
+        .head(format!(
+            "http://{addr}/xrpc/org.tangled.git.listRefs?repo={repo_did}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(live_head_refs.status(), StatusCode::OK);
+    assert_eq!(
+        live_head_refs
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("public, max-age=15, stale-while-revalidate=60")
+    );
+    let refs_etag = live_head_refs
+        .headers()
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_owned();
+    let refs_len: usize = live_head_refs
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(refs_len > 0);
+    assert!(live_head_refs.bytes().await.unwrap().is_empty());
+
+    // Conditional HEAD with matching If-None-Match -> 304 Not Modified.
+    let live_head_304 = client
+        .head(format!(
+            "http://{addr}/xrpc/org.tangled.git.listRefs?repo={repo_did}"
+        ))
+        .header(header::IF_NONE_MATCH, &refs_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(live_head_304.status(), StatusCode::NOT_MODIFIED);
+    assert!(live_head_304.bytes().await.unwrap().is_empty());
+
+    shutdown.cancel();
+    server_task.await.unwrap();
 }

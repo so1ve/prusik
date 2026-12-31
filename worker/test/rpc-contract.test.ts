@@ -32,6 +32,7 @@ import {
   resolveMaxResponseBytes,
 } from "../src/lib/ssrf.js";
 import { createHostBridge } from "../src/runtime/bridge.js";
+import type { RpcEnvelope } from "../src/lib/errors.js";
 import {
   TEST_BASE,
   createRepo,
@@ -1241,6 +1242,195 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
     );
     expect("ok" in tipPage2 && tipPage2.ok.commits.map((c) => c.oid)).toEqual([cBranchB, cRoot]);
     expect("ok" in tipPage2 && tipPage2.ok.next_cursor).toBeNull();
+
+    // 3. countReachableCommits counts unique reachable commits across diamond merge DAG & handles missing tip / missing repo
+    expect(
+      parseEnvelope<number>(
+        await stub.rpc("countReachableCommits", JSON.stringify({ tip: cMerge })),
+      ),
+    ).toEqual({ ok: 4 });
+    expect(
+      parseEnvelope<number>(
+        await stub.rpc("countReachableCommits", JSON.stringify({ tip: cBranchA })),
+      ),
+    ).toEqual({ ok: 2 });
+    expect(
+      parseEnvelope<number>(
+        await stub.rpc("countReachableCommits", JSON.stringify({ tip: cUnrelated })),
+      ),
+    ).toEqual({ ok: 1 });
+    expect(
+      parseEnvelope<number>(
+        await stub.rpc("countReachableCommits", JSON.stringify({ tip: "ff".repeat(32) })),
+      ),
+    ).toEqual({ ok: 0 });
+    const missingRepoStub = env.REPO_DO.getByName("did:plc:missingcountrepo000001");
+    expect(
+      parseEnvelope<number>(
+        await missingRepoStub.rpc("countReachableCommits", JSON.stringify({ tip: cMerge })),
+      ),
+    ).toMatchObject({ err: { code: "not_found" } });
+  });
+
+  it("counts >256 reachable commits in batched SQLite traversal and paginates deep merge DAG via batched queryCommits(tip)", async () => {
+    const repoDid = "did:plc:deepdagcommits00000000001";
+    const stub = env.REPO_DO.getByName(repoDid);
+    expect(parseEnvelope(await stub.rpc("createRepo", JSON.stringify(contractRepo(repoDid))))).toEqual(
+      { ok: null },
+    );
+
+    const treeOid = "02".repeat(32);
+    const oidFor = (prefix: number, n: number) =>
+      `${prefix.toString(16).padStart(2, "0")}${n.toString(16).padStart(62, "0")}`;
+
+    // Build a 310-commit DAG with 100 chained diamond merges (root + 100*(left, right, merge) + 9 tail)
+    // plus 5 unreachable commits so both >256 batching and exact (committer_time DESC, arrival ASC) ordering are exercised.
+    const rootOid = oidFor(0x01, 0);
+    const commits: {
+      oid: string;
+      tree_oid: string;
+      parents: string[];
+      author_time: number;
+      committer_time: number;
+      author_line: string;
+      summary: string;
+    }[] = [
+      {
+        oid: rootOid,
+        tree_oid: treeOid,
+        parents: [],
+        author_time: 100,
+        committer_time: 100,
+        author_line: "A <a@test>",
+        summary: "root",
+      },
+    ];
+
+    const expectedOrder: string[] = [];
+    let prev = rootOid;
+    let time = 100;
+    for (let i = 1; i <= 100; i++) {
+      time += 10;
+      const left = oidFor(0x02, i);
+      const right = oidFor(0x03, i);
+      const merge = oidFor(0x04, i);
+      // Give left and right the SAME committer_time so arrival order (merge lists [left, right]) breaks ties!
+      commits.push(
+        {
+          oid: left,
+          tree_oid: treeOid,
+          parents: [prev],
+          author_time: time,
+          committer_time: time,
+          author_line: "A <a@test>",
+          summary: `left-${i}`,
+        },
+        {
+          oid: right,
+          tree_oid: treeOid,
+          parents: [prev],
+          author_time: time,
+          committer_time: time,
+          author_line: "A <a@test>",
+          summary: `right-${i}`,
+        },
+        {
+          oid: merge,
+          tree_oid: treeOid,
+          parents: [left, right],
+          author_time: time + 5,
+          committer_time: time + 5,
+          author_line: "A <a@test>",
+          summary: `merge-${i}`,
+        },
+      );
+      expectedOrder.unshift(merge, left, right);
+      prev = merge;
+    }
+    for (let i = 1; i <= 9; i++) {
+      time += 10;
+      const linear = oidFor(0x05, i);
+      commits.push({
+        oid: linear,
+        tree_oid: treeOid,
+        parents: [prev],
+        author_time: time,
+        committer_time: time,
+        author_line: "A <a@test>",
+        summary: `tail-${i}`,
+      });
+      expectedOrder.unshift(linear);
+      prev = linear;
+    }
+    expectedOrder.push(rootOid);
+    const tipOid = prev;
+    expect(expectedOrder).toHaveLength(310);
+
+    // Add 5 unreachable commits on a separate history
+    for (let i = 1; i <= 5; i++) {
+      commits.push({
+        oid: oidFor(0x09, i),
+        tree_oid: treeOid,
+        parents: i === 1 ? [] : [oidFor(0x09, i - 1)],
+        author_time: 999_999 + i,
+        committer_time: 999_999 + i,
+        author_line: "B <b@test>",
+        summary: `orphan-${i}`,
+      });
+    }
+
+    expect(
+      await rpcCommitPush(stub, {
+        ref_updates: [{ name: "refs/heads/main", transition: { kind: "create", new: tipOid } }],
+        pack: {
+          meta: {
+            pack_id: "pack-deep-dag",
+            level: 0,
+            byte_size: 4096,
+            object_count: commits.length,
+            state: "Active",
+            created_at_secs: 1_700_000_000,
+          },
+          index: {
+            kind: "inline",
+            objects: [],
+            commits,
+          },
+        },
+      }),
+    ).toEqual({ ok: null });
+
+    // countReachableCommits traverses >256 reachable commits accurately and ignores the 5 unreachable commits
+    expect(
+      parseEnvelope<number>(
+        await stub.rpc("countReachableCommits", JSON.stringify({ tip: tipOid })),
+      ),
+    ).toEqual({ ok: 310 });
+    expect(
+      parseEnvelope<number>(
+        await stub.rpc("countReachableCommits", JSON.stringify({ tip: oidFor(0x09, 5) })),
+      ),
+    ).toEqual({ ok: 5 });
+
+    // Paginate through all 310 commits in slices of 37 using queryCommits(tip)
+    const walked: string[] = [];
+    let cursor: string | null = null;
+    while (true) {
+      const raw = await stub.rpc("queryCommits", JSON.stringify({ tip: tipOid, cursor, limit: 37 }));
+      const page: RpcEnvelope<CommitGraphPageDto> = parseEnvelope<CommitGraphPageDto>(raw);
+      expect("ok" in page).toBe(true);
+      if (!("ok" in page)) {
+        break;
+      }
+      for (const c of page.ok.commits) {
+        walked.push(c.oid);
+      }
+      cursor = page.ok.next_cursor;
+      if (cursor === null) {
+        break;
+      }
+    }
+    expect(walked).toEqual(expectedOrder);
   });
 
   it("handles >100-param batches (150 OIDs / 150 CIDs via json_each), full-over-delta upsert, prefetchCommitGraph, and listRecordVersions tombstones/pagination", async () => {

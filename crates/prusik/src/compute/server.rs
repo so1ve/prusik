@@ -59,8 +59,8 @@ pub const HEADER_REPO_DID: &str = "x-prusik-repo-did";
 /// Header carrying the repository Git object format (`sha1` or `sha256`) on
 /// streaming binary compute endpoints (`receive-pack`, `upload-pack`).
 pub const HEADER_OBJECT_FORMAT: &str = "x-prusik-object-format";
-/// Required header carrying the shared object-store key of a JSON-encoded
-/// `RepoGitSnapshot` on streaming binary compute endpoints.
+/// Required header carrying the shared object-store key of a gzip-compressed
+/// NDJSON `RepoGitSnapshot` on streaming binary compute endpoints.
 pub const HEADER_SNAPSHOT_KEY: &str = "x-prusik-snapshot-key";
 /// Structured header carrying the violated byte limit on HTTP `413` responses.
 pub const HEADER_SIZE_LIMIT: &str = "x-prusik-size-limit";
@@ -478,7 +478,7 @@ async fn handle_receive_pack(
         Err(resp) => return resp,
     };
 
-    match execute_receive_pack(&ctx, repo_did, object_format, &snapshot_key, &decoded_body).await {
+    match execute_receive_pack(&ctx, repo_did, object_format, &snapshot_key, decoded_body).await {
         Ok(result) => json_ok_response(&result),
         Err(err) => wire_error_with_size_limit(&err, Some(ctx.pack_limits.max_pack_bytes)),
     }
@@ -634,13 +634,13 @@ mod tests {
     use prusik_git::{ingest_pack, pack_object_key, write_flush, write_str};
     use prusik_ports::{
         OffloadedCompactionResult, OffloadedReceivePackResult, PackMeta, PackState, PutOptions,
-        RemoteSyncSummary, RepoGitSnapshot,
+        RemoteSyncSummary, RepoGitSnapshot, encode_git_snapshot_ndjson_gz, staged_snapshot_key,
     };
     use prusik_testutil::git_fixtures::{
         build_receive_pack_body, compute_object_oid, make_commit, make_tree,
     };
     use prusik_testutil::write_pack_from_objects;
-    use prusik_types::{BranchName, ObjectFormat, ObjectKind, Oid, RefName, Visibility};
+    use prusik_types::{BranchName, ObjectFormat, ObjectKind, Oid, RefName, Tid, Visibility};
     use tower::ServiceExt;
 
     use super::*;
@@ -752,7 +752,7 @@ mod tests {
         let body = serde_json::to_vec(&CompactionRequest {
             repo_did: RepoDid::new("did:plc:oversizedreq1234567890").unwrap(),
             object_format: ObjectFormat::Sha1,
-            snapshot_key: "staging/snapshots/very-long-key-exceeding-64-bytes.json".into(),
+            snapshot_key: "staging/snapshots/very-long-key-exceeding-64-bytes.ndjson.gz".into(),
         })
         .unwrap();
         assert!(body.len() > 64);
@@ -821,18 +821,23 @@ mod tests {
 
         let objects = Arc::new(ObjectStoreAdapter::in_memory());
         let repo_did = RepoDid::new("did:plc:streamgzip01").unwrap();
-        let snapshot_key = format!("staging/snapshots/{repo_did}/empty.json");
+        let snapshot_key = staged_snapshot_key(
+            &repo_did,
+            &Tid::from_parts(1_700_000_000_000_001, 1).unwrap(),
+        );
+        let snapshot_bytes = encode_git_snapshot_ndjson_gz(&RepoGitSnapshot {
+            object_format: ObjectFormat::Sha1,
+            ..RepoGitSnapshot::default()
+        })
+        .unwrap();
         objects
             .put(
                 &snapshot_key,
-                Bytes::from(
-                    serde_json::to_vec(&RepoGitSnapshot {
-                        object_format: ObjectFormat::Sha1,
-                        ..RepoGitSnapshot::default()
-                    })
-                    .unwrap(),
-                ),
-                PutOptions::default(),
+                snapshot_bytes,
+                PutOptions {
+                    content_type: Some("application/gzip".into()),
+                    ..PutOptions::default()
+                },
             )
             .await
             .unwrap();
@@ -960,7 +965,7 @@ mod tests {
 
         let pack_id = "p1".to_owned();
         let ingested = ingest_pack(
-            &pack_bytes,
+            pack_bytes,
             &pack_id,
             fmt,
             PackLimits::native_default(),
@@ -997,12 +1002,18 @@ mod tests {
             objects: ingested.objects,
             commits: ingested.commits,
         };
-        let snapshot_key = format!("staging/snapshots/{src_did}/snap1.json");
+        let snapshot_key = staged_snapshot_key(
+            &src_did,
+            &Tid::from_parts(1_700_000_000_000_002, 1).unwrap(),
+        );
         objects
             .put(
                 &snapshot_key,
-                Bytes::from(serde_json::to_vec(&snapshot).unwrap()),
-                PutOptions::default(),
+                encode_git_snapshot_ndjson_gz(&snapshot).unwrap(),
+                PutOptions {
+                    content_type: Some("application/gzip".into()),
+                    ..PutOptions::default()
+                },
             )
             .await
             .unwrap();

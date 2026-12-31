@@ -58,6 +58,90 @@ interface TestRepoGitSnapshot {
   commits: CommitRowDto[];
 }
 
+function objectKindFromU8(kind: number): PackLocationDto["kind"] {
+  switch (kind) {
+    case 1:
+      return "commit";
+    case 2:
+      return "tree";
+    case 3:
+      return "blob";
+    case 4:
+      return "tag";
+    default:
+      throw new Error(`unexpected object kind u8: ${kind}`);
+  }
+}
+
+async function decodeStagedSnapshotGz(obj: R2ObjectBody): Promise<{
+  snapshot: TestRepoGitSnapshot;
+  rawLines: unknown[][];
+}> {
+  expect(obj.httpMetadata?.contentType).toBe("application/gzip");
+  const compressed = new Uint8Array(await obj.arrayBuffer());
+  expect(compressed.byteLength).toBeGreaterThanOrEqual(2);
+  expect(compressed[0]).toBe(0x1f);
+  expect(compressed[1]).toBe(0x8b);
+
+  const decompressedStream = new Response(compressed).body!.pipeThrough(
+    new DecompressionStream("gzip"),
+  );
+  const text = await new Response(decompressedStream).text();
+  expect(text.endsWith("\n")).toBe(true);
+
+  const lines = text.slice(0, -1).split("\n");
+  expect(lines.length).toBeGreaterThanOrEqual(1);
+  const rawLines = lines.map((line) => JSON.parse(line) as unknown[]);
+
+  const header = rawLines[0]!;
+  expect(header).toHaveLength(5);
+  expect(header[0]).toBe("h");
+
+  const objects: PackLocationDto[] = [];
+  const commits: CommitRowDto[] = [];
+  for (let i = 1; i < rawLines.length; i++) {
+    const row = rawLines[i]!;
+    if (row[0] === "o") {
+      expect(row).toHaveLength(8);
+      expect(typeof row[2]).toBe("number");
+      objects.push({
+        oid: row[1] as string,
+        kind: objectKindFromU8(row[2] as number),
+        pack_id: row[3] as string,
+        pack_offset: row[4] as number,
+        compressed_len: row[5] as number,
+        uncompressed_len: row[6] as number,
+        delta_base: row[7] as string | null,
+      });
+    } else if (row[0] === "c") {
+      expect(row).toHaveLength(8);
+      commits.push({
+        oid: row[1] as string,
+        tree_oid: row[2] as string,
+        parents: row[3] as string[],
+        author_time: row[4] as number,
+        committer_time: row[5] as number,
+        author_line: row[6] as string,
+        summary: row[7] as string,
+      });
+    } else {
+      throw new Error(`unexpected snapshot row tag: ${String(row[0])}`);
+    }
+  }
+
+  return {
+    snapshot: {
+      object_format: header[1] as "sha1" | "sha256",
+      default_branch: header[2] as string | null,
+      refs: header[3] as Record<string, string>,
+      packs: header[4] as PackMetaDto[],
+      objects,
+      commits,
+    },
+    rawLines,
+  };
+}
+
 interface SeededRepoFixture {
   repoDid: string;
   baseBlob: BuiltGitObject;
@@ -290,8 +374,8 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
       err: { code: "unsupported" },
     });
 
-    // stageGitSnapshot preserves Retiring packs and delta_base directly into R2
-    const directSnapKey = `staging/snapshots/${seeded.repoDid}/retiring-check.json`;
+    // stageGitSnapshot preserves Retiring packs and delta_base directly into R2 as gzipped compact NDJSON
+    const directSnapKey = `staging/snapshots/${seeded.repoDid}/retiring-check.ndjson.gz`;
     expect(
       parseEnvelope(
         await stub.rpc("stageGitSnapshot", JSON.stringify({ snapshot_key: directSnapKey })),
@@ -299,7 +383,14 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     ).toEqual({ ok: null });
     const directSnapObj = await env.OBJECTS.get(directSnapKey);
     expect(directSnapObj).not.toBeNull();
-    const directSnap = (await directSnapObj!.json()) as TestRepoGitSnapshot;
+    const { snapshot: directSnap, rawLines: directRawLines } = await decodeStagedSnapshotGz(
+      directSnapObj!,
+    );
+    expect(directRawLines[0]![0]).toBe("h");
+    expect(directRawLines.some((r) => r[0] === "o" && r[1] === deltaOid && r[2] === 3)).toBe(true);
+    expect(
+      directRawLines.some((r) => r[0] === "c" && r[1] === seeded.baseCommit.oidHex),
+    ).toBe(true);
     expect(directSnap.object_format).toBe("sha256");
     expect(directSnap.default_branch).toBe("main");
     expect(directSnap.refs["refs/heads/main"]).toBe(seeded.baseCommit.oidHex);
@@ -501,7 +592,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
               { status: 404 },
             );
           }
-          const snap = (await stagedSnap.json()) as TestRepoGitSnapshot;
+          const { snapshot: snap } = await decodeStagedSnapshotGz(stagedSnap);
           capturedCompactSnapshot = snap;
           const l1PackId = "l1-offload-1";
           const l1Key = `packs/${repoDid}/${l1PackId}.pack`;
@@ -568,7 +659,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     };
     expect(compactReqBody.repo_did).toBe(seeded.repoDid);
     expect(compactReqBody.snapshot_key).toMatch(
-      new RegExp(`^staging/snapshots/${seeded.repoDid}/.+\\.json$`),
+      new RegExp(`^staging/snapshots/${seeded.repoDid}/.+\\.ndjson\\.gz$`),
     );
     const stagedCompactSnap = capturedCompactSnapshot as TestRepoGitSnapshot | null;
     expect(stagedCompactSnap).not.toBeNull();
@@ -696,7 +787,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     expect(giantFail.status).toBe(502);
     expect(((await giantFail.json()) as { error: string }).error).toBe("UpstreamFailure");
     expect(capturedSnapshotKey).toMatch(
-      new RegExp(`^staging/snapshots/${seeded.repoDid}/.+\\.json$`),
+      new RegExp(`^staging/snapshots/${seeded.repoDid}/.+\\.ndjson\\.gz$`),
     );
     expect(await env.OBJECTS.head(capturedSnapshotKey!)).toBeNull();
   });
@@ -737,7 +828,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
           if (capturedSnapshotKey) {
             const snapObj = await env.OBJECTS.get(capturedSnapshotKey);
             if (snapObj) {
-              capturedSnapshotInReceivePack = (await snapObj.json()) as TestRepoGitSnapshot;
+              capturedSnapshotInReceivePack = (await decodeStagedSnapshotGz(snapObj)).snapshot;
             }
           }
 
@@ -1103,7 +1194,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
       source_repo_did: repoDid,
       dest_repo_did: "did:plc:m3localforkdst0000000001",
       object_format: "sha256",
-      snapshot_key: `staging/snapshots/${repoDid}/snap.json`,
+      snapshot_key: `staging/snapshots/${repoDid}/snap.ndjson.gz`,
     };
     expect(
       parseEnvelope(
@@ -1321,7 +1412,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     const streamPlan: StreamingReceivePackPlanDto = {
       repo_did: syncRepoDid,
       object_format: "sha256",
-      snapshot_key: `staging/snapshots/${syncRepoDid}/snap.json`,
+      snapshot_key: `staging/snapshots/${syncRepoDid}/snap.ndjson.gz`,
     };
     const streamResp = await dispatchStreamingReceivePack(containerEnv, streamPlan, null, null);
     expect(streamResp.status).toBe(200);
@@ -2431,8 +2522,8 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
       }),
     ).toEqual({ ok: null });
 
-    // Stage snapshot directly from RepoDO SQLite to R2
-    const snapshotKey = `staging/snapshots/${seeded.repoDid}/direct-2250.json`;
+    // Stage snapshot directly from RepoDO SQLite to R2 as gzipped compact NDJSON
+    const snapshotKey = `staging/snapshots/${seeded.repoDid}/direct-2250.ndjson.gz`;
     const stageRes = parseEnvelope<null>(
       await stub.rpc("stageGitSnapshot", JSON.stringify({ snapshot_key: snapshotKey })),
     );
@@ -2440,14 +2531,32 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
 
     const stagedObj = await env.OBJECTS.get(snapshotKey);
     expect(stagedObj).not.toBeNull();
-    expect(stagedObj!.httpMetadata?.contentType).toBe("application/json");
-    const stagedSnap = (await stagedObj!.json()) as TestRepoGitSnapshot;
+    const { snapshot: stagedSnap, rawLines } = await decodeStagedSnapshotGz(stagedObj!);
 
     const refsRpc = parseEnvelope<RefSnapshotDto>(await stub.rpc("listRefs", "{}"));
     const packsRpc = parseEnvelope<PackMetaDto[]>(await stub.rpc("listPacks", "{}"));
     const commitsRpc = parseEnvelope<CommitGraphPageDto>(
       await stub.rpc("queryCommits", JSON.stringify({ tip: null, cursor: null, limit: 100 })),
     );
+    // Exact NDJSON line layout: 1 header + 2,254 object rows + 26 commit rows
+    expect(rawLines).toHaveLength(1 + 2_254 + 26);
+    expect(rawLines[0]).toEqual([
+      "h",
+      "sha256",
+      "main",
+      "ok" in refsRpc ? refsRpc.ok.refs : null,
+      "ok" in packsRpc ? packsRpc.ok : null,
+    ]);
+    const rawObjectRows = rawLines.filter((r) => r[0] === "o");
+    const rawCommitRows = rawLines.filter((r) => r[0] === "c");
+    expect(rawObjectRows).toHaveLength(2_254);
+    expect(rawCommitRows).toHaveLength(26);
+    for (const objRow of rawObjectRows.slice(0, 10)) {
+      expect(objRow).toHaveLength(8);
+      expect(Number.isInteger(objRow[2])).toBe(true);
+      expect((objRow[2] as number) >= 1 && (objRow[2] as number) <= 4).toBe(true);
+    }
+
     expect(stagedSnap.object_format).toBe("sha256");
     expect(stagedSnap.default_branch).toBe("main");
     expect("ok" in refsRpc && stagedSnap.refs).toEqual("ok" in refsRpc ? refsRpc.ok.refs : null);
@@ -2463,16 +2572,21 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
       expect(sortByOid(stagedSnap.commits)).toEqual(sortByOid(commitsRpc.ok.commits));
     }
 
-    // Unit-test R2ChunkedWriter directly (single-put, multipart, exact-multiple, uploadPart abort, complete abort)
-    const makeMockBucket = (opts: {
-      failOnPart?: number;
-      failOnComplete?: boolean;
-    } = {}) => {
+    // Unit-test R2ChunkedWriter directly (single-put, bounded concurrent multipart with out-of-order completion, exact-multiple, uploadPart abort, complete abort)
+    const makeMockBucket = (
+      opts: {
+        failOnPart?: number;
+        failOnComplete?: boolean;
+        delayMsByPart?: (partNumber: number) => number;
+      } = {},
+    ) => {
       const puts: { key: string; bytes: Uint8Array; contentType?: string }[] = [];
       const multipartCalls: { key: string; contentType?: string }[] = [];
       const parts: { partNumber: number; bytes: Uint8Array }[] = [];
       let completedParts: R2UploadedPart[] | null = null;
       let abortCount = 0;
+      let activeUploads = 0;
+      let maxObservedConcurrency = 0;
 
       const bucket: R2ChunkedWriterBucket = {
         async put(key, value, putOpts) {
@@ -2482,7 +2596,14 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
               : typeof value === "string"
                 ? new TextEncoder().encode(value)
                 : new Uint8Array(0);
-          puts.push({ key, bytes, contentType: putOpts?.httpMetadata && "contentType" in putOpts.httpMetadata ? putOpts.httpMetadata.contentType : undefined });
+          puts.push({
+            key,
+            bytes,
+            contentType:
+              putOpts?.httpMetadata && "contentType" in putOpts.httpMetadata
+                ? putOpts.httpMetadata.contentType
+                : undefined,
+          });
           return null;
         },
         async createMultipartUpload(key, mpOpts) {
@@ -2495,15 +2616,29 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
           });
           return {
             async uploadPart(partNumber, value) {
-              if (opts.failOnPart === partNumber) {
-                throw new Error(`injected uploadPart failure on part ${partNumber}`);
+              activeUploads++;
+              if (activeUploads > maxObservedConcurrency) {
+                maxObservedConcurrency = activeUploads;
               }
-              const bytes =
-                value instanceof Uint8Array
-                  ? value.slice()
-                  : new Uint8Array(value as ArrayBuffer);
-              parts.push({ partNumber, bytes });
-              return { partNumber, etag: `etag-${partNumber}` };
+              try {
+                const delayMs = opts.delayMsByPart?.(partNumber) ?? 0;
+                if (delayMs > 0) {
+                  await new Promise((resolve) => setTimeout(resolve, delayMs));
+                } else {
+                  await Promise.resolve();
+                }
+                if (opts.failOnPart === partNumber) {
+                  throw new Error(`injected uploadPart failure on part ${partNumber}`);
+                }
+                const bytes =
+                  value instanceof Uint8Array
+                    ? value.slice()
+                    : new Uint8Array(value as ArrayBuffer);
+                parts.push({ partNumber, bytes });
+                return { partNumber, etag: `etag-${partNumber}` };
+              } finally {
+                activeUploads--;
+              }
             },
             async complete(uploadedParts) {
               if (opts.failOnComplete) {
@@ -2526,46 +2661,62 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
         parts,
         getCompletedParts: () => completedParts,
         getAbortCount: () => abortCount,
+        getMaxObservedConcurrency: () => maxObservedConcurrency,
+        getActiveUploads: () => activeUploads,
       };
     };
 
-    // (a) Single-put path (< partSizeBytes)
+    // (a) Single-put path (< partSizeBytes) with default application/gzip and writeBytes
     const smallMock = makeMockBucket();
-    const smallWriter = new R2ChunkedWriter(smallMock.bucket, "k/small.json", 32);
-    await smallWriter.write('{"a":1,');
-    await smallWriter.write('"b":2}');
+    const smallWriter = new R2ChunkedWriter(smallMock.bucket, "k/small.ndjson.gz", 32);
+    await smallWriter.writeBytes(new Uint8Array([0x1f, 0x8b, 0x08]));
+    await smallWriter.write("tail");
     await smallWriter.finish();
     expect(smallMock.puts).toHaveLength(1);
     expect(smallMock.multipartCalls).toHaveLength(0);
-    expect(smallMock.puts[0]?.contentType).toBe("application/json");
-    expect(new TextDecoder().decode(smallMock.puts[0]!.bytes)).toBe('{"a":1,"b":2}');
+    expect(smallMock.puts[0]?.contentType).toBe("application/gzip");
+    expect(smallMock.puts[0]?.bytes).toEqual(
+      new Uint8Array([0x1f, 0x8b, 0x08, 0x74, 0x61, 0x69, 0x6c]),
+    );
 
-    // (b) Multipart path with multi-byte UTF-8 and multi-part single write
-    const mpMock = makeMockBucket();
-    const mpWriter = new R2ChunkedWriter(mpMock.bucket, "k/mp.json", 16);
-    const mpInput = ['{"emoji":"🦀",', '"long":"0123456789abcdef0123456789abcdef",', '"end":true}'];
-    for (const chunk of mpInput) {
-      await mpWriter.write(chunk);
+    // (b) Bounded concurrent multipart path (maxConcurrency=4) with out-of-order completion sorted before complete()
+    const mpMock = makeMockBucket({
+      // Reverse delays so later parts finish before earlier parts
+      delayMsByPart: (n) => ((5 - (n % 4)) % 4 + 1) * 5,
+    });
+    const mpWriter = new R2ChunkedWriter(mpMock.bucket, "k/mp.ndjson.gz", 16, "application/gzip", 4);
+    const mpPayload = new Uint8Array(16 * 7 + 9);
+    for (let i = 0; i < mpPayload.byteLength; i++) {
+      mpPayload[i] = (i * 31) & 0xff;
+    }
+    // Feed in uneven chunks to exercise cross-boundary slicing
+    for (let off = 0; off < mpPayload.byteLength; off += 23) {
+      await mpWriter.writeBytes(mpPayload.subarray(off, Math.min(off + 23, mpPayload.byteLength)));
     }
     await mpWriter.finish();
     expect(mpMock.puts).toHaveLength(0);
-    expect(mpMock.multipartCalls).toEqual([{ key: "k/mp.json", contentType: "application/json" }]);
-    expect(mpMock.parts.length).toBeGreaterThanOrEqual(4);
-    for (let i = 0; i < mpMock.parts.length - 1; i++) {
-      expect(mpMock.parts[i]!.bytes.byteLength).toBe(16);
-      expect(mpMock.parts[i]!.partNumber).toBe(i + 1);
-    }
-    expect(mpMock.parts.at(-1)!.bytes.byteLength).toBeGreaterThan(0);
-    expect(mpMock.parts.at(-1)!.bytes.byteLength).toBeLessThan(16);
-    expect(mpMock.getCompletedParts()).toHaveLength(mpMock.parts.length);
-    expect(mpMock.getAbortCount()).toBe(0);
-    expect(new TextDecoder().decode(concatBytes(...mpMock.parts.map((p) => p.bytes)))).toBe(
-      mpInput.join(""),
+    expect(mpMock.multipartCalls).toEqual([
+      { key: "k/mp.ndjson.gz", contentType: "application/gzip" },
+    ]);
+    expect(mpMock.parts).toHaveLength(8);
+    expect(mpMock.getMaxObservedConcurrency()).toBe(4);
+    expect(mpMock.getActiveUploads()).toBe(0);
+    const completed = mpMock.getCompletedParts()!;
+    expect(completed).toEqual(
+      Array.from({ length: 8 }, (_, idx) => ({
+        partNumber: idx + 1,
+        etag: `etag-${idx + 1}`,
+      })),
     );
+    expect(mpMock.getAbortCount()).toBe(0);
+    const sortedUploadedBytes = [...mpMock.parts]
+      .sort((a, b) => a.partNumber - b.partNumber)
+      .map((p) => p.bytes);
+    expect(concatBytes(...sortedUploadedBytes)).toEqual(mpPayload);
 
     // (c) Exact multiple of partSizeBytes uploads no trailing empty part
     const exactMock = makeMockBucket();
-    const exactWriter = new R2ChunkedWriter(exactMock.bucket, "k/exact.json", 16);
+    const exactWriter = new R2ChunkedWriter(exactMock.bucket, "k/exact.ndjson.gz", 16);
     await exactWriter.write("0123456789abcdef");
     await exactWriter.write("fedcba9876543210");
     await exactWriter.finish();
@@ -2573,17 +2724,45 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     expect(exactMock.parts.map((p) => p.bytes.byteLength)).toEqual([16, 16]);
     expect(exactMock.getCompletedParts()).toHaveLength(2);
 
-    // (d) Error during uploadPart aborts multipart upload cleanly
-    const failPartMock = makeMockBucket({ failOnPart: 2 });
-    const failPartWriter = new R2ChunkedWriter(failPartMock.bucket, "k/fail-part.json", 16);
-    await expect(failPartWriter.write("a".repeat(40))).rejects.toThrow(
+    // (d) Error during concurrent uploadPart (backpressure during writeBytes) drains in-flight and aborts once
+    const failBackpressureMock = makeMockBucket({
+      failOnPart: 2,
+      delayMsByPart: (n) => (n === 2 ? 2 : 10),
+    });
+    const failBackpressureWriter = new R2ChunkedWriter(
+      failBackpressureMock.bucket,
+      "k/fail-backpressure.ndjson.gz",
+      16,
+      "application/gzip",
+      4,
+    );
+    await expect(failBackpressureWriter.write("a".repeat(16 * 6))).rejects.toThrow(
       "injected uploadPart failure on part 2",
     );
-    expect(failPartMock.getAbortCount()).toBe(1);
+    expect(failBackpressureMock.getActiveUploads()).toBe(0);
+    expect(failBackpressureMock.getAbortCount()).toBe(1);
 
-    // (e) Error during complete aborts multipart upload cleanly
+    // (e) Error during in-flight uploadPart surfaced at finish() drains in-flight and aborts once
+    const failPartFinishMock = makeMockBucket({ failOnPart: 2 });
+    const failPartFinishWriter = new R2ChunkedWriter(
+      failPartFinishMock.bucket,
+      "k/fail-part-finish.ndjson.gz",
+      16,
+    );
+    await failPartFinishWriter.write("a".repeat(40));
+    await expect(failPartFinishWriter.finish()).rejects.toThrow(
+      "injected uploadPart failure on part 2",
+    );
+    expect(failPartFinishMock.getActiveUploads()).toBe(0);
+    expect(failPartFinishMock.getAbortCount()).toBe(1);
+
+    // (f) Error during complete aborts multipart upload cleanly
     const failCompleteMock = makeMockBucket({ failOnComplete: true });
-    const failCompleteWriter = new R2ChunkedWriter(failCompleteMock.bucket, "k/fail-complete.json", 16);
+    const failCompleteWriter = new R2ChunkedWriter(
+      failCompleteMock.bucket,
+      "k/fail-complete.ndjson.gz",
+      16,
+    );
     await failCompleteWriter.write("b".repeat(20));
     await expect(failCompleteWriter.finish()).rejects.toThrow("injected complete failure");
     expect(failCompleteMock.getAbortCount()).toBe(1);
