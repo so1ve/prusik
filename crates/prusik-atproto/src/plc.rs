@@ -20,6 +20,8 @@ pub const KNOT_HOME_SERVICE: &str = "tangled_knot";
 pub const KNOT_HOME_TYPE: &str = "TangledKnot";
 pub const TANGLED_INDEXER_SERVICE: &str = "tangled_indexer";
 pub const TANGLED_INDEXER_TYPE: &str = "TangledIndexer";
+pub const TANGLED_SPINDLE_SERVICE: &str = "tangled_spindle";
+pub const TANGLED_SPINDLE_TYPE: &str = "TangledSpindle";
 pub const ATPROTO_PDS_SERVICE: &str = "atproto_pds";
 pub const PDS_SERVICE_TYPE: &str = "AtprotoPersonalDataServer";
 

@@ -22,8 +22,9 @@ pub use keys::{
 };
 pub use plc::{
     ATPROTO_METHOD, ATPROTO_PDS_SERVICE, DEFAULT_PLC_DIRECTORY, KNOT_HOME_SERVICE, KNOT_HOME_TYPE,
-    PDS_SERVICE_TYPE, PreparedRepoDid, TANGLED_INDEXER_SERVICE, TANGLED_INDEXER_TYPE, did_document,
-    prepare_repo_did, submit_plc_operation,
+    PDS_SERVICE_TYPE, PreparedRepoDid, TANGLED_INDEXER_SERVICE, TANGLED_INDEXER_TYPE,
+    TANGLED_SPINDLE_SERVICE, TANGLED_SPINDLE_TYPE, did_document, prepare_repo_did,
+    submit_plc_operation,
 };
 use prusik_ports::PortError;
 use prusik_types::{AccountDid, Handle, ParseError, RepoDid, WireError};

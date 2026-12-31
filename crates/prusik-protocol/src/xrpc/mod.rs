@@ -32,14 +32,14 @@ pub use endpoints::{
     GitGetBranch, GitGetDiff, GitGetEntry, GitGetTag, GitGetTree, GitListBranches, GitListCommits,
     GitListLanguages, GitListRefs, GitListTags, HandoverRepo, INBOUND_ENDPOINTS,
     KNOT_BLOCK_COLLECTION, KNOT_MEMBER_COLLECTION, ListRecordVersions, ListRecords, ListRepoOps,
-    ListSpaces, MintLink, MintToken, NotifyLeaseChanged, NotifySpaceDeleted, NotifyWrite,
-    PutRecord, REPO_DECLARATION_COLLECTION, ReMintShadow, ReceivePackProbe, RedeemInviteCode,
-    RefreshLease, RegisterNotify, RepairHandover, RequestCrawl, ReserveKey, ResolveHandle,
-    SeedRepo, SetDefaultBranch, SubmitPatch, SyncGetBlob, SyncGetBlocks, SyncGetLatestCommit,
-    SyncGetRecord, SyncGetRepo, SyncGetRepoStatus, SyncListBlobs, SyncListRepos, UploadBlob,
-    UploadPackProbe, default_indexer_read_lxms, is_default_indexer_read, is_git_linkable,
-    is_indexer_read, is_large_body_xrpc, is_spindle_read, is_xrpc_linkable, lookup_endpoint,
-    lookup_inbound,
+    ListSpaces, MintLink, MintToken, NotifyEvent, NotifyLeaseChanged, NotifySpaceDeleted,
+    NotifyWrite, PutRecord, REPO_DECLARATION_COLLECTION, ReMintShadow, ReceivePackProbe,
+    RedeemInviteCode, RefreshLease, RegisterNotify, RepairHandover, RequestCrawl, ReserveKey,
+    ResolveHandle, SeedRepo, SetDefaultBranch, SubmitPatch, SyncGetBlob, SyncGetBlocks,
+    SyncGetLatestCommit, SyncGetRecord, SyncGetRepo, SyncGetRepoStatus, SyncListBlobs,
+    SyncListRepos, UploadBlob, UploadPackProbe, default_indexer_read_lxms, is_default_indexer_read,
+    is_git_linkable, is_indexer_read, is_large_body_xrpc, is_spindle_read, is_xrpc_linkable,
+    lookup_endpoint, lookup_inbound,
 };
 pub use prusik_macros::XrpcQuery;
 use prusik_types::WireError;

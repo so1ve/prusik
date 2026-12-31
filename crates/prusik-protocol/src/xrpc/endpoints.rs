@@ -1,4 +1,4 @@
-//! Single source of truth for all 56 inbound and 5 outbound-only Tangled 1.0 &
+//! Single source of truth for all 56 inbound and 6 outbound-only Tangled 1.0 &
 //! ATProto XRPC endpoints.
 
 use bytes::Bytes;
@@ -262,9 +262,10 @@ define_outbound! {
     NotifyWrite => Post "org.tangled.space.notifyWrite",
     NotifyLeaseChanged => Post "org.tangled.knot.notifyLeaseChanged",
     NotifySpaceDeleted => Post "org.tangled.space.notifySpaceDeleted",
+    NotifyEvent => Post "org.tangled.event.notifyEvent",
 }
 
-// ── Typed outbound XrpcQuery / XrpcProcedure bindings (10 endpoints) ─────────
+// ── Typed outbound XrpcQuery / XrpcProcedure bindings (11 endpoints) ─────────
 
 impl XrpcQuery for DescribeKnot {
     type Params = ();
@@ -314,6 +315,11 @@ impl XrpcProcedure for AckHandover {
 impl XrpcProcedure for ConfirmNotify {
     type Input = types::ConfirmNotifyInput;
     type Output = types::ConfirmNotifyOut;
+}
+
+impl XrpcProcedure for NotifyEvent {
+    type Input = types::NotifyEventInput;
+    type Output = types::NotifyEventOutput;
 }
 
 // ── Derived registry lookups & flag predicates ───────────────────────────────
@@ -447,7 +453,9 @@ mod tests {
             NotifyWrite::NSID,
             NotifyLeaseChanged::NSID,
             NotifySpaceDeleted::NSID,
+            NotifyEvent::NSID,
         ];
+        assert_eq!(NotifyEvent::METHOD, XrpcMethod::Post);
         let mut seen = BTreeSet::new();
         for nsid in outbound {
             assert!(Nsid::new(nsid).is_ok(), "invalid outbound NSID: {nsid}");

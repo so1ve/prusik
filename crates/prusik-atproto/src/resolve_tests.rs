@@ -418,6 +418,10 @@ fn parse_did_document_allows_service_dids_without_pds_and_extracts_indexer_endpo
     assert_eq!(spindle_id.pds, None);
     assert!(matches!(spindle_id.pds(), Err(AtprotoError::MissingPds)));
     assert_eq!(spindle_id.indexer_endpoint, None);
+    assert_eq!(
+        spindle_id.spindle_endpoint.as_ref().map(Url::as_str),
+        Some("https://spindle.tangled.network/")
+    );
 
     let k256_signer = K256Signer::from_slice(&[9u8; 32]).unwrap();
     let mirror_did = AccountDid::new("did:web:mirror.tangled.network").unwrap();
@@ -445,6 +449,7 @@ fn parse_did_document_allows_service_dids_without_pds_and_extracts_indexer_endpo
         mirror_id.indexer_endpoint.as_ref().map(Url::as_str),
         Some("https://mirror.tangled.network/")
     );
+    assert_eq!(mirror_id.spindle_endpoint, None);
 
     // Present but malformed #atproto_pds still fails with BadEndpoint.
     let bad_pds_doc = serde_json::to_vec(&json!({
@@ -466,4 +471,154 @@ fn parse_did_document_allows_service_dids_without_pds_and_extracts_indexer_endpo
         parse_did_document(&mirror_did, &bad_pds_doc),
         Err(AtprotoError::BadEndpoint(_))
     ));
+}
+
+#[test]
+fn parse_did_document_extracts_spindle_endpoint() {
+    assert_eq!(crate::TANGLED_SPINDLE_SERVICE, "tangled_spindle");
+    assert_eq!(crate::TANGLED_SPINDLE_TYPE, "TangledSpindle");
+
+    let signer = K256Signer::from_slice(&[11u8; 32]).unwrap();
+    let did = AccountDid::new("did:web:spindle.example.com").unwrap();
+    let build_doc = |services: serde_json::Value| {
+        serde_json::to_vec(&json!({
+            "id": did.as_str(),
+            "verificationMethod": [{
+                "id": format!("{}#atproto", did.as_str()),
+                "type": "Multikey",
+                "controller": did.as_str(),
+                "publicKeyMultibase": signer.multikey(),
+            }],
+            "service": services,
+        }))
+        .unwrap()
+    };
+
+    // 1. Exact TangledSpindle type with fragment ID.
+    let exact = parse_did_document(
+        &did,
+        &build_doc(json!([{
+            "id": "#tangled_spindle",
+            "type": "TangledSpindle",
+            "serviceEndpoint": "https://spindle.example.com",
+        }])),
+    )
+    .unwrap();
+    assert_eq!(
+        exact.spindle_endpoint.as_ref().map(Url::as_str),
+        Some("https://spindle.example.com/")
+    );
+
+    // 2. Full <did>#tangled_spindle ID.
+    let full_id = parse_did_document(
+        &did,
+        &build_doc(json!([{
+            "id": "did:web:spindle.example.com#tangled_spindle",
+            "type": "TangledSpindle",
+            "serviceEndpoint": "https://full.spindle.example.com/api",
+        }])),
+    )
+    .unwrap();
+    assert_eq!(
+        full_id.spindle_endpoint.as_ref().map(Url::as_str),
+        Some("https://full.spindle.example.com/api")
+    );
+
+    // 3. Fallback to any #tangled_spindle entry with a valid HTTP(S) URL.
+    let fallback_type = parse_did_document(
+        &did,
+        &build_doc(json!([{
+            "id": "#tangled_spindle",
+            "type": "CustomSpindleService",
+            "serviceEndpoint": "http://127.0.0.1:6555",
+        }])),
+    )
+    .unwrap();
+    assert_eq!(
+        fallback_type.spindle_endpoint.as_ref().map(Url::as_str),
+        Some("http://127.0.0.1:6555/")
+    );
+
+    // 4. Prefers exact TangledSpindle type over earlier fallback-type entry.
+    let preferred = parse_did_document(
+        &did,
+        &build_doc(json!([
+            {
+                "id": "#tangled_spindle",
+                "type": "CustomSpindleService",
+                "serviceEndpoint": "https://fallback.example.com",
+            },
+            {
+                "id": "did:web:spindle.example.com#tangled_spindle",
+                "type": "TangledSpindle",
+                "serviceEndpoint": "https://preferred.example.com",
+            }
+        ])),
+    )
+    .unwrap();
+    assert_eq!(
+        preferred.spindle_endpoint.as_ref().map(Url::as_str),
+        Some("https://preferred.example.com/")
+    );
+
+    // 5. Invalid URLs and non-string endpoints are ignored without erroring;
+    //    falls back to another valid #tangled_spindle entry if present.
+    let invalid_urls = parse_did_document(
+        &did,
+        &build_doc(json!([
+            {
+                "id": "#tangled_spindle",
+                "type": "TangledSpindle",
+                "serviceEndpoint": "ftp://spindle.example.com",
+            },
+            {
+                "id": "#tangled_spindle",
+                "type": "CustomSpindle",
+                "serviceEndpoint": "not-a-valid-url",
+            },
+            {
+                "id": "#tangled_spindle",
+                "type": "CustomSpindle",
+                "serviceEndpoint": { "uri": "https://object.example.com" },
+            }
+        ])),
+    )
+    .unwrap();
+    assert_eq!(invalid_urls.spindle_endpoint, None);
+
+    let invalid_preferred_falls_back = parse_did_document(
+        &did,
+        &build_doc(json!([
+            {
+                "id": "#tangled_spindle",
+                "type": "TangledSpindle",
+                "serviceEndpoint": "ftp://invalid.example.com",
+            },
+            {
+                "id": "#tangled_spindle",
+                "type": "CustomSpindle",
+                "serviceEndpoint": "https://valid-fallback.example.com",
+            }
+        ])),
+    )
+    .unwrap();
+    assert_eq!(
+        invalid_preferred_falls_back
+            .spindle_endpoint
+            .as_ref()
+            .map(Url::as_str),
+        Some("https://valid-fallback.example.com/")
+    );
+
+    // 6. Missing #tangled_spindle service (or wrong fragment ID) -> None.
+    let missing = parse_did_document(
+        &did,
+        &build_doc(json!([{
+            "id": "#tangled_other",
+            "type": "TangledSpindle",
+            "serviceEndpoint": "https://wrong-id.example.com",
+        }])),
+    )
+    .unwrap();
+    assert_eq!(missing.spindle_endpoint, None);
 }

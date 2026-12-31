@@ -128,7 +128,6 @@ pub enum Capability {
     Tangled1_0,
     KnotAcl,
     RepoDidInput,
-    KnotKeepCommit,
     AtprotoFirehose,
     KnotRepoTokenMint,
     KnotLink,
@@ -145,7 +144,6 @@ impl Capability {
             Self::Tangled1_0 => "tangled1.0",
             Self::KnotAcl => "knot-acl",
             Self::RepoDidInput => "repo-did-input",
-            Self::KnotKeepCommit => "knot-keepcommit",
             Self::AtprotoFirehose => "atproto-firehose",
             Self::KnotRepoTokenMint => "knot-repo-token-mint",
             Self::KnotLink => "knot-link",
@@ -162,7 +160,6 @@ impl Capability {
             "tangled1.0" => Some(Self::Tangled1_0),
             "knot-acl" => Some(Self::KnotAcl),
             "repo-did-input" => Some(Self::RepoDidInput),
-            "knot-keepcommit" => Some(Self::KnotKeepCommit),
             "atproto-firehose" => Some(Self::AtprotoFirehose),
             "knot-repo-token-mint" => Some(Self::KnotRepoTokenMint),
             "knot-link" => Some(Self::KnotLink),
@@ -182,7 +179,6 @@ impl Capability {
             Self::Tangled1_0,
             Self::KnotAcl,
             Self::RepoDidInput,
-            Self::KnotKeepCommit,
             Self::AtprotoFirehose,
             Self::KnotRepoTokenMint,
             Self::KnotLink,
@@ -190,7 +186,6 @@ impl Capability {
             Self::Tfm,
             Self::KnotPrivateRepos,
             Self::KnotRepoWriteTokens,
-            Self::KnotFoster,
         ]
     }
 }
@@ -406,5 +401,60 @@ mod tests {
             assert!(removed.parse::<HandoverPhase>().is_err());
             assert!(serde_json::from_str::<HandoverPhase>(&format!("\"{removed}\"")).is_err());
         }
+    }
+
+    #[test]
+    fn capability_defaults_and_tokens_align_with_tangled_1_0() {
+        let defaults = Capability::knot_defaults();
+        let tokens: Vec<&str> = defaults.iter().map(|cap| cap.token()).collect();
+        assert_eq!(
+            tokens,
+            vec![
+                "tangled1.0",
+                "knot-acl",
+                "repo-did-input",
+                "atproto-firehose",
+                "knot-repo-token-mint",
+                "knot-link",
+                "knot-social-writes",
+                "tfm",
+                "knot-private-repos",
+                "knot-repo-write-tokens",
+            ]
+        );
+        assert!(!tokens.contains(&"knot-keepcommit"));
+        assert!(!tokens.contains(&"knot-foster"));
+
+        for cap in defaults {
+            let token = cap.token();
+            assert_eq!(Capability::from_token(token), Some(cap));
+            assert_eq!(token.parse::<Capability>().unwrap(), cap);
+            assert_eq!(cap.to_string(), token);
+            let encoded = serde_json::to_string(&cap).unwrap();
+            assert_eq!(encoded, format!("\"{token}\""));
+            assert_eq!(serde_json::from_str::<Capability>(&encoded).unwrap(), cap);
+        }
+
+        assert_eq!(Capability::from_token("knot-keepcommit"), None);
+        assert!("knot-keepcommit".parse::<Capability>().is_err());
+        assert!(serde_json::from_str::<Capability>("\"knot-keepcommit\"").is_err());
+
+        assert_eq!(
+            Capability::from_token("knot-foster"),
+            Some(Capability::KnotFoster)
+        );
+        assert_eq!(Capability::KnotFoster.token(), "knot-foster");
+        assert_eq!(
+            "knot-foster".parse::<Capability>().unwrap(),
+            Capability::KnotFoster
+        );
+        assert_eq!(
+            serde_json::to_string(&Capability::KnotFoster).unwrap(),
+            "\"knot-foster\""
+        );
+        assert_eq!(
+            serde_json::from_str::<Capability>("\"knot-foster\"").unwrap(),
+            Capability::KnotFoster
+        );
     }
 }

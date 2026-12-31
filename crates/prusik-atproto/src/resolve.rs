@@ -12,7 +12,7 @@ use crate::AtprotoError;
 use crate::keys::{KeyCodec, KeyError, PublicKey, decode_multikey};
 use crate::plc::{
     ATPROTO_METHOD, ATPROTO_PDS_SERVICE, KNOT_HOME_SERVICE, KNOT_HOME_TYPE, PDS_SERVICE_TYPE,
-    TANGLED_INDEXER_SERVICE, TANGLED_INDEXER_TYPE,
+    TANGLED_INDEXER_SERVICE, TANGLED_INDEXER_TYPE, TANGLED_SPINDLE_SERVICE, TANGLED_SPINDLE_TYPE,
 };
 
 /// Cloudflare DNS-over-HTTPS JSON endpoint used for `_atproto.<handle>` TXT
@@ -42,6 +42,7 @@ pub struct ResolvedIdentity {
     pub pds: Option<Url>,
     pub knot_endpoint: Option<Url>,
     pub indexer_endpoint: Option<Url>,
+    pub spindle_endpoint: Option<Url>,
 }
 
 impl ResolvedIdentity {
@@ -173,6 +174,19 @@ pub fn parse_did_document(
         .and_then(|s| s.service_endpoint.as_ref()?.as_str())
         .and_then(|s| parse_http_url(s).ok());
 
+    let spindle_fragment = format!("#{TANGLED_SPINDLE_SERVICE}");
+    let spindle_endpoint = doc
+        .service
+        .iter()
+        .filter(|s| s.id.ends_with(&spindle_fragment) && s.kind == TANGLED_SPINDLE_TYPE)
+        .find_map(extract_http_service_endpoint)
+        .or_else(|| {
+            doc.service
+                .iter()
+                .filter(|s| s.id.ends_with(&spindle_fragment))
+                .find_map(extract_http_service_endpoint)
+        });
+
     let handles = doc
         .also_known_as
         .iter()
@@ -190,7 +204,16 @@ pub fn parse_did_document(
         pds,
         knot_endpoint,
         indexer_endpoint,
+        spindle_endpoint,
     })
+}
+
+fn extract_http_service_endpoint(service: &ServiceWire) -> Option<Url> {
+    service
+        .service_endpoint
+        .as_ref()?
+        .as_str()
+        .and_then(|raw| parse_http_url(raw).ok())
 }
 
 fn extract_method_key(vm: &VerificationMethodWire) -> Result<PublicKey, AtprotoError> {

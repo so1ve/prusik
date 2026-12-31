@@ -297,6 +297,50 @@ pub struct NotifySpaceDeletedInput {
     pub version: u64,
 }
 
+/// Push event payload inside `org.tangled.event.notifyEvent`
+/// (`org.tangled.event.push`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushEventPayload {
+    #[serde(rename = "$type")]
+    pub kind: String,
+    pub repo: RepoDid,
+    #[serde(rename = "ref")]
+    pub ref_name: String,
+    pub old_sha: String,
+    pub new_sha: String,
+    pub actor: AccountDid,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub push_options: Vec<String>,
+}
+
+impl PushEventPayload {
+    pub const TYPE: &'static str = "org.tangled.event.push";
+}
+
+/// Request payload for `org.tangled.event.notifyEvent`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyEventInput {
+    pub repo: RepoDid,
+    pub event: PushEventPayload,
+}
+
+/// CI execution summary returned in `org.tangled.event.notifyEvent`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyEventCiOutput {
+    #[serde(default)]
+    pub pipelines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Response payload for `org.tangled.event.notifyEvent`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyEventOutput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci: Option<NotifyEventCiOutput>,
+}
+
 /// Knot membership governance record (`org.tangled.knot.member`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -433,5 +477,150 @@ mod tests {
         let op_json = serde_json::to_value(&op).unwrap();
         assert!(op_json.get("cid").is_none());
         assert!(op_json.get("prev").is_none());
+    }
+
+    #[test]
+    fn notify_event_input_wire_encoding_with_and_without_push_options() {
+        let repo = RepoDid::new("did:plc:repo11111111111111111111").unwrap();
+        let actor = AccountDid::new("did:plc:alice").unwrap();
+        let old_sha = "0000000000000000000000000000000000000000".to_owned();
+        let new_sha = "1111111111111111111111111111111111111111".to_owned();
+
+        let without_opts = NotifyEventInput {
+            repo: repo.clone(),
+            event: PushEventPayload {
+                kind: PushEventPayload::TYPE.to_owned(),
+                repo: repo.clone(),
+                ref_name: "refs/heads/main".to_owned(),
+                old_sha: old_sha.clone(),
+                new_sha: new_sha.clone(),
+                actor: actor.clone(),
+                push_options: Vec::new(),
+            },
+        };
+        let without_json = serde_json::to_value(&without_opts).unwrap();
+        assert_eq!(
+            without_json,
+            json!({
+                "repo": "did:plc:repo11111111111111111111",
+                "event": {
+                    "$type": "org.tangled.event.push",
+                    "repo": "did:plc:repo11111111111111111111",
+                    "ref": "refs/heads/main",
+                    "oldSha": "0000000000000000000000000000000000000000",
+                    "newSha": "1111111111111111111111111111111111111111",
+                    "actor": "did:plc:alice",
+                }
+            })
+        );
+        assert!(without_json["event"].get("pushOptions").is_none());
+        assert_eq!(
+            serde_json::from_value::<NotifyEventInput>(without_json).unwrap(),
+            without_opts
+        );
+
+        let with_opts = NotifyEventInput {
+            repo: repo.clone(),
+            event: PushEventPayload {
+                kind: PushEventPayload::TYPE.to_owned(),
+                repo,
+                ref_name: "refs/tags/v1.0.0".to_owned(),
+                old_sha,
+                new_sha,
+                actor,
+                push_options: vec!["ci.skip=true".to_owned(), "env=staging".to_owned()],
+            },
+        };
+        let with_json = serde_json::to_value(&with_opts).unwrap();
+        assert_eq!(
+            with_json,
+            json!({
+                "repo": "did:plc:repo11111111111111111111",
+                "event": {
+                    "$type": "org.tangled.event.push",
+                    "repo": "did:plc:repo11111111111111111111",
+                    "ref": "refs/tags/v1.0.0",
+                    "oldSha": "0000000000000000000000000000000000000000",
+                    "newSha": "1111111111111111111111111111111111111111",
+                    "actor": "did:plc:alice",
+                    "pushOptions": ["ci.skip=true", "env=staging"],
+                }
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<NotifyEventInput>(with_json).unwrap(),
+            with_opts
+        );
+    }
+
+    #[test]
+    fn notify_event_output_wire_encoding_variants() {
+        let empty: NotifyEventOutput = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(empty, NotifyEventOutput { ci: None });
+        assert_eq!(serde_json::to_value(&empty).unwrap(), json!({}));
+
+        let pipelines_only_json = json!({
+            "ci": {
+                "pipelines": ["build", "test"],
+            }
+        });
+        let pipelines_only: NotifyEventOutput =
+            serde_json::from_value(pipelines_only_json.clone()).unwrap();
+        assert_eq!(
+            pipelines_only,
+            NotifyEventOutput {
+                ci: Some(NotifyEventCiOutput {
+                    pipelines: vec!["build".to_owned(), "test".to_owned()],
+                    message: None,
+                }),
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&pipelines_only).unwrap(),
+            pipelines_only_json
+        );
+
+        let message_only: NotifyEventOutput = serde_json::from_value(json!({
+            "ci": {
+                "message": "skipped via push option",
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            message_only,
+            NotifyEventOutput {
+                ci: Some(NotifyEventCiOutput {
+                    pipelines: Vec::new(),
+                    message: Some("skipped via push option".to_owned()),
+                }),
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&message_only).unwrap(),
+            json!({
+                "ci": {
+                    "pipelines": [],
+                    "message": "skipped via push option",
+                }
+            })
+        );
+
+        let full_json = json!({
+            "ci": {
+                "pipelines": ["deploy"],
+                "message": "queued 1 pipeline",
+            }
+        });
+        let full: NotifyEventOutput = serde_json::from_value(full_json.clone()).unwrap();
+        assert_eq!(
+            full,
+            NotifyEventOutput {
+                ci: Some(NotifyEventCiOutput {
+                    pipelines: vec!["deploy".to_owned()],
+                    message: Some("queued 1 pipeline".to_owned()),
+                }),
+            }
+        );
+        assert_eq!(serde_json::to_value(&full).unwrap(), full_json);
     }
 }
