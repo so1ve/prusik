@@ -12,8 +12,10 @@ use prusik::compute::server::{HEADER_OBJECT_FORMAT, HEADER_REPO_DID, HEADER_SNAP
 use prusik::{
     ComputeServerState, DEFAULT_MAX_BODY_BYTES, HttpLimits, ObjectStoreAdapter, serve_compute,
 };
+use prusik_git::pack_object_key;
 use prusik_ports::{
-    HeavyIngestRequest, ObjectStore, PreparedPackSummary, PutOptions, RepoGitSnapshot,
+    CompactionRequest, ObjectStore, OffloadedCompactionResult, OffloadedReceivePackResult,
+    PackIndex, PutOptions, RepoGitSnapshot,
 };
 use prusik_testutil::git_fixtures::{build_receive_pack_body, compute_object_oid};
 use prusik_testutil::write_pack_from_objects;
@@ -80,7 +82,8 @@ async fn compute_serves_health_and_compute_over_http1_and_h2c_without_signing_ke
         assert_eq!(body["mode"], "compute");
     }
 
-    // 2. Public knot routes and subscribeRepos WebSocket return 404.
+    // 2. Public knot routes, subscribeRepos WebSocket, and deleted ingest-pack
+    //    return 404.
     for public_path in [
         "/.well-known/did.json",
         "/xrpc/com.atproto.sync.subscribeRepos",
@@ -98,20 +101,23 @@ async fn compute_serves_health_and_compute_over_http1_and_h2c_without_signing_ke
             "expected 404 for {public_path} in compute mode"
         );
     }
+    let removed_ingest = http1_client
+        .post(format!("http://{addr}/_internal/compute/ingest-pack"))
+        .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed_ingest.status(), StatusCode::NOT_FOUND);
 
-    // 3. /_internal/compute/ingest-pack rejects missing/invalid Bearer (401),
-    //    missing snapshot_key on stateless compute (400), and succeeds (200)
-    //    when staged pack + snapshot are supplied.
+    // 3. Stage an empty RepoGitSnapshot and test stateless
+    //    /_internal/compute/receive-pack over cleartext HTTP/2 (h2c): 401
+    //    without auth, 400 without X-Prusik-Snapshot-Key, 200 with both.
     let repo_did = RepoDid::new("did:plc:computemode0001").unwrap();
     let blob = b"stateless compute pack blob\n";
     let blob_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, blob);
     let (pack_bytes, _) =
         write_pack_from_objects(ObjectFormat::Sha1, &[(ObjectKind::Blob, blob.as_slice())]);
-    let staging_key = format!("staging/packs/{repo_did}/test.pack");
-    objects
-        .put(&staging_key, pack_bytes.clone(), PutOptions::default())
-        .await
-        .unwrap();
     let snapshot_key = format!("staging/snapshots/{repo_did}/empty.json");
     let empty_snap = RepoGitSnapshot {
         object_format: ObjectFormat::Sha1,
@@ -126,56 +132,6 @@ async fn compute_serves_health_and_compute_over_http1_and_h2c_without_signing_ke
         .await
         .unwrap();
 
-    let ingest_no_snap = HeavyIngestRequest {
-        repo_did: repo_did.clone(),
-        object_format: ObjectFormat::Sha1,
-        staging_key: Some(staging_key.clone()),
-        ref_commands: Vec::new(),
-        snapshot_key: None,
-    };
-    let no_snap_resp = http1_client
-        .post(format!("http://{addr}/_internal/compute/ingest-pack"))
-        .header(header::AUTHORIZATION, format!("Bearer {secret}"))
-        .json(&ingest_no_snap)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(no_snap_resp.status(), StatusCode::BAD_REQUEST);
-
-    let ingest_req = HeavyIngestRequest {
-        snapshot_key: Some(snapshot_key.clone()),
-        ..ingest_no_snap
-    };
-
-    let unauth = http1_client
-        .post(format!("http://{addr}/_internal/compute/ingest-pack"))
-        .json(&ingest_req)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
-
-    let authed = http1_client
-        .post(format!("http://{addr}/_internal/compute/ingest-pack"))
-        .header(header::AUTHORIZATION, format!("Bearer {secret}"))
-        .json(&ingest_req)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(authed.status(), StatusCode::OK);
-    let summary: PreparedPackSummary = authed.json().await.unwrap();
-    assert_eq!(summary.object_count, 1);
-    assert_eq!(summary.objects[0].oid, blob_oid);
-    assert!(
-        objects
-            .head(summary.pack_key.as_deref().unwrap())
-            .await
-            .unwrap()
-            .is_some()
-    );
-
-    // 4. /_internal/compute/receive-pack works over cleartext HTTP/2 (h2c),
-    //    requiring Bearer auth (401 without, 200 with).
     let rp_body = build_receive_pack_body(
         Oid::null(ObjectFormat::Sha1),
         blob_oid,
@@ -195,6 +151,18 @@ async fn compute_serves_health_and_compute_over_http1_and_h2c_without_signing_ke
     assert_eq!(rp_unauth.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(rp_unauth.version(), Version::HTTP_2);
 
+    let rp_no_snap = h2c_client
+        .post(format!("http://{addr}/_internal/compute/receive-pack"))
+        .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+        .header(HEADER_REPO_DID, repo_did.as_str())
+        .header(HEADER_OBJECT_FORMAT, "sha1")
+        .body(rp_body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rp_no_snap.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(rp_no_snap.version(), Version::HTTP_2);
+
     let rp_authed = h2c_client
         .post(format!("http://{addr}/_internal/compute/receive-pack"))
         .header(header::AUTHORIZATION, format!("Bearer {secret}"))
@@ -207,9 +175,48 @@ async fn compute_serves_health_and_compute_over_http1_and_h2c_without_signing_ke
         .unwrap();
     assert_eq!(rp_authed.status(), StatusCode::OK);
     assert_eq!(rp_authed.version(), Version::HTTP_2);
-    let rp_json: Value = rp_authed.json().await.unwrap();
-    assert!(rp_json["unpack_error"].is_null());
-    assert_eq!(rp_json["pack"]["object_count"], 1);
+    let rp_res: OffloadedReceivePackResult = rp_authed.json().await.unwrap();
+    assert!(rp_res.unpack_error.is_none());
+    let pack = rp_res.pack.expect("receive-pack produced pack summary");
+    assert_eq!(pack.object_count, 1);
+    assert!(
+        objects
+            .head(&pack_object_key(&repo_did, &pack.pack_id))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    match pack.index {
+        PackIndex::Inline { objects, .. } => assert_eq!(objects[0].oid, blob_oid),
+        PackIndex::Staged { .. } => panic!("expected inline index for 1-object pack"),
+    }
+
+    // 4. /_internal/compute/compact rejects missing auth (401) and succeeds
+    //    (200) against the staged empty snapshot.
+    let compact_req = CompactionRequest {
+        repo_did: repo_did.clone(),
+        object_format: ObjectFormat::Sha1,
+        snapshot_key: snapshot_key.clone(),
+    };
+    let compact_unauth = http1_client
+        .post(format!("http://{addr}/_internal/compute/compact"))
+        .json(&compact_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(compact_unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let compact_ok = http1_client
+        .post(format!("http://{addr}/_internal/compute/compact"))
+        .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+        .json(&compact_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(compact_ok.status(), StatusCode::OK);
+    let compact_res: OffloadedCompactionResult = compact_ok.json().await.unwrap();
+    assert!(compact_res.plan.is_none());
+    assert!(compact_res.summary.new_pack_id.is_none());
 
     // 5. No signing key file or local SQLite registry DB was created.
     assert!(!dir.path().join("signing.key").exists());

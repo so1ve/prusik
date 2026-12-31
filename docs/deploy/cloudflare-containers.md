@@ -1,11 +1,11 @@
 # Deploy on Cloudflare Workers + Cloudflare Containers
 
-This guide deploys `prusik` with Cloudflare Containers (`--mode containers`). The edge Worker handles XRPC, ATProto sync, Firehose WebSockets, Git LFS, and small Git operations, while heavy pack ingestion, streaming pushes over 64 MiB, compaction, and remote sync offload to scale-to-zero `ComputeContainer` instances.
+This guide deploys `prusik` with Cloudflare Containers (`--mode containers`). The edge Worker handles XRPC, ATProto sync, Firehose WebSockets, Git LFS, and small Git operations inline in WASM + `RepoDO`, while workloads exceeding `PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES` (8 MiB by default) offload to scale-to-zero `ComputeContainer` instances running stateless `prusik compute` (`receive-pack` with gzip streaming, `compact`, `remote-sync`, `local-fork`, `upload-pack`, and `archive`) using R2 multipart snapshot streaming (`staging/snapshots/`) and NDJSON staged pack indexes (`staging/indexes/`).
 
 What `--mode containers` configures:
 
-- Builds `ComputeContainer` from the single [`Dockerfile`](../../Dockerfile) as a SQLite Durable Object (`instanceType: "standard-1"`, `maxInstances: 4`, 5-minute idle timeout).
-- Sets `PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES` to `8388608` (8 MiB).
+- Builds `ComputeContainer` from the single [`Dockerfile`](../../Dockerfile) as a SQLite Durable Object (`instanceType: "standard-1"`, `maxInstances` controlled by `PRUSIK_COMPUTE_POOL_SIZE`, default `4`, 5-minute idle timeout).
+- Uses the default `PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES` of `8388608` (8 MiB) unless overridden at deploy time.
 - Starts each container with `entrypoint: ["/usr/local/bin/prusik", "compute"]` (health response `{"version":"prusik ...","mode":"compute"}`) and omits `PRUSIK_SIGNING_KEY_HEX`.
 
 > **Note:** Both default mode and `--mode containers` deploy to the same Worker name (`prusik-knot`). Adding `--mode containers` later attaches `ComputeContainer` alongside existing `RepoDO`, `RegistryDO`, and `FirehoseDO` namespaces; removing `--mode containers` from a deployment that already provisioned `ComputeContainer` requires declaring a Durable Object deletion tombstone.

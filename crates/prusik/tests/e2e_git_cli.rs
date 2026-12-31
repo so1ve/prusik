@@ -84,7 +84,6 @@ impl E2eServer {
                 config.admission = AdmissionPolicy::Open;
                 config.admins = vec![alice_admin];
             },
-            None,
             Some(64 * 1024 * 1024),
         )
         .await;

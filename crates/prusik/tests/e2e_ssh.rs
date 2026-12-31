@@ -268,7 +268,6 @@ impl SshE2eHarness {
                     config.ssh_gateway_secret = Some(TEST_GATEWAY_SECRET.to_owned());
                 }
             },
-            None,
             Some(64 * 1024 * 1024),
         )
         .await;

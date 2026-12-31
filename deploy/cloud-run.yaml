@@ -7,7 +7,7 @@
 #   - Cloudflare Edge handles XRPC, ATProto PDS, Firehose WebSockets, Git LFS,
 #     and small Git pushes/reads inside WASM + SQLite Durable Objects + R2.
 #   - Cloud Run scales to zero (`minScale: 0`) and wakes on demand for
-#     `POST /_internal/compute/{ingest-pack,receive-pack,compact,read,remote-sync}`
+#     `POST /_internal/compute/{receive-pack,compact,remote-sync,local-fork,upload-pack,archive}`
 #     backed by the same Cloudflare R2 bucket via its S3-compatible endpoint.
 #
 # Replace `<PROJECT_ID>`, `<REGION>`, and `<CF_ACCOUNT_ID>` before deploying with:
@@ -55,8 +55,6 @@ spec:
               value: "/tmp/prusik-data"
             - name: PRUSIK_LOG_JSON
               value: "true"
-            - name: PRUSIK_MAX_BODY_BYTES
-              value: "268435456"
             - name: PRUSIK_S3_BUCKET
               value: "prusik-objects"
             - name: PRUSIK_S3_ENDPOINT

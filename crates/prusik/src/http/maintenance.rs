@@ -284,8 +284,10 @@ impl NativeKnot {
 
         match run_compaction(&self.service, repo_did).await {
             Ok(summary) => {
-                self.sweep_due_lfs_for_repo(repo_did, now_secs, seen_gen.is_none())
-                    .await;
+                // `run_compaction` is decoupled from LFS GC; run best-effort
+                // unverified + unreferenced sweeps explicitly after compaction
+                // (also consuming any due LFS schedule for this repo).
+                self.sweep_due_lfs_for_repo(repo_did, now_secs, true).await;
                 let still_scheduled = self
                     .maintenance_meta
                     .has_scheduled_compaction(repo_did)
@@ -301,7 +303,7 @@ impl NativeKnot {
                 if summary.new_pack_id.is_some() {
                     tracing::info!(
                         repo = %repo_did,
-                        packs_merged = summary.packs_merged,
+                        packs_retired = summary.packs_retired,
                         objects_kept = summary.objects_kept,
                         objects_pruned = summary.objects_pruned,
                         "compacted repository packfiles"
@@ -464,9 +466,6 @@ impl NativeKnot {
 
         let mut delivered = 0usize;
         for entry in pending {
-            if entry.delivered || entry.visibility != Visibility::Public {
-                continue;
-            }
             match self
                 .service
                 .firehose

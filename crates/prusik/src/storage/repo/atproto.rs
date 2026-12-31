@@ -3,10 +3,10 @@ use std::collections::HashSet;
 use bytes::Bytes;
 use prusik_macros::FromRow;
 use prusik_ports::{
-    BlobListPage, Clock, CommitHead, HistoricalRecordBlock, ListRecordVersionsQuery,
-    ListRecordsQuery, OutboxEntry, PortError, PrivateOp, PrivateOpsPage, RecordCidEntry,
-    RecordCommitResult, RecordCommitTx, RecordVersionEntry, RecordVersionsPage, RecordWrite,
-    RecordWriteKind, SignedAtCommit, StoredBlobMeta, StoredRecord, SwapCondition,
+    BlobListPage, CommitHead, HistoricalRecordBlock, ListRecordVersionsQuery, ListRecordsQuery,
+    OutboxEntry, PortError, PrivateOp, PrivateOpsPage, RecordCidEntry, RecordCommitTx,
+    RecordVersionEntry, RecordVersionsPage, RecordWrite, RecordWriteKind, SignedAtCommit,
+    StoredBlobMeta, StoredRecord, SwapCondition,
 };
 use prusik_types::{
     AccountDid, BlobCid, RecordCid, RecordCollection, RecordRkey, RepoDid, Tid, Visibility,
@@ -14,7 +14,6 @@ use prusik_types::{
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 use super::schema;
-use crate::SystemClock;
 use crate::storage::sqlite_util::{SqliteExt, map_sql};
 
 /// Maximum number of retained private outbox frames per repository (matching
@@ -304,7 +303,11 @@ pub(super) fn upsert_at_commit(
     Ok(())
 }
 
-pub(super) fn insert_outbox(tx: &Transaction<'_>, entry: &OutboxEntry) -> Result<(), PortError> {
+pub(super) fn insert_outbox(
+    tx: &Transaction<'_>,
+    entry: &OutboxEntry,
+    now_secs: i64,
+) -> Result<(), PortError> {
     tx.exec(
         "INSERT OR IGNORE INTO outbox (rev, visibility, frame, delivered, attempts, next_retry_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
@@ -314,7 +317,7 @@ pub(super) fn insert_outbox(tx: &Transaction<'_>, entry: &OutboxEntry) -> Result
             i64::from(entry.delivered),
             i64::from(entry.attempts),
             entry.next_retry_at_secs,
-            SystemClock.now_unix_seconds(),
+            now_secs,
         ],
     )?;
     if entry.visibility == Visibility::Private {
@@ -324,7 +327,7 @@ pub(super) fn insert_outbox(tx: &Transaction<'_>, entry: &OutboxEntry) -> Result
     Ok(())
 }
 
-pub(super) fn prune_private_outbox(conn: &Connection) -> Result<usize, PortError> {
+fn prune_private_outbox(conn: &Connection) -> Result<usize, PortError> {
     let Some(cutoff_rev) = conn.fetch_opt::<String>(
         "SELECT rev FROM outbox WHERE visibility = 'private' ORDER BY rev DESC LIMIT 1 OFFSET ?1",
         params![EXPORT_FRAME_WINDOW as i64],
@@ -341,8 +344,9 @@ pub(super) fn prune_private_outbox(conn: &Connection) -> Result<usize, PortError
 pub(super) fn commit_records(
     conn: &mut Connection,
     repo_did: &RepoDid,
-    tx_req: RecordCommitTx,
-) -> Result<RecordCommitResult, PortError> {
+    now_secs: i64,
+    tx_req: &RecordCommitTx,
+) -> Result<(), PortError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(map_sql)?;
@@ -352,13 +356,11 @@ pub(super) fn commit_records(
     apply_record_writes(&tx, repo_did, &tx_req.writes)?;
     upsert_at_commit(&tx, &tx_req.at_commit)?;
     if let Some(outbox) = &tx_req.outbox {
-        insert_outbox(&tx, outbox)?;
+        insert_outbox(&tx, outbox, now_secs)?;
     }
     tx.commit().map_err(map_sql)?;
 
-    Ok(RecordCommitResult {
-        head: tx_req.at_commit.head,
-    })
+    Ok(())
 }
 
 pub(super) fn record(
@@ -603,15 +605,15 @@ pub(super) fn admit_jti(
     conn: &mut Connection,
     issuer: &AccountDid,
     jti: &str,
+    now_micros: u64,
     expires_micros: u64,
 ) -> Result<bool, PortError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(map_sql)?;
-    let now = SystemClock.now_unix_micros() as i64;
     tx.exec(
         "DELETE FROM jti_seen WHERE expires_micros <= ?1",
-        params![now],
+        params![now_micros as i64],
     )?;
     let inserted = tx.exec(
         "INSERT OR IGNORE INTO jti_seen (issuer, jti, expires_micros) VALUES (?1, ?2, ?3)",
@@ -650,14 +652,6 @@ pub(super) fn list_private_ops(
 }
 
 pub(super) fn outbox_pending(
-    conn: &Connection,
-    repo_did: &RepoDid,
-    limit: u32,
-) -> Result<Vec<OutboxEntry>, PortError> {
-    outbox_pending_at(conn, repo_did, SystemClock.now_unix_seconds(), limit)
-}
-
-pub(super) fn outbox_pending_at(
     conn: &Connection,
     repo_did: &RepoDid,
     now_secs: i64,

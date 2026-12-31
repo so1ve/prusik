@@ -14,7 +14,7 @@ use url::{Host, Url};
 /// Returns `true` if `ip` belongs to a non-public, loopback, link-local,
 /// RFC1918, CGNAT, documentation, multicast, transition, or cloud metadata
 /// address range (kept in prefix-for-prefix parity with `worker/src/ssrf.ts`).
-pub fn is_blocked_ip(ip: IpAddr) -> bool {
+fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_blocked_v4(v4),
         IpAddr::V6(v6) => {
@@ -123,8 +123,8 @@ impl Default for HttpLimits {
 
 impl HttpLimits {
     /// Default outbound HTTP limits for `prusik compute` nodes (longer remote
-    /// fetch and pack-streaming timeouts fitting inside the 290s Worker / 300s
-    /// `HttpComputeOffload` wall-clock budget).
+    /// fetch and pack-streaming timeouts fitting inside the 290s Worker
+    /// compute-offload wall-clock budget).
     pub const fn compute_default() -> Self {
         Self {
             connect_timeout: Duration::from_secs(10),

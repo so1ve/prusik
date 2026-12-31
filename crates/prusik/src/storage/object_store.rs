@@ -15,11 +15,9 @@ use object_store::{
     PutOptions as OsPutOptions, PutPayload,
 };
 use prusik_ports::{
-    ByteStream, Clock, ListPage, ObjectMeta, ObjectStore, PortError, PresignMethod, PresignRequest,
+    ByteStream, ListPage, ObjectMeta, ObjectStore, PortError, PresignMethod, PresignRequest,
     PresignedUrl, PutOptions, portable_async_trait,
 };
-
-use crate::SystemClock;
 
 /// Configuration for S3- or Cloudflare R2-compatible object storage.
 #[derive(Debug, Clone)]
@@ -127,12 +125,10 @@ fn map_os_error(err: object_store::Error) -> PortError {
     }
 }
 
-fn to_object_meta(meta: object_store::ObjectMeta) -> ObjectMeta {
+fn to_object_meta(meta: &object_store::ObjectMeta) -> ObjectMeta {
     ObjectMeta {
         key: meta.location.to_string(),
         size: meta.size,
-        etag: meta.e_tag,
-        content_type: None,
         last_modified_secs: Some(meta.last_modified.timestamp()),
     }
 }
@@ -145,7 +141,7 @@ async fn collect_list_stream(
 ) -> object_store::Result<Vec<ObjectMeta>> {
     let mut out = Vec::new();
     while let Some(item) = stream.next().await {
-        let meta = to_object_meta(item?);
+        let meta = to_object_meta(&item?);
         if !clean_prefix.is_empty() && !meta.key.starts_with(clean_prefix) {
             if stop_after.is_some() && meta.key.as_str() > clean_prefix {
                 break;
@@ -169,7 +165,7 @@ impl ObjectStore for ObjectStoreAdapter {
     async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, PortError> {
         let path = parse_path(key)?;
         match self.inner.head(&path).await {
-            Ok(meta) => Ok(Some(to_object_meta(meta))),
+            Ok(meta) => Ok(Some(to_object_meta(&meta))),
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(err) => Err(map_os_error(err)),
         }
@@ -179,18 +175,6 @@ impl ObjectStore for ObjectStoreAdapter {
         let path = parse_path(key)?;
         match self.inner.get(&path).await {
             Ok(result) => result.bytes().await.map(Some).map_err(map_os_error),
-            Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(err) => Err(map_os_error(err)),
-        }
-    }
-
-    async fn get_stream(&self, key: &str) -> Result<Option<ByteStream>, PortError> {
-        let path = parse_path(key)?;
-        match self.inner.get(&path).await {
-            Ok(result) => {
-                let stream: ByteStream = Box::pin(result.into_stream().map_err(map_os_error));
-                Ok(Some(stream))
-            }
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(err) => Err(map_os_error(err)),
         }
@@ -221,7 +205,18 @@ impl ObjectStore for ObjectStoreAdapter {
         end_exclusive: Option<u64>,
     ) -> Result<Option<ByteStream>, PortError> {
         let range = match end_exclusive {
-            None if start == 0 => return self.get_stream(key).await,
+            None if start == 0 => {
+                let path = parse_path(key)?;
+                return match self.inner.get(&path).await {
+                    Ok(result) => {
+                        let stream: ByteStream =
+                            Box::pin(result.into_stream().map_err(map_os_error));
+                        Ok(Some(stream))
+                    }
+                    Err(object_store::Error::NotFound { .. }) => Ok(None),
+                    Err(err) => Err(map_os_error(err)),
+                };
+            }
             Some(end) if end < start => {
                 return Err(PortError::InvalidInput(format!(
                     "invalid byte range {start}..{end}"
@@ -440,12 +435,7 @@ impl ObjectStore for ObjectStoreAdapter {
                 .await
                 .map_err(map_os_error)?
         };
-        let now_secs = SystemClock.now_unix_seconds();
-        Ok(Some(PresignedUrl {
-            url,
-            headers,
-            expires_at_secs: now_secs.saturating_add(req.expires_secs as i64),
-        }))
+        Ok(Some(PresignedUrl { url, headers }))
     }
 }
 
@@ -523,7 +513,11 @@ mod tests {
         let range = store.get_range("packs/a.pack", 4..10).await.unwrap();
         assert_eq!(range.as_ref(), b"456789");
 
-        let stream = store.get_stream("packs/a.pack").await.unwrap().unwrap();
+        let stream = store
+            .get_range_stream("packs/a.pack", 0, None)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             collect_bounded(stream, 64).await.unwrap().as_ref(),
             b"0123456789abcdef"

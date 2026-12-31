@@ -1,4 +1,4 @@
-use prusik_types::{BranchName, ContributionPolicy, ObjectFormat, RepoName, Visibility};
+use prusik_types::{BranchName, ContributionPolicy, ObjectFormat, RepoName, RepoRkey, Visibility};
 
 use super::*;
 
@@ -142,11 +142,9 @@ async fn invites_members_blocklist_reservations_notify_and_owner_storage() {
         Err(PortError::NotFound(_))
     ));
     // Valid redemption admits member & increments uses.
-    let redeemed = reg
-        .redeem_invite_code("INVITE-1", &alice, now.saturating_add_secs(10))
+    reg.redeem_invite_code("INVITE-1", &alice, now.saturating_add_secs(10))
         .await
         .unwrap();
-    assert_eq!(redeemed.uses, 1);
     assert!(reg.is_member(&alice).await.unwrap());
     // Exhausted invite fails.
     assert!(matches!(
@@ -184,8 +182,6 @@ async fn invites_members_blocklist_reservations_notify_and_owner_storage() {
     let res_alice = KeyReservation {
         repo_did: repo_did.clone(),
         owner: alice.clone(),
-        rkey: RepoRkey::new("demo").unwrap(),
-        signing_key_multibase: "zQ3shokFTS3brHcDQrn82RUDfCZESWL1ZdCEJwekUDPQiYBme".into(),
         expires_at: now.saturating_add_secs(3600),
     };
     reg.put_reservation(res_alice.clone(), now).await.unwrap();
@@ -265,8 +261,20 @@ async fn invites_members_blocklist_reservations_notify_and_owner_storage() {
         .await
         .unwrap()
     );
-    assert_eq!(reg.list_notify_targets(None).await.unwrap().len(), 2);
-    assert_eq!(reg.list_notify_targets(Some(&svc1)).await.unwrap().len(), 1);
+    assert_eq!(
+        reg.list_notify_targets(svc1.as_str()).await.unwrap().len(),
+        1
+    );
+    assert_eq!(
+        reg.list_notify_targets(svc2.as_str()).await.unwrap().len(),
+        1
+    );
+    assert!(
+        reg.list_notify_targets("did:web:unknown.example.com")
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     // 5. Owner storage byte aggregation across repos + cleanup on delete.
     let r1 = mk_repo("did:plc:stor1", alice.as_str(), "one", "one");

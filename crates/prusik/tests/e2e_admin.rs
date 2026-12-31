@@ -55,7 +55,6 @@ async fn admin_cli_full_lifecycle_against_live_server() {
             cfg.admin_secret = Some(ADMIN_SECRET.to_owned());
         },
         None,
-        None,
     )
     .await;
 

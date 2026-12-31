@@ -6,12 +6,10 @@ use prusik_ports::{
     BlockRecord, Clock, HostedRepo, InviteCodeRecord, KeyReservation, MemberRecord,
     NotifyRegistration, PortError, RegistryStore, RepoListPage, RepoPatch, portable_async_trait,
 };
-use prusik_types::{AccountDid, RepoDid, RepoRkey, ServiceDid, UnixSeconds};
+use prusik_types::{AccountDid, RepoDid, ServiceDid, UnixSeconds};
 use rusqlite::{Connection, TransactionBehavior, params};
 
-use super::sqlite_util::{
-    FromRow, Row, SqliteExt, clamping_u32, clamping_u64, map_sql, open_sqlite, spawn_db,
-};
+use super::sqlite_util::{FromRow, Row, SqliteExt, clamping_u64, map_sql, open_sqlite, spawn_db};
 use crate::SystemClock;
 
 const REGISTRY_MIGRATIONS: &[(i64, &str)] = &[
@@ -73,51 +71,11 @@ fn get_repo_conn(conn: &Connection, did: &RepoDid) -> Result<Option<HostedRepo>,
 }
 
 #[derive(FromRow)]
-struct InviteCodeRow {
-    code: String,
-    #[row(from_str)]
-    created_by: AccountDid,
-    #[row(map(from = "i64", with = "UnixSeconds::new"))]
-    created_at: UnixSeconds,
-    #[row(map(from = "i64", with = "UnixSeconds::new"))]
-    expires_at: Option<UnixSeconds>,
-    #[row(map(from = "i64", with = "clamping_u32"))]
-    max_uses: u32,
-    #[row(map(from = "i64", with = "clamping_u32"))]
-    uses: u32,
-    #[row(bool_int)]
-    revoked: bool,
-}
-
-impl From<InviteCodeRow> for InviteCodeRecord {
-    fn from(row: InviteCodeRow) -> Self {
-        Self {
-            code: row.code,
-            created_by: row.created_by,
-            created_at: row.created_at,
-            expires_at: row.expires_at,
-            max_uses: row.max_uses,
-            uses: row.uses,
-            revoked: row.revoked,
-        }
-    }
-}
-
-impl FromRow for InviteCodeRecord {
-    fn from_row(row: &Row<'_>) -> Result<Self, PortError> {
-        InviteCodeRow::from_row(row).map(Self::from)
-    }
-}
-
-#[derive(FromRow)]
 struct KeyReservationRow {
     #[row(from_str)]
     repo_did: RepoDid,
     #[row(from_str)]
     owner: AccountDid,
-    #[row(from_str)]
-    rkey: RepoRkey,
-    signing_key_multibase: String,
     #[row(map(from = "i64", with = "UnixSeconds::new"))]
     expires_at: UnixSeconds,
 }
@@ -127,8 +85,6 @@ impl From<KeyReservationRow> for KeyReservation {
         Self {
             repo_did: row.repo_did,
             owner: row.owner,
-            rkey: row.rkey,
-            signing_key_multibase: row.signing_key_multibase,
             expires_at: row.expires_at,
         }
     }
@@ -389,18 +345,18 @@ impl RegistryStore for SqliteRegistryStore {
         code: &str,
         redeemed_by: &AccountDid,
         now: UnixSeconds,
-    ) -> Result<InviteCodeRecord, PortError> {
+    ) -> Result<(), PortError> {
         let code = code.to_owned();
         let redeemed_by = redeemed_by.clone();
         self.with_db(move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql)?;
-            let Some(record) = tx.fetch_opt::<InviteCodeRecord>(
+            let Some(created_by) = tx.fetch_opt::<String>(
                 "UPDATE invite_codes SET uses = uses + 1 \
                  WHERE code = ?1 AND revoked = 0 AND uses < max_uses \
                    AND (expires_at IS NULL OR expires_at > ?2) \
-                 RETURNING code, created_by, created_at, expires_at, max_uses, uses, revoked",
+                 RETURNING created_by",
                 params![&code, now.get()],
             )?
             else {
@@ -410,11 +366,11 @@ impl RegistryStore for SqliteRegistryStore {
             };
             tx.exec(
                 "INSERT OR IGNORE INTO members (did, invited_by, created_at) VALUES (?1, ?2, ?3)",
-                params![redeemed_by.as_str(), record.created_by.as_str(), now.get()],
+                params![redeemed_by.as_str(), &created_by, now.get()],
             )?;
             tx.commit().map_err(map_sql)?;
 
-            Ok(record)
+            Ok(())
         })
         .await
     }
@@ -522,12 +478,10 @@ impl RegistryStore for SqliteRegistryStore {
                 )));
             }
             tx.exec(
-                "INSERT OR REPLACE INTO key_reservations (repo_did, owner, rkey, signing_key_multibase, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT OR REPLACE INTO key_reservations (repo_did, owner, rkey, signing_key_multibase, expires_at) VALUES (?1, ?2, '', '', ?3)",
                 params![
                     reservation.repo_did.as_str(),
                     reservation.owner.as_str(),
-                    reservation.rkey.as_str(),
-                    &reservation.signing_key_multibase,
                     reservation.expires_at.get(),
                 ],
             )?;
@@ -550,7 +504,7 @@ impl RegistryStore for SqliteRegistryStore {
             conn.fetch_opt(
                 "DELETE FROM key_reservations \
                  WHERE repo_did = ?1 AND owner = ?2 AND expires_at > ?3 \
-                 RETURNING repo_did, owner, rkey, signing_key_multibase, expires_at",
+                 RETURNING repo_did, owner, expires_at",
                 params![repo_did.as_str(), owner.as_str(), now.get()],
             )
         })
@@ -565,7 +519,7 @@ impl RegistryStore for SqliteRegistryStore {
         let repo_did = repo_did.clone();
         self.with_db(move |conn| {
             conn.fetch_opt(
-                "SELECT repo_did, owner, rkey, signing_key_multibase, expires_at \
+                "SELECT repo_did, owner, expires_at \
                  FROM key_reservations WHERE repo_did = ?1 AND expires_at > ?2",
                 params![repo_did.as_str(), now.get()],
             )
@@ -598,16 +552,16 @@ impl RegistryStore for SqliteRegistryStore {
 
     async fn list_notify_targets(
         &self,
-        service: Option<&ServiceDid>,
+        service: &str,
     ) -> Result<Vec<NotifyRegistration>, PortError> {
-        let service = service.cloned();
+        let service = service.to_owned();
         self.with_db(move |conn| {
             conn.fetch_all(
                 "SELECT service, endpoint, token_hash, registered_at \
                  FROM notify_targets \
-                 WHERE (?1 IS NULL OR service = ?1) \
-                 ORDER BY service ASC, registered_at ASC, endpoint ASC",
-                params![service.as_ref().map(ServiceDid::as_str)],
+                 WHERE service = ?1 \
+                 ORDER BY registered_at ASC, endpoint ASC",
+                params![&service],
             )
         })
         .await

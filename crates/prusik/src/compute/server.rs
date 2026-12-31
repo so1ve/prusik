@@ -21,20 +21,19 @@ use futures::StreamExt;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use prusik_core::CoreRequest;
 use prusik_core::domain::compute::{
-    ComputeContext, execute_archive, execute_compact, execute_ingest_pack, execute_local_fork,
-    execute_receive_pack, execute_remote_sync, execute_upload_pack,
+    ComputeContext, execute_archive, execute_compact, execute_local_fork, execute_receive_pack,
+    execute_remote_sync, execute_upload_pack,
 };
 use prusik_core::domain::identity::KNOT_VERSION;
 use prusik_core::transport::format_xrpc_archive_response;
 use prusik_core::transport::transfer::format_git_upload_archive_response;
-use prusik_git::CompactionPolicy;
 use prusik_ports::{
-    Clock, CompactionRequest, Entropy, HeavyIngestRequest, HttpClient, LocalForkRequest,
-    ObjectStore, PortError, RegistryStore, RemoteSyncRequest, RepoMetaStore,
+    ArchiveComputeRequest, ArchiveWireMode, Clock, CompactionRequest, Entropy, HttpClient,
+    LocalForkRequest, ObjectStore, PortError, RemoteSyncRequest,
 };
-use prusik_reads::{ArchiveFormat, GetArchiveParams, ReadBudgets};
-use prusik_types::{ObjectFormat, PackLimits, RepoDid, Visibility, WireError, constant_time_eq};
-use serde::{Deserialize, Serialize};
+use prusik_reads::ReadBudgets;
+use prusik_types::{ObjectFormat, PackLimits, RepoDid, WireError, constant_time_eq};
+use serde::Serialize;
 use tower_http::trace::TraceLayer;
 
 use crate::http_util::{
@@ -60,50 +59,22 @@ pub const HEADER_REPO_DID: &str = "x-prusik-repo-did";
 /// Header carrying the repository Git object format (`sha1` or `sha256`) on
 /// streaming binary compute endpoints (`receive-pack`, `upload-pack`).
 pub const HEADER_OBJECT_FORMAT: &str = "x-prusik-object-format";
-/// Optional header carrying the shared object-store key of a JSON-encoded
+/// Required header carrying the shared object-store key of a JSON-encoded
 /// `RepoGitSnapshot` on streaming binary compute endpoints.
 pub const HEADER_SNAPSHOT_KEY: &str = "x-prusik-snapshot-key";
 /// Structured header carrying the violated byte limit on HTTP `413` responses.
 pub const HEADER_SIZE_LIMIT: &str = "x-prusik-size-limit";
 
-/// JSON request payload for `POST /_internal/compute/archive` (matching
-/// `ComputeStreamSpec::Archive` fields without `kind`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArchiveComputeRequest {
-    pub repo_did: RepoDid,
-    pub object_format: ObjectFormat,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snapshot_key: Option<String>,
-    pub refspec: String,
-    pub prefix: String,
-    #[serde(default)]
-    pub format: String,
-    #[serde(default)]
-    pub git_wire: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub visibility: Option<Visibility>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub service_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub if_none_match: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub if_range: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub range: Option<String>,
-}
-
-/// Shared state backing server-side `/_internal/compute/*` handlers.
+/// Shared stateless state backing server-side `/_internal/compute/*` handlers.
 #[derive(Clone)]
 pub struct ComputeServerState {
     pub objects: Arc<dyn ObjectStore>,
-    pub meta: Option<Arc<dyn RepoMetaStore>>,
-    pub registry: Option<Arc<dyn RegistryStore>>,
     pub http: Arc<dyn HttpClient>,
     pub clock: Arc<dyn Clock>,
     pub entropy: Arc<dyn Entropy>,
-    pub shared_secret: Option<String>,
-    pub compaction_policy: CompactionPolicy,
+    pub shared_secret: String,
     pub max_body_bytes: usize,
+    pub pack_limits: PackLimits,
     pub request_timeout: Duration,
     pub max_concurrent_requests: usize,
 }
@@ -127,24 +98,15 @@ impl ComputeServerState {
 
         Ok(Self {
             objects,
-            meta: None,
-            registry: None,
             http: Arc::new(ReqwestHttpClient::new(http_limits)?),
             clock: Arc::new(SystemClock),
             entropy: Arc::new(OsEntropy),
-            shared_secret: Some(shared_secret),
-            compaction_policy: CompactionPolicy::default(),
+            shared_secret,
             max_body_bytes,
+            pack_limits: PackLimits::native_default(),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
         })
-    }
-
-    /// Overrides the LSM compaction policy used by
-    /// `/_internal/compute/compact`.
-    pub fn with_compaction_policy(mut self, compaction_policy: CompactionPolicy) -> Self {
-        self.compaction_policy = compaction_policy;
-        self
     }
 
     /// Overrides the inbound per-request wall-clock timeout enforced by
@@ -166,29 +128,25 @@ impl ComputeServerState {
     pub fn context(&self) -> ComputeContext {
         ComputeContext {
             objects: Arc::clone(&self.objects),
-            meta: self.meta.as_ref().map(Arc::clone),
-            registry: self.registry.as_ref().map(Arc::clone),
             http: Arc::clone(&self.http),
             clock: Arc::clone(&self.clock),
             entropy: Arc::clone(&self.entropy),
-            compaction_policy: self.compaction_policy,
-            pack_limits: PackLimits::native_default(),
+            pack_limits: self.pack_limits,
         }
     }
 }
 
-fn verify_compute_auth(headers: &HeaderMap, expected: Option<&str>) -> Result<(), Response> {
-    let Some(secret) = expected.filter(|s| !s.is_empty()) else {
-        return Err(wire_error_response(&WireError::not_found(
-            "internal compute offload endpoints are disabled",
-        )));
-    };
+fn verify_compute_auth(headers: &HeaderMap, expected: &str) -> Result<(), Response> {
     let provided = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "));
     match provided {
-        Some(token) if constant_time_eq(token.as_bytes(), secret.as_bytes()) => Ok(()),
+        Some(token)
+            if !expected.is_empty() && constant_time_eq(token.as_bytes(), expected.as_bytes()) =>
+        {
+            Ok(())
+        }
         _ => Err(wire_error_response(&WireError::auth_required(
             "missing or invalid compute bearer token",
         ))),
@@ -227,7 +185,7 @@ async fn read_json_body<T: serde::de::DeserializeOwned>(
     req: Request,
 ) -> Result<T, Response> {
     let (parts, body) = req.into_parts();
-    verify_compute_auth(&parts.headers, state.shared_secret.as_deref())?;
+    verify_compute_auth(&parts.headers, &state.shared_secret)?;
     let json_limit = state.max_body_bytes.min(DEFAULT_XRPC_MAX_BODY_BYTES);
     if parts
         .headers
@@ -399,9 +357,7 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-fn parse_repo_headers(
-    headers: &HeaderMap,
-) -> Result<(RepoDid, ObjectFormat, Option<String>), Response> {
+fn parse_repo_headers(headers: &HeaderMap) -> Result<(RepoDid, ObjectFormat, String), Response> {
     let Some(raw_repo_did) = header_str(headers, HEADER_REPO_DID) else {
         return Err(wire_error_response(&WireError::invalid_request(format!(
             "missing {HEADER_REPO_DID} header"
@@ -424,8 +380,13 @@ fn parse_repo_headers(
         )))
     })?;
 
-    let snapshot_key = header_str(headers, HEADER_SNAPSHOT_KEY).map(str::to_owned);
-    Ok((repo_did, object_format, snapshot_key))
+    let Some(snapshot_key) = header_str(headers, HEADER_SNAPSHOT_KEY) else {
+        return Err(wire_error_response(&WireError::invalid_request(format!(
+            "missing {HEADER_SNAPSHOT_KEY} header"
+        ))));
+    };
+
+    Ok((repo_did, object_format, snapshot_key.to_owned()))
 }
 
 async fn handle_compute_health() -> Response {
@@ -435,11 +396,10 @@ async fn handle_compute_health() -> Response {
     }))
 }
 
-/// Builds a standalone Axum [`Router`] exposing the `/_internal/compute/*`
-/// endpoints.
+/// Builds a standalone Axum [`Router`] exposing the 6 stateless
+/// `/_internal/compute/*` endpoints.
 pub fn compute_router(state: Arc<ComputeServerState>) -> Router {
     Router::new()
-        .route("/_internal/compute/ingest-pack", post(handle_ingest_pack))
         .route("/_internal/compute/receive-pack", post(handle_receive_pack))
         .route("/_internal/compute/compact", post(handle_compact))
         .route("/_internal/compute/remote-sync", post(handle_remote_sync))
@@ -483,28 +443,12 @@ where
         .await
 }
 
-async fn handle_ingest_pack(
-    State(state): State<Arc<ComputeServerState>>,
-    req: Request,
-) -> Response {
-    let payload: HeavyIngestRequest = match read_json_body(&state, req).await {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    let ctx = state.context();
-    let limit = ctx.pack_limits.max_pack_bytes;
-    match execute_ingest_pack(&ctx, payload).await {
-        Ok(summary) => json_ok_response(&summary),
-        Err(err) => wire_error_with_size_limit(&err, Some(limit)),
-    }
-}
-
 async fn handle_receive_pack(
     State(state): State<Arc<ComputeServerState>>,
     req: Request,
 ) -> Response {
     let (parts, body) = req.into_parts();
-    if let Err(resp) = verify_compute_auth(&parts.headers, state.shared_secret.as_deref()) {
+    if let Err(resp) = verify_compute_auth(&parts.headers, &state.shared_secret) {
         return resp;
     }
     let (repo_did, object_format, snapshot_key) = match parse_repo_headers(&parts.headers) {
@@ -534,7 +478,7 @@ async fn handle_receive_pack(
         Err(resp) => return resp,
     };
 
-    match execute_receive_pack(&ctx, repo_did, object_format, snapshot_key, &decoded_body).await {
+    match execute_receive_pack(&ctx, repo_did, object_format, &snapshot_key, &decoded_body).await {
         Ok(result) => json_ok_response(&result),
         Err(err) => wire_error_with_size_limit(&err, Some(ctx.pack_limits.max_pack_bytes)),
     }
@@ -546,7 +490,7 @@ async fn handle_compact(State(state): State<Arc<ComputeServerState>>, req: Reque
         Err(resp) => return resp,
     };
     match execute_compact(&state.context(), payload).await {
-        Ok(summary) => json_ok_response(&summary),
+        Ok(result) => json_ok_response(&result),
         Err(err) => wire_error_response(&err),
     }
 }
@@ -585,7 +529,7 @@ async fn handle_upload_pack(
     req: Request,
 ) -> Response {
     let (parts, body) = req.into_parts();
-    if let Err(resp) = verify_compute_auth(&parts.headers, state.shared_secret.as_deref()) {
+    if let Err(resp) = verify_compute_auth(&parts.headers, &state.shared_secret) {
         return resp;
     }
     let (repo_did, object_format, snapshot_key) = match parse_repo_headers(&parts.headers) {
@@ -608,7 +552,7 @@ async fn handle_upload_pack(
     };
 
     let ctx = state.context();
-    match execute_upload_pack(&ctx, repo_did, object_format, snapshot_key, &decoded_body).await {
+    match execute_upload_pack(&ctx, repo_did, object_format, &snapshot_key, &decoded_body).await {
         Ok(reply) => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/x-git-upload-pack-result")
@@ -626,31 +570,9 @@ async fn handle_archive(State(state): State<Arc<ComputeServerState>>, req: Reque
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let format = if payload.git_wire {
-        ArchiveFormat::parse_git(&payload.format)
-    } else {
-        ArchiveFormat::parse_xrpc(&payload.format)
-    };
-    let format = match format {
-        Ok(fmt) => fmt,
-        Err(err) => return wire_error_response(&WireError::from(err)),
-    };
 
     let ctx = state.context();
-    let archive = match execute_archive(
-        &ctx,
-        payload.repo_did.clone(),
-        payload.object_format,
-        payload.snapshot_key,
-        GetArchiveParams {
-            refspec: payload.refspec,
-            prefix: payload.prefix,
-            format,
-            max_archive_bytes: None,
-        },
-    )
-    .await
-    {
+    let archive = match execute_archive(&ctx, &payload).await {
         Ok(archive) => archive,
         Err(err) => {
             return wire_error_with_size_limit(
@@ -660,39 +582,46 @@ async fn handle_archive(State(state): State<Arc<ComputeServerState>>, req: Reque
         }
     };
 
-    let core_resp = if payload.git_wire {
-        format_git_upload_archive_response(&archive.bytes)
-    } else {
-        let mut synthetic_headers = HeaderMap::new();
-        if let Some(val) = payload.if_none_match.as_deref()
-            && let Ok(hv) = HeaderValue::from_str(val)
-        {
-            synthetic_headers.insert(header::IF_NONE_MATCH, hv);
+    let core_resp = match &payload.wire {
+        ArchiveWireMode::GitUploadArchive => format_git_upload_archive_response(&archive.bytes),
+        ArchiveWireMode::Xrpc {
+            visibility,
+            service_url,
+            if_none_match,
+            if_range,
+            range,
+        } => {
+            let mut synthetic_headers = HeaderMap::new();
+            if let Some(val) = if_none_match.as_deref()
+                && let Ok(hv) = HeaderValue::from_str(val)
+            {
+                synthetic_headers.insert(header::IF_NONE_MATCH, hv);
+            }
+            if let Some(val) = if_range.as_deref()
+                && let Ok(hv) = HeaderValue::from_str(val)
+            {
+                synthetic_headers.insert(header::IF_RANGE, hv);
+            }
+            if let Some(val) = range.as_deref()
+                && let Ok(hv) = HeaderValue::from_str(val)
+            {
+                synthetic_headers.insert(header::RANGE, hv);
+            }
+            let synthetic_req = CoreRequest {
+                method: http::Method::GET,
+                path: "/xrpc/org.tangled.git.getArchive".to_owned(),
+                query: None,
+                headers: synthetic_headers,
+                body: Bytes::new(),
+            };
+            format_xrpc_archive_response(
+                &synthetic_req,
+                &payload.repo_did,
+                *visibility,
+                service_url,
+                archive,
+            )
         }
-        if let Some(val) = payload.if_range.as_deref()
-            && let Ok(hv) = HeaderValue::from_str(val)
-        {
-            synthetic_headers.insert(header::IF_RANGE, hv);
-        }
-        if let Some(val) = payload.range.as_deref()
-            && let Ok(hv) = HeaderValue::from_str(val)
-        {
-            synthetic_headers.insert(header::RANGE, hv);
-        }
-        let synthetic_req = CoreRequest {
-            method: http::Method::GET,
-            path: "/xrpc/org.tangled.git.getArchive".to_owned(),
-            query: None,
-            headers: synthetic_headers,
-            body: Bytes::new(),
-        };
-        format_xrpc_archive_response(
-            &synthetic_req,
-            &payload.repo_did,
-            payload.visibility.unwrap_or(Visibility::Private),
-            payload.service_url.as_deref().unwrap_or(""),
-            archive,
-        )
     };
 
     core_bytes_response_to_axum(core_resp)
@@ -700,60 +629,62 @@ async fn handle_archive(State(state): State<Arc<ComputeServerState>>, req: Reque
 
 #[cfg(test)]
 mod tests {
-    use prusik_ports::{ComputeOffload, HostedRepo, PortError, PutOptions};
-    use prusik_testutil::git_fixtures::{compute_object_oid, make_commit, make_tree};
-    use prusik_testutil::write_pack_from_objects;
-    use prusik_types::{
-        AccountDid, BranchName, ContributionPolicy, ObjectFormat, ObjectKind, RepoName, RepoRkey,
-        Visibility,
+    use std::collections::BTreeMap;
+
+    use prusik_git::{ingest_pack, pack_object_key, write_flush, write_str};
+    use prusik_ports::{
+        OffloadedCompactionResult, OffloadedReceivePackResult, PackMeta, PackState, PutOptions,
+        RemoteSyncSummary, RepoGitSnapshot,
     };
-    use tokio::net::TcpListener;
+    use prusik_testutil::git_fixtures::{
+        build_receive_pack_body, compute_object_oid, make_commit, make_tree,
+    };
+    use prusik_testutil::write_pack_from_objects;
+    use prusik_types::{BranchName, ObjectFormat, ObjectKind, Oid, RefName, Visibility};
     use tower::ServiceExt;
-    use url::Url;
 
     use super::*;
-    use crate::{HttpComputeOffload, ObjectStoreAdapter, SqliteRegistryStore, SqliteRepoMetaStore};
+    use crate::ObjectStoreAdapter;
 
-    fn test_compute_state(secret: Option<&str>) -> Arc<ComputeServerState> {
-        Arc::new(ComputeServerState {
-            objects: Arc::new(ObjectStoreAdapter::in_memory()),
-            meta: Some(Arc::new(SqliteRepoMetaStore::in_memory())),
-            registry: Some(Arc::new(SqliteRegistryStore::in_memory().unwrap())),
-            http: Arc::new(
-                ReqwestHttpClient::new(HttpLimits {
+    fn test_compute_state(secret: &str, max_body_bytes: usize) -> Arc<ComputeServerState> {
+        Arc::new(
+            ComputeServerState::stateless(
+                Arc::new(ObjectStoreAdapter::in_memory()),
+                HttpLimits {
                     block_private_addresses: false,
                     ..HttpLimits::default()
-                })
-                .unwrap(),
-            ),
-            clock: Arc::new(SystemClock),
-            entropy: Arc::new(OsEntropy),
-            shared_secret: secret.map(str::to_owned),
-            compaction_policy: CompactionPolicy::default(),
-            max_body_bytes: crate::DEFAULT_MAX_BODY_BYTES,
-            request_timeout: DEFAULT_REQUEST_TIMEOUT,
-            max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
-        })
+                },
+                secret,
+                max_body_bytes,
+            )
+            .unwrap(),
+        )
     }
 
     #[tokio::test]
-    async fn compute_endpoints_return_404_when_disabled_and_401_on_bad_auth() {
-        let disabled = compute_router(test_compute_state(None));
-        let resp = disabled
+    async fn compute_endpoints_reject_bad_auth_missing_snapshot_and_removed_ingest_pack() {
+        let app = compute_router(test_compute_state(
+            "s3cr3t-compute",
+            crate::DEFAULT_MAX_BODY_BYTES,
+        ));
+
+        // Removed `/_internal/compute/ingest-pack` route returns 404.
+        let removed = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method(http::Method::POST)
-                    .uri("/_internal/compute/compact")
-                    .header(header::AUTHORIZATION, "Bearer anything")
+                    .uri("/_internal/compute/ingest-pack")
+                    .header(header::AUTHORIZATION, "Bearer s3cr3t-compute")
                     .body(Body::from("{}"))
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(removed.status(), StatusCode::NOT_FOUND);
 
-        let enabled = compute_router(test_compute_state(Some("s3cr3t-compute")));
-        let no_auth = enabled
+        // Missing or wrong bearer auth returns 401.
+        let no_auth = app
             .clone()
             .oneshot(
                 Request::builder()
@@ -766,7 +697,8 @@ mod tests {
             .unwrap();
         assert_eq!(no_auth.status(), StatusCode::UNAUTHORIZED);
 
-        let wrong_auth = enabled
+        let wrong_auth = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method(http::Method::POST)
@@ -778,173 +710,72 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(wrong_auth.status(), StatusCode::UNAUTHORIZED);
-    }
 
-    #[tokio::test]
-    async fn stateless_compute_fails_fast_without_snapshot_and_reports_structured_size_limit() {
-        let state = Arc::new(
-            ComputeServerState::stateless(
-                Arc::new(ObjectStoreAdapter::in_memory()),
-                HttpLimits::default(),
-                "stateless-secret",
-                64,
+        // Missing snapshot header on streaming endpoints returns 400.
+        let missing_snap_hdr = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(http::Method::POST)
+                    .uri("/_internal/compute/receive-pack")
+                    .header(header::AUTHORIZATION, "Bearer s3cr3t-compute")
+                    .header(HEADER_REPO_DID, "did:plc:nosnapshot")
+                    .header(HEADER_OBJECT_FORMAT, "sha1")
+                    .body(Body::empty())
+                    .unwrap(),
             )
-            .unwrap(),
-        );
-        assert!(state.meta.is_none());
-        assert!(state.registry.is_none());
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = compute_router(state);
-        let server_task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let client = HttpComputeOffload::new(
-            Url::parse(&format!("http://{addr}")).unwrap(),
-            "stateless-secret",
-        )
-        .unwrap();
-
-        // Missing snapshot_key on stateless compute fails fast with 400
-        // InvalidInput.
-        let missing_snap = client
-            .run_compaction(CompactionRequest {
-                repo_did: RepoDid::new("did:plc:nosnapshot").unwrap(),
-                object_format: None,
-                snapshot_key: None,
-            })
             .await
-            .unwrap_err();
-        assert!(
-            matches!(missing_snap, PortError::InvalidInput(_)),
-            "expected InvalidInput, got {missing_snap:?}"
-        );
+            .unwrap();
+        assert_eq!(missing_snap_hdr.status(), StatusCode::BAD_REQUEST);
 
-        // Request body exceeding max_body_bytes=64 emits X-Prusik-Size-Limit:
-        // 64 and HttpComputeOffload maps it structurally into
-        // PortError::TooLarge { limit: 64 }.
-        let oversized = client
-            .run_compaction(CompactionRequest {
-                repo_did: RepoDid::new("did:plc:oversizedreq1234567890").unwrap(),
-                object_format: Some(ObjectFormat::Sha1),
-                snapshot_key: Some(
-                    "staging/snapshots/very-long-key-exceeding-64-bytes.json".into(),
-                ),
-            })
+        // Missing snapshot_key JSON field on compact fails deserialization with
+        // 400.
+        let missing_snap_json = app
+            .oneshot(
+                Request::builder()
+                    .method(http::Method::POST)
+                    .uri("/_internal/compute/compact")
+                    .header(header::AUTHORIZATION, "Bearer s3cr3t-compute")
+                    .body(Body::from(
+                        r#"{"repo_did":"did:plc:nosnapshot","object_format":"sha1"}"#,
+                    ))
+                    .unwrap(),
+            )
             .await
-            .unwrap_err();
-        assert_eq!(oversized, PortError::TooLarge { limit: 64 });
-
-        server_task.abort();
+            .unwrap();
+        assert_eq!(missing_snap_json.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
-    async fn http_compute_offload_client_roundtrips_ingest_and_rejects_bad_auth() {
-        let state = test_compute_state(Some("top-secret-key"));
-        let repo = HostedRepo {
-            did: RepoDid::new("did:plc:computerepo").unwrap(),
-            owner: AccountDid::new("did:plc:alice").unwrap(),
-            rkey: RepoRkey::new("demo").unwrap(),
-            name: RepoName::new("demo").unwrap(),
+    async fn stateless_compute_reports_structured_size_limit_header() {
+        let app = compute_router(test_compute_state("stateless-secret", 64));
+        let body = serde_json::to_vec(&CompactionRequest {
+            repo_did: RepoDid::new("did:plc:oversizedreq1234567890").unwrap(),
             object_format: ObjectFormat::Sha1,
-            visibility: Visibility::Public,
-            contribution_policy: ContributionPolicy::Anyone,
-            default_branch: BranchName::new("main").unwrap(),
-            description: None,
-            created_at_secs: 1_700_000_000,
-        };
-        state
-            .meta
-            .as_ref()
-            .unwrap()
-            .create_repo(repo.clone())
+            snapshot_key: "staging/snapshots/very-long-key-exceeding-64-bytes.json".into(),
+        })
+        .unwrap();
+        assert!(body.len() > 64);
+
+        let oversized = app
+            .oneshot(
+                Request::builder()
+                    .method(http::Method::POST)
+                    .uri("/_internal/compute/compact")
+                    .header(header::AUTHORIZATION, "Bearer stateless-secret")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
             .await
             .unwrap();
-        state
-            .registry
-            .as_ref()
-            .unwrap()
-            .register_repo(repo.clone())
-            .await
-            .unwrap();
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = compute_router(Arc::clone(&state));
-        let server_task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let base_url = Url::parse(&format!("http://{addr}")).unwrap();
-        let client = HttpComputeOffload::new(base_url, "top-secret-key").unwrap();
-        assert!(!format!("{client:?}").contains("top-secret-key"));
-
-        let fmt = ObjectFormat::Sha1;
-        let blob = b"hello offloaded compute!\n";
-        let blob_oid = compute_object_oid(fmt, ObjectKind::Blob, blob);
-        let tree = make_tree(&[("100644", "README.md", blob_oid)]);
-        let tree_oid = compute_object_oid(fmt, ObjectKind::Tree, &tree);
-        let commit = make_commit(tree_oid, &[], 1_700_000_000, "initial compute commit\n");
-        let commit_oid = compute_object_oid(fmt, ObjectKind::Commit, &commit);
-        let (pack_bytes, _) = write_pack_from_objects(
-            fmt,
-            &[
-                (ObjectKind::Blob, blob.as_slice()),
-                (ObjectKind::Tree, &tree),
-                (ObjectKind::Commit, &commit),
-            ],
+        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            oversized
+                .headers()
+                .get(HEADER_SIZE_LIMIT)
+                .and_then(|v| v.to_str().ok()),
+            Some("64")
         );
-        let staging_key = "staging/packs/test-ingest.pack".to_owned();
-        state
-            .objects
-            .put(&staging_key, pack_bytes, PutOptions::default())
-            .await
-            .unwrap();
-
-        let summary = client
-            .ingest_heavy_pack(HeavyIngestRequest {
-                repo_did: repo.did.clone(),
-                object_format: fmt,
-                staging_key: Some(staging_key),
-                ref_commands: Vec::new(),
-                snapshot_key: None,
-            })
-            .await
-            .unwrap();
-        assert_eq!(summary.object_count, 3);
-        assert_eq!(summary.objects.len(), 3);
-        assert_eq!(summary.commits.len(), 1);
-        assert_eq!(summary.commits[0].oid, commit_oid);
-        let stored_key = summary.pack_key.as_deref().unwrap();
-        assert!(state.objects.head(stored_key).await.unwrap().is_some());
-
-        let bad_client =
-            HttpComputeOffload::new(Url::parse(&format!("http://{addr}")).unwrap(), "wrong")
-                .unwrap();
-        let err = bad_client
-            .run_compaction(CompactionRequest {
-                repo_did: repo.did.clone(),
-                object_format: None,
-                snapshot_key: None,
-            })
-            .await
-            .unwrap_err();
-        assert!(matches!(err, PortError::Unauthorized(_)));
-
-        let http_client = reqwest::Client::new();
-        let unauth_rp = http_client
-            .post(format!("http://{addr}/_internal/compute/receive-pack"))
-            .header(HEADER_REPO_DID, repo.did.as_str())
-            .header(HEADER_OBJECT_FORMAT, "sha1")
-            .body(Vec::new())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(unauth_rp.status(), StatusCode::UNAUTHORIZED);
-
-        server_task.abort();
     }
 
     #[tokio::test]
@@ -987,9 +818,6 @@ mod tests {
 
         use flate2::Compression;
         use flate2::write::GzEncoder;
-        use prusik_ports::{OffloadedReceivePackResult, RepoGitSnapshot};
-        use prusik_testutil::git_fixtures::build_receive_pack_body;
-        use prusik_types::Oid;
 
         let objects = Arc::new(ObjectStoreAdapter::in_memory());
         let repo_did = RepoDid::new("did:plc:streamgzip01").unwrap();
@@ -1064,7 +892,15 @@ mod tests {
             .unwrap();
         let parsed: OffloadedReceivePackResult = serde_json::from_slice(&ok_bytes).unwrap();
         assert!(parsed.unpack_error.is_none());
-        assert_eq!(parsed.pack.unwrap().object_count, 1);
+        let pack = parsed.pack.unwrap();
+        assert_eq!(pack.object_count, 1);
+        assert!(
+            objects
+                .head(&pack_object_key(&repo_did, &pack.pack_id))
+                .await
+                .unwrap()
+                .is_some()
+        );
 
         // 2. Small compressed gzip bomb expanding past 32 KiB fails with 413 +
         //    HEADER_SIZE_LIMIT.
@@ -1099,16 +935,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stateless_compute_executes_local_fork_upload_pack_and_archive() {
-        use std::collections::BTreeMap;
-
-        use base64::Engine as _;
-        use base64::engine::general_purpose::STANDARD as BASE64;
-        use prusik_core::ComputeStreamSpec;
-        use prusik_git::{ingest_pack, pack_object_key, write_flush, write_str};
-        use prusik_ports::{PackMeta, PackState, RepoGitSnapshot};
-        use prusik_types::RefName;
-
+    async fn stateless_compute_executes_compact_local_fork_upload_pack_and_archive() {
         let objects = Arc::new(ObjectStoreAdapter::in_memory());
         let src_did = RepoDid::new("did:plc:statelesssrc01").unwrap();
         let dst_did = RepoDid::new("did:plc:statelessdst01").unwrap();
@@ -1116,6 +943,7 @@ mod tests {
 
         let blob = b"hello stateless compute stream\n";
         let blob_oid = compute_object_oid(fmt, ObjectKind::Blob, blob);
+        let orphan_blob = b"unreachable orphan pruned by compact\n";
         let tree = make_tree(&[("100644", "README.md", blob_oid)]);
         let tree_oid = compute_object_oid(fmt, ObjectKind::Tree, &tree);
         let commit = make_commit(tree_oid, &[], 1_700_000_000, "stateless initial\n");
@@ -1124,6 +952,7 @@ mod tests {
             fmt,
             &[
                 (ObjectKind::Blob, blob.as_slice()),
+                (ObjectKind::Blob, orphan_blob.as_slice()),
                 (ObjectKind::Tree, &tree),
                 (ObjectKind::Commit, &commit),
             ],
@@ -1187,30 +1016,65 @@ mod tests {
             )
             .unwrap(),
         );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         let app = compute_service_router(state);
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
 
-        let client = HttpComputeOffload::new(
-            Url::parse(&format!("http://{addr}")).unwrap(),
-            "stream-secret",
-        )
-        .unwrap();
-
-        // 1. POST /_internal/compute/local-fork via
-        //    ComputeOffload::run_local_fork
-        let fork_summary = client
-            .run_local_fork(LocalForkRequest {
-                source_repo_did: src_did.clone(),
-                dest_repo_did: dst_did.clone(),
-                object_format: fmt,
-                snapshot_key: snapshot_key.clone(),
-            })
+        // 1. POST /_internal/compute/compact prunes orphan blob and returns a
+        //    stateless CompactionPlan.
+        let compact_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(http::Method::POST)
+                    .uri("/_internal/compute/compact")
+                    .header(header::AUTHORIZATION, "Bearer stream-secret")
+                    .body(Body::from(
+                        serde_json::to_vec(&CompactionRequest {
+                            repo_did: src_did.clone(),
+                            object_format: fmt,
+                            snapshot_key: snapshot_key.clone(),
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
             .await
             .unwrap();
+        assert_eq!(compact_resp.status(), StatusCode::OK);
+        let compact_body = axum::body::to_bytes(compact_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let compact_res: OffloadedCompactionResult = serde_json::from_slice(&compact_body).unwrap();
+        assert_eq!(compact_res.summary.objects_kept, 3);
+        assert_eq!(compact_res.summary.objects_pruned, 1);
+        assert_eq!(compact_res.summary.packs_retired, 1);
+        assert!(compact_res.plan.is_some());
+
+        // 2. POST /_internal/compute/local-fork writes pack for dest_repo_did.
+        let fork_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(http::Method::POST)
+                    .uri("/_internal/compute/local-fork")
+                    .header(header::AUTHORIZATION, "Bearer stream-secret")
+                    .body(Body::from(
+                        serde_json::to_vec(&LocalForkRequest {
+                            source_repo_did: src_did.clone(),
+                            dest_repo_did: dst_did.clone(),
+                            object_format: fmt,
+                            snapshot_key: snapshot_key.clone(),
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fork_resp.status(), StatusCode::OK);
+        let fork_body = axum::body::to_bytes(fork_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let fork_summary: RemoteSyncSummary = serde_json::from_slice(&fork_body).unwrap();
         assert_eq!(fork_summary.object_format, fmt);
         assert_eq!(
             fork_summary
@@ -1220,11 +1084,11 @@ mod tests {
         );
         let fork_pack = fork_summary.pack.expect("local fork wrote pack");
         assert_eq!(fork_pack.object_count, 3);
-        let fork_pack_key = fork_pack.pack_key.as_deref().unwrap();
-        assert!(fork_pack_key.contains(dst_did.as_str()));
-        assert!(objects.head(fork_pack_key).await.unwrap().is_some());
+        let fork_pack_key = pack_object_key(&dst_did, &fork_pack.pack_id);
+        assert!(objects.head(&fork_pack_key).await.unwrap().is_some());
 
-        // 2. POST /_internal/compute/upload-pack via stream_compute_spec
+        // 3. POST /_internal/compute/upload-pack streams raw Git v2 fetch
+        //    reply.
         let mut up_req = Vec::new();
         write_str(&mut up_req, "command=fetch\n").unwrap();
         up_req.extend_from_slice(b"0001");
@@ -1232,13 +1096,19 @@ mod tests {
         write_str(&mut up_req, "done\n").unwrap();
         write_flush(&mut up_req);
 
-        let up_resp = client
-            .stream_compute_spec(&ComputeStreamSpec::UploadPack {
-                repo_did: src_did.clone(),
-                object_format: fmt,
-                snapshot_key: snapshot_key.clone(),
-                request_body_b64: BASE64.encode(&up_req),
-            })
+        let up_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(http::Method::POST)
+                    .uri("/_internal/compute/upload-pack")
+                    .header(header::AUTHORIZATION, "Bearer stream-secret")
+                    .header(HEADER_REPO_DID, src_did.as_str())
+                    .header(HEADER_OBJECT_FORMAT, "sha1")
+                    .header(HEADER_SNAPSHOT_KEY, &snapshot_key)
+                    .body(Body::from(up_req))
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(up_resp.status(), StatusCode::OK);
@@ -1256,26 +1126,40 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("no-cache")
         );
-        let up_body = up_resp.bytes().await.unwrap();
+        let up_body = axum::body::to_bytes(up_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
         assert!(up_body.windows(4).any(|w| w == b"PACK"));
 
-        // 3. POST /_internal/compute/archive (XRPC tar.gz + 304 conditional +
-        //    git_wire tar)
-        let xrpc_spec = ComputeStreamSpec::Archive {
+        // 4. POST /_internal/compute/archive (XRPC tar.gz + 304 conditional +
+        //    GitUploadArchive tar).
+        let xrpc_req = ArchiveComputeRequest {
             repo_did: src_did.clone(),
             object_format: fmt,
             snapshot_key: snapshot_key.clone(),
             refspec: "main".into(),
             prefix: "demo".into(),
             format: "tar.gz".into(),
-            git_wire: false,
-            visibility: Some(Visibility::Public),
-            service_url: Some("https://knot.example.test".into()),
-            if_none_match: None,
-            if_range: None,
-            range: None,
+            wire: ArchiveWireMode::Xrpc {
+                visibility: Visibility::Public,
+                service_url: "https://knot.example.test".into(),
+                if_none_match: None,
+                if_range: None,
+                range: None,
+            },
         };
-        let arch_resp = client.stream_compute_spec(&xrpc_spec).await.unwrap();
+        let arch_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(http::Method::POST)
+                    .uri("/_internal/compute/archive")
+                    .header(header::AUTHORIZATION, "Bearer stream-secret")
+                    .body(Body::from(serde_json::to_vec(&xrpc_req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(arch_resp.status(), StatusCode::OK);
         assert_eq!(
             arch_resp
@@ -1290,46 +1174,56 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .unwrap()
             .to_owned();
-        let arch_bytes = arch_resp.bytes().await.unwrap();
+        let arch_bytes = axum::body::to_bytes(arch_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
         assert!(arch_bytes.starts_with(&[0x1f, 0x8b]));
 
         // Conditional If-None-Match returns 304 Not Modified.
-        let cond_resp = client
-            .stream_compute_spec(&ComputeStreamSpec::Archive {
-                repo_did: src_did.clone(),
-                object_format: fmt,
-                snapshot_key: snapshot_key.clone(),
-                refspec: "main".into(),
-                prefix: "demo".into(),
-                format: "tar.gz".into(),
-                git_wire: false,
-                visibility: Some(Visibility::Public),
-                service_url: Some("https://knot.example.test".into()),
+        let cond_req = ArchiveComputeRequest {
+            wire: ArchiveWireMode::Xrpc {
+                visibility: Visibility::Public,
+                service_url: "https://knot.example.test".into(),
                 if_none_match: Some(etag),
                 if_range: None,
                 range: None,
-            })
+            },
+            ..xrpc_req
+        };
+        let cond_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(http::Method::POST)
+                    .uri("/_internal/compute/archive")
+                    .header(header::AUTHORIZATION, "Bearer stream-secret")
+                    .body(Body::from(serde_json::to_vec(&cond_req).unwrap()))
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(cond_resp.status(), StatusCode::NOT_MODIFIED);
 
-        // git_wire=true with format="tar" returns ACK + sideband archive
+        // GitUploadArchive mode with format="tar" returns ACK + sideband
         // stream.
-        let git_wire_resp = client
-            .stream_compute_spec(&ComputeStreamSpec::Archive {
-                repo_did: src_did,
-                object_format: fmt,
-                snapshot_key,
-                refspec: "main".into(),
-                prefix: "demo".into(),
-                format: "tar".into(),
-                git_wire: true,
-                visibility: None,
-                service_url: None,
-                if_none_match: None,
-                if_range: None,
-                range: None,
-            })
+        let git_wire_req = ArchiveComputeRequest {
+            repo_did: src_did,
+            object_format: fmt,
+            snapshot_key,
+            refspec: "main".into(),
+            prefix: "demo".into(),
+            format: "tar".into(),
+            wire: ArchiveWireMode::GitUploadArchive,
+        };
+        let git_wire_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(http::Method::POST)
+                    .uri("/_internal/compute/archive")
+                    .header(header::AUTHORIZATION, "Bearer stream-secret")
+                    .body(Body::from(serde_json::to_vec(&git_wire_req).unwrap()))
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(git_wire_resp.status(), StatusCode::OK);
@@ -1340,9 +1234,9 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("application/x-git-upload-archive-result")
         );
-        let git_wire_bytes = git_wire_resp.bytes().await.unwrap();
+        let git_wire_bytes = axum::body::to_bytes(git_wire_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
         assert!(git_wire_bytes.starts_with(b"0008ACK\n0000"));
-
-        server.abort();
     }
 }

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use prusik_atproto::{K256Signer, multikey_secp256k1};
 use prusik_core::KnotConfig;
-use prusik_ports::{ComputeOffload, Entropy};
+use prusik_ports::Entropy;
 use prusik_ssh::{
     InProcessSshBackend, SshBackend, SshError, SshServerConfig, TrustedProxies,
     load_or_generate_host_key, serve as serve_ssh, write_secret_file,
@@ -21,8 +21,8 @@ use url::Url;
 
 use crate::cli::{ComputeArgs, ServeArgs, StorageArgs};
 use crate::{
-    ComputeServerState, HttpComputeOffload, HttpLimits, NativeKnot, ObjectStoreAdapter, OsEntropy,
-    S3Config, serve, serve_compute,
+    ComputeServerState, HttpLimits, NativeKnot, ObjectStoreAdapter, OsEntropy, S3Config, serve,
+    serve_compute,
 };
 
 pub async fn run_until_shutdown<F, Fut, T>(
@@ -138,25 +138,7 @@ pub fn load_or_generate_signer(
     Err("failed to generate valid secp256k1 signing key".to_owned())
 }
 
-fn build_compute_offload(cli: &ServeArgs) -> Result<Option<HttpComputeOffload>, String> {
-    let Some(offload_url) = &cli.compute_offload_url else {
-        return Ok(None);
-    };
-    let secret = cli
-        .compute_secret
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            "--compute-offload-url requires --compute-secret (PRUSIK_COMPUTE_SECRET)".to_owned()
-        })?;
-    let offload = HttpComputeOffload::new(offload_url.clone(), secret)
-        .map_err(|e| format!("invalid compute offload configuration: {e}"))?;
-
-    Ok(Some(offload))
-}
-
-pub fn build_config(cli: &ServeArgs) -> Result<(KnotConfig, Option<HttpComputeOffload>), String> {
-    let offload = build_compute_offload(cli)?;
+pub fn build_config(cli: &ServeArgs) -> Result<KnotConfig, String> {
     let service_url = match &cli.service_url {
         Some(url) => url.clone(),
         None => {
@@ -228,12 +210,8 @@ pub fn build_config(cli: &ServeArgs) -> Result<(KnotConfig, Option<HttpComputeOf
         max_owner_bytes: cli.quota_owner_bytes,
     };
     config.compaction_policy = cli.compaction.compaction_policy();
-    config.compute_offload_threshold_bytes = cli.compute_offload_threshold_bytes;
-    config.compute_offload = offload
-        .clone()
-        .map(|client| Arc::new(client) as Arc<dyn ComputeOffload>);
 
-    Ok((config, offload))
+    Ok(config)
 }
 
 pub fn build_object_store(storage: &StorageArgs) -> Result<(ObjectStoreAdapter, String), String> {
@@ -278,7 +256,6 @@ pub fn build_compute_state(cli: &ComputeArgs) -> Result<(Arc<ComputeServerState>
         cli.max_body_bytes,
     )
     .map_err(|e| format!("failed to initialize compute server state: {e}"))?
-    .with_compaction_policy(cli.compaction.compaction_policy())
     .with_request_timeout(cli.runtime.request_timeout())
     .with_max_concurrent_requests(cli.runtime.max_concurrent_requests());
 
@@ -324,7 +301,7 @@ where
         )
     })?;
 
-    let (config, offload_http) = build_config(&cli)?;
+    let config = build_config(&cli)?;
     let (signer, key_source) = load_or_generate_signer(
         cli.signing_key_hex.as_deref(),
         cli.signing_key_file.as_deref(),
@@ -339,8 +316,6 @@ where
             .with_max_body_bytes(cli.max_body_bytes)
             .with_request_timeout(cli.runtime.request_timeout())
             .with_max_concurrent_requests(cli.runtime.max_concurrent_requests())
-            .with_compute_secret(cli.compute_secret.clone())
-            .with_compute_offload_http(offload_http)
             .with_compaction_interval(Duration::from_secs(cli.compaction_interval_secs.max(1))),
     );
 

@@ -50,7 +50,6 @@ impl LiveKnot {
         signer: K256Signer,
         http_client: Arc<dyn HttpClient>,
         configure: impl FnOnce(&mut KnotConfig),
-        compute_secret: Option<String>,
         max_body_bytes: Option<usize>,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -63,9 +62,8 @@ impl LiveKnot {
         configure(&mut config);
 
         let objects = ObjectStoreAdapter::local_fs(dir.path().join("objects")).unwrap();
-        let mut knot = NativeKnot::open_with_http(config, dir.path(), objects, http_client, signer)
-            .unwrap()
-            .with_compute_secret(compute_secret);
+        let mut knot =
+            NativeKnot::open_with_http(config, dir.path(), objects, http_client, signer).unwrap();
         if let Some(limit) = max_body_bytes {
             knot = knot.with_max_body_bytes(limit);
         }

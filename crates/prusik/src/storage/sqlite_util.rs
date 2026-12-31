@@ -104,10 +104,6 @@ impl SqliteExt for Connection {
     }
 }
 
-pub fn clamping_u32(v: i64) -> u32 {
-    v.max(0) as u32
-}
-
 pub fn clamping_u64(v: i64) -> u64 {
     v.max(0) as u64
 }

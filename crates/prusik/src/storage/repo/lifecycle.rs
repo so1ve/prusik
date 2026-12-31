@@ -1,6 +1,6 @@
 use prusik_macros::FromRow;
 use prusik_ports::{HandoverRecord, ImportState, PortError};
-use prusik_types::{HandoverPhase, ImportStatusKind, KnotId, RepoDid, StorageUsage, UnixSeconds};
+use prusik_types::{HandoverPhase, ImportStatusKind, KnotId, StorageUsage, UnixSeconds};
 use rusqlite::{Connection, params};
 
 use crate::storage::sqlite_util::{SqliteExt, clamping_u64};
@@ -15,6 +15,17 @@ struct ImportStateRow {
     updated_at: UnixSeconds,
 }
 
+impl From<ImportStateRow> for ImportState {
+    fn from(row: ImportStateRow) -> Self {
+        Self {
+            source_url: row.source_url,
+            status: row.status,
+            message: row.message,
+            updated_at: row.updated_at,
+        }
+    }
+}
+
 #[derive(FromRow)]
 struct HandoverRow {
     #[row(from_str)]
@@ -26,21 +37,24 @@ struct HandoverRow {
     updated_at: UnixSeconds,
 }
 
-pub(super) fn get_import_state(
-    conn: &Connection,
-    repo_did: RepoDid,
-) -> Result<Option<ImportState>, PortError> {
+impl From<HandoverRow> for HandoverRecord {
+    fn from(row: HandoverRow) -> Self {
+        Self {
+            target_knot: row.target_knot,
+            target_url: row.target_url,
+            phase: row.phase,
+            updated_at: row.updated_at,
+        }
+    }
+}
+
+pub(super) fn get_import_state(conn: &Connection) -> Result<Option<ImportState>, PortError> {
     let row = conn.fetch_opt::<ImportStateRow>(
         "SELECT source_url, status, message, updated_at FROM import_state WHERE id = 1",
         [],
     )?;
-    Ok(row.map(|r| ImportState {
-        repo: repo_did,
-        source_url: r.source_url,
-        status: r.status,
-        message: r.message,
-        updated_at: r.updated_at,
-    }))
+
+    Ok(row.map(ImportState::from))
 }
 
 pub(super) fn put_import_state(conn: &Connection, state: &ImportState) -> Result<(), PortError> {
@@ -57,21 +71,13 @@ pub(super) fn put_import_state(conn: &Connection, state: &ImportState) -> Result
     Ok(())
 }
 
-pub(super) fn get_handover(
-    conn: &Connection,
-    repo_did: RepoDid,
-) -> Result<Option<HandoverRecord>, PortError> {
+pub(super) fn get_handover(conn: &Connection) -> Result<Option<HandoverRecord>, PortError> {
     let row = conn.fetch_opt::<HandoverRow>(
         "SELECT target_knot, target_url, phase, updated_at FROM handover_state WHERE id = 1",
         [],
     )?;
-    Ok(row.map(|r| HandoverRecord {
-        repo: repo_did,
-        target_knot: r.target_knot,
-        target_url: r.target_url,
-        phase: r.phase,
-        updated_at: r.updated_at,
-    }))
+
+    Ok(row.map(HandoverRecord::from))
 }
 
 pub(super) fn put_handover(conn: &Connection, record: &HandoverRecord) -> Result<(), PortError> {

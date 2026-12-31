@@ -8,7 +8,6 @@ repository.workspace = true
 license.workspace = true
 
 [dependencies]
-base64.workspace = true
 bytes.workspace = true
 futures.workspace = true
 getrandom.workspace = true
@@ -20,7 +19,6 @@ prusik-core.workspace = true
 prusik-git.workspace = true
 prusik-ports.workspace = true
 prusik-protocol.workspace = true
-prusik-reads.workspace = true
 prusik-types.workspace = true
 reqwest.workspace = true
 russh.workspace = true
@@ -34,6 +32,7 @@ tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 prusik-testutil.workspace = true
 
 [lints]

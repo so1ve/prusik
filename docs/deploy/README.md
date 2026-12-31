@@ -40,14 +40,18 @@ Skip `PRUSIK_COMPUTE_SECRET` if you are deploying the default Workers Paid setup
 
 ## What compute offload handles
 
-When Cloudflare Containers or Google Cloud Run is attached, the edge Worker keeps serving XRPC, ATProto sync, Firehose WebSockets, Git LFS, and small Git operations. Heavy work runs on `prusik compute` against the shared R2 bucket and returns indexes to `RepoDO`:
+Compute offload is a Cloudflare Workers feature (standalone `prusik serve` handles all Git workloads natively in-process). When Cloudflare Containers or Google Cloud Run is attached, the edge Worker keeps serving XRPC, ATProto sync, Firehose WebSockets, Git LFS, and small Git operations inline inside WASM + `RepoDO`.
 
-- **Heavy pack ingestion** (`POST /_internal/compute/ingest-pack`): unpacks packs larger than `PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES` (8 MiB by default), including thin-pack delta resolution.
-- **Large streaming pushes** (`POST /_internal/compute/receive-pack`): streams pushes over 64 MiB using an R2-staged git snapshot.
-- **LSM packfile compaction** (`POST /_internal/compute/compact`): merges L0 packs into compacted levels.
-- **Remote fork and import sync** (`POST /_internal/compute/remote-sync`): fetches and indexes objects from upstream Git remotes.
+Once an incoming push or active repository pack set exceeds `PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES` (8 MiB by default), the Worker offloads heavy work to stateless `prusik compute` backed by the same R2 bucket. `RepoDO` streams point-in-time Git metadata snapshots directly to R2 under `staging/snapshots/` (switching to R2 multipart uploads for large snapshots), and `prusik compute` spills pack indexes above 2,000 rows out-of-band as compact NDJSON under `staging/indexes/` so `RepoDO` can commit them in bounded SQLite chunks:
 
-Git read XRPC views and `git-upload-pack` run inline in `RepoDO` and WASM on the Worker.
+- **Streaming push unpack and indexing** (`POST /_internal/compute/receive-pack`): streams pushes above the offload threshold (gzip-compressed on the wire) against an R2-staged git snapshot, resolves thin-pack deltas, writes the self-contained packfile to R2, and returns an inline or R2-staged NDJSON index.
+- **LSM packfile compaction and reachability GC** (`POST /_internal/compute/compact`): compacts active packs against an R2-staged git snapshot, writes the consolidated L1 pack (and optional staged NDJSON index) to R2, and returns a stateless `CompactionPlan` for `RepoDO` to commit.
+- **Remote fork and import sync** (`POST /_internal/compute/remote-sync`): fetches and indexes objects from upstream Git remotes over Smart HTTP.
+- **Local repository forks** (`POST /_internal/compute/local-fork`): builds a self-contained packfile for a new fork from the source repository's R2-staged git snapshot.
+- **Heavy clones and fetches** (`POST /_internal/compute/upload-pack`): streams `git-upload-pack` responses for large repositories directly from `prusik compute` against an R2-staged snapshot without buffering packfiles inside WASM isolates.
+- **Large Git archives** (`POST /_internal/compute/archive`): builds and streams `git-upload-archive` and XRPC `org.tangled.git.getArchive` responses from an R2-staged snapshot using native read budgets.
+
+Small Git pushes, small-repo `git-upload-pack` and archives, and interactive Git read XRPC views run inline in `RepoDO` and WASM on the Worker.
 
 ## Guides and reference
 

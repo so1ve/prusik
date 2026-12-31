@@ -7,7 +7,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::Args;
-use prusik_core::DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES;
 use prusik_git::{
     CompactionPolicy, DEFAULT_MAX_L0_BYTES, DEFAULT_MIN_L0_PACKS, DEFAULT_RETIRE_GRACE_SECS,
 };
@@ -62,8 +61,7 @@ pub struct StorageArgs {
     pub s3_allow_http: bool,
 }
 
-/// Shared LSM pack compaction policy flags flattened into both `prusik serve`
-/// and `prusik compute`.
+/// LSM pack compaction policy flags flattened into `prusik serve`.
 #[derive(Debug, Clone, Args)]
 pub struct CompactionArgs {
     /// Minimum active L0 pack count triggering compaction.
@@ -283,25 +281,6 @@ pub struct ServeArgs {
     )]
     pub max_body_bytes: usize,
 
-    /// Shared Bearer secret protecting `/_internal/compute/*` endpoints and
-    /// authenticating outbound compute-offload requests.
-    #[arg(long, env = "PRUSIK_COMPUTE_SECRET", hide_env_values = true)]
-    pub compute_secret: Option<String>,
-
-    /// Optional base URL of a dedicated external compute-offload service
-    /// (Cloudflare Containers, Cloud Run, AWS Lambda, or split compute node).
-    #[arg(long, env = "PRUSIK_COMPUTE_OFFLOAD_URL")]
-    pub compute_offload_url: Option<Url>,
-
-    /// Packfile byte threshold above which pushes delegate to
-    /// `--compute-offload-url` when configured (default: 8 MiB).
-    #[arg(
-        long,
-        env = "PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES",
-        default_value_t = DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES
-    )]
-    pub compute_offload_threshold_bytes: u64,
-
     /// Optional HTTP Basic admin secret (`admin:<secret>`) for `prusik admin`,
     /// `createInviteCode`, `repairHandover`, and foster seed endpoints.
     #[arg(long, env = "PRUSIK_ADMIN_SECRET", hide_env_values = true)]
@@ -369,9 +348,6 @@ pub struct ComputeArgs {
     pub storage: StorageArgs,
 
     #[command(flatten)]
-    pub compaction: CompactionArgs,
-
-    #[command(flatten)]
     pub runtime: ServerRuntimeArgs,
 
     /// Maximum HTTP request body size in bytes (defaults to 1 GiB + 1 MiB
@@ -428,26 +404,40 @@ mod tests {
     }
 
     #[test]
-    fn build_config_validates_dids_offload_secret_and_default_service_url() {
+    fn build_config_validates_dids_and_default_service_url() {
         let defaults = TestServeCli::try_parse_from(["serve"]).unwrap().args;
-        let (cfg, default_offload) = build_config(&defaults).unwrap();
+        let cfg = build_config(&defaults).unwrap();
         assert_eq!(cfg.service_url.as_str(), "http://localhost:5556/");
         assert_eq!(cfg.admission, AdmissionPolicy::Closed);
-        assert_eq!(cfg.runtime_profile, prusik_core::RuntimeProfile::Native);
-        assert!(default_offload.is_none());
+        assert!(cfg.compute_offload.is_none());
 
         // Invalid object format is rejected at CLI parse time.
         assert!(TestServeCli::try_parse_from(["serve", "--object-format", "md5"]).is_err());
 
-        // --compute-offload-url without --compute-secret fails validation.
-        let missing_secret = TestServeCli::try_parse_from([
-            "serve",
+        // Compute-offload flags are not accepted by native `prusik serve`.
+        for removed_flag in [
             "--compute-offload-url",
-            "http://127.0.0.1:9090",
-        ])
-        .unwrap()
-        .args;
-        assert!(build_config(&missing_secret).is_err());
+            "--compute-offload-threshold-bytes",
+            "--compute-secret",
+        ] {
+            assert!(
+                TestServeCli::try_parse_from(["serve", removed_flag, "value"]).is_err(),
+                "serve must reject {removed_flag}"
+            );
+        }
+
+        // Compaction policy flags are not accepted by stateless `prusik
+        // compute`.
+        assert!(
+            TestComputeCli::try_parse_from([
+                "compute",
+                "--compute-secret",
+                "secret",
+                "--compaction-min-l0-packs",
+                "4",
+            ])
+            .is_err()
+        );
 
         // Invalid admin DID fails validation.
         let bad_admin = TestServeCli::try_parse_from(["serve", "--admins", "not-a-did"])
@@ -455,7 +445,7 @@ mod tests {
             .args;
         assert!(build_config(&bad_admin).is_err());
 
-        // Full custom config succeeds and wires offload client.
+        // Full custom config succeeds.
         let full = TestServeCli::try_parse_from([
             "serve",
             "--hostname",
@@ -466,21 +456,16 @@ mod tests {
             "did:plc:alice,did:plc:bob",
             "--trusted-indexers",
             "did:web:idx1.example.com",
-            "--compute-secret",
-            "shared-secret",
-            "--compute-offload-url",
-            "http://127.0.0.1:9090",
             "--open-admission",
             "--object-format",
             "sha256",
         ])
         .unwrap()
         .args;
-        let (full_cfg, full_offload) = build_config(&full).unwrap();
+        let full_cfg = build_config(&full).unwrap();
         assert_eq!(full_cfg.admins.len(), 2);
         assert_eq!(full_cfg.trusted_indexers.len(), 1);
-        assert!(full_cfg.compute_offload.is_some());
-        assert!(full_offload.is_some());
+        assert!(full_cfg.compute_offload.is_none());
         assert_eq!(full_cfg.admission, AdmissionPolicy::Open);
         assert_eq!(full_cfg.default_object_format, ObjectFormat::Sha256);
     }
@@ -511,16 +496,17 @@ mod tests {
         .unwrap()
         .args;
         let (state, storage_desc) = build_compute_state(&valid).unwrap();
-        assert_eq!(state.shared_secret.as_deref(), Some("compute-secret-token"));
-        assert!(state.meta.is_none());
-        assert!(state.registry.is_none());
+        assert_eq!(state.shared_secret, "compute-secret-token");
         assert_eq!(state.max_body_bytes, DEFAULT_COMPUTE_MAX_BODY_BYTES);
+        assert_eq!(
+            state.pack_limits,
+            prusik_types::PackLimits::native_default()
+        );
         assert_eq!(state.request_timeout, DEFAULT_REQUEST_TIMEOUT);
         assert_eq!(
             state.max_concurrent_requests,
             DEFAULT_MAX_CONCURRENT_REQUESTS
         );
-        assert_eq!(state.compaction_policy, CompactionPolicy::default());
         let default_http = valid.runtime.http_limits(HttpLimits::compute_default());
         assert_eq!(default_http.connect_timeout, Duration::from_secs(10));
         assert_eq!(default_http.read_timeout, Duration::from_secs(60));
@@ -528,8 +514,8 @@ mod tests {
         assert!(storage_desc.starts_with("local-fs:"));
         assert!(!dir.path().join("signing.key").exists());
 
-        // Custom runtime, compaction, and HTTP timeout flags wire cleanly into
-        // compute state.
+        // Custom runtime and HTTP timeout flags wire cleanly into compute
+        // state.
         let custom = TestComputeCli::try_parse_from([
             "compute",
             "--compute-secret",
@@ -548,12 +534,6 @@ mod tests {
             "45",
             "--http-request-timeout-secs",
             "240",
-            "--compaction-min-l0-packs",
-            "4",
-            "--compaction-max-l0-bytes",
-            "1048576",
-            "--compaction-retire-grace-secs",
-            "120",
         ])
         .unwrap()
         .args;
@@ -561,20 +541,12 @@ mod tests {
         assert_eq!(custom_state.max_body_bytes, 67_108_864);
         assert_eq!(custom_state.request_timeout, Duration::from_secs(180));
         assert_eq!(custom_state.max_concurrent_requests, 64);
-        assert_eq!(
-            custom_state.compaction_policy,
-            CompactionPolicy {
-                min_l0_packs: 4,
-                max_l0_bytes: 1_048_576,
-                retire_grace_secs: 120,
-            }
-        );
         let custom_http = custom.runtime.http_limits(HttpLimits::compute_default());
         assert_eq!(custom_http.connect_timeout, Duration::from_secs(15));
         assert_eq!(custom_http.read_timeout, Duration::from_secs(45));
         assert_eq!(custom_http.request_timeout, Duration::from_secs(240));
 
-        // ServeArgs also wires CompactionArgs and ServerRuntimeArgs (with serve
+        // ServeArgs wires CompactionArgs and ServerRuntimeArgs (with serve
         // default HttpLimits).
         let custom_serve = TestServeCli::try_parse_from([
             "serve",
@@ -593,7 +565,7 @@ mod tests {
         ])
         .unwrap()
         .args;
-        let (serve_cfg, _) = build_config(&custom_serve).unwrap();
+        let serve_cfg = build_config(&custom_serve).unwrap();
         assert_eq!(
             serve_cfg.compaction_policy,
             CompactionPolicy {

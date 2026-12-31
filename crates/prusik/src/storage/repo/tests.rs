@@ -1,14 +1,17 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use prusik_atproto::K256Signer;
 use prusik_atrepo::{Cid, Ipld, commit_records, decode_car, encode, read_tree};
 use prusik_ports::{
-    Clock, CommitGraphQuery, CommitHead, CommitRow, CompactionSwapTx, GitMetaReader,
-    HandoverRecord, HostedRepo, ImportState, OutboxEntry, PackLocation, PackMeta, PackState,
-    PortError, PushCommitTx, RecordCommitTx, RecordWrite, RecordWriteKind, RefUpdate,
-    RepoMetaStore, SignedAtCommit, SocialRecordMeta, SpaceLease, StoredBlobMeta, SwapCondition,
+    Clock, CommitGraphQuery, CommitHead, CommitRow, CompactionIndex, CompactionSwapTx,
+    GitMetaReader, HandoverRecord, HostedRepo, ImportState, OutboxEntry, PackIndex, PackLocation,
+    PackMeta, PackState, PortError, PushCommitTx, PushPack, RecordCommitTx, RecordWrite,
+    RecordWriteKind, RefUpdate, RepoMetaStore, SignedAtCommit, SocialRecordMeta, SpaceLease,
+    StoredBlobMeta, SwapCondition,
 };
+use prusik_testutil::ManualClock;
 use prusik_types::{
     AccountDid, BlobCid, BranchName, ContributionPolicy, HandoverPhase, ImportStatusKind, KnotId,
     ObjectFormat, ObjectKind, Oid, RecordCid, RecordCollection, RecordRkey, RefName, RefTransition,
@@ -56,37 +59,40 @@ async fn concurrent_push_cas_allows_exactly_one_winner() {
                     transition: RefTransition::Create { new: oid_init },
                 }],
                 new_default_branch: None,
-                pack: Some(PackMeta {
-                    pack_id: "inline:1".into(),
-                    level: 0,
-                    byte_size: 16,
-                    object_count: 1,
-                    inline_bytes: Some(Bytes::from_static(b"PACK\0\0\0\x02")),
-                    state: PackState::Active,
-                    created_at_secs: 100,
+                pack: Some(PushPack {
+                    meta: PackMeta {
+                        pack_id: "inline:1".into(),
+                        level: 0,
+                        byte_size: 16,
+                        object_count: 1,
+                        inline_bytes: Some(Bytes::from_static(b"PACK\0\0\0\x02")),
+                        state: PackState::Active,
+                        created_at_secs: 100,
+                    },
+                    index: PackIndex::Inline {
+                        objects: vec![PackLocation {
+                            oid: oid_init,
+                            kind: ObjectKind::Commit,
+                            pack_id: "inline:1".into(),
+                            pack_offset: 12,
+                            compressed_len: 4,
+                            uncompressed_len: 10,
+                            delta_base: None,
+                        }],
+                        commits: vec![CommitRow {
+                            oid: oid_init,
+                            tree_oid: Oid::from_hex(&"2".repeat(40)).unwrap(),
+                            parents: vec![],
+                            author_time: 100,
+                            committer_time: 100,
+                            author_line: "Ray <ray@example.com>".into(),
+                            summary: "initial".into(),
+                        }],
+                    },
                 }),
-                objects: vec![PackLocation {
-                    oid: oid_init,
-                    kind: ObjectKind::Commit,
-                    pack_id: "inline:1".into(),
-                    pack_offset: 12,
-                    compressed_len: 4,
-                    uncompressed_len: 10,
-                    delta_base: None,
-                }],
-                commits: vec![CommitRow {
-                    oid: oid_init,
-                    tree_oid: Oid::from_hex(&"2".repeat(40)).unwrap(),
-                    parents: vec![],
-                    author_time: 100,
-                    committer_time: 100,
-                    author_line: "Ray <ray@example.com>".into(),
-                    summary: "initial".into(),
-                }],
                 record_writes: vec![],
                 at_commit: None,
                 outbox: None,
-                index_key: None,
             },
         )
         .await
@@ -114,12 +120,9 @@ async fn concurrent_push_cas_allows_exactly_one_winner() {
                 }],
                 new_default_branch: None,
                 pack: None,
-                objects: vec![],
-                commits: vec![],
                 record_writes: vec![],
                 at_commit: None,
                 outbox: None,
-                index_key: None,
             },
         ),
         s2.commit_push(
@@ -134,12 +137,9 @@ async fn concurrent_push_cas_allows_exactly_one_winner() {
                 }],
                 new_default_branch: None,
                 pack: None,
-                objects: vec![],
-                commits: vec![],
                 record_writes: vec![],
                 at_commit: None,
                 outbox: None,
-                index_key: None,
             },
         ),
     );
@@ -432,45 +432,49 @@ async fn commit_graph_social_standing_private_ops_pack_retirement_and_disk_reloa
                     transition: RefTransition::Create { new: c3 },
                 }],
                 new_default_branch: None,
-                pack: Some(PackMeta {
-                    pack_id: "packs/p1.pack".into(),
-                    level: 0,
-                    byte_size: 128,
-                    object_count: 3,
-                    inline_bytes: None,
-                    state: PackState::Active,
-                    created_at_secs: 100,
+                pack: Some(PushPack {
+                    meta: PackMeta {
+                        pack_id: "packs/p1.pack".into(),
+                        level: 0,
+                        byte_size: 128,
+                        object_count: 3,
+                        inline_bytes: None,
+                        state: PackState::Active,
+                        created_at_secs: 100,
+                    },
+                    index: PackIndex::Inline {
+                        objects: vec![],
+                        commits: vec![
+                            CommitRow {
+                                oid: c1,
+                                tree_oid: tree,
+                                parents: vec![],
+                                author_time: 100,
+                                committer_time: 100,
+                                author_line: "Ray <ray@example.com>".into(),
+                                summary: "c1".into(),
+                            },
+                            CommitRow {
+                                oid: c2,
+                                tree_oid: tree,
+                                parents: vec![c1],
+                                author_time: 200,
+                                committer_time: 200,
+                                author_line: "Ray <ray@example.com>".into(),
+                                summary: "c2".into(),
+                            },
+                            CommitRow {
+                                oid: c3,
+                                tree_oid: tree,
+                                parents: vec![c2],
+                                author_time: 300,
+                                committer_time: 300,
+                                author_line: "Ray <ray@example.com>".into(),
+                                summary: "c3".into(),
+                            },
+                        ],
+                    },
                 }),
-                objects: vec![],
-                commits: vec![
-                    CommitRow {
-                        oid: c1,
-                        tree_oid: tree,
-                        parents: vec![],
-                        author_time: 100,
-                        committer_time: 100,
-                        author_line: "Ray <ray@example.com>".into(),
-                        summary: "c1".into(),
-                    },
-                    CommitRow {
-                        oid: c2,
-                        tree_oid: tree,
-                        parents: vec![c1],
-                        author_time: 200,
-                        committer_time: 200,
-                        author_line: "Ray <ray@example.com>".into(),
-                        summary: "c2".into(),
-                    },
-                    CommitRow {
-                        oid: c3,
-                        tree_oid: tree,
-                        parents: vec![c2],
-                        author_time: 300,
-                        committer_time: 300,
-                        author_line: "Ray <ray@example.com>".into(),
-                        summary: "c3".into(),
-                    },
-                ],
                 record_writes: vec![RecordWrite {
                     collection: collab_col.clone(),
                     rkey: collab_rkey.clone(),
@@ -492,7 +496,6 @@ async fn commit_graph_social_standing_private_ops_pack_retirement_and_disk_reloa
                     attempts: 0,
                     next_retry_at_secs: 0,
                 }),
-                index_key: None,
             },
         )
         .await
@@ -658,7 +661,6 @@ async fn leases_import_handover_lfs_storage_and_atomic_compaction() {
                 indexer: idx1.clone(),
                 expires_at: UnixSeconds::new(1_700_000_500),
                 lease_seconds: 500,
-                notify_url: Some("https://indexer1.example.com".into()),
                 lease_version: 10,
             },
         )
@@ -673,7 +675,6 @@ async fn leases_import_handover_lfs_storage_and_atomic_compaction() {
                 indexer: idx2.clone(),
                 expires_at: UnixSeconds::new(1_700_005_000),
                 lease_seconds: 5_000,
-                notify_url: None,
                 lease_version: 11,
             },
         )
@@ -698,7 +699,6 @@ async fn leases_import_handover_lfs_storage_and_atomic_compaction() {
                 indexer: idx2.clone(),
                 expires_at: UnixSeconds::new(1_700_009_000),
                 lease_seconds: 8_000,
-                notify_url: None,
                 lease_version: 12,
             },
         )
@@ -709,7 +709,6 @@ async fn leases_import_handover_lfs_storage_and_atomic_compaction() {
     // 2. Import state & handover state persistence.
     assert!(store.get_import_state(&repo.did).await.unwrap().is_none());
     let imp = ImportState {
-        repo: repo.did.clone(),
         source_url: "https://git.example.com/org/repo.git".into(),
         status: ImportStatusKind::Fetching,
         message: Some("cloning".into()),
@@ -723,7 +722,6 @@ async fn leases_import_handover_lfs_storage_and_atomic_compaction() {
 
     assert!(store.get_handover(&repo.did).await.unwrap().is_none());
     let ho = HandoverRecord {
-        repo: repo.did.clone(),
         target_knot: KnotId::new("did:web:foster.example.com").unwrap(),
         target_url: "https://foster.example.com".into(),
         phase: HandoverPhase::Pending,
@@ -744,40 +742,43 @@ async fn leases_import_handover_lfs_storage_and_atomic_compaction() {
                     transition: RefTransition::Create { new: oid_keep },
                 }],
                 new_default_branch: None,
-                pack: Some(PackMeta {
-                    pack_id: "l0-a".into(),
-                    level: 0,
-                    byte_size: 1_000,
-                    object_count: 2,
-                    inline_bytes: None,
-                    state: PackState::Active,
-                    created_at_secs: 100,
+                pack: Some(PushPack {
+                    meta: PackMeta {
+                        pack_id: "l0-a".into(),
+                        level: 0,
+                        byte_size: 1_000,
+                        object_count: 2,
+                        inline_bytes: None,
+                        state: PackState::Active,
+                        created_at_secs: 100,
+                    },
+                    index: PackIndex::Inline {
+                        objects: vec![
+                            PackLocation {
+                                oid: oid_keep,
+                                kind: ObjectKind::Blob,
+                                pack_id: "l0-a".into(),
+                                pack_offset: 12,
+                                compressed_len: 50,
+                                uncompressed_len: 100,
+                                delta_base: None,
+                            },
+                            PackLocation {
+                                oid: oid_orphan,
+                                kind: ObjectKind::Blob,
+                                pack_id: "l0-a".into(),
+                                pack_offset: 62,
+                                compressed_len: 50,
+                                uncompressed_len: 100,
+                                delta_base: None,
+                            },
+                        ],
+                        commits: Vec::new(),
+                    },
                 }),
-                objects: vec![
-                    PackLocation {
-                        oid: oid_keep,
-                        kind: ObjectKind::Blob,
-                        pack_id: "l0-a".into(),
-                        pack_offset: 12,
-                        compressed_len: 50,
-                        uncompressed_len: 100,
-                        delta_base: None,
-                    },
-                    PackLocation {
-                        oid: oid_orphan,
-                        kind: ObjectKind::Blob,
-                        pack_id: "l0-a".into(),
-                        pack_offset: 62,
-                        compressed_len: 50,
-                        uncompressed_len: 100,
-                        delta_base: None,
-                    },
-                ],
-                commits: Vec::new(),
                 record_writes: Vec::new(),
                 at_commit: None,
                 outbox: None,
-                index_key: None,
             },
         )
         .await
@@ -836,18 +837,19 @@ async fn leases_import_handover_lfs_storage_and_atomic_compaction() {
                     state: PackState::Active,
                     created_at_secs: 200,
                 },
-                new_objects: vec![PackLocation {
-                    oid: oid_keep,
-                    kind: ObjectKind::Blob,
-                    pack_id: "l1-compacted".into(),
-                    pack_offset: 12,
-                    compressed_len: 40,
-                    uncompressed_len: 100,
-                    delta_base: None,
-                }],
+                objects: CompactionIndex::Inline {
+                    objects: vec![PackLocation {
+                        oid: oid_keep,
+                        kind: ObjectKind::Blob,
+                        pack_id: "l1-compacted".into(),
+                        pack_offset: 12,
+                        compressed_len: 40,
+                        uncompressed_len: 100,
+                        delta_base: None,
+                    }],
+                },
                 retire_pack_ids: vec!["l0-a".into()],
                 retiring_at: UnixSeconds::new(1_700_000_900),
-                index_key: None,
             },
         )
         .await
@@ -889,23 +891,67 @@ async fn leases_import_handover_lfs_storage_and_atomic_compaction() {
     );
     assert_eq!(store.list_packs(&repo.did).await.unwrap().len(), 1);
 
-    // Export consistent Git snapshot capturing format, default branch, refs,
-    // active inline pack, surviving object location, and commits.
-    let snapshot = store.export_git_snapshot(&repo.did).await.unwrap();
-    assert_eq!(snapshot.object_format, repo.object_format);
-    assert_eq!(snapshot.default_branch.as_ref(), Some(&repo.default_branch));
-    assert_eq!(snapshot.packs.len(), 1);
-    assert_eq!(snapshot.packs[0].pack_id, "l1-compacted");
-    assert_eq!(
-        snapshot.packs[0].inline_bytes.as_deref(),
-        Some(b"PACK-L1".as_slice())
-    );
-    assert_eq!(snapshot.objects.len(), 1);
-    assert_eq!(snapshot.objects[0].oid, oid_keep);
-    assert_eq!(
-        snapshot.refs.get(&RefName::new("refs/heads/main").unwrap()),
-        Some(&oid_keep)
-    );
+    // Native SQLite store inherits default Unsupported for snapshot staging and
+    // rejects unresolved staged pack indexes.
+    assert!(matches!(
+        store
+            .stage_git_snapshot(&repo.did, "staging/snapshots/unused.json")
+            .await,
+        Err(PortError::Unsupported(_))
+    ));
+    assert!(matches!(
+        store
+            .commit_push(
+                &repo.did,
+                PushCommitTx {
+                    ref_updates: Vec::new(),
+                    new_default_branch: None,
+                    pack: Some(PushPack {
+                        meta: PackMeta {
+                            pack_id: "staged-1".into(),
+                            level: 0,
+                            byte_size: 16,
+                            object_count: 1,
+                            inline_bytes: None,
+                            state: PackState::Active,
+                            created_at_secs: 200,
+                        },
+                        index: PackIndex::Staged {
+                            index_key: "staging/indexes/staged-1.ndjson".into(),
+                        },
+                    }),
+                    record_writes: Vec::new(),
+                    at_commit: None,
+                    outbox: None,
+                },
+            )
+            .await,
+        Err(PortError::Unsupported(_))
+    ));
+    assert!(matches!(
+        store
+            .apply_compaction(
+                &repo.did,
+                CompactionSwapTx {
+                    new_pack: PackMeta {
+                        pack_id: "l1-staged".into(),
+                        level: 1,
+                        byte_size: 16,
+                        object_count: 1,
+                        inline_bytes: None,
+                        state: PackState::Active,
+                        created_at_secs: 200,
+                    },
+                    objects: CompactionIndex::Staged {
+                        index_key: "staging/indexes/l1-staged.ndjson".into(),
+                    },
+                    retire_pack_ids: Vec::new(),
+                    retiring_at: UnixSeconds::new(1_700_001_000),
+                },
+            )
+            .await,
+        Err(PortError::Unsupported(_))
+    ));
 }
 
 #[test]
@@ -942,10 +988,14 @@ fn map_sql_distinguishes_unique_and_pk_from_other_constraints() {
 async fn outbox_deletes_delivered_public_rows_backs_off_retries_and_prunes_private_window() {
     use rusqlite::{Connection, params};
 
-    use super::atproto::{EXPORT_FRAME_WINDOW, outbox_pending_at};
+    use super::atproto::EXPORT_FRAME_WINDOW;
 
+    let t0: i64 = 1_700_000_000;
+    let clock = Arc::new(ManualClock::new((t0 as u64) * 1_000_000));
     let dir = tempfile::tempdir().unwrap();
-    let store = SqliteRepoMetaStore::open(dir.path()).unwrap();
+    let store = SqliteRepoMetaStore::open(dir.path())
+        .unwrap()
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
     let repo = sample_repo("did:plc:outboxbehavior");
     store.create_repo(repo.clone()).await.unwrap();
 
@@ -985,7 +1035,7 @@ async fn outbox_deletes_delivered_public_rows_backs_off_retries_and_prunes_priva
 
     // 1. Exponential backoff on delivery failure filters outbox_pending by
     //    `next_retry_at <= now` and caps at 3,600s.
-    let now = SystemClock.now_unix_seconds();
+    let now = clock.now_unix_seconds();
     let (a1, next1) = store
         .record_outbox_failure(&repo.did, rev1, now)
         .await
@@ -1019,23 +1069,24 @@ async fn outbox_deletes_delivered_public_rows_backs_off_retries_and_prunes_priva
     }
     assert_eq!(last_next, now + 3_600);
 
-    // Once `now` reaches `next_retry_at`, rev1 becomes eligible again.
+    // Once the store clock reaches `next_retry_at`, rev1 becomes eligible
+    // again.
+    clock.advance_secs(3_599);
+    let before = store.outbox_pending(&repo.did, 10).await.unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].rev, rev2);
+
+    clock.advance_secs(1);
+    let at_due = store.outbox_pending(&repo.did, 10).await.unwrap();
+    assert_eq!(at_due.len(), 2);
+    assert_eq!(at_due[0].rev, rev1);
+    assert_eq!(at_due[0].attempts, 14);
+    assert_eq!(at_due[1].rev, rev2);
+
     let repo_db_path = dir
         .path()
         .join("repos")
         .join(format!("{}.sqlite", sanitize_did(&repo.did)));
-    {
-        let conn = Connection::open(&repo_db_path).unwrap();
-        let before = outbox_pending_at(&conn, &repo.did, now + 3_599, 10).unwrap();
-        assert_eq!(before.len(), 1);
-        assert_eq!(before[0].rev, rev2);
-
-        let at_due = outbox_pending_at(&conn, &repo.did, now + 3_600, 10).unwrap();
-        assert_eq!(at_due.len(), 2);
-        assert_eq!(at_due[0].rev, rev1);
-        assert_eq!(at_due[0].attempts, 14);
-        assert_eq!(at_due[1].rev, rev2);
-    }
 
     // 2. `mark_outbox_delivered` physically DELETES delivered public rows.
     store.mark_outbox_delivered(&repo.did, &rev1).await.unwrap();
@@ -1228,21 +1279,24 @@ async fn list_record_cids_and_list_pack_headers_omit_payload_blobs() {
             PushCommitTx {
                 ref_updates: Vec::new(),
                 new_default_branch: None,
-                pack: Some(PackMeta {
-                    pack_id: "inline-pack-1".into(),
-                    level: 0,
-                    byte_size: 128,
-                    object_count: 3,
-                    inline_bytes: Some(Bytes::from(vec![0x55; 128])),
-                    state: PackState::Active,
-                    created_at_secs: 100,
+                pack: Some(PushPack {
+                    meta: PackMeta {
+                        pack_id: "inline-pack-1".into(),
+                        level: 0,
+                        byte_size: 128,
+                        object_count: 3,
+                        inline_bytes: Some(Bytes::from(vec![0x55; 128])),
+                        state: PackState::Active,
+                        created_at_secs: 100,
+                    },
+                    index: PackIndex::Inline {
+                        objects: Vec::new(),
+                        commits: Vec::new(),
+                    },
                 }),
-                objects: Vec::new(),
-                commits: Vec::new(),
                 record_writes: Vec::new(),
                 at_commit: None,
                 outbox: None,
-                index_key: None,
             },
         )
         .await
@@ -1253,23 +1307,26 @@ async fn list_record_cids_and_list_pack_headers_omit_payload_blobs() {
             PushCommitTx {
                 ref_updates: Vec::new(),
                 new_default_branch: None,
-                pack: Some(PackMeta {
-                    pack_id: "remote-pack-2".into(),
-                    level: 1,
-                    byte_size: 2048,
-                    object_count: 10,
-                    inline_bytes: None,
-                    state: PackState::Retiring {
-                        retiring_at_secs: 999,
+                pack: Some(PushPack {
+                    meta: PackMeta {
+                        pack_id: "remote-pack-2".into(),
+                        level: 1,
+                        byte_size: 2048,
+                        object_count: 10,
+                        inline_bytes: None,
+                        state: PackState::Retiring {
+                            retiring_at_secs: 999,
+                        },
+                        created_at_secs: 200,
                     },
-                    created_at_secs: 200,
+                    index: PackIndex::Inline {
+                        objects: Vec::new(),
+                        commits: Vec::new(),
+                    },
                 }),
-                objects: Vec::new(),
-                commits: Vec::new(),
                 record_writes: Vec::new(),
                 at_commit: None,
                 outbox: None,
-                index_key: None,
             },
         )
         .await
@@ -1566,21 +1623,21 @@ async fn sqlite_prefetch_commit_graph_and_lookup_objects() {
                     transition: RefTransition::Create { new: oid_n(5) },
                 }],
                 new_default_branch: None,
-                pack: Some(PackMeta {
-                    pack_id: "p1".into(),
-                    level: 0,
-                    byte_size: 256,
-                    object_count: 4,
-                    inline_bytes: None,
-                    state: PackState::Active,
-                    created_at_secs: 1_700_000_100,
+                pack: Some(PushPack {
+                    meta: PackMeta {
+                        pack_id: "p1".into(),
+                        level: 0,
+                        byte_size: 256,
+                        object_count: 4,
+                        inline_bytes: None,
+                        state: PackState::Active,
+                        created_at_secs: 1_700_000_100,
+                    },
+                    index: PackIndex::Inline { objects, commits },
                 }),
-                objects,
-                commits,
                 record_writes: vec![],
                 at_commit: None,
                 outbox: None,
-                index_key: None,
             },
         )
         .await
@@ -1649,42 +1706,46 @@ async fn sqlite_prefetch_commit_graph_and_lookup_objects() {
             PushCommitTx {
                 ref_updates: vec![],
                 new_default_branch: None,
-                pack: Some(PackMeta {
-                    pack_id: "p2-full".into(),
-                    level: 0,
-                    byte_size: 128,
-                    object_count: 2,
-                    inline_bytes: None,
-                    state: PackState::Active,
-                    created_at_secs: 1_700_000_110,
+                pack: Some(PushPack {
+                    meta: PackMeta {
+                        pack_id: "p2-full".into(),
+                        level: 0,
+                        byte_size: 128,
+                        object_count: 2,
+                        inline_bytes: None,
+                        state: PackState::Active,
+                        created_at_secs: 1_700_000_110,
+                    },
+                    index: PackIndex::Inline {
+                        objects: vec![
+                            // Full object supersedes prior delta row for 0x31:
+                            PackLocation {
+                                oid: oid_n(0x31),
+                                kind: ObjectKind::Blob,
+                                pack_id: "p2-full".into(),
+                                pack_offset: 12,
+                                compressed_len: 30,
+                                uncompressed_len: 34,
+                                delta_base: None,
+                            },
+                            // Delta row must NOT overwrite existing full row
+                            // for 0x30:
+                            PackLocation {
+                                oid: oid_n(0x30),
+                                kind: ObjectKind::Blob,
+                                pack_id: "p2-full".into(),
+                                pack_offset: 42,
+                                compressed_len: 10,
+                                uncompressed_len: 30,
+                                delta_base: Some(oid_n(0x31)),
+                            },
+                        ],
+                        commits: vec![],
+                    },
                 }),
-                objects: vec![
-                    // Full object supersedes prior delta row for 0x31:
-                    PackLocation {
-                        oid: oid_n(0x31),
-                        kind: ObjectKind::Blob,
-                        pack_id: "p2-full".into(),
-                        pack_offset: 12,
-                        compressed_len: 30,
-                        uncompressed_len: 34,
-                        delta_base: None,
-                    },
-                    // Delta row must NOT overwrite existing full row for 0x30:
-                    PackLocation {
-                        oid: oid_n(0x30),
-                        kind: ObjectKind::Blob,
-                        pack_id: "p2-full".into(),
-                        pack_offset: 42,
-                        compressed_len: 10,
-                        uncompressed_len: 30,
-                        delta_base: Some(oid_n(0x31)),
-                    },
-                ],
-                commits: vec![],
                 record_writes: vec![],
                 at_commit: None,
                 outbox: None,
-                index_key: None,
             },
         )
         .await

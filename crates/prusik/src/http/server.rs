@@ -11,7 +11,7 @@ use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Router, middleware};
-use http::{HeaderValue, Method, StatusCode, header};
+use http::{Method, StatusCode, header};
 use prusik_atproto::K256Signer;
 use prusik_core::transport::is_large_body_route;
 use prusik_core::{
@@ -27,10 +27,8 @@ use tokio_util::sync::CancellationToken;
 use tower_http::trace::TraceLayer;
 
 use super::firehose_ws::handle_subscribe_repos;
-use crate::compute::{ComputeServerState, HttpComputeOffload, compute_router};
 use crate::http_util::{
-    GuardMode, InboundRequestGuard, connection_listed_headers, finalized_wire_error_response,
-    inbound_request_guard, is_hop_by_hop,
+    GuardMode, InboundRequestGuard, finalized_wire_error_response, inbound_request_guard,
 };
 use crate::{
     HttpLimits, ObjectStoreAdapter, OsEntropy, ReqwestHttpClient, SqliteFirehoseHub,
@@ -69,8 +67,6 @@ pub struct NativeKnot {
     pub max_body_bytes: usize,
     pub request_timeout: Duration,
     pub max_concurrent_requests: usize,
-    pub compute_secret: Option<String>,
-    pub compute_offload_http: Option<HttpComputeOffload>,
     pub compaction_interval: Duration,
 }
 
@@ -106,8 +102,6 @@ impl NativeKnot {
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
-            compute_secret: None,
-            compute_offload_http: None,
             compaction_interval: DEFAULT_COMPACTION_SWEEP_INTERVAL,
         })
     }
@@ -189,41 +183,11 @@ impl NativeKnot {
         self
     }
 
-    /// Configures the Bearer shared secret enabling `/_internal/compute/*`
-    /// endpoints (`None` disables them with HTTP `404`).
-    pub fn with_compute_secret(mut self, secret: Option<String>) -> Self {
-        self.compute_secret = secret.filter(|s| !s.is_empty());
-        self
-    }
-
-    /// Configures the outbound HTTP compute-offload client used to stream
-    /// [`CoreBody::ComputeStream`] responses from a remote compute node.
-    pub fn with_compute_offload_http(mut self, offload: Option<HttpComputeOffload>) -> Self {
-        self.compute_offload_http = offload;
-        self
-    }
-
     /// Configures the periodic background compaction & retired-pack GC sweep
     /// interval.
     pub fn with_compaction_interval(mut self, interval: Duration) -> Self {
         self.compaction_interval = interval;
         self
-    }
-
-    fn compute_state(&self) -> Arc<ComputeServerState> {
-        Arc::new(ComputeServerState {
-            objects: Arc::clone(&self.service.objects),
-            meta: Some(Arc::clone(&self.service.meta)),
-            registry: Some(Arc::clone(&self.service.registry)),
-            http: Arc::clone(&self.service.http),
-            clock: Arc::clone(&self.service.clock),
-            entropy: Arc::clone(&self.service.entropy),
-            shared_secret: self.compute_secret.clone(),
-            compaction_policy: self.service.config.compaction_policy,
-            max_body_bytes: self.max_body_bytes,
-            request_timeout: self.request_timeout,
-            max_concurrent_requests: self.max_concurrent_requests,
-        })
     }
 }
 
@@ -239,7 +203,6 @@ fn router_inner(knot: Arc<NativeKnot>, shutdown: CancellationToken) -> Router {
         knot.request_timeout,
         GuardMode::PublicKnot,
     );
-    let compute = compute_router(knot.compute_state());
     let state = AxumAppState { knot, shutdown };
 
     Router::new()
@@ -249,15 +212,13 @@ fn router_inner(knot: Arc<NativeKnot>, shutdown: CancellationToken) -> Router {
         )
         .fallback(handle_http_fallback)
         .with_state(state)
-        .merge(compute)
         .layer(middleware::from_fn_with_state(guard, inbound_request_guard))
         .layer(TraceLayer::new_for_http())
 }
 
 /// Builds the Axum [`Router`] exposing `GET
-/// /xrpc/com.atproto.sync.subscribeRepos` over WebSocket, internal compute
-/// offload routes (`/_internal/compute/*`), and delegating all other HTTP
-/// routes to [`KnotService::handle_http`].
+/// /xrpc/com.atproto.sync.subscribeRepos` over WebSocket and delegating all
+/// other HTTP routes to [`KnotService::handle_http`].
 pub fn router(knot: Arc<NativeKnot>) -> Router {
     router_inner(knot, CancellationToken::new())
 }
@@ -343,20 +304,9 @@ where
     serve_res
 }
 
-async fn delete_snapshot_best_effort(objects: &(impl ObjectStore + ?Sized), key: String) {
-    if let Err(err) = objects.delete_batch(std::slice::from_ref(&key)).await {
-        tracing::warn!(
-            snapshot_key = %key,
-            error = %err,
-            "failed to delete staged compute stream snapshot"
-        );
-    }
-}
-
 async fn core_response_to_axum(
     resp: CoreResponse,
     objects: &(impl ObjectStore + ?Sized),
-    compute_offload: Option<&HttpComputeOffload>,
     had_auth: bool,
 ) -> Response {
     let CoreResponse {
@@ -397,67 +347,11 @@ async fn core_response_to_axum(
                 }
             }
         }
-        CoreBody::ComputeStream(spec) => {
-            let snapshot_key = spec.snapshot_key().to_owned();
-            let Some(offload) = compute_offload else {
-                delete_snapshot_best_effort(objects, snapshot_key).await;
-                return finalized_wire_error_response(
-                    &WireError::internal(
-                        "compute stream requested without HTTP compute offload client",
-                    ),
-                    had_auth,
-                );
-            };
-            let upstream = match offload.stream_compute_spec(&spec).await {
-                Ok(resp) => {
-                    delete_snapshot_best_effort(objects, snapshot_key).await;
-                    resp
-                }
-                Err(err) => {
-                    delete_snapshot_best_effort(objects, snapshot_key).await;
-                    return finalized_wire_error_response(&WireError::from(err), had_auth);
-                }
-            };
-
-            let upstream_status = upstream.status();
-            let mut builder = Response::builder().status(upstream_status);
-            if let Some(resp_headers) = builder.headers_mut() {
-                let conn_tokens = connection_listed_headers(upstream.headers());
-                for (name, value) in upstream.headers() {
-                    if is_hop_by_hop(name, &conn_tokens) {
-                        continue;
-                    }
-                    resp_headers.append(name.clone(), value.clone());
-                }
-                if !resp_headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN) {
-                    resp_headers.insert(
-                        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-                        HeaderValue::from_static("*"),
-                    );
-                }
-                for security_hdr in [header::REFERRER_POLICY, header::X_CONTENT_TYPE_OPTIONS] {
-                    if let Some(val) = headers.get(&security_hdr) {
-                        resp_headers.insert(security_hdr, val.clone());
-                    }
-                }
-                if upstream_status.is_success()
-                    && let Some(disp) = headers.get(header::CONTENT_DISPOSITION)
-                {
-                    resp_headers.insert(header::CONTENT_DISPOSITION, disp.clone());
-                }
-                let core_forced_no_store = headers
-                    .get(header::CACHE_CONTROL)
-                    .and_then(|v| v.to_str().ok())
-                    .is_some_and(|v| v.eq_ignore_ascii_case("no-store"));
-                if had_auth || core_forced_no_store {
-                    resp_headers
-                        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-                }
-            }
-
-            return builder
-                .body(Body::from_stream(upstream.bytes_stream()))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        CoreBody::ComputeStream(_) => {
+            return finalized_wire_error_response(
+                &WireError::internal("unexpected compute stream response in native knot server"),
+                had_auth,
+            );
         }
     };
 
@@ -522,13 +416,7 @@ async fn handle_http_fallback(State(state): State<AxumAppState>, req: Request) -
     };
     let core_resp = knot.service.handle_http(core_req).await;
 
-    core_response_to_axum(
-        core_resp,
-        knot.service.objects.as_ref(),
-        knot.compute_offload_http.as_ref(),
-        had_auth,
-    )
-    .await
+    core_response_to_axum(core_resp, knot.service.objects.as_ref(), had_auth).await
 }
 
 #[cfg(test)]

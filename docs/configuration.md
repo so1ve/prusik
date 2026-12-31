@@ -29,9 +29,6 @@ Every CLI flag on `prusik serve` can also be set via its `PRUSIK_*` environment 
 | `--privacy-policy-url` | `PRUSIK_PRIVACY_POLICY_URL` | — | Privacy policy URL for `org.tangled.knot.describeKnot` |
 | `--terms-of-service-url` | `PRUSIK_TERMS_OF_SERVICE_URL` | — | Terms of service URL for `org.tangled.knot.describeKnot` |
 | `--max-body-bytes` | `PRUSIK_MAX_BODY_BYTES` | `268435456` | Maximum HTTP request body size (256 MiB) |
-| `--compute-secret` | `PRUSIK_COMPUTE_SECRET` | — | Shared Bearer secret for `/_internal/compute/*` and outbound offload |
-| `--compute-offload-url` | `PRUSIK_COMPUTE_OFFLOAD_URL` | — | External compute-offload base URL (requires `--compute-secret`) |
-| `--compute-offload-threshold-bytes` | `PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES` | `8388608` | Pack size threshold for compute offload (8 MiB) |
 | `--admin-secret` | `PRUSIK_ADMIN_SECRET` | — | Optional HTTP Basic admin secret (`admin:<secret>`) for `prusik admin`, `createInviteCode`, knot member and block records, `repairHandover`, and foster seed routes |
 | `--ssh-gateway-secret` | `PRUSIK_SSH_GATEWAY_SECRET` | — | Shared HMAC-SHA256 secret authenticating internal transfer and `/_internal/ssh/repo-access` calls from `prusik ssh-gateway` |
 | `--ssh-listen` | `PRUSIK_SSH_LISTEN` | — | Embedded Tangled 1.0 SSH listener address (disabled when unset) |
@@ -41,7 +38,15 @@ Every CLI flag on `prusik serve` can also be set via its `PRUSIK_*` environment 
 | `--trusted-indexers` | `PRUSIK_TRUSTED_INDEXERS` | — | Comma-separated indexer service DIDs allowed to hold private space read leases and register notify webhooks (e.g. `did:web:mirror.tangled.network`) |
 | `--quota-repo-bytes` | `PRUSIK_QUOTA_REPO_BYTES` | — | Per-repository storage quota in bytes (default: unlimited) |
 | `--quota-owner-bytes` | `PRUSIK_QUOTA_OWNER_BYTES` | — | Per-owner aggregate storage quota in bytes (default: unlimited) |
+| `--compaction-min-l0-packs` | `PRUSIK_COMPACTION_MIN_L0_PACKS` | `16` | Minimum active L0 pack count triggering LSM compaction |
+| `--compaction-max-l0-bytes` | `PRUSIK_COMPACTION_MAX_L0_BYTES` | `33554432` | Aggregate active L0 pack byte threshold triggering LSM compaction (32 MiB) |
+| `--compaction-retire-grace-secs` | `PRUSIK_COMPACTION_RETIRE_GRACE_SECS` | `900` | Tombstone grace window in seconds before retired packs are deleted from object storage |
 | `--compaction-interval-secs` | `PRUSIK_COMPACTION_INTERVAL_SECS` | `60` | Periodic interval in seconds for background LSM pack compaction and retired-pack GC sweeps |
+| `--request-timeout-secs` | `PRUSIK_REQUEST_TIMEOUT_SECS` | `300` | Maximum wall-clock duration in seconds for inbound non-WebSocket HTTP requests |
+| `--max-concurrent-requests` | `PRUSIK_MAX_CONCURRENT_REQUESTS` | `256` | Maximum number of concurrent in-flight non-WebSocket HTTP requests |
+| `--http-connect-timeout-secs` | `PRUSIK_HTTP_CONNECT_TIMEOUT_SECS` | `5` | Override outbound HTTP TCP/TLS connect timeout in seconds |
+| `--http-read-timeout-secs` | `PRUSIK_HTTP_READ_TIMEOUT_SECS` | `30` | Override outbound HTTP socket read timeout in seconds |
+| `--http-request-timeout-secs` | `PRUSIK_HTTP_REQUEST_TIMEOUT_SECS` | `60` | Override outbound HTTP total request timeout in seconds |
 | `--log-json` | `PRUSIK_LOG_JSON` | `false` | Emit structured JSON logs (`Dockerfile` sets `true`) |
 
 ## `prusik compute` CLI Flags and Environment Variables
@@ -66,7 +71,12 @@ Every CLI flag on `prusik serve` can also be set via its `PRUSIK_*` environment 
 | `--s3-access-key-id` | `PRUSIK_S3_ACCESS_KEY_ID` | — | S3/R2 access key ID |
 | `--s3-secret-access-key` | `PRUSIK_S3_SECRET_ACCESS_KEY` | — | S3/R2 secret access key |
 | `--s3-allow-http` | `PRUSIK_S3_ALLOW_HTTP` | `false` | Permit plain HTTP for local S3-compatible endpoints (e.g. MinIO/Garage) |
-| `--max-body-bytes` | `PRUSIK_MAX_BODY_BYTES` | `268435456` | Maximum HTTP request body size (256 MiB) |
+| `--max-body-bytes` | `PRUSIK_MAX_BODY_BYTES` | `1074790400` | Maximum HTTP request body size (1 GiB + 1 MiB framing headroom so streaming pushes reach `PackLimits::native_default`) |
+| `--request-timeout-secs` | `PRUSIK_REQUEST_TIMEOUT_SECS` | `300` | Maximum wall-clock duration in seconds for inbound compute HTTP requests |
+| `--max-concurrent-requests` | `PRUSIK_MAX_CONCURRENT_REQUESTS` | `256` | Maximum number of concurrent in-flight compute HTTP requests |
+| `--http-connect-timeout-secs` | `PRUSIK_HTTP_CONNECT_TIMEOUT_SECS` | `10` | Override outbound HTTP TCP/TLS connect timeout in seconds (used by `remote-sync`) |
+| `--http-read-timeout-secs` | `PRUSIK_HTTP_READ_TIMEOUT_SECS` | `60` | Override outbound HTTP socket read timeout in seconds (used by `remote-sync`) |
+| `--http-request-timeout-secs` | `PRUSIK_HTTP_REQUEST_TIMEOUT_SECS` | `285` | Override outbound HTTP total request timeout in seconds (used by `remote-sync`) |
 | `--log-json` | `PRUSIK_LOG_JSON` | `false` | Emit structured JSON logs (`Dockerfile` sets `true`) |
 
 ## `prusik admin` CLI Flags and Subcommands
@@ -141,7 +151,13 @@ Most fields in [`worker/cloudflare.config.ts`](../worker/cloudflare.config.ts) r
 | `PRUSIK_QUOTA_REPO_BYTES` | `""` | Yes | Per-repository quota in bytes (non-negative integer) |
 | `PRUSIK_QUOTA_OWNER_BYTES` | `""` | Yes | Per-owner aggregate quota in bytes (non-negative integer) |
 | `PRUSIK_COMPUTE_OFFLOAD_URL` | `""` | Yes | External HTTP compute-offload base URL (e.g. Cloud Run service URL) |
-| `PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES` | `""` (`8388608` in `containers` mode) | Yes | Pack size threshold in bytes for compute offload |
+| `PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES` | `""` | Yes | Pack/repo size threshold in bytes for compute offload (runtime default: `8388608` / 8 MiB) |
+| `PRUSIK_COMPUTE_POOL_SIZE` | `4` | Yes | Number of `ComputeContainer` instances (and `maxInstances`) to distribute offload traffic across (must be `>= 1`) |
+| `PRUSIK_COMPACTION_MIN_L0_PACKS` | `""` | Yes | Override minimum active L0 pack count triggering LSM compaction (runtime default: `16`) |
+| `PRUSIK_COMPACTION_MAX_L0_BYTES` | `""` | Yes | Override aggregate active L0 pack byte threshold triggering LSM compaction (runtime default: `33554432` / 32 MiB) |
+| `PRUSIK_COMPACTION_RETIRE_GRACE_SECS` | `""` | Yes | Override tombstone grace window in seconds before deleting retired compacted packs (runtime default: `900`) |
+| `PRUSIK_MAX_BODY_BYTES` | `""` | Yes | Override `PRUSIK_MAX_BODY_BYTES` forwarded to `ComputeContainer` (compute default: `1074790400`) |
+| `PRUSIK_HTTP_REQUEST_TIMEOUT_SECS` | `""` | Yes | Override `PRUSIK_HTTP_REQUEST_TIMEOUT_SECS` forwarded to `ComputeContainer` (compute default: `285`) |
 
 Two additional build-time environment variables configure `worker/cloudflare.config.ts` without becoming runtime Worker vars:
 
@@ -173,10 +189,6 @@ These optional vars are read at runtime when added to Worker config or secrets:
 | --- | --- |
 | `PRUSIK_PRIVACY_POLICY_URL` | Privacy policy URL advertised by `org.tangled.knot.describeKnot` |
 | `PRUSIK_TERMS_OF_SERVICE_URL` | Terms of service URL advertised by `org.tangled.knot.describeKnot` |
-| `PRUSIK_COMPUTE_POOL_SIZE` | Number of `ComputeContainer` instances to distribute offload traffic across (default: `4`, must be `>= 1`) |
-| `PRUSIK_COMPACTION_MIN_L0_PACKS` | Override minimum L0 pack count before triggering LSM compaction |
-| `PRUSIK_COMPACTION_MAX_L0_BYTES` | Override maximum aggregate L0 pack bytes before triggering LSM compaction |
-| `PRUSIK_COMPACTION_RETIRE_GRACE_SECS` | Override grace period in seconds before deleting retired compacted packs |
 | `PRUSIK_ALLOW_INSECURE_LOOPBACK_FETCH` | Dev/test override (`"true"`) permitting outbound HTTP fetches to loopback addresses |
 
 For end-to-end Worker setup commands, see the [Deployment Guide](deploy/README.md).

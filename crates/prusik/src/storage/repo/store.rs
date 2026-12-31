@@ -7,10 +7,9 @@ use prusik_ports::{
     BlobListPage, Clock, CommitGraphPage, CommitGraphQuery, CommitRow, CompactionSwapTx,
     GitMetaReader, HandoverRecord, HistoricalRecordBlock, HostedRepo, ImportState,
     ListRecordVersionsQuery, ListRecordsQuery, OutboxEntry, PackLocation, PackMeta, PackState,
-    PortError, PrivateOpsPage, PushCommitResult, PushCommitTx, RecordCidEntry, RecordCommitResult,
-    RecordCommitTx, RecordVersionsPage, RefSnapshot, RepoGitSnapshot, RepoMetaStore, RepoPatch,
-    SignedAtCommit, SocialIndexEntry, SocialStanding, SpaceLease, StoredBlobMeta, StoredLfsObject,
-    StoredRecord, portable_async_trait,
+    PortError, PrivateOpsPage, PushCommitTx, RecordCidEntry, RecordCommitTx, RecordVersionsPage,
+    RefSnapshot, RepoMetaStore, RepoPatch, SignedAtCommit, SocialIndexEntry, SocialStanding,
+    SpaceLease, StoredBlobMeta, StoredLfsObject, StoredRecord, portable_async_trait,
 };
 use prusik_protocol::lfs::{
     DEFAULT_PRESIGN_EXPIRES_SECS, LFS_GC_GRACE_SECS, LFS_UNVERIFIED_GRACE_SECS,
@@ -548,7 +547,7 @@ impl SqliteRepoMetaStore {
     /// Returns `true` if a compaction schedule row exists and is due at or
     /// before `now_secs`, atomically clearing the schedule row so the caller
     /// runs compaction once.
-    pub async fn take_due_compaction(
+    pub(crate) async fn take_due_compaction(
         &self,
         repo: &RepoDid,
         now_secs: i64,
@@ -565,8 +564,9 @@ impl SqliteRepoMetaStore {
         limit: u32,
     ) -> Result<Vec<OutboxEntry>, PortError> {
         let repo_did = repo.clone();
+        let now_secs = self.clock.now_unix_seconds();
         self.with_repo_opt(repo, Vec::new(), move |conn| {
-            atproto::outbox_pending(conn, &repo_did, limit)
+            atproto::outbox_pending(conn, &repo_did, now_secs, limit)
         })
         .await
     }
@@ -591,7 +591,7 @@ impl SqliteRepoMetaStore {
 
     /// Lists packs in `PackState::Retiring` whose `retiring_at <= now_secs`,
     /// eligible for object-storage garbage collection.
-    pub async fn expired_retiring_packs(
+    pub(crate) async fn expired_retiring_packs(
         &self,
         repo: &RepoDid,
         now_secs: i64,
@@ -604,7 +604,7 @@ impl SqliteRepoMetaStore {
 
     /// Permanently removes retired pack metadata rows after their backing
     /// objects have been deleted from object storage.
-    pub async fn delete_retired_packs(
+    pub(crate) async fn delete_retired_packs(
         &self,
         repo: &RepoDid,
         pack_ids: Vec<String>,
@@ -620,7 +620,7 @@ impl SqliteRepoMetaStore {
 
     /// Defers retired-pack cleanup to `next_retiring_at_secs` after a
     /// transient object-store deletion failure.
-    pub async fn defer_retiring_packs(
+    pub(crate) async fn defer_retiring_packs(
         &self,
         repo: &RepoDid,
         pack_ids: Vec<String>,
@@ -644,7 +644,7 @@ impl SqliteRepoMetaStore {
     /// Records a failed public outbox delivery attempt for `rev`, incrementing
     /// `attempts` and scheduling `next_retry_at` with exponential backoff
     /// (capped at 3,600s, matching Cloudflare Worker `RepoDO` alarm retries).
-    pub async fn record_outbox_failure(
+    pub(crate) async fn record_outbox_failure(
         &self,
         repo: &RepoDid,
         rev: Tid,
@@ -763,11 +763,7 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         Ok(())
     }
 
-    async fn commit_push(
-        &self,
-        repo: &RepoDid,
-        tx_req: PushCommitTx,
-    ) -> Result<PushCommitResult, PortError> {
+    async fn commit_push(&self, repo: &RepoDid, tx_req: PushCommitTx) -> Result<(), PortError> {
         let has_public_outbox = tx_req
             .outbox
             .as_ref()
@@ -776,15 +772,17 @@ impl RepoMetaStore for SqliteRepoMetaStore {
         let has_retiring_pack = tx_req
             .pack
             .as_ref()
-            .is_some_and(|p| matches!(p.state, PackState::Retiring { .. }));
+            .is_some_and(|p| matches!(p.meta.state, PackState::Retiring { .. }));
         let has_ref_delete = tx_req
             .ref_updates
             .iter()
             .any(|u| matches!(u.transition, RefTransition::Delete { .. }));
         let repo_did = repo.clone();
-        let res = self
-            .with_repo(repo, move |conn| git::commit_push(conn, &repo_did, tx_req))
-            .await?;
+        let now_secs = self.clock.now_unix_seconds();
+        self.with_repo(repo, move |conn| {
+            git::commit_push(conn, &repo_did, now_secs, tx_req)
+        })
+        .await?;
         if has_public_outbox {
             self.mark_dirty(MaintenanceKind::Outbox, repo);
         }
@@ -798,29 +796,29 @@ impl RepoMetaStore for SqliteRepoMetaStore {
             self.schedule_lfs_unreferenced(repo, 0);
         }
 
-        Ok(res)
+        Ok(())
     }
 
     async fn commit_records(
         &self,
         repo: &RepoDid,
         tx_req: RecordCommitTx,
-    ) -> Result<RecordCommitResult, PortError> {
+    ) -> Result<(), PortError> {
         let has_public_outbox = tx_req
             .outbox
             .as_ref()
             .is_some_and(|o| o.visibility == Visibility::Public);
         let repo_did = repo.clone();
-        let res = self
-            .with_repo(repo, move |conn| {
-                atproto::commit_records(conn, &repo_did, tx_req)
-            })
-            .await?;
+        let now_secs = self.clock.now_unix_seconds();
+        self.with_repo(repo, move |conn| {
+            atproto::commit_records(conn, &repo_did, now_secs, &tx_req)
+        })
+        .await?;
         if has_public_outbox {
             self.mark_dirty(MaintenanceKind::Outbox, repo);
         }
 
-        Ok(res)
+        Ok(())
     }
 
     async fn record(
@@ -941,8 +939,9 @@ impl RepoMetaStore for SqliteRepoMetaStore {
     ) -> Result<bool, PortError> {
         let issuer = issuer.clone();
         let jti = jti.to_owned();
+        let now_micros = self.clock.now_unix_micros();
         self.with_repo(repo, move |conn| {
-            atproto::admit_jti(conn, &issuer, &jti, expires_micros)
+            atproto::admit_jti(conn, &issuer, &jti, now_micros, expires_micros)
         })
         .await
     }
@@ -1051,11 +1050,8 @@ impl RepoMetaStore for SqliteRepoMetaStore {
     }
 
     async fn get_import_state(&self, repo: &RepoDid) -> Result<Option<ImportState>, PortError> {
-        let repo_did = repo.clone();
-        self.with_repo(repo, move |conn| {
-            lifecycle::get_import_state(conn, repo_did)
-        })
-        .await
+        self.with_repo(repo, |conn| lifecycle::get_import_state(conn))
+            .await
     }
 
     async fn put_import_state(&self, repo: &RepoDid, state: ImportState) -> Result<(), PortError> {
@@ -1064,8 +1060,7 @@ impl RepoMetaStore for SqliteRepoMetaStore {
     }
 
     async fn get_handover(&self, repo: &RepoDid) -> Result<Option<HandoverRecord>, PortError> {
-        let repo_did = repo.clone();
-        self.with_repo(repo, move |conn| lifecycle::get_handover(conn, repo_did))
+        self.with_repo(repo, |conn| lifecycle::get_handover(conn))
             .await
     }
 
@@ -1145,12 +1140,6 @@ impl RepoMetaStore for SqliteRepoMetaStore {
     ) -> Result<u64, PortError> {
         let oids = oids.to_vec();
         self.with_repo(repo, move |conn| lfs::delete_lfs_objects(conn, &oids))
-            .await
-    }
-
-    async fn export_git_snapshot(&self, repo: &RepoDid) -> Result<RepoGitSnapshot, PortError> {
-        let repo_did = repo.clone();
-        self.with_repo(repo, move |conn| git::export_git_snapshot(conn, &repo_did))
             .await
     }
 }

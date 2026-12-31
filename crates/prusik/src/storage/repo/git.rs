@@ -3,15 +3,14 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use bytes::Bytes;
 use prusik_macros::FromRow;
 use prusik_ports::{
-    Clock, CommitGraphPage, CommitGraphQuery, CommitRow, CompactionSwapTx, PackLocation, PackMeta,
-    PackState, PortError, PushCommitResult, PushCommitTx, RefSnapshot, RefUpdate, RepoGitSnapshot,
+    CommitGraphPage, CommitGraphQuery, CommitRow, CompactionIndex, CompactionSwapTx, PackIndex,
+    PackLocation, PackMeta, PackState, PortError, PushCommitTx, PushPack, RefSnapshot, RefUpdate,
     paginate_commits, walk_commit_graph_from_tip,
 };
 use prusik_types::{BranchName, ObjectKind, Oid, RefName, RefTransition, RepoDid};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 use super::{atproto, schema};
-use crate::SystemClock;
 use crate::storage::sqlite_util::{FromRow, Row, SqliteExt, map_sql};
 
 #[derive(FromRow)]
@@ -355,7 +354,7 @@ pub(super) fn has_retiring_packs(conn: &Connection) -> Result<bool, PortError> {
     )
 }
 
-pub(super) fn get_commit(conn: &Connection, oid: Oid) -> Result<Option<CommitRow>, PortError> {
+fn get_commit(conn: &Connection, oid: Oid) -> Result<Option<CommitRow>, PortError> {
     conn.fetch_opt(
         "SELECT oid, tree_oid, parents, author_time, committer_time, author_line, summary FROM git_commits WHERE oid = ?1",
         params![oid.as_bytes()],
@@ -432,22 +431,63 @@ pub(super) fn query_commits(
     )
 }
 
+fn insert_commits(tx: &Transaction<'_>, commits: &[CommitRow]) -> Result<(), PortError> {
+    if commits.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = tx
+        .prepare(
+            "INSERT OR IGNORE INTO git_commits (oid, tree_oid, parents, author_time, committer_time, author_line, summary) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )
+        .map_err(map_sql)?;
+    for c in commits {
+        let mut parents_blob = Vec::new();
+        for p in &c.parents {
+            parents_blob.extend_from_slice(p.as_bytes());
+        }
+        stmt.execute(params![
+            c.oid.as_bytes(),
+            c.tree_oid.as_bytes(),
+            &parents_blob,
+            c.author_time,
+            c.committer_time,
+            &c.author_line,
+            &c.summary,
+        ])
+        .map_err(map_sql)?;
+    }
+
+    Ok(())
+}
+
 pub(super) fn commit_push(
     conn: &mut Connection,
     repo_did: &RepoDid,
+    now_secs: i64,
     tx_req: PushCommitTx,
-) -> Result<PushCommitResult, PortError> {
-    if tx_req.index_key.is_some() {
-        return Err(PortError::Unsupported(
-            "unresolved staged pack index_key is not supported by native SQLite store".into(),
-        ));
-    }
+) -> Result<(), PortError> {
+    let pack_parts = match &tx_req.pack {
+        Some(PushPack {
+            meta,
+            index: PackIndex::Inline { objects, commits },
+        }) => Some((meta, objects.as_slice(), commits.as_slice())),
+        Some(PushPack {
+            index: PackIndex::Staged { .. },
+            ..
+        }) => {
+            return Err(PortError::Unsupported(
+                "unresolved staged pack index_key is not supported by native SQLite store".into(),
+            ));
+        }
+        None => None,
+    };
+
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(map_sql)?;
-    let mut meta = schema::load_repo_meta(&tx)?
-        .ok_or_else(|| PortError::NotFound(repo_did.as_str().to_owned()))?;
-    let now = SystemClock.now_unix_seconds();
+    if schema::load_repo_meta(&tx)?.is_none() {
+        return Err(PortError::NotFound(repo_did.as_str().to_owned()));
+    }
 
     // 1. Atomic Ref CAS verification & mutation
     for RefUpdate { name, transition } in &tx_req.ref_updates {
@@ -470,7 +510,7 @@ pub(super) fn commit_push(
                 }
                 tx.exec(
                     "INSERT INTO git_refs (name, oid, updated_at) VALUES (?1, ?2, ?3)",
-                    params![name.as_str(), new.as_bytes(), now],
+                    params![name.as_str(), new.as_bytes(), now_secs],
                 )?;
             }
             RefTransition::Advance { old, new } => {
@@ -481,7 +521,7 @@ pub(super) fn commit_push(
                 }
                 tx.exec(
                     "UPDATE git_refs SET oid = ?1, updated_at = ?2 WHERE name = ?3",
-                    params![new.as_bytes(), now, name.as_str()],
+                    params![new.as_bytes(), now_secs, name.as_str()],
                 )?;
             }
             RefTransition::Delete { old } => {
@@ -504,67 +544,41 @@ pub(super) fn commit_push(
             "UPDATE repo_meta SET default_branch = ?1 WHERE id = 1",
             params![branch.as_str()],
         )?;
-        meta.default_branch = branch;
     }
 
-    // 3. Packfile metadata & pack object locations
-    if let Some(pack) = &tx_req.pack {
+    // 3. Packfile metadata, object locations & commit-graph rows
+    if let Some((pack, objects, commits)) = pack_parts {
         upsert_pack(&tx, pack)?;
-    }
-    insert_objects(&tx, &tx_req.objects, false)?;
-
-    // 4. Commit-graph rows
-    {
-        let mut stmt = tx
-            .prepare(
-                "INSERT OR IGNORE INTO git_commits (oid, tree_oid, parents, author_time, committer_time, author_line, summary) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            )
-            .map_err(map_sql)?;
-        for c in &tx_req.commits {
-            let mut parents_blob = Vec::new();
-            for p in &c.parents {
-                parents_blob.extend_from_slice(p.as_bytes());
-            }
-            stmt.execute(params![
-                c.oid.as_bytes(),
-                c.tree_oid.as_bytes(),
-                &parents_blob,
-                c.author_time,
-                c.committer_time,
-                &c.author_line,
-                &c.summary,
-            ])
-            .map_err(map_sql)?;
-        }
+        insert_objects(&tx, objects, false)?;
+        insert_commits(&tx, commits)?;
     }
 
-    // 5. ATProto records, commit, and transactional outbox
+    // 4. ATProto records, commit, and transactional outbox
     atproto::apply_record_writes(&tx, repo_did, &tx_req.record_writes)?;
-    let commit_head = if let Some(at_commit) = &tx_req.at_commit {
+    if let Some(at_commit) = &tx_req.at_commit {
         atproto::upsert_at_commit(&tx, at_commit)?;
-        Some(at_commit.head.clone())
-    } else {
-        None
-    };
+    }
     if let Some(outbox) = &tx_req.outbox {
-        atproto::insert_outbox(&tx, outbox)?;
+        atproto::insert_outbox(&tx, outbox, now_secs)?;
     }
 
-    let refs = load_ref_snapshot(&tx, meta.default_branch)?;
     tx.commit().map_err(map_sql)?;
 
-    Ok(PushCommitResult { refs, commit_head })
+    Ok(())
 }
 
 pub(super) fn apply_compaction(
     conn: &mut Connection,
     swap_tx: &CompactionSwapTx,
 ) -> Result<(), PortError> {
-    if swap_tx.index_key.is_some() {
-        return Err(PortError::Unsupported(
-            "unresolved staged pack index_key is not supported by native SQLite store".into(),
-        ));
-    }
+    let new_objects = match &swap_tx.objects {
+        CompactionIndex::Inline { objects } => objects.as_slice(),
+        CompactionIndex::Staged { .. } => {
+            return Err(PortError::Unsupported(
+                "unresolved staged pack index_key is not supported by native SQLite store".into(),
+            ));
+        }
+    };
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(map_sql)?;
@@ -573,7 +587,7 @@ pub(super) fn apply_compaction(
     upsert_pack(&tx, &swap_tx.new_pack)?;
 
     // 2. Re-point every surviving reachable object to the new L1 pack.
-    insert_objects(&tx, &swap_tx.new_objects, true)?;
+    insert_objects(&tx, new_objects, true)?;
 
     // 3. Remove pruned/unreachable object rows that still point to retired
     //    packs, and mark those packs retiring with grace.
@@ -681,36 +695,4 @@ pub(super) fn defer_retiring_packs(
     tx.commit().map_err(map_sql)?;
 
     Ok(updated)
-}
-
-pub(super) fn export_git_snapshot(
-    conn: &mut Connection,
-    repo_did: &RepoDid,
-) -> Result<RepoGitSnapshot, PortError> {
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Deferred)
-        .map_err(map_sql)?;
-    let meta = schema::load_repo_meta(&tx)?
-        .ok_or_else(|| PortError::NotFound(repo_did.as_str().to_owned()))?;
-    let ref_snapshot = load_ref_snapshot(&tx, meta.default_branch.clone())?;
-    let packs = list_packs(&tx)?;
-    let objects = tx.fetch_all::<PackLocation>(
-        "SELECT oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base \
-         FROM git_objects ORDER BY pack_id ASC, pack_offset ASC",
-        [],
-    )?;
-    let commits = tx.fetch_all::<CommitRow>(
-        "SELECT oid, tree_oid, parents, author_time, committer_time, author_line, summary \
-         FROM git_commits ORDER BY committer_time DESC, oid ASC",
-        [],
-    )?;
-
-    Ok(RepoGitSnapshot {
-        object_format: meta.object_format,
-        default_branch: Some(meta.default_branch),
-        refs: ref_snapshot.refs,
-        packs,
-        objects,
-        commits,
-    })
 }
