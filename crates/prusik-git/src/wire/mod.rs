@@ -62,6 +62,8 @@ impl DeepenSpec {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PackTransferOptions {
     pub ofs_delta: bool,
+    pub thin_pack: bool,
+    pub include_tag: bool,
 }
 
 /// Common fetch/negotiation arguments parsed identically in protocol v1 and

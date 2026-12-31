@@ -8,16 +8,31 @@ use crate::delta::apply_delta_bounded;
 use crate::error::GitError;
 use crate::pack_format::{
     RawEntryKind, begin_pack, compress_entry, decode_entry_header, empty_pack, encode_entry_header,
-    estimate_pack_capacity, finish_pack, inflate_bounded, validate_delta_base,
+    encode_ofs_delta_offset, estimate_pack_capacity, finish_pack, inflate_bounded,
+    validate_delta_base,
 };
 use crate::reader::PackObjectReader;
 
-/// Result of emitting a self-contained PACK v2 via
-/// [`emit_pack_from_locations`].
+/// Options controlling [`emit_pack_from_locations`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EmitPackOptions<'a> {
+    /// When `Some(pack_id)`, records exact output [`PackLocation`] metadata
+    /// and enforces `limits.check_pack_bytes` while emitting.
+    pub record_pack_id: Option<&'a str>,
+    /// When `true`, encodes in-pack deltas as `OFS_DELTA` (type 6) using the
+    /// already-emitted base offset instead of `REF_DELTA` (type 7).
+    pub allow_ofs_delta: bool,
+    /// Optional set of base OIDs confirmed to be held by the client
+    /// (`thin-pack` mode). Deltas whose base is in `thin_bases` are emitted as
+    /// `REF_DELTA` without including the base object in the output pack.
+    pub thin_bases: Option<&'a HashSet<Oid>>,
+}
+
+/// Result of emitting a Git PACK v2 via [`emit_pack_from_locations`].
 pub struct EmittedPack {
     pub pack_bytes: Bytes,
     pub checksum: Oid,
-    /// Populated when `record_pack_id` is `Some(_)`; empty otherwise.
+    /// Populated when `opts.record_pack_id` is `Some(_)`; empty otherwise.
     pub locations: Vec<PackLocation>,
 }
 
@@ -25,17 +40,20 @@ pub struct EmittedPack {
 /// emitted delta chain depth and breaking cycles or chains exceeding
 /// `max_delta_depth`.
 ///
-/// Returns `(ordered, cycle_breaks, depth_breaks)`:
+/// Returns `(ordered, cycle_breaks, depth_breaks, thin_roots_needed)`:
 /// - `cycle_breaks`: OIDs whose in-pack `delta_base` edge closes a metadata
 ///   cycle and must be reconstructed via `reader.read_batch`.
 /// - `depth_breaks`: OIDs whose in-pack delta chain would exceed
 ///   `max_delta_depth`; reconstructing them as full base entries resets their
 ///   emitted depth to 0 so downstream deltas stay within `max_delta_depth`.
+/// - `thin_roots_needed`: external `thin_bases` OIDs needed only to materialize
+///   a `depth_breaks` entry whose chain starts at a thin base.
 fn order_oids_base_first(
     oids: &[Oid],
     loc_by_oid: &HashMap<Oid, PackLocation>,
     max_delta_depth: usize,
-) -> (Vec<Oid>, HashSet<Oid>, HashSet<Oid>) {
+    thin_bases: Option<&HashSet<Oid>>,
+) -> (Vec<Oid>, HashSet<Oid>, HashSet<Oid>, HashSet<Oid>) {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Visit {
         Visiting,
@@ -46,6 +64,7 @@ fn order_oids_base_first(
     let mut ordered: Vec<Oid> = Vec::with_capacity(oids.len());
     let mut cycle_breaks: HashSet<Oid> = HashSet::new();
     let mut depth_breaks: HashSet<Oid> = HashSet::new();
+    let mut thin_roots_needed: HashSet<Oid> = HashSet::new();
 
     for &start in oids {
         if state.contains_key(&start) {
@@ -54,6 +73,7 @@ fn order_oids_base_first(
         let mut chain = Vec::new();
         let mut cur = start;
         let mut base_depth: Option<usize> = None;
+        let mut thin_root: Option<Oid> = None;
 
         loop {
             match state.get(&cur) {
@@ -70,18 +90,24 @@ fn order_oids_base_first(
                 None => {
                     state.insert(cur, Visit::Visiting);
                     chain.push(cur);
-                    let next = loc_by_oid
+                    let next_base = loc_by_oid
                         .get(&cur)
                         .and_then(|l| l.delta_base)
-                        .filter(|base| *base != cur && loc_by_oid.contains_key(base));
-                    match next {
-                        Some(base) => cur = base,
-                        None => break,
+                        .filter(|base| *base != cur);
+                    match next_base {
+                        Some(base) if loc_by_oid.contains_key(&base) => cur = base,
+                        Some(base) if thin_bases.is_some_and(|tb| tb.contains(&base)) => {
+                            base_depth = Some(0);
+                            thin_root = Some(base);
+                            break;
+                        }
+                        _ => break,
                     }
                 }
             }
         }
 
+        let mut hit_depth_break = false;
         while let Some(oid) = chain.pop() {
             let emitted_depth = match base_depth {
                 None => 0,
@@ -89,6 +115,7 @@ fn order_oids_base_first(
                     let next_depth = prev_depth.saturating_add(1);
                     if next_depth > max_delta_depth {
                         depth_breaks.insert(oid);
+                        hit_depth_break = true;
                         0
                     } else {
                         next_depth
@@ -99,9 +126,12 @@ fn order_oids_base_first(
             ordered.push(oid);
             base_depth = Some(emitted_depth);
         }
+        if hit_depth_break && let Some(root) = thin_root {
+            thin_roots_needed.insert(root);
+        }
     }
 
-    (ordered, cycle_breaks, depth_breaks)
+    (ordered, cycle_breaks, depth_breaks, thin_roots_needed)
 }
 
 struct UnwoundDeltaChain {
@@ -215,24 +245,24 @@ impl DepthBreakMaterializer<'_> {
     }
 }
 
-/// Emits a self-contained Git PACK v2 for `oids` using zero-decompress raw
-/// copying for non-delta base entries and bounded-depth in-pack deltas.
+/// Emits a Git PACK v2 for `oids` using zero-decompress raw copying for
+/// non-delta base entries and bounded-depth in-pack (or optional `thin-pack`)
+/// deltas.
 ///
-/// Deltas whose base is present in `loc_by_oid` and whose emitted chain depth
-/// stays within `reader.limits().max_delta_depth` are preserved without
-/// inflate/deflate (`REF_DELTA` entries copied verbatim; `OFS_DELTA` entries
-/// re-headered as `REF_DELTA` reusing the raw compressed zlib stream). Only
-/// deltas whose base is absent, breaks a metadata cycle, or exceeds
+/// Deltas whose base is present in `loc_by_oid` (or in `opts.thin_bases`) and
+/// whose emitted chain depth stays within `reader.limits().max_delta_depth`
+/// are preserved without inflate/deflate:
+/// - In-pack deltas emit `OFS_DELTA` when `opts.allow_ofs_delta` is `true`, or
+///   `REF_DELTA` otherwise.
+/// - External `thin_bases` deltas always emit `REF_DELTA`.
+///
+/// Only deltas whose base is absent, breaks a metadata cycle, or exceeds
 /// `max_delta_depth` are reconstructed and written as standalone base entries.
-///
-/// When `record_pack_id` is `Some(pack_id)`, also enforces
-/// `limits.check_pack_bytes` during emission and records exact output
-/// [`PackLocation`] metadata for every emitted entry.
 pub async fn emit_pack_from_locations(
     reader: &PackObjectReader,
     oids: &[Oid],
     loc_by_oid: &HashMap<Oid, PackLocation>,
-    record_pack_id: Option<&str>,
+    opts: EmitPackOptions<'_>,
 ) -> Result<EmittedPack, GitError> {
     let format = reader.format();
     let limits = reader.limits();
@@ -248,17 +278,20 @@ pub async fn emit_pack_from_locations(
     let count = u32::try_from(oids.len())
         .map_err(|_| GitError::Pack("pack object count overflows u32".into()))?;
 
-    let (ordered, cycle_breaks, depth_breaks) =
-        order_oids_base_first(oids, loc_by_oid, limits.max_delta_depth);
+    let (ordered, cycle_breaks, depth_breaks, thin_roots_needed) =
+        order_oids_base_first(oids, loc_by_oid, limits.max_delta_depth, opts.thin_bases);
 
     let mut raw_copy_locs: Vec<PackLocation> = Vec::with_capacity(ordered.len());
     let mut external_reconstruct_oids: Vec<Oid> = Vec::new();
     for &oid in &ordered {
         let loc = loc_by_oid.get(&oid).ok_or(GitError::MissingObject(oid))?;
-        let has_in_pack_base = loc.delta_base.is_some_and(|base| {
-            base != oid && loc_by_oid.contains_key(&base) && !cycle_breaks.contains(&oid)
+        let has_usable_base = loc.delta_base.is_some_and(|base| {
+            base != oid
+                && !cycle_breaks.contains(&oid)
+                && (loc_by_oid.contains_key(&base)
+                    || opts.thin_bases.is_some_and(|tb| tb.contains(&base)))
         });
-        if loc.delta_base.is_none() || has_in_pack_base {
+        if loc.delta_base.is_none() || has_usable_base {
             raw_copy_locs.push(loc.clone());
         } else {
             external_reconstruct_oids.push(oid);
@@ -278,11 +311,17 @@ pub async fn emit_pack_from_locations(
     };
 
     if !depth_breaks.is_empty() {
+        let materialized = if !thin_roots_needed.is_empty() {
+            let roots: Vec<Oid> = thin_roots_needed.into_iter().collect();
+            reader.read_batch(&roots).await?
+        } else {
+            HashMap::new()
+        };
         DepthBreakMaterializer {
             loc_by_oid,
             raw_entries: &raw_entries,
             reconstructed: &mut reconstructed,
-            materialized: HashMap::new(),
+            materialized,
             total_inflated: 0,
             format,
             limits,
@@ -293,9 +332,14 @@ pub async fn emit_pack_from_locations(
     let capacity =
         estimate_pack_capacity(ordered.iter().filter_map(|oid| loc_by_oid.get(oid)), format);
     let mut out = begin_pack(count, capacity);
-    let mut new_locations = match record_pack_id {
+    let mut new_locations = match opts.record_pack_id {
         Some(_) => Vec::with_capacity(ordered.len()),
         None => Vec::new(),
+    };
+    let mut emitted_offsets: HashMap<Oid, u64> = if opts.allow_ofs_delta {
+        HashMap::with_capacity(ordered.len())
+    } else {
+        HashMap::new()
     };
 
     for &oid in &ordered {
@@ -315,17 +359,24 @@ pub async fn emit_pack_from_locations(
                         (disk_kind, loc.uncompressed_len, None)
                     } else {
                         let base_oid = validate_delta_base(loc, raw_kind)?;
-                        match raw_kind {
-                            RawEntryKind::RefDelta { .. } => out.extend_from_slice(raw),
-                            RawEntryKind::OfsDelta { .. } => {
-                                // Fast-path: re-header in-pack OFS_DELTA as
-                                // REF_DELTA reusing the raw compressed zlib
-                                // delta stream (zero inflate/deflate).
-                                encode_entry_header(7, declared_size, &mut out);
-                                out.extend_from_slice(base_oid.as_bytes());
-                                out.extend_from_slice(&raw[hdr_len..]);
+                        if opts.allow_ofs_delta
+                            && let Some(&base_offset) = emitted_offsets.get(&base_oid)
+                            && let Some(back_offset) = offset.checked_sub(base_offset)
+                            && back_offset > 0
+                        {
+                            encode_entry_header(6, declared_size, &mut out);
+                            encode_ofs_delta_offset(back_offset, &mut out);
+                            out.extend_from_slice(&raw[hdr_len..]);
+                        } else {
+                            match raw_kind {
+                                RawEntryKind::RefDelta { .. } => out.extend_from_slice(raw),
+                                RawEntryKind::OfsDelta { .. } => {
+                                    encode_entry_header(7, declared_size, &mut out);
+                                    out.extend_from_slice(base_oid.as_bytes());
+                                    out.extend_from_slice(&raw[hdr_len..]);
+                                }
+                                RawEntryKind::Base(_) => unreachable!("handled above"),
                             }
-                            RawEntryKind::Base(_) => unreachable!("handled above"),
                         }
                         (loc.kind, loc.uncompressed_len, Some(base_oid))
                     }
@@ -337,7 +388,11 @@ pub async fn emit_pack_from_locations(
                 }
             };
 
-        if let Some(pack_id) = record_pack_id {
+        if opts.allow_ofs_delta {
+            emitted_offsets.insert(oid, offset);
+        }
+
+        if let Some(pack_id) = opts.record_pack_id {
             limits.check_pack_bytes((out.len() + format.hash_len()) as u64)?;
             let compressed_len = (out.len() as u64) - offset;
             new_locations.push(PackLocation {

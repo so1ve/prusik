@@ -8,7 +8,7 @@ use prusik_types::{ObjectFormat, ObjectKind, Oid, UnixSeconds};
 use serde::{Deserialize, Serialize};
 
 use crate::commit_cache::CommitCache;
-use crate::emit::emit_pack_from_locations;
+use crate::emit::{EmitPackOptions, emit_pack_from_locations};
 use crate::error::GitError;
 use crate::object::{iter_tree_children, parse_tag_header};
 use crate::pack_format::empty_pack;
@@ -222,7 +222,11 @@ pub async fn compact_packs(
         reader,
         &reachable.emit_order,
         &reachable.locations,
-        Some(new_pack_id),
+        EmitPackOptions {
+            record_pack_id: Some(new_pack_id),
+            allow_ofs_delta: true,
+            thin_bases: None,
+        },
     )
     .await?;
     let byte_size = emitted.pack_bytes.len() as u64;

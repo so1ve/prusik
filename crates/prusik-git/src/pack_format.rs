@@ -171,6 +171,24 @@ pub fn empty_pack(format: ObjectFormat) -> (Bytes, Oid) {
     finish_pack(format, out).unwrap()
 }
 
+/// Encodes a Git PACK v2 `OFS_DELTA` negative back-offset varint (strictly
+/// positive `back_offset`).
+pub fn encode_ofs_delta_offset(mut back_offset: u64, out: &mut Vec<u8>) {
+    debug_assert!(back_offset > 0, "OFS_DELTA back_offset must be positive");
+    let mut bytes = [0u8; 10];
+    let mut idx = bytes.len() - 1;
+    bytes[idx] = (back_offset & 0x7f) as u8;
+    while {
+        back_offset >>= 7;
+        back_offset > 0
+    } {
+        back_offset -= 1;
+        idx -= 1;
+        bytes[idx] = 0x80 | ((back_offset & 0x7f) as u8);
+    }
+    out.extend_from_slice(&bytes[idx..]);
+}
+
 /// Encodes a Git PACK v2 variable-length entry header (`type_code` in `1..=4 |
 /// 6 | 7`).
 pub fn encode_entry_header(type_code: u8, mut size: u64, out: &mut Vec<u8>) {

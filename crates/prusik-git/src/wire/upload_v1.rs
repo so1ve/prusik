@@ -107,8 +107,10 @@ fn parse_v1_caps<'a>(
             "multi_ack_detailed" => caps.multi_ack = MultiAckMode::Detailed,
             "no-done" => caps.no_done = true,
             "ofs-delta" => caps.pack_options.ofs_delta = true,
+            "thin-pack" => caps.pack_options.thin_pack = true,
+            "include-tag" => caps.pack_options.include_tag = true,
             "no-progress" => caps.no_progress = true,
-            "multi_ack" | "thin-pack" | "include-tag" | "filter" => {}
+            "multi_ack" | "filter" => {}
             other => {
                 if let Some(val) = other.strip_prefix("object-format=") {
                     caps.object_format = Some(parse_object_format_cap(val, expected_format)?);

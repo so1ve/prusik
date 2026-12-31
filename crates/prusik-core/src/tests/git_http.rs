@@ -5136,3 +5136,91 @@ fn receive_pack_forbids_default_branch_deletion_and_enforces_ingress_fsck() {
         );
     });
 }
+
+#[test]
+fn git_upload_pack_v2_want_ref_and_include_tag_work_end_to_end() {
+    block_on(async {
+        let h = Harness::new();
+        let repo_did_str = h.create_repo("want-ref-e2e", false, "wre-cr").await;
+        let repo_did = RepoDid::new(&repo_did_str).unwrap();
+        let null = Oid::null(ObjectFormat::Sha1);
+
+        let (c1, pack1) = make_single_file_commit("a.txt", b"v1\n", "init");
+        assert_eq!(
+            h.push_pack(&repo_did_str, null, c1, "refs/heads/main", &pack1, "wre-p1")
+                .await
+                .status,
+            StatusCode::OK
+        );
+
+        // Info/refs v2 advertises ref-in-want.
+        let adv = h
+            .service
+            .handle_http(
+                CoreRequest::get(format!("/{repo_did_str}/info/refs"))
+                    .with_query("service=git-upload-pack")
+                    .with_header(http::HeaderName::from_static("git-protocol"), "version=2"),
+            )
+            .await;
+        assert_eq!(adv.status, StatusCode::OK);
+        let adv_text = String::from_utf8_lossy(body_bytes(&adv));
+        assert!(adv_text.contains("ref-in-want"), "got: {adv_text}");
+
+        // Fetch using `want-ref HEAD` + `want-ref refs/heads/main` without
+        // `want <oid>`.
+        let mut fetch_body = Vec::new();
+        write_str(&mut fetch_body, "command=fetch\n").unwrap();
+        write_delim(&mut fetch_body);
+        write_str(&mut fetch_body, "want-ref HEAD\n").unwrap();
+        write_str(&mut fetch_body, "want-ref refs/heads/main\n").unwrap();
+        write_str(&mut fetch_body, "ofs-delta\n").unwrap();
+        write_str(&mut fetch_body, "done\n").unwrap();
+        write_flush(&mut fetch_body);
+
+        let resp = h
+            .service
+            .handle_http(CoreRequest::post(
+                format!("/{repo_did_str}/git-upload-pack"),
+                fetch_body,
+            ))
+            .await;
+        assert_eq!(resp.status, StatusCode::OK);
+        let text = String::from_utf8_lossy(body_bytes(&resp));
+        assert!(text.contains("wanted-refs\n"), "got: {text}");
+        assert!(text.contains(&format!("{c1} HEAD\n")), "got: {text}");
+        assert!(
+            text.contains(&format!("{c1} refs/heads/main\n")),
+            "got: {text}"
+        );
+        assert!(text.contains("packfile\n"), "got: {text}");
+
+        // Unknown ref and reserved ref return v2 ERR packet.
+        h.meta.set_ref(
+            &repo_did,
+            &RefName::new("refs/tngl/keep/secret").unwrap(),
+            c1,
+        );
+        for bad_ref in ["refs/heads/missing", "refs/tngl/keep/secret"] {
+            let mut bad_body = Vec::new();
+            write_str(&mut bad_body, "command=fetch\n").unwrap();
+            write_delim(&mut bad_body);
+            write_str(&mut bad_body, &format!("want-ref {bad_ref}\n")).unwrap();
+            write_str(&mut bad_body, "done\n").unwrap();
+            write_flush(&mut bad_body);
+
+            let bad_resp = h
+                .service
+                .handle_http(CoreRequest::post(
+                    format!("/{repo_did_str}/git-upload-pack"),
+                    bad_body,
+                ))
+                .await;
+            assert_eq!(bad_resp.status, StatusCode::OK);
+            let bad_text = String::from_utf8_lossy(body_bytes(&bad_resp));
+            assert!(
+                bad_text.contains(&format!("ERR unknown ref {bad_ref}")),
+                "expected ERR for {bad_ref}, got: {bad_text}"
+            );
+        }
+    });
+}

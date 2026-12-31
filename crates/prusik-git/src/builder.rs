@@ -5,13 +5,13 @@ use prusik_ports::PackLocation;
 use prusik_types::{ObjectKind, Oid};
 
 use crate::commit_cache::{COMMIT_PREFETCH_LIMIT, CommitCache};
-use crate::emit::emit_pack_from_locations;
+use crate::emit::{EmitPackOptions, emit_pack_from_locations};
 use crate::error::GitError;
 use crate::filter::{FetchFilter, NormalizedFilter};
 use crate::object::{dedup_oids, iter_tree_children};
 use crate::pack_format::empty_pack;
 use crate::reader::PackObjectReader;
-use crate::wire::DeepenSpec;
+use crate::wire::{DeepenSpec, PackTransferOptions};
 
 const MAX_TREE_NESTING: usize = 4096;
 
@@ -23,6 +23,7 @@ pub struct PackBuildRequest {
     pub filter: FetchFilter,
     pub shallow: Vec<Oid>,
     pub deepen: DeepenSpec,
+    pub pack_options: PackTransferOptions,
 }
 
 /// Output produced by [`build_pack`].
@@ -125,7 +126,7 @@ pub async fn build_pack(
         collect_excluded_tree_objects(reader, excluded_tree_roots, &mut excluded_objects).await?;
     }
 
-    let selected_oids = collect_selected_objects(
+    let mut selected = collect_selected_objects(
         reader,
         wants,
         &selected_commits,
@@ -135,8 +136,23 @@ pub async fn build_pack(
     )
     .await?;
 
-    let (pack_bytes, checksum) = emit_pack_for_oids(reader, &selected_oids).await?;
-    let object_count = u32::try_from(selected_oids.len())
+    if req.pack_options.include_tag && !selected.oids.is_empty() {
+        append_reachable_public_tags(reader, &excluded_objects, &mut selected).await?;
+    }
+
+    let thin_bases = (req.pack_options.thin_pack
+        && req.filter == FetchFilter::None
+        && !excluded_objects.is_empty())
+    .then_some(&excluded_objects);
+
+    let (pack_bytes, checksum) = emit_pack_for_oids(
+        reader,
+        &selected.oids,
+        req.pack_options.ofs_delta,
+        thin_bases,
+    )
+    .await?;
+    let object_count = u32::try_from(selected.oids.len())
         .map_err(|_| GitError::Pack("pack object count overflows u32".into()))?;
 
     Ok(BuiltPack {
@@ -239,7 +255,7 @@ async fn collect_selected_objects(
     commit_cache: &CommitCache,
     filter: NormalizedFilter,
     excluded_objects: &HashSet<Oid>,
-) -> Result<Vec<Oid>, GitError> {
+) -> Result<SelectedObjects, GitError> {
     let mut selected = SelectedObjects::default();
     for oid in wants
         .tags
@@ -278,7 +294,7 @@ async fn collect_selected_objects(
         .await?;
     }
 
-    Ok(selected.oids)
+    Ok(selected)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -874,9 +890,55 @@ async fn walk_filtered_trees(
     Ok(())
 }
 
+async fn append_reachable_public_tags(
+    reader: &PackObjectReader,
+    excluded_objects: &HashSet<Oid>,
+    selected: &mut SelectedObjects,
+) -> Result<(), GitError> {
+    let refs = reader.meta().list_refs(reader.repo()).await?;
+    let mut candidate_oids = Vec::new();
+    for (name, &oid) in &refs.refs {
+        if name.is_tag()
+            && !oid.is_null()
+            && !excluded_objects.contains(&oid)
+            && !selected.contains(&oid)
+        {
+            candidate_oids.push(oid);
+        }
+    }
+    if candidate_oids.is_empty() {
+        return Ok(());
+    }
+    dedup_oids(&mut candidate_oids);
+
+    let headers = reader.headers(&candidate_oids).await?;
+    for tag_oid in candidate_oids {
+        if !headers
+            .get(&tag_oid)
+            .is_some_and(|&(kind, _)| kind == ObjectKind::Tag)
+        {
+            continue;
+        }
+        let Some((chain, _target_kind, target_oid)) = reader.peel_tag_chain(tag_oid).await? else {
+            continue;
+        };
+        if selected.contains(&target_oid) {
+            for oid in chain {
+                if !excluded_objects.contains(&oid) {
+                    selected.insert(oid);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 async fn emit_pack_for_oids(
     reader: &PackObjectReader,
     oids: &[Oid],
+    allow_ofs_delta: bool,
+    thin_bases: Option<&HashSet<Oid>>,
 ) -> Result<(Bytes, Oid), GitError> {
     if oids.is_empty() {
         return Ok(empty_pack(reader.format()));
@@ -891,6 +953,16 @@ async fn emit_pack_for_oids(
         loc_by_oid.insert(oid, loc);
     }
 
-    let emitted = emit_pack_from_locations(reader, oids, &loc_by_oid, None).await?;
+    let emitted = emit_pack_from_locations(
+        reader,
+        oids,
+        &loc_by_oid,
+        EmitPackOptions {
+            record_pack_id: None,
+            allow_ofs_delta,
+            thin_bases,
+        },
+    )
+    .await?;
     Ok((emitted.pack_bytes, emitted.checksum))
 }

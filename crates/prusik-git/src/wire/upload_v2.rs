@@ -41,6 +41,7 @@ pub enum FetchNegotiation {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FetchRequest {
     pub wants: Vec<Oid>,
+    pub want_refs: Vec<String>,
     pub haves: Vec<Oid>,
     pub negotiation: FetchNegotiation,
     pub pack_options: PackTransferOptions,
@@ -68,6 +69,7 @@ pub struct V2FetchResponseOpts<'a> {
     pub common_haves: &'a [Oid],
     pub shallow: &'a [Oid],
     pub unshallow: &'a [Oid],
+    pub wanted_refs: &'a [(Oid, String)],
     pub sideband_all: bool,
     pub no_progress: bool,
     pub progress_messages: &'a [String],
@@ -147,6 +149,7 @@ fn parse_v2_fetch_args(
     object_format: Option<ObjectFormat>,
 ) -> Result<FetchRequest, GitError> {
     let mut wants = Vec::new();
+    let mut want_refs = Vec::new();
     let mut pack_options = PackTransferOptions::default();
     let mut wait_for_done = false;
     let mut no_progress = false;
@@ -157,18 +160,25 @@ fn parse_v2_fetch_args(
         let line = decode_utf8_line(raw, "fetch argument")?;
         if let Some(hex) = line.strip_prefix("want ") {
             wants.push(parse_typed_oid(hex, expected_format)?);
+        } else if let Some(ref_name) = line.strip_prefix("want-ref ") {
+            if ref_name.is_empty() {
+                return Err(GitError::Protocol("empty want-ref argument".into()));
+            }
+            want_refs.push(ref_name.to_owned());
         } else if line == "wait-for-done" {
             wait_for_done = true;
         } else if line == "ofs-delta" {
             pack_options.ofs_delta = true;
+        } else if line == "thin-pack" {
+            pack_options.thin_pack = true;
+        } else if line == "include-tag" {
+            pack_options.include_tag = true;
         } else if line == "no-progress" {
             no_progress = true;
         } else if line == "sideband-all" {
             sideband_all = true;
-        } else if matches!(line, "thin-pack" | "include-tag")
-            || common.try_parse_line(line, expected_format)?
-        {
-        } else if line.starts_with("want-ref ") || line.starts_with("packfile-uris ") {
+        } else if common.try_parse_line(line, expected_format)? {
+        } else if line.starts_with("packfile-uris ") {
             return Err(GitError::Protocol(format!(
                 "unsupported fetch argument: {line}"
             )));
@@ -189,6 +199,7 @@ fn parse_v2_fetch_args(
 
     Ok(FetchRequest {
         wants,
+        want_refs,
         haves: common.haves,
         negotiation,
         pack_options,
@@ -325,6 +336,14 @@ pub fn format_v2_fetch_response(opts: &V2FetchResponseOpts<'_>, pack_bytes: &[u8
         }
         for oid in opts.unshallow {
             write_v2_section_line(&mut out, opts.sideband_all, &format!("unshallow {oid}"));
+        }
+        pkt::write_delim(&mut out);
+    }
+
+    if !opts.wanted_refs.is_empty() {
+        write_v2_section_line(&mut out, opts.sideband_all, "wanted-refs");
+        for (oid, name) in opts.wanted_refs {
+            write_v2_section_line(&mut out, opts.sideband_all, &format!("{oid} {name}"));
         }
         pkt::write_delim(&mut out);
     }

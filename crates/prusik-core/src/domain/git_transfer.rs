@@ -496,6 +496,7 @@ async fn try_passthrough_upload_pack(
         UploadPackRequest::V2Fetch(f)
             if f.negotiation == FetchNegotiation::Done
                 && f.haves.is_empty()
+                && f.want_refs.is_empty()
                 && f.filter == FetchFilter::None
                 && f.shallow.is_empty()
                 && f.deepen.is_empty()

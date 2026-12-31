@@ -6,8 +6,7 @@ use prusik_types::{ObjectFormat, Oid, RefName};
 use super::DEFAULT_AGENT;
 use crate::pkt;
 
-const V1_UPLOAD_CAPS_BASE: &str =
-    "multi_ack_detailed no-done side-band-64k ofs-delta shallow deepen-since deepen-not filter";
+const V1_UPLOAD_CAPS_BASE: &str = "multi_ack_detailed no-done side-band-64k ofs-delta thin-pack include-tag shallow deepen-since deepen-not filter";
 const RECEIVE_CAPS_BASE: &str =
     "report-status report-status-v2 delete-refs ofs-delta atomic side-band-64k push-options";
 
@@ -47,7 +46,7 @@ pub fn advertise_upload_pack_v2(format: ObjectFormat, agent: Option<&str>) -> Ve
         "version 2".to_string(),
         format!("agent={agent}"),
         "ls-refs=unborn".to_string(),
-        "fetch=shallow filter wait-for-done sideband-all".to_string(),
+        "fetch=shallow filter ref-in-want wait-for-done sideband-all".to_string(),
         "object-info=size type".to_string(),
         "server-option".to_string(),
         format!("object-format={}", format.capability()),

@@ -799,6 +799,7 @@ fn fetch_request_filters_shallow_v1_and_v2_responses() {
             common_haves: &[have_oid],
             shallow: &[want_oid],
             unshallow: &[],
+            wanted_refs: &[],
             sideband_all: false,
             no_progress: true,
             progress_messages: &["ignored".into()],
@@ -3309,6 +3310,7 @@ fn remote_v2_discover_and_fetch_sha256() {
                             common_haves: &[commit1_oid],
                             shallow: &[],
                             unshallow: &[],
+                            wanted_refs: &[],
                             sideband_all: false,
                             no_progress: false,
                             progress_messages: &progress,
@@ -4220,8 +4222,8 @@ fn compaction_preserves_intra_pack_deltas_and_reconstructs_pruned_or_overdeep_ch
 
             let (base_count, ref_delta_count, ofs_delta_count) =
                 scan_pack_entry_kinds(&compacted.pack_bytes, format, compacted.object_count as u32);
-            assert_eq!(ofs_delta_count, 0);
-            assert_eq!(ref_delta_count, 3);
+            assert_eq!(ofs_delta_count, 3);
+            assert_eq!(ref_delta_count, 0);
             assert_eq!(base_count, 5);
 
             // Unpacks standalone under tight_depth and reads back via
@@ -4432,6 +4434,226 @@ fn ingest_pack_zero_copy_bytes_reverse_ref_delta_chain_and_blob_connectivity() {
             .await
             .unwrap_err();
             assert!(matches!(missing_err, GitError::MissingObject(oid) if oid == missing_blob_oid));
+        }
+    });
+}
+
+#[test]
+fn build_pack_supports_ofs_delta_thin_pack_include_tag_and_want_ref_wire() {
+    futures::executor::block_on(async {
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            let tr = TestRepo::new(format);
+            let limits = PackLimits::native_default();
+
+            // Create two large incompressible blobs where blob2 is stored as a
+            // small delta against blob1.
+            let blob1: Vec<u8> = (0u32..1024)
+                .map(|i| ((i.wrapping_mul(37) ^ (i >> 3)) & 0xff) as u8)
+                .collect();
+            let mut blob2 = blob1.clone();
+            blob2.extend_from_slice(b"PATCHED!");
+            let blob1_oid = compute_object_oid(format, ObjectKind::Blob, &blob1);
+            let blob2_oid = compute_object_oid(format, ObjectKind::Blob, &blob2);
+
+            let tree1 = make_tree(&[("100644", "data.bin", blob1_oid)]);
+            let tree1_oid = compute_object_oid(format, ObjectKind::Tree, &tree1);
+            let c1 = make_commit(tree1_oid, &[], 1_700_000_001, "c1\n");
+            let c1_oid = compute_object_oid(format, ObjectKind::Commit, &c1);
+
+            let tree2 = make_tree(&[("100644", "data.bin", blob2_oid)]);
+            let tree2_oid = compute_object_oid(format, ObjectKind::Tree, &tree2);
+            let c2 = make_commit(tree2_oid, &[c1_oid], 1_700_000_002, "c2\n");
+            let c2_oid = compute_object_oid(format, ObjectKind::Commit, &c2);
+
+            // Annotated tag pointing to c2 (should be pulled by include-tag)
+            // and an unrelated tag pointing to c1 (excluded when client has
+            // c1).
+            let tag_c2 = make_tag(c2_oid, ObjectKind::Commit, "v2.0", "release 2\n");
+            let tag_c2_oid = compute_object_oid(format, ObjectKind::Tag, &tag_c2);
+            let tag_c1 = make_tag(c1_oid, ObjectKind::Commit, "v1.0", "release 1\n");
+            let tag_c1_oid = compute_object_oid(format, ObjectKind::Tag, &tag_c1);
+
+            // Build a single pack where blob2 is an OFS_DELTA against blob1.
+            let delta_1_to_2 = encode_copy_insert_delta(blob1.len(), 0, blob1.len(), b"PATCHED!");
+            let mut pb = TestPackBuilder::new(format);
+            let (_, blob1_off) = pb.add_base(ObjectKind::Blob, &blob1);
+            let blob2_off = pb.current_offset();
+            let mut raw_delta = Vec::new();
+            encode_test_entry_header(6, delta_1_to_2.len() as u64, &mut raw_delta);
+            encode_ofs_delta_offset(blob2_off - blob1_off, &mut raw_delta);
+            raw_delta.extend_from_slice(&zlib_compress(&delta_1_to_2));
+            pb.add_raw_entry(&raw_delta);
+            pb.add_base(ObjectKind::Tree, &tree1);
+            pb.add_base(ObjectKind::Commit, &c1);
+            pb.add_base(ObjectKind::Tree, &tree2);
+            pb.add_base(ObjectKind::Commit, &c2);
+            pb.add_base(ObjectKind::Tag, &tag_c2);
+            pb.add_base(ObjectKind::Tag, &tag_c1);
+            let pack = finalize_pack(format, pb.count, &pb.body);
+
+            tr.ingest_and_store(
+                "p1",
+                pack,
+                limits,
+                None,
+                &[c2_oid, tag_c2_oid, tag_c1_oid],
+                false,
+            )
+            .await;
+            tr.meta
+                .set_ref(&tr.repo, &RefName::new("refs/heads/main").unwrap(), c2_oid);
+            tr.meta.set_ref(
+                &tr.repo,
+                &RefName::new("refs/tags/v2.0").unwrap(),
+                tag_c2_oid,
+            );
+            tr.meta.set_ref(
+                &tr.repo,
+                &RefName::new("refs/tags/v1.0").unwrap(),
+                tag_c1_oid,
+            );
+
+            let reader = tr.reader(limits);
+
+            // 1. ofs-delta enabled vs disabled on full clone of c2.
+            let full_ofs = build_pack(
+                &reader,
+                &PackBuildRequest {
+                    wants: vec![c2_oid],
+                    pack_options: prusik_git::PackTransferOptions {
+                        ofs_delta: true,
+                        thin_pack: false,
+                        include_tag: false,
+                    },
+                    ..PackBuildRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+            let full_ref = build_pack(
+                &reader,
+                &PackBuildRequest {
+                    wants: vec![c2_oid],
+                    pack_options: prusik_git::PackTransferOptions {
+                        ofs_delta: false,
+                        thin_pack: false,
+                        include_tag: false,
+                    },
+                    ..PackBuildRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+            let (_, ref_in_ofs, ofs_in_ofs) =
+                scan_pack_entry_kinds(&full_ofs.pack_bytes, format, full_ofs.object_count);
+            let (_, ref_in_ref, ofs_in_ref) =
+                scan_pack_entry_kinds(&full_ref.pack_bytes, format, full_ref.object_count);
+            assert_eq!(ofs_in_ofs, 1);
+            assert_eq!(ref_in_ofs, 0);
+            assert_eq!(ofs_in_ref, 0);
+            assert_eq!(ref_in_ref, 1);
+            assert!(full_ofs.pack_bytes.len() < full_ref.pack_bytes.len());
+
+            // 2. thin-pack on incremental fetch (want c2, have c1) keeps blob2
+            //    as REF_DELTA against client-held blob1 (smaller than thick
+            //    pack) and include-tag automatically pulls tag_c2 (not tag_c1).
+            let thin = build_pack(
+                &reader,
+                &PackBuildRequest {
+                    wants: vec![c2_oid],
+                    haves: vec![c1_oid],
+                    pack_options: prusik_git::PackTransferOptions {
+                        ofs_delta: true,
+                        thin_pack: true,
+                        include_tag: true,
+                    },
+                    ..PackBuildRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+            let thick = build_pack(
+                &reader,
+                &PackBuildRequest {
+                    wants: vec![c2_oid],
+                    haves: vec![c1_oid],
+                    pack_options: prusik_git::PackTransferOptions {
+                        ofs_delta: true,
+                        thin_pack: false,
+                        include_tag: false,
+                    },
+                    ..PackBuildRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+            // Thin pack includes c2, tree2, blob2 (as REF_DELTA on blob1),
+            // tag_c2.
+            assert_eq!(thin.object_count, 4);
+            let (_, thin_refs, thin_ofs) =
+                scan_pack_entry_kinds(&thin.pack_bytes, format, thin.object_count);
+            assert_eq!(thin_refs, 1);
+            assert_eq!(thin_ofs, 0);
+            assert!(
+                thin.pack_bytes.len() < thick.pack_bytes.len(),
+                "thin pack ({}) should be smaller than thick pack ({})",
+                thin.pack_bytes.len(),
+                thick.pack_bytes.len()
+            );
+            // Thin pack cannot unpack standalone (missing blob1), but repairs
+            // cleanly against a reader holding blob1 and contains tag_c2 +
+            // reconstructed blob2.
+            assert!(matches!(
+                ingest_pack(thin.pack_bytes.clone(), "standalone", format, limits, None, &[]).await,
+                Err(GitError::MissingDeltaBase(base)) if base == blob1_oid
+            ));
+            let repaired = ingest_pack(
+                thin.pack_bytes.clone(),
+                "repaired",
+                format,
+                limits,
+                Some(&reader),
+                &[c2_oid, tag_c2_oid],
+            )
+            .await
+            .unwrap();
+            let repaired_oids: std::collections::HashSet<Oid> =
+                repaired.objects.iter().map(|l| l.oid).collect();
+            assert!(repaired_oids.contains(&blob2_oid));
+            assert!(repaired_oids.contains(&tag_c2_oid));
+            assert!(!repaired_oids.contains(&tag_c1_oid));
+
+            // 3. v2 want-ref wire parse + wanted-refs response section.
+            let mut req_body = Vec::new();
+            write_str(&mut req_body, "command=fetch\n").unwrap();
+            write_delim(&mut req_body);
+            write_str(&mut req_body, "want-ref refs/heads/main\n").unwrap();
+            write_str(&mut req_body, "thin-pack\n").unwrap();
+            write_str(&mut req_body, "ofs-delta\n").unwrap();
+            write_str(&mut req_body, "include-tag\n").unwrap();
+            write_str(&mut req_body, "done\n").unwrap();
+            write_flush(&mut req_body);
+            let UploadPackRequest::V2Fetch(parsed) =
+                parse_upload_pack_request(&req_body, format).unwrap()
+            else {
+                panic!("expected V2Fetch");
+            };
+            assert_eq!(parsed.want_refs, vec!["refs/heads/main".to_owned()]);
+            assert!(parsed.pack_options.thin_pack);
+            assert!(parsed.pack_options.ofs_delta);
+            assert!(parsed.pack_options.include_tag);
+
+            let resp = format_v2_fetch_response(
+                &V2FetchResponseOpts {
+                    wanted_refs: &[(c2_oid, "refs/heads/main".to_owned())],
+                    ..V2FetchResponseOpts::default()
+                },
+                &thin.pack_bytes,
+            );
+            let resp_text = String::from_utf8_lossy(&resp);
+            assert!(resp_text.contains("wanted-refs\n"));
+            assert!(resp_text.contains(&format!("{c2_oid} refs/heads/main\n")));
+            assert!(resp_text.contains("packfile\n"));
         }
     });
 }

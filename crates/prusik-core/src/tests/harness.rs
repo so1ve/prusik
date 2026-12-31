@@ -754,6 +754,7 @@ pub(super) fn install_mock_git_v2_remote(
                         common_haves: &[],
                         shallow: &[],
                         unshallow: &[],
+                        wanted_refs: &[],
                         sideband_all: fetch_req.sideband_all,
                         no_progress: fetch_req.no_progress,
                         progress_messages: &[],

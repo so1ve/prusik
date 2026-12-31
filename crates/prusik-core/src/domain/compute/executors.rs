@@ -144,6 +144,11 @@ pub async fn build_local_fork_pack(
                 filter: FetchFilter::None,
                 shallow: Vec::new(),
                 deepen: DeepenSpec::default(),
+                pack_options: prusik_git::PackTransferOptions {
+                    ofs_delta: true,
+                    thin_pack: false,
+                    include_tag: false,
+                },
             },
         )
         .await?;
@@ -354,7 +359,28 @@ pub async fn execute_upload_pack_plan(
             }
         },
         UploadPackNegotiation::NeedsPackBuild { common } => match parsed {
-            UploadPackRequest::V2Fetch(fetch_req) => {
+            UploadPackRequest::V2Fetch(mut fetch_req) => {
+                let mut wanted_refs = Vec::new();
+                if !fetch_req.want_refs.is_empty() {
+                    let refs = meta.list_refs(repo_did).await?;
+                    for raw_ref in &fetch_req.want_refs {
+                        let resolved = if raw_ref == "HEAD" {
+                            refs.refs.get(&refs.default_branch.head_ref()).copied()
+                        } else {
+                            RefName::new(raw_ref)
+                                .ok()
+                                .filter(RefName::is_public)
+                                .and_then(|name| refs.refs.get(&name).copied())
+                        };
+                        let Some(oid) = resolved.filter(|oid| !oid.is_null()) else {
+                            return Ok(Bytes::from(format_v2_error(&format!(
+                                "unknown ref {raw_ref}"
+                            ))));
+                        };
+                        fetch_req.wants.push(oid);
+                        wanted_refs.push((oid, raw_ref.clone()));
+                    }
+                }
                 let common = match common {
                     Some(c) => c,
                     None => find_common_haves(reader, &fetch_req.haves).await,
@@ -365,6 +391,7 @@ pub async fn execute_upload_pack_plan(
                     filter: fetch_req.filter,
                     shallow: fetch_req.shallow,
                     deepen: fetch_req.deepen,
+                    pack_options: fetch_req.pack_options,
                 };
                 let reply = match build_pack(reader, &build_req).await {
                     Ok(built) => format_v2_fetch_response(
@@ -373,6 +400,7 @@ pub async fn execute_upload_pack_plan(
                             common_haves: &common,
                             shallow: &built.shallow,
                             unshallow: &built.unshallow,
+                            wanted_refs: &wanted_refs,
                             sideband_all: fetch_req.sideband_all,
                             no_progress: fetch_req.no_progress,
                             progress_messages: &[],
@@ -394,6 +422,7 @@ pub async fn execute_upload_pack_plan(
                     filter: v1_req.filter,
                     shallow: v1_req.shallow,
                     deepen: v1_req.deepen,
+                    pack_options: v1_req.caps.pack_options,
                 };
                 let built = build_pack(reader, &build_req).await?;
                 Ok(Bytes::from(format_v1_upload_pack_response(
