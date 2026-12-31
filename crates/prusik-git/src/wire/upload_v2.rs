@@ -62,6 +62,20 @@ pub struct ObjectInfoRequest {
     pub object_format: Option<ObjectFormat>,
 }
 
+/// Parsed protocol v2 `command=bundle-uri` request.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BundleUriRequest {
+    pub object_format: Option<ObjectFormat>,
+}
+
+/// Single advertised bundle entry for protocol v2 `command=bundle-uri`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleUriEntry {
+    pub id: String,
+    pub uri: String,
+    pub creation_token: u64,
+}
+
 /// Parameters controlling protocol v2 `fetch` response framing.
 #[derive(Debug, Clone, Default)]
 pub struct V2FetchResponseOpts<'a> {
@@ -105,6 +119,17 @@ pub fn parse_v2_request(
             .map(UploadPackRequest::V2Fetch),
         Some("object-info") => parse_v2_object_info_args(args, expected_format, object_format)
             .map(UploadPackRequest::V2ObjectInfo),
+        Some("bundle-uri") => {
+            if let Some(raw) = args.first() {
+                let line = decode_utf8_line(raw, "bundle-uri argument")?;
+                return Err(GitError::Protocol(format!(
+                    "unsupported bundle-uri argument: {line}"
+                )));
+            }
+            Ok(UploadPackRequest::V2BundleUri(BundleUriRequest {
+                object_format,
+            }))
+        }
         Some(other) => Err(GitError::Protocol(format!(
             "unsupported protocol v2 command: {other}"
         ))),
@@ -387,6 +412,27 @@ pub fn format_object_info_response(
             let _ = write!(line, " {}", kind.as_str());
         }
         pkt::write_line_truncated(&mut out, &line);
+    }
+    pkt::write_flush(&mut out);
+    out
+}
+
+/// Formats a protocol v2 `command=bundle-uri` response (`bundle.version=1`
+/// with `creationToken` heuristic, or an empty flush when no bundles are
+/// advertised).
+pub fn format_bundle_uri_response(entries: &[BundleUriEntry]) -> Vec<u8> {
+    let mut out = Vec::new();
+    if !entries.is_empty() {
+        pkt::write_line_truncated(&mut out, "bundle.version=1");
+        pkt::write_line_truncated(&mut out, "bundle.mode=all");
+        pkt::write_line_truncated(&mut out, "bundle.heuristic=creationToken");
+        for entry in entries {
+            pkt::write_line_truncated(&mut out, &format!("bundle.{}.uri={}", entry.id, entry.uri));
+            pkt::write_line_truncated(
+                &mut out,
+                &format!("bundle.{}.creationToken={}", entry.id, entry.creation_token),
+            );
+        }
     }
     pkt::write_flush(&mut out);
     out

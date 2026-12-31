@@ -23,7 +23,7 @@ pub use executors::{
 };
 use prusik_git::{
     DEFAULT_INLINE_PACK_THRESHOLD_BYTES, ReceiveCommand, RefClassification, RefStatus,
-    RemoteDiscovery, discover_remote_refs, fetch_remote_pack, pack_object_key,
+    RemoteDiscovery, bundle_object_key, discover_remote_refs, fetch_remote_pack, pack_object_key,
 };
 use prusik_ports::{
     Clock, CompactionIndex, CompactionRequest, CompactionSummary, CompactionSwapTx, Entropy,
@@ -51,21 +51,23 @@ async fn apply_compaction_or_cleanup(
     repo: &RepoDid,
     swap_tx: CompactionSwapTx,
 ) -> CoreResult<()> {
-    let remote_key = swap_tx
-        .new_pack
-        .inline_bytes
-        .is_none()
-        .then(|| pack_object_key(repo, &swap_tx.new_pack.pack_id));
+    let mut cleanup_keys = Vec::new();
+    if swap_tx.new_pack.inline_bytes.is_none() {
+        cleanup_keys.push(pack_object_key(repo, &swap_tx.new_pack.pack_id));
+        if swap_tx.new_pack.clean {
+            cleanup_keys.push(bundle_object_key(repo, &swap_tx.new_pack.pack_id));
+        }
+    }
 
     if let Err(err) = meta.apply_compaction(repo, swap_tx).await {
-        if let Some(key) = remote_key
-            && let Err(del_err) = objects.delete_batch(std::slice::from_ref(&key)).await
+        if !cleanup_keys.is_empty()
+            && let Err(del_err) = objects.delete_batch(&cleanup_keys).await
         {
             tracing::warn!(
                 repo = %repo,
-                key = %key,
+                keys = ?cleanup_keys,
                 error = %del_err,
-                "failed to delete uncommitted compacted pack after apply_compaction error"
+                "failed to delete uncommitted compacted artifacts after apply_compaction error"
             );
         }
         return Err(WireError::from(err));

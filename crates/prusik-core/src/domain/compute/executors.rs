@@ -12,10 +12,11 @@ use bytes::Bytes;
 use prusik_git::{
     CompactedPack, DEFAULT_INLINE_PACK_THRESHOLD_BYTES, DeepenSpec, FetchFilter, FetchNegotiation,
     IngestedPack, MultiAckMode, PackBuildRequest, PackObjectReader, UploadPackRequest,
-    V2FetchResponseOpts, build_pack, compact_packs, format_ls_refs_response,
-    format_object_info_response, format_v1_upload_pack_acks_only, format_v1_upload_pack_response,
-    format_v2_error, format_v2_fetch_acks_only, format_v2_fetch_response, ingest_pack,
-    pack_object_key, parse_receive_pack_request, parse_tag_target, parse_upload_pack_request,
+    V2FetchResponseOpts, build_pack, bundle_object_key, compact_packs, encode_git_bundle,
+    format_bundle_uri_response, format_ls_refs_response, format_object_info_response,
+    format_v1_upload_pack_acks_only, format_v1_upload_pack_response, format_v2_error,
+    format_v2_fetch_acks_only, format_v2_fetch_response, ingest_pack, pack_object_key,
+    parse_receive_pack_request, parse_tag_target, parse_upload_pack_request,
 };
 use prusik_ports::{
     ArchiveComputeRequest, ArchiveWireMode, CommitRow, CompactionIndex, CompactionRequest,
@@ -81,6 +82,46 @@ pub async fn run_compact_pass(
                 PutOptions::default(),
             )
             .await?;
+        if compacted.clean {
+            match meta.list_refs(repo_did).await {
+                Ok(refs) => {
+                    if let Some(bundle_bytes) =
+                        encode_git_bundle(reader.format(), &refs, &compacted.pack_bytes)
+                    {
+                        let bundle_key = bundle_object_key(repo_did, new_pack_id);
+                        if let Err(err) = objects
+                            .put(
+                                &bundle_key,
+                                bundle_bytes,
+                                PutOptions {
+                                    content_type: Some("application/x-git-bundle".to_owned()),
+                                    cache_control: Some(
+                                        "public, max-age=31536000, immutable".to_owned(),
+                                    ),
+                                    if_not_exists: false,
+                                },
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                repo = %repo_did,
+                                pack_id = %new_pack_id,
+                                error = %err,
+                                "best-effort L1 Git bundle upload failed during compaction"
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        repo = %repo_did,
+                        pack_id = %new_pack_id,
+                        error = %err,
+                        "failed to list refs for L1 Git bundle generation"
+                    );
+                }
+            }
+        }
         Some(pack_key)
     } else {
         None
@@ -232,7 +273,9 @@ pub fn upload_pack_may_need_pack_build(parsed: &UploadPackRequest) -> bool {
         UploadPackRequest::V1(v1_req) => {
             v1_req.done || (v1_req.caps.multi_ack == MultiAckMode::Detailed && v1_req.caps.no_done)
         }
-        UploadPackRequest::V2LsRefs(_) | UploadPackRequest::V2ObjectInfo(_) => false,
+        UploadPackRequest::V2LsRefs(_)
+        | UploadPackRequest::V2ObjectInfo(_)
+        | UploadPackRequest::V2BundleUri(_) => false,
     }
 }
 
@@ -248,9 +291,9 @@ pub async fn plan_upload_pack_negotiation(
     defer_common_on_definite_pack: bool,
 ) -> UploadPackNegotiation {
     match parsed {
-        UploadPackRequest::V2LsRefs(_) | UploadPackRequest::V2ObjectInfo(_) => {
-            UploadPackNegotiation::Direct
-        }
+        UploadPackRequest::V2LsRefs(_)
+        | UploadPackRequest::V2ObjectInfo(_)
+        | UploadPackRequest::V2BundleUri(_) => UploadPackNegotiation::Direct,
         UploadPackRequest::V2Fetch(fetch_req) => match fetch_req.negotiation {
             FetchNegotiation::Done if defer_common_on_definite_pack => {
                 UploadPackNegotiation::NeedsPackBuild { common: None }
@@ -354,6 +397,7 @@ pub async fn execute_upload_pack_plan(
                     &info_req, &entries,
                 )))
             }
+            UploadPackRequest::V2BundleUri(_) => Ok(Bytes::from(format_bundle_uri_response(&[]))),
             UploadPackRequest::V2Fetch(_) | UploadPackRequest::V1(_) => {
                 Err(WireError::internal("unexpected direct upload-pack plan"))
             }
@@ -434,9 +478,11 @@ pub async fn execute_upload_pack_plan(
                     &built.pack_bytes,
                 )))
             }
-            UploadPackRequest::V2LsRefs(_) | UploadPackRequest::V2ObjectInfo(_) => Err(
-                WireError::internal("unexpected pack-build upload-pack plan"),
-            ),
+            UploadPackRequest::V2LsRefs(_)
+            | UploadPackRequest::V2ObjectInfo(_)
+            | UploadPackRequest::V2BundleUri(_) => Err(WireError::internal(
+                "unexpected pack-build upload-pack plan",
+            )),
         },
     }
 }

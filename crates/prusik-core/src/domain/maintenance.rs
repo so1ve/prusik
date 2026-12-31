@@ -8,7 +8,7 @@
 //! 3. Expired retired packfile GC from object storage and SQLite
 //! 4. Due unverified and unreferenced Git LFS garbage collection sweeps
 
-use prusik_git::pack_object_key;
+use prusik_git::{bundle_object_key, pack_object_key};
 use prusik_ports::PackState;
 use prusik_types::{RepoDid, UnixSeconds};
 use serde::{Deserialize, Serialize};
@@ -200,11 +200,15 @@ pub async fn run_repo_maintenance_tick(
             }
         } else {
             let pack_ids: Vec<String> = expired.iter().map(|p| p.pack_id.clone()).collect();
-            let remote_keys: Vec<String> = expired
-                .iter()
-                .filter(|p| p.inline_bytes.is_none())
-                .map(|p| pack_object_key(repo_did, &p.pack_id))
-                .collect();
+            let mut remote_keys = Vec::new();
+            for pack in &expired {
+                if pack.inline_bytes.is_none() {
+                    remote_keys.push(pack_object_key(repo_did, &pack.pack_id));
+                    if pack.level >= 1 {
+                        remote_keys.push(bundle_object_key(repo_did, &pack.pack_id));
+                    }
+                }
+            }
 
             let remote_delete_res = if remote_keys.is_empty() {
                 Ok(())

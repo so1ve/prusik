@@ -493,6 +493,7 @@ pub async fn delete_repo(
     // transient object-store error never leaves a hollow live repository.
     for prefix in [
         format!("packs/{}/", hosted.did),
+        format!("bundles/{}/", hosted.did),
         format!("blobs/{}/", hosted.did),
         format!("lfs/{}/", hosted.did),
         format!("staging/snapshots/{}/", hosted.did),

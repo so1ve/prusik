@@ -21,9 +21,10 @@ pub use upload_v1::{
     format_v1_upload_pack_response,
 };
 pub use upload_v2::{
-    FetchNegotiation, FetchRequest, LsRefsRequest, ObjectInfoRequest, V2FetchResponseOpts,
-    format_ls_refs_response, format_object_info_response, format_v2_error,
-    format_v2_fetch_acks_only, format_v2_fetch_response,
+    BundleUriEntry, BundleUriRequest, FetchNegotiation, FetchRequest, LsRefsRequest,
+    ObjectInfoRequest, V2FetchResponseOpts, format_bundle_uri_response, format_ls_refs_response,
+    format_object_info_response, format_v2_error, format_v2_fetch_acks_only,
+    format_v2_fetch_response,
 };
 
 use crate::error::GitError;
@@ -39,6 +40,7 @@ pub enum UploadPackRequest {
     V2LsRefs(LsRefsRequest),
     V2Fetch(FetchRequest),
     V2ObjectInfo(ObjectInfoRequest),
+    V2BundleUri(BundleUriRequest),
     V1(V1UploadPackRequest),
 }
 

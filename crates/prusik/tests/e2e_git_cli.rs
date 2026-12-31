@@ -1730,4 +1730,32 @@ async fn clean_compacted_pack_streams_via_git_pack_stream_to_real_git_cli() {
         "expected multi-packet sideband stream for >64 KiB clean pack"
     );
     assert_eq!(streamed_pack, stored_pack.as_ref());
+
+    // 3. Verify the prebuilt L1 Git bundle uploaded alongside the clean L1 pack
+    //    passes real `git bundle verify` and clones cleanly with `git clone`.
+    let bundle_key = prusik_git::bundle_object_key(&repo_did, &active_packs[0].pack_id);
+    let stored_bundle = srv
+        .knot
+        .service
+        .objects
+        .get(&bundle_key)
+        .await
+        .unwrap()
+        .expect("compacted remote clean L1 pack must publish a Git bundle");
+    let bundle_dir = TempDir::new().unwrap();
+    let bundle_path = bundle_dir.path().join("base.bundle");
+    std::fs::write(&bundle_path, &stored_bundle).unwrap();
+    git_ok(
+        work.path(),
+        &["bundle", "verify", bundle_path.to_str().unwrap()],
+    );
+    let bundle_clone_dir = TempDir::new().unwrap();
+    git_ok(
+        bundle_clone_dir.path(),
+        &["clone", bundle_path.to_str().unwrap(), "from-bundle"],
+    );
+    assert_eq!(
+        read_file(&bundle_clone_dir.path().join("from-bundle"), "README.md"),
+        read_file(work.path(), "README.md")
+    );
 }

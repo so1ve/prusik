@@ -5224,3 +5224,176 @@ fn git_upload_pack_v2_want_ref_and_include_tag_work_end_to_end() {
         }
     });
 }
+
+#[test]
+fn bundle_uri_advertises_presigned_r2_l1_bundle_and_cleans_up_on_retire() {
+    block_on(async {
+        let presigned_objects = Arc::new(MemObjects::new().with_presigner(|req| {
+            Ok(Some(PresignedUrl {
+                url: Url::parse(&format!("https://r2.example.com/{}?sig=ok", req.key)).unwrap(),
+                headers: Vec::new(),
+            }))
+        }));
+        let h = Harness::with_objects_and_config(Arc::clone(&presigned_objects), |_| {});
+        let repo_did_str = h.create_repo("bundle-uri-r2", false, "bur-cr").await;
+        let repo_did = RepoDid::new(&repo_did_str).unwrap();
+        let null = Oid::null(ObjectFormat::Sha1);
+
+        // Push a >64 KiB incompressible blob so L1 compaction uploads to
+        // ObjectStore.
+        let mut rng_state = 0x9e37_79b9_7f4a_7c15u64;
+        let big_blob: Vec<u8> = (0..90_000)
+            .map(|_| {
+                rng_state ^= rng_state << 13;
+                rng_state ^= rng_state >> 7;
+                rng_state ^= rng_state << 17;
+                (rng_state >> 32) as u8
+            })
+            .collect();
+        let (c1, pack1) = make_single_file_commit("big.bin", &big_blob, "init big");
+        assert_eq!(
+            h.push_pack(&repo_did_str, null, c1, "refs/heads/main", &pack1, "bur-p1")
+                .await
+                .status,
+            StatusCode::OK
+        );
+
+        // Before compaction (L0 only), command=bundle-uri returns an empty
+        // flush.
+        let mut bundle_req = Vec::new();
+        write_str(&mut bundle_req, "command=bundle-uri\n").unwrap();
+        write_flush(&mut bundle_req);
+        let empty_resp = h
+            .service
+            .handle_http(CoreRequest::post(
+                format!("/{repo_did_str}/git-upload-pack"),
+                bundle_req.clone(),
+            ))
+            .await;
+        assert_eq!(empty_resp.status, StatusCode::OK);
+        assert_eq!(body_bytes(&empty_resp), b"0000");
+
+        // Compact into clean remote L1 pack + bundle.
+        let summary1 = compute::run_compaction(&h.service, &repo_did)
+            .await
+            .unwrap();
+        let l1_id = summary1.new_pack_id.expect("expected L1 pack id");
+        let bundle_key1 = prusik_git::bundle_object_key(&repo_did, &l1_id);
+        let stored_bundle = presigned_objects
+            .get(&bundle_key1)
+            .await
+            .unwrap()
+            .expect("expected L1 bundle uploaded alongside clean remote L1 pack");
+        assert!(stored_bundle.starts_with(b"# v2 git bundle\n"));
+
+        // v2 info/refs advertises bundle-uri, and command=bundle-uri returns
+        // presigned R2 URL.
+        let adv = h
+            .service
+            .handle_http(
+                CoreRequest::get(format!("/{repo_did_str}/info/refs"))
+                    .with_query("service=git-upload-pack")
+                    .with_header(http::HeaderName::from_static("git-protocol"), "version=2"),
+            )
+            .await;
+        assert!(String::from_utf8_lossy(body_bytes(&adv)).contains("bundle-uri\n"));
+
+        let resp = h
+            .service
+            .handle_http(CoreRequest::post(
+                format!("/{repo_did_str}/git-upload-pack"),
+                bundle_req.clone(),
+            ))
+            .await;
+        assert_eq!(resp.status, StatusCode::OK);
+        let text = String::from_utf8_lossy(body_bytes(&resp));
+        assert!(text.contains("bundle.version=1\n"), "got: {text}");
+        assert!(text.contains("bundle.mode=all\n"), "got: {text}");
+        assert!(
+            text.contains("bundle.heuristic=creationToken\n"),
+            "got: {text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "bundle.base.uri=https://r2.example.com/{bundle_key1}?sig=ok\n"
+            )),
+            "got: {text}"
+        );
+        assert!(text.contains("bundle.base.creationToken="), "got: {text}");
+
+        // Push a follow-up commit and compact again; after retire grace window,
+        // maintenance deletes the retired L1 bundle alongside the retired L1
+        // pack.
+        let mut big_blob2 = big_blob.clone();
+        big_blob2[0] ^= 0xff;
+        let (c2, pack2) = make_single_file_commit("big.bin", &big_blob2, "update big");
+        assert_eq!(
+            h.push_pack(&repo_did_str, c1, c2, "refs/heads/main", &pack2, "bur-p2")
+                .await
+                .status,
+            StatusCode::OK
+        );
+        // Even after a follow-up L0 push clears `clean` on the L1 pack,
+        // bundle-uri keeps serving the prebuilt L1 base bundle for incremental
+        // clones.
+        let still_served = h
+            .service
+            .handle_http(CoreRequest::post(
+                format!("/{repo_did_str}/git-upload-pack"),
+                bundle_req.clone(),
+            ))
+            .await;
+        assert!(
+            String::from_utf8_lossy(body_bytes(&still_served)).contains(&bundle_key1),
+            "expected L1 bundle to stay advertised after follow-up L0 push"
+        );
+        let summary2 = compute::run_compaction(&h.service, &repo_did)
+            .await
+            .unwrap();
+        let l1_id2 = summary2.new_pack_id.expect("expected second L1 pack id");
+        let bundle_key2 = prusik_git::bundle_object_key(&repo_did, &l1_id2);
+        assert!(
+            presigned_objects
+                .head(&bundle_key2)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        h.clock
+            .advance_secs((h.service.config.compaction_policy.retire_grace_secs + 10) as u64);
+        let tick = crate::domain::maintenance::run_repo_maintenance_tick(&h.service, &repo_did)
+            .await
+            .unwrap();
+        assert!(tick.retired_packs_deleted >= 1);
+        assert!(
+            presigned_objects
+                .head(&bundle_key1)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            presigned_objects
+                .head(&bundle_key2)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // If a legacy L1 pack has no bundle object in storage, bundle-uri falls
+        // back cleanly.
+        presigned_objects
+            .delete_batch(std::slice::from_ref(&bundle_key2))
+            .await
+            .unwrap();
+        let fallback_resp = h
+            .service
+            .handle_http(CoreRequest::post(
+                format!("/{repo_did_str}/git-upload-pack"),
+                bundle_req,
+            ))
+            .await;
+        assert_eq!(body_bytes(&fallback_resp), b"0000");
+    });
+}

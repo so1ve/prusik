@@ -4,6 +4,7 @@
 //! filtering.
 
 mod builder;
+mod bundle;
 mod commit_cache;
 mod compact;
 mod delta;
@@ -22,6 +23,7 @@ mod remote;
 mod wire;
 
 pub use builder::{BuiltPack, PackBuildRequest, build_pack};
+pub use bundle::{bundle_object_key, encode_git_bundle};
 pub use compact::{
     CompactedPack, CompactionPolicy, DEFAULT_INLINE_PACK_THRESHOLD_BYTES, DEFAULT_MAX_L0_BYTES,
     DEFAULT_MIN_L0_PACKS, DEFAULT_RETIRE_GRACE_SECS, compact_packs, should_compact,
@@ -42,12 +44,13 @@ pub use remote::{
     RemoteDiscovery, RemoteProtocol, RemoteRef, discover_remote_refs, fetch_remote_pack,
 };
 pub use wire::{
-    DeepenSpec, FetchNegotiation, FetchRequest, LsRefsRequest, MultiAckMode, ObjectInfoRequest,
-    PackTransferOptions, ReceiveCommand, ReceivePackRequest, RefClassification, RefStatus,
-    SideBandMode, UploadPackRequest, V1UploadCaps, V1UploadPackRequest, V2FetchResponseOpts,
-    advertise_receive_pack, advertise_upload_pack_v1, advertise_upload_pack_v2,
-    format_ls_refs_response, format_object_info_response, format_receive_pack_report,
-    format_v1_upload_pack_acks_only, format_v1_upload_pack_response, format_v2_error,
-    format_v2_fetch_acks_only, format_v2_fetch_response, gunzip_bounded, is_protocol_v2,
-    parse_receive_pack_request, parse_upload_pack_request,
+    BundleUriEntry, BundleUriRequest, DeepenSpec, FetchNegotiation, FetchRequest, LsRefsRequest,
+    MultiAckMode, ObjectInfoRequest, PackTransferOptions, ReceiveCommand, ReceivePackRequest,
+    RefClassification, RefStatus, SideBandMode, UploadPackRequest, V1UploadCaps,
+    V1UploadPackRequest, V2FetchResponseOpts, advertise_receive_pack, advertise_upload_pack_v1,
+    advertise_upload_pack_v2, format_bundle_uri_response, format_ls_refs_response,
+    format_object_info_response, format_receive_pack_report, format_v1_upload_pack_acks_only,
+    format_v1_upload_pack_response, format_v2_error, format_v2_fetch_acks_only,
+    format_v2_fetch_response, gunzip_bounded, is_protocol_v2, parse_receive_pack_request,
+    parse_upload_pack_request,
 };

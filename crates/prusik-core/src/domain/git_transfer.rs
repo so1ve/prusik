@@ -15,14 +15,14 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use http::StatusCode;
 use prusik_git::{
-    FetchFilter, FetchNegotiation, RefStatus, SideBandMode, UploadPackRequest,
-    advertise_receive_pack, advertise_upload_pack_v1, advertise_upload_pack_v2, ingest_pack,
-    is_protocol_v2, pack_object_key, parse_receive_pack_request, parse_upload_pack_request,
-    should_compact,
+    BundleUriEntry, FetchFilter, FetchNegotiation, RefStatus, SideBandMode, UploadPackRequest,
+    advertise_receive_pack, advertise_upload_pack_v1, advertise_upload_pack_v2, bundle_object_key,
+    format_bundle_uri_response, ingest_pack, is_protocol_v2, pack_object_key,
+    parse_receive_pack_request, parse_upload_pack_request, should_compact,
 };
 use prusik_ports::{
     ArchiveWireMode, HostedRepo, OffloadedReceivePackResult, PackIndex, PackMeta, PackState,
-    PreparedPackSummary, PushPack, ReceivePackCaps, RefUpdate,
+    PreparedPackSummary, PresignMethod, PresignRequest, PushPack, ReceivePackCaps, RefUpdate,
 };
 use prusik_reads::{ArchiveData, ArchiveFormat, GetArchiveParams};
 use prusik_types::{AccountDid, ObjectFormat, Oid, RepoDid, WireError};
@@ -595,6 +595,57 @@ pub async fn advertise_info_refs(
     }
 }
 
+const BUNDLE_URI_PRESIGN_TTL_SECS: u64 = 900;
+
+async fn resolve_bundle_uri_reply(svc: &KnotService, repo: &HostedRepo) -> CoreResult<Bytes> {
+    let packs = svc.meta.list_pack_headers(&repo.did).await?;
+    let best_l1 = packs
+        .iter()
+        .filter(|p| {
+            p.state == PackState::Active
+                && p.level >= 1
+                && p.inline_bytes.is_none()
+                && p.byte_size > 0
+        })
+        .max_by(|a, b| {
+            a.created_at_secs
+                .cmp(&b.created_at_secs)
+                .then_with(|| a.pack_id.cmp(&b.pack_id))
+        });
+
+    let Some(pack) = best_l1 else {
+        return Ok(Bytes::from(format_bundle_uri_response(&[])));
+    };
+
+    let key = bundle_object_key(&repo.did, &pack.pack_id);
+    if svc.objects.head(&key).await?.is_none() {
+        return Ok(Bytes::from(format_bundle_uri_response(&[])));
+    }
+
+    let presigned = svc
+        .objects
+        .presign(PresignRequest {
+            method: PresignMethod::Get,
+            key,
+            expires_secs: BUNDLE_URI_PRESIGN_TTL_SECS,
+            content_type: None,
+            content_length: None,
+            checksum_sha256_b64: None,
+            if_none_match_star: false,
+        })
+        .await?;
+
+    let entries = match presigned {
+        Some(signed) if signed.headers.is_empty() => vec![BundleUriEntry {
+            id: "base".to_owned(),
+            uri: signed.url.to_string(),
+            creation_token: u64::try_from(pack.created_at_secs.get().max(1)).unwrap_or(1),
+        }],
+        _ => Vec::new(),
+    };
+    Ok(Bytes::from(format_bundle_uri_response(&entries)))
+}
+
 /// Evaluates a `git-upload-pack` request, applying the clean-pack passthrough
 /// fast path, unified negotiation, and optional compute offload.
 pub async fn execute_upload_pack(
@@ -603,6 +654,11 @@ pub async fn execute_upload_pack(
     body: &[u8],
 ) -> CoreResult<UploadPackOutcome> {
     let parsed = parse_upload_pack_request(body, repo.object_format)?;
+
+    if matches!(parsed, UploadPackRequest::V2BundleUri(_)) {
+        let reply = resolve_bundle_uri_reply(svc, repo).await?;
+        return Ok(UploadPackOutcome::Inline(reply));
+    }
 
     if let Some(spec) = try_passthrough_upload_pack(svc, repo, &parsed).await? {
         return Ok(UploadPackOutcome::Passthrough(spec));

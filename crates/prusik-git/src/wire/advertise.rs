@@ -47,6 +47,7 @@ pub fn advertise_upload_pack_v2(format: ObjectFormat, agent: Option<&str>) -> Ve
         format!("agent={agent}"),
         "ls-refs=unborn".to_string(),
         "fetch=shallow filter ref-in-want wait-for-done sideband-all".to_string(),
+        "bundle-uri".to_string(),
         "object-info=size type".to_string(),
         "server-option".to_string(),
         format!("object-format={}", format.capability()),
