@@ -19,7 +19,7 @@ use prusik_types::{
 };
 
 use super::SqliteRepoMetaStore;
-use super::schema::sanitize_did;
+use super::store::sanitize_did;
 use crate::SystemClock;
 
 fn sample_repo(did: &str) -> HostedRepo {
@@ -68,6 +68,7 @@ async fn concurrent_push_cas_allows_exactly_one_winner() {
                         inline_bytes: Some(Bytes::from_static(b"PACK\0\0\0\x02")),
                         state: PackState::Active,
                         created_at_secs: 100,
+                        clean: false,
                     },
                     index: PackIndex::Inline {
                         objects: vec![PackLocation {
@@ -441,6 +442,7 @@ async fn commit_graph_social_standing_private_ops_pack_retirement_and_disk_reloa
                         inline_bytes: None,
                         state: PackState::Active,
                         created_at_secs: 100,
+                        clean: false,
                     },
                     index: PackIndex::Inline {
                         objects: vec![],
@@ -751,6 +753,7 @@ async fn leases_import_handover_lfs_storage_and_atomic_compaction() {
                         inline_bytes: None,
                         state: PackState::Active,
                         created_at_secs: 100,
+                        clean: false,
                     },
                     index: PackIndex::Inline {
                         objects: vec![
@@ -836,6 +839,7 @@ async fn leases_import_handover_lfs_storage_and_atomic_compaction() {
                     inline_bytes: Some(Bytes::from_static(b"PACK-L1")),
                     state: PackState::Active,
                     created_at_secs: 200,
+                    clean: false,
                 },
                 objects: CompactionIndex::Inline {
                     objects: vec![PackLocation {
@@ -895,7 +899,7 @@ async fn leases_import_handover_lfs_storage_and_atomic_compaction() {
     // rejects unresolved staged pack indexes.
     assert!(matches!(
         store
-            .stage_git_snapshot(&repo.did, "staging/snapshots/unused.ndjson.gz")
+            .stage_git_snapshot(&repo.did, "staging/snapshots/unused.ndjson.gz", true)
             .await,
         Err(PortError::Unsupported(_))
     ));
@@ -915,6 +919,7 @@ async fn leases_import_handover_lfs_storage_and_atomic_compaction() {
                             inline_bytes: None,
                             state: PackState::Active,
                             created_at_secs: 200,
+                            clean: false,
                         },
                         index: PackIndex::Staged {
                             index_key: "staging/indexes/staged-1.ndjson".into(),
@@ -941,6 +946,7 @@ async fn leases_import_handover_lfs_storage_and_atomic_compaction() {
                         inline_bytes: None,
                         state: PackState::Active,
                         created_at_secs: 200,
+                        clean: false,
                     },
                     objects: CompactionIndex::Staged {
                         index_key: "staging/indexes/l1-staged.ndjson".into(),
@@ -986,9 +992,8 @@ fn map_sql_distinguishes_unique_and_pk_from_other_constraints() {
 
 #[tokio::test]
 async fn outbox_deletes_delivered_public_rows_backs_off_retries_and_prunes_private_window() {
+    use prusik_sqlite::repo::atproto::EXPORT_FRAME_WINDOW;
     use rusqlite::{Connection, params};
-
-    use super::atproto::EXPORT_FRAME_WINDOW;
 
     let t0: i64 = 1_700_000_000;
     let clock = Arc::new(ManualClock::new((t0 as u64) * 1_000_000));
@@ -1288,6 +1293,7 @@ async fn list_record_cids_and_list_pack_headers_omit_payload_blobs() {
                         inline_bytes: Some(Bytes::from(vec![0x55; 128])),
                         state: PackState::Active,
                         created_at_secs: 100,
+                        clean: false,
                     },
                     index: PackIndex::Inline {
                         objects: Vec::new(),
@@ -1318,6 +1324,7 @@ async fn list_record_cids_and_list_pack_headers_omit_payload_blobs() {
                             retiring_at_secs: 999,
                         },
                         created_at_secs: 200,
+                        clean: false,
                     },
                     index: PackIndex::Inline {
                         objects: Vec::new(),
@@ -1365,8 +1372,10 @@ async fn list_record_cids_and_list_pack_headers_omit_payload_blobs() {
 
 #[tokio::test]
 async fn repo_live_v1_to_v2_migration_and_rollback_safety() {
-    use super::schema::REPO_MIGRATIONS;
-    use crate::storage::sqlite_util::apply_migrations;
+    use prusik_sqlite::migrations::REPO_MIGRATIONS;
+    use prusik_sqlite::session::apply_migrations;
+
+    use crate::storage::sqlite_util::RusqliteSession;
 
     let dir = tempfile::tempdir().unwrap();
     let repo = sample_repo("did:plc:livev1tov2repo");
@@ -1378,8 +1387,9 @@ async fn repo_live_v1_to_v2_migration_and_rollback_safety() {
     //    existing repo row and a git ref.
     let oid = Oid::from_hex(&"c".repeat(40)).unwrap();
     {
-        let mut conn = rusqlite::Connection::open(&db_path).unwrap();
-        apply_migrations(&mut conn, &[REPO_MIGRATIONS[0]]).unwrap();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let now = SystemClock.now_unix_seconds();
+        apply_migrations(&RusqliteSession::new(&conn), &[REPO_MIGRATIONS[0]], now).unwrap();
         conn.execute(
             "INSERT INTO repo_meta (id, did, owner, rkey, name, object_format, visibility, contribution_policy, default_branch, description, created_at) \
              VALUES (1, ?1, ?2, ?3, ?4, 'sha1', 'public', 'anyone', 'main', 'v1 repo', 1700000000)",
@@ -1487,14 +1497,17 @@ async fn repo_live_v1_to_v2_migration_and_rollback_safety() {
             .map(Result::unwrap)
             .collect()
     };
-    assert_eq!(versions, vec![1, 2]);
+    assert_eq!(versions, vec![1, 2, 3]);
 
     // 2. `apply_migrations` skips already-applied versions and rolls back a
     //    failing migration atomically.
-    let mut upgrade_conn = rusqlite::Connection::open_in_memory().unwrap();
+    let upgrade_conn = rusqlite::Connection::open_in_memory().unwrap();
+    let upgrade_session = RusqliteSession::new(&upgrade_conn);
+    let now = SystemClock.now_unix_seconds();
     apply_migrations(
-        &mut upgrade_conn,
+        &upgrade_session,
         &[(1, "CREATE TABLE items (id INTEGER PRIMARY KEY);")],
+        now,
     )
     .unwrap();
     upgrade_conn
@@ -1502,7 +1515,7 @@ async fn repo_live_v1_to_v2_migration_and_rollback_safety() {
         .unwrap();
 
     apply_migrations(
-        &mut upgrade_conn,
+        &upgrade_session,
         &[
             (1, "THIS SQL MUST NOT EXECUTE;"),
             (
@@ -1510,6 +1523,7 @@ async fn repo_live_v1_to_v2_migration_and_rollback_safety() {
                 "ALTER TABLE items ADD COLUMN label TEXT NOT NULL DEFAULT 'v2';",
             ),
         ],
+        now,
     )
     .unwrap();
     let label: String = upgrade_conn
@@ -1518,7 +1532,7 @@ async fn repo_live_v1_to_v2_migration_and_rollback_safety() {
     assert_eq!(label, "v2");
 
     let err = apply_migrations(
-        &mut upgrade_conn,
+        &upgrade_session,
         &[
             (1, "THIS SQL MUST NOT EXECUTE;"),
             (2, "THIS SQL MUST NOT EXECUTE;"),
@@ -1527,6 +1541,7 @@ async fn repo_live_v1_to_v2_migration_and_rollback_safety() {
                 "CREATE TABLE partial_table (id INTEGER); INVALID SYNTAX HERE;",
             ),
         ],
+        now,
     );
     assert!(err.is_err());
 
@@ -1632,6 +1647,7 @@ async fn sqlite_prefetch_commit_graph_and_lookup_objects() {
                         inline_bytes: None,
                         state: PackState::Active,
                         created_at_secs: 1_700_000_100,
+                        clean: false,
                     },
                     index: PackIndex::Inline { objects, commits },
                 }),
@@ -1715,6 +1731,7 @@ async fn sqlite_prefetch_commit_graph_and_lookup_objects() {
                         inline_bytes: None,
                         state: PackState::Active,
                         created_at_secs: 1_700_000_110,
+                        clean: false,
                     },
                     index: PackIndex::Inline {
                         objects: vec![
@@ -2237,6 +2254,7 @@ async fn count_reachable_commits_handles_linear_diamond_batch_missing_tip_and_mi
                         inline_bytes: None,
                         state: PackState::Active,
                         created_at_secs: 1_700_000_000,
+                        clean: false,
                     },
                     index: PackIndex::Inline {
                         objects: vec![],

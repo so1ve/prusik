@@ -119,6 +119,7 @@ struct TipReq {
 #[derive(Serialize)]
 struct StageGitSnapshotReq<'a> {
     snapshot_key: &'a str,
+    include_commits: bool,
 }
 
 #[portable_async_trait]
@@ -481,11 +482,15 @@ impl RepoMetaStore for BridgePorts {
         &self,
         repo: &RepoDid,
         snapshot_key: &str,
+        include_commits: bool,
     ) -> Result<(), PortError> {
         self.call_repo(
             repo,
             "stageGitSnapshot",
-            &StageGitSnapshotReq { snapshot_key },
+            &StageGitSnapshotReq {
+                snapshot_key,
+                include_commits,
+            },
         )
         .await
     }

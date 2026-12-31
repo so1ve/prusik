@@ -5,13 +5,20 @@ import { extractR2S3Credentials } from "../src/config.js";
 import { isPublicCacheableCacheControl } from "../src/index.js";
 import { assertAllowedOutboundUrl } from "../src/lib/ssrf.js";
 import {
+  createGitPackSidebandTransform,
   parseContentLength,
   readBoundedBody,
   readBoundedOrSpillStream,
+  type GitPackStreamFraming,
 } from "../src/lib/streams.js";
 import { R2ObjectStoreBridge, presignR2Url } from "../src/runtime/r2.js";
 import type { HostedRepoDto } from "../src/types.js";
-import { parseEnvelope, sampleHostedRepo } from "./helpers.js";
+import {
+  incompressibleBytes,
+  parseEnvelope,
+  parseSidebandPackResponse,
+  sampleHostedRepo,
+} from "./helpers.js";
 
 describe("Phase 1 platform drivers", () => {
   it("parseContentLength and readBoundedBody validate Content-Length and reject chunked overflow", async () => {
@@ -481,6 +488,66 @@ describe("Phase 1 platform drivers", () => {
       "immutable",
     ]) {
       expect(isPublicCacheableCacheControl(uncacheable), String(uncacheable)).toBe(false);
+    }
+  });
+
+  it("createGitPackSidebandTransform frames v2/v1 streams across chunk boundaries without copying payload", async () => {
+    const enc = new TextEncoder();
+    const rawPack = incompressibleBytes(66_000, 0x5150);
+
+    const cases: {
+      label: string;
+      framing: GitPackStreamFraming;
+      prefix: Uint8Array;
+      maxChunk: number;
+      minChunks: number;
+    }[] = [
+      {
+        label: "v2_fetch plain",
+        framing: { protocol: "v2_fetch", sideband_all: false },
+        prefix: enc.encode("000dpackfile\n"),
+        maxChunk: 65_515,
+        minChunks: 2,
+      },
+      {
+        label: "v2_fetch sideband_all",
+        framing: { protocol: "v2_fetch", sideband_all: true },
+        prefix: enc.encode("000e\x01packfile\n"),
+        maxChunk: 65_515,
+        minChunks: 2,
+      },
+      {
+        label: "v1 sideband_64k",
+        framing: { protocol: "v1", sideband_64k: true },
+        prefix: enc.encode("0008NAK\n"),
+        maxChunk: 65_515,
+        minChunks: 2,
+      },
+      {
+        label: "v1 standard sideband",
+        framing: { protocol: "v1", sideband_64k: false },
+        prefix: enc.encode("0008NAK\n"),
+        maxChunk: 995,
+        minChunks: Math.ceil(rawPack.byteLength / 995),
+      },
+    ];
+
+    for (const tc of cases) {
+      // Feed rawPack as empty chunk + single oversized chunk + empty chunk so slicing is exercised.
+      const source = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array(0));
+          controller.enqueue(rawPack);
+          controller.enqueue(new Uint8Array(0));
+          controller.close();
+        },
+      });
+      const framed = new Uint8Array(
+        await new Response(source.pipeThrough(createGitPackSidebandTransform(tc.framing))).arrayBuffer(),
+      );
+      const parsed = parseSidebandPackResponse(framed, tc.prefix, tc.maxChunk);
+      expect(parsed.chunkSizes.length, tc.label).toBeGreaterThanOrEqual(tc.minChunks);
+      expect(parsed.packBytes, tc.label).toEqual(rawPack);
     }
   });
 });

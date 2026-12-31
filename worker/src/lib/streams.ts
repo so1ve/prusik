@@ -1,9 +1,75 @@
 import { concatChunks } from "./encoding.js";
 import { PortBridgeError } from "./errors.js";
 
+const TEXT_ENCODER = new TextEncoder();
+const GIT_PACK_PREFIX_V2_PLAIN = TEXT_ENCODER.encode("000dpackfile\n");
+const GIT_PACK_PREFIX_V2_SIDEBAND_ALL = TEXT_ENCODER.encode("000e\x01packfile\n");
+const GIT_PACK_PREFIX_V1 = TEXT_ENCODER.encode("0008NAK\n");
+const GIT_PKT_FLUSH = TEXT_ENCODER.encode("0000");
+const GIT_SIDEBAND_64K_MAX_CHUNK_BYTES = 65_515;
+const GIT_SIDEBAND_STANDARD_MAX_CHUNK_BYTES = 995;
+
+export type GitPackStreamFraming =
+  | { protocol: "v2_fetch"; sideband_all: boolean }
+  | { protocol: "v1"; sideband_64k: boolean };
+
+export interface GitPackStreamSpec {
+  key: string;
+  framing: GitPackStreamFraming;
+}
+
 type BoundedOrSpillBody =
   | { kind: "buffered"; bytes: Uint8Array }
   | { kind: "spilled"; stream: ReadableStream<Uint8Array> };
+
+function encodeSidebandDataHeader(payloadLen: number): Uint8Array {
+  const hex = (payloadLen + 5).toString(16).padStart(4, "0");
+  return new Uint8Array([
+    hex.charCodeAt(0),
+    hex.charCodeAt(1),
+    hex.charCodeAt(2),
+    hex.charCodeAt(3),
+    0x01,
+  ]);
+}
+
+/**
+ * Wraps a raw R2 packfile stream in Git Smart HTTP sideband channel-1 (`0x01`)
+ * pkt-line framing with zero payload copy: emits the protocol preamble, slices
+ * every non-empty input chunk into `<= maxChunkBytes` sideband data frames, and
+ * appends a `0000` flush packet on clean EOF.
+ */
+export function createGitPackSidebandTransform(
+  framing: GitPackStreamFraming,
+): TransformStream<Uint8Array, Uint8Array> {
+  const prefix =
+    framing.protocol === "v2_fetch"
+      ? framing.sideband_all
+        ? GIT_PACK_PREFIX_V2_SIDEBAND_ALL
+        : GIT_PACK_PREFIX_V2_PLAIN
+      : GIT_PACK_PREFIX_V1;
+  const maxChunkBytes =
+    framing.protocol === "v2_fetch" || framing.sideband_64k
+      ? GIT_SIDEBAND_64K_MAX_CHUNK_BYTES
+      : GIT_SIDEBAND_STANDARD_MAX_CHUNK_BYTES;
+
+  return new TransformStream<Uint8Array, Uint8Array>({
+    start(controller) {
+      controller.enqueue(prefix.slice());
+    },
+    transform(chunk, controller) {
+      for (let offset = 0; offset < chunk.byteLength; offset += maxChunkBytes) {
+        const end = Math.min(offset + maxChunkBytes, chunk.byteLength);
+        const slice = chunk.subarray(offset, end);
+        controller.enqueue(encodeSidebandDataHeader(slice.byteLength));
+        controller.enqueue(slice);
+      }
+    },
+    flush(controller) {
+      controller.enqueue(GIT_PKT_FLUSH.slice());
+    },
+  });
+}
 
 /**
  * Strictly parses a non-negative integer `Content-Length` header.

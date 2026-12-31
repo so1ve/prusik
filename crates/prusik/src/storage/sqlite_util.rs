@@ -1,15 +1,11 @@
+use std::cell::Cell;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use prusik_macros::FromRow;
-pub use prusik_ports::PortError;
-use prusik_ports::{Clock, HostedRepo};
-use prusik_types::{
-    AccountDid, BranchName, ContributionPolicy, ObjectFormat, RepoDid, RepoName, RepoRkey,
-    Visibility,
-};
-pub use rusqlite::Row;
-use rusqlite::{Connection, OptionalExtension, Params, TransactionBehavior, params};
+use prusik_ports::{Clock, PortError};
+use prusik_sqlite::session::{SqlParam, SqlRow, SqlSession, SqlValue, apply_migrations};
+use rusqlite::Connection;
+use rusqlite::types::ValueRef;
 
 use crate::SystemClock;
 
@@ -29,118 +25,134 @@ pub fn map_sql(err: rusqlite::Error) -> PortError {
     }
 }
 
-pub trait FromRow: Sized {
-    fn from_row(row: &Row<'_>) -> Result<Self, PortError>;
+fn to_value_ref(param: SqlParam<'_>) -> ValueRef<'_> {
+    match param {
+        SqlParam::Null => ValueRef::Null,
+        SqlParam::Int(v) => ValueRef::Integer(v),
+        SqlParam::Text(s) => ValueRef::Text(s.as_bytes()),
+        SqlParam::Blob(b) => ValueRef::Blob(b),
+    }
 }
 
-macro_rules! impl_scalar_from_row {
-    ($($ty:ty),+ $(,)?) => {
-        $(
-            impl FromRow for $ty {
-                fn from_row(row: &Row<'_>) -> Result<Self, PortError> {
-                    row.get(0).map_err(map_sql)
-                }
+struct TxGuard<'s, 'c> {
+    session: &'s RusqliteSession<'c>,
+    depth: u32,
+    committed: bool,
+}
+
+impl Drop for TxGuard<'_, '_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            if self.depth == 0 {
+                let _ = self.session.conn.execute_batch("ROLLBACK");
+            } else {
+                let depth = self.depth;
+                let _ = self.session.conn.execute_batch(&format!(
+                    "ROLLBACK TO SAVEPOINT prusik_sp_{depth}; RELEASE SAVEPOINT prusik_sp_{depth}"
+                ));
             }
-        )+
-    };
-}
-
-impl_scalar_from_row!(bool, i64, String, Vec<u8>, Option<String>, Option<i64>);
-
-impl FromRow for u64 {
-    fn from_row(row: &Row<'_>) -> Result<Self, PortError> {
-        let raw = i64::from_row(row)?;
-        Self::try_from(raw)
-            .map_err(|_| PortError::Corrupt(format!("negative integer column value: {raw}")))
+            self.session.tx_depth.set(self.depth);
+        }
     }
 }
 
-pub trait SqliteExt {
-    fn fetch_one<T: FromRow>(&self, sql: &str, params: impl Params) -> Result<T, PortError>;
-
-    fn fetch_opt<T: FromRow>(&self, sql: &str, params: impl Params)
-    -> Result<Option<T>, PortError>;
-
-    fn fetch_all<T: FromRow>(&self, sql: &str, params: impl Params) -> Result<Vec<T>, PortError>;
-
-    fn exec(&self, sql: &str, params: impl Params) -> Result<usize, PortError>;
+/// Safe native `rusqlite` implementation of [`SqlSession`].
+pub struct RusqliteSession<'a> {
+    conn: &'a Connection,
+    tx_depth: Cell<u32>,
 }
 
-impl SqliteExt for Connection {
-    fn fetch_one<T: FromRow>(&self, sql: &str, params: impl Params) -> Result<T, PortError> {
-        let mut stmt = self.prepare_cached(sql).map_err(map_sql)?;
-        stmt.query_row(params, |row| Ok(T::from_row(row)))
-            .map_err(map_sql)?
+impl<'a> RusqliteSession<'a> {
+    pub const fn new(conn: &'a Connection) -> Self {
+        Self {
+            conn,
+            tx_depth: Cell::new(0),
+        }
+    }
+}
+
+impl SqlSession for RusqliteSession<'_> {
+    fn exec(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<usize, PortError> {
+        let mut stmt = self.conn.prepare_cached(sql).map_err(map_sql)?;
+        let bound = params.iter().copied().map(to_value_ref);
+        stmt.execute(rusqlite::params_from_iter(bound))
+            .map_err(map_sql)
     }
 
-    fn fetch_opt<T: FromRow>(
-        &self,
-        sql: &str,
-        params: impl Params,
-    ) -> Result<Option<T>, PortError> {
-        let mut stmt = self.prepare_cached(sql).map_err(map_sql)?;
-        stmt.query_row(params, |row| Ok(T::from_row(row)))
-            .optional()
-            .map_err(map_sql)?
-            .transpose()
-    }
-
-    fn fetch_all<T: FromRow>(&self, sql: &str, params: impl Params) -> Result<Vec<T>, PortError> {
-        let mut stmt = self.prepare_cached(sql).map_err(map_sql)?;
-        let rows = stmt
-            .query_map(params, |row| Ok(T::from_row(row)))
+    fn query(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<Vec<SqlRow>, PortError> {
+        let mut stmt = self.conn.prepare_cached(sql).map_err(map_sql)?;
+        let col_count = stmt.column_count();
+        let bound = params.iter().copied().map(to_value_ref);
+        let mut rows = stmt
+            .query(rusqlite::params_from_iter(bound))
             .map_err(map_sql)?;
         let mut out = Vec::new();
-        for item in rows {
-            out.push(item.map_err(map_sql)??);
+        while let Some(row) = rows.next().map_err(map_sql)? {
+            let mut cells = Vec::with_capacity(col_count);
+            for idx in 0..col_count {
+                let value = match row.get_ref(idx).map_err(map_sql)? {
+                    ValueRef::Null => SqlValue::Null,
+                    ValueRef::Integer(v) => SqlValue::Int(v),
+                    ValueRef::Real(v) => {
+                        return Err(PortError::Corrupt(format!(
+                            "unexpected floating-point SQLite column value: {v}"
+                        )));
+                    }
+                    ValueRef::Text(bytes) => {
+                        let text = std::str::from_utf8(bytes).map_err(|e| {
+                            PortError::Corrupt(format!("invalid utf-8 in SQLite text column: {e}"))
+                        })?;
+                        SqlValue::Text(text.to_owned())
+                    }
+                    ValueRef::Blob(bytes) => SqlValue::Blob(bytes.to_vec()),
+                };
+                cells.push(value);
+            }
+            out.push(SqlRow::new(cells));
         }
 
         Ok(out)
     }
 
-    fn exec(&self, sql: &str, params: impl Params) -> Result<usize, PortError> {
-        let mut stmt = self.prepare_cached(sql).map_err(map_sql)?;
-        stmt.execute(params).map_err(map_sql)
+    fn exec_batch(&self, sql: &str) -> Result<(), PortError> {
+        self.conn.execute_batch(sql).map_err(map_sql)
     }
-}
 
-pub fn clamping_u64(v: i64) -> u64 {
-    v.max(0) as u64
-}
-
-pub fn apply_migrations(
-    conn: &mut Connection,
-    migrations: &[(i64, &str)],
-) -> Result<(), PortError> {
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(map_sql)?;
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS _schema_migrations (\
-             version INTEGER PRIMARY KEY,\
-             applied_at INTEGER NOT NULL\
-         );",
-    )
-    .map_err(map_sql)?;
-
-    for &(version, sql) in migrations {
-        let already_applied = tx.fetch_one::<bool>(
-            "SELECT EXISTS(SELECT 1 FROM _schema_migrations WHERE version = ?1)",
-            params![version],
-        )?;
-        if already_applied {
-            continue;
+    fn transaction<T>(
+        &self,
+        f: impl FnOnce(&Self) -> Result<T, PortError>,
+    ) -> Result<T, PortError> {
+        let depth = self.tx_depth.get();
+        if depth == 0 {
+            self.conn
+                .execute_batch("BEGIN IMMEDIATE")
+                .map_err(map_sql)?;
+        } else {
+            self.conn
+                .execute_batch(&format!("SAVEPOINT prusik_sp_{depth}"))
+                .map_err(map_sql)?;
         }
-        tx.execute_batch(sql).map_err(map_sql)?;
-        let applied_at = SystemClock.now_unix_seconds();
-        tx.exec(
-            "INSERT INTO _schema_migrations (version, applied_at) VALUES (?1, ?2)",
-            params![version, applied_at],
-        )?;
-    }
+        self.tx_depth.set(depth + 1);
 
-    tx.commit().map_err(map_sql)?;
-    Ok(())
+        let mut guard = TxGuard {
+            session: self,
+            depth,
+            committed: false,
+        };
+
+        let result = f(self)?;
+        if depth == 0 {
+            self.conn.execute_batch("COMMIT").map_err(map_sql)?;
+        } else {
+            self.conn
+                .execute_batch(&format!("RELEASE SAVEPOINT prusik_sp_{depth}"))
+                .map_err(map_sql)?;
+        }
+        guard.committed = true;
+        self.tx_depth.set(depth);
+
+        Ok(result)
+    }
 }
 
 pub fn open_sqlite(
@@ -148,7 +160,7 @@ pub fn open_sqlite(
     migrations: &[(i64, &str)],
     foreign_keys: bool,
 ) -> Result<Connection, PortError> {
-    let mut conn = match path {
+    let conn = match path {
         Some(p) => Connection::open(p).map_err(map_sql)?,
         None => Connection::open_in_memory().map_err(map_sql)?,
     };
@@ -164,7 +176,11 @@ pub fn open_sqlite(
     }
     conn.pragma_update(None, "busy_timeout", 5000i64)
         .map_err(map_sql)?;
-    apply_migrations(&mut conn, migrations)?;
+    apply_migrations(
+        &RusqliteSession::new(&conn),
+        migrations,
+        SystemClock.now_unix_seconds(),
+    )?;
 
     Ok(conn)
 }
@@ -178,57 +194,82 @@ pub fn lock_mutex<'a, T>(mutex: &'a Mutex<T>, label: &str) -> Result<MutexGuard<
 pub async fn spawn_db<T, F>(conn: Arc<Mutex<Connection>>, f: F) -> Result<T, PortError>
 where
     T: Send + 'static,
-    F: FnOnce(&mut Connection) -> Result<T, PortError> + Send + 'static,
+    F: FnOnce(&RusqliteSession<'_>) -> Result<T, PortError> + Send + 'static,
 {
     tokio::task::spawn_blocking(move || {
-        let mut guard = lock_mutex(&conn, "sqlite connection")?;
-        f(&mut guard)
+        let guard = lock_mutex(&conn, "sqlite connection")?;
+        let session = RusqliteSession::new(&guard);
+        f(&session)
     })
     .await
     .map_err(|e| PortError::Internal(format!("blocking db task panicked: {e}")))?
 }
 
-#[derive(FromRow)]
-struct HostedRepoRow {
-    #[row(from_str)]
-    did: RepoDid,
-    #[row(from_str)]
-    owner: AccountDid,
-    #[row(from_str)]
-    rkey: RepoRkey,
-    #[row(from_str)]
-    name: RepoName,
-    #[row(from_str)]
-    object_format: ObjectFormat,
-    #[row(from_str)]
-    visibility: Visibility,
-    #[row(from_str)]
-    contribution_policy: ContributionPolicy,
-    #[row(from_str)]
-    default_branch: BranchName,
-    description: Option<String>,
-    created_at_secs: i64,
-}
+#[cfg(test)]
+mod tests {
+    use prusik_sqlite::SqlExt;
 
-impl From<HostedRepoRow> for HostedRepo {
-    fn from(row: HostedRepoRow) -> Self {
-        Self {
-            did: row.did,
-            owner: row.owner,
-            rkey: row.rkey,
-            name: row.name,
-            object_format: row.object_format,
-            visibility: row.visibility,
-            contribution_policy: row.contribution_policy,
-            default_branch: row.default_branch,
-            description: row.description,
-            created_at_secs: row.created_at_secs,
-        }
-    }
-}
+    use super::*;
 
-impl FromRow for HostedRepo {
-    fn from_row(row: &Row<'_>) -> Result<Self, PortError> {
-        HostedRepoRow::from_row(row).map(Self::from)
+    #[test]
+    fn rusqlite_session_transactions_savepoints_rollbacks_and_real_error() {
+        let conn = Connection::open_in_memory().unwrap();
+        let session = RusqliteSession::new(&conn);
+        session
+            .exec_batch("CREATE TABLE kv (k TEXT PRIMARY KEY, v INTEGER);")
+            .unwrap();
+
+        // Outer transaction with inner savepoint rollback keeps outer work.
+        session
+            .transaction(|tx| {
+                tx.exec(
+                    "INSERT INTO kv (k, v) VALUES (?, ?)",
+                    &[SqlParam::Text("outer"), SqlParam::Int(1)],
+                )?;
+                let inner: Result<(), PortError> = tx.transaction(|sp| {
+                    sp.exec(
+                        "INSERT INTO kv (k, v) VALUES (?, ?)",
+                        &[SqlParam::Text("inner"), SqlParam::Int(2)],
+                    )?;
+                    Err(PortError::InvalidInput("abort savepoint".to_owned()))
+                });
+                assert!(matches!(inner, Err(PortError::InvalidInput(_))));
+                Ok(())
+            })
+            .unwrap();
+
+        let count = session
+            .fetch_one::<i64>("SELECT COUNT(*) FROM kv", &[])
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(session.tx_depth.get(), 0);
+
+        // Panic inside transaction rolls back cleanly and resets tx_depth.
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = session.transaction(|tx| -> Result<(), PortError> {
+                tx.exec(
+                    "INSERT INTO kv (k, v) VALUES (?, ?)",
+                    &[SqlParam::Text("panicked"), SqlParam::Int(3)],
+                )?;
+                panic!("boom");
+            });
+        }));
+        assert!(panic_res.is_err());
+        assert_eq!(session.tx_depth.get(), 0);
+        let count_after_panic = session
+            .fetch_one::<i64>("SELECT COUNT(*) FROM kv", &[])
+            .unwrap();
+        assert_eq!(count_after_panic, 1);
+
+        // Duplicate PK maps to AlreadyExists.
+        let dup = session.exec(
+            "INSERT INTO kv (k, v) VALUES (?, ?)",
+            &[SqlParam::Text("outer"), SqlParam::Int(9)],
+        );
+        assert!(matches!(dup, Err(PortError::AlreadyExists(_))));
+
+        // Floating-point SQLite Real column maps to Corrupt.
+        let real_err = session.query("SELECT 1.5", &[]);
+        assert!(matches!(real_err, Err(PortError::Corrupt(_))));
     }
 }

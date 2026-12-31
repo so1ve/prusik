@@ -13,16 +13,17 @@ base64.workspace = true
 bytes.workspace = true
 http.workspace = true
 prusik-atproto.workspace = true
-prusik-atrepo.workspace = true
 prusik-core.workspace = true
 prusik-ports.workspace = true
 prusik-protocol.workspace = true
+prusik-sqlite.workspace = true
 prusik-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
 futures.workspace = true
+prusik-atrepo.workspace = true
 url.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

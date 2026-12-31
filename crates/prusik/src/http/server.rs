@@ -369,6 +369,26 @@ async fn core_response_to_axum(
                 }
             }
         }
+        CoreBody::GitPackStream(spec) => {
+            if is_head {
+                Body::empty()
+            } else {
+                match objects.get_range_stream(&spec.key, 0, None).await {
+                    Ok(Some(stream)) => {
+                        Body::from_stream(prusik_core::frame_git_pack_stream(stream, spec.framing))
+                    }
+                    Ok(None) => {
+                        return finalized_wire_error_response(
+                            &WireError::not_found(format!("object {} not found", spec.key)),
+                            had_auth,
+                        );
+                    }
+                    Err(err) => {
+                        return finalized_wire_error_response(&WireError::from(err), had_auth);
+                    }
+                }
+            }
+        }
         CoreBody::ComputeStream(_) => {
             return finalized_wire_error_response(
                 &WireError::internal("unexpected compute stream response in native knot server"),

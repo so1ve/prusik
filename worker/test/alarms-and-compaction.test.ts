@@ -7,13 +7,11 @@ import {
   LFS_UNVERIFIED_DUE_KEY,
   runRepoAlarm,
 } from "../src/do/repo/alarm.js";
-import type { PackLocationDto, PackMetaDto } from "../src/do/repo/git-store.js";
-import type { StoredLfsObjectDto } from "../src/do/repo/lfs.js";
-import { makeInfoFrame } from "../src/runtime/wasm.js";
 import {
   TEST_BASE,
   createRepoAndPush,
   createTestAccount,
+  encodeTestInfoFrame,
   firehoseLatestSeq,
   incompressibleBytes,
   installMockPlc,
@@ -21,6 +19,9 @@ import {
   pushSimpleCommit,
   rpcCommitPush,
   sampleHostedRepo,
+  type PackLocationDto,
+  type PackMetaDto,
+  type StoredLfsObjectDto,
 } from "./helpers.js";
 
 describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
@@ -183,8 +184,8 @@ describe("RepoDO Alarm-Driven LSM Compaction, Outbox Retry & Pack GC", () => {
     const stub = env.REPO_DO.getByName(repoDid);
     expect(parseEnvelope(await stub.rpc("createRepo", JSON.stringify(meta)))).toEqual({ ok: null });
 
-    const rev = "3lubrptx57d88";
-    const frameBytes = makeInfoFrame("OutboxBackoff", "retry me");
+    const rev = "3lubrptx57d22";
+    const frameBytes = encodeTestInfoFrame("OutboxBackoff", "retry me");
     const seeded = await rpcCommitPush(stub, {
       outbox: {
         repo_did: repoDid,

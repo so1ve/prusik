@@ -1,19 +1,126 @@
 import { SELF, createExecutionContext, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { expect, vi } from "vitest";
-import type {
-  OutboxEntryDto,
-  RecordWriteDto,
-  SignedAtCommitDto,
-} from "../src/do/repo/atproto-store.js";
-import type {
-  PushPackDto,
-  RefUpdateDto,
-} from "../src/do/repo/git-store.js";
 import type { RepoDO } from "../src/do/repo/index.js";
 import worker from "../src/index.js";
 import type { RpcEnvelope } from "../src/lib/errors.js";
-import type { HostedRepoDto } from "../src/types.js";
+import type { HostedRepoDto, VisibilityStr } from "../src/types.js";
+
+export type ObjectKindStr = "commit" | "tree" | "blob" | "tag";
+export type PackStateDto = "Active" | { Retiring: { retiring_at_secs: number } };
+
+export interface PackMetaDto {
+  pack_id: string;
+  level: number;
+  byte_size: number;
+  object_count: number;
+  inline_bytes?: string | null;
+  state: PackStateDto;
+  created_at_secs: number;
+  clean?: boolean;
+}
+
+export interface PackLocationDto {
+  oid: string;
+  kind: ObjectKindStr;
+  pack_id: string;
+  pack_offset: number;
+  compressed_len: number;
+  uncompressed_len: number;
+  delta_base: string | null;
+}
+
+export interface CommitRowDto {
+  oid: string;
+  tree_oid: string;
+  parents: string[];
+  author_time: number;
+  committer_time: number;
+  author_line: string;
+  summary: string;
+}
+
+export interface CommitGraphPageDto {
+  commits: CommitRowDto[];
+  next_cursor: string | null;
+}
+
+export interface RefSnapshotDto {
+  default_branch: string;
+  refs: Record<string, string>;
+}
+
+export type RefTransitionDto =
+  | { kind: "create"; new: string }
+  | { kind: "advance"; old: string; new: string }
+  | { kind: "delete"; old: string };
+
+export interface RefUpdateDto {
+  name: string;
+  transition: RefTransitionDto;
+}
+
+export type PackIndexDto =
+  | { kind: "inline"; objects: PackLocationDto[]; commits: CommitRowDto[] }
+  | { kind: "staged"; index_key: string };
+
+export interface PushPackDto {
+  meta: PackMetaDto;
+  index: PackIndexDto;
+}
+
+export interface SignedAtCommitDto {
+  head: { cid: string; rev: string; data_cid: string };
+  commit_bytes_b64: string;
+}
+
+export interface OutboxEntryDto {
+  repo_did: string;
+  rev: string;
+  visibility: VisibilityStr;
+  frame_b64: string;
+  delivered: boolean;
+  attempts: number;
+  next_retry_at_secs: number;
+}
+
+export interface RecordWriteDto {
+  collection: string;
+  rkey: string;
+  swap: { kind: "any" } | { kind: "must_not_exist" } | { kind: "matches"; cid: string };
+  write: { kind: "put"; cid: string; body_b64: string } | { kind: "delete" };
+  social: { author: string; parent: string | null; erased: boolean } | null;
+  version?: { change_id: string; editor: string; created_at: string } | null;
+}
+
+export interface StoredRecordDto {
+  collection: string;
+  rkey: string;
+  cid: string;
+  body_b64: string;
+}
+
+export interface RecordCidEntryDto {
+  collection: string;
+  rkey: string;
+  cid: string;
+}
+
+export interface BlobListPageDto {
+  cids: string[];
+  cursor: string | null;
+}
+
+export interface PrivateOpsPageDto {
+  ops: { seq: number; rev: string; frame_b64: string }[];
+  next_cursor: string | null;
+}
+
+export interface StoredLfsObjectDto {
+  oid: string;
+  size: number;
+  created_at: number;
+}
 
 export const TEST_BASE = "https://knot.test.local";
 export const TEST_KNOT_DID = "did:web:knot.test.local";
@@ -22,6 +129,53 @@ export const TEST_ADMIN_DID = "did:plc:admin000000000000000000000";
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
 const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+const BASE32_LOWER_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
+const BASE32_SORTABLE_ALPHABET = "234567abcdefghijklmnopqrstuvwxyz";
+
+function encodeBase32Lower(bytes: Uint8Array): string {
+  let out = "";
+  let bits = 0;
+  let value = 0;
+  for (const byte of bytes) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      bits -= 5;
+      out += BASE32_LOWER_ALPHABET[(value >>> bits) & 0x1f]!;
+    }
+  }
+  if (bits > 0) {
+    out += BASE32_LOWER_ALPHABET[(value << (5 - bits)) & 0x1f]!;
+  }
+  return out;
+}
+
+function encodeCidV1(codec: number, seed: number): string {
+  const raw = new Uint8Array(36);
+  raw[0] = 0x01; // CIDv1
+  raw[1] = codec; // 0x71 dag-cbor, 0x55 raw
+  raw[2] = 0x12; // sha2-256
+  raw[3] = 0x20; // 32 bytes
+  new DataView(raw.buffer).setUint32(4, seed >>> 0, false);
+  return `b${encodeBase32Lower(raw)}`;
+}
+
+/** Deterministic valid CIDv1 dag-cbor (`bafyrei...`) for contract tests. */
+export function testRecordCid(seed: number): string {
+  return encodeCidV1(0x71, seed);
+}
+
+/** Deterministic valid CIDv1 raw (`bafkrei...`) for contract tests. */
+export function testBlobCid(seed: number): string {
+  return encodeCidV1(0x55, seed);
+}
+
+/** Deterministic valid 13-char ATProto TID (strictly monotonic for 0..1023). */
+export function testTid(n: number): string {
+  const hi = BASE32_SORTABLE_ALPHABET[(n >> 5) & 0x1f]!;
+  const lo = BASE32_SORTABLE_ALPHABET[n & 0x1f]!;
+  return `3lubrptx57d${hi}${lo}`;
+}
 
 function base58Encode(bytes: Uint8Array): string {
   if (bytes.length === 0) {
@@ -541,8 +695,16 @@ export function buildV2FetchBody(opts: {
   wants: readonly string[];
   haves?: readonly string[];
   filter?: string;
+  ofsDelta?: boolean;
+  sidebandAll?: boolean;
 }): Uint8Array {
   const parts: Uint8Array[] = [pktLine("command=fetch\n"), PKT_DELIM];
+  if (opts.ofsDelta) {
+    parts.push(pktLine("ofs-delta\n"));
+  }
+  if (opts.sidebandAll) {
+    parts.push(pktLine("sideband-all\n"));
+  }
   if (opts.filter) {
     parts.push(pktLine(`filter ${opts.filter}\n`));
   }
@@ -555,6 +717,72 @@ export function buildV2FetchBody(opts: {
   parts.push(pktLine("done\n"));
   parts.push(PKT_FLUSH);
   return concatBytes(...parts);
+}
+
+export function buildV1UploadPackBody(opts: {
+  wants: readonly string[];
+  caps: string;
+  haves?: readonly string[];
+  done?: boolean;
+}): Uint8Array {
+  const parts: Uint8Array[] = [];
+  opts.wants.forEach((oid, idx) => {
+    parts.push(pktLine(idx === 0 ? `want ${oid} ${opts.caps}\n` : `want ${oid}\n`));
+  });
+  parts.push(PKT_FLUSH);
+  for (const oid of opts.haves ?? []) {
+    parts.push(pktLine(`have ${oid}\n`));
+  }
+  if (opts.done ?? true) {
+    parts.push(pktLine("done\n"));
+  }
+  return concatBytes(...parts);
+}
+
+/**
+ * Strictly parses a sideband-framed `git-upload-pack` wire response: verifies
+ * the exact preamble bytes, ensures every data frame carries sideband channel
+ * `0x01` with `1 <= payload.byteLength <= maxChunkBytes`, requires a final
+ * `0000` flush with zero trailing bytes, and returns the reassembled pack bytes.
+ */
+export function parseSidebandPackResponse(
+  responseBytes: Uint8Array,
+  expectedPrefix: Uint8Array,
+  maxChunkBytes: number,
+): { chunkSizes: number[]; packBytes: Uint8Array } {
+  expect(responseBytes.byteLength).toBeGreaterThanOrEqual(expectedPrefix.byteLength + 4);
+  expect(responseBytes.subarray(0, expectedPrefix.byteLength)).toEqual(expectedPrefix);
+
+  let pos = expectedPrefix.byteLength;
+  const chunks: Uint8Array[] = [];
+  const chunkSizes: number[] = [];
+  let sawFlush = false;
+
+  while (pos < responseBytes.byteLength) {
+    expect(pos + 4).toBeLessThanOrEqual(responseBytes.byteLength);
+    const lenHex = TEXT_DECODER.decode(responseBytes.subarray(pos, pos + 4));
+    expect(lenHex).toMatch(/^[0-9a-f]{4}$/);
+    const len = Number.parseInt(lenHex, 16);
+    if (len === 0) {
+      sawFlush = true;
+      pos += 4;
+      break;
+    }
+    expect(len).toBeGreaterThan(5);
+    expect(pos + len).toBeLessThanOrEqual(responseBytes.byteLength);
+    const payload = responseBytes.subarray(pos + 4, pos + len);
+    expect(payload[0]).toBe(0x01);
+    const data = payload.subarray(1);
+    expect(data.byteLength).toBeGreaterThan(0);
+    expect(data.byteLength).toBeLessThanOrEqual(maxChunkBytes);
+    chunks.push(data);
+    chunkSizes.push(data.byteLength);
+    pos += len;
+  }
+
+  expect(sawFlush).toBe(true);
+  expect(pos).toBe(responseBytes.byteLength);
+  return { chunkSizes, packBytes: concatBytes(...chunks) };
 }
 
 interface ParsedPktItem {
@@ -712,6 +940,47 @@ export interface DecodedFirehoseFrame {
   body: Record<string, unknown>;
 }
 
+function encodeCborText(value: string): Uint8Array {
+  const utf8 = TEXT_ENCODER.encode(value);
+  const len = utf8.byteLength;
+  let header: Uint8Array;
+  if (len < 24) {
+    header = new Uint8Array([0x60 | len]);
+  } else if (len < 0x100) {
+    header = new Uint8Array([0x78, len]);
+  } else if (len < 0x10000) {
+    header = new Uint8Array([0x79, (len >> 8) & 0xff, len & 0xff]);
+  } else {
+    header = new Uint8Array([
+      0x7a,
+      (len >>> 24) & 0xff,
+      (len >>> 16) & 0xff,
+      (len >>> 8) & 0xff,
+      len & 0xff,
+    ]);
+  }
+  return concatBytes(header, utf8);
+}
+
+/**
+ * Encodes a canonical DAG-CBOR ATProto `#info` firehose frame (header + body)
+ * for direct FirehoseDO / outbox delivery tests.
+ */
+export function encodeTestInfoFrame(name: string, message: string): Uint8Array {
+  return concatBytes(
+    new Uint8Array([0xa2]),
+    encodeCborText("t"),
+    encodeCborText("#info"),
+    encodeCborText("op"),
+    new Uint8Array([0x01]),
+    new Uint8Array([0xa2]),
+    encodeCborText("name"),
+    encodeCborText(name),
+    encodeCborText("message"),
+    encodeCborText(message),
+  );
+}
+
 export function decodeFirehoseFrame(bytes: Uint8Array): DecodedFirehoseFrame {
   const h = readCborItem(bytes, 0);
   const b = readCborItem(bytes, h.next);
@@ -798,17 +1067,13 @@ export async function rpcCommitPush<T = null>(
 
 export async function firehoseLatestSeq(): Promise<number> {
   const firehose = env.FIREHOSE_DO.getByName("global");
-  return runInDurableObject(firehose, (_instance, state) => {
-    const meta =
-      state.storage.sql
-        .exec<{ latest_seq: number }>("SELECT latest_seq FROM firehose_meta WHERE id = 1")
-        .toArray()[0]?.latest_seq ?? 0;
-    const frames =
-      state.storage.sql
-        .exec<{ max_seq: number }>("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM firehose_frames")
-        .toArray()[0]?.max_seq ?? 0;
-    return Math.max(meta, frames);
-  });
+  const res = parseEnvelope<{ oldest_seq: number | null; latest_seq: number }>(
+    await firehose.firehoseRpc("bounds", "{}"),
+  );
+  if (!("ok" in res)) {
+    throw new Error(`firehose bounds RPC failed: ${JSON.stringify(res.err)}`);
+  }
+  return res.ok.latest_seq;
 }
 
 export function decodeJwtClaims(token: string): Record<string, unknown> {

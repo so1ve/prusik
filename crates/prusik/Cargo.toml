@@ -25,13 +25,12 @@ getrandom.workspace = true
 http.workspace = true
 object_store.workspace = true
 prusik-atproto.workspace = true
-prusik-atrepo.workspace = true
 prusik-core.workspace = true
 prusik-git.workspace = true
-prusik-macros.workspace = true
 prusik-ports.workspace = true
 prusik-protocol.workspace = true
 prusik-reads.workspace = true
+prusik-sqlite.workspace = true
 prusik-ssh.workspace = true
 prusik-types.workspace = true
 reqwest.workspace = true
@@ -48,6 +47,7 @@ url.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
+prusik-atrepo.workspace = true
 prusik-social.workspace = true
 prusik-testutil.workspace = true
 russh.workspace = true

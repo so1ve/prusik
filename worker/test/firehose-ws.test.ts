@@ -1,22 +1,20 @@
 import { SELF, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeAll, describe, expect, it } from "vitest";
-import {
-  FIREHOSE_MIGRATIONS,
-  planSyncReplayWindow,
-  pruneRetainedFirehoseFrames,
-} from "../src/do/firehose.js";
-import { applyMigrationsInTransaction } from "../src/do/util.js";
-import { makeInfoFrame } from "../src/runtime/wasm.js";
+import firehoseInitSql from "../../sql/firehose/0001_init.sql?raw";
+import { createSqlHost } from "../src/do/sql-host.js";
+import { doFirehoseBounds, doMigrateFirehose } from "../src/runtime/wasm.js";
 import {
   TEST_BASE,
   createRepo,
   createTestAccount,
   decodeFirehoseFrame,
+  encodeTestInfoFrame,
   firehoseLatestSeq,
   installMockPlc,
   parseEnvelope,
   postSignedXrpc,
+  testTid,
   type DecodedFirehoseFrame,
   type TestAccount,
 } from "./helpers.js";
@@ -238,71 +236,137 @@ describe("FirehoseDO WebSocket Hibernation", () => {
     ows.close(1000, "done");
   });
 
-  it("enforces FirehoseDO byte-size retention pruning and bounded per-connect replay window", async () => {
-    const firehose = env.FIREHOSE_DO.getByName("global");
+  it("enforces FirehoseDO 128 MiB byte-budget / 72h age eviction and bounded per-connect replay window", async () => {
+    const firehose = env.FIREHOSE_DO.getByName("firehose-cap-and-window-test");
+    const repoDid = "did:plc:firehosecap0000000000001";
+    const paddedFrame = encodeTestInfoFrame("CapTest", "a".repeat(1000));
+
+    // Deliver 6 frames of ~1 KiB each via real FirehoseDO -> seq 1..6
+    const insertedSeqs: number[] = [];
+    for (let i = 0; i < 6; i++) {
+      const seq = await firehose.deliverPublicFrame(
+        repoDid,
+        testTid(i),
+        paddedFrame,
+      );
+      insertedSeqs.push(seq);
+    }
+    expect(insertedSeqs).toEqual([1, 2, 3, 4, 5, 6]);
+
+    // Bounded replay window truncates when backlog exceeds max_frames or max_bytes
+    const frameBounded = parseEnvelope<{
+      kind: string;
+      after_seq: number;
+      truncated: boolean;
+      info_frame?: string;
+    }>(
+      await firehose.firehoseRpc(
+        "planSyncReplayWindow",
+        JSON.stringify({ cursor: 0, max_frames: 3, max_bytes: 1024 * 1024 }),
+      ),
+    );
+    expect(frameBounded).toMatchObject({
+      ok: { kind: "replay", after_seq: 3, truncated: true },
+    });
+    if ("ok" in frameBounded) {
+      expect(frameBounded.ok.info_frame).toBeTruthy();
+      const decodedInfo = decodeFirehoseFrame(Uint8Array.fromBase64(frameBounded.ok.info_frame!));
+      expect(decodedInfo.header.t).toBe("#info");
+      expect(decodedInfo.body.name).toBe("OutdatedCursor");
+    }
+
+    const byteBounded = parseEnvelope<{
+      kind: string;
+      after_seq: number;
+      truncated: boolean;
+    }>(
+      await firehose.firehoseRpc(
+        "planSyncReplayWindow",
+        JSON.stringify({ cursor: 0, max_frames: 100, max_bytes: 2200 }),
+      ),
+    );
+    expect(byteBounded).toMatchObject({
+      ok: { kind: "replay", after_seq: 4, truncated: true },
+    });
+
+    const smallEnough = parseEnvelope<{
+      kind: string;
+      after_seq: number;
+      truncated: boolean;
+      info_frame?: string;
+    }>(
+      await firehose.firehoseRpc(
+        "planSyncReplayWindow",
+        JSON.stringify({ cursor: 4, max_frames: 100, max_bytes: 1024 * 1024 }),
+      ),
+    );
+    expect(smallEnough).toMatchObject({
+      ok: { kind: "replay", after_seq: 4, truncated: false },
+    });
+    if ("ok" in smallEnough) {
+      expect(smallEnough.ok.info_frame).toBeUndefined();
+    }
+
+    // 128 MiB byte-budget eviction: set tracked total_bytes to exact 128 MiB cap so the
+    // next delivery pushes over the budget and evicts oldest frames while keeping newest seq.
+    const MAX_RETAINED_BYTES = 128 * 1024 * 1024;
+    await runInDurableObject(firehose, (_instance, state) => {
+      state.storage.sql.exec(
+        "UPDATE firehose_meta SET total_bytes = ? WHERE id = 1",
+        MAX_RETAINED_BYTES,
+      );
+    });
+    const seq7 = await firehose.deliverPublicFrame(repoDid, testTid(6), paddedFrame);
+    expect(seq7).toBe(7);
+
+    const afterByteCap = await runInDurableObject(firehose, (_instance, state) => {
+      const surviving = state.storage.sql
+        .exec<{ seq: number }>("SELECT seq FROM firehose_frames ORDER BY seq ASC")
+        .toArray()
+        .map((r) => r.seq);
+      const totalBytes = state.storage.sql
+        .exec<{ total_bytes: number }>("SELECT total_bytes FROM firehose_meta WHERE id = 1")
+        .one().total_bytes;
+      const bounds = JSON.parse(doFirehoseBounds(createSqlHost(state.storage))) as {
+        oldest_seq: number | null;
+        latest_seq: number;
+      };
+      return { surviving, totalBytes, bounds };
+    });
+    expect(afterByteCap.surviving).toEqual([2, 3, 4, 5, 6, 7]);
+    expect(afterByteCap.totalBytes).toBeLessThanOrEqual(MAX_RETAINED_BYTES);
+    expect(afterByteCap.bounds).toEqual({ oldest_seq: 2, latest_seq: 7 });
+
+    // 72h age-based eviction: backdate seq=2..4 past 72h and deliver seq=8 -> evicted cleanly
+    // and total_bytes decrements by exact deleted frame lengths.
     await runInDurableObject(firehose, (_instance, state) => {
       const sql = state.storage.sql;
-      sql.exec("DELETE FROM firehose_frames");
-      sql.exec("DELETE FROM firehose_meta");
-      const now = Math.floor(Date.now() / 1000);
-      const payload = new Uint8Array(1024).fill(0x61);
-      const insertedSeqs: number[] = [];
-      for (let i = 0; i < 6; i++) {
-        const row = sql
-          .exec<{ seq: number }>(
-            "INSERT INTO firehose_frames (repo_did, rev, bytes, created_at) VALUES (?, ?, ?, ?) RETURNING seq",
-            "did:plc:firehosecap0000000000001",
-            `rev-cap-${i}`,
-            payload,
-            now,
-          )
-          .one();
-        insertedSeqs.push(row.seq);
-      }
+      const actualSum = sql
+        .exec<{ total: number }>("SELECT COALESCE(SUM(LENGTH(bytes)), 0) AS total FROM firehose_frames")
+        .one().total;
+      sql.exec("UPDATE firehose_meta SET total_bytes = ? WHERE id = 1", actualSum);
+      const expiredAt = Math.floor(Date.now() / 1000) - 73 * 3600;
+      sql.exec("UPDATE firehose_frames SET created_at = ? WHERE seq <= 4", expiredAt);
+    });
+    const seq8 = await firehose.deliverPublicFrame(repoDid, testTid(7), paddedFrame);
+    expect(seq8).toBe(8);
 
-      // Bounded replay window truncates when backlog exceeds maxFrames or maxBytes
-      const frameBounded = planSyncReplayWindow(sql, 0, 3, 1024 * 1024);
-      expect(frameBounded).toEqual({
-        startAfterSeq: insertedSeqs[3]! - 1,
-        truncated: true,
-      });
-
-      const byteBounded = planSyncReplayWindow(sql, 0, 100, 2048);
-      expect(byteBounded).toEqual({
-        startAfterSeq: insertedSeqs[4]! - 1,
-        truncated: true,
-      });
-
-      const smallEnough = planSyncReplayWindow(sql, insertedSeqs[3]!, 100, 1024 * 1024);
-      expect(smallEnough).toEqual({
-        startAfterSeq: insertedSeqs[3]!,
-        truncated: false,
-      });
-
-      // Byte-size retention cap drops oldest frames while keeping newest keepSeq and persists total_bytes
-      const latestSeq = insertedSeqs[5]!;
-      pruneRetainedFirehoseFrames(sql, now, latestSeq, 72 * 60 * 60, 2500);
+    const afterAgePrune = await runInDurableObject(firehose, (_instance, state) => {
+      const sql = state.storage.sql;
       const surviving = sql
         .exec<{ seq: number }>("SELECT seq FROM firehose_frames ORDER BY seq ASC")
         .toArray()
         .map((r) => r.seq);
-      expect(surviving).toEqual([insertedSeqs[4]!, insertedSeqs[5]!]);
-      const metaAfterPrune = sql
+      const metaTotal = sql
         .exec<{ total_bytes: number }>("SELECT total_bytes FROM firehose_meta WHERE id = 1")
-        .one();
-      expect(metaAfterPrune.total_bytes).toBe(2048);
-
-      // Age-based pruning subtracts deleted bytes incrementally from firehose_meta.total_bytes
-      sql.exec("UPDATE firehose_frames SET created_at = ? WHERE seq = ?", now - 10_000, insertedSeqs[4]!);
-      pruneRetainedFirehoseFrames(sql, now, latestSeq, 3600, 1024 * 1024);
-      expect(
-        sql.exec<{ seq: number }>("SELECT seq FROM firehose_frames").toArray().map((r) => r.seq),
-      ).toEqual([latestSeq]);
-      expect(
-        sql.exec<{ total_bytes: number }>("SELECT total_bytes FROM firehose_meta WHERE id = 1").one()
-          .total_bytes,
-      ).toBe(1024);
+        .one().total_bytes;
+      const actualSum = sql
+        .exec<{ total: number }>("SELECT COALESCE(SUM(LENGTH(bytes)), 0) AS total FROM firehose_frames")
+        .one().total;
+      return { surviving, metaTotal, actualSum };
     });
+    expect(afterAgePrune.surviving).toEqual([5, 6, 7, 8]);
+    expect(afterAgePrune.metaTotal).toBe(afterAgePrune.actualSum);
   });
 
   it("tracks incremental total_bytes across single-write deliverPublicFrame and v1->v2 FirehoseDO migration", async () => {
@@ -320,15 +384,20 @@ describe("FirehoseDO WebSocket Hibernation", () => {
         sql.exec(`DROP TABLE "${name.replace(/"/g, '""')}"`);
       }
 
-      applyMigrationsInTransaction(state.storage, FIREHOSE_MIGRATIONS.slice(0, 1));
+      sql.exec(
+        "CREATE TABLE IF NOT EXISTS _schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)",
+      );
+      sql.exec(firehoseInitSql);
+      sql.exec("INSERT INTO _schema_migrations (version, applied_at) VALUES (1, 1700000000)");
       sql.exec(
         "INSERT INTO firehose_frames (seq, repo_did, rev, bytes, created_at) VALUES (1, 'did:plc:fhv1', 'rev-1', ?, 1700000000)",
         new Uint8Array(120).fill(0x41),
       );
       sql.exec("INSERT INTO firehose_meta (id, latest_seq) VALUES (1, 1)");
 
-      applyMigrationsInTransaction(state.storage, FIREHOSE_MIGRATIONS);
-      applyMigrationsInTransaction(state.storage, FIREHOSE_MIGRATIONS);
+      const host = createSqlHost(state.storage);
+      doMigrateFirehose(host, 1_700_000_001);
+      doMigrateFirehose(host, 1_700_000_002);
 
       expect(
         sql
@@ -346,15 +415,15 @@ describe("FirehoseDO WebSocket Hibernation", () => {
 
     // 2. Direct binary deliverPublicFrame + JSON firehoseRpc stamp seq once,
     //    increment total_bytes, stay idempotent on replay, and dispatch unknown RPCs cleanly.
-    const frameA = makeInfoFrame("TestEvent", "frame-a");
-    const frameB = makeInfoFrame("TestEvent", "frame-b-longer");
-    const frameC = makeInfoFrame("TestEvent", "frame-c-direct");
+    const frameA = encodeTestInfoFrame("TestEvent", "frame-a");
+    const frameB = encodeTestInfoFrame("TestEvent", "frame-b-longer");
+    const frameC = encodeTestInfoFrame("TestEvent", "frame-c-direct");
     const deliverA1 = parseEnvelope<number>(
       await firehose.firehoseRpc(
         "deliverPublicFrame",
         JSON.stringify({
           repo_did: "did:plc:fhv2repo00000000000001",
-          rev: "3lubrptx57d01",
+          rev: testTid(10),
           frame_b64: frameA.toBase64(),
         }),
       ),
@@ -363,7 +432,7 @@ describe("FirehoseDO WebSocket Hibernation", () => {
 
     // Duplicate delivery via direct binary RPC returns existing seq without inflating total_bytes
     expect(
-      await firehose.deliverPublicFrame("did:plc:fhv2repo00000000000001", "3lubrptx57d01", frameA),
+      await firehose.deliverPublicFrame("did:plc:fhv2repo00000000000001", testTid(10), frameA),
     ).toBe(2);
 
     const deliverB = parseEnvelope<number>(
@@ -371,7 +440,7 @@ describe("FirehoseDO WebSocket Hibernation", () => {
         "deliverPublicFrame",
         JSON.stringify({
           repo_did: "did:plc:fhv2repo00000000000001",
-          rev: "3lubrptx57d02",
+          rev: testTid(11),
           frame_b64: frameB.toBase64(),
         }),
       ),
@@ -379,7 +448,7 @@ describe("FirehoseDO WebSocket Hibernation", () => {
     expect(deliverB).toEqual({ ok: 3 });
 
     expect(
-      await firehose.deliverPublicFrame("did:plc:fhv2repo00000000000001", "3lubrptx57d03", frameC),
+      await firehose.deliverPublicFrame("did:plc:fhv2repo00000000000001", testTid(12), frameC),
     ).toBe(4);
 
     expect(parseEnvelope(await firehose.firehoseRpc("unknownMethod", "{}"))).toMatchObject({

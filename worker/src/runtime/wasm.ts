@@ -1,5 +1,18 @@
 import {
   commit_streaming_receive_pack,
+  do_firehose_bounds,
+  do_firehose_deliver,
+  do_firehose_plan_replay,
+  do_firehose_replay_batch,
+  do_firehose_rpc,
+  do_migrate_firehose,
+  do_migrate_registry,
+  do_migrate_repo,
+  do_registry_rpc,
+  do_repo_alarm_rpc,
+  do_repo_clear_staged,
+  do_repo_preflight_push,
+  do_repo_rpc,
   handle_http,
   initSync,
   prepare_streaming_receive_pack,
@@ -8,6 +21,7 @@ import {
   run_unverified_lfs_sweep,
 } from "../wasm-pkg/prusik_wasm.js";
 import wasmModule from "../wasm-pkg/prusik_wasm_bg.wasm";
+import type { SqlHost } from "../do/sql-host.js";
 import type { HostBridge } from "./bridge.js";
 import type { StreamingReceivePackPlanDto } from "./offload.js";
 
@@ -16,12 +30,8 @@ import type { StreamingReceivePackPlanDto } from "./offload.js";
 initSync({ module: wasmModule });
 
 export {
-  build_car as buildCar,
-  make_error_frame as makeErrorFrame,
-  make_info_frame as makeInfoFrame,
   parse_firehose_cursor as parseFirehoseCursor,
   sign_service_jwt as signServiceJwt,
-  stamp_firehose_frame as stampFirehoseFrame,
 } from "../wasm-pkg/prusik_wasm.js";
 
 export interface WasmHttpResponse {
@@ -30,6 +40,38 @@ export interface WasmHttpResponse {
   body: Uint8Array;
   r2StreamJson?: string;
   computeStreamJson?: string;
+  gitPackStreamJson?: string;
+}
+
+export interface RepoRpcOutcome {
+  envelopeJson: string;
+  scheduleNextAlarm: boolean;
+  clearAlarms: boolean;
+  scheduleUnreferencedLfsDelaySecs?: number;
+  scheduleUnverifiedLfs: boolean;
+  failedImportJson?: string;
+}
+
+export interface FirehoseDeliverOutcome {
+  seq: number;
+  isNew: boolean;
+  frameBytes: Uint8Array;
+}
+
+export interface FirehoseRpcOutcome {
+  envelopeJson: string;
+  broadcastSeq?: number;
+  broadcastFrame?: Uint8Array;
+}
+
+export type FirehoseReplayPlan =
+  | { kind: "live"; latestSeq: number }
+  | { kind: "future_cursor"; latestSeq: number; errorFrame: Uint8Array }
+  | { kind: "replay"; afterSeq: number; infoFrame?: Uint8Array; truncated: boolean };
+
+export interface FirehoseReplayFrame {
+  seq: number;
+  frameBytes: Uint8Array;
 }
 
 interface CompactionSummaryDto {
@@ -49,6 +91,74 @@ interface LfsSweepOutcomeDto {
 type WasmPrepareStreamingResult =
   | { ok: true; plan: StreamingReceivePackPlanDto }
   | { ok: false; response: WasmHttpResponse };
+
+export const doMigrateRepo = do_migrate_repo as (sqlHost: SqlHost, nowSecs: number) => void;
+
+export const doMigrateRegistry = do_migrate_registry as (sqlHost: SqlHost, nowSecs: number) => void;
+
+export const doMigrateFirehose = do_migrate_firehose as (sqlHost: SqlHost, nowSecs: number) => void;
+
+export const doRepoRpc = do_repo_rpc as (
+  sqlHost: SqlHost,
+  method: string,
+  payloadJson: string,
+  nowSecs: number,
+  nowMicros: number,
+  stageId?: string | null,
+) => RepoRpcOutcome;
+
+export const doRepoPreflightPush = do_repo_preflight_push as (
+  sqlHost: SqlHost,
+  payloadJson: string,
+) => string;
+
+export const doRepoClearStaged = do_repo_clear_staged as (
+  sqlHost: SqlHost,
+  stageId: string,
+) => void;
+
+export const doRepoAlarmRpc = do_repo_alarm_rpc as (
+  sqlHost: SqlHost,
+  method: string,
+  payloadJson: string,
+  nowSecs: number,
+) => string;
+
+export const doRegistryRpc = do_registry_rpc as (
+  sqlHost: SqlHost,
+  method: string,
+  payloadJson: string,
+  nowSecs: number,
+  nowMicros: number,
+) => string;
+
+export const doFirehoseDeliver = do_firehose_deliver as (
+  sqlHost: SqlHost,
+  repoDid: string,
+  rev: string,
+  frameBytes: Uint8Array,
+  nowSecs: number,
+) => FirehoseDeliverOutcome;
+
+export const doFirehoseRpc = do_firehose_rpc as (
+  sqlHost: SqlHost,
+  method: string,
+  payloadJson: string,
+  nowSecs: number,
+) => FirehoseRpcOutcome;
+
+export const doFirehosePlanReplay = do_firehose_plan_replay as (
+  sqlHost: SqlHost,
+  cursor?: number | null,
+) => FirehoseReplayPlan;
+
+export const doFirehoseReplayBatch = do_firehose_replay_batch as (
+  sqlHost: SqlHost,
+  afterSeq: number,
+  limit: number,
+) => FirehoseReplayFrame[];
+
+export const doFirehoseBounds = do_firehose_bounds as (sqlHost: SqlHost) => string;
 
 export const handleHttp = handle_http as (
   reqJson: string,

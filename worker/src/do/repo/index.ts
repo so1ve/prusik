@@ -1,374 +1,188 @@
 import { DurableObject } from "cloudflare:workers";
-import repoInitSql from "../../../../sql/repo/0001_init.sql?raw";
-import repoRecordVersionsSql from "../../../../sql/repo/0002_record_versions.sql?raw";
-import type { HostedRepoDto, RepoPatchDto } from "../../types.js";
-import { dispatchRpc, type RpcHandlers } from "../rpc.js";
-import { admitJtiInTable, applyMigrationsInTransaction, type SchemaMigration } from "../util.js";
-import * as alarm from "./alarm.js";
-import * as atproto from "./atproto-store.js";
-import * as git from "./git-store.js";
-import * as lfs from "./lfs.js";
-import * as lifecycle from "./lifecycle.js";
-import * as spaces from "./spaces.js";
+import { PortBridgeError, errJson, okJson } from "../../lib/errors.js";
+import {
+  doMigrateRepo,
+  doRepoAlarmRpc,
+  doRepoClearStaged,
+  doRepoPreflightPush,
+  doRepoRpc,
+  type RepoRpcOutcome,
+} from "../../runtime/wasm.js";
+import type { HostedRepoDto } from "../../types.js";
+import {
+  createSqlHost,
+  logUnexpectedRpcEnvelopeError,
+  nowUnixMicros,
+  nowUnixSecs,
+  unwrapRpcEnvelope,
+  type SqlHost,
+} from "../sql-host.js";
+import {
+  clearRepoAlarms,
+  runRepoAlarm,
+  scheduleNextAlarm,
+  scheduleUnreferencedLfsGc,
+  scheduleUnverifiedLfsSweep,
+} from "./alarm.js";
+import { stageGitSnapshot } from "./snapshot.js";
+import { streamStagedIndexIntoStaging } from "./staged-index.js";
 
-export const REPO_MIGRATIONS: readonly SchemaMigration[] = [
-  { version: 1, sql: repoInitSql },
-  { version: 2, sql: repoRecordVersionsSql },
-];
-
-interface PushCommitTxDto {
-  ref_updates: git.RefUpdateDto[];
-  new_default_branch: string | null;
-  pack?: git.PushPackDto | null;
-  record_writes: atproto.RecordWriteDto[];
-  at_commit: atproto.SignedAtCommitDto | null;
-  outbox: atproto.OutboxEntryDto | null;
+function parseJsonOrNull(raw: string): unknown {
+  if (raw.length === 0) {
+    return null;
+  }
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
 }
 
-type RepoRpcPayloads = {
-  createRepo: HostedRepoDto;
-  getRepo: Record<string, never>;
-  updateRepo: RepoPatchDto;
-  deleteRepo: Record<string, never>;
-  storageUsage: Record<string, never>;
-  getImportState: Record<string, never>;
-  putImportState: lifecycle.ImportStateDto;
-  getHandover: Record<string, never>;
-  putHandover: lifecycle.HandoverRecordDto;
+function stagedPushIndexKey(payloadJson: string): string | null {
+  const parsed = parseJsonOrNull(payloadJson);
+  if (typeof parsed !== "object" || parsed === null) {
+    return null;
+  }
+  const pack = (parsed as { pack?: unknown }).pack;
+  if (typeof pack !== "object" || pack === null) {
+    return null;
+  }
+  const index = (pack as { index?: unknown }).index;
+  if (typeof index !== "object" || index === null) {
+    return null;
+  }
+  const rec = index as { kind?: unknown; index_key?: unknown };
+  return rec.kind === "staged" && typeof rec.index_key === "string" ? rec.index_key : null;
+}
 
-  commitPush: PushCommitTxDto;
-  listRefs: Record<string, never>;
-  lookupObjects: { oids: string[]; max_delta_depth?: number };
-  listPacks: Record<string, never>;
-  listPackHeaders: Record<string, never>;
-  prefetchCommitGraph: { starts: string[]; stop_at: string[]; limit: number };
-  queryCommits: git.CommitGraphQueryDto;
-  countReachableCommits: { tip: string };
-  scheduleCompaction: { delay_secs: number };
-  applyCompaction: git.CompactionSwapTxDto;
-  stageGitSnapshot: { snapshot_key: string };
+function stagedCompactionIndexKey(payloadJson: string): string | null {
+  const parsed = parseJsonOrNull(payloadJson);
+  if (typeof parsed !== "object" || parsed === null) {
+    return null;
+  }
+  const objects = (parsed as { objects?: unknown }).objects;
+  if (typeof objects !== "object" || objects === null) {
+    return null;
+  }
+  const rec = objects as { kind?: unknown; index_key?: unknown };
+  return rec.kind === "staged" && typeof rec.index_key === "string" ? rec.index_key : null;
+}
 
-  recordLfsObject: { oid: string; size: number };
-  lookupLfsObjects: { oids: string[] };
-  listLfsObjects: Record<string, never>;
-  deleteLfsObjects: { oids: string[] };
-
-  commitRecords: atproto.RecordCommitTxDto;
-  getRecord: { collection: string; rkey: string };
-  listRecords: atproto.ListRecordsQueryDto;
-  allRecords: Record<string, never>;
-  listRecordCids: Record<string, never>;
-  listRecordVersions: atproto.ListRecordVersionsQueryDto;
-  historicalRecordBlocks: { cids: string[] };
-  collections: Record<string, never>;
-  head: Record<string, never>;
-  exportCar: { path_filter: string | null };
-  registerBlob: atproto.StoredBlobMetaDto;
-  getBlobMeta: { cid: string };
-  listBlobs: { since: string | null; cursor: string | null; limit: number };
-  admitJti: { issuer: string; jti: string; expires_micros: number };
-  socialStanding: { actor: string };
-  getSocialEntry: { collection: string; rkey: string };
-  listSocialEntries: { collection: string };
-  maxNumericSocialRkey: { collection: string };
-  listPrivateOps: { since: string | null; limit: number };
-  markOutboxDelivered: { rev: string };
-
-  upsertLease: spaces.SpaceLeaseDto;
-  listLeases: Record<string, never>;
-  revokeExpiredLeases: { now: number };
-};
-
-async function withStagedIndex(
+async function finalizeRepoRpcOutcome(
   storage: DurableObjectStorage,
+  sqlHost: SqlHost,
+  method: string,
+  outcome: RepoRpcOutcome,
+): Promise<string> {
+  if (outcome.failedImportJson) {
+    const failed = JSON.parse(outcome.failedImportJson) as {
+      repo_did: string;
+      source_url: string;
+      message?: string | null;
+    };
+    console.error(
+      JSON.stringify({
+        event: "repo_import_failed",
+        repo: failed.repo_did,
+        source_url: failed.source_url,
+        message: failed.message ?? null,
+      }),
+    );
+  }
+  if (outcome.clearAlarms) {
+    await clearRepoAlarms(storage);
+  }
+  if (outcome.scheduleUnreferencedLfsDelaySecs !== undefined) {
+    await scheduleUnreferencedLfsGc(storage, outcome.scheduleUnreferencedLfsDelaySecs);
+  }
+  if (outcome.scheduleUnverifiedLfs) {
+    await scheduleUnverifiedLfsSweep(storage);
+  }
+  if (outcome.scheduleNextAlarm) {
+    await scheduleNextAlarm(storage, sqlHost);
+  }
+  logUnexpectedRpcEnvelopeError("RepoDO RPC", method, outcome.envelopeJson);
+  return outcome.envelopeJson;
+}
+
+async function executeStagedRpc(
+  storage: DurableObjectStorage,
+  sqlHost: SqlHost,
   bucket: Pick<R2Bucket, "get">,
+  method: "commitPush" | "applyCompaction",
+  payloadJson: string,
   indexKey: string,
   replace: boolean,
-  fn: (stageId: string) => void,
-): Promise<void> {
+): Promise<string> {
   const stageId = crypto.randomUUID();
   try {
-    await git.streamStagedIndexIntoStaging(storage, bucket, indexKey, stageId, replace);
-    fn(stageId);
+    await streamStagedIndexIntoStaging(storage, bucket, indexKey, stageId, replace);
+    const outcome = doRepoRpc(
+      sqlHost,
+      method,
+      payloadJson,
+      nowUnixSecs(),
+      nowUnixMicros(),
+      stageId,
+    );
+    if (outcome.envelopeJson.startsWith('{"err":')) {
+      doRepoClearStaged(sqlHost, stageId);
+    }
+    return await finalizeRepoRpcOutcome(storage, sqlHost, method, outcome);
   } catch (err) {
-    storage.transactionSync(() => {
-      git.clearStagedIndex(storage.sql, stageId);
-    });
-    throw err;
+    doRepoClearStaged(sqlHost, stageId);
+    const envelope = errJson(err);
+    logUnexpectedRpcEnvelopeError("RepoDO RPC", method, envelope);
+    return envelope;
   }
 }
 
-function applyCommitPushAtomic(
-  storage: DurableObjectStorage,
-  txReq: PushCommitTxDto,
-  stageId?: string,
-): void {
-  storage.transactionSync(() => {
-    const sql = storage.sql;
-    const meta = lifecycle.requireRepoMeta(sql);
-    git.applyGitPush(sql, txReq.ref_updates, txReq.new_default_branch, txReq.pack, stageId);
-
-    atproto.applyRecordWrites(sql, meta.did, txReq.record_writes);
-    if (txReq.at_commit !== null) {
-      atproto.upsertAtCommit(sql, txReq.at_commit);
-    }
-    if (txReq.outbox !== null) {
-      atproto.insertOutbox(sql, txReq.outbox);
-    }
-  });
-}
-
-export async function commitPush(
+/**
+ * Executes `commitPush` against a custom R2 bucket handle (used by `RepoDO.rpc`
+ * and concurrent R2 race tests).
+ */
+export async function commitPushWithBucket(
   storage: DurableObjectStorage,
   bucket: Pick<R2Bucket, "get">,
-  txReq: PushCommitTxDto,
-): Promise<void> {
-  if (txReq.pack != null && txReq.pack.index.kind === "staged") {
-    // Preflight: verify repo exists and ref CAS preconditions before reading R2.
-    storage.transactionSync(() => {
-      lifecycle.requireRepoMeta(storage.sql);
-      git.verifyRefUpdatesCas(storage.sql, txReq.ref_updates);
-    });
-
-    await withStagedIndex(storage, bucket, txReq.pack.index.index_key, false, (stageId) => {
-      applyCommitPushAtomic(storage, txReq, stageId);
-    });
-  } else {
-    applyCommitPushAtomic(storage, txReq);
-  }
-
-  const hasPendingPublicOutbox =
-    txReq.outbox !== null && txReq.outbox.visibility === "public" && !txReq.outbox.delivered;
-  const hasRetiringPack = txReq.pack != null && git.isRetiringPackState(txReq.pack.meta.state);
-  const hasDeletedRef = txReq.ref_updates.some((u) => u.transition.kind === "delete");
-  const hasLfsObjectsForRefDelete = hasDeletedRef && lfs.hasLfsObjects(storage.sql);
-
-  if (hasLfsObjectsForRefDelete) {
-    await alarm.scheduleUnreferencedLfsGc(storage, 0);
-  }
-  if (hasPendingPublicOutbox || hasRetiringPack || hasLfsObjectsForRefDelete) {
-    await alarm.scheduleNextAlarm(storage);
-  }
-}
-
-async function commitRecords(
-  storage: DurableObjectStorage,
-  txReq: atproto.RecordCommitTxDto,
-): Promise<void> {
-  storage.transactionSync(() => {
-    const sql = storage.sql;
-    const meta = lifecycle.requireRepoMeta(sql);
-    atproto.applyRecordWrites(sql, meta.did, txReq.writes);
-    atproto.upsertAtCommit(sql, txReq.at_commit);
-    if (txReq.outbox !== null) {
-      atproto.insertOutbox(sql, txReq.outbox);
+  payloadJson: string,
+  sqlHost: SqlHost = createSqlHost(storage),
+): Promise<string> {
+  const indexKey = stagedPushIndexKey(payloadJson);
+  if (indexKey !== null) {
+    const preflightEnv = doRepoPreflightPush(sqlHost, payloadJson);
+    if (preflightEnv.startsWith('{"err":')) {
+      logUnexpectedRpcEnvelopeError("RepoDO RPC", "commitPush", preflightEnv);
+      return preflightEnv;
     }
-  });
-
-  if (txReq.outbox !== null && txReq.outbox.visibility === "public" && !txReq.outbox.delivered) {
-    await alarm.scheduleNextAlarm(storage);
-  }
-}
-
-async function applyCompactionSwap(
-  storage: DurableObjectStorage,
-  bucket: Pick<R2Bucket, "get">,
-  swapTx: git.CompactionSwapTxDto,
-): Promise<void> {
-  if (swapTx.objects.kind === "staged") {
-    storage.transactionSync(() => {
-      lifecycle.requireRepoMeta(storage.sql);
-    });
-
-    await withStagedIndex(storage, bucket, swapTx.objects.index_key, true, (stageId) => {
-      storage.transactionSync(() => {
-        lifecycle.requireRepoMeta(storage.sql);
-        git.applyCompaction(storage.sql, swapTx, stageId);
-      });
-    });
-  } else {
-    storage.transactionSync(() => {
-      lifecycle.requireRepoMeta(storage.sql);
-      git.applyCompaction(storage.sql, swapTx);
-    });
+    return executeStagedRpc(storage, sqlHost, bucket, "commitPush", payloadJson, indexKey, false);
   }
 
-  if (swapTx.retire_pack_ids.length > 0 || git.isRetiringPackState(swapTx.new_pack.state)) {
-    await alarm.scheduleNextAlarm(storage);
-  }
-}
-
-function buildRepoRpcHandlers(
-  storage: DurableObjectStorage,
-  bucket: R2Bucket,
-): RpcHandlers<RepoRpcPayloads> {
-  return {
-    // Repository lifecycle, imports, handover & storage usage
-    createRepo: (repo) => {
-      lifecycle.createRepo(storage, repo);
-    },
-    getRepo: () => lifecycle.loadRepoMeta(storage.sql),
-    updateRepo: (patch) => lifecycle.updateRepo(storage, patch),
-    deleteRepo: () => lifecycle.deleteRepo(storage),
-    storageUsage: () => {
-      lifecycle.requireRepoMeta(storage.sql);
-      return lifecycle.computeStorageUsage(storage.sql);
-    },
-    getImportState: () => {
-      lifecycle.requireRepoMeta(storage.sql);
-      return lifecycle.getImportState(storage.sql);
-    },
-    putImportState: (state) => {
-      const meta = lifecycle.requireRepoMeta(storage.sql);
-      lifecycle.putImportState(storage.sql, meta.did, state);
-    },
-    getHandover: () => {
-      lifecycle.requireRepoMeta(storage.sql);
-      return lifecycle.getHandover(storage.sql);
-    },
-    putHandover: (record) => {
-      lifecycle.requireRepoMeta(storage.sql);
-      lifecycle.putHandover(storage.sql, record);
-    },
-
-    // Git transport, objects, packs & compaction
-    commitPush: (txReq) => commitPush(storage, bucket, txReq),
-    listRefs: () =>
-      git.loadRefSnapshot(storage.sql, lifecycle.requireRepoMeta(storage.sql).default_branch),
-    lookupObjects: (p) => {
-      lifecycle.requireRepoMeta(storage.sql);
-      return git.lookupObjects(storage.sql, p.oids, p.max_delta_depth ?? 0);
-    },
-    listPacks: () => {
-      lifecycle.requireRepoMeta(storage.sql);
-      return git.loadPacks(storage.sql);
-    },
-    listPackHeaders: () => {
-      lifecycle.requireRepoMeta(storage.sql);
-      return git.loadPackHeaders(storage.sql);
-    },
-    prefetchCommitGraph: (p) => {
-      lifecycle.requireRepoMeta(storage.sql);
-      return git.prefetchCommitGraph(storage.sql, p.starts, p.stop_at, p.limit);
-    },
-    queryCommits: (query) => {
-      lifecycle.requireRepoMeta(storage.sql);
-      return git.queryCommits(storage.sql, query);
-    },
-    countReachableCommits: (p) => {
-      lifecycle.requireRepoMeta(storage.sql);
-      return git.countReachableCommits(storage.sql, p.tip);
-    },
-    scheduleCompaction: async (p) => {
-      lifecycle.requireRepoMeta(storage.sql);
-      git.scheduleCompaction(storage.sql, p.delay_secs);
-      await alarm.scheduleNextAlarm(storage);
-    },
-    applyCompaction: (swapTx) => applyCompactionSwap(storage, bucket, swapTx),
-    stageGitSnapshot: (p) => {
-      const meta = lifecycle.requireRepoMeta(storage.sql);
-      return git.stageGitSnapshot(storage, bucket, meta, p.snapshot_key);
-    },
-
-    // Git LFS
-    recordLfsObject: async (p) => {
-      lifecycle.requireRepoMeta(storage.sql);
-      lfs.recordLfsObject(storage.sql, p.oid, p.size);
-      await alarm.scheduleUnreferencedLfsGc(storage);
-      await alarm.scheduleNextAlarm(storage);
-    },
-    lookupLfsObjects: async (p) => {
-      lifecycle.requireRepoMeta(storage.sql);
-      const found = lfs.lookupLfsObjects(storage.sql, p.oids);
-      const hasMissing = p.oids.some((oid) => !Object.hasOwn(found, oid));
-      if (hasMissing) {
-        await alarm.scheduleUnverifiedLfsSweep(storage);
-        await alarm.scheduleNextAlarm(storage);
-      }
-      return found;
-    },
-    listLfsObjects: () => {
-      lifecycle.requireRepoMeta(storage.sql);
-      return lfs.listLfsObjects(storage.sql);
-    },
-    deleteLfsObjects: (p) => {
-      lifecycle.requireRepoMeta(storage.sql);
-      return lfs.deleteLfsObjects(storage.sql, p.oids);
-    },
-
-    // ATProto records, blobs, social, JTI & outbox
-    commitRecords: (txReq) => commitRecords(storage, txReq),
-    getRecord: (p) => atproto.getRecord(storage.sql, p.collection, p.rkey),
-    listRecords: (query) => atproto.listRecords(storage.sql, query),
-    allRecords: () => atproto.loadAllRecords(storage.sql),
-    listRecordCids: () => atproto.listRecordCids(storage.sql),
-    listRecordVersions: (query) => atproto.listRecordVersions(storage.sql, query),
-    historicalRecordBlocks: (p) => atproto.historicalRecordBlocks(storage.sql, p.cids),
-    collections: () => atproto.listCollections(storage.sql),
-    head: () => atproto.getHead(storage.sql),
-    exportCar: (p) => atproto.exportCar(storage.sql, p.path_filter ?? null),
-    registerBlob: (blob) => {
-      lifecycle.requireRepoMeta(storage.sql);
-      atproto.registerBlob(storage.sql, blob);
-    },
-    getBlobMeta: (p) => atproto.getBlobMeta(storage.sql, p.cid),
-    listBlobs: (p) => {
-      lifecycle.requireRepoMeta(storage.sql);
-      return atproto.listBlobs(storage.sql, p.since ?? null, p.cursor ?? null, p.limit);
-    },
-    admitJti: (p) =>
-      storage.transactionSync(() => {
-        lifecycle.requireRepoMeta(storage.sql);
-        return admitJtiInTable(storage.sql, "jti_seen", p.issuer, p.jti, p.expires_micros);
-      }),
-    socialStanding: (p) =>
-      atproto.getSocialStanding(storage.sql, lifecycle.requireRepoMeta(storage.sql), p.actor),
-    getSocialEntry: (p) => atproto.getSocialEntry(storage.sql, p.collection, p.rkey),
-    listSocialEntries: (p) => atproto.listSocialEntries(storage.sql, p.collection),
-    maxNumericSocialRkey: (p) => atproto.maxNumericSocialRkey(storage.sql, p.collection),
-    listPrivateOps: (p) => {
-      lifecycle.requireRepoMeta(storage.sql);
-      return atproto.listPrivateOps(storage.sql, p.since ?? null, p.limit);
-    },
-    markOutboxDelivered: (p) => {
-      lifecycle.requireRepoMeta(storage.sql);
-      atproto.markOutboxDelivered(storage.sql, p.rev);
-    },
-
-    // Private space leases
-    upsertLease: (lease) => {
-      lifecycle.requireRepoMeta(storage.sql);
-      return spaces.upsertLease(storage.sql, lease);
-    },
-    listLeases: () => {
-      lifecycle.requireRepoMeta(storage.sql);
-      return spaces.listLeases(storage.sql);
-    },
-    revokeExpiredLeases: (p) => {
-      lifecycle.requireRepoMeta(storage.sql);
-      return spaces.revokeExpiredLeases(storage.sql, p.now);
-    },
-  };
+  const outcome = doRepoRpc(
+    sqlHost,
+    "commitPush",
+    payloadJson,
+    nowUnixSecs(),
+    nowUnixMicros(),
+    null,
+  );
+  return finalizeRepoRpcOutcome(storage, sqlHost, "commitPush", outcome);
 }
 
 /**
  * Per-repository SQLite Durable Object (`env.REPO_DO.getByName(repoDid)`).
  *
- * Shares canonical SQL migrations (`sql/repo/`) with
- * `crates/prusik/src/storage/repo/`, with atomic `transactionSync` CAS
- * for pushes, ATProto records, and LSM compaction swaps; strict public-only
- * outbox filtering; WASM-delegated CAR export; and alarm-driven outbox retry,
- * LSM compaction, and retired R2 pack garbage collection.
+ * Delegates schema migrations and all transactional SQLite operations to
+ * `prusik-sqlite` inside `prusik-wasm` over the synchronous `SqlHost` bridge,
+ * handling only streaming R2 staging/snapshot I/O and Durable Object alarms in TS.
  */
 export class RepoDO extends DurableObject<Env> {
-  private readonly rpcHandlers: RpcHandlers<RepoRpcPayloads>;
+  private readonly sqlHost: SqlHost;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.rpcHandlers = buildRepoRpcHandlers(this.ctx.storage, this.env.OBJECTS);
+    this.sqlHost = createSqlHost(this.ctx.storage);
     void ctx.blockConcurrencyWhile(async () => {
-      applyMigrationsInTransaction(this.ctx.storage, REPO_MIGRATIONS);
-      git.initStagedIndexTables(this.ctx.storage);
+      doMigrateRepo(this.sqlHost, nowUnixSecs());
     });
   }
 
@@ -377,16 +191,95 @@ export class RepoDO extends DurableObject<Env> {
    * Returns a JSON-encoded `RpcEnvelope<T>` (`{ ok: T } | { err: PortErrorDto }`).
    */
   async rpc(method: string, payloadJson: string): Promise<string> {
-    return dispatchRpc(this.rpcHandlers, method, payloadJson, "RepoDO RPC");
+    if (method === "stageGitSnapshot") {
+      try {
+        let parsed: unknown;
+        try {
+          parsed = payloadJson.length > 0 ? JSON.parse(payloadJson) : {};
+        } catch (err) {
+          throw PortBridgeError.invalidInput(
+            `invalid stageGitSnapshot payload: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        const record =
+          typeof parsed === "object" && parsed !== null
+            ? (parsed as { snapshot_key?: unknown; include_commits?: unknown })
+            : {};
+        const snapshotKey = record.snapshot_key;
+        let includeCommits = true;
+        if (record.include_commits !== undefined) {
+          if (typeof record.include_commits !== "boolean") {
+            throw PortBridgeError.invalidInput("include_commits must be a boolean");
+          }
+          includeCommits = record.include_commits;
+        }
+        await stageGitSnapshot(
+          this.ctx.storage,
+          this.sqlHost,
+          this.env.OBJECTS,
+          snapshotKey as string,
+          includeCommits,
+        );
+        return okJson(null);
+      } catch (err) {
+        const envelope = errJson(err);
+        logUnexpectedRpcEnvelopeError("RepoDO RPC", method, envelope);
+        return envelope;
+      }
+    }
+
+    if (method === "commitPush") {
+      return commitPushWithBucket(this.ctx.storage, this.env.OBJECTS, payloadJson, this.sqlHost);
+    }
+
+    if (method === "applyCompaction") {
+      const indexKey = stagedCompactionIndexKey(payloadJson);
+      if (indexKey !== null) {
+        const metaEnv = doRepoAlarmRpc(this.sqlHost, "loadRepoMeta", "{}", nowUnixSecs());
+        if (metaEnv.startsWith('{"err":')) {
+          logUnexpectedRpcEnvelopeError("RepoDO RPC", method, metaEnv);
+          return metaEnv;
+        }
+        const meta = unwrapRpcEnvelope<HostedRepoDto | null>(metaEnv);
+        if (!meta) {
+          return errJson(PortBridgeError.notFound("repository not found"));
+        }
+        return executeStagedRpc(
+          this.ctx.storage,
+          this.sqlHost,
+          this.env.OBJECTS,
+          "applyCompaction",
+          payloadJson,
+          indexKey,
+          true,
+        );
+      }
+    }
+
+    const outcome = doRepoRpc(
+      this.sqlHost,
+      method,
+      payloadJson,
+      nowUnixSecs(),
+      nowUnixMicros(),
+      null,
+    );
+    return finalizeRepoRpcOutcome(this.ctx.storage, this.sqlHost, method, outcome);
   }
 
   override async alarm(): Promise<void> {
-    const meta = lifecycle.loadRepoMeta(this.ctx.storage.sql);
+    const meta = unwrapRpcEnvelope<HostedRepoDto | null>(
+      doRepoAlarmRpc(this.sqlHost, "loadRepoMeta", "{}", nowUnixSecs()),
+    );
     if (!meta) {
       return;
     }
-    await alarm.runRepoAlarm(this.ctx.storage, this.env, meta, (method, payloadJson) =>
-      this.rpc(method, payloadJson),
+    await runRepoAlarm(
+      this.ctx.storage,
+      this.env,
+      meta,
+      (method, payloadJson) => this.rpc(method, payloadJson),
+      this.sqlHost,
     );
   }
 }

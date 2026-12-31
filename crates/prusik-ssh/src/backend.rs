@@ -373,6 +373,25 @@ impl SshBackend for InProcessSshBackend {
                     }
                 }
             }
+            CoreBody::GitPackStream(spec) => {
+                match self
+                    .service
+                    .objects
+                    .get_range_stream(&spec.key, 0, None)
+                    .await?
+                {
+                    Some(stream) => BackendHttpBody::Stream(prusik_core::frame_git_pack_stream(
+                        stream,
+                        spec.framing,
+                    )),
+                    None => {
+                        return Err(SshBackendError::UpstreamStatus {
+                            status: StatusCode::NOT_FOUND.as_u16(),
+                            message: format!("object {} not found", spec.key),
+                        });
+                    }
+                }
+            }
             CoreBody::ComputeStream(_) => {
                 return Err(SshBackendError::UpstreamStatus {
                     status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
@@ -714,6 +733,258 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn in_process_backend_streams_clean_git_pack_stream_and_maps_missing_to_404() {
+        use prusik_git::{
+            DEFAULT_INLINE_PACK_THRESHOLD_BYTES, MAX_SIDEBAND_DATA, PktLine, SidebandChannel,
+            V2FetchResponseOpts, format_v2_fetch_response, pack_object_key, parse_pkt_lines,
+            parse_sideband, write_delim, write_flush, write_str,
+        };
+        use prusik_ports::{PackIndex, PackMeta, PackState, PushCommitTx, PushPack, RefUpdate};
+        use prusik_testutil::git_fixtures::{compute_object_oid, make_commit, make_tree};
+        use prusik_testutil::write_pack_from_objects;
+        use prusik_types::{ObjectKind, RefName, RefTransition};
+
+        let objects = Arc::new(MemObjectStore::new());
+        let meta = Arc::new(MemRepoMetaStore::new());
+        let registry = Arc::new(MemRegistry::new());
+        let http = Arc::new(MockHttpClient::new());
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000_000));
+        let entropy = Arc::new(SeededEntropy::new(2));
+        let signer = Arc::new(K256Signer::from_slice(&[8u8; 32]).unwrap());
+
+        let owner = AccountDid::new("did:plc:alicepack12345678").unwrap();
+        let repo_did = RepoDid::new("did:plc:repopack123456789").unwrap();
+        let hosted = HostedRepo {
+            did: repo_did.clone(),
+            owner,
+            rkey: RepoRkey::new("clean-pack").unwrap(),
+            name: RepoName::new("clean-pack").unwrap(),
+            object_format: ObjectFormat::Sha1,
+            visibility: Visibility::Public,
+            contribution_policy: ContributionPolicy::default(),
+            default_branch: BranchName::new("main").unwrap(),
+            description: None,
+            created_at_secs: 1_700_000_000,
+        };
+        meta.add_repo(hosted.clone());
+        registry.register_repo(hosted).await.unwrap();
+
+        // Build an incompressible >64 KiB + >MAX_SIDEBAND_DATA pack so
+        // sideband framing exercises multiple packets on both v2 and v1.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut blob = vec![0u8; 72 * 1024];
+        for b in &mut blob {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *b = (state & 0xff) as u8;
+        }
+        let blob_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, &blob);
+        let tree = make_tree(&[("100644", "big.bin", blob_oid)]);
+        let tree_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tree, &tree);
+        let commit = make_commit(tree_oid, &[], 1_700_000_000, "clean pack commit\n");
+        let commit_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, &commit);
+        let (raw_pack, _) = write_pack_from_objects(
+            ObjectFormat::Sha1,
+            &[
+                (ObjectKind::Blob, blob.as_slice()),
+                (ObjectKind::Tree, tree.as_slice()),
+                (ObjectKind::Commit, commit.as_slice()),
+            ],
+        );
+        assert!(raw_pack.len() as u64 > DEFAULT_INLINE_PACK_THRESHOLD_BYTES);
+        assert!(raw_pack.len() > MAX_SIDEBAND_DATA);
+
+        let pack_id = "l1-clean-ssh".to_owned();
+        let pack_key = pack_object_key(&repo_did, &pack_id);
+        objects
+            .put(&pack_key, raw_pack.clone(), PutOptions::default())
+            .await
+            .unwrap();
+        meta.commit_push(
+            &repo_did,
+            PushCommitTx {
+                ref_updates: vec![RefUpdate {
+                    name: RefName::new("refs/heads/main").unwrap(),
+                    transition: RefTransition::Create { new: commit_oid },
+                }],
+                new_default_branch: None,
+                pack: Some(PushPack {
+                    meta: PackMeta {
+                        pack_id,
+                        level: 1,
+                        byte_size: raw_pack.len() as u64,
+                        object_count: 3,
+                        inline_bytes: None,
+                        state: PackState::Active,
+                        created_at_secs: 1_700_000_000,
+                        clean: true,
+                    },
+                    index: PackIndex::Inline {
+                        objects: Vec::new(),
+                        commits: Vec::new(),
+                    },
+                }),
+                record_writes: Vec::new(),
+                at_commit: None,
+                outbox: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let service = Arc::new(
+            KnotService::new(
+                KnotConfig::new("knot.test", Url::parse("https://knot.test").unwrap()),
+                KnotPorts {
+                    objects: Arc::clone(&objects) as Arc<dyn ObjectStore>,
+                    meta: Arc::clone(&meta) as Arc<dyn RepoMetaStore>,
+                    registry,
+                    firehose: Arc::new(NoopFirehose),
+                    http,
+                    clock,
+                    entropy,
+                    signer,
+                },
+            )
+            .unwrap(),
+        );
+        let backend = InProcessSshBackend::new(service, 1024 * 1024).unwrap();
+        let upload_path = format!("/{repo_did}/git-upload-pack");
+
+        let build_v2_fetch = |sideband_all: bool| {
+            let mut body = Vec::new();
+            write_str(&mut body, "command=fetch\n").unwrap();
+            write_delim(&mut body);
+            write_str(&mut body, "ofs-delta\n").unwrap();
+            if sideband_all {
+                write_str(&mut body, "sideband-all\n").unwrap();
+            }
+            write_str(&mut body, &format!("want {commit_oid}\n")).unwrap();
+            write_str(&mut body, "done\n").unwrap();
+            write_flush(&mut body);
+            Bytes::from(body)
+        };
+
+        // 1. V2 fetch (sideband-all false & true) streams exact sideband
+        //    frames.
+        for sideband_all in [false, true] {
+            let resp = backend
+                .git_http_request(
+                    None,
+                    BackendHttpRequest::post(
+                        &upload_path,
+                        BackendHttpBody::Bytes(build_v2_fetch(sideband_all)),
+                    )
+                    .with_static_header(
+                        header::CONTENT_TYPE,
+                        "application/x-git-upload-pack-request",
+                    )
+                    .with_static_header(http::HeaderName::from_static("git-protocol"), "version=2"),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status, StatusCode::OK);
+            assert_eq!(
+                resp.header_str(&header::CONTENT_TYPE),
+                Some("application/x-git-upload-pack-result")
+            );
+            assert!(matches!(resp.body, BackendHttpBody::Stream(_)));
+
+            let wire = resp.body.into_bytes(1024 * 1024).await.unwrap();
+            let expected = format_v2_fetch_response(
+                &V2FetchResponseOpts {
+                    sideband_all,
+                    ..V2FetchResponseOpts::default()
+                },
+                &raw_pack,
+            );
+            assert_eq!(wire.as_ref(), expected.as_slice());
+        }
+
+        // 2. V1 upload-pack (`side-band-64k` and standard 995B `side-band`)
+        //    streams valid NAK + channel-1 pkt-lines + trailing flush.
+        for (cap, max_chunk) in [("side-band-64k", MAX_SIDEBAND_DATA), ("side-band", 995)] {
+            let mut req_body = Vec::new();
+            write_str(
+                &mut req_body,
+                &format!("want {commit_oid} {cap} ofs-delta\n"),
+            )
+            .unwrap();
+            write_flush(&mut req_body);
+            write_str(&mut req_body, "done\n").unwrap();
+
+            let resp = backend
+                .git_http_request(
+                    None,
+                    BackendHttpRequest::post(
+                        &upload_path,
+                        BackendHttpBody::Bytes(Bytes::from(req_body)),
+                    )
+                    .with_static_header(
+                        header::CONTENT_TYPE,
+                        "application/x-git-upload-pack-request",
+                    ),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status, StatusCode::OK);
+            assert!(matches!(resp.body, BackendHttpBody::Stream(_)));
+            let wire = resp.body.into_bytes(1024 * 1024).await.unwrap();
+
+            let pkts: Vec<PktLine<'_>> =
+                parse_pkt_lines(&wire, None).map(|r| r.unwrap().0).collect();
+            assert_eq!(pkts.first(), Some(&PktLine::Data(b"NAK\n")));
+            assert_eq!(pkts.last(), Some(&PktLine::Flush));
+            let mut reassembled = Vec::new();
+            let mut data_pkts = 0usize;
+            for pkt in &pkts[1..pkts.len() - 1] {
+                let PktLine::Data(payload) = pkt else {
+                    panic!("expected sideband data packet, got {pkt:?}");
+                };
+                let (ch, data) = parse_sideband(payload).unwrap();
+                assert_eq!(ch, SidebandChannel::Data);
+                assert!(data.len() <= max_chunk);
+                reassembled.extend_from_slice(data);
+                data_pkts += 1;
+            }
+            assert!(data_pkts >= 2, "expected multi-packet framing for {cap}");
+            assert_eq!(reassembled, raw_pack.as_ref());
+        }
+
+        // 3. Missing backing pack object in store surfaces 404 UpstreamStatus.
+        objects
+            .delete_batch(std::slice::from_ref(&pack_key))
+            .await
+            .unwrap();
+        let err = backend
+            .git_http_request(
+                None,
+                BackendHttpRequest::post(
+                    &upload_path,
+                    BackendHttpBody::Bytes(build_v2_fetch(false)),
+                )
+                .with_static_header(
+                    header::CONTENT_TYPE,
+                    "application/x-git-upload-pack-request",
+                )
+                .with_static_header(http::HeaderName::from_static("git-protocol"), "version=2"),
+            )
+            .await
+            .unwrap_err();
+        match err {
+            SshBackendError::UpstreamStatus { status, message } => {
+                assert_eq!(status, 404);
+                assert!(
+                    message.contains(&pack_key),
+                    "expected missing key in message, got {message}"
+                );
+            }
+            other => panic!("expected 404 UpstreamStatus, got {other:?}"),
+        }
     }
 
     #[test]

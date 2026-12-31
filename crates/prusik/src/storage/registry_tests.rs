@@ -1,4 +1,7 @@
-use prusik_types::{BranchName, ContributionPolicy, ObjectFormat, RepoName, RepoRkey, Visibility};
+use prusik_types::{
+    BranchName, ContributionPolicy, ObjectFormat, RepoName, RepoRkey, ServiceDid, Visibility,
+};
+use rusqlite::params;
 
 use super::*;
 
@@ -326,7 +329,7 @@ async fn registry_persists_monotonic_lease_version_across_reopen() {
 
 #[tokio::test]
 async fn registry_live_v1_to_v2_migration_preserves_repos_and_enables_lease_version() {
-    use crate::storage::sqlite_util::apply_migrations;
+    use prusik_sqlite::session::apply_migrations;
 
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("registry.sqlite");
@@ -334,8 +337,9 @@ async fn registry_live_v1_to_v2_migration_preserves_repos_and_enables_lease_vers
 
     // Seed a v1-only registry database (`0001_init.sql` only).
     {
-        let mut conn = Connection::open(&db_path).unwrap();
-        apply_migrations(&mut conn, &[REGISTRY_MIGRATIONS[0]]).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        let now = SystemClock.now_unix_seconds();
+        apply_migrations(&RusqliteSession::new(&conn), &[REGISTRY_MIGRATIONS[0]], now).unwrap();
         conn.execute(
             "INSERT INTO repos (did, owner, rkey, name, object_format, visibility, contribution_policy, default_branch, description, created_at) \
              VALUES (?1, ?2, ?3, ?4, 'sha1', 'public', 'anyone', 'main', NULL, 1000)",

@@ -1,10 +1,3 @@
-mod atproto;
-mod git;
-mod lfs;
-mod lifecycle;
-mod schema;
-mod social;
-mod spaces;
 mod store;
 #[cfg(test)]
 mod tests;

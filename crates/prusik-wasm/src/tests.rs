@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use prusik_atproto::parse_service_jwt;
-use prusik_core::{ComputeStreamSpec, CoreBody, CoreResponse};
+use prusik_core::{
+    ComputeStreamSpec, CoreBody, CoreResponse, GitPackStreamFraming, GitPackStreamSpec,
+};
 use prusik_ports::{
     ArchiveComputeRequest, ArchiveWireMode, CommitHead, CompactionIndex, CompactionPlan,
     CompactionRequest, CompactionSummary, ComputeOffload, GitMetaReader, HttpClient, HttpRequest,
@@ -22,8 +24,8 @@ use prusik_types::{
 use crate::adapters::BridgePorts;
 use crate::bridge::{HostBridge, RawHttpFetchResponse};
 use crate::core_runtime::{
-    build_car_bytes, build_service, core_response_to_outcome, handle_http_bridge,
-    parse_signing_key, run_lfs_gc_bridge, run_unverified_lfs_sweep_bridge, sign_knot_jwt,
+    build_service, core_response_to_outcome, handle_http_bridge, parse_signing_key,
+    run_lfs_gc_bridge, run_unverified_lfs_sweep_bridge, sign_knot_jwt,
 };
 use crate::dto::{R2StreamSpec, RpcEnvelope, WasmHttpRequest};
 
@@ -204,6 +206,7 @@ fn core_response_to_outcome_marshals_bytes_and_r2_stream_specs() {
     assert_eq!(bytes_out.body, b"hello");
     assert_eq!(bytes_out.r2_stream_json, None);
     assert_eq!(bytes_out.compute_stream_json, None);
+    assert_eq!(bytes_out.git_pack_stream_json, None);
     let pairs: Vec<(String, String)> = serde_json::from_str(&bytes_out.headers_json).unwrap();
     assert!(pairs.contains(&("content-type".to_owned(), "image/png".to_owned())));
 
@@ -220,6 +223,7 @@ fn core_response_to_outcome_marshals_bytes_and_r2_stream_specs() {
     assert_eq!(range_out.status, 206);
     assert!(range_out.body.is_empty());
     assert_eq!(range_out.compute_stream_json, None);
+    assert_eq!(range_out.git_pack_stream_json, None);
     let spec: R2StreamSpec =
         serde_json::from_str(range_out.r2_stream_json.as_deref().unwrap()).unwrap();
     assert_eq!(
@@ -246,6 +250,7 @@ fn core_response_to_outcome_marshals_bytes_and_r2_stream_specs() {
     assert_eq!(upload_pack_out.status, 200);
     assert!(upload_pack_out.body.is_empty());
     assert_eq!(upload_pack_out.r2_stream_json, None);
+    assert_eq!(upload_pack_out.git_pack_stream_json, None);
     let decoded_up: ComputeStreamSpec =
         serde_json::from_str(upload_pack_out.compute_stream_json.as_deref().unwrap()).unwrap();
     assert_eq!(decoded_up, upload_pack_spec);
@@ -267,19 +272,84 @@ fn core_response_to_outcome_marshals_bytes_and_r2_stream_specs() {
     });
     let archive_out = core_response_to_outcome(CoreResponse {
         status: StatusCode::OK,
-        headers,
+        headers: headers.clone(),
         body: CoreBody::compute_stream(archive_spec.clone()),
     })
     .unwrap();
     assert_eq!(archive_out.status, 200);
     assert!(archive_out.body.is_empty());
     assert_eq!(archive_out.r2_stream_json, None);
+    assert_eq!(archive_out.git_pack_stream_json, None);
     let archive_val: serde_json::Value =
         serde_json::from_str(archive_out.compute_stream_json.as_deref().unwrap()).unwrap();
     assert_eq!(archive_val["kind"], serde_json::json!("archive"));
     assert_eq!(archive_val["mode"], serde_json::json!("xrpc"));
     let decoded_arch: ComputeStreamSpec = serde_json::from_value(archive_val).unwrap();
     assert_eq!(decoded_arch, archive_spec);
+
+    let git_pack_cases = [
+        (
+            GitPackStreamSpec {
+                key: "packs/did:plc:wasmstream000000000001/l1-v2-plain.pack".to_owned(),
+                framing: GitPackStreamFraming::V2Fetch {
+                    sideband_all: false,
+                },
+            },
+            serde_json::json!({
+                "key": "packs/did:plc:wasmstream000000000001/l1-v2-plain.pack",
+                "framing": { "protocol": "v2_fetch", "sideband_all": false }
+            }),
+        ),
+        (
+            GitPackStreamSpec {
+                key: "packs/did:plc:wasmstream000000000001/l1-v2-sb.pack".to_owned(),
+                framing: GitPackStreamFraming::V2Fetch { sideband_all: true },
+            },
+            serde_json::json!({
+                "key": "packs/did:plc:wasmstream000000000001/l1-v2-sb.pack",
+                "framing": { "protocol": "v2_fetch", "sideband_all": true }
+            }),
+        ),
+        (
+            GitPackStreamSpec {
+                key: "packs/did:plc:wasmstream000000000001/l1-v1-64k.pack".to_owned(),
+                framing: GitPackStreamFraming::V1 { sideband_64k: true },
+            },
+            serde_json::json!({
+                "key": "packs/did:plc:wasmstream000000000001/l1-v1-64k.pack",
+                "framing": { "protocol": "v1", "sideband_64k": true }
+            }),
+        ),
+        (
+            GitPackStreamSpec {
+                key: "packs/did:plc:wasmstream000000000001/l1-v1-std.pack".to_owned(),
+                framing: GitPackStreamFraming::V1 {
+                    sideband_64k: false,
+                },
+            },
+            serde_json::json!({
+                "key": "packs/did:plc:wasmstream000000000001/l1-v1-std.pack",
+                "framing": { "protocol": "v1", "sideband_64k": false }
+            }),
+        ),
+    ];
+    for (pack_spec, expected_json) in git_pack_cases {
+        let pack_out = core_response_to_outcome(CoreResponse {
+            status: StatusCode::OK,
+            headers: headers.clone(),
+            body: CoreBody::git_pack_stream(pack_spec.clone()),
+        })
+        .unwrap();
+        assert_eq!(pack_out.status, 200);
+        assert!(pack_out.body.is_empty());
+        assert_eq!(pack_out.r2_stream_json, None);
+        assert_eq!(pack_out.compute_stream_json, None);
+        let raw_json = pack_out.git_pack_stream_json.as_deref().unwrap();
+        let val: serde_json::Value = serde_json::from_str(raw_json).unwrap();
+        assert_eq!(val, expected_json);
+        let decoded: GitPackStreamSpec = serde_json::from_str(raw_json).unwrap();
+        assert_eq!(decoded, pack_spec);
+    }
 }
 
 #[test]
@@ -575,8 +645,6 @@ fn sign_service_jwt_and_wasm_boundary_parsers_reject_invalid_inputs() {
         .is_err()
     );
 
-    assert!(build_car_bytes("not-a-cid", b"", "[]", None).is_err());
-
     let bridge = Arc::new(StubHostBridge::default()) as Arc<dyn HostBridge>;
     futures::executor::block_on(async {
         let bad_req = handle_http_bridge(
@@ -824,7 +892,14 @@ fn repo_meta_stage_git_snapshot_and_updated_port_adapters_marshal_wire_payloads(
     futures::executor::block_on(async {
         bridge.state.lock().unwrap().repo_rpc_response =
             Some(serde_json::to_string(&RpcEnvelope::Ok(())).unwrap());
-        ports.stage_git_snapshot(&repo, snapshot_key).await.unwrap();
+        ports
+            .stage_git_snapshot(&repo, snapshot_key, true)
+            .await
+            .unwrap();
+        ports
+            .stage_git_snapshot(&repo, snapshot_key, false)
+            .await
+            .unwrap();
         ports
             .commit_push(
                 &repo,
@@ -866,7 +941,7 @@ fn repo_meta_stage_git_snapshot_and_updated_port_adapters_marshal_wire_payloads(
             .unwrap(),
         );
         let err = ports
-            .stage_git_snapshot(&repo, snapshot_key)
+            .stage_git_snapshot(&repo, snapshot_key, true)
             .await
             .unwrap_err();
         assert_eq!(err, PortError::NotFound("repository not found".into()));
@@ -889,6 +964,7 @@ fn repo_meta_stage_git_snapshot_and_updated_port_adapters_marshal_wire_payloads(
                     inline_bytes: None,
                     state: PackState::Active,
                     created_at_secs: 1_700_000_000,
+                    clean: true,
                 },
                 objects: CompactionIndex::Staged {
                     index_key: "staging/indexes/did:plc:wasmstaged00000000000001/l1-1.ndjson"
@@ -942,13 +1018,25 @@ fn repo_meta_stage_git_snapshot_and_updated_port_adapters_marshal_wire_payloads(
     assert!(svc_without_offload.config.compute_offload.is_none());
 
     let state = bridge.state.lock().unwrap();
-    assert_eq!(state.repo_rpc_calls.len(), 4);
+    assert_eq!(state.repo_rpc_calls.len(), 5);
     assert_eq!(state.repo_rpc_calls[0].0, repo.as_str());
     assert_eq!(state.repo_rpc_calls[0].1, "stageGitSnapshot");
-    assert_eq!(state.repo_rpc_calls[1].1, "commitPush");
-    assert_eq!(state.repo_rpc_calls[2].1, "commitRecords");
-    let payload: serde_json::Value = serde_json::from_str(&state.repo_rpc_calls[0].2).unwrap();
-    assert_eq!(payload, serde_json::json!({ "snapshot_key": snapshot_key }));
+    assert_eq!(state.repo_rpc_calls[1].0, repo.as_str());
+    assert_eq!(state.repo_rpc_calls[1].1, "stageGitSnapshot");
+    assert_eq!(state.repo_rpc_calls[2].1, "commitPush");
+    assert_eq!(state.repo_rpc_calls[3].1, "commitRecords");
+    let payload_with_commits: serde_json::Value =
+        serde_json::from_str(&state.repo_rpc_calls[0].2).unwrap();
+    assert_eq!(
+        payload_with_commits,
+        serde_json::json!({ "snapshot_key": snapshot_key, "include_commits": true })
+    );
+    let payload_without_commits: serde_json::Value =
+        serde_json::from_str(&state.repo_rpc_calls[1].2).unwrap();
+    assert_eq!(
+        payload_without_commits,
+        serde_json::json!({ "snapshot_key": snapshot_key, "include_commits": false })
+    );
 
     assert_eq!(state.compute_rpc_calls.len(), 1);
     assert_eq!(state.compute_rpc_calls[0].0, "runCompaction");
@@ -998,4 +1086,829 @@ fn count_reachable_commits_adapter_marshals_wire_payloads() {
     assert_eq!(state.repo_rpc_calls[0].1, "countReachableCommits");
     let payload: serde_json::Value = serde_json::from_str(&state.repo_rpc_calls[0].2).unwrap();
     assert_eq!(payload, serde_json::json!({ "tip": tip.to_hex() }));
+}
+
+mod do_bridge_tests {
+    use std::cell::RefCell;
+    use std::collections::{HashMap, VecDeque};
+
+    use prusik_atrepo::{Ipld, decode_frame, identity_frame};
+    use prusik_ports::{
+        HostedRepo, ImportState, PackIndex, PackMeta, PackState, PortError, PushCommitTx, PushPack,
+        RefUpdate,
+    };
+    use prusik_sqlite::codec::encode_rows;
+    use prusik_sqlite::firehose::{FirehoseBounds, ReplayPlan};
+    use prusik_sqlite::migrations::{FIREHOSE_MIGRATIONS, REGISTRY_MIGRATIONS, REPO_MIGRATIONS};
+    use prusik_sqlite::repo::rpc::{FailedImportInfo, RepoAlarmHints, UNREFERENCED_LFS_GRACE_SECS};
+    use prusik_sqlite::{SqlParam, SqlRow, SqlSession, SqlValue};
+    use prusik_types::{
+        AccountDid, BranchName, ContributionPolicy, ImportStatusKind, ObjectFormat, Oid, RefName,
+        RefTransition, RepoDid, RepoName, RepoRkey, Sha256Digest, Tid, UnixSeconds, Visibility,
+    };
+    use serde::de::DeserializeOwned;
+
+    use crate::do_bridge::{
+        HostSqlSession, MAX_JS_SAFE_INT, MIN_JS_SAFE_INT, SqlHostBridge, TX_ROLLBACK_SENTINEL,
+        firehose_bounds_bridge, firehose_deliver_bridge, firehose_plan_replay_bridge,
+        firehose_replay_batch_bridge, firehose_rpc_bridge, js_f64_to_i64, js_f64_to_u64,
+        map_host_err, migrate_firehose_bridge, migrate_registry_bridge, migrate_repo_bridge,
+        registry_rpc_bridge, repo_alarm_rpc_bridge, repo_clear_staged_bridge,
+        repo_preflight_push_bridge, repo_rpc_bridge, safe_i64_to_f64, safe_u64_to_f64,
+    };
+    use crate::dto::{RpcEnvelope, encode_b64};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum OwnedParam {
+        Null,
+        Int(i64),
+        Text(String),
+        Blob(Vec<u8>),
+    }
+
+    impl From<&SqlParam<'_>> for OwnedParam {
+        fn from(param: &SqlParam<'_>) -> Self {
+            match *param {
+                SqlParam::Null => Self::Null,
+                SqlParam::Int(v) => Self::Int(v),
+                SqlParam::Text(s) => Self::Text(s.to_owned()),
+                SqlParam::Blob(b) => Self::Blob(b.to_vec()),
+            }
+        }
+    }
+
+    #[derive(Default)]
+    enum TxBehavior {
+        #[default]
+        Normal,
+        BeginErr(String),
+        CommitErr(String),
+        SkipCallback,
+        UnexpectedSentinel,
+    }
+
+    #[derive(Default)]
+    struct MockSqlState {
+        exec_calls: Vec<(String, Vec<OwnedParam>)>,
+        query_calls: Vec<(String, Vec<OwnedParam>)>,
+        batch_calls: Vec<String>,
+        exec_responses: VecDeque<Result<usize, String>>,
+        query_responses: VecDeque<Result<Vec<u8>, String>>,
+        batch_responses: VecDeque<Result<(), String>>,
+        tx_behavior: TxBehavior,
+        tx_commits: usize,
+        tx_rollbacks: usize,
+        last_tx_err: Option<String>,
+    }
+
+    #[derive(Default)]
+    struct MockSqlHost {
+        state: RefCell<MockSqlState>,
+    }
+
+    impl MockSqlHost {
+        fn push_exec(&self, res: Result<usize, String>) {
+            self.state.borrow_mut().exec_responses.push_back(res);
+        }
+
+        fn push_rows(&self, rows: &[SqlRow]) {
+            self.state
+                .borrow_mut()
+                .query_responses
+                .push_back(Ok(encode_rows(rows)));
+        }
+
+        fn push_query_raw(&self, res: Result<Vec<u8>, String>) {
+            self.state.borrow_mut().query_responses.push_back(res);
+        }
+
+        fn push_batch(&self, res: Result<(), String>) {
+            self.state.borrow_mut().batch_responses.push_back(res);
+        }
+
+        fn set_tx_behavior(&self, behavior: TxBehavior) {
+            self.state.borrow_mut().tx_behavior = behavior;
+        }
+    }
+
+    impl SqlHostBridge for MockSqlHost {
+        fn exec(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<usize, String> {
+            let mut state = self.state.borrow_mut();
+            state.exec_calls.push((
+                sql.to_owned(),
+                params.iter().map(OwnedParam::from).collect(),
+            ));
+            state.exec_responses.pop_front().unwrap_or(Ok(1))
+        }
+
+        fn query_raw(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<Vec<u8>, String> {
+            let mut state = self.state.borrow_mut();
+            state.query_calls.push((
+                sql.to_owned(),
+                params.iter().map(OwnedParam::from).collect(),
+            ));
+            state
+                .query_responses
+                .pop_front()
+                .unwrap_or_else(|| Ok(encode_rows(&[])))
+        }
+
+        fn exec_batch(&self, sql: &str) -> Result<(), String> {
+            let mut state = self.state.borrow_mut();
+            state.batch_calls.push(sql.to_owned());
+            state.batch_responses.pop_front().unwrap_or(Ok(()))
+        }
+
+        fn transaction_sync(
+            &self,
+            f: &mut dyn FnMut() -> Result<(), String>,
+        ) -> Result<(), String> {
+            let behavior = std::mem::take(&mut self.state.borrow_mut().tx_behavior);
+            match behavior {
+                TxBehavior::Normal => match f() {
+                    Ok(()) => {
+                        self.state.borrow_mut().tx_commits += 1;
+                        Ok(())
+                    }
+                    Err(err) => {
+                        let mut state = self.state.borrow_mut();
+                        state.tx_rollbacks += 1;
+                        state.last_tx_err = Some(err.clone());
+                        Err(err)
+                    }
+                },
+                TxBehavior::BeginErr(err) => Err(err),
+                TxBehavior::CommitErr(err) => {
+                    f()?;
+                    Err(err)
+                }
+                TxBehavior::SkipCallback => Ok(()),
+                TxBehavior::UnexpectedSentinel => {
+                    f()?;
+                    Err(TX_ROLLBACK_SENTINEL.to_owned())
+                }
+            }
+        }
+    }
+
+    fn decode_envelope<T: DeserializeOwned>(json: &str) -> Result<T, PortError> {
+        let env: RpcEnvelope<T> = serde_json::from_str(json).unwrap();
+        env.into_result()
+    }
+
+    fn sample_repo() -> HostedRepo {
+        HostedRepo {
+            did: RepoDid::new("did:plc:wasmdo0000000000000001").unwrap(),
+            owner: AccountDid::new("did:plc:wasmowner0000000000001").unwrap(),
+            rkey: RepoRkey::new("demo-repo").unwrap(),
+            name: RepoName::new("demo-repo").unwrap(),
+            object_format: ObjectFormat::Sha1,
+            visibility: Visibility::Public,
+            contribution_policy: ContributionPolicy::Anyone,
+            default_branch: BranchName::new("main").unwrap(),
+            description: Some("DO bridge test repo".to_owned()),
+            created_at_secs: 1_700_000_000,
+        }
+    }
+
+    fn hosted_repo_row(repo: &HostedRepo) -> SqlRow {
+        SqlRow(vec![
+            SqlValue::Text(repo.did.as_str().to_owned()),
+            SqlValue::Text(repo.owner.as_str().to_owned()),
+            SqlValue::Text(repo.rkey.as_str().to_owned()),
+            SqlValue::Text(repo.name.as_str().to_owned()),
+            SqlValue::Text(repo.object_format.as_str().to_owned()),
+            SqlValue::Text(repo.visibility.as_str().to_owned()),
+            SqlValue::Text(repo.contribution_policy.as_str().to_owned()),
+            SqlValue::Text(repo.default_branch.as_str().to_owned()),
+            match &repo.description {
+                Some(desc) => SqlValue::Text(desc.clone()),
+                None => SqlValue::Null,
+            },
+            SqlValue::Int(repo.created_at_secs),
+        ])
+    }
+
+    #[test]
+    fn host_sql_session_enforces_safe_ints_maps_errors_and_decodes_binary_rows() {
+        let host = MockSqlHost::default();
+        let session = HostSqlSession::new(&host);
+
+        // Safe integer bounds enforced before calling host.
+        assert!(matches!(
+            session.exec(
+                "INSERT INTO t VALUES (?)",
+                &[SqlParam::Int(MAX_JS_SAFE_INT + 1)]
+            ),
+            Err(PortError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            session.query("SELECT ?", &[SqlParam::Int(MIN_JS_SAFE_INT - 1)]),
+            Err(PortError::InvalidInput(_))
+        ));
+        assert!(host.state.borrow().exec_calls.is_empty());
+        assert!(host.state.borrow().query_calls.is_empty());
+
+        // Exact boundaries pass through with all parameter variants.
+        host.push_exec(Ok(3));
+        let affected = session
+            .exec(
+                "INSERT INTO t VALUES (?, ?, ?, ?, ?)",
+                &[
+                    SqlParam::Null,
+                    SqlParam::Int(MIN_JS_SAFE_INT),
+                    SqlParam::Int(MAX_JS_SAFE_INT),
+                    SqlParam::Text("hello"),
+                    SqlParam::Blob(&[1, 2, 3]),
+                ],
+            )
+            .unwrap();
+        assert_eq!(affected, 3);
+        assert_eq!(
+            host.state.borrow().exec_calls[0].1,
+            vec![
+                OwnedParam::Null,
+                OwnedParam::Int(MIN_JS_SAFE_INT),
+                OwnedParam::Int(MAX_JS_SAFE_INT),
+                OwnedParam::Text("hello".to_owned()),
+                OwnedParam::Blob(vec![1, 2, 3]),
+            ]
+        );
+
+        // Constraint failures map to AlreadyExists; other errors map to
+        // Internal.
+        assert!(matches!(
+            map_host_err("UNIQUE constraint failed: repos.did".to_owned()),
+            PortError::AlreadyExists(_)
+        ));
+        assert!(matches!(
+            map_host_err("PRIMARY KEY constraint failed".to_owned()),
+            PortError::AlreadyExists(_)
+        ));
+        assert!(matches!(
+            map_host_err("database is locked".to_owned()),
+            PortError::Internal(_)
+        ));
+
+        host.push_exec(Err("UNIQUE constraint failed: repos.did".to_owned()));
+        assert!(matches!(
+            session.exec("INSERT INTO repos VALUES (?)", &[SqlParam::Text("x")]),
+            Err(PortError::AlreadyExists(_))
+        ));
+
+        host.push_batch(Err("syntax error".to_owned()));
+        assert!(matches!(
+            session.exec_batch("BAD SQL"),
+            Err(PortError::Internal(_))
+        ));
+
+        // Binary row decoding round-trips all value variants and catches
+        // corrupt wire bytes.
+        let expected_rows = vec![SqlRow(vec![
+            SqlValue::Null,
+            SqlValue::Int(-42),
+            SqlValue::Text("prusik".to_owned()),
+            SqlValue::Blob(vec![0xde, 0xad, 0xbe, 0xef]),
+        ])];
+        host.push_rows(&expected_rows);
+        assert_eq!(session.query("SELECT 1", &[]).unwrap(), expected_rows);
+
+        host.push_query_raw(Ok(vec![1, 0, 0, 0, 1, 0, 99]));
+        assert!(matches!(
+            session.query("SELECT 1", &[]),
+            Err(PortError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn host_sql_session_transaction_handles_commit_rollback_sentinel_and_host_errors() {
+        let host = MockSqlHost::default();
+        let session = HostSqlSession::new(&host);
+
+        // Successful transaction commits cleanly.
+        let ok_val = session.transaction(|_tx| Ok(42u32)).unwrap();
+        assert_eq!(ok_val, 42);
+        assert_eq!(host.state.borrow().tx_commits, 1);
+        assert_eq!(host.state.borrow().tx_rollbacks, 0);
+
+        // Rust PortError triggers TX_ROLLBACK_SENTINEL to host and preserves
+        // exact PortError.
+        let conflict = session
+            .transaction::<()>(|_tx| Err(PortError::CasConflict("ref moved".to_owned())))
+            .unwrap_err();
+        assert_eq!(conflict, PortError::CasConflict("ref moved".to_owned()));
+        assert_eq!(host.state.borrow().tx_rollbacks, 1);
+        assert_eq!(
+            host.state.borrow().last_tx_err.as_deref(),
+            Some(TX_ROLLBACK_SENTINEL)
+        );
+
+        // Host commit failure surfaces mapped error instead of returning Ok.
+        host.set_tx_behavior(TxBehavior::CommitErr("database is full".to_owned()));
+        assert!(matches!(
+            session.transaction(|_tx| Ok(7)),
+            Err(PortError::Internal(msg)) if msg == "database is full"
+        ));
+
+        host.set_tx_behavior(TxBehavior::CommitErr(
+            "UNIQUE constraint failed: git_refs.name".to_owned(),
+        ));
+        assert!(matches!(
+            session.transaction(|_tx| Ok(7)),
+            Err(PortError::AlreadyExists(_))
+        ));
+
+        // Failure before callback, skipped callback, or unexpected sentinel
+        // fail safely.
+        host.set_tx_behavior(TxBehavior::BeginErr("cannot start tx".to_owned()));
+        assert!(matches!(
+            session.transaction(|_tx| Ok(1)),
+            Err(PortError::Internal(msg)) if msg == "cannot start tx"
+        ));
+
+        host.set_tx_behavior(TxBehavior::SkipCallback);
+        assert!(matches!(
+            session.transaction(|_tx| Ok(1)),
+            Err(PortError::Internal(_))
+        ));
+
+        host.set_tx_behavior(TxBehavior::UnexpectedSentinel);
+        assert!(matches!(
+            session.transaction(|_tx| Ok(1)),
+            Err(PortError::Internal(_))
+        ));
+    }
+
+    #[test]
+    fn js_safe_integer_conversions_validate_bounds_and_fractional_values() {
+        assert_eq!(js_f64_to_i64(0.0, "v").unwrap(), 0);
+        assert_eq!(
+            js_f64_to_i64(MAX_JS_SAFE_INT as f64, "v").unwrap(),
+            MAX_JS_SAFE_INT
+        );
+        assert_eq!(
+            js_f64_to_i64(MIN_JS_SAFE_INT as f64, "v").unwrap(),
+            MIN_JS_SAFE_INT
+        );
+        assert!(js_f64_to_i64(f64::NAN, "v").is_err());
+        assert!(js_f64_to_i64(f64::INFINITY, "v").is_err());
+        assert!(js_f64_to_i64(1.5, "v").is_err());
+        assert!(js_f64_to_i64(1e20, "v").is_err());
+
+        assert_eq!(js_f64_to_u64(0.0, "v").unwrap(), 0);
+        assert_eq!(
+            js_f64_to_u64(MAX_JS_SAFE_INT as f64, "v").unwrap(),
+            MAX_JS_SAFE_INT as u64
+        );
+        assert!(js_f64_to_u64(-1.0, "v").is_err());
+        assert!(js_f64_to_u64(2.25, "v").is_err());
+
+        assert_eq!(
+            safe_i64_to_f64(MAX_JS_SAFE_INT, "v").unwrap(),
+            MAX_JS_SAFE_INT as f64
+        );
+        assert!(safe_i64_to_f64(MAX_JS_SAFE_INT + 1, "v").is_err());
+        assert!(safe_i64_to_f64(MIN_JS_SAFE_INT - 1, "v").is_err());
+
+        assert_eq!(
+            safe_u64_to_f64(MAX_JS_SAFE_INT as u64, "v").unwrap(),
+            MAX_JS_SAFE_INT as f64
+        );
+        assert!(safe_u64_to_f64(MAX_JS_SAFE_INT as u64 + 1, "v").is_err());
+    }
+
+    #[test]
+    fn migrate_bridges_apply_migrations_and_init_staged_tables_transactionally() {
+        let repo_host = MockSqlHost::default();
+        for _ in REPO_MIGRATIONS {
+            repo_host.push_rows(&[SqlRow(vec![SqlValue::Int(0)])]);
+        }
+        migrate_repo_bridge(&repo_host, 1_700_000_000).unwrap();
+        {
+            let state = repo_host.state.borrow();
+            assert_eq!(state.tx_commits, 2);
+            assert!(
+                state
+                    .batch_calls
+                    .iter()
+                    .any(|sql| sql.contains("_staged_git_objects"))
+            );
+            assert!(
+                state
+                    .exec_calls
+                    .iter()
+                    .any(|(sql, _)| sql == "DELETE FROM _staged_git_objects")
+            );
+            assert!(
+                state
+                    .exec_calls
+                    .iter()
+                    .any(|(sql, _)| sql == "DELETE FROM _staged_git_commits")
+            );
+        }
+
+        let reg_host = MockSqlHost::default();
+        for _ in REGISTRY_MIGRATIONS {
+            reg_host.push_rows(&[SqlRow(vec![SqlValue::Int(0)])]);
+        }
+        migrate_registry_bridge(&reg_host, 1_700_000_000).unwrap();
+        assert_eq!(reg_host.state.borrow().tx_commits, 1);
+
+        let fh_host = MockSqlHost::default();
+        for _ in FIREHOSE_MIGRATIONS {
+            fh_host.push_rows(&[SqlRow(vec![SqlValue::Int(0)])]);
+        }
+        migrate_firehose_bridge(&fh_host, 1_700_000_000).unwrap();
+        assert_eq!(fh_host.state.borrow().tx_commits, 1);
+    }
+
+    #[test]
+    fn repo_rpc_preflight_clear_staged_and_alarm_bridges_work_end_to_end() {
+        let repo = sample_repo();
+        let host = MockSqlHost::default();
+
+        // getRepo decodes HostedRepo through binary wire rows.
+        host.push_rows(&[hosted_repo_row(&repo)]);
+        let get_out = repo_rpc_bridge(
+            &host,
+            "getRepo",
+            "{}",
+            1_700_000_000,
+            1_700_000_000_000,
+            None,
+        );
+        assert_eq!(
+            decode_envelope::<Option<HostedRepo>>(&get_out.envelope_json).unwrap(),
+            Some(repo.clone())
+        );
+        assert_eq!(get_out.alarm_hints, RepoAlarmHints::default());
+        assert_eq!(get_out.failed_import, None);
+
+        // deleteRepo emits clear_alarms hint.
+        host.push_rows(&[SqlRow(vec![SqlValue::Text("repo_meta".to_owned())])]);
+        let del_out = repo_rpc_bridge(
+            &host,
+            "deleteRepo",
+            "{}",
+            1_700_000_000,
+            1_700_000_000_000,
+            None,
+        );
+        decode_envelope::<()>(&del_out.envelope_json).unwrap();
+        assert!(del_out.alarm_hints.clear_alarms);
+
+        // putImportState(Failed) emits FailedImportInfo telemetry.
+        host.push_rows(&[hosted_repo_row(&repo)]);
+        let failed_state = ImportState {
+            source_url: "https://example.com/upstream.git".to_owned(),
+            status: ImportStatusKind::Failed,
+            message: Some("upstream timeout".to_owned()),
+            updated_at: UnixSeconds::new(1_700_000_123),
+        };
+        let import_out = repo_rpc_bridge(
+            &host,
+            "putImportState",
+            &serde_json::to_string(&failed_state).unwrap(),
+            1_700_000_123,
+            1_700_000_123_000_000,
+            None,
+        );
+        decode_envelope::<()>(&import_out.envelope_json).unwrap();
+        assert_eq!(
+            import_out.failed_import,
+            Some(FailedImportInfo {
+                repo_did: repo.did.clone(),
+                source_url: "https://example.com/upstream.git".to_owned(),
+                message: Some("upstream timeout".to_owned()),
+            })
+        );
+
+        // recordLfsObject schedules unreferenced LFS sweep with default grace
+        // delay.
+        let d1 = Sha256Digest::hash(b"lfs-blob-1");
+        let d2 = Sha256Digest::hash(b"lfs-blob-2");
+        host.push_rows(&[hosted_repo_row(&repo)]);
+        let rec_lfs_out = repo_rpc_bridge(
+            &host,
+            "recordLfsObject",
+            &serde_json::json!({ "oid": d1.to_hex(), "size": 512 }).to_string(),
+            1_700_000_200,
+            1_700_000_200_000_000,
+            None,
+        );
+        decode_envelope::<()>(&rec_lfs_out.envelope_json).unwrap();
+        assert_eq!(
+            rec_lfs_out.alarm_hints.schedule_unreferenced_lfs_delay_secs,
+            Some(UNREFERENCED_LFS_GRACE_SECS)
+        );
+        assert!(rec_lfs_out.alarm_hints.schedule_next_alarm);
+
+        // lookupLfsObjects with missing OID emits schedule_unverified_lfs hint.
+        host.push_rows(&[hosted_repo_row(&repo)]);
+        host.push_rows(&[SqlRow(vec![
+            SqlValue::Text(d1.to_hex()),
+            SqlValue::Int(512),
+        ])]);
+        let lookup_out = repo_rpc_bridge(
+            &host,
+            "lookupLfsObjects",
+            &serde_json::json!({ "oids": [d1.to_hex(), d2.to_hex()] }).to_string(),
+            1_700_000_201,
+            1_700_000_201_000_000,
+            None,
+        );
+        let found: HashMap<Sha256Digest, u64> = decode_envelope(&lookup_out.envelope_json).unwrap();
+        assert_eq!(found.get(&d1), Some(&512));
+        assert!(lookup_out.alarm_hints.schedule_unverified_lfs);
+        assert!(lookup_out.alarm_hints.schedule_next_alarm);
+
+        // preflight_staged_push succeeds when CAS holds and rolls back with
+        // Conflict when stale.
+        let new_oid = Oid::from_hex(&"a".repeat(40)).unwrap();
+        let staged_tx = PushCommitTx {
+            ref_updates: vec![RefUpdate {
+                name: RefName::new("refs/heads/main").unwrap(),
+                transition: RefTransition::Create { new: new_oid },
+            }],
+            new_default_branch: None,
+            pack: Some(PushPack {
+                meta: PackMeta {
+                    pack_id: "pack-staged-1".to_owned(),
+                    level: 0,
+                    byte_size: 4096,
+                    object_count: 10,
+                    inline_bytes: None,
+                    state: PackState::Active,
+                    created_at_secs: 1_700_000_300,
+                    clean: false,
+                },
+                index: PackIndex::Staged {
+                    index_key: "staging/indexes/demo/pack-staged-1.ndjson".to_owned(),
+                },
+            }),
+            record_writes: Vec::new(),
+            at_commit: None,
+            outbox: None,
+        };
+        let staged_json = serde_json::to_string(&staged_tx).unwrap();
+
+        host.push_rows(&[hosted_repo_row(&repo)]);
+        host.push_rows(&[]); // ref does not exist yet -> Create CAS succeeds
+        let ok_preflight = repo_preflight_push_bridge(&host, &staged_json);
+        assert_eq!(
+            decode_envelope::<String>(&ok_preflight).unwrap(),
+            "pack-staged-1"
+        );
+
+        let rollbacks_before = host.state.borrow().tx_rollbacks;
+        host.push_rows(&[hosted_repo_row(&repo)]);
+        host.push_rows(&[SqlRow(vec![SqlValue::Blob(new_oid.as_bytes().to_vec())])]); // ref already exists -> Conflict
+        let err_preflight = repo_preflight_push_bridge(&host, &staged_json);
+        assert!(matches!(
+            decode_envelope::<String>(&err_preflight),
+            Err(PortError::CasConflict(_))
+        ));
+        assert_eq!(host.state.borrow().tx_rollbacks, rollbacks_before + 1);
+
+        // clear_staged removes rows for stage_id from both staging tables.
+        repo_clear_staged_bridge(&host, "stage-xyz").unwrap();
+        {
+            let state = host.state.borrow();
+            let last_two = &state.exec_calls[state.exec_calls.len() - 2..];
+            assert!(last_two[0].0.contains("_staged_git_objects"));
+            assert_eq!(
+                last_two[0].1,
+                vec![OwnedParam::Text("stage-xyz".to_owned())]
+            );
+            assert!(last_two[1].0.contains("_staged_git_commits"));
+            assert_eq!(
+                last_two[1].1,
+                vec![OwnedParam::Text("stage-xyz".to_owned())]
+            );
+        }
+
+        // repo_alarm_rpc handles valid queries and unsupported methods.
+        host.push_rows(&[SqlRow(vec![SqlValue::Int(1)])]);
+        let has_lfs_json = repo_alarm_rpc_bridge(&host, "hasLfsObjects", "{}", 1_700_000_400);
+        assert!(decode_envelope::<bool>(&has_lfs_json).unwrap());
+
+        let unknown_alarm = repo_alarm_rpc_bridge(&host, "nope", "{}", 1_700_000_400);
+        assert!(matches!(
+            decode_envelope::<serde_json::Value>(&unknown_alarm),
+            Err(PortError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn registry_rpc_bridge_handles_queries_unique_conflicts_and_unknown_methods() {
+        let host = MockSqlHost::default();
+        let repo = sample_repo();
+
+        host.push_rows(&[SqlRow(vec![SqlValue::Int(1)])]);
+        let member_json = registry_rpc_bridge(
+            &host,
+            "isMember",
+            &serde_json::json!({ "did": repo.owner }).to_string(),
+            1_700_000_000,
+            1_700_000_000_000_000,
+        );
+        assert!(decode_envelope::<bool>(&member_json).unwrap());
+
+        // UNIQUE constraint failure from host rolls back the transaction and
+        // surfaces as PortError::AlreadyExists in the RPC envelope.
+        host.push_rows(&[SqlRow(vec![SqlValue::Int(0)])]);
+        host.push_exec(Err("UNIQUE constraint failed: repos.did".to_owned()));
+        let dup_json = registry_rpc_bridge(
+            &host,
+            "registerRepo",
+            &serde_json::to_string(&repo).unwrap(),
+            1_700_000_000,
+            1_700_000_000_000_000,
+        );
+        assert!(matches!(
+            decode_envelope::<()>(&dup_json),
+            Err(PortError::AlreadyExists(_))
+        ));
+        assert_eq!(host.state.borrow().tx_rollbacks, 1);
+
+        let unknown_json = registry_rpc_bridge(
+            &host,
+            "doesNotExist",
+            "{}",
+            1_700_000_000,
+            1_700_000_000_000_000,
+        );
+        assert!(matches!(
+            decode_envelope::<serde_json::Value>(&unknown_json),
+            Err(PortError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn firehose_bridges_cover_delivery_rpc_bounds_plan_replay_and_batches() {
+        let host = MockSqlHost::default();
+        let repo = RepoDid::new("did:plc:wasmfh0000000000000001").unwrap();
+        let rev = Tid::from_parts(1_700_000_000_000_001, 1).unwrap();
+        let raw_frame = identity_frame(0, repo.as_str(), "2026-01-01T00:00:00Z").unwrap();
+
+        // Invalid DID / rev rejected cleanly before touching host.
+        assert!(matches!(
+            firehose_deliver_bridge(&host, "bad-did", rev.as_str(), &raw_frame, 1_700_000_000),
+            Err(PortError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            firehose_deliver_bridge(&host, repo.as_str(), "bad-rev", &raw_frame, 1_700_000_000),
+            Err(PortError::InvalidInput(_))
+        ));
+
+        // New frame delivery stamps seq = 5 into CBOR and commits.
+        host.push_rows(&[]); // existing check -> none
+        host.push_rows(&[SqlRow(vec![SqlValue::Int(4)])]); // firehose_meta.latest_seq
+        host.push_rows(&[SqlRow(vec![SqlValue::Int(4)])]); // MAX(seq)
+        host.push_rows(&[]); // prune age DELETE RETURNING
+        host.push_rows(&[SqlRow(vec![SqlValue::Int(128)])]); // firehose_meta.total_bytes
+        let delivered = firehose_deliver_bridge(
+            &host,
+            repo.as_str(),
+            rev.as_str(),
+            &raw_frame,
+            1_700_000_000,
+        )
+        .unwrap();
+        assert_eq!(delivered.seq, 5);
+        assert!(delivered.is_new);
+        let decoded = decode_frame(&delivered.frame_bytes).unwrap();
+        let Ipld::Map(body) = decoded.body else {
+            panic!("expected CBOR map in firehose frame");
+        };
+        assert_eq!(body.get("seq"), Some(&Ipld::Integer(5)));
+
+        // Duplicate delivery returns is_new = false with existing bytes.
+        host.push_rows(&[SqlRow(vec![
+            SqlValue::Int(5),
+            SqlValue::Blob(delivered.frame_bytes.to_vec()),
+        ])]);
+        let dup = firehose_deliver_bridge(
+            &host,
+            repo.as_str(),
+            rev.as_str(),
+            &raw_frame,
+            1_700_000_001,
+        )
+        .unwrap();
+        assert_eq!(dup.seq, 5);
+        assert!(!dup.is_new);
+        assert_eq!(dup.frame_bytes, delivered.frame_bytes);
+
+        // firehose_rpc_bridge emits broadcast on new frame and None on
+        // duplicate.
+        let rpc_payload = serde_json::json!({
+            "repo_did": repo,
+            "rev": rev,
+            "frame_b64": encode_b64(&raw_frame),
+        })
+        .to_string();
+        host.push_rows(&[]);
+        host.push_rows(&[SqlRow(vec![SqlValue::Int(5)])]);
+        host.push_rows(&[SqlRow(vec![SqlValue::Int(5)])]);
+        host.push_rows(&[]);
+        host.push_rows(&[SqlRow(vec![SqlValue::Int(256)])]);
+        let new_rpc = firehose_rpc_bridge(&host, "deliverPublicFrame", &rpc_payload, 1_700_000_002);
+        assert_eq!(decode_envelope::<i64>(&new_rpc.envelope_json).unwrap(), 6);
+        assert_eq!(new_rpc.broadcast.as_ref().map(|b| b.seq), Some(6));
+
+        host.push_rows(&[SqlRow(vec![
+            SqlValue::Int(6),
+            SqlValue::Blob(delivered.frame_bytes.to_vec()),
+        ])]);
+        let dup_rpc = firehose_rpc_bridge(&host, "deliverPublicFrame", &rpc_payload, 1_700_000_003);
+        assert_eq!(decode_envelope::<i64>(&dup_rpc.envelope_json).unwrap(), 6);
+        assert_eq!(dup_rpc.broadcast, None);
+
+        // firehose_bounds_bridge returns oldest_seq + latest_seq.
+        host.push_rows(&[SqlRow(vec![SqlValue::Int(3)])]); // MIN(seq)
+        host.push_rows(&[SqlRow(vec![SqlValue::Int(9)])]); // meta latest_seq
+        host.push_rows(&[SqlRow(vec![SqlValue::Int(9)])]); // MAX(seq)
+        assert_eq!(
+            firehose_bounds_bridge(&host).unwrap(),
+            FirehoseBounds {
+                oldest_seq: Some(3),
+                latest_seq: 9,
+            }
+        );
+
+        // firehose_plan_replay_bridge: Live, FutureCursor, Replay
+        // (OutdatedCursor), and negative cursor.
+        host.push_rows(&[SqlRow(vec![SqlValue::Int(9)])]);
+        host.push_rows(&[SqlRow(vec![SqlValue::Int(9)])]);
+        assert_eq!(
+            firehose_plan_replay_bridge(&host, None).unwrap(),
+            ReplayPlan::Live { latest_seq: 9 }
+        );
+
+        host.push_rows(&[SqlRow(vec![SqlValue::Int(3)])]);
+        host.push_rows(&[SqlRow(vec![SqlValue::Int(9)])]);
+        host.push_rows(&[SqlRow(vec![SqlValue::Int(9)])]);
+        let future = firehose_plan_replay_bridge(&host, Some(12)).unwrap();
+        match future {
+            ReplayPlan::FutureCursor {
+                latest_seq,
+                error_frame,
+            } => {
+                assert_eq!(latest_seq, 9);
+                assert!(!error_frame.is_empty());
+            }
+            other => panic!("expected FutureCursor, got {other:?}"),
+        }
+
+        host.push_rows(&[SqlRow(vec![SqlValue::Int(5)])]); // oldest_seq = 5
+        host.push_rows(&[SqlRow(vec![SqlValue::Int(9)])]); // meta latest_seq
+        host.push_rows(&[SqlRow(vec![SqlValue::Int(9)])]); // MAX(seq)
+        host.push_rows(&[
+            SqlRow(vec![SqlValue::Int(9), SqlValue::Int(64)]),
+            SqlRow(vec![SqlValue::Int(8), SqlValue::Int(64)]),
+        ]);
+        let replay = firehose_plan_replay_bridge(&host, Some(1)).unwrap();
+        match replay {
+            ReplayPlan::Replay {
+                after_seq,
+                info_frame,
+                truncated,
+            } => {
+                assert_eq!(after_seq, 1);
+                assert!(!truncated);
+                assert!(info_frame.is_some());
+            }
+            other => panic!("expected Replay, got {other:?}"),
+        }
+
+        assert!(matches!(
+            firehose_plan_replay_bridge(&host, Some(-1)),
+            Err(PortError::InvalidInput(_))
+        ));
+
+        // firehose_replay_batch_bridge decodes rows into FirehoseFrame list.
+        let rev2 = Tid::from_parts(1_700_000_000_000_002, 1).unwrap();
+        host.push_rows(&[
+            SqlRow(vec![
+                SqlValue::Int(5),
+                SqlValue::Text(repo.as_str().to_owned()),
+                SqlValue::Text(rev.as_str().to_owned()),
+                SqlValue::Blob(delivered.frame_bytes.to_vec()),
+            ]),
+            SqlRow(vec![
+                SqlValue::Int(6),
+                SqlValue::Text(repo.as_str().to_owned()),
+                SqlValue::Text(rev2.as_str().to_owned()),
+                SqlValue::Blob(raw_frame.clone()),
+            ]),
+        ]);
+        let batch = firehose_replay_batch_bridge(&host, 4, 100).unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].seq, 5);
+        assert_eq!(batch[0].rev, rev);
+        assert_eq!(batch[1].seq, 6);
+        assert_eq!(batch[1].rev, rev2);
+        assert_eq!(batch[1].bytes.as_ref(), raw_frame.as_slice());
+    }
 }

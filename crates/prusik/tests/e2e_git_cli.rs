@@ -1601,3 +1601,175 @@ async fn git_lfs_range_sha256_mismatch_gzip_bomb_and_native_knot_router_smoke() 
     assert_eq!(health.status(), StatusCode::OK);
     let _ = tx.send(());
 }
+
+// 7. Single clean compacted remote pack streaming via CoreBody::GitPackStream
+//    over native Axum HTTP + real `git` CLI (protocol v2 and v0/v1).
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clean_compacted_pack_streams_via_git_pack_stream_to_real_git_cli() {
+    use prusik_git::{
+        MAX_SIDEBAND_DATA, PktLine, SidebandChannel, pack_object_key, parse_pkt_lines,
+        parse_sideband, write_delim, write_flush, write_str,
+    };
+    use prusik_ports::PackState;
+
+    let srv = E2eServer::start(ObjectFormat::Sha1).await;
+    let repo_did_str = srv.create_repo("clean-pack-e2e", false, "cp-create").await;
+    let repo_did = RepoDid::new(&repo_did_str).unwrap();
+
+    // Commit a 72 KiB deterministic incompressible binary file so compaction
+    // produces a single clean remote L1 pack larger than both the 64 KiB inline
+    // threshold and the 65_515 B sideband packet cap.
+    let work = TempDir::new().unwrap();
+    init_commit_repo(work.path(), "sha1");
+    let mut prng = 0xdead_beef_cafe_babeu64;
+    let mut big_bin = vec![0u8; 72 * 1024];
+    for b in &mut big_bin {
+        prng ^= prng << 13;
+        prng ^= prng >> 7;
+        prng ^= prng << 17;
+        *b = (prng & 0xff) as u8;
+    }
+    std::fs::write(work.path().join("big.bin"), &big_bin).unwrap();
+    git_ok(work.path(), &["add", "big.bin"]);
+    git_ok_env(
+        work.path(),
+        &["commit", "-m", "Add incompressible binary for clean pack"],
+        &[
+            ("GIT_AUTHOR_DATE", "1700000010 +0000"),
+            ("GIT_COMMITTER_DATE", "1700000010 +0000"),
+        ],
+    );
+    let tip_hex = git_ok(work.path(), &["rev-parse", "HEAD"]);
+
+    let push_tok = srv.jwt(
+        &srv.alice_signer,
+        &srv.alice,
+        &repo_did_str,
+        "org.tangled.git.receivePack",
+        "cp-push",
+    );
+    git_ok(
+        work.path(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            &srv.auth_git_url(&repo_did_str, &push_tok),
+        ],
+    );
+    git_ok(work.path(), &["push", "origin", "main"]);
+
+    // Compact via NativeKnot maintenance sweeper into a single clean remote L1
+    // pack.
+    srv.knot
+        .service
+        .meta
+        .schedule_compaction(&repo_did, 0)
+        .await
+        .unwrap();
+    assert_eq!(srv.knot.sweep_compactions().await, 1);
+
+    let active_packs: Vec<_> = srv
+        .knot
+        .service
+        .meta
+        .list_pack_headers(&repo_did)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|p| p.state == PackState::Active)
+        .collect();
+    assert_eq!(active_packs.len(), 1);
+    assert!(
+        active_packs[0].clean,
+        "compacted single L1 pack with public refs only must be marked clean"
+    );
+    assert!(
+        active_packs[0].byte_size > MAX_SIDEBAND_DATA as u64,
+        "expected remote pack larger than MAX_SIDEBAND_DATA, got {}",
+        active_packs[0].byte_size
+    );
+    let clean_pack_key = pack_object_key(&repo_did, &active_packs[0].pack_id);
+    let stored_pack = srv
+        .knot
+        .service
+        .objects
+        .get(&clean_pack_key)
+        .await
+        .unwrap()
+        .expect("compacted remote pack must exist in object store");
+
+    // 1. Real `git clone` over HTTP using protocol v2 and protocol v0/v1.
+    for (label, proto) in [("v2", "2"), ("v0", "0")] {
+        let clone_dir = TempDir::new().unwrap();
+        git_ok(
+            clone_dir.path(),
+            &[
+                "-c",
+                &format!("protocol.version={proto}"),
+                "clone",
+                &srv.anon_git_url(&repo_did_str),
+                "repo",
+            ],
+        );
+        let cloned = clone_dir.path().join("repo");
+        git_ok(&cloned, &["fsck", "--full"]);
+        assert_eq!(
+            std::fs::read(cloned.join("big.bin")).unwrap(),
+            big_bin,
+            "cloned big.bin mismatch under protocol {label}"
+        );
+        assert_eq!(
+            read_file(&cloned, "README.md"),
+            read_file(work.path(), "README.md")
+        );
+    }
+
+    // 2. Direct HTTP wire check confirms exact sideband pkt-line framing over
+    //    live Axum chunked streaming matches the stored clean packfile bytes.
+    let mut v2_body = Vec::new();
+    write_str(&mut v2_body, "command=fetch\n").unwrap();
+    write_delim(&mut v2_body);
+    write_str(&mut v2_body, "ofs-delta\n").unwrap();
+    write_str(&mut v2_body, "sideband-all\n").unwrap();
+    write_str(&mut v2_body, &format!("want {tip_hex}\n")).unwrap();
+    write_str(&mut v2_body, "done\n").unwrap();
+    write_flush(&mut v2_body);
+
+    let wire_resp = srv
+        .http
+        .post(format!("{}/{repo_did_str}/git-upload-pack", srv.base_url))
+        .header(
+            header::CONTENT_TYPE,
+            "application/x-git-upload-pack-request",
+        )
+        .header("git-protocol", "version=2")
+        .body(v2_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wire_resp.status(), StatusCode::OK);
+    let wire_bytes = wire_resp.bytes().await.unwrap();
+    let pkts: Vec<PktLine<'_>> = parse_pkt_lines(&wire_bytes, None)
+        .map(|r| r.unwrap().0)
+        .collect();
+    assert_eq!(pkts.first(), Some(&PktLine::Data(b"\x01packfile\n")));
+    assert_eq!(pkts.last(), Some(&PktLine::Flush));
+    let mut streamed_pack = Vec::new();
+    let mut data_packets = 0usize;
+    for pkt in &pkts[1..pkts.len() - 1] {
+        let PktLine::Data(payload) = pkt else {
+            panic!("expected sideband data packet, got {pkt:?}");
+        };
+        let (ch, data) = parse_sideband(payload).unwrap();
+        assert_eq!(ch, SidebandChannel::Data);
+        streamed_pack.extend_from_slice(data);
+        data_packets += 1;
+    }
+    assert!(
+        data_packets >= 2,
+        "expected multi-packet sideband stream for >64 KiB clean pack"
+    );
+    assert_eq!(streamed_pack, stored_pack.as_ref());
+}

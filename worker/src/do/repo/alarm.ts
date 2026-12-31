@@ -1,12 +1,15 @@
 import { buildKnotConfig } from "../../config.js";
 import { createHostBridge } from "../../runtime/bridge.js";
-import { runLfsGc, runRepoCompaction, runUnverifiedLfsSweep } from "../../runtime/wasm.js";
+import {
+  doRepoAlarmRpc,
+  doRepoRpc,
+  runLfsGc,
+  runRepoCompaction,
+  runUnverifiedLfsSweep,
+} from "../../runtime/wasm.js";
 import type { HostedRepoDto } from "../../types.js";
-import { nowUnixSecs } from "../util.js";
-import { markOutboxDelivered } from "./atproto-store.js";
-import { packObjectKey } from "./git-store.js";
+import { createSqlHost, nowUnixSecs, unwrapRpcEnvelope, type SqlHost } from "../sql-host.js";
 
-const MAX_OUTBOX_BACKOFF_SECS = 3600;
 const COMPACTION_BASE_BACKOFF_SECS = 30;
 const MAX_COMPACTION_BACKOFF_SECS = 3600;
 const RETIRED_PACK_RETRY_BACKOFF_SECS = 60;
@@ -19,6 +22,32 @@ export const LFS_UNVERIFIED_DUE_KEY = "lfs_unverified_due_at";
 export const LFS_UNREFERENCED_DUE_KEY = "lfs_unreferenced_due_at";
 const UNVERIFIED_LFS_INITIAL_DELAY_SECS = 3600 + 900;
 const UNREFERENCED_LFS_GRACE_SECS = 24 * 3600;
+
+interface PendingOutboxEntry {
+  rev: string;
+  frame_b64: string;
+  attempts: number;
+}
+
+interface OutboxFailureInfo {
+  attempts: number;
+  next_retry_at_secs: number;
+}
+
+interface PackAlarmMeta {
+  pack_id: string;
+  inline_bytes?: string | null;
+  state: unknown;
+}
+
+function alarmRpc<T>(
+  sqlHost: SqlHost,
+  method: string,
+  payload: unknown = {},
+  nowSecs = nowUnixSecs(),
+): T {
+  return unwrapRpcEnvelope<T>(doRepoAlarmRpc(sqlHost, method, JSON.stringify(payload), nowSecs));
+}
 
 async function scheduleLfsDue(
   storage: DurableObjectStorage,
@@ -71,6 +100,7 @@ async function updateLfsDueAfterSweep(
 
 async function scheduleCompactionRetry(
   storage: DurableObjectStorage,
+  sqlHost: SqlHost,
   now: number,
   repoDid: string,
   reason: string,
@@ -83,9 +113,15 @@ async function scheduleCompactionRetry(
   );
   const nextRetryAt = now + backoffSecs;
   await storage.put(COMPACTION_RETRY_KEY, nextAttempts);
-  storage.sql.exec(
-    "INSERT OR REPLACE INTO compaction_schedule (id, scheduled_at) VALUES (1, ?)",
-    nextRetryAt,
+  unwrapRpcEnvelope<null>(
+    doRepoRpc(
+      sqlHost,
+      "scheduleCompaction",
+      JSON.stringify({ delay_secs: backoffSecs }),
+      now,
+      now * 1000,
+      null,
+    ).envelopeJson,
   );
   console.error(
     JSON.stringify({
@@ -98,38 +134,18 @@ async function scheduleCompactionRetry(
   );
 }
 
-export async function scheduleNextAlarm(storage: DurableObjectStorage): Promise<void> {
-  const outboxMin = storage.sql
-    .exec<{ next_at: number | null }>(
-      "SELECT MIN(next_retry_at) AS next_at FROM outbox WHERE delivered = 0 AND visibility = 'public'",
-    )
-    .toArray()[0]?.next_at;
-
-  const packMin = storage.sql
-    .exec<{ next_at: number | null }>(
-      "SELECT MIN(retiring_at) AS next_at FROM git_packs WHERE state = 'retiring' AND retiring_at IS NOT NULL",
-    )
-    .toArray()[0]?.next_at;
-
-  const compactAt = storage.sql
-    .exec<{ scheduled_at: number }>(
-      "SELECT scheduled_at FROM compaction_schedule WHERE id = 1",
-    )
-    .toArray()[0]?.scheduled_at;
-
+export async function scheduleNextAlarm(
+  storage: DurableObjectStorage,
+  sqlHost: SqlHost = createSqlHost(storage),
+): Promise<void> {
+  const sqlNextAt = alarmRpc<number | null>(sqlHost, "nextAlarmAtSecs");
   const lfsDue = await storage.get<number>([LFS_UNVERIFIED_DUE_KEY, LFS_UNREFERENCED_DUE_KEY]);
   const lfsUnverifiedDueAt = lfsDue.get(LFS_UNVERIFIED_DUE_KEY);
   const lfsUnreferencedDueAt = lfsDue.get(LFS_UNREFERENCED_DUE_KEY);
 
   const candidates: number[] = [];
-  if (typeof outboxMin === "number") {
-    candidates.push(outboxMin);
-  }
-  if (typeof packMin === "number") {
-    candidates.push(packMin);
-  }
-  if (typeof compactAt === "number") {
-    candidates.push(compactAt);
+  if (typeof sqlNextAt === "number") {
+    candidates.push(sqlNextAt);
   }
   if (typeof lfsUnverifiedDueAt === "number") {
     candidates.push(lfsUnverifiedDueAt);
@@ -181,10 +197,7 @@ async function runWasmLfsSweep(
   try {
     const configJson = JSON.stringify(buildKnotConfig(env));
     const bridge = createHostBridge(env, {
-      localRepo: {
-        repoDid: meta.did,
-        rpc: localRpc,
-      },
+      localRepo: { repoDid: meta.did, rpc: localRpc },
     });
     const outcome =
       kind === "unverified"
@@ -220,41 +233,41 @@ export async function runRepoAlarm(
   env: Env,
   meta: HostedRepoDto,
   localRpc: (method: string, payloadJson: string) => Promise<string>,
+  sqlHost: SqlHost = createSqlHost(storage),
 ): Promise<void> {
   const now = nowUnixSecs();
 
   // 1. Retry undelivered PUBLIC outbox frames to FIREHOSE_DO with exponential backoff.
-  const pendingOutbox = storage.sql
-    .exec<{ rev: string; frame: ArrayBuffer; attempts: number }>(
-      "SELECT rev, frame, attempts FROM outbox WHERE delivered = 0 AND visibility = 'public' AND next_retry_at <= ? ORDER BY rev ASC LIMIT ?",
-      now,
-      OUTBOX_ALARM_BATCH,
-    )
-    .toArray();
-
+  const pendingOutbox = alarmRpc<PendingOutboxEntry[]>(
+    sqlHost,
+    "pendingOutbox",
+    { limit: OUTBOX_ALARM_BATCH },
+    now,
+  );
   if (pendingOutbox.length > 0) {
     const firehose = env.FIREHOSE_DO.getByName("global");
     for (const entry of pendingOutbox) {
       try {
-        await firehose.deliverPublicFrame(meta.did, entry.rev, new Uint8Array(entry.frame));
-        markOutboxDelivered(storage.sql, entry.rev);
-      } catch (err) {
-        const nextAttempts = entry.attempts + 1;
-        const backoffSecs = Math.min(MAX_OUTBOX_BACKOFF_SECS, 1 << Math.min(nextAttempts, 12));
-        const nextRetryAt = now + backoffSecs;
-        storage.sql.exec(
-          "UPDATE outbox SET attempts = ?, next_retry_at = ? WHERE rev = ?",
-          nextAttempts,
-          nextRetryAt,
+        await firehose.deliverPublicFrame(
+          meta.did,
           entry.rev,
+          Uint8Array.fromBase64(entry.frame_b64),
+        );
+        alarmRpc<null>(sqlHost, "markOutboxDelivered", { rev: entry.rev }, now);
+      } catch (err) {
+        const failure = alarmRpc<OutboxFailureInfo | null>(
+          sqlHost,
+          "recordOutboxFailure",
+          { rev: entry.rev },
+          now,
         );
         console.error(
           JSON.stringify({
             event: "repo_do_outbox_retry_failed",
             repo: meta.did,
             rev: entry.rev,
-            attempts: nextAttempts,
-            next_retry_at: nextRetryAt,
+            attempts: failure?.attempts ?? entry.attempts + 1,
+            next_retry_at: failure?.next_retry_at_secs ?? now,
             error: err instanceof Error ? err.message : String(err),
           }),
         );
@@ -263,30 +276,19 @@ export async function runRepoAlarm(
   }
 
   // 2. Run due LSM packfile compaction via WASM (or offload.ts when configured).
-  //    Only clear `compaction_schedule` after compaction succeeds (or when no
-  //    active packs exist); on failure or missing signing key, reschedule with
-  //    exponential backoff instead of dropping compaction.
-  const dueCompaction = storage.sql
-    .exec<{ scheduled_at: number }>(
-      "SELECT scheduled_at FROM compaction_schedule WHERE id = 1 AND scheduled_at <= ?",
-      now,
-    )
-    .toArray()[0];
-
-  if (dueCompaction) {
-    const activePackCount =
-      storage.sql
-        .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM git_packs WHERE state = 'active'")
-        .toArray()[0]?.cnt ?? 0;
-
-    if (activePackCount === 0) {
-      storage.sql.exec("DELETE FROM compaction_schedule WHERE scheduled_at <= ?", now);
+  if (alarmRpc<boolean>(sqlHost, "takeDueCompaction", {}, now)) {
+    const packs = unwrapRpcEnvelope<PackAlarmMeta[]>(
+      doRepoRpc(sqlHost, "listPackHeaders", "{}", now, now * 1000, null).envelopeJson,
+    );
+    const hasActivePacks = packs.some((p) => p.state === "Active");
+    if (!hasActivePacks) {
       await storage.delete(COMPACTION_RETRY_KEY);
     } else {
       const signingKeyHex = env.PRUSIK_SIGNING_KEY_HEX?.trim();
       if (!signingKeyHex) {
         await scheduleCompactionRetry(
           storage,
+          sqlHost,
           now,
           meta.did,
           "PRUSIK_SIGNING_KEY_HEX secret is not configured",
@@ -295,13 +297,9 @@ export async function runRepoAlarm(
         try {
           const configJson = JSON.stringify(buildKnotConfig(env));
           const bridge = createHostBridge(env, {
-            localRepo: {
-              repoDid: meta.did,
-              rpc: localRpc,
-            },
+            localRepo: { repoDid: meta.did, rpc: localRpc },
           });
           const summary = await runRepoCompaction(meta.did, configJson, signingKeyHex, bridge);
-          storage.sql.exec("DELETE FROM compaction_schedule WHERE scheduled_at <= ?", now);
           await storage.delete(COMPACTION_RETRY_KEY);
           console.log(
             JSON.stringify({
@@ -318,6 +316,7 @@ export async function runRepoAlarm(
         } catch (err) {
           await scheduleCompactionRetry(
             storage,
+            sqlHost,
             now,
             meta.did,
             err instanceof Error ? err.message : String(err),
@@ -328,45 +327,29 @@ export async function runRepoAlarm(
   }
 
   // 3. Delete retired packs past `retiring_at <= now` from R2 and SQLite.
-  const retiredPacks = storage.sql
-    .exec<{ pack_id: string; inline_bytes: ArrayBuffer | null }>(
-      "SELECT pack_id, inline_bytes FROM git_packs WHERE state = 'retiring' AND retiring_at IS NOT NULL AND retiring_at <= ? ORDER BY retiring_at ASC, pack_id ASC LIMIT ?",
-      now,
-      RETIRED_PACK_ALARM_BATCH,
-    )
-    .toArray();
-
+  const retiredPacks = alarmRpc<PackAlarmMeta[]>(
+    sqlHost,
+    "expiredRetiringPacks",
+    { limit: RETIRED_PACK_ALARM_BATCH },
+    now,
+  );
   if (retiredPacks.length > 0) {
-    const packIdsJson = JSON.stringify(retiredPacks.map((p) => p.pack_id));
+    const packIds = retiredPacks.map((p) => p.pack_id);
     const remoteKeys = retiredPacks
-      .filter((p) => p.inline_bytes === null)
-      .map((p) => packObjectKey(meta.did, p.pack_id));
-
+      .filter((p) => p.inline_bytes === undefined || p.inline_bytes === null)
+      .map((p) => `packs/${meta.did}/${p.pack_id}.pack`);
     try {
       if (remoteKeys.length > 0) {
         await env.OBJECTS.delete(remoteKeys);
       }
-      storage.transactionSync(() => {
-        const deletedIds = storage.sql
-          .exec<{ pack_id: string }>(
-            "DELETE FROM git_packs WHERE pack_id IN (SELECT value FROM json_each(?)) AND state = 'retiring' RETURNING pack_id",
-            packIdsJson,
-          )
-          .toArray()
-          .map((r) => r.pack_id);
-        if (deletedIds.length > 0) {
-          storage.sql.exec(
-            "DELETE FROM git_objects WHERE pack_id IN (SELECT value FROM json_each(?))",
-            JSON.stringify(deletedIds),
-          );
-        }
-      });
+      alarmRpc<number>(sqlHost, "deleteRetiredPacks", { pack_ids: packIds }, now);
     } catch (err) {
       const retryAt = now + RETIRED_PACK_RETRY_BACKOFF_SECS;
-      storage.sql.exec(
-        "UPDATE git_packs SET retiring_at = ? WHERE pack_id IN (SELECT value FROM json_each(?)) AND state = 'retiring'",
-        retryAt,
-        packIdsJson,
+      alarmRpc<number>(
+        sqlHost,
+        "deferRetiringPacks",
+        { pack_ids: packIds, next_retiring_at_secs: retryAt },
+        now,
       );
       console.error(
         JSON.stringify({
@@ -380,8 +363,7 @@ export async function runRepoAlarm(
     }
   }
 
-  // 3b. Sweep abandoned unverified R2 LFS blobs via WASM when due (runs
-  //     independently from compaction on its own due timestamp).
+  // 3b. Sweep abandoned unverified R2 LFS blobs when due.
   const lfsUnverifiedDueAt = await storage.get<number>(LFS_UNVERIFIED_DUE_KEY);
   if (lfsUnverifiedDueAt !== undefined && lfsUnverifiedDueAt <= now) {
     await runWasmLfsSweep(
@@ -395,8 +377,7 @@ export async function runRepoAlarm(
     );
   }
 
-  // 3c. Garbage-collect verified unreferenced LFS objects via WASM when due
-  //     (including on LFS-only repos with 0 Git packs or no compaction schedule).
+  // 3c. Garbage-collect verified unreferenced LFS objects when due.
   const lfsUnreferencedDueAt = await storage.get<number>(LFS_UNREFERENCED_DUE_KEY);
   if (lfsUnreferencedDueAt !== undefined && lfsUnreferencedDueAt <= now) {
     await runWasmLfsSweep(
@@ -410,7 +391,6 @@ export async function runRepoAlarm(
     );
   }
 
-  // 4. Reschedule next alarm if pending outbox retries, future pack retirements,
-  //    compactions, or LFS sweeps remain (and guarantee getAlarm() === null when idle).
-  await scheduleNextAlarm(storage);
+  // 4. Reschedule next alarm if pending work remains (or leave getAlarm() === null when idle).
+  await scheduleNextAlarm(storage, sqlHost);
 }

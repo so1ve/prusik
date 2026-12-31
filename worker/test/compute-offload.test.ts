@@ -5,17 +5,9 @@ import {
   DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES,
   buildKnotConfig,
 } from "../src/config.js";
-import {
-  R2ChunkedWriter,
-  type CommitGraphPageDto,
-  type CommitRowDto,
-  type PackLocationDto,
-  type PackMetaDto,
-  type R2ChunkedWriterBucket,
-  type RefSnapshotDto,
-} from "../src/do/repo/git-store.js";
-import { commitPush } from "../src/do/repo/index.js";
+import { commitPushWithBucket } from "../src/do/repo/index.js";
 import { PortBridgeError } from "../src/lib/errors.js";
+import { R2ChunkedWriter, type R2ChunkedWriterBucket } from "../src/lib/r2-chunked-writer.js";
 import { createHostBridge } from "../src/runtime/bridge.js";
 import {
   computePoolShardName,
@@ -30,20 +22,31 @@ import {
   TEST_BASE,
   buildReceivePackBody,
   buildSimpleCommitPack,
+  buildV1UploadPackBody,
   buildV2FetchBody,
   concatBytes,
   createRepo,
   createRepoAndPush,
   createTestAccount,
+  extractPackFromV2Fetch,
   fetchWithEnv,
   firehoseLatestSeq,
+  incompressibleBytes,
   installMockPlc,
   nullOidHex,
   parseEnvelope,
+  parseSidebandPackResponse,
   pktLine,
+  pushSimpleCommit,
+  readPackHeader,
   requestBodyToText,
   rpcCommitPush,
   type BuiltGitObject,
+  type CommitGraphPageDto,
+  type CommitRowDto,
+  type PackLocationDto,
+  type PackMetaDto,
+  type RefSnapshotDto,
   type TestAccount,
 } from "./helpers.js";
 
@@ -908,6 +911,7 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     expect(capturedSnapshotInReceivePack).not.toBeNull();
     expect(capturedSnapshotInReceivePack!.object_format).toBe("sha256");
     expect(capturedSnapshotInReceivePack!.refs["refs/heads/main"]).toBe(seeded.baseCommit.oidHex);
+    expect(capturedSnapshotInReceivePack!.commits).toEqual([]);
     expect(await env.OBJECTS.head(capturedSnapshotKey!)).toBeNull();
 
     const stub = env.REPO_DO.getByName(seeded.repoDid);
@@ -2052,38 +2056,40 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
         }) as R2Bucket["get"],
       };
 
-      let caughtCode: string | null = null;
-      try {
-        await commitPush(state.storage, racingBucket, {
-          ref_updates: [
-            {
-              name: "refs/heads/main",
-              transition: {
-                kind: "advance",
-                old: seeded.baseCommit.oidHex,
-                new: "22".repeat(32),
+      const raceEnvelope = parseEnvelope(
+        await commitPushWithBucket(
+          state.storage,
+          racingBucket,
+          JSON.stringify({
+            ref_updates: [
+              {
+                name: "refs/heads/main",
+                transition: {
+                  kind: "advance",
+                  old: seeded.baseCommit.oidHex,
+                  new: "22".repeat(32),
+                },
               },
+            ],
+            new_default_branch: null,
+            pack: {
+              meta: {
+                pack_id: racePackId,
+                level: 0,
+                byte_size: 4096,
+                object_count: 2_101,
+                state: "Active",
+                created_at_secs: 1_700_006_100,
+              },
+              index: { kind: "staged", index_key: raceIndexKey },
             },
-          ],
-          new_default_branch: null,
-          pack: {
-            meta: {
-              pack_id: racePackId,
-              level: 0,
-              byte_size: 4096,
-              object_count: 2_101,
-              state: "Active",
-              created_at_secs: 1_700_006_100,
-            },
-            index: { kind: "staged", index_key: raceIndexKey },
-          },
-          record_writes: [],
-          at_commit: null,
-          outbox: null,
-        });
-      } catch (err) {
-        caughtCode = err instanceof PortBridgeError ? err.code : String(err);
-      }
+            record_writes: [],
+            at_commit: null,
+            outbox: null,
+          }),
+        ),
+      );
+      const caughtCode = "err" in raceEnvelope ? raceEnvelope.err.code : null;
 
       const remainingObjects =
         state.storage.sql
@@ -2766,5 +2772,368 @@ describe("Stateless Compute Offload and Streaming Receive-Pack", () => {
     await failCompleteWriter.write("b".repeat(20));
     await expect(failCompleteWriter.finish()).rejects.toThrow("injected complete failure");
     expect(failCompleteMock.getAbortCount()).toBe(1);
+  });
+
+  it("stageGitSnapshot respects include_commits=false/true, defaults omitted to true, and rejects non-boolean values", async () => {
+    const alice = await createTestAccount("did:plc:m3snapcommits00000000001", "snap-commits.test");
+    installMockPlc([alice]);
+    const seeded = await seedRepoWithBasePack(alice, "snap-commits-repo");
+    const stub = env.REPO_DO.getByName(seeded.repoDid);
+
+    const noCommitsKey = `staging/snapshots/${seeded.repoDid}/no-commits.ndjson.gz`;
+    expect(
+      parseEnvelope(
+        await stub.rpc(
+          "stageGitSnapshot",
+          JSON.stringify({ snapshot_key: noCommitsKey, include_commits: false }),
+        ),
+      ),
+    ).toEqual({ ok: null });
+    const noCommitsObj = await env.OBJECTS.get(noCommitsKey);
+    expect(noCommitsObj).not.toBeNull();
+    const { snapshot: noCommitsSnap, rawLines: noCommitsLines } = await decodeStagedSnapshotGz(
+      noCommitsObj!,
+    );
+    expect(noCommitsLines[0]![0]).toBe("h");
+    expect(noCommitsLines.some((r) => r[0] === "o" && r[1] === seeded.baseBlob.oidHex)).toBe(true);
+    expect(noCommitsLines.filter((r) => r[0] === "c")).toHaveLength(0);
+    expect(noCommitsSnap.object_format).toBe("sha256");
+    expect(noCommitsSnap.packs.length).toBeGreaterThanOrEqual(1);
+    expect(noCommitsSnap.objects.some((o) => o.oid === seeded.baseBlob.oidHex)).toBe(true);
+    expect(noCommitsSnap.commits).toEqual([]);
+    await env.OBJECTS.delete(noCommitsKey);
+
+    const withCommitsKey = `staging/snapshots/${seeded.repoDid}/with-commits.ndjson.gz`;
+    expect(
+      parseEnvelope(
+        await stub.rpc(
+          "stageGitSnapshot",
+          JSON.stringify({ snapshot_key: withCommitsKey, include_commits: true }),
+        ),
+      ),
+    ).toEqual({ ok: null });
+    const withCommitsObj = await env.OBJECTS.get(withCommitsKey);
+    expect(withCommitsObj).not.toBeNull();
+    const { snapshot: withCommitsSnap, rawLines: withCommitsLines } = await decodeStagedSnapshotGz(
+      withCommitsObj!,
+    );
+    expect(withCommitsLines.filter((r) => r[0] === "c")).toHaveLength(1);
+    expect(withCommitsSnap.commits.map((c) => c.oid)).toEqual([seeded.baseCommit.oidHex]);
+    expect(withCommitsSnap.objects.length).toBe(noCommitsSnap.objects.length);
+    await env.OBJECTS.delete(withCommitsKey);
+
+    for (const invalidValue of ["false", 0, null, {}]) {
+      const badRes = parseEnvelope(
+        await stub.rpc(
+          "stageGitSnapshot",
+          JSON.stringify({ snapshot_key: noCommitsKey, include_commits: invalidValue }),
+        ),
+      );
+      expect(badRes, `include_commits=${JSON.stringify(invalidValue)}`).toMatchObject({
+        err: { code: "invalid_input" },
+      });
+    }
+  });
+
+  it("streams clean single-pack clones directly from R2 (v2 plain/sideband-all + v1 64k/995B) with 0 compute fetches or snapshots, and falls back on incremental have or dirty push", async () => {
+    const enc = new TextEncoder();
+    const alice = await createTestAccount("did:plc:m3passthrough00000000001", "passthrough.test");
+    installMockPlc([alice]);
+
+    // Push a >64 KiB incompressible blob so inline compaction writes a clean L1 pack to R2
+    // exceeding both 65,515 B (64k sideband) and 995 B (standard sideband) chunk limits.
+    const initial = await createRepoAndPush(alice, {
+      name: "passthrough-repo",
+      files: {
+        "README.md": "# Zero-compute passthrough\n",
+        "payload.bin": incompressibleBytes(70 * 1024, 0x9001),
+      },
+      timestampSecs: 1_700_010_000,
+      message: "initial large commit",
+      env,
+    });
+    const repoDid = initial.repoDid;
+    const stub = env.REPO_DO.getByName(repoDid);
+
+    const compactSummary = await runRepoCompaction(
+      repoDid,
+      JSON.stringify(buildKnotConfig(env)),
+      env.PRUSIK_SIGNING_KEY_HEX!,
+      createHostBridge(env),
+    );
+    expect(compactSummary.new_pack_id).toBeTruthy();
+    expect(compactSummary.bytes_written).toBeGreaterThan(65_515);
+
+    const headersAfterCompact = parseEnvelope<PackMetaDto[]>(
+      await stub.rpc("listPackHeaders", "{}"),
+    );
+    expect("ok" in headersAfterCompact).toBe(true);
+    const activeCleanPacks =
+      "ok" in headersAfterCompact
+        ? headersAfterCompact.ok.filter((p) => p.state === "Active")
+        : [];
+    expect(activeCleanPacks).toHaveLength(1);
+    expect(activeCleanPacks[0]!.pack_id).toBe(compactSummary.new_pack_id);
+    expect(activeCleanPacks[0]!.clean).toBe(true);
+
+    const cleanPackKey = `packs/${repoDid}/${compactSummary.new_pack_id!}.pack`;
+    const cleanPackObj = await env.OBJECTS.get(cleanPackKey);
+    expect(cleanPackObj).not.toBeNull();
+    const rawCleanPack = new Uint8Array(await cleanPackObj!.arrayBuffer());
+    expect(rawCleanPack.byteLength).toBeGreaterThan(65_515);
+    expect(readPackHeader(rawCleanPack)).toEqual({ magic: "PACK", version: 2, count: 4 });
+
+    const uploadPackComputeCalls: { snapshotKey: string; body: Uint8Array }[] = [];
+    const fakeOffloadReply = concatBytes(
+      pktLine("packfile\n"),
+      pktLine(new Uint8Array([1, 0x50, 0x41, 0x43, 0x4b])),
+      PKT_FLUSH,
+    );
+
+    vi.restoreAllMocks();
+    installMockPlc([alice], {
+      interceptors: [
+        async (url, init) => {
+          if (url.origin !== "https://compute.example.test") {
+            return null;
+          }
+          if (url.pathname === "/_internal/compute/upload-pack") {
+            const reqHeaders = new Headers(init?.headers);
+            const snapKey = reqHeaders.get("X-Prusik-Snapshot-Key")!;
+            expect(await env.OBJECTS.head(snapKey)).not.toBeNull();
+            const rawBody =
+              init?.body instanceof Uint8Array
+                ? init.body
+                : new Uint8Array(await new Response(init?.body).arrayBuffer());
+            uploadPackComputeCalls.push({ snapshotKey: snapKey, body: rawBody });
+            return new Response(fakeOffloadReply, {
+              status: 200,
+              headers: {
+                "Content-Type": "application/x-git-upload-pack-result",
+                "Cache-Control": "no-store",
+              },
+            });
+          }
+          return null;
+        },
+      ],
+    });
+
+    // Spy on RepoDO.rpc("stageGitSnapshot") to prove 0 snapshots are ever staged on passthrough.
+    let stageSnapshotRpcCount = 0;
+    const baseOffloadEnv = makeOffloadEnv();
+    const trackedOffloadEnv: Env = {
+      ...baseOffloadEnv,
+      REPO_DO: {
+        getByName(name: string) {
+          const inner = baseOffloadEnv.REPO_DO.getByName(name);
+          return new Proxy(inner, {
+            get(target, prop, receiver) {
+              if (prop === "rpc") {
+                return (method: string, payloadJson: string) => {
+                  if (method === "stageGitSnapshot") {
+                    stageSnapshotRpcCount++;
+                  }
+                  return target.rpc(method, payloadJson);
+                };
+              }
+              const value = Reflect.get(target, prop, receiver);
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          });
+        },
+      } as unknown as Env["REPO_DO"],
+    };
+
+    const passthroughCases: {
+      label: string;
+      headers: Record<string, string>;
+      body: Uint8Array;
+      prefix: Uint8Array;
+      maxChunk: number;
+      minChunks: number;
+    }[] = [
+      {
+        label: "v2 sideband_all=false",
+        headers: {
+          "Git-Protocol": "version=2",
+          "Content-Type": "application/x-git-upload-pack-request",
+        },
+        body: buildV2FetchBody({
+          wants: [initial.commit.oidHex],
+          ofsDelta: true,
+          sidebandAll: false,
+        }),
+        prefix: enc.encode("000dpackfile\n"),
+        maxChunk: 65_515,
+        minChunks: 2,
+      },
+      {
+        label: "v2 sideband_all=true",
+        headers: {
+          "Git-Protocol": "version=2",
+          "Content-Type": "application/x-git-upload-pack-request",
+        },
+        body: buildV2FetchBody({
+          wants: [initial.commit.oidHex],
+          ofsDelta: true,
+          sidebandAll: true,
+        }),
+        prefix: enc.encode("000e\x01packfile\n"),
+        maxChunk: 65_515,
+        minChunks: 2,
+      },
+      {
+        label: "v1 side-band-64k",
+        headers: { "Content-Type": "application/x-git-upload-pack-request" },
+        body: buildV1UploadPackBody({
+          wants: [initial.commit.oidHex],
+          caps: "ofs-delta side-band-64k",
+        }),
+        prefix: enc.encode("0008NAK\n"),
+        maxChunk: 65_515,
+        minChunks: 2,
+      },
+      {
+        label: "v1 standard side-band (995 B)",
+        headers: { "Content-Type": "application/x-git-upload-pack-request" },
+        body: buildV1UploadPackBody({
+          wants: [initial.commit.oidHex],
+          caps: "ofs-delta side-band",
+        }),
+        prefix: enc.encode("0008NAK\n"),
+        maxChunk: 995,
+        minChunks: Math.ceil(rawCleanPack.byteLength / 995),
+      },
+    ];
+
+    for (const tc of passthroughCases) {
+      const resp = await fetchWithEnv(
+        new Request(`${TEST_BASE}/${repoDid}/git-upload-pack`, {
+          method: "POST",
+          headers: tc.headers,
+          body: tc.body,
+        }),
+        trackedOffloadEnv,
+      );
+      expect(resp.status, tc.label).toBe(200);
+      expect(resp.headers.get("Content-Type"), tc.label).toBe(
+        "application/x-git-upload-pack-result",
+      );
+      expect(resp.headers.get("Cache-Control"), tc.label).toBe("no-store");
+      const wire = new Uint8Array(await resp.arrayBuffer());
+      const parsed = parseSidebandPackResponse(wire, tc.prefix, tc.maxChunk);
+      expect(parsed.chunkSizes.length, tc.label).toBeGreaterThanOrEqual(tc.minChunks);
+      expect(parsed.packBytes, tc.label).toEqual(rawCleanPack);
+    }
+
+    // Zero compute offload fetches and zero staged snapshots across all 4 passthrough clones!
+    expect(uploadPackComputeCalls).toHaveLength(0);
+    expect(stageSnapshotRpcCount).toBe(0);
+    const listedSnaps = await env.OBJECTS.list({ prefix: `staging/snapshots/${repoDid}/` });
+    expect(listedSnaps.objects).toHaveLength(0);
+
+    // Fallback 1: incremental `have` on the clean single-pack repo bypasses passthrough
+    const haveBody = buildV2FetchBody({
+      wants: [initial.commit.oidHex],
+      haves: [initial.commit.oidHex],
+      ofsDelta: true,
+    });
+    const haveOffloadResp = await fetchWithEnv(
+      new Request(`${TEST_BASE}/${repoDid}/git-upload-pack`, {
+        method: "POST",
+        headers: {
+          "Git-Protocol": "version=2",
+          "Content-Type": "application/x-git-upload-pack-request",
+        },
+        body: haveBody,
+      }),
+      trackedOffloadEnv,
+    );
+    expect(haveOffloadResp.status).toBe(200);
+    expect(new Uint8Array(await haveOffloadResp.arrayBuffer())).toEqual(fakeOffloadReply);
+    expect(uploadPackComputeCalls).toHaveLength(1);
+    expect(stageSnapshotRpcCount).toBe(1);
+    expect(await env.OBJECTS.head(uploadPackComputeCalls[0]!.snapshotKey)).toBeNull();
+
+    // Local build fallback (without compute offload) also serves incremental `have` cleanly
+    const haveLocalResp = await fetchWithEnv(
+      new Request(`${TEST_BASE}/${repoDid}/git-upload-pack`, {
+        method: "POST",
+        headers: {
+          "Git-Protocol": "version=2",
+          "Content-Type": "application/x-git-upload-pack-request",
+        },
+        body: haveBody,
+      }),
+      env,
+    );
+    expect(haveLocalResp.status).toBe(200);
+    const haveLocalPack = readPackHeader(
+      extractPackFromV2Fetch(new Uint8Array(await haveLocalResp.arrayBuffer())),
+    );
+    expect(haveLocalPack).toEqual({ magic: "PACK", version: 2, count: 0 });
+
+    // Fallback 2: a second push marks packs dirty (`clean = false`), disabling passthrough
+    const second = await pushSimpleCommit(alice, repoDid, {
+      files: { "README.md": "# Updated after compaction\n" },
+      reusedTreeEntries: [
+        { mode: "100644", name: "payload.bin", oidBytes: initial.blobs["payload.bin"]!.oidBytes },
+      ],
+      oldOid: initial.commit.oidHex,
+      parentsHex: [initial.commit.oidHex],
+      timestampSecs: 1_700_010_100,
+      message: "second push marks pack dirty",
+      env,
+    });
+
+    const headersAfterDirty = parseEnvelope<PackMetaDto[]>(
+      await stub.rpc("listPackHeaders", "{}"),
+    );
+    expect("ok" in headersAfterDirty).toBe(true);
+    if ("ok" in headersAfterDirty) {
+      const activeDirty = headersAfterDirty.ok.filter((p) => p.state === "Active");
+      expect(activeDirty).toHaveLength(2);
+      expect(activeDirty.every((p) => p.clean === false)).toBe(true);
+    }
+
+    const dirtyCloneBody = buildV2FetchBody({
+      wants: [second.commit.oidHex],
+      ofsDelta: true,
+    });
+    const dirtyOffloadResp = await fetchWithEnv(
+      new Request(`${TEST_BASE}/${repoDid}/git-upload-pack`, {
+        method: "POST",
+        headers: {
+          "Git-Protocol": "version=2",
+          "Content-Type": "application/x-git-upload-pack-request",
+        },
+        body: dirtyCloneBody,
+      }),
+      trackedOffloadEnv,
+    );
+    expect(dirtyOffloadResp.status).toBe(200);
+    expect(new Uint8Array(await dirtyOffloadResp.arrayBuffer())).toEqual(fakeOffloadReply);
+    expect(uploadPackComputeCalls).toHaveLength(2);
+    expect(stageSnapshotRpcCount).toBe(2);
+    expect(await env.OBJECTS.head(uploadPackComputeCalls[1]!.snapshotKey)).toBeNull();
+
+    // Local build without compute offload also builds the full 2-commit pack cleanly
+    const dirtyLocalResp = await fetchWithEnv(
+      new Request(`${TEST_BASE}/${repoDid}/git-upload-pack`, {
+        method: "POST",
+        headers: {
+          "Git-Protocol": "version=2",
+          "Content-Type": "application/x-git-upload-pack-request",
+        },
+        body: dirtyCloneBody,
+      }),
+      env,
+    );
+    expect(dirtyLocalResp.status).toBe(200);
+    const dirtyLocalPack = readPackHeader(
+      extractPackFromV2Fetch(new Uint8Array(await dirtyLocalResp.arrayBuffer())),
+    );
+    expect(dirtyLocalPack).toEqual({ magic: "PACK", version: 2, count: 7 });
   });
 });

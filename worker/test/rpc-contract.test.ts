@@ -1,6 +1,8 @@
 import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import registryInitSql from "../../sql/registry/0001_init.sql?raw";
+import repoInitSql from "../../sql/repo/0001_init.sql?raw";
 import {
   DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES,
   buildKnotConfig,
@@ -10,29 +12,20 @@ import {
   resolveMaxBodyBytes,
 } from "../src/config.js";
 import { ComputeContainer, buildContainerEnv } from "../src/do/compute-container.js";
-import { REGISTRY_MIGRATIONS } from "../src/do/registry.js";
-import type {
-  BlobListPageDto,
-  PrivateOpsPageDto,
-  RecordCidEntryDto,
-  StoredRecordDto,
-} from "../src/do/repo/atproto-store.js";
-import type { CommitGraphPageDto, PackLocationDto, PackMetaDto } from "../src/do/repo/git-store.js";
-import { REPO_MIGRATIONS } from "../src/do/repo/index.js";
-import type { StoredLfsObjectDto } from "../src/do/repo/lfs.js";
-import { applyMigrationsInTransaction } from "../src/do/util.js";
+import { createSqlHost } from "../src/do/sql-host.js";
 import {
   MAX_DEFAULT_BODY_BYTES,
   MAX_LARGE_BODY_BYTES,
   classifyRequestBodyRoute,
 } from "../src/index.js";
+import type { RpcEnvelope } from "../src/lib/errors.js";
 import {
   DEFAULT_MAX_RESPONSE_BYTES,
   MAX_WORKER_RESPONSE_BYTES,
   resolveMaxResponseBytes,
 } from "../src/lib/ssrf.js";
 import { createHostBridge } from "../src/runtime/bridge.js";
-import type { RpcEnvelope } from "../src/lib/errors.js";
+import { doMigrateRegistry, doMigrateRepo } from "../src/runtime/wasm.js";
 import {
   TEST_BASE,
   createRepo,
@@ -42,6 +35,17 @@ import {
   parseEnvelope,
   rpcCommitPush,
   sampleHostedRepo,
+  testBlobCid,
+  testRecordCid,
+  testTid,
+  type BlobListPageDto,
+  type CommitGraphPageDto,
+  type PackLocationDto,
+  type PackMetaDto,
+  type PrivateOpsPageDto,
+  type RecordCidEntryDto,
+  type StoredLfsObjectDto,
+  type StoredRecordDto,
 } from "./helpers.js";
 
 const TEXT_ENCODER = new TextEncoder();
@@ -71,10 +75,25 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
       { ok: null },
     );
 
+    const cid1 = testRecordCid(1);
+    const cid2 = testRecordCid(2);
+    const cid3 = testRecordCid(3);
+    const cidCollab = testRecordCid(4);
+    const cidN0 = testRecordCid(10);
+    const cidN7 = testRecordCid(11);
+    const cidN42 = testRecordCid(12);
+    const cidNMax = testRecordCid(13);
+    const rev1 = testTid(1);
+    const rev2 = testTid(2);
+    const rev3 = testTid(3);
+    const blobCid1 = testBlobCid(1);
+    const blobCid2 = testBlobCid(2);
+    const blobCid3 = testBlobCid(3);
+
     const dummyCommit = {
       head: {
         cid: "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
-        rev: "3lubrptx57d01",
+        rev: rev1,
         data_cid: "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
       },
       commit_bytes_b64: new Uint8Array([0xa0]).toBase64(),
@@ -89,14 +108,14 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
               collection: "org.tangled.track.ticket",
               rkey: "r001",
               swap: { kind: "must_not_exist" },
-              write: { kind: "put", cid: "cid-1", body_b64: TEXT_ENCODER.encode("one").toBase64() },
+              write: { kind: "put", cid: cid1, body_b64: TEXT_ENCODER.encode("one").toBase64() },
               social: { author: "did:plc:a", parent: null, erased: false },
             },
             {
               collection: "org.tangled.track.ticket",
               rkey: "r002",
               swap: { kind: "any" },
-              write: { kind: "put", cid: "cid-2", body_b64: TEXT_ENCODER.encode("two").toBase64() },
+              write: { kind: "put", cid: cid2, body_b64: TEXT_ENCODER.encode("two").toBase64() },
               social: { author: "did:plc:a", parent: null, erased: false },
             },
             {
@@ -105,7 +124,7 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
               swap: { kind: "any" },
               write: {
                 kind: "put",
-                cid: "cid-3",
+                cid: cid3,
                 body_b64: TEXT_ENCODER.encode("three").toBase64(),
               },
               social: { author: "did:plc:b", parent: "r001", erased: false },
@@ -114,14 +133,18 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
               collection: "org.tangled.graph.collaborator",
               rkey: "did:plc:collab0000000000000001",
               swap: { kind: "must_not_exist" },
-              write: { kind: "put", cid: "cid-c", body_b64: TEXT_ENCODER.encode("c").toBase64() },
+              write: {
+                kind: "put",
+                cid: cidCollab,
+                body_b64: TEXT_ENCODER.encode("c").toBase64(),
+              },
               social: null,
             },
           ],
           at_commit: dummyCommit,
           outbox: {
             repo_did: repoDid,
-            rev: "3lubrptx57d01",
+            rev: rev1,
             visibility: "public",
             frame_b64: new Uint8Array([1, 2, 3]).toBase64(),
             delivered: false,
@@ -143,11 +166,11 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
         {
           collection: "org.tangled.graph.collaborator",
           rkey: "did:plc:collab0000000000000001",
-          cid: "cid-c",
+          cid: cidCollab,
         },
-        { collection: "org.tangled.track.ticket", rkey: "r001", cid: "cid-1" },
-        { collection: "org.tangled.track.ticket", rkey: "r002", cid: "cid-2" },
-        { collection: "org.tangled.track.ticket", rkey: "r003", cid: "cid-3" },
+        { collection: "org.tangled.track.ticket", rkey: "r001", cid: cid1 },
+        { collection: "org.tangled.track.ticket", rkey: "r002", cid: cid2 },
+        { collection: "org.tangled.track.ticket", rkey: "r003", cid: cid3 },
       ],
     });
     if ("ok" in recordCids) {
@@ -215,28 +238,32 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
                 collection: "org.tangled.track.ticket",
                 rkey: "0",
                 swap: { kind: "any" },
-                write: { kind: "put", cid: "cid-n0", body_b64: TEXT_ENCODER.encode("0").toBase64() },
+                write: { kind: "put", cid: cidN0, body_b64: TEXT_ENCODER.encode("0").toBase64() },
                 social: { author: "did:plc:a", parent: null, erased: false },
               },
               {
                 collection: "org.tangled.track.ticket",
                 rkey: "7",
                 swap: { kind: "any" },
-                write: { kind: "put", cid: "cid-n7", body_b64: TEXT_ENCODER.encode("7").toBase64() },
+                write: { kind: "put", cid: cidN7, body_b64: TEXT_ENCODER.encode("7").toBase64() },
                 social: { author: "did:plc:a", parent: null, erased: false },
               },
               {
                 collection: "org.tangled.track.ticket",
                 rkey: "42",
                 swap: { kind: "any" },
-                write: { kind: "put", cid: "cid-n42", body_b64: TEXT_ENCODER.encode("42").toBase64() },
+                write: { kind: "put", cid: cidN42, body_b64: TEXT_ENCODER.encode("42").toBase64() },
                 social: { author: "did:plc:a", parent: null, erased: true },
               },
               {
                 collection: "org.tangled.track.ticket",
                 rkey: "4294967296",
                 swap: { kind: "any" },
-                write: { kind: "put", cid: "cid-nmax", body_b64: TEXT_ENCODER.encode("ovf").toBase64() },
+                write: {
+                  kind: "put",
+                  cid: cidNMax,
+                  body_b64: TEXT_ENCODER.encode("ovf").toBase64(),
+                },
                 social: { author: "did:plc:a", parent: null, erased: false },
               },
             ],
@@ -257,9 +284,9 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
 
     // registerBlob + listBlobs (since + cursor + limit)
     for (const [cid, rev] of [
-      ["bafkreia001", "3lubrptx57d01"],
-      ["bafkreia002", "3lubrptx57d02"],
-      ["bafkreia003", "3lubrptx57d03"],
+      [blobCid1, rev1],
+      [blobCid2, rev2],
+      [blobCid3, rev3],
     ] as const) {
       expect(
         parseEnvelope(
@@ -281,24 +308,24 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
       parseEnvelope<BlobListPageDto>(
         await stub.rpc(
           "listBlobs",
-          JSON.stringify({ since: "3lubrptx57d01", cursor: null, limit: 1 }),
+          JSON.stringify({ since: rev1, cursor: null, limit: 1 }),
         ),
       ),
-    ).toEqual({ ok: { cids: ["bafkreia002"], next_cursor: "bafkreia002" } });
+    ).toEqual({ ok: { cids: [blobCid2], next_cursor: blobCid2 } });
 
     expect(
       parseEnvelope<BlobListPageDto>(
         await stub.rpc(
           "listBlobs",
-          JSON.stringify({ since: "3lubrptx57d01", cursor: "bafkreia002", limit: 5 }),
+          JSON.stringify({ since: rev1, cursor: blobCid2, limit: 5 }),
         ),
       ),
-    ).toEqual({ ok: { cids: ["bafkreia003"], next_cursor: null } });
+    ).toEqual({ ok: { cids: [blobCid3], next_cursor: null } });
 
     // markOutboxDelivered DELETES delivered public outbox rows
     expect(
       parseEnvelope(
-        await stub.rpc("markOutboxDelivered", JSON.stringify({ rev: "3lubrptx57d01" })),
+        await stub.rpc("markOutboxDelivered", JSON.stringify({ rev: rev1 })),
       ),
     ).toEqual({ ok: null });
     const remainingPublicRows = await runInDurableObject(stub, (_instance, state) =>
@@ -329,7 +356,7 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
         },
         outbox: {
           repo_did: repoDid,
-          rev: "3lubrptx57d02",
+          rev: rev2,
           visibility: "private",
           frame_b64: new Uint8Array([0x01]).toBase64(),
           delivered: false,
@@ -360,7 +387,7 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
     const privOps = parseEnvelope<PrivateOpsPageDto>(
       await stub.rpc("listPrivateOps", JSON.stringify({ since: null, limit: 10 })),
     );
-    expect("ok" in privOps && privOps.ok.ops.map((o) => o.rev)).toEqual(["3lubrptx57d02"]);
+    expect("ok" in privOps && privOps.ok.ops.map((o) => o.rev)).toEqual([rev2]);
 
     // upsertLease persists caller-supplied lease_version directly; revokeExpiredLeases deletes expired rows
     const lease = parseEnvelope<{ lease_version: number }>(
@@ -426,7 +453,7 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
     expect(postDelete.records).toBe(0);
     expect(postDelete.refs).toBe(0);
     expect(postDelete.blobs).toBe(0);
-    expect(postDelete.migrations).toHaveLength(REPO_MIGRATIONS.length);
+    expect(postDelete.migrations).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }]);
   });
 
   it("exercises RegistryDO membership, blocklist, key reservations (put/get/take), owner storage accounting, and persisted lease_version", async () => {
@@ -666,8 +693,8 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
     ).toEqual({ ok: v0 + 500 });
   });
 
-  it("upgrades live v1 SQLite Durable Objects to v2 without data loss (RepoDO 0001->0002 & RegistryDO 0001->0002)", async () => {
-    // 1. RepoDO live v1 -> v2 upgrade (`0001_init.sql` -> `0002_record_versions.sql`)
+  it("upgrades live v1 SQLite Durable Objects without data loss (RepoDO 0001->0003 & RegistryDO 0001->0002)", async () => {
+    // 1. RepoDO live v1 -> v3 upgrade (`0001_init.sql` -> `0002_record_versions.sql` -> `0003_pack_clean.sql`)
     const repoDid = "did:plc:migraterepov1v2000000001";
     const repoStub = env.REPO_DO.getByName(repoDid);
     await runInDurableObject(repoStub, (_instance, state) => {
@@ -683,45 +710,53 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
       }
 
       // Apply ONLY v1 migration
-      applyMigrationsInTransaction(state.storage, REPO_MIGRATIONS.slice(0, 1));
+      sql.exec(
+        "CREATE TABLE IF NOT EXISTS _schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)",
+      );
+      sql.exec(repoInitSql);
+      sql.exec("INSERT INTO _schema_migrations (version, applied_at) VALUES (1, 1700000000)");
       expect(
         sql.exec<{ version: number }>("SELECT version FROM _schema_migrations").toArray(),
       ).toEqual([{ version: 1 }]);
 
       // Seed real v1 rows
+      const v1Cid = testRecordCid(101);
       sql.exec(
         "INSERT INTO repo_meta (id, did, owner, rkey, name, object_format, visibility, contribution_policy, default_branch, description, created_at) VALUES (1, ?, 'did:plc:v1owner', 'v1', 'v1', 'sha256', 'public', 'anyone', 'main', 'from v1', 1700000000)",
         repoDid,
       );
       sql.exec(
-        "INSERT INTO at_records (collection, rkey, cid, body) VALUES ('org.tangled.track.ticket', 't1', 'cid-v1', ?)",
+        "INSERT INTO at_records (collection, rkey, cid, body) VALUES ('org.tangled.track.ticket', 't1', ?, ?)",
+        v1Cid,
         new Uint8Array([0x01, 0x02]),
       );
 
-      // Run full migrations -> upgrades v1 -> v2 in place
-      applyMigrationsInTransaction(state.storage, REPO_MIGRATIONS);
+      // Run full WASM migrations -> upgrades v1 -> v3 in place (and initializes staging tables)
+      const host = createSqlHost(state.storage);
+      doMigrateRepo(host, 1_700_000_001);
       // Idempotent re-run must be a clean no-op
-      applyMigrationsInTransaction(state.storage, REPO_MIGRATIONS);
+      doMigrateRepo(host, 1_700_000_002);
 
       expect(
         sql
           .exec<{ version: number }>("SELECT version FROM _schema_migrations ORDER BY version ASC")
           .toArray(),
-      ).toEqual([{ version: 1 }, { version: 2 }]);
+      ).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }]);
     });
 
     // Existing v1 rows survived intact
+    const v1Cid = testRecordCid(101);
     const existingRec = parseEnvelope<StoredRecordDto | null>(
       await repoStub.rpc(
         "getRecord",
         JSON.stringify({ collection: "org.tangled.track.ticket", rkey: "t1" }),
       ),
     );
-    expect("ok" in existingRec && existingRec.ok?.cid).toBe("cid-v1");
+    expect("ok" in existingRec && existingRec.ok?.cid).toBe(v1Cid);
 
     // New v2 `record_versions` RPC works immediately after upgrade
-    const headCid = "bafyreicccccccccccccccccccccccccccccccccccccccccccccccccccc";
-    const v2Cid = "bafyreidddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    const headCid = testRecordCid(102);
+    const v2Cid = testRecordCid(103);
     expect(
       parseEnvelope(
         await repoStub.rpc(
@@ -731,7 +766,7 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
               {
                 collection: "org.tangled.track.ticket",
                 rkey: "t1",
-                swap: { kind: "matches", cid: "cid-v1" },
+                swap: { kind: "matches", cid: v1Cid },
                 write: { kind: "put", cid: v2Cid, body_b64: TEXT_ENCODER.encode("v2").toBase64() },
                 social: null,
                 version: {
@@ -742,7 +777,7 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
               },
             ],
             at_commit: {
-              head: { cid: headCid, rev: "3n5u000000001", data_cid: headCid },
+              head: { cid: headCid, rev: testTid(20), data_cid: headCid },
               commit_bytes_b64: new Uint8Array([0xa0]).toBase64(),
             },
             outbox: null,
@@ -782,15 +817,20 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
       }
 
       // Apply ONLY v1 migration & seed v1 data
-      applyMigrationsInTransaction(state.storage, REGISTRY_MIGRATIONS.slice(0, 1));
+      sql.exec(
+        "CREATE TABLE IF NOT EXISTS _schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)",
+      );
+      sql.exec(registryInitSql);
+      sql.exec("INSERT INTO _schema_migrations (version, applied_at) VALUES (1, 1700000000)");
       sql.exec(
         "INSERT INTO repos (did, owner, rkey, name, object_format, visibility, contribution_policy, default_branch, description, created_at) VALUES (?, 'did:plc:v1owner', 'r1', 'r1', 'sha256', 'public', 'anyone', 'main', NULL, 1700000000)",
         seededRepoDid,
       );
 
-      // Upgrade v1 -> v2 + idempotent re-run
-      applyMigrationsInTransaction(state.storage, REGISTRY_MIGRATIONS);
-      applyMigrationsInTransaction(state.storage, REGISTRY_MIGRATIONS);
+      // Upgrade v1 -> v2 + idempotent re-run via WASM
+      const host = createSqlHost(state.storage);
+      doMigrateRegistry(host, 1_700_000_001);
+      doMigrateRegistry(host, 1_700_000_002);
 
       expect(
         sql
@@ -1227,7 +1267,7 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
       parseEnvelope<CommitGraphPageDto>(
         await stub.rpc("queryCommits", JSON.stringify({ tip: null, cursor: "not-hex", limit: 2 })),
       ),
-    ).toEqual({ ok: { commits: [], next_cursor: null } });
+    ).toMatchObject({ err: { code: "invalid_input" } });
 
     // 2. tip!=null merge-graph CommitMaxHeap pagination walks reachable diamond DAG only
     //    (excludes cUnrelated) and resumes cleanly across pages without duplicating cRoot!
@@ -1609,8 +1649,8 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
 
     // 3. listRecordVersions (tombstone cid: null + newest_first: false + offset > 0)
     //    + historicalRecordBlocks with 150 unique CIDs (>100 cap!) + GROUP BY cid dedup on revert
-    const headCid = "bafyreicccccccccccccccccccccccccccccccccccccccccccccccccccc";
-    const mkCid = (i: number) => `bafyrei${i.toString(16).padStart(52, "a")}`;
+    const headCid = testRecordCid(500);
+    const mkCid = (i: number) => testRecordCid(1_000 + i);
     const cids150 = Array.from({ length: 150 }, (_, i) => mkCid(i + 1));
 
     // Seed 150 distinct versioned records in one commitRecords batch
@@ -1632,7 +1672,7 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
               },
             })),
             at_commit: {
-              head: { cid: headCid, rev: "3n5u000000001", data_cid: headCid },
+              head: { cid: headCid, rev: testTid(30), data_cid: headCid },
               commit_bytes_b64: btoa("head"),
             },
             outbox: null,
@@ -1643,7 +1683,8 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
 
     // On `hist-0`: update to new CID -> revert back to cids150[0] (duplicate CID!) -> delete (tombstone cid: null)
     const vMidCid = mkCid(999);
-    for (const [step, write] of [
+    let stepIdx = 31;
+    for (const [, write] of [
       [
         "update",
         {
@@ -1697,7 +1738,7 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
             JSON.stringify({
               writes: [write],
               at_commit: {
-                head: { cid: headCid, rev: `3n5u00000000${step.length}`, data_cid: headCid },
+                head: { cid: headCid, rev: testTid(stepIdx++), data_cid: headCid },
                 commit_bytes_b64: btoa("head"),
               },
               outbox: null,
@@ -1857,5 +1898,213 @@ describe("Rust<->TS RPC Contract, Schema Migrations, Config & Boundaries", () =>
       ),
     );
     expect(remainingLookup).toEqual({ ok: { [lfsOids150[110]!]: 210 } });
+  });
+
+  it("round-trips edge-case binary SQL codec values (negative timestamps, 1.7e15 micros, empty BLOB, NULLs) and rolls back ATProto swap conflicts cleanly", async () => {
+    const repoDid = "did:plc:codecrollback00000000001";
+    const stub = env.REPO_DO.getByName(repoDid);
+    const meta = sampleHostedRepo(repoDid, {
+      owner: "did:plc:codecowner00000000000001",
+      rkey: "codec-repo",
+      name: "codec-repo",
+      description: null,
+    });
+    expect(parseEnvelope(await stub.rpc("createRepo", JSON.stringify(meta)))).toEqual({ ok: null });
+
+    // NULL description round-trips through DO SQLite <-> WASM binary codec
+    const loadedMeta = parseEnvelope<{ description: string | null } | null>(
+      await stub.rpc("getRepo", "{}"),
+    );
+    expect(loadedMeta).toMatchObject({ ok: { did: repoDid, description: null } });
+
+    // Negative author_time (-3600) & committer_time (-7200), empty parents BLOB ([]), and NULL delta_base
+    const rootCommitOid = "aa".repeat(32);
+    const rootTreeOid = "bb".repeat(32);
+    const packId = "codec-edge-pack";
+    expect(
+      await rpcCommitPush(stub, {
+        ref_updates: [{ name: "refs/heads/main", transition: { kind: "create", new: rootCommitOid } }],
+        pack: {
+          meta: {
+            pack_id: packId,
+            level: 0,
+            byte_size: 128,
+            object_count: 1,
+            state: "Active",
+            created_at_secs: 1_700_000_000,
+          },
+          index: {
+            kind: "inline",
+            objects: [
+              {
+                oid: rootCommitOid,
+                kind: "commit",
+                pack_id: packId,
+                pack_offset: 12,
+                compressed_len: 40,
+                uncompressed_len: 80,
+                delta_base: null,
+              },
+            ],
+            commits: [
+              {
+                oid: rootCommitOid,
+                tree_oid: rootTreeOid,
+                parents: [],
+                author_time: -3_600,
+                committer_time: -7_200,
+                author_line: "Pre Epoch <pre@example.test>",
+                summary: "negative unix time & empty parents blob",
+              },
+            ],
+          },
+        },
+      }),
+    ).toEqual({ ok: null });
+
+    const page = parseEnvelope<CommitGraphPageDto>(
+      await stub.rpc(
+        "queryCommits",
+        JSON.stringify({ tip: rootCommitOid, cursor: null, limit: 10 }),
+      ),
+    );
+    expect(page).toEqual({
+      ok: {
+        commits: [
+          {
+            oid: rootCommitOid,
+            tree_oid: rootTreeOid,
+            parents: [],
+            author_time: -3_600,
+            committer_time: -7_200,
+            author_line: "Pre Epoch <pre@example.test>",
+            summary: "negative unix time & empty parents blob",
+          },
+        ],
+        next_cursor: null,
+      },
+    });
+
+    const objs = parseEnvelope<PackLocationDto[]>(
+      await stub.rpc("lookupObjects", JSON.stringify({ oids: [rootCommitOid], max_delta_depth: 0 })),
+    );
+    expect(objs).toEqual({
+      ok: [
+        {
+          oid: rootCommitOid,
+          kind: "commit",
+          pack_id: packId,
+          pack_offset: 12,
+          compressed_len: 40,
+          uncompressed_len: 80,
+          delta_base: null,
+        },
+      ],
+    });
+
+    // Large microsecond timestamp (~1.7e15+ in i64 LE) on RepoDO admitJti & RegistryDO admitKnotJti
+    const expiresMicros = Math.max(1_700_000_000_123_456, Date.now() * 1000 + 60_000_000);
+    const jtiPayload = JSON.stringify({
+      issuer: "did:plc:codecissuer0000000000001",
+      jti: "jti-17e15-edge",
+      expires_micros: expiresMicros,
+    });
+    expect(parseEnvelope<boolean>(await stub.rpc("admitJti", jtiPayload))).toEqual({ ok: true });
+    expect(parseEnvelope<boolean>(await stub.rpc("admitJti", jtiPayload))).toEqual({ ok: false });
+
+    const reg = env.REGISTRY_DO.getByName("codec-jti-registry");
+    expect(parseEnvelope<boolean>(await reg.registryRpc("admitKnotJti", jtiPayload))).toEqual({
+      ok: true,
+    });
+    expect(parseEnvelope<boolean>(await reg.registryRpc("admitKnotJti", jtiPayload))).toEqual({
+      ok: false,
+    });
+
+    // Multi-write ATProto commitRecords hitting invalid_swap on write #2 must roll back write #1
+    // and head via TX_ROLLBACK_SENTINEL with zero partial writes persisted.
+    const cidSeed = testRecordCid(2000);
+    const cid1 = testRecordCid(2001);
+    const cid2 = testRecordCid(2002);
+    const wrongCid = testRecordCid(2003);
+    const seedRev = testTid(98);
+    expect(
+      parseEnvelope(
+        await stub.rpc(
+          "commitRecords",
+          JSON.stringify({
+            writes: [
+              {
+                collection: "org.tangled.track.ticket",
+                rkey: "rollback-second",
+                swap: { kind: "must_not_exist" },
+                write: {
+                  kind: "put",
+                  cid: cidSeed,
+                  body_b64: TEXT_ENCODER.encode("seed").toBase64(),
+                },
+                social: null,
+              },
+            ],
+            at_commit: {
+              head: { cid: cidSeed, rev: seedRev, data_cid: cidSeed },
+              commit_bytes_b64: new Uint8Array([0xa0]).toBase64(),
+            },
+            outbox: null,
+          }),
+        ),
+      ),
+    ).toEqual({ ok: null });
+
+    const rollbackRes = parseEnvelope(
+      await stub.rpc(
+        "commitRecords",
+        JSON.stringify({
+          writes: [
+            {
+              collection: "org.tangled.track.ticket",
+              rkey: "rollback-first",
+              swap: { kind: "must_not_exist" },
+              write: { kind: "put", cid: cid1, body_b64: TEXT_ENCODER.encode("first").toBase64() },
+              social: null,
+            },
+            {
+              collection: "org.tangled.track.ticket",
+              rkey: "rollback-second",
+              swap: { kind: "matches", cid: wrongCid },
+              write: { kind: "put", cid: cid2, body_b64: TEXT_ENCODER.encode("second").toBase64() },
+              social: null,
+            },
+          ],
+          at_commit: {
+            head: { cid: cid2, rev: testTid(99), data_cid: cid2 },
+            commit_bytes_b64: new Uint8Array([0xa0]).toBase64(),
+          },
+          outbox: null,
+        }),
+      ),
+    );
+    expect(rollbackRes).toMatchObject({ err: { code: "invalid_swap", current_cid: cidSeed } });
+    expect(
+      parseEnvelope<StoredRecordDto | null>(
+        await stub.rpc(
+          "getRecord",
+          JSON.stringify({ collection: "org.tangled.track.ticket", rkey: "rollback-first" }),
+        ),
+      ),
+    ).toEqual({ ok: null });
+    expect(
+      parseEnvelope<StoredRecordDto | null>(
+        await stub.rpc(
+          "getRecord",
+          JSON.stringify({ collection: "org.tangled.track.ticket", rkey: "rollback-second" }),
+        ),
+      ),
+    ).toMatchObject({ ok: { cid: cidSeed } });
+    expect(parseEnvelope(await stub.rpc("head", "{}"))).toEqual({
+      ok: {
+        head: { cid: cidSeed, rev: seedRev, data_cid: cidSeed },
+        commit_bytes_b64: new Uint8Array([0xa0]).toBase64(),
+      },
+    });
   });
 });

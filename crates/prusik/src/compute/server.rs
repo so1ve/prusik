@@ -998,6 +998,7 @@ mod tests {
                 inline_bytes: None,
                 state: PackState::Active,
                 created_at_secs: 1_700_000_000,
+                clean: false,
             }],
             objects: ingested.objects,
             commits: ingested.commits,

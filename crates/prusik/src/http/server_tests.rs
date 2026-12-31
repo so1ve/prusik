@@ -1083,6 +1083,282 @@ async fn core_response_to_axum_rejects_unexpected_compute_stream() {
 }
 
 #[tokio::test]
+async fn core_response_to_axum_streams_git_pack_stream_handles_head_and_missing_object() {
+    use prusik_core::{GitPackStreamFraming, GitPackStreamSpec};
+    use prusik_git::{
+        DEFAULT_INLINE_PACK_THRESHOLD_BYTES, MAX_SIDEBAND_DATA, PktLine, SidebandChannel,
+        V2FetchResponseOpts, format_v2_fetch_response, pack_object_key, parse_pkt_lines,
+        parse_sideband, write_delim, write_flush, write_str,
+    };
+    use prusik_ports::{PackIndex, PackMeta, PackState, PushPack};
+    use prusik_testutil::git_fixtures::{compute_object_oid, make_commit, make_tree, unpack_pack};
+    use prusik_testutil::write_pack_from_objects;
+    use prusik_types::ObjectKind;
+
+    // 1. Direct `core_response_to_axum` unit checks (V1 multi-chunk, HEAD,
+    //    404).
+    let objects = ObjectStoreAdapter::in_memory();
+    let sample_pack = Bytes::from(vec![0xab; 2_500]);
+    let sample_key = "packs/did:plc:axumstream01/l1-sample.pack";
+    objects
+        .put(sample_key, sample_pack.clone(), PutOptions::default())
+        .await
+        .unwrap();
+
+    let v1_resp = core_response_to_axum(
+        CoreResponse {
+            status: StatusCode::OK,
+            headers: http::HeaderMap::new(),
+            body: CoreBody::git_pack_stream(GitPackStreamSpec {
+                key: sample_key.to_owned(),
+                framing: GitPackStreamFraming::V1 {
+                    sideband_64k: false,
+                },
+            }),
+        },
+        &objects,
+        false,
+        &Method::POST,
+    )
+    .await;
+    assert_eq!(v1_resp.status(), StatusCode::OK);
+    let v1_wire = axum::body::to_bytes(v1_resp.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let pkts: Vec<PktLine<'_>> = parse_pkt_lines(&v1_wire, None)
+        .map(|r| r.unwrap().0)
+        .collect();
+    assert_eq!(pkts.first(), Some(&PktLine::Data(b"NAK\n")));
+    assert_eq!(pkts.last(), Some(&PktLine::Flush));
+    let mut reassembled = Vec::new();
+    for pkt in &pkts[1..pkts.len() - 1] {
+        let PktLine::Data(payload) = pkt else {
+            panic!("expected sideband data packet, got {pkt:?}");
+        };
+        let (ch, data) = parse_sideband(payload).unwrap();
+        assert_eq!(ch, SidebandChannel::Data);
+        assert!(data.len() <= 995);
+        reassembled.extend_from_slice(data);
+    }
+    assert_eq!(reassembled, sample_pack.as_ref());
+
+    // HEAD returns empty body without streaming payload.
+    let head_resp = core_response_to_axum(
+        CoreResponse {
+            status: StatusCode::OK,
+            headers: http::HeaderMap::new(),
+            body: CoreBody::git_pack_stream(GitPackStreamSpec {
+                key: "packs/did:plc:axumstream01/nonexistent.pack".to_owned(),
+                framing: GitPackStreamFraming::V2Fetch {
+                    sideband_all: false,
+                },
+            }),
+        },
+        &objects,
+        false,
+        &Method::HEAD,
+    )
+    .await;
+    assert_eq!(head_resp.status(), StatusCode::OK);
+    assert!(
+        axum::body::to_bytes(head_resp.into_body(), 1024)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Missing object returns 404 finalized WireError with no-store.
+    let missing_resp = core_response_to_axum(
+        CoreResponse {
+            status: StatusCode::OK,
+            headers: http::HeaderMap::new(),
+            body: CoreBody::git_pack_stream(GitPackStreamSpec {
+                key: "packs/did:plc:axumstream01/missing.pack".to_owned(),
+                framing: GitPackStreamFraming::V2Fetch { sideband_all: true },
+            }),
+        },
+        &objects,
+        true,
+        &Method::POST,
+    )
+    .await;
+    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        missing_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let err_bytes = axum::body::to_bytes(missing_resp.into_body(), 16 * 1024)
+        .await
+        .unwrap();
+    let err_json: serde_json::Value = serde_json::from_slice(&err_bytes).unwrap();
+    assert!(
+        err_json["message"]
+            .as_str()
+            .unwrap()
+            .contains("packs/did:plc:axumstream01/missing.pack")
+    );
+
+    // 2. Full Axum `router(knot)` round-trip with a single clean >64 KiB pack
+    //    verifies `CoreBody::GitPackStream` end-to-end and valid pack output.
+    let knot = test_knot();
+    let repo_did = RepoDid::new("did:plc:axumcleanpack01").unwrap();
+    let repo = HostedRepo {
+        did: repo_did.clone(),
+        owner: AccountDid::new("did:plc:owner").unwrap(),
+        rkey: RepoRkey::new("clean-axum").unwrap(),
+        name: RepoName::new("clean-axum").unwrap(),
+        object_format: ObjectFormat::Sha1,
+        visibility: Visibility::Public,
+        contribution_policy: ContributionPolicy::Anyone,
+        default_branch: BranchName::new("main").unwrap(),
+        description: None,
+        created_at_secs: 100,
+    };
+    knot.service
+        .registry
+        .register_repo(repo.clone())
+        .await
+        .unwrap();
+    knot.service.meta.create_repo(repo).await.unwrap();
+
+    let mut prng = 0x517c_c1b7_2722_0a95u64;
+    let mut big_blob = vec![0u8; 72 * 1024];
+    for b in &mut big_blob {
+        prng ^= prng << 13;
+        prng ^= prng >> 7;
+        prng ^= prng << 17;
+        *b = (prng & 0xff) as u8;
+    }
+    let blob_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, &big_blob);
+    let tree = make_tree(&[("100644", "payload.bin", blob_oid)]);
+    let tree_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tree, &tree);
+    let commit = make_commit(tree_oid, &[], 1_700_000_000, "clean axum commit\n");
+    let commit_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, &commit);
+    let (raw_pack, _) = write_pack_from_objects(
+        ObjectFormat::Sha1,
+        &[
+            (ObjectKind::Blob, big_blob.as_slice()),
+            (ObjectKind::Tree, tree.as_slice()),
+            (ObjectKind::Commit, commit.as_slice()),
+        ],
+    );
+    assert!(raw_pack.len() as u64 > DEFAULT_INLINE_PACK_THRESHOLD_BYTES);
+    assert!(raw_pack.len() > MAX_SIDEBAND_DATA);
+
+    let pack_id = "l1-clean-axum".to_owned();
+    let pack_key = pack_object_key(&repo_did, &pack_id);
+    knot.service
+        .objects
+        .put(&pack_key, raw_pack.clone(), PutOptions::default())
+        .await
+        .unwrap();
+    knot.service
+        .meta
+        .commit_push(
+            &repo_did,
+            PushCommitTx {
+                ref_updates: vec![RefUpdate {
+                    name: RefName::new("refs/heads/main").unwrap(),
+                    transition: RefTransition::Create { new: commit_oid },
+                }],
+                new_default_branch: None,
+                pack: Some(PushPack {
+                    meta: PackMeta {
+                        pack_id,
+                        level: 1,
+                        byte_size: raw_pack.len() as u64,
+                        object_count: 3,
+                        inline_bytes: None,
+                        state: PackState::Active,
+                        created_at_secs: 1_700_000_000,
+                        clean: true,
+                    },
+                    index: PackIndex::Inline {
+                        objects: Vec::new(),
+                        commits: Vec::new(),
+                    },
+                }),
+                record_writes: Vec::new(),
+                at_commit: None,
+                outbox: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut fetch_body = Vec::new();
+    write_str(&mut fetch_body, "command=fetch\n").unwrap();
+    write_delim(&mut fetch_body);
+    write_str(&mut fetch_body, "ofs-delta\n").unwrap();
+    write_str(&mut fetch_body, "sideband-all\n").unwrap();
+    write_str(&mut fetch_body, &format!("want {commit_oid}\n")).unwrap();
+    write_str(&mut fetch_body, "done\n").unwrap();
+    write_flush(&mut fetch_body);
+
+    let app = router(Arc::clone(&knot));
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/{repo_did}/git-upload-pack"))
+                .header(
+                    header::CONTENT_TYPE,
+                    "application/x-git-upload-pack-request",
+                )
+                .header("git-protocol", "version=2")
+                .body(Body::from(fetch_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/x-git-upload-pack-result")
+    );
+    let wire = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let expected = format_v2_fetch_response(
+        &V2FetchResponseOpts {
+            sideband_all: true,
+            ..V2FetchResponseOpts::default()
+        },
+        &raw_pack,
+    );
+    assert_eq!(wire.as_ref(), expected.as_slice());
+
+    // Strip sideband framing and verify pack unpacks to all 3 original objects.
+    let pkts: Vec<PktLine<'_>> = parse_pkt_lines(&wire, None).map(|r| r.unwrap().0).collect();
+    assert_eq!(pkts.first(), Some(&PktLine::Data(b"\x01packfile\n")));
+    assert_eq!(pkts.last(), Some(&PktLine::Flush));
+    let mut streamed_pack = Vec::new();
+    for pkt in &pkts[1..pkts.len() - 1] {
+        let PktLine::Data(payload) = pkt else {
+            panic!("expected sideband data packet, got {pkt:?}");
+        };
+        let (ch, data) = parse_sideband(payload).unwrap();
+        assert_eq!(ch, SidebandChannel::Data);
+        streamed_pack.extend_from_slice(data);
+    }
+    let unpacked = unpack_pack(
+        &streamed_pack,
+        ObjectFormat::Sha1,
+        prusik_types::PackLimits::native_default(),
+    )
+    .unwrap();
+    assert_eq!(unpacked.len(), 3);
+    let unpacked_blob = unpacked.iter().find(|o| o.oid == blob_oid).unwrap();
+    assert_eq!(unpacked_blob.kind, ObjectKind::Blob);
+    assert_eq!(unpacked_blob.data.as_ref(), big_blob.as_slice());
+}
+
+#[tokio::test]
 async fn axum_router_and_live_server_preserve_head_headers_and_content_length() {
     let knot = test_knot();
     let repo_did = RepoDid::new("did:plc:headxrpcrepo001").unwrap();

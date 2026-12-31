@@ -11,9 +11,11 @@ import { RegistryDO } from "./do/registry.js";
 import { RepoDO } from "./do/repo/index.js";
 import { PortBridgeError } from "./lib/errors.js";
 import {
+  createGitPackSidebandTransform,
   parseContentLength,
   readBoundedBody,
   readBoundedOrSpillStream,
+  type GitPackStreamSpec,
 } from "./lib/streams.js";
 import { createHostBridge, type HostBridge } from "./runtime/bridge.js";
 import {
@@ -487,6 +489,17 @@ async function handleRequest(
   let response: Response;
   if (outcome.computeStreamJson) {
     response = await handleComputeStreamResponse(env, outcome, method, hasAuth);
+  } else if (outcome.gitPackStreamJson && method !== "HEAD" && !isNullBodyStatus(outcome.status)) {
+    const respHeaders = buildWasmResponseHeaders(outcome.headersJson);
+    const spec = JSON.parse(outcome.gitPackStreamJson) as GitPackStreamSpec;
+    const obj = await env.OBJECTS.get(spec.key);
+    if (!obj) {
+      return jsonError(404, "NotFound", `object not found: ${spec.key}`, hasAuth);
+    }
+    response = new Response(obj.body.pipeThrough(createGitPackSidebandTransform(spec.framing)), {
+      status: outcome.status,
+      headers: respHeaders,
+    });
   } else if (outcome.r2StreamJson && method !== "HEAD" && !isNullBodyStatus(outcome.status)) {
     const respHeaders = buildWasmResponseHeaders(outcome.headersJson);
     const spec = JSON.parse(outcome.r2StreamJson) as R2StreamSpec;

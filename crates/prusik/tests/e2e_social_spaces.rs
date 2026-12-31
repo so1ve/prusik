@@ -288,6 +288,7 @@ async fn e2e_sqlite_compaction_preserves_keep_refs_and_gcs_retired_packs_from_di
                         inline_bytes: None,
                         state: PackState::Active,
                         created_at_secs: now_secs(),
+                        clean: false,
                     },
                     index: PackIndex::Inline {
                         objects: ing1.objects,
@@ -355,6 +356,7 @@ async fn e2e_sqlite_compaction_preserves_keep_refs_and_gcs_retired_packs_from_di
                         inline_bytes: None,
                         state: PackState::Active,
                         created_at_secs: now_secs(),
+                        clean: false,
                     },
                     index: PackIndex::Inline {
                         objects: ing2.objects,

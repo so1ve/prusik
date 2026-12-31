@@ -910,4 +910,105 @@ describe("Cloudflare Worker + prusik-wasm E2E", () => {
     expect(blobResp.status).toBe(200);
     expect(await blobResp.text()).toBe("hello sha1\n");
   });
+
+  it("returns fileCount and hex color from listLanguages and serves immutable Edge-cached responses for exact commit OIDs while keeping mutable branch caching", async () => {
+    const pushed = await createRepoAndPush(alice, {
+      name: "prusik-langs-and-immutable",
+      files: {
+        "main.rs": "fn main() {\n    println!(\"hello\");\n}\n",
+        "lib.rs": "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
+        "index.ts": "export const greeting: string = \"hello\";\n",
+      },
+      timestampSecs: 1_700_020_000,
+      message: "Add Rust and TypeScript files",
+    });
+    const repoDid = pushed.repoDid;
+    const commitOid = pushed.commit.oidHex;
+
+    // 1. org.tangled.git.listLanguages with mutable branch ref returns fileCount + hex color
+    //    and mutable Cache-Control (public, max-age=15, stale-while-revalidate=60)
+    const mutableLangsUrl = `${TEST_BASE}/xrpc/org.tangled.git.listLanguages?repo=${encodeURIComponent(repoDid)}&ref=main`;
+    const mutableLangsResp = await fetchWithEnv(new Request(mutableLangsUrl), env);
+    expect(mutableLangsResp.status).toBe(200);
+    expect(mutableLangsResp.headers.get("Cache-Control")).toBe(
+      "public, max-age=15, stale-while-revalidate=60",
+    );
+    const langsJson = (await mutableLangsResp.json()) as {
+      ref: string;
+      languages: {
+        name: string;
+        size: number;
+        percentage: number;
+        fileCount?: number;
+        color?: string;
+      }[];
+      totalSize?: number;
+      totalFiles?: number;
+    };
+    expect(langsJson.ref).toBe("main");
+    expect(langsJson.totalFiles).toBe(3);
+    expect(langsJson.totalSize).toBeGreaterThan(0);
+
+    const rustLang = langsJson.languages.find((l) => l.name === "Rust");
+    const tsLang = langsJson.languages.find((l) => l.name === "TypeScript");
+    expect(rustLang).toBeDefined();
+    expect(rustLang!.fileCount).toBe(2);
+    expect(rustLang!.color).toMatch(/^#[0-9a-fA-F]{6}$/);
+    expect(tsLang).toBeDefined();
+    expect(tsLang!.fileCount).toBe(1);
+    expect(tsLang!.color).toMatch(/^#[0-9a-fA-F]{6}$/);
+
+    // 2. Public XRPC Git reads addressed by exact commit OID return immutable Cache-Control
+    //    and serve subsequent anonymous GETs from Cloudflare Edge Cache without touching DO/R2,
+    //    while mutable branch refs keep short stale-while-revalidate caching.
+    const failOnTouchEnv = {
+      ...env,
+      REPO_DO: {
+        getByName() {
+          throw new Error("REPO_DO should not run on Edge Cache hit");
+        },
+      },
+      OBJECTS: {
+        head() {
+          throw new Error("OBJECTS should not run on Edge Cache hit");
+        },
+        get() {
+          throw new Error("OBJECTS should not run on Edge Cache hit");
+        },
+      },
+    } as unknown as Env;
+
+    const mutableTreeUrl = `${TEST_BASE}/xrpc/org.tangled.git.getTree?repo=${encodeURIComponent(repoDid)}&ref=main`;
+    const mutableTreeResp = await fetchWithEnv(new Request(mutableTreeUrl), env);
+    expect(mutableTreeResp.status).toBe(200);
+    expect(mutableTreeResp.headers.get("Cache-Control")).toBe(
+      "public, max-age=15, stale-while-revalidate=60",
+    );
+
+    const immutableEndpoints = [
+      `${TEST_BASE}/xrpc/org.tangled.git.getTree?repo=${encodeURIComponent(repoDid)}&ref=${commitOid}`,
+      `${TEST_BASE}/xrpc/org.tangled.git.listCommits?repo=${encodeURIComponent(repoDid)}&ref=${commitOid}`,
+      `${TEST_BASE}/xrpc/org.tangled.git.listLanguages?repo=${encodeURIComponent(repoDid)}&ref=${commitOid}`,
+    ];
+    for (const immutableUrl of immutableEndpoints) {
+      const firstResp = await fetchWithEnv(new Request(immutableUrl), env);
+      expect(firstResp.status, immutableUrl).toBe(200);
+      expect(firstResp.headers.get("Cache-Control"), immutableUrl).toBe(
+        "public, max-age=31536000, immutable",
+      );
+      const firstBody = await firstResp.text();
+
+      expect(
+        await caches.default.match(new Request(immutableUrl, { method: "GET" })),
+        immutableUrl,
+      ).toBeDefined();
+
+      const cachedResp = await fetchWithEnv(new Request(immutableUrl), failOnTouchEnv);
+      expect(cachedResp.status, immutableUrl).toBe(200);
+      expect(cachedResp.headers.get("Cache-Control"), immutableUrl).toBe(
+        "public, max-age=31536000, immutable",
+      );
+      expect(await cachedResp.text(), immutableUrl).toBe(firstBody);
+    }
+  });
 });
