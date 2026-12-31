@@ -31,7 +31,7 @@ enum Command {
     /// reverse proxy).
     SshGateway(Box<SshGatewayArgs>),
     /// Administer a running Tangled 1.0 Knot remotely over XRPC.
-    Admin(AdminArgs),
+    Admin(Box<AdminArgs>),
 }
 
 fn init_tracing(json: bool) {

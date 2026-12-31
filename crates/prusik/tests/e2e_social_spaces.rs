@@ -274,6 +274,7 @@ async fn e2e_sqlite_compaction_preserves_keep_refs_and_gcs_retired_packs_from_di
                 record_writes: Vec::new(),
                 at_commit: None,
                 outbox: None,
+                reflog: None,
             },
         )
         .await
@@ -342,6 +343,7 @@ async fn e2e_sqlite_compaction_preserves_keep_refs_and_gcs_retired_packs_from_di
                 record_writes: Vec::new(),
                 at_commit: None,
                 outbox: None,
+                reflog: None,
             },
         )
         .await
@@ -1495,6 +1497,7 @@ async fn stateless_compute_remote_sync_fetches_from_live_knot_and_persists_pack(
                 record_writes: Vec::new(),
                 at_commit: None,
                 outbox: None,
+                reflog: None,
             },
         )
         .await

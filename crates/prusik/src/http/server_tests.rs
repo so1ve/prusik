@@ -777,6 +777,7 @@ async fn ref_delete_after_lfs_record_preserves_24h_unreferenced_gc_sweep() {
                 record_writes: vec![],
                 at_commit: None,
                 outbox: None,
+                reflog: None,
             },
         )
         .await
@@ -831,6 +832,7 @@ async fn ref_delete_after_lfs_record_preserves_24h_unreferenced_gc_sweep() {
                 record_writes: vec![],
                 at_commit: None,
                 outbox: None,
+                reflog: None,
             },
         )
         .await
@@ -894,6 +896,7 @@ async fn ref_delete_after_lfs_record_preserves_24h_unreferenced_gc_sweep() {
                 record_writes: vec![],
                 at_commit: None,
                 outbox: None,
+                reflog: None,
             },
         )
         .await

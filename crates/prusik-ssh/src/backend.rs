@@ -877,6 +877,7 @@ mod tests {
                 record_writes: Vec::new(),
                 at_commit: None,
                 outbox: None,
+                reflog: None,
             },
         )
         .await

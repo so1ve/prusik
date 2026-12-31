@@ -23,6 +23,7 @@ use prusik_git::{
 use prusik_ports::{
     ArchiveWireMode, HostedRepo, OffloadedReceivePackResult, PackIndex, PackMeta, PackState,
     PreparedPackSummary, PresignMethod, PresignRequest, PushPack, ReceivePackCaps, RefUpdate,
+    ReflogContext, ReflogSource,
 };
 use prusik_reads::{ArchiveData, ArchiveFormat, GetArchiveParams};
 use prusik_types::{AccountDid, ObjectFormat, Oid, RepoDid, WireError};
@@ -332,6 +333,10 @@ async fn finish_receive_pack_commit(
             ref_updates: push.ref_updates.clone(),
             new_default_branch: None,
             pack: push.pack,
+            reflog: Some(ReflogContext {
+                actor: Some(pusher.clone()),
+                source: ReflogSource::GitPush,
+            }),
         },
     )
     .await

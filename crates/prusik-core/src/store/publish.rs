@@ -522,6 +522,7 @@ pub async fn commit_push_and_notify(
                 record_writes: writes,
                 at_commit: Some(prepared.signed),
                 outbox: Some(prepared.notify.outbox.clone()),
+                reflog: None,
             },
         )
         .await?;

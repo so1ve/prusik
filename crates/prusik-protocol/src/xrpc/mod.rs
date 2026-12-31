@@ -168,15 +168,15 @@ pub use endpoints::{
     FosterUploadBlob, GetImportStatus, GetRecord, GitGetArchive, GitGetBlame, GitGetBlob,
     GitGetBranch, GitGetDiff, GitGetEntry, GitGetTag, GitGetTree, GitListBranches, GitListCommits,
     GitListLanguages, GitListRefs, GitListTags, HandoverRepo, INBOUND_ENDPOINTS,
-    KNOT_BLOCK_COLLECTION, KNOT_MEMBER_COLLECTION, ListRecordVersions, ListRecords, ListRepoOps,
-    ListSpaces, MintLink, MintToken, NotifyEvent, NotifyLeaseChanged, NotifySpaceDeleted,
-    NotifyWrite, PutRecord, REPO_DECLARATION_COLLECTION, ReMintShadow, ReceivePackProbe,
-    RedeemInviteCode, RefreshLease, RegisterNotify, RepairHandover, RequestCrawl, ReserveKey,
-    ResolveHandle, SeedRepo, SetDefaultBranch, SubmitPatch, SyncGetBlob, SyncGetBlocks,
-    SyncGetLatestCommit, SyncGetRecord, SyncGetRepo, SyncGetRepoStatus, SyncListBlobs,
-    SyncListRepos, UploadBlob, UploadPackProbe, default_indexer_read_lxms, is_git_linkable,
-    is_indexer_read, is_large_body_xrpc, is_spindle_read, is_xrpc_linkable, lookup_endpoint,
-    lookup_inbound,
+    KNOT_BLOCK_COLLECTION, KNOT_MEMBER_COLLECTION, ListRecordVersions, ListRecords, ListReflog,
+    ListRepoOps, ListSpaces, MintLink, MintToken, NotifyEvent, NotifyLeaseChanged,
+    NotifySpaceDeleted, NotifyWrite, PutRecord, REPO_DECLARATION_COLLECTION, ReMintShadow,
+    ReceivePackProbe, RedeemInviteCode, RefreshLease, RegisterNotify, RepairHandover, RequestCrawl,
+    ReserveKey, ResolveHandle, RestoreReflog, SeedRepo, SetDefaultBranch, SubmitPatch, SyncGetBlob,
+    SyncGetBlocks, SyncGetLatestCommit, SyncGetRecord, SyncGetRepo, SyncGetRepoStatus,
+    SyncListBlobs, SyncListRepos, UploadBlob, UploadPackProbe, default_indexer_read_lxms,
+    is_git_linkable, is_indexer_read, is_large_body_xrpc, is_spindle_read, is_xrpc_linkable,
+    lookup_endpoint, lookup_inbound,
 };
 pub use prusik_macros::XrpcQuery;
 use prusik_types::WireError;
@@ -377,6 +377,19 @@ impl EndpointSpec {
             audience,
             replay: ReplayMode::SingleUse,
             not_found,
+            repo_param: None,
+            flags: AccessFlags::NONE,
+        }
+    }
+
+    pub const fn admin_get(nsid: &'static str) -> Self {
+        Self {
+            nsid,
+            method: XrpcMethod::Get,
+            auth: EndpointAuth::AdminJwtOrBasic,
+            audience: AudiencePolicy::KnotOnly,
+            replay: ReplayMode::ReusableUntilExpiry,
+            not_found: NotFoundStyle::None,
             repo_param: None,
             flags: AccessFlags::NONE,
         }

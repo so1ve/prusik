@@ -192,6 +192,7 @@ fn maintenance_tick_runs_compaction_retries_with_backoff_resets_and_gcs_retired_
                     record_writes: Vec::new(),
                     at_commit: None,
                     outbox: None,
+                    reflog: None,
                 },
             )
             .await

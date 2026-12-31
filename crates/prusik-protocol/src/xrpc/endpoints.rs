@@ -254,6 +254,12 @@ define_inbound! {
         .with_flags(AccessFlags::LARGE_BODY),
     ReMintShadow => "org.tangled.temp.server.reMintShadow" => admin_post()
         .with_not_found(NotFoundStyle::Repo404),
+
+    // ── Server-side Reflog Administration ────────────────────────────────────
+    ListReflog => "org.tangled.temp.server.listReflog" => admin_get()
+        .with_not_found(NotFoundStyle::Repo404),
+    RestoreReflog => "org.tangled.temp.server.restoreReflog" => admin_post()
+        .with_not_found(NotFoundStyle::Repo404),
 }
 
 define_outbound! {
@@ -305,6 +311,16 @@ impl XrpcProcedure for CreateInviteCode {
 impl XrpcProcedure for RepairHandover {
     type Input = types::RepairHandoverInput;
     type Output = types::RepairHandoverOut;
+}
+
+impl XrpcQuery for ListReflog {
+    type Params = types::ListReflogParams;
+    type Output = types::ListReflogOut;
+}
+
+impl XrpcProcedure for RestoreReflog {
+    type Input = types::RestoreReflogInput;
+    type Output = types::RestoreReflogOut;
 }
 
 impl XrpcProcedure for AckHandover {
@@ -388,8 +404,8 @@ mod tests {
     use crate::xrpc::EndpointAuth;
 
     #[test]
-    fn inbound_registry_has_56_unique_valid_nsids_and_exact_flag_counts() {
-        assert_eq!(INBOUND_ENDPOINTS.len(), 56);
+    fn inbound_registry_has_expected_unique_valid_nsids_and_exact_flag_counts() {
+        assert_eq!(INBOUND_ENDPOINTS.len(), 58);
 
         let mut seen = BTreeSet::new();
         for spec in INBOUND_ENDPOINTS {
@@ -435,7 +451,7 @@ mod tests {
         assert_eq!(count_auth(EndpointAuth::Public), 4);
         assert_eq!(count_auth(EndpointAuth::OptionalReader), 26);
         assert_eq!(count_auth(EndpointAuth::RequiredJwt), 18);
-        assert_eq!(count_auth(EndpointAuth::AdminJwtOrBasic), 7);
+        assert_eq!(count_auth(EndpointAuth::AdminJwtOrBasic), 9);
         assert_eq!(count_auth(EndpointAuth::BodySigned), 1);
     }
 

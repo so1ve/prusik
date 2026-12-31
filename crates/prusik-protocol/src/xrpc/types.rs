@@ -3,7 +3,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use prusik_macros::XrpcQuery;
-use prusik_types::{AccountDid, KnotId, RepoDid, Tid};
+use prusik_types::{AccountDid, KnotId, RefName, RepoDid, Tid};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
@@ -230,6 +230,66 @@ pub struct RepairHandoverInput {
 pub enum RepairHandoverOut {
     Repo { repo: String, records: usize },
     Sweep { sweeping: bool },
+}
+
+/// Query parameters for `org.tangled.temp.server.listReflog`.
+#[derive(Debug, Clone, PartialEq, Eq, XrpcQuery)]
+#[query(rename_all = "camelCase")]
+pub struct ListReflogParams {
+    pub repo: RepoDid,
+    #[query(rename = "ref")]
+    pub ref_name: Option<RefName>,
+    pub limit: Option<u32>,
+    pub before_id: Option<i64>,
+}
+
+/// Single server-side reflog audit entry returned by
+/// `org.tangled.temp.server.listReflog`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReflogEntryWire {
+    pub id: i64,
+    #[serde(rename = "ref")]
+    pub ref_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    pub source: String,
+    pub created_at: String,
+}
+
+/// Response payload for `org.tangled.temp.server.listReflog`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListReflogOut {
+    pub repo: RepoDid,
+    pub entries: Vec<ReflogEntryWire>,
+}
+
+/// Request payload for `org.tangled.temp.server.restoreReflog`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreReflogInput {
+    pub repo: RepoDid,
+    #[serde(rename = "ref")]
+    pub ref_name: RefName,
+    pub target_oid: String,
+}
+
+/// Response payload for `org.tangled.temp.server.restoreReflog`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreReflogOut {
+    pub repo: RepoDid,
+    #[serde(rename = "ref")]
+    pub ref_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_oid: Option<String>,
+    pub new_oid: String,
+    pub changed: bool,
 }
 
 /// Request payload for `org.tangled.temp.server.ackHandover`.

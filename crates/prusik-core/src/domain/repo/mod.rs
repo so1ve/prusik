@@ -11,8 +11,8 @@ use http::StatusCode;
 use prusik_atproto::repo::account_frame;
 use prusik_atproto::{KeyCodec, multikey_secp256k1, prepare_repo_did, submit_plc_operation};
 use prusik_ports::{
-    HostedRepo, KeyReservation, PortError, RecordWrite, RefUpdate, RemoteSyncAuth, RepoPatch,
-    SwapCondition,
+    HostedRepo, KeyReservation, PortError, RecordWrite, RefUpdate, ReflogContext, ReflogSource,
+    RemoteSyncAuth, RepoPatch, SwapCondition,
 };
 use prusik_protocol::xrpc::types::{EmptyObject, GetRecordParams};
 use prusik_protocol::xrpc::{
@@ -664,6 +664,7 @@ pub async fn set_default_branch(
             ref_updates: Vec::new(),
             new_default_branch: Some(branch.clone()),
             pack: None,
+            reflog: None,
         },
     )
     .await?;
@@ -726,6 +727,10 @@ pub async fn delete_branch(
             ref_updates: vec![ref_update.clone()],
             new_default_branch: None,
             pack: None,
+            reflog: Some(ReflogContext {
+                actor: Some(actor.clone()),
+                source: ReflogSource::DeleteBranch,
+            }),
         },
     )
     .await?;

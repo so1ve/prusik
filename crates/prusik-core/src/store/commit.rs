@@ -16,7 +16,8 @@ use prusik_atproto::repo::{
 };
 use prusik_ports::{
     CommitHead, OutboxEntry, PushCommitTx, PushPack, RecordCommitTx, RecordVersionWrite,
-    RecordWrite, RecordWriteKind, RefSnapshot, RefUpdate, RepoPatch, SignedAtCommit, SwapCondition,
+    RecordWrite, RecordWriteKind, RefSnapshot, RefUpdate, ReflogContext, RepoPatch, SignedAtCommit,
+    SwapCondition,
 };
 use prusik_protocol::xrpc::types::RequestCrawlInput;
 use prusik_protocol::xrpc::{RequestCrawl, XrpcAuth};
@@ -127,6 +128,7 @@ pub struct RefsPushCommit {
     pub ref_updates: Vec<RefUpdate>,
     pub new_default_branch: Option<BranchName>,
     pub pack: Option<PushPack>,
+    pub reflog: Option<ReflogContext>,
 }
 
 /// Result of an atomic ATProto record commit returned by [`commit_records`].
@@ -352,6 +354,7 @@ pub async fn prepare_refs_push_tx(
         record_writes: writes,
         at_commit: Some(prepared.signed),
         outbox: Some(prepared.notify.outbox.clone()),
+        reflog: push.reflog,
     };
 
     Ok((refs_cid, tx, prepared.notify))

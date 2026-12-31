@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use bytes::Bytes;
 use prusik_types::{
     AccountDid, BlobCid, BranchName, ContributionPolicy, HandoverPhase, ImportStatusKind, KnotId,
-    ObjectFormat, RecordCid, RecordCollection, RecordRkey, RepoDid, RepoName, RepoRkey, RepoRole,
-    ServiceDid, Sha256Digest, StorageUsage, Tid, UnixSeconds, Visibility,
+    ObjectFormat, Oid, RecordCid, RecordCollection, RecordRkey, RefName, RepoDid, RepoName,
+    RepoRkey, RepoRole, ServiceDid, Sha256Digest, StorageUsage, Tid, UnixSeconds, Visibility,
 };
 use serde::{Deserialize, Serialize};
 use serde_with::base64::Base64;
@@ -156,6 +156,77 @@ pub struct RecordWrite {
     pub version: Option<RecordVersionWrite>,
 }
 
+/// Origin of a server-side Git reflog entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReflogSource {
+    GitPush,
+    DeleteBranch,
+    ReflogRestore,
+    Import,
+    MirrorSync,
+    System,
+}
+
+impl ReflogSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GitPush => "git-push",
+            Self::DeleteBranch => "delete-branch",
+            Self::ReflogRestore => "reflog-restore",
+            Self::Import => "import",
+            Self::MirrorSync => "mirror-sync",
+            Self::System => "system",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "git-push" => Some(Self::GitPush),
+            "delete-branch" => Some(Self::DeleteBranch),
+            "reflog-restore" => Some(Self::ReflogRestore),
+            "import" => Some(Self::Import),
+            "mirror-sync" => Some(Self::MirrorSync),
+            "system" => Some(Self::System),
+            _ => None,
+        }
+    }
+}
+
+/// Audit context recorded atomically into `git_reflog` when a push transaction
+/// mutates repository refs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReflogContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<AccountDid>,
+    pub source: ReflogSource,
+}
+
+/// Single server-side ref mutation audit record stored in `git_reflog`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReflogEntry {
+    pub id: i64,
+    pub ref_name: RefName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_oid: Option<Oid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_oid: Option<Oid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<AccountDid>,
+    pub source: ReflogSource,
+    pub created_at_secs: UnixSeconds,
+}
+
+/// Paginated query for [`RepoMetaStore::list_reflog`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListReflogQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_name: Option<RefName>,
+    pub limit: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_id: Option<i64>,
+}
+
 /// Atomic Git push transaction: ref CAS + pack/object/commit-graph index +
 /// ATProto commit + outbox.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +238,8 @@ pub struct PushCommitTx {
     pub record_writes: Vec<RecordWrite>,
     pub at_commit: Option<SignedAtCommit>,
     pub outbox: Option<OutboxEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reflog: Option<ReflogContext>,
 }
 
 /// Atomic ATProto record write transaction with `swapRecord` CAS, signed
@@ -633,6 +706,13 @@ pub trait RepoMetaStore: GitMetaReader + MaybeSend + 'static {
         repo: &RepoDid,
         oids: &[Sha256Digest],
     ) -> Result<u64, PortError>;
+
+    /// Lists server-side Git reflog audit entries for `repo`, newest first.
+    async fn list_reflog(
+        &self,
+        repo: &RepoDid,
+        query: ListReflogQuery,
+    ) -> Result<Vec<ReflogEntry>, PortError>;
 
     /// Stages a consistent point-in-time [`crate::RepoGitSnapshot`] of `repo`
     /// directly to shared object storage at `snapshot_key`.

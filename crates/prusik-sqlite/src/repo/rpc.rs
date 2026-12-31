@@ -7,10 +7,10 @@ use std::collections::HashMap;
 use prusik_ports::{
     BlobListPage, CommitGraphPage, CommitGraphQuery, CommitRow, CompactionSwapTx, HandoverRecord,
     HistoricalRecordBlock, HostedRepo, ImportState, ListRecordVersionsQuery, ListRecordsQuery,
-    OutboxEntry, PackIndex, PackLocation, PackMeta, PortError, PrivateOpsPage, PushCommitTx,
-    RecordCidEntry, RecordCommitTx, RecordVersionsPage, RefSnapshot, RepoMaintenanceState,
-    RepoPatch, SignedAtCommit, SocialIndexEntry, SocialStanding, SpaceLease, StoredBlobMeta,
-    StoredLfsObject, StoredRecord,
+    ListReflogQuery, OutboxEntry, PackIndex, PackLocation, PackMeta, PortError, PrivateOpsPage,
+    PushCommitTx, RecordCidEntry, RecordCommitTx, RecordVersionsPage, RefSnapshot, ReflogEntry,
+    RepoMaintenanceState, RepoPatch, SignedAtCommit, SocialIndexEntry, SocialStanding, SpaceLease,
+    StoredBlobMeta, StoredLfsObject, StoredRecord,
 };
 use prusik_types::{
     AccountDid, BlobCid, Oid, RecordCid, RecordCollection, RecordRkey, RepoDid, Sha256Digest,
@@ -598,6 +598,9 @@ impl_repo_op!(TipReq => ("countReachableCommits", u64, RepoOpPolicy::ERROR_META)
 impl_repo_op!(ScheduleCompactionReq => ("scheduleCompaction", (), RepoOpPolicy::ERROR_META_ALARM) |req, session, ctx| {
     git::schedule_compaction(session, ctx.now, req.delay_secs)
 });
+impl_repo_op!(ListReflogQuery => ("listReflog", Vec<ReflogEntry>, RepoOpPolicy::ERROR_META) |query, session, _| {
+    git::list_reflog(session, &query)
+});
 impl_repo_op!(CompactionSwapTx => ("applyCompaction", (), RepoOpPolicy::ERROR_NO_META_ALARM) |swap_tx, session, ctx| {
     git::apply_compaction(session, &swap_tx, ctx.stage_id)
 });
@@ -921,6 +924,7 @@ fn dispatch_repo_rpc_inner<S: SqlSession + ?Sized>(
             TipReq,
             ScheduleCompactionReq,
             CompactionSwapTx,
+            ListReflogQuery,
             // Git LFS
             RecordLfsObjectReq,
             LookupLfsObjectsReq,

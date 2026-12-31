@@ -5,11 +5,14 @@
 use std::future::Future;
 
 use http::header;
-use prusik_protocol::xrpc::types::{AckHandoverInput, CreateInviteCodeInput, RepairHandoverInput};
+use prusik_protocol::xrpc::types::{
+    AckHandoverInput, CreateInviteCodeInput, ListReflogParams, RepairHandoverInput,
+    RestoreReflogInput,
+};
 use prusik_protocol::xrpc::{
     AckHandover, CancelHandover, CreateInviteCode, DescribeKnot, DescribeServer, EndpointSpec,
-    FosterUploadBlob, HandoverRepo, ReMintShadow, RedeemInviteCode, RepairHandover, ResolveHandle,
-    SeedRepo, XrpcEndpoint, XrpcQuery,
+    FosterUploadBlob, HandoverRepo, ListReflog, ReMintShadow, RedeemInviteCode, RepairHandover,
+    ResolveHandle, RestoreReflog, SeedRepo, XrpcEndpoint, XrpcQuery,
 };
 use prusik_types::{AccountDid, RepoDid};
 use serde::Serialize;
@@ -18,7 +21,7 @@ use serde::de::DeserializeOwned;
 use super::unknown_xrpc_method;
 use crate::KnotService;
 use crate::access::jwt;
-use crate::domain::{governance, handover, identity};
+use crate::domain::{governance, handover, identity, reflog};
 use crate::http_types::{
     CoreRequest, CoreResponse, CoreResult, parse_json_body, parse_optional_json_body,
 };
@@ -146,6 +149,23 @@ pub(super) async fn dispatch(
             run_admin_json_op(svc, req, spec, |_, input: handover::ReMintShadowInput| {
                 handover::foster_remint_shadow(svc, input)
             })
+            .await
+        }
+        ListReflog::NSID => {
+            let _admin = jwt::authenticate_admin_jwt_or_basic(svc, req, spec).await?;
+            let q: ListReflogParams = req.parse_query()?;
+            let out = reflog::list_reflog(svc, q).await?;
+            Ok(CoreResponse::ok_json(&out))
+        }
+        RestoreReflog::NSID => {
+            run_admin_json_op(
+                svc,
+                req,
+                spec,
+                |admin, input: RestoreReflogInput| async move {
+                    reflog::restore_reflog(svc, &admin, input).await
+                },
+            )
             .await
         }
         other => Err(unknown_xrpc_method(req, other)),

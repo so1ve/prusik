@@ -1238,6 +1238,7 @@ mod do_bridge_tests {
             record_writes: Vec::new(),
             at_commit: None,
             outbox: None,
+            reflog: None,
         };
         let staged_json = serde_json::to_string(&staged_tx).unwrap();
 
@@ -1375,6 +1376,7 @@ mod do_bridge_tests {
             record_writes: Vec::new(),
             at_commit: None,
             outbox: None,
+            reflog: None,
         };
         let push_out = dispatch_repo_rpc(
             &session,

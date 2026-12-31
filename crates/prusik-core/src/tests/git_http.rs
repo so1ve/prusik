@@ -1536,6 +1536,7 @@ fn inline_lsm_compaction_schedules_and_preserves_keep_refs() {
                     record_writes: Vec::new(),
                     at_commit: None,
                     outbox: None,
+                    reflog: None,
                 },
             )
             .await
@@ -2933,6 +2934,7 @@ fn git_lfs_orphan_gc_sweeps_unverified_and_unreferenced_objects() {
                     record_writes: Vec::new(),
                     at_commit: None,
                     outbox: None,
+                    reflog: None,
                 },
             )
             .await
@@ -3839,6 +3841,7 @@ fn large_repo_upload_pack_and_archive_return_compute_stream_and_execute_stateles
                     record_writes: Vec::new(),
                     at_commit: None,
                     outbox: None,
+                    reflog: None,
                 },
             )
             .await
@@ -4565,6 +4568,7 @@ fn clean_pack_upload_pack_passthrough_streams_v2_and_v1_with_exact_parity_and_fa
             record_writes: Vec::new(),
             at_commit: None,
             outbox: None,
+            reflog: None,
         };
         h.meta.commit_push(&repo_did, keep_push).await.unwrap();
         let tngl_resp = h

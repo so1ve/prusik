@@ -324,6 +324,7 @@ fn inline_push_respects_100_param_cap_delta_upgrade_lookup_and_empty_inline_byte
             attempts: 0,
             next_retry_at_secs: NOW,
         }),
+        reflog: None,
     };
 
     let res = rpc_call(&session, "commitPush", &tx, None);
@@ -443,6 +444,7 @@ fn inline_push_respects_100_param_cap_delta_upgrade_lookup_and_empty_inline_byte
         record_writes: vec![],
         at_commit: None,
         outbox: None,
+        reflog: None,
     };
     decode_ok::<()>(&rpc_call(&session, "commitPush", &upgrade_tx, None).envelope_json);
 
@@ -517,6 +519,7 @@ fn staged_index_preflight_atomic_merge_cas_rollback_and_compaction() {
         record_writes: vec![],
         at_commit: None,
         outbox: None,
+        reflog: None,
     };
     let staged_payload = serde_json::to_string(&staged_push).unwrap();
 
@@ -777,6 +780,7 @@ fn deep_diamond_dag_count_reachable_and_batched_query_commits() {
         record_writes: vec![],
         at_commit: None,
         outbox: None,
+        reflog: None,
     };
     decode_ok::<()>(&rpc_call(&session, "commitPush", &push, None).envelope_json);
 
@@ -1459,6 +1463,7 @@ fn lfs_schedules_and_all_unified_maintenance_rpcs() {
                 record_writes: vec![],
                 at_commit: None,
                 outbox: None,
+                reflog: None,
             },
             None,
         )
@@ -1477,6 +1482,7 @@ fn lfs_schedules_and_all_unified_maintenance_rpcs() {
             record_writes: vec![],
             at_commit: None,
             outbox: None,
+            reflog: None,
         },
         None,
     );
@@ -1552,6 +1558,7 @@ fn lfs_schedules_and_all_unified_maintenance_rpcs() {
                     attempts: 0,
                     next_retry_at_secs: UnixSeconds::new(NOW_SECS + 10),
                 }),
+                reflog: None,
             },
             None,
         )
@@ -1884,6 +1891,7 @@ fn commit_push_pack_clean_invariants() {
         record_writes: vec![],
         at_commit: None,
         outbox: None,
+        reflog: None,
     };
 
     // 1. Initial clean remote import preserves clean = true; ref-only public
@@ -2085,6 +2093,7 @@ fn apply_compaction_pack_clean_invariants() {
                 record_writes: vec![],
                 at_commit: None,
                 outbox: None,
+                reflog: None,
             },
             None,
         )
@@ -2196,6 +2205,7 @@ fn apply_compaction_pack_clean_invariants() {
             record_writes: vec![],
             at_commit: None,
             outbox: None,
+            reflog: None,
         },
         None,
     )
@@ -2275,6 +2285,7 @@ fn apply_compaction_forces_clean_false_on_concurrent_ref_delete_or_force_push() 
                 record_writes: vec![],
                 at_commit: None,
                 outbox: None,
+                reflog: None,
             },
             None,
         )
@@ -2350,6 +2361,7 @@ fn apply_compaction_forces_clean_false_on_concurrent_ref_delete_or_force_push() 
             record_writes: vec![],
             at_commit: None,
             outbox: None,
+            reflog: None,
         },
         None,
     )
@@ -2379,6 +2391,7 @@ fn apply_compaction_forces_clean_false_on_concurrent_ref_delete_or_force_push() 
             record_writes: vec![],
             at_commit: None,
             outbox: None,
+            reflog: None,
         },
         None,
     )
@@ -2443,6 +2456,7 @@ fn lookup_objects_chunks_over_512_oids_and_resolves_deltas() {
             record_writes: vec![],
             at_commit: None,
             outbox: None,
+            reflog: None,
         },
         None,
     )
@@ -2638,6 +2652,7 @@ fn snapshot_export_round_trips_through_ports_decoder_with_pagination() {
             record_writes: vec![],
             at_commit: None,
             outbox: None,
+            reflog: None,
         },
         None,
     )
@@ -2679,6 +2694,7 @@ fn snapshot_export_round_trips_through_ports_decoder_with_pagination() {
             record_writes: vec![],
             at_commit: None,
             outbox: None,
+            reflog: None,
         },
         None,
     )
@@ -2842,6 +2858,7 @@ fn staged_index_chunk_ingest_round_trips_push_compaction_and_cleanup() {
             record_writes: vec![],
             at_commit: None,
             outbox: None,
+            reflog: None,
         },
         Some(push_stage),
     )

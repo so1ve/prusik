@@ -11,6 +11,7 @@ pub(crate) mod handover;
 pub mod identity;
 pub mod lfs;
 pub mod maintenance;
+pub(crate) mod reflog;
 pub(crate) mod repo;
 pub(crate) mod social;
 pub(crate) mod spaces;

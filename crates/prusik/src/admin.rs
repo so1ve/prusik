@@ -6,13 +6,14 @@ use std::time::Duration;
 use clap::{Args, Subcommand};
 use prusik_protocol::xrpc::types::{
     CreateInviteCodeInput, CreateRecordInput, DeleteRecordInput, KnotBlockRecord, KnotMemberRecord,
-    RepairHandoverInput, RepairHandoverOut,
+    ListReflogParams, RepairHandoverInput, RepairHandoverOut, RestoreReflogInput,
 };
 use prusik_protocol::xrpc::{
     CreateInviteCode, CreateRecord, DeleteRecord, DescribeKnot, KNOT_BLOCK_COLLECTION,
-    KNOT_MEMBER_COLLECTION, RepairHandover, XrpcAuth, XrpcClient, XrpcEndpoint, XrpcProcedure,
+    KNOT_MEMBER_COLLECTION, ListReflog, RepairHandover, RestoreReflog, XrpcAuth, XrpcClient,
+    XrpcEndpoint, XrpcProcedure, XrpcQuery,
 };
-use prusik_types::{AccountDid, KnotId, RepoDid};
+use prusik_types::{AccountDid, KnotId, RefName, RepoDid};
 use url::Url;
 
 use crate::http_util::join_url_path_and_query;
@@ -83,6 +84,47 @@ pub enum AdminCommand {
         /// Repository DID to repair (omit to sweep all pending handovers).
         #[arg(value_name = "REPO_DID")]
         repo_did: Option<RepoDid>,
+    },
+
+    /// Inspect or restore server-side Git reflog entries.
+    Reflog {
+        #[command(subcommand)]
+        command: ReflogCommand,
+    },
+}
+
+/// Server-side reflog subcommands under `prusik admin reflog`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum ReflogCommand {
+    /// List recent ref mutations for a repository (newest first).
+    List {
+        #[arg(value_name = "REPO_DID")]
+        repo_did: RepoDid,
+
+        /// Filter entries to a single ref (for example `refs/heads/main`).
+        #[arg(long = "ref", value_name = "REF")]
+        ref_name: Option<RefName>,
+
+        /// Maximum number of entries to return (1..=200).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=200))]
+        limit: Option<u32>,
+
+        /// Return only entries with `id < BEFORE_ID`.
+        #[arg(long, value_name = "ID")]
+        before_id: Option<i64>,
+    },
+
+    /// Restore a public Git ref to a previous OID still present in active
+    /// packs.
+    Restore {
+        #[arg(value_name = "REPO_DID")]
+        repo_did: RepoDid,
+
+        #[arg(value_name = "REF")]
+        ref_name: RefName,
+
+        #[arg(value_name = "TARGET_OID")]
+        target_oid: String,
     },
 }
 
@@ -167,6 +209,26 @@ struct AdminSession<'a> {
 }
 
 impl<'a> AdminSession<'a> {
+    async fn query<Q: XrpcQuery>(
+        self,
+        params: &Q::Params,
+        format_human: impl FnOnce(Q::Output) -> Result<String, String>,
+    ) -> Result<String, String> {
+        let resp = self
+            .client
+            .query_raw::<Q>(params, self.auth)
+            .await
+            .map_err(|e| e.to_string())?;
+        if self.raw_json {
+            return Ok(raw_json_output(&resp.body));
+        }
+
+        let parsed: Q::Output = serde_json::from_slice(&resp.body)
+            .map_err(|e| format!("invalid {} response: {e}", Q::NSID))?;
+
+        format_human(parsed)
+    }
+
     async fn call<P: XrpcProcedure>(
         self,
         input: &P::Input,
@@ -337,5 +399,60 @@ pub async fn run(args: &AdminArgs) -> Result<String, String> {
                 })
                 .await
         }
+
+        AdminCommand::Reflog { command } => match command {
+            ReflogCommand::List {
+                repo_did,
+                ref_name,
+                limit,
+                before_id,
+            } => {
+                let params = ListReflogParams {
+                    repo: repo_did.clone(),
+                    ref_name: ref_name.clone(),
+                    limit: *limit,
+                    before_id: *before_id,
+                };
+                session
+                    .query::<ListReflog>(&params, |out| {
+                        if out.entries.is_empty() {
+                            return Ok("no reflog entries".to_owned());
+                        }
+                        let mut lines = Vec::with_capacity(out.entries.len());
+                        for e in out.entries {
+                            let old = e.old_oid.as_deref().unwrap_or("(none)");
+                            let new = e.new_oid.as_deref().unwrap_or("(deleted)");
+                            let actor = e.actor.as_deref().unwrap_or("-");
+                            lines.push(format!(
+                                "#{} {} {} {} -> {} by {} ({})",
+                                e.id, e.created_at, e.ref_name, old, new, actor, e.source
+                            ));
+                        }
+                        Ok(lines.join("\n"))
+                    })
+                    .await
+            }
+            ReflogCommand::Restore {
+                repo_did,
+                ref_name,
+                target_oid,
+            } => {
+                let input = RestoreReflogInput {
+                    repo: repo_did.clone(),
+                    ref_name: ref_name.clone(),
+                    target_oid: target_oid.clone(),
+                };
+                session
+                    .call::<RestoreReflog>(&input, |out| {
+                        let old = out.old_oid.as_deref().unwrap_or("(none)");
+                        let status = if out.changed { "restored" } else { "unchanged" };
+                        Ok(format!(
+                            "{status} {} on {}: {} -> {}",
+                            out.ref_name, out.repo, old, out.new_oid
+                        ))
+                    })
+                    .await
+            }
+        },
     }
 }

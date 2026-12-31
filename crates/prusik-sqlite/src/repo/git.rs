@@ -4,10 +4,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use prusik_ports::{
-    CommitRow, CompactionIndex, CompactionSwapTx, PackIndex, PackLocation, PackMeta, PackState,
-    PortError, PushCommitTx, RefSnapshot, RefUpdate, refs_snapshot_digest,
+    CommitRow, CompactionIndex, CompactionSwapTx, ListReflogQuery, PackIndex, PackLocation,
+    PackMeta, PackState, PortError, PushCommitTx, RefSnapshot, RefUpdate, ReflogContext,
+    ReflogEntry, ReflogSource, refs_snapshot_digest,
 };
-use prusik_types::{BranchName, ObjectKind, Oid, RefName, RefTransition, UnixSeconds};
+use prusik_types::{AccountDid, BranchName, ObjectKind, Oid, RefName, RefTransition, UnixSeconds};
 
 pub use super::commit_graph::{count_reachable_commits, prefetch_commit_graph, query_commits};
 use super::{atproto, lfs, maintenance, schema};
@@ -17,6 +18,135 @@ use crate::session::{
 };
 
 const OBJECT_LOOKUP_BATCH_SIZE: usize = 512;
+const MAX_REFLOG_ENTRIES: i64 = 1_000;
+const DEFAULT_REFLOG_LIMIT: u32 = 50;
+const MAX_REFLOG_LIMIT: u32 = 200;
+
+impl FromRow for ReflogEntry {
+    fn from_row(row: &SqlRow) -> Result<Self, PortError> {
+        let mut cur = RowCursor::new(row);
+        let id: i64 = cur.next()?;
+        let ref_name: RefName = cur.next()?;
+        let old_hex: Option<String> = cur.next()?;
+        let new_hex: Option<String> = cur.next()?;
+        let actor_str: Option<String> = cur.next()?;
+        let source_str: String = cur.next()?;
+        let created_at_secs: UnixSeconds = cur.next()?;
+
+        let old_oid = old_hex
+            .as_deref()
+            .map(|h| Oid::from_hex(h).map_err(|e| PortError::Corrupt(e.to_string())))
+            .transpose()?;
+        let new_oid = new_hex
+            .as_deref()
+            .map(|h| Oid::from_hex(h).map_err(|e| PortError::Corrupt(e.to_string())))
+            .transpose()?;
+        let actor = actor_str
+            .as_deref()
+            .map(|d| AccountDid::new(d).map_err(|e| PortError::Corrupt(e.to_string())))
+            .transpose()?;
+        let source = ReflogSource::parse(&source_str)
+            .ok_or_else(|| PortError::Corrupt(format!("bad reflog source {source_str}")))?;
+
+        Ok(Self {
+            id,
+            ref_name,
+            old_oid,
+            new_oid,
+            actor,
+            source,
+            created_at_secs,
+        })
+    }
+}
+
+fn append_reflog_entries<S: SqlSession + ?Sized>(
+    tx: &S,
+    now: UnixSeconds,
+    updates: &[RefUpdate],
+    ctx: &ReflogContext,
+) -> Result<(), PortError> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let actor_param = match &ctx.actor {
+        Some(did) => SqlParam::Text(did.as_str()),
+        None => SqlParam::Null,
+    };
+    let source_param = SqlParam::Text(ctx.source.as_str());
+    for upd in updates {
+        let old_hex = upd.transition.old_oid().map(Oid::to_hex);
+        let new_hex = upd.transition.new_oid().map(Oid::to_hex);
+        tx.exec(
+            "INSERT INTO git_reflog (ref_name, old_oid, new_oid, actor, source, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+            &[
+                SqlParam::Text(upd.name.as_str()),
+                old_hex
+                    .as_deref()
+                    .map(SqlParam::Text)
+                    .unwrap_or(SqlParam::Null),
+                new_hex
+                    .as_deref()
+                    .map(SqlParam::Text)
+                    .unwrap_or(SqlParam::Null),
+                actor_param,
+                source_param,
+                SqlParam::from(now),
+            ],
+        )?;
+    }
+    tx.exec(
+        "DELETE FROM git_reflog \
+         WHERE id <= (SELECT id FROM git_reflog ORDER BY id DESC LIMIT 1 OFFSET ?)",
+        &[SqlParam::Int(MAX_REFLOG_ENTRIES)],
+    )?;
+    Ok(())
+}
+
+/// Lists server-side Git reflog entries ordered newest-first (`id DESC`).
+pub fn list_reflog<S: SqlSession + ?Sized>(
+    session: &S,
+    query: &ListReflogQuery,
+) -> Result<Vec<ReflogEntry>, PortError> {
+    let limit = if query.limit == 0 {
+        DEFAULT_REFLOG_LIMIT
+    } else {
+        query.limit.clamp(1, MAX_REFLOG_LIMIT)
+    };
+    match (&query.ref_name, query.before_id) {
+        (Some(ref_name), Some(before_id)) => session.fetch_all(
+            "SELECT id, ref_name, old_oid, new_oid, actor, source, created_at \
+             FROM git_reflog WHERE ref_name = ? AND id < ? \
+             ORDER BY id DESC LIMIT ?",
+            &[
+                SqlParam::Text(ref_name.as_str()),
+                SqlParam::Int(before_id),
+                SqlParam::Int(i64::from(limit)),
+            ],
+        ),
+        (Some(ref_name), None) => session.fetch_all(
+            "SELECT id, ref_name, old_oid, new_oid, actor, source, created_at \
+             FROM git_reflog WHERE ref_name = ? \
+             ORDER BY id DESC LIMIT ?",
+            &[
+                SqlParam::Text(ref_name.as_str()),
+                SqlParam::Int(i64::from(limit)),
+            ],
+        ),
+        (None, Some(before_id)) => session.fetch_all(
+            "SELECT id, ref_name, old_oid, new_oid, actor, source, created_at \
+             FROM git_reflog WHERE id < ? \
+             ORDER BY id DESC LIMIT ?",
+            &[SqlParam::Int(before_id), SqlParam::Int(i64::from(limit))],
+        ),
+        (None, None) => session.fetch_all(
+            "SELECT id, ref_name, old_oid, new_oid, actor, source, created_at \
+             FROM git_reflog ORDER BY id DESC LIMIT ?",
+            &[SqlParam::Int(i64::from(limit))],
+        ),
+    }
+}
 
 const GIT_OBJECTS_UPGRADE_DELTA_CONFLICT_SQL: &str = " ON CONFLICT(oid) DO UPDATE SET \
      pack_id = excluded.pack_id, \
@@ -598,8 +728,11 @@ pub fn commit_push<S: SqlSession + ?Sized>(
     session.transaction(|tx| {
         let meta = schema::require_repo_meta(tx)?;
 
-        // 1. Atomic Ref CAS verification & mutation
+        // 1. Atomic Ref CAS verification & mutation (+ optional audit reflog)
         apply_ref_updates(tx, now, &tx_req.ref_updates)?;
+        if let Some(reflog) = &tx_req.reflog {
+            append_reflog_entries(tx, now, &tx_req.ref_updates, reflog)?;
+        }
 
         // 2. Optional default branch update
         if let Some(branch) = &tx_req.new_default_branch {

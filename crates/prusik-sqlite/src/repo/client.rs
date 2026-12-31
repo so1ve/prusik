@@ -9,9 +9,9 @@ use bytes::Bytes;
 use prusik_ports::{
     BlobListPage, CommitGraphPage, CommitGraphQuery, CommitRow, CompactionSwapTx, GitMetaReader,
     HandoverRecord, HistoricalRecordBlock, HostedRepo, ImportState, ListRecordVersionsQuery,
-    ListRecordsQuery, MaybeSend, OutboxEntry, PackLocation, PackMeta, PortError, PrivateOpsPage,
-    PushCommitTx, RecordCidEntry, RecordCommitTx, RecordVersionsPage, RefSnapshot,
-    RepoMaintenanceState, RepoMetaStore, RepoPatch, SignedAtCommit, SocialIndexEntry,
+    ListRecordsQuery, ListReflogQuery, MaybeSend, OutboxEntry, PackLocation, PackMeta, PortError,
+    PrivateOpsPage, PushCommitTx, RecordCidEntry, RecordCommitTx, RecordVersionsPage, RefSnapshot,
+    ReflogEntry, RepoMaintenanceState, RepoMetaStore, RepoPatch, SignedAtCommit, SocialIndexEntry,
     SocialStanding, SpaceLease, StoredBlobMeta, StoredLfsObject, StoredRecord,
     portable_async_trait,
 };
@@ -591,6 +591,14 @@ impl<T: RepoOpTransport> RepoMetaStore for RepoStoreClient<T> {
                 },
             )
             .await
+    }
+
+    async fn list_reflog(
+        &self,
+        repo: &RepoDid,
+        query: ListReflogQuery,
+    ) -> Result<Vec<ReflogEntry>, PortError> {
+        self.0.exec_repo(repo, query).await
     }
 
     async fn stage_git_snapshot(

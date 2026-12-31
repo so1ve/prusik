@@ -9,11 +9,13 @@ use std::sync::Arc;
 
 use common::{LiveKnot, sign_jwt};
 use http::{StatusCode, header};
-use prusik::admin::{AdminArgs, AdminCommand, MemberCommand, UserCommand, run as run_admin};
+use prusik::admin::{
+    AdminArgs, AdminCommand, MemberCommand, ReflogCommand, UserCommand, run as run_admin,
+};
 use prusik_atproto::K256Signer;
 use prusik_ports::HttpClient;
 use prusik_testutil::MockHttpClient;
-use prusik_types::{AccountDid, AdmissionPolicy, RepoDid};
+use prusik_types::{AccountDid, AdmissionPolicy, ObjectFormat, ObjectKind, Oid, RefName, RepoDid};
 use serde_json::Value;
 use url::Url;
 
@@ -427,6 +429,149 @@ async fn admin_cli_full_lifecycle_against_live_server() {
     assert!(!bin_err.status.success());
     let stderr = String::from_utf8_lossy(&bin_err.stderr);
     assert!(stderr.contains("401") && stderr.contains("AuthenticationRequired"));
+
+    // 7. Server-side reflog records git-receive-pack pushes and supports
+    //    `prusik admin reflog list` + `restore`.
+    let make_commit_pack = |content: &[u8], msg: &str| {
+        let blob_oid = prusik_testutil::git_fixtures::compute_object_oid(
+            ObjectFormat::Sha1,
+            ObjectKind::Blob,
+            content,
+        );
+        let tree = prusik_testutil::git_fixtures::make_tree(&[("100644", "file.txt", blob_oid)]);
+        let tree_oid = prusik_testutil::git_fixtures::compute_object_oid(
+            ObjectFormat::Sha1,
+            ObjectKind::Tree,
+            &tree,
+        );
+        let commit = prusik_testutil::git_fixtures::make_commit(tree_oid, &[], 1_700_000_010, msg);
+        let commit_oid = prusik_testutil::git_fixtures::compute_object_oid(
+            ObjectFormat::Sha1,
+            ObjectKind::Commit,
+            &commit,
+        );
+        let (pack, _) = prusik_testutil::write_pack_from_objects(
+            ObjectFormat::Sha1,
+            &[
+                (ObjectKind::Blob, content),
+                (ObjectKind::Tree, tree.as_slice()),
+                (ObjectKind::Commit, commit.as_slice()),
+            ],
+        );
+        (commit_oid, pack)
+    };
+
+    let (c1, pack1) = make_commit_pack(b"v1\n", "first\n");
+    let (c2, pack2) = make_commit_pack(b"v2\n", "force-push\n");
+    let null = Oid::null(ObjectFormat::Sha1);
+    let main_ref = RefName::new("refs/heads/main").unwrap();
+
+    for (old, new, pack, jti) in [(null, c1, pack1, "rf-push-1"), (c1, c2, pack2, "rf-push-2")] {
+        let body = prusik_testutil::git_fixtures::build_receive_pack_body(
+            old,
+            new,
+            "refs/heads/main",
+            "report-status",
+            &pack,
+        );
+        let tok = sign_jwt(
+            &admin_signer,
+            admin_did.as_str(),
+            repo_did.as_str(),
+            "org.tangled.git.receivePack",
+            jti,
+        );
+        let resp = live
+            .http
+            .post(format!("{}/{repo_did}/git-receive-pack", live.base_url))
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.text().await.unwrap().contains("ok refs/heads/main"));
+    }
+
+    let list_json_str = run_admin(&admin_args(
+        AdminCommand::Reflog {
+            command: ReflogCommand::List {
+                repo_did: repo_did.clone(),
+                ref_name: Some(main_ref.clone()),
+                limit: Some(10),
+                before_id: None,
+            },
+        },
+        true,
+    ))
+    .await
+    .unwrap();
+    let list_json: Value = serde_json::from_str(&list_json_str).unwrap();
+    let entries = list_json["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["newOid"].as_str(), Some(c2.to_hex().as_str()));
+    assert_eq!(entries[0]["oldOid"].as_str(), Some(c1.to_hex().as_str()));
+    assert_eq!(entries[0]["actor"].as_str(), Some(admin_did.as_str()));
+    assert_eq!(entries[0]["source"].as_str(), Some("git-push"));
+    assert_eq!(entries[1]["newOid"].as_str(), Some(c1.to_hex().as_str()));
+    assert!(entries[1]["oldOid"].is_null());
+
+    // Restore refs/heads/main back to c1 via `prusik admin reflog restore`.
+    let restore_out = run_admin(&admin_args(
+        AdminCommand::Reflog {
+            command: ReflogCommand::Restore {
+                repo_did: repo_did.clone(),
+                ref_name: main_ref.clone(),
+                target_oid: c1.to_hex(),
+            },
+        },
+        false,
+    ))
+    .await
+    .unwrap();
+    assert!(restore_out.contains("restored refs/heads/main"));
+    assert_eq!(
+        live.knot
+            .service
+            .meta
+            .list_refs(&repo_did)
+            .await
+            .unwrap()
+            .refs
+            .get(&main_ref),
+        Some(&c1)
+    );
+
+    // Reflog now records the reflog-restore entry at the top.
+    let list_after = run_admin(&admin_args(
+        AdminCommand::Reflog {
+            command: ReflogCommand::List {
+                repo_did: repo_did.clone(),
+                ref_name: Some(main_ref.clone()),
+                limit: Some(5),
+                before_id: None,
+            },
+        },
+        false,
+    ))
+    .await
+    .unwrap();
+    assert!(list_after.contains("(reflog-restore)"));
+
+    // Restoring an unknown OID fails cleanly with 404.
+    let missing_oid_err = run_admin(&admin_args(
+        AdminCommand::Reflog {
+            command: ReflogCommand::Restore {
+                repo_did: repo_did.clone(),
+                ref_name: main_ref,
+                target_oid: "9".repeat(40),
+            },
+        },
+        false,
+    ))
+    .await
+    .unwrap_err();
+    assert!(missing_oid_err.contains("404"), "got: {missing_oid_err}");
 
     drop(live);
 }

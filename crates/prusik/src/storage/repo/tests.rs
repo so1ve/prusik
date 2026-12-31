@@ -87,6 +87,7 @@ async fn concurrent_push_cas_allows_exactly_one_winner() {
                 record_writes: vec![],
                 at_commit: None,
                 outbox: None,
+                reflog: None,
             },
         )
         .await
@@ -108,6 +109,7 @@ async fn concurrent_push_cas_allows_exactly_one_winner() {
                 record_writes: vec![],
                 at_commit: None,
                 outbox: None,
+                reflog: None,
             },
         ),
         store.commit_push(
@@ -125,6 +127,7 @@ async fn concurrent_push_cas_allows_exactly_one_winner() {
                 record_writes: vec![],
                 at_commit: None,
                 outbox: None,
+                reflog: None,
             },
         ),
     );
@@ -199,6 +202,7 @@ async fn disk_reopen_delete_wal_cleanup_and_staged_index_unsupported() {
                     record_writes: Vec::new(),
                     at_commit: None,
                     outbox: None,
+                    reflog: None,
                 },
             )
             .await,
@@ -579,6 +583,7 @@ async fn m2_maintenance_store_methods_and_dirty_repo_tracking() {
                 record_writes: vec![],
                 at_commit: None,
                 outbox: None,
+                reflog: None,
             },
         )
         .await

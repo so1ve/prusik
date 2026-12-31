@@ -8,8 +8,8 @@ use percent_encoding::percent_decode_str;
 use prusik_git::{RemoteDiscovery, discover_remote_refs, ingest_pack, pack_object_key};
 use prusik_ports::{
     HostedRepo, ImportState, LocalForkRequest, PackIndex, PackMeta, PackState, PreparedPackSummary,
-    PushPack, RefSnapshot, RefUpdate, RemoteSyncAuth, RemoteSyncRequest, RemoteSyncSummary,
-    RepoPatch,
+    PushPack, RefSnapshot, RefUpdate, ReflogContext, ReflogSource, RemoteSyncAuth,
+    RemoteSyncRequest, RemoteSyncSummary, RepoPatch,
 };
 use prusik_types::{
     AccountDid, BranchName, ImportStatusKind, ObjectFormat, Oid, RefName, RefTransition, RepoDid,
@@ -667,6 +667,10 @@ async fn commit_imported_state(
             ref_updates,
             new_default_branch: default_branch.clone(),
             pack: imported_pack,
+            reflog: Some(ReflogContext {
+                actor: None,
+                source: ReflogSource::Import,
+            }),
         },
     )
     .await?;
