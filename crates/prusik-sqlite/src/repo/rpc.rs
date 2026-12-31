@@ -5,12 +5,13 @@
 use std::collections::HashMap;
 
 use prusik_ports::{
-    BlobListPage, CommitGraphPage, CommitGraphQuery, CommitRow, CompactionSwapTx, HandoverRecord,
-    HistoricalRecordBlock, HostedRepo, ImportState, ListRecordVersionsQuery, ListRecordsQuery,
-    ListReflogQuery, OutboxEntry, PackIndex, PackLocation, PackMeta, PortError, PrivateOpsPage,
-    PullMirrorState, PushCommitTx, RecordCidEntry, RecordCommitTx, RecordVersionsPage, RefSnapshot, ReflogEntry,
-    RepoMaintenanceState, RepoPatch, SignedAtCommit, SocialIndexEntry, SocialStanding, SpaceLease,
-    StoredBlobMeta, StoredLfsObject, StoredRecord,
+    BlobListPage, CommitGraphPage, CommitGraphQuery, CommitRow, CompactionIndex, CompactionSwapTx,
+    HandoverRecord, HistoricalRecordBlock, HostedRepo, ImportState, ListRecordVersionsQuery,
+    ListRecordsQuery, ListReflogQuery, OutboxEntry, PackIndex, PackLocation, PackMeta, PortError,
+    PrivateOpsPage, PullMirrorState, PushCommitTx, RecordCidEntry, RecordCommitTx,
+    RecordVersionsPage, RefSnapshot, ReflogEntry, RepoMaintenanceState, RepoPatch, SignedAtCommit,
+    SocialIndexEntry, SocialStanding, SpaceLease, StoredBlobMeta, StoredLfsObject, StoredRecord,
+    UNVERIFIED_LFS_INITIAL_DELAY_SECS,
 };
 use prusik_types::{
     AccountDid, BlobCid, Oid, RecordCid, RecordCollection, RecordRkey, RepoDid, Sha256Digest,
@@ -20,10 +21,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 pub use super::client::{RepoOpTransport, RepoStoreClient};
-pub use super::maintenance::{UNREFERENCED_LFS_GRACE_SECS, UNVERIFIED_LFS_INITIAL_DELAY_SECS};
-use super::{atproto, git, lfs, lifecycle, maintenance, schema, social, spaces};
+use super::{atproto, commit_graph, git, lfs, lifecycle, maintenance, schema, social, spaces};
 pub use crate::rpc_util::{AdmitJtiReq, OptB64Bytes};
-use crate::rpc_util::{RpcMethod, encode_err, encode_ok, parse_payload};
+use crate::rpc_util::{RpcMethod, encode_err, encode_ok, parse_payload, unexpected_rpc_error};
 use crate::session::{SqlSession, add_secs_clamped};
 
 /// Policy controlling how a per-repository transport handles a missing
@@ -46,6 +46,7 @@ pub struct RepoOpPolicy {
     pub missing_repo: MissingRepoPolicy,
     pub require_meta: bool,
     pub triggers_maintenance: bool,
+    pub mutates_git: bool,
 }
 
 impl RepoOpPolicy {
@@ -53,43 +54,55 @@ impl RepoOpPolicy {
         missing_repo: MissingRepoPolicy::Error,
         require_meta: false,
         triggers_maintenance: false,
+        mutates_git: false,
     };
 
     pub const ERROR_META: Self = Self {
         missing_repo: MissingRepoPolicy::Error,
         require_meta: true,
         triggers_maintenance: false,
+        mutates_git: false,
     };
 
     pub const ERROR_NO_META_ALARM: Self = Self {
         missing_repo: MissingRepoPolicy::Error,
         require_meta: false,
         triggers_maintenance: true,
+        mutates_git: false,
     };
 
     pub const ERROR_META_ALARM: Self = Self {
         missing_repo: MissingRepoPolicy::Error,
         require_meta: true,
         triggers_maintenance: true,
+        mutates_git: false,
     };
 
     pub const DEFAULT_NO_META: Self = Self {
         missing_repo: MissingRepoPolicy::Default,
         require_meta: false,
         triggers_maintenance: false,
+        mutates_git: false,
     };
 
     pub const CREATE: Self = Self {
         missing_repo: MissingRepoPolicy::Create,
         require_meta: false,
         triggers_maintenance: false,
+        mutates_git: false,
     };
 
     pub const DELETE: Self = Self {
         missing_repo: MissingRepoPolicy::Delete,
         require_meta: false,
         triggers_maintenance: false,
+        mutates_git: true,
     };
+
+    pub const fn with_mutates_git(mut self) -> Self {
+        self.mutates_git = true;
+        self
+    }
 }
 
 /// Runtime context supplied to [`RepoOp::execute`].
@@ -99,6 +112,15 @@ pub struct RepoExecCtx<'a> {
     pub now_micros: u64,
     pub stage_id: Option<&'a str>,
     pub meta: Option<&'a HostedRepo>,
+}
+
+impl RepoExecCtx<'_> {
+    fn repo_did<S: SqlSession + ?Sized>(&self, session: &S) -> Result<RepoDid, PortError> {
+        match self.meta {
+            Some(meta) => Ok(meta.did.clone()),
+            None => Ok(schema::require_repo_meta(session)?.did),
+        }
+    }
 }
 
 /// Metadata emitted when `putImportState` records `ImportStatusKind::Failed`,
@@ -196,8 +218,12 @@ pub struct RepoRpcOutcome {
     pub next_alarm_at_secs: Option<UnixSeconds>,
     #[serde(default)]
     pub clear_alarm: bool,
+    #[serde(default)]
+    pub mutated_git: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed_import: Option<FailedImportInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unexpected_error: Option<String>,
 }
 
 impl RepoRpcOutcome {
@@ -205,13 +231,16 @@ impl RepoRpcOutcome {
         value: &T,
         next_alarm_at_secs: Option<UnixSeconds>,
         clear_alarm: bool,
+        mutated_git: bool,
         failed_import: Option<FailedImportInfo>,
     ) -> Self {
         Self {
             envelope_json: encode_ok(value),
             next_alarm_at_secs,
             clear_alarm,
+            mutated_git,
             failed_import,
+            unexpected_error: None,
         }
     }
 
@@ -220,7 +249,9 @@ impl RepoRpcOutcome {
             envelope_json: encode_err(err),
             next_alarm_at_secs: None,
             clear_alarm: false,
+            mutated_git: false,
             failed_import: None,
+            unexpected_error: unexpected_rpc_error(err),
         }
     }
 }
@@ -234,15 +265,46 @@ macro_rules! define_empty_repo_reqs {
     };
 }
 
-macro_rules! impl_repo_op {
+/// Single-registration macro defining [`RpcMethod`], [`RepoOp`], and the
+/// `RepoDO` string dispatcher (`dispatch_repo_rpc_inner`) in one place so every
+/// operation is registered exactly once.
+macro_rules! define_repo_ops {
     (
-        $ty:ty =>
-        ($method:literal, $resp:ty, $policy:expr) |
-        $req:pat_param,
-        $session:ident,
-        $ctx:pat_param |
-        $body:expr
+        $(
+            $kind:ident $ty:ty => ($method:literal, $resp:ty $(, $policy:expr)?)
+            |$req:pat_param, $session:ident, $ctx:pat_param| $body:block
+        )+
     ) => {
+        $(
+            define_repo_ops!(@impl $kind $ty => ($method, $resp $(, $policy)?) |$req, $session, $ctx| $body);
+        )+
+
+        fn dispatch_repo_rpc_inner<S: SqlSession + ?Sized>(
+            session: &S,
+            method: &str,
+            payload_json: &str,
+            now: UnixSeconds,
+            now_micros: u64,
+            stage_id: Option<&str>,
+        ) -> Result<RepoRpcOutcome, PortError> {
+            match method {
+                $(
+                    <$ty as RpcMethod>::METHOD => dispatch_repo_op::<$ty, _>(
+                        session,
+                        method,
+                        payload_json,
+                        now,
+                        now_micros,
+                        stage_id,
+                    ),
+                )+
+                _ => Err(PortError::Unsupported(format!(
+                    "unknown RepoDO RPC method: {method}"
+                ))),
+            }
+        }
+    };
+    (@impl ok $ty:ty => ($method:literal, $resp:ty, $policy:expr) |$req:pat_param, $session:ident, $ctx:pat_param| $body:block) => {
         impl RpcMethod for $ty {
             const METHOD: &'static str = $method;
             type Response = $resp;
@@ -262,15 +324,7 @@ macro_rules! impl_repo_op {
             }
         }
     };
-    (
-        default
-        $ty:ty =>
-        ($method:literal, $resp:ty) |
-        $req:pat_param,
-        $session:ident,
-        $ctx:pat_param |
-        $body:expr
-    ) => {
+    (@impl default $ty:ty => ($method:literal, $resp:ty) |$req:pat_param, $session:ident, $ctx:pat_param| $body:block) => {
         impl RpcMethod for $ty {
             const METHOD: &'static str = $method;
             type Response = $resp;
@@ -291,6 +345,48 @@ macro_rules! impl_repo_op {
                 let $req = self;
                 let value: $resp = $body?;
                 Ok(RepoOpEffect::ok(value))
+            }
+        }
+    };
+    (@impl effect $ty:ty => ($method:literal, $resp:ty, $policy:expr) |$req:pat_param, $session:ident, $ctx:pat_param| $body:block) => {
+        impl RpcMethod for $ty {
+            const METHOD: &'static str = $method;
+            type Response = $resp;
+        }
+
+        impl RepoOp for $ty {
+            const POLICY: RepoOpPolicy = $policy;
+
+            fn execute<S: SqlSession + ?Sized>(
+                self,
+                $session: &S,
+                $ctx: &RepoExecCtx<'_>,
+            ) -> Result<RepoOpEffect<Self::Response>, PortError> {
+                let $req = self;
+                $body
+            }
+        }
+    };
+    (@impl effect_default $ty:ty => ($method:literal, $resp:ty, $policy:expr) |$req:pat_param, $session:ident, $ctx:pat_param| $body:block) => {
+        impl RpcMethod for $ty {
+            const METHOD: &'static str = $method;
+            type Response = $resp;
+        }
+
+        impl RepoOp for $ty {
+            const POLICY: RepoOpPolicy = $policy;
+
+            fn missing_repo_default() -> Option<Self::Response> {
+                Some(<$resp>::default())
+            }
+
+            fn execute<S: SqlSession + ?Sized>(
+                self,
+                $session: &S,
+                $ctx: &RepoExecCtx<'_>,
+            ) -> Result<RepoOpEffect<Self::Response>, PortError> {
+                let $req = self;
+                $body
             }
         }
     };
@@ -484,34 +580,18 @@ impl RpcMethod for StageGitSnapshotReq {
     type Response = ();
 }
 
-// Repository lifecycle, imports, handover & storage usage
-impl_repo_op!(CreateRepoReq => ("createRepo", (), RepoOpPolicy::CREATE) |req, session, _| {
-    lifecycle::create_repo(session, &req.0)
-});
-impl_repo_op!(default GetRepoReq => ("getRepo", Option<HostedRepo>) |_, session, _| {
-    schema::load_repo_meta(session)
-});
-impl_repo_op!(RepoPatch => ("updateRepo", HostedRepo, RepoOpPolicy::ERROR_NO_META) |patch, session, _| {
-    lifecycle::update_repo(session, patch)
-});
-
-impl RpcMethod for DeleteRepoReq {
-    const METHOD: &'static str = "deleteRepo";
-    type Response = ();
-}
-
-impl RepoOp for DeleteRepoReq {
-    const POLICY: RepoOpPolicy = RepoOpPolicy::DELETE;
-
-    fn missing_repo_default() -> Option<Self::Response> {
-        Some(())
+define_repo_ops! {
+    // Repository lifecycle, imports, handover & storage usage
+    ok CreateRepoReq => ("createRepo", (), RepoOpPolicy::CREATE) |req, session, _| {
+        lifecycle::create_repo(session, &req.0)
     }
-
-    fn execute<S: SqlSession + ?Sized>(
-        self,
-        session: &S,
-        _ctx: &RepoExecCtx<'_>,
-    ) -> Result<RepoOpEffect<Self::Response>, PortError> {
+    default GetRepoReq => ("getRepo", Option<HostedRepo>) |_, session, _| {
+        schema::load_repo_meta(session)
+    }
+    ok RepoPatch => ("updateRepo", HostedRepo, RepoOpPolicy::ERROR_NO_META) |patch, session, _| {
+        lifecycle::update_repo(session, patch)
+    }
+    effect_default DeleteRepoReq => ("deleteRepo", (), RepoOpPolicy::DELETE) |_, session, _| {
         lifecycle::delete_repo(session)?;
         Ok(RepoOpEffect {
             value: (),
@@ -520,38 +600,19 @@ impl RepoOp for DeleteRepoReq {
             failed_import: None,
         })
     }
-}
-
-impl_repo_op!(StorageUsageReq => ("storageUsage", StorageUsage, RepoOpPolicy::ERROR_META) |_, session, _| {
-    lifecycle::storage_usage(session)
-});
-impl_repo_op!(GetImportStateReq => ("getImportState", Option<ImportState>, RepoOpPolicy::ERROR_META) |_, session, _| {
-    lifecycle::get_import_state(session)
-});
-
-impl RpcMethod for ImportState {
-    const METHOD: &'static str = "putImportState";
-    type Response = ();
-}
-
-impl RepoOp for ImportState {
-    const POLICY: RepoOpPolicy = RepoOpPolicy::ERROR_META;
-
-    fn execute<S: SqlSession + ?Sized>(
-        self,
-        session: &S,
-        ctx: &RepoExecCtx<'_>,
-    ) -> Result<RepoOpEffect<Self::Response>, PortError> {
-        let is_failed = lifecycle::put_import_state(session, &self)?;
+    ok StorageUsageReq => ("storageUsage", StorageUsage, RepoOpPolicy::ERROR_META) |_, session, _| {
+        lifecycle::storage_usage(session)
+    }
+    ok GetImportStateReq => ("getImportState", Option<ImportState>, RepoOpPolicy::ERROR_META) |_, session, _| {
+        lifecycle::get_import_state(session)
+    }
+    effect ImportState => ("putImportState", (), RepoOpPolicy::ERROR_META) |state, session, ctx| {
+        let is_failed = lifecycle::put_import_state(session, &state)?;
         let failed_import = if is_failed {
-            let repo_did = match ctx.meta {
-                Some(meta) => meta.did.clone(),
-                None => schema::require_repo_meta(session)?.did,
-            };
             Some(FailedImportInfo {
-                repo_did,
-                source_url: self.source_url,
-                message: self.message,
+                repo_did: ctx.repo_did(session)?,
+                source_url: state.source_url,
+                message: state.message,
             })
         } else {
             None
@@ -563,81 +624,66 @@ impl RepoOp for ImportState {
             failed_import,
         })
     }
-}
+    ok GetHandoverReq => ("getHandover", Option<HandoverRecord>, RepoOpPolicy::ERROR_META) |_, session, _| {
+        lifecycle::get_handover(session)
+    }
+    ok HandoverRecord => ("putHandover", (), RepoOpPolicy::ERROR_META) |record, session, _| {
+        lifecycle::put_handover(session, &record)
+    }
+    ok GetPullMirrorReq => ("getPullMirror", Option<PullMirrorState>, RepoOpPolicy::ERROR_META) |_, session, _| {
+        lifecycle::get_pull_mirror(session)
+    }
+    ok PullMirrorState => ("putPullMirror", (), RepoOpPolicy::ERROR_META_ALARM) |state, session, _| {
+        lifecycle::put_pull_mirror(session, &state)
+    }
+    ok DeletePullMirrorReq => ("deletePullMirror", bool, RepoOpPolicy::ERROR_META_ALARM) |_, session, _| {
+        lifecycle::delete_pull_mirror(session)
+    }
 
-impl_repo_op!(GetHandoverReq => ("getHandover", Option<HandoverRecord>, RepoOpPolicy::ERROR_META) |_, session, _| {
-    lifecycle::get_handover(session)
-});
-impl_repo_op!(HandoverRecord => ("putHandover", (), RepoOpPolicy::ERROR_META) |record, session, _| {
-    lifecycle::put_handover(session, &record)
-});
-impl_repo_op!(GetPullMirrorReq => ("getPullMirror", Option<PullMirrorState>, RepoOpPolicy::ERROR_META) |_, session, _| {
-    lifecycle::get_pull_mirror(session)
-});
-impl_repo_op!(PullMirrorState => ("putPullMirror", (), RepoOpPolicy::ERROR_META_ALARM) |state, session, _| {
-    lifecycle::put_pull_mirror(session, &state)
-});
-impl_repo_op!(DeletePullMirrorReq => ("deletePullMirror", bool, RepoOpPolicy::ERROR_META_ALARM) |_, session, _| {
-    lifecycle::delete_pull_mirror(session)
-});
+    // Git transport, objects, packs & compaction
+    ok PushCommitTx => ("commitPush", (), RepoOpPolicy::ERROR_NO_META_ALARM.with_mutates_git()) |tx_req, session, ctx| {
+        git::commit_push(session, ctx.now, &tx_req, ctx.stage_id)
+    }
+    ok ListRefsReq => ("listRefs", RefSnapshot, RepoOpPolicy::ERROR_NO_META) |_, session, _| {
+        git::list_refs(session)
+    }
+    ok LookupObjectsReq => ("lookupObjects", Vec<PackLocation>, RepoOpPolicy::ERROR_META) |req, session, _| {
+        git::lookup_objects(session, &req.oids, req.max_delta_depth)
+    }
+    ok ListPacksReq => ("listPacks", Vec<PackMeta>, RepoOpPolicy::ERROR_META) |_, session, _| {
+        git::list_packs(session)
+    }
+    ok ListPackHeadersReq => ("listPackHeaders", Vec<PackMeta>, RepoOpPolicy::ERROR_META) |_, session, _| {
+        git::list_pack_headers(session)
+    }
+    ok PrefetchCommitGraphReq => ("prefetchCommitGraph", Vec<CommitRow>, RepoOpPolicy::ERROR_META) |req, session, _| {
+        commit_graph::prefetch_commit_graph(session, &req.starts, &req.stop_at, req.limit)
+    }
+    ok CommitGraphQuery => ("queryCommits", CommitGraphPage, RepoOpPolicy::ERROR_META) |query, session, _| {
+        commit_graph::query_commits(session, &query)
+    }
+    ok TipReq => ("countReachableCommits", u64, RepoOpPolicy::ERROR_META) |req, session, _| {
+        commit_graph::count_reachable_commits(session, req.tip)
+    }
+    ok ScheduleCompactionReq => ("scheduleCompaction", (), RepoOpPolicy::ERROR_META_ALARM) |req, session, ctx| {
+        git::schedule_compaction(session, ctx.now, req.delay_secs)
+    }
+    ok ListReflogQuery => ("listReflog", Vec<ReflogEntry>, RepoOpPolicy::ERROR_META) |query, session, _| {
+        git::list_reflog(session, &query)
+    }
+    ok CompactionSwapTx => ("applyCompaction", (), RepoOpPolicy::ERROR_NO_META_ALARM.with_mutates_git()) |swap_tx, session, ctx| {
+        git::apply_compaction(session, &swap_tx, ctx.stage_id)
+    }
 
-// Git transport, objects, packs & compaction
-impl_repo_op!(PushCommitTx => ("commitPush", (), RepoOpPolicy::ERROR_NO_META_ALARM) |tx_req, session, ctx| {
-    git::commit_push(session, ctx.now, &tx_req, ctx.stage_id)
-});
-impl_repo_op!(ListRefsReq => ("listRefs", RefSnapshot, RepoOpPolicy::ERROR_NO_META) |_, session, _| {
-    git::list_refs(session)
-});
-impl_repo_op!(LookupObjectsReq => ("lookupObjects", Vec<PackLocation>, RepoOpPolicy::ERROR_META) |req, session, _| {
-    git::lookup_objects(session, &req.oids, req.max_delta_depth)
-});
-impl_repo_op!(ListPacksReq => ("listPacks", Vec<PackMeta>, RepoOpPolicy::ERROR_META) |_, session, _| {
-    git::list_packs(session)
-});
-impl_repo_op!(ListPackHeadersReq => ("listPackHeaders", Vec<PackMeta>, RepoOpPolicy::ERROR_META) |_, session, _| {
-    git::list_pack_headers(session)
-});
-impl_repo_op!(PrefetchCommitGraphReq => ("prefetchCommitGraph", Vec<CommitRow>, RepoOpPolicy::ERROR_META) |req, session, _| {
-    git::prefetch_commit_graph(session, &req.starts, &req.stop_at, req.limit)
-});
-impl_repo_op!(CommitGraphQuery => ("queryCommits", CommitGraphPage, RepoOpPolicy::ERROR_META) |query, session, _| {
-    git::query_commits(session, &query)
-});
-impl_repo_op!(TipReq => ("countReachableCommits", u64, RepoOpPolicy::ERROR_META) |req, session, _| {
-    git::count_reachable_commits(session, req.tip)
-});
-impl_repo_op!(ScheduleCompactionReq => ("scheduleCompaction", (), RepoOpPolicy::ERROR_META_ALARM) |req, session, ctx| {
-    git::schedule_compaction(session, ctx.now, req.delay_secs)
-});
-impl_repo_op!(ListReflogQuery => ("listReflog", Vec<ReflogEntry>, RepoOpPolicy::ERROR_META) |query, session, _| {
-    git::list_reflog(session, &query)
-});
-impl_repo_op!(CompactionSwapTx => ("applyCompaction", (), RepoOpPolicy::ERROR_NO_META_ALARM) |swap_tx, session, ctx| {
-    git::apply_compaction(session, &swap_tx, ctx.stage_id)
-});
-
-// Git LFS
-impl_repo_op!(RecordLfsObjectReq => ("recordLfsObject", (), RepoOpPolicy::ERROR_META_ALARM) |req, session, ctx| {
-    lfs::record_lfs_object(session, req.oid, req.size, ctx.now)
-});
-
-impl RpcMethod for LookupLfsObjectsReq {
-    const METHOD: &'static str = "lookupLfsObjects";
-    type Response = HashMap<Sha256Digest, u64>;
-}
-
-impl RepoOp for LookupLfsObjectsReq {
-    const POLICY: RepoOpPolicy = RepoOpPolicy::ERROR_META;
-
-    fn execute<S: SqlSession + ?Sized>(
-        self,
-        session: &S,
-        ctx: &RepoExecCtx<'_>,
-    ) -> Result<RepoOpEffect<Self::Response>, PortError> {
-        let found = lfs::lookup_lfs_objects(session, &self.oids)?;
-        let missing = self.oids.iter().any(|oid| !found.contains_key(oid));
+    // Git LFS
+    ok RecordLfsObjectReq => ("recordLfsObject", (), RepoOpPolicy::ERROR_META_ALARM) |req, session, ctx| {
+        lfs::record_lfs_object(session, req.oid, req.size, ctx.now)
+    }
+    effect LookupLfsObjectsReq => ("lookupLfsObjects", HashMap<Sha256Digest, u64>, RepoOpPolicy::ERROR_META) |req, session, ctx| {
+        let found = lfs::lookup_lfs_objects(session, &req.oids)?;
+        let missing = req.oids.iter().any(|oid| !found.contains_key(oid));
         if missing {
-            let due_at = add_secs_clamped(ctx.now, UNVERIFIED_LFS_INITIAL_DELAY_SECS);
+            let due_at = add_secs_clamped(ctx.now, UNVERIFIED_LFS_INITIAL_DELAY_SECS as u64);
             maintenance::schedule_lfs_unverified_due(session, due_at)?;
         }
         Ok(RepoOpEffect {
@@ -647,185 +693,195 @@ impl RepoOp for LookupLfsObjectsReq {
             failed_import: None,
         })
     }
-}
+    ok ListLfsObjectsReq => ("listLfsObjects", Vec<StoredLfsObject>, RepoOpPolicy::ERROR_META) |_, session, _| {
+        lfs::list_lfs_objects(session)
+    }
+    ok DeleteLfsObjectsReq => ("deleteLfsObjects", u64, RepoOpPolicy::ERROR_META) |req, session, _| {
+        lfs::delete_lfs_objects(session, &req.oids)
+    }
 
-impl_repo_op!(ListLfsObjectsReq => ("listLfsObjects", Vec<StoredLfsObject>, RepoOpPolicy::ERROR_META) |_, session, _| {
-    lfs::list_lfs_objects(session)
-});
-impl_repo_op!(DeleteLfsObjectsReq => ("deleteLfsObjects", u64, RepoOpPolicy::ERROR_META) |req, session, _| {
-    lfs::delete_lfs_objects(session, &req.oids)
-});
+    // ATProto records, blobs, social, JTI & outbox
+    ok RecordCommitTx => ("commitRecords", (), RepoOpPolicy::ERROR_NO_META_ALARM) |tx_req, session, ctx| {
+        atproto::commit_records(session, ctx.now, &tx_req)
+    }
+    default GetRecordReq => ("getRecord", Option<StoredRecord>) |req, session, _| {
+        atproto::record(session, req.collection, req.rkey)
+    }
+    default ListRecordsQuery => ("listRecords", Vec<StoredRecord>) |query, session, _| {
+        atproto::list_records(session, &query)
+    }
+    default AllRecordsReq => ("allRecords", Vec<StoredRecord>) |_, session, _| {
+        atproto::load_all_records(session)
+    }
+    default ListRecordCidsReq => ("listRecordCids", Vec<RecordCidEntry>) |_, session, _| {
+        atproto::list_record_cids(session)
+    }
+    default ListRecordVersionsQuery => ("listRecordVersions", RecordVersionsPage) |query, session, _| {
+        atproto::list_record_versions(session, &query)
+    }
+    default HistoricalRecordBlocksReq => ("historicalRecordBlocks", Vec<HistoricalRecordBlock>) |req, session, _| {
+        atproto::historical_record_blocks(session, &req.cids)
+    }
+    default CollectionsReq => ("collections", Vec<RecordCollection>) |_, session, _| {
+        atproto::collections(session)
+    }
+    default HeadReq => ("head", Option<SignedAtCommit>) |_, session, _| {
+        atproto::load_head(session)
+    }
+    default ExportCarReq => ("exportCar", OptB64Bytes) |req, session, _| {
+        atproto::export_car(session, req.path_filter.as_deref()).map(OptB64Bytes)
+    }
+    ok StoredBlobMeta => ("registerBlob", (), RepoOpPolicy::ERROR_META) |blob, session, _| {
+        atproto::register_blob(session, &blob)
+    }
+    default BlobCidReq => ("getBlobMeta", Option<StoredBlobMeta>) |req, session, _| {
+        atproto::get_blob_meta(session, req.cid)
+    }
+    ok ListBlobsReq => ("listBlobs", BlobListPage, RepoOpPolicy::ERROR_META) |req, session, _| {
+        atproto::list_blobs(session, req.since, req.cursor.as_deref(), req.limit)
+    }
+    ok AdmitJtiReq => ("admitJti", bool, RepoOpPolicy::ERROR_NO_META) |req, session, ctx| {
+        atproto::admit_jti(session, &req.issuer, &req.jti, req.expires_micros, ctx.now_micros)
+    }
+    ok ActorReq => ("socialStanding", SocialStanding, RepoOpPolicy::ERROR_NO_META) |req, session, _| {
+        social::social_standing(session, &req.actor)
+    }
+    default GetSocialEntryReq => ("getSocialEntry", Option<SocialIndexEntry>) |req, session, _| {
+        social::get_social_entry(session, req.collection, req.rkey)
+    }
+    default ListSocialEntriesReq => ("listSocialEntries", Vec<SocialIndexEntry>) |req, session, _| {
+        social::list_social_entries(session, &req.collection)
+    }
+    default MaxNumericSocialRkeyReq => ("maxNumericSocialRkey", u32) |req, session, _| {
+        social::max_numeric_social_rkey(session, &req.collection)
+    }
+    ok ListPrivateOpsReq => ("listPrivateOps", PrivateOpsPage, RepoOpPolicy::ERROR_META) |req, session, _| {
+        atproto::list_private_ops(session, req.since, req.limit)
+    }
+    ok RevReq => ("markOutboxDelivered", (), RepoOpPolicy::ERROR_META_ALARM) |req, session, _| {
+        atproto::mark_outbox_delivered(session, req.rev)
+    }
 
-// ATProto records, blobs, social, JTI & outbox
-impl_repo_op!(RecordCommitTx => ("commitRecords", (), RepoOpPolicy::ERROR_NO_META_ALARM) |tx_req, session, ctx| {
-    atproto::commit_records(session, ctx.now, &tx_req)
-});
-impl_repo_op!(default GetRecordReq => ("getRecord", Option<StoredRecord>) |req, session, _| {
-    atproto::record(session, req.collection, req.rkey)
-});
-impl_repo_op!(default ListRecordsQuery => ("listRecords", Vec<StoredRecord>) |query, session, _| {
-    atproto::list_records(session, &query)
-});
-impl_repo_op!(default AllRecordsReq => ("allRecords", Vec<StoredRecord>) |_, session, _| {
-    atproto::load_all_records(session)
-});
-impl_repo_op!(default ListRecordCidsReq => ("listRecordCids", Vec<RecordCidEntry>) |_, session, _| {
-    atproto::list_record_cids(session)
-});
-impl_repo_op!(default ListRecordVersionsQuery => ("listRecordVersions", RecordVersionsPage) |query, session, _| {
-    atproto::list_record_versions(session, &query)
-});
-impl_repo_op!(default HistoricalRecordBlocksReq => ("historicalRecordBlocks", Vec<HistoricalRecordBlock>) |req, session, _| {
-    atproto::historical_record_blocks(session, &req.cids)
-});
-impl_repo_op!(default CollectionsReq => ("collections", Vec<RecordCollection>) |_, session, _| {
-    atproto::collections(session)
-});
-impl_repo_op!(default HeadReq => ("head", Option<SignedAtCommit>) |_, session, _| {
-    atproto::load_head(session)
-});
-impl_repo_op!(default ExportCarReq => ("exportCar", OptB64Bytes) |req, session, _| {
-    atproto::export_car(session, req.path_filter.as_deref()).map(OptB64Bytes)
-});
-impl_repo_op!(StoredBlobMeta => ("registerBlob", (), RepoOpPolicy::ERROR_META) |blob, session, _| {
-    atproto::register_blob(session, &blob)
-});
-impl_repo_op!(default BlobCidReq => ("getBlobMeta", Option<StoredBlobMeta>) |req, session, _| {
-    atproto::get_blob_meta(session, req.cid)
-});
-impl_repo_op!(ListBlobsReq => ("listBlobs", BlobListPage, RepoOpPolicy::ERROR_META) |req, session, _| {
-    atproto::list_blobs(session, req.since, req.cursor.as_deref(), req.limit)
-});
-impl_repo_op!(AdmitJtiReq => ("admitJti", bool, RepoOpPolicy::ERROR_NO_META) |req, session, ctx| {
-    atproto::admit_jti(session, &req.issuer, &req.jti, req.expires_micros, ctx.now_micros)
-});
-impl_repo_op!(ActorReq => ("socialStanding", SocialStanding, RepoOpPolicy::ERROR_NO_META) |req, session, _| {
-    social::social_standing(session, &req.actor)
-});
-impl_repo_op!(default GetSocialEntryReq => ("getSocialEntry", Option<SocialIndexEntry>) |req, session, _| {
-    social::get_social_entry(session, req.collection, req.rkey)
-});
-impl_repo_op!(default ListSocialEntriesReq => ("listSocialEntries", Vec<SocialIndexEntry>) |req, session, _| {
-    social::list_social_entries(session, &req.collection)
-});
-impl_repo_op!(default MaxNumericSocialRkeyReq => ("maxNumericSocialRkey", u32) |req, session, _| {
-    social::max_numeric_social_rkey(session, &req.collection)
-});
-impl_repo_op!(ListPrivateOpsReq => ("listPrivateOps", PrivateOpsPage, RepoOpPolicy::ERROR_META) |req, session, _| {
-    atproto::list_private_ops(session, req.since, req.limit)
-});
-impl_repo_op!(RevReq => ("markOutboxDelivered", (), RepoOpPolicy::ERROR_META_ALARM) |req, session, _| {
-    atproto::mark_outbox_delivered(session, req.rev)
-});
+    // Private space leases
+    ok SpaceLease => ("upsertLease", SpaceLease, RepoOpPolicy::ERROR_META) |lease, session, _| {
+        spaces::upsert_lease(session, lease)
+    }
+    ok ListLeasesReq => ("listLeases", Vec<SpaceLease>, RepoOpPolicy::ERROR_META) |_, session, _| {
+        spaces::list_leases(session)
+    }
+    ok RevokeExpiredLeasesReq => ("revokeExpiredLeases", u64, RepoOpPolicy::ERROR_META) |req, session, _| {
+        spaces::revoke_expired_leases(session, req.now)
+    }
 
-// Private space leases
-impl_repo_op!(SpaceLease => ("upsertLease", SpaceLease, RepoOpPolicy::ERROR_META) |lease, session, _| {
-    spaces::upsert_lease(session, lease)
-});
-impl_repo_op!(ListLeasesReq => ("listLeases", Vec<SpaceLease>, RepoOpPolicy::ERROR_META) |_, session, _| {
-    spaces::list_leases(session)
-});
-impl_repo_op!(RevokeExpiredLeasesReq => ("revokeExpiredLeases", u64, RepoOpPolicy::ERROR_META) |req, session, _| {
-    spaces::revoke_expired_leases(session, req.now)
-});
-
-// Unified M2 maintenance operations
-impl_repo_op!(GetMaintenanceStateReq => ("getMaintenanceState", RepoMaintenanceState, RepoOpPolicy::ERROR_META) |_, session, _| {
-    maintenance::get_maintenance_state(session)
-});
-impl_repo_op!(RepoMaintenanceState => ("putMaintenanceState", (), RepoOpPolicy::ERROR_META_ALARM) |state, session, _| {
-    maintenance::put_maintenance_state(session, &state)
-});
-impl_repo_op!(NextMaintenanceDueAtReq => ("nextMaintenanceDueAt", Option<UnixSeconds>, RepoOpPolicy::ERROR_META) |_, session, _| {
-    maintenance::next_maintenance_due_at(session)
-});
-impl_repo_op!(ListPendingOutboxReq => ("listPendingOutbox", Vec<OutboxEntry>, RepoOpPolicy::ERROR_META) |req, session, ctx| {
-    let loaded;
-    let meta = match ctx.meta {
-        Some(meta) => meta,
-        None => {
-            loaded = schema::require_repo_meta(session)?;
-            &loaded
-        }
-    };
-    maintenance::list_pending_outbox(session, &meta.did, req.now, req.limit)
-});
-impl_repo_op!(RecordOutboxFailureReq => ("recordOutboxFailure", (), RepoOpPolicy::ERROR_META_ALARM) |req, session, _| {
-    maintenance::record_outbox_failure(session, req.rev, req.next_retry_at)
-});
-impl_repo_op!(TakeDueCompactionReq => ("takeDueCompaction", bool, RepoOpPolicy::ERROR_META_ALARM) |req, session, _| {
-    maintenance::take_due_compaction(session, req.now)
-});
-impl_repo_op!(ExpiredRetiringPacksReq => ("expiredRetiringPacks", Vec<PackMeta>, RepoOpPolicy::ERROR_META) |req, session, _| {
-    maintenance::expired_retiring_packs(session, req.now, req.limit)
-});
-
-impl RpcMethod for DeleteRetiredPacksReq {
-    const METHOD: &'static str = "deleteRetiredPacks";
-    type Response = u64;
-}
-
-impl RepoOp for DeleteRetiredPacksReq {
-    const POLICY: RepoOpPolicy = RepoOpPolicy::ERROR_META;
-
-    fn execute<S: SqlSession + ?Sized>(
-        self,
-        session: &S,
-        _ctx: &RepoExecCtx<'_>,
-    ) -> Result<RepoOpEffect<Self::Response>, PortError> {
-        if self.pack_ids.is_empty() {
+    // Unified M2 maintenance operations
+    ok GetMaintenanceStateReq => ("getMaintenanceState", RepoMaintenanceState, RepoOpPolicy::ERROR_META) |_, session, _| {
+        maintenance::get_maintenance_state(session)
+    }
+    ok RepoMaintenanceState => ("putMaintenanceState", (), RepoOpPolicy::ERROR_META_ALARM) |state, session, _| {
+        maintenance::put_maintenance_state(session, &state)
+    }
+    ok NextMaintenanceDueAtReq => ("nextMaintenanceDueAt", Option<UnixSeconds>, RepoOpPolicy::ERROR_META) |_, session, _| {
+        maintenance::next_maintenance_due_at(session)
+    }
+    ok ListPendingOutboxReq => ("listPendingOutbox", Vec<OutboxEntry>, RepoOpPolicy::ERROR_META) |req, session, ctx| {
+        let repo_did = ctx.repo_did(session)?;
+        maintenance::list_pending_outbox(session, &repo_did, req.now, req.limit)
+    }
+    ok RecordOutboxFailureReq => ("recordOutboxFailure", (), RepoOpPolicy::ERROR_META_ALARM) |req, session, _| {
+        maintenance::record_outbox_failure(session, req.rev, req.next_retry_at)
+    }
+    ok TakeDueCompactionReq => ("takeDueCompaction", bool, RepoOpPolicy::ERROR_META_ALARM) |req, session, _| {
+        maintenance::take_due_compaction(session, req.now)
+    }
+    ok ExpiredRetiringPacksReq => ("expiredRetiringPacks", Vec<PackMeta>, RepoOpPolicy::ERROR_META) |req, session, _| {
+        maintenance::expired_retiring_packs(session, req.now, req.limit)
+    }
+    effect DeleteRetiredPacksReq => ("deleteRetiredPacks", u64, RepoOpPolicy::ERROR_META) |req, session, _| {
+        if req.pack_ids.is_empty() {
             return Ok(RepoOpEffect::ok(0));
         }
-        let deleted = maintenance::delete_retired_packs(session, &self.pack_ids)?;
+        let deleted = maintenance::delete_retired_packs(session, &req.pack_ids)?;
         Ok(RepoOpEffect::with_alarm(deleted))
     }
-}
-
-impl RpcMethod for DeferRetiringPacksReq {
-    const METHOD: &'static str = "deferRetiringPacks";
-    type Response = ();
-}
-
-impl RepoOp for DeferRetiringPacksReq {
-    const POLICY: RepoOpPolicy = RepoOpPolicy::ERROR_META;
-
-    fn execute<S: SqlSession + ?Sized>(
-        self,
-        session: &S,
-        _ctx: &RepoExecCtx<'_>,
-    ) -> Result<RepoOpEffect<Self::Response>, PortError> {
-        if self.pack_ids.is_empty() {
+    effect DeferRetiringPacksReq => ("deferRetiringPacks", (), RepoOpPolicy::ERROR_META) |req, session, _| {
+        if req.pack_ids.is_empty() {
             return Ok(RepoOpEffect::ok(()));
         }
-        maintenance::defer_retiring_packs(session, &self.pack_ids, self.new_retiring_at)?;
+        maintenance::defer_retiring_packs(session, &req.pack_ids, req.new_retiring_at)?;
         Ok(RepoOpEffect::with_alarm(()))
     }
 }
 
-/// Validates a staged `commitPush` payload before streaming its out-of-band
-/// pack index from object storage: verifies `repo_meta` exists and all ref CAS
-/// preconditions hold, returning the target `pack_id`.
-pub fn preflight_staged_push<S: SqlSession + ?Sized>(
+/// Preflight classification for a `RepoDO` RPC payload indicating whether the
+/// host must perform async object-storage streaming (snapshot upload or
+/// out-of-band staged index download) instead of or before calling
+/// [`dispatch_repo_rpc`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StagedRpcPlan {
+    Direct,
+    Snapshot {
+        snapshot_key: String,
+        include_commits: bool,
+    },
+    Staged {
+        index_key: String,
+    },
+}
+
+/// Inspects a `RepoDO` RPC `(method, payload_json)` for host-streamed R2
+/// operations (`stageGitSnapshot`, staged `commitPush`, and staged
+/// `applyCompaction`), running fast preflight validation (`repo_meta`
+/// existence, plus ref CAS checks for `commitPush`) before the host streams
+/// any object-storage payload.
+pub fn prepare_staged_repo_rpc<S: SqlSession + ?Sized>(
     session: &S,
+    method: &str,
     payload_json: &str,
-) -> Result<String, PortError> {
-    let tx_req: PushCommitTx = parse_payload(<PushCommitTx as RpcMethod>::METHOD, payload_json)?;
-    let pack = tx_req.pack.as_ref().ok_or_else(|| {
-        PortError::InvalidInput("preflight_staged_push requires a staged pack".to_owned())
-    })?;
-    if !matches!(pack.index, PackIndex::Staged { .. }) {
-        return Err(PortError::InvalidInput(
-            "preflight_staged_push requires PackIndex::Staged".to_owned(),
-        ));
+) -> Result<StagedRpcPlan, PortError> {
+    match method {
+        <StageGitSnapshotReq as RpcMethod>::METHOD => {
+            let req: StageGitSnapshotReq = parse_payload(method, payload_json)?;
+            if req.snapshot_key.is_empty() {
+                return Err(PortError::InvalidInput(
+                    "snapshot_key must be a non-empty string".to_owned(),
+                ));
+            }
+            Ok(StagedRpcPlan::Snapshot {
+                snapshot_key: req.snapshot_key,
+                include_commits: req.include_commits,
+            })
+        }
+        <PushCommitTx as RpcMethod>::METHOD => {
+            if !payload_json.contains("\"staged\"") {
+                return Ok(StagedRpcPlan::Direct);
+            }
+            let tx_req: PushCommitTx = parse_payload(method, payload_json)?;
+            let Some(PackIndex::Staged { index_key }) = tx_req.pack.as_ref().map(|p| &p.index)
+            else {
+                return Ok(StagedRpcPlan::Direct);
+            };
+            session.transaction(|tx| {
+                schema::require_repo_meta(tx)?;
+                git::verify_ref_updates_cas(tx, &tx_req.ref_updates)?;
+                Ok(())
+            })?;
+            Ok(StagedRpcPlan::Staged {
+                index_key: index_key.clone(),
+            })
+        }
+        <CompactionSwapTx as RpcMethod>::METHOD => {
+            if !payload_json.contains("\"staged\"") {
+                return Ok(StagedRpcPlan::Direct);
+            }
+            let swap: CompactionSwapTx = parse_payload(method, payload_json)?;
+            let CompactionIndex::Staged { index_key } = swap.objects else {
+                return Ok(StagedRpcPlan::Direct);
+            };
+            schema::require_repo_meta(session)?;
+            Ok(StagedRpcPlan::Staged { index_key })
+        }
+        _ => Ok(StagedRpcPlan::Direct),
     }
-
-    session.transaction(|tx| {
-        schema::require_repo_meta(tx)?;
-        git::verify_ref_updates_cas(tx, &tx_req.ref_updates)?;
-        Ok(())
-    })?;
-
-    Ok(pack.meta.pack_id.clone())
 }
 
 fn dispatch_repo_op<O: RepoOp, S: SqlSession + ?Sized>(
@@ -848,37 +904,9 @@ fn dispatch_repo_op<O: RepoOp, S: SqlSession + ?Sized>(
         &effect.value,
         next_alarm,
         effect.clear_alarm,
+        O::POLICY.mutates_git,
         effect.failed_import,
     ))
-}
-
-macro_rules! dispatch_repo_ops {
-    (
-        $session:expr,
-        $method:expr,
-        $payload:expr,
-        $now:expr,
-        $now_micros:expr,
-        $stage_id:expr,
-        [ $($op:ty),+ $(,)? ]
-    ) => {
-        match $method {
-            $(
-                <$op as RpcMethod>::METHOD => dispatch_repo_op::<$op, _>(
-                    $session,
-                    $method,
-                    $payload,
-                    $now,
-                    $now_micros,
-                    $stage_id,
-                ),
-            )+
-            _ => Err(PortError::Unsupported(format!(
-                "unknown RepoDO RPC method: {}",
-                $method
-            ))),
-        }
-    };
 }
 
 /// Dispatches a `RepoDO` JSON RPC method against `session` and returns the
@@ -894,91 +922,11 @@ pub fn dispatch_repo_rpc<S: SqlSession + ?Sized>(
 ) -> RepoRpcOutcome {
     match dispatch_repo_rpc_inner(session, method, payload_json, now, now_micros, stage_id) {
         Ok(outcome) => outcome,
-        Err(err) => RepoRpcOutcome::err(&err),
+        Err(err) => {
+            if let Some(sid) = stage_id {
+                let _ = session.transaction(|tx| schema::clear_staged_index(tx, sid));
+            }
+            RepoRpcOutcome::err(&err)
+        }
     }
-}
-
-fn dispatch_repo_rpc_inner<S: SqlSession + ?Sized>(
-    session: &S,
-    method: &str,
-    payload_json: &str,
-    now: UnixSeconds,
-    now_micros: u64,
-    stage_id: Option<&str>,
-) -> Result<RepoRpcOutcome, PortError> {
-    dispatch_repo_ops!(
-        session,
-        method,
-        payload_json,
-        now,
-        now_micros,
-        stage_id,
-        [
-            // Repository lifecycle, imports, handover & storage usage
-            CreateRepoReq,
-            GetRepoReq,
-            RepoPatch,
-            DeleteRepoReq,
-            StorageUsageReq,
-            GetImportStateReq,
-            ImportState,
-            GetHandoverReq,
-            HandoverRecord,
-            GetPullMirrorReq,
-            PullMirrorState,
-            DeletePullMirrorReq,
-            // Git transport, objects, packs & compaction
-            PushCommitTx,
-            ListRefsReq,
-            LookupObjectsReq,
-            ListPacksReq,
-            ListPackHeadersReq,
-            PrefetchCommitGraphReq,
-            CommitGraphQuery,
-            TipReq,
-            ScheduleCompactionReq,
-            CompactionSwapTx,
-            ListReflogQuery,
-            // Git LFS
-            RecordLfsObjectReq,
-            LookupLfsObjectsReq,
-            ListLfsObjectsReq,
-            DeleteLfsObjectsReq,
-            // ATProto records, blobs, social, JTI & outbox
-            RecordCommitTx,
-            GetRecordReq,
-            ListRecordsQuery,
-            AllRecordsReq,
-            ListRecordCidsReq,
-            ListRecordVersionsQuery,
-            HistoricalRecordBlocksReq,
-            CollectionsReq,
-            HeadReq,
-            ExportCarReq,
-            StoredBlobMeta,
-            BlobCidReq,
-            ListBlobsReq,
-            AdmitJtiReq,
-            ActorReq,
-            GetSocialEntryReq,
-            ListSocialEntriesReq,
-            MaxNumericSocialRkeyReq,
-            ListPrivateOpsReq,
-            RevReq,
-            // Private space leases
-            SpaceLease,
-            ListLeasesReq,
-            RevokeExpiredLeasesReq,
-            // Unified M2 maintenance operations
-            GetMaintenanceStateReq,
-            RepoMaintenanceState,
-            NextMaintenanceDueAtReq,
-            ListPendingOutboxReq,
-            RecordOutboxFailureReq,
-            TakeDueCompactionReq,
-            ExpiredRetiringPacksReq,
-            DeleteRetiredPacksReq,
-            DeferRetiringPacksReq,
-        ]
-    )
 }

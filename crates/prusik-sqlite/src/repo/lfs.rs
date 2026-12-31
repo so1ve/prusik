@@ -2,10 +2,10 @@
 
 use std::collections::HashMap;
 
-use prusik_ports::{PortError, StoredLfsObject};
+use prusik_ports::{LFS_GC_GRACE_SECS, PortError, StoredLfsObject};
 use prusik_types::{Sha256Digest, UnixSeconds};
 
-use super::maintenance::{self, UNREFERENCED_LFS_GRACE_SECS};
+use super::maintenance;
 use crate::session::{
     SqlExt, SqlParam, SqlSession, add_secs_clamped, encode_json_array, impl_from_row, sat_i64,
 };
@@ -17,8 +17,8 @@ impl_from_row!(StoredLfsObject {
 });
 
 /// Records a verified LFS object and schedules an unreferenced LFS GC pass
-/// after [`UNREFERENCED_LFS_GRACE_SECS`] (folding with any earlier pending due
-/// time in `repo_maintenance_state`).
+/// after [`LFS_GC_GRACE_SECS`] (folding with any earlier pending due time in
+/// `repo_maintenance_state`).
 pub fn record_lfs_object<S: SqlSession + ?Sized>(
     session: &S,
     oid: Sha256Digest,
@@ -26,7 +26,7 @@ pub fn record_lfs_object<S: SqlSession + ?Sized>(
     now: UnixSeconds,
 ) -> Result<(), PortError> {
     let hex = oid.to_hex();
-    let due_at = add_secs_clamped(now, UNREFERENCED_LFS_GRACE_SECS);
+    let due_at = add_secs_clamped(now, LFS_GC_GRACE_SECS as u64);
     session.transaction(|tx| {
         tx.exec(
             "INSERT OR REPLACE INTO lfs_objects (oid, size, created_at) VALUES (?, ?, ?)",

@@ -4,13 +4,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use prusik_ports::{
-    CommitRow, CompactionIndex, CompactionSwapTx, ListReflogQuery, PackIndex, PackLocation,
-    PackMeta, PackState, PortError, PushCommitTx, RefSnapshot, RefUpdate, ReflogContext,
-    ReflogEntry, ReflogSource, refs_snapshot_digest,
+    CommitRow, CompactionIndex, CompactionSwapTx, LFS_GC_GRACE_SECS, ListReflogQuery, PackIndex,
+    PackLocation, PackMeta, PackState, PortError, PushCommitTx, RefSnapshot, RefUpdate,
+    ReflogContext, ReflogEntry, StagedObjectRow, refs_snapshot_digest,
 };
-use prusik_types::{AccountDid, BranchName, ObjectKind, Oid, RefName, RefTransition, UnixSeconds};
+use prusik_types::{BranchName, Oid, RefName, RefTransition, UnixSeconds};
 
-pub use super::commit_graph::{count_reachable_commits, prefetch_commit_graph, query_commits};
 use super::{atproto, lfs, maintenance, schema};
 use crate::session::{
     FromRow, RowCursor, SqlExt, SqlParam, SqlRow, SqlSession, add_secs_clamped, encode_json_array,
@@ -22,40 +21,26 @@ const MAX_REFLOG_ENTRIES: i64 = 1_000;
 const DEFAULT_REFLOG_LIMIT: u32 = 50;
 const MAX_REFLOG_LIMIT: u32 = 200;
 
+fn decode_opt_hex_oid(raw: Option<&str>) -> Result<Option<Oid>, PortError> {
+    raw.map(|h| Oid::from_hex(h).map_err(|e| PortError::Corrupt(e.to_string())))
+        .transpose()
+}
+
 impl FromRow for ReflogEntry {
     fn from_row(row: &SqlRow) -> Result<Self, PortError> {
         let mut cur = RowCursor::new(row);
-        let id: i64 = cur.next()?;
-        let ref_name: RefName = cur.next()?;
+        let id = cur.next()?;
+        let ref_name = cur.next()?;
         let old_hex: Option<String> = cur.next()?;
         let new_hex: Option<String> = cur.next()?;
-        let actor_str: Option<String> = cur.next()?;
-        let source_str: String = cur.next()?;
-        let created_at_secs: UnixSeconds = cur.next()?;
-
-        let old_oid = old_hex
-            .as_deref()
-            .map(|h| Oid::from_hex(h).map_err(|e| PortError::Corrupt(e.to_string())))
-            .transpose()?;
-        let new_oid = new_hex
-            .as_deref()
-            .map(|h| Oid::from_hex(h).map_err(|e| PortError::Corrupt(e.to_string())))
-            .transpose()?;
-        let actor = actor_str
-            .as_deref()
-            .map(|d| AccountDid::new(d).map_err(|e| PortError::Corrupt(e.to_string())))
-            .transpose()?;
-        let source = ReflogSource::parse(&source_str)
-            .ok_or_else(|| PortError::Corrupt(format!("bad reflog source {source_str}")))?;
-
         Ok(Self {
             id,
             ref_name,
-            old_oid,
-            new_oid,
-            actor,
-            source,
-            created_at_secs,
+            old_oid: decode_opt_hex_oid(old_hex.as_deref())?,
+            new_oid: decode_opt_hex_oid(new_hex.as_deref())?,
+            actor: cur.next()?,
+            source: cur.next()?,
+            created_at_secs: cur.next()?,
         })
     }
 }
@@ -250,16 +235,6 @@ impl FromRow for CommitRow {
             summary: cur.next()?,
         })
     }
-}
-
-/// Pack-independent staged object index entry stored in `_staged_git_objects`.
-pub(super) struct StagedObjectRow {
-    pub(super) oid: Oid,
-    pub(super) kind: ObjectKind,
-    pub(super) pack_offset: u64,
-    pub(super) compressed_len: u64,
-    pub(super) uncompressed_len: u64,
-    pub(super) delta_base: Option<Oid>,
 }
 
 enum ResolvedPushIndex<'a> {
@@ -799,7 +774,7 @@ pub fn commit_push<S: SqlSession + ?Sized>(
             let due_at = if has_deleted_ref {
                 now
             } else {
-                add_secs_clamped(now, maintenance::UNREFERENCED_LFS_GRACE_SECS)
+                add_secs_clamped(now, LFS_GC_GRACE_SECS as u64)
             };
             maintenance::schedule_lfs_unreferenced_due(tx, due_at)?;
         }

@@ -7,7 +7,7 @@ use prusik_types::{RepoDid, Tid, UnixSeconds};
 use serde::{Deserialize, Serialize};
 
 use crate::firehose::{self, DeliveredFrame, FirehoseBounds};
-use crate::rpc_util::{RpcMethod, encode_err, encode_ok, parse_payload};
+use crate::rpc_util::{RpcMethod, encode_err, encode_ok, parse_payload, unexpected_rpc_error};
 use crate::session::SqlSession;
 
 /// Outcome of dispatching a `FirehoseDO` JSON RPC method.
@@ -21,6 +21,8 @@ pub struct FirehoseRpcOutcome {
     pub envelope_json: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broadcast: Option<DeliveredFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unexpected_error: Option<String>,
 }
 
 impl FirehoseRpcOutcome {
@@ -28,6 +30,7 @@ impl FirehoseRpcOutcome {
         Self {
             envelope_json: encode_ok(value),
             broadcast,
+            unexpected_error: None,
         }
     }
 
@@ -35,6 +38,7 @@ impl FirehoseRpcOutcome {
         Self {
             envelope_json: encode_err(err),
             broadcast: None,
+            unexpected_error: unexpected_rpc_error(err),
         }
     }
 }

@@ -11,12 +11,13 @@ use prusik_ports::{
 use prusik_types::{AccountDid, RepoDid, UnixSeconds};
 
 use super::rpc::{
-    AdmitJtiReq, AdvanceLeaseVersionReq, CurrentLeaseVersionReq, DeleteRepoReq, GetRepoByNameReq,
-    GetRepoReq, GetReservationReq, IsBlockedReq, IsDeletedReq, IsMemberReq, KnotAdmitJtiReq,
+    AdvanceLeaseVersionReq, CurrentLeaseVersionReq, DeleteRepoReq, GetRepoByNameReq, GetRepoReq,
+    GetReservationReq, IsBlockedReq, IsDeletedReq, IsMemberReq, KnotAdmitJtiReq,
     ListNotifyTargetsReq, ListReposReq, OwnerReq, PutReservationReq, RedeemInviteCodeReq,
     RegisterRepoReq, RegistryOp, RemoveMemberReq, TakeReservationReq, UnblockAccountReq,
     UnregisterRepoReq, UpdateRepoReq, UpdateRepoStorageReq,
 };
+use crate::rpc_util::AdmitJtiReq;
 
 /// Single-method execution transport backing [`RegistryStoreClient`].
 #[portable_async_trait]

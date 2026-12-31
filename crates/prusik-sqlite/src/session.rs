@@ -2,8 +2,8 @@
 //! multi-row batching, schema migrations, and shared SQL helpers.
 
 use bytes::Bytes;
-use prusik_ports::HostedRepo;
 pub use prusik_ports::PortError;
+use prusik_ports::{HostedRepo, PullMirrorSyncStatus, ReflogSource};
 use prusik_types::{
     AccountDid, BlobCid, BranchName, ContributionPolicy, HandoverPhase, ImportStatusKind, KnotId,
     ObjectFormat, ObjectKind, Oid, RecordCid, RecordCollection, RecordRkey, RefName, RepoDid,
@@ -341,10 +341,12 @@ impl_text_from_sql!(
     ImportStatusKind,
     KnotId,
     ObjectFormat,
+    PullMirrorSyncStatus,
     RecordCid,
     RecordCollection,
     RecordRkey,
     RefName,
+    ReflogSource,
     RepoDid,
     RepoName,
     RepoRkey,

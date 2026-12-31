@@ -582,7 +582,7 @@ impl RepoOpTransport for MemRepoTransport {
             let session = RusqliteSession::new(&guard);
             let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
 
-            let header = snapshot::encode_snapshot_header_ndjson(&session, include_commits)?;
+            let header = snapshot::encode_snapshot_header_ndjson(&session)?;
             encoder
                 .write_all(header.as_bytes())
                 .map_err(|e| PortError::Internal(format!("gzip snapshot header: {e}")))?;

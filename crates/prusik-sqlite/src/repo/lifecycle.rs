@@ -184,7 +184,7 @@ struct PullMirrorRow {
     emit_push_event: bool,
     next_sync_at: UnixSeconds,
     last_sync_at: Option<UnixSeconds>,
-    last_status: Option<String>,
+    last_status: Option<PullMirrorSyncStatus>,
     last_error: Option<String>,
     consecutive_failures: u32,
 }
@@ -219,12 +219,6 @@ pub fn get_pull_mirror<S: SqlSession + ?Sized>(
     let auth: RemoteSyncAuth = serde_json::from_str(&row.auth_json).map_err(|err| {
         PortError::Corrupt(format!("malformed repo_pull_mirror.auth_json: {err}"))
     })?;
-    let last_status = match row.last_status {
-        Some(raw) => Some(PullMirrorSyncStatus::parse(&raw).ok_or_else(|| {
-            PortError::Corrupt(format!("invalid repo_pull_mirror.last_status: {raw:?}"))
-        })?),
-        None => None,
-    };
 
     Ok(Some(PullMirrorState {
         remote_url: row.remote_url,
@@ -233,7 +227,7 @@ pub fn get_pull_mirror<S: SqlSession + ?Sized>(
         emit_push_event: row.emit_push_event,
         next_sync_at: row.next_sync_at,
         last_sync_at: row.last_sync_at,
-        last_status,
+        last_status: row.last_status,
         last_error: row.last_error,
         consecutive_failures: row.consecutive_failures,
     }))

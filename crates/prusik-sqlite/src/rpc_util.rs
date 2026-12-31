@@ -93,6 +93,18 @@ pub fn encode_result<T: Serialize>(res: &Result<T, PortError>) -> String {
     }
 }
 
+/// Returns `Some(message)` when `err` represents an unexpected server/storage
+/// failure that Durable Object hosts should log, or `None` for normal client
+/// / domain errors (`NotFound`, `CasConflict`, `InvalidSwap`, `InvalidInput`,
+/// `AlreadyExists`, `Unauthorized`).
+pub fn unexpected_rpc_error(err: &PortError) -> Option<String> {
+    if err.is_expected_rpc_error() {
+        None
+    } else {
+        Some(err.to_string())
+    }
+}
+
 pub fn encode_b64(bytes: &[u8]) -> String {
     BASE64_STANDARD.encode(bytes)
 }

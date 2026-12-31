@@ -4,7 +4,9 @@
 pub mod rpc;
 
 use bytes::Bytes;
-use prusik_atproto::repo::{error_frame, info_frame, stamp_frame_seq};
+use prusik_atproto::repo::{
+    future_cursor_frame, info_frame, outdated_cursor_frame, stamp_frame_seq,
+};
 use prusik_ports::{FirehoseFrame, PortError};
 use prusik_types::{RepoDid, Tid, UnixSeconds};
 use serde::{Deserialize, Serialize};
@@ -308,14 +310,8 @@ pub fn plan_sync_replay_window<S: SqlSession + ?Sized>(
 
     let b = bounds(session)?;
     if cursor > b.latest_seq {
-        let err_bytes = error_frame(
-            "FutureCursor",
-            &format!(
-                "cursor {cursor} is ahead of latest sequence {}",
-                b.latest_seq
-            ),
-        )
-        .map_err(|err| PortError::Internal(err.to_string()))?;
+        let err_bytes = future_cursor_frame(cursor, b.latest_seq)
+            .map_err(|err| PortError::Internal(err.to_string()))?;
         return Ok(ReplayPlan::FutureCursor {
             latest_seq: b.latest_seq,
             error_frame: Bytes::from(err_bytes),
@@ -358,22 +354,20 @@ pub fn plan_sync_replay_window<S: SqlSession + ?Sized>(
         (after, truncated)
     };
 
-    let outdated_by_retention = b
-        .oldest_seq
-        .is_some_and(|oldest| cursor < oldest.saturating_sub(1));
-    let info_frame = if outdated_by_retention || truncated {
-        let message = if truncated {
-            format!(
+    let info_frame = if truncated {
+        let bytes = info_frame(
+            "OutdatedCursor",
+            &format!(
                 "requested cursor {cursor} exceeds per-connect replay window; fast-forwarding to sequence {}",
                 start_after_seq + 1
-            )
-        } else {
-            format!(
-                "requested cursor {cursor} is older than earliest retained sequence {}",
-                b.oldest_seq.unwrap_or(0)
-            )
-        };
-        let bytes = info_frame("OutdatedCursor", &message)
+            ),
+        )
+        .map_err(|err| PortError::Internal(err.to_string()))?;
+        Some(Bytes::from(bytes))
+    } else if let Some(oldest) = b.oldest_seq
+        && cursor < oldest.saturating_sub(1)
+    {
+        let bytes = outdated_cursor_frame(cursor, oldest)
             .map_err(|err| PortError::Internal(err.to_string()))?;
         Some(Bytes::from(bytes))
     } else {

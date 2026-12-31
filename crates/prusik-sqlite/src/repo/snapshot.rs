@@ -1,15 +1,16 @@
 //! Bounded, chunked NDJSON repository snapshot export and staged pack-index
-//! ingestion over [`SqlSession`], keeping all SQLite schema and NDJSON codec
-//! knowledge single-sourced in Rust across native SQLite and Cloudflare DOs.
+//! ingestion over [`SqlSession`], delegating wire line encoding/decoding to
+//! [`prusik_ports`] so there is a single canonical NDJSON codec across native
+//! SQLite, compute offload workers, and Cloudflare DOs.
 
-use std::borrow::Cow;
-use std::fmt;
-
-use prusik_ports::{CommitRow, PackLocation, PackMeta, PortError};
-use prusik_types::{ObjectKind, Oid};
+use prusik_ports::{
+    CommitRow, PackLocation, PackMeta, PortError, StagedIndexRow, decode_staged_index_row,
+    write_commit_line, write_snapshot_object_line,
+};
+use prusik_types::Oid;
 use serde::{Deserialize, Serialize};
 
-use super::git::{self, StagedObjectRow, decode_parents_blob};
+use super::git::{self, decode_parents_blob};
 use super::schema;
 use crate::session::{FromRow, RowCursor, SqlExt, SqlParam, SqlRow, SqlSession};
 
@@ -74,7 +75,6 @@ impl FromRow for SnapshotCommitEntry {
 /// matching [`prusik_ports::decode_git_snapshot_ndjson_gz`].
 pub fn encode_snapshot_header_ndjson<S: SqlSession + ?Sized>(
     session: &S,
-    _include_commits: bool,
 ) -> Result<String, PortError> {
     let (meta, ref_snapshot, packs) = session.transaction(|tx| {
         let meta = schema::require_repo_meta(tx)?;
@@ -129,22 +129,7 @@ pub fn encode_snapshot_objects_page_ndjson<S: SqlSession + ?Sized>(
 
     let mut buf = Vec::with_capacity(rows.len().saturating_mul(112));
     for entry in &rows {
-        let loc = &entry.loc;
-        serde_json::to_writer(
-            &mut buf,
-            &(
-                "o",
-                loc.oid,
-                loc.kind.as_u8(),
-                loc.pack_id.as_str(),
-                loc.pack_offset,
-                loc.compressed_len,
-                loc.uncompressed_len,
-                loc.delta_base,
-            ),
-        )
-        .map_err(|err| PortError::Internal(format!("encode git snapshot object row: {err}")))?;
-        buf.push(b'\n');
+        write_snapshot_object_line(&mut buf, &entry.loc)?;
     }
 
     let last_rowid = rows.last().map(|r| r.rowid).unwrap_or(after_rowid);
@@ -188,22 +173,7 @@ pub fn encode_snapshot_commits_page_ndjson<S: SqlSession + ?Sized>(
 
     let mut buf = Vec::with_capacity(rows.len().saturating_mul(192));
     for entry in &rows {
-        let c = &entry.commit;
-        serde_json::to_writer(
-            &mut buf,
-            &(
-                "c",
-                c.oid,
-                c.tree_oid,
-                &c.parents,
-                c.author_time,
-                c.committer_time,
-                c.author_line.as_str(),
-                c.summary.as_str(),
-            ),
-        )
-        .map_err(|err| PortError::Internal(format!("encode git snapshot commit row: {err}")))?;
-        buf.push(b'\n');
+        write_commit_line(&mut buf, &entry.commit)?;
     }
 
     let last_rowid = rows.last().map(|r| r.rowid).unwrap_or(after_rowid);
@@ -215,107 +185,6 @@ pub fn encode_snapshot_commits_page_ndjson<S: SqlSession + ?Sized>(
         last_rowid,
         count: rows.len(),
     })
-}
-
-#[derive(Deserialize)]
-#[serde(try_from = "u8")]
-struct WireObjectKind(ObjectKind);
-
-impl TryFrom<u8> for WireObjectKind {
-    type Error = String;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        ObjectKind::from_u8(value)
-            .map(Self)
-            .ok_or_else(|| format!("invalid git object kind: {value}"))
-    }
-}
-
-enum StagedIndexRow {
-    Object(StagedObjectRow),
-    Commit(CommitRow),
-}
-
-fn next_seq_field<'de, A, T, V>(seq: &mut A, index: usize, expecting: &V) -> Result<T, A::Error>
-where
-    A: serde::de::SeqAccess<'de>,
-    T: Deserialize<'de>,
-    V: serde::de::Expected,
-{
-    seq.next_element()?
-        .ok_or_else(|| serde::de::Error::invalid_length(index, expecting))
-}
-
-impl<'de> Deserialize<'de> for StagedIndexRow {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct RowVisitor;
-
-        impl<'de> serde::de::Visitor<'de> for RowVisitor {
-            type Value = StagedIndexRow;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a 7-element [\"o\", ...] or 8-element [\"c\", ...] staged index row")
-            }
-
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                let tag: Cow<'de, str> = next_seq_field(&mut seq, 0, &self)?;
-                let (row, expected_len) = match tag.as_ref() {
-                    "o" => {
-                        let oid = next_seq_field(&mut seq, 1, &self)?;
-                        let WireObjectKind(kind) = next_seq_field(&mut seq, 2, &self)?;
-                        let pack_offset = next_seq_field(&mut seq, 3, &self)?;
-                        let compressed_len = next_seq_field(&mut seq, 4, &self)?;
-                        let uncompressed_len = next_seq_field(&mut seq, 5, &self)?;
-                        let delta_base = next_seq_field(&mut seq, 6, &self)?;
-                        (
-                            StagedIndexRow::Object(StagedObjectRow {
-                                oid,
-                                kind,
-                                pack_offset,
-                                compressed_len,
-                                uncompressed_len,
-                                delta_base,
-                            }),
-                            7usize,
-                        )
-                    }
-                    "c" => {
-                        let oid = next_seq_field(&mut seq, 1, &self)?;
-                        let tree_oid = next_seq_field(&mut seq, 2, &self)?;
-                        let parents = next_seq_field(&mut seq, 3, &self)?;
-                        let author_time = next_seq_field(&mut seq, 4, &self)?;
-                        let committer_time = next_seq_field(&mut seq, 5, &self)?;
-                        let author_line = next_seq_field(&mut seq, 6, &self)?;
-                        let summary = next_seq_field(&mut seq, 7, &self)?;
-                        (
-                            StagedIndexRow::Commit(CommitRow {
-                                oid,
-                                tree_oid,
-                                parents,
-                                author_time,
-                                committer_time,
-                                author_line,
-                                summary,
-                            }),
-                            8usize,
-                        )
-                    }
-                    other => {
-                        return Err(serde::de::Error::unknown_variant(other, &["o", "c"]));
-                    }
-                };
-                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
-                    return Err(serde::de::Error::invalid_length(expected_len + 1, &self));
-                }
-                Ok(row)
-            }
-        }
-
-        deserializer.deserialize_seq(RowVisitor)
-    }
 }
 
 /// Parses a chunk of newline-delimited staged pack index lines
@@ -336,7 +205,7 @@ pub fn ingest_staged_index_chunk<S: SqlSession + ?Sized>(
         if line.is_empty() {
             continue;
         }
-        let parsed: StagedIndexRow = serde_json::from_str(line).map_err(|err| {
+        let parsed = decode_staged_index_row(line).map_err(|err| {
             PortError::Corrupt(format!(
                 "malformed staged pack index line {}: {err}",
                 idx + 1

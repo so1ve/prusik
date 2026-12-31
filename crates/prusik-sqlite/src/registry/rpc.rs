@@ -12,9 +12,16 @@ use serde::{Deserialize, Serialize};
 
 pub use super::client::{RegistryOpTransport, RegistryStoreClient};
 use crate::registry;
-pub use crate::rpc_util::AdmitJtiReq;
-use crate::rpc_util::{RpcMethod, encode_err, encode_result, parse_payload};
+use crate::rpc_util::{RpcMethod, encode_err, encode_ok, parse_payload, unexpected_rpc_error};
 use crate::session::SqlSession;
+
+/// Outcome of dispatching a `RegistryDO` JSON RPC method.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistryRpcOutcome {
+    pub envelope_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unexpected_error: Option<String>,
+}
 
 /// Runtime context supplied to [`RegistryOp::execute`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,7 +53,7 @@ macro_rules! define_did_reqs {
     };
 }
 
-macro_rules! impl_registry_ops {
+macro_rules! define_registry_ops {
     ($(
         $ty:ty => ($method:literal, $resp:ty) |$req:pat_param, $session:ident, $ctx:pat_param| $body:expr
     ),+ $(,)?) => {
@@ -67,6 +74,35 @@ macro_rules! impl_registry_ops {
                 }
             }
         )+
+
+        /// Dispatches a `RegistryDO` JSON RPC method against `session` and
+        /// returns the JSON-encoded `RpcEnvelope` alongside any unexpected
+        /// server/storage error message.
+        pub fn dispatch_registry_rpc<S: SqlSession + ?Sized>(
+            session: &S,
+            method: &str,
+            payload_json: &str,
+            now: UnixSeconds,
+            now_micros: u64,
+        ) -> RegistryRpcOutcome {
+            let ctx = RegistryExecCtx { now, now_micros };
+            match method {
+                $(
+                    <$ty as RpcMethod>::METHOD => {
+                        dispatch_registry_op::<$ty, _>(session, method, payload_json, ctx)
+                    }
+                )+
+                _ => {
+                    let err = PortError::Unsupported(format!(
+                        "unknown RegistryDO registryRpc method: {method}"
+                    ));
+                    RegistryRpcOutcome {
+                        envelope_json: encode_err(&err),
+                        unexpected_error: unexpected_rpc_error(&err),
+                    }
+                }
+            }
+        }
     };
 }
 
@@ -87,7 +123,7 @@ pub struct RegisterRepoReq(pub HostedRepo);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct KnotAdmitJtiReq(pub AdmitJtiReq);
+pub struct KnotAdmitJtiReq(pub crate::rpc_util::AdmitJtiReq);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GetRepoByNameReq {
@@ -161,7 +197,25 @@ pub struct AdvanceLeaseVersionReq {
     pub min_version: u64,
 }
 
-impl_registry_ops!(
+fn dispatch_registry_op<O: RegistryOp, S: SqlSession + ?Sized>(
+    session: &S,
+    method: &str,
+    payload_json: &str,
+    ctx: RegistryExecCtx,
+) -> RegistryRpcOutcome {
+    match parse_payload::<O>(method, payload_json).and_then(|op| op.execute(session, ctx)) {
+        Ok(val) => RegistryRpcOutcome {
+            envelope_json: encode_ok(&val),
+            unexpected_error: None,
+        },
+        Err(err) => RegistryRpcOutcome {
+            envelope_json: encode_err(&err),
+            unexpected_error: unexpected_rpc_error(&err),
+        },
+    }
+}
+
+define_registry_ops!(
     GetRepoReq => ("getRepo", Option<HostedRepo>) |req, session, _| {
         registry::get_repo(session, &req.did)
     },
@@ -247,75 +301,3 @@ impl_registry_ops!(
         registry::advance_lease_version(session, req.min_version)
     },
 );
-
-fn dispatch_registry_op<O: RegistryOp, S: SqlSession + ?Sized>(
-    session: &S,
-    method: &str,
-    payload_json: &str,
-    ctx: RegistryExecCtx,
-) -> String {
-    let res = parse_payload::<O>(method, payload_json).and_then(|op| op.execute(session, ctx));
-    encode_result(&res)
-}
-
-macro_rules! dispatch_registry_ops {
-    ($session:expr, $method:expr, $payload:expr, $ctx:expr, [ $($op:ty),+ $(,)? ]) => {
-        match $method {
-            $(
-                <$op as RpcMethod>::METHOD => {
-                    dispatch_registry_op::<$op, _>($session, $method, $payload, $ctx)
-                }
-            )+
-            _ => encode_err(&PortError::Unsupported(format!(
-                "unknown RegistryDO registryRpc method: {}",
-                $method
-            ))),
-        }
-    };
-}
-
-/// Dispatches a `RegistryDO` JSON RPC method against `session` and returns a
-/// JSON-encoded `RpcEnvelope` (`{"ok":...}` or `{"err":...}`).
-pub fn dispatch_registry_rpc<S: SqlSession + ?Sized>(
-    session: &S,
-    method: &str,
-    payload_json: &str,
-    now: UnixSeconds,
-    now_micros: u64,
-) -> String {
-    let ctx = RegistryExecCtx { now, now_micros };
-    dispatch_registry_ops!(
-        session,
-        method,
-        payload_json,
-        ctx,
-        [
-            GetRepoReq,
-            GetRepoByNameReq,
-            ListReposReq,
-            RegisterRepoReq,
-            UpdateRepoReq,
-            DeleteRepoReq,
-            UnregisterRepoReq,
-            IsDeletedReq,
-            KnotAdmitJtiReq,
-            InviteCodeRecord,
-            RedeemInviteCodeReq,
-            MemberRecord,
-            RemoveMemberReq,
-            IsMemberReq,
-            BlockRecord,
-            UnblockAccountReq,
-            IsBlockedReq,
-            PutReservationReq,
-            TakeReservationReq,
-            GetReservationReq,
-            NotifyRegistration,
-            ListNotifyTargetsReq,
-            OwnerReq,
-            UpdateRepoStorageReq,
-            CurrentLeaseVersionReq,
-            AdvanceLeaseVersionReq,
-        ]
-    )
-}

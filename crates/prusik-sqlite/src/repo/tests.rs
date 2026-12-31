@@ -11,13 +11,14 @@ use prusik_atproto::repo::{self as atrepo, Ipld, decode_car, encode};
 use prusik_ports::{
     BlobListPage, CommitGraphPage, CommitGraphQuery, CommitHead, CommitRow, CompactionIndex,
     CompactionSwapTx, GitMetaReader, HandoverRecord, HistoricalRecordBlock, HostedRepo,
-    ImportState, ListRecordVersionsQuery, ListRecordsQuery, OutboxEntry, PackIndex, PackLocation,
-    PackMeta, PackState, PortError, PrivateOpsPage, PushCommitTx, PushPack, RecordCidEntry,
-    RecordCommitTx, RecordVersionWrite, RecordVersionsPage, RecordWrite, RecordWriteKind,
-    RefSnapshot, RefUpdate, RepoGitSnapshot, RepoMaintenanceState, RepoMetaStore, RepoPatch,
-    SignedAtCommit, SocialIndexEntry, SocialStanding, SpaceLease, StoredBlobMeta, StoredLfsObject,
-    StoredRecord, SwapCondition, decode_git_snapshot_ndjson_gz, encode_staged_pack_index_ndjson,
-    portable_async_trait, refs_snapshot_digest,
+    ImportState, LFS_GC_GRACE_SECS, ListRecordVersionsQuery, ListRecordsQuery, OutboxEntry,
+    PackIndex, PackLocation, PackMeta, PackState, PortError, PrivateOpsPage, PushCommitTx,
+    PushPack, RecordCidEntry, RecordCommitTx, RecordVersionWrite, RecordVersionsPage, RecordWrite,
+    RecordWriteKind, RefSnapshot, RefUpdate, RepoGitSnapshot, RepoMaintenanceState, RepoMetaStore,
+    RepoPatch, SignedAtCommit, SocialIndexEntry, SocialStanding, SpaceLease, StoredBlobMeta,
+    StoredLfsObject, StoredRecord, SwapCondition, UNVERIFIED_LFS_INITIAL_DELAY_SECS,
+    decode_git_snapshot_ndjson_gz, encode_staged_pack_index_ndjson, portable_async_trait,
+    refs_snapshot_digest,
 };
 use prusik_types::{
     AccountDid, BlobCid, BranchName, ContributionPolicy, HandoverPhase, ImportStatusKind, KnotId,
@@ -31,10 +32,10 @@ use super::rpc::{
     ExpiredRetiringPacksReq, ExportCarReq, FailedImportInfo, GetMaintenanceStateReq, GetRepoReq,
     ListPendingOutboxReq, LookupObjectsReq, MissingRepoPolicy, NextMaintenanceDueAtReq,
     OptB64Bytes, RecordOutboxFailureReq, RepoOp, RepoOpTransport, RepoRpcOutcome, RepoStoreClient,
-    RevReq, StageGitSnapshotReq, TakeDueCompactionReq, UNREFERENCED_LFS_GRACE_SECS,
-    UNVERIFIED_LFS_INITIAL_DELAY_SECS, dispatch_repo_rpc, preflight_staged_push, run_repo_op,
+    RevReq, StageGitSnapshotReq, StagedRpcPlan, TakeDueCompactionReq, dispatch_repo_rpc,
+    prepare_staged_repo_rpc, run_repo_op,
 };
-use super::{atproto, git, lfs, lifecycle, maintenance, schema, snapshot};
+use super::{atproto, commit_graph, git, lfs, lifecycle, maintenance, schema, snapshot};
 use crate::migrations::REPO_MIGRATIONS;
 use crate::rpc_util::RpcMethod;
 use crate::rusqlite_session::{RusqliteSession as ConnSession, open_sqlite};
@@ -537,10 +538,16 @@ fn staged_index_preflight_atomic_merge_cas_rollback_and_compaction() {
         PortError::Unsupported(_)
     ));
 
-    // Preflight validates repo + CAS and returns pack_id.
+    // Preflight validates repo + CAS and returns the staged index key.
     assert_eq!(
-        preflight_staged_push(&session, &staged_payload).unwrap(),
-        "pack-staged-l0"
+        prepare_staged_repo_rpc(&session, "commitPush", &staged_payload).unwrap(),
+        StagedRpcPlan::Staged {
+            index_key: "staging/idx-1.ndjson".to_owned(),
+        }
+    );
+    assert_eq!(
+        prepare_staged_repo_rpc(&session, "getRepo", "{}").unwrap(),
+        StagedRpcPlan::Direct
     );
 
     // Atomic staged merge commits refs, pack, objects, commits, and cleans
@@ -579,7 +586,7 @@ fn staged_index_preflight_atomic_merge_cas_rollback_and_compaction() {
     };
     let conflict_payload = serde_json::to_string(&conflict_push).unwrap();
     assert!(matches!(
-        preflight_staged_push(&session, &conflict_payload),
+        prepare_staged_repo_rpc(&session, "commitPush", &conflict_payload),
         Err(PortError::CasConflict(_))
     ));
 
@@ -796,11 +803,11 @@ fn deep_diamond_dag_count_reachable_and_batched_query_commits() {
     );
     assert_eq!(reachable, 310);
     assert_eq!(
-        git::count_reachable_commits(&session, sha1_oid(0x09, 5)).unwrap(),
+        commit_graph::count_reachable_commits(&session, sha1_oid(0x09, 5)).unwrap(),
         5
     );
     assert_eq!(
-        git::count_reachable_commits(&session, sha1_oid(0xff, 0)).unwrap(),
+        commit_graph::count_reachable_commits(&session, sha1_oid(0xff, 0)).unwrap(),
         0
     );
 
@@ -850,7 +857,7 @@ fn deep_diamond_dag_count_reachable_and_batched_query_commits() {
     );
     assert_eq!(all_p1.next_cursor, Some(sha1_oid(0x09, 3)));
 
-    let all_p2 = git::query_commits(
+    let all_p2 = commit_graph::query_commits(
         &session,
         &CommitGraphQuery {
             tip: None,
@@ -865,7 +872,7 @@ fn deep_diamond_dag_count_reachable_and_batched_query_commits() {
     );
 
     // Missing cursor with tip=None yields empty page.
-    let missing = git::query_commits(
+    let missing = commit_graph::query_commits(
         &session,
         &CommitGraphQuery {
             tip: None,
@@ -1363,7 +1370,7 @@ fn lfs_schedules_and_all_unified_maintenance_rpcs() {
 
     // recordLfsObject persists lfs_unreferenced_due_at = now + 24h and returns
     // next_alarm_at_secs.
-    let expected_unreferenced = UnixSeconds::new(NOW_SECS + UNREFERENCED_LFS_GRACE_SECS as i64);
+    let expected_unreferenced = UnixSeconds::new(NOW_SECS + LFS_GC_GRACE_SECS);
     let rec = rpc_call(
         &session,
         "recordLfsObject",
@@ -1399,7 +1406,7 @@ fn lfs_schedules_and_all_unified_maintenance_rpcs() {
         None
     );
 
-    let expected_unverified = UnixSeconds::new(NOW_SECS + UNVERIFIED_LFS_INITIAL_DELAY_SECS as i64);
+    let expected_unverified = UnixSeconds::new(NOW_SECS + UNVERIFIED_LFS_INITIAL_DELAY_SECS);
     let miss = rpc_call(
         &session,
         "lookupLfsObjects",
@@ -1550,7 +1557,7 @@ fn lfs_schedules_and_all_unified_maintenance_rpcs() {
                 record_writes: vec![],
                 at_commit: None,
                 outbox: Some(OutboxEntry {
-                    repo_did: repo.did,
+                    repo_did: repo.did.clone(),
                     rev,
                     visibility: Visibility::Public,
                     frame: Bytes::from_static(b"outbox-frame"),
@@ -1622,7 +1629,11 @@ fn lfs_schedules_and_all_unified_maintenance_rpcs() {
         fail_out.next_alarm_at_secs,
         Some(UnixSeconds::new(NOW_SECS + 12))
     );
-    assert!(maintenance::has_pending_public_outbox(&session).unwrap());
+    assert!(
+        !maintenance::list_pending_outbox(&session, &repo.did, UnixSeconds::new(NOW_SECS + 12), 10)
+            .unwrap()
+            .is_empty()
+    );
 
     let (retried, _) = rpc_typed(
         &session,
@@ -1639,7 +1650,11 @@ fn lfs_schedules_and_all_unified_maintenance_rpcs() {
         delivered_out.next_alarm_at_secs,
         Some(UnixSeconds::new(NOW_SECS + 30))
     );
-    assert!(!maintenance::has_pending_public_outbox(&session).unwrap());
+    assert!(
+        maintenance::list_pending_outbox(&session, &repo.did, UnixSeconds::new(NOW_SECS + 100), 10)
+            .unwrap()
+            .is_empty()
+    );
 
     // Compaction due check & atomic take.
     assert!(
@@ -2702,7 +2717,7 @@ fn snapshot_export_round_trips_through_ports_decoder_with_pagination() {
 
     // Stream full snapshot using small page size (limit = 2) to exercise rowid
     // keyset pagination across multiple pages.
-    let mut full_ndjson = snapshot::encode_snapshot_header_ndjson(&session, true).unwrap();
+    let mut full_ndjson = snapshot::encode_snapshot_header_ndjson(&session).unwrap();
     let mut obj_rowid = 0i64;
     let mut obj_pages = 0usize;
     loop {
@@ -2758,7 +2773,7 @@ fn snapshot_export_round_trips_through_ports_decoder_with_pagination() {
 
     // Header + objects only (include_commits = false) decodes with empty
     // commits.
-    let mut no_commits_ndjson = snapshot::encode_snapshot_header_ndjson(&session, false).unwrap();
+    let mut no_commits_ndjson = snapshot::encode_snapshot_header_ndjson(&session).unwrap();
     let all_objs = snapshot::encode_snapshot_objects_page_ndjson(&session, 0, 100).unwrap();
     no_commits_ndjson.push_str(&all_objs.ndjson);
     let decoded_no_commits =
@@ -2871,7 +2886,10 @@ fn staged_index_chunk_ingest_round_trips_push_compaction_and_cleanup() {
     assert_eq!(by_oid[&c1].pack_id, "pack-ndjson-l0");
     assert_eq!(by_oid[&sha1_oid(0xd1, 5)].delta_base, None);
     assert_eq!(by_oid[&sha1_oid(0xd1, 5)].pack_offset, 999);
-    assert_eq!(git::count_reachable_commits(&session, c1).unwrap(), 1);
+    assert_eq!(
+        commit_graph::count_reachable_commits(&session, c1).unwrap(),
+        1
+    );
 
     // Compact via ingest_staged_index_chunk + apply_compaction.
     let compact_stage = "stage-ndjson-compact";

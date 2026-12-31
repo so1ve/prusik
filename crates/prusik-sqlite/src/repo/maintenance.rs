@@ -11,14 +11,6 @@ use crate::session::{
     impl_from_row,
 };
 
-/// Default grace period (seconds) before sweeping newly recorded LFS objects
-/// that are not referenced by any live Git ref (24 hours).
-pub const UNREFERENCED_LFS_GRACE_SECS: u64 = 24 * 3_600;
-
-/// Default delay (seconds) before sweeping abandoned unverified LFS uploads
-/// (1 hour grace + 15 minute presign TTL).
-pub const UNVERIFIED_LFS_INITIAL_DELAY_SECS: u64 = 3_600 + 900;
-
 impl_from_row!(RepoMaintenanceState {
     compaction_retry_count,
     compaction_next_retry_at,
@@ -211,27 +203,6 @@ pub fn record_outbox_failure<S: SqlSession + ?Sized>(
         "UPDATE outbox SET attempts = attempts + 1, next_retry_at = ? \
          WHERE rev = ? AND delivered = 0 AND visibility = 'public'",
         &[SqlParam::Int(clamped), SqlParam::Text(rev.as_str())],
-    )
-}
-
-pub fn has_pending_public_outbox<S: SqlSession + ?Sized>(session: &S) -> Result<bool, PortError> {
-    session.fetch_one(
-        "SELECT EXISTS(SELECT 1 FROM outbox WHERE delivered = 0 AND visibility = 'public')",
-        &[],
-    )
-}
-
-pub fn has_scheduled_compaction<S: SqlSession + ?Sized>(session: &S) -> Result<bool, PortError> {
-    session.fetch_one(
-        "SELECT EXISTS(SELECT 1 FROM compaction_schedule WHERE id = 1)",
-        &[],
-    )
-}
-
-pub fn has_retiring_packs<S: SqlSession + ?Sized>(session: &S) -> Result<bool, PortError> {
-    session.fetch_one(
-        "SELECT EXISTS(SELECT 1 FROM git_packs WHERE state = 'retiring')",
-        &[],
     )
 }
 

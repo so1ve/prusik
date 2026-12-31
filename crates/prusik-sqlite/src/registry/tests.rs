@@ -37,6 +37,7 @@ fn call(session: &RusqliteSession, method: &str, payload: &impl serde::Serialize
         NOW,
         NOW_MICROS,
     )
+    .envelope_json
 }
 
 fn call_typed<M: RpcMethod>(session: &RusqliteSession, req: &M) -> M::Response {
