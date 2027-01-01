@@ -1,5 +1,4 @@
 import type { GitPackStreamSpec } from "../runtime/wasm.js";
-import { concatChunks } from "./encoding.js";
 import { PortBridgeError } from "./errors.js";
 
 const MAX_PKT_SIDEBAND_CHUNK_BYTES = 65_515;
@@ -8,8 +7,20 @@ type BoundedOrSpillBody =
   | { kind: "buffered"; bytes: Uint8Array }
   | { kind: "spilled"; stream: ReadableStream<Uint8Array> };
 
+export function concatChunks(chunks: readonly Uint8Array[], total: number): Uint8Array {
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return out;
+}
+
 function encodeSidebandDataHeader(payloadLen: number): Uint8Array {
   const hex = (payloadLen + 5).toString(16).padStart(4, "0");
+
   return new Uint8Array([
     hex.charCodeAt(0),
     hex.charCodeAt(1),
@@ -38,41 +49,34 @@ export function createGitPackSidebandTransform(
 
   return new TransformStream<Uint8Array, Uint8Array>({
     start(controller) {
-      if (prefix.byteLength > 0) {
-        controller.enqueue(prefix.slice());
-      }
+      if (prefix.byteLength > 0) controller.enqueue(prefix.slice());
     },
+
     transform(chunk, controller) {
       for (let offset = 0; offset < chunk.byteLength; offset += maxChunkBytes) {
-        const end = Math.min(offset + maxChunkBytes, chunk.byteLength);
-        const slice = chunk.subarray(offset, end);
+        const slice = chunk.subarray(offset, Math.min(offset + maxChunkBytes, chunk.byteLength));
         controller.enqueue(encodeSidebandDataHeader(slice.byteLength));
         controller.enqueue(slice);
       }
     },
+
     flush(controller) {
-      if (trailer.byteLength > 0) {
-        controller.enqueue(trailer.slice());
-      }
+      if (trailer.byteLength > 0) controller.enqueue(trailer.slice());
     },
   });
 }
 
-/**
- * Strictly parses a non-negative integer `Content-Length` header.
- * Rejects empty strings, whitespace-only values, signs, decimals, and scientific notation.
- */
-export function parseContentLength(headers: Headers): number | null {
-  const raw = headers.get("Content-Length");
-  if (raw === null) {
-    return null;
-  }
-  const trimmed = raw.trim();
-  if (!/^\d+$/.test(trimmed)) {
-    return null;
-  }
-  const parsed = Number(trimmed);
+/** Strictly parses a non-negative safe integer header value (e.g. Content-Length). */
+export function parseUintHeader(headers: Headers | undefined, name: string): number | null {
+  const raw = headers?.get(name)?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return null;
+  const parsed = Number(raw);
+
   return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
+export function parseContentLength(headers: Headers): number | null {
+  return parseUintHeader(headers, "Content-Length");
 }
 
 /**
@@ -91,9 +95,9 @@ export async function readBoundedBody(
       throw PortBridgeError.tooLarge(maxBytes);
     }
   }
-  if (!body) {
-    return new Uint8Array(0);
-  }
+
+  if (!body) return new Uint8Array(0);
+
   const chunks: Uint8Array[] = [];
   let total = 0;
   for await (const value of body) {
@@ -101,25 +105,24 @@ export async function readBoundedBody(
     if (maxBytes !== null && total > maxBytes) {
       throw PortBridgeError.tooLarge(maxBytes);
     }
+
     chunks.push(value);
   }
+
   return concatChunks(chunks, total);
 }
 
 /**
- * Reads up to `maxBytes` from `body`. If the stream ends within `maxBytes`,
- * returns the concatenated `Uint8Array`. As soon as incoming bytes exceed
- * `maxBytes`, stops buffering and returns a `ReadableStream` that replays the
- * buffered prefix followed by the unread remainder of `body` without buffering
- * any further bytes in Worker memory.
+ * Reads up to `maxBytes` from `body`. Returns buffered bytes if the stream ends
+ * within `maxBytes`, or spills to a `ReadableStream` replaying the buffered
+ * prefix followed by the unread remainder without further buffering.
  */
 export async function readBoundedOrSpillStream(
   body: ReadableStream<Uint8Array> | null,
   maxBytes: number,
 ): Promise<BoundedOrSpillBody> {
-  if (!body) {
-    return { kind: "buffered", bytes: new Uint8Array(0) };
-  }
+  if (!body) return { kind: "buffered", bytes: new Uint8Array(0) };
+
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -128,9 +131,7 @@ export async function readBoundedOrSpillStream(
   try {
     while (true) {
       const { done, value } = await reader.read();
-      if (done) {
-        break;
-      }
+      if (done) break;
       if (value && value.byteLength > 0) {
         chunks.push(value);
         total += value.byteLength;
@@ -151,10 +152,10 @@ export async function readBoundedOrSpillStream(
   }
 
   let prefixIdx = 0;
-  let readerReleased = false;
-  const releaseReader = (): void => {
-    if (!readerReleased) {
-      readerReleased = true;
+  let released = false;
+  const release = (): void => {
+    if (!released) {
+      released = true;
       reader.releaseLock();
     }
   };
@@ -163,36 +164,39 @@ export async function readBoundedOrSpillStream(
     async pull(controller) {
       if (prefixIdx < chunks.length) {
         const chunk = chunks[prefixIdx]!;
-        chunks[prefixIdx] = new Uint8Array(0);
-        prefixIdx++;
+        chunks[prefixIdx++] = new Uint8Array(0);
         controller.enqueue(chunk);
+
         return;
       }
+
       try {
         while (true) {
           const { done, value } = await reader.read();
           if (done) {
-            releaseReader();
+            release();
             controller.close();
             return;
           }
+
           if (value && value.byteLength > 0) {
             controller.enqueue(value);
             return;
           }
         }
       } catch (err) {
-        releaseReader();
+        release();
         controller.error(err);
       }
     },
+
     async cancel(reason) {
       chunks.length = 0;
-      if (!readerReleased) {
+      if (!released) {
         try {
           await reader.cancel(reason);
         } finally {
-          releaseReader();
+          release();
         }
       }
     },

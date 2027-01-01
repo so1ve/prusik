@@ -22,37 +22,16 @@ function isRetryableStatus(status: number): boolean {
   return status === 408 || status === 429 || status >= 500;
 }
 
-export async function enqueueNotifyRetry(
-  queue: Queue<NotifyQueueMessage>,
-  job: NotifyQueueMessage,
-): Promise<void> {
-  try {
-    await queue.send(job);
-  } catch (err) {
-    console.error(
-      JSON.stringify({
-        event: "notify_queue_enqueue_failed",
-        url: job.url,
-        lxm: job.lxm,
-        audience: job.audience,
-        repo_did: job.repo_did ?? null,
-        rev: job.rev ?? null,
-        error: err instanceof Error ? err.message : String(err),
-      }),
-    );
-  }
-}
-
 function retryDelaySeconds(attempts: number): number {
   const exp = Math.max(0, Math.min(attempts - 1, 4));
   return Math.min(MAX_RETRY_DELAY_SECS, 5 * (1 << exp));
 }
 
 function isValidNotifyMessage(body: unknown): body is NotifyQueueMessage {
-  if (!body || typeof body !== "object") {
-    return false;
-  }
+  if (!body || typeof body !== "object") return false;
+
   const msg = body as Record<string, unknown>;
+
   return (
     typeof msg.audience === "string" &&
     msg.audience.trim().length > 0 &&
@@ -64,24 +43,44 @@ function isValidNotifyMessage(body: unknown): body is NotifyQueueMessage {
   );
 }
 
+function logNotify(
+  level: "log" | "error",
+  event: string,
+  fields: Record<string, unknown>,
+): void {
+  console[level](JSON.stringify({ event, ...fields }));
+}
+
+export async function enqueueNotifyRetry(
+  queue: Queue<NotifyQueueMessage>,
+  job: NotifyQueueMessage,
+): Promise<void> {
+  try {
+    await queue.send(job);
+  } catch (err) {
+    logNotify("error", "notify_queue_enqueue_failed", {
+      url: job.url,
+      lxm: job.lxm,
+      audience: job.audience,
+      repo_did: job.repo_did ?? null,
+      rev: job.rev ?? null,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
 /**
- * Optional Cloudflare Queue consumer for asynchronous notify webhook retries
- * (`notifyWrite`, `notifyLeaseChanged`, `notifySpaceDeleted`, and Spindle
- * `org.tangled.event.notifyEvent`).
- *
- * Mints a fresh 60-second Service JWT on every delivery attempt so retries
- * never fail with expired tokens or replayed `jti`s, validates outbound URLs
- * through the SSRF guard, retries transient HTTP/network failures with bounded
- * backoff, and acknowledges permanent 4xx / blocked-host errors.
+ * Optional Cloudflare Queue consumer for asynchronous notify webhook retries.
+ * Mints a fresh 60-second Service JWT on every delivery attempt, validates
+ * outbound URLs via the SSRF guard, retries transient HTTP/network failures
+ * with bounded backoff, and acknowledges permanent 4xx / blocked-host errors.
  */
 export async function handleNotifyQueue(
   batch: MessageBatch<NotifyQueueMessage>,
   env: Env,
   _ctx: ExecutionContext,
 ): Promise<void> {
-  if (batch.messages.length === 0) {
-    return;
-  }
+  if (batch.messages.length === 0) return;
 
   const allowLoopback = isLoopbackFetchAllowed(env);
   const hostname = requireHostname(env);
@@ -90,20 +89,24 @@ export async function handleNotifyQueue(
   for (const message of batch.messages) {
     const payload = message.body;
     if (!isValidNotifyMessage(payload)) {
-      console.error(
-        JSON.stringify({
-          event: "notify_queue_invalid_message",
-          message_id: message.id,
-          attempts: message.attempts,
-        }),
-      );
+      logNotify("error", "notify_queue_invalid_message", {
+        message_id: message.id,
+        attempts: message.attempts,
+      });
       message.ack();
       continue;
     }
 
+    const base = {
+      message_id: message.id,
+      lxm: payload.lxm,
+      repo_did: payload.repo_did ?? null,
+      rev: payload.rev ?? null,
+      attempts: message.attempts,
+    };
+
     try {
       const jwt = signServiceJwt(hostname, signingKeyHex, payload.audience, payload.lxm);
-
       const resp = await guardedHttpFetch(
         {
           method: "POST",
@@ -122,83 +125,41 @@ export async function handleNotifyQueue(
       );
 
       if (resp.status >= 200 && resp.status < 300) {
-        console.log(
-          JSON.stringify({
-            event: "notify_queue_delivered",
-            message_id: message.id,
-            lxm: payload.lxm,
-            repo_did: payload.repo_did ?? null,
-            rev: payload.rev ?? null,
-            status: resp.status,
-            attempts: message.attempts,
-          }),
-        );
+        logNotify("log", "notify_queue_delivered", { ...base, status: resp.status });
         message.ack();
-        continue;
-      }
-
-      if (isRetryableStatus(resp.status)) {
+      } else if (isRetryableStatus(resp.status)) {
         const delaySeconds = retryDelaySeconds(message.attempts);
-        console.error(
-          JSON.stringify({
-            event: "notify_queue_retry_status",
-            message_id: message.id,
-            lxm: payload.lxm,
-            repo_did: payload.repo_did ?? null,
-            rev: payload.rev ?? null,
-            status: resp.status,
-            attempts: message.attempts,
-            delay_seconds: delaySeconds,
-          }),
-        );
-        message.retry({ delaySeconds });
-        continue;
-      }
-
-      console.error(
-        JSON.stringify({
-          event: "notify_queue_permanent_status",
-          message_id: message.id,
-          lxm: payload.lxm,
-          repo_did: payload.repo_did ?? null,
-          rev: payload.rev ?? null,
+        logNotify("error", "notify_queue_retry_status", {
+          ...base,
           status: resp.status,
-          attempts: message.attempts,
-        }),
-      );
-      message.ack();
+          delay_seconds: delaySeconds,
+        });
+        message.retry({ delaySeconds });
+      } else {
+        logNotify("error", "notify_queue_permanent_status", { ...base, status: resp.status });
+        message.ack();
+      }
     } catch (err) {
       if (
         err instanceof PortBridgeError &&
         (err.code === "blocked_host" || err.code === "invalid_input")
       ) {
-        console.error(
-          JSON.stringify({
-            event: "notify_queue_permanent_error",
-            message_id: message.id,
-            lxm: payload.lxm,
-            code: err.code,
-            error: err.message,
-          }),
-        );
-        message.ack();
-        continue;
-      }
-
-      const delaySeconds = retryDelaySeconds(message.attempts);
-      console.error(
-        JSON.stringify({
-          event: "notify_queue_retry_error",
+        logNotify("error", "notify_queue_permanent_error", {
           message_id: message.id,
           lxm: payload.lxm,
-          repo_did: payload.repo_did ?? null,
-          rev: payload.rev ?? null,
-          attempts: message.attempts,
+          code: err.code,
+          error: err.message,
+        });
+        message.ack();
+      } else {
+        const delaySeconds = retryDelaySeconds(message.attempts);
+        logNotify("error", "notify_queue_retry_error", {
+          ...base,
           delay_seconds: delaySeconds,
           error: err instanceof Error ? err.message : String(err),
-        }),
-      );
-      message.retry({ delaySeconds });
+        });
+        message.retry({ delaySeconds });
+      }
     }
   }
 }

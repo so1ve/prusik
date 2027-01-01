@@ -23,28 +23,6 @@ class SnapshotStaleError extends Error {
   }
 }
 
-async function streamSnapshotPages(
-  writeText: (text: string) => Promise<void>,
-  assertUnchanged: () => void,
-  fetchPage: (afterRowid: number, limit: number) => SnapshotPage,
-): Promise<void> {
-  let afterRowid = 0;
-  while (true) {
-    assertUnchanged();
-    const page = fetchPage(afterRowid, SNAPSHOT_PAGE_SIZE);
-    assertUnchanged();
-    if (page.count === 0) {
-      break;
-    }
-    await writeText(page.ndjson);
-    assertUnchanged();
-    afterRowid = page.lastRowid;
-    if (page.count < SNAPSHOT_PAGE_SIZE) {
-      break;
-    }
-  }
-}
-
 async function stageGitSnapshotOnce(
   sqlHost: SqlHost,
   bucket: R2ChunkedWriterBucket,
@@ -53,14 +31,77 @@ async function stageGitSnapshotOnce(
   readGitWriteGen?: () => number,
 ): Promise<void> {
   const startGen = readGitWriteGen?.() ?? 0;
-  const assertUnchanged = (): void => {
-    if (readGitWriteGen !== undefined && readGitWriteGen() !== startGen) {
-      throw new SnapshotStaleError();
+  let stale = false;
+
+  const isStale = (): boolean => {
+    if (!stale && readGitWriteGen !== undefined && readGitWriteGen() !== startGen) {
+      stale = true;
     }
+
+    return stale;
+  };
+
+  const assertUnchanged = (): void => {
+    if (isStale()) throw new SnapshotStaleError();
   };
 
   const headerLine = doRepoSnapshotHeader(sqlHost);
   assertUnchanged();
+
+  const stages: ((afterRowid: number, limit: number) => SnapshotPage)[] = [
+    (after, limit) => doRepoSnapshotObjectsPage(sqlHost, after, limit),
+  ];
+  if (includeCommits) {
+    stages.push((after, limit) => doRepoSnapshotCommitsPage(sqlHost, after, limit));
+  }
+
+  let sentHeader = false;
+  let stageIdx = 0;
+  let afterRowid = 0;
+
+  const ndjsonStream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (isStale()) {
+        controller.close();
+        return;
+      }
+
+      if (!sentHeader) {
+        sentHeader = true;
+        if (headerLine.length > 0) {
+          controller.enqueue(TEXT_ENCODER.encode(headerLine));
+          return;
+        }
+      }
+
+      while (stageIdx < stages.length) {
+        const page = stages[stageIdx]!(afterRowid, SNAPSHOT_PAGE_SIZE);
+        if (isStale()) {
+          controller.close();
+          return;
+        }
+
+        if (page.count === 0) {
+          stageIdx++;
+          afterRowid = 0;
+          continue;
+        }
+
+        afterRowid = page.lastRowid;
+        if (page.count < SNAPSHOT_PAGE_SIZE) {
+          stageIdx++;
+          afterRowid = 0;
+        }
+
+        if (page.ndjson.length > 0) {
+          controller.enqueue(TEXT_ENCODER.encode(page.ndjson));
+          return;
+        }
+      }
+
+      controller.close();
+    },
+  });
 
   const writer = new R2ChunkedWriter(
     bucket,
@@ -68,73 +109,23 @@ async function stageGitSnapshotOnce(
     DEFAULT_R2_MULTIPART_PART_BYTES,
     "application/gzip",
   );
-  const compressor = new CompressionStream("gzip");
-  const gzWriter = compressor.writable.getWriter();
-  const gzReader = compressor.readable.getReader();
 
-  let hasPumpError = false;
-  let pumpError: unknown = null;
-  const pumpCompressed = (async () => {
-    try {
-      while (true) {
-        const { done, value } = await gzReader.read();
-        if (done) {
-          break;
-        }
-        if (value && value.byteLength > 0) {
-          await writer.writeBytes(value);
-        }
-      }
-    } catch (err) {
-      hasPumpError = true;
-      pumpError = err;
-      await gzReader.cancel(err).catch(() => {});
-      throw err;
-    } finally {
-      gzReader.releaseLock();
-    }
-  })();
-  // Prevent unhandled rejection if the producer fails before awaiting pumpCompressed.
-  pumpCompressed.catch(() => {});
-
-  const writeText = async (text: string): Promise<void> => {
-    if (text.length === 0) {
-      return;
-    }
-    if (hasPumpError) {
-      throw pumpError;
-    }
-    await gzWriter.write(TEXT_ENCODER.encode(text));
-  };
-
-  let gzClosed = false;
   try {
-    await writeText(headerLine);
-    await streamSnapshotPages(writeText, assertUnchanged, (after, limit) =>
-      doRepoSnapshotObjectsPage(sqlHost, after, limit),
-    );
-    if (includeCommits) {
-      await streamSnapshotPages(writeText, assertUnchanged, (after, limit) =>
-        doRepoSnapshotCommitsPage(sqlHost, after, limit),
-      );
+    const compressed = ndjsonStream.pipeThrough(new CompressionStream("gzip"));
+
+    for await (const chunk of compressed) {
+      assertUnchanged();
+      if (chunk.byteLength > 0) {
+        await writer.writeBytes(chunk);
+        assertUnchanged();
+      }
     }
 
-    assertUnchanged();
-    await gzWriter.close();
-    gzClosed = true;
-    await pumpCompressed;
     assertUnchanged();
     await writer.finish();
   } catch (err) {
-    const rootErr = hasPumpError ? pumpError : err;
-    if (!gzClosed) {
-      await gzWriter.abort(rootErr).catch(() => {});
-    }
-    await pumpCompressed.catch(() => {});
     await writer.abort();
-    throw rootErr;
-  } finally {
-    gzWriter.releaseLock();
+    throw err;
   }
 }
 
@@ -143,10 +134,8 @@ async function stageGitSnapshotOnce(
  * `git_objects`, and optionally paginated `git_commits`) directly into R2 as a
  * gzip-compressed compact NDJSON snapshot while keeping peak DO memory bounded.
  *
- * Delegates all SQL queries and NDJSON encoding to `prusik-sqlite` via WASM and
- * detects concurrent `RepoDO` Git writes across async R2/stream awaits via
- * `readGitWriteGen`, aborting and retrying once cleanly before failing with
- * `PortBridgeError.casConflict` so torn snapshots are never published.
+ * Retries once cleanly on concurrent `RepoDO` Git writes (`readGitWriteGen`)
+ * before failing with `PortBridgeError.casConflict`.
  */
 export async function stageGitSnapshot(
   sqlHost: SqlHost,
@@ -161,11 +150,10 @@ export async function stageGitSnapshot(
       return;
     } catch (err) {
       if (err instanceof SnapshotStaleError) {
-        if (attempt + 1 < MAX_SNAPSHOT_ATTEMPTS) {
-          continue;
-        }
+        if (attempt + 1 < MAX_SNAPSHOT_ATTEMPTS) continue;
         throw PortBridgeError.casConflict("repository changed while staging git snapshot");
       }
+
       throw err;
     }
   }

@@ -20,72 +20,42 @@ export async function streamStagedIndexIntoStaging(
   }
 
   const decoder = new TextDecoder("utf-8", { fatal: true });
-  const reader = obj.body.getReader();
-  let streamDone = false;
   let pending = "";
   let chunkLines: string[] = [];
 
   const flushChunk = (): void => {
-    if (chunkLines.length === 0) {
-      return;
-    }
+    if (chunkLines.length === 0) return;
+
     const ndjsonChunk = chunkLines.join("\n");
     chunkLines = [];
     doRepoIngestStagedChunk(sqlHost, stageId, ndjsonChunk);
   };
 
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        streamDone = true;
-        break;
-      }
-      if (!value || value.byteLength === 0) {
-        continue;
-      }
-      try {
-        pending += decoder.decode(value, { stream: true });
-      } catch (err) {
-        throw PortBridgeError.corrupt(
-          `staged pack index is not valid UTF-8: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-
-      let lineStart = 0;
-      while (true) {
-        const nl = pending.indexOf("\n", lineStart);
-        if (nl === -1) {
-          break;
-        }
-        chunkLines.push(pending.slice(lineStart, nl));
-        lineStart = nl + 1;
-        if (chunkLines.length >= STAGED_INDEX_CHUNK_LINES) {
-          flushChunk();
-        }
-      }
-      pending = lineStart > 0 ? pending.slice(lineStart) : pending;
-    }
-
+  const decodeChunk = (value?: Uint8Array): string => {
     try {
-      pending += decoder.decode();
+      return value ? decoder.decode(value, { stream: true }) : decoder.decode();
     } catch (err) {
       throw PortBridgeError.corrupt(
         `staged pack index is not valid UTF-8: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
-    if (pending.length > 0) {
-      chunkLines.push(pending);
+  };
+
+  for await (const value of obj.body) {
+    if (value.byteLength === 0) continue;
+
+    pending += decodeChunk(value);
+    let lineStart = 0;
+    for (let nl = pending.indexOf("\n"); nl !== -1; nl = pending.indexOf("\n", lineStart)) {
+      chunkLines.push(pending.slice(lineStart, nl));
+      lineStart = nl + 1;
+      if (chunkLines.length >= STAGED_INDEX_CHUNK_LINES) flushChunk();
     }
-    flushChunk();
-  } finally {
-    if (!streamDone) {
-      try {
-        await reader.cancel();
-      } catch {
-        // Ignore stream cancel errors during error propagation.
-      }
-    }
-    reader.releaseLock();
+
+    if (lineStart > 0) pending = pending.slice(lineStart);
   }
+
+  pending += decodeChunk();
+  if (pending.length > 0) chunkLines.push(pending);
+  flushChunk();
 }

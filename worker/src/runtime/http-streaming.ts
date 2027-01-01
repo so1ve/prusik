@@ -39,9 +39,8 @@ export function jsonError(
   hasAuth: boolean,
 ): Response {
   const headers = new Headers({ "Access-Control-Allow-Origin": "*" });
-  if (hasAuth) {
-    headers.set("Cache-Control", "no-store");
-  }
+  if (hasAuth) headers.set("Cache-Control", "no-store");
+
   return Response.json({ error, message }, { status, headers });
 }
 
@@ -50,10 +49,8 @@ export function buildWasmResponse(outcome: WasmHttpResponse, omitBody = false): 
     omitBody || isNullBodyStatus(outcome.status) || outcome.body.byteLength === 0
       ? null
       : outcome.body;
-  return new Response(body, {
-    status: outcome.status,
-    headers: new Headers(outcome.headers),
-  });
+
+  return new Response(body, { status: outcome.status, headers: new Headers(outcome.headers) });
 }
 
 function mergeComputeStreamHeaders(
@@ -66,28 +63,15 @@ function mergeComputeStreamHeaders(
 
   for (const name of COMPUTE_STREAM_PASSTHROUGH_HEADERS) {
     const value = computeHeaders.get(name);
-    if (value === null) {
-      continue;
-    }
-    if (name === "cache-control" && preserveNoStore) {
-      continue;
-    }
-    if (name === "content-disposition" && hasOuterDisposition) {
-      continue;
-    }
+    if (value === null) continue;
+    if (name === "cache-control" && preserveNoStore) continue;
+    if (name === "content-disposition" && hasOuterDisposition) continue;
     merged.set(name, value);
   }
+
   return merged;
 }
 
-/**
- * Converts a non-OK streaming compute `Response` into the client-facing HTTP
- * response:
- * - `401`/`403` internal compute auth failures -> `503 UpstreamUnavailable`
- * - Other `4xx` responses carrying canonical `WireError` JSON pass through directly
- * - `503`/`504` -> `503`/`504 UpstreamUnavailable`
- * - Other `5xx` or non-JSON error responses -> `502 UpstreamFailure`
- */
 async function forwardComputeErrorResponse(
   computeResp: Response,
   hasAuth: boolean,
@@ -95,18 +79,14 @@ async function forwardComputeErrorResponse(
   const status = computeResp.status;
   const parsed = parseComputeErrorBody(status, TEXT_DECODER.decode(await readComputeBody(computeResp)));
 
-  if (status === 401 || status === 403) {
-    return jsonError(503, "UpstreamUnavailable", parsed.preview, hasAuth);
+  if (status === 401 || status === 403 || status === 503 || status === 504) {
+    return jsonError(status === 504 ? 504 : 503, "UpstreamUnavailable", parsed.preview, hasAuth);
   }
-  if (status >= 400 && status < 500) {
-    if (parsed.error !== null) {
-      return jsonError(status, parsed.error, parsed.message, hasAuth);
-    }
-    return jsonError(502, "UpstreamFailure", parsed.preview, hasAuth);
+
+  if (status >= 400 && status < 500 && parsed.error !== null) {
+    return jsonError(status, parsed.error, parsed.message, hasAuth);
   }
-  if (status === 503 || status === 504) {
-    return jsonError(status, "UpstreamUnavailable", parsed.preview, hasAuth);
-  }
+
   return jsonError(502, "UpstreamFailure", parsed.preview, hasAuth);
 }
 
@@ -114,28 +94,42 @@ function computeTransportErrorResponse(err: PortBridgeError, hasAuth: boolean): 
   if (err.code === "timeout") {
     return jsonError(504, "UpstreamUnavailable", err.message, hasAuth);
   }
+
   if (err.code === "unavailable" || err.code === "unauthorized" || err.code === "unsupported") {
     return jsonError(503, "UpstreamUnavailable", err.message, hasAuth);
   }
+
   return jsonError(502, "UpstreamFailure", err.message, hasAuth);
 }
 
-async function deleteSnapshotBestEffort(
+async function withStagedSnapshot<T>(
   bucket: Pick<R2Bucket, "delete">,
-  event: string,
+  cleanupEvent: string,
   repoDid: string,
   snapshotKey: string,
-): Promise<void> {
-  await bucket.delete(snapshotKey).catch((err) => {
-    console.error(
-      JSON.stringify({
-        event,
-        repo: repoDid,
-        snapshot_key: snapshotKey,
-        error: err instanceof Error ? err.message : String(err),
-      }),
-    );
-  });
+  hasAuth: boolean,
+  run: () => Promise<Response>,
+): Promise<Response> {
+  try {
+    return await run();
+  } catch (err) {
+    if (err instanceof PortBridgeError) {
+      return computeTransportErrorResponse(err, hasAuth);
+    }
+
+    throw err;
+  } finally {
+    await bucket.delete(snapshotKey).catch((err) => {
+      console.error(
+        JSON.stringify({
+          event: cleanupEvent,
+          repo: repoDid,
+          snapshot_key: snapshotKey,
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    });
+  }
 }
 
 export async function handleComputeStreamResponse(
@@ -145,49 +139,42 @@ export async function handleComputeStreamResponse(
   hasAuth: boolean,
 ): Promise<Response> {
   const spec = outcome.computeStream!;
-  try {
-    let computeResp: Response;
-    try {
-      computeResp = await postCompute(
+
+  return withStagedSnapshot(
+    env.OBJECTS,
+    "compute_stream_snapshot_cleanup_failed",
+    spec.repoDid,
+    spec.snapshotKey,
+    hasAuth,
+    async () => {
+      const computeResp = await postCompute(
         env,
         spec.endpoint,
         spec.repoDid,
         new Headers(spec.headers),
         spec.body,
       );
+
       if (
         !computeResp.ok &&
         computeResp.status !== 304 &&
         computeResp.status !== 412 &&
         computeResp.status !== 416
       ) {
-        return await forwardComputeErrorResponse(computeResp, hasAuth);
+        return forwardComputeErrorResponse(computeResp, hasAuth);
       }
-    } catch (err) {
-      if (err instanceof PortBridgeError) {
-        return computeTransportErrorResponse(err, hasAuth);
-      }
-      throw err;
-    }
 
-    const mergedHeaders = mergeComputeStreamHeaders(outcome.headers, computeResp.headers);
-    const omitBody =
-      method === "HEAD" || isNullBodyStatus(computeResp.status) || computeResp.status === 412;
-    if (omitBody) {
-      await computeResp.body?.cancel().catch(() => {});
-    }
-    return new Response(omitBody ? null : computeResp.body, {
-      status: computeResp.status,
-      headers: mergedHeaders,
-    });
-  } finally {
-    await deleteSnapshotBestEffort(
-      env.OBJECTS,
-      "compute_stream_snapshot_cleanup_failed",
-      spec.repoDid,
-      spec.snapshotKey,
-    );
-  }
+      const mergedHeaders = mergeComputeStreamHeaders(outcome.headers, computeResp.headers);
+      const omitBody =
+        method === "HEAD" || isNullBodyStatus(computeResp.status) || computeResp.status === 412;
+      if (omitBody) await computeResp.body?.cancel().catch(() => {});
+
+      return new Response(omitBody ? null : computeResp.body, {
+        status: computeResp.status,
+        headers: mergedHeaders,
+      });
+    },
+  );
 }
 
 export async function handleStreamingReceivePack(
@@ -201,9 +188,6 @@ export async function handleStreamingReceivePack(
   hasAuth: boolean,
 ): Promise<Response> {
   const reqJson = JSON.stringify(wasmReq);
-
-  // 1. Authenticate & check push ACLs via WASM FIRST (zero container wakeup
-  //    or R2 writes on 401/403/404/405).
   const prepared = await prepareStreamingReceivePack(reqJson, configJson, signingKeyHex, bridge);
   if (!prepared.ok) {
     await bodyStream?.cancel().catch(() => {});
@@ -211,15 +195,18 @@ export async function handleStreamingReceivePack(
   }
 
   const { plan } = prepared;
-  try {
-    // 2. Stream packfile body directly to the Rust-provided compute endpoint.
-    let offloadedJson: string;
-    try {
+
+  return withStagedSnapshot(
+    env.OBJECTS,
+    "streaming_receive_pack_snapshot_cleanup_failed",
+    plan.repoDid,
+    plan.snapshotKey,
+    hasAuth,
+    async () => {
       const headers = new Headers(plan.headers);
       const trimmedEncoding = contentEncoding?.trim();
-      if (trimmedEncoding) {
-        headers.set("Content-Encoding", trimmedEncoding);
-      }
+      if (trimmedEncoding) headers.set("Content-Encoding", trimmedEncoding);
+
       const computeResp = await postCompute(
         env,
         plan.endpoint,
@@ -227,33 +214,18 @@ export async function handleStreamingReceivePack(
         headers,
         bodyStream ?? new Uint8Array(0),
       );
-      if (!computeResp.ok) {
-        return await forwardComputeErrorResponse(computeResp, hasAuth);
-      }
-      offloadedJson = TEXT_DECODER.decode(await readComputeBody(computeResp));
-    } catch (err) {
-      if (err instanceof PortBridgeError) {
-        return computeTransportErrorResponse(err, hasAuth);
-      }
-      throw err;
-    }
+      if (!computeResp.ok) return forwardComputeErrorResponse(computeResp, hasAuth);
 
-    // 3. Re-verify ACLs/quota and atomically commit refs/pack/objects/commits +
-    //    ATProto pushEvent/Firehose into authoritative RepoDO.
-    const commitOutcome = await commitStreamingReceivePack(
-      reqJson,
-      offloadedJson,
-      configJson,
-      signingKeyHex,
-      bridge,
-    );
-    return buildWasmResponse(commitOutcome);
-  } finally {
-    await deleteSnapshotBestEffort(
-      env.OBJECTS,
-      "streaming_receive_pack_snapshot_cleanup_failed",
-      plan.repoDid,
-      plan.snapshotKey,
-    );
-  }
+      const offloadedJson = TEXT_DECODER.decode(await readComputeBody(computeResp));
+      const commitOutcome = await commitStreamingReceivePack(
+        reqJson,
+        offloadedJson,
+        configJson,
+        signingKeyHex,
+        bridge,
+      );
+
+      return buildWasmResponse(commitOutcome);
+    },
+  );
 }

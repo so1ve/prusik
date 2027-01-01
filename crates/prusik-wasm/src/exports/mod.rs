@@ -11,7 +11,9 @@ use prusik_types::UnixSeconds;
 use wasm_bindgen::JsValue;
 use wasm_bindgen::prelude::wasm_bindgen;
 
-use crate::do_bridge::{JsSqlHost, js_f64_to_i64, js_f64_to_u64, safe_i64_to_f64, safe_u64_to_f64};
+use crate::do_bridge::{
+    JsSqlSession, js_f64_to_i64, js_f64_to_u64, safe_i64_to_f64, safe_u64_to_f64,
+};
 
 #[wasm_bindgen(typescript_custom_section)]
 const TS_CUSTOM_TYPES: &str = r#"
@@ -143,7 +145,13 @@ export interface FirehoseRpcOutcome {
 export type FirehoseReplayPlan =
     | { kind: "live"; latestSeq: number }
     | { kind: "future_cursor"; latestSeq: number; errorFrame: Uint8Array }
-    | { kind: "replay"; afterSeq: number; infoFrame?: Uint8Array; truncated: boolean; maxFrames: number };
+    | {
+          kind: "replay";
+          afterSeq: number;
+          infoFrame?: Uint8Array;
+          truncated: boolean;
+          maxFrames: number;
+      };
 
 export interface FirehoseReplayFrame {
     seq: number;
@@ -156,8 +164,7 @@ fn js_err(err: impl Display) -> JsValue {
 }
 
 /// Converts a [`PortError`] into a JS `Error` carrying its canonical JSON DTO
-/// on `.portErrorJson` so Durable Object boundaries preserve structured error
-/// codes (`not_found`, `corrupt`, `cas_conflict`, etc.) across WASM throws.
+/// on `.portErrorJson` so Worker/DO boundaries preserve structured error codes.
 fn js_port_err(err: &PortError) -> JsValue {
     let js_error = js_sys::Error::new(&err.to_string());
     if let Ok(dto_json) = serde_json::to_string(err) {
@@ -191,8 +198,8 @@ fn f64_from_u64(value: u64, label: &str) -> Result<f64, JsValue> {
     safe_u64_to_f64(value, label).map_err(js_err)
 }
 
-fn js_sql_host(sql_host: JsValue) -> Result<JsSqlHost, JsValue> {
-    JsSqlHost::new(sql_host).map_err(js_err)
+fn sql_session(sql_host: JsValue) -> Result<JsSqlSession, JsValue> {
+    JsSqlSession::new(sql_host).map_err(js_err)
 }
 
 /// Fluent fallible builder for JS plain objects returned across `wasm-bindgen`.

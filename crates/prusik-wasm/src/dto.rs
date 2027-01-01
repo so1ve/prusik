@@ -1,10 +1,5 @@
-//! JSON data transfer objects exchanged between `prusik-wasm` and the
-//! JavaScript/TypeScript `HostBridge`.
-//!
-//! Domain structs (`HostedRepo`, `PackMeta`, `PushCommitTx`, `StoredRecord`,
-//! `KnotSettings`, `PortError`, etc.) serialize directly via `prusik-ports` and
-//! `prusik-core`; this module only holds WASM-boundary request/stream
-//! envelopes.
+//! JSON HTTP request/header marshalling exchanged across `prusik-wasm` and
+//! the JavaScript/TypeScript Worker shell.
 
 use std::str::FromStr;
 
@@ -14,7 +9,7 @@ use prusik_core::CoreRequest;
 use prusik_ports::PortError;
 use serde::{Deserialize, Serialize};
 
-/// Inbound HTTP request descriptor passed to `handle_http`.
+/// Inbound HTTP request descriptor passed to `handleHttp`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WasmHttpRequest {
     pub method: String,
@@ -75,14 +70,4 @@ pub fn deserialize_headers_json(raw: &str) -> Result<HeaderMap, PortError> {
         .map_err(|err| PortError::Corrupt(format!("invalid headersJson: {err}")))?;
 
     Ok(header_map_from_pairs(pairs))
-}
-
-/// Outbound HTTP request descriptor passed to `HostBridge::http_fetch`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HttpFetchRequestDto {
-    pub method: String,
-    pub url: String,
-    pub headers: Vec<(String, String)>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_response_bytes: Option<u64>,
 }

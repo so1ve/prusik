@@ -30,59 +30,50 @@ function trimmedOrNull(raw: string | undefined): string | null {
   return trimmed && trimmed.length > 0 ? trimmed : null;
 }
 
-function parseOptionalPositiveInt(name: string, raw: string | undefined): number | null {
+function optionalPositiveInt(name: string, raw: string | undefined): number | null {
   const trimmed = trimmedOrNull(raw);
-  if (trimmed === null) {
-    return null;
-  }
-  if (!/^\d+$/.test(trimmed)) {
-    throw new Error(`invalid ${name}: expected positive integer >= 1, got ${JSON.stringify(raw)}`);
-  }
-  const parsed = Number(trimmed);
+  if (trimmed === null) return null;
+
+  const parsed = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
   if (!Number.isSafeInteger(parsed) || parsed < 1) {
     throw new Error(`invalid ${name}: expected positive integer >= 1, got ${JSON.stringify(raw)}`);
   }
+
   return parsed;
 }
 
-export function resolveComputeSecret(env: Env): string | null {
-  return trimmedOrNull(env.PRUSIK_COMPUTE_SECRET);
+function requireEnv(raw: string | undefined, message: string): string {
+  const value = trimmedOrNull(raw);
+  if (value === null) throw new Error(message);
+
+  return value;
 }
 
-export function resolveComputePoolSize(env: Env): number {
-  return (
-    parseOptionalPositiveInt("PRUSIK_COMPUTE_POOL_SIZE", env.PRUSIK_COMPUTE_POOL_SIZE) ??
-    DEFAULT_COMPUTE_POOL_SIZE
-  );
-}
+export const resolveComputeSecret = (env: Env) => trimmedOrNull(env.PRUSIK_COMPUTE_SECRET);
+export const resolveComputeOffloadUrl = (env: Env) => trimmedOrNull(env.PRUSIK_COMPUTE_OFFLOAD_URL);
+export const resolveSigningKeyHex = (env: Env) => trimmedOrNull(env.PRUSIK_SIGNING_KEY_HEX);
 
-export function resolveMaxBodyBytes(env: Env): number | null {
-  return parseOptionalPositiveInt("PRUSIK_MAX_BODY_BYTES", env.PRUSIK_MAX_BODY_BYTES);
-}
+export const resolveComputePoolSize = (env: Env) =>
+  optionalPositiveInt("PRUSIK_COMPUTE_POOL_SIZE", env.PRUSIK_COMPUTE_POOL_SIZE) ??
+  DEFAULT_COMPUTE_POOL_SIZE;
 
-export function resolveHttpRequestTimeoutSecs(env: Env): number | null {
-  return parseOptionalPositiveInt(
-    "PRUSIK_HTTP_REQUEST_TIMEOUT_SECS",
-    env.PRUSIK_HTTP_REQUEST_TIMEOUT_SECS,
-  );
-}
+export const resolveMaxBodyBytes = (env: Env) =>
+  optionalPositiveInt("PRUSIK_MAX_BODY_BYTES", env.PRUSIK_MAX_BODY_BYTES);
 
-export function resolveComputeOffloadUrl(env: Env): string | null {
-  return trimmedOrNull(env.PRUSIK_COMPUTE_OFFLOAD_URL);
-}
+export const resolveHttpRequestTimeoutSecs = (env: Env) =>
+  optionalPositiveInt("PRUSIK_HTTP_REQUEST_TIMEOUT_SECS", env.PRUSIK_HTTP_REQUEST_TIMEOUT_SECS);
 
-/**
- * Returns `true` when either an external HTTP compute offload backend
- * (`PRUSIK_COMPUTE_OFFLOAD_URL`) or a Cloudflare Containers Durable Object
- * binding (`COMPUTE_CONTAINER`) is configured.
- */
-export function isComputeOffloadEnabled(env: Env): boolean {
-  return resolveComputeOffloadUrl(env) !== null || env.COMPUTE_CONTAINER !== undefined;
-}
+export const isComputeOffloadEnabled = (env: Env) =>
+  resolveComputeOffloadUrl(env) !== null || env.COMPUTE_CONTAINER !== undefined;
 
-export function isLoopbackFetchAllowed(env: Env): boolean {
-  return env.PRUSIK_ALLOW_INSECURE_LOOPBACK_FETCH === "true";
-}
+export const isLoopbackFetchAllowed = (env: Env) =>
+  env.PRUSIK_ALLOW_INSECURE_LOOPBACK_FETCH === "true";
+
+export const requireSigningKeyHex = (env: Env) =>
+  requireEnv(env.PRUSIK_SIGNING_KEY_HEX, "PRUSIK_SIGNING_KEY_HEX secret is not configured");
+
+export const requireHostname = (env: Env) =>
+  requireEnv(env.PRUSIK_HOSTNAME, "PRUSIK_HOSTNAME is not configured");
 
 export function extractR2S3Credentials(env: {
   PRUSIK_S3_ACCOUNT_ID?: string;
@@ -95,9 +86,8 @@ export function extractR2S3Credentials(env: {
   const secretAccessKey = trimmedOrNull(env.PRUSIK_S3_SECRET_ACCESS_KEY);
   const bucketName = trimmedOrNull(env.PRUSIK_S3_BUCKET);
 
-  if (!accountId || !accessKeyId || !secretAccessKey || !bucketName) {
-    return null;
-  }
+  if (!accountId || !accessKeyId || !secretAccessKey || !bucketName) return null;
+
   return {
     accountId,
     accessKeyId,
@@ -110,9 +100,7 @@ export function extractR2S3Credentials(env: {
 
 /**
  * Delegates all shared `PRUSIK_*` setting parsing and validation to
- * `prusik_core::KnotSettings::from_env_map(..., RuntimeProfile::Wasm)` inside
- * `prusik-wasm`, returning canonical `KnotSettings` JSON and its resolved
- * `computeOffloadThresholdBytes` with zero TS-side JSON reparsing.
+ * `prusik_core::KnotSettings::from_env_map(..., RuntimeProfile::Wasm)`.
  */
 export function resolveKnotConfig(env: Env): ParsedKnotSettings {
   const vars: Record<string, string> = {};
@@ -121,29 +109,8 @@ export function resolveKnotConfig(env: Env): ParsedKnotSettings {
       vars[key] = value;
     }
   }
+
   return parseKnotSettingsEnv(JSON.stringify(vars));
 }
 
-export function buildKnotConfigJson(env: Env): string {
-  return resolveKnotConfig(env).configJson;
-}
-
-export function resolveSigningKeyHex(env: Env): string | null {
-  return trimmedOrNull(env.PRUSIK_SIGNING_KEY_HEX);
-}
-
-export function requireSigningKeyHex(env: Env): string {
-  const key = resolveSigningKeyHex(env);
-  if (key === null) {
-    throw new Error("PRUSIK_SIGNING_KEY_HEX secret is not configured");
-  }
-  return key;
-}
-
-export function requireHostname(env: Env): string {
-  const host = trimmedOrNull(env.PRUSIK_HOSTNAME);
-  if (host === null) {
-    throw new Error("PRUSIK_HOSTNAME is not configured");
-  }
-  return host;
-}
+export const buildKnotConfigJson = (env: Env) => resolveKnotConfig(env).configJson;

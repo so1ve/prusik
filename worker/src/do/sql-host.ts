@@ -1,4 +1,3 @@
-import { toSqlBlob } from "../lib/encoding.js";
 import type { SqlHost } from "../runtime/wasm.js";
 
 const TEXT_ENCODER = new TextEncoder();
@@ -14,7 +13,11 @@ export function nowUnixMicros(): number {
 }
 
 function normalizeParams(params: unknown[]): unknown[] {
-  return params.map((v) => (v instanceof Uint8Array ? toSqlBlob(v) : v));
+  return params.map((v) =>
+    v instanceof Uint8Array && (v.byteOffset !== 0 || v.byteLength !== v.buffer.byteLength)
+      ? v.slice()
+      : v,
+  );
 }
 
 function encodeCursorRows(cursor: SqlStorageCursor<Record<string, SqlStorageValue>>): Uint8Array {
@@ -26,13 +29,10 @@ function encodeCursorRows(cursor: SqlStorageCursor<Record<string, SqlStorageValu
 
   const ensure = (extra: number): void => {
     const needed = off + extra;
-    if (needed <= buf.byteLength) {
-      return;
-    }
+    if (needed <= buf.byteLength) return;
+
     let nextLen = buf.byteLength * 2;
-    while (nextLen < needed) {
-      nextLen *= 2;
-    }
+    while (nextLen < needed) nextLen *= 2;
     const next = new Uint8Array(nextLen);
     next.set(buf.subarray(0, off));
     buf = next;
@@ -40,9 +40,7 @@ function encodeCursorRows(cursor: SqlStorageCursor<Record<string, SqlStorageValu
   };
 
   for (const row of cursor.raw()) {
-    if (rowCount === 0) {
-      colCount = row.length;
-    }
+    if (rowCount === 0) colCount = row.length;
     rowCount++;
     for (let i = 0; i < row.length; i++) {
       const v: unknown = row[i];
@@ -81,6 +79,7 @@ function encodeCursorRows(cursor: SqlStorageCursor<Record<string, SqlStorageValu
 
   view.setUint32(0, rowCount, true);
   view.setUint16(4, colCount, true);
+
   return buf.subarray(0, off);
 }
 
@@ -95,12 +94,15 @@ export function createSqlHost(
     exec(sql, params) {
       storage.sql.exec(sql, ...normalizeParams(params));
     },
+
     queryRaw(sql, params) {
       return encodeCursorRows(storage.sql.exec(sql, ...normalizeParams(params)));
     },
+
     execBatch(sql) {
       storage.sql.exec(sql);
     },
+
     transactionSync(cb) {
       storage.transactionSync(cb);
     },
@@ -112,15 +114,6 @@ export function logUnexpectedRpcError(
   method: string,
   unexpectedError: string | undefined,
 ): void {
-  if (unexpectedError === undefined) {
-    return;
-  }
-  console.error(
-    JSON.stringify({
-      event: "do_rpc_error",
-      label,
-      method,
-      error: unexpectedError,
-    }),
-  );
+  if (unexpectedError === undefined) return;
+  console.error(JSON.stringify({ event: "do_rpc_error", label, method, error: unexpectedError }));
 }

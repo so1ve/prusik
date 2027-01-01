@@ -6,6 +6,7 @@ import {
 } from "../config.js";
 import { PortBridgeError, mapFetchTransportError } from "../lib/errors.js";
 import { assertAllowedOutboundUrl } from "../lib/ssrf.js";
+import { parseUintHeader } from "../lib/streams.js";
 
 const DEFAULT_COMPUTE_TIMEOUT_MS = 290_000;
 const TEXT_DECODER = new TextDecoder();
@@ -17,20 +18,27 @@ export interface ParsedComputeError {
   preview: string;
 }
 
-/**
- * Deterministically hashes `shardKey` into a bounded container pool slot
- * (`compute-pool-0` .. `compute-pool-<poolSize-1>`) so bursts across many
- * distinct repositories reuse warm `ComputeContainer` instances instead of
- * exhausting `maxInstances`.
- */
+const COMPUTE_STATUS_CODES: Record<number, PortBridgeError["code"]> = {
+  400: "invalid_input",
+  401: "unavailable",
+  403: "unavailable",
+  404: "not_found",
+  409: "cas_conflict",
+  422: "invalid_input",
+  503: "unavailable",
+  504: "unavailable",
+  507: "quota_exceeded",
+};
+
+/** Deterministically hashes `shardKey` into `compute-pool-0` .. `compute-pool-<poolSize-1>`. */
 export function computePoolShardName(shardKey: string, poolSize: number): string {
   const boundedPool = Math.max(1, Math.floor(poolSize));
-  const bytes = TEXT_ENCODER.encode(shardKey);
   let hash = 0x811c9dc5;
-  for (const byte of bytes) {
+  for (const byte of TEXT_ENCODER.encode(shardKey)) {
     hash ^= byte;
     hash = Math.imul(hash, 0x01000193) >>> 0;
   }
+
   return `compute-pool-${hash % boundedPool}`;
 }
 
@@ -53,9 +61,8 @@ export function parseComputeErrorBody(status: number, rawText: string): ParsedCo
         typeof parsed.message === "string" && parsed.message.trim().length > 0
           ? parsed.message.trim().slice(0, 512)
           : null;
-      if (message !== null) {
-        return { error, message, preview };
-      }
+
+      if (message !== null) return { error, message, preview };
     } catch {
       // Non-JSON or malformed error body.
     }
@@ -64,22 +71,10 @@ export function parseComputeErrorBody(status: number, rawText: string): ParsedCo
   return { error: null, message: preview, preview };
 }
 
-function parseSizeLimitHeader(headers?: Headers): number | null {
-  const raw = headers?.get("x-prusik-size-limit")?.trim();
-  if (!raw || !/^\d+$/.test(raw)) {
-    return null;
-  }
-  const parsed = Number(raw);
-  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
-}
-
 /**
  * Maps an HTTP error response from a stateless compute endpoint into a
- * `PortBridgeError` for `prusik-wasm`.
- *
- * Internal `401`/`403` compute auth failures map to `unavailable` (matching
- * `503 UpstreamUnavailable` on streaming compute paths) rather than leaking
- * operator secret misconfiguration as a client `403 Forbidden`.
+ * `PortBridgeError` for `prusik-wasm`. Internal `401`/`403` auth failures map
+ * to `unavailable` rather than leaking operator secret misconfiguration.
  */
 export function mapComputeHttpStatus(
   status: number,
@@ -92,34 +87,16 @@ export function mapComputeHttpStatus(
       ? `${parsed.error}: ${parsed.message.slice(0, 256)}`
       : parsed.message.slice(0, 256);
 
-  if (status === 401 || status === 403 || status === 503 || status === 504) {
-    return PortBridgeError.unavailable(message);
-  }
-  if (status === 404) {
-    return PortBridgeError.notFound(message);
-  }
-  if (status === 400 || status === 422) {
-    return PortBridgeError.invalidInput(message);
-  }
-  if (status === 409) {
-    return PortBridgeError.casConflict(message);
-  }
   if (status === 413) {
     return new PortBridgeError("too_large", message, {
-      limit: parseSizeLimitHeader(headers) ?? 0,
+      limit: parseUintHeader(headers, "x-prusik-size-limit") ?? 0,
     });
   }
-  if (status === 507) {
-    return new PortBridgeError("quota_exceeded", message);
-  }
-  return new PortBridgeError("internal", message);
+
+  return new PortBridgeError(COMPUTE_STATUS_CODES[status] ?? "internal", message);
 }
 
-/**
- * Reads a compute response body to completion, mapping mid-body `AbortSignal`
- * timeouts to `PortBridgeError.timeout` (504) and stream resets to
- * `PortBridgeError.unavailable` (503).
- */
+/** Reads a compute response body to completion, mapping transport/timeout errors. */
 export async function readComputeBody(resp: Response): Promise<Uint8Array> {
   try {
     return await resp.bytes();
@@ -133,17 +110,9 @@ function joinBaseUrlPath(baseUrl: string, suffixPath: string, allowLoopback: boo
   url.search = "";
   url.hash = "";
   const trimmedBase = url.pathname.replace(/\/+$/, "");
-  const cleanSuffix = suffixPath.startsWith("/") ? suffixPath : `/${suffixPath}`;
-  url.pathname = `${trimmedBase}${cleanSuffix}`;
-  return url.toString();
-}
+  url.pathname = `${trimmedBase}${suffixPath.startsWith("/") ? suffixPath : `/${suffixPath}`}`;
 
-async function cancelIfStream(
-  body: string | ReadableStream<Uint8Array> | Uint8Array,
-): Promise<void> {
-  if (body instanceof ReadableStream) {
-    await body.cancel().catch(() => {});
-  }
+  return url.toString();
 }
 
 /**
@@ -165,6 +134,7 @@ export async function postCompute(
     if (externalUrl === null && containerNamespace === undefined) {
       throw PortBridgeError.unsupported("compute offload is not configured");
     }
+
     const secret = resolveComputeSecret(env);
     if (secret === null) {
       throw PortBridgeError.unavailable(
@@ -173,49 +143,36 @@ export async function postCompute(
           : "PRUSIK_COMPUTE_SECRET must be configured when COMPUTE_CONTAINER is bound",
       );
     }
+
     headers.set("Authorization", `Bearer ${secret}`);
 
-    if (externalUrl !== null) {
-      const targetUrl = joinBaseUrlPath(externalUrl, endpointPath, isLoopbackFetchAllowed(env));
-      try {
-        return await fetch(targetUrl, {
-          method: "POST",
-          headers,
-          body,
-          redirect: "manual",
-          signal: AbortSignal.timeout(DEFAULT_COMPUTE_TIMEOUT_MS),
-        });
-      } catch (err) {
-        throw mapFetchTransportError(err, "compute offload request");
-      }
-    }
+    const signal = AbortSignal.timeout(DEFAULT_COMPUTE_TIMEOUT_MS);
+    const context =
+      externalUrl !== null ? "compute offload request" : "Cloudflare Container compute call";
 
-    const poolShard = computePoolShardName(shardKey, resolveComputePoolSize(env));
-    const stub = containerNamespace!.getByName(poolShard);
     try {
+      if (externalUrl !== null) {
+        const targetUrl = joinBaseUrlPath(externalUrl, endpointPath, isLoopbackFetchAllowed(env));
+        return await fetch(targetUrl, { method: "POST", headers, body, redirect: "manual", signal });
+      }
+
+      const stub = containerNamespace!.getByName(
+        computePoolShardName(shardKey, resolveComputePoolSize(env)),
+      );
+
       return await stub.fetch(
-        new Request(`http://container${endpointPath}`, {
-          method: "POST",
-          headers,
-          body,
-          signal: AbortSignal.timeout(DEFAULT_COMPUTE_TIMEOUT_MS),
-        }),
+        new Request(`http://container${endpointPath}`, { method: "POST", headers, body, signal }),
       );
     } catch (err) {
-      throw mapFetchTransportError(err, "Cloudflare Container compute call");
+      throw mapFetchTransportError(err, context);
     }
   } catch (err) {
-    await cancelIfStream(body);
+    if (body instanceof ReadableStream) await body.cancel().catch(() => {});
     throw err;
   }
 }
 
-/**
- * `HostBridge.computeRpc(endpointPath, shardKey, payloadJson)` transport:
- * returns the raw JSON response string directly on 2xx (zero JS parse/stringify
- * round-trip) and rejects with a typed `PortBridgeError` on failure so
- * `JsHostBridge` decodes it directly into `PortError`.
- */
+/** `HostBridge.computeRpc(endpointPath, shardKey, payloadJson)` transport. */
 export async function handleComputeRpc(
   env: Env,
   endpointPath: string,
@@ -230,8 +187,8 @@ export async function handleComputeRpc(
       new Headers({ "Content-Type": "application/json" }),
       payloadJson,
     );
-
     const bodyBytes = await readComputeBody(resp);
+
     if (!resp.ok) {
       const mapped = mapComputeHttpStatus(resp.status, bodyBytes, resp.headers);
       console.error(
@@ -244,6 +201,7 @@ export async function handleComputeRpc(
           error: mapped.message,
         }),
       );
+
       throw mapped;
     }
 
@@ -259,6 +217,7 @@ export async function handleComputeRpc(
         }),
       );
     }
+
     throw err;
   }
 }

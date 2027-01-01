@@ -1,31 +1,11 @@
-//! Portable Durable Object SQLite bridge (`SqlHostBridge` + `HostSqlSession`)
-//! and `wasm32` JavaScript adapter (`JsSqlHost`) connecting Cloudflare Durable
-//! Object `SqlStorage` to `prusik-sqlite`.
+//! Durable Object SQLite bridge (`JsSqlSession`) and JS safe-integer
+//! boundary helpers connecting Cloudflare DO `SqlStorage` to `prusik-sqlite`.
 
 use prusik_ports::PortError;
-use prusik_sqlite::codec::decode_rows;
-use prusik_sqlite::repo::schema::{init_staged_index_tables, migrate_repo};
-use prusik_sqlite::{
-    MAX_PORTABLE_SQL_INT, MIN_PORTABLE_SQL_INT, SqlParam, SqlRow, SqlSession, validate_sql_params,
-};
-use prusik_types::UnixSeconds;
+use prusik_sqlite::{MAX_PORTABLE_SQL_INT, MIN_PORTABLE_SQL_INT};
 
 #[cfg(target_arch = "wasm32")]
-pub use self::js::JsSqlHost;
-
-/// Sentinel error message returned from a [`SqlHostBridge::transaction_sync`]
-/// callback to trigger a SQLite rollback when the Rust transaction closure
-/// returned `Err(PortError)`.
-pub const TX_ROLLBACK_SENTINEL: &str = "__PRUSIK_TX_ROLLBACK__";
-
-/// Low-level synchronous SQLite host bridge implemented by [`JsSqlHost`] on
-/// `wasm32` and by in-memory mocks in native unit tests.
-pub trait SqlHostBridge {
-    fn exec(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<(), String>;
-    fn query_raw(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<Vec<u8>, String>;
-    fn exec_batch(&self, sql: &str) -> Result<(), String>;
-    fn transaction_sync(&self, f: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String>;
-}
+pub use self::js::JsSqlSession;
 
 /// Validates that a JS `number` (`f64`) is a finite exact integer within
 /// `[MIN_PORTABLE_SQL_INT, MAX_PORTABLE_SQL_INT]`.
@@ -92,91 +72,19 @@ pub fn map_host_err(err: String) -> PortError {
     }
 }
 
-/// [`SqlSession`] implementation backed by any [`SqlHostBridge`].
-pub struct HostSqlSession<'a, H: SqlHostBridge + ?Sized>(&'a H);
-
-impl<'a, H: SqlHostBridge + ?Sized> HostSqlSession<'a, H> {
-    pub const fn new(host: &'a H) -> Self {
-        Self(host)
-    }
-}
-
-impl<H: SqlHostBridge + ?Sized> SqlSession for HostSqlSession<'_, H> {
-    fn exec(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<(), PortError> {
-        validate_sql_params(params)?;
-        self.0.exec(sql, params).map_err(map_host_err)
-    }
-
-    fn query(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<Vec<SqlRow>, PortError> {
-        validate_sql_params(params)?;
-        let raw = self.0.query_raw(sql, params).map_err(map_host_err)?;
-
-        decode_rows(&raw)
-    }
-
-    fn exec_batch(&self, sql: &str) -> Result<(), PortError> {
-        self.0.exec_batch(sql).map_err(map_host_err)
-    }
-
-    fn transaction<T>(
-        &self,
-        f: impl FnOnce(&Self) -> Result<T, PortError>,
-    ) -> Result<T, PortError> {
-        let mut f = Some(f);
-        let mut result: Option<Result<T, PortError>> = None;
-        let mut cb = || -> Result<(), String> {
-            let Some(func) = f.take() else {
-                return Err("transaction callback invoked more than once".to_owned());
-            };
-            match func(self) {
-                Ok(val) => {
-                    result = Some(Ok(val));
-                    Ok(())
-                }
-                Err(port_err) => {
-                    result = Some(Err(port_err));
-                    Err(TX_ROLLBACK_SENTINEL.to_owned())
-                }
-            }
-        };
-
-        match self.0.transaction_sync(&mut cb) {
-            Ok(()) => result.unwrap_or_else(|| {
-                Err(PortError::Internal(
-                    "SQL host transactionSync returned without executing callback".to_owned(),
-                ))
-            }),
-            Err(err) if err == TX_ROLLBACK_SENTINEL => match result {
-                Some(Err(port_err)) => Err(port_err),
-                Some(Ok(_)) | None => Err(PortError::Internal(
-                    "SQL host aborted transaction with rollback sentinel unexpectedly".to_owned(),
-                )),
-            },
-            Err(err) => Err(map_host_err(err)),
-        }
-    }
-}
-
-/// Runs repository schema migrations and initializes/cleans transient staged
-/// pack index tables.
-pub fn migrate_repo_bridge<H: SqlHostBridge + ?Sized>(
-    host: &H,
-    now: UnixSeconds,
-) -> Result<(), PortError> {
-    let session = HostSqlSession::new(host);
-    migrate_repo(&session, now)?;
-    init_staged_index_tables(&session)
-}
-
 #[cfg(target_arch = "wasm32")]
 mod js {
-    use prusik_sqlite::SqlParam;
+    use prusik_ports::PortError;
+    use prusik_sqlite::codec::decode_rows;
+    use prusik_sqlite::{SqlParam, SqlRow, SqlSession, validate_sql_params};
     use wasm_bindgen::closure::ScopedClosure;
     use wasm_bindgen::prelude::wasm_bindgen;
     use wasm_bindgen::{JsCast, JsValue};
 
-    use super::SqlHostBridge;
+    use super::map_host_err;
     use crate::bridge::format_js_error;
+
+    const TX_ROLLBACK_SENTINEL: &str = "__PRUSIK_TX_ROLLBACK__";
 
     #[wasm_bindgen]
     extern "C" {
@@ -217,62 +125,101 @@ mod js {
         arr
     }
 
-    /// JavaScript-backed [`SqlHostBridge`] wrapping a Durable Object SQL host
-    /// object exposing `exec`, `queryRaw`, `execBatch`, and `transactionSync`.
-    pub struct JsSqlHost {
-        host: JsSqlHostBinding,
-    }
+    /// Concrete [`SqlSession`] backed directly by a Durable Object `SqlHost`.
+    pub struct JsSqlSession(JsSqlHostBinding);
 
-    impl JsSqlHost {
+    impl JsSqlSession {
         pub fn new(host: JsValue) -> Result<Self, String> {
             if !host.is_object() {
                 return Err("SqlHost must be a non-null JavaScript object".to_owned());
             }
 
-            Ok(Self {
-                host: host.unchecked_into(),
-            })
+            Ok(Self(host.unchecked_into()))
         }
     }
 
-    impl SqlHostBridge for JsSqlHost {
-        fn exec(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<(), String> {
+    impl SqlSession for JsSqlSession {
+        fn exec(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<(), PortError> {
+            validate_sql_params(params)?;
             let js_params = encode_params(params);
-            self.host
+
+            self.0
                 .exec(sql, &js_params)
-                .map_err(|err| format_js_error(&err))
+                .map_err(|err| map_host_err(format_js_error(&err)))
         }
 
-        fn query_raw(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<Vec<u8>, String> {
+        fn query(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<Vec<SqlRow>, PortError> {
+            validate_sql_params(params)?;
             let js_params = encode_params(params);
             let raw = self
-                .host
+                .0
                 .query_raw(sql, &js_params)
-                .map_err(|err| format_js_error(&err))?;
-            let arr = raw
-                .dyn_into::<js_sys::Uint8Array>()
-                .map_err(|_| "SqlHost.queryRaw must return a Uint8Array".to_owned())?;
+                .map_err(|err| map_host_err(format_js_error(&err)))?;
+            let arr = raw.dyn_into::<js_sys::Uint8Array>().map_err(|_| {
+                PortError::Internal("SqlHost.queryRaw must return a Uint8Array".to_owned())
+            })?;
 
-            Ok(arr.to_vec())
+            decode_rows(&arr.to_vec())
         }
 
-        fn exec_batch(&self, sql: &str) -> Result<(), String> {
-            self.host
+        fn exec_batch(&self, sql: &str) -> Result<(), PortError> {
+            self.0
                 .exec_batch(sql)
-                .map_err(|err| format_js_error(&err))
+                .map_err(|err| map_host_err(format_js_error(&err)))
         }
 
-        fn transaction_sync(
+        fn transaction<T>(
             &self,
-            f: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            let mut closure_fn =
-                || -> Result<(), JsValue> { f().map_err(|msg| JsValue::from_str(&msg)) };
-            let cb = ScopedClosure::borrow_mut(&mut closure_fn);
+            f: impl FnOnce(&Self) -> Result<T, PortError>,
+        ) -> Result<T, PortError> {
+            let mut f = Some(f);
+            let mut result: Option<Result<T, PortError>> = None;
 
-            self.host
-                .transaction_sync(&cb)
-                .map_err(|err| format_js_error(&err))
+            let mut closure_fn = || -> Result<(), JsValue> {
+                let Some(func) = f.take() else {
+                    return Err(JsValue::from_str(
+                        "transaction callback invoked more than once",
+                    ));
+                };
+
+                match func(self) {
+                    Ok(val) => {
+                        result = Some(Ok(val));
+                        Ok(())
+                    }
+                    Err(port_err) => {
+                        result = Some(Err(port_err));
+                        Err(JsValue::from_str(TX_ROLLBACK_SENTINEL))
+                    }
+                }
+            };
+
+            let tx_res = {
+                let cb = ScopedClosure::borrow_mut(&mut closure_fn);
+                self.0.transaction_sync(&cb)
+            };
+
+            match tx_res {
+                Ok(()) => result.unwrap_or_else(|| {
+                    Err(PortError::Internal(
+                        "SQL host transactionSync returned without executing callback".to_owned(),
+                    ))
+                }),
+                Err(err) => {
+                    let msg = format_js_error(&err);
+                    if msg == TX_ROLLBACK_SENTINEL {
+                        match result {
+                            Some(Err(port_err)) => Err(port_err),
+                            Some(Ok(_)) | None => Err(PortError::Internal(
+                                "SQL host aborted transaction with rollback sentinel unexpectedly"
+                                    .to_owned(),
+                            )),
+                        }
+                    } else {
+                        Err(map_host_err(msg))
+                    }
+                }
+            }
         }
     }
 }
